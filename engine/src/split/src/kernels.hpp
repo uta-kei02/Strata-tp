@@ -320,7 +320,10 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
                   int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, CpuMoeBox* d_cpu_box = nullptr,
                   const char* l2_map = nullptr, const void* xq_rows = nullptr, int l2_cap = 0);
-void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st);
+void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof = nullptr);
+// FNX_DEC_PROF: one kernel that reads the card's own nanosecond clock into n consecutive slots (dec_prof.hpp). A
+// null buffer launches nothing, which is how the ruler stays out of a run that did not ask for it.
+void dp_stamp(unsigned long long* p, int n, void* st);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,

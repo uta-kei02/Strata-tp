@@ -9,6 +9,7 @@
 #include "l2_dec.hpp"
 #include "l2_offload.hpp"
 #include "dec_stats.hpp"
+#include "dec_prof.hpp"
 
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -201,6 +202,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
+        // FNX_DEC_PROF (dec_prof.hpp): the ruler's stamps live in device memory, so they must be allocated before the
+        // first graph capture - a cudaMalloc inside one would fail. Off, this call returns at once and keeps nothing.
+        dp::alloc(c, w.dev);
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
@@ -1300,8 +1304,10 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
-void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
+void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
+                      unsigned long long* prof) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
+    if (prof) dp_stamp(prof + dp::S_FFN, 1, b.st);
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
@@ -1339,16 +1345,22 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
+    if (prof) dp_stamp(prof + dp::S_GU, 1, b.st);
     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
+    if (prof) dp_stamp(prof + dp::S_DN, 1, b.st);
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
-    if (b.d_cpu_box) cpu_moe_merge(b.d_cpu_box, b.part, b.st);
+    // FNX_DEC_PROF: the merge kernel carries its own four stamps (it is where both waits live); a layer with no box
+    // still needs its slots filled, or the ruler would read the previous window's numbers for them.
+    if (b.d_cpu_box) cpu_moe_merge(b.d_cpu_box, b.part, b.st, prof ? prof + dp::S_MERGE : nullptr);
+    else if (prof) dp_stamp(prof + dp::S_MERGE, 4, b.st);
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;
     m.logits = b.logits;
     ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    if (prof) dp_stamp(prof + dp::S_END, 1, b.st);
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
@@ -1369,6 +1381,7 @@ void Engine::enqueue(int T, bool dumps) {
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
+            dp::mark(c, l, dp::S_ATT, b.st);
             bool apply = pending;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
@@ -1400,13 +1413,14 @@ void Engine::enqueue(int T, bool dumps) {
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
+            dp::mark(c, l, dp::S_RING, b.st);
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, dp::base(c, l)); });
         df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
@@ -1416,9 +1430,11 @@ void Engine::enqueue(int T, bool dumps) {
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
+        dp::mark(c, NL, dp::S_ATT, b.st);
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        dp::mark(c, NL, dp::S_RING, b.st);
     });
     dd("result_norm", -1, cb_[0]->mixed, N);
 }

@@ -25,6 +25,14 @@
 #error "kernels.cu: compile with -DFNX_KPART=0..8 (one object per part)"
 #endif
 
+// FNX_DEC_PROF: the card's own nanosecond clock, read wherever a boundary needs one (dec_prof.hpp). A macro rather
+// than a helper, so every part of this file can reach it without carrying a definition it may never reference.
+#if FNX_HIP
+#define FNX_DP_NOW(dst) ((dst) = 0ULL)
+#else
+#define FNX_DP_NOW(dst) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(dst))
+#endif
+
 namespace fnx {
 
 namespace {
@@ -1047,6 +1055,18 @@ __global__ void k_argmax_fin(unsigned long long* keys, int T, int v0, float* bv,
 
 // ================================================================ launch wrappers
 #if FNX_KPART == 0
+// FNX_DEC_PROF's boundary stamps: one kernel, compiled once here, that the engine calls through the launcher below.
+// On a captured window it becomes a node between the kernels it brackets, and on replay it reads the clock again.
+__global__ void k_dp_stamp(unsigned long long* p, int n) {
+    if (threadIdx.x < n) FNX_DP_NOW(p[threadIdx.x]);
+}
+
+void dp_stamp(unsigned long long* p, int n, void* st) {
+    if (p == nullptr || n <= 0) return;
+    k_dp_stamp<<<1, 32, 0, (cudaStream_t) st>>>(p, n);
+    ck_launch("dp_stamp");
+}
+
 std::vector<Q8Twin>& q8_twins() {
     static std::vector<Q8Twin> v;
     return v;
@@ -2218,9 +2238,12 @@ __device__ __forceinline__ void merge_rows(float* part, const float* src, int n,
     }
 }
 
-__global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* part) {
+__global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* part, unsigned long long* prof) {
     if (!box) return;
     if (threadIdx.x == 0 && blockIdx.x == 0) {
+        // FNX_DEC_PROF: the four reads sit where the waits are, so the ruler names which of the two answers the card
+        // was actually stuck on. A null buffer (every run that did not ask) costs one test on one thread.
+        if (prof) FNX_DP_NOW(prof[0]);
         if (box->n_miss > 0) {
             const unsigned long long target = box->req_seq;
             while (*(volatile const unsigned long long*) &box->done_seq < target) {
@@ -2228,6 +2251,7 @@ __global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* pa
             }
             __threadfence_system();
         }
+        if (prof) FNX_DP_NOW(prof[1]);
         // rev.15-M2b-2: the tier card's rows, on a counter of their own. Each answer counts the same req_seq bumps, so
         // a round whose picks went to the tier never waits on the host worker and the other way round; a layer with
         // neither pays no wait at all, which is what keeps a captured graph replayable on a tier-less run.
@@ -2238,19 +2262,24 @@ __global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* pa
             }
             __threadfence_system();
         }
+        if (prof) FNX_DP_NOW(prof[2]);
     }
     __syncthreads();
     const int n_miss = box->n_miss, n_l2 = box->n_l2;
-    if (n_miss <= 0 && n_l2 <= 0) return;
+    if (n_miss <= 0 && n_l2 <= 0) {
+        if (prof && threadIdx.x == 0 && blockIdx.x == 0) FNX_DP_NOW(prof[3]);
+        return;
+    }
     merge_rows(part, box->y_out, n_miss, box->miss_n, &box->miss_out[0][0]);
     // the tier's rows, in the order its worker built them (the same walk of the box, so the same row for the same
     // pick). Rows the worker left unwritten it zeroed, so a tier that failed lands as a zero and not as a NaN.
     merge_rows(part, box->l2_y_out, n_l2, box->l2_n, &box->l2_out[0][0]);
+    if (prof && threadIdx.x == 0 && blockIdx.x == 0) FNX_DP_NOW(prof[3]);
 }
 
-void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st) {
+void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof) {
     if (!d_cpu_box) return;
-    k_cpu_moe_merge<<<1, 256, 0, (cudaStream_t) st>>>(d_cpu_box, part);
+    k_cpu_moe_merge<<<1, 256, 0, (cudaStream_t) st>>>(d_cpu_box, part, prof);
     ck_launch("cpu_moe_merge");
 }
 

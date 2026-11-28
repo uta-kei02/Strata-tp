@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "dec_prof.hpp"
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -874,6 +875,21 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     last_gpu_ms = gpu_ms;
+    // FNX_DEC_PROF (dec_prof.hpp): every card's stream has synchronized just above, so the stamps are this window's.
+    // Off, the whole block is one branch and nothing at all is read from the device.
+    if (dp::on()) {
+        dp::collect();
+        dp::Sample s;
+        s.T = T;
+        s.wall_ms = last_ms;
+        s.embed_ms = last_embed_ms;
+        s.gpu_ms = last_gpu_ms;
+        s.launch_ms = last_launch_ms;
+        for (int c = 0; c < NCARD; ++c) s.card_ms[c] = last_card_ms[c];
+        s.draft_ms = last_draft_ms;
+        s.draft_gpu_ms = last_draft_gpu_ms;
+        dp::sample(s);
+    }
     return out;
 }
 
