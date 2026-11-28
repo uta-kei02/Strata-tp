@@ -2267,10 +2267,10 @@ __device__ __forceinline__ void merge_rows(float* part, const float* src, int n,
     }
 }
 
-// How many blocks the add runs across. Nothing here asks the device how many SMs it has: the waits below spin on
-// counters the host worker and the tier's own worker write, never on anything a block of this grid does, so no order
-// of waves can deadlock them, and a grid this small sits beside whatever else the replay has running. FNX_MERGE_BLOCKS
-// A/Bs the width without a rebuild; anything out of range means the default.
+// How many blocks the add runs across. Nothing here asks the device how many SMs it has: the waits spin on counters
+// the host worker and the tier's own worker write, never on anything a block of this grid does, so no order of waves
+// can deadlock them, and a grid this small sits beside whatever else the replay has running. FNX_MERGE_BLOCKS A/Bs
+// the width without a rebuild; anything out of range means the default.
 inline int merge_blocks() {
     static const int v = []() {
         const long long n = env_int("FNX_MERGE_BLOCKS", 16);
@@ -2279,37 +2279,47 @@ inline int merge_blocks() {
     return v;
 }
 
-__global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* part, unsigned long long* prof) {
-    if (!box) return;
-    // Every block waits for both answers itself, before it copies any row of them. The two counters belong to the
-    // workers, so sixteen blocks waiting is sixteen readers of the same two memory locations and not a chain: each
-    // one moves on the moment the answer it is waiting for lands, and the fence is what makes the rows the worker
-    // wrote visible to the reads below.
-    if (threadIdx.x == 0) {
-        // FNX_DEC_PROF: the three reads sit where the waits are, so the ruler names which of the two answers the card
-        // was actually stuck on. Block 0 reports them; the others wait beside it, at the same instant. A null buffer
-        // (every run that did not ask) costs one test on one thread.
-        if (prof && blockIdx.x == 0) FNX_DP_NOW(prof[0]);
-        if (box->n_miss > 0) {
-            const unsigned long long target = box->req_seq;
-            while (*(volatile const unsigned long long*) &box->done_seq < target) {
-                __nanosleep(64);
-            }
-            __threadfence_system();
+// The wait, on its own: one thread of one block, and nothing else. Asking every block of the add to watch the two
+// counters itself looked safe (each one moved on the moment the answer it was waiting for landed) but it measured
+// badly: with sixteen blocks polling the same two words over a link, the waits themselves grew by more than the copy
+// saved, because the polling is traffic the worker's own write has to queue behind. One reader asks the link for two
+// addresses instead of two per block, and the sleep keeps even that rare. Nothing this grid is waiting for lives
+// inside it - the answers come from the host worker and the tier's worker - so no ordering of the two launches can
+// starve anyone, and the add grid never has to be scheduled for the wait to finish.
+__global__ void __launch_bounds__(32) k_cpu_moe_wait(CpuMoeBox* box, unsigned long long* prof) {
+    if (!box || threadIdx.x != 0) return;
+    // FNX_DEC_PROF: the three reads sit where the waits are, so the ruler names which of the two answers the card was
+    // actually stuck on. With the wait in one place there is no "which block reports it" question left to answer, and
+    // a null buffer (every run that did not ask) costs one test on one thread.
+    if (prof) FNX_DP_NOW(prof[0]);
+    if (box->n_miss > 0) {
+        const unsigned long long target = box->req_seq;
+        while (*(volatile const unsigned long long*) &box->done_seq < target) {
+            __nanosleep(64);
         }
-        if (prof && blockIdx.x == 0) FNX_DP_NOW(prof[1]);
-        // rev.15-M2b-2: the tier card's rows, on a counter of their own. Each answer counts the same req_seq bumps, so
-        // a round whose picks went to the tier never waits on the host worker and the other way round; a layer with
-        // neither pays no wait at all, which is what keeps a captured graph replayable on a tier-less run.
-        if (box->n_l2 > 0) {
-            const unsigned long long target = box->l2_req_seq;
-            while (*(volatile const unsigned long long*) &box->l2_done_seq < target) {
-                __nanosleep(64);
-            }
-            __threadfence_system();
-        }
-        if (prof && blockIdx.x == 0) FNX_DP_NOW(prof[2]);
+        __threadfence_system();
     }
+    if (prof) FNX_DP_NOW(prof[1]);
+    // rev.15-M2b-2: the tier card's rows, on a counter of their own. Each answer counts the same req_seq bumps, so
+    // a round whose picks went to the tier never waits on the host worker and the other way round; a layer with
+    // neither pays no wait at all, which is what keeps a captured graph replayable on a tier-less run.
+    if (box->n_l2 > 0) {
+        const unsigned long long target = box->l2_req_seq;
+        while (*(volatile const unsigned long long*) &box->l2_done_seq < target) {
+            __nanosleep(64);
+        }
+        __threadfence_system();
+    }
+    if (prof) FNX_DP_NOW(prof[2]);
+}
+
+// The add: the same rows, over the same grid, with no polling anywhere in it. The wait in front of it has run and
+// returned by the time a block of this grid exists, so the answer has landed; the only thing left to establish is the
+// ordering that makes the worker's rows visible to these reads, which is the one thread + barrier the waiting version
+// did per block, kept as written so a block never reads a row the fence has not reached.
+__global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part) {
+    if (!box) return;
+    if (threadIdx.x == 0) __threadfence_system();
     __syncthreads();
     const int n_miss = box->n_miss, n_l2 = box->n_l2;
     if (n_miss <= 0 && n_l2 <= 0) {
@@ -2325,8 +2335,14 @@ __global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* pa
 
 void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof) {
     if (!d_cpu_box) return;
-    k_cpu_moe_merge<<<merge_blocks(), 256, 0, (cudaStream_t) st>>>(d_cpu_box, part, prof);
-    ck_launch("cpu_moe_merge");
+    const cudaStream_t s = (cudaStream_t) st;
+    // Two ordinary kernels on the stream the window is captured on, one behind the other: on replay the graph meets
+    // them in that order every round, which is what makes them a pair of capture nodes rather than anything decided at
+    // replay time. The name the callers use is unchanged, so no caller has to know the split happened.
+    k_cpu_moe_wait<<<1, 32, 0, s>>>(d_cpu_box, prof);
+    ck_launch("cpu_moe_wait");
+    k_cpu_moe_add<<<merge_blocks(), 256, 0, s>>>(d_cpu_box, part);
+    ck_launch("cpu_moe_add");
     // FNX_DEC_PROF: the add ends where the grid ends, which is the next node in the stream. A read inside the kernel
     // could only ever name one block's finish, and once the rows are shared out that is the block that happened to
     // draw the shortest rows - the ruler would have reported the fastest block of the card as the card.
