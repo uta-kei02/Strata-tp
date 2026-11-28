@@ -2231,29 +2231,65 @@ namespace fnx {
 // the lists is skipped, which is what a worker that cannot answer a round answers it with anyway (zero), and it is
 // what keeps a bad value from writing outside the rows of part the pairs own (measured: an MMU write fault on a
 // Turing card, Xid 31 FAULT_PDE ACCESS_TYPE_VIRT_WRITE, with this kernel the only new writer there).
+//
+// One row at a time, and the rows shared out over the grid: block b copies the b-th, b + gridDim.x-th, ... of the
+// rows worth taking. Every block walks the same list and reaches the same row for the same pick, so no block needs a
+// word with another and the bytes that land are the bytes one block used to write, in the same order per row.
 __device__ __forceinline__ void merge_rows(float* part, const float* src, int n, const int* n_list, const int* out_list) {
     constexpr int LIM = MAXT * TOPK;   // the lists' width, and part's rows before the shared expert's at part + P * N
-    int slots = 0;
+    constexpr int NW = N / 4;          // one row, counted in float4s
+    static_assert(N % 4 == 0, "the merge walks a row in float4s, so a row has to divide by four");
+    // Sixteen bytes at a time where the two ends allow it. The rows come in over a link whose latency, not width,
+    // was setting the pace: with a float per thread the reads one block can have in the air never covered it, and
+    // the same rows read on the two cards came out 1.58x apart. A row of any model's width is a whole number of
+    // float4s, so the wide path is the only one that runs; the scalar one stays as the answer to a base the
+    // compiler cannot see is aligned, and it is what an unaligned mapped field would take.
+    const bool wide = (((uintptr_t) part | (uintptr_t) src) & 15u) == 0;
+    int slots = 0, u = 0;
     for (int m = 0; m < n && m < LIM && slots < LIM; ++m) {
         const int mn = n_list[m];
         if (mn <= 0 || mn > MAXT) continue;
         for (int s = 0; s < mn && slots + s < LIM; ++s) {
             const unsigned int out_slot = (unsigned int) out_list[(size_t) m * MAXT + s];
             if (out_slot >= (unsigned int) LIM) continue;
+            if (u++ % (int) gridDim.x != (int) blockIdx.x) continue;   // this block's turn, counted over good rows only
             const float* from = src + (size_t) (slots + s) * N;
             float* to = part + (size_t) out_slot * N;
-            for (int i = threadIdx.x; i < N; i += 256) to[i] = from[i];
+            if (wide) {
+                const float4* f4 = reinterpret_cast<const float4*>(from);
+                float4* t4 = reinterpret_cast<float4*>(to);
+                for (int i = threadIdx.x; i < NW; i += (int) blockDim.x) t4[i] = f4[i];
+            } else {
+                for (int i = threadIdx.x; i < N; i += (int) blockDim.x) to[i] = from[i];
+            }
         }
         slots += mn;
     }
 }
 
+// How many blocks the add runs across. Nothing here asks the device how many SMs it has: the waits below spin on
+// counters the host worker and the tier's own worker write, never on anything a block of this grid does, so no order
+// of waves can deadlock them, and a grid this small sits beside whatever else the replay has running. FNX_MERGE_BLOCKS
+// A/Bs the width without a rebuild; anything out of range means the default.
+inline int merge_blocks() {
+    static const int v = []() {
+        const long long n = env_int("FNX_MERGE_BLOCKS", 16);
+        return n >= 1 && n <= 256 ? (int) n : 16;
+    }();
+    return v;
+}
+
 __global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* part, unsigned long long* prof) {
     if (!box) return;
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        // FNX_DEC_PROF: the four reads sit where the waits are, so the ruler names which of the two answers the card
-        // was actually stuck on. A null buffer (every run that did not ask) costs one test on one thread.
-        if (prof) FNX_DP_NOW(prof[0]);
+    // Every block waits for both answers itself, before it copies any row of them. The two counters belong to the
+    // workers, so sixteen blocks waiting is sixteen readers of the same two memory locations and not a chain: each
+    // one moves on the moment the answer it is waiting for lands, and the fence is what makes the rows the worker
+    // wrote visible to the reads below.
+    if (threadIdx.x == 0) {
+        // FNX_DEC_PROF: the three reads sit where the waits are, so the ruler names which of the two answers the card
+        // was actually stuck on. Block 0 reports them; the others wait beside it, at the same instant. A null buffer
+        // (every run that did not ask) costs one test on one thread.
+        if (prof && blockIdx.x == 0) FNX_DP_NOW(prof[0]);
         if (box->n_miss > 0) {
             const unsigned long long target = box->req_seq;
             while (*(volatile const unsigned long long*) &box->done_seq < target) {
@@ -2261,7 +2297,7 @@ __global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* pa
             }
             __threadfence_system();
         }
-        if (prof) FNX_DP_NOW(prof[1]);
+        if (prof && blockIdx.x == 0) FNX_DP_NOW(prof[1]);
         // rev.15-M2b-2: the tier card's rows, on a counter of their own. Each answer counts the same req_seq bumps, so
         // a round whose picks went to the tier never waits on the host worker and the other way round; a layer with
         // neither pays no wait at all, which is what keeps a captured graph replayable on a tier-less run.
@@ -2272,30 +2308,35 @@ __global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* pa
             }
             __threadfence_system();
         }
-        if (prof) FNX_DP_NOW(prof[2]);
+        if (prof && blockIdx.x == 0) FNX_DP_NOW(prof[2]);
     }
     __syncthreads();
     const int n_miss = box->n_miss, n_l2 = box->n_l2;
     if (n_miss <= 0 && n_l2 <= 0) {
-        if (prof && threadIdx.x == 0 && blockIdx.x == 0) FNX_DP_NOW(prof[3]);
+        // Neither answer has a row for this layer: nothing to add, and the launcher's stamp closes the stretch at the
+        // same point it would have closed it had there been rows.
         return;
     }
     merge_rows(part, box->y_out, n_miss, box->miss_n, &box->miss_out[0][0]);
     // the tier's rows, in the order its worker built them (the same walk of the box, so the same row for the same
     // pick). Rows the worker left unwritten it zeroed, so a tier that failed lands as a zero and not as a NaN.
     merge_rows(part, box->l2_y_out, n_l2, box->l2_n, &box->l2_out[0][0]);
-    if (prof && threadIdx.x == 0 && blockIdx.x == 0) FNX_DP_NOW(prof[3]);
 }
 
 void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof) {
     if (!d_cpu_box) return;
-    k_cpu_moe_merge<<<1, 256, 0, (cudaStream_t) st>>>(d_cpu_box, part, prof);
+    k_cpu_moe_merge<<<merge_blocks(), 256, 0, (cudaStream_t) st>>>(d_cpu_box, part, prof);
     ck_launch("cpu_moe_merge");
+    // FNX_DEC_PROF: the add ends where the grid ends, which is the next node in the stream. A read inside the kernel
+    // could only ever name one block's finish, and once the rows are shared out that is the block that happened to
+    // draw the shortest rows - the ruler would have reported the fastest block of the card as the card.
+    if (prof) dp_stamp(prof + 3, 1, st);
 }
 
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
-                  float* sh_out, CpuMoeBox* d_cpu_box, const char* l2_map, const void* xq_rows, int l2_cap) {
+                  float* sh_out, CpuMoeBox* d_cpu_box, const char* l2_map, const void* xq_rows, int l2_cap,
+                  unsigned long long* prof) {
     cudaStream_t s = (cudaStream_t) st;
     ShexpUp su;
     if (sh_gu) {
@@ -2317,7 +2358,7 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     if (l2_map && !xq_rows) l2_map = nullptr;
 #define FNX_RR(t) \
     k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, \
-                                                  d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap)
+                                                  d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap, prof)
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;

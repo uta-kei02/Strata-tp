@@ -319,7 +319,7 @@ struct CpuMoeBox {
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
                   int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, CpuMoeBox* d_cpu_box = nullptr,
-                  const char* l2_map = nullptr, const void* xq_rows = nullptr, int l2_cap = 0);
+                  const char* l2_map = nullptr, const void* xq_rows = nullptr, int l2_cap = 0, unsigned long long* prof = nullptr);
 void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof = nullptr);
 // FNX_DEC_PROF: one kernel that reads the card's own nanosecond clock into n consecutive slots (dec_prof.hpp). A
 // null buffer launches nothing, which is how the ruler stays out of a run that did not ask for it.

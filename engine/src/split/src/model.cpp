@@ -210,10 +210,29 @@ const float* f32_data(const Tensor& t, size_t n) {
     return (const float*) t.data;
 }
 
+// FNX_MLOCK_AFTER_DROP's credit in GiB (docs/m3_plan.md sec.3): the host RAM the expert tier is expected to hand back
+// after the load, so the table lock and the load's RAM check can keep those bytes in mind and spend them once they
+// are really free. It is the operator's number, not a measurement, and it counts only with the whole chain switched
+// on: the knob itself, FNX_L2_DROP_HOST at 1 or 2, and a tier card asked for. With the knob off - the default - this
+// reads one variable and returns 0, so the lock and the check say exactly what they used to.
+double drop_credit_gib() {
+    if (env_int("FNX_MLOCK_AFTER_DROP", 0) != 1) return 0.0;
+    const long long how = env_int("FNX_L2_DROP_HOST", 0);
+    if (how != 1 && how != 2) return 0.0;
+    if (l2::requested_device() < 0) return 0.0;
+    return tpopt::env_num("FNX_MLOCK_CREDIT_GIB", 5.0);
+}
+
 // The host-read tables locked in RAM as far as this machine lets the engine (memlock.hpp): the memory-lock limit raised as far as the hard limit allows, the free RAM
 // respected, the parts locked in the order given, the rest read into memory by the same 16 threads. Never a failed start because of the lock. Returns the one log
 // line (empty when everything is locked); it is printed here too.
-std::string lock_tables(const std::vector<const Tensor*>& ts) {
+//
+// hold_back spends nothing of itself: it is the part of the memory-lock account FNX_MLOCK_AFTER_DROP keeps free on
+// purpose, so these pages stay reclaimable while the pinned expert copies are still up; Model::lock_after_drop()
+// takes it back once the tier has handed those copies back. done, when a caller hands one over, keeps what was asked
+// for and how far the lock got, which is all that tail needs. Both default to the way it was before.
+std::string lock_tables(const std::vector<const Tensor*>& ts, uint64_t hold_back = 0,
+                        std::vector<Model::TableLock>* done = nullptr) {
     std::vector<LockPart> parts;
     uint64_t want = 0;
     for (const Tensor* t : ts) {
@@ -224,9 +243,21 @@ std::string lock_tables(const std::vector<const Tensor*>& ts) {
         parts.push_back(p);
         want += lock_page_ceil(t->nbytes) + kLockPage;
     }
-    const LockEnv env = read_lock_env(want);
+    LockEnv env = read_lock_env(want);
+    std::string why;
+    // only the lock account is cut; the free-RAM bound is the machine's to hand out, not ours to spend twice. An
+    // account with no limit, or one already below what to hold back, leaves the lock and the line as they were.
+    if (hold_back > 0 && env.limit != UINT64_MAX && env.limit > hold_back) {
+        env.limit -= hold_back;
+        why = "holding back " + size_text((double) hold_back) +
+              " of what this account may lock for the copy the expert tier hands back after the load";
+    }
     const LockOutcome out = lock_parts(parts, env);
-    const std::string line = lock_line(parts, out);
+    if (done != nullptr) {
+        done->clear();
+        for (const LockPart& p : parts) done->push_back({p.name, p.data, p.nbytes, p.locked});
+    }
+    const std::string line = lock_line(parts, out, why.c_str());
     if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
     return line;
 }
@@ -1472,7 +1503,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const auto t0 = std::chrono::steady_clock::now();
         // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
-        const bool all = lock_tables({ple_table, tok_embd}).empty();
+        // FNX_MLOCK_AFTER_DROP: hold the tier's expected hand-back out of the account for now, and keep what each table
+        // got, so engine.cu can lock the rest the moment drop_host has given that RAM back (Model::lock_after_drop).
+        const bool all = lock_tables({ple_table, tok_embd}, (uint64_t) (drop_credit_gib() * (1ull << 30)), &table_locks).empty();
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1754,7 +1787,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                 std::fprintf(stderr, "fnx: host RAM ceiling %.1f GiB (STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB): %.1f GiB is left for the engine on this box; "
                                      "no residency plan to size, so the floor is %.1f GiB%c",
                              tpopt::mem_cap_gib(), allow, need, 10);
-            if (allow < need && tpopt::env_num("FNX_MEM_STRICT", 1.0) != 0.0)
+            // FNX_MLOCK_AFTER_DROP: part of that plan is the tier's host copies, which drop_host hands back after the
+            // load (M3-1). With the chain on the check runs against the allowance plus that credit: the bytes are
+            // borrowed once, on the way in, and are back before the word tables take them (Model::lock_after_drop).
+            const double credit = drop_credit_gib();
+            if (credit > 0.0)
+                std::fprintf(stderr, "fnx: about %.1f GiB of that comes back after the load with FNX_L2_DROP_HOST on, "
+                                     "so this check runs against %.1f GiB (FNX_MLOCK_CREDIT_GIB)%c", credit, allow + credit, 10);
+            if (allow + credit < need && tpopt::env_num("FNX_MEM_STRICT", 1.0) != 0.0)
                 throw std::runtime_error("fnx: the load needs " + std::to_string((long) (need + 0.5)) + " GiB of host RAM but only " +
                                          std::to_string((long) allow) + " GiB is free under the " +
                                          std::to_string((long) tpopt::mem_cap_gib()) +
@@ -1908,6 +1948,34 @@ void Model::free_experts() {
             L.gu_e.ep = L.down_e.ep = nullptr;
         }
     });
+}
+
+// FNX_MLOCK_AFTER_DROP: the part of the word tables the load had to leave unlocked, locked now - the expert tier has
+// just given back the host copies that were spending it (l2_offload.cu's drop_host). Nothing here is needed to run:
+// those rows stay plain reads through the mapping, so a start that locks nothing more runs the same, only slower if
+// the box later reclaims the pages. A no-op when the knob is off, when the tables are locked end to end, or when the
+// tier handed nothing back. It sits out here, past the loading helpers, because it is a member of Model.
+void Model::lock_after_drop() {
+    if (env_int("FNX_MLOCK_AFTER_DROP", 0) != 1) return;
+    if (table_locks.empty()) return;
+    std::vector<LockPart> parts;
+    uint64_t want = 0;
+    for (const TableLock& t : table_locks) {
+        const size_t locked = std::min(t.locked, t.nbytes);
+        if (locked >= t.nbytes) continue;
+        LockPart p;
+        p.name = t.name.c_str();
+        p.data = t.data + locked;
+        p.nbytes = t.nbytes - locked;
+        parts.push_back(p);
+        want += lock_page_ceil(p.nbytes) + kLockPage;
+    }
+    if (parts.empty()) return;
+    const LockOutcome out = lock_parts(parts, read_lock_env(want));
+    std::string line = "fnx: word tables after the tier's copy back: " + size_text((double) out.locked) + " newly locked";
+    if (l2::ctx().freed) line += ", against the " + size_text((double) l2::ctx().freed) + " the tier handed back";
+    if (out.locked < out.want) line += ", " + size_text((double) (out.want - out.locked)) + " still unlocked";
+    std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 // ---------------------------------------------------------------- the holder's tables for a worker

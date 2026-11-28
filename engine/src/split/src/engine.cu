@@ -821,6 +821,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // is going, and the host worker only reads these mirrors when a request arrives. So the copies the arena made
     // redundant can be given back here and nothing else has to know the order.
     l2::drop_host(m_);
+    // FNX_MLOCK_AFTER_DROP: the pages that came back with those copies, spent at once on the two host-read word
+    // tables (model.cpp). Off by default, and a no-op when the tier gave nothing back or the tables were already
+    // locked end to end - the rows they hold are plain reads either way, so a start that locks nothing more runs the
+    // same, only slower on a cold page.
+    m_.lock_after_drop();
     // M3-2 step 0 (docs/m3_plan.md sec.9.5): the same last quiet point, asked one question the code cannot answer by
     // reading it - can this context reach, read and write each of the two kinds of page-locked block a re-lay would
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
@@ -1331,7 +1336,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool plan_in_router = live && !b.probe_cnt;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box,
-                 b.l2_dec_map, b.l2_dec_on ? b.xq : nullptr, l2::dec::cap());
+                 b.l2_dec_map, b.l2_dec_on ? b.xq : nullptr, l2::dec::cap(),
+                 prof ? prof + dp::S_R_GEMV : nullptr);
     // FNX_DEC_PROF: the router's own launch is behind it; a fused shared expert rode in with it, a non-fused one was
     // launched on the second stream above and is not waited for until moe_down's end
     if (prof) dp_stamp(prof + dp::S_SUB_ROUTER, 1, b.st);

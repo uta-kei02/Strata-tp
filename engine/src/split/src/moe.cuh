@@ -136,7 +136,8 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
                                                             const ExpertCache ec, int layer, int* list, const ShexpUp su,
                                                             CpuMoeBox* d_cpu_box, const char* __restrict__ l2_map,
-                                                            const unsigned char* __restrict__ xq_rows, int l2_cap) {
+                                                            const unsigned char* __restrict__ xq_rows, int l2_cap,
+                                                            unsigned long long* prof) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -186,6 +187,10 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     __syncthreads();
     if (!last) return;
     __threadfence();
+    // FNX_DEC_PROF: the routing's own arithmetic ends here - every block has fenced, so the logits are all written -
+    // and everything below is one block, in series. Three marks split it (dec_prof.hpp): here, below the job list,
+    // below the cache plan. A null buffer (every run that did not ask) costs one test on one thread.
+    if (prof && e == 0) FNX_DP_NOW(prof[0]);
     // top 10 per token: warp w takes tokens w, w + 8, ...; lane l holds experts l + 32 i
     __shared__ int ex[MAXT * TOPK];
     static_assert(T * TOPK < RR_THREADS, "a thread per pick and one more (the job count) below");
@@ -268,10 +273,23 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
             d_cpu_box->n_miss = 0;
             d_cpu_box->n_l2 = 0;   // both counters are always this launch's answer, never last round's
         }
+        // Neither mark below happens on this path. Filled here, or the ruler would read the previous window's numbers
+        // for a layer that planned nothing and call the difference a stretch that ran backwards (dec_prof.hpp).
+        if (prof && e == 0) {
+            FNX_DP_NOW(prof[1]);
+            FNX_DP_NOW(prof[2]);
+        }
         return;
     }
     __syncthreads();
-    if (warp == 0) cache_plan<T>(gu, nj, layer, ec, list);
+    if (prof && e == 0) FNX_DP_NOW(prof[1]);   // the top 10, the weights and the job list are built
+    if (warp == 0) {
+        cache_plan<T>(gu, nj, layer, ec, list);
+        __syncwarp();
+        // The plan (one warp, the LRU clock and the victim scan) ends here; what is left until this launch returns is
+        // the three-way split and the pinned write with its two system fences - the last column of the report.
+        if (prof && e == 0) FNX_DP_NOW(prof[2]);
+    }
     if (!d_cpu_box) return;
     __syncthreads();
     // Separate VRAM-resident jobs (for GPU) vs RAM-resident misses (for CPU Hybrid TP worker) in-place
