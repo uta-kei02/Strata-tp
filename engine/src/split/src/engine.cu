@@ -1309,6 +1309,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     if (prof) dp_stamp(prof + dp::S_FFN, 1, b.st);
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+    // FNX_DEC_PROF: where the hyper-connection read leaves off and the routing begins (dec_prof.hpp)
+    if (prof) dp_stamp(prof + dp::S_SUB_HC, 1, b.st);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
@@ -1330,6 +1332,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box,
                  b.l2_dec_map, b.l2_dec_on ? b.xq : nullptr, l2::dec::cap());
+    // FNX_DEC_PROF: the router's own launch is behind it; a fused shared expert rode in with it, a non-fused one was
+    // launched on the second stream above and is not waited for until moe_down's end
+    if (prof) dp_stamp(prof + dp::S_SUB_ROUTER, 1, b.st);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1343,7 +1348,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+        if (prof) dp_stamp(prof + dp::S_SUB_TAIL, 1, b.st);
+        if (live)
+            moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs,
+                      dp::copy_ctr(prof));
     }
     if (prof) dp_stamp(prof + dp::S_GU, 1, b.st);
     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);

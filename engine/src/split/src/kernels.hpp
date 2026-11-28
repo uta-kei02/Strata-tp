@@ -340,9 +340,11 @@ void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
 void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
-// With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
+// With jobs, the plan runs here first, a launch of its own (when router_route did not plan).
+// copy_ctr: FNX_DEC_PROF's two counters for this layer (dec_prof.hpp) - the experts listed, then their bytes; null, the
+// default, leaves the copy kernel exactly as it was and costs it nothing.
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
-               const int* njobs = nullptr);
+               const int* njobs = nullptr, unsigned long long* copy_ctr = nullptr);
 void moe_cache_commit(int layer, const ExpertCache& ec, const int* list, void* st);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill

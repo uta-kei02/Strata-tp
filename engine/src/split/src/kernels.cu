@@ -1839,8 +1839,16 @@ __global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* n
 }
 // the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) from their host copies to
 // their slots in pool p
-__global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes) {
+// cnt (FNX_DEC_PROF, dec_prof.hpp): two counters this kernel adds its own listing into - how many experts it was
+// asked for, and how many bytes those add up to. One thread of one block does it, so the count costs nothing beside the
+// copies; null, which is how every other caller reaches it, costs one test.
+__global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes,
+                                                    unsigned long long* cnt) {
     const int n = list[0];
+    if (cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0 && n > 0) {
+        atomicAdd(&cnt[0], (unsigned long long) n);
+        atomicAdd(&cnt[1], (unsigned long long) ((size_t) n * (gu_bytes + dn_bytes)));
+    }
     const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
         const int k = (int) (i / per);
@@ -1857,7 +1865,8 @@ __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const
 }
 }  // namespace
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st) {
-    k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]);
+    // the arena's fill, once at load: no ruler wants its count
+    k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p], nullptr);
     ck_launch("cache_copy");
 }
 __global__ void __launch_bounds__(32) k_cache_commit(ExpertCache ec, int p, const int* list) {
@@ -1887,12 +1896,13 @@ __global__ void __launch_bounds__(32) k_dmz_commit(ExpertCache ec, int p, const 
         }
     }
 }
-void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
+void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs,
+               const int* njobs, unsigned long long* copy_ctr) {
     const int p = ec.pool_of[layer];
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
     if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
-    k_cache_copy<<<64, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
+    k_cache_copy<<<64, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride, copy_ctr);
     k_dmz_commit<<<1, 32, 0, (cudaStream_t) st>>>(ec, p, list);
     ck_launch("moe_cache");
 }

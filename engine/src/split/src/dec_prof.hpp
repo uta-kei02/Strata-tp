@@ -15,10 +15,11 @@
 // buffer, every mark call launches nothing, and the merge kernel takes the path it took before this file existed. The
 // one thing a build with this file in it costs an off run is the null check at each call site.
 //
-// What it costs when it is on: six stamp kernels per layer per card plus two for the head (the merge kernel's four
-// come free, they are reads inside a kernel that runs anyway). That is ~290 trivial nodes per card per window - a
-// probe's overhead, and it shows up in the gap column and in the window's own wall time, so it is never mistaken for
-// the cost of the round.
+// What it costs when it is on: nine stamp kernels per layer per card (thirteen stamps a layer, since the merge
+// kernel's four come free as reads inside a kernel that runs anyway) plus two for the head. That is ~434 trivial
+// nodes per card per window - a probe's overhead, and it shows up in the gap column and in the window's own wall
+// time, so it is never mistaken for the cost of the round. The two counters the L1 cache copy kernel fills cost one
+// thread of one block of a kernel that runs anyway, and a null pointer test in it while the ruler is off.
 //
 // Two honest limits:
 //   - Stamps are compared within one card only. %globaltimer is not guaranteed to agree between two cards, so the
@@ -26,11 +27,13 @@
 //   - Only the window path (verify) stamps; a batched step's graphs never write the buffer, and collect() reads it
 //     right after that window's own streams have synchronized, so what it prints is the window that just ran.
 //
-// One report is four lines, every FNX_DEC_PROF_EVERY windows (200 by default), read-and-cleared as it is printed:
+// One report is six lines, every FNX_DEC_PROF_EVERY windows (200 by default), read-and-cleared as it is printed:
 //
 //   fnx: decprof: <n> windows over <s>: wall = embed + launch, gpu, each card and the skew, the draft's share
 //   fnx: decprof: card 0 ms per window: the eleven stretches, and how much of the card's own time they explain
 //   fnx: decprof: card 1 ...
+//   fnx: decprof: card 0 ffn_sub ms per window: the router_shexp stretch split into its four, and what the L1 cache
+//     copied into its slots while that window was running
 //   fnx: decprof: by window size: what a window of T rows costs, so a T=4 round is not averaged into a T=6 one
 #ifndef SPLIT_DEC_PROF_HPP
 #define SPLIT_DEC_PROF_HPP
@@ -52,11 +55,20 @@ namespace dp {
 // One layer's stamps, in the order the stream meets them:
 //   0 the attention half begins, 1 its ring sum begins, 2 the FFN half begins, 3 moe_gate_up begins, 4 moe_down
 //   begins, 5..8 the merge kernel's own four (it enters, the host worker answered, the tier answered, the add is
-//   done), 9 the FFN half ends. The head keeps the two slots after the last layer's ten.
-constexpr int STRIDE = 10;
+//   done), 9 the FFN half ends, and 10..12 the three marks that take the router_shexp stretch apart (the hc read done,
+//   the router done, the last thing before the L1 cache copy starts). 13 and 14 are not times at all: they are the two
+//   counters the cache copy kernel adds its listings into. The head keeps the two slots after the last layer's sixteen.
+constexpr int STRIDE = 16;
 constexpr int SLOTS = NL * STRIDE + 2;
 constexpr int S_ATT = 0, S_RING = 1, S_FFN = 2, S_GU = 3, S_DN = 4, S_MERGE = 5, S_END = 9;
+constexpr int S_SUB_HC = 10, S_SUB_ROUTER = 11, S_SUB_TAIL = 12;
+constexpr int S_COPY = 13, S_COPY_BYTES = 14;
 constexpr int HEAD0 = NL * STRIDE, HEAD1 = NL * STRIDE + 1;
+
+// Every slot one layer writes belongs to that layer's stride, or two layers would share a stamp and neither number
+// would mean anything. The head's two slots sit outside the layers entirely (HEAD0 / HEAD1).
+static_assert(S_END < STRIDE && S_SUB_HC < STRIDE && S_SUB_TAIL < STRIDE && S_COPY + 1 < STRIDE,
+              "every slot a layer stamps or counts must fit inside one layer's stride");
 
 // The eleven stretches those stamps bound. Everything between one layer's end and the next layer's beginning is the
 // gap: what the replay costs beyond the work itself.
@@ -66,6 +78,20 @@ inline const char* seg_name(int s) {
     static const char* const n[NSEG] = {"attn_gdn", "ring_attn", "router_shexp", "moe_gu", "moe_dn", "wait_l3",
                                         "wait_l2", "merge_add", "ring_ffn", "gap", "head"};
     return s >= 0 && s < NSEG ? n[s] : "?";
+}
+
+// The four stretches router_shexp is made of, and they sum to it exactly. hc_ffn is the hyper-connection read (on a
+// layer whose shared expert is not fused into the router's and the routed gate|up's own launches, the launch of that
+// expert's gate|up on the second stream falls in here too, though the work itself runs beside this stream). router is
+// the routing: on a fused layer the shared expert's swiglu and down ride inside moe_gate_up's launch, so their bytes
+// are charged to moe_gu and not here. shexp_tail is what is left between the router and the cache - the per-layer
+// counting, tracing and prefetch probing, all opt-in, so on a plain run it is a launch gap. cache_copy is the L1
+// cache's own copies in from RAM, and it is zero on a layer whose cache is not live.
+enum { SUB_HC = 0, SUB_ROUTER, SUB_TAIL, SUB_CACHE, NSUB };
+
+inline const char* sub_name(int s) {
+    static const char* const n[NSUB] = {"hc_ffn", "router", "shexp_tail", "cache_copy"};
+    return s >= 0 && s < NSUB ? n[s] : "?";
 }
 
 inline bool on() {
@@ -134,6 +160,10 @@ inline void mark(int card, int layer, int slot, void* st) {
     if (unsigned long long* p = base(card, layer)) dp_stamp(p + slot, 1, st);
 }
 
+// The L1 cache copy kernel's two counters for the layer these stamps belong to: the experts it listed, then their
+// bytes. A null stamp buffer means a null counter, which is how an off run pays nothing for them.
+inline unsigned long long* copy_ctr(unsigned long long* prof) { return prof == nullptr ? nullptr : prof + S_COPY; }
+
 namespace detail {
 
 struct Counters {
@@ -147,7 +177,11 @@ struct Counters {
     std::atomic<long long> draft_ns{0};       // the drafter's wall time, printed as a share of the round
     std::atomic<long long> draft_gpu_ns{0};
     std::atomic<long long> seg_ns[NSEG][NCARD];
+    std::atomic<long long> sub_ns[NSUB][NCARD];  // router_shexp taken apart: the four that sum to it
+    std::atomic<long long> copy_n[NCARD];        // experts the L1 cache listed into its slots, per card
+    std::atomic<long long> copy_bytes[NCARD];    // and the bytes those listings add up to
     std::atomic<long long> bad{0};            // windows with a stamp that ran backwards or absurdly far: skipped
+    std::atomic<long long> sub_bad{0};        // same for the four sub marks only: the eleven are still printed
     std::atomic<long long> tn[MAXT + 1];      // windows per T, and what a window of that T cost
     std::atomic<long long> tgpu_ns[MAXT + 1];
 };
@@ -200,6 +234,14 @@ inline void collect() {
             }
             detail::add(k.seg_ns[seg][c], ns);
         };
+        bool sub_dirty = false;
+        auto foldsub = [&](int sub, long long ns) {
+            if (!detail::ok_span(ns)) {
+                sub_dirty = true;
+                return;
+            }
+            detail::add(k.sub_ns[sub][c], ns);
+        };
         for (int l = 0; l < NL; ++l) {
             const unsigned long long* m = h + (size_t) l * STRIDE;
             fold(SEG_ATT, (long long) (m[S_RING] - m[S_ATT]));
@@ -213,9 +255,23 @@ inline void collect() {
             fold(SEG_RINGF, (long long) (m[S_END] - m[S_MERGE + 3]));
             const unsigned long long next = (l + 1 < NL) ? h[(size_t) (l + 1) * STRIDE + S_ATT] : h[HEAD0];
             fold(SEG_GAP, (long long) (next - m[S_END]));
+            // the four sub stretches, which add up to the SEG_ROUTER folded just above; a mark that did not land
+            // spoils only these four, so it is counted apart from the eleven
+            foldsub(SUB_HC, (long long) (m[S_SUB_HC] - m[S_FFN]));
+            foldsub(SUB_ROUTER, (long long) (m[S_SUB_ROUTER] - m[S_SUB_HC]));
+            foldsub(SUB_TAIL, (long long) (m[S_SUB_TAIL] - m[S_SUB_ROUTER]));
+            foldsub(SUB_CACHE, (long long) (m[S_GU] - m[S_SUB_TAIL]));
+            // the cache copy kernel counted these into the layer's two slots; they are counts and bytes, not times
+            detail::add(k.copy_n[c], (long long) m[S_COPY]);
+            detail::add(k.copy_bytes[c], (long long) m[S_COPY_BYTES]);
         }
         fold(SEG_HEAD, (long long) (h[HEAD1] - h[HEAD0]));
         if (dirty) detail::add(k.bad, 1);
+        if (sub_dirty) detail::add(k.sub_bad, 1);
+        // a stamp overwrites itself every window, a counter does not: the buffer is handed back to zero here. The
+        // streams have all synchronized by the time collect() runs, so one fill of the whole buffer is both cheap and
+        // in no danger of racing the next window.
+        cudaMemset(s.p[c], 0, sizeof(unsigned long long) * SLOTS);
     }
     cudaSetDevice(prev);
 }
@@ -237,14 +293,17 @@ inline void report_maybe() {
     if (!on()) return;
     Counters& k = ctr();
     if (k.n.load(std::memory_order_relaxed) < every()) return;
-    const long long n = take(k.n), origin = take(k.origin), bad = take(k.bad);
+    const long long n = take(k.n), origin = take(k.origin), bad = take(k.bad), sub_bad = take(k.sub_bad);
     const long long dn = n > 0 ? n : 1;
     const long long wall = take(k.wall_ns), embed = take(k.embed_ns), gpu = take(k.gpu_ns), launch = take(k.launch_ns);
     const long long draft = take(k.draft_ns), draft_gpu = take(k.draft_gpu_ns);
-    long long card_c[NCARD], seg[NSEG][NCARD], tn[MAXT + 1], tgpu[MAXT + 1];
+    long long card_c[NCARD], seg[NSEG][NCARD], sub[NSUB][NCARD], cp_n[NCARD], cp_b[NCARD], tn[MAXT + 1], tgpu[MAXT + 1];
     for (int c = 0; c < NCARD; ++c) {
         card_c[c] = take(k.card_ns[c]);
         for (int s = 0; s < NSEG; ++s) seg[s][c] = take(k.seg_ns[s][c]);
+        for (int s = 0; s < NSUB; ++s) sub[s][c] = take(k.sub_ns[s][c]);
+        cp_n[c] = take(k.copy_n[c]);
+        cp_b[c] = take(k.copy_bytes[c]);
     }
     long long rows = 0;
     for (int t = 0; t <= MAXT; ++t) {
@@ -273,6 +332,27 @@ inline void report_maybe() {
         }
         std::snprintf(buf + (off > 0 ? off : 0), sizeof buf - (off > 0 ? off : 0), " | accounted %s%% of the card's %s ms",
                       fmt("%.1f", pct((double) all, (double) card_c[c])).c_str(), fmt("%.1f", to_ms(card_c[c]) / dn).c_str());
+        std::fprintf(stderr, "%s%c", buf, 10);
+    }
+    // the same two cards, one more time, with the biggest of those stretches opened up. Printing the sum of the four
+    // next to router_shexp is the point: a mark that never ran shows up as four numbers that do not add up, and the
+    // copy counter beside it says whether the L1 cache or the arithmetic is worth chasing.
+    for (int c = 0; c < NCARD; ++c) {
+        char buf[896];
+        long long all = 0;
+        for (int s = 0; s < NSUB; ++s) all += sub[s][c];
+        int off = std::snprintf(buf, sizeof buf, "fnx: decprof: card %d ffn_sub ms per window:", c);
+        for (int s = 0; s < NSUB && off > 0 && off < (int) sizeof buf - 40; ++s)
+            off += std::snprintf(buf + off, sizeof buf - off, " %s=%s", sub_name(s), fmt("%.2f", to_ms(sub[s][c]) / dn).c_str());
+        std::snprintf(buf + (off > 0 ? off : 0), sizeof buf - (off > 0 ? off : 0),
+                      " | the four sum to %s of router_shexp's %s ms; the L1 cache listed %s experts / %s MiB a window "
+                      "(%s KiB an expert), unreadable %lld. A fused layer charges the shared expert's gate|up to the "
+                      "router's own launch and its swiglu and down to moe_gu; a non-fused one launches them in hc_ffn's "
+                      "span and waits for them at moe_dn's end.",
+                      fmt("%.2f", to_ms(all) / dn).c_str(), fmt("%.2f", to_ms(seg[SEG_ROUTER][c]) / dn).c_str(),
+                      fmt("%.0f", (double) cp_n[c] / (double) dn).c_str(),
+                      fmt("%.2f", (double) cp_b[c] / (double) dn / 1048576.0).c_str(),
+                      fmt("%.0f", cp_n[c] > 0 ? (double) cp_b[c] / (double) cp_n[c] / 1024.0 : 0.0).c_str(), sub_bad);
         std::fprintf(stderr, "%s%c", buf, 10);
     }
     char buf[512];
