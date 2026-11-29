@@ -65,13 +65,25 @@ inline long long mode() {
 
 // The rate is a Q10 fixed-point number, never a decimal one: 1024 means every row came from the tier. Nothing here
 // needs finer grain than a tenth of a percent, and whole numbers keep one run's decisions bit for bit reproducible.
+//
+// Where the three lines sit comes from what a settled run reports about itself: once the first team has stopped
+// moving, the rows the tier answers on its own land in a band of roughly 85..96 of 100, and a window that lands a
+// few points below the top of that band is the first sign it has started to miss. That sign is not subtle downstream
+// either: the wait for the rows the host worker had to answer instead (the ruler's wait_l3 column) jumps from its
+// warm two milliseconds to four. Lines placed near 65 or 40 of 100 - the shape a cold tier suggested - never saw
+// any of that band, so a run could sit at the longest section there is while the tier leaked. So the lines now sit
+// inside the band, one step above where the leak starts and one step below where it stops.
 constexpr int Q10 = 1024;
 constexpr uint32_t EWMA_SHIFT = 4;  // one sixteenth of the way to the newest window, as an arithmetic shift
-constexpr int32_t HOLD_Q10 = 922;   // 922 of the 1024 rows came from the tier: the first team looks right
-constexpr int32_t DROP_Q10 = 666;   // 666 of them: it is leaking again
-constexpr int32_t CRASH_Q10 = 410;  // 410 of them: a new topic, so go back to every window at once
-// How far a section may stretch and how many reads in a row move it one step. The band between HOLD and DROP moves
-// nothing, so a rate sitting on one of the two lines cannot flap the length; a rate between them just holds it.
+constexpr int32_t HOLD_Q10 = 942;   // 942 of the 1024 rows came from the tier: the team is holding, stretch one
+constexpr int32_t DROP_Q10 = 901;   // 901 of them: the band is slipping, shorten again after two reads in a row
+constexpr int32_t CRASH_Q10 = 819;  // 819 of them: a new topic, so go back to every window at once
+// How far a section may stretch and how many reads in a row move it one step. The 41 of 1024 wide band between HOLD
+// and DROP moves nothing, so a rate sitting on either line cannot flap the length; a rate between them holds it.
+// A doubtful window cannot move it either: the smoother closes only a sixteenth of the distance per read, so a
+// window a few points out of the band shifts the number by a point or two, and crossing a line takes either a leak
+// that lasts STEP_STREAK reads or a window that answered almost nothing at all. One window of doubt therefore costs
+// nothing, and a leak that survives two reads (about two rounds of decode) is shortened while it is still cheap.
 constexpr uint32_t MAX_SHIFT = 4;   // sections of 1, 2, 4, 8, 16 windows
 constexpr uint32_t STEP_STREAK = 2;
 
