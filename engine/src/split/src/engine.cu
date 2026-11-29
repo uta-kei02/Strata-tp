@@ -42,6 +42,22 @@ namespace fnx {
 // writer and which word they touched). One launch and one sync per card, before anything is captured.
 __global__ void k_box_tail(float* last) { *last = 1.0f; }
 
+// FNX_ST2_PRIO: whose queue the window's deferred L1 cache copies ride beside the head - "high", "default" or "low",
+// high when unset. A name the parser cannot read is a setting someone typed wrong, so it stops the start-up naming
+// the variable and the value, the way every other FNX_ setting does (env.hpp).
+inline int st2_prio_choice() {
+    const char* v = std::getenv("FNX_ST2_PRIO");
+    if (!v) return 0;
+    char name[16] = {0};
+    size_t n = 0;
+    for (; v[n] != '\0' && n + 1 < sizeof(name); ++n)
+        name[n] = (v[n] >= 'A' && v[n] <= 'Z') ? (char) (v[n] - 'A') : v[n];
+    if (std::strcmp(name, "high") == 0) return 0;
+    if (std::strcmp(name, "default") == 0) return 1;
+    if (std::strcmp(name, "low") == 0) return 2;
+    throw std::runtime_error(std::string("FNX_ST2_PRIO: '") + v + "' is not high, default or low");
+}
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
     max_ctx = max_ctx_;
     lanes = 1;
@@ -208,15 +224,23 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
-        // FNX_CACHE_TAIL: the deferred L1 cache copies ride this stream beside the window's head. Least priority is a
-        // hint and never a contract: measured with the widest copy grid the head itself went from 0.64 ms to 1.99 ms
-        // beside them, so the copies have to lose any fight over a launch rather than win it. A driver with no
-        // priority range, or one that refuses the request, gets exactly the stream that ran before (dec_prof.hpp).
-        int pri_lo = 0, pri_hi = 0;
-        if (cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi) != cudaSuccess || pri_lo == pri_hi
-            || cudaStreamCreateWithPriority(&b->st2, cudaStreamNonBlocking, pri_lo) != cudaSuccess)
-            ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
+        ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
         own_stream(b->st2);
+        // FNX_CACHE_TAIL: the deferred L1 cache copies ride a stream of their own beside the window's head, and they
+        // ask for the greatest priority (FNX_ST2_PRIO: high / default / low, high by default). Their grid is a handful
+        // of blocks, so what they fight over is the launch and not the card: measured at the least priority the head
+        // kept every SM until its own last row and the four blocks started 0.02 ms before it ended, so a 1.51 ms copy
+        // was hidden by 0.02 ms. Given the greatest priority they take those few SMs first and the head runs over what
+        // is left. Priority stays a hint and never a contract: a driver with no range, a range with no width, a
+        // request it refuses, or an operator who asked for the default queue, all get the plain non-blocking stream.
+        // st2 itself goes back to the queue it always had - the shared expert and prefill's sends ride it, and their
+        // timing must not move whenever the copies' timing does (prefill.cu). Made here, before any graph is captured.
+        static const int tail_prio = st2_prio_choice();
+        int pri_lo = 0, pri_hi = 0;
+        if (tail_prio == 1 || cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi) != cudaSuccess || pri_lo == pri_hi
+            || cudaStreamCreateWithPriority(&b->st_tail, cudaStreamNonBlocking, tail_prio == 0 ? pri_hi : pri_lo) != cudaSuccess)
+            ck(cudaStreamCreateWithFlags(&b->st_tail, cudaStreamNonBlocking), "stream");
+        own_stream(b->st_tail);
         ck(cudaEventCreateWithFlags(&b->fork, cudaEventDisableTiming), "event");
         own_event(b->fork);
         ck(cudaEventCreateWithFlags(&b->join, cudaEventDisableTiming), "event");
@@ -1481,15 +1505,15 @@ void Engine::enqueue(int T, bool dumps) {
         const bool tail_run = cache_tail && NL > 1 && cache_live() && b.cache_list && w.ec.n_slots;
         if (tail_run) {
             ck(cudaEventRecord(b.tail_fork, b.st), "tail fork");
-            ck(cudaStreamWaitEvent(b.st2, b.tail_fork, 0), "tail fork wait");
-            moe_cache_tail(w.ec, b.cache_list, b.st2, dp::tail(c));
+            ck(cudaStreamWaitEvent(b.st_tail, b.tail_fork, 0), "tail fork wait");
+            moe_cache_tail(w.ec, b.cache_list, b.st_tail, dp::tail(c));
         }
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         if (unsigned long long* t = tail_run ? dp::tail(c) : nullptr) dp_stamp(t + 2, 1, b.st);
         dp::mark(c, NL, dp::S_RING, b.st);
         if (tail_run) {
-            ck(cudaEventRecord(b.tail_join, b.st2), "tail join");
+            ck(cudaEventRecord(b.tail_join, b.st_tail), "tail join");
             ck(cudaStreamWaitEvent(b.st, b.tail_join, 0), "tail join wait");
             if (unsigned long long* t = dp::tail(c)) dp_stamp(t + 3, 1, b.st);
         }
