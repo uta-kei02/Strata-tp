@@ -115,6 +115,15 @@ struct ExpertCache {
     int arena_pool = -1;
     int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
+    // The L1 cache's own five bars. They used to be literals inside the plan (moe.cuh); the ruler's ffn_sub row made
+    // the copies they cause worth 1.56 ms a window, so they have to be re-tuned without a rebuild. model.cpp reads
+    // FNX_SWAP_MIN_SC / FNX_SWAP_SEED / FNX_SWAP_COOL / FNX_GRAV_BASE / FNX_GRAV_STREAK into these, and the default
+    // of each is the literal it replaces - unset, every one of them means exactly what it did before.
+    int swap_min_sc = 64;                // FNX_SWAP_MIN_SC: the coldest victim still counts as serving, so the swap stops
+    int swap_seed = 192;                 // FNX_SWAP_SEED: the starting score of an expert that just took a slot
+    int swap_cool = 32;                  // FNX_SWAP_COOL: the warmth left to the expert a slot just gave up
+    int grav_base = 80;                  // FNX_GRAV_BASE: the score one firing adds to the expert that fired
+    int grav_streak = 60;                // FNX_GRAV_STREAK: the extra for a firing that met the last one in the mask
 };
 
 struct LayerW {

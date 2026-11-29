@@ -441,6 +441,25 @@ struct Up {
         const int sw_cap = (cp_env && *cp_env) ? std::max(1, std::atoi(cp_env)) : 2;
         const int none[EC_POOLS + 4] = {0, 0, 0, 0, 0, sw_thresh, sw_cap, 0};
         ec.lent = put<int>(none, sizeof none);
+        // The plan's five bars (model.hpp). The ruler's ffn_sub row made the copies they cause worth 1.56 ms a window,
+        // so they are re-tunable without a rebuild; every default is the literal the plan used to carry, so a run that
+        // sets none of them plans the same slots in the same order and prints nothing it did not print before. They
+        // are struct fields rather than more lent[] slots because the plan reads them as bars, not as counts.
+        auto bar = [](const char* name, int def, bool* set) {
+            const char* v = std::getenv(name);
+            if (!(v && *v)) return def;
+            if (set) *set = true;
+            return std::max(0, std::atoi(v));
+        };
+        bool bar_set = false;
+        ec.swap_min_sc = bar("FNX_SWAP_MIN_SC", 64, &bar_set);
+        ec.swap_seed = bar("FNX_SWAP_SEED", 192, &bar_set);
+        ec.swap_cool = bar("FNX_SWAP_COOL", 32, &bar_set);
+        ec.grav_base = bar("FNX_GRAV_BASE", 80, &bar_set);
+        ec.grav_streak = bar("FNX_GRAV_STREAK", 60, &bar_set);
+        if (bar_set)
+            std::fprintf(stderr, "fnx: l1 cache bars: min_sc %d, seed %d, cool %d, grav %d plus %d (a bar left unset keeps its default)%c",
+                         ec.swap_min_sc, ec.swap_seed, ec.swap_cool, ec.grav_base, ec.grav_streak, 10);
         for (int l = 0; l < NL; ++l) {
             c.L[(size_t) l].gu_e.ep = ec.ep_gu + (size_t) l * NEXP;
             c.L[(size_t) l].down_e.ep = ec.ep_dn + (size_t) l * NEXP;
@@ -2011,7 +2030,10 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 944, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Grown by the cache's five bars (ExpertCache, model.hpp): tuning values the loader reads from the environment in
+// every process, not addresses a worker has to be told about - so they join neither card_fields nor the image, and
+// this size only records that the holder's picture of a card is twenty-four bytes wider than it was.
+static_assert(sizeof(CardW) == 968, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

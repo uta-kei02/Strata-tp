@@ -1965,10 +1965,20 @@ void moe_cache_defer(int layer, size_t gu_stride, size_t dn_stride, const Expert
 void moe_cache_tail(const ExpertCache& ec, const int* list, void* st, unsigned long long* tail_ctr) {
     cudaStream_t s = (cudaStream_t) st;
     if (NL <= 1) return;
+    // FNX_TAIL_BLOCKS: how wide this one deferred grid spreads over the layers' listings. The copy walks each layer's
+    // list grid-stride and publishes from one block per layer, so every width from one block up lands the same bytes
+    // in the same slots in the same order - what the width buys is only how much of the machine the copies take, and
+    // beside them sits the window's head. Measured with the widest grid, that head itself went from 0.64 ms to 1.99:
+    // the copies were competing for the launch, not hiding behind it. Default 8, clamped to 1..64, the layer
+    // dimension untouched either way.
+    static const int tail_blocks = []() {
+        const long long v = env_int("FNX_TAIL_BLOCKS", 8);
+        return (int) (v < 1 ? 1 : (v > 64 ? 64 : v));
+    }();
     // the ruler, on the very stream the tail runs on: its own two stamps bracket the copies, and its two counters
     // ride in the copy grid. A null buffer launches nothing and costs the grid one test per block.
     if (tail_ctr) dp_stamp(tail_ctr, 1, s);
-    k_cache_copy_tail<<<dim3(64, NL - 1), 256, 0, s>>>(ec, list, CACHE_LSTRIDE, tail_ctr ? tail_ctr + 4 : nullptr);
+    k_cache_copy_tail<<<dim3(tail_blocks, NL - 1), 256, 0, s>>>(ec, list, CACHE_LSTRIDE, tail_ctr ? tail_ctr + 4 : nullptr);
     k_dmz_commit_tail<<<dim3(1, NL - 1), 32, 0, s>>>(ec, list, CACHE_LSTRIDE);
     if (tail_ctr) dp_stamp(tail_ctr + 1, 1, s);
     ck_launch("moe_cache_tail");
@@ -2457,16 +2467,20 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     // lands the same rows, and nobody reads them until the counter this launch publishes), and the worker and the
     // tier still only ever look at the box after that counter, which the kernel bumps behind a system fence once
     // the lists are whole. Off, the rows go back to the kernel's own way out and every number means what it did.
-    static const bool box_dma = env_int("FNX_BOX_DMA", 1) != 0;
+    // Off is the default now: the measured round paid 1.11 ms (card 1 1.21) of copy engine for rows the kernel had
+    // been carrying for free, and the ruler's last column did not fall with them - the two together made it a loss,
+    // so the rows were never the milliseconds there. The three-way split of that column (moe.cuh) says what is.
+    static const bool box_dma = env_int("FNX_BOX_DMA", 0) != 0;
     if (d_cpu_box != nullptr && box_dma) {
         ck(cudaMemcpyAsync(&d_cpu_box->x_in[0], x, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, s), "router box rows");
         if (l2_map && xq_rows)
             ck(cudaMemcpyAsync(&d_cpu_box->x_q8[0], xq_rows, (size_t) T * q8_1_bytes(N), cudaMemcpyDeviceToHost, s), "router box q8");
     }
     // FNX_DEC_PROF: where the box's rows landed, so the ruler's router columns can tell the copy engine from the
-    // kernel's own writes. The mark runs whether or not the copies did: with the copies off it is the launch gap
-    // alone and the rows stay charged to pinned_split, where they always were (dec_prof.hpp).
-    if (prof) dp_stamp(prof + 3, 1, s);
+    // kernel's own writes. With the copies off the mark is not taken either: a stamp node of its own is a launch
+    // between two real ones, and 48 of them per window showed up as 0.18 ms of nothing at all. Off, the rows stay
+    // charged to pinned_split, where they always were, and dec_prof.hpp folds the column to zero.
+    if (prof && box_dma) dp_stamp(prof + 3, 1, s);
 #define FNX_RR(t) \
     k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, \
                                                   d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap, box_dma ? 1 : 0, prof)

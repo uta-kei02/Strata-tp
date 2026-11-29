@@ -23,9 +23,12 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         if (lane == 0) list[0] = 0;
         return;
     }
-    // FNX_SWAP_THRESH lands in ec.lent[EC_POOLS + 1] (model.cpp) but the gravity plan below keeps its own fixed bars:
-    // promote at score 255, and protect a serving slot while the coldest victim is still at score 64 or above. The
-    // threshold is not read on purpose, so a tuning knob is never mistaken for behavior (docs: not in effect).
+    // FNX_SWAP_THRESH lands in ec.lent[EC_POOLS + 1] (model.cpp) and still is not read here. The gravity plan below
+    // keeps five bars of its own: promote at score 255, and stand down while the coldest victim is still at its bar
+    // (64 unless the knob says otherwise). Those five now travel in the struct, model.cpp having read the knobs into
+    // it, and each one's default is the literal that used to stand here - unset, the plan lists the same slots in the
+    // same order, byte for byte. The threshold remains unread on purpose, so a tuning knob is never mistaken for
+    // behavior (docs: not in effect).
     const int swap_cap = ec.lent[EC_POOLS + 2];
     int* freq = ec.slot_of + NL * NEXP;
 
@@ -50,9 +53,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     if (lane < 16) step_mask[lane] = 0u;
     __syncwarp();
 
-    // 単発発火は +80、前ステップの64Bマスクにも居た連続発火は +140 (3連続で 80->210->255 到達)
-    const int base_grav = 80;
-    const int streak_bonus = 60;
+    // 単発発火は +grav_base、前ステップの64Bマスクにも居た連続発火は +grav_streak（既定 80 / 60 なので 3連続で
+    // 80->210->255 到達）。2 つの bar は ec 越し（model.cpp が env を読み、既定は以前の literals と同一）。
+    const int base_grav = ec.grav_base;
+    const int streak_bonus = ec.grav_streak;
 
     // job に重複が無い（1 job = 1 distinct expert、kernels.hpp の Job は job ごとに 1 個）ので、job を warp で
     // 分担してもどの lane も触る cell（freq[g] と ec.ref[s]）は重複しない。重なるのは step_mask の共有 word だけ
@@ -134,20 +138,21 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 victim = ovic;
             }
         }
-        // 最も冷えている1軍でもスコア64以上（直近約10ステップ以内に稼働）なら現役とみなして入れ替えを中止。
+        // 最も冷えている1軍でもスコア swap_min_sc 以上（既定 64 = 直近約10ステップ以内に稼働）なら現役とみなして
+        // 入れ替えを中止。
         // reduce 済みなので victim も min_sc も全 lane で同一 = 以下の分岐が warp を分裂させず、k も全 lane で
         // 同じ回数進む（上の shuffle は全 lane が同じ周回数で出会う必要がある）。
-        if (victim < 0 || min_sc >= 64) break;
+        if (victim < 0 || min_sc >= ec.swap_min_sc) break;
 
         if (const int o = ec.owner[victim]; o >= 0) {
             ec.slot_of[o] = -1;
             ec.ep_gu[o] = ec.host_gu[o];
             ec.ep_dn[o] = ec.host_dn[o];
-            freq[o] = 32; // 退避した元1軍も完全0にはせず余熱を残す
+            freq[o] = ec.swap_cool; // 退避した元1軍も完全0にはせず余熱（既定 32）を残す
         }
         ec.owner[victim] = -2;
         ec.ref[victim] = 2;
-        freq[g] = 192; // 昇格した新1軍に初期保護スコア192を付与
+        freq[g] = ec.swap_seed; // 昇格した新1軍に初期保護スコア（既定 192）を付与
         // 上の更新は全 lane が同じ cell へ同じ値を書く（同一 warp 内なので 1 命令に集約され、lane 間の可視性問題
         // は起きない）。list は 1 本なので lane 0 に書かせる。
         if (lane == 0) list[1 + k] = (victim << 16) | (g & 0xffff);
@@ -437,12 +442,22 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
     __syncthreads();
     if ((s_n_miss > 0 || s_n_l2 > 0) && e == 0) {
+        // FNX_DEC_PROF, one stage deeper still: the report's pinned_split column runs from the end of the plan to the
+        // next node of the stream, and the measurements said the bytes are not in it - with the activation rows moved
+        // to the copy engine and the shared expert unbundled from the router, the column did not move at all. So the
+        // last stretch is cut into three here: pin_write up to the fence (the lists and, on the old road, the rows),
+        // pin_fence for the system fence and the two counters themselves, and pin_exit from the counter to that next
+        // node - which is the kernel retiring plus the stamp node's own start, so a big pin_exit means the block is
+        // still finishing work, not crossing the link. Layers with no picks never reach this brace: the report then
+        // charges the whole column to pin_write, so the three still add up to it either way (dec_prof.hpp).
+        if (prof) FNX_DP_NOW(prof[4]);
         // One system fence, in front of the counters. Everything the workers read was written above the barrier
         // above, and nothing after this point is written into the box - so the second fence the old code paid for
         // had nothing left to order, and it sat on the critical path of every layer that has picks.
         __threadfence_system();
         if (s_n_miss > 0) d_cpu_box->req_seq = d_cpu_box->req_seq + 1ULL;
         if (s_n_l2 > 0) d_cpu_box->l2_req_seq = d_cpu_box->l2_req_seq + 1ULL;
+        if (prof) FNX_DP_NOW(prof[5]);
     }
 }
 

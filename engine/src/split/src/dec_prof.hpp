@@ -30,7 +30,7 @@
 //   - Only the window path (verify) stamps; a batched step's graphs never write the buffer, and collect() reads it
 //     right after that window's own streams have synchronized, so what it prints is the window that just ran.
 //
-// One report is nine lines, every FNX_DEC_PROF_EVERY windows (200 by default), read-and-cleared as it is printed:
+// One report is ten lines, every FNX_DEC_PROF_EVERY windows (200 by default), read-and-cleared as it is printed:
 //
 //   fnx: decprof: <n> windows over <s>: wall = embed + launch, gpu, each card and the skew, the draft's share
 //   fnx: decprof: card 0 ms per window: the twelve stretches, and how much of the card's own time they explain
@@ -39,9 +39,11 @@
 //     copied into its slots in line (its own last layer) while that window was running
 //   fnx: decprof: card 0 cache tail ms per window: the listings the same cache deferred to one grid beside the head,
 //     what that grid moved, and what its join still leaves waiting on this card's stream (FNX_CACHE_TAIL)
-//   fnx: decprof: card 0 router_sub ms per window: this window's activation rows moved by the copy engine, then the
-//     router's one serial block split three ways and the write into host memory with its fence behind it - the five
-//     summing to that row's router column (FNX_BOX_DMA)
+//   fnx: decprof: card 0 router_sub ms per window: what the copy engine moved (FNX_BOX_DMA, off by default after
+//     measurement, so the column reads zero), then the router's one serial block split three ways and the write into
+//     host memory with its fence behind it - the five summing to that row's router column
+//   fnx: decprof: card 0 pinned_split ms per window: that last column cut open from inside the block - the writes
+//     to the mapped box, the one system fence that publishes them, and the block retiring behind it
 //   fnx: decprof: by window size: what a window of T rows costs, so a T=4 round is not averaged into a T=6 one
 #ifndef SPLIT_DEC_PROF_HPP
 #define SPLIT_DEC_PROF_HPP
@@ -70,14 +72,16 @@ namespace dp {
 //   own launch and take its one serial block apart: 18 is stamped in the stream right behind the copy engine's move
 //   of this layer's activation rows into the pinned box, 15 after the logits (and the fused shared expert's gate
 //   part) are done, 16 after the job list, 17 after the cache plan; what is left up to mark 11 is the write into
-//   host memory and its fence. The head keeps the two slots after the last layer's stride, and the window's deferred
-//   L1 cache copies the six after those.
-constexpr int STRIDE = 19;   // the slots a layer times or counts, plus one left over
+//   host memory and its fence, and 19 / 20 cut that last stretch open from inside (in front of the system fence,
+//   and right behind the two counters that wake the workers). The head keeps the two slots after the last layer's
+//   stride, and the window's deferred L1 cache copies the six after those.
+constexpr int STRIDE = 21;   // the slots a layer times or counts, plus one left over
 constexpr int SLOTS = NL * STRIDE + 8;
 constexpr int S_ATT = 0, S_RING = 1, S_FFN = 2, S_GU = 3, S_DN = 4, S_MERGE = 5, S_END = 9;
 constexpr int S_SUB_HC = 10, S_SUB_ROUTER = 11, S_SUB_TAIL = 12;
 constexpr int S_COPY = 13, S_COPY_BYTES = 14;
 constexpr int S_R_DMA = 18, S_R_GEMV = 15, S_R_TOPK = 16, S_R_PLAN = 17;
+constexpr int S_R_FENCE = 19, S_R_SEQ = 20;   // inside the last block, around the one system fence and its counters
 constexpr int HEAD0 = NL * STRIDE, HEAD1 = NL * STRIDE + 1;
 // The deferred copies' six: the copies begun, the copies done, the window's stream reaching their join, that join
 // letting go, and the two counters the one copy grid adds. Only the last layer of a window still copies in line, so
@@ -89,7 +93,7 @@ constexpr int TAIL0 = NL * STRIDE + 2;
 // copies' six sit past those. The compile checks all three ranges, so a wider window or a deeper split can only
 // break loudly, never by two stretches quietly reading each other's clock.
 static_assert(S_END < STRIDE && S_SUB_HC < STRIDE && S_SUB_TAIL < STRIDE && S_COPY + 1 < STRIDE && S_R_DMA < STRIDE
-              && S_R_GEMV < STRIDE && S_R_PLAN < STRIDE,
+              && S_R_GEMV < STRIDE && S_R_PLAN < STRIDE && S_R_FENCE < STRIDE && S_R_SEQ < STRIDE,
               "every slot a layer stamps or counts must fit inside one layer's stride");
 static_assert(HEAD1 < SLOTS && TAIL0 + 5 < SLOTS, "the head's two stamps and the tail's six must fit past the last layer");
 
@@ -134,6 +138,19 @@ enum { RS_DMA = 0, RS_GEMV, RS_TOPK, RS_PLAN, RS_PIN, NRS };
 inline const char* rs_name(int s) {
     static const char* const n[NRS] = {"box_dma", "gemv", "topk_jobs", "cache_plan", "pinned_split"};
     return s >= 0 && s < NRS ? n[s] : "?";
+}
+
+// The last of those five, opened one stage further. The measurements moved the activation rows to the copy engine and
+// the shared expert out of the router's launch, and this column did not move by a hair - so whatever it is, it is not
+// the bytes. pin_write is everything up to the one system fence, pin_fence is that fence together with the two
+// counters that wake the worker and the tier, and pin_exit is the block retiring behind them: its own end, plus the
+// start of the stream node that marks it. A layer with no picks never reaches the fence, and its whole column is
+// charged to pin_write, so the three add up to pinned_split whichever way the run went.
+enum { RP_WRITE = 0, RP_FENCE, RP_EXIT, NRP };
+
+inline const char* rp_name(int s) {
+    static const char* const n[NRP] = {"pin_write", "pin_fence", "pin_exit"};
+    return s >= 0 && s < NRP ? n[s] : "?";
 }
 
 inline bool on() {
@@ -231,6 +248,7 @@ struct Counters {
     std::atomic<long long> seg_ns[NSEG][NCARD];
     std::atomic<long long> sub_ns[NSUB][NCARD];  // router_shexp taken apart: the four that sum to it
     std::atomic<long long> rs_ns[NRS][NCARD];    // the router's launch taken apart: the four that sum to its column
+    std::atomic<long long> rp_ns[NRP][NCARD];    // pinned_split taken apart: the three that sum to its column
     std::atomic<long long> copy_n[NCARD];        // experts the L1 cache listed into its slots, per card
     std::atomic<long long> copy_bytes[NCARD];    // and the bytes those listings add up to
     std::atomic<long long> tail_ns[NCARD];       // the deferred copies themselves, run beside the head
@@ -239,6 +257,7 @@ struct Counters {
     std::atomic<long long> bad{0};            // windows with a stamp that ran backwards or absurdly far: skipped
     std::atomic<long long> sub_bad{0};        // same for the four sub marks only: the twelve are still printed
     std::atomic<long long> rs_bad{0};         // same for the router's four only: everything else is still printed
+    std::atomic<long long> rp_bad{0};         // same for the three pinned marks only: the rows above stay printed
     std::atomic<long long> tn[MAXT + 1];      // windows per T, and what a window of that T cost
     std::atomic<long long> tgpu_ns[MAXT + 1];
 };
@@ -307,6 +326,14 @@ inline void collect() {
             }
             detail::add(k.rs_ns[which][c], ns);
         };
+        bool rp_dirty = false;
+        auto foldrp = [&](int which, long long ns) {
+            if (!detail::ok_span(ns)) {
+                rp_dirty = true;
+                return;
+            }
+            detail::add(k.rp_ns[which][c], ns);
+        };
         for (int l = 0; l < NL; ++l) {
             const unsigned long long* m = h + (size_t) l * STRIDE;
             fold(SEG_ATT, (long long) (m[S_RING] - m[S_ATT]));
@@ -327,13 +354,23 @@ inline void collect() {
             foldsub(SUB_TAIL, (long long) (m[S_SUB_TAIL] - m[S_SUB_ROUTER]));
             foldsub(SUB_CACHE, (long long) (m[S_GU] - m[S_SUB_TAIL]));
             // one stage deeper inside the router's launch, and the five sum to SUB_ROUTER just above. The copy
-            // engine's move of the activation rows is marked in the stream in front of the launch (FNX_BOX_DMA),
-            // so the rows land in box_dma on that road and stay charged to pinned_split on the old one.
-            foldrs(RS_DMA, (long long) (m[S_R_DMA] - m[S_SUB_HC]));
-            foldrs(RS_GEMV, (long long) (m[S_R_GEMV] - m[S_R_DMA]));
+            // engine's mark is not taken at all when the copies are off (the default): a stamp node of its own
+            // between two real launches cost 0.18 ms a window, so the column reads zero and the rows stay where
+            // they always were - charged to pinned_split, exactly as before the copy engine existed.
+            const unsigned long long dma = m[S_R_DMA] ? m[S_R_DMA] : m[S_SUB_HC];
+            foldrs(RS_DMA, (long long) (dma - m[S_SUB_HC]));
+            foldrs(RS_GEMV, (long long) (m[S_R_GEMV] - dma));
             foldrs(RS_TOPK, (long long) (m[S_R_TOPK] - m[S_R_GEMV]));
             foldrs(RS_PLAN, (long long) (m[S_R_PLAN] - m[S_R_TOPK]));
             foldrs(RS_PIN, (long long) (m[S_SUB_ROUTER] - m[S_R_PLAN]));
+            // the last column above, cut into three from inside the block (moe.cuh). A layer with no picks never
+            // reaches the fence, and then the whole column is charged to pin_write: the three sum to pinned_split
+            // whichever way the run went, so a missing mark cannot make the row lie.
+            const bool p3 = m[S_R_FENCE] != 0ULL && m[S_R_SEQ] != 0ULL && m[S_R_SEQ] >= m[S_R_FENCE]
+                            && m[S_R_FENCE] >= m[S_R_PLAN];
+            foldrp(RP_WRITE, p3 ? (long long) (m[S_R_FENCE] - m[S_R_PLAN]) : (long long) (m[S_SUB_ROUTER] - m[S_R_PLAN]));
+            foldrp(RP_FENCE, p3 ? (long long) (m[S_R_SEQ] - m[S_R_FENCE]) : 0LL);
+            foldrp(RP_EXIT, p3 ? (long long) (m[S_SUB_ROUTER] - m[S_R_SEQ]) : 0LL);
             // the cache copy kernel counted these into the layer's two slots; they are counts and bytes, not times
             detail::add(k.copy_n[c], (long long) m[S_COPY]);
             detail::add(k.copy_bytes[c], (long long) m[S_COPY_BYTES]);
@@ -352,6 +389,7 @@ inline void collect() {
         if (dirty) detail::add(k.bad, 1);
         if (sub_dirty) detail::add(k.sub_bad, 1);
         if (rs_dirty) detail::add(k.rs_bad, 1);
+        if (rp_dirty) detail::add(k.rp_bad, 1);
         // a stamp overwrites itself every window, a counter does not: the buffer is handed back to zero here. The
         // streams have all synchronized by the time collect() runs, so one fill of the whole buffer is both cheap and
         // in no danger of racing the next window.
@@ -377,17 +415,19 @@ inline void report_maybe() {
     if (!on()) return;
     Counters& k = ctr();
     if (k.n.load(std::memory_order_relaxed) < every()) return;
-    const long long n = take(k.n), origin = take(k.origin), bad = take(k.bad), sub_bad = take(k.sub_bad), rs_bad = take(k.rs_bad);
+    const long long n = take(k.n), origin = take(k.origin), bad = take(k.bad), sub_bad = take(k.sub_bad),
+                    rs_bad = take(k.rs_bad), rp_bad = take(k.rp_bad);
     const long long dn = n > 0 ? n : 1;
     const long long wall = take(k.wall_ns), embed = take(k.embed_ns), gpu = take(k.gpu_ns), launch = take(k.launch_ns);
     const long long draft = take(k.draft_ns), draft_gpu = take(k.draft_gpu_ns);
-    long long card_c[NCARD], seg[NSEG][NCARD], sub[NSUB][NCARD], rs[NRS][NCARD], cp_n[NCARD], cp_b[NCARD];
+    long long card_c[NCARD], seg[NSEG][NCARD], sub[NSUB][NCARD], rs[NRS][NCARD], rp[NRP][NCARD], cp_n[NCARD], cp_b[NCARD];
     long long tl_n[NCARD], tl_b[NCARD], tl_ns[NCARD], tn[MAXT + 1], tgpu[MAXT + 1];
     for (int c = 0; c < NCARD; ++c) {
         card_c[c] = take(k.card_ns[c]);
         for (int s = 0; s < NSEG; ++s) seg[s][c] = take(k.seg_ns[s][c]);
         for (int s = 0; s < NSUB; ++s) sub[s][c] = take(k.sub_ns[s][c]);
         for (int s = 0; s < NRS; ++s) rs[s][c] = take(k.rs_ns[s][c]);
+        for (int s = 0; s < NRP; ++s) rp[s][c] = take(k.rp_ns[s][c]);
         cp_n[c] = take(k.copy_n[c]);
         cp_b[c] = take(k.copy_bytes[c]);
         tl_n[c] = take(k.tail_n[c]);
@@ -460,6 +500,23 @@ inline void report_maybe() {
                       "leaves cache_plan and pinned_split behind for the shorter way out, unreadable %lld",
                       fmt("%.2f", to_ms(all) / dn).c_str(), fmt("%.2f", to_ms(sub[SUB_ROUTER][c]) / dn).c_str(), rs_bad);
         std::fprintf(stderr, "%s%c", rbuf, 10);
+    }
+    // and the last of those five, cut open from inside the block: the writes the block makes to the mapped box, the
+    // one system fence that publishes them, and the block retiring behind that fence. The fence is a whole GPU L2
+    // flush over PCIe, so if it is the big one the way out is to stop publishing per layer, not to write less.
+    for (int c = 0; c < NCARD; ++c) {
+        char pbuf[640];
+        long long all = 0;
+        for (int s = 0; s < NRP; ++s) all += rp[s][c];
+        int off = std::snprintf(pbuf, sizeof pbuf, "fnx: decprof: card %d pinned_split ms per window:", c);
+        for (int s = 0; s < NRP && off > 0 && off < (int) sizeof pbuf - 40; ++s)
+            off += std::snprintf(pbuf + off, sizeof pbuf - off, " %s=%s", rp_name(s), fmt("%.2f", to_ms(rp[s][c]) / dn).c_str());
+        std::snprintf(pbuf + (off > 0 ? off : 0), sizeof pbuf - (off > 0 ? off : 0),
+                      " | the three sum to %s of that card's pinned_split of %s ms; pin_fence is the one system fence "
+                      "and the two counters, pin_exit the block retiring behind them plus the start of the node that "
+                      "marks it, and a layer with no picks leaves the whole column in pin_write, unreadable %lld",
+                      fmt("%.2f", to_ms(all) / dn).c_str(), fmt("%.2f", to_ms(rs[RS_PIN][c]) / dn).c_str(), rp_bad);
+        std::fprintf(stderr, "%s%c", pbuf, 10);
     }
     // the copies this window's cache deferred, last of all: they ran on the second stream beside the head, so their
     // own milliseconds never sit in head or gap - only what their join still holds back shows there, and that is the

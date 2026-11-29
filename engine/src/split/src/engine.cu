@@ -208,7 +208,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
-        ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
+        // FNX_CACHE_TAIL: the deferred L1 cache copies ride this stream beside the window's head. Least priority is a
+        // hint and never a contract: measured with the widest copy grid the head itself went from 0.64 ms to 1.99 ms
+        // beside them, so the copies have to lose any fight over a launch rather than win it. A driver with no
+        // priority range, or one that refuses the request, gets exactly the stream that ran before (dec_prof.hpp).
+        int pri_lo = 0, pri_hi = 0;
+        if (cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi) != cudaSuccess || pri_lo == pri_hi
+            || cudaStreamCreateWithPriority(&b->st2, cudaStreamNonBlocking, pri_lo) != cudaSuccess)
+            ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
         own_stream(b->st2);
         ck(cudaEventCreateWithFlags(&b->fork, cudaEventDisableTiming), "event");
         own_event(b->fork);
