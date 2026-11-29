@@ -170,7 +170,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
                                                             const ExpertCache ec, int layer, int* list, const ShexpUp su,
                                                             CpuMoeBox* d_cpu_box, const char* __restrict__ l2_map,
                                                             const unsigned char* __restrict__ xq_rows, int l2_cap,
-                                                            unsigned long long* prof) {
+                                                            int box_dma, unsigned long long* prof) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -384,7 +384,10 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
             po[s] = jb.out[s];
         }
     }
-    if (s_n_miss > 0) {
+    // box_dma（kernels.cu の router_route）が立つ時、この行は起動より前に copy engine が box へ届ている。block 全体
+    // に配っても同じ byte 列になるだけで、細切れの PCIe 書込を 1 launch の前に直列に置く時間が消えない。なのでここは
+    // 素通りする。barrier の位置と数、そしてこの先唯一の system fence（下）は一切動かさない。
+    if (!box_dma && s_n_miss > 0) {
         // Sixteen bytes at a time where both ends allow it: this is the window's own activation, so a whole row per
         // token crosses the link every layer, and a word per thread from one block never gets enough of them into
         // the air to cover the latency. Every model's row is a whole number of float4s (static_assert below); the
@@ -417,7 +420,9 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     // gate|up and down kernels the cards run on the same bytes; only the window's rows, and only for a round that
     // has picks of its own. The rows and the misses are both written before the single counter bump below, so a
     // worker woken by that counter sees both lists whole.
-    if (s_n_l2 > 0 && xq_rows) {
+    // ... and with box_dma the tier's rows crossed the link by the copy engine before this launch, which is the same
+    // bytes earlier in the stream: the counter below still comes after everything the tier reads.
+    if (!box_dma && s_n_l2 > 0 && xq_rows) {
         constexpr int WROW = (int) (q8_1_bytes(N) / 4);   // one activation row, as words
         if (WROW % 4 == 0 && ((((uintptr_t) &d_cpu_box->x_q8[0] | (uintptr_t) xq_rows) & 15u) == 0)) {
             constexpr int WQ4 = (int) (q8_1_bytes(N) / 16);   // one activation row, as 16-byte chunks

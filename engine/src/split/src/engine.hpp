@@ -415,8 +415,10 @@ private:
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     // prof: FNX_DEC_PROF's stamp slots for this layer (dec_prof.hpp); null keeps the half exactly as it was
+    // full_window: false for a half that is not part of a full NL-layer window (the drafter's own layer), so the
+    // FNX_CACHE_TAIL deferral below never keys off a layer index that came from another model's array
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
-                  unsigned long long* prof = nullptr);
+                  unsigned long long* prof = nullptr, bool full_window = true);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs

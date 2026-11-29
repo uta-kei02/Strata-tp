@@ -214,6 +214,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         own_event(b->fork);
         ck(cudaEventCreateWithFlags(&b->join, cudaEventDisableTiming), "event");
         own_event(b->join);
+        // FNX_CACHE_TAIL: the same shape of fork and join, kept apart from the shared expert's pair so a layer that
+        // forks for its shared expert and a window that forks for its cache copies never wait on each other. Made
+        // here, before any graph is captured, because an event created inside a capture cannot be waited on by one.
+        ck(cudaEventCreateWithFlags(&b->tail_fork, cudaEventDisableTiming), "event");
+        own_event(b->tail_fork);
+        ck(cudaEventCreateWithFlags(&b->tail_join, cudaEventDisableTiming), "event");
+        own_event(b->tail_join);
         ck(cudaEventCreate(&b->ev0), "event");
         own_event(b->ev0);
         ck(cudaEventCreate(&b->ev1), "event");
@@ -256,7 +263,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             b->dense[T] = dalloc<Job>(1);
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
-        if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P);
+        // one row per layer plus the row a layer that still copies inline uses, so every listing the window planned
+        // survives until the tail runs beside the head (FNX_CACHE_TAIL, kernels.hpp)
+        if (w.ec.n_slots) b->cache_list = dalloc<int>((size_t) (NL + 1) * CACHE_LSTRIDE);
         b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
@@ -1310,7 +1319,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
-                      unsigned long long* prof) {
+                      unsigned long long* prof, bool full_window) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     if (prof) dp_stamp(prof + dp::S_FFN, 1, b.st);
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
@@ -1334,8 +1343,15 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
+    // FNX_CACHE_TAIL: the copies a layer's plan reserves wait until the window is done with the hyper-connections,
+    // and run beside the head instead (kernels.hpp). Every layer keeps a row of its own until then; the layer that
+    // still copies inline - the window's last, right before its own gate|up - uses the spare row after them. What the
+    // plan reserves is the slot itself, in the tables, so waiting changes nothing for the layers that follow.
+    static const bool cache_tail = env_int("FNX_CACHE_TAIL", 1) != 0;
+    const bool defer = cache_tail && full_window && live && lyr < NL - 1;
+    int* const list_row = (live && b.cache_list) ? b.cache_list + (size_t) (defer ? lyr : NL) * CACHE_LSTRIDE : b.cache_list;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box,
+                 lyr, list_row, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box,
                  b.l2_dec_map, b.l2_dec_on ? b.xq : nullptr, l2::dec::cap(),
                  prof ? prof + dp::S_R_GEMV : nullptr);
     // FNX_DEC_PROF: the router's own launch is behind it; a fused shared expert rode in with it, a non-fused one was
@@ -1355,9 +1371,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
         if (prof) dp_stamp(prof + dp::S_SUB_TAIL, 1, b.st);
-        if (live)
-            moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs,
-                      dp::copy_ctr(prof));
+        if (live) {
+            if (defer)
+                moe_cache_defer(l, L.gu_e_stride, L.down_e_stride, w.ec, list_row, b.st,
+                                plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+            else
+                moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, list_row, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs,
+                          dp::copy_ctr(prof));
+        }
     }
     if (prof) dp_stamp(prof + dp::S_GU, 1, b.st);
     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
@@ -1446,9 +1467,25 @@ void Engine::enqueue(int T, bool dumps) {
     each([&](int c, CardBuf& b, const CardW& w) {
         dp::mark(c, NL, dp::S_ATT, b.st);
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        // FNX_CACHE_TAIL: this read is the window's last hyper-connection, so forking here keeps the deferred copies
+        // beside no hc_read and no hc_write at all (hc.cuh:12 - nothing else may run on the card during a read). The
+        // join below is where the window's own stream picks them up, which is before anything else can reach one.
+        static const bool cache_tail = env_int("FNX_CACHE_TAIL", 1) != 0;
+        const bool tail_run = cache_tail && NL > 1 && cache_live() && b.cache_list && w.ec.n_slots;
+        if (tail_run) {
+            ck(cudaEventRecord(b.tail_fork, b.st), "tail fork");
+            ck(cudaStreamWaitEvent(b.st2, b.tail_fork, 0), "tail fork wait");
+            moe_cache_tail(w.ec, b.cache_list, b.st2, dp::tail(c));
+        }
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        if (unsigned long long* t = tail_run ? dp::tail(c) : nullptr) dp_stamp(t + 2, 1, b.st);
         dp::mark(c, NL, dp::S_RING, b.st);
+        if (tail_run) {
+            ck(cudaEventRecord(b.tail_join, b.st2), "tail join");
+            ck(cudaStreamWaitEvent(b.st, b.tail_join, 0), "tail join wait");
+            if (unsigned long long* t = dp::tail(c)) dp_stamp(t + 3, 1, b.st);
+        }
     });
     dd("result_norm", -1, cb_[0]->mixed, N);
 }
@@ -1520,7 +1557,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, nullptr, false); });
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
@@ -1605,7 +1642,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, nullptr, false); });
         df2_tap_window(l, T);
         ++call;
     }
@@ -1742,7 +1779,7 @@ void Engine::mtp_enqueue(int T) {
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, nullptr, false);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1806,7 +1843,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, nullptr, false);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];

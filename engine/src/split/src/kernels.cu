@@ -42,6 +42,13 @@ void ck_launch(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+// the copy engine's own error, in the same words as the launch check above. This file's wrappers never carried a
+// cuda call that could fail before the launch itself, so the check lives here rather than reaching for the engine's
+// (engine_common.cu) - a kernels-only build links without that file and stays buildable.
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -1896,6 +1903,76 @@ __global__ void __launch_bounds__(32) k_dmz_commit(ExpertCache ec, int p, const 
         }
     }
 }
+namespace {
+// FNX_CACHE_TAIL: the window's deferred listings, one grid. blockIdx.y is the layer; its own row of list0 (lstride
+// words wide, the same shape moe_cache hands one layer) holds its count and its packed expert/slot pairs. What each
+// expert moves is its pool's own gu plus down, so the bytes land exactly where this layer's k_cache_copy would have
+// put them - a layer that listed nothing moves nothing, and a slot that was given back in between is skipped here for
+// the same reason it was skipped there (the target fell below the pool's first slot).
+__global__ void __launch_bounds__(256) k_cache_copy_tail(ExpertCache ec, const int* list0, int lstride,
+                                                         unsigned long long* cnt) {
+    const int p = ec.pool_of[blockIdx.y];
+    const int* list = list0 + (size_t) blockIdx.y * (size_t) lstride;
+    const int n = list[0];
+    // one thread of one block per layer adds this layer's own listing; null, as every other caller leaves it, costs a test
+    if (cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0 && n > 0) {
+        atomicAdd(&cnt[0], (unsigned long long) n);
+        atomicAdd(&cnt[1], (unsigned long long) ((size_t) n * ec.slot_bytes[p]));
+    }
+    const size_t ug = ec.dn_off[p] / 16, per = ug + (ec.slot_bytes[p] - ec.dn_off[p]) / 16;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
+        const int k = (int) (i / per);
+        const size_t o = i % per;
+        const unsigned int packed = (unsigned int) list[1 + k];
+        const int g = (int) (packed & 0xffffu);
+        const int slot = (int) (packed >> 16);
+        const int target_slot = (slot > 0) ? slot : ec.slot_of[g];
+        if (target_slot < ec.s0[p]) continue;
+        char* at = ec.pool[p] + (size_t) (target_slot - ec.s0[p]) * ec.slot_bytes[p];
+        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
+        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+    }
+}
+// ... and the same publish as k_dmz_commit, one block per layer: only after these bytes is an expert's slot visible
+// to a router, so keeping it behind the copy grid is what makes the deferral mean nothing to the next window.
+__global__ void __launch_bounds__(32) k_dmz_commit_tail(ExpertCache ec, const int* list0, int lstride) {
+    const int p = ec.pool_of[blockIdx.y];
+    const int* list = list0 + (size_t) blockIdx.y * (size_t) lstride;
+    const int n = list[0];
+    for (int k = threadIdx.x; k < n; k += blockDim.x) {
+        const unsigned int packed = (unsigned int) list[1 + k];
+        const int g = (int) (packed & 0xffffu);
+        const int slot = (int) (packed >> 16);
+        if (slot >= ec.s0[p]) {
+            ec.owner[slot] = g;
+            ec.slot_of[g] = slot;
+            char* at = ec.pool[p] + (size_t) (slot - ec.s0[p]) * ec.slot_bytes[p];
+            ec.ep_gu[g] = at;
+            ec.ep_dn[g] = at + ec.dn_off[p];
+        }
+    }
+}
+}  // namespace
+// the plan alone, with moe_cache's own stride check (a layer whose experts are not its pool's size is a bug either way)
+void moe_cache_defer(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs,
+                     const int* njobs) {
+    const int p = ec.pool_of[layer];
+    if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
+        throw std::runtime_error("moe_cache_defer: the layer's experts are not its pool's size");
+    if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
+    ck_launch("moe_cache_defer");
+}
+void moe_cache_tail(const ExpertCache& ec, const int* list, void* st, unsigned long long* tail_ctr) {
+    cudaStream_t s = (cudaStream_t) st;
+    if (NL <= 1) return;
+    // the ruler, on the very stream the tail runs on: its own two stamps bracket the copies, and its two counters
+    // ride in the copy grid. A null buffer launches nothing and costs the grid one test per block.
+    if (tail_ctr) dp_stamp(tail_ctr, 1, s);
+    k_cache_copy_tail<<<dim3(64, NL - 1), 256, 0, s>>>(ec, list, CACHE_LSTRIDE, tail_ctr ? tail_ctr + 4 : nullptr);
+    k_dmz_commit_tail<<<dim3(1, NL - 1), 32, 0, s>>>(ec, list, CACHE_LSTRIDE);
+    if (tail_ctr) dp_stamp(tail_ctr + 1, 1, s);
+    ck_launch("moe_cache_tail");
+}
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs,
                const int* njobs, unsigned long long* copy_ctr) {
     const int p = ec.pool_of[layer];
@@ -2372,9 +2449,27 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     // a tier that cannot be sent this card's activation rows is a tier with no picks: without them it would compute
     // the wrong rows, and dropping the map instead leaves every pick on the paths that can answer it (l2_dec.hpp)
     if (l2_map && !xq_rows) l2_map = nullptr;
+    // FNX_BOX_DMA: the rows the host worker and the expert tier read out of the pinned box travel by the copy
+    // engine, in front of the launch below, instead of being hand-carried by the router's own threads. Those rows
+    // are this window's own activation, so a whole row per token per layer crossed the link one scalar at a time
+    // from a single block, never enough of them in the air to cover the latency - that was the ruler's last column.
+    // Nothing about the bytes changes: the copy is not gated on the picks (a layer whose picks all fell elsewhere
+    // lands the same rows, and nobody reads them until the counter this launch publishes), and the worker and the
+    // tier still only ever look at the box after that counter, which the kernel bumps behind a system fence once
+    // the lists are whole. Off, the rows go back to the kernel's own way out and every number means what it did.
+    static const bool box_dma = env_int("FNX_BOX_DMA", 1) != 0;
+    if (d_cpu_box != nullptr && box_dma) {
+        ck(cudaMemcpyAsync(&d_cpu_box->x_in[0], x, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, s), "router box rows");
+        if (l2_map && xq_rows)
+            ck(cudaMemcpyAsync(&d_cpu_box->x_q8[0], xq_rows, (size_t) T * q8_1_bytes(N), cudaMemcpyDeviceToHost, s), "router box q8");
+    }
+    // FNX_DEC_PROF: where the box's rows landed, so the ruler's router columns can tell the copy engine from the
+    // kernel's own writes. The mark runs whether or not the copies did: with the copies off it is the launch gap
+    // alone and the rows stay charged to pinned_split, where they always were (dec_prof.hpp).
+    if (prof) dp_stamp(prof + 3, 1, s);
 #define FNX_RR(t) \
     k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, \
-                                                  d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap, prof)
+                                                  d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap, box_dma ? 1 : 0, prof)
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;

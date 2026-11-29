@@ -31,6 +31,7 @@ struct CardBuf {
     cudaStream_t st;
     cudaStream_t st2;                 // the shared expert, beside the routed ones
     cudaEvent_t fork, join;
+    cudaEvent_t tail_fork, tail_join;  // FNX_CACHE_TAIL: the window's L1 cache copies, run beside the head (kernels.hpp)
     float *R, *mixed, *bo_a, *bo_f, *inj_a, *inj_f, *hcs;
     void* xq;   // q8_1 rows
     float *qkvz, *ab;

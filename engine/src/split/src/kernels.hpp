@@ -346,6 +346,17 @@ void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
                const int* njobs = nullptr, unsigned long long* copy_ctr = nullptr);
 void moe_cache_commit(int layer, const ExpertCache& ec, const int* list, void* st);
+// FNX_CACHE_TAIL: the same plan, but the copies and their commit wait until the window's last layer has its FFN done.
+// One row per layer in a buffer of NL + 1 of them (row NL is the scratch a layer that copies inline still needs), so
+// the whole window's listings survive until the tail runs beside the head instead of one layer at a time.
+constexpr int CACHE_LSTRIDE = 1 + MAXT * TOPK;
+// plan only (the caller's stream), with the same stride checks as moe_cache; the layer's row of the tail buffer is list
+void moe_cache_defer(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st,
+                     const Job* jobs = nullptr, const int* njobs = nullptr);
+// every deferred layer at once, on the caller's stream: one copy grid over the layers and one commit per layer. Layers
+// 0 .. NL-2 are theirs; the last layer still copies inline, because its own copies have to be in before its moe_gate_up.
+// tail_ctr (FNX_DEC_PROF, dec_prof.hpp): four stamps and two counters of its own, null costing nothing.
+void moe_cache_tail(const ExpertCache& ec, const int* list, void* st, unsigned long long* tail_ctr = nullptr);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
