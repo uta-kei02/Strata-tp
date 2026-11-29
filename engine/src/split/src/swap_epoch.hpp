@@ -71,14 +71,20 @@ inline long long mode() {
 // few points below the top of that band is the first sign it has started to miss. That sign is not subtle downstream
 // either: the wait for the rows the host worker had to answer instead (the ruler's wait_l3 column) jumps from its
 // warm two milliseconds to four. Lines placed near 65 or 40 of 100 - the shape a cold tier suggested - never saw
-// any of that band, so a run could sit at the longest section there is while the tier leaked. So the lines now sit
-// inside the band, one step above where the leak starts and one step below where it stops.
+// any of that band, so a run could sit at the longest section there is while the tier leaked. Pulling the lines up
+// into the top of the band was the other way to get this wrong: a healthy run's rate wobbles a few points of its own
+// accord between reads, so at 942 and 901 the stretch line was crossed about as often as it was held and the length
+// fell back to one window over and over. In one ruler 169 of the 200 windows moved experts, the wait for pulling
+// them came back at up to 1.30 ms, and the saving the sections buy was handed straight back. So HOLD now sits at the
+// level the fastest measured run settled above (90 of 100), DROP sits under the wobble a healthy run shows by
+// itself (82 of 100), and CRASH only fires where the rate has left the band for good (70 of 100): a new topic, not
+// one bad read.
 constexpr int Q10 = 1024;
 constexpr uint32_t EWMA_SHIFT = 4;  // one sixteenth of the way to the newest window, as an arithmetic shift
-constexpr int32_t HOLD_Q10 = 942;   // 942 of the 1024 rows came from the tier: the team is holding, stretch one
-constexpr int32_t DROP_Q10 = 901;   // 901 of them: the band is slipping, shorten again after two reads in a row
-constexpr int32_t CRASH_Q10 = 819;  // 819 of them: a new topic, so go back to every window at once
-// How far a section may stretch and how many reads in a row move it one step. The 41 of 1024 wide band between HOLD
+constexpr int32_t HOLD_Q10 = 922;   // 922 of the 1024 rows came from the tier: the team is holding, stretch one
+constexpr int32_t DROP_Q10 = 840;   // 840 of them: below the wobble of a healthy run, shorten after two reads
+constexpr int32_t CRASH_Q10 = 717;  // 717 of them: a new topic, so go back to every window at once
+// How far a section may stretch and how many reads in a row move it one step. The 82 of 1024 wide band between HOLD
 // and DROP moves nothing, so a rate sitting on either line cannot flap the length; a rate between them holds it.
 // A doubtful window cannot move it either: the smoother closes only a sixteenth of the distance per read, so a
 // window a few points out of the band shifts the number by a point or two, and crossing a line takes either a leak
