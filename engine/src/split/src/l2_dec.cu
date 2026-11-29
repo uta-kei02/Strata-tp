@@ -51,6 +51,18 @@ struct Card {
     DW dn_e[NL];
     size_t gu_stride[NL] = {}, dn_stride[NL] = {};
     size_t gs[NL] = {}, pre[NL] = {};    // open()'s per-layer numbers, kept so relayout() needs no Model
+    // FNX_L2_DEC_BATCH: one round of this card, held apart from the other card's round. Two cards' rounds of one
+    // window then ride the tier at the same time, so each owns its upload, its rows and its answer table - and its
+    // own stream, because waiting on the shared one for the first card is what made the second card's answer land a
+    // round late. All of it belongs to the tier, and either all of it exists or none of it does (Card::batch).
+    cudaStream_t bs = nullptr;
+    cudaEvent_t bev = nullptr;          // closes this card's round, so the worker waits on a round, not on a stream
+    Blob* bh = nullptr;                 // page-locked: this card's upload, reused only after its own event landed
+    Blob* bd = nullptr;                 // tier: this card's copy of it
+    void* bxq = nullptr;                // tier: this card's activation rows
+    float* bgu = nullptr;               // tier: [ROWS][2 * ffs]
+    float* bpart = nullptr;             // tier: [ROWS][N], which this card's answer copy reads
+    bool batch = false;
     unsigned long long last = 0;      // the last req_seq this card's round was answered
     long hits = 0, rows = 0, reqs = 0, shown = 0;   // shown: how many of this card's rounds the trace has printed
     double ms = 0;
@@ -65,6 +77,7 @@ struct S {
     int ffs = 0;
     int cap = ROWS;
     bool relay = false;               // FNX_L2_DYN >= 2: track busy, because a re-lay may not cross a round
+    bool batch = false;               // FNX_L2_DEC_BATCH: a round per card, the two of one window beside each other
     bool stats = false;
     bool trace = false;               // FNX_L2_DEC_TRACE: the rounds around a failure, so the log says which layer it died in
     int stage = 0;                    // FNX_L2_DEC_STAGE: which of those rounds' steps to print (1 lists, 2 upload, 4 kernels, 8 answer copy, 16 counter)
@@ -267,9 +280,195 @@ void run(int t, unsigned long long cur) {
                      cd.hits, cd.rows, cd.ms / (double) cd.reqs, 10);
 }
 
-// The tier's worker: one thread, one stream, the cards taken in turn. One MoE at a time per device is not a choice
-// here but a fact of the kernels (moe.cuh:385's shared h buffer is per device), and the cards' answers are tiny; a
-// second stream would buy nothing and could race that buffer.
+// The widest window whose two kernels may be in flight at the same time. Past it the down kernel gathers the window's
+// rows through one array that belongs to the device and not to a stream (moe.cuh's g_moe_hq), so two rounds over that
+// line would overwrite each other's gather; at or under it down reads gate|up straight and the two rounds share
+// nothing but the arena's bytes, which they only ever read. Every decode window this path answers is far under it.
+constexpr int MOE_PRE_H = 8;
+
+// One card's round, kept outside run()'s frame so a round may stay issued while the other card's round runs.
+struct Round {
+    int T = 1, layer = 0, njobs = 0, used = 0, n_l2 = 0;
+    int badm = -1, badw = -1, badn = 0, bady = -1, bado = -1;
+    bool bad = false, dbg = false, err = false, threw = false;
+    long long t0 = 0;
+};
+
+// Take this card's lists into its own upload: the same walk run() does into the shared one, for the same reason - the
+// card is already routing its next layer and that router rewrites these arrays, so they are copied before anything
+// else. The window's row count comes from the worker, which read it right behind the counter and the fence.
+void fill_round(int t, Card& cd, int Tcap, Round& rd) {
+    S& g = s();
+    CpuMoeBox* bx = cd.box;
+    rd.t0 = tpopt::now_ns();
+    rd.layer = bx->layer;
+    rd.T = Tcap;
+    rd.n_l2 = std::min(std::max(bx->n_l2, 0), g.cap);
+    rd.bad = rd.layer < 0 || rd.layer >= NL;
+    const l2::Ctx& lc = l2::ctx();
+    for (int m = 0; !rd.bad && m < rd.n_l2; ++m) {
+        const int n = bx->l2_n[m], w = bx->l2_w[m];
+        const size_t slot = (size_t) rd.layer * NEXP + (size_t) w;
+        if (n <= 0 || n > MAXT || rd.used + n > ROWS || w < 0 || w >= NEXP || slot >= lc.at.size() || lc.at[slot] < 0) {
+            rd.bad = true; rd.badm = m; rd.badw = w; rd.badn = n;   // a shape or an expert out of range is a bug, not
+            break;                                                  // a thing to guess at: answer the round with zeros
+        }
+        Job& gu = cd.bh->gu[rd.njobs];
+        Job& dn = cd.bh->dn[rd.njobs];
+        gu.w = dn.w = w;
+        gu.n = dn.n = n;
+        for (int q = 0; q < n; ++q) {
+            const int y = bx->l2_y[m][q], o = bx->l2_out[m][q];
+            if (y < 0 || y >= rd.T || o < 0 || o >= ROWS) {
+                rd.bad = true; rd.badm = m; rd.badw = w; rd.badn = n; rd.bady = y; rd.bado = o;
+                break;
+            }
+            gu.y[q] = y;                                  // the window row this pick reads, in the copy above
+            gu.out[q] = dn.y[q] = dn.out[q] = rd.used + q;   // compact: gate|up row, down's rows, the copy's order
+        }
+        if (rd.bad) break;
+        rd.used += n;
+        ++rd.njobs;
+    }
+    rd.dbg = g.trace && (cd.shown < 64 || rd.bad);   // FNX_L2_DEC_TRACE: the first 64 rounds and every broken one
+    if (rd.dbg) ++cd.shown;
+    if (rd.dbg)
+        std::fprintf(stderr, "fnx: l2dec: card %d layer %d T %d: %d picks for the tier, %d jobs, %d rows%s%c", cd.dev,
+                     rd.layer, rd.T, rd.n_l2, rd.njobs, rd.used, rd.bad ? " (the list broke, answered with zeros)" : "", 10);
+    if (rd.njobs > 0) cd.bh->cnt = rd.njobs;
+}
+
+// A round that launches nothing: no event, no wait, just the rows it owes and its counter. Only a round the card
+// really dropped picks needs the zero fill; with no picks the rows stay whoever had them.
+void answer_short(int t, Card& cd, unsigned long long cur, Round& rd) {
+    if (rd.bad || rd.n_l2 > 0) zero_rows(cd);
+    ++cd.reqs;
+    if (fnx::dec_stats_on()) fnx::dec_stats_tier(t, tpopt::now_ns() - rd.t0, 0, 0);
+    answer(cd, cur);
+    if (rd.bad) {
+        char why[192];
+        std::snprintf(why, sizeof why,
+                      "a decode pick list was out of range (card %d layer %d T %d n_l2 %d: m %d w %d n %d y %d out %d)",
+                      cd.dev, rd.layer, rd.T, rd.n_l2, rd.badm, rd.badw, rd.badn, rd.bady, rd.bado);
+        retire(why);
+    }
+}
+
+// Put one card's round on its own stream and do not wait. Nothing in it reads or writes another card's memory - the
+// blob, the activation rows, gate|up's output and the answer rows are all this card's - so the order inside the
+// stream stays the order the round always had (upload, gate|up, down, answer copy) while the two chains interleave.
+void issue_round(Card& cd, Round& rd) {
+    const int Pwin = rd.T * TOPK;   // the rows the kernels index their outputs by: the same convention the cards use
+    const size_t out_bytes = (size_t) rd.used * N * sizeof(float);
+    try {
+        const size_t job_bytes = (size_t) rd.njobs * sizeof(Job);
+        if (cudaMemcpyAsync(cd.bd, cd.bh, offsetof(Blob, gu) + job_bytes, cudaMemcpyHostToDevice, cd.bs) != cudaSuccess)
+            rd.err = true;
+        if (!rd.err && rd.njobs > 0 &&
+            cudaMemcpyAsync(&cd.bd->dn, &cd.bh->dn, job_bytes, cudaMemcpyHostToDevice, cd.bs) != cudaSuccess)
+            rd.err = true;
+        if (!rd.err && cudaMemcpyAsync(cd.bxq, cd.box->x_q8, (size_t) rd.T * q8_1_bytes(N), cudaMemcpyHostToDevice, cd.bs) !=
+                       cudaSuccess)
+            rd.err = true;
+        if (!rd.err) {
+            // the tier's table for this layer: where this card's slice of each resident expert sits (l2_offload.cu)
+            DW gu_e = cd.gu_e[rd.layer], dn_e = cd.dn_e[rd.layer];
+            gu_e.ep = cd.ep_gu + (size_t) rd.layer * NEXP;
+            dn_e.ep = cd.ep_dn + (size_t) rd.layer * NEXP;
+            const int* cnt_dev = &cd.bd->cnt;
+            moe_gate_up(gu_e, cd.gu_stride[rd.layer], cd.bd->gu, cnt_dev, Pwin, (const void*) cd.bxq, cd.bgu, cd.bs);
+            moe_down(dn_e, cd.dn_stride[rd.layer], cd.bd->dn, cnt_dev, Pwin, cd.bgu, cd.bpart, cd.bs);
+            if (cudaMemcpyAsync(cd.box->l2_y_out, cd.bpart, out_bytes, cudaMemcpyDeviceToHost, cd.bs) != cudaSuccess)
+                rd.err = true;
+        }
+    } catch (const std::exception& e) {
+        retire(e.what());
+        rd.err = true;
+        rd.threw = true;
+    }
+    // The event closes the round even when a copy refused, so the wait below lands at once rather than hanging on a
+    // stream that has nothing left in it. A round whose launch threw is not waited on at all: run() skips its sync
+    // for the same reason, because the kernel that failed is the one the tier would be waiting for.
+    if (!rd.threw && cudaEventRecord(cd.bev, cd.bs) != cudaSuccess) rd.err = true;
+}
+
+// Wait for this card's round alone, not for a queue a later round may already be using. The watchdog rides the wait
+// for the same reason it rides run()'s sync: a tier that stopped answering has to say so out loud.
+bool sync_round(Card& cd) {
+    tpopt::WaitGuard guard("the expert tier's decode answer");
+    return cudaEventSynchronize(cd.bev) == cudaSuccess;
+}
+
+// The round has landed, or refused: the rows it owes, this card's counters, then the counter its merge reads.
+void finish_round(int t, Card& cd, unsigned long long cur, Round& rd) {
+    S& g = s();
+    if (const cudaError_t kerr = cudaGetLastError(); kerr != cudaSuccess) {
+        char why[160];
+        std::snprintf(why, sizeof why, "a tier kernel reported an error: %s", cudaGetErrorName(kerr));
+        retire(why);
+        rd.err = true;
+    }
+    if (rd.err) zero_rows(cd);
+    else {
+        cd.hits += rd.njobs;
+        cd.rows += rd.used;
+    }
+    ++cd.reqs;
+    if (fnx::dec_stats_on()) {
+        const long long took = tpopt::now_ns() - rd.t0;
+        cd.ms += (double) took / 1e6;
+        // the same rule run() follows: a round that reported an error answered with zeros, so it owns no rows here
+        fnx::dec_stats_tier(t, took, rd.err ? 0 : rd.njobs, rd.err ? 0 : rd.used);
+    } else {
+        cd.ms += (double) (tpopt::now_ns() - rd.t0) / 1e6;
+    }
+    answer(cd, cur);
+    if (g.stats && cd.reqs % 512 == 0)
+        std::fprintf(stderr, "fnx: l2dec card %d: %ld requests, %ld hits, %ld rows, %.3f ms a request on the tier%c", cd.dev,
+                     cd.reqs, cd.hits, cd.rows, cd.ms / (double) cd.reqs, 10);
+}
+
+// Both cards of one window at once: fill every round, issue every round, then wait for them. The wait is what used to
+// cost the second card a whole round - on one shared stream the worker had to take card 0's upload, kernels and
+// answer all the way down before it could put card 1's upload in, so card 1's rows landed a round late and its merge
+// sat in wait_l2 for that much longer. Two kinds of round still keep the one-at-a-time order: a window wider than
+// MOE_PRE_H (the down kernel's per-device gather) and a round whose launch threw (the tier is off).
+void batch_rounds(const int* pend, const unsigned long long* pcur, const int* pt, int np) {
+    S& g = s();
+    Round rd[NCARD];
+    bool wait_later[NCARD] = {};
+    for (int i = 0; i < np; ++i) {
+        Card& cd = g.card[pend[i]];
+        if (g.dead) {   // the other card's round retired the tier: this one goes back to the cards unanswered
+            zero_rows(cd);
+            answer(cd, pcur[i]);
+            continue;
+        }
+        fill_round(pend[i], cd, pt[i], rd[i]);
+        if (rd[i].bad || rd[i].njobs == 0) {
+            answer_short(pend[i], cd, pcur[i], rd[i]);
+            continue;
+        }
+        issue_round(cd, rd[i]);
+        if (rd[i].threw || rd[i].T > MOE_PRE_H) {
+            if (!rd[i].threw && !sync_round(cd)) rd[i].err = true;
+            finish_round(pend[i], cd, pcur[i], rd[i]);
+            continue;
+        }
+        wait_later[i] = true;
+    }
+    for (int i = 0; i < np; ++i) {
+        if (!wait_later[i]) continue;
+        Card& cd = g.card[pend[i]];
+        if (!sync_round(cd)) rd[i].err = true;
+        finish_round(pend[i], cd, pcur[i], rd[i]);
+    }
+}
+
+// The tier's worker: one thread, which is enough - the work is the kernels, and they are on the device. Each card's
+// round rides its own stream (FNX_L2_DEC_BATCH=1, the default) so the two chains of one window overlap instead of
+// queueing behind each other; what belongs to the device rather than to a stream is only in the way above MOE_PRE_H,
+// and a window that wide keeps taking one card at a time.
 void worker() {
     S& g = s();
     if (cudaSetDevice(g.dev) != cudaSuccess) {
@@ -278,34 +477,47 @@ void worker() {
     }
     tpopt::HotWait hw;
     while (true) {
-        bool any = false;
+        int pend[NCARD], pt[NCARD];
+        unsigned long long pcur[NCARD];
+        int np = 0;
         for (int t = 0; t < NCARD; ++t) {
             if (!g.card[t].box) continue;   // attached later, while its card was still being built
             const unsigned long long cur = *(volatile const unsigned long long*) &g.card[t].box->l2_req_seq;
             if (cur == g.card[t].last) continue;
             g.card[t].last = cur;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (g.relay) g.busy.store(true, std::memory_order_seq_cst);
-            if (g.dead) {
-                zero_rows(g.card[t]);
-                answer(g.card[t], cur);
-            } else {
-                run(t, cur);
-            }
-            if (g.relay) g.busy.store(false, std::memory_order_seq_cst);
-            any = true;
+            pend[np] = t;
+            pcur[np] = cur;
+            // read the window's width here, not later: run() took it between the fence and its first copy, and the
+            // card writes a new T into the box as soon as its next layer's router is done with this one
+            pt[np] = std::max(1, std::min(MAXT, g.card[t].box->T));
+            ++np;
         }
-        if (any) {
-            hw.reset();
+        if (np == 0) {
+            tpopt::wait_for_work(g.wake, hw, [&g] {
+                for (int t = 0; t < NCARD; ++t) {
+                    if (!g.card[t].box) continue;
+                    if (*(volatile const unsigned long long*) &g.card[t].box->l2_req_seq != g.card[t].last) return true;
+                }
+                return false;
+            });
             continue;
         }
-        tpopt::wait_for_work(g.wake, hw, [&g] {
-            for (int t = 0; t < NCARD; ++t) {
-                if (!g.card[t].box) continue;
-                if (*(volatile const unsigned long long*) &g.card[t].box->l2_req_seq != g.card[t].last) return true;
+        hw.reset();
+        // One busy window over the whole group, not one per card: a re-lay may not move the arena's rows while any
+        // card's round is in flight, and with two cards in flight that spans both of their answer copies.
+        if (g.relay) g.busy.store(true, std::memory_order_seq_cst);
+        if (g.dead) {
+            for (int i = 0; i < np; ++i) {
+                zero_rows(g.card[pend[i]]);
+                answer(g.card[pend[i]], pcur[i]);
             }
-            return false;
-        });
+        } else if (g.batch) {
+            batch_rounds(pend, pcur, pt, np);
+        } else {
+            for (int i = 0; i < np; ++i) run(pend[i], pcur[i]);
+        }
+        if (g.relay) g.busy.store(false, std::memory_order_seq_cst);
     }
 }
 
@@ -345,6 +557,7 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
         g.trace = env_flag("FNX_L2_DEC_TRACE");
         g.stage = (int) env_int("FNX_L2_DEC_STAGE", 0);
         g.relay = l2::dyn_mode() >= 2;   // step 1 may move arena rows: the worker starts marking its rounds
+        g.batch = env_int("FNX_L2_DEC_BATCH", 1) != 0;   // 0 = the shared stream, one round at a time, as before
         DevGuard on_tier(g.dev);   // everything below is the tier's memory, until a card's map says otherwise
         bool bad = !on_tier.ok;
         if (!bad && cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking) != cudaSuccess) bad = true;
@@ -423,6 +636,26 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
                 g.card[t].gu_stride[l] = m.cards[(size_t) t].L[(size_t) l].gu_e_stride;
                 g.card[t].dn_stride[l] = m.cards[(size_t) t].L[(size_t) l].down_e_stride;
             }
+        }
+        // Each card's own round, on the tier: its stream, the event that closes a round, and the four tables a round
+        // writes. Everything here is the tier's memory, so it sits inside the device guard above. Running out of room
+        // is not fatal and does not turn the tier off - the batch is dropped and the cards are taken one at a time on
+        // the shared stream, which is the shape this path had before.
+        if (g.batch) {
+            for (int t = 0; t < NCARD; ++t) {
+                Card& cd = g.card[t];
+                const bool ok = cudaStreamCreateWithPriority(&cd.bs, cudaStreamNonBlocking, 0) == cudaSuccess &&
+                                cudaEventCreateWithFlags(&cd.bev, cudaEventDisableTiming) == cudaSuccess &&
+                                cudaHostAlloc((void**) &cd.bh, sizeof(Blob), cudaHostAllocDefault) == cudaSuccess &&
+                                cudaMalloc((void**) &cd.bd, sizeof(Blob)) == cudaSuccess &&
+                                cudaMalloc(&cd.bxq, XQ_BYTES) == cudaSuccess &&
+                                cudaMalloc(&cd.bgu, (size_t) ROWS * 2 * g.ffs * sizeof(float)) == cudaSuccess &&
+                                cudaMalloc(&cd.bpart, (size_t) ROWS * N * sizeof(float)) == cudaSuccess;
+                cd.batch = ok;
+                if (!ok) g.batch = false;
+            }
+            if (!g.batch)
+                std::fprintf(stderr, "fnx: l2dec: batch off: no room on the tier for a round per card, taking one at a time%c", 10);
         }
         g.on = true;
         std::fprintf(stderr, "fnx: l2dec: on: card %d (%s): %d experts resident, %d picks a window at most, beside the host worker%c",
