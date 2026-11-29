@@ -22,16 +22,18 @@
 // first teams, which is the one thing a two-card split cannot afford.
 //
 // A cold stretch (a fresh prompt, a new topic) wants sections short so the tier fills fast; a warm one wants them
-// long, because once the first team is right another move is nearly always a mistake. So the length doubles while
-// the rate holds high and halves as soon as it falls (with a floor, so a cold stretch still fills, and a ceiling,
-// so a warm one never stops moving altogether).
+// long, because once the first team is right another move is nearly always a mistake. So the length is a shift
+// count, and it starts at the shortest length there is: every window. It doubles while the rate holds high and
+// halves as the rate falls, and the moment the rate collapses it is back to every window. Every length it can reach
+// is a power of two, which is what lets a section open on a bit test rather than a remainder.
 //
 // FNX_SWAP_EPOCH: 0 = promote every window, which is byte for byte what this did before the knob; 1 (default) =
 // the adaptive section length below; any N > 1 = exactly N windows per section, for hand A/B without a rebuild.
 //
 // Two honest limits, both because the word is a hint about a round and not a fact about the cache:
-//   - A round that promotes caps its moves at FNX_SWAP_CAP per layer (model.cpp), so a section of N moves at most
-//     cap/N experts per layer per round on average. A cold stretch is why the floor of the section length is 16.
+//   - A round that promotes caps its moves at FNX_SWAP_CAP per layer (model.cpp), so a section of N windows moves
+//     at most cap/N experts per layer per round on average, and a long one fills nothing new for a while. That is
+//     why the controller starts every run at one window and only stretches after the rate has held high twice.
 //   - The rate is read from a mapped box that the next window may already have rewritten (dec_stats.hpp's second
 //     limit, verbatim). It steers a length, so a missed window shifts when the next section starts and nothing else.
 #ifndef SPLIT_SWAP_EPOCH_HPP
@@ -61,13 +63,32 @@ inline long long mode() {
     return v;
 }
 
+// The rate is a Q10 fixed-point number, never a decimal one: 1024 means every row came from the tier. Nothing here
+// needs finer grain than a tenth of a percent, and whole numbers keep one run's decisions bit for bit reproducible.
+constexpr int Q10 = 1024;
+constexpr uint32_t EWMA_SHIFT = 4;  // one sixteenth of the way to the newest window, as an arithmetic shift
+constexpr int32_t HOLD_Q10 = 922;   // 922 of the 1024 rows came from the tier: the first team looks right
+constexpr int32_t DROP_Q10 = 666;   // 666 of them: it is leaking again
+constexpr int32_t CRASH_Q10 = 410;  // 410 of them: a new topic, so go back to every window at once
+// How far a section may stretch and how many reads in a row move it one step. The band between HOLD and DROP moves
+// nothing, so a rate sitting on one of the two lines cannot flap the length; a rate between them just holds it.
+constexpr uint32_t MAX_SHIFT = 4;   // sections of 1, 2, 4, 8, 16 windows
+constexpr uint32_t STEP_STREAK = 2;
+
 struct Ctrl {
-    int epoch = 16;             // windows per section, now
-    int left = 0;               // windows until the next promotion round; 0 = this one is
-    double hr = -1.0;           // the L1 hit rate, smoothed; below 0 = no window seen yet
-    long long rows_miss = 0;    // rows the tier and the host worker answered since the last window was decided
-    long long rows_all = 0;     // rows a window can route over the same windows, both cards
-    int pushed = 1;             // the value the cards were last told (their word starts at 1)
+    uint32_t shift = 0;      // log2 of the section length: 0 = promote every window, which is what a cold tier wants
+    uint32_t win_id = 0;     // windows decided so far; one opens where the low shift bits of this are all zero
+    uint32_t period = 1;     // the length this window used, so the ruler prints what actually ran
+    int32_t ewma_q10 = -1;   // the smoothed L1 rate; below 0 = no window seen yet
+    long long rows_miss = 0; // rows the tier and the host worker answered since the last sample
+    long long rows_all = 0;  // rows a window can route over the same windows, both cards
+    uint32_t hit_streak = 0;  // reads in a row at or above HOLD
+    uint32_t miss_streak = 0;  // reads in a row below DROP
+    long long promotes = 0;  // windows that were allowed to move the first team
+    long long windows = 0;   // windows this controller decided
+    long long promotes_shown = 0;  // what the ruler last printed: each of its lines covers its own stretch
+    long long windows_shown = 0;
+    int pushed = 1;          // the value the cards were last told (their word starts at 1)
 };
 
 inline Ctrl& ctrl() {
@@ -94,33 +115,95 @@ inline void note_window(int card, const CpuMoeBox* box) {
 // Called once per window, before the window is uploaded. Everything the cards will do this window follows from the
 // one Decision returned, so a two-card split never promotes one card and not the other.
 inline Decision begin_window() {
-    if (mode() == 0) return Decision{1, false};
     Ctrl& c = ctrl();
+    ++c.windows;
+    if (mode() == 0) {
+        ++c.promotes;   // every window promotes, which is what a run without the knob did
+        return Decision{1, false};
+    }
 
-    // the rate over the windows since the last decision, smoothed a little so one noisy window cannot move the length
+    // the rate over the windows since the last sample, both cards, in Q10. Smoothing is one arithmetic shift of the
+    // signed difference, so a single noisy window moves the number by a sixteenth of itself and no further.
     if (c.rows_all > 0) {
-        double inst = 1.0 - (double) c.rows_miss / (double) c.rows_all;
-        inst = std::min(1.0, std::max(0.0, inst));
-        c.hr = (c.hr < 0.0) ? inst : c.hr + (inst - c.hr) / 16.0;
+        long long miss = c.rows_miss > 0 ? c.rows_miss : 0;
+        if (miss > c.rows_all) miss = c.rows_all;
+        const int32_t sample = (int32_t) (Q10 - (int) (miss * Q10 / c.rows_all));
+        c.ewma_q10 = (c.ewma_q10 < 0) ? sample : (c.ewma_q10 + ((sample - c.ewma_q10) >> EWMA_SHIFT));
         c.rows_miss = 0;
         c.rows_all = 0;
     }
 
     if (mode() > 1) {
-        c.epoch = (int) mode();          // a fixed length: no steering, for a controlled comparison
-    } else if (c.hr >= 0.0) {
-        if (c.hr >= 0.90) c.epoch = std::min(c.epoch * 2, 256);
-        else if (c.hr < 0.65) c.epoch = std::max(c.epoch / 2, 16);
+        c.hit_streak = 0;
+        c.miss_streak = 0;  // a fixed length: no steering, for a controlled comparison
+    } else if (c.ewma_q10 >= 0) {
+        if (c.ewma_q10 < CRASH_Q10) {
+            c.shift = 0;  // the tier is answering for nobody: move every window again, from this one
+            c.hit_streak = 0;
+            c.miss_streak = 0;
+        } else {
+            if (c.ewma_q10 >= HOLD_Q10) {
+                ++c.hit_streak;
+                c.miss_streak = 0;
+            } else if (c.ewma_q10 < DROP_Q10) {
+                ++c.miss_streak;
+                c.hit_streak = 0;
+            } else {
+                c.hit_streak = 0;
+                c.miss_streak = 0;
+            }
+            if (c.hit_streak >= STEP_STREAK) {
+                if (c.shift < MAX_SHIFT) ++c.shift;
+                c.hit_streak = 0;
+            } else if (c.miss_streak >= STEP_STREAK) {
+                if (c.shift > 0) --c.shift;
+                c.miss_streak = 0;
+            }
+        }
     }
 
-    const bool promote = (c.left <= 0);
-    c.left = promote ? c.epoch : c.left - 1;
+    // A length the controller chose is always a power of two, so opening a section is a bit test: the windows whose
+    // low shift bits are all zero are the ones allowed to move. shift 0 masks away every bit, so that is every
+    // window. Only a hand-set length that is not a power of two still divides, and that path exists for the ruler.
+    c.period = (mode() > 1) ? (uint32_t) std::max(1LL, mode()) : (1u << c.shift);
+    const uint32_t mask = c.period - 1u;
+    const bool promote = ((mask & c.period) == 0u) ? ((c.win_id & mask) == 0u) : ((c.win_id % c.period) == 0u);
+    ++c.win_id;
+    if (promote) ++c.promotes;
 
     Decision d;
     d.go = promote ? 1 : 0;
     d.push = (d.go != c.pushed);
     c.pushed = d.go;
     return d;
+}
+
+// What the ruler prints: the length in force, the rate that chose it, and how often the first team actually moved.
+// Reading the two sample counters clears them, so every line covers the stretch since the ruler's own last line.
+struct Shown {
+    long long mode = 1;
+    uint32_t shift = 0;
+    uint32_t period = 1;
+    uint32_t max_shift = MAX_SHIFT;
+    int32_t ewma_q10 = -1;
+    long long promotes = 0;       // windows in this stretch that were allowed to move
+    long long windows = 0;        // windows in this stretch
+    long long promotes_total = 0; // and the same since the run began
+};
+
+inline Shown report_state() {
+    Ctrl& c = ctrl();
+    Shown s;
+    s.mode = mode();
+    s.shift = c.shift;
+    s.period = c.period;
+    s.ewma_q10 = c.ewma_q10;
+    s.promotes = c.promotes - c.promotes_shown;
+    s.windows = c.windows - c.windows_shown;
+    s.promotes_total = c.promotes;
+    c.promotes_shown = c.promotes;
+    c.windows_shown = c.windows;
+    return s;
 }
 
 }  // namespace swap_epoch

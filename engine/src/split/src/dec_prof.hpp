@@ -45,6 +45,8 @@
 //   fnx: decprof: card 0 pinned_split ms per window: that last column cut open from inside the block - the writes
 //     to the mapped box, the one system fence that publishes them, and the block retiring behind it
 //   fnx: decprof: by window size: what a window of T rows costs, so a T=4 round is not averaged into a T=6 one
+//   fnx: decprof: swap epoch report - how often the first team may move (FNX_SWAP_EPOCH), the L1 rate that chose
+//     that length, and how often a window actually moved; one line per report, for both cards together
 #ifndef SPLIT_DEC_PROF_HPP
 #define SPLIT_DEC_PROF_HPP
 
@@ -58,6 +60,7 @@
 #include <cuda_runtime.h>
 
 #include "kernels.hpp"
+#include "swap_epoch.hpp"  // the section controller's own state, so its line lands in this report and nowhere else
 
 namespace fnx {
 namespace dp {
@@ -644,6 +647,18 @@ inline void report_maybe() {
         if (tn[t] != 0)
             off += std::snprintf(buf + off, sizeof buf - off, " T%d: %lld @ %s", t, tn[t], fmt("%.1f", to_ms(tgpu[t]) / (double) tn[t]).c_str());
     std::fprintf(stderr, "%s%c", buf, 10);
+    // the cache's own calendar, last: how often the first team is allowed to change, the rate that chose that
+    // length, and how often a window really moved. The controller reads numbers the mapped boxes already leave
+    // behind, so this line costs a run that never turned the ruler on nothing at all - report_maybe is already
+    // behind on(), and swap_epoch's two counters are two host adds per window either way.
+    const swap_epoch::Shown se = swap_epoch::report_state();
+    std::fprintf(stderr,
+                 "fnx: decprof: swap epoch: knob %lld, section every %u windows (shift %u of %u), rate %s (q10 %d), "
+                 "first team moved %lld of %lld windows, %lld since the run began%s%c",
+                 se.mode, se.period, se.shift, se.max_shift,
+                 se.ewma_q10 >= 0 ? fmt("%.1f%%", (double) se.ewma_q10 * 100.0 / 1024.0).c_str() : "not seen yet",
+                 se.ewma_q10, se.promotes, se.windows, se.promotes_total,
+                 se.mode == 0 ? " (knob off: every window promotes, as before)" : "", 10);
 }
 
 inline void sample(const Sample& s) {
