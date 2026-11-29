@@ -1904,51 +1904,60 @@ __global__ void __launch_bounds__(32) k_dmz_commit(ExpertCache ec, int p, const 
     }
 }
 namespace {
-// FNX_CACHE_TAIL: the window's deferred listings, one grid. blockIdx.y is the layer; its own row of list0 (lstride
-// words wide, the same shape moe_cache hands one layer) holds its count and its packed expert/slot pairs. What each
-// expert moves is its pool's own gu plus down, so the bytes land exactly where this layer's k_cache_copy would have
+// FNX_CACHE_TAIL: the window's deferred listings, one grid. The grid is one-dimensional on purpose: every block walks
+// the layers itself and each layer's own row of list0 (lstride words wide, the same shape moe_cache hands one layer)
+// holds its count and its packed expert/slot pairs. A second grid dimension would mean one block per layer per lane of
+// the copy, which is the width of a whole machine - beside the window's head it measured as a loss, the head itself
+// going from 0.64 ms to 1.99 ms, because the copies were competing for the launch rather than hiding behind it. What
+// a layer moves is its pool's own gu plus down, so the bytes land exactly where this layer's k_cache_copy would have
 // put them - a layer that listed nothing moves nothing, and a slot that was given back in between is skipped here for
 // the same reason it was skipped there (the target fell below the pool's first slot).
 __global__ void __launch_bounds__(256) k_cache_copy_tail(ExpertCache ec, const int* list0, int lstride,
                                                          unsigned long long* cnt) {
-    const int p = ec.pool_of[blockIdx.y];
-    const int* list = list0 + (size_t) blockIdx.y * (size_t) lstride;
-    const int n = list[0];
-    // one thread of one block per layer adds this layer's own listing; null, as every other caller leaves it, costs a test
-    if (cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0 && n > 0) {
-        atomicAdd(&cnt[0], (unsigned long long) n);
-        atomicAdd(&cnt[1], (unsigned long long) ((size_t) n * ec.slot_bytes[p]));
-    }
-    const size_t ug = ec.dn_off[p] / 16, per = ug + (ec.slot_bytes[p] - ec.dn_off[p]) / 16;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
-        const int k = (int) (i / per);
-        const size_t o = i % per;
-        const unsigned int packed = (unsigned int) list[1 + k];
-        const int g = (int) (packed & 0xffffu);
-        const int slot = (int) (packed >> 16);
-        const int target_slot = (slot > 0) ? slot : ec.slot_of[g];
-        if (target_slot < ec.s0[p]) continue;
-        char* at = ec.pool[p] + (size_t) (target_slot - ec.s0[p]) * ec.slot_bytes[p];
-        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
-        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+    for (int lyr = 0; lyr < NL - 1; ++lyr) {
+        const int p = ec.pool_of[lyr];
+        const int* list = list0 + (size_t) lyr * (size_t) lstride;
+        const int n = list[0];
+        if (n <= 0) continue;
+        // one thread of one block per layer adds this layer's own listing; null, as every other caller leaves it, costs a test
+        if (cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0 && n > 0) {
+            atomicAdd(&cnt[0], (unsigned long long) n);
+            atomicAdd(&cnt[1], (unsigned long long) ((size_t) n * ec.slot_bytes[p]));
+        }
+        const size_t ug = ec.dn_off[p] / 16, per = ug + (ec.slot_bytes[p] - ec.dn_off[p]) / 16;
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
+            const int k = (int) (i / per);
+            const size_t o = i % per;
+            const unsigned int packed = (unsigned int) list[1 + k];
+            const int g = (int) (packed & 0xffffu);
+            const int slot = (int) (packed >> 16);
+            const int target_slot = (slot > 0) ? slot : ec.slot_of[g];
+            if (target_slot < ec.s0[p]) continue;
+            char* at = ec.pool[p] + (size_t) (target_slot - ec.s0[p]) * ec.slot_bytes[p];
+            if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
+            else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        }
     }
 }
-// ... and the same publish as k_dmz_commit, one block per layer: only after these bytes is an expert's slot visible
-// to a router, so keeping it behind the copy grid is what makes the deferral mean nothing to the next window.
+// ... and the same publish as k_dmz_commit, in one block that walks the layers in order: only after these bytes is an
+// expert's slot visible to a router, so keeping it behind the copy grid is what makes the deferral mean nothing to
+// the next window. The order is the stream's own - this launch sits behind the copy launch and in front of the join.
 __global__ void __launch_bounds__(32) k_dmz_commit_tail(ExpertCache ec, const int* list0, int lstride) {
-    const int p = ec.pool_of[blockIdx.y];
-    const int* list = list0 + (size_t) blockIdx.y * (size_t) lstride;
-    const int n = list[0];
-    for (int k = threadIdx.x; k < n; k += blockDim.x) {
-        const unsigned int packed = (unsigned int) list[1 + k];
-        const int g = (int) (packed & 0xffffu);
-        const int slot = (int) (packed >> 16);
-        if (slot >= ec.s0[p]) {
-            ec.owner[slot] = g;
-            ec.slot_of[g] = slot;
-            char* at = ec.pool[p] + (size_t) (slot - ec.s0[p]) * ec.slot_bytes[p];
-            ec.ep_gu[g] = at;
-            ec.ep_dn[g] = at + ec.dn_off[p];
+    for (int lyr = 0; lyr < NL - 1; ++lyr) {
+        const int p = ec.pool_of[lyr];
+        const int* list = list0 + (size_t) lyr * (size_t) lstride;
+        const int n = list[0];
+        for (int k = threadIdx.x; k < n; k += blockDim.x) {
+            const unsigned int packed = (unsigned int) list[1 + k];
+            const int g = (int) (packed & 0xffffu);
+            const int slot = (int) (packed >> 16);
+            if (slot >= ec.s0[p]) {
+                ec.owner[slot] = g;
+                ec.slot_of[g] = slot;
+                char* at = ec.pool[p] + (size_t) (slot - ec.s0[p]) * ec.slot_bytes[p];
+                ec.ep_gu[g] = at;
+                ec.ep_dn[g] = at + ec.dn_off[p];
+            }
         }
     }
 }
@@ -1965,21 +1974,22 @@ void moe_cache_defer(int layer, size_t gu_stride, size_t dn_stride, const Expert
 void moe_cache_tail(const ExpertCache& ec, const int* list, void* st, unsigned long long* tail_ctr) {
     cudaStream_t s = (cudaStream_t) st;
     if (NL <= 1) return;
-    // FNX_TAIL_BLOCKS: how wide this one deferred grid spreads over the layers' listings. The copy walks each layer's
-    // list grid-stride and publishes from one block per layer, so every width from one block up lands the same bytes
-    // in the same slots in the same order - what the width buys is only how much of the machine the copies take, and
-    // beside them sits the window's head. Measured with the widest grid, that head itself went from 0.64 ms to 1.99:
-    // the copies were competing for the launch, not hiding behind it. Default 8, clamped to 1..64, the layer
-    // dimension untouched either way.
+    // FNX_TAIL_BLOCKS: how many blocks this one deferred grid spreads its copies over. Each block walks every layer's
+    // listing grid-stride and one block publishes in the layers' own order, so every width from one block up lands
+    // the same bytes in the same slots in the same order - what the width buys is only how much of the machine the
+    // copies take, and beside them sits the window's head. Measured over the layers' whole width, that head itself
+    // went from 0.64 ms to 1.99: the copies were competing for the launch, not hiding behind it, and the copies cost
+    // the same either way because the link is what sets their pace. Default 4, clamped to 1..64, no layer dimension
+    // at all - the width is now the only thing the knob says about the grid.
     static const int tail_blocks = []() {
-        const long long v = env_int("FNX_TAIL_BLOCKS", 8);
+        const long long v = env_int("FNX_TAIL_BLOCKS", 4);
         return (int) (v < 1 ? 1 : (v > 64 ? 64 : v));
     }();
     // the ruler, on the very stream the tail runs on: its own two stamps bracket the copies, and its two counters
     // ride in the copy grid. A null buffer launches nothing and costs the grid one test per block.
     if (tail_ctr) dp_stamp(tail_ctr, 1, s);
-    k_cache_copy_tail<<<dim3(tail_blocks, NL - 1), 256, 0, s>>>(ec, list, CACHE_LSTRIDE, tail_ctr ? tail_ctr + 4 : nullptr);
-    k_dmz_commit_tail<<<dim3(1, NL - 1), 32, 0, s>>>(ec, list, CACHE_LSTRIDE);
+    k_cache_copy_tail<<<dim3(tail_blocks, 1), 256, 0, s>>>(ec, list, CACHE_LSTRIDE, tail_ctr ? tail_ctr + 4 : nullptr);
+    k_dmz_commit_tail<<<dim3(1, 1), 32, 0, s>>>(ec, list, CACHE_LSTRIDE);
     if (tail_ctr) dp_stamp(tail_ctr + 1, 1, s);
     ck_launch("moe_cache_tail");
 }

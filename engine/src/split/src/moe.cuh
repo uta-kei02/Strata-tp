@@ -348,11 +348,14 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         const bool tier_on = l2_map && layer >= 0 && layer < NL;
         const int lcap = (l2_cap > 0 && l2_cap < P) ? l2_cap : P;
         for (int j = 0; j < nj; ++j) {
-            const Job jb_gu = gu[j];
-            const int w = jb_gu.w;
+            // Read the two words this branch needs and nothing else. Taking the whole job by value is a 136-byte
+            // struct copy, and with no room left in the register file the compiler spills it to local memory - the
+            // cuobjdump of this kernel showed STACK 136 for exactly that copy, on a path that runs once per pick of
+            // the layer, in one thread, on the card's own critical path.
+            const int w = gu[j].w, n = gu[j].n;
             if (ec.slot_of[base + w] >= 0) {
                 s_keep[g_cnt++] = j;
-            } else if (tier_on && l_cnt < lcap && jb_gu.n > 0 && jb_gu.n <= MAXT && l2_map[base + w]) {
+            } else if (tier_on && l_cnt < lcap && n > 0 && n <= MAXT && l2_map[base + w]) {
                 // the job's shape is checked here as well: what goes to the tier lands in the box's [l2][MAXT] rows,
                 // so a job wider than the box stays with the cards and the host worker rather than being written past
                 // the end of one of its lists
@@ -377,7 +380,9 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     for (int q = e; q < s_n_miss + s_n_l2; q += RR_THREADS) {
         const bool to_tier = q < s_n_l2;
         const int i = to_tier ? q : (q - s_n_l2);
-        const Job jb = gu[s_src[to_tier][i]];
+        // The same reason as above, on the road that already runs one thread per job: only the words below are ever
+        // read, so binding them by reference keeps the whole 136-byte struct out of the register file.
+        const Job& jb = gu[s_src[to_tier][i]];
         int* pw = to_tier ? d_cpu_box->l2_w : d_cpu_box->miss_w;
         int* pn = to_tier ? d_cpu_box->l2_n : d_cpu_box->miss_n;
         int* py = to_tier ? &d_cpu_box->l2_y[i][0] : &d_cpu_box->miss_y[i][0];
@@ -409,10 +414,37 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
     __syncthreads();
     // 3 周目: この card が残す job だけを前へ詰める（njobs[0] が読む先）。詰めは list を読み終えた後でなければならない
-    // ので上の barrier が境目になる。1 thread のままなのは、retained job の元 index が詰め先（0 以上 g_cnt 未満）と
-    // 重なり得るため並列に読むと別の thread の書き込みに潰されるためで、詰めるのは高々 job 160 個の device 側コピー
-    // （pinned 越しではない）なので計測上も無視できる。
-    if (e == 0) {
+    // ので上の barrier が境目になる。詰めるのは高々 job 160 個の device 側コピー（pinned 越しではない）だが、1 thread
+    // 直列の 136 byte コピーを job 数だけ重ねれば物差しの pin_write 列へそのまま乗る。以前 1 thread だった理由は
+    // 「元 index が詰め先と重なり得る」ことそのものではなく、読む前に別の回が上書きし得ることだった。s_keep は昇順で
+    // s_keep[q] >= q だから、q より前の回が書く index（0 以上 q - 1 以下）は q が読む index より必ず小さく、q 以降の回が
+    // 書く index（q 以上）は q が読む index と同じで、同じ場合はコピー自体が無い（src == q）。つまり q の読みを q の書きより
+    // 前に終わらせておけば（warp 内で syncwarp を挟む）並列でも byte 列は同一で、降順にするとこの前提は崩れる。
+    static_assert(sizeof(Job) % sizeof(uint2) == 0, "the compaction walks a job in eight-byte words");
+    constexpr int JW = (int) (sizeof(Job) / sizeof(uint2));   // one job, as words
+    static_assert(JW <= 32, "one warp has to carry a whole job in one pass");
+    if ((((uintptr_t) &gu[0] | (uintptr_t) &dn[0]) & (sizeof(uint2) - 1u)) == 0) {
+        // one warp, one job per turn, each lane carrying its own two words of the gate|up and the down job. The road
+        // below is only the answer to a base this file cannot see is aligned, and it lands the same bytes.
+        if (e < 32) {
+            for (int q = 0; q < s_n_keep; ++q) {
+                const int src = s_keep[q];
+                if (src != q) {
+                    uint2 vg, vd;
+                    if (e < JW) {
+                        vg = reinterpret_cast<const uint2*>(&gu[src])[e];
+                        vd = reinterpret_cast<const uint2*>(&dn[src])[e];
+                    }
+                    __syncwarp();
+                    if (e < JW) {
+                        reinterpret_cast<uint2*>(&gu[q])[e] = vg;
+                        reinterpret_cast<uint2*>(&dn[q])[e] = vd;
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+    } else if (e == 0) {
         for (int q = 0; q < s_n_keep; ++q) {
             const int src = s_keep[q];
             if (src != q) {
