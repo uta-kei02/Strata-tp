@@ -306,6 +306,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         // one row per layer plus the row a layer that still copies inline uses, so every listing the window planned
         // survives until the tail runs beside the head (FNX_CACHE_TAIL, kernels.hpp)
         if (w.ec.n_slots) b->cache_list = dalloc<int>((size_t) (NL + 1) * CACHE_LSTRIDE);
+        // FNX_SWAP_EPOCH (swap_epoch.hpp): the one word the plan reads to know whether this window moves experts.
+        // It lives on the card so a captured graph can read it without the host touching a node, and it starts at 1 -
+        // a window before the controller has anything to say promotes, exactly as it did before the knob existed.
+        // Allocated here, in the same place as the listings the copies read, because a cudaMalloc inside a capture
+        // fails; a card with no slots has no plan to gate and keeps the null that means "always".
+        if (w.ec.n_slots && !m.cards[c].ec.promote_go) {
+            m.cards[c].ec.promote_go = dalloc<int>(1);
+            const int one = 1;
+            ck(cudaMemcpy(m.cards[c].ec.promote_go, &one, sizeof one, cudaMemcpyHostToDevice), "swap epoch flag");
+        }
         b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
@@ -492,6 +502,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     unsigned long long my_p1 = 0;
                     unsigned long long my_p2 = 0;
                     tpopt::HotWait p1_wait;
+                    // FNX_MERGE_FP16 (kernels.hpp, the merge_fp16 flag): the card reads these answer rows back as
+                    // halves. down is asked for an absolute column range and writes exactly that, so it lands in a
+                    // worker's own fp32 row here and the conversion walks out of it - converting into the box in
+                    // place would race the neighbouring chunk, whose halves sit inside the floats this chunk has not
+                    // read yet.
+                    // One row per worker, made once before the first round; the knob cannot move, so neither can this.
+                    const bool f16 = merge_fp16();
+                    std::vector<float> row;
+                    if (f16) row.resize((size_t) N);
                     while (true) {
                         unsigned long long p1 = ppool->phase1_id.load(std::memory_order_acquire);
                         if (p1 == my_p1) {
@@ -567,13 +586,24 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 if (exp_id < 0 || exp_id >= NEXP || idx < 0 || idx >= MAXT * TOPK) continue;
                                 const size_t g_idx = (size_t) l * NEXP + exp_id;
                                 const uint8_t* down_ptr = (const uint8_t*) w.cpu_host_dn[g_idx];
-                                float* out_p = hbox->y_out + (size_t) idx * N;
                                 if (down_ptr) {
                                     const void* hqs[1] = {ppool->shared_hq[idx]};
-                                    float* outs[1] = {out_p};
-                                    strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                    if (f16) {
+                                        float* outs[1] = {row.data()};
+                                        strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                        uint16_t* to = hbox->y_out_h + (size_t) idx * N + c0;
+                                        const float* from = row.data() + c0;
+                                        for (int q = 0; q < c1 - c0; ++q) to[q] = __half_as_ushort(__float2half_rn(from[q]));
+                                    } else {
+                                        float* outs[1] = {hbox->y_out + (size_t) idx * N};
+                                        strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                    }
                                 } else {
-                                    std::memset(out_p + c0, 0, (size_t) (c1 - c0) * sizeof(float));
+                                    // no copy for this expert: answer with zeros, in whichever shape the card is reading
+                                    if (f16)
+                                        std::memset(hbox->y_out_h + (size_t) idx * N + c0, 0, (size_t) (c1 - c0) * sizeof(uint16_t));
+                                    else
+                                        std::memset(hbox->y_out + (size_t) idx * N + c0, 0, (size_t) (c1 - c0) * sizeof(float));
                                 }
                             }
                         }

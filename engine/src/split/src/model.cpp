@@ -2030,10 +2030,11 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-// Grown by the cache's five bars (ExpertCache, model.hpp): tuning values the loader reads from the environment in
-// every process, not addresses a worker has to be told about - so they join neither card_fields nor the image, and
-// this size only records that the holder's picture of a card is twenty-four bytes wider than it was.
-static_assert(sizeof(CardW) == 968, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Grown by the cache's five bars (ExpertCache, model.hpp) and by the window's promotion flag: values the loader
+// reads from the environment, or a word the engine writes on the card, in every process - not addresses a worker
+// has to be told about, so they join neither card_fields nor the image, and this size only records that the holder's
+// picture of a card is thirty-two bytes wider than it was.
+static_assert(sizeof(CardW) == 976, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

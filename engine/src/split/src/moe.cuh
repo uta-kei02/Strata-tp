@@ -82,7 +82,15 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     __syncwarp();
 
     // 3. スコア255到達エキスパートの昇格（現役1軍の保護壁: 使用中 ref==2 を除外し、min_sc < 64 の冷えた枠のみ入れ替え）
-    const int cap = (swap_cap > 0) ? swap_cap : 1;
+    // FNX_SWAP_EPOCH (swap_epoch.hpp): 昇格だけを「節」へまとめる 1 word を cache 越しに読む。host の 1 人の
+    // controller が window ごとに決め（engine_common.cu）、値の変わった境界だけで graph の手前・同じ stream から
+    // 送るので、plan は capture のときにこの値を知らない。0 の window は 1 軍を 1 人も動かさない = 上の減衰と
+    // 使用中ロック（ref 2）と下の再ロック（ref 1）は cache 自身の帳簿なので flag から独立に毎回走り、list には
+    // 「動かす者無し」(list[0] = 0、k が 1 回も進まない) だけが残る。その list を読む copy（layer 内の 1 本と末尾の
+    // 遅延 copy）は 1 byte も動かさず link も待たない。flag を持たない cache（prefill など）は 1 も変わらず従来
+    // のとおり毎 window 昇格する。
+    const int go = (ec.promote_go == nullptr) ? 1 : ec.promote_go[0];
+    const int cap = go ? ((swap_cap > 0) ? swap_cap : 1) : 0;
     int k = 0;
     // 昇格候補を先に「1 job = 1 bit」の bitmask へ絞る（candidate 1 件ごとに枠を全部見るので、候補落としの 1 周は
     // 安い）。事前絞り込みが 1 thread 直列版と同じ集合になる根拠: 下の入れ替えで freq は 255 から下がる方向にだけ

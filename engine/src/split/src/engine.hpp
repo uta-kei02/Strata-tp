@@ -315,6 +315,7 @@ private:
         unsigned* mtp_tk_err;
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
+        int* swap_go = nullptr;   // per window: the one promotion answer every card gets this window (swap_epoch.hpp)
     } h_{};
     struct TopHost {             // top_tokens()'s page-locked copies
         int *pen_tok = nullptr, *pen_cnt = nullptr, *pen_n = nullptr;

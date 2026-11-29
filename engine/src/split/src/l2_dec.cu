@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace fnx {
@@ -33,6 +35,10 @@ struct Blob {
     Job gu[ROWS];
     Job dn[ROWS];
 };
+// The upload below sends a prefix of this layout and nothing else, so the byte offsets it moves by have to be the
+// offsets the device reads at: standard layout is what makes offsetof answer with the address of a member rather
+// than anything the compiler felt like doing. Job is ints only, so the two views stay one and the same object.
+static_assert(std::is_standard_layout<Blob>::value, "the tier uploads a prefix of Blob by byte offset");
 
 struct Card {
     CpuMoeBox* box = nullptr;         // the card's mapped page-locked box (host side); set last, it starts the work
@@ -195,7 +201,18 @@ void run(int t, unsigned long long cur) {
     bool err = false;
     stage(2, "uploading the jobs and this card's activation rows");
     try {
-        if (cudaMemcpyAsync(g.dblob, g.hblob, sizeof(Blob), cudaMemcpyHostToDevice, g.st) != cudaSuccess) err = true;
+        // Only what this window filled. The blob is sized for the widest window a layer can route, but a decode
+        // window sends a handful of jobs, so the fixed full-blob copy was 43.5 KB a layer over the link for a few
+        // hundred bytes of real payload - and the kernel behind it reads nothing past njobs (the count is its bound,
+        // which is why cnt travels in the same message). Two sends because the two tables sit at the two ends of the
+        // layout; the second is skipped entirely when the window has no jobs, and both stay on the tier's own stream,
+        // so the order in front of gate|up and down is unchanged.
+        const size_t job_bytes = (size_t) njobs * sizeof(Job);
+        if (cudaMemcpyAsync(g.dblob, g.hblob, offsetof(Blob, gu) + job_bytes, cudaMemcpyHostToDevice, g.st) != cudaSuccess)
+            err = true;
+        if (!err && njobs > 0 &&
+            cudaMemcpyAsync(&g.dblob->dn, &g.hblob->dn, job_bytes, cudaMemcpyHostToDevice, g.st) != cudaSuccess)
+            err = true;
         if (!err && cudaMemcpyAsync(g.xq, bx->x_q8, (size_t) T * q8_1_bytes(N), cudaMemcpyHostToDevice, g.st) != cudaSuccess)
             err = true;
         if (!err) {

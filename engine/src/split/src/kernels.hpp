@@ -302,7 +302,16 @@ struct CpuMoeBox {
     int miss_y[MAXT * TOPK][MAXT];
     int miss_out[MAXT * TOPK][MAXT];
     alignas(16) float x_in[MAXT * N];
-    alignas(16) float y_out[MAXT * TOPK * N];
+    // The host worker's answer rows, in the shape the card reads them back. FNX_MERGE_FP16 (default on) fills them as
+    // halves: the merge takes these bytes over a link whose latency and not its width sets the pace, and a row of
+    // halves is half the bytes and half the transactions of a row of floats. The fp32 view stays next to it, and is the
+    // whole story for FNX_MERGE_FP16=0 - a run with the knob off writes and reads exactly the bytes it used to. Both
+    // views name the same bytes, and the larger of the two keeps every field after them at the offset it has always
+    // had (the box's tail poke, engine.cu, proves the mapping of that end at start-up).
+    union {
+        alignas(16) float y_out[MAXT * TOPK * N];
+        alignas(16) uint16_t y_out_h[MAXT * TOPK * N];
+    };
     // the picks the router sent to the expert tier instead of the host worker, in the same shape: n_l2 of them, the
     // tier computing them from the arena and answering into l2_y_out in the order (m, s) the merge walks. x_q8 is
     // this card's activation rows as they already are on the card (q8_1), copied once per round that has picks, so
@@ -321,6 +330,10 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
                   int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, CpuMoeBox* d_cpu_box = nullptr,
                   const char* l2_map = nullptr, const void* xq_rows = nullptr, int l2_cap = 0, unsigned long long* prof = nullptr);
 void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof = nullptr);
+// FNX_MERGE_FP16: are the host worker's answer rows halves or floats this run? Read once, at the first launch that
+// asks (kernels.cu), so a captured graph and the worker thread that fills the box see one answer for the life of the
+// process - the shape is decided before the first window and never moves under a replay.
+bool merge_fp16();
 // FNX_DEC_PROF: one kernel that reads the card's own nanosecond clock into n consecutive slots (dec_prof.hpp). A
 // null buffer launches nothing, which is how the ruler stays out of a run that did not ask for it.
 void dp_stamp(unsigned long long* p, int n, void* st);

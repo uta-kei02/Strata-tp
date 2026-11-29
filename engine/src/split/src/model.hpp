@@ -124,6 +124,11 @@ struct ExpertCache {
     int swap_cool = 32;                  // FNX_SWAP_COOL: the warmth left to the expert a slot just gave up
     int grav_base = 80;                  // FNX_GRAV_BASE: the score one firing adds to the expert that fired
     int grav_streak = 60;                // FNX_GRAV_STREAK: the extra for a firing that met the last one in the mask
+    // FNX_SWAP_EPOCH (swap_epoch.hpp): a word on the card saying whether this window is a promotion round. The host
+    // controller decides once per window, for both cards alike, and writes it just before the window's graph runs;
+    // a window that is not one plans no victim and lists no move, so its copies and their waits cost nothing. Null
+    // (a cache built without the ruler, or prefill) means "promote every window", which is what it always did.
+    int* promote_go = nullptr;
 };
 
 struct LayerW {

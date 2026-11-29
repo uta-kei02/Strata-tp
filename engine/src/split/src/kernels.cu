@@ -2364,6 +2364,50 @@ __device__ __forceinline__ void merge_rows(float* part, const float* src, int n,
     }
 }
 
+// The same rows as halves, which is what the host worker fills when FNX_MERGE_FP16 is on (kernels.hpp). The walk over
+// the lists, the rows it takes and the row each one lands on are the fp32 walk's, line for line - only the bytes per
+// row differ, and part still receives the fp32 numbers a half carries. A 16-byte group of halves is eight values, so
+// the wide path reads one group and writes two float4s. The alignment test is per row and not per buffer because a
+// model whose row is not a whole number of 16-byte groups alternates between aligned and 8-byte rows, and taking the
+// wide path on the second of them would be a misaligned read rather than a slow one.
+__device__ __forceinline__ void merge_rows_h(float* part, const uint16_t* src, int n, const int* n_list, const int* out_list) {
+    constexpr int LIM = MAXT * TOPK;   // the lists' width, and part's rows before the shared expert's at part + P * N
+    constexpr int NH = N / 8;          // one row, counted in 16-byte groups of halves
+    static_assert(N % 4 == 0, "the merge widens a row by bytes, so a row has to divide by four");
+    const bool wide = ((uintptr_t) part & 15u) == 0;
+    int slots = 0, u = 0;
+    for (int m = 0; m < n && m < LIM && slots < LIM; ++m) {
+        const int mn = n_list[m];
+        if (mn <= 0 || mn > MAXT) continue;
+        for (int s = 0; s < mn && slots + s < LIM; ++s) {
+            const unsigned int out_slot = (unsigned int) out_list[(size_t) m * MAXT + s];
+            if (out_slot >= (unsigned int) LIM) continue;
+            if (u++ % (int) gridDim.x != (int) blockIdx.x) continue;   // this block's turn, counted over good rows only
+            const uint16_t* from = src + (size_t) (slots + s) * N;
+            float* to = part + (size_t) out_slot * N;
+            if (wide && (((uintptr_t) from | (uintptr_t) to) & 15u) == 0) {
+                const uint4* h4 = reinterpret_cast<const uint4*>(from);
+                float4* t4 = reinterpret_cast<float4*>(to);
+                for (int i = threadIdx.x; i < NH; i += (int) blockDim.x) {
+                    const uint4 grp = h4[i];
+                    const __half2* hp = reinterpret_cast<const __half2*>(&grp);
+                    const float2 v0 = __half22float2(hp[0]);
+                    const float2 v1 = __half22float2(hp[1]);
+                    const float2 v2 = __half22float2(hp[2]);
+                    const float2 v3 = __half22float2(hp[3]);
+                    t4[2 * i] = make_float4(v0.x, v0.y, v1.x, v1.y);
+                    t4[2 * i + 1] = make_float4(v2.x, v2.y, v3.x, v3.y);
+                }
+                // a row that is a multiple of four but not of eight halves: the last four of it, scalar
+                for (int i = NH * 8 + threadIdx.x; i < N; i += (int) blockDim.x) to[i] = __half2float(__ushort_as_half(from[i]));
+            } else {
+                for (int i = threadIdx.x; i < N; i += (int) blockDim.x) to[i] = __half2float(__ushort_as_half(from[i]));
+            }
+        }
+        slots += mn;
+    }
+}
+
 // How many blocks the add runs across. Nothing here asks the device how many SMs it has: the waits spin on counters
 // the host worker and the tier's own worker write, never on anything a block of this grid does, so no order of waves
 // can deadlock them, and a grid this small sits beside whatever else the replay has running. FNX_MERGE_BLOCKS A/Bs
@@ -2373,6 +2417,14 @@ inline int merge_blocks() {
         const long long n = env_int("FNX_MERGE_BLOCKS", 16);
         return n >= 1 && n <= 256 ? (int) n : 16;
     }();
+    return v;
+}
+
+// FNX_MERGE_FP16, read the same one-time way the width above is: the worker thread that fills the box and the kernel
+// that empties it have to agree, and they agree because both call this and neither can see the environment change
+// under it. Default on; =0 is the fp32 rows, byte for byte what this path did before halves existed.
+bool merge_fp16() {
+    static const bool v = env_int("FNX_MERGE_FP16", 1) != 0;
     return v;
 }
 
@@ -2414,7 +2466,7 @@ __global__ void __launch_bounds__(32) k_cpu_moe_wait(CpuMoeBox* box, unsigned lo
 // returned by the time a block of this grid exists, so the answer has landed; the only thing left to establish is the
 // ordering that makes the worker's rows visible to these reads, which is the one thread + barrier the waiting version
 // did per block, kept as written so a block never reads a row the fence has not reached.
-__global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part) {
+__global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part, bool fp16) {
     if (!box) return;
     if (threadIdx.x == 0) __threadfence_system();
     __syncthreads();
@@ -2424,9 +2476,16 @@ __global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part
         // same point it would have closed it had there been rows.
         return;
     }
-    merge_rows(part, box->y_out, n_miss, box->miss_n, &box->miss_out[0][0]);
+    // The host worker's rows, in whichever shape this run fills them (FNX_MERGE_FP16). Both walks take the same rows
+    // and write the same fp32 numbers into part; only the width of the trip over the link differs.
+    if (fp16)
+        merge_rows_h(part, box->y_out_h, n_miss, box->miss_n, &box->miss_out[0][0]);
+    else
+        merge_rows(part, box->y_out, n_miss, box->miss_n, &box->miss_out[0][0]);
     // the tier's rows, in the order its worker built them (the same walk of the box, so the same row for the same
-    // pick). Rows the worker left unwritten it zeroed, so a tier that failed lands as a zero and not as a NaN.
+    // pick). Rows the worker left unwritten it zeroed, so a tier that failed lands as a zero and not as a NaN. The
+    // tier answers into l2_y_out as floats: its own link is a device-to-host copy of its choosing, and halving that
+    // one is a separate change with a separate ruler, so it stays as it was.
     merge_rows(part, box->l2_y_out, n_l2, box->l2_n, &box->l2_out[0][0]);
 }
 
@@ -2438,7 +2497,9 @@ void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long lo
     // replay time. The name the callers use is unchanged, so no caller has to know the split happened.
     k_cpu_moe_wait<<<1, 32, 0, s>>>(d_cpu_box, prof);
     ck_launch("cpu_moe_wait");
-    k_cpu_moe_add<<<merge_blocks(), 256, 0, s>>>(d_cpu_box, part);
+    // decided at capture time and fixed into the node: the shape cannot move between capture and replay, and
+    // merge_fp16() has one answer for the whole process anyway
+    k_cpu_moe_add<<<merge_blocks(), 256, 0, s>>>(d_cpu_box, part, merge_fp16());
     ck_launch("cpu_moe_add");
     // FNX_DEC_PROF: the add ends where the grid ends, which is the next node in the stream. A read inside the kernel
     // could only ever name one block's finish, and once the rows are shared out that is the block that happened to
