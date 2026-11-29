@@ -8,10 +8,10 @@
 //           lo = silu(rs-weighted sum of the slices' partials / HC) as int8 per 32; the inject rows likewise.
 //   up:     (after the second barrier) block b = 32 columns: every stream's up row of each column . lo, then
 //           mixed = mean_c xn_c * sigmoid(.), R <- R' when a write was folded in, mixed as q8_1 when asked.
-// The barriers need every block of the grid resident at once: the grid is one block per SM, up to 80 (hc_prepare), and a
-// block of a card with fewer SMs (a 72-SM PG500-216) takes the down and up parts of 80 / SMs of them in turn, each the
-// same sums in the same order, so the same bits. Nothing else may run on the card during a read (the engine's
-// second-stream branches fork after it). A barrier that waits too long sets bit 4 of err.
+// The barriers need every block of the grid resident at once: the grid is one block per SM, at most the H_BLOCKS shares
+// of work there are (hc_prepare), and a card short of those SMs shares the work out in unit rows so no block carries
+// twice what another does, in the same sums in the same order, so the same bits (hc_mode). Nothing else may run on the
+// card during a read (the engine's second-stream branches fork after it). A barrier that waits too long sets bit 4 of err.
 namespace {
 
 // row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
@@ -107,13 +107,69 @@ template <int T> struct HcUp {
     float gs[T][HC][H_UPC];
 };
 
+// MODE 2 shares the read's work out in unit rows instead of whole shares. The down part reads H_DBY bytes of weights for
+// a row group of H_RPG rows of one slice, an up share reads H_UPYB for its H_UPC columns: so one up share is worth
+// H_UDEBT down rows. Charge every block its up shares and give it the rest of that many rows, so no block's total
+// strays from its neighbour's by more than a row -- a card short of H_BLOCKS SMs used to leave H_BLOCKS % grid blocks
+// with two shares while the rest sat idle, and a share's rows past the last row of a read did no part of the work.
+constexpr int H_DBY = H_RPG * H_SL + H_RPG * (H_SL / 32) * 2, H_UPYB = HC * H_UPC * LR + HC * H_UPC * (LR / 32) * 2;
+constexpr int H_UDEBT = H_RPG * H_UPYB / H_DBY;
+static_assert(H_UDEBT >= 1, "an up share is worth a row of the down part at least");
+static_assert(32 % H_TPRD == 0, "a warp takes whole rows, so a part turn can skip whole warps");
+__host__ __device__ constexpr int hc_min(int a, int b) { return a < b ? a : b; }
+// the units of work: the row-slice pairs of the down part, plus every up shares' rows of weight
+__host__ __device__ constexpr int hc_tot(int rows) { return rows * H_NS + H_UDEBT * H_BLOCKS; }
+// block b of a grid of grid: the up shares it takes, and their running total before it (round-robin, as the up part
+// walks them)
+__host__ __device__ constexpr int hc_ups(int grid, int b) { return H_BLOCKS / grid + (b < H_BLOCKS % grid ? 1 : 0); }
+__host__ __device__ constexpr int hc_ups0(int grid, int b) {
+    return (H_BLOCKS / grid) * b + (b < H_BLOCKS % grid ? b : H_BLOCKS % grid);
+}
+__host__ __device__ constexpr int hc_quota(int grid, int rows, int b) {
+    const int extra = hc_tot(rows) % grid;
+    return hc_tot(rows) / grid + (b < extra ? 1 : 0) - H_UDEBT * hc_ups(grid, b);
+}
+// the blocks first row: the running total of the quotas before it, so the quotas tile the down part exactly
+__host__ __device__ constexpr int hc_flat0(int grid, int rows, int b) {
+    const int extra = hc_tot(rows) % grid;
+    return (hc_tot(rows) / grid) * b + (b < extra ? b : extra) - H_UDEBT * hc_ups0(grid, b);
+}
+// Usable only when no block is left with rows of negative weight and the quotas end exactly at the last row. Both row
+// counts: a read with the inject weights has H_ROWS, one without LR. Checked once per card, at the grid hc_prepare set.
+inline bool hc_plan_ok(int grid) {
+    if (grid < 1 || grid > H_BLOCKS) return false;
+    for (const int rows : {LR, H_ROWS}) {
+        for (int b = 0; b < grid; ++b)
+            if (hc_quota(grid, rows, b) < 0) return false;
+        if (hc_flat0(grid, rows, grid) != rows * H_NS) return false;
+    }
+    return true;
+}
+// FNX_HC_ONEWAVE=0 keeps the shares whole (MODE 1, and MODE 0 when the grid is H_BLOCKS); 1 (the default) takes the
+// unit-row plan whenever it holds. thread_local: two cards of different SM counts each keep their own answer, and a
+// card's grid never changes after hc_prepare
+inline int hc_mode(int grid) {
+    static const int on = [] {
+        const long long v = env_int("FNX_HC_ONEWAVE", 1);
+        if (v < 0 || v > 1)
+            throw std::runtime_error("FNX_HC_ONEWAVE: 0 (the shares whole) or 1 (one wave), got " + std::to_string(v));
+        return (int) v;
+    }();
+    static thread_local int seen_grid = -1, seen_mode = 0;
+    if (seen_grid != grid) {
+        seen_grid = grid;
+        seen_mode = on && hc_plan_ok(grid) ? 2 : (grid < H_BLOCKS ? 1 : 0);
+    }
+    return seen_mode;
+}
+
 // ONE: one grid barrier instead of two: after it every block makes the whole of lo itself (the same sums in the same
 // order, so the same bits) from the slices' partials in L2, and block 0 the inject rows; ~T * 77 KB of L2 reads a block,
 // so for small windows only
-// WALK: the grid is short of H_BLOCKS and each block takes the shares vb = blockIdx.x + k * gridDim.x in turn; else
-// vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
-// T = 15)
-template <int T, bool ONE, bool WALK>
+// MODE: 0 the grid is H_BLOCKS, one share per block and no loop over shares (a register cheaper); 1 a short grid takes
+// the shares whole, block b the shares b + k * grid; 2 the same work shared out in unit rows (hc_quota / hc_flat0) so no
+// block ends up with twice the rows of its neighbour. 0 and 1 keep every sum exactly as it was, and fold away the plan.
+template <int T, bool ONE, int MODE>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
     __shared__ __align__(16) float xs[T][H_SL];
@@ -127,17 +183,30 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     auto& ms = up.ms;
     auto& gs = up.gs;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
-    // ---------------- down, for each of the block's shares vb
-    int vb = blockIdx.x;
-    do {
-    if (vb != blockIdx.x) __syncthreads();   // the last share's dots are done with xs / xq / xd
-    const int s = vb / H_RG, grp = vb % H_RG;
+    const unsigned grid = MODE == 0 ? (unsigned) H_BLOCKS : gridDim.x;
+    const int nrows = a.w_inj ? H_ROWS : LR;
+    // ---------------- down. MODE 0 / 1: the block's shares vb = blockIdx.x + k * grid, one row group of one slice each.
+    // MODE 2: the rows of every slice counted flat (flat = slice * nrows + row), block b the rows hc_flat0 up to
+    // + quota - 1, a turn at a time. A turn never runs past the end of its slice, so the turn that starts one builds xs
+    // for it and the turns that stay inside it reuse what that turn built.
+    int vb = blockIdx.x, prev_s = -1, quota = 0, flat = 0;
+    if constexpr (MODE == 2)
+        quota = hc_quota((int) grid, nrows, (int) blockIdx.x), flat = hc_flat0((int) grid, nrows, (int) blockIdx.x);
+    for (int turn = 0;; ++turn) {
+    if constexpr (MODE == 2) {
+        if (quota <= 0) break;
+    } else if (vb >= H_BLOCKS) break;
+    const int s = MODE == 2 ? flat / nrows : vb / H_RG;
+    const int row0 = MODE == 2 ? flat - s * nrows : (vb % H_RG) * H_RPG;
+    const int n = MODE == 2 ? hc_min(hc_min(quota, H_RPG), nrows - row0) : H_RPG;
+    const bool build = MODE != 2 || s != prev_s;   // xs depends on the slice alone: the turns inside one share it
+    const bool first = row0 == 0;                  // one turn per slice owns its row 0, and with it the square sums
+    if (build && turn) __syncthreads();            // the last turn's dots are done with xs / xq / xd
     const int col0 = s * H_SL, c = col0 / N, i0 = col0 - c * N;
     // thread t < H_SL takes column t of every row, the rows' loads side by side (a row at a time, each cost a memory
-    // latency: T of them on the group-0 blocks, which the others then waited for at the first barrier)
+    // latency: T of them on the turns that own a slice's first row, which the others then waited for at the barrier)
     static_assert(H_SL <= H_DT, "a thread per column");
-    {
+    if (build) {
         float r[T];
         if (t < H_SL) {
             const float wn = a.w_norm[col0 + t];
@@ -146,34 +215,37 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
             for (int k = 0; k < T; ++k) xs[k][t] = r[k] * wn;
         }
-        if (grp == 0) {
+        if (first) {
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 const float v = wsum(t < H_SL ? r[k] * r[k] : 0.f);
                 if (lane == 0) red[k][warp] = v;
             }
         }
+        __syncthreads();
+        if (first && t < T) {
+            float v = 0.f;
+            for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
+            a.ssp[(size_t) t * H_NS + s] = v;
+        }
+        for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
+            const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
+            q8_block(xs[k][blk * 32 + lane], &xq[k][blk * 32], &xd[k][blk]);
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    if (grp == 0 && t < T) {
-        float v = 0.f;
-        for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
-        a.ssp[(size_t) t * H_NS + s] = v;
-    }
-    for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
-        const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
-        q8_block(xs[k][blk * 32 + lane], &xq[k][blk * 32], &xd[k][blk]);
-    }
-    __syncthreads();
     {
         constexpr int NQ = H_SL / 8 / H_TPRD;
-        const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
-        const int nrows = a.w_inj ? H_ROWS : LR;
-        const bool live = t / H_TPRD < H_RPG && row < nrows;
+        const int j = t % H_TPRD, row = row0 + t / H_TPRD;
+        const bool live = t / H_TPRD < n && row < nrows;
         const int rr = live ? row : 0;
+        // MODE 2's last turn of a slice can be short of a row group: a warp of 32 / H_TPRD whole rows whose first row
+        // falls past the turn has nothing to store at all, so skip it whole (the shuffles below need every lane of a
+        // warp that does run, which is why a partly live warp runs its rows too and loses them to the live test)
+        const bool warp_live = warp * (32 / H_TPRD) < n;
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
-        if (rr < LR) {
+        if (warp_live && rr < LR) {
             const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
             const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
             uint2 u[NQ];
@@ -194,7 +266,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
-        } else {
+        } else if (warp_live) {
             const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (rr - LR) * D + col0);
             uint4 u[NQ];
 #pragma unroll
@@ -216,7 +288,11 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             }
         }
     }
-    } while (WALK && (vb += grid) < H_BLOCKS);
+    if constexpr (MODE == 2) {
+        prev_s = s;
+        flat += n, quota -= n;
+    } else vb += (int) grid;
+    }
     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
     // waits for them); a later share's load after the last share's up part
@@ -376,20 +452,23 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
         }
     }
-    } while (WALK && (vb += grid) < H_BLOCKS);
+    } while (MODE != 0 && (vb += grid) < H_BLOCKS);
 }
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
 template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
+    const int mode = hc_mode(grid);
     if constexpr (T <= 8) {
         if (one) {
-            if (grid < H_BLOCKS) k_hc<T, true, true><<<grid, H_DT, 0, st>>>(a);
-            else k_hc<T, true, false><<<grid, H_DT, 0, st>>>(a);
+            if (mode == 2) k_hc<T, true, 2><<<grid, H_DT, 0, st>>>(a);
+            else if (mode == 1) k_hc<T, true, 1><<<grid, H_DT, 0, st>>>(a);
+            else k_hc<T, true, 0><<<grid, H_DT, 0, st>>>(a);
             return;
         }
     }
-    if (grid < H_BLOCKS) k_hc<T, false, true><<<grid, H_DT, 0, st>>>(a);
-    else k_hc<T, false, false><<<grid, H_DT, 0, st>>>(a);
+    if (mode == 2) k_hc<T, false, 2><<<grid, H_DT, 0, st>>>(a);
+    else if (mode == 1) k_hc<T, false, 1><<<grid, H_DT, 0, st>>>(a);
+    else k_hc<T, false, 0><<<grid, H_DT, 0, st>>>(a);
 }
 
 }  // namespace
