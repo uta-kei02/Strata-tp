@@ -2773,16 +2773,13 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
     for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = out, g.end[s] = rows, g.stride[s] = rows;
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
-    // compiled for its one use, qkvz, as q8s_gemv alone would run them: 4096 to 8191 rows two a warp; the 27B's 8192
-    // and more (on two cards) four
-#if FNX_27B
+    // compiled for its one use, qkvz, and doing what q8s_gemv alone would do with the same matrix: two rows a warp
+    // from 4096, four from 8192 - the same test q8s_run makes, so taking the two matrices in one launch moves no
+    // value. A matrix reaches 8192 by its own width or by being split over two cards, so nothing here names a model,
+    // and each sum still takes the same steps in the same order (dense.cuh): the values do not move with R
     if (rows < 4096) throw std::runtime_error("q8s_gemv_f32: compiled for 4096 rows or more (qkvz)");
     if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
-#else
-    if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
-    q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
-#endif
     ck_launch("q8s_gemv_f32");
 }
 #endif

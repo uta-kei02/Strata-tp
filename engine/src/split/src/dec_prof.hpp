@@ -73,15 +73,20 @@ namespace dp {
 //   of this layer's activation rows into the pinned box, 15 after the logits (and the fused shared expert's gate
 //   part) are done, 16 after the job list, 17 after the cache plan; what is left up to mark 11 is the write into
 //   host memory and its fence, and 19 / 20 cut that last stretch open from inside (in front of the system fence,
-//   and right behind the two counters that wake the workers). The head keeps the two slots after the last layer's
-//   stride, and the window's deferred L1 cache copies the six after those.
-constexpr int STRIDE = 21;   // the slots a layer times or counts, plus one left over
+//   and right behind the two counters that wake the workers). 21..24 open the attention half the same way: 21 as its
+//   hyper-connection read ends, then on a layer whose mixer is the gated recurrence 22 behind the two projections that
+//   go out in one launch and 23 behind the recurrence, while on a layer whose mixer is the window's attention 22 lands
+//   behind the selection, 23 behind the three projections and their append, and 24 behind the attention. Which road a
+//   layer took is told by whether 22 landed at all, so neither a model nor a layer count is named anywhere. The head
+//   keeps the two slots after the last layer's stride, and the window's deferred L1 cache copies the six after those.
+constexpr int STRIDE = 25;   // the slots a layer times or counts, plus one left over
 constexpr int SLOTS = NL * STRIDE + 8;
 constexpr int S_ATT = 0, S_RING = 1, S_FFN = 2, S_GU = 3, S_DN = 4, S_MERGE = 5, S_END = 9;
 constexpr int S_SUB_HC = 10, S_SUB_ROUTER = 11, S_SUB_TAIL = 12;
 constexpr int S_COPY = 13, S_COPY_BYTES = 14;
 constexpr int S_R_DMA = 18, S_R_GEMV = 15, S_R_TOPK = 16, S_R_PLAN = 17;
 constexpr int S_R_FENCE = 19, S_R_SEQ = 20;   // inside the last block, around the one system fence and its counters
+constexpr int S_A_HC = 21, S_A_QSA = 22, S_A_QKV = 23, S_A_CORE = 24;   // the attention half, in stream order
 constexpr int HEAD0 = NL * STRIDE, HEAD1 = NL * STRIDE + 1;
 // The deferred copies' six: the copies begun, the copies done, the window's stream reaching their join, that join
 // letting go, and the two counters the one copy grid adds. Only the last layer of a window still copies in line, so
@@ -93,7 +98,8 @@ constexpr int TAIL0 = NL * STRIDE + 2;
 // copies' six sit past those. The compile checks all three ranges, so a wider window or a deeper split can only
 // break loudly, never by two stretches quietly reading each other's clock.
 static_assert(S_END < STRIDE && S_SUB_HC < STRIDE && S_SUB_TAIL < STRIDE && S_COPY + 1 < STRIDE && S_R_DMA < STRIDE
-              && S_R_GEMV < STRIDE && S_R_PLAN < STRIDE && S_R_FENCE < STRIDE && S_R_SEQ < STRIDE,
+              && S_R_GEMV < STRIDE && S_R_PLAN < STRIDE && S_R_FENCE < STRIDE && S_R_SEQ < STRIDE
+              && S_A_HC < STRIDE && S_A_QSA < STRIDE && S_A_QKV < STRIDE && S_A_CORE < STRIDE,
               "every slot a layer stamps or counts must fit inside one layer's stride");
 static_assert(HEAD1 < SLOTS && TAIL0 + 5 < SLOTS, "the head's two stamps and the tail's six must fit past the last layer");
 
@@ -151,6 +157,29 @@ enum { RP_WRITE = 0, RP_FENCE, RP_EXIT, NRP };
 inline const char* rp_name(int s) {
     static const char* const n[NRP] = {"pin_write", "pin_fence", "pin_exit"};
     return s >= 0 && s < NRP ? n[s] : "?";
+}
+
+// The attention half, opened the same way. The two roads a layer can take are told apart by the stamps alone (a layer
+// of the gated recurrence never writes the selection slot, a layer of the window's attention never leaves it empty),
+// so a model with other mixes prints other layer counts without a line here changing. hc_attn is the hyper-connection
+// read together with whatever feeds it - on the one layer that has it, the prompt-lookup part. gdn_qkvz is the state
+// and gate projections, whether they went out in the one fused launch or split over two queues (the split waits on
+// the second stream, so its span still covers the wait); gdn_core is the recurrence and its state update, and gdn_out
+// the projection that follows it. On an attention layer attn_qsa is the indexer and the selection it makes, attn_qkv
+// the three projections and the window's append, attn_core the attention itself including its own ring step, and
+// attn_out the quantize ahead of the output projection. Both roads end at the same mark, so the columns of one row
+// add up to that layer's attn_gdn and the two rows together to the whole stretch.
+enum { GDN_HC = 0, GDN_QKVZ, GDN_CORE, GDN_OUT, NGDN };
+
+inline const char* gdn_name(int s) {
+    static const char* const n[NGDN] = {"hc_attn", "gdn_qkvz", "gdn_core", "gdn_out"};
+    return s >= 0 && s < NGDN ? n[s] : "?";
+}
+enum { ATT_HC = 0, ATT_QSA, ATT_QKV, ATT_CORE, ATT_OUT, NATT };
+
+inline const char* attn_name(int s) {
+    static const char* const n[NATT] = {"hc_attn", "attn_qsa", "attn_qkv", "attn_core", "attn_out"};
+    return s >= 0 && s < NATT ? n[s] : "?";
 }
 
 inline bool on() {
@@ -249,6 +278,10 @@ struct Counters {
     std::atomic<long long> sub_ns[NSUB][NCARD];  // router_shexp taken apart: the four that sum to it
     std::atomic<long long> rs_ns[NRS][NCARD];    // the router's launch taken apart: the four that sum to its column
     std::atomic<long long> rp_ns[NRP][NCARD];    // pinned_split taken apart: the three that sum to its column
+    std::atomic<long long> gdn_ns[NGDN][NCARD];  // the gated-recurrence layers' four, which sum to their attn_gdn
+    std::atomic<long long> at_ns[NATT][NCARD];   // and the window-attention layers' five, the same stretch's other half
+    std::atomic<long long> gdn_layers[NCARD];    // how many layers of a window took each road (the stamps say, not a model)
+    std::atomic<long long> attn_layers[NCARD];
     std::atomic<long long> copy_n[NCARD];        // experts the L1 cache listed into its slots, per card
     std::atomic<long long> copy_bytes[NCARD];    // and the bytes those listings add up to
     std::atomic<long long> tail_ns[NCARD];       // the deferred copies themselves, run beside the head
@@ -258,6 +291,7 @@ struct Counters {
     std::atomic<long long> sub_bad{0};        // same for the four sub marks only: the twelve are still printed
     std::atomic<long long> rs_bad{0};         // same for the router's four only: everything else is still printed
     std::atomic<long long> rp_bad{0};         // same for the three pinned marks only: the rows above stay printed
+    std::atomic<long long> as_bad{0};         // same for the attention marks only: every row above stays printed
     std::atomic<long long> tn[MAXT + 1];      // windows per T, and what a window of that T cost
     std::atomic<long long> tgpu_ns[MAXT + 1];
 };
@@ -334,6 +368,21 @@ inline void collect() {
             }
             detail::add(k.rp_ns[which][c], ns);
         };
+        bool as_dirty = false;
+        auto foldgdn = [&](int which, long long ns) {
+            if (!detail::ok_span(ns)) {
+                as_dirty = true;
+                return;
+            }
+            detail::add(k.gdn_ns[which][c], ns);
+        };
+        auto foldattn = [&](int which, long long ns) {
+            if (!detail::ok_span(ns)) {
+                as_dirty = true;
+                return;
+            }
+            detail::add(k.at_ns[which][c], ns);
+        };
         for (int l = 0; l < NL; ++l) {
             const unsigned long long* m = h + (size_t) l * STRIDE;
             fold(SEG_ATT, (long long) (m[S_RING] - m[S_ATT]));
@@ -371,6 +420,27 @@ inline void collect() {
             foldrp(RP_WRITE, p3 ? (long long) (m[S_R_FENCE] - m[S_R_PLAN]) : (long long) (m[S_SUB_ROUTER] - m[S_R_PLAN]));
             foldrp(RP_FENCE, p3 ? (long long) (m[S_R_SEQ] - m[S_R_FENCE]) : 0LL);
             foldrp(RP_EXIT, p3 ? (long long) (m[S_SUB_ROUTER] - m[S_R_SEQ]) : 0LL);
+            // the attention half, opened the same way and sorted by its own stamps: the gated recurrence never writes
+            // the selection slot, so a layer that left it empty went the recurrence and the other took the window. A
+            // mark that is missing or out of order spoils only these columns - never the twelve above or the four here
+            const bool a_ok = m[S_A_HC] != 0ULL && m[S_A_QKV] != 0ULL && m[S_A_CORE] != 0ULL && m[S_A_HC] >= m[S_ATT]
+                              && m[S_A_QKV] >= m[S_A_HC] && m[S_A_CORE] >= m[S_A_QKV] && m[S_RING] >= m[S_A_CORE];
+            if (!a_ok)
+                as_dirty = true;
+            else if (m[S_A_QSA] != 0ULL && m[S_A_QSA] >= m[S_A_HC] && m[S_A_QKV] >= m[S_A_QSA]) {
+                detail::add(k.attn_layers[c], 1);
+                foldattn(ATT_HC, (long long) (m[S_A_HC] - m[S_ATT]));
+                foldattn(ATT_QSA, (long long) (m[S_A_QSA] - m[S_A_HC]));
+                foldattn(ATT_QKV, (long long) (m[S_A_QKV] - m[S_A_QSA]));
+                foldattn(ATT_CORE, (long long) (m[S_A_CORE] - m[S_A_QKV]));
+                foldattn(ATT_OUT, (long long) (m[S_RING] - m[S_A_CORE]));
+            } else {
+                detail::add(k.gdn_layers[c], 1);
+                foldgdn(GDN_HC, (long long) (m[S_A_HC] - m[S_ATT]));
+                foldgdn(GDN_QKVZ, (long long) (m[S_A_QKV] - m[S_A_HC]));
+                foldgdn(GDN_CORE, (long long) (m[S_A_CORE] - m[S_A_QKV]));
+                foldgdn(GDN_OUT, (long long) (m[S_RING] - m[S_A_CORE]));
+            }
             // the cache copy kernel counted these into the layer's two slots; they are counts and bytes, not times
             detail::add(k.copy_n[c], (long long) m[S_COPY]);
             detail::add(k.copy_bytes[c], (long long) m[S_COPY_BYTES]);
@@ -390,6 +460,7 @@ inline void collect() {
         if (sub_dirty) detail::add(k.sub_bad, 1);
         if (rs_dirty) detail::add(k.rs_bad, 1);
         if (rp_dirty) detail::add(k.rp_bad, 1);
+        if (as_dirty) detail::add(k.as_bad, 1);
         // a stamp overwrites itself every window, a counter does not: the buffer is handed back to zero here. The
         // streams have all synchronized by the time collect() runs, so one fill of the whole buffer is both cheap and
         // in no danger of racing the next window.
@@ -416,18 +487,23 @@ inline void report_maybe() {
     Counters& k = ctr();
     if (k.n.load(std::memory_order_relaxed) < every()) return;
     const long long n = take(k.n), origin = take(k.origin), bad = take(k.bad), sub_bad = take(k.sub_bad),
-                    rs_bad = take(k.rs_bad), rp_bad = take(k.rp_bad);
+                    rs_bad = take(k.rs_bad), rp_bad = take(k.rp_bad), as_bad = take(k.as_bad);
     const long long dn = n > 0 ? n : 1;
     const long long wall = take(k.wall_ns), embed = take(k.embed_ns), gpu = take(k.gpu_ns), launch = take(k.launch_ns);
     const long long draft = take(k.draft_ns), draft_gpu = take(k.draft_gpu_ns);
     long long card_c[NCARD], seg[NSEG][NCARD], sub[NSUB][NCARD], rs[NRS][NCARD], rp[NRP][NCARD], cp_n[NCARD], cp_b[NCARD];
     long long tl_n[NCARD], tl_b[NCARD], tl_ns[NCARD], tn[MAXT + 1], tgpu[MAXT + 1];
+    long long gd[NGDN][NCARD], at[NATT][NCARD], gdn_ly[NCARD], at_ly[NCARD];
     for (int c = 0; c < NCARD; ++c) {
         card_c[c] = take(k.card_ns[c]);
         for (int s = 0; s < NSEG; ++s) seg[s][c] = take(k.seg_ns[s][c]);
         for (int s = 0; s < NSUB; ++s) sub[s][c] = take(k.sub_ns[s][c]);
         for (int s = 0; s < NRS; ++s) rs[s][c] = take(k.rs_ns[s][c]);
         for (int s = 0; s < NRP; ++s) rp[s][c] = take(k.rp_ns[s][c]);
+        for (int s = 0; s < NGDN; ++s) gd[s][c] = take(k.gdn_ns[s][c]);
+        for (int s = 0; s < NATT; ++s) at[s][c] = take(k.at_ns[s][c]);
+        gdn_ly[c] = take(k.gdn_layers[c]);
+        at_ly[c] = take(k.attn_layers[c]);
         cp_n[c] = take(k.copy_n[c]);
         cp_b[c] = take(k.copy_bytes[c]);
         tl_n[c] = take(k.tail_n[c]);
@@ -532,6 +608,35 @@ inline void report_maybe() {
                       fmt("%.2f", to_ms(tl_ns[c]) / dn).c_str(), fmt("%.2f", to_ms(seg[SEG_TAIL][c]) / dn).c_str(),
                       fmt("%.2f", to_ms(seg[SEG_HEAD][c]) / dn).c_str());
         std::fprintf(stderr, "%s%c", tbuf, 10);
+    }
+    // the biggest of those twelve, opened the same way - and sorted by its own stamps rather than by a layer list, so
+    // each road a mixer can take gets its own row and its own layer count. The two rows' columns bound attn_gdn
+    // together, and the share printed beside them is how a mark that never landed shows up as numbers that do not add.
+    for (int c = 0; c < NCARD; ++c) {
+        char gbuf[640];
+        long long gsum = 0, asum = 0;
+        for (int s = 0; s < NGDN; ++s) gsum += gd[s][c];
+        for (int s = 0; s < NATT; ++s) asum += at[s][c];
+        int off = std::snprintf(gbuf, sizeof gbuf, "fnx: decprof: card %d gdn_sub ms per window (%s layers):", c,
+                                fmt("%.0f", (double) gdn_ly[c]).c_str());
+        for (int s = 0; s < NGDN && off > 0 && off < (int) sizeof gbuf - 40; ++s)
+            off += std::snprintf(gbuf + off, sizeof gbuf - off, " %s=%s", gdn_name(s), fmt("%.2f", to_ms(gd[s][c]) / dn).c_str());
+        std::snprintf(gbuf + (off > 0 ? off : 0), sizeof gbuf - (off > 0 ? off : 0),
+                      " | the four sum to %s ms; gdn_qkvz is the state and the gate projections, in one launch where "
+                      "they are fused and covering the wait where they are split",
+                      fmt("%.2f", to_ms(gsum) / dn).c_str());
+        std::fprintf(stderr, "%s%c", gbuf, 10);
+        char abuf[768];
+        off = std::snprintf(abuf, sizeof abuf, "fnx: decprof: card %d attn_sub ms per window (%s layers):", c,
+                            fmt("%.0f", (double) at_ly[c]).c_str());
+        for (int s = 0; s < NATT && off > 0 && off < (int) sizeof abuf - 40; ++s)
+            off += std::snprintf(abuf + off, sizeof abuf - off, " %s=%s", attn_name(s), fmt("%.2f", to_ms(at[s][c]) / dn).c_str());
+        std::snprintf(abuf + (off > 0 ? off : 0), sizeof abuf - (off > 0 ? off : 0),
+                      " | the five sum to %s ms; the two rows together are %s of attn_gdn's %s ms (%s%%), unreadable %lld",
+                      fmt("%.2f", to_ms(asum) / dn).c_str(), fmt("%.2f", to_ms(gsum + asum) / dn).c_str(),
+                      fmt("%.2f", to_ms(seg[SEG_ATT][c]) / dn).c_str(),
+                      fmt("%.1f", pct((double) (gsum + asum), (double) seg[SEG_ATT][c])).c_str(), as_bad);
+        std::fprintf(stderr, "%s%c", abuf, 10);
     }
     char buf[512];
     int off = std::snprintf(buf, sizeof buf, "fnx: decprof: by window size (T: windows @ gpu ms):");

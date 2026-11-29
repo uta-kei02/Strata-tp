@@ -58,6 +58,15 @@ inline int st2_prio_choice() {
     throw std::runtime_error(std::string("FNX_ST2_PRIO: '") + v + "' is not high, default or low");
 }
 
+// FNX_QKVZ_FUSE=0 puts the second matrix back on its own launch on the second stream; unset (the default) keeps the
+// two matrices in the one launch. Nothing is chosen by a model's width here: the fused launch does the same sums in
+// the same order as the two separate ones (dense.cuh), so the flag only moves work between two queues. It exists so
+// a card that prefers the split can say so without a rebuild.
+inline bool qkvz_fuse_on() {
+    static const bool v = env_int("FNX_QKVZ_FUSE", 1) != 0;
+    return v;
+}
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
     max_ctx = max_ctx_;
     lanes = 1;
@@ -1324,11 +1333,13 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, unsigned long long* prof) {
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+    // FNX_DEC_PROF: the window's own selection, before the three projections (dec_prof.hpp)
+    if (prof) dp_stamp(prof + dp::S_A_QSA, 1, b.st);
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
@@ -1341,7 +1352,9 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wv, b.xq, b.v, b, T);
     }
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+    if (prof) dp_stamp(prof + dp::S_A_QKV, 1, b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
+    if (prof) dp_stamp(prof + dp::S_A_CORE, 1, b.st);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     dense(L.wo, b.xq, b.bo_a, b, T);
 }
@@ -1448,6 +1461,9 @@ void Engine::enqueue(int T, bool dumps) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
             dp::mark(c, l, dp::S_ATT, b.st);
+            // FNX_DEC_PROF: the attention half's own ruler, the same buffer the FFN half below writes (dec_prof.hpp).
+            // Null on every other path, so an unmeasured round runs no extra node at all.
+            unsigned long long* prof = dp::base(c, l);
             bool apply = pending;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
@@ -1460,10 +1476,13 @@ void Engine::enqueue(int T, bool dumps) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (prof) dp_stamp(prof + dp::S_A_HC, 1, b.st);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
-                // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
+                // ab beside qkvz in one launch (a fork and a join: ~5 us more). Every width q8s_gemv can do: the rows a
+                // warp takes are chosen the way q8s_gemv chooses them, so a model that lands qkvz on 8192 rows by
+                // splitting the matrix over two cards still fuses it, and the values do not move (dense.cuh)
+                if (qkvz_fuse_on() && L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
@@ -1473,11 +1492,13 @@ void Engine::enqueue(int T, bool dumps) {
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
+                if (prof) dp_stamp(prof + dp::S_A_QKV, 1, b.st);
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                if (prof) dp_stamp(prof + dp::S_A_CORE, 1, b.st);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, prof);
             }
             dp::mark(c, l, dp::S_RING, b.st);
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);

@@ -145,12 +145,17 @@ inline bool hc_plan_ok(int grid) {
     }
     return true;
 }
-// FNX_HC_ONEWAVE=0 keeps the shares whole (MODE 1, and MODE 0 when the grid is H_BLOCKS); 1 (the default) takes the
-// unit-row plan whenever it holds. thread_local: two cards of different SM counts each keep their own answer, and a
-// card's grid never changes after hc_prepare
+// FNX_HC_ONEWAVE=0 (the default) keeps the shares whole (MODE 1, and MODE 0 when the grid is H_BLOCKS); 1 takes the
+// unit-row plan whenever it holds. A window measurement says the flat plan is the slower one, and the two loops say
+// why: up still goes round the shares (H_UPC is pinned at one q8_1 block wide, so on a grid under H_BLOCKS the extra
+// shares are still whole turns either way), while hc_quota charges each block its up shares by taking H_UDEBT rows off
+// its down part - so what the barrier moved off down is back on up, the blocks left over H_RPG pay for it in extra
+// turns, and the flat plan cost hc_ffn 0.17 ms and attn_gdn 0.16 ms more a window. The plan stays a flag for the A/B.
+// thread_local: two cards of different SM counts each keep their own answer, and a card's grid never changes after
+// hc_prepare
 inline int hc_mode(int grid) {
     static const int on = [] {
-        const long long v = env_int("FNX_HC_ONEWAVE", 1);
+        const long long v = env_int("FNX_HC_ONEWAVE", 0);
         if (v < 0 || v > 1)
             throw std::runtime_error("FNX_HC_ONEWAVE: 0 (the shares whole) or 1 (one wave), got " + std::to_string(v));
         return (int) v;

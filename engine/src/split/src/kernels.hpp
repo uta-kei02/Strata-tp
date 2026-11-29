@@ -434,8 +434,9 @@ void l2_prefetch(const void* p, size_t bytes, void* st);
 // out[s] (row stride out_stride[s]); each output as q8s_gemv of that matrix alone gives it
 void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,
                    void* st);
-// q8s_gemv(w, rows, cols, y, out, rows) and gemv_f32(W, x, yf, rf <= 160, N) in one launch, the same values; rows
-// 4096..8191 only (q8s_gemv_segs: 8192 rows and more in all)
+// q8s_gemv(w, rows, cols, y, out, rows) and gemv_f32(W, x, yf, rf <= 160, N) in one launch, the same values; 4096 rows
+// and more, and a warp takes four of them from 8192 up exactly as q8s_gemv itself picks (q8s_gemv_segs: the q/k/v
+// matrices in all)
 void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, const float* W, const float* x, float* yf, int rf, int T,
                   void* st);
 

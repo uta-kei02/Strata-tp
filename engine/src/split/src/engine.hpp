@@ -413,7 +413,7 @@ private:
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, unsigned long long* prof = nullptr);
     // prof: FNX_DEC_PROF's stamp slots for this layer (dec_prof.hpp); null keeps the half exactly as it was
     // full_window: false for a half that is not part of a full NL-layer window (the drafter's own layer), so the
     // FNX_CACHE_TAIL deferral below never keys off a layer index that came from another model's array
