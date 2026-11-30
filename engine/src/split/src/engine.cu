@@ -72,8 +72,10 @@ inline bool qkvz_fuse_on() {
 // independent dot product per row (engine/src/dsv41/ds4_gg_cpu.cpp, dots() walks [r0,r1) calling vec_dot per row)
 // and down is handed an absolute column range and writes exactly that, so every row of the answer is computed the
 // same way no matter where the chunk boundaries fall, and a wider or narrower chunk moves the same sums between
-// threads instead of changing them. The defaults are the widths this path has always used. A width below 1 is a
-// setting someone typed wrong, so it stops the start-up naming the variable and the value, the way every other
+// threads instead of changing them. A window measured the two narrow widths below the fastest of the ones tried: cut
+// into many small chunks an expert hands a task to every worker thread, while a wide chunk leaves all but a couple of
+// them idle until the widest thread comes back, and the round waits on that one. A width below 1 is a setting someone
+// typed wrong, so it stops the start-up naming the variable and the value, the way every other
 // FNX_ setting does (env.hpp); a width past the rows this split can ask for is one chunk of nothing, so it is
 // clamped there and the clamp says so - a step of 0 would divide the chunk count below.
 inline int l3_step(const char* name, int def, int hi) {
@@ -492,8 +494,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             // the two widths, read once per card here (l3_step above) so the workers, the manager that hands out
             // their tasks and the pool's chunk counts all agree on one number for the whole run. Both say what they
             // took in the line below, which is how a run with a knob set names the chunking it actually used.
-            const int gu_step = l3_step("FNX_L3_GU_STEP", 64, ff_slice);
-            const int dn_step = l3_step("FNX_L3_DN_STEP", 128, N);
+            const int gu_step = l3_step("FNX_L3_GU_STEP", 16, ff_slice);
+            const int dn_step = l3_step("FNX_L3_DN_STEP", 32, N);
             std::string wait_policy = tpopt::wait_policy_text();
             std::fprintf(stderr, "fnx: card %d CPU Hybrid TP worker started (%d threads, ff_slice=%d, gu_step=%d, dn_step=%d, wait=%s)%c", c,
                          n_threads, ff_slice, gu_step, dn_step, wait_policy.c_str(), 10);

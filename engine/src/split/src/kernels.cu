@@ -2411,11 +2411,13 @@ __device__ __forceinline__ void merge_rows_h(float* part, const uint16_t* src, i
 // How many blocks the add runs across. Nothing here asks the device how many SMs it has: the waits spin on counters
 // the host worker and the tier's own worker write, never on anything a block of this grid does, so no order of waves
 // can deadlock them, and a grid this small sits beside whatever else the replay has running. FNX_MERGE_BLOCKS A/Bs
-// the width without a rebuild; anything out of range means the default.
+// the width without a rebuild; anything out of range means the default. The default is the width that measured the
+// fastest of the ones tried - a window's rows spread wider than this paid for the extra blocks in the barrier, and
+// narrower than this left blocks reading more than one row each.
 inline int merge_blocks() {
     static const int v = []() {
-        const long long n = env_int("FNX_MERGE_BLOCKS", 16);
-        return n >= 1 && n <= 256 ? (int) n : 16;
+        const long long n = env_int("FNX_MERGE_BLOCKS", 32);
+        return n >= 1 && n <= 256 ? (int) n : 32;
     }();
     return v;
 }
@@ -2428,8 +2430,8 @@ bool merge_fp16() {
     return v;
 }
 
-// FNX_MERGE_FENCE, read the same one-time way the two above are: on (unset, the default) is the fence exactly where
-// it has always been. =0 takes it out for a run that wants to measure what one more system fence per layer costs.
+// FNX_MERGE_FENCE, read the same one-time way the two above are: 0 (unset, the default) takes the fence out, which is
+// what measured the faster of the two on a decode window; =1 puts it back exactly where it has always been.
 // Skipping it does not reorder the answers: the wait in front of the add is its own kernel on the same stream, and
 // it fences at system scope the moment each of the two counters clears (both fences inside k_cpu_moe_wait), and a
 // stream-order kernel boundary is itself a dependency - no block of the add grid exists, let alone loads, before
@@ -2437,7 +2439,7 @@ bool merge_fp16() {
 // the same bytes either way, so this only A/Bs asking twice. A run that sets it has to answer the same prompt token
 // for token, which is exactly how the flag is meant to be checked.
 inline bool merge_fence() {
-    static const bool v = env_int("FNX_MERGE_FENCE", 1) != 0;
+    static const bool v = env_int("FNX_MERGE_FENCE", 0) != 0;
     return v;
 }
 

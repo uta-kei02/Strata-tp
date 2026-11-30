@@ -145,29 +145,6 @@ inline bool hc_plan_ok(int grid) {
     }
     return true;
 }
-// The plan of FNX_HC_ONEWAVE=2: MODE 3 keeps up on the whole shares, so nothing has to be taken off the down part to
-// pay for it and its quota is the plain even split of the down tile over the grid. Same two walks as MODE 2 without the
-// H_UDEBT term, which is what MODE 2 lost by: charging up by taking rows off down left the blocks past the first few
-// over H_RPG, and the extra turns plus the xs rebuilds they pay for cost more than the barrier ever saved.
-__host__ __device__ constexpr int hc_tot_nd(int rows) { return rows * H_NS; }
-__host__ __device__ constexpr int hc_quota_nd(int grid, int rows, int b) {
-    const int tot = hc_tot_nd(rows), extra = tot % grid;
-    return tot / grid + (b < extra ? 1 : 0);
-}
-__host__ __device__ constexpr int hc_flat0_nd(int grid, int rows, int b) {
-    const int tot = hc_tot_nd(rows), extra = tot % grid;
-    return (tot / grid) * b + (b < extra ? b : extra);
-}
-// Usable when one turn of H_RPG rows is enough for the even split of both row counts and the quotas end exactly at the
-// last row, with no block left empty. down is by far the larger side, so it alone decides the grid it can live on; up
-// keeps its whole shares and needs nothing. Checked once per card, at the grid hc_prepare set.
-inline bool hc_plan3_ok(int grid) {
-    if (grid < 1 || grid > H_BLOCKS) return false;
-    for (const int rows : {LR, H_ROWS})
-        if ((long long) grid * H_RPG < (long long) rows * H_NS || hc_flat0_nd(grid, rows, grid) != rows * H_NS)
-            return false;
-    return true;
-}
 // FNX_HC_ONEWAVE=0 (the default) keeps the shares whole (MODE 1, and MODE 0 when the grid is H_BLOCKS); 1 takes the
 // unit-row plan whenever it holds. A window measurement says the flat plan is the slower one, and the two loops say
 // why: up still goes round the shares (H_UPC is pinned at one q8_1 block wide, so on a grid under H_BLOCKS the extra
@@ -179,16 +156,15 @@ inline bool hc_plan3_ok(int grid) {
 inline int hc_mode(int grid) {
     static const int on = [] {
         const long long v = env_int("FNX_HC_ONEWAVE", 0);
-        if (v < 0 || v > 2)
-            throw std::runtime_error("FNX_HC_ONEWAVE: 0 (the shares whole) or 1 (one wave), 2 (one wave for down "
-                                     "alone), got " + std::to_string(v));
+        if (v < 0 || v > 1)
+            throw std::runtime_error("FNX_HC_ONEWAVE: 0 (the shares whole) or 1 (the flat "
+                                     "one-wave plan), got " + std::to_string(v));
         return (int) v;
     }();
     static thread_local int seen_grid = -1, seen_mode = 0;
     if (seen_grid != grid) {
         seen_grid = grid;
         seen_mode = on == 1 && hc_plan_ok(grid) ? 2 : (grid < H_BLOCKS ? 1 : 0);
-        if (on == 2) seen_mode = hc_plan3_ok(grid) ? 3 : (grid < H_BLOCKS ? 1 : 0);
     }
     return seen_mode;
 }
@@ -199,8 +175,7 @@ inline int hc_mode(int grid) {
 // MODE: 0 the grid is H_BLOCKS, one share per block and no loop over shares (a register cheaper); 1 a short grid takes
 // the shares whole, block b the shares b + k * grid; 2 the same work shared out in unit rows (hc_quota / hc_flat0) so no
 // block ends up with twice the rows of its neighbour, up's shares paid for by taking H_UDEBT rows off every block's down
-// part; 3 the same flat rows with nothing taken off down (hc_quota_nd / hc_flat0_nd), up left on MODE 1's whole shares.
-// All of them keep every sum exactly as it was, and 0 and 1 fold away the plan.
+// part. All of them keep every sum exactly as it was, and 0 and 1 fold away the plan.
 template <int T, bool ONE, int MODE>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
@@ -224,8 +199,6 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     int vb = blockIdx.x, prev_s = -1, quota = 0, flat = 0;
     if constexpr (MODE == 2)
         quota = hc_quota((int) grid, nrows, (int) blockIdx.x), flat = hc_flat0((int) grid, nrows, (int) blockIdx.x);
-    else if constexpr (MODE == 3)
-        quota = hc_quota_nd((int) grid, nrows, (int) blockIdx.x), flat = hc_flat0_nd((int) grid, nrows, (int) blockIdx.x);
     for (int turn = 0;; ++turn) {
     if constexpr (MODE >= 2) {
         if (quota <= 0) break;
@@ -494,15 +467,13 @@ template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int 
     const int mode = hc_mode(grid);
     if constexpr (T <= 8) {
         if (one) {
-            if (mode == 3) k_hc<T, true, 3><<<grid, H_DT, 0, st>>>(a);
-            else if (mode == 2) k_hc<T, true, 2><<<grid, H_DT, 0, st>>>(a);
+            if (mode == 2) k_hc<T, true, 2><<<grid, H_DT, 0, st>>>(a);
             else if (mode == 1) k_hc<T, true, 1><<<grid, H_DT, 0, st>>>(a);
             else k_hc<T, true, 0><<<grid, H_DT, 0, st>>>(a);
             return;
         }
     }
-    if (mode == 3) k_hc<T, false, 3><<<grid, H_DT, 0, st>>>(a);
-    else if (mode == 2) k_hc<T, false, 2><<<grid, H_DT, 0, st>>>(a);
+    if (mode == 2) k_hc<T, false, 2><<<grid, H_DT, 0, st>>>(a);
     else if (mode == 1) k_hc<T, false, 1><<<grid, H_DT, 0, st>>>(a);
     else k_hc<T, false, 0><<<grid, H_DT, 0, st>>>(a);
 }

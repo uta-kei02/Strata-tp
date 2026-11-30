@@ -354,12 +354,10 @@ void answer_short(int t, Card& cd, unsigned long long cur, Round& rd) {
     }
 }
 
-// Put one card's round on its own stream and do not wait. Nothing in it reads or writes another card's memory - the
+// Put one card's inputs on its own stream and do not wait. Nothing here reads or writes another card's memory - the
 // blob, the activation rows, gate|up's output and the answer rows are all this card's - so the order inside the
 // stream stays the order the round always had (upload, gate|up, down, answer copy) while the two chains interleave.
-void issue_round(Card& cd, Round& rd) {
-    const int Pwin = rd.T * TOPK;   // the rows the kernels index their outputs by: the same convention the cards use
-    const size_t out_bytes = (size_t) rd.used * N * sizeof(float);
+void issue_uploads(Card& cd, Round& rd) {
     try {
         const size_t job_bytes = (size_t) rd.njobs * sizeof(Job);
         if (cudaMemcpyAsync(cd.bd, cd.bh, offsetof(Blob, gu) + job_bytes, cudaMemcpyHostToDevice, cd.bs) != cudaSuccess)
@@ -370,6 +368,21 @@ void issue_round(Card& cd, Round& rd) {
         if (!rd.err && cudaMemcpyAsync(cd.bxq, cd.box->x_q8, (size_t) rd.T * q8_1_bytes(N), cudaMemcpyHostToDevice, cd.bs) !=
                        cudaSuccess)
             rd.err = true;
+    } catch (const std::exception& e) {
+        retire(e.what());
+        rd.err = true;
+        rd.threw = true;
+    }
+}
+
+// The same round's kernels, which the stream order already puts behind the uploads above, and the answer copy behind
+// them. This half is separate from the uploads for one reason: the worker can put a whole round on the device and go
+// back to filling the next card on the CPU, so the next card's fill runs behind this card's kernels instead of in
+// front of them. A round that never got its uploads in launches nothing - the tier is already off by then.
+void issue_kernels(Card& cd, Round& rd) {
+    const int Pwin = rd.T * TOPK;   // the rows the kernels index their outputs by: the same convention the cards use
+    const size_t out_bytes = (size_t) rd.used * N * sizeof(float);
+    try {
         if (!rd.err) {
             // the tier's table for this layer: where this card's slice of each resident expert sits (l2_offload.cu)
             DW gu_e = cd.gu_e[rd.layer], dn_e = cd.dn_e[rd.layer];
@@ -400,9 +413,12 @@ bool sync_round(Card& cd) {
 }
 
 // The round has landed, or refused: the rows it owes, this card's counters, then the counter its merge reads.
-void finish_round(int t, Card& cd, unsigned long long cur, Round& rd) {
+// launched is the error a blocking wait would have handed back: a caller that waited on the round itself leaves it to
+// be read here, and a caller that polled passes the value it saw, because a poll asks "not yet?" through the same
+// flag and must not report its own question as the tier's fault.
+void finish_round(int t, Card& cd, unsigned long long cur, Round& rd, cudaError_t launched = cudaGetLastError()) {
     S& g = s();
-    if (const cudaError_t kerr = cudaGetLastError(); kerr != cudaSuccess) {
+    if (const cudaError_t kerr = launched; kerr != cudaSuccess) {
         char why[160];
         std::snprintf(why, sizeof why, "a tier kernel reported an error: %s", cudaGetErrorName(kerr));
         retire(why);
@@ -428,10 +444,12 @@ void finish_round(int t, Card& cd, unsigned long long cur, Round& rd) {
                      cd.reqs, cd.hits, cd.rows, cd.ms / (double) cd.reqs, 10);
 }
 
-// Both cards of one window at once: fill every round, issue every round, then wait for them. The wait is what used to
-// cost the second card a whole round - on one shared stream the worker had to take card 0's upload, kernels and
-// answer all the way down before it could put card 1's upload in, so card 1's rows landed a round late and its merge
-// sat in wait_l2 for that much longer. Two kinds of round still keep the one-at-a-time order: a window wider than
+// Both cards of one window at once: each card gets filled and put on the device whole before the worker goes back to
+// the next card, so the next card's CPU fill runs behind the first card's kernels; then the rounds are answered in the
+// order they land. Answering in landing order is the other half of what the two streams started: the wait used to cost
+// the second card a whole round, first because one shared stream made the worker take card 0 from upload to answer
+// before card 0's upload could even move, and then because a blocking wait per card held an answer that had landed
+// behind the card that was still running. Two kinds of round still keep the one-at-a-time order: a window wider than
 // MOE_PRE_H (the down kernel's per-device gather) and a round whose launch threw (the tier is off).
 void batch_rounds(const int* pend, const unsigned long long* pcur, const int* pt, int np) {
     S& g = s();
@@ -449,7 +467,8 @@ void batch_rounds(const int* pend, const unsigned long long* pcur, const int* pt
             answer_short(pend[i], cd, pcur[i], rd[i]);
             continue;
         }
-        issue_round(cd, rd[i]);
+        issue_uploads(cd, rd[i]);
+        if (!rd[i].threw) issue_kernels(cd, rd[i]);
         if (rd[i].threw || rd[i].T > MOE_PRE_H) {
             if (!rd[i].threw && !sync_round(cd)) rd[i].err = true;
             finish_round(pend[i], cd, pcur[i], rd[i]);
@@ -457,11 +476,34 @@ void batch_rounds(const int* pend, const unsigned long long* pcur, const int* pt
         }
         wait_later[i] = true;
     }
-    for (int i = 0; i < np; ++i) {
-        if (!wait_later[i]) continue;
-        Card& cd = g.card[pend[i]];
-        if (!sync_round(cd)) rd[i].err = true;
-        finish_round(pend[i], cd, pcur[i], rd[i]);
+    bool pending = false;
+    for (int i = 0; i < np; ++i) pending = pending || wait_later[i];
+    if (!pending) return;
+    // The rounds that are still going are polled, not waited on one after the other: the worker asks each card's own
+    // event and answers the one that has landed, so a ready card never sits behind the card still running. A poll
+    // says "not yet" through the last-error flag as well, so every not-ready takes the flag back out and the launch
+    // refusals made above - all of which are in by now, since they were made before the first ask - are handed to
+    // finish_round as the one value it would have read from a blocking wait. A device fault shows up as the ask's own
+    // answer, which is the same thing a failed sync used to report.
+    tpopt::WaitGuard guard("the expert tier's decode answer");
+    const cudaError_t refused = cudaGetLastError();
+    long long spins = 0;
+    while (pending) {
+        pending = false;
+        for (int i = 0; i < np; ++i) {
+            if (!wait_later[i]) continue;
+            Card& cd = g.card[pend[i]];
+            const cudaError_t q = cudaEventQuery(cd.bev);
+            const bool landed = q != cudaErrorNotReady;
+            (void) cudaGetLastError();
+            if (!landed) {
+                pending = true;
+                continue;
+            }
+            wait_later[i] = false;
+            finish_round(pend[i], cd, pcur[i], rd[i], q == cudaSuccess ? refused : q);
+        }
+        if (pending) tpopt::backoff(spins);
     }
 }
 
