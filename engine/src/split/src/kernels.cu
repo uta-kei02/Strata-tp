@@ -2428,6 +2428,19 @@ bool merge_fp16() {
     return v;
 }
 
+// FNX_MERGE_FENCE, read the same one-time way the two above are: on (unset, the default) is the fence exactly where
+// it has always been. =0 takes it out for a run that wants to measure what one more system fence per layer costs.
+// Skipping it does not reorder the answers: the wait in front of the add is its own kernel on the same stream, and
+// it fences at system scope the moment each of the two counters clears (both fences inside k_cpu_moe_wait), and a
+// stream-order kernel boundary is itself a dependency - no block of the add grid exists, let alone loads, before
+// that fence has run, and a new grid does not inherit the L1 lines the grid before it touched. The rows read are
+// the same bytes either way, so this only A/Bs asking twice. A run that sets it has to answer the same prompt token
+// for token, which is exactly how the flag is meant to be checked.
+inline bool merge_fence() {
+    static const bool v = env_int("FNX_MERGE_FENCE", 1) != 0;
+    return v;
+}
+
 // The wait, on its own: one thread of one block, and nothing else. Asking every block of the add to watch the two
 // counters itself looked safe (each one moved on the moment the answer it was waiting for landed) but it measured
 // badly: with sixteen blocks polling the same two words over a link, the waits themselves grew by more than the copy
@@ -2465,11 +2478,16 @@ __global__ void __launch_bounds__(32) k_cpu_moe_wait(CpuMoeBox* box, unsigned lo
 // The add: the same rows, over the same grid, with no polling anywhere in it. The wait in front of it has run and
 // returned by the time a block of this grid exists, so the answer has landed; the only thing left to establish is the
 // ordering that makes the worker's rows visible to these reads, which is the one thread + barrier the waiting version
-// did per block, kept as written so a block never reads a row the fence has not reached.
-__global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part, bool fp16) {
+// did per block, kept as written so a block never reads a row the fence has not reached. FNX_MERGE_FENCE=0 drops
+// that pair - the flag arrives as an argument so the decision is made once on the host at capture time, the same way
+// the shape of the rows is, and cannot disagree between capture and replay.
+__global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part, bool fp16, bool fence) {
     if (!box) return;
-    if (threadIdx.x == 0) __threadfence_system();
-    __syncthreads();
+    if (fence) {
+        // fence is one value for the whole grid, so the barrier stays block-uniform either way
+        if (threadIdx.x == 0) __threadfence_system();
+        __syncthreads();
+    }
     const int n_miss = box->n_miss, n_l2 = box->n_l2;
     if (n_miss <= 0 && n_l2 <= 0) {
         // Neither answer has a row for this layer: nothing to add, and the launcher's stamp closes the stretch at the
@@ -2499,7 +2517,7 @@ void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long lo
     ck_launch("cpu_moe_wait");
     // decided at capture time and fixed into the node: the shape cannot move between capture and replay, and
     // merge_fp16() has one answer for the whole process anyway
-    k_cpu_moe_add<<<merge_blocks(), 256, 0, s>>>(d_cpu_box, part, merge_fp16());
+    k_cpu_moe_add<<<merge_blocks(), 256, 0, s>>>(d_cpu_box, part, merge_fp16(), merge_fence());
     ck_launch("cpu_moe_add");
     // FNX_DEC_PROF: the add ends where the grid ends, which is the next node in the stream. A read inside the kernel
     // could only ever name one block's finish, and once the rows are shared out that is the block that happened to

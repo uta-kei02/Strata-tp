@@ -67,6 +67,27 @@ inline bool qkvz_fuse_on() {
     return v;
 }
 
+// FNX_L3_GU_STEP / FNX_L3_DN_STEP: how wide a chunk of an absent expert one host worker takes - gate/up rows for
+// the first, down columns for the second. The two are work splitters, not part of the answer: gate/up runs one
+// independent dot product per row (engine/src/dsv41/ds4_gg_cpu.cpp, dots() walks [r0,r1) calling vec_dot per row)
+// and down is handed an absolute column range and writes exactly that, so every row of the answer is computed the
+// same way no matter where the chunk boundaries fall, and a wider or narrower chunk moves the same sums between
+// threads instead of changing them. The defaults are the widths this path has always used. A width below 1 is a
+// setting someone typed wrong, so it stops the start-up naming the variable and the value, the way every other
+// FNX_ setting does (env.hpp); a width past the rows this split can ask for is one chunk of nothing, so it is
+// clamped there and the clamp says so - a step of 0 would divide the chunk count below.
+inline int l3_step(const char* name, int def, int hi) {
+    const long long v = env_int(name, def);
+    if (v < 1)
+        throw std::runtime_error(std::string(name) + ": want a row count from 1 to " + std::to_string(hi) + ", got " + std::to_string(v));
+    const int cap = hi < 1 ? def : hi;
+    if (v > cap) {
+        std::fprintf(stderr, "fnx: %s: %lld rows is past the %d this split covers, taking %d%c", name, v, cap, cap, 10);
+        return cap;
+    }
+    return (int) v;
+}
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
     max_ctx = max_ctx_;
     lanes = 1;
@@ -468,9 +489,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     std::fprintf(stderr, "fnx: CPU MoE fmt warning: %s%c", ferr.c_str(), 10);
                 }
             }
+            // the two widths, read once per card here (l3_step above) so the workers, the manager that hands out
+            // their tasks and the pool's chunk counts all agree on one number for the whole run. Both say what they
+            // took in the line below, which is how a run with a knob set names the chunking it actually used.
+            const int gu_step = l3_step("FNX_L3_GU_STEP", 64, ff_slice);
+            const int dn_step = l3_step("FNX_L3_DN_STEP", 128, N);
             std::string wait_policy = tpopt::wait_policy_text();
-            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP worker started (%d threads, ff_slice=%d, wait=%s)%c", c, n_threads, ff_slice,
-                         wait_policy.c_str(), 10);
+            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP worker started (%d threads, ff_slice=%d, gu_step=%d, dn_step=%d, wait=%s)%c", c,
+                         n_threads, ff_slice, gu_step, dn_step, wait_policy.c_str(), 10);
             struct PersistentPool {
                 std::atomic<unsigned long long> phase1_id{0};
                 std::atomic<unsigned long long> phase2_id{0};
@@ -495,10 +521,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             };
             auto* ppool = new PersistentPool();
             std::memset(ppool->slot_offsets, 0, sizeof(ppool->slot_offsets));
-            constexpr int GU_STEP = 64;
-            constexpr int DN_STEP = 128;
             for (int tid = 0; tid < n_threads; ++tid) {
-                std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, GU_STEP, DN_STEP]() {
+                std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, gu_step, dn_step]() {
                     unsigned long long my_p1 = 0;
                     unsigned long long my_p2 = 0;
                     tpopt::HotWait p1_wait;
@@ -539,8 +563,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 if (task >= total_gu_tasks) break;
                                 const int idx = task / gu_chunks;
                                 const int c_idx = task % gu_chunks;
-                                const int r0 = c_idx * GU_STEP;
-                                const int r1 = std::min(ff_slice, r0 + GU_STEP);
+                                const int r0 = c_idx * gu_step;
+                                const int r1 = std::min(ff_slice, r0 + gu_step);
                                 int m = 0;
                                 while (m + 1 < n_miss && ppool->slot_offsets[m + 1] <= idx) ++m;
                                 const int s = idx - ppool->slot_offsets[m];
@@ -578,8 +602,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 if (task >= total_dn_tasks) break;
                                 const int idx = task / dn_chunks;
                                 const int c_idx = task % dn_chunks;
-                                const int c0 = c_idx * DN_STEP;
-                                const int c1 = std::min(N, c0 + DN_STEP);
+                                const int c0 = c_idx * dn_step;
+                                const int c1 = std::min(N, c0 + dn_step);
                                 int m = 0;
                                 while (m + 1 < n_miss && ppool->slot_offsets[m + 1] <= idx) ++m;
                                 const int exp_id = hbox->miss_w[m];
@@ -622,7 +646,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             // FNX_DEC_STATS (dec_stats.hpp): M3-2's ruler for the three-way split. Read once per card here, so the
             // environment is looked at once at start-up instead of once per window, and off costs one captured bool.
             const bool ds = fnx::dec_stats_on();
-            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, GU_STEP, DN_STEP, l2dec_wake, c, ds]() {
+            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, gu_step, dn_step, l2dec_wake, c, ds]() {
                 unsigned long long last_seq = 0;
                 unsigned long long last_l2_seq = 0;
                 tpopt::HotWait mgr_wait;
@@ -679,8 +703,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                             std::fprintf(stderr, "fnx: CPU Hybrid TP: %d miss items over the pool's %d slots, the rest get zero%c",
                                          want_items, MAXT * TOPK, 10);
                         ppool->total_items = total_items;
-                        ppool->gu_chunks_per_item = (ff_slice + GU_STEP - 1) / GU_STEP;
-                        ppool->dn_chunks_per_item = (N + DN_STEP - 1) / DN_STEP;
+                        ppool->gu_chunks_per_item = (ff_slice + gu_step - 1) / gu_step;
+                        ppool->dn_chunks_per_item = (N + dn_step - 1) / dn_step;
 
                         // Launch Phase 1 (Parallel Gate/Up across all threads)
                         ppool->next_gu_task.store(0, std::memory_order_relaxed);
