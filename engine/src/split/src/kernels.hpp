@@ -302,7 +302,16 @@ struct CpuMoeBox {
     int miss_y[MAXT * TOPK][MAXT];
     int miss_out[MAXT * TOPK][MAXT];
     alignas(16) float x_in[MAXT * N];
-    alignas(16) float y_out[MAXT * TOPK * N];
+    // The host worker's answer rows, in the shape the card reads them back. FNX_MERGE_FP16 (default on) fills them as
+    // halves: the merge takes these bytes over a link whose latency and not its width sets the pace, and a row of
+    // halves is half the bytes and half the transactions of a row of floats. The fp32 view stays next to it, and is the
+    // whole story for FNX_MERGE_FP16=0 - a run with the knob off writes and reads exactly the bytes it used to. Both
+    // views name the same bytes, and the larger of the two keeps every field after them at the offset it has always
+    // had (the box's tail poke, engine.cu, proves the mapping of that end at start-up).
+    union {
+        alignas(16) float y_out[MAXT * TOPK * N];
+        alignas(16) uint16_t y_out_h[MAXT * TOPK * N];
+    };
     // the picks the router sent to the expert tier instead of the host worker, in the same shape: n_l2 of them, the
     // tier computing them from the arena and answering into l2_y_out in the order (m, s) the merge walks. x_q8 is
     // this card's activation rows as they already are on the card (q8_1), copied once per round that has picks, so
@@ -319,8 +328,15 @@ struct CpuMoeBox {
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
                   int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, CpuMoeBox* d_cpu_box = nullptr,
-                  const char* l2_map = nullptr, const void* xq_rows = nullptr, int l2_cap = 0);
-void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st);
+                  const char* l2_map = nullptr, const void* xq_rows = nullptr, int l2_cap = 0, unsigned long long* prof = nullptr);
+void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof = nullptr);
+// FNX_MERGE_FP16: are the host worker's answer rows halves or floats this run? Read once, at the first launch that
+// asks (kernels.cu), so a captured graph and the worker thread that fills the box see one answer for the life of the
+// process - the shape is decided before the first window and never moves under a replay.
+bool merge_fp16();
+// FNX_DEC_PROF: one kernel that reads the card's own nanosecond clock into n consecutive slots (dec_prof.hpp). A
+// null buffer launches nothing, which is how the ruler stays out of a run that did not ask for it.
+void dp_stamp(unsigned long long* p, int n, void* st);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
@@ -337,10 +353,23 @@ void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
 void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
-// With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
+// With jobs, the plan runs here first, a launch of its own (when router_route did not plan).
+// copy_ctr: FNX_DEC_PROF's two counters for this layer (dec_prof.hpp) - the experts listed, then their bytes; null, the
+// default, leaves the copy kernel exactly as it was and costs it nothing.
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
-               const int* njobs = nullptr);
+               const int* njobs = nullptr, unsigned long long* copy_ctr = nullptr);
 void moe_cache_commit(int layer, const ExpertCache& ec, const int* list, void* st);
+// FNX_CACHE_TAIL: the same plan, but the copies and their commit wait until the window's last layer has its FFN done.
+// One row per layer in a buffer of NL + 1 of them (row NL is the scratch a layer that copies inline still needs), so
+// the whole window's listings survive until the tail runs beside the head instead of one layer at a time.
+constexpr int CACHE_LSTRIDE = 1 + MAXT * TOPK;
+// plan only (the caller's stream), with the same stride checks as moe_cache; the layer's row of the tail buffer is list
+void moe_cache_defer(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st,
+                     const Job* jobs = nullptr, const int* njobs = nullptr);
+// every deferred layer at once, on the caller's stream: one copy grid over the layers and one commit per layer. Layers
+// 0 .. NL-2 are theirs; the last layer still copies inline, because its own copies have to be in before its moe_gate_up.
+// tail_ctr (FNX_DEC_PROF, dec_prof.hpp): four stamps and two counters of its own, null costing nothing.
+void moe_cache_tail(const ExpertCache& ec, const int* list, void* st, unsigned long long* tail_ctr = nullptr);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
@@ -418,8 +447,9 @@ void l2_prefetch(const void* p, size_t bytes, void* st);
 // out[s] (row stride out_stride[s]); each output as q8s_gemv of that matrix alone gives it
 void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,
                    void* st);
-// q8s_gemv(w, rows, cols, y, out, rows) and gemv_f32(W, x, yf, rf <= 160, N) in one launch, the same values; rows
-// 4096..8191 only (q8s_gemv_segs: 8192 rows and more in all)
+// q8s_gemv(w, rows, cols, y, out, rows) and gemv_f32(W, x, yf, rf <= 160, N) in one launch, the same values; 4096 rows
+// and more, and a warp takes four of them from 8192 up exactly as q8s_gemv itself picks (q8s_gemv_segs: the q/k/v
+// matrices in all)
 void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, const float* W, const float* x, float* yf, int rf, int T,
                   void* st);
 

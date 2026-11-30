@@ -23,9 +23,12 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         if (lane == 0) list[0] = 0;
         return;
     }
-    // FNX_SWAP_THRESH lands in ec.lent[EC_POOLS + 1] (model.cpp) but the gravity plan below keeps its own fixed bars:
-    // promote at score 255, and protect a serving slot while the coldest victim is still at score 64 or above. The
-    // threshold is not read on purpose, so a tuning knob is never mistaken for behavior (docs: not in effect).
+    // FNX_SWAP_THRESH lands in ec.lent[EC_POOLS + 1] (model.cpp) and still is not read here. The gravity plan below
+    // keeps five bars of its own: promote at score 255, and stand down while the coldest victim is still at its bar
+    // (64 unless the knob says otherwise). Those five now travel in the struct, model.cpp having read the knobs into
+    // it, and each one's default is the literal that used to stand here - unset, the plan lists the same slots in the
+    // same order, byte for byte. The threshold remains unread on purpose, so a tuning knob is never mistaken for
+    // behavior (docs: not in effect).
     const int swap_cap = ec.lent[EC_POOLS + 2];
     int* freq = ec.slot_of + NL * NEXP;
 
@@ -50,22 +53,24 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     if (lane < 16) step_mask[lane] = 0u;
     __syncwarp();
 
-    // 単発発火は +80、前ステップの64Bマスクにも居た連続発火は +140 (3連続で 80->210->255 到達)
-    const int base_grav = 80;
-    const int streak_bonus = 60;
+    // 単発発火は +grav_base、前ステップの64Bマスクにも居た連続発火は +grav_streak（既定 80 / 60 なので 3連続で
+    // 80->210->255 到達）。2 つの bar は ec 越し（model.cpp が env を読み、既定は以前の literals と同一）。
+    const int base_grav = ec.grav_base;
+    const int streak_bonus = ec.grav_streak;
 
-    if (lane == 0) {
-        for (int j = 0; j < nj; ++j) {
-            const int w = jobs[j].w;
-            if (w >= 0 && w < NEXP) {
-                const int g = base + w;
-                const int s = ec.slot_of[g];
-                if (s >= s0) ec.ref[s] = 2; // 今ステップで使用中の1軍をロック
-                const uint32_t w_word = win_mask[layer][w >> 5];
-                const int add_g = ((w_word >> (w & 31)) & 1u) ? (base_grav + streak_bonus) : base_grav;
-                freq[g] = min(255, freq[g] + add_g);
-                step_mask[w >> 5] |= (1u << (w & 31));
-            }
+    // job に重複が無い（1 job = 1 distinct expert、kernels.hpp の Job は job ごとに 1 個）ので、job を warp で
+    // 分担してもどの lane も触る cell（freq[g] と ec.ref[s]）は重複しない。重なるのは step_mask の共有 word だけ
+    // なのでそこだけ atomic な OR にする（ビットの集合は交換可能 = 1 thread 直列版と同一の mask が出来る）。
+    for (int j = lane; j < nj; j += 32) {
+        const int w = jobs[j].w;
+        if (w >= 0 && w < NEXP) {
+            const int g = base + w;
+            const int s = ec.slot_of[g];
+            if (s >= s0) ec.ref[s] = 2; // 今ステップで使用中の1軍をロック
+            const uint32_t w_word = win_mask[layer][w >> 5];
+            const int add_g = ((w_word >> (w & 31)) & 1u) ? (base_grav + streak_bonus) : base_grav;
+            freq[g] = min(255, freq[g] + add_g);
+            atomicOr(&step_mask[w >> 5], (uint32_t) (1u << (w & 31)));
         }
     }
     __syncwarp();
@@ -77,49 +82,90 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     __syncwarp();
 
     // 3. スコア255到達エキスパートの昇格（現役1軍の保護壁: 使用中 ref==2 を除外し、min_sc < 64 の冷えた枠のみ入れ替え）
-    const int cap = (swap_cap > 0) ? swap_cap : 1;
+    // FNX_SWAP_EPOCH (swap_epoch.hpp): 昇格だけを「節」へまとめる 1 word を cache 越しに読む。host の 1 人の
+    // controller が window ごとに決め（engine_common.cu）、値の変わった境界だけで graph の手前・同じ stream から
+    // 送るので、plan は capture のときにこの値を知らない。0 の window は 1 軍を 1 人も動かさない = 上の減衰と
+    // 使用中ロック（ref 2）と下の再ロック（ref 1）は cache 自身の帳簿なので flag から独立に毎回走り、list には
+    // 「動かす者無し」(list[0] = 0、k が 1 回も進まない) だけが残る。その list を読む copy（layer 内の 1 本と末尾の
+    // 遅延 copy）は 1 byte も動かさず link も待たない。flag を持たない cache（prefill など）は 1 も変わらず従来
+    // のとおり毎 window 昇格する。
+    const int go = (ec.promote_go == nullptr) ? 1 : ec.promote_go[0];
+    const int cap = go ? ((swap_cap > 0) ? swap_cap : 1) : 0;
     int k = 0;
-    if (lane == 0) {
-        for (int j = 0; j < nj && k < cap; ++j) {
-            const int w = jobs[j].w;
-            const int g = base + w;
-            if (ec.slot_of[g] >= 0) continue;
-            if (freq[g] < 255) continue;
-            // FNX_L2_DROP_HOST: an expert that gave its RAM copy back lives only in the tier's arena, and this plan
-            // is what k_cache_copy reads (kernels.cu:1822) - so with no original it cannot be promoted to the first
-            // tier. The tier answers it instead, which is the same answer.
-            if (!ec.host_gu[g] || !ec.host_dn[g]) continue;
-
-            int victim = -1;
-            int min_sc = 999999;
-            for (int i = 0; i < n; ++i) {
-                const int cand = s0 + i;
-                if (ec.ref[cand] == 2) continue; // 今ステップでHITしている現役1軍は絶対に追い出さない
-                const int co = ec.owner[cand];
-                if (co == -2) continue;
-                const char* cat = ec.pool[p] + (size_t) (cand - ec.s0[p]) * ec.slot_bytes[p];
-                if (co >= 0 && ec.host_gu[co] == cat) continue;
-                const int sc = (co < 0) ? -1 : (int) freq[co];
-                if (sc < min_sc) {
-                    min_sc = sc;
-                    victim = cand;
-                }
+    // 昇格候補を先に「1 job = 1 bit」の bitmask へ絞る（candidate 1 件ごとに枠を全部見るので、候補落としの 1 周は
+    // 安い）。事前絞り込みが 1 thread 直列版と同じ集合になる根拠: 下の入れ替えで freq は 255 から下がる方向にだけ
+    // 動く（昇格した新1軍は 192、追い出された元1軍は 32 のうえ、追い出した expert は slot_of が -1 になるが freq が
+    // 32 なのでどのみち 255 の壁を越えない）。だからこの周で 255 に届かなかった job が後から候補へ戻る事は無く、
+    // job に重複が無い以上 1 つの job が 2 度昇格する事も無い。
+    constexpr int QW = (MAXT * TOPK + 31) / 32;
+    static_assert(MAXT * TOPK <= QW * 32, "one bit per pick, and the picks a window can make");
+    __shared__ unsigned qual[QW];
+    for (int q = lane; q < QW; q += 32) qual[q] = 0u;
+    __syncwarp();
+    for (int j = lane; j < nj; j += 32) {
+        const int g = base + jobs[j].w;
+        if (ec.slot_of[g] >= 0) continue;
+        if (freq[g] < 255) continue;
+        // FNX_L2_DROP_HOST: an expert that gave its RAM copy back lives only in the tier's arena, and this plan
+        // is what k_cache_copy reads (kernels.cu:1822) - so with no original it cannot be promoted to the first
+        // tier. The tier answers it instead, which is the same answer.
+        if (!ec.host_gu[g] || !ec.host_dn[g]) continue;
+        atomicOr(&qual[j >> 5], 1u << (j & 31));
+    }
+    __syncwarp();
+    // 候補は若い job 番号から順に（直列版と同じ順）処理し、枠の探索だけ 32 lane に配る。
+#pragma unroll 1
+    for (int j = -1; k < cap;) {
+        for (++j; j < nj; ++j)
+            if ((qual[j >> 5] >> (j & 31)) & 1u) break;
+        if (j >= nj) break;
+        const int g = base + jobs[j].w;
+        int victim = -1;
+        int min_sc = 999999;
+        for (int i = lane; i < n; i += 32) {
+            const int cand = s0 + i;
+            if (ec.ref[cand] == 2) continue; // 今ステップでHITしている現役1軍は絶対に追い出さない
+            const int co = ec.owner[cand];
+            if (co == -2) continue;
+            const char* cat = ec.pool[p] + (size_t) (cand - ec.s0[p]) * ec.slot_bytes[p];
+            if (co >= 0 && ec.host_gu[co] == cat) continue;
+            const int sc = (co < 0) ? -1 : (int) freq[co];
+            if (sc < min_sc) {
+                min_sc = sc;
+                victim = cand;
             }
-            // 最も冷えている1軍でもスコア64以上（直近約10ステップ以内に稼働）なら現役とみなして入れ替えを中止
-            if (victim < 0 || min_sc >= 64) break;
-
-            if (const int o = ec.owner[victim]; o >= 0) {
-                ec.slot_of[o] = -1;
-                ec.ep_gu[o] = ec.host_gu[o];
-                ec.ep_dn[o] = ec.host_dn[o];
-                freq[o] = 32; // 退避した元1軍も完全0にはせず余熱を残す
-            }
-            ec.owner[victim] = -2;
-            ec.ref[victim] = 2;
-            freq[g] = 192; // 昇格した新1軍に初期保護スコア192を付与
-            list[1 + k] = (victim << 16) | (g & 0xffff);
-            ++k;
         }
+        // 「最小スコア、同スコアなら枠番号が若い」を warp reduce で集める。直列版は枠を昇順に歩いて厳密に小さい
+        // 物だけを採るので、これも大域最小かつ最も若い枠番号を選ぶ = 同じ victim を選ぶ。
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const int osc = __shfl_xor_sync(0xffffffffu, min_sc, o);
+            const int ovic = __shfl_xor_sync(0xffffffffu, victim, o);
+            if (ovic >= 0 && (min_sc > osc || (min_sc == osc && ovic < victim))) {
+                min_sc = osc;
+                victim = ovic;
+            }
+        }
+        // 最も冷えている1軍でもスコア swap_min_sc 以上（既定 64 = 直近約10ステップ以内に稼働）なら現役とみなして
+        // 入れ替えを中止。
+        // reduce 済みなので victim も min_sc も全 lane で同一 = 以下の分岐が warp を分裂させず、k も全 lane で
+        // 同じ回数進む（上の shuffle は全 lane が同じ周回数で出会う必要がある）。
+        if (victim < 0 || min_sc >= ec.swap_min_sc) break;
+
+        if (const int o = ec.owner[victim]; o >= 0) {
+            ec.slot_of[o] = -1;
+            ec.ep_gu[o] = ec.host_gu[o];
+            ec.ep_dn[o] = ec.host_dn[o];
+            freq[o] = ec.swap_cool; // 退避した元1軍も完全0にはせず余熱（既定 32）を残す
+        }
+        ec.owner[victim] = -2;
+        ec.ref[victim] = 2;
+        freq[g] = ec.swap_seed; // 昇格した新1軍に初期保護スコア（既定 192）を付与
+        // 上の更新は全 lane が同じ cell へ同じ値を書く（同一 warp 内なので 1 命令に集約され、lane 間の可視性問題
+        // は起きない）。list は 1 本なので lane 0 に書かせる。
+        if (lane == 0) list[1 + k] = (victim << 16) | (g & 0xffff);
+        ++k;
+        __syncwarp();   // 入れ替えた直後の slot_of / ref / freq を、次の昇格の victim 探索（全 lane）へ渡す
     }
     __syncwarp();
 
@@ -136,7 +182,8 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
                                                             const ExpertCache ec, int layer, int* list, const ShexpUp su,
                                                             CpuMoeBox* d_cpu_box, const char* __restrict__ l2_map,
-                                                            const unsigned char* __restrict__ xq_rows, int l2_cap) {
+                                                            const unsigned char* __restrict__ xq_rows, int l2_cap,
+                                                            int box_dma, unsigned long long* prof) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -186,6 +233,10 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     __syncthreads();
     if (!last) return;
     __threadfence();
+    // FNX_DEC_PROF: the routing's own arithmetic ends here - every block has fenced, so the logits are all written -
+    // and everything below is one block, in series. Three marks split it (dec_prof.hpp): here, below the job list,
+    // below the cache plan. A null buffer (every run that did not ask) costs one test on one thread.
+    if (prof && e == 0) FNX_DP_NOW(prof[0]);
     // top 10 per token: warp w takes tokens w, w + 8, ...; lane l holds experts l + 32 i
     __shared__ int ex[MAXT * TOPK];
     static_assert(T * TOPK < RR_THREADS, "a thread per pick and one more (the job count) below");
@@ -268,14 +319,33 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
             d_cpu_box->n_miss = 0;
             d_cpu_box->n_l2 = 0;   // both counters are always this launch's answer, never last round's
         }
+        // Neither mark below happens on this path. Filled here, or the ruler would read the previous window's numbers
+        // for a layer that planned nothing and call the difference a stretch that ran backwards (dec_prof.hpp).
+        if (prof && e == 0) {
+            FNX_DP_NOW(prof[1]);
+            FNX_DP_NOW(prof[2]);
+        }
         return;
     }
     __syncthreads();
-    if (warp == 0) cache_plan<T>(gu, nj, layer, ec, list);
+    if (prof && e == 0) FNX_DP_NOW(prof[1]);   // the top 10, the weights and the job list are built
+    if (warp == 0) {
+        cache_plan<T>(gu, nj, layer, ec, list);
+        __syncwarp();
+        // The plan (one warp, the LRU clock and the victim scan) ends here; what is left until this launch returns is
+        // the three-way split and the pinned write with its two system fences - the last column of the report.
+        if (prof && e == 0) FNX_DP_NOW(prof[2]);
+    }
     if (!d_cpu_box) return;
     __syncthreads();
     // Separate VRAM-resident jobs (for GPU) vs RAM-resident misses (for CPU Hybrid TP worker) in-place
-    __shared__ int s_n_miss, s_n_l2;
+    // 1 周目（1 thread）は job の行き先（この card が残す / host worker へ渡す / expert tier へ渡す）だけを決め
+    // て index を共有メモリ 3 本に書き、pinned への書込は 2 周目で block 全体に配る。行き先を決める周は「前の job
+    // の行き先が次の list 番号になる」ので 1 thread のまま、list そのものは job ごとに独立した連続 word 列だから
+    // どの thread が書いても出来上がる byte 列は同一（= worker が見る list は従来と一字も変わらない）。
+    __shared__ int s_n_miss, s_n_l2, s_n_keep;
+    __shared__ int s_src[2][MAXT * TOPK];   // [0] host worker の順、[1] tier の順（job の元 index）
+    __shared__ int s_keep[MAXT * TOPK];     // この card が残す job の元 index、昇順
     if (e == 0) {
         int g_cnt = 0, m_cnt = 0, l_cnt = 0;
         const int base = layer * NEXP;
@@ -286,38 +356,25 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         const bool tier_on = l2_map && layer >= 0 && layer < NL;
         const int lcap = (l2_cap > 0 && l2_cap < P) ? l2_cap : P;
         for (int j = 0; j < nj; ++j) {
-            const Job jb_gu = gu[j];
-            const Job jb_dn = dn[j];
-            const int w = jb_gu.w;
+            // Read the two words this branch needs and nothing else. Taking the whole job by value is a 136-byte
+            // struct copy, and with no room left in the register file the compiler spills it to local memory - the
+            // cuobjdump of this kernel showed STACK 136 for exactly that copy, on a path that runs once per pick of
+            // the layer, in one thread, on the card's own critical path.
+            const int w = gu[j].w, n = gu[j].n;
             if (ec.slot_of[base + w] >= 0) {
-                if (g_cnt != j) {
-                    gu[g_cnt] = jb_gu;
-                    dn[g_cnt] = jb_dn;
-                }
-                ++g_cnt;
-            } else if (tier_on && l_cnt < lcap && jb_gu.n > 0 && jb_gu.n <= MAXT && l2_map[base + w]) {
+                s_keep[g_cnt++] = j;
+            } else if (tier_on && l_cnt < lcap && n > 0 && n <= MAXT && l2_map[base + w]) {
                 // the job's shape is checked here as well: what goes to the tier lands in the box's [l2][MAXT] rows,
                 // so a job wider than the box stays with the cards and the host worker rather than being written past
                 // the end of one of its lists
-                d_cpu_box->l2_w[l_cnt] = w;
-                d_cpu_box->l2_n[l_cnt] = jb_gu.n;
-                for (int s = 0; s < jb_gu.n; ++s) {
-                    d_cpu_box->l2_y[l_cnt][s] = jb_gu.y[s];
-                    d_cpu_box->l2_out[l_cnt][s] = jb_gu.out[s];
-                }
-                ++l_cnt;
+                s_src[1][l_cnt++] = j;
             } else {
-                d_cpu_box->miss_w[m_cnt] = w;
-                d_cpu_box->miss_n[m_cnt] = jb_gu.n;
-                for (int s = 0; s < jb_gu.n; ++s) {
-                    d_cpu_box->miss_y[m_cnt][s] = jb_gu.y[s];
-                    d_cpu_box->miss_out[m_cnt][s] = jb_gu.out[s];
-                }
-                ++m_cnt;
+                s_src[0][m_cnt++] = j;
             }
         }
         s_n_miss = m_cnt;
         s_n_l2 = l_cnt;
+        s_n_keep = g_cnt;
         njobs[0] = g_cnt;
         d_cpu_box->layer = layer;
         d_cpu_box->T = T;
@@ -325,30 +382,122 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         d_cpu_box->n_l2 = l_cnt;
     }
     __syncthreads();
-    if (s_n_miss > 0) {
-        for (int i = e; i < T * N; i += RR_THREADS) {
-            d_cpu_box->x_in[i] = x[i];
+    // 2 周目: worker が読む 2 本の list を block 全体で書く。1 job = 1 thread で、自分の job の語だけを自分の
+    // list 番号へ置くので、thread をどう配っても出来上がる配列は従来と同じ。pinned 越しの細切れ書込を 1 thread
+    // 直列でやっていた事こそが、物差し最後列（pinned_split）の正体だった。
+    for (int q = e; q < s_n_miss + s_n_l2; q += RR_THREADS) {
+        const bool to_tier = q < s_n_l2;
+        const int i = to_tier ? q : (q - s_n_l2);
+        // The same reason as above, on the road that already runs one thread per job: only the words below are ever
+        // read, so binding them by reference keeps the whole 136-byte struct out of the register file.
+        const Job& jb = gu[s_src[to_tier][i]];
+        int* pw = to_tier ? d_cpu_box->l2_w : d_cpu_box->miss_w;
+        int* pn = to_tier ? d_cpu_box->l2_n : d_cpu_box->miss_n;
+        int* py = to_tier ? &d_cpu_box->l2_y[i][0] : &d_cpu_box->miss_y[i][0];
+        int* po = to_tier ? &d_cpu_box->l2_out[i][0] : &d_cpu_box->miss_out[i][0];
+        pw[i] = jb.w;
+        pn[i] = jb.n;
+        for (int s = 0; s < jb.n; ++s) {
+            py[s] = jb.y[s];
+            po[s] = jb.out[s];
+        }
+    }
+    // box_dma（kernels.cu の router_route）が立つ時、この行は起動より前に copy engine が box へ届ている。block 全体
+    // に配っても同じ byte 列になるだけで、細切れの PCIe 書込を 1 launch の前に直列に置く時間が消えない。なのでここは
+    // 素通りする。barrier の位置と数、そしてこの先唯一の system fence（下）は一切動かさない。
+    if (!box_dma && s_n_miss > 0) {
+        // Sixteen bytes at a time where both ends allow it: this is the window's own activation, so a whole row per
+        // token crosses the link every layer, and a word per thread from one block never gets enough of them into
+        // the air to cover the latency. Every model's row is a whole number of float4s (static_assert below); the
+        // scalar road is the answer to a base the compiler cannot see is aligned, and it lands the same bytes.
+        static_assert(N % 4 == 0, "the pinned activation rows are walked in float4s, so a row has to divide by four");
+        constexpr int NX4 = N / 4;   // one row, as float4s
+        if ((((uintptr_t) &d_cpu_box->x_in[0] | (uintptr_t) x) & 15u) == 0) {
+            const float4* src = reinterpret_cast<const float4*>(x);
+            float4* dst = reinterpret_cast<float4*>(&d_cpu_box->x_in[0]);
+            for (int i = e; i < T * NX4; i += RR_THREADS) dst[i] = src[i];
+        } else {
+            for (int i = e; i < T * N; i += RR_THREADS) d_cpu_box->x_in[i] = x[i];
+        }
+    }
+    __syncthreads();
+    // 3 周目: この card が残す job だけを前へ詰める（njobs[0] が読む先）。詰めは list を読み終えた後でなければならない
+    // ので上の barrier が境目になる。詰めるのは高々 job 160 個の device 側コピー（pinned 越しではない）だが、1 thread
+    // 直列の 136 byte コピーを job 数だけ重ねれば物差しの pin_write 列へそのまま乗る。以前 1 thread だった理由は
+    // 「元 index が詰め先と重なり得る」ことそのものではなく、読む前に別の回が上書きし得ることだった。s_keep は昇順で
+    // s_keep[q] >= q だから、q より前の回が書く index（0 以上 q - 1 以下）は q が読む index より必ず小さく、q 以降の回が
+    // 書く index（q 以上）は q が読む index と同じで、同じ場合はコピー自体が無い（src == q）。つまり q の読みを q の書きより
+    // 前に終わらせておけば（warp 内で syncwarp を挟む）並列でも byte 列は同一で、降順にするとこの前提は崩れる。
+    static_assert(sizeof(Job) % sizeof(uint2) == 0, "the compaction walks a job in eight-byte words");
+    constexpr int JW = (int) (sizeof(Job) / sizeof(uint2));   // one job, as words
+    static_assert(JW <= 32, "one warp has to carry a whole job in one pass");
+    if ((((uintptr_t) &gu[0] | (uintptr_t) &dn[0]) & (sizeof(uint2) - 1u)) == 0) {
+        // one warp, one job per turn, each lane carrying its own two words of the gate|up and the down job. The road
+        // below is only the answer to a base this file cannot see is aligned, and it lands the same bytes.
+        if (e < 32) {
+            for (int q = 0; q < s_n_keep; ++q) {
+                const int src = s_keep[q];
+                if (src != q) {
+                    uint2 vg, vd;
+                    if (e < JW) {
+                        vg = reinterpret_cast<const uint2*>(&gu[src])[e];
+                        vd = reinterpret_cast<const uint2*>(&dn[src])[e];
+                    }
+                    __syncwarp();
+                    if (e < JW) {
+                        reinterpret_cast<uint2*>(&gu[q])[e] = vg;
+                        reinterpret_cast<uint2*>(&dn[q])[e] = vd;
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+    } else if (e == 0) {
+        for (int q = 0; q < s_n_keep; ++q) {
+            const int src = s_keep[q];
+            if (src != q) {
+                gu[q] = gu[src];
+                dn[q] = dn[src];
+            }
         }
     }
     // The tier reads this card's activation rows as they already stand (q8_1), which is what lets it run the very
     // gate|up and down kernels the cards run on the same bytes; only the window's rows, and only for a round that
     // has picks of its own. The rows and the misses are both written before the single counter bump below, so a
     // worker woken by that counter sees both lists whole.
-    __syncthreads();
-    if (s_n_l2 > 0 && xq_rows) {
+    // ... and with box_dma the tier's rows crossed the link by the copy engine before this launch, which is the same
+    // bytes earlier in the stream: the counter below still comes after everything the tier reads.
+    if (!box_dma && s_n_l2 > 0 && xq_rows) {
         constexpr int WROW = (int) (q8_1_bytes(N) / 4);   // one activation row, as words
-        const unsigned* src = reinterpret_cast<const unsigned*>(xq_rows);
-        unsigned* dst = reinterpret_cast<unsigned*>(&d_cpu_box->x_q8[0]);
-        for (int i = e; i < T * WROW; i += RR_THREADS) {
-            dst[i] = src[i];
+        if (WROW % 4 == 0 && ((((uintptr_t) &d_cpu_box->x_q8[0] | (uintptr_t) xq_rows) & 15u) == 0)) {
+            constexpr int WQ4 = (int) (q8_1_bytes(N) / 16);   // one activation row, as 16-byte chunks
+            const uint4* src = reinterpret_cast<const uint4*>(xq_rows);
+            uint4* dst = reinterpret_cast<uint4*>(&d_cpu_box->x_q8[0]);
+            for (int i = e; i < T * WQ4; i += RR_THREADS) dst[i] = src[i];
+        } else {
+            const unsigned* src = reinterpret_cast<const unsigned*>(xq_rows);
+            unsigned* dst = reinterpret_cast<unsigned*>(&d_cpu_box->x_q8[0]);
+            for (int i = e; i < T * WROW; i += RR_THREADS) dst[i] = src[i];
         }
     }
     __syncthreads();
     if ((s_n_miss > 0 || s_n_l2 > 0) && e == 0) {
+        // FNX_DEC_PROF, one stage deeper still: the report's pinned_split column runs from the end of the plan to the
+        // next node of the stream, and the measurements said the bytes are not in it - with the activation rows moved
+        // to the copy engine and the shared expert unbundled from the router, the column did not move at all. So the
+        // last stretch is cut into three here: pin_write up to the fence (the lists and, on the old road, the rows),
+        // pin_fence for the system fence and the two counters themselves, and pin_exit from the counter to that next
+        // node - which is the kernel retiring plus the stamp node's own start, so a big pin_exit means the block is
+        // still finishing work, not crossing the link. Layers with no picks never reach this brace: the report then
+        // charges the whole column to pin_write, so the three still add up to it either way (dec_prof.hpp).
+        if (prof) FNX_DP_NOW(prof[4]);
+        // One system fence, in front of the counters. Everything the workers read was written above the barrier
+        // above, and nothing after this point is written into the box - so the second fence the old code paid for
+        // had nothing left to order, and it sat on the critical path of every layer that has picks.
         __threadfence_system();
         if (s_n_miss > 0) d_cpu_box->req_seq = d_cpu_box->req_seq + 1ULL;
         if (s_n_l2 > 0) d_cpu_box->l2_req_seq = d_cpu_box->l2_req_seq + 1ULL;
-        __threadfence_system();
+        if (prof) FNX_DP_NOW(prof[5]);
     }
 }
 

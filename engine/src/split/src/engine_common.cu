@@ -1,6 +1,8 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "dec_prof.hpp"
+#include "swap_epoch.hpp"
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -806,10 +808,21 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     };
     h_.ctl[0] = pos_;
     h_.ctl[1] = (int) take_tags(1);
+    // FNX_SWAP_EPOCH (swap_epoch.hpp): one answer for this window, for every card. It goes out only when the answer
+    // changed since the last time we sent one, which is twice a section at most; an ordinary window adds no CUDA
+    // call and the captured graph keeps its nodes, because the plan reads the answer from a word on the card rather
+    // than being told it at capture time. The copy rides the same stream the window launches on, so it lands first.
+    const swap_epoch::Decision epoch = swap_epoch::begin_window();
+    if (epoch.push) {
+        if (!h_.swap_go) h_.swap_go = halloc<int>(1);
+        h_.swap_go[0] = epoch.go;
+    }
     float* bv = h_.bv;
     int* bi = h_.bi;
-    auto upload = [&](int, CardBuf& b, const CardW&) {
+    auto upload = [&](int, CardBuf& b, const CardW& w) {
         ck(cudaEventRecord(b.ev0, b.st), "event");
+        if (epoch.push && w.ec.promote_go)
+            ck(cudaMemcpyAsync(w.ec.promote_go, h_.swap_go, sizeof(int), cudaMemcpyHostToDevice, b.st), "swap epoch");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
     };
@@ -861,6 +874,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
         last_card_ms[c] = ms;
+        // FNX_SWAP_EPOCH: the window's picks are in the box the card answered from, and this is the one place that
+        // reads it for every card once the window is done. The rate they build steers only the next section length.
+        swap_epoch::note_window(c, b.cpu_box);
     });
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
     std::vector<int> out(T);
@@ -874,6 +890,21 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     last_gpu_ms = gpu_ms;
+    // FNX_DEC_PROF (dec_prof.hpp): every card's stream has synchronized just above, so the stamps are this window's.
+    // Off, the whole block is one branch and nothing at all is read from the device.
+    if (dp::on()) {
+        dp::collect();
+        dp::Sample s;
+        s.T = T;
+        s.wall_ms = last_ms;
+        s.embed_ms = last_embed_ms;
+        s.gpu_ms = last_gpu_ms;
+        s.launch_ms = last_launch_ms;
+        for (int c = 0; c < NCARD; ++c) s.card_ms[c] = last_card_ms[c];
+        s.draft_ms = last_draft_ms;
+        s.draft_gpu_ms = last_draft_gpu_ms;
+        dp::sample(s);
+    }
     return out;
 }
 

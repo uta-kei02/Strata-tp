@@ -178,11 +178,15 @@ inline std::string size_text(double bytes) {
 }
 
 // The one line for the log when not everything is locked (empty when everything is); the owner's wording of 11-11.
-inline std::string lock_line(const std::vector<LockPart>& parts, const LockOutcome& o) {
+// The caller may say why in its own words (a third argument): when it deliberately spent part of the allowance
+// elsewhere, "this account may lock at most X" would blame the account for a choice the caller made. An empty
+// override, which is what every caller that has nothing to say passes, keeps the wording exactly as it was.
+inline std::string lock_line(const std::vector<LockPart>& parts, const LockOutcome& o, const char* why_override = "") {
     (void) parts;
     if (o.locked >= o.want) return "";
     std::string why;
-    if (o.limited_by_ram) why = "locking more would leave less than " + size_text((double) o.env.reserve) + " of RAM free";
+    if (why_override != nullptr && *why_override != '\0') why = why_override;
+    else if (o.limited_by_ram) why = "locking more would leave less than " + size_text((double) o.env.reserve) + " of RAM free";
     else if (o.env.limit != UINT64_MAX) why = "this account may lock at most " + size_text((double) o.env.limit);
     else why = std::string("the system refused: ") + std::strerror(o.err ? o.err : ENOMEM);
     // a sliver (under 0.05 GiB of a table of GiB: it would print as "0.0 of its 27.5 GiB") counts as nothing locked

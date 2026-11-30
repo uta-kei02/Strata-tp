@@ -25,12 +25,27 @@
 #error "kernels.cu: compile with -DFNX_KPART=0..8 (one object per part)"
 #endif
 
+// FNX_DEC_PROF: the card's own nanosecond clock, read wherever a boundary needs one (dec_prof.hpp). A macro rather
+// than a helper, so every part of this file can reach it without carrying a definition it may never reference.
+#if FNX_HIP
+#define FNX_DP_NOW(dst) ((dst) = 0ULL)
+#else
+#define FNX_DP_NOW(dst) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(dst))
+#endif
+
 namespace fnx {
 
 namespace {
 
 void ck_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+// the copy engine's own error, in the same words as the launch check above. This file's wrappers never carried a
+// cuda call that could fail before the launch itself, so the check lives here rather than reaching for the engine's
+// (engine_common.cu) - a kernels-only build links without that file and stays buildable.
+void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
@@ -1047,6 +1062,18 @@ __global__ void k_argmax_fin(unsigned long long* keys, int T, int v0, float* bv,
 
 // ================================================================ launch wrappers
 #if FNX_KPART == 0
+// FNX_DEC_PROF's boundary stamps: one kernel, compiled once here, that the engine calls through the launcher below.
+// On a captured window it becomes a node between the kernels it brackets, and on replay it reads the clock again.
+__global__ void k_dp_stamp(unsigned long long* p, int n) {
+    if (threadIdx.x < n) FNX_DP_NOW(p[threadIdx.x]);
+}
+
+void dp_stamp(unsigned long long* p, int n, void* st) {
+    if (p == nullptr || n <= 0) return;
+    k_dp_stamp<<<1, 32, 0, (cudaStream_t) st>>>(p, n);
+    ck_launch("dp_stamp");
+}
+
 std::vector<Q8Twin>& q8_twins() {
     static std::vector<Q8Twin> v;
     return v;
@@ -1819,8 +1846,16 @@ __global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* n
 }
 // the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) from their host copies to
 // their slots in pool p
-__global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes) {
+// cnt (FNX_DEC_PROF, dec_prof.hpp): two counters this kernel adds its own listing into - how many experts it was
+// asked for, and how many bytes those add up to. One thread of one block does it, so the count costs nothing beside the
+// copies; null, which is how every other caller reaches it, costs one test.
+__global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes,
+                                                    unsigned long long* cnt) {
     const int n = list[0];
+    if (cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0 && n > 0) {
+        atomicAdd(&cnt[0], (unsigned long long) n);
+        atomicAdd(&cnt[1], (unsigned long long) ((size_t) n * (gu_bytes + dn_bytes)));
+    }
     const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
         const int k = (int) (i / per);
@@ -1837,7 +1872,8 @@ __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const
 }
 }  // namespace
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st) {
-    k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]);
+    // the arena's fill, once at load: no ruler wants its count
+    k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p], nullptr);
     ck_launch("cache_copy");
 }
 __global__ void __launch_bounds__(32) k_cache_commit(ExpertCache ec, int p, const int* list) {
@@ -1867,12 +1903,103 @@ __global__ void __launch_bounds__(32) k_dmz_commit(ExpertCache ec, int p, const 
         }
     }
 }
-void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
+namespace {
+// FNX_CACHE_TAIL: the window's deferred listings, one grid. The grid is one-dimensional on purpose: every block walks
+// the layers itself and each layer's own row of list0 (lstride words wide, the same shape moe_cache hands one layer)
+// holds its count and its packed expert/slot pairs. A second grid dimension would mean one block per layer per lane of
+// the copy, which is the width of a whole machine - beside the window's head it measured as a loss, the head itself
+// going from 0.64 ms to 1.99 ms, because the copies were competing for the launch rather than hiding behind it. What
+// a layer moves is its pool's own gu plus down, so the bytes land exactly where this layer's k_cache_copy would have
+// put them - a layer that listed nothing moves nothing, and a slot that was given back in between is skipped here for
+// the same reason it was skipped there (the target fell below the pool's first slot).
+__global__ void __launch_bounds__(256) k_cache_copy_tail(ExpertCache ec, const int* list0, int lstride,
+                                                         unsigned long long* cnt) {
+    for (int lyr = 0; lyr < NL - 1; ++lyr) {
+        const int p = ec.pool_of[lyr];
+        const int* list = list0 + (size_t) lyr * (size_t) lstride;
+        const int n = list[0];
+        if (n <= 0) continue;
+        // one thread of one block per layer adds this layer's own listing; null, as every other caller leaves it, costs a test
+        if (cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0 && n > 0) {
+            atomicAdd(&cnt[0], (unsigned long long) n);
+            atomicAdd(&cnt[1], (unsigned long long) ((size_t) n * ec.slot_bytes[p]));
+        }
+        const size_t ug = ec.dn_off[p] / 16, per = ug + (ec.slot_bytes[p] - ec.dn_off[p]) / 16;
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
+            const int k = (int) (i / per);
+            const size_t o = i % per;
+            const unsigned int packed = (unsigned int) list[1 + k];
+            const int g = (int) (packed & 0xffffu);
+            const int slot = (int) (packed >> 16);
+            const int target_slot = (slot > 0) ? slot : ec.slot_of[g];
+            if (target_slot < ec.s0[p]) continue;
+            char* at = ec.pool[p] + (size_t) (target_slot - ec.s0[p]) * ec.slot_bytes[p];
+            if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
+            else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        }
+    }
+}
+// ... and the same publish as k_dmz_commit, in one block that walks the layers in order: only after these bytes is an
+// expert's slot visible to a router, so keeping it behind the copy grid is what makes the deferral mean nothing to
+// the next window. The order is the stream's own - this launch sits behind the copy launch and in front of the join.
+__global__ void __launch_bounds__(32) k_dmz_commit_tail(ExpertCache ec, const int* list0, int lstride) {
+    for (int lyr = 0; lyr < NL - 1; ++lyr) {
+        const int p = ec.pool_of[lyr];
+        const int* list = list0 + (size_t) lyr * (size_t) lstride;
+        const int n = list[0];
+        for (int k = threadIdx.x; k < n; k += blockDim.x) {
+            const unsigned int packed = (unsigned int) list[1 + k];
+            const int g = (int) (packed & 0xffffu);
+            const int slot = (int) (packed >> 16);
+            if (slot >= ec.s0[p]) {
+                ec.owner[slot] = g;
+                ec.slot_of[g] = slot;
+                char* at = ec.pool[p] + (size_t) (slot - ec.s0[p]) * ec.slot_bytes[p];
+                ec.ep_gu[g] = at;
+                ec.ep_dn[g] = at + ec.dn_off[p];
+            }
+        }
+    }
+}
+}  // namespace
+// the plan alone, with moe_cache's own stride check (a layer whose experts are not its pool's size is a bug either way)
+void moe_cache_defer(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs,
+                     const int* njobs) {
+    const int p = ec.pool_of[layer];
+    if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
+        throw std::runtime_error("moe_cache_defer: the layer's experts are not its pool's size");
+    if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
+    ck_launch("moe_cache_defer");
+}
+void moe_cache_tail(const ExpertCache& ec, const int* list, void* st, unsigned long long* tail_ctr) {
+    cudaStream_t s = (cudaStream_t) st;
+    if (NL <= 1) return;
+    // FNX_TAIL_BLOCKS: how many blocks this one deferred grid spreads its copies over. Each block walks every layer's
+    // listing grid-stride and one block publishes in the layers' own order, so every width from one block up lands
+    // the same bytes in the same slots in the same order - what the width buys is only how much of the machine the
+    // copies take, and beside them sits the window's head. Measured over the layers' whole width, that head itself
+    // went from 0.64 ms to 1.99: the copies were competing for the launch, not hiding behind it, and the copies cost
+    // the same either way because the link is what sets their pace. Default 4, clamped to 1..64, no layer dimension
+    // at all - the width is now the only thing the knob says about the grid.
+    static const int tail_blocks = []() {
+        const long long v = env_int("FNX_TAIL_BLOCKS", 4);
+        return (int) (v < 1 ? 1 : (v > 64 ? 64 : v));
+    }();
+    // the ruler, on the very stream the tail runs on: its own two stamps bracket the copies, and its two counters
+    // ride in the copy grid. A null buffer launches nothing and costs the grid one test per block.
+    if (tail_ctr) dp_stamp(tail_ctr, 1, s);
+    k_cache_copy_tail<<<dim3(tail_blocks, 1), 256, 0, s>>>(ec, list, CACHE_LSTRIDE, tail_ctr ? tail_ctr + 4 : nullptr);
+    k_dmz_commit_tail<<<dim3(1, 1), 32, 0, s>>>(ec, list, CACHE_LSTRIDE);
+    if (tail_ctr) dp_stamp(tail_ctr + 1, 1, s);
+    ck_launch("moe_cache_tail");
+}
+void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs,
+               const int* njobs, unsigned long long* copy_ctr) {
     const int p = ec.pool_of[layer];
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
     if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
-    k_cache_copy<<<64, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
+    k_cache_copy<<<64, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride, copy_ctr);
     k_dmz_commit<<<1, 32, 0, (cudaStream_t) st>>>(ec, p, list);
     ck_launch("moe_cache");
 }
@@ -2201,62 +2328,209 @@ namespace fnx {
 // the lists is skipped, which is what a worker that cannot answer a round answers it with anyway (zero), and it is
 // what keeps a bad value from writing outside the rows of part the pairs own (measured: an MMU write fault on a
 // Turing card, Xid 31 FAULT_PDE ACCESS_TYPE_VIRT_WRITE, with this kernel the only new writer there).
+//
+// One row at a time, and the rows shared out over the grid: block b copies the b-th, b + gridDim.x-th, ... of the
+// rows worth taking. Every block walks the same list and reaches the same row for the same pick, so no block needs a
+// word with another and the bytes that land are the bytes one block used to write, in the same order per row.
 __device__ __forceinline__ void merge_rows(float* part, const float* src, int n, const int* n_list, const int* out_list) {
     constexpr int LIM = MAXT * TOPK;   // the lists' width, and part's rows before the shared expert's at part + P * N
-    int slots = 0;
+    constexpr int NW = N / 4;          // one row, counted in float4s
+    static_assert(N % 4 == 0, "the merge walks a row in float4s, so a row has to divide by four");
+    // Sixteen bytes at a time where the two ends allow it. The rows come in over a link whose latency, not width,
+    // was setting the pace: with a float per thread the reads one block can have in the air never covered it, and
+    // the same rows read on the two cards came out 1.58x apart. A row of any model's width is a whole number of
+    // float4s, so the wide path is the only one that runs; the scalar one stays as the answer to a base the
+    // compiler cannot see is aligned, and it is what an unaligned mapped field would take.
+    const bool wide = (((uintptr_t) part | (uintptr_t) src) & 15u) == 0;
+    int slots = 0, u = 0;
     for (int m = 0; m < n && m < LIM && slots < LIM; ++m) {
         const int mn = n_list[m];
         if (mn <= 0 || mn > MAXT) continue;
         for (int s = 0; s < mn && slots + s < LIM; ++s) {
             const unsigned int out_slot = (unsigned int) out_list[(size_t) m * MAXT + s];
             if (out_slot >= (unsigned int) LIM) continue;
+            if (u++ % (int) gridDim.x != (int) blockIdx.x) continue;   // this block's turn, counted over good rows only
             const float* from = src + (size_t) (slots + s) * N;
             float* to = part + (size_t) out_slot * N;
-            for (int i = threadIdx.x; i < N; i += 256) to[i] = from[i];
+            if (wide) {
+                const float4* f4 = reinterpret_cast<const float4*>(from);
+                float4* t4 = reinterpret_cast<float4*>(to);
+                for (int i = threadIdx.x; i < NW; i += (int) blockDim.x) t4[i] = f4[i];
+            } else {
+                for (int i = threadIdx.x; i < N; i += (int) blockDim.x) to[i] = from[i];
+            }
         }
         slots += mn;
     }
 }
 
-__global__ void __launch_bounds__(256) k_cpu_moe_merge(CpuMoeBox* box, float* part) {
-    if (!box) return;
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        if (box->n_miss > 0) {
-            const unsigned long long target = box->req_seq;
-            while (*(volatile const unsigned long long*) &box->done_seq < target) {
-                __nanosleep(64);
+// The same rows as halves, which is what the host worker fills when FNX_MERGE_FP16 is on (kernels.hpp). The walk over
+// the lists, the rows it takes and the row each one lands on are the fp32 walk's, line for line - only the bytes per
+// row differ, and part still receives the fp32 numbers a half carries. A 16-byte group of halves is eight values, so
+// the wide path reads one group and writes two float4s. The alignment test is per row and not per buffer because a
+// model whose row is not a whole number of 16-byte groups alternates between aligned and 8-byte rows, and taking the
+// wide path on the second of them would be a misaligned read rather than a slow one.
+__device__ __forceinline__ void merge_rows_h(float* part, const uint16_t* src, int n, const int* n_list, const int* out_list) {
+    constexpr int LIM = MAXT * TOPK;   // the lists' width, and part's rows before the shared expert's at part + P * N
+    constexpr int NH = N / 8;          // one row, counted in 16-byte groups of halves
+    static_assert(N % 4 == 0, "the merge widens a row by bytes, so a row has to divide by four");
+    const bool wide = ((uintptr_t) part & 15u) == 0;
+    int slots = 0, u = 0;
+    for (int m = 0; m < n && m < LIM && slots < LIM; ++m) {
+        const int mn = n_list[m];
+        if (mn <= 0 || mn > MAXT) continue;
+        for (int s = 0; s < mn && slots + s < LIM; ++s) {
+            const unsigned int out_slot = (unsigned int) out_list[(size_t) m * MAXT + s];
+            if (out_slot >= (unsigned int) LIM) continue;
+            if (u++ % (int) gridDim.x != (int) blockIdx.x) continue;   // this block's turn, counted over good rows only
+            const uint16_t* from = src + (size_t) (slots + s) * N;
+            float* to = part + (size_t) out_slot * N;
+            if (wide && (((uintptr_t) from | (uintptr_t) to) & 15u) == 0) {
+                const uint4* h4 = reinterpret_cast<const uint4*>(from);
+                float4* t4 = reinterpret_cast<float4*>(to);
+                for (int i = threadIdx.x; i < NH; i += (int) blockDim.x) {
+                    const uint4 grp = h4[i];
+                    const __half2* hp = reinterpret_cast<const __half2*>(&grp);
+                    const float2 v0 = __half22float2(hp[0]);
+                    const float2 v1 = __half22float2(hp[1]);
+                    const float2 v2 = __half22float2(hp[2]);
+                    const float2 v3 = __half22float2(hp[3]);
+                    t4[2 * i] = make_float4(v0.x, v0.y, v1.x, v1.y);
+                    t4[2 * i + 1] = make_float4(v2.x, v2.y, v3.x, v3.y);
+                }
+                // a row that is a multiple of four but not of eight halves: the last four of it, scalar
+                for (int i = NH * 8 + threadIdx.x; i < N; i += (int) blockDim.x) to[i] = __half2float(__ushort_as_half(from[i]));
+            } else {
+                for (int i = threadIdx.x; i < N; i += (int) blockDim.x) to[i] = __half2float(__ushort_as_half(from[i]));
             }
-            __threadfence_system();
         }
-        // rev.15-M2b-2: the tier card's rows, on a counter of their own. Each answer counts the same req_seq bumps, so
-        // a round whose picks went to the tier never waits on the host worker and the other way round; a layer with
-        // neither pays no wait at all, which is what keeps a captured graph replayable on a tier-less run.
-        if (box->n_l2 > 0) {
-            const unsigned long long target = box->l2_req_seq;
-            while (*(volatile const unsigned long long*) &box->l2_done_seq < target) {
-                __nanosleep(64);
-            }
-            __threadfence_system();
-        }
+        slots += mn;
     }
-    __syncthreads();
+}
+
+// How many blocks the add runs across. Nothing here asks the device how many SMs it has: the waits spin on counters
+// the host worker and the tier's own worker write, never on anything a block of this grid does, so no order of waves
+// can deadlock them, and a grid this small sits beside whatever else the replay has running. FNX_MERGE_BLOCKS A/Bs
+// the width without a rebuild; anything out of range means the default. The default is the width that measured the
+// fastest of the ones tried - a window's rows spread wider than this paid for the extra blocks in the barrier, and
+// narrower than this left blocks reading more than one row each.
+inline int merge_blocks() {
+    static const int v = []() {
+        const long long n = env_int("FNX_MERGE_BLOCKS", 32);
+        return n >= 1 && n <= 256 ? (int) n : 32;
+    }();
+    return v;
+}
+
+// FNX_MERGE_FP16, read the same one-time way the width above is: the worker thread that fills the box and the kernel
+// that empties it have to agree, and they agree because both call this and neither can see the environment change
+// under it. Default on; =0 is the fp32 rows, byte for byte what this path did before halves existed.
+bool merge_fp16() {
+    static const bool v = env_int("FNX_MERGE_FP16", 1) != 0;
+    return v;
+}
+
+// FNX_MERGE_FENCE, read the same one-time way the two above are: 0 (unset, the default) takes the fence out, which is
+// what measured the faster of the two on a decode window; =1 puts it back exactly where it has always been.
+// Skipping it does not reorder the answers: the wait in front of the add is its own kernel on the same stream, and
+// it fences at system scope the moment each of the two counters clears (both fences inside k_cpu_moe_wait), and a
+// stream-order kernel boundary is itself a dependency - no block of the add grid exists, let alone loads, before
+// that fence has run, and a new grid does not inherit the L1 lines the grid before it touched. The rows read are
+// the same bytes either way, so this only A/Bs asking twice. A run that sets it has to answer the same prompt token
+// for token, which is exactly how the flag is meant to be checked.
+inline bool merge_fence() {
+    static const bool v = env_int("FNX_MERGE_FENCE", 0) != 0;
+    return v;
+}
+
+// The wait, on its own: one thread of one block, and nothing else. Asking every block of the add to watch the two
+// counters itself looked safe (each one moved on the moment the answer it was waiting for landed) but it measured
+// badly: with sixteen blocks polling the same two words over a link, the waits themselves grew by more than the copy
+// saved, because the polling is traffic the worker's own write has to queue behind. One reader asks the link for two
+// addresses instead of two per block, and the sleep keeps even that rare. Nothing this grid is waiting for lives
+// inside it - the answers come from the host worker and the tier's worker - so no ordering of the two launches can
+// starve anyone, and the add grid never has to be scheduled for the wait to finish.
+__global__ void __launch_bounds__(32) k_cpu_moe_wait(CpuMoeBox* box, unsigned long long* prof) {
+    if (!box || threadIdx.x != 0) return;
+    // FNX_DEC_PROF: the three reads sit where the waits are, so the ruler names which of the two answers the card was
+    // actually stuck on. With the wait in one place there is no "which block reports it" question left to answer, and
+    // a null buffer (every run that did not ask) costs one test on one thread.
+    if (prof) FNX_DP_NOW(prof[0]);
+    if (box->n_miss > 0) {
+        const unsigned long long target = box->req_seq;
+        while (*(volatile const unsigned long long*) &box->done_seq < target) {
+            __nanosleep(64);
+        }
+        __threadfence_system();
+    }
+    if (prof) FNX_DP_NOW(prof[1]);
+    // rev.15-M2b-2: the tier card's rows, on a counter of their own. Each answer counts the same req_seq bumps, so
+    // a round whose picks went to the tier never waits on the host worker and the other way round; a layer with
+    // neither pays no wait at all, which is what keeps a captured graph replayable on a tier-less run.
+    if (box->n_l2 > 0) {
+        const unsigned long long target = box->l2_req_seq;
+        while (*(volatile const unsigned long long*) &box->l2_done_seq < target) {
+            __nanosleep(64);
+        }
+        __threadfence_system();
+    }
+    if (prof) FNX_DP_NOW(prof[2]);
+}
+
+// The add: the same rows, over the same grid, with no polling anywhere in it. The wait in front of it has run and
+// returned by the time a block of this grid exists, so the answer has landed; the only thing left to establish is the
+// ordering that makes the worker's rows visible to these reads, which is the one thread + barrier the waiting version
+// did per block, kept as written so a block never reads a row the fence has not reached. FNX_MERGE_FENCE=0 drops
+// that pair - the flag arrives as an argument so the decision is made once on the host at capture time, the same way
+// the shape of the rows is, and cannot disagree between capture and replay.
+__global__ void __launch_bounds__(256) k_cpu_moe_add(CpuMoeBox* box, float* part, bool fp16, bool fence) {
+    if (!box) return;
+    if (fence) {
+        // fence is one value for the whole grid, so the barrier stays block-uniform either way
+        if (threadIdx.x == 0) __threadfence_system();
+        __syncthreads();
+    }
     const int n_miss = box->n_miss, n_l2 = box->n_l2;
-    if (n_miss <= 0 && n_l2 <= 0) return;
-    merge_rows(part, box->y_out, n_miss, box->miss_n, &box->miss_out[0][0]);
+    if (n_miss <= 0 && n_l2 <= 0) {
+        // Neither answer has a row for this layer: nothing to add, and the launcher's stamp closes the stretch at the
+        // same point it would have closed it had there been rows.
+        return;
+    }
+    // The host worker's rows, in whichever shape this run fills them (FNX_MERGE_FP16). Both walks take the same rows
+    // and write the same fp32 numbers into part; only the width of the trip over the link differs.
+    if (fp16)
+        merge_rows_h(part, box->y_out_h, n_miss, box->miss_n, &box->miss_out[0][0]);
+    else
+        merge_rows(part, box->y_out, n_miss, box->miss_n, &box->miss_out[0][0]);
     // the tier's rows, in the order its worker built them (the same walk of the box, so the same row for the same
-    // pick). Rows the worker left unwritten it zeroed, so a tier that failed lands as a zero and not as a NaN.
+    // pick). Rows the worker left unwritten it zeroed, so a tier that failed lands as a zero and not as a NaN. The
+    // tier answers into l2_y_out as floats: its own link is a device-to-host copy of its choosing, and halving that
+    // one is a separate change with a separate ruler, so it stays as it was.
     merge_rows(part, box->l2_y_out, n_l2, box->l2_n, &box->l2_out[0][0]);
 }
 
-void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st) {
+void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st, unsigned long long* prof) {
     if (!d_cpu_box) return;
-    k_cpu_moe_merge<<<1, 256, 0, (cudaStream_t) st>>>(d_cpu_box, part);
-    ck_launch("cpu_moe_merge");
+    const cudaStream_t s = (cudaStream_t) st;
+    // Two ordinary kernels on the stream the window is captured on, one behind the other: on replay the graph meets
+    // them in that order every round, which is what makes them a pair of capture nodes rather than anything decided at
+    // replay time. The name the callers use is unchanged, so no caller has to know the split happened.
+    k_cpu_moe_wait<<<1, 32, 0, s>>>(d_cpu_box, prof);
+    ck_launch("cpu_moe_wait");
+    // decided at capture time and fixed into the node: the shape cannot move between capture and replay, and
+    // merge_fp16() has one answer for the whole process anyway
+    k_cpu_moe_add<<<merge_blocks(), 256, 0, s>>>(d_cpu_box, part, merge_fp16(), merge_fence());
+    ck_launch("cpu_moe_add");
+    // FNX_DEC_PROF: the add ends where the grid ends, which is the next node in the stream. A read inside the kernel
+    // could only ever name one block's finish, and once the rows are shared out that is the block that happened to
+    // draw the shortest rows - the ruler would have reported the fastest block of the card as the card.
+    if (prof) dp_stamp(prof + 3, 1, st);
 }
 
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
-                  float* sh_out, CpuMoeBox* d_cpu_box, const char* l2_map, const void* xq_rows, int l2_cap) {
+                  float* sh_out, CpuMoeBox* d_cpu_box, const char* l2_map, const void* xq_rows, int l2_cap,
+                  unsigned long long* prof) {
     cudaStream_t s = (cudaStream_t) st;
     ShexpUp su;
     if (sh_gu) {
@@ -2276,9 +2550,31 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     // a tier that cannot be sent this card's activation rows is a tier with no picks: without them it would compute
     // the wrong rows, and dropping the map instead leaves every pick on the paths that can answer it (l2_dec.hpp)
     if (l2_map && !xq_rows) l2_map = nullptr;
+    // FNX_BOX_DMA: the rows the host worker and the expert tier read out of the pinned box travel by the copy
+    // engine, in front of the launch below, instead of being hand-carried by the router's own threads. Those rows
+    // are this window's own activation, so a whole row per token per layer crossed the link one scalar at a time
+    // from a single block, never enough of them in the air to cover the latency - that was the ruler's last column.
+    // Nothing about the bytes changes: the copy is not gated on the picks (a layer whose picks all fell elsewhere
+    // lands the same rows, and nobody reads them until the counter this launch publishes), and the worker and the
+    // tier still only ever look at the box after that counter, which the kernel bumps behind a system fence once
+    // the lists are whole. Off, the rows go back to the kernel's own way out and every number means what it did.
+    // Off is the default now: the measured round paid 1.11 ms (card 1 1.21) of copy engine for rows the kernel had
+    // been carrying for free, and the ruler's last column did not fall with them - the two together made it a loss,
+    // so the rows were never the milliseconds there. The three-way split of that column (moe.cuh) says what is.
+    static const bool box_dma = env_int("FNX_BOX_DMA", 0) != 0;
+    if (d_cpu_box != nullptr && box_dma) {
+        ck(cudaMemcpyAsync(&d_cpu_box->x_in[0], x, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, s), "router box rows");
+        if (l2_map && xq_rows)
+            ck(cudaMemcpyAsync(&d_cpu_box->x_q8[0], xq_rows, (size_t) T * q8_1_bytes(N), cudaMemcpyDeviceToHost, s), "router box q8");
+    }
+    // FNX_DEC_PROF: where the box's rows landed, so the ruler's router columns can tell the copy engine from the
+    // kernel's own writes. With the copies off the mark is not taken either: a stamp node of its own is a launch
+    // between two real ones, and 48 of them per window showed up as 0.18 ms of nothing at all. Off, the rows stay
+    // charged to pinned_split, where they always were, and dec_prof.hpp folds the column to zero.
+    if (prof && box_dma) dp_stamp(prof + 3, 1, s);
 #define FNX_RR(t) \
     k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, \
-                                                  d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap)
+                                                  d_cpu_box, l2_map, (const unsigned char*) xq_rows, l2_cap, box_dma ? 1 : 0, prof)
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;
@@ -2558,16 +2854,13 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
     for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = out, g.end[s] = rows, g.stride[s] = rows;
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
-    // compiled for its one use, qkvz, as q8s_gemv alone would run them: 4096 to 8191 rows two a warp; the 27B's 8192
-    // and more (on two cards) four
-#if FNX_27B
+    // compiled for its one use, qkvz, and doing what q8s_gemv alone would do with the same matrix: two rows a warp
+    // from 4096, four from 8192 - the same test q8s_run makes, so taking the two matrices in one launch moves no
+    // value. A matrix reaches 8192 by its own width or by being split over two cards, so nothing here names a model,
+    // and each sum still takes the same steps in the same order (dense.cuh): the values do not move with R
     if (rows < 4096) throw std::runtime_error("q8s_gemv_f32: compiled for 4096 rows or more (qkvz)");
     if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
-#else
-    if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
-    q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
-#endif
     ck_launch("q8s_gemv_f32");
 }
 #endif

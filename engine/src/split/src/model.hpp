@@ -115,6 +115,20 @@ struct ExpertCache {
     int arena_pool = -1;
     int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
+    // The L1 cache's own five bars. They used to be literals inside the plan (moe.cuh); the ruler's ffn_sub row made
+    // the copies they cause worth 1.56 ms a window, so they have to be re-tuned without a rebuild. model.cpp reads
+    // FNX_SWAP_MIN_SC / FNX_SWAP_SEED / FNX_SWAP_COOL / FNX_GRAV_BASE / FNX_GRAV_STREAK into these, and the default
+    // of each is the literal it replaces - unset, every one of them means exactly what it did before.
+    int swap_min_sc = 64;                // FNX_SWAP_MIN_SC: the coldest victim still counts as serving, so the swap stops
+    int swap_seed = 192;                 // FNX_SWAP_SEED: the starting score of an expert that just took a slot
+    int swap_cool = 32;                  // FNX_SWAP_COOL: the warmth left to the expert a slot just gave up
+    int grav_base = 80;                  // FNX_GRAV_BASE: the score one firing adds to the expert that fired
+    int grav_streak = 60;                // FNX_GRAV_STREAK: the extra for a firing that met the last one in the mask
+    // FNX_SWAP_EPOCH (swap_epoch.hpp): a word on the card saying whether this window is a promotion round. The host
+    // controller decides once per window, for both cards alike, and writes it just before the window's graph runs;
+    // a window that is not one plans no victim and lists no move, so its copies and their waits cost nothing. Null
+    // (a cache built without the ruler, or prefill) means "promote every window", which is what it always did.
+    int* promote_go = nullptr;
 };
 
 struct LayerW {
@@ -267,6 +281,19 @@ struct Model {
     // largest pool left to the engine). free_experts gives that back, so new settings can place them again
     void place_experts();
     void free_experts();
+    // FNX_MLOCK_AFTER_DROP (docs/m3_plan.md sec.3): what lock_tables was handed, so the part of the word tables this
+    // machine could not lock at load time can be locked once the expert tier has handed its host copies back. A name,
+    // the bytes and how far the lock got - nothing else, and empty unless the knob asked for it.
+    struct TableLock {
+        std::string name;
+        const uint8_t* data = nullptr;
+        size_t nbytes = 0;
+        size_t locked = 0;   // the prefix of the table lock_tables managed to lock
+    };
+    std::vector<TableLock> table_locks;
+    // the tail of those tables, locked after l2::drop_host: the host RAM that came back there is what this spends,
+    // so the two together cost nothing extra. A no-op (and no log line) unless FNX_MLOCK_AFTER_DROP=1.
+    void lock_after_drop();
     std::string image() const;          // HOLD: the cards' tables for a worker
     // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
     void restore(const std::string& image, const Store& store);

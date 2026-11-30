@@ -9,6 +9,7 @@
 #include "l2_dec.hpp"
 #include "l2_offload.hpp"
 #include "dec_stats.hpp"
+#include "dec_prof.hpp"
 
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -40,6 +41,54 @@ namespace fnx {
 // first verify window (both Turing cards' Xid 31 FAULT_PDE ACCESS_TYPE_VIRT_WRITE could only be told apart by which
 // writer and which word they touched). One launch and one sync per card, before anything is captured.
 __global__ void k_box_tail(float* last) { *last = 1.0f; }
+
+// FNX_ST2_PRIO: whose queue the window's deferred L1 cache copies ride beside the head - "high", "default" or "low",
+// high when unset. A name the parser cannot read is a setting someone typed wrong, so it stops the start-up naming
+// the variable and the value, the way every other FNX_ setting does (env.hpp).
+inline int st2_prio_choice() {
+    const char* v = std::getenv("FNX_ST2_PRIO");
+    if (!v) return 0;
+    char name[16] = {0};
+    size_t n = 0;
+    for (; v[n] != '\0' && n + 1 < sizeof(name); ++n)
+        name[n] = (v[n] >= 'A' && v[n] <= 'Z') ? (char) (v[n] - 'A') : v[n];
+    if (std::strcmp(name, "high") == 0) return 0;
+    if (std::strcmp(name, "default") == 0) return 1;
+    if (std::strcmp(name, "low") == 0) return 2;
+    throw std::runtime_error(std::string("FNX_ST2_PRIO: '") + v + "' is not high, default or low");
+}
+
+// FNX_QKVZ_FUSE=0 puts the second matrix back on its own launch on the second stream; unset (the default) keeps the
+// two matrices in the one launch. Nothing is chosen by a model's width here: the fused launch does the same sums in
+// the same order as the two separate ones (dense.cuh), so the flag only moves work between two queues. It exists so
+// a card that prefers the split can say so without a rebuild.
+inline bool qkvz_fuse_on() {
+    static const bool v = env_int("FNX_QKVZ_FUSE", 1) != 0;
+    return v;
+}
+
+// FNX_L3_GU_STEP / FNX_L3_DN_STEP: how wide a chunk of an absent expert one host worker takes - gate/up rows for
+// the first, down columns for the second. The two are work splitters, not part of the answer: gate/up runs one
+// independent dot product per row (engine/src/dsv41/ds4_gg_cpu.cpp, dots() walks [r0,r1) calling vec_dot per row)
+// and down is handed an absolute column range and writes exactly that, so every row of the answer is computed the
+// same way no matter where the chunk boundaries fall, and a wider or narrower chunk moves the same sums between
+// threads instead of changing them. A window measured the two narrow widths below the fastest of the ones tried: cut
+// into many small chunks an expert hands a task to every worker thread, while a wide chunk leaves all but a couple of
+// them idle until the widest thread comes back, and the round waits on that one. A width below 1 is a setting someone
+// typed wrong, so it stops the start-up naming the variable and the value, the way every other
+// FNX_ setting does (env.hpp); a width past the rows this split can ask for is one chunk of nothing, so it is
+// clamped there and the clamp says so - a step of 0 would divide the chunk count below.
+inline int l3_step(const char* name, int def, int hi) {
+    const long long v = env_int(name, def);
+    if (v < 1)
+        throw std::runtime_error(std::string(name) + ": want a row count from 1 to " + std::to_string(hi) + ", got " + std::to_string(v));
+    const int cap = hi < 1 ? def : hi;
+    if (v > cap) {
+        std::fprintf(stderr, "fnx: %s: %lld rows is past the %d this split covers, taking %d%c", name, v, cap, cap, 10);
+        return cap;
+    }
+    return (int) v;
+}
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
     max_ctx = max_ctx_;
@@ -201,15 +250,40 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
+        // FNX_DEC_PROF (dec_prof.hpp): the ruler's stamps live in device memory, so they must be allocated before the
+        // first graph capture - a cudaMalloc inside one would fail. Off, this call returns at once and keeps nothing.
+        dp::alloc(c, w.dev);
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
         ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
         own_stream(b->st2);
+        // FNX_CACHE_TAIL: the deferred L1 cache copies ride a stream of their own beside the window's head, and they
+        // ask for the greatest priority (FNX_ST2_PRIO: high / default / low, high by default). Their grid is a handful
+        // of blocks, so what they fight over is the launch and not the card: measured at the least priority the head
+        // kept every SM until its own last row and the four blocks started 0.02 ms before it ended, so a 1.51 ms copy
+        // was hidden by 0.02 ms. Given the greatest priority they take those few SMs first and the head runs over what
+        // is left. Priority stays a hint and never a contract: a driver with no range, a range with no width, a
+        // request it refuses, or an operator who asked for the default queue, all get the plain non-blocking stream.
+        // st2 itself goes back to the queue it always had - the shared expert and prefill's sends ride it, and their
+        // timing must not move whenever the copies' timing does (prefill.cu). Made here, before any graph is captured.
+        static const int tail_prio = st2_prio_choice();
+        int pri_lo = 0, pri_hi = 0;
+        if (tail_prio == 1 || cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi) != cudaSuccess || pri_lo == pri_hi
+            || cudaStreamCreateWithPriority(&b->st_tail, cudaStreamNonBlocking, tail_prio == 0 ? pri_hi : pri_lo) != cudaSuccess)
+            ck(cudaStreamCreateWithFlags(&b->st_tail, cudaStreamNonBlocking), "stream");
+        own_stream(b->st_tail);
         ck(cudaEventCreateWithFlags(&b->fork, cudaEventDisableTiming), "event");
         own_event(b->fork);
         ck(cudaEventCreateWithFlags(&b->join, cudaEventDisableTiming), "event");
         own_event(b->join);
+        // FNX_CACHE_TAIL: the same shape of fork and join, kept apart from the shared expert's pair so a layer that
+        // forks for its shared expert and a window that forks for its cache copies never wait on each other. Made
+        // here, before any graph is captured, because an event created inside a capture cannot be waited on by one.
+        ck(cudaEventCreateWithFlags(&b->tail_fork, cudaEventDisableTiming), "event");
+        own_event(b->tail_fork);
+        ck(cudaEventCreateWithFlags(&b->tail_join, cudaEventDisableTiming), "event");
+        own_event(b->tail_join);
         ck(cudaEventCreate(&b->ev0), "event");
         own_event(b->ev0);
         ck(cudaEventCreate(&b->ev1), "event");
@@ -252,7 +326,19 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             b->dense[T] = dalloc<Job>(1);
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
-        if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P);
+        // one row per layer plus the row a layer that still copies inline uses, so every listing the window planned
+        // survives until the tail runs beside the head (FNX_CACHE_TAIL, kernels.hpp)
+        if (w.ec.n_slots) b->cache_list = dalloc<int>((size_t) (NL + 1) * CACHE_LSTRIDE);
+        // FNX_SWAP_EPOCH (swap_epoch.hpp): the one word the plan reads to know whether this window moves experts.
+        // It lives on the card so a captured graph can read it without the host touching a node, and it starts at 1 -
+        // a window before the controller has anything to say promotes, exactly as it did before the knob existed.
+        // Allocated here, in the same place as the listings the copies read, because a cudaMalloc inside a capture
+        // fails; a card with no slots has no plan to gate and keeps the null that means "always".
+        if (w.ec.n_slots && !m.cards[c].ec.promote_go) {
+            m.cards[c].ec.promote_go = dalloc<int>(1);
+            const int one = 1;
+            ck(cudaMemcpy(m.cards[c].ec.promote_go, &one, sizeof one, cudaMemcpyHostToDevice), "swap epoch flag");
+        }
         b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
@@ -405,9 +491,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     std::fprintf(stderr, "fnx: CPU MoE fmt warning: %s%c", ferr.c_str(), 10);
                 }
             }
+            // the two widths, read once per card here (l3_step above) so the workers, the manager that hands out
+            // their tasks and the pool's chunk counts all agree on one number for the whole run. Both say what they
+            // took in the line below, which is how a run with a knob set names the chunking it actually used.
+            const int gu_step = l3_step("FNX_L3_GU_STEP", 16, ff_slice);
+            const int dn_step = l3_step("FNX_L3_DN_STEP", 32, N);
             std::string wait_policy = tpopt::wait_policy_text();
-            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP worker started (%d threads, ff_slice=%d, wait=%s)%c", c, n_threads, ff_slice,
-                         wait_policy.c_str(), 10);
+            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP worker started (%d threads, ff_slice=%d, gu_step=%d, dn_step=%d, wait=%s)%c", c,
+                         n_threads, ff_slice, gu_step, dn_step, wait_policy.c_str(), 10);
             struct PersistentPool {
                 std::atomic<unsigned long long> phase1_id{0};
                 std::atomic<unsigned long long> phase2_id{0};
@@ -432,13 +523,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             };
             auto* ppool = new PersistentPool();
             std::memset(ppool->slot_offsets, 0, sizeof(ppool->slot_offsets));
-            constexpr int GU_STEP = 64;
-            constexpr int DN_STEP = 128;
             for (int tid = 0; tid < n_threads; ++tid) {
-                std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, GU_STEP, DN_STEP]() {
+                std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, gu_step, dn_step]() {
                     unsigned long long my_p1 = 0;
                     unsigned long long my_p2 = 0;
                     tpopt::HotWait p1_wait;
+                    // FNX_MERGE_FP16 (kernels.hpp, the merge_fp16 flag): the card reads these answer rows back as
+                    // halves. down is asked for an absolute column range and writes exactly that, so it lands in a
+                    // worker's own fp32 row here and the conversion walks out of it - converting into the box in
+                    // place would race the neighbouring chunk, whose halves sit inside the floats this chunk has not
+                    // read yet.
+                    // One row per worker, made once before the first round; the knob cannot move, so neither can this.
+                    const bool f16 = merge_fp16();
+                    std::vector<float> row;
+                    if (f16) row.resize((size_t) N);
                     while (true) {
                         unsigned long long p1 = ppool->phase1_id.load(std::memory_order_acquire);
                         if (p1 == my_p1) {
@@ -467,8 +565,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 if (task >= total_gu_tasks) break;
                                 const int idx = task / gu_chunks;
                                 const int c_idx = task % gu_chunks;
-                                const int r0 = c_idx * GU_STEP;
-                                const int r1 = std::min(ff_slice, r0 + GU_STEP);
+                                const int r0 = c_idx * gu_step;
+                                const int r1 = std::min(ff_slice, r0 + gu_step);
                                 int m = 0;
                                 while (m + 1 < n_miss && ppool->slot_offsets[m + 1] <= idx) ++m;
                                 const int s = idx - ppool->slot_offsets[m];
@@ -506,21 +604,32 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 if (task >= total_dn_tasks) break;
                                 const int idx = task / dn_chunks;
                                 const int c_idx = task % dn_chunks;
-                                const int c0 = c_idx * DN_STEP;
-                                const int c1 = std::min(N, c0 + DN_STEP);
+                                const int c0 = c_idx * dn_step;
+                                const int c1 = std::min(N, c0 + dn_step);
                                 int m = 0;
                                 while (m + 1 < n_miss && ppool->slot_offsets[m + 1] <= idx) ++m;
                                 const int exp_id = hbox->miss_w[m];
                                 if (exp_id < 0 || exp_id >= NEXP || idx < 0 || idx >= MAXT * TOPK) continue;
                                 const size_t g_idx = (size_t) l * NEXP + exp_id;
                                 const uint8_t* down_ptr = (const uint8_t*) w.cpu_host_dn[g_idx];
-                                float* out_p = hbox->y_out + (size_t) idx * N;
                                 if (down_ptr) {
                                     const void* hqs[1] = {ppool->shared_hq[idx]};
-                                    float* outs[1] = {out_p};
-                                    strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                    if (f16) {
+                                        float* outs[1] = {row.data()};
+                                        strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                        uint16_t* to = hbox->y_out_h + (size_t) idx * N + c0;
+                                        const float* from = row.data() + c0;
+                                        for (int q = 0; q < c1 - c0; ++q) to[q] = __half_as_ushort(__float2half_rn(from[q]));
+                                    } else {
+                                        float* outs[1] = {hbox->y_out + (size_t) idx * N};
+                                        strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                    }
                                 } else {
-                                    std::memset(out_p + c0, 0, (size_t) (c1 - c0) * sizeof(float));
+                                    // no copy for this expert: answer with zeros, in whichever shape the card is reading
+                                    if (f16)
+                                        std::memset(hbox->y_out_h + (size_t) idx * N + c0, 0, (size_t) (c1 - c0) * sizeof(uint16_t));
+                                    else
+                                        std::memset(hbox->y_out + (size_t) idx * N + c0, 0, (size_t) (c1 - c0) * sizeof(float));
                                 }
                             }
                         }
@@ -539,7 +648,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             // FNX_DEC_STATS (dec_stats.hpp): M3-2's ruler for the three-way split. Read once per card here, so the
             // environment is looked at once at start-up instead of once per window, and off costs one captured bool.
             const bool ds = fnx::dec_stats_on();
-            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, GU_STEP, DN_STEP, l2dec_wake, c, ds]() {
+            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, gu_step, dn_step, l2dec_wake, c, ds]() {
                 unsigned long long last_seq = 0;
                 unsigned long long last_l2_seq = 0;
                 tpopt::HotWait mgr_wait;
@@ -596,8 +705,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                             std::fprintf(stderr, "fnx: CPU Hybrid TP: %d miss items over the pool's %d slots, the rest get zero%c",
                                          want_items, MAXT * TOPK, 10);
                         ppool->total_items = total_items;
-                        ppool->gu_chunks_per_item = (ff_slice + GU_STEP - 1) / GU_STEP;
-                        ppool->dn_chunks_per_item = (N + DN_STEP - 1) / DN_STEP;
+                        ppool->gu_chunks_per_item = (ff_slice + gu_step - 1) / gu_step;
+                        ppool->dn_chunks_per_item = (N + dn_step - 1) / dn_step;
 
                         // Launch Phase 1 (Parallel Gate/Up across all threads)
                         ppool->next_gu_task.store(0, std::memory_order_relaxed);
@@ -817,6 +926,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // is going, and the host worker only reads these mirrors when a request arrives. So the copies the arena made
     // redundant can be given back here and nothing else has to know the order.
     l2::drop_host(m_);
+    // FNX_MLOCK_AFTER_DROP: the pages that came back with those copies, spent at once on the two host-read word
+    // tables (model.cpp). Off by default, and a no-op when the tier gave nothing back or the tables were already
+    // locked end to end - the rows they hold are plain reads either way, so a start that locks nothing more runs the
+    // same, only slower on a cold page.
+    m_.lock_after_drop();
     // M3-2 step 0 (docs/m3_plan.md sec.9.5): the same last quiet point, asked one question the code cannot answer by
     // reading it - can this context reach, read and write each of the two kinds of page-locked block a re-lay would
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
@@ -1275,11 +1389,13 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, unsigned long long* prof) {
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+    // FNX_DEC_PROF: the window's own selection, before the three projections (dec_prof.hpp)
+    if (prof) dp_stamp(prof + dp::S_A_QSA, 1, b.st);
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
@@ -1292,7 +1408,9 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wv, b.xq, b.v, b, T);
     }
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+    if (prof) dp_stamp(prof + dp::S_A_QKV, 1, b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
+    if (prof) dp_stamp(prof + dp::S_A_CORE, 1, b.st);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     dense(L.wo, b.xq, b.bo_a, b, T);
 }
@@ -1300,9 +1418,13 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
-void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
+void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
+                      unsigned long long* prof, bool full_window) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
+    if (prof) dp_stamp(prof + dp::S_FFN, 1, b.st);
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+    // FNX_DEC_PROF: where the hyper-connection read leaves off and the routing begins (dec_prof.hpp)
+    if (prof) dp_stamp(prof + dp::S_SUB_HC, 1, b.st);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
@@ -1321,9 +1443,20 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
+    // FNX_CACHE_TAIL: the copies a layer's plan reserves wait until the window is done with the hyper-connections,
+    // and run beside the head instead (kernels.hpp). Every layer keeps a row of its own until then; the layer that
+    // still copies inline - the window's last, right before its own gate|up - uses the spare row after them. What the
+    // plan reserves is the slot itself, in the tables, so waiting changes nothing for the layers that follow.
+    static const bool cache_tail = env_int("FNX_CACHE_TAIL", 1) != 0;
+    const bool defer = cache_tail && full_window && live && lyr < NL - 1;
+    int* const list_row = (live && b.cache_list) ? b.cache_list + (size_t) (defer ? lyr : NL) * CACHE_LSTRIDE : b.cache_list;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box,
-                 b.l2_dec_map, b.l2_dec_on ? b.xq : nullptr, l2::dec::cap());
+                 lyr, list_row, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box,
+                 b.l2_dec_map, b.l2_dec_on ? b.xq : nullptr, l2::dec::cap(),
+                 prof ? prof + dp::S_R_GEMV : nullptr);
+    // FNX_DEC_PROF: the router's own launch is behind it; a fused shared expert rode in with it, a non-fused one was
+    // launched on the second stream above and is not waited for until moe_down's end
+    if (prof) dp_stamp(prof + dp::S_SUB_ROUTER, 1, b.st);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1337,18 +1470,32 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+        if (prof) dp_stamp(prof + dp::S_SUB_TAIL, 1, b.st);
+        if (live) {
+            if (defer)
+                moe_cache_defer(l, L.gu_e_stride, L.down_e_stride, w.ec, list_row, b.st,
+                                plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+            else
+                moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, list_row, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs,
+                          dp::copy_ctr(prof));
+        }
     }
+    if (prof) dp_stamp(prof + dp::S_GU, 1, b.st);
     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
+    if (prof) dp_stamp(prof + dp::S_DN, 1, b.st);
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
-    if (b.d_cpu_box) cpu_moe_merge(b.d_cpu_box, b.part, b.st);
+    // FNX_DEC_PROF: the merge kernel carries its own four stamps (it is where both waits live); a layer with no box
+    // still needs its slots filled, or the ruler would read the previous window's numbers for them.
+    if (b.d_cpu_box) cpu_moe_merge(b.d_cpu_box, b.part, b.st, prof ? prof + dp::S_MERGE : nullptr);
+    else if (prof) dp_stamp(prof + dp::S_MERGE, 4, b.st);
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;
     m.logits = b.logits;
     ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    if (prof) dp_stamp(prof + dp::S_END, 1, b.st);
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
@@ -1369,6 +1516,10 @@ void Engine::enqueue(int T, bool dumps) {
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
+            dp::mark(c, l, dp::S_ATT, b.st);
+            // FNX_DEC_PROF: the attention half's own ruler, the same buffer the FFN half below writes (dec_prof.hpp).
+            // Null on every other path, so an unmeasured round runs no extra node at all.
+            unsigned long long* prof = dp::base(c, l);
             bool apply = pending;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
@@ -1381,10 +1532,13 @@ void Engine::enqueue(int T, bool dumps) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (prof) dp_stamp(prof + dp::S_A_HC, 1, b.st);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
-                // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
+                // ab beside qkvz in one launch (a fork and a join: ~5 us more). Every width q8s_gemv can do: the rows a
+                // warp takes are chosen the way q8s_gemv chooses them, so a model that lands qkvz on 8192 rows by
+                // splitting the matrix over two cards still fuses it, and the values do not move (dense.cuh)
+                if (qkvz_fuse_on() && L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
@@ -1394,19 +1548,22 @@ void Engine::enqueue(int T, bool dumps) {
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
+                if (prof) dp_stamp(prof + dp::S_A_QKV, 1, b.st);
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                if (prof) dp_stamp(prof + dp::S_A_CORE, 1, b.st);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, prof);
             }
+            dp::mark(c, l, dp::S_RING, b.st);
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, dp::base(c, l)); });
         df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
@@ -1416,9 +1573,27 @@ void Engine::enqueue(int T, bool dumps) {
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
+        dp::mark(c, NL, dp::S_ATT, b.st);
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        // FNX_CACHE_TAIL: this read is the window's last hyper-connection, so forking here keeps the deferred copies
+        // beside no hc_read and no hc_write at all (hc.cuh:12 - nothing else may run on the card during a read). The
+        // join below is where the window's own stream picks them up, which is before anything else can reach one.
+        static const bool cache_tail = env_int("FNX_CACHE_TAIL", 1) != 0;
+        const bool tail_run = cache_tail && NL > 1 && cache_live() && b.cache_list && w.ec.n_slots;
+        if (tail_run) {
+            ck(cudaEventRecord(b.tail_fork, b.st), "tail fork");
+            ck(cudaStreamWaitEvent(b.st_tail, b.tail_fork, 0), "tail fork wait");
+            moe_cache_tail(w.ec, b.cache_list, b.st_tail, dp::tail(c));
+        }
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        if (unsigned long long* t = tail_run ? dp::tail(c) : nullptr) dp_stamp(t + 2, 1, b.st);
+        dp::mark(c, NL, dp::S_RING, b.st);
+        if (tail_run) {
+            ck(cudaEventRecord(b.tail_join, b.st_tail), "tail join");
+            ck(cudaStreamWaitEvent(b.st, b.tail_join, 0), "tail join wait");
+            if (unsigned long long* t = dp::tail(c)) dp_stamp(t + 3, 1, b.st);
+        }
     });
     dd("result_norm", -1, cb_[0]->mixed, N);
 }
@@ -1490,7 +1665,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, nullptr, false); });
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
@@ -1575,7 +1750,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, nullptr, false); });
         df2_tap_window(l, T);
         ++call;
     }
@@ -1712,7 +1887,7 @@ void Engine::mtp_enqueue(int T) {
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, nullptr, false);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1776,7 +1951,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, nullptr, false);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];

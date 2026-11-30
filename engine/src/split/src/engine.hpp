@@ -315,6 +315,7 @@ private:
         unsigned* mtp_tk_err;
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
+        int* swap_go = nullptr;   // per window: the one promotion answer every card gets this window (swap_epoch.hpp)
     } h_{};
     struct TopHost {             // top_tokens()'s page-locked copies
         int *pen_tok = nullptr, *pen_cnt = nullptr, *pen_n = nullptr;
@@ -413,8 +414,12 @@ private:
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
-    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, unsigned long long* prof = nullptr);
+    // prof: FNX_DEC_PROF's stamp slots for this layer (dec_prof.hpp); null keeps the half exactly as it was
+    // full_window: false for a half that is not part of a full NL-layer window (the drafter's own layer), so the
+    // FNX_CACHE_TAIL deferral below never keys off a layer index that came from another model's array
+    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
+                  unsigned long long* prof = nullptr, bool full_window = true);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs
