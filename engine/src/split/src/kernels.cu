@@ -2643,6 +2643,11 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
 }
 }  // namespace
 
+// FNX_DEC_PROF: the MoE probe launches live in moe.cuh, and the holds that feed them live in this translation unit - so
+// the flush has to be defined here too, and in one KPART only (the MoE launches are KPART 2's), or the launches would
+// fill one slot table and the flush would empty another.
+void moe_probe_flush(void* st) { moe_probe_flush_impl(st); }
+
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
                  const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, unsigned long long* moe_ctr) {
     if (!sh_down) {

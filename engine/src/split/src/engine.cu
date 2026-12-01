@@ -1498,6 +1498,11 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     m.logits = b.logits;
     ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
     if (prof) dp_stamp(prof + dp::S_END, 1, b.st);
+    // 8b-v2: the MoE probes held by this card's two launches report here, past the layer's last stamp. A launch of one
+    // costs 0.13..0.15 ms on a busy stream, and issued where the launches themselves sat it landed inside the very
+    // spans the ruler times. The one value a probe reads on the device is the layer's job count, which the router wrote
+    // before any MoE launch of this layer and nothing past here touches, so reporting late changes no number.
+    if (prof) moe_probe_flush(b.st);
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)

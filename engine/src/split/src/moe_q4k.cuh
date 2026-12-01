@@ -154,8 +154,8 @@ void gu_q4k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int 
         default: throw std::runtime_error("moe gate|up q4_K: T out of range");
     }
     if (ctr != nullptr)
-        k_moe_probe<<<1, 1, 0, s>>>(njobs, ctr, njobs_max, (long long) gx, w.nrows, (long long) w.row_a, sd.rows,
-                                    (long long) sd.rows * (sd.ffs + sd.ffs / 8), T, 0);
+        moe_probe_hold(njobs, ctr, njobs_max, (long long) gx, w.nrows, (long long) w.row_a, sd.rows,
+                       (long long) sd.rows * (sd.ffs + sd.ffs / 8), T, 0);
 }
 
 }  // namespace

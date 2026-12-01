@@ -337,6 +337,10 @@ bool merge_fp16();
 // FNX_DEC_PROF: one kernel that reads the card's own nanosecond clock into n consecutive slots (dec_prof.hpp). A
 // null buffer launches nothing, which is how the ruler stays out of a run that did not ask for it.
 void dp_stamp(unsigned long long* p, int n, void* st);
+// FNX_DEC_PROF: the two MoE launches hold their probe at launch (moe.cuh) and report here, past the layer's last stamp,
+// so the cost of launching them lands outside the gate|up and down spans the ruler times. A run that passed no counter
+// holds nothing, so flushing it launches nothing.
+void moe_probe_flush(void* st);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 // moe_ctr (FNX_DEC_PROF, dec_prof.hpp): the launch's own counters, read by a block of one on the same stream
