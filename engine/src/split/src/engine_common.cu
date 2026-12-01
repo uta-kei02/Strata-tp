@@ -3,6 +3,7 @@
 #include "env.hpp"
 #include "dec_prof.hpp"
 #include "swap_epoch.hpp"
+#include "l2_sim_trace.hpp"
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -451,6 +452,9 @@ Engine::~Engine() {
             for (CardBuf::GraphEntry& e : v)
                 if (e.exec) cudaGraphExecDestroy(e.exec);
     }
+    // FNX_L2_SIM_TRACE (l2_sim_trace.hpp): every card is idle and its graphs are gone, so the routing feed's last
+    // stretch is complete. Off, this returns at the first line: no file was ever opened.
+    fnx::l2sim::flush_final();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
     cudaGetLastError();

@@ -10,6 +10,7 @@
 #include "l2_offload.hpp"
 #include "dec_stats.hpp"
 #include "dec_prof.hpp"
+#include "l2_sim_trace.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -660,7 +661,31 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             // FNX_DEC_STATS (dec_stats.hpp): M3-2's ruler for the three-way split. Read once per card here, so the
             // environment is looked at once at start-up instead of once per window, and off costs one captured bool.
             const bool ds = fnx::dec_stats_on();
-            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, gu_step, dn_step, l2dec_wake, c, ds]() {
+            // FNX_L2_SIM_TRACE (l2_sim_trace.hpp): the offline placement simulator's feed. Off, that is one bool and
+            // no file. Card 0 only: the router sorts a window's picks the same way on both cards, so the other
+            // card's two lists would be the same facts again. Done before the manager thread starts, so the header
+            // is on disk before the first record can be appended.
+            const bool tr = fnx::l2sim::on();
+            if (tr && c == 0) {
+                const l2::Ctx& lc = l2::ctx();
+                fnx::l2sim::Header hd;
+                hd.nl = NL;
+                hd.nexp = NEXP;
+                hd.maxt = MAXT;
+                hd.topk = TOPK;
+                if (lc.expert_bytes.size() >= (size_t) NL) hd.expert_bytes = lc.expert_bytes.data();
+                if (!lc.at.empty()) {
+                    hd.l2_at = lc.at.data();
+                    hd.l2_at_n = lc.at.size();
+                }
+                if (!w.ec_slot0.empty()) {
+                    hd.l1_slot = w.ec_slot0.data();
+                    hd.l1_n = w.ec_slot0.size();
+                }
+                fnx::l2sim::init(hd);
+            }
+            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, gu_step, dn_step, l2dec_wake, c, ds,
+                         tr]() {
                 unsigned long long last_seq = 0;
                 unsigned long long last_l2_seq = 0;
                 tpopt::HotWait mgr_wait;
@@ -685,6 +710,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     const int n_miss = std::min(std::max(hbox->n_miss, 0), MAXT * TOPK);   // the slot table's capacity
                     const int l = hbox->layer;
                     const int T_cur = std::max(1, std::min(MAXT, hbox->T));
+                    // ... and the same three reads feed the offline simulator (l2_sim_trace.hpp), for card 0 only.
+                    // This line is only reached when req_seq moved, which the router does only when the host side has
+                    // picks, so an empty list cannot be recorded as a window. Off, tr is false: one branch.
+                    if (tr && c == 0 && n_miss > 0) fnx::l2sim::note_host(l, T_cur, hbox->miss_w, hbox->miss_n, n_miss);
                     // the four spans dec_stats_host() wants, seeded to the window's start so a window with no L3 pick
                     // reports four zeros instead of a negative slice; off leaves all five at zero and changes nothing
                     long long ds_t0 = 0, ds_q = 0, ds_gu = 0, ds_hq = 0, ds_dn = 0;

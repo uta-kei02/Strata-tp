@@ -6,6 +6,7 @@
 #include "l2_offload.hpp"
 #include "model.hpp"
 #include "dec_stats.hpp"
+#include "l2_sim_trace.hpp"
 
 #include <cuda_runtime.h>
 
@@ -178,6 +179,11 @@ void run(int t, unsigned long long cur) {
         used += n;
         ++njobs;
     }
+    // FNX_L2_SIM_TRACE (l2_sim_trace.hpp): the arena list this round answered, for card 0 only - the router sorts
+    // the same window's picks the same way on both cards, so card 1's copy would add bytes, not facts. The box's
+    // first njobs entries are exactly the prefix the walk above validated, so nothing new is read here; a round
+    // that broke was answered with zeros and is left out. Off, note_tier returns at its own branch.
+    if (t == 0 && !bad && njobs > 0) fnx::l2sim::note_tier(layer, T, bx->l2_w, bx->l2_n, njobs);
     // FNX_L2_DEC_TRACE=1 prints each card's first 64 rounds and every round that broke: a decode is thousands of
     // rounds a second, so "the first 64 plus every bad one" is what fits in a log, and it is enough to say which
     // layer a window died in. FNX_L2_DEC_STAGE adds one line per step below it. Both default off and print nothing.
@@ -336,6 +342,9 @@ void fill_round(int t, Card& cd, int Tcap, Round& rd) {
         std::fprintf(stderr, "fnx: l2dec: card %d layer %d T %d: %d picks for the tier, %d jobs, %d rows%s%c", cd.dev,
                      rd.layer, rd.T, rd.n_l2, rd.njobs, rd.used, rd.bad ? " (the list broke, answered with zeros)" : "", 10);
     if (rd.njobs > 0) cd.bh->cnt = rd.njobs;
+    // ... and the same validated prefix goes to the simulator's feed (l2_sim_trace.hpp): the batch path is what
+    // FNX_L2_DEC_BATCH=1, the default, actually runs, so run() above and this line are alternatives, never both.
+    if (t == 0 && !rd.bad && rd.njobs > 0) fnx::l2sim::note_tier(rd.layer, rd.T, bx->l2_w, bx->l2_n, rd.njobs);
 }
 
 // A round that launches nothing: no event, no wait, just the rows it owes and its counter. Only a round the card
