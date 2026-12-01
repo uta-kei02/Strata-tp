@@ -17,9 +17,12 @@
 //
 // One writer thread per side, which is why no lock sits on the decode path: card 0's tier worker appends the arena
 // side, card 0's host manager appends the miss side (the two threads that already own those reads). A flush takes
-// the mutex, but only the thread that is about to overrun its ring, which at these sizes is once per soak run. The
-// last flush runs from ~Engine, after both writers have been asked to stop; a record in flight at that moment may
-// land torn, so the simulator tolerates a truncated tail (see read_trace()).
+// the mutex, but only when its ring has FLUSH_AT worth of bytes waiting or when it is about to overrun: the writers
+// hand their records to the file as they go, so a run stopped by a signal - a bench that kills its launcher, which
+// skips ~Engine - keeps everything but the last FLUSH_AT of one ring. flush_pending() does the same handover at the
+// edges of a response, where the loop is idle anyway. The last flush runs from ~Engine, after both writers have been
+// asked to stop; a record in flight at that moment may land torn, so the simulator tolerates a truncated tail (see
+// read_trace()).
 //
 // File layout, native little-endian (the LP64 hosts this builds on), no padding:
 //   header : char magic[8] = "L2SIMTR1" | u32 version | i32 nl | i32 nexp | i32 maxt | i32 topk | u64 t0_ns
@@ -69,6 +72,13 @@ constexpr size_t REC_MAX = 20 + (size_t) REC_CAP * 3;
 // 32 MiB per side. A record is 20 bytes plus 3 per pick, so a window costs well under 1 KiB over 48 layers: a
 // 3,000-token decode is roughly 1,900 rounds, which is a few hundred KiB. The ring is a soak-run safety valve.
 constexpr size_t RING = (size_t) 32 << 20;
+
+// ... and FLUSH_AT is the fine-grained half of that valve: once a ring is holding this much, its writer hands the
+// bytes to the file instead of waiting for the ring to fill or for a destructor a kill never reaches. A round writes
+// 48 layers x two lists of ~60 bytes, so this is one fwrite of at most 256 KiB plus an fflush roughly every hundred
+// rounds - on the worker that appended, never on the decode loop's own thread, and small enough that the bytes are
+// still in the page cache when they land.
+constexpr size_t FLUSH_AT = (size_t) 256 << 10;
 
 struct Ring {
     std::vector<unsigned char> buf;
@@ -142,6 +152,13 @@ inline void append(int side, const unsigned char* rec, size_t n) {
     if (n > first) std::memcpy(r.buf.data(), rec + first, n - first);
     ++r.recs;
     r.head.store(h + n, std::memory_order_relaxed);
+    // The valve. try_to_lock on purpose: the other side's writer may be handing its own bytes over, and waiting for
+    // it would put that fwrite on this worker's path. Skipping is never a loss - the bytes stay in the ring, and the
+    // next record, the edge flush, or the full-ring flush above takes them.
+    if (r.head.load(std::memory_order_relaxed) - r.flushed >= FLUSH_AT) {
+        std::unique_lock<std::mutex> l(s.mu, std::try_to_lock);
+        if (l.owns_lock()) flush_locked(r, r.head.load(std::memory_order_relaxed));
+    }
 }
 
 // layer / T / counts are written straight out of mapped host memory, so all of them are checked, not trusted
@@ -267,11 +284,25 @@ inline void flush_final() {
         for (int i = 0; i < 2; ++i)
             flush_locked(s.side[i], s.side[i].head.load(std::memory_order_acquire));
         std::fclose(s.f);
+        // Closed and marked dead under the same lock flush_pending() takes, so no caller can hand bytes to a FILE
+        // that has already gone.
+        s.f = nullptr;
+        s.live = false;
     }
-    s.f = nullptr;
-    s.live = false;
     std::fprintf(stderr, "fnx: l2sim: routing trace closed: %llu arena records, %llu host records%s%c", n0, n1,
                  s.bad ? " (a write was short)" : "", 10);
+}
+
+// A point outside the decode loop that wants the file up to date: the edge of a response, a pass boundary. Off, the
+// first line is the same one cached bool every other call pays. On, it stops the two writers for one fwrite each -
+// which is why callers keep it where the round is not waiting on them.
+inline void flush_pending() {
+    using namespace detail;
+    State& s = st();
+    if (!s.live) return;
+    std::lock_guard<std::mutex> l(s.mu);
+    if (!s.f) return;   // closed while we queued for the lock
+    for (int i = 0; i < 2; ++i) flush_locked(s.side[i], s.side[i].head.load(std::memory_order_acquire));
 }
 
 }  // namespace l2sim

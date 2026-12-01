@@ -1224,6 +1224,9 @@ std::vector<unsigned long long> Engine::probe_counts() const {
 }
 
 std::vector<unsigned> Engine::route_counts() const {
+    // the pass boundary, reached from the front end between requests: a cheap moment to hand the routing feed's
+    // pending bytes to its file (off, this returns on one cached bool; a device copy already happens below)
+    fnx::l2sim::flush_pending();
     const CardBuf& b = *cb_[0];
     if (!b.route_cnt) return {};
     std::vector<unsigned> v((size_t) 2 * NL * NEXP);

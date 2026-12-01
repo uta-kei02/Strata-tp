@@ -45,6 +45,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/l2_sim_trace.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
 
@@ -557,6 +558,9 @@ struct Server {
         return wrote;
     }
     void save_routes() {
+        // the edge of a response: the routing feed's writer threads park records in RAM between flushes, and a bench
+        // that kills this process never runs ~Engine. Off, that is one cached bool (l2_sim_trace.hpp).
+        fnx::l2sim::flush_pending();
         if (!trace_failed)
             if (const std::vector<unsigned> t = e.route_trace(traced); !t.empty()) {
                 const char* tpath = std::getenv("FNX_ROUTE_TRACE_FILE");
