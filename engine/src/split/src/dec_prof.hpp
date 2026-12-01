@@ -79,15 +79,19 @@ namespace dp {
 //   and right behind the two counters that wake the workers). 21..24 open the attention half the same way: 21 as its
 //   hyper-connection read ends, then on a layer whose mixer is the gated recurrence 22 behind the two projections that
 //   go out in one launch and 23 behind the recurrence, while on a layer whose mixer is the window's attention 22 lands
-//   behind the selection, 23 behind the three projections and their append, and 24 behind the attention. Which road a
-//   layer took is told by whether 22 landed at all, so neither a model nor a layer count is named anywhere. The head
-//   keeps the two slots after the last layer's stride, and the window's deferred L1 cache copies the six after those.
+//   behind the selection, 37 behind the three projections and 23 behind the window's append, and 24 behind the
+//   attention. Which road a layer took is told by whether 22 landed at all, so neither a model nor a layer count is
+//   named anywhere. The head keeps the two slots after the last layer's stride, and the window's deferred L1 cache
+//   copies the six after those.
 //   Slots 25..32 belong to the gate|up launch and 33..36 to the down: what they read, and how much of their own grid
 //   that reading filled. Those two are the biggest device columns left, and only their own launches can say whether
 //   the rows they walk are the rows a window picked or the shape of their grid forcing them to walk more than that.
 //   Each of the two keeps a slot that only its own launch can set, so a layer that really had nothing to read still
 //   counts as measured instead of being thrown away as unreadable.
-constexpr int STRIDE = 37;   // the slots a layer times or counts; 36 is the last of them
+//   37 belongs to the attention road alone and cuts its projections open from the append that follows them: the two
+//   are different work (three matrices streamed, then a per-row normalize and the window's K/V write), and only the
+//   stream itself can say which of them holds the milliseconds. A layer that never wrote it keeps the one column.
+constexpr int STRIDE = 38;   // the slots a layer times or counts; 37 is the last of them
 constexpr int SLOTS = NL * STRIDE + 8;
 constexpr int S_ATT = 0, S_RING = 1, S_FFN = 2, S_GU = 3, S_DN = 4, S_MERGE = 5, S_END = 9;
 constexpr int S_SUB_HC = 10, S_SUB_ROUTER = 11, S_SUB_TAIL = 12;
@@ -108,6 +112,7 @@ constexpr int S_A_HC = 21, S_A_QSA = 22, S_A_QKV = 23, S_A_CORE = 24;   // the a
 constexpr int S_M_GU_ROWS = 25, S_M_GU_JOBS = 26, S_M_GU_IDLE = 27, S_M_GU_BYTES = 28, S_M_GU_SD_ROWS = 29,
               S_M_GU_SD_BYTES = 30, S_M_T = 31, S_M_GU_MARK = 32;
 constexpr int S_M_DN_ROWS = 33, S_M_DN_JOBS = 34, S_M_DN_IDLE = 35, S_M_DN_MARK = 36;
+constexpr int S_A_PREP = 37;   // between the three projections and the window's append, attention layers only
 constexpr int HEAD0 = NL * STRIDE, HEAD1 = NL * STRIDE + 1;
 // The deferred copies' six: the copies begun, the copies done, the window's stream reaching their join, that join
 // letting go, and the two counters the one copy grid adds. Only the last layer of a window still copies in line, so
@@ -121,6 +126,7 @@ constexpr int TAIL0 = NL * STRIDE + 2;
 static_assert(S_END < STRIDE && S_SUB_HC < STRIDE && S_SUB_TAIL < STRIDE && S_COPY + 1 < STRIDE && S_R_DMA < STRIDE
               && S_R_GEMV < STRIDE && S_R_PLAN < STRIDE && S_R_FENCE < STRIDE && S_R_SEQ < STRIDE
               && S_A_HC < STRIDE && S_A_QSA < STRIDE && S_A_QKV < STRIDE && S_A_CORE < STRIDE
+              && S_A_PREP < STRIDE
               && S_M_GU_ROWS < STRIDE && S_M_GU_JOBS < STRIDE && S_M_GU_IDLE < STRIDE && S_M_GU_BYTES < STRIDE
               && S_M_GU_SD_ROWS < STRIDE && S_M_GU_SD_BYTES < STRIDE && S_M_T < STRIDE && S_M_DN_ROWS < STRIDE
               && S_M_DN_JOBS < STRIDE && S_M_DN_IDLE < STRIDE && S_M_GU_MARK < STRIDE && S_M_DN_MARK < STRIDE,
@@ -190,19 +196,19 @@ inline const char* rp_name(int s) {
 // and gate projections, whether they went out in the one fused launch or split over two queues (the split waits on
 // the second stream, so its span still covers the wait); gdn_core is the recurrence and its state update, and gdn_out
 // the projection that follows it. On an attention layer attn_qsa is the indexer and the selection it makes, attn_qkv
-// the three projections and the window's append, attn_core the attention itself including its own ring step, and
-// attn_out the quantize ahead of the output projection. Both roads end at the same mark, so the columns of one row
-// add up to that layer's attn_gdn and the two rows together to the whole stretch.
+// the three projections alone, attn_prep the window's append of them into the K/V cache, attn_core the attention
+// itself including its own ring step, and attn_out the quantize ahead of the output projection. Both roads end at the
+// same mark, so the columns of one row add up to that layer's attn_gdn and the two rows together to the whole stretch.
 enum { GDN_HC = 0, GDN_QKVZ, GDN_CORE, GDN_OUT, NGDN };
 
 inline const char* gdn_name(int s) {
     static const char* const n[NGDN] = {"hc_attn", "gdn_qkvz", "gdn_core", "gdn_out"};
     return s >= 0 && s < NGDN ? n[s] : "?";
 }
-enum { ATT_HC = 0, ATT_QSA, ATT_QKV, ATT_CORE, ATT_OUT, NATT };
+enum { ATT_HC = 0, ATT_QSA, ATT_QKV, ATT_PREP, ATT_CORE, ATT_OUT, NATT };
 
 inline const char* attn_name(int s) {
-    static const char* const n[NATT] = {"hc_attn", "attn_qsa", "attn_qkv", "attn_core", "attn_out"};
+    static const char* const n[NATT] = {"hc_attn", "attn_qsa", "attn_qkv", "attn_prep", "attn_core", "attn_out"};
     return s >= 0 && s < NATT ? n[s] : "?";
 }
 
@@ -477,10 +483,15 @@ inline void collect() {
             if (!a_ok)
                 as_dirty = true;
             else if (m[S_A_QSA] != 0ULL && m[S_A_QSA] >= m[S_A_HC] && m[S_A_QKV] >= m[S_A_QSA]) {
+                // the append sits behind the three projections and ahead of mark 23. A layer that never wrote 37 left
+                // the projections and the append as one column, exactly as every report before the split printed it -
+                // the two columns add up to the same number either way, so a missing stamp cannot make the row lie.
+                const bool pp = m[S_A_PREP] != 0ULL && m[S_A_PREP] >= m[S_A_QSA] && m[S_A_QKV] >= m[S_A_PREP];
                 detail::add(k.attn_layers[c], 1);
                 foldattn(ATT_HC, (long long) (m[S_A_HC] - m[S_ATT]));
                 foldattn(ATT_QSA, (long long) (m[S_A_QSA] - m[S_A_HC]));
-                foldattn(ATT_QKV, (long long) (m[S_A_QKV] - m[S_A_QSA]));
+                foldattn(ATT_QKV, (long long) ((pp ? m[S_A_PREP] : m[S_A_QKV]) - m[S_A_QSA]));
+                foldattn(ATT_PREP, pp ? (long long) (m[S_A_QKV] - m[S_A_PREP]) : 0LL);
                 foldattn(ATT_CORE, (long long) (m[S_A_CORE] - m[S_A_QKV]));
                 foldattn(ATT_OUT, (long long) (m[S_RING] - m[S_A_CORE]));
             } else {
@@ -736,7 +747,7 @@ inline void report_maybe() {
         for (int s = 0; s < NATT && off > 0 && off < (int) sizeof abuf - 40; ++s)
             off += std::snprintf(abuf + off, sizeof abuf - off, " %s=%s", attn_name(s), fmt("%.2f", to_ms(at[s][c]) / dn).c_str());
         std::snprintf(abuf + (off > 0 ? off : 0), sizeof abuf - (off > 0 ? off : 0),
-                      " | the five sum to %s ms; the two rows together are %s of attn_gdn's %s ms (%s%%), unreadable %lld",
+                      " | the six sum to %s ms; the two rows together are %s of attn_gdn's %s ms (%s%%), unreadable %lld",
                       fmt("%.2f", to_ms(asum) / dn).c_str(), fmt("%.2f", to_ms(gsum + asum) / dn).c_str(),
                       fmt("%.2f", to_ms(seg[SEG_ATT][c]) / dn).c_str(),
                       fmt("%.1f", pct((double) (gsum + asum), (double) seg[SEG_ATT][c])).c_str(), as_bad);

@@ -523,28 +523,6 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
         }
 }
 
-// the same rows with the kbx walk not unrolled, for the walk road only. A block that walks its jobs holds the row loop's
-// accumulators across a barrier and a loop back-edge, and with the walk unrolled eight the body needs more registers
-// there than the plain one does: ptxas then moved the TT accumulators into local memory (STACK 8..16 on the 38-layer
-// window's type, measured). Terms and their order are untouched - an unroll only groups the same ascending kbx steps.
-template <GgmlType type, int G, int TT>
-__device__ __forceinline__ void job_rows_walk(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
-                                              int y_stride, float* tmp) {
-    constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
-    constexpr int per_block = qi / vdr;
-    static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
-    constexpr int bpi = G / per_block;
-    const int gl = threadIdx.x % G, bpr = ncols / qk;
-    if (live)
-#pragma unroll 1
-        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
-            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
-#pragma unroll
-            for (int j = 0; j < TT; ++j)
-                if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
-        }
-}
-
 // the same rows with the weight block decoded once for all TT tokens (8b-v2). Bit-for-bit the plain road: the kbx walk is
 // the same ascending sequence, and each token adds up the same terms in the same order - the weight bytes just stop being
 // read and unpacked TT times. A type with no payload in moe_wq.cuh never reaches here (the launcher's wq_ready test picks
@@ -645,21 +623,16 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
 }
 
 // PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
-// extra launch costs more than it saves: 5 rows 30.7 -> 31.7).
-// WALK and HOIST pick the body at compile time, the way gu's MD does: a body that can walk jobs, or can unroll its j
-// loop, has more live values to hold, and a run-time test keeps both shapes inside one body. A plain build measured the
-// run-time roads costing 4 to 13 registers on every down window (Q4_0 40 -> 50, IQ3_S 42 -> 46) even with both knobs
-// off, so the road is part of the type. WALK false and HOIST false is the body this kernel has always had (one block a
-// job, weights straight from global, the j loop as it was); moe_launch only names the other three, and only for the
-// windows whose knob asked for them. Every road sums a row's units in the order it always had, so the answers are the
-// same bits.
-//   WALK 0 = one block a job, as it was   WALK 1 = walk a clamped grid by job_stride (8b-3)
-//   HOIST 0 = the j loop as it was        HOIST 1 = unroll it so one row shares its decode (8b-2)
-template <GgmlType TA, bool PRE, bool HOIST>
-__device__ __forceinline__ void dn_job(const MoeW& w, const Job* __restrict__ jobs, const float* __restrict__ gu,
-                                       float* __restrict__ out, Job& jb, block_q8_1 (*hq)[DN_MAXB],
-                                       float(*part)[DN_THREADS], int ji, bool stale) {
-    if (stale) __syncthreads();   // the last job's h, parts and outs are read out before its record goes
+// extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
+template <GgmlType TA, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                        const float* __restrict__ gu, float* __restrict__ out) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ Job jb;
+    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
+    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
@@ -686,13 +659,8 @@ __device__ __forceinline__ void dn_job(const MoeW& w, const Job* __restrict__ jo
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
     if (live) {
-        const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;   // 8b-2: none of it follows the job, so the walk
-        if constexpr (HOIST) {   // hoists it and the row's unit offsets out of the job loop
-#pragma unroll 8
-            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
-        } else {
-            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
-        }
+        const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
     }
     __syncthreads();
     for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
@@ -701,23 +669,6 @@ __device__ __forceinline__ void dn_job(const MoeW& w, const Job* __restrict__ jo
         float s = 0.f;
         for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
         out[(size_t) jb.out[j] * w.nrows + orow] = s;
-    }
-}
-
-template <GgmlType TA, bool PRE, bool WALK, bool HOIST>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const float* __restrict__ gu, float* __restrict__ out, int job_stride) {
-    __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
-    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
-    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
-    if constexpr (WALK) {
-#pragma unroll 1
-        for (int ji = blockIdx.y, turn = 0; ji < *njobs; ji += job_stride, ++turn)
-            dn_job<TA, PRE, HOIST>(w, jobs, gu, out, jb, hq, part, ji, turn != 0);
-    } else {
-        const int ji = blockIdx.y;
-        if (ji < *njobs) dn_job<TA, PRE, HOIST>(w, jobs, gu, out, jb, hq, part, ji, false);
     }
 }
 
@@ -819,16 +770,6 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
 #undef FNX_MB
 }
 
-// 8b-3: fewer idle blocks when a window has few jobs (FNX_MOE_GRID_Y, 0 = one block a job as before). The grid a graph
-// captured is fixed, so a clamped grid walks its jobs by job_stride: every job still runs, each block still owns the
-// same rows and sums them the same way, so the answers are the same bits.
-constexpr int MOE_JOB_STRIDE_ALL = 1 << 30;   // past any job count: the loop runs once, like the early return it replaces
-
-inline int moe_grid_y(int slots) {
-    static const long long v = env_int("FNX_MOE_GRID_Y", 0);
-    return v > 0 && v < (long long) slots ? (int) v : slots;
-}
-
 // 8b-v2: decode one weight block once and dot it for every token of the window (FNX_MOE_WSHARE, 0 = the weights are read
 // and unpacked once a token, exactly as they always were). The gate|up job loop walks the same expert weight row for
 // j = 0..n-1 tokens; the activation is the part that changes with j and it is small (the window's q8_1 rows, hot in L1),
@@ -838,14 +779,6 @@ inline int moe_grid_y(int slots) {
 // for the same window), and it reaches only the windows and types that fit the register budget.
 inline int moe_wshare() {
     static const int on = env_int("FNX_MOE_WSHARE", 0) != 0 ? 1 : 0;
-    return on;
-}
-
-// 8b-2: let a down row's j loop share one decode of its weight row. unit_dot reads the row through a __restrict__
-// pointer at offsets that do not depend on j, so an unrolled j loop folds the loads and the dequant; each j still adds
-// up its own terms in its own order, so the sums are the same bits.
-inline int moe_dn_hoist() {
-    static const int on = env_int("FNX_MOE_DHOIST", 0) != 0 ? 1 : 0;
     return on;
 }
 
@@ -936,43 +869,37 @@ void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs,
 // gate|up with the shared expert's swiglu and down as extra rows of blocks (the other expert types' version of k_moe_gu_q4k's
 // sd rows): 256-thread blocks (the shared expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so
 // every row sums its terms in the same order and the answers are the same bits
-// The two 8b roads are part of the type, because they are what costs registers and stack: a body that can loop, or that can
-// decode its weights two ways, leaves the row loop more live values to hold, and every window paid for that even with both
-// knobs off (the decode windows of a plain build spilled 8 to 48 bytes and reached 80..128 registers). So WALK false with
-// WSHARE false is the body this kernel has always had, and gu_sd_launch only names the other three for the decode windows,
-// where 8b is meant.
-//   WALK = a block walks several jobs (8b-3's clamped grid)    WSHARE = one weight decode feeds every token of the window
-template <GgmlType TA, int G, int TT, bool WALK, bool WSHARE>
+// The share road is part of the type, because it is what costs registers and stack: a body that can decode its weights
+// two ways leaves the row loop more live values to hold, and every window paid for that even with the knob off (the
+// decode windows of a plain build spilled 8 to 48 bytes and reached 80..128 registers). So WSHARE false is the body this
+// kernel has always had, and gu_sd_launch only names the other one, for the decode windows where 8b is meant.
+//   WSHARE = one weight decode feeds every token of the window
+template <GgmlType TA, int G, int TT, bool WSHARE>
 __device__ __forceinline__ void gu_job(const MoeW& w, const Job* __restrict__ jobs, const block_q8_1* __restrict__ y, float* __restrict__ out,
                                        Job& jb, int ji) {
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
     const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
-    // the row's base in a register before the call, and the same expression the plain body has: what made the walk body
-    // spill on the 38-layer window's type was a row pointer the row loop had to fold per term with two possible sources
+    // the row's base in a register before the call, and the same expression the plain body has
     const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
     float tmp[TT] = {};
     if constexpr (WSHARE)
         job_rows_share<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    else if constexpr (WALK)
-        // the walk road takes the walk of its kbx loop not unrolled (see job_rows_walk)
-        job_rows_walk<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
     else
         job_rows<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
 }
 
-template <GgmlType TA, int G, int TT, bool WALK, bool WSHARE>
+template <GgmlType TA, int G, int TT, bool WSHARE>
 __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows,
-                                                         int job_stride) {
+                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
     if ((int) blockIdx.y < sd_rows) {
         shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
         return;
     }
-    if constexpr (!WALK && !WSHARE) {
-        // the body verbatim as it has always been: with every knob off this must compile to the registers and the stack of
+    if constexpr (!WSHARE) {
+        // the body verbatim as it has always been: with the knob off this must compile to the registers and the stack of
         // the kernel it replaces, or a build that runs neither road pays for both
         const int ji = blockIdx.y - sd_rows;
         if (ji >= *njobs) return;
@@ -988,47 +915,32 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
         return;
     }
     __shared__ Job jb;
-    const int na = *njobs;
-    const int j0 = blockIdx.y - sd_rows;
-    if constexpr (WALK) {
-        // 8b-3: the clamped grid walks its jobs by job_stride, so a job is never dropped by a graph that captured a smaller
-        // grid, and the walk keeps only the loop counter between turns. The barrier that keeps a block from overwriting the
-        // job record another thread is still reading sits here rather than inside gu_job: this way the loop holds one copy
-        // of the job body, and two copies (this file's first cut) left the window's accumulators in local memory on the
-        // 38-layer type (STACK 8..16 with the walk on). ji and j0 come from blockIdx.y and na from *njobs, so every thread
-        // of the block takes the branch the same way and the barrier stays well defined.
-#pragma unroll 1
-        for (int ji = j0; ji < na; ji += job_stride) {
-            if (ji != j0) __syncthreads();
-            gu_job<TA, G, TT, WALK, WSHARE>(w, jobs, y, out, jb, ji);
-        }
-    } else {
-        if (j0 < na) gu_job<TA, G, TT, false, WSHARE>(w, jobs, y, out, jb, j0);
-    }
+    const int ji = blockIdx.y - sd_rows;
+    if (ji < *njobs) gu_job<TA, G, TT, WSHARE>(w, jobs, y, out, jb, ji);
 }
 
 // one launch of the gate|up kernel on a body picked at compile time. The road is part of the type so the default body
 // stays the kernel this file has always had, with the registers and the stack that came with it.
-template <GgmlType TA, int TT, bool WALK, bool WSHARE>
+template <GgmlType TA, int TT, bool WSHARE>
 inline void gu_sd_body(dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out,
-                       const ShexpDown& sd, int sd_rows, int job_stride) {
-    k_moe_gu_sd<TA, 32, TT, WALK, WSHARE><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows, job_stride);
+                       const ShexpDown& sd, int sd_rows) {
+    k_moe_gu_sd<TA, 32, TT, WSHARE><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows);
 }
 
 // which of the two bodies a decode window may name, decided per type at compile time. A type moe_wq.cuh holds no payload
 // for (or a window too wide for the register budget) must not name the share body at all: naming it would compile a body
 // that cannot decode that type's weights, and every build would pay for a kernel it can never launch.
-template <GgmlType TA, int TT, bool WALK>
+template <GgmlType TA, int TT>
 inline void gu_sd_pick(dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out,
-                       const ShexpDown& sd, int sd_rows, int job_stride, bool share) {
+                       const ShexpDown& sd, int sd_rows, bool share) {
     constexpr bool can = wq_ready<TA> && TT >= 2 && TT <= wq_tt_max<TA>();
     if constexpr (can) {
         if (share)
-            gu_sd_body<TA, TT, WALK, true>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, job_stride);
+            gu_sd_body<TA, TT, true>(grid, s, w, jobs, njobs, y, out, sd, sd_rows);
         else
-            gu_sd_body<TA, TT, WALK, false>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, job_stride);
+            gu_sd_body<TA, TT, false>(grid, s, w, jobs, njobs, y, out, sd, sd_rows);
     } else
-        gu_sd_body<TA, TT, WALK, false>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, job_stride);
+        gu_sd_body<TA, TT, false>(grid, s, w, jobs, njobs, y, out, sd, sd_rows);
 }
 
 template <GgmlType TA>
@@ -1037,22 +949,19 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
-    // 8b-3 and 8b-v2 are decode-window roads: the prompt path's wider windows keep the grid they always had (no clamp) and
-    // the body they always ran with it. Both tests are host-side and pure functions of the shape and the environment, so the
-    // two TP cards make the same choice on the same window and stay in step.
+    // 8b-v2 is a decode-window road: the prompt path's wider windows keep the body they always ran with. The test is
+    // host-side and a pure function of the shape and the environment, so the two TP cards make the same choice on the
+    // same window and stay in step.
     const bool dec = T >= 1 && T <= 8;
-    const int jobs_grid = dec ? moe_grid_y(njobs_max) : njobs_max;
-    const int job_stride = jobs_grid == njobs_max ? MOE_JOB_STRIDE_ALL : jobs_grid;
-    const bool walk = jobs_grid != njobs_max;
     // 8b-v2: a window of one token has nothing to share, and a type whose payload does not fit the register budget would
     // pay for the share body with spills (wq_tt_max is tuned per type against cuobjdump). Both tests are compile-time.
     const bool share = dec && moe_wshare() != 0 && wq_ready<TA> && T >= 2 && T <= wq_tt_max<TA>();
-    const dim3 grid(gx, jobs_grid + sd_rows);
-#define FNX_GB(t, wk, sh) gu_sd_body<TA, (t), (wk), (sh)>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, job_stride)
-#define FNX_GP(t, wk) gu_sd_pick<TA, (t), (wk)>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, job_stride, share)
-#define FNX_GS(t) case t: if (walk) FNX_GP(t, true); else FNX_GP(t, false); break;
-    // the wide windows name only the plain body, so the extra roads are compiled for the eight that can take them
-#define FNX_GW(t) case t: FNX_GB(t, false, false); break;
+    const dim3 grid(gx, njobs_max + sd_rows);
+#define FNX_GB(t, sh) gu_sd_body<TA, (t), (sh)>(grid, s, w, jobs, njobs, y, out, sd, sd_rows)
+#define FNX_GP(t) gu_sd_pick<TA, (t)>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, share)
+#define FNX_GS(t) case t: FNX_GP(t); break;
+    // the wide windows name only the plain body, so the extra road is compiled for the eight that can take it
+#define FNX_GW(t) case t: FNX_GB(t, false); break;
     switch (T) {
         FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
         FNX_GW(9) FNX_GW(10) FNX_GW(11) FNX_GW(12) FNX_GW(13) FNX_GW(14) FNX_GW(15) FNX_GW(16)
@@ -1069,7 +978,7 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
     // is *njobs: the router writes it before any MoE launch of the layer and nothing past here touches it, so waiting for
     // the layer to finish changes no number it reports.
     if (ctr != nullptr)
-        moe_probe_hold(njobs, ctr, jobs_grid, gx, w.nrows, (long long) w.row_a, sd.rows,
+        moe_probe_hold(njobs, ctr, njobs_max, gx, w.nrows, (long long) w.row_a, sd.rows,
                        (long long) sd.rows * (sd.ffs + sd.ffs / 8), T, 0);
 }
 
@@ -1080,26 +989,17 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
         if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
         const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
-        const int jobs_grid = moe_grid_y(njobs_max), hoist = moe_dn_hoist();
-        const dim3 grid((w.nrows + rpb - 1) / rpb, jobs_grid);
+        const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
         const size_t smem = sizeof(float) * T * DN_THREADS;
-        const bool walk = jobs_grid != njobs_max;   // a clamped grid walks its jobs; every job still runs
-        // the two 8b knobs are host constants read once, so a capture and all of its replays name one body, and both TP
-        // cards name the same one (the tests that set them are pure functions of the shape)
-#define FNX_DN(pre, wk, hi) k_moe_down<TA, (pre), (wk), (hi)><<<grid, DN_THREADS, smem, s>>>( \
-    w, jobs, njobs, (const float*) in, out, (wk) ? jobs_grid : MOE_JOB_STRIDE_ALL)
         if (T > 8) {
             if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
             k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
-            if (walk) { if (hoist) FNX_DN(true, true, true); else FNX_DN(true, true, false); }
-            else { if (hoist) FNX_DN(true, false, true); else FNX_DN(true, false, false); }
+            k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
         } else {
-            if (walk) { if (hoist) FNX_DN(false, true, true); else FNX_DN(false, true, false); }
-            else { if (hoist) FNX_DN(false, false, true); else FNX_DN(false, false, false); }
+            k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
         }
-#undef FNX_DN
         if (ctr != nullptr)
-            moe_probe_hold(njobs, ctr, jobs_grid, (long long) grid.x, w.nrows, (long long) w.row_a, 0, 0, T, 1);
+            moe_probe_hold(njobs, ctr, njobs_max, (long long) grid.x, w.nrows, (long long) w.row_a, 0, 0, T, 1);
         return;
     }
     // gate|up rows have N columns, where every type's lanes per row come to 32: only that variant is compiled (the

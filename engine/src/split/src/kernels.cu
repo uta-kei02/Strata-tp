@@ -2772,10 +2772,12 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+    // segmented variant only for its one use, q/k/v: the same ladder, one rung of it per row count, so a fused launch
+    // gets the rows per warp the same matrices would get one by one (dense.cuh walks a row the same way either way)
     if constexpr (SEG) {
-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
-        q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else throw std::runtime_error("q8s_gemv_segs: compiled for 4096 rows or more (q, k and v)");
     } else {
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows

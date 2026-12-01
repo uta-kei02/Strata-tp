@@ -19,6 +19,14 @@ constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
 constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
 static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
 constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+// the down weights as 16 byte words (hc_w16). H_TPRD lanes share one row and each takes every H_TPRD'th 8 byte word
+// of it, so one 16 byte word covers the 8 byte word of two neighbouring lanes: a lane loads H_W16W of them, uses the
+// half of its own row pattern it needs and takes the rest from the lane next door (the shuffle's partner is j ^ 1,
+// which shares the row and therefore every branch test of this row). H_W16_OK is false for a shape whose 16 byte
+// words cannot be walked by H_TPRD lanes side by side, or whose rows do not start on a 16 byte boundary.
+constexpr int H_W16W = H_SL / 16 / H_TPRD;
+constexpr bool H_W16_OK = H_TPRD % 2 == 0 && H_SL % 16 == 0 && (H_SL / 16) % H_TPRD == 0
+                       && H_SL % (8 * H_TPRD) == 0 && D % 16 == 0;
 // up: 32 columns per block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
 constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32;
 static_assert(H_BLOCKS * H_UPC == N, "one up block per down block");
@@ -169,6 +177,28 @@ inline int hc_mode(int grid) {
     return seen_mode;
 }
 
+// P9-a: FNX_HC_W16 takes the down weights in 16 byte words instead of 8 byte ones. A lane's H_W16W loads cover half
+// the 8 byte words it has always multiplied; the other half sits inside the words the lane next door loaded, and one
+// shuffle per load moves it across. The seam partner is lane j ^ 1, which shares this lane's row and therefore every
+// branch test of this row, so the shuffle never asks a lane that took the inject rows or skipped the group. Each lane
+// multiplies the same bytes, with the same scales, in the same order, so the partials and the bits do not move: only
+// the load count per lane halves (the bytes of a row were already inside 64 byte sectors, so this buys issue slots,
+// not sectors). Default 0 keeps the 8 byte loads exactly as they have always been, and the launch of either path is
+// one kernel of the same grid, so the graph and the barriers are as they were.
+// The knob is read once, like hc_mode's; alignment is tested per launch, so weights that do not start on a 16 byte
+// boundary keep the old path - the same bits either way, so each card may pick its own without a cross-card rule.
+inline bool hc_w16(const void* q) {
+    static const int on = [] {
+        const long long v = env_int("FNX_HC_W16", 0);
+        if (v < 0 || v > 1)
+            throw std::runtime_error("FNX_HC_W16: 0 (the 8 byte down weight loads this kernel has always used) "
+                                     "or 1 (the 16 byte ones, whose other half crosses one shuffle), got "
+                                     + std::to_string(v));
+        return (int) v;
+    }();
+    return on != 0 && H_W16_OK && ((size_t) q & 15u) == 0;
+}
+
 // ONE: one grid barrier instead of two: after it every block makes the whole of lo itself (the same sums in the same
 // order, so the same bits) from the slices' partials in L2, and block 0 the inject rows; ~T * 77 KB of L2 reads a block,
 // so for small windows only
@@ -176,7 +206,8 @@ inline int hc_mode(int grid) {
 // the shares whole, block b the shares b + k * grid; 2 the same work shared out in unit rows (hc_quota / hc_flat0) so no
 // block ends up with twice the rows of its neighbour, up's shares paid for by taking H_UDEBT rows off every block's down
 // part. All of them keep every sum exactly as it was, and 0 and 1 fold away the plan.
-template <int T, bool ONE, int MODE>
+// W16: the down weights as 16 byte words (hc_w16). false is the path every build until now has run, byte for byte.
+template <int T, bool ONE, int MODE, bool W16>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
     __shared__ __align__(16) float xs[T][H_SL];
@@ -253,14 +284,36 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
         if (warp_live && rr < LR) {
-            const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
             const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
             uint2 u[NQ];
             float sc[NQ];
+            if constexpr (W16) {
+                static_assert(NQ == 2 * H_W16W, "one 16 byte word carries the 8 byte word of two lanes");
+                const uint4* w4 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) rr * D + col0);
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) {
-                u[q] = __ldg(w2 + q * H_TPRD + j);
-                sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
+                for (int m = 0; m < H_W16W; ++m) {
+                    // lane j's own words: m * H_TPRD + j / 2, and for the odd lanes the far half of that stride. The
+                    // eight lanes of a row then read 8m .. 8m + 7, one 16 byte word each: a whole cache line wide.
+                    const uint4 v = __ldg(w4 + m * H_TPRD + (j >> 1) + (j & 1) * (H_TPRD / 2));
+                    sc[2 * m] = f16(__ldg(wd + (2 * m * H_TPRD + j) / 4));
+                    sc[2 * m + 1] = f16(__ldg(wd + ((2 * m + 1) * H_TPRD + j) / 4));
+                    const unsigned long long lo = (unsigned long long) v.x | ((unsigned long long) v.y << 32);
+                    const unsigned long long hi = (unsigned long long) v.z | ((unsigned long long) v.w << 32);
+                    // The half the lane across the seam is short of: an even lane owns u[2m] in its own word and
+                    // needs its u[2m + 1] out of the odd lane's low half, an odd lane owns u[2m + 1] and needs its
+                    // u[2m] out of the even lane's high half - so the even lane hands over its high half and the odd
+                    // lane its low one, and what comes back is the half this lane is missing in both cases.
+                    const unsigned long long got = __shfl_xor_sync(0xffffffffu, (j & 1) ? lo : hi, 1);
+                    u[2 * m] = (j & 1) ? make_uint2((unsigned) got, (unsigned) (got >> 32)) : make_uint2(v.x, v.y);
+                    u[2 * m + 1] = (j & 1) ? make_uint2(v.z, v.w) : make_uint2((unsigned) got, (unsigned) (got >> 32));
+                }
+            } else {
+                const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
+                    u[q] = __ldg(w2 + q * H_TPRD + j);
+                    sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
+                }
             }
 #pragma unroll 1
             for (int k = 0; k < T; ++k) {
@@ -462,20 +515,39 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     } while (MODE != 0 && (vb += grid) < H_BLOCKS);
 }
 
+// the shape of one read: mode picks how the shares are split (hc_mode), ONE the barrier count, W16 the weight loads.
+// Exactly one kernel goes on the stream either way, on the grid hc_prepare captured, so the graph and the barriers are
+// the graph and the barriers they were.
+template <int T, bool ONE, bool W16> void hc_wave(const HcArgs& a, cudaStream_t st, int grid, int mode) {
+    if (mode == 2) k_hc<T, ONE, 2, W16><<<grid, H_DT, 0, st>>>(a);
+    else if (mode == 1) k_hc<T, ONE, 1, W16><<<grid, H_DT, 0, st>>>(a);
+    else k_hc<T, ONE, 0, W16><<<grid, H_DT, 0, st>>>(a);
+}
+
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
 template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
     const int mode = hc_mode(grid);
-    if constexpr (T <= 8) {
+    // Two rows through eight: the windows a decode spends its time in, and the only ones a 16 byte form of this
+    // kernel is built for. At one row nothing is left in the registers for the half of the word that comes back over
+    // the seam, so the kernel pays for it in local memory (measured STACK 8, where the 8 byte form has none); from 9
+    // rows up it pays for its registers that way already. Neither end builds a second form of itself at all.
+    if constexpr (T >= 2 && T <= 8) {
+        const bool w16 = hc_w16(a.w_down.q);
         if (one) {
-            if (mode == 2) k_hc<T, true, 2><<<grid, H_DT, 0, st>>>(a);
-            else if (mode == 1) k_hc<T, true, 1><<<grid, H_DT, 0, st>>>(a);
-            else k_hc<T, true, 0><<<grid, H_DT, 0, st>>>(a);
+            if (w16) hc_wave<T, true, true>(a, st, grid, mode);
+            else hc_wave<T, true, false>(a, st, grid, mode);
             return;
         }
+        if (w16) hc_wave<T, false, true>(a, st, grid, mode);
+        else hc_wave<T, false, false>(a, st, grid, mode);
+    } else if constexpr (T <= 8) {
+        if (one) hc_wave<T, true, false>(a, st, grid, mode);
+        else hc_wave<T, false, false>(a, st, grid, mode);
+    } else {
+        // from 9 rows up this kernel already pays for its registers with local memory, so it keeps the 8 byte loads it
+        // has always had and no second form of it is built at all
+        hc_wave<T, false, false>(a, st, grid, mode);
     }
-    if (mode == 2) k_hc<T, false, 2><<<grid, H_DT, 0, st>>>(a);
-    else if (mode == 1) k_hc<T, false, 1><<<grid, H_DT, 0, st>>>(a);
-    else k_hc<T, false, 0><<<grid, H_DT, 0, st>>>(a);
 }
 
 }  // namespace

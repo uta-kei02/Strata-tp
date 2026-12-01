@@ -69,6 +69,16 @@ inline bool qkvz_fuse_on() {
     return v;
 }
 
+// FNX_ATTN_QKV_FUSE=1 lets a window's q / k / v share one launch at the row counts q8s_gemv itself picks its rows
+// per warp by, instead of only at the count the fused launch was first compiled for; unset (the default) keeps the
+// gate exactly where every build until now had it. Nothing here is a model's width: the fused launch does the same
+// sums in the same order as the three separate ones (dense.cuh), a lower gate only moves the same three matrices
+// into one kernel, and a shape under both gates keeps the three launches it has always had.
+inline bool qkv_fuse_on() {
+    static const bool v = env_int("FNX_ATTN_QKV_FUSE", 0) != 0;
+    return v;
+}
+
 // FNX_L3_GU_STEP / FNX_L3_DN_STEP: how wide a chunk of an absent expert one host worker takes - gate/up rows for
 // the first, down columns for the second. The two are work splitters, not part of the answer: gate/up runs one
 // independent dot product per row (engine/src/dsv41/ds4_gg_cpu.cpp, dots() walks [r0,r1) calling vec_dot per row)
@@ -1398,8 +1408,12 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
     // FNX_DEC_PROF: the window's own selection, before the three projections (dec_prof.hpp)
     if (prof) dp_stamp(prof + dp::S_A_QSA, 1, b.st);
-    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+    // q, k and v in one launch, or three: the launch takes the same row-per-warp ladder one matrix alone takes, so
+    // the only thing the fused road changes is how many launches carry the same three sums. Its floor is the row
+    // count the segmented kernel was built for - 8192 as it has always been, one ladder rung lower with the flag.
+    const int qkv_rows = L.wq.n_out + L.wk.n_out + L.wv.n_out;
+    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in && L.wq.n_in % 16 == 0 &&
+        qkv_rows >= (qkv_fuse_on() ? 4096 : 8192)) {
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
         const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
         float* const outs[3] = {b.qg, b.k, b.v};
@@ -1409,6 +1423,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
+    if (prof) dp_stamp(prof + dp::S_A_PREP, 1, b.st);   // what the append costs apart from the projections
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     if (prof) dp_stamp(prof + dp::S_A_QKV, 1, b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
