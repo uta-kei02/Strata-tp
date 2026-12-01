@@ -595,16 +595,21 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
 }
 
 // PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
-// extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
-template <GgmlType TA, bool PRE>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const float* __restrict__ gu, float* __restrict__ out) {
-    const int ji = blockIdx.y;
-    if (ji >= *njobs) return;
-    __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
-    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
-    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
+// extra launch costs more than it saves: 5 rows 30.7 -> 31.7).
+// WALK and HOIST pick the body at compile time, the way gu's MD does: a body that can walk jobs, or can unroll its j
+// loop, has more live values to hold, and a run-time test keeps both shapes inside one body. A plain build measured the
+// run-time roads costing 4 to 13 registers on every down window (Q4_0 40 -> 50, IQ3_S 42 -> 46) even with both knobs
+// off, so the road is part of the type. WALK false and HOIST false is the body this kernel has always had (one block a
+// job, weights straight from global, the j loop as it was); moe_launch only names the other three, and only for the
+// windows whose knob asked for them. Every road sums a row's units in the order it always had, so the answers are the
+// same bits.
+//   WALK 0 = one block a job, as it was   WALK 1 = walk a clamped grid by job_stride (8b-3)
+//   HOIST 0 = the j loop as it was        HOIST 1 = unroll it so one row shares its decode (8b-2)
+template <GgmlType TA, bool PRE, bool HOIST>
+__device__ __forceinline__ void dn_job(const MoeW& w, const Job* __restrict__ jobs, const float* __restrict__ gu,
+                                       float* __restrict__ out, Job& jb, block_q8_1 (*hq)[DN_MAXB],
+                                       float(*part)[DN_THREADS], int ji, bool stale) {
+    if (stale) __syncthreads();   // the last job's h, parts and outs are read out before its record goes
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
@@ -631,8 +636,13 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
     if (live) {
-        const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
-        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+        const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;   // 8b-2: none of it follows the job, so the walk
+        if constexpr (HOIST) {   // hoists it and the row's unit offsets out of the job loop
+#pragma unroll 8
+            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+        } else {
+            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+        }
     }
     __syncthreads();
     for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
@@ -641,6 +651,23 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         float s = 0.f;
         for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
         out[(size_t) jb.out[j] * w.nrows + orow] = s;
+    }
+}
+
+template <GgmlType TA, bool PRE, bool WALK, bool HOIST>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                        const float* __restrict__ gu, float* __restrict__ out, int job_stride) {
+    __shared__ Job jb;
+    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
+    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
+    if constexpr (WALK) {
+#pragma unroll 1
+        for (int ji = blockIdx.y, turn = 0; ji < *njobs; ji += job_stride, ++turn)
+            dn_job<TA, PRE, HOIST>(w, jobs, gu, out, jb, hq, part, ji, turn != 0);
+    } else {
+        const int ji = blockIdx.y;
+        if (ji < *njobs) dn_job<TA, PRE, HOIST>(w, jobs, gu, out, jb, hq, part, ji, false);
     }
 }
 
@@ -742,6 +769,69 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
 #undef FNX_MB
 }
 
+// 8b-3: fewer idle blocks when a window has few jobs (FNX_MOE_GRID_Y, 0 = one block a job as before). The grid a graph
+// captured is fixed, so a clamped grid walks its jobs by job_stride: every job still runs, each block still owns the
+// same rows and sums them the same way, so the answers are the same bits.
+constexpr int MOE_JOB_STRIDE_ALL = 1 << 30;   // past any job count: the loop runs once, like the early return it replaces
+
+inline int moe_grid_y(int slots) {
+    static const long long v = env_int("FNX_MOE_GRID_Y", 0);
+    return v > 0 && v < (long long) slots ? (int) v : slots;
+}
+
+// 8b-1: read a block's weight rows as 16-byte words and no others. A row group of g = 16 / gcd(row_a, 16) rows shares a
+// word, so g <= the block's rows (Q8S_THREADS / 32 of them) is what lets the whole block sit on the word grid; that is
+// row_a even. Rows are read as 4-byte words too (a type's blocks hold bytes a lane picks with word loads), so a row_a of
+// 4k + 2 would put its second row's words off the 4-byte grid: the guard asks for a multiple of 4, which is the same
+// test on every real row size and keeps r0 * row_a and the block's span multiples of 16. An odd or 4k + 2 row_a, a row
+// wider than the stage, fewer rows than a block, a column count that is not whole blocks of the type, or an expert base
+// off the 16-byte grid keeps the scalar loads. Every one of them is a pure function of the shape, so both TP cards take
+// the same path (a card whose copies differ would differ in bits, not in rounding).
+constexpr int MOE_W128_MAX_STAGE = 12 * 1024;   // a quarter of the 48 KB a block may take without opt-in: 4 blocks an SM
+
+template <GgmlType TA>
+int moe_w128_stage(const MoeW& w) {
+    static const int on = env_int("FNX_MOE_W128", 0) != 0 ? 1 : 0;
+    if (!on) return 0;
+    const int rows_of_block = Q8S_THREADS / 32;
+    if (w.row_a == 0 || w.row_a % 4 != 0 || w.nrows < rows_of_block || w.ncols % qtraits<TA>::qk != 0) return 0;
+    const size_t stage = (size_t) rows_of_block * (size_t) w.row_a;
+    return stage > (size_t) MOE_W128_MAX_STAGE ? 0 : (int) stage;
+}
+
+// the stage fill: 16 bytes a go over the block's rows, so nothing outside them is touched
+__device__ __forceinline__ void moe_stage_copy(const char* src, char* dst, int n16) {
+    const uint4* s = reinterpret_cast<const uint4*>((const void*) src);
+    uint4* d = reinterpret_cast<uint4*>((void*) dst);
+    for (int i = threadIdx.x; i < n16; i += Q8S_THREADS) d[i] = __ldg(s + i);
+}
+
+// 8b-2: let a down row's j loop share one decode of its weight row. unit_dot reads the row through a __restrict__
+// pointer at offsets that do not depend on j, so an unrolled j loop folds the loads and the dequant; each j still adds
+// up its own terms in its own order, so the sums are the same bits.
+inline int moe_dn_hoist() {
+    static const int on = env_int("FNX_MOE_DHOIST", 0) != 0 ? 1 : 0;
+    return on;
+}
+
+// 8b-5: what a MoE launch really had, for the decode probe. A block of one reads *njobs on the device, so the counts
+// cost no host round trip and ride inside the captured graph; FNX_DEC_PROF=0 never launches it (no extra node).
+__global__ void k_moe_probe(const int* __restrict__ njobs, unsigned long long* __restrict__ ctr, long long job_slots,
+                            long long gx, long long rows_per_job, long long row_bytes, long long sd_rows,
+                            long long sd_bytes, long long t, int dn) {
+    const long long na = *njobs > 0 ? (long long) *njobs : 0;
+    const long long act = na < job_slots ? na : job_slots;
+    ctr[0] = (unsigned long long) na * (unsigned long long) rows_per_job;
+    ctr[1] = ((unsigned long long) job_slots << 32) | (unsigned long long) (unsigned int) act;
+    ctr[2] = (unsigned long long) (job_slots - act) * (unsigned long long) gx;
+    if (dn) { ctr[3] = 1ULL; return; }
+    ctr[3] = ctr[0] * (unsigned long long) row_bytes;
+    ctr[4] = (unsigned long long) sd_rows;
+    ctr[5] = (unsigned long long) sd_bytes;   // the shared expert's rows times their bytes: int8 a column, f16 scale per 32
+    ctr[6] = (unsigned long long) t;
+    ctr[7] = 1ULL;
+}
+
 // the gate|up kernel for a window of T rows (a job holds at most T)
 template <GgmlType TA, int G>
 void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out) {
@@ -768,57 +858,145 @@ void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs,
 
 // gate|up with the shared expert's swiglu and down as extra rows of blocks (the other expert types' version of k_moe_gu_q4k's sd rows): 256-thread blocks (the shared
 // expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so every row sums its terms in the same order and the answers are the same bits
-template <GgmlType TA, int G, int TT>
+// MD picks the body at compile time, because the two 8b roads are what cost registers and stack: a body that can read its
+// rows from two places, or that can loop, gives the row loop more live values to hold, and every window paid for that even
+// with both knobs off (the decode windows of a plain build spilled 8 to 48 bytes and reached 80..128 registers). So the
+// road is part of the type: MD 0 is the body this kernel has always had (one block a job, weights straight from global,
+// no dynamic shared at all) and gu_sd_launch only ever builds MD 1..3 for the decode windows, where 8b is meant.
+//   MD 0 = as it was   MD 1 = the stage   MD 2 = the job walk   MD 3 = the stage and the walk together
+template <GgmlType TA, int G, int TT, int MD>
 __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
+                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows,
+                                                         int job_stride, int stage) {
     if ((int) blockIdx.y < sd_rows) {
         shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
         return;
     }
-    const int ji = blockIdx.y - sd_rows;
-    if (ji >= *njobs) return;
+    if constexpr (MD == 0) {
+        const int ji = blockIdx.y - sd_rows;
+        if (ji >= *njobs) return;
+        __shared__ Job jb;
+        if (threadIdx.x == 0) jb = jobs[ji];
+        __syncthreads();
+        const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
+        const bool live = row < w.nrows;
+        const int r = live ? row : 0;
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+        return;
+    }
     __shared__ Job jb;
-    if (threadIdx.x == 0) jb = jobs[ji];
-    __syncthreads();
-    const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
-    const bool live = row < w.nrows;
-    const int r = live ? row : 0;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    const int rows_of_block = Q8S_THREADS / G, r0 = blockIdx.x * rows_of_block;
+    const int na = *njobs;
+#pragma unroll 1
+    for (int ji = blockIdx.y - sd_rows, turn = 0; ji < na; ji += job_stride, ++turn) {
+        if (turn != 0) __syncthreads();   // the last job's rows and outs are read out before its record goes
+        if (threadIdx.x == 0) jb = jobs[ji];
+        __syncthreads();
+        const char* base = moe_expert(w, jb.w);
+        const int row = r0 + threadIdx.x / G;
+        const bool live = row < w.nrows;
+        if constexpr ((MD & 1) != 0) {
+            // 8b-1: one provenance per call. A single call whose pointer comes from two sources makes the compiler build
+            // the row loop twice inside one body anyway, and with it twice the registers (T5_K's window of one row went
+            // 64 to 128) or spill on the wider windows. Two branches, one call each, keeps a branch's registers its own:
+            // the stage road reads the block's rows from shared, the plain road reads them from global, and both add up
+            // their terms in the order vdot has them, so the answers are the same bits either way. The three tests are
+            // block-uniform, so the syncthreads inside them is the same call for every lane.
+            extern __shared__ __align__(16) char moe_stage[];   // the block's rows, when stage != 0
+            if (stage != 0 && r0 + rows_of_block <= w.nrows && ((size_t) (const void*) base & 15u) == 0u) {
+                moe_stage_copy(base + (size_t) r0 * w.row_a, moe_stage, (int) (((size_t) rows_of_block * w.row_a) >> 4));
+                __syncthreads();
+                float tmp[TT] = {};
+                job_rows<TA, G, TT>(moe_stage + (threadIdx.x / G) * w.row_a, true, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+                job_store<G, TT>(tmp, jb.n, true, row, jb.out, out, w.nrows);
+                continue;
+            }
+        }
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(base + (size_t) (live ? row : 0) * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    }
+}
+
+// the stage of two rows or more needs the shared half of L1: ask for it once per type and window, outside a capture (a
+// capture keeps the graph as it was; the launch already carries the size, so the driver fits the blocks either way). Only
+// the decode windows can ask for a stage, so only their eight bodies are named.
+template <GgmlType TA, int MD>
+void moe_w128_carveout() {
+    static bool done[8] = {};
+#define FNX_WC(t) if (!done[(t) - 1]) done[(t) - 1] = cudaFuncSetAttribute(k_moe_gu_sd<TA, 32, (t), MD>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess;
+    FNX_WC(1) FNX_WC(2) FNX_WC(3) FNX_WC(4) FNX_WC(5) FNX_WC(6) FNX_WC(7) FNX_WC(8)
+#undef FNX_WC
+    cudaGetLastError();   // never leave a refusal for the launch after it to blame
 }
 
 template <GgmlType TA>
-void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s, const ShexpDown& sd) {
+void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s,
+                  const ShexpDown& sd, unsigned long long* ctr = nullptr) {
     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
-    const dim3 grid(gx, njobs_max + sd_rows);
-#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+    // 8b-1/8b-3 are decode-window roads: the prompt path's wider windows keep the grid they always had (no clamp, no
+    // stage) and the MD 0 body with it. Both tests are host-side and pure functions of the shape and the environment, so
+    // the two TP cards make the same choice and stay in step.
+    const bool dec = T >= 1 && T <= 8;
+    const int jobs_grid = dec ? moe_grid_y(njobs_max) : njobs_max, stage = dec ? moe_w128_stage<TA>(w) : 0;
+    const int job_stride = jobs_grid == njobs_max ? MOE_JOB_STRIDE_ALL : jobs_grid;
+    const int md = (stage != 0 ? 1 : 0) | (job_stride == MOE_JOB_STRIDE_ALL ? 0 : 2);
+    const dim3 grid(gx, jobs_grid + sd_rows);
+#define FNX_GS_M(t, m) case m: k_moe_gu_sd<TA, 32, (t), (m)><<<grid, Q8S_THREADS, ((m) & 1) != 0 ? stage : 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows, job_stride, stage); break;
+#define FNX_GS(t) case t: switch (md) { FNX_GS_M(t, 0) FNX_GS_M(t, 1) FNX_GS_M(t, 2) FNX_GS_M(t, 3) } break;
+    // the wide windows name only MD 0, so the three extra bodies are compiled for the eight windows that can use them
+#define FNX_GW(t) case t: k_moe_gu_sd<TA, 32, (t), 0><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows, MOE_JOB_STRIDE_ALL, 0); break;
     switch (T) {
         FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
-        FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)
+        FNX_GW(9) FNX_GW(10) FNX_GW(11) FNX_GW(12) FNX_GW(13) FNX_GW(14) FNX_GW(15) FNX_GW(16)
         default: throw std::runtime_error("moe gate|up (shared expert): T out of range");
     }
+#undef FNX_GW
 #undef FNX_GS
+#undef FNX_GS_M
+    if (stage != 0) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(s, &cap);
+        if (cap == cudaStreamCaptureStatusNone) {
+            if (md == 1) moe_w128_carveout<TA, 1>(); else moe_w128_carveout<TA, 3>();
+        }
+    }
+    if (ctr != nullptr)
+        k_moe_probe<<<1, 1, 0, s>>>(njobs, ctr, jobs_grid, gx, w.nrows, (long long) w.row_a, sd.rows,
+                                    (long long) sd.rows * (sd.ffs + sd.ffs / 8), T, 0);
 }
 
 template <GgmlType TA>
 void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
-                cudaStream_t s, int T) {
+                cudaStream_t s, int T, unsigned long long* ctr = nullptr) {
     if (down) {
         if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
         const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
-        const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
+        const int jobs_grid = moe_grid_y(njobs_max), hoist = moe_dn_hoist();
+        const dim3 grid((w.nrows + rpb - 1) / rpb, jobs_grid);
         const size_t smem = sizeof(float) * T * DN_THREADS;
+        const bool walk = jobs_grid != njobs_max;   // a clamped grid walks its jobs; every job still runs
+        // the two 8b knobs are host constants read once, so a capture and all of its replays name one body, and both TP
+        // cards name the same one (the tests that set them are pure functions of the shape)
+#define FNX_DN(pre, wk, hi) k_moe_down<TA, (pre), (wk), (hi)><<<grid, DN_THREADS, smem, s>>>( \
+    w, jobs, njobs, (const float*) in, out, (wk) ? jobs_grid : MOE_JOB_STRIDE_ALL)
         if (T > 8) {
             if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
             k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
-            k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+            if (walk) { if (hoist) FNX_DN(true, true, true); else FNX_DN(true, true, false); }
+            else { if (hoist) FNX_DN(true, false, true); else FNX_DN(true, false, false); }
         } else {
-            k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+            if (walk) { if (hoist) FNX_DN(false, true, true); else FNX_DN(false, true, false); }
+            else { if (hoist) FNX_DN(false, false, true); else FNX_DN(false, false, false); }
         }
+#undef FNX_DN
+        if (ctr != nullptr)
+            k_moe_probe<<<1, 1, 0, s>>>(njobs, ctr, jobs_grid, (long long) grid.x, w.nrows, (long long) w.row_a, 0, 0, T, 1);
         return;
     }
     // gate|up rows have N columns, where every type's lanes per row come to 32: only that variant is compiled (the
@@ -829,6 +1007,8 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
         if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
         const dim3 grid((w.nrows + MMVQ_THREADS / 32 - 1) / (MMVQ_THREADS / 32), njobs_max);
         gu_launch<TA, 32>(T, grid, s, w, jobs, njobs, (const block_q8_1*) in, out);
+        if (ctr != nullptr)   // k_moe_gu keeps one block a job (it has no walk of its own to clamp to)
+            k_moe_probe<<<1, 1, 0, s>>>(njobs, ctr, njobs_max, (long long) grid.x, w.nrows, (long long) w.row_a, 0, 0, T, 0);
     }
 }
 

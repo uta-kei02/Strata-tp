@@ -1483,10 +1483,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
     }
     if (prof) dp_stamp(prof + dp::S_GU, 1, b.st);
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
+    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, dp::gu_ctr(prof));
+    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, dp::gu_ctr(prof));
     if (prof) dp_stamp(prof + dp::S_DN, 1, b.st);
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, dp::dn_ctr(prof));
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     // FNX_DEC_PROF: the merge kernel carries its own four stamps (it is where both waits live); a layer with no box
     // still needs its slots filled, or the ruler would read the previous window's numbers for them.

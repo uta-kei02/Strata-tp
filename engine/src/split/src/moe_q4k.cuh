@@ -126,8 +126,10 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k_big(MoeW w, const Bi
     }
 }
 
+// ctr: dec_prof counters for the moe_sub row (null = off, and the launch is byte for byte what it was).
+// The q4_K path keeps one block per job, so the grid it offered is njobs_max itself.
 void gu_q4k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out,
-                   cudaStream_t s, const ShexpDown& sd = ShexpDown{}) {
+                   cudaStream_t s, const ShexpDown& sd = ShexpDown{}, unsigned long long* ctr = nullptr) {
     if (w.ncols != N || w.row_a != (size_t) N / 256 * 144) throw std::runtime_error("moe gate|up q4_K: row layout");
     const int gx = (w.nrows + Q4K_ROWS - 1) / Q4K_ROWS, sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
@@ -151,6 +153,9 @@ void gu_q4k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int 
         case 16: k_moe_gu_q4k<16><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
         default: throw std::runtime_error("moe gate|up q4_K: T out of range");
     }
+    if (ctr != nullptr)
+        k_moe_probe<<<1, 1, 0, s>>>(njobs, ctr, njobs_max, (long long) gx, w.nrows, (long long) w.row_a, sd.rows,
+                                    (long long) sd.rows * (sd.ffs + sd.ffs / 8), T, 0);
 }
 
 }  // namespace
