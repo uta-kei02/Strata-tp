@@ -44,6 +44,10 @@ struct Seg {
     unsigned long long off, len;
 };
 
+// A fold request carries one card's slice: one segment when gate|up and down sit next to each other in RAM, two
+// when they do not. Nothing else has more than that, so a batch never has to grow.
+constexpr int kFoldSegCap = NCARD * 2;
+
 // The fold both sides agree on: every 4-byte little-endian word of a byte range added (mod 2^64) and xored, plus the
 // bytes a whole word does not cover, each added and xored as itself. Both operations commute, so the host may walk a
 // range in order over as many threads as it likes while the card takes the words strided by thread: they land on the
@@ -131,6 +135,79 @@ bool arena_fold(const char* arena, unsigned long long off, size_t len, Seg* dseg
     sum = out[0];
     xr = out[1];
     return true;
+}
+
+// One byte range as the fold walks it, and which result pair it belongs to. The host and the card get handed the
+// same shape of list, which is the only way the two pairs can be expected to agree whatever the row strides are.
+struct HostSeg {
+    const char* p = nullptr;
+    unsigned long long len = 0;
+    int out = 0;
+};
+
+// Fold every range of a commit on the host: one pass, one pool of threads, one pair per range. A range starts its
+// 4-byte words at its own beginning, so it is only ever cut at a multiple of four - the same reason the card, which
+// strides its threads over the range instead, comes up with the identical pair. One pool for the whole commit
+// matters: eight threads per trade was most of what a checking run used to cost.
+void host_fold_all(const std::vector<HostSeg>& segs, int nres, std::vector<unsigned long long>& out) {
+    out.assign((size_t) nres * 2, 0ull);
+    std::vector<HostSeg> part;
+    for (const HostSeg& s : segs) {
+        for (unsigned long long cut = 0; cut < s.len;) {
+            unsigned long long take = s.len - cut;
+            if (take > (256ull << 10)) take = 256ull << 10;
+            if (take > 3ull) take &= ~3ull;      // multiples of four; what is left over stays with the last piece
+            part.push_back({s.p + cut, take, s.out});
+            cut += take;
+        }
+    }
+    const int nth = std::min<int>(8, (int) part.size());
+    if (nth <= 0) return;
+    std::vector<unsigned long long> ps((size_t) nth * (size_t) nres * 2, 0ull);
+    std::vector<std::thread> th;
+    for (int t = 0; t < nth; ++t)
+        th.emplace_back([&, t] {
+            const size_t a = part.size() * (size_t) t / (size_t) nth, b = part.size() * (size_t) (t + 1) / (size_t) nth;
+            unsigned long long* mine = &ps[(size_t) t * (size_t) nres * 2];
+            for (size_t k = a; k < b; ++k) {
+                const unsigned char* p = (const unsigned char*) part[k].p;
+                const size_t n = (size_t) part[k].len, nw = n >> 2;
+                for (size_t i = 0; i < nw; ++i) {
+                    const unsigned long long w = (unsigned long long) p[4 * i] |
+                                                 ((unsigned long long) p[4 * i + 1] << 8) |
+                                                 ((unsigned long long) p[4 * i + 2] << 16) |
+                                                 ((unsigned long long) p[4 * i + 3] << 24);
+                    mine[(size_t) part[k].out * 2] += w;
+                    mine[(size_t) part[k].out * 2 + 1] ^= w;
+                }
+                for (size_t i = 4 * nw; i < n; ++i) {
+                    mine[(size_t) part[k].out * 2] += p[i];
+                    mine[(size_t) part[k].out * 2 + 1] ^= (unsigned long long) p[i];
+                }
+            }
+        });
+    for (std::thread& x : th) x.join();
+    for (int t = 0; t < nth; ++t)
+        for (int r = 0; r < nres; ++r) {
+            out[(size_t) r * 2] += ps[(size_t) t * (size_t) nres * 2 + (size_t) r * 2];
+            out[(size_t) r * 2 + 1] ^= ps[(size_t) t * (size_t) nres * 2 + (size_t) r * 2 + 1];
+        }
+}
+
+// A fold the card can run in a batch: one buffer's name and the segments of it to read. Same layout the kernel takes.
+struct FoldReq {
+    const char* dev = nullptr;
+    Seg segs[kFoldSegCap];
+    int nseg = 0;
+};
+
+// Which end of a copy disagreed, on which row of which layer of which card, and both pairs of numbers. A stop
+// nobody can explain is worth less than no stop at all.
+void verify_say(const char* stage, int layer, int card, long long row, unsigned long long es, unsigned long long ex,
+                unsigned long long gs, unsigned long long gx) {
+    std::fprintf(stderr,
+                 "fnx: l2: 2q: verify: stage=%s layer=%d card=%d row=%lld expected=%016llx/%016llx got=%016llx/%016llx\n",
+                 stage, layer, card, row, es, ex, gs, gx);
 }
 
 // The one question a 1-for-1 re-lay has to ask: are these two layers described alike on every card, so the bytes a
@@ -249,7 +326,8 @@ struct Pend {
 
 struct Stats {
     long long rounds = 0, staged = 0, committed = 0, deferred = 0, no_land = 0, verify_bad = 0;
-    double us_sum = 0, us_max = 0;
+    double us_sum = 0, us_max = 0;      // the publishing path alone: what a run without the verify knob would cost
+    double vus_sum = 0, vus_max = 0;    // the FNX_L2_2Q_VERIFY folds, timed apart so the line above stays honest
 };
 
 struct St {
@@ -266,8 +344,10 @@ struct St {
     const char** ptab[(size_t) NCARD] = {};     // page-locked scratch for those tables
     std::vector<Frame> fr;
     std::vector<int> free_fr;
+    std::vector<unsigned char> fr_used;                 // is this frame borrowed? the free list's double-check
     std::vector<std::vector<Land>> land;
     std::vector<std::vector<int>> free_land;
+    std::vector<std::vector<unsigned char>> land_used;  // the same check for a card's page-locked rows
     std::vector<Pend> pend;
     std::vector<unsigned char> l1;              // [NL * NEXP]: a card's own slot holds this expert
     std::vector<std::vector<int>> slot;         // the live slot tables phase A read
@@ -277,6 +357,8 @@ struct St {
     std::vector<Lay> lay;
     Seg* dseg = nullptr;                        // phase-A scratch for FNX_L2_2Q_VERIFY only
     unsigned long long* dfold = nullptr;
+    int fold_cap = 0;                           // how many fold requests that scratch holds (VERIFY only)
+    int seg_cap = kFoldSegCap;                  // and how many segments each of those requests may carry
     Stats diag;
     long long round = 0;
     Core core;
@@ -298,22 +380,64 @@ void turn_off(St& g, const char* reason) {
 
 void report(St& g, const char* tail) {
     const double avg = g.diag.committed > 0 ? g.diag.us_sum / (double) g.diag.committed : 0.0;
+    const double vavg = g.diag.committed > 0 ? g.diag.vus_sum / (double) g.diag.committed : 0.0;
     std::fprintf(stderr,
                  "fnx: l2: 2q: rounds=%lld staged=%lld committed=%lld deferred=%lld no_land=%lld bad=%lld "
-                 "commit_us=%.0f/%.0f verify=%s%s%s\n",
+                 "commit_us=%.0f/%.0f verify_us=%.0f/%.0f verify=%s%s%s\n",
                  g.diag.rounds, g.diag.staged, g.diag.committed, g.diag.deferred, g.diag.no_land, g.diag.verify_bad,
-                 avg, g.diag.us_max, g.do_verify ? "on" : "off", tail ? " " : "", tail ? tail : "");
+                 avg, g.diag.us_max, vavg, g.diag.vus_max, g.do_verify ? "on" : "off", tail ? " " : "",
+                 tail ? tail : "");
+}
+
+// Fold a whole batch on the card: zero every result pair, put every segment list up, launch the tier's own kernel
+// once per request, then wait for the lot exactly once. Doing it a trade at a time - which is what this did first -
+// costs four blocking calls per trade, and a checking run paid 70 ms for it. FNX_L2_2Q_VERIFY only, and the caller
+// stands in the tier's context.
+bool arena_fold_batch(St& g, const std::vector<FoldReq>& req, std::vector<unsigned long long>& out) {
+    const int n = (int) req.size();
+    out.assign((size_t) n * 2, 0ull);
+    if (n == 0) return true;
+    if (n > g.fold_cap) return false;
+    if (cudaMemsetAsync(g.dfold, 0, (size_t) n * 2 * sizeof(unsigned long long), g.cs) != cudaSuccess) return false;
+    for (int j = 0; j < n; ++j) {
+        Seg* at = g.dseg + (size_t) j * (size_t) g.seg_cap;
+        if (cudaMemcpyAsync(at, req[(size_t) j].segs, (size_t) req[(size_t) j].nseg * sizeof(Seg),
+                            cudaMemcpyHostToDevice, g.cs) != cudaSuccess)
+            return false;
+        k_fold_one<<<1024, 256, 0, g.cs>>>(req[(size_t) j].dev, at, req[(size_t) j].nseg, g.dfold + 2 * j);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (cudaStreamSynchronize(g.cs) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cudaMemcpy(out.data(), g.dfold, (size_t) n * 2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost) !=
+        cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
 }
 
 int take_frame(St& g) {
-    if (g.free_fr.empty()) return -1;
-    const int f = g.free_fr.back();
-    g.free_fr.pop_back();
-    return f;
+    // a frame twice on the free list is a bookkeeping bug, not a second frame: the in-use mark is what keeps one
+    // frame from being handed to two pairs, whatever the list itself has done.
+    while (!g.free_fr.empty()) {
+        const int f = g.free_fr.back();
+        g.free_fr.pop_back();
+        if (f >= 0 && f < (int) g.fr.size() && !g.fr_used[(size_t) f]) {
+            g.fr_used[(size_t) f] = 1;
+            return f;
+        }
+    }
+    return -1;
 }
 
 void give_frame(St& g, int f) {
-    if (f >= 0 && f < (int) g.fr.size()) g.free_fr.push_back(f);
+    if (f >= 0 && f < (int) g.fr.size() && g.fr_used[(size_t) f]) {
+        g.fr_used[(size_t) f] = 0;
+        g.free_fr.push_back(f);
+    }
 }
 
 // A row of the right shape, big enough, and free. Prefer one that already fits this exact shape: the rows handed
@@ -322,19 +446,30 @@ void give_frame(St& g, int f) {
 int take_land(St& g, int t, int cls, size_t need) {
     const std::vector<Land>& v = g.land[(size_t) t];
     std::vector<int>& fq = g.free_land[(size_t) t];
-    for (size_t pick = 0; pick < fq.size(); ++pick) {
-        const int i = fq[pick];
-        if (v[(size_t) i].cap < need) continue;
-        if (v[(size_t) i].cls >= 0 && v[(size_t) i].cls != cls) continue;
-        fq[pick] = fq.back();
-        fq.pop_back();
-        return i;
+    // Two passes, not one: a row that already fits this exact shape first, then any row big enough. Locking the
+    // second pass to the same class stranded the pool - a committed row comes back sized and classed for the shape
+    // it came from, so one busy class can hold every row while another class calls it a failure.
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool exact = pass == 0;
+        for (size_t pick = 0; pick < fq.size(); ++pick) {
+            const int i = fq[pick];
+            if (i < 0 || (size_t) i >= v.size() || g.land_used[(size_t) t][(size_t) i]) continue;
+            if (v[(size_t) i].cap < need) continue;
+            if (exact != (v[(size_t) i].cls == cls)) continue;
+            fq[pick] = fq.back();
+            fq.pop_back();
+            g.land_used[(size_t) t][(size_t) i] = 1;
+            return i;
+        }
     }
     return -1;
 }
 
 void give_land(St& g, int t, int i) {
-    if (i >= 0 && i < (int) g.land[(size_t) t].size()) g.free_land[(size_t) t].push_back(i);
+    if (i >= 0 && i < (int) g.land[(size_t) t].size() && g.land_used[(size_t) t][(size_t) i]) {
+        g.land_used[(size_t) t][(size_t) i] = 0;
+        g.free_land[(size_t) t].push_back(i);
+    }
 }
 
 void release_pair(St& g, const Pend& pe) {
@@ -501,6 +636,7 @@ void do_arm(Model& m) {
     if (!bad) {
         OnDevice on_tier(c.dev);
         g.fr.resize((size_t) g.k);
+        g.fr_used.assign((size_t) g.k, 0);
         for (int i = 0; i < g.k && !bad; ++i) {
             Frame& f = g.fr[(size_t) i];
             if (cudaMalloc((void**) &f.dev, fb) != cudaSuccess ||
@@ -511,9 +647,13 @@ void do_arm(Model& m) {
             g.free_fr.push_back(i);
         }
         g.frame_bytes = fb;
+        // room for a whole commit at once: two folds per card per trade before a byte moves, one per card after it.
+        // Two kilobytes, and the reason a checking run stopped paying four blocking calls per trade.
+        g.fold_cap = 2 * NCARD * kMaxFrames;
+        g.seg_cap = kFoldSegCap;
         if (!bad && g.do_verify &&
-            (cudaMalloc((void**) &g.dseg, sizeof(Seg)) != cudaSuccess ||
-             cudaMalloc((void**) &g.dfold, 2 * sizeof(unsigned long long)) != cudaSuccess))
+            (cudaMalloc((void**) &g.dseg, (size_t) g.fold_cap * (size_t) g.seg_cap * sizeof(Seg)) != cudaSuccess ||
+             cudaMalloc((void**) &g.dfold, 2 * (size_t) g.fold_cap * sizeof(unsigned long long)) != cudaSuccess))
             bail("the tier has no room left for the fold the checking knob asks for");
     }
 
@@ -522,6 +662,7 @@ void do_arm(Model& m) {
     if (!bad) {
         g.land.resize((size_t) NCARD);
         g.free_land.resize((size_t) NCARD);
+        g.land_used.resize((size_t) NCARD);
         for (int t = 0; t < NCARD && !bad; ++t) {
             const CardW& cw = m.cards[(size_t) t];
             OnDevice on_card(cw.dev);
@@ -529,7 +670,9 @@ void do_arm(Model& m) {
                 bail("a card would not answer while the policy reserved its page-locked rows");
                 break;
             }
-            if (cudaHostAlloc((void**) &g.ptab[(size_t) t], (size_t) g.k * 8 * sizeof(const char*),
+            // eight rows a trade reads down, and eight it writes back: both halves are filled for the whole commit
+            // before the card is asked about either, so a card answers a commit once instead of twice per trade.
+            if (cudaHostAlloc((void**) &g.ptab[(size_t) t], (size_t) g.k * 16 * sizeof(const char*),
                               cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 bail("a card has no page-locked room for the table scratch the policy asked for");
                 break;
@@ -546,6 +689,7 @@ void do_arm(Model& m) {
                 ld.cap = g.lmax[(size_t) t];
                 g.land[(size_t) t].push_back(ld);
                 g.free_land[(size_t) t].push_back(i);
+                g.land_used[(size_t) t].push_back(0);
             }
         }
     }
@@ -593,7 +737,6 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
         for (const Pair& p : pick) g.core.abandon(p);
         return;
     }
-    std::vector<Piece> pc;
     for (const Pair& p : pick) {
         const int l = p.ni / NEXP;
         if (p.cls < 0 || l < 0 || l >= NL || !g.lay[(size_t) l].ok) {
@@ -628,20 +771,30 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
             g.core.abandon(p);
             continue;
         }
+        // Ask every card for its rows before a single byte is posted. A pair the host cannot describe needs no copy,
+        // and a pair that needs no copy has no business synchronising a stream a hundred pairs ahead of it.
+        std::vector<std::vector<Piece>> pc2((size_t) NCARD);
+        for (int t = 0; t < NCARD && ready; ++t)
+            if (!host_pieces(m.cards[(size_t) t], p.ni, ly, t, pc2[(size_t) t])) ready = false;
+        if (!ready) {
+            release_pair(g, pe);
+            ++g.diag.no_land;
+            g.core.abandon(p);
+            continue;
+        }
+        // Only now is the trade worth posting: the newcomer up into the frame, the victim down into the row that is
+        // about to become its home. `posted` is what decides whether a failure has to wait for anything.
+        bool posted = false;
         for (int t = 0; t < NCARD && ready; ++t) {
-            const CardW& cw = m.cards[(size_t) t];
             Land& ld = g.land[(size_t) t][(size_t) pe.land[(size_t) t]];
-            if (!host_pieces(cw, p.ni, ly, t, pc)) {
-                ready = false;
-                break;
-            }
             size_t pos = ly.pre[(size_t) t];
-            for (const Piece& q : pc) {
+            for (const Piece& q : pc2[(size_t) t]) {
                 if (cudaMemcpyAsync(g.fr[(size_t) f].dev + pos, q.src, q.len, cudaMemcpyHostToDevice, g.cs) !=
                     cudaSuccess) {
                     ready = false;
                     break;
                 }
+                posted = true;
                 pos += q.len;
             }
             if (!ready) break;
@@ -652,10 +805,11 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
                 ready = false;
                 break;
             }
+            posted = true;
         }
         if (!ready) {
             (void) cudaGetLastError();
-            (void) cudaStreamSynchronize(g.cs);
+            if (posted) (void) cudaStreamSynchronize(g.cs);   // nothing posted: nothing of this pair to wait for
             release_pair(g, pe);
             ++g.diag.no_land;
             g.core.abandon(p);
@@ -715,6 +869,7 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     std::vector<unsigned char> drop(g.pend.size(), 0);
     bool defer = false, ok = true;
     const char* why = "";
+    double vus = 0.0;      // what FNX_L2_2Q_VERIFY costs, timed apart so commit_us stays the cost of a plain run
 
     // ---- (1) read-only. Whose copies have landed, and is this still the trade the arena describes?
     for (const Pair& p : todo) {
@@ -751,42 +906,6 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
             g.core.abandon(p);
             continue;
         }
-        // FNX_L2_2Q_VERIFY folds both ends of both halves before a byte moves: the victim's page-locked row must hold
-        // what its arena row held, and the frame must hold what the newcomer's page-locked rows hold.
-        if (g.do_verify) {
-            const Lay& ly = g.lay[(size_t) l];
-            std::vector<Piece> down, up;
-            for (int t = 0; t < NCARD && fit; ++t) {
-                down.push_back({g.land[(size_t) t][(size_t) pe.land[(size_t) t]].raw, gs_of(pe, t) + ds_of(pe, t)});
-                std::vector<Piece> hp;
-                if (!host_pieces(m.cards[(size_t) t], pe.ni, ly, t, hp)) {
-                    fit = false;
-                    break;
-                }
-                for (const Piece& q : hp) up.push_back(q);
-            }
-            unsigned long long sa = 0, xa = 0, sb = 0, xb = 0;
-            if (fit)
-                fit = arena_fold(c.arena, (unsigned long long) pe.row, ly.need, g.dseg, g.dfold, sa, xa);
-            if (fit) {
-                host_fold(down, sb, xb);
-                fit = sa == sb && xa == xb;
-            }
-            sa = xa = sb = xb = 0;
-            if (fit)
-                fit = arena_fold(g.fr[(size_t) pe.frame].dev, 0ull, ly.need, g.dseg, g.dfold, sa, xa);
-            if (fit) {
-                host_fold(up, sb, xb);
-                fit = sa == sb && xa == xb;
-            }
-            if (!fit) {
-                ++g.diag.verify_bad;
-                release_pair(g, pe);
-                drop[j] = 1;
-                g.core.abandon(p);
-                continue;
-            }
-        }
         Move run;
         run.pe = j;
         run.go = true;
@@ -797,6 +916,89 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
             run.de_vi = c.dropped_entry[(size_t) pe.vi];
         }
         mv.push_back(run);
+    }
+
+    // Which trades may be published, in the order they were read. Everything below walks this rather than todo, so
+    // one wait can cover the whole commit instead of one wait per trade.
+    std::vector<size_t> go;
+    for (size_t i = 0; i < mv.size(); ++i)
+        if (mv[i].go) go.push_back(i);
+    if (ok && go.size() > (size_t) g.k) {
+        // one frame per pair is what keeps this from happening; if it ever does, the scratch would be too small
+        ok = false;
+        why = "more trades were ready than the tier has table scratch for";
+    }
+
+    // ---- (1b) FNX_L2_2Q_VERIFY: fold both ends of both halves before a byte moves, one batch for the whole commit.
+    //      The card answers the lot in a single wait, the host in a single pass over a single pool of threads. The
+    //      first range that disagrees says which end, which layer, which card and which row, and the commit is
+    //      withdrawn there and then: a mismatch that only added one to a counter was a stop nobody could act on, and
+    //      forty-four silent ones were worse. Timed apart, so commit_us stays what a run without the knob costs.
+    std::vector<unsigned long long> sent;   // the host's pair per card and per half: the bytes a trade put up
+    if (ok && g.do_verify) {
+        const std::chrono::steady_clock::time_point tv0 = std::chrono::steady_clock::now();
+        std::vector<FoldReq> req;
+        std::vector<HostSeg> hs;
+        req.reserve(go.size() * (size_t) NCARD * 2);
+        hs.reserve(go.size() * (size_t) NCARD * 2);
+        bool shaped = true;
+        for (size_t q = 0; q < go.size() && shaped; ++q) {
+            const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
+            const Lay& ly = g.lay[(size_t) (pe.ni / NEXP)];
+            for (int t = 0; t < NCARD && shaped; ++t) {
+                const unsigned long long slice = (unsigned long long) (ly.gs[(size_t) t] + ly.ds[(size_t) t]);
+                const int down = (int) req.size();
+                FoldReq ra;
+                ra.dev = c.arena;
+                ra.segs[0] = {(unsigned long long) pe.row + (unsigned long long) ly.pre[(size_t) t], slice};
+                ra.nseg = 1;
+                req.push_back(ra);
+                hs.push_back({g.land[(size_t) t][(size_t) pe.land[(size_t) t]].raw, slice, down});
+                std::vector<Piece> hp;
+                if (!host_pieces(m.cards[(size_t) t], pe.ni, ly, t, hp) || hp.empty() ||
+                    (int) hp.size() > g.seg_cap) {
+                    shaped = false;
+                    break;
+                }
+                FoldReq rf;
+                rf.dev = g.fr[(size_t) pe.frame].dev;
+                const int up = (int) req.size();   // the request that comes right after the arena's
+                size_t pos = 0;
+                for (const Piece& z : hp) {
+                    rf.segs[rf.nseg++] = {(unsigned long long) (ly.pre[(size_t) t] + pos), (unsigned long long) z.len};
+                    hs.push_back({z.src, (unsigned long long) z.len, up});
+                    pos += z.len;
+                }
+                req.push_back(rf);
+            }
+        }
+        if (!shaped) {
+            ok = false;
+            if (why[0] == '\0') why = "a trade could not be described the way the checking knob reads it";
+        }
+        std::vector<unsigned long long> gpu;
+        if (ok) ok = arena_fold_batch(g, req, gpu);
+        if (ok) host_fold_all(hs, (int) req.size(), sent);
+        for (size_t m = 0; m < go.size() && ok; ++m) {
+            const Pend& pe = g.pend[(size_t) mv[go[m]].pe];
+            const int layer = pe.ni / NEXP;
+            for (int t = 0; t < NCARD && ok; ++t) {
+                const size_t di = (size_t) m * (size_t) NCARD + (size_t) t;
+                const size_t a = di * 4, f = di * 4 + 2;    // the arena's pair, then the frame's
+                if (gpu[a] != sent[a] || gpu[a + 1] != sent[a + 1]) {
+                    verify_say("down", layer, t, pe.row, sent[a], sent[a + 1], gpu[a], gpu[a + 1]);
+                    ++g.diag.verify_bad;
+                    ok = false;
+                    why = "the bytes an arena row held are not the bytes its page-locked row took";
+                } else if (gpu[f] != sent[f] || gpu[f + 1] != sent[f + 1]) {
+                    verify_say("up", layer, t, pe.row, sent[f], sent[f + 1], gpu[f], gpu[f + 1]);
+                    ++g.diag.verify_bad;
+                    ok = false;
+                    why = "the bytes a stage frame holds are not the bytes the newcomer's rows hold";
+                }
+            }
+        }
+        vus += seconds_since(tv0) * 1000000.0;
     }
 
     // ---- (2) the arena rows. One stream, one wait: the bytes land while nobody is allowed to read them.
@@ -819,21 +1021,47 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
         ok = false;
     }
     if (ok && g.do_verify) {
-        for (size_t i = 0; i < mv.size() && ok; ++i) {
-            if (!mv[i].landing) continue;
-            const Pend& pe = g.pend[(size_t) mv[i].pe];
+        // One fold per card row, batched: what reached the arena must be the bytes (1b) saw going up, so the frame
+        // needs no second look and the whole check costs one wait.
+        const std::chrono::steady_clock::time_point tv1 = std::chrono::steady_clock::now();
+        std::vector<FoldReq> req;
+        req.reserve(go.size() * (size_t) NCARD);
+        for (size_t q = 0; q < go.size(); ++q) {
+            const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
             const Lay& ly = g.lay[(size_t) (pe.ni / NEXP)];
-            unsigned long long s1 = 0, x1 = 0, s2 = 0, x2 = 0;
-            ok = arena_fold(c.arena, (unsigned long long) pe.row, ly.need, g.dseg, g.dfold, s1, x1) &&
-                 arena_fold(g.fr[(size_t) pe.frame].dev, 0ull, ly.need, g.dseg, g.dfold, s2, x2) && s1 == s2 && x1 == x2;
-            if (!ok) ++g.diag.verify_bad;
+            for (int t = 0; t < NCARD; ++t) {
+                FoldReq ra;
+                ra.dev = c.arena;
+                ra.segs[0] = {(unsigned long long) pe.row + (unsigned long long) ly.pre[(size_t) t],
+                              (unsigned long long) (ly.gs[(size_t) t] + ly.ds[(size_t) t])};
+                ra.nseg = 1;
+                req.push_back(ra);
+            }
         }
-        if (!ok) why = "the bytes that reached an arena row are not the bytes that were sent";
+        std::vector<unsigned long long> gpu;
+        ok = arena_fold_batch(g, req, gpu);
+        for (size_t m = 0; m < go.size() && ok; ++m) {
+            const Pend& pe = g.pend[(size_t) mv[go[m]].pe];
+            const int layer = pe.ni / NEXP;
+            for (int t = 0; t < NCARD && ok; ++t) {
+                const size_t di = (size_t) m * (size_t) NCARD + (size_t) t;
+                const size_t g0 = di * 2, s0 = di * 4 + 2;   // this arena row, and what was sent into it
+                if (gpu[g0] != sent[s0] || gpu[g0 + 1] != sent[s0 + 1]) {
+                    verify_say("post_d2d", layer, t, pe.row, sent[s0], sent[s0 + 1], gpu[g0], gpu[g0 + 1]);
+                    ++g.diag.verify_bad;
+                    ok = false;
+                    why = "the bytes that reached an arena row are not the bytes that were sent";
+                }
+            }
+        }
+        vus += seconds_since(tv1) * 1000000.0;
     }
 
-    // ---- (3) the card's four tables, all of them read down first so the write can be undone. The rules are the
-    //      pass-boundary re-lay's: an expert that holds a first-tier slot keeps that slot's pointer, because the slot
-    //      is what the card reads; only an expert with no slot follows the row.
+    // ---- (3) the card's four tables. Every trade's eight numbers are read down and every replacement staged on the
+    //      card's own stream, and then that stream is waited for once: eight bytes at a time with a wait of its own
+    //      each was where a commit spent most of its time. The rules are the pass-boundary re-lay's: an expert that
+    //      holds a first-tier slot keeps that slot's pointer, because the slot is what the card reads; only an expert
+    //      with no slot follows the row.
     const auto tbl = [&](int t, int w) -> const char** {
         const CardW& cw = m.cards[(size_t) t];
         switch (w) {
@@ -847,106 +1075,91 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     // the victim's. Table 0 is gate|up, 1 down, 2 and 3 the page-locked row's halves.
     const auto ent_of = [&](const Pend& pe, int w) { return ((w >> 1) & 1) ? pe.vi : pe.ni; };
     const auto tab_of = [](int w) { return (w & 1) ? (w >> 2 ? 3 : 1) : (w >> 2 ? 2 : 0); };
+
+    // What those eight numbers must become, worked out for every card before a byte moves. nullptr is a value here
+    // rather than a hole, so "leave this one as it is" needs a mark of its own - and a page-locked row that went
+    // missing is caught on the host, where failing costs no wait, instead of halfway up a stream.
+    std::vector<const char*> wval(go.size() * (size_t) NCARD * 8, nullptr);
+    std::vector<unsigned char> wput(go.size() * (size_t) NCARD * 8, 0);
     if (ok && c.dropped) {
-        for (int t = 0; t < NCARD && ok; ++t) {
-            const CardW& cw = m.cards[(size_t) t];
-            OnDevice on_card(cw.dev);
-            char* pt = (char*) g.ptab[(size_t) t];
-            size_t base = 0;
-            if (!on_card.ok) {
-                ok = false;
-                break;
-            }
-            for (size_t i = 0; i < mv.size() && ok; ++i) {
-                if (!mv[i].go) continue;
-                const Pend& pe = g.pend[(size_t) mv[i].pe];
-                for (int w = 0; w < 8; ++w) {
-                    const char* const* src = tbl(t, tab_of(w)) + (size_t) ent_of(pe, w);
-                    if (cudaMemcpyAsync(pt + (base + (size_t) w) * sizeof(const char*), (void*) src,
-                                        sizeof(const char*), cudaMemcpyDeviceToHost, g.gst[(size_t) t]) != cudaSuccess) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) ok = cudaStreamSynchronize(g.gst[(size_t) t]) == cudaSuccess;
-                if (!ok) break;
-                mv[i].old_dev.resize((size_t) NCARD * 8, nullptr);
-                for (int w = 0; w < 8; ++w)
-                    mv[i].old_dev[(size_t) t * 8 + (size_t) w] = ((const char**) pt)[base + (size_t) w];
-                base += 8;
-            }
-        }
-        if (!ok) {
-            why = "a card would not hand the trade its table rows";
-            ok = false;
-        }
-    }
-    // the host mirrors, read down while the tables are. With FNX_L2_DROP_HOST=0 nothing was given back, so the
-    // victims keep the copies they already owned and neither these vectors nor the card tables above move at all.
-    if (ok && c.dropped) {
-        for (int t = 0; t < NCARD; ++t) {
-            const CardW& cw = m.cards[(size_t) t];
-            for (size_t i = 0; i < mv.size(); ++i) {
-                if (!mv[i].go) continue;
-                const Pend& pe = g.pend[(size_t) mv[i].pe];
-                mv[i].old_host.resize((size_t) NCARD * 8, nullptr);
-                mv[i].old_host[(size_t) t * 8 + 0] = cw.ec_host_gu[(size_t) pe.ni];
-                mv[i].old_host[(size_t) t * 8 + 1] = cw.ec_host_dn[(size_t) pe.ni];
-                mv[i].old_host[(size_t) t * 8 + 2] = cw.ec_host_gu[(size_t) pe.vi];
-                mv[i].old_host[(size_t) t * 8 + 3] = cw.ec_host_dn[(size_t) pe.vi];
-                mv[i].old_host[(size_t) t * 8 + 4] = cw.cpu_host_gu[(size_t) pe.ni];
-                mv[i].old_host[(size_t) t * 8 + 5] = cw.cpu_host_dn[(size_t) pe.ni];
-                mv[i].old_host[(size_t) t * 8 + 6] = cw.cpu_host_gu[(size_t) pe.vi];
-                mv[i].old_host[(size_t) t * 8 + 7] = cw.cpu_host_dn[(size_t) pe.vi];
-            }
-        }
-        for (int t = 0; t < NCARD && ok; ++t) {
-            const CardW& cw = m.cards[(size_t) t];
-            OnDevice on_card(cw.dev);
-            char* pt = (char*) g.ptab[(size_t) t];
-            size_t base = 0;
-            if (!on_card.ok) {
-                ok = false;
-                break;
-            }
-            for (size_t i = 0; i < mv.size() && ok; ++i) {
-                if (!mv[i].go) continue;
-                const Pend& pe = g.pend[(size_t) mv[i].pe];
-                Land& ld = g.land[(size_t) t][(size_t) pe.land[(size_t) t]];
-                const char* mg = mv[i].old_dev[(size_t) t * 8 + 4];
-                const char* md = mv[i].old_dev[(size_t) t * 8 + 5];
-                if (!mg || !md) {   // the newcomer's row went missing mid-flight: nothing was published for this card
+        for (size_t q = 0; q < go.size() && ok; ++q) {
+            const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
+            for (int t = 0; t < NCARD && ok; ++t) {
+                const CardW& cw = m.cards[(size_t) t];
+                const Land& ld = g.land[(size_t) t][(size_t) pe.land[(size_t) t]];
+                if (!cw.cpu_host_gu[(size_t) pe.ni] || !cw.cpu_host_dn[(size_t) pe.ni] || !ld.cdev) {
                     ok = false;
+                    why = "a trade's page-locked row went missing before it was published";
                     break;
                 }
-                (void) md;
-                // the newcomer gave its page-locked row away and the victim took the staged one in its place
-                ((const char**) pt)[base + 4] = nullptr;
-                ((const char**) pt)[base + 5] = nullptr;
-                ((const char**) pt)[base + 6] = ld.cdev;
-                ((const char**) pt)[base + 7] = ld.cdev + gs_of(pe, t);
+                const size_t b = ((size_t) q * (size_t) NCARD + (size_t) t) * 8;
+                const size_t gs = gs_of(pe, t);
+                wput[b + 4] = 1;                                  // the newcomer gave its page-locked row away
+                wput[b + 5] = 1;
+                wval[b + 6] = ld.cdev;                            // and the victim took the staged one in its place
+                wval[b + 7] = ld.cdev + gs;
+                wput[b + 6] = 1;
+                wput[b + 7] = 1;
+                if (g.slot[(size_t) t][(size_t) pe.ni] < 0) {     // only an expert with no slot follows the row
+                    wput[b + 0] = 1;
+                    wput[b + 1] = 1;
+                }
                 if (g.slot[(size_t) t][(size_t) pe.vi] < 0) {
-                    ((const char**) pt)[base + 2] = ld.cdev;
-                    ((const char**) pt)[base + 3] = ld.cdev + gs_of(pe, t);
+                    wval[b + 2] = ld.cdev;
+                    wval[b + 3] = ld.cdev + gs;
+                    wput[b + 2] = 1;
+                    wput[b + 3] = 1;
                 }
-                if (g.slot[(size_t) t][(size_t) pe.ni] < 0) {
-                    ((const char**) pt)[base + 0] = nullptr;
-                    ((const char**) pt)[base + 1] = nullptr;
-                }
-                for (int w = 0; w < 8; ++w) {
-                    char* dst = (char*) tbl(t, tab_of(w)) + (size_t) ent_of(pe, w) * sizeof(const char*);
-                    if (cudaMemcpyAsync(dst, pt + (base + (size_t) w) * sizeof(const char*), sizeof(const char*),
-                                        cudaMemcpyHostToDevice, g.gst[(size_t) t]) != cudaSuccess) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) ok = cudaStreamSynchronize(g.gst[(size_t) t]) == cudaSuccess;
-                if (ok) mv[i].tables = true;
-                base += 8;
             }
         }
-        if (!ok && why[0] == '\0') why = "a card would not take the trade's table rows";
+    }
+    if (ok && c.dropped) {
+        for (size_t q = 0; q < go.size(); ++q)
+            mv[go[q]].old_dev.assign((size_t) NCARD * 8, nullptr);
+        for (int t = 0; t < NCARD && ok; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            OnDevice on_card(cw.dev);
+            if (!on_card.ok) {
+                ok = false;
+                break;
+            }
+            char* pt = (char*) g.ptab[(size_t) t];
+            for (size_t q = 0; q < go.size() && ok; ++q) {        // down: what the four tables say right now
+                const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
+                for (int w = 0; w < 8 && ok; ++w) {
+                    const char* const* src = tbl(t, tab_of(w)) + (size_t) ent_of(pe, w);
+                    if (cudaMemcpyAsync(pt + ((size_t) q * 8 + (size_t) w) * sizeof(const char*), (void*) src,
+                                        sizeof(const char*), cudaMemcpyDeviceToHost, g.gst[(size_t) t]) != cudaSuccess)
+                        ok = false;
+                }
+            }
+            for (size_t q = 0; q < go.size() && ok; ++q) {        // up: one stream, so this runs after every read
+                const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
+                const size_t b = ((size_t) q * (size_t) NCARD + (size_t) t) * 8;
+                char* wt = pt + ((size_t) g.k + q) * 8 * sizeof(const char*);
+                for (int w = 0; w < 8; ++w) ((const char**) wt)[w] = wval[b + (size_t) w];
+                for (int w = 0; w < 8 && ok; ++w) {
+                    if (!wput[b + (size_t) w]) continue;
+                    char* dst = (char*) tbl(t, tab_of(w)) + (size_t) ent_of(pe, w) * sizeof(const char*);
+                    if (cudaMemcpyAsync(dst, wt + (size_t) w * sizeof(const char*), sizeof(const char*),
+                                        cudaMemcpyHostToDevice, g.gst[(size_t) t]) != cudaSuccess)
+                        ok = false;
+                }
+            }
+            if (ok) ok = cudaStreamSynchronize(g.gst[(size_t) t]) == cudaSuccess;
+            if (!ok) {
+                (void) cudaGetLastError();
+                if (why[0] == '\0') why = "a card would not hand the trade its table rows";
+                break;
+            }
+            for (size_t q = 0; q < go.size(); ++q)
+                for (int w = 0; w < 8; ++w)
+                    mv[go[q]].old_dev[(size_t) t * 8 + (size_t) w] = ((const char**) pt)[(size_t) q * 8 + (size_t) w];
+        }
+        // undoable only once every card has answered: a half-filled old_dev is worse than none, because relayout()
+        // rebuilds the tables from the model, while a half-read old number would be written back over them.
+        if (ok)
+            for (size_t q = 0; q < go.size(); ++q) mv[go[q]].tables = true;
     }
 
     // ---- (4) the tier's own map of the arena. From here at[] describes the row the newcomer's bytes sit in, which
@@ -1109,10 +1322,12 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
                     Land back = from;                    // the newcomer's row, under the shape it fits
                     back.raw = const_cast<char*>(mv[i].old_host[(size_t) t * 8 + 4]);
                     back.cdev = const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]);
-                    back.cap = gs_of(pe, t) + ds_of(pe, t);
                     back.cls = pe.cls;
+                    // the row keeps the size it was given. Shrinking it to the bytes of whoever borrowed it last
+                    // is how one class ate a card's whole page-locked pool: every later pick of another shape came
+                    // back no_land, and the number only ever grew worse.
                     g.land[(size_t) t].push_back(back);
-                    g.free_land[(size_t) t].push_back((int) g.land[(size_t) t].size() - 1);
+                    g.land_used[(size_t) t].push_back(0);
                 }
             } else {
                 for (int t = 0; t < NCARD; ++t) give_land(g, t, pe.land[(size_t) t]);
@@ -1133,13 +1348,19 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
             g.scan.push_back(pe.ni);
             ++g.scan_n;
             give_frame(g, pe.frame);
+            // and the trade is a fact, so its seat in pend[] goes with it. Left behind, the next boundary found
+            // the same pair a second time and handed back a frame and rows it had already given away.
+            drop[mv[i].pe] = 1;
             any = true;
         }
         if (any) {
             ++g.diag.committed;
-            const double us = seconds_since(t0) * 1000000.0;
-            g.diag.us_sum += us;
-            if (us > g.diag.us_max) g.diag.us_max = us;
+            const double total = seconds_since(t0) * 1000000.0;
+            const double net = total > vus ? total - vus : 0.0;
+            g.diag.us_sum += net;
+            if (net > g.diag.us_max) g.diag.us_max = net;
+            g.diag.vus_sum += vus;
+            if (vus > g.diag.vus_max) g.diag.vus_max = vus;
         }
     }
     if (defer) ++g.diag.deferred;
@@ -1250,21 +1471,21 @@ void prefill_begin() {
     if (g.ready.load(std::memory_order_seq_cst)) {
         std::vector<Pair> freed;
         g.core.clear_pending(&freed);
-        for (const Pair& p : freed) {
-            const size_t j = find_pend(g, p.ni);
-            if (j != g.pend.size()) release_pair(g, g.pend[j]);
-        }
+        // One walk of pend[] decides each entry on its own: the ones the core has just let go are handed back
+        // exactly once, the ones it did not are kept. Reaching them through the first match of a ni released
+        // the wrong entry whenever two shared a name, and dropped a live one without handing its frame back
+        // at all - a frame nobody can take again is a slot the tier silently lost.
         std::vector<Pend> kept;
         for (size_t j = 0; j < g.pend.size(); ++j) {
-            bool crossing = true;
+            bool let_go = false;
             for (const Pair& p : freed)
                 if (p.ni == g.pend[j].ni) {
-                    crossing = false;
+                    let_go = true;
                     break;
                 }
-            if (crossing) kept.push_back(g.pend[j]);
+            if (let_go) release_pair(g, g.pend[j]);
+            else kept.push_back(g.pend[j]);
         }
-        g.pend.swap(kept);
         if (g.cs) {
             OnDevice on_tier(shared().dev);
             if (on_tier.ok) {
