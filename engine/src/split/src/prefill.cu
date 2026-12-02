@@ -1340,6 +1340,9 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    // what this prompt is written in. Nothing moves here - the frame moves at the next draft window's top, once the
+    // passes are done - so a prompt that needs no update changes nothing at all (dyn_draft.hpp).
+    dd_prompt(tokens, history_.empty());
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);

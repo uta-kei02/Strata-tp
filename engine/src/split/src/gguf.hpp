@@ -61,9 +61,10 @@ public:
     // a number key, integer or float, as GGUF writers differ on which
     double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
-#if FNX_27B
-    const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
-#endif
+    // tokenizer.ggml.tokens (throws when missing). has_tokens() asks first without throwing: which string arrays a load
+    // keeps is a runtime choice (gguf.cpp's keep_str_array), so the same file can be read with or without them
+    bool has_tokens() const;
+    const std::vector<std::string>& tokens() const;
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
     int shards() const { return (int) maps_.size(); }
     bool iq_experts() const { return iq_experts_; }   // routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set)
@@ -89,9 +90,7 @@ private:
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
     std::map<std::string, std::string> strs_;
-#if FNX_27B
     std::map<std::string, std::vector<std::string>> str_arrays_;
-#endif
     std::set<std::string> keys_;
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;

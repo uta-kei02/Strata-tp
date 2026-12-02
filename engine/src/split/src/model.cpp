@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "card_check.hpp"
+#include "dyn_draft.hpp"   // FNX_DYN_DRAFT: the draft head's re-chosen rows (dyn_draft_core.hpp decides them)
 #include "env.hpp"
 #include "expert_residency.hpp"
 #include "l2_offload.hpp"
@@ -1373,6 +1374,54 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
+// The dynamic draft frame (FNX_DYN_DRAFT, dyn_draft.hpp). The draft head reads M_card rows of output.weight
+// and never more, so which ids those rows hold is a choice; here it is made once, at start-up, by the same policy that
+// will go on making it while the run answers (Engine::dd_boundary). Three things are decided together:
+//
+//   * the frame's size: M rows over every card, so ceil(M / NCARD) a card, fixed from here to the end of the process.
+//     A card holds m_card(c) = min(that, v1 - v0) rows, so a card whose slice is smaller than the frame is not asked
+//     for rows it does not have.
+//   * the ids: the policy chooses only inside [v0, v1), the rows this card's output slice actually holds, so a script
+//     that sits mostly on one card costs that card's rows and not the other's (dyn_draft_core.hpp's tiers).
+//   * the order: the head's row i is vocab[dv0 + i], and dv0 = the card's offset in the flat frame. That is the same
+//     relation mtp_attach builds draft_index_ from, so argmax's index, the penalties' indexes and the draft vocabulary
+//     all keep agreeing after a swap without a single extra table.
+//
+// The head is built with exactly those rows, which is why nothing about the captured graph moves: the row count, the
+// buffer and its pointers are the ones the capture saw. A run that does not set the knob gets null here and, with it,
+// the vocabulary file's own rows, split evenly: nothing else in this function runs.
+//
+// Fail-closed, and never fatal: no meta the engine can trust (no FNX_DYN_DRAFT_META, a GGUF with no tokenizer, a meta
+// for another vocabulary size), or a card range the meta does not cover, and the draft head is built as it always was,
+// with one line saying why. A measuring knob is not a reason a serving engine fails to start.
+std::shared_ptr<dd::Policy> mtp_dyn(const Model& m, std::vector<int>& vocab, std::vector<MtpCard>& cards) {
+    auto off = [](const std::string& why) {
+        if (!why.empty()) std::fprintf(stderr, "fnx: mtp: dyn_draft: off: %s%c", why.c_str(), 10);
+        return nullptr;
+    };
+    const dd::Knobs& k = dd::knobs();
+    if (!k.on) return off(k.note);   // the note carries a bad FNX_DYN_DRAFT_M, which is worth one line even though the default is off
+    dd::Meta meta;
+    std::string why;
+    const std::vector<std::string>* toks = m.g.has_tokens() ? &m.g.tokens() : nullptr;
+    if (!dd::resolve_meta(toks, vocab, m.vocab, meta, why)) return off(why);
+    dd::Cfg cfg;
+    cfg.M = (int) k.M;
+    std::vector<std::pair<int, int>> ranges((size_t) NCARD);
+    for (int c = 0; c < NCARD; ++c) ranges[(size_t) c] = {m.cards[c].v0, m.cards[c].v1};
+    auto p = std::make_shared<dd::Policy>();
+    if (!p->init(meta, cfg, ranges, vocab, why)) return off(why);
+    double before = -1.0, after = -1.0;
+    p->rebuild(before, after);   // the start-up frame: this run's draft vocabulary first, then the ids its card holds
+    if ((int) p->flat().size() <= 0) return off("the frame has no rows at all");
+    vocab.assign(p->flat().begin(), p->flat().end());
+    for (int c = 0; c < NCARD; ++c) {
+        cards[(size_t) c].dv0 = (int) p->offset(c);
+        cards[(size_t) c].dv1 = cards[(size_t) c].dv0 + p->m_card(c);
+    }
+    return p;
+}
+
 }  // namespace
 
 #if FNX_27B
@@ -1408,11 +1457,14 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     }
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    dyn = mtp_dyn(m, vocab, cards);   // FNX_DYN_DRAFT: null and nothing moved unless the knob is on
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        if (!dyn) {
+            cards[c].dv0 = std::min((int) vocab.size(), c * step);
+            cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        }
         th.emplace_back([&, c] {
             try {
                 MtpCard& mc = cards[c];
@@ -1463,9 +1515,12 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     const MtpFiles files(dir);
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    dyn = mtp_dyn(m, vocab, cards);   // FNX_DYN_DRAFT: null and nothing moved unless the knob is on
     for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        if (!dyn) {
+            cards[c].dv0 = std::min((int) vocab.size(), c * step);
+            cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        }
     }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);

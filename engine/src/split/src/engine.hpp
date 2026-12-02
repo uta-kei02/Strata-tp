@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "df2_bridge.hpp"
+#include "dyn_draft.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
 
@@ -411,6 +412,22 @@ private:
     int draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                    const Penalties::Row* pen = nullptr, bool cands = false);
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
+    // The draft vocabulary the run chooses for itself (FNX_DYN_DRAFT; dyn_draft.hpp). null dd_ is every run without the
+    // knob: no reservation, and one null test at each of the four places below. With it, the same M rows a card held at
+    // start-up are re-chosen as the conversation changes, inside the head the captured graph already reads.
+    std::shared_ptr<dd::Policy> dd_;
+    bool dd_want_ = false;    // an update was asked for and waits for the next steady boundary
+    long long dd_n_ = 0;      // the gathers that ran, for the one line each one prints
+    // the frame's buffers, made when a draft layer with a policy is attached (mtp_attach)
+    void dd_attach();
+    // what the run has said: a prompt (fresh: a new conversation) and the tokens it committed since
+    void dd_prompt(const std::vector<int>& tokens, bool fresh);
+    void dd_generated(const int* ids, int n);
+    // the only place rows may move: at the top of draft_rows / draft_lanes, before the window is captured or launched
+    void dd_boundary();
+    // gather the policy's new frame into every card's head and move the host tables with it; false = the policy turned
+    // itself off (a failed verification), which is reported and then never tried again
+    bool dd_swap(const std::string& scripts, double cover_before, double cover_after);
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,

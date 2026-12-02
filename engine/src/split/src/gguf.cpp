@@ -1,4 +1,5 @@
 #include "gguf.hpp"
+#include "dyn_draft.hpp"   // knobs(): the one place FNX_DYN_DRAFT is read, and the reason a load keeps the token strings
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -104,6 +105,14 @@ int64_t read_int(Cur& c, uint32_t t) {
         case 11: return c.get<int64_t>();
     }
     throw std::runtime_error("gguf: not an integer type");
+}
+
+// Which string arrays a load keeps in RAM. The 27B finds its image-pad token in tokenizer.ggml.tokens, so it always
+// keeps them; a Flash-Next run keeps them only when FNX_DYN_DRAFT is on, because the draft vocabulary policy classifies
+// its token ids by what they say (dyn_draft_core.hpp) and the file's own list of ids is the only place to learn that
+// from. Every other run pays only the skip it always paid: same bytes read, same nothing kept.
+bool keep_str_array(const std::string& key) {
+    return key == "tokenizer.ggml.tokens" && (FNX_27B || dd::knobs().on);
 }
 }  // namespace
 
@@ -261,14 +270,15 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
-#if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
-                if (meta && key == "tokenizer.ggml.tokens") {
+                // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it), and a
+                // run with FNX_DYN_DRAFT=1 classifies its token ids there (dyn_draft.hpp). Every other run skips them
+                // byte for byte as it always has, so its RAM and its start-up time do not move.
+                if (meta && keep_str_array(key)) {
                     std::vector<std::string> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
                     str_arrays_[key] = std::move(v);
                 } else
-#endif
-                for (uint64_t k = 0; k < n; ++k) c.str();
+                    for (uint64_t k = 0; k < n; ++k) c.str();
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
@@ -361,13 +371,13 @@ const std::string& Gguf::s(const std::string& key) const {
     if (it == strs_.end()) throw std::runtime_error("gguf: no string key " + key);
     return it->second;
 }
-#if FNX_27B
+bool Gguf::has_tokens() const { return str_arrays_.count("tokenizer.ggml.tokens") != 0; }
+
 const std::vector<std::string>& Gguf::tokens() const {
     auto it = str_arrays_.find("tokenizer.ggml.tokens");
     if (it == str_arrays_.end()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens");
     return it->second;
 }
-#endif
 
 std::vector<int64_t> Gguf::ia(const std::string& key) const {
     auto it = int_arrays_.find(key);

@@ -1913,6 +1913,9 @@ void Engine::mtp_attach(const Mtp& mtp) {
     }
     draft_index_.assign((size_t) m_.vocab, -1);
     for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
+    // FNX_DYN_DRAFT: with a policy on the draft layer, the frame's buffers are made here (dyn_draft.hpp). Without one
+    // this returns at once, and the draft layer is the fixed vocabulary file it always was.
+    dd_attach();
     if (!h_.bv) {
         h_.bv = halloc<float>(NCARD * MAXT);
         h_.bi = halloc<int>(NCARD * MAXT);

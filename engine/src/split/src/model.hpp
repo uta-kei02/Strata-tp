@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -234,10 +235,16 @@ struct MtpCard {
 };
 
 struct Model;
+namespace dd { class Policy; }   // dyn_draft_core.hpp: the frame of draft rows a run chooses for itself
 // its device memory is freed with it: an engine it is attached to must not run the draft layer after that
 struct Mtp {
     std::vector<MtpCard> cards;        // one per Model card, on the same devices
-    std::vector<int> vocab;            // the draft vocabulary: head row -> token id
+    // the draft vocabulary: head row -> token id. mutable because a dynamic frame (dyn) moves these ids while the run
+    // goes on: the rows of the head the captured graph reads are re-gathered in place and this table follows them
+    mutable std::vector<int> vocab;
+    // FNX_DYN_DRAFT: the policy that chose those rows, null for every run without the knob. The frame it holds is
+    // fixed in size from here on (m_card(c) rows a card), so swapping it re-gathers bytes and recaptures nothing.
+    std::shared_ptr<dd::Policy> dyn;
     // vocab_file: the draft vocabulary (int32 token ids); empty: rt_dir/draft_vocab.bin. The 27B: rt_dir "nextn" (its
     // layer is the GGUF's), vocab_file required
     Mtp(const Model& m, const std::string& rt_dir, const std::string& vocab_file = "");
