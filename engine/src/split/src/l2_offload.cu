@@ -325,7 +325,12 @@ struct Pend {
 };
 
 struct Stats {
-    long long rounds = 0, staged = 0, committed = 0, deferred = 0, no_land = 0, verify_bad = 0;
+    long long rounds = 0, staged = 0, committed = 0, deferred = 0, verify_bad = 0;
+    // Why a proposal did not turn into a trade, counted apart. One shared no_land could not tell a tier that was
+    // simply full (no_frame: k frames, delay 1, so at most k over two rounds - the ceiling the run measured as
+    // 3.4-4.1 pairs a round) from rows that went short (no_land), an expert the host could not describe (no_piece)
+    // or a copy that failed (no_post). no_land=1451 was the first of these, plus rows stranded by the old rule.
+    long long no_land = 0, no_frame = 0, no_piece = 0, no_post = 0;
     double us_sum = 0, us_max = 0;      // the publishing path alone: what a run without the verify knob would cost
     double vus_sum = 0, vus_max = 0;    // the FNX_L2_2Q_VERIFY folds, timed apart so the line above stays honest
 };
@@ -382,11 +387,11 @@ void report(St& g, const char* tail) {
     const double avg = g.diag.committed > 0 ? g.diag.us_sum / (double) g.diag.committed : 0.0;
     const double vavg = g.diag.committed > 0 ? g.diag.vus_sum / (double) g.diag.committed : 0.0;
     std::fprintf(stderr,
-                 "fnx: l2: 2q: rounds=%lld staged=%lld committed=%lld deferred=%lld no_land=%lld bad=%lld "
-                 "commit_us=%.0f/%.0f verify_us=%.0f/%.0f verify=%s%s%s\n",
-                 g.diag.rounds, g.diag.staged, g.diag.committed, g.diag.deferred, g.diag.no_land, g.diag.verify_bad,
-                 avg, g.diag.us_max, vavg, g.diag.vus_max, g.do_verify ? "on" : "off", tail ? " " : "",
-                 tail ? tail : "");
+                 "fnx: l2: 2q: rounds=%lld staged=%lld committed=%lld deferred=%lld no_land=%lld no_frame=%lld "
+                 "no_piece=%lld no_post=%lld bad=%lld commit_us=%.0f/%.0f verify_us=%.0f/%.0f verify=%s%s%s\n",
+                 g.diag.rounds, g.diag.staged, g.diag.committed, g.diag.deferred, g.diag.no_land, g.diag.no_frame,
+                 g.diag.no_piece, g.diag.no_post, g.diag.verify_bad, avg, g.diag.us_max, vavg, g.diag.vus_max,
+                 g.do_verify ? "on" : "off", tail ? " " : "", tail ? tail : "");
 }
 
 // Fold a whole batch on the card: zero every result pair, put every segment list up, launch the tier's own kernel
@@ -419,71 +424,13 @@ bool arena_fold_batch(St& g, const std::vector<FoldReq>& req, std::vector<unsign
     return true;
 }
 
-int take_frame(St& g) {
-    // a frame twice on the free list is a bookkeeping bug, not a second frame: the in-use mark is what keeps one
-    // frame from being handed to two pairs, whatever the list itself has done.
-    while (!g.free_fr.empty()) {
-        const int f = g.free_fr.back();
-        g.free_fr.pop_back();
-        if (f >= 0 && f < (int) g.fr.size() && !g.fr_used[(size_t) f]) {
-            g.fr_used[(size_t) f] = 1;
-            return f;
-        }
-    }
-    return -1;
-}
-
-void give_frame(St& g, int f) {
-    if (f >= 0 && f < (int) g.fr.size() && g.fr_used[(size_t) f]) {
-        g.fr_used[(size_t) f] = 0;
-        g.free_fr.push_back(f);
-    }
-}
-
-// A row of the right shape, big enough, and free. Prefer one that already fits this exact shape: the rows handed
-// over by committed trades are sized for the class they came from, and re-finding a general row every round would
-// strand them.
-int take_land(St& g, int t, int cls, size_t need) {
-    const std::vector<Land>& v = g.land[(size_t) t];
-    std::vector<int>& fq = g.free_land[(size_t) t];
-    // Two passes, not one: a row that already fits this exact shape first, then any row big enough. Locking the
-    // second pass to the same class stranded the pool - a committed row comes back sized and classed for the shape
-    // it came from, so one busy class can hold every row while another class calls it a failure.
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool exact = pass == 0;
-        for (size_t pick = 0; pick < fq.size(); ++pick) {
-            const int i = fq[pick];
-            if (i < 0 || (size_t) i >= v.size() || g.land_used[(size_t) t][(size_t) i]) continue;
-            if (v[(size_t) i].cap < need) continue;
-            if (exact != (v[(size_t) i].cls == cls)) continue;
-            fq[pick] = fq.back();
-            fq.pop_back();
-            g.land_used[(size_t) t][(size_t) i] = 1;
-            return i;
-        }
-    }
-    return -1;
-}
-
-void give_land(St& g, int t, int i) {
-    if (i >= 0 && i < (int) g.land[(size_t) t].size() && g.land_used[(size_t) t][(size_t) i]) {
-        g.land_used[(size_t) t][(size_t) i] = 0;
-        g.free_land[(size_t) t].push_back(i);
-    }
-}
-
 void release_pair(St& g, const Pend& pe) {
     give_frame(g, pe.frame);
     for (int t = 0; t < NCARD; ++t) give_land(g, t, pe.land[(size_t) t]);
 }
 
-// Where a staged trade went. One entry per newcomer, so a commit finds its frame and its rows again by the number
-// the core keeps, and K stays small enough that a linear walk beats a map.
-size_t find_pend(St& g, int ni) {
-    for (size_t j = 0; j < g.pend.size(); ++j)
-        if (g.pend[j].ni == ni) return j;
-    return g.pend.size();
-}
+// The ledger - take_frame / give_frame / take_land / give_land / hand_back_land / find_pend / settle_pend /
+// lay_row - lives in l2_q2_core.hpp, so the host-only check drives exactly the rules the cards run.
 
 // the newcomer's host rows for one card, in the order the arena holds them. The same rule drop_host() and
 // relay_picks() use, so the bytes phase A reads are the bytes the arena row is meant to hold.
@@ -575,14 +522,8 @@ void do_arm(Model& m) {
             ly.ds[(size_t) t] = ds;
         }
         if (unfit) continue;
-        size_t acc = 0;
-        for (int t = 0; t < NCARD; ++t) {
-            ly.pre[(size_t) t] = acc;
-            acc += m.cards[(size_t) t].ec.slot_bytes[m.cards[(size_t) t].ec.pool_of[l]];
-        }
-        ly.need = acc;
-        ly.ok = acc > 0;
-        if (!ly.ok) continue;
+        // the arena row's payload and each card's place inside it, with no padding between the slices
+        if (!lay_row(ly, NCARD)) continue;
         // the same rule the dry-run uses: two layers may trade only if every one of these numbers matches, so a row
         // always lands on a row that holds exactly the same thing (sec.9.8). Layers that share a key share a class.
         const std::vector<unsigned long long> key = shape_key(m, l);
@@ -746,7 +687,8 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
         const Lay& ly = g.lay[(size_t) l];
         const int f = take_frame(g);
         if (f < 0) {
-            ++g.diag.no_land;
+            // every frame is still crossing: the tier is full, which is a ceiling on throughput, not a failure
+            ++g.diag.no_frame;
             g.core.abandon(p);
             continue;
         }
@@ -778,7 +720,7 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
             if (!host_pieces(m.cards[(size_t) t], p.ni, ly, t, pc2[(size_t) t])) ready = false;
         if (!ready) {
             release_pair(g, pe);
-            ++g.diag.no_land;
+            ++g.diag.no_piece;
             g.core.abandon(p);
             continue;
         }
@@ -811,7 +753,7 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
             (void) cudaGetLastError();
             if (posted) (void) cudaStreamSynchronize(g.cs);   // nothing posted: nothing of this pair to wait for
             release_pair(g, pe);
-            ++g.diag.no_land;
+            ++g.diag.no_post;
             g.core.abandon(p);
             continue;
         }
@@ -819,7 +761,7 @@ void stage(Model& m, Ctx& c, St& g, const std::vector<Pair>& pick) {
             (void) cudaGetLastError();
             (void) cudaStreamSynchronize(g.cs);
             release_pair(g, pe);
-            ++g.diag.no_land;
+            ++g.diag.no_post;
             g.core.abandon(p);
             continue;
         }
@@ -1308,27 +1250,23 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     }
 
     // ---- (9) the hand-over, and only once the trade is a fact. The staged row does not go back to the free list:
-    //      it is the victim's home in page-locked memory now, and the row the newcomer came out of takes its place,
-    //      sized for the same class. The count of rows per card therefore never moves by one byte, which is what
-    //      makes this RAM-neutral the way sec.9.12 asks for it.
+    //      it is the victim's home in page-locked memory now, and the row the newcomer came out of takes its place
+    //      on the list, sized to the bytes that row actually holds. So a commit neither loses a row nor grows the
+    //      pool by one byte, which is what makes this RAM-neutral the way sec.9.12 asks for it.
     if (ok) {
         bool any = false;
         for (size_t i = 0; i < mv.size(); ++i) {
             if (!mv[i].go) continue;
             const Pend pe = g.pend[(size_t) mv[i].pe];   // a copy: the row lists below grow
             if (c.dropped) {
-                for (int t = 0; t < NCARD; ++t) {
-                    const Land& from = g.land[(size_t) t][(size_t) pe.land[(size_t) t]];
-                    Land back = from;                    // the newcomer's row, under the shape it fits
-                    back.raw = const_cast<char*>(mv[i].old_host[(size_t) t * 8 + 4]);
-                    back.cdev = const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]);
-                    back.cls = pe.cls;
-                    // the row keeps the size it was given. Shrinking it to the bytes of whoever borrowed it last
-                    // is how one class ate a card's whole page-locked pool: every later pick of another shape came
-                    // back no_land, and the number only ever grew worse.
-                    g.land[(size_t) t].push_back(back);
-                    g.land_used[(size_t) t].push_back(0);
-                }
+                // The row that held the newcomer becomes the victim's home, under the shape the victim fits and
+                // with the capacity the loader gave the bytes it now holds: gs + ds of that layer on that card, the
+                // same two numbers host_pieces() just copied. That hand-over is the ledger's rule, l2_q2_core.hpp.
+                for (int t = 0; t < NCARD; ++t)
+                    hand_back_land(g, t, pe.land[(size_t) t],
+                                   const_cast<char*>(mv[i].old_host[(size_t) t * 8 + 4]),
+                                   const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]),
+                                   gs_of(pe, t) + ds_of(pe, t), pe.cls);
             } else {
                 for (int t = 0; t < NCARD; ++t) give_land(g, t, pe.land[(size_t) t]);
             }
@@ -1366,13 +1304,7 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     if (defer) ++g.diag.deferred;
 
     // ---- (10) settle the crossing list: a row that was answered, refused or lost is no longer waiting.
-    if (!drop.empty()) {
-        std::vector<Pend> kept;
-        kept.reserve(g.pend.size());
-        for (size_t j = 0; j < g.pend.size(); ++j)
-            if (!drop[j]) kept.push_back(g.pend[j]);
-        g.pend.swap(kept);
-    }
+    settle_pend(g, drop);
 }
 
 // The run's last line. The state is deliberately leaked (see qs()), so this still has both when the process ends

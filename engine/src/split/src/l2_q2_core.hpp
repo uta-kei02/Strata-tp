@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -358,6 +359,139 @@ class Core {
     std::vector<size_t> cand_;   // the observation list's second queue: entries cleared to promote
     unsigned seq_ = 1;
 };
+
+// ---------------------------------------------------------------------------
+// The slot ledger: who holds a stage frame and a page-locked row, and what becomes of them when a trade commits.
+// l2_offload.cu was written with exactly these rules; they live here so the host-only check
+// (out/_work/p11_fix/test_q2_core.cpp) exercises the code the cards actually run, with the CUDA state stood in for
+// by whatever the caller holds - the ledger is a template, so nothing here names a card count, a byte or a Model.
+//
+// Every bug the Phase 10+11 integration run found lives in this ledger: a committed trade that stayed on the
+// crossing list and had its frame and rows handed back a second time (bad=44), a page-locked pool one shape class
+// ate whole (no_land=1451), and an arena row whose byte ranges were agreed by two different rules. Each rule
+// below has a case in that check.
+
+// Take a stage frame. A frame listed twice on the free list is a bookkeeping bug, not a second frame: the in-use
+// mark is what keeps one frame from being handed to two pairs, whatever the list itself has done.
+template <class G>
+int take_frame(G& g) {
+    while (!g.free_fr.empty()) {
+        const int f = g.free_fr.back();
+        g.free_fr.pop_back();
+        if (f >= 0 && f < (int) g.fr.size() && !g.fr_used[(size_t) f]) {
+            g.fr_used[(size_t) f] = 1;
+            return f;
+        }
+    }
+    return -1;
+}
+
+// Hand one back. Only a frame that is actually borrowed goes back, so a double give cannot put one frame on the
+// free list twice.
+template <class G>
+void give_frame(G& g, int f) {
+    if (f >= 0 && f < (int) g.fr.size() && g.fr_used[(size_t) f]) {
+        g.fr_used[(size_t) f] = 0;
+        g.free_fr.push_back(f);
+    }
+}
+
+// A row of the right shape, big enough, and free. Prefer one that already fits this exact shape: the rows handed
+// over by committed trades are sized for the class they came from, and re-finding a general row every round would
+// strand them.
+template <class G>
+int take_land(G& g, int t, int cls, size_t need) {
+    const auto& v = g.land[(size_t) t];
+    auto& fq = g.free_land[(size_t) t];
+    // Two passes, not one: a row that already fits this exact shape first, then any row big enough. Locking the
+    // second pass to the same class stranded the pool - a committed row comes back sized and classed for the shape
+    // it came from, so one busy class can hold every row while another class calls it a failure.
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool exact = pass == 0;
+        for (size_t pick = 0; pick < fq.size(); ++pick) {
+            const int i = fq[pick];
+            if (i < 0 || (size_t) i >= v.size() || g.land_used[(size_t) t][(size_t) i]) continue;
+            if (v[(size_t) i].cap < need) continue;
+            if (exact != (v[(size_t) i].cls == cls)) continue;
+            fq[pick] = fq.back();
+            fq.pop_back();
+            g.land_used[(size_t) t][(size_t) i] = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+// A row back on its card's free list - once, and only if it was borrowed.
+template <class G>
+void give_land(G& g, int t, int i) {
+    if (i >= 0 && i < (int) g.land[(size_t) t].size() && g.land_used[(size_t) t][(size_t) i]) {
+        g.land_used[(size_t) t][(size_t) i] = 0;
+        g.free_land[(size_t) t].push_back(i);
+    }
+}
+
+// The hand-over of a committed trade: the row that held the newcomer's slice does not go back to the free list, it
+// becomes the victim's home in RAM under the shape the victim fits, and the row the newcomer came out of takes its
+// place. cap is what those bytes really are - the two slices of the expert the newcomer left behind, the size the
+// loader gave them and never more - because the rows arm() made are sized for the largest layer on the card while
+// a smaller layer may be the one that commits, and a row that claims more bytes than it holds lets a later pick
+// copy past the end of it. The row itself stays marked borrowed, because it is now somebody's home rather than a
+// spare; the row coming back goes on its card's free list. A pool that hands the model one row per commit is empty
+// after k commits, and that is the second half of why no_land only ever grew.
+template <class G, class Ptr>
+void hand_back_land(G& g, int t, int i, Ptr raw, Ptr cdev, size_t cap, int cls) {
+    auto back = g.land[(size_t) t][(size_t) i];
+    back.raw = raw;
+    back.cdev = cdev;
+    back.cap = cap;
+    back.cls = cls;
+    g.land[(size_t) t].push_back(back);
+    g.land_used[(size_t) t].push_back(0);
+    g.free_land[(size_t) t].push_back((int) g.land[(size_t) t].size() - 1);
+}
+
+// Where a staged trade went. One entry per newcomer, so a commit finds its frame and its rows again by the number
+// the core keeps, and K stays small enough that a linear walk beats a map. The first match is only safe because
+// settle_pend() removes an entry as soon as it has been answered: leave a committed pair on the list and the next
+// boundary finds this same newcomer again and hands back what has already been given away.
+template <class G>
+size_t find_pend(const G& g, int ni) {
+    for (size_t j = 0; j < g.pend.size(); ++j)
+        if (g.pend[j].ni == ni) return j;
+    return g.pend.size();
+}
+
+// Settle the crossing list: every row that was answered, refused or lost is no longer waiting, and the survivors
+// keep their order. This is what makes find_pend()'s first match mean "the one trade still waiting for ni".
+template <class G>
+void settle_pend(G& g, const std::vector<unsigned char>& drop) {
+    if (drop.empty()) return;
+    std::vector<typename std::remove_reference<decltype(g.pend[0])>::type> kept;
+    kept.reserve(g.pend.size());
+    for (size_t j = 0; j < g.pend.size(); ++j)
+        if (!drop[j]) kept.push_back(g.pend[j]);
+    g.pend.swap(kept);
+}
+
+// How one expert of a layer is laid out across the cards and inside the arena row that replaces it: each card's
+// slice packed in card order, with no padding between slices. need is the arena row's payload and pre[t] is where
+// card t's slice starts in it. The copy and the fold that checks it both use [pre[t], pre[t] + gs[t] + ds[t]), so
+// the two rules cannot drift apart - if they ever did, the bytes that reached an arena row would not be the bytes
+// that were sent. A zero stride means the layer was never fitted, and trades in neither direction.
+template <class L>
+bool lay_row(L& ly, int ncard) {
+    size_t acc = 0;
+    for (int t = 0; t < ncard; ++t) {
+        ly.pre[(size_t) t] = acc;
+        const size_t gs = ly.gs[(size_t) t], ds = ly.ds[(size_t) t];
+        if (gs == 0 || ds == 0) return false;
+        acc += gs + ds;
+    }
+    ly.need = acc;
+    ly.ok = acc > 0;
+    return ly.ok;
+}
 
 }  // namespace q2
 }  // namespace l2
