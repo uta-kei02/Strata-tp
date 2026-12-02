@@ -4,6 +4,7 @@
 #include "dec_prof.hpp"
 #include "swap_epoch.hpp"
 #include "l2_sim_trace.hpp"
+#include "l2_offload.hpp"
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -931,6 +932,12 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         s.draft_gpu_ms = last_draft_gpu_ms;
         dp::sample(s);
     }
+    // FNX_L2_2Q (l2_offload.hpp sec. M3-3): the commit point of the between-rounds trader. Every card's stream
+    // synchronized above and the window's stamps are already collected, so the arena rows, the expert tables and
+    // the pick maps move where no card, no tier worker and no host worker is reading them - and the cost of doing
+    // it cannot land inside a measured span. It defers to the next boundary by itself when the placement is not
+    // still, so with the knob unset this is one branch on a flag nothing else has touched.
+    l2::q2::boundary(m_);
     return out;
 }
 

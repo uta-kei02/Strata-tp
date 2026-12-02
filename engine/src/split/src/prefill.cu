@@ -1505,6 +1505,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     struct L2PfPassGuard {
         ~L2PfPassGuard() { l2::pf::end_pass(); }
     } l2_pf_pass_guard;
+    // FNX_L2_2Q (l2_offload.hpp sec. M3-3): a pass re-plans the streamed slots and may re-lay the arena, so the
+    // between-rounds trader stands down for the whole of it. Declared after the guard above on purpose: destruction
+    // runs in reverse, so the trader goes quiet first and the tier's own pass ends last, whichever way this scope is
+    // left. prefill_begin() waits for the spare stream and hands back what it borrowed; nothing had been committed,
+    // so the placement is exactly what the last decode boundary left. With the knob unset both calls are one branch
+    // each, taken once per pass and never inside a layer.
+    struct L2Q2PassGuard {
+        L2Q2PassGuard() { l2::q2::prefill_begin(); }
+        ~L2Q2PassGuard() { l2::q2::prefill_end(); }
+    } l2_q2_pass_guard;
     if (staging) {
     each([&](int, CardBuf& b, const CardW& w, Pf& p) {
         ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");

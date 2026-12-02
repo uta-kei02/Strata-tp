@@ -714,6 +714,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     // This line is only reached when req_seq moved, which the router does only when the host side has
                     // picks, so an empty list cannot be recorded as a window. Off, tr is false: one branch.
                     if (tr && c == 0 && n_miss > 0) fnx::l2sim::note_host(l, T_cur, hbox->miss_w, hbox->miss_n, n_miss);
+                    // ... and the same reads feed the between-rounds trader (l2_offload.hpp sec. M3-3), for card 0
+                    // only: the two halves of the CPU Hybrid TP route alike, so one side's ranking is the other's.
+                    if (c == 0 && n_miss > 0) l2::q2::note_miss(l, hbox->miss_w, n_miss);
                     // the four spans dec_stats_host() wants, seeded to the window's start so a window with no L3 pick
                     // reports four zeros instead of a negative slice; off leaves all five at zero and changes nothing
                     long long ds_t0 = 0, ds_q = 0, ds_gu = 0, ds_hq = 0, ds_dn = 0;
@@ -977,6 +980,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
     l2::probe_pinned(m_, 0);
     l2::probe_pinned(m_, 1);
+    // FNX_L2_2Q (l2_offload.hpp sec. M3-3): take the spare stream, the stage frames and the page-locked scratch.
+    // Unset, this is one branch and reserves nothing; refused, it prints one line and the run keeps the placement
+    // setup() left, for the rest of the run.
+    l2::q2::arm(m_);
 }
 
 void Engine::clear_rings() {

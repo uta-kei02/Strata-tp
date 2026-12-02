@@ -77,6 +77,92 @@ inline long long dyn_verify() {
     }
 }
 
+// M3-3 (docs/m3_plan.md sec.9.12), behind FNX_L2_2Q: the arena stops being re-laid only at pass boundaries and
+// trades between decode rounds instead. A round's picks feed a two-queue ranking (l2_q2_core.hpp), the trades it
+// chooses are staged on a spare stream while the next round runs, and only at a window boundary - where both cards,
+// the tier's worker and the host workers all stand still - do the arena's rows and the six tables change. Off by
+// default, and off means none of it exists: no reservation, no extra stream, no extra branch on the decode path.
+// A value that is not a number is off too, the same rule every other measuring knob here follows.
+namespace q2 {
+
+// on / off
+inline long long on() {
+    try {
+        return env_int("FNX_L2_2Q", 0);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+// pairs one round may stage. It is also the number of stage frames, so it is clamped to what arm() can reserve and
+// to what a boundary can commit without making the next round wait.
+inline long long k() {
+    long long v = 8;
+    try {
+        v = env_int("FNX_L2_2Q_K", 8);
+    } catch (const std::exception&) {
+        v = 8;
+    }
+    return v < 1 ? 1 : (v > 16 ? 16 : v);
+}
+
+// how much hotter a newcomer must be than the coldest seat of its own shape before the trade is worth two DMAs
+inline double hys() {
+    try {
+        const double v = env_num("FNX_L2_2Q_HYS", 2.0);
+        return v > 0.0 ? v : 2.0;
+    } catch (const std::exception&) {
+        return 2.0;
+    }
+}
+
+// ... and how hot it must be in absolute terms, so a round that named everything once buys nothing.
+inline double min_heat() {
+    try {
+        const double v = env_num("FNX_L2_2Q_MIN_HEAT", 4.0);
+        return v > 0.0 ? v : 4.0;
+    } catch (const std::exception&) {
+        return 4.0;
+    }
+}
+
+// fold the bytes on both ends of every move and stop the policy for the rest of the run if one byte disagrees.
+// Two kernel launches a boundary per pair, so it is a checking knob and off by default.
+inline long long verify() {
+    try {
+        return env_int("FNX_L2_2Q_VERIFY", 0);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+// Take the tier's spare stream, the stage frames and the page-locked scratch this policy needs, and start feeding it
+// the picks of every window. Called once, after l2::setup / l2::pf::setup / l2::dec::open, from the same place the
+// M2b header is written. Every failure leaves the policy off and prints one line: the run keeps the placement it
+// has, exactly as if the knob were unset.
+void arm(Model& m);
+
+// true once arm() succeeded. With it false, note_tier / note_miss / boundary return at the first branch, which is
+// the only thing the knob costs a run that did not ask for it.
+bool live();
+
+// one window's picks, from each side of the placement. Both are the box arrays the workers already read: the tier's
+// own arena hits (l2_dec.cu) and the picks that fell to host RAM (engine.cu). Card 0 only - the two halves route
+// alike, so one side's ranking is the other's.
+void note_tier(int layer, const int* ids, int n);
+void note_miss(int layer, const int* ids, int n);
+
+// a window boundary: commit what has landed, stage what the last window earned. Call it only where the previous
+// window's streams have been synchronized and nothing is in flight; anything else and it defers to the next one.
+void boundary(Model& m);
+
+// a prefill is about to read the arena on its own terms: drop everything that has not committed (nothing was
+// written, so the placement is untouched) and keep the policy quiet until the pass is over.
+void prefill_begin();
+void prefill_end();
+
+}  // namespace q2
+
 struct Ctx {
     int dev = -1;                      // the visible ordinal the arena lives on (-1: off)
     int major = 0, minor = 0;          // its compute capability: the cards' own check only looks at dev < NCARD
