@@ -4220,6 +4220,41 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     return env
 
 
+def dyn_draft_meta_env(env: dict, cfg: dict, tok_dir: Path, tokens: list[str] | None = None) -> None:
+    """Phase 11: the draft head's vocabulary the run chooses for itself needs to know what every id of this model
+    says, and a model that did not come from a GGUF has no `tokenizer.ggml.tokens` for the engine to read.  Only the
+    server has the tokenizer at this point, so it writes the map once, here -- from `vocab.json` / `tokenizer.json`,
+    never from the weights, so it costs nothing per request and works for every weight format.
+
+    Off unless the person asked: `FNX_DYN_DRAFT` unset or 0 (the default) changes not one entry of `env`, which is
+    what keeps an ordinary run exactly the run it was.  A `FNX_DYN_DRAFT_META` they set themselves is left alone.
+    A pack that cannot be read is a one-line warning, never a reason a server stops: the engine then falls back to
+    what it can read on its own, and without that it turns the feature off by itself."""
+    raw = str(env.get("FNX_DYN_DRAFT") or "").strip()
+    if raw in ("", "0"):                                    # the default: nothing at all is added or changed
+        return
+    if str(env.get("FNX_DYN_DRAFT_META") or "").strip():    # already chosen (a launcher, or the config's own env)
+        return
+    base = Path(cfg["log"]).resolve().parent if cfg.get("log") else Path(cfg.get("cwd") or ROOT).resolve()
+    try:                                                   # the tokenizer module is part of the application
+        import dyn_draft_meta as DD
+    except ImportError:
+        print(f"strata serve: FNX_DYN_DRAFT is on but {ROOT / 'tools' / 'dyn_draft_meta.py'} cannot be imported; "
+              "the engine will look for a vocabulary of its own", flush=True)
+        return
+    try:
+        vocab = tokens if tokens is not None else DD.tokens_from_pack(tok_dir)   # the pack's id -> text, once
+        base.mkdir(parents=True, exist_ok=True)
+        path, made_now = DD.ensure_meta(base, vocab)
+    except (OSError, ValueError, SystemExit) as e:          # an unreadable tokenizer: say so once, keep serving
+        print(f"strata serve: FNX_DYN_DRAFT is on but its vocabulary map cannot be written from {tok_dir}: {e}",
+              flush=True)
+        return
+    env["FNX_DYN_DRAFT_META"] = str(path)
+    if made_now:
+        print(f"strata serve: wrote the draft vocabulary map from {tok_dir} to {path} ({len(vocab)} ids)", flush=True)
+
+
 def hip_env_guard(env: dict, cfg: dict) -> list[str]:
     """#654: two things in an AMD user's environment that crash the HIP runtime before it prints a line.  (1) HIP_PATH,
     HIP_DEVICE_LIB_PATH or LLVM_PATH naming a folder that is gone (a ROCm build that was deleted): the bundled runtime
@@ -9608,6 +9643,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
     tcfg = {}
+    pack_tokens: list[str] | None = None        # the pack's id -> text, kept for the draft vocabulary map (dyn_draft_meta_env)
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
@@ -9619,6 +9655,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
+        pack_tokens = [t if t is not None else "" for t in tokens]
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
@@ -9651,6 +9688,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
+        dyn_draft_meta_env(env, cfg, tpath, pack_tokens)   # FNX_DYN_DRAFT: off (the default) adds nothing to `env`
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:
