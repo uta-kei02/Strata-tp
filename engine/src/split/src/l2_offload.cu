@@ -1056,8 +1056,27 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
         }
     }
     if (ok && c.dropped) {
-        for (size_t q = 0; q < go.size(); ++q)
+        // Both snapshots, taken here and nowhere later. The card's numbers come up from its four tables below;
+        // the host's are read straight out of the four mirrors, and step (6) rewrites those in place - a snapshot
+        // taken after that has nothing left to name. The eight slots are the order ptab is filled in, and slot 4
+        // is the page-locked row the newcomer came out of: its host address and its device address are the two
+        // numbers the hand-over in (9) reads, and nothing else in this file pairs those two.
+        for (size_t q = 0; q < go.size(); ++q) {
+            const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
             mv[go[q]].old_dev.assign((size_t) NCARD * 8, nullptr);
+            mv[go[q]].old_host.assign((size_t) NCARD * 8, nullptr);
+            for (int t = 0; t < NCARD; ++t) {
+                const CardW& cw = m.cards[(size_t) t];
+                mv[go[q]].old_host[(size_t) t * 8 + 0] = cw.ec_host_gu[(size_t) pe.ni];
+                mv[go[q]].old_host[(size_t) t * 8 + 1] = cw.ec_host_dn[(size_t) pe.ni];
+                mv[go[q]].old_host[(size_t) t * 8 + 2] = cw.ec_host_gu[(size_t) pe.vi];
+                mv[go[q]].old_host[(size_t) t * 8 + 3] = cw.ec_host_dn[(size_t) pe.vi];
+                mv[go[q]].old_host[(size_t) t * 8 + 4] = cw.cpu_host_gu[(size_t) pe.ni];
+                mv[go[q]].old_host[(size_t) t * 8 + 5] = cw.cpu_host_dn[(size_t) pe.ni];
+                mv[go[q]].old_host[(size_t) t * 8 + 6] = cw.cpu_host_gu[(size_t) pe.vi];
+                mv[go[q]].old_host[(size_t) t * 8 + 7] = cw.cpu_host_dn[(size_t) pe.vi];
+            }
+        }
         for (int t = 0; t < NCARD && ok; ++t) {
             const CardW& cw = m.cards[(size_t) t];
             OnDevice on_card(cw.dev);
@@ -1221,7 +1240,10 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
             for (int t = 0; t < NCARD; ++t) {
                 CardW& cw = m.cards[(size_t) t];
                 for (size_t i = 0; i < mv.size(); ++i) {
-                    if (!mv[i].go || mv[i].old_host.size() != (size_t) NCARD * 8) continue;
+                    // The mirrors moved exactly when the card tables did, and they come back out of the same
+                    // snapshot: an empty one would write eight nullptrs over rows that were never touched, which
+                    // is how this loop stayed a silent no-op while the hand-over below read the same empty vector.
+                    if (!mv[i].go || !mv[i].tables || mv[i].old_host.size() != (size_t) NCARD * 8) continue;
                     const Pend& pe = g.pend[(size_t) mv[i].pe];
                     cw.ec_host_gu[(size_t) pe.ni] = mv[i].old_host[(size_t) t * 8 + 0];
                     cw.ec_host_dn[(size_t) pe.ni] = mv[i].old_host[(size_t) t * 8 + 1];
@@ -1255,10 +1277,16 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     //      pool by one byte, which is what makes this RAM-neutral the way sec.9.12 asks for it.
     if (ok) {
         bool any = false;
+        bool unnamed = false;
         for (size_t i = 0; i < mv.size(); ++i) {
             if (!mv[i].go) continue;
             const Pend pe = g.pend[(size_t) mv[i].pe];   // a copy: the row lists below grow
-            if (c.dropped) {
+            // Eight numbers per card on each side, or the hand-over cannot be described at all. A vector nobody
+            // filled reads back as nullptr rather than as a failure - which is what put the faulting byte at
+            // address 0x20 - so the size is checked here instead of trusting whoever filled it.
+            const bool named = mv[i].old_host.size() >= (size_t) NCARD * 8 &&
+                               mv[i].old_dev.size() >= (size_t) NCARD * 8;
+            if (c.dropped && named) {
                 // The row that held the newcomer becomes the victim's home, under the shape the victim fits and
                 // with the capacity the loader gave the bytes it now holds: gs + ds of that layer on that card, the
                 // same two numbers host_pieces() just copied. That hand-over is the ledger's rule, l2_q2_core.hpp.
@@ -1267,6 +1295,11 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
                                    const_cast<char*>(mv[i].old_host[(size_t) t * 8 + 4]),
                                    const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]),
                                    gs_of(pe, t) + ds_of(pe, t), pe.cls);
+            } else if (c.dropped) {
+                // Nothing names the vacated row, so it stays borrowed instead of going back on the list: it is the
+                // victim's home now, and a spare that points at nothing would let a later pick stage bytes over a
+                // row the victim still reads. No row is lost and none is freed twice; the policy stops for the run.
+                unnamed = true;
             } else {
                 for (int t = 0; t < NCARD; ++t) give_land(g, t, pe.land[(size_t) t]);
             }
@@ -1300,6 +1333,7 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
             g.diag.vus_sum += vus;
             if (vus > g.diag.vus_max) g.diag.vus_max = vus;
         }
+        if (unnamed) turn_off(g, "a committed trade could not name the row it handed back");
     }
     if (defer) ++g.diag.deferred;
 
