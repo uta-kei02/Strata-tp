@@ -436,25 +436,33 @@ inline bool write_meta(const std::string& path, const Meta& m) {
 // its rows, so it is the order the priorities below are worth, and nothing in them names a model: M, the ranges and
 // the vocabulary size come in as arguments, and the scripts come from the meta file's table of ids.
 //
-//   1. the ids this conversation actually used: the generated ones newest first, then the prompt's by how often it
-//      says them (ties keep the order they first appeared in), both cut to [v0, v1);
-//   2. the ids of every script the same text shows often enough to stand up as a band, ascending: a byte-level BPE
-//      vocabulary lists the common strings first, so ascending id is a script's own frequency order;
-//   3. the ids the run's startup draft vocabulary named, ascending: what somebody already chose as worth drafting, so
-//      a run that never leaves its own language keeps the frame it started with;
-//   4. every other id of the card, ascending: the base (ASCII, digits, punctuation) carries the low ids, so the left
-//      over rows go to whatever is commonest on that card rather than to nothing.
+//   1. the ids this conversation actually used, at most seen_frac of the card's rows: the generated ones newest
+//      first, then the prompt's by how often it says them (ties keep the order they first appeared in), both cut to
+//      [v0, v1);
+//   2. the base - ASCII, Latin, digits, punctuation - held at no less than base_frac of the card's rows whatever the
+//      language says. A tensor parallel card can hold most of a script, and a script band with no ceiling then
+//      spends that card's whole share on itself: the English, code and symbols the same answer needs are drafted by
+//      nothing until the rows move again. So the base is reserved before the bands are asked - this run's own draft
+//      vocabulary first (somebody already chose it), then the card's other base ids, ascending;
+//   3. the scripts the same text shows often enough to stand up as a band, walked in one pass over the card's band
+//      ids ordered by rank ACROSS scripts - a byte-level BPE vocabulary lists the common strings first, so ascending
+//      id is a script's own frequency order - and, inside one rank, the smaller script first. A band therefore fills
+//      its rows with the commonest id of every language it covers, not with one language's rarest tail;
+//   4. whatever rows are left: the startup draft vocabulary again, then every other id of the card, ascending.
 //
 // Which scripts stand up is decided with a threshold in each direction (on going up, off coming down) so a band that
 // flickers at the margin cannot make the frame flicker with it.
 struct Cfg {
     int M = 49152;            // rows the draft head holds in all, over every card
     int window = 512;         // generated tokens the policy remembers
-    int cool = 32;            // draft rounds between two in-place updates: the cooldown
+    int cool = 64;            // draft rounds between two in-place updates: the cooldown
     double on = 0.02;         // a script's share of the text that raises a band
     double off = 0.005;       // the lower share that lets one down again
     double cover_min = 0.90;  // a prompt's ids the standing frame must hold, or it is rebuilt before its first row
-    double miss_max = 0.15;   // generated ids outside the frame that rebuild it mid-run
+    double miss_max = 0.15;   // generated ids outside the frame that may rebuild it mid-run
+    double seen_frac = 0.20;  // the most of a card's rows the ids this conversation used may take
+    double base_frac = 0.35;  // the least of a card's rows the base keeps, whatever the language
+    double gain_min = 0.030;  // coverage a mid-run update must buy, or the rows do not move
 };
 
 // The policy in one place: the meta's table of ids, the cards' ranges, what has been seen, and the frame that follows.
@@ -496,26 +504,57 @@ class Policy {
         taken_.assign(hold, 0);
         pmark_.assign(hold, 0);
         pcnt_.assign(hold, 0);
-        by_script_.assign((size_t) ncard_, std::vector<std::vector<int32_t>>(kNScript));
-        for (int c = 0; c < ncard_; ++c) {
-            by_script_[(size_t) c].assign(kNScript, {});
-            for (int id = v0_[(size_t) c]; id < v1_[(size_t) c]; ++id)
-                by_script_[(size_t) c][meta_.script[(size_t) id]].push_back((int32_t) id);
-        }
         seed_.reserve(seed.size());
         for (int id : seed)
             if (id >= 0 && id < (int) meta_.vocab) seed_.push_back(id);
         std::sort(seed_.begin(), seed_.end());
         seed_.erase(std::unique(seed_.begin(), seed_.end()), seed_.end());
+        // Per card, the two orders the frame walks. base_seq_[c] is that card's base ids, the ones this run already
+        // chose to draft leading and the rest following in the vocabulary's own frequency order; band_seq_[c] is its
+        // bandable ids in rank order across scripts, smaller script first inside a rank. Built once, here: a rebuild
+        // only walks what it needs of them, which is why one costs about M_card rather than the whole vocabulary.
+        base_seq_.assign((size_t) ncard_, {});
+        band_seq_.assign((size_t) ncard_, {});
+        for (int c = 0; c < ncard_; ++c) {
+            const int lo = v0_[(size_t) c], hi = v1_[(size_t) c];
+            std::vector<int32_t>& base = base_seq_[(size_t) c];
+            std::vector<int32_t>& band = band_seq_[(size_t) c];
+            std::vector<int32_t> rest;
+            long long size_of[kNScript] = {};
+            for (int id = lo; id < hi; ++id) {
+                const int s = meta_.script[(size_t) id];
+                if (is_base(s)) {
+                    if (std::binary_search(seed_.begin(), seed_.end(), id)) base.push_back((int32_t) id);
+                    else rest.push_back((int32_t) id);
+                } else if (is_bandable(s)) {
+                    band.push_back((int32_t) id);
+                    ++size_of[s];
+                }
+            }
+            base.insert(base.end(), rest.begin(), rest.end());
+            std::stable_sort(band.begin(), band.end(), [&](int32_t x, int32_t y) {
+                const int sx = meta_.script[(size_t) x], sy = meta_.script[(size_t) y];
+                const int rx = meta_.rank[(size_t) x], ry = meta_.rank[(size_t) y];
+                if (rx != ry) return rx < ry;
+                if (size_of[sx] != size_of[sy]) return size_of[sx] < size_of[sy];
+                return x < y;
+            });
+        }
+        cmark_.assign(hold, 0);
+        cepoch_ = 1;
         frame_.assign(foff_[(size_t) ncard_], 0);
         src_.assign(foff_[(size_t) ncard_], 0);
         next_.assign(foff_[(size_t) ncard_], 0);
         active_.assign(kNScript, 0);
         frame_active_.assign(kNScript, 0);
+        now_.assign(kNScript, 0);
         win_.clear();
         pids_.clear();
         porder_.clear();
-        fepoch_ = tepoch_ = pepoch_ = 1;
+        for (int s = 0; s < kNScript; ++s) ph_hist_[s] = wh_hist_[s] = 0;
+        ph_total_ = wh_total_ = 0;
+        gen_since_ = pass_open_ = false;
+        fepoch_ = tepoch_ = pepoch_ = cepoch_ = 1;
         tok_seen_ = tok_miss_ = 0;
         since_ = rounds_ = 0;
         swaps_ = 0;
@@ -549,14 +588,27 @@ class Policy {
     // an id is in the frame the cards hold right now (the engine's draft_index_ and this must agree)
     bool covered(int id) const { return id >= 0 && id < (int) meta_.vocab && fmark_[(size_t) id] == fepoch_; }
 
-    // A prompt arrives. `fresh` is a new conversation, which drops the generated window with it. Returns why an update
-    // is wanted - "" (the frame stays), "scripts" (the shape of the text changed), "prompt" (its ids are not held
-    // well enough) - and never rebuilds by itself.
+    // A prompt arrives. `fresh` says a new conversation began, which drops the generated window with it. A prompt
+    // that is not fresh but follows generated tokens - the next turn of the same conversation - drops it too: the
+    // answer that just came back is no evidence about the text about to be answered, and holding it is how one
+    // Japanese reply made the next English prompt look Japanese a whole turn late. A prompt arriving in pieces (the
+    // accumulating case: neither fresh nor generated-from) keeps what the earlier pieces said, so the whole prompt
+    // still counts. Returns why an update is wanted - "" (the frame stays), "scripts" (the shape of the text
+    // changed), "prompt" (its ids are not held well enough) - and never rebuilds by itself.
     const char* set_prompt(const int* ids, int n, bool fresh) {
         if (!on_) return "";
-        if (fresh) win_.clear();
-        if (++pepoch_ == INT32_MAX) reset_marks();
-        pids_.clear();
+        const bool new_pass = fresh || gen_since_ || !pass_open_;
+        if (new_pass) {
+            win_.clear();
+            for (int s = 0; s < kNScript; ++s) wh_hist_[s] = 0;
+            wh_total_ = 0;
+            gen_since_ = false;
+            if (++pepoch_ == INT32_MAX) reset_marks();
+            pids_.clear();
+            porder_.clear();
+            for (int s = 0; s < kNScript; ++s) ph_hist_[s] = 0;
+            ph_total_ = 0;
+        }
         for (int i = 0; i < n; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= (int) meta_.vocab) continue;
@@ -566,7 +618,10 @@ class Policy {
                 pids_.push_back(id);
             } else
                 ++pcnt_[(size_t) id];
+            ++ph_hist_[(size_t) meta_.script[(size_t) id]];
+            ++ph_total_;
         }
+        pass_open_ = true;
         detect();
         tok_seen_ = tok_miss_ = 0;
         since_ = 0;
@@ -578,16 +633,30 @@ class Policy {
     // the same, for a run with no prompt to speak of (a batch of rows the caller already has)
     const char* set_prompt(const std::vector<int>& ids, bool fresh) { return set_prompt(ids.data(), (int) ids.size(), fresh); }
 
-    // tokens the run committed, in order: the generated ones. Counted into the window and against the standing frame.
+    // tokens the run committed, in order: the generated ones. Counted into the window and against the standing
+    // frame - and counted by script, because an answer that turns from English to Japanese must be seen here: an
+    // engine that only re-reads the language at the next prompt follows it one whole turn late.
     void observe(const int* ids, int n) {
         if (!on_) return;
         for (int i = 0; i < n; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= (int) meta_.vocab) continue;
             win_.push_back(id);
-            while ((int) win_.size() > cfg_.window) win_.pop_front();
+            while ((int) win_.size() > cfg_.window) {
+                const int gone = win_.front();
+                win_.pop_front();
+                --wh_hist_[(size_t) meta_.script[(size_t) gone]];
+                --wh_total_;
+            }
+            ++wh_hist_[(size_t) meta_.script[(size_t) id]];
+            ++wh_total_;
             ++tok_seen_;
             if (fmark_[(size_t) id] != fepoch_) ++tok_miss_;
+        }
+        if (n > 0) {
+            gen_since_ = true;
+            pass_open_ = false;
+            detect();
         }
     }
     void observe(const std::vector<int>& ids) { observe(ids.data(), (int) ids.size()); }
@@ -604,60 +673,65 @@ class Policy {
     // how many rounds until the cooldown is over (0: an update may run now)
     int cool_left() const { return since_ >= cfg_.cool ? 0 : cfg_.cool - since_; }
 
-    // Rebuild the frame from what is seen now. Reports the coverage of the watched ids (the prompt plus the generated
-    // window) before and after, and returns true when a card's rows actually changed - the only case in which the
-    // engine has anything to gather.
-    bool rebuild(double& cover_before, double& cover_after) {
-        cover_before = cover_after = -1.0;
-        if (!on_) return false;
-        cover_before = cover_watch();
-        prompt_order();
-        if (++tepoch_ == INT32_MAX) { std::fill(taken_.begin(), taken_.end(), 0); tepoch_ = 1; }
-        bool changed = false;
-        for (int c = 0; c < ncard_; ++c) {
-            const int lo = v0_[(size_t) c], hi = v1_[(size_t) c], cap = mcard_[(size_t) c];
-            int32_t* f = next_.data() + foff_[(size_t) c];
-            int k = 0;
-            // 1. seen ids, newest first, then the prompt's by frequency
-            for (auto it = win_.rbegin(); it != win_.rend() && k < cap; ++it) k = put(f, k, cap, lo, hi, *it);
-            for (int id : porder_) {
-                if (k >= cap) break;
-                k = put(f, k, cap, lo, hi, id);
-            }
-            // 2. the bands that stand up, in band order, ascending within a band
-            int n = 0;
-            const int* o = band_order(n);
-            for (int i = 0; i < n && k < cap; ++i) {
-                if (!active_[(size_t) o[i]]) continue;
-                for (int32_t id : by_script_[(size_t) c][(size_t) o[i]]) {
-                    if (k >= cap) break;
-                    k = put(f, k, cap, lo, hi, id);
-                }
-            }
-            // 3. the startup draft vocabulary, ascending
-            for (int32_t id : seed_) {
-                if (k >= cap) break;
-                k = put(f, k, cap, lo, hi, id);
-            }
-            // 4. every id of the card left, ascending: the base first, because the base holds the low ids
-            for (int id = lo; id < hi && k < cap; ++id) k = put(f, k, cap, lo, hi, id);
-            if (k != cap) { cover_after = cover_before; return false; }   // cannot happen: tier 4 has hi - lo = cap ids
-            if (std::memcmp(f, frame_.data() + foff_[(size_t) c], (size_t) cap * 4) != 0) changed = true;
-        }
+    // An update in two steps, so whoever asks can decline one it has no use for: plan() packs the frame that would
+    // replace the standing one and reports what it would buy, accept() commits it (and is the only thing that counts
+    // a swap), settle() throws it away and re-arms the counters without moving a row.
+    struct Plan {
+        bool ok = false;               // the pack ran; without it nothing below means anything
+        bool changed = false;          // at least one card's rows would actually move
+        bool scripts_changed = false;  // the bands are not the bands the standing frame was packed for
+        double cover_before = -1.0;    // share of the watched ids the standing frame holds
+        double cover_after = -1.0;     // ... and what it would hold
+    };
+    // The frame a run starts with IS the vocabulary its draft head already loaded, so this packs it and adopts it
+    // without counting a swap: no byte has to move, the rows were only ever unnamed. Called once, at start-up - a
+    // run whose first prompt is its own language then has nothing to rebuild for its first token.
+    void prime() {
+        if (!on_ || !pack_next()) return;
         std::swap(frame_, next_);
-        for (int c = 0; c < ncard_; ++c) {
-            const int32_t* f = frame_.data() + foff_[(size_t) c];
-            const int base = v0_[(size_t) c];
-            for (int i = 0; i < mcard_[(size_t) c]; ++i) src_[(size_t) foff_[(size_t) c] + i] = f[i] - base;
-        }
-        if (++fepoch_ == INT32_MAX) { std::fill(fmark_.begin(), fmark_.end(), 0); fepoch_ = 1; }
-        for (int32_t id : frame_) fmark_[(size_t) id] = fepoch_;
-        frame_active_ = active_;
-        cover_after = cover_watch();
+        commit_frame();
+    }
+    // Pack what is seen now into next_ and say what it would buy. Changes nothing on its own.
+    bool plan(Plan& pl) {
+        pl = Plan();
+        if (!on_) return false;
+        pl.cover_before = cover_watch();
+        pl.scripts_changed = active_ != frame_active_;
+        if (!pack_next()) return false;
+        for (int c = 0; c < ncard_ && !pl.changed; ++c)
+            pl.changed = std::memcmp(next_.data() + foff_[(size_t) c], frame_.data() + foff_[(size_t) c],
+                                     (size_t) mcard_[(size_t) c] * 4) != 0;
+        pl.cover_after = cover_watch(true);
+        pl.ok = true;
+        return true;
+    }
+    void accept() {
+        std::swap(frame_, next_);
+        commit_frame();
         tok_seen_ = tok_miss_ = 0;
         since_ = 0;
-        if (changed) ++swaps_;   // the engine gathers only when a row moved, and the log line numbers those gathers
-        return changed;
+        ++swaps_;
+    }
+    // decline: the frame stands, but its counters start again so the same shortfall cannot ask twice in a row
+    void settle() {
+        tok_seen_ = tok_miss_ = 0;
+        since_ = 0;
+    }
+    // the share of the ids committed since the last update that fell outside the standing frame (-1: none yet)
+    double miss_now() const { return tok_seen_ > 0 ? (double) tok_miss_ / (double) tok_seen_ : -1.0; }
+
+    // Rebuild the frame from what is seen now. Reports the coverage of the watched ids (the prompt plus the
+    // generated window) before and after, and returns true when a card's rows actually changed - the only case in
+    // which the engine has anything to gather.
+    bool rebuild(double& cover_before, double& cover_after) {
+        cover_before = cover_after = -1.0;
+        Plan pl;
+        if (!plan(pl)) return false;
+        cover_before = pl.cover_before;
+        cover_after = pl.cover_after;
+        if (pl.changed) accept();
+        else settle();
+        return pl.changed;
     }
 
     // the frame's ids, in one flat list (card after card) - what a host test compares draft_index_ against
@@ -675,44 +749,105 @@ class Policy {
         std::fill(pmark_.begin(), pmark_.end(), 0);
         pepoch_ = 1;
     }
+    // Fill next_ with the four tiers, card by card (the order of each tier is made once, in init). False when a
+    // card's share cannot be filled exactly, which cannot happen while tier 4 walks the card's whole range.
+    bool pack_next() {
+        prompt_order();
+        if (++tepoch_ == INT32_MAX) {
+            std::fill(taken_.begin(), taken_.end(), 0);
+            tepoch_ = 1;
+        }
+        for (int c = 0; c < ncard_; ++c) {
+            const int lo = v0_[(size_t) c], hi = v1_[(size_t) c], cap = mcard_[(size_t) c];
+            int32_t* f = next_.data() + foff_[(size_t) c];
+            int k = 0;
+            // 1. what this conversation used, and no more than seen_frac of the card however hard it tries
+            const int seen_cap = std::min(cap, (int) ((double) cap * cfg_.seen_frac));
+            for (auto it = win_.rbegin(); it != win_.rend() && k < seen_cap; ++it) k = put(f, k, cap, lo, hi, *it);
+            for (int id : porder_) {
+                if (k >= seen_cap) break;
+                k = put(f, k, cap, lo, hi, id);
+            }
+            // 2. the base, counted rather than assumed: seen ids can be kana, so what tier 1 left is not base share
+            int held_base = 0;
+            for (int i = 0; i < k; ++i)
+                if (is_base(meta_.script[(size_t) f[i]])) ++held_base;
+            const int base_min = std::min(cap, (int) ((double) cap * cfg_.base_frac));
+            const std::vector<int32_t>& bs = base_seq_[(size_t) c];
+            for (size_t i = 0; i < bs.size() && held_base < base_min && k < cap; ++i) {
+                const int was = k;
+                k = put(f, k, cap, lo, hi, bs[i]);
+                if (k > was) ++held_base;   // bs holds only base ids, so every seat it gains is a base seat
+            }
+            // 3. the bands that stand up, in one walk of the card's band order: commonest first across scripts
+            const std::vector<int32_t>& bd = band_seq_[(size_t) c];
+            for (size_t i = 0; i < bd.size() && k < cap; ++i) {
+                const int id = bd[i];
+                if (!active_[(size_t) meta_.script[(size_t) id]]) continue;
+                k = put(f, k, cap, lo, hi, id);
+            }
+            // 4. the rows still free: this run's own draft vocabulary, then everything else on the card
+            for (int32_t id : seed_) {
+                if (k >= cap) break;
+                k = put(f, k, cap, lo, hi, id);
+            }
+            for (int id = lo; id < hi && k < cap; ++id) k = put(f, k, cap, lo, hi, id);
+            if (k != cap) return false;
+        }
+        return true;
+    }
+    // next_ is now the standing frame: the source rows follow it, its marks go live, and the bands it was packed
+    // for are remembered so the next change of language is visible as a change.
+    void commit_frame() {
+        for (int c = 0; c < ncard_; ++c) {
+            const int32_t* f = frame_.data() + foff_[(size_t) c];
+            const int base = v0_[(size_t) c];
+            for (int i = 0; i < mcard_[(size_t) c]; ++i) src_[(size_t) foff_[(size_t) c] + i] = f[i] - base;
+        }
+        if (++fepoch_ == INT32_MAX) {
+            std::fill(fmark_.begin(), fmark_.end(), 0);
+            fepoch_ = 1;
+        }
+        for (int32_t id : frame_) fmark_[(size_t) id] = fepoch_;
+        frame_active_ = active_;
+    }
     // the prompt's distinct ids by how often it says them; ties keep the order they first appeared in
     void prompt_order() {
         porder_ = pids_;
         std::stable_sort(porder_.begin(), porder_.end(),
                          [&](int a, int b) { return pcnt_[(size_t) a] > pcnt_[(size_t) b]; });
     }
-    // which bands stand up: the scripts of the prompt (with its counts) and of the generated window, each against its
-    // own threshold, and CJK punctuation riding along with han / kana
+    // which bands stand up: the scripts of the prompt and of the generated window, each against its own threshold,
+    // and CJK punctuation riding along with han / kana. The shares are kept as the text arrives (ph_hist_ /
+    // wh_hist_), so a detection costs kNScript rather than the length of the prompt.
     void detect() {
-        int hist[kNScript] = {};
-        long long total = 0;
-        for (int id : pids_) {
-            const int n = pcnt_[(size_t) id];
-            hist[(size_t) meta_.script[(size_t) id]] += n;
-            total += n;
-        }
-        for (int id : win_) ++hist[(size_t) meta_.script[(size_t) id]], ++total;
-        std::vector<uint8_t> now(kNScript, 0);
+        std::fill(now_.begin(), now_.end(), 0);
+        const long long total = ph_total_ + wh_total_;
         if (total > 0)
             for (int s = 0; s < kNScript; ++s) {
                 if (!is_bandable(s)) continue;
                 const double thr = active_[(size_t) s] ? cfg_.off : cfg_.on;
-                if ((double) hist[(size_t) s] / (double) total >= thr) now[(size_t) s] = 1;
+                if ((double) (ph_hist_[(size_t) s] + wh_hist_[(size_t) s]) / (double) total >= thr)
+                    now_[(size_t) s] = 1;
             }
-        if (now[(size_t) kHan] || now[(size_t) kKana]) now[(size_t) kCjkSymbol] = 1;
-        active_.swap(now);
+        if (now_[(size_t) kHan] || now_[(size_t) kKana]) now_[(size_t) kCjkSymbol] = 1;
+        active_.swap(now_);
     }
-    // how much of the watched set (the prompt's ids plus the generated window) the standing frame holds
-    double cover_watch() const {
+    // how much of the watched set (the prompt's ids plus the generated window) is held. By default by the standing
+    // frame; with candidate = true by the frame in next_, which is how plan() knows what an update would buy before
+    // it spends a byte on it. A member mark and epoch, so this is one walk rather than a vocabulary to clear.
+    double cover_watch(bool candidate = false) {
         long long n = 0, hit = 0;
-        std::vector<char> once;
         if (meta_.vocab == 0) return 0.0;
-        once.assign((size_t) meta_.vocab, 0);
+        if (++cepoch_ == INT32_MAX) {
+            std::fill(cmark_.begin(), cmark_.end(), 0);
+            cepoch_ = 1;
+        }
         auto count = [&](int id) {
-            if (id < 0 || id >= (int) meta_.vocab || once[(size_t) id]) return;
-            once[(size_t) id] = 1;
+            if (id < 0 || id >= (int) meta_.vocab || cmark_[(size_t) id] == cepoch_) return;
+            cmark_[(size_t) id] = cepoch_;
             ++n;
-            if (fmark_[(size_t) id] == fepoch_) ++hit;
+            if (candidate ? (taken_[(size_t) id] == tepoch_) : (fmark_[(size_t) id] == fepoch_)) ++hit;
         };
         for (int id : pids_) count(id);
         for (int id : win_) count(id);
@@ -724,14 +859,17 @@ class Policy {
     bool on_ = false;
     int ncard_ = 0;
     std::vector<int> v0_, v1_, mcard_, foff_;
-    std::vector<std::vector<std::vector<int32_t>>> by_script_;   // [card][script] ids, ascending
-    std::vector<int32_t> seed_;                                   // the startup draft vocabulary, ascending
+    std::vector<std::vector<int32_t>> base_seq_, band_seq_;   // [card] base ids, and band ids in rank order
+    std::vector<int32_t> seed_;                               // the startup draft vocabulary, ascending
     std::vector<int32_t> frame_, next_, src_;
-    std::vector<int> fmark_, taken_, pmark_, pcnt_;
+    std::vector<int> fmark_, taken_, pmark_, pcnt_, cmark_;
     std::deque<int32_t> win_;
     std::vector<int> pids_, porder_;
-    std::vector<uint8_t> active_, frame_active_;
-    int fepoch_ = 1, tepoch_ = 1, pepoch_ = 1;
+    std::vector<uint8_t> active_, frame_active_, now_;
+    int fepoch_ = 1, tepoch_ = 1, pepoch_ = 1, cepoch_ = 1;
+    long long ph_hist_[kNScript] = {}, wh_hist_[kNScript] = {};   // script share of the prompt / of the window
+    long long ph_total_ = 0, wh_total_ = 0;
+    bool gen_since_ = false, pass_open_ = false;
     long long tok_seen_ = 0, tok_miss_ = 0;
     int rounds_ = 0, since_ = 0;
     long long swaps_ = 0;

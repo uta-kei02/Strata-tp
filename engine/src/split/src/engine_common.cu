@@ -1538,7 +1538,8 @@ void Engine::dd_attach() {
 
 void Engine::dd_prompt(const std::vector<int>& tokens, bool fresh) {
     if (!dd_) return;
-    if (*dd_->set_prompt(tokens, fresh)) dd_want_ = true;   // the shape of the text, or its coverage, asked for rows
+    const char* why = dd_->set_prompt(tokens, fresh);   // the shape of the text, or its coverage, asked for rows
+    if (*why) dd_reason_ = why;   // a literal: it is still the reason at the next steady boundary
 }
 
 void Engine::dd_generated(const int* ids, int n) {
@@ -1549,17 +1550,29 @@ void Engine::dd_generated(const int* ids, int n) {
 void Engine::dd_boundary() {
     if (!dd_) return;
     dd_->round();   // the cooldown counts rounds, so a chatty run cannot repack on every one of them
-    if (!dd_want_ && !dd_->decode_says_update()) return;
-    const std::string scripts = dd_->active_names();   // read before the rebuild, which is what moves the bands
-    double before = -1.0, after = -1.0;
-    const bool changed = dd_->rebuild(before, after);
-    dd_want_ = false;   // asked for or not, the frame was re-chosen now: its counters reset with it
-    if (changed && !dd_swap(scripts, before, after)) dd_.reset();   // dd_swap said why, and put the rows back
+    const char* reason = dd_reason_;
+    dd_reason_ = "";
+    const bool asked = *reason != '\0';
+    if (!asked && !dd_->decode_says_update()) return;
+    const std::string scripts = dd_->active_names();   // read before the pack, which is what moves the bands
+    const double miss = dd_->miss_now();
+    dd::Policy::Plan pl;
+    if (!dd_->plan(pl)) { dd_->settle(); return; }
+    // A prompt, or a language that changed, is worth the rows on its own. A decode complaint is not: the seen tier
+    // alone can cover 96% -> 97% forever, and every one of those moves 96 KB of index and the head bytes of every
+    // card. So a decode may only move rows when the coverage they buy clears gain_min.
+    const double gain =
+        (pl.cover_before >= 0.0 && pl.cover_after >= 0.0) ? pl.cover_after - pl.cover_before : 0.0;
+    const bool worth = pl.changed && (asked || pl.scripts_changed || gain >= dd_->cfg().gain_min);
+    if (!worth) { dd_->settle(); return; }   // counters re-armed, no byte moved, no line printed
+    dd_->accept();
+    if (!dd_swap(scripts, asked ? reason : "decode", pl.cover_before, pl.cover_after, miss)) dd_.reset();
 }
 
 // Move the frame: the bytes first, then the tables, then the one line. False means the policy is done with - the rows
 // are back where they were, the tables with them, and the run continues as the one that never set the knob.
-bool Engine::dd_swap(const std::string& scripts, double cover_before, double cover_after) {
+bool Engine::dd_swap(const std::string& scripts, const char* reason, double cover_before, double cover_after,
+                        double miss) {
     const bool vfy = dd::knobs().verify;
     const std::vector<int> was_vocab = mtp_->vocab;   // the rows as they stand, so a failure can be undone exactly
     int prev = -1;
@@ -1731,12 +1744,14 @@ bool Engine::dd_swap(const std::string& scripts, double cover_before, double cov
     for (int c = 0; c < NCARD; ++c)
         per += (c ? "+" : "") + std::to_string(dd_->m_card(c));
     char cb[8] = "n/a", ca[8] = "n/a";   // a run that has watched no ids yet has no coverage to report
+    char ms[8] = "n/a";                  // a round that has committed no token yet has no miss rate to report
     if (cover_before >= 0.0) std::snprintf(cb, sizeof cb, "%.1f", cover_before * 100.0);
     if (cover_after >= 0.0) std::snprintf(ca, sizeof ca, "%.1f", cover_after * 100.0);
+    if (miss >= 0.0) std::snprintf(ms, sizeof ms, "%.1f", miss * 100.0);
     std::fprintf(stderr,
-                 "fnx: mtp: dyn_draft: swap #%lld M_card=%s scripts=%s cover_before=%s%% -> after=%s%% gather_us=%.0f "
-                 "verify=%s%c",
-                 dd_n_, per.c_str(), scripts.c_str(), cb, ca, gather_us, vfy ? "ok" : "off", 10);
+                 "fnx: mtp: dyn_draft: swap #%lld M_card=%s scripts=%s cover_before=%s%% -> after=%s%% reason=%s "
+                 "miss=%s%% gather_us=%.0f verify=%s%c",
+                 dd_n_, per.c_str(), scripts.c_str(), cb, ca, reason, ms, gather_us, vfy ? "ok" : "off", 10);
     if (prev >= 0) cudaSetDevice(prev);
     return true;
 }

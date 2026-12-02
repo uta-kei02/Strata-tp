@@ -1411,8 +1411,7 @@ std::shared_ptr<dd::Policy> mtp_dyn(const Model& m, std::vector<int>& vocab, std
     for (int c = 0; c < NCARD; ++c) ranges[(size_t) c] = {m.cards[c].v0, m.cards[c].v1};
     auto p = std::make_shared<dd::Policy>();
     if (!p->init(meta, cfg, ranges, vocab, why)) return off(why);
-    double before = -1.0, after = -1.0;
-    p->rebuild(before, after);   // the start-up frame: this run's draft vocabulary first, then the ids its card holds
+    p->prime();   // the rows the draft head is about to load, named: no swap, because no byte has to move
     if ((int) p->flat().size() <= 0) return off("the frame has no rows at all");
     vocab.assign(p->flat().begin(), p->flat().end());
     for (int c = 0; c < NCARD; ++c) {
