@@ -7,9 +7,11 @@
 # Numbers only where a number is asked for. A "#" at the start of a line, and " # ..." after a value, are comments.
 #
 # The knobs below are the ones of app 0.2.24 / engine 0.1.72. install.sh writes a copy of this file for your box:
-# it measures the PCIe path and the memory bandwidth of every card, decides which cards are worth decoding with and
-# which one becomes the booster, and fills in what it decided (--preset upstream leaves every optional line
-# commented out instead, which is the upstream run on the same hardware).
+# it measures the memory bandwidth of every card and the PCIe path each one really has (the slot and the bridge
+# above the card count, not just what the card answers), decides which cards are worth decoding with - on bandwidth,
+# because decoding reads the weights out once per token - and which one becomes the booster, and fills in what it
+# decided (--preset upstream leaves every optional line commented out instead, which is the upstream run on the same
+# hardware).
 
 # ---------------------------------------------------------------- the mix that has run longest (recommended)
 #   MOE_WSHARE = 1                     Phase 9: decode one expert weight block once per window
@@ -37,7 +39,14 @@ GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1
                               # decodes alone (strata-split-1, no collective and no libnccl at all) while the other
                               # holds the expert tier and takes the Prefill traffic. That is the placement two
                               # unlike cards - neither of which holds the model by itself - are best used for.
-#L2_GIB         =             # GiB the L2 tier may hold; empty = the engine sizes it from the free VRAM it finds
+                              # install.sh picks the faster-memory card for the decoding and only falls back to the
+                              # roomier one when the fast card is under 8 GiB while another has 16 GiB or more. Name
+                              # both indexes yourself to get the other way round (the big card decoding, long ctx).
+                              # L2_PF then follows the PCIe width: the booster prefills only while its link is the
+                              # wider one, otherwise the L1 card prefills for itself and L2 is decode warehouse only.
+#L2_GIB         =             # GiB the L2 tier may hold; unset = the engine default of 8.0 GiB. install.sh raises it
+                              # from the booster's own VRAM (0.8 x GiB - 2, floor 8) only when that beats 8 GiB:
+                              # a 22 GB booster gets L2_GIB = 15, a 12 GB one is left at the engine default.
 #L2_RESERVE_GIB =             # GiB left free on the L2 card
 PORT            = 8080        # OpenAI-compatible endpoint port
 HOST            = 127.0.0.1   # 0.0.0.0 to answer the whole LAN
@@ -52,7 +61,10 @@ MEM_CAP_GIB     = 32          # memory ceiling for the process group [GiB] -> cg
 CPU_PCT         = 50          # CPU ceiling [%] -> cgroup CPUQuota, and FNX_CPU_THREADS when no cgroup is in charge
 VRAM_PCT        = 100         # share of one card's MAX VRAM the resident experts may take [%] -> FNX_VRAM_PCT
 #VRAM_RESERVE   =             # GiB per card left for the KV cache and workspace -> FNX_VRAM_RESERVE_GIB.
-                              # unset = 15.2 GiB split over the cards (2 -> 7.60, 3 -> 5.07, 4 -> 3.80)
+                              # unset = 15.2 GiB split over the cards (2 -> 7.60, 3 -> 5.07, 4 -> 3.80), capped at
+                              # 40 % of the smallest card the run touches (floor 2 GiB): one 12 GB card becomes
+                              # 4.78, not 15.20, because a promise the card cannot keep stops the pre-flight and
+                              # empties the engine's expert budget (free VRAM minus this reserve).
 #HOST_RAM_GIB   =             # GiB of expert tables the engine keeps in host RAM -> FNX_EXPERT_RAM_GIB. unset = derived
 MLOCK_MAX_GIB   = 8           # RLIMIT_MEMLOCK ceiling [GiB] for the weight tables (0 = leave ulimit alone)
 MEM_SWAP_MAX    = 8           # cgroup MemorySwapMax [GiB] - a per-swap ceiling, not RAM + swap; 0 = no swap

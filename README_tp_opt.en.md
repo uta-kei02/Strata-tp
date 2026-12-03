@@ -84,21 +84,23 @@ measured link in its `p2p:` line).
 
 | What | Where it comes from | Formula |
 |---|---|---|
-| PCIe ceiling per card | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`; a card that does not answer is filled from `/sys/bus/pci/devices/<bdf>/max_link_speed` and `max_link_width` | one-way GB/s = lanes x per-generation coefficient (Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`). `--check` prints `PCIe Gen5x16 (~63.0 GB/s)`, and adds `running Gen4x16 (...)` when the link currently sits lower |
+| Effective PCIe ceiling per card | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`; a card that does not answer is filled from `/sys/bus/pci/devices/<bdf>/max_link_speed` and `max_link_width`. The **bridge or root port above the card is read as well**, because a wide card wired into a narrow slot only ever gets the slot | one-way GB/s = lanes x per-generation coefficient (Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`). **Generation and lane count are minimised separately**, so a card answering x16 behind a x4 slot is scored at x4. `--check` prints `PCIe Gen5x16 (~63.0 GB/s)`, adds `running Gen4x16 (...)` when the link currently sits lower, and `, slot-limited Gen3x4 (~3.9 GB/s)` when the wiring behind the card is narrower than the card |
 | VRAM memory bandwidth per card | `python3` + `ctypes` on `libcuda.so.1`, `cuDeviceGetAttribute` (`MEMORY_CLOCK_RATE` = 36, `GLOBAL_MEMORY_BUS_WIDTH` = 37). Zero bytes allocated, no context created | GB/s = effective clock x bus width / 8 x 2. A card that answers nothing stays blank, and **the planner fills it with the mean of the others** so an unknown never quietly loses |
 
 Overrides: `STRATA_TP_MEM_BW="0:616.0,1:448.0"` (supply the numbers directly) and
-`STRATA_TP_NO_CUDA_PROBE=1` (skip the CUDA probe). Mock environments and a missing driver fall
-back on their own.
+`STRATA_TP_NO_CUDA_PROBE=1` (skip the CUDA probe), and `STRATA_TP_PCI_SYSFS=<dir>` (read the PCI tree
+somewhere else). Mock environments and a missing driver fall back on their own.
 
 **How `auto` decides** (`--check` prints the score breakdown on one line):
 
 | Decision | Rule |
 |---|---|
-| L1 (decoding) group | cards are grouped by the same family with VRAM within 15 %, and each group is scored as **total VRAM (GiB) x total memory bandwidth (GB/s)** (unknown bandwidth filled with the mean), plus **+25 %** when every pair is NVLink. The best group decodes. Because the multiplication uses group totals, a single fast-memory card with little VRAM cannot beat a pair or a big card |
+| L1 (decoding) group | cards are grouped by the same family with VRAM within 15 %, and each group is scored on **total memory bandwidth (GB/s)** (unknown bandwidth filled with the mean), plus **+25 %** when every pair is NVLink. The best group decodes. **Bandwidth, not VRAM, is the primary key**: decoding reads the weights out once per token, so the token rate is set almost entirely by VRAM bandwidth. Lanes add when cards are pooled, so a pair of the same family normally outruns a single card (2080 Ti 616 GB/s x2 with NVLink = 1540, against a lone 5070 at 672) |
 | leftover -> booster | of the cards left over, the **widest PCIe link** becomes `L2_GPU` (expert tier + Prefill) |
 | mode | a group of two or more plus a spare -> `tp+booster` (2), a group alone -> `tp` (1/3), two cards of different families -> `l1+booster` (4), one card or a box where splitting buys nothing -> `single` |
-| `L2_PF` follows the machine | when the booster's PCIe is **narrower** than the decode pool average, `L2_PF = 0` and the reason is printed (the round trip would cost more than the compute it saves). When it is **wider**, `L2_PF = 1` (the ratio is printed at 1.5x or more). If one side cannot be read, it stays `1` and says so |
+| `L2_PF` follows the machine | the comparison uses the **effective** link width. When the booster is **narrower than or equal to** the decode pool, `L2_PF = 0` and the reason is printed (the round trip would cost more than the compute it saves; with one L1 card that card prefills for itself and the booster is left alone as the decode warehouse). When it is **wider**, `L2_PF = 1` (the ratio is printed at 1.5x or more). If one side cannot be read, it stays `1` and says so |
+| capacity floor for `l1+booster` | one card alone has to hold the dense weights plus the KV cache, so when the fastest-memory card is **under 8 GiB** and another card has **16 GiB or more**, that big card takes the decoding instead and `plan:` says so in parentheses. The other way round, the big card decoding to win a long context, is yours with `--gpus` / `--l2-gpu` |
+| expert tier size `L2_GIB` | written from the booster's VRAM (`0.8 x GiB - 2`, floor 8 GiB) **only when that beats 8 GiB** (a 22 GB card gets `L2_GIB = 15`); otherwise nothing is written and the engine keeps its own 8.0 GiB |
 | what lands in the conf | `--preset recommended` (the default) fills `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 x cards` (16384..131072). `L2_2Q` stays **off by default** (opt-in). `--preset upstream` fills nothing, which is exactly upstream behaviour |
 
 **Naming a mode**: `--mode tp|tp+booster|l1+booster|single` forces one. A mode a person named
@@ -106,6 +108,31 @@ explicitly that this card count cannot serve is a stop with **`rc 3`** (`--mode 
 `--mode tp+booster` with no spare). `--mode auto`, the default, only warns and still runs the
 toolchain diagnosis and writes the config. The numbered choice appears in a TTY only, with Enter
 taking the recommendation; `--yes`, `--check`, `--dry-run` and piped runs never wait.
+
+**Two boxes measured** (what `--check` actually prints):
+
+```text
+# three cards (5070 12 GB / 672 GB/s / Gen5x16 plus 2080 Ti 22 GB x2 / 616 GB/s each / NVLink, Gen3x4 slots)
+mode: tp+booster        GPUS = 1,2   L2_GPU = 0   L2_PF = 1
+why:  pool[1,2] score 1540 = 1232.0 GB/s VRAM bandwidth with +25% NVLink, 44.0 GiB
+      L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.94 GB/s)
+
+# two cards (5070 12 GB / 672 GB/s / Gen5x16 plus 2080 Ti 22 GB / 616 GB/s / Gen3x4)
+mode: l1+booster        GPUS = 0     L2_GPU = 1   L2_PF = 0   L2_DEC = 1   L2_GIB = 15
+why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
+      L2_PF would be 0: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
+      so prefill stays on the L1 cards
+```
+
+That two-card shape puts a **new architecture on L1 (`sm_120`) beside an old one on L2 (`sm_75`)**.
+The engine reads the L2 capability but never branches on it: `engine/src/split/src/l2_offload.cu:1782`
+records it and `engine/src/split/src/l2_offload.cu:1982` only prints it, and `l2_offload.cu`,
+`l2_dec.cu`, `l2_pf.cu` and `l2_q2_core.hpp` hold no `FNX_ARCH` branch at all - the arena budget comes
+from the booster's own free VRAM. The build floors at the **oldest** capability while shipping the
+newer one as real SASS, so both cards run with no JIT. Flooring at `sm_75` does mean
+the optimisations gated on `sm_80` or newer stay off on the 5070 too
+(`engine/src/split/src/kernels.cu:1496`, `attn_prompt_i8.cuh:17`, `gdn_tc_prompt.cuh:12`): keeping
+the old card is the safe side of that trade, and a run that leaves the old card at home gets them back.
 
 `run.sh` uses the same planner: one `GPUS` entry plus an `L2_GPU` resolves `strata-split-1`, and
 `--check` / `--dry-run` / a real start all work on a box with no `libnccl.so`.
@@ -137,7 +164,8 @@ What is needed:
 | which executables to build | how many cards the placement gives the pool | `-DSTRATA_SPLIT_CARDS=2`; one L1 card gives `=1` and `strata-split-1` (combine with `--cards "1;2"`) |
 | how many jobs | `MemAvailable` (one nvcc / g++ process peaks near 3 GiB) and `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`. Free RAM decides, not total RAM, so the desktop and a running server keep breathing; an explicit `--jobs N` always wins |
 | memory limits | total RAM, current available, `ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
-| VRAM reserve | the free VRAM per card, what is left for the KV cache | `VRAM_RESERVE` (7.60 with 2 cards / 5.07 with 3 / 3.80 with 4 GiB) |
+| VRAM reserve | the free VRAM per card and **the real size of the smallest card in view** (`GPUS` plus `L2_GPU`) | `VRAM_RESERVE = min(15.2 / cards, 0.40 x the smallest card in GiB)`, floor 2 GiB. 7.60 with two 24 GB cards / 5.07 with 3 / 3.80 with 4, and **4.78 for one 12 GB card**: the old per-card-count figure of 15.20 would overflow a 12 GB card. When the cap bites, `--check` says why on two lines |
+| expert tier `L2_GIB` | the booster's VRAM (`0.8 x GiB - 2`, floor 8 GiB) | written only when it beats 8 GiB (22 GB -> `L2_GIB = 15`); otherwise the engine default of 8.0 GiB stands |
 | CPU limits | thread count and whether cgroup works | `CPU_PCT`, `USE_CGROUP = auto` |
 
 The `MISSING` lines of `--check` say in one line what is absent and which command installs it.
@@ -523,7 +551,7 @@ tracked by git** (`.gitignore`). They are absent from a fresh tree, so the build
 ## Where the changes are
 
 - `scripts/tp/tp_common.sh` - shared GPU / NCCL / cgroup / memory resolution (`tp_find_nccl()` stops looking when `NCCL_LIB=none`)
-  - bandwidth and roles: `tp_pcie_rows()` / `tp_pcie_sysfix()` (PCIe generation and width -> GB/s), `tp_mem_bw_rows()` (VRAM bandwidth from CUDA attributes only), `tp_role_rows()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()` (group scoring, mode choice, automatic `L2_PF`), `tp_jobs_auto()` (jobs from free RAM), `tp_resolve_model()` (a split GGUF set inside `--model <dir>`)
+  - bandwidth and roles: `tp_pcie_chain()` / `tp_pcie_eff()` (the card's own `max_link_*` minimised, per field, against the bridge above it -> effective PCIe), `tp_pcie_rows()` / `tp_pcie_sysfix()` / `tp_pcie_label()` (generation and width -> GB/s, plus the `slot-limited` label), `tp_mem_bw_rows()` (VRAM bandwidth from CUDA attributes only), `tp_role_rows()` / `tp_role_units()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()` (**memory-bandwidth-first** group scoring, mode choice, automatic `L2_PF`, the capacity floor), `tp_vram_reserve_gib()` (the reserve from the card count and the smallest card in view), `tp_jobs_auto()` (jobs from free RAM), `tp_resolve_model()` (a split GGUF set inside `--model <dir>`)
 - `scripts/tp/install.sh` - diagnosis, `strata-tp.conf` generation, cmake assembly, venv, `--deploy`
 - `scripts/tp/run.sh` - priority resolution, preflight, cgroup, run config generation, starting the server
 - `scripts/tp/run.sh --print-systemd` - a `systemd --user` unit on stdout (registers nothing, starts nothing, writes no file)

@@ -358,8 +358,16 @@ if [ -z "$HOST_RAM_GIB" ]; then
     if [ "$HOST_RAM_GIB" -lt 6 ]; then HOST_RAM_GIB=6; fi
 fi
 if [ -z "$VRAM_RESERVE" ]; then
-    # 15.2 GiB of per-card headroom for the KV cache and workspace, split over the tensor-parallel cards.
-    VRAM_RESERVE="$(awk -v c="$CARDS" 'BEGIN { printf "%.2f", 15.2 / c }')"
+    # 15.2 GiB of per-card headroom for the KV cache and workspace, split over the tensor-parallel cards. That
+    # share is written for a pool of big cards; a run that touches a smaller card cannot promise it, and a promise
+    # the card cannot keep hurts twice - the pre-flight below stops a run that would have fit (rc 61), and the
+    # engine's own expert budget, free VRAM minus this reserve (engine/src/split/src/model.cpp:1780-1793), lands
+    # at zero. So the smallest card the run can see caps the promise at 40 % of itself, floor 2 GiB.
+    MIN_VRAM_MIB="$(tp_gpu_rows 2>/dev/null | awk -F'|' -v list="$GPUS_EFF" '
+        BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
+        want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
+        END { print m + 0 }')"
+    VRAM_RESERVE="$(tp_vram_reserve_gib "$CARDS" "${MIN_VRAM_MIB:-0}")"
 fi
 # The worker budget keeps CARDS + 2 CPUs away from the quota: the barrier-synced workers, one manager thread per card
 # and the CUDA/server threads all live inside the same ceiling, and a worker count that fills the quota exactly ends

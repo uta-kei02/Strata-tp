@@ -79,25 +79,53 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 
 | 測るもの | 取得元 | 計算式 |
 |---|---|---|
-| PCIe の上限帯域 | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`（答えが無い card は `/sys/bus/pci/devices/<bdf>/max_link_speed` と `max_link_width` で補完） | 片方向 GB/s = レーン数 × 世代係数（Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`）。`--check` には `PCIe Gen5x16 (~63.0 GB/s)` と出し、現在の Gen が落ちていれば `running Gen4x16 (...)` を添える |
+| PCIe の**実効**上限帯域 | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`（答えが無い card は `/sys/bus/pci/devices/<bdf>/max_link_speed` と `max_link_width` で補完）。さらに**その card の上の bridge / root port の `max_link_speed` と `max_link_width` も読む** | 片方向 GB/s = レーン数 × 世代係数（Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`）。**gen と レーン数は別々に最小値**を取る（card が x16 を答えでも slot が x4 なら x4）。`--check` には `PCIe Gen5x16 (~63.0 GB/s)` と出し、現在の Gen が落ちていれば `running Gen4x16 (...)`、配線が card より細ければ `, slot-limited Gen3x4 (~3.9 GB/s)` を添える |
 | VRAM のメモリ帯域 | `python3` と `ctypes` で `libcuda.so.1` の `cuDeviceGetAttribute`（`MEMORY_CLOCK_RATE` = 36、`GLOBAL_MEMORY_BUS_WIDTH` = 37）。VRAM 確保 0 B・context 作成なし | GB/s = 実効クロック × バス幅 / 8 × 2。未取得の card は空のままにし、**planner はそこを不利にしないよう他 card の平均で埋める** |
 
 取得を上書き・停止する environment: `STRATA_TP_MEM_BW="0:616.0,1:448.0"`（推定値を直接与える）、
-`STRATA_TP_NO_CUDA_PROBE=1`（CUDA probe を飛ばす）。driver 非同梱・モック環境では自動でフォールバックします。
+`STRATA_TP_NO_CUDA_PROBE=1`（CUDA probe を飛ばす）、`STRATA_TP_PCI_SYSFS=<dir>`（`/sys/bus/pci/devices` の読み替え）。
+driver 非同梱・モック環境では自動でフォールバックします。
 
 **`auto` の選び方**（score の内訳は `--check` に 1 行で出ます）:
 
 | 判定 | 内容 |
 |---|---|
-| L1（Decode 主力）グループ | 同一 family かつ VRAM 差 15% 以内でグループ化し、**グループ合計 VRAM(GiB) × 合計メモリ帯域(GB/s)**（帯域不明は平均で補完）、全ペア NVLink なら **+25%**。最大スコアのグループが L1。単体帯域だけ高く VRAM の小さい card が 2 枚組や大容量組に勝たないよう、掛算は必ずグループ合計で行う |
+| L1（Decode 主力）グループ | 同一 family かつ VRAM 差 15% 以内でグループ化し、**グループ合計メモリ帯域(GB/s)**（帯域不明は平均で補完）が最大なグループが L1。全ペア NVLink なら **+25%**。**VRAM ではなく帯域が主キー**（Decode は token ごとに重みを読み切るため、演算速度はほぼ VRAM 帯域で決まる）。枚数が増えると同じ family の帯域は単純加算なので、2 枚組は 1 枚の単体帯域を普通に上回る（2080 Ti 616 GB/s ×2 + NVLink = 1540 > 5070 672） |
 | 残余 → ブースター | L1 の残りの card のうち **PCIe の最も太い 1 枚**を `L2_GPU`（expert 枠 + Prefill）へ |
 | モード | 2 枚以上のグループ + 残余 → `tp+booster`（②）、グループのみ → `tp`（①/③）、家族の違う 2 枚 → `l1+booster`（④）、1 枚だけ・split が買わない箱 → `single` |
-| `L2_PF` の自動切替 | ブースターの PCIe が decode pool 平均より**細い**なら `L2_PF = 0`（理由を `--check` に印字。Prefill を流す往復が演算の節約より高いため）。**太い**なら `L2_PF = 1`（1.5 倍以上のときは倍率も印字）。片側が読めないときは `1` のまま「読めない」旨を出す |
+| `L2_PF` の自動切替 | **実効** PCIe で比べる。ブースターが decode pool より**細いか同じ**なら `L2_PF = 0`（理由を `--check` に印字。Prefill を流す往復が演算の節約より高いため。1 枚 L1 なら L1 自身が Prefill を担い、L2 は Decode 倉庫に専念する）。**太い**なら `L2_PF = 1`（1.5 倍以上のときは倍率も印字）。片側が読めないときは `1` のまま「読めない」旨を出す |
+| `l1+booster` の容量床 | 1 枚 L1 では dense 重み + KV cache を 1 枚で抱えるため、帯域最速の card が **8 GiB 未満**で他に **16 GiB 以上**があれば、その大容量 card を L1 へ逃がす（理由を `plan:` 行にかっこりで添える）。逆向き（大容量 card を L1 にして long ctx を稼ぐ）は `--gpus` / `--l2-gpu` で明示指定できる |
+| L2 の expert 枠 | `L2_GIB` は既定で**書き込まない**（エンジン既定 8.0 GiB）。ブースターの VRAM から使えそうな枠（`0.8 × GiB − 2`、床 8 GiB）が 8 GiB より大きいときだけ conf へ書く（22 GB card なら 15） |
 | conf へ書く推奨値 | `--preset recommended`（既定）は `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 × 枚数`（16384..131072）を自動で埋める。`L2_2Q` は**常に既定 off**（opt-in）。`--preset upstream` は何も埋めず、conf のコメントアウト＝本家同一挙動 |
 
 **モード指定と対話**: `--mode tp|tp+booster|l1+booster|single` で強制します。明示した mode がその枚数で
 成立しない場合は **`rc 3` で止めます**（`--mode tp` に 1 枚しか無い、`--mode tp+booster` に余りが無い 等）。
 `--mode auto`（既定）は判定できないときでも warn して toolchain 診断と conf 生成は続けます。
+
+**実測例（`--check` が実際に出す 2 箱）**:
+
+```text
+# 3 枚（5070 12 GB / 672 GB/s / Gen5x16 ＋ 2080 Ti 22 GB ×2 / 各 616 GB/s / NVLink、Gen3x4 スロット）
+mode: tp+booster        GPUS = 1,2   L2_GPU = 0   L2_PF = 1
+why:  pool[1,2] score 1540 = 1232.0 GB/s VRAM bandwidth with +25% NVLink, 44.0 GiB
+      L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.94 GB/s)
+
+# 2 枚（5070 12 GB / 672 GB/s / Gen5x16 ＋ 2080 Ti 22 GB / 616 GB/s / Gen3x4）
+mode: l1+booster        GPUS = 0     L2_GPU = 1   L2_PF = 0   L2_DEC = 1   L2_GIB = 15
+why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
+      L2_PF would be 0: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
+      so prefill stays on the L1 cards
+```
+
+この 2 枚構成は **L1 が新 arch（`sm_120`）・L2 が旧 arch（`sm_75`）** の逆アーキテクチャです。エンジンは L2 側の
+capability を読むだけで分岐しません（`engine/src/split/src/l2_offload.cu:1782` で記録し、
+`engine/src/split/src/l2_offload.cu:1982` の 1 行ログに出すだけ。`l2_offload.cu` / `l2_dec.cu` /
+`l2_pf.cu` / `l2_q2_core.hpp` に `FNX_ARCH` 分岐は 1 本も無く、アリーナ容量も L2 自身の空きから決まります）。
+build 対象は**触る card の中最古**（`sm_75`）に床を置いて `sm_120` を本物 SASS で同梱するので、両 card が
+JIT なしで動きます。
+ただし床が `sm_75` であることは、`sm_80` 以上で有効な最適化（`engine/src/split/src/kernels.cu:1496`、
+`attn_prompt_i8.cuh:17`、`gdn_tc_prompt.cuh:12`）が 5070 側でも働かないことを意味します。旧 card を残すための
+安全側選択であり、5070 だけで動かす構成（`--mode single`）ではこれらの最適化が復活します。
 TTY の対話でのみ、成立する配置を番号で選べます（Enter = 推奨）。`--yes` / `--check` / `--dry-run` /
 パイプ実行では待ちません。
 
@@ -128,7 +156,8 @@ TTY の対話でのみ、成立する配置を番号で選べます（Enter = �
 | ビルド対象 executables | 役割配置が決めた pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（1 枚 L1 なら `=1` の `strata-split-1`。`--cards "1;2"` で併せ持ち） |
 | 並列数 | `MemAvailable`（nvcc / g++ 1 本 ≈ 3 GiB）と `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`。総 RAM ではなく**空き RAM** が決めるので机を止めない。明示 `--jobs N` が最優先 |
 | メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
-| VRAM 予約 | 1 枚あたりの空きから KV に残す分 | `VRAM_RESERVE`（2 枚で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB） |
+| VRAM 予約 | 1 枚あたりの空きから KV に残す分。**view に入る最小 card の実容量も入力**（`GPUS` ＋ `L2_GPU` が対象） | `VRAM_RESERVE = min(15.2 / 枚数, 0.40 × 最小 card の GiB)`、床 2 GiB。2 枚 24 GB で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB、**1 枚 12 GB なら 4.78 GiB**（枚数だけの旧値 15.20 は 12 GB card を溢れさせる）。枠が効いたときは `--check` に理由を 2 行添える |
+| L2 の expert 枠 `L2_GIB` | ブースターの VRAM（`0.8 × GiB − 2`、床 8 GiB） | 8 GiB を超えるときだけ書く（22 GB → `L2_GIB = 15`）。書かない場合はエンジン既定 8.0 GiB |
 | CPU 上限 | thread 数と cgroup の可否 | `CPU_PCT`、`USE_CGROUP = auto` |
 
 `--check` の `MISSING` 行は「何が無く、どのコマンドで入るか」を 1 行で出します。判定コード:
@@ -487,7 +516,7 @@ clone 直後のツリーには無いので、`install.sh` のビルドか `--dep
 ## 変更の所在
 
 - `scripts/tp/tp_common.sh` - GPU / NCCL / cgroup / メモリの共通解決（`tp_find_nccl()` は `NCCL_LIB=none` で探索を切れる）
-  - 帯域と役割: `tp_pcie_rows()` / `tp_pcie_sysfix()`（PCIe gen・幅 → GB/s）、`tp_mem_bw_rows()`（`libcuda.so.1` の属性のみで VRAM 帯域）、`tp_role_rows()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()`（グループ score・モード選択・`L2_PF` 自動）、`tp_jobs_auto()`（空き RAM 基準の並列数）、`tp_resolve_model()`（`--model <dir>` の分割 GGUF 解決）
+  - 帯域と役割: `tp_pcie_chain()` / `tp_pcie_eff()`（card 自身の `max_link_*` と**上位 bridge のそれを別々に最小化**して実効 PCIe）、`tp_pcie_rows()` / `tp_pcie_sysfix()` / `tp_pcie_label()`（gen・幅 → GB/s と `slot-limited` 表示）、`tp_mem_bw_rows()`（`libcuda.so.1` の属性のみで VRAM 帯域）、`tp_role_rows()` / `tp_role_units()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()`（**メモリ帯域優先**のグループ score・モード選択・`L2_PF` 自動・容量床ガード）、`tp_vram_reserve_gib()`（枚数と view 最小 card から予約量を決める）、`tp_jobs_auto()`（空き RAM 基準の並列数）、`tp_resolve_model()`（`--model <dir>` の分割 GGUF 解決）
 - `scripts/tp/install.sh` - 診断・`strata-tp.conf` 生成・cmake 組み立て・venv・`--deploy`
 - `scripts/tp/run.sh` - 優先順位解決・事前検査・cgroup・run config 生成・サーバー起動
 - `scripts/tp/run.sh --print-systemd` - `systemd --user` の unit 雛形を stdout へ（登録・起動・ファイル書き込みなし）

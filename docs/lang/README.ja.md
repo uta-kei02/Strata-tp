@@ -58,14 +58,16 @@ nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパス�
   コードに書いていません）。NVLink の P2P direct exchange、RCCL（標準パス・conda・pip の `nvidia-nccl-cu*` から
   自動探索）、CPU Hybrid TP の待機を `futex park` に切り替える経路を持ちます。
 - **実測した帯域から役割を決める**（推測で並べ替えない）- 各カードの PCIe 上限（`pcie.link.gen.max` ×
-  `link.width.max`、query が空なら `/sys/bus/pci/.../max_link_*` で補完）と VRAM の理論メモリ帯域
-  （`cuDeviceGetAttribute` の memory clock / bus width。GPU メモリを 1 B も確保しない）を 1 つのスコアにまとめます
-  （グループ合計 VRAM × 合計メモリ帯域 ＋ NVLink が実在するならボーナス）。これで単体帯域だけ高い小容量カードが
-  大容量ペアに誤勝利せず、Prefill は booster 側の link が decode プールより太いときだけ渡されます（細いと
-  `L2_PF` は自動的に 0 になり、理由も印字されます）。
+  `link.width.max`、query が空なら `/sys/bus/pci/.../max_link_*` で補い、**上位 bridge の値も gen・幅それぞれで
+  最小化**する。太いカードを x4 の slot に差せば手に入る幅は x4 だから）と VRAM の理論メモリ帯域
+  （`cuDeviceGetAttribute` の memory clock / bus width。GPU メモリを 1 B も確保しない）で役割を決めます。
+  Decode 集団は **グループ合計メモリ帯域**が最大のグループ（VRAM は同点のときだけ効き、NVLink が実在すればボーナス）。
+  Decode は token ごとに重みを読み切るためです。だから同一 family の 2 枚組は単体の速い 1 枚より上で、1 枚が全部を
+  担う mode では速くても極端に小さいカードが大容量へ譲ります。Prefill は booster 側の link が decode プールより
+  太いときだけ渡されます（細いと `L2_PF` は自動的に 0 になり、理由も印字されます）。
 - **異種 2 枚 = 1 枚で単独 decode ＋ ブースター（`strata-split-1`）** - `STRATA_SPLIT_CARDS=1` がビルドできるため、
-  容量・メモリ帯域の大きい 1 枚がリングなし（collective ライブラリ不要＝`libnccl.so` の無い箱でも起動）でモデルを
-  丸ごと担い、余力の 1 枚が expert 枠と Prefill を持ちます。2 枚で異種のときの既定が `l1+booster` で、既存の L2 系
+  メモリ帯域の速い 1 枚がリングなし（collective ライブラリ不要＝`libnccl.so` の無い箱でも起動）でモデルを
+  丸ごと担い、余力の 1 枚が expert 枠を持ちます（link が太いときだけ Prefill もそこへ流れる）。2 枚で異種のときの既定が `l1+booster` で、既存の L2 系
   スイッチはそのまま使えます。
 - **余力の 1 枚を L2 = エキスパート専用枠として追加する階層化** - 同種 2 枚で TP を組んだとき、別世代の 1 枚を expert
   専用に切り、Prefill の加算項はそちらの命令幅（`sm_120 HMMA.16816`）で、Decode の arena 分はそこで演算します。参考環境（改造 RTX 2080 Ti 22GB `sm_75` x2 +

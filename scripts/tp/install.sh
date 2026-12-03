@@ -156,10 +156,10 @@ STOP=""   # the code --check reports: the first thing that would stop a real ins
 PCI_ROWS="$(tp_pcie_rows || true)"
 MBW_ROWS="$(tp_mem_bw_rows || true)"
 pcie_for() {
-    local want="$1" i b gen wid cgen cwid
-    while IFS='|' read -r i b gen wid cgen cwid; do
+    local want="$1" i b gen wid cgen cwid egen ewid
+    while IFS='|' read -r i b gen wid cgen cwid egen ewid; do
         [ "$i" = "$want" ] || continue
-        tp_pcie_label "$gen" "$wid" "$cgen" "$cwid"
+        tp_pcie_label "$gen" "$wid" "$cgen" "$cwid" "$egen" "$ewid"
         return 0
     done <<<"${PCI_ROWS:-}"
     printf 'PCIe unknown'
@@ -176,9 +176,9 @@ step "the cards on this box"
 ROWS="$(tp_gpu_rows || true)"
 if [ -n "$ROWS" ]; then
     printf '  %-6s %-34s %10s %6s  %-52s %s\n' index model "VRAM_MiB" arch \
-        "PCIe (capable, or running when narrower)" "memory"
+        "PCIe (capable, running, or capped by its slot)" "memory"
     while IFS='|' read -r g nm mem sm; do
-        printf '  %-6s %-34s %10s %6s  %-52s %s\n' "$g" "$nm" "$mem" "sm_$sm" "$(pcie_for "$g")" "$(mem_for "$g")"
+        printf '  %-6s %-34s %10s %6s  %-60s %s\n' "$g" "$nm" "$mem" "sm_$sm" "$(pcie_for "$g")" "$(mem_for "$g")"
     done <<<"$ROWS"
     PAIRS="$(tp_p2p_pairs || true)"
     if [ -n "$PAIRS" ]; then
@@ -439,7 +439,16 @@ step "the ceilings this box gets"
 MEM_TOTAL="$(tp_mem_total_gib)"
 MEM_AVAIL="$(tp_mem_avail_gib)"
 MLIMIT="$(tp_ulimit_l_gib)"
-CAP_SUG="$(tp_suggest_caps "${POOL_CARDS:-2}")"
+# The per-card reserve is a promise every card the run touches has to keep, so the smallest one in view - the pool
+# cards plus the booster when there is one - sets the ceiling on it. tp_vram_reserve_gib keeps the old
+# 15.2 / cards number when no card answered, which is why an unknown box still gets what it always got.
+POOL_VIEW="$POOL"
+if [ "$POOL_L2" != none ] && [ -n "$POOL_L2" ]; then POOL_VIEW="$POOL,$POOL_L2"; fi
+POOL_MIN_MIB="$(printf '%s\n' "${ROWS:-}" | awk -F'|' -v list="$POOL_VIEW" '
+    BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
+    want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
+    END { print m + 0 }')"
+CAP_SUG="$(tp_suggest_caps "${POOL_CARDS:-2}" "${POOL_MIN_MIB:-0}")"
 SUG_MEM_CAP=""; SUG_MLOCK=""; SUG_VRAM_RES=""; SUG_CPU_PCT=""
 while IFS='=' read -r k v; do
     case "$k" in
@@ -459,6 +468,11 @@ else
 fi
 printf '  %-16s MEM_CAP_GIB=%s MLOCK_MAX_GIB=%s VRAM_RESERVE=%s CPU_PCT=%s\n' proposed \
     "$SUG_MEM_CAP" "$SUG_MLOCK" "$SUG_VRAM_RES" "$SUG_CPU_PCT"
+FULL_RES="$(awk -v c="${POOL_CARDS:-2}" 'BEGIN { printf "%.2f", 15.2 / (c + 0 < 1 ? 1 : c) }')"
+if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" -v f="$FULL_RES" 'BEGIN { exit !(a + 0 < f + 0) }'; then
+    note "    the reserve is capped by the smallest card in view (${POOL_MIN_MIB:-0} MiB): a promise a card cannot"
+    note "    keep stops the run at the pre-flight and empties the engine's expert budget, so the smaller number wins"
+fi
 CGSTATE="$(tp_cgroup_state)"
 printf '  %-16s %s\n' cgroup "$CGSTATE"
 if [ "$CGSTATE" != ok ]; then
