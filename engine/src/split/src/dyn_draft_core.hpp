@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -452,6 +453,15 @@ inline bool write_meta(const std::string& path, const Meta& m) {
 //
 // Which scripts stand up is decided with a threshold in each direction (on going up, off coming down) so a band that
 // flickers at the margin cannot make the frame flicker with it.
+//
+// Going UP, only the text in front of the run speaks: a conversation that turns to another language has to be followed
+// on that prompt, or on the first rows of the answer that turns. Coming DOWN is the other story. A reused read hands
+// over only what it added - 193 tokens next to 93,029 already in the K/V - so by the measure above a whole conversation
+// can be worth as little as one english tool result read once, and a band that took that conversation to stand up dies
+// on it (the rows go back to latin, the japanese answer that follows then misses 15..76% of its ids and buys them back
+// one step late). So a standing band also asks the conversation's own memory of what it has been written in, which
+// ages one step per token and therefore halves every mem_life: it lets go only once that memory agrees the language is
+// gone, which pure english output does after a few mem_life of its own, and which a new conversation does at once.
 struct Cfg {
     int M = 49152;            // rows the draft head holds in all, over every card
     int window = 512;         // generated tokens the policy remembers
@@ -463,6 +473,8 @@ struct Cfg {
     double seen_frac = 0.20;  // the most of a card's rows the ids this conversation used may take
     double base_frac = 0.35;  // the least of a card's rows the base keeps, whatever the language
     double gain_min = 0.030;  // coverage a mid-run update must buy, or the rows do not move
+    int mem_life = 0;         // tokens it takes that memory to halve: 0 means a quarter of the window
+    int mem_cap = 0;          // the most it may weigh, so one huge read cannot outvote a session: 0 means eight windows
 };
 
 // The policy in one place: the meta's table of ids, the cards' ranges, what has been seen, and the frame that follows.
@@ -553,6 +565,13 @@ class Policy {
         porder_.clear();
         for (int s = 0; s < kNScript; ++s) ph_hist_[s] = wh_hist_[s] = 0;
         ph_total_ = wh_total_ = 0;
+        // the conversation memory: half the weight of mem_life tokens ago, bounded so a 100K read costs the same
+        // handful of microseconds as a 100 one and cannot outvote the rest of a long session.
+        conv_life_ = cfg_.mem_life > 0 ? cfg_.mem_life : std::max(16, cfg_.window / 4);
+        conv_decay_ = std::pow(0.5, 1.0 / (double) conv_life_);
+        conv_cap_ = cfg_.mem_cap > 0 ? cfg_.mem_cap : std::max(64, cfg_.window * 8);
+        for (int s = 0; s < kNScript; ++s) conv_hist_[s] = 0.0;
+        conv_total_ = 0.0;
         gen_since_ = pass_open_ = false;
         fepoch_ = tepoch_ = pepoch_ = cepoch_ = 1;
         tok_seen_ = tok_miss_ = 0;
@@ -593,8 +612,10 @@ class Policy {
     // answer that just came back is no evidence about the text about to be answered, and holding it is how one
     // Japanese reply made the next English prompt look Japanese a whole turn late. A prompt arriving in pieces (the
     // accumulating case: neither fresh nor generated-from) keeps what the earlier pieces said, so the whole prompt
-    // still counts. Returns why an update is wanted - "" (the frame stays), "scripts" (the shape of the text
-    // changed), "prompt" (its ids are not held well enough) - and never rebuilds by itself.
+    // still counts. The conversation memory is dropped only by `fresh`: it is what a read that sees 193 of its
+    // conversation knows in place of the 93,029 it did not re-read, so the turn before stays in it and every read of
+    // the same conversation ages it. Returns why an update is wanted - "" (the frame stays), "scripts" (the shape of
+    // the text changed), "prompt" (its ids are not held well enough) - and never rebuilds by itself.
     const char* set_prompt(const int* ids, int n, bool fresh) {
         if (!on_) return "";
         const bool new_pass = fresh || gen_since_ || !pass_open_;
@@ -608,7 +629,10 @@ class Policy {
             porder_.clear();
             for (int s = 0; s < kNScript; ++s) ph_hist_[s] = 0;
             ph_total_ = 0;
+            if (fresh) reset_conv();   // a new conversation, not merely a new turn of this one
         }
+        long long cmh[kNScript] = {};
+        long long cn = 0;
         for (int i = 0; i < n; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= (int) meta_.vocab) continue;
@@ -620,8 +644,11 @@ class Policy {
                 ++pcnt_[(size_t) id];
             ++ph_hist_[(size_t) meta_.script[(size_t) id]];
             ++ph_total_;
+            ++cmh[(size_t) meta_.script[(size_t) id]];
+            ++cn;
         }
         pass_open_ = true;
+        note_mem(cmh, cn);
         detect();
         tok_seen_ = tok_miss_ = 0;
         since_ = 0;
@@ -635,9 +662,13 @@ class Policy {
 
     // tokens the run committed, in order: the generated ones. Counted into the window and against the standing
     // frame - and counted by script, because an answer that turns from English to Japanese must be seen here: an
-    // engine that only re-reads the language at the next prompt follows it one whole turn late.
+    // engine that only re-reads the language at the next prompt follows it one whole turn late. They go into the
+    // conversation memory too, which is how a band lets go without a prompt: english that keeps being english retires
+    // a band a few mem_life down, and one that goes back and forth does not.
     void observe(const int* ids, int n) {
         if (!on_) return;
+        long long cmh[kNScript] = {};
+        long long cn = 0;
         for (int i = 0; i < n; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= (int) meta_.vocab) continue;
@@ -650,9 +681,12 @@ class Policy {
             }
             ++wh_hist_[(size_t) meta_.script[(size_t) id]];
             ++wh_total_;
+            ++cmh[(size_t) meta_.script[(size_t) id]];
+            ++cn;
             ++tok_seen_;
             if (fmark_[(size_t) id] != fepoch_) ++tok_miss_;
         }
+        note_mem(cmh, cn);
         if (n > 0) {
             gen_since_ = true;
             pass_open_ = false;
@@ -749,6 +783,33 @@ class Policy {
         std::fill(pmark_.begin(), pmark_.end(), 0);
         pepoch_ = 1;
     }
+    // Age the conversation memory by the tokens that just arrived and add them to it. Every token weighs what it did
+    // a step ago, so the whole thing halves every conv_life_ tokens; the total is then capped, proportionally, so one
+    // 100K-token read costs the same handful of microseconds as a 100-token one and cannot outvote a whole session.
+    // Only ever added to: it is a second opinion about the language, never a list of ids (the tiers use the seen ids,
+    // which stay exact), and it is emptied only when a new conversation begins.
+    void note_mem(const long long* hist, long long n) {
+        if (n <= 0) return;
+        const double f = std::pow(conv_decay_, (double) n);   // underflows to 0 past ~1000 lives: exactly as intended
+        for (int s = 0; s < kNScript; ++s) conv_hist_[(size_t) s] *= f;
+        conv_total_ *= f;
+        long long add = 0;
+        for (int s = 0; s < kNScript; ++s) {
+            conv_hist_[(size_t) s] += (double) hist[s];
+            add += hist[s];
+        }
+        conv_total_ += (double) add;
+        if (conv_total_ > (double) conv_cap_) {
+            const double k = (double) conv_cap_ / conv_total_;
+            for (int s = 0; s < kNScript; ++s) conv_hist_[(size_t) s] *= k;
+            conv_total_ = (double) conv_cap_;
+        }
+        if (conv_total_ < 1e-9) reset_conv();   // aged past all notice: say so, so the share below is honestly 0
+    }
+    void reset_conv() {
+        for (int s = 0; s < kNScript; ++s) conv_hist_[s] = 0.0;
+        conv_total_ = 0.0;
+    }
     // Fill next_ with the four tiers, card by card (the order of each tier is made once, in init). False when a
     // card's share cannot be filled exactly, which cannot happen while tier 4 walks the card's whole range.
     bool pack_next() {
@@ -820,16 +881,25 @@ class Policy {
     // which bands stand up: the scripts of the prompt and of the generated window, each against its own threshold,
     // and CJK punctuation riding along with han / kana. The shares are kept as the text arrives (ph_hist_ /
     // wh_hist_), so a detection costs kNScript rather than the length of the prompt.
+    //
+    // Going up that is the whole test, which is what keeps a change of language instant. Coming down, the standing
+    // band is asked about twice: the text in front of the run AND the conversation memory that remembers the rest of
+    // it. Both have to say "under off" for the band to fall, so one english tool result fed as 193 tokens into a
+    // japanese conversation cannot wipe the japanese rows out - while a run that really has moved to english ages
+    // that memory to nothing inside a few conv_life_ and drops the band on its own, prompt or no prompt.
     void detect() {
         std::fill(now_.begin(), now_.end(), 0);
         const long long total = ph_total_ + wh_total_;
-        if (total > 0)
-            for (int s = 0; s < kNScript; ++s) {
-                if (!is_bandable(s)) continue;
-                const double thr = active_[(size_t) s] ? cfg_.off : cfg_.on;
-                if ((double) (ph_hist_[(size_t) s] + wh_hist_[(size_t) s]) / (double) total >= thr)
-                    now_[(size_t) s] = 1;
-            }
+        for (int s = 0; s < kNScript; ++s) {
+            if (!is_bandable(s)) continue;
+            const double share_now =
+                total > 0 ? (double) (ph_hist_[(size_t) s] + wh_hist_[(size_t) s]) / (double) total : 0.0;
+            if (active_[(size_t) s]) {
+                const double share_conv = conv_total_ > 0.0 ? conv_hist_[(size_t) s] / conv_total_ : 0.0;
+                if (share_now >= cfg_.off || share_conv >= cfg_.off) now_[(size_t) s] = 1;
+            } else if (share_now >= cfg_.on)
+                now_[(size_t) s] = 1;
+        }
         if (now_[(size_t) kHan] || now_[(size_t) kKana]) now_[(size_t) kCjkSymbol] = 1;
         active_.swap(now_);
     }
@@ -869,6 +939,10 @@ class Policy {
     int fepoch_ = 1, tepoch_ = 1, pepoch_ = 1, cepoch_ = 1;
     long long ph_hist_[kNScript] = {}, wh_hist_[kNScript] = {};   // script share of the prompt / of the window
     long long ph_total_ = 0, wh_total_ = 0;
+    double conv_hist_[kNScript] = {};   // what this conversation is written in, aged one step per token
+    double conv_total_ = 0.0;
+    double conv_decay_ = 0.5;           // one step of that ageing; 0.5 until init() knows the window
+    int conv_life_ = 128, conv_cap_ = 4096;
     bool gen_since_ = false, pass_open_ = false;
     long long tok_seen_ = 0, tok_miss_ = 0;
     int rounds_ = 0, since_ = 0;
