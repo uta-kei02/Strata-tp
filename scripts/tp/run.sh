@@ -8,10 +8,14 @@
 #
 #   ./scripts/tp/run.sh --model /models/flash-next-00001-of-00002.gguf --mtp /models/mtp --tokenizer /models/tokenizer
 #   ./scripts/tp/run.sh --gpus 0,1 --l2-gpu 2 --l2-pf 1 --l2-dec 1 --dyn-draft 1 --dyn-draft-m 98304
+#   ./scripts/tp/run.sh --gpus 1 --l2-gpu 0            # one decoding card plus one booster beside it: that is
+#                                                       # strata-split-1, which talks to no peer at all, so a box
+#                                                       # with no libnccl anywhere still starts
 #   ./scripts/tp/run.sh --check        # resolve everything, run the pre-flight checks, start nothing
 #   ./scripts/tp/run.sh --dry-run      # the same, plus the generated run config on stdout
 #   ./scripts/tp/run.sh --write-config # write the run config and stop (no engine, no server)
 #   ./scripts/tp/run.sh --wait         # stay attached to the server instead of detaching it
+#   ./scripts/tp/run.sh --print-systemd # print a systemd --user unit for this box; registers and starts nothing
 #
 # A knob nobody set is never exported, so an unset switch is not "off by us" but "the engine's own default": a plain
 # run with no conf and no arguments is the upstream run, down to the environment the engine sees.
@@ -79,6 +83,7 @@ SPIN_SLEEP_MS="${STRATA_TP_SPIN_SLEEP_MS:-}"
 WATCHDOG_S="${STRATA_TP_WATCHDOG_S:-}"
 L2_PF="${STRATA_TP_L2_PF:-}";          L2_DEC="${STRATA_TP_L2_DEC:-}";      L2_DROP_HOST="${STRATA_TP_L2_DROP_HOST:-}"
 L2_PF_TIMING="${STRATA_TP_L2_PF_TIMING:-}"
+L2_DYN="${STRATA_TP_L2_DYN:-}"
 MOE_WSHARE="${STRATA_TP_MOE_WSHARE:-}"; HC_W16="${STRATA_TP_HC_W16:-}";     ATTN_QKV_FUSE="${STRATA_TP_ATTN_QKV_FUSE:-}"
 L2_2Q="${STRATA_TP_L2_2Q:-}";          L2_2Q_K="${STRATA_TP_L2_2Q_K:-}";    L2_2Q_HYS="${STRATA_TP_L2_2Q_HYS:-}"
 L2_2Q_MIN_HEAT="${STRATA_TP_L2_2Q_MIN_HEAT:-}"; L2_2Q_VERIFY="${STRATA_TP_L2_2Q_VERIFY:-}"
@@ -87,7 +92,7 @@ DYN_DRAFT="${STRATA_TP_DYN_DRAFT:-}";  DYN_DRAFT_M="${STRATA_TP_DYN_DRAFT_M:-}"
 DYN_DRAFT_VERIFY="${STRATA_TP_DYN_DRAFT_VERIFY:-}"; DYN_DRAFT_META="${STRATA_TP_DYN_DRAFT_META:-}"
 DEC_STATS="${STRATA_TP_DEC_STATS:-}";  DEC_PROF="${STRATA_TP_DEC_PROF:-}"
 ROUTE_TRACE="${STRATA_TP_ROUTE_TRACE:-}"; PF_TIMING="${STRATA_TP_PF_TIMING:-}"
-FORCE=0; DRY_RUN=0; WRITE_CONFIG=0; CHECK_ONLY=0; SERVER=1; WAIT=0
+FORCE=0; DRY_RUN=0; WRITE_CONFIG=0; CHECK_ONLY=0; SERVER=1; WAIT=0; PRINT_SYSTEMD=0
 
 # --------------------------------------------------------------- the conf file
 # Precedence is argument > environment > file > built-in, so a line of strata-tp.conf is only taken when the
@@ -99,6 +104,7 @@ CONF_KEYS="$CONF_KEYS MEM_SWAP_MAX OOMD_PREF RESERVE MAX_CTX MAX_CONTEXT SPEC LO
 CONF_KEYS="$CONF_KEYS CONVERSATION_CACHE_MIB CONVERSATION_CACHE_SLOTS DRAFTING LAYER_SPLIT VISION"
 CONF_KEYS="$CONF_KEYS CPU_THREADS WAIT_MODE HOT_US PARK_MS IDLE_US SPIN_PAUSES SPIN_SLEEP_MS WATCHDOG_S"
 CONF_KEYS="$CONF_KEYS L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING MOE_WSHARE HC_W16 ATTN_QKV_FUSE"
+CONF_KEYS="$CONF_KEYS L2_DYN"
 CONF_KEYS="$CONF_KEYS L2_2Q L2_2Q_K L2_2Q_HYS L2_2Q_MIN_HEAT L2_2Q_VERIFY ROUTE_ALPHA"
 CONF_KEYS="$CONF_KEYS DYN_DRAFT DYN_DRAFT_M DYN_DRAFT_VERIFY DYN_DRAFT_META"
 CONF_KEYS="$CONF_KEYS DEC_STATS DEC_PROF ROUTE_TRACE PF_TIMING NCCL_LIB EXE BUILD_DIR RUN_JSON LOG"
@@ -216,6 +222,7 @@ while [ $# -gt 0 ]; do
     --l2-dec) shift; need_arg L2_DEC --l2-dec "$@" ;;
     --l2-drop-host) shift; need_arg L2_DROP_HOST --l2-drop-host "$@" ;;
     --l2-pf-timing) shift; need_arg L2_PF_TIMING --l2-pf-timing "$@" ;;
+    --l2-dyn) shift; need_arg L2_DYN --l2-dyn "$@" ;;
     --moe-wshare) shift; need_arg MOE_WSHARE --moe-wshare "$@" ;;
     --hc-w16) shift; need_arg HC_W16 --hc-w16 "$@" ;;
     --attn-qkv-fuse) shift; need_arg ATTN_QKV_FUSE --attn-qkv-fuse "$@" ;;
@@ -243,6 +250,7 @@ while [ $# -gt 0 ]; do
     --write-config) WRITE_CONFIG=1 ;;
     --check) CHECK_ONLY=1 ;;
     --wait) WAIT=1 ;;
+    --print-systemd) PRINT_SYSTEMD=1 ;;
     --no-server) SERVER=0 ;;
     --force) FORCE=1 ;;
     *) die "unknown argument \"$1\" (see --help)" ;;
@@ -304,9 +312,14 @@ NCOUNT="$(printf '%s' "$GPUS" | tr ',' '\n' | grep -c .)"
 if [ -z "$CARDS" ]; then CARDS="$NCOUNT"; fi
 need_num CARDS "$CARDS" 1 8
 case "$CARDS" in
-2 | 3 | 4 | 6 | 8) ;;
-*) die "the split engine is built for 2, 3, 4, 6 or 8 cards (CARDS=$CARDS)" ;;
+1 | 2 | 3 | 4 | 6 | 8) ;;
+*) die "the split engine is built for 1, 2, 3, 4, 6 or 8 cards (CARDS=$CARDS)" ;;
 esac
+if [ "$CARDS" = 1 ]; then
+    # One card carries the whole model, so there is no collective to set up and no libnccl to load. The second card
+    # of a l1+booster box is not a peer: it is ordinal 1 in the visible list and holds the expert tier (FNX_L2_GPU).
+    note "[cards] 1 card does the tensor parallel by itself: strata-split-1 runs with no ring and no NCCL"
+fi
 if [ "$CARDS" != "$NCOUNT" ]; then
     die "GPUS=$GPUS names $NCOUNT cards but CARDS=$CARDS; they must agree"
 fi
@@ -379,8 +392,24 @@ stop() {
 }
 
 if [ -z "$MODEL" ]; then
-    stop "no model to serve. Give one: --model /path/to/model.gguf, or MODEL= in $CONF" 6
+    if [ "$PRINT_SYSTEMD" = 1 ]; then
+        # A unit file is only a wrapper around this same command line, so printing it works on a fresh clone where
+        # the model has not been chosen yet. Starting without one stays a stop.
+        note "[systemd] no model yet: the unit below starts whatever MODEL= in $CONF points at later"
+    else
+        stop "no model to serve: --model /path/to/model.gguf (or the folder of a split set), or MODEL= in $CONF" 6
+    fi
 else
+    # A folder is a legitimate thing to point at: a split GGUF set is one folder of parts, and the engine opens the
+    # first part and finds the rest beside it. Ambiguity is a stop rather than a guess, because serving the wrong
+    # model because a glob matched two of them is a mistake nobody notices until the answers look odd.
+    if [ -d "$MODEL" ]; then
+        if resolved_model="$(tp_resolve_model "$MODEL")"; then
+            MODEL="$resolved_model"
+        else
+            stop "--model \"$MODEL\" is a folder and none of what it holds is obviously the model" 6
+        fi
+    fi
     case "$MODEL" in
     /*) ;;
     *) MODEL="$(cd "$(dirname "$MODEL")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$MODEL")")" ;;
@@ -401,19 +430,32 @@ if [ -z "$MODEL_NAME" ]; then
     if [ -n "$PACK" ]; then MODEL_NAME="$(basename "$PACK")"; else MODEL_NAME="strata"; fi
 fi
 
-# The split engine always drafts with the model's own draft layer: it refuses to start without --mtp
-# (engine/src/split/tools/sfnx.cpp:129, terminal/strata_control/split_engine.py:722). So a missing MTP directory is
-# not silently fine here - the run is marked drafting=off and, unless --force says otherwise, stops with the reason.
+# A model without its MTP draft layer is the one asset a first install often does not have, so it is handled as a
+# skip rather than a wall - but the skip has to be honest about what stops working. A strata-split build refuses to
+# start without --mtp (engine/src/split/tools/sfnx.cpp:129), while server.py has a way round it: when the split
+# engine refuses, start_engine_or_fallback serves the same model over the normal layer split with one plain line
+# (terminal/serve/test_split_fallback.py). So the server path continues with drafting off, and only the path that
+# execs the split binary by itself --no-server, where the exit is immediate and nothing falls back - stops.
 if [ -n "$MTP" ] && [ ! -d "$MTP" ]; then stop "the MTP draft directory does not exist: $MTP" 6; fi
 if [ -z "$MTP" ] || [ ! -d "$MTP" ]; then
     MTP=""
     if [ "$DRAFTING" != "off" ]; then DRAFTING="off"; fi
+    # The dynamic draft vocabulary re-seats rows of the draft head, so with no draft layer it has nothing to
+    # re-seat: saying so here is the difference between a silent no-op and a switch people believe is on.
+    if [ -n "$DYN_DRAFT" ] && [ "$DYN_DRAFT" != 0 ]; then
+        warn "no MTP draft layer: FNX_DYN_DRAFT=$DYN_DRAFT changes nothing, because there is no draft head to swap"
+    fi
     # Someone who names an --exe decides: a non-split engine may draft another way, so only a strata-split binary
     # (or no --exe at all, which means this launcher's own search for engine/strata-split-N) is held to --mtp.
     if [ -z "$EXE" ] || printf '%s\n' "$EXE" | grep -Eq 'strata-split'; then
-        why="no MTP draft layer: the split engine needs --mtp to draft (terminal/strata_control/split_engine.py:722)"
-        why="$why. Point --mtp at the folder that holds it, or pass --force to start with drafting off"
-        stop "$why" 6
+        why="no MTP draft layer: a strata-split build needs --mtp to draft (engine/src/split/tools/sfnx.cpp:129)"
+        if [ "$SERVER" = 0 ]; then
+            stop "$why, and nothing falls back here because the engine runs alone. --mtp, or --force" 6
+            warn "  running a split engine with no draft layer is what --force buys here: it starts anyway"
+        else
+            warn "$why. Continuing with drafting off: server.py serves this model over the normal layer split."
+            warn "  --mtp, the folder that holds the draft layer, is what turns the split engine on"
+        fi
     fi
 fi
 
@@ -527,7 +569,7 @@ preflight() {
     if tp_have nvidia-smi; then check_gpu_free; fi
 }
 
-if [ "$DRY_RUN" = 1 ] || [ "$CHECK_ONLY" = 1 ]; then
+if [ "$DRY_RUN" = 1 ] || [ "$CHECK_ONLY" = 1 ] || [ "$PRINT_SYSTEMD" = 1 ]; then
     # a dry run judges the plan, not the machine: no port bind, no VRAM read, so it works next to a running server
     if [ "$SERVER" = 1 ] && [ -z "$PY" ]; then
         stop "python3 is needed for terminal/serve/server.py. Use --no-server to run the engine on its own" 5
@@ -577,6 +619,7 @@ if [ -n "$L2_CARD" ]; then
     xrt FNX_L2_DEC "$L2_DEC"
     xrt FNX_L2_DROP_HOST "$L2_DROP_HOST"
     xrt FNX_L2_PF_TIMING "$L2_PF_TIMING"
+    xrt FNX_L2_DYN "$L2_DYN"
     xrt FNX_L2_2Q "$L2_2Q"
     xrt FNX_L2_2Q_K "$L2_2Q_K"
     xrt FNX_L2_2Q_HYS "$L2_2Q_HYS"
@@ -586,7 +629,7 @@ else
     # The engine only reads FNX_L2_* when it was given an L2 card, so a knob named without one would reach nothing.
     # Say so once instead of dropping it in silence: this is the trap that makes people think a switch is on.
     l2loose=""
-    for kv in L2_GIB L2_RESERVE_GIB L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_2Q L2_2Q_K L2_2Q_HYS \
+    for kv in L2_GIB L2_RESERVE_GIB L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_DYN L2_2Q L2_2Q_K L2_2Q_HYS \
               L2_2Q_MIN_HEAT L2_2Q_VERIFY; do
         if [ -n "${!kv}" ]; then l2loose="$l2loose $kv"; fi
     done
@@ -608,7 +651,10 @@ xrt FNX_ROUTE_TRACE "$ROUTE_TRACE"
 xrt FNX_PF_TIMING "$PF_TIMING"
 
 # the collective library: prefer an explicit file, and let the engine dlopen libnccl.so.2 when nothing was found
-if [ -z "$NCCL_LIB" ]; then NCCL_LIB="$(tp_find_nccl || true)"; fi
+# One card talks to nobody: the ring is compiled out of strata-split-1 (engine/src/split/src/engine.cu gates it on
+# NCARD > 1), so a single-card run does not go looking for a collective library at all. A box with no libnccl
+# anywhere then starts, which is the whole point of the one-decoding-card-plus-a-booster placement.
+if [ -z "$NCCL_LIB" ] && [ "$CARDS" != 1 ]; then NCCL_LIB="$(tp_find_nccl || true)"; fi
 if [ -n "$NCCL_LIB" ] && [ -e "$NCCL_LIB" ]; then
     export FNX_RCCL_LIB="$NCCL_LIB"
     nccl_dir="$(dirname "$NCCL_LIB")"
@@ -782,7 +828,11 @@ plan() {
     prow tokenizer "$TOKENIZER"
     prow "model name" "$MODEL_NAME"
     prow engine "$SPLIT_EXE"
-    prow cards "visible ${GPUS_EFF}: tensor parallel over ${GPUS} (${CARDS} cards)"
+    if [ "$CARDS" = 1 ]; then
+        prow cards "visible ${GPUS_EFF}: card ${GPUS} carries the model alone (no ring, no collective library)"
+    else
+        prow cards "visible ${GPUS_EFF}: tensor parallel over ${GPUS} (${CARDS} cards)"
+    fi
     prow arch "sm_${SM:-unknown} (the oldest architecture among the cards this run touches)"
     l2shown="none (every visible card does tensor parallel)"
     if [ -n "$L2_GPU" ]; then l2shown="nvidia-smi card $L2_GPU, which is ordinal $L2_CARD"; fi
@@ -835,6 +885,7 @@ plan() {
     kset "l2 decode" FNX_L2_DEC
     kset "l2 host tier" FNX_L2_DROP_HOST
     kset "l2 timing" FNX_L2_PF_TIMING
+    kset "l2 arena" FNX_L2_DYN
     kset "l2 2 queues" FNX_L2_2Q
     kset "l2 2 queues" FNX_L2_2Q_K
     kset "l2 2 queues" FNX_L2_2Q_HYS
@@ -852,6 +903,54 @@ plan() {
     kset "measurement" FNX_DEC_PROF
     kset "measurement" FNX_ROUTE_TRACE
     kset "measurement" FNX_PF_TIMING
+}
+
+# ------------------------------------------------------------------ a systemd unit
+# The unit is printed, never installed: registering a service and starting it are decisions a person makes about
+# their own machine, and this launcher has no business making them on a box it was only asked to describe. The
+# numbers in it are the ones just resolved from the conf, so the file that lands in ~/.config/systemd/user enforces
+# the same ceiling run.sh would have asked a systemd-run scope for.
+print_systemd_unit() {
+    local mlock
+    if [ "$MLOCK_MAX_GIB" = 0 ]; then mlock="infinity"; else mlock="$((MLOCK_MAX_GIB * 1073741824))"; fi
+    printf '# strata-tp.service - the Strata tensor-parallel engine of this box, started at login\n'
+    printf '#\n'
+    printf '# Written by scripts/tp/run.sh --print-systemd. That flag prints this and touches nothing: installing\n'
+    printf '# it is your decision, and the user instance needs no root:\n'
+    printf '#\n'
+    printf '#     mkdir -p ~/.config/systemd/user\n'
+    printf '#     ./scripts/tp/run.sh --print-systemd > ~/.config/systemd/user/strata-tp.service\n'
+    printf '#     systemctl --user daemon-reload && systemctl --user start strata-tp\n'
+    printf '#     curl -s -o /dev/null -w \"%%{http_code}\\n\" http://%s:%s/health\n' "$HOST" "$PORT"
+    printf '#\n'
+    printf '# --no-cgroup, because the systemd-run scope this script would make is a second ceiling nested inside\n'
+    printf '# the one systemd already gives the service; the three properties below are that ceiling instead, so the\n'
+    printf '# numbers are set in exactly one place. --wait keeps the service attached, which is what makes\n'
+    printf '# "systemctl stop" actually stop the engine rather than orphan it. The engine writes its own output to\n'
+    printf '# %s; journalctl --user -u strata-tp shows the launcher lines.\n' "$LOG_PATH"
+    printf '[Unit]\n'
+    printf 'Description=Strata inference server (tensor parallel over %s, port %s)\n' "$GPUS_EFF" "$PORT"
+    printf 'Documentation=file://%s/README_tp_opt.en.md\n' "$STRATA_HOME"
+    printf 'After=network-online.target\n'
+    printf 'Wants=network-online.target\n'
+    printf '\n'
+    printf '[Service]\n'
+    printf 'Type=simple\n'
+    printf 'WorkingDirectory=%s\n' "$STRATA_HOME"
+    printf 'ExecStart=%s/scripts/tp/run.sh --config %s --no-cgroup --wait\n' "$STRATA_HOME" "$CONF"
+    printf 'Restart=on-failure\n'
+    printf 'RestartSec=5\n'
+    printf 'MemoryMax=%sG\n' "$MEM_CAP_GIB"
+    if [ "$MEM_SWAP_MAX" = 0 ]; then
+        printf 'MemorySwapMax=0\n'
+    else
+        printf 'MemorySwapMax=%sG\n' "$MEM_SWAP_MAX"
+    fi
+    printf 'CPUQuota=%s%%\n' "$((CPU_PCT * TOTAL_CPUS))"
+    printf 'LimitMEMLOCK=%s\n' "$mlock"
+    printf '\n'
+    printf '[Install]\n'
+    printf 'WantedBy=default.target\n'
 }
 
 # --------------------------------------------------------------------------- dispatch
@@ -876,6 +975,16 @@ if [ "$WRITE_CONFIG" = 1 ]; then
     mkdir -p -- "$(dirname "$RUN_JSON")"
     write_run_config "$RUN_JSON"
     note "[write-config] wrote $RUN_JSON (no engine, no server)"
+    exit 0
+fi
+
+if [ "$PRINT_SYSTEMD" = 1 ]; then
+    plan >&2
+    print_systemd_unit
+    note "[systemd] the unit above is only printed: nothing was written, enabled or started"
+    if [ "$MLOCK_MAX_GIB" = 0 ]; then mlock_note="unlimited"; else mlock_note="${MLOCK_MAX_GIB} GiB"; fi
+    note "[systemd] its ceiling is the one this box resolved: MemoryMax ${MEM_CAP_GIB}G," \
+        "CPUQuota $((CPU_PCT * TOTAL_CPUS)) percent, LimitMEMLOCK ${mlock_note}"
     exit 0
 fi
 

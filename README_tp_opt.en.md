@@ -17,11 +17,11 @@ The Japanese original is [`README_tp_opt.md`](README_tp_opt.md).
 
 | Item | Value |
 |---|---|
-| Upstream base SHA | `3142b66b96e9c0e775e30f620b11b191a1427c2a` (main) |
-| Work branch | `feat/tp-generic-installer` (generic installer and docs). The engine side of Phase 9-11 is final on `feat/tp-p11-dyn-draft`; the L2 tier line came in through `feat/m3-2-dynamic-l2` (rev.15-M3-2 step 1), whose previous step was `feat/m3-1-l2-host-dedup` |
+| Upstream base SHA | `03bb4f48b` (upstream/main, **0.2.24 / engine 0.1.72**). The 308 commits past `24dfc5ed1` on `origin/main` were merged with `--no-ff` |
+| Work branch | `feat/tp-0172-split1-installer` (the 0.1.72 merge, one-card L1, generic installer). The engine side of Phase 9-11 and its hardening (the strict `audit_tables`, the `dyn_draft` continuation-turn reset fix) is final on `feat/tp-p10-p11-hardening`, integrated into main through PR #5; the L2 tier line came in through `feat/m3-2-dynamic-l2` (rev.15-M3-2 step 1), whose previous step was `feat/m3-1-l2-host-dedup` |
 | Push remote (origin) | https://github.com/uta-kei02/Strata-tp.git |
 | Upstream | push disabled (`git remote set-url --push upstream DISABLED`) |
-| Diff | `git diff --binary 3142b66b9` |
+| Diff | `git diff --binary 03bb4f48b` |
 
 ## Quick start (three commands)
 
@@ -48,28 +48,70 @@ The usual pair for looking before building or starting anything:
 ```
 
 Main `install.sh` flags: `--no-build` / `--sm "75;120"` / `--cards "2;3"` / `--jobs N` /
-`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH`.
+`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH` /
+`--mode <auto|tp|tp+booster|l1+booster|single>` / `--preset <recommended|upstream>` / `--yes`.
 Main `run.sh` flags: `--model` / `--mtp` / `--tokenizer` / `--pack` / `--draft-vocab` / `--gpus` /
 `--l2-gpu` / `--l2-pf` / `--l2-dec` / `--l2-drop-host` / `--moe-wshare` / `--l2-2q` / `--l2-2q-k` /
 `--dyn-draft` / `--dyn-draft-m` / `--dyn-draft-meta` / `--port` / `--host` / `--max-context` /
-`--config` / `--check` / `--dry-run` / `--write-config` / `--no-server` / `--wait` / `--exe`.
+`--config` / `--check` / `--dry-run` / `--write-config` / `--print-systemd` / `--no-server` / `--wait` /
+`--exe`. `--model` also takes a directory: a `*-00001-of-*.gguf` split set inside it is resolved
+automatically. Leaving out `--mtp` skips MTP and `dyn_draft` safely and starts anyway.
 
 ## Supported hardware and recommended shapes
 
-The GPU list (index, model name, VRAM, compute capability) comes from `nvidia-smi`, and the
-link topology from `nvidia-smi topo -m`. No model name appears in the code, so all three shapes
-below work as they are:
+The GPU list (index, model name, VRAM, compute capability) comes from `nvidia-smi`, the link
+topology from `nvidia-smi topo -m`, and the link and memory bandwidth as the next section
+explains. No model name appears in the code, so all four shapes below work as they are:
 
 | Shape | `GPUS` | `L2_GPU` | What it does |
 |---|---|---|---|
 | (1) two like GPUs, symmetric TP | `0,1` | unset | the weights are split over the two cards and card-to-card exchange runs on direct exchange / RCCL / CPU hybrid TP; the L2 switches are not exported at all |
+| (4) two unlike GPUs, one L1 card + booster | the bigger card alone | the spare card | `strata-split-1` (`NCARD=1`) runs the whole width on one card while the other holds the expert tier and prefills it. There is no collective at all, so **no `libnccl.so` is needed** (`NCCL_LIB = none` starts). The usual answer for an upgrade box where neither card can hold the model on its own |
 | (2) two big like GPUs + one of another generation | the two like GPUs | the spare card | L1 = the 2-card TP, L2 = the third card cut off for experts only; the Prefill addends and the Decode arena share are computed there |
 | (3) three like GPUs, symmetric TP | `0,1,2` | unset | TP widened to three cards (`strata-split-3`); experts are split three ways, so the resident share per card shrinks |
 
 `install.sh` proposes this decision itself (two or three like GPUs -> (1) or (3); two like GPUs
-plus a different one -> (2)). Where `nvidia-smi topo -m` shows `NVLink` it is used as is; on
+plus a different one -> (2); two cards of different families -> (4)). `--mode` forces a shape, and
+an interactive install offers the ones this box can serve as a numbered choice. Where
+`nvidia-smi topo -m` shows `NVLink` it is used as is; on
 `PIX` / `PXB` / `PHB` the CPU hybrid TP waiting path is what pays (`--dry-run` prints the
 measured link in its `p2p:` line).
+
+## Automatic role placement (`--mode`) and how bandwidth is measured
+
+`install.sh` measures two kinds of bandwidth before it assigns roles, without touching GPU memory
+(reading `nvidia-smi` and `/sys`, and CUDA device attributes only):
+
+| What | Where it comes from | Formula |
+|---|---|---|
+| PCIe ceiling per card | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`; a card that does not answer is filled from `/sys/bus/pci/devices/<bdf>/max_link_speed` and `max_link_width` | one-way GB/s = lanes x per-generation coefficient (Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`). `--check` prints `PCIe Gen5x16 (~63.0 GB/s)`, and adds `running Gen4x16 (...)` when the link currently sits lower |
+| VRAM memory bandwidth per card | `python3` + `ctypes` on `libcuda.so.1`, `cuDeviceGetAttribute` (`MEMORY_CLOCK_RATE` = 36, `GLOBAL_MEMORY_BUS_WIDTH` = 37). Zero bytes allocated, no context created | GB/s = effective clock x bus width / 8 x 2. A card that answers nothing stays blank, and **the planner fills it with the mean of the others** so an unknown never quietly loses |
+
+Overrides: `STRATA_TP_MEM_BW="0:616.0,1:448.0"` (supply the numbers directly) and
+`STRATA_TP_NO_CUDA_PROBE=1` (skip the CUDA probe). Mock environments and a missing driver fall
+back on their own.
+
+**How `auto` decides** (`--check` prints the score breakdown on one line):
+
+| Decision | Rule |
+|---|---|
+| L1 (decoding) group | cards are grouped by the same family with VRAM within 15 %, and each group is scored as **total VRAM (GiB) x total memory bandwidth (GB/s)** (unknown bandwidth filled with the mean), plus **+25 %** when every pair is NVLink. The best group decodes. Because the multiplication uses group totals, a single fast-memory card with little VRAM cannot beat a pair or a big card |
+| leftover -> booster | of the cards left over, the **widest PCIe link** becomes `L2_GPU` (expert tier + Prefill) |
+| mode | a group of two or more plus a spare -> `tp+booster` (2), a group alone -> `tp` (1/3), two cards of different families -> `l1+booster` (4), one card or a box where splitting buys nothing -> `single` |
+| `L2_PF` follows the machine | when the booster's PCIe is **narrower** than the decode pool average, `L2_PF = 0` and the reason is printed (the round trip would cost more than the compute it saves). When it is **wider**, `L2_PF = 1` (the ratio is printed at 1.5x or more). If one side cannot be read, it stays `1` and says so |
+| what lands in the conf | `--preset recommended` (the default) fills `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 x cards` (16384..131072). `L2_2Q` stays **off by default** (opt-in). `--preset upstream` fills nothing, which is exactly upstream behaviour |
+
+**Naming a mode**: `--mode tp|tp+booster|l1+booster|single` forces one. A mode a person named
+explicitly that this card count cannot serve is a stop with **`rc 3`** (`--mode tp` on one card,
+`--mode tp+booster` with no spare). `--mode auto`, the default, only warns and still runs the
+toolchain diagnosis and writes the config. The numbered choice appears in a TTY only, with Enter
+taking the recommendation; `--yes`, `--check`, `--dry-run` and piped runs never wait.
+
+`run.sh` uses the same planner: one `GPUS` entry plus an `L2_GPU` resolves `strata-split-1`, and
+`--check` / `--dry-run` / a real start all work on a box with no `libnccl.so`.
+
+For a box that should start this at boot, `run.sh --print-systemd` prints a `systemd --user` unit
+to stdout (it registers nothing, starts nothing and writes no file).
 
 What is needed:
 
@@ -90,11 +132,10 @@ What is needed:
 
 | What it decides | Input | Output (written into `strata-tp.conf`) |
 |---|---|---|
-| the cards carrying TP | index / VRAM / arch from `nvidia-smi` | `GPUS = 1,2` |
-| the L2 tier | whether one card of another kind is left over | `L2_GPU = 0` |
+| the role of every card (`GPUS` / `L2_GPU` / mode) | index, model, VRAM, arch and PCIe from `nvidia-smi`, memory bandwidth from `libcuda.so.1`, `nvidia-smi topo -m`, scored as the section above explains | `GPUS = 1,2` with `L2_GPU = 0`, or one L1 card as `GPUS = 1` with `L2_GPU = 0` |
 | which arch to build | the **oldest** capability among the cards it will touch | `-DSTRATA_SPLIT_ARCH`, the rest shipped as real SASS in `STRATA_SPLIT_FAT_ARCHS` (no PTX JIT) |
-| which executables to build | how many cards the TP pool has | `-DSTRATA_SPLIT_CARDS=2` (combine with `--cards "2;3"`) |
-| how many jobs | RAM size (one nvcc process is about 3 GiB) | `--jobs N` (even a 128-thread box is capped by RAM) |
+| which executables to build | how many cards the placement gives the pool | `-DSTRATA_SPLIT_CARDS=2`; one L1 card gives `=1` and `strata-split-1` (combine with `--cards "1;2"`) |
+| how many jobs | `MemAvailable` (one nvcc / g++ process peaks near 3 GiB) and `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`. Free RAM decides, not total RAM, so the desktop and a running server keep breathing; an explicit `--jobs N` always wins |
 | memory limits | total RAM, current available, `ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
 | VRAM reserve | the free VRAM per card, what is left for the KV cache | `VRAM_RESERVE` (7.60 with 2 cards / 5.07 with 3 / 3.80 with 4 GiB) |
 | CPU limits | thread count and whether cgroup works | `CPU_PCT`, `USE_CGROUP = auto` |
@@ -106,7 +147,7 @@ Exit codes:
 |---|---|---|
 | 0 | diagnosis clean / `--dry-run` done / install done | started, or `--check` passed on every item |
 | 2 | bad argument | bad argument, or a card count the engine has no build for |
-| 3 | no TP pool (no answer from `nvidia-smi`, fewer than 2 cards, and no `--sm` / `--cards`) | no split engine binary (run `install.sh` or point at one with `--exe`) |
+| 3 | no placement: nothing answered from `nvidia-smi`, or a `--mode` named explicitly that this card count cannot serve (`tp` on one card, `tp+booster` with no spare). `--mode auto` only warns and still runs the diagnosis and writes the config | no split engine binary (run `install.sh` or point at one with `--exe`) |
 | 4 | - | `USE_CGROUP=on` but no `systemd-run --user` scope could be made |
 | 5 | - | no python for `terminal/serve/server.py` (`--no-server` runs the engine alone) |
 | 6 | - | `--model` / `--mtp` / `--tokenizer` / `--pack` points at nothing |
@@ -470,7 +511,10 @@ cmake --build build-tp --target strata-split-2 -j 12
 On a box without `ninja` the generator falls back to `Unix Makefiles` automatically.
 `STRATA_SPLIT_ARCH` is the **oldest** capability among the cards it will touch and
 `STRATA_SPLIT_FAT_ARCHS` the rest, so one single binary runs natively on every card (no PTX JIT).
-`STRATA_SPLIT_CARDS` is one of 2 / 3 / 4 / 6 / 8.
+`STRATA_SPLIT_CARDS` is one of 1 / 2 / 3 / 4 / 6 / 8. The `1` build is `strata-split-1` (one L1 card
+plus a booster): no ring and no collective are compiled in at all. A one-card-L1 box therefore
+builds `-DSTRATA_SPLIT_CARDS=1` with `--target strata-split-1`, which `install.sh --mode l1+booster`
+assembles for you.
 
 `engine/strata-split-*-sm75` (116 MB each) exceed GitHub's 100 MB limit and are therefore **not
 tracked by git** (`.gitignore`). They are absent from a fresh tree, so the build or `--deploy` of
@@ -479,8 +523,10 @@ tracked by git** (`.gitignore`). They are absent from a fresh tree, so the build
 ## Where the changes are
 
 - `scripts/tp/tp_common.sh` - shared GPU / NCCL / cgroup / memory resolution (`tp_find_nccl()` stops looking when `NCCL_LIB=none`)
+  - bandwidth and roles: `tp_pcie_rows()` / `tp_pcie_sysfix()` (PCIe generation and width -> GB/s), `tp_mem_bw_rows()` (VRAM bandwidth from CUDA attributes only), `tp_role_rows()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()` (group scoring, mode choice, automatic `L2_PF`), `tp_jobs_auto()` (jobs from free RAM), `tp_resolve_model()` (a split GGUF set inside `--model <dir>`)
 - `scripts/tp/install.sh` - diagnosis, `strata-tp.conf` generation, cmake assembly, venv, `--deploy`
 - `scripts/tp/run.sh` - priority resolution, preflight, cgroup, run config generation, starting the server
+- `scripts/tp/run.sh --print-systemd` - a `systemd --user` unit on stdout (registers nothing, starts nothing, writes no file)
 - `scripts/tp/strata-tp.conf.example` - annotated template with every knob
 - `engine/src/split/src/l2_offload.{hpp,cu}` - the L2 arena, pinned staging, selftest, the Phase 10 2Q (`q2` namespace)
 - `engine/src/split/src/l2_pf.{hpp,cu}` - Prefill on L2 (resident / streamed tier, slot overlap and its ordering invariants)
@@ -489,6 +535,7 @@ tracked by git** (`.gitignore`). They are absent from a fresh tree, so the build
 - `engine/src/split/src/engine_common.cu` - building `dyn_draft` at startup and swapping at the quiescent boundary
 - `engine/src/split/src/prefill.cu` - zero-weight masking, the addend hand-off, pass progress, prompt shape observation
 - `engine/src/split/src/moe.cuh` / `hc.cuh` / `kernels.cu` - the Phase 9 sharing, 16-byte words, the q/k/v gate (existing bodies untouched)
+  - one card: the allow-list and `strata-split-1` target in `engine/src/split/CMakeLists.txt`, `k_att_own` / `k_ring_local` in `kernels.cu` (generated only under `#if FNX_NCARD == 1`; the code and register counts of the two-or-more-card builds do not change by one bit), the ring wiring in `engine.cu` behind `if constexpr (NCARD > 1)`, and the budgets, indices and `Pend` initialisation in `card_split.hpp` / `model.hpp` / `card_check.hpp` / `prefill.cu` / `l2_dec.cu` / `l2_offload.cu` measured against a single card
 - `engine/src/tpopt/` - the wait guard (`WaitGuard`) and peer synchronization
 - `engine/src/split/src/hip/rccl_dl.hpp` - dlopen candidates reduced to generic names (a local NCCL comes from `FNX_RCCL_LIB`)
 - `terminal/serve/server.py` and `terminal/tools/dyn_draft_meta.py` - write the vocabulary classification from the tokenizer once (`FNX_DYN_DRAFT` = 0 leaves the environment alone)

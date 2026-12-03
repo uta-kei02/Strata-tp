@@ -5,14 +5,21 @@
 # A line whose value is commented out is "not set", which is not the same as setting it to empty: unset knobs
 # are never exported, so the engine keeps its own code default and an ordinary run stays an upstream run.
 # Numbers only where a number is asked for. A "#" at the start of a line, and " # ..." after a value, are comments.
+#
+# The knobs below are the ones of app 0.2.24 / engine 0.1.72. install.sh writes a copy of this file for your box:
+# it measures the PCIe path and the memory bandwidth of every card, decides which cards are worth decoding with and
+# which one becomes the booster, and fills in what it decided (--preset upstream leaves every optional line
+# commented out instead, which is the upstream run on the same hardware).
 
 # ---------------------------------------------------------------- the mix that has run longest (recommended)
 #   MOE_WSHARE = 1                     Phase 9: decode one expert weight block once per window
 #   DYN_DRAFT  = 1 with DYN_DRAFT_M = 98304  the draft frame follows the language while it answers
-#   FNX_L2_DYN = 2                     swap the L2 arena at the pass boundary. There is NO conf key and no
-#                                      run.sh flag for it: export FNX_L2_DYN=2 in the shell that starts
-#                                      scripts/tp/run.sh, which passes the environment through untouched.
+#   L2_DYN     = 2                     swap the L2 arena at the pass boundary -> FNX_L2_DYN (the L2 section below)
 #   L2_2Q      = 0                     leave the second queue off until you have verified it (Phase 10 below).
+#
+# That mix is what install.sh --preset recommended fills in for you, together with the L2_PF choice your PCIe
+# widths deserve. Every one of these lines can be set by hand instead: an argument beats a STRATA_TP_... variable
+# beats this file, so nothing here is a lock-in.
 
 # ---------------------------------------------------------------- which model
 # Fill these three in. They are paths on your machine; nothing here is baked into the engine.
@@ -24,8 +31,12 @@ PACK        =                 # the model folder: the display name, and the toke
 #MODEL_NAME  =                 # run config display name; default = the PACK folder name
 
 # ---------------------------------------------------------------- cards and port
-GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (2, 3, 4, 6 or 8 of them)
+GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1, 2, 3, 4, 6 or 8 of them)
 #L2_GPU         =             # one more index, kept aside as the expert tier (L2). Commented out = no L2 tier
+                              # One card in GPUS plus one L2_GPU is the l1+booster placement: the roomier card
+                              # decodes alone (strata-split-1, no collective and no libnccl at all) while the other
+                              # holds the expert tier and takes the Prefill traffic. That is the placement two
+                              # unlike cards - neither of which holds the model by itself - are best used for.
 #L2_GIB         =             # GiB the L2 tier may hold; empty = the engine sizes it from the free VRAM it finds
 #L2_RESERVE_GIB =             # GiB left free on the L2 card
 PORT            = 8080        # OpenAI-compatible endpoint port
@@ -33,6 +44,8 @@ HOST            = 127.0.0.1   # 0.0.0.0 to answer the whole LAN
 USE_CGROUP      = auto        # auto | on | off. auto uses a systemd-run --user scope when one can be made,
                               # and falls back to the engine's own soft caps when it cannot (no user systemd,
                               # cgroup v1, a container). "on" refuses to start without a real cgroup.
+                              # "off" is what a systemd service wants: the unit printed by run.sh --print-systemd
+                              # passes --no-cgroup, because systemd already caps the service it starts.
 
 # ---------------------------------------------------------------- limits
 MEM_CAP_GIB     = 32          # memory ceiling for the process group [GiB] -> cgroup MemoryMax and FNX_RAM_LIMIT_GB
@@ -72,6 +85,9 @@ RESERVE         = 0           # extra GiB kept off the ceiling for a second serv
 #L2_DEC        = 1           # answer the arena half of a Decode round on L2   -> FNX_L2_DEC
 #L2_DROP_HOST  = 0           # return the host page-locked originals the arena already holds (1 / 2) -> FNX_L2_DROP_HOST
 #L2_PF_TIMING  = 0           # one line per Prefill pass with the L2 card's own breakdown -> FNX_L2_PF_TIMING
+#L2_DYN        = 2           # re-lay the L2 arena at the pass boundary, 2 = also during Decode -> FNX_L2_DYN.
+                              # This is the switch the recommended mix asks for; install.sh fills it when it gave
+                              # this box an expert tier, and its value comes from the same measurement.
 
 # ---------------------------------------------------------------- Phase 9: kernel-side sharing (all off by default)
 #MOE_WSHARE     = 0           # decode one expert weight block once per window  -> FNX_MOE_WSHARE

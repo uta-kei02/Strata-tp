@@ -34,6 +34,9 @@
 既定 off のスイッチの後ろに置いたので、通常の利用では本家と同じ動作のままです。engine 側の差分・インストーラ・検証
 スクリプト・この記載は 1 行残らず AI が書いています（人が担当したのはコマンド実行と実測値の回収のみ）。
 
+現在のベースは本家 `03bb4f48b`（Strata **0.2.24** / engine **0.1.72**）です。通常の merge commit として取り込んだ
+ので `git log` には両方の履歴が残り、fork の変更はすべてその上に載ります。
+
 **クイックスタート（3 コマンド）**
 
 ```bash
@@ -43,11 +46,27 @@ nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパス�
 ./scripts/tp/run.sh         # 事前検査 -> プロセス群に上限を課す -> サーバー起動
 ```
 
+`install.sh` は書き込む前に、その箱が本当に答えるべき 2 つの質問に答えます。どの GPU にどの仕事をさせるか、そして
+この箱が払える上限がいくらかです。`--mode auto|tp|tp+booster|l1+booster|single` で役割を名指しできます（端末で
+動かすと実測の推奨が Enter に来る番号選択になります）。`--check` はディスクに触れず両方に答え、`--model <dir>` は
+分割 GGUF の一式をその場で解決し、`./scripts/tp/run.sh --print-systemd` は起動時に立ち上げたい箱の unit ファイルを
+表示します（登録はしません）。
+
 **本家との主な違い**
 
 - **世代を問わない NVIDIA GPU のテンソル並列** - card も arch もビルド対象も `nvidia-smi` から読みます（機種名を
   コードに書いていません）。NVLink の P2P direct exchange、RCCL（標準パス・conda・pip の `nvidia-nccl-cu*` から
   自動探索）、CPU Hybrid TP の待機を `futex park` に切り替える経路を持ちます。
+- **実測した帯域から役割を決める**（推測で並べ替えない）- 各カードの PCIe 上限（`pcie.link.gen.max` ×
+  `link.width.max`、query が空なら `/sys/bus/pci/.../max_link_*` で補完）と VRAM の理論メモリ帯域
+  （`cuDeviceGetAttribute` の memory clock / bus width。GPU メモリを 1 B も確保しない）を 1 つのスコアにまとめます
+  （グループ合計 VRAM × 合計メモリ帯域 ＋ NVLink が実在するならボーナス）。これで単体帯域だけ高い小容量カードが
+  大容量ペアに誤勝利せず、Prefill は booster 側の link が decode プールより太いときだけ渡されます（細いと
+  `L2_PF` は自動的に 0 になり、理由も印字されます）。
+- **異種 2 枚 = 1 枚で単独 decode ＋ ブースター（`strata-split-1`）** - `STRATA_SPLIT_CARDS=1` がビルドできるため、
+  容量・メモリ帯域の大きい 1 枚がリングなし（collective ライブラリ不要＝`libnccl.so` の無い箱でも起動）でモデルを
+  丸ごと担い、余力の 1 枚が expert 枠と Prefill を持ちます。2 枚で異種のときの既定が `l1+booster` で、既存の L2 系
+  スイッチはそのまま使えます。
 - **余力の 1 枚を L2 = エキスパート専用枠として追加する階層化** - 同種 2 枚で TP を組んだとき、別世代の 1 枚を expert
   専用に切り、Prefill の加算項はそちらの命令幅（`sm_120 HMMA.16816`）で、Decode の arena 分はそこで演算します。参考環境（改造 RTX 2080 Ti 22GB `sm_75` x2 +
   RTX 5070 `sm_120`）の実測で 10K 級 cold **1,418〜1,445 tok/s**、`tier compute` 約 1,912 → 279 ms、短文の Prefill

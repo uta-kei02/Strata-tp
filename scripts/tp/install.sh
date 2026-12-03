@@ -16,27 +16,47 @@
 #                      nvidia-smi. The oldest one becomes STRATA_SPLIT_ARCH and the rest become real SASS beside
 #                      it through STRATA_SPLIT_FAT_ARCHS, which is how a box of two sm_75 cards plus one sm_120
 #                      card gets a single executable every card runs natively.
-#   --cards <list>     card counts to build executables for ("2", "2;3"). Default: the pool this box has.
+#   --cards <list>     card counts to build executables for ("1", "2", "2;3"). Default: the placement this box
+#                      gets, so a box of one decoding card plus one booster asks for strata-split-1 by itself.
 #   --jobs <N>         parallel compile jobs. Default: what this box's RAM can afford, so a 128-thread box with
-#                      16 GiB of RAM does not launch 128 nvcc processes.
+#                      16 GiB free does not launch 128 nvcc processes. The RAM free *right now* decides, not the
+#                      RAM the box has: a server already using half of it halves the job count too.
 #   --build-dir <dir>  the cmake build directory (default: build-tp, git-ignored, found by scripts/tp/run.sh)
 #   --deploy           also copy each built engine to engine/strata-split-N-sm<SM>, atomically (temp then mv)
 #   --config <path>    where strata-tp.conf goes (default: the repository root)
 #   --force            overwrite an existing strata-tp.conf, and an existing engine a --deploy would replace
 #   --skip-venv        do not make a venv; run.sh then uses the python3 on PATH (or STRATA_TP_PYTHON)
 #   --python <path>    which interpreter makes the venv
+#   --mode <m>         which role each card gets: auto (default), tp, tp+booster, l1+booster, single.
+#                      auto scores the cards by VRAM x VRAM bandwidth (plus a bonus when they are joined by
+#                      NVLink) and reads each card's PCIe path, so the cards worth decoding with get the decode
+#                      pool and the card with the widest link gets the L2 expert tier and the Prefill traffic.
+#                      An interactive run then offers the placements this box can actually serve, with its own
+#                      recommendation on Enter; --yes, --check, --dry-run and a pipe never wait for an answer.
+#   --preset <p>       recommended (default) also fills the performance switches this fork measured into the conf
+#                      it writes; upstream leaves every one of them commented out: the same box, either run.
+#   --model <path>     the model to put into the conf. A file, or a folder: a folder holding a split GGUF resolves
+#                      to its first part (-00001-of-NNNNN), which is the file the engine opens.
+#   --mtp <dir>        the MTP draft layer folder to put into the conf. Optional: without it the engine starts
+#                      with drafting off, and DYN_DRAFT then has nothing to swap.
+#   --yes              ask nothing, wait for nothing: take the placement auto recommends.
+#   --no-config        write no conf file at all (a build-only run, or a box configured by environment instead)
 #
 # What it works out on its own: the cards (index, model, VRAM, compute capability) come from nvidia-smi and their
-# link situation from "nvidia-smi topo -m". Two or three equivalent cards become a symmetric tensor-parallel pool;
-# a roomiest identical pair plus a card of a different kind becomes a tensor-parallel pool plus an L2 expert tier.
+# link situation from "nvidia-smi topo -m". Each card's PCIe path comes from pcie.link.gen.max and width.max
+# (with sysfs behind them when that query withholds the numbers) and becomes a real bandwidth; each card's memory
+# bandwidth comes from cuDeviceGetAttribute through ctypes, which allocates nothing and so is safe beside a
+# server that is already answering. Two or three equivalent cards become a symmetric tensor-parallel pool; the
+# roomiest group plus a card of another kind becomes a pool plus an L2 expert tier; two unlike cards, neither of
+# which holds the model by itself, become one card that decodes and one booster beside it (strata-split-1).
 # The memory ceilings come from this box's RAM and RLIMIT_MEMLOCK, the CUDA architecture from the oldest card the
 # run will touch. Nothing is named after one particular machine: no product name, no fixed port, no folder path.
 #
 # Exit codes:
 #   0   --check agrees that this box can build and run it, or --dry-run finished printing, or a real install worked
 #   2   a bad argument
-#   3   no tensor-parallel pool: nvidia-smi answered nothing, or there is less than one card pair, and --sm /
-#       --cards did not name a target to build anyway
+#   3   no placement: nvidia-smi answered nothing, or the cards this box has cannot serve the --mode that was
+#       asked for, and --sm / --cards did not name a build target anyway
 #   61  a CUDA build was asked for and the toolchain cannot do it (no nvcc, no cmake 3.24 or newer, no ninja and
 #       no make, no g++)
 #
@@ -61,11 +81,16 @@ step() { printf '\n== %s\n' "$*"; }
 cmd_line() {
     printf '    %s \\\n' "$1"
     shift
-    local a
+    local a i=0 n=$#
     for a in "$@"; do
+        i=$((i + 1))
         case "$a" in
-            *[!A-Za-z0-9_./=+:-]*) printf '      "%s"\n' "$a" ;;
-            *) printf '      %s\n' "$a" ;;
+        *[!A-Za-z0-9_./=+:-]*)
+            if [ "$i" -lt "$n" ]; then printf '      "%s" \\\n' "$a"; else printf '      "%s"\n' "$a"; fi
+            ;;
+        *)
+            if [ "$i" -lt "$n" ]; then printf '      %s \\\n' "$a"; else printf '      %s\n' "$a"; fi
+            ;;
         esac
     done
 }
@@ -79,6 +104,7 @@ usage() { sed -n '1,/^set -euo pipefail$/p' "$0"; }
 
 CHECK=0; DRY=0; NO_BUILD=0; DEPLOY=0; SKIP_VENV=0; FORCE=0
 SM_LIST=""; CARDS_LIST=""; JOBS=""; BUILD_DIR="build-tp"; CONF_OUT=""; PY=""
+MODE="auto"; PRESET="recommended"; YES=0; NO_CONFIG=0; MODEL_IN=""; MTP_IN=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -95,10 +121,25 @@ while [ $# -gt 0 ]; do
     --force) FORCE=1 ;;
     --skip-venv) SKIP_VENV=1 ;;
     --python) shift; need_arg PY --python "$@" ;;
+    --mode) shift; need_arg MODE --mode "$@" ;;
+    --preset) shift; need_arg PRESET --preset "$@" ;;
+    --model) shift; need_arg MODEL_IN --model "$@" ;;
+    --mtp) shift; need_arg MTP_IN --mtp "$@" ;;
+    --yes) YES=1 ;;
+    --no-config) NO_CONFIG=1 ;;
     *) die "unknown argument \"$1\" (see --help)" ;;
     esac
     shift
 done
+
+case "$MODE" in
+auto | tp | tp+booster | l1+booster | single) ;;
+*) die "--mode takes auto, tp, tp+booster, l1+booster or single, not \"$MODE\"" ;;
+esac
+case "$PRESET" in
+recommended | upstream) ;;
+*) die "--preset takes recommended or upstream, not \"$PRESET\"" ;;
+esac
 
 [ "$CHECK" = 1 ] && [ "$DRY" = 1 ] && DRY=0
 [ -n "$PY" ] && [ ! -x "$PY" ] && die "--python is not executable: $PY"
@@ -108,12 +149,36 @@ STOP=""   # the code --check reports: the first thing that would stop a real ins
 # ------------------------------------------------------------------- 1) the cards
 # The card list, the sizes and the architecture all come from nvidia-smi; nothing here knows a product name. The
 # P2P table is advice, not a gate: without NVLink the engine keeps working over its CPU hybrid TP path.
+# The two bandwidth columns are what the placement is scored on, so they are printed next to the card they belong
+# to: the PCIe number is the capable link (the running one when it is narrower), the VRAM number is the theoretical
+# memory bandwidth the CUDA driver reports for that card. A probe that answers nothing prints "unknown" instead of
+# a zero, because an unknown must never quietly lose a comparison to a card that happened to answer.
+PCI_ROWS="$(tp_pcie_rows || true)"
+MBW_ROWS="$(tp_mem_bw_rows || true)"
+pcie_for() {
+    local want="$1" i b gen wid cgen cwid
+    while IFS='|' read -r i b gen wid cgen cwid; do
+        [ "$i" = "$want" ] || continue
+        tp_pcie_label "$gen" "$wid" "$cgen" "$cwid"
+        return 0
+    done <<<"${PCI_ROWS:-}"
+    printf 'PCIe unknown'
+}
+mem_for() {
+    local want="$1" i clk bits gbps
+    while IFS='|' read -r i clk bits gbps; do
+        [ "$i" = "$want" ] || continue
+        if [ -n "$gbps" ]; then printf '%s GB/s VRAM' "$gbps"; return 0; fi
+    done <<<"${MBW_ROWS:-}"
+    printf 'VRAM bandwidth unknown'
+}
 step "the cards on this box"
 ROWS="$(tp_gpu_rows || true)"
 if [ -n "$ROWS" ]; then
-    printf '  %-6s %-36s %10s %6s\n' index model "VRAM_MiB" arch
+    printf '  %-6s %-34s %10s %6s  %-52s %s\n' index model "VRAM_MiB" arch \
+        "PCIe (capable, or running when narrower)" "memory"
     while IFS='|' read -r g nm mem sm; do
-        printf '  %-6s %-36s %10s %6s\n' "$g" "$nm" "$mem" "sm_$sm"
+        printf '  %-6s %-34s %10s %6s  %-52s %s\n' "$g" "$nm" "$mem" "sm_$sm" "$(pcie_for "$g")" "$(mem_for "$g")"
     done <<<"$ROWS"
     PAIRS="$(tp_p2p_pairs || true)"
     if [ -n "$PAIRS" ]; then
@@ -125,19 +190,88 @@ else
     warn "  nvidia-smi answered nothing: no driver, or no CUDA card the driver knows"
 fi
 
-POOL=""; POOL_L2="none"; POOL_CARDS=""; POOL_SM=""; POOL_FAT=""; REC_OK=0
-if tp_recommend; then
-    REC_OK=1
-    POOL="$TP_REC_GPUS"; POOL_L2="$TP_REC_L2"; POOL_CARDS="$TP_REC_CARDS"
-    POOL_SM="$TP_REC_SM"; POOL_FAT="$TP_REC_FAT"
+# What the placement decision cost, in the machine's own numbers: the score of the pool that won, and the link of
+# the card that got the booster role. Both come out so a person can disagree with the machine about which card
+# should decode, and then say so with --mode.
+report_plan() {
+    note "  mode: $TP_REC_MODE, $PRESET preset"
     note "  plan: $TP_REC_WHY"
-    if [ "$POOL_L2" = "none" ]; then
-        note "  tensor parallel over cards $POOL, no expert tier (set L2_GPU in strata-tp.conf to add one)"
+    printf '%s' "$TP_REC_SCORES" | tr ';' '\n' | while IFS= read -r s; do
+        [ -n "$s" ] && note "  why:  $s"
+    done
+    if [ "$POOL_L2" = none ]; then
+        note "  no expert tier: every visible card does tensor parallel (L2_GPU in strata-tp.conf adds one)"
     else
-        note "  tensor parallel over cards $POOL, L2 expert tier on card $POOL_L2"
+        note "  L2_PF would be $TP_REC_L2_PF: $TP_REC_L2PF_WHY"
+    fi
+    return 0
+}
+take_plan() {
+    if tp_role_plan "$MODE"; then
+        POOL="$TP_REC_GPUS"; POOL_L2="$TP_REC_L2"; POOL_CARDS="$TP_REC_CARDS"
+        POOL_SM="$TP_REC_SM"; POOL_FAT="$TP_REC_FAT"
+        REC_OK=1
+        return 0
+    fi
+    POOL=""; POOL_L2="none"; POOL_CARDS=""; POOL_SM=""; POOL_FAT=""
+    REC_OK=0
+    return 1
+}
+
+# The interactive choice, and only when a person is actually watching: --yes, --check, --dry-run and anything
+# piped or scripted never wait. The recommended placement is the first line and lands on Enter, and the list only
+# ever offers the placements the cards on this box could really serve.
+ask_mode() {
+    local ans n=0 k why
+    note ""
+    note "  how should these cards be used?"
+    while IFS='|' read -r k why; do
+        [ -n "$k" ] || continue
+        n=$((n + 1))
+        if [ "$n" -eq 1 ]; then
+            printf '    [%d] %-12s %s\n' "$n" "$k (Enter)" "$why"
+        else
+            printf '    [%d] %-12s %s\n' "$n" "$k" "$why"
+        fi
+    done <<<"$TP_REC_CHOICES"
+    printf '  choice [Enter = %s]: ' "$TP_REC_MODE"
+    read -r ans || return 0
+    ans="${ans//$'\r'/}"
+    [ -z "$ans" ] && return 0
+    case "$ans" in *[!0-9]*) die "--mode wants a number from that list, not \"$ans\"" ;; esac
+    n=0
+    while IFS='|' read -r k why; do
+        [ -n "$k" ] || continue
+        n=$((n + 1))
+        if [ "$n" = "$ans" ]; then MODE="$k"; return 0; fi
+    done <<<"$TP_REC_CHOICES"
+    die "there is no choice number $ans on this box"
+}
+
+POOL=""; POOL_L2="none"; POOL_CARDS=""; POOL_SM=""; POOL_FAT=""; REC_OK=0
+TP_PRESET="$PRESET"
+if take_plan; then
+    report_plan
+    if [ "$MODE" = auto ] && [ "$YES" = 0 ] && [ "$CHECK" = 0 ] && [ "$DRY" = 0 ] && [ -t 0 ] && [ -t 1 ]; then
+        wanted="$TP_REC_MODE"
+        ask_mode
+        if [ "$MODE" != auto ] && [ "$MODE" != "$wanted" ]; then
+            if take_plan; then
+                report_plan
+            else
+                die "  no card plan: ${TP_REC_WHY:-that placement needs cards this box does not have}" 3
+            fi
+        fi
     fi
 else
-    warn "  no card pool: ${TP_REC_WHY:-nvidia-smi answered nothing}"
+    # auto means "use whatever these cards can do", so a box that answers nothing is a warning and the plain
+    # upstream defaults stay in charge. A named --mode is a promise: when the cards cannot keep it, say so and
+    # stop (rc 3) instead of quietly serving a placement nobody asked for.
+    if [ "$MODE" = auto ]; then
+        warn "  no card plan: ${TP_REC_WHY:-nvidia-smi answered nothing}"
+    else
+        die "  no card plan: ${TP_REC_WHY:-nvidia-smi answered nothing}" 3
+    fi
 fi
 
 # arch list: oldest first, so the base architecture is the one every card the run touches can execute natively.
@@ -161,8 +295,9 @@ if [ -n "$SM_ALL" ]; then
     esac
 fi
 
-# card counts: 2 / 3 / 4 / 6 / 8 is what the engine has targets for (engine/src/split/CMakeLists.txt:132 refuses
-# anything else), so a typo here is a stop rather than a cmake FATAL_ERROR minutes later.
+# card counts: 1 / 2 / 3 / 4 / 6 / 8 is what the engine has targets for (engine/src/split/CMakeLists.txt:140 refuses
+# anything else), so a typo here is a stop rather than a cmake FATAL_ERROR minutes later. 1 is the single decoding
+# card of a l1+booster box: no collective at all, the second card holds the expert tier and prefills it.
 norm_cards() {
     printf '%s' "$1" | tr ',' ';' | tr -s ';' '\n' | grep -E '^[0-9]+$' | sort -n -u | paste -sd';' - || true
 }
@@ -171,7 +306,7 @@ if [ -n "$CARDS_LIST" ]; then
     CARDS="$(norm_cards "$CARDS_LIST")"
     [ -n "$CARDS" ] || die "--cards wants card counts, for example --cards \"2\" or --cards \"2;3\""
     for n in $(printf '%s' "$CARDS" | tr ';' ' '); do
-        case "$n" in 2 | 3 | 4 | 6 | 8) ;; *) die "--cards takes 2, 3, 4, 6 or 8, not $n" ;; esac
+        case "$n" in 1 | 2 | 3 | 4 | 6 | 8) ;; *) die "--cards takes 1, 2, 3, 4, 6 or 8, not $n" ;; esac
     done
 elif [ "$REC_OK" = 1 ]; then
     CARDS="$POOL_CARDS"
@@ -190,7 +325,7 @@ fi
 
 if [ -z "$SM_BASE" ]; then
     STOP=3
-    note "  no build target: two CUDA cards or an explicit --sm \"75\" are needed to know what to compile for"
+    note "  no build target: CUDA cards or an explicit --sm \"75\" are needed to know what to compile for"
 fi
 
 # ---------------------------------------------------------------- 2) the toolchain
@@ -285,10 +420,16 @@ if [ -n "$NCCL" ]; then
     printf '  %-12s %s\n' collective "$NCCL"
 else
     printf '  %-12s none found (system paths, conda, a pip nvidia-nccl-cu* wheel)\n' collective
-    warn "    a run needs libnccl.so.2, which the engine loads by itself when it starts"
-    warn "    (engine/src/split/src/hip/rccl_dl.hpp). Get one with: pip install nvidia-nccl-cu12"
-    warn "    (or the distro package libnccl2), or point STRATA_TP_NCCL_LIB / FNX_RCCL_LIB at a file you have."
-    warn "    Building does not need it, so this is advice, not a stop."
+    if printf '%s' ";$CARDS;" | grep -q ';1;'; then
+        note "    strata-split-1 needs none of it: one card runs the model alone and talks to no peer, so this"
+        note "    build starts and answers with no libnccl anywhere on the box"
+    fi
+    if printf '%s' ";$CARDS;" | grep -qE ';(2|3|4|6|8);'; then
+        warn "    a multi-card run needs libnccl.so.2, which the engine loads by itself when it starts"
+        warn "    (engine/src/split/src/hip/rccl_dl.hpp). Get one with: pip install nvidia-nccl-cu12"
+        warn "    (or the distro package libnccl2), or point STRATA_TP_NCCL_LIB / FNX_RCCL_LIB at a file you have."
+        warn "    Building does not need it, so this is advice, not a stop."
+    fi
 fi
 
 # --------------------------------------------------------- 3) the ceilings this box gets
@@ -337,10 +478,11 @@ elif [ -n "$MISSING" ]; then
 fi
 
 # ------------------------------------------------- 4) strata-tp.conf for this box
-# The template stays a template. What gets written is a copy of it with the numbers this box was measured with,
-# and the four path lines (MODEL / MTP / TOKENIZER / PACK) are left exactly as they are, because only you know
-# where the weights live. A line that the template comments out stays commented unless this run has a value for
-# it, which is how L2_GPU and VRAM_RESERVE appear only when this box actually has an expert tier.
+# The template stays a template. What gets written is a copy of it with the numbers this box was measured with.
+# TOKENIZER and PACK are left as they are, because only you know where the weights live; MODEL and MTP are filled
+# when --model / --mtp named them (a folder for --model resolves to the split GGUF head file it holds). A line the
+# template comments out stays commented unless this run has a value for it, which is how L2_GPU and VRAM_RESERVE
+# appear only when this box actually has an expert tier, and how --preset upstream changes nothing at all.
 step "the config file"
 TPL="$HERE/strata-tp.conf.example"
 [ -f "$TPL" ] || die "missing template scripts/tp/strata-tp.conf.example"
@@ -355,12 +497,35 @@ add_fill() {   # KEY VALUE: an empty value means "leave the template line as it 
 if [ "$REC_OK" = 1 ]; then
     add_fill GPUS "$POOL"
     if [ "$POOL_L2" != none ]; then add_fill L2_GPU "$POOL_L2"; fi
+    # The mix this fork measured, in the machine's own numbers: an L2 tier gets the prefill choice the link width
+    # decided, the decode pool gets the sharing and the draft-frame switches. --preset upstream leaves this empty,
+    # and then every one of these lines stays commented out in the file it writes, so an unset knob stays the
+    # engine's own default and the run is the upstream run. L2_2Q is never in here: it stays opt-in.
+    if [ -n "$TP_REC_EXTRA" ]; then
+        while IFS='=' read -r ek ev; do
+            [ -n "$ek" ] || continue
+            add_fill "$ek" "$ev"
+        done <<<"$(printf '%s' "$TP_REC_EXTRA" | tr ';' '\n')"
+    fi
 fi
 add_fill MEM_CAP_GIB "$SUG_MEM_CAP"
 add_fill MLOCK_MAX_GIB "$SUG_MLOCK"
 add_fill VRAM_RESERVE "$SUG_VRAM_RES"
 add_fill CPU_PCT "$SUG_CPU_PCT"
 add_fill MEM_SWAP_MAX "$SUG_SWAP"
+
+# A folder is a legitimate thing to point at: a split GGUF set is one folder full of parts, and the engine opens
+# the first part and finds the rest beside it. Ambiguity is a stop, not a guess - serving the wrong model because
+# a glob matched two of them is the kind of mistake nobody notices until the answers look odd.
+if [ -n "$MODEL_IN" ]; then
+    resolved_model="$(tp_resolve_model "$MODEL_IN")" ||
+        die "cannot work out which model --model \"$MODEL_IN\" means (the candidates are above)"
+    add_fill MODEL "$resolved_model"
+fi
+if [ -n "$MTP_IN" ]; then
+    [ -d "$MTP_IN" ] || die "--mtp wants the folder that holds the draft layer, and \"$MTP_IN\" is not a folder"
+    add_fill MTP "$MTP_IN"
+fi
 
 show_fill() {
     local l
@@ -404,19 +569,27 @@ render_conf() {
 }
 
 printf '  %-16s %s\n' template "$TPL"
-printf '  %-16s %s\n' target "$CONF_OUT"
-if [ -f "$CONF_OUT" ] && [ "$FORCE" = 0 ]; then
+if [ "$NO_CONFIG" = 1 ]; then
+    printf '  %-16s %s (untouched: --no-config)\n' target "$CONF_OUT"
+    note "  what that file would have held:"
+    show_fill
+elif [ -f "$CONF_OUT" ] && [ "$FORCE" = 0 ]; then
+    printf '  %-16s %s\n' target "$CONF_OUT"
     note "  kept: that file already exists and --force was not asked for. What this box would get:"
     show_fill
 elif [ "$CHECK" = 1 ] || [ "$DRY" = 1 ]; then
+    printf '  %-16s %s\n' target "$CONF_OUT"
     note "  not written (--check / --dry-run). What it would contain:"
     show_fill
 else
+    printf '  %-16s %s\n' target "$CONF_OUT"
     tmp="$CONF_OUT.tp-new.$$"
     mkdir -p "$(dirname "$CONF_OUT")"
     if render_conf > "$tmp"; then
         mv "$tmp" "$CONF_OUT"
         note "  written. Fill in MODEL / MTP / TOKENIZER / PACK, then: ./scripts/tp/run.sh --check"
+        note "  what the cards and the switches were set to:"
+        show_fill
     else
         rm -f "$tmp"
         die "could not render $CONF_OUT"
@@ -439,10 +612,11 @@ esac
 
 NCPU="$( { nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo; } 2>/dev/null || echo 4)"
 if [ -z "$JOBS" ]; then
-    JOBS="$(awk -v t="$MEM_TOTAL" -v n="$NCPU" 'BEGIN { j = int(t / 3); if (j > 16) j = 16
-        if (j > n) j = n; if (j < 1) j = 1; print j }')"
-    note "  jobs $JOBS: one nvcc of this tree costs about 3 GiB of RAM, so RAM decides, not the thread count"
-    note "    (this box has $NCPU threads and $MEM_TOTAL GiB; --jobs N overrides)"
+    JOBS="$(tp_jobs_auto)"
+    note "  jobs $JOBS: one nvcc of this tree costs about 3 GiB, so the memory free right now decides, not the"
+    note "    thread count: MemAvailable ${MEM_AVAIL} GiB / 3, and never more than half of the ${NCPU} threads."
+    note "    Building the box's whole 16 GiB at once is what makes a kernel OOM while a server is loading."
+    note "    --jobs N overrides both limits."
 fi
 
 CFG=(-S "$STRATA_HOME/engine" -B "$BUILD_ABS" -G "$GEN" -DCMAKE_BUILD_TYPE=Release)
@@ -562,13 +736,28 @@ fi
 
 # ------------------------------------------------------------- 6) verdict and next steps
 step "what to do next"
-if [ -f "$CONF_OUT" ]; then
-    note "  1  the model paths live in $CONF_OUT: MODEL (for a split GGUF, the first part), MTP, TOKENIZER, PACK"
+note "  1  one path is needed before anything starts, and it is the model:"
+if [ -n "${resolved_model:-}" ]; then
+    note "       MODEL = $resolved_model (already filled into ${CONF_OUT})"
+elif [ -f "$CONF_OUT" ] && grep -qE '^[[:space:]]*MODEL[[:space:]]*=[[:space:]]*[^[:space:]#]' "$CONF_OUT"; then
+    note "       MODEL = (set in ${CONF_OUT})"
 else
-    note "  1  put the model paths into $CONF_OUT: MODEL (for a split GGUF, the first part), MTP, TOKENIZER, PACK"
+    note "       MODEL = /path/to/model.gguf        # required: a single GGUF, or a folder holding a split set"
+    note "                                          # a folder resolves to its -00001-of-NNNNN part, which is"
+    note "                                          # the file the engine opens; or pass --model once and install"
+    note "                                          # fills it for you"
 fi
+note "     everything else is optional, and the engine says so out loud when a path is missing:"
+note "       MTP        the draft-layer folder. Without it drafting stays off, so DYN_DRAFT has nothing to swap"
+note "       TOKENIZER  the folder with tokenizer.json / vocab.json. It also lets the server build the draft"
+note "                  vocabulary map on its own, which is what makes DYN_DRAFT work from a plain safetensors"
+note "                  model with no GGUF anywhere"
+note "       PACK       the Strata pack directory. Without it the engine reads the GGUF directly"
+note "       DRAFT_VOCAB an initial draft vocabulary. MTP covers this, so it is rarely needed"
 note "  2  ./scripts/tp/run.sh --check     # resolves the conf, then checks the cards, VRAM, RAM, memlock and the port"
 note "  3  ./scripts/tp/run.sh             # starts it, on the port strata-tp.conf names (8080 in the template)"
+note "     ./scripts/tp/run.sh --print-systemd  # a unit file for a box that should start this at boot; it prints"
+note "                                          # the unit and registers nothing, so nothing is surprised later"
 note ""
 note "  Every performance switch this fork adds is off until a conf line or an argument turns it on, so a plain"
 note "  run.sh is the upstream run. The switches and the measured numbers are in README_tp_opt.en.md (and"

@@ -14,11 +14,11 @@
 
 | 項目 | 値 |
 |---|---|
-| 本家 base SHA | `3142b66b96e9c0e775e30f620b11b191a1427c2a`（main） |
-| 作業ブランチ | `feat/tp-generic-installer`（汎用インストーラと手順書）。engine 側の Phase 9-11 は `feat/tp-p11-dyn-draft` までで確定済み。L2 tier 側は `feat/m3-2-dynamic-l2`（rev.15-M3-2 step 1）までを同系統へ取り込み済みで、その前段が `feat/m3-1-l2-host-dedup` |
+| 本家 base SHA | `03bb4f48b`（upstream/main、**0.2.24 / engine 0.1.72**）。`origin/main` の `24dfc5ed1` から 308 コミットを `--no-ff` で取り込み済み |
+| 作業ブランチ | `feat/tp-0172-split1-installer`（0.1.72 取り込み・1 枚 L1 対応・汎用インストーラ）。engine 側の Phase 9-11 とそのハードニング（`audit_tables` の厳密化、`dyn_draft` の継続会話誤リセット防止）は `feat/tp-p10-p11-hardening` までで確定し、PR #5 で main へ統合済み。L2 tier 側は `feat/m3-2-dynamic-l2`（rev.15-M3-2 step 1）までを同系統へ取り込み済みで、その前段が `feat/m3-1-l2-host-dedup` |
 | push 先（origin） | https://github.com/uta-kei02/Strata-tp.git |
 | 本家（upstream） | push 禁止（`git remote set-url --push upstream DISABLED`） |
-| 差分 | `git diff --binary 3142b66b9` |
+| 差分 | `git diff --binary 03bb4f48b` |
 
 ## クイックスタート（3 コマンド）
 
@@ -45,26 +45,67 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 ```
 
 `install.sh` の主なフラグ: `--no-build` / `--sm "75;120"` / `--cards "2;3"` / `--jobs N` /
-`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH`。
+`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH` /
+`--mode <auto|tp|tp+booster|l1+booster|single>` / `--preset <recommended|upstream>` / `--yes`。
 `run.sh` の主なフラグ: `--model` / `--mtp` / `--tokenizer` / `--pack` / `--draft-vocab` / `--gpus` /
 `--l2-gpu` / `--l2-pf` / `--l2-dec` / `--l2-drop-host` / `--moe-wshare` / `--l2-2q` / `--l2-2q-k` /
 `--dyn-draft` / `--dyn-draft-m` / `--dyn-draft-meta` / `--port` / `--host` / `--max-context` /
-`--config` / `--check` / `--dry-run` / `--write-config` / `--no-server` / `--wait` / `--exe`。
+`--config` / `--check` / `--dry-run` / `--write-config` / `--print-systemd` / `--no-server` / `--wait` /
+`--exe`。`--model` は分割 GGUF が入ったディレクトリを渡すと `*-00001-of-*.gguf` へ自動で解決します。
+`--mtp` を省略すると MTP と `dyn_draft` を安全に飛ばして起動します。
 
 ## 対応ハードウェアと推奨構成
 
 GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi` から、リンク状況は
-`nvidia-smi topo -m` から読みます。機種名をコードに書いていないので、次の 3 パターンどれでも素直に動きます。
+`nvidia-smi topo -m` から、リンクの太さとメモリ帯域は次節のとおり読みます。機種名をコードに書いていないので、
+次の 4 パターンどれでも素直に動きます。
 
 | 構成 | `GPUS` | `L2_GPU` | 何をする構成か |
 |---|---|---|---|
 | ① 同種 2 枚の対称 TP | `0,1` | 未指定 | 2 枚で重みを切り、card 間交換を direct exchange / RCCL / CPU Hybrid TP で行う。L2 関連のスイッチは export 自体しない |
+| ④ 異種 2 枚の 1 枚 L1 + ブースター | 大容量側 1 枚 | 余力の 1 枚 | `strata-split-1`（`NCARD=1`）が 1 枚で全幅を回し、もう 1 枚が expert 枠と Prefill を担う。集合通信が存在しないので **`libnccl.so` 不要**（`NCCL_LIB = none` で起動可）。どちらか 1 枚ではモデルを載せられない異種 2 枚箱の定番 |
 | ② 大容量同種 2 枚 + 別世代 1 枚 | 同種の大容量 2 枚 | 余力の 1 枚 | L1 = 2 枚の TP、L2 = 3 枚目を expert 専用に切り、Prefill の加算項と Decode の arena 分を 3 枚目で演算する |
 | ③ 同種 3 枚の対称 TP | `0,1,2` | 未指定 | TP を 3 枚へ広げる（`strata-split-3`）。expert を 3 枚で切り、1 枚あたりの常駐分へ減る |
 
-`install.sh` はこの判定を自動で提案します（同一・同等の 2〜3 枚 → ①か③、同種 2 枚 + 別種 1 枚 → ②）。
+`install.sh` はこの判定を自動で提案します（同一・同等の 2〜3 枚 → ①か③、同種 2 枚 + 別種 1 枚 → ②、
+家族の違う 2 枚 → ④）。`--mode` で強制も、対話では番号選択もできます（次節）。
 `nvidia-smi topo -m` が `NVLink` を見せるとそのまま使い、`PIX` / `PXB` / `PHB` の場合は CPU Hybrid TP の
 待機が効いてきます（`--dry-run` の `p2p:` 行に実測の接続形態が出ます）。
+
+## 役割の自動配置（`--mode`）とリンク・メモリ帯域の計測
+
+`install.sh` は GPU を 1 バイトも確保せず（`nvidia-smi` と `/sys` の読み取り、`libcuda.so.1` の属性取得のみ）、
+次の 2 本の帯域を測って役割を決めます。
+
+| 測るもの | 取得元 | 計算式 |
+|---|---|---|
+| PCIe の上限帯域 | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`（答えが無い card は `/sys/bus/pci/devices/<bdf>/max_link_speed` と `max_link_width` で補完） | 片方向 GB/s = レーン数 × 世代係数（Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`）。`--check` には `PCIe Gen5x16 (~63.0 GB/s)` と出し、現在の Gen が落ちていれば `running Gen4x16 (...)` を添える |
+| VRAM のメモリ帯域 | `python3` と `ctypes` で `libcuda.so.1` の `cuDeviceGetAttribute`（`MEMORY_CLOCK_RATE` = 36、`GLOBAL_MEMORY_BUS_WIDTH` = 37）。VRAM 確保 0 B・context 作成なし | GB/s = 実効クロック × バス幅 / 8 × 2。未取得の card は空のままにし、**planner はそこを不利にしないよう他 card の平均で埋める** |
+
+取得を上書き・停止する environment: `STRATA_TP_MEM_BW="0:616.0,1:448.0"`（推定値を直接与える）、
+`STRATA_TP_NO_CUDA_PROBE=1`（CUDA probe を飛ばす）。driver 非同梱・モック環境では自動でフォールバックします。
+
+**`auto` の選び方**（score の内訳は `--check` に 1 行で出ます）:
+
+| 判定 | 内容 |
+|---|---|
+| L1（Decode 主力）グループ | 同一 family かつ VRAM 差 15% 以内でグループ化し、**グループ合計 VRAM(GiB) × 合計メモリ帯域(GB/s)**（帯域不明は平均で補完）、全ペア NVLink なら **+25%**。最大スコアのグループが L1。単体帯域だけ高く VRAM の小さい card が 2 枚組や大容量組に勝たないよう、掛算は必ずグループ合計で行う |
+| 残余 → ブースター | L1 の残りの card のうち **PCIe の最も太い 1 枚**を `L2_GPU`（expert 枠 + Prefill）へ |
+| モード | 2 枚以上のグループ + 残余 → `tp+booster`（②）、グループのみ → `tp`（①/③）、家族の違う 2 枚 → `l1+booster`（④）、1 枚だけ・split が買わない箱 → `single` |
+| `L2_PF` の自動切替 | ブースターの PCIe が decode pool 平均より**細い**なら `L2_PF = 0`（理由を `--check` に印字。Prefill を流す往復が演算の節約より高いため）。**太い**なら `L2_PF = 1`（1.5 倍以上のときは倍率も印字）。片側が読めないときは `1` のまま「読めない」旨を出す |
+| conf へ書く推奨値 | `--preset recommended`（既定）は `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 × 枚数`（16384..131072）を自動で埋める。`L2_2Q` は**常に既定 off**（opt-in）。`--preset upstream` は何も埋めず、conf のコメントアウト＝本家同一挙動 |
+
+**モード指定と対話**: `--mode tp|tp+booster|l1+booster|single` で強制します。明示した mode がその枚数で
+成立しない場合は **`rc 3` で止めます**（`--mode tp` に 1 枚しか無い、`--mode tp+booster` に余りが無い 等）。
+`--mode auto`（既定）は判定できないときでも warn して toolchain 診断と conf 生成は続けます。
+TTY の対話でのみ、成立する配置を番号で選べます（Enter = 推奨）。`--yes` / `--check` / `--dry-run` /
+パイプ実行では待ちません。
+
+`run.sh` も同じ planner を使うので、`GPUS` が 1 枚で `L2_GPU` が入っていれば `strata-split-1` を自動解決し、
+`libnccl.so` の無い箱でも `--check` / `--dry-run` / 起動ができます。
+
+常駐させたい箱には `run.sh --print-systemd` が `systemd --user` の unit 雛形を stdout へ出します
+（登録も起動もしません）。
 
 必要になるもの:
 
@@ -82,11 +123,10 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 
 | 決めるもの | 入力 | 出力（`strata-tp.conf` へ書く） |
 |---|---|---|
-| TP を載せる card | `nvidia-smi` の index / VRAM / arch | `GPUS = 1,2` |
-| L2 枠 | 同種 2 枚に残りが 1 枚あるか | `L2_GPU = 0` |
+| 役割の配置（`GPUS` / `L2_GPU` / モード） | `nvidia-smi` の index・機種・VRAM・arch・PCIe、`libcuda.so.1` のメモリ帯域、`nvidia-smi topo -m`（前節の score 判定） | `GPUS = 1,2` / `L2_GPU = 0`、または 1 枚 L1 なら `GPUS = 1` / `L2_GPU = 0` |
 | ビルド対象 arch | ふれる card のうち**最古**の capability | `-DSTRATA_SPLIT_ARCH`、他は `STRATA_SPLIT_FAT_ARCHS` で本物 SASS として同梱（PTX JIT なし） |
-| ビルド対象 executables | TP pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（`--cards "2;3"` で併せ持ち） |
-| 並列数 | RAM 容量（nvcc 1 本 ≈ 3 GiB） | `--jobs N`（128 thread でも RAM が決める） |
+| ビルド対象 executables | 役割配置が決めた pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（1 枚 L1 なら `=1` の `strata-split-1`。`--cards "1;2"` で併せ持ち） |
+| 並列数 | `MemAvailable`（nvcc / g++ 1 本 ≈ 3 GiB）と `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`。総 RAM ではなく**空き RAM** が決めるので机を止めない。明示 `--jobs N` が最優先 |
 | メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
 | VRAM 予約 | 1 枚あたりの空きから KV に残す分 | `VRAM_RESERVE`（2 枚で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB） |
 | CPU 上限 | thread 数と cgroup の可否 | `CPU_PCT`、`USE_CGROUP = auto` |
@@ -97,7 +137,7 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 |---|---|---|
 | 0 | 診断で問題なし / `--dry-run` 完了 / インストール成功 | 起動完了・`--check` 全項目通過 |
 | 2 | 引数が不正 | 引数が不正、または engine にビルドのある枚数でない |
-| 3 | TP pool が決まらない（`nvidia-smi` が答えない / 2 枚未満、かつ `--sm` / `--cards` も無い） | split engine の実行ファイルが無い（`install.sh` を回すか `--exe` で指す） |
+| 3 | 役割配置が決まらない。`nvidia-smi` が答えない／`--mode` を明示したのにその枚数で成立しない（`tp` に 1 枚、`tp+booster` に余りが無い 等）。`--mode auto` は warn に留まり診断と conf 生成は続く | split engine の実行ファイルが無い（`install.sh` を回すか `--exe` で指す） |
 | 4 | — | `USE_CGROUP=on` なのに `systemd-run --user` の scope が作れない |
 | 5 | — | `terminal/serve/server.py` の python が無い（`--no-server` は engine 単体） |
 | 6 | — | `--model` / `--mtp` / `--tokenizer` / `--pack` のパスに実体がない |
@@ -437,7 +477,9 @@ cmake --build build-tp --target strata-split-2 -j 12
 
 `ninja` が無い箱では generator は `Unix Makefiles` を自動選択します。`STRATA_SPLIT_ARCH` は触る card の
 **最古**の capability、`STRATA_SPLIT_FAT_ARCHS` が残りの capability で、これ 1 本の実行ファイルを全 card が
-native に動きます（PTX JIT なし）。`STRATA_SPLIT_CARDS` は 2 / 3 / 4 / 6 / 8 のいずれかです。
+native に動きます（PTX JIT なし）。`STRATA_SPLIT_CARDS` は 1 / 2 / 3 / 4 / 6 / 8 のいずれかです。
+`1` は `strata-split-1`（1 枚 L1 + ブースター）で、ring も collective も生成されません。1 枚 L1 の箱では
+`-DSTRATA_SPLIT_CARDS=1` と `--target strata-split-1` の組になります（`install.sh --mode l1+booster` がそのまま組みます）。
 
 `engine/strata-split-*-sm75`（各 116 MB）は GitHub の 100 MB 制限を超えるため **git 管理外**（`.gitignore`）です。
 clone 直後のツリーには無いので、`install.sh` のビルドか `--deploy` が配置代わりになります。
@@ -445,8 +487,10 @@ clone 直後のツリーには無いので、`install.sh` のビルドか `--dep
 ## 変更の所在
 
 - `scripts/tp/tp_common.sh` - GPU / NCCL / cgroup / メモリの共通解決（`tp_find_nccl()` は `NCCL_LIB=none` で探索を切れる）
+  - 帯域と役割: `tp_pcie_rows()` / `tp_pcie_sysfix()`（PCIe gen・幅 → GB/s）、`tp_mem_bw_rows()`（`libcuda.so.1` の属性のみで VRAM 帯域）、`tp_role_rows()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()`（グループ score・モード選択・`L2_PF` 自動）、`tp_jobs_auto()`（空き RAM 基準の並列数）、`tp_resolve_model()`（`--model <dir>` の分割 GGUF 解決）
 - `scripts/tp/install.sh` - 診断・`strata-tp.conf` 生成・cmake 組み立て・venv・`--deploy`
 - `scripts/tp/run.sh` - 優先順位解決・事前検査・cgroup・run config 生成・サーバー起動
+- `scripts/tp/run.sh --print-systemd` - `systemd --user` の unit 雛形を stdout へ（登録・起動・ファイル書き込みなし）
 - `scripts/tp/strata-tp.conf.example` - 全ノブの説明付き雛形
 - `engine/src/split/src/l2_offload.{hpp,cu}` - L2 arena・pinned 段・selftest・Phase 10 の 2Q（`q2` namespace）
 - `engine/src/split/src/l2_pf.{hpp,cu}` - Prefill の L2 演算（resident / streamed tier、slot 重複化とその同期不変条件）
@@ -455,6 +499,7 @@ clone 直後のツリーには無いので、`install.sh` のビルドか `--dep
 - `engine/src/split/src/engine_common.cu` - `dyn_draft` の起動時組み立てと静止境界での swap
 - `engine/src/split/src/prefill.cu` - 0 重みマスク・加算項の受け渡し・パス進行・プロンプト形状の観測
 - `engine/src/split/src/moe.cuh` / `hc.cuh` / `kernels.cu` - Phase 9 の共有・16 byte 語・q/k/v gate（既存実体は無変更）
+  - 1 枚構成: `engine/src/split/CMakeLists.txt` の許可リストと `strata-split-1` ターゲット、`kernels.cu` の `k_att_own` / `k_ring_local`（`#if FNX_NCARD == 1` のときだけ生成される。2 枚以上の生成コードとレジスタは 1 ビットも変わらない）、`engine.cu` の ring 結線を `if constexpr (NCARD > 1)` で囲み、`card_split.hpp` / `model.hpp` / `card_check.hpp` / `prefill.cu` / `l2_dec.cu` / `l2_offload.cu` の budget・添字・`Pend` 初期化を 1 枚基準へ
 - `engine/src/tpopt/` - 待機ガード（`WaitGuard`）・ペア同期
 - `engine/src/split/src/hip/rccl_dl.hpp` - dlopen 候補を汎用名のみへ（自前 NCCL は `FNX_RCCL_LIB`）
 - `terminal/serve/server.py` と `terminal/tools/dyn_draft_meta.py` - tokenizer から語彙分類メタを 1 回生成（`FNX_DYN_DRAFT` が 0 のときは environment を触らない）

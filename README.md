@@ -36,6 +36,9 @@ behind a switch that is off by default, so a plain install behaves exactly like 
 diff, the installer, the check scripts and these notes are written by AI; what a human did was run the
 commands and collect the measured numbers.
 
+Current base: upstream `03bb4f48b` - Strata **0.2.24** with engine **0.1.72** - merged in as a normal
+merge commit, so `git log` shows both histories and every fork change stays on top of it.
+
 **Quick start (three commands)**
 
 ```bash
@@ -45,12 +48,28 @@ nano strata-tp.conf         # point MODEL / MTP / TOKENIZER / PACK at your own p
 ./scripts/tp/run.sh         # preflight -> put limits on the process group -> start the server
 ```
 
+Before it writes anything, `install.sh` answers the two questions a machine actually cares about: which
+cards should do which job, and what this box can afford. `--mode auto|tp|tp+booster|l1+booster|single`
+names the placement (or leaves it to the measurement, with the recommendation on Enter at a terminal),
+`--check` answers both without touching the disk, `--model <dir>` resolves a split GGUF set by itself,
+and `./scripts/tp/run.sh --print-systemd` prints a unit file for a box that should start at boot.
+
 **What the extension adds**
 
 - **Tensor parallel across NVIDIA GPUs of any generation** - the cards, their arch and the build target come
   from `nvidia-smi`, not from a hardwired model name: a custom P2P direct exchange over NVLink, RCCL (found on
   standard paths, in conda or in pip's `nvidia-nccl-cu*`), and a CPU hybrid TP path that waits in `futex park`
   instead of spinning on the GPU.
+- **Roles placed from measured bandwidth, not from guesswork** - the PCIe ceiling of each card
+  (`pcie.link.gen.max` x `link.width.max`, filled in from `/sys/bus/pci/.../max_link_*` when the query comes back
+  empty) and its theoretical VRAM bandwidth (`cuDeviceGetAttribute` of memory clock and bus width, which reserves
+  no GPU memory) go into one score: group total VRAM x total memory bandwidth, plus a bonus for a real NVLink. A
+  quick-but-small card therefore loses to a big pair, and Prefill is only handed to a booster whose link is wider
+  than the decode pool - narrower, and `L2_PF` switches itself off and says why.
+- **Two unlike GPUs: one card decoding alone, plus a booster (`strata-split-1`)** - with
+  `STRATA_SPLIT_CARDS=1` the big card carries the model by itself with no ring and no collective library at all
+  (it starts on a box without `libnccl.so`), while the spare card holds the expert tier and prefills it. That is
+  the default (`l1+booster`) when a 2-GPU box holds two different cards, and every existing L2 knob works on it.
 - **A spare card as the L2 expert tier (hierarchical L1 + L2)** - with two like GPUs carrying TP, a third one
   of another generation is cut off for experts only: Prefill addends and the Decode arena share are computed
   there. The third card computes Prefill addends with its own width (`sm_120 HMMA.16816`). Measured on a

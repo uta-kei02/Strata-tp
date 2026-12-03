@@ -122,10 +122,10 @@ tp_recommend() {
     return 0
 }
 
-# tp_largest_valid N: the biggest card count the split engine has a target for (2 / 3 / 4 / 6 / 8) that is <= N.
+# tp_largest_valid N: the biggest card count the split engine has a target for (1 / 2 / 3 / 4 / 6 / 8) that is <= N.
 tp_largest_valid() {
     local n="$1" c
-    for c in 8 6 4 3 2; do
+    for c in 8 6 4 3 2 1; do
         [ "$n" -ge "$c" ] && { echo "$c"; return 0; }
     done
     echo 2
@@ -145,12 +145,14 @@ tp_rec_arch() {
 }
 
 # ------------------------------------------------------------------ host limits
+# TP_MEMINFO points the two readers at another meminfo-shaped file. It exists for the mock test suite, which has
+# to ask about a box with 7 GiB free without finding one; nothing sets it in a normal run.
 tp_mem_total_gib() {
-    awk '/^MemTotal:/{ printf "%d", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo 0
+    awk '/^MemTotal:/{ printf "%d", $2 / 1048576 }' "${TP_MEMINFO:-/proc/meminfo}" 2>/dev/null || echo 0
 }
 
 tp_mem_avail_gib() {
-    awk '/^MemAvailable:/{ printf "%d", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo 0
+    awk '/^MemAvailable:/{ printf "%d", $2 / 1048576 }' "${TP_MEMINFO:-/proc/meminfo}" 2>/dev/null || echo 0
 }
 
 # tp_ulimit_l_gib: RLIMIT_MEMLOCK in GiB. "unlimited" prints -1, which callers read as "leave it alone".
@@ -254,3 +256,632 @@ tp_py_version() {
 }
 tp_cmake_version() { tp_have cmake && cmake --version 2>/dev/null | head -n1 | awk '{print $3}'; }
 tp_gxx_version() { tp_have g++ && g++ -dumpversion 2>/dev/null; }
+
+# ------------------------------------------------------------------ link and memory bandwidth
+# The role planner wants two numbers per card: how wide its PCIe path is, and how fast its own VRAM is. Both
+# are read without ever allocating device memory, so running them next to a live server costs nothing.
+
+# tp_gt2gen SPEED: a PCIe link speed string ("8.0 GT/s PCIe", from nvidia-smi or sysfs) folded into a generation
+# number. The rate doubles every generation, so the midpoint between two rates is the natural cut. Anything
+# unreadable is 0, which callers read as "unknown" rather than as Gen 0.
+tp_gt2gen() {
+    awk -v s="${1:-}" 'BEGIN {
+        if (match(s, /[0-9]+(\.[0-9]+)?/) == 0) { print 0; exit }
+        v = substr(s, RSTART, RLENGTH) + 0
+        if (v < 3.5) print 1
+        else if (v < 6.5) print 2
+        else if (v < 12) print 3
+        else if (v < 24) print 4
+        else if (v < 48) print 5
+        else print 6
+    }'
+}
+
+# tp_pcie_gbps GEN WIDTH: the usable one-way bandwidth of a link, in GB/s. The per-lane coefficients are the
+# raw rate minus the encoding overhead (128b/130b from Gen3 on), which is the number a bulk copy actually
+# reaches. rc 1 when either input is not a real gen/width, so the caller prints "unknown" instead of a lie.
+tp_pcie_gbps() {
+    awk -v g="${1:-0}" -v w="${2:-0}" 'BEGIN {
+        split(".25 .5 .985 1.97 3.94 7.56", co, " ")
+        g = g + 0; w = w + 0
+        if (g < 1 || g > 6 || w <= 0) exit 1
+        printf "%.2f\n", w * co[g]
+    }'
+}
+
+# tp_pcie_label GEN WIDTH [CGEN CWID]: the human form, "PCIe Gen5x16 (~63.0 GB/s)". A link that is capable but
+# currently running narrower says so, because that gap is worth seeing before blaming the engine.
+tp_pcie_label() {
+    local gen="${1:-0}" wid="${2:-0}" cgen="${3:-}" cwid="${4:-}" b cb
+    b="$(tp_pcie_gbps "$gen" "$wid")" || { printf 'PCIe unknown\n'; return 0; }
+    printf 'PCIe Gen%dx%d (~%s GB/s)' "$gen" "$wid" "$(awk -v b="$b" 'BEGIN { printf "%.1f", b }')"
+    if [ -n "$cgen" ] && [ -n "$cwid" ]; then
+        if cb="$(tp_pcie_gbps "$cgen" "$cwid")"; then
+            if [ "$cgen" != "$gen" ] || [ "$cwid" != "$wid" ]; then
+                printf ', running Gen%dx%d (%s GB/s)' "$cgen" "$cwid" "$(awk -v b="$cb" 'BEGIN { printf "%.1f", b }')"
+            fi
+        fi
+    fi
+    printf '\n'
+}
+
+# tp_pcie_sysfix: fill the gen/width columns of tp_pcie_rows from sysfs, but only for the rows nvidia-smi left
+# blank. A bus id comes back in whatever form the driver likes, so the plain id, a domain-qualified id and the
+# same id with the leading domain removed are all tried. Reading /sys/bus/pci is not a GPU access.
+tp_pcie_sysfix() {
+    local idx bdf gen wid cgen cwid b sp wd cand
+    while IFS='|' read -r idx bdf gen wid cgen cwid; do
+        [ -n "$idx" ] || continue
+        bdf="$(printf '%s' "$bdf" | tr 'A-F' 'a-f')"
+        case "$gen$wid" in
+            *[1-9]*) : ;;                                  # nvidia-smi already answered
+            *)
+                gen=""; wid=""
+                for cand in "$bdf" "0000:$bdf" "00000000:$bdf" "${bdf#0000:}" "${bdf#00000000:}" \
+                            "0000:${bdf#00000000:}"; do
+                    [ -n "$cand" ] || continue
+                    [ -r "/sys/bus/pci/devices/$cand/max_link_speed" ] || continue
+                    sp="$(cat "/sys/bus/pci/devices/$cand/max_link_speed" 2>/dev/null)"
+                    wd="$(cat "/sys/bus/pci/devices/$cand/max_link_width" 2>/dev/null)"
+                    gen="$(tp_gt2gen "$sp")"
+                    wid="$(printf '%s' "$wd" | tr -dc '0-9')"
+                    if [ "$gen" != 0 ] && [ -n "$wid" ]; then break; fi
+                    gen=""; wid=""
+                done
+                ;;
+        esac
+        printf '%s|%s|%s|%s|%s|%s\n' "$idx" "$bdf" "$gen" "$wid" "$cgen" "$cwid"
+    done
+}
+
+# tp_pcie_rows: one line per card as "index|bus_id|gen|width|gen_cur|width_cur", blank where nothing answered.
+# The six-field query is what a current driver serves; an older one that does not know pci.bus_id or the pcie
+# fields gets a second, smaller query, and then sysfs. Never a hard failure on its own - unknown bandwidth only
+# means the planner cannot tell the booster from the pool.
+tp_pcie_rows() {
+    tp_have nvidia-smi || return 1
+    local out q
+    q='index,pci.bus_id,pcie.link.gen.max,pcie.link.width.max,pcie.link.gen.current,pcie.link.width.current'
+    out="$(nvidia-smi --query-gpu="$q" --format=csv,noheader,nounits 2>/dev/null |
+        awk -F',' 'NF >= 2 {
+            for (i = 1; i <= NF; i++) gsub(/^ +| +$/, "", $i)
+            num = ""
+            for (i = 3; i <= 6; i++) num = num $i
+            if ($1 == "" && num == "") next
+            printf "%s|%s|%s|%s|%s|%s\n", $1, $2,
+                ($3 ~ /^[0-9]+$/ ? $3 : ""), ($4 ~ /^[0-9]+$/ ? $4 : ""),
+                ($5 ~ /^[0-9]+$/ ? $5 : ""), ($6 ~ /^[0-9]+$/ ? $6 : "")
+        }' | grep -v '^||')"
+    if [ -z "$out" ]; then
+        out="$(nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader,nounits 2>/dev/null |
+            awk -F',' 'NF >= 2 { for (i = 1; i <= NF; i++) gsub(/^ +| +$/, "", $i)
+                if ($1 != "") printf "%s|%s||||\n", $1, $2 }' | grep -v '^||')"
+    fi
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out" | tp_pcie_sysfix
+}
+
+# tp_mem_bw_rows: one line per CUDA device as "index|clock_khz|bus_bits|gbps", the VRAM-side bandwidth.
+#
+# The clock and the bus width come from cuDeviceGetAttribute through ctypes: cuInit + an attribute read touches
+# no allocation, so this is safe beside a running server. The result is a theoretical upper bound - a GDDR7 card
+# reports a data rate that beats its own marketing figure - so it is only ever used to compare two cards in the
+# same box, never as an absolute. CUDA ordinal == nvidia-smi index holds while CUDA_VISIBLE_DEVICES is unset,
+# which is the case here (the launcher sets it after these probes).
+#   gbps = clock_kHz / 1000 * bits / 8 * 2 / 1000     (MHz x bytes/clk x DDR x 1/1000)
+# STRATA_TP_MEM_BW="0:616.0,1:672.0" injects known numbers and skips the probe; STRATA_TP_NO_CUDA_PROBE=1 skips
+# it entirely (a mock box, or a driver that should not be touched).
+tp_mem_bw_rows() {
+    local out
+    if [ -n "${STRATA_TP_MEM_BW:-}" ]; then
+        printf '%s\n' "$STRATA_TP_MEM_BW" | tr ',' '\n' |
+            awk -F: 'NF == 2 && $2 + 0 > 0 { printf "%s|||%s\n", $1, $2 }'
+        return 0
+    fi
+    [ "${STRATA_TP_NO_CUDA_PROBE:-0}" = 1 ] && return 1
+    tp_have python3 || return 1
+    out="$(python3 - <<'PYMEMBW' 2>/dev/null
+import ctypes
+
+MEMORY_CLOCK_RATE = 36
+GLOBAL_MEMORY_BUS_WIDTH = 37
+
+def main():
+    lib = None
+    for name in ("libcuda.so.1", "libcuda.so"):
+        try:
+            lib = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        return
+    if lib.cuInit(0) != 0:
+        return
+    count = ctypes.c_int(0)
+    if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
+        return
+    lib.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    lib.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    for i in range(count.value):
+        dev = ctypes.c_int(0)
+        if lib.cuDeviceGet(ctypes.byref(dev), i) != 0:
+            print("%d|||" % i)
+            continue
+        clk = ctypes.c_int(0)
+        bits = ctypes.c_int(0)
+        lib.cuDeviceGetAttribute(ctypes.byref(clk), MEMORY_CLOCK_RATE, dev)
+        lib.cuDeviceGetAttribute(ctypes.byref(bits), GLOBAL_MEMORY_BUS_WIDTH, dev)
+        if clk.value > 0 and bits.value > 0:
+            print("%d|%d|%d|%.1f" % (i, clk.value, bits.value,
+                                     clk.value / 1000.0 * bits.value / 8.0 * 2.0 / 1000.0))
+        else:
+            print("%d|||" % i)
+
+main()
+PYMEMBW
+)"
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+
+# ------------------------------------------------------------------ role planning
+# tp_role_rows: every card with everything the planner needs, one line each as
+#   index|family|vram_mib|sm|mem_gbps|pcie_gbps|gen|width|gen_cur|width_cur|nvlink_peers|nvlink_list
+# pcie_gbps is the capable (max) link when that is known, the running link otherwise. mem_gbps is empty when the
+# CUDA probe was skipped or refused; the scoring step substitutes a mean rather than a zero, so "unknown" never
+# quietly loses to a card that happened to answer.
+tp_role_rows() {
+    local gpuroles gpufam pcierows membwrows nvrows
+    gpuroles="$(tp_gpu_rows)" || return 1
+    [ -n "$gpuroles" ] || return 1
+    gpufam="$(printf '%s\n' "$gpuroles" | while IFS='|' read -r g nm mem sm; do
+        printf '%s|%s|%s|%s\n' "$g" "$(tp_norm_name "$nm")" "$mem" "$sm"
+    done)"
+    pcierows="$(tp_pcie_rows 2>/dev/null)"
+    membwrows="$(tp_mem_bw_rows 2>/dev/null)"
+    nvrows="$(tp_p2p_pairs 2>/dev/null)"
+    TP_IN_GPU="$gpufam" TP_IN_PCIE="$pcierows" TP_IN_MEM="$membwrows" TP_IN_NV="$nvrows" \
+    awk 'BEGIN {
+        split(".25 .5 .985 1.97 3.94 7.56", co, " ")
+        split(ENVIRON["TP_IN_PCIE"], R, "\n")
+        for (i in R) {
+            split(R[i], f, "|")
+            if (f[1] == "") continue
+            if (f[3] + 0 >= 1 && f[4] + 0 > 0) { pg[f[1]] = f[3] + 0; pw[f[1]] = f[4] + 0 }
+            if (f[5] + 0 >= 1 && f[6] + 0 > 0) { cg[f[1]] = f[5] + 0; cw[f[1]] = f[6] + 0 }
+        }
+        split(ENVIRON["TP_IN_MEM"], R, "\n")
+        for (i in R) {
+            split(R[i], f, "|")
+            if (f[1] != "" && f[4] + 0 > 0) mb[f[1]] = f[4] + 0
+        }
+        split(ENVIRON["TP_IN_NV"], R, "\n")
+        for (i in R) {
+            if (R[i] !~ /^[0-9]+-[0-9]+:/) continue
+            split(R[i], a, ":")
+            split(a[1], e, "-")
+            nvp[e[1] " " e[2]] = 1
+            nvp[e[2] " " e[1]] = 1
+        }
+        split(ENVIRON["TP_IN_GPU"], R, "\n")
+        for (i = 1; (i in R); i++) {
+            split(R[i], f, "|")
+            if (f[1] == "") continue
+            g = f[1]
+            ord[++n] = g
+            fam[g] = f[2]
+            vram[g] = f[3] + 0
+            sm[g] = f[4] + 0
+        }
+        for (i = 1; i <= n; i++) {
+            g = ord[i]
+            gen = (g in pg ? pg[g] : (g in cg ? cg[g] : 0))
+            wid = (g in pg ? pw[g] : (g in cw ? cw[g] : 0))
+            bw = 0
+            if (g in mb) bw = mb[g]
+            gbps = 0
+            if (gen >= 1 && gen <= 6 && wid > 0) gbps = wid * co[gen]
+            peers = ""
+            cnt = 0
+            for (j = 1; j <= n; j++) {
+                o = ord[j]
+                if (o != g && (g " " o) in nvp) {
+                    cnt++
+                    peers = (peers == "" ? o : peers "," o)
+                }
+            }
+            printf "%s|%s|%d|%s|%s|%.2f|%d|%d|%s|%s|%d|%s\n", g, fam[g], vram[g], sm[g],
+                (bw > 0 ? sprintf("%.1f", bw) : ""), gbps, gen, wid,
+                (g in cg ? cg[g] : ""), (g in cw ? cw[g] : ""), cnt, peers
+        }
+    }' | awk -F'|' 'NF >= 4 && $1 != ""'
+}
+
+# tp_role_units: turn the per-card rows into two ranked tables.
+#   TP_ROWS_UNIT  "U|score|index,index|family|vram_total_mib|bw_total_gbps|nvlink_all"  (groups of 2 or more)
+#   TP_ROWS_CARD  "C|score|index|family|vram_mib|mem_gbps|pcie_gbps"                    (every card)
+#
+# The score is  total VRAM (GiB) x total VRAM bandwidth (GB/s), with a 25 % bump when every pair in the group is
+# NVLinked. Multiplying the two - and summing both across the group - is what stops a lone card with a fast bus
+# and a thimble of VRAM from outvoting a pair that can hold the model together. Cards of one family form a group
+# while they are within 15 % of each other by VRAM; a runt far below its siblings stands alone, because pairing
+# it would cap the whole pool at the runt's size.
+#
+# A card whose VRAM bandwidth could not be read is scored with the box average instead of zero, so "the probe was
+# blocked" never silently loses to "the driver happened to answer".
+tp_role_units() {
+    local rows="${1:-${TP_ROWS_ROLE:-}}" both
+    [ -n "$rows" ] || return 1
+    both="$(TP_IN_ROLE="$rows" awk 'BEGIN {
+        split(ENVIRON["TP_IN_ROLE"], R, "\n")
+        for (i = 1; (i in R); i++) { split(R[i], f, "|")
+            if (f[1] == "") continue
+            g = f[1]; ord[++n] = g; fam[g] = f[2]; vram[g] = f[3] + 0
+            mem[g] = (f[5] + 0 > 0 ? f[5] + 0 : -1); pci[g] = (f[6] + 0 > 0 ? f[6] + 0 : 0)
+            split((NF >= 12 ? f[12] : ""), pe, ",")
+            for (k in pe) if (pe[k] != "") nvset[g " " pe[k]] = 1
+            if (mem[g] > 0) { known++; totalbw += mem[g] }
+            if (vram[g] > fmax[f[2]]) fmax[f[2]] = vram[g] }
+        fill = (known > 0 ? totalbw / known : 1)
+        for (i = 1; i <= n; i++) { g = ord[i]; k = fam[g]
+            if (vram[g] + 0.5 >= 0.85 * fmax[k]) {
+                if (!(k in gnum)) { gnum[k] = ++ng; fname[ng] = k }
+                gu[g] = gnum[k]
+            } else { gu[g] = ++ng; fname[ng] = "(odd card)" } }
+        for (i = 1; i <= n; i++) { g = ord[i]; u = gu[g]
+            gsize[u]++; gv[u] += vram[g]; gb[u] += (mem[g] > 0 ? mem[g] : fill)
+            glist[u] = (glist[u] == "" ? g : glist[u] "," g) }
+        for (u = 1; u <= ng; u++) {
+            allnv = 0
+            if (gsize[u] >= 2) { split(glist[u], q, ","); allnv = 1
+                for (a = 1; a <= gsize[u]; a++)
+                    for (b = 1; b <= gsize[u]; b++)
+                        if (a != b && !((q[a] " " q[b]) in nvset)) allnv = 0 }
+            sc = (gv[u] / 1024) * gb[u]
+            if (allnv) sc = sc * 1.25
+            if (gsize[u] >= 2) printf "U|%.0f|%s|%s|%.0f|%.1f|%d\n", sc, glist[u], fname[u], gv[u], gb[u], allnv
+        }
+        for (i = 1; i <= n; i++) { g = ord[i]
+            printf "C|%.0f|%s|%s|%.0f|%s|%.2f\n", (vram[g] / 1024) * (mem[g] > 0 ? mem[g] : fill),
+                g, fam[g], vram[g], (mem[g] > 0 ? sprintf("%.1f", mem[g]) : ""), pci[g] }
+    }')"
+    TP_ROWS_UNIT="$(printf '%s\n' "$both" | grep '^U|' | sort -t'|' -k2,2nr -k6,6nr -k3,3)"
+    TP_ROWS_CARD="$(printf '%s\n' "$both" | grep '^C|' | sort -t'|' -k2,2nr -k5,5nr -k3,3n)"
+    [ -n "$TP_ROWS_CARD" ] || return 1
+    return 0
+}
+
+# tp_role_field IDX FIELD: one column of the role table for one card, empty when the card or the column is missing.
+tp_role_field() {
+    awk -F'|' -v g="$1" -v f="$2" '$1 == g { print $f; exit }' <<<"${TP_ROWS_ROLE:-}"
+}
+
+# tp_link_label / tp_mem_label: the two bandwidth figures for one card, in the form the log should show.
+tp_link_label() {
+    local g="${1:-}"
+    tp_pcie_label "$(tp_role_field "$g" 7)" "$(tp_role_field "$g" 8)" "$(tp_role_field "$g" 9)" \
+        "$(tp_role_field "$g" 10)"
+}
+tp_mem_label() {
+    local v
+    v="$(tp_role_field "${1:-}" 5)"
+    if [ -n "$v" ]; then printf '%s GB/s VRAM\n' "$v"; else printf 'VRAM bandwidth unknown\n'; fi
+}
+
+# tp_best_link LIST: out of a comma list of cards, the one with the widest PCIe path (VRAM bandwidth, then index,
+# break ties). This is the card worth telling prefill to run on.
+tp_best_link() {
+    awk -F'|' -v list="${1:-}" '
+        BEGIN { n = split(list, q, ","); for (i = 1; i <= n; i++) inp[q[i]] = 1 }
+        inp[$1] { if (best == "" || $6 + 0 > bp || ($6 + 0 == bp && $5 + 0 > bm)) {
+                best = $1; bp = $6 + 0; bm = $5 + 0 } }
+        END { if (best != "") print best }' <<<"${TP_ROWS_ROLE:-}"
+}
+
+# tp_score_of GPUS: the same score tp_role_units ranks by, recomputed for one chosen pool so the plan can show
+# how it was reached. "score|vram_gib|bw_total_gbps|nvlink_all".
+tp_score_of() {
+    awk -F'|' -v list="${1:-}" '
+        BEGIN { n = split(list, q, ","); for (i = 1; i <= n; i++) inp[q[i]] = 1 }
+        { if ($1 == "") next
+          idx[NR] = $1; vram[NR] = $3 + 0
+          if ($5 + 0 > 0) { mem[NR] = $5 + 0; known++; tot += $5 + 0 } else mem[NR] = -1
+          split((NF >= 12 ? $12 : ""), pe, ",")
+          for (k in pe) if (pe[k] != "") nvset[$1 " " pe[k]] = 1 }
+        END {
+            fill = (known > 0 ? tot / known : 1)
+            gv = 0; gb = 0; m = 0; allnv = 1
+            for (i = 1; i <= NR; i++) if (inp[idx[i]]) { m++; gv += vram[i]; gb += (mem[i] > 0 ? mem[i] : fill) }
+            if (m < 2) allnv = 0
+            for (i = 1; i <= NR && allnv; i++) { a = idx[i]; if (!inp[a]) continue
+                for (j = 1; j <= NR; j++) { b = idx[j]
+                    if (b == a || !inp[b]) continue
+                    if (!((a " " b) in nvset)) { allnv = 0; break } } }
+            sc = (gv / 1024) * gb; if (allnv) sc = sc * 1.25
+            printf "%.0f|%.1f|%.1f|%d\n", sc, gv / 1024, gb, allnv
+        }' <<<"${TP_ROWS_ROLE:-}"
+}
+
+# tp_pick MODE: decide one placement and print it as KEY=value lines (one key per line, no newlines in a value).
+#
+#   mode=tp|tp+booster|l1+booster|single   gpus=<list>   l2=<index|none>   cards=<engine target>
+#   l2pf=<1|0>  l2pfwhy=<sentence>  why=<sentence>  scores=<breakdown>  extra=<K=V;K=V for the conf>
+#
+# The modes, and what they are for:
+#   tp          the pool alone, symmetric tensor parallel - no expert tier, nothing crosses the PCIe link
+#   tp+booster  the same pool plus a spare card that holds the overflow experts and runs prefill
+#   l1+booster  one card runs the model alone, the other holds the experts and prefills it: two unlike cards,
+#               neither of which can hold the model, still serve it. Needs strata-split-1.
+#   single      one card, everything on it, for a box where the split buys nothing
+# auto picks the pool it can trust: a same-family group carries tensor parallel (tp), and a spare card beside it
+# becomes the expert/prefill tier (tp+booster). Two cards that share no family - the 24 GB next to the 12 GB, the
+# usual heterogeneous laptop or upgrade box - cannot be forced into a pool that halves both of them, so one card
+# decodes alone and the other boosts: l1+booster.
+#
+# L2_PF follows the shape of the machine: prefill is worth sending to the booster only while its link is at least
+# as fat as the pool's. When the booster sits behind a narrower slot the traffic would cost more than the compute
+# it saves, so the path is switched off and the reason is reported.
+tp_pick() {
+    local want="${1:-auto}" rows n uline pool usize grouped rest gpus l2 cards l2pf l2pfwhy why extra scores
+    local sc bb pb ratio dmm preset
+    rows="${TP_ROWS_ROLE:-}"
+    if [ -z "$rows" ]; then printf 'err=no CUDA card is visible through nvidia-smi\n'; return 1; fi
+    n="$(printf '%s\n' "$rows" | grep -c .)"
+    tp_role_units || { printf 'err=cannot score the visible cards\n'; return 1; }
+    case "$want" in
+        auto|tp|tp+booster|l1+booster|single) ;;
+        *) printf 'err=unknown mode "%s" (auto, tp, tp+booster, l1+booster, single)\n' "$want"; return 1 ;;
+    esac
+    if [ "$n" -lt 2 ] && [ "$want" != single ]; then
+        printf 'err=only %s CUDA card is visible; this mode needs at least 2\n' "$n"; return 1
+    fi
+
+    # the decode pool: the best group of two or more cards, else the two best cards taken individually.
+    # "grouped" remembers which of the two it was, because that is the difference between a pool and two strangers
+    # sharing a job: only a real group (same card family, VRAM within 15 %) may carry tensor parallel by default.
+    pool=""; usize=0; grouped=0
+    uline="$(printf '%s\n' "$TP_ROWS_UNIT" | head -n1)"
+    if [ -n "$uline" ]; then
+        pool="$(printf '%s' "$uline" | cut -d'|' -f3)"
+        usize="$(printf '%s' "$pool" | awk -F',' '{ print NF }')"
+        [ "$usize" -ge 2 ] && grouped=1
+    fi
+    if [ "$usize" -lt 2 ]; then
+        pool="$(printf '%s\n' "$TP_ROWS_CARD" | head -n2 | cut -d'|' -f3 | sort -n | paste -sd, -)"
+        usize="$(printf '%s' "$pool" | awk -F',' '{ print NF }')"
+    fi
+    rest="$(printf '%s\n' "$rows" | cut -d'|' -f1 | sort -n | while read -r i; do
+        case ",$pool," in *",$i,"*) ;; *) printf '%s\n' "$i" ;; esac
+    done | paste -sd, -)"
+
+    if [ "$want" = auto ]; then
+        if [ "$grouped" = 1 ] && [ -n "$rest" ]; then want="tp+booster"
+        elif [ "$grouped" = 1 ]; then want="tp"
+        elif [ "$n" -eq 2 ]; then want="l1+booster"
+        else want="tp+booster"; fi
+    fi
+
+    l2="none"
+    case "$want" in
+        tp) gpus="$pool"; cards="$(tp_largest_valid "$usize")" ;;
+        tp+booster)
+            [ -n "$rest" ] || { printf 'err=mode tp+booster needs a spare card beside the tensor pool\n'; return 1; }
+            gpus="$pool"; cards="$(tp_largest_valid "$usize")" ;;
+        l1+booster)
+            gpus="$(printf '%s\n' "$TP_ROWS_CARD" | head -n1 | cut -d'|' -f3)"
+            cards=1 ;;
+        single)
+            gpus="$(printf '%s\n' "$TP_ROWS_CARD" | head -n1 | cut -d'|' -f3)"
+            cards=1 ;;
+    esac
+    gpus="$(printf '%s\n' "$gpus" | tr ',' '\n' | sort -n | head -n "$cards" | paste -sd, -)"
+    rest="$(printf '%s\n' "$rows" | cut -d'|' -f1 | sort -n | while read -r i; do
+        case ",$gpus," in *",$i,"*) ;; *) printf '%s\n' "$i" ;; esac
+    done | paste -sd, -)"
+    case "$want" in
+        tp+booster|l1+booster)
+            l2="$(tp_best_link "$rest")"
+            [ -n "$l2" ] || { printf 'err=no spare card is left to run the L2 / prefill tier\n'; return 1; } ;;
+    esac
+
+    l2pf=1; l2pfwhy=""
+    if [ "$l2" != "none" ]; then
+        bb="$(awk -v x="$(tp_role_field "$l2" 6)" 'BEGIN { printf "%.2f", x + 0 }')"
+        pb="$(awk -F'|' -v list="$gpus" '
+            BEGIN { n = split(list, q, ","); for (i = 1; i <= n; i++) inp[q[i]] = 1 }
+            inp[$1] && $6 + 0 > 0 { s += $6; c++ }
+            END { if (c) printf "%.2f", s / c }' <<<"$rows")"
+        if [ -n "$pb" ] && awk -v a="$bb" 'BEGIN { exit !(a > 0) }'; then
+            if awk -v a="$bb" -v b="$pb" 'BEGIN { exit !(a < b) }'; then
+                l2pf=0
+                l2pfwhy="the booster card $l2 link ($bb GB/s) is narrower than the decode pool ($pb GB/s), \
+so prefill stays on the L1 cards"
+            else
+                l2pf=1
+                ratio="$(awk -v a="$bb" -v b="$pb" 'BEGIN { printf "%.1f", a / b }')"
+                if awk -v a="$bb" -v b="$pb" 'BEGIN { exit !(a >= 1.5 * b) }'; then
+                    l2pfwhy="the booster card $l2 link is ${ratio}x wider than the decode pool ($pb GB/s), \
+so prefill flows to it"
+                else
+                    l2pfwhy="the booster card $l2 link is wider than the decode pool ($pb GB/s), \
+so the L2 prefill path stays on"
+                fi
+            fi
+        else
+            l2pf=1
+            l2pfwhy="the PCIe width of one side is unreadable, so the L2 prefill path stays on"
+        fi
+    fi
+
+    why=""
+    case "$want" in
+        tp) why="$cards equivalent cards carry tensor parallel; no L2 expert tier" ;;
+        tp+booster) why="$cards cards carry tensor parallel, card $l2 ($(tp_link_label "$l2")) \
+holds the expert tier and prefills" ;;
+        l1+booster) why="card $gpus ($(tp_mem_label "$gpus")) decodes alone, card $l2 \
+($(tp_link_label "$l2")) holds the expert tier and prefills" ;;
+        single) why="card $gpus runs the model alone; the split and the L2 tier buy nothing here" ;;
+    esac
+
+    preset="${TP_PRESET:-recommended}"
+    dmm="$(awk -v c="$cards" 'BEGIN { m = 49152 * c; if (m < 16384) m = 16384; if (m > 131072) m = 131072; print m }')"
+    extra=""
+    if [ "$preset" = recommended ]; then
+        if [ "$l2" != "none" ]; then
+            extra="L2_PF=$l2pf;L2_DEC=1;L2_DROP_HOST=2;L2_DYN=2;MOE_WSHARE=1;DYN_DRAFT=1;DYN_DRAFT_M=$dmm"
+        else
+            extra="MOE_WSHARE=1;DYN_DRAFT=1;DYN_DRAFT_M=$dmm"
+        fi
+    fi
+
+    sc="$(tp_score_of "$gpus")"
+    scores="pool[$gpus] $(awk -F'|' '{ printf "score %s = %s GiB x %s GB/s VRAM%s", $1, $2, $3, \
+        ($4 == 1 ? " with +25% NVLink" : "") }' <<<"$sc")"
+    if [ "$l2" != "none" ]; then
+        scores="$scores;booster[$l2] $(tp_link_label "$l2"), $(tp_mem_label "$l2")"
+    fi
+
+    printf 'mode=%s\n' "$want"
+    printf 'gpus=%s\n' "$gpus"
+    printf 'l2=%s\n' "$l2"
+    printf 'cards=%s\n' "$cards"
+    printf 'l2pf=%s\n' "$l2pf"
+    printf 'l2pfwhy=%s\n' "$l2pfwhy"
+    printf 'why=%s\n' "$why"
+    printf 'scores=%s\n' "$scores"
+    printf 'extra=%s\n' "$extra"
+    return 0
+}
+
+# tp_role_plan [MODE]: the entry point install.sh and run.sh use.
+#
+# Every mode is evaluated (each tp_pick runs in its own subshell, so the tables are recomputed rather than
+# shared by accident), the requested one lands in TP_REC_*, and TP_REC_CHOICES lists the modes this machine can
+# actually serve - requested/recommended first - so an interactive install can offer them without re-deriving
+# anything. TP_PRESET=upstream leaves TP_REC_EXTRA empty, which is how "behave exactly like upstream" is kept
+# one flag away.
+tp_role_plan() {
+    local want="${1:-auto}" k out line k2 order
+    TP_MODE_IN="$want"
+    TP_REC_MODE=""; TP_REC_GPUS=""; TP_REC_L2="none"; TP_REC_CARDS=""; TP_REC_SM=""; TP_REC_FAT=""
+    TP_REC_WHY=""; TP_REC_L2_PF=""; TP_REC_L2PF_WHY=""; TP_REC_EXTRA=""; TP_REC_SCORES=""
+    TP_REC_CHOICES=""; TP_ROWS_ROLE=""; TP_ROWS_UNIT=""; TP_ROWS_CARD=""
+    TP_PRESET="${TP_PRESET:-recommended}"
+    case "$want" in
+        auto|tp|tp+booster|l1+booster|single) ;;
+        *) TP_REC_WHY="unknown mode \"$want\" (auto, tp, tp+booster, l1+booster, single)"; return 1 ;;
+    esac
+    TP_ROWS_ROLE="$(tp_role_rows)" || { TP_REC_WHY="no CUDA card is visible through nvidia-smi"; return 1; }
+    [ -n "$TP_ROWS_ROLE" ] || { TP_REC_WHY="no CUDA card is visible through nvidia-smi"; return 1; }
+
+    local -A plans=()
+    for k in auto tp tp+booster l1+booster single; do
+        plans[$k]="$(tp_pick "$k" 2>/dev/null)"
+    done
+    out="${plans[$want]}"
+    if [ -z "$out" ] || printf '%s\n' "$out" | grep -q '^err='; then
+        TP_REC_WHY="$(printf '%s\n' "$out" | sed -n 's/^err=//p')"
+        [ -n "$TP_REC_WHY" ] || TP_REC_WHY="mode $want cannot be built on this machine"
+        return 1
+    fi
+    while IFS='=' read -r k line; do
+        case "$k" in
+            mode) TP_REC_MODE="$line" ;;
+            gpus) TP_REC_GPUS="$line" ;;
+            l2) TP_REC_L2="$line" ;;
+            cards) TP_REC_CARDS="$line" ;;
+            l2pf) TP_REC_L2_PF="$line" ;;
+            l2pfwhy) TP_REC_L2PF_WHY="$line" ;;
+            why) TP_REC_WHY="$line" ;;
+            scores) TP_REC_SCORES="$line" ;;
+            extra) TP_REC_EXTRA="$line" ;;
+        esac
+    done <<<"$out"
+
+    order="$TP_REC_MODE"
+    for k2 in tp+booster l1+booster tp single; do
+        [ "$k2" = "$order" ] && continue
+        if [ -n "${plans[$k2]}" ] && ! printf '%s\n' "${plans[$k2]}" | grep -q '^err='; then
+            order="$order $k2"
+        fi
+    done
+    for k2 in $order; do
+        case "
+$TP_REC_CHOICES
+" in *"
+$k2|"*) continue ;; esac
+        line="$(printf '%s\n' "${plans[$k2]}" | sed -n 's/^why=//p')"
+        if [ -n "$TP_REC_CHOICES" ]; then
+            TP_REC_CHOICES="$TP_REC_CHOICES
+$k2|$line"
+        else
+            TP_REC_CHOICES="$k2|$line"
+        fi
+    done
+
+    tp_rec_arch
+    return 0
+}
+
+# tp_resolve_model PATH: the file to hand the engine, resolved from what the user actually had.
+#
+# A plain .gguf is itself. A directory means a split GGUF set: the head file (*-00001-of-*.gguf) is what the
+# engine opens, and it finds the rest of the set beside it, so that is preferred; a directory holding exactly one
+# .gguf works too. Anything ambiguous prints the candidates and fails, because guessing which model was meant is
+# how people end up serving the wrong one.
+tp_resolve_model() {
+    local p="${1:-}" hits saved h
+    if [ -z "$p" ]; then
+        printf 'tp_resolve_model: no path given\n' >&2
+        return 1
+    fi
+    if [ -f "$p" ]; then printf '%s\n' "$p"; return 0; fi
+    if [ ! -d "$p" ]; then
+        printf 'tp_resolve_model: %s is neither a file nor a directory\n' "$p" >&2
+        return 1
+    fi
+    # `shopt -p` exits 1 when the option is off, which under `set -e` would abort the function right here.
+    saved="$(shopt -p nullglob || true)"
+    shopt -s nullglob
+    hits=("$p"/*-00001-of-*.gguf)
+    if [ "${#hits[@]}" -eq 1 ]; then
+        printf '%s\n' "${hits[0]}"
+        eval "$saved"
+        return 0
+    fi
+    if [ "${#hits[@]}" -gt 1 ]; then
+        printf 'tp_resolve_model: %s holds more than one split GGUF set:\n' "$p" >&2
+        for h in "${hits[@]}"; do printf '  %s\n' "$h" >&2; done
+        eval "$saved"
+        return 1
+    fi
+    hits=("$p"/*.gguf)
+    if [ "${#hits[@]}" -eq 1 ]; then
+        printf '%s\n' "${hits[0]}"
+        eval "$saved"
+        return 0
+    fi
+    printf 'tp_resolve_model: %s holds %d .gguf files, so none of them is obviously the model:\n' \
+        "$p" "${#hits[@]}" >&2
+    for h in "${hits[@]}"; do printf '  %s\n' "$h" >&2; done
+    eval "$saved"
+    return 1
+}
+
+# tp_jobs_auto: a parallel build that fits in the memory that is actually free.
+#
+# A CUDA or C++ translation unit here peaks around 3 GiB, so MemAvailable / 3 is the real ceiling; half the CPUs
+# keeps the desktop and a running server responsive. The smaller of the two wins, and an explicit --jobs on the
+# command line overrides this entirely.
+tp_jobs_auto() {
+    local avail cpus
+    avail="$(tp_mem_avail_gib)"
+    cpus="$(nproc 2>/dev/null || echo 2)"
+    awk -v a="${avail:-0}" -v c="${cpus:-2}" 'BEGIN {
+        j = int(a / 3); h = int(c / 2); if (h < 1) h = 1
+        if (j < 1) j = 1
+        if (h < j) j = h
+        printf "%d\n", j
+    }'
+}
