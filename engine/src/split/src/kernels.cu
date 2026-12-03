@@ -708,6 +708,19 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     }
 }
 
+#if FNX_NCARD == 1
+// One card (strata-split-1): every head is this card's, so the merge has nothing to take from anywhere. k_attn_local
+// already put the row's merged (acc, m, z) into part; this applies the gate exactly as the last block of k_att_merge
+// does, with no ring word, no tag and no cross-card wait. ATT_OWN == NQH here, so out holds every head.
+__global__ void __launch_bounds__(HD) k_att_own(const float* qg, const float* part, float* out, int T) {
+    const int i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
+    constexpr int W = HD + 2;
+    const float a = part[((size_t) t * NQH + hl) * W + i];
+    const float z = part[((size_t) t * NQH + hl) * W + HD + 1];
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hl) * 2 * HD + HD + i]);
+}
+#endif
+
 // The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
 // sender, the ring's NCARD - 1 slots), then merges the chunk it owns: its own partial and the senders' in card order 0 .. NCARD - 1.
 // A hop on HIP costs a cross-card flag round trip (13-20 us); the ring's NCARD - 1 of them were most of the merge's 360 us on four cards.
@@ -957,6 +970,21 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
         x[2 * e + 1] = v.y;
     }
 }
+
+#if FNX_NCARD == 1
+// One card: ring_sum's whole job is this card's own addend (ring_x), written back in the pair layout k_ring's last
+// loop uses. Each thread reads only the two elements it writes, so the sum is in place with no scratch, no LL word,
+// no tag and no libnccl. The range test is rput's: a value outside RING_MAX (or NaN) still raises the same error bit,
+// so the watchdog that reads r.err cannot be told a lie by the local path.
+__global__ void k_ring_local(float* x, int T, const RingMoe m, unsigned* err) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < T * NP; e += gridDim.x * blockDim.x) {
+        const float2 v = ring_x2(x, m, T, e / NP, e % NP);
+        if (err && !(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
+        x[2 * e] = v.x;
+        x[2 * e + 1] = v.y;
+    }
+}
+#endif
 
 // The window sum in ONE hop (NCARD > 2, fp16 words): every card writes its addend of every (row, pair) once, as a tagged word, into its own host
 // mailbox ([2 sets][MAXT][NP] words, inside the ring's `in` buffer), then reads the other cards' words and adds all NCARD values in card order 0 ..
@@ -1407,7 +1435,9 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
-size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+// (tp-opt) one card has no receive slots, so the ring would be zero bytes: two words keep the allocation real (a
+// cudaHostAlloc of nothing is allowed to answer NULL), and nothing ever reads them
+size_t att_ring_words() { return (size_t) (2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2) + (NCARD == 1 ? 2 : 0)); }
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
 
@@ -1423,6 +1453,10 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     cudaStream_t s = (cudaStream_t) st;
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+#if FNX_NCARD == 1
+    if constexpr (NCARD == 1) k_att_own<<<dim3(ATT_OWN, T), HD, 0, s>>>(qg, part, out, T);   // no merge to make
+    else
+#endif
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
@@ -1445,6 +1479,10 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+#if FNX_NCARD == 1
+    if constexpr (NCARD == 1) k_att_own<<<dim3(ATT_OWN, T), HD, 0, s>>>(qg, part, out, T);   // no merge to make
+    else
+#endif
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn finish");
@@ -1499,7 +1537,7 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
 // flags: [2 sets][kind: the reduce steps' (in), then the finished chunks' (ag)][block]; on n cards kinds 0..n-2 are in
 // steps 0..n-2 and kinds n-1..2n-3 ag steps n-1..2n-3 (three cards: in step 0, in step 1, ag step 2, ag step 3)
 constexpr int RB_BLOCKS = 240, RB_KINDS = 2 * NCARD - 2;
-size_t ring_flag_words() { return (size_t) 2 * RB_KINDS * RB_BLOCKS; }
+size_t ring_flag_words() { return (size_t) (2 * RB_KINDS * RB_BLOCKS + (NCARD == 1 ? 2 : 0)); }   // one card: no kinds, keep the allocation real
 
 // block b's segment of a hop's chunk c: pairs [s0, s1) of the T * len (row, pair) elements, row-major
 __device__ __forceinline__ void rb_seg(int T, int c, int& lo, int& len, int& s0, int& s1) {
@@ -1605,12 +1643,20 @@ __global__ void k_ring_big_out(Ring r, float* x, int T, const unsigned* tagp, in
     }
 }
 
-size_t ring_in_words(int rows) { return (size_t) 2 * RSTEPS * rows * RCH * 2; }
+size_t ring_in_words(int rows) { return (size_t) (2 * RSTEPS * rows * RCH * 2 + (NCARD == 1 ? 2 : 0)); }   // one card: no hops, keep it real
 size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
 
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+#if FNX_NCARD == 1
+    if constexpr (NCARD == 1) {   // one card: the addend is the sum; the rings, the flags and libnccl stay untouched
+        const int grid = std::max(4, std::min(T > MAXT ? 240 : 40, (T * NP + 255) / 256));
+        k_ring_local<<<grid, 256, 0, (cudaStream_t) st>>>(x, T, m, r.err);
+        ck_launch("ring_sum (local)");
+        return;
+    }
+#endif
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));

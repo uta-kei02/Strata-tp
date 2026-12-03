@@ -321,8 +321,11 @@ struct Pend {
     int ni = 0, vi = 0;
     int cls = 0;
     int frame = -1;
-    int land[(size_t) NCARD] = {-1, -1};
+    // No landing row on any card yet. The brace list this replaces named only the first two cards, so a fresh
+    // pair on a three-card build started out holding row 0 of card 2 and handed it back a second time.
+    int land[(size_t) NCARD];
     long long row = -1;
+    Pend() { for (size_t i = 0; i < (size_t) NCARD; ++i) land[i] = -1; }
 };
 
 struct Stats {

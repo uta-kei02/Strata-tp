@@ -804,20 +804,24 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
     std::fprintf(stderr, "fnx: NVLink P2P Direct Exchange build: cards exchange directly through device memory over NVLink bridge (P2P=%s)%c", peer_on ? "ON" : "OFF", 10);
-    for (int c = 0; c < NCARD; ++c) {
-        cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
-        cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
-        cb_[c]->att_ring.next_in = cb_[(c + 1) % NCARD]->att_ring.in;
-        for (int d = 0; d < NCARD; ++d) {
-            cb_[c]->ring.peer_in[d] = cb_[d]->ring.in;
-            cb_[c]->att_ring.peer_in[d] = cb_[d]->att_ring.in;
+    // (tp-opt) NCARD == 1 has no ring to wire and no peer to push to: the next card is itself, and a one-hop mailbox
+    // of one card would be a send to nowhere. The buffers stay, unused; every sum is local (src/kernels.cu).
+    if constexpr (NCARD > 1) {
+        for (int c = 0; c < NCARD; ++c) {
+            cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
+            cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
+            cb_[c]->att_ring.next_in = cb_[(c + 1) % NCARD]->att_ring.in;
+            for (int d = 0; d < NCARD; ++d) {
+                cb_[c]->ring.peer_in[d] = cb_[d]->ring.in;
+                cb_[c]->att_ring.peer_in[d] = cb_[d]->att_ring.in;
+            }
+            // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
+            // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
+            const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+            cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
+            for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
+            cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
         }
-        // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
-        // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
-        const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
-        cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
-        for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
-        cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");

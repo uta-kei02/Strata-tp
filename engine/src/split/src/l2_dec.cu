@@ -588,7 +588,9 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
     if (!g.on) {
         const char* why = nullptr;
         if (env_int("FNX_L2_DEC", 1) == 0) why = "FNX_L2_DEC=0";
-        else if (NCARD < 2) why = "a decode round needs two cards to hand a pick to";
+        // (tp-opt) NCARD == 1 is a real shape (one L1 card plus the tier card): the pick comes from the arena on the
+        // tier, not from a second split card, so a single split card hands itself a pick exactly as two do.
+        else if (NCARD < 1) why = "a decode round needs a card to hand a pick to";
         else if (lc.arena == nullptr || lc.at.size() < (size_t) NL * NEXP) why = "the arena holds no experts";
         else if (env_flag("FNX_PF_MOE_Q8"))
             why = "FNX_PF_MOE_Q8: the cards' experts run q8_1, and the arena still holds what the model loaded";
