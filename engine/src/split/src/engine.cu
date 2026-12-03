@@ -10,9 +10,12 @@
 #include "l2_offload.hpp"
 #include "dec_stats.hpp"
 #include "dec_prof.hpp"
+#include "l2_sim_trace.hpp"
 
 #include <cuda_runtime.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -64,6 +67,16 @@ inline int st2_prio_choice() {
 // a card that prefers the split can say so without a rebuild.
 inline bool qkvz_fuse_on() {
     static const bool v = env_int("FNX_QKVZ_FUSE", 1) != 0;
+    return v;
+}
+
+// FNX_ATTN_QKV_FUSE=1 lets a window's q / k / v share one launch at the row counts q8s_gemv itself picks its rows
+// per warp by, instead of only at the count the fused launch was first compiled for; unset (the default) keeps the
+// gate exactly where every build until now had it. Nothing here is a model's width: the fused launch does the same
+// sums in the same order as the three separate ones (dense.cuh), a lower gate only moves the same three matrices
+// into one kernel, and a shape under both gates keeps the three launches it has always had.
+inline bool qkv_fuse_on() {
+    static const bool v = env_int("FNX_ATTN_QKV_FUSE", 0) != 0;
     return v;
 }
 
@@ -648,7 +661,31 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             // FNX_DEC_STATS (dec_stats.hpp): M3-2's ruler for the three-way split. Read once per card here, so the
             // environment is looked at once at start-up instead of once per window, and off costs one captured bool.
             const bool ds = fnx::dec_stats_on();
-            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, gu_step, dn_step, l2dec_wake, c, ds]() {
+            // FNX_L2_SIM_TRACE (l2_sim_trace.hpp): the offline placement simulator's feed. Off, that is one bool and
+            // no file. Card 0 only: the router sorts a window's picks the same way on both cards, so the other
+            // card's two lists would be the same facts again. Done before the manager thread starts, so the header
+            // is on disk before the first record can be appended.
+            const bool tr = fnx::l2sim::on();
+            if (tr && c == 0) {
+                const l2::Ctx& lc = l2::ctx();
+                fnx::l2sim::Header hd;
+                hd.nl = NL;
+                hd.nexp = NEXP;
+                hd.maxt = MAXT;
+                hd.topk = TOPK;
+                if (lc.expert_bytes.size() >= (size_t) NL) hd.expert_bytes = lc.expert_bytes.data();
+                if (!lc.at.empty()) {
+                    hd.l2_at = lc.at.data();
+                    hd.l2_at_n = lc.at.size();
+                }
+                if (!w.ec_slot0.empty()) {
+                    hd.l1_slot = w.ec_slot0.data();
+                    hd.l1_n = w.ec_slot0.size();
+                }
+                fnx::l2sim::init(hd);
+            }
+            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, gu_step, dn_step, l2dec_wake, c, ds,
+                         tr]() {
                 unsigned long long last_seq = 0;
                 unsigned long long last_l2_seq = 0;
                 tpopt::HotWait mgr_wait;
@@ -673,6 +710,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     const int n_miss = std::min(std::max(hbox->n_miss, 0), MAXT * TOPK);   // the slot table's capacity
                     const int l = hbox->layer;
                     const int T_cur = std::max(1, std::min(MAXT, hbox->T));
+                    // ... and the same three reads feed the offline simulator (l2_sim_trace.hpp), for card 0 only.
+                    // This line is only reached when req_seq moved, which the router does only when the host side has
+                    // picks, so an empty list cannot be recorded as a window. Off, tr is false: one branch.
+                    if (tr && c == 0 && n_miss > 0) fnx::l2sim::note_host(l, T_cur, hbox->miss_w, hbox->miss_n, n_miss);
+                    // ... and the same reads feed the between-rounds trader (l2_offload.hpp sec. M3-3), for card 0
+                    // only: the two halves of the CPU Hybrid TP route alike, so one side's ranking is the other's.
+                    if (c == 0 && n_miss > 0) l2::q2::note_miss(l, hbox->miss_w, n_miss);
                     // the four spans dec_stats_host() wants, seeded to the window's start so a window with no L3 pick
                     // reports four zeros instead of a negative slice; off leaves all five at zero and changes nothing
                     long long ds_t0 = 0, ds_q = 0, ds_gu = 0, ds_hq = 0, ds_dn = 0;
@@ -936,6 +980,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
     l2::probe_pinned(m_, 0);
     l2::probe_pinned(m_, 1);
+    // FNX_L2_2Q (l2_offload.hpp sec. M3-3): take the spare stream, the stage frames and the page-locked scratch.
+    // Unset, this is one branch and reserves nothing; refused, it prints one line and the run keeps the placement
+    // setup() left, for the rest of the run.
+    l2::q2::arm(m_);
 }
 
 void Engine::clear_rings() {
@@ -1183,6 +1231,9 @@ std::vector<unsigned long long> Engine::probe_counts() const {
 }
 
 std::vector<unsigned> Engine::route_counts() const {
+    // the pass boundary, reached from the front end between requests: a cheap moment to hand the routing feed's
+    // pending bytes to its file (off, this returns on one cached bool; a device copy already happens below)
+    fnx::l2sim::flush_pending();
     const CardBuf& b = *cb_[0];
     if (!b.route_cnt) return {};
     std::vector<unsigned> v((size_t) 2 * NL * NEXP);
@@ -1396,8 +1447,12 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
     // FNX_DEC_PROF: the window's own selection, before the three projections (dec_prof.hpp)
     if (prof) dp_stamp(prof + dp::S_A_QSA, 1, b.st);
-    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+    // q, k and v in one launch, or three: the launch takes the same row-per-warp ladder one matrix alone takes, so
+    // the only thing the fused road changes is how many launches carry the same three sums. Its floor is the row
+    // count the segmented kernel was built for - 8192 as it has always been, one ladder rung lower with the flag.
+    const int qkv_rows = L.wq.n_out + L.wk.n_out + L.wv.n_out;
+    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in && L.wq.n_in % 16 == 0 &&
+        qkv_rows >= (qkv_fuse_on() ? 4096 : 8192)) {
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
         const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
         float* const outs[3] = {b.qg, b.k, b.v};
@@ -1407,6 +1462,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
+    if (prof) dp_stamp(prof + dp::S_A_PREP, 1, b.st);   // what the append costs apart from the projections
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     if (prof) dp_stamp(prof + dp::S_A_QKV, 1, b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
@@ -1481,10 +1537,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
     }
     if (prof) dp_stamp(prof + dp::S_GU, 1, b.st);
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
+    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, dp::gu_ctr(prof));
+    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, dp::gu_ctr(prof));
     if (prof) dp_stamp(prof + dp::S_DN, 1, b.st);
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, dp::dn_ctr(prof));
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     // FNX_DEC_PROF: the merge kernel carries its own four stamps (it is where both waits live); a layer with no box
     // still needs its slots filled, or the ruler would read the previous window's numbers for them.
@@ -1496,6 +1552,11 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     m.logits = b.logits;
     ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
     if (prof) dp_stamp(prof + dp::S_END, 1, b.st);
+    // 8b-v2: the MoE probes held by this card's two launches report here, past the layer's last stamp. A launch of one
+    // costs 0.13..0.15 ms on a busy stream, and issued where the launches themselves sat it landed inside the very
+    // spans the ruler times. The one value a probe reads on the device is the layer's job count, which the router wrote
+    // before any MoE launch of this layer and nothing past here touches, so reporting late changes no number.
+    if (prof) moe_probe_flush(b.st);
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
@@ -1852,6 +1913,9 @@ void Engine::mtp_attach(const Mtp& mtp) {
     }
     draft_index_.assign((size_t) m_.vocab, -1);
     for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
+    // FNX_DYN_DRAFT: with a policy on the draft layer, the frame's buffers are made here (dyn_draft.hpp). Without one
+    // this returns at once, and the draft layer is the fixed vocabulary file it always was.
+    dd_attach();
     if (!h_.bv) {
         h_.bv = halloc<float>(NCARD * MAXT);
         h_.bi = halloc<int>(NCARD * MAXT);

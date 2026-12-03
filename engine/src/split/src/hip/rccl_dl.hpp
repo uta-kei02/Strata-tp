@@ -6,7 +6,9 @@
 // The six functions and the two enum values are RCCL's (rccl.h: ncclSum = 0, ncclFloat16 = 6, ncclFloat32 = 7, ncclSuccess = 0).
 #pragma once
 
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 
 #include <cstddef>
 #include <cstdlib>
@@ -42,6 +44,12 @@ struct RcclApi {
 // the last candidate tried. An explicit FNX_RCCL_LIB is taken alone:
 // no fallback, so a pointed-at library says exactly what it is (tools/rccl_policy_test.cpp).
 inline bool rccl_load(RcclApi& api, const std::string& path, std::string& why) {
+#if defined(_WIN32)
+    (void) api;
+    (void) path;
+    why = "RCCL is not available on Windows";
+    return false;
+#else
     std::vector<std::string> tries;
     const char* over = std::getenv("FNX_RCCL_LIB");
     if (over && *over)
@@ -76,6 +84,7 @@ inline bool rccl_load(RcclApi& api, const std::string& path, std::string& why) {
         return true;
     }
     return false;
+#endif
 }
 
 // The decision: FNX_PF_RCCL=0 or unset (the default, until the screens say the prompt sums win): the host exchange, no line. =1: only with the peer push on (RCCL moves its

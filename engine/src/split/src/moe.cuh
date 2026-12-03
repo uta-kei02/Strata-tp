@@ -501,6 +501,9 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
 }
 
+// the two halves of a quantized dot (a weight block, then one activation row): the share road below, and nothing else
+#include "moe_wq.cuh"
+
 // rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
 template <GgmlType type, int G, int TT>
 __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
@@ -517,6 +520,31 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
 #pragma unroll
             for (int j = 0; j < TT; ++j)
                 if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+        }
+}
+
+// the same rows with the weight block decoded once for all TT tokens (8b-v2). Bit-for-bit the plain road: the kbx walk is
+// the same ascending sequence, and each token adds up the same terms in the same order - the weight bytes just stop being
+// read and unpacked TT times. A type with no payload in moe_wq.cuh never reaches here (the launcher's wq_ready test picks
+// the plain road for it), so the static_assert below is a compiler promise, not a runtime test.
+template <GgmlType type, int G, int TT>
+__device__ __forceinline__ void job_rows_share(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
+                                               int y_stride, float* tmp) {
+    constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
+    constexpr int per_block = qi / vdr;
+    static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
+    static_assert(wq_ready<type>, "the share road needs a weight payload for the type");
+    constexpr int bpi = G / per_block;
+    const int gl = threadIdx.x % G, bpr = ncols / qk;
+    if (live)
+        // deliberately no unroll here: an unrolled kbx walk keeps a payload live per step of the walk on top of the TT
+        // accumulators, and that is what pushes the body past 64 registers (the payload is one iteration's, no further)
+        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+            const Wq<type> pay = wq_load<type>(wr, kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < TT; ++j)
+                if (j < n) tmp[j] += wq_dot<type>(pay, y + (size_t) ys[j] * y_stride + kby, kqs);
         }
 }
 
@@ -742,6 +770,78 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
 #undef FNX_MB
 }
 
+// 8b-v2: decode one weight block once and dot it for every token of the window (FNX_MOE_WSHARE, 0 = the weights are read
+// and unpacked once a token, exactly as they always were). The gate|up job loop walks the same expert weight row for
+// j = 0..n-1 tokens; the activation is the part that changes with j and it is small (the window's q8_1 rows, hot in L1),
+// so repeating the weight side is pure loss - it is what the measured read rate shows (155 GB/s at T 1, 140 at 2, 132 at 3,
+// 99 at 6). moe_wq.cuh cuts each dot in two so the weight half can live in registers over the j loop. It adds no shared
+// memory, no barrier and no L1 carveout (the 8b-1 stage road did, and measured slower on the GPU itself: 3.10 -> 3.35 ms
+// for the same window), and it reaches only the windows and types that fit the register budget.
+inline int moe_wshare() {
+    static const int on = env_int("FNX_MOE_WSHARE", 0) != 0 ? 1 : 0;
+    return on;
+}
+
+// 8b-5: what a MoE launch really had, for the decode probe. A block of one reads *njobs on the device, so the counts
+// cost no host round trip and ride inside the captured graph; FNX_DEC_PROF=0 never launches it (no extra node).
+__global__ void k_moe_probe(const int* __restrict__ njobs, unsigned long long* __restrict__ ctr, long long job_slots,
+                            long long gx, long long rows_per_job, long long row_bytes, long long sd_rows,
+                            long long sd_bytes, long long t, int dn) {
+    const long long na = *njobs > 0 ? (long long) *njobs : 0;
+    const long long act = na < job_slots ? na : job_slots;
+    ctr[0] = (unsigned long long) na * (unsigned long long) rows_per_job;
+    ctr[1] = ((unsigned long long) job_slots << 32) | (unsigned long long) (unsigned int) act;
+    ctr[2] = (unsigned long long) (job_slots - act) * (unsigned long long) gx;
+    if (dn) { ctr[3] = 1ULL; return; }
+    ctr[3] = ctr[0] * (unsigned long long) row_bytes;
+    ctr[4] = (unsigned long long) sd_rows;
+    ctr[5] = (unsigned long long) sd_bytes;   // the shared expert's rows times their bytes: int8 a column, f16 scale per 32
+    ctr[6] = (unsigned long long) t;
+    ctr[7] = 1ULL;
+}
+// 8b-v2: where a probe is held between the launch it describes and the point past the layer's last stamp where it can run.
+// The shape it reports is fixed at launch time, and the one value it reads on the device (*njobs) is written by the router
+// before the layer's first MoE launch, so holding it costs nothing and reports the same numbers. One slot a kind, so a
+// layer's gate|up and its down each wait for the same flush; a run with the ruler off never fills a slot (ctr is null) and
+// never launches the probe, exactly as before.
+struct MoeProbe {
+    const int* njobs = nullptr;
+    unsigned long long* ctr = nullptr;
+    long long job_slots = 0, gx = 0, rows_per_job = 0, row_bytes = 0, sd_rows = 0, sd_bytes = 0, t = 0;
+    int dn = 0;
+};
+
+inline MoeProbe& moe_probe_slot(int dn) {
+    static thread_local MoeProbe hold[2];
+    return hold[dn != 0];
+}
+
+inline void moe_probe_hold(const int* njobs, unsigned long long* ctr, long long job_slots, long long gx, long long rows_per_job,
+                           long long row_bytes, long long sd_rows, long long sd_bytes, long long t, int dn) {
+    if (ctr == nullptr) return;   // the ruler is off: no slot, no node, no cost
+    MoeProbe& h = moe_probe_slot(dn);
+    h.njobs = njobs;
+    h.ctr = ctr;
+    h.job_slots = job_slots;
+    h.gx = gx;
+    h.rows_per_job = rows_per_job;
+    h.row_bytes = row_bytes;
+    h.sd_rows = sd_rows;
+    h.sd_bytes = sd_bytes;
+    h.t = t;
+    h.dn = dn != 0 ? 1 : 0;
+}
+
+inline void moe_probe_flush_impl(void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    for (int dn = 0; dn < 2; ++dn) {
+        MoeProbe& h = moe_probe_slot(dn);
+        if (h.ctr == nullptr) continue;
+        k_moe_probe<<<1, 1, 0, s>>>(h.njobs, h.ctr, h.job_slots, h.gx, h.rows_per_job, h.row_bytes, h.sd_rows, h.sd_bytes, h.t, h.dn);
+        h.ctr = nullptr;   // one report per launch, and the next layer's launch owns the slot from here on
+    }
+}
+
 // the gate|up kernel for a window of T rows (a job holds at most T)
 template <GgmlType TA, int G>
 void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out) {
@@ -766,46 +866,125 @@ void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs,
     }
 }
 
-// gate|up with the shared expert's swiglu and down as extra rows of blocks (the other expert types' version of k_moe_gu_q4k's sd rows): 256-thread blocks (the shared
-// expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so every row sums its terms in the same order and the answers are the same bits
-template <GgmlType TA, int G, int TT>
+// gate|up with the shared expert's swiglu and down as extra rows of blocks (the other expert types' version of k_moe_gu_q4k's
+// sd rows): 256-thread blocks (the shared expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so
+// every row sums its terms in the same order and the answers are the same bits
+// The share road is part of the type, because it is what costs registers and stack: a body that can decode its weights
+// two ways leaves the row loop more live values to hold, and every window paid for that even with the knob off (the
+// decode windows of a plain build spilled 8 to 48 bytes and reached 80..128 registers). So WSHARE false is the body this
+// kernel has always had, and gu_sd_launch only names the other one, for the decode windows where 8b is meant.
+//   WSHARE = one weight decode feeds every token of the window
+template <GgmlType TA, int G, int TT, bool WSHARE>
+__device__ __forceinline__ void gu_job(const MoeW& w, const Job* __restrict__ jobs, const block_q8_1* __restrict__ y, float* __restrict__ out,
+                                       Job& jb, int ji) {
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
+    const bool live = row < w.nrows;
+    // the row's base in a register before the call, and the same expression the plain body has
+    const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
+    float tmp[TT] = {};
+    if constexpr (WSHARE)
+        job_rows_share<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+    else
+        job_rows<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+}
+
+template <GgmlType TA, int G, int TT, bool WSHARE>
 __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                          const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
     if ((int) blockIdx.y < sd_rows) {
         shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
         return;
     }
-    const int ji = blockIdx.y - sd_rows;
-    if (ji >= *njobs) return;
+    if constexpr (!WSHARE) {
+        // the body verbatim as it has always been: with the knob off this must compile to the registers and the stack of
+        // the kernel it replaces, or a build that runs neither road pays for both
+        const int ji = blockIdx.y - sd_rows;
+        if (ji >= *njobs) return;
+        __shared__ Job jb;
+        if (threadIdx.x == 0) jb = jobs[ji];
+        __syncthreads();
+        const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
+        const bool live = row < w.nrows;
+        const int r = live ? row : 0;
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+        return;
+    }
     __shared__ Job jb;
-    if (threadIdx.x == 0) jb = jobs[ji];
-    __syncthreads();
-    const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
-    const bool live = row < w.nrows;
-    const int r = live ? row : 0;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    const int ji = blockIdx.y - sd_rows;
+    if (ji < *njobs) gu_job<TA, G, TT, WSHARE>(w, jobs, y, out, jb, ji);
+}
+
+// one launch of the gate|up kernel on a body picked at compile time. The road is part of the type so the default body
+// stays the kernel this file has always had, with the registers and the stack that came with it.
+template <GgmlType TA, int TT, bool WSHARE>
+inline void gu_sd_body(dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out,
+                       const ShexpDown& sd, int sd_rows) {
+    k_moe_gu_sd<TA, 32, TT, WSHARE><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows);
+}
+
+// which of the two bodies a decode window may name, decided per type at compile time. A type moe_wq.cuh holds no payload
+// for (or a window too wide for the register budget) must not name the share body at all: naming it would compile a body
+// that cannot decode that type's weights, and every build would pay for a kernel it can never launch.
+template <GgmlType TA, int TT>
+inline void gu_sd_pick(dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out,
+                       const ShexpDown& sd, int sd_rows, bool share) {
+    constexpr bool can = wq_ready<TA> && TT >= 2 && TT <= wq_tt_max<TA>();
+    if constexpr (can) {
+        if (share)
+            gu_sd_body<TA, TT, true>(grid, s, w, jobs, njobs, y, out, sd, sd_rows);
+        else
+            gu_sd_body<TA, TT, false>(grid, s, w, jobs, njobs, y, out, sd, sd_rows);
+    } else
+        gu_sd_body<TA, TT, false>(grid, s, w, jobs, njobs, y, out, sd, sd_rows);
 }
 
 template <GgmlType TA>
-void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s, const ShexpDown& sd) {
+void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s,
+                  const ShexpDown& sd, unsigned long long* ctr = nullptr) {
     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
+    // 8b-v2 is a decode-window road: the prompt path's wider windows keep the body they always ran with. The test is
+    // host-side and a pure function of the shape and the environment, so the two TP cards make the same choice on the
+    // same window and stay in step.
+    const bool dec = T >= 1 && T <= 8;
+    // 8b-v2: a window of one token has nothing to share, and a type whose payload does not fit the register budget would
+    // pay for the share body with spills (wq_tt_max is tuned per type against cuobjdump). Both tests are compile-time.
+    const bool share = dec && moe_wshare() != 0 && wq_ready<TA> && T >= 2 && T <= wq_tt_max<TA>();
     const dim3 grid(gx, njobs_max + sd_rows);
-#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+#define FNX_GB(t, sh) gu_sd_body<TA, (t), (sh)>(grid, s, w, jobs, njobs, y, out, sd, sd_rows)
+#define FNX_GP(t) gu_sd_pick<TA, (t)>(grid, s, w, jobs, njobs, y, out, sd, sd_rows, share)
+#define FNX_GS(t) case t: FNX_GP(t); break;
+    // the wide windows name only the plain body, so the extra road is compiled for the eight that can take it
+#define FNX_GW(t) case t: FNX_GB(t, false); break;
     switch (T) {
         FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
-        FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)
+        FNX_GW(9) FNX_GW(10) FNX_GW(11) FNX_GW(12) FNX_GW(13) FNX_GW(14) FNX_GW(15) FNX_GW(16)
         default: throw std::runtime_error("moe gate|up (shared expert): T out of range");
     }
+#undef FNX_GW
 #undef FNX_GS
+#undef FNX_GP
+#undef FNX_GB
+    // 8b-v2: the probe reports itself later, past the layer's last stamp (moe_probe_flush, from the engine). Its block is
+    // one thread, but a launch of it costs 0.13..0.15 ms on a busy stream, and the ruler's gate|up span ends at the stamp
+    // that follows these launches - so issuing one here puts that cost inside the very span it measures, and a run with
+    // FNX_DEC_PROF=1 reads a gate|up and a down that are each that much slower than the kernel is. What the probe counts
+    // is *njobs: the router writes it before any MoE launch of the layer and nothing past here touches it, so waiting for
+    // the layer to finish changes no number it reports.
+    if (ctr != nullptr)
+        moe_probe_hold(njobs, ctr, njobs_max, gx, w.nrows, (long long) w.row_a, sd.rows,
+                       (long long) sd.rows * (sd.ffs + sd.ffs / 8), T, 0);
 }
 
 template <GgmlType TA>
 void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
-                cudaStream_t s, int T) {
+                cudaStream_t s, int T, unsigned long long* ctr = nullptr) {
     if (down) {
         if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
@@ -819,6 +998,8 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
         } else {
             k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
         }
+        if (ctr != nullptr)
+            moe_probe_hold(njobs, ctr, njobs_max, (long long) grid.x, w.nrows, (long long) w.row_a, 0, 0, T, 1);
         return;
     }
     // gate|up rows have N columns, where every type's lanes per row come to 32: only that variant is compiled (the
@@ -829,6 +1010,8 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
         if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
         const dim3 grid((w.nrows + MMVQ_THREADS / 32 - 1) / (MMVQ_THREADS / 32), njobs_max);
         gu_launch<TA, 32>(T, grid, s, w, jobs, njobs, (const block_q8_1*) in, out);
+        if (ctr != nullptr)   // k_moe_gu keeps one block a job (it has no walk of its own to clamp to)
+            moe_probe_hold(njobs, ctr, njobs_max, (long long) grid.x, w.nrows, (long long) w.row_a, 0, 0, T, 0);
     }
 }
 

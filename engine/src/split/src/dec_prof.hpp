@@ -79,10 +79,19 @@ namespace dp {
 //   and right behind the two counters that wake the workers). 21..24 open the attention half the same way: 21 as its
 //   hyper-connection read ends, then on a layer whose mixer is the gated recurrence 22 behind the two projections that
 //   go out in one launch and 23 behind the recurrence, while on a layer whose mixer is the window's attention 22 lands
-//   behind the selection, 23 behind the three projections and their append, and 24 behind the attention. Which road a
-//   layer took is told by whether 22 landed at all, so neither a model nor a layer count is named anywhere. The head
-//   keeps the two slots after the last layer's stride, and the window's deferred L1 cache copies the six after those.
-constexpr int STRIDE = 25;   // the slots a layer times or counts, plus one left over
+//   behind the selection, 37 behind the three projections and 23 behind the window's append, and 24 behind the
+//   attention. Which road a layer took is told by whether 22 landed at all, so neither a model nor a layer count is
+//   named anywhere. The head keeps the two slots after the last layer's stride, and the window's deferred L1 cache
+//   copies the six after those.
+//   Slots 25..32 belong to the gate|up launch and 33..36 to the down: what they read, and how much of their own grid
+//   that reading filled. Those two are the biggest device columns left, and only their own launches can say whether
+//   the rows they walk are the rows a window picked or the shape of their grid forcing them to walk more than that.
+//   Each of the two keeps a slot that only its own launch can set, so a layer that really had nothing to read still
+//   counts as measured instead of being thrown away as unreadable.
+//   37 belongs to the attention road alone and cuts its projections open from the append that follows them: the two
+//   are different work (three matrices streamed, then a per-row normalize and the window's K/V write), and only the
+//   stream itself can say which of them holds the milliseconds. A layer that never wrote it keeps the one column.
+constexpr int STRIDE = 38;   // the slots a layer times or counts; 37 is the last of them
 constexpr int SLOTS = NL * STRIDE + 8;
 constexpr int S_ATT = 0, S_RING = 1, S_FFN = 2, S_GU = 3, S_DN = 4, S_MERGE = 5, S_END = 9;
 constexpr int S_SUB_HC = 10, S_SUB_ROUTER = 11, S_SUB_TAIL = 12;
@@ -90,6 +99,20 @@ constexpr int S_COPY = 13, S_COPY_BYTES = 14;
 constexpr int S_R_DMA = 18, S_R_GEMV = 15, S_R_TOPK = 16, S_R_PLAN = 17;
 constexpr int S_R_FENCE = 19, S_R_SEQ = 20;   // inside the last block, around the one system fence and its counters
 constexpr int S_A_HC = 21, S_A_QSA = 22, S_A_QKV = 23, S_A_CORE = 24;   // the attention half, in stream order
+// The two MoE launches' own counters, written by a one-block read of the job count inside the launch stream (moe.cuh).
+// The gate|up writes the expert rows it really read, how many job rows it took against how many its grid offers (two
+// halves of one slot, since they only mean anything as a ratio), the blocks that retired with no job row at all, and
+// the weight bytes that reading moved; on a fused layer the shared expert's rows and bytes are counted apart, because
+// they are read for every window instead of per pick. The seventh is the window's token count, which is what sorts the
+// two columns by size; the eighth is a mark no one else can set, and it is the only thing that decides whether these
+// slots mean anything. A layer whose window picked no expert at all reads zero rows honestly, so testing the counts
+// for liveness threw those layers away and printed a few unreadable every run; testing the mark keeps them, and only
+// a launch that never got a counter - or never ran at all - reads unreadable now. The down writes the first three of
+// the same story plus its own mark: its reading is its input's rows, not weights streamed row by row.
+constexpr int S_M_GU_ROWS = 25, S_M_GU_JOBS = 26, S_M_GU_IDLE = 27, S_M_GU_BYTES = 28, S_M_GU_SD_ROWS = 29,
+              S_M_GU_SD_BYTES = 30, S_M_T = 31, S_M_GU_MARK = 32;
+constexpr int S_M_DN_ROWS = 33, S_M_DN_JOBS = 34, S_M_DN_IDLE = 35, S_M_DN_MARK = 36;
+constexpr int S_A_PREP = 37;   // between the three projections and the window's append, attention layers only
 constexpr int HEAD0 = NL * STRIDE, HEAD1 = NL * STRIDE + 1;
 // The deferred copies' six: the copies begun, the copies done, the window's stream reaching their join, that join
 // letting go, and the two counters the one copy grid adds. Only the last layer of a window still copies in line, so
@@ -102,7 +125,11 @@ constexpr int TAIL0 = NL * STRIDE + 2;
 // break loudly, never by two stretches quietly reading each other's clock.
 static_assert(S_END < STRIDE && S_SUB_HC < STRIDE && S_SUB_TAIL < STRIDE && S_COPY + 1 < STRIDE && S_R_DMA < STRIDE
               && S_R_GEMV < STRIDE && S_R_PLAN < STRIDE && S_R_FENCE < STRIDE && S_R_SEQ < STRIDE
-              && S_A_HC < STRIDE && S_A_QSA < STRIDE && S_A_QKV < STRIDE && S_A_CORE < STRIDE,
+              && S_A_HC < STRIDE && S_A_QSA < STRIDE && S_A_QKV < STRIDE && S_A_CORE < STRIDE
+              && S_A_PREP < STRIDE
+              && S_M_GU_ROWS < STRIDE && S_M_GU_JOBS < STRIDE && S_M_GU_IDLE < STRIDE && S_M_GU_BYTES < STRIDE
+              && S_M_GU_SD_ROWS < STRIDE && S_M_GU_SD_BYTES < STRIDE && S_M_T < STRIDE && S_M_DN_ROWS < STRIDE
+              && S_M_DN_JOBS < STRIDE && S_M_DN_IDLE < STRIDE && S_M_GU_MARK < STRIDE && S_M_DN_MARK < STRIDE,
               "every slot a layer stamps or counts must fit inside one layer's stride");
 static_assert(HEAD1 < SLOTS && TAIL0 + 5 < SLOTS, "the head's two stamps and the tail's six must fit past the last layer");
 
@@ -169,19 +196,19 @@ inline const char* rp_name(int s) {
 // and gate projections, whether they went out in the one fused launch or split over two queues (the split waits on
 // the second stream, so its span still covers the wait); gdn_core is the recurrence and its state update, and gdn_out
 // the projection that follows it. On an attention layer attn_qsa is the indexer and the selection it makes, attn_qkv
-// the three projections and the window's append, attn_core the attention itself including its own ring step, and
-// attn_out the quantize ahead of the output projection. Both roads end at the same mark, so the columns of one row
-// add up to that layer's attn_gdn and the two rows together to the whole stretch.
+// the three projections alone, attn_prep the window's append of them into the K/V cache, attn_core the attention
+// itself including its own ring step, and attn_out the quantize ahead of the output projection. Both roads end at the
+// same mark, so the columns of one row add up to that layer's attn_gdn and the two rows together to the whole stretch.
 enum { GDN_HC = 0, GDN_QKVZ, GDN_CORE, GDN_OUT, NGDN };
 
 inline const char* gdn_name(int s) {
     static const char* const n[NGDN] = {"hc_attn", "gdn_qkvz", "gdn_core", "gdn_out"};
     return s >= 0 && s < NGDN ? n[s] : "?";
 }
-enum { ATT_HC = 0, ATT_QSA, ATT_QKV, ATT_CORE, ATT_OUT, NATT };
+enum { ATT_HC = 0, ATT_QSA, ATT_QKV, ATT_PREP, ATT_CORE, ATT_OUT, NATT };
 
 inline const char* attn_name(int s) {
-    static const char* const n[NATT] = {"hc_attn", "attn_qsa", "attn_qkv", "attn_core", "attn_out"};
+    static const char* const n[NATT] = {"hc_attn", "attn_qsa", "attn_qkv", "attn_prep", "attn_core", "attn_out"};
     return s >= 0 && s < NATT ? n[s] : "?";
 }
 
@@ -265,6 +292,14 @@ inline unsigned long long* tail(int card) {
 // bytes. A null stamp buffer means a null counter, which is how an off run pays nothing for them.
 inline unsigned long long* copy_ctr(unsigned long long* prof) { return prof == nullptr ? nullptr : prof + S_COPY; }
 
+// The two MoE launches' counters, in the same layer's stride: eight slots for the gate|up (its rows, its job rows
+// against the grid's, the blocks it retired with nothing to do, the weight bytes it moved, the shared expert's two,
+// the window's token count, and its liveness mark) and four for the down. A null stamp buffer hands back a null
+// counter, which is how a run with the ruler off calls the two launches with exactly the arguments - and the code -
+// it always did.
+inline unsigned long long* gu_ctr(unsigned long long* prof) { return prof == nullptr ? nullptr : prof + S_M_GU_ROWS; }
+inline unsigned long long* dn_ctr(unsigned long long* prof) { return prof == nullptr ? nullptr : prof + S_M_DN_ROWS; }
+
 namespace detail {
 
 struct Counters {
@@ -290,11 +325,27 @@ struct Counters {
     std::atomic<long long> tail_ns[NCARD];       // the deferred copies themselves, run beside the head
     std::atomic<long long> tail_n[NCARD];        // and the experts / bytes that one grid moved out there
     std::atomic<long long> tail_bytes[NCARD];
+    std::atomic<long long> moe_gu_rows[NCARD];      // the gate|up launch, counted by itself: rows, job rows against the
+    std::atomic<long long> moe_gu_jobs[NCARD];      // grid it offers, blocks that found no job, weight bytes moved
+    std::atomic<long long> moe_gu_grid[NCARD];
+    std::atomic<long long> moe_gu_idle[NCARD];
+    std::atomic<long long> moe_gu_bytes[NCARD];
+    std::atomic<long long> moe_sd_rows[NCARD];      // a fused layer's shared expert, read every window rather than per pick
+    std::atomic<long long> moe_sd_bytes[NCARD];
+    std::atomic<long long> moe_dn_rows[NCARD];      // the same three for the down, whose reading is its input's rows
+    std::atomic<long long> moe_dn_jobs[NCARD];
+    std::atomic<long long> moe_dn_grid[NCARD];
+    std::atomic<long long> moe_dn_idle[NCARD];
+    std::atomic<long long> moe_gu_ns[MAXT + 1][NCARD];   // both columns sorted by the token count the launch reported
+    std::atomic<long long> moe_dn_ns[MAXT + 1][NCARD];
+    std::atomic<long long> moe_gu_bts[MAXT + 1][NCARD];
+    std::atomic<long long> moe_tly[MAXT + 1];            // layers counted at each window size: the denominator of both
     std::atomic<long long> bad{0};            // windows with a stamp that ran backwards or absurdly far: skipped
     std::atomic<long long> sub_bad{0};        // same for the four sub marks only: the twelve are still printed
     std::atomic<long long> rs_bad{0};         // same for the router's four only: everything else is still printed
     std::atomic<long long> rp_bad{0};         // same for the three pinned marks only: the rows above stay printed
     std::atomic<long long> as_bad{0};         // same for the attention marks only: every row above stays printed
+    std::atomic<long long> mo_bad{0};         // same for the MoE counters only: their row reads short, nothing else
     std::atomic<long long> tn[MAXT + 1];      // windows per T, and what a window of that T cost
     std::atomic<long long> tgpu_ns[MAXT + 1];
 };
@@ -386,6 +437,7 @@ inline void collect() {
             }
             detail::add(k.at_ns[which][c], ns);
         };
+        bool mo_dirty = false;
         for (int l = 0; l < NL; ++l) {
             const unsigned long long* m = h + (size_t) l * STRIDE;
             fold(SEG_ATT, (long long) (m[S_RING] - m[S_ATT]));
@@ -431,10 +483,15 @@ inline void collect() {
             if (!a_ok)
                 as_dirty = true;
             else if (m[S_A_QSA] != 0ULL && m[S_A_QSA] >= m[S_A_HC] && m[S_A_QKV] >= m[S_A_QSA]) {
+                // the append sits behind the three projections and ahead of mark 23. A layer that never wrote 37 left
+                // the projections and the append as one column, exactly as every report before the split printed it -
+                // the two columns add up to the same number either way, so a missing stamp cannot make the row lie.
+                const bool pp = m[S_A_PREP] != 0ULL && m[S_A_PREP] >= m[S_A_QSA] && m[S_A_QKV] >= m[S_A_PREP];
                 detail::add(k.attn_layers[c], 1);
                 foldattn(ATT_HC, (long long) (m[S_A_HC] - m[S_ATT]));
                 foldattn(ATT_QSA, (long long) (m[S_A_QSA] - m[S_A_HC]));
-                foldattn(ATT_QKV, (long long) (m[S_A_QKV] - m[S_A_QSA]));
+                foldattn(ATT_QKV, (long long) ((pp ? m[S_A_PREP] : m[S_A_QKV]) - m[S_A_QSA]));
+                foldattn(ATT_PREP, pp ? (long long) (m[S_A_QKV] - m[S_A_PREP]) : 0LL);
                 foldattn(ATT_CORE, (long long) (m[S_A_CORE] - m[S_A_QKV]));
                 foldattn(ATT_OUT, (long long) (m[S_RING] - m[S_A_CORE]));
             } else {
@@ -447,6 +504,38 @@ inline void collect() {
             // the cache copy kernel counted these into the layer's two slots; they are counts and bytes, not times
             detail::add(k.copy_n[c], (long long) m[S_COPY]);
             detail::add(k.copy_bytes[c], (long long) m[S_COPY_BYTES]);
+            // and the two MoE launches counted themselves into the same stride (moe.cuh). Only a launch that was handed
+            // a counter writes these slots, so a run with the ruler off leaves them zero and this whole block reads as
+            // nothing happened. Liveness is the two marks only: a window that picked no expert really did read zero rows,
+            // so the counts themselves cannot tell a measured zero from a launch that never wrote anything, and testing
+            // them threw honest layers away. A mark is written by exactly one thing - the launch's own probe block - so
+            // a missing mark means the launch never reported, and that alone is what unreadable counts.
+            if (m[S_M_GU_MARK] != 1ULL || m[S_M_DN_MARK] != 1ULL)
+                mo_dirty = true;
+            else {
+                detail::add(k.moe_gu_rows[c], (long long) m[S_M_GU_ROWS]);
+                detail::add(k.moe_gu_jobs[c], (long long) (m[S_M_GU_JOBS] & 0xffffffffULL));
+                detail::add(k.moe_gu_grid[c], (long long) ((m[S_M_GU_JOBS] >> 32) & 0xffffffffULL));
+                detail::add(k.moe_gu_idle[c], (long long) m[S_M_GU_IDLE]);
+                detail::add(k.moe_gu_bytes[c], (long long) m[S_M_GU_BYTES]);
+                detail::add(k.moe_sd_rows[c], (long long) m[S_M_GU_SD_ROWS]);
+                detail::add(k.moe_sd_bytes[c], (long long) m[S_M_GU_SD_BYTES]);
+                detail::add(k.moe_dn_rows[c], (long long) m[S_M_DN_ROWS]);
+                detail::add(k.moe_dn_jobs[c], (long long) (m[S_M_DN_JOBS] & 0xffffffffULL));
+                detail::add(k.moe_dn_grid[c], (long long) ((m[S_M_DN_JOBS] >> 32) & 0xffffffffULL));
+                detail::add(k.moe_dn_idle[c], (long long) m[S_M_DN_IDLE]);
+                // the two columns sorted by the window size the launch itself reported. The spans are the same two the
+                // twelve fold above, so a layer whose clock ran backwards is left out of both - the row here simply
+                // covers fewer layers, and its own layer count is printed to say so.
+                const long long gu_ns = (long long) (m[S_DN] - m[S_GU]), dn_ns = (long long) (m[S_MERGE] - m[S_DN]);
+                if (detail::ok_span(gu_ns) && detail::ok_span(dn_ns)) {
+                    const int tb = m[S_M_T] >= 1ULL && m[S_M_T] <= (unsigned long long) MAXT ? (int) m[S_M_T] : 0;
+                    detail::add(k.moe_gu_ns[tb][c], gu_ns);
+                    detail::add(k.moe_dn_ns[tb][c], dn_ns);
+                    detail::add(k.moe_gu_bts[tb][c], (long long) m[S_M_GU_BYTES]);
+                    detail::add(k.moe_tly[tb], 1);
+                }
+            }
         }
         // the window's deferred copies (FNX_CACHE_TAIL) stamped and counted themselves past the head's two slots.
         // A run that copies every layer in line never writes these six, and both numbers read zero - which is how
@@ -464,6 +553,7 @@ inline void collect() {
         if (rs_dirty) detail::add(k.rs_bad, 1);
         if (rp_dirty) detail::add(k.rp_bad, 1);
         if (as_dirty) detail::add(k.as_bad, 1);
+        if (mo_dirty) detail::add(k.mo_bad, 1);
         // a stamp overwrites itself every window, a counter does not: the buffer is handed back to zero here. The
         // streams have all synchronized by the time collect() runs, so one fill of the whole buffer is both cheap and
         // in no danger of racing the next window.
@@ -490,13 +580,16 @@ inline void report_maybe() {
     Counters& k = ctr();
     if (k.n.load(std::memory_order_relaxed) < every()) return;
     const long long n = take(k.n), origin = take(k.origin), bad = take(k.bad), sub_bad = take(k.sub_bad),
-                    rs_bad = take(k.rs_bad), rp_bad = take(k.rp_bad), as_bad = take(k.as_bad);
+                    rs_bad = take(k.rs_bad), rp_bad = take(k.rp_bad), as_bad = take(k.as_bad), mo_bad = take(k.mo_bad);
     const long long dn = n > 0 ? n : 1;
     const long long wall = take(k.wall_ns), embed = take(k.embed_ns), gpu = take(k.gpu_ns), launch = take(k.launch_ns);
     const long long draft = take(k.draft_ns), draft_gpu = take(k.draft_gpu_ns);
     long long card_c[NCARD], seg[NSEG][NCARD], sub[NSUB][NCARD], rs[NRS][NCARD], rp[NRP][NCARD], cp_n[NCARD], cp_b[NCARD];
     long long tl_n[NCARD], tl_b[NCARD], tl_ns[NCARD], tn[MAXT + 1], tgpu[MAXT + 1];
     long long gd[NGDN][NCARD], at[NATT][NCARD], gdn_ly[NCARD], at_ly[NCARD];
+    long long mo_gr[NCARD], mo_gj[NCARD], mo_gg[NCARD], mo_gi[NCARD], mo_gb[NCARD], mo_sr[NCARD], mo_sb[NCARD];
+    long long mo_dr[NCARD], mo_dj[NCARD], mo_dg[NCARD], mo_di[NCARD];
+    long long mo_gu_ns[MAXT + 1][NCARD], mo_dn_ns[MAXT + 1][NCARD], mo_gb_ns[MAXT + 1][NCARD], mo_tly[MAXT + 1];
     for (int c = 0; c < NCARD; ++c) {
         card_c[c] = take(k.card_ns[c]);
         for (int s = 0; s < NSEG; ++s) seg[s][c] = take(k.seg_ns[s][c]);
@@ -512,12 +605,31 @@ inline void report_maybe() {
         tl_n[c] = take(k.tail_n[c]);
         tl_b[c] = take(k.tail_bytes[c]);
         tl_ns[c] = take(k.tail_ns[c]);
+        mo_gr[c] = take(k.moe_gu_rows[c]);
+        mo_gj[c] = take(k.moe_gu_jobs[c]);
+        mo_gg[c] = take(k.moe_gu_grid[c]);
+        mo_gi[c] = take(k.moe_gu_idle[c]);
+        mo_gb[c] = take(k.moe_gu_bytes[c]);
+        mo_sr[c] = take(k.moe_sd_rows[c]);
+        mo_sb[c] = take(k.moe_sd_bytes[c]);
+        mo_dr[c] = take(k.moe_dn_rows[c]);
+        mo_dj[c] = take(k.moe_dn_jobs[c]);
+        mo_dg[c] = take(k.moe_dn_grid[c]);
+        mo_di[c] = take(k.moe_dn_idle[c]);
     }
     long long rows = 0;
     for (int t = 0; t <= MAXT; ++t) {
         tn[t] = take(k.tn[t]);
         tgpu[t] = take(k.tgpu_ns[t]);
         rows += tn[t] * t;
+    }
+    for (int t = 0; t <= MAXT; ++t) {
+        mo_tly[t] = take(k.moe_tly[t]);
+        for (int c = 0; c < NCARD; ++c) {
+            mo_gu_ns[t][c] = take(k.moe_gu_ns[t][c]);
+            mo_dn_ns[t][c] = take(k.moe_dn_ns[t][c]);
+            mo_gb_ns[t][c] = take(k.moe_gu_bts[t][c]);
+        }
     }
     const long long skew = card_c[0] >= card_c[1] ? card_c[0] - card_c[1] : card_c[1] - card_c[0];
     std::fprintf(stderr,
@@ -635,11 +747,56 @@ inline void report_maybe() {
         for (int s = 0; s < NATT && off > 0 && off < (int) sizeof abuf - 40; ++s)
             off += std::snprintf(abuf + off, sizeof abuf - off, " %s=%s", attn_name(s), fmt("%.2f", to_ms(at[s][c]) / dn).c_str());
         std::snprintf(abuf + (off > 0 ? off : 0), sizeof abuf - (off > 0 ? off : 0),
-                      " | the five sum to %s ms; the two rows together are %s of attn_gdn's %s ms (%s%%), unreadable %lld",
+                      " | the six sum to %s ms; the two rows together are %s of attn_gdn's %s ms (%s%%), unreadable %lld",
                       fmt("%.2f", to_ms(asum) / dn).c_str(), fmt("%.2f", to_ms(gsum + asum) / dn).c_str(),
                       fmt("%.2f", to_ms(seg[SEG_ATT][c]) / dn).c_str(),
                       fmt("%.1f", pct((double) (gsum + asum), (double) seg[SEG_ATT][c])).c_str(), as_bad);
         std::fprintf(stderr, "%s%c", abuf, 10);
+    }
+    // The two MoE launches counted by their own kernels. This is the only way to tell a row walk that streams more
+    // weight than the window picked from one that reads exactly what it picked: the job rows a launch took against the
+    // rows its own grid offers, and how many blocks retired with no row at all, come from inside the launch and cannot
+    // be guessed from the outside. The MiB beside them is the device reading that cost, divided by the same launch's
+    // own milliseconds; the tail of the row sorts all of it by the token count the launch was handed, so a window that
+    // pays for a wider shape than it needed shows up as its own number instead of being averaged away.
+    for (int c = 0; c < NCARD; ++c) {
+        long long gns = 0, dns = 0, ly = 0;
+        for (int t = 0; t <= MAXT; ++t) {
+            gns += mo_gu_ns[t][c];
+            dns += mo_dn_ns[t][c];
+            ly += mo_tly[t];
+        }
+        char mbuf[1408];
+        int off = std::snprintf(mbuf, sizeof mbuf,
+                                "fnx: decprof: card %d moe_sub per window: gu=%s dn=%s ms | gu walked %s expert rows, "
+                                "%s of %s job slots (%s%% of its grid), %s blocks retired with no row, %s MiB at %s GB/s; "
+                                "dn %s rows, %s of %s slots (%s%%), %s blocks retired with no row; shared expert %s rows "
+                                "/ %s MiB; %s layers counted, unreadable %lld",
+                                c, fmt("%.2f", to_ms(gns) / dn).c_str(), fmt("%.2f", to_ms(dns) / dn).c_str(),
+                                fmt("%.0f", (double) mo_gr[c] / (double) dn).c_str(),
+                                fmt("%.0f", (double) mo_gj[c] / (double) dn).c_str(),
+                                fmt("%.0f", (double) mo_gg[c] / (double) dn).c_str(),
+                                fmt("%.1f", pct((double) mo_gj[c], (double) mo_gg[c])).c_str(),
+                                fmt("%.0f", (double) mo_gi[c] / (double) dn).c_str(),
+                                fmt("%.2f", (double) mo_gb[c] / (double) dn / 1048576.0).c_str(),
+                                fmt("%.1f", gns > 0 ? (double) mo_gb[c] / (double) gns : 0.0).c_str(),
+                                fmt("%.0f", (double) mo_dr[c] / (double) dn).c_str(),
+                                fmt("%.0f", (double) mo_dj[c] / (double) dn).c_str(),
+                                fmt("%.0f", (double) mo_dg[c] / (double) dn).c_str(),
+                                fmt("%.1f", pct((double) mo_dj[c], (double) mo_dg[c])).c_str(),
+                                fmt("%.0f", (double) mo_di[c] / (double) dn).c_str(),
+                                fmt("%.0f", (double) mo_sr[c] / (double) dn).c_str(),
+                                fmt("%.2f", (double) mo_sb[c] / (double) dn / 1048576.0).c_str(),
+                                fmt("%.0f", (double) ly).c_str(), mo_bad);
+        for (int t = 1; t <= MAXT && off > 0 && off < (int) sizeof mbuf - 96; ++t)
+            if (mo_tly[t] != 0)
+                off += std::snprintf(mbuf + off, sizeof mbuf - off, " | T%d: %s layers, gu/dn %s/%s ms at %s GB/s", t,
+                                     fmt("%.0f", (double) mo_tly[t]).c_str(),
+                                     fmt("%.2f", to_ms(mo_gu_ns[t][c]) / (double) mo_tly[t]).c_str(),
+                                     fmt("%.2f", to_ms(mo_dn_ns[t][c]) / (double) mo_tly[t]).c_str(),
+                                     fmt("%.1f", mo_gu_ns[t][c] > 0 ? (double) mo_gb_ns[t][c] / (double) mo_gu_ns[t][c]
+                                                                     : 0.0).c_str());
+        std::fprintf(stderr, "%s%c", mbuf, 10);
     }
     char buf[512];
     int off = std::snprintf(buf, sizeof buf, "fnx: decprof: by window size (T: windows @ gpu ms):");

@@ -3,9 +3,18 @@
 #include "env.hpp"
 #include "dec_prof.hpp"
 #include "swap_epoch.hpp"
+#include "l2_sim_trace.hpp"
+#include "l2_offload.hpp"
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <malloc.h>
+#endif
 
 #include <array>
 #include <algorithm>
@@ -70,6 +79,12 @@ void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>&
 }
 
 long host_available_mib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) return -1;
+    return (long) (st.ullAvailPhys / (1024ull * 1024ull));
+#else
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (!f) return -1;
     char line[256];
@@ -78,6 +93,7 @@ long host_available_mib() {
         if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
     std::fclose(f);
     return kb < 0 ? -1 : kb / 1024;
+#endif
 }
 
 struct CardPool {
@@ -437,6 +453,9 @@ Engine::~Engine() {
             for (CardBuf::GraphEntry& e : v)
                 if (e.exec) cudaGraphExecDestroy(e.exec);
     }
+    // FNX_L2_SIM_TRACE (l2_sim_trace.hpp): every card is idle and its graphs are gone, so the routing feed's last
+    // stretch is complete. Off, this returns at the first line: no file was ever opened.
+    fnx::l2sim::flush_final();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
     cudaGetLastError();
@@ -486,7 +505,11 @@ size_t Engine::SeqState::total() const {
 }
 
 Engine::SeqState::~SeqState() {
+#ifdef _WIN32
+    for (void* p : host) if (p) _aligned_free(p);
+#else
     for (void* p : host) std::free(p);
+#endif
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -581,7 +604,11 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+#ifdef _WIN32
+        s->host[c] = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
+#else
         s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+#endif
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
@@ -688,6 +715,9 @@ void Engine::commit(int n) {
             copy_many(b.commit_jobs, k, b.st);
         });
     }
+    // what this run has now said, for the draft frame that may want new rows because of it (dyn_draft.hpp). One null
+    // test without FNX_DYN_DRAFT; nothing else about a commit moves.
+    dd_generated(pending_.data(), n);
     history_.insert(history_.end(), pending_.begin(), pending_.begin() + n);
     pos_ += n;
     pending_.clear();
@@ -905,6 +935,12 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         s.draft_gpu_ms = last_draft_gpu_ms;
         dp::sample(s);
     }
+    // FNX_L2_2Q (l2_offload.hpp sec. M3-3): the commit point of the between-rounds trader. Every card's stream
+    // synchronized above and the window's stamps are already collected, so the arena rows, the expert tables and
+    // the pick maps move where no card, no tier worker and no host worker is reading them - and the cost of doing
+    // it cannot land inside a measured span. It defers to the next boundary by itself when the placement is not
+    // still, so with the knob unset this is one branch on a flag nothing else has touched.
+    l2::q2::boundary(m_);
     return out;
 }
 
@@ -1396,6 +1432,9 @@ void Engine::commit_rows(const std::vector<int>& keep) {
             copy_many(b.rows_commit_jobs, k, b.st);
         });
     }
+    // FNX_DYN_DRAFT: the ids this window actually produced, counted before the next round is drafted for them. The
+    // policy keeps a histogram over a sliding window, so this is a few adds a token and nothing else.
+    for (int i = 0; i < nl; ++i) dd_generated(w.tokens.data() + sg.r0[(size_t) i], keep[i]);
     for (int i = 0; i < nl; ++i) {
         const int lane = w.lanes[(size_t) i];
         const auto from = w.tokens.begin() + sg.r0[(size_t) i];
@@ -1406,6 +1445,316 @@ void Engine::commit_rows(const std::vector<int>& keep) {
     rows_pending_ = RowsWindow{};
 }
 
+namespace {
+// The rows whose bytes a verification reads back: the frame's first and its last, and three across its middle. A
+// frame is filled head-first and tail-filled, so those five cover what a wrong row count, a wrong stride or an index
+// off by one could break. `pick` holds at most five; a small frame gives it fewer, without repeats.
+int dd_samples(int n, int* pick) {
+    const int cnd[5] = {0, n / 4, n / 2, (3 * n) / 4, n - 1};
+    int ns = 0;
+    for (int i = 0; i < 5; ++i) {
+        bool dup = false;
+        for (int k = 0; k < ns; ++k)
+            dup = dup || cnd[i] == pick[k];
+        if (!dup) pick[ns++] = cnd[i];
+    }
+    return ns;
+}
+}  // namespace
+
+// ------------------------------------------------------------------ the frame of draft rows this run chose --------
+//
+// A card's draft head reads m_card(c) rows of that card's own output.weight rows and scores nothing else, so which
+// rows those are is a choice. model.cpp's mtp_dyn makes it once at start-up; the functions here keep making it while
+// the run answers, and they are the whole engine side of it: the policy that decides (dyn_draft_core.hpp) never
+// touches a card, and the one kernel that moves rows (dyn_draft.cu) never decides anything.
+//
+// WHY NOTHING IS CAPTURED AGAIN. A captured draft graph reads the head by the pointer and the row count it saw at
+// capture, and a swap changes neither - the frame is fixed in size at start-up, so a swap rewrites the BYTES those
+// rows hold, inside the same buffer. Every read and write of the head, and every read of the rows being copied from,
+// sits on that card's own b.st, and a stream runs what is queued on it in order, so a swap queued between two
+// launches can never be seen half-done. It is queued at the top of draft_rows / draft_lanes, the one place this is
+// certainly still: both are reached only after the caller has committed (or never started) a window, and both end
+// having synchronized every card, so at their top nothing of the draft layer is in flight at all.
+//
+// WHAT MOVES WITH THE BYTES. Two host tables, and only two, because mtp_attach builds them to agree: mtp_->vocab maps
+// a row of the flat frame to a token id, and draft_index_ maps an id back to its index in that same flat frame. The
+// card-side argmax adds its own card's dv0 - where its slice of the frame begins - to the index it wins, so with both
+// tables rebuilt from the policy's frame the sampler, the penalties and the draft vocabulary keep agreeing without
+// one extra lookup table. draft_index_ lives in host RAM (it is what the penalties are looked up in), so its memset
+// and scatter are host work: no second kernel, no extra VRAM.
+
+void Engine::dd_attach() {
+    if (!mtp_ || !mtp_->dyn || !mtp_->dyn->ready()) return;   // every run without the knob stops at this line
+    dd_ = mtp_->dyn;
+    const char* bad = nullptr;
+    for (int c = 0; c < NCARD; ++c) {
+        const DW& out = m_.cards[(size_t) c].out;
+        const DW& head = mtp_->cards[(size_t) c].head;
+        if (!out.s.q || !head.s.q)
+            bad = "a card's output rows or its draft head is not in the split Q8_0 layout";
+        else if (out.n_in <= 0 || out.n_in % 32)
+            bad = "output.weight's width is not a whole number of 32-value blocks";
+        else if (head.n_in != out.n_in)
+            bad = "a card's draft head and its output rows are different widths";
+        else if (dd_->v0(c) != m_.cards[(size_t) c].v0 || dd_->v1(c) != m_.cards[(size_t) c].v1)
+            bad = "a card's frame covers ids its output slice does not hold";
+        else if (dd_->m_card(c) <= 0 || dd_->m_card(c) > dd_->v1(c) - dd_->v0(c))
+            bad = "a card is framed for more rows than it holds";
+        if (bad) break;
+    }
+    if (bad) {
+        std::fprintf(stderr, "fnx: mtp: dyn_draft: off: %s%c", bad, 10);
+        dd_.reset();
+        return;
+    }
+    const bool vfy = dd::knobs().verify;
+    try {
+        for (int c = 0; c < NCARD; ++c) {
+            CardBuf& b = *cb_[c];
+            const int rows = dd_->m_card(c);
+            ck(cudaSetDevice(b.dev), "dyn_draft set");
+            b.dd_rows_h = halloc<int>((size_t) rows);          // the rows to gather, staged for the upload
+            b.dd_rows_d = dalloc<int>((size_t) rows);          // ... and the same on the card
+            b.dd_old_h = halloc<int>((size_t) rows);           // the rows that stand now, back if a swap fails
+            if (vfy) {
+                const size_t rb = (size_t) (m_.cards[(size_t) c].out.n_in / 32) * 34;   // one row, both planes
+                b.dd_vfy_h = halloc<unsigned char>((size_t) 5 * 2 * rb);   // five rows, each read from both sides
+            }
+        }
+    } catch (const std::exception& e) {
+        // one more reason the knob may not be had. What the draft layer already built stays: its own rows, and the
+        // run goes on exactly as it would have without the knob.
+        std::fprintf(stderr, "fnx: mtp: dyn_draft: off: %s%c", e.what(), 10);
+        dd_.reset();
+        return;
+    }
+    std::string per;
+    for (int c = 0; c < NCARD; ++c)
+        per += (c ? "+" : "") + std::to_string(dd_->m_card(c));
+    std::fprintf(stderr, "fnx: mtp: dyn_draft: on M=%d M_card=%s meta=%s vocab=%u cards=%d verify=%s%c", dd_->cfg().M,
+                 per.c_str(), dd_->meta_src().c_str(), dd_->meta_vocab(), NCARD, vfy ? "on" : "off", 10);
+}
+
+void Engine::dd_prompt(const std::vector<int>& tokens, bool fresh) {
+    if (!dd_) return;
+    const char* why = dd_->set_prompt(tokens, fresh);   // the shape of the text, or its coverage, asked for rows
+    if (*why) dd_reason_ = why;   // a literal: it is still the reason at the next steady boundary
+}
+
+void Engine::dd_generated(const int* ids, int n) {
+    if (!dd_ || n <= 0) return;
+    dd_->observe(ids, n);
+}
+
+void Engine::dd_boundary() {
+    if (!dd_) return;
+    dd_->round();   // the cooldown counts rounds, so a chatty run cannot repack on every one of them
+    const char* reason = dd_reason_;
+    dd_reason_ = "";
+    const bool asked = *reason != '\0';
+    if (!asked && !dd_->decode_says_update()) return;
+    const std::string scripts = dd_->active_names();   // read before the pack, which is what moves the bands
+    const double miss = dd_->miss_now();
+    dd::Policy::Plan pl;
+    if (!dd_->plan(pl)) { dd_->settle(); return; }
+    // A prompt, or a language that changed, is worth the rows on its own. A decode complaint is not: the seen tier
+    // alone can cover 96% -> 97% forever, and every one of those moves 96 KB of index and the head bytes of every
+    // card. So a decode may only move rows when the coverage they buy clears gain_min.
+    const double gain =
+        (pl.cover_before >= 0.0 && pl.cover_after >= 0.0) ? pl.cover_after - pl.cover_before : 0.0;
+    const bool worth = pl.changed && (asked || pl.scripts_changed || gain >= dd_->cfg().gain_min);
+    if (!worth) { dd_->settle(); return; }   // counters re-armed, no byte moved, no line printed
+    dd_->accept();
+    if (!dd_swap(scripts, asked ? reason : "decode", pl.cover_before, pl.cover_after, miss)) dd_.reset();
+}
+
+// Move the frame: the bytes first, then the tables, then the one line. False means the policy is done with - the rows
+// are back where they were, the tables with them, and the run continues as the one that never set the knob.
+bool Engine::dd_swap(const std::string& scripts, const char* reason, double cover_before, double cover_after,
+                        double miss) {
+    const bool vfy = dd::knobs().verify;
+    const std::vector<int> was_vocab = mtp_->vocab;   // the rows as they stand, so a failure can be undone exactly
+    int prev = -1;
+    if (cudaGetDevice(&prev) != cudaSuccess) cudaGetLastError();
+    bool ok = true;
+    std::string why;
+    std::vector<int> now_vocab, now_index;
+    double gather_us = 0.0;
+    try {
+        // (1) what each card must gather, and what it holds now. Host only, so a bad index is caught before a byte
+        // moves and there is nothing to undo.
+        for (int c = 0; c < NCARD && ok; ++c) {
+            CardBuf& b = *cb_[c];
+            const int n = dd_->m_card(c), v0 = dd_->v0(c), v1 = dd_->v1(c);
+            const int32_t* rows = dd_->rows(c);
+            for (int i = 0; i < n; ++i) {
+                if (rows[i] < 0 || rows[i] >= v1 - v0) {
+                    why = "card " + std::to_string(c) + " was framed for row " + std::to_string(rows[i]) + " of the " +
+                          std::to_string(v1 - v0) + " it holds";
+                    ok = false;
+                    break;
+                }
+                b.dd_rows_h[i] = rows[i];
+                // and what stands there now, so a later failure can be undone. Checked before any byte moves,
+                // because a row outside the card's own slice would gather from someone else's weights.
+                const int old = was_vocab[(size_t) (mtp_->cards[(size_t) c].dv0 + i)] - v0;
+                if (old < 0 || old >= v1 - v0) {
+                    why = "card " + std::to_string(c) + " holds head row " + std::to_string(i) + " as id " +
+                          std::to_string(was_vocab[(size_t) (mtp_->cards[(size_t) c].dv0 + i)]) +
+                          ", which its output slice does not hold";
+                    ok = false;
+                    break;
+                }
+                b.dd_old_h[i] = old;
+            }
+        }
+        // (2) the bytes: every card's head buffer, in frame order, out of its own output rows - one kernel a card, on
+        // that card's stream, plus the read-back FNX_DYN_DRAFT_VERIFY asks for.
+        const auto tg = std::chrono::steady_clock::now();
+        for (int c = 0; c < NCARD && ok; ++c) {
+            CardBuf& b = *cb_[c];
+            const CardW& cw = m_.cards[(size_t) c];
+            const MtpCard& mc = mtp_->cards[(size_t) c];
+            const int n = dd_->m_card(c), bpr = cw.out.n_in / 32;
+            const size_t qb = (size_t) bpr * 32, db = (size_t) bpr * 2;   // one row of each plane (Up::dense)
+            if (n <= 0) continue;
+            ck(cudaSetDevice(b.dev), "dyn_draft set");
+            ck(cudaMemcpyAsync(b.dd_rows_d, b.dd_rows_h, (size_t) n * 4, cudaMemcpyHostToDevice, b.st), "dyn_draft rows");
+            dd::gather_q8s_rows(cw.out.s.q, cw.out.s.d, mc.head.s.q, mc.head.s.d, b.dd_rows_d, n, cw.out.n_in, b.st);
+            if (vfy) {
+                int pick[5];
+                const int ns = dd_samples(n, pick);
+                const size_t slot = 2 * (qb + db);
+                for (int s = 0; s < ns; ++s) {
+                    unsigned char* at = b.dd_vfy_h + (size_t) s * slot;
+                    ck(cudaMemcpyAsync(at, mc.head.s.q + (size_t) pick[s] * bpr * 32, qb, cudaMemcpyDeviceToHost, b.st),
+                       "dyn_draft vfy head");
+                    ck(cudaMemcpyAsync(at + qb, cw.out.s.q + (size_t) b.dd_rows_h[pick[s]] * bpr * 32, qb, cudaMemcpyDeviceToHost,
+                                       b.st), "dyn_draft vfy out");
+                    ck(cudaMemcpyAsync(at + 2 * qb, mc.head.s.d + (size_t) pick[s] * bpr, db, cudaMemcpyDeviceToHost, b.st),
+                       "dyn_draft vfy head d");
+                    ck(cudaMemcpyAsync(at + 2 * qb + db, cw.out.s.d + (size_t) b.dd_rows_h[pick[s]] * bpr, db,
+                                       cudaMemcpyDeviceToHost, b.st), "dyn_draft vfy out d");
+                }
+            }
+        }
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "dyn_draft set");
+            ck(cudaStreamSynchronize(cb_[c]->st), "dyn_draft sync");
+        }
+        gather_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tg).count();
+        // (3) the frame as the two host tables, built before either one is replaced: an id outside the model, or the
+        // same id on two cards, would otherwise leave the head and its tables disagreeing.
+        now_vocab.assign(dd_->flat().begin(), dd_->flat().end());
+        now_index.assign((size_t) m_.vocab, -1);
+        for (size_t i = 0; i < now_vocab.size(); ++i) {
+            const int id = now_vocab[i];
+            if (id < 0 || id >= (int) m_.vocab) {
+                why = "the frame holds id " + std::to_string(id) + ", outside a vocabulary of " + std::to_string(m_.vocab);
+                ok = false;
+                break;
+            }
+            if (now_index[(size_t) id] >= 0) {
+                why = "the frame holds id " + std::to_string(id) + " on two cards at once";
+                ok = false;
+                break;
+            }
+            now_index[(size_t) id] = (int) i;
+        }
+        if (ok) {
+            mtp_->vocab.swap(now_vocab);
+            draft_index_.swap(now_index);
+        }
+    } catch (const std::exception& e) {
+        ok = false;
+        why = e.what();
+    }
+    // (4) FNX_DYN_DRAFT_VERIFY: the head's bytes against the rows they came from, and both tables against each other,
+    // the way round the draft head reads its rows and the way round its penalties look an id up.
+    if (ok && vfy) {
+        for (int c = 0; c < NCARD && ok; ++c) {
+            const CardBuf& b = *cb_[c];
+            const int n = dd_->m_card(c), bpr = m_.cards[(size_t) c].out.n_in / 32;
+            const size_t qb = (size_t) bpr * 32, db = (size_t) bpr * 2, slot = 2 * (qb + db);
+            const int32_t* frame = dd_->frame(c);
+            const int dv0 = mtp_->cards[(size_t) c].dv0;
+            for (int i = 0; i < n; ++i) {
+                if (mtp_->vocab[(size_t) (dv0 + i)] != frame[i]) {
+                    why = "card " + std::to_string(c) + " head row " + std::to_string(i) + " is not the id the new "
+                          "vocabulary gives it";
+                    ok = false;
+                    break;
+                }
+                if (draft_index_[(size_t) frame[i]] != dv0 + i) {
+                    why = "id " + std::to_string(frame[i]) + " does not point back at head row " + std::to_string(i);
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
+            int pick[5];
+            const int ns = dd_samples(n, pick);
+            for (int s = 0; s < ns && ok; ++s) {
+                const unsigned char* at = b.dd_vfy_h + (size_t) s * slot;
+                if (std::memcmp(at, at + qb, qb) != 0)
+                    why = "card " + std::to_string(c) + " head row " + std::to_string(pick[s]) + " does not hold the "
+                          "source row's values";
+                else if (std::memcmp(at + 2 * qb, at + 2 * qb + db, db) != 0)
+                    why = "card " + std::to_string(c) + " head row " + std::to_string(pick[s]) + " does not hold the "
+                          "source row's scales";
+            }
+        }
+    }
+    if (!ok) {
+        // Retreat. output.weight never moved, so gathering b.dd_old_h back writes exactly the bytes that were there;
+        // the two host tables follow them, rebuilt from the vocabulary that was standing before this swap. Then dd_
+        // goes away (dd_boundary resets it after this returns false), and the run finishes as one that never set
+        // the knob - it just has slightly different words in its draft head for the rounds it already ran.
+        try {
+            for (int c = 0; c < NCARD; ++c) {
+                CardBuf& b = *cb_[c];
+                const CardW& cw = m_.cards[(size_t) c];
+                const MtpCard& mc = mtp_->cards[(size_t) c];
+                const int n = dd_->m_card(c);
+                if (n <= 0 || !b.dd_old_h) continue;
+                ck(cudaSetDevice(b.dev), "dyn_draft set");
+                ck(cudaMemcpyAsync(b.dd_rows_d, b.dd_old_h, (size_t) n * 4, cudaMemcpyHostToDevice, b.st),
+                   "dyn_draft back");
+                dd::gather_q8s_rows(cw.out.s.q, cw.out.s.d, mc.head.s.q, mc.head.s.d, b.dd_rows_d, n, cw.out.n_in,
+                                    b.st);
+            }
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(cb_[c]->dev), "dyn_draft set");
+                ck(cudaStreamSynchronize(cb_[c]->st), "dyn_draft back sync");
+            }
+            mtp_->vocab = was_vocab;
+            draft_index_.assign((size_t) m_.vocab, -1);
+            for (size_t i = 0; i < was_vocab.size(); ++i)
+                if (was_vocab[i] >= 0 && was_vocab[i] < (int) m_.vocab) draft_index_[(size_t) was_vocab[i]] = (int) i;
+        } catch (const std::exception& e) {
+            why = "and putting the rows back failed: " + std::string(e.what());
+        }
+        std::fprintf(stderr, "fnx: mtp: dyn_draft: off: swap #%lld verify=bad: %s%c", dd_n_ + 1, why.c_str(), 10);
+        if (prev >= 0) cudaSetDevice(prev);
+        return false;
+    }
+    ++dd_n_;
+    std::string per;
+    for (int c = 0; c < NCARD; ++c)
+        per += (c ? "+" : "") + std::to_string(dd_->m_card(c));
+    char cb[8] = "n/a", ca[8] = "n/a";   // a run that has watched no ids yet has no coverage to report
+    char ms[8] = "n/a";                  // a round that has committed no token yet has no miss rate to report
+    if (cover_before >= 0.0) std::snprintf(cb, sizeof cb, "%.1f", cover_before * 100.0);
+    if (cover_after >= 0.0) std::snprintf(ca, sizeof ca, "%.1f", cover_after * 100.0);
+    if (miss >= 0.0) std::snprintf(ms, sizeof ms, "%.1f", miss * 100.0);
+    std::fprintf(stderr,
+                 "fnx: mtp: dyn_draft: swap #%lld M_card=%s scripts=%s cover_before=%s%% -> after=%s%% reason=%s "
+                 "miss=%s%% gather_us=%.0f verify=%s%c",
+                 dd_n_, per.c_str(), scripts.c_str(), cb, ca, reason, ms, gather_us, vfy ? "ok" : "off", 10);
+    if (prev >= 0) cudaSetDevice(prev);
+    return true;
+}
 int Engine::draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen,
                   bool cands) {
     if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
@@ -1423,6 +1772,9 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     if (pos0 < 0 || pos0 + T > max_ctx_) throw std::runtime_error("draft: cells out of the context");
     ensure_pages(pos0 + T);
     if (!h_.mtp_emb) throw std::runtime_error("draft: mtp_attach first");
+    // FNX_DYN_DRAFT: the top of a draft window is where the frame may move - nothing of the draft layer is in flight
+    // here, because the caller has committed (or never started) the window before it. Null dd_ returns at once.
+    dd_boundary();
     const auto t0 = std::chrono::steady_clock::now();
     // the tokens' embeddings (Q8_0 rows of the main table; the token after row t sits at cell pos0 + t + 1)
     for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
@@ -1539,6 +1891,8 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         T += q.T;
     }
     if (nl < 1 || T > MAXT) throw std::runtime_error("draft_lanes: 1.." + std::to_string(MAXT) + " rows in all");
+    // FNX_DYN_DRAFT: the same steady boundary as draft_rows', for a multi-lane round (see dd_boundary)
+    dd_boundary();
     const auto t0 = std::chrono::steady_clock::now();
     const int was = cur_;
     std::vector<int> off((size_t) nl);

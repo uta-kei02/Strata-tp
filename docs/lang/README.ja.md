@@ -28,26 +28,44 @@
 
 ## この fork（Strata-tp）の本家との違い
 
-このツリーは [本家 Strata](https://github.com/Niko1221/Strata) の、手元の実機向け改造 fork です。追加した挙動は
-すべて既定 off のスイッチの後ろに置いたので、通常の利用では本家と同じ動作のままです。engine 側の差分・検証
+このツリーは [本家 Strata](https://github.com/Niko1221/Strata) への **マルチ GPU / 異種 GPU 対応の汎用テンソル並列
+拡張** です。特定マシン前提は外してあり、`git clone` のあと `./scripts/tp/install.sh` を 1 本走らせるだけで、その
+箱の GPU・CUDA・メモリ容量・memlock 上限からビルド対象と編集可能な `strata-tp.conf` を決めます。追加した挙動はすべて
+既定 off のスイッチの後ろに置いたので、通常の利用では本家と同じ動作のままです。engine 側の差分・インストーラ・検証
 スクリプト・この記載は 1 行残らず AI が書いています（人が担当したのはコマンド実行と実測値の回収のみ）。
+
+**クイックスタート（3 コマンド）**
+
+```bash
+git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
+./scripts/tp/install.sh     # 箱を診断 -> strata-tp.conf を生成 -> engine をビルド -> venv を作る
+nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパスへ
+./scripts/tp/run.sh         # 事前検査 -> プロセス群に上限を課す -> サーバー起動
+```
 
 **本家との主な違い**
 
-- **Turing（`sm_75`）2 枚の NVLink テンソル並列** - OCuLink（PCIe Gen3 x4）外付けの改造 RTX 2080 Ti 22GB x2 向けに、
-  NVLink P2P の direct exchange、RCCL、CPU Hybrid TP の待機を `futex park` へ切り替えています。
-- **別世代の 1 枚（RTX 5070 / `sm_120`）を L2 = エキスパート専用枠として追加** - Prefill は 5070 側の
-  `sm_120 HMMA.16816` ストリーミング GEMM と fp16 加算項で走り（10K 級 cold **1,418〜1,432 tok/s**、`tier compute`
-  約 1,912 → 279 ms）、Decode は router が 1 回で L1 / L2 / L3 へ排他分類して arena 分を 5070 が引き受けます。
-  短文の Prefill pass は常駐分だけを tier へ渡すので **5 tok fixed 509 ms → 300 ms** です。
-- **Host pinned RAM の二重保持を返す（`FNX_L2_DROP_HOST=1|2`）** - 5070 arena に載せた expert の RAM 側原本を、
-  1 層ずつ「生存者だけの pinned 確保 → 表の張り直し → 旧 block free」で返します（**5.14〜5.26 GiB 返却**、本番 8010 では
+- **世代を問わない NVIDIA GPU のテンソル並列** - card も arch もビルド対象も `nvidia-smi` から読みます（機種名を
+  コードに書いていません）。NVLink の P2P direct exchange、RCCL（標準パス・conda・pip の `nvidia-nccl-cu*` から
+  自動探索）、CPU Hybrid TP の待機を `futex park` に切り替える経路を持ちます。
+- **余力の 1 枚を L2 = エキスパート専用枠として追加する階層化** - 同種 2 枚で TP を組んだとき、別世代の 1 枚を expert
+  専用に切り、Prefill の加算項はそちらの命令幅（`sm_120 HMMA.16816`）で、Decode の arena 分はそこで演算します。参考環境（改造 RTX 2080 Ti 22GB `sm_75` x2 +
+  RTX 5070 `sm_120`）の実測で 10K 級 cold **1,418〜1,445 tok/s**、`tier compute` 約 1,912 → 279 ms、短文の Prefill
+  pass は常駐分だけを tier へ渡して **5 tok fixed 509 ms → 300 ms**。
+- **Host pinned RAM の二重保持を返す（`FNX_L2_DROP_HOST=1|2`）** - tier に載せた expert の RAM 側原本を、1 層ずつ
+  「生存者だけの pinned 確保 → 表の張り直し → 旧 block free」で返します（**5.14〜5.26 GiB 返却**、本番サーバーでは
   `shared` 25 → 20 GiB・`available` 10 → 20 GiB）。ストリーム下限に足りない端数 pass も、返した原本を読みに行く
   代わりに tier へ回落します。これで 64 GB RAM の中に `MLOCK_MAX_GIB=10` が収まります。
-- **既定は何も動きません** - 追加したスイッチは既定 off（L2 枠が無い構成では export 自体しない）で、設定が要求しない
-  限り本家挙動・2 枚構成の数値のままです。
+- **expert 交換を 2 本同時進行にする（`FNX_L2_2Q`・Phase 10）** - 次の交換を round の空き窓に仕込むので、card 間交換の
+  待ちが半減（`wait_l3` 1.96〜2.90 ms → 0.85〜1.31 ms）し、commit は `commit_us = 0.28 ms`・`bad = 0` です。
+- **言語が変わっても追従する Draft 語彙（`FNX_DYN_DRAFT`・Phase 11）** - draft head の行を、会話が言語を切り替えた
+  ときに **GPU の中で in-place に** 差し替えます（CUDA Graph の再キャプチャ 0 回・`gather_us = 0.43 ms`・全件
+  `verify=ok`）。語彙分類は server.py が読み済みの tokenizer から作るため、GGUF / safetensors / Strata pack のどれでも
+  使えます。参考環境の combined 実測は **6 本平均 84.11 tok/s（最速 89.5）**。
+- **既定は何も動きません** - 追加したスイッチは既定 off（その機能が無い構成では export 自体しない）で、設定が要求しない
+  限り本家挙動・1 枚構成の数値のままです。`strata-tp.conf` を消すだけで完全に戻せます。
 
-スイッチ一覧と実測の経過は [`README_tp_opt.md`](../../README_tp_opt.md)（日本語）と
+スイッチ一覧・実測の経過・トラブルシューティングは [`README_tp_opt.md`](../../README_tp_opt.md)（日本語）と
 [`README_tp_opt.en.md`](../../README_tp_opt.en.md)（英語）にあります。
 
 ## モデル
@@ -69,11 +87,41 @@
 </details>
 
 <details>
+<summary><img src="../media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+
+| パック | メモリ (RAM) | グラフィックスカード |
+| --- | --- | --- |
+| **SQ-64** | 64 GiB | 8、12 または 16 GiB |
+| **SQ-96** | 96 GiB | 8 または 12 GiB |
+| **SQ-128** | 128 GiB | 8 または 12 GiB |
+
+名前の数字は、そのパックが想定しているメモリ容量 (RAM) です。
+
+[Hugging Face の Hy4-Flash パック](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0。現在、このモデルで文書化されているパックです。
 
 [モデルガイドと互換性](../QWEN36.md)。
+
+</details>
+
+<details>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="../media/models/thinking-machines-white.png"><img src="../media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
+
+| 提供元 | 選択肢 |
+| --- | --- |
+| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
+| **GSQ-RCO** | IQ3\_S (11.43 GB) |
+| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+
+SQ-20 は 24 GiB、SQ-15 は 16 GiB、SQ-10 は 12 GiB のグラフィックスカード向けです。4 GiB のカードから始められます。
+
+[Hugging Face の Strata パック](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [Unsloth GGUF ファイル](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
 
 </details>
 
@@ -91,7 +139,7 @@
 
 アプリをインストールし、モデルを選んで、チャットを始めましょう。インストーラーはシステムごとに1つです。初回起動時に、アプリがお使いのグラフィックスカード用のエンジンをダウンロードします。[インストーラーのヘルプ](../INSTALL.md#the-app)。
 
-<sub>ファイル: `Strata-0.2.17-windows-x64-setup.exe` · `Strata-0.2.17-linux-x86_64.AppImage` · `Strata-0.2.17-macos-arm64.dmg`</sub>
+<sub>ファイル: `Strata-0.2.23-windows-x64-setup.exe` · `Strata-0.2.23-linux-x86_64.AppImage` · `Strata-0.2.23-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="チャットとライブのコードプレビューを並べて表示した Strata デスクトップアプリ">
@@ -150,6 +198,7 @@ strata launch
 | **Intel Arc · Linux** | [Intel のセットアップ](../INTEL_ARC.md) |
 | **Apple Silicon · M1 以降** | [Mac のセットアップ](../MAC.md) |
 | **AMD Ryzen AI Max · Strix Halo** | [Strix Halo のセットアップ](../STRIX_HALO.md) |
+| **NVIDIA DGX Spark · Linux** | [DGX Spark のセットアップ](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
@@ -168,6 +217,15 @@ strata launch
 
 [すべてのガイド](..) · [トラブルシューティング](../TROUBLESHOOTING.md) · [不具合を報告](https://github.com/Niko1221/Strata/issues/new/choose) ·
 [ベンチマーク](../COMMUNITY_BENCHMARKS.md) · [仕組み](../HOW_IT_WORKS.md) · [貢献する](../../.github/CONTRIBUTING.md)
+
+## Strata のスポンサー
+
+<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
+<p align="center">
+  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/linger-logo-white.svg"><img src="../media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/olares-logo-white.svg"><img src="../media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
+</p>
 
 ## Strata を支援する
 

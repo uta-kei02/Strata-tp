@@ -1,112 +1,501 @@
-# Strata NVLink TP optimization (rev.15 / 2080 Ti x2 + RTX 5070)
+# Strata tensor-parallel extension (multi-GPU / mixed-GPU)
 
-An English mirror of `README_tp_opt.md`. Instead of touching upstream behaviour, one spare
-GPU (RTX 5070 / sm_120) is added to the 2-card tensor parallel setup (RTX 2080 Ti / sm_75)
-as an **L2 = expert-only tier**, and the Host-spilled expert copies of Prefill are moved onto
-compute that runs on the 5070. The changes stay inside `engine/src/split/src/` and
-`engine/src/tpopt/`, and with the default (L2 off) the behaviour is identical to rev.15-M1b.
+This fork adds **tensor parallelism (TP)** across two or more GPUs, and lets a spare third GPU
+join as an **L2 = expert-only tier**, without changing upstream Strata's default behaviour by a
+single byte. Every added behaviour sits behind a switch that is off by default, so a run that
+nothing asks for is the same run upstream makes.
 
-> **Note**: this strata-tp (strata fork) is **100 % written by AI** - the engine diff, the check scripts and this
-> README included. What a human did was run the commands and collect the measured numbers.
+Machine names, fixed ports and one particular folder are not baked in. After `git clone`, one
+`./scripts/tp/install.sh` run inspects the box (GPUs, CUDA, RAM, memlock limit) and decides the
+build target and the config file for you. The whole procedure lives inside
+[`scripts/tp/install.sh`](scripts/tp/install.sh) and [`scripts/tp/run.sh`](scripts/tp/run.sh).
+The Japanese original is [`README_tp_opt.md`](README_tp_opt.md).
+
+> **Note**: this strata-tp (strata fork) is **100 % written by AI** - the engine diff, the
+> installer, the check scripts and this README included. What a human did was run the commands
+> and collect the measured numbers.
 
 | Item | Value |
 |---|---|
 | Upstream base SHA | `3142b66b96e9c0e775e30f620b11b191a1427c2a` (main) |
-| Work branch | `feat/m3-2-dynamic-l2` (rev.15-M3-2 step 1; prev `feat/m3-1-l2-host-dedup`) |
+| Work branch | `feat/tp-generic-installer` (generic installer and docs). The engine side of Phase 9-11 is final on `feat/tp-p11-dyn-draft`; the L2 tier line came in through `feat/m3-2-dynamic-l2` (rev.15-M3-2 step 1), whose previous step was `feat/m3-1-l2-host-dedup` |
 | Push remote (origin) | https://github.com/uta-kei02/Strata-tp.git |
 | Upstream | push disabled (`git remote set-url --push upstream DISABLED`) |
-| Diff | `git diff --binary 3142b66b9` (same content as the bundled `patches/strata_tp_opt.patch`) |
+| Diff | `git diff --binary 3142b66b9` |
 
-## Results (measured)
+## Quick start (three commands)
+
+```bash
+git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
+./scripts/tp/install.sh        # diagnose the box -> write strata-tp.conf -> build engine -> make a venv
+nano strata-tp.conf            # point MODEL / MTP / TOKENIZER / PACK at your own paths
+./scripts/tp/run.sh            # preflight -> put limits on the process group -> start the server
+```
+
+Loading the model takes a few minutes. Once the port starts answering 200, it is ready.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
+```
+
+The usual pair for looking before building or starting anything:
+
+```bash
+./scripts/tp/install.sh --check     # diagnosis only: writes nothing, builds nothing
+./scripts/tp/install.sh --dry-run   # diagnosis + the exact cmake / venv commands, printed only (always exits 0)
+./scripts/tp/run.sh --check         # resolve the conf, then check GPU / VRAM / RAM / memlock / port and stop
+./scripts/tp/run.sh --dry-run       # same ground work, but the run config that server.py reads goes to stdout
+```
+
+Main `install.sh` flags: `--no-build` / `--sm "75;120"` / `--cards "2;3"` / `--jobs N` /
+`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH`.
+Main `run.sh` flags: `--model` / `--mtp` / `--tokenizer` / `--pack` / `--draft-vocab` / `--gpus` /
+`--l2-gpu` / `--l2-pf` / `--l2-dec` / `--l2-drop-host` / `--moe-wshare` / `--l2-2q` / `--l2-2q-k` /
+`--dyn-draft` / `--dyn-draft-m` / `--dyn-draft-meta` / `--port` / `--host` / `--max-context` /
+`--config` / `--check` / `--dry-run` / `--write-config` / `--no-server` / `--wait` / `--exe`.
+
+## Supported hardware and recommended shapes
+
+The GPU list (index, model name, VRAM, compute capability) comes from `nvidia-smi`, and the
+link topology from `nvidia-smi topo -m`. No model name appears in the code, so all three shapes
+below work as they are:
+
+| Shape | `GPUS` | `L2_GPU` | What it does |
+|---|---|---|---|
+| (1) two like GPUs, symmetric TP | `0,1` | unset | the weights are split over the two cards and card-to-card exchange runs on direct exchange / RCCL / CPU hybrid TP; the L2 switches are not exported at all |
+| (2) two big like GPUs + one of another generation | the two like GPUs | the spare card | L1 = the 2-card TP, L2 = the third card cut off for experts only; the Prefill addends and the Decode arena share are computed there |
+| (3) three like GPUs, symmetric TP | `0,1,2` | unset | TP widened to three cards (`strata-split-3`); experts are split three ways, so the resident share per card shrinks |
+
+`install.sh` proposes this decision itself (two or three like GPUs -> (1) or (3); two like GPUs
+plus a different one -> (2)). Where `nvidia-smi topo -m` shows `NVLink` it is used as is; on
+`PIX` / `PXB` / `PHB` the CPU hybrid TP waiting path is what pays (`--dry-run` prints the
+measured link in its `p2p:` line).
+
+What is needed:
+
+- **To build**: `nvcc` (CUDA Toolkit), `cmake` 3.24 or newer, `ninja` or `make`, `g++`. If
+  anything is missing `install.sh` prints the install command and only the build step exits
+  `rc 61`; without CUDA at all, `--no-build` still writes the config.
+- **To run**: a working CUDA driver and **NCCL**. `libnccl.so.2` is found automatically on
+  standard paths, in conda, in pip's `nvidia-nccl-cu*` and via `ldconfig`; if it is not found the
+  engine dlopens it itself at startup (`engine/src/split/src/hip/rccl_dl.hpp`). A missing NCCL is
+  never a reason to stop the build.
+- **Memory**: `MEM_CAP_GIB` and `MLOCK_MAX_GIB` are computed from RAM and `ulimit -l`. A low
+  `memlock` limit means more major faults and a slower Decode (see troubleshooting).
+- **Python**: the interpreter for `terminal/serve/server.py`. `install.sh` creates `.venv-tp`
+  (not tracked by git). An existing environment can be used with `--skip-venv` or
+  `STRATA_TP_PYTHON`.
+
+## What install.sh decides for you
+
+| What it decides | Input | Output (written into `strata-tp.conf`) |
+|---|---|---|
+| the cards carrying TP | index / VRAM / arch from `nvidia-smi` | `GPUS = 1,2` |
+| the L2 tier | whether one card of another kind is left over | `L2_GPU = 0` |
+| which arch to build | the **oldest** capability among the cards it will touch | `-DSTRATA_SPLIT_ARCH`, the rest shipped as real SASS in `STRATA_SPLIT_FAT_ARCHS` (no PTX JIT) |
+| which executables to build | how many cards the TP pool has | `-DSTRATA_SPLIT_CARDS=2` (combine with `--cards "2;3"`) |
+| how many jobs | RAM size (one nvcc process is about 3 GiB) | `--jobs N` (even a 128-thread box is capped by RAM) |
+| memory limits | total RAM, current available, `ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
+| VRAM reserve | the free VRAM per card, what is left for the KV cache | `VRAM_RESERVE` (7.60 with 2 cards / 5.07 with 3 / 3.80 with 4 GiB) |
+| CPU limits | thread count and whether cgroup works | `CPU_PCT`, `USE_CGROUP = auto` |
+
+The `MISSING` lines of `--check` say in one line what is absent and which command installs it.
+Exit codes:
+
+| rc | install.sh | run.sh |
+|---|---|---|
+| 0 | diagnosis clean / `--dry-run` done / install done | started, or `--check` passed on every item |
+| 2 | bad argument | bad argument, or a card count the engine has no build for |
+| 3 | no TP pool (no answer from `nvidia-smi`, fewer than 2 cards, and no `--sm` / `--cards`) | no split engine binary (run `install.sh` or point at one with `--exe`) |
+| 4 | - | `USE_CGROUP=on` but no `systemd-run --user` scope could be made |
+| 5 | - | no python for `terminal/serve/server.py` (`--no-server` runs the engine alone) |
+| 6 | - | `--model` / `--mtp` / `--tokenizer` / `--pack` points at nothing |
+| 61 | a CUDA build was asked for but the toolchain is short | a TP card's free VRAM is under the reserved floor |
+| 62 | - | `MemAvailable` is under the memory cap |
+| 64 | - | the port already answers, or `--l2-gpu` names a card that TP already owns |
+| 65 | - | `CUDA_LAUNCH_BLOCKING` is set (this engine's collective setup hangs with it) |
+
+`CUDA_LAUNCH_BLOCKING` is refused even with `--force` (it is the safety-side absolute condition).
+Everything else can be downgraded to a warning with `--force`.
+
+## How run.sh resolves values, and the config file
+
+Priority is **argument > `STRATA_TP_*` environment > `strata-tp.conf` > default**. A value nobody
+set is **never exported**. So "unset" does not mean "turned off", it means "the engine's own
+default", and a run with no conf and no arguments reaches the same environment level as an
+upstream run.
+
+`strata-tp.conf` holds one `KEY = VALUE` per line; the template is
+[`scripts/tp/strata-tp.conf.example`](scripts/tp/strata-tp.conf.example). A commented-out value
+means "unset". A key the conf does not know gets one warning line and is ignored. It is written to
+the repository root by default, `--config` moves it, and it is already in `.gitignore`.
+
+Conf keys are the engine env names without `FNX_`, with these exceptions only.
+
+| conf / `STRATA_TP_*` | what the engine reads |
+|---|---|
+| `VRAM_RESERVE` | `FNX_VRAM_RESERVE_GIB` |
+| `HOST_RAM_GIB` | `FNX_EXPERT_RAM_GIB` |
+| `MAX_CTX` (`MAX_CONTEXT` also works) | `FNX_MAX_CTX` |
+| `MEM_CAP_GIB` | `FNX_RAM_LIMIT_GB` (charged together with the cgroup `MemoryMax`) |
+| `CPU_PCT` | `FNX_CPU_PCT` (and `FNX_CPU_THREADS` when there is no cgroup) |
+| `NCCL_LIB` | `FNX_RCCL_LIB` (`none` = do not look) |
+| `WAIT_MODE` / `HOT_US` / `PARK_MS` / `IDLE_US` / `SPIN_PAUSES` / `SPIN_SLEEP_MS` / `WATCHDOG_S` | the matching `FNX_TP_*` |
+| `LOG` / `EXE` / `BUILD_DIR` / `RUN_JSON` / `DRAFTING` / `LAYER_SPLIT` / `VISION` | used by the launcher or the run config (not engine env) |
+
+As a way out, the `env` block of the run config keeps `FNX_*` and `STRATA_TP_*` as they are, so a
+new `FNX_*` variable that is not in this docs still reaches the engine once you export it.
+
+cgroup limits are charged on a `systemd-run --user` scope: `MemoryMax` / `CPUQuota` /
+`MemorySwapMax`. On boxes without user systemd, on cgroup v1, or inside a container, it
+**falls back to a soft cap automatically** (only the engine's own limits apply). Setting
+`USE_CGROUP = on` refuses to start when no scope can be made, which is what an audit wants.
+
+## Features and tuning
+
+Everything below is off by default, and with no `L2_GPU` in the config `run.sh` does not export
+`FNX_L2_*` at all.
+
+### The mix that has been running longest (recommended)
+
+| knob | value | how it is set |
+|---|---|---|
+| Phase 9 expert weight sharing | `MOE_WSHARE = 1` | the config file, or `--moe-wshare 1` |
+| arena re-lay on the L2 tier | `FNX_L2_DYN = 2` | there is no conf key: `export FNX_L2_DYN=2` in the shell that starts `run.sh` |
+| dynamic draft vocabulary | `DYN_DRAFT = 1`, `DYN_DRAFT_M = 98304` | the config file, or `--dyn-draft 1 --dyn-draft-m 98304` |
+| the second queue (2Q) | `L2_2Q = 0` (default) | opt-in only; see the Phase 10 section |
+
+`FNX_L2_DYN` has neither a conf key nor a `run.sh` flag (unset = the engine's own 0). To turn it on, export
+`FNX_L2_DYN=2` in the shell that starts `run.sh`: the launcher does not scrub the environment before it execs,
+so it reaches the engine. `2` swaps the arena one seat for one seat at the L2 pass boundary, and with
+`L2_DROP_HOST = 2` it is what carries a 131K context inside the frame.
+
+Verify `L2_2Q` only when you turn it on (`--l2-2q 1 --l2-2q-verify 1`); the measured caveat sits in the
+Phase 10 section below.
+
+### L2 tier (the expert slot on a third card)
+
+| What it does | env | default |
+|---|---|---|
+| make the third card the L2 tier (a `nvidia-smi` index) | `FNX_L2_GPU` | unset = no L2 |
+| thickness of the L2 arena / desktop reserve | `FNX_L2_GIB` / `FNX_L2_RESERVE_GIB` | 8.0 / 2.0 GiB |
+| L2 selftest / fill size | `FNX_L2_SELFTEST` / `FNX_L2_FILL_MIB` | on / automatic |
+| compute the Prefill addends on L2 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1 (when L2 is on) / 1 |
+| how many streamed slots (overlap) | `FNX_L2_PF_PIPE` | 4 (0 or 1 = two slots) |
+| thickness of one slot (floor) | `FNX_L2_PF_STAGE_MIB` | 320 MiB (raised automatically from free VRAM) |
+| addend ring depth / max rows per tier job | `FNX_L2_PF_RING` / `FNX_L2_PF_ROWS` | 2 / 0 = no limit |
+| rows per chunk / chunks per pass | `FNX_PF_ROWS` / `FNX_PF_PASS` | 1024 / 2 (the adopted shape is 2048 x 2 = 4,096 rows) |
+| addends come back as f16 rows (0 = fp32) | `FNX_L2_PF_FP16` | 1 |
+| card 0 marks its rows before the router | `FNX_L2_PF_EARLY_IN` | 1 |
+| compute the Decode arena share on L2 | `FNX_L2_DEC` | 1 (when L2 is on) / never exported with L2 off |
+| Decode L2 hit statistics | `FNX_L2_DEC_STATS` | 0 |
+| picks one window may send to L2 (retreat knob) | `FNX_L2_DEC_MAX` | 0 = no limit |
+| hand back the Host original of an expert resident in the arena | `FNX_L2_DROP_HOST` | 0 (1 hands back the page-locked originals of the arena-resident experts after load, 2 also hands back the resident experts that keep a first-tier swap slot; it warns and stays off unless the arena, `FNX_L2_PF`, `FNX_L2_DEC` and both cards' tables are all in place) |
+| moving the L2 arena around | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
+| the L2-side breakdown, one line a pass | `FNX_L2_PF_TIMING` | 0 (no instrumentation overhead while off) |
+
+### Phase 9: kernel-side sharing
+
+| What it does | env | default |
+|---|---|---|
+| expand an expert weight block once per window and share it | `FNX_MOE_WSHARE` | 0 |
+| read the hyper-connection down weights as 16-byte words | `FNX_HC_W16` | 0 |
+| fold q / k / v of one window into a single launch | `FNX_ATTN_QKV_FUSE` | 0 |
+
+### Phase 10: 2Q (a second queue on the L2 arena)
+
+| What it does | env | default |
+|---|---|---|
+| stage the next expert swap into the free window of the round | `FNX_L2_2Q` | 0 (**opt-in**; off is one branch, no extra memory) |
+| rounds in flight at once (frame depth K, 1..16) | `FNX_L2_2Q_K` | 8 |
+| temperature ratio a newcomer must beat to take an old seat | `FNX_L2_2Q_HYS` | 2.0 |
+| absolute heat needed to be promoted (never move an expert named once) | `FNX_L2_2Q_MIN_HEAT` | 4.0 |
+| check that the bytes that reached the arena are the bytes that were sent, and audit the pointer tables a card reads (mismatch = permanent stop) | `FNX_L2_2Q_VERIFY` | 0 (diagnostics; **start it at 1 whenever you enable 2Q**) |
+| interpolate the route ledger towards recent rounds | `FNX_ROUTE_ALPHA` | 0.0 |
+
+With no `L2_GPU` in the config, `FNX_L2_2Q` does nothing (`run.sh` warns once and drops it).
+
+**`L2_2Q` is an opt-in experiment.** The recommendation is to leave it off, and when you do turn it on, run
+`--l2-2q 1 --l2-2q-verify 1` first and check that the periodic line reports `bad=0` with `commit_us < 1 ms`
+and that the audit line reports `new_bad=0` / `overlap=0` / `bad_size=0` / `free_list_bad=0` (see the
+"Reading the diagnostics" section below).
+
+Here is what one box measured. Under production-like settings (`L2_DROP_HOST=2` / `FNX_SWAP_SLOTS=256` / 131K
+context / `FNX_L2_2Q_K=8` / `VERIFY=0`), a long run with 2Q on hit `Xid 13 (Out Of Range Address)` **once**, during
+Decode after 3,000 rounds (`committed=1016`, `no_land=22307`). After switching the same box back to
+`L2_2Q=0` (`FNX_L2_DYN=2` only) it produced 11,732 tokens in a row with no Xid at all. The flood of `no_land`
+had a real cause in the pinned-row ledger: spare rows that should have gone back to a large class were handed
+to a small one, trimmed, and appended again under another name, so the large class starved for the rest of the
+run and one address could carry two free entries. The allocator now takes best fit and hands every row back at
+the size that lent it, and with `VERIFY=1` the audit walks every pointer a card reads (layer x expert: 48 x 512
+= 24,576 entries per card in the default build). `Xid 13` itself is printed by the driver, so all the engine
+can do is find an address it cannot explain **before publishing** and stand 2Q down. Judge a long run with 2Q
+on only after this audit has been seen printing zeros.
+
+### Phase 11: dynamic draft vocabulary (`dyn_draft`)
+
+The draft head reads `M_card` rows out of the model's own `output.weight`. Changing **which rows**
+those are, **in place inside the GPU**, while inference runs, is `dyn_draft`. The frame size is
+fixed at startup, so the CUDA Graph, its `graph_key`, the row count `M` of the head and the
+captured pointer all stay as they are: zero recaptures.
+
+| What it does | env | default |
+|---|---|---|
+| adapt to the language and the conversation automatically | `FNX_DYN_DRAFT` | 0 (off is one null check, 0 B extra VRAM, bit-identical) |
+| total rows in the frame (16384..131072; each card takes `ceil(M / cards)` from its own id range) | `FNX_DYN_DRAFT_M` | 49152 |
+| cross-check the swapped rows against the vocabulary ledger | `FNX_DYN_DRAFT_VERIFY` | 0 |
+| name the vocabulary classification meta file explicitly | `FNX_DYN_DRAFT_META` | unset = server.py builds it from the tokenizer |
+
+VRAM is `M_card x the bytes of one draft head row`. The row width is set by the quantization
+format and the engine reads the real size at load time (no hidden size or vocabulary count is
+hardcoded). For reference: with a ~2.7 KB row, `M = 98304` is 49,152 rows per card, about 130 MiB
+per card. **On a 22 GiB class card `M = 98304` pays off; on smaller cards drop to 49152 or
+below.** A request above the 131072 ceiling is fail-closed and turns the feature off.
+
+The model format does not matter (GGUF / safetensors / Strata pack). The vocabulary
+classification behind the script detection is written once at startup by
+`terminal/serve/server.py`, from **the tokenizer it has already loaded**
+(`tokenizer.json` / `vocab.json`), next to the engine log - never in `/tmp`. When `FNX_DYN_DRAFT`
+is unset or 0, server.py does not touch the environment at all.
+
+### Instrumentation (quiet, only when asked)
+
+| What it does | env | default |
+|---|---|---|
+| the L1 / L2 / L3 split of Decode | `FNX_DEC_STATS` / `FNX_DEC_STATS_EVERY` | 0 / 2048 |
+| the GPU breakdown of one Decode window | `FNX_DEC_PROF` | 0 |
+| dump the expert picks of one round | `FNX_ROUTE_TRACE` | 0 |
+| the cost of each Prefill phase and of the conversation cache | `FNX_PF_TIMING` | 0 |
+| GDN numeric compare / timing | `FNX_PF_GDN_CHECK` / `FNX_GDN_TIME` | 0 |
+| extra printing when Prefill fails | `FNX_PF_ERRDBG` | 0 |
+
+The listener and thread knobs (`FNX_TP_WAIT_MODE` / `FNX_TP_HOT_US` / `FNX_TP_PARK_MS` /
+`FNX_TP_IDLE_US` / `FNX_TP_SPIN_PAUSES` / `FNX_TP_SLEEP_MS` / `FNX_TP_WATCHDOG_S`) are the
+engine defaults when unset. The default `futex park` listener does not spin the GPU, so it lives
+happily beside a desktop.
+
+## Measured benchmark (reference environment)
+
+The reference box is **modded RTX 2080 Ti 22 GB x2 (`sm_75`, OCuLink / PCIe Gen3 x4) + RTX 5070
+12 GB (`sm_120`)**, TP on the two 2080 Ti cards, L2 on the 5070, with
+`FNX_L2_PF=1 FNX_L2_DEC=1 FNX_L2_2Q=1 FNX_DYN_DRAFT=1` combined. The numbers are what one human's
+box measured; a different box gives different numbers.
+
+| Measurement | Value | Detail |
+|---|---|---|
+| Decode (generation only, mean of 6) | **84.11 tok/s** (78.1 / 81.3 / 80.1 / 88.1 / 88.5 / **89.5**) | 3,021 tok in 35.917 s; no prompt read, no HTTP round trip |
+| Decode per prompt length | 1.67-1.81 tok / round | 513 tok over 283 rounds at 342 tok, 494 tok over 296 rounds at 872 tok |
+| The same bench over HTTP (3 runs) | 81.21 tok/s (min 80.21 / max 81.78) | 3,072 tok in 37.830 s, round trip included |
+| Prefill (10K-class cold) | **1,432.3 tok/s** | 30,685 read tok in 21,423 ms |
+| Prefill fixed overhead | 259.0 ms | a short round trip that reads 5 tok |
+| 2Q commit | `commit_us = 0.28 ms`, `bad = 0` | the publish path with `FNX_L2_2Q_VERIFY=0` only (`verify_us` is separate) |
+| one dyn_draft swap | `gather_us = 0.43 ms` | every row `verify=ok`, zero CUDA Graph recaptures |
+
+`wait_l3` (the card-to-card exchange wait) halved with 2Q: 1.96-2.90 ms -> 0.85-1.31 ms. The
+84.11 tok/s above is what the 2Q + dyn_draft combination produced.
+
+The 84.11 tok/s above came from the first run with 2Q and dyn_draft combined. The same fixed six-slot
+Japanese bench, re-measured on `9a6c44e88` with the hardening in (a 131K context, `MOE_WSHARE=1`,
+`DYN_DRAFT=1` with `DYN_DRAFT_M=98304`, `L2_DROP_HOST=2`, `FNX_L2_2Q_VERIFY=0` and `FNX_DEC_PROF=0`):
+
+| Measurement | Recommended `L2_2Q=0` (`FNX_L2_DYN=2`) | Opt-in `L2_2Q=1` (`K=8`) |
+|---|---|---|
+| Decode (generation only, mean of 6) | **81.28 tok/s** (fastest slot **87.4**) | **81.45 tok/s** |
+| Decode, one round | 1.75 tok / **21.49 ms** | 1.78 tok / 21.85 ms |
+| Prefill (10K-class cold) | **1,431.5 tok/s** | **1,449.1 tok/s** |
+| Prefill fixed overhead (5 read) | **277.0 ms** | **249.0 ms** |
+| 2Q commit | not engaged (no trades) | `bad = 0`, `commit_us = 233 µs` |
+| engine major faults | `+236` | `+1,869` |
+| `Xid` / segfault / OOM | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The two Decode means differ by 0.17 tok/s. `L2_2Q=1` turns a page-locked row over on every publish, so it
+carries nearly eight times the major faults (236 -> 1,869), and the 28 ms it wins on the fixed Prefill part
+does not make Decode faster. The recommendation stands: **run `L2_2Q=0`, and switch `L2_2Q=1` on only after
+`--l2-2q-verify 1` passes on your own box**. `run.sh --dry-run` prints the env each shape expands to.
+
+### The full audit after the fixes (`L2_2Q=1` + `FNX_L2_2Q_VERIFY=1` + `FNX_DEC_PROF=1`)
+
+- Ten audits from `at arm` through `1800R`, both cards, every one of them **`exempt = 0 / new_bad = 0 /
+  overlap = 0 / bad_size = 0 / free_list_bad = 0`**: the `rules=4` false positive is gone, so a fresh
+  first-tier promotion is no longer retired.
+- `committed = 579`, `bad = 0`, `commit_us = 260 µs`.
+- `dyn_draft`: no reset on a reused conversation turn (swaps 7 -> 4), and the CJK vocabulary frame stayed.
+- **76.59 tok/s** with the audit and the instrumentation in place; 81.0 tok/s over the later runs.
+
+## How the measurement progressed (rev.15 / L2 tier)
 
 | Phase | 10K-class cold Prefill | Decode | Content |
 |---|---|---|---|
-| rev.15-M1b (2 cards) | 360.7 tok/s | 28.6 ms a round | Instrumentation only. Of 5,250 ms per pass, 4,255 ms `enqueued` = waiting on the OCuLink copy of 10,938 MiB x 2 Host-spilled experts |
-| rev.15-M2a | - | 56.51 tok/s / 28.79 ms | 5070 reserved as the L2 tier (arena 7.88 GiB / selftest ok / pinned H2D 37.70 GB/s). Execution path still 2080 Ti only |
-| rev.15-M2b-1 | 426.0 tok/s (+18.1 %) | 55.00 tok/s / 29.59 ms | Prefill computed on the 5070 (reuses the existing IQ3_S kernels / 2 pinned streaming slots) |
-| rev.15-M2b-1 (zero-streamed fix) | 729.6 tok/s (+71.3 %) | 55.00 tok/s / 29.59 ms | card 0/1 experts **0 MiB copied in** / 10,938 MiB on the tier (the Host 17.6 GiB is swept by the 5070) |
-| rev.15-M2b-1t | 832.7 tok/s (+14.1 %) | - | Four streamed slots with a 2-layer lookahead (Step B) / the 16-column chunked GDN variant (Step A) / a 4,096-row pass checked to fit (Step C) |
-| rev.15-M2b-1u | 832.2 tok/s | 54.31 tok/s | Streamed slots split by what one layer needs (423 -> 852 MiB x 2) / a dedicated addend lane / the step table built before the layer / the `FNX_L2_PF_TIMING` breakdown |
-| rev.15-M2b-1v | 988.1 tok/s (+18.7 %) | 54.62 tok/s | Chunk rows moved onto a 5070-only lane / a per-card addend event / the 2080 Ti and the 5070 run overlapped (pushed to origin) |
-| rev.15-M2b-1w | **1,099.4 tok/s (+11.3 %)** / 1,248.1 tok/s for a 4,096-row pass alone | 55.04 tok/s / 28.82 ms | Addends come back as f16 rows (Host relay 1,920 -> 960 MiB per card and pass) / card 0 marks its rows before the router / `FNX_PF_PASS` is passed through (`PASS=4` fell to 913.0 tok/s and Decode 51.11, so it is not the default) |
-| rev.15-M2b-2 | 1,099.4 tok/s (Prefill unchanged) | pending (was 55.04) | The Decode first tier is computed on the 5070 as well (one router pass distributes picks to L1 / L2 / L3 exclusively). Implemented and statically checked; the on-hardware bench is pending |
-| rev.15-M2b-2 (measured) | 895.1 tok/s (`FNX_L2_DEC=1`) | **55.46 tok/s / 28.42 ms** | 5 of 5 passes, no Xid, no ring error, 0 MiB copied in on every pass; the 5070 answered 82,252 of 82,432 requests (card 0 / card 1 symmetric), 0 retires |
-| rev.15-M2c-arch | **1,410.3 tok/s (+71 %)** | pending (was 55.46) | The MoE MMA picks its instruction width by device arch (the 5070 `sm_120` uses `HMMA.16816.F32`, the 2080 Ti keeps the old width): `tier compute` 1,912 -> 279 ms |
-| rev.15-M3-1a | - | - | Turing gets its tensor cores back too: the width choice in `moe_mma.cuh` now opens at `__CUDA_ARCH__ >= 750`, and `sm_75` builds the K=16 dot from two `mma.m16n8k8`. SASS check: `sm_75` shows `HMMA.1688.F32` 640 times and no `HMMA.884`, `sm_120` keeps `HMMA.16816.F32` 320 times |
-| rev.15-M3-1 (three measured runs) | 1,419.4 / 1,432.3 / 1,418.3 tok/s | 50.15 / 51.99 / **51.48 tok/s / 30.54 ms** | The page-locked Host originals of the experts resident in the 5070 arena are handed back one layer at a time (1,713 experts / 3.38 GiB, 2,622 / 5.26 GiB, 2,563 / 5.14 GiB). What is handed back only exists in the arena, so a short pass gives the tier only its resident experts (5 tok fixed 308.0 / 300.0 / 311.0 ms). Major faults 454.5 -> 344.0 per s. No Xid and no OOM in any run |
-| rev.15-M3-1b (production 8010) | - | short round trips ok | A tail pass shorter than `MAXT` = 16 rows now falls back onto the tier instead of reading a handed-back original. The repro passes at 2,089 tokens (41 left, 3.07 s) and 4,110 tokens (14 left, 6.96 s) with 0 `l2pf: off` lines and 0 `stage copy` errors. On 8010 the drop returned 2,620 experts / 5.25 GiB (10.35 s) alongside `MLOCK_MAX_GIB=10` |
-| rev.15-M3-2 step 1 (three measured runs) | **1,445.4 tok/s (+2.5 %)** | **52.25 tok/s / 30.24 ms** | The 5070 arena becomes the entry-level primary cache: at a pass boundary the experts with the most routes swap 1-for-1 with the arena (`FNX_L2_DYN=2`, N=64), and the evicted expert takes over the Host row the newcomer leaves, so RAM does not grow. Arena coverage goes **15.0% -> 23.4 %** on the 10K prefill band and **12.7% -> 16.4 %** on the decode band. `5 tok fixed` 293.0 -> 248.0 ms, major faults 411.2 -> 399.3 per s. With `VERIFY=1` all 10 boundaries matched (640 rows, 0 mismatch). No Xid and no OOM in any run |
+| rev.15-M1b (2 cards) | 360.7 tok/s | 28.6 ms a round | instrumentation only. Of 5,250 ms per pass, 4,255 ms `enqueued` = waiting on the OCuLink copy of 10,938 MiB x 2 Host-spilled experts |
+| rev.15-M2a | - | 56.51 tok/s / 28.79 ms | the third card reserved as the L2 tier (arena 7.88 GiB / selftest ok / pinned H2D 37.70 GB/s) |
+| rev.15-M2b-1 | 426.0 tok/s (+18.1 %) | 55.00 tok/s / 29.59 ms | Prefill computed on the third card (reuses the existing IQ3_S kernels / 2 pinned streaming slots) |
+| rev.15-M2b-1 (zero-streamed fix) | 729.6 tok/s (+71.3 %) | 55.00 tok/s / 29.59 ms | card 0/1 experts **0 MiB copied in** / 10,938 MiB on the tier |
+| rev.15-M2b-1t | 832.7 tok/s (+14.1 %) | - | four streamed slots with a 2-layer lookahead / the 16-column chunked GDN variant / a 4,096-row pass checked to fit |
+| rev.15-M2b-1u | 832.2 tok/s | 54.31 tok/s | streamed slots split by what one layer needs / a dedicated addend lane / the `FNX_L2_PF_TIMING` breakdown |
+| rev.15-M2b-1v | 988.1 tok/s (+18.7 %) | 54.62 tok/s | chunk rows moved onto a third-card-only lane / a per-card addend event / the two GPU generations run overlapped |
+| rev.15-M2b-1w | **1,099.4 tok/s (+11.3 %)** | 55.04 tok/s / 28.82 ms | addends come back as f16 rows (Host relay 1,920 -> 960 MiB per card and pass) / card 0 marks its rows before the router |
+| rev.15-M2b-2 (measured) | 895.1 tok/s (`FNX_L2_DEC=1`) | **55.46 tok/s / 28.42 ms** | 5 of 5 passes, no Xid, no ring error; the third card answered 82,252 of 82,432 requests (card 0 / card 1 symmetric), 0 retires |
+| rev.15-M2c-arch | **1,410.3 tok/s (+71 %)** | - | the MoE MMA picks its instruction width by device arch (`sm_120` uses `HMMA.16816.F32`); `tier compute` about 1,912 -> 279 ms |
+| rev.15-M3-1 (three measured runs) | 1,419.4 / 1,432.3 / 1,418.3 tok/s | 50.15 / 51.99 / **51.48 tok/s** | the page-locked Host originals of the experts resident in the arena are handed back one layer at a time (1,713 / 3.38 GiB, 2,622 / 5.26 GiB, 2,563 / 5.14 GiB); major faults 454.5 -> 344.0 per s |
+| rev.15-M3-1b (production server) | - | short round trips ok | a tail pass shorter than `MAXT` = 16 rows also falls back onto the tier instead of reading a handed-back original; 2,620 experts / 5.25 GiB returned alongside `MLOCK_MAX_GIB=10` |
+| rev.15-M3-2 step 1 (three measured runs) | **1,445.4 tok/s (+2.5 %)** | **52.25 tok/s / 30.24 ms** | at the pass boundary the most-routed experts are swapped one-for-one with the arena; coverage in the 10K prefill band **15.0 % -> 23.4 %** and in the decode band **12.7 % -> 16.4 %**, `5 tok fixed` 293.0 -> 248.0 ms, major faults 411.2 -> 399.3 per s; `VERIFY=1` matched 640 pairs across 10 of 10 boundaries (0 mismatch) |
+| Phase 9 (through `cd0d903c6`) | - | - | share one expansion of an expert weight block, 16-byte word reads, the q/k/v gate; the bodies of the existing kernels were left untouched, only new code was added |
+| Phase 10 (2Q) | contributes to the 84.11 tok/s side | `wait_l3` halved | `commit_us = 0.28 ms`, `bad = 0`; the periodic line separates `no_frame` / `no_piece` / `no_post` / `verify_us` |
+| Phase 11 (`dyn_draft`) | as above | follows the language as it turns | first swap `29.3 % -> 100.0 %`, `gather_us = 0.43 ms`, every row `verify=ok`, zero recaptures |
+| Hardening (`9a6c44e88`) | 1,431.5 tok/s (recommended `L2_2Q=0`) | **81.28 tok/s / 21.49 ms** | the slot-table audit reads the one row a slot owns, a page-locked row goes back at the size that lent it, a reused read keeps its language; full audit `exempt=0 / new_bad=0`, `bad=0`, Xid 0 |
 
-The fastest Prefill so far is M3-2 step 1 at **1,445.4 tok/s** (+2.5 % over M2c-arch at 1,410.3); the next
-**1,500 tok/s** (7,609 tokens within 5.1 s, today 5.3 s) lives on first-tier coverage and the K/V side, not
-on the 5070 instruction width. M3-1 is done up to handing the Host copies back, and M3-2 step 1 is done up to
-the 1-for-1 swap at the pass boundary. Next is M3-2 step 2 (promote on hits during Decode) and the K/V side.
-The design and the reserved hooks are in `m2_design_rtx5070_l2.md` and `m3_plan.md` inside the bundled `docs/`.
+## Reading the diagnostics
 
-## Switches read by the engine (default off)
+The 2Q periodic line (`engine/src/split/src/l2_offload.cu:390-393`):
 
-| Purpose | env | Default |
-|---|---|---|
-| 5070 as L2 (visible ordinal) | `FNX_L2_GPU` | unset = no L2 |
-| L2 tier size / desktop reserve | `FNX_L2_GIB` / `FNX_L2_RESERVE_GIB` | 8.0 / 2.0 GiB |
-| L2 selftest / fill amount | `FNX_L2_SELFTEST` / `FNX_L2_FILL_MIB` | on / auto |
-| Prefill on the 5070 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1 (when L2 is on) / 1 |
-| Number of streamed slots (overlap) | `FNX_L2_PF_PIPE` | 4 (0 or 1 = 2 slots, the rev.15-M2b-1 shape) |
-| Thickness of one slot (floor) | `FNX_L2_PF_STAGE_MIB` | 320 MiB (the real size is raised automatically from free VRAM) |
-| addend ring depth / max rows per tier job | `FNX_L2_PF_RING` / `FNX_L2_PF_ROWS` | 2 / 0 = no limit |
-| Rows per chunk / chunks per Prefill pass | `FNX_PF_ROWS` / `FNX_PF_PASS` | 1024 / 2 (the adopted shape is 2048 x 2 = 4,096 rows; `PASS=4` only with spare VRAM) |
-| Addends returned as f16 rows (0 = f32, byte for byte rev.15-M2b-1v) | `FNX_L2_PF_FP16` | 1 |
-| card 0 marks its rows before the router (0 = right after top-k) | `FNX_L2_PF_EARLY_IN` | 1 |
-| The 5070 breakdown, one line a pass (H2D / GEMM / wait) | `FNX_L2_PF_TIMING` | 0 (no instrumentation overhead while off) |
-| Decode also computed on the 5070 | `FNX_L2_DEC` | 1 (when L2 is on) / never exported with L2 off |
-| Decode L2 hit statistics, one line per 512 requests | `FNX_L2_DEC_STATS` | 0 |
-| Picks one window may send to the 5070 (retreat knob) | `FNX_L2_DEC_MAX` | 0 = no limit |
-| Decode split: L1/L2/L3 counts and the host worker / 5070 ms (3 lines a sample) | `FNX_DEC_STATS` | 0 (a branch only while off) |
-| Windows folded into one sample | `FNX_DEC_STATS_EVERY` | 2048 |
-| Hand back the Host copy of the experts resident in the 5070 arena after load (M3-1) | `FNX_L2_DROP_HOST` | 0 (1 arms only when the arena, `FNX_L2_PF`, `FNX_L2_DEC` and both cards' tables are all in place; otherwise it warns and stays off; 2 also hands back the resident experts that keep a first-tier swap slot) |
-| Moving the 5070 arena around (M3-2) | `FNX_L2_DYN` | 0 (a branch only while off; 1 runs the host-pinned probe and a dry run that moves no weights, tables or maps; 2 relays one-for-one at the pass boundary) |
-| Most pairs a single boundary may swap | `FNX_L2_DYN_N` | 64 (0 = no cap) |
-| Picks below which a boundary is skipped (no thrashing on a five-token ask) | `FNX_L2_DYN_MIN_PICKS` | 16384 |
-| Checksum the rows that moved and stop safely on a mismatch | `FNX_L2_DYN_VERIFY` | 0 |
-| Chunked GDN (sub-chunk width auto-selected from the card's opt-in shared memory) | `FNX_PF_GDN_CHUNK` / `FNX_GDN_FORCE_REC` | 1 (sm_75 = 16 columns = 57,988 B) / 0 |
-| GDN numeric compare / timing | `FNX_PF_GDN_CHECK` / `FNX_GDN_TIME` | 0 |
-| Diagnostics when Prefill fails | `FNX_PF_ERRDBG` | 0 |
-
-The launch and measurement wrappers (`run_strata_tp.sh`, `bench_switch_8002.sh`,
-`strata_tp.conf`) and the detailed docs live in the delivery directory that carries this tree
-(the `out/` root). `STRATA_TP_*` are wrapper-side names and reach the engine as the `FNX_*`
-names in the table above. `docs/` inside this repository is upstream documentation.
-
-## Rebuild
-
-```bash
-cmake -S engine -B build_sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_BUILD_TESTS=OFF \
-  -DCMAKE_CUDA_ARCHITECTURES='75;120' -DSTRATA_SPLIT_ARCH=75 \
-  -DSTRATA_SPLIT_FAT_ARCHS=120 '-DSTRATA_SPLIT_CARDS=2;3' \
-  -DSTRATA_SPLIT_PF_JOB=64 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
-cmake --build build_sm75 --target strata-split-2 strata-split-3 -j 6
+```
+fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_frame=12 no_piece=4 no_post=0 bad=0 commit_us=0/1 verify_us=3/9 verify=off
 ```
 
-`engine/strata-split-*-sm75` (116 MB each) exceed GitHub's 100 MB limit and are therefore
-**not tracked by git** (`.gitignore`). The sm_120 SASS is already inside the fatbin, so nothing
-has to be rebuilt for the 5070.
+- `no_frame` / `no_land` / `no_piece` / `no_post` split up why an offer did not become a trade
+  (`engine/src/split/src/l2_offload.cu:327-333`): `no_frame` is the share that found the K frames
+  full (with delay 1 that is at most 2K over two rounds), `no_land` is missing pinned rows,
+  `no_piece` is the host side failing to describe an expert, `no_post` is a copy that failed.
+- `commit_us` is **the publish path with no verification in it**, and `verify_us` is the
+  `FNX_L2_2Q_VERIFY` folding alone (`engine/src/split/src/l2_offload.cu:331-332`). Both print as
+  `avg/max`, so the pure cost in production (`VERIFY=0`) is just `commit_us`.
+- Once `bad` is 1 or more, the mismatched bytes are reported on one line and 2Q is given up for
+  the rest of the run (`fnx: l2: 2q: off: ...`).
+
+With `FNX_L2_2Q_VERIFY=1` there is also an audit of **the pointer tables a card reads**, once at `arm()` and
+then every 200 rounds. It waits for the card at a standstill, so it lands in `verify_us` and never in
+`commit_us` (`engine/src/split/src/l2_offload.cu:874` and `engine/src/split/src/l2_offload.cu:1653-1660`;
+the audit itself is `engine/src/split/src/l2_offload.cu:458`).
+
+```
+fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1180 (at arm)
+fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1204
+```
+
+- `entries` / `free` / `bytes` size the pinned-row ledger. `overlap` counts addresses claimed by two entries,
+  `bad_size` counts entries whose size is not one a layer of this model could have asked for, and
+  `free_list_bad` sums a double-registered, missing or already-used index in the free list
+  (`engine/src/split/src/l2_offload.cu:517-545`).
+- The tables are checked against four rules (`engine/src/split/src/l2_offload.cu:443-448`): gate/up and down
+  may not name a place on one side and nothing on the other; an expert holding a first-tier slot must be read
+  from **the row that slot owns**; the down slice must begin at its defined offset after the gate/up slice; and
+  no expert may be homeless (no slot, no arena seat, no page-locked row). Slot numbers count over every pool at
+  once while `pool[p]` is one separate array per pool, so the only address a table may hold is
+  `pool[p] + (slot - s0[p]) * slot_bytes[p]` - the place `engine/src/split/src/kernels.cu:1868` reads from.
+  Another row inside the same pool is a different expert's slot, so it is rejected.
+- `exempt` is what the first audit at `arm()` (the line ending ` (at arm)`) already found: that is the model's
+  own arrangement, so later audits do not count it (`engine/src/split/src/l2_offload.cu:453-457`). A check that
+  works leaves it at 0; a non-zero count means the audit was reading the wrong window, so suspect it before
+  believing `new_bad`. A `new_bad` above zero means an address nobody can explain appeared after arm: one line
+  is printed and 2Q stands down
+  before publishing anything
+  (`fnx: l2: 2q: off: an audit of the tables a card reads found a pointer it cannot explain`).
+
+The `dyn_draft` startup and swap lines (`engine/src/split/src/engine_common.cu:1535` and
+`engine/src/split/src/engine_common.cu:1752-1754`):
+
+```
+fnx: mtp: dyn_draft: on M=98304 M_card=49152+49152 meta=server-tokens vocab=248320 cards=2 verify=on
+fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cover_before=29.3% -> after=100.0% reason=scripts miss=n/a gather_us=432 verify=ok
+```
+
+- `reason=scripts | prompt | decode` says which of these fired: a change in the script mix, the
+  prompt coverage, or the miss rate during Decode. `miss` carries a number only when Decode
+  triggered it; otherwise it is `n/a`.
+- `meta=...` is where the vocabulary classification came from (`server-tokens` = server.py built
+  it from the tokenizer, `gguf` = the tokenizer inside the GGUF, `seed` = the draft vocab at
+  startup). With none of the three it is fail-closed and stays `off`
+  (`engine/src/split/src/dyn_draft.hpp:74-79`).
+- A verification mismatch prints one `fnx: mtp: dyn_draft: off: swap #N verify=bad: ...` line and
+  steps down after putting the diff back.
+
+## Troubleshooting
+
+- **It stops during the collective setup**: with `CUDA_LAUNCH_BLOCKING=1` set, the NCCL setup
+  hangs (measured waits over 210 s). `run.sh` refuses it with `rc 65`, and `--force` does not let
+  it through. Check the shell with `env | grep CUDA_LAUNCH_BLOCKING`.
+- **It says there is no NCCL**: `pip install nvidia-nccl-cu12`, or conda's `nccl`, or point your
+  own library at it with `STRATA_TP_NCCL_LIB=/path/to/libnccl.so.2`. To stop the search entirely,
+  `NCCL_LIB = none` (the engine dlopens it itself).
+- **Not enough VRAM (`rc 61`)**: lower `VRAM_RESERVE`, or drop `DYN_DRAFT_M` to 49152 / 32768.
+  `L2_GIB` / `L2_RESERVE_GIB` also adjust what the third card takes. `run.sh --check` measures the
+  free VRAM per card and prints one line.
+- **`Xid 13 (Out Of Range Address)`**: this is printed by the driver, and it was seen once in a long production
+  run with 2Q on (measured note in the Phase 10 section). First move: drop `L2_2Q` (back to the default). To
+  tell the two shapes apart while keeping it on, add `--l2-2q-verify 1` and watch for `bad=0` and
+  `commit_us < 1 ms`, and for the audit line keeping `new_bad` / `overlap` / `bad_size` / `free_list_bad` at
+  zero. While the audit prints zeros the host-side ledger is fully explained; a driver-side fault is not
+  something the host can see.
+- **A box where no cgroup can be made**: leave `USE_CGROUP = auto` and it falls back to a soft cap
+  by itself. With no `systemd-run --user` (container, cgroup v1, no user systemd) setting `on`
+  stops it with `rc 4`.
+- **memlock limit and major faults**: with a low `ulimit -l` the expert ledger cannot be
+  page-locked, major faults pile up and Decode slows down. `MLOCK_MAX_GIB` is chosen inside that
+  limit, and `install.sh` reads `ulimit -l` to compute it. Raising `memlock` in
+  `/etc/security/limits.conf` is the real fix.
+- **The port is taken (`rc 64`)**: move with `--port` or `PORT`. Measuring beside a running server,
+  without dropping it, is how this fork is operated.
+- **No split engine found (`rc 3`)**: `install.sh` builds into `build-tp/src/split/`. To place the
+  binaries under `engine/`, use `install.sh --deploy` (atomic temp -> mv). Replacing an existing
+  binary there needs `--force`.
+
+## Uninstall / going back to upstream behaviour
+
+Every added feature is off by default, so **deleting the config returns the upstream run**.
+
+```bash
+rm -f strata-tp.conf strata-tp.run.json strata-tp.log   # what the launcher made (all untracked)
+rm -rf .venv-tp build-tp                                # the venv and the build tree
+```
+
+If `engine/strata-split-*-sm<arch>` was placed with `--deploy`, `git clean` or a rebuild removes
+it (an upstream build overwrites it and you are exactly upstream). The engine source diff stays,
+but a run that sets no `FNX_*` at all keeps zero extra reservations, zero extra branches and zero
+extra VRAM.
+
+## Rebuilding
+
+This is the command `install.sh` assembles (`--dry-run` prints it verbatim; adding `--deploy`
+places the result into `engine/strata-split-N-sm<SM>` with an atomic temp -> mv).
+
+```bash
+cmake -S engine -B build-tp -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_CUDA_ARCHITECTURES=75;120" \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_CARDS=2 \
+  -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_FAT_ARCHS=120 -DSTRATA_BUILD_TESTS=OFF \
+  -DSTRATA_SPLIT_PF_JOB=64 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+cmake --build build-tp --target strata-split-2 -j 12
+```
+
+On a box without `ninja` the generator falls back to `Unix Makefiles` automatically.
+`STRATA_SPLIT_ARCH` is the **oldest** capability among the cards it will touch and
+`STRATA_SPLIT_FAT_ARCHS` the rest, so one single binary runs natively on every card (no PTX JIT).
+`STRATA_SPLIT_CARDS` is one of 2 / 3 / 4 / 6 / 8.
+
+`engine/strata-split-*-sm75` (116 MB each) exceed GitHub's 100 MB limit and are therefore **not
+tracked by git** (`.gitignore`). They are absent from a fresh tree, so the build or `--deploy` of
+`install.sh` is what puts them there.
 
 ## Where the changes are
 
-- `engine/src/split/src/l2_offload.{hpp,cu}` - the 5070 arena, pinned staging, M2a selftest
-- `engine/src/split/src/l2_pf.{hpp,cu}` - Prefill on the 5070 (resident / streamed tier, slot overlap and its ordering invariants)
-- `engine/src/split/src/l2_dec.{hpp,cu}` - the Decode merge onto the 5070 (exclusive 3-way routing, per-card slices, running beside the host worker, retire)
-- `engine/src/split/src/prefill.cu` - zero-weight masking, hand-off of the addends, pass progress
-- `engine/src/split/src/kernels.cu` / `kernels.hpp` and `gdn_prompt.cuh` - automatic sub-chunk width for chunked GDN, the `CpuMoeBox` L2 hand-off, the index clamp inside `merge_rows`
-- `engine/src/split/src/engine.cu` and `engine_impl.hpp` - the mapped pinned `CpuMoeBox` (`cudaHostAllocMapped | cudaHostAllocPortable`) and its L2 members
+- `scripts/tp/tp_common.sh` - shared GPU / NCCL / cgroup / memory resolution (`tp_find_nccl()` stops looking when `NCCL_LIB=none`)
+- `scripts/tp/install.sh` - diagnosis, `strata-tp.conf` generation, cmake assembly, venv, `--deploy`
+- `scripts/tp/run.sh` - priority resolution, preflight, cgroup, run config generation, starting the server
+- `scripts/tp/strata-tp.conf.example` - annotated template with every knob
+- `engine/src/split/src/l2_offload.{hpp,cu}` - the L2 arena, pinned staging, selftest, the Phase 10 2Q (`q2` namespace)
+- `engine/src/split/src/l2_pf.{hpp,cu}` - Prefill on L2 (resident / streamed tier, slot overlap and its ordering invariants)
+- `engine/src/split/src/l2_dec.{hpp,cu}` - the Decode merge onto L2 (exclusive 3-way routing, per-card slices, running beside the host worker)
+- `engine/src/split/src/dyn_draft{_core.hpp,.hpp,.cu}` - the determinism of Phase 11 and the one lightweight gather kernel used for the in-place swap
+- `engine/src/split/src/engine_common.cu` - building `dyn_draft` at startup and swapping at the quiescent boundary
+- `engine/src/split/src/prefill.cu` - zero-weight masking, the addend hand-off, pass progress, prompt shape observation
+- `engine/src/split/src/moe.cuh` / `hc.cuh` / `kernels.cu` - the Phase 9 sharing, 16-byte words, the q/k/v gate (existing bodies untouched)
 - `engine/src/tpopt/` - the wait guard (`WaitGuard`) and peer synchronization
 - `engine/src/split/src/hip/rccl_dl.hpp` - dlopen candidates reduced to generic names (a local NCCL comes from `FNX_RCCL_LIB`)
-- The M3 hooks in `engine/src/split/src/l2_offload.hpp` (per-slot hit statistics, the drop-to-5070 receiver) are kept unused
-- Checks: bundled `_work/guard_check.py` (source guards) / `_work/rc71_check.sh` (shutdown protocol) / `_work/refcheck_docs.py`
+- `terminal/serve/server.py` and `terminal/tools/dyn_draft_meta.py` - write the vocabulary classification from the tokenizer once (`FNX_DYN_DRAFT` = 0 leaves the environment alone)
+- Checks: `tools/check --only docs` (relative links inside the repository) plus the bundled source guard and shutdown-protocol checks
 
 ## Operational rules
 
-- Never drop the running server (measurement switches to another port and recovers automatically).
-- No GPU-occupying experiments (builds run under `nice`, the on-hardware bench is run by a human).
+- Never drop a running server (measurement binds another port, and `run.sh` only stops the tree it started itself).
+- Do not run GPU-occupying experiments (builds run under `nice`; the on-hardware bench is run by a human).
 - No personal environment paths (a user's home directory and the like) inside `engine/src`.

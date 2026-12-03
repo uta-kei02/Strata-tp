@@ -149,6 +149,13 @@ struct CardBuf {
     float* mtp_tk_v = nullptr;     // the last row's TOPK_N candidates (draft(cands)); mtp_zero: no penalties for top_tokens
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
     unsigned* mtp_tk_err = nullptr;
+    // FNX_DYN_DRAFT (Engine::dd_swap): the rows this card's draft head must gather next, in page-locked RAM and on the
+    // card, and the rows the last gather moved out (so a failed verification can put them back). Made only when the
+    // knob is on: a run without it does not allocate one of them. dd_vfy_h is the read-back of the two plans of one
+    // row, needed only by FNX_DYN_DRAFT_VERIFY.
+    int *dd_rows_h = nullptr, *dd_old_h = nullptr;
+    int* dd_rows_d = nullptr;
+    unsigned char* dd_vfy_h = nullptr;
     CopyJob* commit_jobs = nullptr;   // commit()'s copies (copy_many)
     // recorded after each upload of commit()'s (commit_rows()'s) table from its one page-locked host copy: the next
     // commit waits on it before writing that copy again

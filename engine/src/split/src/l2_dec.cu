@@ -6,6 +6,7 @@
 #include "l2_offload.hpp"
 #include "model.hpp"
 #include "dec_stats.hpp"
+#include "l2_sim_trace.hpp"
 
 #include <cuda_runtime.h>
 
@@ -178,6 +179,14 @@ void run(int t, unsigned long long cur) {
         used += n;
         ++njobs;
     }
+    // FNX_L2_SIM_TRACE (l2_sim_trace.hpp): the arena list this round answered, for card 0 only - the router sorts
+    // the same window's picks the same way on both cards, so card 1's copy would add bytes, not facts. The box's
+    // first njobs entries are exactly the prefix the walk above validated, so nothing new is read here; a round
+    // that broke was answered with zeros and is left out. Off, note_tier returns at its own branch.
+    if (t == 0 && !bad && njobs > 0) fnx::l2sim::note_tier(layer, T, bx->l2_w, bx->l2_n, njobs);
+    // ... and to the between-rounds trader (l2_offload.hpp sec. M3-3): the same validated prefix, no second read
+    // of the box. Off, note_tier returns at its own first branch, which is all this costs a run that unset it.
+    if (t == 0 && !bad && njobs > 0) l2::q2::note_tier(layer, bx->l2_w, njobs);
     // FNX_L2_DEC_TRACE=1 prints each card's first 64 rounds and every round that broke: a decode is thousands of
     // rounds a second, so "the first 64 plus every bad one" is what fits in a log, and it is enough to say which
     // layer a window died in. FNX_L2_DEC_STAGE adds one line per step below it. Both default off and print nothing.
@@ -336,6 +345,11 @@ void fill_round(int t, Card& cd, int Tcap, Round& rd) {
         std::fprintf(stderr, "fnx: l2dec: card %d layer %d T %d: %d picks for the tier, %d jobs, %d rows%s%c", cd.dev,
                      rd.layer, rd.T, rd.n_l2, rd.njobs, rd.used, rd.bad ? " (the list broke, answered with zeros)" : "", 10);
     if (rd.njobs > 0) cd.bh->cnt = rd.njobs;
+    // ... and the same validated prefix goes to the simulator's feed (l2_sim_trace.hpp): the batch path is what
+    // FNX_L2_DEC_BATCH=1, the default, actually runs, so run() above and this line are alternatives, never both.
+    if (t == 0 && !rd.bad && rd.njobs > 0) fnx::l2sim::note_tier(rd.layer, rd.T, bx->l2_w, bx->l2_n, rd.njobs);
+    // ... and to the between-rounds trader, from the batch path that is the default.
+    if (t == 0 && !rd.bad && rd.njobs > 0) l2::q2::note_tier(rd.layer, bx->l2_w, rd.njobs);
 }
 
 // A round that launches nothing: no event, no wait, just the rows it owes and its counter. Only a round the card
@@ -599,6 +613,7 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
         g.trace = env_flag("FNX_L2_DEC_TRACE");
         g.stage = (int) env_int("FNX_L2_DEC_STAGE", 0);
         g.relay = l2::dyn_mode() >= 2;   // step 1 may move arena rows: the worker starts marking its rounds
+        if (l2::q2::on()) g.relay = true;   // step 3 trades the same rows between rounds: it needs the mark too
         g.batch = env_int("FNX_L2_DEC_BATCH", 1) != 0;   // 0 = the shared stream, one round at a time, as before
         DevGuard on_tier(g.dev);   // everything below is the tier's memory, until a card's map says otherwise
         bool bad = !on_tier.ok;
@@ -833,6 +848,112 @@ bool relayout() {
         if (!on_card.ok || cudaMemcpy(cd.map, ht.data(), nidx, cudaMemcpyHostToDevice) != cudaSuccess) bad = true;
     }
     return !bad;
+}
+
+// the entries a trade named, in range, sorted and without repeats, so patch_rows() and patch_map() can walk them as
+// runs of neighbours. An out-of-range entry is a caller that traded something this tier never held: it is dropped
+// here, and the same bound the whole-table paths check keeps the rest honest.
+static std::vector<int> trade_entries(const int* idx, size_t n) {
+    const size_t nidx = (size_t) NL * NEXP;
+    std::vector<int> es;
+    es.reserve(n);
+    for (size_t u = 0; u < n; ++u) {
+        const int i = idx[u];
+        if (i >= 0 && (size_t) i < nidx) es.push_back(i);
+    }
+    std::sort(es.begin(), es.end());
+    es.erase(std::unique(es.begin(), es.end()), es.end());
+    return es;
+}
+
+// the shared start of both patches: same guards, same card, same tier. False means the caller keeps its own book as
+// it was; nothing here has been uploaded yet.
+static bool patch_guard(S& g, int card, const std::vector<int>& es) {
+    if (!g.on || g.dead) return false;
+    if (card < 0 || card >= NCARD) return false;
+    const l2::Ctx& lc = l2::ctx();
+    if (!lc.ok || lc.arena == nullptr || lc.at.size() != (size_t) NL * NEXP) return false;
+    return !es.empty();
+}
+
+bool patch_rows(int card, const int* idx, size_t n) {
+    if (n == 0 || idx == nullptr) return true;
+    S& g = s();
+    const std::vector<int> es = trade_entries(idx, n);
+    if (!patch_guard(g, card, es)) return false;
+    Card& cd = g.card[card];
+    if (!cd.ep_gu || !cd.ep_dn) return true;   // this card never had tables: there is nothing to re-point
+    const l2::Ctx& lc = l2::ctx();
+    DevGuard on_tier(g.dev);
+    if (!on_tier.ok) return false;
+    std::vector<const char*> ht_gu, ht_dn;
+    for (size_t a = 0; a < es.size(); ++a) {
+        size_t b = a + 1;
+        while (b < es.size() && es[b] == es[b - 1] + 1) ++b;
+        const size_t len = b - a;
+        ht_gu.resize(len);
+        ht_dn.resize(len);
+        for (size_t u = 0; u < len; ++u) {
+            const int i = es[a + u], l = i / NEXP;
+            const char* p = lc.at[(size_t) i] >= 0 ? lc.arena + (size_t) lc.at[(size_t) i] + cd.pre[l] : nullptr;
+            const char* q = p ? p + cd.gs[l] : nullptr;
+            // the same bounds check relayout() does: an offset from a layout that no longer exists would come back as
+            // an illegal access on a card a layer later, and here it would cost a published trade to notice it
+            if ((p && (p < lc.arena || p >= lc.arena + lc.bytes)) ||
+                (q && (q < lc.arena || q >= lc.arena + lc.bytes)))
+                return false;
+            ht_gu[u] = p;
+            ht_dn[u] = q;
+        }
+        for (int q = 0; q < 2; ++q) {
+            const char** src = q ? ht_dn.data() : ht_gu.data();
+            char** dst = q ? (char**) cd.ep_dn : (char**) cd.ep_gu;
+            if (cudaMemcpy(dst + es[a], src, len * sizeof(char*), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        }
+        a = b - 1;
+    }
+    return true;
+}
+
+bool patch_map(int card, const int* idx, size_t n) {
+    if (n == 0 || idx == nullptr) return true;
+    S& g = s();
+    const std::vector<int> es = trade_entries(idx, n);
+    if (!patch_guard(g, card, es)) return false;
+    Card& cd = g.card[card];
+    if (!cd.map) return true;   // this card never had a map: there is nothing to re-point
+    const l2::Ctx& lc = l2::ctx();
+    std::vector<char> ht;
+    for (size_t a = 0; a < es.size(); ++a) {
+        size_t b = a + 1;
+        while (b < es.size() && es[b] == es[b - 1] + 1) ++b;
+        const size_t len = b - a;
+        ht.resize(len);
+        for (size_t u = 0; u < len; ++u) ht[u] = lc.at[(size_t) es[a + u]] >= 0 ? 1 : 0;
+        DevGuard on_card(cd.dev);
+        if (!on_card.ok ||
+            cudaMemcpy(cd.map + es[a], ht.data(), len, cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+        a = b - 1;
+    }
+    return true;
+}
+
+bool host_idle() {
+    S& g = s();
+    if (!g.on || g.dead || !g.started) return false;   // no worker to be idle: a trade would move rows nobody read
+    for (int t = 0; t < NCARD; ++t) {
+        const Card& cd = g.card[t];
+        if (!cd.box) continue;
+        // the host worker's own asked / answered pair, read the way the manager reads it. While the two differ, a
+        // window is either still being served from page-locked RAM or has not been picked up, and either way its
+        // worker may be reading the very row a trade is about to hand over.
+        const CpuMoeBox* hb = cd.box;
+        const unsigned long long asked = *(volatile const unsigned long long*) &hb->req_seq;
+        const unsigned long long done = *(volatile const unsigned long long*) &hb->done_seq;
+        if (asked != done) return false;
+    }
+    return true;
 }
 
 const char* map(int card) { return card >= 0 && card < NCARD ? s().card[card].map : nullptr; }

@@ -28,30 +28,52 @@
 
 ## This fork: Strata-tp
 
-This tree is a machine-specific fork of [Strata](https://github.com/Niko1221/Strata). Every added
-behaviour sits behind a switch that is off by default, so a plain install still behaves exactly like
-upstream. The engine diff, the check scripts and these notes are written by AI; what a human did was
-run the commands and collect the measured numbers.
+This tree adds a **generic multi-GPU / mixed-GPU tensor-parallel extension** to
+[Strata](https://github.com/Niko1221/Strata), and nothing in it is tied to one machine. After a
+`git clone`, `./scripts/tp/install.sh` reads the GPUs, CUDA, RAM and memlock limit of whatever box it
+landed on, picks the build target and writes an editable `strata-tp.conf`. Every added behaviour sits
+behind a switch that is off by default, so a plain install behaves exactly like upstream. The engine
+diff, the installer, the check scripts and these notes are written by AI; what a human did was run the
+commands and collect the measured numbers.
 
-**How it differs from upstream**
+**Quick start (three commands)**
 
-- **Turing (`sm_75`) tensor parallel over NVLink** - aimed at two modded RTX 2080 Ti 22 GB cards hung off
-  OCuLink (PCIe Gen3 x4): a custom NVLink P2P direct exchange, RCCL, and a CPU hybrid TP path that waits in
-  `futex park` instead of spinning on the GPU.
-- **A third, different GPU as the L2 expert tier (RTX 5070 / `sm_120`)** - Prefill is computed on the 5070 with
-  the `sm_120 HMMA.16816` streaming GEMM and fp16 addends (10K-class cold **1,418-1,432 tok/s**, `tier compute`
-  about 1,912 -> 279 ms); Decode classifies each MoE round once in the router into L1 / L2 / L3 and the arena
-  half is answered on the 5070; a short Prefill pass hands only its resident experts to the tier
-  (**5 tok fixed 509 ms -> 300 ms**).
-- **The Host pinned RAM copy of the arena comes back (`FNX_L2_DROP_HOST=1|2`)** - the page-locked Host originals of
-  the experts resident in the 5070 arena are returned after load, one layer at a time, so the peak stays flat
-  (**5.14-5.26 GiB returned**); on the 8010 production host `shared` fell 25 -> 20 GiB and `available` rose
-  10 -> 20 GiB. A tail pass too short to stream falls back onto the tier instead of reading a returned copy, and
-  that is what lets `MLOCK_MAX_GIB=10` fit inside 64 GB of RAM.
-- **The defaults do not move** - every added knob is off by default (and is not exported at all when the L2 tier
-  is absent), so upstream behaviour and the plain 2-card numbers stand unless a config asks for them.
+```bash
+git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
+./scripts/tp/install.sh     # diagnose the box -> write strata-tp.conf -> build the engine -> make a venv
+nano strata-tp.conf         # point MODEL / MTP / TOKENIZER / PACK at your own paths
+./scripts/tp/run.sh         # preflight -> put limits on the process group -> start the server
+```
 
-Switch table and measured history: [`README_tp_opt.en.md`](README_tp_opt.en.md) (English),
+**What the extension adds**
+
+- **Tensor parallel across NVIDIA GPUs of any generation** - the cards, their arch and the build target come
+  from `nvidia-smi`, not from a hardwired model name: a custom P2P direct exchange over NVLink, RCCL (found on
+  standard paths, in conda or in pip's `nvidia-nccl-cu*`), and a CPU hybrid TP path that waits in `futex park`
+  instead of spinning on the GPU.
+- **A spare card as the L2 expert tier (hierarchical L1 + L2)** - with two like GPUs carrying TP, a third one
+  of another generation is cut off for experts only: Prefill addends and the Decode arena share are computed
+  there. The third card computes Prefill addends with its own width (`sm_120 HMMA.16816`). Measured on a
+  reference box of two modded RTX 2080 Ti 22 GB (`sm_75`) plus one RTX 5070 (`sm_120`): 10K-class cold **1,418-1,445 tok/s**, `tier compute` about 1,912 -> 279 ms, and a short Prefill pass hands
+  only its resident experts to the tier (**5 tok fixed 509 ms -> 300 ms**).
+- **The Host pinned RAM copy of the arena comes back (`FNX_L2_DROP_HOST=1|2`)** - the page-locked Host
+  originals of the experts resident in the tier are returned after load, one layer at a time, so the peak stays
+  flat (**5.14-5.26 GiB returned**, `shared` down 5 GiB and `available` up 10 GiB on the production host). A
+  tail pass too short to stream falls back onto the tier instead of reading a returned copy, and that is what
+  lets `MLOCK_MAX_GIB=10` fit inside 64 GB of RAM.
+- **Two more expert swaps in flight (`FNX_L2_2Q`, Phase 10)** - the next swap is staged into the free window of
+  the round, so the card-to-card wait halves (`wait_l3` 1.96-2.90 ms -> 0.85-1.31 ms) and a commit costs
+  `commit_us = 0.28 ms` with `bad = 0`.
+- **A draft vocabulary that follows the language (`FNX_DYN_DRAFT`, Phase 11)** - the draft head rows are swapped
+  **in place inside the GPU** as the conversation changes language, with zero CUDA Graph recaptures
+  (`gather_us = 0.43 ms`, every row `verify=ok`). It works off the tokenizer `server.py` already loads, so GGUF,
+  safetensors and Strata packs are all covered. Combined on the reference box: **84.11 tok/s mean over 6 runs
+  (best 89.5)**.
+- **The defaults do not move** - every added knob is off by default (and is not exported at all when the feature
+  it drives is absent), so upstream behaviour and the plain single-card numbers stand unless a config asks for
+  them. Deleting `strata-tp.conf` is a complete uninstall.
+
+Full guide, switch table and measured history: [`README_tp_opt.en.md`](README_tp_opt.en.md) (English),
 [`README_tp_opt.md`](README_tp_opt.md) (Japanese).
 
 ## Models
@@ -73,11 +95,50 @@ We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where 
 </details>
 
 <details>
+<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+
+| Pack | Your RAM | Graphics card |
+| --- | --- | --- |
+| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
+| **SQ-96** | 96 GiB | 8 or 12 GiB |
+| **SQ-128** | 128 GiB | 8 or 12 GiB |
+
+The number in the name is the RAM the pack is made for.
+
+[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+
+</details>
+
+<details>
 <summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
 
 [Model guide and compatibility](docs/QWEN36.md).
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
+
+**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
+
+[Sizes and setup](docs/MODELS.md#ornith-15-35b-a3b).
+
+</details>
+
+<details>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
+
+| Provider | Choices |
+| --- | --- |
+| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
+| **GSQ-RCO** | IQ3\_S (11.43 GB) |
+| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+
+SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
+
+[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 
 </details>
 
@@ -96,7 +157,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.17-windows-x64-setup.exe` · `Strata-0.2.17-linux-x86_64.AppImage` · `Strata-0.2.17-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.23-windows-x64-setup.exe` · `Strata-0.2.23-linux-x86_64.AppImage` · `Strata-0.2.23-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
@@ -174,6 +235,15 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 [All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
 [Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+
+## Sponsors of Strata
+
+<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
+<p align="center">
+  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
+</p>
 
 ## Support Strata
 

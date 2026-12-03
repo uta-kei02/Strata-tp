@@ -45,6 +45,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/l2_sim_trace.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
 
@@ -104,7 +105,11 @@ Args parse_args(int argc, char** argv) {
             const std::string s = val();
             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
+#ifdef _WIN32
+            _putenv_s("FNX_ROPE_SCALE", s.c_str());
+#else
             ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
+#endif
         }
         else if (k == "--l2-gpu") envarg("FNX_L2_GPU");   // the spare card that holds the expert tier (src/l2_offload.hpp)
         else if (k == "--l2-gib") envarg("FNX_L2_GIB");
@@ -553,6 +558,9 @@ struct Server {
         return wrote;
     }
     void save_routes() {
+        // the edge of a response: the routing feed's writer threads park records in RAM between flushes, and a bench
+        // that kills this process never runs ~Engine. Off, that is one cached bool (l2_sim_trace.hpp).
+        fnx::l2sim::flush_pending();
         if (!trace_failed)
             if (const std::vector<unsigned> t = e.route_trace(traced); !t.empty()) {
                 const char* tpath = std::getenv("FNX_ROUTE_TRACE_FILE");
@@ -571,8 +579,38 @@ struct Server {
         // FNX_L2_DYN turns the same tallies on for its dry-run (engine.cu:280) without naming a file. Reading them is
         // the measurement; there is nothing to write until somebody names one, and std::string(nullptr) is no answer.
         if (!path) return;
+        // FNX_ROUTE_ALPHA (0..1, default 0 = off): blend this response's tally into the profile already on disk
+        // instead of replacing it, so a service that has been running for a while grows a placement that is its
+        // own workload's rather than the first prompt's. Zero is exactly the old behaviour: the file ends up as
+        // what this process counted, byte for byte. A file whose length is not this model's is not the same
+        // thing to blend - it says so once and writes the live tally alone.
+        std::vector<unsigned> out = v;
+        double alpha = 0.0;
+        try {
+            if (const char* a = std::getenv("FNX_ROUTE_ALPHA")) alpha = std::strtod(a, nullptr);
+        } catch (const std::exception&) {
+            alpha = 0.0;   // a malformed setting is nobody's measurement, and no reason to lose the tally
+        }
+        if (alpha > 0.0) {
+            if (alpha > 1.0) alpha = 1.0;
+            std::FILE* old = std::fopen(path, "rb");
+            if (old) {
+                std::vector<unsigned> prev(v.size());
+                const size_t got = std::fread(prev.data(), sizeof(unsigned), prev.size(), old);
+                const bool shut = std::fclose(old) == 0;
+                if (shut && got == prev.size()) {
+                    for (size_t i = 0; i < v.size(); ++i)
+                        out[i] = (unsigned) std::llround((double) prev[i] * (1.0 - alpha) + (double) v[i] * alpha);
+                } else {
+                    std::fprintf(stderr,
+                                 "sfnx: FNX_ROUTE_ALPHA: %s holds %zu entries, not %zu: this response wrote the"
+                                 " file alone%c",
+                                 path, got, v.size(), 10);
+                }
+            }
+        }
         const std::string tmp = std::string(path) + ".tmp";
-        if (!write_u32s(tmp.c_str(), "wb", v) || std::rename(tmp.c_str(), path) != 0) {
+        if (!write_u32s(tmp.c_str(), "wb", out) || std::rename(tmp.c_str(), path) != 0) {
             std::fprintf(stderr, "sfnx: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
             count_failed = true;
         }

@@ -54,6 +54,21 @@ bool park(const int* idx, size_t n);
 // later. False: nothing was uploaded, and the tables still say what they said before.
 bool relayout();
 
+// patch_rows() / patch_map(): re-point one card at the n experts named by idx (entry numbers of [NL * NEXP])
+// without uploading a whole table. Both read l2::ctx().at[] as the truth, so the caller only says which entries a
+// between-rounds trade touched and never has to guess what the rows are now. rows first, map last, in exactly the
+// order relayout() publishes a re-lay: an expert's table has to lead to its new row before a map may send a pick
+// that reads it. Both walk idx as runs of neighbours, one copy per run, so a trade of a handful of experts stays a
+// handful of transfers. Neither waits for anything: call them only where every card, the tier worker and the host
+// workers already stand still. False: that card's tables are what they were, so the caller can put its own book back.
+bool patch_rows(int card, const int* idx, size_t n);
+bool patch_map(int card, const int* idx, size_t n);
+
+// host_idle(): is every card's host worker done with the last window it was given? The tier's own quiescent() only
+// watches the tier's counter pair, so a trade that also moves a page-locked RAM row needs this second pair (the host
+// worker's) as well. It never waits, and a caller that is not idle simply defers to the next boundary.
+bool host_idle();
+
 // the card's [NL * NEXP] pick map (1: the arena holds this expert, so the router may send a pick that missed the
 // card's slots there), in the card's own memory; null when the tier is off for it. Zeroing it at any moment is safe:
 // it only moves picks between the three lists, it can neither duplicate one nor drop one.

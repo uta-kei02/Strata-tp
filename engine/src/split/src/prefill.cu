@@ -1340,6 +1340,9 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    // what this prompt is written in. Nothing moves here - the frame moves at the next draft window's top, once the
+    // passes are done - so a prompt that needs no update changes nothing at all (dyn_draft.hpp).
+    dd_prompt(tokens, history_.empty());
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1505,6 +1508,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     struct L2PfPassGuard {
         ~L2PfPassGuard() { l2::pf::end_pass(); }
     } l2_pf_pass_guard;
+    // FNX_L2_2Q (l2_offload.hpp sec. M3-3): a pass re-plans the streamed slots and may re-lay the arena, so the
+    // between-rounds trader stands down for the whole of it. Declared after the guard above on purpose: destruction
+    // runs in reverse, so the trader goes quiet first and the tier's own pass ends last, whichever way this scope is
+    // left. prefill_begin() waits for the spare stream and hands back what it borrowed; nothing had been committed,
+    // so the placement is exactly what the last decode boundary left. With the knob unset both calls are one branch
+    // each, taken once per pass and never inside a layer.
+    struct L2Q2PassGuard {
+        L2Q2PassGuard() { l2::q2::prefill_begin(); }
+        ~L2Q2PassGuard() { l2::q2::prefill_end(); }
+    } l2_q2_pass_guard;
     if (staging) {
     each([&](int, CardBuf& b, const CardW& w, Pf& p) {
         ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");

@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "card_check.hpp"
+#include "dyn_draft.hpp"   // FNX_DYN_DRAFT: the draft head's re-chosen rows (dyn_draft_core.hpp decides them)
 #include "env.hpp"
 #include "expert_residency.hpp"
 #include "l2_offload.hpp"
@@ -15,11 +16,19 @@
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <sys/stat.h>
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -51,6 +60,7 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+#if !FNX_HOSTRING && !defined(_WIN32)
 // a card's PCI address in sysfs's spelling
 std::string card_bdf(int dev) {
     char bus[32];
@@ -101,6 +111,7 @@ void check_bar1(int dev, const std::string& bdf, const std::string& dir, const c
     if (bad) throw std::runtime_error("card " + std::to_string(dev) + ": cannot read " + path);
     require_bar1_covers(dev, bdf, prop.name, bar1_bytes(text, path), prop.totalGlobalMem, NCARD);
 }
+#endif
 // the Makefile passes the arch the kernels were compiled for (ARCH): a default here would let a card of another one
 // run them through the driver's PTX compiler unchecked
 #ifndef FNX_ARCH
@@ -1097,16 +1108,44 @@ struct MtpFiles {
     std::map<std::string, Tensor> t;
     void* base = nullptr;
     size_t size = 0;
+#ifdef _WIN32
+    void* hfile = nullptr;
+    void* hmap = nullptr;
+#endif
     std::vector<uint8_t> gate_b, up_b, down_b;   // the experts' blocks: [512][640][2560], [512][640][2560], [512][2560][640]
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
     explicit MtpFiles(const std::string& dir) {
+#ifdef _WIN32
+        HANDLE hf = CreateFileA((dir + "/dense.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
+        LARGE_INTEGER fsz{};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0) {
+            CloseHandle(hf);
+            throw std::runtime_error("mtp: cannot stat " + dir + "/dense.bin");
+        }
+        HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hm) {
+            CloseHandle(hf);
+            throw std::runtime_error("mtp: cannot map dense.bin");
+        }
+        base = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+        if (!base) {
+            CloseHandle(hm);
+            CloseHandle(hf);
+            throw std::runtime_error("mtp: cannot map dense.bin");
+        }
+        hfile = (void*) hf;
+        hmap = (void*) hm;
+        size = (size_t) fsz.QuadPart;
+#else
         const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
         size = (size_t) lseek(fd, 0, SEEK_END);
         base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
+#endif
         std::ifstream idx(dir + "/dense.txt");
         if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
         std::string line;
@@ -1140,7 +1179,15 @@ struct MtpFiles {
         std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
         views();
     }
-    ~MtpFiles() { if (base) munmap(base, size); }
+    ~MtpFiles() {
+#ifdef _WIN32
+        if (base) UnmapViewOfFile(base);
+        if (hmap) CloseHandle((HANDLE) hmap);
+        if (hfile && hfile != INVALID_HANDLE_VALUE) CloseHandle((HANDLE) hfile);
+#else
+        if (base) munmap(base, size);
+#endif
+    }
     const Tensor& operator[](const std::string& n) const {
         const auto it = t.find(n);
         if (it == t.end()) throw std::runtime_error("mtp: " + n + " is missing");
@@ -1327,6 +1374,53 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
+// The dynamic draft frame (FNX_DYN_DRAFT, dyn_draft.hpp). The draft head reads M_card rows of output.weight
+// and never more, so which ids those rows hold is a choice; here it is made once, at start-up, by the same policy that
+// will go on making it while the run answers (Engine::dd_boundary). Three things are decided together:
+//
+//   * the frame's size: M rows over every card, so ceil(M / NCARD) a card, fixed from here to the end of the process.
+//     A card holds m_card(c) = min(that, v1 - v0) rows, so a card whose slice is smaller than the frame is not asked
+//     for rows it does not have.
+//   * the ids: the policy chooses only inside [v0, v1), the rows this card's output slice actually holds, so a script
+//     that sits mostly on one card costs that card's rows and not the other's (dyn_draft_core.hpp's tiers).
+//   * the order: the head's row i is vocab[dv0 + i], and dv0 = the card's offset in the flat frame. That is the same
+//     relation mtp_attach builds draft_index_ from, so argmax's index, the penalties' indexes and the draft vocabulary
+//     all keep agreeing after a swap without a single extra table.
+//
+// The head is built with exactly those rows, which is why nothing about the captured graph moves: the row count, the
+// buffer and its pointers are the ones the capture saw. A run that does not set the knob gets null here and, with it,
+// the vocabulary file's own rows, split evenly: nothing else in this function runs.
+//
+// Fail-closed, and never fatal: no meta the engine can trust (no FNX_DYN_DRAFT_META, a GGUF with no tokenizer, a meta
+// for another vocabulary size), or a card range the meta does not cover, and the draft head is built as it always was,
+// with one line saying why. A measuring knob is not a reason a serving engine fails to start.
+std::shared_ptr<dd::Policy> mtp_dyn(const Model& m, std::vector<int>& vocab, std::vector<MtpCard>& cards) {
+    auto off = [](const std::string& why) {
+        if (!why.empty()) std::fprintf(stderr, "fnx: mtp: dyn_draft: off: %s%c", why.c_str(), 10);
+        return nullptr;
+    };
+    const dd::Knobs& k = dd::knobs();
+    if (!k.on) return off(k.note);   // the note carries a bad FNX_DYN_DRAFT_M, which is worth one line even though the default is off
+    dd::Meta meta;
+    std::string why;
+    const std::vector<std::string>* toks = m.g.has_tokens() ? &m.g.tokens() : nullptr;
+    if (!dd::resolve_meta(toks, vocab, m.vocab, meta, why)) return off(why);
+    dd::Cfg cfg;
+    cfg.M = (int) k.M;
+    std::vector<std::pair<int, int>> ranges((size_t) NCARD);
+    for (int c = 0; c < NCARD; ++c) ranges[(size_t) c] = {m.cards[c].v0, m.cards[c].v1};
+    auto p = std::make_shared<dd::Policy>();
+    if (!p->init(meta, cfg, ranges, vocab, why)) return off(why);
+    p->prime();   // the rows the draft head is about to load, named: no swap, because no byte has to move
+    if ((int) p->flat().size() <= 0) return off("the frame has no rows at all");
+    vocab.assign(p->flat().begin(), p->flat().end());
+    for (int c = 0; c < NCARD; ++c) {
+        cards[(size_t) c].dv0 = (int) p->offset(c);
+        cards[(size_t) c].dv1 = cards[(size_t) c].dv0 + p->m_card(c);
+    }
+    return p;
+}
+
 }  // namespace
 
 #if FNX_27B
@@ -1338,8 +1432,14 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     {
         std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
+#ifdef _WIN32
+        struct _stat64 stb{};
+        const int st_ok = _fstat64(_fileno(f), &stb);
+#else
         struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        const int st_ok = fstat(fileno(f), &stb);
+#endif
+        if (st_ok != 0 || stb.st_size % 4 != 0) {
             std::fclose(f);
             throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
         }
@@ -1356,11 +1456,14 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     }
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    dyn = mtp_dyn(m, vocab, cards);   // FNX_DYN_DRAFT: null and nothing moved unless the knob is on
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        if (!dyn) {
+            cards[c].dv0 = std::min((int) vocab.size(), c * step);
+            cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        }
         th.emplace_back([&, c] {
             try {
                 MtpCard& mc = cards[c];
@@ -1386,8 +1489,14 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
+#ifdef _WIN32
+        struct _stat64 stb{};
+        const int st_ok = _fstat64(_fileno(f), &stb);
+#else
         struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        const int st_ok = fstat(fileno(f), &stb);
+#endif
+        if (st_ok != 0 || stb.st_size % 4 != 0) {
             std::fclose(f);
             throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
         }
@@ -1405,9 +1514,12 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     const MtpFiles files(dir);
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    dyn = mtp_dyn(m, vocab, cards);   // FNX_DYN_DRAFT: null and nothing moved unless the knob is on
     for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        if (!dyn) {
+            cards[c].dv0 = std::min((int) vocab.size(), c * step);
+            cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        }
     }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
