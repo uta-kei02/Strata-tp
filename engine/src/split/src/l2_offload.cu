@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -344,6 +345,19 @@ struct St {
     int k = 0;
     size_t frame_bytes = 0;
     size_t lmax[(size_t) NCARD] = {};
+    // Every distinct expert row size a layer of this model asks a card for, smallest first, as arm() measures it
+    // from the same loop it takes lmax from. land_keep() (the header) reads the smallest so a tail no layer can use
+    // is not kept warm, and take_land() reads the rest so a small layer never eats the last row a bigger one holds.
+    std::array<std::vector<size_t>, (size_t) NCARD> shapes{};
+    // cls_need[shape][card]: the exact number of bytes one expert of that shape occupies on that card. A row a
+    // committed trade hands back is sized for the shape it came from; audit_tables() checks it against this.
+    std::vector<std::vector<size_t>> cls_need;
+    // FNX_L2_2Q_VERIFY only. The five tables a card reads for every expert, mirrored into page-locked scratch, and
+    // the rules each entry was already breaking when arm() first looked - the model's own arrangement, exempted from
+    // then on so a checking run does not stop the policy over a layout it did not make.
+    char* audit_pin[(size_t) NCARD] = {};
+    std::vector<std::vector<unsigned char>> audit_base;
+    int audit_said = 0;                 // a few lines at most: a broken table must not flood the log
     cudaStream_t cs = nullptr;                  // the tier's spare stream: phase A and the arena write
     cudaStream_t gst[(size_t) NCARD] = {};      // one per card, only for the four tables of a committed trade
     const char** ptab[(size_t) NCARD] = {};     // page-locked scratch for those tables
@@ -394,6 +408,153 @@ void report(St& g, const char* tail) {
                  g.do_verify ? "on" : "off", tail ? " " : "", tail ? tail : "");
 }
 
+// The five tables one card reads for every expert, mirrored into page-locked scratch. Read the way commit()'s step
+// (3) reads them - the card's own stream, waited once, standing in that card's context - so the audit sees the same
+// settled state the policy publishes from. This is FNX_L2_2Q_VERIFY's long check, so it is allowed to wait.
+// About 0.9 MiB a card, read once every kReportEvery rounds.
+bool audit_read(Model& m, St& g, int t) {
+    const CardW& cw = m.cards[(size_t) t];
+    const size_t nidx = (size_t) NL * NEXP;
+    if (!cw.ec.ep_gu || !cw.ec.ep_dn || !cw.ec.host_gu || !cw.ec.host_dn || !cw.ec.slot_of) return false;
+    if (!g.audit_pin[(size_t) t] || !g.gst[(size_t) t]) return false;
+    OnDevice on_card(cw.dev);
+    if (!on_card.ok) return false;
+    const size_t per = nidx * sizeof(char*);
+    char* pin = g.audit_pin[(size_t) t];
+    const void* src[(size_t) 5] = {cw.ec.ep_gu, cw.ec.ep_dn, cw.ec.host_gu, cw.ec.host_dn, cw.ec.slot_of};
+    const size_t len[(size_t) 5] = {per, per, per, per, nidx * sizeof(int)};
+    size_t off = 0;
+    for (int w = 0; w < 5; ++w) {
+        if (cudaMemcpyAsync(pin + off, src[w], len[w], cudaMemcpyDeviceToHost, g.gst[(size_t) t]) != cudaSuccess)
+            return false;
+        off += len[w];
+    }
+    if (cudaStreamSynchronize(g.gst[(size_t) t]) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+// What a card's tables claim, checked against the placement and against the ledger - all NL * NEXP entries of it,
+// not just the two experts this round's trade touched, because the fault a long run hit was an address nobody could
+// account for rather than a byte that disagreed. Four rules the tables have to satisfy:
+//
+//   nullpair  gate|up and down are one pair: one table may not name a place while the other names nothing.
+//   slotptr   an expert that holds a first-tier slot is read out of that slot, so its address must sit inside the
+//             pool's [s0, s0 + n) and be a whole number of slot_bytes from the pool's start.
+//   dnoff     the down slice begins dn_off after the gate|up slice - in a pool and in a page-locked row alike.
+//   homeless  the bytes a reader reaches have to be somewhere: a slot, an arena seat, or a page-locked row.
+//
+// plus the ledger's own shape: one entry per address, a free list of the entries that are really spare, and a size
+// a layer of this model could actually have asked for.
+//
+// A rule already broken when arm() looked is remembered and exempted for the rest of the run: that is the model's
+// own arrangement, not this policy's doing, and a knob that cried wolf at startup only gets switched off. Anything
+// new is one line, counted in the periodic report, and stops the policy - an address nobody can explain is the kind
+// that faults on the card a thousand rounds later. baseline is that first look: it records the exemptions and fails
+// nothing.
+void audit_tables(Model& m, Ctx& c, St& g, bool baseline) {
+    const size_t nidx = (size_t) NL * NEXP;
+    if (g.audit_base.size() < (size_t) NCARD) g.audit_base.resize((size_t) NCARD);
+    long long fresh = 0;
+    for (int t = 0; t < NCARD; ++t) {
+        const auto tcard = std::chrono::steady_clock::now();
+        const CardW& cw = m.cards[(size_t) t];
+        if (g.audit_base[(size_t) t].size() != nidx) g.audit_base[(size_t) t].assign(nidx, 0);
+        if (!audit_read(m, g, t)) {
+            std::fprintf(stderr, "fnx: l2: 2q: audit: card %d has no expert tables to audit%c", t, 10);
+            continue;
+        }
+        if (g.land.size() < (size_t) NCARD) continue;
+        const size_t per = nidx * sizeof(char*);
+        const char* pin = g.audit_pin[(size_t) t];
+        const char* const* gu = (const char* const*) (pin + 0 * per);
+        const char* const* dn = (const char* const*) (pin + 1 * per);
+        const char* const* hgu = (const char* const*) (pin + 2 * per);
+        const char* const* hdn = (const char* const*) (pin + 3 * per);
+        const int* slot = (const int*) (pin + 4 * per);
+        size_t exempt = 0;
+        long long newbad = 0;
+        for (size_t i = 0; i < nidx; ++i) {
+            const int l = (int) (i / (size_t) NEXP);
+            const int p = cw.ec.pool_of[l];
+            const bool pool_ok = p >= 0 && p < EC_POOLS && cw.ec.pool[p] && cw.ec.slot_bytes[p] > 0;
+            unsigned char mask = 0;
+            if ((gu[i] == nullptr) != (dn[i] == nullptr)) mask |= 1;
+            if ((hgu[i] == nullptr) != (hdn[i] == nullptr)) mask |= 2;
+            if (slot[i] >= 0) {
+                if (!pool_ok) mask |= 4;
+                else {
+                    const char* base = cw.ec.pool[p];
+                    const size_t sb = cw.ec.slot_bytes[p];
+                    const char* lo = base + (size_t) cw.ec.s0[p] * sb;
+                    const char* hi = base + (size_t) (cw.ec.s0[p] + cw.ec.n[p]) * sb;
+                    if (!gu[i] || gu[i] < lo || gu[i] >= hi || (size_t) (gu[i] - base) % sb != 0) mask |= 4;
+                }
+            }
+            if (pool_ok && gu[i] && dn[i] != gu[i] + cw.ec.dn_off[p]) mask |= 8;
+            if (slot[i] < 0 && (size_t) i < c.at.size() && c.at[i] < 0 && !hgu[i]) mask |= 16;
+            if (baseline) {
+                g.audit_base[(size_t) t][i] = mask;
+                if (mask) ++exempt;
+                continue;
+            }
+            mask &= (unsigned char) ~g.audit_base[(size_t) t][i];
+            if (!mask) continue;
+            ++newbad;
+            if (g.audit_said < 6) {
+                ++g.audit_said;
+                std::fprintf(stderr, "fnx: l2: 2q: audit: card %d layer %d expert %d slot %d rules=%d%c", t, l,
+                             (int) (i % (size_t) NEXP), slot[i], (int) mask, 10);
+            }
+        }
+        // The ledger: one entry per address, no two entries claiming part of one row, a free list that says exactly
+        // what is spare, and no entry sized for a shape this model never asked for.
+        const auto& v = g.land[(size_t) t];
+        std::vector<std::pair<unsigned long long, size_t>> span;
+        span.reserve(v.size());
+        std::vector<unsigned char> onlist(v.size(), 0);
+        size_t rows_free = 0, bad_size = 0, bad_free = 0, dup_free = 0, unlisted = 0;
+        double cap_all = 0.0;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (!v[i].raw || !v[i].cdev || v[i].cap == 0) ++bad_size;
+            else {
+                if (v[i].cls >= 0 && (size_t) v[i].cls < g.cls_need.size() &&
+                    v[i].cap != g.cls_need[(size_t) v[i].cls][(size_t) t]) ++bad_size;
+                span.push_back({(unsigned long long) v[i].raw, v[i].cap});
+                cap_all += (double) v[i].cap;
+            }
+            if (g.land_used[(size_t) t][i] == 0) ++rows_free;
+        }
+        for (size_t j = 0; j < g.free_land[(size_t) t].size(); ++j) {
+            const int i = g.free_land[(size_t) t][j];
+            if (i < 0 || (size_t) i >= v.size() || g.land_used[(size_t) t][(size_t) i]) ++bad_free;
+            else if (onlist[(size_t) i]++) ++dup_free;
+        }
+        for (size_t i = 0; i < v.size(); ++i)
+            if (g.land_used[(size_t) t][i] == 0 && !onlist[(size_t) i]) ++unlisted;
+        std::sort(span.begin(), span.end());
+        size_t overlap = 0;
+        for (size_t i = 1; i < span.size(); ++i)
+            if (span[i].first < span[i - 1].first + span[i - 1].second) ++overlap;
+        const double audit_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tcard).count();
+        std::fprintf(stderr,
+                     "fnx: l2: 2q: audit: card %d entries=%zu free=%zu bytes=%.1f MiB overlap=%zu bad_size=%zu "
+                     "free_list_bad=%zu exempt=%zu new_bad=%lld audit_us=%.0f%s\n",
+                     t, v.size(), rows_free, cap_all / 1048576.0, overlap, bad_size, bad_free + dup_free + unlisted,
+                     exempt, newbad, audit_us, baseline ? " (at arm)" : "");
+        if (!baseline) fresh += newbad + (long long) (overlap + bad_size + bad_free + dup_free + unlisted);
+    }
+    // One counted fault per audit, not one per card: the periodic line's bad= has to stay 0 while nothing is wrong,
+    // and an address nobody can explain is the kind that turns into an illegal access a thousand rounds later.
+    if (!baseline && fresh > 0) {
+        ++g.diag.verify_bad;
+        turn_off(g, "an audit of the tables a card reads found a pointer it cannot explain");
+    }
+}
+
 // Fold a whole batch on the card: zero every result pair, put every segment list up, launch the tier's own kernel
 // once per request, then wait for the lot exactly once. Doing it a trade at a time - which is what this did first -
 // costs four blocking calls per trade, and a checking run paid 70 ms for it. FNX_L2_2Q_VERIFY only, and the caller
@@ -429,8 +590,9 @@ void release_pair(St& g, const Pend& pe) {
     for (int t = 0; t < NCARD; ++t) give_land(g, t, pe.land[(size_t) t]);
 }
 
-// The ledger - take_frame / give_frame / take_land / give_land / hand_back_land / find_pend / settle_pend /
-// lay_row - lives in l2_q2_core.hpp, so the host-only check drives exactly the rules the cards run.
+// The ledger - take_frame / give_frame / take_land / give_land / hand_back_land / trim_land / land_keep /
+// land_owner / land_clash / find_pend / settle_pend / lay_row - lives in l2_q2_core.hpp, so the host-only check
+// drives exactly the rules the cards run.
 
 // the newcomer's host rows for one card, in the order the arena holds them. The same rule drop_host() and
 // relay_picks() use, so the bytes phase A reads are the bytes the arena row is meant to hold.
@@ -543,13 +705,31 @@ void do_arm(Model& m) {
     for (int l = 0; l < NL; ++l)
         if (g.lay[(size_t) l].need > fb) fb = g.lay[(size_t) l].need;
     if (fb == 0) bail("no layer of this model is described the way a one-for-one trade needs");
+    // What one expert of each shape costs on each card, so the ledger can tell a row that claims the wrong number
+    // of bytes from one that does not. The shape numbers came out of the loop above, in the order it made them.
+    g.cls_need.assign((size_t) group.size(), std::vector<size_t>((size_t) NCARD, 0));
+    for (int l = 0; l < NL; ++l) {
+        const int cid = g.cls[(size_t) l * (size_t) NEXP];
+        if (cid < 0 || (size_t) cid >= g.cls_need.size() || !g.lay[(size_t) l].ok) continue;
+        for (int t = 0; t < NCARD; ++t)
+            g.cls_need[(size_t) cid][(size_t) t] =
+                g.lay[(size_t) l].gs[(size_t) t] + g.lay[(size_t) l].ds[(size_t) t];
+    }
     for (int t = 0; t < NCARD && !bad; ++t) {
         size_t mx = 0;
+        std::vector<size_t> sh;
         for (int l = 0; l < NL; ++l) {
             const size_t one = g.lay[(size_t) l].gs[(size_t) t] + g.lay[(size_t) l].ds[(size_t) t];
             if (one > mx) mx = one;
+            if (one && std::find(sh.begin(), sh.end(), one) == sh.end()) sh.push_back(one);
         }
         g.lmax[(size_t) t] = mx;
+        // Ascending, keeping the largest kMaxShapes of them. The smallest is the tail floor land_keep() holds, and
+        // each shape above it is a row the ledger owes to a bigger layer (take_land(), the header). A model with
+        // more layouts than that still trades; the reserve just stops covering the shapes it had to drop.
+        std::sort(sh.begin(), sh.end());
+        if (sh.size() > (size_t) kMaxShapes) sh.erase(sh.begin(), sh.end() - (size_t) kMaxShapes);
+        g.shapes[(size_t) t] = sh;
         if (mx == 0) bail("a card has no expert row for the policy to hold in page-locked memory");
     }
     if (!bad) {
@@ -635,6 +815,27 @@ void do_arm(Model& m) {
         }
     }
 
+    // The checking knob's mirror of the five tables a card reads for every expert: a megabyte or so a card,
+    // page-locked so the card fills it in one pass of its own stream and the audit reads it with no second copy.
+    // Reserved here, once, so a boundary that starts checking never allocates - and never fails because it did.
+    if (!bad && g.do_verify) {
+        g.audit_base.assign((size_t) NCARD, std::vector<unsigned char>(nidx, 0));
+        for (int t = 0; t < NCARD && !bad; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            OnDevice on_card(cw.dev);
+            if (!on_card.ok) {
+                bail("a card would not answer while the policy reserved the scratch its checking knob asked for");
+                break;
+            }
+            const size_t bytes = nidx * (4 * sizeof(char*) + sizeof(int));
+            if (cudaHostAlloc((void**) &g.audit_pin[(size_t) t], bytes,
+                              cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                bail("a card has no page-locked room for the table audit the checking knob asked for");
+                break;
+            }
+        }
+    }
+
     if (!bad) {
         for (size_t i = 0; i < nidx; ++i)
             if (c.at[i] >= 0) g.scan.push_back((int) i);
@@ -662,6 +863,10 @@ void do_arm(Model& m) {
                      g.k, (double) g.k * (double) fb / 1048576.0,
                      (double) g.k * (double) (g.lmax[0] + g.lmax[1]) / 1048576.0, cf.hys, cf.min_heat,
                      dyn_mode() >= 2 ? " (the pass-boundary re-lay stands down)" : "");
+        // The first look at the tables, before this policy has moved a pointer of its own. Whatever a rule finds
+        // here is the model's own arrangement rather than this policy's doing, so it is recorded as an exemption
+        // and nothing fails: a knob that stopped the run at startup would only get switched off.
+        if (g.do_verify) audit_tables(m, c, g, true);
     } else
         turn_off(g, why);
 }
@@ -1034,6 +1239,21 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
                     why = "a trade's page-locked row went missing before it was published";
                     break;
                 }
+                // Phase A copies up to the end of this row, so the row has to be able to hold the bytes: a ledger
+                // entry that came back smaller than the shape it was lent for is caught here, on the host, where
+                // saying so costs no wait - not a thousand rounds later as a warp faulting on the card.
+                if (!ld.raw || ld.cap < gs_of(pe, t) + ds_of(pe, t)) {
+                    ok = false;
+                    why = "a trade's page-locked row is smaller than the bytes it must hold";
+                    break;
+                }
+                // Two entries claiming part of one page-locked row is the one ledger fault that would publish a
+                // real corruption, so the checking knob looks for it before a byte of the commit moves.
+                if (g.do_verify && land_clash(g, t, ld.raw, ld.cap, pe.land[(size_t) t])) {
+                    ok = false;
+                    why = "two trades claim part of the same page-locked row";
+                    break;
+                }
                 const size_t b = ((size_t) q * (size_t) NCARD + (size_t) t) * 8;
                 const size_t gs = gs_of(pe, t);
                 wput[b + 4] = 1;                                  // the newcomer gave its page-locked row away
@@ -1287,14 +1507,21 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
             const bool named = mv[i].old_host.size() >= (size_t) NCARD * 8 &&
                                mv[i].old_dev.size() >= (size_t) NCARD * 8;
             if (c.dropped && named) {
-                // The row that held the newcomer becomes the victim's home, under the shape the victim fits and
-                // with the capacity the loader gave the bytes it now holds: gs + ds of that layer on that card, the
-                // same two numbers host_pieces() just copied. That hand-over is the ledger's rule, l2_q2_core.hpp.
-                for (int t = 0; t < NCARD; ++t)
-                    hand_back_land(g, t, pe.land[(size_t) t],
-                                   const_cast<char*>(mv[i].old_host[(size_t) t * 8 + 4]),
-                                   const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]),
-                                   gs_of(pe, t) + ds_of(pe, t), pe.cls);
+                // The row that held the newcomer becomes the victim's home, sized by the same rule host_pieces()
+                // used to copy it: the two slices together when they sit together, otherwise only the block this one
+                // address names. arm() sizes a row for the largest layer on its card, so a smaller layer's commit
+                // must not hand back a spare claiming bytes nobody gave it - that is the row a later pick would
+                // copy past the end of. The answer is checked, because a row nobody can name is a row nobody may
+                // lend again; both cards are still handed back even after a miss, so the ledger stays consistent.
+                for (int t = 0; t < NCARD; ++t) {
+                    const char* hg = mv[i].old_host[(size_t) t * 8 + 4];
+                    const size_t gs = gs_of(pe, t), ds = ds_of(pe, t);
+                    const RowBytes rb = vacated_row(hg, mv[i].old_host[(size_t) t * 8 + 5], gs, ds);
+                    if (!hand_back_land(g, t, pe.land[(size_t) t], const_cast<char*>(hg),
+                                        const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]), rb.cap,
+                                        rb.whole ? pe.cls : -1))
+                        unnamed = true;
+                }
             } else if (c.dropped) {
                 // Nothing names the vacated row, so it stays borrowed instead of going back on the list: it is the
                 // victim's home now, and a spare that points at nothing would let a later pick stage bytes over a
@@ -1417,6 +1644,15 @@ void boundary(Model& m) {
     g.feed_host.drain(feed);
     g.core.end_window();
     if (!live_now) return;
+
+    // The long check of everything a card reads, at a standstill and once every kReportEvery rounds. It waits for
+    // the card, so it belongs here and not inside commit(): a checking run would otherwise pay a megabyte of
+    // read-back on every trade, and commit_us would stop meaning anything. The audit line lands just before the
+    // periodic line below, so the same window shows both.
+    if (g.do_verify && g.diag.rounds % kReportEvery == 0) {
+        audit_tables(m, c, g, false);
+        if (!g.ready.load(std::memory_order_seq_cst)) return;
+    }
 
     const int room = (int) g.free_fr.size();
     if (room > 0) {

@@ -396,28 +396,107 @@ void give_frame(G& g, int f) {
     }
 }
 
+// A split below this is not worth a ledger entry: no pick can use a sliver this small, and every round would walk
+// it for nothing. The rows arm() makes are far larger, so this floor only ever keeps dust out of the free list.
+constexpr size_t kLandDustBytes = 4096;
+
+// The smallest tail worth putting back on a card's free list: the smallest shape that card can be asked for
+// (g.lmin, which arm() measures from the model), because a tail under that fits no layer at all and every round
+// would walk it for nothing. The dust floor is only the answer for a card whose shapes were never measured.
+// Keeping lmin instead of a fixed page is also what stops a long run from bleeding: a cut that keeps the floor a
+// row was made for leaves the rest of the block on the list, where the next smaller shape can still use it.
+template <class G>
+size_t land_keep(const G& g, int t) {
+    size_t keep = kLandDustBytes;
+    if (t >= 0 && (size_t) t < g.shapes.size() && !g.shapes[(size_t) t].empty()) keep = g.shapes[(size_t) t].front();
+    return keep;
+}
+
+// Cut a borrowed row to the bytes this trade really holds, and put the rest back on the free list as a row of its
+// own - the same page-locked block, the same device name, an address that starts where the cut was made. Bytes are
+// neither invented nor lost: the head keeps exactly cap and the tail begins at raw + cap, so every address on the
+// card is named once and the card's total is what arm() and the loader gave it. A row must never claim more than
+// the bytes it holds, because phase A copies up to the end of it.
+template <class G>
+void trim_land(G& g, int t, int i, size_t cap, int cls, size_t keep) {
+    auto& v = g.land[(size_t) t];
+    if (i < 0 || (size_t) i >= v.size() || cap >= v[(size_t) i].cap) return;
+    const size_t spare = v[(size_t) i].cap - cap;
+    auto tail = v[(size_t) i];
+    v[(size_t) i].cap = cap;
+    v[(size_t) i].cls = cls;
+    if (!tail.raw || spare < keep) return;
+    tail.raw = tail.raw + cap;
+    if (tail.cdev) tail.cdev = tail.cdev + cap;
+    tail.cap = spare;
+    tail.cls = -1;                                  // it fits no shape the loader named, so any pick may have it
+    g.land[(size_t) t].push_back(tail);
+    g.land_used[(size_t) t].push_back(0);
+    g.free_land[(size_t) t].push_back((int) g.land[(size_t) t].size() - 1);
+}
+
 // A row of the right shape, big enough, and free. Prefer one that already fits this exact shape: the rows handed
 // over by committed trades are sized for the class they came from, and re-finding a general row every round would
 // strand them.
+//
+// How many distinct expert shapes the ledger reserves a row for on one card. A model has a handful at most (one
+// per distinct expert layout); arm() keeps the largest ones, so a model with more still trades and only loses
+// coverage of the shapes it dropped.
+constexpr int kMaxShapes = 16;
+
+// May a pick of `need` spend a free row of `cap` bytes? A row is worth what the largest shape it can hold is worth,
+// and the row a commit gives back is always sized for the shape that just committed - so the last row a bigger
+// shape could hold is worth more kept than spent. arm() sizes every row for the largest layer on its card, so
+// without this the small shapes ate all of them within a few dozen commits and the largest shape then failed every
+// pick for the rest of the run, no_land climbing with the round count while the pool still held plenty of bytes.
+// One row per shape stays behind for that shape; the rest trade freely, and a card with a single shape (the common
+// model) is never restricted at all.
+template <class G>
+bool land_spare(const G& g, int t, size_t need, size_t cap) {
+    const auto& sh = g.shapes[(size_t) t];
+    size_t serve = 0;
+    for (size_t s = 0; s < sh.size(); ++s)
+        if (sh[s] <= cap) serve = sh[s];
+    if (serve <= need) return true;                     // no bigger shape could hold these bytes anyway
+    const auto& v = g.land[(size_t) t];
+    const auto& fq = g.free_land[(size_t) t];
+    for (size_t seen = 0, q = 0; q < fq.size(); ++q) {
+        const int i = fq[q];
+        if (i < 0 || (size_t) i >= v.size() || g.land_used[(size_t) t][(size_t) i]) continue;
+        if (v[(size_t) i].cap >= serve && ++seen > 1) return true;
+    }
+    return false;
+}
+
+// The second pass is best-fit, and the row is cut to the need before it is handed over. arm() sizes every row for
+// the largest layer on its card (l2_offload.cu), while the layer that commits is usually a smaller one: under
+// first-fit a full-sized row went to a small shape, the commit sized it down to that shape, and the bytes in
+// between left the ledger for good. Over a long run that leak was the whole of no_land - 22,307 of them in 3,000
+// rounds - because the bigger shape classes were left with free rows too small to fit and called every pick a
+// failure, while the pool still had plenty of bytes on the list.
 template <class G>
 int take_land(G& g, int t, int cls, size_t need) {
-    const auto& v = g.land[(size_t) t];
+    auto& v = g.land[(size_t) t];
     auto& fq = g.free_land[(size_t) t];
-    // Two passes, not one: a row that already fits this exact shape first, then any row big enough. Locking the
-    // second pass to the same class stranded the pool - a committed row comes back sized and classed for the shape
-    // it came from, so one busy class can hold every row while another class calls it a failure.
     for (int pass = 0; pass < 2; ++pass) {
         const bool exact = pass == 0;
+        size_t best = (size_t) -1;
         for (size_t pick = 0; pick < fq.size(); ++pick) {
             const int i = fq[pick];
             if (i < 0 || (size_t) i >= v.size() || g.land_used[(size_t) t][(size_t) i]) continue;
-            if (v[(size_t) i].cap < need) continue;
+            const size_t cap = v[(size_t) i].cap;
+            if (cap < need) continue;
             if (exact != (v[(size_t) i].cls == cls)) continue;
-            fq[pick] = fq.back();
-            fq.pop_back();
-            g.land_used[(size_t) t][(size_t) i] = 1;
-            return i;
+            if (!exact && !land_spare(g, t, need, cap)) continue;
+            if (best == (size_t) -1 || cap < v[best].cap) best = pick;
         }
+        if (best == (size_t) -1) continue;
+        const int i = fq[best];
+        fq[best] = fq.back();
+        fq.pop_back();
+        g.land_used[(size_t) t][(size_t) i] = 1;
+        trim_land(g, t, i, need, cls, land_keep(g, t));
+        return i;
     }
     return -1;
 }
@@ -431,24 +510,92 @@ void give_land(G& g, int t, int i) {
     }
 }
 
-// The hand-over of a committed trade: the row that held the newcomer's slice does not go back to the free list, it
-// becomes the victim's home in RAM under the shape the victim fits, and the row the newcomer came out of takes its
-// place. cap is what those bytes really are - the two slices of the expert the newcomer left behind, the size the
-// loader gave them and never more - because the rows arm() made are sized for the largest layer on the card while
-// a smaller layer may be the one that commits, and a row that claims more bytes than it holds lets a later pick
-// copy past the end of it. The row itself stays marked borrowed, because it is now somebody's home rather than a
-// spare; the row coming back goes on its card's free list. A pool that hands the model one row per commit is empty
-// after k commits, and that is the second half of why no_land only ever grew.
+// Which entry, if any, already names these bytes on this card - borrowed or free. A row is spare exactly once, so a
+// second name for one address is a corruption: two trades stage over bytes an expert is still reading. The
+// hand-over used to append a name for the row the newcomer came out of without looking at the entry that row
+// already had, which is how one row ended up in two hands.
+template <class G>
+int land_owner(const G& g, int t, const void* raw) {
+    if (!raw || t < 0 || (size_t) t >= g.land.size()) return -1;
+    const auto& v = g.land[(size_t) t];
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[(size_t) i].raw && (const void*) v[(size_t) i].raw == raw) return (int) i;
+    return -1;
+}
+
+// Does any row of this card other than `skip` claim bytes that overlap [raw, raw + cap)? FNX_L2_2Q_VERIFY only:
+// the walk is over that card's rows, and two trades claiming part of one page-locked row is the one ledger fault
+// that would publish a real corruption, so it is stopped before a byte of it moves.
+template <class G>
+bool land_clash(const G& g, int t, const void* raw, size_t cap, int skip) {
+    if (!raw || cap == 0) return false;
+    const char* lo = (const char*) raw;
+    const char* hi = lo + cap;
+    const auto& v = g.land[(size_t) t];
+    for (size_t i = 0; i < v.size(); ++i) {
+        if ((int) i == skip || !v[(size_t) i].raw || v[(size_t) i].cap == 0) continue;
+        const char* o = v[(size_t) i].raw;
+        if (lo < o + v[(size_t) i].cap && o < hi) return true;
+    }
+    return false;
+}
+
+// How many bytes a vacated row really holds, in the ledger's words: the same rule host_pieces() uses when it
+// copies an expert's two slices into a row, so the row a trade hands back is sized by exactly the rule the copy
+// was made with. Both sides read one file, so the two can never drift. whole means the two slices sit together and
+// the row holds gs + ds; otherwise this address names only the gate|up block, and the rest is not this row's to
+// hand back.
+struct RowBytes {
+    size_t cap = 0;
+    bool whole = false;
+};
+
+template <class Ptr>
+RowBytes vacated_row(Ptr gu, Ptr dn, size_t gs, size_t ds) {
+    RowBytes r;
+    r.whole = gu && dn && dn == gu + gs;
+    r.cap = r.whole ? gs + ds : gs;
+    return r;
+}
+
+// The hand-over of a committed trade. The row that carried the victim down does not go back to the free list: it is
+// the victim's home in RAM now, so its entry stays borrowed for as long as the victim lives there. The row the
+// newcomer came out of is the one that becomes spare, and cap is what those bytes really are - the two slices of
+// the expert the newcomer left behind, the size the loader gave them and never more. arm()'s rows are sized for the
+// largest layer on the card while a smaller layer may be the one that commits, and a spare that claims more bytes
+// than it holds lets a later pick copy past the end of it.
+//
+// The spare joins the ledger through whoever already names it rather than under a new name: when an entry already
+// has these bytes it is released where it stands (and cut to cap if it claimed more), and only bytes the ledger
+// has never seen - a page-locked block the loader made - get a fresh entry. That is what keeps one address named
+// exactly once, so a commit neither grows the pool by one entry each time nor lends a row two experts still hold.
+// False means the hand-over could not be described at all; the caller stops the policy for the run rather than
+// guess at it, because a row nobody can name is a row nobody may lend again.
 template <class G, class Ptr>
-void hand_back_land(G& g, int t, int i, Ptr raw, Ptr cdev, size_t cap, int cls) {
-    auto back = g.land[(size_t) t][(size_t) i];
-    back.raw = raw;
-    back.cdev = cdev;
-    back.cap = cap;
-    back.cls = cls;
-    g.land[(size_t) t].push_back(back);
+bool hand_back_land(G& g, int t, int i, Ptr raw, Ptr cdev, size_t cap, int cls) {
+    if (t < 0 || (size_t) t >= g.land.size() || i < 0 || (size_t) i >= g.land[(size_t) t].size()) return false;
+    if (!raw || !cdev || cap == 0) return false;
+    const int own = land_owner(g, t, (const void*) raw);
+    if (own == i) return false;                                    // the staged row, standing in for itself
+    const size_t keep = land_keep(g, t);
+    if (own >= 0) {
+        if (!g.land_used[(size_t) t][(size_t) own]) return false;   // spare already: a second hand-over of one row
+        trim_land(g, t, own, cap, cls, keep);
+        auto& e = g.land[(size_t) t][(size_t) own];
+        e.cdev = cdev;                       // the card's own name for these bytes, the way this commit read it
+        g.land_used[(size_t) t][(size_t) own] = 0;
+        g.free_land[(size_t) t].push_back(own);
+        return true;
+    }
+    auto spare = g.land[(size_t) t][(size_t) i];                   // an entry of this card's shape, a new address
+    spare.raw = raw;
+    spare.cdev = cdev;
+    spare.cap = cap;
+    spare.cls = cls;
+    g.land[(size_t) t].push_back(spare);
     g.land_used[(size_t) t].push_back(0);
     g.free_land[(size_t) t].push_back((int) g.land[(size_t) t].size() - 1);
+    return true;
 }
 
 // Where a staged trade went. One entry per newcomer, so a commit finds its frame and its rows again by the number
