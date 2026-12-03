@@ -130,3 +130,10 @@ node_modules/
 /engine/strata-split-3-sm75
 /engine/strata-split-2
 /engine/strata-split-3
+
+# scripts/tp (the generic tensor-parallel launcher): what install.sh writes on THIS machine, never git
+# strata-tp.conf holds your model paths and your cards; .venv-tp is the python it made; the draft vocabulary
+# file is derived from your tokenizer at start-up and lives beside the engine log.
+/strata-tp.conf
+/.venv-tp/
+/dyn_draft_meta-*.bin
