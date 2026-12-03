@@ -339,25 +339,30 @@ fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_fra
 
 With `FNX_L2_2Q_VERIFY=1` there is also an audit of **the pointer tables a card reads**, once at `arm()` and
 then every 200 rounds. It waits for the card at a standstill, so it lands in `verify_us` and never in
-`commit_us` (`engine/src/split/src/l2_offload.cu:869` and `engine/src/split/src/l2_offload.cu:1648-1655`;
-the audit itself is `engine/src/split/src/l2_offload.cu:457`).
+`commit_us` (`engine/src/split/src/l2_offload.cu:874` and `engine/src/split/src/l2_offload.cu:1653-1660`;
+the audit itself is `engine/src/split/src/l2_offload.cu:458`).
 
 ```
-fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1180 (at arm)
-fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1204
+fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1180 (at arm)
+fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1204
 ```
 
 - `entries` / `free` / `bytes` size the pinned-row ledger. `overlap` counts addresses claimed by two entries,
   `bad_size` counts entries whose size is not one a layer of this model could have asked for, and
   `free_list_bad` sums a double-registered, missing or already-used index in the free list
-  (`engine/src/split/src/l2_offload.cu:512-540`).
-- The tables are checked against four rules (`engine/src/split/src/l2_offload.cu:441-447`): gate/up and down
+  (`engine/src/split/src/l2_offload.cu:517-545`).
+- The tables are checked against four rules (`engine/src/split/src/l2_offload.cu:443-448`): gate/up and down
   may not name a place on one side and nothing on the other; an expert holding a first-tier slot must be read
-  from inside that pool, a whole number of slot bytes from its start; the down slice must begin at its defined
-  offset after the gate/up slice; and no expert may be homeless (no slot, no arena seat, no page-locked row).
+  from **the row that slot owns**; the down slice must begin at its defined offset after the gate/up slice; and
+  no expert may be homeless (no slot, no arena seat, no page-locked row). Slot numbers count over every pool at
+  once while `pool[p]` is one separate array per pool, so the only address a table may hold is
+  `pool[p] + (slot - s0[p]) * slot_bytes[p]` - the place `engine/src/split/src/kernels.cu:1868` reads from.
+  Another row inside the same pool is a different expert's slot, so it is rejected.
 - `exempt` is what the first audit at `arm()` (the line ending ` (at arm)`) already found: that is the model's
-  own arrangement, so later audits do not count it (`engine/src/split/src/l2_offload.cu:452-456`). A `new_bad`
-  above zero means an address nobody can explain appeared after arm: one line is printed and 2Q stands down
+  own arrangement, so later audits do not count it (`engine/src/split/src/l2_offload.cu:453-457`). A check that
+  works leaves it at 0; a non-zero count means the audit was reading the wrong window, so suspect it before
+  believing `new_bad`. A `new_bad` above zero means an address nobody can explain appeared after arm: one line
+  is printed and 2Q stands down
   before publishing anything
   (`fnx: l2: 2q: off: an audit of the tables a card reads found a pointer it cannot explain`).
 

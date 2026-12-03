@@ -318,23 +318,27 @@ fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_fra
 
 `FNX_L2_2Q_VERIFY=1` のあいだは、照合に加えて **card が読む expert 表そのもの**の監査行が出ます。起動時
 （`arm()`）に 1 枚、その後は 200 ラウンドごとに 1 枚で、静止境界でカードを 1 回待つので `verify_us` 側の
-コストに計上されます（`engine/src/split/src/l2_offload.cu:869` と
-`engine/src/split/src/l2_offload.cu:1648-1655`、監査本体は `engine/src/split/src/l2_offload.cu:457`）。
+コストに計上されます（`engine/src/split/src/l2_offload.cu:874` と
+`engine/src/split/src/l2_offload.cu:1653-1660`、監査本体は `engine/src/split/src/l2_offload.cu:458`）。
 
 ```
-fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1180 (at arm)
-fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1204
+fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1180 (at arm)
+fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1204
 ```
 
 - `entries` / `free` / `bytes` は pinned 行の台帳の大きさです。`overlap` は 1 つの住所を 2 枚の entry が
   主張している件数、`bad_size` はこの model が頼り得る寸法と合わない entry、`free_list_bad` は free list の
   二重登録・存在しない index・使用済みへの登録をまとめた数です
-  （`engine/src/split/src/l2_offload.cu:512-540`）。
-- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:441-447`）。gate/up と down が片方だけ場所を
-  名乗っていないか、L1 slot を持つ expert の住所がその pool の範囲内で slot 寸法きっかりか、down が gate/up
-  に定義済みの offset だけ後ろで始まっているか、slot / arena / pinned のどれにも居ない expert が無いか。
+  （`engine/src/split/src/l2_offload.cu:517-545`）。
+- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:443-448`）。gate/up と down が片方だけ場所を
+  名乗っていないか、L1 slot を持つ expert の住所が **その slot の行そのもの**か、down が gate/up に定義済みの
+  offset だけ後ろで始まっているか、slot / arena / pinned のどれにも居ない expert が無いか。slot 番号は全 pool
+  通算で `pool[p]` は pool ごとの独立配列です（読む場所は `pool[p] + (slot - s0[p]) * slot_bytes[p]`、
+  `engine/src/split/src/kernels.cu:1868`）。なので同じ pool 内の別行を指していると弾けます。
 - `exempt` は `arm()` の初回監査（末尾が ` (at arm)` の行）が元から持っていた例外で、model 自身の並びなので
-  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:452-456`）。以降で `new_bad` が増えたら、
+  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:453-457`）。正しく検査できていれば 0 です
+  （0 でない数はその時点で検査側の窓の取り違えなので、`new_bad` を信じる前に疑ってください）。以降で
+  `new_bad` が増えたら、
   説明のつかない住所が新しく出たという意味です。1 行出て、2Q は publish せずに降ります
   （`fnx: l2: 2q: off: an audit of the tables a card reads found a pointer it cannot explain`）。
 

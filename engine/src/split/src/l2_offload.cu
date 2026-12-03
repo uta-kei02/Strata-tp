@@ -441,8 +441,9 @@ bool audit_read(Model& m, St& g, int t) {
 // account for rather than a byte that disagreed. Four rules the tables have to satisfy:
 //
 //   nullpair  gate|up and down are one pair: one table may not name a place while the other names nothing.
-//   slotptr   an expert that holds a first-tier slot is read out of that slot, so its address must sit inside the
-//             pool's [s0, s0 + n) and be a whole number of slot_bytes from the pool's start.
+//   slotptr   an expert that holds a first-tier slot is read out of that slot, and a slot number counts over every
+//             pool at once: the table may only hold pool[p] + (slot - s0[p]) * slot_bytes[p], the one row that slot
+//             owns. An address merely somewhere inside the pool is a different expert's slot.
 //   dnoff     the down slice begins dn_off after the gate|up slice - in a pool and in a page-locked row alike.
 //   homeless  the bytes a reader reaches have to be somewhere: a slot, an arena seat, or a page-locked row.
 //
@@ -488,9 +489,13 @@ void audit_tables(Model& m, Ctx& c, St& g, bool baseline) {
                 else {
                     const char* base = cw.ec.pool[p];
                     const size_t sb = cw.ec.slot_bytes[p];
-                    const char* lo = base + (size_t) cw.ec.s0[p] * sb;
-                    const char* hi = base + (size_t) (cw.ec.s0[p] + cw.ec.n[p]) * sb;
-                    if (!gu[i] || gu[i] < lo || gu[i] >= hi || (size_t) (gu[i] - base) % sb != 0) mask |= 4;
+                    // pool[p] is one array per pool, so its valid slots are [s0[p], s0[p] + n[p]) and the row of a
+                    // slot starts (slot - s0[p]) * sb into it - what the swap kernels do (kernels.cu:1868) and what
+                    // the tables therefore have to say. The old test asked only that the address be inside the pool
+                    // at a slot boundary, which counted the model's own arrangement as broken.
+                    const int first = cw.ec.s0[p];
+                    if (slot[i] < first || slot[i] >= first + cw.ec.n[p]) mask |= 4;
+                    else if (gu[i] != base + (size_t) (slot[i] - first) * sb) mask |= 4;
                 }
             }
             if (pool_ok && gu[i] && dn[i] != gu[i] + cw.ec.dn_off[p]) mask |= 8;
