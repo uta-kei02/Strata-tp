@@ -274,8 +274,32 @@ TP = 2080 Ti 2 枚・L2 = 5070、`FNX_L2_PF=1 FNX_L2_DEC=1 FNX_L2_2Q=1 FNX_DYN_D
 `wait_l3`（card 間交換の待ち）は 2Q 導入で 1.96〜2.90 ms → 0.85〜1.31 ms へ半減しました。上の 84.11 tok/s は
 この 2Q + dyn_draft の combined で出した値です。
 
-上の数値は **`FNX_L2_2Q=1` を入れた構成**の実測です。本番推奨の `L2_2Q=0`（`FNX_L2_DYN=2` だけ）で同じベンチを
-回した値は未実測なので載せていません。on / off の切り分けは `run.sh --dry-run` が展開する env で確認できます。
+上の 84.11 tok/s は 2Q と dyn_draft を初めて統合したときの値です。hardening を入れた `9a6c44e88` で、同じ
+6 スロットの日本語固定ベンチを測り直しました（131K ctx / `MOE_WSHARE=1` / `DYN_DRAFT=1`（`DYN_DRAFT_M=98304`）/
+`L2_DROP_HOST=2`、`FNX_L2_2Q_VERIFY=0`・`FNX_DEC_PROF=0`）。
+
+| 測定 | 推奨 `L2_2Q=0`（`FNX_L2_DYN=2`） | opt-in `L2_2Q=1`（`K=8`） |
+|---|---|---|
+| Decode（生成のみ、6 本平均） | **81.28 tok/s**（スロット最速 **87.4**） | **81.45 tok/s** |
+| Decode 1 ラウンド | 1.75 tok / **21.49 ms** | 1.78 tok / 21.85 ms |
+| Prefill（10K 級 cold） | **1,431.5 tok/s** | **1,449.1 tok/s** |
+| Prefill 固定オーバーヘッド（5 read） | **277.0 ms** | **249.0 ms** |
+| 2Q の commit | 発動せず（入替なし） | `bad = 0`・`commit_us = 233 µs` |
+| engine 由来 major fault | `+236` 回 | `+1,869` 回 |
+| `Xid` / segfault / OOM | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Decode 平均の差は 0.17 tok/s でほぼ同じです。`L2_2Q=1` は publish のたびに page-locked 行を回すため major fault
+が 8 倍近く多く（236 → 1,869 回）、Prefill 固定の 28 ms 得をするほど Decode が速くもなりません。なので **常用は
+`L2_2Q=0`、`L2_2Q=1` は自分の箱で `--l2-2q-verify 1` を通してから** という推奨は変わりません。on / off がどの env
+に展開されるかは `run.sh --dry-run` が見せます。
+
+### 修正後の全件監査（`L2_2Q=1` + `FNX_L2_2Q_VERIFY=1` + `FNX_DEC_PROF=1`）
+
+- `at arm` から `1800R` までの 10 回、両カードとも **`exempt = 0 / new_bad = 0 / overlap = 0 / bad_size = 0 /
+  free_list_bad = 0`**。`rules=4` の誤検知が消え、L1 重力スワップの新規昇格をもう退場させません
+- `committed = 579`・`bad = 0`・`commit_us = 260 µs`
+- dyn_draft は会話再利用ターンでの誤リセット 0 回（スワップ 7 回 → 4 回）。日本語の語彙枠を保ったままです
+- 監査と計装そのものを載せた構成で平均 **76.59 tok/s**、重い計測を外した後半は 81.0 tok/s
 
 ## 実測の経過（rev.15 / L2 tier）
 
@@ -297,6 +321,7 @@ TP = 2080 Ti 2 枚・L2 = 5070、`FNX_L2_PF=1 FNX_L2_DEC=1 FNX_L2_2Q=1 FNX_DYN_D
 | Phase 9（`cd0d903c6` まで） | - | - | expert 重みの 1 回展開共有・16 byte 語読み取り・q/k/v gate。既存カーネルの実体は新規追加のみで無変更 |
 | Phase 10（2Q） | 84.11 tok/s 側へ寄与 | `wait_l3` 半減 | `commit_us = 0.28 ms`・`bad = 0`。周期ログで `no_frame` / `no_piece` / `no_post` / `verify_us` を分離 |
 | Phase 11（`dyn_draft`） | 同上 | 言語が変わっても追従 | 初回 swap `29.3% -> 100.0%`、`gather_us = 0.43 ms`、全件 `verify=ok`、再キャプチャ 0 回 |
+| Hardening（`9a6c44e88`） | 1,431.5 tok/s（推奨 `L2_2Q=0`） | **81.28 tok/s / 21.49 ms** | slot 表の検査が「その slot の行」を読むようになった／page-locked 行は貸した寸法で返す／読み直した会話は言語を維持。全件監査 `exempt=0 / new_bad=0`・`bad=0`・Xid 0 |
 
 ## 診断ログの読み方
 

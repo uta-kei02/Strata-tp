@@ -294,9 +294,33 @@ box measured; a different box gives different numbers.
 `wait_l3` (the card-to-card exchange wait) halved with 2Q: 1.96-2.90 ms -> 0.85-1.31 ms. The
 84.11 tok/s above is what the 2Q + dyn_draft combination produced.
 
-Those numbers are for a shape **with `FNX_L2_2Q=1` in it**. The same benchmark with the recommended
-`L2_2Q=0` (only `FNX_L2_DYN=2`) has not been measured, so it is not listed here; `run.sh --dry-run` prints
-the env each shape expands to, which is how to tell them apart on your own box.
+The 84.11 tok/s above came from the first run with 2Q and dyn_draft combined. The same fixed six-slot
+Japanese bench, re-measured on `9a6c44e88` with the hardening in (a 131K context, `MOE_WSHARE=1`,
+`DYN_DRAFT=1` with `DYN_DRAFT_M=98304`, `L2_DROP_HOST=2`, `FNX_L2_2Q_VERIFY=0` and `FNX_DEC_PROF=0`):
+
+| Measurement | Recommended `L2_2Q=0` (`FNX_L2_DYN=2`) | Opt-in `L2_2Q=1` (`K=8`) |
+|---|---|---|
+| Decode (generation only, mean of 6) | **81.28 tok/s** (fastest slot **87.4**) | **81.45 tok/s** |
+| Decode, one round | 1.75 tok / **21.49 ms** | 1.78 tok / 21.85 ms |
+| Prefill (10K-class cold) | **1,431.5 tok/s** | **1,449.1 tok/s** |
+| Prefill fixed overhead (5 read) | **277.0 ms** | **249.0 ms** |
+| 2Q commit | not engaged (no trades) | `bad = 0`, `commit_us = 233 µs` |
+| engine major faults | `+236` | `+1,869` |
+| `Xid` / segfault / OOM | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The two Decode means differ by 0.17 tok/s. `L2_2Q=1` turns a page-locked row over on every publish, so it
+carries nearly eight times the major faults (236 -> 1,869), and the 28 ms it wins on the fixed Prefill part
+does not make Decode faster. The recommendation stands: **run `L2_2Q=0`, and switch `L2_2Q=1` on only after
+`--l2-2q-verify 1` passes on your own box**. `run.sh --dry-run` prints the env each shape expands to.
+
+### The full audit after the fixes (`L2_2Q=1` + `FNX_L2_2Q_VERIFY=1` + `FNX_DEC_PROF=1`)
+
+- Ten audits from `at arm` through `1800R`, both cards, every one of them **`exempt = 0 / new_bad = 0 /
+  overlap = 0 / bad_size = 0 / free_list_bad = 0`**: the `rules=4` false positive is gone, so a fresh
+  first-tier promotion is no longer retired.
+- `committed = 579`, `bad = 0`, `commit_us = 260 µs`.
+- `dyn_draft`: no reset on a reused conversation turn (swaps 7 -> 4), and the CJK vocabulary frame stayed.
+- **76.59 tok/s** with the audit and the instrumentation in place; 81.0 tok/s over the later runs.
 
 ## How the measurement progressed (rev.15 / L2 tier)
 
@@ -318,6 +342,7 @@ the env each shape expands to, which is how to tell them apart on your own box.
 | Phase 9 (through `cd0d903c6`) | - | - | share one expansion of an expert weight block, 16-byte word reads, the q/k/v gate; the bodies of the existing kernels were left untouched, only new code was added |
 | Phase 10 (2Q) | contributes to the 84.11 tok/s side | `wait_l3` halved | `commit_us = 0.28 ms`, `bad = 0`; the periodic line separates `no_frame` / `no_piece` / `no_post` / `verify_us` |
 | Phase 11 (`dyn_draft`) | as above | follows the language as it turns | first swap `29.3 % -> 100.0 %`, `gather_us = 0.43 ms`, every row `verify=ok`, zero recaptures |
+| Hardening (`9a6c44e88`) | 1,431.5 tok/s (recommended `L2_2Q=0`) | **81.28 tok/s / 21.49 ms** | the slot-table audit reads the one row a slot owns, a page-locked row goes back at the size that lent it, a reused read keeps its language; full audit `exempt=0 / new_bad=0`, `bad=0`, Xid 0 |
 
 ## Reading the diagnostics
 
