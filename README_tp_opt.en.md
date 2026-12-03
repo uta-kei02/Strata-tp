@@ -156,6 +156,23 @@ cgroup limits are charged on a `systemd-run --user` scope: `MemoryMax` / `CPUQuo
 Everything below is off by default, and with no `L2_GPU` in the config `run.sh` does not export
 `FNX_L2_*` at all.
 
+### The mix that has been running longest (recommended)
+
+| knob | value | how it is set |
+|---|---|---|
+| Phase 9 expert weight sharing | `MOE_WSHARE = 1` | the config file, or `--moe-wshare 1` |
+| arena re-lay on the L2 tier | `FNX_L2_DYN = 2` | there is no conf key: `export FNX_L2_DYN=2` in the shell that starts `run.sh` |
+| dynamic draft vocabulary | `DYN_DRAFT = 1`, `DYN_DRAFT_M = 98304` | the config file, or `--dyn-draft 1 --dyn-draft-m 98304` |
+| the second queue (2Q) | `L2_2Q = 0` (default) | opt-in only; see the Phase 10 section |
+
+`FNX_L2_DYN` has neither a conf key nor a `run.sh` flag (unset = the engine's own 0). To turn it on, export
+`FNX_L2_DYN=2` in the shell that starts `run.sh`: the launcher does not scrub the environment before it execs,
+so it reaches the engine. `2` swaps the arena one seat for one seat at the L2 pass boundary, and with
+`L2_DROP_HOST = 2` it is what carries a 131K context inside the frame.
+
+Verify `L2_2Q` only when you turn it on (`--l2-2q 1 --l2-2q-verify 1`); the measured caveat sits in the
+Phase 10 section below.
+
 ### L2 tier (the expert slot on a third card)
 
 | What it does | env | default |
@@ -189,14 +206,31 @@ Everything below is off by default, and with no `L2_GPU` in the config `run.sh` 
 
 | What it does | env | default |
 |---|---|---|
-| stage the next expert swap into the free window of the round | `FNX_L2_2Q` | 0 (off is one branch, no extra memory) |
+| stage the next expert swap into the free window of the round | `FNX_L2_2Q` | 0 (**opt-in**; off is one branch, no extra memory) |
 | rounds in flight at once (frame depth K, 1..16) | `FNX_L2_2Q_K` | 8 |
 | temperature ratio a newcomer must beat to take an old seat | `FNX_L2_2Q_HYS` | 2.0 |
 | absolute heat needed to be promoted (never move an expert named once) | `FNX_L2_2Q_MIN_HEAT` | 4.0 |
-| check that the bytes that reached the arena are the bytes that were sent (mismatch = permanent stop) | `FNX_L2_2Q_VERIFY` | 0 (diagnostics) |
+| check that the bytes that reached the arena are the bytes that were sent, and audit the pointer tables a card reads (mismatch = permanent stop) | `FNX_L2_2Q_VERIFY` | 0 (diagnostics; **start it at 1 whenever you enable 2Q**) |
 | interpolate the route ledger towards recent rounds | `FNX_ROUTE_ALPHA` | 0.0 |
 
 With no `L2_GPU` in the config, `FNX_L2_2Q` does nothing (`run.sh` warns once and drops it).
+
+**`L2_2Q` is an opt-in experiment.** The recommendation is to leave it off, and when you do turn it on, run
+`--l2-2q 1 --l2-2q-verify 1` first and check that the periodic line reports `bad=0` with `commit_us < 1 ms`
+and that the audit line reports `new_bad=0` / `overlap=0` / `bad_size=0` / `free_list_bad=0` (see the
+"Reading the diagnostics" section below).
+
+Here is what one box measured. Under production-like settings (`L2_DROP_HOST=2` / `FNX_SWAP_SLOTS=256` / 131K
+context / `FNX_L2_2Q_K=8` / `VERIFY=0`), a long run with 2Q on hit `Xid 13 (Out Of Range Address)` **once**, during
+Decode after 3,000 rounds (`committed=1016`, `no_land=22307`). After switching the same box back to
+`L2_2Q=0` (`FNX_L2_DYN=2` only) it produced 11,732 tokens in a row with no Xid at all. The flood of `no_land`
+had a real cause in the pinned-row ledger: spare rows that should have gone back to a large class were handed
+to a small one, trimmed, and appended again under another name, so the large class starved for the rest of the
+run and one address could carry two free entries. The allocator now takes best fit and hands every row back at
+the size that lent it, and with `VERIFY=1` the audit walks every pointer a card reads (layer x expert: 48 x 512
+= 24,576 entries per card in the default build). `Xid 13` itself is printed by the driver, so all the engine
+can do is find an address it cannot explain **before publishing** and stand 2Q down. Judge a long run with 2Q
+on only after this audit has been seen printing zeros.
 
 ### Phase 11: dynamic draft vocabulary (`dyn_draft`)
 
@@ -260,6 +294,10 @@ box measured; a different box gives different numbers.
 `wait_l3` (the card-to-card exchange wait) halved with 2Q: 1.96-2.90 ms -> 0.85-1.31 ms. The
 84.11 tok/s above is what the 2Q + dyn_draft combination produced.
 
+Those numbers are for a shape **with `FNX_L2_2Q=1` in it**. The same benchmark with the recommended
+`L2_2Q=0` (only `FNX_L2_DYN=2`) has not been measured, so it is not listed here; `run.sh --dry-run` prints
+the env each shape expands to, which is how to tell them apart on your own box.
+
 ## How the measurement progressed (rev.15 / L2 tier)
 
 | Phase | 10K-class cold Prefill | Decode | Content |
@@ -299,6 +337,30 @@ fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_fra
 - Once `bad` is 1 or more, the mismatched bytes are reported on one line and 2Q is given up for
   the rest of the run (`fnx: l2: 2q: off: ...`).
 
+With `FNX_L2_2Q_VERIFY=1` there is also an audit of **the pointer tables a card reads**, once at `arm()` and
+then every 200 rounds. It waits for the card at a standstill, so it lands in `verify_us` and never in
+`commit_us` (`engine/src/split/src/l2_offload.cu:869` and `engine/src/split/src/l2_offload.cu:1648-1655`;
+the audit itself is `engine/src/split/src/l2_offload.cu:457`).
+
+```
+fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1180 (at arm)
+fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1204
+```
+
+- `entries` / `free` / `bytes` size the pinned-row ledger. `overlap` counts addresses claimed by two entries,
+  `bad_size` counts entries whose size is not one a layer of this model could have asked for, and
+  `free_list_bad` sums a double-registered, missing or already-used index in the free list
+  (`engine/src/split/src/l2_offload.cu:512-540`).
+- The tables are checked against four rules (`engine/src/split/src/l2_offload.cu:441-447`): gate/up and down
+  may not name a place on one side and nothing on the other; an expert holding a first-tier slot must be read
+  from inside that pool, a whole number of slot bytes from its start; the down slice must begin at its defined
+  offset after the gate/up slice; and no expert may be homeless (no slot, no arena seat, no page-locked row).
+- `exempt` is what the first audit at `arm()` (the line ending ` (at arm)`) already found: that is the model's
+  own arrangement, so later audits do not count it (`engine/src/split/src/l2_offload.cu:452-456`). A `new_bad`
+  above zero means an address nobody can explain appeared after arm: one line is printed and 2Q stands down
+  before publishing anything
+  (`fnx: l2: 2q: off: an audit of the tables a card reads found a pointer it cannot explain`).
+
 The `dyn_draft` startup and swap lines (`engine/src/split/src/engine_common.cu:1535` and
 `engine/src/split/src/engine_common.cu:1752-1754`):
 
@@ -328,6 +390,12 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
 - **Not enough VRAM (`rc 61`)**: lower `VRAM_RESERVE`, or drop `DYN_DRAFT_M` to 49152 / 32768.
   `L2_GIB` / `L2_RESERVE_GIB` also adjust what the third card takes. `run.sh --check` measures the
   free VRAM per card and prints one line.
+- **`Xid 13 (Out Of Range Address)`**: this is printed by the driver, and it was seen once in a long production
+  run with 2Q on (measured note in the Phase 10 section). First move: drop `L2_2Q` (back to the default). To
+  tell the two shapes apart while keeping it on, add `--l2-2q-verify 1` and watch for `bad=0` and
+  `commit_us < 1 ms`, and for the audit line keeping `new_bad` / `overlap` / `bad_size` / `free_list_bad` at
+  zero. While the audit prints zeros the host-side ledger is fully explained; a driver-side fault is not
+  something the host can see.
 - **A box where no cgroup can be made**: leave `USE_CGROUP = auto` and it falls back to a soft cap
   by itself. With no `systemd-run --user` (container, cgroup v1, no user systemd) setting `on`
   stops it with `rc 4`.

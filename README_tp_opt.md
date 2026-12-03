@@ -143,6 +143,23 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 
 すべて既定 off、`L2_GPU` を指定しない構成では `FNX_L2_*` すら export しません。
 
+### 本番推奨（いちばん長く持ちこたえている組み合わせ）
+
+| 設定 | 値 | 入れ方 |
+|---|---|---|
+| Phase 9 の expert 重み共有 | `MOE_WSHARE = 1` | conf、または `--moe-wshare 1` |
+| L2 arena の動的入替 | `FNX_L2_DYN = 2` | conf キーは無い。起動するシェルで `export FNX_L2_DYN=2` |
+| 動的 Draft 語彙 | `DYN_DRAFT = 1`、`DYN_DRAFT_M = 98304` | conf、または `--dyn-draft 1 --dyn-draft-m 98304` |
+| 2 本目キュー（2Q） | `L2_2Q = 0`（既定） | on にするときだけ切り分ける。下記 Phase 10 の節 |
+
+`FNX_L2_DYN` には conf キーも `run.sh` の引数もありません（未設定 = engine 既定の 0）。効かせるには
+`run.sh` を起動するシェルで `export FNX_L2_DYN=2` してください（`run.sh` は environment を洗わずに exec する
+ので engine まで届きます）。`2` は L2 pass の境界で arena を 1 for 1 に置き換える設定で、`L2_DROP_HOST = 2` と
+組にして 131K ctx を枠に乗せている実戦値です。
+
+`L2_2Q` は on にするときだけ検証してください（`--l2-2q 1 --l2-2q-verify 1`）。実測の注意書きは Phase 10 の節に
+置いてあります。
+
 ### L2 tier（3 枚目の expert 枠）
 
 | 目的 | env | 既定 |
@@ -176,14 +193,29 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 
 | 目的 | env | 既定 |
 |---|---|---|
-| 次の expert 交換を round の空き窓に仕込む | `FNX_L2_2Q` | 0（off は分岐 1 本・追加メモリ 0） |
+| 次の expert 交換を round の空き窓に仕込む | `FNX_L2_2Q` | 0（**opt-in**。off は分岐 1 本・追加メモリ 0） |
 | 同時滞留させる round 数（frame 深さ K、1..16） | `FNX_L2_2Q_K` | 8 |
 | 新規参入が旧席を越えなければならない温度比 | `FNX_L2_2Q_HYS` | 2.0 |
 | 昇格に必要な絶対ヒート値（1 回しか名前の付かない expert で動かさない） | `FNX_L2_2Q_MIN_HEAT` | 4.0 |
-| arena に届いた byte が送った byte か照合（不一致は permanent stop） | `FNX_L2_2Q_VERIFY` | 0（診断用） |
+| arena に届いた byte が送った byte か照合し、card が読む expert 表も監査（不一致は permanent stop） | `FNX_L2_2Q_VERIFY` | 0（診断用。**2Q を有効化するときまず 1**） |
 | route 台帳を recent 側へ補間 | `FNX_ROUTE_ALPHA` | 0.0 |
 
 `L2_GPU` が無い構成では `FNX_L2_2Q` を渡しても効きません（`run.sh` が 1 行 warn して捨てます）。
+
+**`L2_2Q` は opt-in の実験機能です。** 本番推奨は既定 OFF のままで、入れるときはまず
+`--l2-2q 1 --l2-2q-verify 1` を回して、周期ログが `bad=0` と `commit_us < 1 ms`、監査行が `new_bad=0` /
+`overlap=0` / `bad_size=0` / `free_list_bad=0` であることを確認してください（読み方は「診断ログの読み方」）。
+
+参考環境の実測を残しておきます。本番相当の条件（`L2_DROP_HOST=2` / `FNX_SWAP_SLOTS=256` / 131K ctx / `FNX_L2_2Q_K=8` /
+`VERIFY=0`）で、2Q on の 3,000 ラウンド（`committed=1016`、`no_land=22307`）を抜けた後のデコード中に
+`Xid 13 (Out Of Range Address)` を 1 回踏みました。同じ箱で `L2_2Q=0`（`FNX_L2_DYN=2` のみ）へ戻した後は
+11,732 tok の連続生成を含めて Xid 0 です。当時の `no_land` 大量発生の真因は pinned 行の貸借台帳にありました
+（大きい class へ返すはずの余りを小さい class へ貸して縮め、別名で並べ直していたため、大きい class が永久に
+飢え、1 つの住所に free entry が 2 枚乗る経路もありました）。貸した寸法そのまま返す best-fit へ修正し、加えて
+`VERIFY=1` のあいだは card が読む expert 表の全件（layer x expert。既定ビルドでは 48 x 512 = 24,576 件 / card）
+を監査します。`Xid 13` そのものは GPU 側が出す例外印字なので、engine は host 側で説明のつかない住所を
+**publish 前に**検知して 2Q を下ろすまでしかできません。on を長期で回す判断は、この監査が 0 を出し続けることを
+確認した上でやってください。
 
 ### Phase 11: 動的 Draft 語彙（`dyn_draft`）
 
@@ -242,6 +274,9 @@ TP = 2080 Ti 2 枚・L2 = 5070、`FNX_L2_PF=1 FNX_L2_DEC=1 FNX_L2_2Q=1 FNX_DYN_D
 `wait_l3`（card 間交換の待ち）は 2Q 導入で 1.96〜2.90 ms → 0.85〜1.31 ms へ半減しました。上の 84.11 tok/s は
 この 2Q + dyn_draft の combined で出した値です。
 
+上の数値は **`FNX_L2_2Q=1` を入れた構成**の実測です。本番推奨の `L2_2Q=0`（`FNX_L2_DYN=2` だけ）で同じベンチを
+回した値は未実測なので載せていません。on / off の切り分けは `run.sh --dry-run` が展開する env で確認できます。
+
 ## 実測の経過（rev.15 / L2 tier）
 
 | フェーズ | 10K 級 cold Prefill | Decode | 内容 |
@@ -281,6 +316,28 @@ fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_fra
 - `bad` が 1 以上になったら、その byte が不一致だったことを 1 行出して、以降の run では 2Q を諦めます
   （`fnx: l2: 2q: off: ...`）。
 
+`FNX_L2_2Q_VERIFY=1` のあいだは、照合に加えて **card が読む expert 表そのもの**の監査行が出ます。起動時
+（`arm()`）に 1 枚、その後は 200 ラウンドごとに 1 枚で、静止境界でカードを 1 回待つので `verify_us` 側の
+コストに計上されます（`engine/src/split/src/l2_offload.cu:869` と
+`engine/src/split/src/l2_offload.cu:1648-1655`、監査本体は `engine/src/split/src/l2_offload.cu:457`）。
+
+```
+fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1180 (at arm)
+fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=3 new_bad=0 audit_us=1204
+```
+
+- `entries` / `free` / `bytes` は pinned 行の台帳の大きさです。`overlap` は 1 つの住所を 2 枚の entry が
+  主張している件数、`bad_size` はこの model が頼り得る寸法と合わない entry、`free_list_bad` は free list の
+  二重登録・存在しない index・使用済みへの登録をまとめた数です
+  （`engine/src/split/src/l2_offload.cu:512-540`）。
+- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:441-447`）。gate/up と down が片方だけ場所を
+  名乗っていないか、L1 slot を持つ expert の住所がその pool の範囲内で slot 寸法きっかりか、down が gate/up
+  に定義済みの offset だけ後ろで始まっているか、slot / arena / pinned のどれにも居ない expert が無いか。
+- `exempt` は `arm()` の初回監査（末尾が ` (at arm)` の行）が元から持っていた例外で、model 自身の並びなので
+  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:452-456`）。以降で `new_bad` が増えたら、
+  説明のつかない住所が新しく出たという意味です。1 行出て、2Q は publish せずに降ります
+  （`fnx: l2: 2q: off: an audit of the tables a card reads found a pointer it cannot explain`）。
+
 `dyn_draft` の起動時・swap 時ログ（`engine/src/split/src/engine_common.cu:1535` と
 `engine/src/split/src/engine_common.cu:1752-1754`）:
 
@@ -307,6 +364,11 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
 - **VRAM 不足（`rc 61`）**: `VRAM_RESERVE` を下げるか、`DYN_DRAFT_M` を 49152 / 32768 へ下げます。
   `L2_GIB` / `L2_RESERVE_GIB` で 3 枚目の取り分も調整できます。`run.sh --check` が card ごとの空きを実測して
   1 行で出します。
+- **`Xid 13 (Out Of Range Address)`**: GPU 側が出す例外印字で、2Q を on にした長時間の実運用で 1 回観測して
+  います（Phase 10 の節の実測記録）。第一の手当は `L2_2Q` を消すことです（既定に戻す）。on のまま切り分けたい
+  ときは `--l2-2q-verify 1` を添えて走り、`bad=0` と `commit_us < 1 ms`、そして監査行の `new_bad` /
+  `overlap` / `bad_size` / `free_list_bad` が 0 を保つかを見てください。監査が 0 を出し続けるなら host 側の
+  台帳は説明がついており、GPU 側の例外は host からは見えません。
 - **cgroup が作れない箱**: `USE_CGROUP = auto` のままにすると soft cap へ自動フォールバックします。
   `systemd-run --user` が無い（container、cgroup v1、user systemd 無し）環境で `on` にすると `rc 4` で止まります。
 - **memlock 上限と major fault**: `ulimit -l` が低いと expert 台帳を page-locked にできず、major fault が

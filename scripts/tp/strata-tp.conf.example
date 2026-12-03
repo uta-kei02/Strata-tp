@@ -6,6 +6,14 @@
 # are never exported, so the engine keeps its own code default and an ordinary run stays an upstream run.
 # Numbers only where a number is asked for. A "#" at the start of a line, and " # ..." after a value, are comments.
 
+# ---------------------------------------------------------------- the mix that has run longest (recommended)
+#   MOE_WSHARE = 1                     Phase 9: decode one expert weight block once per window
+#   DYN_DRAFT  = 1 with DYN_DRAFT_M = 98304  the draft frame follows the language while it answers
+#   FNX_L2_DYN = 2                     swap the L2 arena at the pass boundary. There is NO conf key and no
+#                                      run.sh flag for it: export FNX_L2_DYN=2 in the shell that starts
+#                                      scripts/tp/run.sh, which passes the environment through untouched.
+#   L2_2Q      = 0                     leave the second queue off until you have verified it (Phase 10 below).
+
 # ---------------------------------------------------------------- which model
 # Fill these three in. They are paths on your machine; nothing here is baked into the engine.
 MODEL       =                 # the GGUF to serve; for a split GGUF give the FIRST part (-00001-of-NNNNN)
@@ -72,7 +80,10 @@ RESERVE         = 0           # extra GiB kept off the ceiling for a second serv
 
 # ---------------------------------------------------------------- Phase 10: the second queue (2Q) on the L2 tier
 # Only read when an L2 tier exists. Off is one branch in the engine and no extra memory at all.
-#L2_2Q          = 0           # stage the next expert exchange in the round's idle window -> FNX_L2_2Q
+# Opt-in: this queue is still the experimental knob of the fork, and the recommended production mix above
+# leaves it at 0. When you do enable it, start with L2_2Q_VERIFY = 1 and check that the periodic line keeps
+# bad=0 with commit_us under 1 ms, and that the audit line keeps new_bad / overlap / bad_size at 0.
+#L2_2Q          = 0           # opt-in: stage the next expert exchange in the round's idle window -> FNX_L2_2Q
 #L2_2Q_K        = 8           # rounds in flight at once (frame depth K)        -> FNX_L2_2Q_K
 #L2_2Q_HYS      = 2.0         # hysteresis on the promotion score              -> FNX_L2_2Q_HYS
 #L2_2Q_MIN_HEAT = 4.0         # minimum heat before a pair is promoted         -> FNX_L2_2Q_MIN_HEAT
