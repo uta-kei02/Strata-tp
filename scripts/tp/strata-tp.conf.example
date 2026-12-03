@@ -1,0 +1,109 @@
+# scripts/tp/strata-tp.conf.example - template for strata-tp.conf (KEY = VALUE, one per line)
+#
+# scripts/tp/run.sh reads this file; scripts/tp/install.sh writes a filled copy of it for your box.
+# Precedence, highest first: command line argument > environment variable (STRATA_TP_*) > this file > built-in.
+# A line whose value is commented out is "not set", which is not the same as setting it to empty: unset knobs
+# are never exported, so the engine keeps its own code default and an ordinary run stays an upstream run.
+# Numbers only where a number is asked for. A "#" at the start of a line, and " # ..." after a value, are comments.
+
+# ---------------------------------------------------------------- which model
+# Fill these three in. They are paths on your machine; nothing here is baked into the engine.
+MODEL       =                 # the GGUF to serve; for a split GGUF give the FIRST part (-00001-of-NNNNN)
+MTP         =                 # the MTP draft directory (DIR/draft_vocab.bin is used from it). Empty = MTP off
+TOKENIZER   =                 # the tokenizer folder (tokenizer.json / vocab.json). Also feeds the draft vocabulary map
+PACK        =                 # the model folder: the display name, and the tokenizer when TOKENIZER is empty
+#DRAFT_VOCAB = en              # "en" = the tree's own vocabulary, "rt" = MTP/draft_vocab.bin, or a path of your own
+#MODEL_NAME  =                 # run config display name; default = the PACK folder name
+
+# ---------------------------------------------------------------- cards and port
+GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (2, 3, 4, 6 or 8 of them)
+#L2_GPU         =             # one more index, kept aside as the expert tier (L2). Commented out = no L2 tier
+#L2_GIB         =             # GiB the L2 tier may hold; empty = the engine sizes it from the free VRAM it finds
+#L2_RESERVE_GIB =             # GiB left free on the L2 card
+PORT            = 8080        # OpenAI-compatible endpoint port
+HOST            = 127.0.0.1   # 0.0.0.0 to answer the whole LAN
+USE_CGROUP      = auto        # auto | on | off. auto uses a systemd-run --user scope when one can be made,
+                              # and falls back to the engine's own soft caps when it cannot (no user systemd,
+                              # cgroup v1, a container). "on" refuses to start without a real cgroup.
+
+# ---------------------------------------------------------------- limits
+MEM_CAP_GIB     = 32          # memory ceiling for the process group [GiB] -> cgroup MemoryMax and FNX_RAM_LIMIT_GB
+CPU_PCT         = 50          # CPU ceiling [%] -> cgroup CPUQuota, and FNX_CPU_THREADS when no cgroup is in charge
+VRAM_PCT        = 100         # share of one card's MAX VRAM the resident experts may take [%] -> FNX_VRAM_PCT
+#VRAM_RESERVE   =             # GiB per card left for the KV cache and workspace -> FNX_VRAM_RESERVE_GIB.
+                              # unset = 15.2 GiB split over the cards (2 -> 7.60, 3 -> 5.07, 4 -> 3.80)
+#HOST_RAM_GIB   =             # GiB of expert tables the engine keeps in host RAM -> FNX_EXPERT_RAM_GIB. unset = derived
+MLOCK_MAX_GIB   = 8           # RLIMIT_MEMLOCK ceiling [GiB] for the weight tables (0 = leave ulimit alone)
+MEM_SWAP_MAX    = 8           # cgroup MemorySwapMax [GiB] - a per-swap ceiling, not RAM + swap; 0 = no swap
+OOMD_PREF       = avoid       # systemd-oomd preference for this scope: avoid | omit | none
+RESERVE         = 0           # extra GiB kept off the ceiling for a second server on the same box
+
+# ---------------------------------------------------------------- context and drafting
+#MAX_CTX        = 131072      # -> --max-context and FNX_MAX_CTX (the engine takes the smaller of the two)
+#SPEC           = 6           # speculative depth -> --spec
+#LOOKUP         = 15          # lookup window -> --lookup
+#CONVERSATION_CACHE_MIB = 4096   # conversation cache budget [MiB] -> --conversation-cache-mib
+#CONVERSATION_CACHE_SLOTS = 0    # conversations the cache may hold at once; 0 = no cap, eviction by MiB only (upstream)
+#DRAFTING       = mtp         # run config "drafting": mtp | dflash2 | auto
+#LAYER_SPLIT    = auto        # run config "layer_split": auto | off
+#VISION         = 0           # 1 = pass --vision to the engine (needs a strata-vision build)
+
+# ---------------------------------------------------------------- waiting and threads (tuning, all optional)
+#CPU_THREADS    =             # process-wide worker budget -> FNX_CPU_THREADS. unset = derived from CPU_PCT + quota
+                              # (CARDS + 2 CPUs stay free for the OS, the server and the CUDA threads)
+#WAIT_MODE      = park        # park = spin while inferring, futex park when idle. spin = spin then sleep, always
+#HOT_US         = 2000        # spin window before a worker parks [us]        -> FNX_TP_HOT_US
+#PARK_MS        = 50          # a parked worker's safety valve [ms]           -> FNX_TP_PARK_MS
+#IDLE_US        = 20000       # window for a wait with nothing to wake it     -> FNX_TP_IDLE_US
+#SPIN_PAUSES    = 20000       # spin window for WAIT_MODE=spin [pause steps]  -> FNX_TP_SPIN_PAUSES
+#SPIN_SLEEP_MS  = 1           # sleep after that window [ms], 0 = pure spin   -> FNX_TP_SLEEP_MS
+#WATCHDOG_S     = 300         # TP watchdog timeout [s]                      -> FNX_TP_WATCHDOG_S
+
+# ---------------------------------------------------------------- the L2 tier (Phase 1-3 of this fork)
+#L2_PF          = 1           # run the Prefill addends on the L2 card        -> FNX_L2_PF
+#L2_DEC        = 1           # answer the arena half of a Decode round on L2   -> FNX_L2_DEC
+#L2_DROP_HOST  = 0           # return the host page-locked originals the arena already holds (1 / 2) -> FNX_L2_DROP_HOST
+#L2_PF_TIMING  = 0           # one line per Prefill pass with the L2 card's own breakdown -> FNX_L2_PF_TIMING
+
+# ---------------------------------------------------------------- Phase 9: kernel-side sharing (all off by default)
+#MOE_WSHARE     = 0           # decode one expert weight block once per window  -> FNX_MOE_WSHARE
+#HC_W16         = 0           # hyper-connection down weights in 16 byte words  -> FNX_HC_W16
+#ATTN_QKV_FUSE  = 0           # one launch for a window's q / k / v            -> FNX_ATTN_QKV_FUSE
+
+# ---------------------------------------------------------------- Phase 10: the second queue (2Q) on the L2 tier
+# Only read when an L2 tier exists. Off is one branch in the engine and no extra memory at all.
+#L2_2Q          = 0           # stage the next expert exchange in the round's idle window -> FNX_L2_2Q
+#L2_2Q_K        = 8           # rounds in flight at once (frame depth K)        -> FNX_L2_2Q_K
+#L2_2Q_HYS      = 2.0         # hysteresis on the promotion score              -> FNX_L2_2Q_HYS
+#L2_2Q_MIN_HEAT = 4.0         # minimum heat before a pair is promoted         -> FNX_L2_2Q_MIN_HEAT
+#L2_2Q_VERIFY   = 0           # compare the bytes that reached the arena with the bytes that were sent
+                              # (1 costs a few ms per commit and prints verify_us; use it to prove a new setup)
+#ROUTE_ALPHA    = 0.0         # blend the route table towards recency          -> FNX_ROUTE_ALPHA
+
+# ---------------------------------------------------------------- Phase 11: a draft vocabulary that follows the script
+# The draft head has a fixed frame of M rows inside GPU memory; with this on, the engine swaps which rows
+# those are while it answers, once per card, from the scripts the prompt and the answer are written in.
+# Off by default. It never recaptures a CUDA graph and it does not care whether the weights came from
+# GGUF, safetensors or a Strata pack.
+#DYN_DRAFT      = 0           # 1 = follow the language automatically          -> FNX_DYN_DRAFT
+#DYN_DRAFT_M    = 49152       # total rows in the frame, 16384..131072; each card holds ceil(M / cards)
+                              # rows of its own id range, allocated at start-up and never moved again.
+                              # 98304 is the value measured to pay off on a 22 GiB card; lower it on a small card
+#DYN_DRAFT_VERIFY = 0         # check every swapped row against the vocabulary map -> FNX_DYN_DRAFT_VERIFY
+#DYN_DRAFT_META =             # the vocabulary classification file. Leave it unset: terminal/serve/server.py
+                              # writes one from the tokenizer it has already loaded, next to the engine log.
+
+# ---------------------------------------------------------------- measurement (quiet unless you ask)
+#DEC_STATS      = 0           # L1 / L2 / L3 split of a Decode window          -> FNX_DEC_STATS
+#DEC_PROF      = 0            # the GPU breakdown of one Decode window         -> FNX_DEC_PROF
+#ROUTE_TRACE   = 0            # dump a Decode round's expert picks (M = how many)  -> FNX_ROUTE_TRACE
+#PF_TIMING     = 0            # Prefill phases and the conversation cache cost  -> FNX_PF_TIMING
+
+# ---------------------------------------------------------------- where things come from
+#NCCL_LIB       =             # your own libnccl. unset = look for one, none = do not look (engine dlopens it)
+                              # (conda, a pip nvidia-nccl-cu* wheel, ldconfig, /usr/local/cuda/lib64) and, finding
+                              # nothing, lets the engine dlopen libnccl.so.2 by itself
+#EXE            =             # the split engine to run. unset = engine/strata-split-<cards>-sm<arch>, then
+                              # engine/strata-split-<cards>, then <build-dir>/src/split/strata-split-<cards>
+#BUILD_DIR      = build-tp    # a build tree install.sh left behind, used only when engine/ has nothing
+#RUN_JSON       =             # where the generated run config goes; default = <repo>/strata-tp.run.json (git-ignored)

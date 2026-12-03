@@ -28,30 +28,52 @@
 
 ## This fork: Strata-tp
 
-This tree is a machine-specific fork of [Strata](https://github.com/Niko1221/Strata). Every added
-behaviour sits behind a switch that is off by default, so a plain install still behaves exactly like
-upstream. The engine diff, the check scripts and these notes are written by AI; what a human did was
-run the commands and collect the measured numbers.
+This tree adds a **generic multi-GPU / mixed-GPU tensor-parallel extension** to
+[Strata](https://github.com/Niko1221/Strata), and nothing in it is tied to one machine. After a
+`git clone`, `./scripts/tp/install.sh` reads the GPUs, CUDA, RAM and memlock limit of whatever box it
+landed on, picks the build target and writes an editable `strata-tp.conf`. Every added behaviour sits
+behind a switch that is off by default, so a plain install behaves exactly like upstream. The engine
+diff, the installer, the check scripts and these notes are written by AI; what a human did was run the
+commands and collect the measured numbers.
 
-**How it differs from upstream**
+**Quick start (three commands)**
 
-- **Turing (`sm_75`) tensor parallel over NVLink** - aimed at two modded RTX 2080 Ti 22 GB cards hung off
-  OCuLink (PCIe Gen3 x4): a custom NVLink P2P direct exchange, RCCL, and a CPU hybrid TP path that waits in
-  `futex park` instead of spinning on the GPU.
-- **A third, different GPU as the L2 expert tier (RTX 5070 / `sm_120`)** - Prefill is computed on the 5070 with
-  the `sm_120 HMMA.16816` streaming GEMM and fp16 addends (10K-class cold **1,418-1,432 tok/s**, `tier compute`
-  about 1,912 -> 279 ms); Decode classifies each MoE round once in the router into L1 / L2 / L3 and the arena
-  half is answered on the 5070; a short Prefill pass hands only its resident experts to the tier
-  (**5 tok fixed 509 ms -> 300 ms**).
-- **The Host pinned RAM copy of the arena comes back (`FNX_L2_DROP_HOST=1|2`)** - the page-locked Host originals of
-  the experts resident in the 5070 arena are returned after load, one layer at a time, so the peak stays flat
-  (**5.14-5.26 GiB returned**); on the 8010 production host `shared` fell 25 -> 20 GiB and `available` rose
-  10 -> 20 GiB. A tail pass too short to stream falls back onto the tier instead of reading a returned copy, and
-  that is what lets `MLOCK_MAX_GIB=10` fit inside 64 GB of RAM.
-- **The defaults do not move** - every added knob is off by default (and is not exported at all when the L2 tier
-  is absent), so upstream behaviour and the plain 2-card numbers stand unless a config asks for them.
+```bash
+git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
+./scripts/tp/install.sh     # diagnose the box -> write strata-tp.conf -> build the engine -> make a venv
+nano strata-tp.conf         # point MODEL / MTP / TOKENIZER / PACK at your own paths
+./scripts/tp/run.sh         # preflight -> put limits on the process group -> start the server
+```
 
-Switch table and measured history: [`README_tp_opt.en.md`](README_tp_opt.en.md) (English),
+**What the extension adds**
+
+- **Tensor parallel across NVIDIA GPUs of any generation** - the cards, their arch and the build target come
+  from `nvidia-smi`, not from a hardwired model name: a custom P2P direct exchange over NVLink, RCCL (found on
+  standard paths, in conda or in pip's `nvidia-nccl-cu*`), and a CPU hybrid TP path that waits in `futex park`
+  instead of spinning on the GPU.
+- **A spare card as the L2 expert tier (hierarchical L1 + L2)** - with two like GPUs carrying TP, a third one
+  of another generation is cut off for experts only: Prefill addends and the Decode arena share are computed
+  there. The third card computes Prefill addends with its own width (`sm_120 HMMA.16816`). Measured on a
+  reference box of two modded RTX 2080 Ti 22 GB (`sm_75`) plus one RTX 5070 (`sm_120`): 10K-class cold **1,418-1,445 tok/s**, `tier compute` about 1,912 -> 279 ms, and a short Prefill pass hands
+  only its resident experts to the tier (**5 tok fixed 509 ms -> 300 ms**).
+- **The Host pinned RAM copy of the arena comes back (`FNX_L2_DROP_HOST=1|2`)** - the page-locked Host
+  originals of the experts resident in the tier are returned after load, one layer at a time, so the peak stays
+  flat (**5.14-5.26 GiB returned**, `shared` down 5 GiB and `available` up 10 GiB on the production host). A
+  tail pass too short to stream falls back onto the tier instead of reading a returned copy, and that is what
+  lets `MLOCK_MAX_GIB=10` fit inside 64 GB of RAM.
+- **Two more expert swaps in flight (`FNX_L2_2Q`, Phase 10)** - the next swap is staged into the free window of
+  the round, so the card-to-card wait halves (`wait_l3` 1.96-2.90 ms -> 0.85-1.31 ms) and a commit costs
+  `commit_us = 0.28 ms` with `bad = 0`.
+- **A draft vocabulary that follows the language (`FNX_DYN_DRAFT`, Phase 11)** - the draft head rows are swapped
+  **in place inside the GPU** as the conversation changes language, with zero CUDA Graph recaptures
+  (`gather_us = 0.43 ms`, every row `verify=ok`). It works off the tokenizer `server.py` already loads, so GGUF,
+  safetensors and Strata packs are all covered. Combined on the reference box: **84.11 tok/s mean over 6 runs
+  (best 89.5)**.
+- **The defaults do not move** - every added knob is off by default (and is not exported at all when the feature
+  it drives is absent), so upstream behaviour and the plain single-card numbers stand unless a config asks for
+  them. Deleting `strata-tp.conf` is a complete uninstall.
+
+Full guide, switch table and measured history: [`README_tp_opt.en.md`](README_tp_opt.en.md) (English),
 [`README_tp_opt.md`](README_tp_opt.md) (Japanese).
 
 ## Models

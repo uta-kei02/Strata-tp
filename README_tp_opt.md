@@ -1,111 +1,376 @@
-# Strata NVLink TP 最適化（rev.15 / 2080 Ti x2 + RTX 5070）
+# Strata テンソル並列 TP 拡張（マルチ GPU / 異種 GPU 対応）
 
-本家 Strata に手を入れずに、テンソル並列 2 枚（RTX 2080 Ti / sm_75）へ余剰 1 枚
-（RTX 5070 / sm_120）を **L2 = エキスパート専用枠**として足し、Prefill の Host 退避
-expert コピーを 5070 側の演算へ載せ替えた改造です。変更は `engine/src/split/src/`
-と `engine/src/tpopt/` に集約し、既定（L2 off）では rev.15-M1b と挙動が同一です。
+本家 Strata の既定挙動を 1 バイトも変えずに、2 枚以上への **テンソル並列（TP）** と、余力のある 3 枚目を
+**L2 = エキスパート専用枠**として足す階層化を実装した fork です。追加した挙動はすべて既定 off のスイッチの
+後ろにあり、設定が要求しない限り実行は本家と同じです。
 
-> **注記**: この strata-tp（strata-fork）は **100% AI** で書かれています（engine 側の差分・検証スクリプト・この README を
-> 含む。人が担当したのは実行コマンドと実測値の回収のみ）。
+機種名・固定ポート・特定のフォルダといった前提は外してあります。`git clone` のあと `./scripts/tp/install.sh`
+を 1 本実行するだけで、その箱の GPU・CUDA・メモリ容量・memlock 上限からビルド対象と設定ファイルを決めます。
+手順全体は [`scripts/tp/install.sh`](scripts/tp/install.sh) と [`scripts/tp/run.sh`](scripts/tp/run.sh) の中に
+あります（英語は [`README_tp_opt.en.md`](README_tp_opt.en.md)）。
+
+> **注記**: この strata-tp（strata fork）は **100% AI** です（engine 側の差分・インストーラ・検証スクリプト・
+> この README を含む。人が担当したのは実行コマンドと実測値の回収のみ）。
 
 | 項目 | 値 |
 |---|---|
 | 本家 base SHA | `3142b66b96e9c0e775e30f620b11b191a1427c2a`（main） |
-| 作業ブランチ | `feat/m3-2-dynamic-l2`（rev.15-M3-2 step 1。prev `feat/m3-1-l2-host-dedup`） |
+| 作業ブランチ | `feat/tp-generic-installer`（汎用インストーラと手順書）。engine 側の Phase 9-11 は `feat/tp-p11-dyn-draft` までで確定済み。L2 tier 側は `feat/m3-2-dynamic-l2`（rev.15-M3-2 step 1）までを同系統へ取り込み済みで、その前段が `feat/m3-1-l2-host-dedup` |
 | push 先（origin） | https://github.com/uta-kei02/Strata-tp.git |
 | 本家（upstream） | push 禁止（`git remote set-url --push upstream DISABLED`） |
-| 差分 | `git diff --binary 3142b66b9`（同梱の `patches/strata_tp_opt.patch` と同一内容） |
+| 差分 | `git diff --binary 3142b66b9` |
 
-## 成果（実測）
+## クイックスタート（3 コマンド）
 
-| フェーズ | 10K 級 cold Prefill | Decode | 内容 |
+```bash
+git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
+./scripts/tp/install.sh        # 箱を診断 → strata-tp.conf を生成 → engine をビルド → venv を作る
+nano strata-tp.conf            # MODEL / MTP / TOKENIZER / PACK の 4 行を自分のパスへ
+./scripts/tp/run.sh            # 事前検査 → プロセス群に上限を課す → サーバー起動
+```
+
+モデルロードに数分かかります。ポートが 200 を返しはじめれば準備完了です。
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
+```
+
+ビルド前・起動前に中身だけ見たいときの定番です。
+
+```bash
+./scripts/tp/install.sh --check     # 診断のみ。何も書き込まず、何もビルドしない
+./scripts/tp/install.sh --dry-run   # 診断＋実際に走る cmake / venv コマンドを印字だけ（必ず 0 で終わる）
+./scripts/tp/run.sh --check         # conf を解決し、GPU・VRAM・RAM・memlock・ポートまで検査して起動しない
+./scripts/tp/run.sh --dry-run       # 同じ土台で、server.py が読む run config を stdout へ
+```
+
+`install.sh` の主なフラグ: `--no-build` / `--sm "75;120"` / `--cards "2;3"` / `--jobs N` /
+`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH`。
+`run.sh` の主なフラグ: `--model` / `--mtp` / `--tokenizer` / `--pack` / `--draft-vocab` / `--gpus` /
+`--l2-gpu` / `--l2-pf` / `--l2-dec` / `--l2-drop-host` / `--moe-wshare` / `--l2-2q` / `--l2-2q-k` /
+`--dyn-draft` / `--dyn-draft-m` / `--dyn-draft-meta` / `--port` / `--host` / `--max-context` /
+`--config` / `--check` / `--dry-run` / `--write-config` / `--no-server` / `--wait` / `--exe`。
+
+## 対応ハードウェアと推奨構成
+
+GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi` から、リンク状況は
+`nvidia-smi topo -m` から読みます。機種名をコードに書いていないので、次の 3 パターンどれでも素直に動きます。
+
+| 構成 | `GPUS` | `L2_GPU` | 何をする構成か |
 |---|---|---|---|
-| rev.15-M1b（2 枚） | 360.7 tok/s | 28.6 ms a round | 計装のみ。1 パス 5,250 ms のうち enqueued 4,255 ms = Host 退避 expert 10,938 MiB x 2 枚の OCuLink コピー待ち |
-| rev.15-M2a | - | 56.51 tok/s / 28.79 ms | 5070 を L2 枠として確保（arena 7.88 GiB / selftest ok / pinned H2D 37.70 GB/s）。実行経路はまだ 2080 Ti のみ |
-| rev.15-M2b-1 | 426.0 tok/s（+18.1 %） | 55.00 tok/s / 29.59 ms | Prefill を 5070 で演算（既存 IQ3_S カーネルを再利用 / 2 枠 pinned ストリーミング） |
-| rev.15-M2b-1（0 streamed 解消） | 729.6 tok/s（+71.3 %） | 55.00 tok/s / 29.59 ms | card 0/1 experts **0 MiB copied in** / 10,938 MiB on the tier（Host 17.6 GiB を 5070 側へ掃引） |
-| rev.15-M2b-1t | 832.7 tok/s（+14.1 %） | - | streamed tier の 4 枠化 + 2 層先読み（Step B）/ chunked GDN の 16 列変種（Step A）/ 1 pass 4,096 行の通過確認（Step C） |
-| rev.15-M2b-1u | 832.2 tok/s | 54.31 tok/s | streamed slot を 1 層必要量で自動分割（423 → 852 MiB x 2）・addend 専属 lane・step 表の層前組み立て・内訳ログ `FNX_L2_PF_TIMING` |
-| rev.15-M2b-1v | 988.1 tok/s（+18.7 %） | 54.62 tok/s | chunk 行を 5070 専属 lane へ / card 別の addend event / 2080 Ti と 5070 の重複実行（origin へ push 済み） |
-| rev.15-M2b-1w | **1,099.4 tok/s（+11.3 %）** / 4,096 行 pass 単体 1,248.1 | 55.04 tok/s / 28.82 ms | 加算項を f16 行へ（host 中継 1,920 → 960 MiB / card・pass）・card 0 の行 mark を router 前へ・`FNX_PF_PASS` 透過（`PASS=4` は 913.0 tok/s・Decode 51.11 へ低下で不採用） |
-| rev.15-M2b-2 | 1,099.4 tok/s（Prefill は不変） | 実測待ち（従来 55.04） | Decode の 1 軍を 5070 の L2 でも演算（router が 1 回で L1 / L2 / L3 へ排他分類）。実装・静的検証済み / 実機ベンチ待ち |
-| rev.15-M2b-2（実測） | 895.1 tok/s（`FNX_L2_DEC=1`） | **55.46 tok/s / 28.42 ms** | 5/5 完走・Xid 0・ring error 0・全パス 0 MiB copied in。5070 の hit 82,252 / 82,432 request（card 0/1 対称）/ retire 0 件 |
-| rev.15-M2c-arch | **1,410.3 tok/s（+71 %）** | 実測待ち（従来 55.46） | MoE MMA の命令幅を device arch で選択（5070 = `sm_120` は `HMMA.16816.F32`、2080 Ti = `sm_75` は従来どおり）。`tier compute` 約 1,912 → 279 ms |
-| rev.15-M3-1a | - | - | Turing 側でも Tensor Core を使わせる（`moe_mma.cuh` の命令幅選択を `__CUDA_ARCH__ >= 750` へ広げ、`sm_75` は `mma.m16n8k8` を 2 命令で組む）。SASS 実測 = `sm_75` は `HMMA.1688.F32` 640 本で `HMMA.884` は 0 本、`sm_120` は `HMMA.16816.F32` 320 本のまま |
-| rev.15-M3-1（実測 3 連） | 1,419.4 / 1,432.3 / 1,418.3 tok/s | 50.15 / 51.99 / **51.48 tok/s / 30.54 ms** | 5070 arena 常駐 expert の RAM 側 page-locked 原本を 1 層ずつ返却（1,713 exp / 3.38 GiB、2,622 exp / 5.26 GiB、2,563 exp / 5.14 GiB）。返した分は arena にしか無いので短文 pass は常駐分だけ tier へ渡す（5 tok fixed 308.0 / 300.0 / 311.0 ms）。majflt 454.5 → 344.0 回/s。全 run Xid 0・OOM 0 |
-| rev.15-M3-1b（本番 8010） | - | 短文往復 OK | 長文末尾の端数 pass（残りが `MAXT` = 16 行に満たない）も、返した原本を読みに行かず tier へ回落。再現テスト 2,089 tok（余り 41）3.07 s と 4,110 tok（余り 14）6.96 s が通り、`l2pf: off` 0 件・`stage copy` error 0 件。本番では返却 2,620 exp / 5.25 GiB（10.35 s）で `MLOCK_MAX_GIB=10` と同居 |
-| rev.15-M3-2 step 1（実測 3 連） | **1,445.4 tok/s（+2.5 %）** | **52.25 tok/s / 30.24 ms** | 5070 アレーナを入口の 1 次キャッシュへ。pass 境界で route 回数上位の expert を arena と 1-for-1 に入れ替え（`FNX_L2_DYN=2` / `N=64`）、追い出した expert へ空地の RAM 原本を戻すので RAM は増えない。カバー率は 10K prefill 帯 **15.0% → 23.4%**、decode 帯 **12.7% → 16.4%**。`5 tok fixed` 293.0 → 248.0 ms、majflt 411.2 → 399.3 回/s。`VERIFY=1` では 10 / 10 境界・640 ペアが一致（mismatch 0）。全 run 5/5 完走・Xid 0・OOM 0 |
+| ① 同種 2 枚の対称 TP | `0,1` | 未指定 | 2 枚で重みを切り、card 間交換を direct exchange / RCCL / CPU Hybrid TP で行う。L2 関連のスイッチは export 自体しない |
+| ② 大容量同種 2 枚 + 別世代 1 枚 | 同種の大容量 2 枚 | 余力の 1 枚 | L1 = 2 枚の TP、L2 = 3 枚目を expert 専用に切り、Prefill の加算項と Decode の arena 分を 3 枚目で演算する |
+| ③ 同種 3 枚の対称 TP | `0,1,2` | 未指定 | TP を 3 枚へ広げる（`strata-split-3`）。expert を 3 枚で切り、1 枚あたりの常駐分へ減る |
 
-Prefill の現最速は M3-2 step 1 の **1,445.4 tok/s**（M2c-arch の 1,410.3 から +2.5 %）で、次の
-**1,500 tok/s**（7,609 tok を 5.1 s 以内 / 現在 5.3 s）は 1 軍 swap の被覆と K/V 側の話です。M3-1 は RAM
-側の二重保持を返す段階まで、M3-2 step 1 は pass 境界の 1-for-1 入替まで完了しました。次は M3-2 step 2
-（decode 中の hit 駆動で逐次昇格）と K/V 側。設計と拡張点は同梱 `docs/` の `m2_design_rtx5070_l2.md` と
-`m3_plan.md` に置いてあります。
+`install.sh` はこの判定を自動で提案します（同一・同等の 2〜3 枚 → ①か③、同種 2 枚 + 別種 1 枚 → ②）。
+`nvidia-smi topo -m` が `NVLink` を見せるとそのまま使い、`PIX` / `PXB` / `PHB` の場合は CPU Hybrid TP の
+待機が効いてきます（`--dry-run` の `p2p:` 行に実測の接続形態が出ます）。
 
-## engine が読むスイッチ（既定 off / 数値は実機で確認）
+必要になるもの:
+
+- **ビルドに**: `nvcc`（CUDA Toolkit）・`cmake` 3.24 以上・`ninja` または `make`・`g++`。揃わなければ
+  `install.sh` が導入コマンドを提示し、ビルドだけ `rc 61` になります（CUDA なしでも `--no-build` で設定だけ作れます）。
+- **実行に**: CUDA が動く driver と **NCCL**。`libnccl.so.2` は標準パス・conda・pip の
+  `nvidia-nccl-cu*`・`ldconfig` から自動探索し、見つからなければ engine 自身が起動時に dlopen します
+  （`engine/src/split/src/hip/rccl_dl.hpp`）。NCCL 欠落はビルドの停止理由になりません。
+- **メモリ**: `MEM_CAP_GIB` と `MLOCK_MAX_GIB` を RAM と `ulimit -l` から算出します。`memlock` が低い環境では
+  major fault が増えて遅くなります（トラブルシューティング参照）。
+- **Python**: `terminal/serve/server.py` 用 interpreter。`install.sh` が `.venv-tp` を作ります（git 管理外）。
+  既存の環境を使うなら `--skip-venv` か `STRATA_TP_PYTHON` で指定できます。
+
+## install.sh が自動で決めること
+
+| 決めるもの | 入力 | 出力（`strata-tp.conf` へ書く） |
+|---|---|---|
+| TP を載せる card | `nvidia-smi` の index / VRAM / arch | `GPUS = 1,2` |
+| L2 枠 | 同種 2 枚に残りが 1 枚あるか | `L2_GPU = 0` |
+| ビルド対象 arch | ふれる card のうち**最古**の capability | `-DSTRATA_SPLIT_ARCH`、他は `STRATA_SPLIT_FAT_ARCHS` で本物 SASS として同梱（PTX JIT なし） |
+| ビルド対象 executables | TP pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（`--cards "2;3"` で併せ持ち） |
+| 並列数 | RAM 容量（nvcc 1 本 ≈ 3 GiB） | `--jobs N`（128 thread でも RAM が決める） |
+| メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
+| VRAM 予約 | 1 枚あたりの空きから KV に残す分 | `VRAM_RESERVE`（2 枚で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB） |
+| CPU 上限 | thread 数と cgroup の可否 | `CPU_PCT`、`USE_CGROUP = auto` |
+
+`--check` の `MISSING` 行は「何が無く、どのコマンドで入るか」を 1 行で出します。判定コード:
+
+| rc | install.sh | run.sh |
+|---|---|---|
+| 0 | 診断で問題なし / `--dry-run` 完了 / インストール成功 | 起動完了・`--check` 全項目通過 |
+| 2 | 引数が不正 | 引数が不正、または engine にビルドのある枚数でない |
+| 3 | TP pool が決まらない（`nvidia-smi` が答えない / 2 枚未満、かつ `--sm` / `--cards` も無い） | split engine の実行ファイルが無い（`install.sh` を回すか `--exe` で指す） |
+| 4 | — | `USE_CGROUP=on` なのに `systemd-run --user` の scope が作れない |
+| 5 | — | `terminal/serve/server.py` の python が無い（`--no-server` は engine 単体） |
+| 6 | — | `--model` / `--mtp` / `--tokenizer` / `--pack` のパスに実体がない |
+| 61 | CUDA ビルドを要求されたのに toolchain が足りない | TP card の空き VRAM が約束した予約を下回っている |
+| 62 | — | `MemAvailable` がメモリ上限に足りない |
+| 64 | — | ポートが既に応答中、または `--l2-gpu` が TP 済みの card を指している |
+| 65 | — | `CUDA_LAUNCH_BLOCKING` が立っている（この engine の集合通信 setup はハングする） |
+
+`CUDA_LAUNCH_BLOCKING` は `--force` でも拒否です（安全側の絶対条件）。それ以外は `--force` で警告に落とせます。
+
+## run.sh の解決順と設定ファイル
+
+優先順位は **引数 > 環境変数 `STRATA_TP_*` > `strata-tp.conf` > 既定** です。誰も設定しなかった値は
+**export すらしません**。つまり「未設定」は「off にした」ではなく「engine 自身の既定」を意味し、conf も引数も
+無い実行は environment のレベルまで本家の実行と同じになります。
+
+`strata-tp.conf` は `KEY = VALUE` の 1 行 1 項目で、雛形は
+[`scripts/tp/strata-tp.conf.example`](scripts/tp/strata-tp.conf.example) です。値がコメントアウトされた行は
+「未設定」です。conf に無いキーを書くと 1 行警告して無視します。生成先は既定でリポジトリルート、`--config`
+で変えられ、`.gitignore` 済みです。
+
+conf キーと engine の env は、`FNX_` を除いた同名です。例外は次に限ります。
+
+| conf / `STRATA_TP_*` | engine が読むもの |
+|---|---|
+| `VRAM_RESERVE` | `FNX_VRAM_RESERVE_GIB` |
+| `HOST_RAM_GIB` | `FNX_EXPERT_RAM_GIB` |
+| `MAX_CTX`（`MAX_CONTEXT` も可） | `FNX_MAX_CTX` |
+| `MEM_CAP_GIB` | `FNX_RAM_LIMIT_GB`（cgroup の `MemoryMax` と同時に課す） |
+| `CPU_PCT` | `FNX_CPU_PCT`（cgroup が無いときは `FNX_CPU_THREADS` も） |
+| `NCCL_LIB` | `FNX_RCCL_LIB`（`none` = 探さない） |
+| `WAIT_MODE` / `HOT_US` / `PARK_MS` / `IDLE_US` / `SPIN_PAUSES` / `SPIN_SLEEP_MS` / `WATCHDOG_S` | `FNX_TP_*` の同名 |
+| `LOG` / `EXE` / `BUILD_DIR` / `RUN_JSON` / `DRAFTING` / `LAYER_SPLIT` / `VISION` | launcher か run config 側で使う（engine env ではない） |
+
+逃げ口として、run config の `env` は `FNX_*` と `STRATA_TP_*` をそのまま残します。この docs に載っていない
+新しい `FNX_*` も、シェルに export すれば engine まで届きます。
+
+cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `MemorySwapMax` を課します。user systemd
+が無い・cgroup v1・コンテナの中、といった箱では**自動で soft cap へ落ちます**（engine 自身の上限だけ使う）。
+`USE_CGROUP = on` にすると scope が作れないとき起動を拒否するので、監査したい用途に使えます。
+
+## 機能・チューニング一覧
+
+すべて既定 off、`L2_GPU` を指定しない構成では `FNX_L2_*` すら export しません。
+
+### L2 tier（3 枚目の expert 枠）
 
 | 目的 | env | 既定 |
 |---|---|---|
-| 5070 を L2 に（可視 ordinal） | `FNX_L2_GPU` | 未設定 = L2 なし |
+| 3 枚目を L2 に（`nvidia-smi` の index） | `FNX_L2_GPU` | 未設定 = L2 なし |
 | L2 枠の厚み・デスクトップ予約 | `FNX_L2_GIB` / `FNX_L2_RESERVE_GIB` | 8.0 / 2.0 GiB |
 | L2 selftest・充填量 | `FNX_L2_SELFTEST` / `FNX_L2_FILL_MIB` | on / 自動 |
-| Prefill を 5070 で演算 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1（L2 有効時）/ 1 |
-| streamed slot の数（重複化） | `FNX_L2_PF_PIPE` | 4（0・1 で 2 枠 = rev.15-M2b-1 の形） |
+| Prefill の加算項を L2 で演算 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1（L2 有効時）/ 1 |
+| streamed slot の数（重複化） | `FNX_L2_PF_PIPE` | 4（0・1 で 2 枠） |
 | slot 1 枠の厚み（床） | `FNX_L2_PF_STAGE_MIB` | 320 MiB（実枠は空き VRAM から自動引き上げ） |
 | addend リング深さ・tier 1 job 行数 | `FNX_L2_PF_RING` / `FNX_L2_PF_ROWS` | 2 / 0 = 上限なし |
-| 1 chunk の行数 / 1 pass の chunk 数 | `FNX_PF_ROWS` / `FNX_PF_PASS` | 1024 / 2（採用値は 2048 x 2 = 4,096 行、`PASS=4` は余力があるとき） |
-| 加算項を f16 行で返す（0 で fp32 = rev.15-M2b-1v と同じ byte） | `FNX_L2_PF_FP16` | 1 |
-| card 0 の行 mark を router 前へ（0 で top-k 直後） | `FNX_L2_PF_EARLY_IN` | 1 |
-| 5070 側の内訳を 1 pass 1 行（H2D / GEMM / wait） | `FNX_L2_PF_TIMING` | 0（off のあいだ計装 overhead なし） |
-| Decode を 5070 の L2 でも演算 | `FNX_L2_DEC` | 1（L2 有効時）/ L2 off では未 export |
-| Decode の L2 hit 統計（512 request に 1 行） | `FNX_L2_DEC_STATS` | 0 |
-| 1 window が 5070 へ送る pick 上限（撤退ノブ） | `FNX_L2_DEC_MAX` | 0 = 上限なし |
-| Decode の L1/L2/L3 内訳（件数と host worker・5070 の ms、3 行/サンプル） | `FNX_DEC_STATS` | 0（off は分岐 1 回のみ） |
-| 1 サンプルにまとめる window 数 | `FNX_DEC_STATS_EVERY` | 2048 |
-| 5070 arena 常駐 expert の host 原本をロード後に返却（M3-1） | `FNX_L2_DROP_HOST` | 0（1 は arena + `FNX_L2_PF` + `FNX_L2_DEC` + 両 card の表が揃うときだけ発火。揃わなければ警告して off。2 は 1軍 swap slot を持つ arena 常駐分も返す） |
-| 5070 アレーナの動的入替（M3-2） | `FNX_L2_DYN` | 0（off は分岐 1 回のみ。1 = host pinned 実測と route 回数の dry-run 試算だけ。2 = pass 境界で 1-for-1 の実入れ替え） |
-| 1 境界あたりの入れ替えペア数の上限 N | `FNX_L2_DYN_N` | 64（0 = 上限なし） |
-| 入れ替えを見送る picks 数（短文のスラッシング防止） | `FNX_L2_DYN_MIN_PICKS` | 16384 |
-| 動いた行の check-sum 照合（不一致は安全停止） | `FNX_L2_DYN_VERIFY` | 0 |
-| chunked GDN（sub-chunk 幅は card の opt-in 共有メモリから自動選択） | `FNX_PF_GDN_CHUNK` / `FNX_GDN_FORCE_REC` | 1（sm_75 は 16 列 = 57,988 B）/ 0 |
+| 1 chunk の行数 / 1 pass の chunk 数 | `FNX_PF_ROWS` / `FNX_PF_PASS` | 1024 / 2（採用値は 2048 x 2 = 4,096 行） |
+| 加算項を f16 行で返す（0 で fp32） | `FNX_L2_PF_FP16` | 1 |
+| card 0 の行 mark を router 前へ | `FNX_L2_PF_EARLY_IN` | 1 |
+| Decode の arena 分を L2 で演算 | `FNX_L2_DEC` | 1（L2 有効時）/ L2 off では未 export |
+| Decode の L2 hit 統計 | `FNX_L2_DEC_STATS` | 0 |
+| 1 window が L2 へ送る pick 上限（撤退ノブ） | `FNX_L2_DEC_MAX` | 0 = 上限なし |
+| arena 常駐 expert の host 原本を返却 | `FNX_L2_DROP_HOST` | 0（1 = arena 常駐 expert の page-locked 原本をロード後に返却、2 は 1軍 swap slot を持つ arena 常駐分も返す。arena / `FNX_L2_PF` / `FNX_L2_DEC` / 両 card の表が揃わなければ警告して off） |
+| L2 アレーナの動的入替 | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
+| L2 側の内訳を 1 pass 1 行 | `FNX_L2_PF_TIMING` | 0（off のあいだ計装 overhead なし） |
+
+### Phase 9: kernel 側の共有
+
+| 目的 | env | 既定 |
+|---|---|---|
+| expert 重み block を 1 window で 1 回展開して共有 | `FNX_MOE_WSHARE` | 0 |
+| hyper-connection の down 重みを 16 byte 語で読む | `FNX_HC_W16` | 0 |
+| 1 window の q / k / v を 1 launch にまとめる | `FNX_ATTN_QKV_FUSE` | 0 |
+
+### Phase 10: 2Q（L2 枠の 2 本目キュー）
+
+| 目的 | env | 既定 |
+|---|---|---|
+| 次の expert 交換を round の空き窓に仕込む | `FNX_L2_2Q` | 0（off は分岐 1 本・追加メモリ 0） |
+| 同時滞留させる round 数（frame 深さ K、1..16） | `FNX_L2_2Q_K` | 8 |
+| 新規参入が旧席を越えなければならない温度比 | `FNX_L2_2Q_HYS` | 2.0 |
+| 昇格に必要な絶対ヒート値（1 回しか名前の付かない expert で動かさない） | `FNX_L2_2Q_MIN_HEAT` | 4.0 |
+| arena に届いた byte が送った byte か照合（不一致は permanent stop） | `FNX_L2_2Q_VERIFY` | 0（診断用） |
+| route 台帳を recent 側へ補間 | `FNX_ROUTE_ALPHA` | 0.0 |
+
+`L2_GPU` が無い構成では `FNX_L2_2Q` を渡しても効きません（`run.sh` が 1 行 warn して捨てます）。
+
+### Phase 11: 動的 Draft 語彙（`dyn_draft`）
+
+draft head は model 自身の `output.weight` から `M_card` 行だけ読みます。その「どの行か」を、推論中に
+**GPU の中で in-place に** 差し替えるのが `dyn_draft` です。枠の寸法は起動時に固定なので、CUDA Graph も
+その key も head の行数も capture 済みの pointer もそのままで、再キャプチャは 0 回です。
+
+| 目的 | env | 既定 |
+|---|---|---|
+| 言語・会話内容への自動適応 | `FNX_DYN_DRAFT` | 0（off は null 判定 1 本・追加 VRAM 0 B・ビット同一） |
+| 枠の総行数（16384..131072、各 card は `ceil(M / cards)` を自前の ID 範囲から確保） | `FNX_DYN_DRAFT_M` | 49152 |
+| 差し替えた行を語彙台帳と突き合わせる | `FNX_DYN_DRAFT_VERIFY` | 0 |
+| 語彙分類メタファイルの明示 | `FNX_DYN_DRAFT_META` | 未設定 = server.py が tokenizer から生成 |
+
+VRAM 目安は `M_card x draft head 1 行のバイト数` です。1 行のバイト数は量子化形式が決める値で、engine は
+load 時に実寸を読みます（モデルの隠れ層次元や語彙数をハードコードしていません）。参考: 1 行 ≈ 2.7 KB の
+draft head なら `M = 98304` で 49,152 行 / card ≈ 130 MiB / card。**22 GiB 級なら `M = 98304` がペイする実測値、
+小さい card では 49152 かそれ未満へ** 下げます。上限 131072 を越える指定は fail-closed で off になります。
+
+モデル形式（GGUF / safetensors / Strata pack）を問いません。script 判定の元になる語彙分類は、
+`terminal/serve/server.py` が**既に読み込んでいる tokenizer**（`tokenizer.json` / `vocab.json`）から起動時に
+1 回だけファイルへ書き出し、engine のログと同じ場所へ置きます（`/tmp` は使いません）。`FNX_DYN_DRAFT` が
+未設定か 0 のとき、server.py は environment を一切触りません。
+
+### 計装（静か、要求したときだけ）
+
+| 目的 | env | 既定 |
+|---|---|---|
+| Decode の L1 / L2 / L3 内訳 | `FNX_DEC_STATS` / `FNX_DEC_STATS_EVERY` | 0 / 2048 |
+| 1 Decode window の GPU 内訳 | `FNX_DEC_PROF` | 0 |
+| 1 round の expert pick を dump | `FNX_ROUTE_TRACE` | 0 |
+| Prefill の各相と会話 cache のコスト | `FNX_PF_TIMING` | 0 |
 | GDN 数値比較・時間計測 | `FNX_PF_GDN_CHECK` / `FNX_GDN_TIME` | 0 |
 | Prefill 失敗時の診断印字 | `FNX_PF_ERRDBG` | 0 |
 
-起動・計測のラッパ（`run_strata_tp.sh` / `bench_switch_8002.sh` / `strata_tp.conf`）と
-詳細 docs は、このツリーを配った同梱ディレクトリ（`out/` ルート）側にあります。
-`STRATA_TP_*` はラッパ側の名前であり、engine へは上表の `FNX_*` として渡されます。
-本リポジトリ内の `docs/` は本家ドキュメントです。
+待ち受け・スレッド系（`FNX_TP_WAIT_MODE` / `FNX_TP_HOT_US` / `FNX_TP_PARK_MS` / `FNX_TP_IDLE_US` /
+`FNX_TP_SPIN_PAUSES` / `FNX_TP_SLEEP_MS` / `FNX_TP_WATCHDOG_S`）は未設定 = engine 既定です。既定の
+`futex park` 待ち受けは GPU を回さないので、デスクトップと同機で動きます。
+
+## 実測ベンチマーク（参考環境）
+
+参考環境は **改造 RTX 2080 Ti 22 GB x2（`sm_75`、OCuLink / PCIe Gen3 x4）+ RTX 5070 12 GB（`sm_120`）**、
+TP = 2080 Ti 2 枚・L2 = 5070、`FNX_L2_PF=1 FNX_L2_DEC=1 FNX_L2_2Q=1 FNX_DYN_DRAFT=1` の combined です。
+数値は人の環境の実測で、箱が変われば変わります。
+
+| 測定 | 値 | 内容 |
+|---|---|---|
+| Decode（生成のみ、6 本平均） | **84.11 tok/s**（78.1 / 81.3 / 80.1 / 88.1 / 88.5 / **89.5**） | 3,021 tok を 35.917 s。prompt 読みと HTTP 往復は含まない |
+| Decode（プロンプト長で割る） | 1.67〜1.81 tok / round | 342 tok 枠で 513 tok / 283 rounds、872 tok 枠で 494 tok / 296 rounds |
+| 同一ベンチを HTTP 経由（3 本） | 81.21 tok/s（min 80.21 / max 81.78） | 3,072 tok を 37.830 s、往復込み |
+| Prefill（10K 級 cold） | **1,432.3 tok/s** | 30,685 read tok を 21,423 ms |
+| Prefill 固定オーバーヘッド | 259.0 ms | 5 tok read の短文往復 |
+| 2Q の commit | `commit_us = 0.28 ms`・`bad = 0` | `FNX_L2_2Q_VERIFY=0` の発布路だけ（`verify_us` は別建て） |
+| dyn_draft の 1 回 swap | `gather_us = 0.43 ms` | 全件 `verify=ok`、CUDA Graph の再キャプチャ 0 回 |
+
+`wait_l3`（card 間交換の待ち）は 2Q 導入で 1.96〜2.90 ms → 0.85〜1.31 ms へ半減しました。上の 84.11 tok/s は
+この 2Q + dyn_draft の combined で出した値です。
+
+## 実測の経過（rev.15 / L2 tier）
+
+| フェーズ | 10K 級 cold Prefill | Decode | 内容 |
+|---|---|---|---|
+| rev.15-M1b（2 枚） | 360.7 tok/s | 28.6 ms a round | 計装のみ。1 パス 5,250 ms のうち enqueued 4,255 ms = host 退避 expert 10,938 MiB x 2 枚の OCuLink コピー待ち |
+| rev.15-M2a | - | 56.51 tok/s / 28.79 ms | 3 枚目を L2 枠として確保（arena 7.88 GiB / selftest ok / pinned H2D 37.70 GB/s） |
+| rev.15-M2b-1 | 426.0 tok/s（+18.1 %） | 55.00 tok/s / 29.59 ms | Prefill を 3 枚目で演算（既存 IQ3_S カーネル再利用 / 2 枠 pinned ストリーミング） |
+| rev.15-M2b-1（0 streamed 解消） | 729.6 tok/s（+71.3 %） | 55.00 tok/s / 29.59 ms | card 0/1 experts **0 MiB copied in** / 10,938 MiB on the tier |
+| rev.15-M2b-1t | 832.7 tok/s（+14.1 %） | - | streamed slot の 4 枠化 + 2 層先読み / chunked GDN の 16 列変種 / 1 pass 4,096 行の通過確認 |
+| rev.15-M2b-1u | 832.2 tok/s | 54.31 tok/s | streamed slot を 1 層必要量で自動分割・addend 専属 lane・`FNX_L2_PF_TIMING` |
+| rev.15-M2b-1v | 988.1 tok/s（+18.7 %） | 54.62 tok/s | chunk 行を 3 枚目専属 lane へ / card 別 addend event / 2080 Ti と 5070 の重複実行 |
+| rev.15-M2b-1w | **1,099.4 tok/s（+11.3 %）** | 55.04 tok/s / 28.82 ms | 加算項を f16 行へ（host 中継 1,920 → 960 MiB / card・pass）・card 0 の行 mark を router 前へ |
+| rev.15-M2b-2（実測） | 895.1 tok/s（`FNX_L2_DEC=1`） | **55.46 tok/s / 28.42 ms** | 5/5 完走・Xid 0・ring error 0。3 枚目の hit 82,252 / 82,432 request（card 0/1 対称）/ retire 0 件 |
+| rev.15-M2c-arch | **1,410.3 tok/s（+71 %）** | - | MoE MMA の命令幅を device arch で選択（`sm_120` は `HMMA.16816.F32`）。`tier compute` 約 1,912 → 279 ms |
+| rev.15-M3-1（実測 3 連） | 1,419.4 / 1,432.3 / 1,418.3 tok/s | 50.15 / 51.99 / **51.48 tok/s** | arena 常駐 expert の page-locked 原本を 1 層ずつ返却（1,713 / 3.38 GiB、2,622 / 5.26 GiB、2,563 / 5.14 GiB）。majflt 454.5 → 344.0 回/s |
+| rev.15-M3-1b（本番サーバー） | - | 短文往復 OK | 長文末尾の端数 pass（残りが `MAXT` = 16 行に満たない）も返した原本を読みに行かず tier へ回落。返却 2,620 exp / 5.25 GiB で `MLOCK_MAX_GIB=10` と同居 |
+| rev.15-M3-2 step 1（実測 3 連） | **1,445.4 tok/s（+2.5 %）** | **52.25 tok/s / 30.24 ms** | pass 境界で route 回数上位の expert を arena と 1-for-1 入替。カバー率 10K prefill 帯 **15.0% → 23.4%**、decode 帯 **12.7% → 16.4%**、`5 tok fixed` 293.0 → 248.0 ms、majflt 411.2 → 399.3 回/s。`VERIFY=1` で 10 / 10 境界・640 ペア一致（mismatch 0） |
+| Phase 9（`cd0d903c6` まで） | - | - | expert 重みの 1 回展開共有・16 byte 語読み取り・q/k/v gate。既存カーネルの実体は新規追加のみで無変更 |
+| Phase 10（2Q） | 84.11 tok/s 側へ寄与 | `wait_l3` 半減 | `commit_us = 0.28 ms`・`bad = 0`。周期ログで `no_frame` / `no_piece` / `no_post` / `verify_us` を分離 |
+| Phase 11（`dyn_draft`） | 同上 | 言語が変わっても追従 | 初回 swap `29.3% -> 100.0%`、`gather_us = 0.43 ms`、全件 `verify=ok`、再キャプチャ 0 回 |
+
+## 診断ログの読み方
+
+2Q の周期ログ（`engine/src/split/src/l2_offload.cu:390-393`）:
+
+```
+fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_frame=12 no_piece=4 no_post=0 bad=0 commit_us=0/1 verify_us=3/9 verify=off
+```
+
+- `no_frame` / `no_land` / `no_piece` / `no_post` は「提案が取引にならなかった理由」を分けた計数です
+  （`engine/src/split/src/l2_offload.cu:327-333`）。`no_frame` は K 枠が埋まっていた分（delay 1 なので 2 round
+  で最大 2K）、`no_land` は pinned 行が足りなかった分、`no_piece` は host 側が expert を記述できなかった分、
+  `no_post` はコピーが失敗した分です。
+- `commit_us` は **検証を含まない発布路だけ**、`verify_us` は `FNX_L2_2Q_VERIFY` の畳み込みだけを表します
+  （`engine/src/split/src/l2_offload.cu:331-332`）。`avg/max` の形で出るので、本番（`VERIFY=0`）の純粋なコストは
+  `commit_us` だけを見れば分かります。
+- `bad` が 1 以上になったら、その byte が不一致だったことを 1 行出して、以降の run では 2Q を諦めます
+  （`fnx: l2: 2q: off: ...`）。
+
+`dyn_draft` の起動時・swap 時ログ（`engine/src/split/src/engine_common.cu:1535` と
+`engine/src/split/src/engine_common.cu:1752-1754`）:
+
+```
+fnx: mtp: dyn_draft: on M=98304 M_card=49152+49152 meta=server-tokens vocab=248320 cards=2 verify=on
+fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cover_before=29.3% -> after=100.0% reason=scripts miss=n/a gather_us=432 verify=ok
+```
+
+- `reason=scripts | prompt | decode` が、script 構成の変化 / プロンプトのカバー率 / デコード中の miss 率の
+  どれが発火させたかを示します。`miss` はデコード由来のときだけ数値が入り、他は `n/a` です。
+- `meta=...` は語彙分類の出所です（`server-tokens` = server.py が tokenizer から生成、`gguf` = GGUF 内
+  tokenizer、`seed` = 起動時 draft vocab）。3 つ全て無いときは fail-closed で `off` になります
+  （`engine/src/split/src/dyn_draft.hpp:74-79`）。
+- 照合不一致は `fnx: mtp: dyn_draft: off: swap #N verify=bad: ...` を 1 行出して、diff を元へ戻してから降ります。
+
+## トラブルシューティング
+
+- **集合通信 setup で止まる**: `CUDA_LAUNCH_BLOCKING=1` が立っていると NCCL setup がハングします（実測で
+  210 s 超の待ち）。`run.sh` はこれを `rc 65` で拒否します（`--force` でも通りません）。シェルに残っていないか
+  `env | grep CUDA_LAUNCH_BLOCKING` で確認してください。
+- **NCCL が無いと言われる**: `pip install nvidia-nccl-cu12` か conda の `nccl`、または自前の
+  `libnccl.so.2` を `STRATA_TP_NCCL_LIB=/path/to/libnccl.so.2` で指します。探させたくないときは
+  `NCCL_LIB = none`（engine が自分で dlopen します）。
+- **VRAM 不足（`rc 61`）**: `VRAM_RESERVE` を下げるか、`DYN_DRAFT_M` を 49152 / 32768 へ下げます。
+  `L2_GIB` / `L2_RESERVE_GIB` で 3 枚目の取り分も調整できます。`run.sh --check` が card ごとの空きを実測して
+  1 行で出します。
+- **cgroup が作れない箱**: `USE_CGROUP = auto` のままにすると soft cap へ自動フォールバックします。
+  `systemd-run --user` が無い（container、cgroup v1、user systemd 無し）環境で `on` にすると `rc 4` で止まります。
+- **memlock 上限と major fault**: `ulimit -l` が低いと expert 台帳を page-locked にできず、major fault が
+  増えて Decode が遅くなります。`MLOCK_MAX_GIB` はその上限の中で決められる値で、`install.sh` が
+  `ulimit -l` を読んで算出します。`/etc/security/limits.conf` の `memlock` を上げるのが本道です。
+- **ポートが塞がっている（`rc 64`）**: `--port` か `PORT` で別のポートへ。既存のサーバーを落とさずに計測する
+  のがこの fork の運用です。
+- **split engine が見つからない（`rc 3`）**: `install.sh` は `build-tp/src/split/` に作ります。`engine/` へ
+  並べたいときは `install.sh --deploy`（temp → mv で原子配置）。既存の実体を置き換えるときは `--force` が要ります。
+
+## アンインストール / 本家標準挙動へ戻す
+
+追加機能はすべて既定 OFF なので、**設定を消すだけで本家と同じ実行**に戻ります。
+
+```bash
+rm -f strata-tp.conf strata-tp.run.json strata-tp.log   # launcher が作ったもの（全部 git 管理外）
+rm -rf .venv-tp build-tp                                # venv とビルド木
+```
+
+`engine/strata-split-*-sm<arch>` を `--deploy` で置いた場合は、`git clean` か再ビルドで消せます（本家ビルドで
+上書きすればそのまま本家です）。engine ソースの差分は残りますが、`FNX_*` を 1 つも設定しない実行は
+追加の予約も分岐も VRAM も 0 のままです。
 
 ## 再ビルド
 
+`install.sh` が組むコマンドは次の形です（`--dry-run` がそのまま印字します。`--deploy` を付けると
+`engine/strata-split-N-sm<SM>` へ temp → mv で原子配置します）。
+
 ```bash
-cmake -S engine -B build_sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_BUILD_TESTS=OFF \
-  -DCMAKE_CUDA_ARCHITECTURES='75;120' -DSTRATA_SPLIT_ARCH=75 \
-  -DSTRATA_SPLIT_FAT_ARCHS=120 '-DSTRATA_SPLIT_CARDS=2;3' \
+cmake -S engine -B build-tp -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_CUDA_ARCHITECTURES=75;120" \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_CARDS=2 \
+  -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_FAT_ARCHS=120 -DSTRATA_BUILD_TESTS=OFF \
   -DSTRATA_SPLIT_PF_JOB=64 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
-cmake --build build_sm75 --target strata-split-2 strata-split-3 -j 6
+cmake --build build-tp --target strata-split-2 -j 12
 ```
 
-`engine/strata-split-*-sm75`（各 116 MB）は GitHub の 100 MB 制限を超えるため
-**git 管理外**（`.gitignore`）です。sm_120 の SASS は fatbin に同梱済みなので、
-5070 側の再ビルドは不要です。
+`ninja` が無い箱では generator は `Unix Makefiles` を自動選択します。`STRATA_SPLIT_ARCH` は触る card の
+**最古**の capability、`STRATA_SPLIT_FAT_ARCHS` が残りの capability で、これ 1 本の実行ファイルを全 card が
+native に動きます（PTX JIT なし）。`STRATA_SPLIT_CARDS` は 2 / 3 / 4 / 6 / 8 のいずれかです。
+
+`engine/strata-split-*-sm75`（各 116 MB）は GitHub の 100 MB 制限を超えるため **git 管理外**（`.gitignore`）です。
+clone 直後のツリーには無いので、`install.sh` のビルドか `--deploy` が配置代わりになります。
 
 ## 変更の所在
 
-- `engine/src/split/src/l2_offload.{hpp,cu}` — 5070 の arena・pinned 段・M2a selftest
-- `engine/src/split/src/l2_pf.{hpp,cu}` — Prefill の 5070 演算（resident / streamed tier、slot 重複化と同期不変条件）
-- `engine/src/split/src/l2_dec.{hpp,cu}` — Decode の 5070 L2 合流（router の 3 択排他・card 別 slice・host worker との並列・retire）
-- `engine/src/split/src/prefill.cu` — 0 重みマスク・加算項の受け渡し・パス進行
-- `engine/src/split/src/kernels.cu` / `kernels.hpp` と `gdn_prompt.cuh` — chunked GDN の幅自動選択、`CpuMoeBox` の L2 受け口、`merge_rows` の index clamp
-- `engine/src/split/src/engine.cu` と `engine_impl.hpp` — `CpuMoeBox` の mapped pinned 確保（`cudaHostAllocMapped | cudaHostAllocPortable`）と L2 用メンバ
-- `engine/src/tpopt/` — 待機ガード（`WaitGuard`）・ペア同期
-- `engine/src/split/src/hip/rccl_dl.hpp` — dlopen 候補を汎用名のみへ（自前 NCCL は `FNX_RCCL_LIB`）
-- `engine/src/split/src/l2_offload.hpp` の M3 拡張点（slot 別ヒット統計・5070 への 1 軍降格受け口）は未使用のまま保持
-- 検証: 同梱 `_work/guard_check.py`（ソースガード）/ `_work/rc71_check.sh`（停止プロトコル）/ `_work/refcheck_docs.py`
+- `scripts/tp/tp_common.sh` - GPU / NCCL / cgroup / メモリの共通解決（`tp_find_nccl()` は `NCCL_LIB=none` で探索を切れる）
+- `scripts/tp/install.sh` - 診断・`strata-tp.conf` 生成・cmake 組み立て・venv・`--deploy`
+- `scripts/tp/run.sh` - 優先順位解決・事前検査・cgroup・run config 生成・サーバー起動
+- `scripts/tp/strata-tp.conf.example` - 全ノブの説明付き雛形
+- `engine/src/split/src/l2_offload.{hpp,cu}` - L2 arena・pinned 段・selftest・Phase 10 の 2Q（`q2` namespace）
+- `engine/src/split/src/l2_pf.{hpp,cu}` - Prefill の L2 演算（resident / streamed tier、slot 重複化とその同期不変条件）
+- `engine/src/split/src/l2_dec.{hpp,cu}` - Decode の L2 合流（router の 3 択排他・card 別 slice・host worker との並列）
+- `engine/src/split/src/dyn_draft{_core.hpp,.hpp,.cu}` - Phase 11 の決定論と、in-place 差替用の軽量 gather カーネル 1 本
+- `engine/src/split/src/engine_common.cu` - `dyn_draft` の起動時組み立てと静止境界での swap
+- `engine/src/split/src/prefill.cu` - 0 重みマスク・加算項の受け渡し・パス進行・プロンプト形状の観測
+- `engine/src/split/src/moe.cuh` / `hc.cuh` / `kernels.cu` - Phase 9 の共有・16 byte 語・q/k/v gate（既存実体は無変更）
+- `engine/src/tpopt/` - 待機ガード（`WaitGuard`）・ペア同期
+- `engine/src/split/src/hip/rccl_dl.hpp` - dlopen 候補を汎用名のみへ（自前 NCCL は `FNX_RCCL_LIB`）
+- `terminal/serve/server.py` と `terminal/tools/dyn_draft_meta.py` - tokenizer から語彙分類メタを 1 回生成（`FNX_DYN_DRAFT` が 0 のときは environment を触らない）
+- 検証: `tools/check --only docs`（リポジトリ内の相対リンク）と、同梱の source guard / 停止プロトコル check
 
 ## 運用制約
 
-- 稼働中のサーバーを落とさないこと（計測は別ポートで張り、終了後に自動復旧）。
+- 稼働中のサーバーを落とさないこと（計測は別ポートで張り、`run.sh` は自分が起動した木だけを止めます）。
 - GPU を占有する実験をしないこと（ビルドは `nice`、実機ベンチは人が回す）。
 - `engine/src` 配下へ個人環境パス（ユーザーの home 配下など）を入れないこと。
