@@ -52,6 +52,18 @@ DISPLAY_MARGIN_GIB = 1.0
 BASE_MARGIN_GIB = 1.0
 ARENA_MARGIN_GIB = 0.5
 SHARED_MARGIN_GIB = 6.0
+# What one card has to keep for everything that is not an expert, measured on real loads rather than divided out
+# of a model size. A tensor-parallel pool really does split this job, and 15.2 GiB of KV cache plus workspace over
+# the cards is what a long context costs there. One card splits nothing: every resident dense tensor of all 48
+# layers, the MTP head, the KV cache and the runtime live on it, and the number that carries a 78 GB MoE through
+# the load on a 12 GB card is 8.5 GiB - 6.8 overflowed it part way through the layers, 15.2 / 1 overflowed it the
+# other way by leaving no expert room. Below 2 GiB a reserve stops meaning anything, so that is the floor.
+RESERVE_ONE_CARD_GIB = 8.5
+RESERVE_ONE_CARD_MAX_GIB = 9.0
+RESERVE_POOL_GIB = 15.2
+RESERVE_FLOOR_GIB = 2.0
+RESERVE_FRAC_ONE_CARD = 0.60
+RESERVE_FRAC_POOL = 0.40
 
 # The heat curve. Hits as a function of the GiB that stand close to the compute: 27.5 GiB of the expert set
 # answers 86 % of the reads, and the next 5.5 GiB only adds about five points. A power law with that one point
@@ -68,6 +80,10 @@ LINK_ORDER = {"N": 0, "NV": 1, "PIX": 2, "PXB": 3, "PHB": 4, "SYS": 5, "?": 6}
 TP_SYNC_PENALTY = 0.015
 UMA_L1_SHARE = 0.45
 UMA_L2_SHARE = 0.9
+# An integrated memory pays for itself twice: the CPU reads the same chips the GPU does, so an expert that fell
+# all the way out to host RAM does not get the bus to itself. Halving the L3 rate on a shared-memory box is what
+# makes "keep the model on the cards" win there instead of tying with "leave the rest on RAM".
+UMA_L3_SHARE = 0.5
 
 # An arena-resident expert is read by the tier card itself: what crosses the link is the window's activation
 # rows and the answer rows (l2_dec uploads a job table and one activation blob per window, and the answer that
@@ -76,6 +92,16 @@ UMA_L2_SHARE = 0.9
 LINK_QUAL_MIN, LINK_QUAL_MAX = 0.85, 0.97
 LINK_QUAL_NARROW_GBS, LINK_QUAL_WIDE_GBS = 8.0, 30.0
 CPU_BW_DEFAULT_GBS = 45.0
+# What the machine's own RAM can hand out per second. Two channels of DDR4-3200 answer about 35 GB/s and two
+# channels of DDR5-5600 about 63, and the difference decides whether an expert that fell out to L3 costs a quarter
+# of a decode round or a tenth of one - which in turn decides whether it is worth buying a second card at all.
+# A caller that cannot say passes nothing and gets the old cpu_bw_gbs answer, so a box that never measured keeps
+# the placement it always had. An SoC that shares its memory with the GPU is corrected by UMA_L3_SHARE, not here.
+HOST_RAM_BW_DEFAULT_GBS = 45.0
+HOST_RAM_BW_AARCH64_GBS = 200.0
+# Under this, an expert that fell out to RAM costs so much of a decode round that buying a tier card is almost
+# always right - and the loader should fill that card straight from the GGUF instead of through page-locked RAM.
+HOST_RAM_BW_LOW_GBS = 40.0
 PREFILL_WEIGHT = 0.05
 FULL_COVERAGE = 0.01
 
@@ -142,10 +168,11 @@ def normalize(raw):
     inp["model"] = model
 
     host = {"ram_total_gib": 0.0, "ram_avail_gib": 0.0, "cpu_bw_gbs": CPU_BW_DEFAULT_GBS,
-            "cuda_version": None}
+            "cuda_version": None, "host_ram_bw_gbs": None, "machine": ""}
     host.update({k: v for k, v in (inp.get("host") or {}).items() if k in host})
     if host["cpu_bw_gbs"] is None or _f(host["cpu_bw_gbs"]) <= 0:
         host["cpu_bw_gbs"] = CPU_BW_DEFAULT_GBS
+    host["machine"] = str(host.get("machine") or "").strip().lower()
     inp["host"] = host
 
     cards, notes, dropped = [], [], []
@@ -222,28 +249,64 @@ def effective_free(card, basis):
     return max(0.0, out)
 
 
-def reserve_per_card(cards, model):
-    """What one card of the pool must keep for dense weights, the MTP head, the KV cache and the runtime."""
-    n = max(1, int(cards))
+def reserve_weights(model):
+    """Everything a run carries beside the experts: the resident dense set, the draft head when the run has one,
+    and the KV cache at the context it was asked for."""
     dense = _f(model["dense_gib"])
     mtp = _f(model["mtp_gib"]) if model.get("mtp_required") else 0.0
     kv = _f(model["kv_per_64k_gib"]) * max(1, int(_f(model["max_ctx"], 65536))) / 65536.0
-    return (dense + mtp + kv) / n + 0.2
+    return dense + mtp + kv
+
+
+def _min_card_gib(members, by_index):
+    """The smallest card of the decode pool, which is the only card the reserve clamp may look at. The tier is
+    deliberately left out: it answers experts and never carries the dense set, so a small booster beside a pool
+    must not pull the promise the pool cards are given down to its own size."""
+    sizes = [_f(by_index[m]["total_gib"]) for m in members if m in by_index]
+    sizes = [x for x in sizes if x > 0]
+    return min(sizes) if sizes else 0.0
+
+
+def reserve_per_card(cards, model, min_card_gib=0.0):
+    """What one card of the pool must keep for dense weights, the MTP head, the KV cache and the runtime.
+
+    Two shapes, both measured rather than divided out of a model size. A tensor-parallel pool really does split
+    the job, and RESERVE_POOL_GIB of KV cache and workspace is what a long context costs it. One card splits
+    nothing: every resident dense tensor of all 48 layers, the draft head, the KV cache and the runtime live on
+    it, and the number that carries a 78 GB MoE through the load on a 12 GB card is RESERVE_ONE_CARD_GIB. A
+    smaller model needs proportionally less, so the one-card number scales with the weights it really has.
+    min_card_gib is the smallest pool card: a promise a card cannot keep costs expert budget, so the answer is
+    clamped to a fraction of that card, and never below the share of the weights alone.
+    """
+    n = max(1, int(cards))
+    share = reserve_weights(model)
+    if n == 1:
+        ref = reserve_weights(MODEL_DEFAULTS) or 1.0
+        out = max(RESERVE_ONE_CARD_GIB * share / ref, share + 0.2, RESERVE_FLOOR_GIB)
+        out = max(min(out, RESERVE_ONE_CARD_MAX_GIB), share + 0.2)
+        frac = RESERVE_FRAC_ONE_CARD
+    else:
+        out = max(share, RESERVE_POOL_GIB) / n
+        frac = RESERVE_FRAC_POOL
+    if min_card_gib > 0:
+        cap = max(RESERVE_FLOOR_GIB, frac * min_card_gib, share / n)
+        out = min(out, cap)
+    return round(out, 2)
 
 
 def l1_floor_per_card(cards, model):
     return max(0.0, _f(model["l1_floor_gib"])) / max(1, int(cards))
 
 
-def capacity_ok(card, cards, model, basis="free"):
+def capacity_ok(card, cards, model, basis="free", min_card_gib=0.0):
     """A card joins the pool only if what is left after its reserve can still hold something."""
-    need = reserve_per_card(cards, model) + l1_floor_per_card(cards, model)
+    need = reserve_per_card(cards, model, min_card_gib) + l1_floor_per_card(cards, model)
     return effective_free(card, basis) >= need, need
 
 
-def capacity_reason(card, cards, model, basis):
+def capacity_reason(card, cards, model, basis, min_card_gib=0.0):
     """The same sentence for every card the MTP-required capacity rule had to turn down."""
-    need = reserve_per_card(cards, model) + l1_floor_per_card(cards, model)
+    need = reserve_per_card(cards, model, min_card_gib) + l1_floor_per_card(cards, model)
     room = effective_free(card, basis)
     floor = max(0.0, _f(model["l1_floor_gib"])) / max(1, int(cards))
     when = "while the rest of the box runs" if basis == "free" else "with the server stopped"
@@ -261,7 +324,7 @@ def uma_budget_ok(candidate, inp, basis):
     """
     cards, model = inp["by_index"], inp["model"]
     members, tier = candidate["gpus"], candidate["l2"]
-    need = reserve_per_card(len(members), model)
+    need = reserve_per_card(len(members), model, _min_card_gib(members, cards))
     shared = 0.0
     for member in members:
         if cards[member]["is_uma"]:
@@ -388,11 +451,26 @@ def l2_arena_gib(card, l2_pf, model, basis):
     return max(0.0, min(ask, max(0.0, room)))
 
 
+def host_ram_bw(inp):
+    """What the machine's own RAM answers per second, in GB/s.
+
+    The fifth axis. An expert that fell out of both the pool and the tier is read from system RAM, and how fast
+    that reads is a property of the memory sticks, not of any card: two channels of DDR4 answer about half of
+    what two channels of DDR5 do. A caller that never measured passes nothing and keeps the old cpu_bw_gbs
+    answer, so a box that cannot say still gets the placement it always had.
+    """
+    raw = inp["host"].get("host_ram_bw_gbs")
+    if raw is not None and _f(raw) > 0:
+        return _f(raw)
+    return _f(inp["host"]["cpu_bw_gbs"], CPU_BW_DEFAULT_GBS)
+
+
 def score(candidate, inp):
-    """The four axes folded into one number: estimated seconds for a decode round."""
+    """The five axes folded into one number: estimated seconds for a decode round."""
     by_index, model, host = inp["by_index"], inp["model"], inp["host"]
     members, tier, l2_pf, basis = candidate["gpus"], candidate["l2"], candidate["l2_pf"], inp["basis"]
     using = list(members) + ([tier] if tier is not None else [])
+    ram_bw = host_ram_bw(inp)
 
     mem_sum = sum(_f(by_index[m]["mem_bw_gbs"]) for m in members)
     if mem_sum <= 0:
@@ -404,7 +482,7 @@ def score(candidate, inp):
     if bw_l1 <= 0:
         return None
 
-    need = reserve_per_card(len(members), model)
+    need = reserve_per_card(len(members), model, _min_card_gib(members, by_index))
     floor = l1_floor_per_card(len(members), model)
     f1 = sum(max(0.0, effective_free(by_index[m], basis) - need) for m in members)
     f2 = 0.0
@@ -421,9 +499,11 @@ def score(candidate, inp):
     h3 = max(0.0, 1.0 - h1 - h2)
 
     l1_links = [host_link_for(by_index[m], using, by_index) for m in members]
-    bw_l3 = min(_f(host["cpu_bw_gbs"], CPU_BW_DEFAULT_GBS), sum(x for x in l1_links if x > 0) or 0.0)
+    bw_l3 = min(ram_bw, sum(x for x in l1_links if x > 0) or 0.0)
     if bw_l3 <= 0:
-        bw_l3 = _f(host["cpu_bw_gbs"], CPU_BW_DEFAULT_GBS)
+        bw_l3 = ram_bw
+    if any(by_index[c]["is_uma"] for c in using):
+        bw_l3 *= UMA_L3_SHARE
 
     t_round = h1 / bw_l1
     if h2 > 0 and rate_l2 > 0:
@@ -437,7 +517,7 @@ def score(candidate, inp):
             stream_bw = host_link_for(by_index[tier], using, by_index)
         else:
             stream_bw = sum(x for x in l1_links if x > 0)
-        stream_bw = min(_f(host["cpu_bw_gbs"], CPU_BW_DEFAULT_GBS), stream_bw) if stream_bw > 0 else 0.0
+        stream_bw = min(ram_bw, stream_bw) if stream_bw > 0 else 0.0
         if stream_bw > 0:
             t_round += PREFILL_WEIGHT * streamed / stream_bw
 
@@ -445,6 +525,7 @@ def score(candidate, inp):
         "t_round": t_round, "h1": h1, "h2": h2, "h3": h3,
         "f1_gib": f1, "f2_gib": f2, "bw_l1_gbs": bw_l1, "bw_l3_gbs": bw_l3,
         "rate_l2_gbs": rate_l2, "link": worst, "reserve_per_card_gib": need, "l1_floor_per_card_gib": floor,
+        "l3_cost_ms": (h3 / bw_l3 * 1000.0) if bw_l3 > 0 else 0.0, "ram_bw_gbs": ram_bw,
     })
     return candidate
 
@@ -761,7 +842,10 @@ def _finalize(best, inp, basis, checked):
         notes.append("host RAM is tight for this plan: the %.1f GiB that stays on RAM plus the tables needs "
                      "%.1f GiB and only %.1f GiB is free, so the loader goes straight to the arena" %
                      (residual, need_ram, avail))
-    l2_direct = 1 if (tier is not None and (best["l2_pf"] == 2 or by_index[tier]["is_uma"] or ram_pressure)) else 0
+    ram_bw = _f(inp["host"].get("host_ram_bw_gbs"))
+    narrow_ram = 0 < ram_bw <= HOST_RAM_BW_LOW_GBS
+    l2_direct = 1 if (tier is not None and (best["l2_pf"] == 2 or by_index[tier]["is_uma"] or ram_pressure or
+                                            narrow_ram)) else 0
 
     extra = []
     preset = str(inp.get("preset", "recommended"))
@@ -782,6 +866,10 @@ def _finalize(best, inp, basis, checked):
     rest = [i for i in inp["by_index"] if i not in used]
     ranked = sorted(rest, key=lambda i: (-_f(by_index[i]["mem_bw_gbs"]),
                                          -_f(host_link_for(by_index[i], list(members), by_index)), i))
+    if inp["host"]["machine"] == "aarch64" and best["h3"] > FULL_COVERAGE:
+        notes.append("this host decodes on arm and the plan still leaves %.0f%% of the expert reads to RAM: the "
+                     "CPU hybrid TP path is tuned on x86, so expect that share to answer slower than the "
+                     "estimate says" % (best["h3"] * 100))
     best["planning_basis"] = basis
     best.update({
         "ok": True, "cards": len(members),
@@ -793,6 +881,7 @@ def _finalize(best, inp, basis, checked):
         "reserve_per_card_gib": round(best["reserve_per_card_gib"], 2),
         "t_round_ms": round(best["t_round"] * 1000.0, 3),
         "h1": round(best["h1"], 4), "h2": round(best["h2"], 4), "h3": round(best["h3"], 4),
+        "l3_cost_ms": round(best["l3_cost_ms"], 3), "ram_bw_gbs": round(best["ram_bw_gbs"], 1),
     })
     best["notes"] = notes + best.get("notes", [])
     return best
@@ -871,6 +960,9 @@ def _scores(best, inp):
                      (tier, _label_card(by_index[tier]), best["f2_gib"], best["rate_l2_gbs"],
                       host_link_for(by_index[tier], using, by_index)))
         parts.append("host RAM reads go through %.1f GB/s of decode-pool link" % best["bw_l3_gbs"])
+    parts.append("machine RAM answers %.1f GB/s, so the reads that fell out of both cards cost %.2f ms of a "
+                 "round, reached through %.1f GB/s of pool link" %
+                 (best["ram_bw_gbs"], best["l3_cost_ms"], best["bw_l3_gbs"]))
     parts.append("estimate %.2f ms per decode round, coverage pool %.3f tier %.3f host %.3f" %
                  (best["t_round"] * 1000.0, best["h1"], best["h2"], best["h3"]))
     return ";".join(parts)
@@ -911,7 +1003,8 @@ def to_shell(res):
             ("scores", res["scores"]),
             ("extra", res["extra"]),
             ("basis", res["planning_basis"]),
-            ("reserve", res["reserve_per_card_gib"]),
+            ("reserve", "%.2f" % res["reserve_per_card_gib"]),
+            ("ram_bw", "%.1f" % res["ram_bw_gbs"]),
             ("t_round", res["t_round_ms"]),
             ("coverage", "pool %.3f tier %.3f host %.3f" % (res["h1"], res["h2"], res["h3"])),
             ("backchannel", res.get("backchannel_why", "")),
@@ -954,6 +1047,8 @@ def to_human(res):
         print("  capacity: %s" % ", ".join("card %s has %.2f GiB usable" % (k, v)
                                            for k, v in sorted(res["cards_free_gib"].items())))
     print("  reserve: %.2f GiB per card for dense weights, MTP and the KV cache" % res["reserve_per_card_gib"])
+    print("  host RAM: %.1f GB/s, which prices the %.0f%% of expert reads that stayed on RAM at %.2f ms of a "
+          "decode round" % (res["ram_bw_gbs"], res["h3"] * 100, res["l3_cost_ms"]))
     if res["spare_gpus"]:
         print("  spare cards: %s (a second tier later, or a model on another port)" %
               ", ".join(str(i) for i in res["spare_gpus"]))
@@ -972,6 +1067,8 @@ def main(argv=None):
     ap.add_argument("--gpus", default=None, help="pin the pool, for example 1,2")
     ap.add_argument("--l2-gpu", default=None, help="pin the expert tier card")
     ap.add_argument("--preset", default="recommended", choices=("recommended", "upstream"))
+    ap.add_argument("--host-ram-bw", dest="host_ram_bw", default=None,
+                    help="what the machine's own RAM answers per second, in GB/s")
     ap.add_argument("--force", action="store_true", help="accept a placement that only violates the soft rules")
     ap.add_argument("--shell", action="store_true", help="KEY=value lines for the launcher")
     ap.add_argument("--human", action="store_true", help="prose for install.sh --check")
@@ -992,6 +1089,8 @@ def main(argv=None):
     if not isinstance(raw, dict):
         print("err=the box description must be a JSON object")
         return 2
+    if args.host_ram_bw is not None:
+        raw.setdefault("host", {})["host_ram_bw_gbs"] = args.host_ram_bw
     for key, value in (("mode", args.mode), ("forced_gpus", args.gpus), ("forced_l2_gpu", args.l2_gpu),
                        ("preset", args.preset), ("force", args.force if args.force else None)):
         if value is not None:

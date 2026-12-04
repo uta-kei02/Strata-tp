@@ -28,9 +28,14 @@
 #   --skip-venv        do not make a venv; run.sh then uses the python3 on PATH (or STRATA_TP_PYTHON)
 #   --python <path>    which interpreter makes the venv
 #   --mode <m>         which role each card gets: auto (default), tp, tp+booster, l1+booster, single.
-#                      auto scores the cards by VRAM x VRAM bandwidth (plus a bonus when they are joined by
-#                      NVLink) and reads each card's PCIe path, so the cards worth decoding with get the decode
-#                      pool and the card with the widest link gets the L2 expert tier and the Prefill traffic.
+#                      auto tries every placement the cards could serve and keeps only the ones that pass the
+#                      hard constraints (a toolkit that cannot build a card's architecture, a pool that has to be
+#                      joined by NVLink or a shared switch, and enough VRAM free right now to hold the dense
+#                      weights plus a required MTP head). What is left is scored on five axes: the pool's combined
+#                      VRAM bandwidth and its link, the tier card's link, how the dynamic back channel behaves
+#                      over it, how much of the model lands on cards instead of host RAM, and how fast that RAM
+#                      reads. The cards worth decoding with get the decode pool; the card with the widest link
+#                      gets the L2 expert tier and the Prefill traffic.
 #                      An interactive run then offers the placements this box can actually serve, with its own
 #                      recommendation on Enter; --yes, --check, --dry-run and a pipe never wait for an answer.
 #   --preset <p>       recommended (default) also fills the performance switches this fork measured into the conf
@@ -39,6 +44,11 @@
 #                      to its first part (-00001-of-NNNNN), which is the file the engine opens.
 #   --mtp <dir>        the MTP draft layer folder to put into the conf. Optional: without it the engine starts
 #                      with drafting off, and DYN_DRAFT then has nothing to swap.
+#   --host-ram-bw <GB/s> how fast this box reads its own RAM. The placement scores that as a fifth axis: every
+#                      expert that fits on no card is streamed from host RAM once per decode round, so a narrow
+#                      board (2-channel DDR4) is planned to keep more of the model on the cards than a wide one
+#                      would. Read from the DIMM table when it can be; this is how to say so when it cannot, or
+#                      when a stream benchmark knows better than any table.
 #   --yes              ask nothing, wait for nothing: take the placement auto recommends.
 #   --no-config        write no conf file at all (a build-only run, or a box configured by environment instead)
 #
@@ -105,6 +115,7 @@ usage() { sed -n '1,/^set -euo pipefail$/p' "$0"; }
 CHECK=0; DRY=0; NO_BUILD=0; DEPLOY=0; SKIP_VENV=0; FORCE=0
 SM_LIST=""; CARDS_LIST=""; JOBS=""; BUILD_DIR="build-tp"; CONF_OUT=""; PY=""
 MODE="auto"; PRESET="recommended"; YES=0; NO_CONFIG=0; MODEL_IN=""; MTP_IN=""
+RAM_BW_IN=""; SOLVER_RESERVE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -125,6 +136,7 @@ while [ $# -gt 0 ]; do
     --preset) shift; need_arg PRESET --preset "$@" ;;
     --model) shift; need_arg MODEL_IN --model "$@" ;;
     --mtp) shift; need_arg MTP_IN --mtp "$@" ;;
+    --host-ram-bw) shift; need_arg RAM_BW_IN --host-ram-bw "$@" ;;
     --yes) YES=1 ;;
     --no-config) NO_CONFIG=1 ;;
     *) die "unknown argument \"$1\" (see --help)" ;;
@@ -140,6 +152,17 @@ case "$PRESET" in
 recommended | upstream) ;;
 *) die "--preset takes recommended or upstream, not \"$PRESET\"" ;;
 esac
+
+# What the box reads its own RAM at is a placement input, not a display detail: hand it to every probe and to the
+# solver through the same variable they already read, and refuse a value that is not a number so a typo cannot
+# silently fall back to a guess while looking like a measurement.
+if [ -n "$RAM_BW_IN" ]; then
+    case "$(printf '%s' "$RAM_BW_IN" | tr -dc '0-9.')" in
+    "" | .) die "--host-ram-bw wants a number of GB/s, not \"$RAM_BW_IN\"" ;;
+    esac
+    STRATA_TP_HOST_RAM_BW="$(printf '%s' "$RAM_BW_IN" | tr -dc '0-9.')"
+    export STRATA_TP_HOST_RAM_BW
+fi
 
 [ "$CHECK" = 1 ] && [ "$DRY" = 1 ] && DRY=0
 [ -n "$PY" ] && [ ! -x "$PY" ] && die "--python is not executable: $PY"
@@ -248,10 +271,21 @@ take_plan() {
     if tp_role_plan "$MODE"; then
         POOL="$TP_REC_GPUS"; POOL_L2="$TP_REC_L2"; POOL_CARDS="$TP_REC_CARDS"
         POOL_SM="$TP_REC_SM"; POOL_FAT="$TP_REC_FAT"
+        # How much of each card has to be kept out of the expert arena is a promise about the model, not about the
+        # shape of the run. The solver sized it from the weights, the required MTP head and the context asked for;
+        # the shell rule behind it only knows how many cards there are. One number has to be the answer, and it is
+        # the one that knows what is being loaded - so the solver's reserve is what the conf gets, and the shell
+        # keeps its own number only for the boxes the solver could not speak for.
+        if [ "$TP_REC_PLAN_SRC" = solver ] && [ -n "$TP_REC_RESERVE" ]; then
+            SOLVER_RESERVE="$(awk -v v="$TP_REC_RESERVE" 'BEGIN { printf "%.2f", v + 0 }')"
+        else
+            SOLVER_RESERVE=""
+        fi
         REC_OK=1
         return 0
     fi
     POOL=""; POOL_L2="none"; POOL_CARDS=""; POOL_SM=""; POOL_FAT=""
+    SOLVER_RESERVE=""
     REC_OK=0
     return 1
 }
@@ -478,22 +512,22 @@ MEM_TOTAL="$(tp_mem_total_gib)"
 MEM_AVAIL="$(tp_mem_avail_gib)"
 MLIMIT="$(tp_ulimit_l_gib)"
 # The per-card reserve is a promise the cards that carry the tensor parallel have to keep: the engine reads it once
-# and charges it to each of its NCARD cards (engine/src/split/src/model.cpp:1888), which are the pool cards, not the
-# booster. So the smallest card that sizes the promise is the pool's own smallest. A pool of two or more kept the
-# booster in the view before, and shrinking a 15.2 / cards share that way only ever costs expert budget, never the
-# load itself. For ONE card it is different in kind: the number is that card's envelope for every dense tensor, and
-# letting a small booster beside it pull 6.80 down to 3.60 puts the card back into the overflow the envelope exists
-# to prevent. tp_vram_reserve_gib keeps the shape's own number when no card answered, so an unknown box still gets
-# what it always got.
+# and charges it to each of its NCARD cards (engine/src/split/src/model.cpp:1888), which are the pool cards and
+# never the booster. So the smallest card that sizes the promise is the pool's own smallest - the tier card beside
+# it is not asked to keep anything, and a 12 GB booster pulling a 22 GB pair's 7.60 down to 4.78 is how a 128K
+# context with the MTP head on OOMed on cards that had the room for it. For ONE card it is different in kind: the
+# number is that card's envelope for every dense tensor, and letting a small booster beside it shrink that envelope
+# puts the card back into the overflow the envelope exists to prevent.
+#
+# The number itself comes from the placement solver, which sized it against the model this run is about to serve.
+# tp_vram_reserve_gib is only the floor underneath it - the same shape and the same two clamps, for a box with no
+# python3 or no solver - so the two can never disagree about what a run means.
 POOL_VIEW="$POOL"
-if [ "${POOL_CARDS:-2}" != 1 ] && [ "$POOL_L2" != none ] && [ -n "$POOL_L2" ]; then
-    POOL_VIEW="$POOL,$POOL_L2"
-fi
 POOL_MIN_MIB="$(printf '%s\n' "${ROWS:-}" | awk -F'|' -v list="$POOL_VIEW" '
     BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
     want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
     END { print m + 0 }')"
-CAP_SUG="$(tp_suggest_caps "${POOL_CARDS:-2}" "${POOL_MIN_MIB:-0}")"
+CAP_SUG="$(tp_suggest_caps "${POOL_CARDS:-2}" "${POOL_MIN_MIB:-0}" "${SOLVER_RESERVE:-}")"
 SUG_MEM_CAP=""; SUG_MLOCK=""; SUG_VRAM_RES=""; SUG_CPU_PCT=""
 while IFS='=' read -r k v; do
     case "$k" in
@@ -506,6 +540,19 @@ done <<EOF
 $CAP_SUG
 EOF
 printf '  %-16s %s GiB total, %s GiB available now\n' ram "$MEM_TOTAL" "$MEM_AVAIL"
+# The fifth axis, and the only one no card probe can see: an expert that lands on neither the pool nor the tier is
+# streamed out of host RAM once per decode round, so this number is the speed the model falls back at. Printed with
+# the basis it came from, because a guess and a DIMM table should not look the same to the person reading the plan.
+RAMBW_OUT="$(tp_host_ram_bw_gbs 2>/dev/null)"
+RAMBW_GBS="$(printf '%s\n' "$RAMBW_OUT" | sed -n 's/^gbs=//p')"
+RAMBW_BASIS="$(printf '%s\n' "$RAMBW_OUT" | sed -n 's/^basis=//p')"
+if [ -n "$RAMBW_GBS" ]; then
+    printf '  %-16s %s GB/s to the experts that land on no card (%s)\n' ram_bw "$RAMBW_GBS" "$RAMBW_BASIS"
+    if awk -v v="$RAMBW_GBS" 'BEGIN { exit !(v + 0 > 0 && v + 0 <= 40) }'; then
+        note "    a narrow board is what a fall to host RAM is paid at, so this plan weights the cards harder to"
+        note "    keep the model on them, and prefers a tier it can fill while loading (L2_DIRECT_LOAD)"
+    fi
+fi
 if [ "$MLIMIT" = "-1" ]; then
     printf '  %-16s unlimited\n' memlock
 else
@@ -530,17 +577,18 @@ else
     fi
 fi
 if [ "${POOL_CARDS:-2}" = 1 ]; then
-    note "    one card carries every resident dense tensor, the KV cache and the workspace by itself, so its reserve"
-    note "    is the single-card envelope the engine defaults to (6.80 GiB, engine/src/split/src/model.cpp:1886)"
-    note "    and not a share of 15.2 GiB - on 12 GB that share was 4.78 and the dense set overflowed the card"
-    if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" 'BEGIN { exit !(a + 0 < 6.8) }'; then
+    note "    one card carries every resident dense tensor, the MTP head, the KV cache and the workspace by itself,"
+    note "    so its reserve is that card's whole envelope (${SUG_VRAM_RES:-?} GiB) and not a share of 15.2 GiB -"
+    note "    on 12 GB a share was 4.78, the dense set overflowed the card and the load died part way through"
+    if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" 'BEGIN { exit !(a + 0 < 8.5) }'; then
         note "    even that is kept under 60 % of the card itself (${POOL_MIN_MIB:-0} MiB) here, so the"
         note "    card still has somewhere to put the experts it is being asked to hold"
     fi
 elif [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" -v c="${POOL_CARDS:-2}" \
     'BEGIN { full = 15.2 / (c + 0 < 1 ? 1 : c); exit !(a + 0 < full + 0) }'; then
-    note "    the reserve is capped by the smallest card in view (${POOL_MIN_MIB:-0} MiB): a promise a card cannot"
-    note "    keep stops the run at the pre-flight and empties the engine's expert budget, so the smaller number wins"
+    note "    the reserve is capped by the smallest card of the decode pool (${POOL_MIN_MIB:-0} MiB): a promise a"
+    note "    card cannot keep stops the run at the pre-flight and empties the engine's expert budget, so the"
+    note "    smaller number wins. The tier card beside the pool is never asked to keep any of this."
 fi
 CGSTATE="$(tp_cgroup_state)"
 printf '  %-16s %s\n' cgroup "$CGSTATE"

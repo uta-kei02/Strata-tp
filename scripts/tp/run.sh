@@ -19,6 +19,11 @@
 #   ./scripts/tp/run.sh --mode l1+booster              # when nobody names cards, ask the planner for one shape;
 #                                                      # auto, tp, tp+booster, l1+booster and single are the shapes
 #                                                      # this box may or may not be able to serve
+#   ./scripts/tp/run.sh --host-ram-bw 35               # how fast this box reads its OWN memory. The placement
+#                                                       # scores that as a fifth axis: an expert that lands on no
+#                                                       # card is streamed out of RAM once per decode round, so a
+#                                                       # narrow board is planned to keep more of the model on the
+#                                                       # cards than a wide one would need to
 #   ./scripts/tp/run.sh --check        # resolve everything, run the pre-flight checks, start nothing
 #   ./scripts/tp/run.sh --dry-run      # the same, plus the generated run config on stdout
 #   ./scripts/tp/run.sh --write-config # write the run config and stop (no engine, no server)
@@ -77,6 +82,7 @@ PORT="${STRATA_TP_PORT:-8080}";        HOST="${STRATA_TP_HOST:-127.0.0.1}"
 MEM_CAP_GIB="${STRATA_TP_MEM_CAP_GIB:-32}"; CPU_PCT="${STRATA_TP_CPU_PCT:-50}"
 VRAM_PCT="${STRATA_TP_VRAM_PCT:-100}"; VRAM_RESERVE="${STRATA_TP_VRAM_RESERVE_GIB:-}"
 HOST_RAM_GIB="${STRATA_TP_HOST_RAM_GIB:-}"; CPU_THREADS="${STRATA_TP_CPU_THREADS:-}"
+HOST_RAM_BW="${STRATA_TP_HOST_RAM_BW:-}"
 MLOCK_MAX_GIB="${STRATA_TP_MLOCK_MAX_GIB:-8}"; MEM_SWAP_MAX="${STRATA_TP_MEM_SWAP_MAX:-8}"
 OOMD_PREF="${STRATA_TP_OOMD_PREF:-avoid}"; RESERVE="${STRATA_TP_RESERVE:-0}"
 USE_CGROUP="${STRATA_TP_CGROUP:-auto}"
@@ -111,6 +117,7 @@ FORCE=0; DRY_RUN=0; WRITE_CONFIG=0; CHECK_ONLY=0; SERVER=1; WAIT=0; PRINT_SYSTEM
 # this pass left behind, which is how a one-off run beats a checked-in setting without editing the file.
 CONF_KEYS='MODEL MTP TOKENIZER PACK DRAFT_VOCAB MODEL_NAME MODE GPUS L2_GPU L2_GIB L2_RESERVE_GIB'
 CONF_KEYS="$CONF_KEYS PORT HOST USE_CGROUP MEM_CAP_GIB CPU_PCT VRAM_PCT VRAM_RESERVE HOST_RAM_GIB"
+CONF_KEYS="$CONF_KEYS HOST_RAM_BW"
 CONF_KEYS="$CONF_KEYS MLOCK_MAX_GIB MEM_SWAP_MAX OOMD_PREF RESERVE MAX_CTX MAX_CONTEXT SPEC LOOKUP"
 CONF_KEYS="$CONF_KEYS CONVERSATION_CACHE_MIB CONVERSATION_CACHE_SLOTS DRAFTING LAYER_SPLIT VISION"
 CONF_KEYS="$CONF_KEYS CPU_THREADS WAIT_MODE HOT_US PARK_MS IDLE_US SPIN_PAUSES SPIN_SLEEP_MS WATCHDOG_S"
@@ -216,6 +223,7 @@ while [ $# -gt 0 ]; do
     --vram-pct) shift; need_arg VRAM_PCT --vram-pct "$@" ;;
     --vram-reserve-gib) shift; need_arg VRAM_RESERVE --vram-reserve-gib "$@" ;;
     --host-ram-gib) shift; need_arg HOST_RAM_GIB --host-ram-gib "$@" ;;
+    --host-ram-bw) shift; need_arg HOST_RAM_BW --host-ram-bw "$@" ;;
     --cpu-threads) shift; need_arg CPU_THREADS --cpu-threads "$@" ;;
     --mlock-max-gib) shift; need_arg MLOCK_MAX_GIB --mlock-max-gib "$@" ;;
     --mem-swap-max) shift; need_arg MEM_SWAP_MAX --mem-swap-max "$@" ;;
@@ -310,6 +318,17 @@ if [ -n "$L2_PF" ]; then case "$L2_PF" in 0 | 1 | 2) ;; *) die "L2_PF wants 0, 1
 if [ -n "$L2_DIRECT_LOAD" ]; then
     case "$L2_DIRECT_LOAD" in 0 | 1) ;; *) die "L2_DIRECT_LOAD wants 0 or 1 (got \"$L2_DIRECT_LOAD\")" ;; esac
 fi
+# The fifth axis of the placement: how fast this box reads its own RAM. It is not an engine knob - the engine never
+# sees it - it is how the planner prices an expert that landed on no card, so it is handed over as the environment
+# variable tp_common.sh and tp_solver.py read. A number with a decimal point is fine ("62.5"), anything else is a
+# typo that would otherwise quietly switch the axis off.
+if [ -n "$HOST_RAM_BW" ]; then
+    case "$HOST_RAM_BW" in
+    '' | . | *[!0-9.]* | *.*.*) die "HOST_RAM_BW wants GB/s as a number, not \"$HOST_RAM_BW\"" ;;
+    esac
+    STRATA_TP_HOST_RAM_BW="$HOST_RAM_BW"
+    export STRATA_TP_HOST_RAM_BW
+fi
 
 # ------------------------------------------------------------------- which cards
 # Cards are named the way nvidia-smi numbers them. Nothing in this launcher assumes two of them, a certain model
@@ -361,11 +380,25 @@ MODEL_GIB="$(tp_model_gib "$MODEL" 2>/dev/null)" || MODEL_GIB=""
 MTP_NEEDED=1
 case "$DRAFTING" in off | dflash2) MTP_NEEDED=0 ;; esac
 if [ "$MTP_NEEDED" = 1 ] && { [ -z "$MTP" ] || [ ! -d "$MTP" ]; }; then MTP_NEEDED=0; fi
+# What the placement decided to keep back on each decoding card, in GiB. The solver sizes that promise against the
+# model this run is about to carry - the resident dense set, the draft head it really has, the context it was asked
+# for - while the shell rule below only knows how many cards there are. One number has to be the answer, and it is
+# the one that knows what is being loaded: the conf install.sh writes and this launcher both take the solver's
+# figure as-is, so a box can never read 7.60 from its file and 4.78 from the launcher that starts it. The shell
+# number stays as the floor underneath, for a box with no python3, with STRATA_TP_SOLVER=0, or with a hand-named
+# placement the solver would not judge at all.
+SOLVER_RESERVE=""
+take_solver_reserve() {
+    if [ "${TP_REC_PLAN_SRC:-}" = solver ] && [ -n "${TP_REC_RESERVE:-}" ]; then
+        SOLVER_RESERVE="$(awk -v v="$TP_REC_RESERVE" 'BEGIN { printf "%.2f", v + 0 }')"
+    fi
+}
 if [ -z "$GPUS" ]; then
     if ! STRATA_TP_MODEL_GIB="$MODEL_GIB" STRATA_TP_MAX_CTX="$MAX_CTX" STRATA_TP_MTP_REQ="$MTP_NEEDED" \
         tp_role_plan "$MODE"; then
         die "no card placement fits this box: ${TP_REC_WHY:-nvidia-smi answered nothing}. Name them with --gpus, or ask for another shape with --mode" 2
     fi
+    take_solver_reserve
     GPUS="$TP_REC_GPUS"
     if [ "$L2_GIVEN" = 0 ]; then L2_GPU="$TP_REC_L2"; fi
     plan_notes
@@ -433,10 +466,13 @@ if [ "$GPUS_GIVEN" = 1 ] && [ "${STRATA_TP_SOLVER:-1}" != 0 ] && tp_have python3
         *"GiB usable"* | *"no room left for an expert arena"* | *"MTP was not switched off"*)
             PIN_BAD="${TP_REC_WHY}" ;;
         esac
-    elif [ "${TP_REC_BASIS:-}" = installed ]; then
-        # Legal, but only against the VRAM the card has once nothing else runs on it. One warning, never a stop:
-        # closing the desktop is the whole fix, and stopping a server that would have started is its own bug.
-        PIN_TIGHT=1
+    else
+        take_solver_reserve
+        if [ "${TP_REC_BASIS:-}" = installed ]; then
+            # Legal, but only against the VRAM the card has once nothing else runs on it. One warning, never a stop:
+            # closing the desktop is the whole fix, and stopping a server that would have started is its own bug.
+            PIN_TIGHT=1
+        fi
     fi
 fi
 
@@ -460,18 +496,24 @@ if [ -z "$HOST_RAM_GIB" ]; then
     if [ "$HOST_RAM_GIB" -lt 6 ]; then HOST_RAM_GIB=6; fi
 fi
 if [ -z "$VRAM_RESERVE" ]; then
-    # Per-card headroom for the KV cache and the workspace, sized by the shape of the run: 15.2 GiB split over a
-    # tensor-parallel pool, or the single-card envelope (6.8 GiB, the engine's own default at
-    # engine/src/split/src/model.cpp:1886) when one card carries every dense tensor by itself. Either way the
-    # smallest card the run can see caps the promise - 40 % of it for a pool, 60 % for one card, floor 2 GiB -
-    # because a promise the card cannot keep hurts twice: the pre-flight below stops a run that would have fit
-    # (rc 61), and the engine's own expert budget, free VRAM minus this reserve
-    # (engine/src/split/src/model.cpp:1780-1793), lands at zero.
-    MIN_VRAM_MIB="$(tp_gpu_rows 2>/dev/null | awk -F'|' -v list="$GPUS_EFF" '
-        BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
-        want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
-        END { print m + 0 }')"
-    VRAM_RESERVE="$(tp_vram_reserve_gib "$CARDS" "${MIN_VRAM_MIB:-0}")"
+    if [ -n "$SOLVER_RESERVE" ]; then
+        VRAM_RESERVE="$SOLVER_RESERVE"
+    else
+        # The floor, from the shape alone: 15.2 GiB split over a tensor-parallel pool, or the single-card envelope
+        # (8.5 GiB) when one card carries every dense tensor by itself. Either way the smallest card OF THE DECODE
+        # POOL caps the promise - 40 % of it for a pool, 60 % for one card, floor 2 GiB - because a promise the
+        # card cannot keep hurts twice: the pre-flight below stops a run that would have fit (rc 61), and the
+        # engine's own expert budget, free VRAM minus this reserve (engine/src/split/src/model.cpp:1780-1793),
+        # lands at zero. The card list here is GPUS and not the visible list: the engine charges this to each of
+        # its NCARD cards (engine/src/split/src/model.cpp:1888), which are the decoding pool, and the tier card
+        # beside them answers experts only - letting a 12 GB booster pull a 22 GB pair's 7.60 down to 4.78 is how
+        # a 128K context with the MTP head on OOMed on cards that had the room for it.
+        MIN_VRAM_MIB="$(tp_gpu_rows 2>/dev/null | awk -F'|' -v list="$GPUS" '
+            BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
+            want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
+            END { print m + 0 }')"
+        VRAM_RESERVE="$(tp_vram_reserve_gib "$CARDS" "${MIN_VRAM_MIB:-0}")"
+    fi
 fi
 # The worker budget keeps CARDS + 2 CPUs away from the quota: the barrier-synced workers, one manager thread per card
 # and the CUDA/server threads all live inside the same ceiling, and a worker count that fills the quota exactly ends

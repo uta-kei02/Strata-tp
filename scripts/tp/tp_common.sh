@@ -20,23 +20,77 @@ tp_note() { printf '%s\n' "$*" >&2; }
 # ------------------------------------------------------------------ GPUs
 # tp_gpu_rows: one line per card as "index|name|memory_mib|sm". sm is compute_cap folded into an int (12.0 -> 120).
 # Empty output (or rc 1) means "no nvidia-smi, or no card behind it" - the callers decide what that costs them.
+#
+# Two things a card that owns no VRAM does to this reader, both seen on a real GB10 box:
+#   * memory.total answers "[N/A]" (or nothing at all), because the memory it holds is the system's. Dropping the
+#     row there is what made a 128 GB box with the widest memory on it fail to place at all, so the shared pool
+#     from /proc/meminfo is used for that card instead - the same bytes, seen from the other side.
+#   * compute_cap is withheld as well, so an integrated design falls back to the architecture its name names
+#     (GB10 and DGX Spark are sm_121, Jetson AGX Thor sm_110, Orin sm_87, Xavier sm_72). A card that answers
+#     neither is dropped, exactly as before: guessing an architecture is how a binary gets built that no card loads.
+# The pattern below is tp_uma_name's list in awk form; add a design to both, or to neither.
 tp_gpu_rows() {
     tp_have nvidia-smi || return 1
     nvidia-smi --query-gpu=index,name,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null |
-        awk -F',' 'NF >= 4 {
+        awk -F',' -v totm="$(tp_sys_mem_mib total)" 'NF >= 3 {
             gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); gsub(/^ +| +$/, "", $3); gsub(/^ +| +$/, "", $4)
-            if ($1 == "" || $3 + 0 <= 0) next
+            if ($1 == "") next
+            low = tolower($2)
+            uma = (low ~ /gb10|dgx spark|grace|tegra|integrated|igraph|jetson|thor|orin|xavier/)
+            if ($3 + 0 <= 0) {
+                if (!uma || totm + 0 <= 0) next
+                $3 = totm
+                if (!told) {
+                    print "[note]   a card reported no memory of its own: it shares system RAM, so its size came " \
+                        "from /proc/meminfo (" totm " MiB)" > "/dev/stderr"
+                    told = 1
+                }
+            }
             cc = $4; gsub(/[^0-9]/, "", cc)
+            if (cc == "" && uma) {
+                if (low ~ /gb10|dgx spark/) cc = "121"
+                else if (low ~ /thor/) cc = "110"
+                else if (low ~ /orin/) cc = "87"
+                else if (low ~ /xavier/) cc = "72"
+            }
             if (cc == "") next
             if (cc < 10) cc = cc "0"
             printf "%s|%s|%s|%s\n", $1, $2, $3, cc + 0
         }'
 }
 
+# tp_sys_mem_mib WHICH: MemTotal (WHICH=total) or MemAvailable (WHICH=avail) in whole MiB, rc 1 when nothing
+# answered. tp_mem_total_gib / tp_mem_avail_gib round the same numbers down to whole GiB, which is right for a
+# ceiling and wrong for a card size; this one keeps the MiB. TP_MEMINFO points at another meminfo-shaped file and
+# TP_MEM_TOTAL_MIB / TP_MEM_AVAIL_MIB state a number outright, which is how the mock suite describes a machine
+# whose shared pool it does not have to be.
+tp_sys_mem_mib() {
+    local want="${1:-total}" over digits
+    case "$want" in
+        avail) over="${TP_MEM_AVAIL_MIB:-}" ;;
+        *) want=total; over="${TP_MEM_TOTAL_MIB:-}" ;;
+    esac
+    digits="$(printf '%s' "$over" | tr -dc '0-9')"
+    if [ -n "$digits" ] && awk -v v="$digits" 'BEGIN { exit !(v + 0 > 0) }'; then
+        printf '%s\n' "$digits"
+        return 0
+    fi
+    digits="$(awk -v w="$want" '
+        w == "avail" && $1 == "MemAvailable:" { gsub(/[^0-9]/, "", $2); if ($2 + 0 > 0) { print $2 + 0; exit } }
+        w == "total" && $1 == "MemTotal:" { gsub(/[^0-9]/, "", $2); if ($2 + 0 > 0) { print $2 + 0; exit } }
+    ' "${TP_MEMINFO:-/proc/meminfo}" 2>/dev/null)"
+    [ -n "$digits" ] || return 1
+    printf '%s\n' "$digits"
+}
+
 # tp_gpu_free_rows: one line per card as "index|free_mib" - the VRAM nobody is holding right now. The catalogue
 # size is not enough to place a model on: a card driving a monitor, or one already carrying the server that is
 # running, has real GiB less to give than "memory.total" claims. STRATA_TP_FREE="0:11000,1:21000" injects known
 # numbers, so a box with no GPU at all can still exercise the same arithmetic in a test.
+#
+# A card that shares system RAM answers memory.free the same way it answers memory.total - with nothing - so the
+# pool's MemAvailable is its share: what the rest of the box is not holding at this moment. That is lower than the
+# total, which is exactly the trap an integrated design sets for a placement that reads sizes and never reads frees.
 tp_gpu_free_rows() {
     local out
     if [ -n "${STRATA_TP_FREE:-}" ]; then
@@ -45,9 +99,15 @@ tp_gpu_free_rows() {
         return 0
     fi
     tp_have nvidia-smi || return 1
-    out="$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null |
-        awk -F',' 'NF >= 2 { gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2)
-            if ($1 != "" && $2 ~ /^[0-9]+$/ && $2 + 0 > 0) printf "%s|%d\n", $1, $2 }')"
+    out="$(nvidia-smi --query-gpu=index,name,memory.free --format=csv,noheader,nounits 2>/dev/null |
+        awk -F',' -v avm="$(tp_sys_mem_mib avail)" 'NF >= 2 {
+            gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); gsub(/^ +| +$/, "", $3)
+            if ($1 == "") next
+            if ($3 ~ /^[0-9]+$/ && $3 + 0 > 0) { printf "%s|%d\n", $1, $3; next }
+            if (avm + 0 > 0 &&
+                tolower($2) ~ /gb10|dgx spark|grace|tegra|integrated|igraph|jetson|thor|orin|xavier/)
+                printf "%s|%d\n", $1, avm
+        }')"
     [ -n "$out" ] || return 1
     printf '%s\n' "$out"
 }
@@ -109,14 +169,17 @@ tp_p2p_pairs() {
 }
 
 # tp_uma_name NAME: rc 0 when the marketing name says this is an integrated memory design - DGX Spark's GB10,
-# Grace, Tegra, an iGPU. Such a card owns no VRAM at all: every GiB it holds comes out of the same system RAM
-# the host-resident experts live in, so the placement has to add a shared-memory ceiling for it instead of
-# treating it as a free-standing card.
+# Grace, a Tegra part (Jetson AGX Thor, Orin, Xavier), an iGPU. Such a card owns no VRAM at all: every GiB it
+# holds comes out of the same system RAM the host-resident experts live in, so the placement has to add a
+# shared-memory ceiling for it instead of treating it as a free-standing card. The Jetson families are listed by
+# name because that is all nvidia-smi gives: a Thor answers "NVIDIA Jetson AGX Thor" and nothing about its memory.
+# tp_gpu_rows carries the same list in awk form; add a design to both, or to neither.
 tp_uma_name() {
     local n
     n="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
     case "$n" in
         *gb10*|*"dgx spark"*|*grace*|*tegra*|*integrated*|*igraph*) return 0 ;;
+        *jetson*|*thor*|*orin*|*xavier*) return 0 ;;
     esac
     return 1
 }
@@ -273,20 +336,30 @@ tp_cgroup_state() {
 #     of the smallest card in view (floor 2 GiB), because a promise a card cannot keep stops the pre-flight at rc 61
 #     and empties that card's expert budget.
 #   CARDS == 1 - one card is not a slice, it is the whole machine: every resident dense tensor of all 48 layers,
-#     the KV cache and the workspace all live on it alone. 15.2 / 1 was therefore too small, not too big - on a
-#     12 GB card it promised 4.78 GiB, the dense set overflowed it during the load and the run died part way through
-#     the layers. The number that carries a 12 GB card through all 48 layers and leaves 1.30 GiB spare is 6.8 GiB,
-#     which is also the engine's own default, so this uses that as the single-card envelope. Even that is too much
-#     for a smaller card, so the same 60 % of the card clamp applies with a floor of 2 GiB - below 60 % there is
-#     still a place for the expert arena, and under 2 GiB a reserve stops meaning anything.
+#     the MTP head, the KV cache and the workspace all live on it alone. 15.2 / 1 was therefore too small, not too
+#     big - on a 12 GB card it promised 4.78 GiB, the dense set overflowed it during the load and the run died part
+#     way through the layers. 6.8 GiB, the engine's own default, was measured to be short of that too once an MTP
+#     head is required: what carries a 12 GB card through all 48 layers with MTP and still leaves room to answer is
+#     8.5 GiB, so that is the single-card envelope now. Even that is too much for a smaller card, so the same 60 %
+#     of the card clamp applies with a floor of 2 GiB - below 60 % there is still a place for the expert arena, and
+#     under 2 GiB a reserve stops meaning anything.
 #
-# Unknown card size keeps the shape's own unclamped number (15.2 / cards, or 6.8 for one card), so a box that
+# MIN_VRAM_MIB is the smallest card that CARRIES the run - the pool's own smallest, never the booster beside it.
+# The tier card does not pay this promise at all, and letting a 12 GB booster pull a 2080 Ti pair's 7.60 down to
+# 4.78 is how a 128K context with MTP OOMed on cards that had the room.
+#
+# Unknown card size keeps the shape's own unclamped number (15.2 / cards, or 8.5 for one card), so a box that
 # cannot answer still gets a working default rather than a guess.
+#
+# This is the floor, not the answer: when the placement solver ran it already worked the same job out from the
+# model it is about to serve (dense weights, required MTP head, KV for the context asked for, per card) and
+# install.sh / run.sh take that number. What is kept here is what a box with no python3, or no solver, falls back
+# on - the same shape and the same two clamps, so the two can never disagree about what a run means.
 tp_vram_reserve_gib() {
     awk -v c="${1:-2}" -v v="${2:-0}" 'BEGIN {
         if (c + 0 < 1) c = 1
         if (c + 0 == 1) {
-            r = 6.8
+            r = 8.5
             if (v + 0 > 0) {
                 card = v / 1024
                 cap = card * 0.60
@@ -309,13 +382,19 @@ tp_vram_reserve_gib() {
 # tp_suggest_caps CARDS [MIN_VRAM_MIB]: safe numbers for this box, printed as KEY=value lines.
 #   MEM_CAP_GIB    - 85 % of RAM with 8 GiB kept for the OS, floored at 16
 #   MLOCK_MAX_GIB  - 8 GiB of table locking, shrunk when the box is small or RLIMIT_MEMLOCK is below it
-#   VRAM_RESERVE   - the per-card headroom from tp_vram_reserve_gib: 15.2 / cards for a pool, the single-card
-#                    envelope for one card, in both cases capped by the smallest card involved
+#   VRAM_RESERVE   - the per-card headroom: RESERVE_OVERRIDE when the caller already has one (the placement
+#                    solver's reserve_per_card, which is measured against the model being served), otherwise
+#                    tp_vram_reserve_gib's shape number for the same card count
 #   CPU_PCT        - half the box, so the running desktop and a second server keep their share
 tp_suggest_caps() {
-    local cards="${1:-2}" minvram="${2:-0}" total mlock avail reserve
+    local cards="${1:-2}" minvram="${2:-0}" override="${3:-}" total mlock avail reserve
     total="$(tp_mem_total_gib)"; avail="$(tp_mem_avail_gib)"; mlock="$(tp_ulimit_l_gib)"
-    reserve="$(tp_vram_reserve_gib "$cards" "$minvram")"
+    override="$(printf '%s' "$override" | tr -dc '0-9.')"
+    if [ -n "$override" ] && awk -v v="$override" 'BEGIN { exit !(v + 0 > 0) }'; then
+        reserve="$(awk -v v="$override" 'BEGIN { printf "%.2f", v + 0 }')"
+    else
+        reserve="$(tp_vram_reserve_gib "$cards" "$minvram")"
+    fi
     awk -v t="$total" -v a="$avail" -v c="$cards" -v m="$mlock" -v r="$reserve" 'BEGIN {
         cap = t * 0.85; if (t - cap < 8) cap = t - 8; if (cap < 16) cap = 16; if (cap < 1) cap = 1
         ml = 8; if (t < 32) ml = 4
@@ -719,7 +798,9 @@ tp_mem_bw_guess() {
     awk -v n="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" -v mib="${2:-0}" -v sm="${3:-0}" 'BEGIN {
         v = 0
         if (n ~ /gb10/ || n ~ /dgx spark/) v = 273
+        else if (n ~ /thor/) v = 273
         else if (n ~ /grace/) v = 500
+        else if (n ~ /jetson/) v = 205
         else if (n ~ /tegra/) v = 205
         else if (n ~ /5090/) v = 1792
         else if (n ~ /5080/) v = 960
@@ -748,7 +829,8 @@ tp_mem_bw_guess() {
         else if (n ~ /a6000/) v = 768
         else if (n ~ /ada/) v = 700
         if (v == 0) {
-            if (sm + 0 >= 120) v = 450
+            if (sm + 0 >= 121 || (sm + 0 >= 110 && sm + 0 < 120)) v = 273
+            else if (sm + 0 >= 120) v = 450
             else if (sm + 0 >= 90) v = 1000
             else if (sm + 0 >= 89) v = 700
             else if (sm + 0 >= 86) v = 700
@@ -759,6 +841,94 @@ tp_mem_bw_guess() {
         }
         printf "%.1f\n", v
     }'
+}
+
+# ------------------------------------------------------------------ host RAM bandwidth
+# tp_host_ram_bw_gbs: how fast this box reads its OWN memory, in GB/s, printed as two KEY=value lines
+# ("gbs=..." and "basis=..."). This is the fifth axis the placement scores on, and the one a card probe cannot
+# see: every GiB of experts that fits on neither a card nor the tier is streamed from host RAM once per decode
+# round, so the same cards on a 2-channel DDR4-3200 board (~35 GB/s) lose about twice as much to a fall as they
+# do on a 2-channel DDR5-5600 board (~63 GB/s). A narrow board therefore has to push harder at keeping the model
+# on the cards (a bigger pool, a tier, a direct load that never stages through page-locked RAM), and the reason
+# line has to say so instead of quietly ranking by VRAM alone.
+#
+# In order of trust:
+#   STRATA_TP_HOST_RAM_BW   a person who measured it, or who knows what is under the box. install.sh and run.sh
+#                           pass it through --host-ram-bw, which is also the only way to describe a machine this
+#                           probe has never seen (a stream benchmark number beats any table).
+#   an integrated design    GB10 / DGX Spark and Jetson AGX Thor are on the board's own LPDDR5X (273 GB/s published),
+#                           Grace on its HBM (500), an older Tegra on 205, Xavier on 137. There are no DIMMs to
+#                           read there, and treating the CPU's access to that memory as ordinary host RAM is what
+#                           makes a Spark look fast at exactly the thing it is slow at.
+#   dmidecode -t 17         every populated DIMM's configured speed times its data width, summed, times 0.70. The
+#                           multiplier is not decoration: refresh and read-modify-write are the part the chips never
+#                           bill you for, and it is what makes the sum agree with a stream benchmark (2 x DDR4-3200
+#                           -> 35.8, 2 x DDR5-5600 -> 62.7). The table needs root on most boxes, so this branch is
+#                           only taken when dmidecode actually answers.
+#   the machine class       x86_64 gets 45.0 (a 2-channel DDR4 board: the boring middle of the market, and the
+#                           wrong end to guess high from), an arm host gets 200.0 (an Arm server: eight channels
+#                           and a wide bus). Both are labelled as guesses in the basis line.
+tp_host_ram_bw_gbs() {
+    local ask mach soc
+    ask="$(printf '%s' "${STRATA_TP_HOST_RAM_BW:-}" | tr -dc '0-9.')"
+    mach="$(uname -m 2>/dev/null | tr 'A-Z' 'a-z')"
+    mach="${mach:-unknown}"
+    if [ -n "$ask" ] && awk -v v="$ask" 'BEGIN { exit !(v + 0 > 0) }'; then
+        printf 'gbs=%s\nbasis=stated with --host-ram-bw / STRATA_TP_HOST_RAM_BW\n' "$ask"
+        return 0
+    fi
+    if tp_have nvidia-smi; then
+        soc="$(nvidia-smi --query-gpu=name --format=csv,noheader,nounits 2>/dev/null |
+            awk '{ n = tolower($0)
+                v = 0
+                if (n ~ /gb10|dgx spark|thor/) v = 273
+                else if (n ~ /grace/) v = 500
+                else if (n ~ /orin/) v = 205
+                else if (n ~ /xavier/) v = 137
+                else if (n ~ /jetson|tegra/) v = 205
+                if (v > top) top = v }
+            END { if (top > 0) printf "%.1f\n", top }')"
+        if [ -n "$soc" ]; then
+            printf 'gbs=%s\nbasis=the board memory an integrated design shares with this host\n' "$soc"
+            return 0
+        fi
+    fi
+    tp_host_ram_bw_dimm && return 0
+    case "$mach" in
+        aarch64|arm64)
+            printf 'gbs=200.0\nbasis=guessed: no DIMM table here, so an arm server class\n'; return 0 ;;
+        *)
+            printf 'gbs=45.0\nbasis=guessed: no DIMM table here, so a 2-channel DDR4 board\n'; return 0 ;;
+    esac
+}
+
+# tp_host_ram_bw_dimm: the DIMM half of the probe on its own, so the trust order above stays readable. Same two
+# KEY=value lines; rc 1 when dmidecode is missing, is not allowed to read the table, or names no populated DIMM.
+# A configured speed is used rather than the max each chip could reach, because the memory controller is what
+# actually caps a mixed set of modules.
+tp_host_ram_bw_dimm() {
+    local out sum
+    tp_have dmidecode || return 1
+    out="$(dmidecode -t 17 2>/dev/null)" || return 1
+    case "$out" in
+        *ermission*|*Not\ found*|*'No SMBIOS'*) return 1 ;;
+    esac
+    [ -n "$out" ] || return 1
+    sum="$(printf '%s\n' "$out" | awk '
+        function flush() { if (speed > 0 && bits > 0) { tot += speed * bits / 8.0; n++ } speed = 0; bits = 0 }
+        /^Memory Device/ { flush() }
+        /Configured (Memory|Clock) Speed:/ {
+            for (i = 1; i < NF; i++)
+                if ($i ~ /^[0-9]+(\.[0-9]+)?$/ && ($(i + 1) == "MT/s" || $(i + 1) == "MHz")) { speed = $i + 0; break }
+        }
+        /^[ \t]*Data Width:/ {
+            for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+$/ && $(i + 1) == "bits") { bits = $i + 0; break }
+        }
+        END { flush(); if (n > 0 && tot > 0) printf "%.1f|%d\n", tot / 1000.0 * 0.70, n }')"
+    [ -n "$sum" ] || return 1
+    printf 'gbs=%s\nbasis=%s populated DIMM(s) at their configured speed, x0.70 for what the chips never bill\n' \
+        "${sum%|*}" "${sum#*|}"
+    return 0
 }
 
 # ------------------------------------------------------------------ role planning
@@ -1222,7 +1392,7 @@ so the L2 prefill path stays on"
 # whether it is actually sound. Every one of them is scrubbed down to digits before it goes near the JSON,
 # because it may have been typed into a conf file by hand.
 tp_plan_json() {
-    local mode="${1:-auto}" rows cuda topo host model gib ctx force fgp fl2
+    local mode="${1:-auto}" rows cuda topo host model gib ctx force fgp fl2 ramwb mach
     local TP_JSON_ROWS TP_JSON_TOPO TP_JSON_MODE TP_JSON_HOST TP_JSON_MODEL
     rows="${TP_ROWS_ROLE:-}"
     if [ -z "$rows" ]; then
@@ -1236,12 +1406,25 @@ tp_plan_json() {
         cuda="$(tp_cuda_version 2>/dev/null)" || cuda=""
         topo="$(tp_topo_table 2>/dev/null)"
     fi
+    # What no card probe knows: how fast this box reads its own RAM (the fifth axis, and the speed every expert
+    # that fell off both tiers is streamed at) and what kind of machine it is (an arm host has no CPU Hybrid TP
+    # path to fall back on). Both are optional: the solver keeps its own default when a probe answers nothing.
+    ramwb="$(tp_host_ram_bw_gbs 2>/dev/null | sed -n 's/^gbs=//p')"
+    ramwb="$(printf '%s' "${ramwb:-}" | tr -dc '0-9.')"
+    mach="$(printf '%s' "$(uname -m 2>/dev/null)" | tr -dc 'a-z0-9_-')"
+    mach="${mach:-unknown}"
     host='{"ram_total_gib": '$(tp_mem_total_gib)', "ram_avail_gib": '$(tp_mem_avail_gib)
     if [ -n "$cuda" ]; then
-        host="$host, \"cuda_version\": \"$cuda\"}"
+        host="$host, \"cuda_version\": \"$cuda\""
     else
-        host="$host, \"cuda_version\": null}"
+        host="$host, \"cuda_version\": null"
     fi
+    if [ -n "$ramwb" ]; then
+        host="$host, \"host_ram_bw_gbs\": $ramwb"
+    else
+        host="$host, \"host_ram_bw_gbs\": null"
+    fi
+    host="$host, \"machine\": \"$mach\"}"
     model=""
     gib="$(printf '%s' "${STRATA_TP_MODEL_GIB:-}" | tr -dc '0-9.')"
     if [ -n "$gib" ]; then model='{"model_gib": '$gib; fi
@@ -1365,6 +1548,7 @@ tp_role_plan() {
     TP_REC_L2_DYN=""; TP_REC_L2_2Q=""; TP_REC_BASIS=""; TP_REC_RESERVE=""; TP_REC_TROUND=""
     TP_REC_COVERAGE=""; TP_REC_BACKCHANNEL=""; TP_REC_SPARE=""; TP_REC_POOL_RANKED=""
     TP_REC_EXCLUDED=""; TP_REC_NOTES=""; TP_REC_WARNS=""; TP_REC_SOLVER=""
+    TP_REC_RAM_BW=""
     TP_REC_PLAN_SRC="shell"
     TP_REC_CHOICES=""; TP_ROWS_ROLE=""; TP_ROWS_UNIT=""; TP_ROWS_CARD=""
     TP_PROBED=""; TP_TOPO_CACHE=""; TP_CUDA_CACHE=""
@@ -1407,6 +1591,7 @@ tp_role_plan() {
             t_round) TP_REC_TROUND="$line" ;;
             coverage) TP_REC_COVERAGE="$line" ;;
             backchannel) TP_REC_BACKCHANNEL="$line" ;;
+            ram_bw) TP_REC_RAM_BW="$line" ;;
             spare) TP_REC_SPARE="$line" ;;
             pool_ranked) TP_REC_POOL_RANKED="$line" ;;
             solver) if [ "$line" = solved ]; then TP_REC_PLAN_SRC="solver"; fi ;;

@@ -10,10 +10,15 @@
 # it measures the memory bandwidth of every card and the PCIe path each one really has (the slot and the bridge
 # above the card count, not just what the card answers), and then a solver (scripts/tp/tp_solver.py) places the
 # cards: free VRAM with the MTP head included, the links between cards, a shared PEX uplink and shared-memory
-# (DGX Spark class) cards are hard rules, and what survives is scored on four axes - the memory bandwidth of the
-# decoding pool first, because decoding reads the weights out once per token, then the tier link, then what the
-# back channel would cost (no tier swap is free behind a thin link). It fills in what it decided (--preset upstream
-# leaves every optional line commented out instead, which is the upstream run on the same hardware).
+# cards (DGX Spark GB10, Jetson AGX Thor) are hard rules, and what survives is scored on five axes - the memory
+# bandwidth of the decoding pool first, because decoding reads the weights out once per token, then the tier link,
+# then what the back channel would cost (no tier swap is free behind a thin link), and last how fast THIS box reads
+# its own RAM: an expert that lands on no card is streamed out of it once per decode round, so a 2-channel DDR4
+# board is planned to keep more of the model on the cards than a DDR5 one would (HOST_RAM_BW below). A
+# shared-memory card answers its memory through the same sockets as the host, so nvidia-smi may have nothing to
+# report there; the probe then reads /proc/meminfo instead of giving up on the box. install.sh fills in what it
+# decided (--preset upstream leaves every optional line commented out instead, which is the upstream run on the
+# same hardware).
 
 # ---------------------------------------------------------------- the mix that has run longest (recommended)
 #   MOE_WSHARE = 1                     Phase 9: decode one expert weight block once per window
@@ -47,8 +52,8 @@ GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1
                               # holds the expert tier and takes the Prefill traffic. That is the placement two
                               # unlike cards - neither of which holds the model by itself - are best used for.
                               # install.sh hands the decoding to the card with the widest memory bus, but only while
-                              # that card keeps 11.30 GiB free for the dense weights, the MTP head and the KV cache
-                              # (5.75 GiB each inside a 2-card pool). A small or busy card loses the slot to the
+                              # that card keeps 11.40 GiB free for the dense weights, the MTP head and the KV cache
+                              # (9.05 GiB each inside a 2-card pool). A small or busy card loses the slot to the
                               # roomier one even when its bus is wider, and MTP is not switched off to make a place
                               # fit. Name both indexes yourself to get the other way round (the big card decoding,
                               # long ctx).
@@ -75,14 +80,24 @@ MEM_CAP_GIB     = 32          # memory ceiling for the process group [GiB] -> cg
 CPU_PCT         = 50          # CPU ceiling [%] -> cgroup CPUQuota, and FNX_CPU_THREADS when no cgroup is in charge
 VRAM_PCT        = 100         # share of one card's MAX VRAM the resident experts may take [%] -> FNX_VRAM_PCT
 #VRAM_RESERVE   =             # GiB per card left for the KV cache and workspace -> FNX_VRAM_RESERVE_GIB.
-                              # unset = 15.2 GiB split over the tensor-parallel cards (2 -> 7.60, 3 -> 5.07,
-                              # 4 -> 3.80), kept under 40 % of the smallest card in view (floor 2 GiB). ONE card
-                              # has nothing to split: it carries every dense tensor, the KV cache and the
-                              # workspace alone, so there the number is the single-card envelope the engine
-                              # itself defaults to (6.80, engine/src/split/src/model.cpp:1886) kept under 60 % of
-                              # the card - 4.80 on 8 GB. The old share-of-15.2 answer (4.78 on 12 GB) overflowed
-                              # the card part way through the load.
+                              # unset = what scripts/tp/tp_solver.py works out, and install.sh / run.sh write that
+                              # same number rather than a second formula: two or more cards split 15.2 GiB
+                              # (2 -> 7.60, 3 -> 5.07, 4 -> 3.80) kept under 40 % of the smallest card OF THE
+                              # DECODE POOL, floor 2 GiB. ONE card has nothing to split: it carries every dense
+                              # tensor, the MTP head, the KV cache and the workspace by itself, so there the
+                              # number is a single-card envelope of 8.50 GiB (9.00 at most) kept under 60 % of the
+                              # card - 7.16 on 12 GB, 4.80 on 8 GB. The tier card beside the pool holds no dense
+                              # weights, so L2_GPU never enters this sum or its clamp; the old 4.78 came from
+                              # clamping the pool's share against a 12 GB booster, and 6.80 overflowed a 12 GB
+                              # one-card pool part way through the load. The engine asks only the pool cards for a
+                              # reserve as well (engine/src/split/src/model.cpp:1888); the 6.80 there is the
+                              # fallback for a run that passes nothing (:1886).
 #HOST_RAM_GIB   =             # GiB of expert tables the engine keeps in host RAM -> FNX_EXPERT_RAM_GIB. unset = derived
+#HOST_RAM_BW    =             # GB/s at which this box reads its OWN RAM. Placement only - it reaches no FNX_...
+                              # variable and the engine never sees it: the solver prices the experts that fell out
+                              # of every card against it (its fifth axis), and that is all. unset = the DIMM table
+                              # when the box publishes one, then the SoC name on a Jetson / DGX Spark, then
+                              # uname -m. --host-ram-bw 35 says so by hand when none of them can know.
 MLOCK_MAX_GIB   = 8           # RLIMIT_MEMLOCK ceiling [GiB] for the weight tables (0 = leave ulimit alone)
 MEM_SWAP_MAX    = 8           # cgroup MemorySwapMax [GiB] - a per-swap ceiling, not RAM + swap; 0 = no swap
 OOMD_PREF       = avoid       # systemd-oomd preference for this scope: avoid | omit | none
