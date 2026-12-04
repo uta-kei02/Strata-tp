@@ -66,16 +66,17 @@ explains. No model name appears in the code, so all four shapes below work as th
 | Shape | `GPUS` | `L2_GPU` | What it does |
 |---|---|---|---|
 | (1) two like GPUs, symmetric TP | `0,1` | unset | the weights are split over the two cards and card-to-card exchange runs on direct exchange / RCCL / CPU hybrid TP; the L2 switches are not exported at all |
-| (4) two unlike GPUs, one L1 card + booster | the card with the wider memory bus (with a capacity floor) | the spare card | `strata-split-1` (`NCARD=1`) runs the whole width on one card while the other holds the expert tier. There is no collective at all, so **no `libnccl.so` is needed** (`NCCL_LIB = none` starts). When the booster's PCIe is **narrower than or equal to** L1's, nothing streams to it: `L2_PF = 2`, resident-only, and the L1 card reads the weights over its own wider link. The usual answer for an upgrade box where neither card can hold the model on its own |
+| (4) two unlike GPUs, one L1 card + booster | the one card that can hold the model incl. its MTP head inside the VRAM it really has free (usually the wider memory bus; it falls back to the roomier card only when the fast one cannot fit) | the spare card | `strata-split-1` (`NCARD=1`) runs the whole width on one card while the other holds the expert tier. There is no collective at all, so **no `libnccl.so` is needed** (`NCCL_LIB = none` starts). When the booster's PCIe is **narrower than or equal to** L1's, nothing streams to it: `L2_PF = 2`, resident-only, and the L1 card reads the weights over its own wider link. The usual answer for an upgrade box where neither card can hold the model on its own |
 | (2) two big like GPUs + one of another generation | the two like GPUs | the spare card | L1 = the 2-card TP, L2 = the third card cut off for experts only; the Prefill addends and the Decode arena share are computed there |
 | (3) three like GPUs, symmetric TP | `0,1,2` | unset | TP widened to three cards (`strata-split-3`); experts are split three ways, so the resident share per card shrinks |
 
-`install.sh` proposes this decision itself (two or three like GPUs -> (1) or (3); two like GPUs
-plus a different one -> (2); two cards of different families -> (4)). `--mode` forces a shape, and
-an interactive install offers the ones this box can serve as a numbered choice. Where
-`nvidia-smi topo -m` shows `NVLink` it is used as is; on
-`PIX` / `PXB` / `PHB` the CPU hybrid TP waiting path is what pays (`--dry-run` prints the
-measured link in its `p2p:` line).
+`install.sh` solves this decision with a 4-axis solver (`scripts/tp/tp_solver.py`, next section):
+two or three like GPUs -> (1) or (3); two like GPUs plus a different one -> (2); two cards of
+different families -> (4). `--mode` forces a shape, and an interactive install offers the ones this
+box can serve as a numbered choice. Where `nvidia-smi topo -m` shows `NVLink` it is used as is, and
+**`PIX` (both cards under one PEX switch) now counts as a link TP may be built on**; on
+`PXB` / `PHB` / `SYS` no TP group is formed and the CPU hybrid TP waiting path is what pays
+(`--dry-run` prints the measured link in its `p2p:` line).
 
 ## Automatic role placement (`--mode`) and how bandwidth is measured
 
@@ -91,50 +92,115 @@ Overrides: `STRATA_TP_MEM_BW="0:616.0,1:448.0"` (supply the numbers directly) an
 `STRATA_TP_NO_CUDA_PROBE=1` (skip the CUDA probe), and `STRATA_TP_PCI_SYSFS=<dir>` (read the PCI tree
 somewhere else). Mock environments and a missing driver fall back on their own.
 
-**How `auto` decides** (`--check` prints the score breakdown on one line):
+**How `auto` decides: a four-axis solver** (`scripts/tp/tp_solver.py`, standard library only, up to eight cards):
 
-| Decision | Rule |
+The placement decision moved out of the plain shell rules into an exhaustive Python solve. `install.sh`
+and `run.sh` call the solver by default (`scripts/tp/tp_common.sh:1309`); only a box without `python3`
+falls back to the old rules under `STRATA_TP_SOLVER=0`. The candidates are every
+`(L1 group, tier card, L2_PF)` the box could physically serve: eight identical cards is 1,031 candidates
+and finishes in 23.9 ms. `run.sh` hands the solver the model's real size - the GGUF summed across its
+parts - and the context length (`scripts/tp/run.sh:356`), so a plan is never built on the 78 GB default
+when your own file says otherwise.
+
+**① Hard constraints** (a candidate that fails one is dropped before it is ever scored, and the reason
+comes out as a `skipped:` line):
+
+| Constraint | Rule |
 |---|---|
-| L1 (decoding) group | cards are grouped by the same family with VRAM within 15 %, and each group is scored on **total memory bandwidth (GB/s)** (unknown bandwidth filled with the mean), plus **+25 %** when every pair is NVLink. The best group decodes. **Bandwidth, not VRAM, is the primary key**: decoding reads the weights out once per token, so the token rate is set almost entirely by VRAM bandwidth. Lanes add when cards are pooled, so a pair of the same family normally outruns a single card (2080 Ti 616 GB/s x2 with NVLink = 1540, against a lone 5070 at 672) |
-| leftover -> booster | of the cards left over, the **widest PCIe link** becomes `L2_GPU` (expert tier + Prefill) |
-| mode | a group of two or more plus a spare -> `tp+booster` (2), a group alone -> `tp` (1/3), two cards of different families -> `l1+booster` (4), one card or a box where splitting buys nothing -> `single` |
-| `L2_PF` follows the machine | the comparison uses the **effective** link width. When the booster is **wider**, `L2_PF = 1` (the full booster: an arena plus the Prefill addends, inside the budget left after the streamed slots; the ratio is printed at 1.5x or more). When it is **narrower than or equal to** the decode pool, `L2_PF = 2` (resident-only: the booster takes not one byte of weights from the Host and **computes only the experts resident in its own arena**, while the L1 cards read the rest over their own links; the streamed slots cost 0 B, so that room goes back to the arena). The reason is printed, and a `2` comes with `L2_DIRECT_LOAD = 1`. If one side cannot be read, it stays `1` and says so |
-| capacity floor for `l1+booster` | one card alone has to hold the dense weights plus the KV cache, so when the fastest-memory card is **under 8 GiB** and another card has **16 GiB or more**, that big card takes the decoding instead and `plan:` says so in parentheses. The other way round, the big card decoding to win a long context, is yours with `--gpus` / `--l2-gpu` |
-| expert tier size `L2_GIB` | written **only when the estimate beats 8 GiB**; below that nothing is written and the engine keeps its own 8.0 GiB. The estimate is `0.8 x GiB - 2` for `L2_PF = 1` (it leaves room for the four streamed slots) and `0.9 x GiB` for `L2_PF = 2` (no slots, so the room is arena): a 22 GB card gets 15 or 19. Floor 8 GiB, and the engine's own free-VRAM maths narrows whatever is written from there |
-| what lands in the conf | `--preset recommended` (the default) fills `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 x cards` (16384..131072). Only when it picked `L2_PF = 2` does it also fill `L2_DIRECT_LOAD = 1`, so the arena-resident experts never enter page-locked RAM. `L2_2Q` stays **off by default** (opt-in). `--preset upstream` fills nothing, which is exactly upstream behaviour |
+| Toolkit generation | CUDA 13 and newer cannot build `sm_70`, so a candidate holding one is dropped with its reason and the best answer is chosen among the buildable cards (2080 Ti x2 + 5070, say). If nothing builds at all, it stops with a diagnosis (`scripts/tp/tp_solver.py:84`) |
+| What may form an L1 group | 1, 2, 3, 4, 6 or 8 cards (the same list the engine accepts, `engine/src/split/CMakeLists.txt:140`), same architecture with VRAM within 15 %, and every pair on `NV#` or **`PIX`** (directly under one PCIe switch). A `SYS` / `PHB` hop across the chipset is not TP; `--mode tp` or `--force` lets it through with a warning (`scripts/tp/tp_solver.py:334`) |
+| Free VRAM with the MTP head required | The test runs against `free_gib`, not the catalogue size. A one-card pool must keep **11.30 GiB** (8.40 reserve + a 2.90 expert floor) for the dense weights, the **MTP head** and the KV cache; a two-card pool keeps **5.75 GiB** (4.30 + 1.45). A display-attached card (its own `display_active`, or 0.8 GiB already taken) loses another 1.0 GiB (`scripts/tp/tp_solver.py:212`, `:238`). When no card can hold it, MTP is **not** switched off on the side: the answer names the reason and the ways out (a roomier card, a lighter model, or `--drafting off`) |
+| No double-booking on UMA (DGX Spark GB10 and friends) | An integrated-memory card is dropped as soon as "its own L1/L2 share + the expert remainder on RAM + the vocab tables + a 6.0 GiB margin" exceeds `ram_avail_gib` (`scripts/tp/tp_solver.py:255`). When such a card becomes the tier, `L2_DIRECT_LOAD = 1` is forced so the host keeps no second copy (`scripts/tp/tp_solver.py:764`). Its `host_link` is the physical direct connection, so it counts as its own memory bandwidth |
 
-**Naming a mode**: `--mode tp|tp+booster|l1+booster|single` forces one. A mode a person named
-explicitly that this card count cannot serve is a stop with **`rc 3`** (`--mode tp` on one card,
-`--mode tp+booster` with no spare). `--mode auto`, the default, only warns and still runs the
-toolchain diagnosis and writes the config. The numbered choice appears in a TTY only, with Enter
-taking the recommendation; `--yes`, `--check`, `--dry-run` and piped runs never wait.
+**② The four scored axes** (every surviving candidate is priced as one decode round, and the cheapest
+placement wins):
 
-**Two boxes measured** (what `--check` actually prints):
+| Axis | What it measures |
+|---|---|
+| Pooled memory bandwidth and TP sync | The sum of `mem_bw`, times a per-link factor (`N` 1.00 / `NV` 0.98 / `PIX` 0.94 / `PXB` 0.90 / `PHB` and `SYS` 0.85) and 1.5 % per extra card of synchronisation (`scripts/tp/tp_solver.py:66`, `:68`). Decoding reads the weights out once per token, so this is what the token rate really is. A pool of UMA alone is credited with 45 % of the shared memory (`:69`) |
+| The tier's own VRAM and its link quality | An arena-resident expert is read at the **tier's own** memory bandwidth; only the window's activations and the answer rows cross the link, so the tier is scored at `mem_bw x link quality` (0.85 at 8 GB/s, 0.97 at 30 GB/s) (`scripts/tp/tp_solver.py:76`, `:391`). **A shared PCIe-switch uplink is divided between the cards under it**, so two cards behind one switch never count the upstream wire twice (`scripts/tp/tp_solver.py:361`) |
+| The host remainder and the Prefill correction | The experts that miss the arena become a hit rate through the heat curve (a power of 0.34 fitted to two measured points: 27.5 GiB answers 86 % of the reads, the next 5.5 GiB adds about five points). What still falls to L3 is read at `min(cpu_bw, default 45 GB/s, the pool's own links)`, and the weight that stands outside the arena carries a Prefill correction of 0.05x (`scripts/tp/tp_solver.py:59`-`:61`, `:79`) |
+| What is left over | Cards that did not make the plan come back as `spare:` (leave them idle or serve a second port) and `tier next time:` (the order they would be worth adding once the engine can drive more than one tier) (`scripts/tp/tp_solver.py:789`) |
+
+**③ The switches that come out of the solve** (`--check` prints one line of reason each):
+
+| Knob | How it is set |
+|---|---|
+| `L2_PF` | `1` when the tier's effective link is at least 1.5x the pool's, or wider than the pool's links put together (the full booster, with its streamed slots). Otherwise `2`: resident-only, where the tier takes not one byte of weights from the host and **computes only the experts resident in its own arena**, while the pool reads the rest over its own links; the streamed slots cost 0 B, so that room goes back to the arena. A UMA tier is `1` (`scripts/tp/tp_solver.py:452`) |
+| `L2_DIRECT_LOAD` | `1` for `L2_PF = 2`, for a UMA tier, or when the host RAM is tight (`ram_pressure`): the arena's experts then never enter page-locked RAM (`scripts/tp/tp_solver.py:755`, `:764`) |
+| `L2_DYN` / `L2_2Q` | When the pool plus the tier answer 99 % or more of the expert reads, both go to `0`: nothing is left to swap. A tier link of 15 GB/s or more gets `L2_DYN=2`, with a note that `L2_2Q=1` (`K=8`, `HYS=2.0`, `MIN_HEAT=4.0`) pays once it has been measured. At 8 GB/s or less the swaps stay at the path boundaries (`L2_DYN=2`, `L2_2Q=0`) so a busy second queue cannot fight for the same wire. **`L2_2Q` stays off by default** (opt-in) (`scripts/tp/tp_solver.py:474`) |
+| `L2_GIB` | Written only when the estimate beats 8 GiB: `0.8 x GiB - 2` for `L2_PF = 1` (room for the four streamed slots) and `0.9 x GiB` for `L2_PF = 2` (no slots, so the room is arena). A 22 GB card gets 15 or 19; a 12 GB card stays at the engine's own 8.0 GiB (`scripts/tp/tp_solver.py:379`, `:806`) |
+| What lands in the conf | `--preset recommended` (the default) fills `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=<auto>` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 x cards` (16384..131072). `--preset upstream` fills nothing, which is exactly upstream behaviour |
+
+**④ Representative boxes** (the nine placements the solver test asserts):
+
+| Box | The placement it picks |
+|---|---|
+| DGX Spark GB10 128 GB UMA (273 GB/s) + an external RTX 5060 Ti 16 GB (448 GB/s / USB4 x4) | L1 = the 5060 Ti 16 GB (with MTP), tier = the Spark UMA (`L2_PF=1`, `L2_DIRECT_LOAD=1`, `L2_2Q=0`). Spark alone as L1 is dropped by the shared-RAM budget, so host memory is never booked twice |
+| RTX 5060 Ti 16 GB (Gen5 x8, display attached, 14 GiB free) + RTX 3060 12 GB (x4) | L1 = the 5060 Ti, tier = the 3060 (`L2_PF=2`, `L2_DIRECT_LOAD=1`, conservative back channel) |
+| RTX 5060 8 GB (7 GiB free) + RTX 3060 12 GB (11.5 GiB free) | The 8 GiB card cannot keep the 11.30 GiB MTP floor and is dropped -> L1 = the 3060 12 GB, tier = the 5060 (`L2_PF=1`, so it pulls the Prefill). No slot swap needed |
+| RTX 5070 12 GB (Gen5x16, display attached, 9.1 GiB free) + RTX 2080 Ti 22 GB (Gen3x4, 21.3 GiB free) | The display-attached 5070 does not fit with MTP and is avoided -> L1 = the 2080 Ti 22 GB, tier = the 5070 (`L2_PF=1`) |
+| RTX 2080 Ti 22 GB x2 (Gen3x4 + NVLink) + RTX 5070 12 GB (Gen5x16) | `tp+booster` (`GPUS=1,2`, `L2_GPU=0`, `L2_PF=1`, `L2_DROP_HOST=2`) - the same shape as the production box |
+| Seven cards: V100 16 GB x4 (`sm_70`, NVLink) + 2080 Ti 22 GB x2 + 5070 12 GB | On CUDA 12.8: L1 = V100 x4 (TP=4), tier = the 5070. On CUDA 13.1 the four Volta cards are dropped by the toolchain and it falls back, with a warning, to L1 = 2080 Ti x2 + tier = 5070; the 2080 Ti pair stays listed under `tier next time:` |
+| Two RTX 3060 12 GB under a PEX88048 switch (`PIX`, Gen4x16, one shared Gen4x16 uplink) | `PIX` unlocks TP=2 (`GPUS=0,1`). The shared uplink is divided - 15.75 GB/s per card - and the L3 reads are priced at 31.5 GB/s, never twice |
+| Eight identical cards | Eight-way TP is solvable, and the answer arrives inside 50 ms |
+| A lone RTX 5060 8 GB (the 78 GB class, MTP required) | Nothing fits -> fail closed with the reason, and MTP stays on |
+
+**How it stops**: `install.sh` stops with **`rc 3`** when a `--mode` you named cannot be served by this
+card count (`scripts/tp/install.sh:300`, `:309`); `--mode auto`, the default, only warns and still runs
+the toolchain diagnosis and writes the config. `run.sh` stops **before starting** with **`rc 63`** when
+cards you named with `--gpus` / `--l2-gpu` cannot hold the model with its MTP head
+(`scripts/tp/run.sh:707`; the rc list is at `scripts/tp/run.sh:44`), and stays at a warning under
+`--check` / `--dry-run` (`scripts/tp/run.sh:722`). `--force` relaxes the soft rules such as `SYS` / `PHB`
+TP; it does not wave away the MTP capacity check.
+
+**Two boxes measured** (what `--check` actually printed here, with no GPU memory taken; the output is one
+line per item, wrapped below to read):
 
 ```text
 # three cards (5070 12 GB / 672 GB/s / Gen5x16 plus 2080 Ti 22 GB x2 / 616 GB/s each / NVLink, Gen3x4 slots)
-mode: tp+booster        GPUS = 1,2   L2_GPU = 0   L2_PF = 1
-why:  pool[1,2] score 1540 = 1232.0 GB/s VRAM bandwidth with +25% NVLink, 44.0 GiB
-      L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.94 GB/s)
+$ ./scripts/tp/install.sh --check
+  mode: tp+booster, recommended preset
+  why:  pool[1,2] score 1189 GB/s combined VRAM bandwidth, NVLink link, reserve 4.30 GiB per card
+  why:  booster[0] rtx 5070 (11.94 GiB, 672 GB/s VRAM, 63.0 GB/s to host RAM), arena 8.00 GiB,
+        652 GB/s of VRAM answered over a 63.0 GB/s link
+  L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.9 GB/s), so prefill flows to it
+  back channel: the tier link is 63.0 GB/s, so the hot experts move in on their own: L2_DYN=2; ...
+  fit:    pool 0.919 tier 0.070 host 0.012, about 10.581 ms per decode round
+  note:   host RAM is tight for this plan: the 7.4 GiB that stays on RAM plus the tables needs 20.1 GiB
+          and only 15.0 GiB is free, so the loader goes straight to the arena
+  -> GPUS = 1,2   L2_GPU = 0   L2_PF = 1   L2_DYN = 2   L2_DROP_HOST = 2   L2_DIRECT_LOAD = 1
 
-# two cards (5070 12 GB / 672 GB/s / Gen5x16 plus 2080 Ti 22 GB / 616 GB/s / Gen3x4)
-mode: l1+booster      GPUS = 0   L2_GPU = 1   L2_PF = 2   L2_DEC = 1   L2_DIRECT_LOAD = 1   L2_GIB = 19
-why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
-      L2_PF would be 2: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
-      so it streams no weights: card 1 computes only the experts resident in its own arena, and the L1
-      cards stream the rest
-      L2_DIRECT_LOAD would be 1: the tier's experts go straight into its arena, they never enter page-locked RAM
+# the same box, asked for the one-card-L1 shape by name
+$ ./scripts/tp/install.sh --mode l1+booster --check
+  mode: l1+booster, recommended preset
+  why:  pool[1] score 616 GB/s combined VRAM bandwidth, one card link, reserve 8.40 GiB per card
+  [warn] skipped: card 0 (rtx 5070) has 0.68 GiB usable while the rest of the box runs; a 1-card pool must
+         keep 11.30 GiB of that for the dense weights, the MTP head and the KV cache, which leaves less than
+         the 2.90 GiB an expert pool needs
+  spare:  card 2 is not in this plan: leave it idle or serve a second port with it
+  -> GPUS = 1   L2_GPU = 0   L2_PF = 1   VRAM_RESERVE = 6.80
 ```
 
-That two-card shape puts a **new architecture on L1 (`sm_120`) beside an old one on L2 (`sm_75`)**.
-The engine reads the L2 capability but never branches on it: `engine/src/split/src/l2_offload.cu:2024`
-records it and `engine/src/split/src/l2_offload.cu:2315` only prints it, and `l2_offload.cu`,
-`l2_dec.cu`, `l2_pf.cu` and `l2_q2_core.hpp` hold no `FNX_ARCH` branch at all - the arena budget comes
-from the booster's own free VRAM. The build floors at the **oldest** capability while shipping the
-newer one as real SASS, so both cards run with no JIT. Flooring at `sm_75` does mean
-the optimisations gated on `sm_80` or newer stay off on the 5070 too
-(`engine/src/split/src/kernels.cu:1496`, `attn_prompt_i8.cuh:17`, `gdn_tc_prompt.cuh:12`): keeping
-the old card is the safe side of that trade, and a run that leaves the old card at home gets them back.
+Both runs landed on the installed VRAM: the 5070 only had 0.6-0.7 GiB free while the desktop held it, so
+nothing passed on free VRAM and the `room:` line says the plan is the one for the box with the server
+stopped. The display-attached 5070 with 9.1 GiB free being dropped by the MTP floor is the fourth row of
+the table above (mock).
+
+The shape does not care which way the architectures fall. Those runs put the **older architecture on the
+pool (`sm_75`) and the newer one on the tier (`sm_120`)**, and the other way round solves the same way. The
+engine reads the tier capability but never branches on it: `engine/src/split/src/l2_offload.cu:2024`
+records it and `engine/src/split/src/l2_offload.cu:2315` only prints it, and `l2_offload.cu`, `l2_dec.cu`,
+`l2_pf.cu` and `l2_q2_core.hpp` hold no `FNX_ARCH` branch at all - the arena budget comes from the tier's
+own free VRAM. The build floors at the **oldest** capability the run touches while shipping the newer one
+as real SASS, so neither card needs a JIT (`--check` says so on its `build targets:` and
+`plus real SASS for ...` lines). Flooring at `sm_75` does mean the optimisations gated on `sm_80` or newer
+(`engine/src/split/src/kernels.cu:1496`, `attn_prompt_i8.cuh:17`, `gdn_tc_prompt.cuh:12`) stay off on the
+5070 too: keeping the old card is the safe side of that trade, and a run that leaves the old card at home
+(`--mode single`) gets them back.
+
+Numbered choice appears in a TTY only, with Enter taking the recommendation; `--yes`, `--check`,
+`--dry-run` and piped runs never wait.
 
 `run.sh` uses the same planner: one `GPUS` entry plus an `L2_GPU` resolves `strata-split-1`, and
 `--check` / `--dry-run` / a real start all work on a box with no `libnccl.so`.
@@ -199,12 +265,13 @@ Exit codes:
 |---|---|---|
 | 0 | diagnosis clean / `--dry-run` done / install done | started, or `--check` passed on every item |
 | 2 | bad argument | bad argument, or a card count the engine has no build for |
-| 3 | no placement: nothing answered from `nvidia-smi`, or a `--mode` named explicitly that this card count cannot serve (`tp` on one card, `tp+booster` with no spare). `--mode auto` only warns and still runs the diagnosis and writes the config | no split engine binary (run `install.sh` or point at one with `--exe`) |
+| 3 | no placement: nothing answered from `nvidia-smi`, or a `--mode` named explicitly that this card count cannot serve (`tp` on one card, `tp+booster` with no spare). `--mode auto` only warns and still runs the diagnosis and writes the config. The same stop happens when no card can carry the MTP head, and MTP is never switched off on its own | no split engine binary (run `install.sh` or point at one with `--exe`) |
 | 4 | - | `USE_CGROUP=on` but no `systemd-run --user` scope could be made |
 | 5 | - | no python for `terminal/serve/server.py` (`--no-server` runs the engine alone) |
 | 6 | - | `--model` / `--mtp` / `--tokenizer` / `--pack` points at nothing |
 | 61 | a CUDA build was asked for but the toolchain is short | a TP card's free VRAM is under the reserved floor |
 | 62 | - | the memory cap does not fit this box: it is above the installed RAM, or the allowance it leaves the engine is under 8 GiB |
+| 63 | - | a card named by `--gpus` / `--l2-gpu` cannot hold the model incl. its MTP head in the VRAM that is actually free (`--check` and `--dry-run` only warn) |
 | 64 | - | the port already answers, or `--l2-gpu` names a card that TP already owns |
 | 65 | - | `CUDA_LAUNCH_BLOCKING` is set (this engine's collective setup hangs with it) |
 

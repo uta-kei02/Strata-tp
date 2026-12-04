@@ -190,9 +190,18 @@ else
     warn "  nvidia-smi answered nothing: no driver, or no CUDA card the driver knows"
 fi
 
-# What the placement decision cost, in the machine's own numbers: the score of the pool that won, and the link of
-# the card that got the booster role. Both come out so a person can disagree with the machine about which card
-# should decode, and then say so with --mode.
+# What the placement decision cost, in the machine's own numbers: the score of the pool that won, the link of the
+# card that got the booster role, how much of the expert traffic each tier is expected to answer, and which cards
+# the solver looked at and rejected. All of it comes out so a person can disagree with the machine about which card
+# should decode - and then say so with --mode. The lines the shell planner cannot fill are simply not printed, so
+# STRATA_TP_SOLVER=0 changes the answer without leaving blanks behind.
+each_line() { # each_line <prefix> <multiline-value>
+    local pre="$1" body="$2" ln
+    [ -n "$body" ] || return 0
+    while IFS= read -r ln; do
+        [ -n "$ln" ] && note "$pre$ln"
+    done <<<"$body"
+}
 report_plan() {
     note "  mode: $TP_REC_MODE, $PRESET preset"
     note "  plan: $TP_REC_WHY"
@@ -210,7 +219,29 @@ report_plan() {
             note "  L2_DIRECT_LOAD would be 1: the tier's experts go straight into its arena, they never enter \
 page-locked RAM"
         fi
+        [ -n "$TP_REC_BACKCHANNEL" ] && note "  back channel: $TP_REC_BACKCHANNEL"
     fi
+    if [ -n "$TP_REC_COVERAGE" ]; then
+        note "  fit:    $TP_REC_COVERAGE, about ${TP_REC_TROUND:-?} ms per decode round"
+    fi
+    if [ -n "$TP_REC_BASIS" ]; then
+        if [ "$TP_REC_BASIS" = installed ]; then
+            note "  room:   nothing on this box had enough VRAM free while the rest of it runs, so the cards were planned against their installed VRAM; free the desktop or add a card before trusting a tight fit"
+        else
+            note "  room:   every card was planned against the VRAM actually free right now${TP_REC_RESERVE:+ \
+(${TP_REC_RESERVE} GiB kept per L1 card for weights, MTP head and KV)}"
+        fi
+    fi
+    [ -n "$TP_REC_SPARE" ] && note "  spare:  card $TP_REC_SPARE is not in this plan: leave it idle or serve a second port with it"
+    [ -n "$TP_REC_POOL_RANKED" ] && note "  tier next time: $TP_REC_POOL_RANKED, in the order they would be worth adding to the tier once the engine can use more than one"
+    if [ -n "$TP_REC_EXCLUDED" ]; then
+        local ex_i ex_why
+        while IFS='|' read -r ex_i ex_why; do
+            [ -n "$ex_i" ] && warn "  skipped: $ex_why"
+        done <<<"$TP_REC_EXCLUDED"
+    fi
+    each_line "  note:   " "$TP_REC_NOTES"
+    each_line "[warn] " "$TP_REC_WARNS"
     return 0
 }
 take_plan() {
@@ -560,6 +591,9 @@ if [ "$REC_OK" = 1 ]; then
         done <<<"$(printf '%s' "$TP_REC_EXTRA" | tr ';' '\n')"
     fi
 fi
+# The shape this run settled on is recorded beside the indexes it chose, so a later run.sh re-checks its cards
+# against the same promise instead of re-deriving one. auto stays auto: nothing is promised then.
+add_fill MODE "$MODE"
 add_fill MEM_CAP_GIB "$SUG_MEM_CAP"
 add_fill MLOCK_MAX_GIB "$SUG_MLOCK"
 add_fill VRAM_RESERVE "$SUG_VRAM_RES"

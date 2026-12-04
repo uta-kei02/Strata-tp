@@ -7,6 +7,9 @@
 # than a hard stop. Sourced by scripts/tp/install.sh and scripts/tp/run.sh; it defines functions only.
 
 TP_COMMON_LOADED=1
+# Where this file lives. tp_plan_for needs tp_solver.py, which sits right beside it, and a caller that sourced
+# this from another directory should not have to know the install path.
+TP_COMMON_DIR="${TP_COMMON_DIR:-${BASH_SOURCE[0]%/*}}"
 
 tp_have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -30,6 +33,44 @@ tp_gpu_rows() {
         }'
 }
 
+# tp_gpu_free_rows: one line per card as "index|free_mib" - the VRAM nobody is holding right now. The catalogue
+# size is not enough to place a model on: a card driving a monitor, or one already carrying the server that is
+# running, has real GiB less to give than "memory.total" claims. STRATA_TP_FREE="0:11000,1:21000" injects known
+# numbers, so a box with no GPU at all can still exercise the same arithmetic in a test.
+tp_gpu_free_rows() {
+    local out
+    if [ -n "${STRATA_TP_FREE:-}" ]; then
+        printf '%s\n' "$STRATA_TP_FREE" | tr ',' '\n' |
+            awk -F: 'NF == 2 && $2 + 0 > 0 { printf "%s|%d\n", $1, $2 }'
+        return 0
+    fi
+    tp_have nvidia-smi || return 1
+    out="$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null |
+        awk -F',' 'NF >= 2 { gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2)
+            if ($1 != "" && $2 ~ /^[0-9]+$/ && $2 + 0 > 0) printf "%s|%d\n", $1, $2 }')"
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+
+# tp_display_rows: one line per card as "index|0|1" - 1 when a screen hangs off that card. A display takes about
+# a GiB of VRAM and a share of the memory bandwidth, and neither of those facts shows up in memory.total, so it
+# gets its own column and its own margin in the placement. A driver that does not know the field answers 0.
+tp_display_rows() {
+    local out
+    if [ -n "${STRATA_TP_DISPLAY:-}" ]; then
+        printf '%s\n' "$STRATA_TP_DISPLAY" | tr ',' '\n' |
+            awk -F: '$1 != "" { printf "%s|%s\n", $1,
+                (tolower($2) ~ /^(enabled|active|1)$/ ? 1 : 0) }'
+        return 0
+    fi
+    tp_have nvidia-smi || return 1
+    out="$(nvidia-smi --query-gpu=index,display_active --format=csv,noheader,nounits 2>/dev/null |
+        awk -F',' 'NF >= 2 { gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2)
+            if ($1 != "") printf "%s|%s\n", $1, (tolower($2) ~ /^(enabled|active|1)$/ ? 1 : 0) }')"
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+
 # tp_norm_name: fold a marketing name into a family key. "NVIDIA GeForce RTX 2080 Ti" and "GeForce RTX 2080 Ti"
 # are the same card; "RTX 5070" is not. Only vendor and interface noise is dropped, so a model suffix (Ti, Super)
 # still counts as a different card, which is what the resident plan cares about.
@@ -38,9 +79,12 @@ tp_norm_name() {
         sed -e 's/nvidia//g' -e 's/geforce//g' -e 's/graphics//g' -e 's/oc//g' -e 's/  */ /g' -e 's/^ //' -e 's/ $//'
 }
 
-# tp_p2p_pairs: the NVLink pairs among the cards, read from "nvidia-smi topo -m". Empty when there is none
-# (a PCIe-only box still works: the engine falls back to its CPU hybrid TP path, so this is advice, not a gate).
-tp_p2p_pairs() {
+# tp_topo_table: the whole "nvidia-smi topo -m" matrix, one line per pair as "a-b:KIND" with a < b. KIND is
+# whatever the driver reported - NV4, PIX, PXB, PHB, SYS - and "X" (a card with itself), "NA" and blank are
+# dropped. Placement needs every link type, not just NVLink: two cards under the same PCIe switch (PIX) reach
+# each other P2P without crossing the chipset, which is exactly the difference between a tensor-parallel pool
+# that pays for a round and one that pays for three.
+tp_topo_table() {
     tp_have nvidia-smi || return 1
     nvidia-smi topo -m 2>/dev/null | awk -v esc="$(printf '\033')" '
         { s = $0; if (esc != "") gsub(esc "\\[[0-9;]*m", "", s); $0 = s }
@@ -51,9 +95,30 @@ tp_p2p_pairs() {
         }
         $1 ~ /^GPU[0-9]+$/ {
             me = substr($1, 4); sub(/\.0$/, "", me); me = me + 0
-            for (j = 1; j <= ncol; j++) { v = $(j + 1)
-                if (col[j] > me && v ~ /^NV/) printf "%d-%d:%s\n", me, col[j], v }
+            for (j = 1; j <= ncol; j++) { v = toupper($(j + 1))
+                if (col[j] > me && v != "" && v != "X" && v != "NA" && v != "N/A")
+                    printf "%d-%d:%s\n", me, col[j], v }
         }' | sort -t- -k1,1n
+}
+
+# tp_p2p_pairs: just the NVLink pairs, still in the "1-2:NV2" shape the older callers read. Empty when there is
+# none (a PCIe-only box works: the engine falls back to its CPU hybrid TP path, so this is advice, not a gate).
+tp_p2p_pairs() {
+    tp_have nvidia-smi || return 1
+    tp_topo_table | awk -F: '$2 ~ /^NV/'
+}
+
+# tp_uma_name NAME: rc 0 when the marketing name says this is an integrated memory design - DGX Spark's GB10,
+# Grace, Tegra, an iGPU. Such a card owns no VRAM at all: every GiB it holds comes out of the same system RAM
+# the host-resident experts live in, so the placement has to add a shared-memory ceiling for it instead of
+# treating it as a free-standing card.
+tp_uma_name() {
+    local n
+    n="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    case "$n" in
+        *gb10*|*"dgx spark"*|*grace*|*tegra*|*integrated*|*igraph*) return 0 ;;
+    esac
+    return 1
 }
 
 # tp_recommend: read the cards and set TP_REC_* (GPUS / L2_GPU / CARDS / SM / FAT_SM / WHY).
@@ -374,27 +439,17 @@ tp_pci_dir() {
     return 1
 }
 
-# tp_pcie_chain BDF: what the slot allows, which is the weakest link on the whole path - the card plus every
-# bridge above it. A x16 card wired into a x4 slot answers x4 here while its own max_link_width proudly keeps
-# saying 16, and the x4 is the number a prefill decision has to respect. Prints "egen|ewid"; either half is
-# empty when that half never answered. The step upwards comes from a "parent" file when the tree carries one
-# (a test tree, or any layout without symlinks), otherwise from the sysfs symlink, which already points at the
-# upstream bridge; the walk stops as soon as the parent is not another PCI device directory.
-tp_pcie_chain() {
-    local root dir egen="" ewid="" hop=1 sidecar sp wd gt n up
+# tp_pci_walk BDF: the card's own directory and every PCI device directory above it, one line per directory,
+# innermost first. Both ways a parent gets spelled: a "parent" sidecar file when the tree carries one (a test
+# tree, or any layout without symlinks), otherwise the sysfs symlink's own parent, which already points at the
+# upstream bridge. The walk stops as soon as the parent is not another PCI device directory.
+tp_pci_walk() {
+    local root dir hop=0 sidecar up
     root="$(tp_pci_root)"
     dir="$(tp_pci_dir "${1:-}")" || return 1
     while [ -n "$dir" ] && [ "$hop" -le 10 ]; do
-        if [ -r "$dir/max_link_speed" ]; then
-            sp="$(cat "$dir/max_link_speed" 2>/dev/null)" || sp=""
-            gt="$(tp_gt2gen "$sp")"
-            if [ "${gt:-0}" -ge 1 ] && { [ -z "$egen" ] || [ "$gt" -lt "$egen" ]; }; then egen="$gt"; fi
-        fi
-        if [ -r "$dir/max_link_width" ]; then
-            wd="$(cat "$dir/max_link_width" 2>/dev/null)" || wd=""
-            n="$(printf '%s' "$wd" | tr -dc '0-9')"
-            if [ "${n:-0}" -gt 0 ] && { [ -z "$ewid" ] || [ "$n" -lt "$ewid" ]; }; then ewid="$n"; fi
-        fi
+        printf '%s\n' "$dir"
+        hop=$((hop + 1))
         sidecar=""
         if [ -r "$dir/parent" ]; then sidecar="$(cat "$dir/parent" 2>/dev/null | tr -d '\n\r')"; fi
         if [ -n "$sidecar" ]; then
@@ -412,9 +467,72 @@ tp_pcie_chain() {
         fi
         if [ -z "$up" ] || [ ! -d "$up" ]; then break; fi
         dir="$up"
-        hop=$((hop + 1))
     done
+    return 0
+}
+
+# tp_pci_top BDF: the highest PCI device directory above a card - the root port, or the upstream switch port,
+# that its link really terminates in. Two cards behind one PEX88048-style switch land on the same directory
+# here, which is how a shared uplink gets recognised as one wire instead of two slots.
+tp_pci_top() {
+    local last="" dir
+    while IFS= read -r dir; do
+        if [ -n "$dir" ]; then last="$dir"; fi
+    done <<<"$(tp_pci_walk "${1:-}" 2>/dev/null)"
+    [ -n "$last" ] || return 1
+    printf '%s\n' "$last"
+}
+
+# tp_pcie_chain BDF: what the slot allows, which is the weakest link on the whole path - the card plus every
+# bridge above it. A x16 card wired into a x4 slot answers x4 here while its own max_link_width proudly keeps
+# saying 16, and the x4 is the number a prefill decision has to respect. Prints "egen|ewid"; either half is
+# empty when that half never answered. The walk itself is tp_pci_walk; this only folds the minima.
+tp_pcie_chain() {
+    local dir egen="" ewid="" sp wd gt n
+    tp_pci_dir "${1:-}" >/dev/null || return 1
+    while IFS= read -r dir; do
+        if [ -n "$dir" ] && [ -r "$dir/max_link_speed" ]; then
+            sp="$(cat "$dir/max_link_speed" 2>/dev/null)" || sp=""
+            gt="$(tp_gt2gen "$sp")"
+            if [ "${gt:-0}" -ge 1 ] && { [ -z "$egen" ] || [ "$gt" -lt "$egen" ]; }; then egen="$gt"; fi
+        fi
+        if [ -r "$dir/max_link_width" ]; then
+            wd="$(cat "$dir/max_link_width" 2>/dev/null)" || wd=""
+            n="$(printf '%s' "$wd" | tr -dc '0-9')"
+            if [ "${n:-0}" -gt 0 ] && { [ -z "$ewid" ] || [ "$n" -lt "$ewid" ]; }; then ewid="$n"; fi
+        fi
+    done <<<"$(tp_pci_walk "${1:-}")"
     printf '%s|%s\n' "$egen" "$ewid"
+}
+
+# tp_upstream_rows: stdin is the eight column tp_pcie_rows output, stdout is "index|group|gbps" - the switch or
+# root port each card's link ends in, and what that link can carry. Cards in the same group share the wire, so
+# "three x16 cards on their own root complex" and "three x16 cards behind one x16 uplink" read differently here;
+# only the second reading is honest, and the solver divides the number by the cards this plan actually drives.
+# A blank group or bandwidth is simply "sysfs did not answer". STRATA_TP_UPSTREAM="0:0000:00:01.0:63.0" injects
+# both halves, which is how a test box without a real sysfs tree still exercises the shared-uplink rule.
+tp_upstream_rows() {
+    local idx bdf gen wid cgen cwid gsl wsl top gbps sp wd gt nw
+    if [ -n "${STRATA_TP_UPSTREAM:-}" ]; then
+        printf '%s\n' "$STRATA_TP_UPSTREAM" | tr ',' '\n' |
+            awk -F: '$1 != "" { printf "%s|%s|%s\n", $1, $2, ($3 ~ /^[0-9]+(\.[0-9]+)?$/ ? $3 : "") }'
+        return 0
+    fi
+    while IFS='|' read -r idx bdf gen wid cgen cwid gsl wsl; do
+        [ -n "$idx" ] || continue
+        top="$(tp_pci_top "$bdf" 2>/dev/null)" || top=""
+        gbps=""
+        if [ -n "$top" ] && [ -r "$top/max_link_speed" ]; then
+            sp="$(cat "$top/max_link_speed" 2>/dev/null)" || sp=""
+            wd="$(cat "$top/max_link_width" 2>/dev/null)" || wd=""
+            gt="$(tp_gt2gen "$sp")"
+            nw="$(printf '%s' "$wd" | tr -dc '0-9')"
+            if [ "${gt:-0}" -ge 1 ] && [ "${nw:-0}" -gt 0 ]; then
+                gbps="$(tp_pcie_gbps "$gt" "$nw" 2>/dev/null)" || gbps=""
+            fi
+        fi
+        printf '%s|%s|%s\n' "$idx" "${top:+$(basename "$top")}" "$gbps"
+    done
 }
 
 # tp_pcie_eff GEN WIDTH CGEN CWID EGEN EWID: the number to plan around, printed as "gen|width|gbps". Three
@@ -591,16 +709,72 @@ PYMEMBW
     printf '%s\n' "$out"
 }
 
+# tp_mem_bw_guess NAME VRAM_MIB SM: the VRAM bandwidth this model of card is published at, in GB/s. Used only
+# where the CUDA attribute probe was blocked - no libcuda, a mock box, a driver that should not be touched - so
+# the placement still ranks cards by the thing decode actually consumes instead of by size. A measurement always
+# wins: tp_role_rows keeps the probe in column 5 and this guess in column 20, and the JSON hands the solver
+# whichever of the two answered. An unknown name falls back to the architecture class, then to the size, then to
+# a deliberately boring 400 - so a card that never answered is never treated as infinitely fast.
+tp_mem_bw_guess() {
+    awk -v n="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" -v mib="${2:-0}" -v sm="${3:-0}" 'BEGIN {
+        v = 0
+        if (n ~ /gb10/ || n ~ /dgx spark/) v = 273
+        else if (n ~ /grace/) v = 500
+        else if (n ~ /tegra/) v = 205
+        else if (n ~ /5090/) v = 1792
+        else if (n ~ /5080/) v = 960
+        else if (n ~ /5070 ti/) v = 896
+        else if (n ~ /5070/) v = 672
+        else if (n ~ /5060/) v = 448
+        else if (n ~ /4090/) v = 1008
+        else if (n ~ /4080/) v = 717
+        else if (n ~ /4070/) v = 504
+        else if (n ~ /4060 ti/) v = 288
+        else if (n ~ /4060/) v = 272
+        else if (n ~ /3090 ti/) v = 1008
+        else if (n ~ /3090/) v = 936
+        else if (n ~ /3080/) v = 717
+        else if (n ~ /3070/) v = 448
+        else if (n ~ /3060 ti/) v = 560
+        else if (n ~ /3060/) v = 360
+        else if (n ~ /2080 ti/) v = 616
+        else if (n ~ /2080/) v = 448
+        else if (n ~ /2070/) v = 448
+        else if (n ~ /1660/) v = 192
+        else if (n ~ /1080/) v = 320
+        else if (n ~ /v100/) v = 900
+        else if (n ~ /a100 80/) v = 2039
+        else if (n ~ /a100/) v = 1555
+        else if (n ~ /a6000/) v = 768
+        else if (n ~ /ada/) v = 700
+        if (v == 0) {
+            if (sm + 0 >= 120) v = 450
+            else if (sm + 0 >= 90) v = 1000
+            else if (sm + 0 >= 89) v = 700
+            else if (sm + 0 >= 86) v = 700
+            else if (sm + 0 >= 75) v = 600
+            else if (sm + 0 >= 70) v = 900
+            else if (mib + 0 >= 20000) v = 700
+            else v = 400
+        }
+        printf "%.1f\n", v
+    }'
+}
+
 # ------------------------------------------------------------------ role planning
 # tp_role_rows: every card with everything the planner needs, one line each as
-#   index|family|vram_mib|sm|mem_gbps|pcie_gbps|gen|width|gen_cur|width_cur|nvlink_peers|nvlink_list|gen_slot|width_slot
+#   index|family|vram_mib|sm|mem_gbps|pcie_gbps|gen|width|gen_cur|width_cur|nvlink_peers|nvlink_list|gen_slot|width_slot|free_mib|display|upstream_group|upstream_gbps|is_uma|mem_gbps_guess
+# Columns 1-14 are what the shell planner reads and are unchanged. Columns 15-20 are what the placement solver
+# additionally needs: the VRAM free right now, whether a screen is attached, the switch the link ends in and what
+# that switch can carry, whether the card shares system memory, and the published bandwidth used when the CUDA
+# probe stayed quiet.
 # pcie_gbps is the usable link: the narrowest of what the card can do, what it runs at now, and what the slot
 # above it allows (gen and width folded independently, because they arrive as pairs). Columns 7-10 and 13-14 keep
 # the three separate answers so the log can still show the difference between them. mem_gbps is empty when the
 # CUDA probe was skipped or refused; the scoring step substitutes a mean rather than a zero, so "unknown" never
 # quietly loses to a card that happened to answer.
 tp_role_rows() {
-    local gpuroles gpufam pcierows membwrows nvrows
+    local gpuroles gpufam pcierows membwrows nvrows freerows disprows uprows umain guessrows
     gpuroles="$(tp_gpu_rows)" || return 1
     [ -n "$gpuroles" ] || return 1
     gpufam="$(printf '%s\n' "$gpuroles" | while IFS='|' read -r g nm mem sm; do
@@ -609,7 +783,26 @@ tp_role_rows() {
     pcierows="$(tp_pcie_rows 2>/dev/null)"
     membwrows="$(tp_mem_bw_rows 2>/dev/null)"
     nvrows="$(tp_p2p_pairs 2>/dev/null)"
+    freerows="$(tp_gpu_free_rows 2>/dev/null)"
+    disprows="$(tp_display_rows 2>/dev/null)"
+    uprows="$(printf '%s\n' "$pcierows" | tp_upstream_rows 2>/dev/null)"
+    # The integrated-memory cards, from an explicit list (a mock, or a box whose name says nothing) plus a scan
+    # of the names nvidia-smi gave back. Both feed one set, because "GB10" and "dgx spark" mean the same thing.
+    umain="$(printf '%s' "${STRATA_TP_UMA:-}" | tr -d ' ')"
+    while IFS='|' read -r g nm mem sm; do
+        [ -n "$g" ] || continue
+        case ",$umain," in *",$g,"*) continue ;; esac
+        if tp_uma_name "$nm"; then
+            if [ -n "$umain" ]; then umain="$umain,$g"; else umain="$g"; fi
+        fi
+    done <<<"$gpufam"
+    guessrows="$(printf '%s\n' "$gpufam" | while IFS='|' read -r g nm mem sm; do
+        [ -n "$g" ] || continue
+        printf '%s|%s\n' "$g" "$(tp_mem_bw_guess "$nm" "$mem" "$sm")"
+    done)"
     TP_IN_GPU="$gpufam" TP_IN_PCIE="$pcierows" TP_IN_MEM="$membwrows" TP_IN_NV="$nvrows" \
+    TP_IN_FREE="$freerows" TP_IN_DISP="$disprows" TP_IN_UP="$uprows" TP_IN_UMA="$umain" \
+    TP_IN_GUESS="$guessrows" \
     awk 'BEGIN {
         split(".25 .5 .985 1.97 3.94 7.56", co, " ")
         split(ENVIRON["TP_IN_PCIE"], R, "\n")
@@ -635,6 +828,31 @@ tp_role_rows() {
             split(a[1], e, "-")
             nvp[e[1] " " e[2]] = 1
             nvp[e[2] " " e[1]] = 1
+        }
+        split(ENVIRON["TP_IN_FREE"], R, "\n")
+        for (i in R) {
+            split(R[i], f, "|")
+            gsub(/^ +| +$/, "", f[1])
+            if (f[1] != "" && f[2] + 0 > 0) fr[f[1]] = f[2] + 0
+        }
+        split(ENVIRON["TP_IN_DISP"], R, "\n")
+        for (i in R) {
+            split(R[i], f, "|")
+            if (f[1] != "") dsp[f[1]] = (f[2] + 0 == 1 ? 1 : 0)
+        }
+        split(ENVIRON["TP_IN_UP"], R, "\n")
+        for (i in R) {
+            split(R[i], f, "|")
+            if (f[1] == "") continue
+            if (f[2] != "") ug[f[1]] = f[2]
+            if (f[3] + 0 > 0) ub[f[1]] = f[3]
+        }
+        split(ENVIRON["TP_IN_UMA"], R, ",")
+        for (i in R) if (R[i] != "") uma[R[i]] = 1
+        split(ENVIRON["TP_IN_GUESS"], R, "\n")
+        for (i in R) {
+            split(R[i], f, "|")
+            if (f[1] != "" && f[2] + 0 > 0) gs[f[1]] = f[2] + 0
         }
         split(ENVIRON["TP_IN_GPU"], R, "\n")
         for (i = 1; (i in R); i++) {
@@ -673,10 +891,13 @@ tp_role_rows() {
                     peers = (peers == "" ? o : peers "," o)
                 }
             }
-            printf "%s|%s|%d|%s|%s|%.2f|%d|%d|%s|%s|%d|%s|%s|%s\n", g, fam[g], vram[g], sm[g],
+            printf "%s|%s|%d|%s|%s|%.2f|%d|%d|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%s|%s\n", g, fam[g], vram[g], sm[g],
                 (bw > 0 ? sprintf("%.1f", bw) : ""), gbps, gen, wid,
                 (g in cg ? cg[g] : ""), (g in cw ? cw[g] : ""), cnt, peers,
-                (g in sg ? sg[g] : ""), (g in sw ? sw[g] : "")
+                (g in sg ? sg[g] : ""), (g in sw ? sw[g] : ""),
+                (g in fr && fr[g] > 0 ? fr[g] : vram[g]), (g in dsp ? dsp[g] : 0),
+                (g in ug ? ug[g] : ""), (g in ub ? ub[g] : ""),
+                (g in uma ? 1 : 0), (g in gs ? gs[g] : "")
         }
     }' | awk -F'|' 'NF >= 4 && $1 != ""'
 }
@@ -990,20 +1211,163 @@ so the L2 prefill path stays on"
     return 0
 }
 
+# tp_plan_json [MODE]: one JSON line that describes this box the way tp_solver.py wants it.
+#
+# The cards come out of TP_ROWS_ROLE (the twenty columns tp_role_rows assembles), the links out of the whole
+# "nvidia-smi topo -m" matrix, the RAM out of /proc/meminfo, the toolchain out of nvcc. TP_PROBED=1 together
+# with TP_TOPO_CACHE / TP_CUDA_CACHE lets tp_role_plan pay for those two probes once, not once per mode.
+# Four variables let the caller state what no probe can know: STRATA_TP_MODEL_GIB (the real size of the GGUF set
+# about to be served), STRATA_TP_MAX_CTX, STRATA_TP_MTP_REQ=0 for "this run has no MTP head, and I mean it", and
+# STRATA_TP_FORCE_GPUS / STRATA_TP_FORCE_L2 to pin a placement somebody already chose so the solver can be asked
+# whether it is actually sound. Every one of them is scrubbed down to digits before it goes near the JSON,
+# because it may have been typed into a conf file by hand.
+tp_plan_json() {
+    local mode="${1:-auto}" rows cuda topo host model gib ctx force fgp fl2
+    local TP_JSON_ROWS TP_JSON_TOPO TP_JSON_MODE TP_JSON_HOST TP_JSON_MODEL
+    rows="${TP_ROWS_ROLE:-}"
+    if [ -z "$rows" ]; then
+        rows="$(tp_role_rows 2>/dev/null)" || rows=""
+    fi
+    [ -n "$rows" ] || return 1
+    if [ "${TP_PROBED:-0}" = 1 ]; then
+        cuda="${TP_CUDA_CACHE:-}"
+        topo="${TP_TOPO_CACHE:-}"
+    else
+        cuda="$(tp_cuda_version 2>/dev/null)" || cuda=""
+        topo="$(tp_topo_table 2>/dev/null)"
+    fi
+    host='{"ram_total_gib": '$(tp_mem_total_gib)', "ram_avail_gib": '$(tp_mem_avail_gib)
+    if [ -n "$cuda" ]; then
+        host="$host, \"cuda_version\": \"$cuda\"}"
+    else
+        host="$host, \"cuda_version\": null}"
+    fi
+    model=""
+    gib="$(printf '%s' "${STRATA_TP_MODEL_GIB:-}" | tr -dc '0-9.')"
+    if [ -n "$gib" ]; then model='{"model_gib": '$gib; fi
+    ctx="$(printf '%s' "${STRATA_TP_MAX_CTX:-}" | tr -dc '0-9')"
+    if [ -n "$ctx" ]; then
+        if [ -n "$model" ]; then model="$model, "; else model="{"; fi
+        model="$model\"max_ctx\": $ctx"
+    fi
+    if [ "${STRATA_TP_MTP_REQ:-1}" = 0 ]; then
+        if [ -n "$model" ]; then model="$model, "; else model="{"; fi
+        model="$model\"mtp_required\": false"
+    fi
+    if [ -n "$model" ]; then model="$model}"; else model="{}"; fi
+    force=""
+    fgp="$(printf '%s' "${STRATA_TP_FORCE_GPUS:-}" | tr -dc '0-9,')"
+    fl2="$(printf '%s' "${STRATA_TP_FORCE_L2:-}" | tr -dc '0-9')"
+    if [ -n "$fgp" ]; then force="$force, \"forced_gpus\": \"$fgp\""; fi
+    if [ -n "$fl2" ]; then force="$force, \"forced_l2_gpu\": \"$fl2\""; fi
+    TP_JSON_ROWS="$rows" TP_JSON_TOPO="$topo" TP_JSON_MODE="$mode"
+    TP_JSON_HOST="$host" TP_JSON_MODEL="$model" TP_JSON_FORCE="$force"
+    export TP_JSON_ROWS TP_JSON_TOPO TP_JSON_MODE TP_JSON_HOST TP_JSON_MODEL TP_JSON_FORCE
+    awk 'function q(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return "\"" s "\"" }
+function num(s) { return (s ~ /^-?[0-9]+(\.[0-9]+)?$/ ? s : "null") }
+BEGIN {
+    nr = split(ENVIRON["TP_JSON_ROWS"], R, "\n")
+    nt = split(ENVIRON["TP_JSON_TOPO"], T, "\n")
+    topo = ""
+    for (i = 1; i <= nt; i++) {
+        if (T[i] !~ /^[0-9]+-[0-9]+:/) continue
+        k = T[i]
+        sub(/:.*/, "", k)
+        v = substr(T[i], length(k) + 2)
+        if (topo != "") topo = topo ","
+        topo = topo q(k) ":" q(v)
+    }
+    g = ""
+    for (i = 1; i <= nr; i++) {
+        if (R[i] == "") continue
+        split(R[i], f, "|")
+        if (f[1] == "") continue
+        free = (f[15] + 0 > 0 ? f[15] + 0 : f[3] + 0)
+        bw = (f[5] + 0 > 0 ? f[5] + 0 : (f[20] + 0 > 0 ? f[20] + 0 : 0))
+        one = "{"
+        one = one q("index") ":" (f[1] + 0)
+        one = one "," q("name") ":" q(f[2])
+        one = one "," q("arch") ":" (f[4] + 0)
+        one = one "," q("total_gib") ":" sprintf("%.2f", (f[3] + 0) / 1024)
+        one = one "," q("free_gib") ":" sprintf("%.2f", free / 1024)
+        one = one "," q("display_active") ":" (f[16] + 0 == 1 ? "true" : "false")
+        one = one "," q("mem_bw_gbs") ":" sprintf("%.1f", bw)
+        one = one "," q("host_link_gbs") ":" sprintf("%.2f", f[6] + 0)
+        one = one "," q("pcie_upstream_group") ":" (f[17] == "" ? "null" : q(f[17]))
+        one = one "," q("pcie_upstream_gbs") ":" num(f[18])
+        one = one "," q("is_uma") ":" (f[19] + 0 == 1 ? "true" : "false")
+        one = one "}"
+        if (g != "") g = g ","
+        g = g one
+    }
+    printf "{\"gpus\":[%s],\"topo\":{%s},\"host\":%s,\"model\":%s,\"mode\":%s%s}\n",
+        g, topo, ENVIRON["TP_JSON_HOST"], ENVIRON["TP_JSON_MODEL"], q(ENVIRON["TP_JSON_MODE"]),
+        ENVIRON["TP_JSON_FORCE"]
+}'
+}
+
+# tp_plan_for MODE: decide one placement, with the solver on top and the shell rules as the floor under it.
+#
+# tp_solver.py is the real answer: it enumerates every pool/tier split this box could serve, applies the hard
+# rules before anything is chosen (a toolchain generation that cannot build an architecture, an MTP head that has
+# to fit inside VRAM that is actually free, two cards sharing one PCIe uplink, a UMA card whose memory IS the
+# host's RAM), and then keeps the split whose decode round is shortest. The shell planner stays as the floor: no
+# python3, no solver file, STRATA_TP_SOLVER=0, or a box that cannot be described at all, and the rules that have
+# always placed these machines place it. One difference is deliberate: when the solver answers "nothing fits",
+# that answer is printed as it stands instead of falling back, because it names the card that was too small and
+# what it was too small for - which is the one thing a rule of thumb can never tell you.
+tp_plan_for() {
+    local want="${1:-auto}" solver="${TP_COMMON_DIR}/tp_solver.py" json out rc
+    if [ "${STRATA_TP_SOLVER:-1}" = 0 ] || ! tp_have python3 || [ ! -r "$solver" ]; then
+        rc=0
+        tp_pick "$want" || rc=$?
+        return $rc
+    fi
+    json="$(tp_plan_json "$want" 2>/dev/null)" || json=""
+    if [ -z "$json" ]; then
+        rc=0
+        tp_pick "$want" || rc=$?
+        return $rc
+    fi
+    rc=0
+    out="$(printf '%s\n' "$json" | python3 "$solver" --shell --preset "${TP_PRESET:-recommended}" 2>/dev/null)" || rc=$?
+    if [ "$rc" = 1 ] && [ -n "$out" ]; then
+        printf '%s\n' "$out"
+        return 1
+    fi
+    if [ "$rc" != 0 ] || [ -z "$out" ]; then
+        rc=0
+        tp_pick "$want" || rc=$?
+        return $rc
+    fi
+    printf '%s\nsolver=solved\n' "$out"
+    return 0
+}
+
 # tp_role_plan [MODE]: the entry point install.sh and run.sh use.
 #
-# Every mode is evaluated (each tp_pick runs in its own subshell, so the tables are recomputed rather than
-# shared by accident), the requested one lands in TP_REC_*, and TP_REC_CHOICES lists the modes this machine can
-# actually serve - requested/recommended first - so an interactive install can offer them without re-deriving
-# anything. TP_PRESET=upstream leaves TP_REC_EXTRA empty, which is how "behave exactly like upstream" is kept
+# Every mode is evaluated (tp_plan_for runs in its own subshell, so the tables are recomputed rather than shared
+# by accident), the requested one lands in TP_REC_*, and TP_REC_CHOICES lists the modes this machine can actually
+# serve - requested/recommended first - so an interactive install can offer them without re-deriving anything.
+# The cards are probed and the toolchain versioned once, before the loop, and handed to every evaluation through
+# TP_PROBED. TP_PRESET=upstream leaves TP_REC_EXTRA empty, which is how "behave exactly like upstream" is kept
 # one flag away.
+#
+# What lands in TP_REC_* is whatever the solver answered, so the fields that only the solver fills (basis,
+# reserve, t_round, coverage, backchannel, spare, pool_ranked) stay empty on the shell floor. Everything the
+# launcher actually acts on - gpus, l2, cards, sm, l2pf, l2direct, extra - is filled either way.
 tp_role_plan() {
     local want="${1:-auto}" k out line k2 order
     TP_MODE_IN="$want"
     TP_REC_MODE=""; TP_REC_GPUS=""; TP_REC_L2="none"; TP_REC_CARDS=""; TP_REC_SM=""; TP_REC_FAT=""
     TP_REC_WHY=""; TP_REC_L2_PF=""; TP_REC_L2PF_WHY=""; TP_REC_EXTRA=""; TP_REC_SCORES=""
     TP_REC_L2_DIRECT=""
+    TP_REC_L2_DYN=""; TP_REC_L2_2Q=""; TP_REC_BASIS=""; TP_REC_RESERVE=""; TP_REC_TROUND=""
+    TP_REC_COVERAGE=""; TP_REC_BACKCHANNEL=""; TP_REC_SPARE=""; TP_REC_POOL_RANKED=""
+    TP_REC_EXCLUDED=""; TP_REC_NOTES=""; TP_REC_WARNS=""; TP_REC_SOLVER=""
+    TP_REC_PLAN_SRC="shell"
     TP_REC_CHOICES=""; TP_ROWS_ROLE=""; TP_ROWS_UNIT=""; TP_ROWS_CARD=""
+    TP_PROBED=""; TP_TOPO_CACHE=""; TP_CUDA_CACHE=""
     TP_PRESET="${TP_PRESET:-recommended}"
     case "$want" in
         auto|tp|tp+booster|l1+booster|single) ;;
@@ -1012,9 +1376,14 @@ tp_role_plan() {
     TP_ROWS_ROLE="$(tp_role_rows)" || { TP_REC_WHY="no CUDA card is visible through nvidia-smi"; return 1; }
     [ -n "$TP_ROWS_ROLE" ] || { TP_REC_WHY="no CUDA card is visible through nvidia-smi"; return 1; }
 
+    TP_TOPO_CACHE="$(tp_topo_table 2>/dev/null)"
+    TP_CUDA_CACHE="$(tp_cuda_version 2>/dev/null)"
+    TP_PROBED=1
+
     local -A plans=()
     for k in auto tp tp+booster l1+booster single; do
-        plans[$k]="$(tp_pick "$k" 2>/dev/null)"
+        out="$(tp_plan_for "$k" 2>/dev/null)" || true
+        plans[$k]="$out"
     done
     out="${plans[$want]}"
     if [ -z "$out" ] || printf '%s\n' "$out" | grep -q '^err='; then
@@ -1031,9 +1400,25 @@ tp_role_plan() {
             l2pf) TP_REC_L2_PF="$line" ;;
             l2pfwhy) TP_REC_L2PF_WHY="$line" ;;
             l2direct) TP_REC_L2_DIRECT="$line" ;;
+            l2dyn) TP_REC_L2_DYN="$line" ;;
+            l2q) TP_REC_L2_2Q="$line" ;;
+            basis) TP_REC_BASIS="$line" ;;
+            reserve) TP_REC_RESERVE="$line" ;;
+            t_round) TP_REC_TROUND="$line" ;;
+            coverage) TP_REC_COVERAGE="$line" ;;
+            backchannel) TP_REC_BACKCHANNEL="$line" ;;
+            spare) TP_REC_SPARE="$line" ;;
+            pool_ranked) TP_REC_POOL_RANKED="$line" ;;
+            solver) if [ "$line" = solved ]; then TP_REC_PLAN_SRC="solver"; fi ;;
             why) TP_REC_WHY="$line" ;;
             scores) TP_REC_SCORES="$line" ;;
             extra) TP_REC_EXTRA="$line" ;;
+            excluded) TP_REC_EXCLUDED="$TP_REC_EXCLUDED
+$line" ;;
+            note) TP_REC_NOTES="$TP_REC_NOTES
+$line" ;;
+            warn) TP_REC_WARNS="$TP_REC_WARNS
+$line" ;;
         esac
     done <<<"$out"
 
@@ -1060,6 +1445,33 @@ $k2|$line"
 
     tp_rec_arch
     return 0
+}
+
+# tp_model_gib PATH: how big the model behind PATH actually is, in GiB with two decimals - a split set added up,
+# because the placement has to hold all of its experts either in VRAM or in page-locked RAM. The solver ships
+# defaults for a 78 GB class MoE; this is what makes those defaults the right ones for a 30 B dense pack or a
+# 120 B one instead of a guess. Empty (rc 1) when PATH is not a model, and the defaults then stand.
+tp_model_gib() {
+    local p="${1:-}" dir pat f total n
+    [ -n "$p" ] || return 1
+    if [ -d "$p" ]; then
+        p="$(tp_resolve_model "$p" 2>/dev/null)" || return 1
+    fi
+    [ -f "$p" ] || return 1
+    dir="$(dirname "$p")"
+    pat="$(basename "$p")"
+    case "$pat" in
+        *-00001-of-*.gguf) pat="${pat%%-00001-of-*}-*-of-*.gguf" ;;
+    esac
+    total=0
+    for f in "$dir/$pat"; do
+        [ -f "$f" ] || continue
+        n="$(wc -c <"$f" 2>/dev/null | tr -dc '0-9')"
+        [ -n "$n" ] || n=0
+        total=$((total + n))
+    done
+    [ "$total" -gt 0 ] || return 1
+    awk -v t="$total" 'BEGIN { printf "%.2f", t / 1073741824 }'
 }
 
 # tp_resolve_model PATH: the file to hand the engine, resolved from what the user actually had.

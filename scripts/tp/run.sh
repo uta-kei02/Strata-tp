@@ -16,6 +16,9 @@
 #                                                       # the experts already resident in its own arena (L2_PF=2) and
 #                                                       # they are loaded straight into it, so those bytes never enter
 #                                                       # page-locked host RAM on the way to the smaller card
+#   ./scripts/tp/run.sh --mode l1+booster              # when nobody names cards, ask the planner for one shape;
+#                                                      # auto, tp, tp+booster, l1+booster and single are the shapes
+#                                                      # this box may or may not be able to serve
 #   ./scripts/tp/run.sh --check        # resolve everything, run the pre-flight checks, start nothing
 #   ./scripts/tp/run.sh --dry-run      # the same, plus the generated run config on stdout
 #   ./scripts/tp/run.sh --write-config # write the run config and stop (no engine, no server)
@@ -38,6 +41,7 @@
 #   6   a model asset path does not exist (--model / --mtp / --tokenizer / --pack)
 #   61  a tensor-parallel card has less free VRAM than the reserve it was promised
 #   62  the memory ceiling does not fit this box: it is above the installed RAM, or too little of it is still free
+#   63  the cards that were named cannot hold the model, with its MTP head, in the VRAM that is free
 #   64  the port is already answering, or --l2-gpu names a card that is already doing tensor parallel
 #   65  CUDA_LAUNCH_BLOCKING is set: the collective setup of this engine hangs with it on
 set -euo pipefail
@@ -66,6 +70,7 @@ MODEL="${STRATA_TP_MODEL:-}";          MTP="${STRATA_TP_MTP:-}"
 TOKENIZER="${STRATA_TP_TOKENIZER:-}"; PACK="${STRATA_TP_PACK:-}"
 MODEL_NAME="${STRATA_TP_MODEL_NAME:-}"; DRAFT_VOCAB_REQ="${STRATA_TP_DRAFT_VOCAB:-}"
 GPUS="${STRATA_TP_GPUS:-}";            CARDS="${STRATA_TP_CARDS:-}"
+MODE="${STRATA_TP_MODE:-auto}"
 L2_GPU="${STRATA_TP_L2_GPU:-}";        L2_GIB="${STRATA_TP_L2_GIB:-}"
 L2_RESERVE_GIB="${STRATA_TP_L2_RESERVE_GIB:-}"
 PORT="${STRATA_TP_PORT:-8080}";        HOST="${STRATA_TP_HOST:-127.0.0.1}"
@@ -104,9 +109,9 @@ FORCE=0; DRY_RUN=0; WRITE_CONFIG=0; CHECK_ONLY=0; SERVER=1; WAIT=0; PRINT_SYSTEM
 # Precedence is argument > environment > file > built-in, so a line of strata-tp.conf is only taken when the
 # environment left the matching STRATA_TP_... variable empty. The argument pass below simply overwrites whatever
 # this pass left behind, which is how a one-off run beats a checked-in setting without editing the file.
-CONF_KEYS='MODEL MTP TOKENIZER PACK DRAFT_VOCAB MODEL_NAME GPUS L2_GPU L2_GIB L2_RESERVE_GIB PORT HOST'
-CONF_KEYS="$CONF_KEYS USE_CGROUP MEM_CAP_GIB CPU_PCT VRAM_PCT VRAM_RESERVE HOST_RAM_GIB MLOCK_MAX_GIB"
-CONF_KEYS="$CONF_KEYS MEM_SWAP_MAX OOMD_PREF RESERVE MAX_CTX MAX_CONTEXT SPEC LOOKUP"
+CONF_KEYS='MODEL MTP TOKENIZER PACK DRAFT_VOCAB MODEL_NAME MODE GPUS L2_GPU L2_GIB L2_RESERVE_GIB'
+CONF_KEYS="$CONF_KEYS PORT HOST USE_CGROUP MEM_CAP_GIB CPU_PCT VRAM_PCT VRAM_RESERVE HOST_RAM_GIB"
+CONF_KEYS="$CONF_KEYS MLOCK_MAX_GIB MEM_SWAP_MAX OOMD_PREF RESERVE MAX_CTX MAX_CONTEXT SPEC LOOKUP"
 CONF_KEYS="$CONF_KEYS CONVERSATION_CACHE_MIB CONVERSATION_CACHE_SLOTS DRAFTING LAYER_SPLIT VISION"
 CONF_KEYS="$CONF_KEYS CPU_THREADS WAIT_MODE HOT_US PARK_MS IDLE_US SPIN_PAUSES SPIN_SLEEP_MS WATCHDOG_S"
 CONF_KEYS="$CONF_KEYS L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_DIRECT_LOAD MOE_WSHARE HC_W16 ATTN_QKV_FUSE"
@@ -192,6 +197,7 @@ while [ $# -gt 0 ]; do
     --model-name) shift; need_arg MODEL_NAME --model-name "$@" ;;
     --gpus) shift; need_arg GPUS --gpus "$@" ;;
     --cards) shift; need_arg CARDS --cards "$@" ;;
+    --mode) shift; need_arg MODE --mode "$@" ;;
     --l2-gpu) shift; need_arg L2_GPU --l2-gpu "$@" ;;
     --l2-gib) shift; need_arg L2_GIB --l2-gib "$@" ;;
     --l2-reserve-gib) shift; need_arg L2_RESERVE_GIB --l2-reserve-gib "$@" ;;
@@ -292,6 +298,10 @@ need_num MEM_SWAP_MAX "$MEM_SWAP_MAX" 0 4096
 need_num RESERVE "$RESERVE" 0 1024
 case "$USE_CGROUP" in auto | on | off) ;; *) die "USE_CGROUP wants auto, on or off (got \"$USE_CGROUP\")" ;; esac
 case "$DRAFTING" in mtp | dflash2 | auto | off) ;; *) die "DRAFTING wants mtp, dflash2, auto or off" ;; esac
+case "$MODE" in
+auto | tp | tp+booster | l1+booster | single) ;;
+*) die "MODE wants auto, tp, tp+booster, l1+booster or single (got \"$MODE\")" ;;
+esac
 # The L2 tiering knobs are small enums the engine reads directly, and a typo here is expensive to find later: 2 means
 # "the booster computes its resident experts only", while any other non-zero value streams weights as well. Say so
 # before the model is loaded rather than letting the engine guess. Empty means "not set", which stays the engine's
@@ -310,15 +320,61 @@ norm_list() {
     printf '%s\n' "$1" | tr ',' '\n' | tr -d ' \t' | grep -E '^[0-9]+$' | paste -sd, - || true;
 }
 
+# What the plan measured, in the few lines that change what a person does next: the cards that were thrown out and
+# why, whether the fit was judged against free VRAM or only installed VRAM, and what the solver itself flagged.
+# install.sh carries the long version of this; run.sh keeps it short because a launcher that explains itself for
+# thirty lines every start stops being a launcher. A box planned by the shell rules (no python3, or
+# STRATA_TP_SOLVER=0) fills none of these fields, and then nothing at all is printed - no empty headings.
+plan_notes() {
+    local pn_i pn_why ln
+    if [ -n "${TP_REC_EXCLUDED:-}" ]; then
+        while IFS='|' read -r pn_i pn_why; do
+            [ -n "$pn_why" ] && warn "[plan] $pn_why"
+        done <<<"$TP_REC_EXCLUDED"
+    fi
+    while IFS= read -r ln; do
+        [ -n "$ln" ] && note "[plan] $ln"
+    done <<<"${TP_REC_NOTES:-}"
+    while IFS= read -r ln; do
+        [ -n "$ln" ] && warn "[plan] $ln"
+    done <<<"${TP_REC_WARNS:-}"
+    if [ "${TP_REC_BASIS:-}" = installed ]; then
+        warn "[plan] no card here had enough VRAM free while the rest of the box runs, so this fit was measured"
+        warn "[plan]   against installed VRAM: free the desktop, or the plan is a wish"
+    fi
+}
+
 L2_GIVEN=1
 if [ -z "$L2_GPU" ]; then L2_GIVEN=0; fi
+GPUS_GIVEN=1
+if [ -z "$GPUS" ]; then GPUS_GIVEN=0; fi
 GPUS="$(norm_list "$GPUS")"
+# How big the model is decides how much of a card a plan has to leave for weights, so the planner is asked with the
+# real number instead of the 78 GB class default it ships with: a split GGUF adds up across its parts, and a folder
+# resolves to the head part of one. Not knowing the model is not an error - rc 1 leaves the defaults standing, which
+# is what --help or --print-systemd on a fresh clone needs.
+MODEL_GIB="$(tp_model_gib "$MODEL" 2>/dev/null)" || MODEL_GIB=""
+# The draft head is the part that has to live inside VRAM beside the dense weights, so whether this run gets one
+# changes which cards fit at all. --drafting off and dflash2 say so by name, and a run whose --mtp folder is not on
+# disk gets no head either: the asset pass below turns that into drafting off, so the plan should match it instead of
+# refusing a placement this run really can serve.
+MTP_NEEDED=1
+case "$DRAFTING" in off | dflash2) MTP_NEEDED=0 ;; esac
+if [ "$MTP_NEEDED" = 1 ] && { [ -z "$MTP" ] || [ ! -d "$MTP" ]; }; then MTP_NEEDED=0; fi
 if [ -z "$GPUS" ]; then
-    if ! tp_recommend; then
-        die "no card pair could be picked: ${TP_REC_WHY:-nvidia-smi answered nothing}. Name them: --gpus 0,1" 2
+    if ! STRATA_TP_MODEL_GIB="$MODEL_GIB" STRATA_TP_MAX_CTX="$MAX_CTX" STRATA_TP_MTP_REQ="$MTP_NEEDED" \
+        tp_role_plan "$MODE"; then
+        die "no card placement fits this box: ${TP_REC_WHY:-nvidia-smi answered nothing}. Name them with --gpus, or ask for another shape with --mode" 2
     fi
     GPUS="$TP_REC_GPUS"
     if [ "$L2_GIVEN" = 0 ]; then L2_GPU="$TP_REC_L2"; fi
+    plan_notes
+    # What the placement would read best with. Named here, not exported: an unset FNX_* knob stays the engine's own
+    # default, and a launcher that quietly turns on tiering knobs nobody asked for is how a "same machine" run stops
+    # being reproducible. install.sh writes these into the conf it generates, so a normal install does get them.
+    if [ -n "${TP_REC_EXTRA:-}" ]; then
+        note "[plan] reads best with ${TP_REC_EXTRA//;/, }; not applied unless you name them (--l2-pf, --l2-dec, ...)"
+    fi
     note "[auto] ${TP_REC_WHY}"
 fi
 dups="$(printf '%s' "$GPUS" | tr ',' '\n' | grep -v '^$' | sort | uniq -d | head -n1)"
@@ -351,6 +407,37 @@ if [ -n "$L2_GPU" ]; then
     # card after the tensor-parallel ones in the order this launcher hands over.
     L2_CARD="$CARDS"
     GPUS_EFF="$GPUS,$L2_GPU"
+fi
+
+# Cards named by hand are named for a reason - but the reason is often "this worked last week", on a box where a
+# browser now holds 3 GiB of one card. The solver that would have picked the cards is asked whether the placement
+# somebody already picked can still carry this model, draft head included, inside the VRAM that is actually free:
+# a load that takes five minutes and then dies deserves to be refused in the first second. Only the capacity answers
+# are acted on - a shape the rules refuse over a missing card or a link that is too far may be exactly what was
+# decided on purpose, and the CARDS check above and the pre-flight below each have their own words for that.
+PIN_BAD=""; PIN_TIGHT=""
+if [ "$GPUS_GIVEN" = 1 ] && [ "${STRATA_TP_SOLVER:-1}" != 0 ] && tp_have python3; then
+    pin_shape="$MODE"
+    if [ "$pin_shape" = auto ]; then
+        if [ "$NCOUNT" -ge 2 ]; then
+            if [ -n "$L2_GPU" ]; then pin_shape="tp+booster"; else pin_shape="tp"; fi
+        else
+            if [ -n "$L2_GPU" ]; then pin_shape="l1+booster"; else pin_shape="single"; fi
+        fi
+    fi
+    pin_l2=""
+    case "$pin_shape" in tp+booster | l1+booster) pin_l2="$L2_GPU" ;; esac
+    if ! STRATA_TP_MODEL_GIB="$MODEL_GIB" STRATA_TP_MAX_CTX="$MAX_CTX" STRATA_TP_MTP_REQ="$MTP_NEEDED" \
+        STRATA_TP_FORCE_GPUS="$GPUS" STRATA_TP_FORCE_L2="$pin_l2" tp_role_plan "$pin_shape"; then
+        case "${TP_REC_WHY:-}" in
+        *"GiB usable"* | *"no room left for an expert arena"* | *"MTP was not switched off"*)
+            PIN_BAD="${TP_REC_WHY}" ;;
+        esac
+    elif [ "${TP_REC_BASIS:-}" = installed ]; then
+        # Legal, but only against the VRAM the card has once nothing else runs on it. One warning, never a stop:
+        # closing the desktop is the whole fix, and stopping a server that would have started is its own bug.
+        PIN_TIGHT=1
+    fi
 fi
 
 # SM = the oldest architecture among the cards this run touches; FAT = the newer ones, built alongside it.
@@ -609,6 +696,16 @@ preflight() {
     if [ "$USE_CGROUP" = "on" ] && [ "$CG_LIKELY" != 1 ]; then
         stop "USE_CGROUP=on but no systemd-run --user scope can be made here. USE_CGROUP=auto falls back to soft caps" 4
     fi
+    # The card-capacity verdict was worked out next to the card list, where the reason is still obvious; it fires
+    # here because a stop is not a function this early in the script has yet. rc 63: the engine would have found
+    # the same thing out by failing to allocate, after reading tens of gigabytes of weights.
+    if [ -n "$PIN_TIGHT" ]; then
+        warn "the cards that were named fit only because the plan counted their installed VRAM - what is free on them"
+        warn "  right now may not be. Close what is using the card, or name others with --gpus / --l2-gpu"
+    fi
+    if [ -n "$PIN_BAD" ]; then
+        stop "the cards that were named cannot carry this model with its MTP head: $PIN_BAD" 63
+    fi
     if tp_have nvidia-smi; then check_gpu_free; fi
 }
 
@@ -619,6 +716,16 @@ if [ "$DRY_RUN" = 1 ] || [ "$CHECK_ONLY" = 1 ] || [ "$PRINT_SYSTEMD" = 1 ]; then
     fi
     if [ "$USE_CGROUP" = "on" ] && [ "$CG_LIKELY" != 1 ]; then
         stop "USE_CGROUP=on but no systemd-run --user scope can be made here" 4
+    fi
+    # The capacity verdict is the one machine-shaped thing worth reporting here, because it was already worked out
+    # from the card list: warn, but do not stop, so --check next to a running server still describes the plan.
+    if [ -n "$PIN_TIGHT" ]; then
+        warn "[plan] those cards fit only against installed VRAM; what is free right now may not be enough"
+    fi
+    if [ -n "$PIN_BAD" ]; then
+        warn "[plan] the cards that were named cannot carry this model with its MTP head:"
+        warn "[plan]   $PIN_BAD"
+        warn "[plan] a real start stops here (rc 63): --gpus / --l2-gpu names other cards, --force starts anyway"
     fi
 else
     preflight

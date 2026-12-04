@@ -8,10 +8,12 @@
 #
 # The knobs below are the ones of app 0.2.24 / engine 0.1.72. install.sh writes a copy of this file for your box:
 # it measures the memory bandwidth of every card and the PCIe path each one really has (the slot and the bridge
-# above the card count, not just what the card answers), decides which cards are worth decoding with - on bandwidth,
-# because decoding reads the weights out once per token - and which one becomes the booster, and fills in what it
-# decided (--preset upstream leaves every optional line commented out instead, which is the upstream run on the same
-# hardware).
+# above the card count, not just what the card answers), and then a solver (scripts/tp/tp_solver.py) places the
+# cards: free VRAM with the MTP head included, the links between cards, a shared PEX uplink and shared-memory
+# (DGX Spark class) cards are hard rules, and what survives is scored on four axes - the memory bandwidth of the
+# decoding pool first, because decoding reads the weights out once per token, then the tier link, then what the
+# back channel would cost (no tier swap is free behind a thin link). It fills in what it decided (--preset upstream
+# leaves every optional line commented out instead, which is the upstream run on the same hardware).
 
 # ---------------------------------------------------------------- the mix that has run longest (recommended)
 #   MOE_WSHARE = 1                     Phase 9: decode one expert weight block once per window
@@ -34,15 +36,22 @@ PACK        =                 # the model folder: the display name, and the toke
 #MODEL_NAME  =                 # run config display name; default = the PACK folder name
 
 # ---------------------------------------------------------------- cards and port
+MODE            = auto        # auto | tp | tp+booster | l1+booster | single (env STRATA_TP_MODE, --mode)
+                              # auto lets scripts/tp/tp_solver.py place the cards (up to 8 of them, scored the way
+                              # the header says). Naming a mode forces that shape - the solver still refuses a card
+                              # that cannot hold this model, MTP head included, in the VRAM it really has free.
 GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1, 2, 3, 4, 6 or 8 of them)
 #L2_GPU         =             # one more index, kept aside as the expert tier (L2). Commented out = no L2 tier
                               # One card in GPUS plus one L2_GPU is the l1+booster placement: the roomier card
                               # decodes alone (strata-split-1, no collective and no libnccl at all) while the other
                               # holds the expert tier and takes the Prefill traffic. That is the placement two
                               # unlike cards - neither of which holds the model by itself - are best used for.
-                              # install.sh picks the faster-memory card for the decoding and only falls back to the
-                              # roomier one when the fast card is under 8 GiB while another has 16 GiB or more. Name
-                              # both indexes yourself to get the other way round (the big card decoding, long ctx).
+                              # install.sh hands the decoding to the card with the widest memory bus, but only while
+                              # that card keeps 11.30 GiB free for the dense weights, the MTP head and the KV cache
+                              # (5.75 GiB each inside a 2-card pool). A small or busy card loses the slot to the
+                              # roomier one even when its bus is wider, and MTP is not switched off to make a place
+                              # fit. Name both indexes yourself to get the other way round (the big card decoding,
+                              # long ctx).
                               # L2_PF then follows the PCIe width: a booster on the wider link prefills for the pair
                               # (1); a booster on the narrower or equal link gets the resident-only path (2), where
                               # it answers only from its own arena and the L1 card streams and prefills for itself.
