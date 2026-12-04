@@ -121,7 +121,7 @@ why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
 
 この 2 枚構成は **L1 が新 arch（`sm_120`）・L2 が旧 arch（`sm_75`）** の逆アーキテクチャです。エンジンは L2 側の
 capability を読むだけで分岐しません（`engine/src/split/src/l2_offload.cu:2024` で記録し、
-`engine/src/split/src/l2_offload.cu:2293` の 1 行ログに出すだけ。`l2_offload.cu` / `l2_dec.cu` /
+`engine/src/split/src/l2_offload.cu:2315` の 1 行ログに出すだけ。`l2_offload.cu` / `l2_dec.cu` /
 `l2_pf.cu` / `l2_q2_core.hpp` に `FNX_ARCH` 分岐は 1 本も無く、アリーナ容量も L2 自身の空きから決まります）。
 build 対象は**触る card の中最古**（`sm_75`）に床を置いて `sm_120` を本物 SASS で同梱するので、両 card が
 JIT なしで動きます。
@@ -270,7 +270,7 @@ Prefill の重みを Host から L2 へ流す往復が演算の節約を上回�
 同じ expert が二重に足される・誰も足さない・未初期化の addend を読む、という事故は、layer × expert の粒度で
 「① L1 常駐」「② L2 常駐（arena）」「③ L1 が Host からステージ」のちょうど 1 つに属ことで防ぎます。host 原本の
 無い expert を L1 側が読み違えないことは `FNX_L2_DROP_HOST` の `gone` 表が裏取りします
-（`engine/src/split/src/l2_offload.cu:2435-2445`）。
+（`engine/src/split/src/l2_offload.cu:2457-2467`）。
 
 **`FNX_L2_DIRECT_LOAD=1`（既定 off）。** arena 常駐分の expert を、ロード中に **Host の page-locked RAM へ一度も
 乗せず**、再利用の pinned バウンス（この layer の expert 1 つぶん）経由でそのまま L2 アリーナへ書き込みます
@@ -290,7 +290,7 @@ fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on
 
 `L2_DYN = 2` と `L2_2Q` は **host に残った分だけ**の入替なので、直接配置した行（`ec_host_* = nullptr`）を
 対象外にしたまま従来どおり動きます。返却済みの host 原本を復活させないことも確認しています
-（`engine/src/split/src/l2_offload.cu:2568-2576`）。
+（`engine/src/split/src/l2_offload.cu:2590-2598`）。
 
 ### Phase 9: kernel 側の共有
 

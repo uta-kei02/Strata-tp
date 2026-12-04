@@ -2064,13 +2064,35 @@ void setup(Model& m) {
             pp.arena_bytes = 0;
             pp.ok = false;
         }
-        if (pp.direct_experts > 0) {
-            // Out of order by construction: the loader writes only what a plan said, and the plan is only dropped
-            // above while no card moved. Reaching this line means weights that live on no card and in no RAM, which
-            // is the one thing the tier must never answer a router with, so the load stops here instead.
-            back();
-            throw std::runtime_error("fnx: l2: FNX_L2_DIRECT_LOAD wrote " + std::to_string(pp.direct_experts) +
-                                     " experts onto a tier this run cannot take back");
+        // The takeover below is what publishes an arena the loader filled: with `take` true those rows are about to
+        // become c.at / c.arena, so a plan that placed experts is the normal case here and not the failure. Asking
+        // pp.direct_experts on its own stops every healthy direct load, which is the one thing this check must never do.
+        if (!take) {
+            // What the loader really wrote is pp.copied, not pp.direct_experts: a plan withdrawn before the loader
+            // reached it - preplan_trim_from() empties one the moment a layer stops matching, and a loader that never
+            // got a turn leaves the arena untouched - placed no bytes, so it orphaned nothing the tier has to answer.
+            size_t placed = 0;
+            for (size_t t = 0; t < pp.copied.size(); ++t) placed += pp.copied[(size_t) t];
+            if (placed != 0) {
+                // Out of order by construction: the loader writes only what a plan said, and the plan is only dropped
+                // above while no card moved. Reaching this line means weights that live on no card and in no RAM, which
+                // is the one thing the tier must never answer a router with, so the load stops here instead.
+                back();
+                throw std::runtime_error("fnx: l2: FNX_L2_DIRECT_LOAD wrote " + std::to_string(pp.direct_experts) +
+                                         " experts (" + std::to_string(placed) + " bytes) onto a tier this run cannot "
+                                         "take back");
+            }
+            // An off plan that still holds its allocation (a trim withdraws one without touching the card, and a loader
+            // that never reached it leaves the arena exactly as cudaMalloc left it) would otherwise sit on the tier
+            // while the normal fill below cudaMallocs a second one - up to a whole envelope stranded there.
+            if (pp.arena) {
+                cudaFree(pp.arena);
+                pp.arena = nullptr;
+                pp.arena_bytes = 0;
+            }
+            pp.ok = false;
+            pp.direct_experts = 0;
+            pp.direct_bytes = 0;
         }
         if (pp.asked && !pp.ok)
             std::fprintf(stderr, "fnx: l2: card %d FNX_L2_DIRECT_LOAD off: %s\n", c.dev, pp.why.c_str());
@@ -2437,7 +2459,7 @@ void drop_host(Model& m)
                         // FNX_L2_DIRECT_LOAD is the other case: the loader wrote the arena row straight from the
                         // file and never page-locked an original, so nothing on this card can ever answer for it.
                         // setup()'s adopt path already called it dropped; this loop is what recomputes that answer
-                        // (line 2577 rewrites the whole table), and dropping the flag here would leave prefill
+                        // (line 2599 rewrites the whole table), and dropping the flag here would leave prefill
                         // reading a null host copy for every expert the arena holds. Counting it in n_seen / n_keep
                         // instead would size the replacement block for a byte that is not in any block.
                         if (c.direct && i < c.at.size() && c.at[i] >= 0) p.gone[i] = 1;

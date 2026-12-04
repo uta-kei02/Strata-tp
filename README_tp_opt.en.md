@@ -128,7 +128,7 @@ why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
 
 That two-card shape puts a **new architecture on L1 (`sm_120`) beside an old one on L2 (`sm_75`)**.
 The engine reads the L2 capability but never branches on it: `engine/src/split/src/l2_offload.cu:2024`
-records it and `engine/src/split/src/l2_offload.cu:2293` only prints it, and `l2_offload.cu`,
+records it and `engine/src/split/src/l2_offload.cu:2315` only prints it, and `l2_offload.cu`,
 `l2_dec.cu`, `l2_pf.cu` and `l2_q2_core.hpp` hold no `FNX_ARCH` branch at all - the arena budget comes
 from the booster's own free VRAM. The build floors at the **oldest** capability while shipping the
 newer one as real SASS, so both cards run with no JIT. Flooring at `sm_75` does mean
@@ -275,7 +275,7 @@ Phase 10 section below.
 - the addends of the experts left on the Host are computed by **the L1 cards, which `stage_in` over their own links**
 - the streamed slots (the frame that used to be 320 MiB x 4) are never allocated, so that room becomes arena experts instead (`engine/src/split/src/l2_offload.cu:1921-1930`)
 
-The accidents - one expert added twice, an expert nobody adds, an uninitialised addend read - are prevented at layer x expert granularity, where every expert belongs to exactly one of "resident on L1", "resident on L2 (the arena)", "staged from the Host by L1". That the L1 side never misreads an expert with no Host original is backed by the `gone` table of `FNX_L2_DROP_HOST` (`engine/src/split/src/l2_offload.cu:2435-2445`).
+The accidents - one expert added twice, an expert nobody adds, an uninitialised addend read - are prevented at layer x expert granularity, where every expert belongs to exactly one of "resident on L1", "resident on L2 (the arena)", "staged from the Host by L1". That the L1 side never misreads an expert with no Host original is backed by the `gone` table of `FNX_L2_DROP_HOST` (`engine/src/split/src/l2_offload.cu:2457-2467`).
 
 **`FNX_L2_DIRECT_LOAD=1` (off by default).** The arena-resident experts are written straight into the L2 arena while loading, **never passing through page-locked Host RAM**, through a reusable pinned bounce the size of one expert of that layer (`engine/src/split/src/model.cpp:1042-1049` and `engine/src/split/src/model.cpp:1078-1092`). It is the switch that lets a 78 GB-class MoE sit inside a 61 GiB RAM box: the arena and the residency plan are both settled **before any Host pinned memory is taken** (`engine/src/split/src/l2_offload.cu:1812`, called from `engine/src/split/src/model.cpp:2002-2017`), and the Host RAM estimate drops that share from the first line, with the split printed:
 
@@ -285,7 +285,7 @@ fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on
 
 When a precondition does not hold (the L2 tier cannot initialise, no plan can be built, the file's sizes disagree with the plan) it prints one line and falls back to the usual load. `L2_PF = 1` (streaming) really does read the Host originals during Prefill, so **combined with it only the resident share** goes direct and the streaming share stays page-locked as before. With `L2_PF = 2` plus `L2_DEC = 1` the resident share's Host original is read by neither Prefill nor Decode, which is exactly the precondition `L2_DROP_HOST=1|2` asks for.
 
-`L2_DYN = 2` and `L2_2Q` move **only what is left on the Host**, so they carry on as they did with the directly placed rows (`ec_host_* = nullptr`) left out of their reach. Returned Host originals are never revived again (`engine/src/split/src/l2_offload.cu:2568-2576`).
+`L2_DYN = 2` and `L2_2Q` move **only what is left on the Host**, so they carry on as they did with the directly placed rows (`ec_host_* = nullptr`) left out of their reach. Returned Host originals are never revived again (`engine/src/split/src/l2_offload.cu:2590-2598`).
 
 ### Phase 9: kernel-side sharing
 
