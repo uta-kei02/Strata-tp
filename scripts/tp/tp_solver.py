@@ -673,6 +673,13 @@ def _place(inp, usable, by_index, cuda, basis, shared):
     for mode in (MODES if want == "auto" else (want,)):
         for members, tier in _candidates(inp, usable, mode):
             checked += 1
+            # A pinned card is judged on its own merits. The shape test runs before a single capacity or arena
+            # reason is written down, so a forced placement that cannot fit explains the card it pinned and
+            # never the neighbours the caller already ruled out.
+            if forced_gpus is not None and sorted(forced_gpus) != sorted(members):
+                continue
+            if forced_l2 is not None and tier not in forced_l2:
+                continue
             # The rules bend for a caller who asked for the shape, not for auto trying it: auto that could
             # split a 5070 with a 3060 behind the chipset would pick the split every time and never be wrong.
             ok, warns = group_eligible(members, want, by_index, inp["topo"], force)
@@ -692,10 +699,6 @@ def _place(inp, usable, by_index, cuda, basis, shared):
                       "card %d (%s) has no room left for an expert arena %s" %
                       (tier, by_index[tier]["name"].strip(),
                        "while the rest of the box runs" if basis == "free" else "with the server stopped"))
-                continue
-            if forced_gpus is not None and sorted(forced_gpus) != sorted(members):
-                continue
-            if forced_l2 is not None and (tier != forced_l2):
                 continue
             cand = {"mode": mode, "gpus": list(members), "l2": tier, "warnings": list(warns)}
             if tier is not None:
@@ -770,12 +773,19 @@ def _better(a, b):
 
 
 def _id_list(value):
+    """Pinned card indices as a sorted list, or None when nothing was pinned. A scalar ("0", 0), a comma list
+    ("0,1") and a real list all mean the same thing, so a caller that pins one tier card with "0" and a caller
+    that pins it with [0] get the same plan. Anything that is not a plain number is dropped rather than raising:
+    a stray flag should cost the pin, not the whole placement."""
     if value is None or value == "":
         return None
-    if isinstance(value, (list, tuple)):
-        out = [int(v) for v in value]
-    else:
-        out = [int(v) for v in str(value).replace(";", ",").split(",") if str(v).strip() != ""]
+    raw = list(value) if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    out = []
+    for item in raw:
+        try:
+            out.append(int(str(item).strip()))
+        except ValueError:
+            continue
     return sorted(out) if out else None
 
 

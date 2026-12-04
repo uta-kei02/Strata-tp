@@ -87,6 +87,13 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 `STRATA_TP_NO_CUDA_PROBE=1`（CUDA probe を飛ばす）、`STRATA_TP_PCI_SYSFS=<dir>`（`/sys/bus/pci/devices` の読み替え）。
 driver 非同梱・モック環境では自動でフォールバックします。
 
+**`pcie.link.gen.current` は計画に使いません**（`scripts/tp/tp_common.sh:628`）。driver はアイドル中の card を省電力状態へ
+退避させるので、実機では Gen5 x16 の card がアイドル時に `Gen2`、Gen3 x4 の card が `Gen1` と答えます。この現在値を
+実効帯域へ織り込むと、同じ箱で `--check` を 2 回実行しただけで Prefill の役割と L1 の選びが入れ替わります。
+計画は常に**配線が運べる量**、つまり `min(gen.max, slot の max_link_speed)` と `min(width.max, slot の max_link_width)`
+で組みます。現在値は `running Gen2x16 (8.0 GB/s)` として添えるだけで、`gen.max` と slot 情報の両方が取れない card
+だけが代替として現在値を使います（`width.max` が取れず現在値だけ狭い場合も、配線の下限として採用）。
+
 **`auto` は 5 軸ソルバーが決めます**（`scripts/tp/tp_solver.py`・Python 標準ライブラリのみ・card は最大 8 枚）:
 
 配置の判定は Bash の単純ルールから Python の総当たりへ切り出しました。`install.sh` も `run.sh` も既定で solver を呼びます（`scripts/tp/tp_common.sh:1492`）。python3 の無い箱だけが `STRATA_TP_SOLVER=0` の従来ルールに落ちます。候補は「L1 group × tier card × `L2_PF`」の全列挙で、同一 card ×8 の入力でも 1,031 候補を 23.9 ms で評価し終えます。モデル寸法は `run.sh` が実 GGUF の合算サイズと max ctx を渡すので（`scripts/tp/run.sh:375`）、78 GB 級の既定値で見積もったまま計画することはありません。

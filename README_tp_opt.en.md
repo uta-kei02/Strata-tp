@@ -92,6 +92,14 @@ Overrides: `STRATA_TP_MEM_BW="0:616.0,1:448.0"` (supply the numbers directly) an
 `STRATA_TP_NO_CUDA_PROBE=1` (skip the CUDA probe), and `STRATA_TP_PCI_SYSFS=<dir>` (read the PCI tree
 somewhere else). Mock environments and a missing driver fall back on their own.
 
+**`pcie.link.gen.current` does not feed the plan** (`scripts/tp/tp_common.sh:628`). A driver parks an idle card in a
+low power state, so on a real box a Gen5 x16 answers `Gen2` and a Gen3 x4 answers `Gen1` until something puts traffic
+on it. Folding that in meant two `--check` runs of the same machine could pick a different prefill target and a
+different L1. The plan is built on what the wiring can carry: `min(gen.max, the slot's max_link_speed)` and
+`min(width.max, the slot's max_link_width)`. The current pair is only printed as `running Gen2x16 (8.0 GB/s)`; a card
+answers with the current pair on its own only when neither `gen.max` nor the slot answered, plus one narrow case where
+the slot width never answered while the card itself reports a narrower running width.
+
 **How `auto` decides: a five-axis solver** (`scripts/tp/tp_solver.py`, standard library only, up to eight cards):
 
 The placement decision moved out of the plain shell rules into an exhaustive Python solve. `install.sh`

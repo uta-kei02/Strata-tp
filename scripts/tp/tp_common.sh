@@ -614,13 +614,19 @@ tp_upstream_rows() {
     done
 }
 
-# tp_pcie_eff GEN WIDTH CGEN CWID EGEN EWID: the number to plan around, printed as "gen|width|gbps". Three
-# things describe one path - what the card is capable of, what it is running at right now, and what the slot
-# above it allows - and the bandwidth a transfer really gets is set by the narrowest of them. gen and width are
-# folded independently because they arrive as pairs and usually only one half of one pair is missing. rc 1 when
-# none of the three answered at all.
+# tp_pcie_eff GEN WIDTH CGEN CWID EGEN EWID: the number to plan around, printed as "gen|width|gbps". Two
+# physical facts describe a path - what the card is capable of, and what the slot above it allows - and the
+# bandwidth a transfer really gets is set by the narrower of them. gen and width are folded independently
+# because they arrive as pairs and usually only one half of one pair is missing.
+# What the card is running at this second (CGEN/CWID) is NOT part of that minimum. A driver parks an idle card
+# in a low power state, so a real Gen5 x16 answers Gen2 and a real Gen3 x4 answers Gen1 until something puts
+# traffic on it; folding that in made the plan read a 63 GB/s card as 8 GB/s depending on the minute the probe
+# ran, which is the wrong basis for deciding where a prefill should live. The running pair is used only when
+# neither physical answer arrived, plus one narrow exception: a slot width that never answered while the card
+# itself is running narrower than it is capable of, where the running width is the only evidence of the wiring.
+# rc 1 when nothing answered at all.
 tp_pcie_eff() {
-    local gen wid cgen cwid egen ewid g w pair p1 p2 b
+    local gen wid cgen cwid egen ewid g w b
     gen="$(printf '%s' "${1:-0}" | tr -dc '0-9')"; gen="${gen:-0}"
     wid="$(printf '%s' "${2:-0}" | tr -dc '0-9')"; wid="${wid:-0}"
     cgen="$(printf '%s' "${3:-0}" | tr -dc '0-9')"; cgen="${cgen:-0}"
@@ -628,20 +634,23 @@ tp_pcie_eff() {
     egen="$(printf '%s' "${5:-0}" | tr -dc '0-9')"; egen="${egen:-0}"
     ewid="$(printf '%s' "${6:-0}" | tr -dc '0-9')"; ewid="${ewid:-0}"
     g=0; w=0
-    for pair in "$gen $wid" "$cgen $cwid" "$egen $ewid"; do
-        p1="${pair%% *}"; p2="${pair##* }"
-        if [ "$p1" -ge 1 ] && { [ "$g" = 0 ] || [ "$p1" -lt "$g" ]; }; then g="$p1"; fi
-        if [ "$p2" -gt 0 ] && { [ "$w" = 0 ] || [ "$p2" -lt "$w" ]; }; then w="$p2"; fi
-    done
+    if [ "$gen" -ge 1 ]; then g="$gen"; fi
+    if [ "$egen" -ge 1 ] && { [ "$g" = 0 ] || [ "$egen" -lt "$g" ]; }; then g="$egen"; fi
+    if [ "$g" = 0 ] && [ "$cgen" -ge 1 ]; then g="$cgen"; fi
+    if [ "$wid" -gt 0 ]; then w="$wid"; fi
+    if [ "$ewid" -gt 0 ] && { [ "$w" = 0 ] || [ "$ewid" -lt "$w" ]; }; then w="$ewid"; fi
+    if [ "$ewid" = 0 ] && [ "$cwid" -gt 0 ] && { [ "$w" = 0 ] || [ "$cwid" -lt "$w" ]; }; then w="$cwid"; fi
     if [ "$g" -lt 1 ] || [ "$w" -le 0 ]; then return 1; fi
     b="$(tp_pcie_gbps "$g" "$w")" || return 1
     printf '%s|%s|%s\n' "$g" "$w" "$b"
 }
 
 # tp_pcie_label GEN WIDTH [CGEN CWID [EGEN EWID]]: the human form, "PCIe Gen5x16 (~63.0 GB/s)". A card that is
-# capable but currently running narrower says so, and a card the slot above caps below both of those says that
-# too. Both gaps are worth seeing before blaming the engine for a slow prefill; the slot note only appears when
-# it is narrower than everything else said, because otherwise the running line already told the story.
+# capable but currently running narrower says so, and a card the slot above caps says that too. Both gaps are
+# worth seeing before blaming the engine for a slow prefill. The slot note appears whenever the number the plan
+# actually uses (tp_pcie_eff) sits below the headline, whether or not a running line was printed: a driver parks
+# an idle card far below its wiring, so the running line alone would leave a reader comparing 63.0 GB/s on
+# screen against a plan built on 3.9 GB/s and blaming the plan.
 tp_pcie_label() {
     local gen="${1:-0}" wid="${2:-0}" cgen="${3:-}" cwid="${4:-}" egen="${5:-}" ewid="${6:-}"
     local b cb eb egw eg ew rest
@@ -658,8 +667,7 @@ tp_pcie_label() {
     if egw="$(tp_pcie_eff "$gen" "$wid" "$cgen" "$cwid" "$egen" "$ewid")"; then
         eg="${egw%%|*}"; rest="${egw#*|}"; ew="${rest%%|*}"; eb="${rest#*|}"
     fi
-    if [ -n "$eb" ] && awk -v a="$eb" -v c="$b" 'BEGIN { exit !(a + 0 < c + 0) }' &&
-       { [ -z "$cb" ] || awk -v a="$eb" -v c="$cb" 'BEGIN { exit !(a + 0 < c + 0) }'; }; then
+    if [ -n "$eb" ] && awk -v a="$eb" -v c="$b" 'BEGIN { exit !(a + 0 < c + 0) }'; then
         printf ', slot-limited Gen%dx%d (~%s GB/s)' "$eg" "$ew" "$(awk -v b="$eb" 'BEGIN { printf "%.1f", b }')"
     fi
     printf '\n'
@@ -938,9 +946,12 @@ tp_host_ram_bw_dimm() {
 # additionally needs: the VRAM free right now, whether a screen is attached, the switch the link ends in and what
 # that switch can carry, whether the card shares system memory, and the published bandwidth used when the CUDA
 # probe stayed quiet.
-# pcie_gbps is the usable link: the narrowest of what the card can do, what it runs at now, and what the slot
-# above it allows (gen and width folded independently, because they arrive as pairs). Columns 7-10 and 13-14 keep
-# the three separate answers so the log can still show the difference between them. mem_gbps is empty when the
+# pcie_gbps is the usable link: the narrower of what the card is capable of and what the slot above it allows
+# (gen and width folded independently, because they arrive as pairs). What the card runs at right now is left out
+# on purpose - a driver parks an idle card at Gen1/Gen2 on a x4 lane, so folding the running pair in made a
+# Gen5 x16 read 8 GB/s and a Gen3 x4 read 1 GB/s depending on when the probe asked, and the booster choice then
+# changed between two runs of the same box. Columns 7-10 and 13-14 keep the separate answers so the log can
+# still show the difference (tp_pcie_eff). mem_gbps is empty when the
 # CUDA probe was skipped or refused; the scoring step substitutes a mean rather than a zero, so "unknown" never
 # quietly loses to a card that happened to answer.
 tp_role_rows() {
@@ -1042,14 +1053,19 @@ tp_role_rows() {
             egen = (g in sg ? sg[g] : 0); ewid = (g in sw ? sw[g] : 0)
             bw = 0
             if (g in mb) bw = mb[g]
-            agen = 0; awid = 0
-            for (t = 1; t <= 3; t++) {
-                if (t == 1) { xg = gen; xw = wid }
-                else if (t == 2) { xg = cgen; xw = cwid }
-                else { xg = egen; xw = ewid }
-                if (xg >= 1 && (agen == 0 || xg < agen)) agen = xg
-                if (xw >= 1 && (awid == 0 || xw < awid)) awid = xw
-            }
+            pgen = 0; pwid = 0
+            if (g in pg) { pgen = pg[g] + 0; pwid = pw[g] + 0 }
+            sgen = 0; swid = 0
+            if (g in sg) sgen = sg[g] + 0
+            if (g in sw) swid = sw[g] + 0
+            agen = 0
+            if (pgen >= 1) agen = pgen
+            if (sgen >= 1 && (agen == 0 || sgen < agen)) agen = sgen
+            if (agen < 1 && cgen >= 1) agen = cgen
+            awid = 0
+            if (pwid >= 1) awid = pwid
+            if (swid >= 1 && (awid == 0 || swid < awid)) awid = swid
+            if (swid < 1 && cwid >= 1 && (awid == 0 || cwid < awid)) awid = cwid
             gbps = 0
             if (agen >= 1 && agen <= 6 && awid > 0) gbps = awid * co[agen]
             peers = ""
