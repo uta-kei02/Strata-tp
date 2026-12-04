@@ -763,13 +763,14 @@ tp_score_of() {
 # usual heterogeneous laptop or upgrade box - cannot be forced into a pool that halves both of them, so one card
 # decodes alone and the other boosts: l1+booster.
 #
-# L2_PF follows the shape of the machine: prefill is worth sending to the booster only while its link is at least
-# fatter than the pool's. When the booster sits behind a narrower slot - or exactly as wide a one, which buys
-# nothing but adds a hop - the traffic costs more than the compute it saves, so the path is switched off and the
-# reason is reported. Every number here is the usable link: card, running speed and slot folded together.
+# L2_PF follows the shape of the machine. Streaming Prefill weights to the booster is worth it only while its link is
+# as fat as the pool's; behind a narrower slot - or exactly as wide a one, which buys nothing but adds a hop - the
+# traffic costs more than the compute it saves. Such a booster keeps the resident-only path instead of no path at all
+# (FNX_L2_PF=2): it touches no host RAM, computes only the experts already standing in its own arena, and the L1
+# cards stream the rest and prefill. Every number here is the usable link: card, running speed and slot folded in.
 tp_pick() {
     local want="${1:-auto}" rows n uline pool usize grouped rest gpus l2 cards l2pf l2pfwhy why extra scores
-    local sc bb pb ratio dmm preset
+    local sc bb pb ratio dmm preset l2direct
     rows="${TP_ROWS_ROLE:-}"
     if [ -z "$rows" ]; then printf 'err=no CUDA card is visible through nvidia-smi\n'; return 1; fi
     n="$(printf '%s\n' "$rows" | grep -c .)"
@@ -847,7 +848,7 @@ alone holds the dense weights plus the KV cache, so card $gpus (${biggib} GiB) d
             [ -n "$l2" ] || { printf 'err=no spare card is left to run the L2 / prefill tier\n'; return 1; } ;;
     esac
 
-    l2pf=1; l2pfwhy=""
+    l2pf=1; l2pfwhy=""; l2direct=0
     if [ "$l2" != "none" ]; then
         bb="$(awk -v x="$(tp_role_field "$l2" 6)" 'BEGIN { printf "%.2f", x + 0 }')"
         pb="$(awk -F'|' -v list="$gpus" '
@@ -856,13 +857,13 @@ alone holds the dense weights plus the KV cache, so card $gpus (${biggib} GiB) d
             END { if (c) printf "%.2f", s / c }' <<<"$rows")"
         if [ -n "$pb" ] && awk -v a="$bb" 'BEGIN { exit !(a > 0) }'; then
             if awk -v a="$bb" -v b="$pb" 'BEGIN { exit !(a < b) }'; then
-                l2pf=0
-                l2pfwhy="the booster card $l2 link ($bb GB/s) is narrower than the decode pool ($pb GB/s), \
-so prefill stays on the L1 cards"
+                l2pf=2
+                l2pfwhy="the booster card $l2 link ($bb GB/s) is narrower than the decode pool ($pb GB/s), so it \
+streams no weights: card $l2 computes only the experts resident in its own arena, and the L1 cards stream the rest"
             elif awk -v a="$bb" -v b="$pb" 'BEGIN { exit !(a == b) }'; then
-                l2pf=0
-                l2pfwhy="the booster card $l2 link ($bb GB/s) is no wider than the decode pool ($pb GB/s), \
-so prefill stays on the L1 cards, which already hold the weights it needs"
+                l2pf=2
+                l2pfwhy="the booster card $l2 link ($bb GB/s) is no wider than the decode pool ($pb GB/s), so it \
+streams no weights: card $l2 computes only the experts resident in its own arena, and the L1 cards stream the rest"
             else
                 l2pf=1
                 ratio="$(awk -v a="$bb" -v b="$pb" 'BEGIN { printf "%.1f", a / b }')"
@@ -884,10 +885,18 @@ so the L2 prefill path stays on"
     case "$want" in
         tp) why="$cards equivalent cards carry tensor parallel; no L2 expert tier" ;;
         tp+booster) why="$cards cards carry tensor parallel, card $l2 ($(tp_link_label "$l2")) holds the expert tier"
-            if [ "$l2pf" = 1 ]; then why="$why and prefills"; else why="$why while the tensor pool keeps prefill"; fi ;;
+            case "$l2pf" in
+                1) why="$why and prefills" ;;
+                2) why="$why, arena-resident experts only" ;;
+                *) why="$why while the tensor pool keeps prefill" ;;
+            esac ;;
         l1+booster) why="card $gpus ($(tp_mem_label "$gpus")) decodes alone, card $l2 \
 ($(tp_link_label "$l2")) holds the expert tier"
-            if [ "$l2pf" = 1 ]; then why="$why and prefills"; else why="$why while card $gpus keeps prefill"; fi ;;
+            case "$l2pf" in
+                1) why="$why and prefills" ;;
+                2) why="$why, arena-resident experts only" ;;
+                *) why="$why while card $gpus keeps prefill" ;;
+            esac ;;
         single) why="card $gpus runs the model alone; the split and the L2 tier buy nothing here" ;;
     esac
     if [ -n "$guardwhy" ]; then why="$why ($guardwhy)"; fi
@@ -898,16 +907,25 @@ so the L2 prefill path stays on"
     if [ "$preset" = recommended ]; then
         if [ "$l2" != "none" ]; then
             extra="L2_PF=$l2pf;L2_DEC=1;L2_DROP_HOST=2;L2_DYN=2;MOE_WSHARE=1;DYN_DRAFT=1;DYN_DRAFT_M=$dmm"
+            # A resident-only tier never reads a resident expert's host copy: Prefill runs on the L1 cards and Decode
+            # answers out of the arena. Page-locking those bytes on the way in is therefore pure waste on exactly the
+            # box that needs the RAM most - a small L1 next to a big warehouse - so the plan asks the loader to put
+            # them straight into the arena. A streaming tier (L2_PF=1) really does read host RAM while it prefills,
+            # so it keeps the ordinary load path and this switch stays out of the mix.
+            [ "$l2pf" = 2 ] && extra="$extra;L2_DIRECT_LOAD=1"
         else
             extra="MOE_WSHARE=1;DYN_DRAFT=1;DYN_DRAFT_M=$dmm"
         fi
         # The engine keeps the expert tier at 8 GiB unless it is told otherwise (FNX_L2_GIB), which leaves a 22 GB
-        # booster a third full. Ask for the tier the card can actually hold - 80 % of it minus 2 GiB of headroom,
-        # the same shape the engine uses for its own budgets - and only say anything when that beats the default.
-        l2gib="$(awk -v v="$(tp_role_field "$l2" 3)" 'BEGIN {
+        # booster a third full. Ask for the tier the card can actually hold, and only say anything when that beats
+        # the default. A streaming tier must keep room for its Prefill slots too (four of them, 320 MiB each), so
+        # the ask there is 80 % of the card minus 2 GiB. A resident-only tier has no slots at all - that envelope
+        # becomes arena - so the ask goes to 90 % of the card, which the engine then trims to the free VRAM it finds.
+        l2gib="$(awk -v v="$(tp_role_field "$l2" 3)" -v pf="$l2pf" 'BEGIN {
             g = v / 1024
             if (g <= 0) { print 8; exit }
-            n = int(g * 0.8 - 2); if (n < 8) n = 8; print n }')"
+            n = (pf == 2) ? int(g * 0.9) : int(g * 0.8 - 2)
+            if (n < 8) n = 8; print n }')"
         if [ "${l2gib:-8}" -gt 8 ]; then extra="$extra;L2_GIB=$l2gib"; fi
     fi
 
@@ -924,6 +942,7 @@ so the L2 prefill path stays on"
     printf 'cards=%s\n' "$cards"
     printf 'l2pf=%s\n' "$l2pf"
     printf 'l2pfwhy=%s\n' "$l2pfwhy"
+    printf 'l2direct=%s\n' "$l2direct"
     printf 'why=%s\n' "$why"
     printf 'scores=%s\n' "$scores"
     printf 'extra=%s\n' "$extra"
@@ -942,6 +961,7 @@ tp_role_plan() {
     TP_MODE_IN="$want"
     TP_REC_MODE=""; TP_REC_GPUS=""; TP_REC_L2="none"; TP_REC_CARDS=""; TP_REC_SM=""; TP_REC_FAT=""
     TP_REC_WHY=""; TP_REC_L2_PF=""; TP_REC_L2PF_WHY=""; TP_REC_EXTRA=""; TP_REC_SCORES=""
+    TP_REC_L2_DIRECT=""
     TP_REC_CHOICES=""; TP_ROWS_ROLE=""; TP_ROWS_UNIT=""; TP_ROWS_CARD=""
     TP_PRESET="${TP_PRESET:-recommended}"
     case "$want" in
@@ -969,6 +989,7 @@ tp_role_plan() {
             cards) TP_REC_CARDS="$line" ;;
             l2pf) TP_REC_L2_PF="$line" ;;
             l2pfwhy) TP_REC_L2PF_WHY="$line" ;;
+            l2direct) TP_REC_L2_DIRECT="$line" ;;
             why) TP_REC_WHY="$line" ;;
             scores) TP_REC_SCORES="$line" ;;
             extra) TP_REC_EXTRA="$line" ;;

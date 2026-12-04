@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstddef>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,30 @@ namespace l2 {
 // which visible device holds the arena (-1: off). Reads only the environment, so the model can ask before any CUDA
 // context exists (model.cpp's card count check runs first); FNX_L2_GPU is a visible ordinal, not an nvidia-smi index
 inline long long requested_device() { return env_int("FNX_L2_GPU", -1); }
+
+// FNX_L2_PF as one number, read the same way by both files that spend it. 0 leaves the prompt path alone, 1 is the
+// full booster (the arena's experts plus a stream of what host RAM still holds), and 2 - the narrow-link shape -
+// means resident only: the tier computes the experts its arena holds and nothing else, so its streaming slots are
+// never reserved and the whole envelope goes to the arena. A value that is not a number is refused by the reader
+// that has always refused it, with the same one line.
+inline long long pf_knob() { return env_int("FNX_L2_PF", 1); }
+
+// whether the tier may stream host RAM's experts at all. FNX_L2_PF=2 says no on its own, whatever the older
+// per-part knob says, because the two files must agree about the envelope: l2_offload.cu reserves the slots and
+// l2_pf.cu spends them, and one of them quietly keeping a 320 MiB x2 slot the other never gave it is exactly the
+// kind of disagreement that costs a desktop its reserve.
+inline bool pf_stream_knob() { return pf_knob() != 2 && env_int("FNX_L2_PF_STREAM", 1) != 0; }
+
+// FNX_L2_DIRECT_LOAD (off by default): an arena expert's weight goes straight from the file to the tier card, so it
+// never becomes a page-locked host original. model.cpp reads this before it sizes the host plan; a value that is not
+// a number means off, and the load takes the path it has always had.
+inline long long direct_load_on() {
+    try {
+        return env_int("FNX_L2_DIRECT_LOAD", 0);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
 
 // M3-1's two thresholds: the env names are frozen now so the launcher and the docs stop moving later, but M2b reads
 // neither of them (an unread env_int cannot throw). promote = host RAM -> arena, demote = arena -> host RAM
@@ -163,6 +188,37 @@ void prefill_end();
 
 }  // namespace q2
 
+// FNX_L2_DIRECT_LOAD's first half: what the tier will hold, decided before the loader pins a byte of host RAM.
+// model.cpp calls preplan() the moment the L1 residency plan is final and before it sizes the page-locked expert
+// blocks, so the experts this plan places on the tier never enter host RAM at all - which is the whole point on a
+// 12 GiB tier card beside a big L1, where a load that first pinned every expert the tier was going to end up holding
+// is what the host ran out of memory on. arena / at / dir are the same shape and the same meaning setup() would have
+// produced, so everything downstream (l2_dec, l2_pf, FNX_L2_DYN, FNX_L2_2Q, audit_tables) reads one table.
+struct PrePlan {
+    bool asked = false;    // FNX_L2_DIRECT_LOAD was on and the tier was named (false: nothing of this applies)
+    bool ok = false;       // the plan holds: arena is allocated and at / dir name every resident expert
+    int dev = -1;          // the tier's visible ordinal
+    std::string name;      // its name, so the line says which card the ordinal was
+    std::string why;       // why the plan is not on, when it is not
+    double gib = 0, cap_gib = 0, free_gib = 0, total_gib = 0, reserve_gib = 0;
+    size_t stage_bytes = 0;   // what the prompt path's streamed slots kept (0 with FNX_L2_PF=2)
+    size_t arena_bytes = 0;   // the allocation itself
+    size_t used = 0;          // expert bytes placed on the tier, all cards' slices together
+    int experts = 0;          // experts that fit
+    int skipped = 0;          // candidates that did not fit, and so stay in host RAM as before
+    int direct_experts = 0;   // experts that never got a host original (the same as experts today)
+    size_t direct_bytes = 0;  // and how many bytes of page-locked RAM that is
+    char* arena = nullptr;    // the tier's memory, allocated here and kept
+    std::vector<long long> at;   // [NL * NEXP]: the expert's byte offset in arena, -1 when it stayed in host RAM
+    std::vector<unsigned char> dir;   // [NL * NEXP]: 1 = this expert was written straight to the tier
+    std::vector<size_t> need_l;       // [NL]: one expert of this layer, every card's slice of it together
+    std::vector<size_t> pre;          // [NL * NCARD]: where card t's slice of a layer's expert row starts
+    std::vector<int> card_dev;        // [NCARD]: each tensor-parallel card's visible ordinal, so the loader can tell
+                                      // a plan made for these cards from one made before the cards moved
+    std::vector<double> sec;          // [NCARD]: what the loader spent writing this card's slices to the tier
+    std::vector<size_t> copied;       // [NCARD]: and how many bytes, so setup() can print one honest GB/s line
+};
+
 struct Ctx {
     int dev = -1;                      // the visible ordinal the arena lives on (-1: off)
     int major = 0, minor = 0;          // its compute capability: the cards' own check only looks at dev < NCARD
@@ -197,6 +253,15 @@ struct Ctx {
     int dropped_experts = 0;         // [NL * NEXP] entries whose RAM copy is gone (the same on every card)
     double drop_seconds = 0;         // the compaction itself, so a slow knob is visible in the startup log
     std::vector<unsigned char> dropped_entry;   // [NL * NEXP]: 1 = this entry has no host copy any more
+
+    // --- FNX_L2_DIRECT_LOAD (off by default): the arena was filled by the loader instead of by setup(), so these
+    //     experts never had a page-locked original to hand back. `direct` is what tells setup()'s adopt path apart
+    //     from a normal fill; `stream_off` records that FNX_L2_PF=2 left the streamed slots unreserved, which the
+    //     startup line and the prompt path both read as "the tier answers for its arena and nothing else".
+    bool direct = false;             // at[] came from preplan(); the arena's experts have no host original
+    bool stream_off = false;         // FNX_L2_PF=2: resident only, stage_bytes is 0
+    int direct_experts = 0;          // experts the loader wrote straight to the tier
+    size_t direct_bytes = 0;         // the page-locked RAM that never existed because of it
 
     // --- the M3 hooks (docs/m2_design_rtx5070_l2.md sec.6): nothing writes them yet, so M2b/M2c stay as they are.
     //     They exist so M3's two-step gravity swap, and the demotion of a card's low-score slots onto this tier, do
@@ -234,6 +299,26 @@ const Ctx& ctx();
 // takes the requested card, fills it, checks it and prints one line (off: none). Never throws: every refusal leaves
 // the tier off and the run on the old path, because losing the spare card must not stop a server that works without it
 void setup(Model& m);
+
+// FNX_L2_DIRECT_LOAD's planning half (see PrePlan). Called by model.cpp after the L1 residency plan is final and
+// before any page-locked expert block is sized, so the host RAM check can subtract what will not be needed. Off
+// unless FNX_L2_DIRECT_LOAD is on, FNX_L2_GPU names a spare card, decode is on the tier and the prompt path wants
+// it (FNX_L2_PF 1 or 2). Never throws and never stops a load: a plan that cannot be made leaves asked set, ok
+// clear and a `why`, and the loader goes on to pin everything it pinned before.
+void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std::vector<double>& score,
+             const std::vector<std::pair<size_t, size_t>>& layer_exp_sizes);
+
+// what preplan() settled, so the loader can pick the same experts up again without planning twice
+const PrePlan& preplan_ctx();
+
+// the same plan while the loader is still filling it in: it records per-card timing, and it may discover half way
+// through a model that this layer's sizes are not what the plan assumed. Nothing else may write the plan.
+PrePlan& preplan_mutable();
+
+// the loader's escape hatch: from `first_layer` on, no expert is written straight to the tier any more, and the plan
+// stops claiming bytes it will not place. Called when a layer's strides disagree with the geometry the plan was
+// built from, so the rest of the model loads the way it always did.
+void preplan_trim_from(int first_layer, const char* why);
 
 // M3-1: hand the page-locked RAM copies of the arena's experts back, once the tier is up and both the prompt and the
 // decode path agree they will never be read. Off unless FNX_L2_DROP_HOST says otherwise, and every gate below is a

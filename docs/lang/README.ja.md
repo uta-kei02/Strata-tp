@@ -64,11 +64,13 @@ nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパス�
   Decode 集団は **グループ合計メモリ帯域**が最大のグループ（VRAM は同点のときだけ効き、NVLink が実在すればボーナス）。
   Decode は token ごとに重みを読み切るためです。だから同一 family の 2 枚組は単体の速い 1 枚より上で、1 枚が全部を
   担う mode では速くても極端に小さいカードが大容量へ譲ります。Prefill は booster 側の link が decode プールより
-  太いときだけ渡されます（細いと `L2_PF` は自動的に 0 になり、理由も印字されます）。
+  太いときだけ渡されます（細いか同じだと `L2_PF` は自動的に 2 = resident-only になり、booster は Host から重みを
+  受け取らず自前 arena の常駐分だけを演算する身になります。理由も印字されます）。
 - **異種 2 枚 = 1 枚で単独 decode ＋ ブースター（`strata-split-1`）** - `STRATA_SPLIT_CARDS=1` がビルドできるため、
   メモリ帯域の速い 1 枚がリングなし（collective ライブラリ不要＝`libnccl.so` の無い箱でも起動）でモデルを
-  丸ごと担い、余力の 1 枚が expert 枠を持ちます（link が太いときだけ Prefill もそこへ流れる）。2 枚で異種のときの既定が `l1+booster` で、既存の L2 系
-  スイッチはそのまま使えます。
+  丸ごと担い、余力の 1 枚が expert 枠を持ちます（link が太いときだけ Prefill もそこへ流れ、細いか同じなら
+  `L2_PF = 2` で常駐分だけを演算します）。2 枚で異種のときの既定が `l1+booster` で、既存の L2 系スイッチは
+  `L2_DIRECT_LOAD` を含めてそのまま使えます。
 - **余力の 1 枚を L2 = エキスパート専用枠として追加する階層化** - 同種 2 枚で TP を組んだとき、別世代の 1 枚を expert
   専用に切り、Prefill の加算項はそちらの命令幅（`sm_120 HMMA.16816`）で、Decode の arena 分はそこで演算します。参考環境（改造 RTX 2080 Ti 22GB `sm_75` x2 +
   RTX 5070 `sm_120`）の実測で 10K 級 cold **1,418〜1,445 tok/s**、`tier compute` 約 1,912 → 279 ms、短文の Prefill

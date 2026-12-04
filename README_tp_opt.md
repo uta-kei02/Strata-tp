@@ -63,7 +63,7 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 | 構成 | `GPUS` | `L2_GPU` | 何をする構成か |
 |---|---|---|---|
 | ① 同種 2 枚の対称 TP | `0,1` | 未指定 | 2 枚で重みを切り、card 間交換を direct exchange / RCCL / CPU Hybrid TP で行う。L2 関連のスイッチは export 自体しない |
-| ④ 異種 2 枚の 1 枚 L1 + ブースター | 大容量側 1 枚 | 余力の 1 枚 | `strata-split-1`（`NCARD=1`）が 1 枚で全幅を回し、もう 1 枚が expert 枠と Prefill を担う。集合通信が存在しないので **`libnccl.so` 不要**（`NCCL_LIB = none` で起動可）。どちらか 1 枚ではモデルを載せられない異種 2 枚箱の定番 |
+| ④ 異種 2 枚の 1 枚 L1 + ブースター | メモリ帯域が太い 1 枚（容量床ガードあり） | 余力の 1 枚 | `strata-split-1`（`NCARD=1`）が 1 枚で全幅を回し、もう 1 枚が expert 枠を担う。集合通信が存在しないので **`libnccl.so` 不要**（`NCCL_LIB = none` で起動可）。ブースターの PCIe が L1 より**細いか同じ**なら Prefill を流さず `L2_PF = 2`（resident-only: 重みは L1 が自前の太い PCIe で読む）。どちらか 1 枚ではモデルを載せられない異種 2 枚箱の定番 |
 | ② 大容量同種 2 枚 + 別世代 1 枚 | 同種の大容量 2 枚 | 余力の 1 枚 | L1 = 2 枚の TP、L2 = 3 枚目を expert 専用に切り、Prefill の加算項と Decode の arena 分を 3 枚目で演算する |
 | ③ 同種 3 枚の対称 TP | `0,1,2` | 未指定 | TP を 3 枚へ広げる（`strata-split-3`）。expert を 3 枚で切り、1 枚あたりの常駐分へ減る |
 
@@ -93,10 +93,10 @@ driver 非同梱・モック環境では自動でフォールバックします�
 | L1（Decode 主力）グループ | 同一 family かつ VRAM 差 15% 以内でグループ化し、**グループ合計メモリ帯域(GB/s)**（帯域不明は平均で補完）が最大なグループが L1。全ペア NVLink なら **+25%**。**VRAM ではなく帯域が主キー**（Decode は token ごとに重みを読み切るため、演算速度はほぼ VRAM 帯域で決まる）。枚数が増えると同じ family の帯域は単純加算なので、2 枚組は 1 枚の単体帯域を普通に上回る（2080 Ti 616 GB/s ×2 + NVLink = 1540 > 5070 672） |
 | 残余 → ブースター | L1 の残りの card のうち **PCIe の最も太い 1 枚**を `L2_GPU`（expert 枠 + Prefill）へ |
 | モード | 2 枚以上のグループ + 残余 → `tp+booster`（②）、グループのみ → `tp`（①/③）、家族の違う 2 枚 → `l1+booster`（④）、1 枚だけ・split が買わない箱 → `single` |
-| `L2_PF` の自動切替 | **実効** PCIe で比べる。ブースターが decode pool より**細いか同じ**なら `L2_PF = 0`（理由を `--check` に印字。Prefill を流す往復が演算の節約より高いため。1 枚 L1 なら L1 自身が Prefill を担い、L2 は Decode 倉庫に専念する）。**太い**なら `L2_PF = 1`（1.5 倍以上のときは倍率も印字）。片側が読めないときは `1` のまま「読めない」旨を出す |
+| `L2_PF` の自動切替 | **実効** PCIe で比べる。**太い**なら `L2_PF = 1`（フルブースター: streamed slot を差し引いた枠で arena + Prefill 加算項を演算。1.5 倍以上のときは倍率も印字）。**細いか同じ**なら `L2_PF = 2`（resident-only: ブースターは Host から重みを 1 バイトも受け取らず、**自前 arena 常駐の expert だけ**を演算して加算項を返す。Host 残余分は L1 が自前の PCIe で読む。streamed slot は 0 B なのでその枠も arena へ戻る）。理由を `--check` に印字し、`2` のときは `L2_DIRECT_LOAD = 1` も添える。片側が読めないときは `1` のまま「読めない」旨を出す |
 | `l1+booster` の容量床 | 1 枚 L1 では dense 重み + KV cache を 1 枚で抱えるため、帯域最速の card が **8 GiB 未満**で他に **16 GiB 以上**があれば、その大容量 card を L1 へ逃がす（理由を `plan:` 行にかっこりで添える）。逆向き（大容量 card を L1 にして long ctx を稼ぐ）は `--gpus` / `--l2-gpu` で明示指定できる |
-| L2 の expert 枠 | `L2_GIB` は既定で**書き込まない**（エンジン既定 8.0 GiB）。ブースターの VRAM から使えそうな枠（`0.8 × GiB − 2`、床 8 GiB）が 8 GiB より大きいときだけ conf へ書く（22 GB card なら 15） |
-| conf へ書く推奨値 | `--preset recommended`（既定）は `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 × 枚数`（16384..131072）を自動で埋める。`L2_2Q` は**常に既定 off**（opt-in）。`--preset upstream` は何も埋めず、conf のコメントアウト＝本家同一挙動 |
+| L2 の expert 枠 | `L2_GIB` は使えそうな枠が 8 GiB より大きいときだけ conf へ書く（それ未満はエンジン既定 8.0 GiB のまま）。見込みは `L2_PF = 1` が `0.8 × GiB − 2`（streamed slot 4 枠ぶんを確保）、`L2_PF = 2` が `0.9 × GiB`（slot が無いぶん arena）。22 GB card なら 15 / 19。床は 8 GiBで、実際の枠はエンジンの空き VRAM 計算がそこからさらに絞る |
+| conf へ書く推奨値 | `--preset recommended`（既定）は `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 × 枚数`（16384..131072）を自動で埋める。`L2_PF = 2` を選んだときだけ `L2_DIRECT_LOAD = 1` を添える（arena 常駐分を Host の page-locked RAM に一度も乗せない）。`L2_2Q` は**常に既定 off**（opt-in）。`--preset upstream` は何も埋めず、conf のコメントアウト＝本家同一挙動 |
 
 **モード指定と対話**: `--mode tp|tp+booster|l1+booster|single` で強制します。明示した mode がその枚数で
 成立しない場合は **`rc 3` で止めます**（`--mode tp` に 1 枚しか無い、`--mode tp+booster` に余りが無い 等）。
@@ -111,15 +111,17 @@ why:  pool[1,2] score 1540 = 1232.0 GB/s VRAM bandwidth with +25% NVLink, 44.0 G
       L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.94 GB/s)
 
 # 2 枚（5070 12 GB / 672 GB/s / Gen5x16 ＋ 2080 Ti 22 GB / 616 GB/s / Gen3x4）
-mode: l1+booster        GPUS = 0     L2_GPU = 1   L2_PF = 0   L2_DEC = 1   L2_GIB = 15
+mode: l1+booster        GPUS = 0   L2_GPU = 1   L2_PF = 2   L2_DEC = 1   L2_DIRECT_LOAD = 1   L2_GIB = 19
 why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
-      L2_PF would be 0: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
-      so prefill stays on the L1 cards
+      L2_PF would be 2: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
+      so it streams no weights: card 1 computes only the experts resident in its own arena, and the L1
+      cards stream the rest
+      L2_DIRECT_LOAD would be 1: the tier's experts go straight into its arena, they never enter page-locked RAM
 ```
 
 この 2 枚構成は **L1 が新 arch（`sm_120`）・L2 が旧 arch（`sm_75`）** の逆アーキテクチャです。エンジンは L2 側の
-capability を読むだけで分岐しません（`engine/src/split/src/l2_offload.cu:1782` で記録し、
-`engine/src/split/src/l2_offload.cu:1982` の 1 行ログに出すだけ。`l2_offload.cu` / `l2_dec.cu` /
+capability を読むだけで分岐しません（`engine/src/split/src/l2_offload.cu:2024` で記録し、
+`engine/src/split/src/l2_offload.cu:2293` の 1 行ログに出すだけ。`l2_offload.cu` / `l2_dec.cu` /
 `l2_pf.cu` / `l2_q2_core.hpp` に `FNX_ARCH` 分岐は 1 本も無く、アリーナ容量も L2 自身の空きから決まります）。
 build 対象は**触る card の中最古**（`sm_75`）に床を置いて `sm_120` を本物 SASS で同梱するので、両 card が
 JIT なしで動きます。
@@ -157,7 +159,8 @@ TTY の対話でのみ、成立する配置を番号で選べます（Enter = �
 | 並列数 | `MemAvailable`（nvcc / g++ 1 本 ≈ 3 GiB）と `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`。総 RAM ではなく**空き RAM** が決めるので机を止めない。明示 `--jobs N` が最優先 |
 | メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
 | VRAM 予約 | 1 枚あたりの空きから KV に残す分。**view に入る最小 card の実容量も入力**（`GPUS` ＋ `L2_GPU` が対象） | `VRAM_RESERVE = min(15.2 / 枚数, 0.40 × 最小 card の GiB)`、床 2 GiB。2 枚 24 GB で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB、**1 枚 12 GB なら 4.78 GiB**（枚数だけの旧値 15.20 は 12 GB card を溢れさせる）。枠が効いたときは `--check` に理由を 2 行添える |
-| L2 の expert 枠 `L2_GIB` | ブースターの VRAM（`0.8 × GiB − 2`、床 8 GiB） | 8 GiB を超えるときだけ書く（22 GB → `L2_GIB = 15`）。書かない場合はエンジン既定 8.0 GiB |
+| L2 の expert 枠 `L2_GIB` | ブースターの VRAMと `L2_PF` の 2 入力。`L2_PF = 1` は `0.8 × GiB − 2`（streamed slot 4 枠ぶんを空ける）、`L2_PF = 2` は slot が無いので `0.9 × GiB`。いずれも床 8 GiB | 8 GiB を超えるときだけ書く（22 GB なら `L2_PF = 1` で 15 / `L2_PF = 2` で 19）。書かない場合はエンジン既定 8.0 GiB。実枠はエンジンの空き VRAM 計算がそこからさらに絞る |
+| L2 常駐分のロード経路 | `L2_PF` の判定と同じ材料（実効 PCIe）。resident-only を選んだときだけ `L2_DIRECT_LOAD = 1` を添える | conf 生成時に `L2_PF = 2` の組のみ記入（既定 off）。`--l2-direct-load 1` でも切れる |
 | CPU 上限 | thread 数と cgroup の可否 | `CPU_PCT`、`USE_CGROUP = auto` |
 
 `--check` の `MISSING` 行は「何が無く、どのコマンドで入るか」を 1 行で出します。判定コード:
@@ -236,7 +239,8 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 | 3 枚目を L2 に（`nvidia-smi` の index） | `FNX_L2_GPU` | 未設定 = L2 なし |
 | L2 枠の厚み・デスクトップ予約 | `FNX_L2_GIB` / `FNX_L2_RESERVE_GIB` | 8.0 / 2.0 GiB |
 | L2 selftest・充填量 | `FNX_L2_SELFTEST` / `FNX_L2_FILL_MIB` | on / 自動 |
-| Prefill の加算項を L2 で演算 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1（L2 有効時）/ 1 |
+| Prefill の加算項を L2 で演算 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1（L2 有効時）/ 1。`FNX_L2_PF` は `0` = off、`1` = フルブースター、**`2` = resident-only**（Host ストリーミング枠 0 B、arena 常駐分のみ演算）。`2` では `FNX_L2_PF_STREAM` を読み替えず自動で off（`l2_offload.hpp:40`） |
+| arena 常駐 expert を Host RAM を経ずに L2 へ | `FNX_L2_DIRECT_LOAD` | 0（1 = ロード前に arena を確保・常駐 plan を確定し、pinned バウンス 1 expert ぶん経由で直接 arena へ。`ec_host_gu/dn` と `cpu_host_gu/dn` は `nullptr` のまま。前提が崩れると 1 行出して通常ロードへ） |
 | streamed slot の数（重複化） | `FNX_L2_PF_PIPE` | 4（0・1 で 2 枠） |
 | slot 1 枠の厚み（床） | `FNX_L2_PF_STAGE_MIB` | 320 MiB（実枠は空き VRAM から自動引き上げ） |
 | addend リング深さ・tier 1 job 行数 | `FNX_L2_PF_RING` / `FNX_L2_PF_ROWS` | 2 / 0 = 上限なし |
@@ -249,6 +253,44 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 | arena 常駐 expert の host 原本を返却 | `FNX_L2_DROP_HOST` | 0（1 = arena 常駐 expert の page-locked 原本をロード後に返却、2 は 1軍 swap slot を持つ arena 常駐分も返す。arena / `FNX_L2_PF` / `FNX_L2_DEC` / 両 card の表が揃わなければ警告して off） |
 | L2 アレーナの動的入替 | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
 | L2 側の内訳を 1 pass 1 行 | `FNX_L2_PF_TIMING` | 0（off のあいだ計装 overhead なし） |
+
+### `L2_PF = 2`（resident-only Prefill）と `L2_DIRECT_LOAD`
+
+**どんな箱のためのものか。** L2 の PCIe が L1 より細い構成（5070 L1 Gen5x16 + 2080 Ti L2 Gen3x4 など）では、
+Prefill の重みを Host から L2 へ流す往復が演算の節約を上回ります。`FNX_L2_PF=2` は「流す側」を最初から
+0 B にしたモードです。
+
+- L2 は **自前 arena に常駐する expert だけ**を計算して加算項を返す。長文・短文・末尾端数のどの pass でも
+  常駐専用のプランを使い続ける（`engine/src/split/src/prefill.cu:1537` と、`dropped` のときの再プラン
+  `engine/src/split/src/prefill.cu:1542` がその入口）
+- Host に残った expert の加算項は **L1 が自前の PCIe で `stage_in`** して計算する
+- streamed slot（従来 320 MiB × 4 の枠）を確保しないので、その分がそのまま arena の expert になる
+  （`engine/src/split/src/l2_offload.cu:1921-1930`）
+
+同じ expert が二重に足される・誰も足さない・未初期化の addend を読む、という事故は、layer × expert の粒度で
+「① L1 常駐」「② L2 常駐（arena）」「③ L1 が Host からステージ」のちょうど 1 つに属ことで防ぎます。host 原本の
+無い expert を L1 側が読み違えないことは `FNX_L2_DROP_HOST` の `gone` 表が裏取りします
+（`engine/src/split/src/l2_offload.cu:2435-2445`）。
+
+**`FNX_L2_DIRECT_LOAD=1`（既定 off）。** arena 常駐分の expert を、ロード中に **Host の page-locked RAM へ一度も
+乗せず**、再利用の pinned バウンス（この layer の expert 1 つぶん）経由でそのまま L2 アリーナへ書き込みます
+（`engine/src/split/src/model.cpp:1042-1049` と `engine/src/split/src/model.cpp:1078-1092`）。78 GB 級 MoE を
+61 GiB RAM の箱で載せるためのスイッチで、 arena も常駐 plan も **Host pinned を確保する前**に確定します
+（`engine/src/split/src/l2_offload.cu:1812` を `engine/src/split/src/model.cpp:2002-2017` から呼ぶ）。Host RAM の
+見積りからもその分は最初除外され、内訳が 1 行出ます:
+
+```
+fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on card 1 (NVIDIA GeForce RTX 2080 Ti), Host_RAM_experts = 26.28 GiB (6144 experts never page-locked, 17024 still in RAM)
+```
+
+前提が成立しない（L2 が初期化できない・plan が組めない・ファイルの寸法が plan と違う）場合は 1 行出して
+通常のロードへ戻ります。`L2_PF = 1`（streaming）は Prefill 中に host 原本を実際に読むので **組み合わせても
+常駐分だけ**が直接配置になり、streaming 分は従来どおり page-locked に残ります。`L2_PF = 2` ＋ `L2_DEC = 1`
+なら常駐分の host 原本は Prefill でも Decode でも読まれないため、`L2_DROP_HOST=1|2` の前提と同じ意味になります。
+
+`L2_DYN = 2` と `L2_2Q` は **host に残った分だけ**の入替なので、直接配置した行（`ec_host_* = nullptr`）を
+対象外にしたまま従来どおり動きます。返却済みの host 原本を復活させないことも確認しています
+（`engine/src/split/src/l2_offload.cu:2568-2576`）。
 
 ### Phase 9: kernel 側の共有
 
@@ -394,26 +436,26 @@ Decode 平均の差は 0.17 tok/s でほぼ同じです。`L2_2Q=1` は publish 
 
 ## 診断ログの読み方
 
-2Q の周期ログ（`engine/src/split/src/l2_offload.cu:390-393`）:
+2Q の周期ログ（`engine/src/split/src/l2_offload.cu:488-491`）:
 
 ```
 fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_frame=12 no_piece=4 no_post=0 bad=0 commit_us=0/1 verify_us=3/9 verify=off
 ```
 
 - `no_frame` / `no_land` / `no_piece` / `no_post` は「提案が取引にならなかった理由」を分けた計数です
-  （`engine/src/split/src/l2_offload.cu:327-333`）。`no_frame` は K 枠が埋まっていた分（delay 1 なので 2 round
+  （`engine/src/split/src/l2_offload.cu:414-418`）。`no_frame` は K 枠が埋まっていた分（delay 1 なので 2 round
   で最大 2K）、`no_land` は pinned 行が足りなかった分、`no_piece` は host 側が expert を記述できなかった分、
   `no_post` はコピーが失敗した分です。
 - `commit_us` は **検証を含まない発布路だけ**、`verify_us` は `FNX_L2_2Q_VERIFY` の畳み込みだけを表します
-  （`engine/src/split/src/l2_offload.cu:331-332`）。`avg/max` の形で出るので、本番（`VERIFY=0`）の純粋なコストは
+  （`engine/src/split/src/l2_offload.cu:419-420`）。`avg/max` の形で出るので、本番（`VERIFY=0`）の純粋なコストは
   `commit_us` だけを見れば分かります。
 - `bad` が 1 以上になったら、その byte が不一致だったことを 1 行出して、以降の run では 2Q を諦めます
   （`fnx: l2: 2q: off: ...`）。
 
 `FNX_L2_2Q_VERIFY=1` のあいだは、照合に加えて **card が読む expert 表そのもの**の監査行が出ます。起動時
 （`arm()`）に 1 枚、その後は 200 ラウンドごとに 1 枚で、静止境界でカードを 1 回待つので `verify_us` 側の
-コストに計上されます（`engine/src/split/src/l2_offload.cu:874` と
-`engine/src/split/src/l2_offload.cu:1653-1660`、監査本体は `engine/src/split/src/l2_offload.cu:458`）。
+コストに計上されます（`engine/src/split/src/l2_offload.cu:955-958` と
+`engine/src/split/src/l2_offload.cu:1737-1742`、監査本体は `engine/src/split/src/l2_offload.cu:542`）。
 
 ```
 fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1180 (at arm)
@@ -423,14 +465,14 @@ fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_si
 - `entries` / `free` / `bytes` は pinned 行の台帳の大きさです。`overlap` は 1 つの住所を 2 枚の entry が
   主張している件数、`bad_size` はこの model が頼り得る寸法と合わない entry、`free_list_bad` は free list の
   二重登録・存在しない index・使用済みへの登録をまとめた数です
-  （`engine/src/split/src/l2_offload.cu:517-545`）。
-- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:443-448`）。gate/up と down が片方だけ場所を
+  （`engine/src/split/src/l2_offload.cu:601-636`）。
+- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:523-535`）。gate/up と down が片方だけ場所を
   名乗っていないか、L1 slot を持つ expert の住所が **その slot の行そのもの**か、down が gate/up に定義済みの
   offset だけ後ろで始まっているか、slot / arena / pinned のどれにも居ない expert が無いか。slot 番号は全 pool
   通算で `pool[p]` は pool ごとの独立配列です（読む場所は `pool[p] + (slot - s0[p]) * slot_bytes[p]`、
   `engine/src/split/src/kernels.cu:1868`）。なので同じ pool 内の別行を指していると弾けます。
 - `exempt` は `arm()` の初回監査（末尾が ` (at arm)` の行）が元から持っていた例外で、model 自身の並びなので
-  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:453-457`）。正しく検査できていれば 0 です
+  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:537-541`）。正しく検査できていれば 0 です
   （0 でない数はその時点で検査側の窓の取り違えなので、`new_bad` を信じる前に疑ってください）。以降で
   `new_bad` が増えたら、
   説明のつかない住所が新しく出たという意味です。1 行出て、2Q は publish せずに降ります

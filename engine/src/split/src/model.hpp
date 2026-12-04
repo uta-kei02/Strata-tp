@@ -133,6 +133,17 @@ struct ExpertCache {
     int* promote_go = nullptr;
 };
 
+// The ExpertCache's pool geometry for one card, worked out from what the model file says instead of from tensors that
+// do not exist yet: layer_exp_sizes is the unsliced per-expert (gate|up, down) byte size of every layer (model.cpp's
+// g_layer_exp_sizes), ff_slice this card's share of the expert's intermediate width, and resident who stays in VRAM.
+// A card's own pools are those two numbers times ff_slice / FF, pooled by equal size in first-seen layer order -
+// exactly what expert_cache() derives from LayerW's strides, and the reason l2_offload can plan the expert tier
+// before a single byte of this model has been read. false when the sizes do not fit EC_POOLS, leaving the outputs
+// untouched.
+bool ec_pool_geometry(const std::vector<std::vector<char>>& resident, size_t ff_slice,
+                      const std::vector<std::pair<size_t, size_t>>& layer_exp_sizes, int pool_of[NL], int& n_pools,
+                      int s0[EC_POOLS], int n[EC_POOLS], size_t dn_off[EC_POOLS], size_t slot_bytes[EC_POOLS]);
+
 struct LayerW {
     // copied
     const float* hc_norm[2] = {};      // attn, ffn: [hc*n] f32

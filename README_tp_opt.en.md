@@ -66,7 +66,7 @@ explains. No model name appears in the code, so all four shapes below work as th
 | Shape | `GPUS` | `L2_GPU` | What it does |
 |---|---|---|---|
 | (1) two like GPUs, symmetric TP | `0,1` | unset | the weights are split over the two cards and card-to-card exchange runs on direct exchange / RCCL / CPU hybrid TP; the L2 switches are not exported at all |
-| (4) two unlike GPUs, one L1 card + booster | the bigger card alone | the spare card | `strata-split-1` (`NCARD=1`) runs the whole width on one card while the other holds the expert tier and prefills it. There is no collective at all, so **no `libnccl.so` is needed** (`NCCL_LIB = none` starts). The usual answer for an upgrade box where neither card can hold the model on its own |
+| (4) two unlike GPUs, one L1 card + booster | the card with the wider memory bus (with a capacity floor) | the spare card | `strata-split-1` (`NCARD=1`) runs the whole width on one card while the other holds the expert tier. There is no collective at all, so **no `libnccl.so` is needed** (`NCCL_LIB = none` starts). When the booster's PCIe is **narrower than or equal to** L1's, nothing streams to it: `L2_PF = 2`, resident-only, and the L1 card reads the weights over its own wider link. The usual answer for an upgrade box where neither card can hold the model on its own |
 | (2) two big like GPUs + one of another generation | the two like GPUs | the spare card | L1 = the 2-card TP, L2 = the third card cut off for experts only; the Prefill addends and the Decode arena share are computed there |
 | (3) three like GPUs, symmetric TP | `0,1,2` | unset | TP widened to three cards (`strata-split-3`); experts are split three ways, so the resident share per card shrinks |
 
@@ -98,10 +98,10 @@ somewhere else). Mock environments and a missing driver fall back on their own.
 | L1 (decoding) group | cards are grouped by the same family with VRAM within 15 %, and each group is scored on **total memory bandwidth (GB/s)** (unknown bandwidth filled with the mean), plus **+25 %** when every pair is NVLink. The best group decodes. **Bandwidth, not VRAM, is the primary key**: decoding reads the weights out once per token, so the token rate is set almost entirely by VRAM bandwidth. Lanes add when cards are pooled, so a pair of the same family normally outruns a single card (2080 Ti 616 GB/s x2 with NVLink = 1540, against a lone 5070 at 672) |
 | leftover -> booster | of the cards left over, the **widest PCIe link** becomes `L2_GPU` (expert tier + Prefill) |
 | mode | a group of two or more plus a spare -> `tp+booster` (2), a group alone -> `tp` (1/3), two cards of different families -> `l1+booster` (4), one card or a box where splitting buys nothing -> `single` |
-| `L2_PF` follows the machine | the comparison uses the **effective** link width. When the booster is **narrower than or equal to** the decode pool, `L2_PF = 0` and the reason is printed (the round trip would cost more than the compute it saves; with one L1 card that card prefills for itself and the booster is left alone as the decode warehouse). When it is **wider**, `L2_PF = 1` (the ratio is printed at 1.5x or more). If one side cannot be read, it stays `1` and says so |
+| `L2_PF` follows the machine | the comparison uses the **effective** link width. When the booster is **wider**, `L2_PF = 1` (the full booster: an arena plus the Prefill addends, inside the budget left after the streamed slots; the ratio is printed at 1.5x or more). When it is **narrower than or equal to** the decode pool, `L2_PF = 2` (resident-only: the booster takes not one byte of weights from the Host and **computes only the experts resident in its own arena**, while the L1 cards read the rest over their own links; the streamed slots cost 0 B, so that room goes back to the arena). The reason is printed, and a `2` comes with `L2_DIRECT_LOAD = 1`. If one side cannot be read, it stays `1` and says so |
 | capacity floor for `l1+booster` | one card alone has to hold the dense weights plus the KV cache, so when the fastest-memory card is **under 8 GiB** and another card has **16 GiB or more**, that big card takes the decoding instead and `plan:` says so in parentheses. The other way round, the big card decoding to win a long context, is yours with `--gpus` / `--l2-gpu` |
-| expert tier size `L2_GIB` | written from the booster's VRAM (`0.8 x GiB - 2`, floor 8 GiB) **only when that beats 8 GiB** (a 22 GB card gets `L2_GIB = 15`); otherwise nothing is written and the engine keeps its own 8.0 GiB |
-| what lands in the conf | `--preset recommended` (the default) fills `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 x cards` (16384..131072). `L2_2Q` stays **off by default** (opt-in). `--preset upstream` fills nothing, which is exactly upstream behaviour |
+| expert tier size `L2_GIB` | written **only when the estimate beats 8 GiB**; below that nothing is written and the engine keeps its own 8.0 GiB. The estimate is `0.8 x GiB - 2` for `L2_PF = 1` (it leaves room for the four streamed slots) and `0.9 x GiB` for `L2_PF = 2` (no slots, so the room is arena): a 22 GB card gets 15 or 19. Floor 8 GiB, and the engine's own free-VRAM maths narrows whatever is written from there |
+| what lands in the conf | `--preset recommended` (the default) fills `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=2` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 x cards` (16384..131072). Only when it picked `L2_PF = 2` does it also fill `L2_DIRECT_LOAD = 1`, so the arena-resident experts never enter page-locked RAM. `L2_2Q` stays **off by default** (opt-in). `--preset upstream` fills nothing, which is exactly upstream behaviour |
 
 **Naming a mode**: `--mode tp|tp+booster|l1+booster|single` forces one. A mode a person named
 explicitly that this card count cannot serve is a stop with **`rc 3`** (`--mode tp` on one card,
@@ -118,15 +118,17 @@ why:  pool[1,2] score 1540 = 1232.0 GB/s VRAM bandwidth with +25% NVLink, 44.0 G
       L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.94 GB/s)
 
 # two cards (5070 12 GB / 672 GB/s / Gen5x16 plus 2080 Ti 22 GB / 616 GB/s / Gen3x4)
-mode: l1+booster        GPUS = 0     L2_GPU = 1   L2_PF = 0   L2_DEC = 1   L2_GIB = 15
+mode: l1+booster      GPUS = 0   L2_GPU = 1   L2_PF = 2   L2_DEC = 1   L2_DIRECT_LOAD = 1   L2_GIB = 19
 why:  pool[0] score 672 = 672.0 GB/s VRAM bandwidth, 11.9 GiB
-      L2_PF would be 0: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
-      so prefill stays on the L1 cards
+      L2_PF would be 2: the booster card 1 link (3.94 GB/s) is narrower than the decode pool (63.04 GB/s),
+      so it streams no weights: card 1 computes only the experts resident in its own arena, and the L1
+      cards stream the rest
+      L2_DIRECT_LOAD would be 1: the tier's experts go straight into its arena, they never enter page-locked RAM
 ```
 
 That two-card shape puts a **new architecture on L1 (`sm_120`) beside an old one on L2 (`sm_75`)**.
-The engine reads the L2 capability but never branches on it: `engine/src/split/src/l2_offload.cu:1782`
-records it and `engine/src/split/src/l2_offload.cu:1982` only prints it, and `l2_offload.cu`,
+The engine reads the L2 capability but never branches on it: `engine/src/split/src/l2_offload.cu:2024`
+records it and `engine/src/split/src/l2_offload.cu:2293` only prints it, and `l2_offload.cu`,
 `l2_dec.cu`, `l2_pf.cu` and `l2_q2_core.hpp` hold no `FNX_ARCH` branch at all - the arena budget comes
 from the booster's own free VRAM. The build floors at the **oldest** capability while shipping the
 newer one as real SASS, so both cards run with no JIT. Flooring at `sm_75` does mean
@@ -165,7 +167,8 @@ What is needed:
 | how many jobs | `MemAvailable` (one nvcc / g++ process peaks near 3 GiB) and `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`. Free RAM decides, not total RAM, so the desktop and a running server keep breathing; an explicit `--jobs N` always wins |
 | memory limits | total RAM, current available, `ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
 | VRAM reserve | the free VRAM per card and **the real size of the smallest card in view** (`GPUS` plus `L2_GPU`) | `VRAM_RESERVE = min(15.2 / cards, 0.40 x the smallest card in GiB)`, floor 2 GiB. 7.60 with two 24 GB cards / 5.07 with 3 / 3.80 with 4, and **4.78 for one 12 GB card**: the old per-card-count figure of 15.20 would overflow a 12 GB card. When the cap bites, `--check` says why on two lines |
-| expert tier `L2_GIB` | the booster's VRAM (`0.8 x GiB - 2`, floor 8 GiB) | written only when it beats 8 GiB (22 GB -> `L2_GIB = 15`); otherwise the engine default of 8.0 GiB stands |
+| expert tier `L2_GIB` | the booster's VRAM **and** which `L2_PF` the placement picked: `0.8 x GiB - 2` for `L2_PF = 1` (four streamed slots stay free), `0.9 x GiB` for `L2_PF = 2` (there are no slots), floor 8 GiB | written only when it beats 8 GiB (a 22 GB card -> `L2_GIB = 15` with `L2_PF = 1`, `19` with `L2_PF = 2`); otherwise the engine default of 8.0 GiB stands, and the engine's own free-VRAM maths narrows whatever is written from there |
+| how the arena-resident experts get loaded | the same material as the `L2_PF` decision (effective PCIe) | `L2_DIRECT_LOAD = 1`, added only for a resident-only placement | written into the conf only for that shape (the feature itself is off by default); `--l2-direct-load 1` also turns it on by hand |
 | CPU limits | thread count and whether cgroup works | `CPU_PCT`, `USE_CGROUP = auto` |
 
 The `MISSING` lines of `--check` say in one line what is absent and which command installs it.
@@ -249,7 +252,8 @@ Phase 10 section below.
 | make the third card the L2 tier (a `nvidia-smi` index) | `FNX_L2_GPU` | unset = no L2 |
 | thickness of the L2 arena / desktop reserve | `FNX_L2_GIB` / `FNX_L2_RESERVE_GIB` | 8.0 / 2.0 GiB |
 | L2 selftest / fill size | `FNX_L2_SELFTEST` / `FNX_L2_FILL_MIB` | on / automatic |
-| compute the Prefill addends on L2 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1 (when L2 is on) / 1 |
+| compute the Prefill addends on L2 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1 (when L2 is on) / 1. `FNX_L2_PF` takes `0` = off, `1` = full booster, **`2` = resident-only** (the Host streaming slots cost 0 B and only the arena-resident experts are computed); with `2` the streaming sub-switch is forced off instead of read (`l2_offload.hpp:40`) |
+| reach the arena-resident experts without Host RAM | `FNX_L2_DIRECT_LOAD` | 0 (1 sizes the arena and fixes the residency plan **before** any page-locked RAM is taken, then writes each expert straight into the arena through a reusable pinned bounce; `ec_host_gu/dn` and `cpu_host_gu/dn` stay `nullptr`. A broken precondition prints one line and loads the usual way) |
 | how many streamed slots (overlap) | `FNX_L2_PF_PIPE` | 4 (0 or 1 = two slots) |
 | thickness of one slot (floor) | `FNX_L2_PF_STAGE_MIB` | 320 MiB (raised automatically from free VRAM) |
 | addend ring depth / max rows per tier job | `FNX_L2_PF_RING` / `FNX_L2_PF_ROWS` | 2 / 0 = no limit |
@@ -262,6 +266,26 @@ Phase 10 section below.
 | hand back the Host original of an expert resident in the arena | `FNX_L2_DROP_HOST` | 0 (1 hands back the page-locked originals of the arena-resident experts after load, 2 also hands back the resident experts that keep a first-tier swap slot; it warns and stays off unless the arena, `FNX_L2_PF`, `FNX_L2_DEC` and both cards' tables are all in place) |
 | moving the L2 arena around | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
 | the L2-side breakdown, one line a pass | `FNX_L2_PF_TIMING` | 0 (no instrumentation overhead while off) |
+
+### `L2_PF = 2` (resident-only Prefill) and `L2_DIRECT_LOAD`
+
+**Who they are for.** When the booster's PCIe is narrower than L1's (a 5070 L1 on Gen5x16 beside a 2080 Ti L2 on Gen3x4, say), the round trip that carries the Prefill weights from the Host to the booster costs more than the compute it saves. `FNX_L2_PF=2` is the mode that sets that streaming side to 0 B from the start.
+
+- the booster **computes only the experts resident in its own arena** and returns the addends, and it keeps using the resident-only plan on every pass - long context, short context, and the ragged tail (`engine/src/split/src/prefill.cu:1537`, with the replan under `dropped` at `engine/src/split/src/prefill.cu:1542` as the entry point)
+- the addends of the experts left on the Host are computed by **the L1 cards, which `stage_in` over their own links**
+- the streamed slots (the frame that used to be 320 MiB x 4) are never allocated, so that room becomes arena experts instead (`engine/src/split/src/l2_offload.cu:1921-1930`)
+
+The accidents - one expert added twice, an expert nobody adds, an uninitialised addend read - are prevented at layer x expert granularity, where every expert belongs to exactly one of "resident on L1", "resident on L2 (the arena)", "staged from the Host by L1". That the L1 side never misreads an expert with no Host original is backed by the `gone` table of `FNX_L2_DROP_HOST` (`engine/src/split/src/l2_offload.cu:2435-2445`).
+
+**`FNX_L2_DIRECT_LOAD=1` (off by default).** The arena-resident experts are written straight into the L2 arena while loading, **never passing through page-locked Host RAM**, through a reusable pinned bounce the size of one expert of that layer (`engine/src/split/src/model.cpp:1042-1049` and `engine/src/split/src/model.cpp:1078-1092`). It is the switch that lets a 78 GB-class MoE sit inside a 61 GiB RAM box: the arena and the residency plan are both settled **before any Host pinned memory is taken** (`engine/src/split/src/l2_offload.cu:1812`, called from `engine/src/split/src/model.cpp:2002-2017`), and the Host RAM estimate drops that share from the first line, with the split printed:
+
+```
+fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on card 1 (NVIDIA GeForce RTX 2080 Ti), Host_RAM_experts = 26.28 GiB (6144 experts never page-locked, 17024 still in RAM)
+```
+
+When a precondition does not hold (the L2 tier cannot initialise, no plan can be built, the file's sizes disagree with the plan) it prints one line and falls back to the usual load. `L2_PF = 1` (streaming) really does read the Host originals during Prefill, so **combined with it only the resident share** goes direct and the streaming share stays page-locked as before. With `L2_PF = 2` plus `L2_DEC = 1` the resident share's Host original is read by neither Prefill nor Decode, which is exactly the precondition `L2_DROP_HOST=1|2` asks for.
+
+`L2_DYN = 2` and `L2_2Q` move **only what is left on the Host**, so they carry on as they did with the directly placed rows (`ec_host_* = nullptr`) left out of their reach. Returned Host originals are never revived again (`engine/src/split/src/l2_offload.cu:2568-2576`).
 
 ### Phase 9: kernel-side sharing
 
@@ -415,26 +439,26 @@ does not make Decode faster. The recommendation stands: **run `L2_2Q=0`, and swi
 
 ## Reading the diagnostics
 
-The 2Q periodic line (`engine/src/split/src/l2_offload.cu:390-393`):
+The 2Q periodic line (`engine/src/split/src/l2_offload.cu:488-491`):
 
 ```
 fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_frame=12 no_piece=4 no_post=0 bad=0 commit_us=0/1 verify_us=3/9 verify=off
 ```
 
 - `no_frame` / `no_land` / `no_piece` / `no_post` split up why an offer did not become a trade
-  (`engine/src/split/src/l2_offload.cu:327-333`): `no_frame` is the share that found the K frames
+  (`engine/src/split/src/l2_offload.cu:414-418`): `no_frame` is the share that found the K frames
   full (with delay 1 that is at most 2K over two rounds), `no_land` is missing pinned rows,
   `no_piece` is the host side failing to describe an expert, `no_post` is a copy that failed.
 - `commit_us` is **the publish path with no verification in it**, and `verify_us` is the
-  `FNX_L2_2Q_VERIFY` folding alone (`engine/src/split/src/l2_offload.cu:331-332`). Both print as
+  `FNX_L2_2Q_VERIFY` folding alone (`engine/src/split/src/l2_offload.cu:419-420`). Both print as
   `avg/max`, so the pure cost in production (`VERIFY=0`) is just `commit_us`.
 - Once `bad` is 1 or more, the mismatched bytes are reported on one line and 2Q is given up for
   the rest of the run (`fnx: l2: 2q: off: ...`).
 
 With `FNX_L2_2Q_VERIFY=1` there is also an audit of **the pointer tables a card reads**, once at `arm()` and
 then every 200 rounds. It waits for the card at a standstill, so it lands in `verify_us` and never in
-`commit_us` (`engine/src/split/src/l2_offload.cu:874` and `engine/src/split/src/l2_offload.cu:1653-1660`;
-the audit itself is `engine/src/split/src/l2_offload.cu:458`).
+`commit_us` (`engine/src/split/src/l2_offload.cu:955-958` and `engine/src/split/src/l2_offload.cu:1737-1742`;
+the audit itself is `engine/src/split/src/l2_offload.cu:542`).
 
 ```
 fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1180 (at arm)
@@ -444,8 +468,8 @@ fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_si
 - `entries` / `free` / `bytes` size the pinned-row ledger. `overlap` counts addresses claimed by two entries,
   `bad_size` counts entries whose size is not one a layer of this model could have asked for, and
   `free_list_bad` sums a double-registered, missing or already-used index in the free list
-  (`engine/src/split/src/l2_offload.cu:517-545`).
-- The tables are checked against four rules (`engine/src/split/src/l2_offload.cu:443-448`): gate/up and down
+  (`engine/src/split/src/l2_offload.cu:601-636`).
+- The tables are checked against four rules (`engine/src/split/src/l2_offload.cu:523-535`): gate/up and down
   may not name a place on one side and nothing on the other; an expert holding a first-tier slot must be read
   from **the row that slot owns**; the down slice must begin at its defined offset after the gate/up slice; and
   no expert may be homeless (no slot, no arena seat, no page-locked row). Slot numbers count over every pool at
@@ -453,7 +477,7 @@ fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_si
   `pool[p] + (slot - s0[p]) * slot_bytes[p]` - the place `engine/src/split/src/kernels.cu:1868` reads from.
   Another row inside the same pool is a different expert's slot, so it is rejected.
 - `exempt` is what the first audit at `arm()` (the line ending ` (at arm)`) already found: that is the model's
-  own arrangement, so later audits do not count it (`engine/src/split/src/l2_offload.cu:453-457`). A check that
+  own arrangement, so later audits do not count it (`engine/src/split/src/l2_offload.cu:537-541`). A check that
   works leaves it at 0; a non-zero count means the audit was reading the wrong window, so suspect it before
   believing `new_bad`. A `new_bad` above zero means an address nobody can explain appeared after arm: one line
   is printed and 2Q stands down

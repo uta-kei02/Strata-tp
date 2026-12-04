@@ -68,12 +68,14 @@ and `./scripts/tp/run.sh --print-systemd` prints a unit file for a box that shou
   bandwidth** (VRAM breaks a tie, a real NVLink adds a bonus), because decoding reads the weights out once per
   token; a pair of the same family therefore outruns a lone quick card, and a small card that is only fast on its
   own gives way to a roomy one when a single card would have to hold everything. Prefill is only handed to a
-  booster whose link is wider than the decode pool - narrower, and `L2_PF` switches itself off and says why.
+  booster whose link is wider than the decode pool - narrower or equal, and `L2_PF` drops to the resident-only
+  shape (`L2_PF = 2`), where the booster computes just the experts inside its own arena, and says why.
 - **Two unlike GPUs: one card decoding alone, plus a booster (`strata-split-1`)** - with
   `STRATA_SPLIT_CARDS=1` the big card carries the model by itself with no ring and no collective library at all
   (it starts on a box without `libnccl.so`), while the spare card holds the expert tier - and takes Prefill too,
   but only while its link is the wider one. That is
-  the default (`l1+booster`) when a 2-GPU box holds two different cards, and every existing L2 knob works on it.
+  the default (`l1+booster`) when a 2-GPU box holds two different cards, and every existing L2 knob works on it -
+  including `L2_PF = 2` with `L2_DIRECT_LOAD = 1`, which keeps the tier out of page-locked RAM entirely.
 - **A spare card as the L2 expert tier (hierarchical L1 + L2)** - with two like GPUs carrying TP, a third one
   of another generation is cut off for experts only: Prefill addends and the Decode arena share are computed
   there. The third card computes Prefill addends with its own width (`sm_120 HMMA.16816`). Measured on a

@@ -20,8 +20,9 @@
 #   L2_2Q      = 0                     leave the second queue off until you have verified it (Phase 10 below).
 #
 # That mix is what install.sh --preset recommended fills in for you, together with the L2_PF choice your PCIe
-# widths deserve. Every one of these lines can be set by hand instead: an argument beats a STRATA_TP_... variable
-# beats this file, so nothing here is a lock-in.
+# widths deserve - and, for a booster behind the thinner slot, L2_DIRECT_LOAD=1 so the expert warehouse never has
+# to pass through host RAM either. Every one of these lines can be set by hand instead: an argument beats a
+# STRATA_TP_... variable beats this file, so nothing here is a lock-in.
 
 # ---------------------------------------------------------------- which model
 # Fill these three in. They are paths on your machine; nothing here is baked into the engine.
@@ -42,11 +43,15 @@ GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1
                               # install.sh picks the faster-memory card for the decoding and only falls back to the
                               # roomier one when the fast card is under 8 GiB while another has 16 GiB or more. Name
                               # both indexes yourself to get the other way round (the big card decoding, long ctx).
-                              # L2_PF then follows the PCIe width: the booster prefills only while its link is the
-                              # wider one, otherwise the L1 card prefills for itself and L2 is decode warehouse only.
+                              # L2_PF then follows the PCIe width: a booster on the wider link prefills for the pair
+                              # (1); a booster on the narrower or equal link gets the resident-only path (2), where
+                              # it answers only from its own arena and the L1 card streams and prefills for itself.
+                              # A link that cannot be read stays 1, because that is the older, measured setting.
 #L2_GIB         =             # GiB the L2 tier may hold; unset = the engine default of 8.0 GiB. install.sh raises it
-                              # from the booster's own VRAM (0.8 x GiB - 2, floor 8) only when that beats 8 GiB:
-                              # a 22 GB booster gets L2_GIB = 15, a 12 GB one is left at the engine default.
+                              # from the booster's own VRAM, but by how much depends on the path it picked: 0.8 x GiB
+                              # - 2 (floor 8) for a streaming tier, which must keep room for four 320 MiB Prefill
+                              # slots, and 0.9 x GiB for the resident-only tier, which has no slots to keep - a 22 GB
+                              # booster gets 15 or 19 accordingly, a 12 GB one stays near the engine default.
 #L2_RESERVE_GIB =             # GiB left free on the L2 card
 PORT            = 8080        # OpenAI-compatible endpoint port
 HOST            = 127.0.0.1   # 0.0.0.0 to answer the whole LAN
@@ -93,7 +98,17 @@ RESERVE         = 0           # extra GiB kept off the ceiling for a second serv
 #WATCHDOG_S     = 300         # TP watchdog timeout [s]                      -> FNX_TP_WATCHDOG_S
 
 # ---------------------------------------------------------------- the L2 tier (Phase 1-3 of this fork)
-#L2_PF          = 1           # run the Prefill addends on the L2 card        -> FNX_L2_PF
+#L2_PF          = 1           # 0 off | 1 full booster | 2 arena residents only -> FNX_L2_PF.
+                              # 2 is the mode for a booster behind the thinner slot: it streams no weights at all, so
+                              # its whole VRAM becomes arena and it computes only the experts already resident there,
+                              # while the L1 cards stage the rest from host RAM and prefill on their own fatter link.
+                              # Same answers either way - a resident expert is computed in exactly one place.
+#L2_DIRECT_LOAD = 0           # place the arena's experts straight into the L2 card while loading, instead of holding
+                              # a page-locked host copy of every one of them first      -> FNX_L2_DIRECT_LOAD.
+                              # Needs an L2 tier that never reads host weights back (L2_PF = 2 with L2_DEC = 1), which
+                              # is exactly the pair install.sh writes. The point is RAM, not speed: on a 12 GB L1
+                              # beside a 22 GB warehouse this is what keeps a 78 GB MoE inside the host's RAM, because
+                              # the resident bytes are never resident in RAM at the same time.
 #L2_DEC        = 1           # answer the arena half of a Decode round on L2   -> FNX_L2_DEC
 #L2_DROP_HOST  = 0           # return the host page-locked originals the arena already holds (1 / 2) -> FNX_L2_DROP_HOST
 #L2_PF_TIMING  = 0           # one line per Prefill pass with the L2 card's own breakdown -> FNX_L2_PF_TIMING

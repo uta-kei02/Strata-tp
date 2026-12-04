@@ -203,6 +203,13 @@ report_plan() {
         note "  no expert tier: every visible card does tensor parallel (L2_GPU in strata-tp.conf adds one)"
     else
         note "  L2_PF would be $TP_REC_L2_PF: $TP_REC_L2PF_WHY"
+        # The resident-only tier is the one case where the loader can skip host RAM entirely, and it matters on
+        # exactly the box this plan is for: a small L1 beside a big warehouse. Say so, so the RAM number in the
+        # next section is not a mystery.
+        if [ "$TP_REC_L2_DIRECT" = 1 ]; then
+            note "  L2_DIRECT_LOAD would be 1: the tier's experts go straight into its arena, they never enter \
+page-locked RAM"
+        fi
     fi
     return 0
 }

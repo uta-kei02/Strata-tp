@@ -11,6 +11,11 @@
 #   ./scripts/tp/run.sh --gpus 1 --l2-gpu 0            # one decoding card plus one booster beside it: that is
 #                                                       # strata-split-1, which talks to no peer at all, so a box
 #                                                       # with no libnccl anywhere still starts
+#   ./scripts/tp/run.sh --gpus 0 --l2-gpu 1 --l2-pf 2 --l2-direct-load 1
+#                                                       # the booster hangs off a thinner slot: it then computes only
+#                                                       # the experts already resident in its own arena (L2_PF=2) and
+#                                                       # they are loaded straight into it, so those bytes never enter
+#                                                       # page-locked host RAM on the way to the smaller card
 #   ./scripts/tp/run.sh --check        # resolve everything, run the pre-flight checks, start nothing
 #   ./scripts/tp/run.sh --dry-run      # the same, plus the generated run config on stdout
 #   ./scripts/tp/run.sh --write-config # write the run config and stop (no engine, no server)
@@ -83,6 +88,7 @@ SPIN_SLEEP_MS="${STRATA_TP_SPIN_SLEEP_MS:-}"
 WATCHDOG_S="${STRATA_TP_WATCHDOG_S:-}"
 L2_PF="${STRATA_TP_L2_PF:-}";          L2_DEC="${STRATA_TP_L2_DEC:-}";      L2_DROP_HOST="${STRATA_TP_L2_DROP_HOST:-}"
 L2_PF_TIMING="${STRATA_TP_L2_PF_TIMING:-}"
+L2_DIRECT_LOAD="${STRATA_TP_L2_DIRECT_LOAD:-}"
 L2_DYN="${STRATA_TP_L2_DYN:-}"
 MOE_WSHARE="${STRATA_TP_MOE_WSHARE:-}"; HC_W16="${STRATA_TP_HC_W16:-}";     ATTN_QKV_FUSE="${STRATA_TP_ATTN_QKV_FUSE:-}"
 L2_2Q="${STRATA_TP_L2_2Q:-}";          L2_2Q_K="${STRATA_TP_L2_2Q_K:-}";    L2_2Q_HYS="${STRATA_TP_L2_2Q_HYS:-}"
@@ -103,7 +109,7 @@ CONF_KEYS="$CONF_KEYS USE_CGROUP MEM_CAP_GIB CPU_PCT VRAM_PCT VRAM_RESERVE HOST_
 CONF_KEYS="$CONF_KEYS MEM_SWAP_MAX OOMD_PREF RESERVE MAX_CTX MAX_CONTEXT SPEC LOOKUP"
 CONF_KEYS="$CONF_KEYS CONVERSATION_CACHE_MIB CONVERSATION_CACHE_SLOTS DRAFTING LAYER_SPLIT VISION"
 CONF_KEYS="$CONF_KEYS CPU_THREADS WAIT_MODE HOT_US PARK_MS IDLE_US SPIN_PAUSES SPIN_SLEEP_MS WATCHDOG_S"
-CONF_KEYS="$CONF_KEYS L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING MOE_WSHARE HC_W16 ATTN_QKV_FUSE"
+CONF_KEYS="$CONF_KEYS L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_DIRECT_LOAD MOE_WSHARE HC_W16 ATTN_QKV_FUSE"
 CONF_KEYS="$CONF_KEYS L2_DYN"
 CONF_KEYS="$CONF_KEYS L2_2Q L2_2Q_K L2_2Q_HYS L2_2Q_MIN_HEAT L2_2Q_VERIFY ROUTE_ALPHA"
 CONF_KEYS="$CONF_KEYS DYN_DRAFT DYN_DRAFT_M DYN_DRAFT_VERIFY DYN_DRAFT_META"
@@ -222,6 +228,7 @@ while [ $# -gt 0 ]; do
     --l2-dec) shift; need_arg L2_DEC --l2-dec "$@" ;;
     --l2-drop-host) shift; need_arg L2_DROP_HOST --l2-drop-host "$@" ;;
     --l2-pf-timing) shift; need_arg L2_PF_TIMING --l2-pf-timing "$@" ;;
+    --l2-direct-load) shift; need_arg L2_DIRECT_LOAD --l2-direct-load "$@" ;;
     --l2-dyn) shift; need_arg L2_DYN --l2-dyn "$@" ;;
     --moe-wshare) shift; need_arg MOE_WSHARE --moe-wshare "$@" ;;
     --hc-w16) shift; need_arg HC_W16 --hc-w16 "$@" ;;
@@ -285,6 +292,14 @@ need_num MEM_SWAP_MAX "$MEM_SWAP_MAX" 0 4096
 need_num RESERVE "$RESERVE" 0 1024
 case "$USE_CGROUP" in auto | on | off) ;; *) die "USE_CGROUP wants auto, on or off (got \"$USE_CGROUP\")" ;; esac
 case "$DRAFTING" in mtp | dflash2 | auto | off) ;; *) die "DRAFTING wants mtp, dflash2, auto or off" ;; esac
+# The L2 tiering knobs are small enums the engine reads directly, and a typo here is expensive to find later: 2 means
+# "the booster computes its resident experts only", while any other non-zero value streams weights as well. Say so
+# before the model is loaded rather than letting the engine guess. Empty means "not set", which stays the engine's
+# own default.
+if [ -n "$L2_PF" ]; then case "$L2_PF" in 0 | 1 | 2) ;; *) die "L2_PF wants 0, 1 or 2 (got \"$L2_PF\")" ;; esac; fi
+if [ -n "$L2_DIRECT_LOAD" ]; then
+    case "$L2_DIRECT_LOAD" in 0 | 1) ;; *) die "L2_DIRECT_LOAD wants 0 or 1 (got \"$L2_DIRECT_LOAD\")" ;; esac
+fi
 
 # ------------------------------------------------------------------- which cards
 # Cards are named the way nvidia-smi numbers them. Nothing in this launcher assumes two of them, a certain model
@@ -624,6 +639,7 @@ if [ -n "$L2_CARD" ]; then
     xrt FNX_L2_GIB "$L2_GIB"
     xrt FNX_L2_RESERVE_GIB "$L2_RESERVE_GIB"
     xrt FNX_L2_PF "$L2_PF"
+    xrt FNX_L2_DIRECT_LOAD "$L2_DIRECT_LOAD"
     xrt FNX_L2_DEC "$L2_DEC"
     xrt FNX_L2_DROP_HOST "$L2_DROP_HOST"
     xrt FNX_L2_PF_TIMING "$L2_PF_TIMING"
@@ -638,7 +654,7 @@ else
     # Say so once instead of dropping it in silence: this is the trap that makes people think a switch is on.
     l2loose=""
     for kv in L2_GIB L2_RESERVE_GIB L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_DYN L2_2Q L2_2Q_K L2_2Q_HYS \
-              L2_2Q_MIN_HEAT L2_2Q_VERIFY; do
+              L2_2Q_MIN_HEAT L2_2Q_VERIFY L2_DIRECT_LOAD; do
         if [ -n "${!kv}" ]; then l2loose="$l2loose $kv"; fi
     done
     if [ -n "$l2loose" ]; then
@@ -890,6 +906,7 @@ plan() {
     kset "l2 tier" FNX_L2_GIB
     kset "l2 tier" FNX_L2_RESERVE_GIB
     kset "l2 prefill" FNX_L2_PF
+    kset "l2 load path" FNX_L2_DIRECT_LOAD
     kset "l2 decode" FNX_L2_DEC
     kset "l2 host tier" FNX_L2_DROP_HOST
     kset "l2 timing" FNX_L2_PF_TIMING

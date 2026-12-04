@@ -17,6 +17,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -251,6 +252,51 @@ struct OnDevice {
     OnDevice& operator=(const OnDevice&) = delete;
 };
 
+// M2b-1's envelope split, lifted out of setup() so FNX_L2_DIRECT_LOAD can settle the same two sizes before the
+// loader pins a byte. The arithmetic is what setup() has always done: what one layer has to stream is the share of
+// its experts the arena will not hold, and that share depends on the arena, so the two sizes are settled together -
+// each round a bigger slot shrinks the arena, which needs a bigger slot, and six rounds is where it lands.
+// `arena_gib` comes in as the whole cap and leaves as what the arena may keep; the result is one streamed slot.
+size_t stage_envelope(double budget, double cap_gib, const std::vector<size_t>& per_layer, long long floor_mib,
+                      double& arena_gib) {
+    size_t per_layer_max = 0, all_b = 0;
+    for (size_t b : per_layer) {
+        all_b += b;
+        if (b > per_layer_max) per_layer_max = b;
+    }
+    const double floor_gib = (double) floor_mib / 1024.0;
+    size_t slot = 0;
+    for (int it = 0; it < 6; ++it) {
+        const double all_gib = (double) all_b / GIB;
+        const double ram_share = all_gib > arena_gib ? 1.0 - arena_gib / all_gib : 0.0;   // what stays in RAM, and so must stream
+        double one = (double) per_layer_max / GIB * ram_share;
+        if (one < floor_gib) one = floor_gib;   // an operator who named FNX_L2_PF_STAGE_MIB gets at least that
+        const double room = (budget - 2.0) / 2.0;   // two slots, with 2 GiB of arena still standing
+        if (one > room) one = room;
+        size_t s = one > 0.0 ? (size_t) ((((size_t) (one * GIB)) + MIB - 1) / MIB * MIB) : 0;
+        double left = budget - 2.0 * ((double) s / GIB);
+        if (left < 2.0) {
+            s = 0;   // not even the floor fits next to a 2 GiB arena: the arena keeps the envelope, nothing streams
+            left = budget;
+        }
+        const double a = cap_gib < left ? cap_gib : left;
+        const double diff = a > arena_gib ? a - arena_gib : arena_gib - a;
+        if (s == slot && diff < 0.002) break;
+        slot = s;
+        arena_gib = a;
+    }
+    return slot;
+}
+
+// (tp-opt) every split card must have a decode pick map before the tier may take work over (M3-3's drop) or hand
+// bytes back and forth (its re-lay). Asking for card 1 by name made both of them impossible on strata-split-1,
+// where Model::cards holds one card and dec::map(1) answers null for a card that does not exist.
+bool dec_maps() {
+    for (int t = 0; t < NCARD; ++t)
+        if (!dec::map(t)) return false;
+    return true;
+}
+
 }  // namespace
 
 Ctx& shared() {
@@ -259,6 +305,41 @@ Ctx& shared() {
 }
 
 const Ctx& ctx() { return shared(); }
+
+// FNX_L2_DIRECT_LOAD's plan, kept next to the tier it describes so setup() and the loader read one table and not two.
+// It is a process singleton for the same reason the tier is: the loader runs on its own thread and setup() runs after
+// every card has finished, and both need the answer to "which expert lives on the tier" before either has filled the
+// tables the other would read.
+PrePlan& preplan_mutable() {
+    static PrePlan p;
+    return p;
+}
+
+const PrePlan& preplan_ctx() { return preplan_mutable(); }
+
+void preplan_trim_from(int first_layer, const char* why) {
+    PrePlan& pp = preplan_mutable();
+    if (!pp.ok || first_layer < 0 || (size_t) first_layer >= (size_t) NL) return;
+    size_t back_bytes = 0;
+    int gone = 0;
+    for (int l = first_layer; l < NL; ++l)
+        for (int e = 0; e < NEXP; ++e) {
+            const size_t i = (size_t) l * NEXP + e;
+            if (i >= pp.dir.size() || !pp.dir[i]) continue;
+            pp.dir[i] = 0;
+            pp.at[i] = -1;
+            ++gone;
+            if (i / (size_t) NEXP < pp.need_l.size()) back_bytes += pp.need_l[i / (size_t) NEXP];
+        }
+    if (!gone) return;
+    pp.experts -= gone;
+    pp.direct_experts = pp.experts;
+    pp.used -= pp.used > back_bytes ? back_bytes : pp.used;
+    pp.direct_bytes = pp.used;
+    pp.skipped += gone;
+    pp.why = why;
+    if (!pp.experts) pp.ok = false;
+}
 
 // ---------------------------------------------------------------------------
 // M3-3 (docs/m3_plan.md sec.9.12), behind FNX_L2_2Q: the arena stops being re-laid only at pass boundaries and
@@ -1724,6 +1805,165 @@ void prefill_end() {
 }
 }  // namespace q2
 
+// FNX_L2_DIRECT_LOAD's first half, run by model.cpp while the model is still on disk. Everything here is what
+// setup() does, done earlier and from the model file's sizes instead of from the cards' expert caches (which do not
+// exist yet at that point in the load). It never throws and never stops a load: a plan that cannot be made leaves
+// `asked` set, `ok` clear and a reason, and the loader pins the host RAM it has always pinned.
+void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std::vector<double>& score,
+             const std::vector<std::pair<size_t, size_t>>& layer_exp_sizes) {
+    PrePlan& pp = preplan_mutable();
+    if (pp.asked) return;   // one plan per process: the loader and setup() read this answer, neither re-asks it
+
+    // The four things that have to hold: the knob on, a spare card named, the tier carrying decode, and the prompt
+    // path wanting it too (1 streams, 2 answers for its arena only). A malformed knob throws; the answer is then
+    // simply "not asked", and setup() - which reads the same variables - prints the one line it has always printed.
+    long long pf = 1, stage_mib = 320, fill_mib = 0;
+    double cap_env = 8.0, reserve = 2.0;
+    try {
+        pf = pf_knob();
+        pp.asked = direct_load_on() != 0 && requested_device() >= 0 && env_int("FNX_L2_DEC", 1) != 0 && (pf == 1 || pf == 2);
+        if (!pp.asked) return;
+        stage_mib = env_int("FNX_L2_PF_STAGE_MIB", 320);
+        fill_mib = env_int("FNX_L2_FILL_MIB", 0);
+        cap_env = env_num("FNX_L2_GIB", 8.0);
+        reserve = env_num("FNX_L2_RESERVE_GIB", 2.0);
+    } catch (const std::exception&) {
+        pp.asked = false;
+        return;
+    }
+
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) prev = 0;
+    auto back = [&] { cudaSetDevice(prev); };
+    auto nope = [&](const std::string& text) {
+        pp.ok = false;
+        pp.why = text;
+        if (pp.arena) {
+            cudaFree(pp.arena);
+            pp.arena = nullptr;
+        }
+        pp.arena_bytes = 0;
+        back();
+    };
+
+    pp.dev = (int) requested_device();
+    for (int t = 0; t < NCARD; ++t) pp.card_dev.push_back(m.cards[(size_t) t].dev);
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess) return nope("cudaGetDeviceCount failed");
+    if (pp.dev >= ndev)
+        return nope("CUDA_VISIBLE_DEVICES names " + std::to_string(ndev) + " devices, FNX_L2_GPU=" + std::to_string(pp.dev));
+    for (int t = 0; t < NCARD; ++t)
+        if (m.cards[(size_t) t].dev == pp.dev)
+            return nope("device " + std::to_string(pp.dev) + " is already tensor-parallel card " + std::to_string(t));
+    if (cudaSetDevice(pp.dev) != cudaSuccess) return nope("cudaSetDevice(" + std::to_string(pp.dev) + ") failed");
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, pp.dev) != cudaSuccess) return nope("cudaGetDeviceProperties failed");
+    pp.name = prop.name;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return nope("cudaMemGetInfo failed");
+    pp.free_gib = (double) free_b / GIB;
+    pp.total_gib = (double) total_b / GIB;
+    pp.reserve_gib = reserve;
+    const double budget = tpopt::expert_budget_gib(pp.total_gib, pp.free_gib, reserve);   // the same rule as setup()'s
+    pp.cap_gib = cap_env < budget ? cap_env : budget;
+    char num[160] = "";
+    std::snprintf(num, sizeof num, "only %.2f GiB to spend on it (free %.2f, total %.2f, reserve %.2f)", budget, pp.free_gib,
+                  pp.total_gib, reserve);
+    if (pp.cap_gib < 2.0) return nope(num);
+
+    // One card's slice of one expert of one layer, worked out from the file: the same pools the loader is about to
+    // build (equal sizes, pooled in first-seen layer order) and the same offsets l2_dec indexes with. A plan on any
+    // other numbers would put a card's slice at the wrong address, so a card whose geometry does not come out is a
+    // plan off, not a plan to guess at.
+    int pool_of[NCARD][NL];
+    int n_pools[NCARD] = {};
+    int s0[NCARD][EC_POOLS];
+    int n_cnt[NCARD][EC_POOLS];
+    size_t dn_off[NCARD][EC_POOLS];
+    size_t slot_bytes[NCARD][EC_POOLS];
+    for (int t = 0; t < NCARD; ++t) {
+        const CardW& cw = m.cards[(size_t) t];
+        const size_t ff_slice = (size_t) (cw.ff1 - cw.ff0);
+        for (int p = 0; p < EC_POOLS; ++p) { s0[t][p] = 0; n_cnt[t][p] = 0; dn_off[t][p] = 0; slot_bytes[t][p] = 0; }
+        if (!ec_pool_geometry(resident, ff_slice, layer_exp_sizes, pool_of[t], n_pools[t], s0[t], n_cnt[t], dn_off[t],
+                              slot_bytes[t]))
+            return nope("card " + std::to_string(t) + " has more expert sizes than " + std::to_string(EC_POOLS) + " pools");
+        for (int p = 0; p < n_pools[t]; ++p)
+            if (slot_bytes[t][p] <= dn_off[t][p]) return nope("card " + std::to_string(t) + " has an expert with no down slice");
+    }
+    pp.need_l.assign((size_t) NL, 0);
+    pp.pre.assign((size_t) NL * NCARD, 0);
+    for (int l = 0; l < NL; ++l) {
+        size_t sum = 0;
+        for (int t = 0; t < NCARD; ++t) {
+            pp.pre[(size_t) l * NCARD + (size_t) t] = sum;   // the cards' slices of one expert, side by side
+            sum += slot_bytes[t][pool_of[t][l]];
+        }
+        pp.need_l[(size_t) l] = sum;
+    }
+
+    // What may be placed is what the residency plan left out of VRAM: the same population FNX_L2_DROP_HOST would have
+    // freed later, and the only one whose weight the loader reads at all. Hottest first, exactly as setup() orders
+    // them, so the arena ends up holding the experts a normal load would have put on it.
+    const size_t nidx = (size_t) NL * NEXP;
+    std::vector<std::pair<double, int>> hot;
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < NEXP; ++e) {
+            if (resident[(size_t) l][(size_t) e]) continue;
+            const size_t i = (size_t) l * NEXP + (size_t) e;
+            hot.push_back({score.size() == nidx ? score[i] : 0.0, (int) i});
+        }
+    std::stable_sort(hot.begin(), hot.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+        return a.first > b.first;
+    });
+    if (hot.empty()) return nope("every expert of this model is planned for VRAM (nothing to place)");
+
+    // FNX_L2_PF=2 leaves the streamed slots unreserved - that is the whole reason it exists on a narrow-link tier:
+    // the slots they would have taken go to the arena instead. Otherwise the split is setup()'s, from the same
+    // numbers, so an arena the loader filled is the same size as one filled here.
+    double arena_gib = pp.cap_gib;
+    if (pf != 2 && pf_stream_knob() && stage_mib >= 0) {
+        std::vector<size_t> per_layer((size_t) NL, 0);
+        for (const std::pair<double, int>& hnd : hot)
+            per_layer[(size_t) ((size_t) hnd.second / (size_t) NEXP)] += pp.need_l[(size_t) ((size_t) hnd.second / (size_t) NEXP)];
+        pp.stage_bytes = stage_envelope(budget, pp.cap_gib, per_layer, stage_mib, arena_gib);
+    }
+
+    // half the ask until the card takes it, exactly as setup() halves: a desktop that grew into the free memory costs
+    // the tier, never the run.
+    size_t want = (size_t) (arena_gib * GIB);
+    while (want >= (size_t) (2.0 * GIB) && cudaMalloc((void**) &pp.arena, want) != cudaSuccess) want /= 2;
+    if (!pp.arena)
+        return nope("no allocation of 2 GiB or more fits on it (free " + std::to_string((long long) pp.free_gib) + " GiB)");
+    pp.arena_bytes = want;
+    pp.gib = (double) want / GIB;
+
+    pp.at.assign(nidx, -1);
+    pp.dir.assign(nidx, 0);
+    const size_t fill_limit = fill_mib > 0 ? (size_t) fill_mib * MIB : ~(size_t) 0;
+    size_t at_b = 0;
+    for (const std::pair<double, int>& hnd : hot) {
+        const size_t i = (size_t) hnd.second;
+        const size_t need = pp.need_l[i / (size_t) NEXP];
+        if (at_b + need > pp.arena_bytes || at_b >= fill_limit) {
+            ++pp.skipped;
+            continue;
+        }
+        pp.at[i] = (long long) at_b;
+        pp.dir[i] = 1;
+        at_b += need;
+        pp.used += need;
+        ++pp.experts;
+    }
+    if (!pp.experts) return nope("its arena of " + std::to_string((long long) (pp.gib * 100) / 100.0) + " GiB holds no whole expert");
+    pp.direct_experts = pp.experts;
+    pp.direct_bytes = pp.used;
+    pp.sec.assign(NCARD, 0.0);
+    pp.copied.assign(NCARD, 0);
+    pp.ok = true;
+    back();
+}
+
 void setup(Model& m) {
     Ctx& c = shared();
     const long long req = requested_device();
@@ -1743,8 +1983,10 @@ void setup(Model& m) {
         // M2b-1's streaming ask, read here as well as in l2_pf.cu: this file decides how much of the envelope the
         // streamed slots get, and l2_pf may only spend what is left. Two readers of one knob must not disagree, so
         // the defaults are the same numbers; a malformed value still turns the tier off with the one line below.
-        pf_on = env_int("FNX_L2_PF", 1) != 0;
-        pf_stream = env_int("FNX_L2_PF_STREAM", 1) != 0;
+        // FNX_L2_PF=2 (resident only) reads through the same helper l2_pf.cu uses, so the two of them can never
+        // disagree about whether the streamed slots exist.
+        pf_on = pf_knob() != 0;
+        pf_stream = pf_stream_knob();
         pf_floor_mib = env_int("FNX_L2_PF_STAGE_MIB", 320);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "fnx: l2: card %d off: %s\n", c.dev, e.what());
@@ -1786,6 +2028,116 @@ void setup(Model& m) {
     c.free_gib = (double) free_b / GIB;
     c.total_gib = (double) total_b / GIB;
     c.reserve_gib = reserve;
+
+    // What one expert of this layer costs, all cards' slices together: the same sum the fill below walks, saved for
+    // the dry-run of FNX_L2_DYN (docs/m3_plan.md sec.9.5), which has to size a re-lay without the arena in the way.
+    // It is worked out here rather than after the candidate list because FNX_L2_DIRECT_LOAD needs it before that list
+    // can exist at all: a direct arena expert has no host copy, so it is not in the list.
+    c.expert_bytes.assign((size_t) NL, 0);
+    for (int l = 0; l < NL; ++l) {
+        size_t need = 0;
+        for (int t = 0; t < NCARD; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            const int p = cw.ec.pool_of[l];
+            if (p >= 0 && p < EC_POOLS) need += cw.ec.slot_bytes[p];
+        }
+        c.expert_bytes[(size_t) l] = need;
+    }
+
+    // FNX_L2_DIRECT_LOAD: preplan() may already have budgeted this arena, and the loader may already have filled it,
+    // before a byte of host RAM was page-locked. Take that over instead of budgeting a second one - the card's free
+    // memory reads smaller now precisely because the arena is in it, so a plan made here would halve itself into
+    // nothing, and a plan made here would also refuse a model whose host candidates the loader has already placed.
+    // Everything below the takeover publishes the same tables a normal setup() would have, so l2_dec, l2_pf,
+    // FNX_L2_DYN, FNX_L2_2Q and audit_tables cannot tell the two loads apart.
+    {
+        PrePlan& pp = preplan_mutable();
+        bool take = pp.ok && pp.arena != nullptr && pp.dev == c.dev && pp.at.size() == (size_t) NL * NEXP &&
+                    pp.card_dev.size() == (size_t) NCARD;
+        for (int t = 0; take && t < NCARD; ++t)
+            if (m.cards[(size_t) t].dev != pp.card_dev[(size_t) t]) take = false;
+        if (pp.asked && pp.ok && !take) {
+            std::fprintf(stderr, "fnx: l2: card %d FNX_L2_DIRECT_LOAD off: the tensor-parallel cards moved after the plan was made\n",
+                         c.dev);
+            cudaFree(pp.arena);
+            pp.arena = nullptr;
+            pp.arena_bytes = 0;
+            pp.ok = false;
+        }
+        if (pp.direct_experts > 0) {
+            // Out of order by construction: the loader writes only what a plan said, and the plan is only dropped
+            // above while no card moved. Reaching this line means weights that live on no card and in no RAM, which
+            // is the one thing the tier must never answer a router with, so the load stops here instead.
+            back();
+            throw std::runtime_error("fnx: l2: FNX_L2_DIRECT_LOAD wrote " + std::to_string(pp.direct_experts) +
+                                     " experts onto a tier this run cannot take back");
+        }
+        if (pp.asked && !pp.ok)
+            std::fprintf(stderr, "fnx: l2: card %d FNX_L2_DIRECT_LOAD off: %s\n", c.dev, pp.why.c_str());
+        if (take) {
+            for (int l = 0; l < NL; ++l)
+                if (pp.need_l[(size_t) l] != c.expert_bytes[(size_t) l]) {
+                    std::fprintf(stderr, "fnx: l2: card %d FNX_L2_DIRECT_LOAD: layer %d costs %zu bytes, the plan sized %zu\n",
+                                 c.dev, l, c.expert_bytes[(size_t) l], pp.need_l[(size_t) l]);
+                    break;
+                }
+            c.arena = pp.arena;
+            pp.arena = nullptr;
+            c.bytes = pp.arena_bytes;
+            c.gib = pp.gib;
+            c.cap_gib = pp.cap_gib;
+            // the free / total / reserve the envelope was cut against, which is the number an operator reads beside
+            // FNX_L2_RESERVE_GIB - reading it after the allocation would say the tier left more than it did
+            c.free_gib = pp.free_gib;
+            c.total_gib = pp.total_gib;
+            c.reserve_gib = pp.reserve_gib;
+            c.stage_bytes = pp.stage_bytes;   // 0 with FNX_L2_PF=2: the whole envelope went to the arena
+            c.stream_off = !pf_stream;
+            c.at = pp.at;
+            c.hits.assign((size_t) NL * NEXP, 0);
+            c.experts = pp.experts;
+            c.skipped = pp.skipped;
+            c.moved = pp.used;
+            c.demote_room = c.bytes > c.moved ? c.bytes - c.moved : 0;
+            c.direct = true;
+            c.direct_experts = pp.direct_experts;
+            c.direct_bytes = pp.direct_bytes;
+            // An arena expert with no host original is exactly what FNX_L2_DROP_HOST spends, and `dropped` is what
+            // every reader (cache_plan, prefill, the first tier, FNX_L2_DYN, FNX_L2_2Q) reads a null host pointer as:
+            // "the tier answers this one", never "nobody holds this one".
+            c.dropped = true;
+            c.dropped_entry.assign((size_t) NL * NEXP, 0);
+            for (size_t i = 0; i < c.at.size(); ++i)
+                if (c.at[i] >= 0) c.dropped_entry[i] = 1;
+            c.dropped_experts = c.experts;
+            c.freed = pp.direct_bytes;   // page-locked RAM that never existed, reported where a hand-back would be
+            double secs = 0.0;
+            size_t copied = 0;
+            for (size_t t = 0; t < pp.sec.size(); ++t) {
+                secs += pp.sec[t];
+                copied += pp.copied[t];
+            }
+            c.seconds = secs;
+            c.h2d_pinned_gbs = copied && secs > 0.0 ? (double) copied / secs / 1e9 : 0.0;
+            c.h2d_pageable_gbs = c.d2h_gbs = 0.0;   // no probes: the arena already holds weights, and they must stay
+            c.selftest_ok = false;
+            c.ok = true;
+            std::fprintf(stderr,
+                         "fnx: l2: card %d %s (sm_%d%d): arena %.2f GiB (free %.2f, reserve %.2f, cap %.2f), experts %d (%.2f GiB, %d left in "
+                         "RAM) in %.2f s = %.2f GB/s H2D pinned, %.2f GB/s pageable probe, %.2f GB/s D2H, selftest %s (sum 0x%016llx)"
+                         ", slots %zu MiB x2\n",
+                         c.dev, c.name.c_str(), c.major, c.minor, c.gib, c.free_gib, c.reserve_gib, c.cap_gib, c.experts,
+                         (double) c.moved / GIB, c.skipped, c.seconds, c.h2d_pinned_gbs, c.h2d_pageable_gbs, c.d2h_gbs, "skipped", 0ULL,
+                         c.stage_bytes >> 20);
+            std::fprintf(stderr,
+                         "fnx: l2: card %d %s: FNX_L2_DIRECT_LOAD: %d experts (%.2f GiB) were written straight to the arena while the model "
+                         "loaded, so they never had a page-locked original: %.2f GiB of host RAM was never pinned\n",
+                         c.dev, c.name.c_str(), c.direct_experts, (double) c.direct_bytes / GIB, (double) c.direct_bytes / GIB);
+            back();
+            return;
+        }
+    }
+
     const double budget = tpopt::expert_budget_gib(c.total_gib, c.free_gib, reserve);   // the same rule as the cards, FNX_VRAM_PCT and all
     c.cap_gib = cap_env < budget ? cap_env : budget;
     char num[128] = "";
@@ -1823,19 +2175,6 @@ void setup(Model& m) {
     });
     if (hot.empty()) return off("no expert of this model is in host RAM (nothing to place)");
 
-    // What one expert of this layer costs, all cards' slices together: the same sum the fill below walks, saved for
-    // the dry-run of FNX_L2_DYN (docs/m3_plan.md sec.9.5), which has to size a re-lay without the arena in the way.
-    c.expert_bytes.assign((size_t) NL, 0);
-    for (int l = 0; l < NL; ++l) {
-        size_t need = 0;
-        for (int t = 0; t < NCARD; ++t) {
-            const CardW& cw = m.cards[(size_t) t];
-            const int p = cw.ec.pool_of[l];
-            if (p >= 0 && p < EC_POOLS) need += cw.ec.slot_bytes[p];
-        }
-        c.expert_bytes[(size_t) l] = need;
-    }
-
     // M2b-1's streamed slots are reserved here, before the arena asks for a byte: arena + slots x2 share one envelope,
     // and the envelope is `budget` - the number expert_budget_gib() already holds FNX_L2_RESERVE_GIB back of, so the
     // desktop's reserve can never be what the tier ends up eating. What one layer has to stream is the share of its
@@ -1843,43 +2182,18 @@ void setup(Model& m) {
     // each round a bigger slot shrinks the arena, which needs a bigger slot, and six rounds is where it lands.
     double arena_gib = c.cap_gib;
     if (pf_on && pf_stream && pf_floor_mib >= 0) {
-        size_t per_layer_max = 0, all_b = 0;
-        {
-            std::vector<size_t> per_layer((size_t) NL, 0);
-            for (const std::pair<double, int>& hnd : hot) {
-                const int l = (int) ((size_t) hnd.second / (size_t) NEXP);
-                size_t need = 0;
-                for (int t = 0; t < NCARD; ++t) need += m.cards[(size_t) t].ec.slot_bytes[m.cards[(size_t) t].ec.pool_of[l]];
-                per_layer[(size_t) l] += need;
-            }
-            for (size_t b : per_layer) {
-                all_b += b;
-                if (b > per_layer_max) per_layer_max = b;
-            }
+        std::vector<size_t> per_layer((size_t) NL, 0);
+        for (const std::pair<double, int>& hnd : hot) {
+            const int l = (int) ((size_t) hnd.second / (size_t) NEXP);
+            size_t need = 0;
+            for (int t = 0; t < NCARD; ++t) need += m.cards[(size_t) t].ec.slot_bytes[m.cards[(size_t) t].ec.pool_of[l]];
+            per_layer[(size_t) l] += need;
         }
-        const double floor_gib = (double) pf_floor_mib / 1024.0;
-        size_t slot = 0;
-        for (int it = 0; it < 6; ++it) {
-            const double all_gib = (double) all_b / GIB;
-            const double ram_share = all_gib > arena_gib ? 1.0 - arena_gib / all_gib : 0.0;   // what stays in RAM, and so must stream
-            double one = (double) per_layer_max / GIB * ram_share;
-            if (one < floor_gib) one = floor_gib;   // an operator who named FNX_L2_PF_STAGE_MIB gets at least that
-            const double room = (budget - 2.0) / 2.0;   // two slots, with 2 GiB of arena still standing
-            if (one > room) one = room;
-            size_t s = one > 0.0 ? (size_t) ((((size_t) (one * GIB)) + MIB - 1) / MIB * MIB) : 0;
-            double left = budget - 2.0 * ((double) s / GIB);
-            if (left < 2.0) {
-                s = 0;   // not even the floor fits next to a 2 GiB arena: the arena keeps the envelope, nothing streams
-                left = budget;
-            }
-            const double a = c.cap_gib < left ? c.cap_gib : left;
-            const double diff = a > arena_gib ? a - arena_gib : arena_gib - a;
-            if (s == slot && diff < 0.002) break;
-            slot = s;
-            arena_gib = a;
-        }
-        c.stage_bytes = slot;
+        c.stage_bytes = stage_envelope(budget, c.cap_gib, per_layer, pf_floor_mib, arena_gib);
     }
+    // and what the startup line plus the prompt path read together: with FNX_L2_PF=2 nothing was reserved to stream,
+    // so the tier answers for the experts its arena holds and for nothing else
+    c.stream_off = !pf_stream;
 
     // half the ask until the card takes it: a desktop that grew into the free memory costs the tier, never the run
     size_t want = (size_t) (arena_gib * GIB);   // cap_env, less the streamed slots reserved just above
@@ -2028,7 +2342,7 @@ void drop_host(Model& m)
     }
     else if (m.arena) why = "FNX_ARENA lends these very slots to K/V";
     else if (!pf::use()) why = "the prompt path is not on the tier (FNX_L2_PF=0)";
-    else if (!dec::map(0) || !dec::map(1)) why = "decode is not on the tier (FNX_CPU_MOE=0 / FNX_L2_DEC=0)";
+    else if (!dec_maps()) why = "decode is not on the tier (FNX_CPU_MOE=0 / FNX_L2_DEC=0)";
     else {
         const int dcap = dec::cap();
         if (dcap != 0 && dcap < MAXT * TOPK) why = "FNX_L2_DEC_MAX caps the tier below a whole window";
@@ -2118,7 +2432,17 @@ void drop_host(Model& m)
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     const char* hp = cw.cpu_host_gu[i];
-                    if (!hp) continue;                                  // a slot's expert, or one with no copy
+                    if (!hp) {
+                        // A slot's expert has no page-locked copy but does have VRAM, so it is nobody's problem.
+                        // FNX_L2_DIRECT_LOAD is the other case: the loader wrote the arena row straight from the
+                        // file and never page-locked an original, so nothing on this card can ever answer for it.
+                        // setup()'s adopt path already called it dropped; this loop is what recomputes that answer
+                        // (line 2577 rewrites the whole table), and dropping the flag here would leave prefill
+                        // reading a null host copy for every expert the arena holds. Counting it in n_seen / n_keep
+                        // instead would size the replacement block for a byte that is not in any block.
+                        if (c.direct && i < c.at.size() && c.at[i] >= 0) p.gone[i] = 1;
+                        continue;
+                    }
                     if (!cw.cpu_host_dn[i]) return;
                     if (!ob) {
                         void* dm = nullptr;
@@ -2245,6 +2569,12 @@ void drop_host(Model& m)
                 // a layer this card never published still holds every expert of its own, so only what really went
                 // back may be called dropped
                 for (size_t i = (size_t) p.stopped * NEXP; i < nidx; ++i) p.gone[i] = 0;
+                // FNX_L2_DIRECT_LOAD: an arena row never had a page-locked block on this card, so stopping at a
+                // later layer cannot put its original back. It stays dropped; only a copy this card really still
+                // holds goes back to not-dropped.
+                if (c.direct)
+                    for (size_t i = (size_t) p.stopped * NEXP; i < nidx; ++i)
+                        if (i < c.at.size() && c.at[i] >= 0) p.gone[i] = 1;
             }
             if (p.freed > cw.host_bytes) p.freed = cw.host_bytes;
             cw.host_bytes -= p.freed;
@@ -2272,7 +2602,10 @@ void drop_host(Model& m)
         if (cd[card].wrote) { freed += cd[card].freed; ++cards; }
     c.drop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     c.dropped = gone > 0 && cards == NCARD;
-    c.freed = freed;
+    // With FNX_L2_DIRECT_LOAD the saving was made before the model finished loading, so round 2 had no block to
+    // release and reports 0 - the page-locked RAM that never exists is still what an operator should see beside
+    // FNX_MLOCK_AFTER_DROP (model.cpp reads ctx().freed for exactly that line).
+    c.freed = freed || !c.direct ? freed : c.direct_bytes;
     c.dropped_experts = gone;
     // Which layers now live in a block this function laid down (Mapped | Portable) and which still live in
     // model.cpp's original (Mapped alone): FNX_L2_DYN's probe samples one block of each kind that is really alive
@@ -2611,7 +2944,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
     const size_t nidx = (size_t) NL * NEXP;
     if (!c.ok || !c.arena || c.at.size() != nidx) return;
     if (!counts || n != 2 * nidx) return;   // nothing to rank; the dry-run has already said so once
-    if (!dec::map(0) || !dec::map(1)) return;   // no decode tier for a card: its picks never went near the arena
+    if (!dec_maps()) return;   // no decode tier for a card: its picks never went near the arena
 
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);

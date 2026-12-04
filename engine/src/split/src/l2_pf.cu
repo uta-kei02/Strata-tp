@@ -493,9 +493,11 @@ void setup(Model& m, int max_rows) {
     if (!lc.ok) return;   // no arena: M2b-1 has nothing to say, M2a already printed why the tier is out
     if (!m.cards[0].ec.n_slots) return;   // no expert slots to share the layer with: the cards run all of it
     try {
-        s.want = env_int("FNX_L2_PF", 1) != 0;
+        // one reader of the knob for both halves of the tier (l2_offload's setup reads the same helper): 0 is off,
+        // 1 is the full booster, 2 keeps the prompt path on the tier but only for what its arena already holds.
+        s.want = l2::pf_knob() != 0;
         s.ring = (int) env_int("FNX_L2_PF_RING", 2);
-        s.stream = env_int("FNX_L2_PF_STREAM", 1) != 0;
+        s.stream = l2::pf_stream_knob();
         // how many streamed slots one pass may overlap; 0 (or 1) asks for the rev.15-M2b-1 shape back, two slots and
         // one layer of lookahead, which is the switch a pipelined run is compared against
         s.npipe = (int) env_int("FNX_L2_PF_PIPE", PF_PIPE_MAX);
@@ -556,8 +558,10 @@ void setup(Model& m, int max_rows) {
     };
     if (cudaSetDevice(s.dev) != cudaSuccess) return off("cudaSetDevice on the tier failed");
     // one card's slice of a routed expert's intermediate width: what a gate|up row is once the shard is taken
-    s.ffs = (int) (m.cards[1].ff1 - m.cards[1].ff0);
-    if (s.ffs <= 0) return off("card 1 has no routed-expert slice (ff1 - ff0)");
+    // (tp-opt) with strata-split-1 there is one split card and it is card 0: reading cards[1] there walks off the
+    // end of the vector (Model::cards holds NCARD entries), so name the card that really holds the slice.
+    s.ffs = (int) (m.cards[NCARD >= 2 ? 1 : 0].ff1 - m.cards[NCARD >= 2 ? 1 : 0].ff0);
+    if (s.ffs <= 0) return off("a split card has no routed-expert slice (ff1 - ff0)");
     for (int l = 0; l < NL; ++l)
         if (m.cards[0].L[(size_t) l].gu_e.s.q || m.cards[0].L[(size_t) l].down_e.s.q)
             return off("its experts carry split Q8_0 scales, which the tier copy does not carry");
@@ -568,7 +572,8 @@ void setup(Model& m, int max_rows) {
 
     // the streamed experts' slots: one envelope, which plan cuts by what a layer really streams (split_slots).
     // l2_offload sized that envelope and took it out of the card's budget before the arena asked for anything
-    // (l2_offload.cu:238-259, "two slots, with 2 GiB of arena still standing"), so the cut spends no extra byte and
+    // (l2_offload.cu:255-289 stage_envelope, "two slots, with 2 GiB of arena still standing"), so the cut spends no
+    // extra byte and
     // leaves the desktop's FNX_L2_RESERVE_GIB alone. The envelope is halved before it is refused: a narrower one still
     // streams, it just hands a few more experts of a layer back to the cards (plan). The tier must never be why a
     // working server stopped, and with no room at all the arena's experts still go to the tier.
@@ -685,6 +690,12 @@ void setup(Model& m, int max_rows) {
     c.dst_ring = s.dst_ring;
     c.timing = s.timing;
     c.why.clear();
+    // FNX_L2_PF=2 in one line, so an operator can tell a resident-only tier from a streaming one without reading the
+    // per-pass log: the streamed slots stayed unreserved, so the arena got the whole envelope.
+    if (l2::pf_knob() == 2)
+        std::fprintf(stderr,
+                     "fnx: l2pf: card %d (%s): prompt path on, resident only: no streamed slots, the arena kept all %zu MiB of the envelope\n",
+                     s.dev, lc.name.c_str(), lc.bytes >> 20);
     if (env_flag("FNX_PF_TIMING"))
         std::fprintf(stderr, "fnx: l2pf: card %d (%s): prompt path on, chunks of %d rows, %zu MiB streamed slots x%d, %zu MiB of rows, ring %d\n",
                      s.dev, lc.name.c_str(), s.max_rows, s.slot_bytes >> 20, s.npipe, (size_t) (s.max_rows * N * 4) >> 20, s.ring);
