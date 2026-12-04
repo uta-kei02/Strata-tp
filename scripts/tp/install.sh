@@ -446,11 +446,18 @@ step "the ceilings this box gets"
 MEM_TOTAL="$(tp_mem_total_gib)"
 MEM_AVAIL="$(tp_mem_avail_gib)"
 MLIMIT="$(tp_ulimit_l_gib)"
-# The per-card reserve is a promise every card the run touches has to keep, so the smallest one in view - the pool
-# cards plus the booster when there is one - sets the ceiling on it. tp_vram_reserve_gib keeps the old
-# 15.2 / cards number when no card answered, which is why an unknown box still gets what it always got.
+# The per-card reserve is a promise the cards that carry the tensor parallel have to keep: the engine reads it once
+# and charges it to each of its NCARD cards (engine/src/split/src/model.cpp:1888), which are the pool cards, not the
+# booster. So the smallest card that sizes the promise is the pool's own smallest. A pool of two or more kept the
+# booster in the view before, and shrinking a 15.2 / cards share that way only ever costs expert budget, never the
+# load itself. For ONE card it is different in kind: the number is that card's envelope for every dense tensor, and
+# letting a small booster beside it pull 6.80 down to 3.60 puts the card back into the overflow the envelope exists
+# to prevent. tp_vram_reserve_gib keeps the shape's own number when no card answered, so an unknown box still gets
+# what it always got.
 POOL_VIEW="$POOL"
-if [ "$POOL_L2" != none ] && [ -n "$POOL_L2" ]; then POOL_VIEW="$POOL,$POOL_L2"; fi
+if [ "${POOL_CARDS:-2}" != 1 ] && [ "$POOL_L2" != none ] && [ -n "$POOL_L2" ]; then
+    POOL_VIEW="$POOL,$POOL_L2"
+fi
 POOL_MIN_MIB="$(printf '%s\n' "${ROWS:-}" | awk -F'|' -v list="$POOL_VIEW" '
     BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
     want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
@@ -475,8 +482,32 @@ else
 fi
 printf '  %-16s MEM_CAP_GIB=%s MLOCK_MAX_GIB=%s VRAM_RESERVE=%s CPU_PCT=%s\n' proposed \
     "$SUG_MEM_CAP" "$SUG_MLOCK" "$SUG_VRAM_RES" "$SUG_CPU_PCT"
-FULL_RES="$(awk -v c="${POOL_CARDS:-2}" 'BEGIN { printf "%.2f", 15.2 / (c + 0 < 1 ? 1 : c) }')"
-if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" -v f="$FULL_RES" 'BEGIN { exit !(a + 0 < f + 0) }'; then
+# How much of that ceiling is actually still the engine's to use, printed next to it: the ceiling is a cap and not
+# a demand, so what matters is the same allowance the engine works from (engine/src/tpopt/tp_opt.hpp:102-107) -
+# ceiling minus what the rest of the box is holding, bounded by MemAvailable. A ceiling above what is free right
+# now is fine as long as this allowance is big; only an allowance under 8 GiB is what makes run.sh stop at rc 62.
+SUG_ALLOW="$(tp_ram_allowance_gib "${SUG_MEM_CAP:-0}")"
+if [ "$SUG_ALLOW" = "-1" ]; then
+    printf '  %-16s meminfo unreadable here, so run.sh checks the ceiling when it starts\n' allowance
+else
+    printf '  %-16s %s GiB of the %s GiB ceiling is free for the engine right now, the rest of the box is in use\n' \
+        allowance "$SUG_ALLOW" "$SUG_MEM_CAP"
+    if [ "$SUG_ALLOW" -lt 8 ]; then
+        warn "    run.sh stops at rc 62 as things stand: ${SUG_ALLOW} GiB of the ${SUG_MEM_CAP} GiB ceiling is free"
+        warn "    and the host tables need 8. Free RAM, raise MEM_CAP_GIB if the box can carry more of it, or start"
+        warn "    with --force when something is loading that you know will finish first"
+    fi
+fi
+if [ "${POOL_CARDS:-2}" = 1 ]; then
+    note "    one card carries every resident dense tensor, the KV cache and the workspace by itself, so its reserve"
+    note "    is the single-card envelope the engine defaults to (6.80 GiB, engine/src/split/src/model.cpp:1886)"
+    note "    and not a share of 15.2 GiB - on 12 GB that share was 4.78 and the dense set overflowed the card"
+    if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" 'BEGIN { exit !(a + 0 < 6.8) }'; then
+        note "    even that is kept under 60 % of the card itself (${POOL_MIN_MIB:-0} MiB) here, so the"
+        note "    card still has somewhere to put the experts it is being asked to hold"
+    fi
+elif [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" -v c="${POOL_CARDS:-2}" \
+    'BEGIN { full = 15.2 / (c + 0 < 1 ? 1 : c); exit !(a + 0 < full + 0) }'; then
     note "    the reserve is capped by the smallest card in view (${POOL_MIN_MIB:-0} MiB): a promise a card cannot"
     note "    keep stops the run at the pre-flight and empties the engine's expert budget, so the smaller number wins"
 fi

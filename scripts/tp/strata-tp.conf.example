@@ -66,15 +66,19 @@ MEM_CAP_GIB     = 32          # memory ceiling for the process group [GiB] -> cg
 CPU_PCT         = 50          # CPU ceiling [%] -> cgroup CPUQuota, and FNX_CPU_THREADS when no cgroup is in charge
 VRAM_PCT        = 100         # share of one card's MAX VRAM the resident experts may take [%] -> FNX_VRAM_PCT
 #VRAM_RESERVE   =             # GiB per card left for the KV cache and workspace -> FNX_VRAM_RESERVE_GIB.
-                              # unset = 15.2 GiB split over the cards (2 -> 7.60, 3 -> 5.07, 4 -> 3.80), capped at
-                              # 40 % of the smallest card the run touches (floor 2 GiB): one 12 GB card becomes
-                              # 4.78, not 15.20, because a promise the card cannot keep stops the pre-flight and
-                              # empties the engine's expert budget (free VRAM minus this reserve).
+                              # unset = 15.2 GiB split over the tensor-parallel cards (2 -> 7.60, 3 -> 5.07,
+                              # 4 -> 3.80), kept under 40 % of the smallest card in view (floor 2 GiB). ONE card
+                              # has nothing to split: it carries every dense tensor, the KV cache and the
+                              # workspace alone, so there the number is the single-card envelope the engine
+                              # itself defaults to (6.80, engine/src/split/src/model.cpp:1886) kept under 60 % of
+                              # the card - 4.80 on 8 GB. The old share-of-15.2 answer (4.78 on 12 GB) overflowed
+                              # the card part way through the load.
 #HOST_RAM_GIB   =             # GiB of expert tables the engine keeps in host RAM -> FNX_EXPERT_RAM_GIB. unset = derived
 MLOCK_MAX_GIB   = 8           # RLIMIT_MEMLOCK ceiling [GiB] for the weight tables (0 = leave ulimit alone)
 MEM_SWAP_MAX    = 8           # cgroup MemorySwapMax [GiB] - a per-swap ceiling, not RAM + swap; 0 = no swap
 OOMD_PREF       = avoid       # systemd-oomd preference for this scope: avoid | omit | none
-RESERVE         = 0           # extra GiB kept off the ceiling for a second server on the same box
+RESERVE         = 0           # extra GiB taken off what the ceiling leaves free for the engine, not off the ceiling
+                              # itself: RAM this run promises a second server on the same box
 
 # ---------------------------------------------------------------- context and drafting
 #MAX_CTX        = 131072      # -> --max-context and FNX_MAX_CTX (the engine takes the smaller of the two)

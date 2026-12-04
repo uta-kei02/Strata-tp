@@ -157,11 +157,31 @@ TTY の対話でのみ、成立する配置を番号で選べます（Enter = �
 | ビルド対象 arch | ふれる card のうち**最古**の capability | `-DSTRATA_SPLIT_ARCH`、他は `STRATA_SPLIT_FAT_ARCHS` で本物 SASS として同梱（PTX JIT なし） |
 | ビルド対象 executables | 役割配置が決めた pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（1 枚 L1 なら `=1` の `strata-split-1`。`--cards "1;2"` で併せ持ち） |
 | 並列数 | `MemAvailable`（nvcc / g++ 1 本 ≈ 3 GiB）と `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`。総 RAM ではなく**空き RAM** が決めるので机を止めない。明示 `--jobs N` が最優先 |
-| メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
-| VRAM 予約 | 1 枚あたりの空きから KV に残す分。**view に入る最小 card の実容量も入力**（`GPUS` ＋ `L2_GPU` が対象） | `VRAM_RESERVE = min(15.2 / 枚数, 0.40 × 最小 card の GiB)`、床 2 GiB。2 枚 24 GB で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB、**1 枚 12 GB なら 4.78 GiB**（枚数だけの旧値 15.20 は 12 GB card を溢れさせる）。枠が効いたときは `--check` に理由を 2 行添える |
+| メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX`。上限は需要ではなく cap なので、engine に実際に空く分は `allowance` 行として出します（次の節） |
+| VRAM 予約 | 1 枚あたりの空きから KV に残す分。**予約を課すのは `GPUS` の pool だけ**なので、その pool に入る最小 card の実容量も入力します（engine も `model.cpp:1888` の loop で pool の card だけに予約を求める） | 2 枚以上は `VRAM_RESERVE = min(15.2 / 枚数, 0.40 × 最小 card の GiB)`、床 2 GiB（2 枚 24 GB で 7.60 / 3 枚で 5.07 / 4 枚で 3.80）。**1 枚は分割先が無い**ので 48 層分の dense 全幅 + KV + workspace を単独で載せる frame を使い **6.80 GiB**（engine 自身の既定と同じ値、`model.cpp:1886`）、上限は 60 % × card（12 GB で 6.80、8 GB で 4.80、床 2 GiB）。旧値の 4.78（12 GB で 15.2 ÷ 1 に枠を効かせた値）では dense が load 途中で溢れました。枠が効いたときは `--check` が理由を添えます |
 | L2 の expert 枠 `L2_GIB` | ブースターの VRAMと `L2_PF` の 2 入力。`L2_PF = 1` は `0.8 × GiB − 2`（streamed slot 4 枠ぶんを空ける）、`L2_PF = 2` は slot が無いので `0.9 × GiB`。いずれも床 8 GiB | 8 GiB を超えるときだけ書く（22 GB なら `L2_PF = 1` で 15 / `L2_PF = 2` で 19）。書かない場合はエンジン既定 8.0 GiB。実枠はエンジンの空き VRAM 計算がそこからさらに絞る |
 | L2 常駐分のロード経路 | `L2_PF` の判定と同じ材料（実効 PCIe）。resident-only を選んだときだけ `L2_DIRECT_LOAD = 1` を添える | conf 生成時に `L2_PF = 2` の組のみ記入（既定 off）。`--l2-direct-load 1` でも切れる |
 | CPU 上限 | thread 数と cgroup の可否 | `CPU_PCT`、`USE_CGROUP = auto` |
+
+### メモリ上限は需要ではなく cap です
+
+`MEM_CAP_GIB` は cgroup の `MemoryMax` として課す上限で、process group がそこを越えたときだけ効きます。
+「いま空きが少ないから起動しない」値ではないので、`run.sh` の判定は engine が host RAM を計画するときと
+同じ数に揃えました。engine は `ram_allowance_gib()`（`engine/src/tpopt/tp_opt.hpp:102-107`）を読み、
+上限から箱の他の process がすでに握っている分（`MemTotal - MemAvailable`。kernel は clean な page cache を
+available に数えるので、GGUF の読み込み cache はここへ出ません）を差し引き、さらに `MemAvailable` を
+越えない範囲に収めた **engine に実際に空く残枠** を決めます。`run.sh` は同じ数を `tp_ram_allowance_gib()`
+として同じ式で評価し、stop は 2 つだけに絞りました。
+
+1. `MEM_CAP_GIB` が搭載 RAM を越えている → `rc 62`（どの cgroup も約束できない値なので typo として止める）
+2. 残枠から `RESERVE` を引いた値が 8 GiB 未満 → `rc 62`（host の expert 台帳を `FNX_RAM_MIN_GIB` 6.0
+   （`model.cpp:2034`）の床の上に乗せ、`FNX_RAM_MARGIN_GIB` 4.0（`model.cpp:2035`）もそこへ収めるため）
+
+61 GiB の箱で `MemAvailable = 51 GiB`・`MEM_CAP_GIB = 55` なら残枠は 45 GiB なので `--force` 無しに起動します。
+`install.sh --check` は同じ残枠を `allowance` 行として出し、`run.sh` は起動前に
+`[mem] ceiling 55 GiB of 61 GiB RAM: 45 GiB free for the engine` を note します。止まるのは
+`MemAvailable < MEM_CAP_GIB` のときではなく残枠が 8 GiB に届かないときだけで、本番 server が RAM を握って
+いる最中に既定 cap で止まるのは正しい挙動です（そこは `--force` で警告へ落とせます）。
 
 `--check` の `MISSING` 行は「何が無く、どのコマンドで入るか」を 1 行で出します。判定コード:
 
@@ -174,7 +194,7 @@ TTY の対話でのみ、成立する配置を番号で選べます（Enter = �
 | 5 | — | `terminal/serve/server.py` の python が無い（`--no-server` は engine 単体） |
 | 6 | — | `--model` / `--mtp` / `--tokenizer` / `--pack` のパスに実体がない |
 | 61 | CUDA ビルドを要求されたのに toolchain が足りない | TP card の空き VRAM が約束した予約を下回っている |
-| 62 | — | `MemAvailable` がメモリ上限に足りない |
+| 62 | — | メモリ上限がこの箱に合っていない（搭載 RAM を越えているか、上限から engine に残る枠が 8 GiB に足りない） |
 | 64 | — | ポートが既に応答中、または `--l2-gpu` が TP 済みの card を指している |
 | 65 | — | `CUDA_LAUNCH_BLOCKING` が立っている（この engine の集合通信 setup はハングする） |
 
@@ -504,6 +524,11 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
 - **VRAM 不足（`rc 61`）**: `VRAM_RESERVE` を下げるか、`DYN_DRAFT_M` を 49152 / 32768 へ下げます。
   `L2_GIB` / `L2_RESERVE_GIB` で 3 枚目の取り分も調整できます。`run.sh --check` が card ごとの空きを実測して
   1 行で出します。
+- **メモリ上限が止まる（`rc 62`）**: 見るのは「free が足りない」ことではなく **上限から engine に残る枠**
+  （`min(MemAvailable, MEM_CAP_GIB - (MemTotal - MemAvailable))`）です。61 GiB の箱で `MemAvailable = 51 GiB`
+  なら `MEM_CAP_GIB = 55` から 45 GiB 残るのでそのまま起動し、`MEM_CAP_GIB = 64` のように搭載 RAM を越えた
+  指定だけ typo として止まります。本番 server が RAM を握っている最中に既定 cap で止まるのは正常なので、
+  空けるか上限を上げたうえで `run.sh --check` の `allowance` 行で確かめてください。
 - **`Xid 13 (Out Of Range Address)`**: GPU 側が出す例外印字で、2Q を on にした長時間の実運用で 1 回観測して
   います（Phase 10 の節の実測記録）。第一の手当は `L2_2Q` を消すことです（既定に戻す）。on のまま切り分けたい
   ときは `--l2-2q-verify 1` を添えて走り、`bad=0` と `commit_us < 1 ms`、そして監査行の `new_bad` /

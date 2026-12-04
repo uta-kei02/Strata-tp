@@ -155,6 +155,24 @@ tp_mem_avail_gib() {
     awk '/^MemAvailable:/{ printf "%d", $2 / 1048576 }' "${TP_MEMINFO:-/proc/meminfo}" 2>/dev/null || echo 0
 }
 
+# tp_ram_allowance_gib CAP: how much RAM is still free for the engine under a ceiling of CAP GiB, in whole GiB
+# (-1 = this box cannot be asked). It is the launcher's copy of ram_allowance_gib() in the engine
+# (engine/src/tpopt/tp_opt.hpp:102-107) and has to stay identical to it, because a launcher that judges the same
+# number a different way stops runs the engine would have loaded, or the other way round. Two bounds, same reason:
+# the ceiling covers the whole process group, so what the rest of the box is holding (MemTotal - MemAvailable,
+# clean page cache excluded by the kernel) is already spent out of it; and MemAvailable itself is the second bound,
+# so a ceiling above what the machine has cannot hand out RAM that is not there. A ceiling between what is
+# available and what is installed is therefore normal, not a reason to stop.
+tp_ram_allowance_gib() {
+    local cap="${1:-0}" total avail
+    total="$(tp_mem_total_gib)"; avail="$(tp_mem_avail_gib)"
+    awk -v cap="$cap" -v t="$total" -v a="$avail" 'BEGIN {
+        if (t + 0 <= 0) { print -1; exit }
+        room = (cap + 0) - (t - a)
+        printf "%d\n", int(a < room ? a : room)
+    }'
+}
+
 # tp_ulimit_l_gib: RLIMIT_MEMLOCK in GiB. "unlimited" prints -1, which callers read as "leave it alone".
 tp_ulimit_l_gib() {
     local v
@@ -181,21 +199,43 @@ tp_cgroup_state() {
 
 # tp_vram_reserve_gib CARDS [MIN_VRAM_MIB]: the headroom to promise each card, in GiB.
 #
-# The engine keeps this much VRAM free on every card before it budgets anything else, and 15.2 GiB per card is
-# what a tensor-parallel pool carrying a long context wants; split over the cards, that is the symmetric answer.
-# A pool of one card is a different machine: the whole 15.2 GiB lands on a single card, which on a 12 GB card is
-# more than the card has - the pre-flight then stops a run that would have fit, and the engine's own budget
-# (free VRAM minus this reserve) falls to zero. When MIN_VRAM_MIB, the smallest card the run touches, is known
-# the reserve is capped at 40 % of that card, never below 2 GiB, because below that a reserve stops meaning
-# anything. Unknown size keeps the old per-card number, so nothing changes for a box that cannot answer.
+# The engine keeps this much VRAM free on every card before it budgets anything else (model.cpp:1886 reads it as
+# FNX_VRAM_RESERVE_GIB, and what is left over is the expert budget). What "free headroom" has to cover is not the
+# same thing for every shape of run:
+#
+#   CARDS >= 2 - a tensor-parallel pool carrying a long context wants 15.2 GiB of KV cache and workspace, and
+#     every card holds its slice of it: 15.2 / cards. Splitting is the symmetric answer, and it is capped at 40 %
+#     of the smallest card in view (floor 2 GiB), because a promise a card cannot keep stops the pre-flight at rc 61
+#     and empties that card's expert budget.
+#   CARDS == 1 - one card is not a slice, it is the whole machine: every resident dense tensor of all 48 layers,
+#     the KV cache and the workspace all live on it alone. 15.2 / 1 was therefore too small, not too big - on a
+#     12 GB card it promised 4.78 GiB, the dense set overflowed it during the load and the run died part way through
+#     the layers. The number that carries a 12 GB card through all 48 layers and leaves 1.30 GiB spare is 6.8 GiB,
+#     which is also the engine's own default, so this uses that as the single-card envelope. Even that is too much
+#     for a smaller card, so the same 60 % of the card clamp applies with a floor of 2 GiB - below 60 % there is
+#     still a place for the expert arena, and under 2 GiB a reserve stops meaning anything.
+#
+# Unknown card size keeps the shape's own unclamped number (15.2 / cards, or 6.8 for one card), so a box that
+# cannot answer still gets a working default rather than a guess.
 tp_vram_reserve_gib() {
     awk -v c="${1:-2}" -v v="${2:-0}" 'BEGIN {
         if (c + 0 < 1) c = 1
-        r = 15.2 / c
-        if (v + 0 > 0) {
-            cap = (v / 1024) * 0.40
-            if (cap < 2) cap = 2
-            if (r > cap) r = cap
+        if (c + 0 == 1) {
+            r = 6.8
+            if (v + 0 > 0) {
+                card = v / 1024
+                cap = card * 0.60
+                if (cap > r) cap = r
+                r = cap
+                if (r < 2 && card >= 4) r = 2
+            }
+        } else {
+            r = 15.2 / c
+            if (v + 0 > 0) {
+                cap = (v / 1024) * 0.40
+                if (cap < 2) cap = 2
+                if (r > cap) r = cap
+            }
         }
         printf "%.2f\n", r
     }'
@@ -204,7 +244,8 @@ tp_vram_reserve_gib() {
 # tp_suggest_caps CARDS [MIN_VRAM_MIB]: safe numbers for this box, printed as KEY=value lines.
 #   MEM_CAP_GIB    - 85 % of RAM with 8 GiB kept for the OS, floored at 16
 #   MLOCK_MAX_GIB  - 8 GiB of table locking, shrunk when the box is small or RLIMIT_MEMLOCK is below it
-#   VRAM_RESERVE   - the per-card headroom from tp_vram_reserve_gib, capped by the smallest card involved
+#   VRAM_RESERVE   - the per-card headroom from tp_vram_reserve_gib: 15.2 / cards for a pool, the single-card
+#                    envelope for one card, in both cases capped by the smallest card involved
 #   CPU_PCT        - half the box, so the running desktop and a second server keep their share
 tp_suggest_caps() {
     local cards="${1:-2}" minvram="${2:-0}" total mlock avail reserve

@@ -165,11 +165,32 @@ What is needed:
 | which arch to build | the **oldest** capability among the cards it will touch | `-DSTRATA_SPLIT_ARCH`, the rest shipped as real SASS in `STRATA_SPLIT_FAT_ARCHS` (no PTX JIT) |
 | which executables to build | how many cards the placement gives the pool | `-DSTRATA_SPLIT_CARDS=2`; one L1 card gives `=1` and `strata-split-1` (combine with `--cards "1;2"`) |
 | how many jobs | `MemAvailable` (one nvcc / g++ process peaks near 3 GiB) and `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`. Free RAM decides, not total RAM, so the desktop and a running server keep breathing; an explicit `--jobs N` always wins |
-| memory limits | total RAM, current available, `ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
-| VRAM reserve | the free VRAM per card and **the real size of the smallest card in view** (`GPUS` plus `L2_GPU`) | `VRAM_RESERVE = min(15.2 / cards, 0.40 x the smallest card in GiB)`, floor 2 GiB. 7.60 with two 24 GB cards / 5.07 with 3 / 3.80 with 4, and **4.78 for one 12 GB card**: the old per-card-count figure of 15.20 would overflow a 12 GB card. When the cap bites, `--check` says why on two lines |
+| memory limits | total RAM, current available, `ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX`. The cap is not a demand, so `--check` also prints what the cap really leaves the engine (the `allowance` line, section below) |
+| VRAM reserve | the free VRAM per card and **the real size of the smallest card that is asked to keep the reserve**: only the `GPUS` pool pays it, which is the same loop the engine uses (`model.cpp:1888`) | `VRAM_RESERVE = min(15.2 / cards, 0.40 x the smallest card in GiB)`, floor 2 GiB, so 7.60 with two 24 GB cards / 5.07 with 3 / 3.80 with 4. **One card has nothing to split**: it carries every dense tensor of all 48 layers plus the KV cache and workspace by itself, so there the figure is the single-card envelope the engine itself defaults to (6.80, `model.cpp:1886`) kept under 60 % of the card - 6.80 on 12 GB, 4.80 on 8 GB, floor 2 GiB. The old 4.78 (the share of 15.2 capped on 12 GB) overflowed the card part way through the load. When the cap bites, `--check` says why |
 | expert tier `L2_GIB` | the booster's VRAM **and** which `L2_PF` the placement picked: `0.8 x GiB - 2` for `L2_PF = 1` (four streamed slots stay free), `0.9 x GiB` for `L2_PF = 2` (there are no slots), floor 8 GiB | written only when it beats 8 GiB (a 22 GB card -> `L2_GIB = 15` with `L2_PF = 1`, `19` with `L2_PF = 2`); otherwise the engine default of 8.0 GiB stands, and the engine's own free-VRAM maths narrows whatever is written from there |
 | how the arena-resident experts get loaded | the same material as the `L2_PF` decision (effective PCIe) | `L2_DIRECT_LOAD = 1`, added only for a resident-only placement | written into the conf only for that shape (the feature itself is off by default); `--l2-direct-load 1` also turns it on by hand |
 | CPU limits | thread count and whether cgroup works | `CPU_PCT`, `USE_CGROUP = auto` |
+
+### The memory cap is a ceiling, not a demand
+
+`MEM_CAP_GIB` becomes the scope's `MemoryMax`, which only bites once the process group crosses it, so a cap
+between what is free right now and what the box has is normal and must start. The launcher therefore judges
+exactly the number the engine judges before it plans a byte of host RAM: `ram_allowance_gib()`
+(`engine/src/tpopt/tp_opt.hpp:102-107`) takes the cap minus whatever the rest of the box is already holding
+(`MemTotal - MemAvailable`; the kernel counts clean page cache as available, so a warm GGUF cache does not
+show up there) and never more than `MemAvailable` itself - the **allowance that is really free for the
+engine**. `tp_ram_allowance_gib()` is the launcher's copy of it, and only two stops remain:
+
+1. the cap above the installed RAM -> `rc 62` (no cgroup can honour it, so it is treated as a typo);
+2. the allowance under 8 GiB once `RESERVE` is off it -> `rc 62` (the host expert tables have to sit above the
+   `FNX_RAM_MIN_GIB` 6.0 floor (`model.cpp:2034`) and still fit the `FNX_RAM_MARGIN_GIB` 4.0 margin
+   (`model.cpp:2035`)).
+
+On a 61 GiB box with `MemAvailable = 51 GiB`, a cap of 55 leaves 45 and starts without `--force`.
+`install.sh --check` prints the same allowance as its `allowance` line, and `run.sh` notes
+`[mem] ceiling 55 GiB of 61 GiB RAM: 45 GiB free for the engine` before it starts. It stops when the
+allowance falls short, not merely when `MemAvailable < MEM_CAP_GIB` - so a default cap that stops while a
+production server holds the RAM is behaving correctly (that one can be downgraded with `--force`).
 
 The `MISSING` lines of `--check` say in one line what is absent and which command installs it.
 Exit codes:
@@ -183,7 +204,7 @@ Exit codes:
 | 5 | - | no python for `terminal/serve/server.py` (`--no-server` runs the engine alone) |
 | 6 | - | `--model` / `--mtp` / `--tokenizer` / `--pack` points at nothing |
 | 61 | a CUDA build was asked for but the toolchain is short | a TP card's free VRAM is under the reserved floor |
-| 62 | - | `MemAvailable` is under the memory cap |
+| 62 | - | the memory cap does not fit this box: it is above the installed RAM, or the allowance it leaves the engine is under 8 GiB |
 | 64 | - | the port already answers, or `--l2-gpu` names a card that TP already owns |
 | 65 | - | `CUDA_LAUNCH_BLOCKING` is set (this engine's collective setup hangs with it) |
 
@@ -513,6 +534,11 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
 - **Not enough VRAM (`rc 61`)**: lower `VRAM_RESERVE`, or drop `DYN_DRAFT_M` to 49152 / 32768.
   `L2_GIB` / `L2_RESERVE_GIB` also adjust what the third card takes. `run.sh --check` measures the
   free VRAM per card and prints one line.
+- **The memory cap stops it (`rc 62`)**: what is judged is the **allowance the cap leaves the engine**
+  (`min(MemAvailable, MEM_CAP_GIB - (MemTotal - MemAvailable))`), not whether free RAM is under the cap. On a
+  61 GiB box with `MemAvailable = 51 GiB`, a cap of 55 leaves 45 and starts as is; only a cap above what is
+  installed, such as 64, stops as a typo. A default cap that stops while a production server holds the RAM is
+  correct - free some or raise it, then read the `allowance` line of `run.sh --check`.
 - **`Xid 13 (Out Of Range Address)`**: this is printed by the driver, and it was seen once in a long production
   run with 2Q on (measured note in the Phase 10 section). First move: drop `L2_2Q` (back to the default). To
   tell the two shapes apart while keeping it on, add `--l2-2q-verify 1` and watch for `bad=0` and

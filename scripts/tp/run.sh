@@ -37,7 +37,7 @@
 #   5   no python3 for terminal/serve/server.py (--no-server runs the engine on its own)
 #   6   a model asset path does not exist (--model / --mtp / --tokenizer / --pack)
 #   61  a tensor-parallel card has less free VRAM than the reserve it was promised
-#   62  MemAvailable is below what the memory ceiling needs
+#   62  the memory ceiling does not fit this box: it is above the installed RAM, or too little of it is still free
 #   64  the port is already answering, or --l2-gpu names a card that is already doing tensor parallel
 #   65  CUDA_LAUNCH_BLOCKING is set: the collective setup of this engine hangs with it on
 set -euo pipefail
@@ -373,11 +373,13 @@ if [ -z "$HOST_RAM_GIB" ]; then
     if [ "$HOST_RAM_GIB" -lt 6 ]; then HOST_RAM_GIB=6; fi
 fi
 if [ -z "$VRAM_RESERVE" ]; then
-    # 15.2 GiB of per-card headroom for the KV cache and workspace, split over the tensor-parallel cards. That
-    # share is written for a pool of big cards; a run that touches a smaller card cannot promise it, and a promise
-    # the card cannot keep hurts twice - the pre-flight below stops a run that would have fit (rc 61), and the
-    # engine's own expert budget, free VRAM minus this reserve (engine/src/split/src/model.cpp:1780-1793), lands
-    # at zero. So the smallest card the run can see caps the promise at 40 % of itself, floor 2 GiB.
+    # Per-card headroom for the KV cache and the workspace, sized by the shape of the run: 15.2 GiB split over a
+    # tensor-parallel pool, or the single-card envelope (6.8 GiB, the engine's own default at
+    # engine/src/split/src/model.cpp:1886) when one card carries every dense tensor by itself. Either way the
+    # smallest card the run can see caps the promise - 40 % of it for a pool, 60 % for one card, floor 2 GiB -
+    # because a promise the card cannot keep hurts twice: the pre-flight below stops a run that would have fit
+    # (rc 61), and the engine's own expert budget, free VRAM minus this reserve
+    # (engine/src/split/src/model.cpp:1780-1793), lands at zero.
     MIN_VRAM_MIB="$(tp_gpu_rows 2>/dev/null | awk -F'|' -v list="$GPUS_EFF" '
         BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
         want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
@@ -577,11 +579,29 @@ preflight() {
     if port_busy "$PORT"; then
         stop "port $PORT is already answering on this machine. Use --port / PORT, or stop the server that owns it" 64
     fi
-    local avail want
-    avail="$(tp_mem_avail_gib)"
-    want=$((MEM_CAP_GIB - RESERVE))
-    if [ "$avail" -lt "$want" ]; then
-        stop "MemAvailable is ${avail} GiB but the ceiling asks for ${want} GiB. Lower MEM_CAP_GIB or free memory" 62
+    # The ceiling is not a demand, it is a cap: MemoryMax only bites when the group crosses it, so a ceiling
+    # between what is free right now and what the box has is normal and must start. What has to be judged is the
+    # same number the engine judges before it plans a byte of host RAM - ram_allowance_gib(),
+    # engine/src/tpopt/tp_opt.hpp:102-107, copied as tp_ram_allowance_gib() - the ceiling minus whatever the rest
+    # of the box is already holding, bounded by MemAvailable. Two stops, and only two:
+    #   1. a ceiling above the installed RAM is a typo, not a cap, and no cgroup can honour it;
+    #   2. an allowance that cannot hold the plan, once RESERVE is taken off it, is the real failure - the engine
+    #      needs the host expert tables plus FNX_RAM_MARGIN_GIB (4.0 by default, model.cpp:2035) on top of the
+    #      FNX_RAM_MIN_GIB floor (6.0, model.cpp:2034), so 8 GiB is the smallest thing that can be worth loading.
+    # RESERVE comes off the allowance rather than the ceiling, because it is RAM this run promises somebody else.
+    local total avail allow usable
+    total="$(tp_mem_total_gib)"; avail="$(tp_mem_avail_gib)"
+    if [ "$total" -gt 0 ] && [ "$MEM_CAP_GIB" -gt "$total" ]; then
+        stop "MEM_CAP_GIB is ${MEM_CAP_GIB} GiB but this box only has ${total} GiB of RAM installed. Lower --mem-cap-gib / MEM_CAP_GIB" 62
+    fi
+    allow="$(tp_ram_allowance_gib "$MEM_CAP_GIB")"
+    usable=$((allow - RESERVE))
+    if [ "$allow" = "-1" ]; then
+        warn "cannot read MemTotal / MemAvailable here, so the ${MEM_CAP_GIB} GiB ceiling goes unchecked"
+    elif [ "$usable" -lt 8 ]; then
+        stop "MemAvailable is ${avail} GiB of ${total} GiB and the rest of this box is already holding $((total - avail)) GiB, so the ${MEM_CAP_GIB} GiB ceiling leaves ${allow} GiB for the engine, ${usable} GiB once RESERVE ${RESERVE} is off that - under the 8 GiB the tables need. Free RAM, raise the ceiling if the box really has more, or --force to start anyway" 62
+    else
+        note "[mem] ceiling ${MEM_CAP_GIB} GiB of ${total} GiB RAM: ${allow} GiB free for the engine, ${usable} GiB after RESERVE ${RESERVE} (floor 8 GiB)"
     fi
     if [ "$SERVER" = 1 ] && [ -z "$PY" ]; then
         stop "python3 is needed for terminal/serve/server.py. Use --no-server to run the engine on its own" 5
@@ -842,7 +862,7 @@ kset() {
 }
 
 plan() {
-    local a
+    local a allow
     printf 'run.sh: what would start on this box\n'
     prow repository "$STRATA_HOME"
     if [ -f "$CONF" ]; then prow conf "$CONF"; else prow conf "$CONF (absent: built-ins and the environment only)"; fi
@@ -865,8 +885,10 @@ plan() {
     prow "run config" "$RUN_JSON"
     prow log "$LOG_PATH"
     printf '\n  the limits this box gets\n'
+    allow="$(tp_ram_allowance_gib "$MEM_CAP_GIB")"
+    [ "$allow" = "-1" ] && allow="unknown"
     prow memory "${MEM_CAP_GIB} GiB process ceiling, ${HOST_RAM_GIB} GiB of it for the expert tables"
-    prow "memory now" "$(tp_mem_avail_gib) GiB available of $(tp_mem_total_gib) GiB"
+    prow "memory now" "$(tp_mem_avail_gib) GiB available of $(tp_mem_total_gib) GiB - the ${MEM_CAP_GIB} GiB ceiling leaves ${allow} GiB for the engine"
     prow vram "${VRAM_PCT} % of each card, ${VRAM_RESERVE} GiB per card kept back"
     prow mlock "${MLOCK_MAX_GIB} GiB of table locks (RLIMIT_MEMLOCK soft $(ulimit -Sl 2>/dev/null || echo '?') KiB now)"
     prow cpu "${CPU_PCT} % of ${TOTAL_CPUS} CPUs -> ${CPU_THREADS} worker threads, ${RESERVE_CPUS} kept for the barrier"
