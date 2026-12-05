@@ -12,12 +12,13 @@
 
 namespace fnx {
 
-// the cards every layer is split across: 3 (the box), or 2, 4, 6 or 8 (make FNX_NCARD=n; card_split.hpp says why
-// those). The splits by card (key and value heads, FF width) follow one rule (card_split.hpp), checked there against
-// the two- and three-card tables. The Makefile passes the count to every object that sees this header: a default here
+// the cards every layer is split across: 3 (the box), or 1, 2, 4, 6 or 8 (make FNX_NCARD=n; card_split.hpp says why
+// those; 1 means no split - one card, no ring, no peer). The splits by card (key and value heads, FF width) follow
+// one rule (card_split.hpp), checked there against the two- and three-card tables. The Makefile passes the count to
+// every object that sees this header: a default here
 // would let one built without it link a different geometry
 #ifndef FNX_NCARD
-#error "FNX_NCARD is unset: build through the Makefile (make FNX_NCARD=2, 3, 4, 6 or 8)"
+#error "FNX_NCARD is unset: build through the Makefile (make FNX_NCARD=1, 2, 3, 4, 6 or 8)"
 #endif
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
@@ -59,7 +60,7 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
 
 namespace fnx {
 
-static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
+static_assert(ncard_ok(NCARD), "FNX_NCARD: 1, 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
@@ -131,6 +132,17 @@ struct ExpertCache {
     // (a cache built without the ruler, or prefill) means "promote every window", which is what it always did.
     int* promote_go = nullptr;
 };
+
+// The ExpertCache's pool geometry for one card, worked out from what the model file says instead of from tensors that
+// do not exist yet: layer_exp_sizes is the unsliced per-expert (gate|up, down) byte size of every layer (model.cpp's
+// g_layer_exp_sizes), ff_slice this card's share of the expert's intermediate width, and resident who stays in VRAM.
+// A card's own pools are those two numbers times ff_slice / FF, pooled by equal size in first-seen layer order -
+// exactly what expert_cache() derives from LayerW's strides, and the reason l2_offload can plan the expert tier
+// before a single byte of this model has been read. false when the sizes do not fit EC_POOLS, leaving the outputs
+// untouched.
+bool ec_pool_geometry(const std::vector<std::vector<char>>& resident, size_t ff_slice,
+                      const std::vector<std::pair<size_t, size_t>>& layer_exp_sizes, int pool_of[NL], int& n_pools,
+                      int s0[EC_POOLS], int n[EC_POOLS], size_t dn_off[EC_POOLS], size_t slot_bytes[EC_POOLS]);
 
 struct LayerW {
     // copied

@@ -10,10 +10,13 @@
 # memory (src/engine.cu, src/prefill.cu), so no peer access is enabled, and tests/split/test_split_no_peer.py fails the
 # build's tests if a peer API call appears in this directory.
 #
-#   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
+#   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host
+#                        exchange). 1 is the one-card L1 of a booster pool (src/card_split.hpp, ncard_ok): that build
+#                        talks to no other card at all - no NCCL, no peer access, no ring - so it runs with no libnccl
+#                        and one model-sharded card, with the L2/prefill booster as a second visible device.
 #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
 #                        the engine refuses a card of any other architecture
-set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
+set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (1, 2, 3, 4, 6, 8)")
 set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
 set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
 # (tp-opt) STRATA_SPLIT_FAT_ARCHS: extra compute capabilities to put REAL SASS for in the same executable, beside
@@ -22,6 +25,17 @@ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path jo
 # the same program natively; no PTX is added (-real only, a PTX program at load is a different program from the one the
 # self-test ran). card_check.hpp accepts a card whose cc is in FNX_FAT_CC; empty changes nothing (upstream build).
 set(STRATA_SPLIT_FAT_ARCHS "" CACHE STRING "extra compute capabilities strata-split carries SASS for (e.g. 120), empty: STRATA_SPLIT_ARCH alone")
+
+# (tp-opt) the count the host-side unit tests and the self-test are built with: the first requested count that is at
+# least two (2 when the list holds only 1). A build of strata-split-1 alone still has to be able to run these tests;
+# the ring-plan and batch-plan tests ask about two or more cards, so handing them FNX_NCARD=1 would test nothing.
+set(_sp_multi_card "2")
+foreach(_n ${STRATA_SPLIT_CARDS})
+  if(_n GREATER 1)
+    set(_sp_multi_card ${_n})
+    break()
+  endif()
+endforeach()
 
 set(_fnx_hip OFF)
 if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
@@ -122,8 +136,8 @@ if(TARGET strata_kernels AND TARGET strata_core)
 endif()
 
 foreach(_n ${STRATA_SPLIT_CARDS})
-  if(NOT _n MATCHES "^[23468]$")
-    message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3, 4, 6 or 8, not ${_n}")
+  if(NOT _n MATCHES "^[123468]$")
+    message(FATAL_ERROR "STRATA_SPLIT_CARDS: 1, 2, 3, 4, 6 or 8, not ${_n}")
   endif()
   # (tp-opt) the device code of this executable: STRATA_SPLIT_ARCH plus every extra cc in STRATA_SPLIT_FAT_ARCHS, real SASS only
   set(_split_dev_archs "${STRATA_SPLIT_ARCH}-real")
@@ -194,7 +208,7 @@ endforeach()
 # this is the way to ask a card that question alone:
 #   cmake --build <dir> --target strata-split-selftest && <dir>/src/split/strata-split-selftest [device]     (exit 0: every test passed)
 if(_fnx_hip)
-  list(GET STRATA_SPLIT_CARDS 0 _nst)
+  set(_nst ${_sp_multi_card})
   set(_t strata-split-selftest)
   add_executable(${_t} EXCLUDE_FROM_ALL ${_sp}/tools/selftest_main.cpp ${_sp}/src/selftest.cu ${_sp}/src/moe_mma.cu ${_sp_kparts})
   set_source_files_properties(${_sp}/tools/selftest_main.cpp ${_sp}/src/selftest.cu ${_sp}/src/moe_mma.cu PROPERTIES LANGUAGE HIP)
@@ -208,7 +222,7 @@ endif()
 
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
 if(STRATA_BUILD_TESTS)
-  list(GET STRATA_SPLIT_CARDS 0 _n0)
+  set(_n0 ${_sp_multi_card})
   foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)

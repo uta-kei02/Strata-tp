@@ -14,11 +14,11 @@
 
 | 項目 | 値 |
 |---|---|
-| 本家 base SHA | `3142b66b96e9c0e775e30f620b11b191a1427c2a`（main） |
-| 作業ブランチ | `feat/tp-generic-installer`（汎用インストーラと手順書）。engine 側の Phase 9-11 は `feat/tp-p11-dyn-draft` までで確定済み。L2 tier 側は `feat/m3-2-dynamic-l2`（rev.15-M3-2 step 1）までを同系統へ取り込み済みで、その前段が `feat/m3-1-l2-host-dedup` |
+| 本家 base SHA | `03bb4f48b`（upstream/main、**0.2.24 / engine 0.1.72**）。`origin/main` の `24dfc5ed1` から 308 コミットを `--no-ff` で取り込み済み |
+| 作業ブランチ | `feat/tp-0172-split1-installer`（0.1.72 取り込み・1 枚 L1 対応・汎用インストーラ）。engine 側の Phase 9-11 とそのハードニング（`audit_tables` の厳密化、`dyn_draft` の継続会話誤リセット防止）は `feat/tp-p10-p11-hardening` までで確定し、PR #5 で main へ統合済み。L2 tier 側は `feat/m3-2-dynamic-l2`（rev.15-M3-2 step 1）までを同系統へ取り込み済みで、その前段が `feat/m3-1-l2-host-dedup` |
 | push 先（origin） | https://github.com/uta-kei02/Strata-tp.git |
 | 本家（upstream） | push 禁止（`git remote set-url --push upstream DISABLED`） |
-| 差分 | `git diff --binary 3142b66b9` |
+| 差分 | `git diff --binary 03bb4f48b` |
 
 ## クイックスタート（3 コマンド）
 
@@ -45,26 +45,162 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 ```
 
 `install.sh` の主なフラグ: `--no-build` / `--sm "75;120"` / `--cards "2;3"` / `--jobs N` /
-`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH`。
+`--build-dir DIR` / `--deploy` / `--config PATH` / `--force` / `--skip-venv` / `--python PATH` /
+`--mode <auto|tp|tp+booster|l1+booster|single>` / `--preset <recommended|upstream>` / `--yes`。
 `run.sh` の主なフラグ: `--model` / `--mtp` / `--tokenizer` / `--pack` / `--draft-vocab` / `--gpus` /
 `--l2-gpu` / `--l2-pf` / `--l2-dec` / `--l2-drop-host` / `--moe-wshare` / `--l2-2q` / `--l2-2q-k` /
 `--dyn-draft` / `--dyn-draft-m` / `--dyn-draft-meta` / `--port` / `--host` / `--max-context` /
-`--config` / `--check` / `--dry-run` / `--write-config` / `--no-server` / `--wait` / `--exe`。
+`--config` / `--check` / `--dry-run` / `--write-config` / `--print-systemd` / `--no-server` / `--wait` /
+`--exe` / `--host-ram-bw`。`--model` は分割 GGUF が入ったディレクトリを渡すと `*-00001-of-*.gguf` へ自動で解決します。
+`--mtp` を省略すると MTP と `dyn_draft` を安全に飛ばして起動します。
 
 ## 対応ハードウェアと推奨構成
 
 GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi` から、リンク状況は
-`nvidia-smi topo -m` から読みます。機種名をコードに書いていないので、次の 3 パターンどれでも素直に動きます。
+`nvidia-smi topo -m` から、リンクの太さとメモリ帯域は次節のとおり読みます。機種名をコードに書いていないので、
+次の 4 パターンどれでも素直に動きます。
 
 | 構成 | `GPUS` | `L2_GPU` | 何をする構成か |
 |---|---|---|---|
 | ① 同種 2 枚の対称 TP | `0,1` | 未指定 | 2 枚で重みを切り、card 間交換を direct exchange / RCCL / CPU Hybrid TP で行う。L2 関連のスイッチは export 自体しない |
+| ④ 異種 2 枚の 1 枚 L1 + ブースター | MTP 込みで空きが収まる 1 枚（基本はメモリ帯域が太い側。収まらないときだけ大容量側へ退避） | 余力の 1 枚 | `strata-split-1`（`NCARD=1`）が 1 枚で全幅を回し、もう 1 枚が expert 枠を担う。集合通信が存在しないので **`libnccl.so` 不要**（`NCCL_LIB = none` で起動可）。ブースターの PCIe が L1 より**細いか同じ**なら Prefill を流さず `L2_PF = 2`（resident-only: 重みは L1 が自前の太い PCIe で読む）。どちらか 1 枚ではモデルを載せられない異種 2 枚箱の定番 |
 | ② 大容量同種 2 枚 + 別世代 1 枚 | 同種の大容量 2 枚 | 余力の 1 枚 | L1 = 2 枚の TP、L2 = 3 枚目を expert 専用に切り、Prefill の加算項と Decode の arena 分を 3 枚目で演算する |
 | ③ 同種 3 枚の対称 TP | `0,1,2` | 未指定 | TP を 3 枚へ広げる（`strata-split-3`）。expert を 3 枚で切り、1 枚あたりの常駐分へ減る |
 
-`install.sh` はこの判定を自動で提案します（同一・同等の 2〜3 枚 → ①か③、同種 2 枚 + 別種 1 枚 → ②）。
-`nvidia-smi topo -m` が `NVLink` を見せるとそのまま使い、`PIX` / `PXB` / `PHB` の場合は CPU Hybrid TP の
-待機が効いてきます（`--dry-run` の `p2p:` 行に実測の接続形態が出ます）。
+`install.sh` はこの判定を 5 軸ソルバーで解きます（`scripts/tp/tp_solver.py`、次節）。同一・同等の 2〜3 枚
+→ ①か③、同種 2 枚 + 別種 1 枚 → ②、家族の違う 2 枚 → ④ がその基本の解です。`--mode` で強制も、対話では
+番号選択もできます。`nvidia-smi topo -m` が `NVLink` を見せるとそのまま使い、**同一 PEX switch 直結の `PIX`
+も TP を組めるリンクとして解禁**しました（score には小さな link ペナルティだけが乗ります）。`PXB` / `PHB` /
+`SYS` では TP を組まず、CPU Hybrid TP の待機が効いてきます（`--dry-run` の `p2p:` 行に測った接続形態が出ます）。
+
+## 役割の自動配置（`--mode`）とリンク・メモリ帯域の計測
+
+`install.sh` は GPU を 1 バイトも確保せず（`nvidia-smi` と `/sys` の読み取り、`libcuda.so.1` の属性取得のみ）、
+次の 2 本の帯域を測って役割を決めます。
+
+| 測るもの | 取得元 | 計算式 |
+|---|---|---|
+| PCIe の**実効**上限帯域 | `nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max`（答えが無い card は `/sys/bus/pci/devices/<bdf>/max_link_speed` と `max_link_width` で補完）。さらに**その card の上の bridge / root port の `max_link_speed` と `max_link_width` も読む** | 片方向 GB/s = レーン数 × 世代係数（Gen1 `0.25` / Gen2 `0.50` / Gen3 `0.985` / Gen4 `1.97` / Gen5 `3.94` / Gen6 `7.56`）。**gen と レーン数は別々に最小値**を取る（card が x16 を答えでも slot が x4 なら x4）。`--check` には `PCIe Gen5x16 (~63.0 GB/s)` と出し、現在の Gen が落ちていれば `running Gen4x16 (...)`、配線が card より細ければ `, slot-limited Gen3x4 (~3.9 GB/s)` を添える |
+| VRAM のメモリ帯域 | `python3` と `ctypes` で `libcuda.so.1` の `cuDeviceGetAttribute`（`MEMORY_CLOCK_RATE` = 36、`GLOBAL_MEMORY_BUS_WIDTH` = 37）。VRAM 確保 0 B・context 作成なし | GB/s = 実効クロック × バス幅 / 8 × 2。未取得の card は空のままにし、**planner はそこを不利にしないよう他 card の平均で埋める** |
+
+取得を上書き・停止する environment: `STRATA_TP_MEM_BW="0:616.0,1:448.0"`（推定値を直接与える）、
+`STRATA_TP_NO_CUDA_PROBE=1`（CUDA probe を飛ばす）、`STRATA_TP_PCI_SYSFS=<dir>`（`/sys/bus/pci/devices` の読み替え）。
+driver 非同梱・モック環境では自動でフォールバックします。
+
+**`pcie.link.gen.current` は計画に使いません**（`scripts/tp/tp_common.sh:650`）。driver はアイドル中の card を省電力状態へ
+退避させるので、実機では Gen5 x16 の card がアイドル時に `Gen2`、Gen3 x4 の card が `Gen1` と答えます。この現在値を
+実効帯域へ織り込むと、同じ箱で `--check` を 2 回実行しただけで Prefill の役割と L1 の選びが入れ替わります。
+計画は常に**配線が運べる量**、つまり `min(gen.max, slot の max_link_speed)` と `min(width.max, slot の max_link_width)`
+で組みます。現在値は `running Gen2x16 (8.0 GB/s)` として添えるだけで、`gen.max` と slot 情報の両方が取れない card
+だけが代替として現在値を使います（`width.max` が取れず現在値だけ狭い場合も、配線の下限として採用）。
+
+**`auto` は 5 軸ソルバーが決めます**（`scripts/tp/tp_solver.py`・Python 標準ライブラリのみ・card は最大 8 枚）:
+
+配置の判定は Bash の単純ルールから Python の総当たりへ切り出しました。`install.sh` も `run.sh` も既定で solver を呼びます（`scripts/tp/tp_common.sh:1514`）。python3 の無い箱だけが `STRATA_TP_SOLVER=0` の従来ルールに落ちます。候補は「L1 group × tier card × `L2_PF`」の全列挙で、同一 card ×8 の入力でも 1,031 候補を 23.9 ms で評価し終えます。モデル寸法は `run.sh` が実 GGUF の合算サイズと max ctx を渡すので（`scripts/tp/run.sh:395`）、78 GB 級の既定値で見積もったまま計画することはありません。
+
+**① ハード制約**（通過しない候補は score を見る前に外れ、理由が `skipped:` 行に出ます）:
+
+| 制約 | 内容 |
+|---|---|
+| toolchain 世代 | CUDA 13 以上は `sm_70` を build できないので、`sm_70` を含む候補は理由付きで除外し、残り（例: 2080 Ti ×2 + 5070）で最適解を出します（`scripts/tp/tp_solver.py:123`、除外の理由文は `:634`）。1 枚も build できなければ診断エラーで止まります |
+| TP を組める group | 枚数は 1/2/3/4/6/8（エンジン `engine/src/split/CMakeLists.txt:140` の許可列と同一）、同 arch かつ VRAM 差 15% 以内、かつ全ペアが `NV#` か `PIX`（同一 PEX switch 直結）。chipset 越しの `SYS` / `PHB` では TP を組まず、`--mode tp` か `--force` のときだけ warning 付きで通します（`scripts/tp/tp_solver.py:425`） |
+| MTP 必須の実空き VRAM | 搭載容量ではなく `free_gib` で比べます。1 枚 L1 は dense 重み + **MTP head** + KV cache で **12.90 GiB**（自動 reserve 10.00 + expert 床 2.90）、2 枚 group なら **9.55 GiB**（8.10 + 床 1.45）を空ける必要があり、描画あり card（`display_active`、または 0.8 GiB 以上使われている card）からはさらに 1.0 GiB 控除します（`scripts/tp/tp_solver.py:291`、`:334`）。reserve は空きが豊かな card では 1 割の余白ぶん自動で上がるので、usable 21.00 GiB の 22 GB なら 1 枚の閾値は 13.55 GiB になります（次の「9 割」節）。収容できる card が無いときは MTP を勝手に off にせず、理由と対処案（大容量 card を足す / 軽量モデル / `--drafting off`）を出します |
+| UMA（DGX Spark GB10 / Jetson AGX Thor 等）の二重計上 | 統合メモリ card は「L1/L2 割当 + Host 残余 expert + 語彙表 + 6.0 GiB margin」が `ram_avail_gib` を超えた時点で候補から落ちます（`scripts/tp/tp_solver.py:345`）。tier に選ばれたときは `L2_DIRECT_LOAD = 1` を自動で強制して Host 側の二重保持を消します（`scripts/tp/tp_solver.py:893`）。`host_link` は物理直結なので `mem_bw` と同値として扱います。GB10（`sm_121`）・Jetson AGX Thor（`sm_110`）は 273 GB/s の共有メモリとして登録済みで、`nvidia-smi` が `memory.total` / `memory.free` を `[N/A]` で返す実機でも `/proc/meminfo` の `MemTotal` / `MemAvailable` へ自動でフォールバックするので読み取りに失敗しません（`scripts/tp/tp_common.sh:67`、統合メモリ名の判定は `:39`） |
+
+**② 5 軸スコア**（通過候補ごとに「1 decode round の見積時間」を計算し、最小の 1 手を選びます）:
+
+| 軸 | 内容 |
+|---|---|
+| L1 の合計メモリ帯域と TP 同期 | `mem_bw` の総和 × link 別係数（`N` 1.00 / `NV` 0.98 / `PIX` 0.94 / `PXB` 0.90 / `PHB`・`SYS` 0.85）× 1 枚増えるごとに 1.5% の同期コスト（`scripts/tp/tp_solver.py:86`、`:88`）。Decode は token ごとに重みを読み切るため、この値が実質のスループットです。UMA だけを L1 にした場合は共有メモリを 45% 使えると見ます（`:89`） |
+| tier card の自前 VRAM × link 品質 | arena 常駐の expert は tier が**自前のメモリ帯域**で読み、link を渡る分は window の activation と answer だけなので、`mem_bw × link 品質`（8 GB/s 以下で 0.85、30 GB/s 以上で 0.97）で評価します（`scripts/tp/tp_solver.py:152`、`:496`）。**同一 PEX switch の共有 uplink は枚数で按分**するので、switch 配下の 2 枚を足しても上流帯域を二重計上しません（`scripts/tp/tp_solver.py:452`） |
+| Host 残余と Prefill 補正 | arena を出た expert は熱度カーブ（27.5 GiB で読み取りの 86%、次の 5.5 GiB で +5 点という実測点に合わせた冪乗 0.34）で hit 率に直します。arena 外の総量には Prefill 補正 0.05 倍を足します（`scripts/tp/tp_solver.py:145`、`:496`） |
+| 5 軸目: machine RAM の実効帯域 | card のどちらにも載らなかった expert（L3 落ち）は `min(host_ram_bw_gbs, L1 pool の link 合計)` で読むとして見積もります（`scripts/tp/tp_solver.py:482`、`:531`）。2ch DDR4（約 35 GB/s）は 2ch DDR5（約 70 GB/s）の**約 2 倍**この枠を食うので、DDR4 の箱では card 側の収容率と `L2_DIRECT_LOAD = 1` が強く選ばれます（`scripts/tp/tp_solver.py:891`、`:893`）。shared-memory card が絡む場合はさらに `UMA_L3_SHARE = 0.5` を掛けます。GPU が同じメモリバスを奪うためで、この箱では外付け dGPU = L1 / UMA 本体 = tier が自然に最良解になります（`scripts/tp/tp_solver.py:94`、`:535`）。`--host-ram-bw` / `STRATA_TP_HOST_RAM_BW` / conf の `HOST_RAM_BW` で実測値を上書きでき、未取得のときは DIMM 表 → SoC 名 → `uname -m` の順で推定します（`scripts/tp/tp_common.sh:893`）。`aarch64` で L3 残余が残るプランには CPU Hybrid TP に関する注記を添えます（`scripts/tp/tp_solver.py:915`） |
+| 余力の案内 | 解に入らなかった card は `spare:`（待機させるか別ポートの補助モデルに使う）と `tier next time:`（エンジンが複数 tier に対応したとき、追加する価値のある順）に出します（`scripts/tp/tp_solver.py:914`） |
+
+**③ 自動で決まるスイッチ**（`--check` はそれぞれの理由を 1 行ずつ出します）:
+
+| キー | 決め方 |
+|---|---|
+| `L2_PF` | tier の実効 link が L1 の 1.5 倍以上太いか、tier が L1 全体の link 合計より太ければ `1`（streamed slot を抱えるフルブースター）。同等か細い場合は `2`（resident-only: tier は Host から重みを 1 バイトも受け取らず、arena 常駐分だけを演算して加算項を返す。Host 残余は pool が自前の link で読む。streamed slot が 0 B なのでその枠ごと arena に戻る）。UMA の tier は `1`（`scripts/tp/tp_solver.py:564`） |
+| `L2_DIRECT_LOAD` | `L2_PF = 2`、UMA の tier、Host RAM が逼迫するとき（`ram_pressure`）のいずれかで `1`。arena 常駐の expert を page-locked RAM に一度も載せません（`scripts/tp/tp_solver.py:893`） |
+| `L2_DYN` / `L2_2Q` | L1 + tier で expert の読み取りを 99% 以上賄えるなら `L2_DYN=0` `L2_2Q=0`（裏移動に残った分が無い）。tier link が 15 GB/s 以上なら `L2_DYN=2`、計測後に `L2_2Q=1`（`K=8` / `HYS=2.0` / `MIN_HEAT=4.0`）が効く旨を添えます。8 GB/s 以下なら `L2_DYN=2` の path 境界主体で `L2_2Q=0`（細い回線を裏移動に取られないため）。**`L2_2Q` は常に既定 off**（opt-in）です（`scripts/tp/tp_solver.py:586`） |
+| `L2_GIB` | 見込みが 8 GiB を超えるときだけ conf へ書きます。`L2_PF=1` は `0.8 × GiB − 2`（streamed slot 4 枠ぶん）、`L2_PF=2` は `0.9 × GiB`（slot が無いぶん arena）。22 GB card なら 15 / 19、12 GB card はエンジン既定の 8.0 GiB のままです（`scripts/tp/tp_solver.py:470`、`:910`） |
+| conf へ書く推奨値 | `--preset recommended`（既定）は `L2_PF=<auto>` / `L2_DEC=1` / `L2_DROP_HOST=2` / `L2_DYN=<auto>` / `MOE_WSHARE=1` / `DYN_DRAFT=1` / `DYN_DRAFT_M = 49152 × 枚数`（16384..131072）を自動で埋めます。`--preset upstream` は何も埋めず、conf のコメントアウト＝本家同一挙動です |
+
+**④ 代表構成**（`out/_work` の solver テストで assert 済みの 11 箱）:
+
+| 箱 | 選ばれた解 |
+|---|---|
+| DGX Spark GB10 128 GB UMA（273 GB/s）+ 外付け RTX 5060 Ti 16 GB（448 GB/s / USB4 x4） | L1 = 5060 Ti 16 GB（MTP あり）、tier = Spark UMA（`L2_PF=1` / `L2_DIRECT_LOAD=1` / `L2_2Q=0`）。Spark 単体の L1 は共有メモリ予算で除外されるので、Host RAM を二重に予約しません |
+| RTX 5060 Ti 16 GB（Gen5 x8・描画あり空き 14 GiB）+ RTX 3060 12 GB（x4） | L1 = 5060 Ti、tier = 3060（`L2_PF=2` / `L2_DIRECT_LOAD=1` / 裏移動は保守設定） |
+| RTX 5060 8 GB（空き 7 GiB）+ RTX 3060 12 GB（空き 11.5 GiB） | 5060 8 GB は 1 枚 decoder が必要とする実空き（78 GB 級 64K・MTP 必須で 12.90 GiB、テストで assert した 48 GB 級 32K でも 9.05 GiB）を空き 7 GiB では満たせず自動除外 → L1 = 3060 12 GB、tier = 5060（`L2_PF=1` で Prefill を牽引）。78 GB 級 64K のままでは 12 GB 単独も 12.90 GiB に足りないので、solver は MTP を勝手に切らず fail-closed します。物理スロットの入れ替えは不要 |
+| RTX 5070 12 GB（Gen5x16・描画あり空き 9.1 GiB）+ RTX 2080 Ti 22 GB（Gen3x4・空き 21.3 GiB） | 描画あり 5070 は MTP 込みで収まらないため自動回避 → L1 = 2080 Ti 22 GB、tier = 5070（`L2_PF=1`） |
+| RTX 2080 Ti 22 GB ×2（Gen3x4 + NVLink）+ RTX 5070 12 GB（Gen5x16） | `tp+booster`（`GPUS=1,2` / `L2_GPU=0` / `L2_PF=1` / `L2_DROP_HOST=2`）。本番と同じ形になります |
+| V100 16 GB ×4（`sm_70` / NVLink）+ 2080 Ti 22 GB ×2 + 5070 12 GB の 7 枚 | CUDA 12.8 では L1 = V100 ×4（TP=4）+ tier = 5070、CUDA 13.1 では `sm_70` 4 枚が toolchain 除外され L1 = 2080 Ti ×2 + tier = 5070 へ warning 付きフォールバック。2080 Ti ×2 は `tier next time:` に残ります |
+| PEX88048 switch 配下の RTX 3060 12 GB ×2（`PIX` / Gen4x16・共有 uplink Gen4x16） | `PIX` 検出で TP=2 が解禁（`GPUS=0,1`）。共有 uplink は按分されて片側 15.75 GB/s、L3 読みは 31.5 GB/s で二重計上なし |
+| 同一 card ×8 | 8 枚の TP が解けること、50 ms 以内に答えが返ること |
+| RTX 5060 8 GB 単体（78 GB 級・MTP 必須） | 収容不可 → MTP を切らずに理由付きで fail-closed |
+| Jetson AGX Thor 128 GB（`sm_110` / 273 GB/s UMA / `aarch64`）+ 外付け RTX 5070 Ti 16 GB（896 GB/s / M.2 Gen5 x4） | L1 = 5070 Ti（MTP あり）、tier = Thor UMA（`L2_PF=1` / `L2_DIRECT_LOAD=1` / `L2_2Q=0` / L3 残余 0%）。Thor 1 枚 L1より外付け dGPU を L1 にした形が速く、L3 残余が消えるので `aarch64` の CPU Hybrid TP 注記も出ません |
+| 2ch DDR4（35 GB/s・64 GB RAM）+ RTX 5060 Ti 16 GB + RTX 3060 12 GB（x4） | 同じ箱で RAM 帯域だけ DDR5（70 GB/s）にすると L3 落ちコストが約半分（35 GB/s で 8.44 ms / 70 GB/s で 4.69 ms）。DDR4 では card 収容と `L2_DIRECT_LOAD = 1` がより強く選まれ、解は `L1 = 5060 Ti` / `tier = 3060` / `L2_PF=2`、`VRAM_RESERVE` は 8.4 GiB 以上になります |
+
+**止まり方**: `install.sh` は名指しした `--mode` がその枚数で成立しないとき **`rc 3`**（`scripts/tp/install.sh:334`、`:345`）。`--mode auto`（既定）は card が何も答えなくても warn に留まり、toolchain 診断と conf 生成は続けます。`run.sh` は `--gpus` / `--l2-gpu` で明示した card が MTP 込みで収まらないとき、起動前に **`rc 63`** で止まります（`scripts/tp/run.sh:799`、rc 一覧は `scripts/tp/run.sh:54`）。`--check` と `--dry-run` では warn に留まります（`scripts/tp/run.sh:818`）。`--force` は `SYS` / `PHB` の TP など soft rule を通すためのフラグで、MTP の収容制約を無視にはしません。
+
+**実測例（この箱で `--check` が出した 2 本。GPU は占有していません。原文は 1 行の出力を here で読みやすく折っています）**:
+
+```text
+# 3 枚（5070 12 GB / 672 GB/s / Gen5x16 ＋ 2080 Ti 22 GB ×2 / 各 616 GB/s / NVLink、Gen3x4 スロット）
+$ ./scripts/tp/install.sh --check
+  mode: tp+booster, recommended preset
+  why:  pool[1,2] score 1189 GB/s combined VRAM bandwidth, NVLink link, reserve 8.94 GiB per card
+  why:  card 1 keeps 21.00 GiB usable, 12.06 GiB free for experts, reads host RAM at 3.9 GB/s
+  why:  booster[0] rtx 5070 (11.94 GiB, 672 GB/s VRAM, 63.0 GB/s to host RAM), arena 8.00 GiB,
+        652 GB/s of VRAM answered over a 63.0 GB/s link
+  why:  machine RAM answers 45.0 GB/s, so the reads that fell out of both cards cost 11.85 ms of a round,
+        reached through 7.9 GB/s of pool link
+  L2_PF would be 1: the booster card 0 link is 16.0x wider than the decode pool (3.9 GB/s), so prefill flows to it
+  L2_DIRECT_LOAD would be 1: the tier's experts go straight into its arena, they never enter page-locked RAM
+  back channel: the tier link is 63.0 GB/s, so the hot experts move in on their own: L2_DYN=2; ...
+  fit:    pool 0.823 tier 0.084 host 0.093, about 31.203 ms per decode round
+  room:   nothing on this box had enough VRAM free while the rest of it runs, so the cards were planned
+          against their installed VRAM; free the desktop or add a card before trusting a tight fit
+  note:   host RAM is tight for this plan: the 16.7 GiB that stays on RAM plus the tables needs 29.4 GiB
+          and only 15.0 GiB is free, so the loader goes straight to the arena
+  -> GPUS = 1,2   L2_GPU = 0   L2_PF = 1   L2_DYN = 2   L2_DROP_HOST = 2   L2_DIRECT_LOAD = 1   VRAM_RESERVE = 8.94
+
+# 同じ箱で「1 枚 L1 + tier」の形を名指しした場合
+$ ./scripts/tp/install.sh --mode l1+booster --check
+  mode: l1+booster, recommended preset
+  why:  pool[1] score 616 GB/s combined VRAM bandwidth, one card link, reserve 10.65 GiB per card
+  why:  card 1 keeps 21.00 GiB usable, 10.35 GiB free for experts, reads host RAM at 3.9 GB/s
+  fit:    pool 0.617 tier 0.133 host 0.251, about 98.621 ms per decode round
+  spare:  card 2 is not in this plan: leave it idle or serve a second port with it
+[warn]   skipped: card 0 (rtx 5070) has 0.82 GiB usable while the rest of the box runs; a 1-card pool must
+         keep 12.90 GiB of that for the dense weights, the MTP head and the KV cache, which leaves less than
+         the 2.90 GiB an expert pool needs
+  -> GPUS = 1   L2_GPU = 0   L2_PF = 1   L2_DIRECT_LOAD = 1   VRAM_RESERVE = 10.65
+```
+
+上の 2 本は 5070 が描画中で空き 0.82 GiB、2080 Ti 側は本番 server が走っているため空き 0.15 / 0.17 GiB しかなかったので実空きでは全員落ち、`room:` 行が言うとおり **server を止めた状態の搭載 VRAM** で計画した結果です（2 本目では落ちた card の warn が 3 枚分、`spare:` のあとに出ます）。空き 9.1 GiB の描画あり 5070 を MTP 必須制約で除く挙動は、代表表の 4 行目（mock）で assert しています。2 本目の `reserve 10.65 GiB per card` は conf へ書く `VRAM_RESERVE = 10.65` と**同一の値**で、1 枚の基礎値 9.50 に 1 割の余白（1.15 GiB）を戻した自動値です。予約は solver が 1 箇所だけで決め、`install.sh` も `run.sh` もその値をそのまま書くので、表示と設定がズレることはありません。
+
+arch の向きが逆でも形は変わりません。上の実測例は pool が旧 arch（`sm_75`）で tier が新 arch（`sm_120`）で、
+逆に L1 が新 arch・tier が旧 arch でも同じ解き方です。エンジンは tier 側の capability を読むだけで分岐しません
+（`engine/src/split/src/l2_offload.cu:2024` で記録し、`engine/src/split/src/l2_offload.cu:2315` の 1 行ログに
+出すだけ。`l2_offload.cu` / `l2_dec.cu` / `l2_pf.cu` / `l2_q2_core.hpp` に `FNX_ARCH` 分岐は 1 本も無く、
+アリーナ容量も tier 自身の空きから決まります）。build 対象は**触る card の中最古**に床を置き、新しい arch は
+本物 SASS で同梱するので、どちらの card も JIT なしで動きます（`--check` の `build targets:` と
+`plus real SASS for ...` の 2 行に出ます）。
+ただし床が `sm_75` であることは、`sm_80` 以上で有効な最適化（`engine/src/split/src/kernels.cu:1496`、
+`attn_prompt_i8.cuh:17`、`gdn_tc_prompt.cuh:12`）が 5070 側でも働かないことを意味します。旧 card を残すための
+安全側選択であり、5070 だけで動かす構成（`--mode single`）ではこれらの最適化が復活します。
+
+TTY の対話でのみ、成立する配置を番号で選べます（Enter = 推奨）。`--yes` / `--check` / `--dry-run` /
+パイプ実行では待ちません。
+
+`run.sh` も同じ planner を使うので、`GPUS` が 1 枚で `L2_GPU` が入っていれば `strata-split-1` を自動解決し、
+`libnccl.so` の無い箱でも `--check` / `--dry-run` / 起動ができます。
+
+常駐させたい箱には `run.sh --print-systemd` が `systemd --user` の unit 雛形を stdout へ出します
+（登録も起動もしません）。
 
 必要になるもの:
 
@@ -82,14 +218,61 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 
 | 決めるもの | 入力 | 出力（`strata-tp.conf` へ書く） |
 |---|---|---|
-| TP を載せる card | `nvidia-smi` の index / VRAM / arch | `GPUS = 1,2` |
-| L2 枠 | 同種 2 枚に残りが 1 枚あるか | `L2_GPU = 0` |
+| 役割の配置（`GPUS` / `L2_GPU` / モード） | `nvidia-smi` の index・機種・VRAM・arch・PCIe、`libcuda.so.1` のメモリ帯域、`nvidia-smi topo -m`（前節の score 判定） | `GPUS = 1,2` / `L2_GPU = 0`、または 1 枚 L1 なら `GPUS = 1` / `L2_GPU = 0` |
 | ビルド対象 arch | ふれる card のうち**最古**の capability | `-DSTRATA_SPLIT_ARCH`、他は `STRATA_SPLIT_FAT_ARCHS` で本物 SASS として同梱（PTX JIT なし） |
-| ビルド対象 executables | TP pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（`--cards "2;3"` で併せ持ち） |
-| 並列数 | RAM 容量（nvcc 1 本 ≈ 3 GiB） | `--jobs N`（128 thread でも RAM が決める） |
-| メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX` |
-| VRAM 予約 | 1 枚あたりの空きから KV に残す分 | `VRAM_RESERVE`（2 枚で 7.60 / 3 枚で 5.07 / 4 枚で 3.80 GiB） |
+| ビルド対象 executables | 役割配置が決めた pool の枚数 | `-DSTRATA_SPLIT_CARDS=2`（1 枚 L1 なら `=1` の `strata-split-1`。`--cards "1;2"` で併せ持ち） |
+| 並列数 | `MemAvailable`（nvcc / g++ 1 本 ≈ 3 GiB）と `nproc` | `--jobs = min(MemAvailable/3, nproc/2)`。総 RAM ではなく**空き RAM** が決めるので机を止めない。明示 `--jobs N` が最優先 |
+| メモリ上限 | RAM 合計・現在の available・`ulimit -l` | `MEM_CAP_GIB` / `MLOCK_MAX_GIB` / `MEM_SWAP_MAX`。上限は需要ではなく cap なので、engine に実際に空く分は `allowance` 行として出します（次の節） |
+| VRAM 予約 | 1 枚あたりの空きから KV・workspace・runtime に残す分。**予約を課すのも clamp するのも `GPUS` の pool だけ**なので、その pool に入る最小 card の実容量だけを入力します（engine も `engine/src/split/src/model.cpp:1888` の loop で pool の card だけに予約を求める）。tier card は dense 重みを一切持たないので、**`L2_GPU` は予約の計算にも clamp にも入りません** | solver の `reserve_per_card` が単一の情報源です（`scripts/tp/tp_solver.py:291`）。2 枚以上は `max(8.2, 15.2) / 枚数`（22 GB 2 枚で **7.60** / 3 枚 5.07 / 4 枚 3.80）を 40 % × pool 最小 card と床 2 GiB で clamp。**1 枚は分割先が無い**ので 48 層分の dense 全幅 + MTP + KV + workspace を単独で載せる frame **9.50 GiB**（78 GB 級・64K ctx・MTP ON で load のあとにも生き残る値。上限 11.50 と 60 % × card と `dense + MTP + KV` 8.2 GiB の床、12 GB と 8 GB は床の 8.20 が効く）。自動値には固定費を引いた残りの 1 割（下限 0.5 GiB）を余白として上乗せします（次の節、`scripts/tp/tp_solver.py:318`）。実測の auto は 22 GB ×1 で **10.65**、22 GB ×2 で **8.94**、16 GB で 10.05、12 GB で 8.70、12 GB ×2 で 5.42。`install.sh` も `run.sh` もこの値をそのまま `VRAM_RESERVE` に書くので、`why:` 行の `reserve ... per card` と conf の値は常に一致します。枠が効いたときは `--check` が理由を添えます。古い 6.80 では 12 GB の 1 枚 L1 が load 途中で溢れ、pool 側の 7.60 が tier の 12 GB に 4.78 まで引っぱられると実機で OOM しました |
+| machine RAM の実効帯域 | `dmidecode` の DIMM 表（読める箱だけ）→ SoC 名（GB10 / DGX Spark / Thor = 273、Grace = 500、Orin = 205）→ `uname -m`（`aarch64` 200 / それ以外 45）の順で推定 | conf には `HOST_RAM_BW` として残します（launcher と solver が読む値で、engine env にはしません）。`--host-ram-bw` / `STRATA_TP_HOST_RAM_BW` が最優先。5 軸目の L3 コストと `L2_DIRECT_LOAD` の自動判定に使い、`ram_bw` 行と理由行に実測値を出します |
+| L2 の expert 枠 `L2_GIB` | ブースターの VRAMと `L2_PF` の 2 入力。`L2_PF = 1` は `0.8 × GiB − 2`（streamed slot 4 枠ぶんを空ける）、`L2_PF = 2` は slot が無いので `0.9 × GiB`。いずれも床 8 GiB | 8 GiB を超えるときだけ書く（22 GB なら `L2_PF = 1` で 15 / `L2_PF = 2` で 19）。書かない場合はエンジン既定 8.0 GiB。実枠はエンジンの空き VRAM 計算がそこからさらに絞る |
+| L2 常駐分のロード経路 | `L2_PF` の判定と同じ材料（実効 PCIe）。resident-only を選んだときだけ `L2_DIRECT_LOAD = 1` を添える | conf 生成時に `L2_PF = 2` の組のみ記入（既定 off）。`--l2-direct-load 1` でも切れる |
 | CPU 上限 | thread 数と cgroup の可否 | `CPU_PCT`、`USE_CGROUP = auto` |
+
+### 自動計算は card の最後の 1 割を予約へ戻します
+
+自動で決まる予約は「ちょうど載る値」ではなく、固定費を引いた残りの **9 割だけを expert に約束**し、残り 1 割
+（下限 0.5 GiB）を予約へ戻します。Prefill buffer と CUDA Graph がその部屋を load の **あと**に確保するからです。
+実測で 22 GB 1 枚 L1・64K ctx・MTP ON の `VRAM_RESERVE = 8.50` は 12.82 GiB の expert を買いいちおう load を
+通りましたが、dense 集合のあとの残り **2,071 MiB** へ KV cache が 940 MiB を確保した直後の Prefill buffer
+（24 MiB）で **残り 3 MiB** が無くなりました。1 枚が独りで背負う固定費は **9.3〜9.5 GiB** なので基礎値は
+9.50 GiB です（`scripts/tp/tp_solver.py:64`）。上乗せは `base + max(0.5, 0.10 x (pool 最小 card の実 usable - base))`
+で、usable は pool の最小 card（`scripts/tp/tp_solver.py:283`）に対して見るため、空きが豊かな card ほど自動値も
+閾値も上がります。この箱で `--check` が出した値:
+
+| pool | 基礎固定費 | 自動 `VRAM_RESERVE` | expert に残る枠 |
+|---|---|---|---|
+| 22 GB ×1 | 9.50 | **10.65** | 10.35 GiB（usable 21.00） |
+| 16 GB ×1 | 9.50 | 10.05 | |
+| 12 GB / 8 GB ×1 | 8.20（`dense + MTP + KV` の床） | 8.70 | |
+| 22 GB ×2 | 7.60 | **8.94** | 12.06 GiB（usable 21.00） |
+| 12 GB ×2 | 4.80 | 5.42 | |
+
+pool に入れるかを見る実空き閾値は `自動 VRAM_RESERVE + expert 床`（1 枚 2.90、枚数で按分）で、1 枚なら最低
+**12.90 GiB**、2 枚なら最低 **9.55 GiB** を空けている card だけです。明示した値はこの 9 割式を通らないので、
+詰めたい人は conf の `VRAM_RESERVE` か `--vram-reserve-gib`（例: 22 GB ×2 なら `7.60`）で上書きできます。
+tier card は dense 集合を持たないためこの予約にも clamp にも入らず、`run.sh` の空き検査も `L2_RESERVE_GIB`
++ arena 余白 0.5 GiB（既定 2.5 GiB）で**別枠**です（`scripts/tp/run.sh:723`）。
+
+### メモリ上限は需要ではなく cap です
+
+`MEM_CAP_GIB` は cgroup の `MemoryMax` として課す上限で、process group がそこを越えたときだけ効きます。
+「いま空きが少ないから起動しない」値ではないので、`run.sh` の判定は engine が host RAM を計画するときと
+同じ数に揃えました。engine は `ram_allowance_gib()`（`engine/src/tpopt/tp_opt.hpp:102-107`）を読み、
+上限から箱の他の process がすでに握っている分（`MemTotal - MemAvailable`。kernel は clean な page cache を
+available に数えるので、GGUF の読み込み cache はここへ出ません）を差し引き、さらに `MemAvailable` を
+越えない範囲に収めた **engine に実際に空く残枠** を決めます。`run.sh` は同じ数を `tp_ram_allowance_gib()`
+として同じ式で評価し、stop は 2 つだけに絞りました。
+
+1. `MEM_CAP_GIB` が搭載 RAM を越えている → `rc 62`（どの cgroup も約束できない値なので typo として止める）
+2. 残枠から `RESERVE` を引いた値が 8 GiB 未満 → `rc 62`（host の expert 台帳を `FNX_RAM_MIN_GIB` 6.0
+   （`model.cpp:2034`）の床の上に乗せ、`FNX_RAM_MARGIN_GIB` 4.0（`model.cpp:2035`）もそこへ収めるため）
+
+61 GiB の箱で `MemAvailable = 51 GiB`・`MEM_CAP_GIB = 55` なら残枠は 45 GiB なので `--force` 無しに起動します。
+`install.sh --check` は同じ残枠を `allowance` 行として出し、`run.sh` は起動前に
+`[mem] ceiling 55 GiB of 61 GiB RAM: 45 GiB free for the engine` を note します。止まるのは
+`MemAvailable < MEM_CAP_GIB` のときではなく残枠が 8 GiB に届かないときだけで、本番 server が RAM を握って
+いる最中に既定 cap で止まるのは正しい挙動です（そこは `--force` で警告へ落とせます）。
 
 `--check` の `MISSING` 行は「何が無く、どのコマンドで入るか」を 1 行で出します。判定コード:
 
@@ -97,14 +280,16 @@ GPU の一覧（index・機種名・VRAM・compute capability）は `nvidia-smi`
 |---|---|---|
 | 0 | 診断で問題なし / `--dry-run` 完了 / インストール成功 | 起動完了・`--check` 全項目通過 |
 | 2 | 引数が不正 | 引数が不正、または engine にビルドのある枚数でない |
-| 3 | TP pool が決まらない（`nvidia-smi` が答えない / 2 枚未満、かつ `--sm` / `--cards` も無い） | split engine の実行ファイルが無い（`install.sh` を回すか `--exe` で指す） |
+| 3 | 役割配置が決まらない。`nvidia-smi` が答えない／`--mode` を明示したのにその枚数で成立しない（`tp` に 1 枚、`tp+booster` に余りが無い 等）。`--mode auto` は warn に留まり診断と conf 生成は続く。MTP を載せられる card が 1 枚も無いときもここで、MTP は自動で off にしません | split engine の実行ファイルが無い（`install.sh` を回すか `--exe` で指す） |
 | 4 | — | `USE_CGROUP=on` なのに `systemd-run --user` の scope が作れない |
 | 5 | — | `terminal/serve/server.py` の python が無い（`--no-server` は engine 単体） |
 | 6 | — | `--model` / `--mtp` / `--tokenizer` / `--pack` のパスに実体がない |
 | 61 | CUDA ビルドを要求されたのに toolchain が足りない | TP card の空き VRAM が約束した予約を下回っている |
-| 62 | — | `MemAvailable` がメモリ上限に足りない |
+| 62 | — | メモリ上限がこの箱に合っていない（搭載 RAM を越えているか、上限から engine に残る枠が 8 GiB に足りない） |
+| 63 | — | `--gpus` / `--l2-gpu` で名指しした card に MTP 込みのモデルが収まらない（`--check` と `--dry-run` は warn に留まる） |
 | 64 | — | ポートが既に応答中、または `--l2-gpu` が TP 済みの card を指している |
 | 65 | — | `CUDA_LAUNCH_BLOCKING` が立っている（この engine の集合通信 setup はハングする） |
+| 66 | — | switch が互いに矛盾している（host の MoE worker を閉じたまま、tier に Decode の演算と host 原本なしのロードを要求した） |
 
 `CUDA_LAUNCH_BLOCKING` は `--force` でも拒否です（安全側の絶対条件）。それ以外は `--force` で警告に落とせます。
 
@@ -129,6 +314,7 @@ conf キーと engine の env は、`FNX_` を除いた同名です。例外は�
 | `MEM_CAP_GIB` | `FNX_RAM_LIMIT_GB`（cgroup の `MemoryMax` と同時に課す） |
 | `CPU_PCT` | `FNX_CPU_PCT`（cgroup が無いときは `FNX_CPU_THREADS` も） |
 | `NCCL_LIB` | `FNX_RCCL_LIB`（`none` = 探さない） |
+| `HOST_RAM_BW` | engine env ではなく launcher と solver が読む（`--host-ram-bw`）。L3 読みの見積もりだけを変える |
 | `WAIT_MODE` / `HOT_US` / `PARK_MS` / `IDLE_US` / `SPIN_PAUSES` / `SPIN_SLEEP_MS` / `WATCHDOG_S` | `FNX_TP_*` の同名 |
 | `LOG` / `EXE` / `BUILD_DIR` / `RUN_JSON` / `DRAFTING` / `LAYER_SPLIT` / `VISION` | launcher か run config 側で使う（engine env ではない） |
 
@@ -167,7 +353,8 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 | 3 枚目を L2 に（`nvidia-smi` の index） | `FNX_L2_GPU` | 未設定 = L2 なし |
 | L2 枠の厚み・デスクトップ予約 | `FNX_L2_GIB` / `FNX_L2_RESERVE_GIB` | 8.0 / 2.0 GiB |
 | L2 selftest・充填量 | `FNX_L2_SELFTEST` / `FNX_L2_FILL_MIB` | on / 自動 |
-| Prefill の加算項を L2 で演算 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1（L2 有効時）/ 1 |
+| Prefill の加算項を L2 で演算 | `FNX_L2_PF` / `FNX_L2_PF_STREAM` | 1（L2 有効時）/ 1。`FNX_L2_PF` は `0` = off、`1` = フルブースター、**`2` = resident-only**（Host ストリーミング枠 0 B、arena 常駐分のみ演算）。`2` では `FNX_L2_PF_STREAM` を読み替えず自動で off（`l2_offload.hpp:40`） |
+| arena 常駐 expert を Host RAM を経ずに L2 へ | `FNX_L2_DIRECT_LOAD` | 0（1 = ロード前に arena を確保・常駐 plan を確定し、pinned バウンス 1 expert ぶん経由で直接 arena へ。`ec_host_gu/dn` と `cpu_host_gu/dn` は `nullptr` のまま。前提が崩れると 1 行出して通常ロードへ） |
 | streamed slot の数（重複化） | `FNX_L2_PF_PIPE` | 4（0・1 で 2 枠） |
 | slot 1 枠の厚み（床） | `FNX_L2_PF_STAGE_MIB` | 320 MiB（実枠は空き VRAM から自動引き上げ） |
 | addend リング深さ・tier 1 job 行数 | `FNX_L2_PF_RING` / `FNX_L2_PF_ROWS` | 2 / 0 = 上限なし |
@@ -175,11 +362,60 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 | 加算項を f16 行で返す（0 で fp32） | `FNX_L2_PF_FP16` | 1 |
 | card 0 の行 mark を router 前へ | `FNX_L2_PF_EARLY_IN` | 1 |
 | Decode の arena 分を L2 で演算 | `FNX_L2_DEC` | 1（L2 有効時）/ L2 off では未 export |
+| host 側 MoE worker（tier の decode worker が開く外側） | `FNX_CPU_MOE` / `--cpu-moe` | 未設定 = 上流既定（off）。tier の decode worker はこの gate の **内側** で開く（`engine/src/split/src/engine.cu:434` の中に `engine/src/split/src/engine.cu:657`）ため、`--l2-gpu` 指定 ＋ `--l2-dec 1` では `run.sh` が自動で `1` を export します（`scripts/tp/run.sh:836`、plan 表示にも理由が出る）。`--cpu-moe 0` を明示すると arena 分は silently 答えません |
 | Decode の L2 hit 統計 | `FNX_L2_DEC_STATS` | 0 |
 | 1 window が L2 へ送る pick 上限（撤退ノブ） | `FNX_L2_DEC_MAX` | 0 = 上限なし |
 | arena 常駐 expert の host 原本を返却 | `FNX_L2_DROP_HOST` | 0（1 = arena 常駐 expert の page-locked 原本をロード後に返却、2 は 1軍 swap slot を持つ arena 常駐分も返す。arena / `FNX_L2_PF` / `FNX_L2_DEC` / 両 card の表が揃わなければ警告して off） |
 | L2 アレーナの動的入替 | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
 | L2 側の内訳を 1 pass 1 行 | `FNX_L2_PF_TIMING` | 0（off のあいだ計装 overhead なし） |
+
+### `L2_PF = 2`（resident-only Prefill）と `L2_DIRECT_LOAD`
+
+**どんな箱のためのものか。** L2 の PCIe が L1 より細い構成（5070 L1 Gen5x16 + 2080 Ti L2 Gen3x4 など）では、
+Prefill の重みを Host から L2 へ流す往復が演算の節約を上回ります。`FNX_L2_PF=2` は「流す側」を最初から
+0 B にしたモードです。
+
+- L2 は **自前 arena に常駐する expert だけ**を計算して加算項を返す。長文・短文・末尾端数のどの pass でも
+  常駐専用のプランを使い続ける（`engine/src/split/src/prefill.cu:1537` と、`dropped` のときの再プラン
+  `engine/src/split/src/prefill.cu:1542` がその入口）
+- Host に残った expert の加算項は **L1 が自前の PCIe で `stage_in`** して計算する
+- streamed slot（従来 320 MiB × 4 の枠）を確保しないので、その分がそのまま arena の expert になる
+  （`engine/src/split/src/l2_offload.cu:1921-1930`）
+
+同じ expert が二重に足される・誰も足さない・未初期化の addend を読む、という事故は、layer × expert の粒度で
+「① L1 常駐」「② L2 常駐（arena）」「③ L1 が Host からステージ」のちょうど 1 つに属ことで防ぎます。host 原本の
+無い expert を L1 側が読み違えないことは `FNX_L2_DROP_HOST` の `gone` 表が裏取りします
+（`engine/src/split/src/l2_offload.cu:2457-2467`）。
+
+**`FNX_L2_DIRECT_LOAD=1`（既定 off）。** arena 常駐分の expert を、ロード中に **Host の page-locked RAM へ一度も
+乗せず**、再利用の pinned バウンス（この layer の expert 1 つぶん）経由でそのまま L2 アリーナへ書き込みます
+（`engine/src/split/src/model.cpp:1042-1049` と `engine/src/split/src/model.cpp:1078-1092`）。78 GB 級 MoE を
+61 GiB RAM の箱で載せるためのスイッチで、 arena も常駐 plan も **Host pinned を確保する前**に確定します
+（`engine/src/split/src/l2_offload.cu:1812` を `engine/src/split/src/model.cpp:2002-2017` から呼ぶ）。Host RAM の
+見積りからもその分は最初除外され、内訳が 1 行出ます:
+
+```
+fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on card 1 (NVIDIA GeForce RTX 2080 Ti), Host_RAM_experts = 26.28 GiB (6144 experts never page-locked, 17024 still in RAM)
+```
+
+前提が成立しない（L2 が初期化できない・plan が組めない・ファイルの寸法が plan と違う）場合は 1 行出して
+通常のロードへ戻ります。`L2_PF = 1`（streaming）は Prefill 中に host 原本を実際に読むので **組み合わせても
+常駐分だけ**が直接配置になり、streaming 分は従来どおり page-locked に残ります。`L2_PF = 2` ＋ `L2_DEC = 1`
+なら常駐分の host 原本は Prefill でも Decode でも読まれないため、`L2_DROP_HOST=1|2` の前提と同じ意味になります。
+
+`L2_DYN = 2` と `L2_2Q` は **host に残った分だけ**の入替なので、直接配置した行（`ec_host_* = nullptr`）を
+対象外にしたまま従来どおり動きます。返却済みの host 原本を復活させないことも確認しています
+（`engine/src/split/src/l2_offload.cu:2590-2598`）。
+
+**おまけに `FNX_CPU_MOE`（tier が Decode に答えるための worker）。** `FNX_L2_DEC=1` は arena 常駐分の演算を tier
+へ渡しますが、tier 側の worker は host 側 MoE worker を開く gate の **内側** で起動します（gate が
+`engine/src/split/src/engine.cu:434`、その中が `engine/src/split/src/engine.cu:657`）。したがって `FNX_CPU_MOE` が
+立っていないと、`--l2-dec 1` を指定しても arena 分は毎ラウンド **無言で答えません**。`FNX_L2_DIRECT_LOAD=1` を
+組み合わせると host 原本が無いので、最初の window がそれを踏んで `illegal memory access` になります。よって
+`run.sh` は `--l2-gpu` 指定 ＋ `--l2-dec 1` で自動に `FNX_CPU_MOE=1` を export し（plan 表示に理由が出るので、
+engine 既定との差はそこで読めます）、`--cpu-moe 0` を明示したまま direct load を要求した組み合せは **`rc 66`** で
+起動前に止めます（`--force` は direct load を off にして起動し、decode 側は warn だけ通します）。`L2_GPU` の無い
+素朴な起動では従来どおり `FNX_CPU_MOE` を一切 export せず、上流の既定は無変更です。
 
 ### Phase 9: kernel 側の共有
 
@@ -325,26 +561,26 @@ Decode 平均の差は 0.17 tok/s でほぼ同じです。`L2_2Q=1` は publish 
 
 ## 診断ログの読み方
 
-2Q の周期ログ（`engine/src/split/src/l2_offload.cu:390-393`）:
+2Q の周期ログ（`engine/src/split/src/l2_offload.cu:488-491`）:
 
 ```
 fnx: l2: 2q: rounds=600 staged=2140 committed=2096 deferred=44 no_land=38 no_frame=12 no_piece=4 no_post=0 bad=0 commit_us=0/1 verify_us=3/9 verify=off
 ```
 
 - `no_frame` / `no_land` / `no_piece` / `no_post` は「提案が取引にならなかった理由」を分けた計数です
-  （`engine/src/split/src/l2_offload.cu:327-333`）。`no_frame` は K 枠が埋まっていた分（delay 1 なので 2 round
+  （`engine/src/split/src/l2_offload.cu:414-418`）。`no_frame` は K 枠が埋まっていた分（delay 1 なので 2 round
   で最大 2K）、`no_land` は pinned 行が足りなかった分、`no_piece` は host 側が expert を記述できなかった分、
   `no_post` はコピーが失敗した分です。
 - `commit_us` は **検証を含まない発布路だけ**、`verify_us` は `FNX_L2_2Q_VERIFY` の畳み込みだけを表します
-  （`engine/src/split/src/l2_offload.cu:331-332`）。`avg/max` の形で出るので、本番（`VERIFY=0`）の純粋なコストは
+  （`engine/src/split/src/l2_offload.cu:419-420`）。`avg/max` の形で出るので、本番（`VERIFY=0`）の純粋なコストは
   `commit_us` だけを見れば分かります。
 - `bad` が 1 以上になったら、その byte が不一致だったことを 1 行出して、以降の run では 2Q を諦めます
   （`fnx: l2: 2q: off: ...`）。
 
 `FNX_L2_2Q_VERIFY=1` のあいだは、照合に加えて **card が読む expert 表そのもの**の監査行が出ます。起動時
 （`arm()`）に 1 枚、その後は 200 ラウンドごとに 1 枚で、静止境界でカードを 1 回待つので `verify_us` 側の
-コストに計上されます（`engine/src/split/src/l2_offload.cu:874` と
-`engine/src/split/src/l2_offload.cu:1653-1660`、監査本体は `engine/src/split/src/l2_offload.cu:458`）。
+コストに計上されます（`engine/src/split/src/l2_offload.cu:955-958` と
+`engine/src/split/src/l2_offload.cu:1737-1742`、監査本体は `engine/src/split/src/l2_offload.cu:542`）。
 
 ```
 fnx: l2: 2q: audit: card 0 entries=8192 free=256 bytes=96.5 MiB overlap=0 bad_size=0 free_list_bad=0 exempt=0 new_bad=0 audit_us=1180 (at arm)
@@ -354,14 +590,14 @@ fnx: l2: 2q: audit: card 0 entries=8192 free=312 bytes=96.5 MiB overlap=0 bad_si
 - `entries` / `free` / `bytes` は pinned 行の台帳の大きさです。`overlap` は 1 つの住所を 2 枚の entry が
   主張している件数、`bad_size` はこの model が頼り得る寸法と合わない entry、`free_list_bad` は free list の
   二重登録・存在しない index・使用済みへの登録をまとめた数です
-  （`engine/src/split/src/l2_offload.cu:517-545`）。
-- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:443-448`）。gate/up と down が片方だけ場所を
+  （`engine/src/split/src/l2_offload.cu:601-636`）。
+- expert 側は 4 規則です（`engine/src/split/src/l2_offload.cu:523-535`）。gate/up と down が片方だけ場所を
   名乗っていないか、L1 slot を持つ expert の住所が **その slot の行そのもの**か、down が gate/up に定義済みの
   offset だけ後ろで始まっているか、slot / arena / pinned のどれにも居ない expert が無いか。slot 番号は全 pool
   通算で `pool[p]` は pool ごとの独立配列です（読む場所は `pool[p] + (slot - s0[p]) * slot_bytes[p]`、
   `engine/src/split/src/kernels.cu:1868`）。なので同じ pool 内の別行を指していると弾けます。
 - `exempt` は `arm()` の初回監査（末尾が ` (at arm)` の行）が元から持っていた例外で、model 自身の並びなので
-  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:453-457`）。正しく検査できていれば 0 です
+  以降の監査はそれを数えません（`engine/src/split/src/l2_offload.cu:537-541`）。正しく検査できていれば 0 です
   （0 でない数はその時点で検査側の窓の取り違えなので、`new_bad` を信じる前に疑ってください）。以降で
   `new_bad` が増えたら、
   説明のつかない住所が新しく出たという意味です。1 行出て、2Q は publish せずに降ります
@@ -390,9 +626,16 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
 - **NCCL が無いと言われる**: `pip install nvidia-nccl-cu12` か conda の `nccl`、または自前の
   `libnccl.so.2` を `STRATA_TP_NCCL_LIB=/path/to/libnccl.so.2` で指します。探させたくないときは
   `NCCL_LIB = none`（engine が自分で dlopen します）。
-- **VRAM 不足（`rc 61`）**: `VRAM_RESERVE` を下げるか、`DYN_DRAFT_M` を 49152 / 32768 へ下げます。
-  `L2_GIB` / `L2_RESERVE_GIB` で 3 枚目の取り分も調整できます。`run.sh --check` が card ごとの空きを実測して
-  1 行で出します。
+- **VRAM 不足（`rc 61`）**: 検査は役割ごとに別枠です。`GPUS` の pool の card は `VRAM_RESERVE`、tier card は
+  `L2_RESERVE_GIB` + arena 余白 0.5 GiB（未指定なら 2.5 GiB）と比べるので、10 GiB 超の予約を課された 1 枚 L1 の
+  となりに 12 GB の tier があっても tier は L1 の予約で止まりません（`scripts/tp/run.sh:723`）。それでも止まるなら
+  `VRAM_RESERVE` を下げるか、`DYN_DRAFT_M` を 49152 / 32768 へ下げます。`L2_GIB` / `L2_RESERVE_GIB` で 3 枚目の
+  取り分も調整できます。`run.sh --check` が card ごとの空きを実測して 1 行で出します。
+- **メモリ上限が止まる（`rc 62`）**: 見るのは「free が足りない」ことではなく **上限から engine に残る枠**
+  （`min(MemAvailable, MEM_CAP_GIB - (MemTotal - MemAvailable))`）です。61 GiB の箱で `MemAvailable = 51 GiB`
+  なら `MEM_CAP_GIB = 55` から 45 GiB 残るのでそのまま起動し、`MEM_CAP_GIB = 64` のように搭載 RAM を越えた
+  指定だけ typo として止まります。本番 server が RAM を握っている最中に既定 cap で止まるのは正常なので、
+  空けるか上限を上げたうえで `run.sh --check` の `allowance` 行で確かめてください。
 - **`Xid 13 (Out Of Range Address)`**: GPU 側が出す例外印字で、2Q を on にした長時間の実運用で 1 回観測して
   います（Phase 10 の節の実測記録）。第一の手当は `L2_2Q` を消すことです（既定に戻す）。on のまま切り分けたい
   ときは `--l2-2q-verify 1` を添えて走り、`bad=0` と `commit_us < 1 ms`、そして監査行の `new_bad` /
@@ -437,7 +680,9 @@ cmake --build build-tp --target strata-split-2 -j 12
 
 `ninja` が無い箱では generator は `Unix Makefiles` を自動選択します。`STRATA_SPLIT_ARCH` は触る card の
 **最古**の capability、`STRATA_SPLIT_FAT_ARCHS` が残りの capability で、これ 1 本の実行ファイルを全 card が
-native に動きます（PTX JIT なし）。`STRATA_SPLIT_CARDS` は 2 / 3 / 4 / 6 / 8 のいずれかです。
+native に動きます（PTX JIT なし）。`STRATA_SPLIT_CARDS` は 1 / 2 / 3 / 4 / 6 / 8 のいずれかです。
+`1` は `strata-split-1`（1 枚 L1 + ブースター）で、ring も collective も生成されません。1 枚 L1 の箱では
+`-DSTRATA_SPLIT_CARDS=1` と `--target strata-split-1` の組になります（`install.sh --mode l1+booster` がそのまま組みます）。
 
 `engine/strata-split-*-sm75`（各 116 MB）は GitHub の 100 MB 制限を超えるため **git 管理外**（`.gitignore`）です。
 clone 直後のツリーには無いので、`install.sh` のビルドか `--deploy` が配置代わりになります。
@@ -445,8 +690,10 @@ clone 直後のツリーには無いので、`install.sh` のビルドか `--dep
 ## 変更の所在
 
 - `scripts/tp/tp_common.sh` - GPU / NCCL / cgroup / メモリの共通解決（`tp_find_nccl()` は `NCCL_LIB=none` で探索を切れる）
+  - 帯域と役割: `tp_pcie_chain()` / `tp_pcie_eff()`（card 自身の `max_link_*` と**上位 bridge のそれを別々に最小化**して実効 PCIe）、`tp_pcie_rows()` / `tp_pcie_sysfix()` / `tp_pcie_label()`（gen・幅 → GB/s と `slot-limited` 表示）、`tp_mem_bw_rows()`（`libcuda.so.1` の属性のみで VRAM 帯域）、`tp_role_rows()` / `tp_role_units()` / `tp_score_of()` / `tp_pick()` / `tp_role_plan()`（**メモリ帯域優先**のグループ score・モード選択・`L2_PF` 自動・容量床ガード）、`tp_vram_reserve_gib()`（枚数と **decode pool 最小 card** からの予約量。solver と同一値）、`tp_sys_mem_mib()`（`nvidia-smi` がメモリを `[N/A]` で返す UMA が落ちる `/proc/meminfo` の答え）、`tp_host_ram_bw_gbs()` / `tp_host_ram_bw_dimm()`（machine RAM 実効帯域を DIMM 表 → SoC 名 → `uname -m` で推定）、`tp_jobs_auto()`（空き RAM 基準の並列数）、`tp_resolve_model()`（`--model <dir>` の分割 GGUF 解決）
 - `scripts/tp/install.sh` - 診断・`strata-tp.conf` 生成・cmake 組み立て・venv・`--deploy`
 - `scripts/tp/run.sh` - 優先順位解決・事前検査・cgroup・run config 生成・サーバー起動
+- `scripts/tp/run.sh --print-systemd` - `systemd --user` の unit 雛形を stdout へ（登録・起動・ファイル書き込みなし）
 - `scripts/tp/strata-tp.conf.example` - 全ノブの説明付き雛形
 - `engine/src/split/src/l2_offload.{hpp,cu}` - L2 arena・pinned 段・selftest・Phase 10 の 2Q（`q2` namespace）
 - `engine/src/split/src/l2_pf.{hpp,cu}` - Prefill の L2 演算（resident / streamed tier、slot 重複化とその同期不変条件）
@@ -455,6 +702,7 @@ clone 直後のツリーには無いので、`install.sh` のビルドか `--dep
 - `engine/src/split/src/engine_common.cu` - `dyn_draft` の起動時組み立てと静止境界での swap
 - `engine/src/split/src/prefill.cu` - 0 重みマスク・加算項の受け渡し・パス進行・プロンプト形状の観測
 - `engine/src/split/src/moe.cuh` / `hc.cuh` / `kernels.cu` - Phase 9 の共有・16 byte 語・q/k/v gate（既存実体は無変更）
+  - 1 枚構成: `engine/src/split/CMakeLists.txt` の許可リストと `strata-split-1` ターゲット、`kernels.cu` の `k_att_own` / `k_ring_local`（`#if FNX_NCARD == 1` のときだけ生成される。2 枚以上の生成コードとレジスタは 1 ビットも変わらない）、`engine.cu` の ring 結線を `if constexpr (NCARD > 1)` で囲み、`card_split.hpp` / `model.hpp` / `card_check.hpp` / `prefill.cu` / `l2_dec.cu` / `l2_offload.cu` の budget・添字・`Pend` 初期化を 1 枚基準へ
 - `engine/src/tpopt/` - 待機ガード（`WaitGuard`）・ペア同期
 - `engine/src/split/src/hip/rccl_dl.hpp` - dlopen 候補を汎用名のみへ（自前 NCCL は `FNX_RCCL_LIB`）
 - `terminal/serve/server.py` と `terminal/tools/dyn_draft_meta.py` - tokenizer から語彙分類メタを 1 回生成（`FNX_DYN_DRAFT` が 0 のときは environment を触らない）

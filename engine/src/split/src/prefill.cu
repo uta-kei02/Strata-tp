@@ -309,13 +309,18 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 }  // namespace
 
 // ---------------------------------------------------------------- per-card buffers
+// (tp-opt) NCARD == 1: one card, so the exchange has no senders at all. The ring's per-sender arrays keep a real
+// dimension of one (a zero-length array is not standard C++); every loop over the senders runs NCARD - 1 == 0 times and
+// pf_ring() returns before touching them, so the extra slot is never read. NCARD >= 2 gives NC_LINK == NCARD - 1: the
+// same arrays, byte for byte.
+constexpr int NC_LINK = NCARD > 1 ? NCARD - 1 : 1;
 // the chunk sums on the copy engines: f16 rows (parts of the chunk's rows, one a card), two sets by the sum's parity,
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
-    __half *din[NCARD - 1][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
-    __half *nin[NCARD - 1][2], *nag[2];
+    __half *send, *in[NC_LINK][2], *ag[2];   // in, ag: host memory, written by the previous card
+    __half *din[NC_LINK][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
+    __half *nin[NC_LINK][2], *nag[2];
     unsigned *flags, *nflags;
     __half* pag[NCARD][2];   // every card's gathered rows and flags (the direct gather writes to all of them)
     unsigned* pflags[NCARD];
@@ -748,6 +753,10 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool own_out = false) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C, m->add, m->add_h);
+    if constexpr (NCARD == 1) {   // one card: the addend above is the whole sum - no ring, no peer, no libnccl
+        ckc(cudaGetLastError(), "ring");
+        return;
+    }
 #if 1
     if (p.rccl) {
         const RcclApi& api = *(const RcclApi*) p.rc_api;
@@ -1256,7 +1265,8 @@ void Engine::prefill_alloc() {
             own_event(r.fence_ev);
         }
         { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
-        r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
+        // one card has no plan to make (pf_ring_plan() describes hops between cards); pf_ring_run() is never reached
+        r.plan = NCARD == 1 ? std::vector<PfRingOp>{} : (r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c));
     }
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);

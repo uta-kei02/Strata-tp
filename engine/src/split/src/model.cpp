@@ -893,6 +893,21 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
+    // FNX_L2_DIRECT_LOAD: preplan() may already hold the tier's arena and name the experts that belong on it, decided
+    // before this loader pinned a byte of host RAM. When it did, this card writes its own slice of those experts
+    // straight into the arena - through one small page-locked bounce it hands back at the end of the layer - and they
+    // get no host original at all. That is the same table FNX_L2_DROP_HOST leaves behind when it frees one, so
+    // l2_dec, l2_pf, FNX_L2_DYN, FNX_L2_2Q and audit_tables read one plan and not two.
+    const l2::PrePlan& pp = l2::preplan_ctx();
+    bool direct = false;
+    int my_t = -1;
+    for (int t = 0; t < NCARD; ++t)
+        if (pp.card_dev.size() == (size_t) NCARD && pp.card_dev[(size_t) t] == c.dev) my_t = t;
+    if (pp.ok && pp.arena != nullptr && pp.dev != c.dev && my_t >= 0 && !store && !arena_score && host_experts &&
+        !resident.empty() && g_layer_exp_sizes.size() == (size_t) NL && pp.at.size() == (size_t) NL * NEXP &&
+        pp.dir.size() == (size_t) NL * NEXP && pp.pre.size() == (size_t) NL * NCARD && pp.need_l.size() == (size_t) NL &&
+        pp.sec.size() == (size_t) NCARD && pp.copied.size() == (size_t) NCARD)
+        direct = true;
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
@@ -950,36 +965,17 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
             ExpertCache& ec = c.ec;
             if (l == 0) {
-                std::vector<std::pair<size_t, size_t>> psizes;
-                const size_t ff_slice = (size_t) (c.ff1 - c.ff0);
-                for (int ll = 0; ll < NL; ++ll) {
-                    const std::pair<size_t, size_t> s{
-                        g_layer_exp_sizes[(size_t) ll].first * ff_slice / FF,
-                        g_layer_exp_sizes[(size_t) ll].second * ff_slice / FF
-                    };
-                    auto it = std::find(psizes.begin(), psizes.end(), s);
-                    if (it == psizes.end()) {
-                        psizes.push_back(s);
-                        it = psizes.end() - 1;
-                    }
-                    ec.pool_of[ll] = (int) (it - psizes.begin());
-                }
-                ec.n_pools = (int) psizes.size();
+                // the same first-seen pooling ec_pool_geometry() gives l2_offload's pre-plan, so the loader's pools and
+                // the arena rows the plan sized cannot drift apart by how the two of them group equal expert sizes
+                if (!ec_pool_geometry(resident, (size_t) (c.ff1 - c.ff0), g_layer_exp_sizes, ec.pool_of, ec.n_pools, ec.s0,
+                                      ec.n, ec.dn_off, ec.slot_bytes))
+                    throw std::runtime_error("expert cache: more than " + std::to_string(EC_POOLS) + " expert sizes");
                 int total_s = 0;
                 for (int p = 0; p < ec.n_pools; ++p) {
-                    ec.s0[p] = total_s;
-                    int cnt = 0;
-                    for (int ll = 0; ll < NL; ++ll)
-                        if (ec.pool_of[ll] == p)
-                            for (int ee = 0; ee < NEXP; ++ee)
-                                if (resident[(size_t) ll][(size_t) ee]) ++cnt;
-                    ec.n[p] = cnt;
-                    total_s += cnt;
-                    ec.dn_off[p] = psizes[(size_t) p].first;
-                    ec.slot_bytes[p] = psizes[(size_t) p].first + psizes[(size_t) p].second;
                     ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: direct vram pool");
                     c.expert_mem.push_back(ec.pool[p]);
                     c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
+                    total_s += ec.n[p];
                 }
                 ec.n_slots = total_s;
             }
@@ -991,11 +987,45 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                         if (resident[(size_t) ll][(size_t) ee]) ++slot_in_p;
             const int immortal_lim = ec.n[p] > swap_slots ? (ec.n[p] - swap_slots) : 0;
             int need_host = 0;
+            int ndirect = 0;
+            // A direct row has to be exactly what the plan sized, or the plan cannot hold for this layer any more:
+            // expert_rows2 / expert_cols cut these strides from the file and the plan cut them from the file too, so a
+            // disagreement means this is not the file the plan was made from, or the arena is smaller than it was told.
+            bool lay_direct = direct;
+            if (lay_direct) {
+                const size_t gs = w.gu_e_stride, ds = w.down_e_stride;
+                const size_t pool_dn = p >= 0 && p < EC_POOLS ? ec.dn_off[p] : 0;
+                const size_t pool_slot = p >= 0 && p < EC_POOLS ? ec.slot_bytes[p] : 0;
+                bool bad = gs == 0 || ds == 0 || p < 0 || p >= ec.n_pools || pool_dn != gs || pool_slot != gs + ds;
+                for (int e = 0; !bad && e < NEXP; ++e) {
+                    const size_t i = (size_t) l * NEXP + (size_t) e;
+                    if (!pp.dir[i]) continue;
+                    if (pp.at[i] < 0) { bad = true; break; }
+                    const size_t off = (size_t) pp.at[i] + pp.pre[(size_t) l * NCARD + (size_t) my_t];
+                    if (off + gs + ds > pp.arena_bytes) bad = true;
+                }
+                if (bad) {
+                    if (NCARD >= 2)
+                        // With two cards or more the other loader thread is filling this very plan right now, and two
+                        // threads may not trim it between them: bytes one card placed where the other no longer looks
+                        // would live in neither VRAM the cards own nor page-locked RAM. Stop the load instead.
+                        throw std::runtime_error("fnx: card " + std::to_string(c.dev) + " layer " + std::to_string(l) +
+                                                 " is not the expert FNX_L2_DIRECT_LOAD planned: " + std::to_string(gs) + " + " +
+                                                 std::to_string(ds) + " bytes, the plan sized " + std::to_string(pool_dn) + " + " +
+                                                 std::to_string(pool_slot));
+                    std::fprintf(stderr, "fnx: card %d layer %d leaves FNX_L2_DIRECT_LOAD: this expert is %zu + %zu bytes, the plan sized %zu + %zu\n",
+                                 c.dev, l, gs, ds, pool_dn, pool_slot);
+                    l2::preplan_trim_from(l, "a layer whose expert bytes are not what the plan sized");
+                    lay_direct = false;
+                }
+            }
             int sim_slot = slot_in_p;
             for (int e = 0; e < NEXP; ++e) {
                 if (resident[(size_t) l][(size_t) e]) {
                     if (sim_slot >= immortal_lim) ++need_host;
                     ++sim_slot;
+                } else if (lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e]) {
+                    ++ndirect;   // the tier answers this one: it never needs a page-locked original
                 } else {
                     ++need_host;
                 }
@@ -1009,6 +1039,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 ck(cudaHostGetDevicePointer((void**) &d_mapped, (void*) h_block, 0), "direct loader: mapped ptr");
                 c.host_bytes += h_bytes;
             }
+            // The direct rows share one reused block instead: as large as a single expert of this layer, page-locked so
+            // the card reads it at full speed, and gone before the next layer starts. Never counted in c.host_bytes -
+            // that number is what stays pinned for the run, and this does not.
+            char* bounce = nullptr;
+            double dsec = 0.0;
+            size_t dcopied = 0;
+            if (ndirect > 0)
+                ck(cudaHostAlloc((void**) &bounce, exp_b, cudaHostAllocPortable), "direct loader: tier bounce");
             if (c.cpu_host_gu.size() < (size_t) NL * NEXP) {
                 c.cpu_host_gu.resize((size_t) NL * NEXP, nullptr);
                 c.cpu_host_dn.resize((size_t) NL * NEXP, nullptr);
@@ -1037,6 +1075,27 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     }
                     ++slot_in_p;
                 } else {
+                    if (lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e]) {
+                        // the tier's row, at this card's slice of it: the same pre[] l2_dec and FNX_L2_DYN index with
+                        char* dst = pp.arena + (size_t) pp.at[(size_t) l * NEXP + (size_t) e] +
+                                    pp.pre[(size_t) l * NCARD + (size_t) my_t];
+                        ck(cudaMemcpyAsync(bounce, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0),
+                           "direct loader: tier bounce gu");
+                        ck(cudaMemcpyAsync(bounce + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0),
+                           "direct loader: tier bounce dn");
+                        ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: tier bounce sync");
+                        ck(cudaSetDevice(pp.dev), "direct loader: tier device");
+                        const auto tbeg = std::chrono::steady_clock::now();
+                        const cudaError_t err = cudaMemcpy(dst, bounce, w.gu_e_stride + w.down_e_stride, cudaMemcpyHostToDevice);
+                        const auto tend = std::chrono::steady_clock::now();
+                        ck(cudaSetDevice(c.dev), "direct loader: own device");
+                        ck(err, "direct loader: place on the tier");
+                        dsec += std::chrono::duration<double>(tend - tbeg).count();
+                        dcopied += w.gu_e_stride + w.down_e_stride;
+                        // hgu[i] / hdn[i] and both cpu_host entries stay null on every card, which is what a dropped
+                        // expert looks like to every reader: the tier answers it, nobody is holding it host-side
+                        continue;
+                    }
                     char* dst_h = h_block + (size_t) h_idx * exp_b;
                     char* dst_d = d_mapped + (size_t) h_idx * exp_b;
                     ++h_idx;
@@ -1049,6 +1108,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 }
             }
             ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: sync (cudaStream_t)0");
+            if (bounce) {
+                ck(cudaFreeHost(bounce), "direct loader: free tier bounce");
+                // one element per card, so the cards' threads never touch the same one while they load in parallel
+                l2::preplan_mutable().sec[(size_t) my_t] += dsec;
+                l2::preplan_mutable().copied[(size_t) my_t] += dcopied;
+            }
             ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
             ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
             c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
@@ -1422,6 +1487,46 @@ std::shared_ptr<dd::Policy> mtp_dyn(const Model& m, std::vector<int>& vocab, std
 }
 
 }  // namespace
+
+// One card's pool geometry, from the file's sizes rather than from tensors. The loader below used to inline this
+// (rev.15 direct loader); l2_offload needs the same numbers before any tensor exists, so it is a function now and
+// both callers get the same first-seen pooling rule expert_cache() derives from LayerW's strides.
+// model.hpp declares it and l2_offload calls it before a single tensor of this model exists, so the definition
+// keeps external linkage and lives outside the anonymous namespace above.
+bool ec_pool_geometry(const std::vector<std::vector<char>>& resident, size_t ff_slice,
+                      const std::vector<std::pair<size_t, size_t>>& layer_exp_sizes, int pool_of[NL], int& n_pools,
+                      int s0[EC_POOLS], int n[EC_POOLS], size_t dn_off[EC_POOLS], size_t slot_bytes[EC_POOLS]) {
+    if (layer_exp_sizes.size() != (size_t) NL || resident.size() != (size_t) NL) return false;
+    std::vector<std::pair<size_t, size_t>> psizes;
+    for (int ll = 0; ll < NL; ++ll) {
+        const std::pair<size_t, size_t> s{
+            layer_exp_sizes[(size_t) ll].first * ff_slice / FF,
+            layer_exp_sizes[(size_t) ll].second * ff_slice / FF
+        };
+        auto it = std::find(psizes.begin(), psizes.end(), s);
+        if (it == psizes.end()) {
+            if (psizes.size() == (size_t) EC_POOLS) return false;
+            psizes.push_back(s);
+            it = psizes.end() - 1;
+        }
+        pool_of[ll] = (int) (it - psizes.begin());
+    }
+    n_pools = (int) psizes.size();
+    int total_s = 0;
+    for (int p = 0; p < n_pools; ++p) {
+        s0[p] = total_s;
+        int cnt = 0;
+        for (int ll = 0; ll < NL; ++ll)
+            if (pool_of[ll] == p)
+                for (int ee = 0; ee < NEXP; ++ee)
+                    if (resident[(size_t) ll][(size_t) ee]) ++cnt;
+        n[p] = cnt;
+        total_s += cnt;
+        dn_off[p] = psizes[(size_t) p].first;
+        slot_bytes[p] = psizes[(size_t) p].first + psizes[(size_t) p].second;
+    }
+    return true;
+}
 
 #if FNX_27B
 // the 27B's draft head: this card's rows of output.weight for its share of the draft vocabulary (the layer itself came
@@ -1889,6 +1994,27 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // 8000 is up, 149 MiB right after it stops) and the index/metadata that comes with it adds 2.18 GiB more
         // (8000: Host_RAM_experts 21.36 vs host_pinned 11.77 GiB/card x 2).
         plan_host_experts_gib = (double) (total_exp_b - cur_vram_b) / (double) (1ULL << 30);
+        // FNX_L2_DIRECT_LOAD: ask the tier now, at the one moment the L1 plan is final and no host byte is pinned yet.
+        // Whatever it takes onto its arena never becomes a page-locked host original, so the host plan below must stop
+        // counting those bytes - otherwise a 12 GiB card beside a 22 GiB one plans 26 GiB of RAM it will never touch
+        // and the ceiling refuses a load that would have fitted. The arena itself is allocated here, by preplan().
+        // A plan that cannot be made costs one line and changes nothing else: the loader pins what it always pinned.
+        if (l2::direct_load_on() != 0 && !arena && !resident.empty() && g_layer_exp_sizes.size() == (size_t) NL) {
+            l2::preplan(*this, resident, score, g_layer_exp_sizes);
+            const l2::PrePlan& pp = l2::preplan_ctx();
+            if (pp.ok && pp.direct_bytes > 0) {
+                plan_host_experts_gib -= (double) pp.direct_bytes / (double) (1ULL << 30);
+                int still = 0;
+                for (int l = 0; l < NL; ++l)
+                    for (int e = 0; e < NEXP; ++e)
+                        if (!resident[(size_t) l][(size_t) e] && !pp.dir[(size_t) l * NEXP + (size_t) e]) ++still;
+                std::fprintf(stderr,
+                             "fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = %.2f GiB, VRAM L2 (direct) = %.2f GiB on card %d (%s), "
+                             "Host_RAM_experts = %.2f GiB (%d experts never page-locked, %d still in RAM)%c",
+                             (double) cur_vram_b / (double) (1ULL << 30), (double) pp.direct_bytes / (double) (1ULL << 30), pp.dev,
+                             pp.name.c_str(), plan_host_experts_gib, pp.direct_experts, still, 10);
+            }
+        }
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();

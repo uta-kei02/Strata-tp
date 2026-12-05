@@ -5,14 +5,31 @@
 # A line whose value is commented out is "not set", which is not the same as setting it to empty: unset knobs
 # are never exported, so the engine keeps its own code default and an ordinary run stays an upstream run.
 # Numbers only where a number is asked for. A "#" at the start of a line, and " # ..." after a value, are comments.
+#
+# The knobs below are the ones of app 0.2.24 / engine 0.1.72. install.sh writes a copy of this file for your box:
+# it measures the memory bandwidth of every card and the PCIe path each one really has (the slot and the bridge
+# above the card count, not just what the card answers), and then a solver (scripts/tp/tp_solver.py) places the
+# cards: free VRAM with the MTP head included, the links between cards, a shared PEX uplink and shared-memory
+# cards (DGX Spark GB10, Jetson AGX Thor) are hard rules, and what survives is scored on five axes - the memory
+# bandwidth of the decoding pool first, because decoding reads the weights out once per token, then the tier link,
+# then what the back channel would cost (no tier swap is free behind a thin link), and last how fast THIS box reads
+# its own RAM: an expert that lands on no card is streamed out of it once per decode round, so a 2-channel DDR4
+# board is planned to keep more of the model on the cards than a DDR5 one would (HOST_RAM_BW below). A
+# shared-memory card answers its memory through the same sockets as the host, so nvidia-smi may have nothing to
+# report there; the probe then reads /proc/meminfo instead of giving up on the box. install.sh fills in what it
+# decided (--preset upstream leaves every optional line commented out instead, which is the upstream run on the
+# same hardware).
 
 # ---------------------------------------------------------------- the mix that has run longest (recommended)
 #   MOE_WSHARE = 1                     Phase 9: decode one expert weight block once per window
 #   DYN_DRAFT  = 1 with DYN_DRAFT_M = 98304  the draft frame follows the language while it answers
-#   FNX_L2_DYN = 2                     swap the L2 arena at the pass boundary. There is NO conf key and no
-#                                      run.sh flag for it: export FNX_L2_DYN=2 in the shell that starts
-#                                      scripts/tp/run.sh, which passes the environment through untouched.
+#   L2_DYN     = 2                     swap the L2 arena at the pass boundary -> FNX_L2_DYN (the L2 section below)
 #   L2_2Q      = 0                     leave the second queue off until you have verified it (Phase 10 below).
+#
+# That mix is what install.sh --preset recommended fills in for you, together with the L2_PF choice your PCIe
+# widths deserve - and, for a booster behind the thinner slot, L2_DIRECT_LOAD=1 so the expert warehouse never has
+# to pass through host RAM either. Every one of these lines can be set by hand instead: an argument beats a
+# STRATA_TP_... variable beats this file, so nothing here is a lock-in.
 
 # ---------------------------------------------------------------- which model
 # Fill these three in. They are paths on your machine; nothing here is baked into the engine.
@@ -24,27 +41,77 @@ PACK        =                 # the model folder: the display name, and the toke
 #MODEL_NAME  =                 # run config display name; default = the PACK folder name
 
 # ---------------------------------------------------------------- cards and port
-GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (2, 3, 4, 6 or 8 of them)
+MODE            = auto        # auto | tp | tp+booster | l1+booster | single (env STRATA_TP_MODE, --mode)
+                              # auto lets scripts/tp/tp_solver.py place the cards (up to 8 of them, scored the way
+                              # the header says). Naming a mode forces that shape - the solver still refuses a card
+                              # that cannot hold this model, MTP head included, in the VRAM it really has free.
+GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1, 2, 3, 4, 6 or 8 of them)
 #L2_GPU         =             # one more index, kept aside as the expert tier (L2). Commented out = no L2 tier
-#L2_GIB         =             # GiB the L2 tier may hold; empty = the engine sizes it from the free VRAM it finds
-#L2_RESERVE_GIB =             # GiB left free on the L2 card
+                              # One card in GPUS plus one L2_GPU is the l1+booster placement: the roomier card
+                              # decodes alone (strata-split-1, no collective and no libnccl at all) while the other
+                              # holds the expert tier and takes the Prefill traffic. That is the placement two
+                              # unlike cards - neither of which holds the model by itself - are best used for.
+                              # install.sh hands the decoding to the card with the widest memory bus, but only while
+                              # that card keeps 12.90 GiB free for the dense weights, the MTP head and the KV cache
+                              # (9.55 GiB each inside a 2-card pool) of the 78 GB model at the 64K ctx the solver
+                              # prices by default; a lighter model or a shorter ctx prices lower. A small or busy
+                              # card loses the slot to the roomier one even when its bus is wider, and MTP is not
+                              # switched off to make a place fit. Name both indexes yourself to get the other way
+                              # round (the big card decoding, long ctx).
+                              # L2_PF then follows the PCIe width: a booster on the wider link prefills for the pair
+                              # (1); a booster on the narrower or equal link gets the resident-only path (2), where
+                              # it answers only from its own arena and the L1 card streams and prefills for itself.
+                              # A link that cannot be read stays 1, because that is the older, measured setting.
+#L2_GIB         =             # GiB the L2 tier may hold; unset = the engine default of 8.0 GiB. install.sh raises it
+                              # from the booster's own VRAM, but by how much depends on the path it picked: 0.8 x GiB
+                              # - 2 (floor 8) for a streaming tier, which must keep room for four 320 MiB Prefill
+                              # slots, and 0.9 x GiB for the resident-only tier, which has no slots to keep - a 22 GB
+                              # booster gets 15 or 19 accordingly, a 12 GB one stays near the engine default.
+#L2_RESERVE_GIB =             # GiB left free on the L2 card. run.sh checks the tier against this number plus a
+                              # 0.5 GiB arena margin (2.5 GiB when unset), never against the decode pool's
+                              # VRAM_RESERVE, which is a promise the tier card is not the subject of.
 PORT            = 8080        # OpenAI-compatible endpoint port
 HOST            = 127.0.0.1   # 0.0.0.0 to answer the whole LAN
 USE_CGROUP      = auto        # auto | on | off. auto uses a systemd-run --user scope when one can be made,
                               # and falls back to the engine's own soft caps when it cannot (no user systemd,
                               # cgroup v1, a container). "on" refuses to start without a real cgroup.
+                              # "off" is what a systemd service wants: the unit printed by run.sh --print-systemd
+                              # passes --no-cgroup, because systemd already caps the service it starts.
 
 # ---------------------------------------------------------------- limits
 MEM_CAP_GIB     = 32          # memory ceiling for the process group [GiB] -> cgroup MemoryMax and FNX_RAM_LIMIT_GB
 CPU_PCT         = 50          # CPU ceiling [%] -> cgroup CPUQuota, and FNX_CPU_THREADS when no cgroup is in charge
 VRAM_PCT        = 100         # share of one card's MAX VRAM the resident experts may take [%] -> FNX_VRAM_PCT
 #VRAM_RESERVE   =             # GiB per card left for the KV cache and workspace -> FNX_VRAM_RESERVE_GIB.
-                              # unset = 15.2 GiB split over the cards (2 -> 7.60, 3 -> 5.07, 4 -> 3.80)
+                              # unset = what scripts/tp/tp_solver.py works out, and install.sh / run.sh write that
+                              # same number rather than a second formula: two or more cards split 15.2 GiB
+                              # (2 -> 7.60, 3 -> 5.07, 4 -> 3.80) kept under 40 % of the smallest card OF THE
+                              # DECODE POOL, floor 2 GiB. ONE card has nothing to split: it carries every dense
+                              # tensor, the MTP head, the KV cache and the workspace by itself, so its frame is
+                              # 9.50 GiB (11.50 at most) kept under 60 % of the card and never under the 8.2 GiB
+                              # the weights themselves cost - 8.20 is what a 12 GB or 8 GB card gets. Neither
+                              # number spends the last of a card: the automatic value adds a tenth of the room
+                              # the fixed cost leaves over (never under 0.5 GiB) back onto the reserve, because
+                              # the prefill buffers and CUDA graphs are allocated there after the load - 10.65
+                              # for one 22 GB card, 8.94 for two, 8.70 for one 12 GB card. A number written here
+                              # skips that tenth, so an operator who wants the tight fit can name it. The tier
+                              # card beside the pool holds no dense weights, so L2_GPU never enters this sum or
+                              # its clamp; the old 4.78 came from clamping the pool's share against a 12 GB
+                              # booster, and 6.80 overflowed a 12 GB one-card pool part way through the load.
+                              # The engine asks only the pool cards for a reserve as well
+                              # (engine/src/split/src/model.cpp:1888); the 6.80 there is the fallback for a run
+                              # that passes nothing (:1886).
 #HOST_RAM_GIB   =             # GiB of expert tables the engine keeps in host RAM -> FNX_EXPERT_RAM_GIB. unset = derived
+#HOST_RAM_BW    =             # GB/s at which this box reads its OWN RAM. Placement only - it reaches no FNX_...
+                              # variable and the engine never sees it: the solver prices the experts that fell out
+                              # of every card against it (its fifth axis), and that is all. unset = the DIMM table
+                              # when the box publishes one, then the SoC name on a Jetson / DGX Spark, then
+                              # uname -m. --host-ram-bw 35 says so by hand when none of them can know.
 MLOCK_MAX_GIB   = 8           # RLIMIT_MEMLOCK ceiling [GiB] for the weight tables (0 = leave ulimit alone)
 MEM_SWAP_MAX    = 8           # cgroup MemorySwapMax [GiB] - a per-swap ceiling, not RAM + swap; 0 = no swap
 OOMD_PREF       = avoid       # systemd-oomd preference for this scope: avoid | omit | none
-RESERVE         = 0           # extra GiB kept off the ceiling for a second server on the same box
+RESERVE         = 0           # extra GiB taken off what the ceiling leaves free for the engine, not off the ceiling
+                              # itself: RAM this run promises a second server on the same box
 
 # ---------------------------------------------------------------- context and drafting
 #MAX_CTX        = 131072      # -> --max-context and FNX_MAX_CTX (the engine takes the smaller of the two)
@@ -68,10 +135,28 @@ RESERVE         = 0           # extra GiB kept off the ceiling for a second serv
 #WATCHDOG_S     = 300         # TP watchdog timeout [s]                      -> FNX_TP_WATCHDOG_S
 
 # ---------------------------------------------------------------- the L2 tier (Phase 1-3 of this fork)
-#L2_PF          = 1           # run the Prefill addends on the L2 card        -> FNX_L2_PF
+#L2_PF          = 1           # 0 off | 1 full booster | 2 arena residents only -> FNX_L2_PF.
+                              # 2 is the mode for a booster behind the thinner slot: it streams no weights at all, so
+                              # its whole VRAM becomes arena and it computes only the experts already resident there,
+                              # while the L1 cards stage the rest from host RAM and prefill on their own fatter link.
+                              # Same answers either way - a resident expert is computed in exactly one place.
+#L2_DIRECT_LOAD = 0           # place the arena's experts straight into the L2 card while loading, instead of holding
+                              # a page-locked host copy of every one of them first      -> FNX_L2_DIRECT_LOAD.
+                              # Needs an L2 tier that never reads host weights back (L2_PF = 2 with L2_DEC = 1), which
+                              # is exactly the pair install.sh writes. The point is RAM, not speed: on a 12 GB L1
+                              # beside a 22 GB warehouse this is what keeps a 78 GB MoE inside the host's RAM, because
+                              # the resident bytes are never resident in RAM at the same time.
 #L2_DEC        = 1           # answer the arena half of a Decode round on L2   -> FNX_L2_DEC
+#CPU_MOE       = 0           # the host MoE worker, inside which the tier's own decode worker opens -> FNX_CPU_MOE.
+                              # Leave it out: run.sh implies 1 the moment L2_DEC = 1, because a tier asked to answer
+                              # Decode while that worker is closed answers nothing for the arena - and answers it in
+                              # silence. Name the 0 on purpose and run.sh then refuses the L2_DIRECT_LOAD = 1 that
+                              # would read experts holding no host copy (rc 66; --force starts with it off).
 #L2_DROP_HOST  = 0           # return the host page-locked originals the arena already holds (1 / 2) -> FNX_L2_DROP_HOST
 #L2_PF_TIMING  = 0           # one line per Prefill pass with the L2 card's own breakdown -> FNX_L2_PF_TIMING
+#L2_DYN        = 2           # re-lay the L2 arena at the pass boundary, 2 = also during Decode -> FNX_L2_DYN.
+                              # This is the switch the recommended mix asks for; install.sh fills it when it gave
+                              # this box an expert tier, and its value comes from the same measurement.
 
 # ---------------------------------------------------------------- Phase 9: kernel-side sharing (all off by default)
 #MOE_WSHARE     = 0           # decode one expert weight block once per window  -> FNX_MOE_WSHARE

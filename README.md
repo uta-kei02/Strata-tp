@@ -36,6 +36,9 @@ behind a switch that is off by default, so a plain install behaves exactly like 
 diff, the installer, the check scripts and these notes are written by AI; what a human did was run the
 commands and collect the measured numbers.
 
+Current base: upstream `03bb4f48b` - Strata **0.2.24** with engine **0.1.72** - merged in as a normal
+merge commit, so `git log` shows both histories and every fork change stays on top of it.
+
 **Quick start (three commands)**
 
 ```bash
@@ -45,12 +48,34 @@ nano strata-tp.conf         # point MODEL / MTP / TOKENIZER / PACK at your own p
 ./scripts/tp/run.sh         # preflight -> put limits on the process group -> start the server
 ```
 
+Before it writes anything, `install.sh` answers the two questions a machine actually cares about: which
+cards should do which job, and what this box can afford. `--mode auto|tp|tp+booster|l1+booster|single`
+names the placement (or leaves it to the measurement, with the recommendation on Enter at a terminal),
+`--check` answers both without touching the disk, `--model <dir>` resolves a split GGUF set by itself,
+and `./scripts/tp/run.sh --print-systemd` prints a unit file for a box that should start at boot.
+
 **What the extension adds**
 
 - **Tensor parallel across NVIDIA GPUs of any generation** - the cards, their arch and the build target come
   from `nvidia-smi`, not from a hardwired model name: a custom P2P direct exchange over NVLink, RCCL (found on
   standard paths, in conda or in pip's `nvidia-nccl-cu*`), and a CPU hybrid TP path that waits in `futex park`
   instead of spinning on the GPU.
+- **Roles placed from measured bandwidth, not from guesswork** - the PCIe ceiling of each card
+  (`pcie.link.gen.max` x `link.width.max`, filled in from `/sys/bus/pci/.../max_link_*` when the query comes back
+  empty, and minimised per field against the bridge above it, because a wide card wired into a narrow slot only
+  ever gets the slot) and its theoretical VRAM bandwidth (`cuDeviceGetAttribute` of memory clock and bus width,
+  which reserves no GPU memory) decide the placement. The decode pool is the group with the highest **total memory
+  bandwidth** (VRAM breaks a tie, a real NVLink adds a bonus), because decoding reads the weights out once per
+  token; a pair of the same family therefore outruns a lone quick card, and a small card that is only fast on its
+  own gives way to a roomy one when a single card would have to hold everything. Prefill is only handed to a
+  booster whose link is wider than the decode pool - narrower or equal, and `L2_PF` drops to the resident-only
+  shape (`L2_PF = 2`), where the booster computes just the experts inside its own arena, and says why.
+- **Two unlike GPUs: one card decoding alone, plus a booster (`strata-split-1`)** - with
+  `STRATA_SPLIT_CARDS=1` the big card carries the model by itself with no ring and no collective library at all
+  (it starts on a box without `libnccl.so`), while the spare card holds the expert tier - and takes Prefill too,
+  but only while its link is the wider one. That is
+  the default (`l1+booster`) when a 2-GPU box holds two different cards, and every existing L2 knob works on it -
+  including `L2_PF = 2` with `L2_DIRECT_LOAD = 1`, which keeps the tier out of page-locked RAM entirely.
 - **A spare card as the L2 expert tier (hierarchical L1 + L2)** - with two like GPUs carrying TP, a third one
   of another generation is cut off for experts only: Prefill addends and the Decode arena share are computed
   there. The third card computes Prefill addends with its own width (`sm_120 HMMA.16816`). Measured on a
@@ -157,7 +182,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.23-windows-x64-setup.exe` · `Strata-0.2.23-linux-x86_64.AppImage` · `Strata-0.2.23-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.24-windows-x64-setup.exe` · `Strata-0.2.24-linux-x86_64.AppImage` · `Strata-0.2.24-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
