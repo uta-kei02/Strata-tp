@@ -16,6 +16,10 @@
 #                                                       # the experts already resident in its own arena (L2_PF=2) and
 #                                                       # they are loaded straight into it, so those bytes never enter
 #                                                       # page-locked host RAM on the way to the smaller card
+#   ./scripts/tp/run.sh --gpus 1 --l2-gpu 0 --l2-dec 1  # the tier answers the arena half of a Decode round, and the
+#                                                      # host worker that worker lives inside is gated by
+#                                                      # FNX_CPU_MOE - so that switch follows --l2-dec on its own,
+#                                                      # and --cpu-moe 0 is the run saying "leave it silent"
 #   ./scripts/tp/run.sh --mode l1+booster              # when nobody names cards, ask the planner for one shape;
 #                                                      # auto, tp, tp+booster, l1+booster and single are the shapes
 #                                                      # this box may or may not be able to serve
@@ -50,6 +54,8 @@
 #   63  the cards that were named cannot hold the model, with its MTP head, in the VRAM that is free
 #   64  the port is already answering, or --l2-gpu names a card that is already doing tensor parallel
 #   65  CUDA_LAUNCH_BLOCKING is set: the collective setup of this engine hangs with it on
+#   66  the switches contradict each other: no host MoE worker, yet the tier was asked to answer Decode and to
+#       hold experts that have no host copy left to fall back on
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -106,6 +112,9 @@ L2_PF="${STRATA_TP_L2_PF:-}";          L2_DEC="${STRATA_TP_L2_DEC:-}";      L2_D
 L2_PF_TIMING="${STRATA_TP_L2_PF_TIMING:-}"
 L2_DIRECT_LOAD="${STRATA_TP_L2_DIRECT_LOAD:-}"
 L2_DYN="${STRATA_TP_L2_DYN:-}"
+# The host MoE worker. The tier's own decode worker opens inside this same gate, so an L2 tier asked to answer
+# Decode implies this switch (see the resolution below); empty means "not exported", which is the engine default.
+CPU_MOE="${STRATA_TP_CPU_MOE:-}"
 MOE_WSHARE="${STRATA_TP_MOE_WSHARE:-}"; HC_W16="${STRATA_TP_HC_W16:-}";     ATTN_QKV_FUSE="${STRATA_TP_ATTN_QKV_FUSE:-}"
 L2_2Q="${STRATA_TP_L2_2Q:-}";          L2_2Q_K="${STRATA_TP_L2_2Q_K:-}";    L2_2Q_HYS="${STRATA_TP_L2_2Q_HYS:-}"
 L2_2Q_MIN_HEAT="${STRATA_TP_L2_2Q_MIN_HEAT:-}"; L2_2Q_VERIFY="${STRATA_TP_L2_2Q_VERIFY:-}"
@@ -126,7 +135,7 @@ CONF_KEYS="$CONF_KEYS HOST_RAM_BW"
 CONF_KEYS="$CONF_KEYS MLOCK_MAX_GIB MEM_SWAP_MAX OOMD_PREF RESERVE MAX_CTX MAX_CONTEXT SPEC LOOKUP"
 CONF_KEYS="$CONF_KEYS CONVERSATION_CACHE_MIB CONVERSATION_CACHE_SLOTS DRAFTING LAYER_SPLIT VISION"
 CONF_KEYS="$CONF_KEYS CPU_THREADS WAIT_MODE HOT_US PARK_MS IDLE_US SPIN_PAUSES SPIN_SLEEP_MS WATCHDOG_S"
-CONF_KEYS="$CONF_KEYS L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_DIRECT_LOAD MOE_WSHARE HC_W16 ATTN_QKV_FUSE"
+CONF_KEYS="$CONF_KEYS L2_PF L2_DEC L2_DROP_HOST L2_PF_TIMING L2_DIRECT_LOAD CPU_MOE MOE_WSHARE HC_W16 ATTN_QKV_FUSE"
 CONF_KEYS="$CONF_KEYS L2_DYN"
 CONF_KEYS="$CONF_KEYS L2_2Q L2_2Q_K L2_2Q_HYS L2_2Q_MIN_HEAT L2_2Q_VERIFY ROUTE_ALPHA"
 CONF_KEYS="$CONF_KEYS DYN_DRAFT DYN_DRAFT_M DYN_DRAFT_VERIFY DYN_DRAFT_META"
@@ -248,6 +257,7 @@ while [ $# -gt 0 ]; do
     --l2-drop-host) shift; need_arg L2_DROP_HOST --l2-drop-host "$@" ;;
     --l2-pf-timing) shift; need_arg L2_PF_TIMING --l2-pf-timing "$@" ;;
     --l2-direct-load) shift; need_arg L2_DIRECT_LOAD --l2-direct-load "$@" ;;
+    --cpu-moe) shift; need_arg CPU_MOE --cpu-moe "$@" ;;
     --l2-dyn) shift; need_arg L2_DYN --l2-dyn "$@" ;;
     --moe-wshare) shift; need_arg MOE_WSHARE --moe-wshare "$@" ;;
     --hc-w16) shift; need_arg HC_W16 --hc-w16 "$@" ;;
@@ -322,6 +332,11 @@ esac
 if [ -n "$L2_PF" ]; then case "$L2_PF" in 0 | 1 | 2) ;; *) die "L2_PF wants 0, 1 or 2 (got \"$L2_PF\")" ;; esac; fi
 if [ -n "$L2_DIRECT_LOAD" ]; then
     case "$L2_DIRECT_LOAD" in 0 | 1) ;; *) die "L2_DIRECT_LOAD wants 0 or 1 (got \"$L2_DIRECT_LOAD\")" ;; esac
+fi
+# The host MoE worker is a plain on/off and the resolution below only ever derives 1 from it, so anything other
+# than 0 or 1 is a typo - and a typo here is a tier that answers nothing for the length of the run.
+if [ -n "$CPU_MOE" ]; then
+    case "$CPU_MOE" in 0 | 1) ;; *) die "CPU_MOE wants 0 or 1 (got \"$CPU_MOE\")" ;; esac
 fi
 # The fifth axis of the placement: how fast this box reads its own RAM. It is not an engine knob - the engine never
 # sees it - it is how the planner prices an expert that landed on no card, so it is handed over as the environment
@@ -808,6 +823,29 @@ else
     preflight
 fi
 
+# ------------------------------------------------- the host worker the tier answers through
+# FNX_CPU_MOE opens the host MoE worker, and the tier's own decode worker opens inside that same gate: the gate is
+# engine/src/split/src/engine.cu:434, and engine/src/split/src/engine.cu:657 is the l2::dec::open() sitting within
+# it. Ask for FNX_L2_DEC=1 without the worker and the arena half of every Decode round answers nothing in silence -
+# and with FNX_L2_DIRECT_LOAD=1 those experts hold no host copy to fall back on either, so the first window that
+# reads one takes an illegal memory access instead of an answer. Hence the derivation: a tier asked to decode
+# implies the worker, and a run that insists on --cpu-moe 0 has its contradiction reported in the first second
+# rather than five minutes of weights later.
+CPU_MOE_EFF="$CPU_MOE"
+CPU_MOE_AUTO=0
+if [ -n "$L2_CARD" ] && [ "$L2_DEC" = 1 ] && [ "$CPU_MOE" != 0 ]; then
+    CPU_MOE_EFF=1
+    [ -n "$CPU_MOE" ] || CPU_MOE_AUTO=1
+fi
+if [ -n "$L2_CARD" ] && [ "$CPU_MOE" = 0 ]; then
+    if [ "$L2_DIRECT_LOAD" = 1 ]; then
+        stop "CPU_MOE=0 closes the host MoE worker, and the tier's own decode worker opens inside it: FNX_L2_DEC=1 would answer nothing for the arena, while FNX_L2_DIRECT_LOAD=1 left those experts with no host copy to read back. --cpu-moe 1 is what a tier that decodes gets by itself, --l2-direct-load 0 keeps the host originals, or --force starts with the direct load turned off" 66
+        L2_DIRECT_LOAD=0
+    elif [ "$L2_DEC" = 1 ]; then
+        warn "CPU_MOE=0 closes the host MoE worker, and the tier's own decode worker opens inside it: FNX_L2_DEC=1 will answer nothing on tier card $L2_GPU"
+    fi
+fi
+
 # ------------------------------------------------------------------------ exports
 # An unset knob is not exported at all, which is what keeps a plain run identical to an upstream one: the engine
 # then reads its own code default instead of a value this launcher invented. Anything the engine understands but
@@ -827,6 +865,7 @@ export STRATA_TP_VRAM_PCT="$VRAM_PCT" FNX_VRAM_PCT="$VRAM_PCT"
 xrt FNX_VRAM_RESERVE_GIB "$VRAM_RESERVE"
 xrt FNX_EXPERT_RAM_GIB "$HOST_RAM_GIB"
 xrt FNX_CPU_THREADS "$CPU_THREADS"
+xrt FNX_CPU_MOE "$CPU_MOE_EFF"
 xrt STRATA_TP_MLOCK_MAX_GIB "$MLOCK_MAX_GIB"
 xrt FNX_MAX_CTX "$MAX_CTX"
 xrt FNX_TP_WAIT_MODE "$WAIT_MODE"
@@ -1114,6 +1153,14 @@ plan() {
     kset "l2 prefill" FNX_L2_PF
     kset "l2 load path" FNX_L2_DIRECT_LOAD
     kset "l2 decode" FNX_L2_DEC
+    # The worker the tier answers through, shown beside the tier switch that implies it: an implied 1 says so,
+    # because the difference between "on beside a tier" and "the engine default" is exactly what a reader is here
+    # to check.
+    if [ "$CPU_MOE_AUTO" = 1 ]; then
+        prow "host moe" "FNX_CPU_MOE=1, implied by FNX_L2_DEC=1 (the tier's worker opens inside the host one) - --cpu-moe 0 opts out"
+    else
+        kset "host moe" FNX_CPU_MOE
+    fi
     kset "l2 host tier" FNX_L2_DROP_HOST
     kset "l2 timing" FNX_L2_PF_TIMING
     kset "l2 arena" FNX_L2_DYN

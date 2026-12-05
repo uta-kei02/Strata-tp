@@ -147,6 +147,11 @@ RESERVE         = 0           # extra GiB taken off what the ceiling leaves free
                               # beside a 22 GB warehouse this is what keeps a 78 GB MoE inside the host's RAM, because
                               # the resident bytes are never resident in RAM at the same time.
 #L2_DEC        = 1           # answer the arena half of a Decode round on L2   -> FNX_L2_DEC
+#CPU_MOE       = 0           # the host MoE worker, inside which the tier's own decode worker opens -> FNX_CPU_MOE.
+                              # Leave it out: run.sh implies 1 the moment L2_DEC = 1, because a tier asked to answer
+                              # Decode while that worker is closed answers nothing for the arena - and answers it in
+                              # silence. Name the 0 on purpose and run.sh then refuses the L2_DIRECT_LOAD = 1 that
+                              # would read experts holding no host copy (rc 66; --force starts with it off).
 #L2_DROP_HOST  = 0           # return the host page-locked originals the arena already holds (1 / 2) -> FNX_L2_DROP_HOST
 #L2_PF_TIMING  = 0           # one line per Prefill pass with the L2 card's own breakdown -> FNX_L2_PF_TIMING
 #L2_DYN        = 2           # re-lay the L2 arena at the pass boundary, 2 = also during Decode -> FNX_L2_DYN.

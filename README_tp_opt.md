@@ -96,7 +96,7 @@ driver 非同梱・モック環境では自動でフォールバックします�
 
 **`auto` は 5 軸ソルバーが決めます**（`scripts/tp/tp_solver.py`・Python 標準ライブラリのみ・card は最大 8 枚）:
 
-配置の判定は Bash の単純ルールから Python の総当たりへ切り出しました。`install.sh` も `run.sh` も既定で solver を呼びます（`scripts/tp/tp_common.sh:1514`）。python3 の無い箱だけが `STRATA_TP_SOLVER=0` の従来ルールに落ちます。候補は「L1 group × tier card × `L2_PF`」の全列挙で、同一 card ×8 の入力でも 1,031 候補を 23.9 ms で評価し終えます。モデル寸法は `run.sh` が実 GGUF の合算サイズと max ctx を渡すので（`scripts/tp/run.sh:380`）、78 GB 級の既定値で見積もったまま計画することはありません。
+配置の判定は Bash の単純ルールから Python の総当たりへ切り出しました。`install.sh` も `run.sh` も既定で solver を呼びます（`scripts/tp/tp_common.sh:1514`）。python3 の無い箱だけが `STRATA_TP_SOLVER=0` の従来ルールに落ちます。候補は「L1 group × tier card × `L2_PF`」の全列挙で、同一 card ×8 の入力でも 1,031 候補を 23.9 ms で評価し終えます。モデル寸法は `run.sh` が実 GGUF の合算サイズと max ctx を渡すので（`scripts/tp/run.sh:395`）、78 GB 級の既定値で見積もったまま計画することはありません。
 
 **① ハード制約**（通過しない候補は score を見る前に外れ、理由が `skipped:` 行に出ます）:
 
@@ -143,7 +143,7 @@ driver 非同梱・モック環境では自動でフォールバックします�
 | Jetson AGX Thor 128 GB（`sm_110` / 273 GB/s UMA / `aarch64`）+ 外付け RTX 5070 Ti 16 GB（896 GB/s / M.2 Gen5 x4） | L1 = 5070 Ti（MTP あり）、tier = Thor UMA（`L2_PF=1` / `L2_DIRECT_LOAD=1` / `L2_2Q=0` / L3 残余 0%）。Thor 1 枚 L1より外付け dGPU を L1 にした形が速く、L3 残余が消えるので `aarch64` の CPU Hybrid TP 注記も出ません |
 | 2ch DDR4（35 GB/s・64 GB RAM）+ RTX 5060 Ti 16 GB + RTX 3060 12 GB（x4） | 同じ箱で RAM 帯域だけ DDR5（70 GB/s）にすると L3 落ちコストが約半分（35 GB/s で 8.44 ms / 70 GB/s で 4.69 ms）。DDR4 では card 収容と `L2_DIRECT_LOAD = 1` がより強く選まれ、解は `L1 = 5060 Ti` / `tier = 3060` / `L2_PF=2`、`VRAM_RESERVE` は 8.4 GiB 以上になります |
 
-**止まり方**: `install.sh` は名指しした `--mode` がその枚数で成立しないとき **`rc 3`**（`scripts/tp/install.sh:334`、`:345`）。`--mode auto`（既定）は card が何も答えなくても warn に留まり、toolchain 診断と conf 生成は続けます。`run.sh` は `--gpus` / `--l2-gpu` で明示した card が MTP 込みで収まらないとき、起動前に **`rc 63`** で止まります（`scripts/tp/run.sh:784`、rc 一覧は `scripts/tp/run.sh:50`）。`--check` と `--dry-run` では warn に留まります（`scripts/tp/run.sh:799`）。`--force` は `SYS` / `PHB` の TP など soft rule を通すためのフラグで、MTP の収容制約を無視にはしません。
+**止まり方**: `install.sh` は名指しした `--mode` がその枚数で成立しないとき **`rc 3`**（`scripts/tp/install.sh:334`、`:345`）。`--mode auto`（既定）は card が何も答えなくても warn に留まり、toolchain 診断と conf 生成は続けます。`run.sh` は `--gpus` / `--l2-gpu` で明示した card が MTP 込みで収まらないとき、起動前に **`rc 63`** で止まります（`scripts/tp/run.sh:799`、rc 一覧は `scripts/tp/run.sh:54`）。`--check` と `--dry-run` では warn に留まります（`scripts/tp/run.sh:818`）。`--force` は `SYS` / `PHB` の TP など soft rule を通すためのフラグで、MTP の収容制約を無視にはしません。
 
 **実測例（この箱で `--check` が出した 2 本。GPU は占有していません。原文は 1 行の出力を here で読みやすく折っています）**:
 
@@ -252,7 +252,7 @@ pool に入れるかを見る実空き閾値は `自動 VRAM_RESERVE + expert �
 **12.90 GiB**、2 枚なら最低 **9.55 GiB** を空けている card だけです。明示した値はこの 9 割式を通らないので、
 詰めたい人は conf の `VRAM_RESERVE` か `--vram-reserve-gib`（例: 22 GB ×2 なら `7.60`）で上書きできます。
 tier card は dense 集合を持たないためこの予約にも clamp にも入らず、`run.sh` の空き検査も `L2_RESERVE_GIB`
-+ arena 余白 0.5 GiB（既定 2.5 GiB）で**別枠**です（`scripts/tp/run.sh:708`）。
++ arena 余白 0.5 GiB（既定 2.5 GiB）で**別枠**です（`scripts/tp/run.sh:723`）。
 
 ### メモリ上限は需要ではなく cap です
 
@@ -289,6 +289,7 @@ available に数えるので、GGUF の読み込み cache はここへ出ませ�
 | 63 | — | `--gpus` / `--l2-gpu` で名指しした card に MTP 込みのモデルが収まらない（`--check` と `--dry-run` は warn に留まる） |
 | 64 | — | ポートが既に応答中、または `--l2-gpu` が TP 済みの card を指している |
 | 65 | — | `CUDA_LAUNCH_BLOCKING` が立っている（この engine の集合通信 setup はハングする） |
+| 66 | — | switch が互いに矛盾している（host の MoE worker を閉じたまま、tier に Decode の演算と host 原本なしのロードを要求した） |
 
 `CUDA_LAUNCH_BLOCKING` は `--force` でも拒否です（安全側の絶対条件）。それ以外は `--force` で警告に落とせます。
 
@@ -361,6 +362,7 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 | 加算項を f16 行で返す（0 で fp32） | `FNX_L2_PF_FP16` | 1 |
 | card 0 の行 mark を router 前へ | `FNX_L2_PF_EARLY_IN` | 1 |
 | Decode の arena 分を L2 で演算 | `FNX_L2_DEC` | 1（L2 有効時）/ L2 off では未 export |
+| host 側 MoE worker（tier の decode worker が開く外側） | `FNX_CPU_MOE` / `--cpu-moe` | 未設定 = 上流既定（off）。tier の decode worker はこの gate の **内側** で開く（`engine/src/split/src/engine.cu:434` の中に `engine/src/split/src/engine.cu:657`）ため、`--l2-gpu` 指定 ＋ `--l2-dec 1` では `run.sh` が自動で `1` を export します（`scripts/tp/run.sh:836`、plan 表示にも理由が出る）。`--cpu-moe 0` を明示すると arena 分は silently 答えません |
 | Decode の L2 hit 統計 | `FNX_L2_DEC_STATS` | 0 |
 | 1 window が L2 へ送る pick 上限（撤退ノブ） | `FNX_L2_DEC_MAX` | 0 = 上限なし |
 | arena 常駐 expert の host 原本を返却 | `FNX_L2_DROP_HOST` | 0（1 = arena 常駐 expert の page-locked 原本をロード後に返却、2 は 1軍 swap slot を持つ arena 常駐分も返す。arena / `FNX_L2_PF` / `FNX_L2_DEC` / 両 card の表が揃わなければ警告して off） |
@@ -404,6 +406,16 @@ fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on
 `L2_DYN = 2` と `L2_2Q` は **host に残った分だけ**の入替なので、直接配置した行（`ec_host_* = nullptr`）を
 対象外にしたまま従来どおり動きます。返却済みの host 原本を復活させないことも確認しています
 （`engine/src/split/src/l2_offload.cu:2590-2598`）。
+
+**おまけに `FNX_CPU_MOE`（tier が Decode に答えるための worker）。** `FNX_L2_DEC=1` は arena 常駐分の演算を tier
+へ渡しますが、tier 側の worker は host 側 MoE worker を開く gate の **内側** で起動します（gate が
+`engine/src/split/src/engine.cu:434`、その中が `engine/src/split/src/engine.cu:657`）。したがって `FNX_CPU_MOE` が
+立っていないと、`--l2-dec 1` を指定しても arena 分は毎ラウンド **無言で答えません**。`FNX_L2_DIRECT_LOAD=1` を
+組み合わせると host 原本が無いので、最初の window がそれを踏んで `illegal memory access` になります。よって
+`run.sh` は `--l2-gpu` 指定 ＋ `--l2-dec 1` で自動に `FNX_CPU_MOE=1` を export し（plan 表示に理由が出るので、
+engine 既定との差はそこで読めます）、`--cpu-moe 0` を明示したまま direct load を要求した組み合せは **`rc 66`** で
+起動前に止めます（`--force` は direct load を off にして起動し、decode 側は warn だけ通します）。`L2_GPU` の無い
+素朴な起動では従来どおり `FNX_CPU_MOE` を一切 export せず、上流の既定は無変更です。
 
 ### Phase 9: kernel 側の共有
 
@@ -616,7 +628,7 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
   `NCCL_LIB = none`（engine が自分で dlopen します）。
 - **VRAM 不足（`rc 61`）**: 検査は役割ごとに別枠です。`GPUS` の pool の card は `VRAM_RESERVE`、tier card は
   `L2_RESERVE_GIB` + arena 余白 0.5 GiB（未指定なら 2.5 GiB）と比べるので、10 GiB 超の予約を課された 1 枚 L1 の
-  となりに 12 GB の tier があっても tier は L1 の予約で止まりません（`scripts/tp/run.sh:708`）。それでも止まるなら
+  となりに 12 GB の tier があっても tier は L1 の予約で止まりません（`scripts/tp/run.sh:723`）。それでも止まるなら
   `VRAM_RESERVE` を下げるか、`DYN_DRAFT_M` を 49152 / 32768 へ下げます。`L2_GIB` / `L2_RESERVE_GIB` で 3 枚目の
   取り分も調整できます。`run.sh --check` が card ごとの空きを実測して 1 行で出します。
 - **メモリ上限が止まる（`rc 62`）**: 見るのは「free が足りない」ことではなく **上限から engine に残る枠**

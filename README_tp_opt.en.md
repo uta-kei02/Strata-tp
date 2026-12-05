@@ -107,7 +107,7 @@ and `run.sh` call the solver by default (`scripts/tp/tp_common.sh:1514`); only a
 falls back to the old rules under `STRATA_TP_SOLVER=0`. The candidates are every
 `(L1 group, tier card, L2_PF)` the box could physically serve: eight identical cards is 1,031 candidates
 and finishes in 23.9 ms. `run.sh` hands the solver the model's real size - the GGUF summed across its
-parts - and the context length (`scripts/tp/run.sh:380`), so a plan is never built on the 78 GB default
+parts - and the context length (`scripts/tp/run.sh:395`), so a plan is never built on the 78 GB default
 when your own file says otherwise.
 
 **① Hard constraints** (a candidate that fails one is dropped before it is ever scored, and the reason
@@ -161,8 +161,8 @@ placement wins):
 card count (`scripts/tp/install.sh:334`, `:345`); `--mode auto`, the default, only warns and still runs
 the toolchain diagnosis and writes the config. `run.sh` stops **before starting** with **`rc 63`** when
 cards you named with `--gpus` / `--l2-gpu` cannot hold the model with its MTP head
-(`scripts/tp/run.sh:784`; the rc list is at `scripts/tp/run.sh:50`), and stays at a warning under
-`--check` / `--dry-run` (`scripts/tp/run.sh:799`). `--force` relaxes the soft rules such as `SYS` / `PHB`
+(`scripts/tp/run.sh:799`; the rc list is at `scripts/tp/run.sh:54`), and stays at a warning under
+`--check` / `--dry-run` (`scripts/tp/run.sh:818`). `--force` relaxes the soft rules such as `SYS` / `PHB`
 TP; it does not wave away the MTP capacity check.
 
 **Two boxes measured** (what `--check` actually printed here, with no GPU memory taken; the output is one
@@ -286,7 +286,7 @@ two-card one. An explicit number never goes through that formula: conf `VRAM_RES
 `--vram-reserve-gib 7.60` overwrites the automatic value for anyone who wants the tight fit. The tier card
 carries no dense weights, so it is in neither the reserve nor its clamp, and `run.sh` checks its free VRAM
 against `L2_RESERVE_GIB` plus a 0.5 GiB arena margin (2.5 GiB when nothing was named) **on its own**
-(`scripts/tp/run.sh:708`).
+(`scripts/tp/run.sh:723`).
 
 ### The memory cap is a ceiling, not a demand
 
@@ -325,6 +325,7 @@ Exit codes:
 | 63 | - | a card named by `--gpus` / `--l2-gpu` cannot hold the model incl. its MTP head in the VRAM that is actually free (`--check` and `--dry-run` only warn) |
 | 64 | - | the port already answers, or `--l2-gpu` names a card that TP already owns |
 | 65 | - | `CUDA_LAUNCH_BLOCKING` is set (this engine's collective setup hangs with it) |
+| 66 | - | the switches contradict each other: the host MoE worker is closed, yet the tier was asked to compute Decode and to hold experts with no host original left |
 
 `CUDA_LAUNCH_BLOCKING` is refused even with `--force` (it is the safety-side absolute condition).
 Everything else can be downgraded to a warning with `--force`.
@@ -401,6 +402,7 @@ Phase 10 section below.
 | addends come back as f16 rows (0 = fp32) | `FNX_L2_PF_FP16` | 1 |
 | card 0 marks its rows before the router | `FNX_L2_PF_EARLY_IN` | 1 |
 | compute the Decode arena share on L2 | `FNX_L2_DEC` | 1 (when L2 is on) / never exported with L2 off |
+| the host MoE worker the tier's decode worker opens inside | `FNX_CPU_MOE` / `--cpu-moe` | unset = the upstream default (off). The tier's own decode worker opens **within** that gate (`engine/src/split/src/engine.cu:434`, and `engine/src/split/src/engine.cu:657` sits inside it), so `--l2-gpu` together with `--l2-dec 1` makes `run.sh` export `1` on its own (`scripts/tp/run.sh:836`, and the plan line says so). Saying `--cpu-moe 0` leaves the arena share answering nothing in silence |
 | Decode L2 hit statistics | `FNX_L2_DEC_STATS` | 0 |
 | picks one window may send to L2 (retreat knob) | `FNX_L2_DEC_MAX` | 0 = no limit |
 | hand back the Host original of an expert resident in the arena | `FNX_L2_DROP_HOST` | 0 (1 hands back the page-locked originals of the arena-resident experts after load, 2 also hands back the resident experts that keep a first-tier swap slot; it warns and stays off unless the arena, `FNX_L2_PF`, `FNX_L2_DEC` and both cards' tables are all in place) |
@@ -426,6 +428,17 @@ fnx: l2: FNX_L2_DIRECT_LOAD: VRAM L1 = 4.34 GiB, VRAM L2 (direct) = 18.20 GiB on
 When a precondition does not hold (the L2 tier cannot initialise, no plan can be built, the file's sizes disagree with the plan) it prints one line and falls back to the usual load. `L2_PF = 1` (streaming) really does read the Host originals during Prefill, so **combined with it only the resident share** goes direct and the streaming share stays page-locked as before. With `L2_PF = 2` plus `L2_DEC = 1` the resident share's Host original is read by neither Prefill nor Decode, which is exactly the precondition `L2_DROP_HOST=1|2` asks for.
 
 `L2_DYN = 2` and `L2_2Q` move **only what is left on the Host**, so they carry on as they did with the directly placed rows (`ec_host_* = nullptr`) left out of their reach. Returned Host originals are never revived again (`engine/src/split/src/l2_offload.cu:2590-2598`).
+
+**And `FNX_CPU_MOE`, the worker the tier answers through.** `FNX_L2_DEC=1` hands the arena share of a Decode
+round to the tier, but the tier's worker starts **inside** the gate that opens the host-side MoE worker: the gate
+is `engine/src/split/src/engine.cu:434` and `engine/src/split/src/engine.cu:657` sits within it. So without
+`FNX_CPU_MOE` set, `--l2-dec 1` leaves the arena share answering nothing, round after round, silently - and with
+`FNX_L2_DIRECT_LOAD=1` those experts have no host original to fall back on, so the first window that reads one
+takes an `illegal memory access` instead of an answer. `run.sh` therefore exports `FNX_CPU_MOE=1` whenever a tier
+was named and asked to decode (the plan line prints why, which is where the difference from the engine default is
+readable), and a run that insists on `--cpu-moe 0` beside a direct load stops **before starting** with **`rc 66`**
+(with `--force` the direct load is turned off and the decode-side contradiction only warns). A plain run with no
+`L2_GPU` still exports `FNX_CPU_MOE` not at all, so the upstream default stays untouched.
 
 ### Phase 9: kernel-side sharing
 
@@ -653,7 +666,7 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
 - **Not enough VRAM (`rc 61`)**: the two promises are checked on their own. The `GPUS` pool cards are held to
   `VRAM_RESERVE`, the tier card to `L2_RESERVE_GIB` plus a 0.5 GiB arena margin (2.5 GiB when nothing was
   named), so a 12 GB tier beside a one-card L1 with a reserve above 10 GiB no longer fails a promise it was
-  never the subject of (`scripts/tp/run.sh:708`). If it still stops: lower `VRAM_RESERVE`, or drop
+  never the subject of (`scripts/tp/run.sh:723`). If it still stops: lower `VRAM_RESERVE`, or drop
   `DYN_DRAFT_M` to 49152 / 32768. `L2_GIB` / `L2_RESERVE_GIB` also adjust what the third card takes, and
   `run.sh --check` measures the free VRAM per card and prints one line.
 - **The memory cap stops it (`rc 62`)**: what is judged is the **allowance the cap leaves the engine**
