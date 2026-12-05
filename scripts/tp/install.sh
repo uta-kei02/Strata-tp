@@ -520,14 +520,18 @@ MLIMIT="$(tp_ulimit_l_gib)"
 # puts the card back into the overflow the envelope exists to prevent.
 #
 # The number itself comes from the placement solver, which sized it against the model this run is about to serve.
-# tp_vram_reserve_gib is only the floor underneath it - the same shape and the same two clamps, for a box with no
-# python3 or no solver - so the two can never disagree about what a run means.
+# tp_vram_reserve_gib is only the floor underneath it - the same shape, the same two clamps and the same tenth kept
+# out of the room, for a box with no python3 or no solver - so the two can never disagree about what a run means.
 POOL_VIEW="$POOL"
 POOL_MIN_MIB="$(printf '%s\n' "${ROWS:-}" | awk -F'|' -v list="$POOL_VIEW" '
     BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
     want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
     END { print m + 0 }')"
-CAP_SUG="$(tp_suggest_caps "${POOL_CARDS:-2}" "${POOL_MIN_MIB:-0}" "${SOLVER_RESERVE:-}")"
+POOL_MIN_FREE_MIB="$({ tp_gpu_free_rows 2>/dev/null || true; } | awk -F'|' -v list="$POOL_VIEW" '
+    BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
+    want[$1] { if (m == 0 || $2 + 0 < m) m = $2 + 0 }
+    END { print m + 0 }')"
+CAP_SUG="$(tp_suggest_caps "${POOL_CARDS:-2}" "${POOL_MIN_MIB:-0}" "${SOLVER_RESERVE:-}" "${POOL_MIN_FREE_MIB:-0}")"
 SUG_MEM_CAP=""; SUG_MLOCK=""; SUG_VRAM_RES=""; SUG_CPU_PCT=""
 while IFS='=' read -r k v; do
     case "$k" in
@@ -580,7 +584,7 @@ if [ "${POOL_CARDS:-2}" = 1 ]; then
     note "    one card carries every resident dense tensor, the MTP head, the KV cache and the workspace by itself,"
     note "    so its reserve is that card's whole envelope (${SUG_VRAM_RES:-?} GiB) and not a share of 15.2 GiB -"
     note "    on 12 GB a share was 4.78, the dense set overflowed the card and the load died part way through"
-    if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" 'BEGIN { exit !(a + 0 < 8.5) }'; then
+    if [ -n "$SUG_VRAM_RES" ] && awk -v a="$SUG_VRAM_RES" 'BEGIN { exit !(a + 0 < 9.5) }'; then
         note "    even that is kept under 60 % of the card itself (${POOL_MIN_MIB:-0} MiB) here, so the"
         note "    card still has somewhere to put the experts it is being asked to hold"
     fi

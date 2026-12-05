@@ -55,15 +55,23 @@ SHARED_MARGIN_GIB = 6.0
 # What one card has to keep for everything that is not an expert, measured on real loads rather than divided out
 # of a model size. A tensor-parallel pool really does split this job, and 15.2 GiB of KV cache plus workspace over
 # the cards is what a long context costs there. One card splits nothing: every resident dense tensor of all 48
-# layers, the MTP head, the KV cache and the runtime live on it, and the number that carries a 78 GB MoE through
-# the load on a 12 GB card is 8.5 GiB - 6.8 overflowed it part way through the layers, 15.2 / 1 overflowed it the
-# other way by leaving no expert room. Below 2 GiB a reserve stops meaning anything, so that is the floor.
-RESERVE_ONE_CARD_GIB = 8.5
-RESERVE_ONE_CARD_MAX_GIB = 9.0
+# layers, the MTP head, the KV cache and the runtime live on it. The 8.5 GiB that carries the load on a 12 GB
+# card does not carry it on a bigger one: on a 22 GB card at 64K with MTP on, a reserve of 8.50 gave 12.82 GiB
+# of experts, left 2,071 MiB standing after the dense set, and died 3 MiB wide on the first prefill buffer right
+# after 940 MiB had gone to the KV cache. That fixed cost is 9.3 to 9.5 GiB, so 9.5 is the one-card number now;
+# 6.8 overflowed it part way through the layers, 15.2 / 1 overflowed it the other way by leaving no expert room.
+# Below 2 GiB a reserve stops meaning anything, so that is the floor.
+RESERVE_ONE_CARD_GIB = 9.5
+RESERVE_ONE_CARD_MAX_GIB = 11.5
 RESERVE_POOL_GIB = 15.2
 RESERVE_FLOOR_GIB = 2.0
 RESERVE_FRAC_ONE_CARD = 0.60
 RESERVE_FRAC_POOL = 0.40
+# Auto sizing never spends the last of a card. Of whatever the fixed cost leaves, it uses nine tenths and puts
+# the tenth - never under half a GiB - back into the reserve as headroom for prefill buffers and CUDA graphs.
+# An explicit --vram-reserve-gib overrides the answer, so an operator who wants the tight number can take it.
+RESERVE_HEADROOM_FRAC = 0.10
+RESERVE_HEADROOM_FLOOR_GIB = 0.5
 
 # The heat curve. Hits as a function of the GiB that stand close to the compute: 27.5 GiB of the expert set
 # answers 86 % of the reads, and the next 5.5 GiB only adds about five points. A power law with that one point
@@ -104,6 +112,11 @@ HOST_RAM_BW_AARCH64_GBS = 200.0
 HOST_RAM_BW_LOW_GBS = 40.0
 PREFILL_WEIGHT = 0.05
 FULL_COVERAGE = 0.01
+# Below this relative gap the two placements are not a winner, they are the same answer twice: the tier link
+# quality that turns h2 into a rate is an estimate between 0.85 and 0.97, and the pair moves more than two
+# percent on its own. Inside the band the split wins, because tensor parallel divides the FFN maths as well
+# as the bytes - which is the rule that says two equal cards behind a direct link go to TP by default.
+TIE_REL_BAND = 0.02
 
 # An arch the installed toolkit cannot build for is not a slow card, it is a card that cannot be in the room.
 # sm_70 left the CUDA 13 line; everything the launcher knows about still builds on 12.x.
@@ -267,16 +280,27 @@ def _min_card_gib(members, by_index):
     return min(sizes) if sizes else 0.0
 
 
-def reserve_per_card(cards, model, min_card_gib=0.0):
+def _min_usable_gib(members, by_index, basis):
+    """The smallest usable footprint of the decode pool, which is the room the headroom may be priced against.
+    A pool is only as big as its tightest card: promising a tenth of a room one of the cards does not have is
+    how a plan that looks affordable stops dead part way through the load."""
+    room = [effective_free(by_index[m], basis) for m in members if m in by_index]
+    return min(room) if room else 0.0
+
+
+def reserve_per_card(cards, model, min_card_gib=0.0, usable_vram=0.0):
     """What one card of the pool must keep for dense weights, the MTP head, the KV cache and the runtime.
 
     Two shapes, both measured rather than divided out of a model size. A tensor-parallel pool really does split
     the job, and RESERVE_POOL_GIB of KV cache and workspace is what a long context costs it. One card splits
-    nothing: every resident dense tensor of all 48 layers, the draft head, the KV cache and the runtime live on
-    it, and the number that carries a 78 GB MoE through the load on a 12 GB card is RESERVE_ONE_CARD_GIB. A
-    smaller model needs proportionally less, so the one-card number scales with the weights it really has.
+    nothing: every resident dense tensor of all 48 layers, the draft head, the KV cache and the runtime live
+    on it, and the number that carries a 78 GB MoE through the load is RESERVE_ONE_CARD_GIB. A smaller model
+    needs proportionally less, so the one-card number scales with the weights it really has.
     min_card_gib is the smallest pool card: a promise a card cannot keep costs expert budget, so the answer is
     clamped to a fraction of that card, and never below the share of the weights alone.
+    usable_vram is the smallest usable footprint of that same pool. A card has to live beside its experts, so
+    auto sizing keeps a tenth of the room the fixed cost leaves over (RESERVE_HEADROOM_*) instead of booking
+    all of it; leave it at 0 and the answer is the bare fixed cost, which is what a card's whole envelope means.
     """
     n = max(1, int(cards))
     share = reserve_weights(model)
@@ -291,6 +315,9 @@ def reserve_per_card(cards, model, min_card_gib=0.0):
     if min_card_gib > 0:
         cap = max(RESERVE_FLOOR_GIB, frac * min_card_gib, share / n)
         out = min(out, cap)
+    if usable_vram > 0:
+        room = max(0.0, usable_vram - out)
+        out += max(RESERVE_HEADROOM_FLOOR_GIB, RESERVE_HEADROOM_FRAC * room)
     return round(out, 2)
 
 
@@ -298,15 +325,15 @@ def l1_floor_per_card(cards, model):
     return max(0.0, _f(model["l1_floor_gib"])) / max(1, int(cards))
 
 
-def capacity_ok(card, cards, model, basis="free", min_card_gib=0.0):
+def capacity_ok(card, cards, model, basis="free", min_card_gib=0.0, usable_vram=0.0):
     """A card joins the pool only if what is left after its reserve can still hold something."""
-    need = reserve_per_card(cards, model, min_card_gib) + l1_floor_per_card(cards, model)
+    need = reserve_per_card(cards, model, min_card_gib, usable_vram) + l1_floor_per_card(cards, model)
     return effective_free(card, basis) >= need, need
 
 
-def capacity_reason(card, cards, model, basis, min_card_gib=0.0):
+def capacity_reason(card, cards, model, basis, min_card_gib=0.0, usable_vram=0.0):
     """The same sentence for every card the MTP-required capacity rule had to turn down."""
-    need = reserve_per_card(cards, model, min_card_gib) + l1_floor_per_card(cards, model)
+    need = reserve_per_card(cards, model, min_card_gib, usable_vram) + l1_floor_per_card(cards, model)
     room = effective_free(card, basis)
     floor = max(0.0, _f(model["l1_floor_gib"])) / max(1, int(cards))
     when = "while the rest of the box runs" if basis == "free" else "with the server stopped"
@@ -324,7 +351,8 @@ def uma_budget_ok(candidate, inp, basis):
     """
     cards, model = inp["by_index"], inp["model"]
     members, tier = candidate["gpus"], candidate["l2"]
-    need = reserve_per_card(len(members), model, _min_card_gib(members, cards))
+    need = reserve_per_card(len(members), model, _min_card_gib(members, cards),
+                            _min_usable_gib(members, cards, basis))
     shared = 0.0
     for member in members:
         if cards[member]["is_uma"]:
@@ -482,7 +510,8 @@ def score(candidate, inp):
     if bw_l1 <= 0:
         return None
 
-    need = reserve_per_card(len(members), model, _min_card_gib(members, by_index))
+    need = reserve_per_card(len(members), model, _min_card_gib(members, by_index),
+                            _min_usable_gib(members, by_index, basis))
     floor = l1_floor_per_card(len(members), model)
     f1 = sum(max(0.0, effective_free(by_index[m], basis) - need) for m in members)
     f2 = 0.0
@@ -526,6 +555,8 @@ def score(candidate, inp):
         "f1_gib": f1, "f2_gib": f2, "bw_l1_gbs": bw_l1, "bw_l3_gbs": bw_l3,
         "rate_l2_gbs": rate_l2, "link": worst, "reserve_per_card_gib": need, "l1_floor_per_card_gib": floor,
         "l3_cost_ms": (h3 / bw_l3 * 1000.0) if bw_l3 > 0 else 0.0, "ram_bw_gbs": ram_bw,
+        "same_class_pool": 1 if len(members) >= 2 and worst in ("NV", "PIX") and
+        all(same_class(by_index[members[0]], by_index[m]) for m in members[1:]) else 0,
     })
     return candidate
 
@@ -686,12 +717,13 @@ def _place(inp, usable, by_index, cuda, basis, shared):
             if not ok:
                 continue
             fits = True
+            pool_usable = _min_usable_gib(members, by_index, basis)
             for member in members:
-                good, _need = capacity_ok(by_index[member], len(members), inp["model"], basis)
+                good, _need = capacity_ok(by_index[member], len(members), inp["model"], basis, 0.0, pool_usable)
                 if not good:
                     fits = False
                     _drop(drops, member, "capacity",
-                          capacity_reason(by_index[member], len(members), inp["model"], basis))
+                          capacity_reason(by_index[member], len(members), inp["model"], basis, 0.0, pool_usable))
             if not fits:
                 continue
             if tier is not None and not _tier_has_room(by_index[tier], basis):
@@ -754,8 +786,12 @@ def _tier_has_room(card, basis):
 
 
 def _better(a, b):
-    if abs(a["t_round"] - b["t_round"]) > 1e-12:
+    if abs(a["t_round"] - b["t_round"]) > TIE_REL_BAND * min(a["t_round"], b["t_round"]):
         return a["t_round"] < b["t_round"]
+    # A near tie is not a win for the smaller number: on this band the equal-card pool is the placement the
+    # launcher was written to prefer, so it takes the slot before coverage or link width gets a say.
+    if a.get("same_class_pool") != b.get("same_class_pool"):
+        return a.get("same_class_pool") > b.get("same_class_pool")
     # Same round time: prefer the placement that covers more of the model, then the fatter tier link,
     # then fewer cards, then the lower indices. Deterministic either way.
     if abs((a["h1"] + a["h2"]) - (b["h1"] + b["h2"])) > 1e-12:

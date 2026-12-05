@@ -44,7 +44,8 @@
 #   4   USE_CGROUP=on but no systemd-run scope can be made
 #   5   no python3 for terminal/serve/server.py (--no-server runs the engine on its own)
 #   6   a model asset path does not exist (--model / --mtp / --tokenizer / --pack)
-#   61  a tensor-parallel card has less free VRAM than the reserve it was promised
+#   61  a decoding card has less free VRAM than its reserve, or the expert tier card less than its own
+#       (L2_RESERVE_GIB plus the arena margin); the two promises are checked separately, on purpose
 #   62  the memory ceiling does not fit this box: it is above the installed RAM, or too little of it is still free
 #   63  the cards that were named cannot hold the model, with its MTP head, in the VRAM that is free
 #   64  the port is already answering, or --l2-gpu names a card that is already doing tensor parallel
@@ -78,6 +79,10 @@ GPUS="${STRATA_TP_GPUS:-}";            CARDS="${STRATA_TP_CARDS:-}"
 MODE="${STRATA_TP_MODE:-auto}"
 L2_GPU="${STRATA_TP_L2_GPU:-}";        L2_GIB="${STRATA_TP_L2_GIB:-}"
 L2_RESERVE_GIB="${STRATA_TP_L2_RESERVE_GIB:-}"
+# The arena margin. The tier card is checked against its own reserve, never against the decoder's, but the
+# engine builds that arena inside the free VRAM it is handed and never lets it go under 2 GiB of its own
+# (engine/src/split/src/l2_offload.cu:1829,1980) - so the pre-flight asks for the reserve plus this half GiB.
+ARENA_MARGIN_GIB=0.5
 PORT="${STRATA_TP_PORT:-8080}";        HOST="${STRATA_TP_HOST:-127.0.0.1}"
 MEM_CAP_GIB="${STRATA_TP_MEM_CAP_GIB:-32}"; CPU_PCT="${STRATA_TP_CPU_PCT:-50}"
 VRAM_PCT="${STRATA_TP_VRAM_PCT:-100}"; VRAM_RESERVE="${STRATA_TP_VRAM_RESERVE_GIB:-}"
@@ -500,19 +505,27 @@ if [ -z "$VRAM_RESERVE" ]; then
         VRAM_RESERVE="$SOLVER_RESERVE"
     else
         # The floor, from the shape alone: 15.2 GiB split over a tensor-parallel pool, or the single-card envelope
-        # (8.5 GiB) when one card carries every dense tensor by itself. Either way the smallest card OF THE DECODE
+        # (9.5 GiB) when one card carries every dense tensor by itself. Either way the smallest card OF THE DECODE
         # POOL caps the promise - 40 % of it for a pool, 60 % for one card, floor 2 GiB - because a promise the
         # card cannot keep hurts twice: the pre-flight below stops a run that would have fit (rc 61), and the
         # engine's own expert budget, free VRAM minus this reserve (engine/src/split/src/model.cpp:1780-1793),
-        # lands at zero. The card list here is GPUS and not the visible list: the engine charges this to each of
-        # its NCARD cards (engine/src/split/src/model.cpp:1888), which are the decoding pool, and the tier card
-        # beside them answers experts only - letting a 12 GB booster pull a 22 GB pair's 7.60 down to 4.78 is how
-        # a 128K context with the MTP head on OOMed on cards that had the room for it.
+        # lands at zero. Neither number spends the card's last GiB either: of whatever that fixed cost leaves
+        # over, only nine tenths goes to the experts and the tenth (floor half a GiB) stays with the card, since
+        # prefill buffers and CUDA graphs are what die in that room - 8.50 was measured to be 3 MiB too tight on
+        # a 22 GB card at 64K with the MTP head on. The card list here is GPUS and not the visible list: the
+        # engine charges this to each of its NCARD cards (engine/src/split/src/model.cpp:1888), which are the
+        # decoding pool, and the tier card beside them answers experts only - letting a 12 GB booster pull a
+        # 22 GB pair's 7.60 down to 4.78 is how a 128K context with the MTP head on OOMed on cards that had the
+        # room for it.
         MIN_VRAM_MIB="$(tp_gpu_rows 2>/dev/null | awk -F'|' -v list="$GPUS" '
             BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
             want[$1] && ($3 + 0 > 0) { if (m == 0 || $3 + 0 < m) m = $3 + 0 }
             END { print m + 0 }')"
-        VRAM_RESERVE="$(tp_vram_reserve_gib "$CARDS" "${MIN_VRAM_MIB:-0}")"
+        MIN_FREE_MIB="$({ tp_gpu_free_rows 2>/dev/null || true; } | awk -F'|' -v list="$GPUS" '
+            BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) want[w[i]] = 1 }
+            want[$1] { if (m == 0 || $2 + 0 < m) m = $2 + 0 }
+            END { print m + 0 }')"
+        VRAM_RESERVE="$(tp_vram_reserve_gib "$CARDS" "${MIN_VRAM_MIB:-0}" "${MIN_FREE_MIB:-0}")"
     fi
 fi
 # The worker budget keeps CARDS + 2 CPUs away from the quota: the barrier-synced workers, one manager thread per card
@@ -685,17 +698,39 @@ PYPORT
     return 1
 }
 
+# VRAM_RESERVE is what a DECODING card has to keep for the dense set, its MTP head, the KV cache and the runtime.
+# The expert tier card keeps none of those things: it answers experts in an arena it sizes for itself, and the
+# engine never lets that arena fall below 2 GiB (engine/src/split/src/l2_offload.cu:1829,1980). Checking the
+# tier against the decoder's promise is what stopped a working field placement - a 22 GiB decoder next to a
+# 12 GiB tier with 9.1 GiB free, where VRAM_RESERVE had grown past 10 GiB and the tier "failed" a promise it
+# was never the subject of. Each card is now held to the number that belongs to its job: GPUS to VRAM_RESERVE,
+# and L2_GPU to L2_RESERVE_GIB plus the half GiB of arena margin (2.5 GiB when nothing was named).
 check_gpu_free() {
-    local want_mib have idx bad=""
+    local rows want_mib l2_want_gib l2_want l2_bad="" have idx bad=""
+    rows="$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')"
     want_mib="$(awk -v g="$VRAM_RESERVE" 'BEGIN { printf "%d", g * 1024 }')"
     while IFS='|' read -r idx have; do
         [ -n "$idx" ] || continue
         if [ "${have:-0}" -lt "$want_mib" ]; then bad="$bad $idx(${have}MiB)"; fi
-    done < <(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' |
-        awk -F',' -v list="$GPUS_EFF" 'BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) seen[w[i]] = 1 }
-             { if (seen[$1]) printf "%s|%s\n", $1, $2 }')
+    done < <(printf '%s\n' "$rows" | awk -F',' -v list="$GPUS" '
+        BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) seen[w[i]] = 1 }
+        { if (seen[$1]) printf "%s|%s\n", $1, $2 }')
     if [ -n "$bad" ]; then
-        stop "cards with less free VRAM than the $VRAM_RESERVE GiB they were promised:$bad" 61
+        stop "decoding cards with less free VRAM than the $VRAM_RESERVE GiB they were promised:$bad" 61
+        return 1
+    fi
+    [ -n "$L2_GPU" ] || return 0
+    l2_want_gib="$(awk -v g="$L2_RESERVE_GIB" -v m="$ARENA_MARGIN_GIB" '
+        BEGIN { g = g + 0; if (g <= 0) g = 2; printf "%.2f", g + m }')"
+    l2_want="$(awk -v g="$l2_want_gib" 'BEGIN { printf "%d", g * 1024 }')"
+    while IFS='|' read -r idx have; do
+        [ -n "$idx" ] || continue
+        if [ "${have:-0}" -lt "$l2_want" ]; then l2_bad="$l2_bad $idx(${have}MiB)"; fi
+    done < <(printf '%s\n' "$rows" | awk -F',' -v list="$L2_GPU" '
+        BEGIN { n = split(list, w, ","); for (i = 1; i <= n; i++) seen[w[i]] = 1 }
+        { if (seen[$1]) printf "%s|%s\n", $1, $2 }')
+    if [ -n "$l2_bad" ]; then
+        stop "the expert tier card has less free VRAM than the ${l2_want_gib} GiB its arena was promised:$l2_bad" 61
         return 1
     fi
     return 0

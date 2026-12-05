@@ -325,7 +325,7 @@ tp_cgroup_state() {
     fi
 }
 
-# tp_vram_reserve_gib CARDS [MIN_VRAM_MIB]: the headroom to promise each card, in GiB.
+# tp_vram_reserve_gib CARDS [MIN_VRAM_MIB] [MIN_FREE_MIB]: the headroom to promise each card, in GiB.
 #
 # The engine keeps this much VRAM free on every card before it budgets anything else (model.cpp:1886 reads it as
 # FNX_VRAM_RESERVE_GIB, and what is left over is the expert budget). What "free headroom" has to cover is not the
@@ -339,16 +339,25 @@ tp_cgroup_state() {
 #     the MTP head, the KV cache and the workspace all live on it alone. 15.2 / 1 was therefore too small, not too
 #     big - on a 12 GB card it promised 4.78 GiB, the dense set overflowed it during the load and the run died part
 #     way through the layers. 6.8 GiB, the engine's own default, was measured to be short of that too once an MTP
-#     head is required: what carries a 12 GB card through all 48 layers with MTP and still leaves room to answer is
-#     8.5 GiB, so that is the single-card envelope now. Even that is too much for a smaller card, so the same 60 %
+#     head is required: what a 12 GB card needs through all 48 layers is 8.5 GiB - but that prices the wrong card.
+#     On a 22 GB card at 64K with an MTP head, an 8.50 reserve bought 12.82 GiB of experts and left 2,071 MiB
+#     standing after the dense set; 940 MiB then went to the KV cache and the first prefill buffer died 3 MiB wide.
+#     That fixed cost is 9.3 to 9.5 GiB, so 9.5 is the single-card envelope now. Even that is too much for a
+#     smaller card, so the same 60 %
 #     of the card clamp applies with a floor of 2 GiB - below 60 % there is still a place for the expert arena, and
 #     under 2 GiB a reserve stops meaning anything.
+#
+# MIN_FREE_MIB is what the pool's tightest card really has free right now. Neither number spends the last of a
+# card: of whatever the fixed cost above leaves over, only nine tenths is promised to experts and the tenth -
+# never under half a GiB - is added back to the reserve, because prefill buffers and CUDA graphs live in that
+# room. With no free figure in view the room is taken against the card itself less 1 GiB, so a box that cannot
+# answer its own usage still gets the margin rather than the bare worst case.
 #
 # MIN_VRAM_MIB is the smallest card that CARRIES the run - the pool's own smallest, never the booster beside it.
 # The tier card does not pay this promise at all, and letting a 12 GB booster pull a 2080 Ti pair's 7.60 down to
 # 4.78 is how a 128K context with MTP OOMed on cards that had the room.
 #
-# Unknown card size keeps the shape's own unclamped number (15.2 / cards, or 8.5 for one card), so a box that
+# Unknown card size keeps the shape's own unclamped number (15.2 / cards, or 9.5 for one card), so a box that
 # cannot answer still gets a working default rather than a guess.
 #
 # This is the floor, not the answer: when the placement solver ran it already worked the same job out from the
@@ -356,10 +365,10 @@ tp_cgroup_state() {
 # install.sh / run.sh take that number. What is kept here is what a box with no python3, or no solver, falls back
 # on - the same shape and the same two clamps, so the two can never disagree about what a run means.
 tp_vram_reserve_gib() {
-    awk -v c="${1:-2}" -v v="${2:-0}" 'BEGIN {
+    awk -v c="${1:-2}" -v v="${2:-0}" -v f="${3:-0}" 'BEGIN {
         if (c + 0 < 1) c = 1
         if (c + 0 == 1) {
-            r = 8.5
+            r = 9.5
             if (v + 0 > 0) {
                 card = v / 1024
                 cap = card * 0.60
@@ -375,25 +384,38 @@ tp_vram_reserve_gib() {
                 if (r > cap) r = cap
             }
         }
+        # Nine tenths of the room, never the last of it: whatever the fixed cost above leaves over is what the
+        # experts may be promised, and a tenth of it - never under half a GiB - stays with the card. Prefill
+        # buffers and CUDA graphs are the ones that die in that room.
+        usable = 0
+        if (f + 0 > 0) usable = f / 1024
+        else if (v + 0 > 0) usable = v / 1024 - 1
+        if (usable > 0) {
+            room = usable - r; if (room < 0) room = 0
+            add = room * 0.10; if (add < 0.5) add = 0.5
+            r = r + add
+        }
         printf "%.2f\n", r
     }'
 }
 
-# tp_suggest_caps CARDS [MIN_VRAM_MIB]: safe numbers for this box, printed as KEY=value lines.
+# tp_suggest_caps CARDS [MIN_VRAM_MIB] [RESERVE_OVERRIDE] [MIN_FREE_MIB]: numbers for this box, KEY=value lines.
 #   MEM_CAP_GIB    - 85 % of RAM with 8 GiB kept for the OS, floored at 16
 #   MLOCK_MAX_GIB  - 8 GiB of table locking, shrunk when the box is small or RLIMIT_MEMLOCK is below it
 #   VRAM_RESERVE   - the per-card headroom: RESERVE_OVERRIDE when the caller already has one (the placement
 #                    solver's reserve_per_card, which is measured against the model being served), otherwise
-#                    tp_vram_reserve_gib's shape number for the same card count
+#                    tp_vram_reserve_gib's shape number for the same card count, priced against the pool's own
+#                    smallest card and that card's own free VRAM
 #   CPU_PCT        - half the box, so the running desktop and a second server keep their share
 tp_suggest_caps() {
-    local cards="${1:-2}" minvram="${2:-0}" override="${3:-}" total mlock avail reserve
+    local cards="${1:-2}" minvram="${2:-0}" override="${3:-}" minfree="${4:-0}"
+    local total mlock avail reserve
     total="$(tp_mem_total_gib)"; avail="$(tp_mem_avail_gib)"; mlock="$(tp_ulimit_l_gib)"
     override="$(printf '%s' "$override" | tr -dc '0-9.')"
     if [ -n "$override" ] && awk -v v="$override" 'BEGIN { exit !(v + 0 > 0) }'; then
         reserve="$(awk -v v="$override" 'BEGIN { printf "%.2f", v + 0 }')"
     else
-        reserve="$(tp_vram_reserve_gib "$cards" "$minvram")"
+        reserve="$(tp_vram_reserve_gib "$cards" "$minvram" "$minfree")"
     fi
     awk -v t="$total" -v a="$avail" -v c="$cards" -v m="$mlock" -v r="$reserve" 'BEGIN {
         cap = t * 0.85; if (t - cap < 8) cap = t - 8; if (cap < 16) cap = 16; if (cap < 1) cap = 1

@@ -52,11 +52,12 @@ GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1
                               # holds the expert tier and takes the Prefill traffic. That is the placement two
                               # unlike cards - neither of which holds the model by itself - are best used for.
                               # install.sh hands the decoding to the card with the widest memory bus, but only while
-                              # that card keeps 11.40 GiB free for the dense weights, the MTP head and the KV cache
-                              # (9.05 GiB each inside a 2-card pool). A small or busy card loses the slot to the
-                              # roomier one even when its bus is wider, and MTP is not switched off to make a place
-                              # fit. Name both indexes yourself to get the other way round (the big card decoding,
-                              # long ctx).
+                              # that card keeps 12.90 GiB free for the dense weights, the MTP head and the KV cache
+                              # (9.55 GiB each inside a 2-card pool) of the 78 GB model at the 64K ctx the solver
+                              # prices by default; a lighter model or a shorter ctx prices lower. A small or busy
+                              # card loses the slot to the roomier one even when its bus is wider, and MTP is not
+                              # switched off to make a place fit. Name both indexes yourself to get the other way
+                              # round (the big card decoding, long ctx).
                               # L2_PF then follows the PCIe width: a booster on the wider link prefills for the pair
                               # (1); a booster on the narrower or equal link gets the resident-only path (2), where
                               # it answers only from its own arena and the L1 card streams and prefills for itself.
@@ -66,7 +67,9 @@ GPUS            = 0,1         # nvidia-smi indexes that carry tensor parallel (1
                               # - 2 (floor 8) for a streaming tier, which must keep room for four 320 MiB Prefill
                               # slots, and 0.9 x GiB for the resident-only tier, which has no slots to keep - a 22 GB
                               # booster gets 15 or 19 accordingly, a 12 GB one stays near the engine default.
-#L2_RESERVE_GIB =             # GiB left free on the L2 card
+#L2_RESERVE_GIB =             # GiB left free on the L2 card. run.sh checks the tier against this number plus a
+                              # 0.5 GiB arena margin (2.5 GiB when unset), never against the decode pool's
+                              # VRAM_RESERVE, which is a promise the tier card is not the subject of.
 PORT            = 8080        # OpenAI-compatible endpoint port
 HOST            = 127.0.0.1   # 0.0.0.0 to answer the whole LAN
 USE_CGROUP      = auto        # auto | on | off. auto uses a systemd-run --user scope when one can be made,
@@ -84,14 +87,20 @@ VRAM_PCT        = 100         # share of one card's MAX VRAM the resident expert
                               # same number rather than a second formula: two or more cards split 15.2 GiB
                               # (2 -> 7.60, 3 -> 5.07, 4 -> 3.80) kept under 40 % of the smallest card OF THE
                               # DECODE POOL, floor 2 GiB. ONE card has nothing to split: it carries every dense
-                              # tensor, the MTP head, the KV cache and the workspace by itself, so there the
-                              # number is a single-card envelope of 8.50 GiB (9.00 at most) kept under 60 % of the
-                              # card - 7.16 on 12 GB, 4.80 on 8 GB. The tier card beside the pool holds no dense
-                              # weights, so L2_GPU never enters this sum or its clamp; the old 4.78 came from
-                              # clamping the pool's share against a 12 GB booster, and 6.80 overflowed a 12 GB
-                              # one-card pool part way through the load. The engine asks only the pool cards for a
-                              # reserve as well (engine/src/split/src/model.cpp:1888); the 6.80 there is the
-                              # fallback for a run that passes nothing (:1886).
+                              # tensor, the MTP head, the KV cache and the workspace by itself, so its frame is
+                              # 9.50 GiB (11.50 at most) kept under 60 % of the card and never under the 8.2 GiB
+                              # the weights themselves cost - 8.20 is what a 12 GB or 8 GB card gets. Neither
+                              # number spends the last of a card: the automatic value adds a tenth of the room
+                              # the fixed cost leaves over (never under 0.5 GiB) back onto the reserve, because
+                              # the prefill buffers and CUDA graphs are allocated there after the load - 10.65
+                              # for one 22 GB card, 8.94 for two, 8.70 for one 12 GB card. A number written here
+                              # skips that tenth, so an operator who wants the tight fit can name it. The tier
+                              # card beside the pool holds no dense weights, so L2_GPU never enters this sum or
+                              # its clamp; the old 4.78 came from clamping the pool's share against a 12 GB
+                              # booster, and 6.80 overflowed a 12 GB one-card pool part way through the load.
+                              # The engine asks only the pool cards for a reserve as well
+                              # (engine/src/split/src/model.cpp:1888); the 6.80 there is the fallback for a run
+                              # that passes nothing (:1886).
 #HOST_RAM_GIB   =             # GiB of expert tables the engine keeps in host RAM -> FNX_EXPERT_RAM_GIB. unset = derived
 #HOST_RAM_BW    =             # GB/s at which this box reads its OWN RAM. Placement only - it reaches no FNX_...
                               # variable and the engine never sees it: the solver prices the experts that fell out
