@@ -1289,6 +1289,84 @@ _TORCH_DTYPE: dict[str, torch.dtype] = {
 _DTYPE_TAG = {value: key for key, value in _TORCH_DTYPE.items()}
 
 
+#: ``--dtype`` spellings understood by :func:`resolve_core_dtype` (``auto`` -> no
+#: fixed dtype, the device decides).
+CORE_DTYPE_ALIASES: dict[str, torch.dtype | None] = {
+    "auto": None,
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def resolve_core_dtype(
+    device: str, requested: str | torch.dtype = "auto"
+) -> tuple[torch.dtype, dict[str, Any]]:
+    """Pick the resident core dtype; on CUDA ``auto`` means ``bfloat16``.
+
+    Why the default changed: the Phase 2b run on the real Illustrious UNet had a
+    *finite* fp16 forward (every norm upcasts to fp32 internally) and a backward
+    that is not, because a frozen fp16 weight path has to hold its own gradient in
+    fp16 -- and 65504 is the ceiling there.  One NaN gradient reaches an Adam moment
+    (``v = 0.999*v + nan``) and stays there until the boundary is restored, so every
+    accept/reject score came back NaN at any learning rate: exactly the
+    "14 attempts, 14 rollbacks, lr 5e-3 down to 1e-6 changes nothing" signature.
+    ``bfloat16`` costs the same 2 bytes per element but carries the fp32 exponent,
+    which removes the overflow instead of papering over it.
+
+    ``auto`` on a **CPU** device resolves to ``float32``, not ``fp16``: the offline
+    test suite proves exactness at ``atol=1e-5``, and a CPU fp16 core would both
+    slow that down and change every number in it.  Callers that really want a
+    half-precision core ask for ``fp16`` explicitly.
+
+    ``torch.cuda.is_bf16_supported()`` is only ever asked for a CUDA device, so a
+    ``--dry-run`` never touches the driver at all.
+    """
+    auto = False
+    if isinstance(requested, torch.dtype):
+        resolved = requested
+        label = str(requested)
+    else:
+        label = str(requested).strip().lower()
+        if label not in CORE_DTYPE_ALIASES:
+            raise RuntimeLoadError(
+                f"unknown core dtype {requested!r}; expected one of "
+                + ", ".join(sorted(CORE_DTYPE_ALIASES))
+            )
+        resolved = CORE_DTYPE_ALIASES[label]
+        auto = resolved is None
+        if resolved is None:
+            resolved = torch.float32
+
+    cuda = str(device).startswith("cuda")
+    if not auto:
+        reason = "explicit request"
+    elif cuda:
+        supported = False
+        if bool(torch.cuda.is_available()):
+            supported = bool(torch.cuda.is_bf16_supported())
+        resolved = torch.bfloat16 if supported else torch.float16
+        reason = (
+            "cuda with bf16 support: fp32-width exponent, so the UNet backward "
+            "cannot overflow the way fp16 does"
+            if supported
+            else "cuda without bf16 support: fp16 fallback"
+        )
+    else:
+        resolved = torch.float32
+        reason = "cpu: fp16 compute would degrade every offline exactness assertion"
+    return resolved, {
+        "requested": label,
+        "device": str(device),
+        "auto": bool(auto),
+        "resolved": str(resolved),
+        "reason": reason,
+    }
+
+
 def component_buckets(header: StHeader) -> dict[str, list[str]]:
     """Every tensor name grouped by :func:`classify_component`, sorted."""
     buckets: dict[str, list[str]] = {name: [] for name in COMPONENTS}
@@ -1973,6 +2051,14 @@ class Fp32MasterWeights:
             if grad is None:
                 continue
             gradient = grad.detach().float()
+            if not bool(torch.isfinite(gradient).all()):
+                # Never let a non-finite gradient into the moments: ``v`` keeps the
+                # NaN forever (0.999*v + nan = nan) and every later accept/reject
+                # score is NaN even after the rate drops.  Skipping the parameter
+                # leaves master, both moments and the resident tensor untouched;
+                # :func:`guarded_adam_writes` refuses the whole write one level up,
+                # so this is the second line of defence.
+                continue
             master = self.master[index]
             moment_one = self.moment_one[index]
             moment_two = self.moment_two[index]
@@ -2054,31 +2140,116 @@ class Fp32MasterWeights:
         return self.version
 
     def grad_report(self) -> dict[str, dict[str, Any]]:
-        """Max |grad| per top-level region (``bridge`` / ``guest_lora`` / ...)."""
+        """Max |grad| per top-level region, over **finite** gradients only.
+
+        The Phase 2b report claimed ``bridge: max_abs_grad = 0.0`` for a plane that
+        was in fact full of NaN.  ``max`` is the reason, not the optimiser: in
+        Python ``max(0.0, float("nan"))`` is ``0.0`` because NaN never compares
+        greater, so a region whose first entry is NaN reads back as a flat zero --
+        and a NaN behind a large finite value (``guest_lora`` at ~1.7e2) hides just
+        as well.  Non-finite gradients are therefore counted in their own keys
+        (``n_grad_params_non_finite`` / ``n_grad_elements_non_finite``) instead of
+        being folded into the max, so "gradient never arrived" and "gradient was
+        not a number" can never be confused again.
+        """
         regions: dict[str, dict[str, Any]] = {}
         for name, param in self.entries:
             region = name.split(".")[0]
             row = regions.setdefault(
                 region,
-                {"n_params": 0, "n_with_grad": 0, "max_abs_grad": 0.0, "max_abs_update": 0.0},
+                {
+                    "n_params": 0,
+                    "n_with_grad": 0,
+                    "max_abs_grad": 0.0,
+                    "max_abs_update": 0.0,
+                    "n_grad_params_non_finite": 0,
+                    "n_grad_elements_non_finite": 0,
+                    "n_update_params_non_finite": 0,
+                },
             )
             row["n_params"] += 1
             grad = param.grad
-            if grad is not None:
-                row["n_with_grad"] += 1
-                row["max_abs_grad"] = max(
-                    row["max_abs_grad"], float(grad.detach().abs().max().item())
-                )
+            if grad is None:
+                continue
+            row["n_with_grad"] += 1
+            detached = grad.detach()
+            bad = int((~torch.isfinite(detached)).sum().item())
+            if bad:
+                row["n_grad_params_non_finite"] += 1
+                row["n_grad_elements_non_finite"] += bad
+            # NaN / Inf collapse to zero, so the max is a max over finite entries
+            row["max_abs_grad"] = max(
+                row["max_abs_grad"],
+                float(torch.nan_to_num(detached.abs(), nan=0.0, posinf=0.0, neginf=0.0).max()),
+            )
         # ``param`` is synced from the fp32 master inside ``step``, so the
         # resident-vs-master difference is always zero; report the write that was
         # actually applied in place (the RW-arena write magnitude) instead.
         for index, (name, _) in enumerate(self.entries):
             region = name.split(".")[0]
-            write = self.last_write[index].abs()
+            write = self.last_write[index]
             row = regions[region]
+            if bool((~torch.isfinite(write)).any()):
+                row["n_update_params_non_finite"] += 1
             if write.numel():
-                row["max_abs_update"] = max(row["max_abs_update"], float(write.max().item()))
+                row["max_abs_update"] = max(
+                    row["max_abs_update"],
+                    float(
+                        torch.nan_to_num(write.abs(), nan=0.0, posinf=0.0, neginf=0.0).max()
+                    ),
+                )
         return regions
+
+    def non_finite_grads(self) -> dict[str, int]:
+        """``{parameter: count}`` for every live gradient that holds NaN / Inf.
+
+        Call it right after ``backward()`` and *before* any Adam write.  An empty
+        dict means the plane is safe to step on.
+        """
+        bad: dict[str, int] = {}
+        for name, param in self.entries:
+            grad = param.grad
+            if grad is None:
+                continue
+            count = int((~torch.isfinite(grad.detach())).sum().item())
+            if count:
+                bad[name] = count
+        return bad
+
+    def clip_grads_(self, max_norm: float = 1.0) -> dict[str, Any]:
+        """Scale every live gradient so the global norm fits ``max_norm``.
+
+        In place -- the grad buffers keep their addresses, the same arena contract
+        as the weights.  Adam is invariant to a *constant* rescale of the gradient
+        but not to a *spike*: ``v`` lags one step behind, so the first gradient
+        through a freshly opened gate (measured ~1.7e2 on the real Illustrious
+        stack) buys a full-rate write and walks straight off the trust region.
+        A non-finite gradient is reported and left alone: scaling NaN is pointless,
+        and the caller is expected to refuse the write instead.
+        """
+        row: dict[str, Any] = {"total_norm": 0.0, "coef": 1.0, "clipped": False, "n_non_finite": 0}
+        limit = float(max_norm)
+        total_sq = 0.0
+        non_finite = 0
+        pairs = [
+            (param.grad) for _, param in self.entries if param.grad is not None
+        ]
+        for grad in pairs:
+            detached = grad.detach().float()
+            non_finite += int((~torch.isfinite(detached)).sum().item())
+            total_sq += float(torch.linalg.vector_norm(detached).item()) ** 2
+        total = float(total_sq**0.5)
+        row["total_norm"] = total
+        row["n_non_finite"] = non_finite
+        if non_finite or not math.isfinite(total) or limit <= 0.0 or total <= limit:
+            return row
+        # same convention as ``torch.nn.utils.clip_grad_norm_``
+        coef = limit / (total + 1e-6)
+        for grad in pairs:
+            grad.detach().mul_(coef)
+        row["coef"] = float(coef)
+        row["clipped"] = True
+        return row
 
     def report(self) -> dict[str, Any]:
         return {
@@ -2097,6 +2268,7 @@ def guarded_adam_writes(
     shrink: float = 0.5,
     lr_floor: float = 1e-6,
     max_retries: int = 5,
+    max_grad_norm: float = 1.0,
 ) -> dict[str, Any]:
     """In-place Adam writes that never commit a regression (RW trust region).
 
@@ -2122,24 +2294,51 @@ def guarded_adam_writes(
     by ~400x over three steps.  A random-access write into live weights must be
     bounded exactly like a write-budgeted arena commit, hence reject-and-shrink.
 
+    Two more gates sit between ``backward()`` and the write, both added after the
+    Phase 2b run burned 14 attempts on NaN:
+
+    * **clipping** -- :meth:`Fp32MasterWeights.clip_grads_` before ``step``, so a
+      first-step spike is scaled to ``max_grad_norm`` instead of buying a
+      full-rate write (``clipped_writes`` counts how often that fired);
+    * **refusal** -- if *any* live gradient holds NaN / Inf the write is dropped
+      whole and the loop stops: the master, both moments and the resident plane
+      are left exactly at the last commit boundary, ``refused_writes`` records it
+      and ``grad_refusals`` names the parameters.  Halving the rate cannot fix a
+      NaN (Adam normalises the magnitude away, which is why 5e-3 and 1e-6 behaved
+      identically), so retrying six times per slot only spends another UNet
+      forward + backward for nothing.  A refusal means the *core dtype* is the
+      problem -- on an fp16 core that is a backward exponent overflow, and the
+      answer is ``bfloat16`` (see :func:`resolve_core_dtype`), not a smaller lr.
+
+    Scoring follows the same rule as before: only the writing call builds a graph,
+    so the per-attempt call pattern is ``(write, score)`` -- except for a refused
+    attempt, which never scores at all because it never wrote anything to score.
+
     Exactly one boundary buffer is allocated for the whole loop (host RAM, see
     :meth:`Fp32MasterWeights.snapshot`): an accepted write moves it forward with
     :meth:`Fp32MasterWeights.advance`, a rejected one is copied back out of it.
 
     Returns ``loss_curve`` (one entry per commit boundary, so monotonically
     non-increasing), ``loss_final``, ``accepted_writes``, ``rolled_back_writes``,
-    ``write_attempts``, ``skipped_slots``, ``rejected_scores``, ``boundary_mib``,
-    ``lr_start`` / ``lr_final`` and ``peak_grad`` per region.
+    ``write_attempts``, ``skipped_slots``, ``refused_writes``, ``clipped_writes``,
+    ``grad_refusals``, ``rejected_scores``, ``boundary_mib``, ``lr_start`` /
+    ``lr_final``, ``max_grad_norm``, ``peak_grad`` and
+    ``peak_non_finite_grad_params`` per region.  Every attempt lands in exactly
+    one bucket: ``write_attempts == accepted_writes + rolled_back_writes +
+    refused_writes``.
     """
     rate = float(master.lr)
     floor = float(lr_floor)
-    attempts = accepted = rollbacks = skipped = 0
+    attempts = accepted = rollbacks = skipped = refused = clipped = 0
     with torch.no_grad():
         loss_now = float(evaluate().item())
     accepted_curve = [loss_now]
     rejected: list[float] = []
+    refusals: list[dict[str, Any]] = []
     peak_grad: dict[str, float] = {}
+    peak_bad: dict[str, int] = {}
     boundary = master.snapshot()
+    stop = False
     for _slot in range(max(1, int(steps))):
         committed = False
         for _retry in range(1 + max(0, int(max_retries))):
@@ -2152,6 +2351,28 @@ def guarded_adam_writes(
             del loss
             for region, row in master.grad_report().items():
                 peak_grad[region] = max(peak_grad.get(region, 0.0), float(row["max_abs_grad"]))
+                peak_bad[region] = max(
+                    peak_bad.get(region, 0), int(row["n_grad_params_non_finite"])
+                )
+            bad = master.non_finite_grads()
+            if bad:
+                # nothing is written, so nothing is scored: the plane is still the
+                # last commit boundary, byte for byte
+                refused += 1
+                refusals.append(
+                    {
+                        "attempt": int(attempts),
+                        "lr": float(rate),
+                        "n_params": int(len(bad)),
+                        "n_elements": int(sum(bad.values())),
+                        "params": {name: int(count) for name, count in list(bad.items())[:8]},
+                    }
+                )
+                master.zero_grad()
+                stop = True
+                break
+            if float(max_grad_norm) > 0.0 and master.clip_grads_(max_grad_norm)["clipped"]:
+                clipped += 1
             master.step(rate)
             with torch.no_grad():
                 scored = float(evaluate().item())
@@ -2172,7 +2393,7 @@ def guarded_adam_writes(
             rate = slower
         if not committed:
             skipped += 1
-            if rate <= floor:
+            if rate <= floor or stop:
                 break
     return {
         "loss_curve": [float(value) for value in accepted_curve],
@@ -2182,10 +2403,15 @@ def guarded_adam_writes(
         "write_attempts": attempts,
         "skipped_slots": skipped,
         "rejected_scores": rejected,
+        "refused_writes": refused,
+        "clipped_writes": clipped,
+        "grad_refusals": refusals,
         "boundary_mib": float(boundary.mib),
         "lr_start": float(master.lr),
         "lr_final": rate,
+        "max_grad_norm": float(max_grad_norm),
         "peak_grad": peak_grad,
+        "peak_non_finite_grad_params": peak_bad,
     }
 
 

@@ -55,7 +55,7 @@ experiments/comfy_bridge/
   verify_illustrious_integration.py  full CLIP-free UNet + VAE coupling, stopped-service window
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           292 offline tests (CPU only)
+tests/                           308 offline tests (CPU only)
 ```
 
 ## Requirements
@@ -112,7 +112,9 @@ python experiments/comfy_bridge/verify_illustrious_unit.py --device cuda --clean
 
 # Phase 2b, production stopped: one full CLIP-free UNet timestep + one VAE forward
 python experiments/comfy_bridge/verify_illustrious_integration.py --dry-run   # CPU, no CUDA query
-python experiments/comfy_bridge/verify_illustrious_integration.py --allow-full-gpu
+# resident core dtype defaults to auto: bfloat16 where the driver supports it, because
+# a frozen fp16 UNet forward is finite but its backward is not (65504 ceiling)
+python experiments/comfy_bridge/verify_illustrious_integration.py --allow-full-gpu --dtype auto
 ```
 
 Pin the GPU deliberately: query `nvidia-smi` for the intended card's index first and
@@ -141,6 +143,11 @@ Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design update
 the licence-based J1 contest, the seed/asset split), and Phase 2a: the real
 Illustrious core streams, rebuilds structurally, lives on the auxiliary GPU and
 trains through boundary-committed writes without disturbing a running service.
-Phase 2b (the full-core coupling run) is implemented and guarded; it waits for the
+Phase 2b (the full-core coupling run) cleared its memory gate on the real card -- a
+128x128 full-UNet step peaks at 6,174 MiB reserved inside the 9.0 GiB budget -- and the
+micro-update that failed there (every write scored NaN on an fp16 core) is fixed: the
+resident core dtype is now selectable with `auto` resolving to bfloat16, non-finite
+gradients are refused before they can poison an Adam moment, gradients are clipped to a
+global norm, and peak VRAM is reported as the run-wide maximum.  It waits for the
 stopped-service window.  No image has been drawn yet.  See `docs/architecture.md`
 sections 8 and 14 for the Phase 2 / Phase 3 Go–No-Go criteria.

@@ -452,10 +452,77 @@ serving?*  No image is drawn -- that is Phase 2b plus the sampler.
 - `Fp32MasterWeights` + `guarded_adam_writes` are the RW-arena write path: Adam on
   fp32 masters while the resident weights stay fp16.
 
-**Dtype policy.**  Frozen core = the checkpoint dtype (fp16).  Trainable plane =
-fp32 masters, cast into the resident fp16 tensors **only at a commit boundary**.
-Gradients and Adam state never live in fp16, so an idle-time micro-update cannot
-round itself into a NaN.
+**Dtype policy (revised after Phase 2b).**  Trainable plane = fp32 masters, cast into
+the resident core tensors **only at a commit boundary**; the coupling CLIs normalise the
+trainable plane to fp32 regardless of the core (`verify_illustrious_unit.py:61`
+`TRAIN_DTYPE`), so master weights and Adam state are never half precision.  What the
+first version of this paragraph got wrong is the *frozen* half: the core's activations
+**and its gradients** are computed in the core dtype, so an fp16 core back-propagates
+through fp16 numbers, and fp32 Adam state only protects the step, not the chain rule.
+The core dtype is therefore an explicit choice -- `--dtype {auto,bf16,fp16,fp32}` via
+`resolve_core_dtype` -- where `auto` means `bfloat16` on a CUDA device that reports
+`is_bf16_supported()` and `float16` otherwise; on CPU `auto` resolves to `float32`,
+because the offline suite proves exactness at `atol=1e-5` and a CPU fp16 core would
+change every one of those numbers.  `torch.cuda.is_bf16_supported()` is asked only for
+a CUDA device, so `--dry-run` never touches the driver.
+
+**Phase 2b post-mortem: 14 refused writes, reported as `bridge = 0.0`.**  The retry of
+the coupling step cleared the memory gate (128x128 peak `reserved` 6,174.0 MiB, VAE ok)
+but committed nothing: `write_attempts = 14`, `accepted_writes = 0`,
+`rejected_scores = [nan] * 14`, unchanged from `lr = 5e-3` down to `1e-6`, with
+`grad_report` showing `anchor_lora 0.0 / bridge 0.0 / guest_lora 169.674`.  Three
+independent facts, each now pinned by a test:
+
+* **The report itself lied.**  The per-area figure was folded with
+  `max(row, float(grad.abs().max()))`, and `max(0.0, nan) == 0.0` -- a NaN compares as
+  neither greater nor less, so it collapses into whatever it meets.  `bridge` was not
+  gradient-starved, its gradients were NaN, and a NaN sitting behind `guest_lora`'s
+  finite 169.674 hid exactly the same way.  `grad_report` now separates the two:
+  `max_abs_grad` is a max over *finite* values only, and the non-finite facts are their
+  own columns (`n_grad_params_non_finite`, `n_grad_elements_non_finite`,
+  `n_update_params_non_finite`), with `non_finite_grads()` naming the parameters.
+* **fp16 has the wrong exponent range for a backward pass.**  Forward stays finite --
+  every norm upcasts internally, which is why `unet_output_finite` was `true` -- but the
+  intermediate *gradient* of a frozen fp16 weight on this core does not fit in 65504.
+  That NaN lodges in `moment_two` (`0.999*v + nan = nan`), the master and the resident
+  tensor inherit it, and every later accept/reject score is NaN.  Learning rate is
+  irrelevant because Adam normalises the magnitude away, which is exactly why `1e-6`
+  changed nothing.  `bfloat16` costs the same 2 bytes per element (VRAM unchanged) with an
+  fp32-width exponent, and the same run then trains: bf16 delivers finite non-zero
+  gradients into all three areas and lowers the loss, while the fp16 twin underflows the
+  same path to a hard `0.0`.  A toy chain (feed `1e-4`, seven x10 stages, `sum().backward()`)
+  reproduces both failure directions: fp16 forward finite with gradient `inf`, bf16
+  forward finite with gradient ~1e7, fp32 exactly `1e7`.
+* **A zero-init gate is a legitimate zero gradient.**  `SdxlCondBridge` multiplies the
+  conditioning delta by `alpha` (`interface_lora.py:269`) and both deformation blocks by a
+  zero-init `up` behind a gate (`interface_lora.py:77`, `interface_lora.py:119`), so on the
+  very first attempt only `bridge.alpha` and `guest_lora.up.weight` *can* receive gradient;
+  `anchor_lora` joins once `alpha` has been committed.  Per-area numbers are maxima over
+  attempts, so arrival still shows at area level -- a flat `0.0` at area level is a real
+  defect, a flat `0.0` for one attempt is not.
+
+**The write path refuses instead of poisoning.**  `guarded_adam_writes` inspects
+`non_finite_grads()` immediately after `backward()`: on any non-finite gradient it skips
+both the Adam step and the scoring forward, records the offending parameter names in
+`grad_refusals`, and stops the loop.  `refused_writes` is part of the accounting, so
+`write_attempts == accepted_writes + rolled_back_writes + refused_writes` holds even when
+nothing was ever written, and no forward is paid for a write that never landed.  Before a
+step, `clip_grads_(max_norm=1.0)` rescales the whole trainable plane by its global norm
+in place -- the grad buffer keeps its arena address -- which turns a first-step 169.674
+into a bounded move; a gradient already inside the limit is left byte-identical and a
+non-finite one is left untouched rather than silently scaled.  `Fp32MasterWeights.step()`
+repeats the check per parameter for callers outside the guarded loop.  Rollback already
+mirrored all four state groups (`master`, `moment_one`, `moment_two`, `last_write`), which
+the new tests re-prove: after a refused step the plane, both moments and the generation
+counter are exactly the boundary, and the next finite gradient trains normally.
+
+**Peak memory is counted across the whole run.**  `verify_illustrious_unit.py`'s
+`release()` calls `torch.cuda.reset_peak_memory_stats()`, so a single read at the end of a
+run reported only the post-VAE window (64.0 / 100.0 MiB) while the 6,174.0 MiB UNet peak
+was measured and then dropped.  The integration CLI samples `step_peak()` after every
+stage, accumulates them in `step_peaks`, and derives `max_allocated_mib` /
+`max_reserved_mib` / `peak_mib` as the run-wide maximum -- the number
+`within_budget` / `within_target` are judged on.
 
 **Every write is a boundary commit.**  A random-access write into live weights is
 metered exactly like an arena commit: the write lands, the loss is re-scored, and a
@@ -553,7 +620,14 @@ python experiments/comfy_bridge/train_stage_a.py --cache cache.safetensors --out
 
 python experiments/comfy_bridge/verify_illustrious_unit.py --device cuda --cleanup
 python experiments/comfy_bridge/verify_illustrious_integration.py --dry-run
+python experiments/comfy_bridge/verify_illustrious_integration.py \
+    --allow-full-gpu --device cuda --latent-side 128 --min-free-mib 8000 --dtype auto
 ```
 
 Every model path arrives as a CLI argument or an environment variable; the
 repository never stores a local path.
+
+The unit CLI keeps its fp16 resident core (validated on the real card in Phase 2a, on a
+4-block `attn2` subset); the exponent range only bit the *full-UNet* coupling step, so
+`--dtype` lives on the integration CLI.  Widening the unit path to `resolve_core_dtype`
+is a follow-up, not part of Phase 2b.

@@ -41,6 +41,27 @@ the three memory fixes that answered it are proven here too:
 * the UNet retrains with gradient checkpointing (``use_reentrant=False``) to a
   bit-identical output *and* gradient, silently, and the flag is inert under
   ``no_grad`` -- so the OFF/ON comparison pays nothing for it.
+
+The retry on the real core then failed in a third way -- 14 attempts, 14 rollbacks,
+every rejected score NaN at every learning rate -- so what made *that* run readable
+and fixable is proven here too:
+
+* ``grad_report`` counts a non-finite gradient in keys of its own instead of folding
+  it into a max, because in Python ``max(0.0, nan)`` is ``0.0``: the "no gradient ever
+  reached ``bridge``" reading was a reporting artefact hiding a NaN;
+* a NaN / Inf gradient is **refused** before it can enter an Adam moment (which would
+  carry it for good), leaving weights, moments and generation byte-identical at the
+  commit boundary and scoring nothing at all -- a smaller rate cannot cure it, so the
+  loop stops instead of burning another forward + backward per retry;
+* the first gradient through a freshly opened gate is clipped to a global norm rather
+  than buying a full-rate write, and clipping keeps the grad buffer's address;
+* ``--dtype auto`` resolves to ``bfloat16`` on a CUDA card and ``float32`` on CPU, and
+  it is the 16-bit *exponent* of a frozen fp16 core that is missing in backward, not
+  the byte width: a toy chain whose activations all fit in fp16 comes back ``inf`` and
+  the same chain in bf16 carries 1e7 -- while the tiny fixture starves the same plane
+  from the underflow side, which is the mirror image of the same defect;
+* the reported peak is the max over **every** step, so the 6174.0 MiB a real UNet step
+  needed can no longer be hidden behind the 100.0 MiB a later VAE step needed.
 """
 
 from __future__ import annotations
@@ -96,6 +117,11 @@ def write_fixture(path: Path, **kwargs: Any) -> dict[str, Any]:
     report = R.write_synthetic_sdxl(path, **options)
     assert not report["problems"], report["problems"]
     return report
+
+
+def no_driver(*args: Any, **kwargs: Any) -> Any:
+    """A CUDA capability query that escapes an offline run is a failure, not a slow path."""
+    raise AssertionError(f"driver consulted offline: {args}")
 
 
 class SyntheticCheckpointMixin:
@@ -638,6 +664,295 @@ class GuardedWriteTests(unittest.TestCase):
         del param, master, evaluate, modes
 
 
+class CoreDtypeSelectionTests(unittest.TestCase):
+    """``--dtype auto`` decides the exponent width, and offline it never wakes a GPU."""
+
+    def test_auto_on_cuda_picks_bfloat16_when_the_card_supports_it(self) -> None:
+        with mock.patch.object(torch.cuda, "is_available", lambda: True), \
+                mock.patch.object(torch.cuda, "is_bf16_supported", lambda: True):
+            dtype, info = R.resolve_core_dtype("cuda", "auto")
+        self.assertIs(dtype, torch.bfloat16)
+        self.assertEqual(info["requested"], "auto")
+        self.assertEqual(info["device"], "cuda")
+        self.assertTrue(info["auto"])
+        self.assertEqual(info["resolved"], str(torch.bfloat16))
+        self.assertIn("exponent", info["reason"])
+
+    def test_auto_on_cuda_without_bf16_support_falls_back_to_fp16(self) -> None:
+        with mock.patch.object(torch.cuda, "is_available", lambda: True), \
+                mock.patch.object(torch.cuda, "is_bf16_supported", lambda: False):
+            dtype, info = R.resolve_core_dtype("cuda:0", "auto")
+        self.assertIs(dtype, torch.float16)
+        self.assertIn("fp16 fallback", info["reason"])
+
+    def test_auto_on_an_uninitialised_cuda_device_never_probes_the_driver(self) -> None:
+        with mock.patch.object(torch.cuda, "is_available", lambda: False), \
+                mock.patch.object(torch.cuda, "is_bf16_supported", no_driver):
+            dtype, _info = R.resolve_core_dtype("cuda", "auto")
+        self.assertIs(dtype, torch.float16)
+
+    def test_auto_on_cpu_picks_fp32_and_never_asks_the_driver(self) -> None:
+        with mock.patch.object(torch.cuda, "is_bf16_supported", no_driver):
+            dtype, info = R.resolve_core_dtype("cpu", "auto")
+        self.assertIs(dtype, torch.float32)
+        self.assertIn("offline exactness", info["reason"])
+
+    def test_every_alias_is_honoured_without_a_capability_query(self) -> None:
+        expected = {
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+        }
+        with mock.patch.object(torch.cuda, "is_available", no_driver), \
+                mock.patch.object(torch.cuda, "is_bf16_supported", no_driver):
+            for label, want in expected.items():
+                for device in ("cpu", "cuda"):
+                    got, info = R.resolve_core_dtype(device, label)
+                    self.assertIs(got, want, (device, label))
+                    self.assertFalse(info["auto"], (device, label))
+            # an explicit request is whitespace- and case-insensitive, even on CUDA
+            got, _info = R.resolve_core_dtype("cuda", " BF16 ")
+        self.assertIs(got, torch.bfloat16)
+
+    def test_an_unknown_spelling_is_refused_at_both_layers(self) -> None:
+        with self.assertRaises(R.RuntimeLoadError) as caught:
+            R.resolve_core_dtype("cpu", "fp8")
+        message = str(caught.exception)
+        self.assertIn("fp8", message)
+        for alias in ("auto", "bf16", "fp16"):
+            self.assertIn(alias, message)
+        # the CLI will not even let it reach the loader
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                integration.parse_args(["--dry-run", "--dtype", "fp8"])
+
+    def test_a_frozen_fp16_body_cannot_carry_a_backward_bf16_can(self) -> None:
+        """The 16-bit exponent, at toy scale: fp16 backward is ``inf``, bf16 holds 1e7.
+
+        The real Phase 2b run had a *finite* fp16 forward (every norm upcasts to fp32
+        internally) and a backward that is not.  Seven frozen fp16 scale-by-10 steps
+        reproduce it exactly: each activation is 1e-4 .. 1e3, far inside fp16, but the
+        gradient back through the first one is 1e7 and fp16 tops out at 65504.  bf16
+        costs the same 2 bytes per element and carries the fp32 exponent, so the same
+        chain comes back finite -- which is why ``auto`` picks it and why no learning
+        rate could have rescued the real run.
+        """
+
+        def chain(dtype: torch.dtype) -> tuple[bool, torch.Tensor]:
+            feed = torch.full((4,), 1e-4, dtype=torch.float32, requires_grad=True)
+            value = feed.to(dtype)
+            for _ in range(7):
+                value = value * 10.0
+            forward_finite = bool(torch.isfinite(value).all())
+            value.sum().backward()
+            assert feed.grad is not None
+            return forward_finite, feed.grad
+
+        hot_forward, hot_grad = chain(torch.float16)
+        self.assertTrue(hot_forward, "the fp16 forward must stay finite, as it did live")
+        self.assertFalse(bool(torch.isfinite(hot_grad).all()), hot_grad)
+
+        cool_forward, cool_grad = chain(torch.bfloat16)
+        self.assertTrue(cool_forward)
+        self.assertTrue(bool(torch.isfinite(cool_grad).all()), cool_grad)
+        self.assertTrue(
+            torch.allclose(cool_grad.float(), torch.full((4,), 1e7), rtol=2e-2),
+            cool_grad,
+        )
+
+
+class NonFiniteGradientTests(unittest.TestCase):
+    """A NaN gradient is counted, refused, and never written into an Adam moment."""
+
+    @staticmethod
+    def _flat(tensors: list[torch.Tensor]) -> torch.Tensor:
+        return torch.cat([tensor.reshape(-1) for tensor in tensors])
+
+    def _assert_state_on_boundary(
+        self, master: R.Fp32MasterWeights, boundary: float
+    ) -> None:
+        """Every Adam buffer still sits exactly on the last commit boundary.
+
+        ``master`` mirrors the *resident weights* (here a constant ``boundary``)
+        while the two moments and ``last_write`` are flat zeros, so a plain
+        "everything is zero" check would confuse the two.
+        """
+        for name in R.Fp32MasterWeights.STATE_NAMES:
+            flat = self._flat(getattr(master, name))
+            self.assertTrue(bool(torch.isfinite(flat).all()), name)
+            expected = boundary if name == "master" else 0.0
+            self.assertTrue(bool((flat == expected).all()), name)
+
+    def test_the_reporting_max_that_turned_a_nan_into_a_zero(self) -> None:
+        """``max(0.0, nan) == 0.0``: the exact reason ``bridge`` read back as ``0.0``."""
+        self.assertEqual(max(0.0, float("nan")), 0.0)
+        # and a NaN sitting behind a large finite value hides just as well -- the
+        # ``guest_lora`` 169.674 in the real report was not the whole story
+        self.assertEqual(max(169.674, float("nan")), 169.674)
+
+        clean, dirty = nn.Parameter(torch.zeros(3)), nn.Parameter(torch.zeros(3))
+        master = R.Fp32MasterWeights([("bridge.p", clean), ("bridge.q", dirty)], lr=1e-3)
+        clean.grad = torch.tensor([5.0, 0.0, 0.0])
+        dirty.grad = torch.full((3,), float("nan"))
+        row = master.grad_report()["bridge"]
+        self.assertEqual(int(row["n_params"]), 2)
+        self.assertEqual(int(row["n_with_grad"]), 2)
+        # the finite magnitude is still reported honestly ...
+        self.assertAlmostEqual(float(row["max_abs_grad"]), 5.0, places=6)
+        # ... and the NaN is its own fact instead of being folded into that max
+        self.assertEqual(int(row["n_grad_params_non_finite"]), 1)
+        self.assertEqual(int(row["n_grad_elements_non_finite"]), 3)
+        self.assertEqual(int(row["n_update_params_non_finite"]), 0)
+        self.assertEqual(master.non_finite_grads(), {"bridge.q": 3})
+        del master, clean, dirty
+
+    def test_a_non_finite_gradient_is_refused_before_any_write(self) -> None:
+        """One NaN stops the loop: plane, moments and generation stay at the boundary."""
+        param = nn.Parameter(torch.ones(4))
+        hook = param.register_hook(lambda grad: grad * float("nan"))
+        modes: list[bool] = []
+
+        def evaluate() -> torch.Tensor:
+            modes.append(bool(torch.is_grad_enabled()))
+            return (param * param).sum()
+
+        master = R.Fp32MasterWeights([("bridge.p", param)], lr=0.5)
+        result = R.guarded_adam_writes(master, evaluate, 3)
+        hook.remove()
+        self.assertEqual(int(result["refused_writes"]), 1)
+        self.assertEqual(int(result["accepted_writes"]), 0)
+        self.assertEqual(int(result["rolled_back_writes"]), 0)
+        self.assertEqual(int(result["write_attempts"]), 1)
+        self.assertEqual(
+            int(result["write_attempts"]),
+            result["accepted_writes"] + result["rolled_back_writes"]
+            + result["refused_writes"],
+        )
+        # nothing was written, so nothing was scored: no wasted third forward
+        self.assertEqual(result["rejected_scores"], [])
+        self.assertEqual(modes, [False, True])
+        self.assertEqual(result["loss_curve"], [result["loss_final"]])
+        # the arena is byte-for-byte the last commit boundary
+        self.assertTrue(torch.equal(param.detach(), torch.ones(4)))
+        self.assertEqual(int(master.version), 0)
+        self._assert_state_on_boundary(master, 1.0)
+        # the diagnosis names the parameters instead of printing a flat 0.0
+        self.assertEqual(len(result["grad_refusals"]), 1)
+        refusal = result["grad_refusals"][0]
+        self.assertEqual(int(refusal["n_params"]), 1)
+        self.assertEqual(int(refusal["n_elements"]), 4)
+        self.assertEqual(refusal["params"], {"bridge.p": 4})
+        self.assertEqual(result["peak_non_finite_grad_params"], {"bridge": 1})
+        self.assertEqual(result["peak_grad"], {"bridge": 0.0})
+        del master, param, evaluate, modes
+
+    def test_step_never_lets_a_nan_into_the_adam_moments(self) -> None:
+        """The second line of defence, for callers outside the guarded loop."""
+        param = nn.Parameter(torch.ones(4))
+        master = R.Fp32MasterWeights([("bridge.p", param)], lr=0.5)
+        param.grad = torch.full((4,), float("nan"))
+        master.step()
+        # ``v = 0.999*v + nan`` is NaN forever, which is what poisoned every score
+        self.assertTrue(torch.equal(param.detach(), torch.ones(4)))
+        self._assert_state_on_boundary(master, 1.0)
+        # the generation counts the attempted step; nothing was written, and the next
+        # finite gradient still trains normally
+        self.assertEqual(int(master.version), 1)
+        param.grad = torch.ones(4)
+        master.step()
+        self.assertEqual(int(master.version), 2)
+        self.assertLess(float(param.detach().max()), 1.0)
+        del master, param
+
+    def test_the_first_gradient_spike_is_scaled_not_stepped_on(self) -> None:
+        """Global-norm clipping, in place: the grad buffer keeps its arena address."""
+        param = nn.Parameter(torch.zeros(3))
+        master = R.Fp32MasterWeights([("guest_lora.p", param)], lr=1e-3)
+        param.grad = torch.tensor([100.0, 0.0, 0.0])
+        address = param.grad.data_ptr()
+        row = master.clip_grads_(1.0)
+        self.assertAlmostEqual(float(row["total_norm"]), 100.0, places=3)
+        self.assertTrue(bool(row["clipped"]))
+        self.assertLess(float(row["coef"]), 1.0)
+        self.assertAlmostEqual(
+            float(torch.linalg.vector_norm(param.grad.float())), 1.0, places=4
+        )
+        # direction preserved, and no reallocation
+        self.assertEqual(param.grad.data_ptr(), address)
+        self.assertTrue(
+            torch.allclose(param.grad / param.grad.max(), torch.tensor([1.0, 0.0, 0.0])),
+            param.grad,
+        )
+        # a gradient already inside the limit is left completely alone
+        param.grad = torch.tensor([0.5, 0.0, 0.0])
+        calm = master.clip_grads_(1.0)
+        self.assertFalse(bool(calm["clipped"]))
+        self.assertEqual(float(calm["coef"]), 1.0)
+        self.assertAlmostEqual(float(param.grad[0]), 0.5, places=6)
+        # a non-finite gradient is reported, not rescaled (scaling NaN changes nothing)
+        param.grad = torch.tensor([float("inf"), 1.0, 0.0])
+        bad = master.clip_grads_(1.0)
+        self.assertFalse(bool(bad["clipped"]))
+        self.assertEqual(int(bad["n_non_finite"]), 1)
+        self.assertEqual(float(bad["coef"]), 1.0)
+        self.assertTrue(bool(torch.isinf(param.grad[0])))
+        del master, param
+
+    def test_guarded_writes_count_the_clips_they_apply(self) -> None:
+        param = nn.Parameter(torch.ones(4))
+
+        def evaluate() -> torch.Tensor:
+            return (param * param).sum()
+
+        master = R.Fp32MasterWeights([("bridge.p", param)], lr=0.5)
+        result = R.guarded_adam_writes(master, evaluate, 2, max_grad_norm=1e-9)
+        self.assertAlmostEqual(float(result["max_grad_norm"]), 1e-9, delta=1e-18)
+        self.assertGreaterEqual(int(result["clipped_writes"]), 1)
+        # a clipped write is still an ordinary write: scored, and undone only if it
+        # failed to lower the loss -- the refusal path is the only one that skips scoring
+        self.assertEqual(int(result["refused_writes"]), 0)
+        self.assertEqual(
+            int(result["write_attempts"]),
+            result["accepted_writes"] + result["rolled_back_writes"],
+        )
+        self.assertLess(result["loss_final"], 4.0)
+        # the default gate is 1.0, and a run with no clipping asked for is still possible
+        other = nn.Parameter(torch.ones(4))
+        master_b = R.Fp32MasterWeights([("bridge.p", other)], lr=0.5)
+        off = R.guarded_adam_writes(master_b, lambda: (other * other).sum(), 2)
+        self.assertAlmostEqual(float(off["max_grad_norm"]), 1.0, delta=1e-12)
+        self.assertEqual(int(off["refused_writes"]), 0)
+        del master, master_b, param, other
+
+    def test_a_rollback_restores_the_adam_moments_not_just_the_weights(self) -> None:
+        """A rejected write rewinds ``m``, ``v``, the generation and the resident copy."""
+        torch.manual_seed(3)
+        param = nn.Parameter(torch.randn(5))
+        master = R.Fp32MasterWeights([("bridge.p", param)], lr=50.0)
+        boundary = master.snapshot()
+        param.grad = torch.randn(5)
+        master.step(50.0)
+        # a hot write really did move the plane, so the rewind below is not a tautology
+        self.assertFalse(torch.equal(self._flat(master.master), boundary.groups["master"]))
+        self.assertFalse(bool((self._flat(master.moment_one) == 0).all()))
+        master.restore(boundary)
+        self.assertEqual(int(master.version), 0)
+        for name in R.Fp32MasterWeights.STATE_NAMES:
+            self.assertTrue(
+                torch.equal(self._flat(getattr(master, name)), boundary.groups[name]),
+                f"{name} did not rewind with the weights",
+            )
+        # the resident tensor is pushed back from the master, byte for byte
+        self.assertTrue(torch.equal(param.detach(), master.master[0].to(param.dtype)))
+        self.assertTrue(
+            torch.equal(param.detach(), boundary.groups["master"].to(param.dtype))
+        )
+        del master, param
+
+
 class BoundaryMirrorTests(unittest.TestCase):
     """``Fp32MasterWeights.snapshot`` / ``advance`` / ``restore`` -- write, never reallocate."""
 
@@ -955,6 +1270,88 @@ class IntegrationCliTests(SyntheticCheckpointMixin, unittest.TestCase):
         self.assertTrue(json.loads(json_out.read_text(encoding="utf-8"))["ok"])
         self.assertFalse(bool(report["memory"]["measured"]))
         self.assertTrue(report["memory"]["within_budget"])
+
+    def test_a_bfloat16_core_reaches_all_three_planes_and_lowers_the_loss(self) -> None:
+        """The Phase 2b core dtype, end to end on CPU: 3 planes train, the loss falls."""
+        out_dir = fresh_dir(self.tmp, "bf16_core")
+        args = integration.parse_args(["--dry-run", "--seed", "7"])
+        row = integration.step_coupling(
+            self.checkpoint, self.header, device="cpu", dtype=torch.bfloat16,
+            sample_side=integration.DRY_SAMPLE_SIDE, args=args, out_dir=out_dir,
+        )
+        self.assertTrue(row["ok"], row["problems"])
+        self.assertEqual(row["dtype"], str(torch.bfloat16))
+        self.assertEqual(row["core_dtype"], str(torch.bfloat16))
+        self.assertLess(row["loss_final"], row["loss_initial"])
+        self.assertEqual(int(row["refused_writes"]), 0, row["grad_refusals"])
+        self.assertGreaterEqual(int(row["accepted_writes"]), 1)
+        for region in ("anchor_lora", "bridge", "guest_lora"):
+            # every plane is reached, and what reached it is a number
+            self.assertGreater(float(row["grad_report_peak"][region]), 0.0, region)
+            report_row = row["grad_report"][region]
+            self.assertGreater(float(report_row["max_abs_grad"]), 0.0, region)
+            self.assertEqual(int(report_row["n_grad_params_non_finite"]), 0, region)
+            self.assertEqual(int(report_row["n_update_params_non_finite"]), 0, region)
+        self.assertTrue(row["weights_finite"])
+        self.assertTrue(row["unet_output_finite"])
+        self.assertGreater(int(row["rw_version"]), 0)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["iface.safetensors"])
+
+    def test_a_16_bit_exponent_core_starves_the_same_gradient_plane(self) -> None:
+        """Same seed, same graph, ``fp16`` core: the forward survives, the gradient does not.
+
+        At fixture scale the loss is small, so a 16-bit exponent fails here from the
+        *underflow* side -- every gradient collapses to exactly ``0.0`` -- while the real
+        core failed from the *overflow* side at ``|grad| ~ 1e7``.  Same defect (the frozen
+        core decides the range the backward may use), same fix; the pair of cases is what
+        shows the byte width is not the variable.
+        """
+        out_dir = fresh_dir(self.tmp, "fp16_core")
+        args = integration.parse_args(["--dry-run", "--seed", "7"])
+        row = integration.step_coupling(
+            self.checkpoint, self.header, device="cpu", dtype=torch.float16,
+            sample_side=integration.DRY_SAMPLE_SIDE, args=args, out_dir=out_dir,
+        )
+        self.assertTrue(row["unet_output_finite"], "the fp16 forward must stay finite")
+        for region in ("anchor_lora", "bridge", "guest_lora"):
+            self.assertEqual(float(row["grad_report_peak"][region]), 0.0, region)
+            self.assertEqual(int(row["grad_report"][region]["n_grad_params_non_finite"]), 0)
+        self.assertFalse(bool(row["ok"]))
+        self.assertIn("no gradient ever reached bridge", row["problems"])
+        self.assertEqual(int(row["refused_writes"]), 0)
+        del args, row, out_dir
+
+    def test_the_run_peak_is_the_worst_step_not_the_last_step(self) -> None:
+        """``release()`` resets the counters, so the run peak must be a max over steps.
+
+        The real run reported ``peak_mib = 100.0`` (the VAE) while the UNet step behind it
+        had needed ``6174.0`` MiB: ``U.release`` calls ``reset_peak_memory_stats``, so a
+        single read after the last step sees only the tail.  Two scripted steps of exactly
+        that shape are what the report must collapse.
+        """
+        scripted = [
+            {"max_allocated_mib": 6159.5, "max_reserved_mib": 6174.0},
+            {"max_allocated_mib": 64.0, "max_reserved_mib": 100.0},
+        ]
+        seen = iter(scripted)
+        with mock.patch.object(integration, "memory_mib", lambda device: next(seen)):
+            code, report = run_cli(integration, ["--dry-run", "--seed", "7"])
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["ok"], report)
+        memory = report["memory"]
+        self.assertEqual([row["step"] for row in memory["step_peaks"]], ["unet", "vae"])
+        self.assertAlmostEqual(memory["max_allocated_mib"], 6159.5, places=1)
+        self.assertAlmostEqual(memory["max_reserved_mib"], 6174.0, places=1)
+        self.assertAlmostEqual(memory["peak_mib"], 6174.0, places=1)
+        self.assertTrue(bool(memory["within_budget"]))
+        self.assertTrue(bool(memory["within_target"]))
+        # the steps are still measured for real -- only the aggregation changed
+        steps = {row["step"]: row for row in report["steps"]}
+        self.assertTrue(steps["unet"]["ok"], steps["unet"]["problems"])
+        self.assertTrue(steps["vae"]["ok"], steps["vae"]["problems"])
+        self.assertLess(steps["unet"]["loss_final"], steps["unet"]["loss_initial"])
+        self.assertEqual(float(memory["step_peaks"][1]["peak_mib"]), 100.0)
+        del scripted, seen
 
     def test_real_run_without_the_flag_refuses_before_any_load(self) -> None:
         def boom(*args: Any, **kwargs: Any) -> Any:

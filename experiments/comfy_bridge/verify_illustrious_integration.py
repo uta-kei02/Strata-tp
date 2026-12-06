@@ -22,6 +22,16 @@ to hold is the coupling, not the aesthetics:
    ``torch.no_grad()`` so it recomputes nothing, and only the writing step keeps a
    graph -- which is what dropped the 640 MiB-per-layer score matrices out of the
    critical path after the first real attempt OOMed inside ``attn1``.
+5. the resident core dtype comes from ``--dtype {auto,bf16,fp16}`` (default
+   ``auto``: ``bfloat16`` on a CUDA device that supports it, otherwise ``fp16``,
+   ``fp32`` on CPU).  ``auto`` prefers bf16 because an fp16 *backward* through the
+   real 4.8 GiB UNet overflows the 65504 ceiling and hands Adam a NaN gradient --
+   14 attempts, 14 rollbacks, at every learning rate -- while bf16 costs the same
+   2 bytes per element and carries the fp32 exponent;
+6. ``memory.peak_mib`` is the **run-wide** maximum, i.e. ``max`` over the per-step
+   peaks recorded in ``memory.step_peaks``.  Each step hands the arena back with
+   ``reset_peak_memory_stats()``, so reading the counters once at the end only ever
+   saw the last step and reported the 100 MiB VAE instead of the 6174 MiB UNet.
 
 Misfire guards -- this is the script most likely to OOM a live service:
 
@@ -41,6 +51,11 @@ Checkpoint path: ``--checkpoint`` or ``JFL_SUBMODEL_PATH`` (no host path baked i
 
 Exit codes: 0 ok, 2 bad invocation / refused, 3 not enough free VRAM,
 4 over budget, 5 a verification step failed.
+
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<aux idx> \
+      JFL_SUBMODEL_PATH=/path/to/core.safetensors \
+      python experiments/comfy_bridge/verify_illustrious_integration.py \
+        --allow-full-gpu --device cuda --latent-side 128 --dtype auto
 """
 
 from __future__ import annotations
@@ -87,6 +102,18 @@ def memory_mib(device: str) -> dict[str, float]:
     return U.torch_mem_mib()
 
 
+def step_peak(name: str, stats: dict[str, float]) -> dict[str, float]:
+    """One step's peak, as it must be summed into the run-wide peak later."""
+    allocated = float(stats.get("max_allocated_mib", 0.0))
+    reserved = float(stats.get("max_reserved_mib", 0.0))
+    return {
+        "step": str(name),
+        "max_allocated_mib": allocated,
+        "max_reserved_mib": reserved,
+        "peak_mib": round(max(allocated, reserved), 1),
+    }
+
+
 def _condition(
     interface: BidirectionalInterfaceLoRA,
     h_anchor: torch.Tensor,
@@ -124,6 +151,7 @@ def step_coupling(
         gradient_checkpointing=checkpointing,
     )
     unet = handle.model
+    core_label = str(dtype)
     for param in unet.parameters():
         param.requires_grad_(False)
     ctx_dim = int(handle.spec.ctx_dim)
@@ -186,8 +214,15 @@ def step_coupling(
 
     master = R.Fp32MasterWeights(trainable, lr=args.lr)
     # boundary-committed writes only: an overshooting rate is rolled back and
-    # halved, so a real UNet cannot be walked off the target by one hot step
-    rewrite = R.guarded_adam_writes(master, score, max(1, int(args.micro_steps)))
+    # halved, so a real UNet cannot be walked off the target by one hot step.  A
+    # non-finite gradient is refused outright (and stops the loop): an Adam write
+    # cannot average away a NaN, and the rate ladder below cannot fix it either
+    rewrite = R.guarded_adam_writes(
+        master,
+        score,
+        max(1, int(args.micro_steps)),
+        max_grad_norm=float(args.max_grad_norm),
+    )
     losses = rewrite["loss_curve"]
     loss_initial = float(losses[0])
     peak_grad = rewrite["peak_grad"]
@@ -236,6 +271,14 @@ def step_coupling(
         problems.append("UNet output holds non-finite values")
     if not weights_finite:
         problems.append("interface holds non-finite weights after the micro rewrite")
+    if int(rewrite["refused_writes"]):
+        # the one failure mode the rate ladder provably cannot cure
+        problems.append(
+            f"{int(rewrite['refused_writes'])} write(s) refused: the backward pass "
+            f"produced a non-finite gradient "
+            f"{[row['params'] for row in rewrite['grad_refusals']]}; a {core_label} "
+            f"core overflows in backward, re-run with --dtype bf16 (or --dtype auto)"
+        )
     if not delta_after_max > 0.0:
         problems.append("guest delta stayed zero after training")
     if not offset_after > 0.0:
@@ -273,8 +316,13 @@ def step_coupling(
             "write_attempts": int(rewrite["write_attempts"]),
             "skipped_slots": int(rewrite["skipped_slots"]),
             "rejected_scores": [float(value) for value in rewrite["rejected_scores"]],
+            "refused_writes": int(rewrite["refused_writes"]),
+            "clipped_writes": int(rewrite["clipped_writes"]),
+            "grad_refusals": list(rewrite["grad_refusals"]),
             "lr_start": float(rewrite["lr_start"]),
             "lr_final": float(rewrite["lr_final"]),
+            "max_grad_norm": float(rewrite["max_grad_norm"]),
+            "peak_non_finite_grad_params": dict(rewrite["peak_non_finite_grad_params"]),
             "rw_version": int(master.version),
             "grad_report": grad_report,
             "grad_report_peak": peak_grad,
@@ -323,6 +371,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="reported memory envelope (reported only; --budget-gib is fatal)")
     parser.add_argument("--gradient-checkpointing", type=int, choices=(0, 1), default=1,
                         help="recompute UNet activations during the micro rewrite (default: on)")
+    parser.add_argument("--dtype", default="auto", choices=tuple(sorted(R.CORE_DTYPE_ALIASES)),
+                        help=(
+                            "resident core dtype; auto = bf16 on CUDA when supported "
+                            "(no fp16 backward overflow), fp16 otherwise, fp32 on CPU"
+                        ))
+    parser.add_argument("--max-grad-norm", type=float, default=1.0,
+                        help="clip the interface gradient to this global norm before each "
+                        "Adam write (0 disables clipping)")
     parser.add_argument("--output-iflora", default="",
                         help="directory for the interface-LoRA (temp dir if unset)")
     parser.add_argument("--anchor-dim", type=int, default=2048,
@@ -446,12 +502,26 @@ def _run(args: argparse.Namespace, tmp: Path) -> tuple[dict[str, Any], int]:
     report["checkpoint"] = checkpoint.name
     report["sample_side"] = sample_side
     report["vae_latent_side"] = vae_side
-    dtype = torch.float16 if args.device.startswith("cuda") else torch.float32
+    try:
+        dtype, selection = R.resolve_core_dtype(args.device, str(args.dtype))
+    except R.RuntimeLoadError as exc:
+        return {
+            "ok": False,
+            "mode": report["mode"],
+            "problems": [str(exc)],
+        }, EXIT_ARGS
     report["dtype"] = str(dtype)
+    report["core_dtype_selection"] = selection
     header = R.open_header(checkpoint)
 
     exit_code = EXIT_OK
     steps: list[dict[str, Any]] = report["steps"]
+    # ``U.release`` hands the arena back *between* steps, and
+    # ``reset_peak_memory_stats`` (inside it) puts the peak back at the live
+    # baseline, so the run-wide peak is the max over the per-step peaks.  Reading
+    # the counters once after the last step is what reported 100 MiB -- the VAE --
+    # while the UNet had needed 6174 MiB.
+    step_peaks: list[dict[str, float]] = []
     try:
         coupling = step_coupling(
             checkpoint, header, device=args.device, dtype=dtype,
@@ -465,19 +535,30 @@ def _run(args: argparse.Namespace, tmp: Path) -> tuple[dict[str, Any], int]:
             "problems": [f"UNet load/forward failed: {exc}"],
         }, EXIT_VERIFY
     steps.append(coupling)
+    step_peaks.append(step_peak("unet", dict(coupling.get("peak_after_unet") or {})))
     U.release(args.device)
 
     vae = U.step_vae(checkpoint, header, device=args.device, dtype=dtype, latent_side=vae_side)
+    vae_peak = step_peak("vae", memory_mib(args.device))
+    vae["peak_after_vae"] = {
+        "max_allocated_mib": vae_peak["max_allocated_mib"],
+        "max_reserved_mib": vae_peak["max_reserved_mib"],
+    }
     steps.append(vae)
+    step_peaks.append(vae_peak)
     U.release(args.device)
 
-    stats = memory_mib(args.device)
-    peak_mib = max(float(stats["max_allocated_mib"]), float(stats["max_reserved_mib"]))
+    peak_allocated = max([float(row["max_allocated_mib"]) for row in step_peaks] or [0.0])
+    peak_reserved = max([float(row["max_reserved_mib"]) for row in step_peaks] or [0.0])
+    stats = {"max_allocated_mib": peak_allocated, "max_reserved_mib": peak_reserved}
+    peak_mib = max(peak_allocated, peak_reserved)
     budget_mib = float(args.budget_gib) * 1024.0
     report["memory"] = {
         "device": args.device,
         "max_allocated_mib": float(stats["max_allocated_mib"]),
         "max_reserved_mib": float(stats["max_reserved_mib"]),
+        # every step measured on its own, so the run-wide numbers can be audited
+        "step_peaks": step_peaks,
         "peak_mib": round(peak_mib, 1),
         "budget_gib": float(args.budget_gib),
         "target_gib": float(args.peak_target_gib),
