@@ -252,6 +252,12 @@ single-file writer that emits sidecars; loss that improves only by unfreezing th
 anchor.
 
 ### Phase 2 — two real model families, real alignment, real draw
+
+Landed first, still without a draw loop (section 14): the real Illustrious core
+is now provably streamable, rebuildable, resident and trainable on the
+auxiliary GPU while production keeps serving.  *(Measured: 279 tests OK, one
+live-service GPU run inside a 600 MiB reserved budget.)*
+
 1. Distill `SdxlCondBridge` from real Qwen hidden states against the real
    Illustrious teacher (`--anchor-backend qwen --teacher-backend clip
    --allow-model-load`), then draw with CLIP completely absent.
@@ -419,7 +425,84 @@ JFL:
 Landing point: Experiment #2 (`Qwen x gpt-oss` / Dense FFN cross-wiring), where
 the candidate population stops being hand-curated.
 
-## 14. Entry points
+## 14. Phase 2a / 2b: the real core, inside a live-service budget (`src/xmoe_rw/loaders/sdxl_runtime.py`)
+
+Phase 2a answers one question only: *can the real rendering core be read, rebuilt,
+resided on the auxiliary GPU and micro-trained while the production service keeps
+serving?*  No image is drawn -- that is Phase 2b plus the sampler.
+
+**The runtime loader layer.**  Everything is header-driven and streaming; the
+4.9 GiB body is never held at once:
+
+- `stream_verify_sdxl_core(path)` reads **one tensor at a time** through the
+  safetensors mmap and checks shape / dtype / finiteness / byte totals against
+  the `SdxlCoreSlot` index.  CLIP keys are dropped before the read, so
+  `n_clip_read` is provably `0`.
+- `derive_unet_spec(header)` + `LiteSdxlUnet` rebuild the UNet *from the header*
+  and `structural_check_unet` proves the module state table equals the key table
+  exactly.  `diffusers.UNet2DConditionModel` cannot do this for this checkpoint:
+  the file is not a stock SDXL UNet (1680 keys, GEGLU feed-forward, no `qkv` bias,
+  zero-conv `proj` stored as a 2-D `[d, d]` matrix, an extra dropout slot in
+  `out_layers`, and per-level depths that do not follow the SDXL pattern).  The
+  VAE, by contrast, maps 1:1 into `AutoencoderKL`.
+- `load_sdxl_attn2_subset(path, max_blocks=N)` lifts a handful of real
+  cross-attention blocks (`to_q/to_k/to_v/to_out.0`) into a trainable
+  `Attn2Stack`; `load_sdxl_vae_only` / `load_sdxl_unet_only` do the same for the
+  VAE and for the whole UNet (Phase 2b).
+- `Fp32MasterWeights` + `guarded_adam_writes` are the RW-arena write path: Adam on
+  fp32 masters while the resident weights stay fp16.
+
+**Dtype policy.**  Frozen core = the checkpoint dtype (fp16).  Trainable plane =
+fp32 masters, cast into the resident fp16 tensors **only at a commit boundary**.
+Gradients and Adam state never live in fp16, so an idle-time micro-update cannot
+round itself into a NaN.
+
+**Every write is a boundary commit.**  A random-access write into live weights is
+metered exactly like an arena commit: the write lands, the loss is re-scored, and a
+write that did not lower it is rolled back to the previous boundary and retried at
+half the rate (down to a floor, then the slot is skipped).  This is not defensive
+decoration: with **real** checkpoint weights the same nominal rate behaves nothing
+like it does on a synthetic fixture.  Measured on the real core, the first write at
+`5e-3` scored 0.520 against a 0.0470 starting loss (an ~11x regression), and later
+attempts at reduced rates still overshot 7 times before settling -- so an unguarded
+write during serving would have moved a live block well away from its trained
+optimum.  The same run, guarded: `5e-3 -> 3.9e-5`, 2 committed writes out of 9
+attempts, 1 slot skipped at the floor, and a commit curve that never rises
+(0.04702 -> 0.04633 -> 0.04560).
+
+**The boundary itself must not cost VRAM.**  Kept per-tensor on the device, a
+snapshot of the 30-tensor trainable plane (197.7 MiB of Adam state) cost that much
+live VRAM in 150 allocator fragments and blew the budget on its own.  `snapshot()` therefore mirrors
+each Adam state group as **one flat buffer in host RAM** (the J3 tier: exactly where
+J2 is allowed to spill a rollback), and `step()` keeps every Adam intermediate in
+an already-allocated buffer, so the write path allocates nothing at all.  Measured
+peak `reserved` on the auxiliary GPU fell from 828 MiB to 454 MiB for the attention
+step (536 MiB overall, budget 600 MiB); the price is one PCIe round trip (~20 ms)
+per rejected write, which never sits on a token path.
+
+**The two verification CLIs, and when to run them.**
+
+| | `verify_illustrious_unit.py` | `verify_illustrious_integration.py` |
+| --- | --- | --- |
+| when | production **running** (`8010` live) | production **stopped** |
+| gate | free VRAM >= `--min-free-mib 1400`, then refuses before loading | `--allow-full-gpu` required, free VRAM >= `--min-free-mib 8000` |
+| budget | torch reserved <= `--max-reserved-mib 600` | <= 9.0 GiB, reported and judged |
+| scope | stream-verify, 4 real `attn2` blocks + interface, VAE decode of one tiny latent | full CLIP-free UNet forward for one timestep + one VAE forward |
+| CPU mode | `--device cpu` | `--dry-run` (synthetic core, and it issues no CUDA query at all) |
+
+Both exit non-zero with an explicit safety message rather than loading anything,
+which is what makes the 5070 usable as a background slot next to a live service.
+
+**Assumptions still open** -- none of them is settled by a header alone:
+`num_groups=32` for every `GroupNorm`; the attention head count (the header stores
+no `heads`, so the loader defaults to 8 and only `head_dim` is pinned by the
+shapes); `GEGLU` using the `tanh` approximation; VAE `scaling_factor = 0.13025`
+(the SDXL constant, not present in the file); and `anchor_dim = 2048`, which in
+Phase 2a is a **placeholder** -- the anchor is not loaded yet, so the bridge input
+is a dummy hidden state.  Each is isolated behind an argument and listed here
+rather than silently baked in.
+
+## 15. Entry points
 
 ```
 python -m xmoe_rw.cli inspect-sdxl       --checkpoint "$JFL_SUBMODEL_PATH" --json
@@ -431,6 +514,9 @@ python -m xmoe_rw.cli doctor
 python experiments/comfy_bridge/simulate_firing_promotion.py --json
 python experiments/comfy_bridge/extract_teacher.py --out cache.safetensors --dry-run --json
 python experiments/comfy_bridge/train_stage_a.py --cache cache.safetensors --out-dir if --align --json
+
+python experiments/comfy_bridge/verify_illustrious_unit.py --device cuda --cleanup
+python experiments/comfy_bridge/verify_illustrious_integration.py --dry-run
 ```
 
 Every model path arrives as a CLI argument or an environment variable; the

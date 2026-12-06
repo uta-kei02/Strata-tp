@@ -45,14 +45,17 @@ src/xmoe_rw/
   slot_abi.py        CrossModelSlot ABI, source families, slot kinds, layer maps
   seed_profile.py    seed cores (the vessel) vs. personal evolution state (the grown asset)
   loaders/           SSD random-read extractors: gguf_slice, safetensors_slice, sdxl_core
+  loaders/sdxl_runtime.py  header-driven real-core loader, fp32-master Adam, boundary commits
   cli.py             inspect-sdxl / inspect-gguf / inspect-safetensors / inspect-iflora / doctor
 experiments/comfy_bridge/
   simulate_firing_promotion.py   firing -> JFL->J3->J2 promotion -> 5070 mode transitions demo
   extract_teacher.py             anchor hidden states + teacher conditioning into one replay cache
   train_stage_a.py               Stage A distillation into a single interface file
+  verify_illustrious_unit.py         real core on the aux GPU while production keeps serving
+  verify_illustrious_integration.py  full CLIP-free UNet + VAE coupling, stopped-service window
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           255 offline tests (CPU only)
+tests/                           279 offline tests (CPU only)
 ```
 
 ## Requirements
@@ -71,6 +74,11 @@ Paths are always passed in, never stored in the repository:
 | anchor GGUF | `--checkpoint` or `JFL_ANCHOR_GGUF` |
 | guest safetensors | `--checkpoint` or `JFL_GUEST_SAFETENSORS` |
 | interface file | `--checkpoint` or `JFL_IF_LORA` |
+
+`torch` with a CUDA build is needed only by the Phase 2 verification CLIs; the VAE
+loader uses `diffusers` when asked to fill an `AutoencoderKL` and needs nothing
+otherwise (the UNet is rebuilt from its own header, because this checkpoint is not
+a stock SDXL UNet).
 
 ## Tests
 
@@ -96,7 +104,20 @@ python experiments/comfy_bridge/simulate_firing_promotion.py
 python experiments/comfy_bridge/extract_teacher.py --out cache.safetensors --json
 python experiments/comfy_bridge/train_stage_a.py --cache cache.safetensors --out-dir if --align --json
 python -m xmoe_rw.cli inspect-iflora --checkpoint if/if_lora.safetensors
+
+# Phase 2a, production still running: stream-verify the real core, train a few real
+# cross-attention blocks on the auxiliary GPU, decode one tiny VAE latent -- the
+# free-VRAM gate refuses before any weight is loaded if the card is too tight
+python experiments/comfy_bridge/verify_illustrious_unit.py --device cuda --cleanup
+
+# Phase 2b, production stopped: one full CLIP-free UNet timestep + one VAE forward
+python experiments/comfy_bridge/verify_illustrious_integration.py --dry-run   # CPU, no CUDA query
+python experiments/comfy_bridge/verify_illustrious_integration.py --allow-full-gpu
 ```
+
+Pin the GPU deliberately: query `nvidia-smi` for the intended card's index first and
+export `CUDA_DEVICE_ORDER=PCI_BUS_ID` plus `CUDA_VISIBLE_DEVICES=<that index>`,
+because PyTorch device numbering does not always match `nvidia-smi` order.
 
 ## The rules that make it safe
 
@@ -115,7 +136,11 @@ python -m xmoe_rw.cli inspect-iflora --checkpoint if/if_lora.safetensors
 - **One file.**  Any artifact that cannot be described by one `.safetensors` file
   and its `__metadata__` is not a valid interface.
 
-Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design
-update (L2 protection lines, the zero-stall rule, the re-training-free fusion
-compressor, the licence-based J1 contest, the seed/asset split).  See
-`docs/architecture.md` for the Phase 2 / Phase 3 Go–No-Go criteria.
+Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design update
+(L2 protection lines, the zero-stall rule, the re-training-free fusion compressor,
+the licence-based J1 contest, the seed/asset split), and Phase 2a: the real
+Illustrious core streams, rebuilds structurally, lives on the auxiliary GPU and
+trains through boundary-committed writes without disturbing a running service.
+Phase 2b (the full-core coupling run) is implemented and guarded; it waits for the
+stopped-service window.  No image has been drawn yet.  See `docs/architecture.md`
+sections 8 and 14 for the Phase 2 / Phase 3 Go–No-Go criteria.

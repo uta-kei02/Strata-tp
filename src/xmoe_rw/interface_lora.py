@@ -324,7 +324,7 @@ def procrustes_initialize(
         raise ValueError("anchor and guest features need the same sample count")
     n = anchor.shape[0]
 
-    offset = torch.zeros(anchor.shape[1])
+    offset = torch.zeros(anchor.shape[1], device=anchor.device, dtype=anchor.dtype)
     x = guest - guest.mean(dim=0) if center else guest
     y = anchor - anchor.mean(dim=0) if center else anchor
     # The ridge / rectangular branch solves for a map that already folds the
@@ -351,7 +351,7 @@ def procrustes_initialize(
         method = "procrustes_kabsch" if reflect else "procrustes_free"
     else:
         gram = x.transpose(0, 1) @ x
-        eye = torch.eye(x.shape[1]) * float(ridge or 0.0)
+        eye = torch.eye(x.shape[1], device=x.device, dtype=x.dtype) * float(ridge or 0.0)
         rot = torch.linalg.solve(gram + eye, x.transpose(0, 1) @ y)
         mapped = x @ rot
         baseline = "identity_alignment" if x.shape[1] == y.shape[1] else "feature_mean"
@@ -457,6 +457,7 @@ class BidirectionalInterfaceLoRA(nn.Module):
             self.bridge = ZeroInitCrossBridge(self.meta.anchor_dim, self.meta.guest_dim)
         self.bridge_kind = "sdxl_cond" if isinstance(bridge, SdxlCondBridge) else "zero_init"
         self.meta.bridge_kind = self.bridge_kind
+        self.meta.extra.update(self._bridge_geometry())
         target = guest_target or self._default_guest_target()
         self.guest_lora = GuestLoRAAdapter(
             self._guest_act_dim(), self._guest_out_dim(), self.meta.lora_rank, target=target
@@ -464,6 +465,24 @@ class BidirectionalInterfaceLoRA(nn.Module):
         self.coactivation = coactivation if coactivation is not None else CoactivationIndex()
 
     # ------------------------------------------------------------------ helpers
+    def _bridge_geometry(self) -> dict[str, int]:
+        """Dims ``load`` needs to rebuild the *same* bridge without guessing.
+
+        ``ZeroInitCrossBridge`` is fully described by ``anchor_dim``/``guest_dim``
+        in the compat header, so it contributes nothing here.
+        """
+        bridge = self.bridge
+        if not isinstance(bridge, SdxlCondBridge):
+            return {}
+        return {
+            "n_prompt_tokens": int(bridge.n_prompt_tokens),
+            "prompt_dim": int(bridge.prompt_dim),
+            "pooled_dim": int(bridge.pooled_dim),
+            "n_latents": int(bridge.n_latents),
+            "latent_dim": int(bridge.latent_dim),
+            "heads": int(bridge.stage1.heads),
+        }
+
     def _default_guest_target(self) -> str:
         kind = self.meta.guest_kind
         if kind == SlotKind.ITERATIVE_GEN.value:
@@ -511,13 +530,32 @@ class BidirectionalInterfaceLoRA(nn.Module):
     def apply_guest(self, guest_act: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.guest_lora(guest_act)
 
+    @staticmethod
+    def _plane(ref: nn.Module) -> tuple[torch.device, torch.dtype]:
+        """Device/dtype a region lives on, so probes never straddle devices."""
+        for param in ref.parameters():
+            return param.device, param.dtype
+        return torch.device("cpu"), torch.float32
+
     def initial_output_is_zero(self, probe: torch.Tensor | None = None) -> dict[str, bool]:
-        """Strict zero-delta check across all three trainable regions."""
+        """Strict zero-delta check across all three trainable regions.
+
+        A caller-supplied ``probe`` is used as-is; every tensor this helper
+        builds itself follows the device and dtype of the region it is fed to,
+        so the same check works on a CPU-resident *and* a GPU-resident
+        interface (Phase 2a loads the trainable plane onto the 5070).
+        """
         with torch.no_grad():
             if probe is None:
-                probe = torch.ones(2, 3, self.meta.anchor_dim, dtype=torch.float32)
+                dev, dt = self._plane(self.anchor_lora)
+                probe = torch.ones(2, 3, self.meta.anchor_dim, device=dev, dtype=dt)
             _, anchor_delta = self.apply_anchor(probe)
-            out = self.cross(probe)
+            if isinstance(self.bridge, SdxlCondBridge):
+                bdev, bdt = self._plane(self.bridge)
+                bridge_probe = probe.to(device=bdev, dtype=bdt)
+            else:
+                bridge_probe = probe
+            out = self.cross(bridge_probe)
             if isinstance(self.bridge, SdxlCondBridge):
                 bridge_flags = {
                     "sdxl_prompt_embeds": bool((out["prompt_embeds"] == 0).all()),
@@ -527,7 +565,8 @@ class BidirectionalInterfaceLoRA(nn.Module):
             else:
                 bridge_delta = out["delta"]
                 bridge_flags = {"bridge_delta": bool((out["delta"] == 0).all())}
-            guest_in = torch.ones(2, self._guest_act_dim(), dtype=torch.float32)
+            gdev, gdt = self._plane(self.guest_lora)
+            guest_in = torch.ones(2, self._guest_act_dim(), device=gdev, dtype=gdt)
             _, guest_delta = self.apply_guest(guest_in)
             flags = dict(bridge_flags)
             flags["anchor_lora"] = bool((anchor_delta == 0).all())
@@ -546,8 +585,15 @@ class BidirectionalInterfaceLoRA(nn.Module):
         return layout
 
     def flat_vector(self) -> torch.Tensor:
+        """Host-side fp32 view of every trainable parameter, in layout order.
+
+        It is the RW-arena serialization vector, so it is always returned on the
+        host even when the trainable plane lives on a GPU (Phase 2a); that keeps
+        compare / ``.numpy()`` / save paths device-agnostic.  ``set_flat_vector``
+        copies back into the parameters on their own device.
+        """
         parts = [
-            param.detach().reshape(-1).to(torch.float32)
+            param.detach().reshape(-1).to(torch.float32).cpu()
             for _, param in sorted(self.named_parameters())
         ]
         return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.float32)
@@ -570,7 +616,9 @@ class BidirectionalInterfaceLoRA(nn.Module):
     def _tensor_payload(self) -> dict[str, torch.Tensor]:
         payload: dict[str, torch.Tensor] = {}
         for name, value in self.state_dict().items():
-            tensor = value.detach().to(torch.float32).clone().contiguous()
+            # ``save_file`` only accepts host tensors, so a GPU-resident
+            # trainable plane is staged back to CPU here (Phase 2a).
+            tensor = value.detach().to(torch.float32).cpu().clone().contiguous()
             payload[name] = tensor
         for record in self.coactivation.to_tensor_dict():
             dtype = DTYPE_BY_NAME.get(record.dtype)
@@ -685,18 +733,65 @@ class BidirectionalInterfaceLoRA(nn.Module):
         return verify_compat(self.meta.as_dict(), other)
 
 
+BRIDGE_GEOMETRY_KEYS = (
+    "n_prompt_tokens",
+    "prompt_dim",
+    "pooled_dim",
+    "n_latents",
+    "latent_dim",
+    "heads",
+)
+
+BRIDGE_GEOMETRY_DEFAULTS = {
+    "n_prompt_tokens": 77,
+    "prompt_dim": 2048,
+    "pooled_dim": 1280,
+    "n_latents": 64,
+    "latent_dim": 256,
+    "heads": 4,
+}
+
+
+def _bridge_geometry_from_tensors(tensors: Mapping[str, torch.Tensor]) -> dict[str, int]:
+    """Recover the cond-bridge dims from its own weight shapes.
+
+    Older or hand-written files may carry no geometry in ``extra``; the tensors
+    describe the module exactly, so use them before falling back to defaults.
+    """
+    found: dict[str, int] = {}
+
+    def shape_of(name: str) -> tuple[int, ...] | None:
+        tensor = tensors.get(name)
+        return tuple(int(d) for d in tensor.shape) if tensor is not None else None
+
+    if (sh := shape_of("bridge.token_queries")) and len(sh) == 2:
+        found["n_prompt_tokens"], found["latent_dim"] = sh[0], sh[1]
+    if (sh := shape_of("bridge.latent_queries")) and len(sh) == 2:
+        found["n_latents"] = sh[0]
+        found.setdefault("latent_dim", sh[1])
+    if (sh := shape_of("bridge.stage2.to_v.weight")) and len(sh) == 2:
+        found["prompt_dim"] = sh[0]
+    if (sh := shape_of("bridge.pooled_head.weight")) and len(sh) == 2:
+        found["pooled_dim"] = sh[0]
+    if (sh := shape_of("bridge.stage1.to_out.weight")) and len(sh) == 2:
+        heads = BRIDGE_GEOMETRY_DEFAULTS["heads"]
+        if found.get("latent_dim") and found["latent_dim"] % heads:
+            heads = 1
+        found["heads"] = heads
+    return found
+
+
 def _build_bridge(row: Mapping[str, Any], tensors: Mapping[str, torch.Tensor]) -> nn.Module:
     if row.get("bridge_kind") == "sdxl_cond":
         extra = row.get("extra") or {}
-        return SdxlCondBridge(
-            int(row["anchor_dim"]),
-            n_prompt_tokens=int(extra.get("n_prompt_tokens", 77)),
-            prompt_dim=int(extra.get("prompt_dim", 2048)),
-            pooled_dim=int(extra.get("pooled_dim", 1280)),
-            n_latents=int(extra.get("n_latents", 64)),
-            latent_dim=int(extra.get("latent_dim", 256)),
-            heads=int(extra.get("heads", 4)),
-        )
+        inferred = _bridge_geometry_from_tensors(tensors)
+        dims = {}
+        for key in BRIDGE_GEOMETRY_KEYS:
+            raw = extra.get(key)
+            if raw is None:
+                raw = inferred.get(key, BRIDGE_GEOMETRY_DEFAULTS[key])
+            dims[key] = int(raw)
+        return SdxlCondBridge(int(row["anchor_dim"]), **dims)
     return ZeroInitCrossBridge(int(row["anchor_dim"]), int(row["guest_dim"]))
 
 
