@@ -47,15 +47,21 @@ src/xmoe_rw/
   loaders/           SSD random-read extractors: gguf_slice, safetensors_slice, sdxl_core
   loaders/sdxl_runtime.py  header-driven real-core loader, fp32-master Adam, boundary commits
   cli.py             inspect-sdxl / inspect-gguf / inspect-safetensors / inspect-iflora / doctor
-experiments/comfy_bridge/
+  audit.py           read-only SSD warehouse forensics (safetensors header, gguf index)
+  sampler.py         Euler / Euler-ancestral multistep sampler with CFG, seeded generators
+  png_io.py          dependency-light PNG writer for generated frames
+  llm_client.py      OpenAI-compatible text-side client (chat completions only)
   simulate_firing_promotion.py   firing -> JFL->J3->J2 promotion -> 5070 mode transitions demo
   extract_teacher.py             anchor hidden states + teacher conditioning into one replay cache
   train_stage_a.py               Stage A distillation into a single interface file
   verify_illustrious_unit.py         real core on the aux GPU while production keeps serving
   verify_illustrious_integration.py  full CLIP-free UNet + VAE coupling, stopped-service window
+  audit_ssd_index.py             whole-warehouse index audit for safetensors + gguf targets
+  verify_rw_pipeline.py          audit -> zero diff -> RW writes -> reload -> rollback
+  generate_e2e_image.py          text -> conditioning -> multistep denoise -> PNG
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           308 offline tests (CPU only)
+tests/                           420 offline tests (CPU only)
 ```
 
 ## Requirements
@@ -115,6 +121,19 @@ python experiments/comfy_bridge/verify_illustrious_integration.py --dry-run   # 
 # resident core dtype defaults to auto: bfloat16 where the driver supports it, because
 # a frozen fp16 UNet forward is finite but its backward is not (65504 ceiling)
 python experiments/comfy_bridge/verify_illustrious_integration.py --allow-full-gpu --dtype auto
+
+# Commit 7: audit the whole SSD warehouse (headers only, no load, no GPU), then prove
+# the self-rewrite end to end, then draw -- sentence -> conditioning -> 20 steps -> PNG
+python experiments/comfy_bridge/audit_ssd_index.py \
+    --checkpoint "$JFL_SUBMODEL_PATH" --extra-models "$JFL_ANCHOR_GGUF" --json-out audit.json
+python experiments/comfy_bridge/verify_rw_pipeline.py --dry-run --json-out rw.json
+python experiments/comfy_bridge/generate_e2e_image.py --dry-run --json-out draw.json
+# real draw (production stopped, 5070 free >= 8000 MiB): the text side is plain HTTP,
+# so it may point at the other card while the image side keeps the 5070
+STRATA_LLM_URL=http://127.0.0.1:8002 python experiments/comfy_bridge/generate_e2e_image.py \
+    --allow-full-gpu --device cuda --dtype auto --cond-mode bridge_rw \
+    --checkpoint "$JFL_SUBMODEL_PATH" --iface "$JFL_IF_LORA" --steps 20 \
+    --out-dir logs/e2e --json-out logs/e2e/report.json
 ```
 
 Pin the GPU deliberately: query `nvidia-smi` for the intended card's index first and
@@ -140,14 +159,20 @@ because PyTorch device numbering does not always match `nvidia-smi` order.
 
 Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design update
 (L2 protection lines, the zero-stall rule, the re-training-free fusion compressor,
-the licence-based J1 contest, the seed/asset split), and Phase 2a: the real
-Illustrious core streams, rebuilds structurally, lives on the auxiliary GPU and
-trains through boundary-committed writes without disturbing a running service.
-Phase 2b (the full-core coupling run) cleared its memory gate on the real card -- a
-128x128 full-UNet step peaks at 6,174 MiB reserved inside the 9.0 GiB budget -- and the
-micro-update that failed there (every write scored NaN on an fp16 core) is fixed: the
-resident core dtype is now selectable with `auto` resolving to bfloat16, non-finite
-gradients are refused before they can poison an Adam moment, gradients are clipped to a
-global norm, and peak VRAM is reported as the run-wide maximum.  It waits for the
-stopped-service window.  No image has been drawn yet.  See `docs/architecture.md`
-sections 8 and 14 for the Phase 2 / Phase 3 Go–No-Go criteria.
+the licence-based J1 contest, the seed/asset split).  Phase 2a: the real Illustrious
+core streams, rebuilds structurally, lives on the auxiliary GPU and trains through
+boundary-committed writes without disturbing a running service.
+
+Phase 2b is **measured and passing on the real card** (`--dtype auto` ->
+`torch.bfloat16`, one stopped-service run): the coupling micro-update lowers the loss
+from `0.580` to `0.276` with `accepted_writes = 2`, `clipped_writes = 10` and
+**`refused_writes = 0`**; finite non-zero gradients reach all three interface regions
+(`anchor_lora` peak 2.29, `bridge` 7041.13, `guest_lora` 46.99); the ON output leaves
+the OFF output by a controlled max-abs offset of `14.68`; and the run-wide peak stays
+at **6,159.5 MiB allocated / 6,174.0 MiB reserved**, inside the 9.0 GiB budget, with a
+clean VAE decode (`ok = true`).
+
+Commit 7 adds the read-only SSD warehouse audit, the end-to-end RW pass-through
+verification, and the `8002`-coupled text -> PNG pipeline (`generate_e2e_image.py`).
+The first real image is one command away in the next stopped-service window; see
+`docs/architecture.md` sections 8, 14, 16 and 17.

@@ -429,7 +429,8 @@ the candidate population stops being hand-curated.
 
 Phase 2a answers one question only: *can the real rendering core be read, rebuilt,
 resided on the auxiliary GPU and micro-trained while the production service keeps
-serving?*  No image is drawn -- that is Phase 2b plus the sampler.
+serving?*  No image is drawn there -- drawing lives in Commit 7's
+`generate_e2e_image.py` (section 17), which rides on the same runtime layer.
 
 **The runtime loader layer.**  Everything is header-driven and streaming; the
 4.9 GiB body is never held at once:
@@ -523,6 +524,20 @@ was measured and then dropped.  The integration CLI samples `step_peak()` after 
 stage, accumulates them in `step_peaks`, and derives `max_allocated_mib` /
 `max_reserved_mib` / `peak_mib` as the run-wide maximum -- the number
 `within_budget` / `within_target` are judged on.
+
+**Phase 2b measured on the real card -- pass.**  In a stopped-service window with
+9,429 MiB free on the auxiliary GPU, one `--allow-full-gpu --dtype auto` run against
+the real Illustrious core passed end to end (`exit_code = 0`, `ok = true`).  Facts, not
+inference: `resolve_core_dtype` picked `torch.bfloat16`; the coupling micro-update moved
+the loss `0.579945 -> 0.275725` with `accepted_writes = 2`, `clipped_writes = 10` and
+**`refused_writes = 0`**; the peak-gradient table shows all three interface regions
+alive and finite (`anchor_lora 2.29`, `bridge 7041.13`, `guest_lora 46.99`); the ON
+output leaves the OFF output by a controlled max-abs offset of `14.68` where the initial
+bit-identical offset was exactly `0.0`; and the run-wide peak stayed at
+**6,159.5 MiB allocated / 6,174.0 MiB reserved**, inside the 9.0 GiB fatal budget and
+inside the 7.0-7.5 GiB target, with the VAE stage clean.  The fp16 twin of this same
+core is what produced the `NaN` loop above -- which is exactly why `auto` resolves to
+`bfloat16` -- and lightweight proxy models (3B / 4B) were skipped as unnecessary.
 
 **Every write is a boundary commit.**  A random-access write into live weights is
 metered exactly like an arena commit: the write lands, the loss is re-scored, and a
@@ -622,6 +637,15 @@ python experiments/comfy_bridge/verify_illustrious_unit.py --device cuda --clean
 python experiments/comfy_bridge/verify_illustrious_integration.py --dry-run
 python experiments/comfy_bridge/verify_illustrious_integration.py \
     --allow-full-gpu --device cuda --latent-side 128 --min-free-mib 8000 --dtype auto
+
+python experiments/comfy_bridge/audit_ssd_index.py \
+    --checkpoint "$JFL_SUBMODEL_PATH" --extra-models "$JFL_ANCHOR_GGUF" --json-out audit.json
+python experiments/comfy_bridge/verify_rw_pipeline.py --dry-run --json-out rw.json
+python experiments/comfy_bridge/generate_e2e_image.py --dry-run --json-out draw.json
+python experiments/comfy_bridge/generate_e2e_image.py \
+    --allow-full-gpu --device cuda --dtype auto --llm-url "$STRATA_LLM_URL" \
+    --cond-mode bridge_rw --checkpoint "$JFL_SUBMODEL_PATH" --iface "$JFL_IF_LORA" \
+    --steps 20 --out-dir logs/e2e --json-out logs/e2e/report.json
 ```
 
 Every model path arrives as a CLI argument or an environment variable; the
@@ -631,3 +655,131 @@ The unit CLI keeps its fp16 resident core (validated on the real card in Phase 2
 4-block `attn2` subset); the exponent range only bit the *full-UNet* coupling step, so
 `--dtype` lives on the integration CLI.  Widening the unit path to `resolve_core_dtype`
 is a follow-up, not part of Phase 2b.
+
+**What the text side really exposes (`8002`).**  Read-only survey of the Strata host
+server (`app/host/server/index.mjs`, not edited):
+
+| Route | Where | Verdict |
+| --- | --- | --- |
+| `GET /v1/models` | `app/host/server/index.mjs:2835`, `:2840` | list of served model ids |
+| `POST /v1/chat/completions` | `app/host/server/index.mjs:2836`, `:2845` | the only inference path; also `/v1/messages` (Anthropic shape) and `/v1/responses` |
+| `POST /v1/responses` | `app/host/server/index.mjs:2836`, `:2838` | `501` / `503` when the native install lacks the capability |
+| anything else | `app/host/server/index.mjs:2809`, `:2968` | `404 No route for METHOD PATH` |
+
+* **There is no `/v1/embeddings` route and no hidden-state endpoint.**  The word
+  `embeddings` appears in `app/host/server/inference.mjs:29` only as a class of
+  non-chat models that must never be picked for a chat.  Confirmed live: `POST
+  /v1/embeddings` returns `404 {"error":{"message":"not found"}}`, `GET /v1/models`
+  returns `200`, `/health` returns `200`.  As of this survey the production `8010`
+  listener is a `python3` process, and `8002` is not listening at all.
+* **Consequence for the pipeline.**  The text side can only hand over *text* (prompt
+  expansion / tag extraction through `chat completions`), never a vector.  So
+  `llm_client.py` speaks chat-completions only, and `generate_e2e_image.py` treats the
+  reply as conditioning *input text*, which the bridge turns into `prompt_embeds` +
+  `pooled`.  A hidden-state tap on the anchor stays an Experiment #2 item, unverified here.
+
+## 16. SSD warehouse audit (`src/xmoe_rw/audit.py`, `experiments/comfy_bridge/audit_ssd_index.py`)
+
+Before anything is fished up from JFL, the warehouse itself is auditable -- read-only,
+header / mmap only, no model body load, no GPU allocation.
+
+* **`audit_safetensors_index(path)`.**  Parses the header JSON without the tensor
+  library, then proves the physical contract: offset ascending, no overlap, no
+  overhang past the data region, `data_end` consistent with the file size, dtype
+  vocabulary legal, component split (UNet / VAE / CLIP-L / OpenCLIP-bigG / other),
+  the SDXL core fingerprint (`1680` UNet + `248` VAE keys) and `n_clip_excluded`.
+  `stream_finite_scan` optionally walks the mmap one tensor at a time (peak RAM = a
+  single tensor) and reports NaN / Inf counts.
+* **`audit_gguf_header(path)`.**  Reads magic, version, the KV metadata table and the
+  tensor-info table only; it checks that every tensor's offset+len lies inside the
+  file and that the alignment padding is respected, and lifts the architecture facts a
+  cross-model slot needs first: `embedding_length`, `block_count`, `expert_count`
+  (plus the quantisation histogram, so a `Q8_0` vs `F16` expert slot cost is known
+  before any promotion is considered).
+* **`audit_many(paths)`.**  Takes `--checkpoint` plus any number of `--extra-models`,
+  de-duplicates, and emits one JSON document with per-target verdicts, `n_ok` /
+  `n_failed`, and GiB totals (`total_gib`, `core_gib`, `clip_gib_excluded`).  A
+  corrupted header, a truncated file, an out-of-range offset or an unknown dtype is a
+  named `problems[]` entry, never an exception leaking out of the CLI.
+* **The SDXL layout expectation is part of the verdict.**  A `--dry-run` audit of the
+  synthetic fixtures therefore exits non-zero (measured: `n_ok = 1`, `n_failed = 1` with
+  `UNet tensor count 230 != expected 1680` and `VAE tensor count 124 != expected 248`,
+  exit code `5`); a fixture audit should pass `--no-expect-sdxl`, which returns exit
+  code `0`.  This is a deliberate gate, not a false alarm: silently accepting a file
+  whose core shape differs from Experiment #1's layout is how a wrong checkpoint would
+  ever reach a draw.
+
+This is the read-only half of "the SSD is a league": the promotion machinery consumes
+exactly these facts (`estimate_vram_bytes`, family, dims) and nothing else.
+
+## 17. RW pass-through and the first real drawing path (`verify_rw_pipeline.py`, `generate_e2e_image.py`)
+
+**The pass-through (`src/xmoe_rw/rw_arena.py` + `loaders/sdxl_runtime.py` in one
+story).**  `verify_rw_pipeline.py` runs the self-modification loop as a single
+sequence, because each stage alone has already been tested -- what has never been
+tested is the *handover* between them:
+
+1. audit the checkpoint and the interface file (section 16 gates, both must pass);
+2. prove the initial state is an exact identity (guest delta and anchor delta both
+   `0.0`, bit-for-bit);
+3. run `guarded_adam_writes` and require `loss` non-increasing, gradients finite in
+   all three regions, `refused_writes == 0`, and
+   `write_attempts == accepted + rolled_back + refused`;
+4. write the artifact as **one** `iface.safetensors` (no sidecar) and re-read it;
+5. rebuild a *clean* model and load that file into it, requiring the trained delta to
+   survive byte-exactly (`guest_delta_max_abs > 0`, `W_assoc` included);
+6. force a deliberately regressing update and check the rollback restores the boundary
+   -- weights, both Adam moments and the generation counter.
+
+Measured offline (`--dry-run`, CPU, fp32 core): all six stages report `ok`, and the
+numbers are these --
+
+* rw: `write_attempts = 4` = **4 accepted + 0 rolled back + 0 refused**, `skipped_slots
+  = 0`, `grad_refusals = []`, every one of the 30 trainable parameters carrying a finite
+  gradient in all three regions, loss `4.29e-09 -> 2.94e-09`, `loss_curve` length exactly
+  `accepted_writes + 1`, arena `rw_version` advanced to 4.
+* save: **one** file (`n_sidecars = 0`), 35 tensors across the four regions
+  `anchor_lora` / `bridge` / `guest_lora` / `coactivation`, `compat_hash` written.
+* reload into a *cleanly rebuilt* model: `unet_and_context_bit_identical = true` and
+  `flat_vector_bit_identical = true` at `tolerance = 0.0`, while the trained delta is
+  still visible (`guest_delta_max_abs = 8.2e-4`) -- i.e. the file round-trips and is not
+  being served from the process that wrote it.
+* regression: a forced damaging update (`damage_scale = 2.0`) changes the weights
+  (max-abs `1.2e-3`), and the rollback restores boundary weights, boundary output and
+  the generation counter exactly (`loop_plane_restored_exact = true`,
+  `loss_after_restore == loss_before`).
+
+**Drawing (`src/xmoe_rw/sampler.py`, `png_io.py`, `experiments/comfy_bridge/generate_e2e_image.py`).**
+One command: text in, PNG out.
+
+```
+prompt --(+ --llm-url expansion)--> conditioning (two modes) --> multistep sampler
+       --> real VAE decode --> PNG + JSON report
+```
+
+* `--cond-mode clip_baseline` drives the rebuilt core with the checkpoint's own
+  conditioning (or a deterministic placeholder) to judge the *core + sampler + VAE*
+  path on its own.  Note it is a CLIP **substitute**: the 587 CLIP tensors are never
+  loaded, so this measures our rebuilt core, not reference-CLIP fidelity, which stays unverified.
+* `--cond-mode bridge_rw` uses no CLIP at all: `SdxlCondBridge` turns anchor hidden
+  states into `prompt_embeds [B, 77, 2048]` + `pooled [B, 1280]`, drawn twice from the
+  same latent with the interface OFF and ON, so the RW effect is directly comparable.
+* Sampler: `euler` / `euler_a`, CFG (`--cfg-scale`), `--steps` (default 20),
+  `--width` / `--height`, `--seed`, `--dtype auto` (`bf16` on a CUDA card), everything
+  under `torch.no_grad()`.  Each generator is now explicitly `manual_seed`-ed, which
+  makes the run reproducible: the same `--seed` + same prompt in two separate processes
+  produced **byte-identical** PNGs; a different seed changed them (max byte delta 255).
+  Reproducibility holds because the placeholder conditioning is itself seeded from the
+  prompt text (`generate_e2e_image.py:93` `text_seed`), so prompt is part of the seed
+  contract.
+* **Known placeholder, unverified.**  SDXL's `added_cond_kwargs` wants *pre-embedded*
+  `text_embeds` (1280) and `time_ids` (1536): the six `Embedder(2 -> 256)` front-ends
+  that turn raw `time_ids` into that vector do not live under `model.diffusion_model.*`
+  in this checkpoint, so they are not part of the rebuilt core.  Until real CLIP-
+  pooled / embedder vectors are supplied (teacher cache or a loaded text encoder), the
+  CLI feeds a deterministic placeholder `time_ids`; the loop, shapes, finiteness and
+  RW coupling are what this proves, photorealistic prompt-fidelity is not.
+* Device separation: the text side is an HTTP client (it can point at the 2080 Ti box),
+  the image side holds the 5070 and keeps the same hard guards as the coupling CLI
+  (`--allow-full-gpu` required for a real run, `--min-free-mib 8000`, refusal before
+  any load), and each stage releases before the next.
