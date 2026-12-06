@@ -48,6 +48,7 @@ src/xmoe_rw/
   loaders/sdxl_runtime.py  header-driven real-core loader, fp32-master Adam, boundary commits
   cli.py             inspect-sdxl / inspect-gguf / inspect-safetensors / inspect-iflora / doctor
   audit.py           read-only SSD warehouse forensics (safetensors header, gguf index)
+  l4_policy.py       one L4 page table: original-file refs, clean drop, unified demand-load
   sampler.py         Euler / Euler-ancestral multistep sampler with CFG, seeded generators
   png_io.py          dependency-light PNG writer for generated frames
   llm_client.py      OpenAI-compatible text-side client (chat completions only)
@@ -59,9 +60,10 @@ src/xmoe_rw/
   audit_ssd_index.py             whole-warehouse index audit for safetensors + gguf targets
   verify_rw_pipeline.py          audit -> zero diff -> RW writes -> reload -> rollback
   generate_e2e_image.py          text -> conditioning -> multistep denoise -> PNG
+  l2_tier_cli.py                 shared L2 lease + block-streaming flags for those two CLIs
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           420 offline tests (CPU only)
+tests/                           482 offline tests (CPU only)
 ```
 
 ## Requirements
@@ -134,6 +136,14 @@ STRATA_LLM_URL=http://127.0.0.1:8002 python experiments/comfy_bridge/generate_e2
     --allow-full-gpu --device cuda --dtype auto --cond-mode bridge_rw \
     --checkpoint "$JFL_SUBMODEL_PATH" --iface "$JFL_IF_LORA" --steps 20 \
     --out-dir logs/e2e --json-out logs/e2e/report.json
+
+# Commit 8: free the 5070's L2 banks into L3 while the LLM keeps serving (L1 + L3),
+# draw out of a sliding block window, and let passed blocks vanish instead of being
+# parked in RAM -- they come back by reading their own bytes out of the original file
+python experiments/comfy_bridge/verify_rw_pipeline.py --dry-run \
+    --l2-demote partial --l4-clean-drop --block-streaming --json-out rw_tier.json
+python experiments/comfy_bridge/generate_e2e_image.py --dry-run \
+    --l2-demote full --l4-clean-drop --block-streaming --json-out draw_tier.json
 ```
 
 Pin the GPU deliberately: query `nvidia-smi` for the intended card's index first and
@@ -156,6 +166,15 @@ because PyTorch device numbering does not always match `nvidia-smi` order.
   colder naturalised expert out of its seat.  Generative cores stay on J2 by kind.
 - **One file.**  Any artifact that cannot be described by one `.safetensors` file
   and its `__metadata__` is not a valid interface.
+- **L4 is the original, never a backup.**  An immutable block that leaves L2 or L3
+  is erased outright (clean drop: zero disk bytes, zero stash) and comes back by
+  reading its own byte range out of the `.safetensors` / `.gguf` it came from.  Only
+  RW deltas are sticky: they stay in L3 and must flush to the one interface file, so
+  no anonymous swap and no spill file is ever written.
+- **One card, two tenants.**  Rendering blocks share the 5070's banks with the LLM's
+  L2 experts, and may *never* enter L1 -- the cap is structural (`max_tier`), not a
+  tie-break -- while a wave-scored, fast-decaying boost keeps only the block under
+  execution and its small lookahead resident.
 
 Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design update
 (L2 protection lines, the zero-stall rule, the re-training-free fusion compressor,
@@ -174,5 +193,16 @@ clean VAE decode (`ok = true`).
 
 Commit 7 adds the read-only SSD warehouse audit, the end-to-end RW pass-through
 verification, and the `8002`-coupled text -> PNG pipeline (`generate_e2e_image.py`).
+
+Commit 8 unifies the cold tier: every managed block now carries an `L4SourceRef`
+into its original file, eviction is a clean drop (`disk_write_bytes = 0`) and firing
+is a demand-load from that same original, whether the block is a base-vessel GGUF
+expert or an SDXL UNet block.  On top of it sit the sliding-window block streaming
+(`--block-streaming` / `--window-mib`), the two-tenant L2 scoring with a structural
+L1 ban for rendering blocks, and `L2DemoteLease`, which steps the co-processor card
+down to L3 and always brings it back -- even if the draw raised.  Measured offline:
+`clean_drops = 510`, `l3_stash_moves = 0`, `l4_disk_write_bytes = 0`,
+`l1_intrusions = 0`, `within_window = true`, 482 tests OK.
+
 The first real image is one command away in the next stopped-service window; see
-`docs/architecture.md` sections 8, 14, 16 and 17.
+`docs/architecture.md` sections 8, 14, 16, 17 and 18.

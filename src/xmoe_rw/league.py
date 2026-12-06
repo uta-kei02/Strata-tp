@@ -16,7 +16,14 @@ Two safety properties are structural, not aspirational:
   incumbent issues ``PROMOTE_J2_TO_J1`` / ``DEMOTE_J1_TO_J2``.  The anchor
   backbone itself is never displaced, so language quality is not wagered;
 * demotion afterglow (cooldown + reheat margin) -- a module that just fell cannot
-  immediately bounce back, which kills tier ping-pong.
+  immediately bounce back, which kills tier ping-pong;
+* hard tier affinity -- every block also carries a structural ceiling
+  (``TierAffinity.max_tier``).  Rendering blocks (``role="vision_block"``) are
+  capped at J2, so no amount of firing can push them into the anchor stack: the
+  J1 contest scores them at -inf instead of merely hoping the heat stays low.
+  On top of that ``WaveScoredL2Policy`` re-scores the *inside of J2* while a
+  drawing pass runs, so UNet blocks and LLM experts can share the same 5070
+  banks without the rendering pass starving the conversation.
 """
 
 from __future__ import annotations
@@ -62,6 +69,68 @@ class LeagueCommand(str, Enum):
 
 class LicenseError(RuntimeError):
     """The requested tier exceeds the module's licence ceiling."""
+
+
+#: roles the league knows about.  ``vision_block`` is the rendering half of the
+#: engine (SDXL UNet blocks / VAE) and is the only role capped below J1.
+ANCHOR_ROLE = "anchor_expert"
+TEXT_ROLE = "text_module"
+VISION_ROLE = "vision_block"
+
+ROLE_L1_ALLOWED = frozenset({ANCHOR_ROLE, TEXT_ROLE})
+
+
+@dataclass(frozen=True)
+class TierAffinity:
+    """Structural tier reach of one managed block.
+
+    ``ceiling`` on :class:`LeagueEntry` is an *earned* licence -- it flips when a
+    foreign expert is fused into the anchor's own format.  ``max_tier`` is
+    different in kind: it is an architecture fact that no score may override.
+    That is how a rendering block fires forty-plus times per pass and still
+    never lands in the anchor stack.
+    """
+
+    max_tier: Tier = Tier.J1
+    allowed_tiers: frozenset = frozenset({Tier.J1, Tier.J2, Tier.J3, Tier.JFL})
+    role: str = TEXT_ROLE
+
+    def may_enter(self, tier: Tier) -> bool:
+        if tier not in self.allowed_tiers:
+            return False
+        return tier.rank >= self.max_tier.rank
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "max_tier": self.max_tier.value,
+            "allowed_tiers": sorted(t.value for t in self.allowed_tiers),
+        }
+
+    @classmethod
+    def for_role(
+        cls,
+        role: Any,
+        *,
+        max_tier: Any = None,
+        allowed_tiers: Any = None,
+    ) -> "TierAffinity":
+        role_text = str(role or TEXT_ROLE).strip().lower().replace("-", "_")
+        if max_tier is None:
+            cap = Tier.J2 if role_text == VISION_ROLE else Tier.J1
+        else:
+            cap = max_tier if isinstance(max_tier, Tier) else Tier(str(max_tier).upper())
+        if allowed_tiers is None:
+            allowed = frozenset(t for t in Tier if t.rank >= cap.rank)
+        else:
+            allowed = frozenset(
+                t if isinstance(t, Tier) else Tier(str(t).upper()) for t in allowed_tiers
+            )
+        if cap not in allowed:
+            raise ValueError(f"max_tier {cap.value} must be one of the allowed tiers")
+        if role_text == VISION_ROLE and Tier.J1 in allowed:
+            raise ValueError("vision blocks may never be allowed into J1")
+        return cls(max_tier=cap, allowed_tiers=allowed, role=role_text)
 
 
 @dataclass
@@ -110,7 +179,21 @@ class LeagueEntry:
     last_demote: int = -10**6
     contributions: float = 0.0
     bytes_estimate: int = 0
+    #: structural reach (role + hard cap); defaults to an ordinary text module
+    affinity: TierAffinity = field(default_factory=TierAffinity)
     history: list[str] = field(default_factory=list)
+
+    @property
+    def role(self) -> str:
+        return self.affinity.role
+
+    @property
+    def max_tier(self) -> Tier:
+        return self.affinity.max_tier
+
+    @property
+    def vision(self) -> bool:
+        return self.affinity.role == VISION_ROLE
 
     @property
     def protected(self) -> bool:
@@ -128,6 +211,9 @@ class LeagueEntry:
             "ticks_in_tier": self.ticks_in_tier,
             "j1_licensed": bool(self.j1_licensed),
             "is_anchor": bool(self.is_anchor),
+            "role": self.affinity.role,
+            "max_tier": self.affinity.max_tier.value,
+            "allowed_tiers": sorted(t.value for t in self.affinity.allowed_tiers),
         }
 
 
@@ -182,16 +268,21 @@ class FireLeagueController:
         slot_kind: Any,
         *,
         score: float = 0.0,
+        affinity: TierAffinity | None = None,
     ) -> LeagueEntry:
         family = SourceFamily.parse(source_family)
+        aff = affinity if affinity is not None else TierAffinity()
         ceiling = Tier.J1 if family is self.anchor_family else Tier.J2
+        if ceiling.rank < aff.max_tier.rank:
+            ceiling = aff.max_tier
         entry = LeagueEntry(
             guest_id=guest_id,
             source_family=family,
             slot_kind=SlotKind.parse(slot_kind),
             score=float(score),
             ceiling=ceiling,
-            j1_licensed=ceiling is Tier.J1,
+            j1_licensed=ceiling is Tier.J1 and aff.may_enter(Tier.J1),
+            affinity=aff,
         )
         self._entries[guest_id] = entry
         return entry
@@ -204,10 +295,47 @@ class FireLeagueController:
         *,
         score: float = 0.0,
         bytes_estimate: int = 0,
+        role: Any = None,
+        max_tier: Any = None,
+        allowed_tiers: Any = None,
     ) -> LeagueEntry:
-        entry = self._make_entry(guest_id, source_family, slot_kind, score=score)
+        aff = None
+        if role is not None or max_tier is not None or allowed_tiers is not None:
+            aff = TierAffinity.for_role(
+                role if role is not None else TEXT_ROLE,
+                max_tier=max_tier,
+                allowed_tiers=allowed_tiers,
+            )
+        entry = self._make_entry(guest_id, source_family, slot_kind, score=score, affinity=aff)
         entry.bytes_estimate = int(bytes_estimate)
         entry.history.append(f"register@{entry.tier.value}")
+        return entry
+
+    def register_vision_block(
+        self,
+        block_id: str,
+        *,
+        score: float = 0.0,
+        bytes_estimate: int = 0,
+        source_family: Any = SourceFamily.SDXL_CORE,
+    ) -> LeagueEntry:
+        """Register one rendering block under the hard J2 ceiling.
+
+        Used for every SDXL UNet block and the VAE.  ``max_tier=J2`` is a
+        structural constraint: these blocks compete for the 5070 (J2) banks and
+        are structurally excluded from the anchor stack (J1), no matter how hot
+        the firing gets.
+        """
+        entry = self.register(
+            block_id,
+            source_family,
+            SlotKind.ITERATIVE_GEN,
+            score=score,
+            bytes_estimate=bytes_estimate,
+            role=VISION_ROLE,
+            max_tier=Tier.J2,
+        )
+        entry.history.append("vision_block:max_tier=J2")
         return entry
 
     def entry(self, guest_id: str) -> LeagueEntry:
@@ -261,7 +389,28 @@ class FireLeagueController:
 
     def licensed_for_j1(self, guest_id: str) -> bool:
         entry = self.entry(guest_id)
-        return bool(entry.j1_licensed and entry.slot_kind is not SlotKind.ITERATIVE_GEN)
+        return bool(
+            entry.affinity.may_enter(Tier.J1)
+            and entry.j1_licensed
+            and entry.slot_kind is not SlotKind.ITERATIVE_GEN
+        )
+
+    def may_enter(self, guest_id: str, tier: Any) -> bool:
+        """Whether the hard affinity of ``guest_id`` permits sitting in ``tier``."""
+        want = tier if isinstance(tier, Tier) else Tier(str(tier).upper())
+        return self.entry(guest_id).affinity.may_enter(want)
+
+    def l1_score(self, guest_id: str) -> float:
+        """The J1 contest score, or -inf for anything structurally barred.
+
+        A rendering block heats up like anything else -- it fires 40+ times per
+        image -- but its score is never allowed to buy an anchor seat, so the
+        contest drops it with -inf rather than with a tuned threshold.
+        """
+        entry = self.entry(guest_id)
+        if not entry.affinity.may_enter(Tier.J1):
+            return float("-inf")
+        return float(entry.score)
 
     def j1_seat(self) -> LeagueEntry | None:
         members = self.entries(Tier.J1)
@@ -310,7 +459,11 @@ class FireLeagueController:
                     out.append(self._move(entry, LeagueCommand.PROMOTE_J3_TO_J2, Tier.J2,
                                           "association bar reached"))
         elif entry.tier is Tier.J2:
-            if self.licensed_for_j1(entry.guest_id) and cfg.j1_contest:
+            if (
+                entry.affinity.may_enter(Tier.J1)
+                and self.licensed_for_j1(entry.guest_id)
+                and cfg.j1_contest
+            ):
                 need = cfg.t_j1 + (cfg.reheat_margin if reheat else 0.0)
                 if entry.score >= need:
                     out.extend(self._contest_j1(entry))
@@ -374,6 +527,11 @@ class FireLeagueController:
             raise LicenseError(
                 f"guest {guest_id!r} (family={entry.source_family.value}) may not enter "
                 f"{tier.value}; licence ceiling is {entry.ceiling.value}"
+            )
+        if tier.rank < entry.affinity.max_tier.rank or tier not in entry.affinity.allowed_tiers:
+            raise LicenseError(
+                f"block {guest_id!r} (role={entry.affinity.role}) is structurally capped at "
+                f"{entry.affinity.max_tier.value}; {tier.value} is not reachable at all"
             )
         if tier.rank >= entry.tier.rank:
             raise ValueError(f"{tier.value} is not hotter than {entry.tier.value}")
@@ -482,6 +640,8 @@ class FireLeagueController:
                     cmd, dst = LeagueCommand.DEMOTE_TO_J3, Tier.J3
                 else:
                     cmd, dst = LeagueCommand.EVICT_TO_JFL, tier.colder()
+                if not victim.affinity.may_enter(dst):
+                    break
                 tr = self._move(victim, cmd, dst, "capacity pressure")
                 if sink is not None:
                     sink.append(tr)
@@ -511,6 +671,15 @@ class FireLeagueController:
             "transitions": len(self._log),
             "j1_licensed": sum(1 for e in self._entries.values() if e.j1_licensed),
             "j1_seats_used": len(self.entries(Tier.J1)),
+            "by_role": {
+                role: sum(1 for e in self._entries.values() if e.affinity.role == role)
+                for role in sorted({e.affinity.role for e in self._entries.values()})
+            },
+            "l1_intrusions": sum(
+                1
+                for e in self._entries.values()
+                if not e.affinity.may_enter(Tier.J1) and e.tier is Tier.J1
+            ),
             "config": {
                 "t_j3": self.config.t_j3,
                 "t_j2": self.config.t_j2,
@@ -521,5 +690,308 @@ class FireLeagueController:
                 "capacity_j1": self.config.capacity_j1,
                 "capacity_j2": self.config.capacity_j2,
                 "capacity_j3": self.config.capacity_j3,
+            },
+        }
+
+
+# --------------------------------------------------------------------------- L2 wave policy
+KIB = 1024
+MIB = 1024 * KIB
+GIB = 1024 * MIB
+
+#: L1 / L2 / L3 / L4 shorthand used by the scheduler and the 5070 lease
+TIER_OF_LAYER = {"L1": Tier.J1, "L2": Tier.J2, "L3": Tier.J3, "L4": Tier.JFL}
+
+
+def tier_for_layer(layer: Any) -> Tier:
+    """Map an ``L1``/``L2``/``L3``/``L4`` name onto a league tier."""
+    if isinstance(layer, Tier):
+        return layer
+    key = str(layer or "").strip().upper()
+    if key not in TIER_OF_LAYER:
+        raise ValueError(f"unknown memory layer: {layer!r}")
+    return TIER_OF_LAYER[key]
+
+
+@dataclass
+class WavePolicyConfig:
+    """Coefficients of the special J2 (= L2 / 5070) inside-the-bank score.
+
+    ``score_l2(b, t) = ema_heat(b, t) + beta_active(t) * wave_boost(b, cursor)
+    - gamma * size_penalty(b)``
+    """
+
+    #: bytes of 5070 bank space the policy may hand out
+    l2_budget_bytes: int = 3 * GIB
+    #: beta_active: zero between drawing passes, non-zero while one runs
+    beta_active: float = 6.0
+    #: how many blocks past the cursor are prefetched (cursor+1 .. cursor+N)
+    lookahead: int = 2
+    #: gamma: weight on relative footprint
+    gamma: float = 1.5
+    #: heat added per fire and the per-role half-lives, in policy ticks
+    fire_gain: float = 1.0
+    llm_half_life: float = 12.0
+    #: rendering blocks cool much faster, so the LLM reclaims the banks as soon
+    #: as the pass is over
+    vision_half_life: float = 1.0
+    #: prefetch boost, relative to the block actually under execution
+    prefetch_boost: float = 0.75
+
+
+@dataclass
+class _WaveMember:
+    block_id: str
+    vision: bool
+    nbytes: int
+    heat: float = 0.0
+    order: int | None = None
+    last_fire: int = -10**9
+
+
+class WaveScoredL2Policy:
+    """Two-tier scoring for the shared 5070 banks.
+
+    The ordinary league heat says "this module is generally hot".  Inside J2
+    that is not enough: a rendering pass fires the *same* UNet blocks 40+ times
+    in a fixed order, which under plain heat would look like the hottest thing
+    on the box -- and, without the hard ``max_tier`` above, would promote them
+    into the anchor stack.
+
+    So the L2 contest gets its own score:
+
+    * while a pass runs (``beta_active > 0``) only the block under execution and
+      the small prefetch window get a large boost, so blocks ``k, k+1, k+2`` win
+      their slots against cold LLM experts;
+    * a block that the wave has already swept past (``order < cursor``) drops to
+      zero boost immediately and decays with the short vision half-life, which
+      is how the frame gets handed straight back to the language side;
+    * ``gamma * size_penalty`` keeps a 900 MiB block from beating three 40 MiB
+      blocks that are together doing more work.
+
+    When ``beta_active == 0`` (no drawing pass) the boost is gone and the score
+    degenerates to plain heat, so a plain conversation keeps the exact behaviour
+    it always had.
+    """
+
+    def __init__(self, config: WavePolicyConfig | None = None) -> None:
+        self.config = config or WavePolicyConfig()
+        self._members: dict[str, _WaveMember] = {}
+        self._clock = 0
+        self._beta = 0.0
+        self._cursor: int | None = None
+        self._pass_id = 0
+        self._swaps = 0
+
+    # ------------------------------------------------------------------ membership
+    def register(
+        self,
+        block_id: str,
+        *,
+        nbytes: int = 0,
+        vision: bool | None = None,
+        order: int | None = None,
+        heat: float = 0.0,
+    ) -> _WaveMember:
+        is_vision = vision
+        if is_vision is None:
+            is_vision = order is not None
+        member = self._members.get(block_id)
+        if member is None:
+            member = _WaveMember(
+                block_id=block_id,
+                vision=bool(is_vision),
+                nbytes=int(nbytes),
+                heat=float(heat),
+                order=order,
+            )
+            self._members[block_id] = member
+        else:
+            member.nbytes = int(nbytes)
+            member.vision = bool(is_vision)
+            if order is not None:
+                member.order = int(order)
+        return member
+
+    def register_league(self, controller: "FireLeagueController", *, tier: Tier = Tier.J2) -> None:
+        """Mirror every resident entry of a league controller into the wave policy."""
+        for entry in controller.entries(tier):
+            self.register(
+                entry.guest_id,
+                nbytes=int(entry.bytes_estimate),
+                vision=entry.affinity.role == VISION_ROLE,
+                heat=float(entry.score),
+            )
+
+    def note_order(self, block_id: str, order: int) -> None:
+        member = self._members[block_id]
+        member.order = int(order)
+
+    def member(self, block_id: str) -> _WaveMember:
+        try:
+            return self._members[block_id]
+        except KeyError as exc:
+            raise KeyError(f"unknown block {block_id!r}") from exc
+
+    # ------------------------------------------------------------------------ clock
+    def tick(self, ticks: int = 1) -> None:
+        cfg = self.config
+        for _ in range(max(0, int(ticks))):
+            self._clock += 1
+            for member in self._members.values():
+                half = cfg.vision_half_life if member.vision else cfg.llm_half_life
+                if half > 0:
+                    member.heat *= 0.5 ** (1.0 / float(half))
+
+    @property
+    def clock(self) -> int:
+        return self._clock
+
+    @property
+    def beta_active(self) -> float:
+        return float(self._beta)
+
+    @property
+    def cursor(self) -> int | None:
+        return self._cursor
+
+    def begin_pass(self, *, cursor: int = 0, beta: float | None = None) -> None:
+        self._pass_id += 1
+        self._cursor = int(cursor)
+        self._beta = float(self.config.beta_active) if beta is None else float(beta)
+
+    def advance(self, cursor: int) -> None:
+        self._cursor = int(cursor)
+
+    def end_pass(self) -> None:
+        self._beta = 0.0
+        self._cursor = None
+
+    def note_fire(self, block_id: str, *, gain: float | None = None) -> None:
+        member = self._member_or_add(block_id)
+        member.heat += float(self.config.fire_gain if gain is None else gain)
+        member.last_fire = self._clock
+
+    def _member_or_add(self, block_id: str) -> _WaveMember:
+        if block_id not in self._members:
+            self._members[block_id] = _WaveMember(block_id=block_id, vision=False, nbytes=0)
+        return self._members[block_id]
+
+    # ------------------------------------------------------------------------ score
+    def wave_boost(self, block_id: str, cursor: int | None = None) -> float:
+        """1.0 under execution, ``prefetch_boost`` inside the lookahead window, else 0.
+
+        A swept block (``order < cursor``) loses the boost in the same tick the
+        wave passes it, which is what stops a rendering block from camping on a
+        5070 bank after its layer has run.
+        """
+        member = self._members.get(block_id)
+        if member is None or member.order is None:
+            return 0.0
+        cur = self._cursor if cursor is None else int(cursor)
+        if cur is None:
+            return 0.0
+        delta = int(member.order) - cur
+        if delta == 0:
+            return 1.0
+        if 1 <= delta <= max(0, int(self.config.lookahead)):
+            return float(self.config.prefetch_boost)
+        return 0.0
+
+    def size_penalty(self, block_id: str) -> float:
+        member = self._members.get(block_id)
+        if member is None or self.config.l2_budget_bytes <= 0:
+            return 0.0
+        return member.nbytes / float(self.config.l2_budget_bytes)
+
+    def heat_of(self, block_id: str) -> float:
+        member = self._members.get(block_id)
+        return float(member.heat) if member else 0.0
+
+    def score_l2(
+        self,
+        block_id: str,
+        cursor: int | None = None,
+        *,
+        beta: float | None = None,
+    ) -> float:
+        cfg = self.config
+        active = self._beta if beta is None else float(beta)
+        return (
+            self.heat_of(block_id)
+            + active * self.wave_boost(block_id, cursor)
+            - cfg.gamma * self.size_penalty(block_id)
+        )
+
+    def rank(
+        self,
+        block_ids: Iterable[str] | None = None,
+        cursor: int | None = None,
+        *,
+        beta: float | None = None,
+    ) -> list[tuple[str, float]]:
+        ids = list(self._members) if block_ids is None else [str(b) for b in block_ids]
+        scored = [(bid, self.score_l2(bid, cursor, beta=beta)) for bid in ids]
+        return sorted(scored, key=lambda kv: (-kv[1], kv[0]))
+
+    def admit(
+        self,
+        candidates: Iterable[str],
+        *,
+        cursor: int | None = None,
+        budget_bytes: int | None = None,
+        resident: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Pick which candidates fit the remaining L2 budget, best score first."""
+        cfg = self.config
+        budget = int(cfg.l2_budget_bytes if budget_bytes is None else budget_bytes)
+        resident_ids = [str(b) for b in resident]
+        used = sum(self._members[b].nbytes for b in resident_ids if b in self._members)
+        room = max(0, budget - used)
+        ranked = self.rank(candidates, cursor)
+        keep: list[str] = []
+        evict: list[str] = []
+        for bid, score in ranked:
+            need = self._members[bid].nbytes if bid in self._members else 0
+            if need <= room:
+                keep.append(bid)
+                room -= need
+            else:
+                evict.append(bid)
+        if evict:
+            self._swaps += len(evict)
+        return {
+            "keep": keep,
+            "evict_to_l3": evict,
+            "budget_bytes": budget,
+            "resident_bytes": used,
+            "admitted_bytes": sum(
+                self._members[b].nbytes for b in keep if b in self._members
+            ),
+            "free_bytes": room,
+            "scores": {bid: round(score, 6) for bid, score in ranked},
+        }
+
+    @property
+    def swaps(self) -> int:
+        return int(self._swaps)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "clock": self._clock,
+            "beta_active": round(float(self._beta), 6),
+            "cursor": self._cursor,
+            "pass_id": self._pass_id,
+            "swaps": self._swaps,
+            "members": len(self._members),
+            "config": {
+                "l2_budget_bytes": int(self.config.l2_budget_bytes),
+                "beta_active": float(self.config.beta_active),
+                "lookahead": int(self.config.lookahead),
+                "gamma": float(self.config.gamma),
+                "fire_gain": float(self.config.fire_gain),
+                "llm_half_life": float(self.config.llm_half_life),
+                "vision_half_life": float(self.config.vision_half_life),
+                "prefetch_boost": float(self.config.prefetch_boost),
             },
         }

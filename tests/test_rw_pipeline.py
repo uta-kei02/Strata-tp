@@ -239,6 +239,25 @@ class RwPipelineDryRunTests(unittest.TestCase):
         )
 
 
+    def test_tier_sections_stay_inert_when_not_asked(self) -> None:
+        # Commit 8 added --l2-demote / --block-streaming; a run that asks for
+        # neither must still report the sections (the JSON shape is a contract)
+        # and must still never touch the shared L2 bank
+        lease = self.report["l2_lease"]
+        self.assertFalse(bool(lease["requested"]))
+        self.assertEqual(lease["mode"], "off")
+        self.assertTrue(bool(lease["released"]))
+        self.assertTrue(bool(lease["ok"]))
+        schedule = self.report["block_schedule"]
+        self.assertFalse(bool(schedule["block_streaming"]))
+        self.assertEqual(int(schedule["controllers"]), 0)
+        self.assertEqual(int(schedule["l1_intrusions"]), 0)
+        self.assertEqual(int(schedule["l4_disk_write_bytes"]), 0)
+        self.assertEqual(int(schedule["l3_stash_moves"]), 0)
+        self.assertTrue(bool(schedule["within_window"]))
+        self.assertNotIn("block_residency", self.report)
+
+
 class RwPipelineGateTests(unittest.TestCase):
     """The real-run guards must fire before a single weight is loaded."""
 

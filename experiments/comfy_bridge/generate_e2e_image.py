@@ -29,9 +29,23 @@ pair and is reached over plain HTTP from the host, while the image core is
 loaded only onto the auxiliary GPU.  Nothing here allocates both in one
 device context, and every core is released before the next one is loaded.
 
+Commit 8 adds the two tier knobs, both defaulting to the old behaviour:
+
+``--l2-demote {off,partial,full}``
+    ask the live text service to step the coldest L2 (5070) banks down to the
+    regular L3 path, draw on the VRAM that frees up, and promote the banks back
+    on the way out.  The LLM answers on L1 + L3 the whole time -- the chat turn
+    sent *during* the demote is recorded under ``l2_lease.chat_during``.
+``--block-streaming`` / ``--window-mib``
+    run the core out of a sliding L2 window (the block under execution plus the
+    ``--prefetch`` neighbours) instead of parking all 4.78 GiB on the card; the
+    residency ledger lands under ``block_schedule`` and must show
+    ``l1_intrusions == 0``.
+
 Safety: ``--dry-run`` is pure CPU on a synthetic checkpoint and never queries a
 driver.  A real draw needs ``--allow-full-gpu`` plus the free-VRAM gate, exactly
-like ``verify_illustrious_integration.py``.
+like ``verify_illustrious_integration.py``; with ``--l2-demote`` the same gate
+re-runs *after* the demote, because the demote is what creates the room.
 
 Exit codes: ``0`` pass, ``2`` arguments/refused, ``3`` low VRAM,
 ``4`` memory budget exceeded, ``5`` a check failed.
@@ -66,6 +80,7 @@ from xmoe_rw.interface_lora import (  # noqa: E402
     SourceFamily,
 )
 from xmoe_rw.loaders import sdxl_runtime as R  # noqa: E402
+import l2_tier_cli as T  # noqa: E402
 
 TOOL = "generate_e2e_image"
 EXIT_OK = I.EXIT_OK
@@ -463,6 +478,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="where the PNGs go; a temporary directory when omitted")
     parser.add_argument("--keep-temp", dest="keep_temp", action="store_true",
                         help="with no --out-dir, keep the temporary directory instead of removing it")
+    T.add_tier_args(parser)
     parser.add_argument("--json-out", dest="json_out", default="")
     return parser.parse_args(argv)
 
@@ -492,15 +508,44 @@ def run(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         out_dir = Path(temp_root.name) / "png"
         out_dir.mkdir(parents=True, exist_ok=True)
     report["output_dir"] = str(out_dir)
+    tier: Dict[str, Any] = {"lease": None, "scheduler": None, "controller": None}
     try:
-        return _run(args, report, out_dir, mode)
+        try:
+            report, exit_code = _run(args, report, out_dir, mode, tier)
+        finally:
+            # whatever happened above, the L2 banks go back to the LLM: the hook
+            # drops the torch allocations first, then the promote runs
+            lease = tier.get("lease")
+            if lease is not None:
+                lease.release()
+        # the tier sections can only be written once the lease has promoted, so
+        # they land here -- and they may add problems, hence the re-verdict
+        extra = T.finalize(
+            report, args, lease, tier.get("scheduler"), tier.get("controller"),
+            problems=list(report.get("problems") or []),
+            lease_extra=tier.get("chat_during"),
+        )
+        if extra:
+            report["problems"] = extra
+            if exit_code == EXIT_OK:
+                exit_code = EXIT_VERIFY
+            report["ok"] = False
+        return report, exit_code
     finally:
         if temp_root is not None and not args.keep_temp:
             temp_root.cleanup()
             report["output_dir"] = f"{out_dir} (removed; pass --keep-temp to keep it)"
 
 
-def _run(args, report: Dict[str, Any], out_dir: Path, mode: str) -> Tuple[Dict[str, Any], int]:
+def _run(
+    args, report: Dict[str, Any], out_dir: Path, mode: str, tier: Dict[str, Any]
+) -> Tuple[Dict[str, Any], int]:
+    # a lease is an HTTP call, so it only exists when a text service is reachable;
+    # the gates below must know that *before* they refuse a low-VRAM run, because
+    # the demote is precisely what opens the VRAM this draw needs
+    base_url = llm_client.normalize_base_url(args.llm_url)
+    lease_wanted = T.lease_requested(args) and bool(base_url)
+
     # ---------------------------------------------------------------- gates
     if args.dry_run:
         fixture = R.write_synthetic_sdxl(out_dir / "synthetic.safetensors", seed=int(args.seed))
@@ -530,7 +575,13 @@ def _run(args, report: Dict[str, Any], out_dir: Path, mode: str) -> Tuple[Dict[s
                           free_vram_before_mib=None)
             return report, EXIT_ARGS
         report["free_vram_before_mib"] = free
-        if free < float(args.min_free_mib):
+        if free < float(args.min_free_mib) and lease_wanted:
+            report["notes"].append(
+                f"only {free:.0f} MiB free before the lease: --l2-demote {args.l2_demote} "
+                f"is expected to open the {float(args.min_free_mib):.0f} MiB the draw needs, "
+                "and the same gate re-runs immediately after the demote"
+            )
+        elif free < float(args.min_free_mib):
             reason = (
                 f"only {free:.0f} MiB free on {args.device}; refusing below the "
                 f"{args.min_free_mib} MiB guard (is the service still live?)"
@@ -586,7 +637,6 @@ def _run(args, report: Dict[str, Any], out_dir: Path, mode: str) -> Tuple[Dict[s
     # ---------------------------------------------------------------- 8002
     # reached over plain HTTP from the host: the text service owns the 2080 Ti
     # pair, this process owns the auxiliary GPU, and neither allocates the other
-    base_url = llm_client.normalize_base_url(args.llm_url)
     llm_report: Dict[str, Any] = {"base_url": base_url or "(offline)", "requested": bool(base_url)}
     if base_url:
         llm_report["probe"] = llm_client.probe(base_url)
@@ -607,6 +657,55 @@ def _run(args, report: Dict[str, Any], out_dir: Path, mode: str) -> Tuple[Dict[s
             f"text service answered as {expanded.get('source')}; drawing proceeded with the "
             "expanded/fallback prompt, which is exactly the offline-safe contract"
         )
+
+    # ------------------------------------------------------------- L2 lease
+    # Cold L2 banks step down to L3, the LLM keeps answering from L1 + L3, and the
+    # draw takes the VRAM that just came back.  ``release`` -- hand the device back,
+    # then promote -- runs on the happy path, on an exception and on a signal.
+    lease = T.make_lease(args, base_url, release_hook=lambda: U.release(args.device))
+    tier["lease"] = lease
+    if lease is None and T.lease_requested(args):
+        report["notes"].append(
+            f"--l2-demote {args.l2_demote} asked for without --llm-url: no lease was taken, "
+            "so the draw runs against whatever VRAM the card already has free"
+        )
+    if lease is not None:
+        lease.acquire()
+        record = lease.record
+        report["l2_lease"] = record.as_dict()
+        if not record.acquired:
+            reason = (
+                f"L2 demote ({args.l2_demote}) never became usable: "
+                f"{record.errors or f'state={record.state_during}'}"
+            )
+            report.update(problems=[reason], reason=reason)
+            return report, EXIT_VERIFY
+        # the no-stop proof, from the inside: one turn while the banks are parked
+        answer = lease.chat_during(
+            str(args.lease_chat_prompt or args.prompt), model=args.llm_model
+        )
+        tier["chat_during"] = {
+            "chat_during": {
+                "prompt": str(args.lease_chat_prompt or args.prompt),
+                "ok": bool(answer.get("ok")),
+                "model": answer.get("model"),
+                "status": answer.get("status"),
+                "state_when_sent": record.state_during,
+                "reply_chars": len(str(answer.get("content") or "")),
+                "elapsed_ms": answer.get("elapsed_ms"),
+                "error": answer.get("error"),
+            }
+        }
+        opened = U.free_vram_mib(args.device)
+        report["free_vram_after_demote_mib"] = opened
+        if opened is not None and opened < float(args.min_free_mib):
+            reason = (
+                f"the demote left only {opened:.0f} MiB free on {args.device}, under the "
+                f"{float(args.min_free_mib):.0f} MiB guard: the core stays on the SSD and "
+                "the lease hands the banks back on the way out"
+            )
+            report.update(problems=[reason], reason=reason)
+            return report, EXIT_LOW_VRAM
 
     # ------------------------------------------------------- teacher + iface
     teacher = None
@@ -654,6 +753,18 @@ def _run(args, report: Dict[str, Any], out_dir: Path, mode: str) -> Tuple[Dict[s
         ctx_dim = int(handle.spec.ctx_dim)
         in_channels = int(handle.spec.in_channels)
         report["core"] = handle.describe()
+
+        # --block-streaming: the core arrives as tier-managed rendering blocks and
+        # only the running block plus its prefetch window stay on the card
+        # the header index is the L4 page table: a clean-dropped block re-fires
+        # from these byte ranges, never from a stash or a swap file
+        core_refs = T.source_refs(checkpoint, header=header)
+        controller, scheduler, registration = T.open_residency(
+            args, unet, device=args.device, refs=core_refs
+        )
+        tier["controller"], tier["scheduler"] = controller, scheduler
+        if registration is not None:
+            report["block_residency"] = registration
 
         try:
             interface, iface_report = load_interface(
@@ -728,7 +839,10 @@ def _run(args, report: Dict[str, Any], out_dir: Path, mode: str) -> Tuple[Dict[s
                 latents_by_name[name] = latents
                 draws.append(row)
             step_peaks.append(I.step_peak("denoise", I.memory_mib(args.device)))
-            # the UNet has to be gone before the VAE arrives
+            # the UNet has to be gone before the VAE arrives; the residency
+            # controller holds the core too, so its blocks go back to L3 first
+            if controller is not None:
+                controller.evict_all()
             del unet
             handle.model = None
             U.release(args.device)

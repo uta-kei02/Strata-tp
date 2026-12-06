@@ -62,6 +62,7 @@ from safetensors.torch import safe_open, save_file
 
 from .safetensors_slice import GIB, SafetensorsSlicer, StHeader, TensorEntry, read_safetensors_header
 from .sdxl_core import COMPONENTS, TEXT_ENCODER_COMPONENTS, classify_component
+from ..l4_policy import L4PageTable, Tier, relabel_block_id
 
 MIB = 1024**2
 
@@ -860,6 +861,8 @@ class LiteSdxlUnet(nn.Module):
         # activation recomputation: only ever on while a graph is actually being
         # built, so pure inference (the OFF/ON comparison) pays nothing for it
         self.gradient_checkpointing = bool(gradient_checkpointing)
+        # L2 sliding-window residency (None => today's fully resident behaviour)
+        self.residency = None
         self.model_channels = int(spec.model_channels)
         self.emb_dim = int(spec.emb_dim)
         self.adm_in_channels = int(spec.adm_in_channels)
@@ -916,8 +919,28 @@ class LiteSdxlUnet(nn.Module):
             return block(hidden, ctx)
         return block(hidden)
 
+    def _block_id(self, stage: str, group: int = -1, index: int = -1) -> str:
+        """Block id in *module-tree* form, so ids match the checkpoint keys."""
+        if stage in ("time_embed", "label_emb", "out"):
+            return stage
+        if group < 0:
+            return f"{stage}_block.{index}"
+        return f"{stage}_blocks.{group}.{index}"
+
+    def enable_block_streaming(
+        self,
+        controller: Any,
+    ) -> None:
+        """Attach an L2 sliding-window residency controller (None detaches)."""
+        self.residency = controller
+
     def _run_block(
-        self, block: nn.Module, hidden: torch.Tensor, emb: torch.Tensor, ctx: torch.Tensor
+        self,
+        block: nn.Module,
+        hidden: torch.Tensor,
+        emb: torch.Tensor,
+        ctx: torch.Tensor,
+        block_id: str | None = None,
     ) -> torch.Tensor:
         """One block, wrapped in non-reentrant checkpointing while a graph is live.
 
@@ -927,11 +950,20 @@ class LiteSdxlUnet(nn.Module):
         ``ctx`` trains).  The non-reentrant path is exact and silent, and under
         ``torch.no_grad()`` there is no graph to trade, so the flag is inert.
         """
-        if not (self.gradient_checkpointing and torch.is_grad_enabled()):
-            return self._run(block, hidden, emb, ctx)
-        return activation_checkpoint(
-            self._run, block, hidden, emb, ctx, use_reentrant=False
-        )
+        resident = self.residency
+        if resident is not None and block_id:
+            resident.acquire(block_id)
+        try:
+            if not (self.gradient_checkpointing and torch.is_grad_enabled()):
+                out = self._run(block, hidden, emb, ctx)
+            else:
+                out = activation_checkpoint(
+                    self._run, block, hidden, emb, ctx, use_reentrant=False
+                )
+        finally:
+            if resident is not None and block_id:
+                resident.release(block_id)
+        return out
 
     def forward(
         self,
@@ -943,8 +975,15 @@ class LiteSdxlUnet(nn.Module):
         dtype = next(self.parameters()).dtype
         if sample.dtype != dtype:
             sample = sample.to(dtype)
+        resident = self.residency
+        if resident is not None:
+            resident.acquire("time_embed")
         emb = self.time_embed(_sinusoidal_embedding(self.model_channels, timestep).to(dtype))
+        if resident is not None:
+            resident.release("time_embed")
         if len(self.label_emb):
+            if resident is not None:
+                resident.acquire("label_emb.0")
             try:
                 pooled = added_cond_kwargs["text_embeds"]
                 time_ids = added_cond_kwargs["time_ids"]
@@ -955,30 +994,42 @@ class LiteSdxlUnet(nn.Module):
                 ) from exc
             adm = self.label_emb[0](torch.cat([pooled.to(dtype), time_ids.to(dtype)], dim=-1))
             emb = emb + adm
+            if resident is not None:
+                resident.release("label_emb.0")
         ctx = encoder_hidden_states.to(dtype)
         skips: list[torch.Tensor] = []
         hidden = sample
-        for group in self.input_blocks:
-            for block in group:
-                hidden = self._run_block(block, hidden, emb, ctx)
+        for gi, group in enumerate(self.input_blocks):
+            for bi, block in enumerate(group):
+                hidden = self._run_block(block, hidden, emb, ctx, self._block_id("input", gi, bi))
             skips.append(hidden)
-        for block in self.middle_block:
-            hidden = self._run_block(block, hidden, emb, ctx)
-        for group in self.output_blocks:
+        for bi, block in enumerate(self.middle_block):
+            hidden = self._run_block(block, hidden, emb, ctx, self._block_id("middle", -1, bi))
+        for gi, group in enumerate(self.output_blocks):
             skip = skips.pop()
             if skip.shape[2:] != hidden.shape[2:]:  # pragma: no cover - resolution guard
                 raise RuntimeLoadError(
                     f"skip resolution {tuple(skip.shape[2:])} != hidden {tuple(hidden.shape[2:])}"
                 )
             hidden = torch.cat([hidden, skip], dim=1)
-            for block in group:
-                hidden = self._run_block(block, hidden, emb, ctx)
+            for bi, block in enumerate(group):
+                hidden = self._run_block(block, hidden, emb, ctx, self._block_id("output", gi, bi))
         if skips:  # pragma: no cover - balanced by validate_unet_spec
             raise RuntimeLoadError(f"{len(skips)} skips left unconsumed")
-        return self.out(hidden)
+        if resident is not None:
+            resident.acquire("out")
+        result = self.out(hidden)
+        if resident is not None:
+            resident.release("out")
+            resident.end_pass()
+        return result
 
     def describe(self) -> dict[str, Any]:
         return self.spec.as_dict()
+
+    def streaming_stats(self) -> dict[str, Any] | None:
+        """Residency bookkeeping of the attached controller, if any."""
+        return None if self.residency is None else self.residency.stats()
 
 
 def build_unet_from_spec(
@@ -2676,14 +2727,674 @@ def write_synthetic_sdxl(
     }
 
 
+# --------------------------------------------------------------------------- #
+# vision blocks as first-class tier-managed members
+# --------------------------------------------------------------------------- #
+
+#: shorthand for the memory pyramid used by the 5070 lease (L1 = anchor stack)
+L1, L2, L3, L4 = "L1", "L2", "L3", "L4"
+
+#: rendering blocks are structurally capped: they may hold J2 banks, spill to
+#: L3 host RAM, and be re-read from L4 -- but they never enter the anchor stack
+VISION_ROLE = "vision_block"
+VISION_ALLOWED_TIERS = (L2, L3, L4)
+
+#: source dtypes a resident block may be re-materialised from; a dtype we
+#: cannot size from bytes would make the demand read unprovable, so such a
+#: block keeps the L3 stash instead of risking a clean drop
+_L4_READABLE_DTYPES = frozenset(tag for tag in _TORCH_DTYPE if tag != "BOOL")
+
+
+@dataclass(frozen=True)
+class VisionBlockDescriptor:
+    """One rendering block as the tier system sees it.
+
+    The UNet is normally one opaque 4.78 GiB blob, which is exactly why it has
+    to evict *all* of the 5070's L2 experts to run.  Describing every resnet /
+    transformer group separately (bytes, execution order, provenance) is what
+    lets a *few* cold LLM experts step down to L3 instead.
+    """
+
+    block_id: str
+    stage: str
+    order: int
+    param_bytes: int
+    n_tensors: int
+    group: int = -1
+    index: int = -1
+    role: str = VISION_ROLE
+    max_tier: str = L2
+    allowed_tiers: tuple[str, ...] = VISION_ALLOWED_TIERS
+    #: original-file provenance; a clean block re-reads from here, never a stash
+    refs: tuple[Any, ...] = ()
+    #: an RW delta written into this block forbids the clean drop (L4 policy)
+    dirty: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_tier not in self.allowed_tiers:
+            raise ValueError(
+                f"block {self.block_id!r}: max_tier {self.max_tier} must be allowed"
+            )
+        if L1 in self.allowed_tiers:
+            raise ValueError(f"vision block {self.block_id!r} may not be allowed into L1")
+
+    @property
+    def is_vision(self) -> bool:
+        return self.role == VISION_ROLE
+
+    def payload_bytes(self) -> int:
+        return int(sum(int(getattr(ref, "nbytes", 0)) for ref in self.refs))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "block_id": self.block_id,
+            "stage": self.stage,
+            "group": self.group,
+            "index": self.index,
+            "order": self.order,
+            "param_bytes": int(self.param_bytes),
+            "param_mib": round(int(self.param_bytes) / MIB, 6),
+            "n_tensors": int(self.n_tensors),
+            "role": self.role,
+            "max_tier": self.max_tier,
+            "allowed_tiers": list(self.allowed_tiers),
+            "n_refs": len(self.refs),
+            "ref_bytes": self.payload_bytes(),
+            "dirty": bool(self.dirty),
+        }
+
+
+def _module_footprint(module: nn.Module | None) -> tuple[int, int]:
+    if module is None:
+        return 0, 0
+    total, count = 0, 0
+    for tensor in list(module.parameters(recurse=True)) + list(module.buffers(recurse=True)):
+        total += int(tensor.numel()) * int(tensor.element_size())
+        count += 1
+    return total, count
+
+
+def _strip_unet_key(key: str) -> str:
+    text = str(key)
+    for prefix in ("model.diffusion_model.", "diffusion_model.", "first_stage_model."):
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+    return text
+
+
+def block_id_for_key(key: str) -> str:
+    """Map a checkpoint tensor name onto the block that owns it."""
+    stripped = _strip_unet_key(key)
+    match = _BLOCK_RX.match(stripped)
+    if match is None:
+        head = stripped.split(".", 1)[0]
+        if head == "out":
+            return "out"
+        # ``label_emb`` is a Sequence: the run order names its single entry
+        return "label_emb.0" if head == "label_emb" else head
+    stage, group, index = match.group(1), match.group(2), match.group(3)
+    if stage == "middle_block":
+        # a middle block has no group: its index is the *first* number, so
+        # reading the second one silently left middle_block.1 / .2 with zero
+        # source refs (and handed middle_block.0 every foreign key beside it)
+        return f"middle_block.{int(group or 0)}"
+    return f"{stage}.{int(group or 0)}.{int(index or 0)}"
+
+
+def vision_execution_order(unet: "LiteSdxlUnet") -> list[tuple[str, str, int, int]]:
+    """``(block_id, stage, group, index)`` in the exact order ``forward`` runs them."""
+    out: list[tuple[str, str, int, int]] = [("time_embed", "time_embed", -1, -1)]
+    if len(unet.label_emb):
+        out.append(("label_emb.0", "label_emb", -1, 0))
+    for gi, group in enumerate(unet.input_blocks):
+        for bi in range(len(group)):
+            out.append((f"input_blocks.{gi}.{bi}", "input_blocks", gi, bi))
+    for bi in range(len(unet.middle_block)):
+        out.append((f"middle_block.{bi}", "middle_block", -1, bi))
+    for gi, group in enumerate(unet.output_blocks):
+        for bi in range(len(group)):
+            out.append((f"output_blocks.{gi}.{bi}", "output_blocks", gi, bi))
+    out.append(("out", "out", -1, -1))
+    return out
+
+
+def vision_block_descriptors(
+    unet: "LiteSdxlUnet",
+    *,
+    refs: Sequence[Any] | Mapping[str, Sequence[Any]] | None = None,
+) -> list[VisionBlockDescriptor]:
+    """Split a rebuilt UNet into tier-managed rendering blocks.
+
+    ``refs`` is optional provenance: either a flat list of :class:`L4SourceRef`
+    (grouped by the tensor each one names) or a ``block_id -> refs`` mapping.
+    """
+    grouped: dict[str, list[Any]] = {}
+    if refs:
+        if isinstance(refs, Mapping):
+            grouped = {str(k): list(v) for k, v in refs.items()}
+        else:
+            for ref in refs:
+                key = str(getattr(ref, "key", "") or "")
+                owner = block_id_for_key(key)
+                # a descriptor's refs always name the descriptor: the page table
+                # it feeds must never see a foreign tag
+                grouped.setdefault(owner, []).append(relabel_block_id([ref], owner)[0])
+    out: list[VisionBlockDescriptor] = []
+    for order, (block_id, stage, group, index) in enumerate(vision_execution_order(unet)):
+        try:
+            module = unet.get_submodule(block_id)
+        except AttributeError:
+            module = None
+        nbytes, count = _module_footprint(module)
+        if not count and stage in ("time_embed", "label_emb"):
+            continue
+        out.append(
+            VisionBlockDescriptor(
+                block_id=block_id,
+                stage=stage,
+                group=group,
+                index=index,
+                order=order,
+                param_bytes=nbytes,
+                n_tensors=count,
+                refs=tuple(grouped.get(block_id, ())),
+            )
+        )
+    return out
+
+
+def register_vision_blocks(
+    descriptors: Sequence[VisionBlockDescriptor],
+    controller: Any,
+) -> list[Any]:
+    """Register every rendering block in a league controller under its J2 cap."""
+    out = []
+    for desc in descriptors:
+        out.append(
+            controller.register_vision_block(
+                desc.block_id,
+                bytes_estimate=int(desc.param_bytes),
+            )
+        )
+    return out
+
+
+def _same_device(have: torch.device, want: torch.device) -> bool:
+    if have.type != want.type:
+        return False
+    if want.index is None:
+        return True
+    return have.index == want.index
+
+
+class BlockResidencyController:
+    """L2 sliding-window residency for a rebuilt UNet.
+
+    Instead of parking 4.78 GiB on the 5070, only the block under execution plus
+    a small prefetch window stay resident; a block that has been passed goes
+    straight back to L3 (host RAM), from where the *next* denoising step promotes
+    it again.  Weights are never thrown away in this mode -- they alternate
+    between L2 and L3 -- so the forward is bit-identical to the fully resident
+    one (same tensors, same device, same order), which the acceptance test
+    proves.
+
+    Eviction is inference-only by default.  Under ``grad`` the blocks stay put
+    until the step ends, because moving a leaf parameter that is live in a graph
+    would trade VRAM for a device-mismatched ``.grad``; the 20-step sampler that
+    this mode exists for runs entirely under ``no_grad``.
+    """
+
+    def __init__(
+        self,
+        unet: "LiteSdxlUnet",
+        descriptors: Sequence[VisionBlockDescriptor],
+        *,
+        device: Any = "cpu",
+        window_bytes: int | None = None,
+        window_mib: float | None = None,
+        prefetch: int = 1,
+        offload_to: Any = "cpu",
+        league: Any = None,
+        policy: Any = None,
+        evict_under_grad: bool = False,
+        clean_drop: bool = False,
+        l4_table: Any = None,
+    ) -> None:
+        if window_bytes is None and window_mib is None:
+            raise ValueError("either window_bytes or window_mib is required")
+        self.unet = unet
+        self.descriptors = {d.block_id: d for d in descriptors}
+        self.by_order = sorted(descriptors, key=lambda d: d.order)
+        self.order_of = {d.block_id: d.order for d in descriptors}
+        self.footprint = {d.block_id: int(d.param_bytes) for d in descriptors}
+        self.window_bytes = (
+            int(window_bytes)
+            if window_bytes is not None
+            else max(1, int(float(window_mib) * MIB))
+        )
+        self.prefetch = max(0, int(prefetch))
+        self.evict_under_grad = bool(evict_under_grad)
+        self.target = torch.device(device)
+        self.offload = torch.device(offload_to)
+        self.league = league
+        self.policy = policy
+        #: L4 is the original checkpoint, never a scratch area: one page table
+        #: over its tensor index drives both the drop and the firing read
+        self.clean_drop = bool(clean_drop)
+        self.l4 = l4_table
+        if self.l4 is None and self.clean_drop:
+            self.l4 = L4PageTable()
+        self._l4_tier = Tier.J2 if self.target.type == "cuda" else Tier.J3
+        self.clean_drops = 0
+        self.l3_stash_moves = 0
+        self.demand_loads = 0
+        self.demand_load_bytes = 0
+        self._dirty_ids: set[str] = set()
+        if self.l4 is not None:
+            self._register_l4()
+        self._modules: dict[str, nn.Module | None] = {}
+        self._resident: list[str] = []
+        self._cursor: int | None = None
+        self._pass = 0
+        self._total_bytes = sum(self.footprint.values())
+        # bookkeeping
+        self.resident_bytes = 0
+        self.peak_resident_bytes = 0
+        self.inference_peak_bytes = 0
+        self.grad_peak_bytes = 0
+        self.max_resident_blocks = 0
+        self.h2d_moves = 0
+        self.d2h_moves = 0
+        self.passes = 0
+        self._violations: list[str] = []
+
+    # -------------------------------------------------------------------- lookup
+    def _module(self, block_id: str) -> nn.Module | None:
+        if block_id not in self._modules:
+            try:
+                self._modules[block_id] = self.unet.get_submodule(block_id)
+            except AttributeError:  # pragma: no cover - unknown block id
+                self._modules[block_id] = None
+        return self._modules[block_id]
+
+    @property
+    def resident(self) -> list[str]:
+        return list(self._resident)
+
+    @property
+    def total_block_bytes(self) -> int:
+        return int(self._total_bytes)
+
+    @property
+    def cursor(self) -> int | None:
+        return self._cursor
+
+    @property
+    def eviction_in_force(self) -> bool:
+        """True when a passed block can actually be handed back right now.
+
+        A live autograd graph still needs the activations' weights, so a RW
+        micro-update deliberately keeps every block it touched resident.  The
+        sliding window is only *enforceable* in the passes that may evict, so
+        the residency budget is judged on those passes alone.
+        """
+        return self.evict_under_grad or not torch.is_grad_enabled()
+
+    # --------------------------------------------------------------- L4 provenance
+    def _register_l4(self) -> None:
+        """Hand every described block its original-file byte ranges."""
+        for desc in self.descriptors.values():
+            self.l4.register(
+                desc.block_id,
+                list(desc.refs),
+                role=desc.role,
+                dirty=bool(desc.dirty),
+                tier=self._l4_tier,
+            )
+
+    def mark_dirty(self, block_id: str, *, reason: str = "rw_update") -> None:
+        """Declare that a block's resident bytes differ from its source refs.
+
+        Anything that rewrites weights in place (an RW micro-update merged into
+        a rendering block) must say so: a dirty block may never be clean-dropped.
+        """
+        self._dirty_ids.add(block_id)
+        if self.l4 is not None and block_id in {row.block_id for row in self.l4.blocks()}:
+            self.l4.mark_dirty(block_id, reason=reason)
+
+    def mark_clean(self, block_id: str, *, reason: str = "flushed") -> None:
+        """A dirty block whose deltas were flushed may clean-drop again."""
+        self._dirty_ids.discard(block_id)
+        if self.l4 is not None and block_id in {row.block_id for row in self.l4.blocks()}:
+            self.l4.mark_clean(block_id, reason=reason)
+
+    def _flat_tensors(self, block_id: str) -> dict[str, tuple[nn.Module, str]]:
+        """``block-relative tensor name -> (owning module, attribute name)``."""
+        module = self._module(block_id)
+        if module is None:
+            return {}
+        out: dict[str, tuple[nn.Module, str]] = {}
+        pairs = list(module.named_parameters(recurse=True)) + list(
+            module.named_buffers(recurse=True)
+        )
+        for name, _tensor in pairs:
+            head, _, attr = name.rpartition(".")
+            holder = module.get_submodule(head) if head else module
+            out[f"{block_id}.{name}"] = (holder, attr)
+        return out
+
+    def _droppable(self, block_id: str) -> bool:
+        """Can this block's bytes be thrown away and re-read from the source?
+
+        Every one of its tensors must be described by a source ref: an
+        un-describeable tensor (an adapter attached inside the block, a buffer
+        the checkpoint does not carry) would come back uninitialised, so such a
+        block falls back to the L3 stash instead.
+        """
+        if not self.clean_drop or self.l4 is None:
+            return False
+        if torch.is_grad_enabled():
+            # a live graph owns the resident copy; releasing it mid-step would
+            # strand the gradient, so the stash path keeps the bytes in RAM
+            return False
+        desc = self.descriptors.get(block_id)
+        if desc is None or not desc.refs or desc.dirty:
+            return False
+        if block_id in self._dirty_ids:
+            return False
+        row = self.l4.block(block_id)
+        if not row.clean_droppable:
+            return False
+        if any(str(ref.dtype).upper() not in _L4_READABLE_DTYPES for ref in desc.refs):
+            return False
+        flat = self._flat_tensors(block_id)
+        if not flat:
+            return False
+        return {_strip_unet_key(str(ref.key)) for ref in desc.refs} == set(flat)
+
+    def _is_meta(self, block_id: str) -> bool:
+        module = self._module(block_id)
+        if module is None:
+            return False
+        tensors = list(module.parameters(recurse=True)) + list(module.buffers(recurse=True))
+        return any(tensor.is_meta for tensor in tensors)
+
+    def _clean_drop(self, block_id: str) -> int:
+        """Release the resident copy: no stash, no spill file, 0 bytes to disk."""
+        module = self._module(block_id)
+        size = int(self.footprint.get(block_id, 0))
+
+        def release(_row: Any) -> tuple[int, int]:
+            vram = size if self.target.type == "cuda" else 0
+            ram = size if self.target.type == "cpu" else 0
+            if module is not None:
+                with torch.no_grad():
+                    module.to("meta")
+            return vram, ram
+
+        self.l4.drop_to_l4(block_id, from_tier=self._l4_tier, release_callback=release)
+        self.clean_drops += 1
+        return size
+
+    def _demand_load(self, block_id: str) -> int:
+        """Refire: read the refs straight out of the original checkpoint."""
+        module = self._module(block_id)
+        if module is None:
+            return 0
+        row = self.l4.block(block_id)
+        flat = self._flat_tensors(block_id)
+        with torch.no_grad():
+            module.to_empty(device=self.target)
+            views, nbytes, _took = self.l4.demand_read(block_id, into=self._l4_tier)
+            for ref, view in zip(row.refs, views):
+                slot = flat.get(_strip_unet_key(str(ref.key)))
+                if slot is None:  # pragma: no cover - guarded by _droppable
+                    continue
+                holder, attr = slot
+                dst = getattr(holder, attr)
+                tag = str(ref.dtype).upper()
+                src = torch.frombuffer(bytearray(bytes(view)), dtype=_TORCH_DTYPE[tag])
+                dst.copy_(src.reshape(tuple(dst.shape)).to(device=dst.device, dtype=dst.dtype))
+        self.demand_loads += 1
+        self.demand_load_bytes += int(nbytes)
+        return int(nbytes)
+
+    # -------------------------------------------------------------------- moving
+    def _move(self, block_id: str, want: torch.device) -> bool:
+        module = self._module(block_id)
+        if module is None:
+            return False
+        if self._is_meta(block_id):
+            # a clean-dropped block has no resident copy to move: fire it from L4
+            return self._demand_load(block_id) > 0 if want.type == self.target.type else False
+        if want.type == self.target.type and self.target.type == self.offload.type:
+            # L2 and L3 live on the same physical device (the CPU test bed): the
+            # bookkeeping is what matters, so skip the pointless copy
+            return True
+        need = any(
+            not _same_device(t.device, want)
+            for t in list(module.parameters(recurse=True)) + list(module.buffers(recurse=True))
+        )
+        if not need:
+            return False
+        with torch.no_grad():
+            module.to(want)
+        if want.type == self.target.type:
+            self.h2d_moves += 1
+        else:
+            self.d2h_moves += 1
+        return True
+
+    def _admit(self, block_id: str) -> None:
+        if block_id in self._resident:
+            return
+        size = int(self.footprint.get(block_id, 0))
+        self._move(block_id, self.target)
+        self._resident.append(block_id)
+        self.resident_bytes += size
+        self.peak_resident_bytes = max(self.peak_resident_bytes, self.resident_bytes)
+        enforced = self.eviction_in_force
+        if enforced:
+            self.inference_peak_bytes = max(self.inference_peak_bytes, self.resident_bytes)
+        else:
+            self.grad_peak_bytes = max(self.grad_peak_bytes, self.resident_bytes)
+        self.max_resident_blocks = max(self.max_resident_blocks, len(self._resident))
+
+    def _check_window(self, block_id: str) -> None:
+        """Judge the window on the steady state, once the passed blocks have left.
+
+        The next block is admitted before the old one is handed back -- that
+        transient is real and belongs in ``peak_resident_bytes`` -- but the window
+        is a budget for what *stays* resident while a block runs.  Judging it
+        inside :meth:`_admit` flagged every pass for bytes that left again a few
+        instructions later, which is not an eviction failure.
+        """
+        if not self.eviction_in_force:
+            return
+        if self.resident_bytes > self.window_bytes:
+            self._violations.append(
+                f"{block_id}: resident {self.resident_bytes} > window {self.window_bytes}"
+            )
+
+    def _retire(self, block_id: str) -> None:
+        if block_id not in self._resident:
+            return
+        size = int(self.footprint.get(block_id, 0))
+        if self._droppable(block_id):
+            # immutable weights: hand the bytes straight back, disk write 0
+            self._clean_drop(block_id)
+        else:
+            if self._move(block_id, self.offload):
+                self.l3_stash_moves += 1
+        self._resident = [b for b in self._resident if b != block_id]
+        self.resident_bytes = max(0, self.resident_bytes - size)
+
+    def _window_ids(self, order: int) -> list[str]:
+        want = {order + step for step in range(0, self.prefetch + 1)}
+        return [d.block_id for d in self.by_order if d.order in want]
+
+    # ---------------------------------------------------------------- interface
+    def acquire(self, block_id: str) -> None:
+        """Make ``block_id`` (and the prefetch window) resident on L2."""
+        desc = self.descriptors.get(block_id)
+        if desc is None:
+            return
+        if self.league is not None:
+            self.league.observe(block_id, assoc_score=1.0)
+        if self.policy is not None:
+            if self.policy.beta_active <= 0:
+                self.policy.begin_pass(cursor=desc.order)
+            else:
+                self.policy.advance(desc.order)
+            self.policy.note_fire(block_id)
+        self._cursor = int(desc.order)
+        self._admit(block_id)
+        for nxt in self._window_ids(desc.order):
+            if nxt != block_id:
+                self._admit(nxt)
+        if self.evict_under_grad or not torch.is_grad_enabled():
+            keep = set(self._window_ids(desc.order))
+            for resident_id in list(self._resident):
+                if resident_id not in keep:
+                    self._retire(resident_id)
+        self._check_window(block_id)
+
+    def release(self, block_id: str) -> None:
+        """Mark a block as passed (its weights stay put while a graph is live)."""
+        if self.evict_under_grad or not torch.is_grad_enabled():
+            desc = self.descriptors.get(block_id)
+            if desc is not None:
+                keep = set(self._window_ids(desc.order))
+                for resident_id in list(self._resident):
+                    if resident_id not in keep:
+                        self._retire(resident_id)
+
+    def end_pass(self) -> None:
+        """One denoising step finished: let the LLM banks back in."""
+        self.passes += 1
+        self._cursor = None
+        if self.policy is not None:
+            self.policy.end_pass()
+
+    def evict_all(self) -> int:
+        """Hand every rendering block back to L3 (used when the lease is released)."""
+        moved = 0
+        for resident_id in list(self._resident):
+            self._retire(resident_id)
+            moved += 1
+        return moved
+
+    # -------------------------------------------------------------------- report
+    def l1_intrusions(self) -> int:
+        """How many rendering blocks ended up in the anchor stack (must stay 0)."""
+        if self.league is None:
+            return 0
+        stats = self.league.stats()
+        if "l1_intrusions" in stats:
+            return int(stats["l1_intrusions"])
+        return sum(  # pragma: no cover - older controller without the counter
+            1
+            for entry in self.league.entries()
+            if entry.guest_id in self.descriptors and entry.tier.value == "J1"
+        )
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "mode": "block_streaming",
+            "target_device": str(self.target),
+            "offload_device": str(self.offload),
+            "window_bytes": int(self.window_bytes),
+            "window_mib": round(self.window_bytes / MIB, 6),
+            "prefetch": int(self.prefetch),
+            "blocks_total": len(self.descriptors),
+            "blocks_total_bytes": int(self._total_bytes),
+            "blocks_total_mib": round(self._total_bytes / MIB, 6),
+            "resident_blocks": len(self._resident),
+            "max_resident_blocks": int(self.max_resident_blocks),
+            "resident_bytes": int(self.resident_bytes),
+            "peak_resident_bytes": int(self.peak_resident_bytes),
+            "peak_resident_mib": round(self.peak_resident_bytes / MIB, 6),
+            "inference_peak_bytes": int(self.inference_peak_bytes),
+            "inference_peak_mib": round(self.inference_peak_bytes / MIB, 6),
+            "grad_peak_bytes": int(self.grad_peak_bytes),
+            "grad_peak_mib": round(self.grad_peak_bytes / MIB, 6),
+            "window_enforced": bool(self.eviction_in_force),
+            "within_window": bool(not self._violations),
+            "promotes_to_l2": int(self.h2d_moves + self.demand_loads),
+            "demotes_to_l3": int(self.d2h_moves),
+            "swaps": int(self.h2d_moves + self.d2h_moves + self.clean_drops + self.demand_loads),
+            "passes": int(self.passes),
+            "l1_intrusions": int(self.l1_intrusions()),
+            "violations": list(self._violations),
+            "drop_mode": "l4_clean_drop" if self.clean_drop else "l3_stash",
+            "clean_drops": int(self.clean_drops),
+            "l3_stash_moves": int(self.l3_stash_moves),
+            "demand_loads": int(self.demand_loads),
+            "demand_load_bytes": int(self.demand_load_bytes),
+            "l4": None if self.l4 is None else self.l4.stats(),
+            "l4_invariants_ok": bool(self.l4 is not None and not self.l4.invariants()),
+            "policy": None if self.policy is None else self.policy.as_dict(),
+        }
+
+
+def enable_block_streaming(
+    unet: "LiteSdxlUnet",
+    *,
+    device: Any = "cpu",
+    window_mib: float | None = None,
+    window_bytes: int | None = None,
+    prefetch: int = 1,
+    offload_to: Any = "cpu",
+    refs: Sequence[Any] | Mapping[str, Sequence[Any]] | None = None,
+    league: Any = None,
+    policy: Any = None,
+    evict_under_grad: bool = False,
+    clean_drop: bool = False,
+    l4_table: Any = None,
+) -> BlockResidencyController:
+    """Attach sliding-window residency to ``unet`` and return the controller.
+
+    ``clean_drop`` selects how a passed block leaves L2: with it, immutable
+    weights are dropped on the spot (no stash, no spill file, 0 bytes written)
+    and re-read from the original checkpoint when the next step fires them;
+    without it the block is parked in L3 host RAM, as before.
+    """
+    descriptors = vision_block_descriptors(unet, refs=refs)
+    controller = BlockResidencyController(
+        unet,
+        descriptors,
+        device=device,
+        window_bytes=window_bytes,
+        window_mib=window_mib,
+        prefetch=prefetch,
+        offload_to=offload_to,
+        league=league,
+        policy=policy,
+        evict_under_grad=evict_under_grad,
+        clean_drop=clean_drop,
+        l4_table=l4_table,
+    )
+    unet.enable_block_streaming(controller)
+    return controller
+
+
 __all__ = [
     "ADM_IN_DIM",
     "Attn2Bundle",
+    "BlockResidencyController",
+    "L1",
+    "L2",
+    "L3",
+    "L4",
     "Attn2Layer",
     "Attn2Spec",
     "Attn2Stack",
     "BlockSpec",
     "CORE_COMPONENTS",
+    "VISION_ALLOWED_TIERS",
+    "VISION_ROLE",
+    "VisionBlockDescriptor",
     "CANONICAL_HEAD_DIM",
     "CommitBoundary",
     "Fp32MasterWeights",
@@ -2741,7 +3452,12 @@ __all__ = [
     "structural_check_unet",
     "tiny_unet_spec",
     "tiny_vae_config",
+    "register_vision_blocks",
+    "block_id_for_key",
+    "enable_block_streaming",
     "unet_prefix",
+    "vision_block_descriptors",
+    "vision_execution_order",
     "vae_key_mapping",
     "vae_prefix",
     "validate_unet_spec",

@@ -21,10 +21,24 @@ JSON verdict:
      roll back to the commit boundary **bit for bit**, weights, Adam moments and
      generation counter alike.
 
+Commit 8 adds the 5070 tier knobs (all off by default, so an old invocation is
+bit-for-bit the run it always was):
+
+``--l2-demote {off,partial,full}``
+    cold L2 banks step down to the regular L3 path so this pass gets its VRAM
+    back *without* stopping the text service; one chat turn sent while demoted
+    is the no-stop proof and lands under ``l2_lease.chat_during``;
+``--block-streaming`` / ``--window-mib``
+    run each rebuilt UNet out of a sliding L2 window instead of parking 4.78 GiB;
+``--l4-clean-drop``
+    a passed block is released outright and re-read from the original
+    ``.safetensors`` on the next firing -- no stash, no spill file, 0 bytes to
+    disk, while the RW deltas (dirty) stay resident and reach ``iface.safetensors``.
+
 Safety: ``--dry-run`` is pure CPU on a synthetic checkpoint and never queries a
 GPU.  A real run needs ``--allow-full-gpu`` plus the free-VRAM gate, exactly like
 ``verify_illustrious_integration.py``, because it parks a 4.8 GiB UNet on the
-auxiliary GPU twice.
+auxiliary GPU twice -- unless the lease opens the room first.
 
 Exit codes: ``0`` pass, ``2`` arguments/refused, ``3`` low VRAM, ``5`` a stage failed.
 """
@@ -33,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -47,8 +62,10 @@ for _path in (str(_REPO_ROOT / "src"), str(_HERE)):
 
 import torch  # noqa: E402
 
+import l2_tier_cli as T  # noqa: E402
 import verify_illustrious_integration as I  # noqa: E402
 import verify_illustrious_unit as U  # noqa: E402
+from xmoe_rw import llm_client  # noqa: E402
 from xmoe_rw.audit import audit_path  # noqa: E402
 from xmoe_rw.interface_lora import (  # noqa: E402
     BidirectionalInterfaceLoRA,
@@ -66,6 +83,12 @@ DRY_SAMPLE_SIDE = I.DRY_SAMPLE_SIDE
 
 #: region -> must have received a finite, non-zero gradient at some point
 REGIONS = ("anchor_lora", "bridge", "guest_lora")
+
+#: what the lease asks the text service while the banks are parked in L3
+DEFAULT_LEASE_CHAT_PROMPT = (
+    "xmoe_rw RW pass-through: reply with one word to confirm the text service "
+    "is still answering while its L2 banks live in L3"
+)
 
 
 def _stage(name: str, payload: Dict[str, Any], problems: List[str]) -> Dict[str, Any]:
@@ -302,12 +325,15 @@ def stage_reload(
     dtype: torch.dtype,
     sample_side: int,
     args: argparse.Namespace,
+    attach: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[str, Any]:
     problems: List[str] = []
     handle = R.load_sdxl_unet_only(checkpoint, header=header, device=device, dtype=dtype)
     unet = handle.model
     for param in unet.parameters():
         param.requires_grad_(False)
+    if attach is not None:
+        attach(unet, "reload")
     interface = BidirectionalInterfaceLoRA.load(saved, expect=expect)
     flat = interface.flat_vector()
     flat_exact = bool(torch.equal(flat, reference_flat))
@@ -496,6 +522,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect-unet", type=int, default=1680)
     parser.add_argument("--expect-vae", type=int, default=248)
     parser.add_argument("--stream-finite", action="store_true", help="ask the audit stage to stream")
+    parser.add_argument(
+        "--llm-url", dest="llm_url", default=os.environ.get(T.LLM_URL_ENV, ""),
+        help=(
+            "base URL of the running text service; the L2 lease is an HTTP call to "
+            f"it, so --l2-demote needs this (or {T.LLM_URL_ENV})"
+        ),
+    )
+    parser.add_argument("--llm-model", dest="llm_model", default="", help="model name for the lease chat turn")
+    # the shared group owns --l2-demote / --block-streaming / --l4-clean-drop /
+    # --lease-chat-prompt, so both drawing CLIs take exactly the same knobs
+    T.add_tier_args(parser)
     parser.add_argument("--json-out", default="")
     return parser
 
@@ -513,11 +550,24 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         "mode": mode,
         "device": args.device,
         "stages": [],
+        "notes": [],
         "ok": False,
         "problems": [],
     }
+    # the lease has to outlive every early return so the promote always runs
+    lease: Optional[Any] = None
+    tier: Dict[str, Any] = {"scheduler": None, "chat_during": None, "runs": []}
     temp_root = tempfile.TemporaryDirectory(prefix="xmoe_rwpipe_")
     out_dir = Path(args.out_dir) if args.out_dir else Path(temp_root.name) / "iface"
+    base_url = llm_client.normalize_base_url(str(getattr(args, "llm_url", "") or ""))
+    transport = getattr(args, "tier_transport", None)
+    lease_wanted = T.lease_requested(args) and bool(base_url or transport is not None)
+    if T.lease_requested(args) and not lease_wanted:
+        report["notes"].append(
+            f"--l2-demote {args.l2_demote} asked for without --llm-url: no lease was taken, "
+            "so the pass runs against whatever VRAM the card already has free"
+        )
+    free_known = getattr(args, "free_vram_override_mib", None)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         header = None
@@ -547,12 +597,23 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
                     "pass --allow-full-gpu once the service is stopped (or use --dry-run)"
                 )
                 return {**report, "refused": True, "problems": [reason]}, EXIT_ARGS
-            free = U.free_vram_mib(args.device)
+            # the demote is exactly what opens the room this pass needs, so the
+            # gate may not refuse a run that is about to lease one
+            if free_known is None:
+                free = U.free_vram_mib(args.device)
+            else:
+                free = free_known
             if free is None:
                 reason = f"no CUDA device visible as {args.device}"
                 return {**report, "refused": True, "problems": [reason]}, EXIT_ARGS
             report["free_vram_before_mib"] = free
-            if free < float(args.min_free_mib):
+            if free < float(args.min_free_mib) and lease_wanted:
+                report["notes"].append(
+                    f"only {free:.0f} MiB free before the lease: --l2-demote {args.l2_demote} "
+                    f"should open the {float(args.min_free_mib):.0f} MiB this pass needs, and "
+                    "the same gate re-runs right after the demote"
+                )
+            elif free < float(args.min_free_mib):
                 reason = (
                     f"only {free:.0f} MiB free on {args.device}; refusing below the "
                     f"{args.min_free_mib} MiB guard (is the service still live?)"
@@ -591,11 +652,80 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         )
         stages.append(audit_row)
 
+        # ------------------------------------------------------ L2 (5070) lease
+        # Park the cold banks in L3, prove the text service is still answering
+        # from L1 + L3, then take the freed VRAM for the three cores below.
+        lease = T.make_lease(
+            args, base_url,
+            release_hook=lambda: U.release(args.device), transport=transport,
+        )
+        if lease is not None:
+            lease.acquire()
+            record = lease.record
+            report["l2_lease"] = record.as_dict()
+            if not record.acquired:
+                reason = (
+                    f"L2 demote ({args.l2_demote}) never became usable: "
+                    f"{record.errors or f'state={record.state_during}'}"
+                )
+                report["problems"] = [reason]
+                report["reason"] = reason
+                return report, EXIT_VERIFY
+            answer = lease.chat_during(
+                str(getattr(args, "lease_chat_prompt", "") or DEFAULT_LEASE_CHAT_PROMPT),
+                model=str(getattr(args, "llm_model", "") or ""),
+            )
+            tier["chat_during"] = {
+                "chat_during": {
+                    "prompt_sha1_len": len(str(answer.get("content") or "")),
+                    "ok": bool(answer.get("ok")),
+                    "model": answer.get("model"),
+                    "status": answer.get("status"),
+                    "state_when_sent": record.state_during,
+                    "reply_chars": len(str(answer.get("content") or "")),
+                    "elapsed_ms": answer.get("elapsed_ms"),
+                    "error": answer.get("error"),
+                }
+            }
+            if args.device.startswith("cuda"):
+                opened = U.free_vram_mib(args.device)
+                report["free_vram_after_demote_mib"] = opened
+                if opened is not None and opened < float(args.min_free_mib):
+                    reason = (
+                        f"--l2-demote {args.l2_demote} left only {opened:.0f} MiB free, below "
+                        f"the {args.min_free_mib} MiB guard this pass needs"
+                    )
+                    report["problems"] = [reason]
+                    report["reason"] = reason
+                    return report, EXIT_LOW_VRAM
+
         header = R.open_header(checkpoint)
+        # the header index is the L4 page table: name, byte range and dtype of
+        # every UNet tensor, so a passed block can come back from the original
+        # file instead of from a stash
+        core_refs = T.source_refs(checkpoint, header=header)
+
+        def attach_residency(core: Any, label: str) -> None:
+            """Give a freshly loaded core its sliding L2 window, when asked for."""
+            controller, sched, registration = T.open_residency(
+                args, core, device=args.device, refs=core_refs, scheduler=tier["scheduler"],
+            )
+            if sched is not None:
+                tier["scheduler"] = sched
+            if registration is not None:
+                registration["core"] = label
+                tier["runs"].append(registration)
+
+        def freeze_residency() -> None:
+            """Release a core's weights while its residency ledger stays reportable."""
+            if tier["scheduler"] is not None:
+                tier["scheduler"].freeze_residency()
+
         handle = R.load_sdxl_unet_only(checkpoint, header=header, device=args.device, dtype=dtype)
         unet = handle.model
         for param in unet.parameters():
             param.requires_grad_(False)
+        attach_residency(unet, "primary")
         ctx_dim = int(handle.spec.ctx_dim)
         interface = U.build_interface(
             anchor_dim=args.anchor_dim, ctx_dim=ctx_dim, prompt_tokens=args.prompt_tokens,
@@ -662,6 +792,7 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         }
         # hand the arena back before the second core goes in, and keep the
         # comparison tensors on the host so nothing pins device memory
+        freeze_residency()
         del unet, handle, interface, rig
         U.release(args.device)
 
@@ -676,10 +807,12 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
             dtype=dtype,
             sample_side=sample_side,
             args=args,
+            attach=attach_residency if bool(getattr(args, "block_streaming", False)) else None,
         )
         # the reload stage compared host copies, so re-run the diff here on CPU
         stages.append(reload_row)
         step_peaks.append(I.step_peak("reload", I.memory_mib(args.device)))
+        freeze_residency()
         U.release(args.device)
 
         # regression runs on a third, freshly loaded core: the pass-through must
@@ -688,6 +821,7 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         unet_c = handle_c.model
         for param in unet_c.parameters():
             param.requires_grad_(False)
+        attach_residency(unet_c, "regression")
         interface_c = BidirectionalInterfaceLoRA.load(saved, expect=expect)
         rig_c = _build_rig(
             unet_c, interface_c, device=args.device, in_channels=int(handle_c.spec.in_channels),
@@ -695,6 +829,7 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         )
         stages.append(stage_regression(unet_c, interface_c, rig_c, device=args.device, args=args))
         step_peaks.append(I.step_peak("regression", I.memory_mib(args.device)))
+        freeze_residency()
         del unet_c, handle_c, interface_c, rig_c
         U.release(args.device)
 
@@ -718,6 +853,29 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         )
         return report, (EXIT_OK if report["ok"] else EXIT_VERIFY)
     finally:
+        # the promote must run on every exit path, and only after the render
+        # bytes are back with the allocator
+        if lease is not None:
+            lease.release()
+        if tier["runs"]:
+            report["block_residency"] = tier["runs"][0]
+            report["block_residency_runs"] = tier["runs"]
+        extra = T.finalize(
+            report,
+            args,
+            lease,
+            tier["scheduler"],
+            None,
+            lease_extra={
+                "mode_requested": str(getattr(args, "l2_demote", "off")),
+                "chat_during": (tier.get("chat_during") or {}).get("chat_during"),
+            },
+        )
+        for violation in (report.get("block_schedule") or {}).get("violations") or []:
+            extra = list(extra) + [f"block_schedule: {violation}"]
+        if extra:
+            report["problems"] = list(report.get("problems") or []) + list(extra)
+            report["ok"] = False
         temp_root.cleanup()
         import shutil
 

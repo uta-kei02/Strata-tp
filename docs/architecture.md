@@ -646,7 +646,17 @@ python experiments/comfy_bridge/generate_e2e_image.py \
     --allow-full-gpu --device cuda --dtype auto --llm-url "$STRATA_LLM_URL" \
     --cond-mode bridge_rw --checkpoint "$JFL_SUBMODEL_PATH" --iface "$JFL_IF_LORA" \
     --steps 20 --out-dir logs/e2e --json-out logs/e2e/report.json
+
+python experiments/comfy_bridge/l2_tier_cli.py --help
+python experiments/comfy_bridge/verify_rw_pipeline.py --dry-run \
+    --l2-demote partial --l4-clean-drop --block-streaming --json-out rw_tier.json
+python experiments/comfy_bridge/generate_e2e_image.py --dry-run \
+    --l2-demote full --l4-clean-drop --block-streaming --json-out draw_tier.json
 ```
+
+The tier flags come from `experiments/comfy_bridge/l2_tier_cli.py:68`
+(`add_tier_args`), shared by the RW and drawing CLIs; every one of them defaults to
+the pre-Commit-8 behaviour (section 18).
 
 Every model path arrives as a CLI argument or an environment variable; the
 repository never stores a local path.
@@ -783,3 +793,104 @@ prompt --(+ --llm-url expansion)--> conditioning (two modes) --> multistep sampl
   the image side holds the 5070 and keeps the same hard guards as the coupling CLI
   (`--allow-full-gpu` required for a real run, `--min-free-mib 8000`, refusal before
   any load), and each stage releases before the next.
+
+## 18. One L4 page table: clean drop on eviction, demand-load on firing (`src/xmoe_rw/l4_policy.py`)
+
+L4 (the NVMe warehouse, JFL) is treated as **the original**, never as a backup
+target.  Dropping a block to L4 therefore means *erasing* it, and firing a block
+means *reading the original bytes back*.  The same mechanism serves the anchor's
+own GGUF experts and a foreign `safetensors` part, which is what makes Experiment
+#1 (SDXL) and Experiment #2 (`gpt-oss`) one code path.
+
+* **`L4SourceRef` (`src/xmoe_rw/l4_policy.py:188`)** is the shared original
+  descriptor every managed block carries: file path, `format` (`gguf` |
+  `safetensors`), byte `offset` / `nbytes`, dtype / quantization, `role`, and
+  `dirty`.  `as_dict` / `from_dict` round-trip it, and `redacted_path` prints it
+  through the CLI knob so no local absolute path ever reaches a report.
+* **`L4PageTable` (`src/xmoe_rw/l4_policy.py:412`)** maps `block_id -> refs`,
+  tracks `tier`, `dirty`, `l3_resident`, load / drop counts and the byte
+  arithmetic.  Two operations, and only two:
+  * **`drop_to_l4` (`:567`) — Clean Drop.**  No stash copy is made: the caller's
+    `release_callback` performs the real `cudaFree` / buffer release and reports
+    the freed VRAM and RAM, and the table records `disk_write_bytes = 0`.  The
+    bytes come back from the original on the next fire.
+  * **`demand_read` / `fire` (`:512`, `:541`) — unified demand-load.**  One mmap
+    handle per path (`MmapSource:260`), one `memoryview` per ref, straight into an
+    L2 bank or L3; with the page cache still warm this is effectively RAM speed.
+    Base-vessel expert returning after its bank was freed, and a foreign module
+    named by an associative hit, take *the same* path.
+* **`dirty` is the whole contract.**
+  * `dirty = False` (immutable weights: anchor LLM experts, SDXL UNet / VAE
+    blocks, any future foreign part) -> clean drop is mandatory and free.
+  * `dirty = True` (RW deltas: `SdxlCondBridge`, the bidirectional LoRA regions)
+    -> **clean drop is refused** (`CleanDropRefusedError:136`): the block stays
+    resident in L3 and must go out through `flush_dirty` (`:623`), which accepts
+    exactly one `.safetensors` target and runs the registered flush hook.
+    `invariants` (`:649`) fails loudly on a dirty-but-not-resident block, on a
+    dirty block with no flush hook, and on *any* spill-file write -- the last one
+    being the mechanical guarantee that this engine never quietly invents an
+    anonymous swap file.
+* **No anonymous swap, no spill file.**  `l4_policy` writes nothing to disk
+  except the single interface artifact.  There is no analogue of a
+  "yield directory" here: the host-RAM pressure safety valve that a serving
+  runtime needs (temporarily unlocking or file-backing its own tables) belongs to
+  the engine that owns the resident LLM, not to this repository, and is measured
+  separately.
+* **Feeding the table from the audit (`src/xmoe_rw/audit.py` -> `l4_policy`).**
+  `refs_from_safetensors_header:702` and `refs_from_gguf_header:743` build refs
+  straight out of a header; `l4_refs_from_audit_report:777` takes the JSON that
+  `experiments/comfy_bridge/audit_ssd_index.py` already emits (audited tensor
+  index: name, offset, length, dtype, component) and converts it into
+  `L4SourceRef` rows; `page_table_from_refs:804` assembles them into a table.  So
+  the read-only warehouse audit of section 16 is literally the page-table
+  supplier: audit -> page table -> demand-load, with no intermediate copy step.
+* **The 5070 hosts two tenants at once (`src/xmoe_rw/league.py`).**
+  `TierAffinity` (`:84`) gives every block `max_tier` / `allowed_tiers`; a
+  rendering block (`role="vision_block"`, `VISION_ROLE:78`) is capped at `Tier.L2`
+  by construction, so the J1 promotion review scores it `-inf` no matter how hot
+  it is.  Inside L2 the shared banks are allocated by
+  `WaveScoredL2Policy` (`:752`): `score_l2(b, t) = ema_heat + beta_active *
+  wave_boost(cursor window) - gamma * size_penalty`, where the boost exists only
+  for the running block and its small lookahead, dies instantly behind the cursor,
+  and where rendering blocks decay on a much shorter half-life
+  (`vision_half_life` 1.0 vs `llm_half_life` 12.0) so the LLM's own L2 experts
+  reclaim the banks as soon as the pass ends.
+* **Block streaming on the real core (`src/xmoe_rw/loaders/sdxl_runtime.py`).**
+  `VisionBlockDescriptor:2749` / `vision_block_descriptors:2861` split the UNet
+  into run-ordered blocks with their byte sizes and `max_tier = L2`;
+  `enable_block_streaming:3341` (method `:930`) then keeps only the running block
+  plus `--prefetch` upcoming ones inside `--window-mib`, retiring passed blocks
+  either into L3 or, with `--l4-clean-drop`, straight out of memory.
+* **Found and fixed while wiring this up:** `block_id_for_key` (`sdxl_runtime.py:2836`)
+  resolved `middle_block` names by the *second* number in the tensor name.  A
+  middle block has no group, so that number belongs to the tensor inside it:
+  `middle_block.1` / `.2` ended up with **zero** source refs (and `middle_block.0`
+  collected every foreign key beside it), which made those three blocks
+  un-clean-droppable.  It now takes the first number, and a dry-run streaming pass
+  went from `l3_stash_moves = 75` to **`0`** -- every passed block, including the
+  three middle ones, is released outright.
+* **Measured offline** (CPU, `--dry-run --l2-demote full --l4-clean-drop
+  --block-streaming`): `drop_mode = l4_clean_drop`, `clean_drops = 510`,
+  **`l3_stash_moves = 0`**, `demand_loads = 453` / `demand_load_bytes = 5,222,040`,
+  **`l4_disk_write_bytes = 0`**, `l4_spill_file_writes = 0`,
+  `l4_invariants_ok = true`, `l1_intrusions = 0`, `violations = []`,
+  `inference_peak_bytes = 371,840` inside `window_bytes = 370,176`
+  (`within_window = true`).  The transient `peak_resident_bytes = 574,448` is
+  larger than the window by design: admission happens one step before the retire,
+  and the window check is a steady-state check (`sdxl_runtime.py:3199`).
+
+**Lease against the serving engine (`src/xmoe_rw/llm_client.py`).**
+`l2_status:418` reads the co-processor tier, and `L2DemoteLease:582` is a context
+manager that steps the LLM's L2 down to L3 (`partial` / `full`, defaults 4000 /
+8000 MiB free, `DEFAULT_TARGET_FREE_MIB:413`), proves the LLM still answers while
+demoted, and on exit -- normal, exception, `KeyboardInterrupt` or `SIGTERM` --
+releases PyTorch's memory *first* and then promotes, retrying up to
+`promote_attempts` (default 3).  The CLIs expose it through
+`experiments/comfy_bridge/l2_tier_cli.py`: `--l2-demote {off,partial,full}`,
+`--target-free-mib`, `--no-pf-bypass`, `--promote-attempts`,
+`--lease-chat-prompt`, `--block-streaming` / `--window-mib` / `--prefetch`,
+`--l4-clean-drop`; every flag defaults to the pre-Commit-8 behaviour, so an
+untouched run is bit-for-bit the old run.
+
+The HDD auto-scout that would *populate* more of this page table from the regional
+league stays an Experiment #2-and-later item (section 13).

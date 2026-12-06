@@ -27,7 +27,8 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+import os
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .loaders.gguf_slice import (
     DEFAULT_ALIGNMENT,
@@ -47,6 +48,11 @@ from .loaders.safetensors_slice import (
     read_safetensors_header,
 )
 from .loaders.sdxl_core import COMPONENTS, TEXT_ENCODER_COMPONENTS, classify_component
+from .l4_policy import (
+    PATH_KNOB_ENV,
+    refs_from_gguf_header,
+    refs_from_safetensors_header,
+)
 
 MIB = 1024**2
 HEADER_LENGTH_BYTES = 8
@@ -69,6 +75,11 @@ FACT_KEYS = (
     "head_length",
     "length",
 )
+
+
+def _env_knob() -> str:
+    """The report-side knob name that stands in for a real file path."""
+    return str(os.environ.get(PATH_KNOB_ENV, "") or "")
 
 
 def _gib(value: int | float) -> float:
@@ -274,6 +285,9 @@ def audit_safetensors_index(
     stream_finite: bool = False,
     stream_finite_limit_gib: float | None = None,
     max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
+    include_refs: bool = False,
+    refs_knob: str | None = None,
+    refs_block_id_of: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Audit one ``.safetensors`` index without loading a single weight.
 
@@ -466,6 +480,22 @@ def audit_safetensors_index(
     if core == 0:
         problems.append("no UNet / VAE tensors at all: nothing can run from this file")
 
+    if include_refs:
+        refs = refs_from_safetensors_header(
+            header, path=source, block_id_of=refs_block_id_of
+        )
+        report["l4_refs"] = [ref.as_dict(knob=refs_knob) for ref in refs]
+        report["l4_refs_meta"] = {
+            "n_refs": len(refs),
+            "total_bytes": sum(int(ref.nbytes) for ref in refs),
+            "format": "safetensors",
+            "path_rendered_as": _name_only(source)
+            if not (refs_knob or _env_knob())
+            else f"${{{refs_knob or _env_knob()}}}",
+        }
+    else:
+        report["l4_refs_meta"] = {"n_refs": 0, "reason": "not requested"}
+
     if stream_finite:
         scan = stream_finite_scan(
             source, header=header, limit_gib=stream_finite_limit_gib
@@ -527,6 +557,9 @@ def audit_gguf_header(
     path: str | Path,
     *,
     max_index_bytes: int = DEFAULT_MAX_HEADER_BYTES,
+    include_refs: bool = False,
+    refs_knob: str | None = None,
+    refs_block_id_of: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Audit a GGUF file from its header only: magic, KV, tensor table, bounds."""
     source = Path(path)
@@ -660,6 +693,19 @@ def audit_gguf_header(
             },
         }
     )
+    if include_refs:
+        refs = refs_from_gguf_header(header, path=source, block_id_of=refs_block_id_of)
+        report["l4_refs"] = [ref.as_dict(knob=refs_knob) for ref in refs]
+        report["l4_refs_meta"] = {
+            "n_refs": len(refs),
+            "total_bytes": sum(int(ref.nbytes) for ref in refs),
+            "format": "gguf",
+            "path_rendered_as": _name_only(source)
+            if not (refs_knob or _env_knob())
+            else f"${{{refs_knob or _env_knob()}}}",
+        }
+    else:
+        report["l4_refs_meta"] = {"n_refs": 0, "reason": "not requested"}
     report["ok"] = not problems
     return report
 
@@ -672,6 +718,9 @@ def audit_path(
     expect_vae: int = REFERENCE_SDXL_CORE["vae"],
     stream_finite: bool = False,
     stream_finite_limit_gib: float | None = None,
+    include_refs: bool = False,
+    refs_knob: str | None = None,
+    refs_block_id_of: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch on the extension; an unknown container is itself a finding."""
     source = Path(path)
@@ -684,9 +733,17 @@ def audit_path(
             expect_vae=expect_vae,
             stream_finite=stream_finite,
             stream_finite_limit_gib=stream_finite_limit_gib,
+            include_refs=include_refs,
+            refs_knob=refs_knob,
+            refs_block_id_of=refs_block_id_of,
         )
     if suffix == ".gguf":
-        return audit_gguf_header(source)
+        return audit_gguf_header(
+            source,
+            include_refs=include_refs,
+            refs_knob=refs_knob,
+            refs_block_id_of=refs_block_id_of,
+        )
     return {
         "format": "unknown",
         "path": _name_only(source),
@@ -703,6 +760,8 @@ def audit_many(
     expect_vae: int = REFERENCE_SDXL_CORE["vae"],
     stream_finite: bool = False,
     stream_finite_limit_gib: float | None = None,
+    include_refs: bool = False,
+    refs_knob: str | None = None,
 ) -> dict[str, Any]:
     """Audit a whole warehouse list and roll the verdicts up."""
     rows = [
@@ -713,6 +772,8 @@ def audit_many(
             expect_vae=expect_vae,
             stream_finite=stream_finite,
             stream_finite_limit_gib=stream_finite_limit_gib,
+            include_refs=include_refs,
+            refs_knob=refs_knob,
         )
         for item in paths
     ]
@@ -730,6 +791,7 @@ def audit_many(
         "core_gib": _gib(
             sum(int((row.get("core") or {}).get("core_bytes") or 0) for row in rows)
         ),
+        "n_l4_refs": sum(len(row.get("l4_refs") or []) for row in rows),
         "ok": bool(rows) and len(ok_rows) == len(rows),
         "entries": rows,
     }

@@ -266,6 +266,57 @@ class PromotionRequest:
         }
 
 
+@dataclass
+class L2WindowPlan:
+    """Who keeps a 5070 bank this instant, and who is handed back to L3.
+
+    The wave policy ranks; the scheduler adds the two guards the league cannot
+    know about -- the decode priority (a token in flight must never be made to
+    wait for a rendering block) and the residency window itself.
+    """
+
+    keep: tuple[str, ...] = ()
+    evict_to_l3: tuple[str, ...] = ()
+    deferred: tuple[str, ...] = ()
+    resident_bytes: int = 0
+    budget_bytes: int = 0
+    free_bytes: int = 0
+    cursor: int | None = None
+    beta_active: float = 0.0
+    scores: dict[str, float] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "keep": list(self.keep),
+            "evict_to_l3": list(self.evict_to_l3),
+            "deferred": list(self.deferred),
+            "resident_bytes": int(self.resident_bytes),
+            "budget_bytes": int(self.budget_bytes),
+            "free_bytes": int(self.free_bytes),
+            "cursor": self.cursor,
+            "beta_active": round(float(self.beta_active), 6),
+            "scores": {str(k): float(v) for k, v in self.scores.items()},
+            "notes": list(self.notes),
+        }
+
+
+@dataclass
+class ResidencyLedger:
+    """A frozen ``block_schedule`` row that no longer pins the core it measured.
+
+    A pipeline loads the same 4.78 GiB core several times in a row; the ledger
+    lets it hand the previous core back to the allocator while the residency
+    bookkeeping -- clean drops, demand loads, the L1-intrusion invariant --
+    stays reportable.
+    """
+
+    row: dict[str, Any] = field(default_factory=dict)
+
+    def stats(self) -> dict[str, Any]:
+        return dict(self.row)
+
+
 class J2CoProcessorScheduler:
     """Three-mode arbiter for the RW-VRAM co-processor."""
 
@@ -288,6 +339,7 @@ class J2CoProcessorScheduler:
         self._promotions: dict[str, PromotionRequest] = {}
         self._promotion_order: list[str] = []
         self._log: list[dict[str, Any]] = []
+        self._residency: list[Any] = []
         self._counters: dict[str, int] = {
             "steps": 0,
             "started": 0,
@@ -303,6 +355,10 @@ class J2CoProcessorScheduler:
             "promotion_defers": 0,
             "critical_reads": 0,
             "zero_stall_refusals": 0,
+            "l2_window_plans": 0,
+            "l2_window_evictions": 0,
+            "l2_window_deferrals": 0,
+            "l2_window_swap_bytes": 0,
         }
 
     # ------------------------------------------------------------------ pinning
@@ -929,6 +985,200 @@ class J2CoProcessorScheduler:
             "decode_depth": self._decode_depth,
         }
 
+    # ---------------------------------------------------- L2 window / residency
+    def track_residency(self, controller: Any) -> Any:
+        """Remember a block-residency controller so ``block_schedule`` can report it.
+
+        ``controller`` is duck-typed (anything with ``stats()``); the scheduler
+        never imports the rendering stack.
+        """
+        if controller is not None:
+            self._residency.append(controller)
+        return controller
+
+    def residency_controllers(self) -> list[Any]:
+        return list(self._residency)
+
+    def freeze_residency(self) -> list[dict[str, Any]]:
+        """Snapshot every tracked controller so its core can actually be freed.
+
+        A controller holds the module tree it manages, so keeping one alive to
+        report on it would keep 4.78 GiB of weights alive too.  Replacing it
+        with a :class:`ResidencyLedger` keeps ``block_schedule()`` complete and
+        lets the allocator take the device bytes back.
+        """
+        rows: list[dict[str, Any]] = []
+        frozen: list[Any] = []
+        for index, ctrl in enumerate(self._residency):
+            row = ctrl.stats()
+            row.setdefault("controller_index", index)
+            rows.append(row)
+            frozen.append(ResidencyLedger(row))
+        self._residency[:] = frozen
+        return rows
+
+    def plan_l2_window(
+        self,
+        policy: Any,
+        candidates: Iterable[str],
+        *,
+        cursor: int | None = None,
+        budget_bytes: int | None = None,
+        resident: Iterable[str] = (),
+    ) -> L2WindowPlan:
+        """Admit the hottest of ``candidates`` into the remaining 5070 banks.
+
+        Two guards sit on top of the wave score:
+
+        * ``decode_priority_guard`` -- while a token is in flight a *language*
+          block is never evicted to make room for a rendering block, so the plan
+          defers it instead of stalling decode;
+        * zero-stall -- the plan is advisory only; nothing here reads JFL
+          synchronously, so a token path never blocks on it.
+        """
+        budget = int(
+            self.config.resident_workspace_cap_bytes if budget_bytes is None else budget_bytes
+        )
+        raw = policy.admit(
+            candidates,
+            cursor=cursor,
+            budget_bytes=budget,
+            resident=resident,
+        )
+        keep = [str(b) for b in raw.get("keep", [])]
+        evict = [str(b) for b in raw.get("evict_to_l3", [])]
+        deferred: list[str] = []
+        notes: list[str] = []
+        if self.decode_active():
+            held: list[str] = []
+            for block_id in evict:
+                member = None
+                try:
+                    member = policy.member(block_id)
+                except KeyError:
+                    member = None
+                if member is not None and not getattr(member, "vision", False):
+                    deferred.append(block_id)
+                    notes.append(f"{block_id}: decode priority, language block stays on L2")
+                else:
+                    held.append(block_id)
+            evict = held
+        self._counters["l2_window_plans"] += 1
+        self._counters["l2_window_evictions"] += len(evict)
+        self._counters["l2_window_deferrals"] += len(deferred)
+        for block_id in evict:
+            try:
+                member = policy.member(block_id)
+            except KeyError:
+                continue
+            self._counters["l2_window_swap_bytes"] += int(getattr(member, "nbytes", 0))
+        self._emit(
+            "l2_window",
+            cursor=cursor,
+            keep=len(keep),
+            evict_to_l3=len(evict),
+            deferred=len(deferred),
+            budget_bytes=budget,
+        )
+        return L2WindowPlan(
+            keep=tuple(keep),
+            evict_to_l3=tuple(evict),
+            deferred=tuple(deferred),
+            resident_bytes=int(raw.get("resident_bytes", 0)),
+            budget_bytes=int(raw.get("budget_bytes", budget)),
+            free_bytes=int(raw.get("free_bytes", 0)),
+            cursor=cursor,
+            beta_active=float(getattr(policy, "beta_active", 0.0)),
+            scores={str(k): float(v) for k, v in (raw.get("scores") or {}).items()},
+            notes=notes,
+        )
+
+    def block_schedule(self) -> dict[str, Any]:
+        """Aggregate every tracked residency controller into one JSON section.
+
+        ``l1_intrusions`` is the hard invariant the rendering side must never
+        break: no vision block may enter the anchor stack.
+        """
+        rows = [ctrl.stats() for ctrl in self._residency]
+        enabled = [row for row in rows if row.get("enabled")]
+        if not enabled:
+            return {
+                "block_streaming": False,
+                "controllers": 0,
+                "max_resident_blocks": 0,
+                "peak_resident_bytes": 0,
+                "peak_resident_mib": 0.0,
+                "inference_peak_bytes": 0,
+                "inference_peak_mib": 0.0,
+                "window_bytes": 0,
+                "window_mib": 0.0,
+                "within_window": True,
+                "promotes_to_l2": 0,
+                "demotes_to_l3": 0,
+                "swaps": 0,
+                "passes": 0,
+                "l1_intrusions": 0,
+                "violations": [],
+                "drop_mode": "l3_stash",
+                "clean_drops": 0,
+                "l3_stash_moves": 0,
+                "demand_loads": 0,
+                "demand_load_bytes": 0,
+                "l4_disk_write_bytes": 0,
+                "l4_spill_file_writes": 0,
+                "l4_invariants_ok": True,
+                "l2_window_plans": int(self._counters["l2_window_plans"]),
+                "l2_window_evictions": int(self._counters["l2_window_evictions"]),
+                "l2_window_deferrals": int(self._counters["l2_window_deferrals"]),
+                "l2_window_swap_bytes": int(self._counters["l2_window_swap_bytes"]),
+            }
+        peak = max(int(row["peak_resident_bytes"]) for row in enabled)
+        steady = max(int(row.get("inference_peak_bytes", 0)) for row in enabled)
+        window = min(int(row["window_bytes"]) for row in enabled)
+        out = {
+            "block_streaming": True,
+            "controllers": len(enabled),
+            "max_resident_blocks": max(int(row["max_resident_blocks"]) for row in enabled),
+            "peak_resident_bytes": peak,
+            "peak_resident_mib": round(peak / (1024 * 1024), 6),
+            # ``peak_resident_bytes`` includes the admit-before-retire transient;
+            # the steady peak is what actually has to fit inside the window
+            "inference_peak_bytes": steady,
+            "inference_peak_mib": round(steady / (1024 * 1024), 6),
+            "window_bytes": window,
+            "window_mib": round(window / (1024 * 1024), 6),
+            "within_window": all(bool(row["within_window"]) for row in enabled),
+            "promotes_to_l2": sum(int(row["promotes_to_l2"]) for row in enabled),
+            "demotes_to_l3": sum(int(row["demotes_to_l3"]) for row in enabled),
+            "swaps": sum(int(row["swaps"]) for row in enabled),
+            "passes": sum(int(row["passes"]) for row in enabled),
+            "l1_intrusions": sum(int(row["l1_intrusions"]) for row in enabled),
+            "violations": [v for row in enabled for v in row.get("violations", ())],
+            # L4 accounting: a clean drop writes nothing to disk, an interface
+            # flush is the only writer allowed (the single iface.safetensors)
+            "drop_mode": (
+                "l4_clean_drop"
+                if any(row.get("drop_mode") == "l4_clean_drop" for row in enabled)
+                else "l3_stash"
+            ),
+            "clean_drops": sum(int(row.get("clean_drops", 0)) for row in enabled),
+            "l3_stash_moves": sum(int(row.get("l3_stash_moves", 0)) for row in enabled),
+            "demand_loads": sum(int(row.get("demand_loads", 0)) for row in enabled),
+            "demand_load_bytes": sum(int(row.get("demand_load_bytes", 0)) for row in enabled),
+            "l4_disk_write_bytes": sum(
+                int((row.get("l4") or {}).get("disk_write_bytes", 0)) for row in enabled
+            ),
+            "l4_spill_file_writes": sum(
+                int((row.get("l4") or {}).get("spill_file_writes", 0)) for row in enabled
+            ),
+            "l4_invariants_ok": all(bool(row.get("l4_invariants_ok", True)) for row in enabled),
+            "l2_window_plans": int(self._counters["l2_window_plans"]),
+            "l2_window_evictions": int(self._counters["l2_window_evictions"]),
+            "l2_window_deferrals": int(self._counters["l2_window_deferrals"]),
+            "l2_window_swap_bytes": int(self._counters["l2_window_swap_bytes"]),
+        }
+        return out
+
     @property
     def log(self) -> list[dict[str, Any]]:
         return list(self._log)
@@ -943,6 +1193,8 @@ class J2CoProcessorScheduler:
 
 __all__ = [
     "J2CoProcessorScheduler",
+    "ResidencyLedger",
+    "L2WindowPlan",
     "JobKind",
     "JobRecord",
     "JobRequest",
