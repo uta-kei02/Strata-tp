@@ -95,6 +95,20 @@ def _idf(n_guests: int, doc_freq: int) -> float:
     return math.log1p(n_guests / (1.0 + doc_freq)) + 1.0
 
 
+def _normalize_key(vector: Sequence[float]) -> list[float]:
+    """L2-normalise a semantic key so similarity is a plain dot product."""
+    values = [float(item) for item in vector]
+    if not values:
+        raise ValueError("a guest key vector must not be empty")
+    for value in values:
+        if not math.isfinite(value):
+            raise ValueError("a guest key vector must be finite")
+    norm = math.sqrt(sum(value * value for value in values))
+    if norm <= 0.0:
+        raise ValueError("a guest key vector must have non-zero length")
+    return [value / norm for value in values]
+
+
 class CoactivationIndex:
     """Sparse W_assoc: anchor firing signature -> guest module score."""
 
@@ -116,6 +130,8 @@ class CoactivationIndex:
         self._linked: dict[str, set[str]] = defaultdict(set)
         self._guest_strength: dict[str, float] = defaultdict(float)
         self._stats: dict[str, int] = {"queries": 0, "reinforce": 0, "miss": 0}
+        self._key_vectors: dict[str, list[float]] = {}
+        self._key_dim: int = 0
 
     def register_guest(
         self,
@@ -128,6 +144,7 @@ class CoactivationIndex:
         tags: Iterable[str] = (),
         bytes_estimate: int = 0,
         seed_weight: float = 0.25,
+        key: Sequence[float] | None = None,
     ) -> GuestCandidate:
         guest = GuestCandidate(
             guest_id=guest_id,
@@ -138,8 +155,10 @@ class CoactivationIndex:
             bytes_estimate=int(bytes_estimate),
         )
         self._guests[guest_id] = guest
-        for key in anchor_keys:
-            self.link(guest_id, key, weight=seed_weight)
+        for anchor_key in anchor_keys:
+            self.link(guest_id, anchor_key, weight=seed_weight)
+        if key is not None:
+            self.set_guest_key(guest_id, key)
         return guest
 
     def link(self, guest_id: str, anchor_key: str, *, weight: float = 0.0) -> None:
@@ -258,11 +277,90 @@ class CoactivationIndex:
     def guest_strength(self, guest_id: str) -> float:
         return float(self._guest_strength.get(guest_id, 0.0))
 
+    # ------------------------------------------------- lightweight semantic keys
+    #
+    # W_assoc only ever knows anchor signatures it has already seen together with
+    # a guest.  A brand new (+infinity) guest therefore cannot be reached until it
+    # has fired.  Normalised semantic keys close that gap: an unpromoted guest can
+    # be *scouted* by meaning (label / tag / embedding centroid) instead of by
+    # firing history alone.  They stay inside the same single .safetensors file.
+
+    @property
+    def key_dim(self) -> int:
+        return int(self._key_dim)
+
+    @property
+    def key_guests(self) -> list[str]:
+        return sorted(self._key_vectors)
+
+    def set_guest_key(self, guest_id: str, vector: Sequence[float]) -> list[float]:
+        """Attach (or replace) the normalised semantic key of ``guest_id``."""
+        if guest_id not in self._guests:
+            raise KeyError(f"guest {guest_id!r} is not registered")
+        values = _normalize_key(vector)
+        if self._key_dim and len(values) != self._key_dim:
+            raise ValueError(
+                f"guest key dim {len(values)} does not match key dim {self._key_dim}"
+            )
+        self._key_dim = len(values)
+        self._key_vectors[guest_id] = values
+        return list(values)
+
+    def guest_key(self, guest_id: str) -> list[float] | None:
+        values = self._key_vectors.get(guest_id)
+        return list(values) if values is not None else None
+
+    def forget_guest_key(self, guest_id: str) -> bool:
+        if self._key_vectors.pop(guest_id, None) is None:
+            return False
+        if not self._key_vectors:
+            self._key_dim = 0
+        return True
+
+    def _resolve_key(self, item: Any) -> list[float]:
+        if isinstance(item, str):
+            values = self._key_vectors.get(item)
+            if values is None:
+                raise KeyError(f"guest {item!r} has no semantic key")
+            return values
+        return _normalize_key(item)
+
+    def key_similarity(self, left: Any, right: Any) -> float:
+        """Cosine similarity between two keys (guest ids or raw vectors)."""
+        a = self._resolve_key(left)
+        b = self._resolve_key(right)
+        if len(a) != len(b):
+            raise ValueError(f"key dims differ: {len(a)} vs {len(b)}")
+        return sum(x * y for x, y in zip(a, b))
+
+    def key_neighbors(
+        self,
+        query: Any,
+        *,
+        limit: int | None = None,
+        min_score: float = -1.0,
+    ) -> list[tuple[str, float]]:
+        """Rank keyed guests by cosine similarity to ``query``."""
+        target = self._resolve_key(query)
+        if len(target) != self._key_dim:
+            raise ValueError(f"query dim {len(target)} does not match key dim {self._key_dim}")
+        scored = [
+            (guest_id, sum(x * y for x, y in zip(target, values)))
+            for guest_id, values in self._key_vectors.items()
+            if not (isinstance(query, str) and guest_id == query)
+        ]
+        ordered = sorted(
+            (item for item in scored if item[1] >= min_score),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return ordered[:limit] if limit is not None else ordered
+
     def export_meta(self) -> dict[str, Any]:
         return {
             "guest_ids": self.guest_ids,
             "anchor_keys": self.anchor_keys(),
             "guests": [self._guests[g].as_dict() for g in self.guest_ids],
+            "key_dim": int(self._key_dim),
         }
 
     def to_tensor_dict(self, prefix: str = "coactivation") -> list[TensorRecord]:
@@ -279,7 +377,7 @@ class CoactivationIndex:
                 rows.append(g_idx[g])
                 cols.append(a_idx[a])
                 vals.append(float(w))
-        return [
+        records = [
             TensorRecord(f"{prefix}.rows", "i64", [len(rows)], rows),
             TensorRecord(f"{prefix}.cols", "i64", [len(cols)], cols),
             TensorRecord(f"{prefix}.values", "f32", [len(vals)], vals),
@@ -293,6 +391,17 @@ class CoactivationIndex:
                 [self.guest_strength(g) for g in guests],
             ),
         ]
+        if self._key_vectors:
+            dim = self._key_dim
+            flat: list[float] = []
+            for guest_id in guests:
+                values = self._key_vectors.get(guest_id)
+                flat.extend(values if values is not None else [0.0] * dim)
+            records.append(TensorRecord(f"{prefix}.key_dim", "i64", [1], [int(dim)]))
+            records.append(
+                TensorRecord(f"{prefix}.key_vectors", "f32", [len(guests) * dim], flat)
+            )
+        return records
 
     @classmethod
     def from_tensor_dict(
@@ -326,6 +435,18 @@ class CoactivationIndex:
         for gi, s in enumerate(strength):
             if 0 <= gi < len(guests):
                 index._guest_strength[guests[gi]] = float(s)
+        dim_records = list(records.get(f"{prefix}.key_dim", []))
+        vectors = list(records.get(f"{prefix}.key_vectors", []))
+        dim = int(dim_records[0]) if dim_records else int(index_meta.get("key_dim", 0) or 0)
+        if dim > 0 and vectors:
+            for gi, guest_id in enumerate(guests):
+                chunk = vectors[gi * dim : (gi + 1) * dim]
+                if len(chunk) < dim or not any(abs(float(v)) > 0.0 for v in chunk):
+                    continue
+                if guest_id not in index._guests:
+                    continue
+                index._key_vectors[guest_id] = _normalize_key(chunk)
+                index._key_dim = dim
         return index
 
     def stats(self) -> dict[str, Any]:

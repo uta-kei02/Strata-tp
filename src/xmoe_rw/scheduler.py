@@ -20,6 +20,7 @@ Two invariants are enforced structurally rather than by convention:
 
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -34,6 +35,16 @@ class SchedulerError(RuntimeError):
 
 class PinConflictError(SchedulerError):
     """A job asked for more room than is free once the anchor pin is respected."""
+
+
+class ZeroStallViolationError(SchedulerError):
+    """A JFL (SSD) access tried to block the decode critical path.
+
+    Zero-Stall is a hard design constraint: an L1 miss must never turn into a
+    synchronous SSD read in front of a decoding token.  Foreign fragments are
+    pulled into J2 by the asynchronous promotion queue instead, so anything that
+    asks to wait for SSD traffic on the token path is refused here.
+    """
 
 
 class CoprocessorMode(str, Enum):
@@ -90,6 +101,18 @@ class SchedulerConfig:
     #: how long a gen job may stay resident before it is asked to yield
     gen_slice_limit: int = 3
     allow_preemption: bool = True
+    #: hard ceiling on the *resident* J2 workspace: compressed foreign text
+    #: fragments plus the single-file bidirectional IF-LoRA.  Capping it keeps
+    #: guest traffic from squeezing the anchor's own L2 decode room.
+    resident_workspace_cap_bytes: int = int(1.5 * GIB)
+    #: background weight updates / compression may only run between turns, or
+    #: inside a decode gap when the microstep fits under this many milliseconds
+    microstep_budget_ms: float = 2.0
+    #: a gen payload at or above this size (a 4.9 GiB class ITERATIVE_GEN core)
+    #: may briefly take over the whole J2 workspace instead of queueing behind it
+    gen_exclusive_threshold_bytes: int = int(1.5 * GIB)
+    #: JFL -> J2 promotion traffic may never stall a decoding token
+    zero_stall: bool = True
 
     def __post_init__(self) -> None:
         if self.vram_bytes <= 0:
@@ -100,6 +123,12 @@ class SchedulerConfig:
             raise ValueError("anchor_pinned_bytes must be non-negative")
         if self.anchor_pinned_bytes > self.vram_bytes:
             raise ValueError("anchor_pinned_bytes exceeds vram_bytes")
+        if self.resident_workspace_cap_bytes < 0:
+            raise ValueError("resident_workspace_cap_bytes must be non-negative")
+        if self.microstep_budget_ms <= 0:
+            raise ValueError("microstep_budget_ms must be positive")
+        if self.gen_exclusive_threshold_bytes < 0:
+            raise ValueError("gen_exclusive_threshold_bytes must be non-negative")
 
 
 @dataclass
@@ -112,6 +141,8 @@ class JobRequest:
     write_bytes: int = 0
     priority: int | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+    #: request the exclusive multimodal swap (set by the arbiter for big cores)
+    exclusive: bool | None = None
 
     def __post_init__(self) -> None:
         self.kind = JobKind.parse(self.kind)
@@ -139,6 +170,7 @@ class JobRequest:
             "write_bytes": self.write_bytes,
             "priority": self.rank,
             "meta": dict(self.meta),
+            "exclusive": bool(self.exclusive),
         }
 
 
@@ -151,6 +183,7 @@ class JobRecord:
     resident_bytes: int = 0
     blocked_reason: str = ""
     result: dict[str, Any] = field(default_factory=dict)
+    exclusive: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +194,7 @@ class JobRecord:
             "resident_bytes": self.resident_bytes,
             "blocked_reason": self.blocked_reason,
             "result": dict(self.result),
+            "exclusive": self.exclusive,
         }
 
 
@@ -188,6 +222,50 @@ class StepDecision:
         }
 
 
+@dataclass
+class PromotionRequest:
+    """One asynchronous JFL -> J2 (or J3 -> J2) pull request.
+
+    Submission returns immediately: the payload is copied in by
+    :meth:`J2CoProcessorScheduler.drain_promotions`, which runs off the token
+    critical path.
+    """
+
+    request_id: str
+    guest_id: str
+    payload_bytes: int
+    tier_from: str = "JFL"
+    tier_to: str = "J2"
+    state: str = "queued"
+    submitted_step: int = 0
+    drained_step: int | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.payload_bytes = max(0, int(self.payload_bytes))
+        if not self.request_id:
+            raise ValueError("request_id must be non-empty")
+        if not self.guest_id:
+            raise ValueError("guest_id must be non-empty")
+
+    @property
+    def resident(self) -> bool:
+        return self.state == "resident"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "guest_id": self.guest_id,
+            "payload_bytes": self.payload_bytes,
+            "tier_from": self.tier_from,
+            "tier_to": self.tier_to,
+            "state": self.state,
+            "submitted_step": self.submitted_step,
+            "drained_step": self.drained_step,
+            "meta": dict(self.meta),
+        }
+
+
 class J2CoProcessorScheduler:
     """Three-mode arbiter for the RW-VRAM co-processor."""
 
@@ -201,6 +279,14 @@ class J2CoProcessorScheduler:
         self._pinned_labels: list[str] = []
         self._resident_extra = 0
         self._evolve_used_bytes = 0
+        self._workspace_used = 0
+        self._workspace_swapped = 0
+        self._workspace_labels: dict[str, int] = {}
+        self._decode_depth = 0
+        self._critical_read_bytes = 0
+        self._promotion_write_bytes = 0
+        self._promotions: dict[str, PromotionRequest] = {}
+        self._promotion_order: list[str] = []
         self._log: list[dict[str, Any]] = []
         self._counters: dict[str, int] = {
             "steps": 0,
@@ -210,6 +296,13 @@ class J2CoProcessorScheduler:
             "preemptions": 0,
             "idle_slices": 0,
             "budget_defers": 0,
+            "evolve_defers": 0,
+            "exclusive_swaps": 0,
+            "promotion_requests": 0,
+            "promotion_drains": 0,
+            "promotion_defers": 0,
+            "critical_reads": 0,
+            "zero_stall_refusals": 0,
         }
 
     # ------------------------------------------------------------------ pinning
@@ -239,6 +332,88 @@ class J2CoProcessorScheduler:
     def pinned_bytes(self) -> int:
         return self._pinned_bytes
 
+    # ---------------------------------------------------------------- workspace
+    def reserve_workspace(self, nbytes: int, *, guest_id: str = "") -> int:
+        """Make ``nbytes`` of J2 resident workspace theirs, or fail closed.
+
+        Resident workspace is what a promoted foreign fragment keeps in the
+        co-processor: compressed guest weights plus the single-file IF-LoRA.
+        It is capped by ``resident_workspace_cap_bytes`` so that guest traffic
+        can never grow into the anchor's own L2 decode room.
+        """
+        if nbytes < 0:
+            raise ValueError("workspace bytes must be non-negative")
+        if self._workspace_swapped:
+            raise PinConflictError(
+                "J2 workspace is swapped out for an exclusive multimodal render"
+            )
+        if self._workspace_used + nbytes > self.config.resident_workspace_cap_bytes:
+            raise PinConflictError(
+                f"resident workspace full: {self._workspace_used} B in use, "
+                f"{nbytes} B asked, cap {self.config.resident_workspace_cap_bytes} B"
+            )
+        self._workspace_used += int(nbytes)
+        if guest_id:
+            self._workspace_labels[guest_id] = (
+                self._workspace_labels.get(guest_id, 0) + int(nbytes)
+            )
+        self._emit("workspace_reserve", bytes=int(nbytes), guest_id=guest_id)
+        return self._workspace_used
+
+    def release_workspace(self, nbytes: int | None = None, *, guest_id: str = "") -> int:
+        """Give resident workspace back (guest demoted, evicted or replaced)."""
+        if guest_id:
+            held = int(self._workspace_labels.get(guest_id, 0))
+            if nbytes is None:
+                nbytes = held
+            nbytes = min(int(nbytes), held)
+            left = held - int(nbytes)
+            if left > 0:
+                self._workspace_labels[guest_id] = left
+            else:
+                self._workspace_labels.pop(guest_id, None)
+        nbytes = int(nbytes or 0)
+        self._workspace_used = max(0, self._workspace_used - nbytes)
+        self._emit("workspace_release", bytes=nbytes, guest_id=guest_id)
+        return self._workspace_used
+
+    def workspace_used_bytes(self) -> int:
+        return self._workspace_used
+
+    def workspace_headroom(self) -> int:
+        return max(
+            0, int(self.config.resident_workspace_cap_bytes) - self._workspace_used
+        )
+
+    @property
+    def workspace_swapped_bytes(self) -> int:
+        return self._workspace_swapped
+
+    # -------------------------------------------------------------------- decode
+    def begin_decode(self) -> int:
+        """Open a decode window: L2 decode inference owns the GPU from here."""
+        self._decode_depth += 1
+        self._emit("decode_begin", depth=self._decode_depth)
+        return self._decode_depth
+
+    def end_decode(self) -> int:
+        """Close a decode window; between turns background evolution is free again."""
+        self._decode_depth = max(0, self._decode_depth - 1)
+        self._emit("decode_end", depth=self._decode_depth)
+        return self._decode_depth
+
+    def decode_active(self) -> bool:
+        return self._decode_depth > 0
+
+    @contextlib.contextmanager
+    def decode_window(self):
+        """``with sched.decode_window(): ...`` around one decoding burst."""
+        self.begin_decode()
+        try:
+            yield self
+        finally:
+            self.end_decode()
+
     # ------------------------------------------------------------------ queries
     @property
     def mode(self) -> CoprocessorMode:
@@ -259,7 +434,11 @@ class J2CoProcessorScheduler:
 
     def free_bytes(self) -> int:
         return max(
-            0, self.config.vram_bytes - self._pinned_bytes - self._resident_extra
+            0,
+            self.config.vram_bytes
+            - self._pinned_bytes
+            - self._resident_extra
+            - self._workspace_used,
         )
 
     def headroom_for(self, kind: JobKind | str) -> int:
@@ -271,23 +450,51 @@ class J2CoProcessorScheduler:
             free = min(free, self.config.max_evolve_bytes)
         elif kind is JobKind.CROSS_MOE:
             free = min(free, self.config.max_cross_moe_bytes)
+            # a resident foreign fragment may never outgrow the J2 workspace cap
+            free = min(free, self.workspace_headroom())
         return max(0, free)
 
+    def _gen_exclusive_room(self) -> int:
+        """Room a big multimodal core gets by briefly taking over the workspace."""
+        return self.free_bytes() + self._workspace_used
+
+    def _exclusive_ok(self, request: JobRequest) -> bool:
+        if request.kind is not JobKind.GEN:
+            return False
+        if request.exclusive is False:
+            return False
+        if request.payload_bytes < int(self.config.gen_exclusive_threshold_bytes):
+            return False
+        return request.payload_bytes <= self._gen_exclusive_room()
+
     def can_admit(self, request: JobRequest) -> bool:
-        return request.payload_bytes <= self.headroom_for(request.kind)
+        if request.payload_bytes <= self.headroom_for(request.kind):
+            return True
+        return self._exclusive_ok(request)
 
     # ------------------------------------------------------------------ intake
     def submit(self, request: JobRequest) -> JobRecord:
         """Queue a job; oversized requests stay queued with a pin-conflict reason."""
         record = JobRecord(request=request)
+        if request.kind is JobKind.GEN and request.exclusive is None:
+            record.exclusive = self._exclusive_ok(request)
+            request.exclusive = record.exclusive
         if request.kind is not JobKind.EVOLVE and not self.can_admit(request):
             record.blocked_reason = (
                 f"needs {request.payload_bytes} B, headroom "
-                f"{self.headroom_for(request.kind)} B (pinned {self._pinned_bytes} B)"
+                f"{self.headroom_for(request.kind)} B (pinned {self._pinned_bytes} B, "
+                f"workspace {self._workspace_used} B of "
+                f"{self.config.resident_workspace_cap_bytes} B cap)"
             )
             self._counters["rejected_pin"] += 1
         else:
             record.accepted = True
+            if record.exclusive:
+                self._emit(
+                    "exclusive_armed",
+                    job_id=request.job_id,
+                    payload_bytes=request.payload_bytes,
+                )
         self._queue.append(record)
         self._emit(
             "submit",
@@ -327,6 +534,7 @@ class J2CoProcessorScheduler:
                 self._running = None
                 self._counters["preemptions"] += 1
                 notes.append(f"preempted:{preempted}")
+                self._restore_swapped_workspace(notes=notes)
 
         if self._running is None:
             if self._gen_slice_exceeded():
@@ -339,10 +547,14 @@ class J2CoProcessorScheduler:
                     self._mode, pick.request.job_id, True, notes, preempted=preempt_note
                 )
             # nothing queued: background evolution inside the idle slice
-            charge = self._idle_charge()
+            charge = None if self.decode_active() else self._idle_charge()
             if charge is None:
-                self._counters["budget_defers"] += 1
-                notes.append("write_budget_exhausted")
+                if self.decode_active():
+                    self._counters["evolve_defers"] += 1
+                    notes.append("decode_priority_guard")
+                else:
+                    self._counters["budget_defers"] += 1
+                    notes.append("write_budget_exhausted")
                 self._mode = CoprocessorMode.CO_EVOLVE_IDLE
                 return self._decision(self._mode, None, False, notes)
             self._evolve_used_bytes += charge
@@ -354,7 +566,13 @@ class J2CoProcessorScheduler:
         return self._decision(self._mode, self._running.request.job_id, True, notes)
 
     def _best_admissible(self) -> JobRecord | None:
-        ready = [rec for rec in self._queue if rec.accepted and not rec.blocked_reason]
+        ready = [
+            rec
+            for rec in self._queue
+            if rec.accepted
+            and not rec.blocked_reason
+            and not (self.decode_active() and rec.request.kind is JobKind.EVOLVE)
+        ]
         if not ready:
             return None
         # rank first, then FIFO inside a rank
@@ -364,6 +582,12 @@ class J2CoProcessorScheduler:
         self._queue.remove(record)
         record.started_step = self._step
         record.resident_bytes = record.request.payload_bytes
+        if record.exclusive and self._workspace_used:
+            # the big core borrows the workspace it needs, then gives it straight back
+            self._workspace_swapped = self._workspace_used
+            self._workspace_used = 0
+            self._counters["exclusive_swaps"] += 1
+            notes.append(f"workspace_swapped_out:{self._workspace_swapped}")
         self._resident_extra += record.resident_bytes
         self._running = record
         self._mode = record.request.mode
@@ -423,9 +647,222 @@ class J2CoProcessorScheduler:
             hand_back=hand_back,
         )
         notes = [f"complete:{job_id}"]
+        self._restore_swapped_workspace(notes=notes)
         if hand_back:
             notes.append("hand_back_to_idle")
         return self._decision(self._mode, None, True, notes)
+
+    def _restore_swapped_workspace(self, *, notes: list[str] | None = None) -> int:
+        """Hand the resident workspace straight back after an exclusive render."""
+        if not self._workspace_swapped:
+            return self._workspace_used
+        want = int(self._workspace_swapped)
+        self._workspace_swapped = 0
+        give = min(want, self.workspace_headroom())
+        self._workspace_used += give
+        note = (
+            f"workspace_restored:{give}"
+            if give >= want
+            else f"workspace_restore_short:{want - give}"
+        )
+        if notes is not None:
+            notes.append(note)
+        self._emit("workspace_restore", wanted=want, restored=give)
+        return self._workspace_used
+
+    # -------------------------------------------------- zero-stall micro-stepping
+    def evolve_microstep(self, duration_ms: float, *, write_bytes: int = 0) -> dict[str, Any]:
+        """Ask for one bounded background slice while a turn is decoding.
+
+        Self-evolution is allowed inside a turn only when it fits under
+        ``microstep_budget_ms``; otherwise the token stream pays for it and the
+        request is deferred to the between-turn idle window.
+        """
+        duration = float(duration_ms)
+        if duration < 0:
+            raise ValueError("duration_ms must be non-negative")
+        budget = float(self.config.microstep_budget_ms)
+        if duration > budget:
+            self._counters["evolve_defers"] += 1
+            note = f"microstep_over_budget:{duration}ms>{budget}ms"
+            self._emit("evolve_defer", reason=note)
+            return {"allowed": False, "charge_bytes": 0, "note": note}
+        if self._running is not None:
+            note = f"microstep_gpu_busy:{self._running.request.job_id}"
+            self._counters["evolve_defers"] += 1
+            self._emit("evolve_defer", reason=note)
+            return {"allowed": False, "charge_bytes": 0, "note": note}
+        charge = self._idle_charge()
+        if not charge:
+            self._counters["budget_defers"] += 1
+            note = "write_budget_exhausted"
+            self._emit("evolve_defer", reason=note)
+            return {"allowed": False, "charge_bytes": 0, "note": note}
+        self._mode = CoprocessorMode.CO_EVOLVE_IDLE
+        self._evolve_used_bytes += charge
+        self._counters["idle_slices"] += 1
+        if int(write_bytes) > 0:
+            self._emit("rw_write", job_id="microstep", write_bytes=int(write_bytes))
+        self._emit("microstep", duration_ms=duration, charge_bytes=charge)
+        return {
+            "allowed": True,
+            "charge_bytes": int(charge),
+            "note": f"microstep_bytes:{charge}",
+            "duration_ms": duration,
+        }
+
+    # ------------------------------------------------- asynchronous JFL promotion
+    def request_async_promotion(
+        self,
+        guest_id: str,
+        payload_bytes: int,
+        *,
+        request_id: str | None = None,
+        tier_from: str = "JFL",
+        tier_to: str = "J2",
+        **meta: Any,
+    ) -> PromotionRequest:
+        """Queue an SSD -> J2 pull and return immediately (never stalls a token)."""
+        rid = str(request_id or f"promo{self._step}-{len(self._promotions) + 1}")
+        if rid in self._promotions:
+            raise SchedulerError(f"duplicate promotion request id: {rid!r}")
+        promo = PromotionRequest(
+            request_id=rid,
+            guest_id=guest_id,
+            payload_bytes=payload_bytes,
+            tier_from=str(tier_from),
+            tier_to=str(tier_to),
+            submitted_step=self._step,
+            meta=dict(meta),
+        )
+        self._promotions[rid] = promo
+        self._promotion_order.append(rid)
+        self._counters["promotion_requests"] += 1
+        self._emit(
+            "promotion_request",
+            request_id=rid,
+            guest_id=guest_id,
+            payload_bytes=promo.payload_bytes,
+            tier_from=promo.tier_from,
+            tier_to=promo.tier_to,
+        )
+        return promo
+
+    def promotion(self, request_id: str) -> PromotionRequest | None:
+        return self._promotions.get(str(request_id))
+
+    def promotion_queue(self) -> list[PromotionRequest]:
+        return [self._promotions[rid] for rid in self._promotion_order]
+
+    def _try_drain(self, promo: PromotionRequest, *, room: int | None = None) -> bool:
+        if promo.state != "queued":
+            return promo.resident
+        if self._workspace_swapped:
+            promo.meta["defer"] = "workspace_swapped"
+            self._counters["promotion_defers"] += 1
+            return False
+        avail = self.workspace_headroom()
+        if room is not None:
+            avail = min(avail, max(0, int(room)))
+        if promo.payload_bytes > avail:
+            promo.meta["defer"] = (
+                f"needs {promo.payload_bytes} B, workspace headroom {avail} B"
+            )
+            self._counters["promotion_defers"] += 1
+            return False
+        self.reserve_workspace(promo.payload_bytes, guest_id=promo.guest_id)
+        promo.state = "resident"
+        promo.drained_step = self._step
+        promo.meta.pop("defer", None)
+        self._promotion_write_bytes += promo.payload_bytes
+        self._counters["promotion_drains"] += 1
+        self._emit(
+            "promotion_drain",
+            request_id=promo.request_id,
+            guest_id=promo.guest_id,
+            payload_bytes=promo.payload_bytes,
+            workspace_used=self._workspace_used,
+        )
+        return True
+
+    def drain_promotions(
+        self, *, max_bytes: int | None = None, max_items: int | None = None
+    ) -> list[PromotionRequest]:
+        """Copy queued JFL payloads into resident workspace, off the token path."""
+        drained: list[PromotionRequest] = []
+        budget = None if max_bytes is None else max(0, int(max_bytes))
+        items = (
+            len(self._promotion_order) if max_items is None else max(0, int(max_items))
+        )
+        for rid in list(self._promotion_order):
+            if len(drained) >= items:
+                break
+            promo = self._promotions[rid]
+            if promo.resident:
+                continue
+            if self._try_drain(promo, room=budget):
+                if budget is not None:
+                    budget -= promo.payload_bytes
+                drained.append(promo)
+        return drained
+
+    def await_promotion(
+        self,
+        request_id: str,
+        *,
+        blocking: bool = False,
+        on_critical_path: bool | None = None,
+    ) -> bool:
+        """Poll a promotion.  Waiting for it on the token path is refused."""
+        promo = self._promotions.get(str(request_id))
+        if promo is None:
+            raise SchedulerError(f"unknown promotion request: {request_id!r}")
+        if promo.resident:
+            return True
+        critical = self.decode_active() if on_critical_path is None else bool(on_critical_path)
+        if blocking and critical and self.config.zero_stall:
+            self._counters["zero_stall_refusals"] += 1
+            self._emit(
+                "zero_stall_refusal",
+                request_id=promo.request_id,
+                guest_id=promo.guest_id,
+                reason="await_promotion",
+            )
+            raise ZeroStallViolationError(
+                f"refusing to block a decoding token on JFL payload {promo.request_id!r} "
+                f"({promo.payload_bytes} B from {promo.tier_from}); drain it between steps"
+            )
+        if blocking:
+            return self._try_drain(promo)
+        return False
+
+    def note_critical_read(
+        self,
+        nbytes: int,
+        *,
+        blocking: bool = True,
+        source: str = "JFL",
+        request_id: str = "",
+    ) -> int:
+        """Register a read on the token critical path; sync SSD reads are refused."""
+        nbytes = max(0, int(nbytes))
+        self._counters["critical_reads"] += 1
+        if blocking and self.config.zero_stall and str(source).upper() != "J2":
+            self._counters["zero_stall_refusals"] += 1
+            self._emit(
+                "zero_stall_refusal",
+                request_id=request_id,
+                reason="blocking_critical_read",
+                bytes=nbytes,
+                source=source,
+            )
+            raise ZeroStallViolationError(
+                f"blocking critical-path read of {nbytes} B from {source} violates "
+                "the zero-stall rule; serve it from resident J2 workspace or drain first"
+            )
+        self._critical_read_bytes += nbytes
+        self._emit("critical_read", bytes=nbytes, source=source, request_id=request_id)
+        return self._critical_read_bytes
 
     def tick(self, steps: int = 1) -> list[StepDecision]:
         return [self.step() for _ in range(max(0, int(steps)))]
@@ -464,6 +901,13 @@ class J2CoProcessorScheduler:
             "pinned_bytes": self._pinned_bytes,
             "free_bytes": self.free_bytes(),
             "evolve_bytes_used": self._evolve_used_bytes,
+            "workspace_used_bytes": self._workspace_used,
+            "workspace_cap_bytes": int(self.config.resident_workspace_cap_bytes),
+            "workspace_swapped_bytes": self._workspace_swapped,
+            "decode_active": self.decode_active(),
+            "promotion_queue": [p.as_dict() for p in self.promotion_queue()],
+            "microstep_budget_ms": float(self.config.microstep_budget_ms),
+            "zero_stall": bool(self.config.zero_stall),
         }
 
     def stats(self) -> dict[str, Any]:
@@ -475,6 +919,14 @@ class J2CoProcessorScheduler:
             "free_bytes": self.free_bytes(),
             "evolve_bytes_used": self._evolve_used_bytes,
             "queued": len(self._queue),
+            "workspace_used_bytes": self._workspace_used,
+            "workspace_cap_bytes": int(self.config.resident_workspace_cap_bytes),
+            "workspace_headroom_bytes": self.workspace_headroom(),
+            "workspace_swapped_bytes": self._workspace_swapped,
+            "promotion_backlog": sum(1 for p in self._promotions.values() if not p.resident),
+            "promotion_write_bytes": self._promotion_write_bytes,
+            "critical_read_bytes": self._critical_read_bytes,
+            "decode_depth": self._decode_depth,
         }
 
     @property
@@ -497,8 +949,10 @@ __all__ = [
     "KIND_MODE",
     "MODE_PRIORITY",
     "CoprocessorMode",
+    "PromotionRequest",
     "PinConflictError",
     "SchedulerConfig",
     "SchedulerError",
     "StepDecision",
+    "ZeroStallViolationError",
 ]

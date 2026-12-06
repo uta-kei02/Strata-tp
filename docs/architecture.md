@@ -76,8 +76,10 @@ Concrete rules, as implemented in `src/xmoe_rw/coactivation.py` and
   (`cooldown_ticks`, `reheat_margin`, `demote_floor_ratio`): a module that just
   moved cannot oscillate back on the very next tick — this is the anti-pinball
   mechanism.
-- **Licence ceiling.**  Anchor-family entries may reach J1; any cross-model guest
-  is capped at J2 and a request above the ceiling raises `LicenseError`.
+- **Licence ceiling.**  A cross-model guest sits at J2 unless it has been fused
+  into the anchor's own expert format and granted a J1 licence (section 11);
+  `SlotKind.ITERATIVE_GEN` cores stay J2-only.  A request beyond the licence
+  raises `LicenseError`.
 - **Reward feedback.**  `CoactivationIndex.reinforce(fired_anchors, guest_id,
   reward)` strengthens the links that paid off and *decays the whiffs*, so the
   associative table itself evolves in the same loop as the weights.
@@ -240,6 +242,11 @@ including `W_assoc`; zero-init delta is exactly 0.0 on both sides; the JFL
 extractors provably read only the requested byte ranges; one evolution pass
 lowers loss while advancing arena generations.  *(Measured: 136 tests OK.)*
 
+Landed before Phase 2 (sections 9-13, still CPU only: no CUDA, no model body,
+byte accounting and synthetic tensors): the L2 protection lines plus the
+zero-stall queue, the re-training-free fusion compressor, the licence-based
+J2 -> J1 contest, and the seed / asset split.  *(Measured: 255 tests OK.)*
+
 **No-Go signals:** a promotion path that can write into anchor-pinned bytes; a
 single-file writer that emits sidecars; loss that improves only by unfreezing the
 anchor.
@@ -272,7 +279,147 @@ file measurably improves across sessions and remains reload-compatible.
 **No-Go signals:** SSD random reads dominate token latency; the league thrashes;
 evolution degrades previously good prompts (replay mixing insufficient).
 
-## 9. Entry points
+## 9. L2 protection lines and zero-stall (`src/xmoe_rw/scheduler.py`)
+
+Normal token speed is the thing being defended: an L1 miss must never turn into
+a token stall because the coprocessor is busy evolving itself.  Four explicit
+protection lines make that a property of the scheduler instead of a hope.
+
+- **`resident_workspace_cap_bytes`** (default 1.5 GiB) — the resident workspace
+  inside J2 for compressed cross-model text parts plus the single
+  `.safetensors` IF-LoRA.  `reserve_workspace()` / `release_workspace()` keep
+  the books, `free_bytes()` subtracts the reservation, and
+  `headroom_for(CROSS_MOE_EXEC)` is clamped by the *remaining* workspace rather
+  than by raw free VRAM, so a resident tenant cannot squeeze the decode frame.
+- **`decode_priority_guard`** — `l2_dec` inference owns the card.  While a
+  decode window is open (`begin_decode()` / `decode_window()`), `step()` drops
+  `EVOLVE` candidates (note `decode_priority_guard`, counter `evolve_defers`),
+  so self-evolution and compression only run in a **turn-idle gap** or inside a
+  **microstep budget** of `microstep_budget_ms` (default 2.0 ms), which
+  `evolve_microstep()` refuses to exceed.
+- **`exclusive_multimodal_swap`** — only a heavy `ITERATIVE_GEN` payload (a
+  ~4.9 GiB SDXL-class core, threshold `gen_exclusive_threshold_bytes`) may take
+  J2 exclusively: the scheduler evicts the resident workspace for the duration
+  of the job (note `workspace_swapped_out:<bytes>`, then
+  `workspace_restored:<bytes>` on `complete()`).  Time-sharing, not migration.
+- **Zero-stall queue** — a JFL (SSD) read never sits on the token critical
+  path.  `request_async_promotion()` enqueues, `drain_promotions(max_bytes,
+  max_items)` spends only the idle allowance, and a *synchronous* wait for a
+  promotion raises `ZeroStallViolationError`.  `note_critical_read()` is the
+  same guard seen from the reader: only `source="J2"` may block, a blocking JFL
+  read is refused (counter `zero_stall_refusals`).
+
+## 10. Re-training-free fusion of a guest into the anchor (`src/xmoe_rw/compressor.py`)
+
+A guest that wins a J1 seat must stop being a guest: it has to speak the
+anchor's own expert format.  `FusedExpertCompressor` folds the interface into
+the weights at the instant of promotion, with no gradient step at all.
+
+```
+  separated (guest space)                    fused (anchor format)
+  y = Q . alpha . FFN_guest(P . x)     ==>   y = FFN_fused(x)
+
+  W'_gate = (W_gate + dW_gate) . P            [d_ff_anchor, d_anchor]
+  W'_up   = (W_up   + dW_up  ) . P            [d_ff_anchor, d_anchor]
+  W'_down = (alpha . Q) . (W_down + dW_down)  [d_anchor, d_ff_anchor]
+```
+
+- `dW_*` come from the `guest_lora` region (`LowRankDelta` -> `GuestDeltaSet`)
+  and `P` / `Q` / `alpha` from the `bridge` region (`BridgeAbsorption`) of the
+  *same* single interface file, so the promotion input is one `.safetensors`
+  plus the two guest weight slices.
+- **Exactness.**  For `d_ff <= d_ff_anchor` the fold is algebraically exact; the
+  suite proves separated-vs-fused agreement at `atol=1e-5` (measured ~1e-15 in
+  float64), with and without a `guest_lora` delta.
+- **Channel pruning.**  When `d_ff > d_ff_anchor`, the compressor keeps the top
+  `d_ff_anchor` channels by importance -- measured for free while the guest is
+  still a J3 trial: `NeuronImportance.record()` accumulates mean |activation|
+  per channel, `topk()` picks the survivors, and the statistics ship as
+  `importance.*` tensors.  A prune request with no statistics raises
+  `ImportanceError` instead of silently truncating.
+- **Identity survives compression:** `alpha == 0` fuses to an all-zero expert,
+  so an untrained bridge still changes nothing (section 5).
+- `FusionReport` records `exact`, `pruned`, `dropped_channels`, byte and
+  workspace accounting (`WorkspaceBudgetError` when the fold does not fit) and
+  `j1_eligible`, which is the trigger for the licence of section 11.
+
+## 11. J2 -> J1: a licence, not a ceiling (`src/xmoe_rw/league.py`)
+
+The Phase 1 rule "every cross-model guest is permanently capped at J2" was a
+safety placeholder.  The real rule is meritocratic:
+
+- The compressor grants the capability, `grant_j1_license()` grants the seat
+  (`j1_licensed=True`); a licence requested for a module that is not in anchor
+  format is refused.
+- `SlotKind.ITERATIVE_GEN` (image / video generation cores) stays **J2-only**:
+  it never fits an L1 expert slot, and `grant_j1_license()` raises
+  `LicenseError`.
+- `MOE_EXPERT` / `DENSE_FFN` licensed entrants compete for real.  Once a J2
+  battle score beats the weakest J1 incumbent by `j1_swap_margin`, the
+  controller emits the pair `PROMOTE_J2_TO_J1` / `DEMOTE_J1_TO_J2` -- a
+  swap-out of a cooled native expert, not an unconditional addition.
+- The anchor backbone never leaves J1 and never decays; demoting an unlicensed
+  resident raises `LicenseError`.
+- J1 capacity comes from the seed profile (`capacity_j1` <- `l1_slots`), so the
+  number of contested seats is a property of the vessel, not of the controller.
+
+## 12. The vessel and the acquired mind (`src/xmoe_rw/seed_profile.py`)
+
+Nothing in the control plane hard-codes "Qwen".  The hardware vessel and the
+intelligence grown on top of it are separate objects:
+
+| object | meaning | changes when |
+| --- | --- | --- |
+| `SeedCoreProfile` | the vessel: hidden / layer / expert counts, FFN slot width, L1 seats, J2 resident cap, J3 bytes, accepted guest kinds, promotion thresholds | the base model is swapped (125 B -> 6 B) |
+| `PersonalEvolutionState` | what the user grew: ingested-model history, naturalized (fused) slots, the single IF-LoRA reference and digest, effective total knowledge parameters, L1 hit-locality metrics | every evolution step |
+
+Two pure-data profiles prove that one code path serves both:
+
+- `qwen_125b_anchor` -- hidden 5120, 48 layers, 64 experts, FFN 1408, 4 L1
+  seats, about 73 B anchor parameters.
+- `active_6b_ja_cs_seed` -- hidden 3584, 28 layers, 128 experts, FFN 768, 8 L1
+  seats, about 32 B anchor parameters, tighter thresholds (`T_J3 0.8`,
+  `T_J2 3.2`, `T_J1 5.0`).
+
+`profile.league_config()` and `profile.scheduler_config()` feed the *same*
+controller classes, so swapping the seed is a `from_dict()` round-trip rather
+than a fork.  `effective_knowledge_params()` adds anchor parameters to the
+ingested and naturalized guest parameters -- the "total knowledge" figure grows
+with every successful cross-model graft even while the vessel stays fixed.
+`hit_locality_metrics()` reports Gini and top-k concentration over anchor
+firing: a sharper distribution means the personal interface is specialising
+instead of smearing.
+
+`CoactivationIndex` carries the matching growth hook: normalised semantic keys
+(`set_guest_key()` / `key_neighbors()`, serialised as `coactivation.key_dim`
+and `coactivation.key_vectors` inside the same single file) let an unseen guest
+be scouted by *meaning*, before any firing history exists -- the light seam
+towards an open-ended `+infinity` candidate population.
+
+## 13. Later phase: automatic scouting catalogue from the HDD (regional league)
+
+Planned and **not implemented in this commit** (no code, no test).  JFL is
+NVMe: a hot warehouse whose random-read latency sits on the promotion path.
+The HDD shelf holds the whole model archive -- hundreds of checkpoints too cold
+to register as guests one at a time -- and becomes a *regional league* beneath
+JFL:
+
+- A background cataloguer walks the HDD tree and reads **headers only**
+  (safetensors JSON header / GGUF tensor index), emitting one row per candidate:
+  family, slot kind, hidden / FFN dims, dtype, tensor count, byte size, tag
+  guesses.
+- Each row gets one cheap, normalised semantic key (section 12) computed once
+  from tags plus header statistics.
+- `key_neighbors()` pre-scouts from that catalogue; only the top few candidates
+  are copied up into JFL on demand, after which ordinary firing-coupled
+  promotion takes over unchanged.
+- Nothing above JFL changes: promotion, licensing, fusion and evolution stay as
+  specified in sections 2, 10 and 11.
+
+Landing point: Experiment #2 (`Qwen x gpt-oss` / Dense FFN cross-wiring), where
+the candidate population stops being hand-curated.
+
+## 14. Entry points
 
 ```
 python -m xmoe_rw.cli inspect-sdxl       --checkpoint "$JFL_SUBMODEL_PATH" --json

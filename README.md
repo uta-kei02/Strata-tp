@@ -18,6 +18,14 @@ while serving.  The anchor stays frozen; the interface evolves.
 - **Output:** exactly one `.safetensors` file per interface — anchor-side LoRA +
   bridge + guest-side LoRA + associative weights + compatibility metadata.
   No sidecars, ever.
+- **Zero stall:** nothing on the SSD warehouse path may ever block a token.
+  Promotion out of JFL is an asynchronous queue, background learning runs in the
+  idle gap between turns, and only a big generative core may borrow the whole
+  card for a moment.
+- **The vessel is replaceable.**  A seed core is pure data; what it grew
+  (ingested models, naturalised slots, the interface file, firing locality) is a
+  separate portable asset, so many independently evolved seeds can share one code
+  path.
 
 ComfyUI / image generation is not the goal; it is Experiment #1 — a visible,
 cheap way to prove the RW-VRAM + firing-promotion + single-file interface
@@ -28,12 +36,14 @@ mechanism before pointing it at `Qwen x gpt-oss`.
 ```
 src/xmoe_rw/
   coactivation.py    firing events, IDF-weighted W_assoc, reward reinforcement
-  league.py          J1 / J2 / J3 / JFL tiers, decay, promotion, afterglow, licence ceiling
+  league.py          J1 / J2 / J3 / JFL tiers, decay, promotion, afterglow, licence-based J1 contest
   rw_arena.py        random-access byte arena, generations, commit/abort, write budget
-  scheduler.py       RTX 5070 J2 coprocessor: CO_EVOLVE_IDLE / CROSS_MOE_EXEC / DIRECT_MULTIMODAL_GEN
+  scheduler.py       RTX 5070 J2 coprocessor: 3 modes, resident workspace cap, zero-stall guard
+  compressor.py      re-training-free fold of a guest expert (+IF) into an anchor-format expert
   interface_lora.py  single-file bidirectional interface-LoRA, zero-init, Procrustes seeding
   evolution.py       experience replay, confidence gate, online self-evolution trainer
   slot_abi.py        CrossModelSlot ABI, source families, slot kinds, layer maps
+  seed_profile.py    seed cores (the vessel) vs. personal evolution state (the grown asset)
   loaders/           SSD random-read extractors: gguf_slice, safetensors_slice, sdxl_core
   cli.py             inspect-sdxl / inspect-gguf / inspect-safetensors / inspect-iflora / doctor
 experiments/comfy_bridge/
@@ -42,7 +52,7 @@ experiments/comfy_bridge/
   train_stage_a.py               Stage A distillation into a single interface file
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           136 offline tests (CPU only)
+tests/                           255 offline tests (CPU only)
 ```
 
 ## Requirements
@@ -97,9 +107,15 @@ python -m xmoe_rw.cli inspect-iflora --checkpoint if/if_lora.safetensors
 - **Write budget.**  Background learning is metered per window; over budget means
   refusal, not a thrash.
 - **Commit boundaries.**  Readers see a generation, never a half-written patch.
-- **Licence ceiling.**  Cross-model guests can reach J2 but never J1.
+- **L2 protection lines.**  Resident guests share one small workspace cap, decode
+  outranks background learning, and a micro-step budget bounds every idle job.
+- **Merit, not origin.**  A cross-model guest starts unlicensed; once the
+  compressor has folded it into anchor format it earns a J1 licence and may bump a
+  colder naturalised expert out of its seat.  Generative cores stay on J2 by kind.
 - **One file.**  Any artifact that cannot be described by one `.safetensors` file
   and its `__metadata__` is not a valid interface.
 
-Status: Phase 1 (offline skeleton) complete.  See `docs/architecture.md` for the
-Phase 2 / Phase 3 Go–No-Go criteria.
+Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design
+update (L2 protection lines, the zero-stall rule, the re-training-free fusion
+compressor, the licence-based J1 contest, the seed/asset split).  See
+`docs/architecture.md` for the Phase 2 / Phase 3 Go–No-Go criteria.
