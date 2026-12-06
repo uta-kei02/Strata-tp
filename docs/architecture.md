@@ -493,14 +493,24 @@ per rejected write, which never sits on a token path.
 Both exit non-zero with an explicit safety message rather than loading anything,
 which is what makes the 5070 usable as a background slot next to a live service.
 
-**Assumptions still open** -- none of them is settled by a header alone:
-`num_groups=32` for every `GroupNorm`; the attention head count (the header stores
-no `heads`, so the loader defaults to 8 and only `head_dim` is pinned by the
-shapes); `GEGLU` using the `tanh` approximation; VAE `scaling_factor = 0.13025`
-(the SDXL constant, not present in the file); and `anchor_dim = 2048`, which in
-Phase 2a is a **placeholder** -- the anchor is not loaded yet, so the bridge input
-is a dummy hidden state.  Each is isolated behind an argument and listed here
-rather than silently baked in.
+**Header-invisible choices, and how each is settled.**  A tensor table cannot
+carry these, so they are explicit and listed rather than silently baked in:
+
+* **Attention head split -- settled by the SDXL rule.**  The header stores one
+  fused `[d, d]` projection and no head count, so `resolve_head_layout` now
+  splits every width that is a multiple of 64 at `head_dim = 64`: 320 -> 5 heads,
+  **640 -> 10**, **1280 -> 20**.  The old fixed `heads = 8` was wrong for a real
+  core (it made `head_dim` 80 / 160 and moved the softmax scale).  The same
+  helper decides `attn1`, `attn2`, `load_sdxl_attn2_subset` and the full
+  `load_sdxl_unet_only` rebuild, and an explicit `head_dim=` / `heads=` argument
+  still overrides it; only the sub-64 widths of synthetic fixtures fall back.
+* **`GEGLU` gate -- settled as the exact `erf` GELU.**  `approximate="none"`,
+  matching the SDXL / diffusers reference; `tanh` stays opt-in per module.
+* **Still assumptions:** `num_groups = 32` for every `GroupNorm` (metadata, and
+  it divides 320 / 640 / 1280 exactly -- what every SDXL-family release uses), VAE
+  `scaling_factor = 0.13025` (the SDXL constant, absent from the file), and
+  `anchor_dim = 2048`, which in Phase 2a is a **placeholder** -- the anchor is not
+  loaded yet, so the bridge input is a dummy hidden state.
 
 ## 15. Entry points
 

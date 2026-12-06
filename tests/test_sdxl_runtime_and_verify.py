@@ -9,6 +9,10 @@ CLIP containers) as the real file.  The loader is therefore proven, not mocked:
 * the mmap stream never reads a CLIP tensor and catches a NaN;
 * the UNet rebuild is header-exact and survives a forward at square and
   non-square latent resolutions (the GEGLU / ``out_layers`` token-order traps);
+* the attention head split follows the SDXL rule (``head_dim = 64``, so 10 heads at
+  width 640 and 20 at 1280) identically in ``attn1``, ``attn2``, the ``attn2`` subset
+  and the full rebuild -- while a sub-64 fixture width still builds instead of
+  collapsing onto one head -- and the GEGLU gate is the exact ``erf`` GELU;
 * ``attn2`` stays bit-identical to the bare block until the single-file
   interface-LoRA is trained, then trains and re-serialises to one file;
 * the VAE maps 1:1 and decodes;
@@ -46,6 +50,7 @@ for _p in (ROOT / "src", ROOT / "experiments" / "comfy_bridge"):
         sys.path.insert(0, str(_p))
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 import verify_illustrious_integration as integration
@@ -123,6 +128,127 @@ class StreamAndStructureTests(SyntheticCheckpointMixin, unittest.TestCase):
         self.assertEqual(structural["missing_in_module"], [])
         self.assertEqual(structural["unexpected_in_module"], [])
         self.assertEqual(structural["shape_mismatch"], [])
+
+
+class SdxlStandardSpecTests(unittest.TestCase):
+    """The two numbers the header cannot carry: the head split and the GEGLU gate."""
+
+    def test_canonical_widths_split_at_head_dim_64(self) -> None:
+        self.assertEqual(R.CANONICAL_HEAD_DIM, 64)
+        for width, heads in ((320, 5), (640, 10), (1280, 20), (192, 3), (64, 1)):
+            self.assertEqual(R.resolve_head_layout(width), (heads, 64), width)
+        # the legacy 8-head default must never outvote the SDXL rule
+        self.assertEqual(R.resolve_head_layout(640, heads=8), (10, 64))
+        self.assertEqual(R.resolve_head_layout(1280, heads=8), (20, 64))
+
+    def test_explicit_head_dim_wins_and_a_non_divisor_is_ignored(self) -> None:
+        self.assertEqual(R.resolve_head_layout(640, head_dim=32), (20, 32))
+        self.assertEqual(R.resolve_head_layout(48, head_dim=16), (3, 16))
+        self.assertEqual(R.resolve_head_layout(48, head_dim=7), (8, 6))
+
+    def test_sub_canonical_fixture_widths_fall_back_without_breaking(self) -> None:
+        for width, heads, head_dim in (
+            (32, 8, 4),
+            (24, 8, 3),
+            (16, 8, 2),
+            (9, 3, 3),
+            (7, 7, 1),
+            (6, 6, 1),
+        ):
+            got = R.resolve_head_layout(width)
+            self.assertEqual(got, (heads, head_dim), width)
+            self.assertEqual(got[0] * got[1], width)
+        self.assertEqual(R.resolve_head_layout(32, heads=4), (4, 8))
+        self.assertEqual(R.resolve_head_layout(16, heads=4), (4, 4))
+        for width in (2, 3, 5, 12, 20, 30, 40, 50, 63, 65, 100):
+            heads, head_dim = R.resolve_head_layout(width)
+            self.assertGreaterEqual(heads, 1, width)
+            self.assertGreaterEqual(head_dim, 1, width)
+            self.assertEqual(heads * head_dim, width, width)
+
+    def test_non_positive_width_is_rejected(self) -> None:
+        for bad in (0, -8):
+            with self.assertRaises(R.RuntimeLoadError):
+                R.resolve_head_layout(bad)
+
+    def test_attention_modules_use_the_canonical_split(self) -> None:
+        for dim, heads in ((320, 5), (640, 10), (1280, 20)):
+            cross = R.LdmAttention(dim, 2048)
+            self.assertEqual((cross.heads, cross.dim_head), (heads, 64), dim)
+            self.assertAlmostEqual(cross.scale, 64 ** -0.5)
+            # attn1 (self-attention, no context) resolves the same way
+            self_attn = R.LdmAttention(dim, None)
+            self.assertEqual((self_attn.heads, self_attn.dim_head), (heads, 64), dim)
+        gen = torch.Generator().manual_seed(3)
+        attn = R.LdmAttention(640, 2048)
+        tokens = torch.randn(1, 9, 640, generator=gen)
+        context = torch.randn(1, 12, 2048, generator=gen) * 0.1
+        with torch.no_grad():
+            out = attn(tokens, context)
+        self.assertEqual(tuple(out.shape), (1, 9, 640))
+        self.assertTrue(torch.isfinite(out).all())
+
+    def test_geglu_gate_is_the_exact_erf_gelu(self) -> None:
+        gen = torch.Generator().manual_seed(17)
+        geglu = R.LdmGEGLU(16, 8)
+        self.assertEqual(geglu.approximate, "none")
+        self.assertEqual(R.LdmFeedForward(32, 16).net[0].approximate, "none")
+        x = torch.randn(2, 5, 16, generator=gen)
+        with torch.no_grad():
+            out = geglu(x)
+            exact = torch.nn.functional.gelu(
+                geglu.proj(x).chunk(2, dim=-1)[1], approximate="none"
+            )
+            value = geglu.proj(x).chunk(2, dim=-1)[0]
+            tanh = geglu.__class__(16, 8, approximate="tanh")
+            tanh.load_state_dict(geglu.state_dict())
+            out_tanh = tanh(x)
+        self.assertEqual(tuple(out.shape), (2, 5, 8))
+        self.assertTrue(torch.equal(out, value * exact))
+        # the tanh approximation is a different function -- the default must not be it
+        self.assertGreater(float((out - out_tanh).abs().max()), 0.0)
+        self.assertFalse(torch.equal(out, value * F.gelu(exact, approximate="tanh")))
+
+    def test_standard_width_core_splits_at_64_in_every_path(self) -> None:
+        """A fixture at the real block widths proves the rule, not just the helper."""
+        tmp = Path(tempfile.mkdtemp(prefix="xmoe_width_"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        checkpoint = tmp / "wide.safetensors"
+        write_fixture(checkpoint, channels=(64, 128), context_dim=2048, seed=4242)
+
+        header = R.open_header(checkpoint)
+        structural = R.structural_check_unet(checkpoint, header=header)
+        self.assertTrue(structural["exact"], structural)
+        spec = R.derive_unet_spec(header)
+        table = R.header_shape_table(
+            [e for e in header.tensors if R.classify_component(e.name) == "unet"]
+        )
+        with torch.device("meta"):
+            built = R.build_unet_from_spec(spec, shapes=table)
+        meta_attn = [m for m in built.modules() if isinstance(m, R.LdmAttention)]
+        self.assertEqual({m.dim_head for m in meta_attn}, {64})
+        self.assertEqual({(m.dim, m.heads) for m in meta_attn}, {(64, 1), (128, 2)})
+
+        handle = R.load_sdxl_unet_only(
+            checkpoint, device="cpu", dtype=torch.float32
+        )
+        full = [m for m in handle.model.modules() if isinstance(m, R.LdmAttention)]
+        self.assertEqual({m.dim_head for m in full}, {64})
+
+        bundle = R.load_sdxl_attn2_subset(checkpoint, device="cpu", dtype=torch.float32)
+        subset = [m for m in bundle.stack.modules() if isinstance(m, R.LdmAttention)]
+        self.assertEqual(len(subset), len(bundle.stack.layers))
+        self.assertGreaterEqual(len(subset), 1)
+        self.assertEqual({m.dim_head for m in subset}, {64})
+        self.assertEqual({m.heads for m in subset}, {1, 2})
+
+        narrow = R.load_sdxl_attn2_subset(
+            checkpoint, device="cpu", dtype=torch.float32, head_dim=32
+        )
+        self.assertEqual(
+            {m.dim_head for m in narrow.stack.modules() if isinstance(m, R.LdmAttention)},
+            {32},
+        )
 
 
 class UnetRuntimeTests(SyntheticCheckpointMixin, unittest.TestCase):

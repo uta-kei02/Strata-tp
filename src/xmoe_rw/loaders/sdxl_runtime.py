@@ -34,12 +34,13 @@ key match (see ``vae_key_mapping``); diffusers is optional and a local decoder
 fallback keeps the CPU tests diffusers-free.
 
 Two numbers cannot be recovered from a tensor table and are therefore explicit,
-documented assumptions (see ``norm_groups`` / ``heads``):
+documented choices (see ``norm_groups`` / ``resolve_head_layout``):
 
 * ``norm_groups`` -- GroupNorm splits are metadata, not shape.  Default 32, which
   is what every SDXL-family release uses and divides 320 / 640 / 1280 exactly.
-* ``heads`` -- head count only changes the softmax scale (``1 / sqrt(d_head)``);
-  the checkpoint stores a single fused ``[d, d]`` projection either way.
+* the head split -- the checkpoint stores one fused ``[d, d]`` projection, so
+  ``resolve_head_layout`` applies the SDXL rule ``head_dim = 64`` (640 -> 10 heads,
+  1280 -> 20) and only falls back for the sub-64 widths of test fixtures.
 """
 
 from __future__ import annotations
@@ -504,9 +505,13 @@ def _channel_norm(norm: nn.Module, tokens: torch.Tensor) -> torch.Tensor:
 
 
 class LdmGEGLU(nn.Module):
-    """``ff.net.0`` -- gate half goes through GELU, matching the stored ``[2*inner, d]``."""
+    """``ff.net.0`` -- gate half goes through GELU, matching the stored ``[2*inner, d]``.
 
-    def __init__(self, dim: int, inner: int, *, approximate: str = "tanh") -> None:
+    The gate is the exact ``erf`` GELU the SDXL / diffusers reference ships
+    (``approximate="none"``); the ``tanh`` form stays opt-in for callers that want it.
+    """
+
+    def __init__(self, dim: int, inner: int, *, approximate: str = "none") -> None:
         super().__init__()
         self.proj = nn.Linear(dim, 2 * inner)
         self.approximate = approximate
@@ -520,7 +525,7 @@ class LdmGEGLU(nn.Module):
 class LdmFeedForward(nn.Module):
     """``ff`` = ``Sequential(GEGLU, Identity, Linear)`` so keys land on ``net.0`` / ``net.2``."""
 
-    def __init__(self, dim: int, inner: int, *, approximate: str = "tanh") -> None:
+    def __init__(self, dim: int, inner: int, *, approximate: str = "none") -> None:
         super().__init__()
         self.net = nn.Sequential(
             LdmGEGLU(dim, inner, approximate=approximate), nn.Identity(), nn.Linear(inner, dim)
@@ -530,6 +535,44 @@ class LdmFeedForward(nn.Module):
         return self.net(x)
 
 
+#: SDXL-family attention widths are all multiples of 64 and every release splits
+#: them at ``head_dim = 64`` (320 -> 5 heads, 640 -> 10, 1280 -> 20).  A tensor table
+#: carries no head count, so this constant is what recovers the split.
+CANONICAL_HEAD_DIM = 64
+#: Reachable only for sub-canonical widths (synthetic fixtures), never for a real core.
+LEGACY_HEADS = 8
+
+
+def resolve_head_layout(
+    dim: int,
+    *,
+    heads: int | None = None,
+    head_dim: int | None = None,
+) -> tuple[int, int]:
+    """Decide ``(heads, head_dim)`` for an attention width, identically everywhere.
+
+    Precedence: an explicit ``head_dim`` that divides the width, then the SDXL rule
+    (a width that is a multiple of 64 splits at ``head_dim = 64``), then an explicit
+    ``heads``, then the largest divisor the width can carry.  So every real 640 /
+    1280 block -- ``attn1``, ``attn2``, the ``attn2`` subset and the full rebuild --
+    resolves to 10 / 20 heads of 64, while a tiny fixture width still builds instead
+    of collapsing onto a single head.
+    """
+    width = int(dim)
+    if width < 1:
+        raise RuntimeLoadError(f"attention width must be positive, got {dim}")
+    if head_dim is not None and int(head_dim) >= 1 and width % int(head_dim) == 0:
+        return width // int(head_dim), int(head_dim)
+    if width >= CANONICAL_HEAD_DIM and width % CANONICAL_HEAD_DIM == 0:
+        return width // CANONICAL_HEAD_DIM, CANONICAL_HEAD_DIM
+    if heads is not None and int(heads) >= 1 and width % int(heads) == 0:
+        return int(heads), width // int(heads)
+    for candidate in range(min(width, LEGACY_HEADS), 0, -1):
+        if width % candidate == 0:
+            return candidate, width // candidate
+    return 1, width  # pragma: no cover - every width >= 1 divides by 1
+
+
 class LdmAttention(nn.Module):
     """Single fused projection attention: ``to_q/to_k/to_v`` (no bias) + ``to_out.0``."""
 
@@ -537,15 +580,15 @@ class LdmAttention(nn.Module):
         self,
         dim: int,
         context_dim: int | None = None,
-        heads: int = 8,
+        heads: int | None = None,
         *,
+        head_dim: int | None = None,
         bias: bool = False,
     ) -> None:
         super().__init__()
         in_dim = int(context_dim or dim)
         self.dim = int(dim)
-        self.heads = int(heads) if dim % int(heads) == 0 else 1
-        self.dim_head = self.dim // self.heads
+        self.heads, self.dim_head = resolve_head_layout(dim, heads=heads, head_dim=head_dim)
         self.scale = self.dim_head**-0.5
         self.to_q = nn.Linear(dim, dim, bias=bias)
         self.to_k = nn.Linear(in_dim, dim, bias=bias)
@@ -579,18 +622,19 @@ class LdmTransformerBlock(nn.Module):
         self,
         dim: int,
         context_dim: int,
-        heads: int = 8,
+        heads: int | None = None,
         ff_inner: int = 0,
         norm_groups: int = 32,
         *,
-        approximate: str = "tanh",
+        head_dim: int | None = None,
+        approximate: str = "none",
     ) -> None:
         super().__init__()
         inner = int(ff_inner or 4 * dim)
         self.norm1 = _group_norm(dim, norm_groups)
-        self.attn1 = LdmAttention(dim, None, heads)
+        self.attn1 = LdmAttention(dim, None, heads, head_dim=head_dim)
         self.norm2 = _group_norm(dim, norm_groups)
-        self.attn2 = LdmAttention(dim, context_dim, heads)
+        self.attn2 = LdmAttention(dim, context_dim, heads, head_dim=head_dim)
         self.norm3 = _group_norm(dim, norm_groups)
         self.ff = LdmFeedForward(dim, inner, approximate=approximate)
 
@@ -612,13 +656,14 @@ class LdmZeroBlock(nn.Module):
         dim: int,
         context_dim: int,
         depth: int = 1,
-        heads: int = 8,
+        heads: int | None = None,
         ff_inner: int = 0,
         norm_groups: int = 32,
         *,
+        head_dim: int | None = None,
         geglu: bool = True,
         proj_weight_shape: Sequence[int] | None = None,
-        approximate: str = "tanh",
+        approximate: str = "none",
     ) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -634,6 +679,7 @@ class LdmZeroBlock(nn.Module):
                     heads,
                     ff_inner if geglu else 4 * dim,
                     norm_groups,
+                    head_dim=head_dim,
                     approximate=approximate,
                 )
                 for _ in range(max(1, int(depth)))
@@ -746,9 +792,10 @@ def build_block(
     *,
     emb_dim: int,
     norm_groups: int = 32,
-    heads: int = 8,
+    heads: int | None = None,
     shapes: Mapping[str, Sequence[int]] | None = None,
-    approximate: str = "tanh",
+    head_dim: int | None = None,
+    approximate: str = "none",
 ) -> nn.Module:
     """Instantiate the one module whose parameter names are this block's keys."""
     if block.kind == KIND_RESNET:
@@ -771,6 +818,7 @@ def build_block(
         block.ctx_dim,
         depth=block.depth,
         heads=heads,
+        head_dim=head_dim,
         ff_inner=block.ff_inner,
         norm_groups=norm_groups,
         geglu=block.geglu,
@@ -794,8 +842,9 @@ class LiteSdxlUnet(nn.Module):
         *,
         shapes: Mapping[str, Sequence[int]] | None = None,
         norm_groups: int = 32,
-        heads: int = 8,
-        approximate: str = "tanh",
+        heads: int | None = None,
+        approximate: str = "none",
+        head_dim: int | None = None,
     ) -> None:
         super().__init__()
         problems = validate_unet_spec(spec)
@@ -824,6 +873,7 @@ class LiteSdxlUnet(nn.Module):
             "emb_dim": self.emb_dim,
             "norm_groups": norm_groups,
             "heads": heads,
+            "head_dim": head_dim,
             "shapes": shapes,
             "approximate": approximate,
         }
@@ -906,11 +956,17 @@ def build_unet_from_spec(
     *,
     shapes: Mapping[str, Sequence[int]] | None = None,
     norm_groups: int = 32,
-    heads: int = 8,
-    approximate: str = "tanh",
+    heads: int | None = None,
+    approximate: str = "none",
+    head_dim: int | None = None,
 ) -> LiteSdxlUnet:
     return LiteSdxlUnet(
-        spec, shapes=shapes, norm_groups=norm_groups, heads=heads, approximate=approximate
+        spec,
+        shapes=shapes,
+        norm_groups=norm_groups,
+        heads=heads,
+        approximate=approximate,
+        head_dim=head_dim,
     )
 
 
@@ -953,7 +1009,8 @@ def structural_check_unet(
     *,
     header: StHeader | None = None,
     norm_groups: int = 32,
-    heads: int = 8,
+    heads: int | None = None,
+    head_dim: int | None = None,
 ) -> dict[str, Any]:
     """Build the whole UNet on the ``meta`` device: key/shape proof, zero allocation."""
     st = open_header(path, header=header)
@@ -961,7 +1018,7 @@ def structural_check_unet(
     table = header_shape_table([e for e in st.tensors if classify_component(e.name) == "unet"])
     with torch.device("meta"):
         model = build_unet_from_spec(
-            spec, shapes=table, norm_groups=norm_groups, heads=heads
+            spec, shapes=table, norm_groups=norm_groups, heads=heads, head_dim=head_dim
         )
     report = match_unet_state_to_header(model, prefix=spec.prefix, header=st)
     report["spec"] = spec.as_dict()
@@ -1357,11 +1414,18 @@ def attn2_specs(header: StHeader, *, max_blocks: int | None = 4) -> tuple[Attn2S
 class Attn2Layer(nn.Module):
     """``norm2`` + ``attn2`` of one real transformer block (checkpoint key names)."""
 
-    def __init__(self, spec: Attn2Spec, *, norm_groups: int = 32, heads: int = 8) -> None:
+    def __init__(
+        self,
+        spec: Attn2Spec,
+        *,
+        norm_groups: int = 32,
+        heads: int | None = None,
+        head_dim: int | None = None,
+    ) -> None:
         super().__init__()
         self.head = spec.head
         self.norm2 = _group_norm(spec.dim, norm_groups)
-        self.attn2 = LdmAttention(spec.dim, spec.ctx_dim, heads)
+        self.attn2 = LdmAttention(spec.dim, spec.ctx_dim, heads, head_dim=head_dim)
 
     def forward(self, tokens: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
         return tokens + self.attn2(_channel_norm(self.norm2, tokens), context)
@@ -1458,7 +1522,8 @@ def load_sdxl_attn2_subset(
     device: str = "cpu",
     dtype: torch.dtype = torch.float16,
     norm_groups: int = 32,
-    heads: int = 8,
+    heads: int | None = None,
+    head_dim: int | None = None,
 ) -> Attn2Bundle:
     """Load only the ``attn2`` (+ ``norm2``) tensors of a few real blocks."""
     st = open_header(path, header=header)
@@ -1470,7 +1535,9 @@ def load_sdxl_attn2_subset(
     weight_bytes = 0
     with safe_open(str(path), framework="pt") as handle:
         for spec in specs:
-            layer = Attn2Layer(spec, norm_groups=norm_groups, heads=heads)
+            layer = Attn2Layer(
+                spec, norm_groups=norm_groups, heads=heads, head_dim=head_dim
+            )
             rows: dict[str, torch.Tensor] = {}
             for name in spec.tensors:
                 tensor = handle.get_tensor(name)
@@ -1677,7 +1744,8 @@ def load_sdxl_unet_only(
     device: str = "cpu",
     dtype: torch.dtype = torch.float16,
     norm_groups: int = 32,
-    heads: int = 8,
+    heads: int | None = None,
+    head_dim: int | None = None,
 ) -> UnetHandle:
     """Rebuild the whole UNet from its header -- for the 8010-stopped run.
 
@@ -1700,7 +1768,7 @@ def load_sdxl_unet_only(
     }
     with torch.device("meta"):
         model = build_unet_from_spec(
-            spec, shapes=table, norm_groups=norm_groups, heads=heads
+            spec, shapes=table, norm_groups=norm_groups, heads=heads, head_dim=head_dim
         )
     match = match_unet_state_to_header(model, prefix=spec.prefix, header=st)
     if not match["exact"]:
@@ -2342,6 +2410,7 @@ __all__ = [
     "Attn2Stack",
     "BlockSpec",
     "CORE_COMPONENTS",
+    "CANONICAL_HEAD_DIM",
     "CommitBoundary",
     "Fp32MasterWeights",
     "GIB",
@@ -2392,6 +2461,7 @@ __all__ = [
     "mem_available_mib",
     "open_header",
     "peak_rss_mib",
+    "resolve_head_layout",
     "rss_mib",
     "stream_verify_sdxl_core",
     "structural_check_unet",
