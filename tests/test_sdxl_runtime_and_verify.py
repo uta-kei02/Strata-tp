@@ -28,6 +28,19 @@ CLIP containers) as the real file.  The loader is therefore proven, not mocked:
   ``restore`` / ``advance`` reallocate nothing -- the in-place Adam is proven
   bit-for-bit against a reference optimiser and the mirror is proven to cost no
   device memory, which is what brought the real run back inside the budget.
+
+The first *real* coupling attempt then OOMed inside ``attn1`` at a 64x64 latent, so
+the three memory fixes that answered it are proven here too:
+
+* the attention is the fused ``scaled_dot_product_attention`` kernel and never
+  materialises the score matrix -- at N=4096 / 10 heads / fp32 that matrix is
+  exactly the 640.00 MiB per layer whose allocation failed -- yet it still equals
+  the textbook ``softmax(q@k.T*scale)@v`` to 1e-5 and still back-propagates;
+* ``guarded_adam_writes`` builds a graph only for the call that writes: the opening
+  loss and every accept/reject probe run under ``no_grad``;
+* the UNet retrains with gradient checkpointing (``use_reentrant=False``) to a
+  bit-identical output *and* gradient, silently, and the flag is inert under
+  ``no_grad`` -- so the OFF/ON comparison pays nothing for it.
 """
 
 from __future__ import annotations
@@ -40,6 +53,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -251,6 +265,170 @@ class SdxlStandardSpecTests(unittest.TestCase):
         )
 
 
+class FusedAttentionMemoryTests(SyntheticCheckpointMixin, unittest.TestCase):
+    """``scaled_dot_product_attention``, ``no_grad`` scoring and gradient checkpointing."""
+
+    @staticmethod
+    def _reference_attention(
+        attn: R.LdmAttention, hidden: torch.Tensor, context: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """The textbook O(N^2) attention the fused kernel replaced, kept verbatim."""
+        source = hidden if context is None else context
+        core = attn.to_q.weight.dtype
+        query = attn._split(attn.to_q(hidden.to(core)))
+        key = attn._split(attn.to_k(source.to(core)))
+        value = attn._split(attn.to_v(source.to(core)))
+        compute = torch.float32 if core in (torch.float16, torch.bfloat16) else core
+        query, key, value = query.to(compute), key.to(compute), value.to(compute)
+        logits = torch.softmax(query @ key.transpose(-1, -2) * attn.scale, dim=-1)
+        merged = (logits @ value).transpose(1, 2).reshape(
+            hidden.shape[0], hidden.shape[1], attn.dim
+        )
+        return attn.to_out[0](merged.to(core))
+
+    @staticmethod
+    def _feed(dim: int, length: int, context_dim: int = 0) -> tuple[torch.Tensor, Any]:
+        gen = torch.Generator().manual_seed(7)
+        hidden = torch.randn(1, length, dim, generator=gen)
+        ctx = None if not context_dim else torch.randn(1, 77, context_dim, generator=gen)
+        return hidden, ctx
+
+    def test_sdpa_matches_the_textbook_softmax_attention(self) -> None:
+        # 128 and 640 are a fixture width and a real one: 640 resolves to 10 heads of
+        # 64, i.e. the very layer that failed on the auxiliary GPU, so the maths is
+        # proven at the real split and not only at toy sizes
+        for dim, context_dim, length in ((128, 0, 33), (128, 96, 33), (640, 640, 144)):
+            with self.subTest(dim=dim, context_dim=context_dim, length=length):
+                torch.manual_seed(0)
+                attn = R.LdmAttention(dim, context_dim or None)
+                hidden, ctx = self._feed(dim, length, context_dim)
+                got = attn(hidden, ctx)
+                want = self._reference_attention(attn, hidden, ctx)
+                self.assertEqual(tuple(got.shape), (1, length, dim))
+                self.assertTrue(bool(torch.isfinite(got).all()))
+                diff = float((got.detach() - want.detach()).abs().max())
+                self.assertTrue(
+                    torch.allclose(got.detach(), want.detach(), atol=1e-5, rtol=1e-5),
+                    f"max abs diff {diff:.3e}",
+                )
+
+    def test_no_score_matrix_and_no_python_matmul_are_materialised(self) -> None:
+        """The O(N^2) pattern is gone, not merely re-tuned: it is never even asked for."""
+        torch.manual_seed(0)
+        attn = R.LdmAttention(640, 640)
+        self.assertEqual((attn.heads, attn.dim_head), (10, 64))
+        # a 12x12 latent (N=144) stands in for the failing N=4096: the proof is about
+        # which ops the module reaches, not about how big the tensor would have been
+        hidden, ctx = self._feed(640, 144, 640)
+
+        def raiser(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the O(N^2) score matrix was materialised")
+
+        with mock.patch.object(torch, "softmax", raiser):
+            with mock.patch.object(torch.Tensor, "__matmul__", raiser):
+                got = attn(hidden, ctx)
+        self.assertTrue(bool(torch.isfinite(got).all()))
+
+    def test_gradients_still_flow_through_the_fused_kernel(self) -> None:
+        torch.manual_seed(0)
+        attn = R.LdmAttention(128, 96)
+        hidden, ctx = self._feed(128, 16, 96)
+        assert ctx is not None
+        hidden = hidden.detach().requires_grad_(True)
+        ctx = ctx.detach().requires_grad_(True)
+        attn(hidden, ctx).square().mean().backward()
+        for name, row in (
+            ("to_q", attn.to_q.weight),
+            ("to_k", attn.to_k.weight),
+            ("to_v", attn.to_v.weight),
+            ("to_out.0", attn.to_out[0].weight),
+        ):
+            self.assertIsNotNone(row.grad, name)
+            self.assertGreater(float(row.grad.abs().max()), 0.0, name)
+        self.assertGreater(float(hidden.grad.abs().max()), 0.0)
+        self.assertGreater(float(ctx.grad.abs().max()), 0.0)
+
+    def _couple_one_step(self, *, checkpointing: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        """One forward+backward over the rebuilt UNet, where only ``ctx`` differs."""
+        handle = R.load_sdxl_unet_only(
+            self.checkpoint,
+            header=self.header,
+            device="cpu",
+            dtype=torch.float32,
+            gradient_checkpointing=checkpointing,
+        )
+        model = handle.model
+        self.assertEqual(bool(model.gradient_checkpointing), checkpointing)
+        for param in model.parameters():
+            param.requires_grad_(False)
+        gen = torch.Generator().manual_seed(3)
+        sample = torch.randn(1, 4, 8, 8, generator=gen)
+        ctx = (
+            torch.randn(1, 77, int(handle.spec.ctx_dim), generator=gen) * 0.1
+        ).requires_grad_(True)
+        added = {
+            "text_embeds": torch.randn(1, R.POOLED_DIM, generator=gen) * 0.1,
+            "time_ids": torch.randn(1, R.TIME_IDS_DIM, generator=gen) * 0.1,
+        }
+        out = model(sample, torch.tensor([1.0]), ctx, added)
+        out.square().mean().backward()
+        result = (out.detach().clone(), ctx.grad.detach().clone())
+        del handle, model, sample, ctx, added, out
+        return result
+
+    def test_gradient_checkpointing_is_exact_and_silent(self) -> None:
+        results: dict[bool, tuple[torch.Tensor, torch.Tensor]] = {}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for enabled in (False, True):
+                results[enabled] = self._couple_one_step(checkpointing=enabled)
+        noisy = [row for row in caught if "checkpoint" in str(row.message).lower()]
+        self.assertEqual(noisy, [], [str(row.message) for row in noisy])
+        out_off, grad_off = results[False]
+        out_on, grad_on = results[True]
+        self.assertTrue(torch.equal(out_off, out_on))
+        self.assertTrue(torch.equal(grad_off, grad_on))
+        self.assertGreater(float(grad_on.abs().max()), 0.0)
+        self.assertTrue(bool(torch.isfinite(grad_on).all()))
+
+    def test_checkpointing_is_inert_under_no_grad_and_used_with_a_live_graph(self) -> None:
+        handle = R.load_sdxl_unet_only(
+            self.checkpoint, header=self.header, device="cpu", dtype=torch.float32,
+            gradient_checkpointing=True,
+        )
+        model = handle.model
+        self.assertTrue(bool(model.gradient_checkpointing))
+        blocks = (
+            sum(len(group) for group in model.input_blocks)
+            + len(model.middle_block)
+            + sum(len(group) for group in model.output_blocks)
+        )
+        self.assertGreater(blocks, 1)
+        real = R.activation_checkpoint
+        calls: list[int] = []
+
+        def spy(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return real(fn, *args, **kwargs)
+
+        gen = torch.Generator().manual_seed(4)
+        sample = torch.randn(1, 4, 8, 8, generator=gen)
+        ctx = torch.randn(1, 77, int(handle.spec.ctx_dim), generator=gen) * 0.1
+        added = {
+            "text_embeds": torch.randn(1, R.POOLED_DIM, generator=gen) * 0.1,
+            "time_ids": torch.randn(1, R.TIME_IDS_DIM, generator=gen) * 0.1,
+        }
+        timestep = torch.tensor([1.0])
+        with mock.patch.object(R, "activation_checkpoint", spy):
+            with torch.no_grad():
+                model(sample, timestep, ctx, added)
+            self.assertEqual(calls, [], "pure inference must not wrap a single block")
+            model(sample, timestep, ctx.requires_grad_(True), added).square().mean().backward()
+            self.assertEqual(calls, [1] * blocks, "every block wraps exactly once")
+        model.enable_gradient_checkpointing(False)
+        self.assertFalse(bool(model.gradient_checkpointing))
+        del handle, model
+
 class UnetRuntimeTests(SyntheticCheckpointMixin, unittest.TestCase):
     """``load_sdxl_unet_only`` -- the full CLIP-free UNet as ``LiteSdxlUnet``."""
 
@@ -427,6 +605,37 @@ class GuardedWriteTests(unittest.TestCase):
         self.assertTrue(torch.equal(param.detach(), torch.ones(4)))
         self.assertEqual(master.version, 0)
         del param, master, evaluate, seen
+
+
+    def test_only_the_writing_call_builds_a_graph(self) -> None:
+        """Scoring must never build a graph: only the write that may be undone does.
+
+        On a real 128x128 UNet the opening loss and every accept/reject probe used to
+        pin several GiB of activations that ``.detach().item()`` immediately threw
+        away -- the second half of the Phase 2b OOM.  ``guarded_adam_writes`` is the
+        only place that needs a graph, so the call pattern itself is the assertion.
+        """
+        param = nn.Parameter(torch.ones(4))
+        modes: list[bool] = []
+
+        def evaluate() -> torch.Tensor:
+            modes.append(bool(torch.is_grad_enabled()))
+            return (param * param).sum()
+
+        master = R.Fp32MasterWeights([("p", param)], lr=0.5)
+        result = R.guarded_adam_writes(master, evaluate, 2, lr_floor=1e-3)
+        attempts = int(result["write_attempts"])
+        self.assertGreater(attempts, 0)
+        self.assertEqual(len(modes), 1 + 2 * attempts)
+        # opening boundary loss, then per attempt: one writing call, one score call
+        self.assertFalse(modes[0], "the opening loss must be measured without a graph")
+        self.assertEqual(modes[1:], [True, False] * attempts)
+        self.assertEqual(sum(1 for mode in modes if mode), attempts)
+        self.assertLess(result["loss_final"], 4.0)
+        # a rate that never overshoots is never shrunk: the trust region stays open
+        self.assertEqual(float(result["lr_final"]), float(result["lr_start"]))
+        self.assertEqual(int(result["rolled_back_writes"]), 0)
+        del param, master, evaluate, modes
 
 
 class BoundaryMirrorTests(unittest.TestCase):

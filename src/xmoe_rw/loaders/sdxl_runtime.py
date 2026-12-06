@@ -57,6 +57,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
 from safetensors.torch import safe_open, save_file
 
 from .safetensors_slice import GIB, SafetensorsSlicer, StHeader, TensorEntry, read_safetensors_header
@@ -610,8 +611,12 @@ class LdmAttention(nn.Module):
         # the attention maths itself stays fp32 when the core is half precision
         compute = torch.float32 if core in (torch.float16, torch.bfloat16) else core
         query, key, value = query.to(compute), key.to(compute), value.to(compute)
-        logits = torch.softmax(query @ key.transpose(-1, -2) * self.scale, dim=-1)
-        merged = (logits @ value).transpose(1, 2).reshape(hidden.shape[0], hidden.shape[1], self.dim)
+        # fused SDPA, never the score matrix: materialising ``query @ key.T`` costs
+        # O(N^2) and at a 64x64 latent (N=4096, 10 heads, fp32 upcast) that is
+        # 640.00 MiB *per layer* -- the exact allocation that OOMed the real
+        # Phase 2b coupling step.  SDPA folds softmax into the kernel.
+        merged = F.scaled_dot_product_attention(query, key, value, scale=self.scale)
+        merged = merged.transpose(1, 2).reshape(hidden.shape[0], hidden.shape[1], self.dim)
         return self.to_out[0](merged.to(core))
 
 
@@ -845,12 +850,16 @@ class LiteSdxlUnet(nn.Module):
         heads: int | None = None,
         approximate: str = "none",
         head_dim: int | None = None,
+        gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__()
         problems = validate_unet_spec(spec)
         if problems:
             raise RuntimeLoadError("; ".join(problems))
         self.spec = spec
+        # activation recomputation: only ever on while a graph is actually being
+        # built, so pure inference (the OFF/ON comparison) pays nothing for it
+        self.gradient_checkpointing = bool(gradient_checkpointing)
         self.model_channels = int(spec.model_channels)
         self.emb_dim = int(spec.emb_dim)
         self.adm_in_channels = int(spec.adm_in_channels)
@@ -896,12 +905,33 @@ class LiteSdxlUnet(nn.Module):
             nn.Conv2d(final, int(spec.out_channels), 3, padding=1),
         )
 
+    def enable_gradient_checkpointing(self, enabled: bool = True) -> None:
+        """Turn activation recomputation on/off for the block loops."""
+        self.gradient_checkpointing = bool(enabled)
+
     def _run(self, block: nn.Module, hidden: torch.Tensor, emb: torch.Tensor, ctx: torch.Tensor):
         if isinstance(block, LdmResnetBlock):
             return block(hidden, emb)
         if isinstance(block, LdmZeroBlock):
             return block(hidden, ctx)
         return block(hidden)
+
+    def _run_block(
+        self, block: nn.Module, hidden: torch.Tensor, emb: torch.Tensor, ctx: torch.Tensor
+    ) -> torch.Tensor:
+        """One block, wrapped in non-reentrant checkpointing while a graph is live.
+
+        ``use_reentrant=False`` is required: the reentrant path warns loudly and
+        detaches whenever *no* block input is a differentiable leaf, which is the
+        normal shape here (the whole UNet is frozen and only the conditioning
+        ``ctx`` trains).  The non-reentrant path is exact and silent, and under
+        ``torch.no_grad()`` there is no graph to trade, so the flag is inert.
+        """
+        if not (self.gradient_checkpointing and torch.is_grad_enabled()):
+            return self._run(block, hidden, emb, ctx)
+        return activation_checkpoint(
+            self._run, block, hidden, emb, ctx, use_reentrant=False
+        )
 
     def forward(
         self,
@@ -930,10 +960,10 @@ class LiteSdxlUnet(nn.Module):
         hidden = sample
         for group in self.input_blocks:
             for block in group:
-                hidden = self._run(block, hidden, emb, ctx)
+                hidden = self._run_block(block, hidden, emb, ctx)
             skips.append(hidden)
         for block in self.middle_block:
-            hidden = self._run(block, hidden, emb, ctx)
+            hidden = self._run_block(block, hidden, emb, ctx)
         for group in self.output_blocks:
             skip = skips.pop()
             if skip.shape[2:] != hidden.shape[2:]:  # pragma: no cover - resolution guard
@@ -942,7 +972,7 @@ class LiteSdxlUnet(nn.Module):
                 )
             hidden = torch.cat([hidden, skip], dim=1)
             for block in group:
-                hidden = self._run(block, hidden, emb, ctx)
+                hidden = self._run_block(block, hidden, emb, ctx)
         if skips:  # pragma: no cover - balanced by validate_unet_spec
             raise RuntimeLoadError(f"{len(skips)} skips left unconsumed")
         return self.out(hidden)
@@ -959,6 +989,7 @@ def build_unet_from_spec(
     heads: int | None = None,
     approximate: str = "none",
     head_dim: int | None = None,
+    gradient_checkpointing: bool = False,
 ) -> LiteSdxlUnet:
     return LiteSdxlUnet(
         spec,
@@ -967,6 +998,7 @@ def build_unet_from_spec(
         heads=heads,
         approximate=approximate,
         head_dim=head_dim,
+        gradient_checkpointing=gradient_checkpointing,
     )
 
 
@@ -1746,6 +1778,7 @@ def load_sdxl_unet_only(
     norm_groups: int = 32,
     heads: int | None = None,
     head_dim: int | None = None,
+    gradient_checkpointing: bool = False,
 ) -> UnetHandle:
     """Rebuild the whole UNet from its header -- for the 8010-stopped run.
 
@@ -1768,7 +1801,12 @@ def load_sdxl_unet_only(
     }
     with torch.device("meta"):
         model = build_unet_from_spec(
-            spec, shapes=table, norm_groups=norm_groups, heads=heads, head_dim=head_dim
+            spec,
+            shapes=table,
+            norm_groups=norm_groups,
+            heads=heads,
+            head_dim=head_dim,
+            gradient_checkpointing=gradient_checkpointing,
         )
     match = match_unet_state_to_header(model, prefix=spec.prefix, header=st)
     if not match["exact"]:
@@ -2063,11 +2101,19 @@ def guarded_adam_writes(
     """In-place Adam writes that never commit a regression (RW trust region).
 
     ``evaluate()`` runs the forward at the *current* weights and returns a scalar
-    loss with its graph attached.  Each of the ``steps`` slots **commits** one
-    write: the write lands, is scored, and -- if it did not lower the loss -- is
-    rolled back to the previous commit boundary and retried at half the rate, up
-    to ``max_retries`` times.  A slot that fails even at ``lr_floor`` is skipped,
-    so the loop degrades into "made no progress" rather than diverging.
+    loss.  Each of the ``steps`` slots **commits** one write: the write lands, is
+    scored, and -- if it did not lower the loss -- is rolled back to the previous
+    commit boundary and retried at half the rate, up to ``max_retries`` times.  A
+    slot that fails even at ``lr_floor`` is skipped, so the loop degrades into
+    "made no progress" rather than diverging.
+
+    Only the call that actually needs a gradient gets one.  The three scoring
+    calls -- the opening loss, the accept/reject probe and (by construction) every
+    recomputation of the boundary -- run under ``torch.no_grad()``, so they build
+    no graph at all; on a real 128x128 UNet a scored-only forward that *did* build
+    a graph pinned several GiB of activations for nothing and was the second half
+    of the Phase 2b OOM.  The writing call runs under ``torch.enable_grad()`` and
+    drops its graph immediately after ``backward()``.
 
     That safeguard matters: with **real** checkpoint weights the conditioning
     path is orders of magnitude steeper than with a synthetic fixture (measured
@@ -2088,8 +2134,8 @@ def guarded_adam_writes(
     rate = float(master.lr)
     floor = float(lr_floor)
     attempts = accepted = rollbacks = skipped = 0
-    with torch.enable_grad():
-        loss_now = float(evaluate().detach().item())
+    with torch.no_grad():
+        loss_now = float(evaluate().item())
     accepted_curve = [loss_now]
     rejected: list[float] = []
     peak_grad: dict[str, float] = {}
@@ -2102,11 +2148,13 @@ def guarded_adam_writes(
             with torch.enable_grad():
                 loss = evaluate()
                 loss.backward()
+            # release the graph before the score pass allocates again
+            del loss
             for region, row in master.grad_report().items():
                 peak_grad[region] = max(peak_grad.get(region, 0.0), float(row["max_abs_grad"]))
             master.step(rate)
             with torch.no_grad():
-                scored = float(evaluate().detach().item())
+                scored = float(evaluate().item())
             if math.isfinite(scored) and scored <= loss_now:
                 master.advance(boundary)
                 loss_now = scored

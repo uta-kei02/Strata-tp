@@ -55,7 +55,7 @@ experiments/comfy_bridge/
   verify_illustrious_integration.py  full CLIP-free UNet + VAE coupling, stopped-service window
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           286 offline tests (CPU only)
+tests/                           292 offline tests (CPU only)
 ```
 
 ## Requirements

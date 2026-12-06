@@ -15,7 +15,13 @@ to hold is the coupling, not the aesthetics:
    by a controlled finite amount -- with gradient reaching ``bridge`` *and*
    ``guest_lora`` and the loss falling;
 3. the trained interface round-trips through exactly one ``.safetensors`` file;
-4. peak device memory is reported against ``--budget-gib``.
+4. peak device memory is reported against ``--budget-gib`` and against the
+   ``--peak-target-gib`` envelope (7.0-7.5 GiB of the 9.4 GiB free on the auxiliary
+   GPU).  The UNet runs with **gradient checkpointing** on during the micro rewrite
+   (``--gradient-checkpointing 1``, the default); the OFF/ON comparison stays under
+   ``torch.no_grad()`` so it recomputes nothing, and only the writing step keeps a
+   graph -- which is what dropped the 640 MiB-per-layer score matrices out of the
+   critical path after the first real attempt OOMed inside ``attn1``.
 
 Misfire guards -- this is the script most likely to OOM a live service:
 
@@ -109,7 +115,14 @@ def step_coupling(
     args: argparse.Namespace,
     out_dir: Path,
 ) -> dict[str, Any]:
-    handle = R.load_sdxl_unet_only(checkpoint, header=header, device=device, dtype=dtype)
+    # on by default: the micro rewrite is the only grad pass in this step, and
+    # recomputing its activations is far cheaper than holding them (a 64x64 layer
+    # alone used to cost 640 MiB of score matrix)
+    checkpointing = bool(int(getattr(args, "gradient_checkpointing", 1)))
+    handle = R.load_sdxl_unet_only(
+        checkpoint, header=header, device=device, dtype=dtype,
+        gradient_checkpointing=checkpointing,
+    )
     unet = handle.model
     for param in unet.parameters():
         param.requires_grad_(False)
@@ -276,6 +289,7 @@ def step_coupling(
             "saved_tensor_names": int(header_row["n_tensors"]),
             "saved_compat_hash": header_row["compat_hash"],
             "peak_after_unet": memory_mib(device),
+            "gradient_checkpointing": checkpointing,
             "problems": problems,
         }
     )
@@ -305,6 +319,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="refuse a real run below this much free VRAM")
     parser.add_argument("--budget-gib", type=float, default=9.0,
                         help="peak torch device memory allowed for the coupling run")
+    parser.add_argument("--peak-target-gib", type=float, default=7.5,
+                        help="reported memory envelope (reported only; --budget-gib is fatal)")
+    parser.add_argument("--gradient-checkpointing", type=int, choices=(0, 1), default=1,
+                        help="recompute UNet activations during the micro rewrite (default: on)")
     parser.add_argument("--output-iflora", default="",
                         help="directory for the interface-LoRA (temp dir if unset)")
     parser.add_argument("--anchor-dim", type=int, default=2048,
@@ -462,7 +480,10 @@ def _run(args: argparse.Namespace, tmp: Path) -> tuple[dict[str, Any], int]:
         "max_reserved_mib": float(stats["max_reserved_mib"]),
         "peak_mib": round(peak_mib, 1),
         "budget_gib": float(args.budget_gib),
+        "target_gib": float(args.peak_target_gib),
         "within_budget": bool(peak_mib <= budget_mib),
+        "within_target": bool(peak_mib <= float(args.peak_target_gib) * 1024.0),
+        "gradient_checkpointing": bool(int(args.gradient_checkpointing)),
         "peak_rss_mib": R.peak_rss_mib(),
         # a CPU run must not call a CUDA query at all, not even a read-only one
         "free_vram_after_mib": (

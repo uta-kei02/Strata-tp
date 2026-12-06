@@ -480,13 +480,39 @@ peak `reserved` on the auxiliary GPU fell from 828 MiB to 454 MiB for the attent
 step (536 MiB overall, budget 600 MiB); the price is one PCIe round trip (~20 ms)
 per rejected write, which never sits on a token path.
 
+**Activation memory, measured the hard way.**  The first *real* coupling attempt got
+the whole 4.78 GiB UNet resident and then died inside `attn1` at a 64x64 latent: the
+naive `softmax(q @ k.T * scale) @ v` materialised 671,088,640 B -- **640.00 MiB for a
+single layer** (N=4096, 10 heads, fp32 upcast) -- with 7.60 GiB already allocated and
+8.48 GiB reserved.  Three fixes, each proven offline on CPU:
+
+* `LdmAttention` (and `Attn2Layer` through it) calls
+  `F.scaled_dot_product_attention(q, k, v, scale=self.scale)`, so the score matrix is
+  never materialised and a layer costs O(N) instead of O(N^2).  The fused kernel
+  matches the textbook reference to ~1e-7 and still back-propagates into
+  `to_q/to_k/to_v/to_out.0`; the test patches `torch.softmax` and `Tensor.__matmul__`
+  so that they raise, which proves "never asked for" rather than "probably cheaper".
+* Only the call that can be undone builds a graph.  The opening loss and every
+  accept/reject probe of `guarded_adam_writes` run under `torch.no_grad()`, and the
+  writing step releases its graph right after `backward()`.  On a full UNet a scored
+  forward that *did* build a graph pinned several GiB of activations which
+  `.item()` discarded a microsecond later -- the second half of that OOM.
+* `LiteSdxlUnet` accepts `gradient_checkpointing` (`enable_gradient_checkpointing`
+  too), and the coupling CLI runs with it **on**: while a graph is live each block is
+  wrapped in non-reentrant `checkpoint`.  Recomputation is exact -- the output and the
+  conditioning gradient come out bit-identical to the unwrapped run, silently, one
+  wrap per block -- and under `torch.no_grad()` the flag is inert, so the OFF/ON
+  comparison pays nothing for it.  The reported envelope for a 128x128 coupling step
+  is 7.0-7.5 GiB of the 9.4 GiB free (`--peak-target-gib`, mirrored as
+  `within_target`); `--budget-gib` stays the fatal limit.
+
 **The two verification CLIs, and when to run them.**
 
 | | `verify_illustrious_unit.py` | `verify_illustrious_integration.py` |
 | --- | --- | --- |
 | when | production **running** (`8010` live) | production **stopped** |
 | gate | free VRAM >= `--min-free-mib 1400`, then refuses before loading | `--allow-full-gpu` required, free VRAM >= `--min-free-mib 8000` |
-| budget | torch reserved <= `--max-reserved-mib 600` | <= 9.0 GiB, reported and judged |
+| budget | torch reserved <= `--max-reserved-mib 600` | <= 9.0 GiB is fatal; a 7.0-7.5 GiB target is reported as `within_target` |
 | scope | stream-verify, 4 real `attn2` blocks + interface, VAE decode of one tiny latent | full CLIP-free UNet forward for one timestep + one VAE forward |
 | CPU mode | `--device cpu` | `--dry-run` (synthetic core, and it issues no CUDA query at all) |
 
