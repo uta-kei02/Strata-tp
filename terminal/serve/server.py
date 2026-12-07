@@ -7440,6 +7440,32 @@ def auto_image_switch(req: dict) -> tuple[bool, dict]:
     return on, (options if isinstance(options, dict) else {})
 
 
+AUTO_IMAGE_HINT = ("An image generator is switched on for this turn.  If the user asks for a picture, an "
+                   "illustration or artwork, do not draw ascii art and do not say that you cannot generate images: "
+                   "answer in one or two short sentences about what the picture will show.  A question that is not "
+                   "about a picture is answered as it always was.")
+
+
+def auto_image_hint(messages, req: dict, drawing: bool) -> list:
+    """What the model is told about the picture the auto_image switch may draw for its own turn.  Left alone, a chat
+    model answers a request for art with "I cannot draw images" - or spends its tokens on ascii art - and the real
+    picture the switch drew then arrives beside an answer that denied it.  So the turn gets one short system line,
+    and only a turn that asked for the switch on a server that can draw: off, absent, or no image setup hands back
+    the very list it was given (not a copy of it), so such a request is prepared byte for byte as it was before the
+    switch existed.  The line joins the system block at the front, after any system message the caller sent, so a
+    template that only accepts a system message first still sees one contiguous block; the draw verdict reads user
+    and assistant turns only (images.recent_turns), which this does not move."""
+    asked, _ = auto_image_switch(req)
+    if not asked or not drawing:
+        return messages
+    out = list(messages or [])
+    at = 0
+    while at < len(out) and isinstance(out[at], dict) and out[at].get("role") == "system":
+        at += 1
+    out.insert(at, {"role": "system", "content": AUTO_IMAGE_HINT})
+    return out
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
@@ -9018,6 +9044,9 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
+            # auto_image: the model is told what is about to happen, but only on a turn that asked for it and only
+            # on a server that can draw - every other request keeps the messages object it came with (auto_image_hint)
+            messages = auto_image_hint(messages, req, svc.images is not None)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent

@@ -30,7 +30,8 @@ sys.path.insert(0, str(ROOT))
 
 from serve import images as images_api                                     # noqa: E402
 from serve.frontend import ChatTemplate                                    # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve         # noqa: E402
+from serve.server import (AUTO_IMAGE_HINT, ByteTokenizer, MockEngine, Service, auto_image_hint,
+                          serve)                                           # noqa: E402
 from serve.test_images import fake_args, image_cfg                         # noqa: E402
 from serve.test_images_browse import browse_cfg                            # noqa: E402
 from serve.test_l2_tier import BankEngine                                  # noqa: E402
@@ -427,6 +428,116 @@ class AutoImageOverHttp(unittest.TestCase):
         self.assertTrue(out["strata_image"]["draw"])
         self.assertNotIn("translated_prompt", out["strata_image"])
         self.assertEqual(self.engine.calls, 2)
+
+    def prepare_spy(self):
+        """The message list every engine turn of one request was prepared from, in order: the first is the answers
+        own turn, the ones after it are the servers side asks (the verdict, the english tags)."""
+        seen, real = [], Service.prepare
+
+        def spy(self_, messages, *rest, **kw):
+            seen.append(messages)
+            return real(self_, messages, *rest, **kw)
+
+        return seen, mock.patch.object(Service, "prepare", spy)
+
+    @staticmethod
+    def systems(messages):
+        """The system lines a prepared conversation carries, oldest first."""
+        return [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+
+    def test_a_turn_that_asked_for_a_picture_is_told_a_picture_is_coming(self):
+        """Why the switch speaks to the model at all: left alone it answers "I cannot draw images" - or spends its
+        tokens on ascii art - and the real picture the switch drew then rode beside an answer that denied it."""
+        seen, patcher = self.prepare_spy()
+        with patcher:
+            status, out = self.chat(self.asked(auto_image=True))
+        self.assertEqual(status, 200, out)
+        prepared = seen[0]                                                # the answer itself, before any side ask
+        self.assertEqual(len(self.systems(prepared)), 1)
+        words = self.systems(prepared)[0]["content"]
+        self.assertIn("image generator is switched on", words)
+        self.assertIn("ascii art", words)
+        self.assertLess(len(words), 600)                                  # one short line, not an essay
+        self.assertEqual(prepared[-1], {"role": "user", "content": "猫耳の少女が本を読む絵を描いて"})
+        # the verdict is still made from the very same words: a system line is not a turn of the conversation
+        self.assertEqual(images_api.recent_turns(prepared), images_api.recent_turns(prepared[1:]))
+
+    def test_a_turn_that_did_not_ask_is_prepared_from_the_messages_it_sent(self):
+        for extra in ({}, {"auto_image": False}, {"auto_image": "false"}, {"image_options": {"steps": 30}}):
+            with self.subTest(extra=extra):
+                self.start()
+                asked = self.asked(**extra)
+                seen, patcher = self.prepare_spy()
+                with patcher:
+                    status, out = self.chat(asked)
+                self.assertEqual(status, 200, out)
+                self.assertEqual(seen[0], asked["messages"])       # not one message added, not one word changed
+                self.assertNotIn("strata_image", out)
+
+    def test_a_server_that_cannot_draw_says_nothing_about_a_picture(self):
+        """auto_image on a server with no image setup: the answer is a plain answer, and the model is not told a
+        picture is coming that will never come."""
+        self.start(images=False)
+        asked = self.asked(auto_image=True)
+        seen, patcher = self.prepare_spy()
+        with patcher:
+            status, out = self.chat(asked)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(seen[0], asked["messages"])
+        self.assertIs(out["strata_image"]["draw"], False)
+
+    def test_a_streamed_answer_hears_the_hint_and_keeps_its_own_system_line_first(self):
+        asked = {"messages": [{"role": "system", "content": "You are terse."},
+                              {"role": "user", "content": "夕暮れの灯台の絵を描いて"}],
+                 "auto_image": True, "stream": True, "image_options": {"response_format": "b64_json"}}
+        seen, patcher = self.prepare_spy()
+        with patcher:
+            chunks, last = self.stream(asked)
+        self.assertEqual(last, "data: [DONE]")
+        self.assertTrue(chunks[-1]["strata_image"]["draw"])
+        prepared = seen[0]
+        self.assertEqual(prepared[0], {"role": "system", "content": "You are terse."})     # the caller's own words
+        self.assertEqual(prepared[1], {"role": "system", "content": AUTO_IMAGE_HINT})      # the hint joins, behind
+        self.assertEqual(prepared[2:], [{"role": "user", "content": "夕暮れの灯台の絵を描いて"}])
+        self.assertEqual(len(prepared), 3)
+
+
+class TheHint(unittest.TestCase):
+    """serve/server.py auto_image_hint by itself: the one line a model hears about the picture its own turn may
+    earn, and every request that hears nothing at all - off, absent, or a server with nothing to draw."""
+
+    MSGS = [{"role": "user", "content": "絵を描いて"}]
+
+    def test_only_an_asking_turn_on_a_server_that_can_draw_hears_it(self):
+        for req in ({}, {"auto_image": False}, {"auto_image": "false"}, {"auto_image": 0}):
+            with self.subTest(req=req):
+                self.assertIs(auto_image_hint(self.MSGS, req, True), self.MSGS)      # the very same list object
+        self.assertIs(auto_image_hint(self.MSGS, {"auto_image": True}, False), self.MSGS)   # nothing to draw
+        said = auto_image_hint(self.MSGS, {"auto_image": True}, True)
+        self.assertIsNot(said, self.MSGS)
+        self.assertEqual(len(said), 2)
+        self.assertEqual(said[1:], self.MSGS)                   # appended to, never rewritten
+        self.assertEqual(self.MSGS, [{"role": "user", "content": "絵を描いて"}])    # the callers list untouched
+
+    def test_the_hint_joins_the_system_block_without_burying_the_callers_own_words(self):
+        msgs = [{"role": "system", "content": "You are terse."}, {"role": "system", "content": "答は日本語。"},
+                {"role": "user", "content": "絵を描いて"}]
+        said = auto_image_hint(msgs, {"auto_image": "on"}, True)
+        self.assertEqual(said[:2], msgs[:2])                    # what the caller sent stays at the front
+        self.assertEqual(said[2], {"role": "system", "content": AUTO_IMAGE_HINT})
+        self.assertEqual(said[3:], msgs[2:])                    # and one user turn, exactly as sent
+        self.assertEqual(len(said), len(msgs) + 1)
+
+    def test_a_shape_the_switch_never_asked_about_is_handed_straight_back(self):
+        for msgs in (None, [], ["a string"], [{"role": "user"}]):
+            with self.subTest(msgs=msgs):
+                self.assertIs(auto_image_hint(msgs, {}, True), msgs)
+
+    def test_the_line_itself_says_only_that_a_picture_is_possible(self):
+        for word in ("image generator", "ascii art", "one or two short sentences"):
+            self.assertIn(word, AUTO_IMAGE_HINT)
+        self.assertNotIn("{", AUTO_IMAGE_HINT)                  # no placeholder left half filled, no markdown
+        self.assertNotIn("\n", AUTO_IMAGE_HINT)
 
 
 @mock.patch.object(images_api, "sd_cli_args", fake_args)

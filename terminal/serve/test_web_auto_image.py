@@ -28,11 +28,17 @@ AUTO = "// ------------------------------------------------------------------ a 
 RENDER = "function renderChat()"
 SPEAK = ("chat.autoImage", "chat.autoImageTitle", "chat.autoDrawing", "chat.autoImagePrompt", "chat.autoImageFail")
 
+# a stored picture's real name: images.py store() names it with 32 hex digits and ".png", and images.py FILE_NAME
+# serves nothing else, so this is the only url shape a response_format "url" answer can ever put on the wire
+HEX = "0123456789abcdef" * 2
+STORED = "/v1/images/files/" + HEX + ".png"
+
 # the pages own helpers, with the two things they read from the rest of app.js stood in for
 NODE_RUN = """
 %FMT%
 globalThis.location = {origin: "http://127.0.0.1:8002"};
 %BLOCK%
+const HEX = "0123456789abcdef0123456789abcdef";
 const PICK = {model: "browse:ssd/qwen-image.gguf", backend: "sd-cli", size: "1024x1024", steps: "20",
               cfg_scale: "6", seed: "3", negative_prompt: "lowres"};
 console.log(JSON.stringify({
@@ -47,7 +53,17 @@ console.log(JSON.stringify({
            autoImageState({draw: true, url: "https://evil.example/x.png"}),
            autoImageState({draw: true, url: "javascript:alert(1)"}),
            autoImageState({draw: false, error: "\\"ssd\\" is not a folder this server offers"}),
-           autoImageState({draw: false, error: ""})],
+           autoImageState({draw: false, error: ""}),
+           autoImageState({draw: true, url: "/v1/images/files/" + HEX + ".png", prompt: "1girl, sunset lighthouse"}),
+           autoImageState({draw: true, url: "/v1/images/files/" + HEX + ".svg", prompt: "1girl, cat ears"}),
+           autoImageState({draw: true, url: "/v1/images/files/../etc/passwd", prompt: "1girl, cat ears"})],
+  src: [imgSrc("/v1/images/files/" + HEX + ".png"),
+        imgSrc("http://127.0.0.1:8002/v1/images/files/" + HEX + ".png"),
+        imgSrc("/v1/images/files/abc-1"), imgSrc("/v1/images/files/" + HEX + ".svg"),
+        imgSrc("/v1/images/files/" + HEX + ".png?x=1"),
+        imgSrc("/v1/images/files/deep/" + HEX + ".png"), imgSrc("/v1/images/files/../etc/passwd"),
+        imgSrc("/v1/images/files/%2e%2e%2f.png"), imgSrc("https://evil.example/v1/images/files/" + HEX + ".png"),
+        imgSrc("javascript:alert(1)"), imgSrc(".png"), imgSrc(""), imgSrc("/v1/images/files/" + HEX + ".PNG")],
 }));
 """
 
@@ -120,6 +136,28 @@ class PlainHelpers(unittest.TestCase):
         self.assertEqual(failed["kind"], "error")
         self.assertEqual(failed["error"], '"ssd" is not a folder this server offers')
         self.assertEqual(failed["src"], "")
+
+    def test_the_picture_the_server_stored_is_one_the_page_can_show(self):
+        """The reason this is here.  store() (serve/images.py:1308) names a kept picture 32 hex digits plus ".png",
+        and FILE_NAME (serve/images.py:86) serves nothing else - so every url this server answers with ends in
+        ".png".  imgSrc()'s whitelist did not allow the dot, answered "", and no auto_image picture - nor any
+        response_format "url" picture - was ever put on the screen."""
+        drawn = self.out["states"][12]                                        # the url form the server really uses
+        self.assertEqual(drawn["kind"], "picture")
+        self.assertEqual(drawn["src"], STORED)
+        self.assertEqual(drawn["prompt"], "1girl, sunset lighthouse")
+        self.assertEqual(self.out["src"][0], STORED)
+
+    def test_a_name_that_is_not_our_png_is_still_refused(self):
+        (stored, whole_url, nameless, other_ending, with_query, deeper, up_one, escaped, away, javascript,
+         only_ending, empty, capitals) = self.out["src"]
+        self.assertEqual([stored, whole_url, nameless, with_query],
+                         [STORED, STORED, "/v1/images/files/abc-1", STORED])  # our host, our folder, our name
+        self.assertEqual([other_ending, deeper, up_one, escaped, away, javascript, only_ending, empty, capitals],
+                         [""] * 9)                                            # another ending, another folder, a
+        # "../" the URL resolves away, a %-escaped one, somebody else's host, a scheme that is not http, a bare
+        # ".png", nothing at all, and ".PNG" (FILE_NAME is lowercase hex) are no picture this page may show
+        self.assertEqual([s["kind"] for s in self.out["states"][13:15]], ["none", "none"])
 
 
 class TheMarkup(unittest.TestCase):

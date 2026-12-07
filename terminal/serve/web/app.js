@@ -1974,7 +1974,10 @@ function imgRows(payload, filter) {
           files: (payload.files || []).filter((f) => keep(f.name))};
 }
 
-// the pictures this page may show: our own base64 PNG, or /v1/images/files/<id> from this very server, nothing else
+// the pictures this page may show: our own base64 PNG, or a /v1/images/files/<name> url from this very server,
+// nothing else.  The ".png" is not decoration: images.py store() names every picture it keeps with 32 hex digits
+// plus ".png", and FILE_NAME serves nothing else - so a whitelist without the dot refused every picture the
+// server had actually drawn for the page (auto_image, and any response_format "url" reply).
 function imgSrc(src) {
   const s = String(src || "");
   if (/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
@@ -1982,7 +1985,7 @@ function imgSrc(src) {
   try {
     const u = new URL(s, globalThis.location.origin);
     if (u.origin !== globalThis.location.origin) return "";
-    return /^\/v1\/images\/files\/[A-Za-z0-9-]+$/.test(u.pathname) ? u.pathname : "";
+    return /^\/v1\/images\/files\/[A-Za-z0-9-]+(?:\.png)?$/.test(u.pathname) ? u.pathname : "";
   } catch (e) { return ""; }
 }
 
