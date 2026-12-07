@@ -50,7 +50,7 @@ class BankEngine(ResidentEngine):
     a promote: True, False, or the MiB it is willing to hand back."""
 
     def __init__(self, tok, banks=56, bank_mib=128, free_mib=4100, tier_gpu=0, pf_mib=1780, experts_per_bank=8,
-                 drop_host=2, ram_room_mib=1 << 20, give_back=True):
+                 drop_host=2, ram_room_mib=1 << 20, give_back=True, may_go=None):
         super().__init__(tok)
         self.info["l2_banks"] = banks                          # the INFO line only says it when FNX_L2_BANK_MIB is on
         self.bank_mib, self.banks_total, self.tier_gpu = bank_mib, banks, tier_gpu
@@ -60,6 +60,7 @@ class BankEngine(ResidentEngine):
         self.experts_per_bank, self.drop_host = experts_per_bank, drop_host
         self.ram_room, self.parked_mib = ram_room_mib, 0       # what may still be parked above the RAM floor
         self.give_back = give_back
+        self.may_go = may_go                                   # banks the tier will not hand back (a pinned row)
         self.status_raises = False
         self.last_demote_ms = self.last_promote_ms = 0.0
         self.asks: list[tuple] = []
@@ -94,7 +95,7 @@ class BankEngine(ResidentEngine):
                   allow_pf_bypass: bool = True, timeout: float = 30.0) -> dict:
         self.asks.append(("demote", target_free_mib, release_mib, all_, allow_pf_bypass, timeout))
         t0 = time.monotonic()
-        live = [i for i, up in enumerate(self.live) if up]
+        live = [i for i, up in enumerate(self.live) if up and (self.may_go is None or i in self.may_go)]
         want = 0 if all_ else int(release_mib if release_mib is not None
                                   else max(0, int(target_free_mib) - self.free))
         if not all_ and want <= 0:
@@ -104,13 +105,8 @@ class BankEngine(ResidentEngine):
         n = len(live) if all_ else min(len(live), max(0, -(-want // self.bank_mib)))
         take = live[len(live) - n:] if n else []
         room, pf_down = len(take) * self.bank_mib, False
-        if (all_ or self.free + room < want) and allow_pf_bypass and self.pf_active:
+        if (all_ or room < want) and allow_pf_bypass and self.pf_active:
             pf_down, room = True, room + self.pf_mib
-        if not take and not pf_down:                            # nothing left that may go
-            met = all_ or self.free + room >= want
-            return self._raw(ok=True, met=met, banks=0, experts=0, freed_mib=0, ram_mib=self.parked_mib,
-                             pf_bypassed=False, free_before_mib=self.free, free_after_mib=self.free, take_ms=0.0,
-                             why="every bank that may go is already in L3" if all_ else "no bank is left to hand back")
         need = len(take) * self.bank_mib if self.drop_host else 0    # DROP_HOST=0: the L3 answer never left
         if need and need > self.ram_room - self.parked_mib:          # never trade VRAM room for an OOM
             return self._raw(ok=False, met=False, banks=0, experts=0, freed_mib=0, ram_mib=self.parked_mib,
@@ -126,11 +122,22 @@ class BankEngine(ResidentEngine):
             self.pf_active = False
         before, self.free = self.free, self.free + room
         self.last_demote_ms = round((time.monotonic() - t0) * 1000, 3)
-        return self._raw(ok=True, met=all_ or self.free >= want, banks=len(take),
+        # the ask is an increment; the free level has to clear free_before + ask, exactly as src/l2_banks.cu does
+        met = all_ or self.free >= before + want
+        # a partial ask that brought no bank down is a refusal (503), not a smile: that is the machine bug this file
+        # was written against, and the reason has to say how many banks stayed pinned.
+        if not take:
+            why = ("every bank that may go is already in L3" if all_ else
+                   f"no bank came down: every cold bank is crossed by a row with no L3 answer "
+                   f"({sum(self.live)} of {self.banks_total} banks still resident)"
+                   + ("; only the prompt path's streamed slots gave room back" if pf_down else ""))
+        else:
+            why = "the prompt path's streamed slots went with the cold banks" if pf_down else ""
+        return self._raw(ok=all_ or met or bool(take), met=met, banks=len(take),
                          experts=len(take) * self.experts_per_bank,
                          freed_mib=room, ram_mib=self.parked_mib, pf_bypassed=pf_down, free_before_mib=before,
                          free_after_mib=self.free, take_ms=self.last_demote_ms,
-                         why="the prompt path's streamed slots went with the cold banks" if pf_down else "")
+                         why=why)
 
     def l2_promote(self, restore_mib: int | None = None, all_: bool = True, timeout: float = 30.0) -> dict:
         self.asks.append(("promote", restore_mib, all_, timeout))
@@ -392,6 +399,75 @@ class Http(unittest.TestCase):
         self.assertEqual(self.engine.live.count(False), 0)
         self.assertEqual(self.chat()[0], 200)                                       # and the LLM never noticed
 
+    def test_the_machine_run_demotes_half_of_45_banks_and_the_llm_answers_through_it(self):
+        """The first real 3-GPU run, bank for bank: 45 banks of 128 MiB (5.62 GiB, 2835 experts), FNX_L2_DROP_HOST=2
+        so every one of them had its L3 copy dropped, 223 of the experts also holding a first-tier slot, and the card
+        came with 1913 MiB free.  An ask of 4500 MiB must take the coldest banks until it is over the line - and the
+        LLM must keep answering over L1 + L3 the whole time, then get the whole arena back."""
+        self.tearDown()
+        self.setUp(BankEngine(ByteTokenizer(), banks=45, bank_mib=128, free_mib=1913, drop_host=2,
+                              experts_per_bank=63))                                 # 45 * 63 = 2835 experts
+        code, body = self.demote(target_free_mib=4500.0, allow_pf_bypass=True, timeout_s=30)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["met_target"])
+        self.assertEqual(body["state"], "partial_l3")
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (21, 24))   # ceil(2587 / 128) coldest banks
+        self.assertEqual((body["free_before_mib"], body["free_after_mib"]), (1913, 4601))
+        self.assertEqual(body["freed_vram_bytes"], 21 * 128 * MIB)
+        self.assertEqual(body["demoted_experts"], 21 * 63)
+        self.assertEqual(body["ram_delta_bytes"], 21 * 128 * MIB)                    # parked pageable, never mlocked
+        self.assertTrue(body["l2_pf_active"])                                        # the streamed slots stayed up
+        self.assertEqual(self.engine.asks[-1], ("demote", 4500, None, False, True, 30.0))
+        self.assertIsInstance(self.engine.asks[-1][1], int)                           # 4500.0 never reached the line
+        for _ in range(3):                                                           # tokens all the way through
+            code, reply = self.chat()
+            self.assertEqual(code, 200, reply)
+            self.assertIn("Hello", reply["choices"][0]["message"]["content"])
+        self.assertEqual(self.tier()["state"], "partial_l3")
+        code, body = self.promote(all=True)                                          # the card gets itself back
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["state"], "active")
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (0, 45))
+        self.assertEqual(body["free_after_mib"], 1913)
+        self.assertEqual(body["ram_delta_bytes"], 0)                                 # the park released with it
+        self.assertEqual(self.chat()[0], 200)
+
+    def test_a_partial_ask_that_frees_nothing_is_a_503_with_the_reason(self):
+        self.tearDown()
+        engine = BankEngine(ByteTokenizer(), banks=45, bank_mib=128, free_mib=1913, drop_host=2, experts_per_bank=63)
+        engine.may_go = set()                                                        # every cold bank pinned
+        self.setUp(engine)
+        code, body = self.demote(target_free_mib=4500)
+        self.assertEqual(code, 503, body)
+        self.assertFalse(body["ok"])
+        self.assertFalse(body["met_target"])
+        self.assertEqual(body["state"], "active")                                    # nothing moved: still whole
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (0, 45))
+        self.assertEqual(self.engine.live.count(False), 0)
+        self.assertIn("no bank came down", body["error"]["message"])
+        self.assertIn("45 of 45 banks still resident", body["error"]["message"])     # the refusal names the tally
+        self.assertEqual(self.chat()[0], 200)                                        # and the LLM is fine
+
+    def test_the_streamed_slots_go_only_when_the_banks_alone_fall_short(self):
+        self.tearDown()
+        engine = BankEngine(ByteTokenizer(), banks=45, bank_mib=128, free_mib=1913, drop_host=2, experts_per_bank=63)
+        engine.may_go = set(range(20))                                               # 25 banks are crossed by L2-only rows
+        self.setUp(engine)
+        code, body = self.demote(target_free_mib=4500, allow_pf_bypass=True)         # 2560 MiB short by 11 MiB
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["met_target"])
+        self.assertEqual(body["state"], "partial_l3")
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (20, 25))
+        self.assertFalse(body["l2_pf_active"])                                       # so the prompt path gave too
+        self.assertEqual(body["freed_vram_bytes"], (20 * 128 + 1780) * MIB)
+        self.assertEqual(body["free_after_mib"], 1913 + 20 * 128 + 1780)
+        code, body = self.promote(all=True)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["l2_pf_active"])                                        # the slots came back with it
+        self.assertEqual(body["state"], "active")
+        self.assertEqual(body["free_after_mib"], 1913)
+
     # ------------------------------------------------------------------ promote
     def test_promote_gives_the_whole_tier_back(self):
         self.demote(all=True)
@@ -453,6 +529,19 @@ class Http(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.promote(**bad)[0], 400, bad)
         self.assertEqual(self.engine.asks, [])
+
+    def test_a_whole_number_of_mib_written_as_a_float_is_still_a_whole_number(self):
+        """The client that serializes its ask as JSON writes 4500.0; the tier is banks, so a whole number of floats
+        is the same ask (the engine's control line only ever sees an int).  1.5 MiB stays a 400."""
+        self.assertEqual(self.demote(target_free_mib=4500.0)[0], 200)
+        self.assertEqual(self.engine.asks[-1][1], 4500)
+        self.assertIsInstance(self.engine.asks[-1][1], int)
+        self.assertEqual(self.demote(release_mib=256.0)[0], 200)
+        self.assertIsInstance(self.engine.asks[-1][2], int)
+        self.assertEqual(self.promote(restore_mib=1280.0)[0], 200)
+        self.assertIsInstance(self.engine.asks[-1][1], int)
+        self.assertEqual(self.engine.asks[-1][1], 1280)
+        self.assertEqual(self.demote(target_free_mib=4500.4)[0], 400)                # not a whole bank, not a ask
 
     def test_a_string_flag_a_null_and_no_body_at_all_are_understood(self):
         self.assertEqual(self.request("/v1/l2/promote", {})[0], 200)                # promote defaults to "all"

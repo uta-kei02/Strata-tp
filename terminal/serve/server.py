@@ -8407,7 +8407,14 @@ def make_handler(svc: Service):
                         v = req.get(key, default)
                         if v is None:                                   # null: nothing asked (a promote then means "all")
                             return None
-                        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                        if isinstance(v, bool) or isinstance(v, float):
+                            # a client that writes 4500.0 means 4500 whole MiB, so take the ask as a whole number;
+                            # 1.5 MiB is not a bank anyone can hand back, and a bool is not a size at all
+                            if isinstance(v, float) and v.is_integer():
+                                v = int(v)
+                            else:
+                                raise ValueError(f"{key}: a whole number of MiB (0 or more), or null")
+                        if not isinstance(v, int) or v < 0:
                             raise ValueError(f"{key}: a whole number of MiB (0 or more), or null")
                         return v
 

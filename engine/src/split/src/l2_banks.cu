@@ -224,11 +224,13 @@ bool map_bank(int dev, char* va, size_t bytes, std::string& why) {
 }
 #endif
 
-// The one lane this file cannot prove is exact: when host RAM will not take a bank's rows and there is no host copy
-// to fall back on, the row can still be re-read from the model's own GGUF on a worker that reads through the mapping.
-// That lane is opt-in (FNX_L2_DEMOTE_ALLOW_FILE=1) and approximate until the demand-load lane lands: a CPU worker
-// whose gate/up pointer is null skips the expert, so the token answers with the shared slot rather than with the row.
-bool allow_file_lane() { return env_int_safe("FNX_L2_DEMOTE_ALLOW_FILE", 0) != 0; }
+// The L4 lane: when host RAM will not take a bank's rows and no host copy is left, the row can still be re-read from
+// the model's own GGUF - which is what 2-5's unified demand-load policy asks for, so it is on by default
+// (FNX_L2_DEMOTE_ALLOW_FILE=0 shuts it and parks every missing copy in RAM instead). It stays the last lane a demote
+// reaches for, not the first: while a row is down with nothing parked, a CPU worker whose gate/up pointer is null
+// skips the expert and the token answers from the shared slot, so a demote takes this only once park has shown it
+// will not fit. Settle it in the pricing order below, not by a default that quietly trades answer quality for room.
+bool allow_file_lane() { return env_int_safe("FNX_L2_DEMOTE_ALLOW_FILE", 1) != 0; }
 
 // ------------------------------------------------------------------ what one row costs, and where the file keeps it
 //
@@ -383,35 +385,44 @@ std::vector<size_t> widths(const Model& m) {
 
 struct Lane {
     bool droppable = false;
-    size_t blk_bytes = 0;   // host bytes to hold for the cards whose copy this row no longer has
-    bool any_missing = false, all_missing = false;
+    size_t blk_bytes = 0;   // host bytes to park for the cards whose copy this row no longer has (0: clean, or none missing)
+    bool any_missing = false, all_missing = false, clean = false, one_shot = false;
 };
 
-Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i) {
+// Where one arena row answers once its bank is handed back. The policy is row_answer()'s; this is the thin adapter
+// that reads the cards' host tables and the file geometry. The row's widths come from row_span(), which has already
+// measured them for the bank maths - pricing them twice from two places is how the two drifted apart once.
+//
+// A missing host copy is not a reason to refuse: the demote writes the row down into a plain pageable block and
+// points the card's table inside it, so an expert FNX_L2_DROP_HOST dropped from RAM is exactly as droppable as one
+// whose copy is still there - and one sharing a first-tier slot with L1 is droppable too, because a bank hand-back
+// never touches the L1 slot (l2_dec's entry goes to 0 and the next token answers from L3).
+Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i, const size_t gs[NCARD], const size_t ds[NCARD],
+              bool file_lane) {
     Lane out;
     const int l = (int) (i / (size_t) NEXP);
     if (l < 0 || l >= NL) return out;
-    bool have = false, missing = false;
-    size_t need = 0;
+    std::vector<char> have_host((size_t) NCARD, 0), file_ok((size_t) NCARD, 0);
+    std::vector<size_t> slice((size_t) NCARD, 0);
     for (int t = 0; t < NCARD; ++t) {
         if ((size_t) t >= m.cards.size()) return out;
         const CardW& cw = m.cards[(size_t) t];
-        const bool here = i < cw.cpu_host_gu.size() && i < cw.cpu_host_dn.size() && cw.cpu_host_gu[i] != nullptr &&
-                          cw.cpu_host_dn[i] != nullptr;
-        if (here) {
-            have = true;
-            continue;
-        }
-        missing = true;
-        // no host copy: the only other answer is the file, and only when the row can be rebuilt from it exactly
-        if (!allow_file_lane() || !geo[(size_t) t * (size_t) NL + (size_t) l].ok) return out;
-        const FileGeo& fg = geo[(size_t) t * (size_t) NL + (size_t) l];
-        need += fg.gs + fg.ds;
+        have_host[(size_t) t] =
+            (i < cw.cpu_host_gu.size() && i < cw.cpu_host_dn.size() && cw.cpu_host_gu[i] != nullptr && cw.cpu_host_dn[i] != nullptr)
+                ? 1
+                : 0;
+        // no host copy: the other answer is the file, and only where the row can be rebuilt from it byte for byte
+        file_ok[(size_t) t] = geo[(size_t) t * (size_t) NL + (size_t) l].ok ? 1 : 0;
+        slice[(size_t) t] = gs[t] + ds[t];
     }
-    out.droppable = true;
-    out.any_missing = missing;
-    out.all_missing = missing && !have;
-    out.blk_bytes = need;
+    const RowAnswer ans = row_answer(have_host, slice, file_ok, file_lane);
+    out.droppable = ans.may_drop;
+    out.one_shot = ans.one_shot;
+    out.clean = ans.clean;
+    out.blk_bytes = ans.park_bytes;
+    for (int t = 0; t < NCARD; ++t)
+        if (!have_host[(size_t) t]) out.any_missing = true;
+    out.all_missing = out.one_shot;
     return out;
 }
 
@@ -588,9 +599,17 @@ void clamp_demote_room(l2::Ctx& c, const std::vector<Bank>& banks) {
 }
 
 // A held block belongs to this lease alone, but a card's host table may be pointing straight at it. Where the entry
-// ought to point while the block is held:
-inline const char* held_gu_of(const Victim& v, int t) { return v.block ? v.block + v.blk_of[t] : nullptr; }
-inline const char* held_dn_of(const Victim& v, int t) { return v.block ? held_gu_of(v, t) + v.gs[t] : nullptr; }
+// ought to point while the block is held. A card that never lost its copy was never redirected at all - its entry
+// still says its own host block - so answering "block + offset" for it would make give_back_entry() declare the
+// block somebody else's and park it in `stray_blocks` for the rest of the run.
+inline const char* held_gu_of(const Victim& v, int t) {
+    if (!v.miss[t]) return v.was_gu[t];
+    return v.block ? v.block + v.blk_of[t] : nullptr;
+}
+inline const char* held_dn_of(const Victim& v, int t) {
+    if (!v.miss[t]) return v.was_dn[t];
+    return v.block ? held_gu_of(v, t) + v.gs[t] : nullptr;
+}
 
 // Hand the entry back whenever it says our block or says nothing at all; a value someone else installed while we
 // were not looking stays, because that card no longer reads what we are holding. False: that happened, so the block
@@ -808,73 +827,164 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     std::vector<size_t> exp_off(nidx, 0), exp_bytes(nidx, 0), need(nidx, 0);
     std::vector<double> cold(nidx, 0.0);
     std::vector<char> droppable(nidx, 0);
+    // row_span() measured each card's slice for the bank maths; keep it, so pricing a row under two lanes cannot
+    // drift from the bytes the demote will actually copy down.
+    std::vector<size_t> row_gs(nidx * (size_t) NCARD, 0), row_ds(nidx * (size_t) NCARD, 0);
+    std::vector<char> measurable(nidx, 0);
+    long long resident_rows = 0, unmeasurable_rows = 0;
     for (size_t i = 0; i < nidx; ++i) {
         if (c.at[i] < 0) continue;
+        ++resident_rows;
         cold[i] = (double) c.at[i];
         size_t off = 0, bytes = 0;
         size_t pre[NCARD], gs[NCARD], ds[NCARD];
         if (!row_span(m, c, i, off, bytes, pre, gs, ds)) {
             exp_off[i] = (size_t) c.at[i];
             exp_bytes[i] = 1;   // resident but unmeasurable: pin its bank rather than guess
+            ++unmeasurable_rows;
             continue;
         }
         exp_off[i] = off;
         exp_bytes[i] = bytes;
-        const Lane lane = row_lane(m, geo, i);
-        droppable[i] = lane.droppable ? 1 : 0;
-        need[i] = lane.blk_bytes;
+        measurable[i] = 1;
+        for (int t = 0; t < NCARD; ++t) {
+            row_gs[i * (size_t) NCARD + (size_t) t] = gs[t];
+            row_ds[i * (size_t) NCARD + (size_t) t] = ds[t];
+        }
     }
+    auto lane_of = [&](size_t i, bool file_lane) {
+        const size_t base = i * (size_t) NCARD;
+        return row_lane(m, geo, i, row_gs.data() + base, row_ds.data() + base, file_lane);
+    };
+
+    // what the last pricing decided, so a refusal can name the real reason instead of a shrug
+    long long parked_rows = 0, clean_rows = 0;
+    size_t park_total = 0, priced_bytes = 0;
+    bool priced_file = false;
+    auto price_rows = [&](bool file_lane) {
+        parked_rows = clean_rows = 0;
+        park_total = priced_bytes = 0;
+        priced_file = file_lane;
+        for (size_t i = 0; i < nidx; ++i) {
+            droppable[i] = 0;
+            need[i] = 0;
+            if (!measurable[i]) continue;
+            const Lane lane = lane_of(i, file_lane);
+            droppable[i] = lane.droppable ? 1 : 0;
+            need[i] = lane.blk_bytes;
+            if (!lane.droppable) continue;
+            priced_bytes += exp_bytes[i];
+            if (lane.clean) {
+                ++clean_rows;
+                continue;
+            }
+            if (lane.blk_bytes) {
+                ++parked_rows;
+                park_total += lane.blk_bytes;
+            }
+        }
+    };
+    // which banks the last pricing left pinned, and how many could have gone
+    auto bank_tally = [&]() {
+        std::vector<char> pinned(s.banks.size(), 0);
+        for (size_t i = 0; i < nidx; ++i) {
+            if (!exp_bytes[i] || droppable[i]) continue;
+            for (int b : banks_of(s.banks, exp_off[i], exp_bytes[i])) pinned[(size_t) b] = 1;
+        }
+        long long resident_banks = 0, pinned_banks = 0;
+        for (const Bank& b : s.banks) {
+            if (!b.resident) continue;
+            ++resident_banks;
+            if (pinned[(size_t) b.id]) ++pinned_banks;
+        }
+        return std::to_string(pinned_banks) + " of " + std::to_string(resident_banks) + " resident banks pinned by a row" +
+               " with no L3 answer; rows: " + std::to_string(resident_rows) + " resident (" +
+               std::to_string(unmeasurable_rows) + " unmeasurable), " + std::to_string(parked_rows) + " would park " +
+               std::to_string(ceil_mib(park_total)) + " MiB of host RAM, " + std::to_string(clean_rows) +
+               " clean to the original file, " + std::to_string(priced_bytes / MIB) + " MiB of rows priced" +
+               (priced_file ? " with the L4 lane open" : " with the L4 lane shut") + "; MemAvailable " + std::to_string(mem_available_mib()) +
+               " MiB against a floor of " + std::to_string(ram_floor_mib()) + " MiB";
+    };
 
     const long long floor_mib = ram_floor_mib();
     const long long avail = mem_available_mib();
     const size_t tail = table_tail_bytes(m);
+    // The ask is an increment on what the tier already has; pick_banks() is told the absolute free level to reach.
+    // Handing it the increment was the second half of this bug: on a tier that came with 1913 MiB free, an ask of
+    // 2587 MiB (a 4500 MiB target) stopped the pick as soon as it had 674 MiB in hand - six banks, met_target false.
+    const size_t target_bytes = (size_t) (all ? 0 : free_before + ask) * MIB;
     bool ram_blocked = false, anything_considered = false;
     Sel best;
-    bool best_pf = false, best_credit = false, have_best = false;
+    bool best_pf = false, best_credit = false, best_file = false, have_best = false;
+    size_t best_room = 0;
 
-    // four ways to make room, from the least helpful to the most: the banks alone, then with the prompt path's
-    // streamed slots as well, then with the word tables' unlocked tail as well, then both. The first that the host
-    // can carry is taken, so a demote that needs no favours never asks for one.
-    for (int pass = 0; pass < 4 && !have_best; ++pass) {
-        const bool use_pf = (pass & 1) != 0, use_credit = (pass & 2) != 0;
-        if (use_pf && !(allow_pf_bypass && pf::stream_slots_active())) continue;
-        if (use_credit && !tail) continue;
-        const size_t head = use_pf ? pf::ctx().env_bytes : 0;
-        const size_t credit = use_credit ? tail : 0;
-        const int steps = all ? 1 : GUARD_STEPS;
-        for (int guard = 0; guard < steps && !have_best; ++guard) {
-            const long long ask_try = ask > (long long) guard * s.bank_bytes / (long long) MIB ? ask - (long long) guard * s.bank_bytes / (long long) MIB : 0;
-            const size_t w = all ? 0 : (size_t) ask_try * MIB;
-            if (!all && !w) break;
-            const Sel sel = pick_banks(s.banks, exp_off, exp_bytes, cold, droppable, w, (size_t) free_before * MIB + head, all);
-            if (sel.banks.empty()) break;
-            anything_considered = true;
-            size_t need_total = 0;
-            for (int e : sel.experts) need_total += need[(size_t) e];
-            // never trade VRAM room for an OOM: the bytes the missing copies cost have to fit above the floor
-            const bool fits = !need_total || avail < 0 || avail + (long long) (credit / MIB) - ceil_mib(need_total) >= floor_mib;
-            if (!fits) {
-                ram_blocked = true;
-                continue;
+    // Lanes, from the one that costs the answer nothing to the one that costs the answer something: price the rows
+    // with the L4 lane shut first, so every missing copy is parked in host RAM and the row keeps answering exactly.
+    // Only if no lane below that reaches the ask do the rows get priced again with the L4 lane open, where a row the
+    // original file can rebuild costs no RAM at all. A run that has the RAM therefore never silently loses an expert.
+    //
+    // Inside one pricing there are four ways to make room, from the least helpful to the most: the banks alone, then
+    // with the prompt path's streamed slots as well, then with the word tables' unlocked tail as well, then both. The
+    // first that the host can carry AND that reaches the ask wins, so a demote that needs no favours never asks for
+    // one. A pick that falls short is kept as a fallback and the search goes on: settling for the banks when the
+    // streamed slots would have reached the ask is how a partial demote got reported as a finished one.
+    for (int file_lane = 0; file_lane <= (allow_file_lane() ? 1 : 0) && !have_best; ++file_lane) {
+        price_rows(file_lane != 0);
+        for (int pass = 0; pass < 4 && !have_best; ++pass) {
+            const bool use_pf = (pass & 1) != 0, use_credit = (pass & 2) != 0;
+            if (use_pf && !(allow_pf_bypass && pf::stream_slots_active())) continue;
+            if (use_credit && !tail) continue;
+            const size_t head = use_pf ? pf::ctx().env_bytes : 0;
+            const size_t credit = use_credit ? tail : 0;
+            const int steps = all ? 1 : GUARD_STEPS;
+            for (int guard = 0; guard < steps && !have_best; ++guard) {
+                const long long ask_try = ask > (long long) guard * s.bank_bytes / (long long) MIB ? ask - (long long) guard * s.bank_bytes / (long long) MIB : 0;
+                const size_t w = all ? 0 : (size_t) (free_before + ask_try) * MIB;
+                if (!all && !w) break;
+                const Sel sel = pick_banks(s.banks, exp_off, exp_bytes, cold, droppable, w, (size_t) free_before * MIB + head, all);
+                // no bank to take: the streamed slots alone can still be the answer, and shrinking the ask will not
+                // make a pinned bank let go, so that one is evaluated here and the walk stops either way.
+                if (sel.banks.empty() && !use_pf) break;
+                size_t need_total = 0;
+                for (int e : sel.experts) need_total += need[(size_t) e];
+                // never trade VRAM room for an OOM: the bytes the missing copies cost have to fit above the floor
+                const bool fits = !need_total || avail < 0 || avail + (long long) (credit / MIB) - ceil_mib(need_total) >= floor_mib;
+                if (!fits) {
+                    ram_blocked = true;
+                    continue;
+                }
+                const size_t room = head + sel.freed_bytes;
+                const bool reaches = all || (size_t) free_before * MIB + room >= target_bytes;
+                if (reaches || room > best_room) {
+                    best = sel;
+                    best_pf = use_pf;
+                    best_credit = use_credit;
+                    best_file = file_lane != 0;
+                    best_room = room;
+                    anything_considered = true;
+                }
+                if (reaches) {
+                    have_best = true;
+                    break;
+                }
+                if (sel.banks.empty()) continue;
             }
-            best = sel;
-            best_pf = use_pf;
-            best_credit = use_credit;
-            have_best = true;
         }
     }
-    if (!have_best) {
-        if (!anything_considered) {
-            o.ok = o.met_target = true;
-            o.why = all ? "every bank that may go is already in L3" : "no bank is left to hand back";
-            if (!all) o.met_target = false;
-            s.last_demote_ms = o.took_ms = ms_since(t0);
-            return o;
+    if (!anything_considered || (best.banks.empty() && !best_pf)) {
+        // Nothing moved. A full demote that finds every bank already down is done; a partial ask that freed nothing
+        // is not - answering ok=true there is how a 4500 MiB request came back with 0 MiB and a smile.
+        const bool idempotent = all;
+        o.ok = o.met_target = idempotent;
+        if (idempotent) {
+            o.why = "every bank that may go is already in L3";
+        } else {
+            o.why = std::string(ram_blocked ? "host RAM will not take the bytes the cold banks hold: free host RAM, lower "
+                                             "FNX_L2_DEMOTE_RAM_FLOOR_MIB, or leave FNX_L2_DEMOTE_ALLOW_FILE=1 (on) so the cold "
+                                             "rows are dropped clean and read back from the original file"
+                                            : "no bank may go: every cold bank is crossed by a row with no L3 answer") +
+                    " (" + bank_tally() + ")";
         }
-        o.why = ram_blocked ? "host RAM will not take the bytes the cold banks hold (MemAvailable " +
-                                   std::to_string(avail) + " MiB, floor " + std::to_string(floor_mib) +
-                                   " MiB): free host RAM or accept FNX_L2_DEMOTE_ALLOW_FILE=1"
-                             : "no bank may go: every cold bank is crossed by a row with no L3 answer";
         s.last_demote_ms = o.took_ms = ms_since(t0);
         return o;
     }
@@ -884,6 +994,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     std::vector<Victim> victims;
     bool alloc_failed = false;
     size_t walk_need = 0;   // what the walk has asked malloc for so far, so the refusal can name the real number
+    long long clean_taken = 0;   // rows the demote dropped with nothing parked: they answer from the original file
     for (int i : best.experts) {
         Victim v;
         v.i = i;
@@ -896,8 +1007,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
         }
         v.off = off;
         v.bytes = bytes;
-        const Lane lane = row_lane(m, geo, (size_t) i);
-        bool have_any = false;
+        const Lane lane = lane_of((size_t) i, best_file);
         for (int t = 0; t < NCARD; ++t) {
             const CardW& cw = m.cards[(size_t) t];
             v.miss[t] = !(i < cw.cpu_host_gu.size() && i < cw.cpu_host_dn.size() && cw.cpu_host_gu[i] != nullptr &&
@@ -905,10 +1015,14 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
             v.row_pre[t] = pre[t];
             v.gs[t] = gs[t];
             v.ds[t] = ds[t];
-            if (!v.miss[t]) have_any = true;
+            // The one-shot copy writes the whole arena row into one block, so a card's slice lives inside that block
+            // where the arena keeps it. Left at 0, every card's host table pointed at card 0's slice and cards 1 and
+            // 2 answered a demoted row with somebody else's expert. The packed walk below overwrites these.
+            v.blk_of[t] = pre[t];
         }
-        v.one_shot = lane.any_missing && !have_any;
+        v.one_shot = lane.one_shot;
         v.need = lane.blk_bytes;
+        if (lane.clean) ++clean_taken;
         walk_need += v.one_shot ? bytes : v.need;
         if (v.need) {
             v.block = (char*) std::malloc(v.one_shot ? bytes : v.need);
@@ -1066,15 +1180,26 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
 
     const long long free_after = tier_free_mib(c.dev);
     o.free_after_mib = free_after;
-    o.ok = true;
     o.banks = (long long) unmap_count;
     o.experts = (long long) victims.size();
     o.freed_mib = (long long) (unmapped / MIB);
     o.ram_mib = (long long) ((s.ram_held + s.stray_held) / MIB);
     o.pf_bypassed = s.pf_down;
     o.met_target = all ? unmapped == best.freed_bytes : free_after >= free_before + ask;
+    // a partial ask that brought no bank down is a refusal even when the streamed slots gave room: the caller wants
+    // the arena smaller, and an ok here is how a 4500 MiB ask came back with 0 MiB of banks and a smile.
+    o.ok = all || o.met_target || unmap_count > 0;
+    if (!o.ok)
+        o.why = std::string("no bank came down: ") + bank_tally() +
+                (o.pf_bypassed ? "; only the prompt path's streamed slots gave room back" : "");
     if (!unwhy.empty()) o.why = unwhy;
+    else if (best_pf && best_file && clean_taken && o.met_target)
+        o.why = "the prompt path's streamed slots went with the cold banks, and " + std::to_string(clean_taken) +
+                " rows with no host copy went clean to the original file";
     else if (best_pf && o.met_target) o.why = "the prompt path's streamed slots went with the cold banks";
+    else if (best_file && clean_taken)
+        o.why = std::to_string(clean_taken) +
+                " rows with no host copy were dropped clean: they read back from the model file when they fire or on promote";
     else if (!relayout_ok) o.why = "a pick map would not follow the demote";
     s.last_demote_ms = o.took_ms = ms_since(t0);
     return o;

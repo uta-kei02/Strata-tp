@@ -152,6 +152,55 @@ inline Sel pick_banks(const std::vector<Bank>& banks, const std::vector<size_t>&
     return s;
 }
 
+// row_answer(): where one arena row's bytes will answer once its bank is handed back, and what that costs the host.
+//
+//   have_host[t]    this card's host copy is still there (FNX_L2_DROP_HOST never took it, or a lane left it)
+//   slice_bytes[t]  what this card's half of the row weighs in the arena. Zero means "not measurable": a row of
+//                   unknown width cannot be dropped at all, because the demote could not copy it down exactly.
+//   file_ok[t]      the original model file can rebuild this card's slice byte for byte (the L4 lane)
+//   allow_file      the caller accepts the L4 lane for this row
+//
+// Three answers exist, and the cheapest one that holds wins:
+//   - nothing is missing: the row already answers from host RAM, so losing the bank costs the host nothing;
+//   - park: the bank's bytes are written down into a plain pageable block the D2H step fills - exact, but it costs
+//     MemAvailable;
+//   - clean: with the file lane open and every missing slice rebuildable from it, nothing is parked at all - the
+//     row is dropped on the spot and read back out of its own GGUF when it fires again or when the promote puts
+//     the arena together. A CPU worker that misses while the row is down answers with the shared slot, so this
+//     lane is the last resort, not the first.
+//
+// `one_shot` is the walk's shortcut: no card has a copy left, so the whole arena row goes down in a single D2H and
+// each card's slice is addressed inside that block at its arena offset.
+struct RowAnswer {
+    bool may_drop = false;
+    bool one_shot = false;
+    bool clean = false;
+    size_t park_bytes = 0;
+};
+
+inline RowAnswer row_answer(const std::vector<char>& have_host, const std::vector<size_t>& slice_bytes,
+                            const std::vector<char>& file_ok, bool allow_file) {
+    RowAnswer out;
+    if (have_host.empty() || have_host.size() != slice_bytes.size()) return out;
+    for (size_t t = 0; t < slice_bytes.size(); ++t)
+        if (!slice_bytes[t]) return out;   // an unmeasurable slice pins its banks rather than guess at them
+    bool have = false, missing = false, file_all = true;
+    for (size_t t = 0; t < have_host.size(); ++t) {
+        if (have_host[t]) {
+            have = true;
+            continue;
+        }
+        missing = true;
+        if (t >= file_ok.size() || !file_ok[t]) file_all = false;
+        out.park_bytes += slice_bytes[t];
+    }
+    out.may_drop = true;
+    out.one_shot = missing && !have;
+    out.clean = missing && allow_file && file_all;
+    if (out.clean) out.park_bytes = 0;
+    return out;
+}
+
 }   // namespace banks
 }   // namespace l2
 }   // namespace fnx
