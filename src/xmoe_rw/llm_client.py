@@ -28,10 +28,12 @@ fall back to offline conditioning instead of crashing a generation run.
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
 import signal
+import sys
 import threading
 import time
 import urllib.error
@@ -475,6 +477,31 @@ def l2_demote(
     return call(endpoint(base, L2_DEMOTE_PATH), payload=payload, timeout=timeout)
 
 
+def free_device_memory() -> Dict[str, Any]:
+    """Give torch's cached blocks back, so a promote never races our own bytes.
+
+    A promote is a ``cudaMalloc`` on the server side: it only succeeds once this
+    process has actually let go of the card.  ``gc.collect()`` runs first because
+    the traceback of the exception that ends a drawing pass keeps the frames --
+    and every half-loaded core inside them -- alive, which is exactly how a real
+    run lost its promote after an out-of-memory UNet load.  ``torch`` is only
+    touched when it is already imported, so the LLM-only path stays import-free,
+    and a failing hook never costs a promote.
+    """
+    gc.collect()
+    cleared = False
+    torch_module = sys.modules.get("torch")
+    cuda = getattr(torch_module, "cuda", None) if torch_module is not None else None
+    if cuda is not None:
+        try:
+            if bool(cuda.is_available()):
+                cuda.empty_cache()
+                cleared = True
+        except Exception:  # pragma: no cover - defensive: the promote matters more
+            cleared = False
+    return {"collected": True, "empty_cache": bool(cleared)}
+
+
 def l2_promote(
     base_url: str,
     *,
@@ -484,8 +511,15 @@ def l2_promote(
     timeout: float = DEFAULT_TIMEOUT,
     retry_backoff: float = 0.5,
     transport: Optional[Callable[..., Dict[str, Any]]] = None,
+    free_memory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
-    """``POST /v1/l2/promote`` with bounded retries; last answer wins."""
+    """``POST /v1/l2/promote`` with bounded retries; last answer wins.
+
+    ``free_memory`` runs before the first attempt and again before every retry:
+    a card that was still holding the pass that just failed is the common reason
+    a first promote is refused, so retrying without letting go of it again would
+    just fail the same way.
+    """
     base = normalize_base_url(base_url)
     if not base:
         return {"ok": False, "status": 0, "body": None, "error": "llm url not set", "elapsed_ms": 0.0}
@@ -503,7 +537,14 @@ def l2_promote(
         "elapsed_ms": 0.0,
     }
     trail: List[Dict[str, Any]] = []
+    free_calls = 0
     for attempt in range(1, tries + 1):
+        if free_memory is not None:
+            try:
+                free_memory()
+                free_calls += 1
+            except Exception:  # pragma: no cover - a hook must not lose the promote
+                pass
         last = call(url, payload=payload, timeout=timeout)
         trail.append(
             {
@@ -521,6 +562,7 @@ def l2_promote(
     last = dict(last)
     last["attempts"] = trail
     last["attempt_count"] = len(trail)
+    last["free_memory_calls"] = int(free_calls)
     return last
 
 
@@ -761,6 +803,7 @@ class L2DemoteLease:
             attempts=self.promote_attempts,
             timeout=self.timeout,
             transport=self.transport,
+            free_memory=free_device_memory,
         )
         rec.promote_ms = round((time.monotonic() - started) * 1000.0, 3)
         rec.promote_attempts = int(answer.get("attempt_count") or 0)

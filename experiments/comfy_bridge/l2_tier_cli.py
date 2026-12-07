@@ -206,6 +206,21 @@ def make_lease(
 # --------------------------------------------------------------------------- #
 # block streaming
 # --------------------------------------------------------------------------- #
+def core_build_device(args: argparse.Namespace, device: Optional[str] = None) -> str:
+    """The device a core may be placed on in one shot.
+
+    ``--block-streaming`` owns the card at block granularity, so the core has to
+    arrive on the host: handing it ``device="cuda"`` would put the whole 4.78 GiB
+    UNet on the 5070 *before* the first window opens, which is the one moment the
+    window is guaranteed to overflow.  Without the flag the caller's device is
+    used unchanged, so the resident-core path keeps its old behaviour.
+    """
+    want = str(device if device is not None else getattr(args, "device", "cpu"))
+    if bool(getattr(args, "block_streaming", False)) and want.startswith("cuda"):
+        return "cpu"
+    return want
+
+
 def auto_window_bytes(descriptors: Any, prefetch: int) -> int:
     """Smallest window that can hold any contiguous ``prefetch + 1`` slice.
 
@@ -276,6 +291,13 @@ def open_residency(
         policy.register(desc.block_id, nbytes=int(desc.param_bytes), vision=True,
                         order=int(desc.order))
     unet.enable_block_streaming(controller)
+    registered_drops = {"blocks": 0, "bytes": 0}
+    if want_clean_drop:
+        # a clean-droppable core has no reason to sit in RAM either: sweep the
+        # blocks the window is not holding right now, so from this instant the
+        # only copy of every weight is the original checkpoint plus whatever the
+        # sliding window is running on the card
+        registered_drops = controller.drop_inactive()
     if scheduler is None:
         scheduler = J2CoProcessorScheduler()
     scheduler.track_residency(controller)
@@ -295,6 +317,10 @@ def open_residency(
         "clean_drop_requested": bool(
             clean_drop_requested(args) if clean_drop is None else clean_drop
         ),
+        "registered_drops": int(registered_drops["blocks"]),
+        "registered_drop_bytes": int(registered_drops["bytes"]),
+        "registered_drop_mib": round(int(registered_drops["bytes"]) / MIB, 3),
+        "core_build_device": core_build_device(args),
     }
     return controller, scheduler, registration
 

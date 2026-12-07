@@ -46,6 +46,7 @@ Exit codes: ``0`` pass, ``2`` arguments/refused, ``3`` low VRAM, ``5`` a stage f
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
@@ -493,7 +494,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog=TOOL,
         description="Continuous self-rewrite (RW) verification over one checkpoint.",
     )
-    parser.add_argument("--checkpoint", default="", help=f"SDXL checkpoint (or {I.DEFAULT_ENV})")
+    parser.add_argument(
+        "--checkpoint", default=os.environ.get(I.DEFAULT_ENV, ""),
+        help=f"SDXL checkpoint; defaults to ${I.DEFAULT_ENV}",
+    )
     parser.add_argument("--device", default="cpu", help="cpu or cuda[:n]")
     parser.add_argument(
         "--dtype", default="auto", choices=sorted(R.CORE_DTYPE_ALIASES),
@@ -620,7 +624,8 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
                 )
                 return {**report, "refused": True, "problems": [reason],
                         "free_vram_before_mib": free}, EXIT_LOW_VRAM
-            raw = args.checkpoint or ""
+            # same contract as generate_e2e_image: --checkpoint, else the knob
+            raw = str(args.checkpoint or os.environ.get(I.DEFAULT_ENV, ""))
             if not raw:
                 return {**report, "problems": [f"no checkpoint: pass --checkpoint or set {I.DEFAULT_ENV}"]}, EXIT_ARGS
             checkpoint = Path(raw)
@@ -854,7 +859,14 @@ def run(args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         return report, (EXIT_OK if report["ok"] else EXIT_VERIFY)
     finally:
         # the promote must run on every exit path, and only after the render
-        # bytes are back with the allocator
+        # bytes are back with the allocator: this frame is the one the traceback
+        # of a raised stage keeps alive, so the three cores are dropped here --
+        # references, then the allocator, then the banks go home to the LLM
+        handle = unet = interface = rig = None
+        handle_c = unet_c = interface_c = rig_c = None
+        out_after = ctx_after = flat_after = master = template = None
+        gc.collect()
+        U.release(args.device)
         if lease is not None:
             lease.release()
         if tier["runs"]:

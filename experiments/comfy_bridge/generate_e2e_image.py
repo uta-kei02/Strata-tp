@@ -54,6 +54,7 @@ Exit codes: ``0`` pass, ``2`` arguments/refused, ``3`` low VRAM,
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -739,12 +740,25 @@ def _run(
     step_peaks: List[Dict[str, Any]] = []
     handle = None
     interface = None
+    unet = None
+    controller = None
+    cond = None
+    vae = None
     draws: List[Dict[str, Any]] = []
     images: Dict[str, torch.Tensor] = {}
     latents_by_name: Dict[str, torch.Tensor] = {}
     try:
+        # --block-streaming must never see the whole core on the card, not even
+        # for an instant: it arrives on the host and only the running window is
+        # carried onto the device by the residency controller below
+        build_device = T.core_build_device(args)
+        if build_device != args.device:
+            report["notes"].append(
+                f"block-streaming: the core was built on {build_device}, so the {args.device} "
+                "view of it never exceeds the sliding window"
+            )
         handle = R.load_sdxl_unet_only(
-            checkpoint, header=header, device=args.device, dtype=core_dtype,
+            checkpoint, header=header, device=build_device, dtype=core_dtype,
             gradient_checkpointing=False,
         )
         unet = handle.model
@@ -869,8 +883,13 @@ def _run(
             del vae, images
             U.release(args.device)
     finally:
-        # ``handle`` / ``vae`` are already dropped inside the try on the happy path;
-        # this only guarantees the device is let go when a step raised.
+        # ``handle`` / ``vae`` are already dropped inside the try on the happy
+        # path; what is left here matters when a step *raised*: the traceback of
+        # that error keeps this frame alive, and with it the half-loaded core, so
+        # the references go first and only then the allocator.  Without this the
+        # lease would promote against a card still holding gigabytes.
+        unet = vae = cond = interface = handle = None
+        gc.collect()
         U.release(args.device)
 
     report["draws"] = draws

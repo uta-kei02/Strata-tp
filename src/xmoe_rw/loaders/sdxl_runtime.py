@@ -1814,17 +1814,23 @@ def load_sdxl_vae_only(
     reshapes = set(mapping.reshapes)
     rows: dict[str, torch.Tensor] = {}
     weight_bytes = 0
-    with safe_open(str(path), framework="pt") as handle:
-        for source, target in sorted(mapping.mapped.items()):
-            tensor = handle.get_tensor(source)
-            weight_bytes += tensor.numel() * tensor.element_size()
-            if source in reshapes:
-                rows[target] = tensor.reshape(int(tensor.shape[0]), int(tensor.shape[1])).to(
-                    device=device, dtype=dtype
-                )
-            else:
-                rows[target] = tensor.to(device=device, dtype=dtype)
-            del tensor
+    try:
+        with safe_open(str(path), framework="pt") as handle:
+            for source, target in sorted(mapping.mapped.items()):
+                tensor = handle.get_tensor(source)
+                weight_bytes += tensor.numel() * tensor.element_size()
+                if source in reshapes:
+                    rows[target] = tensor.reshape(int(tensor.shape[0]), int(tensor.shape[1])).to(
+                        device=device, dtype=dtype
+                    )
+                else:
+                    rows[target] = tensor.to(device=device, dtype=dtype)
+                del tensor
+    except BaseException:
+        # same rule as the UNet: a half-read core may not stay on the card just
+        # because the reader raised
+        rows.clear()
+        raise
     if backend == "mapping":
         return VaeHandle(
             backend="mapping",
@@ -1948,13 +1954,22 @@ def load_sdxl_unet_only(
     prefix = spec.prefix
     rows: dict[str, torch.Tensor] = {}
     weight_bytes = 0
-    with safe_open(str(path), framework="pt") as handle:
-        for name in unet_names:
-            tensor = handle.get_tensor(name)
-            weight_bytes += tensor.numel() * tensor.element_size()
-            rows[name[len(prefix):]] = tensor.to(device=device, dtype=dtype)
-            del tensor
-    model.load_state_dict(rows, strict=True, assign=True)
+    try:
+        with safe_open(str(path), framework="pt") as handle:
+            for name in unet_names:
+                tensor = handle.get_tensor(name)
+                weight_bytes += tensor.numel() * tensor.element_size()
+                rows[name[len(prefix):]] = tensor.to(device=device, dtype=dtype)
+                del tensor
+        model.load_state_dict(rows, strict=True, assign=True)
+    except BaseException:
+        # half a core is the largest thing on the card at this point (measured:
+        # 4.36 GiB of 4.78 GiB when the load ran out of room), and the traceback
+        # of the error about to travel keeps this frame -- ``rows`` included --
+        # alive, so the bytes only go back to the allocator if they are let go
+        # here, before the caller's lease starts promoting the L2 banks
+        rows.clear()
+        raise
     del rows
     if any(parameter.is_meta for parameter in model.parameters()):  # pragma: no cover
         raise RuntimeLoadError("UNet still holds meta parameters after loading")
@@ -3119,18 +3134,31 @@ class BlockResidencyController:
         tensors = list(module.parameters(recurse=True)) + list(module.buffers(recurse=True))
         return any(tensor.is_meta for tensor in tensors)
 
+    def _on_target(self, block_id: str) -> bool:
+        """Do this block's bytes sit on the card right now?"""
+        module = self._module(block_id)
+        if module is None:
+            return False
+        return any(
+            _same_device(tensor.device, self.target)
+            for tensor in list(module.parameters(recurse=True)) + list(module.buffers(recurse=True))
+        )
+
     def _clean_drop(self, block_id: str) -> int:
         """Release the resident copy: no stash, no spill file, 0 bytes to disk."""
         module = self._module(block_id)
         size = int(self.footprint.get(block_id, 0))
+        # which pool actually gets the bytes back: a block parked in host RAM
+        # frees RAM, not VRAM, even when the window's target is the card
+        from_card = self.target.type == "cuda" and self._on_target(block_id)
 
         def release(_row: Any) -> tuple[int, int]:
-            vram = size if self.target.type == "cuda" else 0
-            ram = size if self.target.type == "cpu" else 0
             if module is not None:
                 with torch.no_grad():
                     module.to("meta")
-            return vram, ram
+            if not from_card:
+                return 0, size
+            return size, 0
 
         self.l4.drop_to_l4(block_id, from_tier=self._l4_tier, release_callback=release)
         self.clean_drops += 1
@@ -3283,6 +3311,35 @@ class BlockResidencyController:
             self._retire(resident_id)
             moved += 1
         return moved
+
+    def drop_inactive(self) -> dict[str, int]:
+        """Clean-drop every block the window is not holding, in one sweep.
+
+        Called right after registration when the core arrived from the original
+        checkpoint: every byte is described by an :class:`L4SourceRef`, so the
+        host has no reason to keep a copy either -- the next firing re-reads it
+        from the file.  Blocks the page table cannot prove are immutable stay
+        put (they would have to be stashed, which is exactly what a clean drop
+        must never do).
+
+        The sweep runs under ``no_grad`` on purpose.  ``_droppable`` refuses
+        while a graph is live because an in-flight block's activations point at
+        its own weights; here nothing has run yet, so there is no graph to
+        strand -- and without this the registration sweep would silently drop
+        nothing and leave the whole core in host RAM.
+        """
+        blocks = 0
+        nbytes = 0
+        with torch.no_grad():
+            for desc in self.by_order:
+                block_id = desc.block_id
+                if block_id in self._resident or self._is_meta(block_id):
+                    continue
+                if not self._droppable(block_id):
+                    continue
+                nbytes += self._clean_drop(block_id)
+                blocks += 1
+        return {"blocks": blocks, "bytes": int(nbytes)}
 
     # -------------------------------------------------------------------- report
     def l1_intrusions(self) -> int:
