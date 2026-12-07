@@ -52,6 +52,26 @@ const Ctx& ctx();
 // the prompt path asks this before it changes anything
 bool use();
 
+// The streamed-expert slots are the prompt path's second allocation: one envelope (env_bytes, cut into npipe slots
+// by split_slots) that sits on the tier next to the arena. FNX_L2_BANK_MIB's demotion (l2_banks.cu) is asked for
+// MiB, and leaving those slots mapped while it works means the borrower gets less room than it named - so a demote
+// that needs them hands them back here, and the pass that follows runs the ordinary 2080 Ti + host L3 prefill for
+// the streamed experts (plan() with slot_bytes == 0 is exactly the shape prefill.cu:1542 already takes when the tier
+// dropped its host copies). A run with FNX_L2_PF=2, or one whose envelope never fit, never had slots: for it free
+// is a no-op and restore is already satisfied.
+//
+// free keeps env_bytes (the size to ask for again) and takes the slots and the envelope off the card; restore takes
+// what the card will give back and re-cuts it, halving before refusing. Both switch to the tier themselves.
+void free_stream_slots();
+
+// true when the slots are back. False only when the card would not give the memory again: the pass keeps running,
+// just without streaming, and the bank lease reports it so a caller can retry the promote later.
+bool restore_stream_slots();
+
+// are the streamed slots holding tier memory right now? (status() reports it; a demote that asked for room and left
+// these in place freed less than it named.)
+bool stream_slots_active();
+
 // the tier's buffers, sized for a chunk of max_rows (Engine::pf_c_). Never throws: every failure leaves the tier out
 // of the prompt path with one line, the pass then exactly what it was without M2b-1
 void setup(Model& m, int max_rows);

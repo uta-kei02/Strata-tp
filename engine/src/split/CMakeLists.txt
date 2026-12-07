@@ -97,6 +97,7 @@ set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
   ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu
+  ${_sp}/src/l2_banks.cu
   ${_sp}/src/dyn_draft.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
@@ -111,6 +112,9 @@ set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu
     ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu ${_sp}/src/dyn_draft.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
+  # l2_banks.cu is HIP-ready by construction: the driver API sits behind driver_ready(), which is false here, so a
+  # HIP run keeps the plain single-allocation arena and a demote simply refuses with one line.
+  set_source_files_properties(${_sp}/src/l2_banks.cu PROPERTIES LANGUAGE HIP)
 endif()
 # kernels.cu is compiled in nine parts (FNX_KPART), each with its share of the launchers, so the build runs in parallel
 set(_sp_kparts "")
@@ -223,7 +227,7 @@ endif()
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
 if(STRATA_BUILD_TESTS)
   set(_n0 ${_sp_multi_card})
-  foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test)
+  foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test l2_bank_pick_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)

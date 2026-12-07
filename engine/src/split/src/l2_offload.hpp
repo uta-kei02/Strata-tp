@@ -296,6 +296,11 @@ struct Ctx {
 
 const Ctx& ctx();
 
+// the same table, writable. at[] is what says where an expert's bytes are, and outside setup() / preplan() only
+// one thing else may move a row: FNX_L2_BANK_MIB's demote and promote (l2_banks.cu), which take a bank's rows out
+// of the arena and bring them back between two windows. Everything else reads.
+Ctx& ctx_mutable();
+
 // takes the requested card, fills it, checks it and prints one line (off: none). Never throws: every refusal leaves
 // the tier off and the run on the old path, because losing the spare card must not stop a server that works without it
 void setup(Model& m);

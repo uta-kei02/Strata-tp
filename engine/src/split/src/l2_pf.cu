@@ -485,6 +485,69 @@ bool use() {
     return s.ok;
 }
 
+// A bank demotion (l2_banks.cu) borrows the tier's MiB while the LLM keeps answering. These three are the door it
+// uses for the streamed slots, which are the second-biggest thing the prompt path holds on the card. Nothing here
+// turns the tier off: s.ok stays as it is, and with slot_bytes back to 0 plan() takes only the arena's experts, so
+// the next pass is the shape prefill.cu:1542 already runs when the tier has dropped its host copies.
+void free_stream_slots() {
+    S& s = g();
+    if (!s.ok || !s.env) return;   // no slots, or the pass path is off entirely: there is nothing to borrow
+    DevGuard on_tier(s.dev);
+    if (!on_tier.ok) return;
+    // a pass leaves its work on these three streams and prefill drains them before it returns, but a lease cannot
+    // assume that from outside: wait, then free. env_bytes stays as it was - it is the size restore asks for again.
+    cudaStreamSynchronize(s.s5);
+    cudaStreamSynchronize(s.sc);
+    if (s.sx != cudaStream_t()) cudaStreamSynchronize(s.sx);
+    if (cudaFree(s.env) != cudaSuccess) return;   // gave nothing back: leave the slots mapped and running
+    s.env = nullptr;
+    for (char*& p : s.slot) p = nullptr;
+    s.slot_bytes = 0;
+    s.stream = false;
+    Ctx& c = const_cast<Ctx&>(ctx());
+    c.stream = false;
+    c.slot_bytes = 0;
+}
+
+bool restore_stream_slots() {
+    S& s = g();
+    if (!s.ok) return false;
+    if (s.env) return true;
+    if (!s.env_bytes) return true;   // this run never had a slot envelope (FNX_L2_PF=2, or none fitted at setup)
+    DevGuard on_tier(s.dev);
+    if (!on_tier.ok) return false;
+    char* env = nullptr;
+    size_t got = 0;
+    for (size_t n = s.env_bytes; n >= 2 * MIB && !env; n /= 2)
+        if (cudaMalloc((void**) &env, n) == cudaSuccess) {
+            got = n;
+            break;
+        } else
+            env = nullptr;
+    if (!env) return false;   // the card is still borrowed: the slots stay off, the pass runs, a retry can come
+    s.env = env;
+    s.env_bytes = got;
+    split_slots(s, 0);   // the first cut again; the next pass recuts by what its widest layer really streams
+    if (!s.slot[0]) {
+        cudaFree(s.env);
+        s.env = nullptr;
+        s.slot_bytes = 0;
+        return false;
+    }
+    s.stream = true;
+    Ctx& c = const_cast<Ctx&>(ctx());
+    c.stream = true;
+    c.slot_bytes = s.slot_bytes;
+    c.env_bytes = s.env_bytes;
+    c.npipe = s.npipe;
+    return true;
+}
+
+bool stream_slots_active() {
+    const S& s = g();
+    return s.ok && s.env != nullptr;
+}
+
 void setup(Model& m, int max_rows) {
     Ctx& c = const_cast<Ctx&>(ctx());
     S& s = g();

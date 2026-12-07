@@ -5,6 +5,7 @@
 #include "model.hpp"
 #include "../../tpopt/tp_opt.hpp"
 #include "l2_dec.hpp"
+#include "l2_banks.hpp"
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
 
@@ -305,6 +306,9 @@ Ctx& shared() {
 }
 
 const Ctx& ctx() { return shared(); }
+
+// the tier's one table, writable (see l2_offload.hpp): the bank demotion moves rows through it at a window boundary
+Ctx& ctx_mutable() { return shared(); }
 
 // FNX_L2_DIRECT_LOAD's plan, kept next to the tier it describes so setup() and the loader read one table and not two.
 // It is a process singleton for the same reason the tier is: the loader runs on its own thread and setup() runs after
@@ -1839,8 +1843,7 @@ void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std
         pp.ok = false;
         pp.why = text;
         if (pp.arena) {
-            cudaFree(pp.arena);
-            pp.arena = nullptr;
+            banks::free_arena(pp.arena);   // a banked arena gives back its range too; a plain one is one cudaFree
         }
         pp.arena_bytes = 0;
         back();
@@ -1932,9 +1935,15 @@ void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std
     // half the ask until the card takes it, exactly as setup() halves: a desktop that grew into the free memory costs
     // the tier, never the run.
     size_t want = (size_t) (arena_gib * GIB);
-    while (want >= (size_t) (2.0 * GIB) && cudaMalloc((void**) &pp.arena, want) != cudaSuccess) want /= 2;
-    if (!pp.arena)
-        return nope("no allocation of 2 GiB or more fits on it (free " + std::to_string((long long) pp.free_gib) + " GiB)");
+    {
+        std::string rwhy;
+        if (!banks::reserve(&pp.arena, &want, pp.dev, rwhy))
+            return nope(rwhy.empty() ? "no allocation of 2 GiB or more fits on it (free " +
+                                            std::to_string((long long) pp.free_gib) + " GiB)"
+                                     : rwhy);
+        if (!rwhy.empty())
+            std::fprintf(stderr, "fnx: l2: card %d FNX_L2_BANK_MIB: %s\n", pp.dev, rwhy.c_str());
+    }
     pp.arena_bytes = want;
     pp.gib = (double) want / GIB;
 
@@ -2001,8 +2010,7 @@ void setup(Model& m) {
         c.why = why;
         c.stage_bytes = 0;   // nothing was reserved: an off tier must not leave a slot ask behind for l2_pf to spend
         if (c.arena) {
-            cudaFree(c.arena);
-            c.arena = nullptr;
+            banks::free_arena(c.arena);
             c.bytes = 0;
         }
         back();
@@ -2059,8 +2067,7 @@ void setup(Model& m) {
         if (pp.asked && pp.ok && !take) {
             std::fprintf(stderr, "fnx: l2: card %d FNX_L2_DIRECT_LOAD off: the tensor-parallel cards moved after the plan was made\n",
                          c.dev);
-            cudaFree(pp.arena);
-            pp.arena = nullptr;
+            banks::free_arena(pp.arena);
             pp.arena_bytes = 0;
             pp.ok = false;
         }
@@ -2086,8 +2093,7 @@ void setup(Model& m) {
             // that never reached it leaves the arena exactly as cudaMalloc left it) would otherwise sit on the tier
             // while the normal fill below cudaMallocs a second one - up to a whole envelope stranded there.
             if (pp.arena) {
-                cudaFree(pp.arena);
-                pp.arena = nullptr;
+                banks::free_arena(pp.arena);
                 pp.arena_bytes = 0;
             }
             pp.ok = false;
@@ -2219,8 +2225,15 @@ void setup(Model& m) {
 
     // half the ask until the card takes it: a desktop that grew into the free memory costs the tier, never the run
     size_t want = (size_t) (arena_gib * GIB);   // cap_env, less the streamed slots reserved just above
-    while (want >= (size_t) (2.0 * GIB) && cudaMalloc((void**) &c.arena, want) != cudaSuccess) want /= 2;
-    if (!c.arena) return off("no allocation of 2 GiB or more fits on it (free " + std::to_string((long long) c.free_gib) + " GiB)");
+    {
+        std::string rwhy;
+        if (!banks::reserve(&c.arena, &want, c.dev, rwhy))
+            return off(rwhy.empty() ? "no allocation of 2 GiB or more fits on it (free " +
+                                         std::to_string((long long) c.free_gib) + " GiB)"
+                                    : rwhy);
+        if (!rwhy.empty())
+            std::fprintf(stderr, "fnx: l2: card %d FNX_L2_BANK_MIB: %s\n", c.dev, rwhy.c_str());
+    }
     c.bytes = want;
     c.gib = (double) want / GIB;
 

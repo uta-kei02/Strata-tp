@@ -1,0 +1,1344 @@
+//  FNX_L2_BANK_MIB in force: banks the tier hands back one at a time, and takes again, while the LLM keeps answering.
+//
+//  A draw on the spare card (Experiment #1: an Illustrious UNet, an RW pass) asks for MiB, not for "the tier on or
+//  off". One cudaMalloc for the arena can only answer the second question, so the arena is laid out as N banks cut
+//  from one reserved address range with CUDA's virtual memory API. A bank's physical memory goes back to the card on
+//  its own (cuMemUnmap + cuMemRelease) while the range stays reserved: every pointer anyone ever copied out of the
+//  arena stays inside a live range, l2_dec's map device pointer never moves, and the decode CUDA Graphs are never
+//  rebuilt. The rows whose bank went answer from L3 - the host copy FNX_L2_DROP_HOST left in place, or the model's
+//  own GGUF read again - so the tokens keep flowing over L1 plus L3 the whole time the borrower has the card.
+//
+//  The L4 policy in one sentence: a demote writes no spill file and never trusts anonymous swap. Weights this run
+//  did not change are clean-dropped and demand-loaded from the file they came from; the bytes an RW pass did change
+//  never live in a bank at all, so nothing here can lose them.
+//
+//  FNX_L2_BANK_MIB=0 - the default - means this file does nothing: reserve() runs the old halving loop and returns,
+//  the arena is one allocation exactly as it has always been, and a demote refuses with one line. Nothing about
+//  L2_PF / L2_DEC / L2_DROP_HOST / L2_2Q changes for a run that did not ask for banks.
+#include "l2_banks.hpp"
+
+#include "model.hpp"
+#include "env.hpp"
+#include "gguf.hpp"
+#include "l2_bank_pick.hpp"
+#include "l2_dec.hpp"
+#include "l2_offload.hpp"
+#include "l2_pf.hpp"
+
+#include <cuda_runtime.h>
+#if !FNX_HIP
+#include <cuda.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace fnx {
+namespace l2 {
+namespace banks {
+
+namespace {
+
+constexpr size_t MIB = 1u << 20;
+constexpr size_t MIN_ARENA = (size_t) 2048 * MIB;   // setup() halves down to 2 GiB before it gives up
+constexpr long long RAM_FLOOR_DEF_MIB = 2048;
+constexpr int DRAIN_TRIES = 25;   // the re-lay's patience, mirrored from l2_offload.cu:3146-3157
+constexpr int GUARD_STEPS = 8;    // a pick that lands just short of the ask costs one extra bank, tried a few times
+
+// env.hpp throws on a garbage value on purpose; here a bad knob must read as "off", never stop a working server.
+long long env_int_safe(const char* name, long long def) {
+    try {
+        return env_int(name, def);
+    } catch (...) {
+        return def;
+    }
+}
+
+double ms_since(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+long long ceil_mib(size_t bytes) {
+    return (long long) ((bytes + MIB - 1) / MIB);
+}
+
+// what the kernel says it can still hand out, in MiB; -1 when /proc/meminfo will not say. Host RAM is the scarcer
+// side of this trade (61 GiB for the L1 split, the KV cache, and often FNX_MLOCK_AFTER_DROP tables too), so a demote
+// that would buy VRAM room with an OOM has to see the number before it commits.
+long long mem_available_mib() {
+    std::ifstream in("/proc/meminfo");
+    if (!in) return -1;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.compare(0, 13, "MemAvailable:") != 0) continue;
+        const long long kb = std::strtoll(line.c_str() + 13, nullptr, 10);
+        return kb > 0 ? kb / 1024 : -1;
+    }
+    return -1;
+}
+
+// One card for the length of a block. l2_offload.cu and l2_dec.cu each keep their own guard for the same job; the
+// device only goes back when the switch worked, so a failed switch cannot leave the caller on the wrong card.
+struct OnDevice {
+    int prev = 0;
+    bool ok = false;
+    explicit OnDevice(int d) {
+        if (cudaGetDevice(&prev) != cudaSuccess) prev = d;
+        ok = cudaSetDevice(d) == cudaSuccess;
+    }
+    ~OnDevice() {
+        if (ok) cudaSetDevice(prev);
+    }
+    OnDevice(const OnDevice&) = delete;
+    OnDevice& operator=(const OnDevice&) = delete;
+};
+
+long long tier_free_mib(int dev) {
+    OnDevice on(dev);
+    if (!on.ok) return 0;
+    size_t free_b = 0, total = 0;
+    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) return 0;
+    return (long long) (free_b / MIB);
+}
+
+// ------------------------------------------------------------------ CUDA's virtual memory API
+//
+// One reserved address range, one physical allocation per bank. Unmapping a bank returns its memory to the driver
+// while the addresses stay ours, so a pointer that still names a hole is a legal address (nothing but a read would
+// fault on it) rather than a dangling one - which is what lets the CUDA Graphs and l2_dec's map go unbuilt.
+#if !FNX_HIP
+bool cu_ok(CUresult r, const char* what, std::string& why) {
+    if (r == CUDA_SUCCESS) return true;
+    const char* s = nullptr;
+    cuGetErrorString(r, &s);
+    why = std::string(what) + ": " + (s ? s : "unknown error");
+    return false;
+}
+
+bool driver_ready(std::string& why) {
+    const CUresult r = cuInit(0);
+    // CUDA 13 counts initialisations, so calling it again after the engine has come up just succeeds (store.cpp:87)
+    if (r == CUDA_SUCCESS) return true;
+    return cu_ok(r, "cuInit", why);
+}
+
+size_t alloc_granularity(int dev, std::string& why) {
+    CUdevice d = 0;
+    if (!cu_ok(cuDeviceGet(&d, dev), "cuDeviceGet", why)) return 0;
+    CUmemAllocationProp p{};
+    p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    p.location.id = dev;
+    size_t gran = 0;
+    if (!cu_ok(cuMemGetAllocationGranularity(&gran, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity", why)) return 0;
+    return gran;
+}
+
+bool reserve_range(int dev, size_t bytes, uintptr_t& va, std::string& why) {
+    (void) dev;
+    CUdeviceptr got = 0;
+    if (!cu_ok(cuMemAddressReserve(&got, bytes, 0, 0, 0), "cuMemAddressReserve", why)) return false;
+    va = (uintptr_t) got;
+    return true;
+}
+
+void release_range(uintptr_t va, size_t bytes) { (void) cuMemAddressFree((CUdeviceptr) va, bytes); }
+
+bool unmap_bank(char* va, size_t bytes, std::string& why) {
+    if (!cu_ok(cuMemUnmap((CUdeviceptr) va, bytes), "cuMemUnmap", why)) return false;
+    return true;
+}
+
+bool map_bank(int dev, char* va, size_t bytes, std::string& why) {
+    CUmemAllocationProp p{};
+    p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    p.location.id = dev;
+    CUmemGenericAllocationHandle h = 0;
+    if (!cu_ok(cuMemCreate(&h, bytes, &p, 0), "cuMemCreate", why)) return false;
+    if (!cu_ok(cuMemMap((CUdeviceptr) va, bytes, 0, h, 0), "cuMemMap", why)) {
+        (void) cuMemRelease(h);
+        return false;
+    }
+    (void) cuMemRelease(h);   // the mapping holds the memory; the handle was only ever a receipt
+    CUmemAccessDesc d{};
+    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    d.location.id = dev;
+    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (!cu_ok(cuMemSetAccess((CUdeviceptr) va, bytes, &d, 1), "cuMemSetAccess", why)) {
+        std::string ignored;
+        (void) unmap_bank(va, bytes, ignored);
+        return false;
+    }
+    return true;
+}
+#else
+// The HIP build has no CUDA driver API here. Every helper is still defined so the one call site below compiles the
+// same either way; driver_ready() is the gate, and a HIP run simply keeps its single cudaMalloc arena.
+bool driver_ready(std::string& why) {
+    why = "not built on HIP";
+    return false;
+}
+size_t alloc_granularity(int dev, std::string& why) {
+    (void) dev;
+    (void) why;
+    return 0;
+}
+bool reserve_range(int dev, size_t bytes, uintptr_t& va, std::string& why) {
+    (void) dev;
+    (void) bytes;
+    (void) va;
+    why = "not built on HIP";
+    return false;
+}
+void release_range(uintptr_t va, size_t bytes) {
+    (void) va;
+    (void) bytes;
+}
+bool unmap_bank(char* va, size_t bytes, std::string& why) {
+    (void) va;
+    (void) bytes;
+    (void) why;
+    return true;
+}
+bool map_bank(int dev, char* va, size_t bytes, std::string& why) {
+    (void) dev;
+    (void) va;
+    (void) bytes;
+    why = "not built on HIP";
+    return false;
+}
+#endif
+
+// The one lane this file cannot prove is exact: when host RAM will not take a bank's rows and there is no host copy
+// to fall back on, the row can still be re-read from the model's own GGUF on a worker that reads through the mapping.
+// That lane is opt-in (FNX_L2_DEMOTE_ALLOW_FILE=1) and approximate until the demand-load lane lands: a CPU worker
+// whose gate/up pointer is null skips the expert, so the token answers with the shared slot rather than with the row.
+bool allow_file_lane() { return env_int_safe("FNX_L2_DEMOTE_ALLOW_FILE", 0) != 0; }
+
+// ------------------------------------------------------------------ what one row costs, and where the file keeps it
+//
+// A bank's rows have to answer somewhere. Two answers exist: the page-locked host block FNX_L2_DROP_HOST left (or
+// never took away), and this - the model's own GGUF, sliced into the arena's row layout the same way the loader
+// sliced it into the host block (model.cpp's expert_rows2 / expert_cols). Geometry is checked once per (card, layer)
+// and a geometry that does not match the arena's row exactly is not usable at all: a byte short is a wrong answer.
+struct FileGeo {
+    bool ok = false;
+    int t = -1, l = -1;
+    const Tensor* tg = nullptr;
+    const Tensor* tu = nullptr;
+    const Tensor* td = nullptr;
+    size_t rb_gu = 0, half = 0, gs = 0, ds = 0;        // the arena row's two halves
+    size_t src_mat_gu = 0, rb_dn = 0, src_row_dn = 0, src_mat_dn = 0;
+    int r0 = 0, r1 = 0, b0 = 0, b1 = 0, ti_bytes = 0;
+    int64_t n_out = 0;
+};
+
+FileGeo file_geo(const Model& m, int t, int l) {
+    FileGeo fg;
+    fg.t = t;
+    fg.l = l;
+    if (t < 0 || t >= NCARD || l < 0 || l >= NL) return fg;
+    if ((size_t) t >= m.cards.size()) return fg;
+    const CardW& cw = m.cards[(size_t) t];
+    const int p = cw.ec.pool_of[l];
+    if (p < 0 || p >= EC_POOLS) return fg;
+    const size_t slot = cw.ec.slot_bytes[p];
+    if (!slot) return fg;
+    const size_t gs = cw.ec.dn_off[p];
+    const size_t ds = slot - gs;
+    if (gs == 0 || ds == 0) return fg;
+    // the reader slices by whole 32-value blocks, exactly as load_card did
+    if (cw.ff0 <= 0 || cw.ff1 <= cw.ff0 || cw.ff0 % 32 != 0 || cw.ff1 % 32 != 0) return fg;
+    const std::string base = "blk." + std::to_string(l) + ".";
+    const Tensor* tg = m.g.find(base + "ffn_gate_exps.weight");
+    const Tensor* tu = m.g.find(base + "ffn_up_exps.weight");
+    const Tensor* td = m.g.find(base + "ffn_down_exps.weight");
+    if (!tg || !tu || !td) return fg;
+    if (tg->type != tu->type || tg->ne[0] != tu->ne[0] || tg->ne[2] != tu->ne[2]) return fg;
+    if (td->ne[2] != tg->ne[2] || tg->ne[2] < NEXP) return fg;
+    size_t rb_gu = 0, ti_bytes = 0;
+    int ti_block = 0;
+    try {
+        rb_gu = tg->row_bytes();
+        ti_bytes = type_info(td->type).bytes;
+        ti_block = type_info(td->type).block;
+    } catch (...) {
+        return fg;
+    }
+    if (!rb_gu || !ti_bytes || ti_block != 32) return fg;   // expert_cols slices by 32-value blocks
+    if (tg->ne[1] <= 0 || cw.ff1 > tg->ne[1]) return fg;
+    const int r0 = cw.ff0, r1 = cw.ff1, b0 = cw.ff0 / 32, b1 = cw.ff1 / 32;
+    const size_t half = (size_t) (r1 - r0) * rb_gu;
+    const size_t gu = 2 * half;
+    const size_t rb_dn = (size_t) (b1 - b0) * ti_bytes;
+    if (!half || !rb_dn) return fg;
+    const int64_t n_out = td->ne[1];
+    const size_t dn = (size_t) n_out * rb_dn;
+    // the row this file can produce must be the row the arena holds, byte for byte, or the answer is a different expert
+    if (gu != gs || dn != ds) return fg;
+    if (gu != cw.L[(size_t) l].gu_e_stride || dn != cw.L[(size_t) l].down_e_stride) return fg;
+    if ((size_t) b1 * ti_bytes > td->row_bytes()) return fg;
+    // every byte the copy below would read has to be inside the mapping
+    const size_t gu_last = (size_t) (tg->ne[2] - 1) * (size_t) tg->ne[1] * rb_gu + (size_t) r1 * rb_gu;
+    if (gu_last > tg->nbytes || gu_last > tu->nbytes) return fg;
+    const size_t dn_last = (size_t) (td->ne[2] - 1) * (size_t) td->ne[1] * td->row_bytes() + (size_t) n_out * td->row_bytes();
+    if (dn_last > td->nbytes) return fg;
+    fg.ok = true;
+    fg.tg = tg;
+    fg.tu = tu;
+    fg.td = td;
+    fg.rb_gu = rb_gu;
+    fg.half = half;
+    fg.gs = gs;
+    fg.ds = ds;
+    fg.src_mat_gu = (size_t) tg->ne[1] * rb_gu;
+    fg.rb_dn = rb_dn;
+    fg.src_row_dn = td->row_bytes();
+    fg.src_mat_dn = (size_t) td->ne[1] * fg.src_row_dn;
+    fg.r0 = r0;
+    fg.r1 = r1;
+    fg.b0 = b0;
+    fg.b1 = b1;
+    fg.ti_bytes = ti_bytes;
+    fg.n_out = n_out;
+    return fg;
+}
+
+// expert `e` of this (card, layer), straight out of the mapping into one arena row (gate|up, then down)
+bool fill_from_file(const FileGeo& fg, int e, char* dst) {
+    if (!fg.ok || e < 0 || (int64_t) e >= fg.tg->ne[2]) return false;
+    const uint8_t* g_src = fg.tg->data + (size_t) e * fg.src_mat_gu + (size_t) fg.r0 * fg.rb_gu;
+    const uint8_t* u_src = fg.tu->data + (size_t) e * fg.src_mat_gu + (size_t) fg.r0 * fg.rb_gu;
+    std::memcpy(dst, g_src, fg.half);
+    std::memcpy(dst + fg.half, u_src, fg.half);
+    for (int64_t r = 0; r < fg.n_out; ++r)
+        std::memcpy(dst + fg.gs + (size_t) r * fg.rb_dn,
+                    fg.td->data + (size_t) e * fg.src_mat_dn + (size_t) r * fg.src_row_dn + (size_t) fg.b0 * fg.ti_bytes,
+                    fg.rb_dn);
+    return true;
+}
+
+// one arena row: where it sits and how wide it is, with each card's slice offsets (setup() laid these end to end,
+// l2_offload.cu:2253-2266, so the row is contiguous and a card's slice starts at off + pre[t])
+bool row_span(const Model& m, const l2::Ctx& c, size_t i, size_t& off, size_t& bytes, size_t pre[NCARD], size_t gs[NCARD],
+              size_t ds[NCARD]) {
+    off = 0;
+    bytes = 0;
+    const int l = (int) (i / (size_t) NEXP);
+    if (l < 0 || l >= NL) return false;
+    size_t run = 0;
+    for (int t = 0; t < NCARD; ++t) {
+        if ((size_t) t >= m.cards.size()) return false;
+        const CardW& cw = m.cards[(size_t) t];
+        const int p = cw.ec.pool_of[l];
+        if (p < 0 || p >= EC_POOLS) return false;
+        const size_t slot = cw.ec.slot_bytes[p];
+        if (!slot) return false;
+        pre[t] = run;
+        gs[t] = cw.ec.dn_off[p];
+        ds[t] = slot - gs[t];
+        run += slot;
+    }
+    if (!run || i >= c.at.size() || c.at[i] < 0) return false;
+    off = (size_t) c.at[i];
+    bytes = run;
+    return true;
+}
+
+// one layer's row width, so an overlap check can measure a row it was not handed
+std::vector<size_t> widths(const Model& m) {
+    std::vector<size_t> w((size_t) NL, 0);
+    for (int l = 0; l < NL; ++l) {
+        size_t run = 0;
+        bool good = true;
+        for (int t = 0; t < NCARD && good; ++t) {
+            if ((size_t) t >= m.cards.size()) {
+                good = false;
+                break;
+            }
+            const CardW& cw = m.cards[(size_t) t];
+            const int p = cw.ec.pool_of[l];
+            if (p < 0 || p >= EC_POOLS || !cw.ec.slot_bytes[p]) good = false;
+            else run += cw.ec.slot_bytes[p];
+        }
+        w[(size_t) l] = good ? run : 0;
+    }
+    return w;
+}
+
+struct Lane {
+    bool droppable = false;
+    size_t blk_bytes = 0;   // host bytes to hold for the cards whose copy this row no longer has
+    bool any_missing = false, all_missing = false;
+};
+
+Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i) {
+    Lane out;
+    const int l = (int) (i / (size_t) NEXP);
+    if (l < 0 || l >= NL) return out;
+    bool have = false, missing = false;
+    size_t need = 0;
+    for (int t = 0; t < NCARD; ++t) {
+        if ((size_t) t >= m.cards.size()) return out;
+        const CardW& cw = m.cards[(size_t) t];
+        const bool here = i < cw.cpu_host_gu.size() && i < cw.cpu_host_dn.size() && cw.cpu_host_gu[i] != nullptr &&
+                          cw.cpu_host_dn[i] != nullptr;
+        if (here) {
+            have = true;
+            continue;
+        }
+        missing = true;
+        // no host copy: the only other answer is the file, and only when the row can be rebuilt from it exactly
+        if (!allow_file_lane() || !geo[(size_t) t * (size_t) NL + (size_t) l].ok) return out;
+        const FileGeo& fg = geo[(size_t) t * (size_t) NL + (size_t) l];
+        need += fg.gs + fg.ds;
+    }
+    out.droppable = true;
+    out.any_missing = missing;
+    out.all_missing = missing && !have;
+    out.blk_bytes = need;
+    return out;
+}
+
+// ------------------------------------------------------------------ host RAM that can be given back first
+//
+// FNX_MLOCK_AFTER_DROP locked the word tables with the arena's host copies as its excuse; drop_host freed those, so
+// the extra lock is what is pressing MemAvailable now. A demote that needs room may unlock that tail for the length
+// of the transfer - the rows stay plain reads through the mapping, which is how they ran before the knob - and locks
+// it back once the promote has put the arena together again.
+size_t table_tail_bytes(const Model& m) {
+    if (env_int_safe("FNX_MLOCK_AFTER_DROP", 0) != 1) return 0;
+    size_t tail = 0;
+    for (const Model::TableLock& t : m.table_locks) tail += t.nbytes > t.locked ? t.nbytes - t.locked : 0;
+    return tail;
+}
+
+bool unlock_table_tails(Model& m, size_t& gave) {
+    gave = 0;
+    const long long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return false;
+    const size_t ps = (size_t) page;
+    bool any = false;
+    for (Model::TableLock& t : m.table_locks) {
+        if (!t.data || t.locked >= t.nbytes) continue;
+        const uintptr_t begin = (uintptr_t)(t.data + t.locked);
+        const uintptr_t end = (uintptr_t)(t.data + t.nbytes);
+        const uintptr_t first = (begin + ps - 1) / ps * ps;   // munlock takes whole pages, and only the unlocked tail
+        if (first >= end) continue;
+        if (munlock((const void*) first, end - first) == 0) {
+            gave += (size_t)(end - first);
+            any = true;
+        }
+    }
+    return any;
+}
+
+// is [off, off+bytes) nobody else's row? (FNX_L2_DYN's swap may have moved a row while it sat in L3; bringing a
+// record back onto bytes somebody claimed in the meantime would put two experts on the same weights.)
+bool span_free(const l2::Ctx& c, const std::vector<size_t>& width, size_t i, size_t off, size_t bytes) {
+    const size_t end = off + bytes;
+    for (size_t k = 0; k < c.at.size(); ++k) {
+        if (k == i || c.at[k] < 0) continue;
+        const int lk = (int) (k / (size_t) NEXP);
+        const size_t w = lk < (int) width.size() ? width[(size_t) lk] : 0;
+        if (!w) continue;
+        const size_t o = (size_t) c.at[k];
+        if (o < end && o + w > off) return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ coming to a standstill between two windows
+//
+// A bank's bytes go away under a row that may be mid-read. The order is the one the re-lay already proved
+// (l2_offload.cu:3138-3175): take the victims out of the decode picks first (park moves nothing, so relayout puts the
+// maps back if anything below gives up), let the round the tier had already taken answer, let the host workers come
+// out of theirs, then rest every card and the tier. One window boundary, no dropped token, no restarted request.
+bool quiesce(Model& m, const l2::Ctx& c, const int* victims, size_t n, std::string& why) {
+    const bool dec_on = dec::map(0) != nullptr;
+    auto undo = [&] {
+        if (dec_on) (void) dec::relayout();
+    };
+    if (dec_on) {
+        if (!dec::park(victims, n)) {
+            why = "a pick map would not park the demote's victims";
+            return false;
+        }
+        if (!dec::quiescent()) {
+            bool drained = false;
+            for (int attempt = 0; attempt < DRAIN_TRIES && !drained; ++attempt) {
+                drained = dec::quiescent();
+                if (!drained) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (!drained) {
+                undo();
+                why = "a round the tier had already taken did not answer before a bank went back";
+                return false;
+            }
+        }
+        if (!dec::host_idle()) {
+            bool drained = false;
+            for (int attempt = 0; attempt < DRAIN_TRIES && !drained; ++attempt) {
+                drained = dec::host_idle();
+                if (!drained) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (!drained) {
+                undo();
+                why = "a host MoE worker was still inside a round the tier had taken";
+                return false;
+            }
+        }
+    }
+    for (int t = 0; t < NCARD; ++t) {
+        if ((size_t) t >= m.cards.size()) break;
+        OnDevice on_card(m.cards[(size_t) t].dev);
+        if (!on_card.ok || cudaDeviceSynchronize() != cudaSuccess) {
+            undo();
+            why = "a card would not come to rest for a bank hand-back";
+            return false;
+        }
+    }
+    {
+        OnDevice on_tier(c.dev);
+        if (!on_tier.ok || cudaDeviceSynchronize() != cudaSuccess) {
+            undo();
+            why = "the tier would not come to rest for a bank hand-back";
+            return false;
+        }
+    }
+    return true;
+}
+
+// one arena row this lease has taken out of the arena, and everything needed to put it back
+struct Victim {
+    int i = -1;
+    long long prev_at = -1;
+    size_t off = 0, bytes = 0;
+    size_t need = 0;   // host bytes held for the cards whose copy was gone (0: the original is still there)
+    char* block = nullptr;
+    bool one_shot = false;
+    size_t row_pre[NCARD] = {}, blk_of[NCARD] = {}, gs[NCARD] = {}, ds[NCARD] = {};
+    bool miss[NCARD] = {}, moved_ptr[NCARD] = {};
+    const char* was_gu[NCARD] = {};
+    const char* was_dn[NCARD] = {};
+    // where each card's host table entry itself lives, so a block can be handed back without a Model in hand (the
+    // vectors are sized once, at load - model.cpp:1051 - so an element's address stays good for the whole run).
+    // Null: that card has no entry for this row at all, so nothing of ours can be in it.
+    const char** slot_gu[NCARD] = {};
+    const char** slot_dn[NCARD] = {};
+};
+
+// one lease's whole state. A demote and a promote cannot overlap each other, and neither can run while the caller is
+// measuring the card, so one mutex covers the lot: the calls are rare (a program borrowing the card) and the LLM
+// never takes this lock at all.
+struct G {
+    std::mutex mu;
+    bool on = false;
+    int dev = -1;
+    uintptr_t va = 0;
+    size_t va_bytes = 0, bank_bytes = 0;
+    std::vector<Bank> banks;
+    std::vector<Victim> out;   // rows in L3, ascending by entry
+    size_t ram_held = 0;       // bytes of `out` we are holding
+    std::vector<char*> stray_blocks;   // a block some card's table still points at; given back once it does not
+    size_t stray_held = 0;
+    bool pf_down = false;
+    size_t pf_bytes = 0;
+    bool munlocked = false;
+    size_t munlock_bytes = 0;
+    double last_demote_ms = 0, last_promote_ms = 0;
+};
+
+G& g() {
+    static G v;
+    return v;
+}
+
+// The arena's untouched tail is the room a card's own demotion would write into (l2_offload.cu:2746 reads
+// c.arena + c.moved). Once a bank inside that tail has gone back to the card, those bytes are nobody's to write:
+// claim only what is still mapped.
+void clamp_demote_room(l2::Ctx& c, const std::vector<Bank>& banks) {
+    size_t limit = c.bytes;
+    bool hole = false;
+    for (const Bank& b : banks)
+        if (!b.resident && b.off < limit) {
+            limit = b.off;
+            hole = true;
+        }
+    if (!hole) {
+        c.demote_room = c.bytes > c.moved ? c.bytes - c.moved : 0;
+        return;
+    }
+    c.demote_room = limit > c.moved ? std::min(c.demote_room, limit - c.moved) : 0;
+}
+
+// A held block belongs to this lease alone, but a card's host table may be pointing straight at it. Where the entry
+// ought to point while the block is held:
+inline const char* held_gu_of(const Victim& v, int t) { return v.block ? v.block + v.blk_of[t] : nullptr; }
+inline const char* held_dn_of(const Victim& v, int t) { return v.block ? held_gu_of(v, t) + v.gs[t] : nullptr; }
+
+// Hand the entry back whenever it says our block or says nothing at all; a value someone else installed while we
+// were not looking stays, because that card no longer reads what we are holding. False: that happened, so the block
+// cannot go yet - someone's table may still hold a copy of our address.
+bool give_back_entry(Victim& v) {
+    bool ours = true;
+    for (int t = 0; t < NCARD; ++t) {
+        if (!v.slot_gu[t] || !v.slot_dn[t]) continue;
+        if (*v.slot_gu[t] != held_gu_of(v, t) && *v.slot_gu[t] != nullptr) ours = false;
+        if (*v.slot_dn[t] != held_dn_of(v, t) && *v.slot_dn[t] != nullptr) ours = false;
+    }
+    if (!ours) return false;
+    for (int t = 0; t < NCARD; ++t) {
+        if (!v.slot_gu[t] || !v.slot_dn[t]) continue;
+        if (*v.slot_gu[t] != held_gu_of(v, t) && *v.slot_gu[t] != nullptr) continue;
+        *v.slot_gu[t] = v.was_gu[t];
+        *v.slot_dn[t] = v.was_dn[t];
+    }
+    return true;
+}
+
+}   // namespace
+
+// ------------------------------------------------------------------ what the knob says, and whether this arena answers to it
+long long want_mib() {
+    const long long v = env_int_safe("FNX_L2_BANK_MIB", 0);
+    return v > 0 ? v : 0;
+}
+
+long long ram_floor_mib() {
+    const long long v = env_int_safe("FNX_L2_DEMOTE_RAM_FLOOR_MIB", RAM_FLOOR_DEF_MIB);
+    return v >= 0 ? v : RAM_FLOOR_DEF_MIB;
+}
+
+bool enabled() { return g().on; }
+
+bool owns(const void* p) {
+    const G& s = g();
+    return s.on && p != nullptr && (uintptr_t) p == s.va;
+}
+
+Status status() {
+    G& s = g();
+    std::lock_guard<std::mutex> guard(s.mu);
+    Status st;
+    st.enabled = s.on && !s.banks.empty();
+    st.dev = s.dev;
+    st.bank_mib = (long long) (s.bank_bytes / MIB);
+    st.banks_total = (int) s.banks.size();
+    for (const Bank& b : s.banks)
+        if (b.resident) ++st.banks_active; else ++st.banks_demoted;
+    st.l2_pf_active = pf::stream_slots_active();
+    st.demoted_experts = (int) s.out.size();
+    for (const Bank& b : s.banks)
+        if (!b.resident) st.freed_vram_bytes += b.bytes;
+    if (s.pf_down) st.freed_vram_bytes += s.pf_bytes;
+    st.ram_delta_bytes = s.ram_held + s.stray_held;
+    st.last_demote_ms = s.last_demote_ms;
+    st.last_promote_ms = s.last_promote_ms;
+    if (s.banks.empty()) st.state = "unavailable";
+    else if (st.banks_active == 0) st.state = "demoted_l3";
+    else if (st.banks_demoted) st.state = "partial_l3";
+    else st.state = "active";
+    if (s.dev >= 0) st.tier_free_mib = tier_free_mib(s.dev);
+    return st;
+}
+
+// ------------------------------------------------------------------ the arena allocation
+bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
+    const long long knob = want_mib();
+    if (knob <= 0) {
+        // the arena as it has always been: half the ask until the card takes it, and nothing else
+        while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        return *arena != nullptr;
+    }
+    G& s = g();
+    std::lock_guard<std::mutex> guard(s.mu);
+    const size_t ask = *bytes;
+    if (s.on) {
+        why = "this run already has a banked arena: this one stays a single allocation";
+        while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        return *arena != nullptr;
+    }
+    const size_t bank = (size_t) knob * MIB;
+    const size_t logical = ask / bank * bank;
+    if (logical < MIN_ARENA) {
+        why = "an arena of " + std::to_string(ask / MIB) + " MiB is fewer than two banks of " + std::to_string(knob) +
+              " MiB: this one stays a single allocation";
+        while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        return *arena != nullptr;
+    }
+    // everything the driver would rather not do falls back to the plain arena, with one line: a tier that works
+    // without banks still beats a tier that is off
+    auto plain = [&](const std::string& reason) {
+        why = reason;
+        *bytes = ask;
+        while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        return *arena != nullptr;
+    };
+    std::string dwhy;
+    if (!driver_ready(dwhy)) return plain("the driver will not do virtual allocations (" + dwhy + "): a single allocation");
+    const size_t gran = alloc_granularity(dev, dwhy);
+    if (!gran || bank % gran) {
+        uintptr_t probe = 0;
+        if (reserve_range(dev, bank, probe, dwhy)) release_range(probe, bank);
+        return plain("a bank of " + std::to_string(knob) + " MiB is not a whole number of the card's " +
+                     std::to_string(gran / MIB) + " MiB granules: a single allocation");
+    }
+    uintptr_t va = 0;
+    if (!reserve_range(dev, logical, va, dwhy)) return plain("the card would not reserve " + std::to_string(logical / MIB) +
+                                                             " MiB of address space (" + dwhy + "): a single allocation");
+    std::vector<Bank> banks = make_banks(logical, bank);
+    size_t mapped = 0;
+    for (Bank& b : banks) {
+        if (!map_bank(dev, (char*) (va + b.off), b.bytes, dwhy)) break;
+        mapped = b.off + b.bytes;
+    }
+    if (mapped != logical) {
+        std::string ignored;
+        if (mapped) (void) unmap_bank((char*) va, mapped, ignored);
+        release_range(va, logical);
+        return plain("the card would not map every bank of " + std::to_string(logical / MIB) + " MiB (" + dwhy +
+                     "): a single allocation");
+    }
+    *arena = (char*) va;
+    *bytes = logical;
+    s.on = true;
+    s.dev = dev;
+    s.va = va;
+    s.va_bytes = logical;
+    s.bank_bytes = bank;
+    s.banks = std::move(banks);
+    return true;
+}
+
+void free_arena(char*& p) {
+    if (p == nullptr) return;
+    G& s = g();
+    std::lock_guard<std::mutex> guard(s.mu);
+    if (!s.on || (uintptr_t) p != s.va) {
+        cudaFree(p);
+        p = nullptr;
+        return;
+    }
+    {
+        OnDevice on(s.dev);
+        std::string ignored;
+        for (const Bank& b : s.banks)
+            if (b.resident) (void) unmap_bank((char*) (s.va + b.off), b.bytes, ignored);
+    }
+    release_range(s.va, s.va_bytes);
+    // An expert's bytes are the arena's problem only while the arena exists. Its host tables were pointed at our
+    // blocks: hand those entries back before the blocks go, so no card is left reading memory this run has given
+    // back. Whatever owns a tier next builds its own tables from scratch, so nothing here has to survive.
+    for (Victim& v : s.out) (void) give_back_entry(v);
+    for (char* b : s.stray_blocks) std::free(b);
+    s.stray_blocks.clear();
+    s.stray_held = 0;
+    for (Victim& v : s.out)
+        if (v.block) std::free(v.block);
+    s.out.clear();
+    s.ram_held = 0;
+    s.pf_down = false;
+    s.pf_bytes = 0;
+    s.munlocked = false;
+    s.munlock_bytes = 0;
+    s.banks.clear();
+    s.on = false;
+    s.dev = -1;
+    s.va = 0;
+    s.va_bytes = 0;
+    s.bank_bytes = 0;
+    p = nullptr;
+}
+
+// ------------------------------------------------------------------ hand room back while the LLM keeps answering
+Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool all, bool allow_pf_bypass) {
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    Outcome o;
+    G& s = g();
+    std::lock_guard<std::mutex> guard(s.mu);
+    if (!s.on || s.banks.empty()) {
+        o.why = "FNX_L2_BANK_MIB is off: this arena is one allocation, so no part of it can be handed back";
+        return o;
+    }
+    l2::Ctx& c = ctx_mutable();
+    if (!c.ok || c.arena == nullptr) {
+        o.why = "the tier is not up";
+        return o;
+    }
+    const size_t nidx = (size_t) NL * NEXP;
+    if (c.at.size() != nidx) {
+        o.why = "the arena's expert table is " + std::to_string(c.at.size()) + " entries, not " + std::to_string(nidx);
+        return o;
+    }
+    const long long free_before = tier_free_mib(c.dev);
+    o.free_before_mib = free_before;
+    o.free_after_mib = free_before;
+    long long ask = 0;
+    if (!all) {
+        if (release_mib > 0) ask = release_mib;
+        else if (target_free_mib > 0) ask = target_free_mib > free_before ? target_free_mib - free_before : 0;
+        if (ask <= 0) {
+            o.ok = o.met_target = true;
+            o.why = "the tier already has the room it was asked for";
+            s.last_demote_ms = o.took_ms = ms_since(t0);
+            return o;
+        }
+    }
+
+    // what every bank costs: the rows across it, how cold they are, and where each row's bytes will answer afterwards
+    std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
+    for (int t = 0; t < NCARD; ++t)
+        for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    std::vector<size_t> exp_off(nidx, 0), exp_bytes(nidx, 0), need(nidx, 0);
+    std::vector<double> cold(nidx, 0.0);
+    std::vector<char> droppable(nidx, 0);
+    for (size_t i = 0; i < nidx; ++i) {
+        if (c.at[i] < 0) continue;
+        cold[i] = (double) c.at[i];
+        size_t off = 0, bytes = 0;
+        size_t pre[NCARD], gs[NCARD], ds[NCARD];
+        if (!row_span(m, c, i, off, bytes, pre, gs, ds)) {
+            exp_off[i] = (size_t) c.at[i];
+            exp_bytes[i] = 1;   // resident but unmeasurable: pin its bank rather than guess
+            continue;
+        }
+        exp_off[i] = off;
+        exp_bytes[i] = bytes;
+        const Lane lane = row_lane(m, geo, i);
+        droppable[i] = lane.droppable ? 1 : 0;
+        need[i] = lane.blk_bytes;
+    }
+
+    const long long floor_mib = ram_floor_mib();
+    const long long avail = mem_available_mib();
+    const size_t tail = table_tail_bytes(m);
+    bool ram_blocked = false, anything_considered = false;
+    Sel best;
+    bool best_pf = false, best_credit = false, have_best = false;
+
+    // four ways to make room, from the least helpful to the most: the banks alone, then with the prompt path's
+    // streamed slots as well, then with the word tables' unlocked tail as well, then both. The first that the host
+    // can carry is taken, so a demote that needs no favours never asks for one.
+    for (int pass = 0; pass < 4 && !have_best; ++pass) {
+        const bool use_pf = (pass & 1) != 0, use_credit = (pass & 2) != 0;
+        if (use_pf && !(allow_pf_bypass && pf::stream_slots_active())) continue;
+        if (use_credit && !tail) continue;
+        const size_t head = use_pf ? pf::ctx().env_bytes : 0;
+        const size_t credit = use_credit ? tail : 0;
+        const int steps = all ? 1 : GUARD_STEPS;
+        for (int guard = 0; guard < steps && !have_best; ++guard) {
+            const long long ask_try = ask > (long long) guard * s.bank_bytes / (long long) MIB ? ask - (long long) guard * s.bank_bytes / (long long) MIB : 0;
+            const size_t w = all ? 0 : (size_t) ask_try * MIB;
+            if (!all && !w) break;
+            const Sel sel = pick_banks(s.banks, exp_off, exp_bytes, cold, droppable, w, (size_t) free_before * MIB + head, all);
+            if (sel.banks.empty()) break;
+            anything_considered = true;
+            size_t need_total = 0;
+            for (int e : sel.experts) need_total += need[(size_t) e];
+            // never trade VRAM room for an OOM: the bytes the missing copies cost have to fit above the floor
+            const bool fits = !need_total || avail < 0 || avail + (long long) (credit / MIB) - ceil_mib(need_total) >= floor_mib;
+            if (!fits) {
+                ram_blocked = true;
+                continue;
+            }
+            best = sel;
+            best_pf = use_pf;
+            best_credit = use_credit;
+            have_best = true;
+        }
+    }
+    if (!have_best) {
+        if (!anything_considered) {
+            o.ok = o.met_target = true;
+            o.why = all ? "every bank that may go is already in L3" : "no bank is left to hand back";
+            if (!all) o.met_target = false;
+            s.last_demote_ms = o.took_ms = ms_since(t0);
+            return o;
+        }
+        o.why = ram_blocked ? "host RAM will not take the bytes the cold banks hold (MemAvailable " +
+                                   std::to_string(avail) + " MiB, floor " + std::to_string(floor_mib) +
+                                   " MiB): free host RAM or accept FNX_L2_DEMOTE_ALLOW_FILE=1"
+                             : "no bank may go: every cold bank is crossed by a row with no L3 answer";
+        s.last_demote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+
+    // hold the bytes that have nowhere else to answer before the bank goes: a plain pageable block, never page-locked,
+    // because RLIMIT_MEMLOCK is already spent on the tables and this memory is only a lease
+    std::vector<Victim> victims;
+    bool alloc_failed = false;
+    size_t walk_need = 0;   // what the walk has asked malloc for so far, so the refusal can name the real number
+    for (int i : best.experts) {
+        Victim v;
+        v.i = i;
+        v.prev_at = c.at[(size_t) i];
+        size_t pre[NCARD], gs[NCARD], ds[NCARD];
+        size_t off = 0, bytes = 0;
+        if (!row_span(m, c, (size_t) i, off, bytes, pre, gs, ds) || v.prev_at < 0) {
+            alloc_failed = true;
+            break;
+        }
+        v.off = off;
+        v.bytes = bytes;
+        const Lane lane = row_lane(m, geo, (size_t) i);
+        bool have_any = false;
+        for (int t = 0; t < NCARD; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            v.miss[t] = !(i < cw.cpu_host_gu.size() && i < cw.cpu_host_dn.size() && cw.cpu_host_gu[i] != nullptr &&
+                          cw.cpu_host_dn[i] != nullptr);
+            v.row_pre[t] = pre[t];
+            v.gs[t] = gs[t];
+            v.ds[t] = ds[t];
+            if (!v.miss[t]) have_any = true;
+        }
+        v.one_shot = lane.any_missing && !have_any;
+        v.need = lane.blk_bytes;
+        walk_need += v.one_shot ? bytes : v.need;
+        if (v.need) {
+            v.block = (char*) std::malloc(v.one_shot ? bytes : v.need);
+            if (!v.block) {
+                alloc_failed = true;
+                break;
+            }
+        }
+        victims.push_back(v);
+    }
+    auto drop_blocks = [&](std::vector<Victim>& vs) {
+        for (Victim& v : vs)
+            if (v.block) std::free(v.block);
+        vs.clear();
+    };
+    if (alloc_failed) {
+        drop_blocks(victims);
+        o.why = "the host would not allocate " + std::to_string(ceil_mib(walk_need)) +
+                " MiB or less to hold the demote's rows";
+        s.last_demote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+    {
+        OnDevice on_tier(c.dev);
+        bool copy_ok = on_tier.ok;
+        for (Victim& v : victims) {
+            if (!v.block) continue;
+            if (v.one_shot) {
+                if (cudaMemcpy(v.block, c.arena + v.off, v.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) copy_ok = false;
+            } else {
+                for (int t = 0; t < NCARD && copy_ok; ++t) {
+                    if (!v.miss[t]) continue;
+                    size_t at = 0;
+                    for (int u = 0; u < t; ++u)
+                        if (v.miss[u]) at += v.gs[u] + v.ds[u];
+                    v.blk_of[t] = at;
+                    if (cudaMemcpy(v.block + at, c.arena + v.off + v.row_pre[t], v.gs[t] + v.ds[t], cudaMemcpyDeviceToHost) != cudaSuccess)
+                        copy_ok = false;
+                }
+            }
+            if (!copy_ok) break;
+        }
+        if (!copy_ok) {
+            drop_blocks(victims);
+            o.why = "the card would not write the cold rows down to the host";
+            s.last_demote_ms = o.took_ms = ms_since(t0);
+            return o;
+        }
+    }
+    // the word tables' unlocked tail, and only when the demote genuinely needs the room it buys
+    if (best_credit) {
+        size_t gave = 0;
+        if (unlock_table_tails(m, gave)) {
+            s.munlocked = true;
+            s.munlock_bytes = gave;
+        }
+    }
+
+    const std::vector<long long> before = c.at;
+    std::vector<int> vids(victims.size());
+    for (size_t k = 0; k < victims.size(); ++k) vids[k] = victims[k].i;
+    std::string qwhy;
+    const bool dec_on = dec::map(0) != nullptr;
+    if (!quiesce(m, c, vids.data(), vids.size(), qwhy)) {
+        drop_blocks(victims);
+        o.why = qwhy;
+        s.last_demote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+    // a re-lay on another thread would have moved at[] while we were copying; the picks below are keyed to what we measured
+    if (c.at != before) {
+        if (dec_on) (void) dec::relayout();
+        drop_blocks(victims);
+        o.why = "the arena moved under the demote: nothing was taken";
+        s.last_demote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+
+    // point the cards' host tables at the held bytes, then send the row out of the arena. at[] is what relayout reads,
+    // so the maps follow in the same step and the very next token already answers from L3.
+    for (Victim& v : victims) {
+        for (int t = 0; t < NCARD; ++t) {
+            if ((size_t) t >= m.cards.size()) break;
+            CardW& cw = m.cards[(size_t) t];
+            if ((size_t) v.i >= cw.cpu_host_gu.size() || (size_t) v.i >= cw.cpu_host_dn.size()) continue;
+            v.was_gu[t] = cw.cpu_host_gu[(size_t) v.i];
+            v.was_dn[t] = cw.cpu_host_dn[(size_t) v.i];
+            // remember where the entry itself lives, so the block can be handed back later without a Model in hand
+            v.slot_gu[t] = &cw.cpu_host_gu[(size_t) v.i];
+            v.slot_dn[t] = &cw.cpu_host_dn[(size_t) v.i];
+            if (!v.miss[t]) continue;
+            if (v.block) {
+                cw.cpu_host_gu[(size_t) v.i] = v.block + v.blk_of[t];
+                cw.cpu_host_dn[(size_t) v.i] = v.block + v.blk_of[t] + v.gs[t];
+            } else {
+                cw.cpu_host_gu[(size_t) v.i] = nullptr;
+                cw.cpu_host_dn[(size_t) v.i] = nullptr;
+            }
+            v.moved_ptr[t] = cw.cpu_host_gu[(size_t) v.i] != v.was_gu[t];
+        }
+        c.at[(size_t) v.i] = -1;
+    }
+    bool relayout_ok = true;
+    if (dec::map(0) != nullptr) {
+        relayout_ok = dec::relayout();
+        if (!relayout_ok) {
+            for (Victim& v : victims) {
+                for (int t = 0; t < NCARD; ++t) {
+                    if (!v.moved_ptr[t]) continue;
+                    CardW& cw = m.cards[(size_t) t];
+                    if ((size_t) v.i >= cw.cpu_host_gu.size()) continue;
+                    cw.cpu_host_gu[(size_t) v.i] = v.was_gu[t];
+                    cw.cpu_host_dn[(size_t) v.i] = v.was_dn[t];
+                }
+                c.at[(size_t) v.i] = v.prev_at;
+            }
+            (void) dec::relayout();
+            drop_blocks(victims);
+            o.why = "a pick map would not follow the demote";
+            s.last_demote_ms = o.took_ms = ms_since(t0);
+            return o;
+        }
+    }
+
+    // the prompt path's streamed slots, when the ask needs them and the caller allowed it: the pass that follows runs
+    // the ordinary 2080 Ti + host L3 prefill, exactly as it did before the tier ever streamed
+    if (best_pf) {
+        pf::free_stream_slots();
+        s.pf_down = true;
+        s.pf_bytes = pf::ctx().env_bytes;
+    }
+
+    size_t unmapped = 0;
+    size_t unmap_count = 0;
+    std::string unwhy;
+    {
+        OnDevice on_tier(c.dev);
+        for (int id : best.banks) {
+            Bank& b = s.banks[(size_t) id];
+            if (!b.resident) continue;
+            std::string one;
+            if (!unmap_bank((char*) (s.va + b.off), b.bytes, one)) {
+                unwhy = "the card would not take bank " + std::to_string(id) + " back (" + one + ")";
+                break;
+            }
+            b.resident = false;
+            unmapped += b.bytes;
+            ++unmap_count;
+        }
+    }
+    for (Victim& v : victims) s.ram_held += v.need;
+    s.out.insert(s.out.end(), victims.begin(), victims.end());
+    std::sort(s.out.begin(), s.out.end(), [](const Victim& a, const Victim& b) { return a.i < b.i; });
+    clamp_demote_room(c, s.banks);
+
+    const long long free_after = tier_free_mib(c.dev);
+    o.free_after_mib = free_after;
+    o.ok = true;
+    o.banks = (long long) unmap_count;
+    o.experts = (long long) victims.size();
+    o.freed_mib = (long long) (unmapped / MIB);
+    o.ram_mib = (long long) ((s.ram_held + s.stray_held) / MIB);
+    o.pf_bypassed = s.pf_down;
+    o.met_target = all ? unmapped == best.freed_bytes : free_after >= free_before + ask;
+    if (!unwhy.empty()) o.why = unwhy;
+    else if (best_pf && o.met_target) o.why = "the prompt path's streamed slots went with the cold banks";
+    else if (!relayout_ok) o.why = "a pick map would not follow the demote";
+    s.last_demote_ms = o.took_ms = ms_since(t0);
+    return o;
+}
+
+// ------------------------------------------------------------------ take the room back when the borrower is done
+//
+// The mirror image, and the easier half: nothing has to be copied out, and the LLM is already answering from L1 + L3,
+// so remapping a bank costs a fill and a re-lay. A row comes back only onto bytes that are (a) mapped again and (b)
+// nobody else's - FNX_L2_DYN trades experts while a record sits out, and a row re-published onto claimed bytes would
+// put two experts behind one weight. What the card will not give back stays down: a half-restored tier still runs the
+// LLM, and the caller is told so it can try again.
+Outcome promote(Model& m, long long restore_mib, bool all) {
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    Outcome o;
+    G& s = g();
+    std::lock_guard<std::mutex> guard(s.mu);
+    if (!s.on || s.banks.empty()) {
+        o.why = "FNX_L2_BANK_MIB is off: this arena is one allocation, so there is no bank to take back";
+        return o;
+    }
+    l2::Ctx& c = ctx_mutable();
+    if (!c.ok || c.arena == nullptr) {
+        o.why = "the tier is not up";
+        return o;
+    }
+    const size_t nidx = (size_t) NL * NEXP;
+    if (c.at.size() != nidx) {
+        o.why = "the arena's expert table is " + std::to_string(c.at.size()) + " entries, not " + std::to_string(nidx);
+        return o;
+    }
+    o.free_before_mib = tier_free_mib(c.dev);
+
+    std::vector<int> down;
+    for (const Bank& b : s.banks)
+        if (!b.resident) down.push_back(b.id);
+    if (down.empty()) {
+        o.ok = o.met_target = true;
+        o.why = "the arena is already whole";
+        o.free_after_mib = o.free_before_mib;
+        s.last_promote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+
+    // bank 0 is the hottest ground the fill walked first, so a partial restore takes the low ids in order
+    std::vector<int> want_banks;
+    if (all || restore_mib <= 0) {
+        want_banks = down;
+    } else {
+        size_t left = (size_t) restore_mib * MIB;
+        for (int id : down) {
+            want_banks.push_back(id);
+            left = left > s.banks[(size_t) id].bytes ? left - s.banks[(size_t) id].bytes : 0;
+            if (!left) break;
+        }
+    }
+
+    std::vector<int> mapped;
+    size_t mapped_bytes = 0;
+    std::string map_why;
+    {
+        OnDevice on_tier(c.dev);
+        for (int id : want_banks) {
+            Bank& b = s.banks[(size_t) id];
+            std::string one;
+            if (!on_tier.ok || !map_bank(c.dev, (char*) (s.va + b.off), b.bytes, one)) {
+                map_why = "the card would not give bank " + std::to_string(id) + " back (" + one + ")";
+                break;
+            }
+            b.resident = true;
+            mapped.push_back(id);
+            mapped_bytes += b.bytes;
+        }
+    }
+    o.freed_mib = (long long) (mapped_bytes / MIB);
+    if (mapped.empty()) {
+        o.free_after_mib = tier_free_mib(c.dev);
+        o.why = map_why.empty() ? "the card would not give any bank back (free " + std::to_string(o.free_after_mib) +
+                                         " MiB): the LLM keeps running on L1 + L3, retry later"
+                                : map_why + " (free " + std::to_string(o.free_after_mib) +
+                                      " MiB): the LLM keeps running on L1 + L3, retry later";
+        s.last_promote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+
+    // The rows go back onto fresh physical memory that holds whatever the card last did with it, so nothing may read
+    // a bank before its rows are in it. Same standstill as the demote, with no victims to park.
+    std::string qwhy;
+    if (!quiesce(m, c, nullptr, 0, qwhy)) {
+        OnDevice on_tier(c.dev);
+        std::string ignored;
+        for (int id : mapped) {
+            if (unmap_bank((char*) (s.va + s.banks[(size_t) id].off), s.banks[(size_t) id].bytes, ignored))
+                s.banks[(size_t) id].resident = false;
+        }
+        o.free_after_mib = tier_free_mib(c.dev);
+        o.freed_mib = 0;
+        o.why = qwhy + ": the banks went back to the card untouched";
+        s.last_promote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+
+    std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
+    for (int t = 0; t < NCARD; ++t)
+        for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    const std::vector<size_t> width = widths(m);
+
+    // one row's slice for one card, refilled from wherever its bytes are: the card's own host copy, the block this
+    // lease is holding, or the model's own GGUF read again (the L4 lane - no spill file, ever)
+    auto refill_card = [&](const Victim& v, int t, const std::vector<FileGeo>& g) {
+        if (t >= NCARD || (size_t) t >= m.cards.size()) return false;
+        const int l = (int) ((size_t) v.i / (size_t) NEXP);
+        char* slice = c.arena + v.off + v.row_pre[t];
+        const size_t whole = v.gs[t] + v.ds[t];
+        if (!v.miss[t]) {
+            const CardW& cw = m.cards[(size_t) t];
+            if ((size_t) v.i >= cw.cpu_host_gu.size() || (size_t) v.i >= cw.cpu_host_dn.size()) return false;
+            const char* gu = cw.cpu_host_gu[(size_t) v.i];
+            const char* dn = cw.cpu_host_dn[(size_t) v.i];
+            if (!gu || !dn) return false;
+            if (dn == gu + v.gs[t])
+                return cudaMemcpy(slice, gu, whole, cudaMemcpyHostToDevice) == cudaSuccess;
+            return cudaMemcpy(slice, gu, v.gs[t], cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(slice + v.gs[t], dn, v.ds[t], cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+        if (v.one_shot && v.block) return cudaMemcpy(slice, v.block, v.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (v.block) {
+            size_t at = 0;
+            for (int u = 0; u < t; ++u)
+                if (v.miss[u]) at += v.gs[u] + v.ds[u];
+            return cudaMemcpy(slice, v.block + at, whole, cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+        // the row this card never had, and never paid to hold: read it out of the file, straight into the arena
+        const FileGeo& fg = g[(size_t) t * (size_t) NL + (size_t) l];
+        if (!fg.ok) return false;
+        std::vector<char> tmp(whole);
+        if (!fill_from_file(fg, (int) ((size_t) v.i % (size_t) NEXP), tmp.data())) return false;
+        return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+    };
+
+    long long restored = 0;
+    bool copy_failed = false;
+    std::vector<Victim> keep;
+    keep.reserve(s.out.size());
+    std::vector<Victim> home;   // rows back in the arena, whose held bytes can go once the workers let them
+    for (Victim& v : s.out) {
+        if (c.at[(size_t) v.i] >= 0) {
+            // a between-rounds trade gave this entry a row of its own while it sat out: the record is stale. Hand the
+            // table back (or leave what the trade installed) and stop calling these bytes ours.
+            if (v.block) {
+                if (give_back_entry(v)) std::free(v.block);
+                else {
+                    s.stray_blocks.push_back(v.block);
+                    s.stray_held += v.need;
+                }
+            }
+            s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
+            v.block = nullptr;
+            continue;
+        }
+        bool whole_row = true;
+        for (int id : banks_of(s.banks, v.off, v.bytes))
+            if (!s.banks[(size_t) id].resident) whole_row = false;
+        if (!whole_row || !span_free(c, width, (size_t) v.i, v.off, v.bytes)) {
+            keep.push_back(v);   // its bank is still down, or its bytes were claimed: it answers from L3 a while longer
+            continue;
+        }
+        bool ok_copy = false;
+        {
+            OnDevice on_tier(c.dev);
+            if (on_tier.ok) {
+                ok_copy = true;
+                if (v.one_shot && v.block) {
+                    ok_copy = cudaMemcpy(c.arena + v.off, v.block, v.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                } else {
+                    for (int t = 0; t < NCARD && ok_copy; ++t) ok_copy = refill_card(v, t, geo);
+                }
+            }
+        }
+        if (!ok_copy) {
+            keep.push_back(v);
+            copy_failed = true;
+            continue;
+        }
+        c.at[(size_t) v.i] = v.prev_at;
+        ++restored;
+        home.push_back(v);
+    }
+
+    bool relayout_ok = true;
+    if (dec::map(0) != nullptr) {
+        relayout_ok = dec::relayout();
+        if (!relayout_ok) {
+            for (const Victim& v : home) c.at[(size_t) v.i] = -1;   // un-publish what never made it onto a map
+            (void) dec::relayout();
+            for (Victim& v : home) keep.push_back(v);
+            home.clear();
+            restored = 0;
+        }
+    }
+
+    // The rows are live again, so the held bytes are surplus. Hand each table back its own value first, and free the
+    // block only once every host worker is out of the round that could still be reading it - otherwise it goes on the
+    // stray list and a later call gives it back.
+    if (!home.empty()) {
+        // The same gate the demote stands behind: with the decode tier off, quiesce()'s device syncs are the whole
+        // standstill and nothing is reading a RAM row, so the blocks may go. With it on, wait for the workers to come
+        // out of the window that could still hold our address - and leave the block on the stray list if they do not.
+        const bool dec_on = dec::map(0) != nullptr;
+        bool idle = !dec_on;
+        for (int attempt = 0; dec_on && !idle && attempt < DRAIN_TRIES; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            idle = dec::host_idle();
+        }
+        for (Victim& v : home) {
+            if (!v.block) continue;
+            if (!give_back_entry(v)) {
+                s.stray_blocks.push_back(v.block);
+                s.stray_held += v.need;
+            } else if (idle) {
+                std::free(v.block);
+                s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
+                continue;   // freed: nothing to carry over
+            } else {
+                s.stray_blocks.push_back(v.block);
+                s.stray_held += v.need;
+            }
+            s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
+        }
+    }
+    s.out = std::move(keep);
+
+    if (s.pf_down) {
+        if (pf::restore_stream_slots()) {
+            s.pf_down = false;
+            s.pf_bytes = 0;
+        } else {
+            o.why = "the prompt path's streamed slots are still out: the card will not give their memory back yet";
+        }
+    }
+    // the word tables' unlocked tail goes back to the lockbox once nothing of this lease is pressing RAM any more
+    if (s.munlocked && s.out.empty()) {
+        m.lock_after_drop();
+        s.munlocked = false;
+        s.munlock_bytes = 0;
+    }
+    clamp_demote_room(c, s.banks);
+
+    o.banks = (long long) mapped.size();
+    o.experts = restored;
+    o.ram_mib = (long long) ((s.ram_held + s.stray_held) / MIB);
+    o.pf_bypassed = s.pf_down;
+    o.met_target = mapped.size() == want_banks.size();
+    o.ok = o.met_target && !copy_failed && relayout_ok && !s.pf_down;
+    o.free_after_mib = tier_free_mib(c.dev);
+    if (o.ok && o.why.empty()) o.why = "the arena is whole again";
+    else if (!relayout_ok && o.why.empty()) o.why = "a pick map would not follow the promote: the rows stayed in L3";
+    else if (!o.met_target && o.why.empty())
+        o.why = "the card gave back " + std::to_string(mapped.size()) + " of " + std::to_string(want_banks.size()) +
+                " banks (free " + std::to_string(o.free_after_mib) + " MiB): retry when it is quieter";
+    s.last_promote_ms = o.took_ms = ms_since(t0);
+    return o;
+}
+
+}  // namespace banks
+}  // namespace l2
+}  // namespace fnx

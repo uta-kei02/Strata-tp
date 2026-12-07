@@ -1,0 +1,157 @@
+//  L2 in banks: which of the tier's banks a forced demotion takes back, and which arena rows go with them.
+//
+//  FNX_L2_BANK_MIB=N lays the arena out as fixed-size banks the tier can hand back one at a time, so a program that
+//  needs room on the 5070 mid-run (a draw, an RW pass) gets exactly the MiB it asked for without the LLM stopping.
+//  Which banks? The cold ones - and "cold" here is a fact the fill already left behind: setup() walks the hot list in
+//  score order and stacks each expert's cards' slices at the next free byte (l2_offload.cu:2243-2267), so a bigger
+//  at[] offset is a colder expert. No counter, no history: the arena layout is the heat map.
+//
+//  One expert's row is not one bank. slot_bytes per card, summed over the cards, is several hundred KiB and a bank is
+//  tens of MiB, so a row straddles two or more banks, and a bank holds dozens of rows. A bank may go only when every
+//  resident row crossing it may go too: half a row is worth nothing, and the other half would sit in a bank that
+//  stayed mapped holding bytes nobody reads. So a bank's coldness is the WARMEST row crossing it (the smallest of
+//  their coldnesses), and a bank crossed by a row this call refuses to drop cannot be picked at all.
+//
+//  Two edges of the arena get their own rule. A bank no resident row crosses - the tail the fill never reached, or
+//  the room left under FNX_L2_RESERVE_GIB - costs nothing to take, so it goes first (+inf). A bank crossed only by
+//  rows that are already gone is the same bank.
+//
+//  Nothing here touches CUDA, a Model, or a table: the row spans, their coldness and their droppability come in as
+//  arrays, so tools/l2_bank_pick_test.cpp can prove the choice on a desk with no card in the machine.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <limits>
+#include <vector>
+
+namespace fnx {
+namespace l2 {
+namespace banks {
+
+struct Bank {
+    int id = -1;
+    size_t off = 0, bytes = 0;
+    bool resident = true;   // false: its physical memory is already handed back (demoted to L3)
+};
+
+// the arena's [0, total_bytes) cut into banks of bank_bytes, the last one no wider than what is left.
+// An empty answer means the arena is one allocation after all (either number missing), which is exactly what
+// FNX_L2_BANK_MIB=0 asks for.
+inline std::vector<Bank> make_banks(size_t total_bytes, size_t bank_bytes) {
+    std::vector<Bank> out;
+    if (!total_bytes || !bank_bytes) return out;
+    for (size_t off = 0, id = 0; off < total_bytes; off += bank_bytes, ++id) {
+        Bank b;
+        b.id = (int) id;
+        b.off = off;
+        b.bytes = bank_bytes < total_bytes - off ? bank_bytes : total_bytes - off;
+        out.push_back(b);
+    }
+    return out;
+}
+
+// every bank an arena span [off, off+bytes) crosses, in increasing order. make_banks() lays the banks side by side
+// with no gaps, so this is a scan of the window rather than a search.
+inline std::vector<int> banks_of(const std::vector<Bank>& banks, size_t off, size_t bytes) {
+    std::vector<int> hit;
+    if (!bytes) return hit;
+    const size_t end = off + bytes;
+    for (const Bank& b : banks) {
+        if (b.off >= end) break;
+        if (b.off + b.bytes > off) hit.push_back(b.id);
+    }
+    return hit;
+}
+
+struct Sel {
+    std::vector<int> banks;      // to hand back, coldest first
+    std::vector<int> experts;    // the arena rows that go with them, ascending (each one's banks are all in `banks`)
+    size_t freed_bytes = 0;      // bytes of physical tier memory this releases
+    bool met_target = false;     // freed + what was already free reached the ask
+};
+
+// pick_banks(): the coldest banks that together reach `want_bytes`, given `headroom_bytes` of VRAM the caller has
+// already (a tier that is only half full needs fewer banks than an idle one).
+//
+//   exp_off[e] / exp_bytes[e]  the arena row of expert e, as it is right now. A row that is not resident has
+//                              exp_bytes[e] == 0 - it crossed into L3 already and buys nothing here.
+//   cold[e]                    higher is colder (at[] itself will do, see above).
+//   droppable[e]               this call is willing to take row e out of the arena: its bytes answer somewhere else
+//                              afterwards, either because host RAM still holds them or because the original file can
+//                              be read again. A resident row without such an answer pins its banks in place - that is
+//                              the one thing that keeps a demotion from losing a weight.
+//   all                        the full demotion: every bank that may go, whatever the ask.
+//
+// The ask is a stopping point, not a constraint on the choice: banks are taken strictly coldest-first until
+// freed + headroom reaches it, so a partial demotion never pays for a warm row it did not need. An ask of 0 means
+// "no room is needed": with `all` off nothing is taken at all, which is what a repeat of a satisfied request looks
+// like. Dropping a row costs the whole row (its bytes answer somewhere else, all of them or not at all), so an
+// expert that straddles two banks leaves its other bank holding unread bytes behind - room, not a hazard.
+inline Sel pick_banks(const std::vector<Bank>& banks, const std::vector<size_t>& exp_off, const std::vector<size_t>& exp_bytes,
+                      const std::vector<double>& cold, const std::vector<char>& droppable, size_t want_bytes,
+                      size_t headroom_bytes, bool all) {
+    Sel s;
+    const size_t nexp = exp_off.size();
+    const double never = -std::numeric_limits<double>::infinity();
+
+    // one pass per bank: the rows crossing it, the warmest of them, and whether any of them refuses to go
+    std::vector<double> key(banks.size(), std::numeric_limits<double>::infinity());
+    std::vector<std::vector<int>> cross(banks.size());
+    for (size_t e = 0; e < nexp; ++e) {
+        if (!exp_bytes[e]) continue;
+        const std::vector<int> hit = banks_of(banks, exp_off[e], exp_bytes[e]);
+        for (int b : hit) {
+            const double c = e < cold.size() ? cold[e] : 0.0;
+            if (c < key[(size_t) b]) key[(size_t) b] = c;
+            cross[(size_t) b].push_back((int) e);
+            const bool may = e < droppable.size() && droppable[e];
+            if (!may) key[(size_t) b] = never;
+        }
+    }
+    // A bank crossed by nothing resident has no rows to lose, so its key stayed +inf and it leads the queue.
+    // A bank some non-droppable row crosses has key -inf and can only be taken by nothing at all.
+    std::vector<int> order(banks.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        if (key[(size_t) a] != key[(size_t) b]) return key[(size_t) a] > key[(size_t) b];
+        return a < b;   // equal coldness: the lower address first, so two calls of the same ask decide the same way
+    });
+
+    std::vector<char> taken(banks.size(), 0), gone(nexp, 0);
+    for (int id : order) {
+        const Bank& b = banks[(size_t) id];
+        if (!b.resident) continue;                       // already handed back; it cannot free a second time
+        if (key[(size_t) id] == never) continue;         // a row this call will not drop lives across it
+        if (!all && (!want_bytes || headroom_bytes + s.freed_bytes >= want_bytes)) break;
+        s.banks.push_back(id);
+        s.freed_bytes += b.bytes;
+        taken[(size_t) id] = 1;
+        for (int e : cross[(size_t) id])
+            if (e < (int) nexp && !gone[(size_t) e]) {
+                gone[(size_t) e] = 1;
+                s.experts.push_back(e);
+            }
+    }
+    std::sort(s.experts.begin(), s.experts.end());
+    // Every resident row that crosses a bank handed back is named here: a row whose bank went but that the caller
+    // never hears about would keep a table pointer (relayout's ep_gu / ep_dn) into memory that no longer exists, and
+    // the card would answer a router with an illegal access a layer later. A row's other banks may stay mapped
+    // holding bytes nobody reads - stale bytes cost room, a stale pointer costs the run.
+    for (size_t i = 0; i < banks.size(); ++i)
+        if (taken[i])
+            for (int e : cross[i])
+                if (!gone[e]) {
+                    s.banks.clear();
+                    s.experts.clear();
+                    s.freed_bytes = 0;
+                    s.met_target = false;
+                    return s;   // unreachable while the spans are honest; a caller that lied gets an empty pick
+                }
+    s.met_target = !want_bytes || headroom_bytes + s.freed_bytes >= want_bytes;
+    return s;
+}
+
+}   // namespace banks
+}   // namespace l2
+}   // namespace fnx

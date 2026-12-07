@@ -3,7 +3,7 @@
 //
 //   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--conversation-cache-slots K] [--batch SLOTS]
-//        [--l2-gpu N] [--l2-gib G] [--l2-reserve-gib G] [--l2-fill-mib M] [--l2-selftest 0|1]
+//        [--l2-gpu N] [--l2-gib G] [--l2-reserve-gib G] [--l2-fill-mib M] [--l2-selftest 0|1] [--l2-bank-mib M]
 //
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
 // <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified a window at a time),
@@ -45,6 +45,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/l2_banks.hpp"
 #include "../src/l2_sim_trace.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
@@ -62,6 +63,68 @@ void say(const std::string& line) {
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+}
+
+// L2STATUS / L2DEMOTE / L2PROMOTE (src/l2_banks.hpp): the spare card's expert tier, as banks the LLM keeps while a
+// program borrows the card. key=value after the command, so the front end can ask for MiB without knowing the layout.
+long long l2_kv(const std::string& line, const char* key, long long dflt) {
+    const std::string k = std::string(key) + "=";
+    for (size_t p = line.find(' '); p != std::string::npos;) {
+        const size_t q = line.find(' ', p + 1);
+        const std::string tok = line.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+        if (tok.rfind(k, 0) == 0) {
+            const std::string v = tok.substr(k.size());
+            if (v.empty() || v == "none" || v == "null") return dflt;
+            try {
+                return std::stoll(v);
+            } catch (...) {
+                return -1;   // garbage: the caller refuses rather than guessing
+            }
+        }
+        if (q == std::string::npos) break;
+        p = q;
+    }
+    return dflt;
+}
+
+std::string l2_num(const char* k, long long v) { return " " + std::string(k) + "=" + std::to_string(v); }
+
+// the tier as it stands, one line. `ok` is 1 because the question was answered; an unbanked arena answers too.
+std::string l2_status_line() {
+    const fnx::l2::banks::Status st = fnx::l2::banks::status();
+    std::string s = "L2 ok=1";
+    s += l2_num("enabled", st.enabled ? 1 : 0);
+    s += " state=" + st.state;
+    s += l2_num("tier_gpu", st.dev);
+    s += l2_num("tier_free_mib", st.tier_free_mib);
+    s += l2_num("bank_mib", st.bank_mib);
+    s += l2_num("banks_total", st.banks_total);
+    s += l2_num("banks_active", st.banks_active);
+    s += l2_num("banks_demoted", st.banks_demoted);
+    s += l2_num("l2_pf_active", st.l2_pf_active ? 1 : 0);
+    s += l2_num("demoted_experts", st.demoted_experts);
+    s += l2_num("freed_bytes", (long long) st.freed_vram_bytes);
+    s += l2_num("ram_bytes", (long long) st.ram_delta_bytes);
+    s += l2_num("last_demote_ms", (long long) st.last_demote_ms);
+    s += l2_num("last_promote_ms", (long long) st.last_promote_ms);
+    return s;
+}
+
+// what a demote or a promote did, with the tier's state after it on the same line (one read answers both)
+std::string l2_outcome_line(const fnx::l2::banks::Outcome& o) {
+    std::string s = std::string("L2 ok=") + (o.ok ? "1" : "0");
+    s += l2_num("met", o.met_target ? 1 : 0);
+    s += l2_num("banks", o.banks);
+    s += l2_num("experts", o.experts);
+    s += l2_num("freed_mib", o.freed_mib);
+    s += l2_num("ram_mib", o.ram_mib);
+    s += l2_num("pf_bypassed", o.pf_bypassed ? 1 : 0);
+    s += l2_num("free_before_mib", o.free_before_mib);
+    s += l2_num("free_after_mib", o.free_after_mib);
+    s += l2_num("take_ms", (long long) o.took_ms);
+    s += l2_status_line().substr(6);   // state=... onwards; the ok= is already there
+    if (!o.why.empty()) s += " why=" + o.why;
+    return s;
 }
 
 struct Args {
@@ -115,6 +178,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--l2-gib") envarg("FNX_L2_GIB");
         else if (k == "--l2-reserve-gib") envarg("FNX_L2_RESERVE_GIB");
         else if (k == "--l2-fill-mib") envarg("FNX_L2_FILL_MIB");
+        else if (k == "--l2-bank-mib") envarg("FNX_L2_BANK_MIB");   // the tier as banks: L2DEMOTE / L2PROMOTE (src/l2_banks.hpp)
         else if (k == "--l2-selftest") envarg("FNX_L2_SELFTEST");
         else if (k == "--vision") a.vision = true;
         else throw std::runtime_error("unknown argument " + k);
@@ -1039,6 +1103,27 @@ struct Server {
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
+            // the tier's banks. These land between windows (the reader thread only queues), so no window is ever
+            // cut in half, and the LLM's own commands are untouched by them.
+            if (cmd == "L2STATUS" || cmd == "L2DEMOTE" || cmd == "L2PROMOTE") {
+                try {
+                    if (cmd == "L2STATUS") {
+                        say(l2_status_line());
+                    } else if (cmd == "L2DEMOTE") {
+                        const long long target = l2_kv(line, "target_free_mib", 0), release = l2_kv(line, "release_mib", 0);
+                        if (target < 0 || release < 0) say("ERR L2DEMOTE: a negative MiB is not a room to make");
+                        else say(l2_outcome_line(fnx::l2::banks::demote(m, target, release,
+                                                                       l2_kv(line, "all", 0) != 0, l2_kv(line, "allow_pf_bypass", 1) != 0)));
+                    } else {
+                        const long long restore = l2_kv(line, "restore_mib", 0);
+                        if (restore < 0) say("ERR L2PROMOTE: a negative MiB is not a room to take");
+                        else say(l2_outcome_line(fnx::l2::banks::promote(m, restore, l2_kv(line, "all", 1) != 0)));
+                    }
+                } catch (const std::exception& ex) {
+                    say("ERR " + cmd + std::string(": ") + ex.what());
+                }
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1220,7 +1305,9 @@ int main(int argc, char** argv) {
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
             " conversation_cache_slots=" + std::to_string(a.cache_slots) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
+            // only when the arena really is banks: its absence tells the front end this build cannot demote
+            (fnx::l2::banks::enabled() ? " l2_banks=" + std::to_string(fnx::l2::banks::status().banks_total) : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();

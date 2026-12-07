@@ -1433,6 +1433,90 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    # ------------------------------------------------------------------ the L2 tier as banks (#L2: src/l2_banks.hpp)
+    #
+    # The spare card's expert tier is banks of FNX_L2_BANK_MIB MiB when the run asked for it, and a program that
+    # wants the card for a draw asks for MiB: L2DEMOTE sends the coldest banks down to L3 (the host copies
+    # FNX_L2_DROP_HOST left, or the model's own GGUF read again - never a spill file, never anonymous swap) while
+    # the L1 cards keep their weights, KV and rings and answer every token; L2PROMOTE takes them back.  So these
+    # take the engine's control lines - one exchange at a time, exactly like VRAM - and nothing else: no restart,
+    # no eviction, and the conversation stays where it was.
+    def l2_status(self, timeout: float = 15.0) -> dict:
+        """`L2STATUS`: the tier's banks as the engine sees them.  Moves nothing."""
+        with self._exclusive_control():
+            return self._l2_cmd("L2STATUS", timeout)
+
+    def l2_demote(self, target_free_mib: int = 0, release_mib: int | None = None, all_: bool = False,
+                  allow_pf_bypass: bool = True, timeout: float = 30.0) -> dict:
+        """`L2DEMOTE target_free_mib=.. release_mib=.. all=.. allow_pf_bypass=..`: room on the tier, in MiB, while
+        the LLM keeps serving.  The ask the tier already satisfies takes nothing and says so (idempotent)."""
+        with self._exclusive_control():
+            return self._l2_cmd("L2DEMOTE " + " ".join((
+                f"target_free_mib={int(target_free_mib)}",
+                "release_mib=" + ("none" if release_mib is None else str(int(release_mib))),
+                "all=" + ("1" if all_ else "0"),
+                "allow_pf_bypass=" + ("1" if allow_pf_bypass else "0"))), timeout)
+
+    def l2_promote(self, restore_mib: int | None = None, all_: bool = True, timeout: float = 30.0) -> dict:
+        """`L2PROMOTE restore_mib=.. all=..`: the banks back on the tier.  A bank the card will not give back stops
+        the walk there - what came back is live, the rest keep answering from L3, and ok=false says so."""
+        with self._exclusive_control():
+            return self._l2_cmd("L2PROMOTE " + " ".join((
+                "restore_mib=" + ("none" if restore_mib is None else str(int(restore_mib))),
+                "all=" + ("1" if all_ else "0"))), timeout)
+
+    def _l2_cmd(self, cmd: str, timeout: float) -> dict:
+        """one L2 line, answered between the windows (the engine reads stdin on the thread that decodes).  Raises
+        ValueError with the engine's reason and EngineDied when the process ended; an engine without the knob
+        answers too, with enabled=0 and state=unavailable."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self.proc.stdin.write(cmd + "\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the L2 command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the L2 command")
+            if line.startswith("L2 "):
+                return self._l2_parse(line)
+            if time.time() > deadline:
+                raise EngineDied("the engine did not answer the L2 command")
+
+    @staticmethod
+    def _l2_parse(line: str) -> dict:
+        """`L2 ok=1 state=active tier_free_mib=8123 ... [why=free text]` -> a dict.  `why` is the engine's own
+        sentence and the last key on the line, so it is cut out before the k=v walk (it holds spaces)."""
+        out: dict = {}
+        head, why = line[3:].rstrip("\r\n"), ""
+        cut = head.find(" why=")
+        if cut >= 0:
+            why, head = head[cut + 5:], head[:cut]
+        for kv in head.split():
+            k, _, v = kv.partition("=")
+            if not k:
+                continue
+            if k in ("ok", "met", "enabled", "l2_pf_active", "pf_bypassed"):
+                out[k] = v == "1"
+                continue
+            digits = v[1:] if v.startswith("-") else v
+            if digits.isdigit():
+                out[k] = int(v)
+                continue
+            try:
+                out[k] = float(v)
+            except ValueError:
+                out[k] = v
+        if why:
+            out["why"] = why
+        return out
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
@@ -5262,6 +5346,13 @@ class Service:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
+    l2_wait_s = 30.0                                     # the L2 tier's demote / promote: their own window, in seconds
+    L2_WAIT_MAX_S = 600.0                                # a body's timeout_s is clamped to this
+    L2_UNAVAILABLE = {                                   # what a tier that cannot be moved reports (never an error)
+        "enabled": False, "state": "unavailable", "tier_gpu": -1, "tier_free_mib": 0, "bank_mib": 0,
+        "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
+        "freed_vram_bytes": 0, "ram_delta_bytes": 0, "last_demote_ms": 0.0, "last_promote_ms": 0.0,
+    }
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
@@ -5296,6 +5387,81 @@ class Service:
                 self.engine._ctl_held = False
                 ctl.release()
             self.fifo.release()
+
+    # ------------------------------------------------------------------ #L2: the tier the card lends back, in banks
+    def _engine_has_l2_command(self) -> bool:
+        """Does the running engine speak the L2 lines?  The Strata engine says so in its INFO line, and only when the
+        arena really is banks (`l2_banks=<n>`, src/l2_banks.hpp): a run that left FNX_L2_BANK_MIB at 0 has one
+        allocation it cannot cut, so it advertises nothing and a demote is a 400 rather than a lie."""
+        return "l2_banks" in (getattr(self.engine, "info", None) or {})
+
+    @staticmethod
+    def _l2_view(raw: dict) -> dict:
+        """the engine's line in the shape the endpoints promise: the tier's ordinal spelled out (tier_gpu), the two
+        running totals named in full, and every key present even when the engine's line left it out."""
+        view = dict(Service.L2_UNAVAILABLE)
+        for k in ("state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active", "banks_demoted",
+                  "demoted_experts", "last_demote_ms", "last_promote_ms"):
+            if raw.get(k) is not None:
+                view[k] = raw[k]
+        for dst, src in (("enabled", "enabled"), ("l2_pf_active", "l2_pf_active"),
+                         ("freed_vram_bytes", "freed_bytes"), ("ram_delta_bytes", "ram_bytes")):
+            if raw.get(src) is not None:
+                view[dst] = bool(raw[src]) if dst in ("enabled", "l2_pf_active") else int(raw[src])
+        return view
+
+    def l2_status(self) -> dict:
+        """GET /v1/l2/status: polled, so it is never an error - an engine that cannot move its tier, or one that is
+        not loaded, answers 200 with state "unavailable"."""
+        if not hasattr(self.engine, "l2_status") or not self.loaded() or not self._engine_has_l2_command():
+            return dict(Service.L2_UNAVAILABLE)
+        try:
+            return self._l2_view(self.engine.l2_status())
+        except (ValueError, EngineDied) as e:
+            print(f"[strata] L2 status: {e}", flush=True)
+            return {**Service.L2_UNAVAILABLE, "why": str(e)}
+
+    def l2_demote(self, target_free_mib: int = 0, release_mib: int | None = None, all_: bool = False,
+                  allow_pf_bypass: bool = True, timeout_s: float | None = None) -> dict:
+        """POST /v1/l2/demote: free MiB on the spare card for a draw (a program rendering a picture, an RW pass)
+        without stopping the LLM - the coldest banks go to L3, and the tokens keep flowing over L1 plus L3."""
+        return self._l2_move("demote", self.engine.l2_demote, target_free_mib, release_mib, all_, allow_pf_bypass,
+                             timeout_s=timeout_s)
+
+    def l2_promote(self, restore_mib: int | None = None, all_: bool = True,
+                   timeout_s: float | None = None) -> dict:
+        """POST /v1/l2/promote: the banks back on the card.  ok=false (a 503) when the card gave back less than was
+        asked; the LLM ran on what it had either way."""
+        return self._l2_move("promote", self.engine.l2_promote, restore_mib, all_, timeout_s=timeout_s)
+
+    def _l2_move(self, kind: str, call, *args, timeout_s: float | None = None) -> dict:
+        """one demote or promote.  The FIFO goes in first, as POST /v1/vram takes it: a request that is decoding
+        finishes its answer first (409 when it will not within the wait), so the L2 line is the only thing on the
+        engine's stdout.  That is a wait for one answer, not a stop: nothing is unloaded, and a demote that is
+        already in place simply says so (the caller may poll both this and GET /v1/l2/status)."""
+        if not self._engine_has_l2_command() or not hasattr(self.engine, "l2_" + kind):
+            raise ValueError(f"this engine cannot move its L2 expert tier (start it with --l2-bank-mib / FNX_L2_BANK_MIB)")
+        if not self.loaded():
+            raise ValueError("the model is not loaded")
+        wait = self.l2_wait_s if timeout_s is None else max(0.0, min(float(timeout_s), self.L2_WAIT_MAX_S))
+        if not self.fifo.acquire(timeout=wait):
+            raise ModelBusy(f"a request is still running; the L2 {kind} waits for its window")
+        try:
+            raw = call(*args, timeout=wait)
+        finally:
+            self.fifo.release()
+        ok = bool(raw.get("ok"))
+        view = self._l2_view(raw)
+        view.update({"status": "ok" if ok else "refused", "ok": ok, "met_target": bool(raw.get("met")),
+                     "took_ms": float(raw.get("take_ms") or 0.0),
+                     "free_before_mib": raw.get("free_before_mib", view["tier_free_mib"]),
+                     "free_after_mib": raw.get("free_after_mib", view["tier_free_mib"])})
+        if raw.get("why"):
+            view["why"] = str(raw["why"])
+        print(f"[strata] L2 {kind}: ok={ok} met={view['met_target']} state={view['state']} "
+              f"banks {view['banks_active']}/{view['banks_total']} active, {view['tier_free_mib']} MiB free "
+              f"({view['took_ms']:.0f} ms)", flush=True)
+        return view
 
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
@@ -8110,6 +8276,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/l2/status":
+                if self._authorized():
+                    self._json(200, svc.l2_status())
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -8229,6 +8398,61 @@ def make_handler(svc: Service):
                         self._json(200, svc.vram(r, d))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path in ("/v1/l2/demote", "/v1/l2/promote"):     # #L2: lend the spare card back, in banks
+                    if not self._own_page("the L2 expert tier can be moved"):
+                        return
+
+                    def mib(key, default):
+                        v = req.get(key, default)
+                        if v is None:                                   # null: nothing asked (a promote then means "all")
+                            return None
+                        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                            raise ValueError(f"{key}: a whole number of MiB (0 or more), or null")
+                        return v
+
+                    def flag(key, default):
+                        v = req.get(key, default)
+                        if isinstance(v, str):
+                            word = v.strip().lower()
+                            if word in ("1", "true", "yes", "on"):
+                                return True
+                            if word in ("0", "false", "no", "off"):
+                                return False
+                            raise ValueError(f"{key}: true or false")
+                        if isinstance(v, bool):
+                            return v
+                        if v in (0, 1):
+                            return bool(v)
+                        raise ValueError(f"{key}: true or false")
+
+                    def secs():
+                        v = req.get("timeout_s")
+                        if v is None:
+                            return None
+                        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                            raise ValueError("timeout_s: seconds, 0 or more, or null")
+                        return float(v)
+
+                    try:
+                        if path == "/v1/l2/demote":
+                            out = svc.l2_demote(mib("target_free_mib", 0), mib("release_mib", None),
+                                                flag("all", False), flag("allow_pf_bypass", True), secs())
+                        else:
+                            restore = mib("restore_mib", None)
+                            # an amount named means that amount; saying nothing (or null) asks for the whole arena
+                            out = svc.l2_promote(restore, flag("all", restore is None), secs())
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    if not out.get("ok"):
+                        # the LLM is still answering and the tier is still consistent, but the room asked for did not
+                        # appear: non-2xx with the engine's reason, so a draw never starts on half a card
+                        self._json(503, {"error": {"type": "server_error",
+                                                   "message": out.get("why") or "the tier would not move"},
+                                         **out})
+                        return
+                    self._json(200, out)
                     return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     check_model = getattr(svc, "check_model", None)
