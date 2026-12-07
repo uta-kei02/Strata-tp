@@ -8279,6 +8279,9 @@ def make_handler(svc: Service):
             elif path == "/v1/l2/status":
                 if self._authorized():
                     self._json(200, svc.l2_status())
+            elif path == "/v1/images/browse":
+                if self._authorized():
+                    self._images_browse()
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -8569,8 +8572,29 @@ def make_handler(svc: Service):
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
 
+        def _images_browse(self):
+            """GET /v1/images/browse (serve/images.py): one level of one model folder - its subfolders and the model
+            files in it, plus the way back up.  The page never sends or sees an absolute path: it names a registered
+            root by id and a place inside it, and a name that tries to walk out is a 400."""
+            gen = svc.images
+            if gen is None or not gen.browser:
+                self._json(404, {"error": {"type": "invalid_request_error", "code": "images_not_set_up",
+                                           "message": "the model browser is not set up on this server: give the "
+                                                      "images settings a \"browse_roots\" list"}})
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            root = (query.get("root") or [None])[0]
+            subpath = (query.get("subpath") or [""])[0]
+            try:
+                out = gen.browser.browse(root, subpath)
+            except images_api.ImageRequestError as e:            # "..", a bare absolute path, a symlink out
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _images(self, req):
-            """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
+            """POST /v1/images/generations (serve/images.py): one drawing job in the GPU's turn - which program
+            draws it (sd-cli / sdxl_python / comfy_api) is the job's choice, made in images.py."""
             gen = svc.images
             if gen is None:
                 self._json(404, {"error": {"type": "invalid_request_error", "code": "images_not_set_up",
@@ -10259,6 +10283,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
                     and not os.path.isabs(v) else v)
                 for k, v in cfg["images"].items()}
+        icfg = images_api.absolute_paths(icfg, cfg.get("cwd") or ".")   # browse roots / profiles / a helper venv
         try:
             svc.images = images_api.ImageGen(icfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None)
         except ValueError as e:

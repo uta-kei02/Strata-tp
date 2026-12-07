@@ -150,6 +150,7 @@ async function loadHealth() {
     syncThinkingUI();
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
+    if (health.image_generation) loadImageSettings();   // the Images tab: its model name and the folders to browse
     StrataExperts.init({headers, timeStr});
     StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
   } catch (e) {
@@ -1866,36 +1867,284 @@ async function start() {
 start();
 
 // ------------------------------------------------------------------ images (POST /v1/images/generations)
+// The Images tab draws with the model this server was set up with, or with a model file picked out of a folder the
+// server registered ("images.browse_roots", serve/images.py).  The page never types or sees a path: it names a
+// registered root and a place inside it, and GET /v1/images/browse answers with one level of that folder.
+// While a picture draws, the LLM stays where it is: with gpu_policy "l2_demote" the spare card hands its banks back
+// for the job and takes them back when it is done, so the chat keeps answering the whole time.
+
+// ---- images: the plain parts begin ----
+const IMG_EXT_BACKEND = {".safetensors": "sdxl_python", ".ckpt": "sdxl_python",
+                       ".gguf": "sd-cli", ".json": "comfy_api"};
+const IMG_UNITS = [[1099511627776, "TiB", 1], [1073741824, "GiB", 1], [1048576, "MiB", 0], [1024, "KiB", 0]];
+
+// a file size the way a models folder reads it: "6.9 GiB", "940 MiB", "512 KiB"
+function imgBytes(n) {
+  if (n == null || !Number.isFinite(n)) return fmt(n);
+  for (const [step, name, digits] of IMG_UNITS) {
+    if (n >= step) return `${fmt(n / step, digits)} ${name}`;
+  }
+  return `${fmt(n)} B`;
+}
+
+// ".safetensors" out of "illustrious.safetensors" - lowercase, "" when the name has no extension
+function imgExt(name) {
+  const s = String(name || ""), dot = s.lastIndexOf(".");
+  return dot > 0 ? s.slice(dot).toLowerCase() : "";
+}
+
+// which program draws a picked file: what the server suggested, else its extension, else the folder's own default
+function imgBackendFor(file, rootBackend) {
+  const guess = file && file.suggested_backend ? file.suggested_backend : IMG_EXT_BACKEND[imgExt(file && file.name)];
+  return guess || rootBackend || "";
+}
+
+// one listing narrowed by what the user typed: folders first, then model files (the server already sorted both)
+function imgRows(payload, filter) {
+  const want = String(filter || "").trim().toLowerCase();
+  const keep = (name) => !want || String(name || "").toLowerCase().includes(want);
+  return {dirs: (payload.dirs || []).filter((d) => keep(d.name)),
+          files: (payload.files || []).filter((f) => keep(f.name))};
+}
+
+// the pictures this page may show: our own base64 PNG, or /v1/images/files/<id> from this very server, nothing else
+function imgSrc(src) {
+  const s = String(src || "");
+  if (/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+  if (!s || !globalThis.location) return "";
+  try {
+    const u = new URL(s, globalThis.location.origin);
+    if (u.origin !== globalThis.location.origin) return "";
+    return /^\/v1\/images\/files\/[A-Za-z0-9-]+$/.test(u.pathname) ? u.pathname : "";
+  } catch (e) { return ""; }
+}
+// ---- images: the plain parts end ----
+
+const IMG = {root: null, subpath: "", payload: null, filter: "", file: null, roots: [], timer: null};
+const imgEl = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+};
+const imgRoot = (id) => IMG.roots.find((r) => r.id === id) || null;
+const imgRootBackend = (id) => (imgRoot(id) || {}).default_backend || "";
+const imgRootLabel = (id) => (imgRoot(id) || {}).label || id || "";
+const IMG_NO_DRIVE = () => tr("images.browserNoDrive", "That drive is not mounted on this computer right now.");
+
+function imgShowModel(label) {
+  $("img-model-name").textContent = label || tr("images.modelServer", "the model this server was set up with");
+}
+
+// where the tab starts: the server's own image settings - the model it was set up with, and the folders to browse
+async function loadImageSettings() {
+  try {
+    const st = await (await fetch("v1/status", {headers: headers()})).json();
+    const gen = st && st.image_generation;
+    if (!gen || !gen.enabled) return;
+    IMG.roots = gen.roots || [];
+    if (!IMG.file) imgShowModel(gen.model);
+  } catch (e) { /* the tab still draws with the server's own model */ }
+}
+
+// one level of one folder (GET /v1/images/browse): a folder nobody mounted lists as empty, never as a broken page
+async function imgBrowse(root, subpath) {
+  const q = new URLSearchParams();
+  if (root) q.set("root", root);
+  if (subpath) q.set("subpath", subpath);
+  $("img-browser-hint").textContent = tr("images.browserLoading", "Looking...");
+  let payload;
+  try {
+    const r = await fetch("v1/images/browse?" + q.toString(), {headers: headers()});
+    payload = await r.json();
+    if (!r.ok) throw new Error((payload && payload.error && payload.error.message) || String(r.status));
+  } catch (e) {
+    IMG.payload = null;
+    imgRoots();
+    imgCrumbs();
+    imgList(String((e && e.message) || e));
+    $("img-browser-hint").textContent = "";
+    return;
+  }
+  IMG.root = payload.root;
+  IMG.subpath = payload.subpath || "";
+  IMG.payload = payload;
+  if (payload.roots) IMG.roots = payload.roots;
+  imgRoots();
+  imgCrumbs();
+  imgList(payload.available ? "" : IMG_NO_DRIVE());
+  $("img-browser-hint").textContent = (payload.available && payload.truncated)
+    ? tr("images.browserMany", "The first {n} entries are listed.", {n: payload.limit}) : "";
+}
+
+// the registered folders as buttons; a drive that is not mounted is shown greyed out rather than hidden
+function imgRoots() {
+  const box = $("img-browser-roots");
+  box.textContent = "";
+  for (const r of IMG.roots) {
+    const b = imgEl("button", "st-btn st-btn--secondary", r.label);
+    b.type = "button";
+    b.disabled = r.available === false;
+    b.setAttribute("aria-current", r.id === IMG.root ? "true" : "false");
+    if (r.available === false) b.title = IMG_NO_DRIVE();
+    b.onclick = () => { if (r.id !== IMG.root) imgBrowse(r.id, ""); };
+    box.appendChild(b);
+  }
+}
+
+// where we are inside the folder, and the way back up
+function imgCrumbs() {
+  const nav = $("img-browser-crumbs");
+  nav.textContent = "";
+  const crumbs = (IMG.payload && IMG.payload.breadcrumbs) || [];
+  crumbs.forEach((c, i) => {
+    if (i + 1 < crumbs.length) {
+      const b = imgEl("button", null, c.label);
+      b.type = "button";
+      b.onclick = () => imgBrowse(IMG.root, c.subpath);
+      nav.appendChild(b);
+      nav.appendChild(imgEl("span", null, "/"));
+    } else {
+      nav.appendChild(imgEl("span", "here", c.label));
+    }
+  });
+  $("img-browser-up").disabled = !IMG.payload || IMG.payload.parent_subpath == null;
+}
+
+// the folders and the model files of this place, narrowed by what was typed into the filter box
+function imgList(note) {
+  const list = $("img-browser-list");
+  list.textContent = "";
+  if (!IMG.payload) {
+    list.appendChild(imgEl("div", "img-browser__empty", note || tr("images.browserEmpty", "Nothing to show here.")));
+    return;
+  }
+  const rows = imgRows(IMG.payload, IMG.filter);
+  for (const d of rows.dirs) {
+    const b = imgEl("button", "img-browser__row", null);
+    b.type = "button";
+    b.appendChild(imgEl("span", "img-browser__name", `${d.name}/`));
+    b.onclick = () => imgBrowse(IMG.root, d.rel_path);
+    list.appendChild(b);
+  }
+  for (const f of rows.files) {
+    const on = !!IMG.file && IMG.file.root === IMG.root && IMG.file.rel_path === f.rel_path;
+    const b = imgEl("button", "img-browser__row" + (on ? " img-browser__row--on" : ""), null);
+    b.type = "button";
+    b.appendChild(imgEl("span", "img-browser__name", f.name));
+    b.appendChild(imgEl("span", "img-browser__size", imgBytes(f.size_bytes)));
+    b.appendChild(imgEl("span", "img-browser__ext", imgExt(f.name).replace(/^\./, "")));
+    b.onclick = () => imgPick(f);
+    list.appendChild(b);
+  }
+  if (!rows.dirs.length && !rows.files.length) {
+    list.appendChild(imgEl("div", "img-browser__empty", note || (IMG.filter
+      ? tr("images.browserNone", "No name here matches what you typed.")
+      : tr("images.browserEmpty", "Nothing to show here."))));
+  }
+}
+
+// a picked file: the tab draws with it now, and the backend select shows what the server would use for it
+function imgPick(f) {
+  IMG.file = {root: IMG.root, rel_path: f.rel_path, name: f.name};
+  imgShowModel(`${imgRootLabel(IMG.root)}: ${f.name}`);
+  const want = imgBackendFor(f, imgRootBackend(IMG.root));
+  const sel = $("img-backend");
+  sel.value = Array.prototype.some.call(sel.options, (o) => o.value === want) ? want : "";
+  $("img-hint").textContent = tr("images.pickHint", "Chosen. Press Generate to draw with it.");
+  imgBrowserClose();
+}
+
+function imgBrowserOpen() {
+  $("img-browser").hidden = false;
+  $("img-browser-filter").value = "";
+  IMG.filter = "";
+  imgBrowse(IMG.file ? IMG.file.root : null, "");
+  $("img-browser-filter").focus();
+}
+function imgBrowserClose() { $("img-browser").hidden = true; }
+
+$("img-browse-btn").onclick = imgBrowserOpen;
+$("img-browser-close").onclick = imgBrowserClose;
+$("img-browser").onclick = (ev) => { if (ev.target === $("img-browser")) imgBrowserClose(); };
+$("img-browser-up").onclick = () => {
+  const parent = (IMG.payload || {}).parent_subpath;
+  if (parent != null) imgBrowse(IMG.root, parent);
+};
+$("img-browser-filter").oninput = (ev) => { IMG.filter = ev.target.value; imgList(); };
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  const zoom = document.querySelector(".img-zoom");
+  if (zoom) zoom.remove();
+  else if (!$("img-browser").hidden) imgBrowserClose();
+});
+
+// click a picture to see it full size; another click (or Escape) puts it back
+function imgZoom(src) {
+  const box = imgEl("div", "img-zoom", null);
+  const im = document.createElement("img");
+  im.src = src;
+  im.alt = "";
+  box.appendChild(im);
+  box.onclick = () => box.remove();
+  document.body.appendChild(box);
+}
+
+// one finished picture: the PNG, what drew it, and a download button that needs no server round trip
+function imgShow(j, d, prompt, seconds) {
+  const fig = document.createElement("figure");
+  const img = document.createElement("img");
+  const src = imgSrc("data:image/png;base64," + d.b64_json);
+  img.alt = prompt;
+  if (src) img.src = src;
+  fig.append(img, imgEl("figcaption", null,
+    [j.model, (j.strata || {}).runner, j.size, `seed ${d.seed}`, `${seconds} s`].filter(Boolean).join(", ") +
+    ": " + prompt));
+  const tools = imgEl("div", "img-tools", null);
+  const dl = imgEl("a", "st-btn st-btn--secondary", tr("images.download", "Download"));
+  dl.href = src || "#";
+  dl.download = `strata-${d.seed}.png`;
+  tools.appendChild(dl);
+  fig.appendChild(tools);
+  img.onclick = () => { if (src) imgZoom(src); };
+  $("img-results").prepend(fig);
+}
+
 $("img-form").onsubmit = async (ev) => {
   ev.preventDefault();
   const prompt = $("img-prompt").value.trim();
   if (!prompt) return;
   const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
   if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
+  if ($("img-steps").value !== "") body.steps = Number($("img-steps").value);
+  if ($("img-cfg").value !== "") body.cfg_scale = Number($("img-cfg").value);
+  if ($("img-negative").value.trim()) body.negative_prompt = $("img-negative").value.trim();
+  if (IMG.file) body.model = `browse:${IMG.file.root}:${IMG.file.rel_path}`;
+  if ($("img-backend").value) body.backend = $("img-backend").value;
   imageBusy = true;
   $("img-go").disabled = true;
   paintLive();
   const t0 = performance.now();
-  $("img-hint").textContent = "Generating\u2026 (a minute or more on a small GPU)";
+  const tick = () => {
+    const s = Math.round((performance.now() - t0) / 1000);
+    $("img-hint").textContent = tr("images.drawing", "Drawing ({s} s). The chat keeps answering while it works.", {s});
+  };
+  tick();
+  IMG.timer = setInterval(tick, 1000);
   try {
-    const r = await fetch("v1/images/generations", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
+    const r = await fetch("v1/images/generations",
+                      {method: "POST", headers: headers(true), body: JSON.stringify(body)});
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
-    for (const d of j.data) {
-      const fig = document.createElement("figure");
-      const img = document.createElement("img");
-      img.src = "data:image/png;base64," + d.b64_json;
-      img.alt = prompt;
-      const cap = document.createElement("figcaption");
-      cap.textContent = `${j.size}, seed ${d.seed}, ${((performance.now() - t0) / 1000).toFixed(0)} s: ${prompt}`;
-      fig.append(img, cap);
-      $("img-results").prepend(fig);
-    }
-    $("img-hint").textContent = "Done. Right-click an image to save it.";
+    const seconds = ((performance.now() - t0) / 1000).toFixed(0);
+    for (const d of j.data) imgShow(j, d, prompt, seconds);
+    $("img-hint").textContent = tr("images.done", "Done. Right-click an image to save it.");
   } catch (e) {
     $("img-hint").textContent = "";
-    toast("error", "No image", String(e.message || e), 8000);
+    toast("error", tr("images.noImage", "No image"), String((e && e.message) || e), 8000);
   } finally {
+    clearInterval(IMG.timer);
+    IMG.timer = null;
     imageBusy = false;
     $("img-go").disabled = false;
     paintLive();

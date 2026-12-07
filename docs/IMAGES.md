@@ -78,6 +78,10 @@ quarter overlap decodes in half the time of sd.cpp's default half overlap.
 | `response_format` | `b64_json` (default) or `url` (`/v1/images/files/<random name>.png`; the server keeps the newest 64). |
 | `seed` | Strata's: a whole number for a repeatable image. Default: random; the answer says which. |
 | `steps` | Strata's: 8 (Turbo's schedule). Another count uses stable-diffusion.cpp's own schedule, which Turbo was not made for. |
+| `model` | Strata's: which file draws. Default: the model setup chose. Else a name from `images.profiles`, or `browse:<root>:<path inside>` for a file in an `images.browse_roots` folder - it must stay inside that folder, or the answer is a 400 ([below](#picking-the-model-file-in-the-browser)). |
+| `backend` | Strata's: which program draws it - `sd-cli`, `sdxl_python` or `comfy_api`. Default: the folder's `default_backend`, else what the file's extension suggests; an explicit one wins ([runners](#runners)). |
+| `negative_prompt` | What to leave out. Optional; `comfy_api` puts it in the workflow, `sdxl_python` in the pipeline. |
+| `cfg_scale` | Guidance, 0 to 20. Default: the folder's or the config's. sd-cli keeps the Turbo card's 1.0. |
 | `background` | `auto` (default) or `opaque`: the picture on white, as an 8-bit RGB PNG. `transparent`: the model's own transparency kept (an RGBA PNG). |
 
 The answer has OpenAI's shape (`created`, `data[].b64_json` or `data[].url`, `revised_prompt` = the prompt,
@@ -86,6 +90,63 @@ spent putting the picture on white). The settings are the model card's for stabl
 Turbo's own sigmas, `--diffusion-fa`. The model can leave parts of a picture transparent; the API puts the picture on
 white and returns an 8-bit RGB PNG, with the PNG's text chunk (prompt and settings) unchanged. With
 `"background": "transparent"` you get the PNG exactly as plain `sd-cli` writes it, transparent areas included.
+
+## Picking the model file in the browser
+
+A config can offer more than the one model setup wrote. `images.browse_roots` registers folders the server may look
+through (an SSD of checkpoints, a ComfyUI workflow folder), `images.profiles` named models, and the web page's Images
+tab grows a **Browse ...** button that opens a server-side file picker: root tabs, a breadcrumb, one folder level per
+click, a name filter, sizes and an extension badge. The page never types or sees a path - it names a registered root
+and a place inside it.
+
+```json
+{"images": {
+   "runner": "sd-cli",
+   "gpu_policy": "l2_demote",
+   "browse_roots": [
+     {"id": "ssd",  "label": "SSD models",  "path": "<a folder of checkpoints>",
+      "default_backend": "sdxl_python", "python": "<a venv python with torch and diffusers>", "gpu_index": 0},
+     {"id": "hdd",  "label": "HDD models",  "path": "<another folder>", "extensions": [".gguf", ".safetensors"]},
+     {"id": "flow", "label": "Workflows",   "path": "<a ComfyUI workflows folder>",
+      "default_backend": "comfy_api", "base_url": "http://127.0.0.1:8189"}
+   ],
+   "profiles": {"illustrious": {"path": "<a .safetensors>", "default_backend": "sdxl_python"}}
+ }}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `label` | What the page calls the folder. `id` is what a request names. |
+| `path` | The folder. A drive nobody mounted lists as `available: false` and the server still starts. |
+| `default_backend` | Which runner files from here draw with: `sd-cli`, `sdxl_python` or `comfy_api`. |
+| `extensions` | What the list shows. Default: `.safetensors`, `.ckpt`, `.gguf`, `.json`. |
+| anything else | The runner options for this folder: `python`, `gpu_index`, `base_url`, `dtype`, `steps`, `cfg_scale`, `width` / `height`, `gpu_policy`, `target_free_mib`, `timeout_s`. |
+
+Nothing is opened or scanned until somebody asks, one level at a time (`os.scandir`, no recursion), and a request that
+names a path climbing out of its folder - `..`, a bare absolute path, a symlink pointing elsewhere - is a 400.
+
+`gpu_index` becomes the helper's `CUDA_VISIBLE_DEVICES` (`serve/images.py:309-314`), so it follows the order
+`nvidia-smi` prints; export `CUDA_DEVICE_ORDER=PCI_BUS_ID` before the server when the card order has to be pinned.
+
+### GET /v1/images/browse
+
+`?root=<id>&subpath=<a folder inside it>`, both optional: no `root` answers the registered folders plus the first
+usable one's own contents.  The answer is `{roots, root, label, available, subpath, parent_subpath, breadcrumbs,
+dirs, files, extensions, truncated, limit}`; each file carries `name`, `rel_path`, `size_bytes`, `mtime` and
+`suggested_backend`.  With nothing registered the endpoint is a 404 and the page keeps the plain form.
+
+### Runners
+
+| Runner | Draws with | Needs |
+| --- | --- | --- |
+| `sd-cli` (default) | stable-diffusion.cpp, as setup built it. | `images.exe`. |
+| `sdxl_python` | `terminal/serve/sdxl_worker.py` in its own process: `StableDiffusionXLPipeline.from_single_file` at `bf16` (or `fp16`) with `enable_vae_slicing()`, plus CPU offload when the card's free VRAM is too small. | A `python` with `torch` and `diffusers`; `gpu_index` picks the card. |
+| `comfy_api` | A ComfyUI server already running, driven over HTTP: `POST /prompt`, poll `/history/<id>`, `GET /view`, and always `POST /free` at the end so ComfyUI gives its VRAM back. | `base_url`, plus the chosen `.json` as the workflow. |
+
+The workflow is the chosen `.json` with `{{prompt}}`, `{{negative_prompt}}`, `{{seed}}`, `{{steps}}`,
+`{{cfg_scale}}`, `{{width}}` and `{{height}}` filled in before it goes to ComfyUI.
+
+The runner is in the answer as `strata.runner`, next to the seconds, and in `GET /v1/status`.
 
 ## Sharing the GPU with the text model
 
@@ -97,7 +158,15 @@ and the other way round. The config's `images.gpu_policy` decides what the text 
 | `auto` (default) | `keep` when the image job fits next to it (an APU always), else `shrink` when the engine was started with `--vram-elastic`, else `unload`. |
 | `keep` | Stays loaded and idle. |
 | `shrink` | Gives VRAM from its expert cache (as `POST /v1/vram`) and takes it back afterwards. The conversation stays. |
+| `l2_demote` | Nothing is unloaded: the spare card holding the engine's second tier hands its banks back to the host for the job and takes them back afterwards, and the two cards that answer the chat are never touched - so **the chat keeps answering the whole time** (below). |
 | `unload` | Its conversation is saved to a file and the engine is stopped. The next start restores the conversation. `"reload": "eager"` starts it again right after the image; the default `lazy` starts it with the next chat request. |
+
+The ask is the engine's own `POST /v1/l2/demote`, taken at a quiet token boundary; the way back is
+`POST /v1/l2/promote`, retried from a `finally:` even when the drawing fails or the client hangs up.
+`images.demote_mode` picks `all` (the whole tier, so the draw has the spare card to itself) or `target` /
+`partial` (only the coldest banks needed to reach `images.target_free_mib`, default: what the picture's size
+asks for), and `timeout_s` is how long each of the two moves may wait. Where no second tier is running - a build
+without `--l2-bank-mib`, an engine that is down - it warns and draws with what is free anyway.
 
 Each image runs its own `sd-cli` process, so no image memory stays on the GPU between images. Loading the three files
 takes a few seconds per image from the page cache.
