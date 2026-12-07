@@ -290,5 +290,12 @@
   "images.seedRandom": "무작위",
   "images.size": "크기",
   "images.steps": "단계 수",
-  "images.title": "이미지 만들기"
+  "images.title": "이미지 만들기",
+  "images.translate": "문자를 영어 태그로 변환",
+  "images.translateBtn": "영어로",
+  "images.translateEmpty": "모델이 그림에 쓸 만한 것을 돌려주지 않았습니다.",
+  "images.translateFail": "문자를 영어로 변환할 수 없습니다",
+  "images.translateKept": "문자가 원래 그대로 쓰였습니다: {m}",
+  "images.translateUsed": "그림에 사용: {p}",
+  "images.translating": "문자를 영어 태그로 변환 중…"
 }

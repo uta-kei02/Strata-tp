@@ -561,12 +561,61 @@ class SdxlWorkerBits(unittest.TestCase):
         report, out = sdxl_worker._progress(4), io.StringIO()
         with contextlib.redirect_stdout(out):
             for step in range(4):
-                self.assertIsNone(report(step, 999, {}))                 # diffusers' own call shape
-            self.assertIsNone(report(callback_kwargs={}))                # nothing that could be a step
+                self.assertEqual(report(step, 999, {}), {})              # diffusers' own call shape
+            self.assertEqual(report(callback_kwargs={}), {})             # nothing that could be a step
         lines = out.getvalue().splitlines()
         self.assertEqual(len(lines), 4)
         self.assertEqual([images_api.STEP_LINE.search(line).groups() for line in lines],
                          [("1", "4"), ("2", "4"), ("3", "4"), ("4", "4")])
+
+    def test_the_step_callback_hands_back_the_dict_it_was_given(self):
+        """diffusers takes whatever a per-step callback returns as the kwargs of the step that follows, so a
+        callback that answers None stops a real draw part way through (the 2026-12-08 card run stopped at step 1).
+        Whatever was handed over has to come back as it was, and an empty dict when nothing dict-shaped came."""
+        report = sdxl_worker._progress(3)
+        given = {"step": 1, "timestep": 777, "latents": "a tensor of its own"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIs(report(1, 999, given), given)                  # positional: the current call shape
+            self.assertIs(report(given), given)                          # the dict on its own
+            self.assertIs(report(callback_kwargs=given), given)          # ... or handed over by name
+            self.assertEqual(report(1, 999), {})                         # an older diffusers hands nothing over
+            self.assertEqual(report(step=1), {})
+            self.assertEqual(report(1, 999, ["not", "a", "dict"]), {})   # ... nor anything that is not a dict
+            self.assertEqual(report(callback_kwargs=None), {})
+            self.assertEqual(report(), {})                               # nothing at all is still a legal answer
+
+    def test_the_vae_slicing_switch_finds_whichever_door_this_diffusers_has(self):
+        """"enable_vae_slicing" moved onto the VAE itself between diffusers builds; the worker must open whichever
+        door this machine's build has, and say when there is none instead of raising."""
+        class Vae:
+            def __init__(self):
+                self.sliced = 0
+
+            def enable_slicing(self):
+                self.sliced += 1
+
+        class New:                                        # a build with the switch on the VAE
+            def __init__(self):
+                self.vae, self.pipeline_calls = Vae(), 0
+
+            def enable_vae_slicing(self):                 # the old name is still there, and must stay unused
+                self.pipeline_calls += 1
+
+        class Old:                                        # a build with the switch only on the pipeline
+            def __init__(self):
+                self.vae, self.pipeline_calls = object(), 0
+
+            def enable_vae_slicing(self):
+                self.pipeline_calls += 1
+
+        new = New()
+        self.assertEqual(sdxl_worker.vae_slicing(new), "vae")
+        self.assertEqual((new.vae.sliced, new.pipeline_calls), (1, 0))
+        old = Old()
+        self.assertEqual(sdxl_worker.vae_slicing(old), "pipeline")
+        self.assertEqual(old.pipeline_calls, 1)                       # it fell back, and only once
+        self.assertEqual(sdxl_worker.vae_slicing(object()), "none")   # a pipeline with neither switch
+        self.assertEqual(sdxl_worker.vae_slicing(None), "none")       # and no pipeline at all still answers
 
     def test_a_job_that_is_not_a_job_stops_before_any_torch_is_needed(self):
         with tempfile.TemporaryDirectory() as tmp:

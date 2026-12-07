@@ -3,7 +3,12 @@ GET /v1/images/browse answers one level at a time and the drawing runs on the sp
 answering (gpu_policy "l2_demote", serve/images.py).  What the page itself does is checked three ways: the plain
 helpers run in node out of serve/web/app.js, the markup and wiring are read out of serve/web, and every catalog is
 asked for the new strings.  The server side - routes, path escapes, the three runners, the L2 lease - is
-serve/test_images_browse.py; here the browser is the thing under test."""
+serve/test_images_browse.py; here the browser is the thing under test.
+
+Commit 13 adds the words themselves: a prompt written in Japanese is handed to the chat model that is already
+loaded, and what comes back is squeezed into the one line of english tags the checkpoints were trained on.  Which
+text needs that, what the request looks like, and how a thinking model's answer is read down to that one line are
+the page's own decisions as well, so node runs them here too."""
 from __future__ import annotations
 
 import json
@@ -33,12 +38,27 @@ const LISTING = {dirs: [{name: "checkpoints"}, {name: "LoRA"}, {name: "notes"}],
 const SRC = ["data:image/png;base64,AAAA", "/v1/images/files/abc-1", "http://127.0.0.1:8002/v1/images/files/abc-1",
              "https://evil.example/x.png", "https://127.0.0.1:9999/v1/images/files/x", "javascript:alert(1)",
              "data:image/svg+xml;base64,PEhUTUw+", ""];
+const WORDS = ["1girl, 桜の下の少女", "1girl, cherry blossoms", "", "全角読点、です", "café"];
+const SAID = [
+  {choices: [{message: {content: "  1girl, cherry blossoms, smiling  "}}]},
+  {choices: [{message: {content: "<thinking>A person wrote in Japanese. I should explain my reasoning at some "
+                                   + "length first, because that is what a thinking model does.</thinking>"
+                                   + "1girl, holding an umbrella, rain"}}]},
+  {choices: [{message: {content: "Prompt: 1girl, cat ears\\n\\nThose are the tags I would use for this picture."}}]},
+  {choices: [{message: {content: "\\"1girl, night sky, stars\\""}}]},
+  {choices: [{delta: {text: "1girl, reading a book"}}]},
+  {choices: [{message: {content: "<reasoning>hmm, nothing left after the thinking</reasoning>"}}]},
+  {choices: [{message: {content: ""}}]}, {choices: []}, {}, null,
+];
 console.log(JSON.stringify({
   bytes: [6.9 * 1073741824, 940 * 1048576, 512 * 1024, 512, null].map(imgBytes),
   exts: ["illustrious.SAFETENSORS", "a/b/c.gguf", "no-extension", ".hidden"].map(imgExt),
   backends: FILES.map((f) => [f.name, imgBackendFor(f, "sd-cli"), imgBackendFor(f, "")]),
   rows: [imgRows(LISTING, ""), imgRows(LISTING, "  lor "), imgRows({}, "x"), imgRows(LISTING, "readme")],
   srcs: SRC.map(imgSrc),
+  need: WORDS.map(imgNeedsTranslate),
+  body: imgTranslateBody("qwen3.8-it", "桜の下の少女"),
+  said: SAID.map(imgTranslatedText),
 }));
 """
 
@@ -55,7 +75,7 @@ def plain_block() -> str:
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
 class PlainHelpers(unittest.TestCase):
-    """The four decisions the file browser makes, run from the page's own source."""
+    """The decisions the page makes by itself: the file browser's, and the ones about the words to draw with."""
 
     @classmethod
     def setUpClass(cls):
@@ -93,6 +113,33 @@ class PlainHelpers(unittest.TestCase):
         self.assertEqual(png, "data:image/png;base64,AAAA")
         self.assertEqual([ours, ours_full], ["/v1/images/files/abc-1"] * 2)
         self.assertEqual([away, other_port, javascript, svg, blank], [""] * 5)
+
+    def test_only_words_in_another_language_are_worth_a_translation(self):
+        japanese, english, nothing, fullwidth, accented = self.out["need"]
+        self.assertEqual([japanese, fullwidth, accented], [True, True, True])   # anything outside ascii travels
+        self.assertEqual([english, nothing], [False, False])                    # a normal tag list stays put
+
+    def test_the_translation_request_is_cold_short_and_thinks_as_little_as_it_can(self):
+        body = self.out["body"]
+        self.assertEqual(body["model"], "qwen3.8-it")
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
+        self.assertEqual(body["messages"][1]["content"], "桜の下の少女")
+        self.assertFalse(body["stream"])
+        self.assertEqual([body["temperature"], body["max_tokens"]], [0.2, 256])
+        self.assertEqual(body["reasoning_budget_tokens"], 64)         # Qwen-style thinking gets clipped
+        asked = body["messages"][0]["content"]
+        for word in ("one line", "Danbooru", "Think as little as possible", "No explanation"):
+            self.assertIn(word, asked)
+
+    def test_a_thinking_models_answer_is_read_down_to_the_one_line_we_asked_for(self):
+        padded, thought, labelled, quoted, streamed, only_thought = self.out["said"][:6]
+        self.assertEqual(padded, "1girl, cherry blossoms, smiling")
+        self.assertEqual(thought, "1girl, holding an umbrella, rain")  # the thinking block comes off
+        self.assertEqual(labelled, "1girl, cat ears")                  # "Prompt:" and the chatter after it too
+        self.assertEqual(quoted, "1girl, night sky, stars")
+        self.assertEqual(streamed, "1girl, reading a book")            # a streamed shape answers the same way
+        for nothing in self.out["said"][6:]:
+            self.assertEqual(nothing, "")                              # "" is the caller's cue to draw anyway
 
 
 class TheMarkup(unittest.TestCase):
@@ -140,6 +187,30 @@ class TheMarkup(unittest.TestCase):
         self.assertIn("{s}", said.group(1))
         self.assertIn("{s})", self.js[said.end():said.end() + 12])
 
+    def test_the_prompt_box_offers_the_english_tags_switch(self):
+        self.assertRegex(self.html, r'<input[^>]*type="checkbox"[^>]*id="img-translate"[^>]*checked')
+        self.assertRegex(self.html, r'<button[^>]*id="img-translate-btn"[^>]*data-i18n="images\.translateBtn"')
+        self.assertIn('id="img-prompt-used"', self.html)      # the words actually drawn with, shown as text
+        self.assertIn('data-i18n="images.translate"', self.html)
+
+    def test_the_cfg_box_starts_at_the_number_sdxl_is_drawn_with(self):
+        self.assertRegex(self.html, r'id="img-cfg"[^>]*value="6"')
+        self.assertIn("$(\"img-cfg\").oninput = () => { IMG.cfgTouched = true; };", self.js)
+        self.assertIn('if (!IMG.cfgTouched && Number.isFinite(cfg)) $("img-cfg").value = String(cfg);', self.js)
+
+    def test_the_words_go_to_the_chat_model_before_anything_is_drawn(self):
+        block = self.js[self.js.index(SECTION):]
+        submit = block[block.index('$("img-form").onsubmit'):]
+        self.assertIn("imgTranslateBody(health.model, text)", block)    # the ask goes to the model already loaded
+        order = ["imageBusy = true;", '$("img-translate").checked', "await imgToEnglish(prompt)",
+                 'fetch("v1/images/generations"']
+        at = [submit.index(needle) for needle in order]
+        self.assertEqual(at, sorted(at), order)     # locked, then asked, then translated, then drawn with
+        self.assertLess(submit.index('$("img-translate").checked'),
+                        submit.index("const t0 = performance.now();"))  # the clock counts the drawing only
+        self.assertIn('"images.translateKept"', submit)                 # a failed translation keeps the words
+        self.assertIn('$("img-prompt-used").textContent', block)        # and shows them as text, never as html
+
 
 class Catalogs(unittest.TestCase):
     """Every language the page offers answers for the Images tab, in its own words."""
@@ -164,7 +235,9 @@ class Catalogs(unittest.TestCase):
         speak = ("images.title", "images.browse", "images.generate", "images.model", "images.size", "images.steps",
                  "images.negative", "images.download", "images.noImage", "images.modelServer", "images.hintIdle",
                  "images.browserTitle", "images.browserUp", "images.browserClose", "images.browserFolders",
-                 "images.browserEmpty", "images.browserNone", "images.browserNoDrive", "images.backendAuto")
+                 "images.browserEmpty", "images.browserNone", "images.browserNoDrive", "images.backendAuto",
+                 "images.translate", "images.translateBtn", "images.translating", "images.translateUsed",
+                 "images.translateKept", "images.translateEmpty", "images.translateFail")
         for lang in LANGS[1:]:
             cat = self.catalog(lang)
             for key in speak:

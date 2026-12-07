@@ -290,5 +290,12 @@
   "images.seedRandom": "随机",
   "images.size": "尺寸",
   "images.steps": "步数",
-  "images.title": "生成图片"
+  "images.title": "生成图片",
+  "images.translate": "把文字转换成英文标签",
+  "images.translateBtn": "转为英文",
+  "images.translateEmpty": "模型没有返回任何可用来作画的内容。",
+  "images.translateFail": "无法把文字转换成英文",
+  "images.translateKept": "文字保持原样：{m}",
+  "images.translateUsed": "正在用它作画：{p}",
+  "images.translating": "正在把文字转换成英文标签…"
 }

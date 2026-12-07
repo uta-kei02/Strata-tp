@@ -290,5 +290,12 @@
   "images.seedRandom": "ランダム",
   "images.size": "サイズ",
   "images.steps": "ステップ数",
-  "images.title": "画像をつくる"
+  "images.title": "画像をつくる",
+  "images.translate": "言葉を英語タグに変換",
+  "images.translateBtn": "英語へ変換",
+  "images.translateEmpty": "モデルは描画に使えるものを返せませんでした。",
+  "images.translateFail": "言葉を英語へ変換できませんでした",
+  "images.translateKept": "言葉はそのまま使いました: {m}",
+  "images.translateUsed": "描画に使用: {p}",
+  "images.translating": "言葉を英語タグへ変換中…"
 }

@@ -290,5 +290,12 @@
   "images.seedRandom": "случайно",
   "images.size": "Размер",
   "images.steps": "Шагов",
-  "images.title": "Сделать картинку"
+  "images.title": "Сделать картинку",
+  "images.translate": "Превратить слова в теги на английском",
+  "images.translateBtn": "На английский",
+  "images.translateEmpty": "Модель ничего не вернула, чем можно рисовать.",
+  "images.translateFail": "Слова не удалось превратить в английский",
+  "images.translateKept": "Слова остались как были: {m}",
+  "images.translateUsed": "Рисуем с: {p}",
+  "images.translating": "Ваши слова превращаются в теги на английском…"
 }

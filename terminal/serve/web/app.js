@@ -1918,9 +1918,45 @@ function imgSrc(src) {
     return /^\/v1\/images\/files\/[A-Za-z0-9-]+$/.test(u.pathname) ? u.pathname : "";
   } catch (e) { return ""; }
 }
+
+// what the model already on the card gets asked to do with words written in the user's own language.  English in,
+// English out, one line, no chatter - and the thinking budget is clipped in the request itself (imgTranslateBody).
+const IMG_TRANSLATE_SYSTEM = "Rewrite the image prompt I give you as an English image prompt. Answer with exactly "
+  + "one line: comma separated Danbooru style tags first, then a short plain English description of the same "
+  + "scene. Keep every detail, invent nothing. Think as little as possible. No explanation, no label, no quotes, "
+  + "no markdown, no line break.";
+
+// japanese, korean, chinese, full-width punctuation: anything outside plain ascii is worth handing to the model,
+// because sd-cli and the SDXL checkpoints behind this tab were both trained on english tags
+function imgNeedsTranslate(text) {
+  return /[^\x00-\x7F]/.test(String(text || ""));
+}
+
+// the chat request that does the translating: cold, short, and with the reasoning budget cut, so a Qwen-style
+// thinking model spends its tokens on the tags instead of on a paragraph about the picture
+function imgTranslateBody(model, text) {
+  return {model: model, messages: [{role: "system", content: IMG_TRANSLATE_SYSTEM},
+                                   {role: "user", content: String(text || "")}],
+          stream: false, temperature: 0.2, max_tokens: 256, reasoning_budget_tokens: 64};
+}
+
+// the drawable line out of a chat answer.  A thinking model wraps its work in <|im_start|> / <reasoning> and
+// likes to open with "Prompt:"; the ask was for a single line, so the first non-empty line that survives is the
+// answer and everything after it is chatter.  "" means "nothing to draw with", which the caller treats as a failure.
+function imgTranslatedText(payload) {
+  const choice = (((payload || {}).choices || [])[0]) || {};
+  const said = choice.message || choice.delta || {};
+  let s = typeof said.content === "string" ? said.content : (typeof said.text === "string" ? said.text : "");
+  s = s.replace(/<\s*(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(<\s*\/\s*\1\s*>|$)/gi, "");
+  const lines = String(s).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let line = lines.length ? lines[0] : "";
+  line = line.replace(/^[\s\-*#>]*?(?:prompt|tags?)\s*[:：]\s*/i, "");
+  return line.replace(/^["'`]+|["'`]+$/g, "").trim().slice(0, 4000);
+}
 // ---- images: the plain parts end ----
 
-const IMG = {root: null, subpath: "", payload: null, filter: "", file: null, roots: [], timer: null};
+const IMG = {root: null, subpath: "", payload: null, filter: "", file: null, roots: [], timer: null,
+             cfgTouched: false};
 const imgEl = (tag, cls, text) => {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -1944,6 +1980,9 @@ async function loadImageSettings() {
     if (!gen || !gen.enabled) return;
     IMG.roots = gen.roots || [];
     if (!IMG.file) imgShowModel(gen.model);
+    // the CFG the server was configured with, but only while nobody has typed over the box (poll keeps calling)
+    const cfg = Number(gen.cfg_scale);
+    if (!IMG.cfgTouched && Number.isFinite(cfg)) $("img-cfg").value = String(cfg);
   } catch (e) { /* the tab still draws with the server's own model */ }
 }
 
@@ -2110,21 +2149,83 @@ function imgShow(j, d, prompt, seconds) {
   $("img-results").prepend(fig);
 }
 
+// what the line under the form says while nothing is happening
+const imgIdle = () => tr("images.hintIdle", "One image at a time; a chat request waits for it (and the other way round).");
+
+// hand the words to the chat model that is already loaded and take back the english tags.  Nothing is downloaded,
+// nothing is moved: this is one plain /v1/chat/completions call, and the chat itself stays open while it runs.
+async function imgToEnglish(text) {
+  const r = await fetch("v1/chat/completions",
+                    {method: "POST", headers: headers(true),
+                     body: JSON.stringify(imgTranslateBody(health.model, text))});
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+    throw new Error(msg);
+  }
+  const said = imgTranslatedText(await r.json());
+  if (!said) throw new Error(tr("images.translateEmpty", "The model gave back nothing to draw with."));
+  return said;
+}
+
+// "To English" on its own, for anyone who wants to read the tags before pressing Generate: the result lands in
+// the boxes, and the original words are only ever replaced by something the user can still edit
+$("img-translate-btn").onclick = async () => {
+  const boxes = [$("img-prompt"), $("img-negative")];
+  const btn = $("img-translate-btn");
+  btn.disabled = true;
+  $("img-hint").textContent = tr("images.translating", "Turning your words into English tags...");
+  try {
+    for (const el of boxes) {
+      const text = el.value.trim();
+      if (text && imgNeedsTranslate(text)) el.value = await imgToEnglish(text);
+    }
+    $("img-prompt-used").textContent = tr("images.translateUsed", "Drawing with: {p}", {p: $("img-prompt").value.trim()});
+    $("img-hint").textContent = imgIdle();
+  } catch (e) {
+    $("img-hint").textContent = imgIdle();
+    toast("error", tr("images.translateFail", "The words could not be turned into English"),
+          String((e && e.message) || e), 8000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// from the moment someone types a CFG of their own, the server's configured default stops overwriting the box
+$("img-cfg").oninput = () => { IMG.cfgTouched = true; };
+
 $("img-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  const prompt = $("img-prompt").value.trim();
+  let prompt = $("img-prompt").value.trim();
   if (!prompt) return;
+  let negative = $("img-negative").value.trim();
+  // the picture is drawn with english tags, so a prompt written in Japanese goes to the model that is already
+  // loaded first.  The chat request is cheap, the LLM never stops, and a translation that fails costs a drawing
+  // nothing: the words are used exactly as they were typed.
+  imageBusy = true;
+  $("img-go").disabled = true;
+  paintLive();
+  if ($("img-translate").checked && (imgNeedsTranslate(prompt) || imgNeedsTranslate(negative))) {
+    $("img-hint").textContent = tr("images.translating", "Turning your words into English tags...");
+    let kept = "";
+    try {
+      if (imgNeedsTranslate(prompt)) prompt = await imgToEnglish(prompt);
+      if (negative && imgNeedsTranslate(negative)) negative = await imgToEnglish(negative);
+    } catch (e) {
+      kept = String((e && e.message) || e);
+    }
+    $("img-prompt-used").textContent = kept
+      ? tr("images.translateKept", "The words stayed as they were: {m}", {m: kept})
+      : tr("images.translateUsed", "Drawing with: {p}", {p: prompt});
+  }
   const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
   if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
   if ($("img-steps").value !== "") body.steps = Number($("img-steps").value);
   if ($("img-cfg").value !== "") body.cfg_scale = Number($("img-cfg").value);
-  if ($("img-negative").value.trim()) body.negative_prompt = $("img-negative").value.trim();
+  if (negative) body.negative_prompt = negative;
   if (IMG.file) body.model = `browse:${IMG.file.root}:${IMG.file.rel_path}`;
   if ($("img-backend").value) body.backend = $("img-backend").value;
-  imageBusy = true;
-  $("img-go").disabled = true;
-  paintLive();
-  const t0 = performance.now();
+  const t0 = performance.now();                     // the clock starts after the words: this counts the drawing
   const tick = () => {
     const s = Math.round((performance.now() - t0) / 1000);
     $("img-hint").textContent = tr("images.drawing", "Drawing ({s} s). The chat keeps answering while it works.", {s});
@@ -2137,7 +2238,7 @@ $("img-form").onsubmit = async (ev) => {
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
     const seconds = ((performance.now() - t0) / 1000).toFixed(0);
-    for (const d of j.data) imgShow(j, d, prompt, seconds);
+    for (const d of j.data) imgShow(j, d, body.prompt, seconds);
     $("img-hint").textContent = tr("images.done", "Done. Right-click an image to save it.");
   } catch (e) {
     $("img-hint").textContent = "";

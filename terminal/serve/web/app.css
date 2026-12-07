@@ -267,6 +267,10 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .img-form{display:flex;flex-direction:column;gap:12px}
 .img-prompt{height:auto;padding:10px 14px;resize:vertical}
 .img-row{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+.img-words-row{align-items:center}
+.img-check{display:flex;align-items:center;gap:6px;font-size:var(--st-fs-sm);color:var(--st-ink-soft);cursor:pointer}
+.img-check input{width:15px;height:15px;accent-color:var(--st-accent);margin:0}
+.img-words-used{font-size:var(--st-fs-xs);color:var(--st-ink-muted);overflow-wrap:anywhere}
 .img-results{display:flex;flex-direction:column;gap:12px}
 .img-results figure{margin:0}
 .img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}

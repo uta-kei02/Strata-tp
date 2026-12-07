@@ -305,5 +305,12 @@
   "images.seedRandom": "aléatoire",
   "images.size": "Taille",
   "images.steps": "Étapes",
-  "images.title": "Créer une image"
+  "images.title": "Créer une image",
+  "images.translate": "Convertir les mots en tags anglais",
+  "images.translateBtn": "En anglais",
+  "images.translateEmpty": "Le modèle n’a rien rendu avec quoi dessiner.",
+  "images.translateFail": "Les mots n’ont pas pu être convertis en anglais",
+  "images.translateKept": "Les mots sont restés tels quels : {m}",
+  "images.translateUsed": "Dessin avec : {p}",
+  "images.translating": "Conversion de vos mots en tags anglais…"
 }

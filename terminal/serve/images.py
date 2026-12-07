@@ -1151,6 +1151,8 @@ class ImageGen:
                "backends": list(RUNNERS), **self.totals}
         if self.browser:
             out["roots"] = self.browser.list_roots()   # what the web page's file browser can offer
+        if self.cfg.get("cfg_scale") is not None:
+            out["cfg_scale"] = self.cfg["cfg_scale"]   # the page prefills its CFG box from this, else it ships 6
         if self.progress:
             out["step"], out["steps"] = self.progress
         if self.last:

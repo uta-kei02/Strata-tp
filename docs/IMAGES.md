@@ -135,12 +135,28 @@ usable one's own contents.  The answer is `{roots, root, label, available, subpa
 dirs, files, extensions, truncated, limit}`; each file carries `name`, `rel_path`, `size_bytes`, `mtime` and
 `suggested_backend`.  With nothing registered the endpoint is a 404 and the page keeps the plain form.
 
+### Turning the words into English tags
+
+The checkpoints behind this tab read English tags, so the Images tab asks the model that is already on the card for
+the words first.  A **"Turn the words into English tags"** box (on by default) and a **"To English"** button sit under
+the prompt: with the box on, **Generate** hands a prompt written in any non-ASCII language to
+`POST /v1/chat/completions` *before* it asks for a picture, so the LLM is never stopped and nothing is downloaded.
+The ask is cold and short - `temperature: 0.2`, `max_tokens: 256`, `reasoning_budget_tokens: 64` - and wants exactly
+one line of Danbooru-style tags, so a thinking model spends its tokens on the tags instead of on an essay; the answer
+is read down to that one line and the words actually drawn with are shown as text under the form.  A translation that
+fails (no model loaded, an error, an empty answer) costs the draw nothing: the words are used exactly as they were
+typed and a quiet note says why.  **To English** does the same on purpose and writes the result back into the boxes,
+where it can still be edited.  The seconds shown count the drawing, not the translating.
+
+The CFG box opens at `6`, the number SDXL is drawn with; set `images.cfg_scale` and the page prefills that instead,
+until someone types a CFG of their own (`GET /v1/status` carries it).
+
 ### Runners
 
 | Runner | Draws with | Needs |
 | --- | --- | --- |
 | `sd-cli` (default) | stable-diffusion.cpp, as setup built it. | `images.exe`. |
-| `sdxl_python` | `terminal/serve/sdxl_worker.py` in its own process: `StableDiffusionXLPipeline.from_single_file` at `bf16` (or `fp16`) with `enable_vae_slicing()`, plus CPU offload when the card's free VRAM is too small. | A `python` with `torch` and `diffusers`; `gpu_index` picks the card. |
+| `sdxl_python` | `terminal/serve/sdxl_worker.py` in its own process: `StableDiffusionXLPipeline.from_single_file` at `bf16` (or `fp16`) with VAE slicing - whichever switch this diffusers build has, the VAE's `enable_slicing()` or the pipeline's `enable_vae_slicing()` - plus CPU offload when the card's free VRAM is too small. | A `python` with `torch` and `diffusers`; `gpu_index` picks the card. |
 | `comfy_api` | A ComfyUI server already running, driven over HTTP: `POST /prompt`, poll `/history/<id>`, `GET /view`, and always `POST /free` at the end so ComfyUI gives its VRAM back. | `base_url`, plus the chosen `.json` as the workflow. |
 
 The workflow is the chosen `.json` with `{{prompt}}`, `{{negative_prompt}}`, `{{seed}}`, `{{steps}}`,

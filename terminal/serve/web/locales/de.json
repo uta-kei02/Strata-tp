@@ -290,5 +290,12 @@
   "images.seedRandom": "zufällig",
   "images.size": "Größe",
   "images.steps": "Schritte",
-  "images.title": "Ein Bild erstellen"
+  "images.title": "Ein Bild erstellen",
+  "images.translate": "Wörter in englische Tags umwandeln",
+  "images.translateBtn": "Ins Englische",
+  "images.translateEmpty": "Das Modell hat nichts zurückgegeben, womit sich zeichnen ließe.",
+  "images.translateFail": "Die Wörter konnten nicht ins Englische umgewandelt werden",
+  "images.translateKept": "Die Wörter blieben, wie sie waren: {m}",
+  "images.translateUsed": "Gezeichnet mit: {p}",
+  "images.translating": "Ihre Wörter werden in englische Tags verwandelt…"
 }

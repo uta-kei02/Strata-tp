@@ -290,5 +290,12 @@
   "images.seedRandom": "aleatorio",
   "images.size": "Tamaño",
   "images.steps": "Pasos",
-  "images.title": "Haz una imagen"
+  "images.title": "Haz una imagen",
+  "images.translate": "Convertir las palabras en etiquetas en inglés",
+  "images.translateBtn": "A inglés",
+  "images.translateEmpty": "El modelo no ha devuelto nada con lo que dibujar.",
+  "images.translateFail": "Las palabras no se han podido convertir al inglés",
+  "images.translateKept": "Las palabras se han quedado como estaban: {m}",
+  "images.translateUsed": "Dibujando con: {p}",
+  "images.translating": "Convirtiendo tus palabras en etiquetas en inglés…"
 }

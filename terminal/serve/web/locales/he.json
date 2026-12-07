@@ -314,5 +314,12 @@
   "images.seedRandom": "אקראי",
   "images.size": "גודל",
   "images.steps": "צעדים",
-  "images.title": "לייצר תמונה"
+  "images.title": "לייצר תמונה",
+  "images.translate": "הפיכת המילים לתגים באנגלית",
+  "images.translateBtn": "לאנגלית",
+  "images.translateEmpty": "המודל לא החזיר שום דבר שאפשר לצייר איתו.",
+  "images.translateFail": "לא ניתן היה להפוך את המילים לאנגלית",
+  "images.translateKept": "המילים נשארו כמו שהיו: {m}",
+  "images.translateUsed": "מצייר עם: {p}",
+  "images.translating": "המילים שלך הופכות לתגים באנגלית…"
 }

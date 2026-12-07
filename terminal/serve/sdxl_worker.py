@@ -87,23 +87,43 @@ def _sides(job: dict) -> tuple[int, int]:
 
 def _progress(steps: int):
     """A per-step progress line in the shape serve/images.py watches (its STEP_LINE: "|== | 3/20 - 0.42s/it"), so
-    /v1/status can say how far along a picture is while this process is drawing it."""
+    /v1/status can say how far along a picture is while this process is drawing it.
+
+    diffusers calls a per-step callback back with the callback_kwargs dict it handed in, and uses whatever the
+    callback returns as the kwargs for the step that follows - so answering None stops a draw part way through.
+    The dict goes straight back, and an empty one when this diffusers did not hand one over."""
     t0 = time.monotonic()
 
     def report(*args, **kwargs):
+        handed = args[-1] if (args and isinstance(args[-1], dict)) else kwargs.get("callback_kwargs")
+        back = handed if isinstance(handed, dict) else {}
         step = None
         for arg in list(args) + list(kwargs.values()):
             if isinstance(arg, int) and 0 <= arg <= steps:
                 step = arg
                 break
-        if step is None:
-            return None
-        secs = (time.monotonic() - t0) / max(1, step + 1)
-        print(f"|{'=' * (step * 30 // max(1, steps))}{'.' * (30 - step * 30 // max(1, steps))}| "
-              f"{step + 1}/{steps} - {secs:.2f}s/it", flush=True)
-        return None
+        if step is not None:
+            secs = (time.monotonic() - t0) / max(1, step + 1)
+            print(f"|{'=' * (step * 30 // max(1, steps))}{'.' * (30 - step * 30 // max(1, steps))}| "
+                  f"{step + 1}/{steps} - {secs:.2f}s/it", flush=True)
+        return back
 
     return report
+
+
+def vae_slicing(pipe) -> str:
+    """Decode a picture in rows instead of all at once, which is what keeps the VAE inside a card that is still
+    holding the UNet.  diffusers moved this switch off the pipeline ("enable_vae_slicing") and onto the VAE itself
+    ("vae.enable_slicing"), and which one exists depends on the build installed here, so both names are tried.
+    -> the door that answered: "vae", "pipeline", or "none" when neither exists (it decodes whole, and costs VRAM)."""
+    vae = getattr(pipe, "vae", None)
+    if hasattr(vae, "enable_slicing"):
+        vae.enable_slicing()
+        return "vae"
+    if hasattr(pipe, "enable_vae_slicing"):
+        pipe.enable_vae_slicing()
+        return "pipeline"
+    return "none"
 
 
 def render(job: dict, out_dir) -> list[Path]:
@@ -140,7 +160,9 @@ def render(job: dict, out_dir) -> list[Path]:
             pipe.scheduler = getattr(diffusers, name).from_config(pipe.scheduler.config)
         else:
             print(f"sdxl_worker: no {name} in this diffusers; drawing with the checkpoint's own schedule", flush=True)
-    pipe.enable_vae_slicing()
+    if vae_slicing(pipe) == "none":
+        print("sdxl_worker: this diffusers has no VAE slicing switch at all, so the decode holds the whole "
+              "picture at once", flush=True)
 
     if cuda:
         try:

@@ -117,6 +117,13 @@
         </div>
         <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"
                   data-i18n-placeholder="images.promptPlaceholder"></textarea>
+        <div class="img-row img-words-row">
+          <label class="img-check"><input type="checkbox" id="img-translate" checked>
+            <span data-i18n="images.translate">Turn the words into English tags</span></label>
+          <button type="button" class="st-btn st-btn--secondary" id="img-translate-btn"
+                  data-i18n="images.translateBtn">To English</button>
+        </div>
+        <span class="img-words-used" id="img-prompt-used"></span>
         <label class="st-field"><span data-i18n="images.negative">Negative prompt</span>
           <textarea class="st-input img-prompt" id="img-negative" rows="2" placeholder="what to leave out"
                     aria-label="Negative prompt" data-i18n-placeholder="images.negativePlaceholder"></textarea></label>
@@ -129,7 +136,8 @@
           <label class="st-field"><span data-i18n="images.steps">Steps</span>
             <input class="st-input" id="img-steps" type="number" min="1" max="100" placeholder="server default"></label>
           <label class="st-field"><span data-i18n="images.cfg">CFG</span>
-            <input class="st-input" id="img-cfg" type="number" min="0" max="20" step="0.5" placeholder="server default"></label>
+            <input class="st-input" id="img-cfg" type="number" min="0" max="20" step="0.5" value="6"
+                   placeholder="server default"></label>
           <label class="st-field"><span data-i18n="images.seed">Seed</span>
             <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"
                    data-i18n-placeholder="images.seedRandom"></label>
