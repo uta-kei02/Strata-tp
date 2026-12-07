@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +27,13 @@ namespace fnx {
 namespace l2 {
 
 namespace {
+
+// FNX_L2_BANK_MIB: how many bank leases are holding the tier right now (see l2_offload.hpp). An int, not a bool:
+// hand-backs nest (a promote that re-takes a bank an inner demote released), and the traders must stay down until
+// the outermost one is done. The shared mutex is relay_picks' own - taking it here is what drains a trade already in
+// flight, and only the two lock hand-offs, never a hold across the hand-back.
+std::atomic<int> banks_lease{0};
+std::mutex banks_lease_mu;
 
 constexpr double GIB = 1024.0 * 1024.0 * 1024.0;
 constexpr size_t MIB = 1u << 20;
@@ -1707,7 +1715,11 @@ void boundary(Model& m) {
     St& g = qs();
     if (!g.ready.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g.mu);
-    if (!g.ready.load(std::memory_order_seq_cst) || g.prefill || g.off_forever) return;
+    // a bank lease owns the arena: its bytes may already be unmapped, so a trade made now could publish a row onto
+    // physical memory the driver took back. rows_out() stays non-zero for as long as any bank is out, which is
+    // exactly the window in which this policy has no business re-laying anything.
+    if (!g.ready.load(std::memory_order_seq_cst) || g.prefill || g.off_forever ||
+        banks_lease.load(std::memory_order_acquire) > 0 || banks::rows_out() > 0) return;
     Ctx& c = shared();
     const size_t nidx = (size_t) NL * NEXP;
     if (!c.ok || c.at.size() != nidx) return;
@@ -1755,6 +1767,14 @@ void boundary(Model& m) {
         stage(m, c, g, pick);
     }
     if (g.diag.rounds % kReportEvery == 0) report(g, nullptr);
+}
+
+// A bank hand-back needs the policy to have nothing in flight. One lock, one release: the caller keeps the bank
+// table's mutex, not this one, so a decode round that arrives during the hand-back walks past the gate above
+// instead of queueing behind gigabytes of D2H.
+void drain_for_banks() {
+    St& g = qs();
+    std::lock_guard<std::mutex> lock(g.mu);
 }
 
 // A prefill pass is about to run. It re-plans the streamed slots and may re-lay the arena, so anything still
@@ -1808,6 +1828,25 @@ void prefill_end() {
     g.scan_n = g.scan.size();
 }
 }  // namespace q2
+
+// ------------------------------------------------------------------ FNX_L2_BANK_MIB: who owns the tier right now
+void banks_lease_begin() {
+    if (banks_lease.fetch_add(1, std::memory_order_acq_rel) > 0) return;   // an inner lease: already held
+    // Two hand-offs, in the order every other path here already uses (traders first, bank table after - the bank
+    // table's holder never reaches for a trader). relay_picks() runs on the request thread and boundary() on the
+    // decode thread: a trade that started before the flag went up is finished by the time both locks are ours.
+    std::lock_guard<std::mutex> relay_lock(banks_lease_mu);
+    q2::drain_for_banks();
+}
+
+void banks_lease_end() {
+    if (banks_lease.fetch_sub(1, std::memory_order_acq_rel) <= 1)
+        banks_lease.store(0, std::memory_order_release);   // the outermost lease is the one that ends it
+}
+
+bool banks_lease_held() {
+    return banks_lease.load(std::memory_order_acquire) > 0 || banks::rows_out() > 0;
+}
 
 // FNX_L2_DIRECT_LOAD's first half, run by model.cpp while the model is still on disk. Everything here is what
 // setup() does, done earlier and from the model file's sizes instead of from the cards' expert caches (which do not
@@ -2554,6 +2593,13 @@ void drop_host(Model& m)
                     if (p.gone[i]) {
                         row_hgu[e] = row_hdn[e] = nullptr;
                         row_cg[e] = row_cd[e] = nullptr;
+                        // A bank lease reads the host copy of a dropped row, never its device alias. The alias is the
+                        // old pinned block, which goes away right after the tables land, so a bank run must not leave
+                        // it in the table the card reads in place: null means 'no tier, no in-place read' to moe.cuh.
+                        if (l2::banks::enabled()) {
+                            if (p.ogu[i] == p.ohu[i]) row_gu[e] = nullptr;
+                            if (p.o_dn[i] == p.ohd[i]) row_dn[e] = nullptr;
+                        }
                         continue;
                     }
                     const size_t rk = (size_t)(cw.cpu_host_gu[i] - ob) / eb;
@@ -2981,8 +3027,8 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
     if (!counts || n != 2 * nidx) return;   // nothing to rank; the dry-run has already said so once
     if (!dec_maps()) return;   // no decode tier for a card: its picks never went near the arena
 
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
+    // the same mutex a bank lease takes to drain this function: a hand-back and a re-lay may never cross
+    std::lock_guard<std::mutex> lock(banks_lease_mu);
     static bool off_forever = false;   // one failed re-lay and this run never tries again
     if (off_forever) return;
     static std::map<std::string, bool> said;
@@ -2991,6 +3037,14 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         said[why] = true;
         std::fprintf(stderr, "fnx: l2: dyn: swap: off: %s%c", why, 10);
     };
+    // A bank lease holds the tier: while a hand-back runs, or while any bank is out, part of the arena is not mapped
+    // at all. Trading into one of those bytes would be a silent write into freed memory, so this re-lay simply does
+    // not happen - the placement stays exactly as the lease left it and the LLM answers from L1 plus the banks that
+    // are still up.
+    if (banks_lease.load(std::memory_order_acquire) > 0 || banks::rows_out() > 0) {
+        say("a bank lease holds the tier");
+        return;
+    }
     static std::vector<unsigned long long> last;   // the tally as of the last re-lay that actually landed
     static Seg* dseg = nullptr;                    // one segment at a time, for the tier's own fold
     static unsigned long long* dfold = nullptr;

@@ -7,6 +7,7 @@
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../src/l2_bank_pick.hpp"
@@ -205,6 +206,149 @@ int main() {
     // and the ask that the tier can already answer moves nothing, even on this crowded arena
     const Sel roomy = pick_banks(machine, moff, mlen, mcold, may, 3000 * MiB, 4600 * MiB, false);
     check(roomy.banks.empty() && roomy.met_target, "4600 MiB free already: a 4500 MiB target asks for no bank");
+
+    // 5. the same demote seen from where the card either reads a weight or faults: the prefill row table, plus the
+    //    two live re-lay policies that move arena rows on their own schedule. The first live run of FNX_L2_BANK_MIB
+    //    lost both 2080 Ti at once to Xid 31 (FAULT_PDE, ACCESS_TYPE_VIRT_READ) one layer into the prefill after a
+    //    demote, because the row table still pointed at the pinned copy the drop had already cudaFreeHost'ed.
+    {
+        const size_t row_mib = 2;                              // one arena row, both cards' slices together
+        const size_t nlayer = 64;                              // NL
+        const int cap = (int) (384 * MiB / (row_mib * MiB));   // FNX_PF_STAGE_MIB=384 -> rows one layer can stage
+        check(cap == 192, "a 384 MiB stage holds 192 rows of this shape, and a layer is only ~44 rows");
+
+        // the answer table itself, row by row. A run that never demoted, a stage that is full, and a row that still
+        // owns a page-locked copy: reading it in place is exactly what that run has always done, and may still do.
+        check(row_home(false, false, true, false, false, false) == RowHome::InPlace,
+              "stage full but the card owns its pinned copy: in place, the way it always was");
+        check(row_home(true, false, false, true, false, false) == RowHome::Slot,
+              "a first-tier slot answers from the card, lease or no lease - and the lease never touches L1");
+        check(row_home(false, true, false, true, false, false) == RowHome::Tier,
+              "a row the tier holds is masked out of the card's jobs, so its entry is never read");
+        check(row_home(false, false, false, true, false, true) == RowHome::Stage,
+              "a row the lease parked crosses into the stage by copy engine instead of by pointer");
+        check(row_home(false, false, false, true, false, false) == RowHome::None,
+              "parked but no stage row left: refused, which is a message - not an Xid");
+        check(row_home(false, false, false, false, false, false) == RowHome::None,
+              "nothing readable at all is refused too, banks or no banks");
+        check(!may_deref_gpu(RowHome::None), "the answer nobody can read is the one that must not reach a kernel");
+        check(may_deref_gpu(RowHome::Slot) && may_deref_gpu(RowHome::Stage) && may_deref_gpu(RowHome::InPlace),
+              "device bytes, a staged device copy and a mapped pinned copy are all readable");
+
+        std::vector<char> slot(nrows, 0);   // 223 rows share a first-tier slot; they answer from the card either way
+        for (size_t e = 0; e < 223 && e < nrows; ++e)
+            if (e % 13 == 0) slot[(size_t) e] = 1;
+        size_t slot_total = 0;
+        for (size_t e = 0; e < nrows; ++e) slot_total += slot[e] ? 1 : 0;
+        check(slot_total == 18, "the desk names 18 of its rows as first-tier duplicates");
+
+        std::vector<char> named(nrows, 0);
+        for (int e : got.experts) named[(size_t) e] = 1;   // the rows the partial demote handed back to L3
+
+        // what the traders see: not one row left in the arena may cross a handed-back bank, or its at[] offset -
+        // what relay_picks moves and what l2_dec's map resolves - would name bytes with no physical memory behind
+        // them, inside an address range that stayed reserved on purpose for the decode CUDA Graphs.
+        std::vector<char> demoted_bank(machine.size(), 0);
+        for (int b : got.banks) demoted_bank[(size_t) b] = 1;
+        bool seats_clear = true;
+        for (size_t e = 0; e < nrows; ++e) {
+            if (named[e]) continue;
+            for (int cb : banks_of(machine, moff[e], mlen[e]))
+                if (demoted_bank[(size_t) cb]) seats_clear = false;
+        }
+        check(seats_clear, "no row left in the arena crosses a handed-back bank, so neither trader can reach one");
+
+        std::vector<Bank> down = machine;
+        for (int b : got.banks) down[(size_t) b].resident = false;
+        std::vector<Bank> gone = machine;
+        for (Bank& b : gone) b.resident = false;
+        check(dyn_may_trade(machine), "an untouched tier is the traders' own, exactly as before the knob existed");
+        check(!dyn_may_trade(down), "one bank out: FNX_L2_DYN and FNX_L2_2Q must not re-lay anything");
+        check(!dyn_may_trade(gone), "a full demote stops them the same way");
+        for (Bank& b : down) b.resident = true;
+        check(dyn_may_trade(down), "after the promote the tier is theirs again");
+
+        // the pass's own plan, one layer at a time, exactly as prefill.cu builds it: DROP_HOST=2 means not one row
+        // has a host copy of its own, so every row the lease parked has to be lifted and the stage is what says
+        // whether that is possible. Returns (staged, refused); in_place must never appear at all.
+        const auto plan_layer = [&](int stage_rows, const std::vector<char>& gone_rows, size_t lo, size_t hi) {
+            int n_park = 0;
+            for (size_t e = lo; e < hi; ++e)
+                if (!slot[e] && gone_rows[e]) ++n_park;
+            const int fit = 0;   // no row of this desk has a copy of its own to lift: nothing to reserve for them
+            int k = 0, staged = 0, refused = 0;
+            for (size_t e = lo; e < hi; ++e) {
+                const bool has_slot = slot[e] != 0;
+                const bool tier_takes = !has_slot && !gone_rows[e];
+                const RowHome home = row_home(has_slot, tier_takes, /*host_copy=*/false, gone_rows[e] != 0,
+                                              /*ram_room=*/k < fit, /*park_room=*/k < stage_rows);
+                check(home != RowHome::InPlace, "a row with no copy of its own never answers in place again");
+                if (home == RowHome::None) {
+                    check(gone_rows[e] != 0 && !has_slot, "the rows refused are exactly the parked ones that did not fit");
+                    ++refused;
+                }
+                if (home == RowHome::Stage) {
+                    ++staged;
+                    ++k;
+                }
+                check(home != RowHome::Tier || !gone_rows[e], "a row whose bank went is not the tier's to run");
+            }
+            check(n_park == 0 || staged > 0, "a layer with parked rows lifts at least one of them");
+            return std::make_pair(staged, refused);
+        };
+
+        size_t staged_part = 0, refused_part = 0, park_part = 0;
+        for (size_t l = 0; l < nlayer; ++l) {
+            const size_t lo = l * nrows / nlayer, hi = (l + 1) * nrows / nlayer;
+            for (size_t e = lo; e < hi; ++e)
+                if (!slot[e] && named[e]) ++park_part;
+            const std::pair<int, int> r = plan_layer(cap, named, lo, hi);
+            staged_part += (size_t) r.first;
+            refused_part += (size_t) r.second;
+        }
+        check(park_part == got.experts.size() - [&] { size_t s = 0; for (int e : got.experts) s += slot[(size_t) e] ? 1 : 0; return s; }(),
+              "the rows a demote handed back are the parked rows plus the ones the card answers from its own slot");
+        check(refused_part == 0, "a real 384 MiB stage lifts every parked row: this demote needs no refusal at all");
+        check(staged_part == park_part, "and it lifts exactly those rows, not one row more");
+
+        {
+            // the same pass with a stage too small for what the lease took: the rows that do not fit are refused by
+            // name, and not one of them is handed back the pointer the drop invalidated. The pick hands back the
+            // COLDEST banks, so the parked rows pile into the last third of the arena and the early layers have
+            // nothing to lift at all - a stage of N per layer lifts min(N, what that layer parked).
+            const int squeeze = 8;
+            size_t staged = 0, refused = 0, want = 0, capped = 0;
+            for (size_t l = 0; l < nlayer; ++l) {
+                const size_t lo = l * nrows / nlayer, hi = (l + 1) * nrows / nlayer;
+                size_t park_here = 0;
+                for (size_t e = lo; e < hi; ++e)
+                    if (!slot[e] && named[e]) ++park_here;
+                want += park_here < (size_t) squeeze ? park_here : (size_t) squeeze;
+                if (park_here > (size_t) squeeze) ++capped;
+                const std::pair<int, int> r = plan_layer(squeeze, named, lo, hi);
+                staged += (size_t) r.first;
+                refused += (size_t) r.second;
+            }
+            check(capped > 0, "the parked rows pile into the cold layers, so a stage of 8 really does bite");
+            check(staged == want, "a stage of 8 lifts 8 per layer where 8 waited, and never one row further");
+            check(refused == park_part - staged && refused > 0, "the rest are named and the request is refused");
+        }
+
+        {
+            // and the full demote, which is the mode a draw on the whole card asks for: every row of every layer
+            // comes up through the stage, so a tier with no bank left still answers the LLM.
+            const std::vector<char> everything(nrows, 1);
+            size_t staged = 0, refused = 0;
+            for (size_t l = 0; l < nlayer; ++l) {
+                const size_t lo = l * nrows / nlayer, hi = (l + 1) * nrows / nlayer;
+                const std::pair<int, int> r = plan_layer(cap, everything, lo, hi);
+                staged += (size_t) r.first;
+                refused += (size_t) r.second;
+            }
+            check(refused == 0, "the full demote answers every row out of the stage: no bank, and no fault either");
+            check(staged == nrows - slot_total, "every row that is not a first-tier slot came up; the slots stayed put");
+        }
+    }
 
     std::printf("l2_bank_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;

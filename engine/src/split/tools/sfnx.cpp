@@ -89,10 +89,10 @@ long long l2_kv(const std::string& line, const char* key, long long dflt) {
 
 std::string l2_num(const char* k, long long v) { return " " + std::string(k) + "=" + std::to_string(v); }
 
-// the tier as it stands, one line. `ok` is 1 because the question was answered; an unbanked arena answers too.
-std::string l2_status_line() {
-    const fnx::l2::banks::Status st = fnx::l2::banks::status();
-    std::string s = "L2 ok=1";
+// the tier's fields, with no leading command and no `ok=` of its own. Both lines are built from this one, so a
+// field added here can never land in the wrong place on either of them.
+std::string l2_status_fields(const fnx::l2::banks::Status& st) {
+    std::string s;
     s += l2_num("enabled", st.enabled ? 1 : 0);
     s += " state=" + st.state;
     s += l2_num("tier_gpu", st.dev);
@@ -110,6 +110,11 @@ std::string l2_status_line() {
     return s;
 }
 
+// the tier as it stands, one line. `ok` is 1 because the question was answered; an unbanked arena answers too.
+std::string l2_status_line() {
+    return "L2 ok=1" + l2_status_fields(fnx::l2::banks::status());
+}
+
 // what a demote or a promote did, with the tier's state after it on the same line (one read answers both)
 std::string l2_outcome_line(const fnx::l2::banks::Outcome& o) {
     std::string s = std::string("L2 ok=") + (o.ok ? "1" : "0");
@@ -122,7 +127,7 @@ std::string l2_outcome_line(const fnx::l2::banks::Outcome& o) {
     s += l2_num("free_before_mib", o.free_before_mib);
     s += l2_num("free_after_mib", o.free_after_mib);
     s += l2_num("take_ms", (long long) o.took_ms);
-    s += l2_status_line().substr(6);   // state=... onwards; the ok= is already there
+    s += l2_status_fields(fnx::l2::banks::status());   // state=... onwards; the ok= is already there
     if (!o.why.empty()) s += " why=" + o.why;
     return s;
 }
@@ -784,7 +789,7 @@ struct Server {
             // between two windows (this loop: upkeep, request polling, page rooms, finishing slots)
             static const bool wstats = fnx::env_flag("FNX_BATCH_STATS");
             static std::chrono::steady_clock::time_point t_prev_end{};
-            static double acc_out = 0, acc_win = 0, acc_ver = 0, acc_dr = 0, acc_say = 0;
+            static double acc_out = 0, acc_win = 0, acc_ver = 0, acc_dr = 0;
             static int nwin = 0;
             const auto tw0 = std::chrono::steady_clock::now();
             if (wstats && t_prev_end.time_since_epoch().count() != 0) {
@@ -803,7 +808,7 @@ struct Server {
                 if (++nwin == 100) {
                     std::fprintf(stderr, "fnx: window cycle (100 windows, means in ms): between windows %.1f, window() %.1f = verify_rows %.1f + draft_next %.1f + the rest %.1f\n", acc_out / nwin,
                                  acc_win / nwin, acc_ver / nwin, acc_dr / nwin, (acc_win - acc_ver - acc_dr) / nwin);
-                    acc_out = acc_win = acc_ver = acc_dr = acc_say = 0;
+                    acc_out = acc_win = acc_ver = acc_dr = 0;
                     nwin = 0;
                 }
             }

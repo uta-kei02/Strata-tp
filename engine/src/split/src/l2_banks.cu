@@ -31,6 +31,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -573,11 +574,30 @@ struct G {
     bool munlocked = false;
     size_t munlock_bytes = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
+    std::atomic<long long> rows_out{0};   // rows the cards can no longer read in place; see rows_out()
 };
 
 G& g() {
     static G v;
     return v;
+}
+
+// Recount the rows that lost their in-place answer. A parked block is pageable scratch (std::malloc), so only a
+// copy into a staged device buffer or a CPU worker may read it; a clean-dropped row has no host entry at all. Both
+// cases show up the same way here: the card's host table has a hole. Called under s.mu, four times, never per token.
+void recount_rows_out(Model& m) {
+    G& s = g();
+    long long n = 0;
+    for (const Victim& v : s.out)
+        for (int t = 0; t < NCARD; ++t) {
+            if ((size_t) t >= m.cards.size()) break;
+            const CardW& cw = m.cards[(size_t) t];
+            if ((size_t) v.i >= cw.ec_host_gu.size() || !cw.ec_host_gu[(size_t) v.i] || !cw.ec_host_dn[(size_t) v.i]) {
+                ++n;
+                break;
+            }
+        }
+    s.rows_out.store(n, std::memory_order_release);
 }
 
 // The arena's untouched tail is the room a card's own demotion would write into (l2_offload.cu:2746 reads
@@ -645,6 +665,8 @@ long long ram_floor_mib() {
 }
 
 bool enabled() { return g().on; }
+
+long long rows_out() { return g().rows_out.load(std::memory_order_acquire); }
 
 bool owns(const void* p) {
     const G& s = g();
@@ -742,6 +764,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     s.va_bytes = logical;
     s.bank_bytes = bank;
     s.banks = std::move(banks);
+    s.rows_out.store(0, std::memory_order_release);
     return true;
 }
 
@@ -771,6 +794,7 @@ void free_arena(char*& p) {
     for (Victim& v : s.out)
         if (v.block) std::free(v.block);
     s.out.clear();
+    s.rows_out.store(0, std::memory_order_release);
     s.ram_held = 0;
     s.pf_down = false;
     s.pf_bytes = 0;
@@ -789,6 +813,12 @@ void free_arena(char*& p) {
 Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool all, bool allow_pf_bypass) {
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     Outcome o;
+    // Take the traders' lease before the table lock and hold it for the whole hand-back: relay_picks() (FNX_L2_DYN=2)
+    // and boundary() (FNX_L2_2Q) re-lay arena rows on their own schedule, and while banks are being unmapped they
+    // must not read or publish a byte the driver has already taken back. The lease is two lock hand-offs plus a
+    // flag, not a hold - a decode round that arrives mid-hand-back steps around the gate instead of queueing behind
+    // gigabytes of D2H, which is what keeps the LLM answering. Order is always lease -> table, never table -> lease.
+    const l2::BanksLease lease;
     G& s = g();
     std::lock_guard<std::mutex> guard(s.mu);
     if (!s.on || s.banks.empty()) {
@@ -1176,6 +1206,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     for (Victim& v : victims) s.ram_held += v.need;
     s.out.insert(s.out.end(), victims.begin(), victims.end());
     std::sort(s.out.begin(), s.out.end(), [](const Victim& a, const Victim& b) { return a.i < b.i; });
+    recount_rows_out(m);
     clamp_demote_room(c, s.banks);
 
     const long long free_after = tier_free_mib(c.dev);
@@ -1215,6 +1246,12 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
 Outcome promote(Model& m, long long restore_mib, bool all) {
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     Outcome o;
+    // Take the traders' lease before the table lock and hold it for the whole hand-back: relay_picks() (FNX_L2_DYN=2)
+    // and boundary() (FNX_L2_2Q) re-lay arena rows on their own schedule, and while banks are being unmapped they
+    // must not read or publish a byte the driver has already taken back. The lease is two lock hand-offs plus a
+    // flag, not a hold - a decode round that arrives mid-hand-back steps around the gate instead of queueing behind
+    // gigabytes of D2H, which is what keeps the LLM answering. Order is always lease -> table, never table -> lease.
+    const l2::BanksLease lease;
     G& s = g();
     std::lock_guard<std::mutex> guard(s.mu);
     if (!s.on || s.banks.empty()) {
@@ -1431,6 +1468,7 @@ Outcome promote(Model& m, long long restore_mib, bool all) {
         }
     }
     s.out = std::move(keep);
+    recount_rows_out(m);
 
     if (s.pf_down) {
         if (pf::restore_stream_slots()) {

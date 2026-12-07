@@ -201,6 +201,53 @@ inline RowAnswer row_answer(const std::vector<char>& have_host, const std::vecto
     return out;
 }
 
+// dyn_may_trade(): may a live re-lay policy (FNX_L2_DYN=2's relay_picks, FNX_L2_2Q's boundary) move a row while the
+// banks stand like this? No, as soon as one bank is out: the trader reads at[] as "arena byte offset", and a bank
+// this lease unmapped has no physical memory behind its address at all. A write there is a silent corruption, a
+// read a page fault - and neither shows up as an error the trader can see, because the address range stayed
+// reserved on purpose so the decode CUDA Graphs never had to be rebuilt.
+//
+// A run that never demoted has every bank resident, so this says yes exactly as loud as it always did.
+inline bool dyn_may_trade(const std::vector<Bank>& banks) {
+    for (const Bank& b : banks)
+        if (!b.resident) return false;
+    return true;
+}
+
+// RowHome: where one expert row's bytes are for the pass that is being planned, and - the point of the whole enum -
+// whether a Turing kernel is allowed to read them in place. The prefill table builder (prefill.cu:1583-1639) walks
+// this decision per row; the fault that FNX_L2_BANK_MIB's first live run hit was a row that answered "the table
+// still points at the pinned copy" when the drop had already freed it (Xid 31 FAULT_PDE, VIRT_READ).
+//
+//   slot      the row sits in one of the card's own first-tier slots: device bytes, always readable
+//   tier      the 5070 streams or holds it, so the entry is masked out of the card's jobs and never read
+//   stage     lifted into the pass's device stage by a copy engine: device bytes, always readable
+//   in_place  the card reads its own host copy where the table points - legal only while that copy is mapped pinned
+//   none      nobody holds readable bytes: the pass must refuse this row by name, not fault on it later
+//
+//   slot            this row took a first-tier slot this pass (p.slot_h[i] >= 0)
+//   tier_takes      the tier planned a slot for it (pf_tier && l2::pf::take(i))
+//   host_copy       the card still owns a page-locked copy of its slice (w.ec_host_gu / _dn both non-null)
+//   parked          a lease parked the bank, so L3 (w.cpu_host_gu / _dn) holds the bytes and a copy engine can lift them
+//   ram_room        a stage row is still free for a row with its own host copy (k < fit)
+//   park_room       a stage row is still free for a row the lease parked (k < room)
+enum class RowHome { Slot, Tier, Stage, InPlace, None };
+
+inline RowHome row_home(bool slot, bool tier_takes, bool host_copy, bool parked, bool ram_room, bool park_room) {
+    if (slot) return RowHome::Slot;
+    if (tier_takes) return RowHome::Tier;
+    if (host_copy && ram_room) return RowHome::Stage;
+    if (!host_copy && parked && park_room) return RowHome::Stage;
+    // A row with no copy of its own has exactly one way left, and reading the table where the drop left a freed
+    // pointer is not it: it is named and the request is refused instead.
+    if (!host_copy) return RowHome::None;
+    return RowHome::InPlace;
+}
+
+// may_deref_gpu(): is a kernel allowed to read this answer? Everything but `none` is either device bytes or a copy
+// engine's destination; `in_place` is only reached for a row that still owns a mapped host copy (see above).
+inline bool may_deref_gpu(RowHome h) { return h != RowHome::None; }
+
 }   // namespace banks
 }   // namespace l2
 }   // namespace fnx

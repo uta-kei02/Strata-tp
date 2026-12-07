@@ -38,6 +38,13 @@ long long ram_floor_mib();
 // the arena really is banks (set by the reserve() that took the knob, cleared when the arena is given back).
 bool enabled();
 
+// How many demoted rows no card can read in place (its host copy went back, so only L3 - the parked block or a
+// fresh read of the original file - can answer it). A prefill pass that does not stage reads its experts where the
+// table points, so this number is what tells it staging is mandatory. Lock-free atomic read: the LLM's own path may
+// ask it once per pass and never waits on a lease. 0 until a demote has taken something, which is why a run that
+// never called demote behaves exactly as it always did.
+long long rows_out();
+
 struct Status {
     bool enabled = false;          // the arena is banked
     std::string state = "unavailable";   // active | partial_l3 | demoted_l3 | unavailable

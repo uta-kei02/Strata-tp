@@ -15,6 +15,7 @@
 #include "pf_ring_plan.hpp"
 #include "l2_pf.hpp"   // rev.15-M2b-1: the routed experts on an opt-in third card
 #include "l2_offload.hpp"   // rev.15-M3-1: FNX_L2_DROP_HOST asks a short pass to run the arena's experts on the tier
+#include "l2_banks.hpp"   // FNX_L2_BANK_MIB: a bank lease left rows only host RAM can answer
 #include "../../tpopt/tp_opt.hpp"
 #if FNX_HIP
 #endif
@@ -1357,8 +1358,16 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
     }
-    // a prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time
-    const bool staging = pf_[0]->stage[0] && (int) tokens.size() >= pf_[0]->stage_rows;
+    // A prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time. A bank lease is
+    // the one case where that is not safe: FNX_L2_BANK_MIB handed the arena back in pieces, and a row whose bank
+    // went no longer holds a copy a card may read where the table points - the parked block is pageable scratch, and
+    // a row that went clean to its file has nothing at all. rows_out() counts exactly those rows and is 0 for a run
+    // that never demoted, so a run that did not borrow the card asks - and gets - what it always asked for.
+    const bool pf_lease = l2::banks::rows_out() > 0;
+    if (pf_lease && !pf_[0]->stage[0])
+        throw Refused("prefill: a bank lease left rows only host RAM can answer, and this run has no prompt stage"
+                      " (FNX_PF_STAGE_MIB)");
+    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || pf_lease);
     int K = PF_PASS;
     for (const Pf* p : pf_) K = std::min(K, p->pass);
     if (pass_rows_ > 0) K = std::max(1, std::min(K, pass_rows_ / pf_c_));
@@ -1515,6 +1524,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     int pf_rows = 0;
     for (const PfChunk& ck : chunks) pf_rows = std::max(pf_rows, (int) ck.tokens.size());
     bool pf_tier = false;
+    // the same read, taken where the tables are built. A pass that is not staging can never stage a row, so a lease
+    // only ever means something once staging is on - and with no lease every value below is what it was.
+    const bool pf_lease = staging && l2::banks::rows_out() > 0;
+    std::string lease_gap;   // the first row nobody can read, named once the collective group is closed
     struct L2PfPassGuard {
         ~L2PfPassGuard() { l2::pf::end_pass(); }
     } l2_pf_pass_guard;
@@ -1534,12 +1547,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         ckc(cudaStreamSynchronize(b.st), "slots");
     });
     // one call for the whole pass, outside the per-card loop: the tier's table is the same for both cards
-    pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk);
+    pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, !pf_lease);
     // rev.15-M3-1b: a staged pass can end in a tail shorter than the streaming bound (a 12 rows x 1 chunks pass of a
     // long prompt), and plan() then hands it back to the cards - which no longer hold a copy of what the arena holds.
     // Ask once more for the arena alone before anything decides where the bytes go: the tier keeps its residents, the
     // cards keep their own, and the pass neither copies from a null nor faults on one.
-    if (!pf_tier && l2::ctx().dropped) pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, /*stream=*/false);
+    if (!pf_tier && !pf_lease && l2::ctx().dropped) pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, /*stream=*/false);
     each([&](int, CardBuf& b, const CardW& w, Pf& p) {
             const ExpertCache& ec = w.ec;
             static int no_host = 0;   // an entry nobody can read is named three times at most, never quietly
@@ -1548,9 +1561,26 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
                 int n_ram = 0;
                 for (int e = 0; e < NEXP; ++e) n_ram += p.slot_h[l * NEXP + e] < 0 ? 1 : 0;
-                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));
+                const int cap = (int) (p.stage_bytes / (gs + ds));   // rows the stage holds, the gu half and the dn half
+                int fit = std::min(n_ram, cap);
+                int room = fit;
+                if (pf_lease) {
+                    // The rows this pass can only answer by lifting them into the stage first: no host copy of its
+                    // own left, but the lease parked a block. Reserve their room before the ordinary rows get any, so
+                    // a layer of hot slots cannot squeeze the lease's rows out and turn a copy into a fault.
+                    int n_park = 0;
+                    for (int e = 0; e < NEXP; ++e) {
+                        const size_t i = (size_t) l * NEXP + e;
+                        if (p.slot_h[i] >= 0) continue;
+                        if (pf_tier && l2::pf::take(i)) continue;
+                        if (w.ec_host_gu[i] && w.ec_host_dn[i]) continue;
+                        if (w.cpu_host_gu[i] && w.cpu_host_dn[i]) ++n_park;
+                    }
+                    fit = std::min(n_ram, cap - std::min(n_park, cap));
+                    room = cap;   // the parked rows may use every row of the stage the RAM rows left above
+                }
                 char* gu_at = p.stage[l & 1];
-                char* dn_at = gu_at + (size_t) fit * gs;
+                char* dn_at = gu_at + (size_t) (pf_lease ? cap : fit) * gs;
                 std::vector<Pf::Copy>& cp = p.copies[l];
                 cp.clear();
                 auto add = [&](const char* src, char* dst, size_t n) {
@@ -1576,14 +1606,33 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);
                         ++k;
                         p.staged += gs + ds;
+                    } else if (pf_lease && !(w.ec_host_gu[i] && w.ec_host_dn[i]) && w.cpu_host_gu[i] && w.cpu_host_dn[i] &&
+                                    k < room) {
+                        // L3 with an answer the lease kept: the parked block is page-able scratch, so it is not a
+                        // pointer a Turing kernel may deref. It crosses into the stage by copy engine instead (the
+                        // cudaMemcpyDefault of stage_in below) and the card reads the device side - which is exactly
+                        // the row that used to leave the table pointing at pinned memory this run had already freed.
+                        p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
+                        add(w.cpu_host_gu[i], gu_at + (size_t) k * gs, gs);
+                        add(w.cpu_host_dn[i], dn_at + (size_t) k * ds, ds);
+                        ++k;
+                        p.staged += gs + ds;
                     } else {
                         // no byte is ever copied out of a copy that does not exist: cudaMemcpyAsync answers
                         // "invalid argument" for a null source and the whole pass dies with it (this is exactly how the
                         // 12-row tail of FNX_L2_DROP_HOST=2 ended). The entry falls back to where it was, and an entry
                         // neither the host nor the tier can read is named instead of faulting later as an Xid 31.
-                        if ((!w.ec_host_gu[i] || !w.ec_host_dn[i]) && no_host < 3) {
-                            ++no_host;
-                            std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no host copy and no tier for this pass\n", l, e);
+                        if (!w.ec_host_gu[i] || !w.ec_host_dn[i]) {
+                            // Under a lease this is the null that would fault: name the row and refuse the request
+                            // (the throw runs after the group closes; throwing in here would skip GroupEnd and posts).
+                            if (pf_lease && lease_gap.empty())
+                                lease_gap = "layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                                            " has no readable copy after a bank hand-back: FNX_PF_STAGE_MIB is too"
+                                            " small for the rows the lease took";
+                            if (no_host < 3) {
+                                ++no_host;
+                                std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no host copy and no tier for this pass\n", l, e);
+                            }
                         }
                         p.ep_hgu[i] = w.ec_host_gu[i], p.ep_hdn[i] = w.ec_host_dn[i];
                         p.in_place += gs + ds;
@@ -1593,6 +1642,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaMemcpyAsync(p.ep_gu, p.ep_hgu, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, b.st), "tables");
             ckc(cudaMemcpyAsync(p.ep_dn, p.ep_hdn, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, b.st), "tables");
         });
+        // the lambda runs inside an NCCL group: throwing there would leave the group open and the posts unsent, so the
+        // gap is recorded in there and refused here. Nothing has been launched yet, so the LLM is untouched and the
+        // request is the only thing that fails.
+        if (!lease_gap.empty()) throw Refused("prefill: " + lease_gap);
     }
     else if (l2::ctx().dropped) {
     // rev.15-M3-1 (FNX_L2_DROP_HOST): a pass that does not stage - 1..FNX_PF_STAGE_ROWS-1 tokens, the 1,100-row

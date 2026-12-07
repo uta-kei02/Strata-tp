@@ -186,7 +186,35 @@ void boundary(Model& m);
 void prefill_begin();
 void prefill_end();
 
+// FNX_L2_BANK_MIB: a bank hand-back is about to move arena bytes. Take the policy's lock once, briefly, so nothing
+// is still mid-commit when the first byte moves - and give it straight back: holding it across a hand-back that
+// copies gigabytes would hold a decode round hostage with it, which is the one thing this feature may not do.
+void drain_for_banks();
+
 }  // namespace q2
+
+// FNX_L2_BANK_MIB lends the tier's VRAM to another program while the LLM keeps answering. Two live re-lay policies
+// move arena rows on their own schedule - FNX_L2_DYN=2's relay_picks() and FNX_L2_2Q's boundary() - and a lease
+// unmaps the very bytes they would read or write. So a lease stops both: every later call finds the flag and
+// returns at its own gate (no lock, no wait, no token lost), and the two lock hand-offs below drain a trade that was
+// already in flight. The flag counts, because a demote inside a promote is legal and the last one out turns it off.
+// Lock order is always lease -> bank table (l2_banks' own mutex), never the other way round: nothing that holds the
+// bank table ever takes a lease, so no path can cross.
+void banks_lease_begin();
+void banks_lease_end();
+
+// true while a lease is held or any bank is out. The decode path never calls it; the two traders and the prompt
+// path do.
+bool banks_lease_held();
+
+// the lease as a scope guard, so every return path - including a refusal partway through a hand-back - hands the
+// traders back their arena.
+struct BanksLease {
+    BanksLease() { banks_lease_begin(); }
+    ~BanksLease() { banks_lease_end(); }
+    BanksLease(const BanksLease&) = delete;
+    BanksLease& operator=(const BanksLease&) = delete;
+};
 
 // FNX_L2_DIRECT_LOAD's first half: what the tier will hold, decided before the loader pins a byte of host RAM.
 // model.cpp calls preplan() the moment the L1 residency plan is final and before it sizes the page-locked expert

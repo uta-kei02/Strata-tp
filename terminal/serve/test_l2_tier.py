@@ -246,6 +246,34 @@ class EngineLines(unittest.TestCase):
         self.assertEqual(out["last_demote_ms"], 900)
         self.assertEqual(out["why"], "the card gave back 16 of 30 banks (free 3772 MiB): retry when it is quieter")
 
+    # sfnx.cpp answers a demote with the move's own fields and then the tier's fields, and both lines are built by
+    # one helper (tools/sfnx.cpp:92-133). The first live run pasted `l2_status_line().substr(6)` instead: "L2 ok=1"
+    # is 7 characters, so the "1" of the ok= was left behind and welded onto the tail of take_ms. The machine's
+    # 1,671 ms demote came back through the server as 16,711 ms.
+    def test_the_take_ms_of_a_move_line_survives_the_fields_that_follow(self):
+        fields = (" enabled=1 state=partial_l3 tier_gpu=0 tier_free_mib=4593 bank_mib=128 banks_total=45 "
+                  "banks_active=24 banks_demoted=21 l2_pf_active=1 demoted_experts=1326 freed_bytes=2726297600 "
+                  "ram_bytes=2818329600 last_demote_ms=1671 last_promote_ms=0")
+        head = ("L2 ok=1 met=1 banks=21 experts=1326 freed_mib=2688 ram_mib=2688 pf_bypassed=0 "
+                "free_before_mib=1906 free_after_mib=4594 take_ms=1671")
+        out = StrataEngine._l2_parse(head + fields + "\n")
+        self.assertEqual(out["take_ms"], 1671)
+        self.assertEqual(out["free_after_mib"], 4594)
+        self.assertEqual(out["last_demote_ms"], 1671)
+        self.assertEqual(out["state"], "partial_l3")
+        self.assertEqual(out["banks_demoted"], 21)
+        # the same line the way it went out before the fix: one leftover digit, ten times the time
+        skewed = StrataEngine._l2_parse(head + "1" + fields + "\n")
+        self.assertEqual(skewed["take_ms"], 16711)
+        self.assertNotEqual(skewed["take_ms"], out["take_ms"])
+
+    def test_the_engine_builds_both_of_its_L2_lines_from_one_field_list(self):
+        src = (Path(__file__).resolve().parents[2] / "engine/src/split/tools/sfnx.cpp").read_text()
+        self.assertIn("std::string l2_status_fields(const fnx::l2::banks::Status& st)", src)
+        self.assertIn('return "L2 ok=1" + l2_status_fields(fnx::l2::banks::status());', src)
+        self.assertIn("s += l2_status_fields(fnx::l2::banks::status());", src)
+        self.assertNotIn("l2_status_line().substr", src)
+
 
 class TheView(unittest.TestCase):
     """The endpoint's shape: every promised key, the two running totals named in full, bools where the wire has 1."""
