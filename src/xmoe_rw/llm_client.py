@@ -29,6 +29,7 @@ fall back to offline conditioning instead of crashing a generation run.
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import threading
@@ -415,6 +416,18 @@ L2_MODES = ("off", "partial", "full")
 L2_STATES = ("active", "partial_l3", "demoted_l3", "unavailable")
 
 
+def whole_mib(value: Optional[float]) -> Optional[int]:
+    """Round an amount of MiB up to a whole number for the wire.
+
+    The tier only moves in whole banks, and the server takes these fields as
+    strict integers -- a ``4500.0`` on the wire used to come back as a 400.
+    ``None`` stays ``None``, which the server reads as "nothing asked".
+    """
+    if value is None:
+        return None
+    return int(math.ceil(float(value)))
+
+
 def l2_status(
     base_url: str,
     *,
@@ -443,18 +456,21 @@ def l2_demote(
 
     The LLM keeps serving: the demoted experts fall back to the host-RAM MoE
     path on the very next token, so this is a tier change, not a restart.
+
+    Every MiB figure leaves as a whole number; the tier validates them as
+    strict integers and answers 400 for anything else.
     """
     base = normalize_base_url(base_url)
     if not base:
         return {"ok": False, "status": 0, "body": None, "error": "llm url not set", "elapsed_ms": 0.0}
     payload: Dict[str, Any] = {
-        "target_free_mib": float(target_free_mib),
+        "target_free_mib": whole_mib(target_free_mib),
         "all": bool(all),
         "allow_pf_bypass": bool(allow_pf_bypass),
         "timeout_s": float(timeout),
     }
     if release_mib is not None:
-        payload["release_mib"] = float(release_mib)
+        payload["release_mib"] = whole_mib(release_mib)
     call = transport or _request
     return call(endpoint(base, L2_DEMOTE_PATH), payload=payload, timeout=timeout)
 
@@ -475,7 +491,7 @@ def l2_promote(
         return {"ok": False, "status": 0, "body": None, "error": "llm url not set", "elapsed_ms": 0.0}
     payload = {"all": bool(all), "timeout_s": float(timeout)}
     if restore_mib is not None:
-        payload["restore_mib"] = float(restore_mib)
+        payload["restore_mib"] = whole_mib(restore_mib)
     call = transport or _request
     url = endpoint(base, L2_PROMOTE_PATH)
     tries = max(1, int(attempts))

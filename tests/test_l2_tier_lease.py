@@ -47,6 +47,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 for _p in (ROOT / "src", ROOT / "experiments" / "comfy_bridge"):
@@ -73,6 +75,24 @@ from xmoe_rw.slot_abi import SlotKind, SourceFamily
 
 MIB = 1024 * 1024
 FIXTURE = {"channels": (8, 16), "context_dim": 24, "depth": 1, "seed": 4242}
+
+
+def post_json(url: str, payload: Dict[str, Any]) -> tuple:
+    """POST raw JSON and report ``(status, body)``; 4xx and 5xx come back as-is."""
+    blob = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=blob, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            return int(reply.status), json.loads(reply.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        exc.close()
+        try:
+            return int(exc.code), json.loads(raw)
+        except json.JSONDecodeError:  # pragma: no cover - the stub always answers JSON
+            return int(exc.code), {"raw": raw}
 
 
 def tier_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -533,6 +553,82 @@ class L2LeaseTransportTests(unittest.TestCase):
         self.assertTrue(bool(idle.as_dict()["requested"]), "a lease is requested by default")
         self.assertEqual(idle.as_dict()["target_free_mib"], 4000.0)
 
+    def test_every_mib_field_leaves_as_a_whole_number(self) -> None:
+        """The tier takes whole banks, so ``4500.0`` on the wire is a 400.
+
+        The first machine run sent ``target_free_mib: 4500.0`` and the server
+        refused it; every MiB figure now goes out as an ``int``.
+        """
+        transport = ScriptedTransport(healthy_answers())
+        lease = self.make(transport, target_free_mib=4500.0)
+        lease.acquire()
+        sent = transport.payload_for("/v1/l2/demote")
+        self.assertEqual(sent["target_free_mib"], 4500)
+        self.assertIsInstance(sent["target_free_mib"], int)
+        self.assertNotIsInstance(sent["target_free_mib"], bool)
+        # nothing on the wire may carry a decimal point, or the strict server 400s
+        self.assertEqual(json.dumps(sent["target_free_mib"]), "4500")
+        lease.release()
+
+        exact = ScriptedTransport(
+            {
+                "/v1/l2/status": [resp("active", 2100.0)],
+                "/v1/l2/demote": [resp("partial_l3", 4100.0)],
+                "/v1/l2/promote": [resp("active", 2100.0)],
+            }
+        )
+        answer = llm_client.l2_demote(
+            BASE, target_free_mib=4000.0, release_mib=129.2, transport=exact
+        )
+        self.assertTrue(bool(answer["ok"]), answer)
+        sent = exact.payload_for("/v1/l2/demote")
+        self.assertEqual(sent["release_mib"], 130, "a fraction of a bank rounds up, never down")
+        self.assertIsInstance(sent["release_mib"], int)
+
+        up = ScriptedTransport(
+            {
+                "/v1/l2/status": [resp("active", 2100.0)],
+                "/v1/l2/promote": [resp("active", 2100.0)],
+            }
+        )
+        answer = llm_client.l2_promote(BASE, restore_mib=2048.0, transport=up)
+        self.assertTrue(bool(answer["ok"]), answer)
+        sent = up.payload_for("/v1/l2/promote")
+        self.assertEqual(sent["restore_mib"], 2048)
+        self.assertIsInstance(sent["restore_mib"], int)
+        # saying nothing about an amount stays null-shaped: no field at all
+        bare = ScriptedTransport(
+            {
+                "/v1/l2/status": [resp("active", 2100.0)],
+                "/v1/l2/promote": [resp("active", 2100.0)],
+            }
+        )
+        llm_client.l2_promote(BASE, all=True, transport=bare)
+        self.assertNotIn("restore_mib", bare.payload_for("/v1/l2/promote"))
+
+    def test_a_refused_demote_leaves_the_lease_unacquired(self) -> None:
+        """A 503 demote is not a borrow: the lease never claims the bank."""
+        transport = ScriptedTransport(
+            {
+                "/v1/l2/status": [resp("active", 2100.0)],
+                "/v1/l2/demote": [
+                    resp("active", 2100.0, ok=False, status=503, error="no bank came down")
+                ],
+                "/v1/l2/promote": [resp("active", 2100.0)],
+            }
+        )
+        lease = self.make(transport)
+        lease.acquire()
+        mid = lease.as_dict()
+        self.assertFalse(bool(mid["acquired"]), mid)
+        self.assertEqual(mid["errors"], ["demote failed: no bank came down"])
+        self.assertEqual(mid["state_during"], "active")
+        # the safety net still runs: banks that stepped down by accident get handed back
+        lease.release()
+        record = lease.as_dict()
+        self.assertIn("/v1/l2/promote", transport.routes)
+        self.assertFalse(bool(record["ok"]), record)
+
     def test_record_carries_exactly_the_documented_fields(self) -> None:
         transport = ScriptedTransport(healthy_answers())
         with self.make(transport) as lease:
@@ -760,6 +856,7 @@ def make_stub_handler() -> type:
         promote_calls = 0
         chat_calls = 0
         promote_refusals = 0
+        demote_refusals = 0
         demote_payload: Dict[str, Any] = {}
         promote_payload: Dict[str, Any] = {}
         state_when_chat = ""
@@ -807,6 +904,23 @@ def make_stub_handler() -> type:
                 "last_promote_ms": 30.0,
             }
 
+        @staticmethod
+        def _whole_mib(body: Dict[str, Any], key: str, default: Any) -> Optional[int]:
+            """The same strict rule ``server.py`` applies: whole numbers only.
+
+            A tier bank is never a fraction of a MiB, so the real server reads
+            these fields as ``isinstance(v, int) and not isinstance(v, bool)``
+            and answers 400 for anything else.  Keeping the stub as strict as
+            the real thing is what makes a client that sends ``4500.0`` fail
+            here instead of passing a test that production would reject.
+            """
+            value = body.get(key, default)
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{key}: a whole number of MiB (0 or more), or null")
+            return int(value)
+
         def do_GET(self) -> None:  # noqa: N802 - http.server naming
             cls = type(self)
             if self.path == "/v1/l2/status":
@@ -822,12 +936,23 @@ def make_stub_handler() -> type:
             if self.path == "/v1/l2/demote":
                 cls.demote_calls += 1
                 cls.demote_payload = body
+                try:
+                    target = self._whole_mib(body, "target_free_mib", 0)
+                except ValueError as exc:
+                    self._send({"error": {"message": str(exc)}}, status=400)
+                    return
+                if cls.demote_refusals > 0:
+                    cls.demote_refusals -= 1
+                    self._send(
+                        {"error": {"message": "no bank came down"}, "state": cls.state},
+                        status=503,
+                    )
+                    return
                 want_all = bool(body.get("all"))
-                target = float(body.get("target_free_mib") or 0.0)
                 if want_all:
                     banks = cls.banks_total
                 else:
-                    gap = max(0.0, target - cls.free_mib)
+                    gap = max(0.0, float(target or 0) - cls.free_mib)
                     banks = int(gap // cls.bank_mib) + (1 if gap > 0 else 0)
                 cls.banks_demoted = min(cls.banks_total, cls.banks_demoted + banks)
                 cls.free_mib += cls.banks_demoted * cls.bank_mib
@@ -836,6 +961,11 @@ def make_stub_handler() -> type:
             elif self.path == "/v1/l2/promote":
                 cls.promote_calls += 1
                 cls.promote_payload = body
+                try:
+                    self._whole_mib(body, "restore_mib", None)
+                except ValueError as exc:
+                    self._send({"error": {"message": str(exc)}}, status=400)
+                    return
                 if cls.promote_refusals > 0:
                     cls.promote_refusals -= 1
                     self._send({"error": "no free vram yet", "state": cls.state}, status=503)
@@ -971,6 +1101,44 @@ class L2LeaseHttpServerTests(unittest.TestCase):
         self.assertEqual(int(self.handler.chat_calls), 0)
         self.assertEqual(self.handler.state, "active")
         self.assertTrue(bool(lease.as_dict()["ok"]))
+
+    def test_the_tier_takes_whole_mib_only_and_the_lease_sends_whole_mib(self) -> None:
+        """Strict stub, real socket: ``4500.0`` is a 400, the lease ships ``4500``."""
+        status, body = post_json(f"{self.base}/v1/l2/demote", {"target_free_mib": 4500.0})
+        self.assertEqual(status, 400, body)
+        self.assertIn("whole number", str(body))
+        self.assertEqual(self.handler.state, "active")
+        self.assertEqual(int(self.handler.banks_demoted), 0)
+
+        with llm_client.L2DemoteLease(
+            self.base, mode="partial", target_free_mib=4500.0, handle_signals=False
+        ) as lease:
+            answer = llm_client.chat(self.base, "night scene", model="stub-llm")
+        record = lease.as_dict()
+        sent = self.handler.demote_payload["target_free_mib"]
+        self.assertEqual(sent, 4500)
+        self.assertIsInstance(sent, int)
+        self.assertNotIsInstance(sent, bool)
+        self.assertGreaterEqual(float(record["free_after_demote_mib"]), 4500.0)
+        # and the LLM answered while its own banks sat in L3
+        self.assertEqual(self.handler.state_when_chat, "partial_l3")
+        self.assertTrue(bool(answer["ok"]), answer)
+        self.assertTrue(bool(record["ok"]), record)
+        self.assertEqual(record["state_after"], "active")
+
+    def test_a_refused_demote_over_a_socket_never_claims_the_lease(self) -> None:
+        """The server's 503 ("no bank came down") must not read as a borrow."""
+        self.handler.demote_refusals = 1
+        lease = llm_client.L2DemoteLease(self.base, mode="partial", handle_signals=False)
+        lease.acquire()
+        record = lease.as_dict()
+        self.assertFalse(bool(record["acquired"]), record)
+        self.assertEqual(self.handler.state, "active")
+        self.assertEqual(int(self.handler.banks_demoted), 0)
+        lease.release()
+        self.assertEqual(int(self.handler.promote_calls), 1)
+        self.assertEqual(self.handler.state, "active")
+        self.assertFalse(bool(lease.as_dict()["ok"]), lease.as_dict())
 
 
 def healthy_lease_row(*, mode: str = "partial") -> Dict[str, Any]:
