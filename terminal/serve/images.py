@@ -155,13 +155,195 @@ def _model_field(req: dict):
     raise ImageRequestError("model: a name, \"browse:<root>:<path>\", or {\"root\": ..., \"rel_path\": ...}")
 
 
+# ---- the two side asks the text engine already on the card can make for a request: english words, and a verdict
+# on whether this turn of the conversation wants a picture at all.  Both are ordinary chat requests made through
+# the same engine the answer comes from (server.translate_words, server.auto_image_draw), so no second model is
+# loaded and no extra VRAM is spent; and both are pure here, so a test can check them without a server.
+
+# What the model is asked to do with words written in the user's own language.  Deliberately the same words the
+# web page uses (web/app.js IMG_TRANSLATE_SYSTEM): a request that sets "auto_translate" must draw the picture the
+# Images tab would have drawn, not a different one.
+TRANSLATE_SYSTEM = ("Rewrite the image prompt I give you as an English image prompt. Answer with exactly one "
+                    "line: comma separated Danbooru style tags first, then a short plain English description of "
+                    "the same scene. Keep every detail, invent nothing. Think as little as possible. No "
+                    "explanation, no label, no quotes, no markdown, no line break.")
+
+# The other ask: draw, or just answer?  One line of json back and nothing else, because the verdict travels to an
+# auto_image client as strata_image and must never leak into the chat text it also asked for.
+DRAW_JUDGE_SYSTEM = ("Decide whether the last user message asks you to draw or generate a picture. Answer with "
+                     "exactly one line of json and nothing else: {\"draw\": true or false, \"prompt\": \"english "
+                     "image prompt\", \"negative_prompt\": \"optional english negative prompt\", \"size\": "
+                     "\"1024x1024\" or \"832x1216\" or \"1216x832\"}. The prompt is comma separated Danbooru "
+                     "style tags first, then a short plain English description of the scene the user described. "
+                     "Answer draw false when the user asks a question, talks about code or text, or does not "
+                     "clearly want a new picture. Think as little as possible.")
+
+# Both asks are cold and short on purpose: the point is tags or a verdict, not an essay.  A Qwen-style thinking
+# model that spends its reasoning budget on the ask leaves too little for the answer afterwards, so the budget is
+# clipped in the request itself (Service.reasoning_budget reads it from exactly these fields).
+SIDE_TEMPERATURE = 0.2
+SIDE_MAX_TOKENS = 256
+SIDE_THINKING_BUDGET = 64
+ANSWER_CAP = 4000
+JUDGE_TURNS = 6
+JUDGE_TURN_CHARS = 900
+
+NON_ASCII = re.compile(r"[^\x00-\x7F]")
+THINK_BLOCK = re.compile(r"<\s*(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(<\s*/\s*\1\s*>|$)", re.I)
+CODE_FENCE = re.compile(r"```[A-Za-z0-9_+-]*|```")
+PROMPT_LABEL = re.compile(r"^[\s\-*#>]*?(?:prompt|tags?)\s*[:：]\s*", re.I)
+
+
+def needs_translation(text) -> bool:
+    """Worth handing to the model?  Japanese, korean, chinese, full-width punctuation: anything outside plain
+    ascii, because sd-cli and the SDXL checkpoints behind this endpoint were both trained on english tags.  The
+    twin of the page's own check (web/app.js imgNeedsTranslate)."""
+    return bool(NON_ASCII.search(text if isinstance(text, str) else ""))
+
+
+def side_body(model, system: str, user) -> dict:
+    """One chat request for a side ask: cold, short, reasoning budget clipped, never a stream."""
+    return {"model": model, "messages": [{"role": "system", "content": system},
+                                         {"role": "user", "content": str(user or "")}],
+            "stream": False, "temperature": SIDE_TEMPERATURE, "max_tokens": SIDE_MAX_TOKENS,
+            "reasoning_budget_tokens": SIDE_THINKING_BUDGET}
+
+
+def answer_line(said) -> str:
+    """The drawable line out of a side ask.  ``said`` is the whole payload dict or the raw text the engine spoke.
+    A thinking model wraps its work in <think> / <reasoning> blocks and likes to open with "Prompt:", and a
+    json verdict may arrive inside a code fence; the ask was for one line, so the first non-empty line that
+    survives is the answer and everything after it is chatter.  "" means "nothing usable", a failure."""
+    if isinstance(said, dict):
+        choices = said.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else {}
+        part = choice.get("message") or choice.get("delta") or {} if isinstance(choice, dict) else {}
+        text = part.get("content") if isinstance(part, dict) else None
+        if not isinstance(text, str):
+            text = part.get("text") if isinstance(part, dict) else None
+        if not isinstance(text, str):
+            text = said.get("text") if isinstance(said.get("text"), str) else ""
+    else:
+        text = said if isinstance(said, str) else ""
+    lines = [line.strip() for line in re.split(r"\r?\n", THINK_BLOCK.sub("", text)) if line.strip()]
+    if not lines:
+        return ""
+    line = PROMPT_LABEL.sub("", lines[0]).strip()
+    return line.strip("'\"").strip().strip("`").strip()[:ANSWER_CAP]
+
+
+def recent_turns(messages, limit: int = JUDGE_TURNS, cap: int = JUDGE_TURN_CHARS) -> list:
+    """The last turns of the conversation as plain text, oldest first - what a draw verdict is made from.  Only
+    user and assistant turns with real words count; tool traffic, system prompts and empty answers are dropped,
+    and each turn is clipped so one long paste cannot crowd the rest out."""
+    turns = []
+    for msg in messages if isinstance(messages, list) else []:
+        if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+            continue
+        text = msg.get("content")
+        if isinstance(text, list):  # openai content parts: keep the words, drop the pictures
+            text = " ".join(str(part.get("text") or "") for part in text
+                            if isinstance(part, dict) and part.get("type") in (None, "text"))
+        if not isinstance(text, str):
+            text = ""
+        text = text.strip()
+        if text:
+            turns.append({"role": msg["role"], "text": text[:cap]})
+    keep = max(1, int(limit or 1))
+    return turns[-keep:]
+
+
+def judge_body(model, turns) -> dict:
+    """The chat request that decides whether this turn wants a picture: the last turns as plain text in, one
+    verdict line back."""
+    lines = [f"{t.get('role')}: {t.get('text')}" for t in turns
+             if isinstance(t, dict) and t.get("text")]
+    return side_body(model, DRAW_JUDGE_SYSTEM, "Conversation:\n" + "\n".join(lines))
+
+
+def parse_verdict(text) -> dict:
+    """The draw verdict out of whatever the engine answered.  Thinking blocks and code fences are dropped, then
+    the outermost braces are read as json.  Anything else - no json, a json array, draw false, a prompt the model
+    left empty - is the safe shape below: a client that asked for auto_image still gets its chat answer, it just
+    does not come with a picture.  Model output, so nothing in here may raise."""
+    safe = {"draw": False, "prompt": "", "negative_prompt": "", "size": ""}
+    s = CODE_FENCE.sub("", THINK_BLOCK.sub("", text if isinstance(text, str) else ""))
+    first, last = s.find("{"), s.rfind("}")
+    if first < 0 or last <= first:
+        return safe
+    try:
+        data = json.loads(s[first:last + 1])
+    except Exception:
+        return safe
+    if not isinstance(data, dict):
+        return safe
+    out = dict(safe)
+    for key in ("prompt", "negative_prompt", "size"):
+        value = data.get(key)
+        out[key] = value.strip() if isinstance(value, str) else ""
+    out["draw"] = data.get("draw") is True and bool(out["prompt"])
+    return out
+
+
+def usable_size(value, cfg=None) -> str:
+    """A size the verdict may actually use: "" when it invented one ("square", "99999x99999", "100x100"),
+    otherwise the shape parse_size accepts.  Falling back to the configured default is better than refusing a
+    picture over a size string."""
+    if not isinstance(value, str) or not value.strip() or value == "auto":
+        return ""
+    try:
+        w, h = parse_size(value, int((cfg or {}).get("max_side") or 2048))
+    except ImageRequestError:
+        return ""
+    return f"{w}x{h}"
+
+
+def image_request(options, prompt: str, negative_prompt=None, size=None, cfg=None) -> dict:
+    """The /v1/images/generations request an auto_image verdict turns into.  What the client put in
+    "image_options" wins over the verdict - model, backend, steps, cfg_scale, seed, n, background, response_format
+    and a negative_prompt it set itself are the client's - and the verdict only fills the words and the shape the
+    client left open.  Checked here as if it had come over the wire (parse_request), so the chat path cannot
+    smuggle an unchecked request into the drawing pipeline."""
+    opts = options if isinstance(options, dict) else {}
+    body = {"prompt": prompt, "n": 1, "response_format": "url"}
+    for key in ("model", "backend", "n", "steps", "cfg_scale", "seed", "background", "response_format"):
+        if opts.get(key) is not None:
+            body[key] = opts[key]
+    negative = opts.get("negative_prompt")
+    body["negative_prompt"] = negative if negative is not None else negative_prompt
+    want = opts.get("size") or usable_size(size, cfg)     # a verdict may invent a size; a client may not
+    if want:
+        body["size"] = want
+    return body
+
+
+def _bool_field(req: dict, key: str, default: bool = False) -> bool:
+    """A switch in the request json: a json boolean, or the words "true" / "false" (form-style and node clients
+    keep sending switches as strings).  Anything else is a 400 rather than a silent false, so a client that
+    believes it asked for a picture is never quietly answered without one."""
+    value = req.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    raise ImageRequestError(f"{key}: true or false")
+
+
 def parse_request(req: dict, cfg: dict) -> dict:
     """The fields of one /v1/images/generations request, checked.  Unknown OpenAI fields (quality, style, user,
     moderation) are accepted and ignored; an output format other than PNG is refused.  OpenAI's background:
     "transparent" keeps the model's own alpha; "opaque", "auto" or none puts the picture on white (flatten_png).
     Strata's own fields next to OpenAI's: "model" (a file from an images.browse_roots folder, or an images.profiles
     name), "backend" (which program draws it: sd-cli / sdxl_python / comfy_api), "negative_prompt", "cfg_scale",
-    "steps" and "size".  All optional - an OpenAI client that knows nothing about them gets its picture."""
+    "steps", "size" and "auto_translate" (true: the text engine already on the card turns the words into english
+    tags before the drawing program sees them, and the original words are the fallback; translate_words).  All
+    optional - an OpenAI client that knows nothing about them gets its picture."""
     prompt = req.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ImageRequestError("prompt: a non-empty string")
@@ -205,7 +387,7 @@ def parse_request(req: dict, cfg: dict) -> dict:
         cfg_scale = float(cfg_scale)
     return {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "response_format": fmt,
             "background": background, "model": model, "backend": backend, "negative_prompt": negative,
-            "cfg_scale": cfg_scale}
+            "cfg_scale": cfg_scale, "auto_translate": _bool_field(req, "auto_translate")}
 
 
 def write_prompt(work: Path, prompt: str) -> Path:
@@ -1139,11 +1321,17 @@ class ImageGen:
             else:
                 item["b64_json"] = base64.b64encode(png).decode("ascii")
             data.append(item)
-        return {"created": int(time.time()), "data": data,
-                "model": job.get("model_label") or self.model,
-                "output_format": "png", "size": f"{job['width']}x{job['height']}", "strata": figures,
-                "background": "transparent" if job.get("background") == "transparent" or job.get("alpha_kept")
-                else "opaque"}
+        out = {"created": int(time.time()), "data": data,
+               "model": job.get("model_label") or self.model,
+               "output_format": "png", "size": f"{job['width']}x{job['height']}", "strata": figures,
+               "background": "transparent" if job.get("background") == "transparent" or job.get("alpha_kept")
+               else "opaque"}
+        # auto_translate asked for on the request (1-1): what the words became, so a client can show or keep them.
+        # OpenAI's own field for the same thing, data[i].revised_prompt, already carries the english prompt.
+        for key in ("translated_prompt", "translated_negative_prompt"):
+            if job.get(key):
+                out[key] = job[key]
+        return out
 
     def status(self) -> dict:
         out = {"enabled": True, "model": self.model, "backend": self.cfg.get("backend"),

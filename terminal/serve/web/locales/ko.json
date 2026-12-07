@@ -297,5 +297,10 @@
   "images.translateFail": "문자를 영어로 변환할 수 없습니다",
   "images.translateKept": "문자가 원래 그대로 쓰였습니다: {m}",
   "images.translateUsed": "그림에 사용: {p}",
-  "images.translating": "문자를 영어 태그로 변환 중…"
+  "images.translating": "문자를 영어 태그로 변환 중…",
+  "chat.autoImage": "자동 이미지",
+  "chat.autoImageTitle": "이 답장에 이미지가 필요한지 서버에 묻고, 채팅이 계속 답하는 동안 비어 있는 GPU로 그림을 그립니다",
+  "chat.autoDrawing": "이 답장의 그림을 그리고 있습니다…",
+  "chat.autoImagePrompt": "그림에 사용: {p}",
+  "chat.autoImageFail": "그림을 그리지 못했습니다"
 }

@@ -149,6 +149,9 @@ async function loadHealth() {
     renderEmptyChat();
     syncThinkingUI();
     $("tab-btn-images").hidden = !health.image_generation;
+    // the chat's picture switch belongs to the Images feature: a server that cannot draw shows no pixel of it (#5601)
+    $("chat-auto-image-row").hidden = !health.image_generation;
+    $("chat-auto-image").checked = !!health.image_generation && store.get("auto_image", false) === true;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     if (health.image_generation) loadImageSettings();   // the Images tab: its model name and the folders to browse
     StrataExperts.init({headers, timeStr});
@@ -1201,6 +1204,62 @@ function updateAssistant(el, m, streaming) {
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
   const finish = el.querySelector("[data-msg-finish]");
   if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
+  renderAutoImage(el, m);
+}
+
+// ------------------------------------------------------------------ a picture the server drew for one turn
+// The "strata_image" field an auto_image reply carries (serve/server.py strata_image_for / _auto_image).  The box
+// lives beside the bubble, never inside it: updateAssistant rewrites the bubble's own html on every frame of a
+// stream, and an <img> rebuilt on each frame would reload the same png over and over.
+function chatAutoImageWanted() {
+  return !!(health && health.image_generation) && $("chat-auto-image").checked;
+}
+
+// the Images tab's own choices, sent along as image_options so the turn draws what this page would have drawn by hand
+function imgChatSelection() {
+  return imgChatOptions({model: IMG.file ? `browse:${IMG.file.root}:${IMG.file.rel_path}` : "",
+                         backend: $("img-backend").value, size: $("img-size").value,
+                         steps: $("img-steps").value, cfg_scale: $("img-cfg").value});
+}
+
+// the picture arrived (or did not) while the answer was still streaming: keep it on the message and say so quietly
+function onAutoImage(m, info) {
+  m.autoImage = (info && typeof info === "object") ? info : null;
+  if (m.autoImage && m.autoImage.error)
+    toast("warn", tr("chat.autoImageFail", "The picture could not be drawn"), String(m.autoImage.error), 8000);
+}
+
+// draw (or drop) the box.  Only the parts that changed get rebuilt, and every word goes through textContent.
+function renderAutoImage(el, m) {
+  const state = autoImageState(m.autoImage);
+  const shown = el.querySelector(".msg-auto-image");
+  if (state.kind === "none") { if (shown) shown.remove(); return; }
+  const key = [state.kind, state.src, state.prompt, state.error].join("|");
+  if (shown && shown.dataset.key === key) return;
+  if (shown) shown.remove();
+  const box = imgEl("div", "msg-auto-image", null);
+  box.dataset.key = key;
+  if (state.kind === "drawing") {
+    box.appendChild(imgEl("span", "muted cursor", tr("chat.autoDrawing", "Drawing a picture for this answer...")));
+  } else if (state.kind === "error") {
+    box.appendChild(imgEl("span", "msg-error", state.error));
+  } else {
+    const img = document.createElement("img");
+    img.src = state.src;
+    img.alt = state.prompt || tr("chat.image", "image");
+    img.onclick = () => imgZoom(state.src);
+    box.appendChild(img);
+    const tools = imgEl("div", "img-tools", null);
+    const dl = imgEl("a", "st-btn st-btn--secondary", tr("images.download", "Download"));
+    dl.href = state.src;
+    dl.download = `strata-${(m.autoImage || {}).seed || "image"}.png`;
+    tools.appendChild(dl);
+    box.appendChild(tools);
+    if (state.prompt)
+      box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: state.prompt})));
+  }
+  const bubble = el.querySelector(".st-bubble");
+  el.insertBefore(box, bubble ? bubble.nextSibling : null);
 }
 function renderChat() {
   const chat = $("chat");
@@ -1482,6 +1541,11 @@ async function generateReply(opts = {}) {
   }
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
+  // the switch above the send button: off adds nothing to the request at all, on asks the server to decide whether
+  // this turn wants a picture and to draw it on the spare card while the answer keeps coming (serve/server.py).
+  const autoImage = chatAutoImageBody(chatAutoImageWanted(), imgChatSelection());
+  Object.assign(body, autoImage);
+  if (autoImage.auto_image) m.autoImage = {drawing: true};
 
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
@@ -1516,6 +1580,7 @@ async function generateReply(opts = {}) {
           // an interjection waited for a running tool: it has its result now, so the answer can stop
           if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
         }
+        if (j.strata_image) onAutoImage(m, j.strata_image);   // the last frame before [DONE] carries the picture
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
@@ -1554,6 +1619,7 @@ async function generateReply(opts = {}) {
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
+  if (m.autoImage && m.autoImage.drawing) m.autoImage = null;   // the turn ended with no picture: leave no placeholder
   busy = null;
   setBusy(false);
   paintLive();
@@ -1566,6 +1632,7 @@ async function generateReply(opts = {}) {
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
 $("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
+$("chat-auto-image").onchange = () => store.set("auto_image", $("chat-auto-image").checked);
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -1952,6 +2019,45 @@ function imgTranslatedText(payload) {
   let line = lines.length ? lines[0] : "";
   line = line.replace(/^[\s\-*#>]*?(?:prompt|tags?)\s*[:：]\s*/i, "");
   return line.replace(/^["'`]+|["'`]+$/g, "").trim().slice(0, 4000);
+}
+
+// the chat's own switch (serve/server.py auto_image_switch): off sends nothing at all, so a request from a page
+// without the switch - or with the switch untouched - stays byte for byte what it always was.
+function chatAutoImageBody(on, options) {
+  if (!on) return {};
+  const body = {auto_image: true};
+  const opts = imgChatOptions(options);
+  if (Object.keys(opts).length) body.image_options = opts;
+  return body;
+}
+
+// the Images tab's boxes as "image_options", so the picture an auto turn draws is the one this page would have drawn
+// by hand.  An empty box is left out rather than sent as "" or 0: the server's own default is what should win then.
+function imgChatOptions(sel) {
+  const s = sel || {}, out = {};
+  for (const key of ["model", "backend", "size", "negative_prompt"]) if (s[key]) out[key] = String(s[key]);
+  for (const key of ["steps", "cfg_scale", "seed"]) {
+    if (s[key] === "" || s[key] == null) continue;
+    const n = Number(s[key]);
+    if (Number.isFinite(n)) out[key] = n;
+  }
+  return out;
+}
+
+// what one chat message's picture looks like.  Raw data in, raw data out (the words are the caller's, so tr() stays
+// outside this), which is what lets node test it.  "drawing" while the server works, "picture" once there is a png
+// this page may show at all (the imgSrc whitelist), "error" when the server said why it did not, "none" when the
+// turn simply had no picture and there is nothing to reserve room for.
+function autoImageState(info) {
+  const none = {kind: "none", src: "", prompt: "", error: ""};
+  if (!info || typeof info !== "object") return none;
+  const prompt = String(info.prompt || "");
+  if (info.drawing === true) return {kind: "drawing", src: "", prompt, error: ""};
+  const raw = info.url || (info.b64_json ? "data:image/png;base64," + info.b64_json : "");
+  const src = imgSrc(raw);
+  if (info.draw === true && src) return {kind: "picture", src, prompt, error: ""};
+  const error = String(info.error || "");
+  return error ? {kind: "error", src: "", prompt, error} : none;
 }
 // ---- images: the plain parts end ----
 

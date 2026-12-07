@@ -297,5 +297,10 @@
   "images.translateFail": "Las palabras no se han podido convertir al inglés",
   "images.translateKept": "Las palabras se han quedado como estaban: {m}",
   "images.translateUsed": "Dibujando con: {p}",
-  "images.translating": "Convirtiendo tus palabras en etiquetas en inglés…"
+  "images.translating": "Convirtiendo tus palabras en etiquetas en inglés…",
+  "chat.autoImage": "Imagen automática",
+  "chat.autoImageTitle": "Preguntar al servidor si esta respuesta quiere una imagen y dibujarla en la tarjeta libre mientras el chat sigue respondiendo",
+  "chat.autoDrawing": "Dibujando una imagen para esta respuesta…",
+  "chat.autoImagePrompt": "Dibujado con: {p}",
+  "chat.autoImageFail": "No se pudo dibujar la imagen"
 }

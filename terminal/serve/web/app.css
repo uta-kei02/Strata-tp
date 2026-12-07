@@ -270,6 +270,12 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .img-words-row{align-items:center}
 .img-check{display:flex;align-items:center;gap:6px;font-size:var(--st-fs-sm);color:var(--st-ink-soft);cursor:pointer}
 .img-check input{width:15px;height:15px;accent-color:var(--st-accent);margin:0}
+/* the chat's own "Auto image" switch, sitting right above the send button (web/app.js chatAutoImageWanted), and the
+   picture an auto_image turn came back with.  The switch stays hidden until health.image_generation says true. */
+.composer-auto{display:flex;align-items:center;gap:8px;padding:0 2px}
+.msg-auto-image{margin:8px 0 0;max-width:min(420px,100%)}
+.msg-auto-image img{display:block;width:100%;border-radius:var(--st-r-md);border:1px solid var(--st-line);cursor:zoom-in}
+.msg-auto-image .auto-caption{display:block;font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-top:4px;overflow-wrap:anywhere}
 .img-words-used{font-size:var(--st-fs-xs);color:var(--st-ink-muted);overflow-wrap:anywhere}
 .img-results{display:flex;flex-direction:column;gap:12px}
 .img-results figure{margin:0}

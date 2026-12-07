@@ -297,5 +297,10 @@
   "images.translateFail": "Die Wörter konnten nicht ins Englische umgewandelt werden",
   "images.translateKept": "Die Wörter blieben, wie sie waren: {m}",
   "images.translateUsed": "Gezeichnet mit: {p}",
-  "images.translating": "Ihre Wörter werden in englische Tags verwandelt…"
+  "images.translating": "Ihre Wörter werden in englische Tags verwandelt…",
+  "chat.autoImage": "Auto-Bild",
+  "chat.autoImageTitle": "Das Server fragen, ob diese Antwort ein Bild braucht, und es auf der freien Grafikkarte zeichnen, während der Chat weiterantwortet",
+  "chat.autoDrawing": "Ein Bild für diese Antwort wird gezeichnet…",
+  "chat.autoImagePrompt": "Gezeichnet mit: {p}",
+  "chat.autoImageFail": "Das Bild konnte nicht gezeichnet werden"
 }

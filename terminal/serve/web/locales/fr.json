@@ -312,5 +312,10 @@
   "images.translateFail": "Les mots n’ont pas pu être convertis en anglais",
   "images.translateKept": "Les mots sont restés tels quels : {m}",
   "images.translateUsed": "Dessin avec : {p}",
-  "images.translating": "Conversion de vos mots en tags anglais…"
+  "images.translating": "Conversion de vos mots en tags anglais…",
+  "chat.autoImage": "Image auto",
+  "chat.autoImageTitle": "Demander au serveur si cette réponse veut une image et la dessiner sur la carte libre pendant que le chat continue de répondre",
+  "chat.autoDrawing": "Dessin d’une image pour cette réponse…",
+  "chat.autoImagePrompt": "Dessiné avec : {p}",
+  "chat.autoImageFail": "L’image n’a pas pu être dessinée"
 }

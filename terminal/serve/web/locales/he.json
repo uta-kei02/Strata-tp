@@ -321,5 +321,10 @@
   "images.translateFail": "לא ניתן היה להפוך את המילים לאנגלית",
   "images.translateKept": "המילים נשארו כמו שהיו: {m}",
   "images.translateUsed": "מצייר עם: {p}",
-  "images.translating": "המילים שלך הופכות לתגים באנגלית…"
+  "images.translating": "המילים שלך הופכות לתגים באנגלית…",
+  "chat.autoImage": "תמונה אוטומטית",
+  "chat.autoImageTitle": "לשאול את השרת אם התשובה הזו צריכה תמונה, ולצייר אותה בכרטיס הפנוי בזמן שהצ'אט ממשיך לענות",
+  "chat.autoDrawing": "התמונה לתשובה זו מצטירת…",
+  "chat.autoImagePrompt": "צויר עם: {p}",
+  "chat.autoImageFail": "לא ניתן היה לצייר את התמונה"
 }

@@ -7317,6 +7317,129 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
+# ------------------------------------------------ the two asks the server makes of its own text engine
+# A request can ask for a picture without naming the words to draw it with ("auto_image"), and it can ask for words
+# written in the user's own language to be turned into english tags before they reach the drawing program
+# ("auto_translate").  Both are ordinary chat turns on the engine that is already loaded - no second model, no
+# extra VRAM - and both go through the same prepare/run pair a chat request goes through, so they queue for the
+# engine exactly like any other request.  What to ask and how to read the answer back are pure functions in
+# serve/images.py, where a test can check them without a running server.
+
+def side_generation(svc: Service, body: dict, cancel=None) -> str:
+    """One chat turn asked for by the server itself - a translation, a draw verdict - as the plain text the model
+    answered with.  Reasoning events are dropped: a thinking model's working-out is not the answer here.  Never
+    raises.  A side ask is a bonus on top of somebody else's request: an engine that is starting, busy, dead or
+    full must not turn it into a failed chat or a failed picture, so every failure answers "" and the caller falls
+    back to the words it already had."""
+    events = None
+    try:
+        req = svc.with_shared(body, "openai")
+        messages, tools, kwargs = openai_to_messages(req)
+        if cancel is None:
+            cancel = threading.Event()
+        ids, thinking, max_new = svc.prepare(messages, tools, kwargs, body.get("max_tokens") or 0,
+                                             req=req, cancel=cancel)
+        events = svc.run(ids, thinking, tools, max_new, req, cancel, declared_only=True)
+        parts, said = [], 0
+        for kind, item in events:
+            if kind == "event" and getattr(item, "kind", "") == "content" and getattr(item, "text", ""):
+                parts.append(item.text)
+                said += len(item.text)
+                if said >= images_api.ANSWER_CAP:
+                    break
+        return "".join(parts)
+    except Exception:
+        return ""
+    finally:
+        # a side ask that stopped early, or failed, hands the engine's turn back now rather than whenever the
+        # collector gets round to it: the picture this request wants next is waiting behind that turn
+        if events is not None:
+            with contextlib.suppress(Exception):
+                events.close()
+
+
+def translate_words(svc: Service, job: dict, cancel=None):
+    """auto_translate (a /v1/images/generations request, and an auto_image draw whose client asked for it too):
+    put the job's words into english tags with the text engine that is already on the card, before the drawing
+    program sees them, because sd-cli and the SDXL checkpoints behind this endpoint were both trained on english
+    tags.  Only words that are not already plain ascii are handed over, and every failure - engine not loaded,
+    engine refused, nothing usable came back - leaves the original words in place: a picture drawn from the
+    user's own wording beats no picture at all.  Records what changed in the job as translated_prompt /
+    translated_negative_prompt, which is what the response shows back."""
+    if not job.get("auto_translate"):
+        return
+    if not svc.loaded():
+        print("[strata] image: auto_translate asked for, but no text engine is loaded; drawing the words as "
+              "they are", flush=True)
+        return
+    for field, note in (("prompt", "translated_prompt"), ("negative_prompt", "translated_negative_prompt")):
+        words = job.get(field)
+        if not images_api.needs_translation(words):
+            continue
+        line = images_api.answer_line(side_generation(
+            svc, images_api.side_body(svc.model, images_api.TRANSLATE_SYSTEM, words), cancel))
+        if line:
+            job[field], job[note] = line, line
+            print(f"[strata] image: auto_translate: {field} rewritten to {line[:80]!r}", flush=True)
+        else:
+            print(f"[strata] image: auto_translate: nothing usable for {field}; keeping the original words",
+                  flush=True)
+
+
+def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, size: str = "",
+                     base_url: str = "", cancel=None) -> dict:
+    """The picture an auto_image verdict asked for, through the very same pipeline POST /v1/images/generations
+    runs (the GPU's turn and the config's gpu_policy, "l2_demote" included), plus the small object the client
+    reads: draw / url / prompt / negative_prompt / size / model / seed / error.  Never raises.  A draw that went
+    wrong says so in "error" and leaves the chat answer the client asked for exactly as it was - the picture is
+    the extra, the answer is not."""
+    gen = svc.images
+    if gen is None:
+        return {"draw": False, "error": "image generation is not set up on this server"}
+    try:
+        body = images_api.image_request(options, prompt, negative, size, gen.cfg)
+        job = images_api.parse_request(body, gen.cfg)
+        if isinstance(options, dict) and options.get("auto_translate") is not None:
+            # both switches at once: english tags first, then the draw
+            job["auto_translate"] = bool(options["auto_translate"])
+        translate_words(svc, job, cancel)
+        svc.last_request_at = time.time()
+        print(f"[strata] auto_image: {job['width']}x{job['height']}, {job['steps']} steps, seed {job['seed']}",
+              flush=True)
+        with images_api.gpu_turn(svc, gen, job, cancel) as policy:
+            images, figures = gen.run(job, cancel)
+        figures["gpu_policy"] = policy
+        answered = gen.response(images, job, figures, base_url)
+        item = (answered.get("data") or [{}])[0]
+        out = {"draw": True, "prompt": job["prompt"], "negative_prompt": job.get("negative_prompt") or "",
+               "size": answered.get("size") or f"{job['width']}x{job['height']}",
+               "model": answered.get("model"), "seed": item.get("seed", job["seed"]), "steps": job["steps"],
+               "seconds": figures.get("seconds"), "backend": job.get("backend") or gen.runner,
+               "gpu_policy": policy}
+        for key in ("url", "b64_json", "translated_prompt", "translated_negative_prompt"):
+            value = item.get(key) or job.get(key)
+            if value:
+                out[key] = value
+        print(f"[strata] auto_image done in {figures.get('seconds', 0):.1f} s ({policy})", flush=True)
+        return out
+    except Exception as e:
+        # the GPU taken by another job, a runner that died, a model that went missing: all of it belongs in
+        # strata_image, none of it in the chat answer that comes back beside it
+        return {"draw": False, "prompt": prompt, "negative_prompt": negative or "", "size": size or "",
+                "error": str(e) or e.__class__.__name__}
+
+
+def auto_image_switch(req: dict) -> tuple[bool, dict]:
+    """The auto_image switch of a /v1/chat/completions request: whether it is on, and the "image_options" object
+    beside it (a value that is not an object counts as no options at all - a chat request is not refused over a
+    field that only concerns a picture).  Absent or false means off, and off means the request is handled exactly
+    as it was before this switch existed."""
+    value = req.get("auto_image")
+    on = value is True or (isinstance(value, str) and value.strip().lower() in ("true", "1", "yes", "on"))
+    options = req.get("image_options")
+    return on, (options if isinstance(options, dict) else {})
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
@@ -8592,6 +8715,14 @@ def make_handler(svc: Service):
                 return
             self._json(200, out)
 
+        def _base_url(self) -> str:
+            """Where this very server is reachable at: the base a /v1/images/files/<id> url is built on.  The Host
+            header as the client sent it, and https when a TLS proxy in front of us says so."""
+            host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+            scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
+            return f"{scheme}://{host}"
+
+
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one drawing job in the GPU's turn - which program
             draws it (sd-cli / sdxl_python / comfy_api) is the job's choice, made in images.py."""
@@ -8605,6 +8736,8 @@ def make_handler(svc: Service):
             svc.last_request_at = time.time()
             cancel = threading.Event()
             self._watch_client(cancel)
+            translate_words(svc, job, cancel)                   # auto_translate: before the GPU's turn is taken,
+            # so the engine answers while the card is still free for the text engine's own tier policy
             print(f"[strata] image: {job['width']}x{job['height']}, n={job['n']}, {job['steps']} steps, "
                   f"seed {job['seed']}", flush=True)
             try:
@@ -8616,9 +8749,7 @@ def make_handler(svc: Service):
                 return
             figures["gpu_policy"] = policy
             print(f"[strata] image done in {figures['seconds']:.1f} s ({policy})", flush=True)
-            host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
-            scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
-            self._json(200, gen.response(images, job, figures, f"{scheme}://{host}"))
+            self._json(200, gen.response(images, job, figures, self._base_url()))
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
@@ -8943,7 +9074,11 @@ def make_handler(svc: Service):
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                payload = openai_collect(chunks)
+                extra = self._auto_image(req, messages, cancel)     # auto_image: the answer is done; the picture,
+                if extra is not None:                               # if one was asked for, rides beside it
+                    payload["strata_image"] = extra
+                return self._json(200, payload)
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
@@ -8952,8 +9087,11 @@ def make_handler(svc: Service):
             # headers are out, would end the stream with an empty 200.
             stream_options = req.get("stream_options")
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+            seen = None                                # the stream's own id / created / model, for the last chunk
             try:
                 for c in chunks:
+                    if isinstance(c, dict):
+                        seen = c
                     if c is None:
                         self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
                     elif split_usage and c.get("usage") is not None:
@@ -8964,6 +9102,18 @@ def make_handler(svc: Service):
                             self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
                     else:
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
+                extra = self._auto_image(req, messages, cancel)
+                if extra is not None:
+                    # the picture arrives in its own last chunk, with "choices": [] and no usage, immediately
+                    # before [DONE]: an OpenAI stream parser sees no new choice and no usage, so the stream ends
+                    # for it exactly as it did before the switch existed, and the web app reads strata_image here
+                    tail = {"id": (seen or {}).get("id") or "chatcmpl-" + uuid.uuid4().hex[:24],
+                            "object": "chat.completion.chunk",
+                            "created": (seen or {}).get("created") or int(time.time()),
+                            "model": (seen or {}).get("model") or svc.model_for(req),
+                            "choices": [], "strata_image": extra}
+                    self.wfile.write(b"data: " + json.dumps(tail, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
@@ -8984,6 +9134,34 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._chat_failed(self._stream_crashed())
+
+        def _auto_image(self, req, messages, cancel):
+            """auto_image (a /v1/chat/completions request): this turn wants a picture, or not?  The verdict is made
+            by the server's own text engine from the conversation as it stands - the last turns plus what the user
+            just said - and when it says draw, the picture is made through the very same image pipeline
+            POST /v1/images/generations runs, gpu_policy included.  Called after the answer has been written, so
+            the client has its text either way: every problem, from no image setup over a verdict that came back
+            as prose to a GPU taken by another job, lands in the returned object's "error" and stops nothing.
+            None means "this request did not ask for a picture at all", and then its response is byte for byte
+            what it was before the switch existed."""
+            on, options = auto_image_switch(req)
+            if not on:
+                return None
+            try:
+                if svc.images is None:
+                    return {"draw": False, "error": "image generation is not set up on this server"}
+                if cancel is not None and cancel.is_set():
+                    return None        # the client hung up with the answer: nothing asked for, nothing to draw
+                verdict = images_api.parse_verdict(images_api.answer_line(
+                    side_generation(svc, images_api.judge_body(svc.model,
+                                                               images_api.recent_turns(messages)), cancel)))
+                if not verdict["draw"]:
+                    return {"draw": False, "prompt": verdict["prompt"], "reason": "not asked"}
+                return strata_image_for(svc, options, verdict["prompt"], verdict["negative_prompt"],
+                                        images_api.usable_size(verdict["size"], svc.images.cfg),
+                                        self._base_url(), cancel)
+            except Exception as e:                            # the answer is already the client's: only report
+                return {"draw": False, "error": str(e) or e.__class__.__name__}
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
