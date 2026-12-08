@@ -222,9 +222,11 @@ A turn goes like this, with `"auto_image": true` on a chat request and `"backend
    `tap` when the build can do this; a request that names no directory pays nothing at all for the possibility, and
    the tap adds no kernel to the answer.
 2. **The growing starts beside the thinking.** The moment the `pre=` line lands - long before the reply is finished -
-   the turn takes the spare card with `l2_demote` and starts the worker with `pre_evolve`: xmoe_rw loads CLIP alone
-   and grows the clone bank, its router bias and the condition bridge towards CLIP's own conditions, while the two
-   cards that answer the chat finish the answer. Nothing is unloaded, and the answer streams as it always did.
+   the turn takes the spare card with `l2_demote` and starts a standing worker of its own: one `status` line to ask
+   whether anybody is there, then `pre_evolve`. xmoe_rw loads CLIP alone and grows the clone bank, its router bias
+   and the condition bridge towards CLIP's own conditions, while the two cards that answer the chat finish the
+   answer. Nothing is unloaded, and the answer streams as it always did. One process per turn: the loop holds one
+   session, and handing a second request the first one's drawer would draw a picture out of somebody else's growth.
 3. **The answer decides.** `draw: true` sends `finalize_and_render` with the reply's own hidden states
    (`h_post-<seq>.npy`) and the settled prompt: a few finishing steps, CLIP freed straight away, then the UNet and
    VAE drawn without ever loading CLIP. `draw: false`, a client that hung up, or a failure sends `abort` instead.
@@ -239,8 +241,12 @@ The answer's `strata_image` says how the picture grew: `synthesis_mode` (`bootst
 `direct_clip_free`), `clip_skipped`, `teacher_blend`, `eval_cos`, `rw_version`, `cold_slots_used`, the three stage
 timings and `overlapped_with_think`. The page prints them as one line of text under the picture
 (`JIT evolve (while thinking, cos=0.94, blend=0.00, v3)`). A turn that never started early - no tap line, no word
-that sounds like a request for a picture - draws through the same worker in one shot after the verdict, so the switch
-either way draws from the model rather than from CLIP.
+that sounds like a request for a picture - draws after the verdict through a standing worker all its own, asked the
+same three questions in the same order, so the switch either way draws from the model rather than from CLIP.  The
+one-shot form (`--request <file>`, one `oneshot` command, process exits) is not started for it any more: it answers
+that one command and nothing else, so the growth that happens inside it is invisible and the figures beside the
+picture would be nobody's.  `xmoe_rw_idle_exit_s` is the worker's own clock for a server that went away mid-turn: it
+ends the process and frees the spare card without waiting for somebody to notice.
 
 ## History / older measurements
 

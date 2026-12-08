@@ -1238,11 +1238,15 @@ class ImageGen:
         return self._finished(images, job, cfg, secs, log_figures(log))
 
     def _run_jit(self, job: dict, cancel: threading.Event | None, cfg: dict):
-        """xmoe_rw's own synthesis, the one-shot way.  Nothing was started early, so the tap is taken here - one
-        token of the picture's own words through the very same request line - and grow / free CLIP / draw all
-        happen inside a single worker that exits when it is done.  This is what a synthesis turn falls back to when
-        the prefill left no rows to catch, and what a plain POST /v1/images/generations with
-        "backend": "xmoe_rw_jit" takes."""
+        """xmoe_rw's own synthesis, the way it is actually grown: one standing worker, NDJSON from its first
+        heartbeat to the finished picture.  Nothing was started early here, so the tap is taken first - one token of
+        the picture's own words through the very same request line - and the worker is then asked in exactly the
+        order a Think-parallel turn asks it: a status check, pre_evolve and the answer that it took the cold slots,
+        then finalize_and_render.  This is what a synthesis turn falls back to when the prefill left no rows to catch,
+        and what a plain POST /v1/images/generations with "backend": "xmoe_rw_jit" takes.  No "--request" child is
+        spawned for it any more, and that is the whole point: the one-shot form answers a single oneshot command,
+        so the grow it does inside itself is invisible - pre_evolve is never asked, the caller never hears that any
+        of it happened, and the picture comes out of slots nobody can tell whether they grew."""
         s = self.jit
         if not jit_enabled(s):
             self.totals["failed"] += 1
@@ -1260,29 +1264,106 @@ class ImageGen:
                                  "running to take one from")
         work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
         tap = jit_tap_dir(self)
+        worker = None
         try:
             pre, post = probe(str(ck), job["prompt"], str(tap), s["cold"], s["taplayer"])
             if not pre or not pre.get("path"):
                 self.totals["failed"] += 1
                 raise ImageJobFailed("the vessel left no hidden states to grow from: this prompt reused its whole "
                                      "cache, so there was nothing to tap")
-            row = jit_row("oneshot", cfg, s, checkpoint=str(ck), hidden_pre_path=str(pre["path"]),
-                          h_post_path=(post or {}).get("path"), prompt=job["prompt"],
-                          negative_prompt=job.get("negative_prompt") or None, cold_experts=pre.get("cold") or None,
-                          bootstrap_prompts=jit_seeds(self, cfg, s) or None, width=job["width"],
-                          height=job["height"], steps=job["steps"], cfg_scale=_scale_of(job, cfg),
-                          seed=job["seed"], out_png=str(work / "out.png"))
-            secs, log, why, code = self._child(jit_python(s) + ["--request", str(write_job(work, row))],
-                                               jit_env(cfg, s), work, work / "jit.log", job, cfg,
-                                               "the xmoe_rw synthesis worker", cancel)
-            images = self._harvest(work, [work / "out.png"], secs, log, why, code, job, cfg,
+            worker = JitWorker(self, cfg, s, work)
+            try:
+                worker.start()
+            except ImageJobFailed as e:
+                # the one failure that never reaches the harvest: there is no log to read a reason out of, so the
+                # counter and the line are what a status page and an operator get for it, like every other runner
+                self.totals["failed"] += 1
+                self._say(f"image job failed: {e}")
+                raise
+            secs, log, why = self._jit_dialogue(worker, job, cfg, s, pre, post, work, cancel)
+            images = self._harvest(work, [work / "out.png"], secs, log, why, 0, job, cfg,
                                    "the xmoe_rw synthesis worker")
         except BaseException:
             self._sweep(work)
             raise
         finally:
+            if worker is not None:
+                worker.close()
             jit_sweep_tap(tap)
         return self._finished(images, job, cfg, secs, {"synthesis": jit_metrics(jit_last_row(log))})
+
+    def _jit_dialogue(self, worker: JitWorker, job: dict, cfg: dict, s: dict, pre: dict, post: dict,
+                      work: Path, cancel: threading.Event | None) -> tuple[float, str, str | None]:
+        """Grow, then draw, the way xmoe_rw's worker wants them asked - and never raise for it.  A synthesis that
+        could not grow may cost a picture and nothing else, so every way this ends comes back as (seconds, the
+        worker's own log, why there is no picture) and the caller either reads the PNGs or reports the reason.
+        With no Think to run beside, the grow is still opened the way a Think-parallel turn opens it: the worker's
+        "accepted" answer is the proof it took the cold slots, and Stage A-1 is then left running while the draw
+        command goes in behind it - xmoe_rw's own finalize stops that thread, lands Stage A-2 with whatever it
+        accepted, frees CLIP and only then renders.  Waiting for "ready" here instead would be waiting for a word
+        that only ever arrives from the worker's own watcher, and it would buy nothing: the same join happens
+        inside finalize.  The worker is still standing when this returns - the caller's finally hangs up - and the
+        log is read here, because the job folder it lives in is what the harvest deletes."""
+        t0 = time.monotonic()
+        self.progress = (0, job["steps"])
+        why = None
+        try:
+            if worker.healthy(cancel) is None:
+                why = ("the xmoe_rw synthesis worker died before it answered its status check" if worker.gone()
+                       else f"the xmoe_rw synthesis worker did not answer its status check within "
+                            f"{float(s['startup_timeout_s']):g} s")
+            if why is None and worker.send(jit_row("pre_evolve", cfg, s,
+                                                   hidden_pre_path=str(pre.get("path")),
+                                                   cold_experts=pre.get("cold") or None,
+                                                   bootstrap_prompts=jit_seeds(self, cfg, s) or None,
+                                                   prompt=job["prompt"], threaded=True)):
+                why = self._jit_settled(
+                    worker.wait_for(("pre_evolve_accepted", "pre_evolve_ready"), float(s["timeout_s"]), cancel),
+                    worker, s, cancel, "growing")
+            elif why is None:
+                why = "the xmoe_rw synthesis worker died before it was asked to grow"
+            if why is None and worker.send(jit_row("finalize_and_render", cfg, s,
+                                                   hidden_pre_path=str(pre.get("path")),
+                                                   h_post_path=(post or {}).get("path"), prompt=job["prompt"],
+                                                   negative_prompt=job.get("negative_prompt") or None,
+                                                   width=job["width"], height=job["height"], steps=job["steps"],
+                                                   cfg_scale=_scale_of(job, cfg), seed=job["seed"],
+                                                   out_png=str(work / "out.png"))):
+                why = self._jit_settled(worker.wait_for(("done",), float(s["timeout_s"]), cancel),
+                                        worker, s, cancel, "drawing")
+            elif why is None:
+                why = "the xmoe_rw synthesis worker died before it was asked to draw"
+        finally:
+            if why:
+                self._jit_hang_up(worker, cfg, s, why)
+            self.progress = None
+        return time.monotonic() - t0, worker.log(), why
+
+    @staticmethod
+    def _jit_settled(row, worker: JitWorker, s: dict, cancel: threading.Event | None, what: str) -> str | None:
+        """What waiting for one answer of a standing worker means: None when the answer came, otherwise the reason.
+        A bare None from wait_for is ambiguous, so it is taken apart here - a client that left is not a worker that
+        died, and neither is a turn that ran out of its own time - and that difference is what the failure reports,
+        because "timeout" would blame the clock for a checkout with no torch in it."""
+        if isinstance(row, dict):
+            if row.get("event") in _JIT_STOP_EVENTS:
+                return (f"the synthesis worker gave up while {what}: "
+                        f"{row.get('error') or row.get('reason') or row.get('event')}")
+            return None
+        if cancel is not None and cancel.is_set():
+            return "cancelled (the client left)"
+        if worker.gone():
+            return f"the xmoe_rw synthesis worker died while {what}"
+        return f"it ran past timeout_s ({float(s['timeout_s']):g} s) while {what}"
+
+    @staticmethod
+    def _jit_hang_up(worker: JitWorker, cfg: dict, s: dict, why: str) -> None:
+        """Tell a worker we are not waiting any more, and mean it.  A turn that failed while Stage A-1 was still
+        running leaves a live thread and an open CLIP behind it, so asking politely first - and only then taking
+        the process down, from the caller's finally - is what frees the card while somebody is still watching."""
+        with contextlib.suppress(Exception):
+            worker.send(jit_row("abort", cfg, s, reason=why))
+            worker.wait_for(("aborted",), 5.0)
 
     def _run_comfy_api(self, job: dict, cancel: threading.Event | None, cfg: dict):
         """Somebody's ComfyUI: the workflow JSON the browser picked, with the request filled into its {{...}}
@@ -1726,9 +1807,12 @@ def restore_session(svc) -> None:
 JIT_PATH_KEYS = (("dir", "xmoe_rw_dir", "XMOE_RW_DIR"), ("python", "xmoe_rw_python", "XMOE_RW_PYTHON"),
                  ("state_dir", "xmoe_rw_state_dir", "XMOE_RW_STATE_DIR"))
 # how long each half of a synthesis turn may take, and what the spare card is asked to free.  Every one of these
-# can be set from the config (xmoe_rw_<name>) or the environment (XMOE_RW_<NAME>); none of them is a path.
+# can be set from the config (xmoe_rw_<name>) or the environment (XMOE_RW_<NAME>); none of them is a path.  The
+# first one is how long a worker may take to answer the status check that opens a turn: a checkout whose venv has
+# no torch in it fails there, a second later, instead of after a whole timeout_s of waiting for a picture that was
+# never going to arrive.
 JIT_DEFAULTS = {"idle_exit_s": 120.0, "timeout_s": 900.0, "demote_wait_s": 120.0, "tap_wait_s": 45.0,
-                "cold": 8, "taplayer": None, "probe": True, "target_free_mib": 4000,
+                "startup_timeout_s": 30.0, "cold": 8, "taplayer": None, "probe": True, "target_free_mib": 4000,
                 "per_try_s": 8.0, "ask_seeds": True}
 # The fields xmoe_rw's own worker takes as configuration: jit_synthesis._CONFIG_KINDS minus the six a request
 # always carries itself (out_png / seed / width / height / steps / cfg_scale).  A name outside this set is refused
@@ -2226,6 +2310,24 @@ class JitWorker:
             return True
         except (OSError, ValueError):
             return False
+
+    def gone(self) -> bool:
+        """Is this worker finished with us - its stdout closed, or its process gone?  wait_for answers None for
+        three quite different things (it ran out of time, the client left, the worker died); this tells the dead
+        one apart, so a turn reports what actually happened instead of blaming the clock for a crashed torch."""
+        return bool(self.eof) or (self.proc is not None and self.proc.poll() is not None)
+
+    def healthy(self, cancel: threading.Event | None = None, timeout: float | None = None) -> dict | None:
+        """Ask the worker whether it is alive before asking it for anything.  "status" is what xmoe_rw's own loop
+        answers with {"event": "status"}, and it changes nothing about a turn - with no session yet it just reports
+        state "new" - so it is the one question that may be asked at any moment, including the very first.  Note
+        there is no bare "ready" to wait for: the worker's first word is its answer to the first command, and
+        "pre_evolve_ready" means Stage A-1 stopped, which is a different thing entirely.  None means it never
+        answered, and the caller settles the turn instead of drawing from a process that is not there."""
+        if not self.send({"cmd": "status"}):
+            return None
+        row = self.wait_for(("status",), float(timeout or self.s.get("startup_timeout_s") or 30.0), cancel)
+        return row if isinstance(row, dict) and row.get("event") == "status" else None
 
     def wait_for(self, events, timeout: float, cancel: threading.Event | None = None) -> dict | None:
         """The next answer whose event is in `events`, or one that says the worker is finished with us ("error",

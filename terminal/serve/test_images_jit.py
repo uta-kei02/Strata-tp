@@ -134,7 +134,8 @@ class GrownEngine(BankEngine):
 class UntappedEngine(GrownEngine):
     """The same tier and the same answers, but this prompt reused its whole cache: the prefill ran no rows through a
     late layer, so there is no "TAP" line.  A turn armed on it has nothing to grow from early - it must never step
-    the tier down on its own, and must fall back to the one worker that exits when it is done."""
+    the tier down on its own, and must fall back to the standing worker the ordinary pipeline starts, with the rows
+    taken from the server's own probe instead of from this prompt."""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         yield from self.reply.generate(ids, max_new, sampling, cancel, embeddings)
@@ -152,8 +153,9 @@ def wait_tier_back(engine, seconds: float = 20.0) -> None:
 
 
 def probe_stub(gen: images_api.ImageGen, rows: int = 16):
-    """The wiring _main gives the one-shot path (images.tap_probe), installed by hand here: the HTTP tests build a
-    Service directly, where no text-engine probe exists to take rows from.  It leaves real files behind."""
+    """The wiring _main gives a synthesis turn that has no rows of its own (images.tap_probe: one token of the
+    picture's words through the live engine, which is what leaves a tap behind), installed by hand here - the HTTP
+    tests build a Service directly, where no text-engine probe exists.  It leaves real files behind."""
     def probe(checkpoint, words, tap_dir, cold, taplayer):
         tap = Path(tap_dir)
         pre = npy(tap / "h_pre-1.npy", rows)
@@ -558,23 +560,40 @@ class SynthesisOverHttp(unittest.TestCase):
     def asked(self, **kw):
         return {"messages": [{"role": "user", "content": "猫耳の少女が本を読む絵を描いて"}], **kw}
 
+    def body(self, prompt: str = "a girl reading a book", seed: int = 7, **kw) -> dict:
+        """A plain POST /v1/images/generations for the synthesis backend - what the web page's Images tab sends, and
+        the one shape of this turn where no Think runs beside the grow."""
+        return {"prompt": prompt, "model": CKPT, "backend": images_api.JIT_RUNNER, "size": "832x1216",
+                "seed": seed, "response_format": "b64_json", **kw}
+
     # ---------------------------------------------------------------------- what the worker was handed
     @contextlib.contextmanager
     def watched(self, mock_row=None):
-        """Watch the drawer.  STRATA_JIT_CALLS makes the stand-in record every command it accepted and STRATA_JIT_MOCK
-        says how it behaves; both reach it because JitWorker builds the child's environment out of os.environ."""
+        """Watch the drawer.  STRATA_JIT_CALLS makes the stand-in record every command it accepted, STRATA_JIT_SPAWNS
+        one line per process it started, and STRATA_JIT_MOCK says how it behaves; all three reach it because JitWorker
+        builds the child's environment out of os.environ.  What comes back reads the commands, and its .spawns reads
+        the processes: that pair is how a test knows the turn was one conversation with one standing worker, rather
+        than something that merely ended with a picture."""
         fd, where = tempfile.mkstemp(prefix="calls-", suffix=".jsonl", dir=str(self.d))
         os.close(fd)
-        over = {fake_jit.CALLS: where}
+        fd, born = tempfile.mkstemp(prefix="spawns-", suffix=".jsonl", dir=str(self.d))
+        os.close(fd)
+        over = {fake_jit.CALLS: where, fake_jit.SPAWNS: born}
         if mock_row is not None:
             over[fake_jit.MOCK] = json.dumps(mock_row)
+
+        def commands(want: int = 0) -> list:
+            return self.read_calls(where, want)
+
+        commands.spawns = lambda want=0: self.read_calls(born, want)
         with mock.patch.dict(os.environ, over):
-            yield lambda want=0: self.read_calls(where, want)
+            yield commands
 
     @staticmethod
     def read_calls(where: str, want: int = 0) -> list:
-        """Every command the stand-in accepted, in the order it accepted them.  The abort of a turn nobody waits for
-        lands after the request has answered, so this waits for the lines instead of trusting the moment."""
+        """Every line the stand-in recorded at `where` - a command it accepted, or a process it started - in the
+        order it wrote them.  The abort of a turn nobody waits for lands after the request has answered, so this
+        waits for the lines instead of trusting the moment."""
         until, rows = time.monotonic() + 15.0, []
         while True:
             rows = [json.loads(line) for line in Path(where).read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -706,9 +725,12 @@ class SynthesisOverHttp(unittest.TestCase):
                 self.assert_tier_back(1)
 
     # --------------------------------------------------------------------- the fallbacks, and their one cost
-    def test_a_worker_that_never_answered_falls_back_to_the_one_shot_turn(self):
-        with self.watched({"die_on_start": True}):
-            probe_stub(self.svc.images)                  # what _main wires when a real text engine is answering
+    def test_a_worker_that_never_answered_falls_back_to_a_second_standing_worker(self):
+        """The first drawer walked away before it had read a word.  Nothing was asked wrongly, so the fallback is not
+        another kind of turn: the ordinary pipeline starts a standing worker of its own and asks it the same three
+        questions in the same order - which is also why the card steps down and comes back twice here, not once."""
+        with self.watched({"die_first": True}) as calls:
+            probe_stub(self.svc.images)     # what _main wires when the answer left no rows for the early half
             status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
         self.assertEqual(status, 200, out)
         self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
@@ -717,6 +739,13 @@ class SynthesisOverHttp(unittest.TestCase):
         self.assertIn("/v1/images/files/", pic["url"])
         self.assertEqual({k: pic[k] for k in images_api.JIT_METRICS}, GROWN)
         self.assertEqual(self.svc.images.totals["images"], 1)      # the ordinary pipeline drew it after all
+        born = calls.spawns(2)
+        self.assertEqual([r["form"] for r in born], ["ndjson", "ndjson"], born)
+        self.assertEqual(len({r["pid"] for r in born}), 2, born)  # the drawer that died, and the one that replaced it
+        rows = calls(3)
+        self.assertEqual([r["cmd"] for r in rows], ["status", "pre_evolve", "finalize_and_render"], rows)
+        self.assertEqual({r["_pid"] for r in rows}, {born[1]["pid"]},
+                         "the picture came from the second worker, asked over NDJSON like any other turn")
         self.assert_tier_back(2)                          # the early step down went back before the second was asked
 
     def test_a_worker_that_died_while_growing_reports_the_picture_it_never_wrote(self):
@@ -734,7 +763,7 @@ class SynthesisOverHttp(unittest.TestCase):
         self.assert_tier_back(1)
 
     def test_a_synthesis_draw_with_nowhere_to_take_a_tap_says_so_and_costs_the_answer_nothing(self):
-        with self.watched({"die_on_start": True}):        # nothing grew early, so the one-shot ask needs the probe
+        with self.watched({"die_on_start": True}):   # nothing grew early, so the fallback needs the server's probe
             status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
         self.assertEqual(status, 200, out)
         self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
@@ -761,9 +790,7 @@ class SynthesisOverHttp(unittest.TestCase):
 
     def test_a_plain_image_request_synthesizes_through_the_same_pipeline(self):
         probe_stub(self.svc.images)
-        body = {"prompt": "a girl reading a book", "model": CKPT, "backend": images_api.JIT_RUNNER,
-                "size": "832x1216", "seed": 7, "response_format": "b64_json"}
-        status, out = self.post(IMAGES, body)
+        status, out = self.post(IMAGES, self.body())
         self.assertEqual(status, 200, out)
         self.assertEqual(out["data"][0]["b64_json"], base64.b64encode(
             fake_jit.png(832, 1216, 7, "a girl reading a book")).decode())
@@ -772,6 +799,105 @@ class SynthesisOverHttp(unittest.TestCase):
         self.assertEqual(self.engine.calls, 0)            # the tap came from the stub, not from a second turn
         self.assertEqual(self.svc.images.totals["images"], 1)
         self.assert_tier_back(1)
+
+    # ------------------------------------------------ the standing drawer, as the only way to ask for a synthesis
+    def test_a_plain_image_request_walks_one_standing_worker_from_status_to_done(self):
+        """The turn that used to be a child which exits when it is done.  xmoe_rw's loop answers one command per line
+        and stops Stage A-1 inside finalize_and_render, so a picture asked for over HTTP is worth asking for exactly
+        the way a Think-parallel turn asks for one - and the two files that prove it are the commands it was given
+        and the single process they were given to.  A "--request" child answers one oneshot and exits, and that is
+        how a real turn ended up reporting cold slots nobody could tell had grown: nothing sends one any more."""
+        probe_stub(self.svc.images)
+        with self.watched() as calls:
+            status, out = self.post(IMAGES, self.body())
+        self.assertEqual(status, 200, out)
+        rows = calls(3)
+        self.assertEqual([r["cmd"] for r in rows], ["status", "pre_evolve", "finalize_and_render"], rows)
+        pre, fin = rows[1], rows[2]
+        self.assertTrue(pre["threaded"], "the grow is opened as work, so a Think can run beside it")
+        self.assertTrue(pre["hidden_pre_path"].endswith("h_pre-1.npy"), pre["hidden_pre_path"])
+        self.assertEqual(fin["prompt"], "a girl reading a book")
+        self.assertEqual(fin["seed"], 7)
+        born = calls.spawns(1)
+        self.assertEqual(len(born), 1, born)
+        self.assertEqual(born[0]["form"], "ndjson", born)
+        self.assertNotIn("--request", born[0]["argv"], born)
+        self.assertEqual({r["_pid"] for r in rows}, {born[0]["pid"]}, "one turn, one conversation, one process")
+        self.assertEqual(list(out["strata"]["synthesis"]), list(images_api.JIT_METRICS))
+        self.assertEqual(self.svc.images.totals["images"], 1)
+        self.assert_tier_back(1)
+
+    def test_every_synthesis_turn_gets_a_drawer_of_its_own(self):
+        """Two requests, two processes.  The loop holds one session - this turn's cold slots, its CLIP, its stage -
+        and handing a second request the first one's drawer would draw a picture out of somebody else's growth."""
+        probe_stub(self.svc.images)
+        with self.watched() as calls:
+            for seed in (7, 8):
+                status, out = self.post(IMAGES, self.body(seed=seed))
+                self.assertEqual(status, 200, out)
+        born = calls.spawns(2)
+        self.assertEqual([r["form"] for r in born], ["ndjson", "ndjson"], born)
+        self.assertEqual([r["ordinal"] for r in born], [1, 2], born)
+        self.assertEqual(len({r["pid"] for r in born}), 2, born)
+        self.assertEqual([r["cmd"] for r in calls(6)], ["status", "pre_evolve", "finalize_and_render"] * 2)
+        self.assertEqual(self.svc.images.totals["images"], 2)
+        self.assert_tier_back(2)
+
+    def test_a_drawer_that_stayed_alive_but_never_answered_says_which_question_it_missed(self):
+        """Alive and mute is a third way a turn ends, and it used to look exactly like a draw that ran out of time.
+        The worker answers nothing to the question that opens a turn, so the turn names that question - and ends on
+        its own startup clock, not after a whole timeout_s of hoping for a picture that was never going to arrive."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_startup_timeout_s"] = 1                     # the clock that is supposed to fire, and only it
+        self.start(cfg=cfg)
+        probe_stub(self.svc.images)
+        t0 = time.monotonic()
+        with self.watched({"mute_status": True}):
+            status, out = self.post(IMAGES, self.body(prompt="a girl by a window"))
+        took = time.monotonic() - t0
+        self.assertEqual(status, 500, out)
+        self.assertIn("status check", out["error"]["message"], out)
+        self.assertNotIn("timeout_s", out["error"]["message"], out)
+        self.assertLess(took, 20.0, f"the startup clock did not shorten the turn: {took:g} s")
+        self.assertEqual(self.svc.images.totals["images"], 0)
+        self.assertGreaterEqual(self.svc.images.totals["failed"], 1)
+        self.assert_tier_back(1)
+
+    def test_a_checkout_without_a_working_interpreter_reports_that_and_hands_the_card_back(self):
+        """The other way a worker never answers: there is nothing to exec.  Reported as what it is, once, and the
+        spare card goes back up - the picture cost the turn, and the card cost anybody nothing."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_python"] = str(self.d / "no-venv" / "python")
+        self.start(cfg=cfg)
+        probe_stub(self.svc.images)
+        status, out = self.post(IMAGES, self.body(prompt="a girl by a window"))
+        self.assertEqual(status, 500, out)
+        self.assertIn("did not start", out["error"]["message"], out)
+        self.assertGreaterEqual(self.svc.images.totals["failed"], 1)
+        self.assert_tier_back(1)
+
+    def test_a_drawer_that_was_asked_nothing_frees_the_card_by_itself(self):
+        """The self-timeout serve hands the drawer, by the name xmoe_rw reads it.  A server that went away mid-turn
+        leaves a worker holding the spare card with nobody left to hang up, and --idle-exit-s is the only thing that
+        ends such a process: this asks for one second of it and reads the worker's own answer, so a config that
+        spells the number as xmoe_rw_idle_exit_s provably reaches the command line rather than sitting unread."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_idle_exit_s"] = 1                     # the worker's clock, not serve's: nobody asks it anything
+        gen = images_api.ImageGen(cfg)
+        work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
+        worker = images_api.JitWorker(gen, cfg, images_api.jit_settings(cfg), work)
+        worker.start()
+        self.addCleanup(worker.close)
+        row = worker.wait_for(("idle_timeout",), 15)
+        self.assertIsNotNone(row, "the idle clock serve asked for never went off")
+        self.assertEqual(row["event"], "idle_timeout", row)
+        self.assertEqual(row["state"], "new", row)
+        # the answer arrives a moment before the process does: this waits for the exit, because "it said it was
+        # finished" and "the card is free" are two facts, and the second one is the reason the clock exists
+        until = time.monotonic() + 10.0
+        while not worker.gone() and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertTrue(worker.gone(), row)
 
     # ----------------------------------------------------------------- what must stay exactly as it was
     def test_the_switch_off_leaves_the_answer_and_the_card_completely_alone(self):
