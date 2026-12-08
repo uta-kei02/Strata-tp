@@ -1,0 +1,817 @@
+"""Commit 16: xmoe_rw's own synthesis, wired into serve - the tap, the Think-parallel step-down, the worker.
+
+backend "xmoe_rw_jit" is not a text tool call: the vessel's own hidden states (h_pre, the [T, 2560] rows the prompt
+pushed through a late layer, and h_post, the row that ended the answer) are leaked by the engine onto disk, the L2
+tier on the spare card steps down while the answer is still being streamed, and xmoe_rw grows its cold-expert RW
+clones beside the Think - CLIP in, then out, then UNet without CLIP at all.  Checked here with
+serve/fixtures/fake_jit_worker.py: it speaks the same NDJSON (pre_evolve / finalize_and_render / abort / oneshot),
+records every command it accepted, and writes the same seed-coded PNG, so a whole synthesis turn runs with no GPU,
+no torch and no checkpoint.  What the turn may never do is leak the card: every path - picture, no picture, a
+worker that died mid-grow, a client that hung up - ends with POST /v1/l2/promote, and the LLM answers throughout.
+
+    python -m unittest serve.test_images_jit -v
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import http.client
+import importlib.util
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+import types
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from serve import images as images_api                                        # noqa: E402
+from serve import server as serve_api                                        # noqa: E402
+from serve.frontend import ChatTemplate                                      # noqa: E402
+from serve.server import ByteTokenizer, Service, StrataEngine, serve         # noqa: E402
+from serve.test_images import fake_args, image_cfg                           # noqa: E402
+from serve.test_images_auto import ANSWER, DRAWN, NOT_ASKED, Counting       # noqa: E402
+from serve.test_images_browse import browse_cfg, build_tree                  # noqa: E402
+from serve.test_l2_tier import BankEngine                                    # noqa: E402
+
+TEMPLATE = ROOT / "serve" / "chat_template.jinja"
+FIXTURE = ROOT / "serve" / "fixtures" / "fake_jit_worker.py"
+CHAT = "/v1/chat/completions"
+IMAGES = "/v1/images/generations"
+CKPT = "browse:ssd/checkpoints/illustrious.safetensors"
+
+# the 45 x 128 MiB arena of the vessel that was actually measured on the card, with its hot half still resident
+BANKS, BANK_MIB, FREE_MIB, DIM = 45, 128, 1900, 2560
+
+_spec = importlib.util.spec_from_file_location("fake_jit_worker", FIXTURE)
+fake_jit = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fake_jit)
+
+
+def npy(path: Path, rows: int, dim: int = DIM) -> Path:
+    """A real (tiny) .npy of `rows` x `dim` fp16 zeros: the shape the engine's tap writes, so a test can hand the
+    worker a file that a reader would accept instead of a blob nobody ever parses."""
+    head = ("{'descr': '<f2', 'fortran_order': False, 'shape': (%d, %d), }" % (rows, dim)).encode()
+    pad = b" " * (64 - (10 + len(head) + 1) % 64)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x93NUMPY\x01\x00" + struct.pack("<H", len(head) + len(pad) + 1) + head + pad + b"\n"
+                     + b"\x00" * (rows * dim * 2))
+    return path
+
+
+def install_worker(base: Path) -> Path:
+    """A stand-in xmoe_rw checkout: the fixture sitting where xmoe_rw installs its worker, so jit_enabled() finds a
+    real file and nothing here depends on where the real checkout lives."""
+    checkout = base / "xmoe_rw"
+    target = checkout / "src" / "xmoe_rw" / "workers" / "jit_image_worker.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    import shutil
+    shutil.copyfile(FIXTURE, target)
+    return checkout
+
+
+def jit_cfg(d: Path, **root_kw) -> dict:
+    """An "images" section that offers the synthesis backend: a model folder, the stand-in checkout, and short
+    waits - a test must not sit in a retry loop to discover that a dead worker is dead."""
+    cfg = browse_cfg(d, gpu_policy="l2_demote", **root_kw)
+    cfg.update({"xmoe_rw_dir": str(install_worker(d)), "xmoe_rw_python": sys.executable,
+                "xmoe_rw_state_dir": str(d / "rw-state"),           # not created: a first turn bootstraps
+                "xmoe_rw_idle_exit_s": 20, "xmoe_rw_timeout_s": 60, "xmoe_rw_demote_wait_s": 8,
+                "xmoe_rw_per_try_s": 1.0, "xmoe_rw_tap_wait_s": 3, "xmoe_rw_target_free_mib": 3600})
+    return cfg
+
+
+class GrownEngine(BankEngine):
+    """The 45-bank tier mock with a conversation under it and a tap over both: it writes the rows a real engine
+    would leave (h_pre while the prompt is still being read, h_post after the answer ended) and hands the engine's
+    own "TAP ..." lines to StrataEngine._tap_route, which is exactly how a live synthesis turn hears them.
+
+    can_tap / tap_hooks are set by hand: the resident mocks never run StrataEngine.__init__, and an engine that
+    does not announce the capability must not be able to arm a turn either."""
+
+    def __init__(self, tok, script):
+        super().__init__(tok, banks=BANKS, bank_mib=BANK_MIB, free_mib=FREE_MIB)
+        self.reply = Counting(tok, script)
+        self.can_tap = True
+        self.tap_hooks: list = []
+        self.seq = 0
+
+    @property
+    def calls(self) -> int:
+        return self.reply.calls
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        where = getattr(cancel, "_strata_tap", None)
+        row = None
+        if where and self.can_tap:
+            self.seq += 1
+            tap = Path(where)
+            tap.mkdir(parents=True, exist_ok=True)
+            npy(tap / f"h_pre-{self.seq}.npy", 16)
+            self._tap_route(f"TAP {self.seq} pre={tap / f'h_pre-{self.seq}.npy'} pre_rows=16 dim={DIM} "
+                            f"layer=31 cold=3:12,7:900")
+            row = self.seq
+        got = list(self.reply.generate(ids, max_new, sampling, cancel, embeddings))
+        for i, tok in enumerate(got):
+            # the rows of the read that ended the answer leave with its last token: a live engine prints its post=
+            # line as the decode closes, while a generator tail here would wait for somebody to drain the answer
+            # past the stop token - and the server stops at the stop token, so the tap would never land.
+            if row is not None and i == len(got) - 1:
+                npy(Path(where) / f"h_post-{row}.npy", 1)
+                self._tap_route(f"TAP {row} post={Path(where) / f'h_post-{row}.npy'} rows=1 dim={DIM} layer=31")
+            yield tok
+
+
+class UntappedEngine(GrownEngine):
+    """The same tier and the same answers, but this prompt reused its whole cache: the prefill ran no rows through a
+    late layer, so there is no "TAP" line.  A turn armed on it has nothing to grow from early - it must never step
+    the tier down on its own, and must fall back to the one worker that exits when it is done."""
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        yield from self.reply.generate(ids, max_new, sampling, cancel, embeddings)
+
+
+def wait_tier_back(engine, seconds: float = 20.0) -> None:
+    """The card is whole again and the promote really went out.  A synthesis turn hands it back from a thread's
+    finally, so "the request came back" is not yet proof that it did: this is."""
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if engine.state == "active" and engine.asks and engine.asks[-1][0] == "promote":
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"the L2 tier never came back: state={engine.state} asks={engine.asks}")
+
+
+def probe_stub(gen: images_api.ImageGen, rows: int = 16):
+    """The wiring _main gives the one-shot path (images.tap_probe), installed by hand here: the HTTP tests build a
+    Service directly, where no text-engine probe exists to take rows from.  It leaves real files behind."""
+    def probe(checkpoint, words, tap_dir, cold, taplayer):
+        tap = Path(tap_dir)
+        pre = npy(tap / "h_pre-1.npy", rows)
+        post = npy(tap / "h_post-1.npy", 1)
+        return ({"kind": "pre", "path": str(pre), "seq": 1, "rows": rows, "dim": DIM, "layer": 31,
+                 "cold": [[3, 12]]},
+                {"kind": "post", "path": str(post), "seq": 1, "rows": 1, "dim": DIM, "layer": 31})
+    gen.tap_probe = probe
+
+
+class Settings(unittest.TestCase):
+    """What turns the synthesis backend on, what one command to xmoe_rw looks like, and what the tier is asked for.
+    None of it hardcodes a path: an xmoe_rw checkout lives wherever its owner put it, and a server that names none
+    simply has no such backend - and draws exactly as it did before."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.checkout = install_worker(self.d)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_paths_come_from_the_config_or_the_environment(self):
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_python": "/venv/bin/python",
+                                     "xmoe_rw_state_dir": str(self.d / "rw")})
+        self.assertEqual((s["dir"], s["python"], s["state_dir"]),
+                         (str(self.checkout), "/venv/bin/python", str(self.d / "rw")))
+        with mock.patch.dict(os.environ, {"XMOE_RW_DIR": str(self.checkout), "XMOE_RW_COLD": "3",
+                                          "XMOE_RW_DEMOTE_MODE": "all"}):
+            s = images_api.jit_settings({})
+            self.assertEqual((s["dir"], s["cold"], s["demote_mode"]), (str(self.checkout), 3, "all"))
+        # the config outvotes the environment, and the short "demote_mode" of a gpu_policy still counts
+        s = images_api.jit_settings({"xmoe_rw_dir": " /x ", "demote_mode": "partial"})
+        self.assertEqual((s["dir"], s["demote_mode"]), ("/x", "target"))
+        self.assertEqual(images_api.jit_worker_path(s), Path("/x/src/xmoe_rw/workers/jit_image_worker.py"))
+
+    def test_the_backend_exists_only_when_the_worker_is_really_in_the_checkout(self):
+        self.assertTrue(images_api.jit_enabled(images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})))
+        for cfg in ({}, {"xmoe_rw_dir": str(self.d / "no-checkout")}):
+            with self.subTest(cfg=cfg):
+                self.assertFalse(images_api.jit_enabled(images_api.jit_settings(cfg)))
+        # the page only ever gets offered what this server can actually run
+        bare = images_api.ImageGen(browse_cfg(self.d))
+        grown = images_api.ImageGen(jit_cfg(self.d))
+        self.assertNotIn(images_api.JIT_RUNNER, bare.status()["backends"])
+        self.assertIn(images_api.JIT_RUNNER, grown.status()["backends"])
+
+    def test_a_number_stays_the_kind_it_was_given(self):
+        for cfg, bad in (({"xmoe_rw_cold": True}, "must be a number"), ({"xmoe_rw_probe": 1}, "must be true or "
+                         "false"), ({"xmoe_rw_timeout_s": "later"}, "must be a number"),
+                         ({"xmoe_rw_cold": 2.5}, "must be a whole number")):
+            with self.subTest(cfg=cfg), self.assertRaises(ValueError) as got:
+                images_api.jit_settings(cfg)
+            self.assertIn(bad, str(got.exception))
+        s = images_api.jit_settings({"xmoe_rw_probe": "no", "xmoe_rw_cold": "5", "xmoe_rw_taplayer": 31})
+        self.assertIs(s["probe"], False)
+        self.assertEqual((s["cold"], s["taplayer"]), (5, 31))
+
+    def test_only_an_unknown_demote_mode_is_refused(self):
+        for mode in ("all", "target", "partial"):
+            with self.subTest(mode=mode):
+                self.assertIn(images_api.jit_settings({"xmoe_rw_dir": "x", "demote_mode": mode})["demote_mode"],
+                              ("all", "target"))
+        with self.assertRaises(ValueError):
+            images_api.jit_settings({"xmoe_rw_dir": "x", "demote_mode": "shuffle"})
+
+    def test_the_worker_is_asked_to_end_by_itself(self):
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 7.5})
+        self.assertEqual(images_api.jit_command(s),
+                         [sys.executable, str(self.checkout / "src/xmoe_rw/workers/jit_image_worker.py"),
+                          "--ndjson", "--idle-exit-s", "7.5"])
+        env = images_api.jit_env({}, s)
+        self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[0], str(self.checkout / "src"))
+
+    def test_the_settings_a_job_carries_to_xmoe_rw(self):
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_state_dir": str(self.d / "rw")})
+        cfg = {"xmoe_rw_config": {"evolve_steps": 32, "lr": 0.0002}, "xmoe_rw_bootstrap_steps": 120,
+               "checkpoint": str(self.d / "illustrious.safetensors")}
+        out = images_api.jit_config(cfg, s)
+        self.assertEqual(out["evolve_steps"], 32)
+        self.assertEqual(out["bootstrap_steps"], 120)
+        self.assertEqual(out["rw_state_dir"], str(self.d / "rw"))
+        self.assertEqual(out["checkpoint"], str(self.d / "illustrious.safetensors"))
+        for bad in ({"xmoe_rw_config": {"bootstap_steps": 120}}, {"xmoe_rw_config": "120"}):
+            with self.subTest(cfg=bad), self.assertRaises(images_api.ImageRequestError):
+                images_api.jit_config(bad, s)
+
+    def test_a_command_only_carries_keys_the_worker_knows(self):
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})
+        row = images_api.jit_row("pre_evolve", {"xmoe_rw_config": {"evolve_steps": 8}}, s,
+                                 hidden_pre_path="/x/h_pre-1.npy", prompt="a girl", cold_experts=None,
+                                 bootstrap_prompts=[], threaded=True)
+        self.assertEqual(row, {"cmd": "pre_evolve", "evolve_steps": 8, "hidden_pre_path": "/x/h_pre-1.npy",
+                               "prompt": "a girl", "bootstrap_prompts": [], "threaded": True})
+        with self.assertRaises(images_api.ImageRequestError) as got:
+            images_api.jit_row("pre_evolve", {}, s, hiden_pre_path="/x/h_pre-1.npy")
+        self.assertIn("hiden_pre_path", str(got.exception))
+
+    def test_the_figures_a_caller_sees_beside_the_picture(self):
+        rep = {"event": "done", "mode": "evolve", "clip_skipped": False, "teacher_blend": 0.3512345,
+               "eval_cos": 0.9123456, "rw_version": 3, "cold_slots_used": 4, "stage_a1_sec": 1.234567,
+               "stage_a2_sec": 0.5, "stage_b_sec": 2.5, "overlapped_with_think": True, "ok": True}
+        got = images_api.jit_metrics(rep)
+        self.assertEqual(got, {"synthesis_mode": "evolve", "clip_skipped": False, "teacher_blend": 0.351,
+                               "eval_cos": 0.912, "rw_version": 3, "cold_slots_used": 4, "stage_a1_sec": 1.23,
+                               "stage_a2_sec": 0.5, "stage_b_sec": 2.5, "overlapped_with_think": True})
+        self.assertEqual(list(got), list(images_api.JIT_METRICS))    # every promised figure, in the promised order
+        self.assertEqual(images_api.jit_metrics("nope"), {})
+        self.assertEqual(images_api.jit_metrics({"mode": "direct_clip_free"}), {"synthesis_mode": "direct_clip_free"})
+
+    def test_the_tier_is_asked_patiently_because_an_answer_is_still_running(self):
+        s = images_api.jit_settings({"xmoe_rw_dir": "x", "xmoe_rw_per_try_s": 1.0, "xmoe_rw_demote_wait_s": 8,
+                                     "xmoe_rw_target_free_mib": 3600})
+        cfg = images_api.jit_policy_cfg({}, s)
+        self.assertEqual((cfg["demote_mode"], cfg["target_free_mib"], cfg["allow_pf_bypass"]),
+                         ("target", 3600, True))
+        self.assertEqual(cfg["timeout_s"], 1.0)                       # one quiet token boundary per try
+        self.assertEqual(cfg["tries"], 6)                             # ... for as long as demote_wait_s allows
+        # a folder that wants the card to itself, and a target the config set, both still reach the same shape
+        cfg = images_api.jit_policy_cfg({"demote_mode": "partial", "target_free_mib": 5200,
+                                         "allow_pf_bypass": False}, s)
+        self.assertEqual((cfg["demote_mode"], cfg["target_free_mib"], cfg["allow_pf_bypass"]),
+                         ("target", 5200, False))
+        with self.assertRaises(images_api.ImageJobFailed):
+            images_api.jit_policy_cfg({"demote_mode": "shuffle"}, s)
+
+    def test_a_line_grows_tap_words_only_for_a_turn_that_asked(self):
+        self.assertEqual(images_api.jit_tap_suffix("/x/tap-1", 8), " tap=/x/tap-1 cold=8")
+        self.assertEqual(images_api.jit_tap_suffix("/x/tap-1", 8, 31), " tap=/x/tap-1 cold=8 taplayer=31")
+        for where in ("", None, " ", "/x/a tap", "/x\nnewline"):
+            with self.subTest(tap_dir=where):
+                self.assertEqual(images_api.jit_tap_suffix(where), "")
+
+    def test_the_cold_list_of_a_tap_line(self):
+        self.assertEqual(images_api.parse_cold("3:12,7:900"), [[3, 12], [7, 900]])
+        self.assertEqual(images_api.parse_cold([[3, 12], "7:900", "junk", "1:2:3"]), [[3, 12], [7, 900]])
+        self.assertEqual(images_api.parse_cold(None), [])
+        self.assertEqual(images_api.parse_cold(7), [])
+
+    def test_a_tap_line_is_ours_only_when_it_points_at_our_own_folder(self):
+        line = ("TAP 3 pre=/img/tap-a/h_pre-3.npy pre_rows=16 dim=2560 layer=31 cold=3:12,7:900")
+        out = images_api.tap_row(line, "/img/tap-a")
+        self.assertEqual(out, {"kind": "pre", "path": "/img/tap-a/h_pre-3.npy", "seq": 3, "rows": 16, "dim": 2560,
+                               "layer": 31, "cold": [[3, 12], [7, 900]]})
+        self.assertEqual(images_api.tap_row("TAP 4 post=/img/tap-a/h_post-4.npy rows=1 dim=2560", "/img/tap-a")
+                         ["kind"], "post")
+        for other in ("", None, "BSTAT 1 ok=1", "READY 4096 tap", "TAP 3", "TAP 3 layer=31",
+                      "TAP 3 pre=/img/tap-b/h_pre-3.npy", "TAP 3 post=/img/h_post-3.npy"):
+            with self.subTest(line=other):
+                self.assertIsNone(images_api.tap_row(other, "/img/tap-a"))
+        # two turns alive at once: each only ever reads the rows under its own directory
+        self.assertIsNotNone(images_api.tap_row(line, "/img/tap-a"))
+        self.assertIsNone(images_api.tap_row(line, "/img/tap-b"))
+
+    def test_only_words_that_read_like_a_request_for_a_picture_start_it_early(self):
+        def said(words):
+            return images_api.should_pre_evolve([{"role": "user", "content": words}])
+        for words in ("猫耳の少女が本を読む絵を描いて", "イラストをお願い", "挿絵がほしい", "この写真Similar",
+                      "please draw a lighthouse", "an illustration of a harbor", "Make me a WALLPAPER",
+                      "sketch the harbour", "photo of a cat", "artwork of a robot"):
+            with self.subTest(words=words):
+                self.assertTrue(said(words))
+        for words in ("what is the capital of japan", "withdraw the offer", "an imaginary friend",
+                      "the image_processor changed", "こんにちは", "", None,
+                      [{"role": "assistant", "content": "絵を描きました"}]):
+            with self.subTest(words=words):
+                self.assertFalse(images_api.should_pre_evolve(
+                    words if isinstance(words, list) else [{"role": "user", "content": words}]))
+
+    def test_the_newest_user_turn_is_the_one_that_is_read(self):
+        self.assertEqual(images_api.last_words([{"role": "user", "content": "one"},
+                                                {"role": "assistant", "content": "two"},
+                                                {"role": "user", "content": "three"}]), "three")
+        self.assertEqual(images_api.last_words([{"role": "user", "content": [
+            {"type": "text", "text": "a cat"}, {"type": "image_url", "image_url": {"url": "x"}},
+            {"type": "text", "text": "and a hat"}]}]), "a cat and a hat")
+        for junk in (None, {}, "nope", [{"role": "user"}], [{"role": "user", "content": []}]):
+            with self.subTest(messages=junk):
+                self.assertEqual(images_api.last_words(junk), "")
+
+    def test_the_bootstrap_pairs_a_first_turn_invents(self):
+        lines = ('1. "a lighthouse at dusk",\n2. cat in a bakery\n\n\nshort\n'
+                 + "x" * 300 + "\n" + "a bridge over fog")
+        got = images_api.parse_seeds(json.dumps(["a lighthouse at dusk, warm light, sea", "cat in a bakery"]))
+        self.assertEqual(got, ["a lighthouse at dusk, warm light, sea", "cat in a bakery"])
+        got = images_api.parse_seeds(lines)
+        self.assertEqual(got, ["a lighthouse at dusk", "cat in a bakery", "short", "a bridge over fog"])
+        # the numbering, the quotes and the trailing comma went; the 300-char ramble was too long for a prompt
+        self.assertTrue(all(images_api.JIT_SEED_MIN <= len(x) <= images_api.JIT_SEED_MAX for x in got))
+        self.assertEqual(len(images_api.parse_seeds("\n".join(
+            "a different seed prompt number %d" % i for i in range(20)))), images_api.JIT_SEED_LIMIT)
+        self.assertEqual(images_api.parse_seeds(None), [])
+        self.assertEqual(images_api.parse_seeds("\n \n"), [])
+
+    def test_the_seeds_come_from_the_config_then_the_state_then_the_vessel(self):
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_state_dir": str(self.d / "rw")})
+        self.assertEqual(images_api.jit_seeds(gen, {"xmoe_rw_bootstrap_prompts": [" a, b ", "", "c"]}, s),
+                         ["a, b", "c"])
+        self.assertEqual(images_api.jit_seeds(gen, {}, s), [])      # seed_ask is only wired by _main
+        (self.d / "rw").mkdir()
+        gen.seed_ask = lambda: "a lighthouse at dusk, warm light"
+        self.assertEqual(images_api.jit_seeds(gen, {}, s), [])      # a state that exists needs no bootstrap
+        (self.d / "rw").rmdir()
+        self.assertEqual(images_api.jit_seeds(gen, {}, s), ["a lighthouse at dusk, warm light"])
+        gen.seed_ask = lambda: (_ for _ in ()).throw(RuntimeError("the vessel had nothing to say"))
+        self.assertEqual(images_api.jit_seeds(gen, {}, s), [])      # a missing vocabulary costs no picture
+
+    def test_the_verdict_becomes_what_the_worker_draws(self):
+        job = {"prompt": "猫耳の少女が本を読む絵を描いて", "negative_prompt": "", "width": 1024, "height": 1024}
+        images_api.jit_apply_verdict(job, {"prompt": "1girl, cat ears, reading a book",
+                                           "negative_prompt": "lowres", "size": "832x1216"},
+                                     {"max_side": 2048})
+        self.assertEqual((job["prompt"], job["negative_prompt"], job["width"], job["height"]),
+                         ("1girl, cat ears, reading a book", "lowres", 832, 1216))
+        images_api.jit_apply_verdict(job, {"prompt": "", "size": "nonsense"}, {})
+        self.assertEqual((job["prompt"], job["width"], job["height"]),
+                         ("1girl, cat ears, reading a book", 832, 1216))
+
+    def test_the_probe_ask_is_one_token_of_the_pictures_own_words(self):
+        body = images_api.jit_probe_body("", "1girl, cat ears")
+        self.assertEqual(body["max_tokens"], 1)
+        self.assertEqual(body["temperature"], 0.0)
+        self.assertFalse(body["stream"])
+        self.assertEqual(body["messages"], [{"role": "user", "content": "1girl, cat ears"}])
+        self.assertEqual(body["model"], images_api.MODEL_NAME)
+
+    def test_the_numbers_survive_in_the_workers_own_log(self):
+        log = ('synthesis: pre_evolve_accepted\n{"event": "pre_evolve_ready", "mode": "evolve"}\n'
+               'not json at all\n{"event": "done", "mode": "bootstrap", "eval_cos": 0.5}\n')
+        self.assertEqual(images_api.jit_last_row(log)["mode"], "bootstrap")
+        self.assertEqual(images_api.jit_last_row(""), {})
+        self.assertEqual(images_api.jit_last_row("{broken"), {})
+
+    def test_a_turns_tap_folder_is_its_own_and_ends_with_it(self):
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        tap = images_api.jit_tap_dir(gen)
+        self.assertTrue(tap.is_dir())
+        self.assertEqual(tap.parent, Path(gen.dir))
+        self.assertTrue(tap.name.startswith("jit-tap-"))               # one turn's own scratch folder
+        npy(tap / "h_pre-1.npy", 16)
+        npy(tap / "h_post-1.npy", 1)
+        (tap / "keep.txt").write_text("not ours")
+        images_api.jit_sweep_tap(tap)
+        self.assertFalse((tap / "h_pre-1.npy").exists())
+        self.assertTrue((tap / "keep.txt").exists())                   # a folder that still holds something stays
+        (tap / "keep.txt").unlink()
+        images_api.jit_sweep_tap(tap)
+        self.assertFalse(tap.exists())
+
+
+class TapLatch(unittest.TestCase):
+    """Which of several taps one turn keeps.  A turn with tools answers twice on one request - the first block of
+    rows is what the user's own prompt left, the newest is what ended the answer - and growing from the second
+    round's activations would grow from another sentence entirely."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.gen = images_api.ImageGen(jit_cfg(Path(self.tmp.name)))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_first_block_is_the_one_the_turn_grows_from(self):
+        turn = images_api.JitTurn(self.gen, None, self.gen.cfg, self.gen.jit, {}, None, "")
+        tap = str(turn.tap_dir)
+        try:
+            for name, rows in (("h_pre-1.npy", 16), ("h_pre-2.npy", 16), ("h_post-1.npy", 1), ("h_post-2.npy", 1)):
+                npy(Path(tap) / name, rows)
+            turn.tap(f"TAP 1 pre={tap}/h_pre-1.npy pre_rows=16 dim={DIM} layer=31 cold=3:12")
+            turn.tap(f"TAP 2 pre={tap}/h_pre-2.npy pre_rows=16 dim={DIM} layer=31 cold=3:12")
+            turn.tap(f"TAP 1 post={tap}/h_post-1.npy rows=1 dim={DIM} layer=31")
+            turn.tap(f"TAP 2 post={tap}/h_post-2.npy rows=1 dim={DIM} layer=31")
+            self.assertTrue(turn.has_pre.is_set())
+            self.assertEqual(turn.pre["seq"], 1)              # the rows the user's own prompt left
+            self.assertEqual(turn.post["seq"], 2)             # the row that really ended the answer
+        finally:
+            images_api.ImageGen._sweep(turn.work)
+            images_api.jit_sweep_tap(turn.tap_dir)
+
+
+
+class EngineTap(unittest.TestCase):
+    """The two engine-side rules the tap rests on: a request line grows tap= words only for a request that asked,
+    and a "TAP ..." line goes to the turns that hung a hook - never into the tokens the client reads, and never as
+    a failure of the answer that carries it."""
+
+    def test_the_words_are_opt_in_per_request(self):
+        # the tap words hang off the request's own cancel event, which is what generate() hands the engine
+        def request(tap=None, cold=None, taplayer=None):
+            return types.SimpleNamespace(_strata_tap=tap, _strata_cold=cold, _strata_taplayer=taplayer)
+
+        quiet = types.SimpleNamespace(can_tap=True)
+        for can_tap, cancel in ((False, request("/x/tap-1")), (True, object()), (True, request()),
+                                (True, request("   "))):
+            eng = types.SimpleNamespace(can_tap=can_tap)
+            with self.subTest(can_tap=can_tap, tap=getattr(cancel, "_strata_tap", None)):
+                self.assertEqual(StrataEngine.tap_suffix(eng, cancel), "")
+        self.assertEqual(StrataEngine.tap_suffix(quiet, request("/x/tap-1", 4, 31)),
+                         " tap=/x/tap-1 cold=4 taplayer=31")
+        # a turn that named no cold count still gets the engine's default of eight
+        self.assertEqual(StrataEngine.tap_suffix(quiet, request("/x/tap-1")), " tap=/x/tap-1 cold=8")
+
+    def test_a_hook_that_falls_over_is_dropped_and_the_answer_goes_on(self):
+        hooks, seen = [], []
+        eng = types.SimpleNamespace(tap_hooks=hooks)
+
+        def good(line):
+            seen.append(line)
+
+        def bad(line):
+            raise RuntimeError("this turn is already gone")
+
+        hooks.extend([bad, good])
+        eng2 = types.SimpleNamespace(tap_hooks=hooks)
+        StrataEngine._tap_route(eng2, "TAP 1 pre=/x/h_pre-1.npy")
+        self.assertEqual(seen, ["TAP 1 pre=/x/h_pre-1.npy"])
+        self.assertEqual(hooks, [good])                               # the dead one went, the answer did not
+        StrataEngine._tap_route(eng2, "TAP 2 post=/x/h_post-2.npy")
+        self.assertEqual(len(seen), 2)
+
+
+# what a grown turn reports, as serve puts the figures beside the picture: the two ratios to three decimals, the
+# three stage timings to two, everything else exactly as xmoe_rw said it
+GROWN = {"synthesis_mode": "evolve", "clip_skipped": False, "teacher_blend": 0.35, "eval_cos": 0.912,
+         "rw_version": 3, "cold_slots_used": 4, "stage_a1_sec": 1.23, "stage_a2_sec": 0.54, "stage_b_sec": 2.5,
+         "overlapped_with_think": True}
+
+
+class SynthesisOverHttp(unittest.TestCase):
+    """One Think-parallel synthesis turn from the outside, and the promise it may never break: the tier comes back.
+
+    Every case here is a real POST to a real server on a real port - the bank table of serve/test_l2_tier as the
+    spare card, serve/fixtures/fake_jit_worker.py as the drawer - so "the answer was never stopped", "the banks
+    went back" and "this is what xmoe_rw was actually handed" are read off the wire rather than asserted about a
+    thread.  The stand-in records every command it accepted (STRATA_JIT_CALLS) and its PNG is a hash of the words,
+    seed and size it was told, so a test can tell which prompt got drawn, by which half of the turn, and whether
+    the growth figures are the worker's own."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.script = [ANSWER, DRAWN]
+        self.httpd = None
+        self.start()
+
+    def tearDown(self):
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        self.tmp.cleanup()
+
+    def start(self, cfg=None, script=None, engine=None):
+        """A server to talk to.  Several cases need a second setup - another verdict, another engine - and the
+        first server must be off before the next one answers, or its threads outlive the folder they draw into."""
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        self.engine = engine if engine is not None else GrownEngine(ByteTokenizer(), script or self.script)
+        tok = getattr(self.engine, "tok", None) or ByteTokenizer()
+        self.engine.loaded = True          # Service only moves the tier of an engine it believes is answering
+        self.svc = Service(self.engine, tok, ChatTemplate(TEMPLATE))
+        self.svc.images = images_api.ImageGen(cfg if cfg is not None else jit_cfg(self.d))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    # ------------------------------------------------------------------ the two endpoints, and the stream
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=60) as r:
+            return r.status, r.read()
+
+    def chat(self, body):
+        return self.post(CHAT, body)
+
+    def stream(self, body):
+        """The raw frames of a streamed answer: what an OpenAI parser sees, frame for frame."""
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=60)
+        try:
+            c.request("POST", CHAT, json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw, status = r.read(), r.status
+        finally:
+            c.close()
+        self.assertEqual(status, 200, raw)
+        frames = [f for f in raw.decode().split("\n\n") if f]
+        return [json.loads(f.partition("data: ")[2]) for f in frames[:-1] if f.startswith("data: ")], frames[-1]
+
+    def opts(self, **kw):
+        return {"backend": images_api.JIT_RUNNER, "model": CKPT, "seed": 7, **kw}
+
+    def asked(self, **kw):
+        return {"messages": [{"role": "user", "content": "猫耳の少女が本を読む絵を描いて"}], **kw}
+
+    # ---------------------------------------------------------------------- what the worker was handed
+    @contextlib.contextmanager
+    def watched(self, mock_row=None):
+        """Watch the drawer.  STRATA_JIT_CALLS makes the stand-in record every command it accepted and STRATA_JIT_MOCK
+        says how it behaves; both reach it because JitWorker builds the child's environment out of os.environ."""
+        fd, where = tempfile.mkstemp(prefix="calls-", suffix=".jsonl", dir=str(self.d))
+        os.close(fd)
+        over = {fake_jit.CALLS: where}
+        if mock_row is not None:
+            over[fake_jit.MOCK] = json.dumps(mock_row)
+        with mock.patch.dict(os.environ, over):
+            yield lambda want=0: self.read_calls(where, want)
+
+    @staticmethod
+    def read_calls(where: str, want: int = 0) -> list:
+        """Every command the stand-in accepted, in the order it accepted them.  The abort of a turn nobody waits for
+        lands after the request has answered, so this waits for the lines instead of trusting the moment."""
+        until, rows = time.monotonic() + 15.0, []
+        while True:
+            rows = [json.loads(line) for line in Path(where).read_text(encoding="utf-8").splitlines() if line.strip()]
+            if len(rows) >= max(1, want) or time.monotonic() > until:
+                return rows
+            time.sleep(0.05)
+
+    def assert_tier_back(self, pairs: int | None = None) -> list:
+        """The spare card is whole again: the banks went back, the promote really went out, and every step down was
+        answered by one step up - the same command shape a live tier was measured answering."""
+        wait_tier_back(self.engine)
+        moves = [a[0] for a in self.engine.asks]
+        self.assertEqual(moves.count("demote"), moves.count("promote"), self.engine.asks)
+        self.assertEqual(moves[-1], "promote", self.engine.asks)
+        if pairs is not None:
+            self.assertEqual(moves, ["demote", "promote"] * pairs, self.engine.asks)
+        return moves
+
+    def watch_sweeps(self) -> list:
+        """What a turn deleted on its way out.  The rows a synthesis turn grows from are one turn's private scratch,
+        unlinked by the turn itself, so the list the sweep carried away is the only proof they were real files and
+        not just names on a line."""
+        real, seen = images_api.jit_sweep_tap, []
+
+        def peek(where):
+            folder = Path(where)
+            if folder.is_dir():
+                seen.extend(sorted(p.name for p in folder.glob("h_*.npy")))
+            return real(where)
+
+        images_api.jit_sweep_tap = peek
+        self.addCleanup(setattr, images_api, "jit_sweep_tap", real)
+        return seen
+
+    # ---------------------------------------------------------------------------------- the turn that grew
+    def test_a_turn_the_prompt_asked_for_grows_beside_its_own_answer(self):
+        with self.watched() as calls:
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        # the answer is the client's, untouched: a synthesis turn adds a picture, it does not rewrite a sentence
+        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+        pic = out["strata_image"]
+        self.assertTrue(pic["draw"], pic)
+        self.assertEqual(pic["backend"], images_api.JIT_RUNNER)
+        self.assertEqual((pic["prompt"], pic["negative_prompt"], pic["size"]),
+                         ("1girl, cat ears, reading a book", "lowres, jpeg artifacts", "832x1216"))
+        self.assertEqual({k: pic[k] for k in images_api.JIT_METRICS}, GROWN)
+        # the picture is stored like every other one, so the page and the download link behave identically
+        self.assertIn("/v1/images/files/", pic["url"])
+        self.assertEqual(self.get(pic["url"][len(self.base):])[1],
+                         fake_jit.png(832, 1216, 7, "1girl, cat ears, reading a book"))
+        # and the card: the hot half stayed, the ask was the configured target, and both halves of the move happened
+        self.assertEqual((pic["l2"]["mode"], pic["l2"]["target_free_mib"]), ("target", 3600))
+        self.assertTrue(pic["l2"]["demote"]["ok"], pic["l2"])
+        self.assertTrue(pic["l2"]["promote"]["ok"], pic["l2"])
+        self.assertEqual(self.engine.asks[0], ("demote", 3600, None, False, True, 1.0))
+        self.assert_tier_back(1)
+        self.assertEqual(self.engine.calls, 2)        # the answer, then the verdict - nothing else
+        self.assertEqual(self.engine.seq, 1)          # one block of hidden states, the prompt's own
+        self.assertEqual(self.svc.images.totals["images"], 0)   # the early half stores, the pipeline never ran
+
+    def test_the_rows_cold_slots_and_picture_xmoe_rw_was_actually_handed(self):
+        swept = self.watch_sweeps()
+        with self.watched() as calls:
+            self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        rows = calls(2)
+        self.assertEqual([r["cmd"] for r in rows], ["pre_evolve", "finalize_and_render"])
+        pre, fin = rows
+        self.assertEqual(pre["cold_experts"], [[3, 12], [7, 900]])      # straight off the engine's TAP line
+        self.assertTrue(pre["threaded"], "Stage A-1 must be offered as background work beside the Think")
+        self.assertEqual(pre["rw_state_dir"], str(self.d / "rw-state"))
+        self.assertTrue(pre["hidden_pre_path"].endswith("h_pre-1.npy"), pre["hidden_pre_path"])
+        self.assertIn("/jit-tap-", pre["hidden_pre_path"])     # one turn's scratch, never /tmp
+        self.assertIn(Path(pre["hidden_pre_path"]).name, swept,
+                      "the rows the tap left have to really be there for the worker to grow from")
+        self.assertNotIn("bootstrap_prompts", pre)   # no state folder and no vocabulary: nothing to bootstrap
+        self.assertEqual(fin["h_post_path"], pre["hidden_pre_path"].replace("h_pre-1.npy", "h_post-1.npy"))
+        self.assertEqual(fin["prompt"], "1girl, cat ears, reading a book")   # the verdict's words, not the user's
+        self.assertEqual((fin["width"], fin["height"]), (832, 1216))
+        self.assertEqual(fin["seed"], 7)
+        self.assertTrue(fin["out_png"].endswith("out.png"), fin["out_png"])
+
+    def test_a_verdict_that_said_no_stops_the_growth_and_draws_nothing(self):
+        with self.watched() as calls:
+            self.start(script=[ANSWER, NOT_ASKED])
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+        self.assertEqual(out["strata_image"], {"draw": False, "prompt": "", "reason": "not asked"})
+        self.assertEqual(self.svc.images.totals["images"], 0)
+        self.assertEqual([r["cmd"] for r in calls(2)], ["pre_evolve", "abort"])   # no CLIP load for nobody's picture
+        self.assert_tier_back(1)
+
+    def test_a_streamed_answer_ends_with_the_picture_and_stays_an_openai_stream(self):
+        chunks, last = self.stream(self.asked(auto_image=True, stream=True, image_options=self.opts()))
+        self.assertEqual(last, "data: [DONE]")
+        self.assertEqual(chunks[0]["choices"][0]["delta"]["role"], "assistant")
+        for one in chunks[:-1]:
+            self.assertNotIn("strata_image", one)      # the picture rides once, at the very end, never between tokens
+        tail = chunks[-1]
+        self.assertEqual(tail["choices"], [])
+        self.assertTrue(tail["strata_image"]["draw"], tail)
+        self.assertEqual({k: tail["strata_image"][k] for k in images_api.JIT_METRICS}, GROWN)
+        self.assert_tier_back(1)
+
+    def test_a_worker_that_never_says_it_is_ready_still_draws_when_asked(self):
+        with self.watched({"silent": True}):
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        pic = out["strata_image"]
+        self.assertTrue(pic["draw"], pic)
+        self.assertIn("/v1/images/files/", pic["url"])
+        self.assertEqual({k: pic[k] for k in images_api.JIT_METRICS}, GROWN)
+        self.assert_tier_back(1)
+
+    def test_a_worker_that_died_before_the_picture_reports_it_and_keeps_the_answer(self):
+        for mock_row, want_mode in (({"die_mid_render": True}, False), ({"no_png": True}, True)):
+            with self.subTest(mock=mock_row):
+                self.start()
+                with self.watched(mock_row):
+                    status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+                self.assertEqual(status, 200, out)
+                self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+                pic = out["strata_image"]
+                self.assertTrue(pic["draw"], pic)          # the turn did try; what failed was the picture
+                self.assertIn("error", pic)
+                self.assertNotIn("url", pic)
+                self.assertEqual("synthesis_mode" in pic, want_mode)
+                self.assert_tier_back(1)
+
+    # --------------------------------------------------------------------- the fallbacks, and their one cost
+    def test_a_worker_that_never_answered_falls_back_to_the_one_shot_turn(self):
+        with self.watched({"die_on_start": True}):
+            probe_stub(self.svc.images)                  # what _main wires when a real text engine is answering
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+        pic = out["strata_image"]
+        self.assertTrue(pic["draw"], pic)
+        self.assertIn("/v1/images/files/", pic["url"])
+        self.assertEqual({k: pic[k] for k in images_api.JIT_METRICS}, GROWN)
+        self.assertEqual(self.svc.images.totals["images"], 1)      # the ordinary pipeline drew it after all
+        self.assert_tier_back(2)                          # the early step down went back before the second was asked
+
+    def test_a_worker_that_died_while_growing_reports_the_picture_it_never_wrote(self):
+        """A worker that took the grow and died there owns this turn: nothing was started wrongly, so there is
+        nothing to redo - the turn says what failed, hands the card back once, and keeps the answer."""
+        with self.watched({"die_after_pre": True}):
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+        pic = out["strata_image"]
+        self.assertTrue(pic["draw"], pic)                 # the turn did grow; what died was the picture
+        self.assertIn("wrote no picture", pic["error"])
+        self.assertNotIn("url", pic)
+        self.assertEqual(self.svc.images.totals["images"], 0)    # it did not fall back: this half owns the turn
+        self.assert_tier_back(1)
+
+    def test_a_synthesis_draw_with_nowhere_to_take_a_tap_says_so_and_costs_the_answer_nothing(self):
+        with self.watched({"die_on_start": True}):        # nothing grew early, so the one-shot ask needs the probe
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+        pic = out["strata_image"]
+        self.assertIs(pic["draw"], False)
+        self.assertIn("no text engine running", pic["error"])
+        self.assertGreaterEqual(self.svc.images.totals["failed"], 1)
+        self.assert_tier_back(2)              # the early step down, then the one the fallback draw itself asked for
+
+    def test_a_prompt_that_reused_its_whole_cache_never_steps_the_card_down_on_its_own(self):
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_tap_wait_s"] = 1                     # nothing is coming: do not sit waiting for a TAP line
+        self.start(cfg=cfg, engine=UntappedEngine(ByteTokenizer(), [ANSWER, DRAWN]))
+        with self.watched():
+            probe_stub(self.svc.images)        # only the fallback needs rows, and only the server can take them
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        pic = out["strata_image"]
+        self.assertTrue(pic["draw"], pic)
+        self.assertEqual({k: pic[k] for k in images_api.JIT_METRICS}, GROWN)
+        self.assertEqual(self.engine.seq, 0)              # the engine was never asked to leak anything it lacked
+        self.assertEqual(self.svc.images.totals["images"], 1)
+        self.assert_tier_back(1)                          # only the one demote the fallback draw itself asked for
+
+    def test_a_plain_image_request_synthesizes_through_the_same_pipeline(self):
+        probe_stub(self.svc.images)
+        body = {"prompt": "a girl reading a book", "model": CKPT, "backend": images_api.JIT_RUNNER,
+                "size": "832x1216", "seed": 7, "response_format": "b64_json"}
+        status, out = self.post(IMAGES, body)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["data"][0]["b64_json"], base64.b64encode(
+            fake_jit.png(832, 1216, 7, "a girl reading a book")).decode())
+        self.assertEqual(list(out["strata"]["synthesis"]), list(images_api.JIT_METRICS))
+        self.assertEqual(out["strata"]["gpu_policy"], "l2_demote")
+        self.assertEqual(self.engine.calls, 0)            # the tap came from the stub, not from a second turn
+        self.assertEqual(self.svc.images.totals["images"], 1)
+        self.assert_tier_back(1)
+
+    # ----------------------------------------------------------------- what must stay exactly as it was
+    def test_the_switch_off_leaves_the_answer_and_the_card_completely_alone(self):
+        for extra in ({}, {"auto_image": False}, {"auto_image": "false"}):
+            with self.subTest(extra=extra):
+                self.start()
+                status, out = self.chat(self.asked(**extra))
+                self.assertEqual(status, 200, out)
+                self.assertNotIn("strata_image", out)
+                self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+                self.assertEqual(self.engine.asks, [])    # no demote, no promote, no worker, no tap
+                self.assertEqual(self.engine.seq, 0)
+
+    def test_an_ordinary_backend_is_not_touched_by_any_of_this(self):
+        with mock.patch.object(images_api, "sd_cli_args", fake_args), \
+                mock.patch.object(images_api.JitWorker, "start") as started:
+            status, out = self.chat(self.asked(auto_image=True, image_options={"backend": "sd-cli",
+                                                                              "model": CKPT, "seed": 11}))
+        self.assertEqual(status, 200, out)
+        pic = out["strata_image"]
+        self.assertTrue(pic["draw"], pic)
+        self.assertEqual(pic["backend"], "sd-cli")
+        self.assertEqual(pic["gpu_policy"], "l2_demote")
+        self.assertNotIn("synthesis_mode", pic)
+        self.assertEqual(started.call_count, 0)
+        self.assertEqual(self.engine.seq, 0)
+        self.assert_tier_back(1)
+
+    def test_a_server_that_offers_no_synthesis_backend_answers_as_it_always_did(self):
+        self.start(cfg=browse_cfg(self.d))               # folders, but no xmoe_rw checkout: no synthesis at all
+        status, raw = self.get("/v1/status")
+        self.assertEqual(status, 200)
+        self.assertNotIn(images_api.JIT_RUNNER, json.loads(raw)["image_generation"]["backends"])
+        status, out = self.post(IMAGES, {"prompt": "a girl", "model": CKPT,
+                                         "backend": images_api.JIT_RUNNER})
+        self.assertEqual(status, 500, out)
+        self.assertIn("xmoe_rw_dir", out["error"]["message"])
+        status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+        self.assertIs(out["strata_image"]["draw"], False)
+        self.assertIn("xmoe_rw_dir", out["strata_image"]["error"])
+        self.assertEqual(self.engine.asks, [])            # and the spare card never heard a word about it

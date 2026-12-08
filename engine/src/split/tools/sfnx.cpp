@@ -48,6 +48,7 @@
 #include "../src/l2_banks.hpp"
 #include "../src/l2_sim_trace.hpp"
 #include "../src/session.hpp"
+#include "../src/tap.hpp"
 #include "sfnx_input.hpp"
 
 namespace {
@@ -211,6 +212,11 @@ struct GenReq {
     fnx::ReadHints hints;
     std::vector<int> ids;
     std::vector<float> img_rows;   // every image's rows, in prompt order (hints.images point into it)
+    // tap=<dir> (src/tap.hpp): this request's own hidden states, off unless the line names a directory. cold= how
+    // many (layer, expert) pairs the reply names, taplayer= which layer's FFN input the rows come from.
+    std::string tap;
+    int taplayer = -1;
+    int cold = 8;
     GenReq() = default;
     GenReq(GenReq&&) = default;   // a vector's move keeps its buffer, so hints.images stay valid
     GenReq& operator=(GenReq&&) = default;
@@ -376,6 +382,19 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             if (said.insert(k).second)
                 std::fprintf(stderr, "sfnx: %s= (Strata's per-request engine tuning or control vector) has nothing to set in sfnx: "
                                      "such requests go on without it\n", k.c_str());
+        }
+        // tap=<dir>: the prefill booster's tap. A directory on a line is one word, so a space in it is the caller's
+        // mistake rather than a request to split it; taplayer= and cold= only ever mean something next to a tap=.
+        else if (k == "tap") {
+            if (!fnx::tap::dir_ok(v)) throw std::runtime_error(cmd + ": tap=" + v + " is not one word of a path");
+            r.tap = v;
+        } else if (k == "taplayer") {
+            r.taplayer = field_int(cmd, k, v);
+            if (r.taplayer < 0 || r.taplayer >= fnx::NL)
+                throw std::runtime_error(cmd + ": taplayer=" + v + " is not a layer of this model (0.." + std::to_string(fnx::NL - 1) + ")");
+        } else if (k == "cold") {
+            r.cold = field_int(cmd, k, v);
+            if (r.cold < 0) throw std::runtime_error(cmd + ": cold=" + v + " is not a count");
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
     }
@@ -900,6 +919,71 @@ struct Server {
         say(buf);
     }
 
+    // tap=<dir> (src/tap.hpp): the rows one request pushed through a late layer, while it is still being answered.
+    // Every request that names no directory never reaches past the first line of this: no buffer, no copy, no file,
+    // no line. A tap that cannot be armed says so once on stderr and the request goes on without it - the tap is a
+    // favour the engine grants, never a reason for a reply to fail.
+    struct TapTurn {
+        bool on = false;
+        explicit TapTurn(const GenReq& r) {
+            if (r.tap.empty()) return;
+            std::string err;
+            fnx::tap::arm(r.tap, r.cold, r.taplayer >= 0 ? r.taplayer : fnx::NL - 2, fnx::N, err);
+            if (!fnx::tap::armed()) {
+                std::fprintf(stderr, "sfnx: tap=%s: %s: this request runs without it\n", r.tap.c_str(), err.c_str());
+                return;
+            }
+            on = true;
+        }
+        ~TapTurn() {
+            if (on) fnx::tap::disarm();
+        }
+    };
+
+    // h_pre and the coldest slots, said the moment the prompt has been read: whoever grows an adapter out of these
+    // rows (xmoe_rw's cold-slot clone) starts on them while the reply is still being thought.
+    void tap_pre(const GenReq& r) {
+        if (r.tap.empty() || !fnx::tap::armed()) return;
+        int rows = 0;
+        std::string err, path;
+        std::vector<unsigned> tally;
+        try {
+            path = fnx::tap::flush_pre(r.seq, rows, err);
+            if (rows > 0) tally = e.route_snapshot();   // looked at, never flushed or re-laid: another turn has the cards
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "sfnx: tap=%s: h_pre: %s\n", r.tap.c_str(), ex.what());
+            return;
+        }
+        if (rows <= 0) {
+            if (!err.empty()) std::fprintf(stderr, "sfnx: tap=%s: h_pre: %s\n", r.tap.c_str(), err.c_str());
+            return;   // a prompt that reused its whole cache has no new rows to give
+        }
+        say("TAP " + std::to_string(r.seq) + " pre=" + path + " pre_rows=" + std::to_string(rows) + " dim=" +
+            std::to_string(fnx::tap::dim()) + " layer=" + std::to_string(fnx::tap::layer()) + " cold=" +
+            fnx::tap::cold_csv(fnx::tap::pick_cold(tally, fnx::NL, fnx::NEXP, r.cold)));
+    }
+
+    // h_post: the newest row of the window that ended this turn - the head mixer's read, the buffer dd("result_norm")
+    // dumps (engine.cu:1663). A speculative window's last row sits one draft past its last accepted token at worst;
+    // this is a teacher signal for a growing adapter, not a token, so the reply the user reads is untouched either way.
+    void tap_post(const GenReq& r) {
+        if (r.tap.empty() || !fnx::tap::armed()) return;
+        try {
+            const int dim = fnx::tap::dim();
+            const std::vector<float> h = e.last_hidden();
+            if (h.empty() || dim <= 0) return;
+            std::string err;
+            const std::string path = fnx::tap::flush_post(r.seq, h.data(), (int) (h.size() / (size_t) dim), err);
+            if (path.empty()) {
+                if (!err.empty()) std::fprintf(stderr, "sfnx: tap=%s: h_post: %s\n", r.tap.c_str(), err.c_str());
+                return;
+            }
+            say("TAP " + std::to_string(r.seq) + " post=" + path + " rows=1 dim=" + std::to_string(dim));
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "sfnx: tap=%s: h_post: %s\n", r.tap.c_str(), ex.what());
+        }
+    }
+
     // a prompt read the engine had no room for (fnx::Refused): ERR for the request, and no DONE (the front end reads
     // an ERR as the request's end). The message never starts "BGEN:", which the front end takes for a refused slot with
     // nothing read and sends again; this lane holds what was read, and the next request on it reuses that or parks it
@@ -944,6 +1028,7 @@ struct Server {
             return;
         }
         fnx::GenStats st;
+        TapTurn tap(r);   // tap=<dir>: armed before the read, off again on every way out of here
         try {
             reading = slot;
             e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
@@ -972,6 +1057,8 @@ struct Server {
             return;
         }
         say("RESUME " + std::to_string(st.reused));
+        // the prompt's rows are on disk and named before the first token of the reply: the reader of them starts now
+        tap_pre(r);
         // the reply's pages beyond what was made room for: idle lanes parked as it needs them (nothing else decodes)
         struct PoolShort {
             fnx::Engine& e;
@@ -979,6 +1066,7 @@ struct Server {
         } pool_short{e};
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
+        if (st.generated > 0) tap_post(r);   // the turn's last hidden state, before the tap lets go of it
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
@@ -1031,6 +1119,7 @@ struct Server {
             decode_step();
         }
         fnx::GenStats st;
+        TapTurn tap(r);   // tap=<dir>: armed before the read, off again on every way out of here
         try {
             reading = i;
             e.set_pass_rows(any_decoding() ? 8192 : 0);
@@ -1054,6 +1143,8 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
+        // the prompt's rows are on disk and named while this slot's reply is only just starting
+        tap_pre(r);
         // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
         const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
@@ -1070,6 +1161,7 @@ struct Server {
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
+        tap_post(r);   // the lane-alone window is the newest thing the head mixer read: h_post comes from it
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
@@ -1313,7 +1405,9 @@ int main(int argc, char** argv) {
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
             // only when the arena really is banks: its absence tells the front end this build cannot demote
             (fnx::l2::banks::enabled() ? " l2_banks=" + std::to_string(fnx::l2::banks::status().banks_total) : ""));
-        say("READY " + std::to_string(a.max_ctx) + " stop");
+        // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
+        // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
+        say("READY " + std::to_string(a.max_ctx) + " stop tap");
         std::thread reader([&] { in.run(); });
         reader.detach();
         try {

@@ -47,6 +47,7 @@ import contextlib
 import json
 import os
 import random
+import queue
 import re
 import secrets
 import subprocess
@@ -90,6 +91,12 @@ STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")      # sd.cpp's progress bar: "|
 DEFAULT_EXTENSIONS = (".safetensors", ".ckpt", ".gguf", ".json")
 BACKEND_BY_EXT = {".safetensors": "sdxl_python", ".ckpt": "sdxl_python", ".gguf": "sd-cli", ".json": "comfy_api"}
 RUNNERS = ("sd-cli", "sdxl_python", "comfy_api")
+# xmoe_rw's own synthesis worker (Commit 16): the cold-expert clone grown while the LLM thinks, then a CLIP-free
+# UNet draw.  Not in RUNNERS, because RUNNERS is what a plain config can run with nothing but its own settings -
+# this one needs an xmoe_rw checkout, and a server without one must not offer it (jit_enabled).  ALL_RUNNERS is
+# what a request or a browse_roots entry may name.
+JIT_RUNNER = "xmoe_rw_jit"
+ALL_RUNNERS = RUNNERS + (JIT_RUNNER,)
 # one directory listing stops here (a model folder can hold thousands of files; the page filters what it got)
 BROWSE_LIMIT = 1000
 # "browse:<root id>:<rel path>", the way a request names one picked file; the rel path may hold ":" but never "\"
@@ -368,8 +375,8 @@ def parse_request(req: dict, cfg: dict) -> dict:
         seed = random.SystemRandom().randrange(0, 2**31)
     model = _model_field(req)
     backend = req.get("backend")
-    if backend is not None and (not isinstance(backend, str) or backend not in RUNNERS):
-        raise ImageRequestError(f"backend: one of {', '.join(RUNNERS)}")
+    if backend is not None and (not isinstance(backend, str) or backend not in ALL_RUNNERS):
+        raise ImageRequestError(f"backend: one of {', '.join(ALL_RUNNERS)}")
     negative = req.get("negative_prompt")
     if negative is not None:
         if not isinstance(negative, str):
@@ -611,8 +618,8 @@ class ModelBrowser:
         for i, raw in enumerate(self._named(profiles)):
             node = self._node(raw, f"images.profiles[{i}]")
             self.profiles[node["id"]] = node
-        if default_backend not in RUNNERS:
-            raise ValueError(f'images "runner" must be one of {", ".join(RUNNERS)}, not {default_backend!r}')
+        if default_backend not in ALL_RUNNERS:
+            raise ValueError(f'images "runner" must be one of {", ".join(ALL_RUNNERS)}, not {default_backend!r}')
         self.default_backend, self.defaults = default_backend, dict(defaults or {})
         self.default_model, self.log = default_model, log
 
@@ -642,10 +649,10 @@ class ModelBrowser:
         if not isinstance(raw.get("path"), str) or not raw["path"]:
             raise ValueError(f'{where} [{ident}]: needs a "path"')
         backend = raw.get("default_backend")
-        if backend is None and raw.get("backend") in RUNNERS:
+        if backend is None and raw.get("backend") in ALL_RUNNERS:
             backend = raw["backend"]
-        if backend is not None and backend not in RUNNERS:
-            raise ValueError(f'{where} [{ident}]: "default_backend" must be one of {", ".join(RUNNERS)}')
+        if backend is not None and backend not in ALL_RUNNERS:
+            raise ValueError(f'{where} [{ident}]: "default_backend" must be one of {", ".join(ALL_RUNNERS)}')
         exts = raw.get("extensions")
         if exts is not None and (not isinstance(exts, (list, tuple)) or not exts
                                  or not all(isinstance(e, str) and e.startswith(".") for e in exts)):
@@ -687,8 +694,8 @@ class ModelBrowser:
         ignored and the server's own model draws, exactly as it always did."""
         root_id, rel = self.ref(model)
         entry = path = label = None
-        if backend is not None and backend not in RUNNERS:
-            raise ImageRequestError(f"backend: one of {', '.join(RUNNERS)}")
+        if backend is not None and backend not in ALL_RUNNERS:
+            raise ImageRequestError(f"backend: one of {', '.join(ALL_RUNNERS)}")
         if root_id is not None:
             entry = self.roots.get(root_id)
             if entry is None:
@@ -717,7 +724,7 @@ class ModelBrowser:
         cfg["runner"] = chosen                     # what a per-job GPU policy has to reason about
         if path is not None:
             cfg[{"sd-cli": "diffusion_model", "sdxl_python": "checkpoint",
-                 "comfy_api": "workflow"}[chosen]] = str(path)
+                 "comfy_api": "workflow", JIT_RUNNER: "checkpoint"}[chosen]] = str(path)
         return {"backend": chosen, "path": str(path) if path is not None else None,
                 "label": label or self.defaults.get("model_name") or MODEL_NAME, "root": root_id, "cfg": cfg}
 
@@ -958,8 +965,8 @@ class ImageGen:
         # python checkpoints and ComfyUI workflows at the same time, so the four sd-cli keys below are only needed
         # by a plain config, which has nothing else to draw with
         self.runner = self.cfg.get("runner") or "sd-cli"
-        if self.runner not in RUNNERS:
-            raise ValueError(f'images "runner" must be one of {", ".join(RUNNERS)}, not {self.runner!r}')
+        if self.runner not in ALL_RUNNERS:
+            raise ValueError(f'images "runner" must be one of {", ".join(ALL_RUNNERS)}, not {self.runner!r}')
         self.plain = not self.cfg.get("browse_roots") and not self.cfg.get("profiles")
         needed = {"sd-cli": ("exe", "diffusion_model", "vae", "llm"), "sdxl_python": ("checkpoint",),
                   "comfy_api": ("base_url", "workflow")}.get(self.runner, ()) if self.plain else ()
@@ -988,6 +995,15 @@ class ImageGen:
         # every request draws with this config's own runner and model)
         self.browser = ModelBrowser(cfg.get("browse_roots"), cfg.get("profiles"), default_backend=self.runner,
                                     defaults=cfg, default_model=self.model, log=self.log)
+        # the third kind of draw: xmoe_rw growing its own read-write slots out of this vessel's hidden states.
+        # Off unless the config names a checkout that really holds the worker. The two callables below are not
+        # methods of this class - they are what the server injects, because only the server can speak to the
+        # engine: `tap_probe` runs one request whose only purpose is to leave a tap behind, `seed_ask` borrows
+        # a sentence of the vessel's own vocabulary for the very first bootstrap.
+        self.jit = jit_settings(self.cfg)
+        self.jit_ready = jit_enabled(self.jit)
+        self.tap_probe = None
+        self.seed_ask = None
 
     def missing(self) -> list[str]:
         """The sd-cli files this config points at but that are not on disk (a startup warning, nothing more).  Empty
@@ -1057,6 +1073,8 @@ class ImageGen:
         pick_model says which program draws: stable-diffusion.cpp's sd-cli, a python worker with a single-file
         checkpoint, or somebody's ComfyUI.  ImageJobFailed when it fails, times out or is cancelled."""
         runner, cfg = self.pick_model(job)
+        if runner == JIT_RUNNER:
+            return self._run_jit(job, cancel, cfg)
         if runner == "sdxl_python":
             return self._run_sdxl_python(job, cancel, cfg)
         if runner == "comfy_api":
@@ -1071,6 +1089,12 @@ class ImageGen:
         picked = self.browser.pick(job.get("model"), job.get("backend"))
         job["runner"], job["cfg"] = picked["backend"], picked["cfg"]
         job["model_path"], job["model_label"], job["model_root"] = picked["path"], picked["label"], picked["root"]
+        if job["runner"] == JIT_RUNNER and not job["cfg"].get("gpu_policy"):
+            # A synthesis turn steps the 5070 down and back around itself, and it asks the engine for a tap while an
+            # answer is still being decoded.  Every other runner takes the inference fifo for its whole draw, which
+            # on a solo box is held by that very answer - so the ask could never be granted and the tap probe would
+            # sit until it timed out.  The synthesis runner therefore always draws under "l2_demote".
+            job["cfg"]["gpu_policy"] = "l2_demote"
         return job["runner"], job["cfg"]
 
     @staticmethod
@@ -1213,6 +1237,53 @@ class ImageGen:
         images = self._harvest(work, outs, secs, log, why, code, job, cfg, "the SDXL worker")
         return self._finished(images, job, cfg, secs, log_figures(log))
 
+    def _run_jit(self, job: dict, cancel: threading.Event | None, cfg: dict):
+        """xmoe_rw's own synthesis, the one-shot way.  Nothing was started early, so the tap is taken here - one
+        token of the picture's own words through the very same request line - and grow / free CLIP / draw all
+        happen inside a single worker that exits when it is done.  This is what a synthesis turn falls back to when
+        the prefill left no rows to catch, and what a plain POST /v1/images/generations with
+        "backend": "xmoe_rw_jit" takes."""
+        s = self.jit
+        if not jit_enabled(s):
+            self.totals["failed"] += 1
+            raise ImageJobFailed('backend "xmoe_rw_jit" needs an xmoe_rw checkout: give the "images" settings an '
+                                 '"xmoe_rw_dir" (or XMOE_RW_DIR) that holds src/xmoe_rw/workers/jit_image_worker.py')
+        ck = job.get("model_path") or cfg.get("checkpoint") or jit_config(cfg, s).get("checkpoint")
+        if not ck:
+            self.totals["failed"] += 1
+            raise ImageJobFailed('a synthesis draw needs a checkpoint: pick a ".safetensors" in the model browser, '
+                                 'or give the "images" settings an "xmoe_rw_checkpoint"')
+        probe = self.tap_probe
+        if not callable(probe):
+            self.totals["failed"] += 1
+            raise ImageJobFailed("a synthesis draw needs the engine's tap, and this server has no text engine "
+                                 "running to take one from")
+        work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
+        tap = jit_tap_dir(self)
+        try:
+            pre, post = probe(str(ck), job["prompt"], str(tap), s["cold"], s["taplayer"])
+            if not pre or not pre.get("path"):
+                self.totals["failed"] += 1
+                raise ImageJobFailed("the vessel left no hidden states to grow from: this prompt reused its whole "
+                                     "cache, so there was nothing to tap")
+            row = jit_row("oneshot", cfg, s, checkpoint=str(ck), hidden_pre_path=str(pre["path"]),
+                          h_post_path=(post or {}).get("path"), prompt=job["prompt"],
+                          negative_prompt=job.get("negative_prompt") or None, cold_experts=pre.get("cold") or None,
+                          bootstrap_prompts=jit_seeds(self, cfg, s) or None, width=job["width"],
+                          height=job["height"], steps=job["steps"], cfg_scale=_scale_of(job, cfg),
+                          seed=job["seed"], out_png=str(work / "out.png"))
+            secs, log, why, code = self._child(jit_python(s) + ["--request", str(write_job(work, row))],
+                                               jit_env(cfg, s), work, work / "jit.log", job, cfg,
+                                               "the xmoe_rw synthesis worker", cancel)
+            images = self._harvest(work, [work / "out.png"], secs, log, why, code, job, cfg,
+                                   "the xmoe_rw synthesis worker")
+        except BaseException:
+            self._sweep(work)
+            raise
+        finally:
+            jit_sweep_tap(tap)
+        return self._finished(images, job, cfg, secs, {"synthesis": jit_metrics(jit_last_row(log))})
+
     def _run_comfy_api(self, job: dict, cancel: threading.Event | None, cfg: dict):
         """Somebody's ComfyUI: the workflow JSON the browser picked, with the request filled into its {{...}}
         holes, run by the ComfyUI server at "base_url".  Nothing here owns that server, so the job ends by asking
@@ -1336,7 +1407,7 @@ class ImageGen:
     def status(self) -> dict:
         out = {"enabled": True, "model": self.model, "backend": self.cfg.get("backend"),
                "quant": self.cfg.get("quant"), "gpu_policy": self.policy, "runner": self.runner,
-               "backends": list(RUNNERS), **self.totals}
+               "backends": list(RUNNERS) + ([JIT_RUNNER] if self.jit_ready else []), **self.totals}
         if self.browser:
             out["roots"] = self.browser.list_roots()   # what the web page's file browser can offer
         if self.cfg.get("cfg_scale") is not None:
@@ -1411,16 +1482,17 @@ def _l2_figures(out: dict, tries: int) -> dict:
 
 
 def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: int, wait: float,
-                  cancel: threading.Event | None) -> None:
+                  cancel: threading.Event | None, tries: int = 3) -> None:
     """One half of gpu_policy "l2_demote": ask the spare card for room.  ModelBusy means an answer is still being
     decoded, so the ask waits for a quiet token boundary and tries again; an arena that is not banked at all is a
     warning, not a refusal.  A client that hangs up while waiting leaves here - the caller's finally hands the
     tier back either way, so no bank stays down by accident."""
     busy = _busy_class(svc)
-    for tries in range(1, 4):
+    attempts = max(1, int(tries))
+    for attempt in range(1, attempts + 1):
         try:
             out = svc.l2_demote(target, None, mode == "all", bool(cfg.get("allow_pf_bypass", True)), wait)
-            job["l2"]["demote"] = _l2_figures(out, tries)
+            job["l2"]["demote"] = _l2_figures(out, attempt)
             if out.get("ok"):
                 gen._say(f"image job: the L2 tier stepped down, {out.get('free_after_mib')} MiB free on the "
                          f"spare card ({out.get('took_ms', 0):.0f} ms); the LLM keeps answering over L1 + L3")
@@ -1429,29 +1501,30 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
                          f"({out.get('free_after_mib')} MiB); the job runs with what is free")
             return
         except ValueError as e:                  # nothing banked to hand back: no amount of trying changes it
-            job["l2"]["demote"] = {"tries": tries, "ok": False, "why": str(e)}
+            job["l2"]["demote"] = {"tries": attempt, "ok": False, "why": str(e)}
             gen._say(f"image job: this server has no L2 tier to hand back ({e}); the job runs as it is")
             return
         except Exception as e:                   # noqa: BLE001 - ModelBusy: an answer is still being decoded
-            job["l2"]["demote"] = {"tries": tries, "ok": False, "why": str(e)}
+            job["l2"]["demote"] = {"tries": attempt, "ok": False, "why": str(e)}
             if busy is not None and isinstance(e, busy):
                 if cancel is not None and cancel.is_set():
                     raise _client_gone(svc) from e
                 gen._say(f"image job: waiting for a quiet token boundary to step the L2 tier down "
-                         f"(try {tries} of 3)")
+                         f"(try {attempt} of {attempts})")
                 time.sleep(0.5)
                 continue
             gen._say(f"image job: the L2 tier could not step down ({e}); the job runs with what is free")
             return
 
 
-def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float) -> None:
+def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3) -> None:
     """The other half: the banks back on the card, three tries.  A promote that will not fit is not the picture's
     fault - the job still returns its images, and the LLM runs on L1 + L3 until POST /v1/l2/promote succeeds."""
-    for tries in range(1, 4):
+    attempts = max(1, int(tries))
+    for attempt in range(1, attempts + 1):
         try:
             out = svc.l2_promote(None, True, wait)
-            job["l2"]["promote"] = _l2_figures(out, tries)
+            job["l2"]["promote"] = _l2_figures(out, attempt)
             if out.get("ok"):
                 gen._say(f"image job: the L2 tier is back on the spare card ({out.get('banks_active')} of "
                          f"{out.get('banks_total')} banks, {out.get('took_ms', 0):.0f} ms)")
@@ -1461,13 +1534,13 @@ def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float) -> None:
                          "/v1/l2/promote succeeds")
             break
         except ValueError as e:              # no tier to put back: retrying cannot help
-            job["l2"]["promote"] = {"tries": tries, "ok": False, "why": str(e)}
+            job["l2"]["promote"] = {"tries": attempt, "ok": False, "why": str(e)}
             break
         except Exception as e:               # noqa: BLE001
-            job["l2"]["promote"] = {"tries": tries, "ok": False, "why": str(e)}
-            gen._say(f"image job: the L2 tier did not go back (try {tries} of 3): {e}; "
+            job["l2"]["promote"] = {"tries": attempt, "ok": False, "why": str(e)}
+            gen._say(f"image job: the L2 tier did not go back (try {attempt} of {attempts}): {e}; "
                      "POST /v1/l2/promote can retry it")
-            if tries < 3:
+            if attempt < attempts:
                 time.sleep(0.5)
     svc.last_request_at = time.time()
 
@@ -1495,16 +1568,20 @@ def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.
     need = need_mib(cfg, job["width"], job["height"])
     target = int(cfg.get("target_free_mib") or 0) or need
     wait = float(cfg.get("timeout_s") or getattr(svc, "l2_wait_s", 30.0))
+    # how often the tier may be asked.  A plain draw asks once and takes a ModelBusy for its answer; a synthesis
+    # turn asks from inside an answer that is still being decoded, so for it ModelBusy is only the first word of a
+    # queue: the tries are what turn "wait for a quiet token boundary" into "the tier stepped down".
+    tries = max(1, int(cfg.get("tries") or 3))
     job["l2"] = {"mode": mode, "target_free_mib": target, "demote": {"tries": 0, "ok": False},
                  "promote": {"tries": 0, "ok": True}}
     with gen.lock:                                   # one drawer at a time, tier included
         try:
-            _l2_step_down(svc, gen, job, cfg, mode, target, wait, cancel)
+            _l2_step_down(svc, gen, job, cfg, mode, target, wait, cancel, tries)
             yield "l2_demote"
         finally:
             # finished, failed, cancelled or killed - and even when the ask never landed: the tier goes back,
             # and the LLM is none the worse for either (a tier that is already whole simply says so)
-            _l2_step_up(svc, gen, job, wait)
+            _l2_step_up(svc, gen, job, wait, tries)
 
 
 @contextlib.contextmanager
@@ -1624,3 +1701,782 @@ def restore_session(svc) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
+
+
+# ------------------------------------------------------------------------------------- xmoe_rw's own synthesis
+#
+# A third kind of picture.  Everything above hands the words to a program that already knows how to draw; this one
+# asks the vessel to teach one.  While the answer is still being decoded, the cold expert slots of the MoE are
+# cloned and grown against CLIP (xmoe_rw's cold_clone_rw), and the draw that follows reads the UNet without ever
+# loading CLIP again.  The worker is xmoe_rw's own (src/xmoe_rw/workers/jit_image_worker.py) and this server only
+# ever speaks NDJSON to it, so nothing in here imports torch.
+#
+# None of it is on by default.  The backend appears only when the config (or XMOE_RW_DIR) names an xmoe_rw checkout
+# that really holds the worker (jit_enabled); a request line grows a tap only for a turn that opted in (arm below);
+# and the early start needs words that read like a request for a picture (should_pre_evolve).
+#
+# The tap is the whole trick.  h_pre (the rows the prompt pushed through a late layer - the very rows the 5070's
+# prefill booster reads) and h_post (the row that ended the answer) are left on disk by the engine, and the L2
+# tier's cold list arrives with them.  The engine writes both only for a line that names a directory, so an
+# ordinary request pays nothing at all for the possibility of them.
+
+# the three paths, each as (the name the code reads, the name the config spells, the name the environment spells).
+# Both spellings stay the config's own ("xmoe_rw_dir"), because that is what a settings file and an error message
+# talk about; the short name is what jit_worker_path / jit_python / jit_env read, so one place maps one to the other.
+JIT_PATH_KEYS = (("dir", "xmoe_rw_dir", "XMOE_RW_DIR"), ("python", "xmoe_rw_python", "XMOE_RW_PYTHON"),
+                 ("state_dir", "xmoe_rw_state_dir", "XMOE_RW_STATE_DIR"))
+# how long each half of a synthesis turn may take, and what the spare card is asked to free.  Every one of these
+# can be set from the config (xmoe_rw_<name>) or the environment (XMOE_RW_<NAME>); none of them is a path.
+JIT_DEFAULTS = {"idle_exit_s": 120.0, "timeout_s": 900.0, "demote_wait_s": 120.0, "tap_wait_s": 45.0,
+                "cold": 8, "taplayer": None, "probe": True, "target_free_mib": 4000,
+                "per_try_s": 8.0, "ask_seeds": True}
+# The fields xmoe_rw's own worker takes as configuration: jit_synthesis._CONFIG_KINDS minus the six a request
+# always carries itself (out_png / seed / width / height / steps / cfg_scale).  A name outside this set is refused
+# here rather than there - the worker refuses unknown keys on purpose ("bootstap_steps" quietly drawing 32 steps
+# instead of 120 is nobody's idea of a feature), and a refusal that names the settings beats one that names it.
+JIT_CONFIG_FIELDS = frozenset({
+    "device", "dtype", "checkpoint", "rw_state_dir", "pool_mode", "teacher", "sampler", "anchor_dim", "rank",
+    "n_prompt_tokens", "prompt_dim", "pooled_dim", "n_latents", "latent_dim", "heads", "bootstrap_steps",
+    "evolve_steps", "finish_steps", "replay_capacity", "replay_batch", "teacher_latent_dim", "lora_rank",
+    "max_pre_tap_tokens", "teacher_seed", "latent_side", "lr", "max_grad_norm", "skip_threshold",
+    "quality_threshold", "blend_low", "blend_high", "clip_weight", "think_weight", "router_weight",
+    "router_observe_rate", "decode_vae", "persist", "cold_experts", "teacher_kwargs"})
+# ... and the keys that steer one request rather than configure it (the worker's own REQUEST_ONLY_KEYS).
+JIT_REQUEST_KEYS = frozenset({"cmd", "hidden_pre_path", "h_post_path", "hidden_post_path", "tap_key",
+                              "h_post_key", "bootstrap_prompts", "prompt", "negative_prompt", "reason",
+                              "threaded", "width", "height", "steps", "cfg_scale", "seed", "out_png"})
+# an answer that means "the worker is finished with us", whichever of the three ways it happened: it said no, its
+# stdin closed, or its own idle timer went off.  wait_for takes one of these as soon as it sees it.
+_JIT_STOP_EVENTS = frozenset({"error", "eof", "idle_timeout"})
+# what a caller gets to see beside the picture.  The worker's report says "mode"; the response calls it
+# "synthesis_mode", because a bare "mode" beside an image means nothing.
+JIT_METRICS = ("synthesis_mode", "clip_skipped", "teacher_blend", "eval_cos", "rw_version", "cold_slots_used",
+               "stage_a1_sec", "stage_a2_sec", "stage_b_sec", "overlapped_with_think")
+JIT_ROUNDED = {"teacher_blend": 3, "eval_cos": 3, "stage_a1_sec": 2, "stage_a2_sec": 2, "stage_b_sec": 2}
+# the bootstrap pairs a first turn invents: at most this many, each of them a plausible tag line
+JIT_SEED_LIMIT, JIT_SEED_MIN, JIT_SEED_MAX = 6, 4, 200
+# Words that read like somebody wants a picture.  An english one has to stand alone as a word - not inside one
+# ("draw" inside "withdraw" is a spreadsheet) and not inside an identifier either ("image_processor" is code);
+# a japanese one is a plain substring, because japanese has no word spaces.
+JIT_TRIGGERS = ("イラスト", "絵", "描い", "描く", "描画", "画像", "挿絵", "写真", "似顔絵", "スケッチ",
+                "draw", "drawing", "drawn", "image", "images", "illustration", "illustrations", "picture",
+                "pictures", "paint", "painting", "paintings", "photo", "photos", "sketch", "sketches",
+                "artwork", "wallpaper")
+JIT_BOOTSTRAP_SYSTEM = ("Invent six short english drawing prompts for a text-to-image model: varied subjects, "
+                        "each one line, comma separated tags only, no numbering, no commentary.")
+
+
+def _int_or(value, default=None):
+    """An int, or `default` when there is no int here.  The engine's numbers arrive as text on a line; a line that
+    has something unexpected where a number should be is worth one lost figure, not a lost reply."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _jit_text(cfg: dict, key: str, env: str = "") -> str | None:
+    """A path or a program name out of the config, or from the environment when the config is silent.  Never a path
+    this file knows by heart: an xmoe_rw checkout lives wherever its owner put it, and a server without one simply
+    has no synthesis backend."""
+    v = cfg.get(key)
+    if not (isinstance(v, str) and v.strip()) and env:
+        v = os.environ.get(env)
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+def _jit_num(cfg: dict, key: str, default, env: str = ""):
+    """A number (or a toggle) for the synthesis.  Its kind follows the default, so a config that says "yes" to a
+    count, or 1 to a toggle, is refused rather than quietly drawing something else."""
+    raw = cfg.get(key)
+    if raw is None and env:
+        raw = os.environ.get(env) or None
+    if isinstance(raw, str) and not raw.strip():
+        raw = None
+    if raw is None:
+        return default
+    if isinstance(default, bool):
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+        raise ValueError(f'images "{key}" must be true or false, not {raw!r}')
+    if isinstance(raw, bool):
+        raise ValueError(f'images "{key}" must be a number, not {raw!r}')
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f'images "{key}" must be a number, not {raw!r}') from None
+    if isinstance(default, int) and float(int(val)) != val:
+        raise ValueError(f'images "{key}" must be a whole number, not {raw!r}')
+    return int(val) if isinstance(default, int) else val
+
+
+def jit_settings(cfg: dict) -> dict:
+    """What the synthesis backend of this server means: where the checkout is, which python runs it, where its RW
+    state grows, how long each half of a turn may take, and how the spare card is asked to make room."""
+    s = {name: _jit_text(cfg, key, env) for name, key, env in JIT_PATH_KEYS}
+    for key, default in JIT_DEFAULTS.items():
+        s[key] = _jit_num(cfg, f"xmoe_rw_{key}", default, env=f"XMOE_RW_{key.upper()}")
+    # the same two spellings gpu_policy "l2_demote" has always accepted: "all" hands the whole tier back,
+    # "target" (which the web page and older configs call "partial") only the coldest banks that reach the target
+    mode = _jit_text(cfg, "xmoe_rw_demote_mode", "XMOE_RW_DEMOTE_MODE") or _jit_text(cfg, "demote_mode") or "target"
+    mode = mode.strip().lower()
+    mode = "target" if mode == "partial" else mode
+    if mode not in ("all", "target"):
+        raise ValueError(f'images "demote_mode" must be "all" or "target", not {mode!r}')
+    s["demote_mode"] = mode
+    return s
+
+
+def jit_worker_path(s: dict) -> Path:
+    """The NDJSON worker inside the checkout the config named (xmoe_rw installs it at exactly this path)."""
+    return Path(s["dir"]) / "src" / "xmoe_rw" / "workers" / "jit_image_worker.py"
+
+
+def jit_enabled(s: dict) -> bool:
+    """The backend exists when a checkout is named and the worker is really in it.  A server without xmoe_rw does
+    not offer it and does not care that it is missing: every other backend runs exactly as it did before."""
+    return bool(s.get("dir")) and jit_worker_path(s).is_file()
+
+
+def jit_python(s: dict) -> list[str]:
+    """The interpreter and the worker: a venv of its own when the config says so (xmoe_rw needs torch, this server
+    does not), else the very python this server is running under."""
+    return [str(s.get("python") or sys.executable), str(jit_worker_path(s))]
+
+
+def jit_command(s: dict) -> list[str]:
+    """The resident form of a turn: NDJSON on stdin, and a self-timeout, so a worker that lost its server frees the
+    card by itself instead of sitting on it until somebody notices."""
+    return jit_python(s) + ["--ndjson", "--idle-exit-s", f"{float(s['idle_exit_s']):g}"]
+
+
+def jit_env(cfg: dict, s: dict) -> dict:
+    """The worker's environment: the card the root picked (worker_env), plus xmoe_rw's own src on the import path,
+    so a checkout that nobody pip-installed still starts."""
+    env = worker_env(cfg)
+    src = str(Path(s["dir"]) / "src")
+    prev = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = src + (os.pathsep + prev if prev else "")
+    return env
+
+
+def jit_config(cfg: dict, s: dict) -> dict:
+    """The synthesis settings for one job: the config's "xmoe_rw_config" object, then the short "xmoe_rw_<field>"
+    spellings on top of it, then the two things only the server knows - where the RW state grows, and which
+    checkpoint the browser picked (or the config named)."""
+    out: dict = {}
+    given = cfg.get("xmoe_rw_config")
+    if given is not None:
+        if not isinstance(given, dict):
+            raise ImageRequestError('images "xmoe_rw_config" must be an object')
+        for k, v in given.items():
+            if str(k) not in JIT_CONFIG_FIELDS:
+                raise ImageRequestError(f'images "xmoe_rw_config" has no field "{k}"')
+            out[str(k)] = v
+    for k in sorted(JIT_CONFIG_FIELDS):
+        if cfg.get(f"xmoe_rw_{k}") is not None:
+            out[k] = cfg[f"xmoe_rw_{k}"]
+    if s.get("state_dir"):
+        out["rw_state_dir"] = s["state_dir"]
+    ck = cfg.get("checkpoint") or cfg.get("model_path")
+    if ck:
+        out["checkpoint"] = str(ck)
+    return out
+
+
+def jit_row(cmd: str, cfg: dict, s: dict, **over) -> dict:
+    """One NDJSON request, carrying only keys xmoe_rw's worker accepts.  It refuses an unknown one loudly, and this
+    refuses it before that, so the mistake names the settings rather than the worker."""
+    row = {"cmd": str(cmd)}
+    for k, v in {**jit_config(cfg, s), **over}.items():
+        if k == "cmd" or v is None:
+            continue
+        if k not in JIT_REQUEST_KEYS and k not in JIT_CONFIG_FIELDS:
+            raise ImageRequestError(f"the xmoe_rw synthesis worker has no {k!r} to be told")
+        row[k] = v
+    return row
+
+
+def jit_metrics(rep) -> dict:
+    """The self-evolution figures a caller wants beside the picture: which mode grew it, whether CLIP was skipped,
+    how close the grown conditions came to CLIP's own, which slots fired, and where the seconds went."""
+    if not isinstance(rep, dict):
+        return {}
+    out = {}
+    for key in JIT_METRICS:
+        src = "mode" if key == "synthesis_mode" else key
+        if src not in rep:
+            continue
+        value = rep[src]
+        if key in JIT_ROUNDED and isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = round(float(value), JIT_ROUNDED[key])
+        out[key] = value
+    return out
+
+
+def jit_last_row(log: str) -> dict:
+    """The worker's last answer out of its own log - the done row, with every metric still on it.  The log is the
+    only copy that survives a turn, so a report that wants the numbers reads them from there."""
+    for line in reversed(str(log or "").strip().splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            return row
+    return {}
+
+
+def jit_tap_dir(gen: ImageGen) -> Path:
+    """Where a turn's hidden states land: under the images folder, never /tmp.  The engine writes into it, and the
+    turn that made it is the thing that removes it."""
+    return Path(tempfile.mkdtemp(prefix="jit-tap-", dir=str(gen.dir)))
+
+
+def jit_sweep_tap(path) -> None:
+    """The tap folder and the .npy files in it, gone - the way a job folder goes.  They are one turn's private
+    scratch: up to 256 rows of the vessel's own activations, worth keeping for exactly as long as the turn is."""
+    d = Path(path)
+    for p in sorted(d.glob("h_*.npy"), reverse=True):
+        with contextlib.suppress(OSError):
+            p.unlink()
+    with contextlib.suppress(OSError):
+        d.rmdir()
+
+
+def jit_tap_suffix(tap_dir, cold: int = 8, taplayer=None) -> str:
+    """The words a request line grows when a turn wants its own hidden states: tap=, cold=, and taplayer= when the
+    config named a layer.  The engine reads one word per argument, so a directory with a space in it asks for
+    nothing at all - the tap is a favour, never a reason for a reply to fail."""
+    d = str(tap_dir or "").strip()
+    if not d or any(c.isspace() or ord(c) < 32 for c in d):
+        return ""
+    out = f" tap={d} cold={max(0, int(cold))}"
+    if taplayer is not None:
+        out += f" taplayer={max(0, int(taplayer))}"
+    return out
+
+
+def parse_cold(value) -> list:
+    """The engine's cold list - "l:e,l:e" off a TAP line, or already a list of pairs - as [[layer, expert], ...].
+    An unreadable entry is dropped rather than failed: one lost cold slot costs a clone, not the picture."""
+    out: list = []
+    if value is None:
+        return out
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = []
+    for item in items:
+        pair = item if isinstance(item, (list, tuple)) and len(item) == 2 else str(item).strip().split(":")
+        if len(pair) != 2:
+            continue
+        try:
+            out.append([int(pair[0]), int(pair[1])])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def last_words(messages) -> str:
+    """The newest user turn of a conversation as one string ("" when there is none)."""
+    for msg in reversed(list(messages) if isinstance(messages, list) else []):
+        if not isinstance(msg, dict) or str(msg.get("role") or "") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):     # openai's multimodal shape: keep the words, drop the pictures
+            return " ".join(str(part.get("text") or "") for part in content
+                            if isinstance(part, dict) and part.get("type") in (None, "text"))
+    return ""
+
+
+def should_pre_evolve(messages) -> bool:
+    """May this turn start growing the RW slots before its answer is in?  Only when the newest user turn reads like
+    somebody wants a picture.  Chat that never mentions one never pays for a demote and never starts a worker; and
+    the verdict of the side ask still decides whether anything is drawn at all, so a false positive here costs a
+    turn's worth of waiting, not a wrong picture."""
+    text = last_words(messages)
+    if not text:
+        return False
+    low = text.lower()
+    for word in JIT_TRIGGERS:
+        if word.isascii():
+            if re.search(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])", low):
+                return True
+        elif word in text:
+            return True
+    return False
+
+
+def tap_row(line, tap_dir=None) -> dict | None:
+    """One "TAP ..." line from the engine -> what it announced, or None for a line that is not ours.
+
+    pre= is the [rows, dim] block the prompt pushed through a late layer (the rows the 5070's prefill booster
+    read), cold= the (layer, expert) pairs the routing tally fired least often; post= is the row of that layer's
+    read that ended the answer.  Both paths are the engine's, under the directory the turn handed it - so a turn
+    only ever reads its own rows, even when two turns are alive at once."""
+    s = str(line or "").strip()
+    if not s.startswith("TAP "):
+        return None
+    f = s.split()
+    if len(f) < 3:
+        return None
+    fields = {}
+    for word in f[2:]:
+        key, sep, val = word.partition("=")
+        if sep:
+            fields[key] = val
+    kind = "pre" if "pre" in fields else "post" if "post" in fields else None
+    if kind is None:
+        return None
+    path = str(fields[kind])
+    if tap_dir:
+        base = str(tap_dir).rstrip("/")
+        if not path.startswith(base + "/"):
+            return None
+    out = {"kind": kind, "path": path, "seq": _int_or(f[1])}
+    for key, name in (("pre_rows", "rows"), ("rows", "rows"), ("dim", "dim"), ("layer", "layer")):
+        if key in fields:
+            out[name] = _int_or(fields[key])
+    if "cold" in fields:
+        out["cold"] = parse_cold(fields["cold"])
+    return out
+
+
+def jit_policy_cfg(cfg: dict, s: dict) -> dict:
+    """The settings the L2 step-down uses for a synthesis turn.  This is the patient one: unlike a plain draw, the
+    ask goes out while an answer is still being decoded, so ModelBusy is the expected first answer and the ask
+    simply waits for a quiet token boundary - in per_try_s bites, for as long as demote_wait_s allows."""
+    mode = str(cfg.get("demote_mode") or s["demote_mode"] or "all").strip().lower()
+    if mode == "partial":
+        mode = "target"
+    if mode not in ("all", "target"):
+        raise ImageJobFailed(f'images "demote_mode" must be "all" or "target", not {cfg.get("demote_mode")!r}')
+    per = max(0.5, float(s["per_try_s"]))
+    wait = max(per, float(s["demote_wait_s"]))
+    return {"demote_mode": mode, "target_free_mib": int(cfg.get("target_free_mib") or s["target_free_mib"] or 0),
+            "allow_pf_bypass": bool(cfg.get("allow_pf_bypass", True)), "timeout_s": per,
+            "tries": max(3, int(-(-wait // (per + 0.5))))}
+
+
+def jit_apply_verdict(job: dict, verdict: dict, cfg: dict) -> dict:
+    """What the model decided becomes what the worker draws.  In place, so the job keeps the L2 figures it is
+    already carrying and the report still lines up with the turn that made them."""
+    job["prompt"] = str(verdict.get("prompt") or job.get("prompt") or "")
+    if verdict.get("negative_prompt"):
+        job["negative_prompt"] = str(verdict["negative_prompt"])
+    shape = usable_size(verdict.get("size"), cfg)
+    if shape:
+        job["width"], job["height"] = parse_size(shape, int(cfg.get("max_side") or 2048))
+    return job
+
+
+def _jit_seed_lead(row: str) -> str:
+    """One bootstrap pair with the scaffolding of a list off it: a model that was asked for lines almost always
+    numbers them, and the numbering is not part of the drawing prompt."""
+    return re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", row, count=1)
+
+
+def parse_seeds(text) -> list:
+    """The bootstrap pairs out of the model's answer: at most JIT_SEED_LIMIT drawing prompts (a json array if it
+    wrote one, else one per line).  Numbering, bullets, quotes and leftover punctuation go."""
+    out: list = []
+    s = str(text or "").strip()
+    if not s:
+        return out
+    head, tail = s.find("["), s.rfind("]")
+    rows = None
+    if 0 <= head < tail:
+        try:
+            got = json.loads(s[head:tail + 1])
+            rows = got if isinstance(got, list) else None
+        except ValueError:
+            rows = None
+    if rows is None:
+        rows = s.splitlines()
+    for item in rows:
+        one = _jit_seed_lead(str(item).strip())
+        while True:
+            # a quote outside a comma outside a quote: peel until the line stops shrinking, then it is the prompt
+            trimmed = one.strip().strip("\"'").strip(" \t-,.;")
+            if trimmed == one:
+                break
+            one = trimmed
+        if JIT_SEED_MIN <= len(one) <= JIT_SEED_MAX:
+            out.append(one)
+        if len(out) >= JIT_SEED_LIMIT:
+            break
+    return out
+
+
+def jit_seeds(gen: ImageGen, cfg: dict, s: dict) -> list:
+    """The bootstrap pairs for a state directory that does not exist yet.  A config may simply own them
+    ("xmoe_rw_bootstrap_prompts"); otherwise the vessel is asked, in one breath of its own - and only ever once the
+    tier has been taken, never in the middle of a move: Service.fifo is not reentrant, and asking from inside one
+    of its own moves is how a turn that never ends is born."""
+    given = cfg.get("xmoe_rw_bootstrap_prompts")
+    if isinstance(given, (list, tuple)):
+        return [str(x).strip() for x in given if str(x).strip()][:JIT_SEED_LIMIT]
+    if not s.get("ask_seeds") or not s.get("state_dir") or Path(s["state_dir"]).exists():
+        return []
+    ask = getattr(gen, "seed_ask", None)
+    if not callable(ask):
+        return []
+    try:
+        return parse_seeds(ask())
+    except Exception:                                 # a missing vocabulary never costs the picture
+        return []
+
+
+def jit_probe_body(model, words: str) -> dict:
+    """A chat request whose only purpose is to leave a tap behind: one token of answer, the picture's own words as
+    the prompt.  The ask rides through the very same request line, so tap= goes with it and the rows are real."""
+    return {"model": model or MODEL_NAME,
+            "messages": [{"role": "user", "content": str(words or "a picture")}],
+            "max_tokens": 1, "temperature": 0.0, "stream": False}
+
+
+# ---------------------------------------------------------------------------------- the standing synthesis worker
+class JitWorker:
+    """One standing xmoe_rw synthesis worker: NDJSON commands down its stdin, NDJSON answers up from a reader
+    thread that mirrors every line into this turn's log.
+
+    The reader puts each json answer on a queue as well, so a turn can wait for "pre_evolve_ready" without holding
+    anything, and keeps the log because that is the only copy of the numbers that outlives the turn.  Nothing here
+    imports torch: the worker is a separate process on purpose, and it dies with the turn."""
+
+    def __init__(self, gen: ImageGen, cfg: dict, s: dict, work: Path):
+        self.gen, self.cfg, self.s, self.work = gen, cfg, s, work
+        self.log_path = Path(work) / "jit.log"
+        self.rows: queue.Queue = queue.Queue()
+        self.seen: list = []
+        self.last: dict = {}
+        self.eof = False
+        self.proc = None
+        self._logf = None
+        self._closed = False
+
+    def start(self) -> None:
+        try:
+            self._logf = open(self.log_path, "w", encoding="utf-8", errors="replace")
+        except OSError as e:
+            raise ImageJobFailed(f"the xmoe_rw synthesis log could not be opened ({self.log_path}): {e}") from e
+        try:
+            from serve import lifeline
+            self.proc = lifeline.popen(jit_command(self.s), "image", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, env=jit_env(self.cfg, self.s), cwd=str(self.work),
+                                       text=True, errors="replace", bufsize=1)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                self._logf.close()
+            raise ImageJobFailed(f"the xmoe_rw synthesis worker did not start: {e}") from e
+        threading.Thread(target=self._pump, daemon=True, name="xmoe-jit-worker").start()
+
+    def _pump(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                self._note(line)
+        except Exception:                                  # noqa: BLE001 - a card that goes away mid-answer
+            pass
+        finally:
+            self.eof = True
+            self.rows.put(None)
+
+    def _note(self, line: str) -> None:
+        """One line out of the worker: into the log always, into the queue only when it is a json answer."""
+        with contextlib.suppress(OSError):
+            self._logf.write(line)
+            self._logf.flush()
+        s = str(line or "").strip()
+        if s.startswith("{"):
+            try:
+                row = json.loads(s)
+            except ValueError:
+                row = None
+            if isinstance(row, dict):
+                self.seen.append(row)
+                self.last = row
+                self.rows.put(row)
+                self.gen._say(f"synthesis: {row.get('event') or row.get('error') or 'answer'}")
+                return
+        if s:
+            self.gen._say(f"synthesis: {s[:400]}")
+
+    def send(self, row: dict) -> bool:
+        """One command down.  False means the worker is gone: the turn then settles on its own instead of raising,
+        because a synthesis that cannot start is allowed to cost a picture and nothing else."""
+        if self.proc is None or self.eof or self.proc.poll() is not None:
+            return False
+        try:
+            self.proc.stdin.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def wait_for(self, events, timeout: float, cancel: threading.Event | None = None) -> dict | None:
+        """The next answer whose event is in `events`, or one that says the worker is finished with us ("error",
+        its stdin closed, its idle timer).  None means the wait ran out; the caller decides whether that was a
+        timeout or a client that hung up."""
+        wanted = {str(e) for e in events}
+        until = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                row = self.rows.get(timeout=min(left, 0.5))
+            except queue.Empty:
+                if self.eof or (cancel is not None and cancel.is_set()):
+                    return None
+                continue
+            if row is None or row.get("event") in wanted or row.get("event") in _JIT_STOP_EVENTS:
+                return row
+
+    def close(self) -> None:
+        """Hang up, and stop it if it is still thinking.  Never raises - this runs from a finally, on the way back
+        from a picture, a failure and a client that closed the tab."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.proc is not None and self.proc.stdin is not None:
+                self.proc.stdin.close()             # the worker's own loop ends on stdin eof (its "eof" event)
+        except OSError:
+            pass
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+        except OSError:
+            pass
+        if self._logf is not None:
+            with contextlib.suppress(OSError):
+                self._logf.close()
+
+    def log(self) -> str:
+        """Everything the worker said, which is where a report reads its numbers back from."""
+        try:
+            return self.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+
+# --------------------------------------------------------------------------------------- one synthesis turn
+class JitTurn:
+    """One synthesis turn: the tap the engine leaves, the L2 tier that steps down beside the answer, the worker
+    that grows the cold expert slots while the answer is still being decoded - and the picture, or the reason
+    there is none.
+
+    The server arms a turn before the engine is asked (server.Handler._jit_arm) and hands `tap` to the engine's
+    pump, so the moment the prompt's rows land the background half takes the tier and starts pre_evolve - while the
+    main answer keeps streaming and pays nothing for any of it.  When the verdict is in, draw() or abandon() tells
+    the background half which way the turn went, and finish() is the finally that hands the tier back.
+
+    The tier is held inside one context manager that lives in a thread whose finally always runs, so no path -
+    draw, no draw, cancel, exception, a worker that dies mid-grow - can leave the 5070 demoted."""
+
+    def __init__(self, gen: ImageGen, svc, cfg: dict, s: dict, job: dict,
+                 cancel: threading.Event | None = None, base_url: str = ""):
+        self.gen, self.svc, self.cfg, self.s, self.job = gen, svc, cfg, s, job
+        self.cancel, self.base_url = cancel, base_url
+        self.tap_dir = jit_tap_dir(gen)
+        self.work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
+        self.out = self.work / "out.png"
+        self.ctrl: queue.Queue = queue.Queue()
+        self.has_pre = threading.Event()
+        self.done = threading.Event()
+        self._decided = threading.Event()
+        self._lock = threading.Lock()
+        self.pre = None
+        self.post = None
+        self.result: dict | None = None
+        self.state = "armed"
+        self.reason = ""
+        self.thread = None
+
+    def tap(self, line: str) -> None:
+        """The engine's pump hands over this request's "TAP ..." lines.  Called from that thread: never block, and
+        never raise - a tap is a favour, it may not break the answer that carries it."""
+        try:
+            row = tap_row(line, self.tap_dir)
+            if row is None:
+                return
+            with self._lock:
+                if row["kind"] == "pre":
+                    # the first block is the one this turn grows from: it is the rows the user's own prompt left
+                    if self.pre is None:
+                        self.pre = row
+                        self.has_pre.set()
+                else:
+                    self.post = row            # newest row that ended the answer; a later tap only replaces it
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._run, daemon=True, name="xmoe-jit-turn")
+        self.thread.start()
+
+    def draw(self, verdict: dict) -> dict | None:
+        """The verdict said draw: hand it to the background half and wait for the picture.
+
+        None means "there was nothing to start early" - no rows landed, or the worker died before growing - so the
+        caller draws the ordinary way, with the tier stepped down and back around one child process.  Anything else
+        is this turn's answer, picture or reason."""
+        if self.thread is None:
+            return None
+        self._decided.set()
+        self.ctrl.put(("draw", dict(verdict or {})))
+        deadline = time.monotonic() + float(self.s["timeout_s"]) + 30.0
+        while not self.done.wait(0.5):
+            if self.cancel is not None and self.cancel.is_set():
+                self._ask_abort("the client left")
+            elif time.monotonic() > deadline:
+                self._ask_abort("the synthesis turn ran past its time")
+        with self._lock:
+            got = self.result
+        return got if got is not None else None
+
+    def abandon(self, reason: str = "") -> None:
+        """The verdict said no: stop the growth and hand the tier back.  Non-blocking - the request must not wait
+        for a CLIP load it no longer needs."""
+        self._ask_abort(reason)
+
+    def _ask_abort(self, reason: str = "") -> None:
+        with self._lock:
+            if self._decided.is_set():                 # draw() already spoke for this turn
+                return
+            self._decided.set()
+            self.reason = str(reason or "")
+        self.ctrl.put(("abort", self.reason))
+
+    def finish(self) -> None:
+        """The request is over (its finally calls this).  Never hangs: the join is capped, and handing the tier
+        back is the background half's own finally, not this one's problem."""
+        with contextlib.suppress(Exception):
+            self._ask_abort("the turn ended")
+            th = self.thread
+            if th is not None and th is not threading.current_thread():
+                th.join(timeout=min(20.0, max(1.0, float(self.s["idle_exit_s"]))))
+
+    def _command(self, timeout: float, cancel) -> tuple:
+        """Wait for what the turn decides.  A client that hung up, and a turn that outlived its own time, are both
+        a no - and a no is answered here, so the tier goes back instead of waiting for a verdict that is never
+        coming."""
+        until = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                return ("abort", "the synthesis turn ran past its time")
+            try:
+                cmd, payload = self.ctrl.get(timeout=min(left, 0.5))
+            except queue.Empty:
+                if cancel is not None and cancel.is_set():
+                    return ("abort", "the client left")
+                continue
+            if cmd == "draw":
+                return ("draw", payload)
+            return ("abort", str(payload or self.reason))
+
+    def _run(self) -> None:
+        """The background half, start to finish.  Its finally closes the worker, hands the L2 tier back and deletes
+        this turn's tap and scratch, so a demote can never outlive the turn that asked for it."""
+        step, worker, held = None, None, False
+        try:
+            if not self.has_pre.wait(max(1.0, float(self.s["tap_wait_s"]))):
+                self.state = "no tap"                  # the prefill left nothing to catch: draw the plain way
+                return
+            step = _l2_demote_turn(self.svc, self.gen, self.job, jit_policy_cfg(self.cfg, self.s), self.cancel)
+            step.__enter__()
+            held = True
+            worker = JitWorker(self.gen, self.cfg, self.s, self.work)
+            worker.start()
+            self.state = "growing"
+            if not worker.send(jit_row("pre_evolve", self.cfg, self.s,
+                                       hidden_pre_path=str((self.pre or {}).get("path")),
+                                       prompt=self.job.get("prompt"),
+                                       cold_experts=(self.pre or {}).get("cold") or None,
+                                       bootstrap_prompts=jit_seeds(self.gen, self.cfg, self.s) or None,
+                                       threaded=True)):
+                self.state = "worker gone"
+                return
+            got = worker.wait_for(("pre_evolve_accepted", "pre_evolve_ready", "error"),
+                                  float(self.s["timeout_s"]), self.cancel)
+            if got is None or got.get("event") == "error":
+                self.state = "no pre_evolve"
+                return
+            cmd, payload = self._command(float(self.s["timeout_s"]), self.cancel)
+            if cmd != "draw":
+                worker.send(jit_row("abort", self.cfg, self.s, reason=str(payload or self.reason)))
+                worker.wait_for(("aborted", "error", "eof"), 15.0)
+                with self._lock:
+                    self.state = "aborted"
+                    self.result = {"draw": False, "prompt": "", "backend": JIT_RUNNER,
+                                   "reason": self.reason or "the turn did not ask for a picture",
+                                   "l2": self.job.get("l2")}
+                return
+            jit_apply_verdict(self.job, payload if isinstance(payload, dict) else {}, self.cfg)
+            if not worker.send(jit_row("finalize_and_render", self.cfg, self.s,
+                                       hidden_pre_path=str((self.pre or {}).get("path")),
+                                       h_post_path=(self.post or {}).get("path"), prompt=self.job["prompt"],
+                                       negative_prompt=self.job.get("negative_prompt") or None,
+                                       width=self.job["width"], height=self.job["height"],
+                                       steps=self.job["steps"], cfg_scale=_scale_of(self.job, self.cfg),
+                                       seed=self.job["seed"], out_png=str(self.out))):
+                self.state = "worker gone"
+                return
+            row = worker.wait_for(("done", "error"), float(self.s["timeout_s"]), self.cancel)
+            with self._lock:
+                self.state = "settled"
+                self.result = self._picture(row if isinstance(row, dict) else {})
+        except Exception as e:                         # noqa: BLE001 - a broken turn still hands the tier back
+            if worker is not None:
+                with contextlib.suppress(Exception):
+                    worker.send(jit_row("abort", self.cfg, self.s, reason=str(e)))
+            with self._lock:
+                self.state = "failed"
+                self.result = {"draw": False, "backend": JIT_RUNNER, "error": str(e) or e.__class__.__name__,
+                               "l2": self.job.get("l2")}
+            self.gen._say(f"image job: the synthesis turn fell over ({e}); the L2 tier goes back now")
+        finally:
+            if worker is not None:
+                worker.close()
+            if held:
+                with contextlib.suppress(Exception):
+                    step.__exit__(None, None, None)
+            jit_sweep_tap(self.tap_dir)
+            ImageGen._sweep(self.work)
+            self.done.set()
+
+    def _picture(self, row: dict) -> dict:
+        """The worker's "done" row becomes the response's strata_image: the picture, stored like any other so the
+        page and the download link behave identically, plus the self-evolution figures that say how it was grown."""
+        base = {"prompt": self.job.get("prompt") or "", "negative_prompt": self.job.get("negative_prompt") or "",
+                "size": f"{self.job.get('width')}x{self.job.get('height')}",
+                "model": self.job.get("model_label") or self.gen.model, "seed": self.job.get("seed"),
+                "steps": self.job.get("steps"), "backend": JIT_RUNNER, "l2": self.job.get("l2")}
+        metrics = jit_metrics(row)
+        if row.get("event") == "done" and self.out.is_file():
+            try:
+                name = self.gen.store(self.out.read_bytes())
+            except OSError as e:
+                return {"draw": True, "error": f"the picture could not be stored: {e}", **base, **metrics}
+            return {"draw": True, "url": f"{self.base_url}/v1/images/files/{name}", **base, **metrics}
+        return {"draw": True, "error": str(row.get("error") or "the synthesis worker wrote no picture"),
+                **base, **metrics}

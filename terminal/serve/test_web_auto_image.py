@@ -7,6 +7,10 @@ just before [DONE].  All three are decisions the page makes by itself, so node r
 serve/test_web_image_browser.py runs the file browser's.  The rest is read out of the markup: the switch sits directly
 above the send button, it is hidden on a server that cannot draw, and every word it prints is textContent.
 
+Commit 16 adds two more things the page decides on its own: the Images tab only offers the self-evolving runner
+(xmoe_rw_jit) when the server lists it, and a picture that came from a jit turn grows a second caption line with the
+numbers the worker reported (mode, whether it ran beside the thinking, how close it got, what is still blended).
+
     python -m unittest serve.test_web_auto_image -v
 """
 from __future__ import annotations
@@ -26,7 +30,9 @@ PLAIN_START = "// ---- images: the plain parts begin ----"
 PLAIN_END = "// ---- images: the plain parts end ----"
 AUTO = "// ------------------------------------------------------------------ a picture the server drew for one turn"
 RENDER = "function renderChat()"
-SPEAK = ("chat.autoImage", "chat.autoImageTitle", "chat.autoDrawing", "chat.autoImagePrompt", "chat.autoImageFail")
+SPEAK = ("chat.autoImage", "chat.autoImageTitle", "chat.autoDrawing", "chat.autoImagePrompt", "chat.autoImageFail",
+         "chat.autoSynthBootstrap", "chat.autoSynthEvolve", "chat.autoSynthDirect", "chat.autoSynthThink",
+         "images.backendJit")
 
 # a stored picture's real name: images.py store() names it with 32 hex digits and ".png", and images.py FILE_NAME
 # serves nothing else, so this is the only url shape a response_format "url" answer can ever put on the wire
@@ -64,6 +70,28 @@ console.log(JSON.stringify({
         imgSrc("/v1/images/files/deep/" + HEX + ".png"), imgSrc("/v1/images/files/../etc/passwd"),
         imgSrc("/v1/images/files/%2e%2e%2f.png"), imgSrc("https://evil.example/v1/images/files/" + HEX + ".png"),
         imgSrc("javascript:alert(1)"), imgSrc(".png"), imgSrc(""), imgSrc("/v1/images/files/" + HEX + ".PNG")],
+  grew: [synthesisParts(null), synthesisParts("a string"), synthesisParts(0), synthesisParts({}),
+         synthesisParts({prompt: "1girl, cat ears", seed: 7}),
+         synthesisParts({eval_cos: 0.9}),
+         synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9231, teacher_blend: 0, rw_version: 3,
+                         overlapped_with_think: true, clip_skipped: false}),
+         synthesisParts({synthesis_mode: "direct_clip_free", clip_skipped: true, rw_version: 4}),
+         synthesisParts({synthesis_mode: "bootstrap", eval_cos: null, teacher_blend: "", rw_version: 0,
+                         overlapped_with_think: false}),
+         synthesisParts({synthesis: {synthesis_mode: "evolve", eval_cos: 0.5, teacher_blend: 0.25, rw_version: 12}}),
+         synthesisParts({synthesis_mode: "made-up-next-release"}),
+         synthesisParts({synthesis_mode: "evolve", eval_cos: "0.42", teacher_blend: "NaN", rw_version: -2.7})],
+  facts: [synthesisFacts(null, "while thinking"),
+          synthesisFacts(synthesisParts({prompt: "1girl"}), "while thinking"),
+          synthesisFacts(synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9231, teacher_blend: 0, rw_version: 3,
+                                         overlapped_with_think: true}), "while thinking"),
+          synthesisFacts(synthesisParts({synthesis_mode: "direct_clip_free", clip_skipped: true, rw_version: 4}),
+                         "while thinking"),
+          synthesisFacts(synthesisParts({synthesis_mode: "bootstrap"}), "while thinking"),
+          synthesisFacts(synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9}), "while thinking"),
+          synthesisFacts(synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9, overlapped_with_think: true}),
+                         "while thinking"),
+          synthesisFacts(synthesisParts({synthesis_mode: "made-up-next-release"}), "while thinking")],
 }));
 """
 
@@ -159,6 +187,40 @@ class PlainHelpers(unittest.TestCase):
         # ".png", nothing at all, and ".PNG" (FILE_NAME is lowercase hex) are no picture this page may show
         self.assertEqual([s["kind"] for s in self.out["states"][13:15]], ["none", "none"])
 
+    def test_a_backend_that_grew_nothing_has_no_growth_line(self):
+        """sd-cli, sdxl_python and comfy_api answer with a picture and no synthesis_mode.  The caption line this
+        commit adds must then not exist at all - a plain turn looks exactly as it did before it."""
+        for grew in self.out["grew"][:6]:
+            with self.subTest(grew=grew):
+                self.assertIsNone(grew)                                   # no mode, no numbers, nothing to say
+        self.assertEqual(self.out["facts"][1], "")                        # the same answer from the fact builder
+
+    def test_the_figures_a_jit_turn_reports_are_the_ones_the_worker_sent(self):
+        (evolved, direct, boot, nested, unknown, junk) = self.out["grew"][6:]
+        self.assertEqual(evolved, {"mode": "evolve", "cos": 0.9231, "blend": 0, "version": 3,
+                                   "think": True, "skipped": False})
+        self.assertEqual([direct["mode"], direct["cos"], direct["blend"], direct["version"], direct["skipped"]],
+                         ["direct_clip_free", None, None, 4, True])        # CLIP never loaded: a fact of its own
+        self.assertEqual([boot["cos"], boot["blend"]], [None, None])       # a first turn may report only a mode
+        self.assertEqual(boot["version"], 0)                              # revision 0 is the first rw file, not "no"
+        self.assertEqual([nested["mode"], nested["cos"], nested["blend"], nested["version"]],
+                         ["evolve", 0.5, 0.25, 12])                       # a saved report nests the same figures
+        self.assertEqual(unknown["mode"], "made-up-next-release")          # a mode invented later still names itself
+        self.assertEqual([junk["cos"], junk["blend"], junk["version"]], [0.42, None, -2.7])
+        # "0.42" is a number in the workers words, "NaN" is not a number at all, and a figure the worker left out
+        # is left out here too - the page invents nothing it was not told
+
+    def test_the_growth_line_reads_in_the_order_a_reader_weighs_it(self):
+        (nothing, noMode, evolved, direct, bare, noThink, thinking, unknown) = self.out["facts"]
+        self.assertEqual([nothing, noMode, bare], ["", "", ""])            # nothing to report says nothing
+        self.assertEqual(evolved, "while thinking, cos=0.92, blend=0.00, v3")   # the order: overlapped, cos, blend,
+        # revision - the first two say how good the growth got, the last says how much CLIP is still holding the
+        # drawing back and which rw file made it
+        self.assertEqual(direct, "v4")                                    # a CLIP-free turn has no cos to show
+        self.assertEqual([noThink, thinking, unknown], ["cos=0.90", "while thinking, cos=0.90", ""])
+        # the think phrase only appears when the worker itself said the growth ran beside the thinking - the page
+        # has the word available but never spends it on a turn it was not told about
+
 
 class TheMarkup(unittest.TestCase):
     """Where the switch sits, when it exists, and how the picture it earns is put on the screen."""
@@ -228,6 +290,34 @@ class TheMarkup(unittest.TestCase):
         self.assertIn('tr("chat.autoImageFail", "The picture could not be drawn")', block)
         self.assertIn('m.autoImage = (info && typeof info === "object") ? info : null;', block)
 
+    def test_the_backend_select_offers_the_jit_runner_only_when_the_server_has_it(self):
+        option = '<option value="xmoe_rw_jit" data-i18n="images.backendJit" hidden>'
+        self.assertIn(option, self.html)
+        select = self.html.index('id="img-backend"')
+        self.assertLess(select, self.html.index(option))                    # inside the backend box, not somewhere
+        self.assertLess(self.html.index(option), self.html.index("</select>", select))   # else it is a stray option
+        self.assertIn('const JIT_BACKEND = "xmoe_rw_jit";', self.js)
+        self.assertIn('const grew = (gen.backends || []).indexOf(JIT_BACKEND) >= 0;', self.js)
+        self.assertIn("if (opt) opt.hidden = !grew;", self.js)
+        self.assertIn('if (!grew && $("img-backend").value === JIT_BACKEND) $("img-backend").value = "";',
+                      self.js)                                              # a saved choice from a server that had
+        # it must not quietly ask a server that does not, and every other option is left exactly as it was
+
+    def test_a_grown_picture_adds_a_second_caption_and_never_any_html(self):
+        block = self.js[self.js.index(AUTO):self.js.index(RENDER)]
+        self.assertIn("const grew = synthesisParts(m.autoImage);", block)
+        self.assertIn('grew ? JSON.stringify(grew) : ""', block)            # new numbers redraw the line, same
+        # numbers do not rebuild it
+        self.assertIn('imgEl("span", "auto-caption auto-synthesis"', block)
+        self.assertIn('tr("chat.autoSynthesis", "{mode} ({facts})"', block)
+        self.assertIn('tr("chat.autoSynthThink", "while thinking")', block)
+        self.assertNotIn("innerHTML", block)                                # the drawn prompt is a model's words
+        names = self.js[self.js.index("function synthesisName("):self.js.index(RENDER)]
+        for mode, key in (("bootstrap", "chat.autoSynthBootstrap"), ("evolve", "chat.autoSynthEvolve"),
+                          ("direct_clip_free", "chat.autoSynthDirect")):
+            self.assertIn(f'if (mode === "{mode}") return tr("{key}"', names)
+        self.assertIn("return String(mode)", names)                         # a mode invented later still names itself
+
 
 class Catalogs(unittest.TestCase):
     """Every language the page offers answers for the switch, in its own words."""
@@ -251,6 +341,15 @@ class Catalogs(unittest.TestCase):
             cat = self.catalog(lang)
             for key in SPEAK:
                 self.assertNotEqual(cat[key], en[key], (lang, key))
+
+    def test_every_language_can_read_a_growth_line(self):
+        # chat.autoSynthesis is the frame the mode name and its numbers are poured into: a language that lost it,
+        # or that dropped one of the two holes, would print a bare name or a literal "{facts}"
+        for lang in LANGS:
+            line = self.catalog(lang)["chat.autoSynthesis"]
+            self.assertIn("{mode}", line, lang)
+            self.assertIn("{facts}", line, lang)
+            self.assertTrue(str(line).strip(), lang)
 
 
 if __name__ == "__main__":

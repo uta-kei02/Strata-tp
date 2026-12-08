@@ -276,6 +276,7 @@
   "images.backendAuto": "Automatique",
   "images.backendComfy": "ComfyUI (.json)",
   "images.backendGguf": "GGUF (sd-cli)",
+  "images.backendJit": "JIT auto-évolutif (xmoe_rw)",
   "images.backendSdxl": "SDXL (.safetensors)",
   "images.browse": "Parcourir…",
   "images.browserClose": "Fermer",
@@ -317,5 +318,10 @@
   "chat.autoImageTitle": "Demander au serveur si cette réponse veut une image et la dessiner sur la carte libre pendant que le chat continue de répondre",
   "chat.autoDrawing": "Dessin d’une image pour cette réponse…",
   "chat.autoImagePrompt": "Dessiné avec : {p}",
-  "chat.autoImageFail": "L’image n’a pas pu être dessinée"
+  "chat.autoImageFail": "L’image n’a pas pu être dessinée",
+  "chat.autoSynthBootstrap": "JIT d'amorçage",
+  "chat.autoSynthEvolve": "JIT en évolution",
+  "chat.autoSynthDirect": "direct sans CLIP",
+  "chat.autoSynthThink": "en parallèle du raisonnement",
+  "chat.autoSynthesis": "{mode} ({facts})"
 }

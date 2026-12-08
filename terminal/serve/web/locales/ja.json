@@ -261,6 +261,7 @@
   "images.backendAuto": "自動",
   "images.backendComfy": "ComfyUI (.json)",
   "images.backendGguf": "GGUF (sd-cli)",
+  "images.backendJit": "自己進化 JIT (xmoe_rw)",
   "images.backendSdxl": "SDXL (.safetensors)",
   "images.browse": "参照…",
   "images.browserClose": "閉じる",
@@ -302,5 +303,10 @@
   "chat.autoImageTitle": "この発言に画像が必要かをサーバーへたずね、チャットを止めずに空きGPUで描きます",
   "chat.autoDrawing": "この回答の画像を描いています…",
   "chat.autoImagePrompt": "描画に使用: {p}",
-  "chat.autoImageFail": "画像を描けませんでした"
+  "chat.autoImageFail": "画像を描けませんでした",
+  "chat.autoSynthBootstrap": "JIT ブートストラップ",
+  "chat.autoSynthEvolve": "JIT 進化",
+  "chat.autoSynthDirect": "CLIP 抜き直結",
+  "chat.autoSynthThink": "Think 並行",
+  "chat.autoSynthesis": "{mode}（{facts}）"
 }

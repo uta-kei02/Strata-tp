@@ -1250,6 +1250,29 @@ std::vector<unsigned> Engine::route_counts() const {
     return v;
 }
 
+std::vector<unsigned> Engine::route_snapshot() const {
+    // the same tally, looked at and left alone: no feed flush, no dry-run, no re-lay. A reply may only peek at the
+    // counters while another turn owns the cards, which is exactly when tap=<dir> asks for them (src/tap.hpp).
+    const CardBuf& b = *cb_[0];
+    if (!b.route_cnt) return {};
+    std::vector<unsigned> v((size_t) 2 * NL * NEXP);
+    ck(cudaSetDevice(b.dev), "set");
+    ck(cudaMemcpy(v.data(), b.route_cnt, v.size() * sizeof(unsigned), cudaMemcpyDeviceToHost), "route snapshot");
+    return v;
+}
+
+std::vector<float> Engine::last_hidden() const {
+    // the head mixer's f32 rows (cb_[0]->mixed, MAXT x N): the newest hidden state of the window that ran last.
+    // dd("result_norm") dumps the same buffer the same way (engine.cu:1664); a tap reads it after that window's
+    // streams joined, so nothing has to be replayed - just looked at.
+    const int rows = head_rows_ > 0 ? head_rows_ : 1;
+    CardBuf& b = *cb_[0];
+    std::vector<float> out((size_t) rows * N);
+    ck(cudaSetDevice(b.dev), "set");
+    ck(cudaMemcpy(out.data(), b.mixed, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "hidden tail");
+    return out;
+}
+
 std::vector<unsigned> Engine::route_trace(size_t from) const {
     const CardBuf& b = *cb_[0];
     if (!b.route_trace) return {};
@@ -1637,6 +1660,7 @@ void Engine::enqueue(int T, bool dumps) {
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
+    head_rows_ = T;   // the window whose head mixer writes cb_[0]->mixed: h_post's row count (tap=<dir>, src/tap.hpp)
     each([&](int c, CardBuf& b, const CardW& w) {
         dp::mark(c, NL, dp::S_ATT, b.st);
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
@@ -1733,6 +1757,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, nullptr, false); });
         ++call;
     }
+    head_rows_ = T;   // the window whose head mixer writes cb_[0]->mixed: h_post's row count (tap=<dir>, src/tap.hpp)
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
@@ -1819,6 +1844,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         df2_tap_window(l, T);
         ++call;
     }
+    head_rows_ = T;   // the window whose head mixer writes cb_[0]->mixed: h_post's row count (tap=<dir>, src/tap.hpp)
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);

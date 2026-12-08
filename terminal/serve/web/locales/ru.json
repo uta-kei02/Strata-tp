@@ -261,6 +261,7 @@
   "images.backendAuto": "Авто",
   "images.backendComfy": "ComfyUI (.json)",
   "images.backendGguf": "GGUF (sd-cli)",
+  "images.backendJit": "Самоэволюционирующий JIT (xmoe_rw)",
   "images.backendSdxl": "SDXL (.safetensors)",
   "images.browse": "Обзор…",
   "images.browserClose": "Закрыть",
@@ -302,5 +303,10 @@
   "chat.autoImageTitle": "Спросить сервер, нужно ли к этому ответу изображение, и нарисовать его на свободной карте, пока чат продолжает отвечать",
   "chat.autoDrawing": "Рисуем изображение для этого ответа…",
   "chat.autoImagePrompt": "Нарисовано по: {p}",
-  "chat.autoImageFail": "Изображение не удалось нарисовать"
+  "chat.autoImageFail": "Изображение не удалось нарисовать",
+  "chat.autoSynthBootstrap": "JIT загрузка",
+  "chat.autoSynthEvolve": "JIT дообучение",
+  "chat.autoSynthDirect": "напрямую без CLIP",
+  "chat.autoSynthThink": "параллельно размышлению",
+  "chat.autoSynthesis": "{mode} ({facts})"
 }

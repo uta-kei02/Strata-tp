@@ -16,6 +16,7 @@
 #include "l2_pf.hpp"   // rev.15-M2b-1: the routed experts on an opt-in third card
 #include "l2_offload.hpp"   // rev.15-M3-1: FNX_L2_DROP_HOST asks a short pass to run the arena's experts on the tier
 #include "l2_banks.hpp"   // FNX_L2_BANK_MIB: a bank lease left rows only host RAM can answer
+#include "tap.hpp"   // tap=<dir>: a request's own tail rows, off until a GEN / BGEN line names a directory
 #include "../../tpopt/tp_opt.hpp"
 #if FNX_HIP
 #endif
@@ -1921,6 +1922,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 // tables - the copy reads only what the hc read above wrote (xh), so it is ready by now.
                 // FNX_L2_PF_EARLY_IN=0 marks nothing here; both marks then go at record_pairs, just after the top-k
                 if (pf_tier && c == 0) l2::pf::record_rows(pf_k, s);
+                // The booster's tap (src/tap.hpp): the same C rows the tier's copy above reads, to page-locked host
+                // memory. One bool decides it when no request named tap=; card 0 only, whose rows both cards hold.
+                if (c == 0) fnx::tap::note(l, C, p.xh, s);
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 if (pf_tier && c == 0) l2::pf::record_pairs(pf_k, s);   // the tier masks its own weights from these numbers

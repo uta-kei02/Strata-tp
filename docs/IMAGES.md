@@ -79,7 +79,7 @@ quarter overlap decodes in half the time of sd.cpp's default half overlap.
 | `seed` | Strata's: a whole number for a repeatable image. Default: random; the answer says which. |
 | `steps` | Strata's: 8 (Turbo's schedule). Another count uses stable-diffusion.cpp's own schedule, which Turbo was not made for. |
 | `model` | Strata's: which file draws. Default: the model setup chose. Else a name from `images.profiles`, or `browse:<root>:<path inside>` for a file in an `images.browse_roots` folder - it must stay inside that folder, or the answer is a 400 ([below](#picking-the-model-file-in-the-browser)). |
-| `backend` | Strata's: which program draws it - `sd-cli`, `sdxl_python` or `comfy_api`. Default: the folder's `default_backend`, else what the file's extension suggests; an explicit one wins ([runners](#runners)). |
+| `backend` | Strata's: which program draws it - `sd-cli`, `sdxl_python`, `comfy_api` or `xmoe_rw_jit`. Default: the folder's `default_backend`, else what the file's extension suggests; an explicit one wins ([runners](#runners)). |
 | `negative_prompt` | What to leave out. Optional; `comfy_api` puts it in the workflow, `sdxl_python` in the pipeline. |
 | `cfg_scale` | Guidance, 0 to 20. Default: the folder's or the config's. sd-cli keeps the Turbo card's 1.0. |
 | `background` | `auto` (default) or `opaque`: the picture on white, as an 8-bit RGB PNG. `transparent`: the model's own transparency kept (an RGBA PNG). |
@@ -158,6 +158,7 @@ until someone types a CFG of their own (`GET /v1/status` carries it).
 | `sd-cli` (default) | stable-diffusion.cpp, as setup built it. | `images.exe`. |
 | `sdxl_python` | `terminal/serve/sdxl_worker.py` in its own process: `StableDiffusionXLPipeline.from_single_file` at `bf16` (or `fp16`) with VAE slicing - whichever switch this diffusers build has, the VAE's `enable_slicing()` or the pipeline's `enable_vae_slicing()` - plus CPU offload when the card's free VRAM is too small. | A `python` with `torch` and `diffusers`; `gpu_index` picks the card. |
 | `comfy_api` | A ComfyUI server already running, driven over HTTP: `POST /prompt`, poll `/history/<id>`, `GET /view`, and always `POST /free` at the end so ComfyUI gives its VRAM back. | `base_url`, plus the chosen `.json` as the workflow. |
+| `xmoe_rw_jit` | xmoe_rw's own worker, kept as a standing process per turn and driven over NDJSON: it grows SDXL's conditions out of the text model's hidden states and draws without CLIP ([below](#growing-the-picture-from-the-models-own-cold-experts)). | A checkout (`xmoe_rw_dir`), a `python` with torch for it, and a folder for its RW state. |
 
 The workflow is the chosen `.json` with `{{prompt}}`, `{{negative_prompt}}`, `{{seed}}`, `{{steps}}`,
 `{{cfg_scale}}`, `{{width}}` and `{{height}}` filled in before it goes to ComfyUI.
@@ -186,6 +187,60 @@ without `--l2-bank-mib`, an engine that is down - it warns and draws with what i
 
 Each image runs its own `sd-cli` process, so no image memory stays on the GPU between images. Loading the three files
 takes a few seconds per image from the page cache.
+
+## Growing the picture from the model's own cold experts
+
+The fourth runner asks nothing of CLIP. It takes the rows the text model pushed through a late layer while it was
+answering, grows them into SDXL's conditions through RW clones of the model's own coldest experts, and draws with
+those. The growing lives in a separate project, xmoe_rw; Strata only drives it. A server without a checkout does not
+offer the runner and every other runner behaves exactly as it did before.
+
+```json
+{"images": {
+   "gpu_policy": "l2_demote",
+   "xmoe_rw_dir": "<an xmoe_rw checkout>",
+   "xmoe_rw_python": "<a python with torch for it>",
+   "xmoe_rw_state_dir": "<a folder its RW state grows in>",
+   "xmoe_rw_cold": 8, "xmoe_rw_target_free_mib": 4000, "xmoe_rw_idle_exit_s": 120
+ }}
+```
+
+The three paths are the whole requirement: the runner exists when `xmoe_rw_dir` names a folder and
+`<checkout>/src/xmoe_rw/workers/jit_image_worker.py` is really inside it. Everything else has a default and may be
+written `images.xmoe_rw_<name>` or in the environment as `XMOE_RW_<NAME>`; the names xmoe_rw's worker takes as its own
+configuration go through under the same spelling, and a name it does not know is refused here with a message rather
+than quietly drawing something else.
+
+A turn goes like this, with `"auto_image": true` on a chat request and `"backend": "xmoe_rw_jit"` in its
+`image_options`:
+
+1. **The request taps itself.** A line that names a tap directory (`tap=<dir> cold=8`, optionally `taplayer=<n>`)
+   keeps the last 256 rows of that layer's FFN input - by default the second-to-last layer, the one the prefill
+   booster on the spare card reads - and writes them as `h_pre-<seq>.npy` (`<f2`, `[rows, dim]`, through a `.tmp`
+   name and a rename, so nobody reads half a tensor). Its own `TAP <seq> pre=... pre_rows=... dim=... layer=...
+   cold=<l:e,...>` line names the K `(layer, expert)` pairs the routing tally fired least often. `READY` carries
+   `tap` when the build can do this; a request that names no directory pays nothing at all for the possibility, and
+   the tap adds no kernel to the answer.
+2. **The growing starts beside the thinking.** The moment the `pre=` line lands - long before the reply is finished -
+   the turn takes the spare card with `l2_demote` and starts the worker with `pre_evolve`: xmoe_rw loads CLIP alone
+   and grows the clone bank, its router bias and the condition bridge towards CLIP's own conditions, while the two
+   cards that answer the chat finish the answer. Nothing is unloaded, and the answer streams as it always did.
+3. **The answer decides.** `draw: true` sends `finalize_and_render` with the reply's own hidden states
+   (`h_post-<seq>.npy`) and the settled prompt: a few finishing steps, CLIP freed straight away, then the UNet and
+   VAE drawn without ever loading CLIP. `draw: false`, a client that hung up, or a failure sends `abort` instead.
+   Every way out ends in a `finally:` that hands the card back with `POST /v1/l2/promote`, retried - one
+   demote-promote round trip per turn, the chat answering the whole time.
+
+A state directory nobody grew yet has no teacher pairs to learn from, so the turn first asks the model for six
+drawing prompts of its own - one token of answer, sent after the card is taken, never in the middle of a move -
+unless `images.xmoe_rw_bootstrap_prompts` owns them.
+
+The answer's `strata_image` says how the picture grew: `synthesis_mode` (`bootstrap`, `evolve` or
+`direct_clip_free`), `clip_skipped`, `teacher_blend`, `eval_cos`, `rw_version`, `cold_slots_used`, the three stage
+timings and `overlapped_with_think`. The page prints them as one line of text under the picture
+(`JIT evolve (while thinking, cos=0.94, blend=0.00, v3)`). A turn that never started early - no tap line, no word
+that sounds like a request for a picture - draws through the same worker in one shot after the verdict, so the switch
+either way draws from the model rather than from CLIP.
 
 ## History / older measurements
 

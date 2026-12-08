@@ -836,6 +836,8 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_tap = False             # this engine leaks a request's hidden states (GEN ... tap=, "TAP " lines)
+        self.tap_hooks: list = []        # who is listening: one callable per live synthesis turn, per request line
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -923,6 +925,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_tap = "tap" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1094,6 +1097,34 @@ class StrataEngine:
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
         self.info.update(fields)
 
+    def _tap_route(self, line: str) -> None:
+        """A "TAP ..." line: a request's hidden states landed on disk.  Handed to whoever asked for them - a live
+        synthesis turn, or the one-shot probe - and kept out of the token stream, exactly like BSTAT / PSTAT.
+        A tap is a favour: a hook that raises, or a hook whose turn is already gone, may never break the answer
+        that carries the line, so nothing here propagates and the dead hook is dropped on the spot."""
+        hooks = getattr(self, "tap_hooks", None)
+        if not hooks:
+            return                                # an engine built by hand (a test) never armed a listener
+        for hook in list(hooks):
+            try:
+                hook(line)
+            except Exception:                                   # noqa: BLE001
+                with contextlib.suppress(ValueError):
+                    hooks.remove(hook)
+
+    def tap_suffix(self, cancel) -> str:
+        """The tap words of one request line: only a request that hung a tap directory on its own cancel event
+        asks, and only when this engine announced the capability (READY ... tap).  Everything else is sent the
+        line it was always sent - the tap is opt-in per request, so a server that never arms a turn pays nothing."""
+        if not getattr(self, "can_tap", False):
+            # an engine built by hand (a test that skips __init__) predates the tap: send it the plain line
+            return ""
+        where = getattr(cancel, "_strata_tap", None)
+        if not where:
+            return ""
+        return images_api.jit_tap_suffix(where, getattr(cancel, "_strata_cold", 8) or 8,
+                                         getattr(cancel, "_strata_taplayer", None))
+
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
@@ -1133,6 +1164,9 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("TAP "):
+                self._tap_route(line)                   # whose hidden states these are; never part of the answer
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -2327,6 +2361,7 @@ class StrataEngine:
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    head += self.tap_suffix(cancel)   # (a synthesis turn's line: tap= / cold= / taplayer=)
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -2876,6 +2911,7 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
+        head += self.tap_suffix(cancel)                  # opt-in per request: "" unless this turn hung a tap
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
@@ -7420,6 +7456,10 @@ def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, si
             value = item.get(key) or job.get(key)
             if value:
                 out[key] = value
+        grown = figures.get("synthesis")
+        if isinstance(grown, dict):
+            # a synthesis draw says how it grew; the same figures the page shows under the picture
+            out.update(grown)
         print(f"[strata] auto_image done in {figures.get('seconds', 0):.1f} s ({policy})", flush=True)
         return out
     except Exception as e:
@@ -7427,6 +7467,95 @@ def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, si
         # strata_image, none of it in the chat answer that comes back beside it
         return {"draw": False, "prompt": prompt, "negative_prompt": negative or "", "size": size or "",
                 "error": str(e) or e.__class__.__name__}
+
+
+JIT_TAP_PROBE_S, JIT_SEED_ASK_S = 45.0, 8.0          # the two asks a synthesis turn may make of the text engine
+
+
+def jit_ask_wait(gen, key: str, fallback: float) -> float:
+    """One of the two synthesis waits, as the images config set it; the fallback is images.py's own default."""
+    settings = getattr(gen, "jit", None) or {}
+    try:
+        return max(1.0, float(settings.get(key) or fallback))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def jit_tap_probe(svc: Service, checkpoint: str, words: str, tap_dir: str, cold: int = 8,
+                  taplayer=None) -> tuple:
+    """The hidden states a one-shot synthesis draw needs, taken from the engine that is already on the cards.
+
+    The ask is an ordinary chat turn - the picture's own words, one token of answer - sent through the very same
+    request line with tap=<tap_dir> hung on it, so the rows are real: the same vessel, the same layer, the same
+    prompt tail the streaming path would have caught.  It rides in a thread behind a capped join, because a side
+    ask waits for the inference FIFO and somebody else may be holding it: the "pre" row lands as soon as the
+    prompt has been read, which is all the worker needs, so a probe still answering when the cap runs out is not
+    a failure.  (None, None) means there is nothing to grow from - an engine that cannot tap, one that is not
+    loaded, a replica setup whose prompt never reaches this engine, or a prompt whose whole cache was reused."""
+    eng = svc.engine
+    if not getattr(eng, "can_tap", False) or not svc.loaded():
+        return None, None
+    hooks = getattr(eng, "tap_hooks", None)
+    if hooks is None:
+        return None, None
+    rows: list = []
+
+    def hook(line: str) -> None:
+        row = images_api.tap_row(line, tap_dir)
+        if row is not None:
+            rows.append(row)
+
+    cancel = threading.Event()
+    cancel._strata_tap, cancel._strata_cold, cancel._strata_taplayer = str(tap_dir), int(cold), taplayer
+    hooks.append(hook)
+
+    def ask() -> None:
+        with contextlib.suppress(Exception):
+            side_generation(svc, images_api.jit_probe_body(svc.model, words), cancel)
+
+    worker = threading.Thread(target=ask, name="xmoe-jit-probe", daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=jit_ask_wait(svc.images, "tap_wait_s", JIT_TAP_PROBE_S))
+    finally:
+        with contextlib.suppress(ValueError):
+            hooks.remove(hook)
+        if worker.is_alive():
+            cancel.set()                              # the cap ran out: stop the ask, do not let it answer forever
+    pre = next((r for r in reversed(rows) if r.get("kind") == "pre"), None)
+    post = next((r for r in reversed(rows) if r.get("kind") == "post"), None)
+    if pre is None:
+        print(f"[strata] synthesis: the tap caught nothing for {checkpoint}; the prompt reused its whole cache, "
+              "so there are no rows to grow from", flush=True)
+    return pre, post
+
+
+def jit_seed_prompts(svc: Service) -> str:
+    """The bootstrap pairs of a state directory that does not exist yet, asked of the vessel that is already
+    loaded rather than invented here.
+
+    Service.fifo is not reentrant, so the ask is tried non-blocking first: while an inference turn is in flight -
+    quite possibly this very turn - it answers "", and xmoe_rw grows from the turn's own rows plus its replay."""
+    if not svc.loaded():
+        return ""
+    if not svc.fifo.acquire(blocking=False):
+        return ""
+    svc.fifo.release()
+    said: list = []
+    cancel = threading.Event()
+
+    def ask() -> None:
+        with contextlib.suppress(Exception):
+            said.append(side_generation(
+                svc, images_api.side_body(svc.model, images_api.JIT_BOOTSTRAP_SYSTEM,
+                                          "six short english drawing prompts"), cancel))
+
+    worker = threading.Thread(target=ask, name="xmoe-jit-seeds", daemon=True)
+    worker.start()
+    worker.join(timeout=jit_ask_wait(svc.images, "per_try_s", JIT_SEED_ASK_S))
+    if worker.is_alive():
+        cancel.set()
+    return images_api.answer_line(said[0]) if said else ""
 
 
 def auto_image_switch(req: dict) -> tuple[bool, dict]:
@@ -7725,6 +7854,8 @@ def make_handler(svc: Service):
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
+        jit_turn = None                                     # this request's synthesis turn, if one was armed
+        jit_engine = None                                   # the engine its tap hook hangs on
 
         def log_message(self, fmt, *args):
             pass
@@ -8708,6 +8839,7 @@ def make_handler(svc: Service):
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
+                self._jit_finish()                        # a synthesis turn never outlives the request that armed it
                 if self.watch_done is not None:
                     self.watch_done.set()
                 if self.cancel_event is not None:
@@ -9094,6 +9226,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            self._jit_arm(req, messages, cancel)             # grow the RW slots beside this answer, if it wants one
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
@@ -9164,6 +9297,54 @@ def make_handler(svc: Service):
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._chat_failed(self._stream_crashed())
 
+        def _jit_arm(self, req, messages, cancel) -> None:
+            """Start the synthesis turn of a /v1/chat/completions request beside its answer, when the request is one.
+
+            All of it is opt-in, and all of it happens before the engine is asked so the tap words ride on the very
+            line that carries the prompt: the images setup offers the xmoe_rw backend, auto_image is on, the newest
+            user turn reads like somebody wants a picture, and this engine can leak its hidden states.  Armed, the
+            background half takes the L2 tier and starts growing while this answer is still streaming.  Nothing here
+            may fail a chat request: an arm that goes wrong means the turn draws the ordinary way later, or not at
+            all - the answer is the client's either way."""
+            try:
+                gen = svc.images
+                if gen is None or not getattr(gen, "jit_ready", False):
+                    return
+                on, options = auto_image_switch(req)
+                if not on or not getattr(svc.engine, "can_tap", False):
+                    return
+                if not images_api.should_pre_evolve(messages):
+                    return
+                picked = gen.browser.pick((options or {}).get("model"), (options or {}).get("backend"))
+                if picked.get("backend") != images_api.JIT_RUNNER:
+                    return
+                words = images_api.last_words(messages)
+                job = images_api.parse_request(images_api.image_request(options, words), gen.cfg)
+                turn = images_api.JitTurn(gen, svc, gen.cfg, gen.jit, job, cancel, self._base_url())
+                cancel._strata_tap = str(turn.tap_dir)
+                cancel._strata_cold = int(gen.jit["cold"])
+                cancel._strata_taplayer = gen.jit["taplayer"]
+                eng = svc.engine
+                eng.tap_hooks.append(turn.tap)
+                self.jit_turn, self.jit_engine = turn, eng
+                turn.start()
+            except Exception:                                 # noqa: BLE001 - the answer comes regardless of this
+                self.jit_turn = self.jit_engine = None
+
+        def _jit_finish(self) -> None:
+            """The request's own finally for a synthesis turn: unhook its tap and hand the L2 tier back.  It runs for
+            every way a request can end - answered, refused, cancelled, a client that hung up mid-stream, an internal
+            error - so the spare card can never be left stepped down by a turn nobody is waiting for any more."""
+            turn, eng = self.jit_turn, self.jit_engine
+            if turn is None:
+                return
+            self.jit_turn = self.jit_engine = None
+            with contextlib.suppress(Exception):
+                turn.finish()
+            if eng is not None:
+                with contextlib.suppress(ValueError):
+                    eng.tap_hooks.remove(turn.tap)
+
         def _auto_image(self, req, messages, cancel):
             """auto_image (a /v1/chat/completions request): this turn wants a picture, or not?  The verdict is made
             by the server's own text engine from the conversation as it stands - the last turns plus what the user
@@ -9172,10 +9353,16 @@ def make_handler(svc: Service):
             the client has its text either way: every problem, from no image setup over a verdict that came back
             as prose to a GPU taken by another job, lands in the returned object's "error" and stops nothing.
             None means "this request did not ask for a picture at all", and then its response is byte for byte
-            what it was before the switch existed."""
+            what it was before the switch existed.  A turn that started growing early - an armed xmoe_rw turn - is
+            the one exception: its own L2 step-down is already in place, so the finish and the drawing ride on it
+            and no second demote is asked for."""
             on, options = auto_image_switch(req)
             if not on:
                 return None
+            # the answer is written, so its tap is over: the verdict ask below rides on the same cancel event, and
+            # leaving the tap words on it would make the engine dump a second, useless block of hidden states
+            with contextlib.suppress(AttributeError):
+                cancel._strata_tap = None
             try:
                 if svc.images is None:
                     return {"draw": False, "error": "image generation is not set up on this server"}
@@ -9185,7 +9372,14 @@ def make_handler(svc: Service):
                     side_generation(svc, images_api.judge_body(svc.model,
                                                                images_api.recent_turns(messages)), cancel)))
                 if not verdict["draw"]:
+                    if self.jit_turn is not None:
+                        self.jit_turn.abandon("not asked")   # no CLIP load for a picture nobody asked for
                     return {"draw": False, "prompt": verdict["prompt"], "reason": "not asked"}
+                turn = self.jit_turn
+                if turn is not None:
+                    early = turn.draw(verdict)
+                    if early is not None:      # grew beside the answer: the tier it already holds draws the picture
+                        return early
                 return strata_image_for(svc, options, verdict["prompt"], verdict["negative_prompt"],
                                         images_api.usable_size(verdict["size"], svc.images.cfg),
                                         self._base_url(), cancel)
@@ -10495,6 +10689,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc.images = images_api.ImageGen(icfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None)
         except ValueError as e:
             raise SystemExit(f"[strata] config: {e}")
+        # the synthesis backend's two asks of the text engine: a tap for a one-shot draw, and the seeds for a state
+        # directory that does not exist yet.  Both are favours - each answers "no rows" / "" instead of ever failing
+        # the request that needed them, and neither is used unless someone picks backend "xmoe_rw_jit".
+        svc.images.tap_probe = lambda ck, words, d, cold, taplayer: jit_tap_probe(svc, ck, words, d, cold, taplayer)
+        svc.images.seed_ask = lambda: jit_seed_prompts(svc)
         gone = svc.images.missing()
         if gone:
             print(f"[strata] image generation: missing {', '.join(gone)} - requests fail until setup --images has run "
