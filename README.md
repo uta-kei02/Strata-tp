@@ -49,6 +49,10 @@ src/xmoe_rw/
   cli.py             inspect-sdxl / inspect-gguf / inspect-safetensors / inspect-iflora / doctor
   audit.py           read-only SSD warehouse forensics (safetensors header, gguf index)
   l4_policy.py       one L4 page table: original-file refs, clean drop, unified demand-load
+  cold_clone_rw.py   writable clones of cold MoE slots: RW delta, router bias, one file
+  jit_replay.py      remembered drawing scenes -> bootstrap / evolve / direct_clip_free
+  jit_synthesis.py   distil while the LLM thinks, then draw with no CLIP tensor resident
+  workers/jit_image_worker.py  bidirectional NDJSON worker, one process per drawing turn
   sampler.py         Euler / Euler-ancestral multistep sampler with CFG, seeded generators
   png_io.py          dependency-light PNG writer for generated frames
   llm_client.py      OpenAI-compatible text-side client (chat completions only)
@@ -63,7 +67,7 @@ src/xmoe_rw/
   l2_tier_cli.py                 shared L2 lease + block-streaming flags for those two CLIs
 comfy_nodes/xmoe_rw_node/        ComfyUI custom node (works without ComfyUI installed)
 docs/architecture.md             full design, data flow, phase gates
-tests/                           482 offline tests (CPU only)
+tests/                           570 offline tests (CPU only)
 ```
 
 ## Requirements
@@ -144,6 +148,19 @@ python experiments/comfy_bridge/verify_rw_pipeline.py --dry-run \
     --l2-demote partial --l4-clean-drop --block-streaming --json-out rw_tier.json
 python experiments/comfy_bridge/generate_e2e_image.py --dry-run \
     --l2-demote full --l4-clean-drop --block-streaming --json-out draw_tier.json
+
+# Commit 16: the model-level path -- no text tool call.  A cold MoE slot grows an RW
+# twin that is trained *while the LLM is still writing the scene*, then the draw runs
+# after CLIP is released and reads zero CLIP tensors.  One process per turn, NDJSON
+# over stdin / stdout, so the vessel can steer it mid-think or abort it on draw:false.
+python -m xmoe_rw.workers.jit_image_worker --print-config --request turn.json
+python -m xmoe_rw.workers.jit_image_worker --request turn.json           # one shot
+python -m xmoe_rw.workers.jit_image_worker --ndjson --idle-exit-s 120    # think-steered
+# the same three entry points are installed as `xmoe-jit-image ...` once the package
+# is pip-installed; from a checkout, `python -m` above needs no install
+# turn.json carries the taps as file paths (hidden_pre_path / h_post_path, and a
+# [T, N] prefill sequence is normal); the protocol table is section 19 of
+# docs/architecture.md
 ```
 
 Pin the GPU deliberately: query `nvidia-smi` for the intended card's index first and
@@ -175,6 +192,11 @@ because PyTorch device numbering does not always match `nvidia-smi` order.
   L2 experts, and may *never* enter L1 -- the cap is structural (`max_tier`), not a
   tie-break -- while a wave-scored, fast-decaying boost keeps only the block under
   execution and its small lookahead resident.
+- **The anchor is never the thing being trained.**  A cold MoE slot is *cloned* and
+  the clone's delta is what learns (`alpha` starts at `0`, so an untouched turn draws
+  exactly what the vessel used to draw).  One turn writes back exactly two files --
+  `cold_clone.safetensors` and `jit_replay.safetensors` -- through temp + `os.replace`,
+  and an aborted turn writes nothing at all.
 
 Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design update
 (L2 protection lines, the zero-stall rule, the re-training-free fusion compressor,
@@ -204,5 +226,15 @@ down to L3 and always brings it back -- even if the draw raised.  Measured offli
 `clean_drops = 510`, `l3_stash_moves = 0`, `l4_disk_write_bytes = 0`,
 `l1_intrusions = 0`, `within_window = true`, 482 tests OK.
 
+Commit 16 adds the model-level synthesis path: remembered drawing scenes decide
+`bootstrap` / `evolve` / `direct_clip_free`, stage A-1 distils CLIP conditioning
+**beside the LLM's think** and is cut off cleanly at a step boundary when the think
+ends early, stage A-2 finishes on the settled scene and frees CLIP before the draw,
+and stage B renders with the checkpoint's 587 CLIP tensors left unread
+(`clip_tensors_read_in_stage_b = 0`), blended back toward the teacher only while the
+distill cosine is still weak.  Measured offline: `loss 2.44182 -> 0.26957`
+(`loss_drop_pct 88.96`), `eval_cos 0.8763` -> `teacher_blend 0.0286`,
+`overlapped_with_think = true`, `refused_non_finite_grads = 0`, **570 tests OK**.
+
 The first real image is one command away in the next stopped-service window; see
-`docs/architecture.md` sections 8, 14, 16, 17 and 18.
+`docs/architecture.md` sections 8, 14, 16, 17, 18 and 19.

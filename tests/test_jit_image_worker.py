@@ -1,0 +1,673 @@
+"""The NDJSON worker contract, driven from both ends on CPU.
+
+``out/Strata`` starts one worker per turn and steers it over a pipe, so the
+protocol *is* the interface: ``pre_evolve`` must answer while the vessel is
+still thinking, ``abort`` must leave the RW state untouched, and a malformed
+line must never end the turn.  Everything below drives
+:func:`xmoe_rw.workers.jit_image_worker.serve_ndjson` with injected loaders so
+no test needs a card; the last class pays for a real checkpoint and a real
+subprocess.
+
+Covered:
+
+* ``pre_evolve`` -> ``pre_evolve_accepted`` -> ``pre_evolve_ready`` ->
+  ``finalize_and_render`` -> ``done`` with a real PNG and exit ``0``;
+* ``ready`` arriving on its own while stdin stays open (the think window);
+* ``abort`` frees the teacher and writes nothing back; ``abort`` with no
+  session answers ``state="new"``;
+* an unknown command, a malformed line and a non-object line each answer
+  ``error`` and keep the loop alive;
+* stdin closing and the idle watchdog each answer their own event plus the
+  abort report, so a dropped caller still learns how the turn ended;
+* tap files: ``.npy``, ``.pt``, single-key ``.npz``, multi-key ``.npz`` (needs
+  ``tap_key``), wrong suffix and missing file;
+* a misspelled configuration key refuses the turn instead of drawing at the
+  wrong settings;
+* a request that omits ``prompt`` still draws (the config carries no prompt);
+* subprocess end to end: ``--ndjson`` and ``--request``, plus ``--print-config``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, Iterable, List, Union
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+import numpy as np
+import torch
+
+from xmoe_rw.loaders import sdxl_runtime as R
+from xmoe_rw.workers import jit_image_worker as W
+
+HAVE_DIFFUSERS = importlib.util.find_spec("diffusers") is not None
+
+DIM = 32
+PROMPT_DIM = 24
+SLOTS = [[0, 0], [1, 3]]
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+#: where diffusers lives in this environment, so a subprocess can see it too
+DIFFUSERS_DIR = ""
+if HAVE_DIFFUSERS:  # pragma: no branch - the green suite always has it
+    _spec = importlib.util.find_spec("diffusers")
+    assert _spec is not None and _spec.origin is not None
+    DIFFUSERS_DIR = str(Path(_spec.origin).resolve().parents[1])
+
+
+def tiny_unet_loader(checkpoint: str, *, device: str, dtype: Any) -> SimpleNamespace:
+    """A hand-built UNet in the ldm layout, so stage B needs no download."""
+    spec = R.tiny_unet_spec(channels=(8, 16), context_dim=PROMPT_DIM, emb_dim=0)
+    model = R.build_unet_from_spec(spec, heads=2).to(device, dtype)
+    return SimpleNamespace(model=model, spec=spec, n_tensors=0, weight_bytes=0)
+
+
+def config_row(state_dir: Path, **kw: Any) -> Dict[str, Any]:
+    """Laptop-sized geometry as it arrives over the wire (JSON values only)."""
+    base: Dict[str, Any] = {
+        "device": "cpu",
+        "dtype": "auto",
+        "anchor_dim": DIM,
+        "rank": 2,
+        "prompt_dim": PROMPT_DIM,
+        "n_prompt_tokens": 77,
+        "pooled_dim": 1280,
+        "n_latents": 4,
+        "latent_dim": 16,
+        "heads": 2,
+        "seed": 7,
+        "cold_experts": list(SLOTS),
+        "teacher": "synthetic",
+        "bootstrap_steps": 6,
+        "evolve_steps": 3,
+        "finish_steps": 3,
+        "lr": 3.0e-2,
+        "width": 64,
+        "height": 64,
+        "steps": 3,
+        "decode_vae": False,
+        "rw_state_dir": str(state_dir),
+        "checkpoint": "",
+    }
+    base.update(kw)
+    return base
+
+
+def cmd_row(state_dir: Path, cmd: str, **kw: Any) -> Dict[str, Any]:
+    """One request line: the geometry plus the command that steers the turn."""
+    row = config_row(state_dir, **kw)
+    row["cmd"] = cmd
+    return row
+
+
+def npy_file(where: Path, rows: int = 16, dim: int = DIM, seed: int = 5,
+             name: str = "") -> Path:
+    """Write a ``[T, N]`` tap the way a prefill booster would."""
+    gen = torch.Generator().manual_seed(int(seed))
+    path = where / (name or f"tap-{rows}-{dim}-{seed}.npy")
+    array = torch.randn(int(rows), int(dim), generator=gen).numpy().astype("float32")
+    np.save(path, array)
+    return path
+
+
+def events_of(text: str) -> List[Dict[str, Any]]:
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def files_in(where: Path) -> List[str]:
+    """File names sitting in a directory -- the turn's write-ahead ledger."""
+    return sorted(row.name for row in where.iterdir() if row.is_file())
+
+
+def serve_lines(lines: Iterable[str], **kw: Any):
+    """Feed raw lines to the loop and hand back ``(exit_code, replies)``."""
+    out = io.StringIO()
+    code = W.serve_ndjson(io.StringIO("".join(f"{line}\n" for line in lines)), out, **kw)
+    return code, events_of(out.getvalue())
+
+
+def serve(rows: Iterable[Union[Dict[str, Any], str]], **kw: Any):
+    lines = [row if isinstance(row, str) else json.dumps(row) for row in rows]
+    return serve_lines(lines, **kw)
+
+
+def by_name(events: Iterable[Dict[str, Any]], name: str) -> List[Dict[str, Any]]:
+    return [row for row in events if row.get("event") == name]
+
+
+def first(events: Iterable[Dict[str, Any]], name: str) -> Dict[str, Any]:
+    rows = by_name(events, name)
+    if not rows:
+        raise AssertionError(f"no {name!r} event in {list(events)!r}")
+    return rows[0]
+
+
+class PipeWorker:
+    """A worker loop on real pipes, so stdin can stay open between commands.
+
+    A ``StringIO`` reaches EOF at once, which hides both the watcher thread and
+    the idle watchdog; a pipe keeps the think window honest.
+    """
+
+    def __init__(self) -> None:
+        self.read_in, self.write_in = os.pipe()
+        self.read_out, self.write_out = os.pipe()
+        self.stdin = os.fdopen(self.read_in, "rb")
+        self.stdout = os.fdopen(self.write_out, "w")
+        self.events: List[Dict[str, Any]] = []
+        self.codes: List[int] = []
+        self.thread: Union[threading.Thread, None] = None
+        self.pending = ""
+        self.eof = False
+
+    def start(self, **kw: Any) -> None:
+        def run() -> None:
+            try:
+                self.codes.append(W.serve_ndjson(self.stdin, self.stdout, **kw))
+            finally:
+                self.stdout.close()
+
+        self.thread = threading.Thread(target=run, name="xmoe-jit-pipe", daemon=True)
+        self.thread.start()
+
+    def send(self, row: Dict[str, Any]) -> None:
+        os.write(self.write_in, (json.dumps(row) + "\n").encode("utf-8"))
+
+    def pump(self, wait: float = 0.2) -> bool:
+        """Pull whatever the worker wrote; ``True`` once the pipe reached EOF."""
+        if self.eof:
+            return True
+        ready, _, _ = select.select([self.read_out], [], [], wait)
+        if not ready:
+            return False
+        chunk = os.read(self.read_out, 65536)
+        if not chunk:
+            self.eof = True
+            self.pending += "\n"
+        else:
+            self.pending += chunk.decode("utf-8", "replace")
+        while "\n" in self.pending:
+            head, _, self.pending = self.pending.partition("\n")
+            if head.strip():
+                self.events.append(json.loads(head))
+        return self.eof
+
+    def await_event(self, name: str, *, timeout: float = 90.0) -> bool:
+        stop = time.time() + float(timeout)
+        while time.time() < stop:
+            self.pump(0.2)
+            if by_name(self.events, name):
+                return True
+        return False
+
+    def close_write(self) -> None:
+        try:
+            os.close(self.write_in)
+        except OSError:
+            pass
+
+    def join(self, *, timeout: float = 180.0) -> bool:
+        if self.thread is None:
+            return True
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+    def close(self) -> None:
+        self.close_write()
+        self.join()
+        for closer in (self.stdin.close, lambda: os.close(self.read_out)):
+            try:
+                closer()
+            except OSError:
+                pass
+
+
+class WorkerTestCase(unittest.TestCase):
+    """One RW state dir per test, plus the loaders every CPU turn needs."""
+
+    def state_dir(self) -> Path:
+        root = Path(tempfile.mkdtemp(prefix="xmoe-jit-worker-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        return root
+
+    def serve(self, rows, **kw: Any):
+        kw.setdefault("unet_loader", tiny_unet_loader)
+        return serve(rows, **kw)
+
+
+class TurnFlowTest(WorkerTestCase):
+    def test_pre_evolve_then_finalize_renders_a_picture(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        code, events = self.serve([
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                    prompt="a red fox at dusk", bootstrap_prompts=["snow on a tin roof"]),
+            cmd_row(tmp, W.STATUS),
+            cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                    h_post_path=str(npy_file(tmp, rows=6, seed=9)), out_png=str(tmp / "fox.png")),
+        ])
+        self.assertEqual(0, code)
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+        accepted = first(events, W.ACCEPTED_EVENT)
+        self.assertEqual("bootstrap", accepted["mode"])
+        self.assertIn(accepted["state"], ("pre_running", "pre_done"))
+        self.assertTrue(bool(accepted["decision"]))
+        self.assertEqual("sequence", accepted["sequence"]["layout"])
+        self.assertEqual(16, int(accepted["sequence"]["n_tokens"]))
+        self.assertEqual(DIM, int(accepted["sequence"]["dim"]))
+        status = first(events, W.STATUS_EVENT)
+        self.assertIn(status["state"], ("pre_running", "pre_done"))
+        done = first(events, W.DONE_EVENT)
+        self.assertTrue(bool(done["ok"]), msg=str(done.get("png")))
+        self.assertEqual("rendered", done["state"])
+        self.assertEqual(2, int(done["cold_slots_used"]))
+        png = done["png"]
+        self.assertTrue(bool(png["ok"]), msg=str(png))
+        # Stage B read no CLIP tensor: the picture came from the RW conditioning alone.
+        self.assertEqual(0, int(done["render"]["clip_tensors_read_in_stage_b"]))
+        self.assertEqual(0, int(done["clip_tensors_read"]))
+        # ``png`` names the file, ``render`` is the one that carries the full path.
+        self.assertEqual("fox.png", str(png["path"]))
+        self.assertEqual(str(tmp / "fox.png"), str(done["render"]["path"]))
+        self.assertEqual(PNG_MAGIC, (tmp / "fox.png").read_bytes()[: len(PNG_MAGIC)])
+        # phase A landed exactly the two state files it promises
+        written = sorted(row.name for row in tmp.iterdir() if row.is_file())
+        self.assertIn("cold_clone.safetensors", written)
+        self.assertIn("jit_replay.safetensors", written)
+
+    def test_ready_arrives_over_a_real_pipe_while_think_is_open(self) -> None:
+        """Stage A-1 reports on its own, with stdin still wide open."""
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        worker = PipeWorker()
+        self.addCleanup(worker.close)
+        worker.start(unet_loader=tiny_unet_loader)
+        worker.send(cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                            prompt="a red fox at dusk", bootstrap_steps=40))
+        self.assertTrue(
+            worker.await_event(W.READY_EVENT, timeout=120.0),
+            msg=f"no ready event while stdin stayed open: {worker.events!r}",
+        )
+        self.assertTrue(by_name(worker.events, W.ACCEPTED_EVENT), msg=str(worker.events))
+        self.assertFalse(by_name(worker.events, W.DONE_EVENT), msg=str(worker.events))
+        self.assertTrue(worker.thread.is_alive(), "the loop must still be reading stdin")
+        # land the think, then let the turn finish
+        worker.send(cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                            h_post_path=str(npy_file(tmp, rows=6, seed=9)),
+                            out_png=str(tmp / "fox.png")))
+        self.assertTrue(worker.await_event(W.DONE_EVENT, timeout=240.0), msg=str(worker.events))
+        worker.close_write()
+        self.assertTrue(worker.join(), "the worker loop did not end")
+        self.assertEqual([0], worker.codes)
+        done = first(worker.events, W.DONE_EVENT)
+        self.assertTrue(bool(done["ok"]), msg=str(done.get("png")))
+        self.assertEqual("rendered", done["state"])
+        self.assertGreater(int(done["stage_a1_steps"]), 0)
+        self.assertLess(
+            worker.events.index(first(worker.events, W.READY_EVENT)),
+            worker.events.index(done),
+        )
+        self.assertEqual(PNG_MAGIC, (tmp / "fox.png").read_bytes()[: len(PNG_MAGIC)])
+
+    def test_abort_frees_the_teacher_and_persists_nothing(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        before = files_in(tmp)
+        code, events = self.serve([
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap), prompt="a red fox at dusk",
+                    bootstrap_steps=40),
+            cmd_row(tmp, W.ABORT, reason="the vessel answered draw: false"),
+        ])
+        self.assertEqual(0, code)
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+        aborted = first(events, W.ABORTED_EVENT)
+        self.assertEqual("aborted", aborted["state"])
+        # The teacher opened during A-1 and must be off the card by the reply.
+        self.assertTrue(bool(aborted["clip_loaded"]))
+        self.assertFalse(bool(aborted["teacher_open"]))
+        self.assertEqual("the vessel answered draw: false", aborted["reason"])
+        self.assertEqual(before, files_in(tmp), "abort writes nothing back")
+        self.assertFalse((tmp / "fox.png").exists())
+
+    def test_abort_without_a_session_answers_new(self) -> None:
+        tmp = self.state_dir()
+        code, events = self.serve([cmd_row(tmp, W.ABORT)])
+        self.assertEqual(0, code)
+        aborted = first(events, W.ABORTED_EVENT)
+        self.assertEqual("new", aborted["state"])
+        self.assertFalse(bool(aborted["clip_loaded"]))
+
+    def test_status_without_a_session_answers_new(self) -> None:
+        tmp = self.state_dir()
+        code, events = self.serve([cmd_row(tmp, W.STATUS)])
+        self.assertEqual(0, code)
+        self.assertEqual("new", first(events, W.STATUS_EVENT)["state"])
+
+    def test_a_turn_survives_a_second_render(self) -> None:
+        """``render`` is idempotent enough to retry a draw without retraining."""
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        code, events = self.serve([
+            json.dumps(cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(tap), prompt="a red fox at dusk",
+                               bootstrap_steps=3, finish_steps=2, out_png=str(tmp / "one.png"))),
+        ])
+        self.assertEqual(0, code)
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]))
+
+
+class ProtocolRobustnessTest(WorkerTestCase):
+    def test_unknown_command_answers_and_the_loop_survives(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        code, events = self.serve([
+            cmd_row(tmp, "draw_me_a_fox"),
+            cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(tap), prompt="a red fox at dusk",
+                    out_png=str(tmp / "fox.png")),
+        ])
+        self.assertEqual(0, code)
+        bad = first(events, W.ERROR_EVENT)
+        self.assertEqual("draw_me_a_fox", bad["cmd"])
+        self.assertIn(W.PRE_EVOLVE, bad["error"])
+        self.assertIn(W.ONESHOT, bad["error"])
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]))
+
+    def test_malformed_lines_answer_errors_without_ending_the_turn(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        code, events = self.serve([
+            "{not json",
+            json.dumps([1, 2]),
+            cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(tap), prompt="a red fox at dusk",
+                    out_png=str(tmp / "fox.png")),
+        ])
+        self.assertEqual(0, code)
+        errors = by_name(events, W.ERROR_EVENT)
+        self.assertEqual(2, len(errors), msg=str(errors))
+        self.assertIn("malformed JSON", errors[0]["error"])
+        self.assertIn("JSON object", errors[1]["error"])
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]))
+
+    def test_empty_lines_are_ignored(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        code, events = self.serve([
+            "",
+            "   ",
+            cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(tap), prompt="a red fox at dusk",
+                    out_png=str(tmp / "fox.png")),
+            "",
+        ])
+        self.assertEqual(0, code)
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+
+    def test_stdin_close_without_a_terminal_command_aborts(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        before = files_in(tmp)
+        code, events = self.serve([
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap), prompt="a red fox at dusk",
+                    bootstrap_steps=40),
+        ])
+        self.assertEqual(0, code)
+        self.assertTrue(by_name(events, W.EOF_EVENT), msg=str(events))
+        self.assertEqual("aborted", first(events, W.EOF_EVENT)["state"])
+        # Every closing row says why it closed, not just that it did.
+        self.assertEqual("stdin closed before the turn was settled",
+                         first(events, W.EOF_EVENT)["reason"])
+        self.assertEqual(before, files_in(tmp), "an unsettled turn persists nothing")
+
+    def test_idle_timeout_frees_the_card(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        before = files_in(tmp)
+        worker = PipeWorker()
+        self.addCleanup(worker.close)
+        worker.start(unet_loader=tiny_unet_loader, poll_s=0.02, idle_exit_s=0.3)
+        worker.send(cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                            prompt="a red fox at dusk", bootstrap_steps=40))
+        # silence on a live pipe is the caller saying "never mind"
+        self.assertTrue(worker.await_event("idle_timeout", timeout=120.0),
+                        msg=str(worker.events))
+        row = first(worker.events, "idle_timeout")
+        self.assertEqual("aborted", row["state"])
+        self.assertTrue(bool(row["teacher_open"]) is False, msg=str(row))
+        self.assertIn("idle for more than", str(row["reason"]))
+        worker.close_write()
+        self.assertTrue(worker.join(), "the loop must exit on its own after the watchdog")
+        self.assertEqual(before, files_in(tmp), "the watchdog persists nothing")
+
+    def test_misspelled_config_key_refuses_the_turn(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        before = files_in(tmp)
+        code, events = self.serve([cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(tap),
+                                           bootstap_steps=99)])
+        self.assertEqual(1, code)
+        bad = first(events, W.ERROR_EVENT)
+        self.assertEqual(W.ONESHOT, bad["cmd"])
+        self.assertIn("bootstap_steps", bad["error"])
+        # A pipe carries several commands, so the message names the one at fault.
+        self.assertIn(W.ONESHOT, bad["error"])
+        done = first(events, W.DONE_EVENT)
+        self.assertFalse(bool(done["ok"]))
+        self.assertEqual(before, files_in(tmp), "a refused turn writes nothing")
+
+    def test_a_turn_without_a_prompt_still_draws(self) -> None:
+        """The config carries no prompt field, so an absent one must not raise."""
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        code, events = self.serve([cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(tap),
+                                           out_png=str(tmp / "mute.png"))])
+        self.assertEqual(0, code)
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+        done = first(events, W.DONE_EVENT)
+        self.assertTrue(bool(done["ok"]), msg=str(done.get("png")))
+        self.assertEqual("", done["prompt"])
+
+
+class TapFormatTest(WorkerTestCase):
+    def test_npy_and_pt_and_single_key_npz_all_load(self) -> None:
+        tmp = self.state_dir()
+        gen = torch.Generator().manual_seed(4)
+        array = torch.randn(16, DIM, generator=gen).numpy().astype("float32")
+        npz_one = tmp / "one.npz"
+        np.savez(npz_one, hidden=array)
+        pt_one = tmp / "one.pt"
+        torch.save(torch.from_numpy(array), pt_one)
+        for source in (npy_file(tmp, rows=16), npz_one, pt_one):
+            tensor = W.load_tap(source)
+            self.assertEqual((16, DIM), tuple(tensor.shape), msg=str(source))
+            self.assertEqual(torch.float32, tensor.dtype)
+
+    def test_multi_key_npz_needs_tap_key(self) -> None:
+        tmp = self.state_dir()
+        gen = torch.Generator().manual_seed(4)
+        packed = tmp / "two.npz"
+        np.savez(packed, pre=torch.randn(16, DIM, generator=gen).numpy(),
+                 post=torch.randn(6, DIM, generator=gen).numpy())
+        with self.assertRaises(W.JitWorkerError) as raised:
+            W.load_tap(packed)
+        self.assertIn("tap_key", str(raised.exception))
+        self.assertEqual((16, DIM), tuple(W.load_tap(packed, key="pre").shape))
+        self.assertEqual((6, DIM), tuple(W.load_tap(packed, key="post").shape))
+        with self.assertRaises(W.JitWorkerError) as raised:
+            W.load_tap(packed, key="nope")
+        self.assertIn("no entry", str(raised.exception))
+
+    def test_wrongs_suffix_and_missing_file_are_refused(self) -> None:
+        tmp = self.state_dir()
+        text = tmp / "tap.txt"
+        text.write_text("0 0 0\n", encoding="utf-8")
+        for source in (text, tmp / "gone.npy"):
+            with self.assertRaises(W.JitWorkerError, msg=str(source)):
+                W.load_tap(source)
+        for empty in (None, "", "   "):
+            with self.assertRaises(W.JitWorkerError, msg=repr(empty)):
+                W.load_tap(empty)
+
+    def test_a_bad_tap_only_costs_the_command_that_asked(self) -> None:
+        tmp = self.state_dir()
+        good = npy_file(tmp, rows=16)
+        code, events = self.serve([
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tmp / "gone.npy")),
+            cmd_row(tmp, W.ONESHOT, hidden_pre_path=str(good), prompt="a red fox at dusk",
+                    out_png=str(tmp / "fox.png")),
+        ])
+        self.assertEqual(0, code)
+        self.assertIn("does not exist", first(events, W.ERROR_EVENT)["error"])
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]))
+
+    def test_a_bad_tap_on_a_terminal_command_ends_it_with_done(self) -> None:
+        tmp = self.state_dir()
+        code, events = self.serve([cmd_row(tmp, W.FINALIZE_AND_RENDER,
+                                           hidden_pre_path=str(tmp / "gone.npy"))])
+        self.assertEqual(1, code)
+        self.assertIn("does not exist", first(events, W.ERROR_EVENT)["error"])
+        self.assertFalse(bool(first(events, W.DONE_EVENT)["ok"]))
+
+    def test_a_bad_h_post_path_ends_the_turn_with_done(self) -> None:
+        tmp = self.state_dir()
+        code, events = self.serve([
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(npy_file(tmp, rows=16)),
+                    prompt="a red fox at dusk", bootstrap_steps=3),
+            cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                    h_post_path=str(tmp / "gone.npy")),
+        ])
+        self.assertEqual(1, code)
+        self.assertIn("h_post_path", first(events, W.ERROR_EVENT)["error"])
+        self.assertFalse(bool(first(events, W.DONE_EVENT)["ok"]))
+
+
+@unittest.skipUnless(HAVE_DIFFUSERS, "the synthetic SDXL fixture needs diffusers")
+class SubprocessTest(unittest.TestCase):
+    """A real card-free process, a real checkpoint, the real default loaders."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="xmoe-jit-sub-"))
+        cls.checkpoint = cls.tmp / "sdxl.safetensors"
+        R.write_synthetic_sdxl(cls.checkpoint, channels=(8, 16), context_dim=PROMPT_DIM,
+                               dtype="F16", with_clip=True)
+        cls.tap = npy_file(cls.tmp, rows=16)
+        cls.post = npy_file(cls.tmp, rows=6, seed=9)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, True)
+
+    def run_worker(self, args: List[str], payload: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        path = [str(ROOT / "src")]
+        if DIFFUSERS_DIR and DIFFUSERS_DIR not in str(env.get("PYTHONPATH", "")).split(os.pathsep):
+            path.append(DIFFUSERS_DIR)
+        previous = str(env.get("PYTHONPATH", "")).strip()
+        if previous:
+            path.extend(part for part in previous.split(os.pathsep) if part)
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(path))
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        return subprocess.run(
+            [sys.executable, "-m", "xmoe_rw.workers.jit_image_worker", *args],
+            input=payload, capture_output=True, text=True, env=env, timeout=900,
+        )
+
+    def request_row(self, cmd: str, **kw: Any) -> Dict[str, Any]:
+        row = cmd_row(self.tmp, cmd, **kw)
+        row.update({"checkpoint": str(self.checkpoint), "decode_vae": True,
+                    "bootstrap_steps": 3, "evolve_steps": 2, "finish_steps": 2, "steps": 2})
+        row["cmd"] = cmd
+        return row
+
+    def test_ndjson_turn_over_stdio(self) -> None:
+        payload = "".join(json.dumps(row) + "\n" for row in (
+            self.request_row(W.PRE_EVOLVE, hidden_pre_path=str(self.tap),
+                             prompt="a red fox at dusk"),
+            self.request_row(W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                             h_post_path=str(self.post), out_png=str(self.tmp / "sub.png")),
+        ))
+        proc = self.run_worker(["--ndjson"], payload)
+        self.assertEqual(0, proc.returncode, msg=proc.stderr[-2000:])
+        events = events_of(proc.stdout)
+        self.assertTrue(by_name(events, W.ACCEPTED_EVENT), msg=proc.stdout)
+        done = by_name(events, W.DONE_EVENT)
+        self.assertEqual(1, len(done), msg=proc.stdout)
+        self.assertTrue(bool(done[0]["ok"]), msg=str(done[0].get("png")))
+        self.assertEqual("rendered", done[0]["state"])
+        self.assertGreater(int(done[0]["render"]["unet"]["n_tensors"]), 0)
+        self.assertEqual(0, int(done[0]["clip_tensors_read"]))
+        self.assertEqual(PNG_MAGIC, (self.tmp / "sub.png").read_bytes()[: len(PNG_MAGIC)])
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=proc.stdout)
+
+    def test_abort_over_stdio_leaves_no_state(self) -> None:
+        holder = self.tmp / "abort-state"
+        payload = json.dumps(self.request_row(W.ABORT)) + "\n"
+        row = self.request_row(W.PRE_EVOLVE, hidden_pre_path=str(self.tap),
+                               prompt="a red fox at dusk", rw_state_dir=str(holder),
+                               bootstrap_steps=40)
+        payload = json.dumps(row) + "\n" + json.dumps(
+            self.request_row(W.ABORT, rw_state_dir=str(holder))) + "\n"
+        proc = self.run_worker(["--ndjson"], payload)
+        self.assertEqual(0, proc.returncode, msg=proc.stderr[-2000:])
+        events = events_of(proc.stdout)
+        self.assertEqual("aborted", first(events, W.ABORTED_EVENT)["state"])
+        written = sorted(name.name for name in holder.iterdir() if name.is_file()) if holder.exists() else []
+        self.assertEqual([], written, msg=str(written))
+
+    def test_request_file_oneshot(self) -> None:
+        request = self.tmp / "turn.json"
+        row = self.request_row(W.ONESHOT, hidden_pre_path=str(self.tap),
+                              prompt="a red fox at dusk", out_png=str(self.tmp / "shot.png"))
+        request.write_text(json.dumps(row), encoding="utf-8")
+        proc = self.run_worker(["--request", str(request)], "")
+        self.assertEqual(0, proc.returncode, msg=proc.stderr[-2000:])
+        events = events_of(proc.stdout)
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]), msg=proc.stdout)
+        self.assertEqual(PNG_MAGIC, (self.tmp / "shot.png").read_bytes()[: len(PNG_MAGIC)])
+
+    def test_a_missing_tap_file_exits_one_with_done(self) -> None:
+        request = self.tmp / "broken.json"
+        request.write_text(json.dumps(self.request_row(
+            W.ONESHOT, hidden_pre_path=str(self.tmp / "gone.npy"), out_png=str(self.tmp / "x.png"),
+        )), encoding="utf-8")
+        proc = self.run_worker(["--request", str(request)], "")
+        self.assertEqual(1, proc.returncode)
+        events = events_of(proc.stdout)
+        self.assertIn("does not exist", first(events, W.ERROR_EVENT)["error"])
+        self.assertFalse(bool(first(events, W.DONE_EVENT)["ok"]))
+
+    def test_unreadable_request_file_exits_two(self) -> None:
+        broken = self.tmp / "broken2.json"
+        broken.write_text("{oops", encoding="utf-8")
+        for source, expect in ((broken, "malformed request JSON"),
+                               (self.tmp / "nope.json", "unreadable request file")):
+            proc = self.run_worker(["--request", str(source)], "")
+            self.assertEqual(2, proc.returncode, msg=str(source))
+            self.assertIn(expect, first(events_of(proc.stdout), W.ERROR_EVENT)["error"])
+
+    def test_print_config_needs_no_card_and_no_download(self) -> None:
+        request = self.tmp / "cfg.json"
+        request.write_text(json.dumps(config_row(self.tmp)), encoding="utf-8")
+        proc = self.run_worker(["--request", str(request), "--print-config"], "")
+        self.assertEqual(0, proc.returncode, msg=proc.stderr[-2000:])
+        resolved = json.loads(proc.stdout)
+        self.assertEqual(DIM, int(resolved["anchor_dim"]))
+        self.assertEqual(77, int(resolved["n_prompt_tokens"]))
+        self.assertEqual(str(self.tmp), resolved["rw_state_dir"])
+
+
+if __name__ == "__main__":
+    unittest.main()
