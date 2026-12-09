@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -243,6 +244,57 @@ def deep_keys(node) -> set:
     if isinstance(node, (list, tuple)):
         return {found for item in node for found in deep_keys(item)}
     return set()
+
+
+class StandingPipe:
+    """A standing worker whose answers come out when the test lets them, for the two status-page races.
+
+    jit_status needs exactly six things of a worker: whether it is gone, whether a turn is speaking to it, its pid,
+    and send / wait_for / close.  A real process answers as fast as it can, which makes "the page arrived while the
+    turn still had the pipe" a matter of machine speed; this one holds its answer until the test opens a gate, so
+    the readers that must never overlap are watched as a fact rather than hoped for.  `overlap` is the highest
+    number of readers ever inside wait_for at once, which is the thing itself: one reader owns a real stdout, and
+    wait_for throws away every answer it was not waiting for.  askable() is spelled as JitWorker spells it, so the
+    claim is tested against the rule that is really in charge rather than against a convenient imitation."""
+
+    def __init__(self):
+        self.resident, self.busy, self._closed = True, False, False
+        self.work = Path("stub-drawer")
+        self.proc = types.SimpleNamespace(pid=424242)
+        self.sent: list = []
+        self.readers = 0
+        self.overlap = 0
+        self.inside = threading.Event()
+        self.gate = threading.Event()
+        self.raises = False
+        self._gone = False
+
+    def gone(self) -> bool:
+        return bool(self._gone)
+
+    def askable(self) -> bool:
+        return bool(self.resident) and not self.busy and not self._closed and not self.gone()
+
+    def send(self, row: dict) -> bool:
+        self.sent.append(dict(row))
+        return not self._closed
+
+    def wait_for(self, events, timeout: float, cancel=None) -> dict | None:
+        self.readers += 1
+        self.overlap = max(self.overlap, self.readers)
+        try:
+            self.inside.set()
+            if not self.gate.wait(20):
+                raise AssertionError("the stub pipe was never let go")
+            if self.raises:
+                raise RuntimeError("this drawer broke in the middle of an answer")
+            cmd = str(self.sent[-1].get("cmd") or "")
+            return {"event": f"{cmd}_ok", "ok": True, "cmd": cmd}
+        finally:
+            self.readers -= 1
+
+    def close(self) -> None:
+        self._closed = True
 
 
 class Settings(unittest.TestCase):
@@ -1000,6 +1052,115 @@ class Settings(unittest.TestCase):
             self.assertIs(nobody.gone(), False)
         self.assertTrue(nobody.send({"cmd": "bg_evolve_status"}))
         self.assertTrue((nobody.wait_for(("bg_evolve_status_ok",), 30) or {}).get("ok"))
+
+    def test_a_first_turn_owns_the_drawer_before_the_page_can_see_it(self):
+        """The race the live card actually hit, on the very first turn of a standing worker.
+
+        jit_hatch plants a worker and hands it to the turn that planted it, and from that instant the turn owns the
+        one reader thread of that process: status, then pre_evolve, then the picture - one answer per ask.  Until
+        Commit 22 the freshly planted one was published as the server holder while still unread, so a status page
+        that arrived during the first draw saw an idle standing worker, sent bg_evolve_status into the same pipe,
+        and its wait_for threw away the rows the first turn was waiting for: the draw timed out at 30 seconds
+        holding a png that had already been written.  So the holder is marked busy before it becomes visible at
+        all, and a page that arrives mid-turn keeps its hands off the pipe."""
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 60,
+                                     "xmoe_rw_worker_memory_max_mib": 0})
+        fd, where = tempfile.mkstemp(prefix="calls-", suffix=".jsonl", dir=str(self.d))
+        os.close(fd)
+        # sleep_pre holds the grow open across the whole of the page visit, as a real grow does on a real card
+        over = {fake_jit.CALLS: where, fake_jit.MOCK: json.dumps({"sleep_pre": 1.5})}
+        with mock.patch.dict(os.environ, over):
+            worker, adopted = images_api.jit_hatch(gen, {}, s)
+        self.addCleanup(images_api.jit_retire, worker)
+        self.assertIs(adopted, False)
+        self.assertIs(gen.jit_holder, worker)
+        # the regression itself: a holder that is still being spoken to is never published as if it were idle
+        self.assertIs(worker.busy, True, "the turn that planted this worker still owns its pipe")
+        self.assertFalse(worker.askable())
+        self.assertEqual((worker.healthy(timeout=30) or {}).get("event"), "status")
+        self.assertTrue(worker.send({"cmd": "pre_evolve", "hidden_pre_path": "", "prompt": "a girl reading"}))
+        pages: list = []
+        readers = [threading.Thread(target=lambda: pages.append(images_api.jit_status(gen, ask=20)))
+                   for _ in range(3)]
+        for page in readers:
+            page.start()
+        got = worker.wait_for(("pre_evolve_ready",), 25)
+        for page in readers:
+            page.join(25)
+        self.assertEqual((got or {}).get("event"), "pre_evolve_ready", "the turn kept its own answers")
+        self.assertEqual(len(pages), 3, pages)
+        for row in pages:
+            self.assertEqual(row["why"], "a turn is speaking to it right now", row)
+            self.assertIs(row["resident"], True)
+            self.assertIsNone(row["learner"], "the page kept out of the pipe entirely")
+            self.assertIsNone(row["pool"])
+        # and the drawer agrees: nothing but the two commands of the turn ever reached it
+        rows = [json.loads(line) for line in Path(where).read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([row["cmd"] for row in rows], ["status", "pre_evolve"], rows)
+        # handed back idle, it answers the very two questions it refused - the pipe came through undamaged
+        images_api.jit_park(gen, worker)
+        after = images_api.jit_status(gen, ask=20)
+        self.assertEqual(after["why"], "", after)
+        self.assertIsInstance(after["learner"], dict, after)
+        self.assertIsInstance(after["pool"], dict, after)
+
+    def test_one_idle_pipe_never_carries_two_readers_at_once(self):
+        """The other side of it: a second page, and a new turn, arriving while a page is still asking.
+
+        The look at askable() and the claim of busy must be one movement under the holder lock.  Look first and
+        claim later, and both a second status page and a draw that hatches in between pass the test - then one of
+        them reads the other's answer and throws it away, which is the lost picture again.  The gate here is what
+        makes that observable: the first page stays inside wait_for until the test lets go, so "exactly one reader"
+        is a number rather than a hope, and an answer that falls over halfway still hands the worker back."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        gen = images_api.ImageGen(cfg)
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 60,
+                                     "xmoe_rw_worker_memory_max_mib": 0})
+        holder = StandingPipe()
+        gen.jit_holder = holder
+        holder.gate = threading.Event()
+        answers: list = []
+        page = threading.Thread(target=lambda: answers.append(images_api.jit_status(gen, ask=20)))
+        page.start()
+        self.assertTrue(holder.inside.wait(10), "the page was still asking")
+        # the page holds the pipe: a second page keeps out, rather than reading the first answer for itself
+        busy = images_api.jit_status(gen, ask=20)
+        self.assertEqual(busy["why"], "a turn is speaking to it right now", busy)
+        self.assertIs(busy["resident"], True)
+        self.assertIsNone(busy["learner"])
+        self.assertEqual([row["cmd"] for row in holder.sent], ["bg_evolve_status"],
+                         "the second page sent nothing at all")
+        # neither does a turn that arrives now: it plants a drawer of its own instead of adopting a busy one
+        turned, adopted = images_api.jit_hatch(gen, {}, s)
+        try:
+            self.assertIs(adopted, False)
+            self.assertIsNot(turned, holder)
+            self.assertIs(gen.jit_holder, holder)
+        finally:
+            images_api.jit_retire(turned)
+        self.assertEqual([row["cmd"] for row in holder.sent], ["bg_evolve_status"],
+                         "and it asked the standing worker nothing either")
+        self.assertEqual(holder.overlap, 1, "one reader at a time, or somebody loses a picture")
+        holder.gate.set()
+        page.join(20)
+        self.assertFalse(page.is_alive())
+        self.assertEqual(answers[0]["why"], "", answers[0])
+        self.assertEqual([row["cmd"] for row in holder.sent], ["bg_evolve_status", "pool_status"], holder.sent)
+        self.assertIsInstance(answers[0]["learner"], dict, answers[0])
+        self.assertIsInstance(answers[0]["pool"], dict, answers[0])
+        self.assertIs(holder.busy, False, "the pipe went back to the turns")
+        # an answer that falls over halfway hands it back too, and the next ask finds a worker still worth asking
+        holder.raises = True
+        holder.sent.clear()
+        broken = images_api.jit_status(gen, ask=20)
+        self.assertTrue(broken["why"].startswith("bg_evolve_status could not be asked"), broken)
+        self.assertIs(holder.busy, False, "even a page that fell over hands the pipe back")
+        holder.raises = False
+        again = images_api.jit_status(gen, ask=20)
+        self.assertEqual(again["why"], "", again)
+        self.assertIs(holder.busy, False)
 
 
 class TapLatch(unittest.TestCase):

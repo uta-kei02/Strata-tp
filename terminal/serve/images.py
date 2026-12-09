@@ -2679,6 +2679,11 @@ def jit_hatch(gen, cfg: dict, s: dict) -> tuple:
                 fresh.close()
                 ImageGen._sweep(work)
                 raise
+            # The turn that planted this worker is speaking to it right now, and it is marked so before it ever
+            # becomes the server's holder.  A holder that reads idle during its own first turn lets a status
+            # page slip a bg_evolve_status into the same pipe, and wait_for throws away the "status" answer that
+            # first turn was waiting for - which is how the very first picture timed out holding a finished png.
+            fresh.busy = True
             if holder is None:
                 gen.jit_holder = fresh        # nothing was standing: this one is the server's from now on
             worker = fresh
@@ -2786,36 +2791,47 @@ def jit_status(gen, ask: float = _JIT_POOL_ASK_S) -> dict:
     with jit_holder_lock(gen):
         holder = getattr(gen, "jit_holder", None)
         if holder is not None and not (holder.gone() or holder._closed):
-            worker = holder
+            out["resident"] = True
+            out["alive"] = not holder.gone()
+            out["pid"] = getattr(holder.proc, "pid", None)
+            # Claimed here, inside the lock, and only while it is askable: the moment this page asks is the
+            # moment no turn may speak to it.  Reading askable() after the lock and sending later is the same
+            # race - a draw that hatches in between puts its own events into this one pipe, and wait_for throws
+            # away every answer it was not waiting for, which is a lost picture seen from this side instead.
+            if holder.askable():
+                holder.busy = True
+                worker = holder
     if worker is None:
+        if out["resident"]:
+            out["why"] = "a turn is speaking to it right now"
+            return out
         out["why"] = ("no synthesis worker is standing" if out["keep_open"]
                       else f'evolve_strategy "{JIT_STRATEGY_INLINE}" ends its worker with the turn')
         if getattr(gen, "jit_holder", None) is not None:
             jit_park(gen, gen.jit_holder)     # it went away between two asks: take the folder with it
         return out
-    out["resident"] = True
-    out["alive"] = not worker.gone()
-    out["pid"] = getattr(worker.proc, "pid", None)
-    if not worker.askable():
-        out["why"] = "a turn is speaking to it right now"
-        return out
-    for cmd, key in (("bg_evolve_status", "learner"), ("pool_status", "pool")):
-        row = {"cmd": cmd}
-        if cmd == "pool_status" and s.get("state_dir"):
-            row["rw_state_dir"] = str(s["state_dir"])
-        try:
-            if not worker.send(row):
-                out["why"] = f"{cmd} found the worker gone"
+    try:
+        for cmd, key in (("bg_evolve_status", "learner"), ("pool_status", "pool")):
+            row = {"cmd": cmd}
+            if cmd == "pool_status" and s.get("state_dir"):
+                row["rw_state_dir"] = str(s["state_dir"])
+            try:
+                if not worker.send(row):
+                    out["why"] = f"{cmd} found the worker gone"
+                    break
+                got = worker.wait_for((cmd + "_ok",), max(0.5, float(ask)))
+                if isinstance(got, dict) and got.get("ok"):
+                    out[key] = {k: v for k, v in got.items() if k != "event"}
+                else:
+                    out["why"] = f"it never answered {cmd}"
+                    break
+            except Exception as e:                                # noqa: BLE001 - a status page never breaks a turn
+                out["why"] = f"{cmd} could not be asked: {e}"
                 break
-            got = worker.wait_for((cmd + "_ok",), max(0.5, float(ask)))
-            if isinstance(got, dict) and got.get("ok"):
-                out[key] = {k: v for k, v in got.items() if k != "event"}
-            else:
-                out["why"] = f"it never answered {cmd}"
-                break
-        except Exception as e:                                    # noqa: BLE001 - a status page never breaks a turn
-            out["why"] = f"{cmd} could not be asked: {e}"
-            break
+    finally:
+        # back to the turns, whatever this page managed or failed to manage in the meantime
+        with jit_holder_lock(gen):
+            worker.busy = False
     return out
 
 
