@@ -20,7 +20,9 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -45,6 +47,7 @@ from serve.test_l2_tier import BankEngine                                    # n
 
 TEMPLATE = ROOT / "serve" / "chat_template.jinja"
 FIXTURE = ROOT / "serve" / "fixtures" / "fake_jit_worker.py"
+HELPER = ROOT / "serve" / "fixtures" / "fake_jit_helper.py"
 CHAT = "/v1/chat/completions"
 IMAGES = "/v1/images/generations"
 CKPT = "browse:ssd/checkpoints/illustrious.safetensors"
@@ -52,9 +55,29 @@ CKPT = "browse:ssd/checkpoints/illustrious.safetensors"
 # the 45 x 128 MiB arena of the vessel that was actually measured on the card, with its hot half still resident
 BANKS, BANK_MIB, FREE_MIB, DIM = 45, 128, 1900, 2560
 
-_spec = importlib.util.spec_from_file_location("fake_jit_worker", FIXTURE)
-fake_jit = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(fake_jit)
+
+def read_stand_in() -> object:
+    """The two fixture files read the way xmoe_rw reads its worker: from inside a package, so the worker's relative
+    import has a sibling to point at.  `fake_xmoe_rw` and `fake_xmoe_rw.workers` stand in for the checkout's two
+    __init__ files, `fake_xmoe_rw.helper` for its sibling module - all three registered by hand, because the
+    fixtures stay two flat files rather than a folder tree.  Reading the worker on its own, with no parent package,
+    is exactly the mistake Commit 19 fixed on the real card."""
+    for name in ("fake_xmoe_rw", "fake_xmoe_rw.workers"):
+        if name not in sys.modules:
+            pkg = types.ModuleType(name)
+            pkg.__path__ = []
+            sys.modules[name] = pkg
+    for name, where in (("fake_xmoe_rw.helper", HELPER), ("fake_xmoe_rw.workers.jit_image_worker", FIXTURE)):
+        if name in sys.modules:
+            continue
+        spec = importlib.util.spec_from_file_location(name, where)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules["fake_xmoe_rw.workers.jit_image_worker"]
+
+
+fake_jit = read_stand_in()
 
 
 def npy(path: Path, rows: int, dim: int = DIM) -> Path:
@@ -69,13 +92,23 @@ def npy(path: Path, rows: int, dim: int = DIM) -> Path:
 
 
 def install_worker(base: Path) -> Path:
-    """A stand-in xmoe_rw checkout: the fixture sitting where xmoe_rw installs its worker, so jit_enabled() finds a
-    real file and nothing here depends on where the real checkout lives."""
+    """A stand-in xmoe_rw checkout, laid out the way xmoe_rw lays itself out: the fixture as the worker, the helper
+    as its sibling, and the two __init__ files that make `-m` mean something - so jit_enabled() finds a real file,
+    `-m xmoe_rw.workers.jit_image_worker` really starts, and nothing here depends on where the real checkout is.
+
+    workers/__init__.py imports the worker back the way xmoe_rw's own does.  That is also what makes python answer a
+    module start with runpy's RuntimeWarning, so the warning this checkout produces - and the pipe that must not
+    carry it (JitWorker.start sends stderr to the job log) - is the same one the card produces."""
     checkout = base / "xmoe_rw"
-    target = checkout / "src" / "xmoe_rw" / "workers" / "jit_image_worker.py"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    import shutil
-    shutil.copyfile(FIXTURE, target)
+    src = checkout / "src" / "xmoe_rw"
+    (src / "workers").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(HELPER, src / "helper.py")
+    shutil.copyfile(FIXTURE, src / "workers" / "jit_image_worker.py")
+    (src / "__init__.py").write_text('"""Stand-in for the xmoe_rw package (serve/test_images_jit.py)."""\n',
+                                     encoding="utf-8")
+    (src / "workers" / "__init__.py").write_text(
+        '"""Stand-in for xmoe_rw.workers, which imports its worker the way the real one does."""\n'
+        'from .jit_image_worker import main\n', encoding="utf-8")
     return checkout
 
 
@@ -226,10 +259,70 @@ class Settings(unittest.TestCase):
     def test_the_worker_is_asked_to_end_by_itself(self):
         s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 7.5})
         self.assertEqual(images_api.jit_command(s),
-                         [sys.executable, str(self.checkout / "src/xmoe_rw/workers/jit_image_worker.py"),
-                          "--ndjson", "--idle-exit-s", "7.5"])
+                         [sys.executable, "-m", "xmoe_rw.workers.jit_image_worker", "--ndjson", "--idle-exit-s",
+                          "7.5"])
         env = images_api.jit_env({}, s)
         self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[0], str(self.checkout / "src"))
+        # a PYTHONPATH that already names the checkout is not handed it twice, and an unrelated entry survives
+        with mock.patch.dict(os.environ, {"PYTHONPATH": f"{self.checkout / 'src'}{os.pathsep}/elsewhere"}):
+            self.assertEqual(images_api.jit_env({}, s)["PYTHONPATH"].split(os.pathsep),
+                             [str(self.checkout / "src"), "/elsewhere"])
+
+    def test_the_drawer_starts_as_a_module_because_it_reaches_into_its_package(self):
+        """The bug the card hit, watched from the outside rather than argued about.  A worker that lives in a package
+        and reaches its siblings by relative import - xmoe_rw's really does, at src/xmoe_rw/workers/
+        jit_image_worker.py - cannot be started as a file: python stops it with "attempted relative import with no
+        known parent package" before it reads a word.  Started as a module, with <checkout>/src on PYTHONPATH, the
+        same files answer a whole NDJSON exchange.  python warns when a module start re-runs a module the package
+        already imported; that warning is stderr's, never part of the answers."""
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5})
+        self.assertEqual(images_api.jit_python(s), [sys.executable, "-m", "xmoe_rw.workers.jit_image_worker"])
+        self.assertEqual(images_api.jit_src(s), str(self.checkout / "src"))
+        as_a_file = subprocess.run([sys.executable, str(images_api.jit_worker_path(s))], env=images_api.jit_env({}, s),
+                                   cwd=str(self.d), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(as_a_file.returncode, 0)
+        self.assertIn("attempted relative import with no known parent package", as_a_file.stderr)
+        proc = subprocess.Popen(images_api.jit_command(s), env=images_api.jit_env({}, s), cwd=str(self.d),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, bufsize=1)
+        try:
+            answers = []
+            for cmd in ({"cmd": "status"}, {"cmd": "abort", "reason": "test over"}):
+                proc.stdin.write(json.dumps(cmd) + "\n")
+                proc.stdin.flush()
+                answers.append(json.loads(proc.stdout.readline()))
+            self.assertEqual([row.get("event") for row in answers], ["status", "aborted"])
+            self.assertEqual(answers[1].get("reason"), "test over")
+            self.assertEqual(proc.wait(timeout=30), 0)
+            self.assertEqual(proc.stdout.read(), "")              # the channel carried answers, and nothing else
+            self.assertIn("found in sys.modules", proc.stderr.read())
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+
+    def test_a_standing_drawer_answers_over_the_pipe_and_warns_only_in_its_log(self):
+        """serve's own reader against serve's own stand-in checkout: a turn's three commands, one standing worker.
+        What Commit 19 promised is that the module form answers exactly as the file form used to, and that runpy's
+        RuntimeWarning - which a module start of this package always produces - is filed in the job log instead of
+        riding the NDJSON pipe the turn is decided on."""
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5})
+        work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
+        worker = images_api.JitWorker(gen, {}, s, work)
+        worker.start()
+        try:
+            self.assertEqual((worker.healthy(timeout=30) or {}).get("event"), "status")
+            pre = npy(work / "h_pre-1.npy", 16)
+            self.assertTrue(worker.send({"cmd": "pre_evolve", "hidden_pre_path": str(pre), "prompt": "a girl"}))
+            self.assertEqual((worker.wait_for(("pre_evolve_ready",), 30) or {}).get("event"), "pre_evolve_ready")
+        finally:
+            worker.close()
+        events = [row["event"] for row in worker.seen]
+        self.assertEqual(events[:3], ["status", "pre_evolve_accepted", "pre_evolve_ready"])
+        self.assertTrue(all(isinstance(row, dict) for row in worker.seen))     # no warning row reached the queue
+        log = worker.log()
+        self.assertIn("pre_evolve_ready", log)
+        self.assertIn("found in sys.modules", log)
 
     def test_the_settings_a_job_carries_to_xmoe_rw(self):
         s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_state_dir": str(self.d / "rw")})
@@ -573,7 +666,14 @@ class SynthesisOverHttp(unittest.TestCase):
         one line per process it started, and STRATA_JIT_MOCK says how it behaves; all three reach it because JitWorker
         builds the child's environment out of os.environ.  What comes back reads the commands, and its .spawns reads
         the processes: that pair is how a test knows the turn was one conversation with one standing worker, rather
-        than something that merely ended with a picture."""
+        than something that merely ended with a picture.
+
+        The three names are held until the test ends, not only for the request.  The early half of a Think-parallel
+        turn opens its drawer on a thread of its own (images.py, _run), and that thread reaches popen whenever the
+        scheduler lets it - a moment after the answer has already gone back, the window shut, and the child left with
+        nothing to record into.  Reading the file then waits for lines that can never arrive.  Holding them is what
+        makes the recording true whenever the process starts; a second window in the same test still wins, because it
+        overwrites the names with files of its own."""
         fd, where = tempfile.mkstemp(prefix="calls-", suffix=".jsonl", dir=str(self.d))
         os.close(fd)
         fd, born = tempfile.mkstemp(prefix="spawns-", suffix=".jsonl", dir=str(self.d))
@@ -586,8 +686,23 @@ class SynthesisOverHttp(unittest.TestCase):
             return self.read_calls(where, want)
 
         commands.spawns = lambda want=0: self.read_calls(born, want)
-        with mock.patch.dict(os.environ, over):
-            yield commands
+        held = getattr(self, "_watch_held", None)
+        if held is None:
+            held = self._watch_held = {}
+            self.addCleanup(self._watch_release)
+        for name, value in over.items():
+            held.setdefault(name, os.environ.get(name))
+            os.environ[name] = value
+        yield commands
+
+    def _watch_release(self) -> None:
+        """Put the drawer's three names back the way the test found them, once the test is over."""
+        for name, value in (getattr(self, "_watch_held", None) or {}).items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        self._watch_held = {}
 
     @staticmethod
     def read_calls(where: str, want: int = 0) -> list:

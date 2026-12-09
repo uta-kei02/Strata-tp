@@ -1806,6 +1806,11 @@ def restore_session(svc) -> None:
 # talk about; the short name is what jit_worker_path / jit_python / jit_env read, so one place maps one to the other.
 JIT_PATH_KEYS = (("dir", "xmoe_rw_dir", "XMOE_RW_DIR"), ("python", "xmoe_rw_python", "XMOE_RW_PYTHON"),
                  ("state_dir", "xmoe_rw_state_dir", "XMOE_RW_STATE_DIR"))
+# The worker as python sees it: a module inside xmoe_rw, not a file to be run.  It lives in the package and reaches
+# its own siblings by relative import ("from ..jit_synthesis import ..."), which a file start cannot answer - it
+# dies with "attempted relative import with no known parent package" before it reads a word.  jit_env puts
+# <checkout>/src on PYTHONPATH so this spelling works from wherever the server happens to be running.
+JIT_MODULE = "xmoe_rw.workers.jit_image_worker"
 # how long each half of a synthesis turn may take, and what the spare card is asked to free.  Every one of these
 # can be set from the config (xmoe_rw_<name>) or the environment (XMOE_RW_<NAME>); none of them is a path.  The
 # first one is how long a worker may take to answer the status check that opens a turn: a checkout whose venv has
@@ -1931,7 +1936,12 @@ def jit_enabled(s: dict) -> bool:
 def jit_python(s: dict) -> list[str]:
     """The interpreter and the worker: a venv of its own when the config says so (xmoe_rw needs torch, this server
     does not), else the very python this server is running under."""
-    return [str(s.get("python") or sys.executable), str(jit_worker_path(s))]
+    return [str(s.get("python") or sys.executable), "-m", JIT_MODULE]
+
+
+def jit_src(s: dict) -> str:
+    """The import root of a checkout: what `-m` needs at the head of PYTHONPATH, and nothing else."""
+    return str(Path(s["dir"]) / "src")
 
 
 def jit_command(s: dict) -> list[str]:
@@ -1944,9 +1954,9 @@ def jit_env(cfg: dict, s: dict) -> dict:
     """The worker's environment: the card the root picked (worker_env), plus xmoe_rw's own src on the import path,
     so a checkout that nobody pip-installed still starts."""
     env = worker_env(cfg)
-    src = str(Path(s["dir"]) / "src")
-    prev = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = src + (os.pathsep + prev if prev else "")
+    src = jit_src(s)
+    kept = [p for p in str(env.get("PYTHONPATH") or "").split(os.pathsep) if p and p != src]
+    env["PYTHONPATH"] = os.pathsep.join([src] + kept)
     return env
 
 
@@ -2260,8 +2270,12 @@ class JitWorker:
             raise ImageJobFailed(f"the xmoe_rw synthesis log could not be opened ({self.log_path}): {e}") from e
         try:
             from serve import lifeline
+            # stderr goes to the log and never into the pipe: starting a module that the package already imported
+            # answers with runpy's RuntimeWarning, and torch writes plenty of its own to stderr.  Merged into stdout
+            # they would ride the NDJSON channel - parsed as nothing, echoed as noise, and in the way of the one
+            # reader that decides whether this turn gets a picture.
             self.proc = lifeline.popen(jit_command(self.s), "image", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, env=jit_env(self.cfg, self.s), cwd=str(self.work),
+                                       stderr=self._logf, env=jit_env(self.cfg, self.s), cwd=str(self.work),
                                        text=True, errors="replace", bufsize=1)
         except OSError as e:
             with contextlib.suppress(OSError):

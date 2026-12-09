@@ -1,8 +1,11 @@
 """A stand-in for xmoe_rw's synthesis worker (serve/test_images_jit.py).  It speaks the same NDJSON - pre_evolve /
 finalize_and_render / abort / status down stdin, one json event per line up, the same event names as
 xmoe_rw/src/xmoe_rw/workers/jit_image_worker.py - and writes the same small PNG finalize asks for, so a test can
-watch a whole Think-parallel synthesis turn without torch, a checkpoint or a card.  The test copies it to
-<checkout>/src/xmoe_rw/workers/jit_image_worker.py, so it imports nothing but the standard library.
+watch a whole Think-parallel synthesis turn without torch, a checkpoint or a card.  The test lays it inside a
+stand-in checkout at <checkout>/src/xmoe_rw/workers/jit_image_worker.py, beside the package's own __init__ files
+and a sibling module, and starts it as `python -m xmoe_rw.workers.jit_image_worker`: like the real worker it reaches
+that sibling by relative import, so nothing but the standard library is imported and the module form is the only
+form that starts.  A file start - the form serve used before Commit 19 - dies on that import instead.
 
 Every command it accepts carries the pid that accepted it, and STRATA_JIT_SPAWNS=<file> additionally records one
 json per process started - its pid, its place in the order they started, and which form it was given ("request" or
@@ -21,16 +24,18 @@ STRATA_JIT_MOCK=<json>, how the stand-in behaves:
                     own startup check has to catch, and the one thing waiting for a picture would not)
   no_png            finalize finishes without writing the picture
   sleep_pre=<s>     how long the grow takes, so a turn can be watched mid-Think
-  metrics=<obj>     the self-evolution figures, over the defaults below"""
-import hashlib
+  metrics=<obj>     the self-evolution figures, over the ones its sibling module carries"""
 import json
 import os
 import select
-import struct
 import sys
 import time
-import zlib
 from pathlib import Path
+
+# ... and the way the real worker reaches its own package: a sibling, by relative import.  The test's stand-in
+# checkout puts fake_jit_helper.py there under the name `helper`, which is the whole reason it must be started as
+# a module (jit_python) with <checkout>/src on PYTHONPATH (jit_env).
+from ..helper import FIGURES, png
 
 CALLS = "STRATA_JIT_CALLS"
 SPAWNS = "STRATA_JIT_SPAWNS"
@@ -39,25 +44,6 @@ MOCK = "STRATA_JIT_MOCK"
 # what this process has been asked to do so far, which is what a "status" answer reports: "new" until something was
 # asked, then growing / grown / rendered.  The real worker answers the same question from its own session.
 STATE = "new"
-
-# the figures a grown turn reports.  serve reads them off the "done" row and shows them beside the picture
-FIGURES = {"mode": "evolve", "clip_skipped": False, "teacher_blend": 0.35, "eval_cos": 0.9123, "rw_version": 3,
-           "cold_slots_used": 4, "stage_a1_sec": 1.23456, "stage_a2_sec": 0.54321, "stage_b_sec": 2.5,
-           "overlapped_with_think": True}
-
-
-def png(w: int, h: int, seed: int, text: str) -> bytes:
-    """The same 4x4 seed-coded picture the other drawing stand-ins write."""
-    digest = hashlib.sha256(f"{seed}|{w}x{h}|{text}".encode()).digest()
-    row = b"\x00" + digest[:3] * 4
-    raw = row * 4
-
-    def chunk(t, d):
-        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
-            + chunk(b"tEXt", f"parameters\x00{text}, Seed: {seed}, Size: {w}x{h}".encode("latin-1", "replace"))
-            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
 def settings() -> dict:
