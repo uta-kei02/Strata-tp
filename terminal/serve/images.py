@@ -1005,6 +1005,12 @@ class ImageGen:
         self.jit_ready = jit_enabled(self.jit)
         self.tap_probe = None
         self.seed_ask = None
+        # The one synthesis worker this server keeps standing between turns, when a background strategy asked for
+        # one (jit_hatch / jit_park).  Under "inline" - the strategy every settings file has meant so far - nothing
+        # is ever held here and a worker still ends with its turn.  The lock is what stops two requests that arrive
+        # in the same moment from both planting one; no close() is ever called under it.
+        self.jit_holder = None
+        self.jit_holder_lock = threading.Lock()
 
     def missing(self) -> list[str]:
         """The sd-cli files this config points at but that are not on disk (a startup warning, nothing more).  Empty
@@ -1266,24 +1272,45 @@ class ImageGen:
         work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
         tap = jit_tap_dir(self)
         worker = None
+        # Does this turn's strategy want its worker afterwards?  Only one that matures a fork between turns: "inline"
+        # has nothing left to learn once the picture is out, and its per-turn worker - this folder, gone with the
+        # harvest - is the shape every server has always had.
+        keep = jit_resident(jit_config(cfg, s, job))
+        out = work / "out.png"
         try:
             pre, post = probe(str(ck), job["prompt"], str(tap), s["cold"], s["taplayer"])
             if not pre or not pre.get("path"):
                 self.totals["failed"] += 1
                 raise ImageJobFailed("the vessel left no hidden states to grow from: this prompt reused its whole "
                                      "cache, so there was nothing to tap")
-            worker = JitWorker(self, cfg, s, work)
             try:
-                worker.start()
+                if keep:
+                    # the picture lands in the worker's own folder, not this one: the turn that finally closes that
+                    # worker is the one that deletes it, so the harvest reads the bytes and leaves the folder alone
+                    worker, _ = jit_hatch(self, cfg, s)
+                    out = worker.work / "out.png"
+                else:
+                    worker = JitWorker(self, cfg, s, work)
+                    worker.start()
             except ImageJobFailed as e:
                 # the one failure that never reaches the harvest: there is no log to read a reason out of, so the
                 # counter and the line are what a status page and an operator get for it, like every other runner
                 self.totals["failed"] += 1
                 self._say(f"image job failed: {e}")
                 raise
-            secs, log, why = self._jit_dialogue(worker, job, cfg, s, pre, post, work, cancel)
-            images = self._harvest(work, [work / "out.png"], secs, log, why, 0, job, cfg,
-                                   "the xmoe_rw synthesis worker")
+            secs, log, why = self._jit_dialogue(worker, job, cfg, s, pre, post, work, cancel, keep=keep, out=out)
+            try:
+                # the bytes first: the picture lives in the standing worker's own folder, and parking is what may
+                # take that folder away (a private worker ends here, a stale holder goes with it).  The harvest
+                # reads them before anything else gets the chance to leave.
+                images = self._harvest(work, [out], secs, log, why, 0, job, cfg,
+                                       "the xmoe_rw synthesis worker")
+            finally:
+                if keep and why is None and not worker.gone():
+                    # the picture is in hand: the worker goes back to standing (and keeps learning while it
+                    # stands), so this job's finally must not be the thing that hangs up on it
+                    jit_park(self, worker)
+                    worker = None
         except BaseException:
             self._sweep(work)
             raise
@@ -1294,7 +1321,8 @@ class ImageGen:
         return self._finished(images, job, cfg, secs, {"synthesis": jit_metrics(jit_last_row(log))})
 
     def _jit_dialogue(self, worker: JitWorker, job: dict, cfg: dict, s: dict, pre: dict, post: dict,
-                      work: Path, cancel: threading.Event | None) -> tuple[float, str, str | None]:
+                      work: Path, cancel: threading.Event | None, keep: bool = False,
+                      out: Path | None = None) -> tuple[float, str, str | None]:
         """Grow, then draw, the way xmoe_rw's worker wants them asked - and never raise for it.  A synthesis that
         could not grow may cost a picture and nothing else, so every way this ends comes back as (seconds, the
         worker's own log, why there is no picture) and the caller either reads the PNGs or reports the reason.
@@ -1304,7 +1332,12 @@ class ImageGen:
         accepted, frees CLIP and only then renders.  Waiting for "ready" here instead would be waiting for a word
         that only ever arrives from the worker's own watcher, and it would buy nothing: the same join happens
         inside finalize.  The worker is still standing when this returns - the caller's finally hangs up - and the
-        log is read here, because the job folder it lives in is what the harvest deletes."""
+        log is read here, because the job folder it lives in is what the harvest deletes.
+
+        `keep` says this worker outlives the turn - a background strategy - which changes two things and nothing
+        else: the fired experts get booked in xmoe_rw's learning pool before the grow starts, and the draw command
+        asks the worker to stay, so the idle window before the next request is spent maturing the fork instead of
+        starting a fresh interpreter.  `out` is where the picture of this turn belongs."""
         t0 = time.monotonic()
         self.progress = (0, job["steps"])
         why = None
@@ -1313,6 +1346,10 @@ class ImageGen:
                 why = ("the xmoe_rw synthesis worker died before it answered its status check" if worker.gone()
                        else f"the xmoe_rw synthesis worker did not answer its status check within "
                             f"{float(s['startup_timeout_s']):g} s")
+            if why is None and keep:
+                # Whose experts are these growing into?  Told to the ledger once, before the grow, and never a reason
+                # to lose a picture when the ledger says no
+                jit_fork_l2(self, worker, cfg, s, job, jit_fork_rows(pre))
             if why is None and worker.send(jit_row("pre_evolve", cfg, s, job,
                                                    hidden_pre_path=str(pre.get("path")),
                                                    cold_experts=pre.get("cold") or None,
@@ -1329,7 +1366,8 @@ class ImageGen:
                                                    negative_prompt=job.get("negative_prompt") or None,
                                                    width=job["width"], height=job["height"], steps=job["steps"],
                                                    cfg_scale=_scale_of(job, cfg), seed=job["seed"],
-                                                   out_png=str(work / "out.png"))):
+                                                   keep_open=True if keep else None,
+                                                   out_png=str(out if out is not None else work / "out.png"))):
                 why = self._jit_settled(worker.wait_for(("done",), float(s["timeout_s"]), cancel),
                                         worker, s, cancel, "drawing")
             elif why is None:
@@ -1819,7 +1857,11 @@ JIT_MODULE = "xmoe_rw.workers.jit_image_worker"
 # never going to arrive.
 JIT_DEFAULTS = {"idle_exit_s": 120.0, "timeout_s": 900.0, "demote_wait_s": 120.0, "tap_wait_s": 45.0,
                 "startup_timeout_s": 30.0, "cold": 8, "taplayer": None, "probe": True, "target_free_mib": 4000,
-                "per_try_s": 8.0, "ask_seeds": True, "worker_memory_max_mib": 12288}
+                "per_try_s": 8.0, "ask_seeds": True, "worker_memory_max_mib": 12288, "bg_grace_s": 0.0}
+# how long a worker that is about to leave may spend maturing its fork before it goes: xmoe_rw starts the learner
+# right after the picture is handed over, and pauses it at a chunk boundary when this window ends (the pause is what
+# writes the newest weights and ledger to SSD).  The plain per-turn path has no learner to give a window to, so 0 -
+# one chunk and done - is what it has always paid, and only a kept-open worker spends an idle window learning.
 # The ceiling a synthesis worker may reach before the kernel kills it, in MiB; 0 turns the guard off.  A worker that
 # fell back to the CPU once unfolded a 22 GiB FP32 UNet plus 13 GiB of swap and took the machine down with it - ssh,
 # the vessel, and every other app.  The same mistake inside a transient scope with MemoryMax and MemorySwapMax=0
@@ -1849,11 +1891,23 @@ JIT_CONFIG_FIELDS = frozenset({
     # and how many steps of no improvement before it stops giving up on it.  Left out, no settings file can reach
     # any of them - and the 6th-draw independence from CLIP is decided by exactly these numbers.
     "blend_curve", "stage_a2_budget_s", "stage_a2_target_cos", "stage_a2_max_steps",
-    "stage_a2_quality_patience"})
+    "stage_a2_quality_patience",
+    # and the five xmoe_rw's learning pool added: how a fork is matured relative to the picture ("inline" grows it
+    # inside the turn, which is what every settings file has meant so far; "background_after_clip" ships the first
+    # picture on the teacher's own conditioning and grows the fork afterwards; "silent_maturation" grows it before
+    # anybody asks), plus the four ceilings that later learner works under - its step count, its seconds, and the
+    # two cosines both of which must clear before a fork may graduate and CLIP may be dropped.  Left out here, no
+    # settings file and no environment name can reach any of them.
+    "evolve_strategy", "bg_evolve_max_steps", "bg_evolve_budget_s", "bg_evolve_target_cos",
+    "bg_evolve_target_pooled"})
 # ... and the keys that steer one request rather than configure it (the worker's own REQUEST_ONLY_KEYS).
+# "keep_open" is the one that changes what a finished turn means: on a closing command it retires the turn and
+# leaves the process, so the idle window before the next request is spent maturing the fork instead of loading a
+# fresh torch and a cold bank.  xmoe_rw's loop reads it and nothing else about it.
 JIT_REQUEST_KEYS = frozenset({"cmd", "hidden_pre_path", "h_post_path", "hidden_post_path", "tap_key",
                               "h_post_key", "bootstrap_prompts", "prompt", "negative_prompt", "reason",
-                              "threaded", "width", "height", "steps", "cfg_scale", "seed", "out_png"})
+                              "threaded", "width", "height", "steps", "cfg_scale", "seed", "out_png",
+                              "keep_open"})
 # an answer that means "the worker is finished with us", whichever of the three ways it happened: it said no, its
 # stdin closed, or its own idle timer went off.  wait_for takes one of these as soon as it sees it.
 _JIT_STOP_EVENTS = frozenset({"error", "eof", "idle_timeout"})
@@ -1862,6 +1916,28 @@ _JIT_STOP_EVENTS = frozenset({"error", "eof", "idle_timeout"})
 JIT_METRICS = ("synthesis_mode", "clip_skipped", "teacher_blend", "eval_cos", "rw_version", "cold_slots_used",
                "stage_a1_sec", "stage_a2_sec", "stage_b_sec", "overlapped_with_think")
 JIT_ROUNDED = {"teacher_blend": 3, "eval_cos": 3, "stage_a1_sec": 2, "stage_a2_sec": 2, "stage_b_sec": 2}
+# How a learning fork is matured relative to the picture that ships, in xmoe_rw's own three spellings.  "inline" is
+# the historical one - the distilling happens inside the turn - and it stays the default, because a settings file
+# that never names a strategy must keep sending exactly the NDJSON lines it sent before.  The other two never make
+# draw one wait for a student: the first picture leaves on the teacher's conditioning and the fork grows afterwards,
+# so "never worse than plain CLIP" stops being a hope and becomes the way the turn is built.
+JIT_STRATEGY_INLINE, JIT_STRATEGY_BACKGROUND = "inline", "background_after_clip"
+JIT_STRATEGY_SILENT = "silent_maturation"
+JIT_STRATEGIES = (JIT_STRATEGY_INLINE, JIT_STRATEGY_BACKGROUND, JIT_STRATEGY_SILENT)
+# The pool-side commands xmoe_rw answers with "<cmd>_ok" and never ends a turn with.  Their own request keys are not
+# configuration fields, and a draw command that carried one would reach JitSynthesisConfig and be refused as
+# unknown - so this permission is per command rather than global, and a mistake stays a mistake.
+JIT_POOL_COMMANDS = frozenset({"fork_l2", "meta_map", "pool_status", "bg_evolve_status", "linguistic_step"})
+JIT_POOL_KEYS = frozenset({"origin_key", "prefill_weight", "l1_promoted", "track", "seed_key", "nearest_fork_id",
+                           "top_k", "directives", "states", "fork_id", "train_steps"})
+# which track this server's forks belong to: the drawing one.  The language track is booked the same way by a
+# caller that has one, out of the same ledger.
+JIT_TRACK_GEN = "modality_gen"
+# how long one pool ask may take.  The ledger is a JSON file and one weight file per fork - no card, no torch - so
+# two seconds is already slow, and a worker that cannot answer that is not worth standing a picture behind.
+_JIT_POOL_ASK_S = 2.0
+# the lock a server without its own ImageGen fields falls back to, so the standing worker is still one question.
+_JIT_HOLDER_LOCK = threading.Lock()
 # the bootstrap pairs a first turn invents: at most this many, each of them a plausible tag line
 JIT_SEED_LIMIT, JIT_SEED_MIN, JIT_SEED_MAX = 6, 4, 200
 # Words that read like somebody wants a picture.  An english one has to stand alone as a word - not inside one
@@ -1925,6 +2001,20 @@ def _jit_num(cfg: dict, key: str, default, env: str = ""):
     return int(val) if isinstance(default, int) else val
 
 
+def _jit_strategy(cfg: dict) -> str:
+    """How this server matures a learning fork, as xmoe_rw spells it.  Unnamed it is "inline", which is what every
+    settings file written before the learning pool existed means, and what keeps the plain per-turn path byte for
+    byte the same.  "background_after_clip" and "silent_maturation" both let a worker stay standing between requests
+    and grow the fork there instead, so the first picture never waits for a student.  A name outside those three is
+    refused here, where the mistake names the settings, rather than three seconds later inside a worker that has
+    already loaded torch.  XMOE_RW_EVOLVE_STRATEGY sets it without a settings file at all."""
+    raw = _jit_text(cfg, "xmoe_rw_evolve_strategy", "XMOE_RW_EVOLVE_STRATEGY") or JIT_STRATEGY_INLINE
+    low = raw.strip().lower()
+    if low not in JIT_STRATEGIES:
+        raise ValueError(f'images "evolve_strategy" must be one of {", ".join(JIT_STRATEGIES)}, not {raw!r}')
+    return low
+
+
 def jit_settings(cfg: dict) -> dict:
     """What the synthesis backend of this server means: where the checkout is, which python runs it, where its RW
     state grows, how long each half of a turn may take, and how the spare card is asked to make room."""
@@ -1939,6 +2029,9 @@ def jit_settings(cfg: dict) -> dict:
     if mode not in ("all", "target"):
         raise ValueError(f'images "demote_mode" must be "all" or "target", not {mode!r}')
     s["demote_mode"] = mode
+    # how the learning fork is matured, decided once here rather than per turn: the config's
+    # "xmoe_rw_evolve_strategy" beats XMOE_RW_EVOLVE_STRATEGY beats "inline", which is every older settings file.
+    s["evolve_strategy"] = _jit_strategy(cfg)
     return s
 
 
@@ -1968,7 +2061,12 @@ def jit_command(s: dict) -> list[str]:
     """The resident form of a turn: NDJSON on stdin, and a self-timeout, so a worker that lost its server frees the
     card by itself instead of sitting on it until somebody notices.  In front of it, when the machine can and the
     settings did not say otherwise, the cgroup that keeps a runaway worker from taking the machine with it."""
-    return jit_memory_wrap(s) + jit_python(s) + ["--ndjson", "--idle-exit-s", f"{float(s['idle_exit_s']):g}"]
+    cmd = jit_memory_wrap(s) + jit_python(s) + ["--ndjson", "--idle-exit-s", f"{float(s['idle_exit_s']):g}"]
+    grace = float(s.get("bg_grace_s") or 0.0)
+    if grace > 0:
+        # only when a settings file asked for it: the line every server has always run stays that exact line
+        cmd += ["--bg-grace-s", f"{grace:g}"]
+    return cmd
 
 
 def jit_scope_ready() -> bool:
@@ -2084,7 +2182,19 @@ def jit_config(cfg: dict, s: dict, job: dict | None = None) -> dict:
     # keeps it: these are defaults, not overrides.
     out.setdefault("device", "auto")
     out.setdefault("teacher", "auto")
+    # and the strategy, said out loud for the same reason: xmoe_rw's own default is "inline", and a settings file
+    # that turned the background strategy on by an environment name has to reach the worker to mean anything.  A
+    # value that is not a name at all (a settings file that typed 0.5 where a strategy belongs) is passed through
+    # untouched - this function is a carrier, and the worker's own kind check is the one that says no.
+    out.setdefault("evolve_strategy", str(s.get("evolve_strategy") or JIT_STRATEGY_INLINE))
     return out
+
+
+def jit_resident(row_cfg: dict) -> bool:
+    """May a turn leave its worker standing between requests?  Only a background strategy.  "inline" does all of its
+    growing inside the turn, so a kept-open worker would sit on the card learning nothing and the plain shape - one
+    process per picture, gone when the picture is - is what it has always been and stays what it is."""
+    return str((row_cfg or {}).get("evolve_strategy") or JIT_STRATEGY_INLINE) != JIT_STRATEGY_INLINE
 
 
 def jit_row(cmd: str, cfg: dict, s: dict, job: dict | None = None, **over) -> dict:
@@ -2093,10 +2203,11 @@ def jit_row(cmd: str, cfg: dict, s: dict, job: dict | None = None, **over) -> di
     request: it is what tells the worker which checkpoint the browser picked, and a synthesis command sent without
     it asks xmoe_rw to draw from a folder."""
     row = {"cmd": str(cmd)}
+    pooling = str(cmd) in JIT_POOL_COMMANDS
     for k, v in {**jit_config(cfg, s, job), **over}.items():
         if k == "cmd" or v is None:
             continue
-        if k not in JIT_REQUEST_KEYS and k not in JIT_CONFIG_FIELDS:
+        if k not in JIT_REQUEST_KEYS and k not in JIT_CONFIG_FIELDS and not (pooling and k in JIT_POOL_KEYS):
             raise ImageRequestError(f"the xmoe_rw synthesis worker has no {k!r} to be told")
         row[k] = v
     return row
@@ -2355,7 +2466,9 @@ class JitWorker:
 
     The reader puts each json answer on a queue as well, so a turn can wait for "pre_evolve_ready" without holding
     anything, and keeps the log because that is the only copy of the numbers that outlives the turn.  Nothing here
-    imports torch: the worker is a separate process on purpose, and it dies with the turn."""
+    imports torch: the worker is a separate process on purpose.  It ends with the turn that made it, which is what
+    every settings file has meant so far; a background strategy may instead ask it to stay standing between turns
+    ("resident", below) and mature its fork in the idle window."""
 
     def __init__(self, gen: ImageGen, cfg: dict, s: dict, work: Path):
         self.gen, self.cfg, self.s, self.work = gen, cfg, s, work
@@ -2367,6 +2480,13 @@ class JitWorker:
         self.proc = None
         self._logf = None
         self._closed = False
+        # A worker that outlives its turn (a background strategy asked for it, see jit_hatch) is the server's, not
+        # the turn's: busy says a turn is speaking to it right now, and sweeps says this worker's own folder is the
+        # one to delete when it finally goes away.  Both default to the per-turn shape, where the caller made the
+        # folder, the caller's harvest deletes it, and close() ends everything this worker knows about.
+        self.resident = False
+        self.busy = False
+        self.sweeps = False
 
     def start(self) -> None:
         try:
@@ -2436,6 +2556,13 @@ class JitWorker:
         one apart, so a turn reports what actually happened instead of blaming the clock for a crashed torch."""
         return bool(self.eof) or (self.proc is not None and self.proc.poll() is not None)
 
+    def askable(self) -> bool:
+        """May somebody other than a turn ask this worker a question - a status check, the ledger?  Only a standing
+        worker that is idle and not being hung up on.  One reader thread owns its stdout and wait_for throws away
+        every answer it was not waiting for, so a status question asked in the middle of a draw would quietly eat
+        the turn's own "done" and leave that turn to time out holding a finished picture."""
+        return bool(self.resident) and not self.busy and not self._closed and not self.gone()
+
     def healthy(self, cancel: threading.Event | None = None, timeout: float | None = None) -> dict | None:
         """Ask the worker whether it is alive before asking it for anything.  "status" is what xmoe_rw's own loop
         answers with {"event": "status"}, and it changes nothing about a turn - with no session yet it just reports
@@ -2490,6 +2617,10 @@ class JitWorker:
         if self._logf is not None:
             with contextlib.suppress(OSError):
                 self._logf.close()
+        if self.sweeps:
+            # a per-turn worker's folder belongs to the job that made it (its harvest deletes it); a worker that
+            # outlived its turns owns this folder, and the turn that finally closes it is the one that tidies up
+            ImageGen._sweep(self.work)
 
     def log(self) -> str:
         """Everything the worker said, which is where a report reads its numbers back from."""
@@ -2497,6 +2628,195 @@ class JitWorker:
             return self.log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
+
+
+def jit_holder_lock(gen) -> threading.Lock:
+    """The lock around the one worker a server keeps standing between turns.  An ImageGen makes its own; asking a
+    bare object (a test double, a config that never built a generator) still gets a lock, so the helpers below never
+    have to know which they were handed."""
+    return getattr(gen, "jit_holder_lock", None) or _JIT_HOLDER_LOCK
+
+
+def jit_retire(worker) -> None:
+    """Take a worker down for good, folder and all.  Never under the holder lock: closing waits on the process, and
+    no turn may queue behind a torch interpreter that is on its way out."""
+    if worker is None:
+        return
+    with contextlib.suppress(Exception):
+        worker.close()
+
+
+def jit_hatch(gen, cfg: dict, s: dict) -> tuple:
+    """A worker for one turn, and whether the server keeps it afterwards.
+
+    A background strategy matures its fork between turns, so the process has to outlive the turn that started it:
+    the server keeps exactly one such worker, and the next request that arrives finds it already warm - no fresh
+    torch, no cold clone bank, and the idle window in between spent learning instead of loading.  A request that
+    finds the standing one busy starts a private one rather than queueing behind a draw it cannot interrupt, and a
+    request that finds it gone plants a new one in its place.  The picture lands in the worker's own folder, which
+    only that worker's final close() deletes - the turn's scratch is never the folder a resident worker works in.
+    -> (worker, adopted)"""
+    lock = jit_holder_lock(gen)
+    stale = None
+    with lock:
+        holder = getattr(gen, "jit_holder", None)
+        if holder is not None and (holder.gone() or holder._closed):
+            # it walked away between turns: its folder is still here, and it goes with it
+            stale, gen.jit_holder = holder, None
+        adopted = holder is not None and not holder.busy
+        if adopted:
+            holder.busy = True
+            worker = holder
+        else:
+            work = Path(tempfile.mkdtemp(prefix="jit-resident-", dir=str(gen.dir)))
+            fresh = JitWorker(gen, cfg, s, work)
+            fresh.resident, fresh.sweeps = True, True
+            try:
+                # started here, inside the lock: a turn that adopts this worker must never see one that is still
+                # coming into the world, and two turns asking at the same moment must not both plant one
+                fresh.start()
+            except BaseException:
+                fresh.close()
+                ImageGen._sweep(work)
+                raise
+            if holder is None:
+                gen.jit_holder = fresh        # nothing was standing: this one is the server's from now on
+            worker = fresh
+    jit_retire(stale)
+    return worker, adopted
+
+
+def jit_park(gen, worker) -> None:
+    """The turn is over and the worker is still standing: hand it back idle.  Whoever finds it next takes it over at
+    a step boundary (xmoe_rw's own yield_background), so a learner is never two writers into one manifest.  A worker
+    whose process went away takes its folder with it; a private one - the second request of the same moment - simply
+    ends, because the server already has somebody standing."""
+    lock = jit_holder_lock(gen)
+    with lock:
+        holder = getattr(gen, "jit_holder", None)
+        if worker.gone() or worker._closed:
+            if holder is worker:
+                gen.jit_holder = None
+            theirs, own = None, worker
+        elif holder is None or holder is worker:
+            worker.busy = False
+            gen.jit_holder = worker
+            theirs = own = None
+        elif holder.gone() or holder._closed:
+            worker.busy = False
+            gen.jit_holder = worker
+            theirs, own = holder, None
+        else:
+            theirs, own = None, worker         # somebody else is standing, and this turn asked about itself
+    jit_retire(theirs)
+    jit_retire(own)
+
+
+def jit_fork_rows(pre: dict) -> list:
+    """Which host experts this turn's prefill fired, as the pool wants them.
+
+    The engine's cold list is pairs ("layer:expert"), which is the row the pool calls an origin: L12/E88.  A future
+    engine may already name the richer facts - how hard the expert fired during prefill, whether its parent went
+    back to the 2080 Ti, which track it belongs to - and when it does they are carried through untouched.  With
+    nothing but the cold list every child is booked as a fired L2 slot whose parent has been promoted, which is
+    precisely what a cold slot is: the least-fired expert of a tier that is cycling."""
+    rows: list = []
+    seen: set = set()
+    forks = (pre or {}).get("forks")
+    if isinstance(forks, (list, tuple)):
+        for item in forks:
+            if not isinstance(item, dict):
+                continue
+            origin = str(item.get("origin_key") or "").strip()
+            if not origin or origin in seen:
+                continue
+            seen.add(origin)
+            rows.append({"origin_key": origin, "prefill_weight": item.get("prefill_weight", 0.0),
+                         "l1_promoted": bool(item.get("l1_promoted", True)),
+                         "track": str(item.get("track") or JIT_TRACK_GEN)})
+    if rows:
+        return rows
+    for layer, expert in parse_cold((pre or {}).get("cold")):
+        origin = f"L{layer}/E{expert}"
+        if origin in seen:
+            continue
+        seen.add(origin)
+        rows.append({"origin_key": origin, "prefill_weight": 0.0, "l1_promoted": True,
+                     "track": JIT_TRACK_GEN})
+    return rows
+
+
+def jit_fork_l2(gen, worker, cfg: dict, s: dict, job: dict, rows: list) -> list:
+    """Book this turn's fired experts in the learning pool, and never let it cost a picture.
+
+    The pool is xmoe_rw's ledger, not the vessel's: recording a child here is what lets a later draw come out of a
+    graduated fork with no CLIP at all.  It is also the least important part of a turn, so every way it can go wrong
+    - a worker that died, a checkout too old to know the command, a ledger on a full SSD - ends the asking and gets
+    one line in the log.  The draw goes on either way."""
+    out: list = []
+    for row in list(rows or []):
+        try:
+            if not worker.send(jit_row("fork_l2", cfg, s, job, **row)):
+                break
+            got = worker.wait_for(("fork_l2_ok",), _JIT_POOL_ASK_S)
+            if not isinstance(got, dict) or not got.get("ok"):
+                break
+            if isinstance(got.get("fork"), dict):
+                out.append(got["fork"])
+        except Exception as e:                                    # noqa: BLE001 - the ledger never costs a picture
+            gen._say(f"synthesis: the learning pool could not be told about this turn ({e})")
+            break
+    return out
+
+
+def jit_status(gen, ask: float = _JIT_POOL_ASK_S) -> dict:
+    """Where the synthesis half of this server stands, for an operator's page or a log line - never for the browser.
+
+    The strategy, whether a worker is keeping one alive between turns, what the post-draw learner got to, and the
+    fork ledger as it stands.  A standing worker has one reader and wait_for throws away every answer it was not
+    waiting for, so these questions are asked only while it is idle: ask it mid-draw and this page eats the turn's
+    own "done".  Nothing here raises and nothing here draws."""
+    s = dict(getattr(gen, "jit", None) or {})
+    strategy = str(s.get("evolve_strategy") or JIT_STRATEGY_INLINE)
+    out = {"ok": True, "enabled": bool(jit_enabled(s)), "strategy": strategy,
+           "keep_open": strategy != JIT_STRATEGY_INLINE, "resident": False, "alive": False, "pid": None,
+           "idle_exit_s": s.get("idle_exit_s"), "memory_max_mib": s.get("worker_memory_max_mib"),
+           "learner": None, "pool": None, "why": ""}
+    worker = None
+    with jit_holder_lock(gen):
+        holder = getattr(gen, "jit_holder", None)
+        if holder is not None and not (holder.gone() or holder._closed):
+            worker = holder
+    if worker is None:
+        out["why"] = ("no synthesis worker is standing" if out["keep_open"]
+                      else f'evolve_strategy "{JIT_STRATEGY_INLINE}" ends its worker with the turn')
+        if getattr(gen, "jit_holder", None) is not None:
+            jit_park(gen, gen.jit_holder)     # it went away between two asks: take the folder with it
+        return out
+    out["resident"] = True
+    out["alive"] = not worker.gone()
+    out["pid"] = getattr(worker.proc, "pid", None)
+    if not worker.askable():
+        out["why"] = "a turn is speaking to it right now"
+        return out
+    for cmd, key in (("bg_evolve_status", "learner"), ("pool_status", "pool")):
+        row = {"cmd": cmd}
+        if cmd == "pool_status" and s.get("state_dir"):
+            row["rw_state_dir"] = str(s["state_dir"])
+        try:
+            if not worker.send(row):
+                out["why"] = f"{cmd} found the worker gone"
+                break
+            got = worker.wait_for((cmd + "_ok",), max(0.5, float(ask)))
+            if isinstance(got, dict) and got.get("ok"):
+                out[key] = {k: v for k, v in got.items() if k != "event"}
+            else:
+                out["why"] = f"it never answered {cmd}"
+                break
+        except Exception as e:                                    # noqa: BLE001 - a status page never breaks a turn
+            out["why"] = f"{cmd} could not be asked: {e}"
+            break
+    return out
 
 
 # --------------------------------------------------------------------------------------- one synthesis turn
@@ -2633,9 +2953,20 @@ class JitTurn:
             step = _l2_demote_turn(self.svc, self.gen, self.job, jit_policy_cfg(self.cfg, self.s), self.cancel)
             step.__enter__()
             held = True
-            worker = JitWorker(self.gen, self.cfg, self.s, self.work)
-            worker.start()
+            keep = jit_resident(jit_config(self.cfg, self.s, self.job))
+            if keep:
+                # A background strategy grows its fork after the picture, so this turn hands the worker to the
+                # server instead of hanging up on it.  self.out moves into the worker's folder - self.work stays the
+                # turn's own scratch, which its finally still sweeps, and a folder a standing worker is learning in
+                # is never swept under it.
+                worker, _ = jit_hatch(self.gen, self.cfg, self.s)
+                self.out = worker.work / "out.png"
+            else:
+                worker = JitWorker(self.gen, self.cfg, self.s, self.work)
+                worker.start()
             self.state = "growing"
+            if keep:
+                jit_fork_l2(self.gen, worker, self.cfg, self.s, self.job, jit_fork_rows(self.pre))
             if not worker.send(jit_row("pre_evolve", self.cfg, self.s, self.job,
                                        hidden_pre_path=str((self.pre or {}).get("path")),
                                        prompt=self.job.get("prompt"),
@@ -2666,13 +2997,20 @@ class JitTurn:
                                        negative_prompt=self.job.get("negative_prompt") or None,
                                        width=self.job["width"], height=self.job["height"],
                                        steps=self.job["steps"], cfg_scale=_scale_of(self.job, self.cfg),
-                                       seed=self.job["seed"], out_png=str(self.out))):
+                                       seed=self.job["seed"], keep_open=True if keep else None,
+                                       out_png=str(self.out))):
                 self.state = "worker gone"
                 return
             row = worker.wait_for(("done", "error"), float(self.s["timeout_s"]), self.cancel)
             with self._lock:
                 self.state = "settled"
                 self.result = self._picture(row if isinstance(row, dict) else {})
+            if keep and (self.result or {}).get("url") and not worker.gone():
+                # The browser has its picture, so the worker goes back to standing - and the finally below hands the
+                # tier to the vessel right away, while xmoe_rw keeps maturing the fork inside the worker's own
+                # memory ceiling.  That is the whole trade: the answer and the card come back, the learning stays.
+                jit_park(self.gen, worker)
+                worker = None
         except Exception as e:                         # noqa: BLE001 - a broken turn still hands the tier back
             if worker is not None:
                 with contextlib.suppress(Exception):

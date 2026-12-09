@@ -190,6 +190,17 @@ def wait_tier_back(engine, seconds: float = 20.0) -> None:
     raise AssertionError(f"the L2 tier never came back: state={engine.state} asks={engine.asks}")
 
 
+def wait_gone(worker, seconds: float = 15.0) -> None:
+    """A standing worker that was told to hang up, and did.  Nothing here may leave a process behind: the folder it
+    draws into lives under the server's own store, and a worker that outlives the test outlives that folder too."""
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if worker.gone():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"the worker never went away: pid={getattr(worker.proc, 'pid', None)}")
+
+
 def probe_stub(gen: images_api.ImageGen, rows: int = 16):
     """The wiring _main gives a synthesis turn that has no rows of its own (images.tap_probe: one token of the
     picture's words through the live engine, which is what leaves a tap behind), installed by hand here - the HTTP
@@ -223,6 +234,17 @@ def xmoerw_config_kinds() -> set[str] | None:
     return None
 
 
+def deep_keys(node) -> set:
+    """Every key name anywhere inside a JSON-shaped payload.  The user-facing page is supposed to know nothing about
+    the pool, the strategy or the distillation, and the only clue it could ever be given is a key name - so this
+    walks a whole response and hands back the names, which a test then subtracts from the words it forbids."""
+    if isinstance(node, dict):
+        return set(node) | {found for value in node.values() for found in deep_keys(value)}
+    if isinstance(node, (list, tuple)):
+        return {found for item in node for found in deep_keys(item)}
+    return set()
+
+
 class Settings(unittest.TestCase):
     """What turns the synthesis backend on, what one command to xmoe_rw looks like, and what the tier is asked for.
     None of it hardcodes a path: an xmoe_rw checkout lives wherever its owner put it, and a server that names none
@@ -239,7 +261,12 @@ class Settings(unittest.TestCase):
         "max_pre_tap_tokens", "teacher_seed", "latent_side", "lr", "max_grad_norm", "skip_threshold",
         "quality_threshold", "blend_low", "blend_high", "clip_weight", "think_weight", "router_weight",
         "router_observe_rate", "decode_vae", "persist", "cold_experts", "teacher_kwargs", "blend_curve",
-        "stage_a2_budget_s", "stage_a2_target_cos", "stage_a2_max_steps", "stage_a2_quality_patience"})
+        "stage_a2_budget_s", "stage_a2_target_cos", "stage_a2_max_steps", "stage_a2_quality_patience",
+        # and the five that decide how a learning pool is used: whether the picture goes out on the teacher
+        # while the pool matures behind it, and how long that maturing may run and must reach.  "evolve_strategy"
+        # is a name, not a number, so a twin of the table is the only place a renamed strategy can be caught.
+        "evolve_strategy", "bg_evolve_max_steps", "bg_evolve_budget_s", "bg_evolve_target_cos",
+        "bg_evolve_target_pooled"})
     # the front of a guarded command: a transient systemd scope, which execs the worker as this very process
     GUARD = ["systemd-run", "--user", "--scope", "--quiet"]
 
@@ -267,13 +294,17 @@ class Settings(unittest.TestCase):
 
     def test_the_backend_exists_only_when_the_worker_is_really_in_the_checkout(self):
         self.assertTrue(images_api.jit_enabled(images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})))
-        for cfg in ({}, {"xmoe_rw_dir": str(self.d / "no-checkout")}):
-            with self.subTest(cfg=cfg):
-                self.assertFalse(images_api.jit_enabled(images_api.jit_settings(cfg)))
-        # the page only ever gets offered what this server can actually run
-        bare = images_api.ImageGen(browse_cfg(self.d))
+        # a machine that keeps an xmoe_rw somewhere really exists, so the environment is closed here: "a server
+        # that names no checkout has no such backend" must be true on that machine too, not only on a bare runner
+        away = {"XMOE_RW_DIR": "", "XMOE_RW_PYTHON": "", "XMOE_RW_STATE_DIR": ""}
+        with mock.patch.dict(os.environ, away):
+            for cfg in ({}, {"xmoe_rw_dir": str(self.d / "no-checkout")}):
+                with self.subTest(cfg=cfg):
+                    self.assertFalse(images_api.jit_enabled(images_api.jit_settings(cfg)))
+            # the page only ever gets offered what this server can actually run
+            bare = images_api.ImageGen(browse_cfg(self.d))
+            self.assertNotIn(images_api.JIT_RUNNER, bare.status()["backends"])
         grown = images_api.ImageGen(jit_cfg(self.d))
-        self.assertNotIn(images_api.JIT_RUNNER, bare.status()["backends"])
         self.assertIn(images_api.JIT_RUNNER, grown.status()["backends"])
 
     def test_a_number_stays_the_kind_it_was_given(self):
@@ -384,9 +415,11 @@ class Settings(unittest.TestCase):
         row = images_api.jit_row("pre_evolve", {"xmoe_rw_config": {"evolve_steps": 8}}, s,
                                  hidden_pre_path="/x/h_pre-1.npy", prompt="a girl", cold_experts=None,
                                  bootstrap_prompts=[], threaded=True)
+        # a command always says which strategy it means, so the worker never has to guess from a settings file it
+        # cannot read: the default "inline" is the whole of the old behaviour, one extra name on the wire
         self.assertEqual(row, {"cmd": "pre_evolve", "evolve_steps": 8, "hidden_pre_path": "/x/h_pre-1.npy",
-                               "device": "auto", "prompt": "a girl", "bootstrap_prompts": [], "threaded": True,
-                               "teacher": "auto"})
+                               "device": "auto", "evolve_strategy": "inline", "prompt": "a girl",
+                               "bootstrap_prompts": [], "threaded": True, "teacher": "auto"})
         with self.assertRaises(images_api.ImageRequestError) as got:
             images_api.jit_row("pre_evolve", {}, s, hiden_pre_path="/x/h_pre-1.npy")
         self.assertIn("hiden_pre_path", str(got.exception))
@@ -737,6 +770,238 @@ class Settings(unittest.TestCase):
         self.assertFalse(tap.exists())
 
 
+    # ---------------------------------------------------------------------- how a fork gets matured
+    def test_the_strategy_is_named_once_and_defaults_to_inline(self):
+        """Which of xmoe_rw's three maturations this server asks for.  Unnamed it is "inline", because a settings
+        file written before the learning pool existed must go on sending exactly the lines it always sent; the two
+        background spellings are what let a worker stay standing and learn in the window between requests.  The
+        config beats the environment beats the default, and a name outside the three is refused here - where the
+        mistake names the settings - rather than inside a worker that has already paid for a torch."""
+        self.assertEqual(images_api.jit_settings({})["evolve_strategy"], images_api.JIT_STRATEGY_INLINE)
+        picked = images_api.jit_settings({"xmoe_rw_evolve_strategy": " Background_After_Clip "})
+        self.assertEqual(picked["evolve_strategy"], images_api.JIT_STRATEGY_BACKGROUND)
+        with mock.patch.dict(os.environ, {"XMOE_RW_EVOLVE_STRATEGY": "silent_maturation"}):
+            self.assertEqual(images_api.jit_settings({})["evolve_strategy"], images_api.JIT_STRATEGY_SILENT)
+            self.assertEqual(images_api.jit_settings({"xmoe_rw_evolve_strategy": "inline"})["evolve_strategy"],
+                             images_api.JIT_STRATEGY_INLINE)
+        for bad in ("clip_free", "background", "auto"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as got:
+                images_api.jit_settings({"xmoe_rw_evolve_strategy": bad})
+            self.assertIn('evolve_strategy" must be one of', str(got.exception))
+        self.assertIs(images_api.jit_resident({}), False)
+        for name, resident in ((images_api.JIT_STRATEGY_INLINE, False),
+                               (images_api.JIT_STRATEGY_BACKGROUND, True),
+                               (images_api.JIT_STRATEGY_SILENT, True)):
+            with self.subTest(name=name):
+                s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_evolve_strategy": name})
+                self.assertIs(images_api.jit_resident({"evolve_strategy": name}), resident)
+                row = images_api.jit_config({"xmoe_rw_config": {"evolve_steps": 4}}, s)
+                self.assertEqual(row["evolve_strategy"], name)
+                self.assertIs(images_api.jit_resident(row), resident)
+        # a settings file that named the strategy itself beats the one this server would have injected, and one that
+        # named something which is not a name at all travels untouched: this is a carrier, and xmoe_rw's own kind
+        # check is the referee, so a mistake there still reaches the caller as the worker's own refusal
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})
+        self.assertEqual(images_api.jit_config({"xmoe_rw_config": {"evolve_strategy": "silent_maturation"}}, s)
+                         ["evolve_strategy"], "silent_maturation")
+        odd = {"xmoe_rw_config": {"evolve_strategy": 0.5}}
+        self.assertEqual(images_api.jit_config(odd, s)["evolve_strategy"], 0.5)
+        self.assertEqual(images_api.jit_row("pre_evolve", odd, s, hidden_pre_path="/x/h_pre-1.npy")
+                         ["evolve_strategy"], 0.5)
+
+    def test_the_learning_window_a_standing_worker_may_use_is_asked_by_name(self):
+        """How long a kept-open worker may go on maturing its fork after the picture went out.  By default the
+        command line never mentions it: the plain per-turn worker has no learner to hand a window to, so one chunk
+        and done is what it has always paid.  Only a settings file that asks gets the flag, which is what keeps the
+        line every server has run so far that exact line."""
+        base = [sys.executable, "-m", images_api.JIT_MODULE, "--ndjson", "--idle-exit-s", "120"]
+        off = {"xmoe_rw_dir": str(self.checkout), "xmoe_rw_worker_memory_max_mib": 0}
+        s = images_api.jit_settings(dict(off))
+        self.assertEqual(s["bg_grace_s"], 0.0)
+        self.assertEqual(images_api.jit_command(s), base)
+        s = images_api.jit_settings(dict(off, xmoe_rw_bg_grace_s=2.5))
+        self.assertEqual(images_api.jit_command(s), base + ["--bg-grace-s", "2.5"])
+        with mock.patch.dict(os.environ, {"XMOE_RW_BG_GRACE_S": "20"}):
+            s = images_api.jit_settings(dict(off))
+            self.assertEqual(s["bg_grace_s"], 20.0)
+            self.assertEqual(images_api.jit_command(s), base + ["--bg-grace-s", "20"])
+        with self.assertRaises(ValueError) as got:
+            images_api.jit_settings({"xmoe_rw_bg_grace_s": "later"})
+        self.assertIn("bg_grace_s", str(got.exception))
+
+    def test_a_pool_command_carries_the_pool_keys_and_a_draw_command_refuses_them(self):
+        """The pool keys belong to the pool commands.  "origin_key" means nothing to "pre_evolve" and would reach
+        xmoe_rw's own config as an unknown field, so the permission is per command rather than global: one mistyped
+        key stays one mistake instead of turning into a draw that was refused for a reason nobody expected."""
+        with mock.patch.dict(os.environ, {"XMOE_RW_EVOLVE_STRATEGY": ""}):
+            s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout),
+                                         "xmoe_rw_state_dir": str(self.d / "rw")})
+            job = {"model_path": "/models/illustrious.safetensors"}
+            row = images_api.jit_row("fork_l2", {}, s, job=job, origin_key="L12/E88", prefill_weight=0.4,
+                                     l1_promoted=True, track=images_api.JIT_TRACK_GEN)
+            self.assertEqual(row, {"cmd": "fork_l2", "rw_state_dir": str(self.d / "rw"),
+                                   "checkpoint": "/models/illustrious.safetensors", "device": "auto",
+                                   "teacher": "auto", "evolve_strategy": "inline", "origin_key": "L12/E88",
+                                   "prefill_weight": 0.4, "l1_promoted": True, "track": "modality_gen"})
+            for cmd in ("pre_evolve", "finalize_and_render", "abort"):
+                with self.subTest(cmd=cmd), self.assertRaises(images_api.ImageRequestError) as got:
+                    images_api.jit_row(cmd, {}, s, job=job, hidden_pre_path="/x/h_pre-1.npy", top_k=4)
+                self.assertIn("top_k", str(got.exception))
+            for cmd, over in (("meta_map", {"top_k": 4}), ("pool_status", {}), ("bg_evolve_status", {}),
+                              ("linguistic_step", {"track": "linguistic_rw",
+                                                   "h_post_path": "/x/h_post-1.npy"})):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(images_api.jit_row(cmd, {}, s, job=job, **over)["cmd"], cmd)
+            self.assertIs(images_api.jit_row("finalize_and_render", {}, s, job=job, keep_open=True)
+                          ["keep_open"], True)
+            self.assertNotIn("keep_open", images_api.jit_row("finalize_and_render", {}, s, job=job))
+
+    def test_the_fired_experts_become_pool_origins_whichever_way_the_engine_names_them(self):
+        """Who this turn's children were cloned from.  Today the engine names cold slots as "layer:expert" pairs;
+        when it learns to say how hard one fired during prefill, whether its parent went back to the 2080 Ti and
+        which track it belongs to, those facts are carried through untouched and beat the cold list.  Both spellings
+        of the cold list mean the same thing, and no turn may depend on which one a line happened to use."""
+        for cold in ([[3, 12], [7, 900]], "3:12,7:900"):
+            with self.subTest(cold=cold):
+                rows = images_api.jit_fork_rows({"cold": cold})
+                self.assertEqual([row["origin_key"] for row in rows], ["L3/E12", "L7/E900"])
+                self.assertEqual([row["l1_promoted"] for row in rows], [True, True])
+                self.assertEqual([row["track"] for row in rows], [images_api.JIT_TRACK_GEN] * 2)
+                self.assertEqual([row["prefill_weight"] for row in rows], [0.0, 0.0])
+        rich = {"cold": [[3, 12]], "forks": [{"origin_key": "L9/E77", "prefill_weight": 0.75,
+                                              "l1_promoted": False, "track": "linguistic_rw"},
+                                             {"origin_key": "L9/E77"}, {"origin_key": "  "}, "not-a-fork"]}
+        rows = images_api.jit_fork_rows(rich)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0], {"origin_key": "L9/E77", "prefill_weight": 0.75, "l1_promoted": False,
+                                   "track": "linguistic_rw"})
+        self.assertEqual(images_api.jit_fork_rows({}), [])
+        self.assertEqual(images_api.jit_fork_rows(None), [])
+
+    def test_a_server_with_no_standing_worker_says_which_half_is_missing(self):
+        """The operator's view, before anybody has drawn.  A server with no checkout, a server whose strategy ends
+        its worker with the turn, and a server that wanted a standing worker and has none are three different
+        answers - and none of them is an exception, because this page is read while the vessel is answering."""
+        quiet = images_api.jit_status(images_api.ImageGen(browse_cfg(self.d)))
+        self.assertEqual((quiet["ok"], quiet["enabled"], quiet["strategy"], quiet["keep_open"], quiet["resident"],
+                          quiet["learner"], quiet["pool"]), (True, False, "inline", False, False, None, None))
+        plain = images_api.jit_status(images_api.ImageGen(jit_cfg(self.d)))
+        self.assertEqual((plain["enabled"], plain["keep_open"], plain["resident"]), (True, False, False))
+        self.assertEqual(plain["why"], f'evolve_strategy "{images_api.JIT_STRATEGY_INLINE}" ends its worker '
+                                       'with the turn')
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        waiting = images_api.jit_status(images_api.ImageGen(cfg))
+        self.assertTrue(waiting["keep_open"])
+        self.assertEqual(waiting["why"], "no synthesis worker is standing")
+        self.assertEqual((waiting["idle_exit_s"], waiting["memory_max_mib"]), (20, 0))
+
+    def test_a_standing_worker_is_adopted_handed_back_and_taken_down_for_good(self):
+        """The life of the one worker a server keeps between turns, with a real process in front of it.  It is
+        planted once, handed back idle, adopted by the next request that finds it free, and taken down for good by
+        whoever asks; the folder it draws into belongs to it, so it goes when it does - and never before."""
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 60,
+                                     "xmoe_rw_worker_memory_max_mib": 0})
+        first, adopted = images_api.jit_hatch(gen, {}, s)
+        self.addCleanup(images_api.jit_retire, first)
+        self.assertIs(adopted, False)
+        self.assertIs(gen.jit_holder, first)
+        self.assertTrue(first.resident and first.sweeps)
+        self.assertTrue(Path(first.work).name.startswith("jit-resident-"))
+        self.assertEqual(Path(first.work).parent, Path(gen.dir))
+        self.assertEqual((first.healthy(timeout=30) or {}).get("event"), "status")
+        images_api.jit_park(gen, first)
+        self.assertIs(gen.jit_holder, first)
+        self.assertIs(first.busy, False)
+        self.assertTrue(Path(first.work).is_dir())
+        again, adopted = images_api.jit_hatch(gen, {}, s)
+        self.assertIs(adopted, True)
+        self.assertIs(again, first)
+        # a request that arrives while the standing one is drawing does not queue behind a grow it cannot
+        # interrupt: it plants a private worker, and hands that one straight back, because the server already has
+        # somebody warm - and the private one takes its own folder with it, leaving the standing one untouched
+        first.busy = True
+        second, adopted = images_api.jit_hatch(gen, {}, s)
+        self.assertIs(adopted, False)
+        self.assertIsNot(second, first)
+        self.assertIs(gen.jit_holder, first)
+        images_api.jit_park(gen, second)
+        wait_gone(second)
+        self.assertFalse(Path(second.work).exists())
+        self.assertIs(gen.jit_holder, first)
+        self.assertTrue(Path(first.work).is_dir())
+        images_api.jit_park(gen, first)
+        images_api.jit_retire(gen.jit_holder)
+        gen.jit_holder = None
+        wait_gone(first)
+        self.assertFalse(Path(first.work).exists())
+
+    def test_the_ledger_answers_and_refuses_a_ledger_with_nowhere_to_live(self):
+        """The pool side of the wire, against a real process.  Five commands, each answered with "<cmd>_ok" and
+        none of them ending the turn; and the same five refused, in xmoe_rw's own words, when neither the request
+        nor the environment says where the ledger lives.  A refusal leaves the worker standing: losing a booking is
+        one line in the log, and a picture that still came out is worth more than a ledger that did not."""
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_worker_memory_max_mib": 0})
+        state = self.d / "rw-ledger"
+        work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
+        worker = images_api.JitWorker(gen, {}, s, work)
+        worker.start()
+        self.addCleanup(worker.close)
+        self.assertEqual((worker.healthy(timeout=30) or {}).get("event"), "status")
+        asked = [{"cmd": "fork_l2", "rw_state_dir": str(state), "origin_key": "L12/E88", "prefill_weight": 0.4,
+                  "l1_promoted": True, "track": "modality_gen"},
+                 {"cmd": "pool_status", "rw_state_dir": str(state)},
+                 {"cmd": "bg_evolve_status"},
+                 {"cmd": "meta_map", "rw_state_dir": str(state), "top_k": 2},
+                 {"cmd": "linguistic_step", "rw_state_dir": str(state), "track": "linguistic_rw",
+                  "h_post_path": str(npy(work / "h_post-1.npy", 1))}]
+        got = {}
+        for row in asked:
+            cmd = row["cmd"]
+            self.assertTrue(worker.send(row), cmd)
+            got[cmd] = worker.wait_for((cmd + "_ok",), 30) or {}
+            self.assertTrue(got[cmd].get("ok"), got[cmd])
+        self.assertEqual(got["fork_l2"]["fork"], {**got["fork_l2"]["fork"], "fork_id": "F00001"})
+        self.assertEqual((got["fork_l2"]["fork"]["fork_id"], got["fork_l2"]["fork"]["origin_key"],
+                          got["fork_l2"]["fork"]["l1_promoted"], got["fork_l2"]["fork"]["track"],
+                          got["fork_l2"]["fork"]["state"]),
+                         ("F00001", "L12/E88", True, "modality_gen", "maturing"))
+        self.assertEqual(got["fork_l2"]["manifest"], str(state / "pool_manifest.json"))
+        self.assertEqual(got["pool_status"]["pool"]["live"], 1)
+        self.assertEqual([rec["origin_key"] for rec in got["pool_status"]["forks_by_track"]["modality_gen"]],
+                         ["L12/E88"])
+        self.assertEqual(got["pool_status"]["forks_by_track"]["linguistic_rw"], [])
+        learner = got["bg_evolve_status"]
+        self.assertEqual((learner["state"], learner["strategy"]), ("new", "background_after_clip"))
+        self.assertNotIn("graduated", learner)
+        self.assertEqual([c["origin_key"] for c in got["meta_map"]["candidates"]], ["L12/E88"])
+        self.assertLessEqual(len(got["meta_map"]["candidates"]), 2)
+        self.assertEqual(got["linguistic_step"]["fork"]["track"], "linguistic_rw")
+        self.assertEqual(got["linguistic_step"]["linguistic"]["alpha"], 0.0)
+        # the same five with nowhere to keep their ledger.  The directory is checked before the request itself, so
+        # a caller that forgot rw_state_dir learns that first - and the worker stays alive to be asked again
+        dry = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
+        with mock.patch.dict(os.environ, {"XMOE_RW_STATE_DIR": ""}):
+            nobody = images_api.JitWorker(gen, {}, s, dry)
+            nobody.start()
+        self.addCleanup(nobody.close)
+        self.assertEqual((nobody.healthy(timeout=30) or {}).get("event"), "status")
+        for cmd, over in (("fork_l2", {"origin_key": "L3/E12"}), ("pool_status", {}), ("meta_map", {}),
+                          ("linguistic_step", {"track": "linguistic_rw",
+                                               "h_post_path": str(npy(dry / "h_post-1.npy", 1))})):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(nobody.send(dict(over, cmd=cmd)))
+                refused = nobody.wait_for(("error",), 30) or {}
+                self.assertEqual(refused.get("event"), "error")
+                self.assertEqual(refused.get("cmd"), cmd)
+                self.assertIn("rw_state_dir", refused["error"])
+            self.assertIs(nobody.gone(), False)
+        self.assertTrue(nobody.send({"cmd": "bg_evolve_status"}))
+        self.assertTrue((nobody.wait_for(("bg_evolve_status_ok",), 30) or {}).get("ok"))
+
+
 class TapLatch(unittest.TestCase):
     """Which of several taps one turn keeps.  A turn with tools answers twice on one request - the first block of
     rows is what the user's own prompt left, the newest is what ended the answer - and growing from the second
@@ -832,7 +1097,18 @@ class SynthesisOverHttp(unittest.TestCase):
         self.httpd = None
         self.start()
 
+    def retire_drawer(self) -> None:
+        """A worker the server left standing is the server's to hang up on.  Tests play that part before teardown:
+        a resident process survives the folder it was drawing into, and the next request must not adopt a worker
+        whose job folder the last test has already taken away."""
+        gen = getattr(getattr(self, "svc", None), "images", None)
+        holder = getattr(gen, "jit_holder", None)
+        if holder is not None:
+            images_api.jit_retire(holder)
+            gen.jit_holder = None
+
     def tearDown(self):
+        self.retire_drawer()
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -841,6 +1117,7 @@ class SynthesisOverHttp(unittest.TestCase):
     def start(self, cfg=None, script=None, engine=None):
         """A server to talk to.  Several cases need a second setup - another verdict, another engine - and the
         first server must be off before the next one answers, or its threads outlive the folder they draw into."""
+        self.retire_drawer()
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -1287,17 +1564,220 @@ class SynthesisOverHttp(unittest.TestCase):
         self.assert_tier_back(1)
 
     def test_a_server_that_offers_no_synthesis_backend_answers_as_it_always_did(self):
-        self.start(cfg=browse_cfg(self.d))               # folders, but no xmoe_rw checkout: no synthesis at all
-        status, raw = self.get("/v1/status")
+        # the same claim with the environment closed: this machine may well keep an xmoe_rw, and a
+        # server that names none must still answer exactly as it did before Commit 16 ever existed
+        away = {"XMOE_RW_DIR": "", "XMOE_RW_PYTHON": "", "XMOE_RW_STATE_DIR": ""}
+        with mock.patch.dict(os.environ, away):
+            self.start(cfg=browse_cfg(self.d))               # folders, but no xmoe_rw checkout: no synthesis at all
+            status, raw = self.get("/v1/status")
+            self.assertEqual(status, 200)
+            self.assertNotIn(images_api.JIT_RUNNER, json.loads(raw)["image_generation"]["backends"])
+            status, out = self.post(IMAGES, {"prompt": "a girl", "model": CKPT,
+                                             "backend": images_api.JIT_RUNNER})
+            self.assertEqual(status, 500, out)
+            self.assertIn("xmoe_rw_dir", out["error"]["message"])
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+            self.assertEqual(status, 200, out)
+            self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
+            self.assertIs(out["strata_image"]["draw"], False)
+            self.assertIn("xmoe_rw_dir", out["strata_image"]["error"])
+            self.assertEqual(self.engine.asks, [])            # and the spare card never heard a word about it
+
+    # ---------------------------------------------- the learner that keeps working after the picture went out
+    def test_a_background_turn_hands_the_card_back_and_keeps_learning_behind_it(self):
+        """First the picture, then the learning - and one standing drawer for both.
+
+        "background_after_clip" is the strategy that promises never to make anybody wait for a student: the first
+        draw leaves on the teacher's conditioning, the L2 tier steps back up the moment the bytes are in hand, and
+        the idle window between two requests is spent maturing the fork inside the worker that stayed behind.
+        Watched here off the wire rather than off a thread - one process for both turns, the pool booked before the
+        grow, the draw asking to keep the drawer, and every row of the second turn carrying the step it was handed
+        the weights at.  Nothing in it waits for the learner: the answer, the picture and the card all come back
+        while it is still running."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        self.start(cfg=cfg, script=[ANSWER, DRAWN, ANSWER, DRAWN])
+        with self.watched() as calls:
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+            self.assertEqual(status, 200, out)
+            self.assertTrue(out["strata_image"]["draw"], out["strata_image"])
+            self.assert_tier_back(1)                     # the vessel has its card back, and the learner did not
+            rows = calls(4)
+            self.assertEqual([r["cmd"] for r in rows],
+                             ["fork_l2", "fork_l2", "pre_evolve", "finalize_and_render"], rows)
+            self.assertEqual([r["origin_key"] for r in rows[:2]], ["L3/E12", "L7/E900"], rows)
+            self.assertEqual({r["track"] for r in rows[:2]}, {images_api.JIT_TRACK_GEN}, rows)
+            self.assertIs(rows[-1]["keep_open"], True, rows[-1])
+            self.assertTrue(rows[0]["checkpoint"], "the pool was told from a real checkpoint, not an empty string")
+            self.assertEqual(rows[0]["checkpoint"], rows[-1]["checkpoint"], rows)
+            self.assertFalse(any("_yielded_at" in r for r in rows),
+                             "nothing was maturing yet, so the first turn had nothing to be handed back")
+            born = calls.spawns(1)
+            self.assertEqual([r["form"] for r in born], ["ndjson"], born)
+            first_pid = born[0]["pid"]
+            holder = self.svc.images.jit_holder
+            self.assertIsNotNone(holder, "the drawer went back to the server, it did not hang up")
+            self.assertFalse(holder.gone(), holder)
+
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts(seed=9)))
+            self.assertEqual(status, 200, out)
+            self.assertTrue(out["strata_image"]["draw"], out["strata_image"])
+            rows = calls(8)
+            self.assertEqual(len(calls.spawns(1)), 1, "the second turn found the drawer it wanted already warm")
+            self.assertEqual({r["_pid"] for r in rows[4:]}, {first_pid}, rows[4:])
+            for row in rows[4:]:
+                self.assertIsInstance(row.get("_yielded_at"), int,
+                                     "the learner was still running, and every command had to wait for its step")
+            self.assert_tier_back(2)
+        self.assertEqual(self.svc.images.totals["images"], 0)   # a chat picture is still not an image job
+
+    def test_a_graduated_fork_draws_the_next_picture_with_no_teacher_at_all(self):
+        """The whole point of the background learner: the second picture needs no CLIP.
+
+        The stand-in steps its learner once per status ask - xmoe_rw's runs on its own thread, and asking is all
+        serve can do - so the gate is a fact a test can reach instead of a race against the machine.  Both cosines
+        clearing is what opens it: the first picture comes out with a teacher, the learner graduates, and the
+        second comes out direct_clip_free / clip_skipped / teacher_blend 0.0 from the very same process."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        self.start(cfg=cfg)
+        probe_stub(self.svc.images)
+        wanted = ("synthesis_mode", "clip_skipped", "teacher_blend")
+        with self.watched() as calls:
+            status, out = self.post(IMAGES, self.body())
+            self.assertEqual(status, 200, out)
+            self.assertEqual({k: out["strata"]["synthesis"][k] for k in wanted},
+                             {"synthesis_mode": "evolve", "clip_skipped": False, "teacher_blend": 0.35}, out)
+            rows = calls(4)
+            self.assertEqual([r["cmd"] for r in rows],
+                             ["status", "fork_l2", "pre_evolve", "finalize_and_render"], rows)
+            self.assertEqual(rows[1]["rw_state_dir"], str(self.d / "rw-state"),
+                             "the ledger has to be told where the ledger lives")
+            self.assertIsNotNone(self.svc.images.jit_holder)
+
+            st, until = {}, time.monotonic() + 15.0
+            while time.monotonic() < until:
+                st = self.svc.jit_status()
+                if (st.get("learner") or {}).get("state") == "graduated":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((st.get("learner") or {}).get("state"), "graduated", st)
+            self.assertEqual((st.get("pool") or {}).get("pool", {}).get("tracks", {})
+                             .get(images_api.JIT_TRACK_GEN, {}).get("gated_active"), 1, st)
+
+            status, out = self.post(IMAGES, self.body(seed=11))
+            self.assertEqual(status, 200, out)
+            self.assertEqual({k: out["strata"]["synthesis"][k] for k in wanted},
+                             {"synthesis_mode": "direct_clip_free", "clip_skipped": True,
+                              "teacher_blend": 0.0}, out)
+            self.assertEqual(out["data"][0]["b64_json"], base64.b64encode(
+                fake_jit.png(832, 1216, 11, "a girl reading a book")).decode())
+            self.assertEqual(len(calls.spawns(1)), 1, "one drawer for both pictures, and no fresh torch")
+            self.assert_tier_back(2)
+
+    def test_the_operators_page_shows_the_strategy_the_learner_and_the_fork_ledger(self):
+        """GET /v1/jit/status, the one place any of this may be seen.
+
+        Nothing in the browser asks for it: it is for whoever runs the card, and for a log line.  One picture
+        first, then the page - the strategy it names, the standing worker it found, and xmoe_rw's own ledger
+        underneath, asked while the drawer was idle rather than in the middle of somebody's draw."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        self.start(cfg=cfg)
+        with self.watched() as calls:
+            status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+            self.assertEqual(status, 200, out)
+            self.assert_tier_back(1)
+            pid = calls.spawns(1)[0]["pid"]
+            status, raw = self.get("/v1/jit/status")
         self.assertEqual(status, 200)
-        self.assertNotIn(images_api.JIT_RUNNER, json.loads(raw)["image_generation"]["backends"])
-        status, out = self.post(IMAGES, {"prompt": "a girl", "model": CKPT,
-                                         "backend": images_api.JIT_RUNNER})
-        self.assertEqual(status, 500, out)
-        self.assertIn("xmoe_rw_dir", out["error"]["message"])
-        status, out = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+        row = json.loads(raw)
+        self.assertEqual((row["ok"], row["enabled"], row["strategy"], row["keep_open"], row["resident"],
+                          row["alive"], row["pid"], row["idle_exit_s"], row["memory_max_mib"]),
+                         (True, True, "background_after_clip", True, True, True, pid, 20, 0), row)
+        self.assertIsInstance(row["learner"], dict, row)
+        self.assertEqual(row["learner"]["strategy"], "background_after_clip", row)
+        self.assertEqual(row["pool"]["pool"]["live"], 2, row)
+        forks = row["pool"]["forks_by_track"][images_api.JIT_TRACK_GEN]
+        self.assertEqual([f["origin_key"] for f in forks], ["L3/E12", "L7/E900"], forks)
+        self.assertEqual([f["state"] for f in forks], ["maturing", "maturing"], forks)
+
+    def test_nothing_about_the_pool_or_the_learner_reaches_the_browser(self):
+        """The user must never learn which wheels were on.
+
+        Commit 20 took the captions away; Commit 21 keeps the payload clean as well, because a key name is as good
+        a clue as a caption was.  The chat answer, the image response and the public status page are walked key by
+        key for every word the pool and the learner have for themselves, and the raw json of each is read too -
+        a figure that shipped as a string would leak just as loudly as one that shipped as a number."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        self.start(cfg=cfg)
+        probe_stub(self.svc.images)
+        forbidden = {"evolve_strategy", "fork_l2", "bg_evolve_status", "pool_status", "meta_map", "learner",
+                     "pool", "forks", "fork_id", "keep_open", "_yielded_at", "gated", "graduated", "maturing",
+                     "gated_active", "bg_grace_s", "rw_state_dir"}
+        spoken = ("cos=", "blend=", "CLIP-free", "JIT evolve", "while thinking", "background_after_clip")
+        with self.watched():
+            answers = self.chat(self.asked(auto_image=True, image_options=self.opts()))
+            pictures = self.post(IMAGES, self.body())
+            page = json.loads(self.get("/v1/status")[1])
+        self.assertEqual(answers[0], 200, answers[1])
+        self.assertEqual(pictures[0], 200, pictures[1])
+        for name, payload in (("chat", answers[1]), ("images", pictures[1]), ("status", page)):
+            with self.subTest(payload=name):
+                self.assertEqual(deep_keys(payload) & forbidden, set(), sorted(deep_keys(payload) & forbidden))
+                for word in spoken:
+                    self.assertNotIn(word, json.dumps(payload))
+        self.assertEqual(set(answers[1]["strata_image"]) - {"l2"},
+                         {"draw", "url", "prompt", "negative_prompt", "size", "model", "seed", "steps",
+                          "backend"} | set(images_api.JIT_METRICS),
+                         "the picture carries the same fields it always did, and no more")
+
+    def test_the_default_strategy_still_hands_a_fresh_drawer_to_every_picture(self):
+        """A settings file that names no strategy must not notice Commit 21 at all.
+
+        "inline" is what every server ran before it: no keep_open on the wire in any shape, one worker per
+        picture, nothing standing between them and no resident folder left under the store.  That is the claim, so
+        that is what is read back - the commands themselves, the processes behind them, and the empty folder list
+        afterwards."""
+        probe_stub(self.svc.images)
+        with self.watched() as calls:
+            for seed in (7, 8):
+                status, out = self.post(IMAGES, self.body(seed=seed))
+                self.assertEqual(status, 200, out)
+        self.assertEqual(len(calls.spawns(2)), 2, "an inline server hangs up on its drawer every turn")
+        rows = calls(6)
+        self.assertEqual([r["cmd"] for r in rows], ["status", "pre_evolve", "finalize_and_render"] * 2, rows)
+        for row in rows:
+            if row["cmd"] == "status":
+                continue
+            self.assertNotIn("keep_open", row, "an inline draw never asks a worker to stay")
+            self.assertEqual(row["evolve_strategy"], "inline", row)
+        self.assertIsNone(self.svc.images.jit_holder)
+        self.assertEqual(list(Path(self.svc.images.dir).glob("jit-resident-*")), [])
+        self.assert_tier_back(2)
+
+    def test_a_standing_drawer_that_is_asked_nothing_hangs_up_by_itself(self):
+        """The idle clock still owns the resident worker.
+
+        Keeping a drawer between turns is new; the promise that it cannot leak a card or a folder is not.  A
+        background server that never gets its second request must still come back to nothing: the process gone on
+        its own clock, the tier back, the status page honest about the empty seat, and no jit-resident-* left
+        under the store to be found by the next restart."""
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_evolve_strategy"] = images_api.JIT_STRATEGY_BACKGROUND
+        cfg["xmoe_rw_idle_exit_s"] = 1               # the worker's own clock, and nobody is going to ask it more
+        self.start(cfg=cfg)
+        probe_stub(self.svc.images)
+        with self.watched():
+            status, out = self.post(IMAGES, self.body())
         self.assertEqual(status, 200, out)
-        self.assertEqual(out["choices"][0]["message"]["content"], ANSWER.partition("\n\n")[2])
-        self.assertIs(out["strata_image"]["draw"], False)
-        self.assertIn("xmoe_rw_dir", out["strata_image"]["error"])
-        self.assertEqual(self.engine.asks, [])            # and the spare card never heard a word about it
+        holder = self.svc.images.jit_holder
+        self.assertIsNotNone(holder)
+        wait_gone(holder)
+        self.assert_tier_back(1)
+        row = self.svc.jit_status()
+        self.assertFalse(row["resident"], row)
+        self.assertEqual(row["why"], "no synthesis worker is standing", row)
+        self.assertIsNone(self.svc.images.jit_holder)
+        self.assertEqual(list(Path(self.svc.images.dir).glob("jit-resident-*")), [])

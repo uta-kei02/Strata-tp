@@ -5493,6 +5493,18 @@ class Service:
             print(f"[strata] L2 status: {e}", flush=True)
             return {**Service.L2_UNAVAILABLE, "why": str(e)}
 
+    def jit_status(self) -> dict:
+        """GET /v1/jit/status: the synthesis half of this server, for an operator or a log line.  Which strategy the
+        settings asked for, whether a worker is standing between turns, how far its post-draw learner got, and the
+        learning pool's own ledger.  Polled, so never an error: a server with no xmoe_rw checkout, or a worker that
+        walked away, answers 200 with "ok" and a reason.  Nothing here reaches the browser - the chat answer and the
+        picture look exactly as they always did, wheels and all."""
+        try:
+            return images_api.jit_status(self.images)
+        except Exception as e:                                    # noqa: BLE001 - a status page never breaks a server
+            print(f"[strata] synthesis status: {e}", flush=True)
+            return {"ok": False, "why": str(e)}
+
     def l2_demote(self, target_free_mib: int = 0, release_mib: int | None = None, all_: bool = False,
                   allow_pf_bypass: bool = True, timeout_s: float | None = None) -> dict:
         """POST /v1/l2/demote: free MiB on the spare card for a draw (a program rendering a picture, an RW pass)
@@ -8595,6 +8607,9 @@ def make_handler(svc: Service):
             elif path == "/v1/l2/status":
                 if self._authorized():
                     self._json(200, svc.l2_status())
+            elif path == "/v1/jit/status":
+                if self._authorized():
+                    self._json(200, svc.jit_status())
             elif path == "/v1/images/browse":
                 if self._authorized():
                     self._images_browse()
