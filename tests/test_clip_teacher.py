@@ -114,6 +114,92 @@ def open_clip_rows() -> Dict[str, Sequence[int]]:
     return rows
 
 
+#: what a **ComfyUI-packed** SDXL (Illustrious, Pony, any single-file export that
+#: kept the original CLIP parameters) really writes, key for key.  Two of the
+#: loose tensors carry no ``.weight`` at all -- bigG's ``positional_embedding``
+#: is a bare ``[77, width]`` parameter and its ``text_projection`` a bare square
+#: ``[width, width]`` one -- which is exactly what used to fail in the field with
+#: ``no word/position embedding under '...embedders.1.model' (390 keys)``.
+COMFYUI_G_ROOT = "conditioner.embedders.1.model"
+COMFYUI_L_ROOT = "conditioner.embedders.0.transformer.text_model"
+REAL_G_BLOCKS = 32
+REAL_L_BLOCKS = 12
+#: 6 loose bigG tensors plus 12 per block; 5 loose clip_l tensors plus 16 per block
+REAL_G_KEYS = 6 + 12 * REAL_G_BLOCKS
+REAL_L_KEYS = 5 + 16 * REAL_L_BLOCKS
+
+
+def comfyui_big_g_rows(
+    *,
+    width: int = WIDTH,
+    layers: int = REAL_G_BLOCKS,
+    vocab: int = VOCAB,
+    tokens: int = TOKENS,
+) -> Dict[str, Sequence[int]]:
+    """OpenCLIP-bigG exactly as a real file ships it: fused ``attn.in_proj_*``."""
+    rows: Dict[str, Sequence[int]] = {
+        f"{COMFYUI_G_ROOT}.token_embedding.weight": (vocab, width),
+        f"{COMFYUI_G_ROOT}.positional_embedding": (tokens, width),
+        f"{COMFYUI_G_ROOT}.logit_scale": (),
+        f"{COMFYUI_G_ROOT}.ln_final.weight": (width,),
+        f"{COMFYUI_G_ROOT}.ln_final.bias": (width,),
+        # bare and *square*: a shape guess cannot tell this from an nn.Linear
+        f"{COMFYUI_G_ROOT}.text_projection": (width, width),
+    }
+    for layer in range(layers):
+        base = f"{COMFYUI_G_ROOT}.transformer.resblocks.{layer}"
+        rows[f"{base}.ln_1.weight"] = (width,)
+        rows[f"{base}.ln_1.bias"] = (width,)
+        rows[f"{base}.attn.in_proj_weight"] = (3 * width, width)
+        rows[f"{base}.attn.in_proj_bias"] = (3 * width,)
+        rows[f"{base}.attn.out_proj.weight"] = (width, width)
+        rows[f"{base}.attn.out_proj.bias"] = (width,)
+        rows[f"{base}.ln_2.weight"] = (width,)
+        rows[f"{base}.ln_2.bias"] = (width,)
+        rows[f"{base}.mlp.c_fc.weight"] = (4 * width, width)
+        rows[f"{base}.mlp.c_fc.bias"] = (4 * width,)
+        rows[f"{base}.mlp.c_proj.weight"] = (width, 4 * width)
+        rows[f"{base}.mlp.c_proj.bias"] = (width,)
+    return rows
+
+
+def comfyui_clip_l_rows(
+    *,
+    width: int = WIDTH,
+    layers: int = REAL_L_BLOCKS,
+    vocab: int = VOCAB,
+    tokens: int = TOKENS,
+) -> Dict[str, Sequence[int]]:
+    """CLIP-L under ``embedders.0.transformer.text_model``, HF block naming.
+
+    ``embeddings.position_ids`` is ``[1, 77]``: an embedding-shaped name that is
+    no embedding at all, so the loader has to ask the file for widths rather than
+    take the first name that looks friendly.
+    """
+    rows: Dict[str, Sequence[int]] = {
+        f"{COMFYUI_L_ROOT}.embeddings.token_embedding.weight": (vocab, width),
+        f"{COMFYUI_L_ROOT}.embeddings.position_embedding.weight": (tokens, width),
+        f"{COMFYUI_L_ROOT}.embeddings.position_ids": (1, tokens),
+        f"{COMFYUI_L_ROOT}.final_layer_norm.weight": (width,),
+        f"{COMFYUI_L_ROOT}.final_layer_norm.bias": (width,),
+    }
+    for layer in range(layers):
+        base = f"{COMFYUI_L_ROOT}.encoder.layers.{layer}"
+        for norm in ("layer_norm1", "layer_norm2"):
+            rows[f"{base}.{norm}.weight"] = (width,)
+            rows[f"{base}.{norm}.bias"] = (width,)
+        for part in ("q", "k", "v"):
+            rows[f"{base}.self_attn.{part}_proj.weight"] = (width, width)
+            rows[f"{base}.self_attn.{part}_proj.bias"] = (width,)
+        rows[f"{base}.self_attn.out_proj.weight"] = (width, width)
+        rows[f"{base}.self_attn.out_proj.bias"] = (width,)
+        rows[f"{base}.mlp.fc1.weight"] = (4 * width, width)
+        rows[f"{base}.mlp.fc1.bias"] = (4 * width,)
+        rows[f"{base}.mlp.fc2.weight"] = (width, 4 * width)
+        rows[f"{base}.mlp.fc2.bias"] = (width,)
+    return rows
+
+
 NOISE_ROWS: Dict[str, Sequence[int]] = {
     "model.diffusion_model.input_blocks.0.0.weight": (320, 4, 3, 3),
     "first_stage_model.encoder.conv_in.weight": (320, 3, 3, 3),
@@ -464,6 +550,152 @@ class KeyLayoutTest(ClipTeacherTestCase):
                 clip_l_width=768,
             )
         self.assertIn("expected 768", str(raised.exception))
+
+
+class ComfyuiRealFileTest(ClipTeacherTestCase):
+    """The 390-key bigG pack a real RTX-box checkpoint ships, loaded whole.
+
+    Field failure: ``ClipTeacherError: open_clip_g: no word/position embedding
+    under 'conditioner.embedders.1.model' (dialect open_clip, 390 keys)``.  The
+    file was fine; the loader only knew the older open_clip naming, wanted an
+    ``attn.qkv.weight`` that Illustrious spells ``attn.in_proj_weight``, and had
+    no candidate for a position table stored as a bare ``positional_embedding``.
+    """
+
+    def real_rows(self) -> Dict[str, Sequence[int]]:
+        return {**comfyui_clip_l_rows(), **comfyui_big_g_rows()}
+
+    def real_teacher(self, rows: Dict[str, Sequence[int]] | None = None, **kw):
+        source = self.checkpoint(self.real_rows() if rows is None else rows)
+        return CT.SdxlClipTeacher(
+            checkpoint=str(source),
+            tokenize_fn=make_tokenizer(),
+            prompt_dim=2 * WIDTH,
+            pooled_dim=WIDTH,
+            clip_l_width=WIDTH,
+            clip_g_width=WIDTH,
+            head_dim=HEAD_DIM,
+            eot_token_id=EOT,
+            **kw,
+        )
+
+    def test_the_packed_file_is_exactly_the_key_counts_the_field_saw(self) -> None:
+        # the fixture must stay honest: 390 bigG keys, 197 clip_l keys
+        self.assertEqual(390, len(comfyui_big_g_rows()))
+        self.assertEqual(197, len(comfyui_clip_l_rows()))
+        source = self.checkpoint(self.real_rows())
+        names = [entry.name for entry in R.open_header(source).tensors]
+        g = [name for name in names if name.startswith(COMFYUI_G_ROOT + ".")]
+        l = [name for name in names if name.startswith("conditioner.embedders.0.")]
+        self.assertEqual(REAL_G_KEYS, len(g))
+        self.assertEqual(REAL_L_KEYS, len(l))
+        self.assertIn(f"{COMFYUI_G_ROOT}.positional_embedding", g)
+        self.assertIn(f"{COMFYUI_G_ROOT}.text_projection", g)
+        # ... and the header probe that Strata's ``teacher: auto`` uses agrees
+        row = CT.encoder_pair_in_header(source)
+        self.assertEqual("", row["reason"])
+        self.assertEqual(REAL_G_BLOCKS, int(row["clip_g_layers"]))
+        self.assertEqual(REAL_L_BLOCKS, int(row["clip_l_layers"]))
+        usable, why = CT.usable_checkpoint(source, tokenize_fn=make_tokenizer())
+        self.assertTrue(usable, msg=str(why))
+
+    def test_the_390_key_pack_teaches_without_one_rename(self) -> None:
+        teacher = self.real_teacher()
+        self.addCleanup(teacher.close)
+        stats = teacher.stats()
+        self.assertEqual(REAL_G_BLOCKS, int(stats["open_clip_g_layers"]))
+        self.assertEqual(REAL_L_BLOCKS, int(stats["clip_l_layers"]))
+        self.assertIn(f"{COMFYUI_G_ROOT}.positional_embedding", teacher.read_names)
+        self.assertIn(f"{COMFYUI_G_ROOT}.text_projection", teacher.read_names)
+        self.assertIn(
+            "conditioner.embedders.0.transformer.text_model.embeddings."
+            "token_embedding.weight",
+            teacher.read_names,
+        )
+        # position_ids is a lookup table, not an embedding: never read
+        self.assertFalse(
+            any(name.endswith("embeddings.position_ids") for name in teacher.read_names),
+            msg=str(sorted(teacher.read_names)),
+        )
+        for name in teacher.read_names:
+            self.assertNotIn(R.classify_component(name), ("unet", "vae"), msg=name)
+        cond, pooled = teacher.encode("a red fox at dusk")
+        self.assertEqual((1, TOKENS, 2 * WIDTH), tuple(cond.shape))
+        self.assertEqual((1, WIDTH), tuple(pooled.shape))
+        self.assertTrue(bool(torch.isfinite(cond).all()))
+        self.assertTrue(bool(torch.isfinite(pooled).all()))
+
+    def test_the_square_bare_projection_is_multiplied_from_the_right(self) -> None:
+        # [width, width] read as an nn.Linear would silently mirror the matrix
+        teacher = self.real_teacher()
+        self.addCleanup(teacher.close)
+        self.assertEqual("matmul", teacher.clip_g.projection_layout)
+        cond, pooled = teacher.encode("a red fox at dusk")
+        ids = torch.tensor([teacher.last_ids_g], dtype=torch.long)
+        _, last = teacher.clip_g(ids)
+        normed = F.layer_norm(
+            last, (WIDTH,), teacher.clip_g.ln_final_weight, teacher.clip_g.ln_final_bias
+        )
+        row = normed[0, int(teacher.last_ids_g.index(EOT))]
+        projection = teacher.clip_g.text_projection
+        self.assertTrue(torch.allclose(pooled[0], row @ projection, atol=1e-5))
+        self.assertFalse(
+            torch.allclose(pooled[0], F.linear(row, projection), atol=1e-4),
+            "a bare CLIP projection must not be applied as an nn.Linear",
+        )
+
+    def _rel_names(self, rows: Dict[str, Sequence[int]], root: str) -> List[str]:
+        cut = len(root) + 1
+        return sorted(name[cut:] for name in rows if name.startswith(root + "."))
+
+    def test_a_missing_bare_position_table_quotes_the_real_keys(self) -> None:
+        rows = {
+            name: shape
+            for name, shape in self.real_rows().items()
+            if name != f"{COMFYUI_G_ROOT}.positional_embedding"
+        }
+        with self.assertRaises(CT.ClipTeacherError) as raised:
+            self.real_teacher(rows)
+        message = str(raised.exception)
+        self.assertIn("no position embedding", message)
+        self.assertIn(repr(COMFYUI_G_ROOT), message)
+        self.assertIn("dialect open_clip", message)
+        relatives = self._rel_names(rows, COMFYUI_G_ROOT)
+        self.assertIn(f"{len(relatives)} keys", message)
+        # both ends of the real key list, so the next fix needs no re-probe
+        self.assertIn(relatives[0], message)
+        self.assertIn(relatives[-1], message)
+
+    def test_a_missing_word_table_is_named_the_same_way(self) -> None:
+        rows = {
+            name: shape
+            for name, shape in self.real_rows().items()
+            if name != f"{COMFYUI_G_ROOT}.token_embedding.weight"
+        }
+        with self.assertRaises(CT.ClipTeacherError) as raised:
+            self.real_teacher(rows)
+        message = str(raised.exception)
+        self.assertIn("no word embedding", message)
+        relatives = self._rel_names(rows, COMFYUI_G_ROOT)
+        self.assertIn(relatives[0], message)
+        self.assertIn(relatives[-1], message)
+
+    def test_a_renamed_attention_slot_quotes_that_block(self) -> None:
+        rows = self.real_rows()
+        base = f"{COMFYUI_G_ROOT}.transformer.resblocks.5"
+        rows = {
+            (f"{base}.attn.attention_weight" if name == f"{base}.attn.in_proj_weight"
+             else f"{base}.attn.attention_bias" if name == f"{base}.attn.in_proj_bias"
+             else name): shape
+            for name, shape in rows.items()
+        }
+        with self.assertRaises(CT.ClipTeacherError) as raised:
+            self.real_teacher(rows)
+        message = str(raised.exception)
+        self.assertIn("block 5 holds none of", message)
+        self.assertIn("attn.q_proj.weight", message)
+        self.assertIn("transformer.resblocks.5.mlp.c_fc.weight", message)
+        self.assertNotIn("transformer.resblocks.6.", message)
 
 
 def _layer_roots(names: Sequence[str]) -> List[str]:

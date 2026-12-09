@@ -758,6 +758,80 @@ class ColdExpertCloneBank(torch.nn.Module):
             payload[f"router.{name}"] = _host_copy(value)
         return payload
 
+    def tensor_payload(self) -> dict[str, torch.Tensor]:
+        """The same table :meth:`save` writes, handed back as a plain dict.
+
+        A pool slot stores exactly these tensors, so
+        ``pool.put_weights(bank.tensor_payload())`` and
+        ``bank.apply_tensor_payload(pool.get_weights(...))`` are one round trip
+        with no third format in between.
+        """
+        return dict(self._tensor_payload())
+
+    def apply_tensor_payload(
+        self, tensors: Mapping[str, Any], *, strict: bool = False
+    ) -> dict[str, int]:
+        """Copy a saved tensor table into *this* bank, in place.
+
+        :meth:`load` builds a whole new bank from a file, which is the right
+        thing when the geometry may differ and the wrong thing when a warm fork
+        wants to start tonight's clone from a remembered one: rebuilding would
+        throw away the slot set, the optimizer state and the plane this bank is
+        already sitting on.  Here the tensors are copied through
+        ``load_state_dict`` instead, so the device and dtype of the live
+        parameters never move and only the names the caller handed over change.
+        """
+        given = {str(name): value for name, value in dict(tensors or {}).items()}
+        if not given:
+            return {"anchor_rw": 0, "iface": 0, "router": 0, "ignored": 0}
+        mine = set(self._tensor_payload())
+        unknown = sorted(set(given) - mine)
+        if strict and unknown:
+            raise ColdCloneError(
+                "tensor table does not belong to this bank: unexpected="
+                + ", ".join(unknown[:8])
+            )
+        counts = {"anchor_rw": 0, "iface": 0, "router": 0, "ignored": len(unknown)}
+        for clone in range(self.n_clones):
+            head = self._prefix(clone)
+            anchor_state = {
+                name[len(f"{head}anchor_rw.") :]: value
+                for name, value in given.items()
+                if name.startswith(f"{head}anchor_rw.")
+            }
+            if anchor_state:
+                self.anchor_rw[clone].load_state_dict(anchor_state, strict=False)
+                counts["anchor_rw"] += len(anchor_state)
+            iface_tensors = {
+                name[len(f"{head}iface.") :]: value
+                for name, value in given.items()
+                if name.startswith(f"{head}iface.")
+            }
+            if not iface_tensors:
+                continue
+            # The coactivation rows are not parameters, so ``load_state_dict``
+            # alone would drop them; ``load`` rebuilds the index from those rows
+            # plus the interface's own header, and so does this.
+            own = {
+                name: value
+                for name, value in iface_tensors.items()
+                if name in self.interfaces[clone].state_dict()
+            }
+            self.interfaces[clone].coactivation = CoactivationIndex.from_tensor_dict(
+                iface_tensors, self.interfaces[clone].coactivation.export_meta()
+            )
+            self.interfaces[clone].load_state_dict(own, strict=False)
+            counts["iface"] += len(iface_tensors)
+        router_state = {
+            name[len("router.") :]: value
+            for name, value in given.items()
+            if name.startswith("router.")
+        }
+        if router_state:
+            self.router.load_state_dict(router_state, strict=False)
+            counts["router"] += len(router_state)
+        return counts
+
     def _metadata_blob(self) -> dict[str, str]:
         return {
             "xmoe_rw.cold_clone": json.dumps(

@@ -86,6 +86,15 @@ from .jit_replay import (
     JitReplayBuffer,
     prompt_hash,
 )
+from .l2_fork_pool import (
+    POOL_MANIFEST_FILENAME,
+    STATE_GATED_ACTIVE,
+    STATE_MATURING,
+    TRACK_MODALITY_GEN,
+    L2ForkPool,
+    L2ForkPoolError,
+    key_from_tap,
+)
 from .loaders import sdxl_runtime as R
 from . import png_io
 from . import sampler as sampler_mod
@@ -130,6 +139,32 @@ DEFAULT_STAGE_A2_QUALITY_PATIENCE = 3
 #: a cosine must clear the best one by this much to count as progress; below it
 #: the difference is bf16 noise, not a better picture
 DEFAULT_QUALITY_EPS = 1e-6
+
+#: how a learning fork is matured relative to the picture that ships.
+#: ``inline`` distills inside the turn (the historical behaviour).  The two
+#: background strategies never hold draw one waiting for a student: the first
+#: picture leaves on pure teacher conditioning and the fork grows afterwards,
+#: so "never worse than plain CLIP" stops being a hope and becomes a fact.
+STRATEGY_INLINE = "inline"
+STRATEGY_BACKGROUND = "background_after_clip"
+STRATEGY_SILENT_MATURATION = "silent_maturation"
+STRATEGIES: tuple[str, ...] = (
+    STRATEGY_INLINE,
+    STRATEGY_BACKGROUND,
+    STRATEGY_SILENT_MATURATION,
+)
+
+#: ceilings on the learner that runs behind the render
+DEFAULT_BG_EVOLVE_MAX_STEPS = 400
+DEFAULT_BG_EVOLVE_BUDGET_S = 120.0
+#: both cosines must clear these before a fork may graduate and CLIP may go
+DEFAULT_BG_EVOLVE_TARGET_COS = 0.90
+DEFAULT_BG_EVOLVE_TARGET_POOLED = 0.90
+#: steps per background chunk; a chunk boundary is where the weights hit SSD,
+#: so it is also the only place an arriving request may take the learner over
+BG_CHUNK_STEPS = 8
+#: closest remembered fork worth copying weights out of when a new scene forks
+WARM_FORK_MIN_SIM = 0.35
 
 TEACHER_SYNTHETIC = "synthetic"
 TEACHER_CLIP_L = "clip_l"
@@ -1131,6 +1166,11 @@ _CONFIG_KINDS: dict[str, str] = {
     "stage_a2_target_cos": "float",
     "stage_a2_max_steps": "int",
     "stage_a2_quality_patience": "int",
+    "evolve_strategy": "str",
+    "bg_evolve_max_steps": "int",
+    "bg_evolve_budget_s": "float",
+    "bg_evolve_target_cos": "float",
+    "bg_evolve_target_pooled": "float",
     "width": "int",
     "height": "int",
     "steps": "int",
@@ -1202,6 +1242,17 @@ class JitSynthesisConfig:
     #: give up on the finish step after this many attempts that did not improve
     #: the conditioning, rather than burning budget on a plateau
     stage_a2_quality_patience: int = DEFAULT_STAGE_A2_QUALITY_PATIENCE
+    #: ``inline`` keeps every step inside the turn; ``background_after_clip``
+    #: ships draw one on the teacher and matures the fork behind it; the silent
+    #: variant keeps maturing past the first graduation until a ceiling says stop
+    evolve_strategy: str = STRATEGY_INLINE
+    #: step ceiling on the learner that runs after the picture was returned
+    bg_evolve_max_steps: int = DEFAULT_BG_EVOLVE_MAX_STEPS
+    #: wall-clock ceiling on one run of that learner; 0 means no ceiling
+    bg_evolve_budget_s: float = DEFAULT_BG_EVOLVE_BUDGET_S
+    #: the gate a fork must clear before the pipeline may draw without CLIP
+    bg_evolve_target_cos: float = DEFAULT_BG_EVOLVE_TARGET_COS
+    bg_evolve_target_pooled: float = DEFAULT_BG_EVOLVE_TARGET_POOLED
     lr: float = DEFAULT_LR
     max_grad_norm: float = DEFAULT_MAX_GRAD_NORM
     skip_threshold: float = DEFAULT_SKIP_THRESHOLD
@@ -1267,6 +1318,25 @@ class JitSynthesisConfig:
             raise JitSynthesisError(
                 f"replay_batch may not be negative, got {self.replay_batch}"
             )
+        if self.evolve_strategy not in STRATEGIES:
+            raise JitSynthesisError(
+                f"unknown evolve_strategy {self.evolve_strategy!r}; expected one of "
+                + ", ".join(STRATEGIES)
+            )
+        if self.bg_evolve_max_steps < 0:
+            raise JitSynthesisError(
+                f"bg_evolve_max_steps may not be negative, got {self.bg_evolve_max_steps}"
+            )
+        if self.bg_evolve_budget_s < 0.0:
+            raise JitSynthesisError(
+                f"bg_evolve_budget_s may not be negative, got {self.bg_evolve_budget_s}"
+            )
+        for name in ("bg_evolve_target_cos", "bg_evolve_target_pooled"):
+            value = getattr(self, name)
+            if not -1.0 <= float(value) <= 1.0:
+                raise JitSynthesisError(
+                    f"{name} must be a cosine in [-1, 1], got {value}"
+                )
         if self.teacher not in TEACHER_BACKENDS:
             raise JitSynthesisError(
                 f"unknown teacher {self.teacher!r}; expected one of "
@@ -1427,6 +1497,22 @@ class ScenePair:
 JOIN_TIMEOUT_S = 60.0
 
 
+def _blank_bg_row() -> dict[str, Any]:
+    """A fresh progress row for the learner that runs behind the render."""
+    return {
+        "state": "idle",
+        "running": False,
+        "steps": 0,
+        "chunks": 0,
+        "reason": "",
+        "elapsed_sec": 0.0,
+        "eval_cos": None,
+        "eval_cos_pooled": None,
+        "fork_id": "",
+        "gated": False,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # the session
 # --------------------------------------------------------------------------- #
@@ -1496,6 +1582,16 @@ class JitSynthesisSession:
         self.bank = bank if bank is not None else self._open_bank()
         self.bank = self.bank.to(self.device, self.core_dtype)
         self.replay = replay if replay is not None else self._open_replay()
+        #: the learning-fork ledger.  A fork's parent goes back to the L1 cache
+        #: cycle and keeps swapping there; the child lives here, off the inference
+        #: cache entirely, and is trained, gated and pruned on its own schedule.
+        self.pool = self._open_pool()
+        self.fork_id = ""
+        self.warm_from = ""
+        self.fork_sim: float | None = None
+        #: what decided this turn's mode: the replay buffer, or a graduated fork
+        self.decision_source = "replay"
+        self.guard_bg: JitGuard | None = None
 
         self.stage = STAGE_NEW
         self.mode = ""
@@ -1546,6 +1642,11 @@ class JitSynthesisSession:
         self._cancel = threading.Event()
         self._think_done = threading.Event()
         self._lock = threading.RLock()
+        self._bg_thread: threading.Thread | None = None
+        self._bg_pairs: list[ScenePair] = []
+        self._bg_yield = threading.Event()
+        self._bg_stop = threading.Event()
+        self._bg_row: dict[str, Any] = _blank_bg_row()
 
     # ------------------------------------------------------------------ plumbing
     def _note(self, text: str) -> None:
@@ -1613,6 +1714,66 @@ class JitSynthesisSession:
             pool_mode=cfg.pool_mode,
             path=self.replay_path,
         )
+
+    def _open_pool(self) -> L2ForkPool:
+        """Open the learning-fork ledger beside the RW state, or hold one in RAM."""
+        where = (
+            self.state_dir / POOL_MANIFEST_FILENAME
+            if self.state_dir is not None
+            else None
+        )
+        if where is None:
+            return L2ForkPool(None)
+        try:
+            return L2ForkPool.load(where)
+        except (L2ForkPoolError, OSError) as exc:
+            self._note(f"fork pool unreadable, starting an empty one: {exc}")
+            return L2ForkPool(where)
+
+    def _pool_ready(self) -> bool:
+        """A fork is only worth registering when its weights have somewhere to go."""
+        return bool(self.config.persist and self.state_dir is not None)
+
+    def _gated_match(self, remembered: Any) -> tuple[float, Any]:
+        """A gate-open fork close enough to this scene to draw without a teacher."""
+        if not self._pool_ready():
+            return 0.0, None
+        try:
+            return self.pool.find_active(
+                remembered,
+                track=TRACK_MODALITY_GEN,
+                threshold=float(self.config.skip_threshold),
+            )
+        except L2ForkPoolError as exc:  # pragma: no cover - a bad key, not a crash
+            self._note(f"gated fork lookup failed: {exc}")
+            return 0.0, None
+
+    def _adopt_fork(self, record: Any, *, quiet: bool = False) -> dict[str, int]:
+        """Start tonight's clone from a remembered fork's weights.
+
+        Copying through :meth:`ColdExpertCloneBank.apply_tensor_payload` keeps
+        the live slot set and the plane this bank already sits on -- rebuilding
+        the bank from a file would drop both and drag a card-resident clone back
+        to the host.
+        """
+        try:
+            weights = self.pool.get_weights(record.fork_id)
+        except (L2ForkPoolError, ColdCloneError, OSError) as exc:
+            if not quiet:
+                self._note(f"fork {record.fork_id} weights unreadable: {exc}")
+            weights = {}
+        if not weights:
+            if not quiet:
+                self._note(f"fork {record.fork_id} carries no weights yet")
+            return {"anchor_rw": 0, "iface": 0, "router": 0, "ignored": 0}
+        counts = self.bank.apply_tensor_payload(weights)
+        self.fork_id = str(record.fork_id)
+        return counts
+
+    def _fork_is_gated(self) -> bool:
+        """True when this turn's fork already proved it can draw without CLIP."""
+        record = self.pool.get(self.fork_id) if self.fork_id else None
+        return bool(record is not None and record.state == STATE_GATED_ACTIVE)
 
     def _plane(self) -> tuple[torch.device, torch.dtype]:
         return self.bank.plane_device, self.bank.plane_dtype
@@ -1716,6 +1877,7 @@ class JitSynthesisSession:
         score_fn: Callable[[], Mapping[str, Any]] | None = None,
         until_cos: float | None = None,
         budget_s: float = 0.0,
+        yield_check: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """``L_clip`` + optional ``L_think`` + router distill, one guarded step N times.
 
@@ -1725,6 +1887,11 @@ class JitSynthesisSession:
         ``stage_a2_quality_patience`` steps in a row failed to improve it.
         ``steps`` may only ever shorten that, never lengthen a turn past what
         the caller asked for.
+
+        ``yield_check`` is for the background learner only: it is polled at every
+        step boundary so an arriving request can take the weights over without
+        racing a half-applied step.  ``None`` -- every caller that exists today --
+        leaves the loop byte for byte what it was.
         """
         cfg = self.config
         if int(steps) <= 0 or not pairs:
@@ -1739,6 +1906,8 @@ class JitSynthesisSession:
         guard = JitGuard(self.bank, optimizer, max_grad_norm=cfg.max_grad_norm)
         if stage == "stage_a1":
             self.guard_a1 = guard
+        elif stage == "background":
+            self.guard_bg = guard
         else:
             self.guard_a2 = guard
         # The quality gate belongs to the finish step only.  Stage A-1 is
@@ -1767,6 +1936,9 @@ class JitSynthesisSession:
                 self._cancel.is_set() or self._think_done.is_set()
             ):
                 self._note(f"stage A-1 cut short at step {step} of {int(steps)}")
+                break
+            if yield_check is not None and bool(yield_check()):
+                self._note(f"stage {stage} yielded at step {step} of {int(steps)}")
                 break
             batch = self._step_batch(pairs, step)
             total: torch.Tensor | None = None
@@ -1916,6 +2088,29 @@ class JitSynthesisSession:
             )
             self.mode = str(self.decision.mode)
             self.primary = int(self.bank.route(self.h_pre)["primary"])
+            background = str(cfg.evolve_strategy) != STRATEGY_INLINE
+            pool_ready = self._pool_ready()
+            if (
+                background
+                and pool_ready
+                and force_mode is None
+                and self.mode != MODE_DIRECT
+            ):
+                # A fork that already cleared both cosines needs no teacher at
+                # all.  This is the second way into ``direct_clip_free``: the
+                # replay buffer may still call the scene new, but the pool
+                # remembers teaching this domain and graduating it.
+                sim, gated = self._gated_match(remembered)
+                if gated is not None:
+                    self._adopt_fork(gated)
+                    self.fork_sim = round(float(sim), 6)
+                    self.decision_source = "pool"
+                    self.mode = str(MODE_DIRECT)
+                    self.decision.mode = str(MODE_DIRECT)
+                    self.decision.reasons.append(
+                        f"fork {gated.fork_id} is gated_active at cosine "
+                        f"{float(sim):.4f}, so phase A and CLIP are both skipped"
+                    )
         if self.mode == MODE_DIRECT:
             self.clip_skipped = True
             self.stage = STAGE_PRE_DONE
@@ -1941,6 +2136,18 @@ class JitSynthesisSession:
         self.n_clip_in_checkpoint = int(getattr(self.teacher, "n_clip_tensors", 0) or 0)
         with self._lock:
             self._pre_pairs = self._build_pairs(bootstrap_prompts)
+            if background and pool_ready:
+                # Teach afterwards, ship now.  The teacher's own conditioning for
+                # this scene (and every bootstrap variation) is parked here so the
+                # learner can keep going once the card is free, and the fork that
+                # owns that teaching is booked while the encoders are still up.
+                self._bg_pairs = list(self._pre_pairs)
+                self._register_fork(remembered)
+                steps = 0
+                self._note(
+                    f"{cfg.evolve_strategy}: draw one ships on the teacher, "
+                    "the fork matures after the render"
+                )
         self._a1_steps = steps
         self._a1_open = time.perf_counter()
         if steps <= 0:
@@ -2043,6 +2250,60 @@ class JitSynthesisSession:
                 f"negative prompt conditioning unavailable: {type(exc).__name__}: {exc}"
             )
 
+    # ------------------------------------------------ learning-fork bookkeeping
+    def _register_fork(self, remembered: Any) -> str:
+        """Book this scene as a child of the clone the prefill just fired.
+
+        The parent goes back to the 2080 Ti (``l1_promoted``) and rejoins the
+        ordinary L1/L2 swap cycle; the child is filed here, and nothing in this
+        ledger ever touches a host slot again.  A new theme starts from its
+        closest remembered fork rather than from zero, which is what turns the
+        second and third same-series request into minutes instead of a repeat of
+        the first one.
+        """
+        if not self._pool_ready():
+            return ""
+        cfg = self.config
+        try:
+            sim, near = self.pool.nearest(
+                remembered,
+                track=TRACK_MODALITY_GEN,
+                states=(STATE_GATED_ACTIVE, STATE_MATURING),
+            )
+            if near is not None and sim >= WARM_FORK_MIN_SIM and near.fork_id != self.fork_id:
+                self._adopt_fork(near, quiet=True)
+                self.warm_from = str(near.fork_id)
+                self.fork_sim = round(float(sim), 6)
+                self._note(
+                    f"warm fork: starting from {near.fork_id} at cosine "
+                    f"{float(sim):.4f} instead of an untrained clone"
+                )
+            origin = "unknown"
+            if self.train_keys and 0 <= int(self.primary) < len(self.bank.slots):
+                origin = str(self.bank.slots[self.primary].key)
+            weight = 0.0
+            if self.h_pre is not None:
+                weight = float(self.bank.route(self.h_pre).get("max_gate") or 0.0)
+            record = self.pool.fork_from_l2(
+                origin,
+                prefill_weight=weight,
+                l1_promoted=True,
+                track=TRACK_MODALITY_GEN,
+                nearest_fork_id=self.warm_from or "",
+            )
+            self.pool.set_key(record.fork_id, key_from_tap(remembered))
+            self.pool.mark(
+                record.fork_id,
+                STATE_MATURING,
+                note=f"{cfg.evolve_strategy}: draw one on the teacher",
+            )
+            self.fork_id = str(record.fork_id)
+            self.pool.save()
+            return self.fork_id
+        except (L2ForkPoolError, ColdCloneError) as exc:
+            self._note(f"no learning fork was booked for this scene: {exc}")
+            return ""
+
     def finish_evolve(
         self,
         h_post: Any = None,
@@ -2055,6 +2316,7 @@ class JitSynthesisSession:
                 f"finish_evolve needs a pre-evolved session, it is {self.stage!r}"
             )
         cfg = self.config
+        background_strategy = str(cfg.evolve_strategy) != STRATEGY_INLINE
         if self._thread is not None:
             self._cancel.set()
             self._thread.join(timeout=JOIN_TIMEOUT_S)
@@ -2086,15 +2348,26 @@ class JitSynthesisSession:
             # improving, and no more.  ``stage_a2_max_steps`` only ever lowers
             # that ceiling, so a turn can never end up longer than the
             # ``finish_steps`` the caller asked for.
-            rows = self._train(
-                int(cfg.stage_a2_max_steps or cfg.finish_steps),
-                pairs,
-                stage="stage_a2",
-                h_post=self.h_post,
-                score_fn=self._probe_quality,
-                until_cos=float(cfg.stage_a2_target_cos),
-                budget_s=float(cfg.stage_a2_budget_s),
-            )
+            if background_strategy:
+                # Nothing here is on the critical path any more.  The picture is
+                # about to be drawn from the teacher's own conditioning, so the
+                # finish step is handed to the learner behind the render rather
+                # than making the user watch a student learn on the card.
+                rows: list[dict[str, Any]] = []
+                self._note(
+                    "stage A-2 handed to the background learner: this draw ships on "
+                    "unblended teacher conditioning"
+                )
+            else:
+                rows = self._train(
+                    int(cfg.stage_a2_max_steps or cfg.finish_steps),
+                    pairs,
+                    stage="stage_a2",
+                    h_post=self.h_post,
+                    score_fn=self._probe_quality,
+                    until_cos=float(cfg.stage_a2_target_cos),
+                    budget_s=float(cfg.stage_a2_budget_s),
+                )
             self.stage_a2_steps = len(rows)
             with torch.no_grad():
                 probe = self._probe_quality()
@@ -2111,12 +2384,316 @@ class JitSynthesisSession:
             blend_low=cfg.blend_low,
             blend_high=cfg.blend_high,
         )
+        if (
+            background_strategy
+            and self.teacher_target is not None
+            and not self._fork_is_gated()
+        ):
+            # Draw one is plain CLIP, not an approximation of it:
+            # ``norm_preserving_blend`` returns the teacher untouched at ratio
+            # 1.0, so the first picture of a new domain is bit for bit what the
+            # unmodified pipeline would have drawn.
+            self.teacher_blend = 1.0
+            self.blend_gate["forced_by_strategy"] = True
+            self.blend_gate["strategy"] = str(cfg.evolve_strategy)
+            self.blend_gate["blend"] = 1.0
         for clone in self.train_slots:
             self.bank.observe(clone, self.h_pre, rate=cfg.router_observe_rate)
         self.persisted = self._persist()
         self.stage = STAGE_FINISHED
         self.stage_a2_sec = round(time.perf_counter() - a2_started, 6)
         return self.report()
+
+    # ------------------------------------------- post-render background learner
+    def bg_evolve_status(self) -> dict[str, Any]:
+        """Where the learner that matures a fork after the draw has got to.
+
+        Reporting must never be the thing that breaks a turn, so this reads
+        plain state and cannot raise.
+        """
+        row = dict(self._bg_row)
+        row["running"] = bool(self._bg_thread is not None and self._bg_thread.is_alive())
+        row["fork_id"] = str(self.fork_id or row.get("fork_id") or "")
+        row["strategy"] = str(self.config.evolve_strategy)
+        row["target_cos"] = float(self.config.bg_evolve_target_cos)
+        row["target_pooled"] = float(self.config.bg_evolve_target_pooled)
+        return row
+
+    def start_background_evolve(
+        self,
+        *,
+        pairs: Sequence[ScenePair] | None = None,
+        threaded: bool = True,
+    ) -> dict[str, Any]:
+        """Mature the fork behind the scenes, once the picture is on its way.
+
+        Called after :meth:`render` (or :meth:`finish_evolve`) returned, when the
+        UNet and the teacher are off the card.  A caller that wants the learning
+        to happen on its own clock -- a worker that stays resident between turns
+        -- passes ``threaded=True`` and polls :meth:`bg_evolve_status`.
+        """
+        cfg = self.config
+        status = self.bg_evolve_status()
+        if str(cfg.evolve_strategy) == STRATEGY_INLINE:
+            status["reason"] = "evolve_strategy is inline; nothing matures in the background"
+            return status
+        if self.stage not in (STAGE_FINISHED, STAGE_RENDERED):
+            status["reason"] = f"the turn is {self.stage!r}; nothing has shipped yet"
+            return status
+        if not self.fork_id:
+            status["reason"] = "no learning fork belongs to this turn"
+            return status
+        record = self.pool.get(self.fork_id)
+        if record is None:
+            status["reason"] = f"fork {self.fork_id} is no longer in the pool"
+            return status
+        if record.state == STATE_GATED_ACTIVE:
+            status["gated"] = True
+            status["reason"] = "this fork already graduated; CLIP is optional for it"
+            return status
+        chosen = list(self._bg_pairs) if pairs is None else list(pairs)
+        if not chosen:
+            status["reason"] = "no teacher conditioning was cached for this scene"
+            return status
+        if status["running"]:
+            status["reason"] = "a background learner is already running"
+            return status
+        self._bg_pairs = chosen
+        self._bg_yield.clear()
+        self._bg_stop.clear()
+        self._bg_row = _blank_bg_row()
+        self._bg_row["state"] = "running"
+        self._bg_row["fork_id"] = str(self.fork_id)
+        if threaded:
+            self._bg_thread = threading.Thread(
+                target=self._background_loop, name="xmoe-jit-bg-evolve", daemon=True
+            )
+            self._bg_thread.start()
+        else:
+            self._bg_thread = None
+            self._background_loop()
+        status = self.bg_evolve_status()
+        status["started"] = True
+        return status
+
+    def _background_loop(self) -> None:
+        """Chunked distill a new request can take over at a step boundary.
+
+        Every chunk ends by writing the weights and the ledger to SSD, so an
+        interruption -- or a crash -- loses at most ``BG_CHUNK_STEPS`` steps of
+        maths and never a graduation.  The whole chunk runs under ``self._lock``,
+        which is exactly why :meth:`yield_background` must never take it.
+        """
+        cfg = self.config
+        row = self._bg_row
+        opened = time.perf_counter()
+
+        def note_state(state: str, reason: str) -> None:
+            if row.get("state") == "running":
+                row["state"] = str(state)
+            if reason:
+                row["reason"] = str(reason)
+
+        try:
+            while True:
+                if int(row["steps"]) >= int(cfg.bg_evolve_max_steps):
+                    note_state(
+                        "max_steps",
+                        f"spent bg_evolve_max_steps {int(cfg.bg_evolve_max_steps)}",
+                    )
+                    break
+                if self._bg_stop.is_set():
+                    note_state("stopped", "the caller stopped the learner")
+                    break
+                if self._bg_yield.is_set():
+                    note_state(
+                        "yielded", "a new request arrived; the newest weights are on SSD"
+                    )
+                    break
+                with self._lock:
+                    rows = self._train(
+                        BG_CHUNK_STEPS,
+                        self._bg_pairs,
+                        stage="background",
+                        yield_check=lambda: self._bg_yield.is_set()
+                        or self._bg_stop.is_set(),
+                    )
+                    row["steps"] = int(row["steps"]) + len(rows)
+                    row["chunks"] = int(row["chunks"]) + 1
+                    probe = self._bg_probe()
+                    row["eval_cos"] = probe.get("cos_cond")
+                    row["eval_cos_pooled"] = probe.get("cos_pooled")
+                    self._persist_background(len(rows))
+                    cos_cond = probe.get("cos_cond")
+                    cos_pooled = probe.get("cos_pooled")
+                    cleared = (
+                        cos_cond is not None
+                        and cos_pooled is not None
+                        and float(cos_cond) >= float(cfg.bg_evolve_target_cos)
+                        and float(cos_pooled) >= float(cfg.bg_evolve_target_pooled)
+                    )
+                    if cleared:
+                        if self._graduate_fork(probe, steps=int(row["steps"])):
+                            row["gated"] = True
+                        row["state"] = "gated" if row["gated"] else "gate_refused"
+                        row["reason"] = (
+                            f"both cosines cleared the bar "
+                            f"(cos_cond={float(cos_cond):.4f}, "
+                            f"cos_pooled={float(cos_pooled):.4f})"
+                        )
+                        if str(cfg.evolve_strategy) == STRATEGY_BACKGROUND:
+                            break
+                if self._bg_yield.is_set():
+                    note_state(
+                        "yielded", "a new request arrived; the newest weights are on SSD"
+                    )
+                    break
+                budget = float(cfg.bg_evolve_budget_s)
+                if budget > 0.0 and (time.perf_counter() - opened) >= budget:
+                    note_state(
+                        "budget",
+                        f"bg_evolve_budget_s {budget:g}s spent at step "
+                        f"{int(row['steps'])}",
+                    )
+                    break
+        except Exception as exc:  # pragma: no cover - a learner must not die silent
+            row["state"] = "error"
+            row["reason"] = f"{type(exc).__name__}: {exc}"
+            self._note(f"background learner died: {row['reason']}")
+        finally:
+            row["elapsed_sec"] = round(time.perf_counter() - opened, 6)
+            if row.get("state") == "running":
+                row["state"] = "idle"
+
+    def _persist_background(self, chunk_steps: int) -> None:
+        """Push the newest weights into both the bank file and the fork slot."""
+        if self.bank_path is None or not self.config.persist:
+            return
+        try:
+            self.bank.save(self.bank_path)
+        except (ColdCloneError, OSError) as exc:
+            self._note(f"background save of the RW bank failed: {exc}")
+            return
+        if self.pool.get(self.fork_id) is None:
+            return
+        try:
+            self.pool.put_weights(self.fork_id, self.bank.tensor_payload())
+            self.pool.touch(self.fork_id, steps=int(chunk_steps))
+            self.pool.save()
+        except (L2ForkPoolError, ColdCloneError, OSError) as exc:
+            self._note(f"background save of fork {self.fork_id} failed: {exc}")
+
+    def _bg_probe(self) -> dict[str, Any]:
+        """Score what the grown clone would draw with right now, teacher-free.
+
+        The bar is the same one :meth:`_probe_quality` uses -- both the
+        cross-attention embeds and the pooled ADM input -- because graduating a
+        fork on one cosine alone is how a picture ends up sharp and wrong.
+        """
+        empty = {"loss": None, "cos_cond": None, "cos_pooled": None, "quality": None}
+        if not self._bg_pairs:
+            return empty
+        pair = self._bg_pairs[0]
+        try:
+            with torch.no_grad():
+                out = self.bank.condition(self.primary, pair.tap)
+                measured = clip_distill_loss(
+                    out["prompt_embeds"], pair.cond, out["pooled"], pair.pooled
+                )
+        except (ColdCloneError, RuntimeError) as exc:
+            self._note(
+                f"background probe unavailable: {type(exc).__name__}: {exc}"
+            )
+            return empty
+        cos_cond = _finite_or_none(measured["cos_cond"])
+        cos_pooled = _finite_or_none(measured["cos_pooled"])
+        quality = None
+        if cos_cond is not None and cos_pooled is not None:
+            quality = min(float(cos_cond), float(cos_pooled))
+        if cos_cond is not None:
+            self.eval_cos = cos_cond
+        if cos_pooled is not None:
+            self.eval_cos_pooled = cos_pooled
+        return {
+            "loss": _finite_or_none(measured["loss"].detach().item()),
+            "cos_cond": cos_cond,
+            "cos_pooled": cos_pooled,
+            "quality": quality,
+        }
+
+    def _graduate_fork(self, probe: Mapping[str, Any], *, steps: int) -> bool:
+        """Open the gate: this fork has proven it can draw without CLIP.
+
+        Weights land on SSD before the ledger says "gated", never the other way
+        round -- a manifest claiming a graduation whose weights were never written
+        would hand the next turn an untrained clone and call it CLIP-free.
+        """
+        quality = probe.get("quality")
+        if quality is None:
+            return False
+        cos_cond = probe.get("cos_cond")
+        cos_pooled = probe.get("cos_pooled")
+        self.bank.bump_version()
+        if self.bank_path is not None:
+            try:
+                self.bank.save(self.bank_path)
+            except (ColdCloneError, OSError) as exc:
+                self._note(f"graduation could not save the RW bank: {exc}")
+                return False
+        if self.replay_path is not None:
+            try:
+                self.replay.record_quality(float(quality))
+                self.replay.save(self.replay_path)
+            except (ColdCloneError, OSError, RuntimeError) as exc:
+                self._note(f"graduation could not update the replay ledger: {exc}")
+        record = self.pool.get(self.fork_id)
+        if record is None:
+            return False
+        if record.state == STATE_GATED_ACTIVE:
+            return True
+        try:
+            self.pool.put_weights(self.fork_id, self.bank.tensor_payload())
+            self.pool.mark(
+                self.fork_id,
+                STATE_GATED_ACTIVE,
+                score=cos_cond,
+                score_pooled=cos_pooled,
+                steps=int(steps),
+                note=(
+                    "background learner cleared cos_cond="
+                    f"{float(cos_cond or 0.0):.4f} cos_pooled={float(cos_pooled or 0.0):.4f}"
+                ),
+            )
+            self.pool.save()
+        except (L2ForkPoolError, ColdCloneError, OSError) as exc:
+            self._note(f"fork {self.fork_id} could not graduate: {exc}")
+            return False
+        self._note(
+            f"fork {self.fork_id} graduated to gated_active: CLIP is now optional for it"
+        )
+        return True
+
+    def yield_background(self, *, timeout: float = JOIN_TIMEOUT_S) -> dict[str, Any]:
+        """Pause the learner so an arriving request can take the weights safely.
+
+        The join deliberately happens *outside* ``self._lock``: the learner holds
+        that lock for a whole chunk, and taking it here would make an arriving
+        request wait out the very chunk it is trying to cut short.
+        """
+        thread = self._bg_thread
+        if thread is None or not thread.is_alive():
+            self._bg_thread = None
+            return self.bg_evolve_status()
+        self._bg_yield.set()
+        thread.join(timeout=float(timeout))
+        if thread.is_alive():
+            self._note(
+                "background learner outlived the yield timeout; its last saved chunk stands"
+            )
+        else:
+            self._bg_thread = None
+            self._bg_yield.clear()
+        return self.bg_evolve_status()
 
     def _persist(self) -> dict[str, Any]:
         """Save RW bank + replay buffer atomically; never a partial file."""
@@ -2176,6 +2753,14 @@ class JitSynthesisSession:
         self._cancel.set()
         if self._thread is not None:
             self._thread.join(timeout=JOIN_TIMEOUT_S)
+        # A learner left running after an abort would keep writing weights for a
+        # turn the caller just threw away.  Stopping it here, after the stage
+        # guard, is what keeps "abort after a render" legal while still reaping a
+        # learner that outlived the picture.
+        self._bg_stop.set()
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            self._bg_thread.join(timeout=JOIN_TIMEOUT_S)
+        self._bg_thread = None
         self._release_teacher()
         if reason:
             self._note(f"aborted: {reason}")
@@ -2416,7 +3001,7 @@ class JitSynthesisSession:
             return round(first, 6), round(last, 6), drop
 
         spans = {}
-        for stage in ("stage_a1", "stage_a2"):
+        for stage in ("stage_a1", "stage_a2", "background"):
             spans[stage] = pick(
                 [row for row in self.loss_curve if row.get("stage") == stage], "loss_clip"
             )
@@ -2430,6 +3015,12 @@ class JitSynthesisSession:
         first, last, drop = span["whole"]
         a1_first, a1_last, a1_drop = span["stage_a1"]
         a2_first, a2_last, a2_drop = span["stage_a2"]
+        bg_first, bg_last, bg_drop = span["background"]
+        fork_row = {}
+        if self.fork_id:
+            record = self.pool.get(self.fork_id)
+            if record is not None:
+                fork_row = record.as_dict()
         # A [T, N] tap is stored batched, so the shape summary is re-labelled with
         # the layout the vessel actually sent -- the caller wants to know its own
         # sequence survived, not what the bank padded it to.
@@ -2474,6 +3065,11 @@ class JitSynthesisSession:
             "cold_slots_used": len(self.train_keys),
             "cold_slot_keys": list(self.train_keys),
             "primary_slot": self.bank.slots[self.primary].key if self.train_slots else "",
+            "evolve_strategy": str(cfg.evolve_strategy),
+            "decision_source": self.decision_source,
+            "fork_id": str(self.fork_id),
+            "warm_from": str(self.warm_from),
+            "fork_sim": self.fork_sim,
             "stage_a1_steps": int(self.stage_a1_steps),
             "stage_a1_sec": float(self.stage_a1_sec),
             "stage_a2_steps": int(self.stage_a2_steps),
@@ -2491,6 +3087,10 @@ class JitSynthesisSession:
             "router": router_now,
             "guard_stage_a1": self.guard_a1.report() if self.guard_a1 else {},
             "guard_stage_a2": self.guard_a2.report() if self.guard_a2 else {},
+            "guard_background": self.guard_bg.report() if self.guard_bg else {},
+            "fork": fork_row,
+            "pool": self.pool.stats(),
+            "bg_evolve": self.bg_evolve_status(),
             "loss_first": first,
             "loss_last": last,
             "loss_drop_pct": drop,
@@ -2500,6 +3100,9 @@ class JitSynthesisSession:
             "loss_first_a2": a2_first,
             "loss_last_a2": a2_last,
             "loss_drop_pct_a2": a2_drop,
+            "loss_first_background": bg_first,
+            "loss_last_background": bg_last,
+            "loss_drop_pct_background": bg_drop,
             "loss_span_basis": "clip_distill_term",
             "n_loss_rows": len(self.loss_curve),
             "stage_a1_error": self._a1_error,
@@ -2520,9 +3123,14 @@ class JitSynthesisSession:
 
 
 __all__ = [
+    "BG_CHUNK_STEPS",
     "BLEND_HIGH_COS",
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
+    "DEFAULT_BG_EVOLVE_BUDGET_S",
+    "DEFAULT_BG_EVOLVE_MAX_STEPS",
+    "DEFAULT_BG_EVOLVE_TARGET_COS",
+    "DEFAULT_BG_EVOLVE_TARGET_POOLED",
     "DEFAULT_BOOTSTRAP_STEPS",
     "DEFAULT_BLEND_CURVE",
     "DEFAULT_CLIP_WEIGHT",
@@ -2559,6 +3167,10 @@ __all__ = [
     "STAGE_PRE_RUNNING",
     "STAGE_RENDERED",
     "STATE_DIR_ENV",
+    "STRATEGIES",
+    "STRATEGY_BACKGROUND",
+    "STRATEGY_INLINE",
+    "STRATEGY_SILENT_MATURATION",
     "ScenePair",
     "TEACHER_BACKENDS",
     "TEACHER_AUTO",
@@ -2591,4 +3203,5 @@ __all__ = [
     "unit_rms",
     "teacher_blend_for",
     "think_distill_loss",
+    "WARM_FORK_MIN_SIM",
 ]

@@ -24,6 +24,14 @@ Covered:
 * a misspelled configuration key refuses the turn instead of drawing at the
   wrong settings;
 * a request that omits ``prompt`` still draws (the config carries no prompt);
+* the five learning-pool commands (``fork_l2`` / ``meta_map`` / ``linguistic_step``
+  / ``pool_status`` / ``bg_evolve_status``) answer ``<cmd>_ok``, never draw and
+  never end the turn; a bad row costs only its own command;
+* a directive may note, mature or archive a fork but can never open the quality
+  gate, so the ledger stays put until something measures;
+* ``keep_open: true`` holds the worker between two turns, and with
+  ``evolve_strategy`` = ``background_after_clip`` the post-draw learner spends
+  ``bg_grace_s`` maturing the fork *after* the PNG has been handed back;
 * subprocess end to end: ``--ndjson`` and ``--request``, plus ``--print-config``.
 """
 
@@ -43,7 +51,8 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Union
+from typing import Any, Dict, Iterable, List, Tuple, Union
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -52,6 +61,17 @@ if str(ROOT / "src") not in sys.path:
 import numpy as np
 import torch
 
+from xmoe_rw.jit_synthesis import STRATEGY_BACKGROUND, STRATEGY_INLINE
+from xmoe_rw.l2_fork_pool import (
+    POOL_MANIFEST_FILENAME,
+    STATE_FORKED,
+    STATE_PRUNED,
+    STATE_GATED_ACTIVE,
+    STATE_MATURING,
+    TRACK_LINGUISTIC_RW,
+    TRACK_MODALITY_GEN,
+)
+from xmoe_rw.linguistic_rw import ACTIONS
 from xmoe_rw.loaders import sdxl_runtime as R
 from xmoe_rw.workers import jit_image_worker as W
 
@@ -554,6 +574,354 @@ class TapFormatTest(WorkerTestCase):
 
 
 @unittest.skipUnless(HAVE_DIFFUSERS, "the synthetic SDXL fixture needs diffusers")
+def read_back_pair(where: Path, rows: int = 16, seed: int = 11) -> Tuple[Path, Path]:
+    """A ``(h_pre, h_post)`` pair a read-back fork can actually reduce.
+
+    The target is a squashed linear map of the input, so a low-rank residual has
+    something real to learn and the judge has something real to measure.
+    """
+    gen = torch.Generator().manual_seed(int(seed))
+    weight = torch.randn(DIM, DIM, generator=gen) * 0.35
+    hidden = torch.randn(int(rows), DIM, generator=gen)
+    target = torch.tanh(hidden @ weight)
+    pre = where / f"ling-pre-{rows}-{seed}.npy"
+    post = where / f"ling-post-{rows}-{seed}.npy"
+    np.save(pre, hidden.numpy().astype("float32"))
+    np.save(post, target.numpy().astype("float32"))
+    return pre, post
+
+
+def pool_forks(where: Path, track: str = TRACK_MODALITY_GEN) -> List[Dict[str, Any]]:
+    """The learning ledger straight off SSD, keyed by track."""
+    manifest = Path(where) / POOL_MANIFEST_FILENAME
+    if not manifest.is_file():
+        return []
+    blob = json.loads(manifest.read_text(encoding="utf-8"))
+    return [row for row in blob.get("forks", []) if str(row.get("track")) == track]
+
+
+class PoolPipeTestCase(WorkerTestCase):
+    """A resident worker on real pipes, so a command can use the id the last wrote."""
+
+    def resident(self, **kw: Any) -> PipeWorker:
+        worker = PipeWorker()
+        self.addCleanup(worker.close)
+        worker.start(**kw)
+        return worker
+
+    def ask(self, worker: PipeWorker, row: Dict[str, Any], cmd: str) -> Dict[str, Any]:
+        """Send one command and return its next ``<cmd>_ok`` reply."""
+        want = cmd + W.OK_SUFFIX
+        target = len(by_name(worker.events, want)) + 1
+        worker.send(row)
+        stop = time.time() + 120.0
+        while time.time() < stop:
+            worker.pump(0.2)
+            rows = by_name(worker.events, want)
+            if len(rows) >= target:
+                return rows[-1]
+        raise AssertionError(f"no {want} reply for {row!r}: {worker.events!r}")
+
+
+class LearningPoolCommandTest(PoolPipeTestCase):
+    """The ledger commands: they book learning forks, and never touch a card."""
+
+    def test_pool_status_reports_an_empty_ledger(self) -> None:
+        tmp = self.state_dir()
+        worker = self.resident()
+        out = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        self.assertTrue(bool(out["ok"]))
+        self.assertEqual(0, int(out["pool"]["live"]))
+        self.assertEqual([], out["forks_by_track"][TRACK_MODALITY_GEN])
+        self.assertEqual([], out["forks_by_track"][TRACK_LINGUISTIC_RW])
+        # a ledger read is not a turn: nothing drew, nothing ended
+        self.assertFalse(by_name(worker.events, W.DONE_EVENT), msg=str(worker.events))
+        self.assertFalse(by_name(worker.events, W.ERROR_EVENT), msg=str(worker.events))
+        self.assertTrue(worker.thread.is_alive())
+
+    def test_fork_l2_books_the_child_and_the_ledger_survives_a_reload(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        worker = self.resident()
+        out = self.ask(worker, cmd_row(tmp, W.FORK_L2, origin_key="L12/E88",
+                                       prefill_weight=7.5, hidden_pre_path=str(tap)),
+                       W.FORK_L2)
+        fork = out["fork"]
+        self.assertEqual("L12/E88", fork["origin_key"])
+        self.assertEqual(TRACK_MODALITY_GEN, fork["track"])
+        self.assertEqual(STATE_FORKED, fork["state"])
+        # ``l1_promoted`` is a statement about the parent going back to the 2080 Ti;
+        # the child stays booked here either way, which is the point of the pool
+        self.assertTrue(bool(fork["l1_promoted"]))
+        self.assertEqual(7.5, float(fork["prefill_weight"]))
+        self.assertEqual(POOL_MANIFEST_FILENAME, Path(str(out["manifest"])).name)
+        self.assertTrue((tmp / POOL_MANIFEST_FILENAME).is_file())
+        # the next command re-reads the ledger from SSD rather than trusting memory
+        again = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        self.assertEqual(1, int(again["pool"]["live"]))
+        self.assertEqual(1, int(again["pool"]["keys"]),
+                         msg="the tap should key the fork for the next turn's lookup")
+        self.assertEqual([fork["fork_id"]],
+                         [row["fork_id"] for row in again["forks_by_track"][TRACK_MODALITY_GEN]])
+        self.assertEqual(1, int(again["pool"]["tracks"][TRACK_MODALITY_GEN][STATE_FORKED]))
+
+    def test_fork_l2_without_an_origin_key_only_costs_that_command(self) -> None:
+        tmp = self.state_dir()
+        worker = self.resident()
+        worker.send(cmd_row(tmp, W.FORK_L2, prefill_weight=1.0))
+        self.assertTrue(worker.await_event(W.ERROR_EVENT, timeout=60.0),
+                        msg=f"a parentless fork must be refused: {worker.events!r}")
+        err = first(worker.events, W.ERROR_EVENT)
+        self.assertEqual(W.FORK_L2, err["cmd"])
+        self.assertIn("origin_key", str(err["error"]))
+        self.assertFalse(by_name(worker.events, W.DONE_EVENT),
+                         msg="a bad ledger row must not end the turn")
+        out = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        self.assertEqual(0, int(out["pool"]["live"]))
+
+    def test_a_pool_command_with_no_state_directory_is_refused(self) -> None:
+        worker = self.resident()
+        with mock.patch.dict(os.environ):
+            os.environ.pop(W.STATE_DIR_ENV, None)
+            worker.send(cmd_row(self.state_dir(), W.POOL_STATUS, rw_state_dir=""))
+            self.assertTrue(worker.await_event(W.ERROR_EVENT, timeout=60.0),
+                            msg=str(worker.events))
+        err = first(worker.events, W.ERROR_EVENT)
+        self.assertEqual(W.POOL_STATUS, err["cmd"])
+        self.assertIn("rw_state_dir", str(err["error"]))
+        self.assertIn(W.STATE_DIR_ENV, str(err["error"]))
+        self.assertFalse(by_name(worker.events, W.DONE_EVENT), msg=str(worker.events))
+
+    def test_meta_map_briefs_the_thinker_from_the_pool(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        worker = self.resident()
+        booked = self.ask(worker, cmd_row(tmp, W.FORK_L2, origin_key="L12/E88",
+                                          hidden_pre_path=str(tap)), W.FORK_L2)
+        brief = self.ask(worker, cmd_row(tmp, W.META_MAP, hidden_pre_path=str(tap), top_k=3),
+                         W.META_MAP)
+        self.assertEqual(DIM, int(brief["probe_dim"]))
+        self.assertEqual(1, int(brief["live"]))
+        self.assertEqual(1, len(brief["candidates"]), msg=str(brief))
+        best = brief["candidates"][0]
+        self.assertEqual(booked["fork"]["fork_id"], best["fork_id"])
+        self.assertEqual(STATE_FORKED, best["state"])
+        self.assertEqual(TRACK_MODALITY_GEN, best["track"])
+        # the same tap that booked the fork is its own closest match
+        self.assertAlmostEqual(1.0, float(best["sim"]), places=5)
+        self.assertIn(best["action"], ACTIONS)
+        self.assertEqual(best["action"], brief["action"])
+        self.assertGreaterEqual(float(best["proficiency"]), 0.0)
+
+    def test_a_directive_can_note_but_can_never_open_the_gate(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        worker = self.resident()
+        booked = self.ask(worker, cmd_row(tmp, W.FORK_L2, origin_key="L9/E3",
+                                          hidden_pre_path=str(tap)), W.FORK_L2)
+        fork_id = str(booked["fork"]["fork_id"])
+        brief = self.ask(worker, cmd_row(tmp, W.META_MAP, hidden_pre_path=str(tap),
+                                         directives=[
+                                             {"action": "note", "fork_id": fork_id,
+                                              "note": "softer light next time"},
+                                             {"action": "activate", "fork_id": fork_id,
+                                              "bypass_quality_gate": True},
+                                         ]), W.META_MAP)
+        rows = {str(row["action"]): row for row in brief["directives"]}
+        self.assertTrue(bool(rows["note"]["applied"]), msg=str(rows))
+        self.assertEqual(STATE_FORKED, rows["note"]["state_after"])
+        activate = rows["activate"]
+        self.assertFalse(bool(activate["applied"]),
+                         msg="an ungated fork cannot be activated by request")
+        self.assertEqual(["bypass_quality_gate"], activate["refused_keys"])
+        self.assertIn("measured", str(activate["reason"]))
+        self.assertEqual(STATE_FORKED, activate["state_after"])
+        # the ledger on disk agrees: nothing graduated
+        status = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        self.assertEqual([STATE_FORKED],
+                         [row["state"] for row in status["forks_by_track"][TRACK_MODALITY_GEN]])
+
+    def test_linguistic_step_grows_a_read_back_fork_on_its_own_track(self) -> None:
+        tmp = self.state_dir()
+        pre, post = read_back_pair(tmp)
+        worker = self.resident()
+        out = self.ask(worker, cmd_row(tmp, W.LINGUISTIC_STEP, origin_key="L0/E0",
+                                       hidden_pre_path=str(pre), h_post_path=str(post),
+                                       train_steps=3, lr=5.0e-3), W.LINGUISTIC_STEP)
+        ling = out["linguistic"]
+        self.assertGreaterEqual(int(ling["steps_taken"]), 1, msg=str(ling))
+        self.assertLessEqual(int(ling["steps_kept"]), int(ling["steps_taken"]))
+        self.assertEqual(3, int(ling["steps_taken"]))
+        fork = out["fork"]
+        self.assertEqual(TRACK_LINGUISTIC_RW, fork["track"])
+        self.assertEqual("L0/E0", fork["origin_key"])
+        self.assertNotEqual(STATE_PRUNED, fork["state"])
+        self.assertTrue(bool(fork["weights"].get("file")),
+                        msg="a grown fork belongs on SSD, gated or not")
+        status = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        gen = status["forks_by_track"][TRACK_MODALITY_GEN]
+        self.assertEqual([], gen, msg="a read-back fork must not book on the draw track")
+        self.assertEqual([fork["fork_id"]],
+                         [row["fork_id"] for row in status["forks_by_track"][TRACK_LINGUISTIC_RW]])
+
+    def test_linguistic_step_refuses_a_fork_from_the_other_track(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        pre, post = read_back_pair(tmp)
+        worker = self.resident()
+        booked = self.ask(worker, cmd_row(tmp, W.FORK_L2, origin_key="L12/E88",
+                                          hidden_pre_path=str(tap)), W.FORK_L2)
+        worker.send(cmd_row(tmp, W.LINGUISTIC_STEP, fork_id=str(booked["fork"]["fork_id"]),
+                            hidden_pre_path=str(pre), h_post_path=str(post)))
+        self.assertTrue(worker.await_event(W.ERROR_EVENT, timeout=60.0),
+                        msg=f"a draw fork must not be trained as a read-back fork: {worker.events!r}")
+        err = first(worker.events, W.ERROR_EVENT)
+        self.assertEqual(W.LINGUISTIC_STEP, err["cmd"])
+        self.assertIn(TRACK_LINGUISTIC_RW, str(err["error"]))
+        status = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        self.assertEqual(1, int(status["pool"]["live"]))
+        self.assertEqual([TRACK_MODALITY_GEN],
+                         [row["track"] for row in status["forks_by_track"][TRACK_MODALITY_GEN]])
+
+    def test_bg_evolve_status_without_a_session_says_new(self) -> None:
+        tmp = self.state_dir()
+        code, events = self.serve([cmd_row(tmp, W.BG_EVOLVE_STATUS)])
+        self.assertEqual(0, code)
+        out = first(events, W.BG_EVOLVE_STATUS + W.OK_SUFFIX)
+        self.assertEqual("new", out["state"])
+        self.assertFalse(bool(out["running"]))
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+
+
+class PostDrawMaturationTest(PoolPipeTestCase):
+    """The learner that starts once the PNG is already back in the caller's hands."""
+
+    def draw_rows(self, tmp: Path, *, png: str = "fox.png",
+                  **kw: Any) -> List[Dict[str, Any]]:
+        """A whole think-parallel turn, and nothing after it.
+
+        A render closes the turn, so the ledger is read from disk afterwards
+        rather than asked for as a fourth line that would never be reached.
+        """
+        tap = npy_file(tmp, rows=16, seed=4)
+        post = npy_file(tmp, rows=6, seed=9)
+        return [
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                    prompt="a red fox at dusk",
+                    bootstrap_prompts=["snow on a tin roof"], **kw),
+            cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                    h_post_path=str(post), out_png=str(tmp / png), **kw),
+        ]
+
+    def test_inline_strategy_adds_nothing_after_the_picture(self) -> None:
+        tmp = self.state_dir()
+        code, events = self.serve(self.draw_rows(tmp, evolve_strategy=STRATEGY_INLINE))
+        self.assertEqual(0, code)
+        self.assertEqual(1, len(by_name(events, W.DONE_EVENT)), msg=str(events))
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]), msg=str(events))
+        self.assertEqual([], pool_forks(tmp),
+                         msg="the default strategy books no learning fork")
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+
+    def test_the_grace_window_matures_the_fork_after_the_picture(self) -> None:
+        tmp = self.state_dir()
+        rows = self.draw_rows(tmp, evolve_strategy=STRATEGY_BACKGROUND,
+                              bg_evolve_target_cos=0.55, bg_evolve_target_pooled=0.90,
+                              bg_evolve_max_steps=32, bg_evolve_budget_s=60.0)
+        code, events = self.serve(rows, bg_grace_s=1.0)
+        self.assertEqual(0, code, msg=str(events))
+        self.assertEqual(1, len(by_name(events, W.DONE_EVENT)), msg=str(events))
+        done = first(events, W.DONE_EVENT)
+        self.assertTrue(bool(done["ok"]), msg=str(done))
+        self.assertEqual(PNG_MAGIC, (tmp / "fox.png").read_bytes()[: len(PNG_MAGIC)])
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+        # the grace window runs after the picture went out, so the ledger on SSD
+        # is exactly what the learner flushed once the caller already had the PNG
+        forks = pool_forks(tmp)
+        self.assertEqual(1, len(forks), msg=str(sorted((tmp).glob("*"))))
+        fork = forks[0]
+        self.assertGreater(int(fork["steps"]), 0,
+                           msg="the grace window must have spent real learning steps")
+        self.assertIn(fork["state"], (STATE_MATURING, STATE_GATED_ACTIVE))
+        self.assertTrue(bool(fork["weights"].get("file")), msg=str(fork))
+
+    def test_keep_open_holds_the_worker_between_two_turns(self) -> None:
+        tmp = self.state_dir()
+        growing = {"evolve_strategy": STRATEGY_BACKGROUND, "bg_evolve_target_cos": 0.55,
+                   "bg_evolve_target_pooled": 0.90, "bg_evolve_max_steps": 32,
+                   "bg_evolve_budget_s": 60.0}
+        tap = npy_file(tmp, rows=16, seed=4)
+        worker = self.resident(unet_loader=tiny_unet_loader)
+        worker.send(cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                            prompt="a red fox at dusk",
+                            bootstrap_prompts=["snow on a tin roof"], **growing))
+        self.assertTrue(worker.await_event(W.ACCEPTED_EVENT, timeout=120.0),
+                        msg=str(worker.events))
+        worker.send(cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                            h_post_path=str(npy_file(tmp, rows=6, seed=9)),
+                            out_png=str(tmp / "one.png"), keep_open=True, **growing))
+        self.assertTrue(worker.await_event(W.DONE_EVENT, timeout=240.0), msg=str(worker.events))
+        self.assertTrue(worker.thread.is_alive(), "keep_open must not close the worker")
+        # the learner is running while stdin sits idle, and a probe still answers
+        first_probe = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        live = first_probe["forks_by_track"][TRACK_MODALITY_GEN]
+        self.assertEqual(1, len(live), msg=str(first_probe["pool"]))
+        steps_before = sum(int(row["steps"]) for row in live)
+        watch = self.ask(worker, cmd_row(tmp, W.BG_EVOLVE_STATUS), W.BG_EVOLVE_STATUS)
+        self.assertEqual(str(watch["strategy"]), STRATEGY_BACKGROUND)
+        self.assertEqual(str(live[0]["fork_id"]), str(watch["fork_id"]))
+        # a second same-family turn takes the learner back and draws again
+        worker.send(cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox from another angle",
+                            h_post_path=str(npy_file(tmp, rows=6, seed=13)),
+                            out_png=str(tmp / "two.png"), keep_open=True, **growing))
+        stop = time.time() + 240.0
+        while time.time() < stop and len(by_name(worker.events, W.DONE_EVENT)) < 2:
+            worker.pump(0.2)
+        self.assertEqual(2, len(by_name(worker.events, W.DONE_EVENT)), msg=str(worker.events))
+        self.assertEqual(PNG_MAGIC, (tmp / "two.png").read_bytes()[: len(PNG_MAGIC)])
+        self.assertEqual([], by_name(worker.events, W.ERROR_EVENT), msg=str(worker.events))
+        # each turn books its own fork, warm-started from the closest one it
+        # already knows, so what must never happen is the ledger going quiet
+        stop = time.time() + 60.0
+        again = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        grown = sum(int(row["steps"]) for row in again["forks_by_track"][TRACK_MODALITY_GEN])
+        while time.time() < stop and grown <= steps_before:
+            time.sleep(0.25)
+            again = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+            grown = sum(int(row["steps"]) for row in again["forks_by_track"][TRACK_MODALITY_GEN])
+        self.assertGreater(grown, steps_before,
+                           msg="the learner must keep growing between turns: " + str(again["pool"]))
+        booked = [row["fork_id"] for row in again["forks_by_track"][TRACK_MODALITY_GEN]]
+        second = by_name(worker.events, W.DONE_EVENT)[1]["fork_id"]
+        self.assertIn(second, booked, msg="the second turn's fork belongs on the ledger")
+        worker.close_write()
+        self.assertTrue(worker.join(), "EOF must still retire a resident worker")
+        self.assertEqual([0], worker.codes)
+        # the loop is gone: drain the last rows it wrote before the pipe closed
+        drain = time.time() + 5.0
+        while not worker.eof and time.time() < drain:
+            worker.pump(0.2)
+        eof = first(worker.events, W.EOF_EVENT)
+        self.assertIn(eof["state"], ("rendered", "finished"), msg=str(eof))
+
+    def test_abort_with_keep_open_leaves_the_loop_reading(self) -> None:
+        tmp = self.state_dir()
+        tap = npy_file(tmp, rows=16)
+        worker = self.resident()
+        worker.send(cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                            prompt="a red fox at dusk"))
+        self.assertTrue(worker.await_event(W.READY_EVENT, timeout=120.0), msg=str(worker.events))
+        worker.send(cmd_row(tmp, W.ABORT, keep_open=True, reason="the user changed their mind"))
+        self.assertTrue(worker.await_event(W.ABORTED_EVENT, timeout=60.0), msg=str(worker.events))
+        self.assertTrue(worker.thread.is_alive(), "keep_open must survive an abort")
+        out = self.ask(worker, cmd_row(tmp, W.POOL_STATUS), W.POOL_STATUS)
+        self.assertEqual(0, int(out["pool"]["live"]),
+                         msg="an aborted turn books nothing and matures nothing")
+        worker.close_write()
+        self.assertTrue(worker.join(), "EOF must still retire a resident worker")
+        self.assertEqual([0], worker.codes)
+
+
 class SubprocessTest(unittest.TestCase):
     """A real card-free process, a real checkpoint, the real default loaders."""
 
@@ -657,6 +1025,26 @@ class SubprocessTest(unittest.TestCase):
             proc = self.run_worker(["--request", str(source)], "")
             self.assertEqual(2, proc.returncode, msg=str(source))
             self.assertIn(expect, first(events_of(proc.stdout), W.ERROR_EVENT)["error"])
+
+    def test_pool_commands_over_a_real_subprocess(self) -> None:
+        holder = self.tmp / "pool-sub"
+        holder.mkdir(parents=True, exist_ok=True)
+        payload = "".join(json.dumps(row) + "\n" for row in (
+            self.request_row(W.FORK_L2, origin_key="L12/E88", hidden_pre_path=str(self.tap),
+                             rw_state_dir=str(holder)),
+            self.request_row(W.POOL_STATUS, rw_state_dir=str(holder)),
+        ))
+        proc = self.run_worker(["--ndjson", "--bg-grace-s", "0.25"], payload)
+        self.assertEqual(0, proc.returncode, msg=proc.stderr[-2000:])
+        events = events_of(proc.stdout)
+        booked = first(events, W.FORK_L2 + W.OK_SUFFIX)
+        self.assertEqual(TRACK_MODALITY_GEN, booked["fork"]["track"])
+        status = first(events, W.POOL_STATUS + W.OK_SUFFIX)
+        self.assertEqual(1, int(status["pool"]["live"]))
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=proc.stdout)
+        self.assertEqual([], by_name(events, W.DONE_EVENT),
+                         msg="a ledger command must not draw or end the loop")
+        self.assertTrue((holder / POOL_MANIFEST_FILENAME).is_file())
 
     def test_print_config_needs_no_card_and_no_download(self) -> None:
         request = self.tmp / "cfg.json"

@@ -87,6 +87,137 @@ class ClipTeacherError(RuntimeError):
 
 
 # --------------------------------------------------------------------------- #
+# the naming dialects a single-file SDXL really ships
+# --------------------------------------------------------------------------- #
+#: word embedding tables, every packer's spelling.  ``token_embedding.weight``
+#: is what OpenCLIP calls it, ``word_embeddings`` what transformers calls it,
+#: and a ComfyUI-renamed file can park either one under ``transformer.``.
+WORD_EMBEDDING_SUFFIXES: tuple[str, ...] = (
+    "embeddings.word_embeddings.weight",
+    "embeddings.token_embedding.weight",
+    "token_embedding.weight",
+    "transformer.token_embedding.weight",
+    "text_model.embeddings.token_embedding.weight",
+)
+
+#: position embeddings.  Order is load-bearing: OpenCLIP stores the table as a
+#: **bare 2-D parameter called ``positional_embedding``**, with no ``.weight``
+#: behind it, and a real ``...embedders.1.model`` subtree has nothing else that
+#: could stand in for it.  The HF spellings stay first because they carry the
+#: same tensor under a longer name; ``position_ids`` is last and only survives
+#: the width check when it really is an embedding-shaped row set.
+POSITION_EMBEDDING_SUFFIXES: tuple[str, ...] = (
+    "embeddings.position_embedding.weight",
+    "embeddings.position_embeddings.weight",
+    "position_embedding.weight",
+    "positional_embedding",
+    "positional_embedding.weight",
+    "embeddings.position_ids",
+)
+
+#: fused q/k/v, dialect by dialect.  ``attn.in_proj_weight`` /
+#: ``attn.in_proj_bias`` is the nn.ModuleMultiHeadAttention spelling OpenCLIP
+#: and every ComfyUI-converted SDXL (Illustrious, Pony) actually write;
+#: ``attn.qkv.*`` is only what the older open_clip checkpoints use.  Both are
+#: one ``[3 * width, width]`` tensor, so the existing three-way split serves.
+FUSED_QKV_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("attn.qkv.weight", "attn.qkv.bias"),
+    ("attn.in_proj_weight", "attn.in_proj_bias"),
+    ("attn.c_attn.weight", "attn.c_attn.bias"),
+    ("self_attn.qkv.weight", "self_attn.qkv.bias"),
+    ("attn.qkv_proj.weight", "attn.qkv_proj.bias"),
+)
+
+#: split q/k/v stems for the dialects that keep the three projections apart.
+SPLIT_ATTENTION_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "hf": ("self_attn.{part}_proj", "attention.self.{part}_proj"),
+    "open_clip": ("attn.{part}_proj", "self_attn.{part}_proj"),
+}
+
+#: attention output projection, dialect-first with the other as a fallback.
+ATTENTION_OUT_SUFFIXES: dict[str, tuple[tuple[str, str], ...]] = {
+    "open_clip": (
+        ("attn.out_proj.weight", "attn.out_proj.bias"),
+        ("attn_projection.c_proj.weight", "attn_projection.c_proj.bias"),
+        ("attn.out.weight", "attn.out.bias"),
+    ),
+    "hf": (
+        ("self_attn.out_proj.weight", "self_attn.out_proj.bias"),
+        ("attention.output.dense.weight", "attention.output.dense.bias"),
+    ),
+}
+
+#: the two per-block layer norms.  The names are disjoint across dialects, so
+#: trying this dialect first and the other second can never pick the wrong slot.
+BLOCK_NORM_SUFFIXES: tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]] = (
+    (
+        ("layer_norm1.weight", "layer_norm1.bias"),
+        ("ln_1.weight", "ln_1.bias"),
+    ),
+    (
+        ("layer_norm2.weight", "layer_norm2.bias"),
+        ("ln_2.weight", "ln_2.bias"),
+    ),
+)
+
+#: the two feed-forward slots, same story: ``fc1``/``fc2`` are HF, ``c_fc``/
+#: ``c_proj`` are OpenCLIP, ``fc``/``proj`` is what newer open_clip builds use.
+MLP_SLOT_SUFFIXES: tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]] = (
+    (
+        ("mlp.fc1.weight", "mlp.fc1.bias"),
+        ("mlp.c_fc.weight", "mlp.c_fc.bias"),
+        ("mlp.fc.weight", "mlp.fc.bias"),
+    ),
+    (
+        ("mlp.fc2.weight", "mlp.fc2.bias"),
+        ("mlp.c_proj.weight", "mlp.c_proj.bias"),
+        ("mlp.proj.weight", "mlp.proj.bias"),
+    ),
+)
+
+#: ``text_projection``, both packings.  The leaf name is what tells the two
+#: layouts apart, and a bigG projection is square (1280 x 1280), so a shape
+#: guess alone cannot: diffusers stores the original CLIP parameter, which is
+#: applied as ``row @ P``, while an ``nn.Linear`` export is ``P @ row``.
+PROJECTION_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("text_projection.weight", "linear"),
+    ("text_projection", "matmul"),
+)
+
+#: final layer norm, both dialects.
+FINAL_NORM_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("final_layer_norm.weight", "ln_final_weight"),
+    ("final_layer_norm.bias", "ln_final_bias"),
+    ("ln_final.weight", "ln_final_weight"),
+    ("ln_final.bias", "ln_final_bias"),
+)
+
+
+def _other_dialect(dialect: str) -> str:
+    return "hf" if str(dialect) == "open_clip" else "open_clip"
+
+
+def _key_samples(names: Iterable[str], *, prefix: str = "", n: int = 4) -> str:
+    """First and last few real key names, so a failure names the actual layout.
+
+    A checkpoint this library has never seen fails with "no such key"; the only
+    thing that makes the next attempt short is showing which keys the file does
+    hold.  Head plus tail covers both the embedding row and the projection row
+    without dumping 390 names into the log.
+    """
+    rows = sorted(str(row) for row in names if str(row).startswith(str(prefix)))
+    how_many = max(1, int(n))
+    if not rows:
+        return f"nothing at all starts with {str(prefix)!r}"
+    head = rows[:how_many]
+    if len(rows) <= 2 * how_many:
+        shown = ", ".join(head if len(rows) == how_many else rows)
+    else:
+        shown = ", ".join(head) + ", ... , " + ", ".join(rows[-how_many:])
+    return f"{len(rows)} keys under {str(prefix)!r}, for example: {shown}"
+
+
+# --------------------------------------------------------------------------- #
 # key normalisation
 # --------------------------------------------------------------------------- #
 def _strip_prefix(name: str, prefixes: Sequence[str]) -> str | None:
@@ -175,14 +306,21 @@ class _KeyTable:
     def tensor_name(self, suffix: str) -> str | None:
         return self.full.get(self._index.get(suffix, suffix))
 
-    def block_name(self, layer: int, suffix: str) -> str | None:
-        base = f"{self.text_root}encoder.layers.{int(layer)}."
+    def block_prefix(self, layer: int) -> str:
+        """Where block ``layer`` lives, spelled the way this table spells it."""
         if self.dialect == "open_clip":
-            base = f"{self.text_root}transformer.resblocks.{int(layer)}."
-        return self.full.get(base + suffix)
+            return f"{self.text_root}transformer.resblocks.{int(layer)}."
+        return f"{self.text_root}encoder.layers.{int(layer)}."
+
+    def block_name(self, layer: int, suffix: str) -> str | None:
+        return self.full.get(self.block_prefix(layer) + suffix)
 
     def has(self, suffix: str) -> bool:
         return self.tensor_name(suffix) is not None
+
+    def sample(self, prefix: str = "", *, n: int = 4) -> str:
+        """What this subtree is really called, for a message a human can act on."""
+        return _key_samples(self.full, prefix=prefix, n=n)
 
     def block_keys(self) -> list[str]:
         prefix = f"{self.text_root}encoder.layers." if self.dialect == "hf" else (
@@ -192,34 +330,89 @@ class _KeyTable:
         return sorted({row[len(prefix) :].split(".")[0] for row in rows})
 
 
-def _embedding_names(table: _KeyTable) -> tuple[str | None, str | None]:
-    """(word embedding, position embedding) tensor names, either naming style."""
-    words = None
-    for suffix in (
-        "embeddings.word_embeddings.weight",
-        "embeddings.token_embedding.weight",
-        "token_embedding.weight",
-    ):
-        words = table.tensor_name(suffix)
-        if words:
-            break
-    positions = None
-    for suffix in (
-        "embeddings.position_embedding.weight",
-        "embeddings.position_ids.weight",
-        "positional_embedding.weight",
-        "embeddings.position_embeddings.weight",
-        "position_embedding.weight",
-    ):
-        positions = table.tensor_name(suffix)
-        if positions:
-            break
-    return words, positions
+def _shape_of(handle: Any, name: str) -> tuple[int, ...] | None:
+    """A tensor's shape without reading its bytes, when the file allows that."""
+    try:
+        return tuple(int(row) for row in handle.get_slice(name).get_shape())
+    except Exception:
+        pass
+    try:
+        return tuple(int(row) for row in handle.get_tensor(name).shape)
+    except Exception:
+        return None
+
+
+def _pick_embeddings(handle: Any, table: _KeyTable) -> tuple[str, str]:
+    """(word embedding, position embedding) for one tower, by name *and* shape.
+
+    Naming alone is not enough.  A real ``conditioner.embedders.1.model`` holds
+    a bare ``positional_embedding`` beside a ``logit_scale`` scalar, while a
+    real HF ``text_model`` holds ``embeddings.position_ids`` shaped ``[1, 77]``
+    -- a name that used to look like a fine fallback and is no embedding at all.
+    Asking the file for widths settles it: a position table must end at the same
+    width as the word table it feeds, which drops ``position_ids`` by itself.
+    """
+    word_name, width = None, 0
+    for suffix in WORD_EMBEDDING_SUFFIXES:
+        name = table.tensor_name(suffix)
+        if name is None:
+            continue
+        shape = _shape_of(handle, name)
+        if shape is None or len(shape) != 2:
+            continue
+        word_name, width = name, int(shape[-1])
+        break
+    if word_name is None:
+        raise ClipTeacherError(
+            f"no word embedding under {table.root!r} (dialect {table.dialect}, "
+            f"{len(table.full)} keys); {_key_samples(table.full)}"
+        )
+    position_name = None
+    for suffix in POSITION_EMBEDDING_SUFFIXES:
+        name = table.tensor_name(suffix)
+        if name is None:
+            continue
+        shape = _shape_of(handle, name)
+        if shape is None or len(shape) not in (2, 3) or int(shape[-1]) != width:
+            continue
+        position_name = name
+        break
+    if position_name is None:
+        raise ClipTeacherError(
+            f"no position embedding for a {width}-wide word embedding under "
+            f"{table.root!r} (dialect {table.dialect}, {len(table.full)} keys); "
+            f"{_key_samples(table.full)}"
+        )
+    return word_name, position_name
 
 
 # --------------------------------------------------------------------------- #
 # the tower itself
 # --------------------------------------------------------------------------- #
+def _split_fused_qkv(fused: torch.Tensor, width: int, label: str) -> list[torch.Tensor]:
+    """Three ``[width, width]`` projections out of one fused q/k/v tensor.
+
+    ``[3 * width, width]`` is the nn.Linear layout every SDXL file ships.  A
+    Conv1D export packs the same weights as ``[width, 3 * width]`` and applies
+    them on the right, so the pieces are transposed here to keep the tower's
+    ``F.linear`` convention.  Anything else is a mis-read waiting to happen.
+    """
+    three = 3 * int(width)
+    rows, cols = int(fused.shape[0]), int(fused.shape[-1])
+    if rows == three:
+        step = width
+        return [fused[offset : offset + step] for offset in (0, step, 2 * step)]
+    if cols == three:
+        step = width
+        return [
+            fused[:, offset : offset + step].transpose(0, 1).contiguous()
+            for offset in (0, step, 2 * step)
+        ]
+    raise ClipTeacherError(
+        f"{label}: fused q/k/v is {tuple(fused.shape)}, which is not 3 x {width} wide"
+    )
+
+
 def _quick_gelu(tensor: torch.Tensor) -> torch.Tensor:
     return tensor * torch.sigmoid(1.702 * tensor)
 
@@ -307,6 +500,10 @@ class NativeClipTower(torch.nn.Module):
         self.head_dim = int(head_dim)
         self.activation = str(activation)
         self.eot_token_id = int(eot_token_id)
+        # How ``text_projection`` must be applied.  ``auto`` means the caller
+        # assembled this tower by hand and only the shape is known; the loader
+        # names the layout outright, because a bigG projection is square.
+        self.projection_layout = "auto"
         empty = torch.empty(0, dtype=dtype)
         self.token_embedding = torch.nn.Parameter(empty, requires_grad=False)
         self.position_embedding = torch.nn.Parameter(empty, requires_grad=False)
@@ -421,6 +618,18 @@ class NativeClipTower(torch.nn.Module):
         pick = torch.where(hits.any(dim=-1), hits.int().argmax(dim=-1), ids.argmax(dim=-1))
         row = normed[rows, pick]
         projection = self.text_projection.to(row.dtype)
+        layout = str(getattr(self, "projection_layout", "auto") or "auto")
+        if layout == "linear":
+            # An ``nn.Linear`` export: [out_features, in_features]
+            return F.linear(row, projection)
+        if layout == "matmul":
+            # The original CLIP parameter, bare: applied from the right
+            if int(projection.shape[0]) != self.width:
+                raise ClipTeacherError(
+                    f"{self.tower_name}: text_projection is {tuple(projection.shape)}, which "
+                    f"a {self.width}-wide row cannot multiply from the right"
+                )
+            return row @ projection
         if int(projection.shape[-1]) == self.width:
             # nn.Linear layout: [out_features, in_features]
             return F.linear(row, projection)
@@ -431,6 +640,26 @@ class NativeClipTower(torch.nn.Module):
             f"{self.tower_name}: text_projection is {tuple(projection.shape)}, which fits "
             f"neither layout for a {self.width}-wide tower"
         )
+
+
+def _resolve_projection(table: _KeyTable, names: Sequence[str]) -> tuple[str | None, str]:
+    """(projection tensor name, layout) -- and the name, not the shape, decides.
+
+    OpenCLIP's bigG projection is square: ``[1280, 1280]`` read as ``row @ P``.
+    An ``nn.Linear`` export of the same width is ``[1280, 1280]`` read as
+    ``P @ row``.  Only the leaf name separates them, so the lookup is by name
+    first -- scoped to this tower, so clip_l's projection can never answer for
+    bigG's -- and the layout follows the spelling that was found.
+    """
+    for suffix, layout in PROJECTION_SUFFIXES:
+        key = table.tensor_name(suffix)
+        if key is not None:
+            return key, layout
+    for suffix, layout in PROJECTION_SUFFIXES:
+        key = _find_leaf(names, (suffix,))
+        if key is not None:
+            return key, layout
+    return None, ""
 
 
 def _load_tower(
@@ -455,14 +684,12 @@ def _load_tower(
     if layers[0] != 0:
         raise ClipTeacherError(f"{name}: transformer blocks must start at 0, got {layers[0]}")
     n_layers = len(layers)
-    word_name, position_name = _embedding_names(table)
-    if not word_name or not position_name:
-        raise ClipTeacherError(
-            f"{name}: no word/position embedding under {table.root!r} "
-            f"(dialect {table.dialect}, {len(table.full)} keys)"
-        )
+    word_name, position_name = _pick_embeddings(handle, table)
     words = handle.get_tensor(word_name).to(dtype)
     positions = handle.get_tensor(position_name).to(dtype)
+    if int(positions.dim()) == 3:
+        # a couple of exports ship the table as ``[1, n_positions, width]``
+        positions = positions.reshape(-1, int(positions.shape[-1]))
     read_names.extend((word_name, position_name))
     vocab_size, width = int(words.shape[0]), int(words.shape[-1])
     if expect_width and width != int(expect_width):
@@ -483,62 +710,76 @@ def _load_tower(
     tower.token_embedding.data = words
     tower.position_embedding.data = positions
     for index, layer in enumerate(layers):
-        def grab(suffix: str, _layer: int = layer):
-            key = table.block_name(_layer, suffix)
-            if key is None:
-                raise ClipTeacherError(f"{name}: block {_layer} has no {suffix!r}")
-            read_names.append(key)
-            return handle.get_tensor(key).to(dtype)
+        def grab_any(candidates, _layer: int = layer):
+            """The first ``(weight, bias)`` pair this block really carries.
 
-        tower.block_ln1_weight.data[index] = grab("layer_norm1.weight" if table.dialect == "hf" else "ln_1.weight")
-        tower.block_ln1_bias.data[index] = grab("layer_norm1.bias" if table.dialect == "hf" else "ln_1.bias")
-        if table.dialect == "open_clip":
-            qkv_weight_name = table.block_name(layer, "attn.qkv.weight")
-            qkv_bias_name = table.block_name(layer, "attn.qkv.bias")
-            if qkv_weight_name is None:
-                raise ClipTeacherError(f"{name}: block {layer} has no fused attn.qkv.weight")
-            read_names.append(qkv_weight_name)
-            fused = handle.get_tensor(qkv_weight_name).to(dtype)
-            third = int(fused.shape[0]) // 3
-            for slot, offset in enumerate((0, third, 2 * third)):
-                getattr(tower, f"block_attn_{'qkv'[slot]}_weight").data[index] = fused[offset: offset + third]
-            if qkv_bias_name is not None:
-                read_names.append(qkv_bias_name)
-                fused_bias = handle.get_tensor(qkv_bias_name).to(dtype)
-                for slot, offset in enumerate((0, third, 2 * third)):
-                    getattr(tower, f"block_attn_{'qkv'[slot]}_bias").data[index] = fused_bias[offset: offset + third]
-            out_suffix = "attn.out_proj.weight"
-            out_bias_suffix = "attn.out_proj.bias"
-            if table.block_name(layer, out_suffix) is None:
-                out_suffix = "attn_projection.c_proj.weight"
-                out_bias_suffix = "attn_projection.c_proj.bias"
+            Every dialect renames the same slot: ``layer_norm1`` is ``ln_1``,
+            ``attn.qkv`` is ``attn.in_proj``, ``mlp.fc1`` is ``mlp.c_fc``.  One
+            list per slot keeps a single loader across all of them, and a miss
+            quotes the block's real key names instead of one guessed spelling.
+            """
+            for weight_suffix, bias_suffix in candidates:
+                key = table.block_name(_layer, weight_suffix)
+                if key is None:
+                    continue
+                read_names.append(key)
+                weight = handle.get_tensor(key).to(dtype)
+                bias_key = table.block_name(_layer, bias_suffix)
+                bias = None
+                if bias_key is not None:
+                    read_names.append(bias_key)
+                    bias = handle.get_tensor(bias_key).to(dtype)
+                return weight, bias
+            wanted = ", ".join(str(row[0]) for row in candidates)
+            raise ClipTeacherError(
+                f"{name}: block {_layer} holds none of [{wanted}]; "
+                f"{table.sample(table.block_prefix(_layer))}"
+            )
+
+        norm1, norm2 = BLOCK_NORM_SUFFIXES
+        weight, bias = grab_any(norm1)
+        tower.block_ln1_weight.data[index], tower.block_ln1_bias.data[index] = weight, bias
+        weight, bias = grab_any(norm2)
+        tower.block_ln2_weight.data[index], tower.block_ln2_bias.data[index] = weight, bias
+        fused_label = f"{name}: block {layer}"
+        for weight_suffix, bias_suffix in FUSED_QKV_SUFFIXES:
+            key = table.block_name(layer, weight_suffix)
+            if key is None:
+                continue
+            read_names.append(key)
+            pieces = _split_fused_qkv(handle.get_tensor(key).to(dtype), width, fused_label)
+            for slot, piece in zip("qkv", pieces):
+                getattr(tower, f"block_attn_{slot}_weight").data[index] = piece
+            bias_key = table.block_name(layer, bias_suffix)
+            if bias_key is not None:
+                read_names.append(bias_key)
+                pieces = _split_fused_qkv(
+                    handle.get_tensor(bias_key).to(dtype), width, fused_label
+                )
+                for slot, piece in zip("qkv", pieces):
+                    getattr(tower, f"block_attn_{slot}_bias").data[index] = piece
+            break
         else:
-            out_suffix = "self_attn.out_proj.weight"
-            out_bias_suffix = "self_attn.out_proj.bias"
+            stems = SPLIT_ATTENTION_SUFFIXES[table.dialect]
             for part in ("q", "k", "v"):
-                getattr(tower, f"block_attn_{part}_weight").data[index] = grab(f"self_attn.{part}_proj.weight")
-                getattr(tower, f"block_attn_{part}_bias").data[index] = grab(f"self_attn.{part}_proj.bias")
-        getattr(tower, "block_attn_out_weight").data[index] = grab(out_suffix)
-        if table.block_name(layer, out_bias_suffix) is not None:
-            getattr(tower, "block_attn_out_bias").data[index] = grab(out_bias_suffix)
-        tower.block_ln2_weight.data[index] = grab(
-            "layer_norm2.weight" if table.dialect == "hf" else "ln_2.weight"
-        )
-        tower.block_ln2_bias.data[index] = grab(
-            "layer_norm2.bias" if table.dialect == "hf" else "ln_2.bias"
-        )
-        fc1 = "mlp.fc1." if table.dialect == "hf" else "mlp.c_fc."
-        fc2 = "mlp.fc2." if table.dialect == "hf" else "mlp.c_proj."
-        tower.block_fc1_weight.data[index] = grab(fc1 + "weight")
-        tower.block_fc1_bias.data[index] = grab(fc1 + "bias")
-        tower.block_fc2_weight.data[index] = grab(fc2 + "weight")
-        tower.block_fc2_bias.data[index] = grab(fc2 + "bias")
-    for suffix, field_name in (
-        ("final_layer_norm.weight", "ln_final_weight"),
-        ("final_layer_norm.bias", "ln_final_bias"),
-        ("ln_final.weight", "ln_final_weight"),
-        ("ln_final.bias", "ln_final_bias"),
-    ):
+                weight, bias = grab_any(
+                    [
+                        (f"{row.format(part=part)}.weight", f"{row.format(part=part)}.bias")
+                        for row in stems
+                    ]
+                )
+                getattr(tower, f"block_attn_{part}_weight").data[index] = weight
+                getattr(tower, f"block_attn_{part}_bias").data[index] = bias
+        weight, bias = grab_any(ATTENTION_OUT_SUFFIXES[table.dialect])
+        tower.block_attn_out_weight.data[index] = weight
+        if bias is not None:
+            tower.block_attn_out_bias.data[index] = bias
+        fc1_slots, fc2_slots = MLP_SLOT_SUFFIXES
+        weight, bias = grab_any(fc1_slots)
+        tower.block_fc1_weight.data[index], tower.block_fc1_bias.data[index] = weight, bias
+        weight, bias = grab_any(fc2_slots)
+        tower.block_fc2_weight.data[index], tower.block_fc2_bias.data[index] = weight, bias
+    for suffix, field_name in FINAL_NORM_SUFFIXES:
         key = table.tensor_name(suffix)
         if key is not None:
             read_names.append(key)
@@ -553,10 +794,11 @@ def _load_tower(
             if key is not None:
                 read_names.append(key)
                 getattr(tower, field_name).data = handle.get_tensor(key).to(dtype)
-    projection_name = _find_leaf(names, ("text_projection", "text_projection.weight"))
+    projection_name, layout = _resolve_projection(table, names)
     if projection_name is not None:
         read_names.append(projection_name)
         tower.text_projection.data = handle.get_tensor(projection_name).to(dtype)
+        tower.projection_layout = layout
     return tower
 
 

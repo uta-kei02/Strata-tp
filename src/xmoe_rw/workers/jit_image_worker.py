@@ -15,12 +15,27 @@ Protocol (request ``cmd`` -> reply ``event``)::
     abort                 -> aborted        (nothing persisted)
     status                -> status          (no state change)
     oneshot               -> done            (all three stages, one request)
+    fork_l2               -> fork_l2_ok      (book an L2 child in the learning pool)
+    meta_map              -> meta_map_ok     (the weight-free brief for the thinker)
+    linguistic_step       -> linguistic_step_ok (grow a read-back fork)
+    pool_status           -> pool_status_ok  (the ledger, read only)
+    bg_evolve_status      -> bg_evolve_status_ok (where the learner got to)
     stdin closes          -> eof + the abort report, because an unsettled turn
     idle past --idle-exit-s -> idle_timeout + the abort report
 
 A dropped socket is a turn the vessel no longer wants: the teacher goes free
 and nothing is written back, and the closing event carries that report so the
 caller learns the outcome instead of reading a silent pipe.
+
+The five pool commands answer ``<cmd>_ok`` and never end the turn, so a caller
+that only wants the ledger -- or the fork book, or the thinker's brief -- can
+ask without disturbing the draw.  ``keep_open: true`` on ``finalize_and_render``
+/ ``oneshot`` / ``abort`` answers the closing event and stays resident: the
+post-draw learner then keeps maturing the fork across the idle window, and an
+arriving request takes it back at a step boundary.  ``--bg-grace-s`` caps that
+window for a worker that is about to exit, so the newest weights are flushed
+rather than lost.  Maturing never emits an extra line -- a strict reply parser
+stays valid.
 
 Two clip flags travel in every report: ``clip_loaded`` says the teacher was
 opened at some point in the turn, ``teacher_open`` says whether it is still
@@ -56,6 +71,28 @@ from ..jit_synthesis import (
     JitSynthesisConfig,
     JitSynthesisError,
     JitSynthesisSession,
+    STAGE_PRE_DONE,
+    STAGE_PRE_RUNNING,
+)
+from ..l2_fork_pool import (
+    POOL_MANIFEST_FILENAME,
+    TRACK_LINGUISTIC_RW,
+    TRACK_MODALITY_GEN,
+    TRACKS,
+    L2ForkPool,
+    L2ForkPoolError,
+    key_from_tap,
+    normalize_track,
+)
+from ..linguistic_rw import (
+    DEFAULT_ANCHOR_DIM,
+    DEFAULT_LINGUISTIC_LR,
+    DEFAULT_RANK,
+    LinguisticForkTrainer,
+    LinguisticRwError,
+    ResidualForkExpert,
+    apply_meta_directives,
+    build_meta_map,
 )
 
 #: commands the worker understands
@@ -64,7 +101,29 @@ FINALIZE_AND_RENDER = "finalize_and_render"
 ABORT = "abort"
 STATUS = "status"
 ONESHOT = "oneshot"
-KNOWN_COMMANDS = (PRE_EVOLVE, FINALIZE_AND_RENDER, ABORT, STATUS, ONESHOT)
+#: pool-side commands: they answer ``<cmd>_ok`` and never end a turn
+FORK_L2 = "fork_l2"
+META_MAP = "meta_map"
+LINGUISTIC_STEP = "linguistic_step"
+POOL_STATUS = "pool_status"
+BG_EVOLVE_STATUS = "bg_evolve_status"
+KNOWN_COMMANDS = (
+    PRE_EVOLVE,
+    FINALIZE_AND_RENDER,
+    ABORT,
+    STATUS,
+    ONESHOT,
+    FORK_L2,
+    META_MAP,
+    LINGUISTIC_STEP,
+    POOL_STATUS,
+    BG_EVOLVE_STATUS,
+)
+#: commands that close the turn unless the caller asked the worker to stay up
+CLOSING_COMMANDS = (FINALIZE_AND_RENDER, ONESHOT, ABORT)
+
+#: a pool command replies ``<cmd>_ok``
+OK_SUFFIX = "_ok"
 
 #: terminal events, and the marker the loop emits when stdin closes
 ACCEPTED_EVENT = "pre_evolve_accepted"
@@ -95,8 +154,20 @@ REQUEST_ONLY_KEYS = frozenset(
         "cfg_scale",
         "seed",
         "out_png",
+        "keep_open",
     }
 )
+
+#: where the learning pool lives when a request does not name it
+STATE_DIR_ENV = "XMOE_RW_STATE_DIR"
+
+#: pool weight names -> the parameter names ``ResidualForkExpert.restore`` wants
+DELTA_TO_PARAM = {
+    "alpha": "alpha",
+    "norm_weight": "norm.weight",
+    "down": "down.weight",
+    "up": "up.weight",
+}
 
 #: tap files the sequence hidden state may arrive in
 TAP_SUFFIXES = (".npy", ".npz", ".pt", ".pth")
@@ -273,6 +344,259 @@ def run_request(
 
 
 # --------------------------------------------------------------------------- #
+# the learning pool: fork book, meta map, read-back growth
+# --------------------------------------------------------------------------- #
+def _state_dir_of(row: Mapping[str, Any], *, name: str = "this command") -> Path:
+    """The pool directory: the request first, then ``XMOE_RW_STATE_DIR``.
+
+    Paths never come from the code, only from the caller or the environment --
+    a worker checked into a repo has no business knowing where the SSD is.
+    """
+    raw = str(row.get("rw_state_dir") or os.environ.get(STATE_DIR_ENV) or "").strip()
+    if not raw:
+        raise JitWorkerError(
+            f"{name} needs rw_state_dir (or {STATE_DIR_ENV}) to reach the learning pool"
+        )
+    return Path(raw)
+
+
+def open_pool(row: Mapping[str, Any], *, name: str = "this command") -> L2ForkPool:
+    """Load the persistent fork pool; a missing manifest is an empty pool.
+
+    The pool is deliberately not held between commands: it is a small JSON
+    ledger plus one weight file per fork, and re-reading it means a second
+    writer -- the background learner, or another worker -- cannot be shadowed.
+    """
+    directory = _state_dir_of(row, name=name)
+    return L2ForkPool.load(
+        directory / POOL_MANIFEST_FILENAME,
+        max_slots=_opt_int(row.get("max_slots"), "max_slots"),
+    )
+
+
+def _delta_of(expert: ResidualForkExpert) -> dict[str, torch.Tensor]:
+    """The read-back fork as four tensors, the way a pool slot stores them."""
+    return {
+        "alpha": expert.alpha.detach().to("cpu").clone(),
+        "norm_weight": expert.norm.weight.detach().to("cpu").clone(),
+        "down": expert.down.weight.detach().to("cpu").clone(),
+        "up": expert.up.weight.detach().to("cpu").clone(),
+    }
+
+
+def _params_of(stored: Mapping[str, Any], *, fork_id: str) -> dict[str, Any]:
+    """Map a pool slot back onto ``ResidualForkExpert.restore`` parameter names.
+
+    ``_delta_of`` writes flat names (``down``) while ``restore`` asks for the
+    module's own (``down.weight``).  Guessing here would train a fork whose
+    weights were silently left at init -- so an unrecognised slot is an error.
+    """
+    if not stored:
+        raise JitWorkerError(f"fork {fork_id} has no stored weights to resume from")
+    if "down.weight" in stored:
+        return dict(stored)
+    missing = [key for key in DELTA_TO_PARAM if key not in stored]
+    if missing:
+        raise JitWorkerError(
+            f"fork {fork_id} slot is missing {', '.join(sorted(missing))}; "
+            "expected alpha / norm_weight / down / up"
+        )
+    return {DELTA_TO_PARAM[key]: stored[key] for key in DELTA_TO_PARAM}
+
+
+def run_fork_l2(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
+    """Book an L2 child as a learning fork; the parent keeps its host slot.
+
+    ``l1_promoted`` is the caller's statement that the parent already went back
+    to the 2080 Ti.  Recording it true does not move anything here, which is the
+    whole point: the child is grown out of the inference cache entirely.
+    """
+    origin = str(row.get("origin_key") or "").strip()
+    if not origin:
+        raise JitWorkerError(
+            'fork_l2 needs origin_key, the expert it was cloned from ("L12/E88")'
+        )
+    record = pool.fork_from_l2(
+        origin,
+        prefill_weight=row.get("prefill_weight", 0.0),
+        l1_promoted=bool(row.get("l1_promoted", True)),
+        track=row.get("track", TRACK_MODALITY_GEN),
+        seed_key=row.get("seed_key"),
+        nearest_fork_id=row.get("nearest_fork_id"),
+    )
+    if row.get("hidden_pre_path"):
+        pool.set_key(
+            record.fork_id,
+            key_from_tap(load_tap(row.get("hidden_pre_path"), key=row.get("tap_key"))),
+        )
+    manifest = pool.save()
+    return {
+        "fork": record.as_dict(),
+        "pool": pool.stats(),
+        "manifest": str(manifest) if manifest is not None else "",
+    }
+
+
+def run_meta_map(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
+    """The weight-free brief for the thinking model, plus any directive it sent.
+
+    A directive can archive, note, mature or fork; it can never open a quality
+    gate, and :func:`xmoe_rw.linguistic_rw.apply_meta_directive` is what enforces
+    that rather than this wrapper.
+    """
+    h_pre = load_tap(row.get("hidden_pre_path"))
+    top_k = _opt_int(row.get("top_k"), "top_k")
+    out = build_meta_map(h_pre, pool, top_k=int(top_k) if top_k is not None else 4)
+    directives = row.get("directives")
+    if directives is not None:
+        if not isinstance(directives, (list, tuple)):
+            raise JitWorkerError(
+                f"directives must be a list of JSON objects, got {type(directives).__name__}"
+            )
+        out["directives"] = apply_meta_directives(list(directives), pool)
+        saved = pool.save()
+        out["manifest"] = str(saved) if saved is not None else ""
+    return out
+
+
+def run_linguistic_step(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
+    """Grow one read-back fork against the vessel, and hand back the evidence.
+
+    The fork is the pool's, so the trainer answers to the pool: the gate only
+    opens on the judge's measurement, and a refused step leaves the pool exactly
+    as it found it.  ``h_post`` is the target -- the point is to reproduce what
+    the vessel thinks after thinking, not what a text encoder would say.
+    """
+    fork_id = str(row.get("fork_id") or "").strip()
+    record = pool.get(fork_id) if fork_id else None
+    if record is None:
+        origin = str(row.get("origin_key") or "").strip()
+        if not origin:
+            raise JitWorkerError(
+                "linguistic_step needs fork_id, or origin_key to fork a new one"
+            )
+        record = pool.fork_from_l2(
+            origin,
+            track=TRACK_LINGUISTIC_RW,
+            prefill_weight=row.get("prefill_weight", 0.0),
+            l1_promoted=bool(row.get("l1_promoted", True)),
+            nearest_fork_id=row.get("nearest_fork_id"),
+        )
+        fork_id = record.fork_id
+    elif record.track != TRACK_LINGUISTIC_RW:
+        raise JitWorkerError(
+            f"fork {fork_id} is on track {record.track!r}; "
+            f"linguistic_step only grows {TRACK_LINGUISTIC_RW}"
+        )
+
+    h_post_path = row.get("h_post_path") or row.get("hidden_post_path")
+    if not h_post_path:
+        raise JitWorkerError(
+            "linguistic_step needs h_post_path, the vessel hidden state to read back toward"
+        )
+    hidden = load_tap(row.get("hidden_pre_path"))
+    target = load_tap(h_post_path, key=row.get("h_post_key"), name="h_post_path")
+
+    # ``anchor_dim`` is the vessel hidden width this protocol already carries, so
+    # a read-back fork built without an explicit ``dim`` matches the taps it is
+    # handed; ``train_steps`` keeps the denoise ``steps`` key free of a clash.
+    expert = ResidualForkExpert(
+        dim=int(row.get("dim") or row.get("anchor_dim") or DEFAULT_ANCHOR_DIM),
+        rank=int(row.get("rank") or DEFAULT_RANK),
+        fork_id=fork_id,
+        origin_key=record.origin_key,
+        state=record.state,
+    )
+    if record.has_weights:
+        expert.restore({"params": _params_of(pool.get_weights(fork_id), fork_id=fork_id),
+                        "state": record.state})
+
+    trainer = LinguisticForkTrainer(
+        expert,
+        lr=float(row.get("lr") or DEFAULT_LINGUISTIC_LR),
+        pool=pool,
+    )
+    report = trainer.run(
+        [(hidden, target)],
+        steps=int(row.get("train_steps") or row.get("steps") or 4),
+    )
+
+    # the pool keeps the newest fork either way: an ungated fork is still the one
+    # the next turn will carry on growing, and a gated one was written by the
+    # trainer itself
+    grew = pool.get(fork_id)
+    if grew is not None:
+        pool.put_weights(fork_id, _delta_of(expert))
+        pool.touch(fork_id, steps=int(trainer.steps_kept))
+        pool.save()
+    return {
+        "linguistic": report,
+        "fork": (grew.as_dict() if grew is not None else record.as_dict()),
+        "pool": pool.stats(),
+    }
+
+
+def run_pool_status(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
+    """The ledger as it stands: counts per track, and every fork's own record."""
+    wanted = row.get("track")
+    tracks = [normalize_track(wanted)] if wanted is not None else list(TRACKS)
+    states = row.get("states")
+    return {
+        "pool": pool.stats(),
+        "forks_by_track": {
+            track: [rec.as_dict() for rec in pool.list_track(
+                track,
+                states=None if states is None else list(states),
+            )]
+            for track in tracks
+        },
+    }
+
+
+#: the pool-side handlers, keyed by command
+_POOL_COMMANDS = {
+    FORK_L2: run_fork_l2,
+    META_MAP: run_meta_map,
+    LINGUISTIC_STEP: run_linguistic_step,
+    POOL_STATUS: run_pool_status,
+}
+
+
+def _mature(
+    session: JitSynthesisSession | None,
+    *,
+    bg_grace_s: float = 0.0,
+    keep_open: bool = False,
+) -> dict[str, Any]:
+    """Start the post-draw learner, then hold or rein it in.
+
+    Called *after* the ``done`` line went out, so the caller already has its
+    picture: nothing here may raise, and nothing here emits a reply.  A resident
+    worker (``keep_open``) leaves the learner running so the idle window between
+    two turns is spent maturing the fork; a worker that is about to exit gets its
+    ``bg_grace_s`` window and is then paused at a step boundary, which flushes
+    the newest weights and ledger to SSD.
+    """
+    if session is None:
+        return {}
+    try:
+        status = session.start_background_evolve()
+        if not status.get("running"):
+            return status
+        deadline = time.monotonic() + max(0.0, float(bg_grace_s))
+        while time.monotonic() < deadline:
+            time.sleep(POLL_S)
+            status = session.bg_evolve_status()
+            if not status.get("running"):
+                break
+        if keep_open and status.get("running"):
+            return status
+        return session.yield_background()
+    except Exception as exc:  # pragma: no cover - a learner never costs a picture
+        return {"state": "error", "reason": f"{type(exc).__name__}: {exc}"}
+
+
+# --------------------------------------------------------------------------- #
 # the NDJSON loop
 # --------------------------------------------------------------------------- #
 class _Emitter:
@@ -315,11 +639,15 @@ def serve_ndjson(
     teacher_factory: Callable[[], Any] | None = None,
     poll_s: float = POLL_S,
     idle_exit_s: float = 0.0,
+    bg_grace_s: float = 0.0,
 ) -> int:
     """Read commands until a terminal one, or until stdin closes.
 
     Returns ``0`` after ``done`` / ``aborted`` (and after a clean EOF), ``1``
-    when the terminal stage itself failed.
+    when the terminal stage itself failed.  The five pool commands never end
+    the loop, and ``keep_open: true`` on a closing command keeps the worker --
+    and its post-draw learner -- alive for the next turn; ``bg_grace_s`` caps
+    that learner before the loop returns, so leaving never loses a chunk.
     """
     in_stream = stdin if stdin is not None else sys.stdin
     out = _Emitter(stdout if stdout is not None else sys.stdout)
@@ -329,6 +657,9 @@ def serve_ndjson(
         fd = -1
     buffer = ""
     session: JitSynthesisSession | None = None
+    # the tap this worker last read: a kept-open worker answering a second same
+    # family turn is not blind, and a follow up line may omit the tap on purpose
+    last_tap: Any = None
     stop_watch = threading.Event()
     watcher: threading.Thread | None = None
     exit_code = 0
@@ -412,10 +743,15 @@ def serve_ndjson(
         cmd = str(row.get("cmd") or ONESHOT).strip().lower()
         try:
             if cmd == PRE_EVOLVE:
+                if session is not None:
+                    # the learner is growing the previous turn's weights: it hands
+                    # them back at a step boundary before this turn opens the bank
+                    session.yield_background()
                 session = build_session(row, unet_loader=unet_loader, vae_loader=vae_loader,
                                         teacher_factory=teacher_factory)
+                last_tap = load_tap(row.get("hidden_pre_path"))
                 rep = session.start_pre_evolve(
-                    load_tap(row.get("hidden_pre_path")),
+                    last_tap,
                     _prompt_of(row),
                     row.get("cold_experts") or None,
                     row.get("bootstrap_prompts"),
@@ -434,15 +770,32 @@ def serve_ndjson(
                 else:
                     out.emit({"event": READY_EVENT, **rep})
             elif cmd == FINALIZE_AND_RENDER:
+                if session is not None and session.stage not in (STAGE_PRE_RUNNING, STAGE_PRE_DONE):
+                    # ``keep_open`` retires a turn, not the worker: a settled
+                    # session pre-evolved and rendered once already, so this line
+                    # is a fresh turn.  Pause its learner at a step boundary -- the
+                    # newest chunk is on SSD -- and open the next one from there.
+                    session.yield_background()
+                    session = None
                 if session is None:
+                    h_pre = load_tap(row.get("hidden_pre_path")) if row.get(
+                        "hidden_pre_path"
+                    ) else last_tap
+                    if h_pre is None:
+                        raise JitWorkerError(
+                            "hidden_pre_path is required: this worker has no earlier "
+                            "prefill tap to carry over into a new turn"
+                        )
+                    last_tap = h_pre
                     session = build_session(row, unet_loader=unet_loader, vae_loader=vae_loader,
                                             teacher_factory=teacher_factory)
-                    h_pre = load_tap(row.get("hidden_pre_path"))
                     session.start_pre_evolve(
                         h_pre, _prompt_of(row), row.get("cold_experts") or None,
                         row.get("bootstrap_prompts"), threaded=False,
                     )
                 stop_watch.set()
+                if session is not None:
+                    session.yield_background()
                 h_post_path = row.get("h_post_path") or row.get("hidden_post_path")
                 h_post = (load_tap(h_post_path, key=row.get("h_post_key"), name="h_post_path")
                           if h_post_path else None)
@@ -458,7 +811,11 @@ def serve_ndjson(
                 )
                 out.emit(_finish_row(rep, cmd))
                 exit_code = 0 if rep.get("png") and rep["png"].get("ok") else 1
-                ended = True
+                # the caller has its picture: the learner may run on now, but it
+                # must be off the card and on SSD before this worker is gone
+                keep = bool(row.get("keep_open", False))
+                _mature(session, bg_grace_s=bg_grace_s, keep_open=keep)
+                ended = not keep
             elif cmd == ABORT:
                 stop_watch.set()
                 reason = str(row.get("reason") or "the caller no longer wants a picture")
@@ -470,35 +827,61 @@ def serve_ndjson(
                     # echoed alongside it so every aborted row carries one.
                     out.emit({"event": ABORTED_EVENT, **session.abort(reason=reason),
                               "reason": reason})
-                ended = True
+                ended = not bool(row.get("keep_open", False))
             elif cmd == STATUS:
                 out.emit({"event": STATUS_EVENT, **(session.report() if session else {"state": "new"})})
             elif cmd == ONESHOT:
-                rep = run_request(row, unet_loader=unet_loader, vae_loader=vae_loader,
-                                  teacher_factory=teacher_factory)
+                one = build_session(row, unet_loader=unet_loader, vae_loader=vae_loader,
+                                    teacher_factory=teacher_factory)
+                rep = run_request(row, session=one, unet_loader=unet_loader,
+                                  vae_loader=vae_loader, teacher_factory=teacher_factory)
                 out.emit(_finish_row(rep, cmd))
                 exit_code = 0 if rep.get("png") and rep["png"].get("ok") else 1
-                ended = True
+                keep = bool(row.get("keep_open", False))
+                _mature(one, bg_grace_s=bg_grace_s, keep_open=keep)
+                ended = not keep
+            elif cmd in _POOL_COMMANDS:
+                if cmd != POOL_STATUS and session is not None:
+                    # the ledger is about to be rewritten; two writers into the same
+                    # manifest is how a graduation gets lost
+                    session.yield_background()
+                pool = open_pool(row, name=cmd)
+                out.emit({"event": cmd + OK_SUFFIX, "cmd": cmd, "ok": True,
+                          **_POOL_COMMANDS[cmd](row, pool)})
+            elif cmd == BG_EVOLVE_STATUS:
+                out.emit({
+                    "event": cmd + OK_SUFFIX,
+                    "cmd": cmd,
+                    "ok": True,
+                    **(session.bg_evolve_status() if session is not None
+                       else {"state": "new", "running": False,
+                             "reason": "no session in this worker"}),
+                })
             else:
                 out.emit({"event": ERROR_EVENT, "cmd": cmd,
                           "error": "unknown command; valid: " + ", ".join(KNOWN_COMMANDS)})
-        except (JitSynthesisError, JitWorkerError) as exc:
+        except (JitSynthesisError, JitWorkerError, L2ForkPoolError,
+                LinguisticRwError) as exc:
             out.emit({"event": ERROR_EVENT, "cmd": cmd,
                       "error": f"{cmd}: {type(exc).__name__}: {exc}"})
-            if cmd in (FINALIZE_AND_RENDER, ONESHOT):
+            if cmd in CLOSING_COMMANDS:
                 out.emit({"event": DONE_EVENT, "cmd": cmd, "ok": False})
                 exit_code = 1
                 ended = True
         except Exception as exc:  # never die quietly on a worker pipe
             out.emit({"event": ERROR_EVENT, "cmd": cmd,
                       "error": f"{cmd}: {type(exc).__name__}: {exc}"})
-            if cmd in (FINALIZE_AND_RENDER, ONESHOT):
+            if cmd in CLOSING_COMMANDS:
                 out.emit({"event": DONE_EVENT, "cmd": cmd, "ok": False})
                 exit_code = 1
                 ended = True
     stop_watch.set()
     if watcher is not None:
         watcher.join(timeout=2.0)
+    # a learner still running when the pipe closes is paused, not dropped: the
+    # pause flushes its newest chunk, so the next turn resumes where it stopped
+    if session is not None:
+        session.yield_background()
     return exit_code
 
 
@@ -515,6 +898,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ndjson", action="store_true", help="drive the session over stdin/stdout")
     parser.add_argument("--idle-exit-s", type=float, default=0.0,
                         help="give up and free the card after this much silence (0 = wait forever)")
+    parser.add_argument("--bg-grace-s", type=float, default=0.0,
+                        help="after a draw, let the background learner mature the fork "
+                             "for this long before pausing it (0 = one chunk, then pause)")
     parser.add_argument("--print-config", action="store_true",
                         help="print the resolved configuration for --request and exit")
     args = parser.parse_args(argv)
@@ -553,7 +939,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.ndjson and sys.stdin.isatty():
         parser.print_help(sys.stderr)
         return 2
-    return serve_ndjson(idle_exit_s=float(args.idle_exit_s))
+    return serve_ndjson(
+        idle_exit_s=float(args.idle_exit_s),
+        bg_grace_s=float(args.bg_grace_s),
+    )
 
 
 if __name__ == "__main__":
