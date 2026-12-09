@@ -211,7 +211,12 @@ class JitReplayBuffer:
     def key_for(self, hidden: Any) -> torch.Tensor:
         """Unit-norm pooled key for any accepted tap layout (``[T, N]`` included)."""
         key = sequence_embedding(hidden, mode=self.pool_mode, dim=self.key_dim)
-        return key.detach().to(torch.float32).reshape(-1)
+        # Retrieval keys are a *host* artefact: they are stacked against rows read
+        # back from the replay file, and safetensors hands those over on the CPU.
+        # A card-resident tap therefore has to be brought home first, or ``nearest``
+        # multiplies a CUDA probe against a CPU matrix.  Training tensors stay on
+        # the card; only the search key is parked host-side.
+        return key.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
 
     def add(self, experience: JitExperience | Iterable[JitExperience]) -> int:
         rows = [experience] if isinstance(experience, JitExperience) else list(experience)

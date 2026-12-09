@@ -15,6 +15,8 @@ bigG, plus an UNet and a VAE tensor that must never be touched.
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import hashlib
 import os
 import shutil
@@ -466,6 +468,287 @@ class KeyLayoutTest(ClipTeacherTestCase):
 
 def _layer_roots(names: Sequence[str]) -> List[str]:
     return sorted(set(CT._find_layer_keys(names).values()))
+
+
+# --------------------------------------------------------------------------- #
+# tokenizer fixtures (a real HF layout, tiny on purpose)
+# --------------------------------------------------------------------------- #
+#: what a HuggingFace SDXL snapshot really looks like: one tokenizer per text
+#: encoder, each in its own sub-directory beside the weights, so naming the
+#: snapshot must not quietly feed clip_l's padding to bigG
+SNAPSHOT_SUBDIR_L = "tokenizer"
+SNAPSHOT_SUBDIR_G = "tokenizer_2"
+
+#: the ids a CLIP tokenizer declares for its specials; ``EOT`` above is the
+#: *checkpoint's* pooled-position id and is deliberately different, because the
+#: row and the pooling read the same token from two different places
+BOS_ID = 0
+EOS_ID = 1
+UNK_ID = 2
+PROMPT_L_PAD_ID = 2
+PROMPT_G_PAD_ID = 3
+
+TOKENIZER_WORDS = [
+    "<|startoftext|>", "<|endoftext|>", "!", "a", "red", "fox", "at", "dusk", "snow",
+    "on", "tin", "roof", "the", "lighthouse", "rain",
+]
+
+
+def write_tokenizer_dir(target: Path, *, pad_word: str, pad_id: int, extra: int = 0) -> Path:
+    """One offline CLIP tokenizer directory: vocab, merges, and the two configs.
+
+    The pad word is given its own vocabulary slot whose id matches the id the
+    config declares, so the padded tail is unambiguous whichever of the two the
+    tokenizer chooses to honour.
+    """
+    target.mkdir(parents=True, exist_ok=True)
+    vocab = {word: index for index, word in enumerate(TOKENIZER_WORDS)}
+    vocab[pad_word] = pad_id
+    for step in range(int(extra)):
+        vocab[f"zz{step}"] = len(TOKENIZER_WORDS) + step
+    (target / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+    (target / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+    (target / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": BOS_ID,
+                "eos_token_id": EOS_ID,
+                "pad_token_id": pad_id,
+                "unk_token_id": UNK_ID,
+                "model_max_length": TOKENS,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (target / "special_tokens_map.json").write_text(
+        json.dumps(
+            {
+                "bos_token": "<|startoftext|>",
+                "eos_token": "<|endoftext|>",
+                "pad_token": pad_word,
+                "unk_token": pad_word,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return target
+
+
+def snapshot_tree(root: Path) -> Path:
+    """``<root>/tokenizer`` + ``<root>/tokenizer_2``, each padding differently."""
+    write_tokenizer_dir(
+        root / SNAPSHOT_SUBDIR_L, pad_word="<|pad_l|>", pad_id=PROMPT_L_PAD_ID, extra=9
+    )
+    write_tokenizer_dir(
+        root / SNAPSHOT_SUBDIR_G, pad_word="<|pad_g|>", pad_id=PROMPT_G_PAD_ID, extra=13
+    )
+    return root
+
+
+class ClipTokenRowTest(unittest.TestCase):
+    """The 77-token SDXL row itself, which needs no tokenizer installed."""
+
+    def test_a_row_that_already_terminated_is_only_padded(self) -> None:
+        row = CT._clip_token_row([0, 9, 8, EOT], TOKENS, eos_token_id=EOT, pad_token_id=0)
+        self.assertEqual(TOKENS, len(row))
+        self.assertEqual([0, 9, 8, EOT], row[:4])
+        self.assertEqual([0] * (TOKENS - 4), row[4:])
+
+    def test_a_row_that_lost_its_terminator_gets_one_back(self) -> None:
+        row = CT._clip_token_row([0, 9, 8, 71], 8, eos_token_id=EOT, pad_token_id=0)
+        self.assertEqual([0, 9, 8, EOT, 0, 0, 0, 0], row)
+
+    def test_a_truncated_row_still_ends_on_the_pooled_token(self) -> None:
+        row = CT._clip_token_row(
+            list(range(20, 120)), TOKENS, eos_token_id=EOT, pad_token_id=0
+        )
+        self.assertEqual(TOKENS, len(row))
+        self.assertEqual(EOT, row[TOKENS - 1])
+        self.assertEqual(list(range(20, 96)), row[:TOKENS - 1])
+
+    def test_a_tokenizer_without_an_end_of_text_token_is_left_alone(self) -> None:
+        row = CT._clip_token_row([4, 5, 6], 6, eos_token_id=-1, pad_token_id=0)
+        self.assertEqual([4, 5, 6, 0, 0, 0], row)
+
+    def test_a_zero_width_row_is_empty(self) -> None:
+        self.assertEqual([], CT._clip_token_row([0, 1, 2], 0, pad_token_id=0))
+
+
+class TowerTokenizerChoiceTest(ClipTeacherTestCase):
+    """Two encoders, two rows: the tower asked for decides the tokenizer."""
+
+    def test_the_second_tower_tokenizer_overrides_only_the_second_tower(self) -> None:
+        def encode_g(text: str) -> List[int]:
+            return [222] * (TOKENS - 1) + [EOT]
+
+        teacher = self.teacher(tokenize_fn_g=encode_g)
+        self.assertEqual(
+            {"source": "caller", "shared": True, "open_clip_g_source": "caller"},
+            teacher.stats()["tokenizer"],
+        )
+        row_l, row_g = teacher.ids_for("a red fox at dusk", "l"), teacher.ids_for(
+            "a red fox at dusk", "open_clip_g"
+        )
+        self.assertEqual((1, TOKENS), tuple(row_l.shape))
+        self.assertEqual((1, TOKENS), tuple(row_g.shape))
+        self.assertNotEqual(row_l.tolist(), row_g.tolist())
+        self.assertEqual([222] * (TOKENS - 1) + [EOT], row_g.tolist()[0])
+        self.assertEqual(str(teacher.device), str(row_g.device))
+        teacher.close()
+
+    def test_an_unknown_tower_is_named_rather_than_defaulted(self) -> None:
+        teacher = self.teacher()
+        with self.assertRaises(CT.ClipTeacherError) as raised:
+            teacher.ids_for("a red fox", "nope")
+        self.assertIn("unknown text tower", str(raised.exception))
+        self.assertIn("open_clip_g", str(raised.exception))
+        teacher.close()
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("transformers") is not None,
+    "a real tokenizer directory is read with transformers.CLIPTokenizer",
+)
+class SnapshotTokenizerTest(unittest.TestCase):
+    """A HuggingFace SDXL **snapshot directory** is a first-class tokenizer source.
+
+    Measured on the venv (transformers 5.x, ``local_files_only=True``): a fixture
+    tree with ``tokenizer/`` (pad id 2) and ``tokenizer_2/`` (pad id 3) yields
+    ``{'clip_l_dir': 'tokenizer', 'open_clip_g_dir': 'tokenizer_2', 'shared': False}``
+    and two different 77-token rows, one per encoder.  Before this commit the
+    teacher resolved the snapshot down to ``tokenizer/`` and then handed *that*
+    to the pair builder, which could not see ``tokenizer_2/`` at all and shared
+    clip_l's row with bigG.
+    """
+
+    def snapshot(self) -> Path:
+        root = Path(tempfile.mkdtemp(prefix="xmoe-snapshot-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        return snapshot_tree(root)
+
+    def teacher_for(self, root: Path, **kw) -> CT.SdxlClipTeacher:
+        checkpoint = write_clip_checkpoint(root / "sdxl-mini.safetensors")
+        return CT.SdxlClipTeacher(
+            checkpoint=str(checkpoint),
+            tokenizer_dir=str(root),
+            prompt_dim=PROMPT_DIM,
+            clip_l_width=WIDTH,
+            clip_g_width=WIDTH,
+            head_dim=HEAD_DIM,
+            eot_token_id=EOT,
+            **kw,
+        )
+
+    def test_a_snapshot_root_resolves_to_the_inner_tokenizer(self) -> None:
+        root = self.snapshot()
+        resolved, why = CT.resolve_tokenizer_dir(root)
+        self.assertEqual("", why)
+        self.assertEqual(root / SNAPSHOT_SUBDIR_L, resolved)
+        bare, bare_why = CT.resolve_tokenizer_dir(root / SNAPSHOT_SUBDIR_L)
+        self.assertEqual("", bare_why)
+        self.assertEqual(root / SNAPSHOT_SUBDIR_L, bare)
+
+    def test_an_unrelated_directory_is_refused_with_the_names_it_missed(self) -> None:
+        root = self.snapshot()
+        empty = root / "empty"
+        empty.mkdir()
+        resolved, why = CT.resolve_tokenizer_dir(empty)
+        self.assertIsNone(resolved)
+        assert why is not None
+        self.assertIn(CT.TOKENIZER_DIR_ENV, why)
+        for name in CT._TOKENIZER_FILES:
+            self.assertIn(name, why)
+        self.assertIn(f"{CT.TOKENIZER_SUBDIR_L}/ sub-directory", why)
+
+    def test_a_snapshot_feeds_each_tower_its_own_row(self) -> None:
+        root = self.snapshot()
+        encode_l, encode_g, info = CT.build_tokenizers(root)
+        self.assertEqual(SNAPSHOT_SUBDIR_L, info["clip_l_dir"])
+        self.assertEqual(SNAPSHOT_SUBDIR_G, info["open_clip_g_dir"])
+        self.assertFalse(info["shared"])
+        self.assertEqual(TOKENS, info["n_prompt_tokens"])
+        self.assertEqual(PROMPT_L_PAD_ID, info["clip_l_pad_token_id"])
+        self.assertEqual(PROMPT_G_PAD_ID, info["open_clip_g_pad_token_id"])
+        row_l, row_g = encode_l("a red fox at dusk"), encode_g("a red fox at dusk")
+        for row, pad in ((row_l, PROMPT_L_PAD_ID), (row_g, PROMPT_G_PAD_ID)):
+            self.assertEqual(TOKENS, len(row))
+            self.assertEqual(BOS_ID, row[0])
+            self.assertIn(EOS_ID, row)
+            self.assertEqual([pad] * 6, row[-6:])
+        self.assertNotEqual(row_l, row_g)
+
+    def test_one_tokenizer_alone_is_shared_rather_than_refused(self) -> None:
+        root = self.snapshot()
+        _, _, info = CT.build_tokenizers(root / SNAPSHOT_SUBDIR_L)
+        self.assertTrue(info["shared"])
+        self.assertEqual(info["clip_l_dir"], info["open_clip_g_dir"])
+        self.assertEqual(info["clip_l_pad_token_id"], info["open_clip_g_pad_token_id"])
+
+    def test_the_single_tokenizer_builder_also_accepts_a_snapshot_root(self) -> None:
+        root = self.snapshot()
+        self.assertEqual(TOKENS, len(CT.build_tokenizer(root)("snow on a tin roof")))
+
+    def test_the_teacher_pairs_both_tokenizers_from_a_snapshot_root(self) -> None:
+        teacher = self.teacher_for(self.snapshot())
+        info = teacher.stats()["tokenizer"]
+        self.assertEqual(SNAPSHOT_SUBDIR_L, info["clip_l_dir"])
+        self.assertEqual(SNAPSHOT_SUBDIR_G, info["open_clip_g_dir"])
+        self.assertFalse(info["shared"])
+        self.assertNotEqual(
+            teacher.ids_for("a red fox at dusk", "l").tolist(),
+            teacher.ids_for("a red fox at dusk", "g").tolist(),
+        )
+        cond, pooled = teacher.encode("snow on a tin roof")
+        self.assertEqual((1, TOKENS, PROMPT_DIM), tuple(cond.shape))
+        self.assertEqual((1, POOLED), tuple(pooled.shape))
+        teacher.close()
+
+    def test_naming_the_inner_directory_still_pairs_the_towers(self) -> None:
+        root = self.snapshot()
+        checkpoint = write_clip_checkpoint(root / "sdxl-mini.safetensors")
+        teacher = CT.SdxlClipTeacher(
+            checkpoint=str(checkpoint),
+            tokenizer_dir=str(root / SNAPSHOT_SUBDIR_L),
+            prompt_dim=PROMPT_DIM,
+            clip_l_width=WIDTH,
+            clip_g_width=WIDTH,
+            head_dim=HEAD_DIM,
+            eot_token_id=EOT,
+        )
+        info = teacher.stats()["tokenizer"]
+        self.assertEqual(SNAPSHOT_SUBDIR_L, info["clip_l_dir"])
+        self.assertEqual(SNAPSHOT_SUBDIR_G, info["open_clip_g_dir"])
+        self.assertFalse(info["shared"])
+        teacher.close()
+
+    def test_the_environment_variable_names_the_snapshot(self) -> None:
+        root = self.snapshot()
+        checkpoint = write_clip_checkpoint(root / "sdxl-mini.safetensors")
+        with mock.patch.dict(os.environ, {CT.TOKENIZER_DIR_ENV: str(root)}):
+            ok, why = CT.usable_checkpoint(checkpoint, tokenize_fn=None)
+            self.assertTrue(ok)
+            self.assertIsNone(why)
+            teacher = CT.SdxlClipTeacher(
+                checkpoint=str(checkpoint),
+                prompt_dim=PROMPT_DIM,
+                clip_l_width=WIDTH,
+                clip_g_width=WIDTH,
+                head_dim=HEAD_DIM,
+                eot_token_id=EOT,
+            )
+            self.assertEqual(
+                SNAPSHOT_SUBDIR_G, teacher.stats()["tokenizer"]["open_clip_g_dir"]
+            )
+            teacher.close()
+
+    def test_a_directory_with_no_tokenizer_is_a_reasoned_no(self) -> None:
+        root = self.snapshot()
+        empty = root / "empty"
+        empty.mkdir()
+        checkpoint = write_clip_checkpoint(root / "sdxl-mini.safetensors")
+        ok, why = CT.usable_checkpoint(checkpoint, tokenize_fn=None, tokenizer_dir=empty)
+        self.assertFalse(ok)
+        self.assertIn(CT.TOKENIZER_DIR_ENV, str(why))
 
 
 if __name__ == "__main__":

@@ -372,8 +372,13 @@ class NativeClipTower(torch.nn.Module):
             raise ClipTeacherError(
                 f"{self.tower_name}: {tokens} tokens exceeds {self.n_positions} positions"
             )
-        ids = input_ids.long().clamp(0, self.vocab_size - 1)
-        positions = torch.arange(tokens, device=ids.device)
+        # Ask the embedding table where it lives instead of trusting the caller:
+        # the id row is built by the teacher's tokenizer, which has no idea which
+        # card this tower was parked on, and a cuda-resident tower meeting a
+        # host-resident id row is the whole ``wrapper_CUDA_mm`` crash.
+        home = self.token_embedding.device
+        ids = input_ids.long().clamp(0, self.vocab_size - 1).to(home)
+        positions = torch.arange(tokens, device=home)
         hidden = self.token_embedding[ids] + self.position_embedding[positions][None, :, :]
         penultimate = hidden
         for index in range(self.n_layers):
@@ -409,7 +414,7 @@ class NativeClipTower(torch.nn.Module):
             last, (self.width,), self.ln_final_weight, self.ln_final_bias
         )
         rows = torch.arange(normed.shape[0], device=normed.device)
-        ids = input_ids.long()
+        ids = input_ids.long().to(normed.device)
         # CLIP's end-of-text token is the largest id in the row, but a caller
         # whose padding id collides can name it instead (transformers does).
         hits = ids == self.eot_token_id
@@ -558,38 +563,102 @@ def _load_tower(
 # --------------------------------------------------------------------------- #
 # tokenizer plumbing
 # --------------------------------------------------------------------------- #
+#: what a HuggingFace CLIP tokenizer directory is made of; any one of these is
+#: enough to call a directory a tokenizer, because a ``tokenizer.json`` alone is
+#: how a converted export usually arrives
+_TOKENIZER_FILES = ("vocab.json", "merges.txt", "tokenizer.json")
+
+#: a HuggingFace **SDXL snapshot** ships two tokenizers, one per text encoder,
+#: each in its own sub-directory beside the weights
+TOKENIZER_SUBDIR_L = "tokenizer"
+TOKENIZER_SUBDIR_G = "tokenizer_2"
+
+#: SDXL's own pad ids: CLIP-L pads with its end-of-text token (id 1) while
+#: OpenCLIP-bigG pads with 0, and a single shared pad choice silently rewrites
+#: how many tokens each tower really sees as content
+CLIP_L_PAD_TOKEN_ID = 1
+OPEN_CLIP_G_PAD_TOKEN_ID = 0
+
+#: how a caller names the tower it wants a row for; SDXL has two encoders and
+#: the snapshot carries two tokenizers, so ``which`` is spelled many ways
+_TOWER_L_ALIASES = ("l", "clip", "clip_l", "1")
+_TOWER_G_ALIASES = ("g", "clip_g", "open_clip", "open_clip_g", "bigg", "2")
+
+
+def _holds_tokenizer(target: Path) -> bool:
+    """Does this directory carry one of the :data:`_TOKENIZER_FILES` shapes?"""
+    return any((target / name).is_file() for name in _TOKENIZER_FILES)
+
+
 def resolve_tokenizer_dir(value: Any = None) -> tuple[Path | None, str]:
-    """``(directory, reason)`` for the CLIP tokenizer, env-var driven."""
+    """``(directory, reason)`` for the CLIP tokenizer, env-var driven.
+
+    Two shapes are accepted, because both are what is actually on disk: a bare
+    tokenizer directory (``vocab.json`` + ``merges.txt`` lying in it) and the
+    **root of a HuggingFace SDXL snapshot**, whose tokenizer sits one level down
+    under :data:`TOKENIZER_SUBDIR_L`.  A directory that serves neither is
+    refused with the names it looked for, so :func:`usable_checkpoint` answers
+    "no" and the turn falls back to another teacher instead of dying three
+    frames deeper inside ``from_pretrained``.
+    """
     raw = str(value if value is not None else os.environ.get(TOKENIZER_DIR_ENV, "")).strip()
     if not raw:
         return None, _TOKENIZER_MISSING
     target = Path(raw).expanduser()
     if not target.is_dir():
         return None, f"{TOKENIZER_DIR_ENV} points at {target.name!r}, which is not a directory"
-    return target, ""
+    if _holds_tokenizer(target):
+        return target, ""
+    nested = target / TOKENIZER_SUBDIR_L
+    if _holds_tokenizer(nested):
+        return nested, ""
+    return None, (
+        f"{TOKENIZER_DIR_ENV} points at {target.name!r}, which holds none of "
+        + ", ".join(_TOKENIZER_FILES)
+        + f" nor a {TOKENIZER_SUBDIR_L}/ sub-directory"
+    )
 
 
-def build_tokenizer(
-    directory: Path | str, *, n_prompt_tokens: int = SDXL_PROMPT_TOKENS
-) -> Callable[[str], list[int]]:
-    """A ``text -> ids`` callable from a HuggingFace CLIP tokenizer directory.
+def _clip_token_row(
+    ids: Sequence[int],
+    n_prompt_tokens: int,
+    *,
+    eos_token_id: int = CLIP_EOT_TOKEN_ID,
+    pad_token_id: int = 0,
+) -> list[int]:
+    """One SDXL row: exactly ``n_prompt_tokens`` ids, terminated, then padded.
 
-    SDXL pads both encoders to 77 tokens with ``padding="max_length"``; the
-    same is done here so the conditioning rows line up with what the UNet was
-    trained on.  ``tokenizers`` has no ``CLIPTokenizer`` of its own, so the
-    HuggingFace one is tried first and a bare ``tokenizer.json`` is the
-    fallback; both are optional, and a directory that serves neither fails
-    loudly with the reason instead of a ``NoneType`` deep in ``encode``.
+    SDXL feeds both text encoders ``padding="max_length"`` rows of 77, and the
+    ADM pooled vector is read from the end-of-text token -- so a row whose
+    terminator was lost to a truncation has to get one back rather than arrive as
+    77 content tokens with nothing for ``pooled()`` to land on.  A row that
+    already carries its terminator, which is every well-behaved CLIP tokenizer,
+    comes out of here unchanged.
     """
-    target = Path(str(directory)).expanduser()
-    if not target.is_dir():
-        raise ClipTeacherError(f"{TOKENIZER_DIR_ENV}: {target.name!r} is not a directory")
+    width = max(0, int(n_prompt_tokens))
+    content = [int(value) for value in list(ids)][:width]
+    row = content + [int(pad_token_id)] * (width - len(content))
+    eos = int(eos_token_id)
+    if eos >= 0 and width > 0 and eos not in row:
+        row[max(0, len(content) - 1)] = eos
+    return row
+
+
+def _load_tokenizer(target: Path, *, label: str) -> Any:
+    """One HuggingFace CLIP tokenizer, read offline -- or nothing.
+
+    ``local_files_only=True`` is not decoration: the whole point of naming a
+    directory is that the draw never reaches for the network, and a tokenizer
+    config that carries a hub id will happily try.  A bare ``tokenizer.json`` is
+    the fallback for a converted export, and both being absent is reported with
+    the reason rather than a ``NoneType`` deep inside ``encode``.
+    """
     tokenizer: Any = None
     notes: list[str] = []
     try:  # the naming SDXL ships with (vocab.json + merges.txt)
         from transformers import CLIPTokenizer as HFTokenizer  # type: ignore
 
-        tokenizer = HFTokenizer.from_pretrained(str(target))
+        tokenizer = HFTokenizer.from_pretrained(str(target), local_files_only=True)
     except Exception as exc:  # pragma: no cover - depends on the venv
         notes.append(f"transformers.CLIPTokenizer: {type(exc).__name__}: {exc}")
     if tokenizer is None:  # pragma: no cover - depends on the venv
@@ -600,20 +669,138 @@ def build_tokenizer(
         except Exception as exc:
             notes.append(f"tokenizers.Tokenizer: {type(exc).__name__}: {exc}")
             raise ClipTeacherError(
-                f"{TOKENIZER_DIR_ENV}: {target.name!r} holds no loadable CLIP tokenizer "
+                f"{TOKENIZER_DIR_ENV}: {target.name!r} holds no loadable {label} tokenizer "
                 f"({' | '.join(notes)})"
             ) from exc
+    return tokenizer
+
+
+def _tokenizer_ids(tokenizer: Any, *, pad_id: int, eos_id: int) -> tuple[int, int]:
+    """The pad / end-of-text ids a tokenizer declares, with the caller's defaults."""
+    declared_pad = getattr(tokenizer, "pad_token_id", None)
+    declared_eos = getattr(tokenizer, "eos_token_id", None)
+    return (
+        int(declared_pad) if declared_pad is not None else int(pad_id),
+        int(declared_eos) if declared_eos is not None else int(eos_id),
+    )
+
+
+def _row_fn(
+    tokenizer: Any, *, n_prompt_tokens: int, pad_token_id: int, eos_token_id: int
+) -> Callable[[str], list[int]]:
+    """Freeze one tokenizer into the ``text -> 77 ids`` contract."""
 
     def encode(text: str) -> list[int]:
         row = tokenizer.encode(str(text))
         ids = list(getattr(row, "ids", row) or [])
-        if len(ids) > int(n_prompt_tokens):
-            ids = ids[: int(n_prompt_tokens)]
-        while len(ids) < int(n_prompt_tokens):
-            ids.append(int(getattr(tokenizer, "pad_token_id", 0) or 0))
-        return ids
+        return _clip_token_row(
+            ids, n_prompt_tokens, eos_token_id=eos_token_id, pad_token_id=pad_token_id
+        )
 
     return encode
+
+
+def build_tokenizer(
+    directory: Path | str,
+    *,
+    n_prompt_tokens: int = SDXL_PROMPT_TOKENS,
+    eos_token_id: int = CLIP_EOT_TOKEN_ID,
+    pad_token_id: int = CLIP_L_PAD_TOKEN_ID,
+) -> Callable[[str], list[int]]:
+    """A ``text -> ids`` callable from one CLIP tokenizer directory.
+
+    SDXL pads both encoders to 77 tokens with ``padding="max_length"``; the same
+    is done here so the conditioning rows line up with what the UNet was trained
+    on.  A HuggingFace SDXL **snapshot** root is accepted as well and resolved
+    into its :data:`TOKENIZER_SUBDIR_L` sub-directory, which is the shape the
+    official ``stabilityai/stable-diffusion-xl-base-1.0`` tree really has.
+    """
+    target = Path(str(directory)).expanduser()
+    if not target.is_dir():
+        raise ClipTeacherError(f"{TOKENIZER_DIR_ENV}: {target.name!r} is not a directory")
+    if not _holds_tokenizer(target):
+        nested = target / TOKENIZER_SUBDIR_L
+        if _holds_tokenizer(nested):
+            target = nested
+    tokenizer = _load_tokenizer(target, label="CLIP")
+    pad, eos = _tokenizer_ids(
+        tokenizer, pad_id=int(pad_token_id), eos_id=int(eos_token_id)
+    )
+    return _row_fn(
+        tokenizer,
+        n_prompt_tokens=int(n_prompt_tokens),
+        pad_token_id=pad,
+        eos_token_id=eos,
+    )
+
+
+def build_tokenizers(
+    directory: Path | str,
+    *,
+    n_prompt_tokens: int = SDXL_PROMPT_TOKENS,
+    eos_token_id: int = CLIP_EOT_TOKEN_ID,
+    clip_l_pad_token_id: int = CLIP_L_PAD_TOKEN_ID,
+    open_clip_g_pad_token_id: int = OPEN_CLIP_G_PAD_TOKEN_ID,
+) -> tuple[Callable[[str], list[int]], Callable[[str], list[int]], dict[str, Any]]:
+    """``(encode_l, encode_g, info)`` for both SDXL text encoders at once.
+
+    SDXL encodes the same prompt twice and does **not** use one tokenizer twice:
+    CLIP-L reads ``tokenizer/`` and pads with its end-of-text token, OpenCLIP-bigG
+    reads ``tokenizer_2/`` and pads with 0, and it is the bigG row that the ADM
+    pooled vector is pooled from.  Handing both towers one tokenizer is what the
+    pipeline did before a snapshot was ever named, so it stays the fallback when
+    only one tokenizer is present -- sharing is better than refusing to draw.
+
+    ``info`` is a small reportable row (directory *names*, never a path) so a
+    turn log can say which tokenizer fed which tower.
+    """
+    root = Path(str(directory)).expanduser()
+    if not root.is_dir():
+        raise ClipTeacherError(f"{TOKENIZER_DIR_ENV}: {root.name!r} is not a directory")
+    dir_l = root
+    if not _holds_tokenizer(dir_l):
+        nested = root / TOKENIZER_SUBDIR_L
+        if _holds_tokenizer(nested):
+            dir_l = nested
+    nested_g = root / TOKENIZER_SUBDIR_G
+    dir_g = nested_g if _holds_tokenizer(nested_g) else dir_l
+    tokenizer_l = _load_tokenizer(dir_l, label="CLIP-L")
+    shares = dir_g == dir_l
+    tokenizer_g = tokenizer_l if shares else _load_tokenizer(dir_g, label="OpenCLIP-bigG")
+    pad_l, eos_l = _tokenizer_ids(
+        tokenizer_l, pad_id=int(clip_l_pad_token_id), eos_id=int(eos_token_id)
+    )
+    pad_g, eos_g = (
+        (pad_l, eos_l)
+        if shares
+        else _tokenizer_ids(
+            tokenizer_g,
+            pad_id=int(open_clip_g_pad_token_id),
+            eos_id=int(eos_token_id),
+        )
+    )
+    encode_l = _row_fn(
+        tokenizer_l,
+        n_prompt_tokens=int(n_prompt_tokens),
+        pad_token_id=pad_l,
+        eos_token_id=eos_l,
+    )
+    encode_g = _row_fn(
+        tokenizer_g,
+        n_prompt_tokens=int(n_prompt_tokens),
+        pad_token_id=pad_g,
+        eos_token_id=eos_g,
+    )
+    info: dict[str, Any] = {
+        "root": root.name,
+        "clip_l_dir": dir_l.name,
+        "open_clip_g_dir": dir_g.name,
+        "shared": bool(shares),
+        "clip_l_pad_token_id": int(pad_l),
+        "open_clip_g_pad_token_id": int(pad_g),
+        "n_prompt_tokens": int(n_prompt_tokens),
+    }
+    return encode_l, encode_g, info
 
 
 # --------------------------------------------------------------------------- #
@@ -629,6 +816,12 @@ class SdxlClipTeacher:
     ``encode(text, hidden) -> (prompt_embeds, pooled)`` and ``close()``.
     ``hidden`` is accepted and ignored -- real CLIP never sees the vessel tap,
     which is precisely why it is worth distilling.
+
+    Tokenisation follows the file it came from: pass ``tokenizer_dir`` (or name
+    it in :data:`TOKENIZER_DIR_ENV`) with a bare tokenizer directory or a
+    HuggingFace SDXL **snapshot** root, and CLIP-L gets ``tokenizer/`` while
+    OpenCLIP-bigG gets ``tokenizer_2/``.  ``tokenize_fn`` / ``tokenize_fn_g``
+    override one or both towers directly, which is what the tests do.
     """
 
     def __init__(
@@ -639,6 +832,7 @@ class SdxlClipTeacher:
         device: str = "cpu",
         dtype: Any = "auto",
         tokenize_fn: Callable[[str], Sequence[int]] | None = None,
+        tokenize_fn_g: Callable[[str], Sequence[int]] | None = None,
         tokenizer_dir: Any = None,
         n_prompt_tokens: int = SDXL_PROMPT_TOKENS,
         prompt_dim: int = SDXL_COND_DIM,
@@ -664,17 +858,36 @@ class SdxlClipTeacher:
         self.eot_token_id = int(eot_token_id)
         if tokenize_fn is not None:
             self.tokenize = tokenize_fn
+            self.tokenize_g = tokenize_fn
+            self.tokenizer_info: dict[str, Any] = {"source": "caller", "shared": True}
         else:
             resolved, why = resolve_tokenizer_dir(tokenizer_dir)
             if why:
                 raise ClipTeacherError(why)
-            self.tokenize = build_tokenizer(resolved, n_prompt_tokens=self.n_prompt_tokens)
+            # ``resolve_tokenizer_dir`` answers with the one directory a single
+            # tower needs, but a pair needs the level above it: on a HuggingFace
+            # SDXL snapshot ``tokenizer_2/`` is a *sibling* of ``tokenizer/``, so
+            # handing the inner directory down is how bigG silently inherited
+            # clip_l's padding.  Go up only when that sibling really is there.
+            root = resolved
+            sibling = Path(resolved).parent / TOKENIZER_SUBDIR_G
+            if Path(resolved).name == TOKENIZER_SUBDIR_L and _holds_tokenizer(sibling):
+                root = Path(resolved).parent
+            self.tokenize, self.tokenize_g, self.tokenizer_info = build_tokenizers(
+                root,
+                n_prompt_tokens=self.n_prompt_tokens,
+                eos_token_id=self.eot_token_id,
+            )
+        if tokenize_fn_g is not None:
+            self.tokenize_g = tokenize_fn_g
+            self.tokenizer_info = dict(self.tokenizer_info, open_clip_g_source="caller")
         self.tensors_read = 0
         self.encode_calls = 0
         self.loaded = True
         self.read_names: list[str] = []
         self.load_sec = 0.0
         self.last_ids: list[int] = []
+        self.last_ids_g: list[int] = []
 
         header = R.open_header(source)
         names = [entry.name for entry in header.tensors]
@@ -737,22 +950,44 @@ class SdxlClipTeacher:
         self.n_text_encoder_tensors = len(l_names) + len(g_names)
 
     # ------------------------------------------------------------------ encode
-    def ids_for(self, text: str) -> torch.Tensor:
-        ids = list(self.tokenize(str(text)))
+    def ids_for(self, text: str, which: str = "l") -> torch.Tensor:
+        """One padded row of ids, cut with the tokenizer of the named tower.
+
+        SDXL does not use one tokenizer twice: CLIP-L and OpenCLIP-bigG pad with
+        different ids, and it is bigG's row that the ADM pooled vector is read
+        from.  ``which`` defaults to the L side, which is the only row any
+        earlier caller ever asked for.
+        """
+        key = str(which or "l").strip().lower()
+        if key in _TOWER_L_ALIASES:
+            encode, tower = self.tokenize, "l"
+        elif key in _TOWER_G_ALIASES:
+            encode, tower = self.tokenize_g, "g"
+        else:
+            raise ClipTeacherError(
+                f"unknown text tower {str(which)!r}; want one of "
+                + ", ".join(list(_TOWER_L_ALIASES) + list(_TOWER_G_ALIASES))
+            )
+        ids = list(encode(str(text)))
         if not ids:
             raise ClipTeacherError(f"the tokenizer returned nothing for {str(text)!r}")
         if len(ids) > self.n_prompt_tokens:
             ids = ids[: self.n_prompt_tokens]
-        self.last_ids = [int(row) for row in ids]
-        return torch.tensor([self.last_ids], dtype=torch.long, device=self.device)
+        row = [int(value) for value in ids]
+        if tower == "g":
+            self.last_ids_g = row
+        else:
+            self.last_ids = row
+        return torch.tensor([row], dtype=torch.long, device=self.device)
 
     @torch.no_grad()
     def encode(self, text: str = "", hidden: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
         """SDXL conditioning for one prompt, as ``([1,77,2048], [1,1280])``."""
         self.encode_calls += 1
-        ids = self.ids_for(text)
-        cond_l, _ = self.clip_l(ids, stop_after_penultimate=True)
-        cond_g, last_g = self.clip_g(ids)
+        ids_l = self.ids_for(text, "l")
+        cond_l, _ = self.clip_l(ids_l, stop_after_penultimate=True)
+        ids_g = self.ids_for(text, "g")
+        cond_g, last_g = self.clip_g(ids_g)
         cond = torch.cat([cond_l, cond_g], dim=-1)
         if int(cond.shape[-1]) != self.prompt_dim:
             raise ClipTeacherError(
@@ -764,7 +999,7 @@ class SdxlClipTeacher:
                 f"conditioning holds {int(cond.shape[1])} tokens, SDXL wants "
                 f"{self.n_prompt_tokens}"
             )
-        pooled = self.clip_g.pooled(last_g, ids)
+        pooled = self.clip_g.pooled(last_g, ids_g)
         if int(pooled.shape[-1]) != self.pooled_dim:
             raise ClipTeacherError(
                 f"pooled conditioning is {int(pooled.shape[-1])} wide, the UNet ADM input "
@@ -805,6 +1040,7 @@ class SdxlClipTeacher:
             "clip_l_width": int(getattr(self.clip_l, "width", 0) or 0),
             "open_clip_g_width": int(getattr(self.clip_g, "width", 0) or 0),
             "load_sec": float(self.load_sec),
+            "tokenizer": dict(self.tokenizer_info),
         }
 
 
@@ -877,6 +1113,7 @@ def usable_checkpoint(
 
 __all__ = [
     "ACTIVATIONS",
+    "CLIP_L_PAD_TOKEN_ID",
     "CLIP_G_PREFIXES",
     "CLIP_HEAD_DIM",
     "CLIP_L_PREFIXES",
@@ -889,7 +1126,11 @@ __all__ = [
     "SDXL_PROMPT_TOKENS",
     "SdxlClipTeacher",
     "TOKENIZER_DIR_ENV",
+    "OPEN_CLIP_G_PAD_TOKEN_ID",
+    "TOKENIZER_SUBDIR_G",
+    "TOKENIZER_SUBDIR_L",
     "build_tokenizer",
+    "build_tokenizers",
     "encoder_pair_in_header",
     "resolve_tokenizer_dir",
     "usable_checkpoint",

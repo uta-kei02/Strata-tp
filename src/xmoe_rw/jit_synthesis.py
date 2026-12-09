@@ -152,6 +152,7 @@ TEACHER_BACKENDS = (
 #: must never be handed a tokenizer it has no use for
 _CLIP_TEACHER_ONLY_KWARGS = (
     "tokenize_fn",
+    "tokenize_fn_g",
     "tokenizer_dir",
     "clip_l_width",
     "clip_g_width",
@@ -232,6 +233,14 @@ def align_pair(
     vector per row instead of raising.  A width difference has no sensible
     interpretation and is refused.
     """
+    if pred.device != target.device:
+        # A remembered teacher row read back off disk arrives on the host while
+        # the prediction that has to match it lives on the card.  Every loss
+        # below is a binary op across exactly this pair, so unifying the device
+        # once here is what keeps ``clip_distill_loss`` / ``think_distill_loss``
+        # from raising.  Width and length are still judged on the original
+        # shapes, which is why this sits above the shape checks.
+        target = target.to(device=pred.device)
     if tuple(pred.shape) == tuple(target.shape):
         return pred, target
     if int(pred.shape[0]) != int(target.shape[0]):
@@ -516,6 +525,8 @@ def norm_preserving_blend(
         ratio = 0.0
     if ratio <= 0.0:
         return pred
+    if teacher.device != pred.device:
+        teacher = teacher.to(device=pred.device)
     if ratio >= 1.0:
         return teacher.to(pred.dtype)
     if tuple(pred.shape) != tuple(teacher.shape):
@@ -1331,19 +1342,34 @@ def cuda_mem_mib() -> dict[str, float]:
     }
 
 
-def synthetic_tap(prompt: str, *, dim: int, salt: str = "bootstrap") -> torch.Tensor:
+def synthetic_tap(
+    prompt: str,
+    *,
+    dim: int,
+    salt: str = "bootstrap",
+    device: Any = None,
+    dtype: Any = None,
+) -> torch.Tensor:
     """A deterministic stand-in ``h_pre`` for a bootstrap seed prompt.
 
     A bootstrap pair has no prefill tap to read yet, so the scene code is drawn
     from the sentence itself -- one fixed draw per sentence, exactly like a
     remembered teacher row.  Unit norm keeps it in the same band as a real tap.
+
+    The draw itself is always made on the host with its own generator, so the
+    scene code is reproducible whatever card it is then handed to; ``device``
+    only moves the finished row, which is what a bootstrap pair needs when the
+    bank it feeds is parked on the GPU.
     """
     if dim <= 0:
         raise JitSynthesisError(f"tap dim must be positive, got {dim}")
     gen = torch.Generator()
     gen.manual_seed(_text_seed(str(prompt), salt=salt))
     row = torch.randn(int(dim), generator=gen)
-    return row / row.norm().clamp_min(1e-9)
+    row = row / row.norm().clamp_min(1e-9)
+    if device is not None or dtype is not None:
+        row = row.to(device=device, dtype=dtype)
+    return row
 
 
 def router_distill_loss(
@@ -1359,7 +1385,9 @@ def router_distill_loss(
     should fire" is a legal answer for an unrelated topic.
     """
     if weight <= 0.0 or not slots:
-        return torch.zeros(())
+        # A zero that has to be added to a card-resident loss sum is not a
+        # scalar: put it where the sum lives.
+        return torch.zeros((), device=bank.plane_device, dtype=bank.plane_dtype)
     gates = bank.router.scores(tap)["gates"][0]
     picked = torch.zeros_like(gates)
     for index in slots:
@@ -1372,7 +1400,7 @@ def router_distill_loss(
             torch.log((1.0 - gates).clamp_min(eps)) * (1.0 - picked)
         ).sum() / n_other
     else:
-        negative = torch.zeros(())
+        negative = torch.zeros((), device=gates.device, dtype=gates.dtype)
     return positive + negative
 
 
@@ -1460,11 +1488,13 @@ class JitSynthesisSession:
         self.core_dtype, self.core_dtype_selection = R.resolve_core_dtype(
             self.device, cfg.dtype
         )
-        self.bank = (
-            bank
-            if bank is not None
-            else self._open_bank().to(self.device, self.core_dtype)
-        )
+        #: one bank, one plane.  A bank handed in by a caller sits wherever its
+        #: owner parked it, while every tensor this turn produces is asked for by
+        #: ``_plane()`` -- so an injected bank is pulled onto the resolved device
+        #: here instead of being left to meet a card-resident tap in the middle of
+        #: a distill step.
+        self.bank = bank if bank is not None else self._open_bank()
+        self.bank = self.bank.to(self.device, self.core_dtype)
         self.replay = replay if replay is not None else self._open_replay()
 
         self.stage = STAGE_NEW
@@ -1591,6 +1621,19 @@ class JitSynthesisSession:
         device, dtype = self._plane()
         return tensor.detach().to(device=device, dtype=dtype)
 
+    def _host(self, tensor: Any) -> Any:
+        """A CPU copy of anything that is *remembered* rather than computed.
+
+        The replay buffer and its ``.safetensors`` file are host artefacts: they
+        outlive the turn, have to survive a restart in a machine with no card at
+        all, and are compared row against row with the rows ``load`` reads back.
+        A card-resident tap therefore goes home before it is memorised, while the
+        tensor the distill step trains on keeps its plane.
+        """
+        if not isinstance(tensor, torch.Tensor):
+            return tensor
+        return tensor.detach().to(device="cpu")
+
     def _target_for(
         self, text: str, tap: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1610,9 +1653,15 @@ class JitSynthesisSession:
         self.teacher_target = (cond, pooled)
         pairs = [ScenePair(tap=self.h_pre, cond=cond, pooled=pooled)]
         if self.mode == MODE_BOOTSTRAP:
+            plane_device, plane_dtype = self._plane()
             for raw in bootstrap_prompts or ():
                 sentence = str(raw)
-                seed_tap = synthetic_tap(sentence, dim=cfg.anchor_dim)
+                seed_tap = synthetic_tap(
+                    sentence,
+                    dim=cfg.anchor_dim,
+                    device=plane_device,
+                    dtype=plane_dtype,
+                )
                 seed_cond, seed_pooled = self._target_for(sentence, seed_tap)
                 pairs.append(
                     ScenePair(
@@ -1624,7 +1673,9 @@ class JitSynthesisSession:
                 )
         elif self.mode == MODE_EVOLVE:
             for item in self.replay.replay_batch(cfg.replay_batch):
-                tap = item.hidden_pre
+                # A remembered row comes off the replay file on the host; the
+                # bank asked to reproduce it may be sitting on the card.
+                tap = self._cast(item.hidden_pre)
                 if (
                     isinstance(item.target_prompt_embeds, torch.Tensor)
                     and isinstance(item.target_pooled, torch.Tensor)
@@ -1639,7 +1690,9 @@ class JitSynthesisSession:
                         tap=tap,
                         cond=pair_cond,
                         pooled=pair_pooled,
-                        h_post=item.hidden_post,
+                        h_post=self._cast(item.hidden_post)
+                        if isinstance(item.hidden_post, torch.Tensor)
+                        else item.hidden_post,
                         source="replay",
                     )
                 )
@@ -1846,16 +1899,23 @@ class JitSynthesisSession:
             batched = batched[:, -int(limit) :, :]
             self._note(f"prefill tap trimmed to its last {int(limit)} tokens")
         with self._lock:
-            self.h_pre = batched
+            # Two copies of the same tap, on purpose.  ``h_pre`` is the tensor
+            # the bank trains and conditions on, so it goes to the plane; the
+            # nearest-neighbour search reads it back off disk next turn, so it
+            # gets the host copy.  Feeding the plane tensor straight to
+            # ``bank.route`` from a ``.npy`` on the host is the exact
+            # ``mat2 is on cuda:0`` crash this whole pass is fixing.
+            self.h_pre = self._cast(batched)
+            remembered = self._host(batched)
             self.tap_provenance = provenance
             self.prompt = str(user_prompt or "")
             self.train_slots = self.bank.slots_for(cold_experts)
             self.train_keys = [self.bank.slots[i].key for i in self.train_slots]
             self.decision = self.replay.decide(
-                batched, skip_threshold=cfg.skip_threshold, force=force_mode
+                remembered, skip_threshold=cfg.skip_threshold, force=force_mode
             )
             self.mode = str(self.decision.mode)
-            self.primary = int(self.bank.route(batched)["primary"])
+            self.primary = int(self.bank.route(self.h_pre)["primary"])
         if self.mode == MODE_DIRECT:
             self.clip_skipped = True
             self.stage = STAGE_PRE_DONE
@@ -1909,7 +1969,9 @@ class JitSynthesisSession:
         """Tell a running stage A-1 that the vessel settled; it stops at the
         next step boundary."""
         if h_post is not None:
-            self.h_post = normalize_hidden(h_post, dim=self.config.anchor_dim)[0]
+            self.h_post = self._cast(
+                normalize_hidden(h_post, dim=self.config.anchor_dim)[0]
+            )
         self._think_done.set()
         return {"stage": self.stage, "think_done": True, "stage_a1_steps": self.stage_a1_steps}
 
@@ -2006,7 +2068,7 @@ class JitSynthesisSession:
         if self._a1_error:
             self._note(f"stage A-1 ended with an error: {self._a1_error}")
         if h_post is not None:
-            self.h_post = normalize_hidden(h_post, dim=cfg.anchor_dim)[0]
+            self.h_post = self._cast(normalize_hidden(h_post, dim=cfg.anchor_dim)[0])
         self._think_done.set()
         if self.negative_prompt or negative_prompt:
             self.negative_prompt = str(negative_prompt or self.negative_prompt)
@@ -2074,12 +2136,13 @@ class JitSynthesisSession:
         target_cond, target_pooled = (
             self.teacher_target if self.teacher_target is not None else (None, None)
         )
+        remembered_pre = self._host(self.h_pre)
         self.replay.add(
             JitExperience(
-                hidden_pre=self.h_pre,
-                target_prompt_embeds=target_cond,
-                target_pooled=target_pooled,
-                hidden_post=self.h_post,
+                hidden_pre=remembered_pre,
+                target_prompt_embeds=self._host(target_cond),
+                target_pooled=self._host(target_pooled),
+                hidden_post=self._host(self.h_post),
                 prompt=self.prompt,
                 cold_ids=list(self.train_keys),
                 meta={
@@ -2205,6 +2268,23 @@ class JitSynthesisSession:
                 f"the RW bridge emits {cfg.prompt_dim}-wide conditioning but this UNet "
                 f"cross-attends to {spec.ctx_dim}; set prompt_dim to match the checkpoint"
             )
+        # Stage B computes where the UNet lives, not where the session was told
+        # to run.  A block-streamed checkpoint keeps its non-resident blocks on
+        # ``meta``, so the device is taken from the first parameter that really
+        # has bytes and only falls back to the session plane when the module is
+        # entirely a placeholder.  Everything the draw hands over -- conditioning,
+        # pooled ADM input, latents, timesteps -- is then asked to follow that
+        # plane, which is what a card-resident bank meeting a remembered host row
+        # needs in order not to raise.
+        draw_model = getattr(handle, "model", None)
+        unet_plane = (
+            R.module_plane(draw_model, device=self.device, dtype=self.core_dtype)
+            if draw_model is not None
+            else (self.device, self.core_dtype)
+        )
+
+        def on_draw_plane(tensor: torch.Tensor) -> torch.Tensor:
+            return R.on_plane(tensor, unet_plane)
 
         vae = None
         if cfg.decode_vae:
@@ -2242,6 +2322,8 @@ class JitSynthesisSession:
             if n_cond is not None and n_pooled is not None:
                 uncond_cond, uncond_pooled = n_cond, n_pooled
         uncond = (uncond_cond, uncond_pooled)
+        cond, pooled = on_draw_plane(cond), on_draw_plane(pooled)
+        uncond = (on_draw_plane(uncond[0]), on_draw_plane(uncond[1]))
 
         gen = torch.Generator()
         gen.manual_seed(_text_seed(f"{side_px}x{side_h}", salt="time_ids"))
@@ -2265,8 +2347,8 @@ class JitSynthesisSession:
             num_steps=n_steps,
             sampler=cfg.sampler,
             seed=turn_seed,
-            device=self.device,
-            dtype=self.core_dtype,
+            device=unet_plane[0],
+            dtype=unet_plane[1],
         )
         if vae is not None:
             image = vae.decode(latents, rescale=True)

@@ -972,13 +972,27 @@ class LiteSdxlUnet(nn.Module):
         encoder_hidden_states: torch.Tensor,
         added_cond_kwargs: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        dtype = next(self.parameters()).dtype
-        if sample.dtype != dtype:
-            sample = sample.to(dtype)
+        # Which plane do these weights actually compute on?  ``dtype`` was the
+        # old answer and it sufficed while a whole UNet lived on one device, but
+        # the render path hands this module tensors that were built somewhere
+        # else (a bank on the card, a remembered conditioning row off disk) and a
+        # dtype-only match still raises ``mat1 and mat2 must be on the same
+        # device``.  Device therefore comes from a parameter that really has
+        # bytes -- never a meta placeholder -- and every tensor the forward reads
+        # is asked to follow it.
+        device, dtype = module_plane(self)
+        plane: tuple[Any, Any] = (device, dtype)
+        sample = on_plane(sample, plane)
         resident = self.residency
         if resident is not None:
             resident.acquire("time_embed")
-        emb = self.time_embed(_sinusoidal_embedding(self.model_channels, timestep).to(dtype))
+        # device only: the sinusoidal table already upcasts to fp32 and pinning
+        # the timestep to bf16 here would quantise 999 to a coarser grid.
+        emb = self.time_embed(
+            _sinusoidal_embedding(
+                self.model_channels, on_plane(timestep, (device, None))
+            ).to(dtype)
+        )
         if resident is not None:
             resident.release("time_embed")
         if len(self.label_emb):
@@ -992,11 +1006,15 @@ class LiteSdxlUnet(nn.Module):
                     "this UNet has adm_in_channels and needs added_cond_kwargs with "
                     "'text_embeds' and 'time_ids'"
                 ) from exc
-            adm = self.label_emb[0](torch.cat([pooled.to(dtype), time_ids.to(dtype)], dim=-1))
+            adm = self.label_emb[0](
+                torch.cat(
+                    [on_plane(pooled, plane), on_plane(time_ids, plane)], dim=-1
+                )
+            )
             emb = emb + adm
             if resident is not None:
                 resident.release("label_emb.0")
-        ctx = encoder_hidden_states.to(dtype)
+        ctx = on_plane(encoder_hidden_states, plane)
         skips: list[torch.Tensor] = []
         hidden = sample
         for gi, group in enumerate(self.input_blocks):
@@ -1416,6 +1434,52 @@ def resolve_core_dtype(
         "resolved": str(resolved),
         "reason": reason,
     }
+
+
+def module_plane(
+    module: nn.Module, *, device: Any = None, dtype: Any = None
+) -> tuple[Any, Any]:
+    """Where ``module`` really computes, with placeholders ignored.
+
+    ``next(module.parameters())`` is not a safe answer.  A block-streamed UNet
+    parks every block that is not currently resident on the ``meta`` device
+    (:meth:`BlockResidencyController._clean_drop`, which calls ``module.to(
+    "meta")`` at this file's line 3158), and a meta placeholder describes a
+    dtype perfectly while its device does not exist -- moving a live tensor onto
+    it raises instead of being a no-op.
+
+    So the two halves are looked for separately: the dtype from any parameter,
+    the device only from one that really has bytes.  When nothing backs the
+    module the caller's own value is handed back, and ``None`` there means
+    "leave the input tensor exactly where it is".
+    """
+    seen_dtype: Any = None
+    seen_device: Any = None
+    for parameter in module.parameters():
+        if seen_dtype is None:
+            seen_dtype = parameter.dtype
+        if not parameter.is_meta:
+            seen_device = parameter.device
+            break
+    return (
+        seen_device if seen_device is not None else device,
+        seen_dtype if seen_dtype is not None else dtype,
+    )
+
+
+def on_plane(tensor: Any, plane: tuple[Any, Any]) -> Any:
+    """``tensor`` restated on a :func:`module_plane` result.
+
+    A ``None`` half of the plane means "do not move that half", which is what a
+    fully meta module needs: its inputs have to stay on whatever device the
+    streamed block will meet them on.
+    """
+    device, dtype = plane
+    if (dtype is not None and tensor.dtype != dtype) or (
+        device is not None and tensor.device != device
+    ):
+        return tensor.to(device=device, dtype=dtype)
+    return tensor
 
 
 def component_buckets(header: StHeader) -> dict[str, list[str]]:
@@ -3501,6 +3565,8 @@ __all__ = [
     "load_sdxl_vae_only",
     "match_unet_state_to_header",
     "mem_available_mib",
+    "module_plane",
+    "on_plane",
     "open_header",
     "peak_rss_mib",
     "resolve_head_layout",

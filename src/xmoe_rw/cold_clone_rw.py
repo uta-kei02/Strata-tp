@@ -103,6 +103,22 @@ def _as_float_tensor(hidden: Any, *, name: str = "hidden") -> torch.Tensor:
     return tensor
 
 
+def on_plane(hidden: Any, plane: torch.Tensor) -> torch.Tensor:
+    """Move ``hidden`` onto the device/dtype ``plane`` (a module parameter) lives on.
+
+    A bank parked on the card and a tap read straight off a ``.npy`` are the two
+    halves of the same turn, and torch refuses to multiply across them: the real
+    5070 failure was ``mat2 is on cuda:0, different from other tensors on cpu``
+    inside :meth:`RouterBiasAdapter.scores`.  ``Tensor.to`` is a no-op when both
+    already match, so this costs nothing on the all-CPU path and it stays inside
+    the autograd graph (a device cast is differentiable).
+    """
+    source = hidden if isinstance(hidden, torch.Tensor) else torch.as_tensor(hidden)
+    if source.device == plane.device and source.dtype == plane.dtype:
+        return source
+    return source.to(device=plane.device, dtype=plane.dtype)
+
+
 def normalize_hidden(
     hidden: Any,
     *,
@@ -327,11 +343,17 @@ class AnchorRwAdapter(torch.nn.Module):
         self.alpha = torch.nn.Parameter(torch.tensor(float(alpha)))
 
     def delta(self, hidden: torch.Tensor) -> torch.Tensor:
-        return self.alpha.to(hidden.dtype) * self.up(self.down(hidden))
+        feed = on_plane(hidden, self.down.weight)
+        return self.alpha.to(feed.dtype) * self.up(self.down(feed))
 
     def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        d = self.delta(hidden)
-        return hidden + d, d
+        feed = on_plane(hidden, self.down.weight)
+        d = self.delta(feed)
+        # ``feed`` and not the caller's tensor: adding a delta that lives on the
+        # module's plane to an activation that arrived on another one is exactly
+        # the cross-device add torch refuses, and here it is the *sum* that has
+        # to leave the adapter on the module plane.
+        return feed + d, d
 
     def off(self) -> None:
         self.alpha.data.fill_(0.0)
@@ -374,6 +396,7 @@ class RouterBiasAdapter(torch.nn.Module):
 
     def query(self, hidden: Any) -> torch.Tensor:
         batched, _prov = normalize_hidden(hidden, dim=self.dim)
+        batched = batched.to(self.keys)
         pooled = batched.mean(dim=1)
         norm = pooled.norm(dim=-1, keepdim=True)
         return torch.where(norm > 0, pooled / norm.clamp_min(1e-12), pooled)
@@ -398,7 +421,9 @@ class RouterBiasAdapter(torch.nn.Module):
 
     @torch.no_grad()
     def set_keys(self, rows: Sequence[Sequence[float]]) -> None:
-        given = torch.as_tensor(rows, dtype=self.keys.dtype).reshape(self.n_slots, self.dim)
+        given = torch.as_tensor(rows, dtype=self.keys.dtype, device=self.keys.device).reshape(
+            self.n_slots, self.dim
+        )
         norm = given.norm(dim=-1, keepdim=True)
         self.keys.data = torch.where(norm > 0, given / norm.clamp_min(1e-12), given)
 
@@ -599,6 +624,10 @@ class ColdExpertCloneBank(torch.nn.Module):
         anchor_delta = torch.zeros(())
         if use_anchor_lora:
             feed, anchor_delta = self.interfaces[clone].apply_anchor(hidden_tilde)
+        if base is not None:
+            # A remembered teacher row is a *host* tensor as soon as it came off
+            # disk, while the bridge that adds it lives on the card.
+            base = (on_plane(base[0], feed), on_plane(base[1], feed))
         cond = self.interfaces[clone].bridge(feed, base=base)
         prompt_embeds = cond["prompt_embeds"]
         guest_delta = torch.zeros(())
@@ -642,7 +671,8 @@ class ColdExpertCloneBank(torch.nn.Module):
         worst_pooled = 0.0
         for index in wanted:
             out = self.condition(index, hidden)
-            delta = float((out["hidden_tilde"] - _as_float_tensor(hidden)).abs().max().item())
+            given = on_plane(_as_float_tensor(hidden), out["hidden_tilde"])
+            delta = float((out["hidden_tilde"] - given).abs().max().item())
             cond_max = float(out["prompt_embeds"].detach().abs().max().item())
             pooled_max = float(out["pooled"].detach().abs().max().item())
             worst_delta = max(worst_delta, delta)
@@ -948,6 +978,7 @@ __all__ = [
     "R_STATE_FILENAME",
     "RouterBiasAdapter",
     "normalize_hidden",
+    "on_plane",
     "sequence_embedding",
     "sequence_shapes",
 ]
