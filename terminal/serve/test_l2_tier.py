@@ -8,10 +8,12 @@ the LLM unharmed), and an arena the run never banked (a 400, not a lie).  No GPU
 """
 from __future__ import annotations
 
-import io
 import json
 import queue
+import os
 import sys
+import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -184,12 +186,18 @@ class EngineLines(unittest.TestCase):
         e = StrataEngine("missing-executable", [], lazy=True)
         e.proc = mock.Mock()
         e.proc.poll.return_value = None
-        e.proc.stdin = io.StringIO()
         e.ended = False
-        e.lines = queue.Queue()
-        e.lines.put(reply)
+        e.wlock = threading.Lock()          # _send writes stdin under it, exactly as a started engine does
+        sent: list = []
+
+        def wire(text):                     # the engine answers once it has read the line.  A leftover answer that sat
+            sent.append(text)               # in the queue is swept before the send, so the reply belongs to the send
+            e._l2_queue().put(reply)
+
+        e.proc.stdin = mock.Mock()
+        e.proc.stdin.write.side_effect = wire
         out = call(e)
-        return e.proc.stdin.getvalue(), out
+        return "".join(sent), out
 
     def test_the_status_line_becomes_the_tier(self):
         sent, out = self.ask(lambda e: e.l2_status())
@@ -273,6 +281,287 @@ class EngineLines(unittest.TestCase):
         self.assertIn('return "L2 ok=1" + l2_status_fields(fnx::l2::banks::status());', src)
         self.assertIn("s += l2_status_fields(fnx::l2::banks::status());", src)
         self.assertNotIn("l2_status_line().substr", src)
+
+
+def drained(q: queue.Queue) -> list:
+    """Everything a queue holds, in order, EOF and all: the `None` that says the engine ended stays in the list."""
+    out: list = []
+    while True:
+        try:
+            out.append(q.get_nowait())
+        except queue.Empty:
+            return out
+
+
+# The two lines the machine's own tier answered with (the 3-GPU 8002 run): the status while all 45 banks of 128 MiB
+# sit on the card, and the demote that took 21 of them off in 1,671 ms while the LLM kept answering all the while.
+TIER_ACTIVE = ("L2 ok=1 enabled=1 state=active tier_gpu=0 tier_free_mib=1906 bank_mib=128 banks_total=45 "
+               "banks_active=45 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 ram_bytes=0 "
+               "last_demote_ms=0 last_promote_ms=0")
+TIER_DOWN = ("L2 ok=1 met=1 banks=21 experts=1326 freed_mib=2688 ram_mib=2688 pf_bypassed=0 free_before_mib=1906 "
+             "free_after_mib=4593 take_ms=1671 state=partial_l3 enabled=1 tier_gpu=0 tier_free_mib=4593 "
+             "bank_mib=128 banks_total=45 banks_active=24 banks_demoted=21 l2_pf_active=1 demoted_experts=1326 "
+             "freed_bytes=2818329600 ram_bytes=2818329600 last_demote_ms=1671 last_promote_ms=0")
+# ... and the promote that took those 21 banks back in 261 ms: the tier whole again, nothing left demoted, and the
+# 4,593 MiB of room handed back to the banks.  A replace() on the demote line leaves the demoted counts behind.
+TIER_WHOLE = ("L2 ok=1 met=1 banks=0 experts=0 freed_mib=0 ram_mib=0 pf_bypassed=0 free_before_mib=4593 "
+              "free_after_mib=1906 take_ms=261 state=active enabled=1 tier_gpu=0 tier_free_mib=1906 bank_mib=128 "
+              "banks_total=45 banks_active=45 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 "
+              "ram_bytes=0 last_demote_ms=1671 last_promote_ms=261")
+
+# sfnx answers L2STATUS / L2DEMOTE / L2PROMOTE between two decode windows (engine/src/split/tools/sfnx.cpp:1205-1221:
+# the reader only queues the line and the thread that decodes answers it).  This fake does exactly that: it streams
+# tokens and, in the gap after each one, serves whatever control line arrived.  `--mode` picks its answer: the tier's
+# own line, a refusal naming the command, or the process ending without an answer at all.
+TIER_LANE_FAKE = r'''
+import queue
+import sys
+import threading
+import time
+
+ARGS = sys.argv
+TOKENS = int(ARGS[ARGS.index("--tokens") + 1])
+MODE = ARGS[ARGS.index("--mode") + 1]
+GAP = 0.003
+
+STATUS = (
+    "L2 ok=1 enabled=1 state=active tier_gpu=0 tier_free_mib=1906 bank_mib=128 banks_total=45 "
+    "banks_active=45 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 ram_bytes=0 "
+    "last_demote_ms=0 last_promote_ms=0")
+MOVED = (
+    "L2 ok=1 met=1 banks=21 experts=1326 freed_mib=2688 ram_mib=2688 pf_bypassed=0 free_before_mib=1906 "
+    "free_after_mib=4593 take_ms=1671 state=partial_l3 enabled=1 tier_gpu=0 tier_free_mib=4593 bank_mib=128 "
+    "banks_total=45 banks_active=24 banks_demoted=21 l2_pf_active=1 demoted_experts=1326 "
+    "freed_bytes=2818329600 ram_bytes=2818329600 last_demote_ms=1671 last_promote_ms=0")
+WHOLE = (
+    "L2 ok=1 met=1 banks=0 experts=0 freed_mib=0 ram_mib=0 pf_bypassed=0 free_before_mib=4593 "
+    "free_after_mib=1906 take_ms=261 state=active enabled=1 tier_gpu=0 tier_free_mib=1906 bank_mib=128 "
+    "banks_total=45 banks_active=45 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 "
+    "ram_bytes=0 last_demote_ms=1671 last_promote_ms=261")
+
+
+def answer(cmd):
+    if MODE == "hangup":
+        sys.exit(0)                      # it ends unanswered: the caller must learn that the engine is gone
+    if MODE == "refuse":
+        print("ERR %s: host RAM will not take the bytes the cold banks hold" % cmd.split()[0], flush=True)
+    elif cmd.startswith("L2DEMOTE"):
+        print(MOVED, flush=True)
+    elif cmd.startswith("L2PROMOTE"):
+        print(WHOLE, flush=True)
+    else:
+        print(STATUS, flush=True)
+
+
+inbox = queue.Queue()
+
+
+def reader():
+    for line in sys.stdin:
+        inbox.put(line.rstrip("\n"))
+
+
+threading.Thread(target=reader, daemon=True).start()
+print("READY 4096 stop", flush=True)
+while True:
+    line = inbox.get()
+    if line.startswith("QUIT"):
+        sys.exit(0)
+    if line.startswith("GEN"):
+        break
+    if line.startswith("L2"):
+        answer(line)
+for i in range(TOKENS):
+    print("T %d" % (900 + i), flush=True)
+    # the gap the real engine answers in: what came in since the last window is served here, before the next one
+    until = time.monotonic() + GAP
+    while time.monotonic() < until:
+        try:
+            line = inbox.get(timeout=GAP)
+        except queue.Empty:
+            break
+        if line.startswith("QUIT"):
+            sys.exit(0)
+        if line.startswith("L2"):
+            answer(line)
+print("DONE %d 3 1.0 %d.0 stop" % (TOKENS, TOKENS), flush=True)
+'''
+
+
+class TierAnswersKeepTheirOwnLane(unittest.TestCase):
+    """The tier is asked while an answer is still being decoded - a polled GET /v1/l2/status during a Think, or the
+    early L2DEMOTE a synthesis turn takes before its draw - and the engine answers in the middle of that stream.
+    One queue for both was the machine's bug: the control line read the token queue for its answer and threw the
+    request's `T` lines away with it, so the answer ran out of output and the silence watchdog ended the engine
+    (parallel 1 never waits for the control lines: `_exclusive_control` yields at once).  The tier's lines and the
+    tokens now have one queue each (`L2_ANSWER_PREFIXES`, `StrataEngine._l2_q`); these tests run the real pipe and
+    check that neither lane costs the other a single line, in both modes of the engine (solo and --batch)."""
+
+    def stub(self, tokens=(), reply=TIER_ACTIVE, stale=()):
+        """An engine with only what the three tier calls touch: no process, somebody's answer pre-filled in the token
+        queue, a `stale` tier answer left behind by a caller that gave up, and stdin that hands back `reply` the
+        moment the command has been written - the order the real engine answers in."""
+        e = StrataEngine("missing-executable", [], lazy=True)
+        e.proc = mock.Mock()
+        e.proc.poll.return_value = None
+        e.ended = False
+        e.wlock = threading.Lock()
+        e.lines = queue.Queue()
+        answers = e._l2_queue()
+        e.sent: list = []
+        for line in tokens:
+            e.lines.put(line)
+        for line in stale:
+            answers.put(line)
+
+        def wire(text):
+            e.sent.append(text)
+            if reply is not None:
+                answers.put(reply)
+
+        e.proc.stdin = mock.Mock()
+        e.proc.stdin.write.side_effect = wire
+        return e
+
+    def engine(self, mode="answer", tokens=60):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        if os.name == "nt":                   # no shebangs on Windows: a .cmd runs the same fake engine
+            py = root / "tier_engine.py"
+            py.write_text(TIER_LANE_FAKE)
+            script = root / "tier_engine.cmd"
+            script.write_text(f'@"{sys.executable}" "{py}" %*\r\n')
+        else:
+            script = root / "tier_engine.py"
+            script.write_text("#!" + sys.executable + "\n" + TIER_LANE_FAKE)
+            script.chmod(0o700)
+        e = StrataEngine(str(script), ["--tokens", str(tokens), "--mode", mode])
+        self.addCleanup(e.close)
+        return e
+
+    def test_the_token_queue_loses_not_one_line_to_a_tier_command(self):
+        stream = ("T 900\n", "T 901\n", "T 902\n", "DONE 3 3 1.0 3.0 stop\n")
+        e = self.stub(tokens=stream)
+        out = e.l2_status(timeout=5)
+        self.assertEqual(out["state"], "active")
+        self.assertEqual(out["tier_free_mib"], 1906)
+        self.assertEqual(drained(e.lines), list(stream))      # all of somebody's answer, none of it eaten
+        self.assertEqual(e.sent, ["L2STATUS\n"])
+
+    def test_an_answer_left_behind_by_a_caller_that_gave_up_is_swept_not_answered_twice(self):
+        e = self.stub(stale=[TIER_DOWN])                        # an answer that came in after its caller left
+        out = e.l2_status(timeout=5)
+        self.assertEqual(out["state"], "active")              # this exchange's line, never the leftover one
+        self.assertEqual(e.sent, ["L2STATUS\n"])
+        self.assertEqual(drained(e._l2_q), [])                  # swept: not waiting to answer the next caller twice
+
+    def test_the_pump_hands_the_tiers_lines_to_the_tier_and_every_other_line_to_its_owner(self):
+        e = self.stub()
+        e.slot_q, e.slot_busy = [queue.Queue(), queue.Queue()], [False, True]   # --batch: slot 1 is claimed
+
+        class Pipe:
+            def __init__(self, out):
+                self.stdout, self.returncode = iter(out), 0
+
+            def poll(self):
+                return self.returncode
+
+        fed = [TIER_DOWN + "\n", TIER_WHOLE + "\n", "ERR L2DEMOTE: host RAM will not take the bytes the cold banks hold\n",
+               "ERR L2PROMOTE: a negative MiB is not a room to take\n", "ERR L2STATUS: not supported by sfnx\n",
+               "ERR GEN: the prompt exceeds the context\n", "T 900\n", "BT 1 still mine\n", "BDONE 1 1 0 1 stop\n",
+               "DONE 1 1 0 1 stop\n"]
+        e.proc = Pipe(fed)
+        e._pump()
+        # the tier's five lines - and only those - went to the tier; the ERR of another command stayed a request's
+        self.assertEqual(drained(e._l2_q), fed[:5] + [None])
+        self.assertEqual(drained(e.lines), [fed[5], fed[6], fed[9], None])
+        self.assertEqual(drained(e.slot_q[1]), [fed[7], fed[8], None])           # a batch slot keeps its own lane
+        self.assertEqual(drained(e.slot_q[0]), [None])                           # ... and every slot learns of the end
+        self.assertTrue(e.ended)
+
+    def test_a_tier_move_between_two_windows_costs_the_stream_no_token(self):
+        e, seen, answers, first = self.engine(), [], [], threading.Event()
+
+        def drive():
+            if not first.wait(20):
+                return                                      # the request never began: the asserts below say so
+            for call in (lambda: e.l2_status(timeout=10),
+                         lambda: e.l2_demote(target_free_mib=4500, timeout=10),
+                         lambda: e.l2_promote(timeout=10)):
+                try:
+                    answers.append(call())
+                except BaseException as err:                # reported where it can fail the test
+                    answers.append(f"{type(err).__name__}: {err}")
+
+        thread = threading.Thread(target=drive, daemon=True)
+        thread.start()
+        for tok in e.generate([1, 2, 3], 60, {}, threading.Event()):
+            if tok is not None:
+                seen.append(tok)
+            first.set()
+        thread.join(30)
+        self.assertFalse(thread.is_alive(), "the tier's three commands hung")
+        self.assertEqual(seen, list(range(900, 960)), "a control line ate a token of the answer beside it")
+        self.assertEqual(e.last["generated"], 60)
+        self.assertEqual(e.last["finish"], "stop")          # the DONE came to the request, not to the tier
+        self.assertEqual([a["state"] if isinstance(a, dict) else a for a in answers],
+                         ["active", "partial_l3", "active"])
+        self.assertEqual(answers[1]["take_ms"], 1671)       # the machine's milliseconds, not ten times them
+        self.assertEqual(answers[1]["banks_demoted"], 21)
+        self.assertEqual(answers[2]["banks_demoted"], 0)
+        self.assertTrue(e.alive(), "the tier's traffic must never end the engine")
+
+    def test_a_refusal_is_the_tier_callers_own_and_never_breaks_the_answer(self):
+        e, seen, outcomes, first = self.engine("refuse"), [], [], threading.Event()
+
+        def drive():
+            first.wait(20)
+            for call in (lambda: e.l2_status(timeout=10),
+                         lambda: e.l2_demote(target_free_mib=9000, timeout=10),
+                         lambda: e.l2_promote(timeout=10)):
+                try:
+                    call()
+                    outcomes.append("answered")
+                except ValueError as err:
+                    outcomes.append(str(err))
+                except BaseException as err:
+                    outcomes.append(f"{type(err).__name__}: {err}")
+
+        thread = threading.Thread(target=drive, daemon=True)
+        thread.start()
+        for tok in e.generate([1, 2, 3], 60, {}, threading.Event()):
+            if tok is not None:
+                seen.append(tok)
+            first.set()
+        thread.join(30)
+        self.assertEqual(seen, list(range(900, 960)), "the tier's ERR lines must not cost the request a token")
+        # the engine names the command it refused (sfnx.cpp:1209-1219), and that sentence is what its caller reads
+        self.assertEqual(outcomes, [f"{c}: host RAM will not take the bytes the cold banks hold"
+                                    for c in ("L2STATUS", "L2DEMOTE", "L2PROMOTE")])
+        self.assertEqual(e.last["finish"], "stop")
+        self.assertTrue(e.alive())
+
+    def test_an_engine_that_hangs_up_on_a_tier_command_says_so_to_its_caller(self):
+        e, box, first = self.engine("hangup", tokens=6), [], threading.Event()
+
+        def drive():
+            first.wait(20)
+            try:
+                e.l2_status(timeout=10)
+                box.append("answered")
+            except BaseException as err:
+                box.append(type(err).__name__)
+
+        started, thread = time.monotonic(), threading.Thread(target=drive, daemon=True)
+        thread.start()
+        with self.assertRaises(EngineDied):
+            for _ in e.generate([1, 2, 3], 6, {}, threading.Event()):
+                first.set()
+        thread.join(20)
+        self.assertEqual(box, ["EngineDied"])
+        self.assertLess(time.monotonic() - started, 10, "the tier caller sat on a dead engine")
+        self.assertFalse(e.alive())
 
 
 class TheView(unittest.TestCase):

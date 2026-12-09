@@ -753,6 +753,11 @@ class ConvCacheLog:
 
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
+# the tier's own answers on stdout (sfnx.cpp:1205-1221): one `L2 ...` per L2STATUS / L2DEMOTE / L2PROMOTE, and the
+# ERR lines that name one of those commands as theirs - a refusal, and `not supported by <engine>` for a build
+# without the knob.  Every other line belongs to a request, so exactly these are routed away from the tokens.
+L2_ANSWER_PREFIXES = ("L2 ", "ERR L2STATUS:", "ERR L2DEMOTE:", "ERR L2PROMOTE:")
+
 
 def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -> None:
     """Only an explicit setting changes the inherited opt-in engine environment."""
@@ -1031,6 +1036,13 @@ class StrataEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
         #                                                 a request that sees the new number sees the new queues (#4451)
         self.lines: queue.Queue = queue.Queue()
+        # the tier's answers keep a queue of their own (#L2).  sfnx answers L2STATUS / L2DEMOTE / L2PROMOTE in the
+        # gap between two windows of a request that is still decoding, so an `L2 ...` line lands in the middle of
+        # somebody's answer: read one token by a control line and that request sits silent until its watchdog ends
+        # it, and the other way round the tier's answer is thrown away and the caller times out.  One lock keeps
+        # one exchange on the wire at a time - the engine answers exactly one line per command.
+        self._l2_q: queue.Queue = queue.Queue()
+        self._l2_lock = threading.Lock()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
@@ -1127,6 +1139,7 @@ class StrataEngine:
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        l2_q = self._l2_queue()                         # ... and this process's tier answers (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
@@ -1168,6 +1181,9 @@ class StrataEngine:
             if line.startswith("TAP "):
                 self._tap_route(line)                   # whose hidden states these are; never part of the answer
                 continue
+            if line.startswith(L2_ANSWER_PREFIXES):
+                l2_q.put(line)                          # the tier's own answer, never a token of anybody's answer
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -1190,6 +1206,7 @@ class StrataEngine:
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
+        l2_q.put(None)                                  # a caller waiting on the tier learns the engine is gone
         for q in slot_q:
             q.put(None)
 
@@ -1502,26 +1519,45 @@ class StrataEngine:
     def _l2_cmd(self, cmd: str, timeout: float) -> dict:
         """one L2 line, answered between the windows (the engine reads stdin on the thread that decodes).  Raises
         ValueError with the engine's reason and EngineDied when the process ended; an engine without the knob
-        answers too, with enabled=0 and state=unavailable."""
+        answers too, with enabled=0 and state=unavailable.  The answer is read only from the tier's own queue and
+        the line is written under the lock the requests write stdin under, so a request that is streaming keeps
+        every token of its answer while this exchange runs beside it, and this exchange cannot mistake a token for
+        the tier's answer (or throw the answer away).  One lock on our side: one command, one answer."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self.proc.stdin.write(cmd + "\n")
-        self.proc.stdin.flush()
-        deadline = time.time() + timeout
-        while True:
-            try:
-                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
-            except queue.Empty:
-                raise EngineDied("the engine did not answer the L2 command") from None
-            if line is None:
-                raise EngineDied("the engine ended")
-            line = line.strip()
-            if line.startswith("ERR"):
-                raise ValueError(line[4:].strip() or "the engine refused the L2 command")
-            if line.startswith("L2 "):
-                return self._l2_parse(line)
-            if time.time() > deadline:
-                raise EngineDied("the engine did not answer the L2 command")
+        answers = self._l2_queue()
+        lock = getattr(self, "_l2_lock", None) or threading.Lock()    # an engine built by hand still gets one exchange at a time
+        with lock:
+            while True:                                   # an answer that arrived after some earlier caller gave up
+                try:
+                    answers.get_nowait()
+                except queue.Empty:
+                    break
+            self._send(cmd)                               # wlock: never half a line between two writers
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = answers.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the L2 command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused the L2 command")
+                if line.startswith("L2 "):
+                    return self._l2_parse(line)
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the L2 command")
+
+    def _l2_queue(self) -> queue.Queue:
+        """The tier answers' own queue, kept apart from the tokens (see `L2_ANSWER_PREFIXES`).  An engine assembled
+        by hand - a test that skips the start path - gets one on the spot, so a control line never falls back onto
+        the token queue and eats somebody's answer."""
+        q = getattr(self, "_l2_q", None)
+        if q is None:
+            q = self._l2_q = queue.Queue()
+        return q
 
     @staticmethod
     def _l2_parse(line: str) -> dict:
