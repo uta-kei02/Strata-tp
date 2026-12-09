@@ -303,10 +303,5 @@
   "chat.autoImageTitle": "询问服务器本轮是否需要图片，并在聊天继续回答时用空闲显卡绘制",
   "chat.autoDrawing": "正在为本条回答绘制图片…",
   "chat.autoImagePrompt": "绘制所用: {p}",
-  "chat.autoImageFail": "图片未能绘制",
-  "chat.autoSynthBootstrap": "JIT 引导",
-  "chat.autoSynthEvolve": "JIT 进化",
-  "chat.autoSynthDirect": "免 CLIP 直连",
-  "chat.autoSynthThink": "与思考并行",
-  "chat.autoSynthesis": "{mode}（{facts}）"
+  "chat.autoImageFail": "图片未能绘制"
 }

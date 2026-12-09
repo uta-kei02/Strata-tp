@@ -50,6 +50,7 @@ import random
 import queue
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1252,7 +1253,7 @@ class ImageGen:
             self.totals["failed"] += 1
             raise ImageJobFailed('backend "xmoe_rw_jit" needs an xmoe_rw checkout: give the "images" settings an '
                                  '"xmoe_rw_dir" (or XMOE_RW_DIR) that holds src/xmoe_rw/workers/jit_image_worker.py')
-        ck = job.get("model_path") or cfg.get("checkpoint") or jit_config(cfg, s).get("checkpoint")
+        ck = jit_checkpoint(cfg, job)
         if not ck:
             self.totals["failed"] += 1
             raise ImageJobFailed('a synthesis draw needs a checkpoint: pick a ".safetensors" in the model browser, '
@@ -1312,7 +1313,7 @@ class ImageGen:
                 why = ("the xmoe_rw synthesis worker died before it answered its status check" if worker.gone()
                        else f"the xmoe_rw synthesis worker did not answer its status check within "
                             f"{float(s['startup_timeout_s']):g} s")
-            if why is None and worker.send(jit_row("pre_evolve", cfg, s,
+            if why is None and worker.send(jit_row("pre_evolve", cfg, s, job,
                                                    hidden_pre_path=str(pre.get("path")),
                                                    cold_experts=pre.get("cold") or None,
                                                    bootstrap_prompts=jit_seeds(self, cfg, s) or None,
@@ -1322,7 +1323,7 @@ class ImageGen:
                     worker, s, cancel, "growing")
             elif why is None:
                 why = "the xmoe_rw synthesis worker died before it was asked to grow"
-            if why is None and worker.send(jit_row("finalize_and_render", cfg, s,
+            if why is None and worker.send(jit_row("finalize_and_render", cfg, s, job,
                                                    hidden_pre_path=str(pre.get("path")),
                                                    h_post_path=(post or {}).get("path"), prompt=job["prompt"],
                                                    negative_prompt=job.get("negative_prompt") or None,
@@ -1335,7 +1336,7 @@ class ImageGen:
                 why = "the xmoe_rw synthesis worker died before it was asked to draw"
         finally:
             if why:
-                self._jit_hang_up(worker, cfg, s, why)
+                self._jit_hang_up(worker, cfg, s, why, job)
             self.progress = None
         return time.monotonic() - t0, worker.log(), why
 
@@ -1357,12 +1358,12 @@ class ImageGen:
         return f"it ran past timeout_s ({float(s['timeout_s']):g} s) while {what}"
 
     @staticmethod
-    def _jit_hang_up(worker: JitWorker, cfg: dict, s: dict, why: str) -> None:
+    def _jit_hang_up(worker: JitWorker, cfg: dict, s: dict, why: str, job: dict | None = None) -> None:
         """Tell a worker we are not waiting any more, and mean it.  A turn that failed while Stage A-1 was still
         running leaves a live thread and an open CLIP behind it, so asking politely first - and only then taking
         the process down, from the caller's finally - is what frees the card while somebody is still watching."""
         with contextlib.suppress(Exception):
-            worker.send(jit_row("abort", cfg, s, reason=why))
+            worker.send(jit_row("abort", cfg, s, job, reason=why))
             worker.wait_for(("aborted",), 5.0)
 
     def _run_comfy_api(self, job: dict, cancel: threading.Event | None, cfg: dict):
@@ -1818,7 +1819,20 @@ JIT_MODULE = "xmoe_rw.workers.jit_image_worker"
 # never going to arrive.
 JIT_DEFAULTS = {"idle_exit_s": 120.0, "timeout_s": 900.0, "demote_wait_s": 120.0, "tap_wait_s": 45.0,
                 "startup_timeout_s": 30.0, "cold": 8, "taplayer": None, "probe": True, "target_free_mib": 4000,
-                "per_try_s": 8.0, "ask_seeds": True}
+                "per_try_s": 8.0, "ask_seeds": True, "worker_memory_max_mib": 12288}
+# The ceiling a synthesis worker may reach before the kernel kills it, in MiB; 0 turns the guard off.  A worker that
+# fell back to the CPU once unfolded a 22 GiB FP32 UNet plus 13 GiB of swap and took the machine down with it - ssh,
+# the vessel, and every other app.  The same mistake inside a transient scope with MemoryMax and MemorySwapMax=0
+# costs one process: the kernel OOM-kills the worker, the turn reports a dead drawer, the L2 tier goes back, and the
+# OS never notices.  jit_memory_wrap() adds it, and says nothing at all on a machine that cannot.
+# The scope the guard runs in: --scope execs the worker as this very process (same pid, same stdin/stdout), so the
+# NDJSON pipe and worker.close()/terminate() behave exactly as they did unwrapped, and killing systemd-run kills the
+# worker with it.  OOMPolicy=kill is what makes the cgroup's own OOM a plain SIGKILL of that scope.
+JIT_SCOPE_ARGS = ("--user", "--scope", "--quiet")
+# whether this machine answered that probe (None until it has been asked once), and the lock that keeps two turns
+# starting on separate threads from probing at the same time.
+_jit_scope_ready: bool | None = None
+_jit_scope_lock = threading.Lock()
 # The fields xmoe_rw's own worker takes as configuration: jit_synthesis._CONFIG_KINDS minus the six a request
 # always carries itself (out_png / seed / width / height / steps / cfg_scale).  A name outside this set is refused
 # here rather than there - the worker refuses unknown keys on purpose ("bootstap_steps" quietly drawing 32 steps
@@ -1829,7 +1843,13 @@ JIT_CONFIG_FIELDS = frozenset({
     "evolve_steps", "finish_steps", "replay_capacity", "replay_batch", "teacher_latent_dim", "lora_rank",
     "max_pre_tap_tokens", "teacher_seed", "latent_side", "lr", "max_grad_norm", "skip_threshold",
     "quality_threshold", "blend_low", "blend_high", "clip_weight", "think_weight", "router_weight",
-    "router_observe_rate", "decode_vae", "persist", "cold_experts", "teacher_kwargs"})
+    "router_observe_rate", "decode_vae", "persist", "cold_experts", "teacher_kwargs",
+    # the five xmoe_rw added with its quality gate: the remembered-CLIP share each draw aims for (1st..6th), how
+    # long the post-answer finish may run at all, the cos it is aiming at, how many steps it may try for that cos,
+    # and how many steps of no improvement before it stops giving up on it.  Left out, no settings file can reach
+    # any of them - and the 6th-draw independence from CLIP is decided by exactly these numbers.
+    "blend_curve", "stage_a2_budget_s", "stage_a2_target_cos", "stage_a2_max_steps",
+    "stage_a2_quality_patience"})
 # ... and the keys that steer one request rather than configure it (the worker's own REQUEST_ONLY_KEYS).
 JIT_REQUEST_KEYS = frozenset({"cmd", "hidden_pre_path", "h_post_path", "hidden_post_path", "tap_key",
                               "h_post_key", "bootstrap_prompts", "prompt", "negative_prompt", "reason",
@@ -1946,8 +1966,53 @@ def jit_src(s: dict) -> str:
 
 def jit_command(s: dict) -> list[str]:
     """The resident form of a turn: NDJSON on stdin, and a self-timeout, so a worker that lost its server frees the
-    card by itself instead of sitting on it until somebody notices."""
-    return jit_python(s) + ["--ndjson", "--idle-exit-s", f"{float(s['idle_exit_s']):g}"]
+    card by itself instead of sitting on it until somebody notices.  In front of it, when the machine can and the
+    settings did not say otherwise, the cgroup that keeps a runaway worker from taking the machine with it."""
+    return jit_memory_wrap(s) + jit_python(s) + ["--ndjson", "--idle-exit-s", f"{float(s['idle_exit_s']):g}"]
+
+
+def jit_scope_ready() -> bool:
+    """Can this machine put a child into a transient cgroup, right now?  Asked once and remembered: the answer is a
+    fact about the machine (systemd, a session with a user bus), not about a turn, and asking again every turn would
+    pay a fork for it.  Anything but a clean exit 0 - no systemd-run, no user bus, a container that refuses it, a CI
+    runner - means no guard, and the worker starts directly the way it always did, quietly.  The probe runs the same
+    properties the real command will, against a process that exits at once, so a machine that accepts the probe
+    accepts the worker."""
+    global _jit_scope_ready
+    if _jit_scope_ready is None:
+        with _jit_scope_lock:
+            if _jit_scope_ready is None:
+                ok = False
+                if sys.platform == "linux" and shutil.which("systemd-run"):
+                    try:
+                        probe = subprocess.run(["systemd-run", *JIT_SCOPE_ARGS, "-p", "MemoryMax=64M",
+                                                "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "--",
+                                                "/bin/sh", "-c", "exit 0"],
+                                               capture_output=True, timeout=15)
+                        ok = probe.returncode == 0
+                    except (OSError, subprocess.SubprocessError):
+                        ok = False
+                _jit_scope_ready = ok
+    return _jit_scope_ready
+
+
+def jit_memory_wrap(s: dict, scoped: bool | None = None) -> list[str]:
+    """The guard a synthesis worker is started inside, or [] when there is none.  A card that could not take the
+    draw used to unfold the whole UNet on the CPU instead: 22 GiB of RSS and 13 GiB of swap, an OS that stopped
+    answering, and a machine nobody could ssh into until the process was killed by hand.  With a cgroup the same
+    mistake costs one process - the kernel kills the worker, this turn reports a dead drawer, the L2 tier goes back,
+    and nothing else on the machine notices.  "xmoe_rw_worker_memory_max_mib" (XMOE_RW_WORKER_MEMORY_MAX_MIB) says
+    how much; 0 says never mind, which is what a CI job or a machine that already guards its own processes wants."""
+    try:
+        limit = int(float(s.get("worker_memory_max_mib") or 0))
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0 or sys.platform != "linux":
+        return []
+    if not (jit_scope_ready() if scoped is None else scoped):
+        return []
+    return ["systemd-run", *JIT_SCOPE_ARGS, "-p", f"MemoryMax={limit}M", "-p", "MemorySwapMax=0",
+            "-p", "OOMPolicy=kill", "--"]
 
 
 def jit_env(cfg: dict, s: dict) -> dict:
@@ -1957,13 +2022,41 @@ def jit_env(cfg: dict, s: dict) -> dict:
     src = jit_src(s)
     kept = [p for p in str(env.get("PYTHONPATH") or "").split(os.pathsep) if p and p != src]
     env["PYTHONPATH"] = os.pathsep.join([src] + kept)
+    # a single-file SDXL checkpoint carries weights and no vocabulary, so xmoe_rw's real CLIP teacher needs a
+    # tokenizer directory of its own.  Where it lives is a fact about the machine, so it travels as an environment
+    # name: the config's "xmoe_rw_clip_tokenizer_dir" wins, and otherwise the one the server was started with is
+    # handed on as it stands (worker_env begins from os.environ) - a settings file never has to repeat it.
+    tok = _jit_text(cfg, "xmoe_rw_clip_tokenizer_dir", "XMOE_RW_CLIP_TOKENIZER_DIR")
+    if tok:
+        env["XMOE_RW_CLIP_TOKENIZER_DIR"] = tok
     return env
 
 
-def jit_config(cfg: dict, s: dict) -> dict:
+def jit_checkpoint(cfg: dict, job: dict | None = None) -> str:
+    """The checkpoint this turn draws from, or "" when nobody named one.  The order is the picker beating the
+    settings: the model the browser chose (the request's own "model_path"), the request's "checkpoint", then the
+    images section's "checkpoint" / "model_path", then the synthesis-only spellings ("xmoe_rw_checkpoint",
+    "xmoe_rw_config.checkpoint").  "" is a real answer here, not a default: xmoe_rw reads an empty checkpoint as
+    Path(""), which is wherever the process happens to be, and the turn died on "IsADirectoryError: [Errno 21] Is a
+    directory: '.'" instead of saying that no checkpoint had been named.  A blank (spaces included) is no name
+    either, which is what keeps a settings file that carried an empty "checkpoint": "" from doing the same thing."""
+    nested = cfg.get("xmoe_rw_config")
+    nested = nested if isinstance(nested, dict) else {}
+    for where, key in ((job, "model_path"), (job, "checkpoint"), (cfg, "checkpoint"), (cfg, "model_path"),
+                       (cfg, "xmoe_rw_checkpoint"), (nested, "checkpoint")):
+        if not isinstance(where, dict):
+            continue
+        text = str(where.get(key) or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def jit_config(cfg: dict, s: dict, job: dict | None = None) -> dict:
     """The synthesis settings for one job: the config's "xmoe_rw_config" object, then the short "xmoe_rw_<field>"
     spellings on top of it, then the two things only the server knows - where the RW state grows, and which
-    checkpoint the browser picked (or the config named)."""
+    checkpoint the browser picked (or the config named).  The checkpoint of the job in hand beats all of them:
+    a Think-parallel turn picks its model on the request, and only the request knows it."""
     out: dict = {}
     given = cfg.get("xmoe_rw_config")
     if given is not None:
@@ -1978,17 +2071,29 @@ def jit_config(cfg: dict, s: dict) -> dict:
             out[k] = cfg[f"xmoe_rw_{k}"]
     if s.get("state_dir"):
         out["rw_state_dir"] = s["state_dir"]
-    ck = cfg.get("checkpoint") or cfg.get("model_path")
+    ck = jit_checkpoint(cfg, job)
     if ck:
-        out["checkpoint"] = str(ck)
+        out["checkpoint"] = ck
+    else:
+        out.pop("checkpoint", None)        # a blank is worse than nothing: it means the folder the worker runs in
+    # xmoe_rw's own defaults, said out loud rather than left to chance.  "device": "auto" is cuda with bf16 where a
+    # card answered and cpu only where none did; the old cpu default unfolded a 10 GiB FP32 UNet into host RAM for
+    # one 1024x1024 draw.  "teacher": "auto" reads the CLIP-L and OpenCLIP-G towers that really are inside the
+    # chosen checkpoint - xmoe_rw's config default is the synthetic stand-in, which would keep every turn teaching
+    # from a made-up CLIP while a real one sat unread in the same file.  A settings file that named either one
+    # keeps it: these are defaults, not overrides.
+    out.setdefault("device", "auto")
+    out.setdefault("teacher", "auto")
     return out
 
 
-def jit_row(cmd: str, cfg: dict, s: dict, **over) -> dict:
+def jit_row(cmd: str, cfg: dict, s: dict, job: dict | None = None, **over) -> dict:
     """One NDJSON request, carrying only keys xmoe_rw's worker accepts.  It refuses an unknown one loudly, and this
-    refuses it before that, so the mistake names the settings rather than the worker."""
+    refuses it before that, so the mistake names the settings rather than the worker.  `job` is the turn's own
+    request: it is what tells the worker which checkpoint the browser picked, and a synthesis command sent without
+    it asks xmoe_rw to draw from a folder."""
     row = {"cmd": str(cmd)}
-    for k, v in {**jit_config(cfg, s), **over}.items():
+    for k, v in {**jit_config(cfg, s, job), **over}.items():
         if k == "cmd" or v is None:
             continue
         if k not in JIT_REQUEST_KEYS and k not in JIT_CONFIG_FIELDS:
@@ -2411,6 +2516,13 @@ class JitTurn:
     def __init__(self, gen: ImageGen, svc, cfg: dict, s: dict, job: dict,
                  cancel: threading.Event | None = None, base_url: str = ""):
         self.gen, self.svc, self.cfg, self.s, self.job = gen, svc, cfg, s, job
+        # Which file this turn draws from, resolved here, once.  The plain image path resolves it inside run(); a
+        # Think-parallel turn never goes through run(), so its worker was handed no checkpoint at all - and xmoe_rw
+        # reads an absent one as Path(""), which is the folder the process happens to start in, so Stage A-1 died
+        # on "IsADirectoryError: [Errno 21] Is a directory: '.'" instead of drawing.  pick_model parks its answer on
+        # the job and returns it, so the one caller that already resolved the model pays nothing for asking again.
+        if not job.get("model_path"):
+            gen.pick_model(job)
         self.cancel, self.base_url = cancel, base_url
         self.tap_dir = jit_tap_dir(gen)
         self.work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
@@ -2524,7 +2636,7 @@ class JitTurn:
             worker = JitWorker(self.gen, self.cfg, self.s, self.work)
             worker.start()
             self.state = "growing"
-            if not worker.send(jit_row("pre_evolve", self.cfg, self.s,
+            if not worker.send(jit_row("pre_evolve", self.cfg, self.s, self.job,
                                        hidden_pre_path=str((self.pre or {}).get("path")),
                                        prompt=self.job.get("prompt"),
                                        cold_experts=(self.pre or {}).get("cold") or None,
@@ -2539,7 +2651,7 @@ class JitTurn:
                 return
             cmd, payload = self._command(float(self.s["timeout_s"]), self.cancel)
             if cmd != "draw":
-                worker.send(jit_row("abort", self.cfg, self.s, reason=str(payload or self.reason)))
+                worker.send(jit_row("abort", self.cfg, self.s, self.job, reason=str(payload or self.reason)))
                 worker.wait_for(("aborted", "error", "eof"), 15.0)
                 with self._lock:
                     self.state = "aborted"
@@ -2548,7 +2660,7 @@ class JitTurn:
                                    "l2": self.job.get("l2")}
                 return
             jit_apply_verdict(self.job, payload if isinstance(payload, dict) else {}, self.cfg)
-            if not worker.send(jit_row("finalize_and_render", self.cfg, self.s,
+            if not worker.send(jit_row("finalize_and_render", self.cfg, self.s, self.job,
                                        hidden_pre_path=str((self.pre or {}).get("path")),
                                        h_post_path=(self.post or {}).get("path"), prompt=self.job["prompt"],
                                        negative_prompt=self.job.get("negative_prompt") or None,
@@ -2564,7 +2676,7 @@ class JitTurn:
         except Exception as e:                         # noqa: BLE001 - a broken turn still hands the tier back
             if worker is not None:
                 with contextlib.suppress(Exception):
-                    worker.send(jit_row("abort", self.cfg, self.s, reason=str(e)))
+                    worker.send(jit_row("abort", self.cfg, self.s, self.job, reason=str(e)))
             with self._lock:
                 self.state = "failed"
                 self.result = {"draw": False, "backend": JIT_RUNNER, "error": str(e) or e.__class__.__name__,

@@ -7,9 +7,11 @@ just before [DONE].  All three are decisions the page makes by itself, so node r
 serve/test_web_image_browser.py runs the file browser's.  The rest is read out of the markup: the switch sits directly
 above the send button, it is hidden on a server that cannot draw, and every word it prints is textContent.
 
-Commit 16 adds two more things the page decides on its own: the Images tab only offers the self-evolving runner
-(xmoe_rw_jit) when the server lists it, and a picture that came from a jit turn grows a second caption line with the
-numbers the worker reported (mode, whether it ran beside the thinking, how close it got, what is still blended).
+Commit 16 adds one more thing the page decides on its own: the Images tab only offers the self-evolving runner
+(xmoe_rw_jit) when the server lists it.  What Commit 20 takes away is the second caption line that used to sit under a
+grown picture (mode, cos, blend, revision, "while thinking"): the reader is never to see that the drawing needed
+training wheels, so those figures stay where they belong - in the reply's "strata_image" and in the job's jit.log.
+The page therefore says nothing about how a picture grew; the regression tests below are what keep it that way.
 
     python -m unittest serve.test_web_auto_image -v
 """
@@ -31,8 +33,15 @@ PLAIN_END = "// ---- images: the plain parts end ----"
 AUTO = "// ------------------------------------------------------------------ a picture the server drew for one turn"
 RENDER = "function renderChat()"
 SPEAK = ("chat.autoImage", "chat.autoImageTitle", "chat.autoDrawing", "chat.autoImagePrompt", "chat.autoImageFail",
-         "chat.autoSynthBootstrap", "chat.autoSynthEvolve", "chat.autoSynthDirect", "chat.autoSynthThink",
          "images.backendJit")
+# what a jit turn used to print beside the picture: the helper that read the figures, the mode names, and the shape
+# of the numbers.  They may still travel as data (the reply carries them, jit.log keeps them) but never as words on
+# this page - not in app.js, not in index.html, not in any of the ten catalogs.
+WHEELS = ("autoSynth", "synthesisName", "synthesisParts", "synthesisFacts", "JIT bootstrap", "JIT evolve",
+          "CLIP-free", "while thinking", "cos=", "blend=")
+# the one place the self-evolving runner is allowed to show its name: the Images tab's backend box, which is a
+# choice the user makes, not a state the page reports about a picture.
+WHEELS_ALLOWED = ("images.backendJit",)
 
 # a stored picture's real name: images.py store() names it with 32 hex digits and ".png", and images.py FILE_NAME
 # serves nothing else, so this is the only url shape a response_format "url" answer can ever put on the wire
@@ -70,28 +79,6 @@ console.log(JSON.stringify({
         imgSrc("/v1/images/files/deep/" + HEX + ".png"), imgSrc("/v1/images/files/../etc/passwd"),
         imgSrc("/v1/images/files/%2e%2e%2f.png"), imgSrc("https://evil.example/v1/images/files/" + HEX + ".png"),
         imgSrc("javascript:alert(1)"), imgSrc(".png"), imgSrc(""), imgSrc("/v1/images/files/" + HEX + ".PNG")],
-  grew: [synthesisParts(null), synthesisParts("a string"), synthesisParts(0), synthesisParts({}),
-         synthesisParts({prompt: "1girl, cat ears", seed: 7}),
-         synthesisParts({eval_cos: 0.9}),
-         synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9231, teacher_blend: 0, rw_version: 3,
-                         overlapped_with_think: true, clip_skipped: false}),
-         synthesisParts({synthesis_mode: "direct_clip_free", clip_skipped: true, rw_version: 4}),
-         synthesisParts({synthesis_mode: "bootstrap", eval_cos: null, teacher_blend: "", rw_version: 0,
-                         overlapped_with_think: false}),
-         synthesisParts({synthesis: {synthesis_mode: "evolve", eval_cos: 0.5, teacher_blend: 0.25, rw_version: 12}}),
-         synthesisParts({synthesis_mode: "made-up-next-release"}),
-         synthesisParts({synthesis_mode: "evolve", eval_cos: "0.42", teacher_blend: "NaN", rw_version: -2.7})],
-  facts: [synthesisFacts(null, "while thinking"),
-          synthesisFacts(synthesisParts({prompt: "1girl"}), "while thinking"),
-          synthesisFacts(synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9231, teacher_blend: 0, rw_version: 3,
-                                         overlapped_with_think: true}), "while thinking"),
-          synthesisFacts(synthesisParts({synthesis_mode: "direct_clip_free", clip_skipped: true, rw_version: 4}),
-                         "while thinking"),
-          synthesisFacts(synthesisParts({synthesis_mode: "bootstrap"}), "while thinking"),
-          synthesisFacts(synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9}), "while thinking"),
-          synthesisFacts(synthesisParts({synthesis_mode: "evolve", eval_cos: 0.9, overlapped_with_think: true}),
-                         "while thinking"),
-          synthesisFacts(synthesisParts({synthesis_mode: "made-up-next-release"}), "while thinking")],
 }));
 """
 
@@ -187,40 +174,6 @@ class PlainHelpers(unittest.TestCase):
         # ".png", nothing at all, and ".PNG" (FILE_NAME is lowercase hex) are no picture this page may show
         self.assertEqual([s["kind"] for s in self.out["states"][13:15]], ["none", "none"])
 
-    def test_a_backend_that_grew_nothing_has_no_growth_line(self):
-        """sd-cli, sdxl_python and comfy_api answer with a picture and no synthesis_mode.  The caption line this
-        commit adds must then not exist at all - a plain turn looks exactly as it did before it."""
-        for grew in self.out["grew"][:6]:
-            with self.subTest(grew=grew):
-                self.assertIsNone(grew)                                   # no mode, no numbers, nothing to say
-        self.assertEqual(self.out["facts"][1], "")                        # the same answer from the fact builder
-
-    def test_the_figures_a_jit_turn_reports_are_the_ones_the_worker_sent(self):
-        (evolved, direct, boot, nested, unknown, junk) = self.out["grew"][6:]
-        self.assertEqual(evolved, {"mode": "evolve", "cos": 0.9231, "blend": 0, "version": 3,
-                                   "think": True, "skipped": False})
-        self.assertEqual([direct["mode"], direct["cos"], direct["blend"], direct["version"], direct["skipped"]],
-                         ["direct_clip_free", None, None, 4, True])        # CLIP never loaded: a fact of its own
-        self.assertEqual([boot["cos"], boot["blend"]], [None, None])       # a first turn may report only a mode
-        self.assertEqual(boot["version"], 0)                              # revision 0 is the first rw file, not "no"
-        self.assertEqual([nested["mode"], nested["cos"], nested["blend"], nested["version"]],
-                         ["evolve", 0.5, 0.25, 12])                       # a saved report nests the same figures
-        self.assertEqual(unknown["mode"], "made-up-next-release")          # a mode invented later still names itself
-        self.assertEqual([junk["cos"], junk["blend"], junk["version"]], [0.42, None, -2.7])
-        # "0.42" is a number in the workers words, "NaN" is not a number at all, and a figure the worker left out
-        # is left out here too - the page invents nothing it was not told
-
-    def test_the_growth_line_reads_in_the_order_a_reader_weighs_it(self):
-        (nothing, noMode, evolved, direct, bare, noThink, thinking, unknown) = self.out["facts"]
-        self.assertEqual([nothing, noMode, bare], ["", "", ""])            # nothing to report says nothing
-        self.assertEqual(evolved, "while thinking, cos=0.92, blend=0.00, v3")   # the order: overlapped, cos, blend,
-        # revision - the first two say how good the growth got, the last says how much CLIP is still holding the
-        # drawing back and which rw file made it
-        self.assertEqual(direct, "v4")                                    # a CLIP-free turn has no cos to show
-        self.assertEqual([noThink, thinking, unknown], ["cos=0.90", "while thinking, cos=0.90", ""])
-        # the think phrase only appears when the worker itself said the growth ran beside the thinking - the page
-        # has the word available but never spends it on a turn it was not told about
-
 
 class TheMarkup(unittest.TestCase):
     """Where the switch sits, when it exists, and how the picture it earns is put on the screen."""
@@ -303,20 +256,35 @@ class TheMarkup(unittest.TestCase):
                       self.js)                                              # a saved choice from a server that had
         # it must not quietly ask a server that does not, and every other option is left exactly as it was
 
-    def test_a_grown_picture_adds_a_second_caption_and_never_any_html(self):
+    def test_a_jit_picture_shows_nothing_about_the_training_wheels(self):
+        """What Commit 20 promises: nobody at the screen can tell a self-evolved picture from a plain one.  The
+        worker's figures (mode, cos, blend, revision, "while thinking") stay in the reply's "strata_image" and in
+        the job's jit.log, where a developer looks; the box beside the bubble says only which prompt was drawn."""
         block = self.js[self.js.index(AUTO):self.js.index(RENDER)]
-        self.assertIn("const grew = synthesisParts(m.autoImage);", block)
-        self.assertIn('grew ? JSON.stringify(grew) : ""', block)            # new numbers redraw the line, same
-        # numbers do not rebuild it
-        self.assertIn('imgEl("span", "auto-caption auto-synthesis"', block)
-        self.assertIn('tr("chat.autoSynthesis", "{mode} ({facts})"', block)
-        self.assertIn('tr("chat.autoSynthThink", "while thinking")', block)
+        for word in WHEELS:
+            with self.subTest(word=word):
+                self.assertNotIn(word, block)                               # not one of them reaches the picture
+        self.assertNotIn("synthesis", block)                                # the reader of those figures is gone
+        self.assertNotIn("auto-synthesis", self.js)                         # and no style hook waits for one
         self.assertNotIn("innerHTML", block)                                # the drawn prompt is a model's words
-        names = self.js[self.js.index("function synthesisName("):self.js.index(RENDER)]
-        for mode, key in (("bootstrap", "chat.autoSynthBootstrap"), ("evolve", "chat.autoSynthEvolve"),
-                          ("direct_clip_free", "chat.autoSynthDirect")):
-            self.assertIn(f'if (mode === "{mode}") return tr("{key}"', names)
-        self.assertIn("return String(mode)", names)                         # a mode invented later still names itself
+        self.assertIn('imgEl("span", "auto-caption", tr("chat.autoImagePrompt"', block)
+        self.assertIn('const key = [state.kind, state.src, state.prompt, state.error].join("|");', block)
+        # the box rebuilds on picture, prompt and error alone: a revision that grew, or a cos that improved, is not
+        # something the page can react to, so an evolved turn redraws exactly as little as an ordinary one
+        for key in ("chat.autoSynthesis", "chat.autoSynthThink", "chat.autoSynthBootstrap", "chat.autoSynthEvolve",
+                    "chat.autoSynthDirect"):
+            self.assertNotIn(key, self.js)                                  # the strings went with the line
+
+    def test_the_page_names_the_runner_only_where_the_user_chooses_it(self):
+        # the Images tab's backend box is a choice, so it may say what the self-evolving runner is.  Nowhere else -
+        # not a caption, not a comment, not a hint - may the help the drawing needed show its name
+        markup = (WEB / "index.html").read_text(encoding="utf-8")
+        for line in app_js().splitlines() + markup.splitlines():
+            if any(allow in line for allow in ("JIT_BACKEND", "JIT_RUNNER", "backendJit")):
+                continue                                            # the backend box, and the note that points at it
+            for word in ("JIT", "CLIP", "cos=", "blend="):
+                with self.subTest(word=word, line=line[:70]):
+                    self.assertNotIn(word, line)
 
 
 class Catalogs(unittest.TestCase):
@@ -342,14 +310,22 @@ class Catalogs(unittest.TestCase):
             for key in SPEAK:
                 self.assertNotEqual(cat[key], en[key], (lang, key))
 
-    def test_every_language_can_read_a_growth_line(self):
-        # chat.autoSynthesis is the frame the mode name and its numbers are poured into: a language that lost it,
-        # or that dropped one of the two holes, would print a bare name or a literal "{facts}"
+    def test_no_language_offers_the_training_wheels_back(self):
+        """The five strings that used to speak for a growing picture are gone from all ten catalogs, and no catalog
+        grew a new one in their place: a reader of any language sees the same two lines (prompt, download) that a
+        plain sd-cli turn has always shown."""
+        gone = ("chat.autoSynthesis", "chat.autoSynthBootstrap", "chat.autoSynthEvolve", "chat.autoSynthDirect",
+                "chat.autoSynthThink")
         for lang in LANGS:
-            line = self.catalog(lang)["chat.autoSynthesis"]
-            self.assertIn("{mode}", line, lang)
-            self.assertIn("{facts}", line, lang)
-            self.assertTrue(str(line).strip(), lang)
+            cat = self.catalog(lang)
+            for key in gone:
+                self.assertNotIn(key, cat, (lang, key))
+            for key, value in sorted(cat.items()):
+                if key in WHEELS_ALLOWED:
+                    continue                                            # the backend box may name what it runs
+                for word in WHEELS:
+                    with self.subTest(lang=lang, key=key, word=word):
+                        self.assertNotIn(word.lower(), str(value).lower())
 
 
 if __name__ == "__main__":

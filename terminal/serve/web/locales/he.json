@@ -327,10 +327,5 @@
   "chat.autoImageTitle": "לשאול את השרת אם התשובה הזו צריכה תמונה, ולצייר אותה בכרטיס הפנוי בזמן שהצ'אט ממשיך לענות",
   "chat.autoDrawing": "התמונה לתשובה זו מצטירת…",
   "chat.autoImagePrompt": "צויר עם: {p}",
-  "chat.autoImageFail": "לא ניתן היה לצייר את התמונה",
-  "chat.autoSynthBootstrap": "JIT בסיס",
-  "chat.autoSynthEvolve": "JIT מתפתח",
-  "chat.autoSynthDirect": "ישיר ללא CLIP",
-  "chat.autoSynthThink": "במקביל למחשבה",
-  "chat.autoSynthesis": "{mode} ({facts})"
+  "chat.autoImageFail": "לא ניתן היה לצייר את התמונה"
 }

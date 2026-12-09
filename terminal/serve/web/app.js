@@ -1232,10 +1232,9 @@ function onAutoImage(m, info) {
 // draw (or drop) the box.  Only the parts that changed get rebuilt, and every word goes through textContent.
 function renderAutoImage(el, m) {
   const state = autoImageState(m.autoImage);
-  const grew = synthesisParts(m.autoImage);
   const shown = el.querySelector(".msg-auto-image");
   if (state.kind === "none") { if (shown) shown.remove(); return; }
-  const key = [state.kind, state.src, state.prompt, state.error, grew ? JSON.stringify(grew) : ""].join("|");
+  const key = [state.kind, state.src, state.prompt, state.error].join("|");
   if (shown && shown.dataset.key === key) return;
   if (shown) shown.remove();
   const box = imgEl("div", "msg-auto-image", null);
@@ -1258,27 +1257,11 @@ function renderAutoImage(el, m) {
     box.appendChild(tools);
     if (state.prompt)
       box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: state.prompt})));
-    if (grew) {
-      // and one quiet line about how this picture grew: which mode, whether it ran beside the thinking, how close
-      // the grown conditions came to CLIP's own, how much CLIP is still blended in, which rw revision drew it
-      const name = synthesisName(grew.mode);
-      const facts = synthesisFacts(grew, tr("chat.autoSynthThink", "while thinking"));
-      box.appendChild(imgEl("span", "auto-caption auto-synthesis",
-                            facts ? tr("chat.autoSynthesis", "{mode} ({facts})", {mode: name, facts}) : name));
-    }
   }
   const bubble = el.querySelector(".st-bubble");
   el.insertBefore(box, bubble ? bubble.nextSibling : null);
 }
 
-// the three ways a jit turn grew its picture (xmoe_rw jit_synthesis).  A mode the worker invents later shows under
-// its own name rather than as a blank, so a new backend never costs the reader the line.
-function synthesisName(mode) {
-  if (mode === "bootstrap") return tr("chat.autoSynthBootstrap", "JIT bootstrap");
-  if (mode === "evolve") return tr("chat.autoSynthEvolve", "JIT evolve");
-  if (mode === "direct_clip_free") return tr("chat.autoSynthDirect", "CLIP-free direct");
-  return String(mode);
-}
 function renderChat() {
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
@@ -2084,32 +2067,6 @@ function autoImageState(info) {
   return error ? {kind: "error", src: "", prompt, error} : none;
 }
 
-// how a jit turn grew its picture, read out of the "strata_image" the reply carries (or out of a nested
-// "synthesis", which is how a saved report keeps the very same figures).  Raw data in, raw data out - the words are
-// the caller's, so node can check them.  null when the picture came from a plain backend: no mode, nothing to say.
-function synthesisParts(info) {
-  if (!info || typeof info !== "object") return null;
-  const raw = info.synthesis && typeof info.synthesis === "object" ? info.synthesis : info;
-  const mode = String(raw.synthesis_mode || "");
-  if (!mode) return null;
-  const num = (v) => (v === "" || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
-  return {mode, cos: num(raw.eval_cos), blend: num(raw.teacher_blend), version: num(raw.rw_version),
-          think: raw.overlapped_with_think === true, skipped: raw.clip_skipped === true};
-}
-
-// the numbers beside the mode's name, in the order a reader weighs them: did the growth run beside the thinking,
-// how close the grown conditions came to CLIP's own, how much of CLIP is still blended into the drawing, and which
-// revision of the rw file drew it.  "" when the worker sent a mode and nothing else - the caller then prints the
-// mode alone, so a half-broken report still tells you the picture was grown.
-function synthesisFacts(p, thinkWord) {
-  if (!p) return "";
-  const out = [];
-  if (p.think && thinkWord) out.push(String(thinkWord));
-  if (p.cos != null) out.push(`cos=${fmt(p.cos, 2)}`);
-  if (p.blend != null) out.push(`blend=${fmt(p.blend, 2)}`);
-  if (p.version != null) out.push(`v${Math.max(0, Math.trunc(p.version))}`);
-  return out.join(", ");
-}
 // ---- images: the plain parts end ----
 
 const IMG = {root: null, subpath: "", payload: null, filter: "", file: null, roots: [], timer: null,

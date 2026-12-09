@@ -13,6 +13,7 @@ worker that died mid-grow, a client that hung up - ends with POST /v1/l2/promote
 """
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import http.client
@@ -119,7 +120,11 @@ def jit_cfg(d: Path, **root_kw) -> dict:
     cfg.update({"xmoe_rw_dir": str(install_worker(d)), "xmoe_rw_python": sys.executable,
                 "xmoe_rw_state_dir": str(d / "rw-state"),           # not created: a first turn bootstraps
                 "xmoe_rw_idle_exit_s": 20, "xmoe_rw_timeout_s": 60, "xmoe_rw_demote_wait_s": 8,
-                "xmoe_rw_per_try_s": 1.0, "xmoe_rw_tap_wait_s": 3, "xmoe_rw_target_free_mib": 3600})
+                "xmoe_rw_per_try_s": 1.0, "xmoe_rw_tap_wait_s": 3, "xmoe_rw_target_free_mib": 3600,
+                "xmoe_rw_worker_memory_max_mib": 0})
+    # The cgroup guard is a fact about the machine a turn ran on, not about the turn: a test asks for the worker
+    # directly so its command line, its pipe and its error text are the same on a CI runner and on the card.  The
+    # guard itself is watched on purpose - jit_memory_wrap()'s shape below, and one real guarded worker.
     return cfg
 
 
@@ -199,10 +204,44 @@ def probe_stub(gen: images_api.ImageGen, rows: int = 16):
     gen.tap_probe = probe
 
 
+def xmoerw_config_kinds() -> set[str] | None:
+    """The keys of xmoe_rw's own `_CONFIG_KINDS` table, read straight out of a real checkout.  Importing the module
+    to ask would need torch, and the table is a plain dict literal, so parsing the file says the same thing on a
+    machine with no torch at all.  None when this machine names no checkout - which is what a CI runner does, and
+    not a failure there: the hardcoded twin of this list is checked below either way."""
+    root = Path((os.environ.get("XMOE_RW_DIR") or "").strip())
+    where = root / "src" / "xmoe_rw" / "jit_synthesis.py"
+    if not root.is_dir() or not where.is_file():
+        return None
+    for node in ast.walk(ast.parse(where.read_text(encoding="utf-8"))):
+        targets = node.targets if isinstance(node, ast.Assign) else (
+            [node.target] if isinstance(node, ast.AnnAssign) else [])
+        if not isinstance(getattr(node, "value", None), ast.Dict):
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "_CONFIG_KINDS" for t in targets):
+            return {str(k.value) for k in node.value.keys if isinstance(k, ast.Constant) and k.value is not None}
+    return None
+
+
 class Settings(unittest.TestCase):
     """What turns the synthesis backend on, what one command to xmoe_rw looks like, and what the tier is asked for.
     None of it hardcodes a path: an xmoe_rw checkout lives wherever its owner put it, and a server that names none
     simply has no such backend - and draws exactly as it did before."""
+
+    # Every key xmoe_rw's worker takes as configuration: its `_CONFIG_KINDS` table minus the six a request carries
+    # itself (out_png / seed / width / height / steps / cfg_scale).  Written out here on purpose, so a key added
+    # over there fails a test over here instead of quietly becoming a knob no settings file can reach - which is
+    # exactly how the five that decide whether a sixth drawing can do without CLIP went missing.
+    XMOE_RW_CONFIG = frozenset({
+        "device", "dtype", "checkpoint", "rw_state_dir", "pool_mode", "teacher", "sampler", "anchor_dim", "rank",
+        "n_prompt_tokens", "prompt_dim", "pooled_dim", "n_latents", "latent_dim", "heads", "bootstrap_steps",
+        "evolve_steps", "finish_steps", "replay_capacity", "replay_batch", "teacher_latent_dim", "lora_rank",
+        "max_pre_tap_tokens", "teacher_seed", "latent_side", "lr", "max_grad_norm", "skip_threshold",
+        "quality_threshold", "blend_low", "blend_high", "clip_weight", "think_weight", "router_weight",
+        "router_observe_rate", "decode_vae", "persist", "cold_experts", "teacher_kwargs", "blend_curve",
+        "stage_a2_budget_s", "stage_a2_target_cos", "stage_a2_max_steps", "stage_a2_quality_patience"})
+    # the front of a guarded command: a transient systemd scope, which execs the worker as this very process
+    GUARD = ["systemd-run", "--user", "--scope", "--quiet"]
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -257,7 +296,8 @@ class Settings(unittest.TestCase):
             images_api.jit_settings({"xmoe_rw_dir": "x", "demote_mode": "shuffle"})
 
     def test_the_worker_is_asked_to_end_by_itself(self):
-        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 7.5})
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 7.5,
+                                     "xmoe_rw_worker_memory_max_mib": 0})
         self.assertEqual(images_api.jit_command(s),
                          [sys.executable, "-m", "xmoe_rw.workers.jit_image_worker", "--ndjson", "--idle-exit-s",
                           "7.5"])
@@ -275,7 +315,8 @@ class Settings(unittest.TestCase):
         known parent package" before it reads a word.  Started as a module, with <checkout>/src on PYTHONPATH, the
         same files answer a whole NDJSON exchange.  python warns when a module start re-runs a module the package
         already imported; that warning is stderr's, never part of the answers."""
-        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5})
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5,
+                                     "xmoe_rw_worker_memory_max_mib": 0})
         self.assertEqual(images_api.jit_python(s), [sys.executable, "-m", "xmoe_rw.workers.jit_image_worker"])
         self.assertEqual(images_api.jit_src(s), str(self.checkout / "src"))
         as_a_file = subprocess.run([sys.executable, str(images_api.jit_worker_path(s))], env=images_api.jit_env({}, s),
@@ -306,7 +347,8 @@ class Settings(unittest.TestCase):
         RuntimeWarning - which a module start of this package always produces - is filed in the job log instead of
         riding the NDJSON pipe the turn is decided on."""
         gen = images_api.ImageGen(jit_cfg(self.d))
-        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5})
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5,
+                                     "xmoe_rw_worker_memory_max_mib": 0})
         work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
         worker = images_api.JitWorker(gen, {}, s, work)
         worker.start()
@@ -343,7 +385,8 @@ class Settings(unittest.TestCase):
                                  hidden_pre_path="/x/h_pre-1.npy", prompt="a girl", cold_experts=None,
                                  bootstrap_prompts=[], threaded=True)
         self.assertEqual(row, {"cmd": "pre_evolve", "evolve_steps": 8, "hidden_pre_path": "/x/h_pre-1.npy",
-                               "prompt": "a girl", "bootstrap_prompts": [], "threaded": True})
+                               "device": "auto", "prompt": "a girl", "bootstrap_prompts": [], "threaded": True,
+                               "teacher": "auto"})
         with self.assertRaises(images_api.ImageRequestError) as got:
             images_api.jit_row("pre_evolve", {}, s, hiden_pre_path="/x/h_pre-1.npy")
         self.assertIn("hiden_pre_path", str(got.exception))
@@ -359,6 +402,199 @@ class Settings(unittest.TestCase):
         self.assertEqual(list(got), list(images_api.JIT_METRICS))    # every promised figure, in the promised order
         self.assertEqual(images_api.jit_metrics("nope"), {})
         self.assertEqual(images_api.jit_metrics({"mode": "direct_clip_free"}), {"synthesis_mode": "direct_clip_free"})
+
+    def test_the_checkpoint_a_synthesis_turn_draws_from(self):
+        """Which file a synthesis turn hands the worker.  A Think-parallel turn never goes through run(), so the
+        model picker had never been asked and the worker was told to draw from no checkpoint at all - and xmoe_rw
+        reads an absent checkpoint as Path(""), the folder a process happens to start in, so the turn died on
+        "IsADirectoryError: [Errno 21] Is a directory: '.'" after the tier had already come down.  The model the
+        browser picked beats every spelling the settings know; a blank beats none of them."""
+        picked = "/models/checkpoints/illustrious.safetensors"
+        self.assertEqual(images_api.jit_checkpoint({"checkpoint": "/models/a.safetensors"}, {"model_path": picked}),
+                         picked)
+        self.assertEqual(images_api.jit_checkpoint({}, {"checkpoint": picked}), picked)
+        # with no request in hand (the plain image path) the settings still answer, in their own order
+        self.assertEqual(images_api.jit_checkpoint({"checkpoint": "/models/a.safetensors",
+                                                   "model_path": "/models/b.safetensors"}), "/models/a.safetensors")
+        self.assertEqual(images_api.jit_checkpoint({"model_path": "/models/b.safetensors"}), "/models/b.safetensors")
+        self.assertEqual(images_api.jit_checkpoint({"xmoe_rw_checkpoint": "/models/c.safetensors"}),
+                         "/models/c.safetensors")
+        self.assertEqual(images_api.jit_checkpoint({"xmoe_rw_config": {"checkpoint": "/models/d.safetensors"}}),
+                         "/models/d.safetensors")
+        # spaces around a name are trimmed, spaces alone are not a name, and a request that never resolved one
+        # must not stop the settings from answering
+        self.assertEqual(images_api.jit_checkpoint({}, {"model_path": f"  {picked}  "}), picked)
+        for blank in ("", "   ", None, 0, False):
+            with self.subTest(blank=blank):
+                self.assertEqual(images_api.jit_checkpoint({"checkpoint": blank}, {"model_path": blank}), "")
+        for shape in ({}, {"xmoe_rw_config": "not-a-dict"}, {"xmoe_rw_config": {"checkpoint": "   "}}):
+            with self.subTest(shape=shape):
+                self.assertEqual(images_api.jit_checkpoint(shape, {}), "")
+        self.assertEqual(images_api.jit_checkpoint({}, None), "")
+        # a job that is not a dict at all - a caller that had nothing to hand - is a miss, not a crash
+        self.assertEqual(images_api.jit_checkpoint({"checkpoint": "/models/a.safetensors"}, "nope"),
+                         "/models/a.safetensors")
+
+    def test_a_blank_checkpoint_is_left_out_rather_than_sent_as_a_folder(self):
+        """The other half of the same bug: sending "checkpoint": "" is worse than sending nothing, because the
+        worker opens it.  A blank is dropped from the command instead.  And the two defaults that decide whether a
+        draw happens on a card at all, and whether it teaches from the CLIP that really is inside the checkpoint,
+        are said out loud rather than left to xmoe_rw's own (a cpu device and a synthetic teacher - a 10 GiB FP32
+        UNet unfolded into host RAM, and every turn teaching from a made-up CLIP)."""
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_state_dir": str(self.d / "rw")})
+        out = images_api.jit_config({"checkpoint": ""}, s)
+        self.assertNotIn("checkpoint", out)
+        self.assertEqual((out["device"], out["teacher"]), ("auto", "auto"))
+        out = images_api.jit_config({"checkpoint": "/models/a.safetensors"}, s,
+                                    {"model_path": "/models/picked.safetensors"})
+        self.assertEqual(out["checkpoint"], "/models/picked.safetensors")
+        out = images_api.jit_config({"xmoe_rw_config": {"checkpoint": "/models/nested.safetensors"}}, s, {})
+        self.assertEqual(out["checkpoint"], "/models/nested.safetensors")
+        # these are defaults, not overrides: a settings file that named either one keeps exactly what it named
+        out = images_api.jit_config({"xmoe_rw_device": "cuda", "xmoe_rw_teacher": "clip_dual"}, s)
+        self.assertEqual((out["device"], out["teacher"]), ("cuda", "clip_dual"))
+        self.assertEqual(images_api.jit_config({"xmoe_rw_config": {"teacher": "synthetic"}}, s)["teacher"],
+                         "synthetic")
+
+    def test_the_clip_tokenizer_folder_reaches_the_worker(self):
+        """A single-file checkpoint carries weights and no vocabulary, so a real CLIP teacher needs a tokenizer
+        folder of its own.  Where that lives is a fact about the machine, not about a turn, so it travels by
+        environment name: the one the server was started with reaches the worker untouched, and a settings file
+        that names "xmoe_rw_clip_tokenizer_dir" outvotes it without ever having to repeat the machine's path."""
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})
+        with mock.patch.dict(os.environ):
+            os.environ.pop("XMOE_RW_CLIP_TOKENIZER_DIR", None)
+            self.assertNotIn("XMOE_RW_CLIP_TOKENIZER_DIR", images_api.jit_env({}, s))
+            os.environ["XMOE_RW_CLIP_TOKENIZER_DIR"] = "/models/clip-tokenizer"
+            self.assertEqual(images_api.jit_env({}, s)["XMOE_RW_CLIP_TOKENIZER_DIR"], "/models/clip-tokenizer")
+            self.assertEqual(images_api.jit_env({"xmoe_rw_clip_tokenizer_dir": "/models/other"}, s)
+                             ["XMOE_RW_CLIP_TOKENIZER_DIR"], "/models/other")
+            # a config that names it blank means "the environment's", not "none at all"
+            self.assertEqual(images_api.jit_env({"xmoe_rw_clip_tokenizer_dir": "  "}, s)
+                             ["XMOE_RW_CLIP_TOKENIZER_DIR"], "/models/clip-tokenizer")
+
+    def test_a_runaway_worker_is_bounded_by_a_cgroup_of_its_own(self):
+        """The shape of the guard, and the machines that must not get one.  A worker that fell back to the CPU once
+        unfolded 22 GiB of RSS plus 13 GiB of swap and took the vessel, ssh, and every other app down with it
+        until somebody killed it by hand.  Inside a transient scope with a ceiling and no swap the same mistake
+        costs exactly one process: the kernel kills the worker, the turn reports a dead drawer, the tier goes
+        back, and the machine never notices."""
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})
+        self.assertEqual(s["worker_memory_max_mib"], 12288)       # a synthesis turn's whole budget, said out loud
+        self.assertEqual(images_api.jit_memory_wrap(s, scoped=True),
+                         self.GUARD + ["-p", "MemoryMax=12288M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill",
+                                       "--"])
+        # the settings and the environment both say how much, and 0 says never mind
+        with mock.patch.dict(os.environ, {"XMOE_RW_WORKER_MEMORY_MAX_MIB": "4096"}):
+            big = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})
+            self.assertIn("MemoryMax=4096M", " ".join(images_api.jit_memory_wrap(big, scoped=True)))
+        for off in ({"xmoe_rw_worker_memory_max_mib": 0}, {"xmoe_rw_worker_memory_max_mib": "0"}):
+            with self.subTest(off=off):
+                self.assertEqual(images_api.jit_memory_wrap(images_api.jit_settings(off), scoped=True), [])
+        # a machine that cannot scope - a Mac, a container, a CI runner - gets no guard and no warning
+        self.assertEqual(images_api.jit_memory_wrap(s, scoped=False), [])
+        with mock.patch.object(images_api.sys, "platform", "darwin"):
+            self.assertEqual(images_api.jit_memory_wrap(s, scoped=True), [])
+        # and when the guard is on it sits in front of exactly the command that always ran, ahead of `-m`
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 7.5})
+        with mock.patch.object(images_api, "jit_scope_ready", lambda: True):
+            self.assertEqual(images_api.jit_command(s),
+                             self.GUARD + ["-p", "MemoryMax=12288M", "-p", "MemorySwapMax=0",
+                                           "-p", "OOMPolicy=kill", "--", sys.executable,
+                                           "-m", "xmoe_rw.workers.jit_image_worker", "--ndjson", "--idle-exit-s",
+                                           "7.5"])
+        with mock.patch.object(images_api, "jit_scope_ready", lambda: False):
+            self.assertEqual(images_api.jit_command(s),
+                             [sys.executable, "-m", "xmoe_rw.workers.jit_image_worker", "--ndjson", "--idle-exit-s",
+                              "7.5"])
+
+    def test_the_cgroup_offer_is_asked_once_and_remembered(self):
+        """Whether this machine can put a child into a transient cgroup is a fact about the machine, not about a
+        turn: it is asked once and remembered, so a turn never pays a fork for it, and every answer but a clean
+        exit 0 means no guard - quietly, because a machine without systemd is nobody's error."""
+        saved = images_api._jit_scope_ready
+        try:
+            calls = []
+
+            def yes(cmd, **_kw):
+                calls.append(list(cmd))
+                return types.SimpleNamespace(returncode=0)
+
+            images_api._jit_scope_ready = None
+            with mock.patch.object(images_api.subprocess, "run", yes), \
+                    mock.patch.object(images_api.shutil, "which", lambda name: "/usr/bin/systemd-run"), \
+                    mock.patch.object(images_api.sys, "platform", "linux"):
+                self.assertTrue(images_api.jit_scope_ready())
+                self.assertTrue(images_api.jit_scope_ready())     # the second ask is the remembered answer
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:4], ["systemd-run", "--user", "--scope", "--quiet"])
+            for prop in ("MemoryMax=64M", "MemorySwapMax=0", "OOMPolicy=kill"):
+                self.assertIn(prop, calls[0])                     # the probe carries what the worker will get
+            # no systemd-run on the path: never asked, never guarded
+            images_api._jit_scope_ready = None
+            calls.clear()
+            with mock.patch.object(images_api.subprocess, "run", yes), \
+                    mock.patch.object(images_api.shutil, "which", lambda name: None), \
+                    mock.patch.object(images_api.sys, "platform", "linux"):
+                self.assertFalse(images_api.jit_scope_ready())
+            self.assertEqual(calls, [])
+            # one that refuses the probe, and one that cannot even fork it, are the same quiet no
+            for refusal in (lambda cmd, **_kw: types.SimpleNamespace(returncode=1),
+                            mock.Mock(side_effect=OSError("no user bus"))):
+                images_api._jit_scope_ready = None
+                with mock.patch.object(images_api.subprocess, "run", refusal), \
+                        mock.patch.object(images_api.shutil, "which", lambda name: "/usr/bin/systemd-run"), \
+                        mock.patch.object(images_api.sys, "platform", "linux"):
+                    self.assertFalse(images_api.jit_scope_ready())
+        finally:
+            images_api._jit_scope_ready = saved
+
+    @unittest.skipUnless(images_api.jit_scope_ready(), "this machine will not put a child in a transient scope")
+    def test_a_guarded_worker_still_answers_over_the_same_pipe(self):
+        """The guard watched on the machine that has it, rather than argued about.  A scope must exec the worker as
+        this very process, so the NDJSON pipe, the job log and worker.close() keep working exactly as they did
+        unwrapped - a guard nobody can talk to would be worse than no guard, and this is the only way to know."""
+        gen = images_api.ImageGen(jit_cfg(self.d))
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout), "xmoe_rw_idle_exit_s": 5,
+                                     "xmoe_rw_worker_memory_max_mib": 4096})
+        self.assertTrue(images_api.jit_memory_wrap(s))            # the guard really is in front of this one
+        work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
+        worker = images_api.JitWorker(gen, {}, s, work)
+        worker.start()
+        try:
+            self.assertEqual((worker.healthy(timeout=30) or {}).get("event"), "status")
+            pre = npy(work / "h_pre-1.npy", 16)
+            self.assertTrue(worker.send({"cmd": "pre_evolve", "hidden_pre_path": str(pre), "prompt": "a girl"}))
+            self.assertEqual((worker.wait_for(("pre_evolve_ready",), 30) or {}).get("event"), "pre_evolve_ready")
+        finally:
+            worker.close()
+        self.assertEqual([row["event"] for row in worker.seen][:3],
+                         ["status", "pre_evolve_accepted", "pre_evolve_ready"])
+        self.assertIn("pre_evolve_ready", worker.log())           # stderr went to the log, not into the pipe
+
+    def test_the_settings_xmoe_rw_reads_are_the_ones_this_server_can_pass(self):
+        """Every key the worker takes as configuration must be reachable from this server's settings, and nothing
+        outside that set may be sent: the worker refuses an unknown key on purpose, and a refusal that names the
+        settings beats one that names the worker."""
+        self.assertEqual(set(images_api.JIT_CONFIG_FIELDS), self.XMOE_RW_CONFIG)
+        s = images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})
+        for key in sorted(self.XMOE_RW_CONFIG):
+            with self.subTest(key=key):
+                row = images_api.jit_row("pre_evolve", {"xmoe_rw_config": {key: 0.5}}, s,
+                                         hidden_pre_path="/x/h_pre-1.npy")
+                # the one path-shaped key is read as a path, so it arrives trimmed to a string
+                self.assertEqual(row.get(key), "0.5" if key == "checkpoint" else 0.5)
+
+    def test_the_config_fields_match_the_real_checkout_when_one_is_installed(self):
+        """The same claim against the real thing, on a machine that has xmoe_rw: XMOE_RW_DIR says where the checkout
+        is, the table is read out of jit_synthesis.py without importing it (that would need torch), and the six
+        keys a request carries itself are the only difference.  A runner with no checkout installed skips."""
+        kinds = xmoerw_config_kinds()
+        if kinds is None:
+            self.skipTest("no xmoe_rw checkout named by XMOE_RW_DIR on this machine")
+        carried = {"out_png", "seed", "width", "height", "steps", "cfg_scale"}
+        self.assertTrue(carried <= kinds)
+        self.assertEqual(kinds - carried, set(images_api.JIT_CONFIG_FIELDS))
 
     def test_the_tier_is_asked_patiently_because_an_answer_is_still_running(self):
         s = images_api.jit_settings({"xmoe_rw_dir": "x", "xmoe_rw_per_try_s": 1.0, "xmoe_rw_demote_wait_s": 8,
@@ -790,6 +1026,15 @@ class SynthesisOverHttp(unittest.TestCase):
         self.assertEqual((fin["width"], fin["height"]), (832, 1216))
         self.assertEqual(fin["seed"], 7)
         self.assertTrue(fin["out_png"].endswith("out.png"), fin["out_png"])
+        # the checkpoint, which is the whole reason this turn ever died.  Nothing in this server's "images" section
+        # names one (jit_cfg does not): the model came on the request, as a browser pick, and the Think-parallel
+        # half of the turn - which runs on its own thread, long before the pipeline - must be handed the same file
+        # the request itself would have drawn from.  An empty one instead is a folder to xmoe_rw (Path("") == "."),
+        # and the card reported "IsADirectoryError: [Errno 21] Is a directory: '.'"
+        self.assertIn("checkpoint", pre, "Stage A-1 encodes the teacher, so it needs the file too")
+        self.assertEqual(pre["checkpoint"], fin["checkpoint"])
+        self.assertEqual(Path(pre["checkpoint"]).name, "illustrious.safetensors")
+        self.assertEqual(Path(pre["checkpoint"]).parent.name, "checkpoints")   # resolved inside the browse root
 
     def test_a_verdict_that_said_no_stops_the_growth_and_draws_nothing(self):
         with self.watched() as calls:

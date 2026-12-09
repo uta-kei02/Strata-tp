@@ -303,10 +303,5 @@
   "chat.autoImageTitle": "Das Server fragen, ob diese Antwort ein Bild braucht, und es auf der freien Grafikkarte zeichnen, während der Chat weiterantwortet",
   "chat.autoDrawing": "Ein Bild für diese Antwort wird gezeichnet…",
   "chat.autoImagePrompt": "Gezeichnet mit: {p}",
-  "chat.autoImageFail": "Das Bild konnte nicht gezeichnet werden",
-  "chat.autoSynthBootstrap": "JIT-Bootstrap",
-  "chat.autoSynthEvolve": "JIT-Lernen",
-  "chat.autoSynthDirect": "direkt ohne CLIP",
-  "chat.autoSynthThink": "parallel zum Denken",
-  "chat.autoSynthesis": "{mode} ({facts})"
+  "chat.autoImageFail": "Das Bild konnte nicht gezeichnet werden"
 }

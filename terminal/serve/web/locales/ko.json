@@ -303,10 +303,5 @@
   "chat.autoImageTitle": "이 답장에 이미지가 필요한지 서버에 묻고, 채팅이 계속 답하는 동안 비어 있는 GPU로 그림을 그립니다",
   "chat.autoDrawing": "이 답장의 그림을 그리고 있습니다…",
   "chat.autoImagePrompt": "그림에 사용: {p}",
-  "chat.autoImageFail": "그림을 그리지 못했습니다",
-  "chat.autoSynthBootstrap": "JIT 부트스트랩",
-  "chat.autoSynthEvolve": "JIT 진화",
-  "chat.autoSynthDirect": "CLIP 없이 직접",
-  "chat.autoSynthThink": "생각과 병렬",
-  "chat.autoSynthesis": "{mode}({facts})"
+  "chat.autoImageFail": "그림을 그리지 못했습니다"
 }
