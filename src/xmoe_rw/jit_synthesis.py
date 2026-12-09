@@ -113,10 +113,55 @@ DEFAULT_ROUTER_OBSERVE_RATE = 0.25
 BLEND_LOW_COS = 0.75
 BLEND_HIGH_COS = 0.88
 
+#: how much remembered CLIP to mix in, indexed by completed turns (draw 1 .. 6+)
+DEFAULT_BLEND_CURVE: tuple[float, ...] = (0.50, 0.20, 0.10, 0.05, 0.02, 0.00)
+
+#: stage A-2 keeps stepping until the cosine or the wall clock says stop
+DEFAULT_STAGE_A2_BUDGET_S = 45.0
+DEFAULT_STAGE_A2_TARGET_COS = 0.90
+#: 0 means "use finish_steps as the cap", so the knob never silently lengthens a turn
+DEFAULT_STAGE_A2_MAX_STEPS = 0
+
+#: remembered scenes mixed into one finish step; 0 turns replay off
+DEFAULT_REPLAY_BATCH = 4
+
+#: finish steps that fail to beat the best cosine before stage A-2 gives up
+DEFAULT_STAGE_A2_QUALITY_PATIENCE = 3
+#: a cosine must clear the best one by this much to count as progress; below it
+#: the difference is bf16 noise, not a better picture
+DEFAULT_QUALITY_EPS = 1e-6
+
 TEACHER_SYNTHETIC = "synthetic"
 TEACHER_CLIP_L = "clip_l"
 TEACHER_OPEN_CLIP_G = "open_clip_g"
-TEACHER_BACKENDS = (TEACHER_SYNTHETIC, TEACHER_CLIP_L, TEACHER_OPEN_CLIP_G)
+#: the two text encoders that really live inside a single-file SDXL checkpoint
+TEACHER_CLIP_DUAL = "clip_dual"
+TEACHER_SDXL_CKPT = "sdxl_ckpt"
+#: "use the real encoders when this checkpoint can carry one, else synthetic"
+TEACHER_AUTO = "auto"
+TEACHER_BACKENDS = (
+    TEACHER_AUTO,
+    TEACHER_SYNTHETIC,
+    TEACHER_CLIP_L,
+    TEACHER_OPEN_CLIP_G,
+    TEACHER_CLIP_DUAL,
+    TEACHER_SDXL_CKPT,
+)
+
+#: teacher kwargs only the real CLIP wrappers understand; a synthetic stand-in
+#: must never be handed a tokenizer it has no use for
+_CLIP_TEACHER_ONLY_KWARGS = (
+    "tokenize_fn",
+    "tokenizer_dir",
+    "clip_l_width",
+    "clip_g_width",
+    "activation",
+    "head_dim",
+    "eot_token_id",
+)
+
+#: ``auto`` becomes cuda when the driver answers, cpu when it does not
+DEVICE_AUTO = "auto"
 
 STAGE_NEW = "new"
 STAGE_PRE_RUNNING = "pre_running"
@@ -141,6 +186,28 @@ def _mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """Mirror of ``src/xmoe_rw/evolution.py:542`` -- kept local so the JIT loss
     reads the same way as the arena loss it was modelled on."""
     return (pred - target).pow(2).mean()
+
+
+def _relative_mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Squared error measured against **the target's own RMS**, per row.
+
+    The absolute form ``_mse`` is unusable on a real vessel: an ``h_post`` tap
+    from the 125B runs carries values in ``[-108, +108]``, so ``(pred-target)^2``
+    alone is ``O(400)`` and buries the cosine term (bounded by 2) that is the
+    only part carrying scene meaning.  Measured that way the guard refused every
+    step -- ``loss_think`` sat flat at 423.65 across three steps while
+    ``eval_cos`` walked *down* from -0.55 to -0.73.
+
+    Dividing by ``rms(target)`` (detached, so it is a constant scale and not a
+    second gradient path) makes each term O(1) whatever amplitude the vessel
+    ships, which is what lets the CLIP term, the Think term and the router term
+    share one weighted sum at all.  A target of all zeros keeps its own
+    amplitude: ``clamp_min`` stops the divide, and the residual stays zero.
+    """
+    rows_p = pred.reshape(1, -1) if pred.dim() <= 1 else pred.reshape(pred.shape[0], -1)
+    rows_t = target.reshape(1, -1) if target.dim() <= 1 else target.reshape(target.shape[0], -1)
+    scale = rows_t.detach().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    return ((rows_p - rows_t) / scale).pow(2).mean()
 
 
 def _cosine(pred: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -201,18 +268,22 @@ def clip_distill_loss(
     pred_pooled: torch.Tensor,
     target_pooled: torch.Tensor,
 ) -> dict[str, Any]:
-    """``L_clip = MSE(c) + (1-cos(c)) + MSE(p) + (1-cos(p))``.
+    """``L_clip = relMSE(c) + (1-cos(c)) + relMSE(p) + (1-cos(p))``.
 
     Both SDXL conditioning outputs are distilled: ``prompt_embeds`` is what the
     UNet cross-attends to, ``pooled`` is what its ADM input consumes, and a
     bridge that nails one while ignoring the other still draws nothing.
+
+    The MSE halves are scale-free (:func:`_relative_mse`), so a teacher whose
+    embeds sit at amplitude 0.25 and one at amplitude 40 -- real SDXL embeds are
+    nearer the latter -- train the same bridge at the same learning rate.
     """
     cond_pred, cond_target = align_pair(pred_cond, target_cond, name="clip prompt_embeds")
     pooled_pred, pooled_target = align_pair(pred_pooled, target_pooled, name="clip pooled")
     cond_cos_loss, cond_sims = _cosine(cond_pred, cond_target)
     pooled_cos_loss, pooled_sims = _cosine(pooled_pred, pooled_target)
-    loss_cond = _mse(cond_pred, cond_target) + cond_cos_loss
-    loss_pooled = _mse(pooled_pred, pooled_target) + pooled_cos_loss
+    loss_cond = _relative_mse(cond_pred, cond_target) + cond_cos_loss
+    loss_pooled = _relative_mse(pooled_pred, pooled_target) + pooled_cos_loss
     return {
         "loss": loss_cond + loss_pooled,
         "loss_cond": loss_cond,
@@ -222,17 +293,43 @@ def clip_distill_loss(
     }
 
 
+def unit_rms(tensor: torch.Tensor) -> torch.Tensor:
+    """Divide every row by its own RMS (an RMSNorm without the affine part)."""
+    rows = tensor.reshape(1, -1) if tensor.dim() <= 1 else tensor.reshape(tensor.shape[0], -1)
+    scale = rows.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    return (rows / scale).reshape(tensor.shape)
+
+
 def think_distill_loss(
     hidden_tilde: torch.Tensor, hidden_post: torch.Tensor
 ) -> dict[str, Any]:
-    """``L_think = MSE(h~, h_post) + (1 - cos(h~, h_post))``.
+    """``L_think = MSE(rms(h~), rms(h_post)) + (1 - cos(h~, h_post))``.
 
     Grows the RW slot in the direction of "what the vessel made of this scene
     after thinking", from the pre-think tap it was fed.
+
+    Both sides are RMS-normalised before the MSE, i.e. the term distills
+    *direction* and nothing else, and that is load-bearing twice over:
+
+    * An absolute ``MSE(h~, h_post)`` is unusable -- a real post-Think tap
+      swings to ``[-108, +108]``, so the term alone is ``O(400)``.  It drowned
+      the CLIP term (bounded by 4), stopped every other term from moving the
+      sum, and the measured symptom was ``eval_cos`` walking *down* from
+      -0.55 to -0.73 with ``loss_think`` pinned at 423.65.
+    * Even divided by the target's RMS, the amplitude half still asks
+      ``hidden_tilde`` to reach ``rms 18`` from a ``rms 1`` pre-think tap.  The
+      only way to get there is to inflate the RW gate, and ``hidden_tilde`` is
+      also the bridge's input -- so the CLIP conditioning gets dragged along.
+      Measured on a 125B-shaped tap: stage A-1 lifted ``cos_cond`` to
+      ``+0.781``, then six Think steps with the target-scaled MSE took it back
+      to ``-0.476``, while the direction-only form held ``+0.729``.
+
+    A vessel's hidden-state amplitude is a property of the layer, not of the
+    scene; what has to be reproduced is what the layer *pointed at*.
     """
     pred, target = align_pair(hidden_tilde, hidden_post, name="hidden_post")
     cos_loss, sims = _cosine(pred, target)
-    loss_mse = _mse(pred, target)
+    loss_mse = _mse(unit_rms(pred), unit_rms(target))
     return {
         "loss": loss_mse + cos_loss,
         "loss_mse": loss_mse,
@@ -265,6 +362,197 @@ def teacher_blend_for(
         return 0.0
     span = max(high - low, 1e-6)
     return max(0.0, min(1.0, (high - float(eval_cos)) / span))
+
+
+def resolve_device(value: Any = DEVICE_AUTO) -> str:
+    """Turn a device request into one the runtime accepts.
+
+    ``""`` and ``auto`` mean "the card if the driver answers, otherwise the
+    CPU".  The default used to be a literal ``"cpu"``, which silently put a
+    10 GiB FP32 UNet plus its activations into host RAM for a 1024x1024 x 30
+    draw -- a 22 GiB RSS spike, a swap storm and a 900 s worker timeout.  A
+    device the caller *named* is never downshifted implicitly: if ``cuda:1``
+    is missing that is a configuration mistake, and hiding it behind a CPU
+    fallback is what turned the mistake into an OOM in the first place.
+    """
+    text = str(value if value is not None else "").strip().lower()
+    if text in ("", DEVICE_AUTO):
+        return "cuda" if bool(torch.cuda.is_available()) else "cpu"
+    if text == "cpu":
+        return "cpu"
+    if text == "cuda":
+        return "cuda"
+    if text.startswith("cuda:") and text[5:].isdigit():
+        return text
+    raise JitSynthesisError(
+        f"unknown device {value!r}; expected {DEVICE_AUTO}, cpu, cuda or cuda:<index>"
+    )
+
+
+def normalize_blend_curve(curve: Any = None) -> tuple[float, ...]:
+    """Validate a CLIP-decay curve: finite ratios in ``[0, 1]``, at least one."""
+    rows = DEFAULT_BLEND_CURVE if curve is None else curve
+    if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
+        raise JitSynthesisError(f"blend_curve must be a list of numbers, got {curve!r}")
+    out: list[float] = []
+    for index, raw in enumerate(rows):
+        if isinstance(raw, bool):
+            raise JitSynthesisError(
+                f"blend_curve[{index}] must be a number between 0 and 1, got a bool"
+            )
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise JitSynthesisError(
+                f"blend_curve[{index}] must be a number between 0 and 1, got {raw!r}"
+            ) from exc
+        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+            raise JitSynthesisError(
+                f"blend_curve[{index}] must be a finite ratio in [0, 1], got {raw!r}"
+            )
+        out.append(value)
+    if not out:
+        raise JitSynthesisError("blend_curve needs at least one ratio")
+    return tuple(out)
+
+
+def turn_blend_target(
+    completed_turns: int, curve: Sequence[float] = DEFAULT_BLEND_CURVE
+) -> float:
+    """The curve's ask for a turn: the first draw walks row 0, draw 7 row -1.
+
+    Counting *completed* turns (0 for the very first draw) keeps the curve
+    honest across restarts -- the counter lives in the replay buffer on SSD,
+    so "the sixth drawing" means the sixth the vessel actually finished, not
+    the sixth time a worker happened to start.
+    """
+    rows = normalize_blend_curve(curve)
+    index = max(0, int(completed_turns))
+    if index >= len(rows):
+        index = len(rows) - 1
+    return float(rows[index])
+
+
+def blend_for_turn(
+    completed_turns: int,
+    *,
+    curve: Sequence[float] = DEFAULT_BLEND_CURVE,
+    eval_cos: float | None = None,
+    eval_cos_pooled: float | None = None,
+    mode: str = "",
+    blend_low: float = BLEND_LOW_COS,
+    blend_high: float = BLEND_HIGH_COS,
+) -> tuple[float, dict[str, Any]]:
+    """Curve target and quality floor together -- the floor always wins.
+
+    The curve is a *plan*, not a promise: it says "by draw six you should be
+    able to render with no CLIP at all".  Dropping the remembered-teacher
+    share below what the measured conditioning can support is exactly how a
+    self-evolving pipeline ends up drawing **worse** than plain CLIP, which
+    this pipeline may not do even once.  So the two cosines stage B actually
+    consumes (the cross-attention embeds and the pooled ADM input) set a
+    floor via :func:`teacher_blend_for`, and what ships is
+    ``max(curve_target, floor)``: a turn that clears the bar follows the
+    curve, a turn that does not is held at a CLIP share it can match.
+    """
+    if str(mode or "") == MODE_DIRECT:
+        # The scene is already known and the last distill cleared the bar, which
+        # is the one state the pipeline is *allowed* to render CLIP-free at any
+        # point on the curve.  Short-circuiting here -- instead of letting a
+        # stale ``eval_cos`` of an earlier turn lift the floor back up -- is what
+        # keeps ``direct_clip_free`` at an exact ``0.0`` and stops the renderer
+        # asking the teacher for bytes this turn promised never to read.
+        return 0.0, {
+            "completed_turns": int(max(0, int(completed_turns))),
+            "curve_target": 0.0,
+            "quality_floor": 0.0,
+            "governing_cos": None,
+            "eval_cos": None,
+            "eval_cos_pooled": None,
+            "mode": MODE_DIRECT,
+            "blend": 0.0,
+            "raised_by_quality_gate": False,
+            "skipped_by_direct_mode": True,
+        }
+    target = turn_blend_target(completed_turns, curve)
+    measured = [
+        float(value)
+        for value in (eval_cos, eval_cos_pooled)
+        if value is not None and math.isfinite(float(value))
+    ]
+    governing = min(measured) if measured else None
+    floor = teacher_blend_for(governing, mode, blend_low=blend_low, blend_high=blend_high)
+    blend = max(float(target), float(floor))
+    return float(blend), {
+        "completed_turns": int(completed_turns),
+        "curve_target": round(float(target), 6),
+        "quality_floor": round(float(floor), 6),
+        "governing_cos": None if governing is None else round(float(governing), 6),
+        "eval_cos": None if eval_cos is None else round(float(eval_cos), 6),
+        "eval_cos_pooled": (
+            None if eval_cos_pooled is None else round(float(eval_cos_pooled), 6)
+        ),
+        "mode": str(mode or ""),
+        "blend": round(float(blend), 6),
+        "raised_by_quality_gate": float(blend) > float(target) + 1e-9,
+    }
+
+
+def norm_preserving_blend(
+    pred: torch.Tensor, teacher: torch.Tensor, blend: float
+) -> torch.Tensor:
+    """Mix two conditioning tensors by *direction*, keeping the magnitude intact.
+
+    A plain ``(1 - b) * pred + b * teacher`` shrinks the norm whenever the two
+    vectors are not parallel, and SDXL conditioning is amplitude-sensitive: a
+    shrunken ``prompt_embeds`` is the thin, washed-out picture that reads as
+    "the self-evolved model is worse than CLIP" while every cosine in the
+    report looks fine.  Slerp interpolates the direction at constant angular
+    speed, then hands the result the interpolated magnitude, so the blend
+    changes *which* scene is described and never how strongly.
+    """
+    ratio = float(blend)
+    if not math.isfinite(ratio):
+        ratio = 0.0
+    if ratio <= 0.0:
+        return pred
+    if ratio >= 1.0:
+        return teacher.to(pred.dtype)
+    if tuple(pred.shape) != tuple(teacher.shape):
+        raise JitSynthesisError(
+            "norm-preserving blend needs matching shapes, got "
+            f"{list(pred.shape)} and {list(teacher.shape)}"
+        )
+    last = int(pred.shape[-1])
+    flat_p = pred.reshape(-1, last).to(torch.float32)
+    flat_t = teacher.reshape(-1, last).to(torch.float32)
+    norm_p = flat_p.norm(dim=-1, keepdim=True)
+    norm_t = flat_t.norm(dim=-1, keepdim=True)
+    unit_p = flat_p / norm_p.clamp_min(1e-12)
+    unit_t = flat_t / norm_t.clamp_min(1e-12)
+    cos = (unit_p * unit_t).sum(dim=-1, keepdim=True).clamp(-1.0, 1.0)
+    omega = torch.acos(cos)
+    sin_omega = omega.sin()
+    # Parallel, anti-parallel and zero rows are the slerp limits; a lerp of the
+    # two directions is the mathematically correct answer there.
+    near = sin_omega < 1e-6
+    w_p = torch.where(near, 1.0 - ratio, torch.sin((1.0 - ratio) * omega) / sin_omega)
+    w_t = torch.where(near, ratio, torch.sin(ratio * omega) / sin_omega)
+    direction = w_p * unit_p + w_t * unit_t
+    target_norm = (1.0 - ratio) * norm_p + ratio * norm_t
+    mixed = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-12) * target_norm
+    return mixed.reshape(pred.shape).to(pred.dtype)
+
+
+def _finite_or_none(value: Any) -> float | None:
+    """A plain finite float, or ``None`` -- never a NaN that could *win* a gate."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def non_finite_parameters(module: torch.nn.Module) -> dict[str, int]:
@@ -328,6 +616,14 @@ class JitGuard:
     4. step, then refuse if the loss or any weight went non-finite.
 
     A refusal restores the snapshot; nothing short of that counts as progress.
+
+    A step can be perfectly finite and still make the *picture* worse, so the
+    guard also carries an optional quality channel: :meth:`prime_quality`
+    remembers the best conditioning cosine ever reached (weights and moments
+    included) and :meth:`check_quality` rewinds to it whenever a numerically
+    clean step failed to move the two cosines stage B actually consumes.  That
+    is the difference between "self-evolve and never draw worse than CLIP" and
+    "self-evolve, and quietly drift".
     """
 
     def __init__(
@@ -336,10 +632,12 @@ class JitGuard:
         optimizer: torch.optim.Optimizer,
         *,
         max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
+        quality_eps: float = DEFAULT_QUALITY_EPS,
     ) -> None:
         self.module = module
         self.optimizer = optimizer
         self.max_grad_norm = float(max_grad_norm)
+        self.quality_eps = float(quality_eps)
         self.attempts = 0
         self.accepted = 0
         self.refused_non_finite_grads = 0
@@ -347,6 +645,61 @@ class JitGuard:
         self.clipped = 0
         self.peak_non_finite_grad_params = 0
         self.last_grad_norm = 0.0
+        #: best quality ever reached, and the state that produced it
+        self.best_score: float | None = None
+        self.best_state: dict[str, Any] | None = None
+        self.refused_quality_regression = 0
+        self.consecutive_quality_refusals = 0
+
+    # ------------------------------------------------------------------ quality
+    def prime_quality(self, score: Any) -> dict[str, Any]:
+        """Set the bar a finish step has to beat, snapshot included.
+
+        Called once before the loop with the conditioning measured at the state
+        stage A-1 left behind.  Priming *saves the state* is the whole point:
+        without it a regressing step would rewind to the start of the turn and
+        throw away the pre-think distill that was already good.
+        """
+        value = _finite_or_none(score)
+        self.best_state = self.snapshot()
+        self.best_score = value
+        self.consecutive_quality_refusals = 0
+        return {"primed": value is not None, "baseline": value}
+
+    def check_quality(self, score: Any) -> dict[str, Any]:
+        """Keep an accepted step only if the picture it produces got better.
+
+        A step that does not clear ``best + quality_eps`` is undone: the
+        snapshot from :meth:`prime_quality` (or from the last improvement) goes
+        back into the module *and* the optimizer, exactly as a non-finite step
+        would be.  Without that rewind the Adam moments of the wasted step keep
+        steering every later step off the same cliff.
+        """
+        value = _finite_or_none(score)
+        row: dict[str, Any] = {
+            "score": value,
+            "best": self.best_score,
+            "accepted": True,
+            "reason": "",
+        }
+        if self.best_score is None or self.best_state is None:
+            # Nothing to compare against: the gate abstains rather than
+            # silently blocking every step of the turn.
+            row["reason"] = "ungated"
+            return row
+        if value is None or value <= self.best_score + self.quality_eps:
+            self.refused_quality_regression += 1
+            self.rolled_back += 1
+            self.accepted -= 1
+            self.consecutive_quality_refusals += 1
+            self.optimizer.zero_grad(set_to_none=True)
+            self.restore(self.best_state)
+            row.update(accepted=False, reason="quality_regression")
+            return row
+        self.best_score = value
+        self.best_state = self.snapshot()
+        self.consecutive_quality_refusals = 0
+        return row
 
     def snapshot(self) -> dict[str, Any]:
         model = {name: value.detach().clone() for name, value in self.module.state_dict().items()}
@@ -419,11 +772,15 @@ class JitGuard:
             "attempts": self.attempts,
             "accepted": self.accepted,
             "refused_non_finite_grads": self.refused_non_finite_grads,
+            "refused_quality_regression": self.refused_quality_regression,
             "rolled_back": self.rolled_back,
             "clipped": self.clipped,
             "peak_non_finite_grad_params": self.peak_non_finite_grad_params,
             "max_grad_norm": self.max_grad_norm,
             "last_grad_norm": self.last_grad_norm,
+            "quality_eps": self.quality_eps,
+            "best_quality": self.best_score,
+            "consecutive_quality_refusals": int(self.consecutive_quality_refusals),
         }
 
 
@@ -602,6 +959,49 @@ def build_teacher(
     # it consumes it, the real CLIP wrappers do not and must not choke on it.
     seed = kwargs.pop("seed", None)
     n_clip = kwargs.pop("n_clip_tensors", None)
+    # Only the real CLIP wrappers understand these; a synthetic teacher must not
+    # be handed a tokenizer it has no use for.
+    clip_only = {key: kwargs.pop(key) for key in _CLIP_TEACHER_ONLY_KWARGS if key in kwargs}
+    if name == TEACHER_AUTO:
+        # The header answers this for free, so "auto" is a cheap decision, not a
+        # gamble: teach from the CLIP that is really inside this file, and only
+        # fall back to the synthetic stand-in when it genuinely cannot.
+        try:
+            from . import clip_teacher as real
+        except Exception as exc:  # pragma: no cover - a checkout without the deps
+            ok, why = False, f"clip_teacher unavailable: {type(exc).__name__}: {exc}"
+        else:
+            ok, why = real.usable_checkpoint(
+                checkpoint,
+                tokenize_fn=clip_only.get("tokenize_fn"),
+                tokenizer_dir=clip_only.get("tokenizer_dir"),
+            )
+        if ok:
+            return build_teacher(
+                TEACHER_CLIP_DUAL, checkpoint=checkpoint, config=config, **kwargs, **clip_only
+            )
+        teacher = build_teacher(
+            TEACHER_SYNTHETIC, checkpoint=checkpoint, config=config, seed=seed,
+            n_clip_tensors=n_clip, **kwargs
+        )
+        teacher.auto_note = (
+            f"teacher auto -> synthetic: {why or 'this checkpoint carries no usable CLIP pair'}"
+        )
+        return teacher
+    if name in (TEACHER_CLIP_DUAL, TEACHER_SDXL_CKPT):
+        from . import clip_teacher as real
+
+        kwargs.setdefault("n_prompt_tokens", cfg.n_prompt_tokens)
+        kwargs.setdefault("prompt_dim", cfg.prompt_dim)
+        kwargs.setdefault("pooled_dim", cfg.pooled_dim)
+        return real.SdxlClipTeacher(
+            checkpoint=str(checkpoint),
+            backend=name,
+            device=resolve_device(cfg.device),
+            dtype=str(cfg.dtype),
+            **kwargs,
+            **clip_only,
+        )
     if name == TEACHER_SYNTHETIC:
         if seed is None:
             seed = cfg.teacher_seed if cfg.teacher_seed is not None else cfg.seed
@@ -715,6 +1115,11 @@ _CONFIG_KINDS: dict[str, str] = {
     "finish_steps": "int",
     "replay_capacity": "int",
     "replay_batch": "int",
+    "blend_curve": "seq",
+    "stage_a2_budget_s": "float",
+    "stage_a2_target_cos": "float",
+    "stage_a2_max_steps": "int",
+    "stage_a2_quality_patience": "int",
     "width": "int",
     "height": "int",
     "steps": "int",
@@ -748,9 +1153,15 @@ class JitSynthesisConfig:
     No default here is a local path: ``checkpoint`` and ``rw_state_dir`` fall
     back to ``JFL_SUBMODEL_PATH`` / ``XMOE_RW_STATE_DIR``, so a request written
     on one machine still means the same thing on another.
+
+    ``device`` defaults to ``auto`` rather than ``cpu``.  Pinning it to the CPU
+    silently unfolded a 10 GiB FP32 UNet plus its activations into host RAM for
+    one 1024x1024 x 30 draw -- a 22 GiB RSS spike, a swap storm and a 900 s
+    worker timeout -- while the 5070 sat idle at 4.5 GiB free under an
+    ``l2_demote``.  ``auto`` means the card when the driver answers.
     """
 
-    device: str = "cpu"
+    device: str = DEVICE_AUTO
     dtype: str = "auto"
     anchor_dim: int = DEFAULT_ANCHOR_DIM
     rank: int = DEFAULT_RANK
@@ -769,14 +1180,30 @@ class JitSynthesisConfig:
     bootstrap_steps: int = DEFAULT_BOOTSTRAP_STEPS
     evolve_steps: int = DEFAULT_EVOLVE_STEPS
     finish_steps: int = DEFAULT_FINISH_STEPS
+    #: ceiling on finish steps; 0 reuses ``finish_steps``, so the adaptive loop
+    #: can only ever cut a turn, never lengthen one past what was asked for
+    stage_a2_max_steps: int = DEFAULT_STAGE_A2_MAX_STEPS
+    #: wall-clock ceiling on stage A-2 -- the answer is already written, and the
+    #: vessel is waiting on the card, so the finish step buys time and no more
+    stage_a2_budget_s: float = DEFAULT_STAGE_A2_BUDGET_S
+    #: stage A-2 stops early once both cosines clear this
+    stage_a2_target_cos: float = DEFAULT_STAGE_A2_TARGET_COS
+    #: give up on the finish step after this many attempts that did not improve
+    #: the conditioning, rather than burning budget on a plateau
+    stage_a2_quality_patience: int = DEFAULT_STAGE_A2_QUALITY_PATIENCE
     lr: float = DEFAULT_LR
     max_grad_norm: float = DEFAULT_MAX_GRAD_NORM
     skip_threshold: float = DEFAULT_SKIP_THRESHOLD
     quality_threshold: float = DEFAULT_QUALITY_THRESHOLD
     blend_low: float = BLEND_LOW_COS
     blend_high: float = BLEND_HIGH_COS
+    #: remembered-CLIP share aimed for at draw 1, 2, ... 6+; the quality floor
+    #: in :func:`blend_for_turn` always wins over it
+    blend_curve: tuple[float, ...] = DEFAULT_BLEND_CURVE
     replay_capacity: int = DEFAULT_CAPACITY
-    replay_batch: int = 0
+    #: memories mixed into one step, so a distill that specialises on tonight's
+    #: scene does not forget the five that taught it to draw without CLIP
+    replay_batch: int = DEFAULT_REPLAY_BATCH
     pool_mode: str = "mean"
     max_pre_tap_tokens: int | None = None
     clip_weight: float = DEFAULT_CLIP_WEIGHT
@@ -806,6 +1233,28 @@ class JitSynthesisConfig:
         if self.blend_low >= self.blend_high:
             raise JitSynthesisError(
                 f"blend_low {self.blend_low} must sit below blend_high {self.blend_high}"
+            )
+        self.blend_curve = normalize_blend_curve(self.blend_curve)
+        if self.stage_a2_budget_s < 0.0:
+            raise JitSynthesisError(
+                f"stage_a2_budget_s may not be negative, got {self.stage_a2_budget_s}"
+            )
+        if not -1.0 <= float(self.stage_a2_target_cos) <= 1.0:
+            raise JitSynthesisError(
+                f"stage_a2_target_cos must be a cosine in [-1, 1], got {self.stage_a2_target_cos}"
+            )
+        if self.stage_a2_max_steps < 0:
+            raise JitSynthesisError(
+                f"stage_a2_max_steps may not be negative, got {self.stage_a2_max_steps}"
+            )
+        if self.stage_a2_quality_patience < 1:
+            raise JitSynthesisError(
+                "stage_a2_quality_patience must be at least 1, got "
+                f"{self.stage_a2_quality_patience}"
+            )
+        if self.replay_batch < 0:
+            raise JitSynthesisError(
+                f"replay_batch may not be negative, got {self.replay_batch}"
             )
         if self.teacher not in TEACHER_BACKENDS:
             raise JitSynthesisError(
@@ -1004,8 +1453,18 @@ class JitSynthesisSession:
                 **cfg.teacher_kwargs_resolved(),
             )
         )
-        self.core_dtype, self.core_dtype_selection = R.resolve_core_dtype(cfg.device, cfg.dtype)
-        self.bank = bank if bank is not None else self._open_bank().to(cfg.device, self.core_dtype)
+        #: one resolved device for the whole turn.  ``"auto"`` is a *request*, and
+        #: handing it straight to ``torch.device()`` -- or to a loader -- is how a
+        #: stage B draw ends up half on the card and half nowhere.
+        self.device = resolve_device(cfg.device)
+        self.core_dtype, self.core_dtype_selection = R.resolve_core_dtype(
+            self.device, cfg.dtype
+        )
+        self.bank = (
+            bank
+            if bank is not None
+            else self._open_bank().to(self.device, self.core_dtype)
+        )
         self.replay = replay if replay is not None else self._open_replay()
 
         self.stage = STAGE_NEW
@@ -1033,6 +1492,12 @@ class JitSynthesisSession:
         self.eval_cos: float | None = None
         self.eval_cos_pooled: float | None = None
         self.teacher_blend = 1.0
+        #: why that blend is what it is: curve target, quality floor, governing cosine
+        self.blend_gate: dict[str, Any] = {}
+        #: the unconditional branch, encoded by the real teacher while it was still up
+        self.neg_target: tuple[torch.Tensor, torch.Tensor] | None = None
+        #: completed turns at open, i.e. which row of the CLIP-decay curve this draw is
+        self.turn_index = int(self.replay.turns)
         self.stage_a1_steps = 0
         self.stage_a1_sec = 0.0
         self.stage_a2_steps = 0
@@ -1195,8 +1660,19 @@ class JitSynthesisSession:
         *,
         stage: str,
         h_post: torch.Tensor | None = None,
+        score_fn: Callable[[], Mapping[str, Any]] | None = None,
+        until_cos: float | None = None,
+        budget_s: float = 0.0,
     ) -> list[dict[str, Any]]:
-        """``L_clip`` + optional ``L_think`` + router distill, one guarded step N times."""
+        """``L_clip`` + optional ``L_think`` + router distill, one guarded step N times.
+
+        ``steps`` is a ceiling, not a promise: stage A-2 hands in ``score_fn`` /
+        ``until_cos`` / ``budget_s`` and the loop stops the moment the
+        conditioning clears the bar, the wall clock runs out, or
+        ``stage_a2_quality_patience`` steps in a row failed to improve it.
+        ``steps`` may only ever shorten that, never lengthen a turn past what
+        the caller asked for.
+        """
         cfg = self.config
         if int(steps) <= 0 or not pairs:
             return []
@@ -1212,6 +1688,26 @@ class JitSynthesisSession:
             self.guard_a1 = guard
         else:
             self.guard_a2 = guard
+        # The quality gate belongs to the finish step only.  Stage A-1 is
+        # measured by its own accepted-step counter -- gating it would make
+        # ``stage_a1_steps`` and the guard's ledger disagree while the vessel is
+        # still mid-think and nobody is watching.
+        gate = score_fn is not None and stage == "stage_a2"
+        if gate:
+            with torch.no_grad():
+                probe = dict(score_fn() or {})  # type: ignore[misc]
+            guard.prime_quality(probe.get("quality"))
+            if (
+                until_cos is not None
+                and guard.best_score is not None
+                and float(guard.best_score) >= float(until_cos)
+            ):
+                self._note(
+                    f"stage A-2 spent zero steps: the conditioning already clears "
+                    f"{float(until_cos):.3f} (measured {float(guard.best_score):.3f})"
+                )
+                return []
+        opened = time.perf_counter()
         rows: list[dict[str, Any]] = []
         for step in range(int(steps)):
             if stage == "stage_a1" and (
@@ -1222,7 +1718,8 @@ class JitSynthesisSession:
             batch = self._step_batch(pairs, step)
             total: torch.Tensor | None = None
             terms = 0
-            cos_cond = cos_pooled = think_sum = 0.0
+            cos_cond = cos_pooled = 0.0
+            clip_sum = think_sum = router_sum = 0.0
             for index, pair in enumerate(batch):
                 feed_post = h_post if (index == 0 and h_post is not None) else pair.h_post
                 for clone in self.train_slots:
@@ -1231,15 +1728,18 @@ class JitSynthesisSession:
                         out["prompt_embeds"], pair.cond, out["pooled"], pair.pooled
                     )
                     term = float(cfg.clip_weight) * clip_row["loss"]
+                    clip_sum += float(cfg.clip_weight) * float(clip_row["loss"].detach().item())
                     cos_cond += clip_row["cos_cond"]
                     cos_pooled += clip_row["cos_pooled"]
                     if feed_post is not None and float(cfg.think_weight) > 0.0:
                         think_row = think_distill_loss(out["hidden_tilde_batched"], feed_post)
                         term = term + float(cfg.think_weight) * think_row["loss"]
-                        think_sum += float(think_row["loss"].detach().item())
-                    term = term + float(cfg.router_weight) * router_distill_loss(
-                        self.bank, pair.tap, self.train_slots
-                    )
+                        think_sum += float(cfg.think_weight) * float(
+                            think_row["loss"].detach().item()
+                        )
+                    router_term = router_distill_loss(self.bank, pair.tap, self.train_slots)
+                    term = term + float(cfg.router_weight) * router_term
+                    router_sum += float(router_term.detach().item())
                     total = term if total is None else total + term
                     terms += 1
             if total is None:
@@ -1252,16 +1752,58 @@ class JitSynthesisSession:
                     "step": int(step),
                     "cos_cond": round(cos_cond / n, 6),
                     "cos_pooled": round(cos_pooled / n, 6),
+                    # every term of the weighted sum, reported apart: the CLIP
+                    # half is the only part present in *every* step of both
+                    # stages, so it is what a cross-stage progress number can
+                    # honestly be measured on (see ``_loss_span``)
+                    "loss_clip": round(clip_sum / n, 6),
                     "loss_think": round(think_sum / n, 6),
+                    "loss_router": round(router_sum / n, 6),
                     "n_slots": len(self.train_slots),
                 }
             )
+            if gate and row["refused"] == "":
+                # The step is finite, so now ask the only question that matters
+                # for a picture: did the conditioning stage B is about to feed
+                # the UNet actually get better?
+                with torch.no_grad():
+                    probe = dict(score_fn() or {})  # type: ignore[misc]
+                verdict = guard.check_quality(probe.get("quality"))
+                for key in ("cos_cond", "cos_pooled", "quality"):
+                    value = _finite_or_none(probe.get(key))
+                    row[f"quality_{key}"] = None if value is None else round(value, 6)
+                if not verdict["accepted"]:
+                    row["refused"] = "quality_regression"
             rows.append(row)
             self.loss_curve.append(row)
             if stage == "stage_a1":
                 # a worker polls this while the vessel is still thinking, so the
                 # counter has to move with every accepted step, not at the end
                 self.stage_a1_steps = len(rows)
+            if gate:
+                quality = row.get("quality_quality")
+                if (
+                    until_cos is not None
+                    and quality is not None
+                    and float(quality) >= float(until_cos)
+                ):
+                    self._note(
+                        f"stage A-2 stopped early at step {int(step)}: conditioning "
+                        f"{float(quality):.3f} clears target {float(until_cos):.3f}"
+                    )
+                    break
+                if guard.consecutive_quality_refusals >= int(cfg.stage_a2_quality_patience):
+                    self._note(
+                        f"stage A-2 gave up after {int(guard.consecutive_quality_refusals)} "
+                        "steps that did not improve the conditioning"
+                    )
+                    break
+            if float(budget_s) > 0.0 and (time.perf_counter() - opened) > float(budget_s):
+                self._note(
+                    f"stage A-2 stopped at step {int(step)} on its {float(budget_s):g} s "
+                    "budget -- the answer is already written and the card is owed"
+                )
+                break
         return rows
 
     # ------------------------------------------------------- stage A-1 (think)
@@ -1317,14 +1859,23 @@ class JitSynthesisSession:
         if self.mode == MODE_DIRECT:
             self.clip_skipped = True
             self.stage = STAGE_PRE_DONE
-            self.teacher_blend = teacher_blend_for(
-                None, self.mode, blend_low=cfg.blend_low, blend_high=cfg.blend_high
+            self.teacher_blend, self.blend_gate = blend_for_turn(
+                self.turn_index,
+                curve=cfg.blend_curve,
+                eval_cos=self.eval_cos,
+                eval_cos_pooled=self.eval_cos_pooled,
+                mode=self.mode,
+                blend_low=cfg.blend_low,
+                blend_high=cfg.blend_high,
             )
             self._note("scene already known and the last distill cleared the bar: phase A skipped")
             return self.report()
         steps = int(cfg.bootstrap_steps if self.mode == MODE_BOOTSTRAP else cfg.evolve_steps)
         self.teacher = self._teacher_factory()
         self.teacher_backend = str(getattr(self.teacher, "backend", cfg.teacher))
+        # an ``auto`` backend says out loud which teacher it picked and why, so a
+        # report never leaves the reader guessing whether CLIP was real
+        self._note(getattr(self.teacher, "auto_note", ""))
         self.clip_loaded = True
         self.clip_tensors_read = int(getattr(self.teacher, "tensors_read", 0) or 0)
         self.n_clip_in_checkpoint = int(getattr(self.teacher, "n_clip_tensors", 0) or 0)
@@ -1378,6 +1929,58 @@ class JitSynthesisSession:
             torch.cuda.empty_cache()
         return round(time.perf_counter() - started, 6)
 
+    def _probe_quality(self) -> dict[str, Any]:
+        """Score the conditioning stage B is about to feed the UNet, right now.
+
+        The gate has to measure what the renderer consumes -- the cross-attention
+        embeds and the pooled ADM input -- and nothing else.  A step that lowers
+        the weighted loss while sliding either cosine down is a step that would
+        have drawn a worse picture, and "never worse than plain CLIP" is the one
+        promise this pipeline is not allowed to break.  ``quality`` is the worse
+        of the two, so it cannot be carried by a strong embeds half alone.
+        """
+        if self.h_pre is None or self.teacher_target is None:
+            return {"loss": None, "cos_cond": None, "cos_pooled": None, "quality": None}
+        out = self.bank.condition(self.primary, self.h_pre)
+        measured = clip_distill_loss(
+            out["prompt_embeds"],
+            self.teacher_target[0],
+            out["pooled"],
+            self.teacher_target[1],
+        )
+        cos_cond = _finite_or_none(measured["cos_cond"])
+        cos_pooled = _finite_or_none(measured["cos_pooled"])
+        quality = None
+        if cos_cond is not None and cos_pooled is not None:
+            quality = min(float(cos_cond), float(cos_pooled))
+        return {
+            "loss": _finite_or_none(measured["loss"].detach().item()),
+            "cos_cond": cos_cond,
+            "cos_pooled": cos_pooled,
+            "quality": quality,
+        }
+
+    def _capture_negative(self) -> None:
+        """Encode the negative prompt while the teacher can still see it.
+
+        Stage B draws without CLIP, so its CFG branch would otherwise fall back
+        to zero-filled embeds forever.  The one turn that had a teacher on the
+        card is the only chance to ask it what "not this" looks like.
+        """
+        if self.teacher is None or not str(self.negative_prompt or "").strip():
+            return
+        encode = getattr(self.teacher, "encode_negative", None)
+        if encode is None:
+            return
+        try:
+            with torch.no_grad():
+                cond, pooled = encode(str(self.negative_prompt))
+            self.neg_target = (self._cast(cond), self._cast(pooled))
+        except Exception as exc:  # pragma: no cover - a real encoder, a real hiccup
+            self._note(
+                f"negative prompt conditioning unavailable: {type(exc).__name__}: {exc}"
+            )
+
     def finish_evolve(
         self,
         h_post: Any = None,
@@ -1417,24 +2020,34 @@ class JitSynthesisSession:
                 self._note(f"prompt settled from {self.prompt!r} to {settled!r}")
                 self.prompt = settled
             pairs = self._build_pairs(None)
+            # Adaptive: buy as many finish steps as the conditioning is still
+            # improving, and no more.  ``stage_a2_max_steps`` only ever lowers
+            # that ceiling, so a turn can never end up longer than the
+            # ``finish_steps`` the caller asked for.
             rows = self._train(
-                cfg.finish_steps, pairs, stage="stage_a2", h_post=self.h_post
+                int(cfg.stage_a2_max_steps or cfg.finish_steps),
+                pairs,
+                stage="stage_a2",
+                h_post=self.h_post,
+                score_fn=self._probe_quality,
+                until_cos=float(cfg.stage_a2_target_cos),
+                budget_s=float(cfg.stage_a2_budget_s),
             )
             self.stage_a2_steps = len(rows)
-            assert self.teacher_target is not None
             with torch.no_grad():
-                out = self.bank.condition(self.primary, self.h_pre)
-                measured = clip_distill_loss(
-                    out["prompt_embeds"],
-                    self.teacher_target[0],
-                    out["pooled"],
-                    self.teacher_target[1],
-                )
-            self.eval_cos = float(measured["cos_cond"])
-            self.eval_cos_pooled = float(measured["cos_pooled"])
+                probe = self._probe_quality()
+            self.eval_cos = _finite_or_none(probe.get("cos_cond"))
+            self.eval_cos_pooled = _finite_or_none(probe.get("cos_pooled"))
+            self._capture_negative()
             self._release_teacher()
-        self.teacher_blend = teacher_blend_for(
-            self.eval_cos, self.mode, blend_low=cfg.blend_low, blend_high=cfg.blend_high
+        self.teacher_blend, self.blend_gate = blend_for_turn(
+            self.turn_index,
+            curve=cfg.blend_curve,
+            eval_cos=self.eval_cos,
+            eval_cos_pooled=self.eval_cos_pooled,
+            mode=self.mode,
+            blend_low=cfg.blend_low,
+            blend_high=cfg.blend_high,
         )
         for clone in self.train_slots:
             self.bank.observe(clone, self.h_pre, rate=cfg.router_observe_rate)
@@ -1452,7 +2065,12 @@ class JitSynthesisSession:
             return {"written": False, "reason": f"no {STATE_DIR_ENV} or rw_state_dir given"}
         assert self.h_pre is not None
         self.bank.bump_version()
-        self.replay.record_quality(self.eval_cos)
+        if self.eval_cos is not None:
+            # Only a turn that actually distilled against CLIP may move the
+            # quality ledger.  A ``direct_clip_free`` draw has no cosine to
+            # report, and clearing the streak there would push the pipeline back
+            # to square one and break the sixth-turn independence for good.
+            self.replay.record_quality(self.eval_cos)
         target_cond, target_pooled = (
             self.teacher_target if self.teacher_target is not None else (None, None)
         )
@@ -1472,11 +2090,13 @@ class JitSynthesisSession:
                 },
             )
         )
+        self.turn_index = int(self.replay.bump_turn())
         bank_file = self.bank.save(self.bank_path)
         replay_file = self.replay.save(self.replay_path)
         return {
             "written": True,
             "rw_version": int(self.bank.rw_version),
+            "completed_turns": int(self.replay.turns),
             "bank_bytes": int(Path(bank_file).stat().st_size),
             "replay_bytes": int(Path(replay_file).stat().st_size),
             "bank": bank_file.name,
@@ -1509,6 +2129,46 @@ class JitSynthesisSession:
             return 2 ** (len(blocks) - 1)
         return 8
 
+    def _fit_like(self, tensor: Any, like: torch.Tensor) -> torch.Tensor | None:
+        """Line a remembered teacher tensor up with the RW conditioning shape.
+
+        A real SDXL text encoder answers ``[1, 77, 2048]``, but a bridge trained
+        on a short tap can emit fewer tokens, and a mini test checkpoint can emit
+        a narrower width.  The norm-preserving blend needs both operands to line
+        up exactly, so resample the token axis rather than give up on the blend.
+        """
+        if tensor is None:
+            return None
+        source = torch.as_tensor(tensor).to(device=like.device, dtype=like.dtype)
+        if tuple(source.shape) == tuple(like.shape):
+            return source
+        if int(source.numel()) == int(like.numel()):
+            return source.reshape(like.shape)
+        if (
+            source.dim() == 3
+            and like.dim() == 3
+            and int(source.shape[0]) == int(like.shape[0])
+            and int(source.shape[2]) == int(like.shape[2])
+        ):
+            try:
+                return F.interpolate(
+                    source,
+                    size=int(like.shape[1]),
+                    mode="linear",
+                    align_corners=False,
+                )
+            except Exception as exc:  # pragma: no cover - a real resample hiccup
+                self._note(
+                    f"teacher conditioning could not be resampled to "
+                    f"{int(like.shape[1])} tokens: {type(exc).__name__}: {exc}"
+                )
+                return None
+        self._note(
+            f"teacher conditioning shape {tuple(source.shape)} cannot describe "
+            f"{tuple(like.shape)}; drawing on the RW conditioning alone"
+        )
+        return None
+
     def render(
         self,
         width: int | None = None,
@@ -1524,6 +2184,11 @@ class JitSynthesisSession:
                 f"render needs a finished phase A, the session is {self.stage!r}"
             )
         cfg = self.config
+        if self.teacher is not None:
+            # Belt and braces for a caller that renders straight after
+            # ``start_pre_evolve``: phase B must never share the card with CLIP.
+            self._note("stage B reached while CLIP was still loaded; releasing it first")
+            self._release_teacher()
         started = time.perf_counter()
         side_px = int(width if width is not None else cfg.width)
         side_h = int(height if height is not None else cfg.height)
@@ -1533,7 +2198,7 @@ class JitSynthesisSession:
         target = Path(out_png if out_png else cfg.out_png)
 
         loader = self.unet_loader or R.load_sdxl_unet_only
-        handle = loader(cfg.checkpoint, device=cfg.device, dtype=self.core_dtype)
+        handle = loader(cfg.checkpoint, device=self.device, dtype=self.core_dtype)
         spec = handle.spec
         if int(spec.ctx_dim) != int(cfg.prompt_dim):
             raise JitSynthesisError(
@@ -1545,7 +2210,9 @@ class JitSynthesisSession:
         if cfg.decode_vae:
             try:
                 vae_loader = self.vae_loader or R.load_sdxl_vae_only
-                vae = vae_loader(cfg.checkpoint, device=cfg.device, dtype=self.core_dtype)
+                vae = vae_loader(
+                    cfg.checkpoint, device=self.device, dtype=self.core_dtype
+                )
             except (R.RuntimeLoadError, OSError, RuntimeError) as exc:
                 self._note(f"VAE unavailable, the PNG will be the latent plane: {exc}")
                 vae = None
@@ -1559,10 +2226,22 @@ class JitSynthesisSession:
         pooled = out["pooled"]
         blend = float(self.teacher_blend)
         if blend > 0.0 and self.teacher_target is not None:
-            keep = 1.0 - blend
-            cond = keep * cond + blend * self.teacher_target[0].to(cond.dtype)
-            pooled = keep * pooled + blend * self.teacher_target[1].to(pooled.dtype)
-        uncond = (torch.zeros_like(cond), torch.zeros_like(pooled))
+            t_cond = self._fit_like(self.teacher_target[0], cond)
+            t_pooled = self._fit_like(self.teacher_target[1], pooled)
+            if t_cond is not None and t_pooled is not None:
+                cond = norm_preserving_blend(cond, t_cond, blend)
+                pooled = norm_preserving_blend(pooled, t_pooled, blend)
+        uncond_cond = torch.zeros_like(cond)
+        uncond_pooled = torch.zeros_like(pooled)
+        if self.neg_target is not None:
+            # The CFG push-away direction should be what CLIP actually says the
+            # negative prompt means, not a block of zeros, whenever a teacher
+            # turn was around to encode it.
+            n_cond = self._fit_like(self.neg_target[0], cond)
+            n_pooled = self._fit_like(self.neg_target[1], pooled)
+            if n_cond is not None and n_pooled is not None:
+                uncond_cond, uncond_pooled = n_cond, n_pooled
+        uncond = (uncond_cond, uncond_pooled)
 
         gen = torch.Generator()
         gen.manual_seed(_text_seed(f"{side_px}x{side_h}", salt="time_ids"))
@@ -1586,7 +2265,7 @@ class JitSynthesisSession:
             num_steps=n_steps,
             sampler=cfg.sampler,
             seed=turn_seed,
-            device=cfg.device,
+            device=self.device,
             dtype=self.core_dtype,
         )
         if vae is not None:
@@ -1627,25 +2306,48 @@ class JitSynthesisSession:
         return self.report()
 
     # ------------------------------------------------------------------ report
-    def _loss_span(self) -> tuple[float | None, float | None, float | None]:
-        """First / last accepted loss and how far it fell, in percent."""
-        seen = [
-            float(row["loss"])
-            for row in self.loss_curve
-            if row.get("refused", "") == "" and math.isfinite(float(row.get("loss", "nan")))
-        ]
-        if not seen:
-            return None, None, None
-        first, last = seen[0], seen[-1]
-        drop = None
-        if first > 0.0:
-            drop = round(100.0 * (first - last) / first, 3)
-        return round(first, 6), round(last, 6), drop
+    def _loss_span(self) -> dict[str, tuple[float | None, float | None, float | None]]:
+        """First / last loss and the fall, in percent, on one honest term.
+
+        ``row["loss"]`` is the weighted sum of CLIP distill + think distill +
+        router distill, and the think term only exists on the steps that already
+        had an ``h_post`` in hand.  A cross-stage progress number built on that
+        sum compares two different functions and can rise even while the
+        conditioning improves.  ``row["loss_clip"]`` is the CLIP distill term --
+        the only term present in every accepted step of both stages, and the
+        term that decides the picture -- so it is what ``loss_first`` /
+        ``loss_last`` are honestly measured on.  Refused steps do not count: a
+        refused step was rolled straight back, so its loss never described the
+        weights that survived to draw.
+        """
+
+        def pick(rows: Sequence[Mapping[str, Any]], key: str):
+            seen: list[float] = []
+            for row in rows:
+                value = _finite_or_none(row.get(key))
+                if row.get("refused", "") == "" and value is not None:
+                    seen.append(float(value))
+            if not seen:
+                return None, None, None
+            first, last = seen[0], seen[-1]
+            drop = round(100.0 * (first - last) / first, 3) if first > 0.0 else None
+            return round(first, 6), round(last, 6), drop
+
+        spans = {}
+        for stage in ("stage_a1", "stage_a2"):
+            spans[stage] = pick(
+                [row for row in self.loss_curve if row.get("stage") == stage], "loss_clip"
+            )
+        spans["whole"] = pick(self.loss_curve, "loss_clip")
+        return spans
 
     def report(self) -> dict[str, Any]:
         """The whole turn as one JSON-ready row, metrics the caller must see."""
         cfg = self.config
-        first, last, drop = self._loss_span()
+        span = self._loss_span()
+        first, last, drop = span["whole"]
+        a1_first, a1_last, a1_drop = span["stage_a1"]
+        a2_first, a2_last, a2_drop = span["stage_a2"]
         # A [T, N] tap is stored batched, so the shape summary is re-labelled with
         # the layout the vessel actually sent -- the caller wants to know its own
         # sequence survived, not what the bank padded it to.
@@ -1673,6 +2375,10 @@ class JitSynthesisSession:
         return {
             "mode": self.mode,
             "state": self.stage,
+            "device": self.device,
+            "device_requested": str(cfg.device),
+            "completed_turns": int(self.turn_index),
+            "blend_gate": dict(self.blend_gate),
             "clip_loaded": bool(self.clip_loaded),
             "clip_skipped": bool(self.clip_skipped),
             "clip_tensors_read": int(self.clip_tensors_read),
@@ -1706,6 +2412,13 @@ class JitSynthesisSession:
             "loss_first": first,
             "loss_last": last,
             "loss_drop_pct": drop,
+            "loss_first_a1": a1_first,
+            "loss_last_a1": a1_last,
+            "loss_drop_pct_a1": a1_drop,
+            "loss_first_a2": a2_first,
+            "loss_last_a2": a2_last,
+            "loss_drop_pct_a2": a2_drop,
+            "loss_span_basis": "clip_distill_term",
             "n_loss_rows": len(self.loss_curve),
             "stage_a1_error": self._a1_error,
             "png": self.png,
@@ -1729,13 +2442,21 @@ __all__ = [
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
     "DEFAULT_BOOTSTRAP_STEPS",
+    "DEFAULT_BLEND_CURVE",
     "DEFAULT_CLIP_WEIGHT",
     "DEFAULT_EVOLVE_STEPS",
     "DEFAULT_FINISH_STEPS",
     "DEFAULT_LR",
     "DEFAULT_MAX_GRAD_NORM",
+    "DEFAULT_QUALITY_EPS",
+    "DEFAULT_REPLAY_BATCH",
     "DEFAULT_ROUTER_OBSERVE_RATE",
     "DEFAULT_ROUTER_WEIGHT",
+    "DEFAULT_STAGE_A2_BUDGET_S",
+    "DEFAULT_STAGE_A2_MAX_STEPS",
+    "DEFAULT_STAGE_A2_QUALITY_PATIENCE",
+    "DEFAULT_STAGE_A2_TARGET_COS",
+    "DEVICE_AUTO",
     "DEFAULT_THINK_WEIGHT",
     "JOIN_TIMEOUT_S",
     "JitGuard",
@@ -1758,8 +2479,11 @@ __all__ = [
     "STATE_DIR_ENV",
     "ScenePair",
     "TEACHER_BACKENDS",
+    "TEACHER_AUTO",
+    "TEACHER_CLIP_DUAL",
     "TEACHER_CLIP_L",
     "TEACHER_OPEN_CLIP_G",
+    "TEACHER_SDXL_CKPT",
     "TEACHER_SYNTHETIC",
     "ExternalClipTeacher",
     "SyntheticCondTeacher",
@@ -1769,14 +2493,20 @@ __all__ = [
     "clip_grads_",
     "count_clip_tensors",
     "cuda_mem_mib",
+    "blend_for_turn",
     "non_finite_parameters",
     "normalize_hidden",
+    "norm_preserving_blend",
+    "normalize_blend_curve",
     "prompt_hash",
     "router_distill_loss",
     "row_form",
     "sequence_embedding",
     "sequence_shapes",
     "synthetic_tap",
+    "resolve_device",
+    "turn_blend_target",
+    "unit_rms",
     "teacher_blend_for",
     "think_distill_loss",
 ]

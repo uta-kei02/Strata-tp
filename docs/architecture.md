@@ -917,72 +917,115 @@ thinking**.  Three stages, so one RTX 5070 with ~8 GiB free after a Strata
 * **Cold clones, never the anchor (`cold_clone_rw.py`).**  The IQ3_S body of the
   base vessel stays read-only forever.  What this bank owns is a virtual clone of
   each rarely-firing slot (`(layer, expert_id)`), and each clone holds three
-  trainable parts: `AnchorRwAdapter` (`:282`, low-rank residual
+  trainable parts: `AnchorRwAdapter` (`:284`, low-rank residual
   `h~ = h_pre + alpha * up(down(h_pre))`, `up` zero-init and `alpha` starting at
   `0`, so an untrained clone is the **strict identity** -- proven by
-  `initial_identity:600`, not asserted), `RouterBiasAdapter` (`:315`, one
+  `initial_identity:631`, not asserted), `RouterBiasAdapter` (`:343`, one
   normalised semantic key per clone and a cosine bias, because a real router
   never sees a clone), and a per-clone `SdxlCondBridge` inside a
   `BidirectionalInterfaceLoRA` (section 5) that resamples the whole corrected
   sequence into `prompt_embeds [B, 77, 2048]` + `pooled [B, 1280]`.  One whole
-  bank is `save:731` -> exactly one `cold_clone.safetensors`, temp then
+  bank is `save:762` -> exactly one `cold_clone.safetensors`, temp then
   `os.replace`; a half-precision plane rides out as `float32` plus a dtype tag
-  (bf16 -> f32 is exact) and comes back as the tagged dtype (`load:773`).
+  (bf16 -> f32 is exact) and comes back as the tagged dtype (`load:804`).
 * **The tap is a sequence, not a vector.**  A prefill booster hands over the
-  token column, so `normalize_hidden:104` accepts `[N]`, `[1, N]`, `[T, N]` and
+  token column, so `normalize_hidden:106` accepts `[N]`, `[1, N]`, `[T, N]` and
   `[B, T, N]`, always normalising to `[B, T, N]` and handing **all** of `T` to
   the bridge (its latent queries do the `T -> 77` resample); only the router key
-  and the replay nearest neighbour pool (`sequence_embedding:155`, mean or
+  and the replay nearest neighbour pool (`sequence_embedding:157`, mean or
   attention-weighted, L2-normalised).  `anchor_dim` defaults to 2560 but is never
   assumed (`DEFAULT_ANCHOR_DIM:67`), and the layout the caller actually sent
-  survives into the report (`sequence_shapes:185` re-labelled by arrival,
-  `jit_synthesis.py:1649`).
+  survives into the report (`sequence_shapes:187` re-labelled by arrival,
+  `jit_synthesis.py:2356`).
 * **Three modes, decided before anything loads (`jit_replay.py`).**  One memory
   is `(h_pre, h_post, c_CLIP, p_CLIP, prompt_hash, cold_ids)` (`JitExperience:72`)
   in a fixed-capacity ring, persisted as one `jit_replay.safetensors`
-  (`save:362`, temp -> `os.replace`).  `decide:277` reads `nearest:267`:
+  (`save:384`, temp -> `os.replace`).  `decide:297` reads `nearest:287`:
   `bootstrap` (empty buffer -- train hard, 120 steps, plus the caller's seed
   prompts), `evolve` (`nearest_sim < 0.92` -- this turn mixed with 16..32
   remembered ones, 32 steps), `direct_clip_free` (a known scene *and* the last
   distill cosine at or above `0.88` -- **stage A is skipped whole, 0 s, CLIP is
   never opened**, and the render is 100 % RW conditioning).
-* **Stage A-1 runs beside the think (`jit_synthesis.py:1279`).**  The worker
+* **Stage A-1 runs beside the think (`jit_synthesis.py:1821`).**  The worker
   starts it the moment `h_pre` exists; it trains on the user instruction plus
   replay (bootstrap seeds on the first turn) in a background thread and re-checks
   the cancel / `h_post`-arrived event at every step boundary, so a think that
   finishes early cuts it off cleanly mid-loop (`notes: stage A-1 cut short at step
-  5 of 12`, measured).  `pre_running:1351` is what the worker's watcher polls, so
+  5 of 12`, measured).  `pre_running:1902` is what the worker's watcher polls, so
   stdin keeps answering `status` / `abort` while training holds the card.
-* **Stage A-2 finishes and hands the card back (`finish_evolve:1381`).**  The
+* **Stage A-2 finishes and hands the card back (`finish_evolve:1984`).**  The
   settled `h_post` and the final prompt get a light finishing pass (16 steps)
-  under `clip_distill_loss:198` (MSE + cosine on both `c` and `p`) and
-  `think_distill_loss:225` (reproduce the post-think reading of the scene from
-  the pre-think tap), with `router_distill_loss:900` opening the served clone's
+  under `clip_distill_loss:265` (MSE + cosine on both `c` and `p`) and
+  `think_distill_loss:303` (reproduce the post-think reading of the scene from
+  the pre-think tap), with `router_distill_loss:1349` opening the served clone's
   gate and leaving the others shut (one-hot BCE, not softmax -- "no clone fires"
   is a legal answer).  CLIP is then released **immediately**
-  (`_release_teacher:1366`: `del` + `gc.collect()` + `empty_cache`), the RW state
-  and the ring are persisted (`_persist:1446`), and the distill quality is
-  recorded.  `abort:1487` does the same release for a turn the vessel decided
+  (`_release_teacher:1917`: `del` + `gc.collect()` + `empty_cache`), the RW state
+  and the ring are persisted (`_persist:2059`), and the distill quality is
+  recorded.  `abort:2107` does the same release for a turn the vessel decided
   against (`draw: false`), writing nothing back.
-* **Stage B draws without CLIP (`render:1512`).**  Only the CLIP-free UNet loader
+* **Stage B draws without CLIP (`render:2172`).**  Only the CLIP-free UNet loader
   (`loaders/sdxl_runtime.py`, name-driven: `classify_component(name) == "unet"`,
   so the checkpoint's 587 CLIP tensors are never read) plus the VAE and the guest
   LoRA are loaded, and `sampler.py` denoises from the
-  clone's own conditioning (`bank.condition`, `:1557`) -- the session hands stage B
-  no teacher at all, which is why `clip_tensors_read_in_stage_b` (`:1610`) is `0`
-  and why `clip_tensors_read` (`:1374`, frozen when the teacher is released) stays a
-  phase-A-only count.  `count_clip_tensors:578` reports how many CLIP tensors the
+  clone's own conditioning (`bank.condition`, `:2224`) -- the session hands stage B
+  no teacher at all, which is why `clip_tensors_read_in_stage_b` (`:2289`) is `0`
+  and why `clip_tensors_read` (`:1925`, frozen when the teacher is released) stays a
+  phase-A-only count.  `count_clip_tensors:935` reports how many CLIP tensors the
   checkpoint holds in the first place, so the "read none of them" claim is auditable
   rather than hopeful.
-* **First-draft safety valve.**  `teacher_blend_for:243` mixes the remembered
-  CLIP target back into stage B by `cos(c_hat, c_clip)`: `0.0` at or above
-  `blend_high` (0.88) or whenever the mode is `direct_clip_free`, `1.0` below
-  `blend_low` (0.75), linear in between -- so a few extra steps improve the
-  picture smoothly instead of in one cliff.
-* **Commit 6 discipline, inherited whole.**  `resolve_core_dtype` bf16
-  auto-selection, a step refused the moment any gradient is non-finite, a
-  global-norm clip before the write, and a rollback that restores weights **and**
-  Adam moments (`JitGuard:318`, `non_finite_grads` in `loaders/sdxl_runtime.py`).
+* **The decay curve, and the floor that outranks it.**  `teacher_blend_for:340`
+  still maps a cosine onto a CLIP share -- `0.0` at or above `blend_high` (0.88),
+  `1.0` below `blend_low` (0.75), linear in between -- but the share stage B asks
+  for is now aimed per drawing: `DEFAULT_BLEND_CURVE` (`:117`) plans
+  `0.50 / 0.20 / 0.10 / 0.05 / 0.02 / 0.00` for draws 1..6+ (`turn_blend_target:419`)
+  and `blend_for_turn:436` lifts it back up whenever the measured conditioning
+  cannot carry the drop.  The floor is the **weaker** of `eval_cos` and
+  `eval_cos_pooled`, because stage B feeds the UNet both of them, and the whole
+  decision travels in the report (`blend_gate`: `curve_target`, `quality_floor`,
+  `governing_cos`, `raised_by_quality_gate`) so "never worse than CLIP" is
+  auditable rather than hopeful.  A `direct_clip_free` turn short-circuits the
+  curve at `0.0`.
+* **A blend that cannot thin the picture.**  `norm_preserving_blend:501`
+  interpolates the *direction* between the clone's conditioning and the remembered
+  CLIP target, then restores the magnitude to the same interpolation of the two
+  magnitudes.  A plain lerp shrinks every row at every interior ratio -- the washed
+  out, low-contrast draft that showed up on the card -- and the test measures the
+  shrink row by row.
+* **The teacher can be the real one.**  `src/xmoe_rw/clip_teacher.py` opens a real
+  SDXL `.safetensors` with `safe_open` and reads only
+  `conditioner.embedders.0.*` (CLIP-L) and `conditioner.embedders.1.*` (OpenCLIP
+  bigG), rebuilding both text towers in torch because the served venv carries no
+  `open_clip`; it returns SDXL conditioning exactly as the UNet wants it --
+  `prompt_embeds [1, 77, 2048]` from the concatenated penultimate hidden states,
+  `pooled [1, 1280]` as `ln_final(last block)[EOT] @ text_projection`.
+  `build_teacher:948` answers `teacher="auto"` from the file header
+  (`usable_checkpoint:861`), so real operation teaches from the CLIP that actually
+  lives in this checkpoint while `synthetic` stays the default the offline suite
+  trains against.
+* **One device decision per turn, and no silent CPU fallback.**
+  `resolve_device:367` resolves `device="auto"` -- now the config default -- once
+  per turn: the card when `torch.cuda.is_available()` answers, the CPU only when it
+  does not.  A device the caller *named* comes back as named, because the silent
+  `cuda -> cpu` downshift is what unfolded a 10 GiB FP32 UNet into 22 GiB of host
+  RAM and swapped the box into a 900 s timeout.  `dtype="auto"` is bf16 on a CUDA
+  device that reports `is_bf16_supported()` and fp32 on the CPU, the same policy as
+  the core dtype rule in section 14 (`loaders/sdxl_runtime.py:1356`), and stage A
+  closes the teacher (`_release_teacher:1917`, `del` + `gc.collect()` +
+  `empty_cache`) before stage B asks for a single UNet byte.
+* **Commit 6 discipline, inherited whole -- plus a quality channel.**
+  `resolve_core_dtype` bf16 auto-selection, a step refused the moment any gradient
+  is non-finite, a global-norm clip before the write, and a rollback that restores
+  weights **and** Adam moments (`JitGuard:606`, `non_finite_grads` in
+  `loaders/sdxl_runtime.py:2269`).  On top of that, stage A-2 now primes the bar
+  with the conditioning stage A-1 left behind (`prime_quality:655`) and rewinds any
+  numerically clean step that failed to move it (`check_quality:669`, weights and
+  moments together) -- the only way a huge-amplitude `h_post` (`[-103, +108]` on
+  the real 125B) stopped driving `eval_cos` from `-0.55` down to `-0.73`.  The
+  finish pass is bounded by wall clock and patience rather than a fixed step count
+  (`stage_a2_budget_s` 45 s, `stage_a2_target_cos` 0.90, `stage_a2_quality_patience`
+  3) and mixes `replay_batch` 4 older memories into each step, so draw six is not
+  trained on tonight's scene alone.
 * **The 5070 budget, measured offline** (CPU, synthetic teacher, 3 cold slots,
   one process per turn).  A-1 keeps training until the think closes, so its step
   count -- and therefore `eval_cos` and the blend it implies -- is a range, not a
@@ -997,6 +1040,15 @@ thinking**.  Three stages, so one RTX 5070 with ~8 GiB free after a Strata
   `refused_non_finite_grads = 0` / `rolled_back = 0` throughout -- the guard
   never had to fire, and one `cold_clone.safetensors` (576,644 B) plus one
   `jit_replay.safetensors` (33,456 B) came out of the turn.
+
+  Those two rows were measured before the span rule below, so read them on the old
+  weighted-sum basis: `loss_drop_pct` now means the fall of **one** term --
+  `row["loss_clip"]`, the CLIP distill term, the only term present in every
+  accepted step of both stages -- across **accepted** steps only (`_loss_span:2309`).
+  A refused step is rolled straight back, so its loss never described the model and
+  does not count; `loss_first_a1` / `loss_drop_pct_a1` and the A-2 pair are reported
+  per stage, and an A-2 whose every step was rewound honestly reports `null` instead
+  of an improvement nobody earned.
 
 **Worker protocol (`workers/jit_image_worker.py:309`, one process per turn).**
 `out/Strata` starts the worker and drives it over stdin / stdout, one JSON object
@@ -1025,8 +1077,15 @@ per line; `python -m xmoe_rw.workers.jit_image_worker --ndjson`, or
 * all lines go out through one lock (`_Emitter`), so a reply is never interleaved
   by the watcher thread.
 
-**Measured offline:** 570 tests OK on CPU (`CUDA_VISIBLE_DEVICES=""`), including
+**Measured offline:** 618 tests OK on CPU (`CUDA_VISIBLE_DEVICES=""`), including
 the identity / one-file round-trip / router-suppression suite
 (`tests/test_jit_cold_clone_and_replay.py`, 26), the two-stage session suite
-(`tests/test_jit_synthesis_session.py`, 11) and the NDJSON suite
-(`tests/test_jit_image_worker.py`, 25, real subprocess pipes).
+(`tests/test_jit_synthesis_session.py`, 11), the NDJSON suite
+(`tests/test_jit_image_worker.py`, 25, real subprocess pipes), the real-teacher suite
+(`tests/test_clip_teacher.py`, 19 -- a mini SDXL `.safetensors` whose
+`conditioner.embedders.0.*` and `conditioner.embedders.1.*` weights are opened
+straight out of the file, plus the header probe that decides `teacher = "auto"`), and
+the CLIP-free handover suite (`tests/test_jit_clip_free_curve.py`, 29: device `auto`,
+the teacher released between the two stages, the turn 1 .. 6 blend curve under the
+quality gate, the norm-preserving blend, and taps shaped like the vessel's own 125 B
+hidden states).

@@ -187,6 +187,8 @@ class JitReplayBuffer:
         self._rng.manual_seed(int(seed))
         self._last_eval_cos: float | None = None
         self._quality_streak = 0
+        #: completed drawing turns, the counter the CLIP-decay curve walks down
+        self._turns = 0
 
     # ---------------------------------------------------------------- collection
     def __len__(self) -> int:
@@ -195,6 +197,16 @@ class JitReplayBuffer:
     @property
     def evictions(self) -> int:
         return int(self._evictions)
+
+    @property
+    def turns(self) -> int:
+        """How many drawing turns this memory has already lived through."""
+        return int(self._turns)
+
+    def bump_turn(self) -> int:
+        """Record one finished turn, so the next one starts a step down the curve."""
+        self._turns += 1
+        return int(self._turns)
 
     def key_for(self, hidden: Any) -> torch.Tensor:
         """Unit-norm pooled key for any accepted tap layout (``[T, N]`` included)."""
@@ -234,12 +246,20 @@ class JitReplayBuffer:
         return [self._items[i] for i in order]
 
     def replay_batch(self, n: int | None = None) -> list[JitExperience]:
-        """16..32 remembered experiences for one ``evolve`` minibatch."""
+        """Remembered experiences for one ``evolve`` minibatch.
+
+        ``None`` draws the stock 16..32; an explicit count is honoured **exactly**
+        rather than clamped back up, because a caller that budgets four memories
+        for a light finish step means four -- inflating it to sixteen would
+        silently undo the memory decision that budget was made of.  ``sample``
+        already trims to whatever the ring actually holds.
+        """
         if n is None:
             want = min(REPLAY_BATCH_MAX, max(REPLAY_BATCH_MIN, self.capacity // 8))
-        else:
-            want = int(n)
-        want = max(REPLAY_BATCH_MIN, min(REPLAY_BATCH_MAX, want)) if want else want
+            return self.sample(want)
+        want = int(n)
+        if want <= 0:
+            return []
         return self.sample(want)
 
     # ------------------------------------------------------------------ quality
@@ -332,6 +352,7 @@ class JitReplayBuffer:
             "size": len(self._items),
             "capacity": self.capacity,
             "evictions": self._evictions,
+            "turns": self._turns,
             "key_dim": self.key_dim,
             "pool_mode": self.pool_mode,
             "skip_threshold": self.skip_threshold,
@@ -356,6 +377,7 @@ class JitReplayBuffer:
             "quality_threshold": self.quality_threshold,
             "last_eval_cos": self._last_eval_cos,
             "quality_streak": self._quality_streak,
+            "turns": self._turns,
             "rows": rows,
         }
 
@@ -419,6 +441,7 @@ class JitReplayBuffer:
         )
         buffer._last_eval_cos = blob.get("last_eval_cos")
         buffer._quality_streak = int(blob.get("quality_streak", 0) or 0)
+        buffer._turns = int(blob.get("turns", 0) or 0)
         for i, row in enumerate(rows):
             head = f"e{i:05d}."
             sub = {name[len(head):]: tensor for name, tensor in tensors.items()

@@ -7,9 +7,11 @@ pairs), each clone holding a trainable BF16 / FP16 delta plus the two
 adapters that make the delta useful for drawing:
 
 1. ``AnchorRwAdapter`` -- a low-rank residual on the anchor hidden stream:
-   ``h~ = h_pre + alpha * up(down(h_pre))``.  ``up`` is zero-initialised and
-   ``alpha`` starts at ``0``, so an untrained clone is the **strict identity**
-   (measured, not assumed -- see ``initial_identity``);
+   ``h~ = h_pre + alpha * up(down(h_pre))``.  ``alpha`` starts at ``0``, so an
+   untrained clone multiplies by a literal zero and is the **strict identity**
+   (measured, not assumed -- see ``initial_identity``).  ``up`` is drawn from
+   its own generator, because zero on *both* sides freezes the module -- see
+   the class docstring;
 2. ``RouterBiasAdapter`` -- a cosine router bias over one semantic key per
    clone.  A router never sees these clones (they are not real experts), so
    firing is driven here: unrelated topics keep every gate near zero, and the
@@ -282,20 +284,46 @@ class ColdSlot:
 class AnchorRwAdapter(torch.nn.Module):
     """``h~ = h + alpha * up(down(h))`` -- strict identity while ``alpha == 0``.
 
-    ``up`` is zero-initialised *and* the gate starts at zero: two independent
-    reasons for an untrained clone to be the identity, so a bug in one is
-    visible rather than silently absorbed.
+    Identity is carried by the gate alone, and that is deliberate.  Zeroing
+    ``up`` as well looks like belt-and-braces but silences both gradients at
+    once::
+
+        dL/dalpha = up(down(h)) . g   -> 0, because up is zero
+        dL/dup    = alpha * (g kron down(h)) -> 0, because alpha is zero
+
+    so a distilled clone never moves: measured on a finish step, ``loss_think``
+    sat on the *same* 3.1441 for every step and the RW delta stayed at exactly
+    zero, which is the quiet half of why a real 125B turn saw ``eval_cos`` walk
+    down from -0.55 to -0.73 instead of up.  A LoRA gate works the other way
+    round -- the scalar opens first, the matrices sharpen behind it -- which is
+    what ``SdxlCondBridge`` does and why *it* trains.  So ``up`` is drawn from
+    its own generator: the delta is still strictly zero while ``alpha == 0``,
+    and the first step already has something to grow.
     """
 
-    def __init__(self, dim: int, rank: int = DEFAULT_RANK, *, alpha: float = 0.0) -> None:
+    def __init__(
+        self,
+        dim: int,
+        rank: int = DEFAULT_RANK,
+        *,
+        alpha: float = 0.0,
+        seed: int = DEFAULT_SEED,
+    ) -> None:
         super().__init__()
         if dim <= 0 or rank <= 0:
             raise ValueError("dim and rank must be positive")
         self.dim = int(dim)
         self.rank = int(rank)
+        self.seed = int(seed)
         self.down = torch.nn.Linear(self.dim, self.rank, bias=False)
         self.up = torch.nn.Linear(self.rank, self.dim, bias=False)
-        torch.nn.init.zeros_(self.up.weight)
+        generator = torch.Generator()
+        generator.manual_seed(int(seed))
+        # ``nn.Linear``'s own spread, so the delta is a normal-sized residual
+        # rather than a knife-edge; a local generator keeps the draw identical
+        # whatever the global RNG was doing before this bank was built.
+        torch.nn.init.kaiming_uniform_(self.down.weight, a=math.sqrt(5), generator=generator)
+        torch.nn.init.kaiming_uniform_(self.up.weight, a=math.sqrt(5), generator=generator)
         self.alpha = torch.nn.Parameter(torch.tensor(float(alpha)))
 
     def delta(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -424,7 +452,10 @@ class ColdExpertCloneBank(torch.nn.Module):
         self._extra_meta = dict(extra_meta or {})
 
         self.anchor_rw = torch.nn.ModuleList(
-            AnchorRwAdapter(self.anchor_dim, self.rank, alpha=bridge_alpha) for _ in slots
+            AnchorRwAdapter(
+                self.anchor_dim, self.rank, alpha=bridge_alpha, seed=int(seed) + index
+            )
+            for index in range(len(slots))
         )
         self.interfaces = torch.nn.ModuleList(
             BidirectionalInterfaceLoRA(

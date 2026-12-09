@@ -197,6 +197,12 @@ because PyTorch device numbering does not always match `nvidia-smi` order.
   exactly what the vessel used to draw).  One turn writes back exactly two files --
   `cold_clone.safetensors` and `jit_replay.safetensors` -- through temp + `os.replace`,
   and an aborted turn writes nothing at all.
+- **CLIP-free is earned, never assumed.**  A blend curve hands the drawing over to the
+  RW slots turn by turn, but a quality gate holds the floor: a finish step that does
+  not beat the best accepted `eval_cos` / `eval_cos_pooled` is rewound, and a turn
+  whose cosine is still weak is raised *above* the curve instead of shipping a weaker
+  picture.  `teacher_blend = 0.0` with `clip_loaded = false` therefore happens only
+  once the clone measurably matches the teacher it stopped reading.
 
 Status: Phase 1 (offline skeleton) complete, plus the pre-Phase-2 design update
 (L2 protection lines, the zero-stall rule, the re-training-free fusion compressor,
@@ -235,6 +241,24 @@ and stage B renders with the checkpoint's 587 CLIP tensors left unread
 distill cosine is still weak.  Measured offline: `loss 2.44182 -> 0.26957`
 (`loss_drop_pct 88.96`), `eval_cos 0.8763` -> `teacher_blend 0.0286`,
 `overlapped_with_think = true`, `refused_non_finite_grads = 0`, **570 tests OK**.
+
+Commit 20 makes that handover survive the real card.  `device` now defaults to `auto`
+-- `cuda` with `bf16` when the driver answers, and a 10 GiB-class UNet is never
+silently unpacked as fp32 on the host again -- and the teacher may be the CLIP pair
+that already lives inside the checkpoint being drawn from: `clip_l` and OpenCLIP-bigG
+are read out of that same `.safetensors` (`teacher = "auto"`, falling back to the
+synthetic teacher only when the file carries no usable pair), and stage A unloads the
+teacher before stage B opens the UNet.  A per-turn blend curve
+(`0.50 / 0.20 / 0.10 / 0.05 / 0.02 / 0.00`) hands the sixth drawing to the RW slots
+alone, while a quality floor outranks the curve and a wall-clock budget
+(`stage_a2_budget_s = 45.0`, target `eval_cos 0.90`, `replay_batch = 4`) bounds the
+finish -- so CLIP-free is reached by measurement, not by calendar.  Two-sided RMS
+normalisation plus a target-RMS-relative MSE keeps the vessel's own taps (`h_pre`
+`std 1.1` clipped to `[-13, +10]`, `h_post` swinging `[-108, +108]`) from flipping
+sign: measured offline on that distribution `eval_cos 0.7416` /
+`eval_cos_pooled 0.9424` in 8 steps (loss `4.0 -> 1.150`) and `0.7615` / `0.9985` in
+40 (`4.0 -> 0.736`), with `refused_non_finite_grads = 0` and
+`refused_quality_regression = 3`, **618 tests OK**.
 
 The first real image is one command away in the next stopped-service window; see
 `docs/architecture.md` sections 8, 14, 16, 17, 18 and 19.
