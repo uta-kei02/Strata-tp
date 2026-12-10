@@ -1745,6 +1745,10 @@ def _blank_bg_row() -> dict[str, Any]:
         "reason": "",
         "elapsed_sec": 0.0,
         "recipe_sec": 0.0,
+        # how much of this pass the self-written lesson actually taught, and how
+        # often it had to step aside -- zero until a lesson is in play
+        "recipe_loss_steps": 0,
+        "recipe_loss_faults": 0,
         "eval_cos": None,
         "eval_cos_pooled": None,
         "fork_id": "",
@@ -1897,6 +1901,13 @@ class JitSynthesisSession:
         self._recipe_solved = False
         self._recipe_row: dict[str, Any] = {}
         self._recipe_snapshot: dict[str, Any] = {}
+        #: how many CLIP terms the self-written lesson actually scored, the faults
+        #: that made it step aside, and the counters as they stood when the current
+        #: background pass began -- the progress rows report from these
+        self._recipe_loss_steps = 0
+        self._recipe_loss_faults: list[str] = []
+        self._lesson_dropped: "distill_synth.RecipeHandle | None" = None
+        self._bg_lesson_baseline: tuple[int, int] = (0, 0)
         self._header_summary: dict[str, Any] | None = None
         #: the experts this turn watched the router fire, and the policy that
         #: decided which of them a fork may be grown from
@@ -2196,6 +2207,110 @@ class JitSynthesisSession:
         }
         return owned == {id(value) for value in params}
 
+    def _lesson_clip_loss(
+        self,
+        recipe: "distill_synth.RecipeHandle",
+        recipe_snapshot: "Mapping[str, Any] | None",
+        pred_cond: torch.Tensor,
+        target_cond: torch.Tensor,
+        pred_pooled: torch.Tensor,
+        target_pooled: torch.Tensor,
+        *,
+        stage: str,
+        step: int,
+    ) -> dict[str, Any]:
+        """One CLIP term from a self-written lesson, with a net under it.
+
+        The lesson was graded in a child against a shrunken scene; the tensors it
+        meets here are the real ones, so between two pictures it can still raise,
+        hand back a loss that sits off the gradient path, or go non-finite on a
+        step nobody foresaw.  ``require`` lets that through -- a run that insisted
+        on a self-written loss must say out loud that it broke.  ``auto`` retires
+        that page once, finishes the step on the built-in loss, and writes the
+        reason into ``notes`` and the recipe ledger: a learner running behind a
+        rendered picture has no one to catch an exception, so it may stop early
+        but it may not die quietly.
+
+        The referee stays separate either way.  :meth:`_bg_probe` scores the
+        graduation bar with the built-in cosine no matter whose loss was being
+        descended, so a lesson can never mark its own homework.
+        """
+        if self._lesson_dropped is recipe:
+            # Already retired: a bad page is not read twice, and every later step
+            # of this pass keeps learning on the built-in maths at the same rate.
+            return clip_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled)
+        strict = self.config.distill_mode_choice() == distill_synth.MODE_REQUIRE
+        try:
+            row = recipe.loss(
+                pred_cond,
+                target_cond,
+                pred_pooled,
+                target_pooled,
+                {
+                    "snapshot": dict(recipe_snapshot or {}),
+                    "plan": recipe.plan(),
+                    "stage": str(stage),
+                    "step": int(step),
+                },
+            )
+            if not bool(row["loss"].requires_grad):
+                raise distill_synth.DistillSynthError(
+                    "compute_distill_loss handed back a loss with no grad path"
+                )
+        except Exception as exc:
+            fault = f"{type(exc).__name__}: {exc}"
+            if strict:
+                self._record_lesson_fault(fault, stage=stage, step=step, fell_back=False)
+                raise
+            self._lesson_dropped = recipe
+            self._record_lesson_fault(fault, stage=stage, step=step, fell_back=True)
+            self._note(
+                f"stage {stage} set the self-written lesson aside at step {int(step)} "
+                f"and finished on the built-in loss: {fault}"
+            )
+            return clip_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled)
+        self._recipe_loss_steps += 1
+        self._record_lesson_progress()
+        return row
+
+    def _record_lesson_fault(
+        self, fault: str, *, stage: str, step: int, fell_back: bool
+    ) -> None:
+        """Bank why a lesson stopped teaching, where a reader can find it."""
+        entry = f"step {int(step)} of {stage}: {fault}"
+        entry += " -> built-in loss" if fell_back else " -> held to require"
+        if entry not in self._recipe_loss_faults:
+            self._recipe_loss_faults.append(entry)
+        self._record_lesson_progress()
+
+    def _record_lesson_progress(self) -> None:
+        """Which maths actually taught the fork, in keys that did not exist before.
+
+        ``loss_steps`` / ``loss_faults`` on the recipe ledger count the whole turn;
+        the two ``recipe_loss_*`` fields on the learner's progress row count only
+        the pass in flight, because a worker polls that row per request and wants
+        to know what *this* maturation did.  No existing key changed meaning.
+        """
+        faults = list(self._recipe_loss_faults)
+        if self._recipe_row:
+            self._recipe_row["loss_steps"] = int(self._recipe_loss_steps)
+            self._recipe_row["loss_faults"] = faults[:12]
+            if self._recipe_loss_steps and faults:
+                source = "recipe_then_builtin"
+            elif self._recipe_loss_steps:
+                source = "recipe"
+            elif faults:
+                source = "builtin_after_fault"
+            else:
+                source = "builtin"
+            self._recipe_row["loss_source"] = source
+        if self._bg_row.get("state") == "running":
+            steps_open, faults_open = self._bg_lesson_baseline
+            self._bg_row["recipe_loss_steps"] = max(
+                0, int(self._recipe_loss_steps) - int(steps_open)
+            )
+            self._bg_row["recipe_loss_faults"] = max(0, len(faults) - int(faults_open))
+
     def _train(
         self,
         steps: int,
@@ -2233,6 +2348,13 @@ class JitSynthesisSession:
         second moments at every chunk edge, and that amnesia is what made
         ``cos_cond`` swing +0.55 / -0.37 instead of climbing.  Omitted -- every
         inline stage -- the step machinery is built here exactly as before.
+
+        ``recipe`` is a self-written lesson, and it replaces only the CLIP term --
+        the think and router terms stay built-in, so a lesson cannot quietly drop
+        a whole objective.  It is graded through :meth:`_lesson_clip_loss`, which
+        retires a lesson that breaks mid-run when the mode is ``auto`` and lets it
+        raise when the mode is ``require``.  Omitted, as every inline stage does,
+        and the maths here is the built-in one byte for byte.
         """
         cfg = self.config
         if int(steps) <= 0 or not pairs:
@@ -2309,17 +2431,15 @@ class JitSynthesisSession:
                         # A self-written lesson replaces only the CLIP term; the
                         # think and router terms stay built-in, so a lesson can
                         # never quietly drop a whole objective.
-                        clip_row = recipe.loss(
+                        clip_row = self._lesson_clip_loss(
+                            recipe,
+                            recipe_snapshot,
                             out["prompt_embeds"],
                             pair.cond,
                             out["pooled"],
                             pair.pooled,
-                            {
-                                "snapshot": dict(recipe_snapshot or {}),
-                                "plan": recipe.plan(),
-                                "stage": str(stage),
-                                "step": int(step),
-                            },
+                            stage=stage,
+                            step=step,
                         )
                     else:
                         clip_row = clip_distill_loss(
@@ -3029,6 +3149,13 @@ class JitSynthesisSession:
         what made ``cos_cond`` oscillate (measured +0.55 then -0.37) instead of
         climbing to the graduation bar.
 
+        The lesson is handed into every chunk as well: a self-written
+        ``compute_distill_loss`` that was only ever asked for a plan and a
+        diagnosis never actually taught a single step, which is what the real box
+        measured (8 steps to ``budget``, and the maths was still the built-in one).
+        A lesson that lies mid-run is retired once and the pass continues on the
+        built-in loss -- see :meth:`_lesson_clip_loss`.
+
         The rate is held at :meth:`_bg_learn_rate`, i.e. at most
         :data:`DEFAULT_BG_LEARN_RATE`, for the same reason: one calm walk beats
         a hot one that overshoots the bar every few dozen steps.
@@ -3042,6 +3169,12 @@ class JitSynthesisSession:
         cfg = self.config
         row = self._bg_row
         opened = time.perf_counter()
+        # the progress row answers "what did *this* pass teach", so the turn-wide
+        # lesson counters are banked here and reported as a delta
+        self._bg_lesson_baseline = (
+            int(self._recipe_loss_steps),
+            len(self._recipe_loss_faults),
+        )
         setup_sec = 0.0
         optimizer: "torch.optim.Adam | None" = None
         guard: "JitGuard | None" = None
@@ -3132,6 +3265,8 @@ class JitSynthesisSession:
                         or self._bg_stop.is_set(),
                         optimizer=optimizer,
                         guard=guard,
+                        recipe=recipe,
+                        recipe_snapshot=snapshot,
                     )
                     row["steps"] = int(row["steps"]) + len(rows)
                     row["chunks"] = int(row["chunks"]) + 1
