@@ -391,8 +391,10 @@ class TruncatedAnswerRepairTest(StateDirCase):
         row = answer["row"]
         self.assertTrue(bool(row["used"]), msg=str(row))
         self.assertEqual("lint", str(row["attempts"][1]["stage"]), msg=str(row["attempts"]))
-        self.assertEqual(A.TRUNCATION_NOTE, row["attempts"][1]["errors"][0],
-                         msg=str(row["attempts"]))
+        # a lesson is told to answer shorter, not merely to answer again
+        self.assertTrue(str(row["attempts"][1]["errors"][0]).startswith(A.TRUNCATION_NOTE),
+                        msg=str(row["attempts"]))
+        self.assertIn("100", str(row["attempts"][1]["errors"][0]), msg=str(row["attempts"]))
         written = sorted((tmp / DS.RECIPE_DIR_NAME).glob(f"*/{DS.RECIPE_FILE}"))
         self.assertTrue(written, msg=str(sorted(tmp.glob("*"))))
 

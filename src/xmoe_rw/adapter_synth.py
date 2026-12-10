@@ -78,6 +78,40 @@ DEFAULT_LLM_TIMEOUT_S = 120.0
 DEFAULT_LLM_MAX_TOKENS = 4096
 DEFAULT_LLM_TEMPERATURE = 0.2
 
+#: An alpha-bar table that stops near 1.0 never denoised anything.  On the real
+#: 8002 box a 125B answer computed ``1 - beta`` for 20 steps and padded the
+#: remaining 980 with ``0.988``: the table never fell towards zero, the picture
+#: came back a pure mosaic, and the verifier still passed it because the head
+#: sat above the tail and every value was in range.  What that gate was missing
+#: is model-free -- the terminus, the decay, the level count, and the fact that
+#: a cumulative table belongs to the diffusion rather than to ``num_steps``.
+#: Nothing below names a checkpoint, a beta ramp or a reference constant: the
+#: model that writes the table is the one that decided the numbers, so the
+#: grader only asks whether the table could denoise *anything*.
+TAIL_ABSOLUTE_CAP = 0.05
+#: how long a table must be before its terminus is held to
+#: ``TAIL_ABSOLUTE_CAP``; a short table cannot destroy the signal by definition,
+#: so the bar walks up as the table gets shorter and stops being asked at all
+#: below the last rung.
+TAIL_LADDER: Tuple[Tuple[int, float], ...] = (
+    (256, 0.05),
+    (128, 0.15),
+    (64, 0.35),
+    (32, 0.60),
+)
+#: how many entries of the back half must still be moving, and how far
+FLAT_TAIL_MIN_SAMPLES = 16
+FLAT_TAIL_MIN_RATIO = 0.995
+#: a table of N steps should not collapse into fewer levels than N / this
+DISTINCT_MIN_DIVISOR = 100
+DISTINCT_MIN_FLOOR = 8
+DISTINCT_MIN_STEPS = 32
+#: two calls with the same ``total_timesteps`` are the same table
+STEP_INVARIANCE_TOLERANCE = 1e-6
+#: the second ``num_steps`` the isolated check compares, to catch a table that
+#: was built for the sampler instead of for the diffusion
+SCHEDULE_ALT_NUM_STEPS = 50
+
 #: How much of the answer the reasoning phase may spend.  On the real 8002 box
 #: the 8-bit vessel spent 3,072 of its 4,096 tokens thinking and answered with
 #: ``finish_reason: "length"`` and a python file cut in half -- every retry, both
@@ -301,27 +335,44 @@ The file must contain exactly these top-level names and no import side effects:
       # value_range ("tanh" or "01").
 
   def make_schedule(num_steps, total_timesteps=1000):
-      # return the alpha-bar table: a list of exactly total_timesteps floats,
-      # every value finite and 0 < value <= 1, non-increasing as the index grows.
-      # For SDXL/DDPM this is linspace(sqrt(0.00085), sqrt(0.012), n) ** 2
-      # passed through alphas_cumprod.
+      # return the diffusion's cumulative signal-retention table: a list of
+      # exactly total_timesteps floats, every value finite with 0 < value <= 1,
+      # non-increasing as the index grows.
+      # It is a RUNNING PRODUCT over the whole diffusion, e.g.
+      # alpha[t] = product of (1 - beta[i]) for every i <= t, with one beta for
+      # every index from 0 to total_timesteps - 1. Never hand back one single
+      # (1 - beta) per step, never hand back num_steps entries, and never fill
+      # out the rest of the table by repeating one value: num_steps only says how
+      # many entries a sampler will visit, so two calls differing only in
+      # num_steps must return the identical list.
+      # Which beta ramp belongs to this checkpoint is yours to read out of the
+      # portrait above -- nothing here tells you its shape or its endpoints. The
+      # deeper the table, the closer its last entry must come to zero, because a
+      # terminus still sitting near 1 leaves the noise in the picture.
 
   def build_extra_cond(width, height, pooled):
       # pooled is a torch.Tensor of shape [1, pooled_dim] on some device/dtype.
-      # return dict[str, torch.Tensor]. Keys become the UNet "added_cond_kwargs",
-      # so include "text_embeds" (= pooled, or a faithful transform of it) and,
-      # for an SDXL-class model, "time_ids": either the six raw pixel numbers as
-      # [[height, width, 0, 0, height, width]] or an already-projected row.
+      # return dict[str, torch.Tensor]. The keys are handed to the model as its
+      # extra conditioning, so name and shape them from the portrait: an
+      # ADM / class-conditional model wants its pooled conditioning under
+      # "text_embeds" and its size conditioning under "time_ids", and whether
+      # time_ids holds raw pixel numbers, an already-projected row, or something
+      # else is again your call, read off the tensor names and shapes.
       # Every tensor must be on pooled.device with pooled.dtype.
 
   def normalize_latent_for_vae(latents, scaling_factor):
       # return the latents the VAE decoder expects, same shape, finite.
-      # SDXL decodes latents / scaling_factor.
+      # Whether the decoder consumes latents * scaling_factor or
+      # latents / scaling_factor depends on this checkpoint; decide it from the
+      # portrait and say so in one line of code.
 
 Rules: python 3 only; no string formatting of the answer; import at most
 math, typing, torch, numpy and xmoe_rw helpers; never use open, exec, eval,
 compile, __import__, getattr, setattr, type, super or any dunder attribute;
 no prints; answer with the python file and nothing else.
+The header portrait above is the only thing you know about this checkpoint: the
+architecture, every dimension and every constant must be inferred from it, so
+never copy a number in from a model you happen to have memorised.
 """
 
 
@@ -683,8 +734,155 @@ def lint_adapter(source: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# 3a-bis. the alpha-bar gate: in range is not the same as denoised
+# --------------------------------------------------------------------------- #
+def tail_ceiling(total_timesteps: int) -> float:
+    """The highest alpha-bar a table of this length may stop at.
+
+    Only the depth of the table counts.  A diffusion long enough to be worth
+    running has to end where the signal is gone, so from 256 entries up the
+    terminus may sit no higher than :data:`TAIL_ABSOLUTE_CAP`.  A short table
+    cannot destroy the signal by definition, so the bar walks up the ladder as
+    the table shrinks and below its last rung no absolute terminus is asked for
+    at all.  No checkpoint, beta ramp or reference number appears here: the
+    model that wrote the table chose those, and the grader is not allowed to
+    grade an answer it was not supposed to know.
+    """
+    steps = max(1, int(total_timesteps))
+    for floor, ceiling in TAIL_LADDER:
+        if steps >= floor:
+            return ceiling
+    return 1.0
+
+
+def schedule_problems(values: Sequence[float],
+                      total_timesteps: int = DEFAULT_TOTAL_TIMESTEPS) -> List[str]:
+    """Grade an alpha-bar table beyond "in range and not rising".
+
+    Empty means the table could actually drive a diffusion.  The four rules are
+    the four ways the real box learned otherwise, and every one of them is
+    model-free: the wrong length, a terminus far above zero (a padded tail), a
+    back half that stopped decaying, and a table with a handful of distinct
+    levels stretched over a thousand steps.
+    """
+    try:
+        numbers = [float(item) for item in values]
+    except (TypeError, ValueError):
+        return ["the schedule is not a list of numbers"]
+    if not numbers:
+        return ["the schedule is empty"]
+
+    steps = max(1, int(total_timesteps))
+    problems: List[str] = []
+    if len(numbers) != steps:
+        problems.append(
+            f"the table is {len(numbers)} entries long; it must be exactly "
+            f"total_timesteps = {steps} entries, one cumulative value per step of "
+            "the diffusion"
+        )
+    ceiling = tail_ceiling(steps)
+    tail = numbers[-1]
+    if tail > ceiling:
+        problems.append(
+            f"alphas_cumprod[-1] = {tail:.6f} leaves the noise in the picture: a "
+            f"cumulative table {steps} entries long must keep falling to its very "
+            f"last entry and may stop no higher than {ceiling:.6f}. Build one beta "
+            "for every index up to total_timesteps and carry the running product -- "
+            "do not compute num_steps values and pad the rest with a constant."
+        )
+
+    back = numbers[len(numbers) // 2:]
+    if len(back) >= FLAT_TAIL_MIN_SAMPLES:
+        back_levels = {round(item, 10) for item in back}
+        if len(back_levels) < 2:
+            problems.append(
+                f"the back half of the table is frozen at {back[0]!r}: alpha-bar must "
+                "keep falling to the last step, so the table cannot be topped up with "
+                "one repeated value"
+            )
+        elif back[-1] >= back[0] * FLAT_TAIL_MIN_RATIO:
+            problems.append(
+                f"the back half barely decays ({back[0]!r} -> {back[-1]!r}): "
+                "alphas_cumprod must fall the whole way down, not level off early"
+            )
+
+    if len(numbers) >= DISTINCT_MIN_STEPS:
+        levels = {round(item, 10) for item in numbers}
+        needed = max(DISTINCT_MIN_FLOOR, len(numbers) // DISTINCT_MIN_DIVISOR)
+        if len(levels) < needed:
+            problems.append(
+                f"only {len(levels)} distinct values across {len(numbers)} steps: a "
+                f"per-step table needs at least {needed} levels"
+            )
+    return problems
+
+
+def schedule_invariance_problems(primary: Sequence[float],
+                                 alt: Sequence[float]) -> List[str]:
+    """Refuse a table that moves when only ``num_steps`` moved.
+
+    ``alphas_cumprod`` is a property of the diffusion, not of the sampler:
+    ``num_steps`` says how many of its entries will be visited.  The 8002 answer
+    returned 20 real values padded one way for ``num_steps=20`` and 50 padded
+    another way for ``num_steps=50``, which is the tail bug seen from the side.
+    """
+    try:
+        left = [float(item) for item in primary]
+        right = [float(item) for item in alt]
+    except (TypeError, ValueError):
+        return ["the schedule is not a list of numbers"]
+    if len(left) != len(right):
+        return [
+            f"the table changed length with num_steps: {len(left)} against {len(right)}; "
+            "it must always be total_timesteps long"
+        ]
+    for index, (first, second) in enumerate(zip(left, right)):
+        if abs(first - second) > STEP_INVARIANCE_TOLERANCE:
+            return [
+                f"the table depends on num_steps: entry {index} is {first!r} in one call "
+                f"and {second!r} in the other. alphas_cumprod is built over "
+                "total_timesteps and must be identical whatever num_steps says."
+            ]
+    return []
+
+
+def _schedule_numbers(fn: Callable[..., Any], num_steps: int,
+                      total_timesteps: int) -> List[float]:
+    """Call ``make_schedule`` the way the runtime will, and flatten the answer."""
+    try:
+        table = fn(int(num_steps), int(total_timesteps))
+    except TypeError:
+        table = fn(int(num_steps))
+    return [float(item) for item in table]
+
+
+def cached_schedule_complaint(path: str | Path,
+                              total_timesteps: int = DEFAULT_TOTAL_TIMESTEPS) -> str:
+    """Re-grade a cached adapter's table, so old leniency does not live forever.
+
+    A cached file was accepted by the rules that were current when it was
+    written; a cached mosaic tail from before this gate existed would otherwise
+    be replayed on every turn for free.  A probe that cannot run is no complaint
+    -- losing a working cache to a hiccup is worse than keeping it.
+    """
+    try:
+        hooks = load_adapter_module(path)
+        make_schedule = hooks.get("make_schedule")
+        if not callable(make_schedule):
+            return ""
+        primary = _schedule_numbers(make_schedule, 4, total_timesteps)
+        problems = list(schedule_problems(primary, total_timesteps))
+        problems += schedule_invariance_problems(
+            primary, _schedule_numbers(make_schedule, SCHEDULE_ALT_NUM_STEPS, total_timesteps))
+    except Exception:
+        return ""
+    return "; ".join(problem[:400] for problem in problems[:3])
+
+
+# --------------------------------------------------------------------------- #
 # 3b. the dynamic gate: a separate interpreter, no CUDA, a timeout
 # --------------------------------------------------------------------------- #
+
 _HARNESS = r'''
 import io
 import json
@@ -715,6 +913,14 @@ try:
 except Exception:
     check("torch", False, traceback.format_exc())
     torch = None
+
+try:
+    from xmoe_rw.adapter_synth import schedule_problems as grade_alpha_bar
+    from xmoe_rw.adapter_synth import schedule_invariance_problems as grade_step_invariance
+except Exception:
+    grade_alpha_bar = None
+    grade_step_invariance = None
+    check("schedule_grader", False, traceback.format_exc())
 
 ns = {"__name__": "xmoe_generated_adapter", "__file__": adapter_path}
 module = None
@@ -808,6 +1014,29 @@ if module is not None:
                 if values:
                     check("schedule_head_tail", values[0] > values[-1],
                           "head " + repr(values[0]) + " tail " + repr(values[-1]))
+                    # in range and falling is not the same as denoising: the same
+                    # grader the parent uses, run inside the child so a table that
+                    # never reaches zero -- or that changes with num_steps -- costs a
+                    # repair round instead of a mosaic picture on the real box.
+                    try:
+                        extra = grade_alpha_bar(values, int(spec["total_timesteps"]))
+                    except Exception:
+                        extra = ["the decay grader could not run: " + traceback.format_exc()]
+                    check("schedule_tail", not extra, "; ".join(str(item) for item in extra))
+                    try:
+                        alt_steps = int(spec.get("alt_num_steps", 50))
+                        try:
+                            alt_table = call(ns["make_schedule"], alt_steps,
+                                             spec["total_timesteps"])
+                        except TypeError:
+                            alt_table = call(ns["make_schedule"], alt_steps)
+                        alt_values = [float(item) for item in alt_table]
+                        drift = grade_step_invariance(values, alt_values)
+                    except Exception:
+                        drift = ["a second make_schedule call raised: "
+                                 + traceback.format_exc()]
+                    check("schedule_invariance", not drift,
+                          "; ".join(str(item) for item in drift))
 
         pooled_dim = int(describe.get("pooled_dim") or spec["pooled_dim"])
         time_ids_dim = int(describe.get("time_ids_dim") or 0)
@@ -932,6 +1161,8 @@ def run_isolated_checks(
             "value_ranges": list(VALUE_RANGES),
             "total_timesteps": int(total_timesteps),
             "num_steps": int(num_steps),
+            "alt_num_steps": int(SCHEDULE_ALT_NUM_STEPS)
+            if int(num_steps) != int(SCHEDULE_ALT_NUM_STEPS) else 20,
             "width": int(width),
             "height": int(height),
             "pooled_dim": int(pooled_dim),
@@ -1376,6 +1607,16 @@ def solve_adapter(
     row["fingerprint"] = fingerprint
 
     cached = read_cached_adapter(state_dir, fingerprint)
+    if cached["ok"]:
+        # a cache was accepted by the rules of the day it was written.  The real
+        # box still holds a mosaic table that passed the old lenient grade, so a
+        # cached file is re-graded here and dropped -- at the cost of one LLM
+        # round, not another ten turns of bad pictures.
+        stale = cached_schedule_complaint(cached["path"], total_timesteps)
+        if stale:
+            cached = dict(cached)
+            cached["ok"] = False
+            cached["reason"] = "the cached schedule no longer passes the decay gate: " + stale
     row["attempts"].append(
         _attempt_row(
             -1,
@@ -1527,15 +1768,19 @@ __all__ = [
     "OPTIONAL_HOOKS",
     "REQUIRED_DESCRIBE_KEYS",
     "REQUIRED_HOOKS",
+    "SCHEDULE_ALT_NUM_STEPS",
     "SOURCE_BUILTIN",
     "SOURCE_CACHE",
     "SOURCE_SYNTHESIZED",
+    "TAIL_ABSOLUTE_CAP",
+    "TAIL_LADDER",
     "TRUNCATION_NOTE",
     "VALUE_RANGES",
     "build_messages",
     "cache_dir_for",
     "cache_paths",
     "checkpoint_fingerprint",
+    "cached_schedule_complaint",
     "commit_adapter",
     "default_llm_fn",
     "extract_python_code",
@@ -1547,7 +1792,10 @@ __all__ = [
     "read_cached_adapter",
     "resolve_thinking_budget",
     "run_isolated_checks",
+    "schedule_invariance_problems",
+    "schedule_problems",
     "solve_adapter",
     "summary_digest",
+    "tail_ceiling",
     "synthesize_adapter",
 ]

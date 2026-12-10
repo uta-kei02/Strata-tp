@@ -653,7 +653,9 @@ top-level names and no import side effects:
       # OPTIONAL. bank is an nn.Module with trainable_parameters(); adjust it in
       # place so the first step starts aligned (e.g. match the projection's
       # output scale to target_cond). Return a stats dict or None. Derive every
-      # dimension from the handed tensors, never from the snapshot.
+      # dimension from the handed tensors, never from the snapshot. An empty
+      # dict is a complete and welcome answer -- if you do align a scale, keep it
+      # under ten lines.
 
   def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
       # REQUIRED. pred_* carry grad, target_* do not. Return a dict with:
@@ -675,7 +677,22 @@ Rules: python 3 only; import at most math, typing, torch, numpy and xmoe_rw
 helpers; never use open, exec, eval, compile, __import__, getattr, setattr, type,
 super or any dunder attribute; no prints; never touch a file, a socket or a
 subprocess; answer with the python file and nothing else.
+
+Size: the whole file must land between 80 and 140 lines. Write the four contract
+functions and nothing else -- no docstrings, no long comments, no unused helpers,
+no defensive branches for cases you do not exercise. A lesson that runs to four
+hundred lines is not a better lesson, it is an answer that ran out of tokens.
 """
+
+#: The lesson equivalent of the adapter truncation note.  On the real 8002 box
+#: every 125B answer ran to 394-433 lines and stopped with
+#: ``finish_reason: "length"``, four rounds in a row -- the natural reply to a
+#: cut-off file is a longer one unless the repair says "shorter".
+RECIPE_TRUNCATION_NOTE = (
+    adapter_synth.TRUNCATION_NOTE
+    + "; a distillation lesson is not an essay: finish it in at most 100 lines, "
+    "so write the four contract functions as plainly and as briefly as you can"
+)
 
 
 def build_recipe_messages(
@@ -689,7 +706,8 @@ def build_recipe_messages(
         "You write small, defensive python distillation recipes for neural "
         "bridges. You know the maths of LoRA, Perceiver cross-attention, "
         "RMSNorm, cosine and Adam. You answer with one complete python file "
-        "and nothing else."
+        "and nothing else. One file means 80 to 140 lines: you are paid for the "
+        "maths, never for the length."
     )
     page = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     blocks = [
@@ -704,7 +722,7 @@ def build_recipe_messages(
             "",
             f"The previous lesson (round {int(round_index)}) was refused. Fix exactly this:",
             "\n".join(f"- {note[:700]}" for note in notes[:12]),
-            "Return the whole corrected file again.",
+            "Return the whole corrected file again, in at most 140 lines.",
         ]
     return [
         {"role": "system", "content": system},
@@ -1924,7 +1942,7 @@ def solve_recipe(
         if not lint["ok"]:
             errors = list(lint["errors"])
             if cut:
-                errors.insert(0, adapter_synth.TRUNCATION_NOTE)
+                errors.insert(0, RECIPE_TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "lint", errors))
             continue
         verdict = run_recipe_isolated_checks(
@@ -1940,7 +1958,7 @@ def solve_recipe(
         if not verdict["ok"]:
             errors = list(verdict["errors"]) or ["the isolated lesson refused this recipe"]
             if cut:
-                errors.insert(0, adapter_synth.TRUNCATION_NOTE)
+                errors.insert(0, RECIPE_TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "isolated", errors))
             continue
         paths = commit_recipe(
@@ -2026,6 +2044,7 @@ __all__ = [
     "PROBE_TOKENS",
     "RECIPE_API_VERSION",
     "RECIPE_CONTRACT",
+    "RECIPE_TRUNCATION_NOTE",
     "RECIPE_DIR_NAME",
     "RECIPE_FILE",
     "REQUIRED_RECIPE_HOOKS",

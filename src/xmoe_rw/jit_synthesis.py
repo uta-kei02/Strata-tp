@@ -254,7 +254,10 @@ DEFAULT_DISTILL_MAX_REPAIRS = int(distill_synth.DEFAULT_MAX_REPAIR_ROUNDS)
 #: has to grow to carry it.
 BG_L2_WAIT_MAX_ENV = "XMOE_RW_BG_L2_WAIT_MAX_S"
 BG_L2_WAIT_POLL_ENV = "XMOE_RW_BG_L2_WAIT_POLL_S"
-DEFAULT_BG_L2_WAIT_MAX_S = 10.0
+#: measured on 8002: ``l2_promote`` itself takes 7.3 s, and while it runs the
+#: server answers late -- an earlier 10 s ceiling was fine, but it only holds if
+#: a quiet socket is read as "still promoting" rather than "nothing to wait for".
+DEFAULT_BG_L2_WAIT_MAX_S = 15.0
 DEFAULT_BG_L2_WAIT_POLL_S = 0.25
 #: the ledger read is a poll, not a request: it must never look like real traffic
 BG_L2_STATUS_TIMEOUT_S = 2.0
@@ -2937,11 +2940,20 @@ class JitSynthesisSession:
         Returns a small observation row (``outcome`` / ``waited_ms`` / ``states``)
         and can never raise: the wait is a courtesy to the engine, not a
         precondition, so anything unexpected lets the lesson start at once.
+
+        ``states`` records every ledger answer that actually arrived and
+        ``blips`` counts the reads that did not.  A server that never answered at
+        all -- a 404, or an endpoint that is not a Strata engine -- is no reason to
+        hold still.  A server that answered once and then went quiet is a different
+        animal: on 8002 the promote that follows a demoted reading takes 7.3 s, and
+        during those seconds its socket starves, so the first unread read after a
+        real state is waited out rather than called "nothing to wait for".
         """
         row: dict[str, Any] = {
             "outcome": "",
             "waited_ms": 0.0,
             "states": [],
+            "blips": 0,
             "max_s": 0.0,
             "reason": "",
         }
@@ -2965,10 +2977,25 @@ class JitSynthesisSession:
             while True:
                 info = self._l2_ledger_row(base)
                 if not info.get("reachable"):
-                    row["outcome"] = "not_waiting"
-                    row["reason"] = str(info.get("reason") or "")
-                    row["waited_ms"] = round((time.monotonic() - started) * 1000.0, 3)
-                    return row
+                    if not row["states"]:
+                        # nobody was ever home: one read is enough to know there is
+                        # no promote to dodge, exactly as before.
+                        row["outcome"] = "not_waiting"
+                        row["reason"] = str(info.get("reason") or "")
+                        row["waited_ms"] = round((time.monotonic() - started) * 1000.0, 3)
+                        return row
+                    left = ceiling - (time.monotonic() - started)
+                    row["blips"] = int(row["blips"]) + 1
+                    if left <= 0.0:
+                        row["outcome"] = "timeout"
+                        row["reason"] = (
+                            f"the ledger went quiet after {str(row['states'][-1])!r} "
+                            f"({int(row['blips'])} unread reads inside {ceiling}s)"
+                        )
+                        row["waited_ms"] = round((time.monotonic() - started) * 1000.0, 3)
+                        return row
+                    time.sleep(min(step, left))
+                    continue
                 state = str(info.get("state") or "")
                 row["states"].append(state)
                 if state == L2_STATE_ACTIVE:
