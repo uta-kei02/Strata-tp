@@ -82,6 +82,8 @@ from .l2_fork_pool import (
     L2ForkPool,
     L2ForkPoolError,
     key_from_tap,
+    normalize_fork_policy,
+    normalize_origin_tier,
 )
 
 DEFAULT_LINGUISTIC_LR = 2e-3
@@ -717,6 +719,10 @@ def build_meta_map(
                     "proficiency": proficiency(record),
                     "steps": int(record.steps),
                     "idle_turns": int(pool.turn) - int(record.last_used_turn),
+                    "fork_policy": normalize_fork_policy(record.fork_policy),
+                    "origin_tier": normalize_origin_tier(record.origin_tier),
+                    "fire_count": int(record.fire_count),
+                    "router_weight": float(record.router_weight),
                     "action": recommend_action(
                         sim, record,
                         activate_cos=activate_cos, mature_cos=mature_cos, bypass_floor=bypass_floor,

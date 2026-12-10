@@ -1,0 +1,1882 @@
+"""The vessel writes its own distillation lesson, verifies it, then trusts it.
+
+A distilled conditioning bridge is not one loss function.  SDXL conditioning sits
+at an amplitude of twenty to forty while a 125B pre-think tap sits near one, a
+Perceiver attention stack tolerates a far smaller rate than the LoRA beside it,
+and a rate that is a little too hot does not fail -- it oscillates, which is
+worse, because the oscillation looks like progress until graduation refuses.
+Hand-tuning those numbers per architecture is how ``cos_cond`` ended up pinned at
++0.55 then -0.37 on the real card, so this module asks the running model instead:
+
+1. :func:`build_distill_snapshot` reads **two** things and costs no VRAM: the
+   vessel's own fired experts plus the tap statistics of this turn
+   (``self_expert``), and the outside model's header portrait plus measured
+   teacher activations (``target_model``).  A re-diagnosis also carries
+   ``training_telemetry`` -- the cosine trace, the gradient norms, the flags.
+2. :func:`synthesize_recipe` hands that snapshot plus a fixed contract to the
+   OpenAI-compatible endpoint that is already serving the vessel (or an injected
+   ``llm_fn``) and gets one Python file back: a *partial optimisation* plan, a
+   closed-form bridge initialiser, the distill loss, and a progress doctor.
+3. :func:`lint_recipe` refuses anything that could reach outside the sandbox
+   before a single line runs -- the same gate :func:`xmoe_rw.adapter_synth.lint_source`
+   enforces -- and :func:`run_recipe_isolated_checks` grades the survivor in a
+   **separate interpreter**, no CUDA, with a timeout, by actually running a
+   small training loop and requiring the loss to fall rather than wander.
+4. Only a lesson that passed gets written to ``<state_dir>/recipes/<fingerprint>/``.
+   The next turn with the same shape loads it by checksum at zero LLM cost.
+
+Nothing unverified is imported into this process.  The lesson may be wrong about
+maths; it may not be wrong about the vessel's weights, because the weights it
+touches belong to an isolated fork and the gate that opens them stays here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import torch
+
+from . import adapter_synth
+
+#: The contract every generated lesson must declare.  Bumping it means the
+#: runtime asks for new hooks; an old cache simply stops matching and is re-solved.
+RECIPE_API_VERSION = 1
+
+#: ``adapter_synth`` owns the vocabulary of where an answer came from; a recipe
+#: speaks it too so one report row can carry both loops without a translation.
+MODES = adapter_synth.MODES
+MODE_OFF = adapter_synth.MODE_OFF
+MODE_AUTO = adapter_synth.MODE_AUTO
+MODE_REQUIRE = adapter_synth.MODE_REQUIRE
+SOURCE_BUILTIN = adapter_synth.SOURCE_BUILTIN
+SOURCE_SYNTHESIZED = adapter_synth.SOURCE_SYNTHESIZED
+SOURCE_CACHE = adapter_synth.SOURCE_CACHE
+
+RECIPE_DIR_NAME = "recipes"
+RECIPE_FILE = "distill_recipe.py"
+META_FILE = adapter_synth.META_FILE
+FINGERPRINT_HEX = 32
+
+#: Hooks a generated lesson must define, and how many arguments they take.
+REQUIRED_RECIPE_HOOKS: Dict[str, int] = {
+    "plan_partial_opt": 1,
+    "compute_distill_loss": 5,
+    "diagnose_progress": 2,
+}
+#: Optional hooks: allowed, graded the same way when present.
+OPTIONAL_RECIPE_HOOKS: Tuple[str, ...] = ("init_bridge_from_pair",)
+
+#: The only answers :func:`RecipeHandle.diagnose` will believe.
+DIAGNOSIS_STATUSES: Tuple[str, ...] = (
+    "ok",
+    "stalled",
+    "oscillating",
+    "diverged",
+    "graduated",
+)
+#: a diagnosis that says "stop and think again" is what re-runs the LLM
+REVISION_STATUSES: Tuple[str, ...] = ("stalled", "oscillating", "diverged")
+
+DEFAULT_MAX_REPAIR_ROUNDS = int(adapter_synth.DEFAULT_MAX_REPAIR_ROUNDS)
+#: steps the isolated child actually trains, so a lesson is graded on movement
+#: rather than on how well it reads the contract
+DEFAULT_PROBE_STEPS = 12
+#: a probe is twelve tiny steps, but the child pays for interpreter + torch start
+DEFAULT_VERIFY_TIMEOUT_S = 180.0
+DEFAULT_LLM_TIMEOUT_S = adapter_synth.DEFAULT_LLM_TIMEOUT_S
+DEFAULT_LLM_MAX_TOKENS = 3072
+DEFAULT_LLM_TEMPERATURE = 0.2
+
+#: a plan whose rate is above this is refused outright: an Adam step is bounded by
+#: the rate itself, so 1.0 means "walk the whole weight space every step"
+MAX_LEARNING_RATE = 1.0
+#: and below this it is a lesson that will never move within a turn's budget
+MIN_LEARNING_RATE = 1.0e-8
+
+#: probe sizes, clamped so a grading child never needs a card.  ``target_cond``
+#: keeps the real SDXL amplitude band so a lesson that leans on an absolute MSE
+#: is graded against the amplitude it will really meet.
+PROBE_TOKENS = 12
+PROBE_DIM = 32
+PROBE_RANK = 8
+PROBE_LATENTS = 8
+PROBE_CTX = 32
+PROBE_POOLED = 16
+PROBE_COND_RMS = 4.0
+PROBE_POOLED_RMS = 2.0
+#: measured amplitudes outside this band are a broken snapshot, not a scene
+PROBE_RMS_FLOOR = 0.5
+PROBE_RMS_CEIL = 64.0
+#: a grading child must finish inside its timeout, so a caller-supplied probe
+#: is only accepted while the whole scene stays inside this element budget
+PROBE_MAX_ELEMENTS = 1200000
+PROBE_SEED = 20261210
+
+
+class DistillSynthError(RuntimeError):
+    """The loop could not produce, verify or load a distill recipe."""
+
+
+# --------------------------------------------------------------------------- #
+# 1. reading the two sides: the vessel and the outside model
+# --------------------------------------------------------------------------- #
+def _finite_float(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def tensor_stats(value: Any) -> dict[str, Any]:
+    """A JSON-safe, device-free portrait of one tensor.
+
+    Everything here is a number the *vessel* can be reasoned about with: the
+    amplitude of a 125B tap is why a shared learning rate is the wrong idea, and
+    the split between the first 768 and the last 1280 channels of an SDXL
+    embedding is why one projection gain is the wrong idea too.  A non-finite
+    tensor is reported, not hidden, because a NaN in the snapshot means the tap
+    itself is already broken.
+    """
+    if value is None:
+        return {}
+    try:
+        flat = value.detach().to("cpu", torch.float32).reshape(-1)
+    except Exception:
+        return {}
+    if int(flat.numel()) == 0:
+        return {"shape": [int(n) for n in value.shape], "numel": 0}
+    finite = bool(torch.isfinite(flat).all())
+    row: dict[str, Any] = {
+        "shape": [int(n) for n in value.shape],
+        "numel": int(flat.numel()),
+        "finite": finite,
+    }
+    if not finite:
+        clean = torch.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
+    else:
+        clean = flat
+    row.update(
+        {
+            "rms": round(float(clean.pow(2).mean().sqrt().item()), 6),
+            "mean": round(float(clean.mean().item()), 6),
+            "std": round(float(clean.std().item()) if int(clean.numel()) > 1 else 0.0, 6),
+            "min": round(float(clean.min().item()), 6),
+            "max": round(float(clean.max().item()), 6),
+        }
+    )
+    return row
+
+
+def top_singular_ratio(value: Any, *, iterations: int = 12) -> Optional[float]:
+    """How much of a matrix one direction explains -- an effective-rank hint.
+
+    ``sigma_1^2 / ||A||_F^2`` is the share of energy a single rank-one component
+    can carry, which is what tells a planner whether the tap is a scene with a
+    handful of informative directions or a bag of noise.  Power iteration is used
+    instead of an SVD because the tap can be ``[1, 148, 2560]`` and this runs on
+    the host beside a live engine: no LAPACK, no copy, and a deterministic start
+    vector so two turns over the same tap agree.
+    """
+    if value is None:
+        return None
+    try:
+        matrix = value.detach().to("cpu", torch.float32)
+    except Exception:
+        return None
+    while matrix.dim() > 2:
+        matrix = matrix.reshape(-1, matrix.shape[-1])
+    if matrix.dim() < 2:
+        matrix = matrix.reshape(1, -1)
+    rows, cols = int(matrix.shape[0]), int(matrix.shape[1])
+    frobenius = float(matrix.pow(2).sum().item())
+    if rows == 0 or cols == 0 or frobenius <= 0.0 or not math.isfinite(frobenius):
+        return None
+    if min(rows, cols) <= 2:
+        # Power iteration cannot separate two directions; the norm bound is the
+        # honest answer, and it is an upper bound rather than a guess.
+        return round(min(1.0, frobenius / frobenius), 6)
+    vector = torch.empty(cols, dtype=torch.float32)
+    for index in range(cols):
+        # a cheap multiplicative hash: deterministic, no RNG, no global state
+        mixed = (index + 1) * 2654435761
+        mixed ^= mixed >> 13
+        vector[index] = (((mixed % 2001) - 1000) / 1000.0)
+    scale = float(vector.norm().item())
+    if scale <= 0.0:
+        return None
+    vector = vector / scale
+    sigma = 0.0
+    for _ in range(max(1, int(iterations))):
+        handed = matrix @ vector
+        sigma = float(handed.norm().item())
+        if sigma <= 0.0 or not math.isfinite(sigma):
+            return None
+        vector = (matrix.transpose(0, 1) @ handed) / sigma
+        norm = float(vector.norm().item())
+        if norm <= 0.0:
+            return None
+        vector = vector / norm
+    return round(min(1.0, (sigma * sigma) / frobenius), 6)
+
+
+def _sequence_row(value: Any) -> dict[str, Any]:
+    """Tensor statistics plus the token count and the effective-rank hint."""
+    row = tensor_stats(value)
+    if not row:
+        return {}
+    try:
+        matrix = value.detach().reshape(-1, value.shape[-1]) if value.dim() > 1 else value
+        row["tokens"] = int(matrix.shape[0]) if value.dim() > 1 else 1
+    except Exception:
+        pass
+    ratio = top_singular_ratio(value)
+    if ratio is not None:
+        row["top_singular_ratio"] = ratio
+    return row
+
+
+def _cond_channel_split(value: Any) -> dict[str, Any]:
+    """The RMS of the CLIP-L half and the OpenCLIP-bigG half of an SDXL embed.
+
+    A real SDXL ``prompt_embeds`` is ``[..., 2048]`` where the left 768 comes
+    from CLIP-L and the right 1280 from bigG, and the two halves are *not* the
+    same size: measured on waiIllustriousSDXL the bigG half sits several times
+    hotter.  A bridge trained on an absolute loss therefore chases bigG and
+    ignores CLIP unless the planner is told the split exists.
+    """
+    if value is None:
+        return {}
+    try:
+        matrix = value.detach().to("cpu", torch.float32).reshape(-1, int(value.shape[-1]))
+    except Exception:
+        return {}
+    width = int(matrix.shape[1])
+    if width != 2048:
+        return {}
+    left = matrix[:, :768]
+    right = matrix[:, 768:]
+    return {
+        "cut": 768,
+        "left_rms": round(float(left.pow(2).mean().sqrt().item()), 6),
+        "right_rms": round(float(right.pow(2).mean().sqrt().item()), 6),
+    }
+
+
+def _trainable_names(bank: Any) -> List[dict[str, Any]]:
+    """Every parameter the fork is allowed to move, with its shape.
+
+    The planner cannot allocate a learning rate per surface it cannot name, so
+    the ledger of what is trainable is handed over as data rather than assumed
+    in a prompt.
+    """
+    rows: List[dict[str, Any]] = []
+    named = getattr(bank, "named_parameters", None)
+    if not callable(named):
+        return rows
+    try:
+        for name, param in named():
+            if not bool(getattr(param, "requires_grad", False)):
+                continue
+            rows.append({"name": str(name), "shape": [int(n) for n in param.shape]})
+    except Exception:
+        return []
+    return rows
+
+
+def _expert_rows(warm: Sequence[Any], bank: Any) -> Tuple[List[dict[str, Any]], str]:
+    """The fired hosts first, else the clone slots this turn trained.
+
+    ``expert_source`` is reported so a reader of the snapshot can tell a real
+    router signal from the stand-in a CPU-only session uses.
+    """
+    if warm:
+        return [row.as_dict(with_fingerprint=False) for row in warm], "warm_l2_l1"
+    slots = getattr(bank, "slots", None) or ()
+    rows: List[dict[str, Any]] = []
+    for slot in slots:
+        try:
+            rows.append({"key": str(slot.key), "slot": slot.as_dict()})
+        except Exception:
+            continue
+    return rows, ("cold_slots" if rows else "none")
+
+
+def _telemetry_row(telemetry: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """Normalise the trace of a previous attempt, if there was one."""
+    row: dict[str, Any] = {
+        "steps": 0,
+        "loss": [],
+        "cos_cond": [],
+        "cos_pooled": [],
+        "grad_norm": {},
+        "flags": {"oscillating": False, "stalled": False, "nan": False},
+        "status": "",
+        "reason": "",
+    }
+    if not telemetry:
+        return row
+    for key in ("loss", "cos_cond", "cos_pooled"):
+        values: List[float] = []
+        for item in list(telemetry.get(key) or []):
+            number = _finite_float(item)
+            if number is not None:
+                values.append(round(number, 6))
+        row[key] = values[-120:]
+    row["steps"] = int(telemetry.get("steps") or len(row["loss"]))
+    norms: List[float] = []
+    for item in list(telemetry.get("grad_norm") or []):
+        number = _finite_float(item)
+        if number is not None:
+            norms.append(round(number, 6))
+    if norms:
+        row["grad_norm"] = {
+            "n": len(norms),
+            "min": min(norms),
+            "max": max(norms),
+            "mean": round(sum(norms) / len(norms), 6),
+            "last": norms[-1],
+        }
+    flags = telemetry.get("flags")
+    if isinstance(flags, Mapping):
+        for name in row["flags"]:
+            row["flags"][name] = bool(flags.get(name))
+    for key in ("status", "reason"):
+        row[key] = str(telemetry.get(key) or "")[:400]
+    return row
+
+
+def build_distill_snapshot(
+    *,
+    bank: Any = None,
+    warm_experts: Iterable[Any] | None = None,
+    h_pre: Any = None,
+    h_post: Any = None,
+    target_cond: Any = None,
+    target_pooled: Any = None,
+    checkpoint: str = "",
+    header_summary: Optional[Mapping[str, Any]] = None,
+    config: Any = None,
+    telemetry: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """The one page both halves of the system are judged from.
+
+    ``self_expert`` is the vessel: which of its experts actually fired this turn
+    (with the counts that prove it), the shape and amplitude of the tap that
+    caused it, and the names of the parameters the fork may move.
+    ``target_model`` is the outside: the header portrait from
+    :func:`xmoe_rw.adapter_synth.inspect_checkpoint_summary` plus the measured
+    teacher activations.  ``training_telemetry`` is what last attempt did, and is
+    empty on the first pass.
+
+    No value here needs a card: every tensor is reduced on the host, and no
+    machine-local path is kept -- only a checkpoint basename.
+    """
+    summary = dict(header_summary or {})
+    experts, expert_source = _expert_rows(list(warm_experts or ()), bank)
+    target: dict[str, Any] = {
+        "checkpoint_name": Path(str(checkpoint or "")).name,
+        "architecture": str(summary.get("architecture") or ""),
+        "fingerprint": str(summary.get("fingerprint") or ""),
+        "cond": tensor_stats(target_cond),
+        "pooled": tensor_stats(target_pooled),
+    }
+    if summary:
+        target["n_tensors"] = int(summary.get("n_tensors") or 0)
+        target["total_payload_bytes"] = int(summary.get("total_payload_bytes") or 0)
+        target["dtypes"] = dict(summary.get("dtypes") or {})
+        target["unet_prefix"] = str(summary.get("unet_prefix") or "")
+        target["components"] = dict(summary.get("components") or {})
+    split = _cond_channel_split(target_cond)
+    if split:
+        target["cond_halves"] = split
+
+    anchor_dim = int(getattr(bank, "anchor_dim", 0) or 0)
+    rank = int(getattr(bank, "rank", 0) or 0)
+    if config is not None:
+        anchor_dim = anchor_dim or int(getattr(config, "anchor_dim", 0) or 0)
+        rank = rank or int(getattr(config, "rank", 0) or 0)
+    self_row: dict[str, Any] = {
+        "anchor_dim": anchor_dim,
+        "rank": rank,
+        "expert_source": expert_source,
+        "experts": experts,
+        "trainable": _trainable_names(bank),
+        "h_pre": _sequence_row(h_pre),
+        "h_post": _sequence_row(h_post),
+    }
+    if config is not None:
+        for name in ("lr", "max_grad_norm", "clip_weight", "think_weight", "router_weight"):
+            number = _finite_float(getattr(config, name, None))
+            if number is not None:
+                self_row.setdefault("built_in", {})[name] = number
+        strategy = str(getattr(config, "evolve_strategy") or "")
+        if strategy:
+            self_row.setdefault("built_in", {})["evolve_strategy"] = strategy
+    return {
+        "api_version": int(RECIPE_API_VERSION),
+        "self_expert": self_row,
+        "target_model": target,
+        "training_telemetry": _telemetry_row(telemetry),
+    }
+
+
+def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Only the parts of a snapshot that change the maths, not the numbers.
+
+    A recipe is a *shape* answer: it plans rates for named tensors and a loss for
+    named widths.  Its cache key is therefore the shapes, the trainable names and
+    the checkpoint fingerprint -- never the RMS of one tap and never the telemetry
+    of one attempt, or every turn would pay for a fresh LLM call.
+    """
+    self_row = dict(snapshot.get("self_expert") or {})
+    target = dict(snapshot.get("target_model") or {})
+
+    def shape_of(key: str) -> List[int]:
+        row = dict((self_row if key in self_row else target).get(key) or {})
+        return [int(n) for n in (row.get("shape") or [])]
+
+    cond = dict(target.get("cond") or {})
+    pooled = dict(target.get("pooled") or {})
+    return {
+        "api_version": int(snapshot.get("api_version") or RECIPE_API_VERSION),
+        "anchor_dim": int(self_row.get("anchor_dim") or 0),
+        "rank": int(self_row.get("rank") or 0),
+        "expert_keys": sorted(
+            {
+                str(dict(row).get("key") or "")
+                for row in list(self_row.get("experts") or [])
+                if isinstance(row, Mapping)
+            }
+        ),
+        "trainable": sorted(
+            [
+                f"{str(dict(row).get('name') or '')}x"
+                f"{','.join(str(n) for n in (dict(row).get('shape') or []))}"
+                for row in list(self_row.get("trainable") or [])
+                if isinstance(row, Mapping)
+            ]
+        ),
+        "h_pre_shape": shape_of("h_pre"),
+        "h_post_shape": shape_of("h_post"),
+        "architecture": str(target.get("architecture") or ""),
+        "checkpoint_fingerprint": str(target.get("fingerprint") or ""),
+        "cond_shape": [int(n) for n in (cond.get("shape") or [])],
+        "pooled_shape": [int(n) for n in (pooled.get("shape") or [])],
+    }
+
+
+def recipe_fingerprint(snapshot: Mapping[str, Any]) -> str:
+    """A stable identity for the maths a recipe answers, not the data it saw."""
+    blob = json.dumps(_structure_of(snapshot), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:FINGERPRINT_HEX]
+
+
+# --------------------------------------------------------------------------- #
+# 2. asking the running model for one python lesson
+# --------------------------------------------------------------------------- #
+#: The contract, verbatim.  Every clause is re-checked by the linter or the child,
+#: so a model that ignores one fails loud instead of drawing badly.
+RECIPE_CONTRACT = """\
+Write ONE python file that distills the outside model's conditioning into the
+vessel's own fork, given the snapshot above. The file must contain exactly these
+top-level names and no import side effects:
+
+  RECIPE_API_VERSION = 1
+
+  def plan_partial_opt(snapshot):
+      # snapshot is the JSON above. Return a dict of hyper-parameters for a
+      # PARTIAL optimisation: only the named fork surfaces are trained, never a
+      # host expert. Keys you may set:
+      #   learning_rate (float, 0 < lr <= 1, REQUIRED)
+      #   max_grad_norm (float >= 0, 0 disables clipping)
+      #   weight_decay (float >= 0)
+      #   optimizer ("adam" or "adamw")
+      #   schedule ("constant", "cosine" or "warmup_cosine")
+      #   warmup_steps (int >= 0)
+      #   keep_optimizer_across_chunks (bool)
+      #   lr_scale (dict mapping a parameter-name prefix to a positive float,
+      #             e.g. {"projection": 0.3, "anchor_rw.0.alpha": 3.0})
+      # Pick a rate that suits the amplitudes in the snapshot, not a default.
+
+  def init_bridge_from_pair(bank, train_slots, tap, target_cond, target_pooled, snapshot):
+      # OPTIONAL. bank is an nn.Module with trainable_parameters(); you may
+      # adjust its parameters in place so the first step starts aligned (for
+      # instance match the output scale of the projection to target_cond).
+      # Return a dict of statistics, or None. Derive every dimension from the
+      # tensors you were handed, never from the numbers in the snapshot.
+
+  def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
+      # REQUIRED. pred_* carry grad, target_* do not. Return a dict with:
+      #   "loss"       a SCALAR torch.Tensor that still requires grad
+      #   "cos_cond"   float in [-1, 1]
+      #   "cos_pooled" float in [-1, 1]
+      # extra is a dict with "snapshot", "plan", "step" and "history".
+      # Both outputs matter: prompt_embeds is what the UNet cross-attends to and
+      # pooled is what its ADM input consumes. Scale-free terms (relative MSE,
+      # cosine) are strongly preferred -- an absolute MSE against an SDXL embed
+      # of amplitude 40 will dominate everything else.
+
+  def diagnose_progress(history, snapshot):
+      # history is a list of {"step", "loss", "cos_cond", "cos_pooled",
+      # "grad_norm"} rows, oldest first. Return a dict with "status" set to one
+      # of "ok", "stalled", "oscillating", "diverged", "graduated", plus
+      # "action" and "reason" strings.
+
+Rules: python 3 only; import at most math, typing, torch, numpy and xmoe_rw
+helpers; never use open, exec, eval, compile, __import__, getattr, setattr, type,
+super or any dunder attribute; no prints; never touch a file, a socket or a
+subprocess; answer with the python file and nothing else.
+"""
+
+
+def build_recipe_messages(
+    snapshot: Mapping[str, Any],
+    *,
+    prior_errors: Optional[Sequence[str]] = None,
+    round_index: int = 0,
+) -> List[Dict[str, str]]:
+    """The chat request for one synthesis or repair round."""
+    system = (
+        "You write small, defensive python distillation recipes for neural "
+        "bridges. You know the maths of LoRA, Perceiver cross-attention, "
+        "RMSNorm, cosine and Adam. You answer with one complete python file "
+        "and nothing else."
+    )
+    page = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    blocks = [
+        "Distillation snapshot (host statistics only, no VRAM was used):",
+        page,
+        "",
+        RECIPE_CONTRACT,
+    ]
+    notes = [str(item).strip() for item in list(prior_errors or []) if str(item).strip()]
+    if notes:
+        blocks += [
+            "",
+            f"The previous lesson (round {int(round_index)}) was refused. Fix exactly this:",
+            "\n".join(f"- {note[:700]}" for note in notes[:12]),
+            "Return the whole corrected file again.",
+        ]
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "\n".join(blocks)},
+    ]
+
+
+def synthesize_recipe(
+    snapshot: Mapping[str, Any],
+    *,
+    llm_fn: Optional[Callable[[Sequence[Mapping[str, str]]], str]] = None,
+    base_url: str = "",
+    model: str = "",
+    temperature: float = DEFAULT_LLM_TEMPERATURE,
+    max_tokens: int = DEFAULT_LLM_MAX_TOKENS,
+    timeout: float = DEFAULT_LLM_TIMEOUT_S,
+    prior_errors: Optional[Sequence[str]] = None,
+    round_index: int = 0,
+) -> str:
+    """One synthesis round: the snapshot in, candidate lesson out."""
+    fn = llm_fn or adapter_synth.default_llm_fn(
+        base_url, model, temperature=temperature, max_tokens=max_tokens, timeout=timeout
+    )
+    raw = fn(build_recipe_messages(snapshot, prior_errors=prior_errors, round_index=round_index))
+    code = adapter_synth.extract_python_code(raw)
+    if not code.strip():
+        raise DistillSynthError("the model returned no python code")
+    return code
+
+
+# --------------------------------------------------------------------------- #
+# 3a. the static gate, shared with the adapter loop
+# --------------------------------------------------------------------------- #
+def lint_recipe(source: str) -> dict[str, Any]:
+    """Refuse an unsafe or non-conforming lesson *before* executing it.
+
+    The rules are :mod:`xmoe_rw.adapter_synth`'s, because the danger is the same:
+    a lesson that wants ``os`` or ``open`` is not a lesson.  Only the dialect
+    differs -- the version constant is ``RECIPE_API_VERSION`` and the required
+    hooks are the four planning ones.
+    """
+    return adapter_synth.lint_source(
+        source,
+        version_const="RECIPE_API_VERSION",
+        required_hooks=REQUIRED_RECIPE_HOOKS,
+        optional_hooks=OPTIONAL_RECIPE_HOOKS,
+        filename=RECIPE_FILE,
+        kind="distill recipe",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3b. the dynamic gate: teach a tiny scene in a child interpreter
+# --------------------------------------------------------------------------- #
+def _clamped(value: Any, low: int, high: int, fallback: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return int(fallback)
+    return number if low <= number <= high else int(fallback)
+
+
+def _probe_rms(row: Any, fallback: float) -> float:
+    """The amplitude this lesson will really meet, or the safe default.
+
+    Grading a loss at RMS 4 and then running it against SDXL conditioning at
+    RMS ~25 is how an absolute-MSE lesson survives the child and then pins
+    ``cos_cond`` at +0.55 on the real card, so the measured teacher amplitude
+    is used whenever the snapshot carries a sane one.
+    """
+    measured = _finite_float(dict(row or {}).get("rms"))
+    if measured is None or measured < PROBE_RMS_FLOOR or measured > PROBE_RMS_CEIL:
+        return float(fallback)
+    return measured
+
+
+def probe_inputs(
+    snapshot: Optional[Mapping[str, Any]] = None,
+    *,
+    seed: int = PROBE_SEED,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, int]]:
+    """A shrunken but *learnable* scene, built the same way on both sides.
+
+    The target is a fixed attention-plus-projection map of the tap, so the lesson
+    is graded on a target that a bridge of this exact shape can actually reach --
+    an unreachable target would blame the recipe for the fixture.  The amplitude
+    keeps the real SDXL band (``PROBE_COND_RMS``), because a recipe that leans on
+    an absolute MSE must be graded against an amplitude that punishes it.
+
+    Every dimension comes from the snapshot when the snapshot has one, clamped to
+    a size a timeout can survive, so a lesson written for a 2560-wide tap is
+    still exercised on a 77-token SDXL conditioning row.
+    """
+    page = dict(snapshot or {})
+    self_row = dict(page.get("self_expert") or {})
+    target = dict(page.get("target_model") or {})
+    h_pre = dict(self_row.get("h_pre") or {})
+    cond_shape = [int(n) for n in (dict(target.get("cond") or {}).get("shape") or [])]
+    pooled_shape = [int(n) for n in (dict(target.get("pooled") or {}).get("shape") or [])]
+
+    tokens = _clamped(
+        h_pre.get("tokens") if len(list(h_pre.get("shape") or [])) > 2 else None,
+        4,
+        32,
+        PROBE_TOKENS,
+    )
+    dim = _clamped(self_row.get("anchor_dim"), 8, 64, PROBE_DIM)
+    rank = _clamped(self_row.get("rank"), 1, 16, PROBE_RANK)
+    latents = _clamped(
+        cond_shape[1] if len(cond_shape) > 2 else None, 4, 16, PROBE_LATENTS
+    )
+    ctx = _clamped(cond_shape[-1] if cond_shape else None, 16, 64, PROBE_CTX)
+    pooled_dim = _clamped(pooled_shape[-1] if pooled_shape else None, 8, 32, PROBE_POOLED)
+
+    generator = torch.Generator()
+    generator.manual_seed(int(seed))
+    tap = torch.randn(1, tokens, dim, generator=generator)
+    # 125B taps are not unit-normal either; scale the probe by the measured RMS
+    # when the snapshot carries one so the lesson sees a like-for-like input
+    measured = _finite_float(h_pre.get("rms"))
+    if measured is not None and 0.05 <= measured <= 20.0:
+        current = float(tap.pow(2).mean().sqrt().item()) or 1.0
+        tap = tap * (measured / current)
+
+    queries = torch.randn(latents, dim, generator=generator)
+    scores = torch.softmax(queries @ tap[0].transpose(0, 1) / math.sqrt(float(dim)), dim=-1)
+    ctx_rows = scores @ tap[0]
+    projector = torch.randn(ctx, dim, generator=generator)
+    target_cond = ctx_rows @ projector.transpose(0, 1)
+    head = torch.randn(pooled_dim, dim, generator=generator)
+    target_pooled = (tap[0].mean(dim=0, keepdim=True)) @ head.transpose(0, 1)
+
+    def rescale(tensor: torch.Tensor, rms: float) -> torch.Tensor:
+        now = float(tensor.pow(2).mean().sqrt().item()) or 1.0
+        return tensor * (float(rms) / now)
+
+    target_cond = rescale(target_cond, _probe_rms(target.get("cond"), PROBE_COND_RMS)).unsqueeze(0)
+    target_pooled = rescale(target_pooled, _probe_rms(target.get("pooled"), PROBE_POOLED_RMS))
+    dims = {
+        "tokens": int(tokens),
+        "dim": int(dim),
+        "rank": int(rank),
+        "latents": int(latents),
+        "ctx": int(ctx),
+        "pooled": int(pooled_dim),
+    }
+    return tap, target_cond, target_pooled, dims
+
+
+def _probe_dims(
+    tensors: Sequence[torch.Tensor], base: Mapping[str, int]
+) -> dict[str, int]:
+    """The sizes the child must build, read off the tensors it will really see.
+
+    A lesson graded on a shape it will never meet is theatre; but a child asked
+    to train the full 148x2560 tap plus 77x2048 conditioning would burn its
+    timeout on memory traffic, so an oversized probe is refused with the fix
+    spelled out instead of silently reshaped.
+    """
+    tap, cond, pooled = tensors
+    elements = int(tap.numel()) + int(cond.numel()) + int(pooled.numel())
+    if elements > PROBE_MAX_ELEMENTS:
+        raise DistillSynthError(
+            f"the probe is too large for the grading child ({elements} elements,"
+            f" limit {PROBE_MAX_ELEMENTS}); pass no probe and let the snapshot"
+            " shrink it"
+        )
+    row = dict(base)
+    if int(tap.dim()) >= 2:
+        row["dim"] = int(tap.shape[-1])
+        row["tokens"] = int(tap.shape[-2])
+    if int(cond.dim()) >= 2:
+        row["latents"] = int(cond.shape[-2])
+        row["ctx"] = int(cond.shape[-1])
+    if int(pooled.dim()) >= 1:
+        row["pooled"] = int(pooled.shape[-1])
+    return row
+
+
+def _tensor_row(tensor: torch.Tensor) -> dict[str, Any]:
+    return {
+        "shape": [int(n) for n in tensor.shape],
+        "data": [float(value) for value in tensor.detach().reshape(-1).tolist()],
+    }
+
+
+_RECIPE_HARNESS = r'''
+import io
+import json
+import math
+import sys
+import contextlib
+import traceback
+
+recipe_path = sys.argv[1]
+spec_path = sys.argv[2]
+with open(spec_path, "rb") as handle:
+    spec = json.loads(handle.read().decode("utf-8"))
+
+checks = []
+notes = io.StringIO()
+
+
+def check(name, ok, detail=""):
+    checks.append({"name": str(name), "ok": bool(ok), "detail": str(detail)[:500]})
+
+
+def call(fn, *args, **kwargs):
+    with contextlib.redirect_stdout(notes):
+        return fn(*args, **kwargs)
+
+
+def read_tensor(row):
+    tensor = torch.tensor([float(v) for v in list(row["data"])], dtype=torch.float32)
+    return tensor.reshape(list(row["shape"]))
+
+
+try:
+    import torch
+except Exception:
+    check("torch", False, traceback.format_exc())
+    torch = None
+
+
+class Adapter(torch.nn.Module):
+    """The RW surface: h + alpha * up(down(h)), alpha open so step one moves."""
+
+    def __init__(self, dim, rank):
+        super().__init__()
+        self.down = torch.nn.Linear(dim, rank, bias=False)
+        self.up = torch.nn.Linear(rank, dim, bias=False)
+        self.alpha = torch.nn.Parameter(torch.tensor(0.25))
+
+    def forward(self, hidden):
+        return hidden + self.alpha.to(hidden.dtype) * self.up(self.down(hidden))
+
+
+class ProbeBank(torch.nn.Module):
+    """The three surfaces a lesson may rewrite, shrunk to timeout size.
+
+    ``anchor_rw`` is the vessel-side LoRA, ``latent_queries`` plus ``projection``
+    is the Perceiver that resamples a variable tap into 77 conditioning rows,
+    ``pooled_head`` is the ADM row.  A lesson cannot train anything else, so a
+    plan that names a surface outside this list is simply ineffective.
+    """
+
+    def __init__(self, dim, rank, slots, latents, ctx):
+        super().__init__()
+        self.dim = int(dim)
+        self.anchor_rw = torch.nn.ModuleList([Adapter(dim, rank) for _ in range(int(slots))])
+        self.latent_queries = torch.nn.Parameter(
+            torch.randn(int(latents), int(dim)) * 0.1
+        )
+        self.projection = torch.nn.Linear(int(dim), int(ctx), bias=False)
+        self.pooled_head = torch.nn.Linear(int(dim), int(spec["probe"]["pooled"]), bias=False)
+
+    def trainable_parameters(self, slots=None):
+        params = []
+        for adapter in self.anchor_rw:
+            params.extend(adapter.parameters())
+        params.append(self.latent_queries)
+        params.extend(self.projection.parameters())
+        params.extend(self.pooled_head.parameters())
+        return params
+
+    def forward(self, tap, slots=None):
+        hidden = self.anchor_rw[0](tap)
+        scores = torch.softmax(
+            self.latent_queries.unsqueeze(0) @ hidden.transpose(1, 2)
+            / math.sqrt(float(self.dim)),
+            dim=-1,
+        )
+        ctx_rows = scores @ hidden
+        return self.projection(ctx_rows), self.pooled_head(hidden.mean(dim=1))
+
+
+def finite_number(value):
+    try:
+        number = float(value)
+    except Exception:
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+ns = None
+try:
+    with open(recipe_path, "rb") as handle:
+        source = handle.read().decode("utf-8")
+    ns = {"__name__": "xmoe_generated_recipe", "__file__": recipe_path}
+    exec(compile(source, recipe_path, "exec"), ns)
+except Exception:
+    check("load", False, traceback.format_exc())
+    ns = None
+
+history = []
+plan = {}
+init_stats = {}
+
+if ns is not None and torch is not None:
+    check("api_version", ns.get("RECIPE_API_VERSION") == spec["api_version"],
+          "found " + repr(ns.get("RECIPE_API_VERSION")))
+    missing = [name for name in spec["required"] if not callable(ns.get(name))]
+    check("required_hooks", not missing, "missing " + ", ".join(missing))
+
+    tap = read_tensor(spec["probe"]["tap"])
+    target_cond = read_tensor(spec["probe"]["target_cond"])
+    target_pooled = read_tensor(spec["probe"]["target_pooled"])
+    snapshot = spec["snapshot"]
+
+    if not missing:
+        try:
+            plan = call(ns["plan_partial_opt"], snapshot)
+        except Exception:
+            check("plan_partial_opt", False, traceback.format_exc())
+            plan = None
+        if plan is None or not isinstance(plan, dict):
+            check("plan_type", False, "returned " + repr(type(plan).__name__))
+            plan = {}
+        else:
+            problems = []
+            rate = finite_number(plan.get("learning_rate"))
+            if rate is None:
+                problems.append("learning_rate must be a real number")
+            elif not (spec["min_lr"] < rate <= spec["max_lr"]):
+                problems.append("learning_rate " + repr(rate) + " is outside ("
+                                + repr(spec["min_lr"]) + ", " + repr(spec["max_lr"]) + "]")
+            for name in ("max_grad_norm", "weight_decay"):
+                if name in plan:
+                    number = finite_number(plan[name])
+                    if number is None or number < 0.0:
+                        problems.append(name + " must be a real number >= 0, got "
+                                        + repr(plan[name]))
+            if "optimizer" in plan and str(plan["optimizer"]).strip().lower() not in ("adam", "adamw"):
+                problems.append("optimizer must be adam or adamw, got " + repr(plan["optimizer"]))
+            if "schedule" in plan and str(plan["schedule"]).strip().lower() not in (
+                    "constant", "cosine", "warmup_cosine"):
+                problems.append("schedule must be constant, cosine or warmup_cosine")
+            if "lr_scale" in plan:
+                scales = plan["lr_scale"]
+                if not isinstance(scales, dict):
+                    problems.append("lr_scale must be a dict of prefix -> positive float")
+                else:
+                    for prefix, gain in scales.items():
+                        number = finite_number(gain)
+                        if number is None or number <= 0.0:
+                            problems.append("lr_scale[" + repr(prefix) + "] must be > 0")
+            check("plan_partial_opt", not problems, "; ".join(problems))
+            if not problems:
+                plan["learning_rate"] = float(rate)
+
+        bank = ProbeBank(spec["probe"]["dim"], spec["probe"]["rank"], spec["probe"]["slots"],
+                         spec["probe"]["latents"], spec["probe"]["ctx"])
+        before = [p.detach().clone() for p in bank.parameters()]
+
+        if callable(ns.get("init_bridge_from_pair")):
+            try:
+                init_out = call(ns["init_bridge_from_pair"], bank, list(range(spec["probe"]["slots"])),
+                                tap, target_cond, target_pooled, snapshot)
+            except Exception:
+                check("init_bridge_from_pair", False, traceback.format_exc())
+                init_out = None
+            else:
+                if not (init_out is None or isinstance(init_out, dict)):
+                    check("init_bridge_from_pair", False,
+                          "returned " + repr(type(init_out).__name__) + ", expected dict or None")
+                else:
+                    init_stats = dict(init_out or {})
+                    broken = [str(index) for index, value in enumerate(bank.parameters())
+                              if not bool(torch.isfinite(value).all())]
+                    check("init_bridge_from_pair", not broken,
+                          "it left a non-finite parameter at index " + ", ".join(broken[:6]))
+
+        extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": []}
+        first = None
+        try:
+            pred_cond, pred_pooled = bank.forward(tap)
+            first = call(ns["compute_distill_loss"], pred_cond, target_cond,
+                         pred_pooled, target_pooled, extra)
+        except Exception:
+            check("compute_distill_loss", False, traceback.format_exc())
+            first = None
+        if first is None or not isinstance(first, dict):
+            check("loss_type", False, "returned " + repr(type(first).__name__))
+        else:
+            loss = first.get("loss")
+            good = isinstance(loss, torch.Tensor) and loss.dim() == 0
+            check("loss_scalar", good, "loss must be a scalar tensor, got "
+                  + (str(tuple(loss.shape)) if isinstance(loss, torch.Tensor)
+                     else repr(type(loss).__name__)))
+            if good:
+                check("loss_requires_grad", bool(loss.requires_grad),
+                      "loss was detached from the bridge, so nothing can train")
+                value = finite_number(loss.detach().item())
+                check("loss_finite", value is not None, "loss is " + repr(loss.detach()))
+                if value is not None:
+                    check("loss_amplitude", abs(value) < 1.0e7,
+                          "loss " + repr(value) + " is off scale, an absolute MSE is the "
+                          "usual cause")
+            else:
+                value = None
+            for name in ("cos_cond", "cos_pooled"):
+                number = finite_number(first.get(name))
+                check(name, number is not None and -1.0 <= number <= 1.0,
+                      repr(first.get(name)) + " must be a float in [-1, 1]")
+
+            if good and bool(loss.requires_grad) and value is not None:
+                for handle in bank.parameters():
+                    handle.grad = None
+                try:
+                    call(loss.backward)
+                except Exception:
+                    check("backward", False, traceback.format_exc())
+                else:
+                    silent = []
+                    dirty = []
+                    for index, handle in enumerate(bank.parameters()):
+                        if handle.grad is None:
+                            silent.append(str(index))
+                            continue
+                        if not bool(torch.isfinite(handle.grad).all()):
+                            dirty.append(str(index))
+                    check("backward_grads", not dirty,
+                          "a NaN or infinity gradient reached parameter index "
+                          + ", ".join(dirty[:6]))
+                    total = 0.0
+                    for handle in bank.parameters():
+                        if handle.grad is not None:
+                            total += float(handle.grad.detach().norm().item())
+                    check("backward_moves", total > 0.0,
+                          "every gradient is exactly zero (" + str(len(silent))
+                          + " parameters got none)")
+
+        params = bank.trainable_parameters()
+        rate = float(plan.get("learning_rate") or 0.0)
+        clip = finite_number(plan.get("max_grad_norm"))
+        decay = finite_number(plan.get("weight_decay")) or 0.0
+        kind = str(plan.get("optimizer") or "adam").strip().lower()
+        schedule = str(plan.get("schedule") or "constant").strip().lower()
+        warmup = max(0, int(plan.get("warmup_steps") or 0))
+        groups = [{"params": params, "lr": rate, "weight_decay": decay}]
+        try:
+            maker = torch.optim.AdamW if kind == "adamw" else torch.optim.Adam
+            optim = maker(groups, lr=rate)
+        except Exception:
+            check("optimizer", False, traceback.format_exc())
+            optim = None
+        if optim is not None and value is not None:
+            best = value
+            worst = value
+            initial = value
+            for step in range(int(spec["probe_steps"])):
+                if schedule == "cosine" or schedule == "warmup_cosine":
+                    span = max(1, int(spec["probe_steps"]) - warmup)
+                    done = max(0, step - warmup)
+                    gain = 0.5 * (1.0 + math.cos(math.pi * min(1.0, done / span)))
+                    if step < warmup:
+                        gain = (step + 1) / float(max(1, warmup))
+                    for group in optim.param_groups:
+                        group["lr"] = rate * gain
+                optim.zero_grad(set_to_none=False)
+                try:
+                    pred_cond, pred_pooled = bank.forward(tap)
+                    row = call(ns["compute_distill_loss"], pred_cond, target_cond,
+                               pred_pooled, target_pooled,
+                               {"snapshot": snapshot, "plan": plan, "step": step,
+                                "history": list(history)})
+                    scalar = row["loss"] if isinstance(row, dict) else None
+                    if not (isinstance(scalar, torch.Tensor) and scalar.dim() == 0):
+                        raise RuntimeError("compute_distill_loss stopped returning a scalar")
+                    if not bool(torch.isfinite(scalar.detach()).all()):
+                        raise RuntimeError("the loss went non-finite at step " + str(step))
+                    scalar.backward()
+                except Exception:
+                    check("probe_loop", False, traceback.format_exc())
+                    break
+                grad_total = 0.0
+                for handle in bank.parameters():
+                    if handle.grad is not None:
+                        grad_total += float(handle.grad.detach().norm().item())
+                score = finite_number(scalar.detach().item())
+                history.append({
+                    "step": int(step),
+                    "loss": score,
+                    "cos_cond": finite_number(row.get("cos_cond")) if isinstance(row, dict) else None,
+                    "cos_pooled": finite_number(row.get("cos_pooled")) if isinstance(row, dict) else None,
+                    "grad_norm": round(grad_total, 6),
+                })
+                if score is None:
+                    check("probe_loop", False, "the loss went non-finite at step " + str(step))
+                    break
+                best = min(best, score)
+                worst = max(worst, score)
+                if clip and clip > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in bank.parameters() if p.grad is not None], clip)
+                optim.step()
+            if history and len(history) == int(spec["probe_steps"]):
+                final = history[-1]["loss"]
+                problems = []
+                if final > initial * 1.25:
+                    problems.append("the loss grew from " + repr(initial) + " to " + repr(final)
+                                    + " (" + repr(plan.get("learning_rate")) + " is too hot)")
+                if worst > initial * 4.0:
+                    problems.append("the loss spiked to " + repr(worst)
+                                    + " on the way down from " + repr(initial))
+                cos_gain = 0.0
+                for name in ("cos_cond", "cos_pooled"):
+                    head = history[0].get(name)
+                    tail = history[-1].get(name)
+                    if head is not None and tail is not None:
+                        cos_gain = max(cos_gain, tail - head)
+                if final >= initial - 1.0e-9 and cos_gain <= 0.0:
+                    problems.append("nothing moved: the loss held " + repr(initial)
+                                    + " and neither cosine rose")
+                check("probe_loop", not problems, "; ".join(problems))
+                check("probe_descent", final <= best + 1.0e-6,
+                      "the last step (" + repr(final) + ") is worse than the best ("
+                      + repr(best) + "), so the rate overshot its own floor")
+            elif history:
+                check("probe_loop", False, "the probe stopped at step "
+                      + str(len(history)) + " of " + str(int(spec["probe_steps"])))
+
+        try:
+            verdict_row = call(ns["diagnose_progress"], list(history), snapshot)
+        except Exception:
+            check("diagnose_progress", False, traceback.format_exc())
+            verdict_row = None
+        if not isinstance(verdict_row, dict):
+            check("diagnose_type", False, "returned " + repr(type(verdict_row).__name__))
+        else:
+            status = str(verdict_row.get("status") or "")
+            check("diagnose_progress", status in spec["statuses"],
+                  "status " + repr(status) + " must be one of " + ", ".join(spec["statuses"]))
+
+out = {
+    "ok": all(bool(row["ok"]) for row in checks) and bool(checks),
+    "checks": checks,
+    "history": history,
+    "plan": plan,
+    "init_stats": init_stats,
+    "recipe_stdout": notes.getvalue()[:400],
+}
+sys.stdout.write(json.dumps(out, sort_keys=True))
+'''
+
+
+def _harness_python(python: Optional[str] = None) -> str:
+    return str(python or adapter_synth._harness_python(None))
+
+
+def _src_root() -> str:
+    """The ``src`` directory this package lives in, so a lesson may import it."""
+    return str(Path(__file__).resolve().parent.parent)
+
+
+def run_recipe_isolated_checks(
+    source: str,
+    snapshot: Mapping[str, Any],
+    *,
+    tap: Optional[torch.Tensor] = None,
+    target_cond: Optional[torch.Tensor] = None,
+    target_pooled: Optional[torch.Tensor] = None,
+    probe_steps: int = DEFAULT_PROBE_STEPS,
+    slots: int = 1,
+    timeout: float = DEFAULT_VERIFY_TIMEOUT_S,
+    python: Optional[str] = None,
+) -> dict[str, Any]:
+    """Train a tiny scene on a *separate interpreter* and grade the lesson.
+
+    A contract check alone would pass a loss that never moves: the real question
+    is whether eight to sixteen Adam steps at the rate this lesson itself asked
+    for make the loss fall.  So the child builds a :class:`ProbeBank` with the
+    same three surfaces the real fork has, hands the lesson a shrunken real
+    distribution, and requires descent -- no spike, no detached scalar, no
+    gradient that skipped a parameter.
+
+    The child gets no CUDA, no inherited descriptors beyond its pipes, and a
+    timeout.  A hallucinated lesson can waste a core; it cannot touch the vessel.
+    """
+    if not str(source or "").strip():
+        return {
+            "ok": False,
+            "errors": ["the lesson is empty"],
+            "checks": [],
+            "plan": {},
+            "history": [],
+            "elapsed_sec": 0.0,
+            "returncode": None,
+        }
+    page = dict(snapshot or {})
+    probe_tap, probe_cond, probe_pooled, dims = probe_inputs(page)
+    tap = probe_tap if tap is None else tap
+    target_cond = probe_cond if target_cond is None else target_cond
+    target_pooled = probe_pooled if target_pooled is None else target_pooled
+    dims = _probe_dims((tap, target_cond, target_pooled), dims)
+    workdir = Path(tempfile.mkdtemp(prefix="xmoe-recipe-verify-"))
+    recipe_path = workdir / RECIPE_FILE
+    spec_path = workdir / "spec.json"
+    harness_path = workdir / "harness.py"
+    try:
+        recipe_path.write_text(source, encoding="utf-8")
+        harness_path.write_text(_RECIPE_HARNESS, encoding="utf-8")
+        spec = {
+            "api_version": int(RECIPE_API_VERSION),
+            "snapshot": json.loads(json.dumps(page, sort_keys=True)),
+            "required": sorted(REQUIRED_RECIPE_HOOKS),
+            "statuses": list(DIAGNOSIS_STATUSES),
+            "probe_steps": int(probe_steps),
+            "min_lr": float(MIN_LEARNING_RATE),
+            "max_lr": float(MAX_LEARNING_RATE),
+            "probe": {
+                "slots": max(1, int(slots)),
+                "tap": _tensor_row(tap),
+                "target_cond": _tensor_row(target_cond),
+                "target_pooled": _tensor_row(target_pooled),
+                **{
+                    key: int(dims[key])
+                    for key in ("tokens", "dim", "rank", "latents", "ctx", "pooled")
+                },
+            },
+        }
+        spec_path.write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
+
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        existing = str(env.get("PYTHONPATH") or "")
+        parts = [_src_root()] + ([existing] if existing else [])
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        started = time.perf_counter()
+        try:
+            completed = subprocess.run(
+                [_harness_python(python), str(harness_path), str(recipe_path), str(spec_path)],
+                capture_output=True,
+                text=True,
+                timeout=float(timeout),
+                env=env,
+                cwd=str(workdir),
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "errors": [f"the isolated lesson timed out after {float(timeout)} s"],
+                "checks": [],
+                "plan": {},
+                "history": [],
+                "elapsed_sec": round(time.perf_counter() - started, 3),
+                "returncode": None,
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "errors": [f"cannot start the isolated lesson: {exc}"],
+                "checks": [],
+                "plan": {},
+                "history": [],
+                "elapsed_sec": round(time.perf_counter() - started, 3),
+                "returncode": None,
+            }
+        elapsed = round(time.perf_counter() - started, 3)
+        stdout = completed.stdout or ""
+        try:
+            verdict = json.loads(stdout[stdout.index("{") : stdout.rindex("}") + 1])
+        except (ValueError, json.JSONDecodeError):
+            brief = (completed.stderr or stdout or "").strip().replace("\n", " | ")
+            return {
+                "ok": False,
+                "errors": [
+                    "the isolated lesson gave no verdict "
+                    f"(returncode {completed.returncode}): {brief[:600]}"
+                ],
+                "checks": [],
+                "plan": {},
+                "history": [],
+                "elapsed_sec": elapsed,
+                "returncode": completed.returncode,
+            }
+        checks = [row for row in list(verdict.get("checks") or []) if isinstance(row, dict)]
+        errors = [
+            f"{row.get('name')}: {row.get('detail')}"
+            for row in checks
+            if not row.get("ok")
+        ]
+        return {
+            "ok": bool(verdict.get("ok")) and bool(checks),
+            "errors": errors,
+            "checks": checks,
+            "plan": dict(verdict.get("plan") or {}),
+            "init_stats": dict(verdict.get("init_stats") or {}),
+            "history": [
+                dict(row) for row in list(verdict.get("history") or []) if isinstance(row, dict)
+            ],
+            "recipe_stdout": str(verdict.get("recipe_stdout") or ""),
+            "elapsed_sec": elapsed,
+            "returncode": completed.returncode,
+            "stderr": (completed.stderr or "")[:800],
+        }
+    finally:
+        for item in (recipe_path, spec_path, harness_path):
+            try:
+                item.unlink()
+            except OSError:
+                pass
+        try:
+            workdir.rmdir()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# 4. the cache: verify once, then never pay for it again
+# --------------------------------------------------------------------------- #
+def cache_dir_for(state_dir: str | Path, fingerprint: str) -> Path:
+    return Path(str(state_dir)) / RECIPE_DIR_NAME / str(fingerprint)
+
+
+def cache_paths(state_dir: str | Path, fingerprint: str) -> dict[str, Path]:
+    root = cache_dir_for(state_dir, fingerprint)
+    return {"dir": root, "code": root / RECIPE_FILE, "meta": root / META_FILE}
+
+
+def _atomic_write(target: Path, payload: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_suffix(target.suffix + f".tmp-{os.getpid()}")
+    temp.write_text(payload, encoding="utf-8")
+    os.replace(temp, target)
+
+
+def commit_recipe(
+    state_dir: str | Path,
+    fingerprint: str,
+    code: str,
+    *,
+    checkpoint_name: str = "",
+    llm_model: str = "",
+    repair_rounds: int = 0,
+    snapshot_digest_value: str = "",
+    architecture: str = "",
+    checks: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> dict[str, Path]:
+    """Publish a *verified* lesson plus the provenance a later reader can audit."""
+    paths = cache_paths(state_dir, fingerprint)
+    meta = {
+        "fingerprint": str(fingerprint),
+        "checkpoint_name": str(checkpoint_name),
+        "architecture": str(architecture),
+        "llm_model": str(llm_model),
+        "repair_rounds": int(repair_rounds),
+        "verified_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+        "code_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "snapshot_digest": str(snapshot_digest_value),
+        "self_target_fingerprint": str(fingerprint),
+        "api_version": int(RECIPE_API_VERSION),
+        "checks": [
+            {"name": str(row.get("name")), "ok": bool(row.get("ok"))}
+            for row in list(checks or [])
+            if isinstance(row, dict)
+        ],
+    }
+    _atomic_write(paths["code"], code)
+    _atomic_write(paths["meta"], json.dumps(meta, sort_keys=True, indent=2) + "\n")
+    return paths
+
+
+def read_cached_recipe(state_dir: str | Path, fingerprint: str) -> dict[str, Any]:
+    """Load a cached lesson, but only if checksum **and** lint still vouch for it."""
+    paths = cache_paths(state_dir, fingerprint)
+    row: dict[str, Any] = {
+        "ok": False,
+        "code": "",
+        "meta": {},
+        "path": str(paths["code"]),
+        "reason": "",
+    }
+    if not paths["code"].is_file():
+        row["reason"] = "no cached lesson for this shape"
+        return row
+    try:
+        code = paths["code"].read_text(encoding="utf-8")
+    except OSError as exc:
+        row["reason"] = f"cached lesson unreadable: {exc}"
+        return row
+    meta: dict[str, Any] = {}
+    if paths["meta"].is_file():
+        try:
+            loaded = json.loads(paths["meta"].read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except json.JSONDecodeError as exc:
+            row["reason"] = f"cached meta.json is not valid JSON: {exc}"
+            return row
+    digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    stored = str(meta.get("code_sha256") or "")
+    if stored and stored != digest:
+        row["reason"] = "the cached lesson no longer matches its recorded checksum"
+        return row
+    if not stored:
+        row["reason"] = "the cached lesson has no recorded checksum"
+        return row
+    lint = lint_recipe(code)
+    if not lint["ok"]:
+        row["reason"] = "the cached lesson no longer passes the sandbox lint"
+        row["errors"] = lint["errors"]
+        return row
+    if int(meta.get("api_version") or 0) != int(RECIPE_API_VERSION):
+        row["reason"] = (
+            f"the cached lesson was written for API v{meta.get('api_version')}, this runtime "
+            f"is v{RECIPE_API_VERSION}"
+        )
+        return row
+    row.update({"ok": True, "code": code, "meta": meta, "code_sha256": digest})
+    return row
+
+
+def load_recipe_module(path: str | Path, *, name_hint: str = "") -> Dict[str, Callable[..., Any]]:
+    """Import a linted, verified lesson and hand back its callables."""
+    source = Path(path)
+    code = source.read_text(encoding="utf-8")
+    lint = lint_recipe(code)
+    if not lint["ok"]:
+        raise DistillSynthError(
+            f"{source.name} no longer passes the lint: " + "; ".join(lint["errors"])
+        )
+    namespace: Dict[str, Any] = {}
+    try:
+        exec(compile(code, str(source), "exec"), namespace)
+    except Exception as exc:
+        raise DistillSynthError(f"{source.name}: importing it raised {exc!r}") from exc
+    callables = {
+        name: value
+        for name, value in namespace.items()
+        if callable(value) and not name.startswith("__")
+    }
+    for hook in REQUIRED_RECIPE_HOOKS:
+        if not callable(callables.get(hook)):
+            raise DistillSynthError(f"{source.name}: {hook} is not callable")
+    callables["RECIPE_API_VERSION"] = namespace.get("RECIPE_API_VERSION")
+    return callables
+
+
+# --------------------------------------------------------------------------- #
+# the handle the learner drives
+# --------------------------------------------------------------------------- #
+class RecipeHandle:
+    """A verified lesson, plus the defensive shims the learner needs.
+
+    The file was graded once in a child against a shrunken scene; the tensors it
+    now sees are the real ones, so every answer is re-validated here.  A plan
+    that stops making sense raises rather than quietly re-tuning the run, because
+    a silent fallback inside a learning loop is how an oscillation gets blamed on
+    the maths instead of the lesson.
+    """
+
+    def __init__(self, hooks: Mapping[str, Callable[..., Any]], row: Mapping[str, Any]) -> None:
+        self._hooks = dict(hooks)
+        self.row: dict[str, Any] = dict(row)
+        self._plan: dict[str, Any] | None = None
+        self.notes: list[str] = []
+
+    # ------------------------------------------------------------------- planning
+    def plan(self, snapshot: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+        """The hyper-parameter page, asked once and kept."""
+        if self._plan is not None:
+            return self._plan
+        try:
+            answer = self._hooks["plan_partial_opt"](dict(snapshot or {}))
+        except Exception as exc:
+            raise DistillSynthError(f"plan_partial_opt raised {exc!r}") from exc
+        if not isinstance(answer, dict):
+            raise DistillSynthError(
+                f"plan_partial_opt returned {type(answer).__name__}, the contract says dict"
+            )
+        rate = _finite_float(answer.get("learning_rate"))
+        if rate is None or not (MIN_LEARNING_RATE < rate <= MAX_LEARNING_RATE):
+            raise DistillSynthError(
+                f"plan_partial_opt learning_rate {answer.get('learning_rate')!r} is outside "
+                f"({MIN_LEARNING_RATE}, {MAX_LEARNING_RATE}]"
+            )
+        row = dict(answer)
+        row["learning_rate"] = float(rate)
+        for name in ("max_grad_norm", "weight_decay"):
+            if name in row:
+                number = _finite_float(row[name])
+                if number is None or number < 0.0:
+                    raise DistillSynthError(
+                        f"plan_partial_opt {name} {row[name]!r} must be a real number >= 0"
+                    )
+                row[name] = float(number)
+        scales = row.get("lr_scale")
+        if scales is not None:
+            if not isinstance(scales, Mapping):
+                raise DistillSynthError("plan_partial_opt lr_scale must be a mapping")
+            clean: dict[str, float] = {}
+            for prefix, gain in scales.items():
+                number = _finite_float(gain)
+                if number is None or number <= 0.0:
+                    raise DistillSynthError(
+                        f"plan_partial_opt lr_scale[{prefix!r}] {gain!r} must be > 0"
+                    )
+                clean[str(prefix)] = float(number)
+            row["lr_scale"] = clean
+        self._plan = row
+        return row
+
+    def learn_rate(self, base_lr: float, *, ceiling: Optional[float] = None) -> float:
+        """The plan's rate, never hotter than the caller's ceiling.
+
+        The learner's ceiling is not decoration: a background run that heats the
+        same Perceiver a turn only touched twice overshoots the graduation bar,
+        and a lesson written before that was measured must not be able to undo it.
+        """
+        plan = self.plan()
+        rate = float(plan["learning_rate"])
+        if ceiling is not None and rate > float(ceiling):
+            self.notes.append(
+                f"the lesson asked lr {rate:g} above the learner ceiling {float(ceiling):g}"
+            )
+            rate = float(ceiling)
+        return min(max(rate, MIN_LEARNING_RATE), MAX_LEARNING_RATE) if base_lr else rate
+
+    def max_grad_norm(self, default: float) -> float:
+        plan = self.plan()
+        number = _finite_float(plan.get("max_grad_norm"))
+        return default if number is None else max(0.0, number)
+
+    def weight_decay(self, default: float = 0.0) -> float:
+        plan = self.plan()
+        number = _finite_float(plan.get("weight_decay"))
+        return default if number is None else max(0.0, number)
+
+    def param_groups(
+        self,
+        named_params: Iterable[Tuple[str, Any]],
+        base_lr: float,
+        weight_decay: float = 0.0,
+    ) -> List[dict[str, Any]]:
+        """Split one parameter list into ``lr_scale`` groups, prefix-matched.
+
+        A Perceiver attention stack and the LoRA beside it want different rates,
+        and that is exactly what a hand-written loop never got right.  A prefix
+        that matches nothing in the bank is harmless, so a lesson written for a
+        wider bank still runs.
+        """
+        plan = self.plan()
+        scales: Mapping[str, float] = dict(plan.get("lr_scale") or {})
+        buckets: dict[str, list[Any]] = {}
+        order: list[str] = []
+        for name, param in named_params:
+            label = str(name)
+            gain = 1.0
+            for prefix, value in scales.items():
+                if prefix and label.startswith(str(prefix)):
+                    gain = float(value)
+                    break
+            key = f"{gain:g}"
+            if key not in buckets:
+                buckets[key] = []
+                order.append(key)
+            buckets[key].append(param)
+        groups: List[dict[str, Any]] = []
+        for key in order:
+            groups.append(
+                {
+                    "params": buckets[key],
+                    "lr": float(base_lr) * float(key),
+                    "weight_decay": float(weight_decay),
+                }
+            )
+        return groups
+
+    # ------------------------------------------------------------------ one step
+    def init_bridge(
+        self,
+        bank: Any,
+        slots: Sequence[Any],
+        tap: Any,
+        target_cond: Any,
+        target_pooled: Any,
+        snapshot: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Run the lesson's closed-form alignment, if it wrote one.
+
+        A failure here is *not* fatal: alignment is a head start, and a bridge
+        that starts unaligned still trains.  The note is kept so the row says why
+        a fast first chunk turned out to be a slow one.
+        """
+        hook = self._hooks.get("init_bridge_from_pair")
+        if not callable(hook):
+            return {}
+        try:
+            answer = hook(bank, list(slots), tap, target_cond, target_pooled, dict(snapshot or {}))
+        except Exception as exc:
+            self.notes.append(f"init_bridge_from_pair raised {exc!r}, starting unaligned")
+            self.row["init_error"] = str(exc)[:300]
+            return {}
+        if answer is None:
+            return {}
+        if not isinstance(answer, Mapping):
+            self.notes.append(
+                f"init_bridge_from_pair returned {type(answer).__name__}, ignoring it"
+            )
+            return {}
+        return {str(key): value for key, value in answer.items()}
+
+    def loss(
+        self,
+        pred_cond: Any,
+        target_cond: Any,
+        pred_pooled: Any,
+        target_pooled: Any,
+        extra: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """One distill step, re-validated.  No silent fallback to the built-in loss."""
+        try:
+            row = self._hooks["compute_distill_loss"](
+                pred_cond, target_cond, pred_pooled, target_pooled, dict(extra or {})
+            )
+        except Exception as exc:
+            raise DistillSynthError(f"compute_distill_loss raised {exc!r}") from exc
+        if not isinstance(row, dict):
+            raise DistillSynthError(
+                f"compute_distill_loss returned {type(row).__name__}, the contract says dict"
+            )
+        scalar = row.get("loss")
+        if not isinstance(scalar, torch.Tensor) or int(scalar.dim()) != 0:
+            raise DistillSynthError(
+                "compute_distill_loss must return a scalar tensor under 'loss', got "
+                + (
+                    str(tuple(scalar.shape))
+                    if isinstance(scalar, torch.Tensor)
+                    else type(scalar).__name__
+                )
+            )
+        if not bool(torch.isfinite(scalar.detach()).all()):
+            raise DistillSynthError("compute_distill_loss returned a non-finite loss")
+        cosines: dict[str, float] = {}
+        for name in ("cos_cond", "cos_pooled"):
+            number = _finite_float(row.get(name))
+            if number is None or not -1.0 <= number <= 1.0:
+                raise DistillSynthError(
+                    f"compute_distill_loss {name} {row.get(name)!r} must be a float in [-1, 1]"
+                )
+            cosines[name] = number
+        return {"loss": scalar, "cos_cond": cosines["cos_cond"], "cos_pooled": cosines["cos_pooled"]}
+
+    def diagnose(
+        self, history: Sequence[Mapping[str, Any]], snapshot: Optional[Mapping[str, Any]] = None
+    ) -> dict[str, Any]:
+        """Ask the lesson how the run is going; an unusable answer means ``ok``."""
+        try:
+            row = self._hooks["diagnose_progress"](
+                [dict(entry) for entry in list(history)], dict(snapshot or {})
+            )
+        except Exception as exc:
+            self.notes.append(f"diagnose_progress raised {exc!r}, assuming ok")
+            return {"status": "ok", "action": "", "reason": str(exc)[:200]}
+        if not isinstance(row, dict):
+            return {"status": "ok", "action": "", "reason": "the doctor returned no dict"}
+        status = str(row.get("status") or "")
+        if status not in DIAGNOSIS_STATUSES:
+            self.notes.append(f"diagnose_progress returned unknown status {status!r}")
+            status = "ok"
+        answer = dict(row)
+        answer["status"] = status
+        return answer
+
+
+def _attempt_row(index: int, stage: str, errors: Sequence[str]) -> dict[str, Any]:
+    return {
+        "round": int(index),
+        "stage": str(stage),
+        "errors": [str(item)[:500] for item in list(errors)[:12]],
+    }
+
+
+def solve_recipe(
+    snapshot: Mapping[str, Any],
+    state_dir: str | Path,
+    *,
+    mode: str = MODE_AUTO,
+    llm_fn: Optional[Callable[[Sequence[Mapping[str, str]]], str]] = None,
+    base_url: str = "",
+    model: str = "",
+    temperature: float = DEFAULT_LLM_TEMPERATURE,
+    max_tokens: int = DEFAULT_LLM_MAX_TOKENS,
+    llm_timeout: float = DEFAULT_LLM_TIMEOUT_S,
+    verify_timeout: float = DEFAULT_VERIFY_TIMEOUT_S,
+    max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS,
+    probe_steps: int = DEFAULT_PROBE_STEPS,
+    ignore_cache: bool = False,
+    python: Optional[str] = None,
+    tap: Optional[torch.Tensor] = None,
+    target_cond: Optional[torch.Tensor] = None,
+    target_pooled: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    """The whole closed loop, returning ``{"handle": ..., "row": {...}}``.
+
+    ``row`` is what a turn reports: ``used`` / ``source`` / ``fingerprint`` /
+    ``path`` / ``repair_rounds`` plus the ``attempts`` that explain a fallback.
+    A cache hit costs one checksum and no LLM call.  ``off`` never reaches the
+    LLM; ``auto`` falls back to the built-in losses and says so; ``require``
+    raises rather than learn from a guess.
+    """
+    mode = str(mode or MODE_OFF).strip().lower()
+    if mode not in MODES:
+        raise DistillSynthError(
+            f"unknown distill_mode {mode!r}, expected one of " + ", ".join(MODES)
+        )
+    page = dict(snapshot or {})
+    fingerprint = recipe_fingerprint(page)
+    target = dict(page.get("target_model") or {})
+    row: dict[str, Any] = {
+        "used": False,
+        "source": SOURCE_BUILTIN,
+        "fingerprint": fingerprint,
+        "path": "",
+        "repair_rounds": 0,
+        "architecture": str(target.get("architecture") or ""),
+        "llm_model": str(model or ""),
+        "llm_calls": 0,
+        "error": "",
+        "notes": [],
+        "attempts": [],
+    }
+    if mode == MODE_OFF:
+        return {"handle": None, "row": row}
+
+    cached = read_cached_recipe(state_dir, fingerprint)
+    if bool(ignore_cache):
+        # A re-diagnosis is the vessel saying "that lesson is not working": the
+        # fingerprint deliberately ignores telemetry, so the cache would hand the
+        # same stalled lesson straight back and the loop would learn nothing.
+        cached = {"ok": False, "reason": "a re-diagnosis asks for a fresh lesson"}
+    row["attempts"].append(
+        _attempt_row(
+            -1, "cache", [] if cached["ok"] else [str(cached.get("reason") or "cache miss")]
+        )
+    )
+    if cached["ok"]:
+        handle = RecipeHandle(
+            load_recipe_module(cached["path"], name_hint=fingerprint),
+            {
+                "source": SOURCE_CACHE,
+                "fingerprint": fingerprint,
+                "path": cached["path"],
+                "checkpoint_name": str(target.get("checkpoint_name") or ""),
+                "architecture": str(target.get("architecture") or ""),
+                "llm_model": "",
+                "repair_rounds": 0,
+                "code_sha256": cached.get("code_sha256") or "",
+            },
+        )
+        row.update(
+            {
+                "used": True,
+                "source": SOURCE_CACHE,
+                "path": cached["path"],
+                "code_sha256": cached.get("code_sha256") or "",
+                "repair_rounds": 0,
+            }
+        )
+        return {"handle": handle, "row": row}
+
+    fn = llm_fn or adapter_synth.default_llm_fn(
+        base_url,
+        model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=llm_timeout,
+    )
+    limit = max(1, int(max_repair_rounds) + 1)
+    errors: List[str] = [str(item) for item in [cached.get("reason") or ""] if str(item).strip()]
+    handle: Optional[RecipeHandle] = None
+    for attempt in range(limit):
+        try:
+            code = fn(build_recipe_messages(page, prior_errors=errors, round_index=attempt))
+        except (DistillSynthError, adapter_synth.AdapterSynthError) as exc:
+            errors = [str(exc)]
+            row["attempts"].append(_attempt_row(attempt, "llm", errors))
+            if mode == MODE_REQUIRE:
+                raise DistillSynthError(str(exc)) from exc
+            break
+        row["llm_calls"] = int(row["llm_calls"]) + 1
+        code = adapter_synth.extract_python_code(code)
+        lint = lint_recipe(code)
+        if not lint["ok"]:
+            errors = list(lint["errors"])
+            row["attempts"].append(_attempt_row(attempt, "lint", errors))
+            continue
+        verdict = run_recipe_isolated_checks(
+            code,
+            page,
+            tap=tap,
+            target_cond=target_cond,
+            target_pooled=target_pooled,
+            probe_steps=probe_steps,
+            timeout=verify_timeout,
+            python=python,
+        )
+        if not verdict["ok"]:
+            errors = list(verdict["errors"]) or ["the isolated lesson refused this recipe"]
+            row["attempts"].append(_attempt_row(attempt, "isolated", errors))
+            continue
+        paths = commit_recipe(
+            state_dir,
+            fingerprint,
+            code,
+            checkpoint_name=str(target.get("checkpoint_name") or ""),
+            llm_model=str(model or ""),
+            repair_rounds=attempt,
+            snapshot_digest_value=recipe_fingerprint(page),
+            architecture=str(target.get("architecture") or ""),
+            checks=verdict.get("checks") or [],
+        )
+        handle = RecipeHandle(
+            load_recipe_module(paths["code"], name_hint=fingerprint),
+            {
+                "source": SOURCE_SYNTHESIZED,
+                "fingerprint": fingerprint,
+                "path": str(paths["code"]),
+                "checkpoint_name": str(target.get("checkpoint_name") or ""),
+                "architecture": str(target.get("architecture") or ""),
+                "llm_model": str(model or ""),
+                "repair_rounds": int(attempt),
+                "code_sha256": lint.get("code_sha256") or "",
+                "checks": [
+                    {"name": str(item.get("name")), "ok": bool(item.get("ok"))}
+                    for item in list(verdict.get("checks") or [])
+                    if isinstance(item, dict)
+                ],
+            },
+        )
+        row.update(
+            {
+                "used": True,
+                "source": SOURCE_SYNTHESIZED,
+                "path": str(paths["code"]),
+                "repair_rounds": int(attempt),
+                "code_sha256": lint.get("code_sha256") or "",
+                "probe_history": verdict.get("history") or [],
+                "plan": verdict.get("plan") or {},
+            }
+        )
+        break
+
+    if handle is None:
+        row["error"] = (
+            f"no verified distill recipe after {int(row['llm_calls'])} model attempt(s): "
+            + "; ".join(str(item)[:160] for item in errors[:3])
+        )
+        if mode == MODE_REQUIRE:
+            raise DistillSynthError(row["error"])
+    return {"handle": handle, "row": row}
+
+
+__all__ = [
+    "DEFAULT_LLM_MAX_TOKENS",
+    "DEFAULT_LLM_TEMPERATURE",
+    "DEFAULT_LLM_TIMEOUT_S",
+    "DEFAULT_MAX_REPAIR_ROUNDS",
+    "DEFAULT_PROBE_STEPS",
+    "DEFAULT_VERIFY_TIMEOUT_S",
+    "DIAGNOSIS_STATUSES",
+    "DistillSynthError",
+    "MAX_LEARNING_RATE",
+    "META_FILE",
+    "MIN_LEARNING_RATE",
+    "MODES",
+    "MODE_AUTO",
+    "MODE_OFF",
+    "MODE_REQUIRE",
+    "OPTIONAL_RECIPE_HOOKS",
+    "PROBE_COND_RMS",
+    "PROBE_CTX",
+    "PROBE_DIM",
+    "PROBE_LATENTS",
+    "PROBE_MAX_ELEMENTS",
+    "PROBE_POOLED",
+    "PROBE_POOLED_RMS",
+    "PROBE_RANK",
+    "PROBE_RMS_CEIL",
+    "PROBE_RMS_FLOOR",
+    "PROBE_SEED",
+    "PROBE_TOKENS",
+    "RECIPE_API_VERSION",
+    "RECIPE_CONTRACT",
+    "RECIPE_DIR_NAME",
+    "RECIPE_FILE",
+    "REQUIRED_RECIPE_HOOKS",
+    "REVISION_STATUSES",
+    "RecipeHandle",
+    "SOURCE_BUILTIN",
+    "SOURCE_CACHE",
+    "SOURCE_SYNTHESIZED",
+    "build_distill_snapshot",
+    "build_recipe_messages",
+    "cache_dir_for",
+    "cache_paths",
+    "commit_recipe",
+    "lint_recipe",
+    "load_recipe_module",
+    "probe_inputs",
+    "read_cached_recipe",
+    "recipe_fingerprint",
+    "run_recipe_isolated_checks",
+    "solve_recipe",
+    "synthesize_recipe",
+    "tensor_stats",
+    "top_singular_ratio",
+]

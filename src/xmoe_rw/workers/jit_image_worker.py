@@ -316,6 +316,7 @@ def run_oneshot(
         row.get("cold_experts") or None,
         row.get("bootstrap_prompts"),
         threaded=bool(row.get("threaded", False)),
+        warm_experts=row.get("warm_experts") or row.get("fired_experts"),
     )
     h_post_path = row.get("h_post_path") or row.get("hidden_post_path")
     h_post = load_tap(h_post_path, key=row.get("h_post_key"), name="h_post_path") if h_post_path else None
@@ -827,6 +828,7 @@ def serve_ndjson(
                     row.get("cold_experts") or None,
                     row.get("bootstrap_prompts"),
                     threaded=bool(row.get("threaded", True)),
+                    warm_experts=row.get("warm_experts") or row.get("fired_experts"),
                 )
                 out.emit({
                     "event": ACCEPTED_EVENT,
@@ -863,6 +865,7 @@ def serve_ndjson(
                     session.start_pre_evolve(
                         h_pre, _prompt_of(row), row.get("cold_experts") or None,
                         row.get("bootstrap_prompts"), threaded=False,
+                        warm_experts=row.get("warm_experts") or row.get("fired_experts"),
                     )
                 stop_watch.set()
                 if session is not None:

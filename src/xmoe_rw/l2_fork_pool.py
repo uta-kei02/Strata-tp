@@ -36,7 +36,7 @@ import hashlib
 import json
 import os
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -91,6 +91,28 @@ _TRANSITIONS: dict[str, tuple[str, ...]] = {
     STATE_PRUNED: (),
 }
 
+#: where a fork was grown from.  ``warm_l2_l1`` names a host that *actually
+#: fired* on the 5070 during prefill and rode back to the 2080 Ti; the older
+#: cold-slot ledger stays under ``cold_legacy`` so an existing caller keeps the
+#: answer it always got.
+FORK_POLICY_WARM_L2_L1 = "warm_l2_l1"
+FORK_POLICY_COLD_LEGACY = "cold_legacy"
+FORK_POLICIES: tuple[str, ...] = (FORK_POLICY_WARM_L2_L1, FORK_POLICY_COLD_LEGACY)
+
+#: the tier the host expert held when it fired.  ``L2-L1`` is the promotion
+#: band: an expert that left the 5070 for the 2080 Ti in this very window.
+TIER_L1 = "L1"
+TIER_L2 = "L2"
+TIER_L2_L1 = "L2-L1"
+TIER_UNKNOWN = "unknown"
+ORIGIN_TIERS: tuple[str, ...] = (TIER_L1, TIER_L2, TIER_L2_L1, TIER_UNKNOWN)
+#: which tier a tie is broken in favour of, and which tiers count as fired
+_TIER_RANK: dict[str, int] = {TIER_L2: 0, TIER_L2_L1: 1, TIER_L1: 2, TIER_UNKNOWN: 3}
+FIRED_TIERS: tuple[str, ...] = (TIER_L2, TIER_L2_L1, TIER_L1)
+
+#: the most warm hosts one turn may fork from
+WARM_FORK_TOP_K = 4
+
 DEFAULT_MAX_SLOTS = 16
 #: how many pruned forks stay in the manifest for forensics
 PRUNED_HISTORY = 32
@@ -117,6 +139,34 @@ def normalize_state(value: Any) -> str:
     if state not in STATES:
         raise L2ForkPoolError(f"unknown fork state {str(value)!r}; expected one of " + ", ".join(STATES))
     return state
+
+
+def normalize_fork_policy(value: Any) -> str:
+    """The fork-source policy: an empty value is the legacy ledger."""
+    policy = str(value or "").strip().lower()
+    if not policy:
+        return FORK_POLICY_COLD_LEGACY
+    if policy not in FORK_POLICIES:
+        raise L2ForkPoolError(
+            f"unknown fork policy {str(value)!r}; expected one of " + ", ".join(FORK_POLICIES)
+        )
+    return policy
+
+
+def normalize_origin_tier(value: Any) -> str:
+    """Which tier a host held; anything unreadable is ``unknown``, never a guess."""
+    tier = str(value or "").strip().lower().replace("_", "-").replace("/", "-")
+    if tier in ("", "none", "unknown"):
+        return TIER_UNKNOWN
+    if tier in ("l2-1", "l2-2", "l2-1-promoted", "promoted", "l2-to-l1"):
+        return TIER_L2_L1
+    if tier == "l2-l1":
+        return TIER_L2_L1
+    if tier == "l1":
+        return TIER_L1
+    if tier == "l2":
+        return TIER_L2
+    return TIER_UNKNOWN
 
 
 def canonical_origin(raw: Any) -> tuple[str, dict[str, int] | None]:
@@ -191,6 +241,181 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# warm experts: the hosts that actually fired
+# --------------------------------------------------------------------------- #
+@dataclass
+class WarmExpert:
+    """One host expert that fired, with the numbers that prove it fired.
+
+    ``weight`` is a borrowed reference.  Only reads happen against it -- shape,
+    statistics and a content fingerprint -- and no code in this module ever
+    writes into it, attaches a gradient to it, or binds a trainable parameter
+    to it, so a fork grown from a warm host cannot dent the weights the vessel
+    is decoding with.  The child owns a delta file of its own.
+    """
+
+    slot: ColdSlot
+    tier: str = TIER_UNKNOWN
+    fire_count: int = 0
+    router_weight: float = 0.0
+    score: float = 0.0
+    weight: Any = None
+
+    @property
+    def key(self) -> str:
+        """``"L12/E88"`` -- the name the router and the ledger already use."""
+        return self.slot.key
+
+    @property
+    def fingerprint(self) -> str:
+        """sha256 over the origin weight bytes, or "" when no tensor came with it.
+
+        Asked for, not carried: hashing a multi-megabyte expert on every row
+        would tax a turn that never looks at it.
+        """
+        if self.weight is None:
+            return ""
+        try:
+            flat = self.weight.detach().to("cpu", torch.float32).contiguous()
+        except Exception:
+            return ""
+        return hashlib.sha256(bytes(flat.numpy().tobytes())).hexdigest()
+
+    def weight_stats(self) -> dict[str, Any]:
+        """Read-only shape / RMS of the referenced weight (empty when absent)."""
+        if self.weight is None:
+            return {}
+        try:
+            flat = self.weight.detach().to("cpu", torch.float32).reshape(-1)
+            return {
+                "shape": [int(n) for n in self.weight.shape],
+                "rms": float(flat.pow(2).mean().sqrt().item()) if int(flat.numel()) else 0.0,
+                "min": float(flat.min().item()) if int(flat.numel()) else 0.0,
+                "max": float(flat.max().item()) if int(flat.numel()) else 0.0,
+            }
+        except Exception:
+            return {}
+
+    def as_dict(self, *, with_fingerprint: bool = False) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "slot": self.slot.as_dict(),
+            "key": self.key,
+            "tier": normalize_origin_tier(self.tier),
+            "fire_count": int(self.fire_count),
+            "router_weight": float(self.router_weight),
+            "score": float(self.score),
+        }
+        if with_fingerprint:
+            row["fingerprint"] = self.fingerprint
+            row["weight_stats"] = self.weight_stats()
+        return row
+
+
+def warm_experts_from_rows(rows: Iterable[Any] | None) -> list[WarmExpert]:
+    """Read a ``warm_experts`` / ``fired_experts`` list into :class:`WarmExpert`.
+
+    One row may be a :class:`WarmExpert`, a mapping with ``layer`` + ``expert``
+    (or ``expert_id``) and optional ``tier`` / ``fire_count` /
+    ``router_weight`` / ``score`` / ``weight``, a slot name such as
+    ``"L0/E18"`` carried as the row itself or under ``origin_key`` / ``slot`` /
+    ``key``, or a bare ``(layer, expert)`` pair.  A row that names no slot is
+    dropped rather than guessed at: a fork whose parent is invented cannot be
+    audited afterwards.
+    """
+    out: list[WarmExpert] = []
+    seen: set[str] = set()
+    for raw in rows or ():
+        if isinstance(raw, WarmExpert):
+            expert = WarmExpert(
+                slot=raw.slot,
+                tier=normalize_origin_tier(raw.tier),
+                fire_count=int(raw.fire_count or 0),
+                router_weight=float(raw.router_weight or 0.0),
+                score=float(raw.score or 0.0),
+                weight=raw.weight,
+            )
+        else:
+            payload: Any = raw
+            if isinstance(payload, str):
+                payload = {"origin_key": payload}
+            elif isinstance(payload, (tuple, list)) and len(payload) == 2:
+                payload = {"layer": payload[0], "expert": payload[1]}
+            if not isinstance(payload, Mapping):
+                continue
+            try:
+                slot = ColdSlot.from_any(payload)
+            except Exception:
+                slot = None
+            if slot is None:
+                for field_name in ("origin_key", "slot", "key"):
+                    named = payload.get(field_name)
+                    if named is None or not str(named).strip():
+                        continue
+                    try:
+                        slot = ColdSlot.from_any(named)
+                    except Exception:
+                        slot = None
+                        continue
+                    break
+            if slot is None:
+                continue
+            expert = WarmExpert(
+                slot=slot,
+                tier=normalize_origin_tier(payload.get("tier")),
+                fire_count=int(payload.get("fire_count", payload.get("count", 0)) or 0),
+                router_weight=float(
+                    payload.get("router_weight", payload.get("router", 0.0)) or 0.0
+                ),
+                score=float(payload.get("score", 0.0) or 0.0),
+                weight=payload.get("weight"),
+            )
+        if expert.key in seen:
+            continue
+        seen.add(expert.key)
+        out.append(expert)
+    return out
+
+
+def rank_warm_experts(
+    rows: Iterable[Any] | None,
+    *,
+    top_k: int = WARM_FORK_TOP_K,
+) -> list[WarmExpert]:
+    """The hosts a fork should be grown from, best first.
+
+    Only a host that actually fired counts (``fire_count > 0``) and only on a
+    tier the vessel can hand back -- ``L2``, the ``L2-L1`` promotion band, or
+    ``L1``.  A cold never-fired slot is excluded on purpose: it carries no
+    evidence about this turn.  The order is fire frequency, then router weight,
+    then score; the tier the promotion path prefers breaks the first tie and
+    the slot key breaks the last one, so two runs of one log agree.
+    """
+    experts = [
+        replace(
+            row,
+            tier=normalize_origin_tier(row.tier),
+        )
+        for row in warm_experts_from_rows(rows)
+    ]
+    fired = [
+        row
+        for row in experts
+        if int(row.fire_count) > 0 and normalize_origin_tier(row.tier) in FIRED_TIERS
+    ]
+    fired.sort(
+        key=lambda row: (
+            -int(row.fire_count),
+            -float(row.router_weight),
+            -float(row.score),
+            _TIER_RANK.get(normalize_origin_tier(row.tier), 3),
+            row.key,
+        )
+    )
+    limit = int(top_k) if int(top_k) > 0 else int(WARM_FORK_TOP_K)
+    return fired[:limit]
+
+
+# --------------------------------------------------------------------------- #
 # one fork
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -212,6 +437,11 @@ class ForkRecord:
     score_pooled: float = 0.0
     steps: int = 0
     gate_note: str = ""
+    #: ``warm_l2_l1`` when a fired host was the parent, ``cold_legacy`` otherwise
+    fork_policy: str = FORK_POLICY_COLD_LEGACY
+    origin_tier: str = TIER_UNKNOWN
+    fire_count: int = 0
+    router_weight: float = 0.0
     weights: dict[str, Any] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
@@ -241,6 +471,10 @@ class ForkRecord:
             "score_pooled": float(self.score_pooled),
             "steps": int(self.steps),
             "gate_note": str(self.gate_note),
+            "fork_policy": normalize_fork_policy(self.fork_policy),
+            "origin_tier": normalize_origin_tier(self.origin_tier),
+            "fire_count": int(self.fire_count),
+            "router_weight": float(self.router_weight),
             "weights": dict(self.weights),
             "history": [dict(row) for row in self.history],
             "meta": dict(self.meta),
@@ -271,6 +505,10 @@ class ForkRecord:
             score_pooled=float(row.get("score_pooled", 0.0) or 0.0),
             steps=int(row.get("steps", 0) or 0),
             gate_note=str(row.get("gate_note") or ""),
+            fork_policy=normalize_fork_policy(row.get("fork_policy")),
+            origin_tier=normalize_origin_tier(row.get("origin_tier")),
+            fire_count=int(row.get("fire_count", 0) or 0),
+            router_weight=float(row.get("router_weight", 0.0) or 0.0),
             weights=dict(row.get("weights") or {}),
             history=[dict(entry) for entry in (row.get("history") or [])],
             meta=dict(row.get("meta") or {}),
@@ -337,6 +575,10 @@ class L2ForkPool:
         track: Any = TRACK_MODALITY_GEN,
         seed_key: Any = None,
         nearest_fork_id: Any = None,
+        fork_policy: Any = None,
+        origin_tier: Any = None,
+        fire_count: Any = 0,
+        router_weight: Any = 0.0,
     ) -> ForkRecord:
         """Register a child of host ``origin_key`` as a learning fork.
 
@@ -364,6 +606,10 @@ class L2ForkPool:
                 nearest_fork_id=str(nearest_fork_id or ""),
                 created_turn=int(self._turn),
                 last_used_turn=int(self._turn),
+                fork_policy=normalize_fork_policy(fork_policy),
+                origin_tier=normalize_origin_tier(origin_tier),
+                fire_count=int(fire_count or 0),
+                router_weight=float(router_weight or 0.0),
             )
             record.history.append(
                 {"state": STATE_FORKED, "turn": int(self._turn), "why": "forked from " + key}
@@ -768,6 +1014,10 @@ class L2ForkPool:
                         "has_weights": bool(row.has_weights),
                         "idle_turns": int(self._turn) - int(row.last_used_turn),
                         "seeded_from": str(row.nearest_fork_id),
+                        "fork_policy": normalize_fork_policy(row.fork_policy),
+                        "origin_tier": normalize_origin_tier(row.origin_tier),
+                        "fire_count": int(row.fire_count),
+                        "router_weight": float(row.router_weight),
                     }
                     for _, row in sorted(self._records.items())
                 ],
@@ -778,6 +1028,10 @@ class L2ForkPool:
                         "track": row.get("track"),
                         "reason": row.get("pruned_reason"),
                         "turn": row.get("pruned_turn"),
+                        "fork_policy": normalize_fork_policy(row.get("fork_policy")),
+                        "origin_tier": normalize_origin_tier(row.get("origin_tier")),
+                        "fire_count": int(row.get("fire_count", 0) or 0),
+                        "router_weight": float(row.get("router_weight", 0.0) or 0.0),
                     }
                     for row in self._pruned
                 ],
@@ -787,6 +1041,10 @@ class L2ForkPool:
 __all__ = [
     "ACTIVE_STATES",
     "DEFAULT_MAX_SLOTS",
+    "FIRED_TIERS",
+    "FORK_POLICIES",
+    "FORK_POLICY_COLD_LEGACY",
+    "FORK_POLICY_WARM_L2_L1",
     "ForkRecord",
     "L2ForkPool",
     "L2ForkPoolError",
@@ -795,19 +1053,30 @@ __all__ = [
     "POOL_KEY_FILENAME",
     "POOL_MANIFEST_FILENAME",
     "PRUNED_HISTORY",
+    "ORIGIN_TIERS",
     "STATE_ARCHIVED",
     "STATE_FORKED",
     "STATE_GATED_ACTIVE",
     "STATE_MATURING",
     "STATE_PRUNED",
     "STATES",
+    "TIER_L1",
+    "TIER_L2",
+    "TIER_L2_L1",
+    "TIER_UNKNOWN",
     "TRACKS",
     "TRACK_LINGUISTIC_RW",
     "TRACK_MODALITY_GEN",
+    "WARM_FORK_TOP_K",
+    "WarmExpert",
     "canonical_origin",
     "key_from_tap",
+    "normalize_fork_policy",
+    "normalize_origin_tier",
     "normalize_state",
+    "rank_warm_experts",
     "search_key",
     "normalize_track",
     "unit_norm_key",
+    "warm_experts_from_rows",
 ]

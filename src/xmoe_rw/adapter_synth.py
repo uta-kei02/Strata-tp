@@ -439,16 +439,30 @@ def _arg_count(fn: ast.FunctionDef) -> int:
     return required if not args.vararg else given + 99
 
 
-def lint_adapter(source: str) -> dict[str, Any]:
+def lint_source(
+    source: str,
+    *,
+    version_const: str = "ADAPTER_API_VERSION",
+    required_hooks: Optional[Mapping[str, int]] = None,
+    optional_hooks: Sequence[str] = OPTIONAL_HOOKS,
+    filename: str = ADAPTER_FILE,
+    kind: str = "adapter",
+) -> dict[str, Any]:
     """Refuse unsafe or non-conforming python *before* executing it.
 
-    The gate is deliberately blunt: an adapter is a maths shim, so anything that
-    looks like it wants a file handle, a subprocess or the interpreter's own
-    bookkeeping is rejected on sight rather than sandboxed at runtime.
+    The gate is deliberately blunt: a generated shim is a maths file, so
+    anything that looks like it wants a file handle, a subprocess or the
+    interpreter's own bookkeeping is rejected on sight rather than sandboxed at
+    runtime.  Only the module-level constants change between dialects: an
+    adapter signs itself with ``ADAPTER_API_VERSION`` and a distill recipe with
+    ``RECIPE_API_VERSION``, and each names its own required hooks.
     """
+    wanted: Dict[str, int] = dict(
+        required_hooks if required_hooks is not None else REQUIRED_HOOKS
+    )
     errors: List[str] = []
     try:
-        tree = ast.parse(source, filename=ADAPTER_FILE)
+        tree = ast.parse(source, filename=filename)
     except SyntaxError as exc:
         return {
             "ok": False,
@@ -463,7 +477,7 @@ def lint_adapter(source: str) -> dict[str, Any]:
             for root in _import_roots(node):
                 if root == "<relative>":
                     errors.append(
-                        f"line {node.lineno}: relative import is not allowed in an adapter"
+                        f"line {node.lineno}: relative import is not allowed in an {kind}"
                     )
                     continue
                 full = _module_full_name(node) if isinstance(node, ast.ImportFrom) else root
@@ -491,7 +505,7 @@ def lint_adapter(source: str) -> dict[str, Any]:
                 name = func.attr
             if name in FORBIDDEN_CALLS:
                 errors.append(
-                    f"line {node.lineno}: call to {name}() is not allowed in an adapter"
+                    f"line {node.lineno}: call to {name}() is not allowed in an {kind}"
                 )
         elif isinstance(node, ast.Attribute):
             if node.attr in FORBIDDEN_ATTRIBUTES:
@@ -513,7 +527,7 @@ def lint_adapter(source: str) -> dict[str, Any]:
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "ADAPTER_API_VERSION":
+                if isinstance(target, ast.Name) and target.id == version_const:
                     try:
                         version = ast.literal_eval(node.value)
                     except Exception:  # pragma: no cover - exotic expression
@@ -522,10 +536,10 @@ def lint_adapter(source: str) -> dict[str, Any]:
             hooks[node.name] = _arg_count(node)
     if version != int(ADAPTER_API_VERSION):
         errors.append(
-            f"the file must set ADAPTER_API_VERSION = {int(ADAPTER_API_VERSION)} at module "
+            f"the file must set {version_const} = {int(ADAPTER_API_VERSION)} at module "
             f"level, found {version!r}"
         )
-    for hook, minimum in REQUIRED_HOOKS.items():
+    for hook, minimum in wanted.items():
         if hook not in hooks:
             errors.append(f"missing top-level def {hook}(...)")
         elif hooks[hook] > minimum:
@@ -538,8 +552,18 @@ def lint_adapter(source: str) -> dict[str, Any]:
         "errors": errors,
         "imports": sorted(set(imports)),
         "hooks": sorted(hooks),
+        "optional": sorted(name for name in hooks if name in set(optional_hooks)),
         "code_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
     }
+
+
+def lint_adapter(source: str) -> dict[str, Any]:
+    """Lint one generated adapter against :data:`REQUIRED_HOOKS`.
+
+    Kept as its own name because callers, cached metadata and the repair
+    dialogue all speak it; the rules themselves live in :func:`lint_source`.
+    """
+    return lint_source(source, required_hooks=REQUIRED_HOOKS, optional_hooks=OPTIONAL_HOOKS)
 
 
 # --------------------------------------------------------------------------- #
@@ -1391,6 +1415,7 @@ __all__ = [
     "extract_python_code",
     "inspect_checkpoint_summary",
     "lint_adapter",
+    "lint_source",
     "load_adapter_module",
     "read_cached_adapter",
     "run_isolated_checks",

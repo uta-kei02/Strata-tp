@@ -60,6 +60,7 @@ import torch
 import torch.nn.functional as F
 
 from . import adapter_synth
+from . import distill_synth
 from .cold_clone_rw import (
     DEFAULT_ANCHOR_DIM,
     DEFAULT_RANK,
@@ -88,6 +89,8 @@ from .jit_replay import (
     prompt_hash,
 )
 from .l2_fork_pool import (
+    FORK_POLICY_COLD_LEGACY,
+    FORK_POLICY_WARM_L2_L1,
     POOL_MANIFEST_FILENAME,
     STATE_GATED_ACTIVE,
     STATE_MATURING,
@@ -95,6 +98,9 @@ from .l2_fork_pool import (
     L2ForkPool,
     L2ForkPoolError,
     key_from_tap,
+    normalize_fork_policy,
+    rank_warm_experts,
+    warm_experts_from_rows,
 )
 from .loaders import sdxl_runtime as R
 from . import png_io
@@ -229,6 +235,13 @@ ADAPTER_MODE_AUTO = adapter_synth.MODE_AUTO
 ADAPTER_MODE_REQUIRE = adapter_synth.MODE_REQUIRE
 ADAPTER_MODES = adapter_synth.MODES
 DEFAULT_ADAPTER_MAX_REPAIRS = int(adapter_synth.DEFAULT_MAX_REPAIR_ROUNDS)
+DISTILL_MODE_ENV = "XMOE_RW_DISTILL_MODE"
+FORK_POLICY_ENV = "XMOE_RW_FORK_POLICY"
+DISTILL_MODES = distill_synth.MODES
+DISTILL_MODE_AUTO = distill_synth.MODE_AUTO
+DISTILL_MODE_OFF = distill_synth.MODE_OFF
+DISTILL_MODE_REQUIRE = distill_synth.MODE_REQUIRE
+DEFAULT_DISTILL_MAX_REPAIRS = int(distill_synth.DEFAULT_MAX_REPAIR_ROUNDS)
 
 
 class JitSynthesisError(RuntimeError):
@@ -1234,6 +1247,9 @@ _CONFIG_KINDS: dict[str, str] = {
     "llm_base_url": "str",
     "llm_model": "str",
     "adapter_max_repairs": "int",
+    "distill_mode": "str",
+    "distill_max_repairs": "int",
+    "fork_source_policy": "str",
 }
 
 
@@ -1330,6 +1346,13 @@ class JitSynthesisConfig:
     llm_base_url: str = ""
     llm_model: str = ""
     adapter_max_repairs: int = DEFAULT_ADAPTER_MAX_REPAIRS
+    #: empty asks ``XMOE_RW_DISTILL_MODE`` and finally falls back to off, so an
+    #: install that never opted in is still taught by the built-in losses
+    distill_mode: str = ""
+    distill_max_repairs: int = DEFAULT_DISTILL_MAX_REPAIRS
+    #: empty asks ``XMOE_RW_FORK_POLICY``; the answer defaults to the warm L2/L1
+    #: experts that actually fired and falls back to the cold slots when none did
+    fork_source_policy: str = ""
 
     def __post_init__(self) -> None:
         mode = str(self.adapter_mode or "").strip().lower()
@@ -1344,6 +1367,25 @@ class JitSynthesisConfig:
                 f"adapter_max_repairs may not be negative, got {self.adapter_max_repairs}"
             )
         self.adapter_max_repairs = int(self.adapter_max_repairs)
+        lesson = str(self.distill_mode or "").strip().lower()
+        if lesson and lesson not in distill_synth.MODES:
+            raise JitSynthesisError(
+                f"distill_mode must be one of {', '.join(distill_synth.MODES)}, or empty "
+                f"to ask {DISTILL_MODE_ENV}; got {self.distill_mode!r}"
+            )
+        self.distill_mode = lesson
+        if int(self.distill_max_repairs) < 0:
+            raise JitSynthesisError(
+                f"distill_max_repairs may not be negative, got {self.distill_max_repairs}"
+            )
+        self.distill_max_repairs = int(self.distill_max_repairs)
+        policy = str(self.fork_source_policy or "").strip().lower()
+        if policy:
+            try:
+                policy = normalize_fork_policy(policy)
+            except L2ForkPoolError as exc:
+                raise JitSynthesisError(str(exc)) from exc
+        self.fork_source_policy = policy
         if self.pooled_dim != int(R.POOLED_DIM):
             raise JitSynthesisError(
                 f"pooled conditioning must be {R.POOLED_DIM} wide (the UNet ADM input is "
@@ -1471,6 +1513,43 @@ class JitSynthesisConfig:
                 + f", got {mode!r}"
             )
         return mode
+
+    def distill_mode_choice(self) -> str:
+        """The lesson mode for this turn: the field, else the environment.
+
+        Same contract as :meth:`adapter_mode_choice`: an empty field means *ask
+        ``XMOE_RW_DISTILL_MODE``,* and no answer at all means the built-in losses
+        still do the teaching.
+        """
+        mode = str(self.distill_mode or "").strip().lower()
+        if not mode:
+            mode = str(os.environ.get(DISTILL_MODE_ENV, "")).strip().lower()
+        mode = mode or distill_synth.MODE_OFF
+        if mode not in distill_synth.MODES:
+            raise JitSynthesisError(
+                f"{DISTILL_MODE_ENV} must be one of "
+                + ", ".join(distill_synth.MODES)
+                + f", got {mode!r}"
+            )
+        return mode
+
+    def fork_policy_choice(self) -> str:
+        """Where a fork may be grown from: the field, else the environment.
+
+        The default is ``warm_l2_l1`` because a fork grown from an expert the
+        vessel actually fired inherits the shape of the very signal that made it
+        fire, while a cold slot is a guess.  Nothing here reads a weight: a
+        request that names no fired expert still lands on the cold slots, exactly
+        as it did before this policy existed.
+        """
+        policy = str(self.fork_source_policy or "").strip().lower()
+        if not policy:
+            policy = str(os.environ.get(FORK_POLICY_ENV, "")).strip().lower()
+        policy = policy or FORK_POLICY_WARM_L2_L1
+        try:
+            return normalize_fork_policy(policy)
+        except L2ForkPoolError as exc:
+            raise JitSynthesisError(str(exc)) from exc
 
     def teacher_kwargs_resolved(self) -> dict[str, Any]:
         """Teacher kwargs with the seed defaulted from the turn seed."""
@@ -1671,6 +1750,7 @@ class JitSynthesisSession:
         unet_loader: Callable[..., Any] | None = None,
         vae_loader: Callable[..., Any] | None = None,
         adapter_llm_fn: Callable[[Sequence[Mapping[str, str]]], str] | None = None,
+        distill_llm_fn: Callable[[Sequence[Mapping[str, str]]], str] | None = None,
     ) -> None:
         base = (
             config
@@ -1779,6 +1859,16 @@ class JitSynthesisSession:
         self._adapter: adapter_synth.AdapterHandle | None = None
         self._adapter_solved = False
         self._adapter_row: dict[str, Any] = {}
+        self._distill_llm_fn = distill_llm_fn
+        self._recipe: distill_synth.RecipeHandle | None = None
+        self._recipe_solved = False
+        self._recipe_row: dict[str, Any] = {}
+        self._recipe_snapshot: dict[str, Any] = {}
+        self._header_summary: dict[str, Any] | None = None
+        #: the experts this turn watched the router fire, and the policy that
+        #: decided which of them a fork may be grown from
+        self.warm_experts: list[Any] = []
+        self.fork_policy = ""
 
     # ------------------------------------------------------------------ plumbing
     def _note(self, text: str) -> None:
@@ -2086,6 +2176,8 @@ class JitSynthesisSession:
         yield_check: Callable[[], bool] | None = None,
         optimizer: "torch.optim.Adam | None" = None,
         guard: "JitGuard | None" = None,
+        recipe: "distill_synth.RecipeHandle | None" = None,
+        recipe_snapshot: "Mapping[str, Any] | None" = None,
     ) -> list[dict[str, Any]]:
         """``L_clip`` + optional ``L_think`` + router distill, one guarded step N times.
 
@@ -2180,9 +2272,26 @@ class JitSynthesisSession:
                 feed_post = h_post if (index == 0 and h_post is not None) else pair.h_post
                 for clone in self.train_slots:
                     out = self.bank.condition(clone, pair.tap)
-                    clip_row = clip_distill_loss(
-                        out["prompt_embeds"], pair.cond, out["pooled"], pair.pooled
-                    )
+                    if recipe is not None:
+                        # A self-written lesson replaces only the CLIP term; the
+                        # think and router terms stay built-in, so a lesson can
+                        # never quietly drop a whole objective.
+                        clip_row = recipe.loss(
+                            out["prompt_embeds"],
+                            pair.cond,
+                            out["pooled"],
+                            pair.pooled,
+                            {
+                                "snapshot": dict(recipe_snapshot or {}),
+                                "plan": recipe.plan(),
+                                "stage": str(stage),
+                                "step": int(step),
+                            },
+                        )
+                    else:
+                        clip_row = clip_distill_loss(
+                            out["prompt_embeds"], pair.cond, out["pooled"], pair.pooled
+                        )
                     term = float(cfg.clip_weight) * clip_row["loss"]
                     clip_sum += float(cfg.clip_weight) * float(clip_row["loss"].detach().item())
                     cos_cond += clip_row["cos_cond"]
@@ -2283,6 +2392,7 @@ class JitSynthesisSession:
         *,
         threaded: bool = True,
         force_mode: str | None = None,
+        warm_experts: Iterable[Any] | None = None,
     ) -> dict[str, Any]:
         """Open phase A and start training while the LLM is still thinking.
 
@@ -2314,6 +2424,16 @@ class JitSynthesisSession:
             self.prompt = str(user_prompt or "")
             self.train_slots = self.bank.slots_for(cold_experts)
             self.train_keys = [self.bank.slots[i].key for i in self.train_slots]
+            # The fired experts are a *reference*, never a copy: reading their
+            # shape and counts is how a fork gets a parent, and the 125B keeps
+            # decoding with the very same bytes.  A row that names no slot
+            # degrades to the cold path rather than losing a picture.
+            try:
+                self.warm_experts = warm_experts_from_rows(warm_experts)
+            except L2ForkPoolError as exc:
+                self.warm_experts = []
+                self._note(f"warm_experts unusable, growing from cold slots: {exc}")
+            self.fork_policy = cfg.fork_policy_choice()
             self.decision = self.replay.decide(
                 remembered, skip_threshold=cfg.skip_threshold, force=force_mode
             )
@@ -2513,12 +2633,40 @@ class JitSynthesisSession:
             weight = 0.0
             if self.h_pre is not None:
                 weight = float(self.bank.route(self.h_pre).get("max_gate") or 0.0)
+            policy = FORK_POLICY_COLD_LEGACY
+            tier = ""
+            fire_count = 0
+            router_weight = 0.0
+            if (self.fork_policy or cfg.fork_policy_choice()) == FORK_POLICY_WARM_L2_L1:
+                fired = rank_warm_experts(self.warm_experts, top_k=1)
+                if fired:
+                    host = fired[0]
+                    origin = str(host.key)
+                    tier = str(host.tier)
+                    fire_count = int(host.fire_count)
+                    router_weight = float(host.router_weight)
+                    if not weight:
+                        weight = router_weight
+                    policy = FORK_POLICY_WARM_L2_L1
+                    self._note(
+                        f"growing the fork from fired expert {origin} ({tier}, fired "
+                        f"{fire_count} times, gate {router_weight:.4f})"
+                    )
+                else:
+                    self._note(
+                        "warm fork policy asked for fired experts and got none, "
+                        "growing from the cold slot instead"
+                    )
             record = self.pool.fork_from_l2(
                 origin,
                 prefill_weight=weight,
                 l1_promoted=True,
                 track=TRACK_MODALITY_GEN,
                 nearest_fork_id=self.warm_from or "",
+                fork_policy=policy,
+                origin_tier=tier,
+                fire_count=fire_count,
+                router_weight=router_weight,
             )
             self.pool.set_key(record.fork_id, key_from_tap(remembered))
             self.pool.mark(
@@ -2744,6 +2892,10 @@ class JitSynthesisSession:
         opened = time.perf_counter()
         optimizer: "torch.optim.Adam | None" = None
         guard: "JitGuard | None" = None
+        recipe: "distill_synth.RecipeHandle | None" = None
+        snapshot: dict[str, Any] = {}
+        history: list[dict[str, Any]] = []
+        revised = False
 
         def note_state(state: str, reason: str) -> None:
             if row.get("state") == "running":
@@ -2752,6 +2904,10 @@ class JitSynthesisSession:
                 row["reason"] = str(reason)
 
         try:
+            # The lesson is solved *before* step one: an unverified file never
+            # reaches this process, so a self-written loss cannot burn a chunk of
+            # the maturation budget before anyone notices.
+            recipe, snapshot = self.resolve_recipe_pair()
             while True:
                 if int(row["steps"]) >= int(cfg.bg_evolve_max_steps):
                     note_state(
@@ -2773,13 +2929,32 @@ class JitSynthesisSession:
                         if not params:
                             note_state("no_params", "nothing trainable in the bank")
                             break
-                        optimizer = torch.optim.Adam(
-                            params, lr=self._bg_learn_rate()
-                        )
+                        ceiling = self._bg_learn_rate()
+                        if recipe is None:
+                            rate = ceiling
+                            clip_to = float(cfg.max_grad_norm)
+                            trainable = params
+                        else:
+                            # A lesson may ask for any rate it can justify, but
+                            # never hotter than the ceiling the oscillation was
+                            # measured against, and it may split that rate per
+                            # named surface -- the thing a hand-written loop
+                            # never managed for a Perceiver beside a LoRA.
+                            rate = recipe.learn_rate(ceiling, ceiling=ceiling)
+                            clip_to = recipe.max_grad_norm(float(cfg.max_grad_norm))
+                            trainable = recipe.param_groups(
+                                self._named_trainable_parameters(),
+                                rate,
+                                recipe.weight_decay(0.0),
+                            )
+                            stats = self._recipe_align(recipe, snapshot)
+                            if stats and self._recipe_row:
+                                self._recipe_row["recipe_init"] = stats
+                        optimizer = torch.optim.Adam(trainable, lr=rate)
                         guard = JitGuard(
                             self.bank,
                             optimizer,
-                            max_grad_norm=cfg.max_grad_norm,
+                            max_grad_norm=clip_to,
                         )
                     rows = self._train(
                         BG_CHUNK_STEPS,
@@ -2796,6 +2971,44 @@ class JitSynthesisSession:
                     row["eval_cos"] = probe.get("cos_cond")
                     row["eval_cos_pooled"] = probe.get("cos_pooled")
                     self._persist_background(len(rows))
+                    history.extend(
+                        {
+                            "step": int(row["steps"]) - len(rows) + index + 1,
+                            "loss": entry.get("loss_clip"),
+                            "cos_cond": entry.get("cos_cond"),
+                            "cos_pooled": entry.get("cos_pooled"),
+                            "grad_norm": entry.get("grad_norm"),
+                            "refused": str(entry.get("refused") or ""),
+                        }
+                        for index, entry in enumerate(rows)
+                    )
+                    if len(history) > 400:
+                        del history[: len(history) - 300]
+                    if recipe is not None:
+                        diagnosis = recipe.diagnose(history, snapshot)
+                        diagnoses = self._recipe_row.setdefault("diagnoses", [])
+                        if len(diagnoses) < 96:
+                            diagnoses.append(diagnosis)
+                        if (
+                            not revised
+                            and str(diagnosis.get("status") or "")
+                            in distill_synth.REVISION_STATUSES
+                            and cfg.distill_mode_choice() == distill_synth.MODE_AUTO
+                        ):
+                            # The lesson itself reported trouble: hand the trace
+                            # back to the vessel once and rewrite the plan.  Only
+                            # once, because a lesson that keeps failing is a bad
+                            # lesson, not a schedule.
+                            revised = True
+                            fresh, fresh_page = self.resolve_recipe_pair(
+                                ignore_cache=True,
+                                telemetry=self._bg_telemetry(history, diagnosis),
+                            )
+                            if fresh is not None and fresh is not recipe:
+                                recipe = fresh
+                                snapshot = fresh_page
+                                optimizer = None
+                                guard = None
                     cos_cond = probe.get("cos_cond")
                     cos_pooled = probe.get("cos_pooled")
                     cleared = (
@@ -3153,6 +3366,190 @@ class JitSynthesisSession:
                 + str(self._adapter_row.get("error") or "the loop gave no reason")
             )
         return handle
+
+    # ------------------------------------------------------------------ the lesson
+    def _named_trainable_parameters(self) -> list[tuple[str, Any]]:
+        """The parameters this turn may move, with the names a plan can target.
+
+        ``ColdExpertCloneBank.trainable_parameters`` answers with bare tensors,
+        but a self-written lesson scales a learning rate per *name* prefix, so the
+        same subset is walked by name here.  Nothing outside the trained clones is
+        ever offered to the optimizer: the vessel weights stay exactly as they are.
+        """
+        owned = {id(value) for value in self.bank.trainable_parameters(self.train_keys)}
+        return [
+            (str(name), param)
+            for name, param in self.bank.named_parameters()
+            if id(param) in owned
+        ]
+
+    def _checkpoint_header_summary(self) -> dict[str, Any]:
+        """The checkpoint portrait, read from its header once per session."""
+        if self._header_summary is not None:
+            return dict(self._header_summary)
+        carried = self._adapter_row.get("header_summary") if self._adapter_row else None
+        if isinstance(carried, Mapping) and carried:
+            self._header_summary = dict(carried)
+            return dict(self._header_summary)
+        name = str(self.config.checkpoint or "")
+        if not name:
+            self._header_summary = {}
+            return {}
+        try:
+            self._header_summary = dict(adapter_synth.inspect_checkpoint_summary(name))
+        except adapter_synth.AdapterSynthError as exc:
+            self._note(f"the checkpoint header cannot be read for the lesson: {exc}")
+            self._header_summary = {}
+        return dict(self._header_summary)
+
+    def _distill_snapshot(
+        self,
+        *,
+        telemetry: "Mapping[str, Any] | None" = None,
+    ) -> dict[str, Any]:
+        """One page: who fired, what the outside model looks like, what last try did.
+
+        No value here costs a card -- every tensor is reduced on the host, and no
+        machine-local path is kept but the checkpoint basename.
+        """
+        cfg = self.config
+        pairs = list(self._bg_pairs or ())
+        target_cond = getattr(pairs[0], "cond", None) if pairs else None
+        target_pooled = getattr(pairs[0], "pooled", None) if pairs else None
+        return distill_synth.build_distill_snapshot(
+            bank=self.bank,
+            warm_experts=self.warm_experts,
+            h_pre=self.h_pre,
+            h_post=self.h_post,
+            target_cond=target_cond,
+            target_pooled=target_pooled,
+            checkpoint=str(cfg.checkpoint or ""),
+            header_summary=self._checkpoint_header_summary(),
+            config=cfg,
+            telemetry=telemetry,
+        )
+
+    def resolve_recipe(
+        self,
+        *,
+        ignore_cache: bool = False,
+        telemetry: "Mapping[str, Any] | None" = None,
+    ) -> "distill_synth.RecipeHandle | None":
+        """Solve -- or reuse -- the distill lesson this run learns with.
+
+        ``off`` never reaches the vessel's chat endpoint: it still reports a
+        not-used row so a reader knows why nothing was self-written.  The whole
+        grading pass (AST gate, isolated child, self-repair, cache commit) runs
+        before a single training step, and an unverified file is never imported
+        here.  ``auto`` falls back to the built-in losses and says so in
+        ``notes``; ``require`` raises rather than learn from an ungraded lesson.
+        """
+        cfg = self.config
+        mode = cfg.distill_mode_choice()
+        if not ignore_cache and self._recipe_solved:
+            return self._recipe
+        if mode == distill_synth.MODE_OFF:
+            if not self._recipe_solved:
+                self._recipe_solved = True
+                self._recipe_row = dict(
+                    distill_synth.solve_recipe({}, "", mode=distill_synth.MODE_OFF)["row"]
+                )
+            return None
+        try:
+            page = self._distill_snapshot(telemetry=telemetry)
+            self._recipe_snapshot = page
+            answer = distill_synth.solve_recipe(
+                page,
+                self.state_dir or cfg.rw_state_dir,
+                mode=mode,
+                llm_fn=self._distill_llm_fn,
+                base_url=cfg.llm_base_url,
+                model=cfg.llm_model,
+                max_repair_rounds=int(cfg.distill_max_repairs),
+                ignore_cache=bool(ignore_cache),
+            )
+        except distill_synth.DistillSynthError as exc:
+            self._note(f"the distill lesson loop refused this run: {exc}")
+            raise
+        handle = answer["handle"]
+        row = dict(answer["row"])
+        if ignore_cache and self._recipe_row:
+            self._recipe_row["revision"] = row
+        else:
+            self._recipe_row = row
+        if not ignore_cache:
+            self._recipe_solved = True
+        if handle is not None:
+            self._recipe = handle
+        if handle is None:
+            self._note(
+                "no verified distill recipe, learning with the built-in losses: "
+                + str(row.get("error") or "the loop gave no reason")
+            )
+        return handle
+
+    def resolve_recipe_pair(
+        self,
+        *,
+        ignore_cache: bool = False,
+        telemetry: "Mapping[str, Any] | None" = None,
+    ) -> tuple["distill_synth.RecipeHandle | None", dict[str, Any]]:
+        """The lesson and the page it was written for, exactly as the learner wants."""
+        handle = self.resolve_recipe(ignore_cache=ignore_cache, telemetry=telemetry)
+        return handle, dict(self._recipe_snapshot)
+
+    def _recipe_align(
+        self,
+        recipe: "distill_synth.RecipeHandle",
+        snapshot: "Mapping[str, Any]",
+    ) -> dict[str, Any]:
+        """The head start the lesson asked for -- closed form, no gradients.
+
+        Alignment is a starting position, not a promise: a bridge that cannot be
+        aligned still trains, so a failure here is reported and stepped over.
+        """
+        if not self._bg_pairs:
+            return {}
+        pair = self._bg_pairs[0]
+        try:
+            with torch.no_grad():
+                stats = recipe.init_bridge(
+                    self.bank,
+                    self.train_slots,
+                    pair.tap,
+                    pair.cond,
+                    pair.pooled,
+                    snapshot,
+                )
+        except Exception as exc:  # pragma: no cover - the handle already shims this
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        return dict(stats or {})
+
+    def _bg_telemetry(
+        self,
+        history: Sequence[Mapping[str, Any]],
+        diagnosis: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """What the learner hands back when a lesson reports its own trouble."""
+        rows = [dict(entry) for entry in list(history)]
+        status = str(diagnosis.get("status") or "")
+        return {
+            "steps": len(rows),
+            "loss": [entry.get("loss") for entry in rows],
+            "cos_cond": [entry.get("cos_cond") for entry in rows],
+            "cos_pooled": [entry.get("cos_pooled") for entry in rows],
+            "grad_norm": [entry.get("grad_norm") for entry in rows],
+            "flags": {
+                "oscillating": status == "oscillating",
+                "stalled": status == "stalled",
+                "nan": any(
+                    str(entry.get("refused") or "").startswith("non_finite")
+                    for entry in rows
+                ),
+            },
+            "status": status,
+            "reason": str(diagnosis.get("reason") or ""),
+        }
 
     def render(
         self,
@@ -3565,6 +3962,9 @@ class JitSynthesisSession:
             "fork": fork_row,
             "pool": self.pool.stats(),
             "bg_evolve": self.bg_evolve_status(),
+            "warm_experts": [item.as_dict() for item in self.warm_experts],
+            "fork_policy": str(self.fork_policy or ""),
+            "distill_recipe": dict(self._recipe_row),
             "loss_first": first,
             "loss_last": last,
             "loss_drop_pct": drop,
@@ -3615,6 +4015,7 @@ __all__ = [
     "DEFAULT_BOOTSTRAP_STEPS",
     "DEFAULT_BLEND_CURVE",
     "DEFAULT_CLIP_WEIGHT",
+    "DEFAULT_DISTILL_MAX_REPAIRS",
     "DEFAULT_EVOLVE_STEPS",
     "DEFAULT_FINISH_STEPS",
     "DEFAULT_LR",
@@ -3629,6 +4030,12 @@ __all__ = [
     "DEFAULT_STAGE_A2_TARGET_COS",
     "DEVICE_AUTO",
     "DEFAULT_THINK_WEIGHT",
+    "DISTILL_MODES",
+    "DISTILL_MODE_AUTO",
+    "DISTILL_MODE_ENV",
+    "DISTILL_MODE_OFF",
+    "DISTILL_MODE_REQUIRE",
+    "FORK_POLICY_ENV",
     "JOIN_TIMEOUT_S",
     "LLM_BASE_URL_ENV",
     "LLM_MODEL_ENV",
