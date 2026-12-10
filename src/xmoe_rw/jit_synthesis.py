@@ -59,6 +59,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import torch
 import torch.nn.functional as F
 
+from . import adapter_synth
 from .cold_clone_rw import (
     DEFAULT_ANCHOR_DIM,
     DEFAULT_RANK,
@@ -217,6 +218,17 @@ STAGE_ABORTED = "aborted"
 #: environment variables a default is read from (never a hardcoded path)
 CHECKPOINT_ENV = "JFL_SUBMODEL_PATH"
 STATE_DIR_ENV = "XMOE_RW_STATE_DIR"
+
+#: where an autonomous per-checkpoint adapter comes from: the mode, and the two
+#: settings the in-vessel LLM is reached through (never a hardcoded path)
+ADAPTER_MODE_ENV = "XMOE_RW_ADAPTER_MODE"
+LLM_BASE_URL_ENV = "XMOE_RW_LLM_BASE_URL"
+LLM_MODEL_ENV = "XMOE_RW_LLM_MODEL"
+ADAPTER_MODE_OFF = adapter_synth.MODE_OFF
+ADAPTER_MODE_AUTO = adapter_synth.MODE_AUTO
+ADAPTER_MODE_REQUIRE = adapter_synth.MODE_REQUIRE
+ADAPTER_MODES = adapter_synth.MODES
+DEFAULT_ADAPTER_MAX_REPAIRS = int(adapter_synth.DEFAULT_MAX_REPAIR_ROUNDS)
 
 
 class JitSynthesisError(RuntimeError):
@@ -1218,6 +1230,10 @@ _CONFIG_KINDS: dict[str, str] = {
     "persist": "bool",
     "cold_experts": "seq",
     "teacher_kwargs": "map",
+    "adapter_mode": "str",
+    "llm_base_url": "str",
+    "llm_model": "str",
+    "adapter_max_repairs": "int",
 }
 
 
@@ -1308,8 +1324,26 @@ class JitSynthesisConfig:
     latent_side: int | None = None
     decode_vae: bool = True
     persist: bool = True
+    #: ``""`` asks ``XMOE_RW_ADAPTER_MODE`` and finally falls back to off, so a
+    #: default install keeps drawing exactly the way it did before
+    adapter_mode: str = ""
+    llm_base_url: str = ""
+    llm_model: str = ""
+    adapter_max_repairs: int = DEFAULT_ADAPTER_MAX_REPAIRS
 
     def __post_init__(self) -> None:
+        mode = str(self.adapter_mode or "").strip().lower()
+        if mode and mode not in adapter_synth.MODES:
+            raise JitSynthesisError(
+                f"adapter_mode must be one of {', '.join(adapter_synth.MODES)}, or empty "
+                f"to ask {ADAPTER_MODE_ENV}; got {self.adapter_mode!r}"
+            )
+        self.adapter_mode = mode
+        if int(self.adapter_max_repairs) < 0:
+            raise JitSynthesisError(
+                f"adapter_max_repairs may not be negative, got {self.adapter_max_repairs}"
+            )
+        self.adapter_max_repairs = int(self.adapter_max_repairs)
         if self.pooled_dim != int(R.POOLED_DIM):
             raise JitSynthesisError(
                 f"pooled conditioning must be {R.POOLED_DIM} wide (the UNet ADM input is "
@@ -1409,10 +1443,34 @@ class JitSynthesisConfig:
     def resolved(self) -> "JitSynthesisConfig":
         """Take the checkpoint / RW directory from the environment when unset."""
         row = self.to_mapping()
-        for key, env in (("checkpoint", CHECKPOINT_ENV), ("rw_state_dir", STATE_DIR_ENV)):
+        for key, env in (
+            ("checkpoint", CHECKPOINT_ENV),
+            ("rw_state_dir", STATE_DIR_ENV),
+            ("llm_base_url", LLM_BASE_URL_ENV),
+            ("llm_model", LLM_MODEL_ENV),
+        ):
             if not str(row.get(key) or "").strip():
                 row[key] = str(os.environ.get(env, "")).strip()
         return type(self).from_mapping(row)
+
+    def adapter_mode_choice(self) -> str:
+        """The adapter mode for this turn: the field, else the environment.
+
+        An empty field is not ``"off"`` -- it means *ask the environment*, so one
+        exported ``XMOE_RW_ADAPTER_MODE=auto`` turns every deployment on without a
+        request that has to know about it.
+        """
+        mode = str(self.adapter_mode or "").strip().lower()
+        if not mode:
+            mode = str(os.environ.get(ADAPTER_MODE_ENV, "")).strip().lower()
+        mode = mode or adapter_synth.MODE_OFF
+        if mode not in adapter_synth.MODES:
+            raise JitSynthesisError(
+                f"{ADAPTER_MODE_ENV} must be one of "
+                + ", ".join(adapter_synth.MODES)
+                + f", got {mode!r}"
+            )
+        return mode
 
     def teacher_kwargs_resolved(self) -> dict[str, Any]:
         """Teacher kwargs with the seed defaulted from the turn seed."""
@@ -1612,6 +1670,7 @@ class JitSynthesisSession:
         teacher_factory: Callable[[], Any] | None = None,
         unet_loader: Callable[..., Any] | None = None,
         vae_loader: Callable[..., Any] | None = None,
+        adapter_llm_fn: Callable[[Sequence[Mapping[str, str]]], str] | None = None,
     ) -> None:
         base = (
             config
@@ -1716,6 +1775,10 @@ class JitSynthesisSession:
         self._bg_yield = threading.Event()
         self._bg_stop = threading.Event()
         self._bg_row: dict[str, Any] = _blank_bg_row()
+        self._adapter_llm_fn = adapter_llm_fn
+        self._adapter: adapter_synth.AdapterHandle | None = None
+        self._adapter_solved = False
+        self._adapter_row: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ plumbing
     def _note(self, text: str) -> None:
@@ -3047,6 +3110,50 @@ class JitSynthesisSession:
         )
         return None
 
+    def resolve_adapter(self) -> adapter_synth.AdapterHandle | None:
+        """Solve -- or reuse -- the per-checkpoint adapter this turn draws with.
+
+        The whole closed loop (header read, LLM call, AST gate, isolated child
+        process, self-repair, cache commit) runs *before* any model touches the
+        card: reading a safetensors header costs metadata bytes only, and the
+        grading happens in a child, so a self-written adapter that misbehaves
+        never punches a hole in the 5070 the vessel still needs for its own L2.
+        ``off`` never reaches the LLM at all; ``auto`` falls back to the built-in
+        SDXL answers and says so in ``notes``; ``require`` raises instead.
+        """
+        if self._adapter_solved:
+            return self._adapter
+        cfg = self.config
+        mode = cfg.adapter_mode_choice()
+        self._adapter_solved = True
+        if mode == adapter_synth.MODE_OFF:
+            self._adapter_row = dict(
+                adapter_synth.solve_adapter("", "", mode=adapter_synth.MODE_OFF)["row"]
+            )
+            return None
+        try:
+            answer = adapter_synth.solve_adapter(
+                cfg.checkpoint,
+                self.state_dir or cfg.rw_state_dir,
+                mode=mode,
+                llm_fn=self._adapter_llm_fn,
+                base_url=cfg.llm_base_url,
+                model=cfg.llm_model,
+                max_repair_rounds=int(cfg.adapter_max_repairs),
+            )
+        except adapter_synth.AdapterSynthError as exc:
+            self._note(f"the adapter loop refused this checkpoint: {exc}")
+            raise
+        handle = answer["handle"]
+        self._adapter_row = dict(answer["row"])
+        self._adapter = handle
+        if handle is None:
+            self._note(
+                "no verified adapter, drawing with the built-in SDXL answers: "
+                + str(self._adapter_row.get("error") or "the loop gave no reason")
+            )
+        return handle
+
     def render(
         self,
         width: int | None = None,
@@ -3075,6 +3182,14 @@ class JitSynthesisSession:
         turn_seed = int(seed if seed is not None else cfg.seed)
         target = Path(out_png if out_png else cfg.out_png)
 
+        # Solved before the first weight is read: the answer is memoised per
+        # session, and a cache hit costs one checksum, so the second turn on the
+        # same checkpoint asks the model nothing at all.  The noise table is read
+        # here too, so a schedule the generated file got wrong fails while the
+        # card still holds nothing of ours, not half way through the denoise.
+        adapter = self.resolve_adapter()
+        draw_schedule = adapter.schedule(n_steps) if adapter is not None else None
+
         loader = self.unet_loader or R.load_sdxl_unet_only
         handle = loader(cfg.checkpoint, device=self.device, dtype=self.core_dtype)
         spec = handle.spec
@@ -3083,6 +3198,11 @@ class JitSynthesisSession:
                 f"the RW bridge emits {cfg.prompt_dim}-wide conditioning but this UNet "
                 f"cross-attends to {spec.ctx_dim}; set prompt_dim to match the checkpoint"
             )
+        # How much room the ADM branch really has beside the pooled embed.  Only
+        # a number outlives the block below -- the ``spec`` is dropped before the
+        # VAE is loaded -- and it is what a generated six-number time_ids row gets
+        # projected onto.
+        adm_extra_width = max(0, int(spec.adm_in_channels) - int(R.POOLED_DIM))
         # Stage B computes where the UNet lives, not where the session was told
         # to run.  A block-streamed checkpoint keeps its non-resident blocks on
         # ``meta``, so the device is taken from the first parameter that really
@@ -3122,7 +3242,11 @@ class JitSynthesisSession:
             planned_factor = self._vae_down_factor(vae) if vae is not None else 8
             probed = True
         elif cfg.decode_vae:
-            planned_factor = self._planned_vae_down_factor(cfg.checkpoint)
+            planned_factor = (
+                adapter.vae_down_factor(8)
+                if adapter is not None
+                else self._planned_vae_down_factor(cfg.checkpoint)
+            )
         latent_side = int(cfg.latent_side) if cfg.latent_side else max(1, side_px // planned_factor)
 
         assert self.h_pre is not None
@@ -3159,20 +3283,34 @@ class JitSynthesisSession:
                 # expanded by the same projector the timestep uses.  A random row of
                 # the right shape draws *a* picture, but not the one CLIP was asked
                 # for: those six numbers are how big the canvas is.
-                time_ids = R.sdxl_time_ids(
-                    [
-                        float(side_h),
-                        float(side_px),
-                        0.0,
-                        0.0,
-                        float(side_h),
-                        float(side_px),
-                    ],
-                    device=pooled.device,
-                    dtype=pooled.dtype,
-                )
-                added = {"text_embeds": pooled, "time_ids": time_ids}
-                uncond_added = {"text_embeds": uncond[1], "time_ids": time_ids}
+                if adapter is not None:
+                    # The generated file owns the ADM branch now.  It answers the
+                    # honest six pixel numbers (or a projected row) plus the pooled
+                    # embed, and the handle re-validates every tensor onto the plane
+                    # the UNet lives on -- a self-written adapter can only ever say
+                    # what a checkpoint means, never where it runs.
+                    added = adapter.extra_cond(
+                        side_px, side_h, pooled, time_ids_dim=adm_extra_width
+                    )
+                    uncond_added = adapter.extra_cond(
+                        side_px, side_h, uncond[1], time_ids_dim=adm_extra_width
+                    )
+                    time_ids = added.get("time_ids")
+                else:
+                    time_ids = R.sdxl_time_ids(
+                        [
+                            float(side_h),
+                            float(side_px),
+                            0.0,
+                            0.0,
+                            float(side_h),
+                            float(side_px),
+                        ],
+                        device=pooled.device,
+                        dtype=pooled.dtype,
+                    )
+                    added = {"text_embeds": pooled, "time_ids": time_ids}
+                    uncond_added = {"text_embeds": uncond[1], "time_ids": time_ids}
 
                 def model_fn(
                     sample: torch.Tensor, timestep: torch.Tensor, index: int
@@ -3190,6 +3328,7 @@ class JitSynthesisSession:
                     uncond_fn=uncond_fn if guidance != 1.0 else None,
                     guidance_scale=guidance,
                     num_steps=n_steps,
+                    schedule=draw_schedule,
                     sampler=cfg.sampler,
                     seed=turn_seed,
                     device=unet_plane[0],
@@ -3243,9 +3382,19 @@ class JitSynthesisSession:
 
         decoded = vae is not None
         image = None
+        latent_norm = "builtin"
         try:
             with torch.no_grad():
-                plane = vae.decode(latents, rescale=True) if vae is not None else latents
+                if vae is None:
+                    plane = latents
+                elif adapter is not None:
+                    # The adapter already undid the checkpoint's scaling factor, so
+                    # the decoder must not undo it a second time -- a double divide
+                    # is a washed-out picture, not an error.
+                    latent_norm = "adapter"
+                    plane = vae.decode(adapter.normalize_latents(latents), rescale=False)
+                else:
+                    plane = vae.decode(latents, rescale=True)
                 image = plane.detach().to("cpu")
         finally:
             # The picture is off the card before the file is opened, so the PNG
@@ -3253,7 +3402,11 @@ class JitSynthesisSession:
             # queue behind a VAE that has nothing left to do.
             plane = vae = latents = None
             release_card()
-        row = png_io.write_png(target, image, value_range="tanh")
+        row = png_io.write_png(
+            target,
+            image,
+            value_range=(adapter.value_range() if adapter is not None else "tanh"),
+        )
         self.png = row
         self.render_row = {
             "ok": bool(row.get("ok")),
@@ -3271,6 +3424,18 @@ class JitSynthesisSession:
             if self.teacher is not None
             else 0,
             "unet": unet_row,
+            "vae_latent_norm": latent_norm,
+            "adapter": {
+                key: self._adapter_row.get(key)
+                for key in (
+                    "used",
+                    "source",
+                    "fingerprint",
+                    "path",
+                    "repair_rounds",
+                    "architecture",
+                )
+            },
             "trace": {
                 key: value
                 for key, value in dict(trace).items()
@@ -3432,10 +3597,16 @@ class JitSynthesisSession:
 
 
 __all__ = [
+    "ADAPTER_MODES",
+    "ADAPTER_MODE_AUTO",
+    "ADAPTER_MODE_ENV",
+    "ADAPTER_MODE_OFF",
+    "ADAPTER_MODE_REQUIRE",
     "BG_CHUNK_STEPS",
     "BLEND_HIGH_COS",
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
+    "DEFAULT_ADAPTER_MAX_REPAIRS",
     "DEFAULT_BG_EVOLVE_BUDGET_S",
     "DEFAULT_BG_EVOLVE_MAX_STEPS",
     "DEFAULT_BG_EVOLVE_TARGET_COS",
@@ -3459,6 +3630,8 @@ __all__ = [
     "DEVICE_AUTO",
     "DEFAULT_THINK_WEIGHT",
     "JOIN_TIMEOUT_S",
+    "LLM_BASE_URL_ENV",
+    "LLM_MODEL_ENV",
     "JitGuard",
     "JitSynthesisConfig",
     "JitSynthesisError",

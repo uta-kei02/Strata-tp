@@ -408,6 +408,42 @@ class PngIoTests(unittest.TestCase):
         self.assertEqual(decoded["samples"], expected)
         self.assertEqual(decoded["n_samples"], height * width * channels)
 
+    def test_chw_tensor_interleaves_pixels_not_planes(self) -> None:
+        """A [3, H, W] block must ship pixel-interleaved, not plane-side-by-side.
+
+        The real 8002 comparison showed ch10.png split into three vertical R/G/B
+        bands: the chw branch used to walk channels in the outer loop, which is a
+        plane ladder, not a scanline.
+        """
+        height, width = 4, 6
+        red = (1.0, -1.0, -1.0)
+        blue = (-1.0, -1.0, 1.0)
+        planes = [
+            [[(red if x < width // 2 else blue)[c] for x in range(width)] for y in range(height)]
+            for c in range(3)
+        ]
+        got_h, got_w, channels, rows = png_io.to_scanplanes(planes)
+        self.assertEqual((got_h, got_w, channels), (height, width, 3))
+        self.assertEqual(len(rows), height)
+        self.assertTrue(all(len(row) == width * channels for row in rows))
+        self.assertEqual(rows[0][0:3], list(red))
+        self.assertEqual(rows[0][3:6], list(red))
+        self.assertEqual(rows[0][-3:], list(blue))
+        self.assertNotEqual(rows[0][:width], [red[0]] * width)
+
+        target = self.tmp / "halves.png"
+        info = png_io.write_png(target, planes)
+        self.assertTrue(info["ok"], msg=str(info))
+        decoded = png_io.decode_png(target)
+        samples = decoded["samples"]
+        self.assertEqual(decoded["channels"], 3)
+        self.assertEqual(decoded["n_samples"], height * width * 3)
+        for y in range(height):
+            for x in range(width):
+                offset = (y * width + x) * 3
+                expected = (255, 0, 0) if x < width // 2 else (0, 0, 255)
+                self.assertEqual(tuple(samples[offset : offset + 3]), expected, msg=f"pixel ({x}, {y})")
+
     def test_greyscale_and_batch_axis(self) -> None:
         gray = [[[y / 4.0 for _ in range(3)] for y in range(4)]]
         info = png_io.write_png(self.tmp / "gray.png", gray)

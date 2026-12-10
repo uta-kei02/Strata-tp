@@ -109,7 +109,7 @@ def to_scanplanes(
         channels, height, width = int(dims[0]), int(dims[1]), int(dims[2])
         planes = [[[_scalar(v) for v in row] for row in plane] for plane in image]
         rows = [
-            [planes[c][y][x] for c in range(channels) for x in range(width)]
+            [planes[c][y][x] for x in range(width) for c in range(channels)]
             for y in range(height)
         ]
         return height, width, channels, rows
