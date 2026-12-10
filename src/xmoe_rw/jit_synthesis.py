@@ -1412,6 +1412,21 @@ def cuda_mem_mib() -> dict[str, float]:
     }
 
 
+def release_card() -> None:
+    """Hand the card back to the allocator the moment a model is retired.
+
+    Stage B carries two models a 12 GiB card cannot hold next to a live L2
+    cache: a ~5.1 GiB UNet and a VAE whose decode activations stack on top of
+    it.  Dropping the last Python reference is not enough, because the torch
+    caching allocator keeps those blocks *reserved*, and ``l2_promote`` asks
+    for them back a heartbeat after the PNG lands.  So every stage-B handover,
+    clean or blown up, ends here.
+    """
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
 def synthetic_tap(
     prompt: str,
     *,
@@ -2193,9 +2208,7 @@ class JitSynthesisSession:
                 self._note(f"teacher close() raised: {exc}")
             self.clip_tensors_read = int(getattr(self.teacher, "tensors_read", 0) or 0)
             self.teacher = None
-        gc.collect()
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+        release_card()
         return round(time.perf_counter() - started, 6)
 
     def _probe_quality(self) -> dict[str, Any]:
@@ -2770,12 +2783,33 @@ class JitSynthesisSession:
         return self.report()
 
     # ------------------------------------------------------- stage B (the draw)
-    def _vae_down_factor(self, vae: Any) -> int:
-        config = getattr(vae, "config", None) or {}
+    @staticmethod
+    def _factor_from_config(config: Any) -> int:
         blocks = config.get("block_out_channels") if isinstance(config, Mapping) else None
         if blocks:
             return 2 ** (len(blocks) - 1)
         return 8
+
+    def _vae_down_factor(self, vae: Any) -> int:
+        return self._factor_from_config(getattr(vae, "config", None) or {})
+
+    def _planned_vae_down_factor(self, checkpoint: str) -> int:
+        """The stride the VAE *will* decode at, read from the header alone.
+
+        The latent grid has to exist before the sampler runs, but the whole
+        point of the two-model handover is that the VAE stays off the card
+        until the UNet is gone.  ``derive_vae_config`` answers from tensor
+        shapes -- zero payload bytes -- so planning costs one header read
+        instead of 160 MiB of weights, and it agrees with what
+        ``load_sdxl_vae_only`` will report because that loader derives its own
+        config the same way.
+        """
+        try:
+            derived = R.derive_vae_config(R.open_header(str(checkpoint)))
+        except Exception as exc:  # pragma: no cover - a VAE-less file is a note
+            self._note(f"the header holds no VAE geometry, planning an 8x latent: {exc}")
+            return 8
+        return self._factor_from_config(derived)
 
     def _fit_like(self, tensor: Any, like: torch.Tensor) -> torch.Tensor | None:
         """Line a remembered teacher tensor up with the RW conditioning shape.
@@ -2871,74 +2905,137 @@ class JitSynthesisSession:
         def on_draw_plane(tensor: torch.Tensor) -> torch.Tensor:
             return R.on_plane(tensor, unet_plane)
 
+        # One model at a time on the card.  A 5070 with the L2 cache demoted has
+        # ~7.4 GiB free, which does not cover a ~5.1 GiB UNet plus the ~1.7 GiB
+        # a full-size VAE decode lights up, so the latent grid is planned from
+        # the checkpoint header, the sampler runs, the UNet is dropped, and only
+        # then is the VAE brought up for a single decode.  A caller that
+        # injected its own ``vae_loader`` is still probed first, because only
+        # that loader knows the stride it means to answer with.
         vae = None
-        if cfg.decode_vae:
+        probed = False
+        planned_factor = 8
+        if cfg.decode_vae and self.vae_loader is not None:
             try:
-                vae_loader = self.vae_loader or R.load_sdxl_vae_only
-                vae = vae_loader(
+                vae = self.vae_loader(
                     cfg.checkpoint, device=self.device, dtype=self.core_dtype
                 )
             except (R.RuntimeLoadError, OSError, RuntimeError) as exc:
                 self._note(f"VAE unavailable, the PNG will be the latent plane: {exc}")
                 vae = None
-        down_factor = self._vae_down_factor(vae) if vae is not None else 8
-        latent_side = int(cfg.latent_side) if cfg.latent_side else max(1, side_px // down_factor)
+            planned_factor = self._vae_down_factor(vae) if vae is not None else 8
+            probed = True
+        elif cfg.decode_vae:
+            planned_factor = self._planned_vae_down_factor(cfg.checkpoint)
+        latent_side = int(cfg.latent_side) if cfg.latent_side else max(1, side_px // planned_factor)
 
         assert self.h_pre is not None
-        with torch.no_grad():
-            out = self.bank.condition(self.primary, self.h_pre)
-        cond = out["prompt_embeds"]
-        pooled = out["pooled"]
-        blend = float(self.teacher_blend)
-        if blend > 0.0 and self.teacher_target is not None:
-            t_cond = self._fit_like(self.teacher_target[0], cond)
-            t_pooled = self._fit_like(self.teacher_target[1], pooled)
-            if t_cond is not None and t_pooled is not None:
-                cond = norm_preserving_blend(cond, t_cond, blend)
-                pooled = norm_preserving_blend(pooled, t_pooled, blend)
-        uncond_cond = torch.zeros_like(cond)
-        uncond_pooled = torch.zeros_like(pooled)
-        if self.neg_target is not None:
-            # The CFG push-away direction should be what CLIP actually says the
-            # negative prompt means, not a block of zeros, whenever a teacher
-            # turn was around to encode it.
-            n_cond = self._fit_like(self.neg_target[0], cond)
-            n_pooled = self._fit_like(self.neg_target[1], pooled)
-            if n_cond is not None and n_pooled is not None:
-                uncond_cond, uncond_pooled = n_cond, n_pooled
-        uncond = (uncond_cond, uncond_pooled)
-        cond, pooled = on_draw_plane(cond), on_draw_plane(pooled)
-        uncond = (on_draw_plane(uncond[0]), on_draw_plane(uncond[1]))
+        latents = None
+        trace: dict[str, Any] = {}
+        try:
+            with torch.no_grad():
+                out = self.bank.condition(self.primary, self.h_pre)
+                cond = out["prompt_embeds"]
+                pooled = out["pooled"]
+                blend = float(self.teacher_blend)
+                if blend > 0.0 and self.teacher_target is not None:
+                    t_cond = self._fit_like(self.teacher_target[0], cond)
+                    t_pooled = self._fit_like(self.teacher_target[1], pooled)
+                    if t_cond is not None and t_pooled is not None:
+                        cond = norm_preserving_blend(cond, t_cond, blend)
+                        pooled = norm_preserving_blend(pooled, t_pooled, blend)
+                uncond_cond = torch.zeros_like(cond)
+                uncond_pooled = torch.zeros_like(pooled)
+                if self.neg_target is not None:
+                    # The CFG push-away direction should be what CLIP actually says the
+                    # negative prompt means, not a block of zeros, whenever a teacher
+                    # turn was around to encode it.
+                    n_cond = self._fit_like(self.neg_target[0], cond)
+                    n_pooled = self._fit_like(self.neg_target[1], pooled)
+                    if n_cond is not None and n_pooled is not None:
+                        uncond_cond, uncond_pooled = n_cond, n_pooled
+                uncond = (uncond_cond, uncond_pooled)
+                cond, pooled = on_draw_plane(cond), on_draw_plane(pooled)
+                uncond = (on_draw_plane(uncond[0]), on_draw_plane(uncond[1]))
 
-        gen = torch.Generator()
-        gen.manual_seed(_text_seed(f"{side_px}x{side_h}", salt="time_ids"))
-        time_ids = (torch.randn(1, int(R.TIME_IDS_DIM), generator=gen) * 0.1).to(
-            device=pooled.device, dtype=pooled.dtype
-        )
-        added = {"text_embeds": pooled, "time_ids": time_ids}
-        uncond_added = {"text_embeds": uncond[1], "time_ids": time_ids}
+                gen = torch.Generator()
+                gen.manual_seed(_text_seed(f"{side_px}x{side_h}", salt="time_ids"))
+                time_ids = (torch.randn(1, int(R.TIME_IDS_DIM), generator=gen) * 0.1).to(
+                    device=pooled.device, dtype=pooled.dtype
+                )
+                added = {"text_embeds": pooled, "time_ids": time_ids}
+                uncond_added = {"text_embeds": uncond[1], "time_ids": time_ids}
 
-        def model_fn(sample: torch.Tensor, timestep: torch.Tensor, index: int) -> torch.Tensor:
-            return handle.model(sample, timestep, cond, added)
+                def model_fn(
+                    sample: torch.Tensor, timestep: torch.Tensor, index: int
+                ) -> torch.Tensor:
+                    return handle.model(sample, timestep, cond, added)
 
-        def uncond_fn(sample: torch.Tensor, timestep: torch.Tensor, index: int) -> torch.Tensor:
-            return handle.model(sample, timestep, uncond[0], uncond_added)
+                def uncond_fn(
+                    sample: torch.Tensor, timestep: torch.Tensor, index: int
+                ) -> torch.Tensor:
+                    return handle.model(sample, timestep, uncond[0], uncond_added)
 
-        latents, trace = sampler_mod.run_sampler(
-            model_fn,
-            shape=(1, int(spec.in_channels), latent_side, latent_side),
-            uncond_fn=uncond_fn if guidance != 1.0 else None,
-            guidance_scale=guidance,
-            num_steps=n_steps,
-            sampler=cfg.sampler,
-            seed=turn_seed,
-            device=unet_plane[0],
-            dtype=unet_plane[1],
-        )
-        if vae is not None:
-            image = vae.decode(latents, rescale=True)
-        else:
-            image = latents
+                latents, trace = sampler_mod.run_sampler(
+                    model_fn,
+                    shape=(1, int(spec.in_channels), latent_side, latent_side),
+                    uncond_fn=uncond_fn if guidance != 1.0 else None,
+                    guidance_scale=guidance,
+                    num_steps=n_steps,
+                    sampler=cfg.sampler,
+                    seed=turn_seed,
+                    device=unet_plane[0],
+                    dtype=unet_plane[1],
+                )
+        finally:
+            # Conditioning plus denoising is everything the UNet is needed for, so
+            # this guard covers the whole on-card half: a blowup while the
+            # conditioning is being built hands the card back exactly like one in
+            # the sampler does.  Only the UNet's identity -- plain numbers, no
+            # bytes -- outlives the block, because the closures above hold the
+            # module and the allocator will not free a single block while any of
+            # them is still reachable.
+            unet_row = {
+                "n_tensors": int(handle.n_tensors),
+                "weight_bytes": int(handle.weight_bytes),
+                "in_channels": int(spec.in_channels),
+                "ctx_dim": int(spec.ctx_dim),
+            }
+            model_fn = uncond_fn = None
+            handle = draw_model = spec = None
+            cond = pooled = uncond = added = uncond_added = time_ids = None
+            out = uncond_cond = uncond_pooled = None
+            t_cond = t_pooled = n_cond = n_pooled = None
+            release_card()
+
+        if cfg.decode_vae and not probed:
+            try:
+                vae = R.load_sdxl_vae_only(
+                    cfg.checkpoint, device=self.device, dtype=self.core_dtype
+                )
+            except (R.RuntimeLoadError, OSError, RuntimeError) as exc:
+                self._note(f"VAE unavailable, the PNG will be the latent plane: {exc}")
+                vae = None
+            if vae is not None:
+                actual = self._vae_down_factor(vae)
+                if actual != planned_factor:
+                    self._note(
+                        f"the VAE decodes at {actual}x but the latent grid was "
+                        f"planned at {planned_factor}x"
+                    )
+
+        decoded = vae is not None
+        image = None
+        try:
+            with torch.no_grad():
+                plane = vae.decode(latents, rescale=True) if vae is not None else latents
+                image = plane.detach().to("cpu")
+        finally:
+            # The picture is off the card before the file is opened, so the PNG
+            # write -- and the ``l2_promote`` that follows the turn -- never
+            # queue behind a VAE that has nothing left to do.
+            plane = vae = latents = None
+            release_card()
         row = png_io.write_png(target, image, value_range="tanh")
         self.png = row
         self.render_row = {
@@ -2946,22 +3043,17 @@ class JitSynthesisSession:
             "path": str(target),
             "draw_size": [side_px, side_h],
             "latent_side": int(latent_side),
-            "vae_down_factor": int(down_factor),
+            "vae_down_factor": int(planned_factor),
             "steps": n_steps,
             "cfg_scale": guidance,
             "sampler": cfg.sampler,
             "seed": turn_seed,
-            "decode_vae": vae is not None,
+            "decode_vae": decoded,
             "teacher_blend": blend,
             "clip_tensors_read_in_stage_b": int(getattr(self.teacher, "tensors_read", 0) or 0)
             if self.teacher is not None
             else 0,
-            "unet": {
-                "n_tensors": int(handle.n_tensors),
-                "weight_bytes": int(handle.weight_bytes),
-                "in_channels": int(spec.in_channels),
-                "ctx_dim": int(spec.ctx_dim),
-            },
+            "unet": unet_row,
             "trace": {
                 key: value
                 for key, value in dict(trace).items()
