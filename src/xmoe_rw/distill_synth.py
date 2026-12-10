@@ -583,6 +583,12 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     named widths.  Its cache key is therefore the shapes, the trainable names and
     the checkpoint fingerprint -- never the RMS of one tap and never the telemetry
     of one attempt, or every turn would pay for a fresh LLM call.
+
+    Which host experts happened to fire is not part of the maths either.  The
+    router re-picks its top K every turn, so on the real box one slot swapping
+    from ``L0/E88`` to ``L0/E311`` threw a verified 145-line lesson out of the
+    cache and paid for a whole regeneration.  The key keeps how many hosts the
+    lesson was written beside, never their ids.
     """
     self_row = dict(snapshot.get("self_expert") or {})
     target = dict(snapshot.get("target_model") or {})
@@ -597,12 +603,8 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "api_version": int(snapshot.get("api_version") or RECIPE_API_VERSION),
         "anchor_dim": int(self_row.get("anchor_dim") or 0),
         "rank": int(self_row.get("rank") or 0),
-        "expert_keys": sorted(
-            {
-                str(dict(row).get("key") or "")
-                for row in list(self_row.get("experts") or [])
-                if isinstance(row, Mapping)
-            }
+        "expert_count": len(
+            [row for row in list(self_row.get("experts") or []) if isinstance(row, Mapping)]
         ),
         "trainable": _trainable_structure(self_row.get("trainable")),
         "h_pre_shape": shape_of("h_pre"),

@@ -1744,6 +1744,7 @@ def _blank_bg_row() -> dict[str, Any]:
         "chunks": 0,
         "reason": "",
         "elapsed_sec": 0.0,
+        "recipe_sec": 0.0,
         "eval_cos": None,
         "eval_cos_pooled": None,
         "fork_id": "",
@@ -3031,16 +3032,27 @@ class JitSynthesisSession:
         The rate is held at :meth:`_bg_learn_rate`, i.e. at most
         :data:`DEFAULT_BG_LEARN_RATE`, for the same reason: one calm walk beats
         a hot one that overshoots the bar every few dozen steps.
+
+        The maturation budget counts maths, not waiting.  Solving the lesson --
+        the hold for the L2 banks, the vessel call, the isolated grading, and any
+        one-shot revision -- is banked in ``setup_sec`` and reported as
+        ``recipe_sec``, so a 117 s first draft on the real box cannot eat a 120 s
+        learning budget and end the pass as ``budget`` after eight steps.
         """
         cfg = self.config
         row = self._bg_row
         opened = time.perf_counter()
+        setup_sec = 0.0
         optimizer: "torch.optim.Adam | None" = None
         guard: "JitGuard | None" = None
         recipe: "distill_synth.RecipeHandle | None" = None
         snapshot: dict[str, Any] = {}
         history: list[dict[str, Any]] = []
         revised = False
+
+        def learning_time() -> float:
+            """Seconds spent on steps: the wall clock minus the lesson's own time."""
+            return (time.perf_counter() - opened) - setup_sec
 
         def note_state(state: str, reason: str) -> None:
             if row.get("state") == "running":
@@ -3052,6 +3064,7 @@ class JitSynthesisSession:
             # The lesson is solved *before* step one: an unverified file never
             # reaches this process, so a self-written loss cannot burn a chunk of
             # the maturation budget before anyone notices.
+            setup_started = time.perf_counter()
             held = self._wait_for_l2_active()
             if held.get("waited_ms"):
                 self._note(
@@ -3059,8 +3072,10 @@ class JitSynthesisSession:
                     f"{held.get('waited_ms')}ms for the L2 banks ({held.get('outcome')})"
                 )
             recipe, snapshot = self.resolve_recipe_pair()
+            setup_sec += time.perf_counter() - setup_started
             if self._recipe_row:
                 self._recipe_row["l2_wait"] = dict(held)
+                self._recipe_row["recipe_sec"] = round(setup_sec, 6)
             while True:
                 if int(row["steps"]) >= int(cfg.bg_evolve_max_steps):
                     note_state(
@@ -3153,10 +3168,14 @@ class JitSynthesisSession:
                             # once, because a lesson that keeps failing is a bad
                             # lesson, not a schedule.
                             revised = True
+                            setup_started = time.perf_counter()
                             fresh, fresh_page = self.resolve_recipe_pair(
                                 ignore_cache=True,
                                 telemetry=self._bg_telemetry(history, diagnosis),
                             )
+                            setup_sec += time.perf_counter() - setup_started
+                            if self._recipe_row:
+                                self._recipe_row["recipe_sec"] = round(setup_sec, 6)
                             if fresh is not None and fresh is not recipe:
                                 recipe = fresh
                                 snapshot = fresh_page
@@ -3187,7 +3206,7 @@ class JitSynthesisSession:
                     )
                     break
                 budget = float(cfg.bg_evolve_budget_s)
-                if budget > 0.0 and (time.perf_counter() - opened) >= budget:
+                if budget > 0.0 and learning_time() >= budget:
                     note_state(
                         "budget",
                         f"bg_evolve_budget_s {budget:g}s spent at step "
@@ -3199,7 +3218,8 @@ class JitSynthesisSession:
             row["reason"] = f"{type(exc).__name__}: {exc}"
             self._note(f"background learner died: {row['reason']}")
         finally:
-            row["elapsed_sec"] = round(time.perf_counter() - opened, 6)
+            row["elapsed_sec"] = round(learning_time(), 6)
+            row["recipe_sec"] = round(setup_sec, 6)
             if row.get("state") == "running":
                 row["state"] = "idle"
 
