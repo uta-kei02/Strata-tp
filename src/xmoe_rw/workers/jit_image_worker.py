@@ -121,6 +121,11 @@ KNOWN_COMMANDS = (
 )
 #: commands that close the turn unless the caller asked the worker to stay up
 CLOSING_COMMANDS = (FINALIZE_AND_RENDER, ONESHOT, ABORT)
+#: commands that only read: they answer, change nothing, and therefore must not
+#: count as "the caller is still here".  A monitoring poll that kept resetting
+#: the idle clock would make ``--idle-exit-s`` mean nothing, and a resident
+#: worker holding a learner is exactly what that switch exists to stop.
+READ_ONLY_COMMANDS = (STATUS, POOL_STATUS, BG_EVOLVE_STATUS)
 
 #: a pool command replies ``<cmd>_ok``
 OK_SUFFIX = "_ok"
@@ -596,6 +601,47 @@ def _mature(
         return {"state": "error", "reason": f"{type(exc).__name__}: {exc}"}
 
 
+def _quiet_learner(
+    session: JitSynthesisSession | None,
+    *,
+    bg_grace_s: float = 0.0,
+    poll_s: float = POLL_S,
+) -> dict[str, Any]:
+    """Give a running learner its grace window, then pause it at a boundary.
+
+    Called only when the worker is about to walk away.  The learner may finish
+    what it is inside of for ``bg_grace_s`` seconds; after that
+    :meth:`yield_background` takes the weights at a step boundary.  Nothing here
+    may raise: the shutdown line still has to go out.
+    """
+    if session is None:
+        return {}
+    try:
+        status = session.bg_evolve_status()
+        deadline = time.monotonic() + max(0.0, float(bg_grace_s))
+        while status.get("running") and time.monotonic() < deadline:
+            time.sleep(max(0.01, float(poll_s)))
+            status = session.bg_evolve_status()
+        if not status.get("running"):
+            return status
+        return session.yield_background()
+    except Exception as exc:  # pragma: no cover - a learner never costs a shutdown
+        return {"state": "error", "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _bg_watch_row(status: Mapping[str, Any]) -> dict[str, Any]:
+    """The learner's last known position, flattened onto somebody else's event.
+
+    ``idle_timeout`` carries a ``state`` and a ``reason`` of its own, so the
+    learner rides along under its own names instead of colliding with them.
+    """
+    return {
+        "bg_evolve_state": str(status.get("state") or "unknown"),
+        "bg_evolve_steps": int(status.get("steps") or 0),
+        "bg_evolve_gated": bool(status.get("gated")),
+    }
+
+
 # --------------------------------------------------------------------------- #
 # the NDJSON loop
 # --------------------------------------------------------------------------- #
@@ -648,6 +694,10 @@ def serve_ndjson(
     the loop, and ``keep_open: true`` on a closing command keeps the worker --
     and its post-draw learner -- alive for the next turn; ``bg_grace_s`` caps
     that learner before the loop returns, so leaving never loses a chunk.
+
+    ``status`` / ``pool_status`` / ``bg_evolve_status`` are reads, not visits:
+    they never restart the idle window, so a monitor that polls forever still
+    gets an exit and never keeps the card leased by watching it.
     """
     in_stream = stdin if stdin is not None else sys.stdin
     out = _Emitter(stdout if stdout is not None else sys.stdout)
@@ -665,6 +715,33 @@ def serve_ndjson(
     exit_code = 0
     ended = False
     last_command = time.monotonic()
+
+    def idle_expired() -> bool:
+        """True once the caller has stopped doing real work for ``idle_exit_s``."""
+        return idle_exit_s > 0 and (time.monotonic() - last_command) > float(idle_exit_s)
+
+    def walk_away_idle() -> None:
+        """Close the loop on the idle window: learner first, then the turn.
+
+        Emitted from two places -- stdin went quiet, or a monitor kept reading
+        without ever asking for work.  Both mean nobody is coming back, so the
+        learner gets its grace window and is then paused at a step boundary,
+        which flushes its newest chunk: leaving loses maths but never a
+        graduation, and never hangs.
+        """
+        nonlocal ended
+        reason = f"idle for more than {idle_exit_s} s"
+        bg_watch = _bg_watch_row(
+            _quiet_learner(session, bg_grace_s=bg_grace_s, poll_s=poll_s)
+        )
+        if session is not None and session.stage not in ("rendered", "finished", "aborted"):
+            out.emit({"event": "idle_timeout",
+                      **session.abort(reason=reason), "reason": reason, **bg_watch})
+        else:
+            out.emit({"event": "idle_timeout",
+                      "state": session.stage if session is not None else "new",
+                      "reason": reason, **bg_watch})
+        ended = True
 
     def read_line() -> str | None:
         """One request line, or ``''`` at EOF; never blocks longer than poll_s."""
@@ -706,16 +783,8 @@ def serve_ndjson(
     while not ended:
         line = read_line()
         if line is None:
-            if idle_exit_s > 0 and (time.monotonic() - last_command) > idle_exit_s:
-                idle_reason = f"idle for more than {idle_exit_s} s"
-                if session is not None and session.stage not in ("rendered", "finished", "aborted"):
-                    out.emit({"event": "idle_timeout",
-                              **session.abort(reason=idle_reason), "reason": idle_reason})
-                else:
-                    out.emit({"event": "idle_timeout",
-                              "state": session.stage if session is not None else "new",
-                              "reason": idle_reason})
-                ended = True
+            if idle_expired():
+                walk_away_idle()
             continue
         if line == "":
             eof_reason = "stdin closed before the turn was settled"
@@ -731,7 +800,6 @@ def serve_ndjson(
         text = line.strip()
         if not text:
             continue
-        last_command = time.monotonic()
         try:
             row = json.loads(text)
         except ValueError as exc:
@@ -741,6 +809,9 @@ def serve_ndjson(
             out.emit({"event": ERROR_EVENT, "error": f"a request must be a JSON object, got {type(row).__name__}"})
             continue
         cmd = str(row.get("cmd") or ONESHOT).strip().lower()
+        if cmd not in READ_ONLY_COMMANDS:
+            # only real work restarts the idle clock
+            last_command = time.monotonic()
         try:
             if cmd == PRE_EVOLVE:
                 if session is not None:
@@ -875,6 +946,11 @@ def serve_ndjson(
                 out.emit({"event": DONE_EVENT, "cmd": cmd, "ok": False})
                 exit_code = 1
                 ended = True
+        if not ended and cmd in READ_ONLY_COMMANDS and idle_expired():
+            # a read is not a visit: the window runs from the last piece of real
+            # work, so a monitor that polls forever still gets an exit instead of
+            # buying the worker an endless extension of its lease
+            walk_away_idle()
     stop_watch.set()
     if watcher is not None:
         watcher.join(timeout=2.0)

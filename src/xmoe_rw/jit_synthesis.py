@@ -829,6 +829,22 @@ class JitGuard:
             "consecutive_quality_refusals": int(self.consecutive_quality_refusals),
         }
 
+    def retire(self) -> dict[str, Any]:
+        """Give back every byte this guard is still holding on the card.
+
+        :meth:`snapshot` clones the whole module and deep-copies the optimizer,
+        so a stage that is over keeps standing on the card with a *second* copy
+        of the bank plus two Adam moments on top.  Nothing rewinds to that copy
+        once the stage closed, and ``l2_promote`` asks for those blocks back a
+        heartbeat after the PNG lands.  The ledger stays -- attempts, accepted
+        steps, the best quality ever reached -- because :meth:`report` still has
+        to describe the turn that just happened.
+        """
+        self.optimizer.zero_grad(set_to_none=True)
+        self.optimizer.state.clear()
+        self.best_state = None
+        return self.report()
+
 
 # --------------------------------------------------------------------------- #
 # teacher backends
@@ -1508,6 +1524,36 @@ class ScenePair:
     source: str = "current"
 
 
+#: the plane a retired learner trains on.  Maturing a fork happens after the
+#: picture shipped and after ``l2_promote`` gave the card back to the vessel, so
+#: the learner runs on the host -- and on a CPU ``float32`` is the layout that is
+#: both correct and quick, where half precision is partial and slow.
+LEARNER_HOST_DTYPE = torch.float32
+
+
+def _host_row(value: Any) -> Any:
+    """A remembered tensor, brought home to ``cpu`` as ``float32``.
+
+    Anything the learner reads back later -- a tap, a teacher row, a pooled ADM
+    input -- has to survive a restart on a machine with no card at all, so it is
+    parked as a plain host tensor instead of a reference into the allocator.
+    """
+    if not isinstance(value, torch.Tensor):
+        return value
+    return value.detach().to(device="cpu", dtype=LEARNER_HOST_DTYPE)
+
+
+def _host_pair(pair: ScenePair) -> ScenePair:
+    """One teacher pair rebuilt on the learner host plane, provenance kept."""
+    return ScenePair(
+        tap=_host_row(pair.tap),
+        cond=_host_row(pair.cond),
+        pooled=_host_row(pair.pooled),
+        h_post=_host_row(pair.h_post),
+        source=str(pair.source),
+    )
+
+
 #: how long stage A-2 waits for a still-running stage A-1 thread
 JOIN_TIMEOUT_S = 60.0
 
@@ -1809,6 +1855,68 @@ class JitSynthesisSession:
         if not isinstance(tensor, torch.Tensor):
             return tensor
         return tensor.detach().to(device="cpu")
+
+    def _matures_after_the_draw(self) -> bool:
+        """True when this config keeps teaching after the picture shipped."""
+        return str(self.config.evolve_strategy) != STRATEGY_INLINE
+
+    def _retire_to_host(self, *, reason: str = "", release: bool = True) -> dict[str, Any]:
+        """Walk the learner off the card: weights, remembered rows, memory.
+
+        ``background_after_clip`` hands the 5070 back to the vessel the moment
+        the PNG is away and then *keeps* training, with the L2 cache already
+        refilled.  Both halves need the same thing -- a bank that lives on the
+        host, because from then on the L2 cache is what owns the card.  So the
+        clone bank, every tap and teacher row the learner will read, and the two
+        Adam ledgers are put onto ``cpu``/``float32``, and the guards hand back
+        the snapshots they were pinning.
+
+        Hauling the bank back for the *next* draw is not needed: conditioning is
+        computed on whatever plane the bank sits on, and ``on_plane`` carries
+        only the ~630 KB of ``[1, 77, 2048]`` embeds to the UNet.  The sampler
+        therefore runs with the whole card to itself, at the price of one short
+        host-side projection.
+
+        An ``inline`` turn never asks for any of this and is left byte for byte
+        as it was.
+        """
+        if not self._matures_after_the_draw():
+            return {"retired": False, "reason": "inline strategy keeps the plane as it is"}
+        moved = {"retired": False, "bank": False, "pairs": 0, "guards": 0}
+        try:
+            if str(self.bank.plane_device) != "cpu" or self.bank.plane_dtype != LEARNER_HOST_DTYPE:
+                self.bank.to(device="cpu", dtype=LEARNER_HOST_DTYPE)
+                moved["bank"] = True
+            for name in ("_pre_pairs", "_bg_pairs"):
+                rows = [_host_pair(pair) for pair in list(getattr(self, name))]
+                setattr(self, name, rows)
+                moved["pairs"] += len(rows)
+            self.h_pre = _host_row(self.h_pre)
+            self.h_post = _host_row(self.h_post)
+            if self.teacher_target is not None:
+                self.teacher_target = (
+                    _host_row(self.teacher_target[0]),
+                    _host_row(self.teacher_target[1]),
+                )
+            if self.neg_target is not None:
+                self.neg_target = (
+                    _host_row(self.neg_target[0]),
+                    _host_row(self.neg_target[1]),
+                )
+            for guard in (self.guard_a1, self.guard_a2, self.guard_bg):
+                if guard is not None:
+                    guard.retire()
+                    moved["guards"] += 1
+            moved["retired"] = True
+        except (ColdCloneError, RuntimeError, OSError, MemoryError) as exc:
+            # a learner that stayed on the card is slow, not broken: the draw and
+            # the reply stand either way, so this is a note and never a raise
+            self._note(f"host retirement incomplete: {type(exc).__name__}: {exc}")
+        finally:
+            if release:
+                release_card()
+        moved["reason"] = str(reason)
+        return moved
 
     def _target_for(
         self, text: str, tap: torch.Tensor
@@ -2471,7 +2579,12 @@ class JitSynthesisSession:
         if status["running"]:
             status["reason"] = "a background learner is already running"
             return status
-        self._bg_pairs = chosen
+        # After-hours teaching happens while the vessel owns this card again, so
+        # it teaches from the host: park the bank and the cached teacher rows
+        # before the first step, and pairs a caller handed in from the card come
+        # home along with everything else.
+        self._retire_to_host(reason="the learner matures behind the L2 cache")
+        self._bg_pairs = [_host_pair(pair) for pair in chosen]
         self._bg_yield.clear()
         self._bg_stop.clear()
         self._bg_row = _blank_bg_row()
@@ -3006,6 +3119,15 @@ class JitSynthesisSession:
             cond = pooled = uncond = added = uncond_added = time_ids = None
             out = uncond_cond = uncond_pooled = None
             t_cond = t_pooled = n_cond = n_pooled = None
+            # The clone bank is the last thing of ours still standing on the
+            # card, and from here the card belongs to the VAE and then, a
+            # heartbeat later, to ``l2_promote``.  Retiring it *inside* this
+            # guard -- before the handover call below -- is what turns those
+            # blocks into freed blocks rather than merely unreachable ones, and
+            # it is why an OOM part-way through the draw still leaves the vessel
+            # a whole card.  ``release=False`` because the line after it already
+            # hands the card back exactly once.
+            self._retire_to_host(reason="stage B is off the card", release=False)
             release_card()
 
         if cfg.decode_vae and not probed:
