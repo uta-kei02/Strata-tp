@@ -38,6 +38,10 @@ documented choices (see ``norm_groups`` / ``resolve_head_layout``):
 
 * ``norm_groups`` -- GroupNorm splits are metadata, not shape.  Default 32, which
   is what every SDXL-family release uses and divides 320 / 640 / 1280 exactly.
+  It reaches only the *convolutional* path (resnet blocks, zero-block entry norm,
+  the output norm); the transformer blocks normalise per token with ``nn.LayerNorm``
+  exactly like ``diffusers.BasicTransformerBlock``, because a GroupNorm there would
+  mix the spatial axis and destroy the picture at large latents.
 * the head split -- the checkpoint stores one fused ``[d, d]`` projection, so
   ``resolve_head_layout`` applies the SDXL rule ``head_dim = 64`` (640 -> 10 heads,
   1280 -> 20) and only falls back for the sub-64 widths of test fixtures.
@@ -542,6 +546,25 @@ def _group_norm(dim: int, groups: int) -> nn.GroupNorm:
     return nn.GroupNorm(max(1, min(groups, dim)), dim)
 
 
+#: Reference eps.  SDXL ships ``norm_eps = 1e-5`` for both the resnet GroupNorms and
+#: the transformer LayerNorms, which is also the ``nn.GroupNorm`` / ``nn.LayerNorm``
+#: default -- so no epsilon is overridden anywhere and stays bit-compatible with
+#: ``diffusers`` (``attention.py`` builds ``nn.LayerNorm(dim, eps=norm_eps)``).
+TRANSFORMER_NORM_EPS = 1e-5
+
+
+def _token_norm(dim: int, eps: float = TRANSFORMER_NORM_EPS) -> nn.LayerNorm:
+    """Per-token norm for a ``[B, L, C]`` stream, as the reference transformer uses.
+
+    ``diffusers.BasicTransformerBlock`` puts ``nn.LayerNorm(dim)`` in front of
+    self-attention, cross-attention and the GEGLU feed forward.  A GroupNorm here
+    would normalise across the spatial axis (``_channel_norm`` transposes to
+    ``[B, C, L]``), so at a 64x64 latent every token would see 4096 positions and
+    the picture degrades into noise -- the exact failure seen on the real card.
+    """
+    return nn.LayerNorm(dim, eps=float(eps))
+
+
 def _channel_norm(norm: nn.Module, tokens: torch.Tensor) -> torch.Tensor:
     """Apply a channel-wise norm to a ``[B, L, C]`` token stream.
 
@@ -673,7 +696,7 @@ class LdmAttention(nn.Module):
 
 
 class LdmTransformerBlock(nn.Module):
-    """self-attn -> cross-attn -> GEGLU FF, each behind a channel norm."""
+    """self-attn -> cross-attn -> GEGLU FF, each behind a per-token LayerNorm."""
 
     def __init__(
         self,
@@ -688,11 +711,14 @@ class LdmTransformerBlock(nn.Module):
     ) -> None:
         super().__init__()
         inner = int(ff_inner or 4 * dim)
-        self.norm1 = _group_norm(dim, norm_groups)
+        # ``norm_groups`` is deliberately not used here: the reference normalises
+        # tokens, not channels (see ``_token_norm``), and the keyword stays in the
+        # signature so the ldm-named builders keep one single norm dial.
+        self.norm1 = _token_norm(dim)
         self.attn1 = LdmAttention(dim, None, heads, head_dim=head_dim)
-        self.norm2 = _group_norm(dim, norm_groups)
+        self.norm2 = _token_norm(dim)
         self.attn2 = LdmAttention(dim, context_dim, heads, head_dim=head_dim)
-        self.norm3 = _group_norm(dim, norm_groups)
+        self.norm3 = _token_norm(dim)
         self.ff = LdmFeedForward(dim, inner, approximate=approximate)
 
     def forward(self, tokens: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
@@ -1700,7 +1726,7 @@ class Attn2Layer(nn.Module):
     ) -> None:
         super().__init__()
         self.head = spec.head
-        self.norm2 = _group_norm(spec.dim, norm_groups)
+        self.norm2 = _token_norm(spec.dim)
         self.attn2 = LdmAttention(spec.dim, spec.ctx_dim, heads, head_dim=head_dim)
 
     def forward(self, tokens: torch.Tensor, context: torch.Tensor) -> torch.Tensor:

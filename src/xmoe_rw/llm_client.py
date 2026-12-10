@@ -71,7 +71,16 @@ TAG_LIMIT = 48
 
 
 def normalize_base_url(value: Optional[str]) -> str:
-    """Return a bare ``scheme://host[:port]`` base, or ``""`` for offline."""
+    """Return a bare ``scheme://host[:port]`` base, or ``""`` for offline.
+
+    A base that already carries the OpenAI version prefix is folded back to the
+    bare origin: the real llama-side endpoint is handed over as
+    ``http://127.0.0.1:8002/v1``, and every path in this module starts with
+    ``/v1/``, so keeping the tail produced ``/v1/v1/chat/completions`` -- a 404
+    on the box and a silent zero-trial fallback in ``adapter_synth`` and
+    ``distill_synth``.  Only a real ``/v1`` *path segment* is dropped, never a
+    host named ``v1``, and the result stays idempotent.
+    """
     if value is None:
         return ""
     text = str(value).strip()
@@ -79,11 +88,15 @@ def normalize_base_url(value: Optional[str]) -> str:
         return ""
     if "://" not in text:
         text = "http://" + text
-    return text.rstrip("/")
+    text = text.rstrip("/")
+    # ``http://v1`` has no path (two slashes); ``http://h:1/v1`` has one (three).
+    if text.endswith("/v1") and text.count("/") > 2:
+        text = text[: -len("/v1")].rstrip("/")
+    return text
 
 
 def endpoint(base_url: str, path: str) -> str:
-    """Join a base URL and an API path."""
+    """Join a base URL and an API path without ever doubling the version prefix."""
     base = normalize_base_url(base_url)
     if not path.startswith("/"):
         path = "/" + path
