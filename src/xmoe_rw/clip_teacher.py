@@ -73,8 +73,30 @@ CLIP_EOT_TOKEN_ID = 49407
 #: where a HuggingFace CLIP tokenizer directory lives when the caller has one
 TOKENIZER_DIR_ENV = "XMOE_RW_CLIP_TOKENIZER_DIR"
 
-#: activation both SDXL towers ship (CLIP's ``quick_gelu``, not the erf gelu)
+#: every activation a CLIP text tower is known to ship
 ACTIVATIONS = ("quick_gelu", "gelu", "gelu_tanh")
+
+#: The two SDXL towers do not share a nonlinearity.  CLIP-L ships CLIP's
+#: ``quick_gelu``; the OpenCLIP-bigG half of ``text_encoder_2`` ships the plain
+#: erf ``gelu`` -- its own HuggingFace config says ``hidden_act: gelu``.  Running
+#: bigG through ``quick_gelu`` is not a rounding error either: against the
+#: pipeline's conditioning it lands at a 0.60 cosine, and the pooled ADM input
+#: drifts with it.  So the choice is resolved per tower, from the width the tower
+#: was actually built at, instead of once for the pair.
+GELU_TOWER_MIN_WIDTH = 1280
+
+
+def resolve_tower_activation(width: int, *, requested: str = "auto") -> str:
+    """Which nonlinearity a CLIP text tower of this width really ships.
+
+    ``requested`` is the caller's word and wins whenever it is anything but
+    ``auto``, so a synthetic test can name a cheap activation and a caller that
+    was pinned to the old single default keeps exactly what it asked for.
+    """
+    name = str(requested or "auto").strip()
+    if name and name != "auto":
+        return name
+    return "gelu" if int(width) >= GELU_TOWER_MIN_WIDTH else "quick_gelu"
 
 _TOKENIZER_MISSING = (
     "no CLIP tokenizer: a single-file SDXL checkpoint stores weights only, so "
@@ -696,6 +718,9 @@ def _load_tower(
         raise ClipTeacherError(
             f"{name}: embedding is {width} wide, expected {int(expect_width)}"
         )
+    # The width is only known once the embedding table is in hand, which is why
+    # the activation is settled here and not by the caller above.
+    activation = resolve_tower_activation(width, requested=activation)
     tower = NativeClipTower(
         name=name,
         width=width,
@@ -1079,7 +1104,7 @@ class SdxlClipTeacher:
         n_prompt_tokens: int = SDXL_PROMPT_TOKENS,
         prompt_dim: int = SDXL_COND_DIM,
         pooled_dim: int = R.POOLED_DIM,
-        activation: str = "quick_gelu",
+        activation: str = "auto",
         head_dim: int = CLIP_HEAD_DIM,
         clip_l_width: int = CLIP_L_WIDTH,
         clip_g_width: int = OPEN_CLIP_G_WIDTH,
@@ -1281,6 +1306,8 @@ class SdxlClipTeacher:
             "open_clip_g_layers": int(getattr(self.clip_g, "n_layers", 0) or 0),
             "clip_l_width": int(getattr(self.clip_l, "width", 0) or 0),
             "open_clip_g_width": int(getattr(self.clip_g, "width", 0) or 0),
+            "clip_l_activation": str(getattr(self.clip_l, "activation", "") or ""),
+            "open_clip_g_activation": str(getattr(self.clip_g, "activation", "") or ""),
             "load_sec": float(self.load_sec),
             "tokenizer": dict(self.tokenizer_info),
         }
@@ -1355,6 +1382,7 @@ def usable_checkpoint(
 
 __all__ = [
     "ACTIVATIONS",
+    "GELU_TOWER_MIN_WIDTH",
     "CLIP_L_PAD_TOKEN_ID",
     "CLIP_G_PREFIXES",
     "CLIP_HEAD_DIM",
@@ -1375,5 +1403,6 @@ __all__ = [
     "build_tokenizers",
     "encoder_pair_in_header",
     "resolve_tokenizer_dir",
+    "resolve_tower_activation",
     "usable_checkpoint",
 ]

@@ -179,6 +179,57 @@ def _sinusoidal_embedding(dim: int, timesteps: torch.Tensor) -> torch.Tensor:
     return emb
 
 
+#: SDXL feeds its ADM conditioning six raw numbers, each expanded to 256 dims:
+#: ``[orig_h, orig_w, crop_top, crop_left, target_h, target_w]`` in pixels.
+SDXL_TIME_IDS_FIELDS = 6
+
+
+def sdxl_time_ids(
+    values: Sequence[float] | torch.Tensor,
+    *,
+    dim: int = TIME_IDS_DIM,
+    device: Any = None,
+    dtype: Any = None,
+) -> torch.Tensor:
+    """The ``time_ids`` row an SDXL UNet with ``adm_in_channels`` actually wants.
+
+    ``values`` are the six pixel-space numbers -- ``[orig_h, orig_w, crop_top,
+    crop_left, target_h, target_w]`` -- flattened row-major and pushed through the
+    same sinusoidal projector the timestep uses, which is what ``add_time_proj``
+    does inside diffusers: ``Timesteps(256, flip_sin_to_cos=True)``, so one row
+    comes out ``dim`` wide.  A random row is not a substitute; the six numbers say
+    how big the picture is, and a wrong one is a conditioning drift on every step.
+
+    Rows shorter than six are zero-padded (crop offsets default to nothing) and a
+    ``dim`` that is not six whole fields -- a tiny test UNet -- is sliced or padded
+    instead of refused.
+    """
+    if isinstance(values, torch.Tensor):
+        rows = values.to(torch.float32)
+        rows = rows.reshape(int(rows.shape[0]), -1) if rows.dim() > 1 else rows.reshape(1, -1)
+    else:
+        rows = torch.tensor([[float(v) for v in values]], dtype=torch.float32)
+    fields = max(1, int(dim) // SDXL_TIME_IDS_FIELDS)
+    have = int(rows.shape[1])
+    if have < SDXL_TIME_IDS_FIELDS:
+        rows = torch.cat(
+            [rows, torch.zeros(rows.shape[0], SDXL_TIME_IDS_FIELDS - have)], dim=1
+        )
+    elif have > SDXL_TIME_IDS_FIELDS:
+        rows = rows[:, : SDXL_TIME_IDS_FIELDS]
+    emb = _sinusoidal_embedding(fields, rows.reshape(-1)).reshape(
+        int(rows.shape[0]), fields * SDXL_TIME_IDS_FIELDS
+    )
+    want = int(dim)
+    if int(emb.shape[1]) > want:
+        emb = emb[:, :want]
+    elif int(emb.shape[1]) < want:
+        emb = torch.cat([emb, torch.zeros(int(emb.shape[0]), want - int(emb.shape[1]))], dim=1)
+    if device is not None or dtype is not None:
+        emb = emb.to(device=device, dtype=dtype)
+    return emb
+
+
 def _module_from_weight(weight: Sequence[int], *, bias: bool | None = None) -> nn.Module:
     """Build the ``nn.Linear`` / ``nn.Conv2d`` that owns this weight shape."""
     dims = [int(d) for d in weight]
@@ -3548,6 +3599,7 @@ __all__ = [
     "VAE_SCALING_FACTOR",
     "VaeHandle",
     "VaeKeyMap",
+    "SDXL_TIME_IDS_FIELDS",
     "attn2_specs",
     "build_block",
     "build_unet_from_spec",
@@ -3571,6 +3623,7 @@ __all__ = [
     "peak_rss_mib",
     "resolve_head_layout",
     "rss_mib",
+    "sdxl_time_ids",
     "stream_verify_sdxl_core",
     "structural_check_unet",
     "tiny_unet_spec",

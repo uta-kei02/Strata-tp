@@ -160,6 +160,14 @@ DEFAULT_BG_EVOLVE_BUDGET_S = 120.0
 #: both cosines must clear these before a fork may graduate and CLIP may go
 DEFAULT_BG_EVOLVE_TARGET_COS = 0.90
 DEFAULT_BG_EVOLVE_TARGET_POOLED = 0.90
+#: the after-hours learner never teaches hotter than this.  ``lr`` tunes a
+#: turn, which spends a handful of steps on the card; the learner runs the
+#: same Perceiver for hundreds of steps on the host, where that rate
+#: overshoots.  Measured on the real SDXL CLIP target (tap [1,110,2560] ->
+#: cond [1,77,2048], CPU float32): 1e-2 stalled at cos_cond 0.3407 after 240
+#: steps with eight negative spikes (worst -0.37), 3e-3 crawled to 0.7656,
+#: and 3e-4 walked to 0.9174 with pooled 0.9919 in 88 steps and no spike.
+DEFAULT_BG_LEARN_RATE = 3.0e-4
 #: steps per background chunk; a chunk boundary is where the weights hit SSD,
 #: so it is also the only place an arriving request may take the learner over
 BG_CHUNK_STEPS = 8
@@ -1990,6 +1998,18 @@ class JitSynthesisSession:
             return [head]
         return [head, pairs[1 + (int(step) % (len(pairs) - 1))]]
 
+    @staticmethod
+    def _optimizer_sees(
+        optimizer: "torch.optim.Optimizer", params: Sequence[torch.Tensor]
+    ) -> bool:
+        """True when ``optimizer`` steps exactly ``params`` and nothing else."""
+        owned = {
+            id(value)
+            for group in optimizer.param_groups
+            for value in group.get("params", ())
+        }
+        return owned == {id(value) for value in params}
+
     def _train(
         self,
         steps: int,
@@ -2001,6 +2021,8 @@ class JitSynthesisSession:
         until_cos: float | None = None,
         budget_s: float = 0.0,
         yield_check: Callable[[], bool] | None = None,
+        optimizer: "torch.optim.Adam | None" = None,
+        guard: "JitGuard | None" = None,
     ) -> list[dict[str, Any]]:
         """``L_clip`` + optional ``L_think`` + router distill, one guarded step N times.
 
@@ -2015,6 +2037,14 @@ class JitSynthesisSession:
         step boundary so an arriving request can take the weights over without
         racing a half-applied step.  ``None`` -- every caller that exists today --
         leaves the loop byte for byte what it was.
+
+        ``optimizer`` / ``guard`` may be handed in by a caller that owns them
+        across several calls.  The background learner does exactly that: it runs
+        a single Adam + :class:`JitGuard` for the whole session instead of
+        rebuilding them per chunk, because a fresh Adam throws away its first and
+        second moments at every chunk edge, and that amnesia is what made
+        ``cos_cond`` swing +0.55 / -0.37 instead of climbing.  Omitted -- every
+        inline stage -- the step machinery is built here exactly as before.
         """
         cfg = self.config
         if int(steps) <= 0 or not pairs:
@@ -2025,8 +2055,23 @@ class JitSynthesisSession:
         if not params:
             self._note(f"nothing trainable for stage {stage}")
             return []
-        optimizer = torch.optim.Adam(params, lr=float(cfg.lr))
-        guard = JitGuard(self.bank, optimizer, max_grad_norm=cfg.max_grad_norm)
+        if optimizer is None:
+            optimizer = torch.optim.Adam(params, lr=float(cfg.lr))
+            guard = JitGuard(
+                self.bank, optimizer, max_grad_norm=cfg.max_grad_norm
+            )
+        elif guard is None:
+            guard = JitGuard(
+                self.bank, optimizer, max_grad_norm=cfg.max_grad_norm
+            )
+        elif not self._optimizer_sees(optimizer, params):
+            # A borrowed pair whose trainable set moved under it: rebuild both so
+            # Adam never keeps stepping a stale parameter list while the guard
+            # restores moments for parameters that are no longer trained.
+            optimizer = torch.optim.Adam(params, lr=float(cfg.lr))
+            guard = JitGuard(
+                self.bank, optimizer, max_grad_norm=cfg.max_grad_norm
+            )
         if stage == "stage_a1":
             self.guard_a1 = guard
         elif stage == "background":
@@ -2526,6 +2571,16 @@ class JitSynthesisSession:
         return self.report()
 
     # ------------------------------------------- post-render background learner
+    def _bg_learn_rate(self) -> float:
+        """The learner's rate: the turn's ``lr`` capped at the host ceiling.
+
+        Lowering ``lr`` lowers the learner along with the turn; nothing may
+        push the hundreds-of-steps pass back up past the ceiling, because the
+        overshoot it prevents is a property of the long walk, not of the
+        request that asked for a hot rate.
+        """
+        return min(float(self.config.lr), DEFAULT_BG_LEARN_RATE)
+
     def bg_evolve_status(self) -> dict[str, Any]:
         """Where the learner that matures a fork after the draw has got to.
 
@@ -2538,6 +2593,7 @@ class JitSynthesisSession:
         row["strategy"] = str(self.config.evolve_strategy)
         row["target_cos"] = float(self.config.bg_evolve_target_cos)
         row["target_pooled"] = float(self.config.bg_evolve_target_pooled)
+        row["learn_rate"] = self._bg_learn_rate()
         return row
 
     def start_background_evolve(
@@ -2609,10 +2665,22 @@ class JitSynthesisSession:
         interruption -- or a crash -- loses at most ``BG_CHUNK_STEPS`` steps of
         maths and never a graduation.  The whole chunk runs under ``self._lock``,
         which is exactly why :meth:`yield_background` must never take it.
+
+        Adam and its guard are built once for the session and handed into every
+        chunk.  Rebuilding them per chunk reset the first and second moments at
+        each chunk edge, and on the real 2560 -> 2048 Perceiver that amnesia is
+        what made ``cos_cond`` oscillate (measured +0.55 then -0.37) instead of
+        climbing to the graduation bar.
+
+        The rate is held at :meth:`_bg_learn_rate`, i.e. at most
+        :data:`DEFAULT_BG_LEARN_RATE`, for the same reason: one calm walk beats
+        a hot one that overshoots the bar every few dozen steps.
         """
         cfg = self.config
         row = self._bg_row
         opened = time.perf_counter()
+        optimizer: "torch.optim.Adam | None" = None
+        guard: "JitGuard | None" = None
 
         def note_state(state: str, reason: str) -> None:
             if row.get("state") == "running":
@@ -2637,12 +2705,27 @@ class JitSynthesisSession:
                     )
                     break
                 with self._lock:
+                    if optimizer is None:
+                        params = self.bank.trainable_parameters(self.train_keys)
+                        if not params:
+                            note_state("no_params", "nothing trainable in the bank")
+                            break
+                        optimizer = torch.optim.Adam(
+                            params, lr=self._bg_learn_rate()
+                        )
+                        guard = JitGuard(
+                            self.bank,
+                            optimizer,
+                            max_grad_norm=cfg.max_grad_norm,
+                        )
                     rows = self._train(
                         BG_CHUNK_STEPS,
                         self._bg_pairs,
                         stage="background",
                         yield_check=lambda: self._bg_yield.is_set()
                         or self._bg_stop.is_set(),
+                        optimizer=optimizer,
+                        guard=guard,
                     )
                     row["steps"] = int(row["steps"]) + len(rows)
                     row["chunks"] = int(row["chunks"]) + 1
@@ -3071,10 +3154,22 @@ class JitSynthesisSession:
                 cond, pooled = on_draw_plane(cond), on_draw_plane(pooled)
                 uncond = (on_draw_plane(uncond[0]), on_draw_plane(uncond[1]))
 
-                gen = torch.Generator()
-                gen.manual_seed(_text_seed(f"{side_px}x{side_h}", salt="time_ids"))
-                time_ids = (torch.randn(1, int(R.TIME_IDS_DIM), generator=gen) * 0.1).to(
-                    device=pooled.device, dtype=pooled.dtype
+                # SDXL's ADM branch reads six real numbers -- original height and
+                # width, the two crop offsets, then target height and width -- each
+                # expanded by the same projector the timestep uses.  A random row of
+                # the right shape draws *a* picture, but not the one CLIP was asked
+                # for: those six numbers are how big the canvas is.
+                time_ids = R.sdxl_time_ids(
+                    [
+                        float(side_h),
+                        float(side_px),
+                        0.0,
+                        0.0,
+                        float(side_h),
+                        float(side_px),
+                    ],
+                    device=pooled.device,
+                    dtype=pooled.dtype,
                 )
                 added = {"text_embeds": pooled, "time_ids": time_ids}
                 uncond_added = {"text_embeds": uncond[1], "time_ids": time_ids}
@@ -3345,6 +3440,7 @@ __all__ = [
     "DEFAULT_BG_EVOLVE_MAX_STEPS",
     "DEFAULT_BG_EVOLVE_TARGET_COS",
     "DEFAULT_BG_EVOLVE_TARGET_POOLED",
+    "DEFAULT_BG_LEARN_RATE",
     "DEFAULT_BOOTSTRAP_STEPS",
     "DEFAULT_BLEND_CURVE",
     "DEFAULT_CLIP_WEIGHT",

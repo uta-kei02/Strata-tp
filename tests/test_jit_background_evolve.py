@@ -60,13 +60,14 @@ from xmoe_rw.l2_fork_pool import (
 )
 
 #: cosines the tiny fixture actually reaches.  An untrained clone scores exactly
-#: zero (the residual path is scaled by an alpha that starts at 0), and a probe
-#: sweep over three seeds put a 48-step chunk at 0.62 .. 0.76 for ``cos_cond``
-#: and 0.99 for ``cos_pooled``.  The bar therefore sits under the measured floor
-#: rather than inside the noise band: a fixed high bar made graduation depend on
-#: the order the global RNG was consumed in, which is not what a test is for.
-#: The graduation test also pins the improvement over the untrained floor, so a
-#: learner that did nothing maths still fails.
+#: zero (the residual path is scaled by an alpha that starts at 0).  Under the
+#: capped learner rate a probe run put the pair at 0.5171 / 0.3089 after 48 steps
+#: and at 0.8497 / 0.9005 after 184, every chunk better than the last and never
+#: negative.  The bar therefore sits under the measured floor at the budget this
+#: fixture now spends rather than inside the noise band: a fixed high bar made
+#: graduation depend on the order the global RNG was consumed in, which is not
+#: what a test is for.  The graduation test also pins the improvement over the
+#: untrained floor, so a learner that did nothing maths still fails.
 REACHABLE_COS = 0.55
 REACHABLE_POOLED = 0.90
 
@@ -77,7 +78,9 @@ def bg_config(state_dir: Path, **kw: Any) -> Dict[str, Any]:
     """A background-maturation turn, sized down to the laptop fixture."""
     base: Dict[str, Any] = {
         "evolve_strategy": STRATEGY_BACKGROUND,
-        "bg_evolve_max_steps": 48,
+        # the capped host rate needs about 184 steps to clear both bars on this
+        # fixture, so the budget is a walk with headroom, not a lucky chunk
+        "bg_evolve_max_steps": 256,
         "bg_evolve_budget_s": 120.0,
         "bg_evolve_target_cos": REACHABLE_COS,
         "bg_evolve_target_pooled": REACHABLE_POOLED,
@@ -407,7 +410,7 @@ class BackgroundYieldTest(BackgroundTestCase):
         cfg = bg_config(
             tmp,
             evolve_strategy=STRATEGY_SILENT_MATURATION,
-            bg_evolve_max_steps=112,
+            bg_evolve_max_steps=256,
             bg_evolve_budget_s=120.0,
             bg_evolve_target_cos=REACHABLE_COS,
             bg_evolve_target_pooled=0.90,

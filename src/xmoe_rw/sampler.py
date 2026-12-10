@@ -27,6 +27,7 @@ __all__ = [
     "DEFAULT_TOTAL_TIMESTEPS",
     "SAMPLERS",
     "betas_linear",
+    "betas_scaled_linear",
     "alphas_cumprod",
     "default_schedule",
     "timestep_span",
@@ -52,18 +53,51 @@ class SamplerError(ValueError):
 # ---------------------------------------------------------------------------
 
 
+def _beta_range(n: int, start: float, end: float) -> None:
+    """Shared argument contract for every beta table in this module."""
+    if n < 1:
+        raise SamplerError(f"beta count must be >= 1, got {n}")
+    if not 0.0 <= start < end <= 1.0:
+        raise SamplerError(f"invalid beta range: {start!r} .. {end!r}")
+
+
 def betas_linear(
     n: int = DEFAULT_TOTAL_TIMESTEPS,
     start: float = 0.00085,
     end: float = 0.012,
 ) -> List[float]:
-    """Linear beta table (the SDXL/DDPM default)."""
-    if n < 1:
-        raise SamplerError(f"beta count must be >= 1, got {n}")
-    if not 0.0 <= start < end <= 1.0:
-        raise SamplerError(f"invalid beta range: {start!r} .. {end!r}")
+    """Straight line from ``start`` to ``end`` (kept for existing callers).
+
+    This is the shape the very first diffusers releases shipped, and a handful
+    of tests and reports read it as a reference.  It is *not* what an SDXL
+    checkpoint was trained with -- see :func:`betas_scaled_linear`.
+    """
+    _beta_range(n, start, end)
     step = (end - start) / (n - 1) if n > 1 else 0.0
     return [start + step * i for i in range(n)]
+
+
+def betas_scaled_linear(
+    n: int = DEFAULT_TOTAL_TIMESTEPS,
+    start: float = 0.00085,
+    end: float = 0.012,
+) -> List[float]:
+    """The SDXL/DDPM schedule: ``linspace(sqrt(start), sqrt(end), n) ** 2``.
+
+    diffusers builds it in :meth:`DDPMScheduler.set_timesteps_from_scratch` as
+    ``torch.linspace(beta_start**0.5, beta_end**0.5, num_train_timesteps) ** 2``
+    and every SDXL training run -- the Illustrious / Pony family included -- used
+    exactly that, so a drawn picture is only comparable to a reference render
+    when the beta table matches it entry for entry.  The square bends the curve
+    down at low t (``beta[0]`` is still ``start`` exactly, ``beta[999]`` is still
+    ``end``) which is where a 30-step Euler walk spends most of its signal.
+    """
+    _beta_range(n, start, end)
+    if n == 1:
+        return [float(start)]
+    lo, hi = start**0.5, end**0.5
+    step = (hi - lo) / (n - 1)
+    return [(lo + step * i) ** 2 for i in range(n)]
 
 
 def alphas_cumprod(betas: Sequence[float]) -> List[float]:
@@ -79,8 +113,12 @@ def alphas_cumprod(betas: Sequence[float]) -> List[float]:
 
 
 def default_schedule(n: int = DEFAULT_TOTAL_TIMESTEPS) -> List[float]:
-    """Ready to use alpha-bar table with the SDXL defaults."""
-    return alphas_cumprod(betas_linear(n))
+    """Ready to use alpha-bar table with the SDXL defaults.
+
+    ``scaled_linear`` is the schedule the checkpoint was trained on, so this is
+    the one every SDXL draw path (``jit_synthesis.render`` included) consumes.
+    """
+    return alphas_cumprod(betas_scaled_linear(n))
 
 
 def timestep_span(
