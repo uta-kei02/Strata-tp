@@ -93,7 +93,11 @@ DEFAULT_PROBE_STEPS = 12
 #: a probe is twelve tiny steps, but the child pays for interpreter + torch start
 DEFAULT_VERIFY_TIMEOUT_S = 180.0
 DEFAULT_LLM_TIMEOUT_S = adapter_synth.DEFAULT_LLM_TIMEOUT_S
-DEFAULT_LLM_MAX_TOKENS = 3072
+#: The lesson is one python file: at 3,072 the 8-bit vessel spent most of the
+#: window reasoning and answered with ``finish_reason: "length"`` and a half a
+#: file, so the window now matches the adapter loop and leaves 3,500+ tokens for
+#: the code itself (see ``adapter_synth.LLM_THINKING_BUDGET_ENV``).
+DEFAULT_LLM_MAX_TOKENS = 4096
 DEFAULT_LLM_TEMPERATURE = 0.2
 
 #: a plan whose rate is above this is refused outright: an Adam step is bounded by
@@ -156,13 +160,15 @@ def tensor_stats(value: Any) -> dict[str, Any]:
     except Exception:
         return {}
     if int(flat.numel()) == 0:
-        return {"shape": [int(n) for n in value.shape], "numel": 0}
+        return {"shape": [int(n) for n in value.shape]}
     finite = bool(torch.isfinite(flat).all())
     row: dict[str, Any] = {
         "shape": [int(n) for n in value.shape],
-        "numel": int(flat.numel()),
-        "finite": finite,
     }
+    if not finite:
+        # A page full of "finite": true says nothing; the flag is here to shout
+        # when the tap itself is already broken.
+        row["finite"] = False
     if not finite:
         clean = torch.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
     else:
@@ -274,25 +280,146 @@ def _cond_channel_split(value: Any) -> dict[str, Any]:
     }
 
 
-def _trainable_names(bank: Any) -> List[dict[str, Any]]:
-    """Every parameter the fork is allowed to move, with its shape.
+#: how many points of a telemetry series survive into the page.  The shape of a
+#: trace is what a lesson needs to diagnose oscillation; 160 raw rows of it cost
+#: 4,941 characters and taught the model nothing the first and last dozen did not.
+#: Twenty-four evenly spaced points still show a rise, a plateau and a collapse.
+TELEMETRY_POINTS = 24
 
-    The planner cannot allocate a learning rate per surface it cannot name, so
-    the ledger of what is trainable is handed over as data rather than assumed
-    in a prompt.
+
+def _fold_slot_indices(name: str) -> Tuple[str, str, str]:
+    """Fold the per-slot part of a parameter name: ``(template, leaf, slot)``.
+
+    A bank repeats the same eight LoRA / bridge surfaces once per clone slot, so
+    listing all 267 planes spells one question eight times.  The first all-digit
+    name segment is the slot axis: ``"anchor_rw.0.alpha"`` folds to
+    ``("anchor_rw.{}", "alpha", "0")``, a name with no slot axis folds to its own
+    prefix with an empty slot.
     """
-    rows: List[dict[str, Any]] = []
+    parts = [piece for piece in str(name or "").split(".") if piece]
+    if not parts:
+        return ("", "", "")
+    for index, piece in enumerate(parts):
+        if piece.isdigit():
+            head = ".".join(parts[:index])
+            template = f"{head}.{{}}" if head else "{}"
+            return (template, ".".join(parts[index + 1:]), piece)
+    return (".".join(parts[:-1]), parts[-1], "")
+
+
+def _shape_text(shape: Sequence[Any]) -> str:
+    """A compact, unambiguous ``"2560x8"`` for a parameter shape (``""`` for a scalar)."""
+    dims = [str(int(n)) for n in (shape or ())]
+    return "x".join(dims)
+
+
+def _series(values: Sequence[Any], points: int = TELEMETRY_POINTS) -> List[float]:
+    """Downsample a trace to ``points`` evenly spaced samples, keeping both ends.
+
+    Even spacing (rather than a tail slice) is what keeps a rise, a plateau and a
+    collapse all visible in the same forty-eight numbers.
+    """
+    clean: List[float] = []
+    for item in values:
+        number = _finite_float(item)
+        if number is not None:
+            clean.append(round(number, 4))
+    limit = max(2, int(points))
+    if len(clean) <= limit:
+        return clean
+    total = len(clean)
+    picked: List[float] = []
+    for index in range(limit):
+        position = int(round(index * (total - 1) / float(limit - 1)))
+        picked.append(clean[position])
+    return picked
+
+
+def _trainable_names(bank: Any) -> dict[str, Any]:
+    """What the fork may move, as templates -- one entry per *surface*, not per slot.
+
+    The planner cannot allocate a rate for a surface it cannot name, so the
+    ledger is handed over as data rather than assumed in a prompt.  It used to be
+    every plane spelled out: on a real 8-slot SDXL fork that was 267 entries and
+    16,946 characters -- bigger than the rest of the page together, and eight
+    copies of the same thirty-six names.  Folding the slot axis into ``{}`` keeps
+    every name and every shape the planner can act on in about a tenth of it.
+    """
+    folded: dict[str, dict[str, Any]] = {}
+    order: List[str] = []
+    planes = 0
     named = getattr(bank, "named_parameters", None)
     if not callable(named):
-        return rows
+        return {"groups": folded, "planes": 0}
     try:
-        for name, param in named():
+        entries = list(named())
+    except Exception:
+        return {"groups": folded, "planes": 0}
+    for name, param in entries:
+        try:
             if not bool(getattr(param, "requires_grad", False)):
                 continue
-            rows.append({"name": str(name), "shape": [int(n) for n in param.shape]})
-    except Exception:
-        return []
-    return rows
+            shape = [int(n) for n in param.shape]
+        except Exception:
+            continue
+        template, leaf, slot = _fold_slot_indices(name)
+        group = folded.get(template)
+        if group is None:
+            group = {"slots": set(), "params": {}}
+            folded[template] = group
+            order.append(template)
+        group["slots"].add(slot)
+        text = _shape_text(shape)
+        existing = group["params"].get(leaf)
+        if existing not in (None, text):
+            # Two slots of the same template that differ in shape: name it, or a
+            # lesson would be shown one shape and meet another.
+            text = f"{text}|{existing}"
+        group["params"][leaf] = text
+        planes += 1
+    groups: dict[str, Any] = {}
+    for template in order:
+        group = folded[template]
+        groups[template] = {
+            "slots": len(group["slots"]),
+            "params": dict(group["params"]),
+        }
+    return {"groups": groups, "planes": planes}
+
+
+def _trainable_structure(raw: Any) -> List[str]:
+    """The trainable ledger as sorted fingerprint material.
+
+    Both shapes are accepted: the folded template dict this module writes now,
+    and the flat ``[{"name", "shape"}]`` list an older page carried, so a cached
+    page still keys to a stable identity.
+    """
+    if isinstance(raw, Mapping):
+        planes = raw.get("groups")
+        if isinstance(planes, Mapping):
+            # ``_trainable_names`` wraps the ledger in a totals row; the identity
+            # is the surfaces, not how many of them there were.
+            raw = planes
+        items: List[str] = []
+        for template, row in raw.items():
+            body = dict(row or {})
+            try:
+                slots = int(body.get("slots") or 1)
+            except (TypeError, ValueError):
+                slots = 1
+            for leaf, shape_text in dict(body.get("params") or {}).items():
+                full = f"{template}.{leaf}" if leaf else str(template)
+                dims = [piece for piece in str(shape_text or "").split("x") if piece]
+                items.append(f"{full}x{','.join(dims)}x{slots}")
+        return sorted(items)
+    return sorted(
+        [
+            f"{str(dict(row).get('name') or '')}x"
+            f"{','.join(str(n) for n in (dict(row).get('shape') or []))}"
+            for row in list(raw or [])
+            if isinstance(row, Mapping)
+        ]
+    )
 
 
 def _expert_rows(warm: Sequence[Any], bank: Any) -> Tuple[List[dict[str, Any]], str]:
@@ -302,12 +429,31 @@ def _expert_rows(warm: Sequence[Any], bank: Any) -> Tuple[List[dict[str, Any]], 
     router signal from the stand-in a CPU-only session uses.
     """
     if warm:
-        return [row.as_dict(with_fingerprint=False) for row in warm], "warm_l2_l1"
+        rows: List[dict[str, Any]] = []
+        for item in warm:
+            try:
+                raw = item.as_dict(with_fingerprint=False)
+            except Exception:
+                continue
+            key = str(raw.get("key") or "")
+            # ``slot`` repeats the same host in structured form and a python
+            # float prints 0.30000000000000004 where 0.3 says the same thing:
+            # the page keeps the host, the tier and the counts that ranked it.
+            rows.append(
+                {
+                    "key": key,
+                    "tier": str(raw.get("tier") or "unknown"),
+                    "fire_count": int(raw.get("fire_count") or 0),
+                    "router_weight": round(float(raw.get("router_weight") or 0.0), 4),
+                    "score": round(float(raw.get("score") or 0.0), 4),
+                }
+            )
+        return rows, "warm_l2_l1"
     slots = getattr(bank, "slots", None) or ()
-    rows: List[dict[str, Any]] = []
+    rows = []
     for slot in slots:
         try:
-            rows.append({"key": str(slot.key), "slot": slot.as_dict()})
+            rows.append({"key": str(slot.key)})
         except Exception:
             continue
     return rows, ("cold_slots" if rows else "none")
@@ -328,18 +474,13 @@ def _telemetry_row(telemetry: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     if not telemetry:
         return row
     for key in ("loss", "cos_cond", "cos_pooled"):
-        values: List[float] = []
-        for item in list(telemetry.get(key) or []):
-            number = _finite_float(item)
-            if number is not None:
-                values.append(round(number, 6))
-        row[key] = values[-120:]
+        row[key] = _series(list(telemetry.get(key) or []))
     row["steps"] = int(telemetry.get("steps") or len(row["loss"]))
     norms: List[float] = []
     for item in list(telemetry.get("grad_norm") or []):
         number = _finite_float(item)
         if number is not None:
-            norms.append(round(number, 6))
+            norms.append(round(number, 4))
     if norms:
         row["grad_norm"] = {
             "n": len(norms),
@@ -397,7 +538,10 @@ def build_distill_snapshot(
         target["total_payload_bytes"] = int(summary.get("total_payload_bytes") or 0)
         target["dtypes"] = dict(summary.get("dtypes") or {})
         target["unet_prefix"] = str(summary.get("unet_prefix") or "")
-        target["components"] = dict(summary.get("components") or {})
+        # ``components`` (a tensor count per subsystem) is left out on purpose:
+        # a recipe never touches the outside model, it only answers for the
+        # bridge, and the counts cost 70 characters of prompt to say nothing the
+        # architecture and the measured activations do not already say.
     split = _cond_channel_split(target_cond)
     if split:
         target["cond_halves"] = split
@@ -460,14 +604,7 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(row, Mapping)
             }
         ),
-        "trainable": sorted(
-            [
-                f"{str(dict(row).get('name') or '')}x"
-                f"{','.join(str(n) for n in (dict(row).get('shape') or []))}"
-                for row in list(self_row.get("trainable") or [])
-                if isinstance(row, Mapping)
-            ]
-        ),
+        "trainable": _trainable_structure(self_row.get("trainable")),
         "h_pre_shape": shape_of("h_pre"),
         "h_post_shape": shape_of("h_post"),
         "architecture": str(target.get("architecture") or ""),
@@ -497,8 +634,8 @@ top-level names and no import side effects:
 
   def plan_partial_opt(snapshot):
       # snapshot is the JSON above. Return a dict of hyper-parameters for a
-      # PARTIAL optimisation: only the named fork surfaces are trained, never a
-      # host expert. Keys you may set:
+      # PARTIAL optimisation: named fork surfaces only, never a host expert.
+      # Keys you may set:
       #   learning_rate (float, 0 < lr <= 1, REQUIRED)
       #   max_grad_norm (float >= 0, 0 disables clipping)
       #   weight_decay (float >= 0)
@@ -506,16 +643,17 @@ top-level names and no import side effects:
       #   schedule ("constant", "cosine" or "warmup_cosine")
       #   warmup_steps (int >= 0)
       #   keep_optimizer_across_chunks (bool)
-      #   lr_scale (dict mapping a parameter-name prefix to a positive float,
-      #             e.g. {"projection": 0.3, "anchor_rw.0.alpha": 3.0})
+      #   lr_scale (dict mapping a parameter-name prefix to a positive float;
+      #             a name from snapshot.self_expert.trainable.groups, whose
+      #             slot axis is folded into "{}", scales every slot there,
+      #             e.g. {"projection": 0.3, "anchor_rw.{}.alpha": 3.0})
       # Pick a rate that suits the amplitudes in the snapshot, not a default.
 
   def init_bridge_from_pair(bank, train_slots, tap, target_cond, target_pooled, snapshot):
-      # OPTIONAL. bank is an nn.Module with trainable_parameters(); you may
-      # adjust its parameters in place so the first step starts aligned (for
-      # instance match the output scale of the projection to target_cond).
-      # Return a dict of statistics, or None. Derive every dimension from the
-      # tensors you were handed, never from the numbers in the snapshot.
+      # OPTIONAL. bank is an nn.Module with trainable_parameters(); adjust it in
+      # place so the first step starts aligned (e.g. match the projection's
+      # output scale to target_cond). Return a stats dict or None. Derive every
+      # dimension from the handed tensors, never from the snapshot.
 
   def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
       # REQUIRED. pred_* carry grad, target_* do not. Return a dict with:
@@ -523,16 +661,15 @@ top-level names and no import side effects:
       #   "cos_cond"   float in [-1, 1]
       #   "cos_pooled" float in [-1, 1]
       # extra is a dict with "snapshot", "plan", "step" and "history".
-      # Both outputs matter: prompt_embeds is what the UNet cross-attends to and
-      # pooled is what its ADM input consumes. Scale-free terms (relative MSE,
-      # cosine) are strongly preferred -- an absolute MSE against an SDXL embed
-      # of amplitude 40 will dominate everything else.
+      # Both outputs matter: the UNet cross-attends to prompt_embeds and feeds
+      # pooled into its ADM block. Prefer scale-free terms (relative MSE,
+      # cosine) -- an absolute MSE against an SDXL embed of amplitude 40 would
+      # dominate everything else.
 
   def diagnose_progress(history, snapshot):
-      # history is a list of {"step", "loss", "cos_cond", "cos_pooled",
-      # "grad_norm"} rows, oldest first. Return a dict with "status" set to one
-      # of "ok", "stalled", "oscillating", "diverged", "graduated", plus
-      # "action" and "reason" strings.
+      # history is {"step", "loss", "cos_cond", "cos_pooled", "grad_norm"} rows,
+      # oldest first. Return a dict with "status" one of "ok", "stalled",
+      # "oscillating", "diverged", "graduated", plus "action" and "reason".
 
 Rules: python 3 only; import at most math, typing, torch, numpy and xmoe_rw
 helpers; never use open, exec, eval, compile, __import__, getattr, setattr, type,
@@ -1410,6 +1547,25 @@ def load_recipe_module(path: str | Path, *, name_hint: str = "") -> Dict[str, Ca
     return callables
 
 
+def _scale_matcher(prefix: str) -> Callable[[str], bool]:
+    """A predicate for one ``lr_scale`` key, folded-name aware.
+
+    A plain prefix keeps its plain meaning (and its plain behaviour), so an old
+    lesson is unaffected.  Only a key that carries ``{}`` becomes a pattern, and
+    only the folded axis is turned into digits: the match stays anchored on a
+    segment boundary so ``"interfaces.{}"`` cannot reach into
+    ``"interfaces2.0"``.
+    """
+    text = str(prefix or "")
+    if "{}" not in text:
+        return lambda label: label.startswith(text)
+    segments = [r"\d+" if piece == "{}" else re.escape(piece)
+                for piece in text.split(".") if piece]
+    if not segments:
+        return lambda label: False
+    return re.compile("^" + r"\.".join(segments) + r"(\.|$)").match
+
+
 # --------------------------------------------------------------------------- #
 # the handle the learner drives
 # --------------------------------------------------------------------------- #
@@ -1511,18 +1667,23 @@ class RecipeHandle:
         A Perceiver attention stack and the LoRA beside it want different rates,
         and that is exactly what a hand-written loop never got right.  A prefix
         that matches nothing in the bank is harmless, so a lesson written for a
-        wider bank still runs.
+        wider bank still runs.  The page names a surface with the slot axis
+        folded into ``{}`` ("anchor_rw.{}.alpha"), so such a key is matched as a
+        pattern -- every real slot of that surface gets the scale, which is what
+        the lesson meant and what spelling slot 0 by hand would not have done.
         """
         plan = self.plan()
         scales: Mapping[str, float] = dict(plan.get("lr_scale") or {})
+        matchers = [(str(prefix), float(value), _scale_matcher(str(prefix)))
+                    for prefix, value in scales.items() if str(prefix)]
         buckets: dict[str, list[Any]] = {}
         order: list[str] = []
         for name, param in named_params:
             label = str(name)
             gain = 1.0
-            for prefix, value in scales.items():
-                if prefix and label.startswith(str(prefix)):
-                    gain = float(value)
+            for prefix, value, matches in matchers:
+                if matches(label):
+                    gain = value
                     break
             key = f"{gain:g}"
             if key not in buckets:
@@ -1742,10 +1903,13 @@ def solve_recipe(
     )
     limit = max(1, int(max_repair_rounds) + 1)
     errors: List[str] = [str(item) for item in [cached.get("reason") or ""] if str(item).strip()]
+    wants_stats = adapter_synth._accepts_stats(fn)
     handle: Optional[RecipeHandle] = None
     for attempt in range(limit):
+        stats: dict[str, Any] = {}
         try:
-            code = fn(build_recipe_messages(page, prior_errors=errors, round_index=attempt))
+            messages = build_recipe_messages(page, prior_errors=errors, round_index=attempt)
+            code = fn(messages, stats=stats) if wants_stats else fn(messages)
         except (DistillSynthError, adapter_synth.AdapterSynthError) as exc:
             errors = [str(exc)]
             row["attempts"].append(_attempt_row(attempt, "llm", errors))
@@ -1754,9 +1918,13 @@ def solve_recipe(
             break
         row["llm_calls"] = int(row["llm_calls"]) + 1
         code = adapter_synth.extract_python_code(code)
+        cut = str(stats.get("finish_reason") or "") == "length" or \
+            adapter_synth.looks_truncated(code)
         lint = lint_recipe(code)
         if not lint["ok"]:
             errors = list(lint["errors"])
+            if cut:
+                errors.insert(0, adapter_synth.TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "lint", errors))
             continue
         verdict = run_recipe_isolated_checks(
@@ -1771,6 +1939,8 @@ def solve_recipe(
         )
         if not verdict["ok"]:
             errors = list(verdict["errors"]) or ["the isolated lesson refused this recipe"]
+            if cut:
+                errors.insert(0, adapter_synth.TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "isolated", errors))
             continue
         paths = commit_recipe(

@@ -61,6 +61,7 @@ import torch.nn.functional as F
 
 from . import adapter_synth
 from . import distill_synth
+from . import llm_client
 from .cold_clone_rw import (
     DEFAULT_ANCHOR_DIM,
     DEFAULT_RANK,
@@ -242,6 +243,34 @@ DISTILL_MODE_AUTO = distill_synth.MODE_AUTO
 DISTILL_MODE_OFF = distill_synth.MODE_OFF
 DISTILL_MODE_REQUIRE = distill_synth.MODE_REQUIRE
 DEFAULT_DISTILL_MAX_REPAIRS = int(distill_synth.DEFAULT_MAX_REPAIR_ROUNDS)
+
+#: The learner's very first act is a chat call, and on the real 8002 box that
+#: call landed while the caller was still running ``l2_promote``: the promote
+#: parked on the engine lock for 103 s waiting for the chat to finish, and the
+#: lesson itself then ran on L3 -- measured 9.4x slower than the same maths on
+#: the card.  The learner therefore waits, briefly and only when it is about to
+#: pay for an LLM call, until the co-processor banks are home again.  Tunable by
+#: environment; deliberately *not* a config key, so no caller's config surface
+#: has to grow to carry it.
+BG_L2_WAIT_MAX_ENV = "XMOE_RW_BG_L2_WAIT_MAX_S"
+BG_L2_WAIT_POLL_ENV = "XMOE_RW_BG_L2_WAIT_POLL_S"
+DEFAULT_BG_L2_WAIT_MAX_S = 10.0
+DEFAULT_BG_L2_WAIT_POLL_S = 0.25
+#: the ledger read is a poll, not a request: it must never look like real traffic
+BG_L2_STATUS_TIMEOUT_S = 2.0
+#: the one ledger state worth waiting for
+L2_STATE_ACTIVE = "active"
+
+
+def _env_seconds(name: str, default: float, *, floor: float, ceiling: float) -> float:
+    """Read one tunable from the environment, clamped and never raising."""
+    try:
+        value = float(str(os.environ.get(name, "")).strip())
+    except (TypeError, ValueError):
+        return default
+    if value != value:
+        return default
+    return max(floor, min(ceiling, value))
 
 
 class JitSynthesisError(RuntimeError):
@@ -2869,6 +2898,95 @@ class JitSynthesisSession:
         status["started"] = True
         return status
 
+    def _l2_ledger_row(self, base_url: str) -> dict[str, Any]:
+        """One read of the co-processor ledger, reduced to what the wait needs.
+
+        ``reachable`` is the important field: a server that does not answer, or
+        answers 404 because it is not a Strata engine at all, must not make the
+        learner hold still -- the wait exists only for an engine that is genuinely
+        mid-promote.
+        """
+        row: dict[str, Any] = {"state": "", "reachable": False, "reason": ""}
+        if not base_url:
+            row["reason"] = "no llm endpoint"
+            return row
+        try:
+            raw = llm_client.l2_status(base_url, timeout=BG_L2_STATUS_TIMEOUT_S)
+        except Exception as exc:  # pragma: no cover - a ledger read never raises
+            row["reason"] = f"{type(exc).__name__}: {exc}"
+            return row
+        if not isinstance(raw, Mapping):
+            row["reason"] = "no ledger answer"
+            return row
+        status = 0
+        try:
+            status = int(raw.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        body = raw.get("body")
+        if status == 404 or not isinstance(body, Mapping):
+            row["reason"] = f"no /v1/l2/status ledger (HTTP {status or 'unreachable'})"
+            return row
+        row["state"] = str(body.get("state") or "unknown")
+        row["reachable"] = True
+        return row
+
+    def _wait_for_l2_active(self) -> dict[str, Any]:
+        """Hold the learner's first chat call until the banks are home.
+
+        Returns a small observation row (``outcome`` / ``waited_ms`` / ``states``)
+        and can never raise: the wait is a courtesy to the engine, not a
+        precondition, so anything unexpected lets the lesson start at once.
+        """
+        row: dict[str, Any] = {
+            "outcome": "",
+            "waited_ms": 0.0,
+            "states": [],
+            "max_s": 0.0,
+            "reason": "",
+        }
+        try:
+            cfg = self.config
+            base = str(getattr(cfg, "llm_base_url", "") or "").strip()
+            if not base:
+                row["outcome"] = "no_llm_endpoint"
+                return row
+            if cfg.distill_mode_choice() == DISTILL_MODE_OFF:
+                # Nothing is about to be asked of the vessel, so there is nothing
+                # to de-conflict.
+                row["outcome"] = "distill_off"
+                return row
+            ceiling = _env_seconds(BG_L2_WAIT_MAX_ENV, DEFAULT_BG_L2_WAIT_MAX_S,
+                                   floor=0.0, ceiling=60.0)
+            step = _env_seconds(BG_L2_WAIT_POLL_ENV, DEFAULT_BG_L2_WAIT_POLL_S,
+                                floor=0.05, ceiling=5.0)
+            row["max_s"] = ceiling
+            started = time.monotonic()
+            while True:
+                info = self._l2_ledger_row(base)
+                if not info.get("reachable"):
+                    row["outcome"] = "not_waiting"
+                    row["reason"] = str(info.get("reason") or "")
+                    row["waited_ms"] = round((time.monotonic() - started) * 1000.0, 3)
+                    return row
+                state = str(info.get("state") or "")
+                row["states"].append(state)
+                if state == L2_STATE_ACTIVE:
+                    row["outcome"] = "active" if row["states"][:-1] else "already_active"
+                    row["waited_ms"] = round((time.monotonic() - started) * 1000.0, 3)
+                    return row
+                left = ceiling - (time.monotonic() - started)
+                if left <= 0.0:
+                    row["outcome"] = "timeout"
+                    row["reason"] = f"the ledger still said {state!r} after {ceiling}s"
+                    row["waited_ms"] = round((time.monotonic() - started) * 1000.0, 3)
+                    return row
+                time.sleep(min(step, left))
+        except Exception as exc:  # pragma: no cover - a courtesy wait never bites
+            row["outcome"] = "probe_failed"
+            row["reason"] = f"{type(exc).__name__}: {exc}"
+            return row
+
     def _background_loop(self) -> None:
         """Chunked distill a new request can take over at a step boundary.
 
@@ -2907,7 +3025,15 @@ class JitSynthesisSession:
             # The lesson is solved *before* step one: an unverified file never
             # reaches this process, so a self-written loss cannot burn a chunk of
             # the maturation budget before anyone notices.
+            held = self._wait_for_l2_active()
+            if held.get("waited_ms"):
+                self._note(
+                    "the background learner held its first lesson call "
+                    f"{held.get('waited_ms')}ms for the L2 banks ({held.get('outcome')})"
+                )
             recipe, snapshot = self.resolve_recipe_pair()
+            if self._recipe_row:
+                self._recipe_row["l2_wait"] = dict(held)
             while True:
                 if int(row["steps"]) >= int(cfg.bg_evolve_max_steps):
                     note_state(

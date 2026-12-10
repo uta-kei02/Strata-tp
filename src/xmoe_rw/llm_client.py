@@ -69,6 +69,10 @@ DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_TOKENS = 256
 TAG_LIMIT = 48
 
+#: statuses that mean "this server does not understand the field I sent", so the
+#: request is retried exactly once without it
+_BUDGET_REFUSAL_STATUSES = (400, 422)
+
 
 def normalize_base_url(value: Optional[str]) -> str:
     """Return a bare ``scheme://host[:port]`` base, or ``""`` for offline.
@@ -246,6 +250,24 @@ def _extract_content(body: Any) -> str:
     return ""
 
 
+def _thinking_budget_value(value: Any) -> Optional[int]:
+    """A usable ``thinking_budget``, or ``None`` to send no such field at all.
+
+    The Strata server caps the reasoning phase natively (``server.py:5054``);
+    0 means "answer straight away".  Anything else -- ``None``, ``""``, a
+    negative, a non-number -- means the caller has no opinion, so nothing leaves.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
 def chat(
     base_url: str,
     prompt: str,
@@ -254,20 +276,33 @@ def chat(
     system: str = "",
     temperature: float = 0.7,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    thinking_budget: Optional[int] = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> Dict[str, Any]:
-    """``POST /v1/chat/completions`` with a never-raising contract."""
+    """``POST /v1/chat/completions`` with a never-raising contract.
+
+    ``thinking_budget`` caps the reasoning phase, which on the real 8002 box is
+    the difference between an answer and nothing at all: an 8-bit vessel spent
+    3,072 of its 4,096 tokens thinking and came back with
+    ``finish_reason: "length"`` and a python file cut in half, every retry, so
+    the code-writing callers now name a budget and leave the rest for the file.
+    A server that does not know the field answers 400 / 422, and the request is
+    then resent once without it rather than losing the turn.
+    """
     base = normalize_base_url(base_url)
     messages: List[Dict[str, str]] = []
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
+    budget = _thinking_budget_value(thinking_budget)
     payload: Dict[str, Any] = {
         "messages": messages,
         "temperature": float(temperature),
         "max_tokens": int(max_tokens),
         "stream": False,
     }
+    if budget is not None:
+        payload["thinking_budget"] = budget
     result: Dict[str, Any] = {
         "ok": False,
         "base_url": base,
@@ -278,6 +313,9 @@ def chat(
         "usage": None,
         "error": None,
         "elapsed_ms": 0.0,
+        "thinking_budget": budget,
+        "thinking_budget_dropped": False,
+        "retries": 0,
         "request": payload,
     }
     if not base:
@@ -289,7 +327,17 @@ def chat(
             result["error"] = "no model advertised by the server"
             return result
     payload["model"] = model
-    raw = _request(endpoint(base, "/v1/chat/completions"), payload=payload, timeout=timeout)
+    url = endpoint(base, "/v1/chat/completions")
+    raw = _request(url, payload=payload, timeout=timeout)
+    if budget is not None and int(raw.get("status") or 0) in _BUDGET_REFUSAL_STATUSES:
+        # An unknown-field refusal: give the server one clean chance.  A second
+        # failure of the same kind is reported as-is -- this is a compatibility
+        # shim, not a retry loop.
+        payload = {key: value for key, value in payload.items() if key != "thinking_budget"}
+        result["thinking_budget_dropped"] = True
+        result["retries"] = 1
+        result["request"] = payload
+        raw = _request(url, payload=payload, timeout=timeout)
     result["status"] = raw["status"]
     result["elapsed_ms"] = raw["elapsed_ms"]
     result["error"] = raw["error"]

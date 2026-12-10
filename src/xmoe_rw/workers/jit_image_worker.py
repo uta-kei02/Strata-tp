@@ -578,10 +578,13 @@ def _mature(
 
     Called *after* the ``done`` line went out, so the caller already has its
     picture: nothing here may raise, and nothing here emits a reply.  A resident
-    worker (``keep_open``) leaves the learner running so the idle window between
-    two turns is spent maturing the fork; a worker that is about to exit gets its
-    ``bg_grace_s`` window and is then paused at a step boundary, which flushes
-    the newest weights and ledger to SSD.
+    worker (``keep_open``) goes straight back to the pipe: the learner keeps
+    maturing the fork on its own thread and every ``bg_evolve_status`` is
+    answered live.  Blocking here for ``bg_grace_s`` used to park the reader
+    thread for the whole window, which is how a real 8002 run stopped answering
+    ``bg_evolve_status`` for 20 s right after the first picture.  A worker that
+    is about to exit gets its ``bg_grace_s`` window and is then paused at a step
+    boundary, which flushes the newest weights and ledger to SSD.
     """
     if session is None:
         return {}
@@ -589,14 +592,14 @@ def _mature(
         status = session.start_background_evolve()
         if not status.get("running"):
             return status
+        if keep_open:
+            return status
         deadline = time.monotonic() + max(0.0, float(bg_grace_s))
         while time.monotonic() < deadline:
             time.sleep(POLL_S)
             status = session.bg_evolve_status()
             if not status.get("running"):
                 break
-        if keep_open and status.get("running"):
-            return status
         return session.yield_background()
     except Exception as exc:  # pragma: no cover - a learner never costs a picture
         return {"state": "error", "reason": f"{type(exc).__name__}: {exc}"}
@@ -628,6 +631,22 @@ def _quiet_learner(
         return session.yield_background()
     except Exception as exc:  # pragma: no cover - a learner never costs a shutdown
         return {"state": "error", "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _learner_running(session: JitSynthesisSession | None) -> bool:
+    """True while this worker's background learner is still moving weights.
+
+    :meth:`JitSynthesisSession.bg_evolve_status` only reads a row the learner
+    publishes at step boundaries, so asking it is cheap -- but a learner that has
+    not graduated is the worker's own work in progress, and an idle timer that
+    trips in the middle of it throws a graduation away between two chunks.
+    """
+    if session is None:
+        return False
+    try:
+        return bool(session.bg_evolve_status().get("running"))
+    except Exception:  # pragma: no cover - a watch probe never breaks a turn
+        return False
 
 
 def _bg_watch_row(status: Mapping[str, Any]) -> dict[str, Any]:
@@ -698,7 +717,10 @@ def serve_ndjson(
 
     ``status`` / ``pool_status`` / ``bg_evolve_status`` are reads, not visits:
     they never restart the idle window, so a monitor that polls forever still
-    gets an exit and never keeps the card leased by watching it.
+    gets an exit and never keeps the card leased by watching it.  A background
+    learner that is still maturing the fork is treated the same way -- it does
+    not stop the exit, it delays it: the window reopens when the learner is
+    done, so a graduation is never killed between two chunks.
     """
     in_stream = stdin if stdin is not None else sys.stdin
     out = _Emitter(stdout if stdout is not None else sys.stdout)
@@ -716,10 +738,28 @@ def serve_ndjson(
     exit_code = 0
     ended = False
     last_command = time.monotonic()
+    learner_running = False
 
     def idle_expired() -> bool:
-        """True once the caller has stopped doing real work for ``idle_exit_s``."""
-        return idle_exit_s > 0 and (time.monotonic() - last_command) > float(idle_exit_s)
+        """True once the caller has stopped doing real work for ``idle_exit_s``.
+
+        A learner still maturing the fork is work this worker is doing for the
+        *next* turn: on the real box a ``finalize_and_render keep_open`` returned
+        and the monitor's next read landed inside the maturation, which used to
+        end the worker at ``idle_timeout`` with the lesson half-written.  While it
+        runs the window stays shut; the moment it stops the clock restarts from
+        there, so a worker that has nothing left to do still walks away.
+        """
+        nonlocal last_command, learner_running
+        if idle_exit_s <= 0:
+            return False
+        if _learner_running(session):
+            learner_running = True
+            return False
+        if learner_running:
+            learner_running = False
+            last_command = time.monotonic()
+        return (time.monotonic() - last_command) > float(idle_exit_s)
 
     def walk_away_idle() -> None:
         """Close the loop on the idle window: learner first, then the turn.

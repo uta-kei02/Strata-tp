@@ -29,6 +29,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -76,6 +77,36 @@ DEFAULT_VERIFY_TIMEOUT_S = 120.0
 DEFAULT_LLM_TIMEOUT_S = 120.0
 DEFAULT_LLM_MAX_TOKENS = 4096
 DEFAULT_LLM_TEMPERATURE = 0.2
+
+#: How much of the answer the reasoning phase may spend.  On the real 8002 box
+#: the 8-bit vessel spent 3,072 of its 4,096 tokens thinking and answered with
+#: ``finish_reason: "length"`` and a python file cut in half -- every retry, both
+#: synthesis loops.  A budget is therefore named here and the rest of the window
+#: is left to the file; ``unset`` / ``off`` / ``none`` / a negative sends no
+#: ``thinking_budget`` field at all, which is what a server without the feature
+#: needs.
+LLM_THINKING_BUDGET_ENV = "XMOE_RW_LLM_THINKING_BUDGET"
+DEFAULT_LLM_THINKING_BUDGET = 512
+
+#: Told to the model when its answer ran out of tokens, because the natural reply
+#: to a half-written file is to write a longer one.
+TRUNCATION_NOTE = (
+    "your previous answer hit the output token limit and was cut off mid-file, "
+    "so it was never valid python: think briefly, then write the COMPLETE file "
+    "in one pass -- no prose, no markdown fence, no omitted or repeated body"
+)
+
+#: syntax-error wording that means "the source ran out here" rather than
+#: "this line is wrong"; a file that fails one of these is almost certainly a
+#: token-limit cut, and saying so is worth one repair round.
+_TRUNCATION_HINTS = (
+    "was never closed",
+    "unexpected eof",
+    "unexpected end of data",
+    "unterminated string",
+    "unterminated triple-quoted",
+    "expected an indented block",
+)
 
 #: The generated file may only import these roots (plus anything under
 #: ``xmoe_rw``), because an adapter that shells out is not an adapter.
@@ -348,6 +379,68 @@ def extract_python_code(text: str) -> str:
     return "\n".join(lines).rstrip() + ("\n" if lines else "")
 
 
+def resolve_thinking_budget(value: Optional[int] = None) -> Optional[int]:
+    """The reasoning budget to ask for: argument, then env, then the default.
+
+    ``None`` means "the caller has no opinion", not "no thinking": the
+    environment decides, and only an explicit ``unset`` / ``off`` / ``none`` or a
+    negative value turns the field off.
+    """
+    if value is not None:
+        return llm_client._thinking_budget_value(value)
+    raw = str(os.environ.get(LLM_THINKING_BUDGET_ENV, "")).strip().lower()
+    if raw in ("", "default"):
+        return int(DEFAULT_LLM_THINKING_BUDGET)
+    if raw in ("unset", "off", "none", "no", "-"):
+        return None
+    try:
+        number = int(raw)
+    except ValueError:
+        return int(DEFAULT_LLM_THINKING_BUDGET)
+    return number if number >= 0 else None
+
+
+def looks_truncated(code: str) -> bool:
+    """True when ``code`` fails to compile in a way that means it ran out.
+
+    A compile that succeeds is never "cut" as far as this loop cares: the linter
+    and the child grade it on its merits.
+    """
+    text = str(code or "")
+    if not text.strip():
+        return True
+    try:
+        compile(text, "<generated>", "exec")
+    except (SyntaxError, ValueError) as exc:
+        message = str(getattr(exc, "msg", "") or exc).lower()
+        return any(hint in message for hint in _TRUNCATION_HINTS)
+    return False
+
+
+def _accepts_stats(fn: Callable[..., Any]) -> bool:
+    """Whether this ``llm_fn`` can carry a stats dict alongside the messages.
+
+    The public ``llm_fn`` contract stays ``messages -> str``; a caller that also
+    accepts ``stats`` learns why the answer came back the way it did.  Probing
+    the signature once is what lets both shapes coexist, mocks included.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins, C callables
+        return False
+    for param in params.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return "stats" in params
+
+
+def _answer_was_cut(stats: Optional[Mapping[str, Any]], code: str) -> bool:
+    """The two ways this loop learns an answer was cut: the flag, or the file."""
+    if str(dict(stats or {}).get("finish_reason") or "") == "length":
+        return True
+    return looks_truncated(code)
+
+
 def default_llm_fn(
     base_url: str,
     model: str,
@@ -355,16 +448,25 @@ def default_llm_fn(
     temperature: float = DEFAULT_LLM_TEMPERATURE,
     max_tokens: int = DEFAULT_LLM_MAX_TOKENS,
     timeout: float = DEFAULT_LLM_TIMEOUT_S,
-) -> Callable[[Sequence[Mapping[str, str]]], str]:
+    thinking_budget: Optional[int] = None,
+) -> Callable[..., str]:
     """An ``llm_fn`` that talks to an OpenAI-compatible endpoint.
 
     ``llm_client.chat`` never raises; this wrapper turns a dead endpoint into an
     :class:`AdapterSynthError`, because the caller has to be able to tell "the
     model answered badly" from "the model was not there".
+
+    The reasoning budget is resolved when the model is actually asked, so an
+    operator can set the environment after the callable was built.  A caller that
+    accepts ``stats`` gets ``finish_reason`` and ``truncated`` back, which is how
+    a token-limit cut turns into an instruction instead of a fourth retry.
     """
     base = llm_client.normalize_base_url(base_url)
 
-    def call(messages: Sequence[Mapping[str, str]]) -> str:
+    def call(
+        messages: Sequence[Mapping[str, str]],
+        stats: Optional[Dict[str, Any]] = None,
+    ) -> str:
         system = ""
         prompt = ""
         for row in messages:
@@ -374,6 +476,7 @@ def default_llm_fn(
                 system = content
             else:
                 prompt = content
+        budget = resolve_thinking_budget(thinking_budget)
         row = llm_client.chat(
             base,
             prompt,
@@ -381,8 +484,21 @@ def default_llm_fn(
             system=system,
             temperature=temperature,
             max_tokens=max_tokens,
+            thinking_budget=budget,
             timeout=timeout,
         )
+        if isinstance(stats, dict):
+            reason = str(row.get("finish_reason") or "")
+            content = str(row.get("content") or "")
+            stats.update(
+                {
+                    "finish_reason": reason,
+                    "thinking_budget": budget,
+                    "thinking_budget_dropped": bool(row.get("thinking_budget_dropped")),
+                    "truncated": reason == "length" or looks_truncated(content),
+                    "content_chars": len(content),
+                }
+            )
         if not row.get("ok"):
             raise AdapterSynthError(
                 f"the model endpoint did not answer ({base or 'offline'}): {row.get('error')}"
@@ -1307,10 +1423,13 @@ def solve_adapter(
     limit = max(1, int(max_repair_rounds) + 1)
     errors: List[str] = [str(cached.get("reason") or "")]
     errors = [item for item in errors if item.strip()]
+    wants_stats = _accepts_stats(fn)
     handle: Optional[AdapterHandle] = None
     for attempt in range(limit):
+        stats: Dict[str, Any] = {}
         try:
-            code = fn(build_messages(summary, prior_errors=errors, round_index=attempt))
+            messages = build_messages(summary, prior_errors=errors, round_index=attempt)
+            code = fn(messages, stats=stats) if wants_stats else fn(messages)
         except AdapterSynthError as exc:
             errors = [str(exc)]
             row["attempts"].append(_attempt_row(attempt, "llm", errors))
@@ -1319,9 +1438,12 @@ def solve_adapter(
             break
         row["llm_calls"] = int(row["llm_calls"]) + 1
         code = extract_python_code(code)
+        cut = _answer_was_cut(stats, code)
         lint = lint_adapter(code)
         if not lint["ok"]:
             errors = list(lint["errors"])
+            if cut:
+                errors.insert(0, TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "lint", errors))
             continue
         verdict = run_isolated_checks(
@@ -1333,6 +1455,8 @@ def solve_adapter(
         )
         if not verdict["ok"]:
             errors = list(verdict["errors"]) or ["the isolated check refused the adapter"]
+            if cut:
+                errors.insert(0, TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "isolated", errors))
             continue
         paths = commit_adapter(
@@ -1398,6 +1522,7 @@ __all__ = [
     "MODE_AUTO",
     "MODE_OFF",
     "MODE_REQUIRE",
+    "LLM_THINKING_BUDGET_ENV",
     "MODES",
     "OPTIONAL_HOOKS",
     "REQUIRED_DESCRIBE_KEYS",
@@ -1405,6 +1530,7 @@ __all__ = [
     "SOURCE_BUILTIN",
     "SOURCE_CACHE",
     "SOURCE_SYNTHESIZED",
+    "TRUNCATION_NOTE",
     "VALUE_RANGES",
     "build_messages",
     "cache_dir_for",
@@ -1416,8 +1542,10 @@ __all__ = [
     "inspect_checkpoint_summary",
     "lint_adapter",
     "lint_source",
+    "looks_truncated",
     "load_adapter_module",
     "read_cached_adapter",
+    "resolve_thinking_budget",
     "run_isolated_checks",
     "solve_adapter",
     "summary_digest",
