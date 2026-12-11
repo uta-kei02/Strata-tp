@@ -54,17 +54,17 @@ How to read a portrait -- general rules, no architecture named, no constant give
 #: How the snapshot of a fork and a target is turned into a distillation lesson.
 DISTILL_READING_GUIDE = """\
 How to read a snapshot -- no architecture named, no constant given:
-- Compare the RMS of what the fork sees (h_pre / h_post) with the RMS of what it
-  must answer (cond / pooled), and make the loss scale-aware: relative squared
-  error plus cosine plus an RMS match. On a wide gap a raw squared error is
-  dominated by scale, so its gradient explodes or flatlines.
-- Never cut the autograd graph inside compute_distill_loss: no .detach() and no
-  .item() before the returned scalar loss exists.
-- Size the plan from the page, not from habit: a per-surface lr multiplier and a
-  max_grad_norm keep a fresh bridge from diverging, and one optimizer carried
-  across chunks converges where a new one restarts.
-- Keep init_bridge_from_pair minimal: an empty dict is a complete answer, a real
-  alignment at most ten lines.
-- init_bridge_from_pair needs no named_parameters() walk of the bank: {} answers it.
-- The whole file is 80-140 lines: the contract functions and nothing else.
+- Make the loss scale-aware across the RMS gap between the fork's view
+  (h_pre / h_post) and its target (cond / pooled): relative squared error, cosine,
+  an RMS match. A raw squared error on a wide gap is all scale.
+- Never cut the autograd graph inside compute_distill_loss: no .detach() or .item()
+  before the scalar loss is returned.
+- Keep + eps inside every root and norm argument: a fresh bridge answers step zero
+  with zeros, where an unguarded root has infinite slope and gradients go NaN.
+- Size the plan from the page: per-surface lr multipliers and a max_grad_norm keep
+  the walk from diverging; one optimizer carried across chunks converges where a
+  new one restarts.
+- Keep init_bridge_from_pair minimal: no named_parameters() walk of the bank, {}
+  is a complete answer, a real alignment at most ten lines.
+- The whole file is 80-140 lines: contract functions only.
 """

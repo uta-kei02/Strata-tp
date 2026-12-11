@@ -204,6 +204,15 @@ BG_CHUNK_STEPS = 8
 DEFAULT_BG_STALL_CHUNKS = 4
 #: the smallest gain in either cosine that still counts as progress.
 DEFAULT_BG_STALL_EPS = 1.0e-3
+#: how many steps in a row a self-written lesson may poison before it is set
+#: aside.  The real box wrote its roots with the ``+ eps`` outside --
+#: ``pred.pow(2).mean().sqrt()`` -- so every step of the zero-initialized bridge
+#: came back with 264 NaN gradients: the guard refused and rolled back all 40,
+#: the progress row pasted the same ``accepted = 0`` / cosine 0.0 for the whole
+#: budget, and the pass ended stalled without a single taught step.  One full
+#: chunk of poisoned refusals is proof the page -- not the schedule -- is at
+#: fault, which is exactly the point at which carrying on costs another 32 steps.
+RECIPE_GRAD_FAULT_STEPS = 8
 #: closest remembered fork worth copying weights out of when a new scene forks
 WARM_FORK_MIN_SIM = 0.35
 
@@ -1934,6 +1943,12 @@ class JitSynthesisSession:
         self._recipe_loss_faults: list[str] = []
         self._lesson_dropped: "distill_synth.RecipeHandle | None" = None
         self._bg_lesson_baseline: tuple[int, int] = (0, 0)
+        #: the lesson whose backward pass is under watch, and how many steps in a
+        #: row its gradients have poisoned.  A page is watched one step at a time
+        #: because a fresh page -- the one a revision hands over -- deserves its own
+        #: window, so the count restarts the moment the handle changes.
+        self._lesson_watched: "distill_synth.RecipeHandle | None" = None
+        self._lesson_grad_refusals = 0
         self._header_summary: dict[str, Any] | None = None
         #: the experts this turn watched the router fire, and the policy that
         #: decided which of them a fork may be grown from
@@ -2337,6 +2352,70 @@ class JitSynthesisSession:
             )
             self._bg_row["recipe_loss_faults"] = max(0, len(faults) - int(faults_open))
 
+    def _watch_backward_fault(
+        self,
+        recipe: "distill_synth.RecipeHandle",
+        row: Mapping[str, Any],
+        guard: JitGuard,
+        *,
+        stage: str,
+        step: int,
+    ) -> None:
+        """Set a lesson aside when its own backward poisons every step.
+
+        A finite forward loss is only half a teacher.  A root written with its
+        ``+ eps`` left outside -- ``pred.pow(2).mean().sqrt()``, the answer the
+        real box gave -- keeps a perfectly finite value at the all-zero
+        prediction a fresh bridge starts from and an *infinite* slope: the
+        gradients come back NaN, :class:`JitGuard` refuses each step and rolls
+        weights and Adam moments straight back, and the pass burns its whole
+        budget at ``accepted = 0`` and cosine 0.0.  Rewriting the schedule cannot
+        mend that and waiting out the budget only pays for it, so after one full
+        chunk of poisoned refusals ``auto`` retires the page exactly as
+        :meth:`_lesson_clip_loss` retires one that raises, and the rest of the
+        walk learns on the built-in maths.  ``require`` is held to its bargain:
+        it keeps the page and keeps refusing.
+
+        The counter keys on the handle, so a revision starts a fresh window and a
+        page that ever accepts a step gets its refusals forgiven.
+        """
+        if self._lesson_watched is not recipe:
+            self._lesson_watched = recipe
+            self._lesson_grad_refusals = 0
+        if str(row.get("refused") or "") != "non_finite_grads":
+            self._lesson_grad_refusals = 0
+            return
+        self._lesson_grad_refusals += 1
+        if self._lesson_grad_refusals < int(RECIPE_GRAD_FAULT_STEPS):
+            return
+        self._lesson_grad_refusals = 0
+        if self._lesson_dropped is recipe:
+            # Already retired: a bad page is not written off twice.
+            return
+        if self.config.distill_mode_choice() == distill_synth.MODE_REQUIRE:
+            return
+        fault = (
+            f"{int(RECIPE_GRAD_FAULT_STEPS)} steps in a row came back with "
+            "non-finite gradients from the self-written loss and none of them "
+            f"was accepted ({int(guard.peak_non_finite_grad_params)} parameters "
+            "poisoned at the worst step)"
+        )
+        self._lesson_dropped = recipe
+        self._record_lesson_fault(fault, stage=stage, step=step, fell_back=True)
+        self._note(
+            f"stage {stage} set the self-written lesson aside at step {int(step)}: "
+            "its backward pass poisoned every step it tried, so the built-in loss "
+            f"carried the rest of the walk ({fault})"
+        )
+        if self._recipe_row:
+            self._recipe_row["backward_fallback"] = {
+                "reason": fault,
+                "refusal_streak": int(RECIPE_GRAD_FAULT_STEPS),
+                "refused_non_finite_grads": int(guard.refused_non_finite_grads),
+                "peak_non_finite_grad_params": int(guard.peak_non_finite_grad_params),
+                "accepted_before_fallback": int(guard.accepted),
+            }
+
     def _train(
         self,
         steps: int,
@@ -2520,6 +2599,12 @@ class JitSynthesisSession:
                     row["refused"] = "quality_regression"
             rows.append(row)
             self.loss_curve.append(row)
+            if recipe is not None:
+                # The forward value passed, so ask the question the guard alone
+                # can answer: did this lesson's backward teach anything at all?
+                self._watch_backward_fault(
+                    recipe, row, guard, stage=stage, step=step
+                )
             if stage == "stage_a1":
                 # a worker polls this while the vessel is still thinking, so the
                 # counter has to move with every accepted step, not at the end

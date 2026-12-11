@@ -707,6 +707,29 @@ RECIPE_TRUNCATION_NOTE = (
 )
 
 
+#: The second question a lesson has to answer: does it still teach at step 0?
+#:
+#: A fresh bridge is zero-initialized, so the very first prediction really is
+#: all zeros.  A root written ``pred.pow(2).mean().sqrt()`` -- the ``+ eps``
+#: left outside, as the real box answered -- has an infinite slope exactly
+#: there: the loss stays a perfectly finite number while every gradient coming
+#: back is a NaN, so the referee refused all 40 steps of the pass
+#: (``accepted = 0``) and the run ended stalled at cosine 0.0.  A probe built
+#: from live bridge weights never sees that point, which is why the grader has
+#: to ask about it directly.  Both the grading child and the cached re-grade
+#: answer in these words: no model named, no constant quoted.
+ZERO_PRED_GRAD_NOTE = (
+    "compute_distill_loss produced non-finite gradients on zero-initialized "
+    "predictions; place + eps inside sqrt() and norms"
+)
+#: and the other half of the same gate: a lesson that hands back nothing at all
+#: at step 0 cannot start moving a fresh bridge either.
+ZERO_PRED_SILENT_NOTE = (
+    "compute_distill_loss handed back no gradient at all on zero-initialized "
+    "predictions, so step 0 of a fresh bridge cannot move"
+)
+
+
 def build_recipe_messages(
     snapshot: Mapping[str, Any],
     *,
@@ -1224,6 +1247,64 @@ if ns is not None and torch is not None:
                           "every gradient is exactly zero (" + str(len(silent))
                           + " parameters got none)")
 
+            # A fresh bridge is zero-initialized, and a root written
+            # ``pred.pow(2).mean().sqrt()`` -- the eps left outside -- has an
+            # infinite slope at exactly that point: the loss stays a finite
+            # number while every gradient coming back turns into a NaN, the
+            # referee refuses each step, and the real box ended its pass
+            # stalled at cosine 0.0 with accepted = 0.  A probe made of live
+            # bridge weights never visits that point, so grade it directly.
+            if good and bool(loss.requires_grad) and value is not None:
+                zero_cond = torch.zeros_like(target_cond, requires_grad=True)
+                zero_pooled = torch.zeros_like(target_pooled, requires_grad=True)
+                zero_first = None
+                try:
+                    zero_first = call(ns["compute_distill_loss"], zero_cond, target_cond,
+                                      zero_pooled, target_pooled, extra)
+                except Exception:
+                    check("zero_pred_backward", False, traceback.format_exc())
+                else:
+                    zero_loss = (zero_first.get("loss")
+                                 if isinstance(zero_first, dict) else None)
+                    if not (isinstance(zero_loss, torch.Tensor) and zero_loss.dim() == 0):
+                        check("zero_pred_backward", False,
+                              "with all-zero predictions the loss must still be a scalar "
+                              "tensor, got " + repr(type(zero_first).__name__))
+                    elif not bool(torch.isfinite(zero_loss.detach()).all()):
+                        check("zero_pred_backward", False,
+                              "with all-zero predictions the loss is "
+                              + repr(zero_loss.detach()))
+                    elif not bool(zero_loss.requires_grad):
+                        check("zero_pred_backward", False,
+                              "with all-zero predictions the loss was cut off the "
+                              "predictions, so step 0 of a fresh bridge cannot move")
+                    else:
+                        try:
+                            zero_loss.backward()
+                        except Exception:
+                            check("zero_pred_backward", False, traceback.format_exc())
+                        else:
+                            frozen = []
+                            for label, leaf in (("pred_cond", zero_cond),
+                                                ("pred_pooled", zero_pooled)):
+                                grad = leaf.grad
+                                if grad is not None and not bool(torch.isfinite(grad).all()):
+                                    frozen.append(label)
+                            check("zero_pred_backward", not frozen,
+                                  "compute_distill_loss produced non-finite gradients on "
+                                  "zero-initialized predictions; place + eps inside sqrt() "
+                                  "and norms (they went non-finite on "
+                                  + ", ".join(frozen) + ")")
+                            if not frozen:
+                                reached = 0.0
+                                for leaf in (zero_cond, zero_pooled):
+                                    if leaf.grad is not None:
+                                        reached += float(leaf.grad.detach().norm().item())
+                                check("zero_pred_grad_moves", reached > 0.0,
+                                      "compute_distill_loss handed back no gradient at all "
+                                      "on zero-initialized predictions, so step 0 of a "
+                                      "fresh bridge cannot move")
+
         params = bank.trainable_parameters()
         rate = float(plan.get("learning_rate") or 0.0)
         clip = finite_number(plan.get("max_grad_norm"))
@@ -1644,6 +1725,96 @@ def load_recipe_module(path: str | Path, *, name_hint: str = "") -> Dict[str, Ca
     return callables
 
 
+def zero_prediction_gradient_problems(
+    compute_loss: Callable[..., Any],
+    target_cond: torch.Tensor,
+    target_pooled: torch.Tensor,
+    extra: Optional[Mapping[str, Any]] = None,
+) -> List[str]:
+    """Grade a lesson at the point a fresh bridge actually starts from.
+
+    The bridge a lesson really trains is zero-initialized, so its first answer
+    is ``pred_cond == 0`` / ``pred_pooled == 0``.  A loss built as
+    ``pred.pow(2).mean().sqrt()`` reports a perfectly finite number there and
+    an *infinite* slope, so the backward pass fills every gradient with NaN --
+    the guard refused all 40 steps of the real pass and the walk ended stalled
+    at cosine 0.0.  Handing in zeros is the only way to see it before a learner
+    does: an empty list means the page can teach step 0.
+    """
+    pred_cond = torch.zeros_like(target_cond, requires_grad=True)
+    pred_pooled = torch.zeros_like(target_pooled, requires_grad=True)
+    try:
+        answer = compute_loss(pred_cond, target_cond, pred_pooled, target_pooled,
+                              dict(extra or {}))
+    except Exception as exc:
+        return [f"compute_distill_loss raised on zero-initialized predictions: {exc!r}"]
+    loss = answer.get("loss") if isinstance(answer, Mapping) else None
+    if not isinstance(loss, torch.Tensor) or int(loss.dim()) != 0:
+        return ["with all-zero predictions the loss must still be a scalar tensor"]
+    if not bool(torch.isfinite(loss.detach()).all()):
+        return ["with all-zero predictions the loss is not finite"]
+    if not bool(loss.requires_grad):
+        return ["with all-zero predictions the loss was cut off the predictions"]
+    try:
+        loss.backward()
+    except Exception as exc:
+        return [f"backward through a zero-initialized prediction raised: {exc!r}"]
+    frozen = [
+        label
+        for label, leaf in (("pred_cond", pred_cond), ("pred_pooled", pred_pooled))
+        if leaf.grad is not None and not bool(torch.isfinite(leaf.grad).all())
+    ]
+    if frozen:
+        return [ZERO_PRED_GRAD_NOTE + " (they went non-finite on " + ", ".join(frozen) + ")"]
+    reached = 0.0
+    for leaf in (pred_cond, pred_pooled):
+        if leaf.grad is not None:
+            reached += float(leaf.grad.detach().norm().item())
+    if not reached > 0.0:
+        return [ZERO_PRED_SILENT_NOTE]
+    return []
+
+
+def cached_backward_complaint(
+    path: str | Path,
+    snapshot: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Re-run a cached lesson at a zero prediction, so a dead one stays dead.
+
+    The same bargain as
+    :func:`xmoe_rw.adapter_synth.cached_schedule_complaint`: a probe that cannot
+    run raises no complaint -- losing a working cache to a hiccup is worse than
+    keeping it -- but a cached page that NaNs its gradients on a fresh bridge
+    loses the cache and pays for one LLM round, instead of refusing every step
+    of every background pass for as long as the fingerprint lives.
+    """
+    try:
+        hooks = load_recipe_module(path)
+        compute_distill_loss = hooks.get("compute_distill_loss")
+        if not callable(compute_distill_loss):
+            return ""
+        page = dict(snapshot or {})
+        _tap, target_cond, target_pooled, _dims = probe_inputs(page)
+        plan: dict[str, Any] = {}
+        plan_partial_opt = hooks.get("plan_partial_opt")
+        if callable(plan_partial_opt):
+            try:
+                answer = plan_partial_opt(page)
+                plan = dict(answer) if isinstance(answer, Mapping) else {}
+            except Exception:
+                plan = {}
+        problems = zero_prediction_gradient_problems(
+            compute_distill_loss,
+            target_cond,
+            target_pooled,
+            {"snapshot": page, "plan": plan, "stage": "background", "step": 0,
+             "history": []},
+        )
+    except Exception:
+        return ""
+    return "; ".join(problem[:400] for problem in problems[:3])
+
+
 def _scale_matcher(prefix: str) -> Callable[[str], bool]:
     """A predicate for one ``lr_scale`` key, folded-name aware.
 
@@ -1983,6 +2154,20 @@ def solve_recipe(
         # fingerprint deliberately ignores telemetry, so the cache would hand the
         # same stalled lesson straight back and the loop would learn nothing.
         cached = {"ok": False, "reason": "a re-diagnosis asks for a fresh lesson"}
+    if bool(cached["ok"]):
+        # A cache was accepted by the rules of the day it was written, and the
+        # real box still holds a lesson whose eps sits outside its root: it
+        # passes a probe built from live bridge weights and NaNs every gradient
+        # of a fresh one.  Re-grade it here -- one extra LLM round beats another
+        # turn in which the guard accepts not a single step.
+        dead = cached_backward_complaint(cached["path"], page)
+        if dead:
+            cached = dict(cached)
+            cached["ok"] = False
+            cached["reason"] = (
+                "the cached lesson no longer passes the zero-prediction backward "
+                "gate: " + dead
+            )
     row["attempts"].append(
         _attempt_row(
             -1, "cache", [] if cached["ok"] else [str(cached.get("reason") or "cache miss")]
@@ -2156,10 +2341,13 @@ __all__ = [
     "SOURCE_BUILTIN",
     "SOURCE_CACHE",
     "SOURCE_SYNTHESIZED",
+    "ZERO_PRED_GRAD_NOTE",
+    "ZERO_PRED_SILENT_NOTE",
     "build_distill_snapshot",
     "build_recipe_messages",
     "cache_dir_for",
     "cache_paths",
+    "cached_backward_complaint",
     "commit_recipe",
     "lint_recipe",
     "load_recipe_module",
@@ -2171,4 +2359,5 @@ __all__ = [
     "synthesize_recipe",
     "tensor_stats",
     "top_singular_ratio",
+    "zero_prediction_gradient_problems",
 ]
