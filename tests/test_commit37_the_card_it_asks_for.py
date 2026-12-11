@@ -253,18 +253,26 @@ class VramSizingTest(unittest.TestCase):
         self.assertEqual(2.0, float(small_sgd["state_multiplier"]))
         self.assertEqual("params", small_adam["basis"])
         self.assertEqual(128 * 2560, int(small_adam["trainable_elements"]))
+        def bridge(row: dict) -> float:
+            """What a step costs: weights, the steward's state, the scene kept alive."""
+            return (float(row["weights_mib"])
+                    + float(row["optimizer_state_mib"])
+                    + float(row["activations_mib"]))
+
         # three spare moments' worth of state is the whole difference, and it is
         # the difference a 12 GiB card cares about
         self.assertGreater(float(small_adam["estimated_vram_mib"]),
                            float(small_sgd["estimated_vram_mib"]))
-        self.assertAlmostEqual(
-            float(small_adam["estimated_vram_mib"]) / float(small_sgd["estimated_vram_mib"]),
-            6.875 / 3.4375,
-            places=3,
-        )
-        # double the trainable elements, double the ask
-        self.assertAlmostEqual(float(big_adam["estimated_vram_mib"]),
-                               2.0 * float(small_adam["estimated_vram_mib"]), places=3)
+        self.assertAlmostEqual(bridge(small_adam), 6.25, places=3)
+        self.assertAlmostEqual(bridge(small_sgd), 3.125, places=3)
+        self.assertAlmostEqual(bridge(small_adam) / bridge(small_sgd), 2.0, places=3)
+        # double the trainable elements, double the bridge.  The ask itself is not
+        # doubled, because the context a driver charges before the first tensor is
+        # a floor -- charging it is what the old sizing forgot, and a floor that
+        # scales with the bridge would be no floor at all.
+        self.assertAlmostEqual(bridge(big_adam), 2.0 * bridge(small_adam), places=3)
+        self.assertLess(float(big_adam["estimated_vram_mib"]) - float(small_adam["estimated_vram_mib"]),
+                        bridge(big_adam))
 
     def test_the_ask_is_the_footprint_plus_a_band_of_headroom(self) -> None:
         row = DS.estimate_vram_mib({"optimizer": "adamw"}, params=self.params(128, 2560))
@@ -272,9 +280,12 @@ class VramSizingTest(unittest.TestCase):
             float(row["weights_mib"])
             + float(row["optimizer_state_mib"])
             + float(row["activations_mib"])
+            + float(row["cuda_context_mib"])
         )
         self.assertAlmostEqual(core + float(row["fragmentation_mib"]),
                                float(row["estimated_vram_mib"]), places=3)
+        self.assertGreater(float(row["cuda_context_mib"]), 0.0,
+                           msg="a driver charges a context before torch allocates a byte")
         self.assertAlmostEqual(float(row["estimated_vram_mib"]) + float(row["headroom_mib"]),
                                float(row["target_free_mib"]), places=3)
         self.assertGreater(float(row["target_free_mib"]), float(row["estimated_vram_mib"]))
@@ -308,7 +319,14 @@ class VramSizingTest(unittest.TestCase):
         for bad in (None, {}, "not a mapping", {"optimizer": None}):
             row = DS.estimate_vram_mib(bad)  # type: ignore[arg-type]
             self.assertIsInstance(row, dict)
-            self.assertAlmostEqual(512.0, float(row["target_free_mib"]), places=3)
+            # no weights to size from is not an excuse for a zero ask: the card
+            # still owes the headroom band, plus the context it already holds
+            self.assertGreaterEqual(float(row["target_free_mib"]), 512.0)
+            self.assertAlmostEqual(
+                float(row["estimated_vram_mib"]) + float(row["headroom_mib"]),
+                float(row["target_free_mib"]),
+                places=3,
+            )
         self.assertEqual(
             DS.estimate_vram_mib({"optimizer": "adamw"}, params=self.params(3, 7)),
             J.estimate_bg_vram_mib({"optimizer": "adamw"}, params=self.params(3, 7)),

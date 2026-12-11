@@ -324,6 +324,18 @@ BG_DEVICE_ENV = "XMOE_RW_BG_DEVICE"
 #: demote rounds are one HTTP call each way; a lease that cannot be granted in a
 #: couple of heartbeats is not worth taking the card for
 BG_L2_LEASE_TIMEOUT_S = 6.0
+#: how long to wait before the one allowed retry of a refused promote.  A promote
+#: is a cudaMalloc on the engine, and the bytes we just let go of reach the driver
+#: a beat after ``empty_cache`` returns -- the real box was refused six banks for
+#: memory that was already doomed.
+BG_PROMOTE_RETRY_WAIT_S = 0.4
+#: The page a lesson is written from is settled when stage A-2 closes, and
+#: writing it needs neither the card nor the bank it will teach.  On 8002 that
+#: draft, grading and one self-repair took 117 s while two 2080 Ti's waited out
+#: a 66 s draw, so the solve is started on its own thread the moment the
+#: conditioning is cached -- and adopted, never repeated, by the learner.
+BG_RECIPE_PRESYNTH_CEILING_S = 600.0
+BG_RECIPE_PRESYNTH_POLL_S = 0.25
 
 
 def _env_seconds(name: str, default: float, *, floor: float, ceiling: float) -> float:
@@ -1703,7 +1715,7 @@ def cuda_mem_mib() -> dict[str, float]:
     }
 
 
-def release_card() -> None:
+def release_card(*, synchronize: bool = False) -> None:
     """Hand the card back to the allocator the moment a model is retired.
 
     Stage B carries two models a 12 GiB card cannot hold next to a live L2
@@ -1712,9 +1724,23 @@ def release_card() -> None:
     caching allocator keeps those blocks *reserved*, and ``l2_promote`` asks
     for them back a heartbeat after the PNG lands.  So every stage-B handover,
     clean or blown up, ends here.
+
+    ``synchronize`` is the stricter form a lease needs before it hands the tier
+    its banks back.  ``empty_cache`` releases the blocks the driver has already
+    finished with; a kernel still in flight keeps its block pinned, so a promote
+    issued the moment a trained pass ends can be refused for bytes that were
+    already doomed.  The real box answered exactly that way -- ``banks 38/44
+    active, 220 MiB free`` -- because the release never waited for the card to
+    notice.  Waiting stays optional because the stage-B handover is not on the
+    render's critical path either; a lease is.
     """
     gc.collect()
     if torch.cuda.is_available() and torch.cuda.is_initialized():
+        if synchronize:
+            try:
+                torch.cuda.synchronize()
+            except Exception:  # pragma: no cover - a card that will not sync
+                pass
         torch.cuda.empty_cache()
 
 
@@ -1832,8 +1858,37 @@ def _host_pair(pair: ScenePair) -> ScenePair:
 #: A lesson may name a rate curve; only these two spellings change anything.
 BG_RATE_CURVES = ("cosine", "warmup_cosine")
 #: how much of a short walk a warmup may eat at most: the real box crawled out of
-#: the gate because its plan asked for a ramp and nothing capped it
-BG_WARMUP_MAX_STEPS = 24
+#: the gate because its plan asked for a ramp and nothing capped it -- and the
+#: lesson that asked for eighty steps of ramp on a walk of a hundred and twelve
+#: was still barely moving when the probe called it stalled.
+BG_WARMUP_MAX_STEPS = 16
+#: how late a self-written lesson may be rewritten, in steps.  The rate curve is
+#: deliberately tiny for the first ``ramp`` steps, so a lesson judged inside its
+#: own warmup has not been tested yet: the real box spent 200 seconds on a rewrite
+#: triggered at step 24 of a walk that had not reached its named rate once.
+BG_REVISION_MIN_STEPS = 32
+#: how many steps past the warmup a rewrite must still wait for
+BG_REVISION_MIN_PAD = 16
+
+
+def _bg_warmup_span(schedule: Any, warmup_steps: Any, horizon: Any) -> int:
+    """How many steps a lesson's ramp may really eat, capped to the walk it runs.
+
+    Zero for a lesson that named no ramp.  The cap is the smaller of an eighth of
+    the horizon and :data:`BG_WARMUP_MAX_STEPS`, so a warmup sized for a thousand
+    steps becomes a handful on a budget of a few dozen.
+    """
+    if str(schedule or "").strip().lower() != "warmup_cosine":
+        return 0
+    try:
+        asked = int(warmup_steps or 0)
+    except (TypeError, ValueError):
+        asked = 0
+    try:
+        span = max(1, int(horizon or 1))
+    except (TypeError, ValueError):
+        span = 1
+    return min(max(asked, 0), max(1, min(BG_WARMUP_MAX_STEPS, span // 8)))
 
 
 def _bg_lr_shape(
@@ -1859,13 +1914,7 @@ def _bg_lr_shape(
     if base <= 0.0:
         return None
     span = max(1, int(horizon or 1))
-    ramp = 0
-    if named == "warmup_cosine":
-        try:
-            ramp = int(warmup_steps or 0)
-        except (TypeError, ValueError):
-            ramp = 0
-        ramp = min(max(ramp, 0), max(1, min(BG_WARMUP_MAX_STEPS, span // 8)))
+    ramp = _bg_warmup_span(named, warmup_steps, span)
 
     def shape(step: int) -> float:
         at = max(0, int(step))
@@ -1904,6 +1953,27 @@ def _blank_card() -> dict[str, Any]:
         "promote_error": "",
         "oom_error": "",
         "unmount_error": "",
+        # what the 90% cap plan decided, in the tier's own units.  ``basis`` says
+        # whether the ask came from the device total or from the sizing alone;
+        # ``decision`` is run / ask / refuse; the ``k_*`` counts are the banks the
+        # shortfall works out to, and the rate that learned from the last pass's
+        # measured peak is ``safety_factor``.
+        "room_basis": "",
+        "room_decision": "",
+        "room_reason": "",
+        "safety_factor": 1.0,
+        "used_mib": None,
+        "safety_margin_mib": None,
+        "k_demote": None,
+        "k_retain": None,
+        "k_park": None,
+        "k_clean": None,
+        "bank_mib": None,
+        "banks_active": None,
+        "ram_available_mib": None,
+        "ram_floor_mib": None,
+        "strand_cap_mib": None,
+        "promote_attempts": 0,
     }
 
 
@@ -1920,6 +1990,10 @@ def _card_telemetry(card: "Mapping[str, Any]") -> dict[str, Any]:
         "l2_banks_demoted": int(card.get("banks_demoted") or 0),
         "l2_promoted_after": bool(card.get("promoted_after")),
         "device_fallback_reason": str(card.get("fallback_reason") or ""),
+        # the two numbers an operator wants beside the lease: how many banks the
+        # plan worked the shortfall out to, and what it decided to do about them
+        "k_demote": card.get("k_demote"),
+        "room_decision": str(card.get("room_decision") or ""),
     }
 
 
@@ -1943,6 +2017,237 @@ def estimate_bg_vram_mib(
     return distill_synth.estimate_vram_mib(
         plan, snapshot=snapshot, params=params, headroom_mib=headroom_mib
     )
+
+
+#: how full a card a background pass may leave itself, counted from the whole
+#: device rather than from its own sizing.  The real box asked for exactly what
+#: its sizing said -- 2,702 MiB against 1,647 free -- and died 26 MiB short,
+#: because no term in that number described what else was breathing on the card
+#: at the same time.  Nine tenths of the device is the line it never crossed.
+BG_ROOM_CAP_RATIO = 0.90
+#: how far a measured overshoot may inflate the next ask.  The safety factor is
+#: learned from a pass whose peak beat its own estimate, and capped, because one
+#: unlucky pass must not turn into a permanent claim on the vessel's banks.
+BG_ROOM_SAFETY_CEIL = 4.0
+#: how much of the tier one lesson may park at once, measured in the decode tax
+#: it costs every routed token afterwards.  Parking is not free: the co-processor
+#: answers a parked expert several times slower, so a lesson worth minutes must
+#: not buy its room with a toll the vessel pays all day.  The tier walk measured
+#: this budget at roughly twenty-five banks of the co-processor's bank size.
+BG_STRAND_CAP_DEFAULT_MIB = 3200.0
+BG_STRAND_CAP_MIB_ENV = "XMOE_RW_BG_STRAND_CAP_MIB"
+#: how much host RAM must stay standing after parked banks land in it.  The same
+#: floor the engine itself refuses a demote on -- asking past it is a refusal that
+#: arrives slower than a plan that never asked.
+BG_RAM_FLOOR_DEFAULT_MIB = 2048.0
+BG_RAM_FLOOR_MIB_ENV = "XMOE_RW_BG_RAM_FLOOR_MIB"
+
+
+def _room_mib(value: Any) -> "float | None":
+    """A MiB reading that means something, or ``None`` for anything that does not.
+
+    A lease is measured in bytes, so a missing, negative or non-finite reading has
+    to stay missing: a plausible zero read as free space is how a pass ends up
+    asking the engine for nothing and then dying on the first allocation.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return number
+
+
+def _env_mib(name: str, default: float) -> float:
+    """One MiB tunable read from the environment; a bad reading keeps the default."""
+    try:
+        value = float(str(os.environ.get(name, "")).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0.0:
+        return default
+    return value
+
+
+def _bank_count(value: Any) -> "int | None":
+    """A bank count that means something; ``None`` for anything that does not.
+
+    A tier that publishes no bank size cannot answer how many banks to park, and
+    inventing one would turn a host pass into a lease the engine never granted.
+    """
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return None
+    return count if count >= 0 else None
+
+
+def host_ram_available_mib() -> "float | None":
+    """How much host RAM a parked bank may land in, or ``None`` if it will not say.
+
+    ``MemAvailable`` rather than free pages: that is the number the vessel's own
+    tier refuses a demote against, and a plan measured against a different one
+    would ask for banks the engine is about to say no to.
+    """
+    try:
+        return _room_mib(R.mem_available_mib())
+    except Exception:  # pragma: no cover - a reader off Linux answers nothing
+        return None
+
+
+def plan_bg_room_mib(
+    estimated_vram_mib: Any,
+    *,
+    total_mib: Any = None,
+    free_mib: Any = None,
+    cap_ratio: float = BG_ROOM_CAP_RATIO,
+    safety_factor: float = 1.0,
+    fallback_target_mib: Any = None,
+    bank_mib: Any = None,
+    banks_active: Any = None,
+    banks_total: Any = None,
+    ram_available_mib: Any = None,
+    ram_floor_mib: Any = None,
+    strand_cap_mib: Any = None,
+) -> dict[str, Any]:
+    """What free MiB the tier must make so this pass fits inside the cap.
+
+    The sizing alone answers "what will I hold".  This answers the question the
+    allocator actually asks -- "will I still fit beside what is already held" --
+    by asking for the estimate plus a margin that is a fixed fraction of the
+    *device*:
+
+    ``safety_margin_mib = total_mib * (1 - cap_ratio)`` and
+    ``target_free_mib = estimated_vram_mib * safety_factor + safety_margin_mib``,
+    so "what is used now plus what this pass plans to use" never crosses
+    ``cap_ratio`` of the card.  On a 11,776 MiB card at a 0.90 cap the margin is
+    1,177.6 MiB, and a pass sized at 2,980 MiB asks for 4,157.6 MiB free.
+
+    Nothing is invented when the driver will not say the totals: the ask falls
+    back to the sizing's own ``target_free_mib``, which is what this pass asked
+    before it knew the size of the card at all.  ``needs_room`` is the only
+    field the lease branches on -- a card that is already roomy never reaches
+    ``demote``, and a card that is not gets asked for exactly the room it lacks.
+
+    The tier's side of the same question is answered here too, because a MiB
+    figure the engine has to translate back into banks is a figure it can refuse
+    for reasons this plan already knows.  ``k_demote`` banks of ``bank_mib`` cover
+    the shortfall, the rest of the active banks stay where they are (``k_retain``),
+    and the parked ones land in host RAM (``k_park``) unless there is nowhere for
+    them (``k_clean``).  ``decision`` is the verdict the lease acts on: ``"run"``
+    takes the card as it is, ``"ask"`` borrows exactly the shortfall, and
+    ``"refuse"`` stays on the host -- because the toll those banks would cost the
+    vessel after the lesson, or the RAM they would land on, is not worth a few
+    minutes of learning.  Every figure is a property of the tier's own ledger,
+    never of one architecture.
+    """
+    measured = _room_mib(estimated_vram_mib)
+    estimated = measured or 0.0
+    ratio = _room_mib(cap_ratio)
+    if ratio is None or ratio <= 0.0 or ratio > 1.0:
+        ratio = BG_ROOM_CAP_RATIO
+    factor = _room_mib(safety_factor)
+    if factor is None or factor < 1.0:
+        factor = 1.0
+    factor = min(factor, BG_ROOM_SAFETY_CEIL)
+    total = _room_mib(total_mib)
+    free = _room_mib(free_mib)
+    if total is None or total <= 0.0:
+        basis = "sizing"
+        margin = 0.0
+        fallback = _room_mib(fallback_target_mib)
+        target = fallback if fallback is not None else estimated * factor
+    else:
+        basis = "cap"
+        margin = total * (1.0 - ratio)
+        target = estimated * factor + margin
+    used = None
+    if total is not None and free is not None:
+        used = round(max(0.0, total - free), 3)
+    shortfall = 0.0 if free is None else max(0.0, target - free)
+    needs_room = bool(free is None or free < target)
+    decision, reason = ("run", "") if not needs_room else (
+        "ask", "the card is short of the room this pass needs")
+    sheet = _room_mib(bank_mib)
+    active = _bank_count(banks_active)
+    if active is None:
+        active = _bank_count(banks_total)
+    ram = _room_mib(ram_available_mib)
+    floor = _env_mib(BG_RAM_FLOOR_MIB_ENV, BG_RAM_FLOOR_DEFAULT_MIB)
+    pinned_floor = _room_mib(ram_floor_mib)
+    if pinned_floor is not None:
+        floor = pinned_floor
+    strand = _env_mib(BG_STRAND_CAP_MIB_ENV, BG_STRAND_CAP_DEFAULT_MIB)
+    pinned_strand = _room_mib(strand_cap_mib)
+    if pinned_strand is not None:
+        strand = pinned_strand
+    k_demote: "int | None" = None
+    k_retain: "int | None" = None
+    k_park: "int | None" = None
+    k_clean: "int | None" = None
+    ram_after: "float | None" = None
+    if sheet is not None and sheet > 0.0 and active is not None and free is not None:
+        wanted = 0 if not needs_room else int(math.ceil(shortfall / sheet))
+        k_demote = min(max(0, wanted), int(active))
+        k_retain = max(0, int(active) - k_demote)
+        if ram is None:
+            # a host that will not say what it holds is not refused: the engine is
+            # the one that answers 503 when its floor is spent, and it answers
+            # faster than a plan that guessed wrong
+            k_park = k_demote
+            k_clean = 0
+        else:
+            spare = max(0.0, ram - floor)
+            k_park = min(k_demote, int(spare // sheet))
+            k_clean = k_demote - k_park
+            ram_after = round(ram - (k_park * sheet), 3)
+        parked = k_demote * sheet
+        if needs_room and k_demote <= 0:
+            decision, reason = "refuse", (
+                "every bank is already parked and the card is still short")
+        elif parked > strand:
+            decision, reason = "refuse", (
+                f"parking {k_demote} bank(s) costs {round(parked, 3)} MiB of the "
+                f"tier at once, past the {round(strand, 3)} MiB of decode headroom "
+                "this lesson is worth"
+            )
+        elif k_clean > 0:
+            decision, reason = "refuse", (
+                f"{k_clean} bank(s) have nowhere to land in host RAM, so they would "
+                f"be dropped rather than lent ({round(ram or 0.0, 3)} MiB available, "
+                f"{round(floor, 3)} MiB must stay standing)"
+            )
+        elif needs_room:
+            decision, reason = "ask", (
+                f"{k_demote} cold bank(s) cover the {round(shortfall, 3)} MiB gap")
+    return {
+        "ok": True,
+        "basis": basis,
+        "cap_ratio": round(ratio, 6),
+        "total_mib": None if total is None else round(total, 3),
+        "free_mib": None if free is None else round(free, 3),
+        "used_mib": used,
+        "safety_margin_mib": round(margin, 3),
+        "safety_factor": round(factor, 6),
+        "estimated_vram_mib": None if measured is None else round(measured, 3),
+        "target_free_mib": round(target, 3),
+        "needs_room": needs_room,
+        "shortfall_mib": round(shortfall, 3),
+        "bank_mib": None if sheet is None else round(sheet, 3),
+        "banks_active": active,
+        "banks_total": _bank_count(banks_total),
+        "k_demote": k_demote,
+        "k_retain": k_retain,
+        "k_park": k_park,
+        "k_clean": k_clean,
+        "strand_cap_mib": round(strand, 3),
+        "ram_available_mib": None if ram is None else round(ram, 3),
+        "ram_floor_mib": round(floor, 3),
+        "ram_after_mib": ram_after,
+        "decision": decision,
+        "reason": reason,
+    }
 
 
 def _card_row(value: Any, device: str) -> Any:
@@ -2002,6 +2307,10 @@ def _blank_bg_row() -> dict[str, Any]:
         "l2_banks_demoted": 0,
         "l2_promoted_after": False,
         "device_fallback_reason": "",
+        # how many banks the 90% cap plan wanted, and which way it decided; the
+        # progress row reports these so a lease can be read off without the log
+        "k_demote": None,
+        "room_decision": "",
         "fork_id": "",
         "gated": False,
     }
@@ -2145,6 +2454,19 @@ class JitSynthesisSession:
         self._bg_row: dict[str, Any] = _blank_bg_row()
         #: the card this pass is teaching on and the tier room it borrowed, if any
         self._bg_card: dict[str, Any] = _blank_card()
+        #: how much a measured peak overshot its own sizing on the last pass.  The
+        #: cap plan multiplies the next estimate by this, capped at
+        #: :data:`BG_ROOM_SAFETY_CEIL`, so a card that was underestimated once is
+        #: asked for the room it actually took -- and no further.
+        self._bg_room_safety = 1.0
+        #: the optimizer and guard of the pass currently on the card.  A lease may
+        #: only be handed back once these have let go of their CUDA blocks, so the
+        #: cleanup needs them even when the failure arrived inside a chunk.
+        self._bg_optimizer: Any = None
+        self._bg_guard: Any = None
+        #: a lesson synthesized while the picture was still being drawn, if any.
+        #: The background pass adopts it rather than paying for the same call twice.
+        self._recipe_pre: "dict[str, Any] | None" = None
         self._adapter_llm_fn = adapter_llm_fn
         self._adapter: adapter_synth.AdapterHandle | None = None
         self._adapter_solved = False
@@ -2153,6 +2475,10 @@ class JitSynthesisSession:
         self._distill_llm_fn = distill_llm_fn
         self._recipe: distill_synth.RecipeHandle | None = None
         self._recipe_solved = False
+        #: the draft-behind-the-draw thread and the learner both reach
+        #: ``resolve_recipe``; this lock is what keeps that a single solve, since
+        #: the memo flag only goes up once a grading pass has actually finished
+        self._recipe_lock = threading.Lock()
         self._recipe_row: dict[str, Any] = {}
         self._recipe_snapshot: dict[str, Any] = {}
         #: how many CLIP terms the self-written lesson actually scored, the faults
@@ -3295,6 +3621,10 @@ class JitSynthesisSession:
         for clone in self.train_slots:
             self.bank.observe(clone, self.h_pre, rate=cfg.router_observe_rate)
         self.persisted = self._persist()
+        # The conditioning the learner will teach from is cached and the bank is
+        # written: the lesson can be drafted now, behind the draw, instead of in
+        # front of the learner that needs it.
+        self._start_recipe_presynth()
         self.stage = STAGE_FINISHED
         self.stage_a2_sec = round(time.perf_counter() - a2_started, 6)
         return self.report()
@@ -3345,12 +3675,25 @@ class JitSynthesisSession:
     @staticmethod
     def _bg_free_card_mib() -> "float | None":
         """Free VRAM as the driver reports it, or ``None`` when it will not say."""
+        free, _total = JitSynthesisSession._bg_card_mib()
+        return free
+
+    @staticmethod
+    def _bg_card_mib() -> "tuple[float | None, float | None]":
+        """Free and total VRAM from one driver read, either half ``None``.
+
+        Both numbers come from the same ``mem_get_info`` call on purpose.  A cap
+        is a fraction of the *device*, so a free reading paired with a total read
+        at some other moment -- after another job had grown, say -- would move the
+        line the pass is meant not to cross.
+        """
         try:
             if not torch.cuda.is_available():
-                return None
-            return round(float(torch.cuda.mem_get_info()[0]) / MIB, 3)
+                return (None, None)
+            free, total = torch.cuda.mem_get_info()
+            return (round(float(free) / MIB, 3), round(float(total) / MIB, 3))
         except Exception:
-            return None
+            return (None, None)
 
     def _bg_room_ledger(self, base_url: str) -> dict[str, Any]:
         """One raw ledger read, for the two numbers a lease is measured in.
@@ -3360,7 +3703,14 @@ class JitSynthesisSession:
         field the engine does not publish must answer ``None``, never a plausible
         zero that makes a real borrowing look like nothing happened.
         """
-        row: dict[str, Any] = {"state": "", "free_mib": None, "banks_demoted": None}
+        row: dict[str, Any] = {
+            "state": "",
+            "free_mib": None,
+            "banks_demoted": None,
+            "bank_mib": None,
+            "banks_total": None,
+            "banks_active": None,
+        }
         if not base_url:
             return row
         try:
@@ -3376,7 +3726,43 @@ class JitSynthesisSession:
             row["banks_demoted"] = int(body.get("banks_demoted"))
         except (TypeError, ValueError):
             row["banks_demoted"] = None
+        # The three fields a lease is measured in banks.  A tier that publishes
+        # no bank size cannot say how many of its own banks a request would move,
+        # and a plan that invented one would ask for room the engine never had.
+        row["bank_mib"] = _room_mib(body.get("bank_mib"))
+        row["banks_total"] = _bank_count(body.get("banks_total"))
+        row["banks_active"] = _bank_count(body.get("banks_active"))
         return row
+
+    def _bg_room_plan(
+        self,
+        estimated_vram_mib: "float | None",
+        *,
+        target_free_mib: float,
+        free_mib: "float | None",
+        total_mib: "float | None",
+        ledger: "Mapping[str, Any] | None" = None,
+    ) -> dict[str, Any]:
+        """One reading of the 90% cap plan, in the tier's own units.
+
+        Called twice at most: first with nothing but what the driver said, so a
+        card that is already roomy decides without touching the network, then --
+        only if room is short -- again with the bank ledger, which is what turns
+        the MiB shortfall into bank counts and decides whether those banks are
+        worth parking at all.
+        """
+        read = ledger or {}
+        return plan_bg_room_mib(
+            estimated_vram_mib,
+            total_mib=total_mib,
+            free_mib=free_mib,
+            safety_factor=self._bg_room_safety,
+            fallback_target_mib=target_free_mib,
+            bank_mib=read.get("bank_mib"),
+            banks_active=read.get("banks_active"),
+            banks_total=read.get("banks_total"),
+            ram_available_mib=host_ram_available_mib(),
+        )
 
     def _bg_ask_room(self, target_free_mib: float) -> dict[str, Any]:
         """Ask the engine for exactly this much room, cold banks down to L3 first.
@@ -3446,13 +3832,83 @@ class JitSynthesisSession:
             )
         return row
 
+    def _bg_release_card_memory(self, exc: "BaseException | None" = None) -> None:
+        """Let go of every CUDA reference this pass still holds, in one order.
+
+        The order is the whole point, and the real box paid for learning it: a
+        promote issued before the last of these were dropped was answered
+        ``banks 38/44 active, 220 MiB free`` and six banks stayed stranded.
+
+        1. ``exc.__traceback__ = None`` -- an allocator refusal carries frames
+           whose locals are the tensors that were live when it happened, so the
+           blocks survive the ``except`` clause itself;
+        2. the optimizer's ``state``, which holds an Adam moment per trained
+           parameter on the card -- a second full copy of the bank;
+        3. the bank and the cached tap / cond / pooled / h_post rows, back to the
+           host, with the card copies dropped;
+        4. :func:`release_card`, which is ``gc.collect()`` and ``empty_cache``.
+
+        Only then is there anything for the driver to hand to somebody else.
+        """
+        if exc is not None:
+            try:
+                exc.__traceback__ = None
+            except Exception:  # pragma: no cover - a frame that will not let go
+                pass
+        optimizer = self._bg_optimizer
+        self._bg_optimizer = None
+        if optimizer is not None:
+            try:
+                optimizer.state.clear()
+            except Exception:  # pragma: no cover - an optimizer with no state
+                pass
+        self._bg_guard = None
+        # the bank and the rows, then gc and empty_cache -- give_card_back ends in
+        # release_card itself and is idempotent, so a repeat visit costs nothing
+        self._bg_give_card_back()
+
+    @staticmethod
+    def _promote_answer_ok(answer: Any) -> "tuple[bool, str]":
+        """Did the engine hand the banks back?  Its body answers, not the HTTP line.
+
+        Strata replies 200 with ``ok=false`` and a ``why`` when it restored some of
+        the banks and not the rest, so trusting the transport alone would report a
+        stranded tier as a clean return.
+        """
+        if not isinstance(answer, Mapping):
+            return (False, "no promote answer at all")
+        why = ""
+        body = answer.get("body")
+        if isinstance(body, Mapping):
+            why = str(body.get("why") or "")
+            ok = bool(body.get("ok")) if "ok" in body else bool(answer.get("ok"))
+        else:
+            ok = bool(answer.get("ok"))
+        if not why:
+            why = str(answer.get("error") or "")
+        return (bool(ok), why)
+
+    def _bg_promote_once(self, base: str, wanted: float) -> Any:
+        """One promote call, made only after this pass holds nothing on the card."""
+        return llm_client.l2_promote(
+            base,
+            restore_mib=wanted if wanted > 0.0 else None,
+            all=False,
+            # the client re-runs this before every attempt of its own, so a retry
+            # on a transport failure also lets go of the card again
+            free_memory=lambda: release_card(synchronize=True),
+        )
+
     def _bg_give_room_back(self) -> None:
         """Hand the parked banks back -- once, on every way out of the pass.
 
         The flag goes up *before* the call, so a crash between asking and giving
         cannot be talked into a second promote by the next cleanup: a double
         promote is worse than none, because the engine would pull back onto the
-        card banks some other job has claimed in the meantime.
+        card banks some other job has claimed in the meantime.  Nothing of ours
+        may still sit on the card when the ask goes out, so the full release runs
+        first and the driver is given a beat to notice before the one allowed
+        retry.
         """
         card = self._bg_card
         if not card.get("borrowed") or card.get("promote_attempted"):
@@ -3462,29 +3918,25 @@ class JitSynthesisSession:
         if not base:
             card["promote_error"] = "no llm endpoint to hand the room back to"
             return
+        self._bg_release_card_memory()
+        release_card(synchronize=True)
         wanted = float(card.get("target_free_mib") or 0.0)
-        try:
-            answer = llm_client.l2_promote(
-                base,
-                restore_mib=wanted if wanted > 0.0 else None,
-                all=False,
-                free_memory=release_card,
-            )
-        except Exception as exc:
-            card["promote_error"] = f"{type(exc).__name__}: {exc}"
-            return
-        ok = False
-        why = "no promote answer at all"
-        if isinstance(answer, Mapping):
-            ok = bool(answer.get("ok"))
-            body = answer.get("body")
-            if isinstance(body, Mapping):
-                why = str(body.get("why") or "")
-            if not why:
-                why = str(answer.get("error") or "")
-        card["promoted_after"] = bool(ok)
-        if not ok:
-            card["promote_error"] = why or "the engine refused the banks back"
+        for attempt in range(2):
+            if attempt:
+                time.sleep(BG_PROMOTE_RETRY_WAIT_S)
+            try:
+                answer = self._bg_promote_once(base, wanted)
+            except Exception as exc:
+                card["promote_attempts"] = int(card.get("promote_attempts") or 0) + 1
+                card["promoted_after"] = False
+                card["promote_error"] = f"{type(exc).__name__}: {exc}"
+                continue
+            card["promote_attempts"] = int(card.get("promote_attempts") or 0) + 1
+            ok, why = self._promote_answer_ok(answer)
+            card["promoted_after"] = bool(ok)
+            card["promote_error"] = "" if ok else (why or "the engine refused the banks back")
+            if ok:
+                return
 
     def _bg_mount_card(self, device: str) -> str:
         """Put the RW bank and the remembered teacher rows onto ``device``.
@@ -3559,13 +4011,55 @@ class JitSynthesisSession:
             card["device"] = BG_DEVICE_CPU
             card["fallback_reason"] = "bg_evolve_device pins the learner to the host"
             return _card_telemetry(card)
-        free = self._bg_free_card_mib()
+        free, total = self._bg_card_mib()
         card["gpu_free_before_mib"] = free
         if free is None:
             card["device"] = BG_DEVICE_CPU
             card["fallback_reason"] = "no cuda card to teach on"
             return _card_telemetry(card)
-        if free >= target:
+        # The sizing answers "what will this pass hold".  The plan answers what the
+        # allocator actually asks: will it still fit beside everything the vessel is
+        # already holding, inside nine tenths of the device.  On 8002 that is nearly
+        # always yes -- the card is empty for a few seconds after every draw -- and
+        # a roomy card decides here, without ever troubling the engine.
+        estimate = _room_mib(sizing.get("estimated_vram_mib")) or target
+        plan = self._bg_room_plan(
+            estimate, target_free_mib=target, free_mib=free, total_mib=total
+        )
+        if plan.get("needs_room"):
+            base = str(getattr(cfg, "llm_base_url", "") or "").strip()
+            plan = self._bg_room_plan(
+                estimate,
+                target_free_mib=target,
+                free_mib=free,
+                total_mib=total,
+                ledger=self._bg_room_ledger(base) if base else None,
+            )
+        target = float(plan.get("target_free_mib") or target)
+        card["target_free_mib"] = round(target, 3)
+        card["room_basis"] = str(plan.get("basis") or "")
+        card["room_decision"] = str(plan.get("decision") or "")
+        card["room_reason"] = str(plan.get("reason") or "")
+        card["safety_factor"] = plan.get("safety_factor")
+        card["used_mib"] = plan.get("used_mib")
+        card["safety_margin_mib"] = plan.get("safety_margin_mib")
+        card["bank_mib"] = plan.get("bank_mib")
+        card["banks_active"] = plan.get("banks_active")
+        card["ram_available_mib"] = plan.get("ram_available_mib")
+        card["ram_floor_mib"] = plan.get("ram_floor_mib")
+        card["strand_cap_mib"] = plan.get("strand_cap_mib")
+        for named in ("k_demote", "k_retain", "k_park", "k_clean"):
+            card[named] = plan.get(named)
+        if plan.get("decision") == "refuse":
+            # The room exists but is not worth taking: banks that would be dropped
+            # rather than lent, or a toll on every routed token that outlasts the
+            # few minutes this lesson is worth.  The host teaches instead.
+            card["device"] = BG_DEVICE_CPU
+            card["fallback_reason"] = str(
+                plan.get("reason") or "the room this pass needs is not worth borrowing"
+            )
+            return _card_telemetry(card)
+        if not plan.get("needs_room"):
             card["device"] = BG_DEVICE_CUDA
         elif not bool(cfg.bg_l2_auto_demote):
             card["device"] = BG_DEVICE_CPU
@@ -3608,10 +4102,20 @@ class JitSynthesisSession:
         chose = bool(str(card.get("device") or ""))
         try:
             if torch.cuda.is_initialized():
-                card["gpu_peak_mib"] = round(
-                    float(torch.cuda.max_memory_allocated()) / MIB, 3
-                )
+                peak = float(torch.cuda.max_memory_allocated()) / MIB
+                card["gpu_peak_mib"] = round(peak, 3)
                 torch.cuda.reset_peak_memory_stats()
+                # The sizing is arithmetic; the card is not.  When a pass that
+                # really ran on the GPU held more than it predicted, the gap is a
+                # property of this vessel and this lesson, so the next ask is
+                # inflated by exactly that ratio -- bounded, so one unlucky pass
+                # cannot claim the whole tier forever.
+                sized = _room_mib(card.get("estimated_vram_mib"))
+                if peak > 0.0 and sized and peak > sized:
+                    self._bg_room_safety = min(
+                        BG_ROOM_SAFETY_CEIL, peak / sized
+                    )
+                    card["safety_factor"] = round(self._bg_room_safety, 6)
         except Exception:
             pass
         self._bg_give_card_back()
@@ -3649,7 +4153,10 @@ class JitSynthesisSession:
         if not card.get("mounted") or not self._is_cuda_memory_error(exc):
             return False
         card["oom_error"] = f"{type(exc).__name__}: {exc}"
-        self._bg_give_card_back()
+        # the exception the caller is holding is the largest CUDA reference in the
+        # process right now -- its frames point straight at the tensors that did
+        # not fit -- so it is dropped before the optimizer and before the ask
+        self._bg_release_card_memory(exc)
         self._bg_give_room_back()
         card["device"] = BG_DEVICE_CPU
         card["gpu_free_after_mib"] = self._bg_free_card_mib()
@@ -3691,6 +4198,101 @@ class JitSynthesisSession:
         row["target_pooled"] = float(self.config.bg_evolve_target_pooled)
         row["learn_rate"] = self._bg_learn_rate()
         return row
+
+    def _recipe_presynth_wanted(self) -> bool:
+        """True when a lesson may be drafted now, behind the draw.
+
+        Only the background strategies qualify -- inline still teaches inside the
+        turn -- and only when a lesson is actually asked for.  A fork that has
+        already graduated learns nothing, and a turn with no cached conditioning
+        has no page to write from.  Asking twice is a bug rather than a choice, so
+        a solve that has happened or is in flight answers *no*.
+        """
+        cfg = self.config
+        if str(cfg.evolve_strategy) == STRATEGY_INLINE:
+            return False
+        if cfg.distill_mode_choice() not in (
+            distill_synth.MODE_AUTO,
+            distill_synth.MODE_REQUIRE,
+        ):
+            return False
+        if self._fork_is_gated() or not self._bg_pairs:
+            return False
+        return not self._recipe_solved and self._recipe_pre is None
+
+    def _start_recipe_presynth(self) -> "dict[str, Any] | None":
+        """Draft and grade the lesson while stage B is still drawing.
+
+        Returns the in-flight box, or ``None`` when nothing qualifies.  The thread
+        is a daemon and never raises: its whole job is to leave ``resolve_recipe``
+        memoised, and every failure is remembered so the learner solves the page
+        inline the way it always did.
+        """
+        if not self._recipe_presynth_wanted():
+            return None
+        box: dict[str, Any] = {
+            "event": threading.Event(),
+            "thread": None,
+            "l2_wait": {},
+            "recipe_sec": 0.0,
+            "failed": False,
+            "error": "",
+        }
+        self._recipe_pre = box
+
+        def draft() -> None:
+            started = time.perf_counter()
+            try:
+                held = self._wait_for_l2_active()
+                box["l2_wait"] = dict(held)
+                self.resolve_recipe_pair()
+            except Exception as exc:  # pragma: no cover - the learner retries inline
+                box["failed"] = True
+                box["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                box["recipe_sec"] = round(time.perf_counter() - started, 6)
+                box["event"].set()
+
+        thread = threading.Thread(target=draft, name="xmoe-jit-recipe-presynth", daemon=True)
+        box["thread"] = thread
+        thread.start()
+        return box
+
+    def _await_recipe_presynth(self) -> "dict[str, Any] | None":
+        """Take the lesson drafted behind the draw, or ``None`` to solve inline.
+
+        The draft is waited for rather than duplicated: one solve per turn is the
+        whole point, so the only exits are the box finishing, the caller having
+        asked this pass to stop, and a ceiling that only a wedged vessel can hit.
+        A finished draft leaves :meth:`resolve_recipe` memoised, so the pair the
+        learner reads back costs zero model calls.
+        """
+        box = self._recipe_pre
+        if box is None:
+            return None
+        self._recipe_pre = None
+        deadline = time.perf_counter() + BG_RECIPE_PRESYNTH_CEILING_S
+        while not box["event"].wait(timeout=BG_RECIPE_PRESYNTH_POLL_S):
+            if self._bg_stop.is_set() or time.perf_counter() >= deadline:
+                break
+        thread = box.get("thread")
+        if isinstance(thread, threading.Thread) and thread.is_alive():
+            # the draft is still drafting: adopting it would mean two solves, and a
+            # pass that was asked to stop has no use for either one
+            if self._bg_stop.is_set():
+                self._note("the lesson drafted behind the draw was left to finish itself")
+                return None
+            thread.join(timeout=JOIN_TIMEOUT_S)
+        if box.get("failed"):
+            self._note(
+                "the lesson drafted behind the draw did not land, solving it again: "
+                + str(box.get("error") or "")
+            )
+            return None
+        held = dict(box.get("l2_wait") or {})
+        if self._recipe_row:
+            self._recipe_row["solved_behind_the_draw"] = True
+        return held
 
     def start_background_evolve(
         self,
@@ -3951,18 +4553,31 @@ class JitSynthesisSession:
             if reason:
                 row["reason"] = str(reason)
 
-        def revise_lesson(trigger: str, diagnosis: Mapping[str, Any]) -> bool:
+        def revise_lesson(
+            trigger: str,
+            diagnosis: Mapping[str, Any],
+            *,
+            allowed: bool = True,
+        ) -> bool:
             """Hand the trace back to the vessel once and rewrite the lesson.
 
             One chance per pass, shared by the two ways trouble shows itself: the
             lesson reporting it, and the probe showing that nothing moves any
             more.  A lesson that keeps failing is a bad lesson rather than a
             schedule, so the rewrite is spent once and never banked twice.
+
+            ``allowed`` is the patience gate.  A rewrite costs a full vessel call --
+            around 200 seconds on the real box -- and during a warmup the rate is
+            deliberately a fraction of what it will be, so trouble reported inside
+            the ramp says nothing about the lesson.  A refusal must not spend the
+            chance: the pass keeps it for the chunk where the walk has really run.
             """
             nonlocal recipe, snapshot, optimizer, guard, setup_sec, revised
             if revised or recipe is None:
                 return False
             if cfg.distill_mode_choice() != distill_synth.MODE_AUTO:
+                return False
+            if not allowed:
                 return False
             revised = True
             started = time.perf_counter()
@@ -3984,6 +4599,8 @@ class JitSynthesisSession:
             snapshot = fresh_page
             optimizer = None
             guard = None
+            self._bg_optimizer = None
+            self._bg_guard = None
             self._note(
                 f"the background learner rewrote its lesson ({trigger}): "
                 f"{str(diagnosis.get('reason') or diagnosis.get('status') or '')}"
@@ -3995,12 +4612,20 @@ class JitSynthesisSession:
             # reaches this process, so a self-written loss cannot burn a chunk of
             # the maturation budget before anyone notices.
             setup_started = time.perf_counter()
-            held = self._wait_for_l2_active()
-            if held.get("waited_ms"):
+            pre = self._await_recipe_presynth()
+            if pre is not None:
+                held = pre
                 self._note(
-                    "the background learner held its first lesson call "
-                    f"{held.get('waited_ms')}ms for the L2 banks ({held.get('outcome')})"
+                    "the lesson was already drafted and graded behind the draw, "
+                    f"the learner paid {round(time.perf_counter() - setup_started, 3)}s for it"
                 )
+            else:
+                held = self._wait_for_l2_active()
+                if held.get("waited_ms"):
+                    self._note(
+                        "the background learner held its first lesson call "
+                        f"{held.get('waited_ms')}ms for the L2 banks ({held.get('outcome')})"
+                    )
             recipe, snapshot = self.resolve_recipe_pair()
             setup_sec += time.perf_counter() - setup_started
             # "require" means the operator asked for the self-written lesson and
@@ -4021,6 +4646,13 @@ class JitSynthesisSession:
             # for a thousand steps from stalling a walk of a few dozen.
             shape = _bg_lr_shape(
                 self._bg_learn_rate(),
+                plan_row.get("schedule"),
+                plan_row.get("warmup_steps"),
+                cfg.bg_evolve_max_steps,
+            )
+            # the same span the rate curve capped its ramp to, so the patience
+            # gate below knows when the walk has actually reached its named rate
+            ramp = _bg_warmup_span(
                 plan_row.get("schedule"),
                 plan_row.get("warmup_steps"),
                 cfg.bg_evolve_max_steps,
@@ -4114,6 +4746,11 @@ class JitSynthesisSession:
                             optimizer,
                             max_grad_norm=clip_to,
                         )
+                        # a lease may only be handed back once the optimizer's
+                        # moments have let go of the card, so the cleanup has to be
+                        # able to find them from outside this lock
+                        self._bg_optimizer = optimizer
+                        self._bg_guard = guard
                         group_rates = [
                             float(group["lr"]) for group in optimizer.param_groups
                         ]
@@ -4170,6 +4807,31 @@ class JitSynthesisSession:
                     )
                     if len(history) > 400:
                         del history[: len(history) - 300]
+                    cos_cond = probe.get("cos_cond")
+                    cos_pooled = probe.get("cos_pooled")
+                    # ---- stall watch: read what the walk did before anything is
+                    # judged on it.  The first chunk always counts as the gain,
+                    # because it improves on nothing at all.
+                    gained = (
+                        cos_cond is not None
+                        and float(cos_cond) > best_cos + DEFAULT_BG_STALL_EPS
+                    ) or (
+                        cos_pooled is not None
+                        and float(cos_pooled) > best_pooled + DEFAULT_BG_STALL_EPS
+                    )
+                    if cos_cond is not None:
+                        best_cos = max(best_cos, float(cos_cond))
+                    if cos_pooled is not None:
+                        best_pooled = max(best_pooled, float(cos_pooled))
+                    # ---- the patience gate for a rewrite.  A rewrite is a full
+                    # vessel call -- 180 to 200 seconds on the real box -- and
+                    # inside a warmup the rate is a deliberate fraction of the
+                    # named one, so trouble reported there has no evidence behind
+                    # it: the box rewrote at step 24 of a walk capped to a
+                    # fifteen-step ramp and lost the rest of the budget to the ask.
+                    allowed = (not gained) and int(row["steps"]) >= max(
+                        ramp + BG_REVISION_MIN_PAD, BG_REVISION_MIN_STEPS
+                    )
                     if recipe is not None:
                         diagnosis = recipe.diagnose(history, snapshot)
                         diagnoses = self._recipe_row.setdefault("diagnoses", [])
@@ -4179,15 +4841,15 @@ class JitSynthesisSession:
                             str(diagnosis.get("status") or "")
                             in distill_synth.REVISION_STATUSES
                             and revise_lesson(
-                                str(diagnosis.get("status") or ""), diagnosis
+                                str(diagnosis.get("status") or ""),
+                                diagnosis,
+                                allowed=allowed,
                             )
                         ):
                             # The lesson itself reported trouble, and a fresh
                             # page means fresh maths: start the stall watch over
                             # so the new lesson gets its own patience window.
                             flat_chunks = 0
-                    cos_cond = probe.get("cos_cond")
-                    cos_pooled = probe.get("cos_pooled")
                     cleared = (
                         cos_cond is not None
                         and cos_pooled is not None
@@ -4205,18 +4867,7 @@ class JitSynthesisSession:
                         )
                         if str(cfg.evolve_strategy) == STRATEGY_BACKGROUND:
                             break
-                    # ---- stall watch: a wall is a wall, however much budget is left
-                    gained = (
-                        cos_cond is not None
-                        and float(cos_cond) > best_cos + DEFAULT_BG_STALL_EPS
-                    ) or (
-                        cos_pooled is not None
-                        and float(cos_pooled) > best_pooled + DEFAULT_BG_STALL_EPS
-                    )
-                    if cos_cond is not None:
-                        best_cos = max(best_cos, float(cos_cond))
-                    if cos_pooled is not None:
-                        best_pooled = max(best_pooled, float(cos_pooled))
+                    # ---- a wall is a wall, however much budget is left
                     if gained or cleared:
                         flat_chunks = 0
                     else:
@@ -4240,7 +4891,7 @@ class JitSynthesisSession:
                         # unspent?  Ask for it before stepping off the clock --
                         # the walk that is stuck may be the lesson's walk, not
                         # the problem's.
-                        if revise_lesson("stalled", stuck):
+                        if revise_lesson("stalled", stuck, allowed=allowed):
                             flat_chunks = 0
                         else:
                             note_state("stalled", stuck["reason"])
@@ -4466,6 +5117,14 @@ class JitSynthesisSession:
         if self._bg_thread is not None and self._bg_thread.is_alive():
             self._bg_thread.join(timeout=JOIN_TIMEOUT_S)
         self._bg_thread = None
+        # a draft paid for a turn that is being thrown away: let it close, so no
+        # thread is left writing lesson rows after the abort has reported
+        pre = self._recipe_pre
+        self._recipe_pre = None
+        if isinstance(pre, Mapping):
+            pre_thread = pre.get("thread")
+            if isinstance(pre_thread, threading.Thread) and pre_thread.is_alive():
+                pre_thread.join(timeout=JOIN_TIMEOUT_S)
         self._release_teacher()
         if reason:
             self._note(f"aborted: {reason}")
@@ -4664,10 +5323,28 @@ class JitSynthesisSession:
         here.  ``auto`` falls back to the built-in losses and says so in
         ``notes``; ``require`` raises rather than learn from an ungraded lesson.
         """
-        cfg = self.config
-        mode = cfg.distill_mode_choice()
         if not ignore_cache and self._recipe_solved:
             return self._recipe
+        with self._recipe_lock:
+            # Read the memo again now that the lock is held.  A lesson drafted
+            # behind the draw raises this flag a moment before the learner wakes
+            # up, and the contract is one solve per turn -- never two model calls
+            # for the same page.
+            if not ignore_cache and self._recipe_solved:
+                return self._recipe
+            return self._solve_recipe_locked(
+                ignore_cache=bool(ignore_cache), telemetry=telemetry
+            )
+
+    def _solve_recipe_locked(
+        self,
+        *,
+        ignore_cache: bool,
+        telemetry: "Mapping[str, Any] | None" = None,
+    ) -> "distill_synth.RecipeHandle | None":
+        """The solve itself, always reached with :attr:`_recipe_lock` held."""
+        cfg = self.config
+        mode = cfg.distill_mode_choice()
         if mode == distill_synth.MODE_OFF:
             if not self._recipe_solved:
                 self._recipe_solved = True

@@ -103,10 +103,11 @@ class BudgetClockTest(BackgroundTestCase):
     """The maturation budget counts maths, not the price of writing the lesson."""
 
     def learner(self, tmp: Path, **kw: Any) -> JitSynthesisSession:
+        budget = float(kw.pop("budget_s", BUDGET_S))
         cfg = bg_config(
             tmp,
             bg_evolve_max_steps=100000,
-            bg_evolve_budget_s=BUDGET_S,
+            bg_evolve_budget_s=budget,
             **UNGRADUATED,
             **kw,
         )
@@ -154,7 +155,11 @@ class BudgetClockTest(BackgroundTestCase):
 
     def test_a_lesson_rewritten_mid_pass_is_banked_on_the_same_separate_clock(self) -> None:
         tmp = self.state_dir()
-        session = self.learner(tmp, distill_mode="auto")
+        # Commit 38 puts a patience floor under a rewrite -- a vessel call costs
+        # about 200 s, so nothing is rewritten before the walk has really run at
+        # its named rate.  This pass therefore needs the budget for one more
+        # chunk than the plain budget-stop case: the rewrite lands at step 32.
+        session = self.learner(tmp, distill_mode="auto", budget_s=35.0)
         self.draw_one(session)
 
         clock = LessonClock()
@@ -185,8 +190,8 @@ class BudgetClockTest(BackgroundTestCase):
             status = session.start_background_evolve(threaded=False)
 
         self.assertEqual([False, True], solves, "a stalled doctor is asked once, again")
-        self.assertEqual(3 * BG_CHUNK_STEPS, int(status["steps"]), msg=str(status))
-        self.assertAlmostEqual(3 * CHUNK_S, float(status["elapsed_sec"]), places=4)
+        self.assertEqual(4 * BG_CHUNK_STEPS, int(status["steps"]), msg=str(status))
+        self.assertAlmostEqual(4 * CHUNK_S, float(status["elapsed_sec"]), places=4)
         self.assertAlmostEqual(MEASURED_LESSON_S + 40.0, float(status["recipe_sec"]),
                                places=4, msg="both solves are banked, never spent twice")
 

@@ -157,6 +157,14 @@ VRAM_HEADROOM_CEIL_MIB = 8192.0
 VRAM_FRAGMENT_MARGIN = 0.10
 ACTIVATION_PASSES = 2
 ACTIVATION_FALLBACK_FRACTION = 0.25
+#: what CUDA itself takes before a single tensor is allocated.  The real box
+#: reported a process at 2.85 GiB of which torch owned 2.60 GiB, and an estimate
+#: that counted only torch was 26 MiB short of a step it could not take.
+VRAM_CUDA_CONTEXT_MIB = 320.0
+#: activation planes one row of the scene leaves behind in a graded step: the
+#: projections either side of the mixer, the mixer's own attention surfaces, and
+#: the residuals and norms that carry them, counted once per pass.
+ACTIVATION_PLANES_PER_ROW = 10.0
 _BYTES_PER_MIB = 1024 * 1024
 
 
@@ -778,6 +786,65 @@ def _activation_elements(snapshot: Optional[Mapping[str, Any]]) -> int:
     return total
 
 
+def _row_count_of_shape(shape: Any) -> int:
+    """Rows a scene tensor feeds -- every axis but the hidden one it ends on.
+
+    A ``[1, 102, 2560]`` tap is 103 token rows the bridge has to paint, not one
+    number times 2560: the memory an activation costs grows with the rows, and
+    the hidden width is what each row is measured in.
+    """
+    if isinstance(shape, str):
+        pieces = [piece for piece in shape.strip().split("|")[0].split("x") if piece]
+    elif isinstance(shape, Sequence):
+        pieces = list(shape)
+    else:
+        return 0
+    if len(pieces) < 2:
+        return 0
+    rows = 1
+    for piece in pieces[:-1]:
+        try:
+            side = int(piece)
+        except (TypeError, ValueError):
+            return 0
+        if side <= 0:
+            return 0
+        rows *= side
+    return rows
+
+
+def _scene_rows(snapshot: Optional[Mapping[str, Any]]) -> int:
+    """How many rows the lesson grades, across the tap and the outside model."""
+    self_row = dict((snapshot or {}).get("self_expert") or {})
+    target = dict((snapshot or {}).get("target_model") or {})
+    total = 0
+    for row, keys in ((self_row, ("h_pre", "h_post")), (target, ("cond", "pooled"))):
+        for key in keys:
+            total += _row_count_of_shape(dict(row.get(key) or {}).get("shape") or [])
+    return total
+
+
+def _scene_width(snapshot: Optional[Mapping[str, Any]]) -> int:
+    """The hidden width the trainable surface is measured against.
+
+    The bank names it first; a page that says nothing falls back to the width of
+    the tap it was built from, because that is the axis a step writes along.
+    """
+    self_row = dict((snapshot or {}).get("self_expert") or {})
+    width = int(self_row.get("anchor_dim") or 0)
+    if width > 0:
+        return width
+    for key in ("h_pre", "h_post"):
+        shape = list(dict(self_row.get(key) or {}).get("shape") or [])
+        try:
+            side = int(shape[-1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if side > 0:
+            return side
+    return 0
+
+
 def estimate_vram_mib(
     plan: Optional[Mapping[str, Any]] = None,
     *,
@@ -789,9 +856,16 @@ def estimate_vram_mib(
 
     Three facts the engine already holds decide the number: which optimizer the
     lesson asked for, how many elements are trainable, and how large the scene it
-    grades is.  ``estimated_vram_mib`` is the honest footprint plus allocator
-    slack; ``target_free_mib`` is that plus the headroom the caller may pin (kept
-    inside a band, because a card that already carries a 125B model has none).
+    grades is.  ``estimated_vram_mib`` is that footprint, what CUDA takes before
+    the first tensor, and allocator slack; ``target_free_mib`` is that plus the
+    headroom the caller may pin (kept inside a band, because a card that already
+    carries a 125B model has none).
+
+    Two terms the first sizing left out are what the box ran out of.  A driver
+    charges a context before torch allocates a byte, and a graded step keeps the
+    scene live beside the weights: both scale with the scene's rows and with the
+    surface the step writes, never with one architecture, so the estimate now
+    carries them instead of trusting the weights alone.
     An empty snapshot still answers -- zero weights, headroom only -- because a
     sizing miss must never take a learning pass down with it.
     """
@@ -808,12 +882,21 @@ def estimate_vram_mib(
         weights = float(elements) * BYTES_PER_ELEMENT / _BYTES_PER_MIB
         state = max(0.0, multiplier - 1.0) * weights
         scene = _activation_elements(snapshot)
-        if scene > 0:
+        rows = _scene_rows(snapshot)
+        width = _scene_width(snapshot)
+        if scene > 0 and rows > 0 and width > 0 and elements > 0:
+            # one row of the scene is painted through ``elements / width`` of the
+            # trainable surface, and a graded step keeps
+            # ``ACTIVATION_PLANES_PER_ROW`` planes of every one of those rows
+            # alive for ``ACTIVATION_PASSES`` passes -- forward and backward
+            planes = max(1.0, float(ACTIVATION_PLANES_PER_ROW))
             passes = max(1, int(ACTIVATION_PASSES))
-            activations = float(scene) * BYTES_PER_ELEMENT * passes / _BYTES_PER_MIB
+            live = planes * passes * float(rows) * (float(elements) / float(width))
+            activations = live * BYTES_PER_ELEMENT / _BYTES_PER_MIB
         else:
             activations = ACTIVATION_FALLBACK_FRACTION * (weights + state)
-        core = weights + state + activations
+        context = max(0.0, float(VRAM_CUDA_CONTEXT_MIB))
+        core = weights + state + activations + context
         fragments = max(0.0, float(VRAM_FRAGMENT_MARGIN)) * core
         estimated = core + fragments
         asked = _finite_float(headroom_mib)
@@ -829,6 +912,7 @@ def estimate_vram_mib(
             "weights_mib": round(weights, 3),
             "optimizer_state_mib": round(state, 3),
             "activations_mib": round(activations, 3),
+            "cuda_context_mib": round(context, 3),
             "fragmentation_mib": round(fragments, 3),
             "estimated_vram_mib": round(estimated, 3),
             "headroom_mib": round(headroom, 3),
@@ -845,6 +929,7 @@ def estimate_vram_mib(
             "weights_mib": 0.0,
             "optimizer_state_mib": 0.0,
             "activations_mib": 0.0,
+            "cuda_context_mib": 0.0,
             "fragmentation_mib": 0.0,
             "estimated_vram_mib": 0.0,
             "headroom_mib": float(VRAM_HEADROOM_MIB),
@@ -2550,6 +2635,7 @@ def solve_recipe(
 
 __all__ = [
     "ACTIVATION_FALLBACK_FRACTION",
+    "ACTIVATION_PLANES_PER_ROW",
     "ACTIVATION_PASSES",
     "BYTES_PER_ELEMENT",
     "DEFAULT_LLM_MAX_TOKENS",
@@ -2592,6 +2678,7 @@ __all__ = [
     "SOURCE_BUILTIN",
     "SOURCE_CACHE",
     "SOURCE_SYNTHESIZED",
+    "VRAM_CUDA_CONTEXT_MIB",
     "VRAM_FRAGMENT_MARGIN",
     "VRAM_HEADROOM_CEIL_MIB",
     "VRAM_HEADROOM_FLOOR_MIB",
