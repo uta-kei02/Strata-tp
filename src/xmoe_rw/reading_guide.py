@@ -65,5 +65,6 @@ How to read a snapshot -- no architecture named, no constant given:
   across chunks converges where a new one restarts.
 - Keep init_bridge_from_pair minimal: an empty dict is a complete answer, a real
   alignment at most ten lines.
+- init_bridge_from_pair needs no named_parameters() walk of the bank: {} answers it.
 - The whole file is 80-140 lines: the contract functions and nothing else.
 """

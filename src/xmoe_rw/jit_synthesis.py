@@ -176,9 +176,34 @@ DEFAULT_BG_EVOLVE_TARGET_POOLED = 0.90
 #: steps with eight negative spikes (worst -0.37), 3e-3 crawled to 0.7656,
 #: and 3e-4 walked to 0.9174 with pooled 0.9919 in 88 steps and no spike.
 DEFAULT_BG_LEARN_RATE = 3.0e-4
+#: the learner's guard ceiling, read per trainable element.  A global-norm clip
+#: hands *one* budget to every trainable element of the bridge at once, so a
+#: flat number is not a flat rule: the same ceiling that is barely felt by a
+#: small probe crushes a full cross-attention bridge, because the budget it
+#: shares out shrinks with the parameter count.  Growing the ceiling with the
+#: square root of that count is the size-independent reading of "clip the
+#: update" -- the bite per element stops depending on how big the bridge is.
+#: Measured on a 125B-shaped tap -> CLIP-width cond (CPU float32, 16,286,983
+#: trainable elements, so a ceiling of about 40): the hard target -- a wide
+#: 40-direction spectrum -- stops at cos_cond 0.882 and 0.795 after 120 steps
+#: under the flat 1.0 without clearing the bar, with *every* one of those steps
+#: clipped (the card itself logged 111 of 120), and graduates at 104 and 96
+#: steps once the ceiling scales, pooled above 0.99 throughout and no sign flip
+#: anywhere.
+DEFAULT_BG_GRAD_CLIP_ROOT = 0.01
 #: steps per background chunk; a chunk boundary is where the weights hit SSD,
 #: so it is also the only place an arriving request may take the learner over
 BG_CHUNK_STEPS = 8
+#: how many chunks in a row may pass without either cosine moving before the
+#: learner admits it is walking into a wall.  The real box spent the rest of its
+#: 120 s budget pasting the same 0.440 into the progress row from step 32 on:
+#: a bar it was never going to reach, at the price of a resident worker and a
+#: busy host.  Four chunks is long enough to be sure the walk really stopped --
+#: a healthy pass gains a few thousandths every chunk -- and short enough to
+#: hand most of the budget back to the turn that comes next.
+DEFAULT_BG_STALL_CHUNKS = 4
+#: the smallest gain in either cosine that still counts as progress.
+DEFAULT_BG_STALL_EPS = 1.0e-3
 #: closest remembered fork worth copying weights out of when a new scene forks
 WARM_FORK_MIN_SIM = 0.35
 
@@ -2946,6 +2971,29 @@ class JitSynthesisSession:
         """
         return min(float(self.config.lr), DEFAULT_BG_LEARN_RATE)
 
+    def _bg_grad_clip(
+        self,
+        params: Sequence[torch.Tensor],
+        requested: float | None = None,
+    ) -> float:
+        """The learner's guard ceiling: never tighter than the bridge can bear.
+
+        ``requested`` is what the turn (``max_grad_norm``) or a self-written
+        lesson asked for, and it is honoured as a *floor*: an operator who
+        named 3.0 must not be silently relaxed.  Above the floor sits the
+        bridge's own budget -- :data:`DEFAULT_BG_GRAD_CLIP_ROOT` times the root
+        of the trainable element count -- because a global-norm clip divides
+        one number across every trainable element, so a ceiling tuned on a
+        small probe becomes a crawl on a full bridge.  That is the mechanism the
+        real box measured as 111 of 120 steps clipped with ``eval_cos`` frozen
+        at 0.440: not too hot, too *strangled*.
+        """
+        elements = sum(int(param.numel()) for param in params)
+        wanted = float(self.config.max_grad_norm) if requested is None else float(requested)
+        if elements <= 0:
+            return wanted
+        return max(wanted, DEFAULT_BG_GRAD_CLIP_ROOT * float(math.sqrt(elements)))
+
     def bg_evolve_status(self) -> dict[str, Any]:
         """Where the learner that matures a fork after the draw has got to.
 
@@ -3159,7 +3207,21 @@ class JitSynthesisSession:
 
         The rate is held at :meth:`_bg_learn_rate`, i.e. at most
         :data:`DEFAULT_BG_LEARN_RATE`, for the same reason: one calm walk beats
-        a hot one that overshoots the bar every few dozen steps.
+        a hot one that overshoots the bar every few dozen steps.  The guard
+        ceiling is :meth:`_bg_grad_clip` rather than ``max_grad_norm`` read
+        flat, because a global-norm clip hands one number to every trainable
+        element at once and so squeezes a big bridge harder than a small one
+        for no reason but its size -- the flat reading is what the real box
+        measured as 111 of 120 steps clipped with ``eval_cos`` frozen at 0.440.
+
+        A walk that has stopped is ended early.  Once
+        :data:`DEFAULT_BG_STALL_CHUNKS` chunks in a row have improved neither
+        cosine by :data:`DEFAULT_BG_STALL_EPS`, the pass reports ``stalled``
+        rather than spending the rest of the budget reproducing the same
+        number: the real box pasted 0.440 into the progress row from step 32
+        through step 120 for want of this rule.  A self-written lesson with its
+        one revision still unspent gets that revision *first*, because a stuck
+        walk may be the lesson's fault rather than the problem's.
 
         The maturation budget counts maths, not waiting.  Solving the lesson --
         the hold for the L2 banks, the vessel call, the isolated grading, and any
@@ -3183,6 +3245,11 @@ class JitSynthesisSession:
         snapshot: dict[str, Any] = {}
         history: list[dict[str, Any]] = []
         revised = False
+        # the stall watch: the best each cosine has scored so far, and how many
+        # chunks in a row have failed to improve on either of them
+        best_cos = float("-inf")
+        best_pooled = float("-inf")
+        flat_chunks = 0
 
         def learning_time() -> float:
             """Seconds spent on steps: the wall clock minus the lesson's own time."""
@@ -3193,6 +3260,45 @@ class JitSynthesisSession:
                 row["state"] = str(state)
             if reason:
                 row["reason"] = str(reason)
+
+        def revise_lesson(trigger: str, diagnosis: Mapping[str, Any]) -> bool:
+            """Hand the trace back to the vessel once and rewrite the lesson.
+
+            One chance per pass, shared by the two ways trouble shows itself: the
+            lesson reporting it, and the probe showing that nothing moves any
+            more.  A lesson that keeps failing is a bad lesson rather than a
+            schedule, so the rewrite is spent once and never banked twice.
+            """
+            nonlocal recipe, snapshot, optimizer, guard, setup_sec, revised
+            if revised or recipe is None:
+                return False
+            if cfg.distill_mode_choice() != distill_synth.MODE_AUTO:
+                return False
+            revised = True
+            started = time.perf_counter()
+            fresh, fresh_page = self.resolve_recipe_pair(
+                ignore_cache=True, telemetry=self._bg_telemetry(history, diagnosis)
+            )
+            setup_sec += time.perf_counter() - started
+            rewrote = fresh is not None and fresh is not recipe
+            if self._recipe_row:
+                self._recipe_row["recipe_sec"] = round(setup_sec, 6)
+                self._recipe_row["revision"] = {
+                    "trigger": str(trigger),
+                    "reason": str(diagnosis.get("reason") or ""),
+                    "rewritten": bool(rewrote),
+                }
+            if not rewrote:
+                return False
+            recipe = fresh
+            snapshot = fresh_page
+            optimizer = None
+            guard = None
+            self._note(
+                f"the background learner rewrote its lesson ({trigger}): "
+                f"{str(diagnosis.get('reason') or diagnosis.get('status') or '')}"
+            )
+            return True
 
         try:
             # The lesson is solved *before* step one: an unverified file never
@@ -3236,9 +3342,10 @@ class JitSynthesisSession:
                             note_state("no_params", "nothing trainable in the bank")
                             break
                         ceiling = self._bg_learn_rate()
+                        fair_clip = self._bg_grad_clip(params)
                         if recipe is None:
                             rate = ceiling
-                            clip_to = float(cfg.max_grad_norm)
+                            clip_to = fair_clip
                             trainable = params
                         else:
                             # A lesson may ask for any rate it can justify, but
@@ -3257,7 +3364,14 @@ class JitSynthesisSession:
                             # the pass running.
                             try:
                                 rate = recipe.learn_rate(ceiling, ceiling=ceiling)
-                                clip_to = recipe.max_grad_norm(float(cfg.max_grad_norm))
+                                # A lesson may ask for more room than the bridge
+                                # owns, never for less: the size budget is a
+                                # floor here too, or a plan that copies the
+                                # familiar flat 1.0 rebuilds the strangulation
+                                # the 0.440 plateau came from.
+                                clip_to = max(
+                                    recipe.max_grad_norm(fair_clip), fair_clip
+                                )
                                 trainable = recipe.param_groups(
                                     self._named_trainable_parameters(),
                                     rate,
@@ -3269,7 +3383,7 @@ class JitSynthesisSession:
                                     raise
                                 fault = f"{type(exc).__name__}: {exc}"
                                 rate = ceiling
-                                clip_to = float(cfg.max_grad_norm)
+                                clip_to = fair_clip
                                 trainable = params
                                 self._note(
                                     "the self-written lesson could not plan this pass, "
@@ -3280,7 +3394,7 @@ class JitSynthesisSession:
                                     self._recipe_row["plan_fallback"] = {
                                         "reason": fault,
                                         "rate": float(ceiling),
-                                        "max_grad_norm": float(cfg.max_grad_norm),
+                                        "max_grad_norm": float(fair_clip),
                                     }
                             else:
                                 if stats and self._recipe_row:
@@ -3327,29 +3441,16 @@ class JitSynthesisSession:
                         if len(diagnoses) < 96:
                             diagnoses.append(diagnosis)
                         if (
-                            not revised
-                            and str(diagnosis.get("status") or "")
+                            str(diagnosis.get("status") or "")
                             in distill_synth.REVISION_STATUSES
-                            and cfg.distill_mode_choice() == distill_synth.MODE_AUTO
-                        ):
-                            # The lesson itself reported trouble: hand the trace
-                            # back to the vessel once and rewrite the plan.  Only
-                            # once, because a lesson that keeps failing is a bad
-                            # lesson, not a schedule.
-                            revised = True
-                            setup_started = time.perf_counter()
-                            fresh, fresh_page = self.resolve_recipe_pair(
-                                ignore_cache=True,
-                                telemetry=self._bg_telemetry(history, diagnosis),
+                            and revise_lesson(
+                                str(diagnosis.get("status") or ""), diagnosis
                             )
-                            setup_sec += time.perf_counter() - setup_started
-                            if self._recipe_row:
-                                self._recipe_row["recipe_sec"] = round(setup_sec, 6)
-                            if fresh is not None and fresh is not recipe:
-                                recipe = fresh
-                                snapshot = fresh_page
-                                optimizer = None
-                                guard = None
+                        ):
+                            # The lesson itself reported trouble, and a fresh
+                            # page means fresh maths: start the stall watch over
+                            # so the new lesson gets its own patience window.
+                            flat_chunks = 0
                     cos_cond = probe.get("cos_cond")
                     cos_pooled = probe.get("cos_pooled")
                     cleared = (
@@ -3368,6 +3469,46 @@ class JitSynthesisSession:
                             f"cos_pooled={float(cos_pooled):.4f})"
                         )
                         if str(cfg.evolve_strategy) == STRATEGY_BACKGROUND:
+                            break
+                    # ---- stall watch: a wall is a wall, however much budget is left
+                    gained = (
+                        cos_cond is not None
+                        and float(cos_cond) > best_cos + DEFAULT_BG_STALL_EPS
+                    ) or (
+                        cos_pooled is not None
+                        and float(cos_pooled) > best_pooled + DEFAULT_BG_STALL_EPS
+                    )
+                    if cos_cond is not None:
+                        best_cos = max(best_cos, float(cos_cond))
+                    if cos_pooled is not None:
+                        best_pooled = max(best_pooled, float(cos_pooled))
+                    if gained or cleared:
+                        flat_chunks = 0
+                    else:
+                        flat_chunks += 1
+                    if flat_chunks >= DEFAULT_BG_STALL_CHUNKS and not cleared:
+                        cos_now = "n/a" if cos_cond is None else f"{float(cos_cond):.4f}"
+                        pooled_now = (
+                            "n/a" if cos_pooled is None else f"{float(cos_pooled):.4f}"
+                        )
+                        stuck = {
+                            "status": "stalled",
+                            "reason": (
+                                f"neither cosine gained "
+                                f"{DEFAULT_BG_STALL_EPS:g} across "
+                                f"{DEFAULT_BG_STALL_CHUNKS} chunks (cos_cond={cos_now}, "
+                                f"cos_pooled={pooled_now} at step "
+                                f"{int(row['steps'])})"
+                            ),
+                        }
+                        # A self-written lesson still has its one revision
+                        # unspent?  Ask for it before stepping off the clock --
+                        # the walk that is stuck may be the lesson's walk, not
+                        # the problem's.
+                        if revise_lesson("stalled", stuck):
+                            flat_chunks = 0
+                        else:
+                            note_state("stalled", stuck["reason"])
                             break
                 if self._bg_yield.is_set():
                     note_state(
@@ -4412,7 +4553,10 @@ __all__ = [
     "DEFAULT_BG_EVOLVE_MAX_STEPS",
     "DEFAULT_BG_EVOLVE_TARGET_COS",
     "DEFAULT_BG_EVOLVE_TARGET_POOLED",
+    "DEFAULT_BG_GRAD_CLIP_ROOT",
     "DEFAULT_BG_LEARN_RATE",
+    "DEFAULT_BG_STALL_CHUNKS",
+    "DEFAULT_BG_STALL_EPS",
     "DEFAULT_BOOTSTRAP_STEPS",
     "DEFAULT_BLEND_CURVE",
     "DEFAULT_CLIP_WEIGHT",

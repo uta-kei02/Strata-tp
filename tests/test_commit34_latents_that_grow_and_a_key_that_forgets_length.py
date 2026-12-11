@@ -267,8 +267,13 @@ class PlanCarriesItsPageTest(BackgroundTestCase):
         self.assertAlmostEqual(float(session._bg_learn_rate()),
                                float(fallback.get("rate") or 0.0), places=9,
                                msg="the built-in ceiling carried the pass")
-        self.assertAlmostEqual(float(session.config.max_grad_norm),
-                               float(fallback.get("max_grad_norm") or 0.0), places=9)
+        clip = float(fallback.get("max_grad_norm") or 0.0)
+        self.assertAlmostEqual(
+            float(session._bg_grad_clip(session.bank.trainable_parameters(session.train_keys))),
+            clip, places=9,
+            msg="the ceiling that carried the pass is the bridge's own budget")
+        self.assertGreaterEqual(clip, float(session.config.max_grad_norm),
+                                msg="a full bridge is never clipped tighter than it asked")
         notes = [str(item) for item in session.report()["notes"]]
         self.assertTrue(any("built-in rate" in item for item in notes), msg=str(notes))
 

@@ -735,7 +735,7 @@ def build_recipe_messages(
         blocks += [
             "",
             f"The previous lesson (round {int(round_index)}) was refused. Fix exactly this:",
-            "\n".join(f"- {note[:700]}" for note in notes[:12]),
+            "\n".join(f"- {_failure_tail(note, 700)}" for note in notes[:12]),
             "Return the whole corrected file again, in at most 140 lines.",
         ]
     return [
@@ -941,7 +941,59 @@ notes = io.StringIO()
 
 
 def check(name, ok, detail=""):
-    checks.append({"name": str(name), "ok": bool(ok), "detail": str(detail)[:500]})
+    checks.append({"name": str(name), "ok": bool(ok), "detail": brief(detail, 500)})
+
+
+emitted = []
+
+
+def brief(text, limit=500):
+    """Keep the *end* of a failure, because that is where the error signs itself.
+
+    A traceback cut from the front leaves a repair prompt holding nothing but the
+    ``Traceback (most recent call last):`` header -- which is what the real box
+    handed back to the vessel after a lesson raised.  The last lines carry
+    ``ErrorType: message``, and the frame above them points at the offending line
+    of the generated page, so those are what a reader needs.
+    """
+    text = str(text)
+    if "Traceback (most recent call last)" not in text:
+        return text[: int(limit)]
+    lines = [line for line in text.splitlines() if line.strip()]
+    tail = lines[-4:]
+    page = [line for line in lines if "distill_recipe.py" in line]
+    if page and not any("distill_recipe.py" in line for line in tail):
+        tail = [page[-1]] + tail
+    head = "Traceback (most recent call last): (frames trimmed)"
+    body = "\n".join(tail)
+    room = max(0, int(limit) - len(head) - 1)
+    if len(body) > room:
+        body = body[-room:] if room else ""
+    return head + (("\n" + body) if body else "")
+
+
+def emit():
+    """One verdict on stdout, however far this script got."""
+    if emitted:
+        return
+    emitted.append(True)
+    sys.stdout.write(json.dumps({
+        "ok": all(bool(row["ok"]) for row in checks) and bool(checks),
+        "checks": checks,
+        "history": list(globals().get("history") or []),
+        "plan": dict(globals().get("plan") or {}),
+        "init_stats": dict(globals().get("init_stats") or {}),
+        "recipe_stdout": notes.getvalue()[:400],
+    }, sort_keys=True))
+
+
+def crash(kind, value, tb):
+    """The grader itself broke: answer as a grader, never as a bare rc=1."""
+    check("harness", False, "".join(traceback.format_exception(kind, value, tb)))
+    emit()
+
+
+sys.excepthook = crash
 
 
 def call(fn, *args, **kwargs):
@@ -1113,6 +1165,7 @@ if ns is not None and torch is not None:
 
         extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": []}
         first = None
+        value = None
         try:
             pred_cond, pred_pooled = bank.forward(tap)
             first = call(ns["compute_distill_loss"], pred_cond, target_cond,
@@ -1273,15 +1326,7 @@ if ns is not None and torch is not None:
             check("diagnose_progress", status in spec["statuses"],
                   "status " + repr(status) + " must be one of " + ", ".join(spec["statuses"]))
 
-out = {
-    "ok": all(bool(row["ok"]) for row in checks) and bool(checks),
-    "checks": checks,
-    "history": history,
-    "plan": plan,
-    "init_stats": init_stats,
-    "recipe_stdout": notes.getvalue()[:400],
-}
-sys.stdout.write(json.dumps(out, sort_keys=True))
+emit()
 '''
 
 
@@ -1292,6 +1337,26 @@ def _harness_python(python: Optional[str] = None) -> str:
 def _src_root() -> str:
     """The ``src`` directory this package lives in, so a lesson may import it."""
     return str(Path(__file__).resolve().parent.parent)
+
+
+def _failure_tail(text: Any, limit: int = 600) -> str:
+    """One line out of a child's complaint, keeping the line that *names* the error.
+
+    Cut from the front a child traceback degenerates into its own header, and the
+    ``ErrorType: message`` pair the vessel has to repair against is the last thing
+    the child wrote.  Frames are dropped, the page's own line is kept when the
+    child can point at it.
+    """
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    if any("Traceback (most recent call last)" in line for line in lines):
+        tail = lines[-4:]
+        page = [line for line in lines if RECIPE_FILE in line]
+        if page and not any(RECIPE_FILE in line for line in tail):
+            tail = [page[-1]] + tail
+        lines = tail
+    return " | ".join(lines)[: int(limit)]
 
 
 def run_recipe_isolated_checks(
@@ -1403,12 +1468,12 @@ def run_recipe_isolated_checks(
         try:
             verdict = json.loads(stdout[stdout.index("{") : stdout.rindex("}") + 1])
         except (ValueError, json.JSONDecodeError):
-            brief = (completed.stderr or stdout or "").strip().replace("\n", " | ")
+            brief = _failure_tail(completed.stderr or stdout or "")
             return {
                 "ok": False,
                 "errors": [
                     "the isolated lesson gave no verdict "
-                    f"(returncode {completed.returncode}): {brief[:600]}"
+                    f"(returncode {completed.returncode}): {brief}"
                 ],
                 "checks": [],
                 "plan": {},
@@ -1434,7 +1499,7 @@ def run_recipe_isolated_checks(
             "recipe_stdout": str(verdict.get("recipe_stdout") or ""),
             "elapsed_sec": elapsed,
             "returncode": completed.returncode,
-            "stderr": (completed.stderr or "")[:800],
+            "stderr": _failure_tail(completed.stderr, 800),
         }
     finally:
         for item in (recipe_path, spec_path, harness_path):
