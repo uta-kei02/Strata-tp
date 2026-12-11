@@ -594,9 +594,18 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     self_row = dict(snapshot.get("self_expert") or {})
     target = dict(snapshot.get("target_model") or {})
 
-    def shape_of(key: str) -> List[int]:
+    def _frame_of(key: str) -> dict[str, int]:
+        """How a tensor is built, never how much of it the turn happened to feed.
+
+        ``h_pre`` / ``h_post`` are prompt-shaped: the same model, the same bridge
+        and the same slot count arrive at 102 tokens on one turn and 92 on the
+        next, and on the real box that alone threw a verified lesson out of cache.
+        Only the axis a recipe writes maths against -- the hidden width, plus the
+        rank that says whether it faces a sequence at all -- is fixed structure.
+        """
         row = dict((self_row if key in self_row else target).get(key) or {})
-        return [int(n) for n in (row.get("shape") or [])]
+        shape = [int(n) for n in (row.get("shape") or [])]
+        return {"ndim": len(shape), "width": shape[-1] if shape else 0}
 
     cond = dict(target.get("cond") or {})
     pooled = dict(target.get("pooled") or {})
@@ -608,8 +617,8 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             [row for row in list(self_row.get("experts") or []) if isinstance(row, Mapping)]
         ),
         "trainable": _trainable_structure(self_row.get("trainable")),
-        "h_pre_shape": shape_of("h_pre"),
-        "h_post_shape": shape_of("h_post"),
+        "h_pre_frame": _frame_of("h_pre"),
+        "h_post_frame": _frame_of("h_post"),
         "architecture": str(target.get("architecture") or ""),
         "checkpoint_fingerprint": str(target.get("fingerprint") or ""),
         "cond_shape": [int(n) for n in (cond.get("shape") or [])],
@@ -1602,19 +1611,34 @@ class RecipeHandle:
     the maths instead of the lesson.
     """
 
-    def __init__(self, hooks: Mapping[str, Callable[..., Any]], row: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        hooks: Mapping[str, Callable[..., Any]],
+        row: Mapping[str, Any],
+        snapshot: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         self._hooks = dict(hooks)
         self.row: dict[str, Any] = dict(row)
+        # the page this lesson was written and graded against.  A lesson reads
+        # its snapshot, and the learner asks for a plan from inside an optimiser
+        # setup where no page is in hand -- on the real box that empty dict was
+        # read as a missing surface, and a whole background pass died at step 0.
+        self._snapshot: dict[str, Any] = dict(snapshot or {})
         self._plan: dict[str, Any] | None = None
         self.notes: list[str] = []
 
     # ------------------------------------------------------------------- planning
     def plan(self, snapshot: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
-        """The hyper-parameter page, asked once and kept."""
+        """The hyper-parameter page, asked once and kept.
+
+        A page passed here wins; otherwise the lesson falls back to the page it
+        was graded against, which is the only page its answer was ever written
+        for.  Asking a lesson to plan from an empty dict is asking it to guess.
+        """
         if self._plan is not None:
             return self._plan
         try:
-            answer = self._hooks["plan_partial_opt"](dict(snapshot or {}))
+            answer = self._hooks["plan_partial_opt"](dict(snapshot or self._snapshot))
         except Exception as exc:
             raise DistillSynthError(f"plan_partial_opt raised {exc!r}") from exc
         if not isinstance(answer, dict):
@@ -1744,7 +1768,14 @@ class RecipeHandle:
         if not callable(hook):
             return {}
         try:
-            answer = hook(bank, list(slots), tap, target_cond, target_pooled, dict(snapshot or {}))
+            answer = hook(
+                bank,
+                list(slots),
+                tap,
+                target_cond,
+                target_pooled,
+                dict(snapshot or self._snapshot),
+            )
         except Exception as exc:
             self.notes.append(f"init_bridge_from_pair raised {exc!r}, starting unaligned")
             self.row["init_error"] = str(exc)[:300]
@@ -1805,7 +1836,7 @@ class RecipeHandle:
         """Ask the lesson how the run is going; an unusable answer means ``ok``."""
         try:
             row = self._hooks["diagnose_progress"](
-                [dict(entry) for entry in list(history)], dict(snapshot or {})
+                [dict(entry) for entry in list(history)], dict(snapshot or self._snapshot)
             )
         except Exception as exc:
             self.notes.append(f"diagnose_progress raised {exc!r}, assuming ok")
@@ -1905,6 +1936,7 @@ def solve_recipe(
                 "repair_rounds": 0,
                 "code_sha256": cached.get("code_sha256") or "",
             },
+            page,
         )
         row.update(
             {
@@ -1994,6 +2026,7 @@ def solve_recipe(
                     if isinstance(item, dict)
                 ],
             },
+            page,
         )
         row.update(
             {

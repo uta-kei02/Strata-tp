@@ -43,6 +43,8 @@ How to read a portrait -- general rules, no architecture named, no constant give
 - A cumulative diffusion table is one running product over every index of
   total_timesteps: never a single (1 - beta) per step, never a short run padded
   out to length at the end.
+- The decoder wants unscaled latents: divide by a factor between zero and one,
+  never multiply by it.
 - Where the portrait truly cannot settle a choice, take the plainest reading
   that keeps every shape consistent, and note it in one short comment.
 - Keep the file compact: 60-120 lines, the contract hooks only, no unused helper

@@ -31,6 +31,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import re
 import struct
@@ -205,6 +206,11 @@ VALUE_RANGES = ("tanh", "01")
 VAE_DOWN_FACTOR_MAX = 64
 #: The same bound for the number of planes handed to the backbone.
 IN_CHANNELS_MAX = 64
+#: A probe scaling factor that belongs to no checkpoint.  A portrait can leave
+#: the factor ambiguous, and one probe at the factor the file itself answered
+#: cannot tell "divide" from "ignore"; a second probe at a factor nobody could
+#: have memorised can, and it names no model while doing it.
+NORMALIZE_PROBE_SCALING = 0.25
 
 
 class AdapterSynthError(RuntimeError):
@@ -370,9 +376,10 @@ The file must contain exactly these top-level names and no import side effects:
 
   def normalize_latent_for_vae(latents, scaling_factor):
       # return the latents the VAE decoder expects, same shape, finite.
-      # Whether the decoder consumes latents * scaling_factor or
-      # latents / scaling_factor depends on this checkpoint; decide it from the
-      # portrait and say so in one line of code.
+      # The decoder consumes latents that are not in latent space yet, so with a
+      # scaling factor between zero and one this walk goes upward: the answer is
+      # larger than the input.  Which factor and which exact unscale belong to
+      # this checkpoint are yours to read out of the portrait.
 
 Rules: python 3 only; no string formatting of the answer; import at most
 math, typing, torch, numpy and xmoe_rw helpers; never use open, exec, eval,
@@ -967,6 +974,77 @@ def describe_geometry_problems(describe: Mapping[str, Any]) -> List[str]:
     return problems
 
 
+#: What a normaliser that shrinks instead of grows is told -- in words that name
+#: no model and quote no checkpoint's constant, so the repair round has to read
+#: the portrait again instead of copying an answer out of the complaint.
+NORMALIZE_DIRECTION_NOTE = (
+    "normalize_latent_for_vae must unscale (divide by scaling_factor when "
+    "0 < scaling_factor < 1), not multiply: the decoder is handed latents that "
+    "are still scaled, so with a factor below one the result must come out "
+    "larger than the input, never the same size or smaller"
+)
+
+
+def normalize_latent_direction_problems(scaling_factor: Any,
+                                        in_rms: Any,
+                                        out_rms: Any,
+                                        *,
+                                        strict: bool = True) -> List[str]:
+    """Refuse a normaliser that hands the decoder a smaller picture than it got.
+
+    Strictly model-free, like every other gate here: no architecture is named and
+    no scaling constant of any one checkpoint is quoted.  What it insists on is
+    the arithmetic a decoder is waiting at.  A latent produced by the backbone
+    still has to be walked *out* of the scaled space, so a factor below one makes
+    the answer larger -- a real adapter multiplied instead, kept every shape and
+    finiteness honest, and drew a flat grey field at a thousand pixels square.
+
+    ``strict`` marks the probe whose factor the file itself declared: there an
+    answer that changes nothing is as wrong as one that shrinks, because the file
+    just claimed a factor below one and then ignored it.  On a probe the file was
+    never asked about, an untouched copy stays allowed -- a portrait may truly
+    settle on a factor of one, and a gate must not invent a model to disagree.
+    """
+    try:
+        factor = float(scaling_factor)
+        before = float(in_rms)
+        after = float(out_rms)
+    except (TypeError, ValueError):
+        return []
+    if not (math.isfinite(factor) and math.isfinite(before) and math.isfinite(after)):
+        return []
+    if before <= 0.0 or not 0.0 < factor < 1.0:
+        return []
+    grown = (after > before) if strict else (after >= before)
+    return [] if grown else [NORMALIZE_DIRECTION_NOTE]
+
+
+def _rms_of(tensor: Any) -> float:
+    """Root mean square of a tensor, as one plain float."""
+    return float(torch.sqrt(torch.mean(tensor.to(torch.float32) ** 2)))
+
+
+def _normalize_direction_problems(hooks: Mapping[str, Any],
+                                  scaling_factor: float,
+                                  in_channels: int,
+                                  *,
+                                  strict: bool) -> List[str]:
+    """One unscale probe, measured the way the child measures it."""
+    normalize = hooks.get("normalize_latent_for_vae")
+    if not callable(normalize):
+        return []
+    latents = torch.randn(1, max(1, int(in_channels)), 4, 4, dtype=torch.float32)
+    answer = normalize(latents, float(scaling_factor))
+    if not hasattr(answer, "shape") or tuple(answer.shape) != tuple(latents.shape):
+        return []
+    plain = answer.to(torch.float32)
+    if not bool(torch.isfinite(plain).all()):
+        return []
+    return normalize_latent_direction_problems(
+        scaling_factor, _rms_of(latents), _rms_of(plain), strict=strict
+    )
+
+
 def cached_describe_complaint(path: str | Path,
                               header_summary: Optional[Mapping[str, Any]] = None) -> str:
     """Re-read a cached adapter's geometry, so an old misread is not immortal.
@@ -984,6 +1062,39 @@ def cached_describe_complaint(path: str | Path,
     except Exception:
         return ""
     return "; ".join(problem[:400] for problem in describe_geometry_problems(answer)[:3])
+
+
+def cached_normalize_complaint(path: str | Path,
+                               header_summary: Optional[Mapping[str, Any]] = None) -> str:
+    """Re-read a cached adapter's unscale, so an old multiply is not immortal.
+
+    The same bargain as :func:`cached_describe_complaint`: a probe that cannot run
+    raises no complaint, but a cached file that shrank the latents instead of
+    growing them loses its cache and pays for one repair round -- rather than
+    painting grey on every turn the fingerprint is alive.
+    """
+    try:
+        hooks = load_adapter_module(path)
+        describe_model = hooks.get("describe_model")
+        declared, planes = 1.0, 4
+        if callable(describe_model):
+            answer = describe_model(dict(header_summary or {}))
+            if isinstance(answer, Mapping):
+                try:
+                    declared = float(answer.get("vae_scaling_factor") or 1.0)
+                except (TypeError, ValueError):
+                    declared = 1.0
+                try:
+                    planes = int(answer.get("in_channels") or 4)
+                except (TypeError, ValueError):
+                    planes = 4
+        problems = _normalize_direction_problems(hooks, declared, planes, strict=True)
+        problems += _normalize_direction_problems(
+            hooks, NORMALIZE_PROBE_SCALING, planes, strict=False
+        )
+    except Exception:
+        return ""
+    return "; ".join(problem[:400] for problem in problems[:3])
 
 
 # --------------------------------------------------------------------------- #
@@ -1015,6 +1126,10 @@ def call(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def rms(tensor):
+    return float(torch.sqrt(torch.mean(tensor.to(torch.float32) ** 2)))
+
+
 try:
     import torch
 except Exception:
@@ -1034,6 +1149,14 @@ try:
 except Exception:
     grade_geometry = None
     check("geometry_grader", False, traceback.format_exc())
+
+try:
+    from xmoe_rw.adapter_synth import (
+        normalize_latent_direction_problems as grade_normalize,
+    )
+except Exception:
+    grade_normalize = None
+    check("normalize_grader", False, traceback.format_exc())
 
 ns = {"__name__": "xmoe_generated_adapter", "__file__": adapter_path}
 module = None
@@ -1215,6 +1338,7 @@ if module is not None:
                 scaling = float(scaling)
             except Exception:
                 scaling = 1.0
+            latents = None
             try:
                 latents = torch.randn(1, in_channels, 4, 4, dtype=torch.float32)
                 normed = call(ns["normalize_latent_for_vae"], latents, scaling)
@@ -1233,6 +1357,29 @@ if module is not None:
                 elif float(normed.abs().max()) == 0.0:
                     problems.append("the result is all zeros")
                 check("normalize_latents", not problems, "; ".join(problems))
+            # A shape that hangs together says nothing about direction.  The real
+            # box kept every shape honest here and still multiplied the latents
+            # down into grey, so the size of the answer is graded too -- once at
+            # the factor this file declared, once at a factor it never chose.
+            if (latents is not None and grade_normalize is not None
+                    and hasattr(normed, "shape")
+                    and tuple(normed.shape) == tuple(latents.shape)):
+                problems = []
+                if bool(torch.isfinite(normed.to(torch.float32)).all()):
+                    problems += list(grade_normalize(scaling, rms(latents), rms(normed)))
+                probe = None
+                try:
+                    probe = call(ns["normalize_latent_for_vae"], latents,
+                                 spec["normalize_probe_scaling"])
+                except Exception:
+                    check("normalize_latent_for_vae_probe", False, traceback.format_exc())
+                if (probe is not None and hasattr(probe, "shape")
+                        and tuple(probe.shape) == tuple(latents.shape)
+                        and bool(torch.isfinite(probe.to(torch.float32)).all())):
+                    problems += list(grade_normalize(spec["normalize_probe_scaling"],
+                                                     rms(latents), rms(probe),
+                                                     strict=False))
+                check("normalize_direction", not problems, "; ".join(problems[:3]))
 
 out = {
     "ok": bool(checks) and all(row["ok"] for row in checks),
@@ -1291,6 +1438,7 @@ def run_isolated_checks(
             "width": int(width),
             "height": int(height),
             "pooled_dim": int(pooled_dim),
+            "normalize_probe_scaling": float(NORMALIZE_PROBE_SCALING),
         }
         spec_path.write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
 
@@ -1745,6 +1893,7 @@ def solve_adapter(
         # round, not another ten turns of bad pictures.
         stale = cached_schedule_complaint(cached["path"], total_timesteps)
         misread = cached_describe_complaint(cached["path"], summary)
+        unshrunk = cached_normalize_complaint(cached["path"], summary)
         complaint = "; ".join(
             part
             for part in (
@@ -1753,6 +1902,10 @@ def solve_adapter(
                 else "",
                 ("the cached describe_model no longer passes the geometry gate: " + misread)
                 if misread
+                else "",
+                ("the cached normalize_latent_for_vae no longer passes the unscale "
+                 "gate: " + unshrunk)
+                if unshrunk
                 else "",
             )
             if part
@@ -1909,6 +2062,8 @@ __all__ = [
     "MODE_REQUIRE",
     "LLM_THINKING_BUDGET_ENV",
     "MODES",
+    "NORMALIZE_DIRECTION_NOTE",
+    "NORMALIZE_PROBE_SCALING",
     "OPTIONAL_HOOKS",
     "REQUIRED_DESCRIBE_KEYS",
     "REQUIRED_HOOKS",
@@ -1925,6 +2080,7 @@ __all__ = [
     "cache_paths",
     "checkpoint_fingerprint",
     "cached_describe_complaint",
+    "cached_normalize_complaint",
     "cached_schedule_complaint",
     "commit_adapter",
     "default_llm_fn",
@@ -1936,6 +2092,7 @@ __all__ = [
     "lint_source",
     "looks_truncated",
     "load_adapter_module",
+    "normalize_latent_direction_problems",
     "read_cached_adapter",
     "resolve_thinking_budget",
     "run_isolated_checks",

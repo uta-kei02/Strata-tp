@@ -2249,7 +2249,7 @@ class JitSynthesisSession:
                 target_pooled,
                 {
                     "snapshot": dict(recipe_snapshot or {}),
-                    "plan": recipe.plan(),
+                    "plan": recipe.plan(recipe_snapshot),
                     "stage": str(stage),
                     "step": int(step),
                 },
@@ -3207,6 +3207,10 @@ class JitSynthesisSession:
                 )
             recipe, snapshot = self.resolve_recipe_pair()
             setup_sec += time.perf_counter() - setup_started
+            # "require" means the operator asked for the self-written lesson and
+            # nothing else, so a lesson that cannot plan is reported as a failure;
+            # "auto" means the pass must mature whichever maths gets it there.
+            strict_setup = cfg.distill_mode_choice() == distill_synth.MODE_REQUIRE
             if self._recipe_row:
                 self._recipe_row["l2_wait"] = dict(held)
                 self._recipe_row["recipe_sec"] = round(setup_sec, 6)
@@ -3242,16 +3246,45 @@ class JitSynthesisSession:
                             # measured against, and it may split that rate per
                             # named surface -- the thing a hand-written loop
                             # never managed for a Perceiver beside a LoRA.
-                            rate = recipe.learn_rate(ceiling, ceiling=ceiling)
-                            clip_to = recipe.max_grad_norm(float(cfg.max_grad_norm))
-                            trainable = recipe.param_groups(
-                                self._named_trainable_parameters(),
-                                rate,
-                                recipe.weight_decay(0.0),
-                            )
-                            stats = self._recipe_align(recipe, snapshot)
-                            if stats and self._recipe_row:
-                                self._recipe_row["recipe_init"] = stats
+                            #
+                            # Planning is the lesson reading its snapshot, and a
+                            # self-written reader can look at the wrong shelf: on
+                            # the real box a plan that reached for a key the page
+                            # does carry in a different place raised KeyError and
+                            # the whole maturation died at step zero.  The lesson
+                            # is still a good *loss*, so outside strict mode the
+                            # plan alone is set aside and the built-in rate keeps
+                            # the pass running.
+                            try:
+                                rate = recipe.learn_rate(ceiling, ceiling=ceiling)
+                                clip_to = recipe.max_grad_norm(float(cfg.max_grad_norm))
+                                trainable = recipe.param_groups(
+                                    self._named_trainable_parameters(),
+                                    rate,
+                                    recipe.weight_decay(0.0),
+                                )
+                                stats = self._recipe_align(recipe, snapshot)
+                            except Exception as exc:
+                                if strict_setup:
+                                    raise
+                                fault = f"{type(exc).__name__}: {exc}"
+                                rate = ceiling
+                                clip_to = float(cfg.max_grad_norm)
+                                trainable = params
+                                self._note(
+                                    "the self-written lesson could not plan this pass, "
+                                    "so the built-in rate and grouping carried it: "
+                                    f"{fault}"
+                                )
+                                if self._recipe_row:
+                                    self._recipe_row["plan_fallback"] = {
+                                        "reason": fault,
+                                        "rate": float(ceiling),
+                                        "max_grad_norm": float(cfg.max_grad_norm),
+                                    }
+                            else:
+                                if stats and self._recipe_row:
+                                    self._recipe_row["recipe_init"] = stats
                         optimizer = torch.optim.Adam(trainable, lr=rate)
                         guard = JitGuard(
                             self.bank,
