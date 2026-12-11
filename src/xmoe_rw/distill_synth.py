@@ -127,6 +127,39 @@ PROBE_MAX_ELEMENTS = 1200000
 PROBE_SEED = 20261210
 
 
+#: Sizing the card a lesson will need, before it asks the engine for room.
+#: Nothing here is a fixed MiB figure for one model: the estimate comes from the
+#: trainable element count the snapshot already carries, times what the optimizer
+#: the *lesson itself* asked for really keeps per element (AdamW holds weights,
+#: grads and two moments, about 4x; SGD with momentum about 3x; bare SGD about
+#: 2x), plus the activations of the scene and a fragmentation margin.  The
+#: headroom is a band, not a constant: a 12 GB card carrying a 125B resident has
+#: no slack to spare, and a lesson that plans a 400 MiB request into 300 MiB of
+#: room gets OOM-killed instead of learning.
+BYTES_PER_ELEMENT = 4
+OPTIMIZER_STATE_MULTIPLIERS: Dict[str, float] = {
+    "adam": 4.0,
+    "adamw": 4.0,
+    "nadam": 4.0,
+    "adamax": 4.0,
+    "sgd_momentum": 3.0,
+    "momentum": 3.0,
+    "rmsprop": 3.0,
+    "adagrad": 3.0,
+    "sgd": 2.0,
+}
+DEFAULT_OPTIMIZER_MULTIPLIER = 4.0
+#: how much free room to leave beside the estimate, and the band it may live in
+VRAM_HEADROOM_MIB = 512.0
+VRAM_HEADROOM_FLOOR_MIB = 384.0
+VRAM_HEADROOM_CEIL_MIB = 8192.0
+#: allocator slack, and the pass count used when sizing a scene's activations
+VRAM_FRAGMENT_MARGIN = 0.10
+ACTIVATION_PASSES = 2
+ACTIVATION_FALLBACK_FRACTION = 0.25
+_BYTES_PER_MIB = 1024 * 1024
+
+
 class DistillSynthError(RuntimeError):
     """The loop could not produce, verify or load a distill recipe."""
 
@@ -630,6 +663,193 @@ def recipe_fingerprint(snapshot: Mapping[str, Any]) -> str:
     """A stable identity for the maths a recipe answers, not the data it saw."""
     blob = json.dumps(_structure_of(snapshot), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:FINGERPRINT_HEX]
+
+
+# --------------------------------------------------------------------------- #
+# 1b. sizing the card the lesson will run on
+# --------------------------------------------------------------------------- #
+def optimizer_state_multiplier(name: Any) -> float:
+    """How many bytes an optimizer keeps per trainable byte.
+
+    Adam and AdamW hold weights, grads and two moments -- about four times the
+    weights.  SGD with momentum drops one moment, bare SGD drops both.  The name
+    arrives from a self-written lesson, so it is folded to bare alphanumerics and
+    matched loosely: ``"AdamW"``, ``"torch.optim.AdamW"`` and ``"adam_w"`` all
+    read as the same four-byte-per-byte steward.
+    """
+    token = re.sub(r"[^a-z0-9]", "", str(name or "").strip().lower())
+    if not token:
+        return DEFAULT_OPTIMIZER_MULTIPLIER
+    exact = OPTIMIZER_STATE_MULTIPLIERS.get(token)
+    if exact is not None:
+        return float(exact)
+    for needle in ("rmsprop", "adagrad", "momentum"):
+        if needle in token:
+            return 3.0
+    if token == "sgd" or token.endswith("sgd"):
+        return 2.0
+    return DEFAULT_OPTIMIZER_MULTIPLIER
+
+
+def _element_count_of_shape(shape: Any) -> int:
+    """Elements behind a shape, spelled either as a list or as ``"128x2560"``.
+
+    A trainable template whose slots differ in shape spells every variant on one
+    line (``"1280x2048|2048x2560"``), and each variant is a real plane a card has
+    to hold -- so the alternatives are summed, never read as one broken number.
+    """
+    if isinstance(shape, str):
+        spelled = shape.strip().split("|")
+        if len(spelled) > 1:
+            return sum(_element_count_of_shape(part) for part in spelled)
+        pieces = [piece for piece in spelled[0].split("x") if piece]
+    elif isinstance(shape, Sequence):
+        pieces = list(shape)
+    else:
+        return 0
+    total = 1
+    for piece in pieces:
+        try:
+            side = int(piece)
+        except (TypeError, ValueError):
+            return 0
+        if side <= 0:
+            return 0
+        total *= side
+    return total
+
+
+def _parameter_elements(params: Any) -> int:
+    """Elements of live tensors, when the caller has them in hand."""
+    rows = list(params.values()) if isinstance(params, Mapping) else list(params or [])
+    total = 0
+    for param in rows:
+        numel = getattr(param, "numel", None)
+        if callable(numel):
+            try:
+                total += int(numel())
+                continue
+            except Exception:
+                pass
+        total += _element_count_of_shape(getattr(param, "shape", None))
+    return total
+
+
+def _trainable_elements(snapshot: Optional[Mapping[str, Any]]) -> int:
+    """Trainable elements the snapshot describes, with the slot axis counted in.
+
+    ``self_expert.trainable`` folds the slot axis into ``{}`` and reports how
+    many slots it folded, which is exactly the arithmetic a card needs: a surface
+    of 16 M elements behind 8 slots costs 8 times the memory, not once.
+    """
+    self_row = dict((snapshot or {}).get("self_expert") or {})
+    raw = self_row.get("trainable")
+    if isinstance(raw, Mapping):
+        groups = raw.get("groups")
+        body = groups if isinstance(groups, Mapping) else raw
+        total = 0
+        for row in body.values():
+            entry = dict(row or {})
+            try:
+                slots = max(1, int(entry.get("slots") or 1))
+            except (TypeError, ValueError):
+                slots = 1
+            per = 0
+            for shape_text in dict(entry.get("params") or {}).values():
+                per += _element_count_of_shape(shape_text)
+            total += slots * per
+        return total
+    if isinstance(raw, Sequence):
+        total = 0
+        for row in list(raw):
+            total += _element_count_of_shape(dict(row or {}).get("shape") or [])
+        return total
+    return 0
+
+
+def _activation_elements(snapshot: Optional[Mapping[str, Any]]) -> int:
+    """The scene that must sit on the card beside the weights."""
+    self_row = dict((snapshot or {}).get("self_expert") or {})
+    target = dict((snapshot or {}).get("target_model") or {})
+    total = 0
+    for row, keys in ((self_row, ("h_pre", "h_post")), (target, ("cond", "pooled"))):
+        for key in keys:
+            total += _element_count_of_shape(dict(row.get(key) or {}).get("shape") or [])
+    return total
+
+
+def estimate_vram_mib(
+    plan: Optional[Mapping[str, Any]] = None,
+    *,
+    snapshot: Optional[Mapping[str, Any]] = None,
+    params: Any = None,
+    headroom_mib: Optional[float] = None,
+) -> dict[str, Any]:
+    """Size the card a lesson needs, from the lesson's own plan -- and never raise.
+
+    Three facts the engine already holds decide the number: which optimizer the
+    lesson asked for, how many elements are trainable, and how large the scene it
+    grades is.  ``estimated_vram_mib`` is the honest footprint plus allocator
+    slack; ``target_free_mib`` is that plus the headroom the caller may pin (kept
+    inside a band, because a card that already carries a 125B model has none).
+    An empty snapshot still answers -- zero weights, headroom only -- because a
+    sizing miss must never take a learning pass down with it.
+    """
+    try:
+        plan_row = dict(plan or {})
+        optimizer = str(plan_row.get("optimizer") or "").strip().lower()
+        multiplier = optimizer_state_multiplier(optimizer)
+        if params is not None:
+            elements, basis = _parameter_elements(params), "params"
+        elif snapshot:
+            elements, basis = _trainable_elements(snapshot), "snapshot"
+        else:
+            elements, basis = 0, "unknown"
+        weights = float(elements) * BYTES_PER_ELEMENT / _BYTES_PER_MIB
+        state = max(0.0, multiplier - 1.0) * weights
+        scene = _activation_elements(snapshot)
+        if scene > 0:
+            passes = max(1, int(ACTIVATION_PASSES))
+            activations = float(scene) * BYTES_PER_ELEMENT * passes / _BYTES_PER_MIB
+        else:
+            activations = ACTIVATION_FALLBACK_FRACTION * (weights + state)
+        core = weights + state + activations
+        fragments = max(0.0, float(VRAM_FRAGMENT_MARGIN)) * core
+        estimated = core + fragments
+        asked = _finite_float(headroom_mib)
+        headroom = VRAM_HEADROOM_MIB if asked is None else asked
+        headroom = min(max(headroom, VRAM_HEADROOM_FLOOR_MIB), VRAM_HEADROOM_CEIL_MIB)
+        return {
+            "ok": True,
+            "optimizer": optimizer or "adam",
+            "state_multiplier": round(float(multiplier), 3),
+            "element_size": int(BYTES_PER_ELEMENT),
+            "trainable_elements": int(elements),
+            "basis": basis,
+            "weights_mib": round(weights, 3),
+            "optimizer_state_mib": round(state, 3),
+            "activations_mib": round(activations, 3),
+            "fragmentation_mib": round(fragments, 3),
+            "estimated_vram_mib": round(estimated, 3),
+            "headroom_mib": round(headroom, 3),
+            "target_free_mib": round(estimated + headroom, 3),
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "optimizer": "adam",
+            "state_multiplier": DEFAULT_OPTIMIZER_MULTIPLIER,
+            "element_size": int(BYTES_PER_ELEMENT),
+            "trainable_elements": 0,
+            "basis": "unknown",
+            "weights_mib": 0.0,
+            "optimizer_state_mib": 0.0,
+            "activations_mib": 0.0,
+            "fragmentation_mib": 0.0,
+            "estimated_vram_mib": 0.0,
+            "headroom_mib": float(VRAM_HEADROOM_MIB),
+            "target_free_mib": float(VRAM_HEADROOM_MIB),
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -1624,6 +1844,7 @@ def commit_recipe(
     snapshot_digest_value: str = "",
     architecture: str = "",
     checks: Optional[Sequence[Mapping[str, Any]]] = None,
+    vram: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Path]:
     """Publish a *verified* lesson plus the provenance a later reader can audit."""
     paths = cache_paths(state_dir, fingerprint)
@@ -1643,6 +1864,8 @@ def commit_recipe(
             for row in list(checks or [])
             if isinstance(row, dict)
         ],
+        # how big the card has to be for the maths this page asked for
+        "vram": dict(vram) if isinstance(vram, Mapping) else estimate_vram_mib(),
     }
     _atomic_write(paths["code"], code)
     _atomic_write(paths["meta"], json.dumps(meta, sort_keys=True, indent=2) + "\n")
@@ -1910,6 +2133,11 @@ class RecipeHandle:
                     )
                 clean[str(prefix)] = float(number)
             row["lr_scale"] = clean
+        # What the lesson's own page implies about the card: recorded here so a
+        # reader of meta.json, of a solve row or of a turn's log can see the size
+        # the code asked for *at the moment the code was written*, before any
+        # learner decided where to run.  Sizing never raises.
+        row["vram"] = estimate_vram_mib(row, snapshot=self._snapshot)
         self._plan = row
         return row
 
@@ -2096,6 +2324,21 @@ def _attempt_row(index: int, stage: str, errors: Sequence[str]) -> dict[str, Any
     }
 
 
+def _quiet_plan(handle: "RecipeHandle | None") -> dict[str, Any]:
+    """The page a lesson carries, or nothing at all.
+
+    A cache hit must stay cheap and safe; sizing the card reads the plan the
+    lesson already wrote, so a lesson whose planner throws still resolves and
+    simply reports a sizing it could not base on anything.
+    """
+    if handle is None:
+        return {}
+    try:
+        return dict(handle.plan() or {})
+    except Exception:
+        return {}
+
+
 def solve_recipe(
     snapshot: Mapping[str, Any],
     state_dir: str | Path,
@@ -2195,6 +2438,7 @@ def solve_recipe(
                 "path": cached["path"],
                 "code_sha256": cached.get("code_sha256") or "",
                 "repair_rounds": 0,
+                "vram": estimate_vram_mib(_quiet_plan(handle), snapshot=page),
             }
         )
         return {"handle": handle, "row": row}
@@ -2248,6 +2492,7 @@ def solve_recipe(
                 errors.insert(0, RECIPE_TRUNCATION_NOTE)
             row["attempts"].append(_attempt_row(attempt, "isolated", errors))
             continue
+        sizing = estimate_vram_mib(dict(verdict.get("plan") or {}), snapshot=page)
         paths = commit_recipe(
             state_dir,
             fingerprint,
@@ -2258,6 +2503,7 @@ def solve_recipe(
             snapshot_digest_value=recipe_fingerprint(page),
             architecture=str(target.get("architecture") or ""),
             checks=verdict.get("checks") or [],
+            vram=sizing,
         )
         handle = RecipeHandle(
             load_recipe_module(paths["code"], name_hint=fingerprint),
@@ -2287,6 +2533,7 @@ def solve_recipe(
                 "code_sha256": lint.get("code_sha256") or "",
                 "probe_history": verdict.get("history") or [],
                 "plan": verdict.get("plan") or {},
+                "vram": sizing,
             }
         )
         break
@@ -2302,6 +2549,9 @@ def solve_recipe(
 
 
 __all__ = [
+    "ACTIVATION_FALLBACK_FRACTION",
+    "ACTIVATION_PASSES",
+    "BYTES_PER_ELEMENT",
     "DEFAULT_LLM_MAX_TOKENS",
     "DEFAULT_LLM_TEMPERATURE",
     "DEFAULT_LLM_TIMEOUT_S",
@@ -2317,6 +2567,7 @@ __all__ = [
     "MODE_AUTO",
     "MODE_OFF",
     "MODE_REQUIRE",
+    "OPTIMIZER_STATE_MULTIPLIERS",
     "OPTIONAL_RECIPE_HOOKS",
     "PROBE_COND_RMS",
     "PROBE_CTX",
@@ -2341,6 +2592,10 @@ __all__ = [
     "SOURCE_BUILTIN",
     "SOURCE_CACHE",
     "SOURCE_SYNTHESIZED",
+    "VRAM_FRAGMENT_MARGIN",
+    "VRAM_HEADROOM_CEIL_MIB",
+    "VRAM_HEADROOM_FLOOR_MIB",
+    "VRAM_HEADROOM_MIB",
     "ZERO_PRED_GRAD_NOTE",
     "ZERO_PRED_SILENT_NOTE",
     "build_distill_snapshot",
@@ -2349,8 +2604,10 @@ __all__ = [
     "cache_paths",
     "cached_backward_complaint",
     "commit_recipe",
+    "estimate_vram_mib",
     "lint_recipe",
     "load_recipe_module",
+    "optimizer_state_multiplier",
     "probe_inputs",
     "read_cached_recipe",
     "recipe_fingerprint",
