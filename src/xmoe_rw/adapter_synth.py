@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import torch
 
 from . import llm_client
+from . import reading_guide
 from .loaders import sdxl_runtime as R
 from .loaders.safetensors_slice import read_safetensors_header
 
@@ -197,6 +198,13 @@ REQUIRED_HOOKS: Dict[str, int] = {
 OPTIONAL_HOOKS = ("load_unet", "load_vae")
 
 VALUE_RANGES = ("tanh", "01")
+
+#: The largest spatial downsample factor a self-written adapter may claim.  A
+#: real autoencoder halves resolution a handful of times, so anything above this
+#: is a misread rather than a discovery -- and the cap is a bound, not an answer.
+VAE_DOWN_FACTOR_MAX = 64
+#: The same bound for the number of planes handed to the backbone.
+IN_CHANNELS_MAX = 64
 
 
 class AdapterSynthError(RuntimeError):
@@ -393,6 +401,8 @@ def build_messages(
         portrait,
         "",
         CONTRACT,
+        "",
+        reading_guide.ADAPTER_READING_GUIDE,
     ]
     notes = [str(item).strip() for item in list(prior_errors or []) if str(item).strip()]
     if notes:
@@ -879,6 +889,103 @@ def cached_schedule_complaint(path: str | Path,
     return "; ".join(problem[:400] for problem in problems[:3])
 
 
+def is_power_of_two(value: Any) -> bool:
+    """True for 1, 2, 4 ... and nothing else.
+
+    A spatial stage count can only be a whole power of two, because each stage
+    halves (or doubles) a resolution grid.  A convolution span -- 1, 3, 5 -- is a
+    filter's reach, and reading one as a spatial factor is how a real box ended up
+    drawing ``skip resolution (171, 171) != hidden (172, 172)``.
+
+    A fraction is refused as well: ``2 ** num_down_stages`` counts stages, so a
+    value such as ``2.5`` is a misreading and not a power of two in disguise.
+    """
+    if isinstance(value, bool):
+        return False
+    try:
+        number = int(value)
+        whole = float(number) == float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return bool(whole) and 1 <= number <= VAE_DOWN_FACTOR_MAX and (number & (number - 1)) == 0
+
+
+def _whole_number(value: Any) -> bool:
+    """A real integer above zero: no bool, no float, no string dressed up."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def describe_geometry_problems(describe: Mapping[str, Any]) -> List[str]:
+    """Refuse a portrait read that cannot describe a tensor grid.
+
+    Strictly model-free, like every other grader here: no architecture is named
+    and no dimension of any one checkpoint is quoted, so a gate cannot quietly
+    become a hint.  What it does insist on is the arithmetic a portrait has to
+    land on:
+
+    * a spatial downsample factor is ``2 ** num_down_stages``, so an odd value --
+      the convolution kernel width a real adapter answered with -- is refused;
+    * the plane count comes from the backbone's first input layer, so it is a
+      small whole number, not a hidden width or a kernel axis;
+    * both conditioning widths are widths, i.e. integers above zero.
+
+    Empty means the numbers hang together.  It is not a claim that they are
+    right, which in the end only the draw can make.
+    """
+    if not isinstance(describe, Mapping):
+        return ["describe_model must return a dict"]
+    problems: List[str] = []
+
+    factor = describe.get("vae_down_factor")
+    if not is_power_of_two(factor):
+        problems.append(
+            f"vae_down_factor = {factor!r} must be a power-of-two spatial "
+            "downsampling factor, not a convolution kernel size: it has to be "
+            f"2 ** num_down_stages for a whole number of halving stages, from 1 up "
+            f"to {VAE_DOWN_FACTOR_MAX}. Count how often the autoencoder prefix "
+            "halves resolution instead of reading a kernel axis."
+        )
+
+    planes = describe.get("in_channels")
+    if not _whole_number(planes) or not 1 <= int(planes) <= IN_CHANNELS_MAX:
+        problems.append(
+            f"in_channels = {planes!r} must be a whole number of input planes from "
+            f"1 up to {IN_CHANNELS_MAX}: read it from shape[1] of the backbone's "
+            "first input conv or projection, never from a kernel axis or a width."
+        )
+
+    for key, where in (
+        ("ctx_dim", "the width a cross-attention key/value projection consumes"),
+        ("pooled_dim", "the width a pooled or auxiliary conditioning projection emits"),
+    ):
+        value = describe.get(key)
+        if not _whole_number(value):
+            problems.append(
+                f"{key} = {value!r} must be a whole width greater than zero, read "
+                f"from {where}."
+            )
+    return problems
+
+
+def cached_describe_complaint(path: str | Path,
+                              header_summary: Optional[Mapping[str, Any]] = None) -> str:
+    """Re-read a cached adapter's geometry, so an old misread is not immortal.
+
+    The same bargain as :func:`cached_schedule_complaint`: a probe that cannot run
+    is no complaint, but a cached file that now fails the gate loses its cache and
+    costs one repair round instead of a 500 on every turn.
+    """
+    try:
+        hooks = load_adapter_module(path)
+        describe_model = hooks.get("describe_model")
+        if not callable(describe_model):
+            return ""
+        answer = describe_model(dict(header_summary or {}))
+    except Exception:
+        return ""
+    return "; ".join(problem[:400] for problem in describe_geometry_problems(answer)[:3])
+
+
 # --------------------------------------------------------------------------- #
 # 3b. the dynamic gate: a separate interpreter, no CUDA, a timeout
 # --------------------------------------------------------------------------- #
@@ -921,6 +1028,12 @@ except Exception:
     grade_alpha_bar = None
     grade_step_invariance = None
     check("schedule_grader", False, traceback.format_exc())
+
+try:
+    from xmoe_rw.adapter_synth import describe_geometry_problems as grade_geometry
+except Exception:
+    grade_geometry = None
+    check("geometry_grader", False, traceback.format_exc())
 
 ns = {"__name__": "xmoe_generated_adapter", "__file__": adapter_path}
 module = None
@@ -973,6 +1086,18 @@ if module is not None:
                     if number != number or number in (float("inf"), float("-inf")):
                         bad.append(key + " must be finite, got " + repr(value))
             check("describe_keys", not bad, "; ".join(bad))
+            # a shape that cannot tile is not a style problem: it is a 500 on the
+            # real box, so the child refuses the reading here instead.
+            if grade_geometry is None:
+                check("describe_geometry", False, "the geometry grader could not be imported")
+            else:
+                try:
+                    misread = call(grade_geometry, describe)
+                except Exception:
+                    check("describe_geometry", False, traceback.format_exc())
+                else:
+                    check("describe_geometry", not misread,
+                          "; ".join(str(item) for item in list(misread)))
 
         try:
             try:
@@ -1412,6 +1537,12 @@ class AdapterHandle:
                 raise AdapterSynthError(f"describe_model raised {exc!r}") from exc
             if not isinstance(answer, dict):
                 raise AdapterSynthError("describe_model must return a dict")
+            problems = describe_geometry_problems(answer)
+            if problems:
+                raise AdapterSynthError(
+                    "describe_model read the portrait wrong: "
+                    + "; ".join(str(item)[:400] for item in problems[:3])
+                )
             self._describe = answer
         return dict(self._describe)
 
@@ -1613,10 +1744,23 @@ def solve_adapter(
         # cached file is re-graded here and dropped -- at the cost of one LLM
         # round, not another ten turns of bad pictures.
         stale = cached_schedule_complaint(cached["path"], total_timesteps)
-        if stale:
+        misread = cached_describe_complaint(cached["path"], summary)
+        complaint = "; ".join(
+            part
+            for part in (
+                ("the cached schedule no longer passes the decay gate: " + stale)
+                if stale
+                else "",
+                ("the cached describe_model no longer passes the geometry gate: " + misread)
+                if misread
+                else "",
+            )
+            if part
+        )
+        if complaint:
             cached = dict(cached)
             cached["ok"] = False
-            cached["reason"] = "the cached schedule no longer passes the decay gate: " + stale
+            cached["reason"] = complaint
     row["attempts"].append(
         _attempt_row(
             -1,
@@ -1780,11 +1924,14 @@ __all__ = [
     "cache_dir_for",
     "cache_paths",
     "checkpoint_fingerprint",
+    "cached_describe_complaint",
     "cached_schedule_complaint",
     "commit_adapter",
     "default_llm_fn",
+    "describe_geometry_problems",
     "extract_python_code",
     "inspect_checkpoint_summary",
+    "is_power_of_two",
     "lint_adapter",
     "lint_source",
     "looks_truncated",

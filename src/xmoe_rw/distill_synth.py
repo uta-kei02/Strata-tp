@@ -46,6 +46,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import torch
 
 from . import adapter_synth
+from . import reading_guide
 
 #: The contract every generated lesson must declare.  Bumping it means the
 #: runtime asks for new hooks; an old cache simply stops matching and is re-solved.
@@ -717,6 +718,8 @@ def build_recipe_messages(
         page,
         "",
         RECIPE_CONTRACT,
+        "",
+        reading_guide.DISTILL_READING_GUIDE,
     ]
     notes = [str(item).strip() for item in list(prior_errors or []) if str(item).strip()]
     if notes:

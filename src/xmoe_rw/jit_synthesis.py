@@ -1895,6 +1895,7 @@ class JitSynthesisSession:
         self._adapter_llm_fn = adapter_llm_fn
         self._adapter: adapter_synth.AdapterHandle | None = None
         self._adapter_solved = False
+        self._adapter_retried = False
         self._adapter_row: dict[str, Any] = {}
         self._distill_llm_fn = distill_llm_fn
         self._recipe: distill_synth.RecipeHandle | None = None
@@ -3859,7 +3860,65 @@ class JitSynthesisSession:
             "reason": str(diagnosis.get("reason") or ""),
         }
 
+    def _adapter_can_take_the_blame(self) -> bool:
+        """May this turn be drawn again without the adapter it just used?
+
+        Only a turn that actually drew through a self-written adapter, only in
+        ``"auto"``, and only once: a second attempt is not a second experiment.
+        Once the adapter has been stepped aside it stays aside for the session,
+        so the turns after the misread cost nothing and draw the built-in way.
+        """
+        if self._adapter_retried or self._adapter is None:
+            return False
+        return self.config.adapter_mode_choice() == adapter_synth.MODE_AUTO
+
     def render(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        seed: int | None = None,
+        out_png: str | None = None,
+    ) -> dict[str, Any]:
+        """Draw, and if the self-written adapter broke the draw, draw once more.
+
+        An adapter that cleared the AST gate, the child interpreter and every
+        re-grade can still misread something the header genuinely does not say --
+        the real box was handed a convolution kernel width for a spatial factor,
+        and the UNet then refused ``skip resolution (171, 171) != hidden
+        (172, 172)``.  In ``"auto"`` that is not the picture's problem: the vessel
+        promised a drawing, so the turn is retried once without the adapter and
+        the reason is written into ``notes`` and ``render["adapter"]`` where an
+        operator looks.  ``"require"`` asked for the adapter by name, so a wrong
+        adapter stays a failure; ``JitSynthesisError`` is this session refusing a
+        call, never the adapter, so it is never retried.
+        """
+        while True:
+            try:
+                return self._draw_turn(
+                    width, height=height, steps=steps, cfg_scale=cfg_scale,
+                    seed=seed, out_png=out_png,
+                )
+            except JitSynthesisError:
+                raise
+            except (ValueError, RuntimeError) as exc:
+                if not self._adapter_can_take_the_blame():
+                    raise
+                reason = f"{type(exc).__name__}: {exc}"
+                self._adapter_retried = True
+                self._adapter = None
+                row = self._adapter_row
+                row["used"] = False
+                row["source"] = adapter_synth.SOURCE_BUILTIN
+                row["error"] = reason[:600]
+                self._note(
+                    "the self-written adapter broke the draw ("
+                    + reason[:300]
+                    + "); this turn retries without it and draws the built-in way"
+                )
+
+    def _draw_turn(
         self,
         width: int | None = None,
         height: int | None = None,
@@ -4139,6 +4198,7 @@ class JitSynthesisSession:
                     "path",
                     "repair_rounds",
                     "architecture",
+                    "error",
                 )
             },
             "trace": {
