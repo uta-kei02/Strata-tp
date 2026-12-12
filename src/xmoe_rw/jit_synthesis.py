@@ -50,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -61,6 +62,7 @@ import torch.nn.functional as F
 
 from . import adapter_synth
 from . import distill_synth
+from . import eval_trace
 from . import llm_client
 from .cold_clone_rw import (
     DEFAULT_ANCHOR_DIM,
@@ -337,6 +339,69 @@ BG_PROMOTE_RETRY_WAIT_S = 0.4
 BG_RECIPE_PRESYNTH_CEILING_S = 600.0
 BG_RECIPE_PRESYNTH_POLL_S = 0.25
 
+#: Whether the vessel's own text encoder may stay at home.  The name reads like a
+#: switch that is turned *on*, and the meaning is deliberately inverted: nothing
+#: set means ``False``, i.e. from the second look at a domain the graduated expert
+#: drives the draw and the encoder is never mounted at all.  An operator who wants
+#: the plain encoder path -- the A/B half of "did the expert really beat the
+#: teacher at this very seed" -- sets it to ``1``, and the turn then reads the real
+#: encoder and draws from it.  Nothing here names a model: an encoder is whatever
+#: the checkpoint's own upstream branch is, image or audio alike.
+USE_DEFAULT_ENCODER_ENV = "XMOE_RW_USE_DEFAULT_ENCODER"
+#: How a walk decides it is finished.  ``threshold`` is the old contract: wait
+#: until both cosines clear the bar, and never ship an unproven expert.
+#: ``anytime`` is the anytime contract: when the clock or the arriving draw says
+#: stop, take the best weights the walk ever scored and ship from those, even at a
+#: cosine under the bar -- which is how a short window buys an expert instead of a
+#: refusal.  A walk that never got worth shipping still falls back to the teacher
+#: and says why.
+GRADUATION_MODE_ENV = "XMOE_RW_GRADUATION_MODE"
+GRADUATION_MODE_THRESHOLD = "threshold"
+GRADUATION_MODE_ANYTIME = "anytime"
+GRADUATION_MODES = (GRADUATION_MODE_THRESHOLD, GRADUATION_MODE_ANYTIME)
+#: Ship the very first picture of a domain from the expert: read the teacher's
+#: conditioning once, put the default encoder straight back down, and distill into
+#: whatever time the vessel still has before it asks for the draw.
+APPLY_FROM_FIRST_ENV = "XMOE_RW_APPLY_FROM_FIRST"
+#: Wall-clock ceiling on that pre-draw bootstrap.  ``0`` means ask the environment,
+#: and no answer means :data:`DEFAULT_APPLY_BUDGET_S` -- a window, not a licence to
+#: hold the card until the lesson is perfect.
+TIME_BUDGET_S_ENV = "XMOE_RW_TIME_BUDGET_S"
+DEFAULT_APPLY_BUDGET_S = 20.0
+#: why a walk stopped teaching and shipped what it had
+CUTOFF_GATED = "gated"
+CUTOFF_TIME_BUDGET = "time_budget"
+CUTOFF_RENDER_ARRIVED = "render_arrived"
+CUTOFF_STALLED = "stalled"
+CUTOFF_IDLE = "idle"
+CUTOFF_REASONS = (
+    CUTOFF_GATED,
+    CUTOFF_TIME_BUDGET,
+    CUTOFF_RENDER_ARRIVED,
+    CUTOFF_STALLED,
+    CUTOFF_IDLE,
+)
+#: The learner state a cutoff hands over at, so ``stalled`` and ``budget`` never
+#: silently read back as a plain ``idle`` with no reason attached.
+CUTOFF_BY_STATE = {
+    "gated": CUTOFF_GATED,
+    "max_steps": CUTOFF_TIME_BUDGET,
+    "budget": CUTOFF_TIME_BUDGET,
+    "stalled": CUTOFF_STALLED,
+    "yielded": CUTOFF_RENDER_ARRIVED,
+    "stopped": CUTOFF_RENDER_ARRIVED,
+}
+#: How borrowed banks are handed back to the tier.  ``empty`` means "remap the
+#: banks, but do not pour the old weights back" -- the engine refills the freed
+#: slots from whatever is hot now, which is what a turn that will never need those
+#: bytes again wants.  ``restore`` is the old behaviour and stays the default, so
+#: an engine or a caller that never opted in sees exactly the turn it saw before.
+#: A tier that does not know the word is answered by a plain promote.
+PROMOTE_MODE_ENV = "XMOE_RW_L2_PROMOTE_MODE"
+PROMOTE_MODE_RESTORE = "restore"
+PROMOTE_MODE_EMPTY = "empty"
+PROMOTE_MODES = (PROMOTE_MODE_RESTORE, PROMOTE_MODE_EMPTY)
+
 
 def _env_seconds(name: str, default: float, *, floor: float, ceiling: float) -> float:
     """Read one tunable from the environment, clamped and never raising."""
@@ -347,6 +412,22 @@ def _env_seconds(name: str, default: float, *, floor: float, ceiling: float) -> 
     if value != value:
         return default
     return max(floor, min(ceiling, value))
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Read one on/off switch from the environment without inventing an answer.
+
+    Only the ordinary spellings count.  Anything else -- a typo, a stray ``2``, an
+    empty string -- keeps the default, because a silently inverted switch is worse
+    than an ignored one: this one decides whether a picture is drawn by a learned
+    expert or by the checkpoint's own encoder.
+    """
+    raw = str(os.environ.get(name, "")).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
 
 
 class JitSynthesisError(RuntimeError):
@@ -1266,6 +1347,35 @@ def _bool_field(value: Any, name: str) -> bool:
     raise JitSynthesisError(f"{name} must be true or false, got {value!r}")
 
 
+def _tri_field(value: Any, name: str) -> "bool | None":
+    """Read one optional switch, where ``None`` means *ask the environment*.
+
+    A plain ``bool`` field cannot tell "the caller said false" from "nobody said
+    anything", and that difference decides whether an exported ``XMOE_RW_*`` knob
+    is honoured or silently stepped on by a request that always sends a default.
+    So these two switches are three-valued, exactly like the string knobs whose
+    empty value means *ask the environment*: an explicit answer wins in both
+    directions, and only a missing answer inherits.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw in ("", "auto", "none", "null"):
+            return None
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise JitSynthesisError(
+            f"{name} must be true, false, or null to ask the environment; "
+            f"got {value!r}"
+        )
+    return bool(value)
+
+
 def _coerce(name: str, value: Any, kind: str) -> Any:
     """Apply one ``_CONFIG_KINDS`` entry to one JSON value."""
     if value is None:
@@ -1357,6 +1467,11 @@ _CONFIG_KINDS: dict[str, str] = {
     "distill_mode": "str",
     "distill_max_repairs": "int",
     "fork_source_policy": "str",
+    "use_default_encoder": "bool?",
+    "graduation_mode": "str",
+    "apply_from_first": "bool?",
+    "time_budget_s": "float",
+    "promote_mode": "str",
 }
 
 
@@ -1468,6 +1583,31 @@ class JitSynthesisConfig:
     #: empty asks ``XMOE_RW_FORK_POLICY``; the answer defaults to the warm L2/L1
     #: experts that actually fired and falls back to the cold slots when none did
     fork_source_policy: str = ""
+    #: Leave the vessel's own text encoder in charge.  The name reads like a
+    #: switch turned *on*, and the meaning is deliberately inverted: no answer
+    #: at all (``None``) asks the environment and finally means
+    #: ``False``, i.e. from the second look at a domain the graduated expert
+    #: drives the draw and the encoder is never mounted at all.  ``True`` is the
+    #: A/B half -- the same seed drawn by the plain encoder -- and nothing here
+    #: names a model: an encoder is whatever the checkpoint's upstream branch is.
+    use_default_encoder: bool | None = None
+    #: How this turn decides it is finished.  ``""`` asks
+    #: ``XMOE_RW_GRADUATION_MODE`` and finally means ``threshold``, the old
+    #: contract of waiting for both cosines.  ``anytime`` ships the best weights
+    #: the walk ever scored once the clock or the arriving draw says stop.
+    graduation_mode: str = ""
+    #: Ship the very first picture of a domain from the expert: read the
+    #: teacher's conditioning once, put the default encoder straight back down,
+    #: and distill into whatever time the vessel still has before it draws.
+    apply_from_first: bool | None = None
+    #: Wall-clock ceiling on that pre-draw bootstrap.  ``0`` asks the
+    #: environment and finally means :data:`DEFAULT_APPLY_BUDGET_S` -- a window,
+    #: not a licence to hold the card until the lesson is perfect.
+    time_budget_s: float = 0.0
+    #: How borrowed banks go back to the tier.  ``empty`` remaps the banks
+    #: without pouring the old weights back so the engine refills them from
+    #: whatever is hot now; ``restore`` is the old behaviour and stays default.
+    promote_mode: str = ""
 
     def __post_init__(self) -> None:
         mode = str(self.adapter_mode or "").strip().lower()
@@ -1501,6 +1641,29 @@ class JitSynthesisConfig:
             except L2ForkPoolError as exc:
                 raise JitSynthesisError(str(exc)) from exc
         self.fork_source_policy = policy
+        graduation = str(self.graduation_mode or "").strip().lower()
+        if graduation and graduation not in GRADUATION_MODES:
+            raise JitSynthesisError(
+                f"graduation_mode must be one of {', '.join(GRADUATION_MODES)}, or "
+                f"empty to ask {GRADUATION_MODE_ENV}; got {self.graduation_mode!r}"
+            )
+        self.graduation_mode = graduation
+        handback = str(self.promote_mode or "").strip().lower()
+        if handback and handback not in PROMOTE_MODES:
+            raise JitSynthesisError(
+                f"promote_mode must be one of {', '.join(PROMOTE_MODES)}, or empty "
+                f"to ask {PROMOTE_MODE_ENV}; got {self.promote_mode!r}"
+            )
+        self.promote_mode = handback
+        self.use_default_encoder = _tri_field(
+            self.use_default_encoder, "use_default_encoder"
+        )
+        self.apply_from_first = _tri_field(self.apply_from_first, "apply_from_first")
+        if float(self.time_budget_s) < 0.0:
+            raise JitSynthesisError(
+                f"time_budget_s may not be negative, got {self.time_budget_s}"
+            )
+        self.time_budget_s = float(self.time_budget_s)
         if self.pooled_dim != int(R.POOLED_DIM):
             raise JitSynthesisError(
                 f"pooled conditioning must be {R.POOLED_DIM} wide (the UNet ADM input is "
@@ -1692,6 +1855,82 @@ class JitSynthesisConfig:
                 + f", got {device!r}"
             )
         return device
+
+    def use_default_encoder_choice(self) -> bool:
+        """Whether the checkpoint's own encoder drives this turn.
+
+        Deliberately inverted, and inherited from the environment only when the
+        field says nothing: an unset field asks ``XMOE_RW_USE_DEFAULT_ENCODER``.
+        ``None`` -- nobody said anything -- asks ``XMOE_RW_USE_DEFAULT_ENCODER``
+        and finally means ``False``: the ambitious reading, "let the learned
+        expert take over once it has earned it".  ``True`` is the honest control
+        leg, "ignore the expert and read the encoder", which is what lets the
+        very same seed be drawn both ways.  An explicit ``False`` is an answer,
+        not an absence: it outranks the environment, so a mother vessel that
+        really means "expert please" can say so even under an exported ``=1``.
+        """
+        if self.use_default_encoder is None:
+            return _env_flag(USE_DEFAULT_ENCODER_ENV, False)
+        return bool(self.use_default_encoder)
+
+    def graduation_mode_choice(self) -> str:
+        """How this walk decides it is finished: field, else environment.
+
+        The same contract as :meth:`adapter_mode_choice`.  The default stays
+        ``threshold`` so an install that never opted in refuses to ship an
+        unproven expert, exactly as it always did; ``anytime`` is the window
+        that buys an expert out of a short turn instead of a refusal.
+        """
+        mode = str(self.graduation_mode or "").strip().lower()
+        if not mode:
+            mode = str(os.environ.get(GRADUATION_MODE_ENV, "")).strip().lower()
+        mode = mode or GRADUATION_MODE_THRESHOLD
+        if mode not in GRADUATION_MODES:
+            raise JitSynthesisError(
+                f"{GRADUATION_MODE_ENV} must be one of "
+                + ", ".join(GRADUATION_MODES)
+                + f", got {mode!r}"
+            )
+        return mode
+
+    def apply_from_first_choice(self) -> bool:
+        """Ship the first picture of a domain from the expert.
+
+        ``None`` asks ``XMOE_RW_APPLY_FROM_FIRST`` and finally means off: the
+        teacher still teaches the first draw unless someone asks for the
+        expert's own hand at it.  An explicit ``False`` is an answer and beats
+        the environment in that direction too, which is what keeps a request
+        that says "teacher" from being out-voted by a stray shell export.
+        """
+        if self.apply_from_first is None:
+            return _env_flag(APPLY_FROM_FIRST_ENV, False)
+        return bool(self.apply_from_first)
+
+    def promote_mode_choice(self) -> str:
+        """How borrowed banks are handed back: field, else environment.
+
+        ``restore`` is the answer when nothing was said, so a caller that never
+        heard of ``empty`` gets the byte-for-byte round trip it always got.
+        """
+        mode = str(self.promote_mode or "").strip().lower()
+        if not mode:
+            mode = str(os.environ.get(PROMOTE_MODE_ENV, "")).strip().lower()
+        mode = mode or PROMOTE_MODE_RESTORE
+        if mode not in PROMOTE_MODES:
+            raise JitSynthesisError(
+                f"{PROMOTE_MODE_ENV} must be one of "
+                + ", ".join(PROMOTE_MODES)
+                + f", got {mode!r}"
+            )
+        return mode
+
+    def apply_budget_s(self) -> float:
+        """The window a pre-draw bootstrap may take: field, else environment."""
+        budget = float(self.time_budget_s or 0.0)
+        if budget > 0.0:
+            return budget
+        return _env_seconds(TIME_BUDGET_S_ENV, DEFAULT_APPLY_BUDGET_S,
+                            floor=0.0, ceiling=600.0)
 
     def teacher_kwargs_resolved(self) -> dict[str, Any]:
         """Teacher kwargs with the seed defaulted from the turn seed."""
@@ -1981,7 +2220,31 @@ def _blank_card() -> dict[str, Any]:
         "l2_wait": {},
         "owe_back": False,
         "promote_attempts": 0,
+        # which word this pass asked the tier to hand the banks back with, and
+        # whether the tier did not know it and took the plain promote instead
+        "promote_mode": "",
+        "promote_fallback": False,
     }
+
+
+#: The one line a stage transition leaves behind on stderr.  The mother vessel
+#: relays it verbatim as its own ``[strata] jit:`` line, so the shape is fixed
+#: in one place -- :mod:`xmoe_rw.eval_trace` -- rather than guessed at by
+#: whoever reads it: flat ``key=value``, ASCII, numbers and base names only,
+#: never a path, never a prompt.  Anything that watches the same walk from a
+#: second seat (a connection solver, a future worker) prints the same shape.
+PROGRESS_PREFIX = eval_trace.PROGRESS_PREFIX
+PROGRESS_BARE_CHARS = eval_trace.PROGRESS_BARE_CHARS
+
+
+def _progress_value(value: Any) -> str:
+    """Render one progress value; see :func:`xmoe_rw.eval_trace.progress_value`."""
+    return eval_trace.progress_value(value)
+
+
+def _progress_line(row: "Mapping[str, Any]", *, prefix: str = PROGRESS_PREFIX) -> str:
+    """One flat ``key=value`` line; see :func:`xmoe_rw.eval_trace.progress_line`."""
+    return eval_trace.progress_line(row, prefix=prefix)
 
 
 def _card_telemetry(card: "Mapping[str, Any]") -> dict[str, Any]:
@@ -2001,6 +2264,10 @@ def _card_telemetry(card: "Mapping[str, Any]") -> dict[str, Any]:
         # plan worked the shortfall out to, and what it decided to do about them
         "k_demote": card.get("k_demote"),
         "room_decision": str(card.get("room_decision") or ""),
+        # how the banks were promised back and whether the tier understood the
+        # word: ``empty`` leaves the slots ownerless for the tier to refill
+        "l2_promote_mode": str(card.get("promote_mode") or ""),
+        "l2_promote_fallback": bool(card.get("promote_fallback")),
     }
 
 
@@ -2336,6 +2603,18 @@ def _blank_bg_row() -> dict[str, Any]:
         "room_decision": "",
         "fork_id": "",
         "gated": False,
+        # how this walk decided it was finished, and what it shipped when it did.
+        # ``anytime`` walks stop at a clock or an arriving draw and hand over the
+        # best weights they ever scored, which is why the best pair and the reason
+        # for stopping are reported even when the bar was never cleared.
+        "graduation_mode": "",
+        "applied_from_first": False,
+        "encoder_skipped": False,
+        "cutoff_reason": "",
+        "best_cos_at_cutoff": None,
+        "best_pooled_at_cutoff": None,
+        "train_elapsed_s": None,
+        "gated_anytime": False,
     }
 
 
@@ -2371,6 +2650,7 @@ class JitSynthesisSession:
         vae_loader: Callable[..., Any] | None = None,
         adapter_llm_fn: Callable[[Sequence[Mapping[str, str]]], str] | None = None,
         distill_llm_fn: Callable[[Sequence[Mapping[str, str]]], str] | None = None,
+        progress_sink: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> None:
         base = (
             config
@@ -2416,6 +2696,11 @@ class JitSynthesisSession:
         self.pool = self._open_pool()
         self.fork_id = ""
         self.warm_from = ""
+        # what the seed pass cost and how many pairs it landed, and whether the
+        # default encoder was named into the turn at all
+        self.seed_sec = 0.0
+        self.seed_pairs = 0
+        self._default_encoder_forced = False
         self.fork_sim: float | None = None
         #: what decided this turn's mode: the replay buffer, or a graduated fork
         self.decision_source = "replay"
@@ -2522,11 +2807,90 @@ class JitSynthesisSession:
         #: decided which of them a fork may be grown from
         self.warm_experts: list[Any] = []
         self.fork_policy = ""
+        #: a listener for stage transitions.  The worker forwards these onto its
+        #: NDJSON channel as ``{"event": "progress", ...}``, which is how a seed
+        #: being taken shows up while the mother vessel is still thinking.  A
+        #: sink that raises is noticed once and dropped: telemetry may describe a
+        #: failure, it may never cause one.
+        self._progress_sink = progress_sink
+        #: one clock for the whole turn, so the log line and the paper trail agree
+        #: about how far into the turn any given event was written
+        self._turn_clock = time.perf_counter()
+        self._trace = self._open_trace()
+        #: the best weights a walk ever scored, copied to the host the moment they
+        #: beat their own record -- an anytime cutoff ships from these without
+        #: touching the card again, and a walk that never improved ships nothing
+        self._bg_best: dict[str, Any] = {}
+        #: whether this turn shipped its very first picture from the expert, the
+        #: reason the teaching stopped, and the host-side retrieval numbers
+        self._apply_row: dict[str, Any] = {}
+        self._cutoff_reason = ""
+        self._eval_row: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ plumbing
     def _note(self, text: str) -> None:
         if text and text not in self.notes:
             self.notes.append(text)
+
+    def _open_trace(self) -> eval_trace.EvalTracer | None:
+        """Open this turn's paper trail, or ``None`` when there is no state dir."""
+        if self.state_dir is None:
+            return None
+        try:
+            return eval_trace.EvalTracer(self.state_dir)
+        except Exception:  # pragma: no cover - a paper trail never breaks a run
+            return None
+
+    def _elapsed_s(self) -> float:
+        """Seconds since this session opened, to the microsecond."""
+        return max(0.0, round(time.perf_counter() - self._turn_clock, 6))
+
+    def _progress(
+        self,
+        phase: str,
+        event: str,
+        *,
+        fields: "Mapping[str, Any] | None" = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Announce one transition three ways, and never fail for it.
+
+        A stage boundary is the only thing an operator can watch while a turn is
+        in flight, so it goes out as one flat stderr line, one ``progress`` row on
+        the worker's NDJSON channel, and one line of ``eval_trace.jsonl``.  The
+        payload passes through :func:`xmoe_rw.eval_trace.sanitize_row` first: a
+        path, a prompt, or a non-ASCII blob is dropped there rather than printed,
+        which is what keeps the paper trail publishable.  Nothing here raises --
+        a dead sink or a read-only state dir costs the announcement, not the
+        picture.
+        """
+        given = dict(fields or {})
+        given.update(extra)
+        clean, _dropped = eval_trace.sanitize_row(given)
+        row: dict[str, Any] = {
+            "event": "progress",
+            "phase": str(phase or "")[:32],
+            "kind": str(event or "")[:32],
+            "elapsed_s": self._elapsed_s(),
+        }
+        row.update(clean)
+        try:
+            sys.stderr.write(_progress_line(row) + "\n")
+            sys.stderr.flush()
+        except Exception:  # pragma: no cover - a closed stderr must not stop a run
+            pass
+        sink = self._progress_sink
+        if sink is not None:
+            try:
+                sink(dict(row))
+            except Exception:  # pragma: no cover - the channel is not the lesson
+                self._note("progress sink failed; telemetry continued on stderr")
+        if self._trace is not None:
+            try:
+                self._trace.event(str(event or phase or "event"), row)
+            except Exception:  # pragma: no cover - paper never breaks a run
+                pass
+        return row
 
     def _open_bank(self) -> ColdExpertCloneBank:
         """Reuse the saved RW bank when it still fits this request."""
@@ -3329,7 +3693,8 @@ class JitSynthesisSession:
                         f"fork {gated.fork_id} is gated_active at cosine "
                         f"{float(sim):.4f}, so phase A and CLIP are both skipped"
                     )
-        if self.mode == MODE_DIRECT:
+        forced_encoder = bool(cfg.use_default_encoder_choice())
+        if self.mode == MODE_DIRECT and not forced_encoder:
             self.clip_skipped = True
             self.stage = STAGE_PRE_DONE
             self.teacher_blend, self.blend_gate = blend_for_turn(
@@ -3342,7 +3707,27 @@ class JitSynthesisSession:
                 blend_high=cfg.blend_high,
             )
             self._note("scene already known and the last distill cleared the bar: phase A skipped")
+            self._progress(
+                "pre_evolve",
+                "encoder_skipped",
+                fields={
+                    "fork_id": self.fork_id,
+                    "mode": self.mode,
+                    "turn": int(self.turn_index),
+                    "cos_cond": self.eval_cos,
+                    "cos_pooled": self.eval_cos_pooled,
+                },
+            )
             return self.report()
+        if forced_encoder:
+            # The flag reads inverted on purpose: asking for the default encoder
+            # on a scene the bridge already knows puts the teacher back on the
+            # card, which is the control half of the same-seed A/B run.
+            self._default_encoder_forced = True
+            self._note(
+                "the default encoder was asked for by name: this turn draws on the "
+                "teacher even where a graduated fork would have skipped it"
+            )
         steps = int(cfg.bootstrap_steps if self.mode == MODE_BOOTSTRAP else cfg.evolve_steps)
         self.teacher = self._teacher_factory()
         self.teacher_backend = str(getattr(self.teacher, "backend", cfg.teacher))
@@ -3353,7 +3738,24 @@ class JitSynthesisSession:
         self.clip_tensors_read = int(getattr(self.teacher, "tensors_read", 0) or 0)
         self.n_clip_in_checkpoint = int(getattr(self.teacher, "n_clip_tensors", 0) or 0)
         with self._lock:
+            seed_started = time.perf_counter()
             self._pre_pairs = self._build_pairs(bootstrap_prompts)
+            self.seed_sec = round(time.perf_counter() - seed_started, 6)
+            self.seed_pairs = len(self._pre_pairs)
+            self._progress(
+                "seed",
+                "collected" if self._pre_pairs else "empty",
+                fields={
+                    "pairs": int(self.seed_pairs),
+                    "seed_sec": float(self.seed_sec),
+                    "mode": self.mode,
+                    "fork_id": self.fork_id,
+                    "seeded_from": str(self.warm_from or ""),
+                    "warm_experts": len(self.warm_experts),
+                    "teacher_backend": self.teacher_backend,
+                    "strategy": str(cfg.evolve_strategy),
+                },
+            )
             if background and pool_ready:
                 # Teach afterwards, ship now.  The teacher's own conditioning for
                 # this scene (and every bootstrap variation) is parked here so the
@@ -3561,6 +3963,13 @@ class JitSynthesisSession:
             )
         cfg = self.config
         background_strategy = str(cfg.evolve_strategy) != STRATEGY_INLINE
+        try:
+            apply_first = bool(cfg.apply_from_first_choice())
+            forced_default_encoder = bool(cfg.use_default_encoder_choice())
+        except Exception as exc:  # pragma: no cover - a bad knob must not bite
+            self._note(f"apply settings unreadable: {type(exc).__name__}: {exc}")
+            apply_first = False
+            forced_default_encoder = False
         if self._thread is not None:
             self._cancel.set()
             self._thread.join(timeout=JOIN_TIMEOUT_S)
@@ -3628,10 +4037,32 @@ class JitSynthesisSession:
             blend_low=cfg.blend_low,
             blend_high=cfg.blend_high,
         )
+        if forced_default_encoder:
+            # The control half of the A/B pair: every step the bridge took still
+            # counts, but the picture is drawn through the default encoder.
+            self.teacher_blend = 1.0
+            self.blend_gate["forced_by_default_encoder"] = True
+            self.blend_gate["blend"] = 1.0
+        if apply_first and self.teacher_target is not None:
+            # Seed in hand, CLIP gone: the walk that follows is the writing
+            # window, and whatever it scores by the deadline is what picture one
+            # draws with.  A floor it cannot clear is reported, not hidden.
+            self._apply_row = self.bootstrap_apply(reason=CUTOFF_RENDER_ARRIVED)
+            if bool(self._apply_row.get("applied")):
+                self.teacher_blend = 0.0
+                self.blend_gate["applied_from_first"] = True
+                self.blend_gate["blend"] = 0.0
+            else:
+                self.teacher_blend = 1.0
+                self.blend_gate["applied_from_first"] = False
+                self.blend_gate["apply_refused"] = str(
+                    self._apply_row.get("reason") or ""
+                )
         if (
             background_strategy
             and self.teacher_target is not None
             and not self._fork_is_gated()
+            and not bool(self._apply_row.get("applied"))
         ):
             # Draw one is plain CLIP, not an approximation of it:
             # ``norm_preserving_blend`` returns the teacher untouched at ratio
@@ -3651,6 +4082,209 @@ class JitSynthesisSession:
         self.stage = STAGE_FINISHED
         self.stage_a2_sec = round(time.perf_counter() - a2_started, 6)
         return self.report()
+
+    def bootstrap_apply(
+        self,
+        *,
+        budget_s: "float | None" = None,
+        reason: str = CUTOFF_RENDER_ARRIVED,
+    ) -> dict[str, Any]:
+        """Teach a bounded window now and ship what it scored, for picture one.
+
+        The historic contract is that picture one always ships on the teacher and
+        the fork matures behind the render.  ``apply_from_first`` changes only the
+        order of one thing: the seed conditioning is taken, the default encoder is
+        released immediately, and the walk that follows happens *before* the first
+        draw -- inside the think and writing window the vessel was going to spend
+        anyway.  Whatever is the best walk when the clock or the draw arrives is
+        what the first picture is conditioned with, at ``teacher_blend = 0.0``.
+
+        A walk that cannot reach :attr:`JitSynthesisConfig.blend_low` is refused
+        and reported rather than hidden: the turn then draws on the teacher exactly
+        as it did before, and ``reason`` says which floor it missed.  The
+        inverted ``use_default_encoder`` flag refuses on principle, which is the
+        control half of the same-seed A/B comparison.
+
+        The walk is chunked with one shared Adam and one guard, the same rule the
+        background learner follows: a fresh optimizer at every chunk edge forgets
+        its moments and oscillates instead of climbing.
+        """
+        cfg = self.config
+        row: dict[str, Any] = {
+            "applied": False,
+            "teacher_blend": 1.0,
+            "cos_cond": None,
+            "cos_pooled": None,
+            "encoder_skipped": False,
+            "cutoff_reason": str(reason),
+            "elapsed_s": 0.0,
+            "steps": 0,
+            "best_cos_at_cutoff": None,
+            "best_pooled_at_cutoff": None,
+            "reason": "",
+        }
+        pairs = list(self._bg_pairs) or list(self._pre_pairs)
+        if self.teacher_target is None or not pairs:
+            row["reason"] = "no teacher conditioning exists to distil against"
+            return row
+        if bool(cfg.use_default_encoder_choice()):
+            row["reason"] = "the default encoder was asked for by name"
+            row["teacher_blend"] = 1.0
+            self._progress("apply", "refused", fields=dict(row))
+            return row
+        if self._fork_is_gated():
+            row.update(
+                applied=True,
+                teacher_blend=0.0,
+                encoder_skipped=True,
+                cutoff_reason=CUTOFF_GATED,
+                reason="this fork had already graduated",
+                cos_cond=self.eval_cos,
+                cos_pooled=self.eval_cos_pooled,
+            )
+            self._apply_row = dict(row)
+            return row
+        budget = float(budget_s) if budget_s else float(cfg.apply_budget_s())
+        if budget <= 0.0:
+            row["reason"] = "the apply window was asked to be zero seconds"
+            return row
+        params = list(self.bank.trainable_parameters(self.train_keys))
+        if not params:
+            row["reason"] = "nothing trainable for this turn"
+            return row
+        # CLIP off the card before the walk, not after: the window is the walk,
+        # and an encoder parked on the card is room the bridge cannot use.
+        if self.teacher is not None:
+            self._release_teacher()
+        with self._lock:
+            optimizer = self._bg_optimizer
+            guard = self._bg_guard
+            if optimizer is None or not self._optimizer_sees(optimizer, params):
+                optimizer = torch.optim.Adam(params, lr=self._bg_learn_rate())
+                guard = JitGuard(
+                    self.bank,
+                    optimizer,
+                    max_grad_norm=self._bg_grad_clip(params),
+                )
+                self._bg_optimizer = optimizer
+                self._bg_guard = guard
+        target = min(
+            float(cfg.bg_evolve_target_cos), float(cfg.bg_evolve_target_pooled)
+        )
+        opened = time.perf_counter()
+        flat = 0
+        state = str(reason or CUTOFF_RENDER_ARRIVED)
+        while True:
+            remaining = budget - (time.perf_counter() - opened)
+            if remaining <= 0.0:
+                state = CUTOFF_TIME_BUDGET
+                break
+            try:
+                rows = self._train(
+                    BG_CHUNK_STEPS,
+                    pairs,
+                    stage="background",
+                    h_post=self.h_post,
+                    budget_s=remaining,
+                    optimizer=optimizer,
+                    guard=guard,
+                )
+            except Exception as exc:  # pragma: no cover - the walk must not bite
+                self._note(
+                    f"the apply window walk stopped: {type(exc).__name__}: {exc}"
+                )
+                row["reason"] = f"{type(exc).__name__}: {exc}"
+                state = CUTOFF_STALLED
+                break
+            row["steps"] = int(row["steps"]) + len(rows)
+            with torch.no_grad():
+                probe = dict(self._probe_quality() or {})
+            quality = probe.get("quality")
+            held = (self._bg_best.get("probe") or {}).get("quality")
+            moved = quality is not None and (
+                held is None or float(quality) > float(held)
+            )
+            self._bg_note_best(probe, steps=int(row["steps"]))
+            cleared = (
+                quality is not None
+                and float(quality) >= float(target)
+            )
+            self._progress(
+                "apply",
+                "chunk",
+                fields={
+                    "step": int(row["steps"]),
+                    "loss": probe.get("loss"),
+                    "cos_cond": probe.get("cos_cond"),
+                    "cos_pooled": probe.get("cos_pooled"),
+                    "budget_left_s": round(
+                        max(0.0, budget - (time.perf_counter() - opened)), 6
+                    ),
+                },
+            )
+            if cleared:
+                state = CUTOFF_GATED
+                break
+            flat = 0 if (cleared or moved or not rows) else flat + 1
+            if not rows:
+                # a chunk that graded nothing is a walk that stopped breathing --
+                # nothing trainable, a refused batch.  Flat scores are NOT that:
+                # an untrained bridge scores exactly zero (the residual is scaled
+                # by an alpha that starts at zero), so the ramp always begins on a
+                # plateau, and a window that fled the first plateau would never
+                # leave it.  The clock, not the plateau, owns this deadline.
+                state = CUTOFF_STALLED
+                break
+            if flat >= DEFAULT_BG_STALL_CHUNKS and float(
+                (self._bg_best.get("probe") or {}).get("quality") or 0.0
+            ) > 0.0:
+                state = CUTOFF_STALLED
+                break
+        row["elapsed_s"] = round(time.perf_counter() - opened, 6)
+        row["cutoff_reason"] = str(state)
+        best = self._bg_best or {}
+        best_probe = dict(best.get("probe") or {})
+        row["best_cos_at_cutoff"] = best_probe.get("cos_cond")
+        row["best_pooled_at_cutoff"] = best_probe.get("cos_pooled")
+        row["cos_cond"] = best_probe.get("cos_cond")
+        row["cos_pooled"] = best_probe.get("cos_pooled")
+        quality = best_probe.get("quality")
+        if quality is None:
+            row["reason"] = "the walk never scored a usable pair"
+            self._apply_row = dict(row)
+            return row
+        if float(quality) < float(cfg.blend_low):
+            row["reason"] = (
+                f"best walk {float(quality):.4f} is under the blend floor "
+                f"{float(cfg.blend_low):.4f}; the teacher draws this one"
+            )
+            self._apply_row = dict(row)
+            self._progress("apply", "refused", fields=dict(row))
+            return row
+        outcome = self._bg_ship_best(reason=str(state))
+        if not outcome["shipped"]:
+            row["reason"] = str(outcome.get("reason") or "the best weights lost")
+            self._apply_row = dict(row)
+            self._progress("apply", "refused", fields=dict(row))
+            return row
+        self.eval_cos = best_probe.get("cos_cond")
+        self.eval_cos_pooled = best_probe.get("cos_pooled")
+        row.update(
+            applied=True,
+            teacher_blend=0.0,
+            encoder_skipped=True,
+            reason=str(outcome.get("reason") or ""),
+        )
+        self._apply_row = dict(row)
+        self._progress("apply", "applied_from_first", fields=dict(row))
+        self._note(
+            "picture one draws on the walk: cos_cond="
+            f"{float(self.eval_cos or 0.0):.4f} cos_pooled="
+            f"{float(self.eval_cos_pooled or 0.0):.4f} after "
+            f"{int(row['steps'])} steps in {float(row['elapsed_s']):.3f}s "
+            f"({state})"
+        )
+        return dict(row)
 
     # ------------------------------------------- post-render background learner
     def _bg_learn_rate(self) -> float:
@@ -3924,7 +4558,14 @@ class JitSynthesisSession:
             why = str(answer.get("error") or "")
         return (bool(ok), why)
 
-    def _bg_promote_once(self, base: str, wanted: float, *, whole: bool = False) -> Any:
+    def _bg_promote_once(
+        self,
+        base: str,
+        wanted: float,
+        *,
+        whole: bool = False,
+        mode: "str | None" = None,
+    ) -> Any:
         """One promote call, made only after this pass holds nothing on the card.
 
         A lease this pass took is handed back sized: ``restore_mib`` is exactly
@@ -3938,6 +4579,10 @@ class JitSynthesisSession:
             base,
             restore_mib=None if whole else (wanted if wanted > 0.0 else None),
             all=True if whole else False,
+            # an empty handback is a claim about *our* lease only -- the turn that
+            # ships from its own expert will never read those bytes again -- so a
+            # whole-tier ask for someone else's park never names a mode
+            mode=None if whole else (str(mode or "").strip() or None),
             # the client re-runs this before every attempt of its own, so a retry
             # on a transport failure also lets go of the card again
             free_memory=lambda: release_card(synchronize=True),
@@ -3976,17 +4621,21 @@ class JitSynthesisSession:
         release_card(synchronize=True)
         wanted = float(card.get("target_free_mib") or 0.0)
         whole = not borrowed
+        handback = str(card.get("promote_mode") or "").strip() or None
+        if whole:
+            handback = None
         for attempt in range(2):
             if attempt:
                 time.sleep(BG_PROMOTE_RETRY_WAIT_S)
             try:
-                answer = self._bg_promote_once(base, wanted, whole=whole)
+                answer = self._bg_promote_once(base, wanted, whole=whole, mode=handback)
             except Exception as exc:
                 card["promote_attempts"] = int(card.get("promote_attempts") or 0) + 1
                 card["promoted_after"] = False
                 card["promote_error"] = f"{type(exc).__name__}: {exc}"
                 continue
             card["promote_attempts"] = int(card.get("promote_attempts") or 0) + 1
+            card["promote_fallback"] = bool(answer.get("mode_fallback"))
             ok, why = self._promote_answer_ok(answer)
             card["promoted_after"] = bool(ok)
             card["promote_error"] = "" if ok else (why or "the engine refused the banks back")
@@ -4077,6 +4726,15 @@ class JitSynthesisSession:
         target = float(sizing.get("target_free_mib") or 0.0)
         card["estimated_vram_mib"] = sizing.get("estimated_vram_mib")
         card["target_free_mib"] = round(target, 3)
+        # which word this pass will leave with.  "empty" is a promise that it
+        # will never read the demoted weights, which lets the tier refill the
+        # slots from whatever is hot instead of pouring stale bytes back; the
+        # client drops the word automatically for an engine that has not heard it
+        try:
+            card["promote_mode"] = cfg.promote_mode_choice()
+        except JitSynthesisError as exc:
+            card["promote_mode"] = PROMOTE_MODE_RESTORE
+            self._note(f"handback word reset to restore: {exc}")
         try:
             wanted = cfg.bg_evolve_device_choice()
         except JitSynthesisError as exc:
@@ -4655,6 +5313,17 @@ class JitSynthesisSession:
                 row["state"] = str(state)
             if reason:
                 row["reason"] = str(reason)
+            self._progress(
+                "bg_evolve",
+                str(state),
+                fields={
+                    "step": int(row["steps"]),
+                    "cos_cond": row.get("eval_cos"),
+                    "cos_pooled": row.get("eval_cos_pooled"),
+                    "device": str(self._bg_card.get("device") or ""),
+                    "reason": str(reason),
+                },
+            )
 
         def revise_lesson(
             trigger: str,
@@ -4897,6 +5566,21 @@ class JitSynthesisSession:
                     row["eval_cos"] = probe.get("cos_cond")
                     row["eval_cos_pooled"] = probe.get("cos_pooled")
                     self._persist_background(len(rows))
+                    self._bg_note_best(probe, steps=int(row["steps"]))
+                    self._progress(
+                        "bg_evolve",
+                        "chunk",
+                        fields={
+                            "step": int(row["steps"]),
+                            "chunks": int(row["chunks"]),
+                            "loss": probe.get("loss"),
+                            "cos_cond": probe.get("cos_cond"),
+                            "cos_pooled": probe.get("cos_pooled"),
+                            "device": str(self._bg_card.get("device") or ""),
+                            "vram_mib": self._bg_card.get("gpu_peak_mib"),
+                            "l2_banks_active": self._bg_banks_active(),
+                        },
+                    )
                     history.extend(
                         {
                             "step": int(row["steps"]) - len(rows) + index + 1,
@@ -4968,6 +5652,18 @@ class JitSynthesisSession:
                             f"(cos_cond={float(cos_cond):.4f}, "
                             f"cos_pooled={float(cos_pooled):.4f})"
                         )
+                        self._progress(
+                            "bg_evolve",
+                            "gated_active" if row["gated"] else "gate_refused",
+                            fields={
+                                "step": int(row["steps"]),
+                                "cos_cond": cos_cond,
+                                "cos_pooled": cos_pooled,
+                                "graduation_mode": cfg.graduation_mode_choice(),
+                                "device": str(self._bg_card.get("device") or ""),
+                                "l2_banks_active": self._bg_banks_active(),
+                            },
+                        )
                         if str(cfg.evolve_strategy) == STRATEGY_BACKGROUND:
                             break
                     # ---- a wall is a wall, however much budget is left
@@ -5018,6 +5714,9 @@ class JitSynthesisSession:
             self._note(f"background learner died: {row['reason']}")
         finally:
             taught_for = learning_time()
+            # the walk is over: say why it stopped, and under ``anytime`` put the
+            # best it ever scored back on the bridge before the card goes home
+            self._bg_anytime_cutoff(row, taught_for=taught_for)
             self._bg_close_card()
             row["elapsed_sec"] = round(taught_for, 6)
             row["recipe_sec"] = round(setup_sec, 6)
@@ -5041,6 +5740,192 @@ class JitSynthesisSession:
             self.pool.save()
         except (L2ForkPoolError, ColdCloneError, OSError) as exc:
             self._note(f"background save of fork {self.fork_id} failed: {exc}")
+
+    def _host_weights(self) -> "dict[str, torch.Tensor]":
+        """Copy the live bridge weights onto the host, so a cutoff can ship them.
+
+        The snapshot lives on the host on purpose: an ``anytime`` cutoff fires
+        after the card has been handed back -- or, on the real box, after an
+        out-of-memory walked the learner off the GPU -- and a best kept in card
+        memory is simply gone by then.  What is copied is one small bridge per
+        chunk boundary, not the vessel.
+        """
+        try:
+            payload = self.bank.tensor_payload()
+        except (ColdCloneError, RuntimeError) as exc:  # pragma: no cover
+            self._note(
+                f"host weight snapshot unavailable: {type(exc).__name__}: {exc}"
+            )
+            return {}
+        try:
+            return {
+                str(name): value.detach().to("cpu").clone()
+                for name, value in payload.items()
+            }
+        except (RuntimeError, TypeError) as exc:  # pragma: no cover
+            self._note(f"host weight snapshot failed: {type(exc).__name__}: {exc}")
+            return {}
+
+    def _bg_banks_active(self) -> "int | None":
+        """How many L2 banks the engine still holds while this pass runs."""
+        card = self._bg_card or {}
+        active = card.get("banks_active")
+        if active is None:
+            return None
+        try:
+            return max(0, int(active) - int(card.get("banks_demoted") or 0))
+        except (TypeError, ValueError):  # pragma: no cover - a plan said nothing
+            return None
+
+    def _bg_note_best(self, probe: "Mapping[str, Any]", *, steps: int) -> None:
+        """Bank the best weights this walk has ever measured, host-side.
+
+        A chunk edge is the only place a snapshot is both cheap and safe: the
+        guard has let the step land, the ledger has been written, and no half
+        applied optimiser state is in the way.  Equal scores keep the older
+        snapshot, so a walk that plateaus ships the weights it reached first.
+        """
+        quality = probe.get("quality")
+        if quality is None:
+            return
+        held = (self._bg_best.get("probe") or {}).get("quality")
+        if held is not None and float(quality) <= float(held):
+            return
+        weights = self._host_weights()
+        if not weights:
+            return
+        self._bg_best = {
+            "weights": weights,
+            "probe": dict(probe),
+            "steps": int(steps),
+        }
+
+    def _bg_ship_best(self, *, reason: str) -> "dict[str, Any]":
+        """Put the banked best back on the bridge and graduate the fork on it.
+
+        Returns what it did rather than raising: a cutoff that cannot ship is a
+        cutoff that draws with the teacher again, which has to be reported and
+        never has to be an exception on a turn that is already ending.
+        """
+        row: "dict[str, Any]" = {
+            "shipped": False,
+            "gated": False,
+            "reason": "",
+            "steps": 0,
+        }
+        best = self._bg_best or {}
+        probe = dict(best.get("probe") or {})
+        weights = dict(best.get("weights") or {})
+        row["steps"] = int(best.get("steps") or 0)
+        if not weights or probe.get("quality") is None:
+            row["reason"] = "no scored weights were banked"
+            return row
+        try:
+            with self._lock:
+                self.bank.apply_tensor_payload(weights)
+                gated = self._graduate_fork(probe, steps=int(row["steps"]))
+        except (ColdCloneError, RuntimeError) as exc:
+            self._note(
+                "cutoff could not ship the best weights: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            row["reason"] = type(exc).__name__
+            return row
+        row["shipped"] = True
+        row["gated"] = bool(gated)
+        row["reason"] = f"shipped the best walk it scored ({reason})"
+        # The bridge just changed under the identification numbers: a row frozen
+        # before this moment describes an expert that emitted exact zeros, and the
+        # whole point of ``top1_retrieval_acc`` is the expert after the walk.
+        self._eval_row = None
+        return row
+
+    def _bg_anytime_cutoff(self, row: "dict[str, Any]", *, taught_for: float) -> None:
+        """Say how this walk ended -- and, under ``anytime``, ship its best.
+
+        ``threshold`` graduation is the historic behaviour: the gate opens only
+        when both cosines clear it, so a walk that ran out of clock at 0.84 drew
+        with the default encoder all over again.  ``anytime`` makes the deadline
+        itself the decision -- the best snapshot banked at any chunk edge is put
+        back on the bridge, forked, and reported with ``cutoff_reason`` so a
+        reader can tell a graduation from a cutoff.  The inverted
+        ``use_default_encoder`` flag turns the substitution off entirely, which
+        is exactly the A/B half of the same-seed comparison.
+        """
+        cfg = self.config
+        state = str(row.get("state") or "")
+        reason = CUTOFF_BY_STATE.get(state, CUTOFF_IDLE)
+        try:
+            mode = str(cfg.graduation_mode_choice())
+            forced = bool(cfg.use_default_encoder_choice())
+        except Exception as exc:  # pragma: no cover - a bad knob must not bite
+            self._note(f"graduation settings unreadable: {type(exc).__name__}: {exc}")
+            mode = GRADUATION_MODE_THRESHOLD
+            forced = True
+        best = self._bg_best or {}
+        probe = dict(best.get("probe") or {})
+        row["graduation_mode"] = mode
+        row["train_elapsed_s"] = round(float(taught_for), 6)
+        row["applied_from_first"] = bool(self._apply_row.get("applied"))
+        row["cutoff_reason"] = str(reason)
+        row["encoder_skipped"] = bool(self.clip_skipped)
+        if probe:
+            row["best_cos_at_cutoff"] = probe.get("cos_cond")
+            row["best_pooled_at_cutoff"] = probe.get("cos_pooled")
+        shipped = False
+        quality = probe.get("quality")
+        if (
+            state != "gated"
+            and mode == GRADUATION_MODE_ANYTIME
+            and not forced
+            and quality is not None
+            and float(quality) >= float(cfg.blend_low)
+        ):
+            outcome = self._bg_ship_best(reason=str(reason))
+            if outcome["shipped"]:
+                shipped = True
+                row["gated_anytime"] = True
+                row["gated"] = bool(outcome["gated"])
+                row["eval_cos"] = probe.get("cos_cond")
+                row["eval_cos_pooled"] = probe.get("cos_pooled")
+                row["encoder_skipped"] = True
+                row["reason"] = str(outcome.get("reason") or "")
+                if self.stage != STAGE_RENDERED:
+                    self.teacher_blend = 0.0
+                self._note(
+                    "anytime graduation shipped the best walk it scored: "
+                    f"cos_cond={float(probe.get('cos_cond') or 0.0):.4f} "
+                    f"cos_pooled={float(probe.get('cos_pooled') or 0.0):.4f} "
+                    f"at step {int(best.get('steps') or 0)} ({reason})"
+                )
+        elif (
+            mode == GRADUATION_MODE_ANYTIME
+            and state != "gated"
+            and quality is not None
+            and float(quality) < float(cfg.blend_low)
+        ):
+            row["reason"] = (
+                f"{reason}; the best walk it scored "
+                f"({float(quality):.4f}) was under the blend floor "
+                f"({float(cfg.blend_low):.4f}), so the teacher drew"
+            )
+        self._progress(
+            "bg_evolve",
+            "cutoff",
+            fields={
+                "state": state,
+                "cutoff_reason": reason,
+                "graduation_mode": mode,
+                "step": int(row.get("steps") or 0),
+                "best_cos_at_cutoff": row.get("best_cos_at_cutoff"),
+                "best_pooled_at_cutoff": row.get("best_pooled_at_cutoff"),
+                "shipped": bool(shipped),
+                "encoder_skipped": bool(row.get("encoder_skipped")),
+                "train_elapsed_s": row.get("train_elapsed_s"),
+                "device": str(self._bg_card.get("device") or ""),
+                "l2_banks_active": self._bg_banks_active(),
+            },
+        )
 
     def _bg_probe(self) -> dict[str, Any]:
         """Score what the grown clone would draw with right now, teacher-free.
@@ -5439,6 +6324,24 @@ class JitSynthesisSession:
                 ignore_cache=bool(ignore_cache), telemetry=telemetry
             )
 
+    @staticmethod
+    def _recipe_telemetry(row: "Mapping[str, Any]", *, mode: str) -> dict[str, Any]:
+        """What the lesson cost to write, in four numbers and no paths.
+
+        ``source`` is the one an operator reads first: ``cache`` means this turn
+        paid nothing for the lesson, ``synthesized`` means the 125B wrote it, and
+        ``builtin`` means it learned from the stock losses.  The repair count and
+        the call count say what that cost; a model name never appears here, so
+        the same line is honest for every vessel.
+        """
+        return {
+            "mode": str(mode or ""),
+            "recipe_source": str(row.get("source") or ""),
+            "repair_rounds": int(row.get("repair_rounds") or 0),
+            "llm_calls": int(row.get("llm_calls") or 0),
+            "verified": bool(row.get("verified")) if row.get("verified") is not None else None,
+        }
+
     def _solve_recipe_locked(
         self,
         *,
@@ -5454,6 +6357,11 @@ class JitSynthesisSession:
                 self._recipe_row = dict(
                     distill_synth.solve_recipe({}, "", mode=distill_synth.MODE_OFF)["row"]
                 )
+            self._progress(
+                "recipe",
+                "builtin",
+                fields=self._recipe_telemetry(self._recipe_row, mode=mode),
+            )
             return None
         try:
             page = self._distill_snapshot(telemetry=telemetry)
@@ -5486,6 +6394,11 @@ class JitSynthesisSession:
                 "no verified distill recipe, learning with the built-in losses: "
                 + str(row.get("error") or "the loop gave no reason")
             )
+        self._progress(
+            "recipe",
+            "solved" if handle is not None else "builtin",
+            fields=self._recipe_telemetry(row, mode=mode),
+        )
         return handle
 
     def resolve_recipe_pair(
@@ -5938,6 +6851,104 @@ class JitSynthesisSession:
         spans["whole"] = pick(self.loss_curve, "loss_clip")
         return spans
 
+    def _bank_on_card(self) -> bool:
+        """Whether the RW bank is standing somewhere other than the host."""
+        try:
+            params = list(self.bank.trainable_parameters(self.train_keys))
+        except Exception:  # pragma: no cover - a bank that will not speak is host-side
+            return False
+        for tensor in params:
+            try:
+                if str(tensor.device.type) != "cpu":
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _retrieval_metrics(self) -> dict[str, Any]:
+        """The identification numbers a paper needs, computed without a card.
+
+        Two numbers come out of the teacher rows this turn already holds:
+
+        ``baseline_unrelated_cos`` -- what two *different* prompts score against
+        each other in this conditioning space.  Without it a cosine of 0.84 is
+        meaningless, because an anisotropic embedding hands out 0.8 to strangers.
+
+        ``top1_retrieval_acc`` -- how often the trained expert's own conditioning
+        picks *its* teacher out of all the other prompts' teachers.  That is a
+        claim about identity, not about averaging the space.
+
+        Nothing here asks a card for anything: the vectors come home first, and a
+        bank still standing on the GPU leaves the experts out and reports the
+        teachers identifying themselves -- the ceiling the distractors allow,
+        labelled as such by ``retrieval_queries``.
+        """
+        if self._eval_row is not None:
+            return dict(self._eval_row)
+        row: dict[str, Any] = {}
+        pairs = list(self._bg_pairs) or list(self._pre_pairs)
+        if len(pairs) >= 2:
+            teachers: list[tuple[str, Any]] = []
+            experts: list[tuple[str, Any]] = []
+            on_card = self._bank_on_card()
+            try:
+                for index, pair in enumerate(pairs):
+                    label = "p%d" % int(index)
+                    cond = _host_row(pair.cond)
+                    if not isinstance(cond, torch.Tensor):
+                        continue
+                    teachers.append((label, cond))
+                    if on_card:
+                        continue
+                    with torch.no_grad():
+                        out = self.bank.condition(self.primary, _host_row(pair.tap))
+                    embed = out.get("prompt_embeds") if isinstance(out, Mapping) else None
+                    embed = _host_row(embed)
+                    if isinstance(embed, torch.Tensor):
+                        experts.append((label, embed))
+                if len(teachers) >= 2:
+                    row = dict(eval_trace.retrieval_metrics(teachers, experts or None))
+            except (ColdCloneError, RuntimeError, ValueError) as exc:
+                self._note(f"retrieval metrics unavailable: {type(exc).__name__}: {exc}")
+                row = {}
+            if row and not on_card and row.get("top1_retrieval_acc") is None:
+                # An untrained bridge scores exactly zero (its residual is scaled
+                # by an alpha that starts at zero), so no candidate can rank above
+                # the noise and the accuracy stays null.  Say which case this is
+                # rather than leave a bare null that reads as a failed claim; a
+                # shipped walk clears the cache and asks again.
+                if experts:
+                    row["retrieval_note"] = (
+                        "the expert emitted no signal yet, so it cannot identify "
+                        "itself; this row is the pre-walk ceiling"
+                    )
+            if row and not on_card:
+                # one line of the paper trail per turn, not one per status poll
+                self._eval_row = row
+                self._progress("eval", "retrieval", fields=dict(row))
+        return dict(row)
+
+    def _policy_row(self) -> dict[str, Any]:
+        """The four switches this turn actually learned under -- never a raise."""
+        cfg = self.config
+        row = {
+            "use_default_encoder": False,
+            "graduation_mode": "",
+            "apply_from_first": False,
+            "promote_mode": "",
+        }
+        for name, getter in (
+            ("use_default_encoder", cfg.use_default_encoder_choice),
+            ("graduation_mode", cfg.graduation_mode_choice),
+            ("apply_from_first", cfg.apply_from_first_choice),
+            ("promote_mode", cfg.promote_mode_choice),
+        ):
+            try:
+                row[name] = getter()
+            except JitSynthesisError as exc:  # pragma: no cover - a report never raises
+                self._note(f"{name} missing from the report: {exc}")
+        return row
+
     def report(self) -> dict[str, Any]:
         """The whole turn as one JSON-ready row, metrics the caller must see."""
         cfg = self.config
@@ -5975,6 +6986,7 @@ class JitSynthesisSession:
                 }
             except ColdCloneError as exc:  # pragma: no cover - report must not raise
                 router_now = {"error": str(exc)}
+        apply_row = dict(self._apply_row)
         return {
             "mode": self.mode,
             "state": self.stage,
@@ -6021,6 +7033,26 @@ class JitSynthesisSession:
             "fork": fork_row,
             "pool": self.pool.stats(),
             "bg_evolve": self.bg_evolve_status(),
+            # the switches this turn learned under, and what the walk shipped with:
+            # an anytime cutoff reports its own best weights and the reason it
+            # stopped, so a reviewer can tell a graduated turn from a cutoff one
+            "policy": self._policy_row(),
+            "applied_from_first": bool(apply_row.get("applied")),
+            "teacher_blend_from_first": apply_row.get("teacher_blend"),
+            "cutoff_reason": str(
+                apply_row.get("cutoff_reason") or self._bg_row.get("cutoff_reason") or ""
+            ),
+            "best_cos_at_cutoff": apply_row.get("best_cos_at_cutoff"),
+            "best_pooled_at_cutoff": apply_row.get("best_pooled_at_cutoff"),
+            "apply_steps": apply_row.get("steps"),
+            "apply_elapsed_s": apply_row.get("elapsed_s"),
+            "encoder_skipped": bool(
+                apply_row.get("encoder_skipped") or self._bg_row.get("encoder_skipped")
+            ),
+            "default_encoder_forced": bool(self._default_encoder_forced),
+            "seed_sec": float(self.seed_sec),
+            "seed_pairs": int(self.seed_pairs),
+            "eval": self._retrieval_metrics(),
             "warm_experts": [item.as_dict() for item in self.warm_experts],
             "fork_policy": str(self.fork_policy or ""),
             "distill_recipe": dict(self._recipe_row),
@@ -6057,6 +7089,13 @@ class JitSynthesisSession:
 
 __all__ = [
     "ADAPTER_MODES",
+    "APPLY_FROM_FIRST_ENV",
+    "CUTOFF_BY_STATE",
+    "CUTOFF_GATED",
+    "CUTOFF_IDLE",
+    "CUTOFF_RENDER_ARRIVED",
+    "CUTOFF_STALLED",
+    "CUTOFF_TIME_BUDGET",
     "ADAPTER_MODE_AUTO",
     "ADAPTER_MODE_ENV",
     "ADAPTER_MODE_OFF",
@@ -6073,6 +7112,7 @@ __all__ = [
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
     "DEFAULT_ADAPTER_MAX_REPAIRS",
+    "DEFAULT_APPLY_BUDGET_S",
     "DEFAULT_BG_EVOLVE_BUDGET_S",
     "DEFAULT_BG_EVOLVE_MAX_STEPS",
     "DEFAULT_BG_EVOLVE_TARGET_COS",
@@ -6106,6 +7146,10 @@ __all__ = [
     "DISTILL_MODE_OFF",
     "DISTILL_MODE_REQUIRE",
     "FORK_POLICY_ENV",
+    "GRADUATION_MODE_ANYTIME",
+    "GRADUATION_MODE_ENV",
+    "GRADUATION_MODE_THRESHOLD",
+    "GRADUATION_MODES",
     "JOIN_TIMEOUT_S",
     "LLM_BASE_URL_ENV",
     "LLM_MODEL_ENV",
@@ -6113,6 +7157,11 @@ __all__ = [
     "JitSynthesisConfig",
     "JitSynthesisError",
     "JitSynthesisSession",
+    "PROGRESS_PREFIX",
+    "PROMOTE_MODE_EMPTY",
+    "PROMOTE_MODE_ENV",
+    "PROMOTE_MODE_RESTORE",
+    "PROMOTE_MODES",
     "MODE_BOOTSTRAP",
     "MODE_DIRECT",
     "MODE_EVOLVE",
@@ -6139,6 +7188,8 @@ __all__ = [
     "TEACHER_OPEN_CLIP_G",
     "TEACHER_SDXL_CKPT",
     "TEACHER_SYNTHETIC",
+    "TIME_BUDGET_S_ENV",
+    "USE_DEFAULT_ENCODER_ENV",
     "ExternalClipTeacher",
     "SyntheticCondTeacher",
     "align_pair",

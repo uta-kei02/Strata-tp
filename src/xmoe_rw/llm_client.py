@@ -72,6 +72,10 @@ TAG_LIMIT = 48
 #: statuses that mean "this server does not understand the field I sent", so the
 #: request is retried exactly once without it
 _BUDGET_REFUSAL_STATUSES = (400, 422)
+#: statuses that mean "the handback mode I asked for is not a word this tier
+#: knows", so a promote falls back to the plain request exactly once instead of
+#: stranding the borrowed banks on a syntax the engine predates
+_HANDBACK_REFUSAL_STATUSES = (400, 404, 405, 422, 501)
 
 
 def normalize_base_url(value: Optional[str]) -> str:
@@ -568,6 +572,7 @@ def l2_promote(
     *,
     restore_mib: Optional[float] = None,
     all: bool = True,
+    mode: Optional[str] = None,
     attempts: int = 3,
     timeout: float = DEFAULT_TIMEOUT,
     retry_backoff: float = 0.5,
@@ -580,6 +585,15 @@ def l2_promote(
     a card that was still holding the pass that just failed is the common reason
     a first promote is refused, so retrying without letting go of it again would
     just fail the same way.
+
+    ``mode`` asks the tier how to hand the banks back.  ``"empty"`` means
+    "remap the banks but do not pour the demoted weights back": the slots come
+    home ownerless and the tier refills them from whatever is hot now, which is
+    what a turn that will never read those bytes again wants.  ``"restore"`` --
+    or no ``mode`` at all -- is the byte-for-byte round trip of old.  A tier
+    that has never heard the word answers with a refusal status, and the
+    request is then made once more without it, so an older engine is never
+    stranded by a newer caller; the answer records ``mode_fallback`` either way.
     """
     base = normalize_base_url(base_url)
     if not base:
@@ -587,6 +601,9 @@ def l2_promote(
     payload = {"all": bool(all), "timeout_s": float(timeout)}
     if restore_mib is not None:
         payload["restore_mib"] = whole_mib(restore_mib)
+    asked_mode = str(mode or "").strip().lower()
+    if asked_mode:
+        payload["mode"] = asked_mode
     call = transport or _request
     url = endpoint(base, L2_PROMOTE_PATH)
     tries = max(1, int(attempts))
@@ -614,16 +631,43 @@ def l2_promote(
                 "status": int(last.get("status") or 0),
                 "error": last.get("error"),
                 "elapsed_ms": last.get("elapsed_ms"),
+                "mode": str(payload.get("mode") or ""),
             }
         )
         if last.get("ok"):
             break
         if attempt < tries and retry_backoff > 0:
             time.sleep(retry_backoff * attempt)
+    handed_back = bool(asked_mode) and not bool(last.get("ok")) and int(
+        last.get("status") or 0
+    ) in _HANDBACK_REFUSAL_STATUSES
+    if handed_back:
+        plain = {key: value for key, value in payload.items() if key != "mode"}
+        if free_memory is not None:
+            try:
+                free_memory()
+                free_calls += 1
+            except Exception:  # pragma: no cover - a hook must not lose the promote
+                pass
+        again = call(url, payload=plain, timeout=timeout)
+        trail.append(
+            {
+                "attempt": len(trail) + 1,
+                "ok": bool(again.get("ok")),
+                "status": int(again.get("status") or 0),
+                "error": again.get("error"),
+                "elapsed_ms": again.get("elapsed_ms"),
+                "mode": "",
+            }
+        )
+        if bool(again.get("ok")):
+            last = again
     last = dict(last)
     last["attempts"] = trail
     last["attempt_count"] = len(trail)
     last["free_memory_calls"] = int(free_calls)
+    last["mode_requested"] = asked_mode
+    last["mode_fallback"] = bool(handed_back)
     return last
 
 
@@ -648,6 +692,8 @@ def _status_view(body: Any) -> Dict[str, Any]:
         "demoted_experts": row.get("demoted_experts"),
         "freed_vram_bytes": row.get("freed_vram_bytes"),
         "ram_delta_bytes": row.get("ram_delta_bytes"),
+        "slots_free": row.get("slots_free"),
+        "park_rows": row.get("park_rows"),
     }
 
 

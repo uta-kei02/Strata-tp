@@ -281,13 +281,22 @@ def build_session(
     unet_loader: Callable[..., Any] | None = None,
     vae_loader: Callable[..., Any] | None = None,
     teacher_factory: Callable[[], Any] | None = None,
+    progress_sink: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> JitSynthesisSession:
-    """Open a session from a request, with the loaders a test wants to inject."""
+    """Open a session from a request, with the loaders a test wants to inject.
+
+    ``progress_sink`` is this worker's NDJSON writer: a stage boundary the
+    learner reaches becomes one more ``{"event": "progress", ...}`` line on the
+    channel, which the mother vessel relays as its own log line and ignores when
+    it is waiting for ``accepted`` / ``ready`` / ``done``.  A caller that never
+    passes one still gets every line on stderr.
+    """
     return JitSynthesisSession(
         config_from_request(row),
         unet_loader=unet_loader,
         vae_loader=vae_loader,
         teacher_factory=teacher_factory,
+        progress_sink=progress_sink,
     )
 
 
@@ -860,7 +869,8 @@ def serve_ndjson(
                     # them back at a step boundary before this turn opens the bank
                     session.yield_background()
                 session = build_session(row, unet_loader=unet_loader, vae_loader=vae_loader,
-                                        teacher_factory=teacher_factory)
+                                        teacher_factory=teacher_factory,
+                                        progress_sink=out.emit)
                 last_tap = load_tap(row.get("hidden_pre_path"))
                 rep = session.start_pre_evolve(
                     last_tap,
@@ -901,7 +911,8 @@ def serve_ndjson(
                         )
                     last_tap = h_pre
                     session = build_session(row, unet_loader=unet_loader, vae_loader=vae_loader,
-                                            teacher_factory=teacher_factory)
+                                            teacher_factory=teacher_factory,
+                                            progress_sink=out.emit)
                     session.start_pre_evolve(
                         h_pre, _prompt_of(row), row.get("cold_experts") or None,
                         row.get("bootstrap_prompts"), threaded=False,

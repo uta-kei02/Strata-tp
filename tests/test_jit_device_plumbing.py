@@ -78,6 +78,7 @@ from test_jit_synthesis_session import (
     config,
     make_tiny_bank,
     tap,
+    listed,
 )
 
 POOL_DIM = 1280
@@ -530,7 +531,7 @@ class AbortPlaneTest(JitSessionTestCase):
         self.assertEqual("aborted", row["state"])
         self.assertFalse(session.pre_running())
         self.assertFalse(bool(row["teacher_open"]))
-        self.assertEqual([], sorted(path.name for path in state.iterdir()))
+        self.assertEqual([], listed(state))
 
     def test_an_aborted_turn_refuses_to_abort_or_draw_instead_of_failing_twice(self) -> None:
         state = self.state_dir()

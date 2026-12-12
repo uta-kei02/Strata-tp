@@ -149,9 +149,24 @@ def events_of(text: str) -> List[Dict[str, Any]]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+#: append-only observability, never read back by a later turn, so it is not part
+#: of the ledger these tests say an aborted turn left untouched
+PAPER_TRAIL = "eval_trace.jsonl"
+
+
 def files_in(where: Path) -> List[str]:
-    """File names sitting in a directory -- the turn's write-ahead ledger."""
-    return sorted(row.name for row in where.iterdir() if row.is_file())
+    """File names sitting in a directory -- the turn's write-ahead ledger.
+
+    The ledger is the set of rows a later turn reads back: a bank, a replay
+    buffer, a tap.  ``eval_trace.jsonl`` is the turn's paper trail -- written as
+    it goes, never read back, and kept out of this list so an assertion that an
+    aborted turn persisted nothing still means what it says.
+    """
+    return sorted(
+        row.name
+        for row in where.iterdir()
+        if row.is_file() and row.name != PAPER_TRAIL
+    )
 
 
 def serve_lines(lines: Iterable[str], **kw: Any):
@@ -992,7 +1007,7 @@ class SubprocessTest(unittest.TestCase):
         self.assertEqual(0, proc.returncode, msg=proc.stderr[-2000:])
         events = events_of(proc.stdout)
         self.assertEqual("aborted", first(events, W.ABORTED_EVENT)["state"])
-        written = sorted(name.name for name in holder.iterdir() if name.is_file()) if holder.exists() else []
+        written = files_in(holder) if holder.exists() else []
         self.assertEqual([], written, msg=str(written))
 
     def test_request_file_oneshot(self) -> None:

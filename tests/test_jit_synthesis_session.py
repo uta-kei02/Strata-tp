@@ -61,6 +61,17 @@ PROMPT_DIM = 24
 SLOTS = ((0, 0), (1, 3))
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
+#: ``eval_trace.jsonl`` is append-only observability: no later turn reads it
+#: back, so it stays out of the lists below that say what a turn persisted
+PAPER_TRAIL = "eval_trace.jsonl"
+
+
+def listed(where: Path) -> List[str]:
+    """Names a turn left behind in its state dir, minus its paper trail."""
+    return sorted(
+        path.name for path in where.glob("*") if path.name != PAPER_TRAIL
+    )
+
 #: every metric the caller (``out/Strata``) reads back must be present
 REQUIRED_REPORT_KEYS = (
     "mode",
@@ -242,7 +253,7 @@ class StageFlowTest(JitSessionTestCase):
         self.assertEqual(REPLAY_STATE_FILENAME, written["replay"])
         self.assertEqual(
             sorted([R_STATE_FILENAME, REPLAY_STATE_FILENAME]),
-            sorted(path.name for path in tmp.glob("*")),
+            listed(tmp),
         )
 
     def test_render_is_clip_free_and_writes_a_real_png(self) -> None:
@@ -343,7 +354,7 @@ class StageFlowTest(JitSessionTestCase):
         self.assertIsNone(session.teacher)
         self.assertFalse(bool(row["teacher_open"]))
         self.assertFalse(bool(row["persisted"].get("written")))
-        self.assertEqual([], sorted(path.name for path in tmp.glob("*")))
+        self.assertEqual([], listed(tmp))
         self.assertTrue(any("aborted" in note for note in row["notes"]))
         self.assertFalse(session.pre_running())
         self.assertFalse((tmp / "never.png").is_file())

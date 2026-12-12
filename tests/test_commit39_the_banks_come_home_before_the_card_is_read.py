@@ -84,6 +84,10 @@ CARD_FIELDS = {
     "device_fallback_reason",
     "k_demote",
     "room_decision",
+    # commit 40 added how the banks were promised back, and whether the tier
+    # understood the word -- an operator's reader still sees one flat row
+    "l2_promote_mode",
+    "l2_promote_fallback",
 }
 
 
