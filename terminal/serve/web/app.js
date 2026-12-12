@@ -152,6 +152,9 @@ async function loadHealth() {
     // the chat's picture switch belongs to the Images feature: a server that cannot draw shows no pixel of it (#5601)
     $("chat-auto-image-row").hidden = !health.image_generation;
     $("chat-auto-image").checked = !!health.image_generation && store.get("auto_image", false) === true;
+    // how many illustrations one long answer may ask for: the box shows only while the switch beside it is on
+    $("chat-auto-image-max").value = String(inlineMaxChoice(store.get("auto_image_max", 4)));
+    $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     if (health.image_generation) loadImageSettings();   // the Images tab: its model name and the folders to browse
     StrataExperts.init({headers, timeStr});
@@ -1194,8 +1197,13 @@ function updateAssistant(el, m, streaming) {
     bubble.firstChild.textContent = m.error;
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
     bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+  } else if (m.segments && m.segments.length && !(m.tools && m.tools.length)) {
+    // an answer with illustrations woven into it: its runs are their own nodes, so the pictures stay put
+    renderWovenAnswer(bubble, m);
+    if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
   } else {
     bubble.innerHTML = answerHtml(m);
+    bubble.dataset.woven = "";                             // the printed answer took the bubble back
     hydrateToolImages(bubble);
     if (settings.math) StrataMath.hydrate(bubble);
     if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
@@ -1222,8 +1230,30 @@ function imgChatSelection() {
                          steps: $("img-steps").value, cfg_scale: $("img-cfg").value});
 }
 
+// the words of an answer, kept in two shapes at once: the one string everything else reads (copy, export, search,
+// history) and - only for a turn that wove illustrations into its own text - the ordered runs the bubble is built of
+function addAnswerWords(m, words) {
+  if (!words) return;
+  m.text += words;
+  if (m.segments) inlineWords(m.segments, words);
+}
+// a slot the server just opened: the answer is being woven, so the runs start here.  A reply that went through a tool
+// call keeps its one picture beside the bubble, where the tool blocks already live, so it is left out on purpose.
+function onInlineSlot(m, s) {
+  if (!s || typeof s !== "object" || (m.tools || []).length) return;
+  if (!m.segments) m.segments = [{kind: "text", text: m.text}];
+  inlineOpen(m.segments, s.slot, s.prompt);
+}
+// the frame for one slot: true when the woven answer took it, false when the turn falls back to the box beside it
+function fillInlinePicture(m, info) {
+  return !!(m && m.segments) && inlinePlace(m.segments, info);
+}
+
 // the picture arrived (or did not) while the answer was still streaming: keep it on the message and say so quietly
 function onAutoImage(m, info) {
+  // a slot the woven answer is holding belongs inside the story, not in the box next to it
+  if (info && typeof info === "object" && info.slot != null && !(m.tools || []).length && fillInlinePicture(m, info))
+    return;
   m.autoImage = (info && typeof info === "object") ? info : null;
   if (m.autoImage && m.autoImage.error)
     toast("warn", tr("chat.autoImageFail", "The picture could not be drawn"), String(m.autoImage.error), 8000);
@@ -1272,6 +1302,84 @@ function renderChat() {
   renderUndoBar();
   scrollDown(true);
 }
+
+// ------------------------------------------------------------------ an answer with its illustrations woven in
+// A turn that raised its ceiling (serve/images.py inline_limit, serve/server.py InlinePictureTurn) takes the marker
+// lines out of its own text and numbers the places they stood.  From that the bubble is built as an ordered row of
+// runs: words, a frame for one picture, words again.  Only the run that is still growing is touched, so a picture the
+// card has already drawn is never rebuilt and its png never reloads.  The words go through the very same markdown
+// escaper the plain bubble always used; every pixel goes through imgSrc(), and no other markup reaches the page.
+function wovenKey(seg) {
+  return [seg.state, seg.src, seg.error, seg.prompt].join("|");
+}
+function wovenWords(node, seg) {
+  node.dataset.md = seg.text;
+  node.innerHTML = answerMarkdown(seg.text);           // the escaper inside markdown() owns this text, as it always did
+  if (settings.math) StrataMath.hydrate(node);
+}
+// one frame: waiting, a reason it will not come, or the picture itself with its download and its drawn prompt
+function wovenPicture(box, seg) {
+  box.dataset.key = wovenKey(seg);
+  box.textContent = "";
+  if (seg.state === "queued") {
+    box.appendChild(imgEl("span", "muted cursor", tr("chat.inlineDrawing", "Drawing illustration #{n}...",
+                                                     {n: seg.slot + 1})));
+    return;
+  }
+  if (seg.state === "error") {
+    box.appendChild(imgEl("span", "msg-error", seg.error || tr("chat.autoImageFail", "The picture could not be drawn")));
+    return;
+  }
+  const src = imgSrc(seg.src);
+  const img = document.createElement("img");
+  img.src = src;
+  img.alt = seg.prompt || tr("chat.image", "image");
+  img.onclick = () => imgZoom(src);
+  box.appendChild(img);
+  const tools = imgEl("div", "img-tools", null);
+  const dl = imgEl("a", "st-btn st-btn--secondary", tr("images.download", "Download"));
+  dl.href = src;
+  dl.download = "strata-" + (seg.seed != null ? seg.seed : "illustration-" + (seg.slot + 1)) + ".png";
+  tools.appendChild(dl);
+  box.appendChild(tools);
+  if (seg.prompt)
+    box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: seg.prompt})));
+}
+function wovenNode(seg, i) {
+  const box = document.createElement("div");
+  box.dataset.seg = String(i);
+  if (seg.kind === "text") {
+    box.className = "msg-seg";
+    wovenWords(box, seg);
+    return box;
+  }
+  box.className = "msg-auto-image msg-inline-slot";
+  box.dataset.imgSlot = String(seg.slot);
+  wovenPicture(box, seg);
+  return box;
+}
+// the bubble for a woven answer.  New run, new node; a run whose own words (or whose picture) did not change is left
+// exactly where it is - which is the whole point of weaving instead of reprinting the answer on every frame.
+function renderWovenAnswer(bubble, m) {
+  const segs = m.segments || [];
+  const shape = segs.map((s) => (s.kind === "text" ? "t" : "p" + s.slot)).join(",");
+  if (bubble.dataset.woven !== shape) {
+    bubble.textContent = "";
+    bubble.dataset.woven = shape;
+    segs.forEach((seg, i) => bubble.appendChild(wovenNode(seg, i)));
+    return;
+  }
+  segs.forEach((seg, i) => {
+    const node = bubble.children[i];
+    if (!node) return;
+    if (seg.kind === "text") {
+      if (node.dataset.md !== seg.text) wovenWords(node, seg);
+    } else if (node.dataset.key !== wovenKey(seg)) {
+      wovenPicture(node, seg);
+    }
+  });
+}
+
 // Follow the answer while the reader has not left (#4014). Asking "am I within 120 px of the bottom?" on every frame pulled
 // the view back after every wheel notch (a notch is about 100 px), so scrolling up during a long answer only worked by
 // dragging the scrollbar. Now the reader's own input lets go (wheel up, a finger or a key moving up, the scrollbar), and a
@@ -1545,8 +1653,15 @@ async function generateReply(opts = {}) {
   // the switch above the send button: off adds nothing to the request at all, on asks the server to decide whether
   // this turn wants a picture and to draw it on the spare card while the answer keeps coming (serve/server.py).
   const autoImage = chatAutoImageBody(chatAutoImageWanted(), imgChatSelection());
+  // the box next to the switch: how many illustrations one long answer may ask for.  Above one, the request also
+  // carries the marker contract (serve/server.py auto_image_line), and each marker the answer writes earns its own
+  // picture drawn behind the answer as it goes (serve/server.py InlinePictureTurn).
+  const weave = inlineMaxChoice($("chat-auto-image-max").value);
+  if (autoImage.auto_image && weave > 1) (autoImage.image_options = autoImage.image_options || {}).max_images = weave;
   Object.assign(body, autoImage);
-  if (autoImage.auto_image) m.autoImage = {drawing: true};
+  // one picture (the way it always was): the placeholder box waits beside the bubble.  A woven turn gets no box -
+  // every illustration comes into the answer itself, at the place the story asked for it.
+  if (autoImage.auto_image && weave <= 1) m.autoImage = {drawing: true};
 
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
@@ -1581,6 +1696,7 @@ async function generateReply(opts = {}) {
           // an interjection waited for a running tool: it has its result now, so the answer can stop
           if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
         }
+        if (j.strata_image_slot) onInlineSlot(m, j.strata_image_slot);   // a place the story asked for a picture
         if (j.strata_image) onAutoImage(m, j.strata_image);   // the last frame before [DONE] carries the picture
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
@@ -1593,8 +1709,8 @@ async function generateReply(opts = {}) {
         if (d.content) {
           if (!firstAt) firstAt = performance.now();
           if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
-          m.text += d.content;
+          if (lastTool && m.text && lastTool.at === m.text.length) addAnswerWords(m, "\n\n");
+          addAnswerWords(m, d.content);
         }
         if (!frame) frame = requestAnimationFrame(paint);
       }
@@ -1621,6 +1737,7 @@ async function generateReply(opts = {}) {
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
   if (m.autoImage && m.autoImage.drawing) m.autoImage = null;   // the turn ended with no picture: leave no placeholder
+  if (m.segments) inlineForgetWaiting(m.segments);               // and no empty frame left inside the answer
   busy = null;
   setBusy(false);
   paintLive();
@@ -1634,6 +1751,8 @@ async function generateReply(opts = {}) {
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
 $("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
 $("chat-auto-image").onchange = () => store.set("auto_image", $("chat-auto-image").checked);
+$("chat-auto-image").addEventListener("change", () => { $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked; });
+$("chat-auto-image-max").onchange = () => store.set("auto_image_max", inlineMaxChoice($("chat-auto-image-max").value));
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -2065,6 +2184,63 @@ function autoImageState(info) {
   if (info.draw === true && src) return {kind: "picture", src, prompt, error: ""};
   const error = String(info.error || "");
   return error ? {kind: "error", src: "", prompt, error} : none;
+}
+
+// ---- the illustrations a long answer wove into its own text ----
+// A turn that raised its ceiling ("image_options": {"max_images": n}, n > 1) marks the places itself and the server
+// draws each one there (serve/server.py InlinePictureTurn).  What the page keeps is therefore no longer one string:
+// it is an ordered list of text runs and picture slots, and each slot fills in the moment its own frame arrives.
+// Raw data in, raw data out - no tr(), no DOM - which is what lets serve/test_web_inline_pictures.py run it in node.
+const INLINE_MAX_IMAGES = 8;                                      // the same ceiling serve/images.py inline_limit has
+function inlineMaxChoice(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n <= 1) return 1;                   // junk, 0, a fraction: one picture, as before
+  return Math.min(n, INLINE_MAX_IMAGES);
+}
+// the words of an answer keep going into the last run; a picture frame closes the run before it and opens a new one
+function inlineWords(segs, words) {
+  if (!words) return segs;
+  const last = segs.length ? segs[segs.length - 1] : null;
+  if (last && last.kind === "text") last.text += words;
+  else segs.push({kind: "text", text: words});
+  return segs;
+}
+// a "queued" frame: the marker is gone from the words and this is where its picture belongs.  A slot number already
+// seen is refused - a server that resent one must not open the same frame in the story twice.
+function inlineOpen(segs, slot, prompt) {
+  const n = Number(slot);
+  if (!Number.isInteger(n) || n < 0 || segs.some((s) => s.kind === "pic" && s.slot === n)) return false;
+  segs.push({kind: "pic", slot: n, state: "queued", prompt: String(prompt || ""), src: "", seed: null, error: ""});
+  return true;
+}
+// the picture itself (or the reason there is none).  "none" takes the frame away again: a slot that was promised and
+// then refused leaves a hole in the middle of a story for nothing.
+function inlinePlace(segs, info) {
+  const state = autoImageState(info);
+  const at = segs.findIndex((s) => s.kind === "pic" && s.slot === Number((info || {}).slot));
+  if (at < 0) return false;
+  if (state.kind === "none") { segs.splice(at, 1); inlineMend(segs, at); }
+  else Object.assign(segs[at], {state: state.kind, src: state.src, error: state.error,
+                                prompt: state.prompt || segs[at].prompt, seed: (info || {}).seed});
+  return true;
+}
+// the stream is over and a slot never got its picture: say nothing about a frame that will never fill
+function inlineForgetWaiting(segs) {
+  for (let i = segs.length - 1; i >= 0; i--)
+    if (segs[i].kind === "pic" && segs[i].state === "queued") { segs.splice(i, 1); inlineMend(segs, i); }
+  return segs;
+}
+// the frame that used to stand between two runs of words is gone: they are one run again, so the answer reads - and is
+// laid out - exactly as it would have if no picture had ever been asked for there
+function inlineMend(segs, at) {
+  if (at > 0 && at < segs.length && segs[at - 1].kind === "text" && segs[at].kind === "text") {
+    segs[at - 1].text += segs[at].text;
+    segs.splice(at, 1);
+  }
+}
+// the plain text of an answer, exactly what m.text holds: copy, export, search and history all read that one string
+function inlineText(segs) {
+  return segs.filter((s) => s.kind === "text").map((s) => s.text).join("");
 }
 
 // ---- images: the plain parts end ----

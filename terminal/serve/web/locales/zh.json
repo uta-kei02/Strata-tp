@@ -301,7 +301,10 @@
   "images.translating": "正在把文字转换成英文标签…",
   "chat.autoImage": "自动图片",
   "chat.autoImageTitle": "询问服务器本轮是否需要图片，并在聊天继续回答时用空闲显卡绘制",
+  "chat.autoImageMax": "插图上限",
+  "chat.autoImageMaxTitle": "一篇长回答最多可以要求的插图数量，每张都在故事要求的位置绘制",
   "chat.autoDrawing": "正在为本条回答绘制图片…",
+  "chat.inlineDrawing": "正在绘制插图 #{n}…",
   "chat.autoImagePrompt": "绘制所用: {p}",
   "chat.autoImageFail": "图片未能绘制"
 }

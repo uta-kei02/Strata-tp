@@ -7623,6 +7623,20 @@ AUTO_IMAGE_HINT = ("An image generator is switched on for this turn.  If the use
                    "about a picture is answered as it always was.")
 
 
+# The second line only a turn that allowed several pictures hears.  One verdict (images_api.judge_body) can say
+# whether a turn wanted a picture, but it cannot say WHERE in a long answer the pictures belong - so on a turn that
+# raised its ceiling above one, the model marks the places itself and the server draws each one where it was asked
+# (InlinePictureTurn).  Written as one line with a placeholder, like every other hint: the marker's own brackets are
+# in the text, so no curly brace is free for anything but {max_images}.
+INLINE_IMAGE_HINT = ("When your answer is a long piece of writing - a story, a report, a guide - and several scenes "
+                     "would each be helped by their own illustration, you may write at most {max_images} marker "
+                     "lines, each alone on its own line and each exactly where its picture belongs in your text, of "
+                     "the form [[IMAGE: short english description of that one scene]].  The server removes the line "
+                     "and draws that picture in its place beside your answer.  Write a marker only where a picture "
+                     "truly adds something, never write one in a short answer, and never describe the marker in your "
+                     "prose.")
+
+
 def auto_image_hint(messages, req: dict, drawing: bool) -> list:
     """What the model is told about the picture the auto_image switch may draw for its own turn.  Left alone, a chat
     model answers a request for art with "I cannot draw images" - or spends its tokens on ascii art - and the real
@@ -7639,8 +7653,233 @@ def auto_image_hint(messages, req: dict, drawing: bool) -> list:
     at = 0
     while at < len(out) and isinstance(out[at], dict) and out[at].get("role") == "system":
         at += 1
-    out.insert(at, {"role": "system", "content": AUTO_IMAGE_HINT})
+    out.insert(at, {"role": "system", "content": auto_image_line(req)})
     return out
+
+
+def auto_image_line(req: dict) -> str:
+    """The system line itself: the plain hint for a turn that may earn its one ordinary picture, and the same hint
+    with the inline marker contract behind it for a turn that asked for more than one ("max_images" > 1).  A turn
+    that did not raise its ceiling hears the byte-for-byte line it always heard, which is what keeps a request from
+    before this feature answered exactly as it was."""
+    line = AUTO_IMAGE_HINT
+    limit = images_api.inline_limit(auto_image_switch(req)[1])
+    if limit > 1:
+        line = AUTO_IMAGE_HINT + "  " + INLINE_IMAGE_HINT.format(max_images=limit)
+    return line
+
+
+INLINE_TURN_WAIT_S = 900.0
+
+
+class InlinePictureTurn:
+    """The inline pictures of one answer (auto_image with "max_images" > 1): serve/images.py InlineMarkers watches
+    the words, and each [[IMAGE: ...]] marker the model wrote earns one picture through the very same pipeline
+    POST /v1/images/generations runs - strata_image_for, so gpu_policy ("l2_demote" included), auto_translate and
+    the xmoe_rw jit turn are the ordinary ones.
+
+    The point is that the card works while the model writes: the marker frame goes out the moment the marker is
+    complete, the draw runs on its own thread, and its own frame goes out when the card is done - long before the
+    story ends for the reader.  The draws themselves take turns, one at a time in the order the markers appeared:
+    two pictures on the spare card at once would only make both slower and put the answer's own tier at risk.
+
+    Nothing here writes to the socket.  watch() hands back the frames and the request's own thread writes them, so
+    one connection never has two writers.  Every frame carries "choices": [], which is what makes it invisible to an
+    OpenAI parser: no new choice, no usage, and the stream ends for such a client exactly as it did before.
+    abort() is what a disconnect or a finished request calls - jobs nobody waited for anymore are dropped instead of
+    drawn, and a draw already in flight is stopped by the very cancel event it was handed.  frames() is how the
+    request's own thread collects what has finished since it last looked."""
+
+    def __init__(self, svc, options: dict, base_url: str = "", cancel=None, limit: int = 1):
+        self.svc = svc
+        self.options = options if isinstance(options, dict) else {}
+        self.base_url = base_url or ""
+        self.cancel = cancel
+        self.markers = images_api.InlineMarkers(limit)
+        self.slots = 0                        # markers that were given a place in the answer (and a draw)
+        self.head = {}                        # this stream's own id / created / model, for the frames beside it
+        self._jobs = collections.deque()      # (slot, prompt), taken one at a time
+        self._frames = collections.deque()    # finished frames, waiting for the connection thread to write them
+        self._owed = 0                        # pictures asked for whose frame has not reached the client yet
+        self._worker = None
+        self._stop = threading.Event()
+        self._wake = threading.Condition()    # jobs in, frames out: one lock, reentrant, never held over a draw
+        try:
+            self.model = svc.model_for({})
+        except Exception:                     # a stub service in a test need not answer this
+            self.model = ""
+
+    def _gone(self) -> bool:
+        return self.cancel is not None and self.cancel.is_set()
+
+    def watch(self, chunk):
+        """One chunk of the answer, and the frames to write beside it.  The marker is taken out of the words the
+        client sees; a marker split across chunks is held back until its "]]" arrives, so no reader ever sees half of
+        one.  Keep-alive chunks are watched too (with nothing to parse): that is how a finished picture gets out
+        while the answer is still being written."""
+        if isinstance(chunk, dict):
+            for key in ("id", "created", "model"):
+                if self.head.get(key) is None and chunk.get(key) is not None:
+                    self.head[key] = chunk[key]
+            closing = False
+            for choice in chunk.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                if choice.get("finish_reason"):
+                    closing = True
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    continue
+                words = delta.get("content")
+                if not isinstance(words, str) or not words:
+                    continue
+                clean, prompts = self.markers.feed(words)
+                if clean != words:                        # openai_chunks builds each delta fresh: editing is safe
+                    delta["content"] = clean
+                for prompt in prompts:
+                    self._start(prompt)
+            if closing:
+                self._settle(chunk)
+        return chunk
+
+    def _settle(self, chunk) -> None:
+        """The answer is over, and what the marker reader was still holding on to was prose after all: a story that
+        ends in "[[IMA", a marker the model opened and never closed.  Those characters go back into the closing
+        chunk's own delta, so no word of the answer is lost and the transcript the next turn reads keeps them too.
+        Without this the last few characters of such an answer would simply never reach anybody."""
+        left, _ = self.markers.flush()
+        if not left:
+            return
+        for choice in chunk.get("choices") or []:
+            if isinstance(choice, dict) and isinstance(choice.get("delta"), dict):
+                choice["delta"]["content"] = (choice["delta"].get("content") or "") + left
+                return
+
+    def frames(self) -> list:
+        """The frames that are ready for the connection: a queued notice the moment a marker closed, and a finished
+        picture the moment the card is done with it.  Only the request's own thread calls this, so only its own
+        thread ever writes a frame - the card's thread just fills the queue."""
+        return self._take()
+
+    def _start(self, prompt: str) -> None:
+        """A marker is complete: give it its number, tell the client it is queued, and put the draw in line."""
+        with self._wake:
+            slot = self.slots
+            self.slots += 1
+            self._owed += 1
+            self._frames.append(self._frame("strata_image_slot",
+                                            {"slot": slot, "status": "queued", "prompt": prompt}))
+            self._jobs.append((slot, prompt))
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._draw_queue, name="strata-inline-picture", daemon=True)
+                self._worker.start()
+            self._wake.notify_all()
+
+    def _draw_queue(self) -> None:
+        """The card's side: one picture at a time, in the order the markers appeared, and no picture at all once
+        nobody is waiting for it anymore."""
+        while True:
+            with self._wake:
+                while not self._jobs and not self._stop.is_set() and not self._gone():
+                    self._wake.wait(5.0)                 # idle: cheap, and it wakes for the next marker
+                if self._stop.is_set() or self._gone():
+                    self._jobs.clear()
+                    self._owed = 0
+                    return
+                slot, prompt = self._jobs.popleft()
+            self._report(slot, prompt)
+
+    def _report(self, slot: int, prompt: str) -> None:
+        try:
+            info = strata_image_for(self.svc, self.options, prompt, None, "", self.base_url, self.cancel)
+        except Exception as e:                            # strata_image_for never raises; this is for the pipes
+            info = {"draw": False, "prompt": prompt, "error": str(e) or e.__class__.__name__}
+        info["slot"] = slot
+        with self._wake:
+            self._frames.append(self._frame("strata_image", info))
+            self._wake.notify_all()
+
+    def _take(self) -> list:
+        """The frames that are ready to be written, in order; a picture frame is one promise kept."""
+        with self._wake:
+            frames = list(self._frames)
+            self._frames.clear()
+            self._owed = max(0, self._owed - sum(1 for f in frames if "strata_image" in f))
+        return frames
+
+    def wait_frames(self, timeout=None) -> list:
+        """Every frame still owed, waiting for the card.  The answer is over but the story is not: the stream must
+        not close while a reader is still being promised an illustration, so the request calls this before [DONE].
+        It gives up the moment the client hangs up or the turn is cancelled, and after INLINE_TURN_WAIT_S."""
+        until = time.monotonic() + (INLINE_TURN_WAIT_S if timeout is None else float(timeout))
+        out = self._take()
+        while self._owed > 0 and not self._stop.is_set() and not self._gone():
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            with self._wake:
+                self._wake.wait(min(0.5, left))
+            out.extend(self._take())
+        return out
+
+    def abort(self) -> None:
+        self._stop.set()
+        with self._wake:
+            self._jobs.clear()
+            self._wake.notify_all()
+
+    def join(self, timeout: float = 1.0) -> None:
+        """Wait briefly for the card's thread to notice it is no longer wanted.  A daemon, so a longer draw is
+        harmless: it finishes into a frame nobody reads."""
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            with contextlib.suppress(RuntimeError):
+                worker.join(timeout)
+
+    def _frame(self, field: str, value: dict) -> dict:
+        """One SSE frame of its own, wearing this stream's id / created / model: "choices": [] keeps it out of the
+        answer for a strict OpenAI client, and puts it exactly where the web page looks for it."""
+        return {"id": self.head.get("id") or "chatcmpl-" + uuid.uuid4().hex[:24],
+                "object": "chat.completion.chunk",
+                "created": self.head.get("created") or int(time.time()),
+                "model": self.head.get("model") or self.model,
+                "choices": [], field: value}
+
+
+def inline_pictures(svc: Service, req: dict, base_url: str = "", cancel=None):
+    """The inline-picture watcher of one /v1/chat/completions request, or None when the request wants none.  Markers
+    are only worth watching on a turn that put auto_image on AND raised its ceiling above one picture
+    ("image_options": {"max_images": n}, n > 1): every other request - switch off, absent, max_images 1, junk -
+    answers, prepares and draws byte for byte the way it did before markers existed.
+
+    The watcher never fails a chat request of its own: with no image setup at all it simply reports why inside each
+    slot's frame, and an answer with no marker in it is handed to the ordinary one-picture verdict afterwards."""
+    on, options = auto_image_switch(req)
+    limit = images_api.inline_limit(options)
+    if not on or limit <= 1:
+        return None
+    return InlinePictureTurn(svc, options, base_url, cancel, limit)
+
+
+def inline_watch_chunks(chunks, turn):
+    """The chunks of one streamed answer, with every [[IMAGE: ...]] marker taken out of the words the client is
+    shown.  Nothing is reordered, dropped or buffered beyond the few characters a half-marker can be: the frames a
+    marker starts are queued on the turn and written by the request's own thread, which is the only writer of this
+    connection.  Sitting before serve/server.py Service._capture is deliberate - the stored transcript loses the
+    marker too, so a later turn never reads one back as if the model had written prose about brackets."""
+    for chunk in chunks:
+        if chunk is not None:
+            turn.watch(chunk)
+        yield chunk
+
+
+def inline_results(turn) -> list:
+    """A reply that was not streamed: every picture its markers asked for, in the order the markers appeared.
+    [] means the story held no marker at all, and then the turn is answered exactly as a one-picture auto_image
+    turn always was - the same "strata_image" object, from the same verdict."""
+    if turn is None:
+        return []
+    return [frame["strata_image"] for frame in turn.wait_frames() if "strata_image" in frame]
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
@@ -7904,6 +8143,7 @@ def make_handler(svc: Service):
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
         jit_turn = None                                     # this request's synthesis turn, if one was armed
         jit_engine = None                                   # the engine its tap hook hangs on
+        inline_turn = None                                  # this request's inline pictures, if it asked for any
 
         def log_message(self, fmt, *args):
             pass
@@ -8891,6 +9131,7 @@ def make_handler(svc: Service):
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 self._jit_finish()                        # a synthesis turn never outlives the request that armed it
+                self._inline_finish()             # ... and neither does a picture queued for a reader who has gone
                 if self.watch_done is not None:
                     self.watch_done.set()
                 if self.cancel_event is not None:
@@ -9285,9 +9526,20 @@ def make_handler(svc: Service):
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
+            # several pictures at once (max_images > 1): the answer's own chunks are watched for [[IMAGE: ...]]
+            # markers, each one drawing its picture on the spare card while the words keep coming.  Every request
+            # without that switch gets None here and is answered exactly as it was.
+            self.inline_turn = inline_pictures(svc, req, self._base_url(), cancel)
+            if self.inline_turn is not None:
+                chunks = inline_watch_chunks(chunks, self.inline_turn)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 payload = openai_collect(chunks)
+                pics = inline_results(self.inline_turn)             # an answer that marked its own scenes: the
+                if pics:                                            # pictures ride back as an array, and the first
+                    payload["strata_images"] = pics                 # of them under the one-picture name a client
+                    payload["strata_image"] = pics[0]               # was already reading before this existed
+                    return self._json(200, payload)
                 extra = self._auto_image(req, messages, cancel)     # auto_image: the answer is done; the picture,
                 if extra is not None:                               # if one was asked for, rides beside it
                     payload["strata_image"] = extra
@@ -9316,7 +9568,14 @@ def make_handler(svc: Service):
                     else:
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
-                extra = self._auto_image(req, messages, cancel)
+                    self._write_inline()      # a scene that was just promised, or a picture the card just finished
+                if self.inline_turn is not None:
+                    # the story is written; the card may still owe it a picture.  [DONE] may not close the stream
+                    # while a reader is being promised an illustration, so every owed frame goes out first (and a
+                    # client that hung up stops the wait on the spot - cancel is set, and nothing more is drawn)
+                    self._write_inline(self.inline_turn.wait_frames())
+                extra = (None if (self.inline_turn is not None and self.inline_turn.slots)
+                         else self._auto_image(req, messages, cancel))
                 if extra is not None:
                     # the picture arrives in its own last chunk, with "choices": [] and no usage, immediately
                     # before [DONE]: an OpenAI stream parser sees no new choice and no usage, so the stream ends
@@ -9395,6 +9654,31 @@ def make_handler(svc: Service):
             if eng is not None:
                 with contextlib.suppress(ValueError):
                     eng.tap_hooks.remove(turn.tap)
+
+        def _write_inline(self, frames=None) -> None:
+            """The inline picture frames that are ready, on this connection now.  Nothing waits unless the caller
+            hands a list to wait for: the answer's own cadence carries a queued notice or a finished png out while
+            it streams, and wait_frames() brings the last ones after the words.  One writer per connection - the
+            card's thread only fills the queue, never the socket."""
+            turn = self.inline_turn
+            if turn is None:
+                return
+            for frame in (turn.frames() if frames is None else frames):
+                self.wfile.write(b"data: " + json.dumps(frame, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
+
+        def _inline_finish(self) -> None:
+            """The request's own finally for its inline pictures.  A reader that hung up mid-story stops every draw
+            still in line (the job queue is cleared and the draw already running is handed the same cancel event the
+            answer had), and a request that ended normally leaves the card's thread with nothing left to do.  Runs for
+            every way a request can end, so the spare card is never left drawing for a connection nobody has."""
+            turn = self.inline_turn
+            self.inline_turn = None
+            if turn is None:
+                return
+            with contextlib.suppress(Exception):
+                turn.abort()
+                turn.join()
 
         def _auto_image(self, req, messages, cancel):
             """auto_image (a /v1/chat/completions request): this turn wants a picture, or not?  The verdict is made

@@ -78,6 +78,10 @@
             <label class="img-check" title="Ask the server whether this turn wants a picture, and draw it on the spare card while the chat keeps answering" data-i18n-title="chat.autoImageTitle">
               <input type="checkbox" id="chat-auto-image">
               <span data-i18n="chat.autoImage">Auto image</span></label>
+            <label class="img-check img-check--max" id="chat-auto-image-max-row" title="The most illustrations one long answer may ask for, each drawn where the story asked for it" data-i18n-title="chat.autoImageMaxTitle" hidden>
+              <span data-i18n="chat.autoImageMax">Illustrations</span>
+              <select class="st-input" id="chat-auto-image-max">
+                <option value="1">1</option><option value="2">2</option><option value="4" selected>4</option><option value="6">6</option><option value="8">8</option></select></label>
           </div>
           <div class="st-composer__bar">
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a text file (or drop it here)" aria-label="Attach a file" data-i18n-label="composer.attachLabel">

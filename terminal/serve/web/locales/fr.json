@@ -316,7 +316,10 @@
   "images.translating": "Conversion de vos mots en tags anglais…",
   "chat.autoImage": "Image auto",
   "chat.autoImageTitle": "Demander au serveur si cette réponse veut une image et la dessiner sur la carte libre pendant que le chat continue de répondre",
+  "chat.autoImageMax": "Illustrations max",
+  "chat.autoImageMaxTitle": "Le nombre maximal d’illustrations qu’une longue réponse peut demander, chacune dessinée là où le récit la demande",
   "chat.autoDrawing": "Dessin d’une image pour cette réponse…",
+  "chat.inlineDrawing": "Dessin de l’illustration #{n}…",
   "chat.autoImagePrompt": "Dessiné avec : {p}",
   "chat.autoImageFail": "L’image n’a pas pu être dessinée"
 }

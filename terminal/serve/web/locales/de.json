@@ -301,7 +301,10 @@
   "images.translating": "Ihre Wörter werden in englische Tags verwandelt…",
   "chat.autoImage": "Auto-Bild",
   "chat.autoImageTitle": "Das Server fragen, ob diese Antwort ein Bild braucht, und es auf der freien Grafikkarte zeichnen, während der Chat weiterantwortet",
+  "chat.autoImageMax": "Max. Bilder",
+  "chat.autoImageMaxTitle": "Wie viele Bilder eine lange Antwort höchstens verlangen darf, jedes dort gezeichnet, wo die Geschichte es will",
   "chat.autoDrawing": "Ein Bild für diese Antwort wird gezeichnet…",
+  "chat.inlineDrawing": "Bild #{n} wird gezeichnet…",
   "chat.autoImagePrompt": "Gezeichnet mit: {p}",
   "chat.autoImageFail": "Das Bild konnte nicht gezeichnet werden"
 }

@@ -273,6 +273,11 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 /* the chat's own "Auto image" switch, sitting right above the send button (web/app.js chatAutoImageWanted), and the
    picture an auto_image turn came back with.  The switch stays hidden until health.image_generation says true. */
 .composer-auto{display:flex;align-items:center;gap:8px;padding:0 2px}
+/* how many illustrations one long answer may ask for: the box belongs to the switch beside it, so it is as small */
+.img-check--max .st-input{width:auto;height:26px;padding:2px 6px;border-width:1px;font:400 var(--st-fs-xs) var(--st-font)}
+/* an answer with its illustrations woven in: each run is its own block inside the bubble (web/app.js wovenNode) */
+.msg-seg+.msg-seg{margin-top:var(--st-s-3)}
+.msg-inline-slot{margin:var(--st-s-3) 0}
 .msg-auto-image{margin:8px 0 0;max-width:min(420px,100%)}
 .msg-auto-image img{display:block;width:100%;border-radius:var(--st-r-md);border:1px solid var(--st-line);cursor:zoom-in}
 .msg-auto-image .auto-caption{display:block;font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-top:4px;overflow-wrap:anywhere}

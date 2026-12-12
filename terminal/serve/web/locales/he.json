@@ -325,7 +325,10 @@
   "images.translating": "המילים שלך הופכות לתגים באנגלית…",
   "chat.autoImage": "תמונה אוטומטית",
   "chat.autoImageTitle": "לשאול את השרת אם התשובה הזו צריכה תמונה, ולצייר אותה בכרטיס הפנוי בזמן שהצ'אט ממשיך לענות",
+  "chat.autoImageMax": "מקסימום איורים",
+  "chat.autoImageMaxTitle": "מספר האיורים המרבי שתשובה ארוכה רשאית לבקש, כל אחד מצויר במקום שבו הסיפור ביקש אותו",
   "chat.autoDrawing": "התמונה לתשובה זו מצטירת…",
+  "chat.inlineDrawing": "איור #{n} מצויר…",
   "chat.autoImagePrompt": "צויר עם: {p}",
   "chat.autoImageFail": "לא ניתן היה לצייר את התמונה"
 }

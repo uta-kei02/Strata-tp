@@ -301,7 +301,10 @@
   "images.translating": "Convirtiendo tus palabras en etiquetas en inglés…",
   "chat.autoImage": "Imagen automática",
   "chat.autoImageTitle": "Preguntar al servidor si esta respuesta quiere una imagen y dibujarla en la tarjeta libre mientras el chat sigue respondiendo",
+  "chat.autoImageMax": "Máx. ilustraciones",
+  "chat.autoImageMaxTitle": "El número máximo de ilustraciones que una respuesta larga puede pedir, cada una dibujada donde la historia la pide",
   "chat.autoDrawing": "Dibujando una imagen para esta respuesta…",
+  "chat.inlineDrawing": "Dibujando la ilustración #{n}…",
   "chat.autoImagePrompt": "Dibujado con: {p}",
   "chat.autoImageFail": "No se pudo dibujar la imagen"
 }

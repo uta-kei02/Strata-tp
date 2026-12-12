@@ -306,6 +306,116 @@ def usable_size(value, cfg=None) -> str:
     return f"{w}x{h}"
 
 
+# An answer that illustrates itself.  A long story or a guide often wants a picture at several places in it, and one
+# verdict for the whole turn cannot say where they belong - so on a turn that allows more than one picture, the model
+# writes a marker line where each picture goes:  [[IMAGE: short english scene description]]  alone on a line.  The
+# server watches the answer's own chunks for these markers (serve/server.py InlinePictureTurn), takes the marker out
+# of the words the client is shown, and asks the ordinary image pipeline for that picture while the text keeps
+# coming.  The marker is ours and deliberately loud: ordinary prose never contains "[[IMAGE:".
+MARKER_HEAD = "[[IMAGE:"
+MARKER_TAIL = "]]"
+MARKER_MAX_IMAGES = 8
+MARKER_SPAN_CAP = 2000
+
+
+def inline_limit(options) -> int:
+    """How many inline pictures one request allows: "image_options": {"max_images": n}, 1..8, with absent or 1
+    meaning the single picture an auto_image turn has always drawn.  A chat request is never refused over a field
+    that only concerns a picture (auto_image_switch), so anything the request did not mean - a name, a bool, 0, 400 -
+    is clamped to what the drawing can serve rather than turned into a 400."""
+    value = options.get("max_images") if isinstance(options, dict) else None
+    if value is None or isinstance(value, bool):
+        return 1
+    if isinstance(value, float):
+        if not float(value).is_integer():
+            return 1
+        value = int(value)
+    if isinstance(value, str):
+        try:
+            value = int(value.strip())
+        except ValueError:
+            return 1
+    if not isinstance(value, int):
+        return 1
+    return max(1, min(value, MARKER_MAX_IMAGES))
+
+
+def marker_prompt(inner: str) -> str:
+    """The words between a marker's brackets, ready to be drawn: one line, no runs of whitespace, capped like every
+    other prompt this server reads off an answer (ANSWER_CAP).  Empty means the marker asked for nothing, and a
+    marker that asked for nothing reserves no picture."""
+    return re.sub(r"\s+", " ", inner or "").strip()[:ANSWER_CAP]
+
+
+def _opener_hold(text: str) -> int:
+    """How much of the end of `text` may still turn into a marker: the length of the longest tail of `text` that is
+    a prefix of MARKER_HEAD.  A chunk that ends in "[[IMA" is held back rather than shown, because the next chunk may
+    close the opener - and a reader that was handed half a marker would be looking at it for the rest of the story."""
+    for n in range(min(len(text), len(MARKER_HEAD) - 1), 0, -1):
+        if MARKER_HEAD.startswith(text[-n:]):
+            return n
+    return 0
+
+
+class InlineMarkers:
+    """The chunk-by-chunk half of the marker reader: feed it the words of one content delta, get back the words the
+    client should see and the prompt of every marker that just finished.  A marker cut in half between two deltas and
+    a marker whose closing "]]" never arrives are both handled here, so nothing above this class has to know how the
+    answer was tokenized.  Flush at the end: what was still being watched is not a marker, and comes back as text.
+
+    A marker past `limit` is taken out of the answer all the same - the reader asked for at most `limit` pictures, not
+    for a body that repeats the marker - but it is not returned, so it earns no slot and no draw.  An empty marker is
+    the same: removed, nothing drawn."""
+
+    def __init__(self, limit: int = 1):
+        self.limit = max(1, int(limit))
+        self.found = 0
+        self._rest = ""
+
+    def feed(self, words) -> tuple[str, list]:
+        out, prompts = [], []
+        rest = self._rest + (words if isinstance(words, str) else "")
+        while rest:
+            at = rest.find(MARKER_HEAD)
+            if at < 0:                                             # no opener: every word but a possible half one
+                hold = _opener_hold(rest)
+                out.append(rest[:len(rest) - hold])
+                rest = rest[len(rest) - hold:]
+                break
+            end = rest.find(MARKER_TAIL, at + len(MARKER_HEAD))
+            if end < 0:                                            # the marker is still open: watch it
+                if len(rest) - at > MARKER_SPAN_CAP:               # an answer that never closes it: stop watching,
+                    out.append(rest[:at + len(MARKER_HEAD)])       # keep the words as words, and scan behind them
+                    rest = rest[at + len(MARKER_HEAD):]
+                    continue
+                out.append(rest[:at])
+                rest = rest[at:]
+                break
+            out.append(rest[:at])
+            self.found += 1
+            inner = rest[at + len(MARKER_HEAD):end]
+            rest = rest[end + len(MARKER_TAIL):]
+            prompt = marker_prompt(inner)
+            if prompt and self.found <= self.limit:
+                prompts.append(prompt)
+        self._rest = rest
+        return "".join(out), prompts
+
+    def flush(self) -> tuple[str, list]:
+        """The answer is over: what was still being watched was no marker after all."""
+        rest, self._rest = self._rest, ""
+        return rest, []
+
+
+def split_inline_markers(text, limit: int = 1) -> tuple[str, list]:
+    """The whole answer at once - a reply that was not streamed: the text with every marker taken out of it, and the
+    prompts of the first `limit` markers, in the order they appeared in the story."""
+    reader = InlineMarkers(limit)
+    clean, prompts = reader.feed(text if isinstance(text, str) else "")
+    rest, _ = reader.flush()
+    return clean + rest, prompts
+
+
 def image_request(options, prompt: str, negative_prompt=None, size=None, cfg=None) -> dict:
     """The /v1/images/generations request an auto_image verdict turns into.  What the client put in
     "image_options" wins over the verdict - model, backend, steps, cfg_scale, seed, n, background, response_format
