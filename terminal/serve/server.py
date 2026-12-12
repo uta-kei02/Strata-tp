@@ -9966,6 +9966,11 @@ def make_handler(svc: Service):
                     self.wfile.write(b"data: " + json.dumps(tail, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+                # the stream is over as far as the reader is concerned: flush now, before this request's finally
+                # starts handing the spare card back (serve/server.py _inline_finish, an L2 promote of several
+                # seconds).  Without the flush the page sits on a buffered tail and only sees the end once
+                # that teardown finishes - every illustration is drawn, yet the answer still looks running.
+                self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -11458,8 +11463,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         vae_problem = svc.images.vae_problem()
         if vae_problem:
             print(f"[strata] image generation: {vae_problem}", flush=True)
-        print(f"[strata] image generation: {svc.images.model} {icfg.get('quant') or ''} on "
-              f"{icfg.get('backend') or '?'} (POST /v1/images/generations; GPU policy {svc.images.policy})", flush=True)
+        # the model and the program this server will actually draw with (serve/images.py startup_label): a config
+        # that picked another runner than sd-cli must not print the sd-cli default's name for it
+        print(f"[strata] image generation: {images_api.startup_label(icfg)} "
+              f"(POST /v1/images/generations; GPU policy {svc.images.policy})", flush=True)
     if cfg.get("prevent_sleep") is not None and not isinstance(cfg["prevent_sleep"], bool):
         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
     from serve.keepawake import KeepAwake

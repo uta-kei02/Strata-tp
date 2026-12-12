@@ -78,6 +78,18 @@ def moves_in(marks, which=MOVES) -> list:
     return [m for m in marks if m in which]
 
 
+def frames_until(stream, needle: str, timeout: float = FIRST_FRAME_S) -> bool:
+    """Read until a frame containing `needle` has arrived; False when the wait ran out.  `until()` reads payloads,
+    and the end of a stream is not a payload - so this is how a test knows the reader saw the word "done"."""
+    deadline = time.monotonic() + timeout
+    while needle not in stream.frames:
+        left = deadline - time.monotonic()
+        if left <= 0 or stream.ended:
+            return False
+        stream.event(min(left, 0.5))
+    return True
+
+
 class LiveStream:
     """One /v1/chat/completions stream read straight off the socket, event by event.
 
@@ -126,10 +138,14 @@ class LiveStream:
 
     def event(self, timeout: float = 8.0):
         """The next SSE event body, or None when `timeout` ran out (or the connection ended).  `elapsed` is how
-        long that wait took: the number the live box got wrong by about a hundred seconds."""
+        long that wait took: the number the live box got wrong by about a hundred seconds.  A pump that hands back
+        False IS the deadline (or the peer going away), so the wait ends there: spinning on it would hold a test
+        open forever on a stream with nothing more to say - which is exactly what a tail nobody flushed looks
+        like, and the reason this harness ever needs to notice the difference."""
         deadline, started = time.monotonic() + timeout, time.monotonic()
         while b"\n\n" not in self.buf and not self.ended:
-            self._pump(deadline)
+            if not self._pump(deadline):
+                break                                       # ran out, or the connection is over
         self.elapsed = time.monotonic() - started
         if b"\n\n" not in self.buf:
             return None
@@ -680,6 +696,61 @@ class CardStandIn(unittest.TestCase):
         for word in ("SDXL", "sdxl", "Stable Diffusion", "Qwen", "scaled_linear", "beta", "0.00085", "1024",
                      "cosplay"):
             self.assertNotIn(word, hint)
+
+
+    # ---- the last bytes of a stream ----------------------------------------------------------------------------
+
+    def test_the_end_of_the_stream_reaches_the_reader_while_the_card_is_still_being_handed_back(self):
+        """The live box, in its last second: all four illustrations drawn, the answer visibly still running, and
+        7.44 s of nothing - the L2 promote that runs in the request's own finally (serve/server.py _inline_finish
+        -> give_card_back) finished before the reader ever saw [DONE].  The write of [DONE] was never followed by a
+        flush, so on a buffered connection those bytes sat in the server until the socket closed.
+
+        The standard server is unbuffered by default (socketserver.BaseRequestHandler.wbufsize == 0: every write
+        goes straight to the socket), which is why no test ever caught it.  wbufsize -1 is the switch: what a
+        proxy, or any platform that buffers, is closer to.  Here the promote is held open on purpose, so "the
+        reader has the end of the stream, the card does not" is a fact this test holds rather than a race."""
+        self.build([STORY_TWO], delay_s=0.008)
+        reader, waiting = threading.Event(), []
+
+        def slow_promote(*args, **kwargs):
+            out = self._tier("promote", UP, *args, **kwargs)
+            # A live promote is seconds of card work (7.44 s on the box that was recorded).  Hold it open and
+            # ask who has the end of the answer at that moment: a reader that is still waiting is the bug.  The
+            # wait is bounded, so an unflushed tail fails this test instead of hanging it - the handler lets go
+            # two seconds later, the connection closes, and the bytes arrive with it.
+            if not reader.wait(2.0):
+                waiting.append("the reader was still waiting while the L2 promote ran")
+            return out
+
+        self.svc.l2_promote = slow_promote
+        with mock.patch.object(server_api.BaseHTTPRequestHandler, "wbufsize", -1):
+            port = self.serve_it()
+            stream = LiveStream(port, asked(auto_image=True, stream=True,
+                                            image_options=self.picture_options()))
+            self.addCleanup(stream.close)
+            self.assertIsNotNone(stream.until(self._closing), stream.frames)   # the words are over
+            self.assertTrue(frames_until(stream, "data: [DONE]"), stream.frames)
+            # ... and it arrived with the connection still open: the card has not been handed back yet
+            self.assertFalse(stream.ended, stream.frames)
+            reader.set()                                      # let the room go home
+            self.assertEqual(stream.drain()[-1], "data: [DONE]", stream.frames)
+        self.assertTrue(self.settle(1), self.tier)
+        self.assertEqual(waiting, [], stream.frames)          # the promote never once ran ahead of the reader
+        self.assertEqual([t["which"] for t in self.tier], ["demote", "promote"])   # once, after the stream ended
+
+    def test_the_written_end_of_a_stream_is_flushed_before_anything_slow_follows_it(self):
+        """The shape that makes the test above true, pinned in the source: the flush sits between the [DONE] bytes
+        and everything after them.  The rest of that block is teardown - serve/server.py _inline_finish hands the
+        spare card back, several seconds of it - so a tail written without a flush is the end of the stream only
+        when the connection closes, not when the answer is really over."""
+        lines = (ROOT / "serve" / "server.py").read_text(encoding="utf-8").splitlines()
+        wrote = [i for i, line in enumerate(lines) if line.strip() == r'self.wfile.write(b"data: [DONE]\n\n")']
+        self.assertEqual(len(wrote), 1, wrote)                # the one place a normal stream ends
+        after = [line.strip() for line in lines[wrote[0] + 1:wrote[0] + 14]
+                 if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(after[0], "self.wfile.flush()", after)
+        self.assertNotIn("give_card_back", after)             # nothing hands the card back before the flush
 
 
 if __name__ == "__main__":

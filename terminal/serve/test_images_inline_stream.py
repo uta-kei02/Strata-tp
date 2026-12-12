@@ -9,6 +9,10 @@ strata_image_for) on one worker thread - one picture at a time, so the spare car
 before every slot it promised has been answered.  A request that did not raise its ceiling - and an answer that held
 no marker - is answered byte for byte the way it always was, verdict included.
 
+The four-chapter turn the live box recorded is checked as one stream: four slots, four pictures, every chapter still
+readable.  And a url is checked too, because a phone on the LAN is a different reader: a picture url built on another
+host is refused by the page's own whitelist (serve/web/app.js imgSrc), so it is built from the Host the request sent.
+
     python -m unittest serve.test_images_inline_stream -v
 """
 from __future__ import annotations
@@ -17,6 +21,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -24,6 +29,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -55,7 +61,23 @@ STORY = "</think>\n\n" + BODY
 BODY_TWO = BODY.partition(f"\n{MARK_THREE}")[0]
 CLEAN_TWO = BODY_TWO.replace(MARK_ONE, "").replace(MARK_TWO, "")
 STORY_TWO = "</think>\n\n" + BODY_TWO
+SCENE_FOUR = "a young keeper lighting the lamp with her own hands"
+MARK_FOUR = f"{HEAD} {SCENE_FOUR}{TAIL}"
+# the live turn, reproduced: four chapters, four marked scenes, a request whose ceiling was four
+BODY_FOUR = (f"Chapter one.  The keeper climbed the stair before the sun.\n{MARK_ONE}\n"
+             f"The light turned once and the sea went gold.\nChapter two.  Inside, the lamp burned low.\n{MARK_TWO}\n"
+             f"He slept, and the tower kept its watch.\nChapter three.  A fox came in out of the fog.\n{MARK_THREE}\n"
+             f"Nothing else was asked for.\nChapter four.  She was not the keeper anybody remembered.\n{MARK_FOUR}\n"
+             "The tower kept her name anyway.")
+CLEAN_FOUR = (BODY_FOUR.replace(MARK_ONE, "").replace(MARK_TWO, "")
+              .replace(MARK_THREE, "").replace(MARK_FOUR, ""))
+STORY_FOUR = "</think>\n\n" + BODY_FOUR
 PLAIN = "</think>\n\nChapter one.  The keeper climbed the stair, and that was the whole of it."
+
+# the words the page's own whitelist may show (serve/web/app.js imgSrc); a url built on another host is invisible
+APP_URL_WHITELIST = r"^/v1/images/files/[A-Za-z0-9-]+(?:\.png)?$"
+# a reader on another machine, named from the documentation range (RFC 5737) so it is no real address of any box
+LAN_HOST = "192.0.2.20:8002"
 
 # the one-picture verdict of the old path, for the turns that must still fall back to it
 VERDICT = '</think>\n\n{"draw": true, "prompt": "one ordinary picture", "negative_prompt": "", "size": ""}'
@@ -106,10 +128,21 @@ class InlineScenesOverHttp(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=120) as r:
             return r.status, json.loads(r.read())
 
-    def stream(self, body):
+    def stream(self, body, host: str = ""):
+        """The streamed answer, read whole.  `host` replaces the Host header: that is how a phone on another
+        machine reaches this very server, and serve/server.py _base_url builds every picture url from it."""
         c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=120)
         try:
-            c.request("POST", CHAT, json.dumps(body), {"Content-Type": "application/json"})
+            raw = json.dumps(body)
+            if host:
+                # putrequest would add its own Host first, and a handler reads the first one it is given
+                c.putrequest("POST", CHAT, skip_host=True, skip_accept_encoding=True)
+                c.putheader("Host", host)
+                c.putheader("Content-Type", "application/json")
+                c.putheader("Content-Length", str(len(raw.encode())))
+                c.endheaders(raw.encode())
+            else:
+                c.request("POST", CHAT, raw, {"Content-Type": "application/json"})
             r = c.getresponse()
             raw, status = r.read(), r.status
         finally:
@@ -169,6 +202,61 @@ class InlineScenesOverHttp(unittest.TestCase):
         self.assertEqual(words_in(chunks), CLEAN)                                  # the third marker is still removed
         self.assertNotIn(SCENE_THREE, words_in(chunks))
         self.assertEqual(self.svc.images.totals["images"], 2)
+
+    def test_four_chapters_keep_their_four_scenes_in_the_order_the_story_asked_for_them(self):
+        """The turn the live box recorded: four chapters, four markers, a ceiling of four.  Nothing may be dropped on
+        the way - not a chapter of the story, not a slot, not a picture - and every slot must be announced while the
+        chapter beside it is still being written."""
+        self.start([STORY_FOUR])
+        chunks, last = self.stream(asked(auto_image=True, stream=True,
+                                         image_options={"max_images": 4, "seed": 5, "response_format": "b64_json"}))
+        self.assertEqual(last, "data: [DONE]")
+        self.assertEqual(words_in(chunks), CLEAN_FOUR)
+        for chapter in ("Chapter one.", "Chapter two.", "Chapter three.", "Chapter four."):
+            self.assertIn(chapter, words_in(chunks))                     # every chapter is still there to read
+        self.assertNotIn("[[IMAGE", json.dumps([c for c in chunks if c.get("choices")]))
+        scenes = [SCENE_ONE, SCENE_TWO, SCENE_THREE, SCENE_FOUR]
+        self.assertEqual([s["slot"] for s in slots_in(chunks)], [0, 1, 2, 3])
+        self.assertEqual([s["prompt"] for s in slots_in(chunks)], scenes)
+        pics = pictures_in(chunks)
+        self.assertEqual([p["slot"] for p in pics], [0, 1, 2, 3])
+        self.assertEqual([p["prompt"] for p in pics], scenes)
+        self.assertTrue(all(p["draw"] for p in pics), pics)
+        closing = next(i for i, c in enumerate(chunks)
+                       if c.get("choices") and c["choices"][0].get("finish_reason"))
+        queued = [i for i, c in enumerate(chunks) if "strata_image_slot" in c]
+        got = [i for i, c in enumerate(chunks) if "strata_image" in c]
+        for i in range(4):                                               # announced while the story ran, drawn after
+            self.assertLess(queued[i], closing)
+            self.assertLess(queued[i], got[i])
+        self.assertEqual(len(set(got)), 4)                               # every promise answered, none twice
+        self.assertEqual(len(queued), 4)
+        self.assertEqual(self.svc.images.totals["images"], 4)
+        self.assertEqual(self.engine.calls, 1)
+
+    def test_a_picture_for_a_reader_on_another_machine_is_a_url_that_reader_can_reach(self):
+        """A phone at http://<lan>:8002 sends its own Host, and the page will only show a picture whose url is its own
+        origin (serve/web/app.js imgSrc).  A url built on 127.0.0.1 - or on any other host - would be silently
+        refused, and the illustration would never appear.  The url therefore follows the Host of the request."""
+        self.start([STORY_TWO])
+        chunks, _ = self.stream(asked(auto_image=True, stream=True,
+                                      image_options={"max_images": 4, "seed": 5, "response_format": "url"}),
+                                host=LAN_HOST)
+        pics = pictures_in(chunks)
+        self.assertEqual([p["slot"] for p in pics], [0, 1])
+        for pic in pics:
+            self.assertTrue(pic["draw"], pic)
+            self.assertNotIn("b64_json", pic)                            # the reader asked for urls, not megabytes
+            parts = urlsplit(pic["url"])
+            self.assertEqual(f"{parts.scheme}://{parts.netloc}", f"http://{LAN_HOST}", pic["url"])
+            self.assertTrue(re.fullmatch(APP_URL_WHITELIST, parts.path), pic["url"])
+        again, _ = self.stream(asked(auto_image=True, stream=True,
+                                     image_options={"max_images": 4, "seed": 5, "response_format": "url"}))
+        for pic in pictures_in(again):                                   # the same server, a different reader
+            self.assertNotEqual(urlsplit(pic["url"]).netloc, LAN_HOST, pic["url"])
+            self.assertEqual(urlsplit(pic["url"]).netloc,
+                             f"127.0.0.1:{self.httpd.server_address[1]}", pic["url"])
+            self.assertTrue(re.fullmatch(APP_URL_WHITELIST, urlsplit(pic["url"]).path), pic["url"])
 
     def test_a_draw_that_failed_its_runner_still_answers_its_slot(self):
         self.start([STORY])
@@ -296,6 +384,58 @@ class TheCardsQueue(unittest.TestCase):
         pics = [f["strata_image"] for f in frames if "strata_image" in f]
         self.assertEqual([p["slot"] for p in pics], [0, 1, 2])
         self.assertTrue(all(f["choices"] == [] for f in frames), frames)
+
+    def test_four_markers_inside_one_delta_open_their_slots_in_the_order_they_stood(self):
+        """A real engine delivers several tokens at once, so one content delta can carry whole scenes.  Numbering them
+        in reading order - and answering all four - is what a chapter-by-chapter story depends on."""
+        seen = []
+
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
+            seen.append(prompt)
+            return {"draw": True, "prompt": prompt}
+
+        words = ("Chapter one.  The sea.\n" + MARK_ONE + "\nChapter two.  The lamp.\n" + MARK_TWO + "\n"
+                 "Chapter three.  The nets.\n" + MARK_THREE + "\nChapter four.  Her own hands.\n" + MARK_FOUR
+                 + "\nThe end.")
+        clean = words.replace(MARK_ONE, "").replace(MARK_TWO, "").replace(MARK_THREE, "").replace(MARK_FOUR, "")
+        turn = self.turn(limit=4)
+        shown = ""
+        with mock.patch("serve.server.strata_image_for", fake_for):
+            shown += turn.watch(self.chunk(words))["choices"][0]["delta"]["content"]
+            closing = self.chunk("", finish=True)
+            turn.watch(closing)
+            shown += closing["choices"][0]["delta"].get("content") or ""
+            frames = turn.wait_frames(timeout=30.0)
+        turn.join()
+        self.assertEqual(shown, clean)                                   # four markers out, every word left in
+        self.assertEqual(turn.slots, 4)
+        self.assertEqual(seen, [SCENE_ONE, SCENE_TWO, SCENE_THREE, SCENE_FOUR])
+        self.assertEqual([f["strata_image_slot"]["slot"] for f in frames if "strata_image_slot" in f], [0, 1, 2, 3])
+        self.assertEqual([f["strata_image"]["slot"] for f in frames if "strata_image" in f], [0, 1, 2, 3])
+
+    def test_a_marker_the_answer_closes_in_its_last_chunk_is_still_a_scene(self):
+        """finish_reason can ride the very delta whose bytes close a marker.  That scene asked for a picture like any
+        other: the promise it is owed must not be dropped because the answer was over on the same frame - and the
+        characters of a marker that really closed must not come back as prose."""
+        seen = []
+
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
+            seen.append(prompt)
+            return {"draw": True, "prompt": prompt}
+
+        turn = self.turn()
+        with mock.patch("serve.server.strata_image_for", fake_for):
+            closing = self.chunk(f"the last page\n{MARK_FOUR}", finish=True)
+            shown = turn.watch(closing)["choices"][0]["delta"].get("content") or ""
+            frames = turn.wait_frames(timeout=30.0)
+        turn.join()
+        self.assertEqual(shown, "the last page\n")                        # the marker closed: nothing came back as text
+        self.assertEqual(turn.slots, 1)
+        self.assertEqual(seen, [SCENE_FOUR])
+        self.assertEqual([f["strata_image_slot"]["slot"] for f in frames if "strata_image_slot" in f], [0])
+        pics = [f["strata_image"] for f in frames if "strata_image" in f]
+        self.assertEqual([p["slot"] for p in pics], [0])
+        self.assertTrue(all(p["draw"] and p["prompt"] == SCENE_FOUR for p in pics), pics)
 
     def test_a_reader_that_hung_up_stops_every_picture_still_in_line(self):
         started, gate = [], threading.Event()

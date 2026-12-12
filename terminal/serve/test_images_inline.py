@@ -146,6 +146,36 @@ class TheMarkerReader(unittest.TestCase):
         self.assertEqual(prompts, [])
         self.assertEqual(shown, "one  two  three ")
 
+    def test_a_blank_marker_spends_none_of_the_ceiling(self):
+        """A marker that named no scene asked for no picture, so it may not eat one of the slots the request paid
+        for.  The line that closes the ceiling must be the fifth SCENE, never one of the blanks in between - and the
+        chunked reader and the whole-answer reader must still agree about which markers those were."""
+        blank, wide = "[[IMAGE:]]", "[[IMAGE:   ]]"
+        third, fourth, fifth = "[[IMAGE: a third scene]]", "[[IMAGE: a fourth]]", "[[IMAGE: a fifth scene]]"
+        answer = "\n".join([f"one {MARK}", blank, f"two {images_api.MARKER_HEAD} {TWO}]]", wide,
+                            f"three {third}", fourth, blank, f"four {fifth}"])
+        shown, prompts = read_all(answer, 4)
+        self.assertEqual(prompts, [ONE, TWO, "a third scene", "a fourth"])
+        self.assertNotIn("a fifth scene", shown)                        # the ceiling drew the line, not the blanks
+        self.assertNotIn("[[IMAGE", shown)
+        self.assertNotIn("]]", shown)
+        for word in ("one", "two", "three", "four"):
+            self.assertIn(word, shown)                                  # and every chapter of the story is intact
+        self.assertEqual(shown, answer.replace(MARK, "").replace(f"{images_api.MARKER_HEAD} {TWO}]]", "")
+                           .replace(third, "").replace(fourth, "").replace(fifth, "")
+                           .replace(blank, "").replace(wide, ""))
+        reader = images_api.InlineMarkers(4)
+        reader.feed(answer)
+        self.assertEqual(reader.found, 5)                               # five scenes named: three blanks cost nothing
+        whole, whole_prompts = images_api.split_inline_markers(answer, 4)
+        self.assertEqual((whole, whole_prompts), (shown, prompts))
+
+    def test_a_ceiling_of_one_still_lets_the_first_scene_past_its_blanks(self):
+        """The old single-picture turn, now with blanks in front of it: one scene, the first one that spoke."""
+        shown, prompts = read_all("[[IMAGE:]] [[IMAGE:   ]] " + MARK + " and the rest", 1)
+        self.assertEqual(prompts, [ONE])
+        self.assertEqual(shown, "  " + " and the rest")
+
     def test_a_marker_inside_a_marker_takes_the_first_closing_brackets(self):
         shown, prompts = read_all("[[IMAGE: [[IMAGE: a fox]]")
         self.assertEqual(prompts, ["[[IMAGE: a fox"])                  # no nesting contract; nothing is lost

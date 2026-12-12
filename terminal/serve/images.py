@@ -368,8 +368,9 @@ class InlineMarkers:
     answer was tokenized.  Flush at the end: what was still being watched is not a marker, and comes back as text.
 
     A marker past `limit` is taken out of the answer all the same - the reader asked for at most `limit` pictures, not
-    for a body that repeats the marker - but it is not returned, so it earns no slot and no draw.  An empty marker is
-    the same: removed, nothing drawn."""
+    for a body that repeats the marker - but it is not returned, so it earns no slot and no draw.  An empty marker
+    (`[[IMAGE:]]`) is removed just as politely and asks for nothing, so it spends none of the ceiling either: the
+    pictures the reader allowed stay available to the markers that actually named a scene."""
 
     def __init__(self, limit: int = 1):
         self.limit = max(1, int(limit))
@@ -396,12 +397,13 @@ class InlineMarkers:
                 rest = rest[at:]
                 break
             out.append(rest[:at])
-            self.found += 1
             inner = rest[at + len(MARKER_HEAD):end]
             rest = rest[end + len(MARKER_TAIL):]
             prompt = marker_prompt(inner)
-            if prompt and self.found <= self.limit:
-                prompts.append(prompt)
+            if prompt:                                        # only a marker that named a scene is a picture asked
+                self.found += 1                               #  for; an empty one asked for nothing, so it counts 0
+                if self.found <= self.limit:
+                    prompts.append(prompt)
         self._rest = rest
         return "".join(out), prompts
 
@@ -418,6 +420,58 @@ def split_inline_markers(text, limit: int = 1) -> tuple[str, list]:
     clean, prompts = reader.feed(text if isinstance(text, str) else "")
     rest, _ = reader.flush()
     return clean + rest, prompts
+
+
+# what one runner names the file it draws with; "images" writes it there and the drawer reads it back from there.
+# sd-cli is deliberately absent: its "diffusion_model" is the ggml weight the start line never named, and the line a
+# setup-written sd-cli section printed has to stay the line it always printed.
+STARTUP_FILE_KEY = {"sdxl_python": "checkpoint", "comfy_api": "workflow", JIT_RUNNER: "checkpoint"}
+
+
+def _startup_name(value) -> str:
+    """A file name, never a folder: the start line says what this server draws with, not where it lives."""
+    text = str(value if value is not None else "").strip()
+    return Path(text).name if text else ""
+
+
+def _startup_model_name(cfg: dict, runner: str) -> str:
+    """The model the settings point at, as a bare name.
+
+    Three spellings, in the order a draw reads them: an explicit "model_name" label, then a named "model" (a profile
+    id, a "browse:<folder>/<file>" reference, or the section the web page filled in), then this runner's own file key -
+    sd-cli excepted, which never named a file here and falls back to the default name below.
+    Nothing here touches the disk - a machine with the model drive unmounted still starts, and still says what it was
+    set up to draw."""
+    label = _startup_name(cfg.get("model_name"))
+    if label:
+        return label
+    picked = cfg.get("model")
+    if isinstance(picked, str) and picked.strip():
+        for entry in ModelBrowser._named(cfg.get("profiles")):
+            if str(entry.get("id") or "") == picked.strip():
+                hit = _startup_name(entry.get("path"))
+                if hit:
+                    return hit
+        found = BROWSE_REF.match(picked.strip())
+        if found:
+            return _startup_name(found.group(2))
+    elif isinstance(picked, dict):
+        return _startup_name(picked.get("rel_path") or picked.get("path"))
+    return _startup_name(cfg.get(STARTUP_FILE_KEY.get(runner, "")))
+
+
+def startup_label(cfg: dict) -> str:
+    """The image half of the start line: the model this server was configured for, and the program that will draw it.
+
+    The default name on the sd-cli backend is only true of the settings that setup wrote.  A config that picked a
+    different runner - a python checkpoint, a ComfyUI workflow, the synthesis worker - draws something else entirely,
+    so the runner and the file it names say the label, and only a sd-cli section may answer for "backend"."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    runner = cfg.get("runner") if cfg.get("runner") in ALL_RUNNERS else "sd-cli"
+    name = _startup_model_name(cfg, runner) or MODEL_NAME
+    quant = str(cfg.get("quant") or "")
+    backend = str(cfg.get("backend") or "") if runner == "sd-cli" else runner
+    return f"{name} {quant} on {backend or '?'}"
 
 
 def image_request(options, prompt: str, negative_prompt=None, size=None, cfg=None) -> dict:

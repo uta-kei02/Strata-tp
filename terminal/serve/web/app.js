@@ -1263,10 +1263,19 @@ function onAutoImage(m, info) {
     toast("warn", tr("chat.autoImageFail", "The picture could not be drawn"), String(m.autoImage.error), 8000);
 }
 
+// the box this turn owns: a direct child of the message row, never something deeper inside it.  An answer that wove
+// its illustrations into its own text builds frames that wear this same class inside the bubble (wovenNode), and a
+// search that reached into the story would take one of those frames away on every frame of the stream.
+function ownAutoImageBox(el) {
+  for (const child of (el && el.children) || [])
+    if (child.classList && child.classList.contains("msg-auto-image")) return child;
+  return null;
+}
+
 // draw (or drop) the box.  Only the parts that changed get rebuilt, and every word goes through textContent.
 function renderAutoImage(el, m) {
   const state = autoImageState(m.autoImage);
-  const shown = el.querySelector(".msg-auto-image");
+  const shown = ownAutoImageBox(el);
   if (state.kind === "none") { if (shown) shown.remove(); return; }
   const key = [state.kind, state.src, state.prompt, state.error].join("|");
   if (shown && shown.dataset.key === key) return;
@@ -1317,13 +1326,18 @@ function wovenKey(seg) {
   return [seg.state, seg.src, seg.error, seg.prompt].join("|");
 }
 function wovenWords(node, seg) {
-  node.dataset.md = seg.text;
-  node.innerHTML = answerMarkdown(seg.text);           // the escaper inside markdown() owns this text, as it always did
-  if (settings.math) StrataMath.hydrate(node);
+  try {
+    node.innerHTML = answerMarkdown(seg.text);           // the escaper inside markdown() owns this text, as it always did
+    if (settings.math) StrataMath.hydrate(node);
+    node.dataset.md = seg.text;                    // a run remembers its words only once they really got printed
+  } catch (err) {
+    node.dataset.md = "";                                                              // the next frame tries again
+    node.textContent = seg.text;                                    // until then the story still reads unbroken
+    if (console && console.warn) console.warn("strata: an answer run could not be printed", err);
+  }
 }
 // one frame: waiting, a reason it will not come, or the picture itself with its download and its drawn prompt
-function wovenPicture(box, seg) {
-  box.dataset.key = wovenKey(seg);
+function wovenFrame(box, seg) {
   box.textContent = "";
   if (seg.state === "queued") {
     box.appendChild(imgEl("span", "muted cursor", tr("chat.inlineDrawing", "Drawing illustration #{n}...",
@@ -1349,6 +1363,18 @@ function wovenPicture(box, seg) {
   if (seg.prompt)
     box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: seg.prompt})));
 }
+// a frame is built where the story can survive it: a helper that threw on one illustration costs that one frame its
+// picture and its caption, never the chapters around it - and with no key left, the next frame builds it again.
+function wovenPicture(box, seg) {
+  try {
+    wovenFrame(box, seg);
+    box.dataset.key = wovenKey(seg);
+  } catch (err) {
+    box.dataset.key = "";
+    box.textContent = seg.prompt || "";
+    if (console && console.warn) console.warn("strata: an illustration could not be built", err);
+  }
+}
 function wovenNode(seg, i) {
   const box = document.createElement("div");
   box.dataset.seg = String(i);
@@ -1367,10 +1393,16 @@ function wovenNode(seg, i) {
 function renderWovenAnswer(bubble, m) {
   const segs = m.segments || [];
   const shape = segs.map((s) => (s.kind === "text" ? "t" : "p" + s.slot)).join(",");
+  // a node taken away by something outside this function would leave the runs and the children out of step: drop the
+  // shape claim, so the story below is rebuilt whole instead of writing run i onto whatever child happens to sit at i.
+  if (bubble.dataset.woven === shape && bubble.children.length !== segs.length) bubble.dataset.woven = "";
+  // a new run, or a node that went missing under us: the whole story is rebuilt, in order.  The nodes are built
+  // before the bubble is emptied, so one run that threw leaves the runs beside it exactly where they were.
   if (bubble.dataset.woven !== shape) {
+    const nodes = segs.map((seg, i) => wovenNode(seg, i));
     bubble.textContent = "";
-    bubble.dataset.woven = shape;
-    segs.forEach((seg, i) => bubble.appendChild(wovenNode(seg, i)));
+    nodes.forEach((n) => bubble.appendChild(n));
+    bubble.dataset.woven = shape;              // the shape is claimed only once the last run is really in place
     return;
   }
   segs.forEach((seg, i) => {
