@@ -7851,19 +7851,36 @@ class InlinePictureTurn:
             self._owed = max(0, self._owed - sum(1 for f in frames if "strata_image" in f))
         return frames
 
-    def wait_frames(self, timeout=None) -> list:
-        """Every frame still owed, waiting for the card.  The answer is over but the story is not: the stream must
-        not close while a reader is still being promised an illustration, so the request calls this before [DONE].
-        It gives up the moment the client hangs up or the turn is cancelled, and after INLINE_TURN_WAIT_S."""
+    def iter_wait_frames(self, timeout=None):
+        """Every frame still owed, one batch at a time, as the card hands each one over.  The answer is over but
+        the story is not: the stream may not close while a reader is still being promised an illustration, so the
+        request walks this before [DONE].  Yielding instead of collecting is the whole point - a scene reaches the
+        connection the moment its png is done, with the next scene still on the card.  Collected first, the reader
+        of a four-scene story watched placeholders for ~100 s and then got every picture at once.  It gives up the
+        moment the client hangs up or the turn is cancelled, and after INLINE_TURN_WAIT_S; nothing here is held
+        between yields, so a caller that walks away mid-iteration still reaches its own finally."""
         until = time.monotonic() + (INLINE_TURN_WAIT_S if timeout is None else float(timeout))
-        out = self._take()
+        ready = self._take()
+        if ready:
+            yield ready
         while self._owed > 0 and not self._stop.is_set() and not self._gone():
             left = until - time.monotonic()
             if left <= 0:
                 break
             with self._wake:
-                self._wake.wait(min(0.5, left))
-            out.extend(self._take())
+                if not self._frames:                      # what landed while we were writing goes out first
+                    self._wake.wait(min(0.5, left))
+            ready = self._take()
+            if ready:
+                yield ready
+
+    def wait_frames(self, timeout=None) -> list:
+        """Every frame still owed, collected: the same wait as iter_wait_frames(), returned as one list.  For the
+        answers that were never streamed (inline_results), where there is no placeholder to watch and the whole
+        reply is written at once anyway."""
+        out = []
+        for ready in self.iter_wait_frames(timeout):
+            out.extend(ready)
         return out
 
     def abort(self) -> None:
@@ -9641,9 +9658,13 @@ def make_handler(svc: Service):
                     self._write_inline()      # a scene that was just promised, or a picture the card just finished
                 if self.inline_turn is not None:
                     # the story is written; the card may still owe it a picture.  [DONE] may not close the stream
-                    # while a reader is being promised an illustration, so every owed frame goes out first (and a
-                    # client that hung up stops the wait on the spot - cancel is set, and nothing more is drawn)
-                    self._write_inline(self.inline_turn.wait_frames())
+                    # while a reader is being promised an illustration, so every owed frame goes out first - and
+                    # each one goes out the moment it is ready, one write + flush per scene, rather than as one
+                    # batch when the last picture lands (that batching is what held four scenes back until they
+                    # appeared together, ~100 s after the words).  A client that hung up stops the wait on the spot
+                    # - the write fails, cancel is set, and nothing more is drawn.
+                    for ready in self.inline_turn.iter_wait_frames():
+                        self._write_inline(ready)
                 extra = (None if (self.inline_turn is not None and self.inline_turn.slots)
                          else self._auto_image(req, messages, cancel))
                 if extra is not None:
@@ -9728,8 +9749,8 @@ def make_handler(svc: Service):
         def _write_inline(self, frames=None) -> None:
             """The inline picture frames that are ready, on this connection now.  Nothing waits unless the caller
             hands a list to wait for: the answer's own cadence carries a queued notice or a finished png out while
-            it streams, and wait_frames() brings the last ones after the words.  One writer per connection - the
-            card's thread only fills the queue, never the socket."""
+            it streams, and iter_wait_frames() brings the last ones after the words, one picture at a time.  One
+            writer per connection - the card's thread only fills the queue, never the socket."""
             turn = self.inline_turn
             if turn is None:
                 return

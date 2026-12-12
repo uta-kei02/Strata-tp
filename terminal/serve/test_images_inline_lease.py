@@ -12,13 +12,22 @@ then rides the lease (gpu_turn(lease=...)) and asks for nothing, and the tier go
 finally.  These tests watch the two tier moves, the answer's own progress and the card's visits from outside, so
 "the first picture drew beside the words" and "one demote, one promote, three scenes" are measurements.
 
+Commit 42 joins them for the last half of the same story: the answer ended, the card was still drawing, and the
+frames for those scenes were collected and written only once the LAST picture landed - so a reader watched
+placeholders for ~100 s and then every illustration appeared together.  serve/server.py iter_wait_frames() hands
+each frame to the connection as the card finishes it, and the tests below read the raw stream as it arrives to
+prove that: a scene is readable while the next one is still blocked on the card.
+
     python -m unittest serve.test_images_inline_lease -v
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import json
+import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -33,12 +42,13 @@ sys.path.insert(0, str(ROOT))
 from serve import images as images_api                                       # noqa: E402
 from serve import server as server_api                                      # noqa: E402
 from serve.frontend import ChatTemplate                                     # noqa: E402
-from serve.server import ByteTokenizer, InlinePictureTurn, Service, serve    # noqa: E402
+from serve.server import (ByteTokenizer, InlinePictureTurn, Service, inline_results,
+                          serve)                                             # noqa: E402
 from serve.test_images import fake_args, image_cfg                           # noqa: E402
 from serve.test_images_auto import Counting, fake_png                        # noqa: E402
 from serve.test_images_inline_stream import (                               # noqa: E402
-    CLEAN_TWO, MARK_ONE, PLAIN, SCENE_ONE, SCENE_THREE, SCENE_TWO, STORY, STORY_TWO, VERDICT, asked, pictures_in,
-    words_in)
+    CLEAN_TWO, MARK_ONE, MARK_TWO, PLAIN, SCENE_ONE, SCENE_THREE, SCENE_TWO, STORY, STORY_TWO, VERDICT, asked,
+    pictures_in, words_in)
 
 TEMPLATE = ROOT / "serve" / "chat_template.jinja"
 CHAT = "/v1/chat/completions"
@@ -51,6 +61,8 @@ UP = {"ok": True, "state": "active", "took_ms": 780.0, "met_target": True, "free
 
 MOVES = ("demote", "promote", "draw_end")     # the card's ledger: one room, then every picture, then home
 TIER = ("demote", "promote")                 # the two engine moves on their own
+GATE_WAIT_S = 30.0                           # how long a stand-in picture is allowed to be held by a test
+FIRST_FRAME_S = 8.0                          # ... and how long a finished scene may take to reach the reader
 
 
 def chunk(text, finish=False):
@@ -64,6 +76,108 @@ def chunk(text, finish=False):
 def moves_in(marks, which=MOVES) -> list:
     """The card's ledger, out of a timeline that also holds the answer's own start and end."""
     return [m for m in marks if m in which]
+
+
+class LiveStream:
+    """One /v1/chat/completions stream read straight off the socket, event by event.
+
+    `stream()` below is what the commit-41 tests use, and it reads the whole response before looking at it - the
+    exact blind spot Commit 42 is about.  A frame the server flushed while scene #2 was still on the card has to
+    be readable at that moment, so this takes the raw bytes and cuts them where an SSE event ends, and keeps
+    every event in arrival order for the assertions that come after.  This server speaks HTTP/1.0 for exactly
+    that reason (serve/server.py Handler.protocol_version): the connection closing is the end of the stream."""
+
+    def __init__(self, port: int, body: dict, timeout: float = 60.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        raw = json.dumps(body).encode()
+        head = (f"POST {CHAT} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(raw)}\r\n\r\n").encode()
+        self.sock.sendall(head + raw)
+        self.buf, self.ended, self.frames = b"", False, []
+        self._read_head(timeout)
+
+    def _pump(self, deadline: float) -> bool:
+        """One socket read into the buffer; False when the peer is gone or the deadline ran out."""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        self.sock.settimeout(min(left, 0.25))
+        try:
+            piece = self.sock.recv(65536)
+        except (TimeoutError, socket.timeout):
+            return True                                     # nothing yet, but the stream is still open
+        except OSError:
+            self.ended = True
+            return False
+        if not piece:
+            self.ended = True
+            return False
+        self.buf += piece
+        return True
+
+    def _read_head(self, timeout: float) -> int:
+        deadline = time.monotonic() + timeout
+        while b"\r\n\r\n" not in self.buf:
+            if not self._pump(deadline):
+                raise AssertionError(f"the stream sent no response headers: {self.buf[:200]!r}")
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        self.status = int(head.split(b"\r\n", 1)[0].split(b" ")[1])
+        return self.status
+
+    def event(self, timeout: float = 8.0):
+        """The next SSE event body, or None when `timeout` ran out (or the connection ended).  `elapsed` is how
+        long that wait took: the number the live box got wrong by about a hundred seconds."""
+        deadline, started = time.monotonic() + timeout, time.monotonic()
+        while b"\n\n" not in self.buf and not self.ended:
+            self._pump(deadline)
+        self.elapsed = time.monotonic() - started
+        if b"\n\n" not in self.buf:
+            return None
+        body, self.buf = self.buf.split(b"\n\n", 1)
+        self.frames.append(body.decode())
+        return self.frames[-1]
+
+    def payloads(self) -> list:
+        """The JSON payloads read so far, in order - keep-alive comments and [DONE] are not payloads."""
+        out = []
+        for frame in self.frames:
+            for line in frame.split("\n"):
+                if line.startswith("data: ") and line[6:].strip() not in ("", "[DONE]"):
+                    out.append(json.loads(line[6:]))
+        return out
+
+    def until(self, pick, timeout: float = FIRST_FRAME_S):
+        """Read until `pick(payloads)` finds something and hand it back; None when the wait ran out.  Everything
+        read on the way stays in `frames`, so the order the stream really delivered can still be asserted."""
+        deadline = time.monotonic() + timeout
+        while True:
+            hit = pick(self.payloads())
+            if hit is not None:
+                return hit
+            left = deadline - time.monotonic()
+            if left <= 0 or self.ended:
+                return None
+            self.event(min(left, 0.5))
+
+    def drain(self, timeout: float = 60.0) -> list:
+        """The rest of the stream, to the end.  HTTP/1.0: the connection closes right after [DONE], so the end of
+        the stream is also the end of the request - its finally, promote included, has run by then."""
+        deadline = time.monotonic() + timeout
+        while not self.ended and time.monotonic() < deadline:
+            self.event(min(1.0, max(0.05, deadline - time.monotonic())))
+        return self.frames
+
+    def walk_away(self) -> None:
+        """Close the tab: an RST, so the write the server makes when the scene it was waiting for lands fails
+        instead of vanishing into a buffer nobody will ever read."""
+        with contextlib.suppress(OSError):
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.sock.close()
 
 
 class Staged(Counting):
@@ -96,6 +210,7 @@ class CardStandIn(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.marks, self.tier, self.draws, self.leases = [], [], [], []
+        self.gates = {}                     # prompt -> Event: hold one scene on the card, on purpose
         self.refuse_lease = False
         self.httpd = None
         self.real_lease, self.real_draw = images_api.take_gpu_lease, server_api.strata_image_for
@@ -126,6 +241,9 @@ class CardStandIn(unittest.TestCase):
                   "finished": False}
         self.draws.append(record)
         self.marks.append("draw_start")
+        gate = self.gates.get(record["prompt"])
+        if gate is not None:
+            gate.wait(GATE_WAIT_S)                          # the test is looking; the card may wait
         try:
             return self.real_draw(*args, **kwargs)
         finally:
@@ -143,6 +261,7 @@ class CardStandIn(unittest.TestCase):
     def build(self, script, gpu_policy: str = "l2_demote", delay_s: float = 0.0):
         for bucket in (self.marks, self.tier, self.draws, self.leases):
             del bucket[:]
+        self.gates.clear()
         tok = ByteTokenizer()
         self.engine = Staged(tok, script, self.marks, delay_s)
         self.svc = Service(self.engine, tok, ChatTemplate(TEMPLATE))
@@ -347,6 +466,130 @@ class CardStandIn(unittest.TestCase):
         turn.give_card_back()
         self.assertIs(self.draws[0]["finished"], True)
         self.assertEqual(moves_in(self.marks), ["demote", "draw_end", "promote"])
+
+    # ---- the stream, scene by scene (Commit 42) --------------------------------------------------------------
+
+    @staticmethod
+    def _closing(payloads):
+        """The chunk that ended the answer, once it has been read."""
+        return next((c for c in payloads if c.get("choices") and c["choices"][0].get("finish_reason")), None)
+
+    @staticmethod
+    def _scene(payloads, slot: int):
+        """The frame that carries scene `slot`'s finished picture, once it has been read."""
+        return next((x for x in pictures_in(payloads) if x.get("slot") == slot), None)
+
+    def test_a_late_scene_reaches_the_reader_the_moment_the_card_finishes_it(self):
+        """The ~100 s batch, undone.  wait_frames() used to collect every owed frame and hand the list back only
+        once the LAST promised picture had landed, so while the story's remaining scenes drew the connection
+        wrote nothing at all - and then every illustration appeared together.  serve/server.py
+        iter_wait_frames() hands each frame to the request as the card finishes it, so here scene #1 is readable
+        with scene #2 still on the card.
+
+        Both scenes are gated on the card and let go one at a time, so "the next one is not finished yet" is a
+        fact this test holds open rather than a race it hopes to win."""
+        self.build([STORY_TWO], delay_s=0.008)
+        scene_one, scene_two = threading.Event(), threading.Event()
+        self.gates.update({SCENE_ONE: scene_one, SCENE_TWO: scene_two})
+        port = self.serve_it()
+        body = asked(auto_image=True, stream=True, image_options=self.picture_options())
+        stream = LiveStream(port, body)
+        self.addCleanup(stream.close)
+        self.assertIsNotNone(stream.until(self._closing), stream.frames)
+        # the words are over and both pictures are still owed: not one of them has reached the reader yet
+        self.assertIn("answer_end", self.marks)
+        self.assertEqual([m for m in self.marks if m == "draw_end"], [])
+        self.assertNotIn("data: [DONE]", stream.frames)
+        started = time.monotonic()
+        scene_one.set()                                    # the card finishes scene #1, now
+        first = stream.until(lambda p: self._scene(p, 0))
+        waited = time.monotonic() - started
+        self.assertIsNotNone(first, stream.frames)         # and the reader has it at that moment
+        self.assertTrue(first["draw"], first)
+        self.assertEqual(first["prompt"], SCENE_ONE)
+        self.assertLess(waited, FIRST_FRAME_S, stream.frames)
+        # ... which is the whole difference: scene #2 has not left the card, and the stream is still open
+        self.assertTrue(len(self.draws) < 2 or not self.draws[1]["finished"], self.draws)
+        self.assertEqual([m for m in self.marks if m == "draw_end"], ["draw_end"])
+        self.assertEqual([t["which"] for t in self.tier], ["demote"])   # the tier waits; the reader does not
+        self.assertNotIn("data: [DONE]", stream.frames)
+        scene_two.set()                                    # scene #2 follows, one frame later
+        self.assertIsNotNone(stream.until(lambda p: self._scene(p, 1)), stream.frames)
+        self.assertEqual(stream.drain()[-1], "data: [DONE]")
+        self.assertTrue(self.settle(1), self.tier)
+        pics = pictures_in(stream.payloads())
+        self.assertEqual([p["slot"] for p in pics], [0, 1])
+        self.assertTrue(all(p["draw"] and p["gpu_policy"] == "l2_demote" for p in pics), pics)
+        self.assertEqual(words_in(stream.payloads()), CLEAN_TWO)         # the words themselves: untouched
+        self.assertEqual(moves_in(self.marks), ["demote", "draw_end", "draw_end", "promote"])
+        self.assertEqual([t["which"] for t in self.tier], ["demote", "promote"])   # one round trip, as of 41
+
+    def test_a_reader_that_hangs_up_mid_wait_leaves_no_hang_and_one_promote(self):
+        """The tab closes while the request is parked waiting for its next scene.  Two ways that lands: the write
+        the released scene makes fails and serve/server.py note_client_disconnect cancels the wait, or the frames
+        go into a socket nobody reads and the owed count runs out anyway.  Either way the wait must let go - it
+        must not sit on the card for its whole INLINE_TURN_WAIT_S - and the tier goes back exactly once, whoever
+        noticed.  Nothing else in this file measures that, because nothing else closes the connection mid-wait."""
+        self.build([STORY_TWO], delay_s=0.008)
+        scene_one, scene_two = threading.Event(), threading.Event()
+        self.gates.update({SCENE_ONE: scene_one, SCENE_TWO: scene_two})
+        port = self.serve_it()
+        body = asked(auto_image=True, stream=True, image_options=self.picture_options())
+        stream = LiveStream(port, body)
+        self.addCleanup(stream.close)
+        self.assertIsNotNone(stream.until(self._closing), stream.frames)
+        stream.walk_away()                                 # gone, with both scenes still gated on the card
+        scene_one.set()
+        scene_two.set()
+        self.assertTrue(self.settle(1, seconds=15.0), (self.marks, self.tier))
+        self.assertEqual([t["which"] for t in self.tier], ["demote", "promote"])   # once, not once per scene
+        self.assertLessEqual(len(self.draws), 2)           # and no scene was drawn for a reader that had gone
+
+    def test_a_wait_the_reader_abandons_lets_go_immediately(self):
+        """The wait is a Condition the request parks itself in, and abort() needs that same lock to wake it: held
+        across a yield, a disconnect would sit on it until INLINE_TURN_WAIT_S and the card would go back late or
+        never.  Driven here without a socket, so the timing is the test's own - the walker is parked with a scene
+        still owed, and abort() ends the walk on the spot."""
+        self.build([STORY_TWO])
+        scene_two = threading.Event()
+        self.gates.update({SCENE_TWO: scene_two})          # scene #1 draws, scene #2 waits on the card
+        turn = InlinePictureTurn(self.svc, {"steps": 4}, "", threading.Event(), 4)
+        turn.arm_card(asked()["messages"])
+        turn.watch(chunk(f"one {MARK_ONE} two {MARK_TWO} three"))
+        frames, done = [], threading.Event()
+
+        def walk():                                         # the request's own thread, parked in its wait
+            try:
+                for ready in turn.iter_wait_frames(timeout=30.0):
+                    frames.extend(ready)
+            finally:
+                done.set()                                  # the walk is over: the wait let go
+
+        threading.Thread(target=walk, name="strata-wait-under-abort", daemon=True).start()
+        until = time.monotonic() + 8.0
+        while not any("strata_image" in f for f in frames) and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertEqual([f["strata_image"]["slot"] for f in frames if "strata_image" in f], [0], frames)
+        self.assertFalse(done.is_set())                    # still parked: scene #2 is owed and gated
+        turn.abort()
+        self.assertTrue(done.wait(2.0), self.marks)        # let go at once, not after INLINE_TURN_WAIT_S
+        scene_two.set()                                    # the half-drawn scene finishes before the promote
+        turn.join(timeout=5.0)
+        turn.give_card_back()
+        self.assertEqual([t["which"] for t in self.tier], ["demote", "promote"])
+
+    def test_an_answer_that_was_never_streamed_still_gets_the_whole_list(self):
+        """The other half of the promise: an answer written in one go has no placeholders to watch, so its reply
+        keeps every picture as one list.  inline_results() goes through wait_frames(), which now rides
+        iter_wait_frames() - neither may change the shape, the order, or the drained-is-empty rule."""
+        self.build([STORY_TWO])
+        turn = InlinePictureTurn(self.svc, {"steps": 4, "response_format": "b64_json"}, "", None, 4)
+        turn.watch(chunk(f"one {MARK_ONE} two {MARK_TWO} three"))
+        pics = inline_results(turn)
+        self.assertEqual([p["slot"] for p in pics], [0, 1])
+        self.assertEqual([p["prompt"] for p in pics], [SCENE_ONE, SCENE_TWO])
+        self.assertTrue(all(p["draw"] and p["b64_json"] for p in pics), pics)
+        self.assertEqual(inline_results(turn), [])         # drained, exactly as it was before this change
 
     # ---- the lease itself, without a socket ------------------------------------------------------------------
 
