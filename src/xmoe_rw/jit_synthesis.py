@@ -1973,6 +1973,13 @@ def _blank_card() -> dict[str, Any]:
         "ram_available_mib": None,
         "ram_floor_mib": None,
         "strand_cap_mib": None,
+        # what the tier said when this pass first looked, and whether it was
+        # still parked when the look ended.  The engine steps its own banks down
+        # for a draw and promotes them when the draw ends; a pass that read the
+        # card in between inherited a park it did not ask for, and the promote
+        # the engine tried while that pass stood on the card was refused.
+        "l2_wait": {},
+        "owe_back": False,
         "promote_attempts": 0,
     }
 
@@ -1995,6 +2002,22 @@ def _card_telemetry(card: "Mapping[str, Any]") -> dict[str, Any]:
         "k_demote": card.get("k_demote"),
         "room_decision": str(card.get("room_decision") or ""),
     }
+
+
+def _l2_still_parked(held: "Mapping[str, Any]") -> bool:
+    """Did the last look at the tier leave its banks off the card?
+
+    Only a real reading counts.  A server that never had a ledger at all -- not a
+    Strata engine, or nobody listening -- parked nothing, so there is nothing to
+    wait for and nothing to hand back.  A tier that said ``demoted_l3`` and never
+    followed it with ``active`` is a different animal: on the real box that
+    silence *is* the promote, and the promote is exactly what a pass that then
+    mounts the card is standing on.
+    """
+    states = [str(state) for state in (held.get("states") or []) if str(state)]
+    if not states or states[-1] == L2_STATE_ACTIVE:
+        return False
+    return str(held.get("outcome") or "") in ("timeout", "probe_failed")
 
 
 def estimate_bg_vram_mib(
@@ -3695,6 +3718,19 @@ class JitSynthesisSession:
         except Exception:
             return (None, None)
 
+    @staticmethod
+    def _bg_card_present() -> bool:
+        """Is there a card at all?  A host-only box owes the tier no patience.
+
+        The wait in front of the card exists only because a card is about to be
+        taken; a learner that will teach in host RAM has nothing to de-conflict
+        with the engine's promote and must not spend a ceiling waiting for one.
+        """
+        try:
+            return bool(torch.cuda.is_available())
+        except Exception:  # pragma: no cover - a driver that will not answer
+            return False
+
     def _bg_room_ledger(self, base_url: str) -> dict[str, Any]:
         """One raw ledger read, for the two numbers a lease is measured in.
 
@@ -3888,12 +3924,20 @@ class JitSynthesisSession:
             why = str(answer.get("error") or "")
         return (bool(ok), why)
 
-    def _bg_promote_once(self, base: str, wanted: float) -> Any:
-        """One promote call, made only after this pass holds nothing on the card."""
+    def _bg_promote_once(self, base: str, wanted: float, *, whole: bool = False) -> Any:
+        """One promote call, made only after this pass holds nothing on the card.
+
+        A lease this pass took is handed back sized: ``restore_mib`` is exactly
+        what was asked for and ``all`` stays false, so the engine cannot pull
+        back onto the card banks some other job claimed in the meantime.  A park
+        this pass merely walked into -- banks the engine stepped down for its own
+        draw and could not collect -- is not ours to size, so that ask names no
+        amount and invites the whole tier home.
+        """
         return llm_client.l2_promote(
             base,
-            restore_mib=wanted if wanted > 0.0 else None,
-            all=False,
+            restore_mib=None if whole else (wanted if wanted > 0.0 else None),
+            all=True if whole else False,
             # the client re-runs this before every attempt of its own, so a retry
             # on a transport failure also lets go of the card again
             free_memory=lambda: release_card(synchronize=True),
@@ -3909,9 +3953,19 @@ class JitSynthesisSession:
         may still sit on the card when the ask goes out, so the full release runs
         first and the driver is given a beat to notice before the one allowed
         retry.
+
+        Two kinds of room are owed back.  A lease this pass asked for is the
+        obvious one; the other is a tier the pass found already parked and waited
+        out -- the engine stepped down for the draw, tried to promote when the
+        draw ended, and was refused because this pass was holding the card.  On
+        8002 that refusal was the last anyone said about six banks.  So a pass
+        that took the card while the ledger still said demoted asks for the whole
+        tier on the way out, and one that found the banks at home asks for
+        nothing.
         """
         card = self._bg_card
-        if not card.get("borrowed") or card.get("promote_attempted"):
+        borrowed = bool(card.get("borrowed"))
+        if not (borrowed or card.get("owe_back")) or card.get("promote_attempted"):
             return
         card["promote_attempted"] = True
         base = str(getattr(self.config, "llm_base_url", "") or "").strip()
@@ -3921,11 +3975,12 @@ class JitSynthesisSession:
         self._bg_release_card_memory()
         release_card(synchronize=True)
         wanted = float(card.get("target_free_mib") or 0.0)
+        whole = not borrowed
         for attempt in range(2):
             if attempt:
                 time.sleep(BG_PROMOTE_RETRY_WAIT_S)
             try:
-                answer = self._bg_promote_once(base, wanted)
+                answer = self._bg_promote_once(base, wanted, whole=whole)
             except Exception as exc:
                 card["promote_attempts"] = int(card.get("promote_attempts") or 0) + 1
                 card["promoted_after"] = False
@@ -3944,7 +3999,18 @@ class JitSynthesisSession:
         ``""`` means it is up; anything else is the reason it is not, after
         putting everything back on the host -- a card that will not take the bank
         must leave the pass exactly where it would have been with no card at all.
+
+        The high-water mark is cleared on the way in.  The draw that ran in front
+        of the learner left the allocator's peak several GiB taller than any
+        learner step -- 8002 reported a 5,392 MiB peak for a walk that fitted
+        inside 4,385 MiB -- and that stale mark inflated the safety factor the
+        next ask is built from, so the pass went on asking for room it never used.
         """
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+        except Exception:  # pragma: no cover - a counter that will not reset
+            pass
         try:
             self.bank.to(device)
             self._bg_pairs = [_card_pair(pair, device) for pair in self._bg_pairs]
@@ -3986,9 +4052,19 @@ class JitSynthesisSession:
 
         Returns the ten telemetry fields and can never raise -- the card is a
         bonus, the lesson is the promise.  The order is deliberate: pin first,
-        then ask the driver what is already free, and only then trouble the
-        engine.  On 8002 the card is empty for a few seconds after every draw,
-        so the common case is a GPU pass that never calls ``demote`` at all.
+        let the tier say whether its banks are home, then ask the driver what is
+        already free, and only then trouble the engine.  On 8002 the card is
+        empty for a few seconds after every draw, so the common case is a GPU
+        pass that never calls ``demote`` at all.
+
+        The tier is asked *before* the driver because a free number read during a
+        promote is not a reading of anything real.  Turn 1 of the 8002 rerun ran
+        the built-in lesson, so the chat-call wait skipped itself, the card was
+        read at 7,033 MiB while the engine's own promote was still queued, and the
+        pass mounted 5 GiB beside it: the card spiked to 94.59% and the tier
+        settled at 25 of 43 banks with nobody left to ask.  A built-in lesson
+        occupies the card exactly as a self-written one does, so this wait is paid
+        whichever maths is doing the teaching.
         """
         card = _blank_card()
         self._bg_card = card
@@ -4011,6 +4087,14 @@ class JitSynthesisSession:
             card["device"] = BG_DEVICE_CPU
             card["fallback_reason"] = "bg_evolve_device pins the learner to the host"
             return _card_telemetry(card)
+        if self._bg_card_present():
+            held = self._wait_for_l2_active(for_card=True)
+            card["l2_wait"] = dict(held)
+            if float(held.get("waited_ms") or 0.0) > 0.0:
+                self._note(
+                    "the card was read only after the learner let the L2 banks "
+                    f"come home: {held.get('waited_ms')}ms ({held.get('outcome')})"
+                )
         free, total = self._bg_card_mib()
         card["gpu_free_before_mib"] = free
         if free is None:
@@ -4087,6 +4171,12 @@ class JitSynthesisSession:
             card["fallback_reason"] = f"the card refused the bank: {refused}"
         else:
             card["mounted"] = True
+            if _l2_still_parked(card["l2_wait"]):
+                # The tier is parked, the walk is on the card, and the engine's
+                # own promote cannot land until the walk ends.  Hand it home from
+                # here rather than leave the banks stranded on a ledger nobody
+                # will visit again.
+                card["owe_back"] = True
         return _card_telemetry(card)
 
     def _bg_close_card(self) -> None:
@@ -4133,6 +4223,11 @@ class JitSynthesisSession:
         )
         if row["device_fallback_reason"]:
             line += f" -- on the host because {row['device_fallback_reason']}"
+        if card.get("owe_back"):
+            line += (
+                ", the tier was still parked when the card was taken so the whole "
+                "tier was asked for on the way out"
+            )
         if card.get("promote_error"):
             line += f", promote error={card['promote_error']}"
         if card.get("unmount_error"):
@@ -4389,7 +4484,7 @@ class JitSynthesisSession:
         row["reachable"] = True
         return row
 
-    def _wait_for_l2_active(self) -> dict[str, Any]:
+    def _wait_for_l2_active(self, *, for_card: bool = False) -> dict[str, Any]:
         """Hold the learner's first chat call until the banks are home.
 
         Returns a small observation row (``outcome`` / ``waited_ms`` / ``states``)
@@ -4403,6 +4498,13 @@ class JitSynthesisSession:
         animal: on 8002 the promote that follows a demoted reading takes 7.3 s, and
         during those seconds its socket starves, so the first unread read after a
         real state is waited out rather than called "nothing to wait for".
+
+        ``for_card`` is the same patience paid by a pass that is about to sit on
+        the GPU rather than about to spend a chat call.  The thing being dodged is
+        the engine's promote, not the question, so a turn running the built-in
+        lesson still owes it: on 8002 that turn read 7,033 MiB of room that only
+        existed while the promote was queued, mounted beside it, and left the tier
+        at 25 of 43 banks.
         """
         row: dict[str, Any] = {
             "outcome": "",
@@ -4418,9 +4520,10 @@ class JitSynthesisSession:
             if not base:
                 row["outcome"] = "no_llm_endpoint"
                 return row
-            if cfg.distill_mode_choice() == DISTILL_MODE_OFF:
+            if cfg.distill_mode_choice() == DISTILL_MODE_OFF and not for_card:
                 # Nothing is about to be asked of the vessel, so there is nothing
-                # to de-conflict.
+                # to de-conflict about a chat call.  A pass reaching for the card
+                # pays the wait regardless: the card is what the promote needs.
                 row["outcome"] = "distill_off"
                 return row
             ceiling = _env_seconds(BG_L2_WAIT_MAX_ENV, DEFAULT_BG_L2_WAIT_MAX_S,
