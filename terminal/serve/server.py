@@ -4682,6 +4682,8 @@ class Service:
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
+        self.gpu_lease = None                             # serve/images.py's GpuLease, while one chat turn holds
+        # the spare card's L2 tier for its whole answer
         self.stop_ids = end_token_ids(tokenizer)
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
@@ -7471,12 +7473,13 @@ def translate_words(svc: Service, job: dict, cancel=None):
 
 
 def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, size: str = "",
-                     base_url: str = "", cancel=None) -> dict:
+                     base_url: str = "", cancel=None, lease=None) -> dict:
     """The picture an auto_image verdict asked for, through the very same pipeline POST /v1/images/generations
     runs (the GPU's turn and the config's gpu_policy, "l2_demote" included), plus the small object the client
     reads: draw / url / prompt / negative_prompt / size / model / seed / error.  Never raises.  A draw that went
     wrong says so in "error" and leaves the chat answer the client asked for exactly as it was - the picture is
-    the extra, the answer is not."""
+    the extra, the answer is not.  `lease` is the card this turn is already holding (serve/images.py
+    take_gpu_lease): such a draw steps nothing and waits for nothing, it simply draws in the room the lease made."""
     gen = svc.images
     if gen is None:
         return {"draw": False, "error": "image generation is not set up on this server"}
@@ -7490,7 +7493,7 @@ def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, si
         svc.last_request_at = time.time()
         print(f"[strata] auto_image: {job['width']}x{job['height']}, {job['steps']} steps, seed {job['seed']}",
               flush=True)
-        with images_api.gpu_turn(svc, gen, job, cancel) as policy:
+        with images_api.gpu_turn(svc, gen, job, cancel, lease=lease) as policy:
             images, figures = gen.run(job, cancel)
         figures["gpu_policy"] = policy
         answered = gen.response(images, job, figures, base_url)
@@ -7628,13 +7631,20 @@ AUTO_IMAGE_HINT = ("An image generator is switched on for this turn.  If the use
 # raised its ceiling above one, the model marks the places itself and the server draws each one where it was asked
 # (InlinePictureTurn).  Written as one line with a placeholder, like every other hint: the marker's own brackets are
 # in the text, so no curly brace is free for anything but {max_images}.
+#
+# The last clause is not style: a marker's words go to the drawer as they stand, and anything outside plain ascii
+# makes the server ask its own text engine to translate them (serve/images.py translate_words).  Asked while the
+# same engine is still writing this very answer, that second ask is what delayed a live turn - so the model is told
+# to write english words in the marker in the first place.
 INLINE_IMAGE_HINT = ("When your answer is a long piece of writing - a story, a report, a guide - and several scenes "
                      "would each be helped by their own illustration, you may write at most {max_images} marker "
                      "lines, each alone on its own line and each exactly where its picture belongs in your text, of "
                      "the form [[IMAGE: short english description of that one scene]].  The server removes the line "
                      "and draws that picture in its place beside your answer.  Write a marker only where a picture "
                      "truly adds something, never write one in a short answer, and never describe the marker in your "
-                     "prose.")
+                     "prose.  Write every description in plain english words only, never another language: a marker "
+                     "is drawn exactly as it is written, and words the drawer cannot read would need a second ask of "
+                     "the engine that is still writing your answer.")
 
 
 def auto_image_hint(messages, req: dict, drawing: bool) -> list:
@@ -7669,7 +7679,8 @@ def auto_image_line(req: dict) -> str:
     return line
 
 
-INLINE_TURN_WAIT_S = 900.0
+INLINE_TURN_WAIT_S = 900.0    # how long a finished answer may wait for the last picture it promised
+CARD_BACK_WAIT_S = 10.0       # ... and how long a card this turn borrowed waits for the picture halfway on it
 
 
 class InlinePictureTurn:
@@ -7704,6 +7715,8 @@ class InlinePictureTurn:
         self._worker = None
         self._stop = threading.Event()
         self._wake = threading.Condition()    # jobs in, frames out: one lock, reentrant, never held over a draw
+        self.lease = None                     # the spare card this turn holds, if it managed to take one (arm_card)
+        self._drawing = threading.Event()     # a picture is on the card: its tier may not be handed back yet
         try:
             self.model = svc.model_for({})
         except Exception:                     # a stub service in a test need not answer this
@@ -7711,6 +7724,33 @@ class InlinePictureTurn:
 
     def _gone(self) -> bool:
         return self.cancel is not None and self.cancel.is_set()
+
+    def arm_card(self, messages) -> None:
+        """Hold the spare card for this turn, before its answer is asked.
+
+        Each picture of an inline turn used to step the engine's L2 tier down and back itself (serve/images.py
+        gpu_turn).  Two costs came of that on the live box: the first demote could not be granted while the answer
+        was still decoding, so scene #1 started drawing 27 s late, when the story was over; and a turn of four
+        scenes paid for four round trips, 29.1 s of them.  Taking the room once here, while the engine has an empty
+        stage, answers both - the first marker draws at once, beside the words.
+
+        Asked only of a turn that is plausibly going to draw: images_api.should_pre_evolve is the same test the
+        synthesis turn already uses, so an ordinary question with the web page's default ceiling of 4 still pays
+        nothing for a picture nobody wanted.  Every failure - no image setup, a card busy with somebody else's, an
+        engine without an L2 tier - leaves no lease, and the turn then draws exactly the way it did before."""
+        if self.lease is not None or self.slots or self._gone():
+            return
+        gen = getattr(self.svc, "images", None)
+        if gen is None:
+            return
+        try:
+            if not images_api.should_pre_evolve(messages):
+                return
+            job = images_api.parse_request(images_api.image_request(
+                self.options, "a picture for this turn", None, "", gen.cfg), gen.cfg)
+            self.lease = images_api.take_gpu_lease(self.svc, gen, job, self.cancel)
+        except Exception:                     # noqa: BLE001 - no lease, no harm: the ordinary picture path it is
+            self.lease = None
 
     def watch(self, chunk):
         """One chunk of the answer, and the frames to write beside it.  The marker is taken out of the words the
@@ -7790,10 +7830,14 @@ class InlinePictureTurn:
             self._report(slot, prompt)
 
     def _report(self, slot: int, prompt: str) -> None:
+        self._drawing.set()                             # the card is busy: its lease may not be handed back yet
         try:
-            info = strata_image_for(self.svc, self.options, prompt, None, "", self.base_url, self.cancel)
+            info = strata_image_for(self.svc, self.options, prompt, None, "", self.base_url, self.cancel,
+                                    lease=self.lease)
         except Exception as e:                            # strata_image_for never raises; this is for the pipes
             info = {"draw": False, "prompt": prompt, "error": str(e) or e.__class__.__name__}
+        finally:
+            self._drawing.clear()
         info["slot"] = slot
         with self._wake:
             self._frames.append(self._frame("strata_image", info))
@@ -7835,6 +7879,25 @@ class InlinePictureTurn:
         if worker is not None and worker.is_alive():
             with contextlib.suppress(RuntimeError):
                 worker.join(timeout)
+
+    def give_card_back(self, timeout: float = CARD_BACK_WAIT_S) -> None:
+        """Hand back what arm_card borrowed: the tier onto the spare card, then the drawer to whoever is next.
+        Exactly once, on every way a request can end - four scenes included, which is the point (one round trip
+        where there used to be four).
+
+        Called after abort() and join(), so the queue is already empty; only a picture that was halfway drawn when
+        the reader went away is still on the card, and it gets `timeout` to finish before the tier steps back up
+        under it.  Waiting past that is worse than promoting beside one dying draw: a daemon thread must never be
+        the reason the LLM is still answering from L3 ten minutes later."""
+        lease, self.lease = self.lease, None
+        if lease is None:
+            return
+        worker = self._worker
+        if worker is not None and self._drawing.is_set():
+            with contextlib.suppress(RuntimeError):
+                worker.join(max(0.0, float(timeout)))
+        with contextlib.suppress(Exception):
+            lease.release()
 
     def _frame(self, field: str, value: dict) -> dict:
         """One SSE frame of its own, wearing this stream's id / created / model: "choices": [] keeps it out of the
@@ -9532,6 +9595,13 @@ def make_handler(svc: Service):
             self.inline_turn = inline_pictures(svc, req, self._base_url(), cancel)
             if self.inline_turn is not None:
                 chunks = inline_watch_chunks(chunks, self.inline_turn)
+                if self.jit_turn is None:
+                    # Nothing has started decoding yet - the answer is a generator nobody has pulled - so this is
+                    # the one moment the engine's stage is empty and the spare card can be borrowed cheaply.  Do it
+                    # here and the first [[IMAGE: ...]] draws beside the words; ask later and serve/images.py
+                    # _l2_cmd waits for this very answer to end first (27 s on the live box).  A turn already
+                    # growing an xmoe_rw slot stepped the tier down itself, so it is left alone.
+                    self.inline_turn.arm_card(messages)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 payload = openai_collect(chunks)
@@ -9671,7 +9741,8 @@ def make_handler(svc: Service):
             """The request's own finally for its inline pictures.  A reader that hung up mid-story stops every draw
             still in line (the job queue is cleared and the draw already running is handed the same cancel event the
             answer had), and a request that ended normally leaves the card's thread with nothing left to do.  Runs for
-            every way a request can end, so the spare card is never left drawing for a connection nobody has."""
+            every way a request can end, so the spare card is never left drawing for a connection nobody has - nor
+            left stepped down for a turn that finished: give_card_back hands its borrowed room back, once."""
             turn = self.inline_turn
             self.inline_turn = None
             if turn is None:
@@ -9679,6 +9750,9 @@ def make_handler(svc: Service):
             with contextlib.suppress(Exception):
                 turn.abort()
                 turn.join()
+            with contextlib.suppress(Exception):
+                # and the room this turn borrowed goes home - once, on every way a request can end
+                turn.give_card_back()
 
         def _auto_image(self, req, messages, cancel):
             """auto_image (a /v1/chat/completions request): this turn wants a picture, or not?  The verdict is made
@@ -9715,9 +9789,12 @@ def make_handler(svc: Service):
                     early = turn.draw(verdict)
                     if early is not None:      # grew beside the answer: the tier it already holds draws the picture
                         return early
+                held = self.inline_turn.lease if self.inline_turn is not None else None
+                # an answer that marked no scene still draws its one picture in the room this turn already
+                # borrowed, instead of handing the tier back and taking it down again for the same job
                 return strata_image_for(svc, options, verdict["prompt"], verdict["negative_prompt"],
                                         images_api.usable_size(verdict["size"], svc.images.cfg),
-                                        self._base_url(), cancel)
+                                        self._base_url(), cancel, lease=held)
             except Exception as e:                            # the answer is already the client's: only report
                 return {"draw": False, "error": str(e) or e.__class__.__name__}
 

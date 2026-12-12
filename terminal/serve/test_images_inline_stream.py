@@ -274,7 +274,7 @@ class TheCardsQueue(unittest.TestCase):
         seen, live = [], []
         lock = threading.Lock()
 
-        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None):
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
             with lock:
                 live.append(1)
                 seen.append((prompt, len(live)))
@@ -301,7 +301,7 @@ class TheCardsQueue(unittest.TestCase):
         started, gate = [], threading.Event()
         drawing = threading.Event()
 
-        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None):
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
             started.append(prompt)
             drawing.set()
             gate.wait(10.0)                                                        # the card is busy with #1

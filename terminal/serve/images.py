@@ -19,6 +19,10 @@ text engine during the job (gpu_turn):
             handed down for the length of the job (POST /v1/l2/demote), the draw runs in the room that made,
             and the tier is put back afterwards (POST /v1/l2/promote, retried).  No chat turn waits for a
             picture and none is stopped by one: the tier waits for a quiet token boundary.
+            A chat turn that means to draw several pictures holds that room once for the whole turn instead of
+            once per picture (GpuLease / take_gpu_lease): the tier steps down before the answer is asked, while
+            nothing is decoding, every picture of the turn draws in the room that made, and the tier comes home
+            when the turn's last picture is out - one round trip instead of one per scene.
 The process per request keeps nothing on the GPU between images: when the job ends, all of its memory is free again.
 
 The config's "images" section (written by setup --images, tools/image/install.py):
@@ -1749,7 +1753,15 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
 
 def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3) -> None:
     """The other half: the banks back on the card, three tries.  A promote that will not fit is not the picture's
-    fault - the job still returns its images, and the LLM runs on L1 + L3 until POST /v1/l2/promote succeeds."""
+    fault - the job still returns its images, and the LLM runs on L1 + L3 until POST /v1/l2/promote succeeds.
+
+    One turn may be holding the card for its whole answer (GpuLease): its next scene still means to draw in that
+    room, so a promote here would step the banks back up under it.  While such a lease is live this promote is
+    left to the lease, which hands the tier home exactly once - in release(), from the request's own finally."""
+    held = getattr(svc, "gpu_lease", None)
+    if held is not None and held is not job.get("l2_lease"):
+        job["l2"]["promote"] = {"tries": 0, "ok": True, "why": "left to the turn holding the card"}
+        return
     attempts = max(1, int(tries))
     for attempt in range(1, attempts + 1):
         try:
@@ -1775,21 +1787,14 @@ def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3) -> N
     svc.last_request_at = time.time()
 
 
-@contextlib.contextmanager
-def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.Event | None = None):
-    """gpu_policy "l2_demote": the text engine is asked for NOTHING - no FIFO turn, no shrink, no unload - and only
-    the spare card's L2 expert tier steps down (POST /v1/l2/demote) for the length of the draw, then goes back
-    (POST /v1/l2/promote, retried three times) once the pictures are in hand or the job fell over.  The LLM answers
-    over its first tier plus L3 the whole time: a picture costs a chat nothing but a quiet token boundary.
+def _l2_plan(svc, gen: ImageGen, job: dict, cfg: dict) -> tuple[str, int, float, int]:
+    """What both halves of gpu_policy "l2_demote" have to agree on: how the tier steps down ("all" hands the whole
+    tier back, the draw gets the card to itself; "target" / "partial" hands back only the coldest banks that reach
+    "target_free_mib", so the LLM keeps its hottest experts on the card while the draw runs next to them), how much
+    room the draw wants, how long one ask waits for a quiet token boundary, and how often it may ask.
 
-    "demote_mode" "all" hands the whole tier back (the draw gets the card to itself); "target" / "partial" hands
-    back only the coldest banks that reach "target_free_mib", so the LLM keeps its hottest experts on the card
-    while the draw runs next to them.  Either way the move is the engine's, taken between tokens; a tier that
-    cannot be moved (no --l2-bank-mib, an engine that is not running) is a warning, not a refusal: the draw runs
-    with what is free, exactly as it did before this policy existed.
-
-    Yields the policy ("l2_demote").  job["l2"] carries both moves; the caller's figures share that dict, so the
-    promote - which happens after the draw - is in the report too."""
+    job gets the "l2" skeleton either way, so the figures of both moves land in one place - including, for a turn
+    that holds the card across its answer (GpuLease), a promote that happens long after the draw reported."""
     mode = str(cfg.get("demote_mode") or "all").strip().lower()
     if mode == "partial":
         mode = "target"
@@ -1804,6 +1809,23 @@ def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.
     tries = max(1, int(cfg.get("tries") or 3))
     job["l2"] = {"mode": mode, "target_free_mib": target, "demote": {"tries": 0, "ok": False},
                  "promote": {"tries": 0, "ok": True}}
+    return mode, target, wait, tries
+
+
+@contextlib.contextmanager
+def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.Event | None = None):
+    """gpu_policy "l2_demote": the text engine is asked for NOTHING - no FIFO turn, no shrink, no unload - and only
+    the spare card's L2 expert tier steps down (POST /v1/l2/demote) for the length of the draw, then goes back
+    (POST /v1/l2/promote, retried three times) once the pictures are in hand or the job fell over.  The LLM answers
+    over its first tier plus L3 the whole time: a picture costs a chat nothing but a quiet token boundary.
+
+    Either way the move is the engine's, taken between tokens (see _l2_plan); a tier that cannot be moved (no
+    --l2-bank-mib, an engine that is not running) is a warning, not a refusal: the draw runs with what is free,
+    exactly as it did before this policy existed.
+
+    Yields the policy ("l2_demote").  job["l2"] carries both moves; the caller's figures share that dict, so the
+    promote - which happens after the draw - is in the report too."""
+    mode, target, wait, tries = _l2_plan(svc, gen, job, cfg)
     with gen.lock:                                   # one drawer at a time, tier included
         try:
             _l2_step_down(svc, gen, job, cfg, mode, target, wait, cancel, tries)
@@ -1814,10 +1836,113 @@ def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.
             _l2_step_up(svc, gen, job, wait, tries)
 
 
+LEASE_TAKE_S = 4.0        # how long a turn may wait for the drawer before it gives up on holding the card
+
+
+class GpuLease:
+    """One chat turn's standing hold on the spare card: its L2 expert tier stepped down once, before the answer was
+    asked, and every picture that turn draws works in the room that made.
+
+    Stepping the tier down is an engine command, and the engine only reads its stdin between token windows
+    (serve/server.py _l2_cmd).  Asked from inside an answer, therefore, a demote cannot be granted until that
+    answer has finished decoding: on the live box the first scene's draw waited 27 s for the story to end, which is
+    the opposite of drawing beside it.  Asked before the answer starts - while nothing decodes - the same command
+    lands at once, and the card is free the moment the first marker appears.  Several scenes under one lease also
+    stop paying for several demote/promote round trips (measured 29.1 s of them for four pictures).
+
+    A lease is a favour, not a promise: the tier moves are the ordinary _l2_step_down / _l2_step_up, nothing here
+    decides whether a picture gets drawn, and any problem at all lands back on the path this had before - one
+    demote and promote per picture.  The tier comes home exactly once, in release(), which the request calls."""
+
+    def __init__(self, svc, gen: ImageGen, job: dict, mode: str, target: int, wait: float, tries: int) -> None:
+        self.svc, self.gen, self.job = svc, gen, job
+        self.policy, self.wait, self.tries = "l2_demote", wait, tries
+        self.l2 = {"mode": mode, "target_free_mib": target, "demote": {"tries": 0, "ok": False},
+                   "promote": {"tries": 0, "ok": True}}
+        job["l2"] = self.l2
+        job["l2_lease"] = self
+        self.released = False
+
+    def usable_for(self, policy) -> bool:
+        """May a draw under `policy` ride on this lease?  Only under the policy it was taken for, and only while it
+        is still held - a tier already handed back is not a room anybody can draw in."""
+        return not self.released and self.policy == str(policy)
+
+    def release(self) -> None:
+        """The banks back on the card: exactly once, whatever else the turn did on the way.
+
+        The lease's name is taken off the service first, so the tier it borrowed is the one that goes home and an
+        ordinary job's own promote is allowed to work again from the next picture on."""
+        if self.released:
+            return
+        self.released = True
+        if getattr(self.svc, "gpu_lease", None) is self:
+            self.svc.gpu_lease = None
+        try:
+            _l2_step_up(self.svc, self.gen, self.job, self.wait, self.tries)
+        finally:
+            self.l2["held"] = False
+
+
+def _card_idle(gen: ImageGen, timeout: float, cancel: threading.Event | None = None) -> bool:
+    """Is the spare card free to have its tier stepped down for?  ImageGen._child holds the drawer's lock for the
+    whole length of a drawing process, so this only looks at the lock, it never keeps it: a lease that held the
+    drawer would lock its own turn's pictures out of the card, because the turn asks and a worker thread draws.
+
+    Somebody else's picture is not stolen from: it is waited out for at most `timeout`, after which the turn keeps
+    the ordinary path it had before any lease existed.  A reader that hangs up while waiting stops the wait."""
+    until = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if gen.lock.acquire(blocking=False):
+            with contextlib.suppress(RuntimeError):
+                gen.lock.release()
+            return True
+        if time.monotonic() >= until or (cancel is not None and cancel.is_set()):
+            return False
+        time.sleep(0.2)
+
+
+def take_gpu_lease(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None,
+                   timeout: float = LEASE_TAKE_S) -> GpuLease | None:
+    """Try to hold the spare card for a whole turn, from the moment its answer is asked.  None is not a failure: it
+    means "draw each picture as before, taking the tier and giving it back per picture", which is what happens to a
+    turn whose lease could not be had.  Only worth asking of a turn that means to draw (serve/server.py
+    InlinePictureTurn.arm_card), and only while the answer has not started.
+
+    What is borrowed is the L2 tier, never the drawer: ImageGen._child holds that lock for the length of a drawing
+    process, so a lease that held it would lock its own turn's pictures out of the card.  A card already drawing
+    for somebody else is waited out for at most `timeout` (its picture would lose the room the tier step-down
+    makes), and then this turn simply keeps the ordinary per-picture path.  The tier ask itself uses the config's
+    own timeout, and the answer's first word is only late by whatever it waited."""
+    try:
+        _, mcfg = gen.pick_model(job)
+        if str(mcfg.get("gpu_policy") or gen.policy) != "l2_demote":
+            return None                # another policy owns this draw's room, not the spare card's tier
+        mode, target, wait, tries = _l2_plan(svc, gen, job, mcfg)
+    except Exception:                  # noqa: BLE001 - no lease is always a safe answer
+        return None
+    if not _card_idle(gen, timeout, cancel):
+        gen._say("image job: the card is already drawing, so this turn keeps its ordinary picture path")
+        return None
+    lease = GpuLease(svc, gen, job, mode, target, wait, tries)
+    try:
+        _l2_step_down(svc, gen, job, mcfg, mode, target, wait, cancel, tries)
+    except Exception:                  # noqa: BLE001 - a client that hung up while it was being asked
+        return None
+    lease.l2["held"] = True
+    svc.gpu_lease = lease
+    return lease
+
+
 @contextlib.contextmanager
-def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None):
+def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None,
+             lease: GpuLease | None = None):
     """The image job's turn on the GPU: the service's FIFO (and, with parallel requests, the engine's control lines
-    once no slot is generating), and the text engine made room for it per the policy.  Yields the policy used."""
+    once no slot is generating), and the text engine made room for it per the policy.  Yields the policy used.
+
+    `lease`: a card this turn is already holding (take_gpu_lease).  Under "l2_demote" such a draw asks for nothing -
+    no demote, no promote, and no queue behind a picture already on the card - because the room was borrowed for the
+    whole turn and goes home when its last frame is out."""
     with svc.status_lock:
         svc.status["queued"] += 1
     queued = True
@@ -1827,6 +1952,12 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
         if policy not in POLICIES:
             raise ImageRequestError(f'images "gpu_policy" must be one of {", ".join(POLICIES)}, not {policy!r}')
         if policy == "l2_demote":
+            if lease is not None and lease.usable_for(policy):
+                # the room was borrowed for the whole turn: nothing to ask for and no drawer to line up behind, so
+                # the picture simply draws.  Its report reads the lease's own figures, both tier moves included.
+                job["l2"] = lease.l2
+                yield "l2_demote"
+                return
             # the text engine is not touched at all: no FIFO turn, nothing unloaded.  Only the spare card's L2
             # tier steps down for the length of the draw and back afterwards, so chat keeps answering
             with _l2_demote_turn(svc, gen, job, mcfg, cancel) as used:
