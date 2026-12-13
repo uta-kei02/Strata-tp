@@ -15,7 +15,9 @@ import zlib
 # the figures a grown turn reports.  serve reads them off the "done" row and shows them beside the picture
 FIGURES = {"mode": "evolve", "clip_skipped": False, "teacher_blend": 0.35, "eval_cos": 0.9123, "rw_version": 3,
            "cold_slots_used": 4, "stage_a1_sec": 1.23456, "stage_a2_sec": 0.54321, "stage_b_sec": 2.5,
-           "overlapped_with_think": True}
+           "overlapped_with_think": True, "encoder_skipped": False, "graduation_mode": "threshold",
+           "applied_from_first": False, "cutoff_reason": "gated", "best_cos_at_cutoff": 0.91234,
+           "best_pooled_at_cutoff": 0.88765, "train_elapsed_s": 12.341}
 
 
 def png(w: int, h: int, seed: int, text: str) -> bytes:

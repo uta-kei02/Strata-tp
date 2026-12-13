@@ -184,6 +184,8 @@
   "images.done": "Done. Right-click an image to save it.",
   "images.download": "Download",
   "images.drawing": "Drawing ({s} s). The chat keeps answering while it works.",
+  "images.encoderDefault": "Draw with the model's own encoder",
+  "images.encoderDefaultTitle": "Off: once the server has learned its own expert for these scenes it draws with that, and the model's own encoder never loads. On: always draw with the model's own encoder, so the same seed can be compared side by side.",
   "images.generate": "Generate",
   "images.hintIdle": "One image at a time; a chat request waits for it (and the other way round).",
   "images.model": "Model",

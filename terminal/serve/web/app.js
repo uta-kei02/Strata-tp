@@ -155,6 +155,9 @@ async function loadHealth() {
     // how many illustrations one long answer may ask for: the box shows only while the switch beside it is on
     $("chat-auto-image-max").value = String(inlineMaxChoice(store.get("auto_image_max", 4)));
     $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked;
+    // which encoder a self-evolving turn draws with: off (the default) lets the server switch to the expert it
+    // learned, on forces the model's own encoder.  Kept here so a reload puts the box back exactly as it was.
+    $("img-encoder-default").checked = store.get("img_default_encoder", false) === true;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     if (health.image_generation) loadImageSettings();   // the Images tab: its model name and the folders to browse
     StrataExperts.init({headers, timeStr});
@@ -1231,7 +1234,8 @@ function chatAutoImageWanted() {
 function imgChatSelection() {
   return imgChatOptions({model: IMG.file ? `browse:${IMG.file.root}:${IMG.file.rel_path}` : "",
                          backend: $("img-backend").value, size: $("img-size").value,
-                         steps: $("img-steps").value, cfg_scale: $("img-cfg").value});
+                         steps: $("img-steps").value, cfg_scale: $("img-cfg").value,
+                         use_default_encoder: $("img-encoder-default").checked === true});
 }
 
 // the words of an answer, kept in two shapes at once: the one string everything else reads (copy, export, search,
@@ -1808,6 +1812,7 @@ $("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
 $("chat-auto-image").onchange = () => store.set("auto_image", $("chat-auto-image").checked);
 $("chat-auto-image").addEventListener("change", () => { $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked; });
 $("chat-auto-image-max").onchange = () => store.set("auto_image_max", inlineMaxChoice($("chat-auto-image-max").value));
+$("img-encoder-default").onchange = () => store.set("img_default_encoder", $("img-encoder-default").checked);
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -2222,6 +2227,9 @@ function imgChatOptions(sel) {
     const n = Number(s[key]);
     if (Number.isFinite(n)) out[key] = n;
   }
+  // only an explicit "use the model's own encoder" travels: a page that never saw the box, or left it off, sends
+  // nothing at all and the server keeps its own default (the learned expert, once one is ready).
+  if (s.use_default_encoder === true) out.use_default_encoder = true;
   return out;
 }
 
@@ -2334,6 +2342,9 @@ async function loadImageSettings() {
     const opt = $("img-backend").querySelector(`option[value="${JIT_BACKEND}"]`);
     if (opt) opt.hidden = !grew;
     if (!grew && $("img-backend").value === JIT_BACKEND) $("img-backend").value = "";
+    // the encoder switch only means something to a server that can grow an expert, so a plain drawing server
+    // shows no pixel of it.
+    $("img-encoder-row").hidden = !grew;
   } catch (e) { /* the tab still draws with the server's own model */ }
 }
 
@@ -2576,6 +2587,7 @@ $("img-form").onsubmit = async (ev) => {
   if (negative) body.negative_prompt = negative;
   if (IMG.file) body.model = `browse:${IMG.file.root}:${IMG.file.rel_path}`;
   if ($("img-backend").value) body.backend = $("img-backend").value;
+  if ($("img-encoder-default").checked) body.use_default_encoder = true;
   const t0 = performance.now();                     // the clock starts after the words: this counts the drawing
   const tick = () => {
     const s = Math.round((performance.now() - t0) / 1000);

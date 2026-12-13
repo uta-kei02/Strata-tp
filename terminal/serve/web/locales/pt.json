@@ -279,6 +279,8 @@
   "images.done": "Pronto. Clique com o botão direito na imagem para salvá-la.",
   "images.download": "Baixar",
   "images.drawing": "Desenhando ({s} s). O chat continua respondendo enquanto isso.",
+  "images.encoderDefault": "Desenhar com o codificador do próprio modelo",
+  "images.encoderDefaultTitle": "Desligado: quando o servidor já aprendeu um especialista próprio para essas cenas, desenha com ele e o codificador do modelo nunca carrega. Ligado: desenhe sempre com o codificador do modelo, para comparar a mesma semente lado a lado.",
   "images.generate": "Gerar",
   "images.hintIdle": "Uma imagem por vez; um pedido do chat espera por ela (e vice-versa).",
   "images.model": "Modelo",

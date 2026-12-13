@@ -294,6 +294,8 @@
   "images.done": "Terminé. Faites un clic droit sur l’image pour l’enregistrer.",
   "images.download": "Télécharger",
   "images.drawing": "Dessin en cours ({s} s). Le chat continue de répondre pendant ce temps.",
+  "images.encoderDefault": "Dessiner avec l'encodeur du modèle",
+  "images.encoderDefaultTitle": "Inactif : dès que le serveur a appris son propre expert pour ces scènes, il dessine avec lui et l'encodeur du modèle ne se charge plus. Actif : dessine toujours avec l'encodeur du modèle, pour comparer la même graine côte à côte.",
   "images.generate": "Générer",
   "images.hintIdle": "Une image à la fois ; une demande du chat l’attend (et inversement).",
   "images.model": "Modèle",

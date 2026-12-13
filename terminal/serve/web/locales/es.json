@@ -279,6 +279,8 @@
   "images.done": "Listo. Haz clic derecho en la imagen para guardarla.",
   "images.download": "Descargar",
   "images.drawing": "Dibujando ({s} s). El chat sigue respondiendo mientras tanto.",
+  "images.encoderDefault": "Dibujar con el encoder propio del modelo",
+  "images.encoderDefaultTitle": "Apagado: cuando el servidor ya aprendió su propio experto para estas escenas, dibuja con él y el encoder del modelo nunca se carga. Encendido: dibuja siempre con el encoder del modelo, para comparar la misma semilla lado a lado.",
   "images.generate": "Generar",
   "images.hintIdle": "Una imagen a la vez; una petición del chat la espera (y al revés también).",
   "images.model": "Modelo",

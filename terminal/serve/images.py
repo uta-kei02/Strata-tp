@@ -190,6 +190,26 @@ DRAW_JUDGE_SYSTEM = ("Decide whether the last user message asks you to draw or g
                      "Answer draw false when the user asks a question, talks about code or text, or does not "
                      "clearly want a new picture. Think as little as possible.")
 
+# The third side ask, for a turn written one chapter at a time (server.chapter_chunks): before the first chapter is
+# thought, the engine sketches the whole answer and fixes, once, what every recurring figure looks like.  Neither
+# block is a prompt to a drawer - the first is read back as the plan of the story, the second rides in front of every
+# later chapter, which is what keeps the third picture showing the same character as the first.  Nothing here names
+# a model, a tag vocabulary or a size: the same words plan a novel, a report or a picture book.
+CHAPTER_OUTLINE_SYSTEM = ("You are planning one long illustrated answer that will be written chapter by chapter, "
+                          "each chapter earning one illustration.  From my request answer with exactly two blocks "
+                          "and nothing else.  Block PLAN: at most {chapters} lines, one per chapter, each line a "
+                          "short statement of what that chapter shows and where it stops, written in the language I "
+                          "asked in.  Block CAST: one line for each person, creature or place that appears in more "
+                          "than one chapter, written in english, saying what it is (its kind or species), what it "
+                          "looks like, its hair, clothing and build, where it usually stands in a scene, and what it "
+                          "is doing.  Those lines are read back to you before every later chapter and every "
+                          "illustration, so somebody who sees only the third chapter must still know it is the same "
+                          "figure.  Invent nothing that my request contradicts.  Think as little as possible.")
+
+# A plan is longer than a verdict, so this ask gets its own ceiling rather than the 256 tokens of a tags rewrite.
+CHAPTER_PLAN_TOKENS = 700
+CHAPTER_PLAN_THINKING = 128
+
 # Both asks are cold and short on purpose: the point is tags or a verdict, not an essay.  A Qwen-style thinking
 # model that spends its reasoning budget on the ask leaves too little for the answer afterwards, so the budget is
 # clipped in the request itself (Service.reasoning_budget reads it from exactly these fields).
@@ -202,6 +222,9 @@ JUDGE_TURN_CHARS = 900
 
 NON_ASCII = re.compile(r"[^\x00-\x7F]")
 THINK_BLOCK = re.compile(r"<\s*(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(<\s*/\s*\1\s*>|$)", re.I)
+# ... and the tail of one: an engine that ran out of thinking budget hands back the closing tag on its own, and a
+# plan memo is read back before EVERY later chapter, so a stray "</think>" there is a stray in the story's ear n times.
+THINK_TAIL = re.compile(r"<\s*/\s*(?:think|thinking|reasoning|thought)\s*>", re.I)
 CODE_FENCE = re.compile(r"```[A-Za-z0-9_+-]*|```")
 PROMPT_LABEL = re.compile(r"^[\s\-*#>]*?(?:prompt|tags?)\s*[:：]\s*", re.I)
 
@@ -219,6 +242,73 @@ def side_body(model, system: str, user) -> dict:
                                          {"role": "user", "content": str(user or "")}],
             "stream": False, "temperature": SIDE_TEMPERATURE, "max_tokens": SIDE_MAX_TOKENS,
             "reasoning_budget_tokens": SIDE_THINKING_BUDGET}
+
+
+def said_text(said) -> str:
+    """The words of an answer, whether what came back was the whole payload or the raw text: content, then a
+    completion-style "text", then nothing.  Whatever the wrapper, a thinking block belongs to the model's own work
+    and is dropped here, so every reader of an ask sees the same body."""
+    if isinstance(said, str):
+        return said
+    if not isinstance(said, dict):
+        return ""
+    choices = said.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    part = choice.get("message") or choice.get("delta") or {}
+    for holder in (part if isinstance(part, dict) else {}, said):
+        for key in ("content", "text"):
+            value = holder.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
+def chapter_plan_body(model, words, chapters) -> dict:
+    """The Step 0 ask of a chapter-cycled turn: the story's plan and its cast memo, from the engine that is already
+    on the cards.  Never a stream, never a second model; a ceiling of its own because a plan of eight chapters is
+    longer than a one-line verdict."""
+    body = side_body(model, CHAPTER_OUTLINE_SYSTEM.format(chapters=max(1, int(chapters or 1))), words)
+    body["max_tokens"] = CHAPTER_PLAN_TOKENS
+    body["reasoning_budget_tokens"] = CHAPTER_PLAN_THINKING
+    return body
+
+
+def chapter_plan_text(said) -> str:
+    """The plan block out of whatever the engine answered.  Thinking blocks and code fences go, blank runs squeeze
+    to one line break, the whole thing is capped like every other answer this server reads.  "" means the ask said
+    nothing usable - and a chapter-cycled turn then writes its chapters with no plan, exactly as it would have
+    before the plan ask existed."""
+    text = THINK_TAIL.sub("", THINK_BLOCK.sub("", CODE_FENCE.sub("", said_text(said))))
+    lines = [line.strip() for line in re.split(r"\r?\n", text)]
+    out: list = []
+    for line in lines:
+        if line:
+            out.append(line)
+        elif out:
+            if out[-1]:
+                out.append("")
+    return "\n".join(out).strip()[:ANSWER_CAP]
+
+
+def chapter_words(index: int, total: int, plan: str = "") -> str:
+    """The ask that opens one chapter of a planned answer.
+
+    It goes after the chapters already written, as one more user turn, so every token of the story so far stays
+    byte for byte in front of it - that is the shape the engine's prefix cache reads as the same prefix, and a
+    chapter-cycled answer therefore prefills the story once instead of n times.  The plan and the cast memo ride in
+    front of the ask for the same reason: without them chapter three invents a second heroine, because chapter
+    three's own context never saw chapter one decide what she looked like.
+    """
+    index, total = max(1, int(index or 1)), max(1, int(total or 1))
+    head = ("Write chapter %d of %d now, continuing exactly where the previous chapter stopped."
+            % (index, total)) if index > 1 else "Write chapter 1 of %d now." % total
+    memo = str(plan or "").strip()
+    if memo:
+        head += "\n\nPLAN:\n" + memo
+    return (head + "\n\nWrite this chapter only, in the language of my request, and stop at its end: the next "
+            "chapter is asked for separately.  Where this chapter's illustration belongs, put one "
+            "[[IMAGE: ...]] marker alone on its own line, describing that one scene in plain english words - "
+            "every figure in it by what it is and looks like, not by a name alone.")
 
 
 def answer_line(said) -> str:
@@ -342,6 +432,49 @@ def inline_limit(options) -> int:
     if not isinstance(value, int):
         return 1
     return max(1, min(value, MARKER_MAX_IMAGES))
+
+
+def option_flag(options, key: str, default=None):
+    """A switch inside "image_options", read the way a chat request allows it to be read: absent, a name, a bool
+    where a word belongs - all of those mean "the client did not say", which is `default` and never a 400.  A chat
+    answer is not refused over a field that only concerns a picture (auto_image_switch), so a junk switch has to
+    land somewhere harmless, and the place it lands is whatever the server would have done anyway.
+
+    The answer is tri-state on purpose.  Several of these switches (use_default_encoder above all) have a real
+    meaning on the far side, in a synthesis worker whose own default is not this server's default - and "the client
+    said nothing" must stay distinguishable from "the client said no", or a settings file can never be heard."""
+    value = options.get(key) if isinstance(options, dict) else None
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
+def chapter_cycle(options, jit_ready: bool = False, limit: int = 1) -> bool:
+    """Should a multi-picture turn be written one chapter at a time, each chapter drawing its own picture before
+    the next one is thought?
+
+    Written in one breath, a four-scene story spends the whole of its thinking and decoding time on the L1 cards
+    and then queues four pictures at the spare card - the learning window closes the moment scene #1 is drawn and
+    never opens again.  Cycled, the same turn hands the card a picture at the end of every chapter and takes the
+    tier back up (POST /v1/l2/promote mode=empty) before the next chapter is written, so between two chapters the
+    LLM decodes over a full L2 tier again and the distiller keeps the rest of the card.  The browser sees one
+    answer either way: the same deltas, the same slot frames, one [DONE].
+
+    Said on the request, it is the client's ("image_options": {"chapter_cycle": true|false}).  Unsaid, it is on for
+    a turn that both put its ceiling above one picture and has a synthesis backend that could use the window - and
+    off for every other request, which is every request written before this existed."""
+    asked = option_flag(options, "chapter_cycle")
+    if asked is not None:
+        return bool(asked)
+    return bool(jit_ready) and int(limit or 1) > 1
 
 
 def marker_prompt(inner: str) -> str:
@@ -490,6 +623,12 @@ def image_request(options, prompt: str, negative_prompt=None, size=None, cfg=Non
     want = opts.get("size") or usable_size(size, cfg)     # a verdict may invent a size; a client may not
     if want:
         body["size"] = want
+    # whose encoder draws is the client's too, and only the client can say it: unsaid, the key is absent and the
+    # synthesis settings answer -- said, it rides on into the worker, where it decides whether the learned expert
+    # or the model's own encoder answers (option_flag keeps "the client said no" apart from "the client said nothing").
+    asked = option_flag(opts, "use_default_encoder")
+    if asked is not None:
+        body["use_default_encoder"] = asked
     return body
 
 
@@ -509,6 +648,19 @@ def _bool_field(req: dict, key: str, default: bool = False) -> bool:
         if low in ("false", "0", "no", "off", ""):
             return False
     raise ImageRequestError(f"{key}: true or false")
+
+
+def _tri_field(req: dict, key: str):
+    """A switch that may be left unsaid: `_bool_field`'s reading, plus `None` for absent.
+
+    Needed where "the client did not say" is a different answer from "the client said no", because the thing it
+    switches has a default further away than this server -- an xmoe_rw worker whose own default is the learned
+    expert.  A junk value is still a 400 here, where the request is checked: a silently ignored switch is how a
+    settings file ends up drawing something its owner believes it turned off.
+    """
+    if req.get(key) is None:
+        return None
+    return _bool_field(req, key)
 
 
 def parse_request(req: dict, cfg: dict) -> dict:
@@ -563,7 +715,8 @@ def parse_request(req: dict, cfg: dict) -> dict:
         cfg_scale = float(cfg_scale)
     return {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "response_format": fmt,
             "background": background, "model": model, "backend": backend, "negative_prompt": negative,
-            "cfg_scale": cfg_scale, "auto_translate": _bool_field(req, "auto_translate")}
+            "cfg_scale": cfg_scale, "auto_translate": _bool_field(req, "auto_translate"),
+            "use_default_encoder": _tri_field(req, "use_default_encoder")}
 
 
 def write_prompt(work: Path, prompt: str) -> Path:
@@ -1805,22 +1958,54 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
             return
 
 
-def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3) -> None:
+def _l2_promote_move(svc, wait: float, want: str) -> tuple[dict, str, bool]:
+    """One POST /v1/l2/promote, in the mode the tier on this box understands.
+
+    "empty" hands back the *slots* a draw was working in: the banks get their memory again but the cold weights are
+    not copied back over them, and the engine's own scoring fills them from L3 with whatever is hot now.  A chapter
+    that has just drawn wants exactly that - its next chapter writes new words, not the weights of the last scene.
+    "restore" is the ordinary hand-back, the banks as they were.
+
+    A service or engine that has no word for a mode is not an error: the plain call is what it has always answered,
+    so a TypeError falls straight back to it, and a tier that refuses the word itself (ok=false naming the mode) is
+    handed back the old way rather than left down.  `want` is what was asked, the returned pair is what landed."""
+    if not want:
+        return svc.l2_promote(None, True, wait), "", False
+    try:
+        out = svc.l2_promote(None, True, wait, mode=want)
+    except TypeError:                          # an older serve / a test double that has no mode argument
+        return svc.l2_promote(None, True, wait), "", True
+    if not out.get("ok") and want in str(out.get("why") or "").lower():
+        return svc.l2_promote(None, True, wait), "", True
+    return out, want, False
+
+
+def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3, mode: str = "") -> None:
     """The other half: the banks back on the card, three tries.  A promote that will not fit is not the picture's
     fault - the job still returns its images, and the LLM runs on L1 + L3 until POST /v1/l2/promote succeeds.
 
     One turn may be holding the card for its whole answer (GpuLease): its next scene still means to draw in that
     room, so a promote here would step the banks back up under it.  While such a lease is live this promote is
-    left to the lease, which hands the tier home exactly once - in release(), from the request's own finally."""
+    left to the lease, which hands the tier home exactly once - in release(), from the request's own finally.
+
+    `mode` asks for the empty-slot hand-back described in _l2_promote_move; empty (every draw but a chapter
+    cycle's) is the byte-for-byte promote this has always sent."""
     held = getattr(svc, "gpu_lease", None)
     if held is not None and held is not job.get("l2_lease"):
         job["l2"]["promote"] = {"tries": 0, "ok": True, "why": "left to the turn holding the card"}
         return
+    want = str(mode or "").strip().lower()
+    if want not in JIT_PROMOTE_MODES:
+        want = ""
     attempts = max(1, int(tries))
     for attempt in range(1, attempts + 1):
         try:
-            out = svc.l2_promote(None, True, wait)
+            out, used, fell_back = _l2_promote_move(svc, wait, want)
             job["l2"]["promote"] = _l2_figures(out, attempt)
+            if want:
+                job["l2"]["promote"]["mode_requested"] = want
+                job["l2"]["promote"]["mode"] = used
+                job["l2"]["promote"]["mode_fallback"] = fell_back
             if out.get("ok"):
                 gen._say(f"image job: the L2 tier is back on the spare card ({out.get('banks_active')} of "
                          f"{out.get('banks_total')} banks, {out.get('took_ms', 0):.0f} ms)")
@@ -1906,34 +2091,97 @@ class GpuLease:
 
     A lease is a favour, not a promise: the tier moves are the ordinary _l2_step_down / _l2_step_up, nothing here
     decides whether a picture gets drawn, and any problem at all lands back on the path this had before - one
-    demote and promote per picture.  The tier comes home exactly once, in release(), which the request calls."""
+    demote and promote per picture.  The tier comes home exactly once, in release(), which the request calls.
 
-    def __init__(self, svc, gen: ImageGen, job: dict, mode: str, target: int, wait: float, tries: int) -> None:
+    A chapter-cycled turn (serve/server.py) borrows and gives back inside one lease: hand_back() steps the tier up
+    with the empty-slot mode as soon as a chapter's picture is in hand, so the writing of the next chapter runs
+    with the L2 tier live and its scoring warm, and retake() asks for the same room again when that chapter is
+    ready to draw.  The name on the service stays put across that; release() is still the only place the lease is
+    taken off, and it only promotes when a room is actually still borrowed - so a turn that handed every chapter's
+    room back never pays for a promote twice."""
+
+    def __init__(self, svc, gen: ImageGen, job: dict, mode: str, target: int, wait: float, tries: int,
+                 cfg: dict | None = None) -> None:
         self.svc, self.gen, self.job = svc, gen, job
         self.policy, self.wait, self.tries = "l2_demote", wait, tries
+        self.cfg = dict(cfg or {})
         self.l2 = {"mode": mode, "target_free_mib": target, "demote": {"tries": 0, "ok": False},
                    "promote": {"tries": 0, "ok": True}}
         job["l2"] = self.l2
         job["l2_lease"] = self
         self.released = False
+        self.held = False         # is the room borrowed right now?  hand_back() lifts it, retake() asks again
+        self.handbacks, self.retakes = 0, 0
 
     def usable_for(self, policy) -> bool:
         """May a draw under `policy` ride on this lease?  Only under the policy it was taken for, and only while it
-        is still held - a tier already handed back is not a room anybody can draw in."""
-        return not self.released and self.policy == str(policy)
+        is still held - a tier already handed back is not a room anybody can draw in, and a chapter that gave its
+        room back is not an exception to that: its next picture asks for the room again (retake) first."""
+        return not self.released and self.held and self.policy == str(policy)
+
+    def hand_back(self, mode: str = "") -> bool:
+        """The room this chapter was drawing in, given back the moment its frame is out.
+
+        The banks come back with empty slots (POST /v1/l2/promote mode=empty): the weights of the scene that was
+        just drawn are not copied back over them, and the engine's own scoring fills the slots from L3 with what the
+        next chapter's words will actually fire.  That is the whole point of a chapter cycle - the writing of
+        chapter k+1 runs on a warm tier instead of on a tier flat on L3.  Empty asks for exactly that."""
+        mode = str(mode or JIT_PROMOTE_EMPTY)
+        if self.released or not self.held:
+            return False
+        try:
+            _l2_step_up(self.svc, self.gen, self.job, self.wait, self.tries, mode)
+        finally:
+            self.held = False
+            self.handbacks += 1
+            self.l2["held"] = False
+            self.l2["handbacks"] = self.handbacks
+        return True
+
+    def retake(self, cancel: threading.Event | None = None) -> bool:
+        """Ask the same room back for the chapter that is about to draw.  False means "draw this picture the
+        ordinary way, taking and giving back per picture"; it is never a failed picture."""
+        if self.released:
+            return False
+        if self.held:
+            return True
+        if not _card_idle(self.gen, LEASE_TAKE_S, cancel):
+            self.gen._say("image job: the card is drawing for somebody else, so this chapter keeps the ordinary "
+                          "picture path")
+            return False
+        try:
+            _l2_step_down(self.svc, self.gen, self.job, self.cfg, str(self.l2.get("mode") or "all"),
+                          int(self.l2.get("target_free_mib") or 0), self.wait, cancel, self.tries)
+        except Exception:                                    # noqa: BLE001 - a client that hung up while asking
+            return False
+        self.held = True
+        self.retakes += 1
+        self.l2["held"] = True
+        self.l2["retakes"] = self.retakes
+        if getattr(self.svc, "gpu_lease", None) is None:
+            self.svc.gpu_lease = self                        # the name goes back on: this turn still holds the card
+        return True
 
     def release(self) -> None:
         """The banks back on the card: exactly once, whatever else the turn did on the way.
 
         The lease's name is taken off the service first, so the tier it borrowed is the one that goes home and an
-        ordinary job's own promote is allowed to work again from the next picture on."""
+        ordinary job's own promote is allowed to work again from the next picture on.
+
+        A chapter-cycled turn is a special case of the same promise: its last picture already handed the room back
+        (hand_back), so there is nothing left to carry home and a promote here would only step the tier down and up
+        again behind a story that is over."""
         if self.released:
             return
         self.released = True
         if getattr(self.svc, "gpu_lease", None) is self:
             self.svc.gpu_lease = None
         try:
-            _l2_step_up(self.svc, self.gen, self.job, self.wait, self.tries)
+            if self.held:
+                _l2_step_up(self.svc, self.gen, self.job, self.wait, self.tries)
+            else:
+                self.l2.setdefault("promote", {"tries": 0, "ok": True})
+                self.l2["promote"]["why"] = "handed back by the last chapter"
         finally:
             self.l2["held"] = False
 
@@ -1978,11 +2226,12 @@ def take_gpu_lease(svc, gen: ImageGen, job: dict, cancel: threading.Event | None
     if not _card_idle(gen, timeout, cancel):
         gen._say("image job: the card is already drawing, so this turn keeps its ordinary picture path")
         return None
-    lease = GpuLease(svc, gen, job, mode, target, wait, tries)
+    lease = GpuLease(svc, gen, job, mode, target, wait, tries, mcfg)
     try:
         _l2_step_down(svc, gen, job, mcfg, mode, target, wait, cancel, tries)
     except Exception:                  # noqa: BLE001 - a client that hung up while it was being asked
         return None
+    lease.held = True
     lease.l2["held"] = True
     svc.gpu_lease = lease
     return lease
@@ -2194,7 +2443,15 @@ JIT_CONFIG_FIELDS = frozenset({
     # two cosines both of which must clear before a fork may graduate and CLIP may be dropped.  Left out here, no
     # settings file and no environment name can reach any of them.
     "evolve_strategy", "bg_evolve_max_steps", "bg_evolve_budget_s", "bg_evolve_target_cos",
-    "bg_evolve_target_pooled"})
+    "bg_evolve_target_pooled",
+    # and the six that decide who conditions a picture and how the card is promised back.  Left out here, no
+    # settings file and no environment name can reach them: whether the model's own encoder or the learned expert
+    # draws, whether a fork graduates on an absolute cosine or on the best it reached inside its time budget,
+    # whether the very first picture may be drawn by that expert, how long the distiller may run before it must
+    # answer, whether the borrowed banks come home full or as empty slots for the tier to refill, and whether the
+    # learner may ask for room at all.
+    "use_default_encoder", "graduation_mode", "apply_from_first", "time_budget_s", "promote_mode",
+    "bg_l2_auto_demote"})
 # ... and the keys that steer one request rather than configure it (the worker's own REQUEST_ONLY_KEYS).
 # "keep_open" is the one that changes what a finished turn means: on a closing command it retires the turn and
 # leaves the process, so the idle window before the next request is spent maturing the fork instead of loading a
@@ -2208,9 +2465,16 @@ JIT_REQUEST_KEYS = frozenset({"cmd", "hidden_pre_path", "h_post_path", "hidden_p
 _JIT_STOP_EVENTS = frozenset({"error", "eof", "idle_timeout"})
 # what a caller gets to see beside the picture.  The worker's report says "mode"; the response calls it
 # "synthesis_mode", because a bare "mode" beside an image means nothing.
+# The switch fields of the newer contract ride along for the same reason: a reader of one turn wants to see that
+# the model's own encoder stayed off, which graduation decision drew the picture, and where the walk was cut short.
+# Absent from a report is absent from the response - jit_metrics copies what is there and nothing else - so an
+# older worker answers byte for byte as it did before these names existed.
 JIT_METRICS = ("synthesis_mode", "clip_skipped", "teacher_blend", "eval_cos", "rw_version", "cold_slots_used",
-               "stage_a1_sec", "stage_a2_sec", "stage_b_sec", "overlapped_with_think")
-JIT_ROUNDED = {"teacher_blend": 3, "eval_cos": 3, "stage_a1_sec": 2, "stage_a2_sec": 2, "stage_b_sec": 2}
+               "stage_a1_sec", "stage_a2_sec", "stage_b_sec", "overlapped_with_think", "encoder_skipped",
+               "graduation_mode", "applied_from_first", "cutoff_reason", "best_cos_at_cutoff",
+               "best_pooled_at_cutoff", "train_elapsed_s")
+JIT_ROUNDED = {"teacher_blend": 3, "eval_cos": 3, "stage_a1_sec": 2, "stage_a2_sec": 2, "stage_b_sec": 2,
+               "best_cos_at_cutoff": 3, "best_pooled_at_cutoff": 3, "train_elapsed_s": 2}
 # How a learning fork is matured relative to the picture that ships, in xmoe_rw's own three spellings.  "inline" is
 # the historical one - the distilling happens inside the turn - and it stays the default, because a settings file
 # that never names a strategy must keep sending exactly the NDJSON lines it sent before.  The other two never make
@@ -2219,6 +2483,22 @@ JIT_ROUNDED = {"teacher_blend": 3, "eval_cos": 3, "stage_a1_sec": 2, "stage_a2_s
 JIT_STRATEGY_INLINE, JIT_STRATEGY_BACKGROUND = "inline", "background_after_clip"
 JIT_STRATEGY_SILENT = "silent_maturation"
 JIT_STRATEGIES = (JIT_STRATEGY_INLINE, JIT_STRATEGY_BACKGROUND, JIT_STRATEGY_SILENT)
+# How a graduated fork is handed back to the drawing tier, in xmoe_rw's own two spellings.  "restore" is the
+# historical one - the banks come back with the weights that were standing on them - and stays the default,
+# because an engine that has never heard the other word must keep being understood.  "empty" remaps the borrowed
+# banks and leaves the slots ownerless, so the tier's own scoring fills them with whatever is hot right now
+# instead of pasting back weights nobody asks for.
+JIT_PROMOTE_RESTORE, JIT_PROMOTE_EMPTY = "restore", "empty"
+JIT_PROMOTE_MODES = (JIT_PROMOTE_RESTORE, JIT_PROMOTE_EMPTY)
+# When a fork is allowed to graduate: at an absolute cosine ("threshold", the way it has always been), or on the
+# best weights it reached inside its time budget ("anytime"), which is what lets a picture be drawn from an
+# unfinished student instead of never being drawn from a learned one.
+JIT_GRADUATION_MODES = ("threshold", "anytime")
+# The switches that decide who conditions a picture and how the card is promised back, in the order jit_config
+# resolves them.  They are configuration fields on the worker's side and, bar "use_default_encoder", the
+# operator's rather than the client's; a name belongs to the request that drew the picture.
+JIT_SWITCH_FIELDS = ("use_default_encoder", "apply_from_first", "graduation_mode", "time_budget_s",
+                     "promote_mode", "bg_l2_auto_demote")
 # The pool-side commands xmoe_rw answers with "<cmd>_ok" and never ends a turn with.  Their own request keys are not
 # configuration fields, and a draw command that carried one would reach JitSynthesisConfig and be refused as
 # unknown - so this permission is per command rather than global, and a mistake stays a mistake.
@@ -2296,6 +2576,43 @@ def _jit_num(cfg: dict, key: str, default, env: str = ""):
     return int(val) if isinstance(default, int) else val
 
 
+def _jit_tri(cfg: dict, key: str, env: str = ""):
+    """A synthesis switch that may be left unsaid: `None` when neither the config nor the environment named one.
+
+    Silence is not "no".  The default that decides the picture lives over in xmoe_rw - the learned expert, once a
+    fork has graduated - and a settings file that wants the model's own encoder back has to arrive there as a
+    considered "no" rather than as an absent field the worker cannot tell apart from a settings file that never
+    heard of the switch.
+    """
+    raw = cfg.get(key)
+    if raw is None and env:
+        raw = os.environ.get(env) or None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f'images "{key}" must be true or false, not {raw!r}')
+
+
+def _jit_choice(cfg: dict, key: str, env: str, allowed) -> str | None:
+    """A synthesis word out of the config or the environment, checked against the names on the far side.  Unnamed
+    is None, which means the worker's own default answers - a guess made here would be a default this server
+    invented and an operator would spend an afternoon looking for."""
+    raw = _jit_text(cfg, key, env)
+    if raw is None:
+        return None
+    low = raw.strip().lower()
+    if low not in allowed:
+        raise ValueError(f'images "{key}" must be one of {", ".join(allowed)}, not {raw!r}')
+    return low
+
+
 def _jit_strategy(cfg: dict) -> str:
     """How this server matures a learning fork, as xmoe_rw spells it.  Unnamed it is "inline", which is what every
     settings file written before the learning pool existed means, and what keeps the plain per-turn path byte for
@@ -2324,6 +2641,23 @@ def jit_settings(cfg: dict) -> dict:
     if mode not in ("all", "target"):
         raise ValueError(f'images "demote_mode" must be "all" or "target", not {mode!r}')
     s["demote_mode"] = mode
+    # whose encoder conditions the picture.  Said, it goes to the worker as a config field and under the
+    # environment name xmoe_rw reads; unsaid, it is absent from both and the worker answers for itself - which,
+    # from here on, means the learned expert once a fork has graduated.  "apply_from_first" is the same question
+    # asked of the very first picture, and "time_budget_s" is how long the distiller may run before it must ship
+    # the best student it has rather than wait for a cosine that may never arrive.
+    s["use_default_encoder"] = _jit_tri(cfg, "xmoe_rw_use_default_encoder", "XMOE_RW_USE_DEFAULT_ENCODER")
+    s["apply_from_first"] = _jit_tri(cfg, "xmoe_rw_apply_from_first", "XMOE_RW_APPLY_FROM_FIRST")
+    s["bg_l2_auto_demote"] = _jit_tri(cfg, "xmoe_rw_bg_l2_auto_demote")
+    s["graduation_mode"] = _jit_choice(cfg, "xmoe_rw_graduation_mode", "XMOE_RW_GRADUATION_MODE",
+                                       JIT_GRADUATION_MODES)
+    s["promote_mode"] = _jit_choice(cfg, "xmoe_rw_promote_mode", "XMOE_RW_L2_PROMOTE_MODE",
+                                    JIT_PROMOTE_MODES) or JIT_PROMOTE_RESTORE
+    s["time_budget_s"] = _jit_num(cfg, "xmoe_rw_time_budget_s", 0.0, env="XMOE_RW_TIME_BUDGET_S")
+    # which self-synthesis may be attempted at all, carried through as written: the worker's own kind check is the
+    # one that says no to a name it does not have, and it names the settings it was read from.
+    s["adapter_mode"] = _jit_text(cfg, "xmoe_rw_adapter_mode", "XMOE_RW_ADAPTER_MODE")
+    s["distill_mode"] = _jit_text(cfg, "xmoe_rw_distill_mode", "XMOE_RW_DISTILL_MODE")
     # how the learning fork is matured, decided once here rather than per turn: the config's
     # "xmoe_rw_evolve_strategy" beats XMOE_RW_EVOLVE_STRATEGY beats "inline", which is every older settings file.
     s["evolve_strategy"] = _jit_strategy(cfg)
@@ -2422,6 +2756,24 @@ def jit_env(cfg: dict, s: dict) -> dict:
     tok = _jit_text(cfg, "xmoe_rw_clip_tokenizer_dir", "XMOE_RW_CLIP_TOKENIZER_DIR")
     if tok:
         env["XMOE_RW_CLIP_TOKENIZER_DIR"] = tok
+    # the switches above, under the very names xmoe_rw reads when its own config says nothing.  Said once in the
+    # images section they reach a worker started by hand and a worker started inside a cgroup alike; unset, they
+    # are not written at all, so a machine that has never heard of them keeps the answer it always had.
+    for name, key in (("XMOE_RW_USE_DEFAULT_ENCODER", "use_default_encoder"),
+                      ("XMOE_RW_APPLY_FROM_FIRST", "apply_from_first")):
+        flag = s.get(key)
+        if flag is not None:
+            env[name] = "1" if flag else "0"
+    for name, key in (("XMOE_RW_GRADUATION_MODE", "graduation_mode"),
+                      ("XMOE_RW_L2_PROMOTE_MODE", "promote_mode"),
+                      ("XMOE_RW_ADAPTER_MODE", "adapter_mode"),
+                      ("XMOE_RW_DISTILL_MODE", "distill_mode")):
+        word = str(s.get(key) or "").strip()
+        if word:
+            env[name] = word
+    budget = float(s.get("time_budget_s") or 0.0)
+    if budget > 0:
+        env["XMOE_RW_TIME_BUDGET_S"] = f"{budget:g}"
     return env
 
 
@@ -2443,6 +2795,105 @@ def jit_checkpoint(cfg: dict, job: dict | None = None) -> str:
         if text:
             return text
     return ""
+
+
+def jit_intent(words: str = "", modality: str = "image", task: str = "") -> dict:
+    """What this turn wants a model to be able to do, in the shape xmoe_rw's header catalogue answers to.
+
+    Deliberately no product names and no architecture names: an intent is a modality, a task and whatever free
+    words the caller has (a prompt's own nouns, a settings hint).  A new modality - a voice, a codec - is a new
+    word here, not a new branch in this file, and the header of the file in front of it is what decides."""
+    hints = [str(word).strip().lower() for word in str(words or "").replace(",", " ").split() if str(word).strip()]
+    return {"modality": str(modality or "").strip().lower(), "task": str(task or "").strip().lower(),
+            "hints": tuple(dict.fromkeys(hints))}
+
+
+def jit_header_roots(s: dict, browser=None) -> list[str]:
+    """The folders a header catalogue may walk for this server: exactly the roots GET /v1/images/browse lists, so a
+    model picked from a header is a model a person could have picked by hand in the browser.  A folder nobody
+    mounted costs one stat and nothing else; an empty list simply means this server has nothing to look at."""
+    roots = [str(Path(node["path"])) for node in list((getattr(browser, "roots", {}) or {}).values())
+             if isinstance(node, dict) and str(node.get("path") or "").strip()]
+    extra = str(s.get("header_roots") or "").strip()
+    for raw in extra.split(","):
+        if raw.strip():
+            roots.append(str(Path(raw.strip())))
+    return list(dict.fromkeys(roots))
+
+
+def jit_header_api(s: dict):
+    """xmoe_rw's header catalogue, imported from the checkout these settings point at - lazily, because a server
+    that never asks about an unknown model never pays for it.  The import is torch-free by design (the catalogue
+    reads bytes at the front of a file, not tensors), and None is a normal answer here: no xmoe_rw checkout, no
+    header reading, and the draw keeps the model the settings named."""
+    try:
+        src = jit_src(s)
+    except Exception:                                          # noqa: BLE001 - no checkout means no catalogue
+        return None
+    if not src:
+        return None
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    try:
+        from xmoe_rw import header_catalog as api
+    except Exception:                                          # noqa: BLE001 - an older checkout without it
+        return None
+    return getattr(api, "match_models_by_header", None) and api
+
+
+def jit_header_match(s: dict, intent, roots=None, browser=None, limit: int = 5, llm_fn=None) -> dict:
+    """Which of the models on this box can do what this turn asks - decided from their headers, on the host, with
+    no weights loaded and no card touched.
+
+    xmoe_rw's catalogue keeps one row per model file (tensor names, dtype mix, name-prefix groups, size) and
+    re-reads only the files whose size or mtime moved, so a disk that has not changed is woken once per change and
+    not once per turn.  Scoring is deterministic first; the reasoning model is only asked to order the shortlist,
+    and only when a caller hands in `llm_fn` - and it sees base names and structure, never a path or a prompt.
+
+    {} is the answer whenever nothing can be said: xmoe_rw is not importable, no roots were named, no header met
+    the intent, or the walk itself failed.  That is never an error and never a refused turn."""
+    api = jit_header_api(s)
+    if api is None:
+        return {}
+    folders = [str(item) for item in (roots if roots is not None else jit_header_roots(s, browser))
+               if str(item or "").strip()]
+    if not folders:
+        return {}
+    wanted = intent if isinstance(intent, dict) else jit_intent(str(intent or ""))
+    out: dict = {"ok": False, "roots": len(folders), "n_rows": 0, "n_scored": 0, "model": "", "name": "",
+                 "score": 0, "candidates": [], "notes": []}
+    try:
+        catalog = api.build_catalog(folders, state_dir=str(s.get("state_dir") or ""))
+        found = api.match_models_by_header(catalog, wanted, llm_fn=llm_fn, limit=max(1, int(limit)))
+    except Exception as e:                                     # noqa: BLE001 - an unknown model is still a model
+        out["notes"].append(f"header catalogue: {e}")
+        return out
+    out.update({"n_rows": int(found.get("n_rows") or 0), "n_scored": int(found.get("n_scored") or 0),
+                "candidates": list(found.get("candidates") or []), "notes": list(found.get("notes") or []),
+                "intent": dict(found.get("intent") or wanted), "ok": bool(found.get("ok"))})
+    if out["candidates"]:
+        best = out["candidates"][0]
+        out.update({"model": str(best.get("path") or ""), "name": str(best.get("name") or ""),
+                    "score": int(best.get("score") or 0)})
+    return out
+
+
+def jit_header_choice(gen, cfg: dict, s: dict, job: dict, words: str = "") -> dict:
+    """The header match for a turn that named no model.  A named checkpoint always wins - jit_checkpoint is what
+    every draw already resolves through - so this only ever speaks for a turn that would otherwise draw on whatever
+    the settings happen to name, which is the case this exists for: an unknown file in a browse folder, described by
+    its own header.  The line it prints carries base names and numbers only, never a path or the prompt."""
+    if jit_checkpoint(cfg, job):
+        return {}
+    found = jit_header_match(s, jit_intent(words), browser=getattr(gen, "browser", None))
+    if not found.get("ok"):
+        why = "; ".join(str(note) for note in list(found.get("notes") or [])[:2])
+        gen._say(f"jit: phase=header event=nomatch rows={found.get('n_rows', 0)} roots={found.get('roots', 0)}"
+                 f"{'; ' + why if why else ''}")
+        return {}
+    gen._say(f"jit: phase=header event=match model_base={found['name']} score={found['score']} "
+             f"rows={found['n_rows']} candidates={len(found['candidates'])}")
+    return found
 
 
 def jit_config(cfg: dict, s: dict, job: dict | None = None) -> dict:
@@ -2482,6 +2933,16 @@ def jit_config(cfg: dict, s: dict, job: dict | None = None) -> dict:
     # value that is not a name at all (a settings file that typed 0.5 where a strategy belongs) is passed through
     # untouched - this function is a carrier, and the worker's own kind check is the one that says no.
     out.setdefault("evolve_strategy", str(s.get("evolve_strategy") or JIT_STRATEGY_INLINE))
+    # the switches, in the order of who knows best: what this request said (a chat page asking for the model's own
+    # encoder is the client's business), then what the settings say, and if neither said a word the key stays
+    # absent and xmoe_rw's own default answers.  A value already carried by "xmoe_rw_config" is left alone,
+    # because that object is the operator naming the worker's field directly.
+    for key in JIT_SWITCH_FIELDS:
+        asked = job.get(key) if isinstance(job, dict) else None
+        if asked is not None:
+            out[key] = asked
+        elif key not in out and s.get(key) is not None:
+            out[key] = s[key]
     return out
 
 
@@ -2740,10 +3201,19 @@ def jit_seeds(gen: ImageGen, cfg: dict, s: dict) -> list:
     ask = getattr(gen, "seed_ask", None)
     if not callable(ask):
         return []
+    started = time.monotonic()
+    # the vessel is about to be asked for the words a cold state directory learns from.  It is one breath of the
+    # model's own, and on the live box it is the first thing a turn spends seconds on - so both halves of it are
+    # said out loud, and a turn that never got past it can be read off the log without a stopwatch.
+    gen._say("jit: phase=seed event=ask")
     try:
-        return parse_seeds(ask())
+        seeds = parse_seeds(ask())
     except Exception:                                 # a missing vocabulary never costs the picture
+        gen._say(f"jit: phase=seed event=failed elapsed_s={time.monotonic() - started:.3f}")
         return []
+    gen._say(f"jit: phase=seed event=collected pairs={len(seeds)} "
+             f"elapsed_s={time.monotonic() - started:.3f}")
+    return seeds
 
 
 def jit_probe_body(model, words: str) -> dict:
@@ -2752,6 +3222,29 @@ def jit_probe_body(model, words: str) -> dict:
     return {"model": model or MODEL_NAME,
             "messages": [{"role": "user", "content": str(words or "a picture")}],
             "max_tokens": 1, "temperature": 0.0, "stream": False}
+
+
+def jit_progress_note(row) -> str:
+    """One learning event, as one line of this server's log: ``jit: phase=seed event=collected pairs=3 ...``.
+
+    xmoe_rw speaks its progress on the very channel it answers on - ``{"event": "progress", "phase": ...,
+    "kind": ...}`` - because a distiller that only reports at the end is a distiller nobody can watch.  Flattened
+    to ``key=value`` and prefixed like every other ``[strata]`` line, it is greppable from the same place an
+    operator already greps, and it carries only numbers, names and short words: the worker sanitized its own
+    row, so there is no prompt text and no path in here to keep out.
+    """
+    given = row if isinstance(row, dict) else {}
+    head = ("event", "phase", "kind", "elapsed_s")
+    parts = ["jit:",
+             f"phase={given.get('phase') or '-'}",
+             f"event={given.get('kind') or given.get('event') or '-'}",
+             f"elapsed_s={given.get('elapsed_s') if given.get('elapsed_s') is not None else '-'}"]
+    for key, value in given.items():
+        if str(key) in head or value is None:
+            continue
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+        parts.append(f"{key}={text}" if " " not in text else f'{key}="{text}"')
+    return " ".join(str(x) for x in parts)[:400]
 
 
 # ---------------------------------------------------------------------------------- the standing synthesis worker
@@ -2828,6 +3321,12 @@ class JitWorker:
                 self.seen.append(row)
                 self.last = row
                 self.rows.put(row)
+                if str(row.get("event") or "") == "progress":
+                    # the learner telling us where it got to.  Relay it and keep listening: a progress row is not
+                    # an answer anybody is waiting for, and wait_for throws it away exactly as it always did -
+                    # what changed is only that the turn's waiting now leaves a trail in the server log behind it.
+                    self.gen._say(jit_progress_note(row))
+                    return
                 self.gen._say(f"synthesis: {row.get('event') or row.get('error') or 'answer'}")
                 return
         if s:
@@ -3081,6 +3580,12 @@ def jit_status(gen, ask: float = _JIT_POOL_ASK_S) -> dict:
     out = {"ok": True, "enabled": bool(jit_enabled(s)), "strategy": strategy,
            "keep_open": strategy != JIT_STRATEGY_INLINE, "resident": False, "alive": False, "pid": None,
            "idle_exit_s": s.get("idle_exit_s"), "memory_max_mib": s.get("worker_memory_max_mib"),
+           "use_default_encoder": s.get("use_default_encoder"),
+           "apply_from_first": s.get("apply_from_first"),
+           "graduation_mode": s.get("graduation_mode"),
+           "time_budget_s": s.get("time_budget_s"),
+           "promote_mode": str(s.get("promote_mode") or JIT_PROMOTE_RESTORE),
+           "adapter_mode": s.get("adapter_mode"), "distill_mode": s.get("distill_mode"),
            "learner": None, "pool": None, "why": ""}
     worker = None
     with jit_holder_lock(gen):

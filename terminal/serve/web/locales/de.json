@@ -279,6 +279,8 @@
   "images.done": "Fertig. Rechtsklick auf das Bild, um es zu speichern.",
   "images.download": "Herunterladen",
   "images.drawing": "Zeichnet ({s} s). Der Chat antwortet derweil weiter.",
+  "images.encoderDefault": "Mit dem eigenen Encoder des Modells zeichnen",
+  "images.encoderDefaultTitle": "Aus: Sobald der Server für diese Szenen einen eigenen Experten gelernt hat, zeichnet er damit, und der Encoder des Modells lädt nie. Ein: immer mit dem eigenen Encoder des Modells zeichnen, damit sich dasselbe Seed direkt vergleichen lässt.",
   "images.generate": "Erstellen",
   "images.hintIdle": "Immer ein Bild gleichzeitig; eine Chat-Anfrage wartet darauf (und umgekehrt).",
   "images.model": "Modell",

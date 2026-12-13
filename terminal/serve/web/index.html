@@ -133,6 +133,11 @@
           <button type="button" class="st-btn st-btn--secondary" id="img-translate-btn"
                   data-i18n="images.translateBtn">To English</button>
         </div>
+        <div class="img-row img-words-row" id="img-encoder-row" hidden>
+          <label class="img-check" title="Off: once the server has learned its own expert for these scenes it draws with that, and the model's own encoder never loads. On: always draw with the model's own encoder, so the same seed can be compared side by side."
+                 data-i18n-title="images.encoderDefaultTitle"><input type="checkbox" id="img-encoder-default">
+            <span data-i18n="images.encoderDefault">Draw with the model's own encoder</span></label>
+        </div>
         <span class="img-words-used" id="img-prompt-used"></span>
         <label class="st-field"><span data-i18n="images.negative">Negative prompt</span>
           <textarea class="st-input img-prompt" id="img-negative" rows="2" placeholder="what to leave out"

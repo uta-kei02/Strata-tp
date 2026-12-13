@@ -279,6 +279,8 @@
   "images.done": "できました。画像を右クリックで保存できます。",
   "images.download": "ダウンロード",
   "images.drawing": "生成中です（{s} 秒）。チャットはそのまま使えます。",
+  "images.encoderDefault": "モデル既定のエンコーダで描く",
+  "images.encoderDefaultTitle": "オフ: サーバがこの場面用のエキスパートを覚えたらそれで描き、モデル既定のエンコーダは読み込みません。オン: いつもモデル既定のエンコーダで描くので、同じシードを並べて比較できます。",
   "images.generate": "生成",
   "images.hintIdle": "画像は 1 枚ずつの処理で、チャットの要求は順番待ちになります（逆も同じです）。",
   "images.model": "モデル",

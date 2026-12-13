@@ -318,7 +318,13 @@ class Settings(unittest.TestCase):
         # while the pool matures behind it, and how long that maturing may run and must reach.  "evolve_strategy"
         # is a name, not a number, so a twin of the table is the only place a renamed strategy can be caught.
         "evolve_strategy", "bg_evolve_max_steps", "bg_evolve_budget_s", "bg_evolve_target_cos",
-        "bg_evolve_target_pooled"})
+        "bg_evolve_target_pooled",
+        # and the six that decide who conditions a picture and how the borrowed card is promised back: whose encoder
+        # draws, whether a fork graduates on an absolute cosine or on the best it reached inside a time budget,
+        # whether the very first picture may come from the learned expert, how long the distiller may run before it
+        # must answer, whether the banks come home full or as empty slots, and whether the learner may ask for room.
+        "use_default_encoder", "graduation_mode", "apply_from_first", "time_budget_s", "promote_mode",
+        "bg_l2_auto_demote"})
     # the front of a guarded command: a transient systemd scope, which execs the worker as this very process
     GUARD = ["systemd-run", "--user", "--scope", "--quiet"]
 
@@ -471,7 +477,10 @@ class Settings(unittest.TestCase):
         # cannot read: the default "inline" is the whole of the old behaviour, one extra name on the wire
         self.assertEqual(row, {"cmd": "pre_evolve", "evolve_steps": 8, "hidden_pre_path": "/x/h_pre-1.npy",
                                "device": "auto", "evolve_strategy": "inline", "prompt": "a girl",
-                               "bootstrap_prompts": [], "threaded": True, "teacher": "auto"})
+                               "bootstrap_prompts": [], "threaded": True, "teacher": "auto",
+                               # the two switches whose default is a value rather than "no opinion": the banks come
+                               # home the way they always did, and no time budget binds the distiller unless named
+                               "promote_mode": "restore", "time_budget_s": 0.0})
         with self.assertRaises(images_api.ImageRequestError) as got:
             images_api.jit_row("pre_evolve", {}, s, hiden_pre_path="/x/h_pre-1.npy")
         self.assertIn("hiden_pre_path", str(got.exception))
@@ -479,11 +488,17 @@ class Settings(unittest.TestCase):
     def test_the_figures_a_caller_sees_beside_the_picture(self):
         rep = {"event": "done", "mode": "evolve", "clip_skipped": False, "teacher_blend": 0.3512345,
                "eval_cos": 0.9123456, "rw_version": 3, "cold_slots_used": 4, "stage_a1_sec": 1.234567,
-               "stage_a2_sec": 0.5, "stage_b_sec": 2.5, "overlapped_with_think": True, "ok": True}
+               "stage_a2_sec": 0.5, "stage_b_sec": 2.5, "overlapped_with_think": True, "ok": True,
+               "encoder_skipped": True, "graduation_mode": "anytime", "applied_from_first": True,
+               "cutoff_reason": "time_budget", "best_cos_at_cutoff": 0.804321,
+               "best_pooled_at_cutoff": 0.771234, "train_elapsed_s": 11.234567}
         got = images_api.jit_metrics(rep)
         self.assertEqual(got, {"synthesis_mode": "evolve", "clip_skipped": False, "teacher_blend": 0.351,
                                "eval_cos": 0.912, "rw_version": 3, "cold_slots_used": 4, "stage_a1_sec": 1.23,
-                               "stage_a2_sec": 0.5, "stage_b_sec": 2.5, "overlapped_with_think": True})
+                               "stage_a2_sec": 0.5, "stage_b_sec": 2.5, "overlapped_with_think": True,
+                               "encoder_skipped": True, "graduation_mode": "anytime", "applied_from_first": True,
+                               "cutoff_reason": "time_budget", "best_cos_at_cutoff": 0.804,
+                               "best_pooled_at_cutoff": 0.771, "train_elapsed_s": 11.23})
         self.assertEqual(list(got), list(images_api.JIT_METRICS))    # every promised figure, in the promised order
         self.assertEqual(images_api.jit_metrics("nope"), {})
         self.assertEqual(images_api.jit_metrics({"mode": "direct_clip_free"}), {"synthesis_mode": "direct_clip_free"})
@@ -894,7 +909,8 @@ class Settings(unittest.TestCase):
             self.assertEqual(row, {"cmd": "fork_l2", "rw_state_dir": str(self.d / "rw"),
                                    "checkpoint": "/models/illustrious.safetensors", "device": "auto",
                                    "teacher": "auto", "evolve_strategy": "inline", "origin_key": "L12/E88",
-                                   "prefill_weight": 0.4, "l1_promoted": True, "track": "modality_gen"})
+                                   "prefill_weight": 0.4, "l1_promoted": True, "track": "modality_gen",
+                                   "promote_mode": "restore", "time_budget_s": 0.0})
             for cmd in ("pre_evolve", "finalize_and_render", "abort"):
                 with self.subTest(cmd=cmd), self.assertRaises(images_api.ImageRequestError) as got:
                     images_api.jit_row(cmd, {}, s, job=job, hidden_pre_path="/x/h_pre-1.npy", top_k=4)
@@ -1238,7 +1254,9 @@ class EngineTap(unittest.TestCase):
 # three stage timings to two, everything else exactly as xmoe_rw said it
 GROWN = {"synthesis_mode": "evolve", "clip_skipped": False, "teacher_blend": 0.35, "eval_cos": 0.912,
          "rw_version": 3, "cold_slots_used": 4, "stage_a1_sec": 1.23, "stage_a2_sec": 0.54, "stage_b_sec": 2.5,
-         "overlapped_with_think": True}
+         "overlapped_with_think": True, "encoder_skipped": False, "graduation_mode": "threshold",
+         "applied_from_first": False, "cutoff_reason": "gated", "best_cos_at_cutoff": 0.912,
+         "best_pooled_at_cutoff": 0.888, "train_elapsed_s": 12.34}
 
 
 class SynthesisOverHttp(unittest.TestCase):
