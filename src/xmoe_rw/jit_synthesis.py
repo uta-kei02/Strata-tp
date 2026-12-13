@@ -90,6 +90,7 @@ from .jit_replay import (
     JitDecision,
     JitExperience,
     JitReplayBuffer,
+    JitReplayError,
     prompt_hash,
 )
 from .l2_fork_pool import (
@@ -411,6 +412,15 @@ PROMOTE_MODES = (PROMOTE_MODE_RESTORE, PROMOTE_MODE_EMPTY)
 #: learned the difference draws the *same* fixed line art for every prompt.  The
 #: encoder's own empty row is what a turn that never loaded CLIP can push away.
 EMPTY_BASELINE_FILENAME = "empty_baseline.safetensors"
+#: Whether stage B may push *away* from that cached row.  Off by default, and the
+#: real box is why: handing the encoder's own empty row to the classifier-free
+#: branch burned every picture of a turn, even the one drawn with the teacher
+#: itself (final image rms 1.18 -> 2.02, clipped low pixels 295k -> 1.28M).  The
+#: renderer was never trained to subtract a constant text-tower row; a negative
+#: has to look like "nothing at all" to it.  So the cached row stays what it
+#: always was -- a measuring stick for distillation, the empty-condition
+#: difference and the gate -- and only an explicit opt-in makes it a negative.
+UNCOND_EMPTY_BASELINE_ENV = "XMOE_RW_UNCOND_EMPTY_BASELINE"
 #: How closely two different probe taps must agree on "" before the answer is
 #: called the encoder's own rather than one more scene code.  A teacher that reads
 #: its handed hidden state answers a different "" for every tap; a real text tower
@@ -637,6 +647,21 @@ def _zero_term(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.sum() * 0.0
 
 
+def _wider_than(tensor: torch.Tensor) -> torch.Tensor:
+    """The same numbers at a precision able to see a prompt-sized difference.
+
+    Half precision carries about three decimal digits, and a teacher row's fixed
+    part sits several times above the part one sentence explains.  Ask for that
+    difference in float32 and it survives the subtraction; ask for it in the
+    plane's own dtype and it is rounded away before the loss ever sees it.  The
+    cast is one autograd flows back through by itself, so the walk keeps training
+    exactly the weights it always trained.
+    """
+    if tensor.dtype in (torch.bfloat16, torch.float16):
+        return tensor.float()
+    return tensor
+
+
 def _scale_free_mse(
     pred_rows: torch.Tensor,
     target_rows: torch.Tensor,
@@ -667,6 +692,14 @@ def _delta_frames(
     never been handed a real ``""`` row keeps the old loss and the old metric,
     so the difference changes behaviour only where it can actually be measured.
     A baseline holding a single row broadcasts against a batch of N for free.
+
+    The subtraction is taken one precision wider than the plane it came from, and
+    that is not decoration.  A card runs bf16, where a number near 0.4 is spaced
+    by 1/512: what a prompt adds to nothing is smaller than that, so the box
+    reported a single frozen ``delta_cos_cond`` for fourteen chunks straight while
+    the raw cosine next to it ran from -0.24 up to 0.48.  Every reader of this
+    pair -- the loss, the balance term, the progress row, the stall watch -- is
+    only as sharp as this subtraction.
     """
     if not isinstance(baseline, torch.Tensor):
         return None
@@ -680,8 +713,8 @@ def _delta_frames(
     if int(pred.shape[-1]) != int(baseline.shape[-1]):
         return None
     try:
-        delta_pred = pred - baseline
-        delta_target = target - baseline
+        delta_pred = _wider_than(pred) - _wider_than(baseline)
+        delta_target = _wider_than(target) - _wider_than(baseline)
     except RuntimeError:
         return None
     if tuple(delta_pred.shape) != tuple(delta_target.shape):
@@ -882,6 +915,45 @@ def clip_distill_loss(
         "delta_rel_mse_cond": delta_rel_mse_cond,
         "loss_balance": float(balance.detach().item()),
     }
+
+
+def walk_improving(
+    probe: "Mapping[str, Any]",
+    held: "Mapping[str, Any]",
+    *,
+    loss_held: "float | None" = None,
+    eps: float = DEFAULT_BG_STALL_EPS,
+) -> bool:
+    """Did this chunk teach the walk anything, on any of the honest measures?
+
+    ``held`` is the best the walk has banked so far and ``probe`` is where it
+    stands now; ``loss_held`` is the previous chunk's loss.  The raw cosine floor
+    is the promise a step may never fall through, but it is also the one measure a
+    bridge can pay for with a constant every prompt shares -- and the number that
+    dips on the way up.  The empty-condition difference says what a prompt adds to
+    nothing, and a falling loss says the walk is still climbing at all.  A chunk
+    that is improving on *any* of the three is not a stalled one: the box closed a
+    pre-draw walk ``stalled`` at step 88 while its loss ran 11.0 -> 8.625 and its
+    ``delta_cos_cond`` ran 0.418 -> 0.463, on four chunks in which the raw cosine
+    dipped and the clock still had eighteen seconds on it.
+    """
+    quality = probe.get("quality")
+    if quality is None:
+        return False
+    before = held.get("quality")
+    if before is None or float(quality) > float(before):
+        return True
+    delta = probe.get("delta_cos_cond")
+    if delta is not None:
+        remembered = held.get("delta_cos_cond")
+        if remembered is None or float(delta) > float(remembered) + eps:
+            return True
+    loss = probe.get("loss")
+    return bool(
+        loss is not None
+        and loss_held is not None
+        and float(loss) < float(loss_held) - eps
+    )
 
 
 def unit_rms(tensor: torch.Tensor) -> torch.Tensor:
@@ -1916,6 +1988,7 @@ _CONFIG_KINDS: dict[str, str] = {
     "teacher_sample_min": "int?",
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
+    "uncond_empty_baseline": "bool?",
 }
 
 
@@ -2066,6 +2139,12 @@ class JitSynthesisConfig:
     #: How many seed prompts one first teacher window may spend.  ``None`` asks
     #: :data:`BOOTSTRAP_SEED_MAX_ENV`.
     bootstrap_seed_max: int | None = None
+    #: Whether stage B may aim its classifier-free negative at the cached empty
+    #: answer instead of at zeros.  ``None`` asks
+    #: :data:`UNCOND_EMPTY_BASELINE_ENV` and finally means off: that row is a
+    #: constant the renderer was never trained to subtract, and the burn-in behind
+    #: that constant decided it.  It stays a measuring stick for distillation.
+    uncond_empty_baseline: bool | None = None
 
     def __post_init__(self) -> None:
         mode = str(self.adapter_mode or "").strip().lower()
@@ -2386,6 +2465,18 @@ class JitSynthesisConfig:
         if self.apply_from_first is None:
             return _env_flag(APPLY_FROM_FIRST_ENV, False)
         return bool(self.apply_from_first)
+
+    def uncond_empty_baseline_choice(self) -> bool:
+        """What stage B pushes away from: zeros (off) or the cached empty row (on).
+
+        ``None`` asks :data:`UNCOND_EMPTY_BASELINE_ENV` and finally means off, so a
+        turn that never opted in draws with the zeros every renderer was shaped on.
+        An explicit ``True`` is the opt-in for anyone who wants to measure the
+        alternative on a real box rather than argue about it.
+        """
+        if self.uncond_empty_baseline is None:
+            return _env_flag(UNCOND_EMPTY_BASELINE_ENV, False)
+        return bool(self.uncond_empty_baseline)
 
     def promote_mode_choice(self) -> str:
         """How borrowed banks are handed back: field, else environment.
@@ -4569,6 +4660,20 @@ class JitSynthesisSession:
             return None
         return cond, pooled
 
+    def _empty_baseline_is_cached(self) -> bool:
+        """Whether an empty-condition row exists for this state, in memory or on disk.
+
+        The row is a measuring stick -- the loss, the difference, the gate -- and a
+        draw that pushed against plain zeros is the healthy case.  Saying so out
+        loud in the render row is what lets a reader tell "this state never cached
+        one" from "one exists and the branch still declined it", which is exactly
+        the question the burned images of the 8002 rerun asked.
+        """
+        if self.empty_baseline is not None:
+            return True
+        where = self._empty_baseline_file()
+        return bool(where is not None and Path(where).is_file())
+
     def _write_empty_baseline(self) -> bool:
         """Park the captured ``""`` on disk, once, temp -> ``os.replace``.
 
@@ -4723,6 +4828,14 @@ class JitSynthesisSession:
         Two draws of one chapter summary are one lesson, not two.  Counting rows
         instead of questions is what let a pair of prompts promote a run to
         CLIP-free and then collapse on the first chapter it had never been taught.
+
+        The ledger counts as much as this turn's own pairs do.  A bridge trained
+        on nine questions in chapter one has learned nine scenes even when chapter
+        two only re-asks one of them, and the replay file is what carries that
+        fact across a turn boundary -- without it the sample bar fell back to
+        however many sentences the *current* chapter happened to repeat, so a run
+        that had been taught nine times starved at ``2 prompts, need 4`` forever.
+        A turn with an empty ledger answers exactly the count it always answered.
         """
         seen: set[str] = set()
         for source in (self._pre_pairs, self._bg_pairs):
@@ -4730,6 +4843,10 @@ class JitSynthesisSession:
                 text = str(getattr(pair, "prompt", "") or "").strip()
                 if text:
                     seen.add(text.lower())
+        for item in self.replay.all():
+            text = str(getattr(item, "prompt", "") or "").strip()
+            if text:
+                seen.add(text.lower())
         return len(seen)
 
     def _persisted_delta_cos(self) -> float | None:
@@ -4777,17 +4894,26 @@ class JitSynthesisSession:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """What stage B pushes *away* from, in order of who knows best.
 
-        A remembered negative prompt is the most specific answer there is.  Failing
-        that, the encoder's own ``""`` -- the constant the teacher adds to every
-        prompt, and the only thing a turn that never loaded CLIP can still
-        subtract.  Zeros are the last resort, kept for a state dir that has never
-        met a teacher; against a real text tower they amplify that constant
-        instead of the scene, which is the collapse this pass exists to stop.
+        A remembered negative prompt is the most specific answer there is, and the
+        only one a renderer can be held to.  Failing that, the answer is zeros:
+        what an unconditional branch has always been here, and what every picture
+        this pipeline ever drew was graded against.  The encoder's own ``""`` is
+        *not* in that branch by default -- it is a constant of the text tower, not
+        a picture, and handing it over burned every image of a turn on the real box
+        (final image rms 1.18 -> 2.02, clipped low pixels 295k -> 1.28M, on a draw
+        that used the teacher itself).  It measures: the empty-condition difference,
+        the distilled loss and the gate that decides whether CLIP may be dropped at
+        all.  :meth:`JitSynthesisConfig.uncond_empty_baseline_choice` is the opt-in
+        for a turn that wants it in the branch as well.
         """
         uncond_cond = torch.zeros_like(cond)
         uncond_pooled = torch.zeros_like(pooled)
         self.uncond_source = "zeros"
-        remembered = self._empty_baseline_pair()
+        remembered = (
+            self._empty_baseline_pair()
+            if self.config.uncond_empty_baseline_choice()
+            else None
+        )
         for source, pair in (("negative", self.neg_target), ("empty_baseline", remembered)):
             if pair is None:
                 continue
@@ -5189,6 +5315,9 @@ class JitSynthesisSession:
         )
         opened = time.perf_counter()
         flat = 0
+        # the loss the previous chunk scored: a walk that is still paying down its
+        # own error is not a stalled one, whatever one cosine did this chunk
+        last_loss: "float | None" = None
         state = str(reason or CUTOFF_RENDER_ARRIVED)
         while True:
             remaining = budget - (time.perf_counter() - opened)
@@ -5216,10 +5345,11 @@ class JitSynthesisSession:
             with torch.no_grad():
                 probe = dict(self._probe_quality() or {})
             quality = probe.get("quality")
-            held = (self._bg_best.get("probe") or {}).get("quality")
-            moved = quality is not None and (
-                held is None or float(quality) > float(held)
+            moved = walk_improving(
+                probe, self._bg_best.get("probe") or {}, loss_held=last_loss
             )
+            if probe.get("loss") is not None:
+                last_loss = probe.get("loss")
             self._bg_note_best(probe, steps=int(row["steps"]))
             cleared = (
                 quality is not None
@@ -6384,10 +6514,13 @@ class JitSynthesisSession:
         snapshot: dict[str, Any] = {}
         history: list[dict[str, Any]] = []
         revised = False
-        # the stall watch: the best each cosine has scored so far, and how many
-        # chunks in a row have failed to improve on either of them
+        # the stall watch: the best each score has reached so far, the loss the
+        # last chunk scored, and how many chunks in a row have improved on none of
+        # them -- raw cosines, empty-condition difference, loss
         best_cos = float("-inf")
         best_pooled = float("-inf")
+        best_delta = float("-inf")
+        last_loss: "float | None" = None
         flat_chunks = 0
 
         def learning_time() -> float:
@@ -6662,6 +6795,9 @@ class JitSynthesisSession:
                             "loss": probe.get("loss"),
                             "cos_cond": probe.get("cos_cond"),
                             "cos_pooled": probe.get("cos_pooled"),
+                            "delta_cos_cond": probe.get("delta_cos_cond"),
+                            "delta_cos_pooled": probe.get("delta_cos_pooled"),
+                            "delta_rel_mse_cond": probe.get("delta_rel_mse_cond"),
                             "device": str(self._bg_card.get("device") or ""),
                             "vram_mib": self._bg_card.get("gpu_peak_mib"),
                             "l2_banks_active": self._bg_banks_active(),
@@ -6685,17 +6821,30 @@ class JitSynthesisSession:
                     # ---- stall watch: read what the walk did before anything is
                     # judged on it.  The first chunk always counts as the gain,
                     # because it improves on nothing at all.
+                    delta_now = probe.get("delta_cos_cond")
+                    loss_now = probe.get("loss")
                     gained = (
                         cos_cond is not None
                         and float(cos_cond) > best_cos + DEFAULT_BG_STALL_EPS
                     ) or (
                         cos_pooled is not None
                         and float(cos_pooled) > best_pooled + DEFAULT_BG_STALL_EPS
+                    ) or (
+                        delta_now is not None
+                        and float(delta_now) > best_delta + DEFAULT_BG_STALL_EPS
+                    ) or (
+                        loss_now is not None
+                        and last_loss is not None
+                        and float(loss_now) < float(last_loss) - DEFAULT_BG_STALL_EPS
                     )
                     if cos_cond is not None:
                         best_cos = max(best_cos, float(cos_cond))
                     if cos_pooled is not None:
                         best_pooled = max(best_pooled, float(cos_pooled))
+                    if delta_now is not None:
+                        best_delta = max(best_delta, float(delta_now))
+                    if loss_now is not None:
+                        last_loss = loss_now
                     # ---- the patience gate for a rewrite.  A rewrite is a full
                     # vessel call -- 180 to 200 seconds on the real box -- and
                     # inside a warmup the rate is a deliberate fraction of the
@@ -6762,13 +6911,18 @@ class JitSynthesisSession:
                         pooled_now = (
                             "n/a" if cos_pooled is None else f"{float(cos_pooled):.4f}"
                         )
+                        delta_txt = (
+                            "n/a" if delta_now is None else f"{float(delta_now):.4f}"
+                        )
+                        loss_txt = "n/a" if loss_now is None else f"{float(loss_now):.4f}"
                         stuck = {
                             "status": "stalled",
                             "reason": (
-                                f"neither cosine gained "
-                                f"{DEFAULT_BG_STALL_EPS:g} across "
+                                f"neither cosine, the empty-condition difference nor "
+                                f"the loss gained {DEFAULT_BG_STALL_EPS:g} across "
                                 f"{DEFAULT_BG_STALL_CHUNKS} chunks (cos_cond={cos_now}, "
-                                f"cos_pooled={pooled_now} at step "
+                                f"cos_pooled={pooled_now}, "
+                                f"delta_cos_cond={delta_txt}, loss={loss_txt} at step "
                                 f"{int(row['steps'])})"
                             ),
                         }
@@ -6869,14 +7023,34 @@ class JitSynthesisSession:
         A chunk edge is the only place a snapshot is both cheap and safe: the
         guard has let the step land, the ledger has been written, and no half
         applied optimiser state is in the way.  Equal scores keep the older
-        snapshot, so a walk that plateaus ships the weights it reached first.
+        snapshot, so a walk that plateaus ships the weights it reached first --
+        unless the empty-condition difference says the newer chunk knows what a
+        prompt adds and the banked one does not.  The raw cosine is the floor a
+        step may never fall through, but it is also the one measure a constant
+        every prompt shares can pay for, and it is the number that dips on the
+        way up: a walk on the real box kept banking a snapshot four chunks
+        behind its own learner because the newest chunk scored a hair under the
+        held ``cos_cond`` while its ``delta_cos_cond`` ran up behind it.
         """
         quality = probe.get("quality")
         if quality is None:
             return
-        held = (self._bg_best.get("probe") or {}).get("quality")
-        if held is not None and float(quality) <= float(held):
-            return
+        banked = self._bg_best.get("probe") or {}
+        held = banked.get("quality")
+        if held is not None:
+            gap = float(quality) - float(held)
+            if gap < -DEFAULT_BG_STALL_EPS:
+                return
+            if gap <= DEFAULT_BG_STALL_EPS:
+                # a dead heat on the raw floor: only what a prompt adds to
+                # nothing may retire the older snapshot, and a difference that
+                # cannot be read is not an argument
+                was = _finite_or_none(banked.get("delta_cos_cond"))
+                now = _finite_or_none(probe.get("delta_cos_cond"))
+                if was is None or now is None:
+                    return
+                if float(now) <= float(was) + DEFAULT_BG_STALL_EPS:
+                    return
         weights = self._host_weights()
         if not weights:
             return
@@ -7170,6 +7344,62 @@ class JitSynthesisSession:
             self._bg_yield.clear()
         return self.bg_evolve_status()
 
+    def _persist_seed_pairs(self) -> None:
+        """Hand the seeds of the one teacher window to the replay ledger.
+
+        The bootstrap window asks a dozen questions because one sentence is not a
+        lesson, and the walk trains on every one of them.  Until now only the row
+        this turn *drew* was written out, so chapter two opened a fresh ledger
+        holding two prompts and every later chapter failed the sample gate for the
+        rest of the book.  The seed rows go in as ordinary memories -- host-side,
+        keyed by their own sentence, scored with what this turn measured -- so the
+        next chapter can both train on them and count them.
+
+        Only rows the bootstrap invented are parked here.  The sentence this turn
+        drew is added by :meth:`_persist` itself, and a sentence the ledger already
+        holds is not a new lesson, so repeating a turn never grows the file.
+        """
+        source = list(self._bg_pairs) or list(self._pre_pairs)
+        if not source:
+            return
+        seen = {
+            " ".join(str(getattr(item, "prompt", "") or "").split()).lower()
+            for item in self.replay.all()
+        }
+        seen.add(" ".join(str(self.prompt or "").split()).lower())
+        rows: list[JitExperience] = []
+        for pair in source:
+            if str(getattr(pair, "source", "") or "") != "bootstrap":
+                continue
+            sentence = str(getattr(pair, "prompt", "") or "").strip()
+            marker = " ".join(sentence.split()).lower()
+            if not marker or marker in seen:
+                continue
+            seen.add(marker)
+            rows.append(
+                JitExperience(
+                    hidden_pre=self._host(pair.tap),
+                    target_prompt_embeds=self._host(pair.cond),
+                    target_pooled=self._host(pair.pooled),
+                    prompt=sentence,
+                    meta={
+                        "mode": self.mode,
+                        # whose lesson this row is: a remembered scene the teacher
+                        # was asked about directly, not one the caller drew with
+                        "seed": "bootstrap",
+                        "eval_cos": self.eval_cos,
+                        "eval_delta_cos": self.eval_delta_cos,
+                        "prompt_hash": prompt_hash(sentence),
+                    },
+                )
+            )
+        if not rows:
+            return
+        try:
+            self.replay.add(rows)
+        except JitReplayError as exc:
+            self._note(f"bootstrap seeds could not join the replay ledger: {exc}")
+
     def _persist(self) -> dict[str, Any]:
         """Save RW bank + replay buffer atomically; never a partial file."""
         cfg = self.config
@@ -7210,6 +7440,9 @@ class JitSynthesisSession:
                 },
             )
         )
+        # the questions this turn asked but never drew with are lessons too, and
+        # the file written a few lines below is the only place they can survive
+        self._persist_seed_pairs()
         self.turn_index = int(self.replay.bump_turn())
         bank_file = self.bank.save(self.bank_path)
         replay_file = self.replay.save(self.replay_path)
@@ -7926,6 +8159,7 @@ class JitSynthesisSession:
             "decode_vae": decoded,
             "teacher_blend": blend,
             "uncond_source": str(self.uncond_source or ""),
+            "empty_baseline_available": self._empty_baseline_is_cached(),
             "clip_tensors_read_in_stage_b": int(getattr(self.teacher, "tensors_read", 0) or 0)
             if self.teacher is not None
             else 0,
@@ -8362,6 +8596,7 @@ __all__ = [
     "TEACHER_SDXL_CKPT",
     "TEACHER_SYNTHETIC",
     "TIME_BUDGET_S_ENV",
+    "UNCOND_EMPTY_BASELINE_ENV",
     "USE_DEFAULT_ENCODER_ENV",
     "ExternalClipTeacher",
     "SyntheticCondTeacher",
@@ -8388,6 +8623,7 @@ __all__ = [
     "resolve_device",
     "turn_blend_target",
     "unit_rms",
+    "walk_improving",
     "teacher_blend_for",
     "think_distill_loss",
     "WARM_FORK_MIN_SIM",

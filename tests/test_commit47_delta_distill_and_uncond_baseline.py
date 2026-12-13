@@ -21,8 +21,11 @@ Reading the replay back explains why both scores were lies:
 Four promises follow, none of which names a model or a modality:
 
 1. the encoder's own answer for ``""`` (``T_empty``) is asked once, while a
-   teacher happens to be on the card, cached beside the bank, and used as the
-   unconditional branch by every later turn that opens no encoder at all;
+   teacher happens to be on the card, and cached beside the bank.  It scores the
+   empty-condition difference, the distilled loss and the gate; a later turn that
+   opens no encoder puts it in the classifier-free branch only when asked to by
+   name, because handing a text-tower constant to a renderer that never trained
+   on one burns the picture (the next commit measures that on the real box);
 2. every score that is allowed to drop CLIP reads ``delta_cos_*`` -- the cosine
    of ``T - T_empty`` -- together with how many *different* prompts the teacher
    was asked about, so one shared constant can no longer buy a blend of ``0.0``;
@@ -516,7 +519,7 @@ class TheEncodersOwnNothingTest(JitSessionTestCase):
             "a synthetic teacher still leaves exactly the two files it always left",
         )
 
-    def test_a_blind_draw_pushes_against_the_cached_rows_not_against_zero(self) -> None:
+    def test_a_blind_draw_keeps_its_zero_until_the_row_is_asked_for(self) -> None:
         tmp = self.state_dir()
         shelf = TowerShelf()
         self.teacher_turn(tmp, shelf)
@@ -537,8 +540,10 @@ class TheEncodersOwnNothingTest(JitSessionTestCase):
 
         drawn = second.render(out_png=str(tmp / "blind.png"))
         self.assertEqual(PNG_MAGIC, (tmp / "blind.png").read_bytes()[:8])
-        self.assertEqual("empty_baseline", str(drawn["render"]["uncond_source"]))
-        self.assertEqual("empty_baseline", str(drawn["uncond_source"]))
+        # the cached row is a measuring stick, not a negative: a blind draw pushes
+        # against the same nothing every picture was ever graded against
+        self.assertEqual("zeros", str(drawn["render"]["uncond_source"]))
+        self.assertEqual("zeros", str(drawn["uncond_source"]))
 
         from safetensors.torch import load_file
 
@@ -546,6 +551,28 @@ class TheEncodersOwnNothingTest(JitSessionTestCase):
         zeros_cond = torch.zeros(1, 77, PROMPT_DIM)
         zeros_pool = torch.zeros(1, 1280)
         uncond_cond, uncond_pool = second._uncond_branch(zeros_cond, zeros_pool)
+        self.assertTrue(
+            torch.equal(uncond_cond, zeros_cond),
+            msg="the unconditional branch is the plain zero unless opted in",
+        )
+        self.assertTrue(torch.equal(uncond_pool, zeros_pool))
+
+        # and the row is still there to be asked for by name
+        opted = JitSynthesisSession(
+            session_config(tmp, uncond_empty_baseline=True),
+            teacher_factory=no_teacher,
+            unet_loader=tiny_unet_loader,
+        )
+        asked = opted.start_pre_evolve(
+            tap(16), CHAPTER, threaded=False, force_mode="direct_clip_free"
+        )
+        self.assertEqual(MODE_DIRECT, str(asked["mode"]))
+        opted_landed = opted.finish_evolve(tap(1, seed=9), CHAPTER, "grainy")
+        self.assertEqual("finished", str(opted_landed["state"]))
+        self.assertEqual(0.0, float(opted_landed["teacher_blend"]))
+        opted_draw = opted.render(out_png=str(tmp / "opted.png"))
+        self.assertEqual("empty_baseline", str(opted_draw["render"]["uncond_source"]))
+        uncond_cond, uncond_pool = opted._uncond_branch(zeros_cond, zeros_pool)
         self.assertTrue(
             torch.allclose(uncond_cond, payload["cond"], atol=1e-6),
             msg="the unconditional branch is the encoder's own empty row",

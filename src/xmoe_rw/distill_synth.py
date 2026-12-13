@@ -58,7 +58,17 @@ RECIPE_API_VERSION = 1
 #: per-position and per-feature-block balance.  A cache written against the old
 #: spec stops matching the fingerprint and is re-solved on the next real run, so
 #: nobody has to delete a directory to get the improved lesson.
-LESSON_SPEC_VERSION = 2
+#:
+#: Version 3 is the same question with the two ways the real box answered it
+#: wrongly now refused by the grader instead of by luck: an
+#: ``init_bridge_from_pair`` that multiplied every parameter by 0.02 (a reset of
+#: LayerNorm and of everything the vessel had learned, not an alignment), and a
+#: ``compute_distill_loss`` that divided each sequence position by its own
+#: empty-condition RMS plus 1e-6 -- at the anchor row that difference is exactly
+#: zero, so the term ran to a million times its size, the gradient reversed and
+#: ``cos_pooled`` walked from +0.948 to -0.893.  Both are now graded, so an old
+#: cached recipe regenerates rather than burning another chapter.
+LESSON_SPEC_VERSION = 3
 
 #: ``adapter_synth`` owns the vocabulary of where an answer came from; a recipe
 #: speaks it too so one report row can carry both loops without a translation.
@@ -99,6 +109,24 @@ DEFAULT_MAX_REPAIR_ROUNDS = int(adapter_synth.DEFAULT_MAX_REPAIR_ROUNDS)
 #: steps the isolated child actually trains, so a lesson is graded on movement
 #: rather than on how well it reads the contract
 DEFAULT_PROBE_STEPS = 12
+#: A second, shorter pass on a fixture whose first sequence position carries
+#: ``target - baseline == 0`` exactly.  The real box lost a chapter to a loss
+#: that divided every position by its own empty-condition RMS plus 1e-6: on the
+#: tower's anchor row a sentence and an empty string mean the same thing, so the
+#: divisor was its own epsilon, one term reached a million times its size, the
+#: gradient flipped and ``cos_pooled`` walked from +0.948 to -0.893 inside a
+#: single pass.  Nothing the grader already did can see that -- the scene above
+#: has no dead row -- so the dead row is handed to the lesson and trained on.
+DEFAULT_DELTA_PROBE_STEPS = 16
+#: a cosine is bounded by 1, so a quarter of retreat from the first step is not
+#: drift; the reversal above swung by 1.84 and is caught inside three steps
+DELTA_PROBE_COS_REGRESS = 0.25
+#: an init that leaves the RMS of the whole bridge under a tenth of the weights
+#: it was handed has reset the bridge (the real box wrote ``p.mul_(0.02)``)
+MIN_INIT_RMS_RATIO = 0.1
+#: a delta loss this many times the scene's own scale-free error means a
+#: denominator found a zero somewhere, whatever the descent looks like after it
+DELTA_PROBE_SCALE_CEIL = 1000.0
 #: a probe is twelve tiny steps, but the child pays for interpreter + torch start
 DEFAULT_VERIFY_TIMEOUT_S = 180.0
 DEFAULT_LLM_TIMEOUT_S = adapter_synth.DEFAULT_LLM_TIMEOUT_S
@@ -955,7 +983,7 @@ def estimate_vram_mib(
 #: so a model that ignores one fails loud instead of drawing badly.
 RECIPE_CONTRACT = """\
 Write ONE python file that distills the outside model's conditioning into the
-vessel's own fork. The file must contain exactly these
+vessel's own fork. It must contain exactly these
 top-level names and no import side effects:
 
   RECIPE_API_VERSION = 1
@@ -963,22 +991,19 @@ top-level names and no import side effects:
   def plan_partial_opt(snapshot):
       # The JSON above in. Hyper-parameters for a PARTIAL optimisation -- named
       # fork surfaces only, never a host expert. Keys you may set:
-      #   learning_rate (float, 0 < lr <= 1, REQUIRED)
-      #   max_grad_norm (float >= 0, 0 disables clipping)
-      #   weight_decay (float >= 0)
-      #   optimizer ("adam" or "adamw")
-      #   schedule ("constant", "cosine" or "warmup_cosine")
-      #   warmup_steps (int >= 0)
-      #   keep_optimizer_across_chunks (bool)
-      #   lr_scale (prefix -> positive float; a prefix from
-      #             snapshot.self_expert.trainable.groups, its slot axis
-      #             written as "{}")
+      #   learning_rate (float, 0 < lr <= 1, REQUIRED); max_grad_norm (float >= 0,
+      #   0 disables); weight_decay (float >= 0); optimizer ("adam" or "adamw");
+      #   schedule ("constant", "cosine" or "warmup_cosine"); warmup_steps (>= 0);
+      #   keep_optimizer_across_chunks (bool); lr_scale (prefix -> positive float
+      #   from snapshot.self_expert.trainable.groups, slot axis written "{}")
 
   def init_bridge_from_pair(bank, train_slots, tap, target_cond, target_pooled, snapshot):
       # OPTIONAL. bank is an nn.Module with trainable_parameters(); adjust it in
       # place so the first step starts aligned. Return a stats dict or None.
-      # An empty dict is a complete and welcome answer -- if you do align a
-      # scale, keep it under ten lines.
+      # An empty dict is a complete and welcome answer -- if you do align a scale,
+      # keep it under ten lines. Never scale or zero the whole parameter list:
+      # LayerNorm and the learned rows belong to the vessel, and an init that
+      # shrinks the RMS of all weights under a tenth of what it was handed fails.
 
   def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
       # REQUIRED. pred_* carry grad, target_* do not. Return a dict with:
@@ -986,17 +1011,18 @@ top-level names and no import side effects:
       #   "cos_cond"   float in [-1, 1]
       #   "cos_pooled" float in [-1, 1]
       # extra carries "snapshot", "plan", "step", "history" plus, when the
-      # encoder was ever asked, "baseline_cond" / "baseline_pooled": the
-      # teacher's own answer for an empty prompt, or None. Most of a teacher row
-      # is a constant every prompt shares -- one loud position, half the feature
-      # axis. A loss averaged over the whole tensor fits that constant, can
-      # report a high cos_cond and still draw one fixed picture per prompt, so
-      # price only what the prompt explains: with a baseline score
-      # pred - baseline against target - baseline, for cond and for pooled;
-      # without one the plain terms are all there is. Divide each sequence
-      # position and each chunk of the feature axis by its own floored energy
-      # and price relative MSE and cosine band by band. Derive every width from
-      # the handed tensors, never from a written constant.
+      # encoder was ever asked, "baseline_cond" / "baseline_pooled": the teacher's
+      # own answer for an empty prompt, or None. A whole-row loss fits the constant
+      # every prompt shares and still draws one fixed picture, so price what the
+      # prompt explains: pred - baseline against target - baseline, for cond and
+      # for pooled; without a baseline the plain terms are all there is. Charge
+      # each position and each feature block by its own floored energy; derive
+      # every width from the handed tensors. Where a sentence and nothing mean the
+      # same -- anchor row, padding -- the difference is exactly zero, so a
+      # per-position RMS may not be a denominator nor a log argument: over its own
+      # epsilon it explodes and the gradient flips. Floor every such divisor on a
+      # fraction of the GLOBAL RMS of target - baseline, or weight the position by
+      # its energy; the grader trains a fixture carrying such a dead position.
 
   def diagnose_progress(history, snapshot):
       # history is {"step", "loss", "cos_cond", "cos_pooled", "grad_norm"} rows,
@@ -1009,8 +1035,7 @@ super or any dunder attribute; no prints; never touch a file, a socket or a
 subprocess.
 
 Size: the whole file must land between 80 and 140 lines. Write the four contract
-functions and nothing else -- no docstrings, no long comments, no unused helpers,
-no defensive branches for cases you do not exercise.
+functions and nothing else -- no docstrings, no long comments, no unused helpers.
 """
 
 #: The lesson equivalent of the adapter truncation note.  On the real 8002 box
@@ -1056,10 +1081,9 @@ def build_recipe_messages(
     """The chat request for one synthesis or repair round."""
     system = (
         "You write small, defensive python distillation recipes for neural "
-        "bridges. You know the maths of LoRA, Perceiver cross-attention, "
-        "RMSNorm, cosine and Adam. You answer with one complete python file "
-        "and nothing else. One file means 80 to 140 lines: you are paid for the "
-        "maths, never for the length."
+        "bridges: LoRA, cross-attention, RMSNorm, cosine, Adam. You answer with "
+        "one complete python file and nothing else -- 80 to 140 lines, paid for "
+        "the maths, never for the length."
     )
     page = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     blocks = [
@@ -1224,6 +1248,41 @@ def probe_inputs(
         "pooled": int(pooled_dim),
     }
     return tap, target_cond, target_pooled, dims
+
+
+def delta_probe_inputs(
+    target_cond: torch.Tensor, target_pooled: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """An empty-condition row whose difference from the target has a dead position.
+
+    The grader's own scene has a live signal in every position, so a lesson that
+    prices each position by its own amplitude can pass it and then blow up on the
+    real card, where the anchor row of a CLIP row says nothing about the sentence.
+    Here the baseline shares one row exactly with the target -- subtract them and
+    the difference is zero, bit for bit -- while every other position keeps its
+    spread.  The pooled side has a single row, so it gets the constant that keeps
+    its difference alive instead of a second dead one.
+
+    Everything is derived from the handed tensors: no width, no amplitude and no
+    position index is written down, so the fixture follows a 77-wide CLIP row and
+    a 2560-wide one with equal rights.
+    """
+    frames = []
+    for tensor in (target_cond, target_pooled):
+        rows = tensor.detach().to(torch.float32)
+        dim = int(rows.dim())
+        if dim >= 3:
+            axis = dim - 2
+            base = rows.mean(dim=axis, keepdim=True).expand_as(rows).clone()
+            anchor = [slice(None)] * dim
+            anchor[axis] = 0
+            base[tuple(anchor)] = rows[tuple(anchor)]
+        elif dim == 2:
+            base = rows.mean(dim=-1, keepdim=True).expand_as(rows).clone()
+        else:
+            base = torch.zeros_like(rows)
+        frames.append(base.to(tensor.dtype))
+    return frames[0], frames[1]
 
 
 def _probe_dims(
@@ -1415,6 +1474,50 @@ def finite_number(value):
     return number
 
 
+def global_rms(params):
+    """One RMS across every weight, so an "init" cannot hide a reset inside it."""
+    total = 0.0
+    count = 0
+    for value in params:
+        flat = value.detach().reshape(-1).to(torch.float32)
+        total += float((flat * flat).sum().item())
+        count += int(flat.numel())
+    if count <= 0:
+        return None
+    return math.sqrt(total / float(count))
+
+
+def delta_frames(pred, baseline, target):
+    """``pred - baseline`` and ``target - baseline``, both detached and widened.
+
+    A cosine over a conditioning row is dominated by whatever a sentence and an
+    empty string already share -- the anchor row, the constant bias a real
+    encoder carries.  Subtracting that shared answer on both sides is the only
+    way to see what a prompt *added*, which is the number this grader follows.
+    """
+    frames = []
+    for leaf in (pred, target):
+        piece = leaf.detach()
+        if baseline is not None:
+            piece = piece - baseline
+        frames.append(piece.reshape(-1).to(torch.float32))
+    return frames[0], frames[1]
+
+
+def cosine_of(left, right):
+    """Cosine of two flat frames; ``None`` when either of them has no direction."""
+    if left is None or right is None or int(left.numel()) != int(right.numel()):
+        return None
+    left_norm = float(left.norm().item())
+    right_norm = float(right.norm().item())
+    if not left_norm > 0.0 or not right_norm > 0.0:
+        return None
+    number = float((left @ right).item()) / (left_norm * right_norm)
+    if number != number:
+        return None
+    return number
+
+
 ns = None
 try:
     with open(recipe_path, "rb") as handle:
@@ -1483,7 +1586,7 @@ if ns is not None and torch is not None:
 
         bank = ProbeBank(spec["probe"]["dim"], spec["probe"]["rank"], spec["probe"]["slots"],
                          spec["probe"]["latents"], spec["probe"]["ctx"])
-        before = [p.detach().clone() for p in bank.parameters()]
+        before_rms = global_rms(list(bank.parameters()))
 
         if callable(ns.get("init_bridge_from_pair")):
             try:
@@ -1502,6 +1605,18 @@ if ns is not None and torch is not None:
                               if not bool(torch.isfinite(value).all())]
                     check("init_bridge_from_pair", not broken,
                           "it left a non-finite parameter at index " + ", ".join(broken[:6]))
+                    after_rms = global_rms(list(bank.parameters()))
+                    ratio = float(spec.get("min_init_rms_ratio") or 0.0)
+                    check("init_bridge_scale",
+                          after_rms is not None and before_rms is not None
+                          and after_rms >= before_rms * ratio,
+                          "init_bridge_from_pair left the RMS of every weight at "
+                          + (repr(round(after_rms, 6)) if after_rms is not None else "None")
+                          + ", down from "
+                          + (repr(round(before_rms, 6)) if before_rms is not None else "None")
+                          + "; scaling the whole list of parameters is not an alignment, it"
+                          " is a reset wearing an init's name -- LayerNorm and the rows the"
+                          " vessel already learned belong to the vessel")
 
         extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": [],
                  "baseline_cond": None, "baseline_pooled": None}
@@ -1713,6 +1828,141 @@ if ns is not None and torch is not None:
                 check("probe_loop", False, "the probe stopped at step "
                       + str(len(history)) + " of " + str(int(spec["probe_steps"])))
 
+        # ------------------------------------------------ dead-position replay
+        # The scene above is alive in every position.  This one carries a row
+        # where the teacher adds nothing at all, which is exactly where the
+        # real box's per-position divisor died, so the lesson is trained here
+        # too: finite, on scale, and moving *toward* what the prompt adds.
+        if (optim is not None and value is not None
+                and int(spec.get("delta_probe_steps") or 0) > 0
+                and "baseline_cond" in spec["probe"]):
+            problems = []
+            try:
+                steps = int(spec["delta_probe_steps"])
+                delta_bank = ProbeBank(spec["probe"]["dim"], spec["probe"]["rank"],
+                                       spec["probe"]["slots"], spec["probe"]["latents"],
+                                       spec["probe"]["ctx"])
+                delta_optim = maker([{"params": delta_bank.trainable_parameters(),
+                                      "lr": rate, "weight_decay": decay}], lr=rate)
+                baseline_cond = read_tensor(spec["probe"]["baseline_cond"])
+                baseline_pooled = read_tensor(spec["probe"]["baseline_pooled"])
+                delta_extra = {"snapshot": snapshot, "plan": plan, "step": 0,
+                               "stage": "delta_probe", "history": [],
+                               "baseline_cond": baseline_cond,
+                               "baseline_pooled": baseline_pooled}
+                # The plan's schedule speaks of a few hundred steps; replayed
+                # literally a warmup of 80 would hold the rate at zero for the
+                # whole window and the child would grade a standstill.  Warm up
+                # inside a quarter of the window, then decay over the steps that
+                # really exist.
+                warm_delta = min(warmup, max(1, steps // 4))
+                span_delta = max(1, steps - warm_delta)
+                ceiling = None
+                reference = None
+                first_loss = None
+                last_loss = None
+                worst_loss = None
+                head_cos = []
+                tail_cos = None
+                floor_cos = abs(float(spec.get("delta_cos_regress") or 0.0))
+                for step in range(steps):
+                    gain = 1.0
+                    if schedule in ("cosine", "warmup_cosine"):
+                        done = max(0, step - warm_delta)
+                        gain = 0.5 * (1.0 + math.cos(math.pi * min(1.0, done / span_delta)))
+                        if step < warm_delta:
+                            gain = (step + 1) / float(max(1, warm_delta))
+                    for group in delta_optim.param_groups:
+                        group["lr"] = rate * gain
+                    delta_optim.zero_grad(set_to_none=False)
+                    pred_cond, pred_pooled = delta_bank.forward(tap)
+                    row = call(ns["compute_distill_loss"], pred_cond, target_cond,
+                               pred_pooled, target_pooled, delta_extra)
+                    scalar = row.get("loss") if isinstance(row, dict) else None
+                    if not (isinstance(scalar, torch.Tensor) and scalar.dim() == 0):
+                        raise RuntimeError("the dead-position probe got no scalar loss"
+                                           " at step " + str(step))
+                    score = finite_number(scalar.detach().item())
+                    if score is None:
+                        raise RuntimeError("the loss went non-finite at dead step"
+                                           + " " + str(step))
+                    delta_pred_cond, delta_target_cond = delta_frames(
+                        pred_cond, baseline_cond, target_cond)
+                    delta_pred_pooled, delta_target_pooled = delta_frames(
+                        pred_pooled, baseline_pooled, target_pooled)
+                    cos_now = [cosine_of(delta_pred_cond, delta_target_cond),
+                               cosine_of(delta_pred_pooled, delta_target_pooled)]
+                    if ceiling is None:
+                        signal = max(float((delta_target_cond * delta_target_cond).mean().item()),
+                                     1.0e-12)
+                        reference = float((delta_pred_cond * delta_pred_cond).mean().item()) / signal
+                        ceiling = max(1.0, float(spec.get("delta_loss_ceiling") or 0.0)) * (
+                            reference + 1.0)
+                        first_loss, last_loss, worst_loss = score, score, score
+                        head_cos = [number for number in cos_now if number is not None]
+                        if not head_cos:
+                            raise RuntimeError("the empty-condition difference has no"
+                                               " direction for this lesson to follow")
+                    else:
+                        last_loss = score
+                        worst_loss = max(worst_loss, score)
+                    if score > ceiling:
+                        problems.append(
+                            "at dead step " + str(step) + " the loss reached " + repr(score)
+                            + " while the whole scene is only off by a relative error of "
+                            + repr(round(reference, 6)) + "; a term that divides a position"
+                            " by its own empty-condition RMS has found the row where the"
+                            " teacher adds nothing -- floor it on a fraction of the GLOBAL"
+                            " difference RMS instead")
+                        break
+                    retreat = None
+                    for index, number in enumerate(cos_now):
+                        if number is None or index >= len(head_cos):
+                            continue
+                        if number < head_cos[index] - floor_cos:
+                            retreat = (("cond" if index == 0 else "pooled") + " cosine fell from "
+                                       + repr(round(head_cos[index], 4)) + " to "
+                                       + repr(round(number, 4)) + " by dead step " + str(step))
+                            break
+                    if retreat is not None:
+                        problems.append(
+                            "the difference against the empty condition walked backwards: "
+                            + retreat + ", so this loss chases the constant a prompt shares"
+                            " with nothing instead of what the prompt adds")
+                        break
+                    scalar.backward()
+                    if clip and clip > 0.0:
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for p in delta_bank.parameters() if p.grad is not None], clip)
+                    delta_optim.step()
+                    tail_cos = cos_now
+                if not problems:
+                    if worst_loss is not None and first_loss is not None and (
+                            worst_loss > first_loss * 4.0):
+                        problems.append("the loss spiked to " + repr(worst_loss)
+                                        + " on its way from " + repr(first_loss)
+                                        + " across the dead-position steps")
+                    if last_loss is not None and first_loss is not None and (
+                            last_loss > first_loss * 1.25):
+                        problems.append("the loss grew from " + repr(first_loss) + " to "
+                                        + repr(last_loss) + " across the dead-position steps ("
+                                        + repr(plan.get("learning_rate")) + " is too hot)")
+                    moved = False
+                    for index, number in enumerate(tail_cos or []):
+                        if number is None or index >= len(head_cos):
+                            continue
+                        if number > head_cos[index]:
+                            moved = True
+                    if not moved and last_loss is not None and first_loss is not None and (
+                            last_loss >= first_loss - 1.0e-9):
+                        problems.append("nothing moved on the empty-condition difference: the"
+                                        " loss held " + repr(first_loss) + " and no delta"
+                                        " cosine rose, so the lesson never learned what a"
+                                        " prompt adds to nothing")
+                check("probe_delta_loop", not problems, "; ".join(problems))
+            except Exception:
+                check("probe_delta_loop", False, traceback.format_exc())
+
         try:
             verdict_row = call(ns["diagnose_progress"], list(history), snapshot)
         except Exception:
@@ -1766,6 +2016,7 @@ def run_recipe_isolated_checks(
     target_cond: Optional[torch.Tensor] = None,
     target_pooled: Optional[torch.Tensor] = None,
     probe_steps: int = DEFAULT_PROBE_STEPS,
+    delta_probe_steps: int = DEFAULT_DELTA_PROBE_STEPS,
     slots: int = 1,
     timeout: float = DEFAULT_VERIFY_TIMEOUT_S,
     python: Optional[str] = None,
@@ -1798,6 +2049,7 @@ def run_recipe_isolated_checks(
     target_cond = probe_cond if target_cond is None else target_cond
     target_pooled = probe_pooled if target_pooled is None else target_pooled
     dims = _probe_dims((tap, target_cond, target_pooled), dims)
+    baseline_cond, baseline_pooled = delta_probe_inputs(target_cond, target_pooled)
     workdir = Path(tempfile.mkdtemp(prefix="xmoe-recipe-verify-"))
     recipe_path = workdir / RECIPE_FILE
     spec_path = workdir / "spec.json"
@@ -1813,11 +2065,17 @@ def run_recipe_isolated_checks(
             "probe_steps": int(probe_steps),
             "min_lr": float(MIN_LEARNING_RATE),
             "max_lr": float(MAX_LEARNING_RATE),
+            "min_init_rms_ratio": float(MIN_INIT_RMS_RATIO),
+            "delta_probe_steps": max(0, int(delta_probe_steps)),
+            "delta_cos_regress": float(DELTA_PROBE_COS_REGRESS),
+            "delta_loss_ceiling": float(DELTA_PROBE_SCALE_CEIL),
             "probe": {
                 "slots": max(1, int(slots)),
                 "tap": _tensor_row(tap),
                 "target_cond": _tensor_row(target_cond),
                 "target_pooled": _tensor_row(target_pooled),
+                "baseline_cond": _tensor_row(baseline_cond),
+                "baseline_pooled": _tensor_row(baseline_pooled),
                 **{
                     key: int(dims[key])
                     for key in ("tokens", "dim", "rank", "latents", "ctx", "pooled")
@@ -2651,16 +2909,20 @@ __all__ = [
     "ACTIVATION_PLANES_PER_ROW",
     "ACTIVATION_PASSES",
     "BYTES_PER_ELEMENT",
+    "DEFAULT_DELTA_PROBE_STEPS",
     "DEFAULT_LLM_MAX_TOKENS",
     "DEFAULT_LLM_TEMPERATURE",
     "DEFAULT_LLM_TIMEOUT_S",
     "DEFAULT_MAX_REPAIR_ROUNDS",
     "DEFAULT_PROBE_STEPS",
     "DEFAULT_VERIFY_TIMEOUT_S",
+    "DELTA_PROBE_COS_REGRESS",
+    "DELTA_PROBE_SCALE_CEIL",
     "DIAGNOSIS_STATUSES",
     "DistillSynthError",
     "MAX_LEARNING_RATE",
     "META_FILE",
+    "MIN_INIT_RMS_RATIO",
     "MIN_LEARNING_RATE",
     "MODES",
     "MODE_AUTO",
@@ -2704,6 +2966,7 @@ __all__ = [
     "cache_paths",
     "cached_backward_complaint",
     "commit_recipe",
+    "delta_probe_inputs",
     "estimate_vram_mib",
     "lint_recipe",
     "load_recipe_module",

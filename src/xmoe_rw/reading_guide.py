@@ -54,17 +54,15 @@ How to read a portrait -- general rules, no architecture named, no constant give
 #: How the snapshot of a fork and a target is turned into a distillation lesson.
 DISTILL_READING_GUIDE = """\
 How to read a snapshot -- no architecture named, no constant given:
-- Make the loss scale-aware across the RMS gap between the fork's view
-  (h_pre / h_post) and its target (cond / pooled): relative squared error, cosine,
-  an RMS match. A raw squared error on a wide gap is all scale.
-- Never cut the autograd graph inside compute_distill_loss: no .detach() or .item()
-  before the scalar loss is returned.
-- Keep + eps inside every root and norm argument: a fresh bridge answers step zero
-  with zeros, where an unguarded root has infinite slope and gradients go NaN.
-- Size the plan from the page: per-surface lr multipliers and a max_grad_norm keep
-  the walk from diverging; one optimizer carried across chunks converges where a
-  new one restarts.
-- bank.trainable_parameters() returns a list of Parameter tensors, not a dict;
-  init_bridge_from_pair needs no named_parameters() walk and may simply return {}.
+- Make the loss scale-aware across the RMS gap between the fork's view and its
+  target (cond / pooled): relative squared error, cosine, an RMS match.
+- Never cut the autograd graph inside compute_distill_loss: no .detach() or
+  .item() before the scalar loss is returned.
+- Keep + eps inside every root and norm argument: at step zero a fresh bridge
+  answers zeros, so an unguarded root has infinite slope and NaN gradients.
+- Size the plan from the page: per-surface lr multipliers and a max_grad_norm
+  keep the walk from diverging.
+- bank.trainable_parameters() is a list of Parameters, not a dict;
+  init_bridge_from_pair needs no named_parameters() walk and may return {}.
 - The whole file is 80-140 lines: contract functions only.
 """
