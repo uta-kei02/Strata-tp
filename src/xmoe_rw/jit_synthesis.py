@@ -2180,6 +2180,7 @@ def _blank_card() -> dict[str, Any]:
         "borrowed": False,
         "promote_attempted": False,
         "promoted_after": False,
+        "promote_skipped": "",
         "target_free_mib": 0.0,
         "estimated_vram_mib": None,
         "gpu_free_before_mib": None,
@@ -2268,6 +2269,9 @@ def _card_telemetry(card: "Mapping[str, Any]") -> dict[str, Any]:
         # word: ``empty`` leaves the slots ownerless for the tier to refill
         "l2_promote_mode": str(card.get("promote_mode") or ""),
         "l2_promote_fallback": bool(card.get("promote_fallback")),
+        # why the walk left the banks where they were: ``render_arrived`` means a
+        # draw is standing in the room and the hand-back is that job's to make
+        "l2_promote_skipped": str(card.get("promote_skipped") or ""),
     }
 
 
@@ -4607,10 +4611,38 @@ class JitSynthesisSession:
         that took the card while the ledger still said demoted asks for the whole
         tier on the way out, and one that found the banks at home asks for
         nothing.
+
+        One way out asks for nothing at all: ``cutoff_reason == "render_arrived"``,
+        a walk that gave the card to a draw.  Every caller of
+        :meth:`yield_background` is a draw about to open the bank, render, rewrite
+        the pool, or close the pipe (workers/jit_image_worker.py), and the first
+        three are a Strata job that either stepped the tier down for itself -- and
+        therefore promotes it back on its own way out -- or found it at home and
+        parked nothing.  A shutdown is the one case that can leave the tier where
+        the draw left it, and the next turn reads the ledger before it takes the
+        card (:meth:`_wait_for_l2_active`) and asks again then, so the cost of the
+        skip is one beat of patience and the cost of not skipping was an out-of-
+        memory picture.
         """
         card = self._bg_card
         borrowed = bool(card.get("borrowed"))
         if not (borrowed or card.get("owe_back")) or card.get("promote_attempted"):
+            return
+        if str(self._bg_row.get("cutoff_reason") or "") == CUTOFF_RENDER_ARRIVED:
+            # A walk that let go because a draw arrived is standing in somebody
+            # else's room, and the room is no longer its answer to give.  On 8002
+            # the pass yielded at the moment chapter 2's picture had stepped the
+            # tier down to 2 of 43 banks (8,596 MiB free), and this cleanup's
+            # whole-tier ask poured 41 banks back onto the card -- the draw's own
+            # promote had not been asked yet -- so pre_evolve met a card already
+            # holding 7.46 GiB and died at 400 MiB.  The draw that made this pass
+            # yield owns the lease now and hands it back itself, exactly once
+            # (serve/images.py _l2_step_up / GpuLease.release), and the tier's own
+            # promote runs on the request's way out.  Saying so here is not
+            # "handing it home late": it is somebody else's ask to make.
+            card["promote_attempted"] = True
+            card["promote_skipped"] = CUTOFF_RENDER_ARRIVED
+            card["promoted_after"] = False
             return
         card["promote_attempted"] = True
         base = str(getattr(self.config, "llm_base_url", "") or "").strip()
@@ -4885,6 +4917,11 @@ class JitSynthesisSession:
             line += (
                 ", the tier was still parked when the card was taken so the whole "
                 "tier was asked for on the way out"
+            )
+        if card.get("promote_skipped"):
+            line += (
+                f", promote skipped: the walk gave the card to a draw "
+                f"({card['promote_skipped']}), so the draw hands the tier home"
             )
         if card.get("promote_error"):
             line += f", promote error={card['promote_error']}"

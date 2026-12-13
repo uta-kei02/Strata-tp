@@ -88,6 +88,9 @@ CARD_FIELDS = {
     # understood the word -- an operator's reader still sees one flat row
     "l2_promote_mode",
     "l2_promote_fallback",
+    # commit 46 added why a walk left the banks where they were; a row that gave
+    # the card to a draw names the reason, every other row leaves it empty
+    "l2_promote_skipped",
 }
 
 
