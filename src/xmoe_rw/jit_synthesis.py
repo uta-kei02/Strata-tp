@@ -50,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -402,6 +403,75 @@ PROMOTE_MODE_RESTORE = "restore"
 PROMOTE_MODE_EMPTY = "empty"
 PROMOTE_MODES = (PROMOTE_MODE_RESTORE, PROMOTE_MODE_EMPTY)
 
+#: Where the encoder's own answer for "" is kept, next to the bank and the replay.
+#: A real CLIP hands back a strong constant component -- the BOS row alone sits at
+#: several times the RMS of a meaningful row -- and the classifier-free branch is
+#: ``uncond + cfg * (cond - uncond)``.  With ``uncond`` all zeros that subtraction
+#: amplifies the constant instead of the scene, so a run whose expert never
+#: learned the difference draws the *same* fixed line art for every prompt.  The
+#: encoder's own empty row is what a turn that never loaded CLIP can push away.
+EMPTY_BASELINE_FILENAME = "empty_baseline.safetensors"
+#: How closely two different probe taps must agree on "" before the answer is
+#: called the encoder's own rather than one more scene code.  A teacher that reads
+#: its handed hidden state answers a different "" for every tap; a real text tower
+#: answers the same bytes twice, and only those bytes are worth caching.
+EMPTY_BASELINE_STABLE_COS = 0.999
+#: How much of the *empty-condition difference* a scene must carry before the
+#: pipeline may drop CLIP at all.  A raw cosine of 0.78 is reachable by matching
+#: one shared bias, and a bridge that learned nothing else draws every prompt the
+#: same way -- the collapse seen on the real box.  The gate therefore reads
+#: ``delta_cos_cond`` and never the raw cosine alone.
+DELTA_GATE_COS_ENV = "XMOE_RW_DELTA_GATE_COS"
+DEFAULT_DELTA_GATE_COS = BLEND_LOW_COS
+#: How many *different* prompts the teacher must have taught before a CLIP-free
+#: draw is trusted.  One or two rows let a bridge memorise an average vector and
+#: call it a style; the collapse only shows up against a prompt it has never seen.
+TEACHER_SAMPLE_MIN_ENV = "XMOE_RW_TEACHER_SAMPLE_MIN"
+DEFAULT_TEACHER_SAMPLE_MIN = 4
+#: How loudly the position / feature-block balance term speaks.  A row-mean MSE
+#: lets one position -- the BOS row -- take most of the squared error, and one half
+#: of the feature axis take most of the rest, so a bridge can clear a 0.78 cosine
+#: while the tokens that carry the picture learn nothing.  The term only ever
+#: speaks about the *empty-condition difference*: a state that has never met a
+#: teacher has no way to tell a fixed bias from a loud word, so it keeps the loss
+#: it has always descended and these weights stay silent.
+DISTILL_BALANCE_ENV = "XMOE_RW_DISTILL_BALANCE_WEIGHT"
+DEFAULT_DISTILL_BALANCE_WEIGHT = 1.0
+#: How a feature axis is cut for the balance term.  Both numbers are requests and
+#: never geometry: a narrow vessel answers with the blocks it can afford, a wide
+#: one with more, and nothing here has to know either width in advance.
+DEFAULT_FEATURE_BLOCKS = 8
+DEFAULT_FEATURE_BLOCK_UNIT = 256
+#: The least energy a position or block may claim before it stops being able to
+#: carry a relative error.  Padding rows sit near zero, and an unguarded divide
+#: turns one quiet band into the loudest term in the loss.  The floor is a
+#: fraction of the *whole* target's own energy and it is **added** to each band
+#: rather than taken as a maximum, so a quiet band is worth a bounded few times a
+#: loud one and never a hundred.  Measured on a CLIP-shaped target whose second
+#: half sits at a fifth of the amplitude: a bare divide amplified the quiet blocks
+#: by up to 78x, and the walk ran backwards (loss 5.92 -> 31.7) with the cosine
+#: frozen at 0.61 -- the balance term had become the problem it was written for.
+DEFAULT_BALANCE_ENERGY_FLOOR = 0.25
+#: How many seed prompts one first teacher window may spend.  The chance opens
+#: once -- CLIP is on the card and the chapter text is in hand -- and paying for a
+#: dozen short encodes now is what stops the bridge learning the average of a
+#: single sentence and shipping that as a style for the rest of the book.
+BOOTSTRAP_SEED_MAX_ENV = "XMOE_RW_BOOTSTRAP_SEED_MAX"
+DEFAULT_BOOTSTRAP_SEED_MAX = 12
+#: Short general sentences used when the chapter text alone does not carry enough
+#: variety.  They name no model and no modality; they are the contrast rows that
+#: keep a bridge from answering every prompt with one averaged vector.
+BOOTSTRAP_CONTRAST_PHRASES: tuple[str, ...] = (
+    "a stone on white sand",
+    "rain against a window",
+    "a lamp lit at midnight",
+    "two birds over a lake",
+    "an empty chair by a fire",
+    "salt wind on a deck",
+    "a road bending into fog",
+    "one apple on a blue cloth",
+)
+
 
 def _env_seconds(name: str, default: float, *, floor: float, ceiling: float) -> float:
     """Read one tunable from the environment, clamped and never raising."""
@@ -525,11 +595,219 @@ def row_form(tensor: torch.Tensor) -> torch.Tensor:
     return pooled
 
 
+def feature_block_bounds(
+    width: int,
+    requested: int = DEFAULT_FEATURE_BLOCKS,
+    unit: int = DEFAULT_FEATURE_BLOCK_UNIT,
+) -> list[tuple[int, int]]:
+    """Cut a feature axis into ``[start, stop)`` blocks without knowing its width.
+
+    ``requested`` and ``unit`` are wishes, never geometry: a wide axis takes the
+    blocks its amplitude can afford, a narrow one takes fewer, and a tiny one
+    takes a single block and therefore no block term at all.  Nothing here names
+    a hidden size, which is the point -- the balance term has to work on whatever
+    vessel the engine happens to be holding.
+    """
+    total = max(0, int(width))
+    if total <= 0:
+        return []
+    blocks = max(1, int(requested))
+    unit = max(1, int(unit))
+    if total >= unit:
+        blocks = max(1, min(blocks, total // unit))
+    span = -(-total // blocks)
+    bounds: list[tuple[int, int]] = []
+    start = 0
+    while start < total:
+        stop = min(total, start + span)
+        bounds.append((start, stop))
+        start = stop
+    return bounds
+
+
+def _flat_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """One row per batch item, folding every other axis into the feature axis."""
+    if tensor.dim() <= 1:
+        return tensor.reshape(1, -1)
+    return tensor.reshape(int(tensor.shape[0]), -1)
+
+
+def _zero_term(tensor: torch.Tensor) -> torch.Tensor:
+    """A differentiable zero that still hangs off ``tensor``'s graph."""
+    return tensor.sum() * 0.0
+
+
+def _scale_free_mse(
+    pred_rows: torch.Tensor,
+    target_rows: torch.Tensor,
+    *,
+    floor_ref: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Squared error divided by each row's own amplitude.
+
+    ``floor_ref`` widens that divisor with a slice of the *whole* target, which
+    is what keeps a quiet band -- a padding position, a low-norm feature block --
+    from turning a residual of nothing into the loudest term in the loss.
+    """
+    target_energy = target_rows.detach().pow(2).mean(dim=-1, keepdim=True)
+    if floor_ref is not None:
+        target_energy = target_energy + DEFAULT_BALANCE_ENERGY_FLOOR * (
+            _flat_rows(floor_ref).detach().pow(2).mean()
+        )
+    error = (pred_rows - target_rows).pow(2).mean(dim=-1, keepdim=True)
+    return (error / target_energy.clamp_min(1e-12)).mean()
+
+
+def _delta_frames(
+    pred: torch.Tensor, target: torch.Tensor, baseline: Any
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Subtract the encoder's own empty answer from both sides of a comparison.
+
+    ``None`` whenever the baseline does not fit, on purpose: a turn that has
+    never been handed a real ``""`` row keeps the old loss and the old metric,
+    so the difference changes behaviour only where it can actually be measured.
+    A baseline holding a single row broadcasts against a batch of N for free.
+    """
+    if not isinstance(baseline, torch.Tensor):
+        return None
+    if baseline.device != pred.device:
+        baseline = baseline.to(device=pred.device)
+    if tuple(pred.shape) != tuple(target.shape):
+        pred = row_form(pred)
+        target = row_form(target)
+    if tuple(pred.shape) != tuple(target.shape):
+        return None
+    if int(pred.shape[-1]) != int(baseline.shape[-1]):
+        return None
+    try:
+        delta_pred = pred - baseline
+        delta_target = target - baseline
+    except RuntimeError:
+        return None
+    if tuple(delta_pred.shape) != tuple(delta_target.shape):
+        return None
+    return delta_pred, delta_target
+
+
+def _band_scale(energy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+    """Divisor and relevance weight for a set of bands priced the same way.
+
+    ``energy`` is each band's own target energy -- one number per token position
+    or per feature block.  Dividing a band by ``own + floor * mean`` equalizes the
+    price without letting a silent band scream, and the same ratio kept as a
+    relevance weight tells the cosine half which bands a prompt actually moved.
+    The third slot is the floor a cosine may safely divide by: the same fraction
+    of the mean band power, in the same units as a band's own squared amplitude.
+    ``None`` comes back when the target *is* the empty answer everywhere: nothing
+    moved, so there is no band to price and a bare divide would turn a residual of
+    nothing into a loss of billions.
+    """
+    detached = energy.detach()
+    base = float(detached.mean().item())
+    if not base > 0.0:
+        return None
+    floor = DEFAULT_BALANCE_ENERGY_FLOOR * base
+    scale = (detached + floor).clamp_min(1e-12)
+    return scale, detached / scale, floor
+
+
+def _band_cosine(pred: torch.Tensor, target: torch.Tensor, floor: float) -> torch.Tensor:
+    """``1 - cos`` of one band, with the divisor floored by the target's size.
+
+    A plain cosine divides by the prediction's norm, so a band the bridge has not
+    grown yet hands back a gradient of ``1 / 1e-8``.  Adam parks on top of that
+    number: on a synthetic CLIP-shaped scene starting from zero weights, the very
+    first step measured a ``1.2e8`` gradient, the second moment swallowed it, and
+    the walk sat 6 loss units above the minimum for the next 400 steps.  Adding a
+    fraction of the *target* band power to the divisor changes nothing once a
+    prediction exists and keeps the gradient finite while it does not.
+    """
+    left = pred
+    right = target.detach()
+    dot = (left * right).sum(dim=-1)
+    divisor = (
+        pred.pow(2).sum(dim=-1).add(floor).clamp_min(1e-12).sqrt()
+        * right.pow(2).sum(dim=-1).clamp_min(1e-12).sqrt()
+    )
+    return 1.0 - dot / divisor
+
+
+def _position_balance(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Charge every token position by its own energy instead of by its size.
+
+    A plain mean over ``[B, S, D]`` hands the squared error to whichever position
+    is loudest, and on a real text tower that is the BOS row: several times the
+    RMS of a row that carries a word.  A bridge can therefore drive the summed
+    loss almost to zero by fitting the constant every prompt shares while the
+    tokens that decide the picture learn nothing at all.  Dividing each position
+    by its own amplitude -- with a floor, so padding rows cannot scream -- makes
+    one position worth the same as any other, whatever the sequence length is.
+    The cosine half is priced by that same ratio, so a padding row the empty
+    answer already covers cannot be asked for a direction it never had.
+    """
+    if pred.dim() < 3:
+        return _zero_term(pred)
+    if tuple(pred.shape[-2:]) != tuple(target.shape[-2:]):
+        return _zero_term(pred)
+    power = target.detach().pow(2).sum(dim=-1)
+    tuned = _band_scale(power.mean(dim=0))
+    if tuned is None:
+        return _zero_term(pred)
+    scale, relevance, floor = tuned
+    error = (pred - target).pow(2).sum(dim=-1)
+    relative = (error / scale).mean()
+    cosine = (_band_cosine(pred, target, floor) * relevance).mean()
+    return relative + cosine
+
+
+def _block_balance(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Charge every slice of the feature axis the same price.
+
+    Teacher rows come with loud halves and quiet ones -- a measured 1.5x RMS gap
+    between the first and last part of the very same tensor -- and one relMSE
+    across the whole row belongs to the loud part.  The axis is cut by
+    :func:`feature_block_bounds`, which asks the tensor how wide it is rather
+    than assuming an answer, and each block is scored relative to itself.
+    """
+    pred_rows = _flat_rows(pred)
+    target_rows = _flat_rows(target)
+    if tuple(pred_rows.shape) != tuple(target_rows.shape):
+        return _zero_term(pred)
+    bounds = feature_block_bounds(int(pred_rows.shape[-1]))
+    if len(bounds) < 2:
+        return _zero_term(pred)
+    powers = torch.stack(
+        [target_rows[:, start:stop].detach().pow(2).sum(dim=-1).mean() for start, stop in bounds]
+    )
+    tuned = _band_scale(powers)
+    if tuned is None:
+        return _zero_term(pred)
+    _, relevance, floor = tuned
+    total = _zero_term(pred)
+    for index, (start, stop) in enumerate(bounds):
+        block_pred = pred_rows[:, start:stop]
+        block_target = target_rows[:, start:stop]
+        weight = relevance[index]
+        total = (
+            total
+            + weight
+            * (
+                _scale_free_mse(block_pred, block_target, floor_ref=target_rows)
+                + _band_cosine(block_pred, block_target, floor).mean()
+            )
+        )
+    return total / float(len(bounds))
+
+
 def clip_distill_loss(
     pred_cond: torch.Tensor,
     target_cond: torch.Tensor,
     pred_pooled: torch.Tensor,
     target_pooled: torch.Tensor,
+    *,
+    baseline_cond: Any = None,
+    baseline_pooled: Any = None,
+    balance_weight: Any = DEFAULT_DISTILL_BALANCE_WEIGHT,
 ) -> dict[str, Any]:
     """``L_clip = relMSE(c) + (1-cos(c)) + relMSE(p) + (1-cos(p))``.
 
@@ -540,6 +818,16 @@ def clip_distill_loss(
     The MSE halves are scale-free (:func:`_relative_mse`), so a teacher whose
     embeds sit at amplitude 0.25 and one at amplitude 40 -- real SDXL embeds are
     nearer the latter -- train the same bridge at the same learning rate.
+
+    Handed the encoder's own answer for ``""``, the loss gains the same cosine
+    and scale-free MSE recomputed on the *difference* from that baseline, plus a
+    balance term that charges every token position and every feature block of
+    that difference the same price.  Both aim at one measured failure: a bridge that fits only the
+    constant the text tower adds to every prompt scores ``cos_cond`` near 0.78
+    and ``cos_pooled`` near 0.99 while the part of the tensor that carries the
+    scene learns nothing, and every prompt then draws the same fixed line art.
+    The raw cosines stay in the row for the old readers; ``delta_cos_*`` is the
+    part that can no longer be fooled by a shared bias.
     """
     cond_pred, cond_target = align_pair(pred_cond, target_cond, name="clip prompt_embeds")
     pooled_pred, pooled_target = align_pair(pred_pooled, target_pooled, name="clip pooled")
@@ -547,12 +835,52 @@ def clip_distill_loss(
     pooled_cos_loss, pooled_sims = _cosine(pooled_pred, pooled_target)
     loss_cond = _relative_mse(cond_pred, cond_target) + cond_cos_loss
     loss_pooled = _relative_mse(pooled_pred, pooled_target) + pooled_cos_loss
+    loss = loss_cond + loss_pooled
+    delta_cond = _delta_frames(cond_pred, cond_target, baseline_cond)
+    delta_pooled = _delta_frames(pooled_pred, pooled_target, baseline_pooled)
+    delta_cos_cond: float | None = None
+    delta_cos_pooled: float | None = None
+    delta_rel_mse_cond: float | None = None
+    if delta_cond is not None:
+        delta_pred, delta_target = delta_cond
+        delta_cond_loss, delta_cond_sims = _cosine(delta_pred, delta_target)
+        delta_cond_mse = _scale_free_mse(delta_pred, delta_target, floor_ref=cond_target)
+        delta_cos_cond = float(delta_cond_sims.mean().detach().item())
+        delta_rel_mse_cond = float(delta_cond_mse.detach().item())
+        loss = loss + delta_cond_loss + delta_cond_mse
+    if delta_pooled is not None:
+        delta_pred, delta_target = delta_pooled
+        delta_pooled_loss, delta_pooled_sims = _cosine(delta_pred, delta_target)
+        delta_pooled_mse = _scale_free_mse(delta_pred, delta_target, floor_ref=pooled_target)
+        delta_cos_pooled = float(delta_pooled_sims.mean().detach().item())
+        loss = loss + delta_pooled_loss + delta_pooled_mse
+    try:
+        weight = float(balance_weight)
+    except (TypeError, ValueError):
+        weight = DEFAULT_DISTILL_BALANCE_WEIGHT
+    if weight != weight or weight < 0.0:
+        weight = DEFAULT_DISTILL_BALANCE_WEIGHT
+    balance = _zero_term(cond_pred)
+    if delta_cond is not None:
+        # The bands to price are the ones the prompt moved, never the ones the
+        # encoder adds to every prompt: with no empty answer there is no way to
+        # tell the two apart, and a reweighting guessed from the raw rows can slow
+        # a walk that was already heading the right way.
+        balance_pred, balance_target = delta_cond
+        balance = _position_balance(balance_pred, balance_target) + _block_balance(
+            balance_pred, balance_target
+        )
+    loss = loss + weight * balance
     return {
-        "loss": loss_cond + loss_pooled,
+        "loss": loss,
         "loss_cond": loss_cond,
         "loss_pooled": loss_pooled,
         "cos_cond": float(cond_sims.mean().detach().item()),
         "cos_pooled": float(pooled_sims.mean().detach().item()),
+        "delta_cos_cond": delta_cos_cond,
+        "delta_cos_pooled": delta_cos_pooled,
+        "delta_rel_mse_cond": delta_rel_mse_cond,
+        "loss_balance": float(balance.detach().item()),
     }
 
 
@@ -600,12 +928,81 @@ def think_distill_loss(
     }
 
 
+def delta_gate_verdict(
+    delta_cos: Any,
+    distinct_prompts: Any,
+    *,
+    delta_gate_cos: Any = DEFAULT_DELTA_GATE_COS,
+    teacher_sample_min: Any = DEFAULT_TEACHER_SAMPLE_MIN,
+) -> dict[str, Any]:
+    """May this scene be drawn with no remembered teacher at all?
+
+    A raw ``cos_cond`` of 0.78 is not the evidence it looks like.  Real teacher
+    rows carry a large component that *every* prompt shares -- the BOS row, the
+    padding rows, a high-norm half of the feature axis -- so a bridge that
+    reproduces only that constant measures a healthy cosine while the part of
+    the tensor that carries the picture learns nothing.  Measured on the box:
+    ``cos_cond`` 0.777, ``cos_pooled`` 0.99, ``teacher_blend`` 0.0, and two
+    different prompts drew the same fixed sepia line art.
+
+    So the gate reads ``delta_cos_cond`` -- the cosine of ``T - T_empty``, the
+    part of the answer that only the prompt explains -- and how many *different*
+    prompts the teacher was actually asked about.  Both bars are configurable,
+    and either one that was never measured counts as no objection rather than as
+    a failure: a vessel with no empty baseline keeps the decision it made before.
+    """
+    try:
+        bar = float(delta_gate_cos)
+    except (TypeError, ValueError):
+        bar = float(DEFAULT_DELTA_GATE_COS)
+    if not math.isfinite(bar):
+        bar = float(DEFAULT_DELTA_GATE_COS)
+    try:
+        need = max(1, int(teacher_sample_min))
+    except (TypeError, ValueError):
+        need = max(1, int(DEFAULT_TEACHER_SAMPLE_MIN))
+    measured = delta_cos is not None and math.isfinite(float(delta_cos))
+    counted = distinct_prompts is not None
+    reasons: list[str] = []
+    if measured and bar > 0.0 and float(delta_cos) < bar:
+        reasons.append(
+            f"delta {round(float(delta_cos), 4)} under {round(bar, 4)}"
+        )
+    if counted and int(distinct_prompts) < need:
+        reasons.append(f"{int(distinct_prompts)} prompts, need {need}")
+    # How much of a CLIP-free draw the evidence supports.  Nothing objected, so
+    # the answer is the one this function always gave.  The learned half of the
+    # tensor is missing, so no amount of raw cosine buys the teacher out.  The
+    # delta itself looks fine but was only ever measured on a couple of prompts,
+    # so the teacher is held back in proportion to the missing evidence.
+    if not reasons:
+        trust = 1.0
+    elif measured and bar > 0.0 and float(delta_cos) < bar:
+        trust = 0.0
+    else:
+        trust = (
+            0.0
+            if not counted
+            else max(0.0, min(1.0, int(distinct_prompts) / float(need)))
+        )
+    return {
+        "delta_cos_cond": None if not measured else round(float(delta_cos), 6),
+        "delta_gate_cos": round(bar, 6),
+        "distinct_prompts": None if not counted else int(distinct_prompts),
+        "teacher_sample_min": need,
+        "trust": round(trust, 6),
+        "passed": not reasons,
+        "reason": "; ".join(reasons),
+    }
+
+
 def teacher_blend_for(
     eval_cos: float | None,
     mode: str,
     *,
     blend_low: float = BLEND_LOW_COS,
     blend_high: float = BLEND_HIGH_COS,
+    delta_cos: float | None = None,
 ) -> float:
     """How much remembered CLIP conditioning stage B should still mix in.
 
@@ -613,18 +1010,28 @@ def teacher_blend_for(
     ``0.0`` (pure RW conditioning); below ``blend_low`` the render is still
     mostly the teacher's.  Linear in between, so a run that improved by a few
     steps improves the picture smoothly rather than in one cliff.
+
+    ``delta_cos`` -- the empty-condition difference -- rides the same ramp as
+    ``eval_cos`` and wins whenever it is lower, because the weaker half is the
+    one a CLIP-free draw actually leans on.  It is folded in rather than
+    replacing the raw cosine so an existing caller that never heard of a
+    baseline asks the same question and gets the same answer.
     """
     if mode == MODE_DIRECT:
         return 0.0
-    if eval_cos is None:
-        return 1.0
     high, low = float(blend_high), float(blend_low)
-    if not math.isfinite(float(eval_cos)):
+    measured = [
+        float(value)
+        for value in (eval_cos, delta_cos)
+        if value is not None and math.isfinite(float(value))
+    ]
+    if not measured:
         return 1.0
-    if float(eval_cos) >= high:
+    governing = min(measured)
+    if governing >= high:
         return 0.0
     span = max(high - low, 1e-6)
-    return max(0.0, min(1.0, (high - float(eval_cos)) / span))
+    return max(0.0, min(1.0, (high - governing) / span))
 
 
 def resolve_device(value: Any = DEVICE_AUTO) -> str:
@@ -705,6 +1112,10 @@ def blend_for_turn(
     mode: str = "",
     blend_low: float = BLEND_LOW_COS,
     blend_high: float = BLEND_HIGH_COS,
+    delta_cos_cond: float | None = None,
+    distinct_prompts: int | None = None,
+    delta_gate_cos: Any = DEFAULT_DELTA_GATE_COS,
+    teacher_sample_min: Any = DEFAULT_TEACHER_SAMPLE_MIN,
 ) -> tuple[float, dict[str, Any]]:
     """Curve target and quality floor together -- the floor always wins.
 
@@ -717,8 +1128,22 @@ def blend_for_turn(
     floor via :func:`teacher_blend_for`, and what ships is
     ``max(curve_target, floor)``: a turn that clears the bar follows the
     curve, a turn that does not is held at a CLIP share it can match.
+
+    ``direct_clip_free`` used to be trusted on its own -- the mode said the
+    last distill cleared the bar, so the floor was skipped entirely.  It is no
+    longer enough to be asked: the scene must still clear :func:`delta_gate_verdict`,
+    which only a bridge that learned the *prompt-dependent* part of the teacher
+    can do.  A mode that fails the gate falls through to the ordinary floor,
+    where a ``delta_cos_cond`` near zero pushes the remembered-teacher share
+    back to 1.0 instead of shipping an averaged vector as a style.
     """
-    if str(mode or "") == MODE_DIRECT:
+    gate = delta_gate_verdict(
+        delta_cos_cond,
+        distinct_prompts,
+        delta_gate_cos=delta_gate_cos,
+        teacher_sample_min=teacher_sample_min,
+    )
+    if str(mode or "") == MODE_DIRECT and bool(gate["passed"]):
         # The scene is already known and the last distill cleared the bar, which
         # is the one state the pipeline is *allowed* to render CLIP-free at any
         # point on the curve.  Short-circuiting here -- instead of letting a
@@ -732,19 +1157,32 @@ def blend_for_turn(
             "governing_cos": None,
             "eval_cos": None,
             "eval_cos_pooled": None,
+            "delta_cos_cond": gate["delta_cos_cond"],
             "mode": MODE_DIRECT,
             "blend": 0.0,
             "raised_by_quality_gate": False,
             "skipped_by_direct_mode": True,
+            "delta_gate": gate,
         }
     target = turn_blend_target(completed_turns, curve)
     measured = [
         float(value)
-        for value in (eval_cos, eval_cos_pooled)
+        for value in (eval_cos, eval_cos_pooled, delta_cos_cond)
         if value is not None and math.isfinite(float(value))
     ]
     governing = min(measured) if measured else None
-    floor = teacher_blend_for(governing, mode, blend_low=blend_low, blend_high=blend_high)
+    # A refused ``direct_clip_free`` must not keep its own privilege: the mode
+    # word is dropped here so the floor is computed like everyone else's, and
+    # the delta -- when it exists -- is already inside ``governing``.
+    blend_mode = "" if str(mode or "") == MODE_DIRECT else str(mode or "")
+    floor = teacher_blend_for(governing, blend_mode, blend_low=blend_low, blend_high=blend_high)
+    if not bool(gate["passed"]):
+        # The measured cosines may both sit above the high bar and still describe
+        # a bridge that repeats one constant, or a bridge proven on two prompts
+        # out of the quota.  Either way the CLIP-free claim is only partly paid
+        # for, so the unpaid share of the teacher stays on the card.
+        trust = max(0.0, min(1.0, float(gate.get("trust", 0.0) or 0.0)))
+        floor = max(float(floor), 1.0 - trust)
     blend = max(float(target), float(floor))
     return float(blend), {
         "completed_turns": int(completed_turns),
@@ -755,9 +1193,11 @@ def blend_for_turn(
         "eval_cos_pooled": (
             None if eval_cos_pooled is None else round(float(eval_cos_pooled), 6)
         ),
+        "delta_cos_cond": gate["delta_cos_cond"],
         "mode": str(mode or ""),
         "blend": round(float(blend), 6),
         "raised_by_quality_gate": float(blend) > float(target) + 1e-9,
+        "delta_gate": gate,
     }
 
 
@@ -1472,6 +1912,10 @@ _CONFIG_KINDS: dict[str, str] = {
     "apply_from_first": "bool?",
     "time_budget_s": "float",
     "promote_mode": "str",
+    "delta_gate_cos": "float?",
+    "teacher_sample_min": "int?",
+    "distill_balance_weight": "float?",
+    "bootstrap_seed_max": "int?",
 }
 
 
@@ -1608,6 +2052,20 @@ class JitSynthesisConfig:
     #: without pouring the old weights back so the engine refills them from
     #: whatever is hot now; ``restore`` is the old behaviour and stays default.
     promote_mode: str = ""
+    #: What the empty-condition difference must reach before CLIP may be
+    #: dropped at all.  A raw cosine is reach-able by fitting one shared bias;
+    #: this is the part of the teacher only the prompt explains.  ``0`` disables
+    #: the bar, ``None`` asks :data:`DELTA_GATE_COS_ENV`.
+    delta_gate_cos: float | None = None
+    #: How many *different* prompts the teacher must have taught before a
+    #: CLIP-free draw is trusted.  ``None`` asks :data:`TEACHER_SAMPLE_MIN_ENV`.
+    teacher_sample_min: int | None = None
+    #: How loudly the position / feature-block balance term speaks in the
+    #: built-in distillation loss.  ``None`` asks :data:`DISTILL_BALANCE_ENV`.
+    distill_balance_weight: float | None = None
+    #: How many seed prompts one first teacher window may spend.  ``None`` asks
+    #: :data:`BOOTSTRAP_SEED_MAX_ENV`.
+    bootstrap_seed_max: int | None = None
 
     def __post_init__(self) -> None:
         mode = str(self.adapter_mode or "").strip().lower()
@@ -1733,6 +2191,29 @@ class JitSynthesisConfig:
             raise JitSynthesisError(f"lr must be positive, got {self.lr}")
         if self.width <= 0 or self.height <= 0:
             raise JitSynthesisError(f"width/height must be positive, got {self.width}x{self.height}")
+        gate = self.delta_gate_cos
+        if gate is not None:
+            gate = float(gate)
+            if not math.isfinite(gate) or not -1.0 <= gate <= 1.0:
+                raise JitSynthesisError(
+                    f"delta_gate_cos must be a cosine in [-1, 1] or null, got {gate}"
+                )
+        samples = self.teacher_sample_min
+        if samples is not None and int(samples) < 0:
+            raise JitSynthesisError(
+                f"teacher_sample_min may not be negative, got {samples}"
+            )
+        balance = self.distill_balance_weight
+        if balance is not None:
+            balance = float(balance)
+            if not math.isfinite(balance) or balance < 0.0:
+                raise JitSynthesisError(
+                    f"distill_balance_weight must be a finite ratio at or above 0, "
+                    f"got {balance}"
+                )
+        seeds = self.bootstrap_seed_max
+        if seeds is not None and int(seeds) < 0:
+            raise JitSynthesisError(f"bootstrap_seed_max may not be negative, got {seeds}")
 
     @classmethod
     def from_mapping(cls, row: Mapping[str, Any] | None) -> "JitSynthesisConfig":
@@ -1932,6 +2413,42 @@ class JitSynthesisConfig:
         return _env_seconds(TIME_BUDGET_S_ENV, DEFAULT_APPLY_BUDGET_S,
                             floor=0.0, ceiling=600.0)
 
+    def delta_gate_cos_choice(self) -> float:
+        """How much prompt-meaning a CLIP-free draw has to carry."""
+        field = self.delta_gate_cos
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(DELTA_GATE_COS_ENV, float(DEFAULT_DELTA_GATE_COS),
+                            floor=0.0, ceiling=1.0)
+
+    def teacher_sample_min_choice(self) -> int:
+        """How many different prompts a CLIP-free draw has to have been taught."""
+        field = self.teacher_sample_min
+        if field is not None:
+            return max(1, int(field))
+        return int(
+            _env_seconds(TEACHER_SAMPLE_MIN_ENV, float(DEFAULT_TEACHER_SAMPLE_MIN),
+                         floor=1.0, ceiling=64.0)
+        )
+
+    def distill_balance_weight_choice(self) -> float:
+        """How much the position / block balance term is worth in the loss."""
+        field = self.distill_balance_weight
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(DISTILL_BALANCE_ENV, float(DEFAULT_DISTILL_BALANCE_WEIGHT),
+                            floor=0.0, ceiling=8.0)
+
+    def bootstrap_seed_max_choice(self) -> int:
+        """How many short rows one first teacher window may spend encoding."""
+        field = self.bootstrap_seed_max
+        if field is not None:
+            return max(1, int(field))
+        return int(
+            _env_seconds(BOOTSTRAP_SEED_MAX_ENV, float(DEFAULT_BOOTSTRAP_SEED_MAX),
+                         floor=1.0, ceiling=64.0)
+        )
+
     def teacher_kwargs_resolved(self) -> dict[str, Any]:
         """Teacher kwargs with the seed defaulted from the turn seed."""
         kwargs = dict(self.teacher_kwargs or {})
@@ -2055,6 +2572,12 @@ class ScenePair:
     ``tap`` keeps whatever layout it arrived in (``[N]`` / ``[1, N]`` /
     ``[T, N]``); the bridge resamples the whole token axis itself, so nothing
     is pooled here.
+
+    ``prompt`` is the bytes the teacher was actually asked about, kept so a
+    later turn can tell how many *different* scenes a bridge was taught rather
+    than how many rows happen to sit in the buffer -- two draws of one chapter
+    summary are one lesson, not two, and counting them as two is what let a
+    pair of prompts promote a run to CLIP-free.
     """
 
     tap: torch.Tensor
@@ -2062,6 +2585,7 @@ class ScenePair:
     pooled: torch.Tensor
     h_post: torch.Tensor | None = None
     source: str = "current"
+    prompt: str = ""
 
 
 #: the plane a retired learner trains on.  Maturing a fork happens after the
@@ -2091,6 +2615,7 @@ def _host_pair(pair: ScenePair) -> ScenePair:
         pooled=_host_row(pair.pooled),
         h_post=_host_row(pair.h_post),
         source=str(pair.source),
+        prompt=str(pair.prompt or ""),
     )
 
 
@@ -2564,6 +3089,7 @@ def _card_pair(pair: ScenePair, device: str) -> ScenePair:
         pooled=_card_row(pair.pooled, device),
         h_post=_card_row(pair.h_post, device),
         source=str(pair.source),
+        prompt=str(pair.prompt or ""),
     )
 
 
@@ -2739,6 +3265,23 @@ class JitSynthesisSession:
         self.blend_gate: dict[str, Any] = {}
         #: the unconditional branch, encoded by the real teacher while it was still up
         self.neg_target: tuple[torch.Tensor, torch.Tensor] | None = None
+        #: what the encoder itself answers for ``""`` -- the component every prompt
+        #: shares, and the only thing a CLIP-free turn can push *away* from.  A
+        #: block of zeros there does not push away nothing; it pushes away the
+        #: scene, and every chapter then draws the same fixed line art.
+        self.empty_baseline: "tuple[torch.Tensor, torch.Tensor] | None" = None
+        #: how that answer arrived: ``""`` / ``"teacher"`` / ``"disk"``
+        self.empty_baseline_source = ""
+        #: what the two-tap probe said about it, as bare numbers
+        self.empty_baseline_probe: dict[str, Any] = {}
+        #: plane copies of the baseline, keyed by ``"<device>|<dtype>"``
+        self._empty_baseline_plane: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        #: which branch the last stage B draw actually subtracted
+        self.uncond_source = ""
+        #: the empty-condition difference of the last probe that could measure one
+        self.eval_delta_cos: float | None = None
+        self.eval_delta_cos_pooled: float | None = None
+        self.eval_delta_rel_mse_cond: float | None = None
         #: completed turns at open, i.e. which row of the CLIP-decay curve this draw is
         self.turn_index = int(self.replay.turns)
         self.stage_a1_steps = 0
@@ -3117,7 +3660,11 @@ class JitSynthesisSession:
         assert self.h_pre is not None
         cond, pooled = self._target_for(self.prompt, self.h_pre)
         self.teacher_target = (cond, pooled)
-        pairs = [ScenePair(tap=self.h_pre, cond=cond, pooled=pooled)]
+        pairs = [
+            ScenePair(
+                tap=self.h_pre, cond=cond, pooled=pooled, prompt=str(self.prompt or "")
+            )
+        ]
         if self.mode == MODE_BOOTSTRAP:
             plane_device, plane_dtype = self._plane()
             for raw in bootstrap_prompts or ():
@@ -3135,6 +3682,7 @@ class JitSynthesisSession:
                         cond=seed_cond,
                         pooled=seed_pooled,
                         source="bootstrap",
+                        prompt=sentence,
                     )
                 )
         elif self.mode == MODE_EVOLVE:
@@ -3160,6 +3708,7 @@ class JitSynthesisSession:
                         if isinstance(item.hidden_post, torch.Tensor)
                         else item.hidden_post,
                         source="replay",
+                        prompt=str(getattr(item, "prompt", "") or ""),
                     )
                 )
         return pairs
@@ -3221,6 +3770,9 @@ class JitSynthesisSession:
         *,
         stage: str,
         step: int,
+        baseline_cond: Any = None,
+        baseline_pooled: Any = None,
+        balance_weight: Any = DEFAULT_DISTILL_BALANCE_WEIGHT,
     ) -> dict[str, Any]:
         """One CLIP term from a self-written lesson, with a net under it.
 
@@ -3241,7 +3793,15 @@ class JitSynthesisSession:
         if self._lesson_dropped is recipe:
             # Already retired: a bad page is not read twice, and every later step
             # of this pass keeps learning on the built-in maths at the same rate.
-            return clip_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled)
+            return clip_distill_loss(
+                pred_cond,
+                target_cond,
+                pred_pooled,
+                target_pooled,
+                baseline_cond=baseline_cond,
+                baseline_pooled=baseline_pooled,
+                balance_weight=balance_weight,
+            )
         strict = self.config.distill_mode_choice() == distill_synth.MODE_REQUIRE
         try:
             row = recipe.loss(
@@ -3254,6 +3814,12 @@ class JitSynthesisSession:
                     "plan": recipe.plan(recipe_snapshot),
                     "stage": str(stage),
                     "step": int(step),
+                    # The lesson may use them and may ignore them; both are the
+                    # encoder's own ``""``, so a self-written objective that
+                    # scores the prompt-dependent half has the same baseline the
+                    # built-in loss scores against.
+                    "baseline_cond": baseline_cond,
+                    "baseline_pooled": baseline_pooled,
                 },
             )
             if not bool(row["loss"].requires_grad):
@@ -3271,7 +3837,15 @@ class JitSynthesisSession:
                 f"stage {stage} set the self-written lesson aside at step {int(step)} "
                 f"and finished on the built-in loss: {fault}"
             )
-            return clip_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled)
+            return clip_distill_loss(
+                pred_cond,
+                target_cond,
+                pred_pooled,
+                target_pooled,
+                baseline_cond=baseline_cond,
+                baseline_pooled=baseline_pooled,
+                balance_weight=balance_weight,
+            )
         self._recipe_loss_steps += 1
         self._record_lesson_progress()
         return row
@@ -3476,6 +4050,14 @@ class JitSynthesisSession:
                 return []
         opened = time.perf_counter()
         rows: list[dict[str, Any]] = []
+        # What the encoder answers for nothing, resolved once per pass: the loss
+        # that follows scores the part of each row only the prompt explains, and
+        # charges every token position and feature block the same price.  Both
+        # are no-ops when the state has never met a real teacher.
+        baseline_pair = self._empty_baseline_pair()
+        baseline_cond = None if baseline_pair is None else baseline_pair[0]
+        baseline_pooled = None if baseline_pair is None else baseline_pair[1]
+        balance_weight = float(self.config.distill_balance_weight_choice())
         for step in range(int(steps)):
             if stage == "stage_a1" and (
                 self._cancel.is_set() or self._think_done.is_set()
@@ -3489,7 +4071,10 @@ class JitSynthesisSession:
             total: torch.Tensor | None = None
             terms = 0
             cos_cond = cos_pooled = 0.0
+            delta_cond_sum = delta_pooled_sum = delta_mse_sum = 0.0
+            delta_terms = 0
             clip_sum = think_sum = router_sum = 0.0
+            balance_sum = 0.0
             for index, pair in enumerate(batch):
                 feed_post = h_post if (index == 0 and h_post is not None) else pair.h_post
                 # The router term belongs to the pair, not to each clone: the real
@@ -3517,15 +4102,38 @@ class JitSynthesisSession:
                             pair.pooled,
                             stage=stage,
                             step=step,
+                            baseline_cond=baseline_cond,
+                            baseline_pooled=baseline_pooled,
+                            balance_weight=balance_weight,
                         )
                     else:
                         clip_row = clip_distill_loss(
-                            out["prompt_embeds"], pair.cond, out["pooled"], pair.pooled
+                            out["prompt_embeds"],
+                            pair.cond,
+                            out["pooled"],
+                            pair.pooled,
+                            baseline_cond=baseline_cond,
+                            baseline_pooled=baseline_pooled,
+                            balance_weight=balance_weight,
                         )
                     term = float(cfg.clip_weight) * clip_row["loss"]
                     clip_sum += float(cfg.clip_weight) * float(clip_row["loss"].detach().item())
                     cos_cond += clip_row["cos_cond"]
                     cos_pooled += clip_row["cos_pooled"]
+                    balance_sum += float(clip_row.get("loss_balance") or 0.0)
+                    step_delta = [
+                        _finite_or_none(clip_row.get(key))
+                        for key in (
+                            "delta_cos_cond",
+                            "delta_cos_pooled",
+                            "delta_rel_mse_cond",
+                        )
+                    ]
+                    if all(value is not None for value in step_delta):
+                        delta_cond_sum += float(step_delta[0])
+                        delta_pooled_sum += float(step_delta[1])
+                        delta_mse_sum += float(step_delta[2])
+                        delta_terms += 1
                     if feed_post is not None and float(cfg.think_weight) > 0.0:
                         think_row = think_distill_loss(out["hidden_tilde_batched"], feed_post)
                         term = term + float(cfg.think_weight) * think_row["loss"]
@@ -3554,6 +4162,19 @@ class JitSynthesisSession:
                     "loss_think": round(think_sum / n, 6),
                     "loss_router": round(router_sum / n, 6),
                     "n_slots": len(self.train_slots),
+                    "loss_balance": round(balance_sum / n, 6),
+                    # the same cosines with the encoder's own ``""`` taken out:
+                    # the only pair of numbers that separates a bridge that
+                    # learned the scene from one that learned the constant
+                    "delta_cos_cond": (
+                        None if not delta_terms else round(delta_cond_sum / delta_terms, 6)
+                    ),
+                    "delta_cos_pooled": (
+                        None if not delta_terms else round(delta_pooled_sum / delta_terms, 6)
+                    ),
+                    "delta_rel_mse_cond": (
+                        None if not delta_terms else round(delta_mse_sum / delta_terms, 6)
+                    ),
                 }
             )
             if gate and row["refused"] == "":
@@ -3699,8 +4320,7 @@ class JitSynthesisSession:
                     )
         forced_encoder = bool(cfg.use_default_encoder_choice())
         if self.mode == MODE_DIRECT and not forced_encoder:
-            self.clip_skipped = True
-            self.stage = STAGE_PRE_DONE
+            remembered_delta = self._persisted_delta_cos()
             self.teacher_blend, self.blend_gate = blend_for_turn(
                 self.turn_index,
                 curve=cfg.blend_curve,
@@ -3709,20 +4329,47 @@ class JitSynthesisSession:
                 mode=self.mode,
                 blend_low=cfg.blend_low,
                 blend_high=cfg.blend_high,
+                delta_cos_cond=remembered_delta,
+                delta_gate_cos=cfg.delta_gate_cos_choice(),
+                teacher_sample_min=cfg.teacher_sample_min_choice(),
             )
-            self._note("scene already known and the last distill cleared the bar: phase A skipped")
-            self._progress(
-                "pre_evolve",
-                "encoder_skipped",
-                fields={
-                    "fork_id": self.fork_id,
-                    "mode": self.mode,
-                    "turn": int(self.turn_index),
-                    "cos_cond": self.eval_cos,
-                    "cos_pooled": self.eval_cos_pooled,
-                },
+            verdict = dict(self.blend_gate.get("delta_gate") or {})
+            if bool(verdict.get("passed", True)) or force_mode is not None:
+                self.clip_skipped = True
+                self.stage = STAGE_PRE_DONE
+                self._note(
+                    "scene already known and the last distill cleared the bar: "
+                    "phase A skipped"
+                )
+                self._progress(
+                    "pre_evolve",
+                    "encoder_skipped",
+                    fields={
+                        "fork_id": self.fork_id,
+                        "mode": self.mode,
+                        "turn": int(self.turn_index),
+                        "cos_cond": self.eval_cos,
+                        "cos_pooled": self.eval_cos_pooled,
+                        "delta_cos_cond": self.blend_gate.get("delta_cos_cond"),
+                    },
+                )
+                return self.report()
+            # The mode word claims the last distill cleared the bar, but the bar
+            # it cleared was the raw cosine: a bridge that only matched the
+            # constant every prompt shares measures 0.78 and draws the same
+            # picture for every chapter.  Refuse the shortcut and put the
+            # teacher back on the card, which is the only way to measure the
+            # empty-condition difference this turn has to stand on.
+            self.mode = str(MODE_EVOLVE)
+            self.decision.mode = str(MODE_EVOLVE)
+            self.decision.reasons.append(
+                "refused the shortcut to CLIP-free: "
+                f"{str(verdict.get('reason') or 'delta gate failed')}"
             )
-            return self.report()
+            self._note(
+                "direct_clip_free refused: the remembered scoring only matches what "
+                "every prompt shares, so this turn teaches instead of drawing blind"
+            )
         if forced_encoder:
             # The flag reads inverted on purpose: asking for the default encoder
             # on a scene the bridge already knows puts the teacher back on the
@@ -3743,7 +4390,14 @@ class JitSynthesisSession:
         self.n_clip_in_checkpoint = int(getattr(self.teacher, "n_clip_tensors", 0) or 0)
         with self._lock:
             seed_started = time.perf_counter()
-            self._pre_pairs = self._build_pairs(bootstrap_prompts)
+            # The one window that has a teacher on the card is also the only one
+            # that can ask it what nothing means, so the question is put before
+            # the lessons are gathered: the pairs behind it are scored against
+            # the encoder's own empty answer from the first step.
+            self._capture_empty_baseline()
+            self._pre_pairs = self._build_pairs(
+                self._bootstrap_seed_prompts(bootstrap_prompts)
+            )
             self.seed_sec = round(time.perf_counter() - seed_started, 6)
             self.seed_pairs = len(self._pre_pairs)
             self._progress(
@@ -3758,6 +4412,7 @@ class JitSynthesisSession:
                     "warm_experts": len(self.warm_experts),
                     "teacher_backend": self.teacher_backend,
                     "strategy": str(cfg.evolve_strategy),
+                    "empty_baseline": str(self.empty_baseline_source or ""),
                 },
             )
             if background and pool_ready:
@@ -3829,18 +4484,31 @@ class JitSynthesisSession:
         have drawn a worse picture, and "never worse than plain CLIP" is the one
         promise this pipeline is not allowed to break.  ``quality`` is the worse
         of the two, so it cannot be carried by a strong embeds half alone.
+
+        The empty-condition difference rides along as a *reported* number rather
+        than a gate here: a step accepted on the raw cosines is still a step that
+        cannot make a picture worse, while the question "is any of this worth
+        drawing without CLIP at all" is asked once per turn, where dropping the
+        teacher is the actual decision (see :meth:`_capture_empty_baseline`).
         """
         if self.h_pre is None or self.teacher_target is None:
             return {"loss": None, "cos_cond": None, "cos_pooled": None, "quality": None}
         out = self.bank.condition(self.primary, self.h_pre)
+        baseline = self._empty_baseline_pair()
         measured = clip_distill_loss(
             out["prompt_embeds"],
             self.teacher_target[0],
             out["pooled"],
             self.teacher_target[1],
+            baseline_cond=None if baseline is None else baseline[0],
+            baseline_pooled=None if baseline is None else baseline[1],
+            balance_weight=self.config.distill_balance_weight_choice(),
         )
         cos_cond = _finite_or_none(measured["cos_cond"])
         cos_pooled = _finite_or_none(measured["cos_pooled"])
+        delta_cos_cond = measured.get("delta_cos_cond")
+        delta_cos_pooled = measured.get("delta_cos_pooled")
+        delta_rel_mse_cond = measured.get("delta_rel_mse_cond")
         quality = None
         if cos_cond is not None and cos_pooled is not None:
             quality = min(float(cos_cond), float(cos_pooled))
@@ -3848,6 +4516,9 @@ class JitSynthesisSession:
             "loss": _finite_or_none(measured["loss"].detach().item()),
             "cos_cond": cos_cond,
             "cos_pooled": cos_pooled,
+            "delta_cos_cond": _finite_or_none(delta_cos_cond),
+            "delta_cos_pooled": _finite_or_none(delta_cos_pooled),
+            "delta_rel_mse_cond": _finite_or_none(delta_rel_mse_cond),
             "quality": quality,
         }
 
@@ -3871,6 +4542,318 @@ class JitSynthesisSession:
             self._note(
                 f"negative prompt conditioning unavailable: {type(exc).__name__}: {exc}"
             )
+
+    # --------------------------------- the encoder's own answer for nothing
+    def _empty_baseline_file(self) -> Path | None:
+        """Where the encoder's own ``""`` lives, beside the bank and the replay."""
+        if self.state_dir is None:
+            return None
+        return self.state_dir / EMPTY_BASELINE_FILENAME
+
+    def _empty_baseline_from_disk(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Read a cached ``""`` back, or ``None`` when this state never cached one."""
+        where = self._empty_baseline_file()
+        if where is None or not Path(where).exists():
+            return None
+        try:
+            from safetensors.torch import load_file
+
+            payload = load_file(str(where))
+        except Exception as exc:  # pragma: no cover - a corrupt cache is not fatal
+            self._note(f"saved empty baseline unreadable: {type(exc).__name__}: {exc}")
+            return None
+        cond = payload.get("cond")
+        pooled = payload.get("pooled")
+        if not isinstance(cond, torch.Tensor) or not isinstance(pooled, torch.Tensor):
+            self._note("saved empty baseline holds no cond / pooled pair")
+            return None
+        return cond, pooled
+
+    def _write_empty_baseline(self) -> bool:
+        """Park the captured ``""`` on disk, once, temp -> ``os.replace``.
+
+        The turn that needs it is the turn that never opens the encoder, so the
+        answer has to outlive the turn that asked for it.  Nothing is written for
+        a teacher that has no such answer: a synthetic stand-in reads the hidden
+        state it was handed, so its ``""`` is one more scene code and caching it
+        would be caching a prompt under another name.
+        """
+        where = self._empty_baseline_file()
+        if where is None or self.empty_baseline is None:
+            return False
+        try:
+            from safetensors.torch import save_file
+
+            payload = {
+                "cond": self._host(self.empty_baseline[0]).to(torch.float32).contiguous(),
+                "pooled": (
+                    self._host(self.empty_baseline[1]).to(torch.float32).contiguous()
+                ),
+            }
+            staging = Path(f"{where}.tmp")
+            save_file(payload, str(staging), metadata={"format": "pt"})
+            os.replace(staging, where)
+        except Exception as exc:  # pragma: no cover - a lost cache costs the next turn
+            self._note(f"empty baseline could not be saved: {type(exc).__name__}: {exc}")
+            return False
+        return True
+
+    @staticmethod
+    def _taps_agree(
+        first: tuple[torch.Tensor, torch.Tensor] | None,
+        second: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> float | None:
+        """The worse cosine between two encodings of the very same bytes.
+
+        ``None`` means the two cannot be compared at all, which is a polite way
+        of saying "this teacher cannot be asked the same question twice".
+        """
+        if first is None or second is None:
+            return None
+        worst: float | None = None
+        for left, right in zip(first, second):
+            if not isinstance(left, torch.Tensor) or not isinstance(right, torch.Tensor):
+                return None
+            if tuple(left.shape) != tuple(right.shape) or int(left.shape[-1]) < 2:
+                return None
+            sims = F.cosine_similarity(left.float(), right.float(), dim=-1)
+            value = float(sims.mean().detach().item())
+            if not math.isfinite(value):
+                return None
+            worst = value if worst is None else min(worst, value)
+        return worst
+
+    def _capture_empty_baseline(self) -> None:
+        """Ask the teacher -- once, while it is on the card -- what nothing means.
+
+        Classifier-free guidance is a subtraction: ``uncond + cfg * (cond -
+        uncond)``.  Hand it zeros for ``uncond`` and the amplification lands on
+        whatever every prompt already shares.  On a real text tower that is a
+        large part of the tensor -- the BOS row alone sits at several times the
+        RMS of a row carrying a word -- so a bridge that learned the constant and
+        nothing else draws every chapter with the same fixed line art, which is
+        exactly what the box measured (``cos_cond`` 0.777, ``teacher_blend`` 0.0,
+        two prompts, one picture).  The encoder's own answer for ``""`` is the
+        honest constant, and this turn -- the one with the teacher up -- is the
+        only turn that can ask for it.
+
+        So the question is put twice, under two different scene codes.  A text
+        tower reads bytes and answers twice with the same rows, and those rows
+        are worth caching; a teacher that reads the hidden state it was handed
+        answers a different question every time, and nothing is cached.  Either
+        way the cost is two encodes inside a window that already had a teacher
+        open, never a second load.
+        """
+        if self.teacher is None or self.empty_baseline is not None:
+            return
+        cfg = self.config
+        device, dtype = self._plane()
+        try:
+            with torch.no_grad():
+                first = self._target_for(
+                    "",
+                    synthetic_tap("", dim=cfg.anchor_dim, device=device, dtype=dtype),
+                )
+                second = self._target_for(
+                    "",
+                    synthetic_tap(
+                        "",
+                        dim=cfg.anchor_dim,
+                        salt="empty_probe",
+                        device=device,
+                        dtype=dtype,
+                    ),
+                )
+        except Exception as exc:  # pragma: no cover - a teacher hiccup is not fatal
+            self._note(
+                "the empty-condition baseline is unavailable: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            self.empty_baseline_probe = {"measured": False, "stable": False}
+            return
+        agreement = self._taps_agree(first, second)
+        stable = agreement is not None and float(agreement) >= float(
+            EMPTY_BASELINE_STABLE_COS
+        )
+        self.empty_baseline_probe = {
+            "measured": agreement is not None,
+            "agreement": None if agreement is None else round(float(agreement), 6),
+            "stable": bool(stable),
+            "bar": round(float(EMPTY_BASELINE_STABLE_COS), 6),
+        }
+        if not stable:
+            self._note(
+                "this teacher answers a different question per scene code, so it has "
+                "no empty-condition baseline to hand a CLIP-free draw"
+            )
+            return
+        self.empty_baseline = first
+        self.empty_baseline_source = "teacher"
+
+    def _empty_baseline_pair(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The cached ``""``, lifted onto whatever plane the bridge trains on.
+
+        Read lazily so a ``direct_clip_free`` turn -- which never opens an encoder
+        at all -- still gets a real unconditional branch.  The plane can move
+        between turns, so the host original is kept and one copy per plane is
+        cached beside it.
+        """
+        if self.empty_baseline is None:
+            loaded = self._empty_baseline_from_disk()
+            if loaded is None:
+                return None
+            self.empty_baseline = loaded
+            if not self.empty_baseline_source:
+                self.empty_baseline_source = "disk"
+        key = "%s|%s" % self._plane()
+        cached = self._empty_baseline_plane.get(key)
+        if cached is not None:
+            return cached
+        try:
+            moved = (self._cast(self.empty_baseline[0]), self._cast(self.empty_baseline[1]))
+        except (RuntimeError, ValueError) as exc:  # pragma: no cover - a lost plane
+            self._note(f"empty baseline cannot reach the training plane: {exc}")
+            return None
+        self._empty_baseline_plane[key] = moved
+        return moved
+
+    def _distinct_teacher_prompts(self) -> int:
+        """How many *different* scenes the teacher was actually asked about.
+
+        Two draws of one chapter summary are one lesson, not two.  Counting rows
+        instead of questions is what let a pair of prompts promote a run to
+        CLIP-free and then collapse on the first chapter it had never been taught.
+        """
+        seen: set[str] = set()
+        for source in (self._pre_pairs, self._bg_pairs):
+            for pair in source:
+                text = str(getattr(pair, "prompt", "") or "").strip()
+                if text:
+                    seen.add(text.lower())
+        return len(seen)
+
+    def _persisted_delta_cos(self) -> float | None:
+        """The newest empty-condition difference this state ever measured.
+
+        A ``direct_clip_free`` draw has no teacher and therefore no probe of its
+        own, yet it is the draw that dropped the teacher entirely.  The replay
+        ledger carries the last measurement made while a baseline existed, and
+        that is the number the drop has to stand on.
+        """
+        candidates: list[Any] = [self.eval_delta_cos]
+        candidates.extend(
+            (getattr(item, "meta", None) or {}).get("eval_delta_cos")
+            for item in reversed(self.replay.all())
+        )
+        for value in candidates:
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number):
+                return number
+        return None
+
+    def _delta_gate(self, delta_cos: float | None = None) -> dict[str, Any]:
+        """The verdict for this turn's delta, with the counts read from the turn.
+
+        A turn that measured no delta gets no objection -- the bar only bites
+        where the baseline exists, which is precisely where the old raw cosine
+        could lie.
+        """
+        value = self.eval_delta_cos if delta_cos is None else delta_cos
+        counted = None if value is None else self._distinct_teacher_prompts()
+        return delta_gate_verdict(
+            value,
+            counted,
+            delta_gate_cos=self.config.delta_gate_cos_choice(),
+            teacher_sample_min=self.config.teacher_sample_min_choice(),
+        )
+
+    def _uncond_branch(
+        self, cond: torch.Tensor, pooled: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """What stage B pushes *away* from, in order of who knows best.
+
+        A remembered negative prompt is the most specific answer there is.  Failing
+        that, the encoder's own ``""`` -- the constant the teacher adds to every
+        prompt, and the only thing a turn that never loaded CLIP can still
+        subtract.  Zeros are the last resort, kept for a state dir that has never
+        met a teacher; against a real text tower they amplify that constant
+        instead of the scene, which is the collapse this pass exists to stop.
+        """
+        uncond_cond = torch.zeros_like(cond)
+        uncond_pooled = torch.zeros_like(pooled)
+        self.uncond_source = "zeros"
+        remembered = self._empty_baseline_pair()
+        for source, pair in (("negative", self.neg_target), ("empty_baseline", remembered)):
+            if pair is None:
+                continue
+            try:
+                fitted_cond = self._fit_like(pair[0], cond)
+                fitted_pooled = self._fit_like(pair[1], pooled)
+            except (RuntimeError, ValueError) as exc:  # pragma: no cover - resample
+                self._note(
+                    f"{source} conditioning unusable: {type(exc).__name__}: {exc}"
+                )
+                continue
+            if fitted_cond is not None and fitted_pooled is not None:
+                uncond_cond, uncond_pooled = fitted_cond, fitted_pooled
+                self.uncond_source = source
+                break
+        return uncond_cond, uncond_pooled
+
+    @staticmethod
+    def _prompt_phrases(text: str) -> list[str]:
+        """Phrases worth asking a teacher about, cut from the text in hand.
+
+        No model, no modality, no vocabulary: the split is on ordinary sentence
+        punctuation and a row survives only when it is a phrase rather than a
+        paragraph.  A chapter brief therefore seeds a dozen one-line questions for
+        free, which is the whole point of opening an encoder once instead of twice.
+        """
+        rows: list[str] = []
+        for chunk in re.split(r"[.!?\n;:]+", str(text or "")):
+            piece = " ".join(str(chunk or "").split())
+            if not piece or len(piece) > 80:
+                continue
+            if not 1 <= len(piece.split()) <= 7:
+                continue
+            rows.append(piece)
+        return rows
+
+    def _bootstrap_seed_prompts(self, given: Iterable[Any] | None) -> list[str]:
+        """Fill the one teacher window a turn gets with the variety it was handed.
+
+        The rows the caller named keep their order and are never trimmed -- three
+        named prompts stay three, and a turn that named none names none.  Behind
+        them come phrases cut from the prompt itself, then a fixed set of general
+        contrast rows, up to ``bootstrap_seed_max`` of them in total.  Nothing is
+        loaded to do it: the teacher this turn already opened, and paying for a
+        dozen short encodes now is what stops the bridge memorising one averaged
+        vector and shipping that as a style for the rest of the book.
+
+        The extras are only asked for when an empty-condition baseline exists,
+        because that is the only state in which the extra rows change a decision.
+        A teacher with no baseline keeps exactly the pairs it always kept.
+        """
+        rows = [str(raw) for raw in (given or ())]
+        if self.mode != MODE_BOOTSTRAP or self.empty_baseline is None:
+            return rows
+        seen = {" ".join(str(row or "").split()).lower() for row in rows}
+        seen.add(" ".join(str(self.prompt or "").split()).lower())
+        want = max(len(rows), max(1, int(self.config.bootstrap_seed_max_choice())))
+        for piece in self._prompt_phrases(self.prompt) + list(BOOTSTRAP_CONTRAST_PHRASES):
+            if len(rows) >= want:
+                break
+            marker = " ".join(piece.split()).lower()
+            if marker in seen:
+                continue
+            seen.add(marker)
+            rows.append(piece)
+        return rows
 
     # ------------------------------------------------ learning-fork bookkeeping
     def _register_fork(self, remembered: Any) -> str:
@@ -4030,6 +5013,27 @@ class JitSynthesisSession:
                 probe = self._probe_quality()
             self.eval_cos = _finite_or_none(probe.get("cos_cond"))
             self.eval_cos_pooled = _finite_or_none(probe.get("cos_pooled"))
+            self.eval_delta_cos = _finite_or_none(probe.get("delta_cos_cond"))
+            self.eval_delta_cos_pooled = _finite_or_none(probe.get("delta_cos_pooled"))
+            self.eval_delta_rel_mse_cond = _finite_or_none(probe.get("delta_rel_mse_cond"))
+            self._progress(
+                "evolve",
+                "quality",
+                fields={
+                    "cos_cond": self.eval_cos,
+                    "cos_pooled": self.eval_cos_pooled,
+                    # what is left once the encoder's own ``""`` is subtracted
+                    # from both sides: the score a CLIP-free draw has to stand on
+                    "delta_cos_cond": self.eval_delta_cos,
+                    "delta_cos_pooled": self.eval_delta_cos_pooled,
+                    "delta_rel_mse_cond": self.eval_delta_rel_mse_cond,
+                    "distinct_teacher_prompts": (
+                        self._distinct_teacher_prompts()
+                        if self.eval_delta_cos is not None
+                        else None
+                    ),
+                },
+            )
             self._capture_negative()
             self._release_teacher()
         self.teacher_blend, self.blend_gate = blend_for_turn(
@@ -4040,6 +5044,14 @@ class JitSynthesisSession:
             mode=self.mode,
             blend_low=cfg.blend_low,
             blend_high=cfg.blend_high,
+            delta_cos_cond=self.eval_delta_cos,
+            distinct_prompts=(
+                self._distinct_teacher_prompts()
+                if self.eval_delta_cos is not None
+                else None
+            ),
+            delta_gate_cos=cfg.delta_gate_cos_choice(),
+            teacher_sample_min=cfg.teacher_sample_min_choice(),
         )
         if forced_default_encoder:
             # The control half of the A/B pair: every step the bridge took still
@@ -4221,6 +5233,9 @@ class JitSynthesisSession:
                     "loss": probe.get("loss"),
                     "cos_cond": probe.get("cos_cond"),
                     "cos_pooled": probe.get("cos_pooled"),
+                    "delta_cos_cond": probe.get("delta_cos_cond"),
+                    "delta_cos_pooled": probe.get("delta_cos_pooled"),
+                    "delta_rel_mse_cond": probe.get("delta_rel_mse_cond"),
                     "budget_left_s": round(
                         max(0.0, budget - (time.perf_counter() - opened)), 6
                     ),
@@ -4252,6 +5267,9 @@ class JitSynthesisSession:
         row["best_pooled_at_cutoff"] = best_probe.get("cos_pooled")
         row["cos_cond"] = best_probe.get("cos_cond")
         row["cos_pooled"] = best_probe.get("cos_pooled")
+        row["delta_cos_cond"] = best_probe.get("delta_cos_cond")
+        row["delta_cos_pooled"] = best_probe.get("delta_cos_pooled")
+        row["delta_rel_mse_cond"] = best_probe.get("delta_rel_mse_cond")
         quality = best_probe.get("quality")
         if quality is None:
             row["reason"] = "the walk never scored a usable pair"
@@ -4265,6 +5283,32 @@ class JitSynthesisSession:
             self._apply_row = dict(row)
             self._progress("apply", "refused", fields=dict(row))
             return row
+        # The floor above measures both cosines together, and both of them can
+        # be paid for by the constant one teacher row shares with every other.
+        # Shipping at blend 0.0 on that score is the collapse: a bridge that
+        # learned the BOS row draws the same picture for the next chapter.  So
+        # the walk's best is asked the harder question before it is allowed to
+        # replace the teacher, and the count of *different* prompts it was
+        # taught is part of the answer.
+        walk_gate = delta_gate_verdict(
+            best_probe.get("delta_cos_cond"),
+            (
+                self._distinct_teacher_prompts()
+                if best_probe.get("delta_cos_cond") is not None
+                else None
+            ),
+            delta_gate_cos=cfg.delta_gate_cos_choice(),
+            teacher_sample_min=cfg.teacher_sample_min_choice(),
+        )
+        row["delta_gate"] = walk_gate
+        if not bool(walk_gate["passed"]):
+            row["reason"] = (
+                "the walk never learned the part of the row only the prompt "
+                f"explains: {str(walk_gate['reason'] or 'delta gate failed')}"
+            )
+            self._apply_row = dict(row)
+            self._progress("apply", "refused", fields=dict(row))
+            return row
         outcome = self._bg_ship_best(reason=str(state))
         if not outcome["shipped"]:
             row["reason"] = str(outcome.get("reason") or "the best weights lost")
@@ -4273,6 +5317,11 @@ class JitSynthesisSession:
             return row
         self.eval_cos = best_probe.get("cos_cond")
         self.eval_cos_pooled = best_probe.get("cos_pooled")
+        self.eval_delta_cos = _finite_or_none(best_probe.get("delta_cos_cond"))
+        self.eval_delta_cos_pooled = _finite_or_none(best_probe.get("delta_cos_pooled"))
+        self.eval_delta_rel_mse_cond = _finite_or_none(
+            best_probe.get("delta_rel_mse_cond")
+        )
         row.update(
             applied=True,
             teacher_blend=0.0,
@@ -5971,15 +7020,30 @@ class JitSynthesisSession:
         cross-attention embeds and the pooled ADM input -- because graduating a
         fork on one cosine alone is how a picture ends up sharp and wrong.
         """
-        empty = {"loss": None, "cos_cond": None, "cos_pooled": None, "quality": None}
+        empty = {
+            "loss": None,
+            "cos_cond": None,
+            "cos_pooled": None,
+            "delta_cos_cond": None,
+            "delta_cos_pooled": None,
+            "delta_rel_mse_cond": None,
+            "quality": None,
+        }
         if not self._bg_pairs:
             return empty
         pair = self._bg_pairs[0]
         try:
             with torch.no_grad():
                 out = self.bank.condition(self.primary, pair.tap)
+                remembered = self._empty_baseline_pair()
                 measured = clip_distill_loss(
-                    out["prompt_embeds"], pair.cond, out["pooled"], pair.pooled
+                    out["prompt_embeds"],
+                    pair.cond,
+                    out["pooled"],
+                    pair.pooled,
+                    baseline_cond=None if remembered is None else remembered[0],
+                    baseline_pooled=None if remembered is None else remembered[1],
+                    balance_weight=self.config.distill_balance_weight_choice(),
                 )
         except (ColdCloneError, RuntimeError) as exc:
             self._note(
@@ -5999,6 +7063,9 @@ class JitSynthesisSession:
             "loss": _finite_or_none(measured["loss"].detach().item()),
             "cos_cond": cos_cond,
             "cos_pooled": cos_pooled,
+            "delta_cos_cond": _finite_or_none(measured.get("delta_cos_cond")),
+            "delta_cos_pooled": _finite_or_none(measured.get("delta_cos_pooled")),
+            "delta_rel_mse_cond": _finite_or_none(measured.get("delta_rel_mse_cond")),
             "quality": quality,
         }
 
@@ -6011,6 +7078,29 @@ class JitSynthesisSession:
         """
         quality = probe.get("quality")
         if quality is None:
+            return False
+        # Both cosines cleared, which is the historic bar -- and on a real text
+        # tower it is not enough.  A fork that matched only the constant every
+        # prompt shares marks itself gated, the next turn reads that word and
+        # skips CLIP, and every chapter after it draws the same fixed line art.
+        # So graduation is refused while the empty-condition difference says the
+        # scene was never actually learned, which keeps the fork maturing and the
+        # teacher on the card instead.
+        gate = delta_gate_verdict(
+            probe.get("delta_cos_cond"),
+            (
+                self._distinct_teacher_prompts()
+                if probe.get("delta_cos_cond") is not None
+                else None
+            ),
+            delta_gate_cos=self.config.delta_gate_cos_choice(),
+            teacher_sample_min=self.config.teacher_sample_min_choice(),
+        )
+        if not bool(gate["passed"]):
+            self._note(
+                f"fork {self.fork_id} stays maturing: "
+                f"{str(gate['reason'] or 'delta gate failed')}"
+            )
             return False
         cos_cond = probe.get("cos_cond")
         cos_pooled = probe.get("cos_pooled")
@@ -6052,6 +7142,10 @@ class JitSynthesisSession:
         self._note(
             f"fork {self.fork_id} graduated to gated_active: CLIP is now optional for it"
         )
+        # The turn that graduates is one of the last turns this state may still
+        # have had a teacher for; the answer it holds for ``""`` is worth more to
+        # the next draw than to this one.
+        self._write_empty_baseline()
         return True
 
     def yield_background(self, *, timeout: float = JOIN_TIMEOUT_S) -> dict[str, Any]:
@@ -6106,6 +7200,11 @@ class JitSynthesisSession:
                 meta={
                     "mode": self.mode,
                     "eval_cos": self.eval_cos,
+                    # the same score with the encoder's own ``""`` taken out, so
+                    # a later turn that never opens CLIP still knows what the
+                    # last teacher-backed walk really learned -- the raw cosine
+                    # alone is what let a shared constant buy a CLIP-free draw
+                    "eval_delta_cos": self.eval_delta_cos,
                     "rw_version": int(self.bank.rw_version),
                     "prompt_hash": prompt_hash(self.prompt),
                 },
@@ -6114,6 +7213,10 @@ class JitSynthesisSession:
         self.turn_index = int(self.replay.bump_turn())
         bank_file = self.bank.save(self.bank_path)
         replay_file = self.replay.save(self.replay_path)
+        # The bank and the replay are the files a turn is allowed to leave behind;
+        # the encoder's answer for nothing belongs with them, and only here and at
+        # graduation -- an aborted turn writes nothing at all.
+        self._write_empty_baseline()
         return {
             "written": True,
             "rw_version": int(self.bank.rw_version),
@@ -6669,17 +7772,14 @@ class JitSynthesisSession:
                     if t_cond is not None and t_pooled is not None:
                         cond = norm_preserving_blend(cond, t_cond, blend)
                         pooled = norm_preserving_blend(pooled, t_pooled, blend)
-                uncond_cond = torch.zeros_like(cond)
-                uncond_pooled = torch.zeros_like(pooled)
-                if self.neg_target is not None:
-                    # The CFG push-away direction should be what CLIP actually says the
-                    # negative prompt means, not a block of zeros, whenever a teacher
-                    # turn was around to encode it.
-                    n_cond = self._fit_like(self.neg_target[0], cond)
-                    n_pooled = self._fit_like(self.neg_target[1], pooled)
-                    if n_cond is not None and n_pooled is not None:
-                        uncond_cond, uncond_pooled = n_cond, n_pooled
-                uncond = (uncond_cond, uncond_pooled)
+                # What the draw pushes *away* from.  Zeros used to be the answer
+                # whenever this turn never encoded a negative prompt, which is
+                # every CLIP-free turn: the subtraction then amplified whatever
+                # the text tower adds to every prompt instead of the scene, and
+                # two different chapters came out as the same fixed line art.
+                # The remembered negative still wins; failing that the encoder's
+                # own answer for ``""`` is the honest constant.
+                uncond = self._uncond_branch(cond, pooled)
                 cond, pooled = on_draw_plane(cond), on_draw_plane(pooled)
                 uncond = (on_draw_plane(uncond[0]), on_draw_plane(uncond[1]))
 
@@ -6825,6 +7925,7 @@ class JitSynthesisSession:
             "seed": turn_seed,
             "decode_vae": decoded,
             "teacher_blend": blend,
+            "uncond_source": str(self.uncond_source or ""),
             "clip_tensors_read_in_stage_b": int(getattr(self.teacher, "tensors_read", 0) or 0)
             if self.teacher is not None
             else 0,
@@ -7040,6 +8141,28 @@ class JitSynthesisSession:
             "teacher_blend": float(self.teacher_blend),
             "eval_cos": self.eval_cos,
             "eval_cos_pooled": self.eval_cos_pooled,
+            # the two cosines with the encoder's own ``""`` subtracted from both
+            # sides.  ``eval_cos`` can be paid for by the constant one teacher
+            # row shares with every other -- measured on the box: 0.777 raw, one
+            # fixed picture for two chapters -- and these are the numbers that
+            # say whether the scene itself was ever learned.
+            "eval_delta_cos": self.eval_delta_cos,
+            "eval_delta_cos_pooled": self.eval_delta_cos_pooled,
+            "eval_delta_rel_mse_cond": self.eval_delta_rel_mse_cond,
+            # which unconditional branch the draw actually pushed against
+            "uncond_source": str(self.uncond_source or ""),
+            # how many *different* prompts the teacher was asked about, which is
+            # the other half of the bar for dropping the teacher at all
+            "distinct_teacher_prompts": (
+                self._distinct_teacher_prompts()
+                if self.eval_delta_cos is not None
+                else None
+            ),
+            "empty_baseline": {
+                "present": self.empty_baseline is not None,
+                "source": str(self.empty_baseline_source or ""),
+                "probe": dict(self.empty_baseline_probe),
+            },
             "rw_version": int(self.bank.rw_version),
             "cold_slots_used": len(self.train_keys),
             "cold_slot_keys": list(self.train_keys),
@@ -7145,6 +8268,8 @@ __all__ = [
     "BG_DEVICES",
     "BG_RATE_CURVES",
     "BG_WARMUP_MAX_STEPS",
+    "BOOTSTRAP_CONTRAST_PHRASES",
+    "BOOTSTRAP_SEED_MAX_ENV",
     "BLEND_HIGH_COS",
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
@@ -7159,11 +8284,17 @@ __all__ = [
     "DEFAULT_BG_SLOT_WINDOW",
     "DEFAULT_BG_STALL_CHUNKS",
     "DEFAULT_BG_STALL_EPS",
+    "DEFAULT_BALANCE_ENERGY_FLOOR",
+    "DEFAULT_BOOTSTRAP_SEED_MAX",
     "DEFAULT_BOOTSTRAP_STEPS",
     "DEFAULT_BLEND_CURVE",
     "DEFAULT_CLIP_WEIGHT",
+    "DEFAULT_DELTA_GATE_COS",
+    "DEFAULT_DISTILL_BALANCE_WEIGHT",
     "DEFAULT_DISTILL_MAX_REPAIRS",
     "DEFAULT_EVOLVE_STEPS",
+    "DEFAULT_FEATURE_BLOCK_UNIT",
+    "DEFAULT_FEATURE_BLOCKS",
     "DEFAULT_FINISH_STEPS",
     "DEFAULT_LR",
     "DEFAULT_MAX_GRAD_NORM",
@@ -7177,11 +8308,15 @@ __all__ = [
     "DEFAULT_STAGE_A2_TARGET_COS",
     "DEVICE_AUTO",
     "DEFAULT_THINK_WEIGHT",
+    "DELTA_GATE_COS_ENV",
+    "DISTILL_BALANCE_ENV",
     "DISTILL_MODES",
     "DISTILL_MODE_AUTO",
     "DISTILL_MODE_ENV",
     "DISTILL_MODE_OFF",
     "DISTILL_MODE_REQUIRE",
+    "EMPTY_BASELINE_FILENAME",
+    "EMPTY_BASELINE_STABLE_COS",
     "FORK_POLICY_ENV",
     "GRADUATION_MODE_ANYTIME",
     "GRADUATION_MODE_ENV",
@@ -7223,6 +8358,7 @@ __all__ = [
     "TEACHER_CLIP_DUAL",
     "TEACHER_CLIP_L",
     "TEACHER_OPEN_CLIP_G",
+    "TEACHER_SAMPLE_MIN_ENV",
     "TEACHER_SDXL_CKPT",
     "TEACHER_SYNTHETIC",
     "TIME_BUDGET_S_ENV",
@@ -7235,7 +8371,9 @@ __all__ = [
     "clip_grads_",
     "count_clip_tensors",
     "cuda_mem_mib",
+    "delta_gate_verdict",
     "estimate_bg_vram_mib",
+    "feature_block_bounds",
     "blend_for_turn",
     "non_finite_parameters",
     "normalize_hidden",

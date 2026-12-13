@@ -52,6 +52,14 @@ from . import reading_guide
 #: runtime asks for new hooks; an old cache simply stops matching and is re-solved.
 RECIPE_API_VERSION = 1
 
+#: What a lesson is being asked to score.  Version 1 accepted any objective that
+#: descended; version 2 asks for the maths that survives a teacher whose rows all
+#: carry the same big constant -- the encoder's own answer for an empty prompt,
+#: per-position and per-feature-block balance.  A cache written against the old
+#: spec stops matching the fingerprint and is re-solved on the next real run, so
+#: nobody has to delete a directory to get the improved lesson.
+LESSON_SPEC_VERSION = 2
+
 #: ``adapter_synth`` owns the vocabulary of where an answer came from; a recipe
 #: speaks it too so one report row can carry both loops without a translation.
 MODES = adapter_synth.MODES
@@ -664,6 +672,9 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "checkpoint_fingerprint": str(target.get("fingerprint") or ""),
         "cond_shape": [int(n) for n in (cond.get("shape") or [])],
         "pooled_shape": [int(n) for n in (pooled.get("shape") or [])],
+        # part of the identity on purpose: the maths a lesson is expected to
+        # write changed, so an old cached file must not answer a new question
+        "lesson_spec": int(LESSON_SPEC_VERSION),
     }
 
 
@@ -944,15 +955,14 @@ def estimate_vram_mib(
 #: so a model that ignores one fails loud instead of drawing badly.
 RECIPE_CONTRACT = """\
 Write ONE python file that distills the outside model's conditioning into the
-vessel's own fork, given the snapshot above. The file must contain exactly these
+vessel's own fork. The file must contain exactly these
 top-level names and no import side effects:
 
   RECIPE_API_VERSION = 1
 
   def plan_partial_opt(snapshot):
-      # snapshot is the JSON above. Return a dict of hyper-parameters for a
-      # PARTIAL optimisation: named fork surfaces only, never a host expert.
-      # Keys you may set:
+      # The JSON above in. Hyper-parameters for a PARTIAL optimisation -- named
+      # fork surfaces only, never a host expert. Keys you may set:
       #   learning_rate (float, 0 < lr <= 1, REQUIRED)
       #   max_grad_norm (float >= 0, 0 disables clipping)
       #   weight_decay (float >= 0)
@@ -960,30 +970,33 @@ top-level names and no import side effects:
       #   schedule ("constant", "cosine" or "warmup_cosine")
       #   warmup_steps (int >= 0)
       #   keep_optimizer_across_chunks (bool)
-      #   lr_scale (dict mapping a parameter-name prefix to a positive float;
-      #             a name from snapshot.self_expert.trainable.groups, whose
-      #             slot axis is folded into "{}", scales every slot there,
-      #             e.g. {"projection": 0.3, "anchor_rw.{}.alpha": 3.0})
-      # Pick a rate that suits the amplitudes in the snapshot, not a default.
+      #   lr_scale (prefix -> positive float; a prefix from
+      #             snapshot.self_expert.trainable.groups, its slot axis
+      #             written as "{}")
 
   def init_bridge_from_pair(bank, train_slots, tap, target_cond, target_pooled, snapshot):
       # OPTIONAL. bank is an nn.Module with trainable_parameters(); adjust it in
-      # place so the first step starts aligned (e.g. match the projection's
-      # output scale to target_cond). Return a stats dict or None. Derive every
-      # dimension from the handed tensors, never from the snapshot. An empty
-      # dict is a complete and welcome answer -- if you do align a scale, keep it
-      # under ten lines.
+      # place so the first step starts aligned. Return a stats dict or None.
+      # An empty dict is a complete and welcome answer -- if you do align a
+      # scale, keep it under ten lines.
 
   def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
       # REQUIRED. pred_* carry grad, target_* do not. Return a dict with:
       #   "loss"       a SCALAR torch.Tensor that still requires grad
       #   "cos_cond"   float in [-1, 1]
       #   "cos_pooled" float in [-1, 1]
-      # extra is a dict with "snapshot", "plan", "step" and "history".
-      # Both outputs matter: the UNet cross-attends to prompt_embeds and feeds
-      # pooled into its ADM block. Prefer scale-free terms (relative MSE,
-      # cosine) -- an absolute MSE against an SDXL embed of amplitude 40 would
-      # dominate everything else.
+      # extra carries "snapshot", "plan", "step", "history" plus, when the
+      # encoder was ever asked, "baseline_cond" / "baseline_pooled": the
+      # teacher's own answer for an empty prompt, or None. Most of a teacher row
+      # is a constant every prompt shares -- one loud position, half the feature
+      # axis. A loss averaged over the whole tensor fits that constant, can
+      # report a high cos_cond and still draw one fixed picture per prompt, so
+      # price only what the prompt explains: with a baseline score
+      # pred - baseline against target - baseline, for cond and for pooled;
+      # without one the plain terms are all there is. Divide each sequence
+      # position and each chunk of the feature axis by its own floored energy
+      # and price relative MSE and cosine band by band. Derive every width from
+      # the handed tensors, never from a written constant.
 
   def diagnose_progress(history, snapshot):
       # history is {"step", "loss", "cos_cond", "cos_pooled", "grad_norm"} rows,
@@ -993,12 +1006,11 @@ top-level names and no import side effects:
 Rules: python 3 only; import at most math, typing, torch, numpy and xmoe_rw
 helpers; never use open, exec, eval, compile, __import__, getattr, setattr, type,
 super or any dunder attribute; no prints; never touch a file, a socket or a
-subprocess; answer with the python file and nothing else.
+subprocess.
 
 Size: the whole file must land between 80 and 140 lines. Write the four contract
 functions and nothing else -- no docstrings, no long comments, no unused helpers,
-no defensive branches for cases you do not exercise. A lesson that runs to four
-hundred lines is not a better lesson, it is an answer that ran out of tokens.
+no defensive branches for cases you do not exercise.
 """
 
 #: The lesson equivalent of the adapter truncation note.  On the real 8002 box
@@ -1491,7 +1503,8 @@ if ns is not None and torch is not None:
                     check("init_bridge_from_pair", not broken,
                           "it left a non-finite parameter at index " + ", ".join(broken[:6]))
 
-        extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": []}
+        extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": [],
+                 "baseline_cond": None, "baseline_pooled": None}
         first = None
         value = None
         try:

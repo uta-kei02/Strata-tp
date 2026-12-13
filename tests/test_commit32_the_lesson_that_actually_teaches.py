@@ -63,7 +63,11 @@ NAN_RECIPE = GOOD_RECIPE.replace(
     'return {"loss": loss * float("nan"), "cos_cond": cc, "cos_pooled": cp}',
 )
 
-LESSON_KEYS = ("plan", "snapshot", "stage", "step")
+#: What a lesson is handed to grade one CLIP term.  Commit 47 added the encoder's
+#: own answer for ``""``: a self-written objective that wants to score the part of
+#: a row only the prompt explains has to be able to subtract the constant every
+#: prompt shares, so the baseline rides in the same bag as the snapshot.
+LESSON_KEYS = ("baseline_cond", "baseline_pooled", "plan", "snapshot", "stage", "step")
 
 
 class LessonCase(BackgroundTestCase):

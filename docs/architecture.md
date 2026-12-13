@@ -985,7 +985,39 @@ thinking**.  Three stages, so one RTX 5070 with ~8 GiB free after a Strata
   decision travels in the report (`blend_gate`: `curve_target`, `quality_floor`,
   `governing_cos`, `raised_by_quality_gate`) so "never worse than CLIP" is
   auditable rather than hopeful.  A `direct_clip_free` turn short-circuits the
-  curve at `0.0`.
+  curve at `0.0` -- but only while the gate below still vouches for it.
+* **The difference from nothing is the lesson.**  On the box two chapters with
+  different prompts came out as the *same* fixed line art while both scores said
+  they had earned it: matching the constant a text tower adds to every row buys
+  `cos_cond` around 0.78 with no scene learned, and `direct_clip_free` opens no
+  encoder, so the classifier-free branch pushed away `torch.zeros_like` -- a
+  subtraction, `uncond + cfg * (cond - uncond)`, that then amplified exactly that
+  constant.  Four changes follow, none of which names a width or a modality.
+  (1) `_capture_empty_baseline:4626` asks the teacher what `""` means inside the
+  one window that has it on the card, keeps the answer only when two probe taps
+  agree (`EMPTY_BASELINE_STABLE_COS`), and `_write_empty_baseline:4572` caches it
+  as `empty_baseline.safetensors` beside the bank and the ring;
+  `_uncond_branch:4775` now pushes away a remembered negative, else that cached
+  row, and only then zeros.  (2) `clip_distill_loss:802` scores *and reports*
+  `delta_cos_cond`, `delta_cos_pooled` and `delta_rel_mse_cond` against
+  `T - T_empty` (`_delta_frames:661`); the raw cosines stay in the same row for
+  old readers, and both families land in `eval_trace.jsonl`.  (3)
+  `_position_balance:735` and `_block_balance:763` charge every token position and
+  every `feature_block_bounds:598` block of the feature axis the same price on
+  that difference, each divisor floored by a fraction of the whole target's own
+  energy so a padding row cannot scream; the terms stay silent wherever no
+  baseline exists, and `LESSON_SPEC_VERSION = 2` (`distill_synth.py:61`, part of
+  the recipe fingerprint at `:677`) regenerates a cached lesson written against
+  the old spec.  (4) `delta_gate_verdict:931` -- `XMOE_RW_DELTA_GATE_COS` (0.75)
+  and `XMOE_RW_TEACHER_SAMPLE_MIN` (4 *different* prompts, counted by
+  `_distinct_teacher_prompts:4720`) -- decides whether CLIP may leave at all:
+  `blend_for_turn:1106` keeps `1 - trust` of the teacher on the card when the gate
+  refuses, and a `direct_clip_free` turn that cannot stand on the remembered
+  `delta_cos_cond` (`_persisted_delta_cos:4735`) teaches instead of drawing blind.
+  The window that opens a teacher also seeds it: `_bootstrap_seed_prompts:4827`
+  cuts phrases out of the brief and tops them up with `BOOTSTRAP_CONTRAST_PHRASES`
+  up to `XMOE_RW_BOOTSTRAP_SEED_MAX` (12 rows) as one batch of encodes, with no
+  second load and no change to a turn that has no baseline.
 * **A blend that cannot thin the picture.**  `norm_preserving_blend:501`
   interpolates the *direction* between the clone's conditioning and the remembered
   CLIP target, then restores the magnitude to the same interpolation of the two
