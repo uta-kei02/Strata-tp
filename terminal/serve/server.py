@@ -4924,6 +4924,8 @@ class Service:
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.gpu_lease = None                             # serve/images.py's GpuLease, while one chat turn holds
         # the spare card's L2 tier for its whole answer
+        self.l2_room = images_api.L2Room()                # whose draw is standing in the L2 room right now; a
+        # promote from any other voice is refused while one of them is live (serve/images.py L2Room)
         self.stop_ids = end_token_ids(tokenizer)
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
@@ -5770,12 +5772,27 @@ class Service:
                              timeout_s=timeout_s)
 
     def l2_promote(self, restore_mib: int | None = None, all_: bool = True,
-                   timeout_s: float | None = None, mode: str = "") -> dict:
+                   timeout_s: float | None = None, mode: str = "", owner=None, force: bool = False) -> dict:
         """POST /v1/l2/promote: the banks back on the card.  ok=false (a 503) when the card gave back less than was
         asked; the LLM ran on what it had either way.
 
         `mode` is handed to the engine as it stands (L2_PROMOTE_MODES); "" - the shape every caller here used
-        before - asks in the ordinary way and changes the engine's line not at all."""
+        before - asks in the ordinary way and changes the engine's line not at all.
+
+        `owner` is the draw asking, as serve/images.py wrote its name into self.l2_room when it stepped the tier
+        down.  While a name in that book is live, a promote from anywhere else is refused here - before the FIFO,
+        before the engine - so a thread that finished drawing somewhere else cannot pour the banks back onto a card
+        a picture is working in: on 8002 that is how chapter two's pre_evolve met a card already holding 7.46 GiB
+        and died.  The draw standing in the room always gets through (its name is in the book), and so does
+        force=true, which is the operator's "I know somebody is drawing, step it up anyway"."""
+        if not force:
+            why = images_api.l2_room_busy(self, owner)
+            if why:
+                # one line, and no "L2 promote: ok=" line at all: the engine never heard the ask, so a reader
+                # counting tier moves counts only the ones that really moved it
+                print(f"[strata] L2 promote: refused - {why}", flush=True)
+                return {"status": "refused", "ok": False, "met_target": False, "why": why,
+                        "took_ms": 0.0, "state": "unchanged"}
         return self._l2_move("promote", self.engine.l2_promote, restore_mib, all_, timeout_s=timeout_s, mode=mode)
 
     def _l2_move(self, kind: str, call, *args, timeout_s: float | None = None, mode: str = "") -> dict:
@@ -7930,6 +7947,12 @@ def jit_seed_prompts(svc: Service) -> str:
 # own picture ceiling, passed in by the caller.
 CHAPTER_PLAN_ASK_S = 30.0       # how long Step 0 may take before the story starts without a plan
 CHAPTER_POLL_S = 0.25           # ... and how often the writing loop wakes to notice that it is over
+# One more, for the moment between Step 0 and chapter one: the room a synthesis turn claimed has to be stepped down
+# before the first word of the story is decoded, otherwise the demote waits for the story to end - 77 s of "waiting
+# for a quiet token boundary" on the live box, with nothing learning beside the first chapter.  Capped well under a
+# chapter: a tier that will not come down is answered by writing the chapter anyway, on whatever tier the answer
+# already has, which is what a plain turn has always done (the live box granted this one in 2.7 s).
+CHAPTER_ROOM_WAIT_S = 15.0      # how long chapter one may wait for that tier, and no longer
 
 
 def chapter_plan_words(messages) -> str:
@@ -8084,6 +8107,25 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
     written: list = []                       # the chapters already written, as the messages they were
     base = list(messages) if isinstance(messages, list) else []
 
+    def chapter_ask(number: int):
+        """The chunks of chapter `number`, asked so that only that chapter can come back.
+
+        Every chapter - the first one included - is asked with one chapter's worth of the reply's budget and the
+        chapter memo (serve/images.py chapter_words) in front of it, which is what tells the model to write chapter
+        k and stop at its end.  Asked instead with the reader's own turn and the whole of the budget - which is what
+        chapter one used to be - the model answers the entire story in one pass: 5,208 tokens and all four markers
+        on the live box, and the four pictures then leave together at the end rather than one per chapter.  What the
+        model sees still begins with every token of the story so far, byte for byte, so the engine's own cache reads
+        one continuing prefix here exactly as it does for the later chapters.  None says the ask could not be made:
+        the chapters already written are a whole answer, so the story simply ends there."""
+        try:
+            ids, thinking, max_new = svc.prepare(base + written + [{"role": "user", "content": images_api.
+                                                                    chapter_words(number, total, turn.plan)}],
+                                                 tools, kw, per_new, req=req, cancel=cancel)
+        except Exception:                                       # noqa: BLE001 - what is written is an answer
+            return None
+        return inline_watch_chunks(openai_chunks(svc, req, ids, thinking, tools, max_new, cancel), turn)
+
     plans: list = []
 
     def outline() -> None:
@@ -8098,9 +8140,28 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
     turn.plan = plans[0] if plans else ""
     chapter_note(gen, 1, total, "outline", turn.encoder_skipped)
 
+    # Step 0 is over and the engine's stage is empty: the one moment in the whole request a demote lands without
+    # waiting for words.  A synthesis turn written for the chapter cycle is built to claim exactly this, so asking
+    # here - and giving the tier the few seconds it needs to actually come down - is what lets chapter one's own
+    # words be written while the distiller grows beside them.  Asked from inside chapter one it could only wait for
+    # chapter one to end, which is the 77 s of "waiting for a quiet token boundary" the live box spent with nothing
+    # learning.  Asked of a turn with no synthesis half, or one that was never built to claim, this answers False
+    # and the chapter is written at once, exactly as it was before.
+    claimed = turn.claim_room()
+    until = time.monotonic() + CHAPTER_ROOM_WAIT_S
+    while (claimed and not turn.room_ready() and not turn._gone() and not turn._stop.is_set()
+           and time.monotonic() < until):
+        yield None                    # keep-alive: no chapter has been asked yet, so nothing is waiting behind it
+        time.sleep(CHAPTER_POLL_S)
+
     index, chunks, delivered = 1, first, False
     while True:
         state: dict = {}                     # whether THIS chapter saw its finish_reason, nothing else
+        turn.arm_chapter_markers()           # one chapter, one picture: the ceiling closes to this chapter's slot
+        if index == 1:
+            # the first chapter is asked the same way as every later one, so it stops at its own end instead of
+            # answering the whole story; an ask that could not be made leaves the chunks the request carried
+            chunks = chapter_ask(1) or chunks
         chapter_note(gen, index, total, "write", turn.encoder_skipped)
         before = turn.slots
         text = yield from _chapter_pass(chunks, state, index >= total, folded)
@@ -8125,13 +8186,10 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
             chapter_note(gen, index, total, "promote_empty", turn.encoder_skipped)
         if delivered or index >= total or not drew or turn._gone() or turn._stop.is_set():
             break                            # the answer ended, out of chapters, or a chapter drew no picture
-        try:
-            ids, thinking, max_new = svc.prepare(base + written + [{"role": "user", "content": images_api.
-                                                                    chapter_words(index + 1, total, turn.plan)}],
-                                                 tools, kw, per_new, req=req, cancel=cancel)
-        except Exception:                                       # noqa: BLE001 - the chapters already written are a
-            break                                               # whole answer: stop here, do not fail the story
-        chunks = inline_watch_chunks(openai_chunks(svc, req, ids, thinking, tools, max_new, cancel), turn)
+        nxt = chapter_ask(index + 1)         # the next chapter, asked on top of the chapters already written
+        if nxt is None:
+            break                            # the ask failed: what is written is a whole answer, do not fail it
+        chunks = nxt
         index += 1
     if not delivered:
         # the loop stopped somewhere a closing chunk was never shown - the last chapter ran out of room, the next
@@ -8275,6 +8333,9 @@ class InlinePictureTurn:
         self.gate = threading.Event() if self.chapter else None   # closed = no room, so no drawing
         self.plan = ""                        # Step 0's plan and cast memo, read back into every later chapter
         self.encoder_skipped = None           # what the last picture this turn drew answered about its own encoder
+        self.jit = None                       # this request's xmoe_rw synthesis turn, once it has one (attach_jit)
+        self._jit_drawn = False               # its one verdict is spent: later chapters draw the ordinary way
+        self.marker_limit_total = limit       # the request's own ceiling, so each chapter may be capped below it
         try:
             self.model = svc.model_for({})
         except Exception:                     # a stub service in a test need not answer this
@@ -8330,6 +8391,57 @@ class InlinePictureTurn:
         # there is no lease and each picture takes and gives back the tier exactly as it always did.  The next
         # chapter's gate closes with hand_room_back(), not with this one.
         self._open_gate()
+
+    def attach_jit(self, turn) -> None:
+        """Hand this watcher the synthesis turn that is already growing on the spare card for its answer.
+
+        A synthesis turn stepped the L2 tier down for this whole answer the moment its first prefill landed, so a
+        watcher that knows nothing of it would borrow the card a second time: that second lease promotes the tier
+        back out from under the picture being drawn, and its draw never reaches the fork that was grown.  Worse, on
+        a turn whose worker is standing by for a "draw" command nobody sends, the picture is simply never asked for
+        - which is how a chapter-cycled story ended in a 180 s idle timeout on the live box.  Attached, every marker
+        goes to that turn instead: it is the only half that can answer with the expert rather than the model's own
+        encoder, and it is the half that hands the room back as empty slots."""
+        self.jit = turn
+
+    def claim_room(self) -> bool:
+        """Ask the synthesis turn to step the tier down now, while nothing is decoding, and let chapter one draw.
+
+        Only a chapter-cycled turn whose synthesis half was built as a claim turn can grant this; every other
+        watcher answers False and changes nothing at all.  Non-blocking: chapter_chunks waits on room_ready() for
+        as long as it is willing to write its chapter on a tier that is still flat on L3, then writes anyway."""
+        turn = self.jit
+        if turn is None or not turn.claim_room():
+            return False
+        self._open_gate()
+        return True
+
+    def room_ready(self) -> bool:
+        """Is the room chapter one needs actually standing here?  With no synthesis turn there was never a claim to
+        wait for, so this answers yes and the chapter is written exactly as it always was."""
+        return self.jit is None or self.jit.room_ready()
+
+    def holds_room(self) -> bool:
+        """Is the synthesis turn standing in the room right now?  While it is, this request must not borrow the card
+        a second time - a second lease would step the tier back up under its own picture."""
+        return self.jit is not None and self.jit.holds_room()
+
+    def arm_chapter_markers(self) -> None:
+        """One chapter, one picture: tighten the marker reader to this chapter's own slot before it is written.
+
+        The reader counts markers across the whole turn (serve/images.py InlineMarkers), so a model that answers
+        four scenes in one pass - or repeats a marker it already placed - fills four slots two seconds apart and
+        the story's structure is gone.  Leaving the reader exactly one marker's worth of room keeps one picture for
+        the chapter about to run; the extras drop out of the words the client reads, so they earn no slot and no
+        empty frame.
+        The reader's ceiling is cumulative, so the window is measured from the markers it has already SEEN, not
+        from the slots they earned: a marker that was dropped for going too far still counts there, and a chapter
+        whose model wrote two scenes would otherwise lose the slot of every chapter after it.  The request's own
+        ceiling still binds - once its slots are all filled, nothing further is accepted.  Non-chapter turns keep
+        the ceiling of the whole request, which is what they were always run with."""
+        if self.chapter:
+            room = self.marker_limit_total - self.slots
+            self.markers.limit = self.markers.found + (1 if room > 0 else 0)
 
     def watch(self, chunk):
         """One chunk of the answer, and the frames to write beside it.  The marker is taken out of the words the
@@ -8416,8 +8528,22 @@ class InlinePictureTurn:
     def _report(self, slot: int, prompt: str) -> None:
         self._drawing.set()                             # the card is busy: its lease may not be handed back yet
         try:
-            info = strata_image_for(self.svc, self.options, prompt, None, "", self.base_url, self.cancel,
-                                    lease=self.lease)
+            # A request whose answer is growing beside an xmoe_rw slot draws its first picture through that slot:
+            # it is the only half that can answer with the learned expert rather than the model's own encoder, and
+            # it already holds the L2 tier - so the picture starts with no demote of its own to wait for, which is
+            # how chapter one's illustration comes out at the end of chapter one instead of never.
+            # That verdict is spent as soon as it is given: a second ask would read the first picture straight back
+            # out of the turn, so chapter two and every scene after it draw the ordinary way - through the parked
+            # fork, which by then IS the learned expert, in the room this turn borrowed at the chapter boundary.
+            # None means there was nothing to draw from (no tap, no room, a worker that died, no verdict), and every
+            # watcher with no synthesis turn at all takes the same ordinary path it always took.
+            info = None
+            if self.jit is not None and not self._jit_drawn:
+                self._jit_drawn = True
+                info = self.jit.draw({"draw": True, "prompt": prompt})
+            if info is None:
+                info = strata_image_for(self.svc, self.options, prompt, None, "", self.base_url, self.cancel,
+                                        lease=self.lease)
         except Exception as e:                            # strata_image_for never raises; this is for the pipes
             info = {"draw": False, "prompt": prompt, "error": str(e) or e.__class__.__name__}
         finally:
@@ -8517,14 +8643,45 @@ class InlinePictureTurn:
         has no such tier, the lease was already released - and the gate opens anyway: that picture then takes the
         tier for itself per picture, exactly as every picture did before any lease existed."""
         if self.lease is None:
-            self._open_gate()
-            return False
+            if self.holds_room():
+                # The synthesis turn of this very answer is standing in the room: its prefill stepped the tier down
+                # before chapter one was written, so the room is already borrowed and a lease taken here would
+                # promote it back out from under that turn's own picture.
+                self._open_gate()
+                return True
+            if not (self._jobs or self._drawing.is_set()):
+                # Nothing this chapter owes the card - it marked no scene, or its picture was already drawn and
+                # answered: borrow nothing, and leave whatever room this turn has for the one verdict the request
+                # may still fall back to.
+                self._open_gate()
+                return False
+            self.lease = self._take_lease()
+            self._open_gate()                                    # room or no room, the queue must not sit forever
+            return self.lease is not None
         try:
             ok = bool(self.lease.retake(self.cancel))
         except Exception:                                    # noqa: BLE001 - a tier that will not be borrowed is
             ok = False                                       # the ordinary path, not a failed chapter
         self._open_gate()                                    # room or no room: the queue must not sit forever
         return ok
+
+    def _take_lease(self):
+        """Borrow the spare card at a chapter boundary (serve/images.py take_gpu_lease).
+
+        arm_card does the same thing one moment earlier - before the answer is asked - and a turn growing an
+        xmoe_rw slot never goes through it, because that half stepped the tier down for the whole answer already.
+        From the second chapter on, then, the room is taken here, at a boundary, with nothing decoding: exactly when
+        the engine grants a demote without waiting.  None is not a failure; each picture then takes and gives back
+        the tier on its own, the way every picture did before any lease existed."""
+        gen = getattr(self.svc, "images", None)
+        if gen is None:
+            return None
+        try:
+            job = images_api.parse_request(images_api.image_request(
+                self.options, "a picture for this turn", None, "", gen.cfg), gen.cfg)
+            return images_api.take_gpu_lease(self.svc, gen, job, self.cancel)
+        except Exception:                     # noqa: BLE001 - no lease, no harm: the ordinary picture path it is
+            return None
 
     def hand_room_back(self) -> bool:
         """This chapter's room, returned the moment its picture is out: POST /v1/l2/promote with mode=empty, so the
@@ -8536,6 +8693,12 @@ class InlinePictureTurn:
         a release() later on then has no promote left to do."""
         lease = self.lease
         if lease is None:
+            # Nothing of ours to hand back: either the synthesis turn was standing in the room - chapter one of a
+            # story whose tier came down before a word was decoded, and whose picture came with the hand-back that
+            # turn already made - or this turn never got a room at all.  The gate closes either way, so the NEXT
+            # chapter's marker waits for its own boundary instead of asking for a demote in the middle of its own
+            # decoding, which is the 27 s wait Commit 41 was about.
+            self._close_gate()
             return False
         try:
             ok = bool(lease.hand_back(images_api.JIT_PROMOTE_EMPTY))
@@ -9739,7 +9902,11 @@ def make_handler(svc: Service):
                             if how and how not in L2_PROMOTE_MODES:
                                 raise ValueError('mode: "restore" or "empty"')
                             # an amount named means that amount; saying nothing (or null) asks for the whole arena
-                            out = svc.l2_promote(restore, flag("all", restore is None), secs(), mode=how)
+                            # force: step the banks back up under a draw that is standing in the room (the operator's
+                            # way out of a tier that will not come home on its own); the draw that borrowed the room
+                            # asks without it and always gets through - see Service.l2_promote
+                            out = svc.l2_promote(restore, flag("all", restore is None), secs(), mode=how,
+                                                 force=flag("force", False))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                         return
@@ -10265,6 +10432,11 @@ def make_handler(svc: Service):
                                             inline_watch_chunks(chunks, self.inline_turn), cancel, budget)
                 else:
                     chunks = inline_watch_chunks(chunks, self.inline_turn)
+                    # Nobody is going to open the drawing gate at a chapter boundary, so the watcher opens it now:
+                    # a turn built to claim its room is not on its way to a boundary at all.  Every turn that never
+                    # opted into the cycle - and a synthesis turn never did - answers False here and keeps exactly
+                    # the timing it has always had.
+                    self.inline_turn.claim_room()
                 if self.jit_turn is None:
                     # Nothing has started decoding yet - the answer is a generator nobody has pulled - so this is
                     # the one moment the engine's stage is empty and the spare card can be borrowed cheaply.  Do it
@@ -10272,6 +10444,11 @@ def make_handler(svc: Service):
                     # _l2_cmd waits for this very answer to end first (27 s on the live box).  A turn already
                     # growing an xmoe_rw slot stepped the tier down itself, so it is left alone.
                     self.inline_turn.arm_card(messages)
+                else:
+                    # The synthesis turn already stands on the spare card's tier for this answer, so the watcher
+                    # draws through it: its markers go to that turn's finalize_and_render instead of borrowing the
+                    # card a second time, which would step the tier back up under a picture still being drawn.
+                    self.inline_turn.attach_jit(self.jit_turn)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 payload = openai_collect(chunks)
@@ -10379,7 +10556,15 @@ def make_handler(svc: Service):
                     return
                 words = images_api.last_words(messages)
                 job = images_api.parse_request(images_api.image_request(options, words), gen.cfg)
-                turn = images_api.JitTurn(gen, svc, gen.cfg, gen.jit, job, cancel, self._base_url())
+                # A chapter-cycled answer claims the spare card at the quiet boundary Step 0 left behind, before a
+                # single word of its first chapter is decoded.  Asked from inside a running answer a demote cannot
+                # be granted until that answer ends - which is how the live box spent 77 s on "waiting for a quiet
+                # token boundary" with nothing growing beside chapter one.  Every other turn keeps catching its tap
+                # on the prefill exactly as it always did, and hands the room back the way it found it.
+                ceiling = images_api.inline_limit(options)
+                claim = ceiling > 1 and images_api.chapter_cycle(options, True, ceiling)
+                turn = images_api.JitTurn(gen, svc, gen.cfg, gen.jit, job, cancel, self._base_url(),
+                                          claim, images_api.JIT_PROMOTE_EMPTY if claim else "")
                 cancel._strata_tap = str(turn.tap_dir)
                 cancel._strata_cold = int(gen.jit["cold"])
                 cancel._strata_taplayer = gen.jit["taplayer"]

@@ -63,6 +63,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from pathlib import Path
 
 from strata_control.childenv import quiet_crash_env
@@ -1905,6 +1906,128 @@ def _busy_class(svc):
     return getattr(sys.modules.get(type(svc).__module__), "ModelBusy", None)
 
 
+class _FirmRef:
+    """A strong reference, for an owner a weakref cannot hold (a plain dict, for instance)."""
+
+    __slots__ = ("obj",)
+
+    def __init__(self, obj) -> None:
+        self.obj = obj
+
+    def __call__(self):
+        return self.obj
+
+
+class RoomToken:
+    """The name a draw that stepped the tier down for itself is held under in the book."""
+
+    # __weakref__ is the whole point of this class: a class with __slots__ that never mentions it cannot be weakly
+    # referenced at all, and a name the book had to hold by force would outlive the draw that borrowed the room and
+    # keep every promote away from the tier for the rest of the process.
+    __slots__ = ("__weakref__",)
+
+
+class L2Room:
+    """Who is standing in the spare card's L2 room right now: a book of names, held weakly.
+
+    The room is the space a draw asked the tier to make for it (POST /v1/l2/demote); the tier going home is what
+    takes that space away again (POST /v1/l2/promote).  On the 8002 box the two were made by different hands:
+    chapter two's picture had the card down to 2 banks of 43 (8,596 MiB free) when the synthesis worker's own
+    tidy-up - a walk that had just yielded the card to that very picture - asked for the whole tier back, poured
+    41 banks onto a card the draw was standing on, and pre_evolve died at 400 MiB beside the 7.46 GiB that was
+    already there.
+
+    So the book keeps the names of the draws standing in the room, and Service.l2_promote (serve/server.py) turns
+    any other voice away while one of them is live: an active picture's VRAM is not something a thread that is
+    finished drawing may take back.  The names are weak on purpose - a job or a lease that went away without a
+    hand-back stops blocking the tier by itself, so a missed line of bookkeeping costs one late promote and never
+    a tier that can no longer come home."""
+
+    def __init__(self) -> None:
+        self._held: list = []
+
+    @staticmethod
+    def _ref(owner):
+        try:
+            return weakref.ref(owner)
+        except TypeError:                      # a plain dict, which is the shape a job always is
+            return _FirmRef(owner)
+
+    def holders(self) -> list:
+        """The owners standing in the room right now, dropping the ones whose draw has gone away."""
+        live = [ref for ref in self._held if ref() is not None]
+        if len(live) != len(self._held):
+            self._held = live
+        return [ref() for ref in live]
+
+    def holds(self, owner) -> bool:
+        """Is `owner` one of the names in the book right now?"""
+        return owner is not None and any(obj is owner for obj in self.holders())
+
+    def borrow(self, owner) -> None:
+        """Take the room under `owner`.  The same owner asking twice is one holding, not two."""
+        if owner is None or self.holds(owner):
+            return
+        self._held.append(self._ref(owner))
+
+    def give_back(self, owner) -> None:
+        """Let `owner`'s holding go.  A name that never borrowed, or gave back already, changes nothing."""
+        self._held = [ref for ref in self._held
+                      if ref() is not None and (owner is None or ref() is not owner)]
+
+    def __len__(self) -> int:
+        return len(self.holders())
+
+
+def l2_room(svc) -> L2Room:
+    """The book for whichever object is standing in for the service (a stand-in in a test gets its own).
+
+    Held weakly inside, so the worst a bookkeeping line can miss is one promote held until the draw that borrowed
+    the room is garbage."""
+    room = getattr(svc, "l2_room", None)
+    if not isinstance(room, L2Room):
+        room = L2Room()
+        with contextlib.suppress(Exception):                # a service with no room for a new attribute
+            svc.l2_room = room
+    return room
+
+
+def l2_room_owner(job: dict):
+    """Whose name a draw holds the room under: the turn's lease when it is drawing under one, the job itself else.
+
+    A lease is a plain object, so the book holds a weak reference to it and a turn that vanished without release()
+    stops blocking the tier on its own.  A job dict cannot be weak-referenced, so it borrows under a token of its
+    own, which the dict keeps alive for exactly as long as the dict does."""
+    lease = job.get("l2_lease") if hasattr(job, "get") else None
+    if lease is not None:
+        return lease
+    token = job.get("l2_room") if hasattr(job, "get") else None
+    if token is None:
+        token = RoomToken()
+        with contextlib.suppress(Exception):
+            job["l2_room"] = token
+    return token
+
+
+def l2_room_busy(svc, owner) -> str:
+    """Why a promote asked by `owner` may not move the tier now; "" when it may.
+
+    A draw that is standing in the room asks for itself - that is the hand-back this has always made, and two
+    turns that each borrowed a room must not hold each other off, or neither of them could ever come home.  What
+    is turned away is a voice from outside every live holding: the synthesis worker's tidy-up, an operator's curl,
+    a thread that finished drawing somewhere else and remembers the tier is down.  Those are the hands that took
+    the 8002 picture's card out from under it."""
+    holders = l2_room(svc).holders()
+    if not holders:
+        return ""
+    if any(obj is owner for obj in holders):
+        return ""
+    one, word = (1, "s") if len(holders) == 1 else (len(holders), "")
+    return (f"{one} draw{' is' if one == 1 else 's are'} still standing in the room the tier was stepped down "
+            f"for; that draw hands the tier home itself, on its own way out - ask POST /v1/l2/promote again once "
+            f"the picture is in hand, or with \"force\": true to step the banks back up under it anyway")
+
+
 def _l2_figures(out: dict, tries: int) -> dict:
     """The handful of numbers from one demote / promote that belong in a picture's report (figures["l2"], and
     through it the response's "strata" and /v1/status's "last")."""
@@ -1935,6 +2058,9 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
             out = svc.l2_demote(target, None, mode == "all", bool(cfg.get("allow_pf_bypass", True)), wait)
             job["l2"]["demote"] = _l2_figures(out, attempt)
             if out.get("ok"):
+                # the room this made is this draw's: write its name in the book, so the tier cannot be stepped
+                # back up under it by a voice that is finished drawing somewhere else (L2Room)
+                l2_room(svc).borrow(l2_room_owner(job))
                 gen._say(f"image job: the L2 tier stepped down, {out.get('free_after_mib')} MiB free on the "
                          f"spare card ({out.get('took_ms', 0):.0f} ms); the LLM keeps answering over L1 + L3")
             else:
@@ -1958,7 +2084,7 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
             return
 
 
-def _l2_promote_move(svc, wait: float, want: str) -> tuple[dict, str, bool]:
+def _l2_promote_move(svc, wait: float, want: str, owner=None) -> tuple[dict, str, bool]:
     """One POST /v1/l2/promote, in the mode the tier on this box understands.
 
     "empty" hands back the *slots* a draw was working in: the banks get their memory again but the cold weights are
@@ -1968,13 +2094,25 @@ def _l2_promote_move(svc, wait: float, want: str) -> tuple[dict, str, bool]:
 
     A service or engine that has no word for a mode is not an error: the plain call is what it has always answered,
     so a TypeError falls straight back to it, and a tier that refuses the word itself (ok=false naming the mode) is
-    handed back the old way rather than left down.  `want` is what was asked, the returned pair is what landed."""
+    handed back the old way rather than left down.  `want` is what was asked, the returned pair is what landed.
+
+    `owner` names the draw asking, so a service that leases its room (serve/server.py Service.l2_promote) knows the
+    hand-back belongs to a draw that is standing in it.  A service with no word for an owner is taken the way an
+    older serve takes it - the same call without the name - which is not a mode fallback: the mode asked for is
+    still the mode used."""
+    named = {} if owner is None else {"owner": owner}
     if not want:
-        return svc.l2_promote(None, True, wait), "", False
+        try:
+            return svc.l2_promote(None, True, wait, **named), "", False
+        except TypeError:                      # ... and it has no word for an owner either: the call it knows
+            return svc.l2_promote(None, True, wait), "", False
     try:
-        out = svc.l2_promote(None, True, wait, mode=want)
-    except TypeError:                          # an older serve / a test double that has no mode argument
-        return svc.l2_promote(None, True, wait), "", True
+        out = svc.l2_promote(None, True, wait, mode=want, **named)
+    except TypeError:                          # an older serve / a test double with no owner, or no mode argument
+        try:
+            out = svc.l2_promote(None, True, wait, mode=want)
+        except TypeError:                      # no word for a mode either: the plain promote it has always sent
+            return svc.l2_promote(None, True, wait), "", True
     if not out.get("ok") and want in str(out.get("why") or "").lower():
         return svc.l2_promote(None, True, wait), "", True
     return out, want, False
@@ -1988,8 +2126,24 @@ def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3, mode
     room, so a promote here would step the banks back up under it.  While such a lease is live this promote is
     left to the lease, which hands the tier home exactly once - in release(), from the request's own finally.
 
+    The draw asks under its own name (l2_room_owner), which is what lets a leased room through Service.l2_promote
+    and turns away a stranger; and its name comes off the book on every way out of here, including the way that
+    leaves the tier to another turn's lease.  Nothing of this is visible to a draw that stands alone: while the
+    book is empty every promote is the promote this has always made.
+
     `mode` asks for the empty-slot hand-back described in _l2_promote_move; empty (every draw but a chapter
     cycle's) is the byte-for-byte promote this has always sent."""
+    owner = l2_room_owner(job)
+    try:
+        _l2_step_up_move(svc, gen, job, wait, tries, mode, owner)
+    finally:
+        # the room is never left in someone's name after their draw is over: a name left behind would hold every
+        # other voice off the tier for as long as the job lives, and a tier that cannot come home is the bug
+        l2_room(svc).give_back(owner)
+
+
+def _l2_step_up_move(svc, gen: ImageGen, job: dict, wait: float, tries: int, mode: str, owner) -> None:
+    """The promote itself, once the room has been put in someone's name."""
     held = getattr(svc, "gpu_lease", None)
     if held is not None and held is not job.get("l2_lease"):
         job["l2"]["promote"] = {"tries": 0, "ok": True, "why": "left to the turn holding the card"}
@@ -2000,7 +2154,7 @@ def _l2_step_up(svc, gen: ImageGen, job: dict, wait: float, tries: int = 3, mode
     attempts = max(1, int(tries))
     for attempt in range(1, attempts + 1):
         try:
-            out, used, fell_back = _l2_promote_move(svc, wait, want)
+            out, used, fell_back = _l2_promote_move(svc, wait, want, owner)
             job["l2"]["promote"] = _l2_figures(out, attempt)
             if want:
                 job["l2"]["promote"]["mode_requested"] = want
@@ -2052,7 +2206,8 @@ def _l2_plan(svc, gen: ImageGen, job: dict, cfg: dict) -> tuple[str, int, float,
 
 
 @contextlib.contextmanager
-def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.Event | None = None):
+def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.Event | None = None,
+                    promote_mode: str = ""):
     """gpu_policy "l2_demote": the text engine is asked for NOTHING - no FIFO turn, no shrink, no unload - and only
     the spare card's L2 expert tier steps down (POST /v1/l2/demote) for the length of the draw, then goes back
     (POST /v1/l2/promote, retried three times) once the pictures are in hand or the job fell over.  The LLM answers
@@ -2072,7 +2227,7 @@ def _l2_demote_turn(svc, gen: ImageGen, job: dict, cfg: dict, cancel: threading.
         finally:
             # finished, failed, cancelled or killed - and even when the ask never landed: the tier goes back,
             # and the LLM is none the worse for either (a tier that is already whole simply says so)
-            _l2_step_up(svc, gen, job, wait, tries)
+            _l2_step_up(svc, gen, job, wait, tries, promote_mode)
 
 
 LEASE_TAKE_S = 4.0        # how long a turn may wait for the drawer before it gives up on holding the card
@@ -3650,7 +3805,8 @@ class JitTurn:
     draw, no draw, cancel, exception, a worker that dies mid-grow - can leave the 5070 demoted."""
 
     def __init__(self, gen: ImageGen, svc, cfg: dict, s: dict, job: dict,
-                 cancel: threading.Event | None = None, base_url: str = ""):
+                 cancel: threading.Event | None = None, base_url: str = "",
+                 claim: bool = False, promote_mode: str = ""):
         self.gen, self.svc, self.cfg, self.s, self.job = gen, svc, cfg, s, job
         # Which file this turn draws from, resolved here, once.  The plain image path resolves it inside run(); a
         # Think-parallel turn never goes through run(), so its worker was handed no checkpoint at all - and xmoe_rw
@@ -3674,6 +3830,18 @@ class JitTurn:
         self.state = "armed"
         self.reason = ""
         self.thread = None
+        # A chapter turn asks for its room BEFORE its first chapter is written (serve/server.py chapter_chunks).
+        # Asked from inside a running answer a demote cannot be granted before that answer ends - which is how the
+        # live box spent 77 s on "waiting for a quiet token boundary" with no distillation beside chapter one - so
+        # claim mode holds off until the quiet Step 0 boundary hands over the room, steps the tier down there, and
+        # only then waits for the chapter's tap.  Every other turn (claim false) is the turn it always was: it
+        # catches the tap as soon as the prefill lands.  `promote_mode` is how the room is handed back: "empty" for
+        # a chapter, whose next chapter needs free slots rather than the weights of the scene just drawn.
+        self._claim = bool(claim)
+        self._promote_mode = str(promote_mode or "")
+        self._room = threading.Event()
+        self._room_taken = threading.Event()
+        self._no_room = threading.Event()
 
     def tap(self, line: str) -> None:
         """The engine's pump hands over this request's "TAP ..." lines.  Called from that thread: never block, and
@@ -3696,6 +3864,24 @@ class JitTurn:
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, daemon=True, name="xmoe-jit-turn")
         self.thread.start()
+
+    def claim_room(self) -> bool:
+        """Hand this turn the room it asked for: step the spare card's tier down now, while nothing is decoding.
+
+        Only a claim turn was built to wait for this, so every other turn answers False and keeps its old timing.
+        Non-blocking: the caller waits on room_ready() for as long as it is willing to write its chapter on a tier
+        that is still flat."""
+        self._room.set()
+        return self._claim
+
+    def room_ready(self) -> bool:
+        """Is the room this turn claimed actually in its hands (or was it never claimed at all)?"""
+        return not self._claim or self._room_taken.is_set() or self.done.is_set()
+
+    def holds_room(self) -> bool:
+        """Is this turn the one standing in the room right now?  While it is, the request must not borrow the card
+        a second time: a second lease would promote the tier under the picture being drawn."""
+        return self._room_taken.is_set() and not self.done.is_set()
 
     def draw(self, verdict: dict) -> dict | None:
         """The verdict said draw: hand it to the background half and wait for the picture.
@@ -3728,6 +3914,10 @@ class JitTurn:
                 return
             self._decided.set()
             self.reason = str(reason or "")
+        # A turn that never got its room must not sit in the room wait until its tap expires, and one that got it
+        # must hand it back: both leave here now, and the finally below does the handing.
+        self._no_room.set()
+        self._room.set()
         self.ctrl.put(("abort", self.reason))
 
     def finish(self) -> None:
@@ -3763,12 +3953,25 @@ class JitTurn:
         this turn's tap and scratch, so a demote can never outlive the turn that asked for it."""
         step, worker, held = None, None, False
         try:
-            if not self.has_pre.wait(max(1.0, float(self.s["tap_wait_s"]))):
+            if self._claim:
+                # Chapter one of a chapter-cycled answer: the tier comes down at the quiet boundary Step 0 left
+                # behind, before a single word of the chapter is decoded, and the distiller then grows while the
+                # answer is still being written.  A room that never arrived - somebody else drawing, a turn called
+                # off - is answered "no claim": the picture goes the ordinary way and nothing was stepped down.
+                if not self._room.wait(max(1.0, float(self.s["tap_wait_s"]))) or self._no_room.is_set():
+                    self.state = "no claim"
+                    return
+            elif not self.has_pre.wait(max(1.0, float(self.s["tap_wait_s"]))):
                 self.state = "no tap"                  # the prefill left nothing to catch: draw the plain way
                 return
-            step = _l2_demote_turn(self.svc, self.gen, self.job, jit_policy_cfg(self.cfg, self.s), self.cancel)
+            step = _l2_demote_turn(self.svc, self.gen, self.job, jit_policy_cfg(self.cfg, self.s), self.cancel,
+                                   self._promote_mode)
             step.__enter__()
             held = True
+            self._room_taken.set()                     # the room is ours: the chapter may write, and may draw
+            if self._claim and not self.has_pre.wait(max(1.0, float(self.s["tap_wait_s"]))):
+                self.state = "no tap"                  # the chapter left no rows to grow from: ordinary draw
+                return
             keep = jit_resident(jit_config(self.cfg, self.s, self.job))
             if keep:
                 # A background strategy grows its fork after the picture, so this turn hands the worker to the
@@ -3840,6 +4043,9 @@ class JitTurn:
             if worker is not None:
                 worker.close()
             if held:
+                # The room leaves our hands a moment before the tier does, so a request that comes asking for it
+                # cannot be told "we are standing in here" while the promote is already on its way out.
+                self._room_taken.clear()
                 with contextlib.suppress(Exception):
                     step.__exit__(None, None, None)
             jit_sweep_tap(self.tap_dir)

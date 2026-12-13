@@ -185,6 +185,13 @@ The ask is the engine's own `POST /v1/l2/demote`, taken at a quiet token boundar
 asks for), and `timeout_s` is how long each of the two moves may wait. Where no second tier is running - a build
 without `--l2-bank-mib`, an engine that is down - it warns and draws with what is free anyway.
 
+The room a demote made is that draw's until it hands the room back: while one draw's demote is live,
+`POST /v1/l2/promote` from any **other** voice is answered **503** with the reason, before the engine is asked, and
+the banks come home only from the hand-back that draw makes itself (its `finally:`, or the turn's lease release).
+That is what keeps a synthesis worker's own tidy-up - the walk that gave the card to the picture and is now on its
+way out - from pouring the tier back onto a card a picture is rendering on. `"force": true` is the operator's way
+past it, for a tier that will not come home on its own.
+
 Each image runs its own `sd-cli` process, so no image memory stays on the GPU between images. Loading the three files
 takes a few seconds per image from the page cache.
 
@@ -232,6 +239,8 @@ A turn goes like this, with `"auto_image": true` on a chat request and `"backend
    VAE drawn without ever loading CLIP. `draw: false`, a client that hung up, or a failure sends `abort` instead.
    Every way out ends in a `finally:` that hands the card back with `POST /v1/l2/promote`, retried - one
    demote-promote round trip per turn, the chat answering the whole time.
+   A background walk that let go of the card because this picture arrived (`cutoff_reason=render_arrived`) asks for
+   nothing on its way out: the room belongs to the draw, and only the draw's own hand-back moves the banks (above).
 
 A state directory nobody grew yet has no teacher pairs to learn from, so the turn first asks the model for six
 drawing prompts of its own - one token of answer, sent after the card is taken, never in the middle of a move -
