@@ -8157,7 +8157,7 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
     index, chunks, delivered = 1, first, False
     while True:
         state: dict = {}                     # whether THIS chapter saw its finish_reason, nothing else
-        turn.arm_chapter_markers()           # one chapter, one picture: the ceiling closes to this chapter's slot
+        armed = turn.arm_chapter_markers()   # one chapter, one picture, and whether this turn can still earn one
         if index == 1:
             # the first chapter is asked the same way as every later one, so it stops at its own end instead of
             # answering the whole story; an ask that could not be made leaves the chunks the request carried
@@ -8184,8 +8184,22 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
                 time.sleep(CHAPTER_POLL_S)   # ... and the next chapter has not been asked yet, so nothing waits
             turn.hand_room_back()
             chapter_note(gen, index, total, "promote_empty", turn.encoder_skipped)
-        if delivered or index >= total or not drew or turn._gone() or turn._stop.is_set():
-            break                            # the answer ended, out of chapters, or a chapter drew no picture
+        if delivered or index >= total or turn._gone() or turn._stop.is_set():
+            break                            # the answer ended, out of chapters, or the reader walked away
+        if not drew and (not armed or not state.get("ended")):
+            # A chapter that wrote no marker used to end the whole story.  On the live box that cost a book: chapter
+            # three of four decoded 1,002 tokens, ended its own turn cleanly (finish_reason "stop", no truncation),
+            # and simply chose not to bracket a scene - so a request with two chapters and two slots still left
+            # stopped at two pictures.  The ask was never the problem, so the loop no longer treats one quiet
+            # chapter as the last word: it asks the next one, which it had already budgeted for.  A chapter cut off
+            # by its own token cap counts as ended (_chapter_pass reads any finish_reason, "length" included) and is
+            # asked after as well: the next chapter gets a fresh cap, and the story still cannot spend more than the
+            # max_tokens the client gave it, because every chapter is asked with one chapter's budget and the loop
+            # asks at most `total` of them.  Two ways out stay final - a ceiling with no room left in it (nothing
+            # for a later chapter to write towards), and a pass whose chunks never reached any finish_reason at all
+            # (serve/server.py _chapter_pass leaves state["ended"] false), where asking again would only run the
+            # same dead stream a second time.
+            break
         nxt = chapter_ask(index + 1)         # the next chapter, asked on top of the chapters already written
         if nxt is None:
             break                            # the ask failed: what is written is a whole answer, do not fail it
@@ -8426,7 +8440,7 @@ class InlinePictureTurn:
         a second time - a second lease would step the tier back up under its own picture."""
         return self.jit is not None and self.jit.holds_room()
 
-    def arm_chapter_markers(self) -> None:
+    def arm_chapter_markers(self) -> bool:
         """One chapter, one picture: tighten the marker reader to this chapter's own slot before it is written.
 
         The reader counts markers across the whole turn (serve/images.py InlineMarkers), so a model that answers
@@ -8438,10 +8452,14 @@ class InlinePictureTurn:
         from the slots they earned: a marker that was dropped for going too far still counts there, and a chapter
         whose model wrote two scenes would otherwise lose the slot of every chapter after it.  The request's own
         ceiling still binds - once its slots are all filled, nothing further is accepted.  Non-chapter turns keep
-        the ceiling of the whole request, which is what they were always run with."""
+        the ceiling of the whole request, which is what they were always run with.
+        Answers whether this turn can still earn a picture at all: chapter_chunks reads it before asking
+        for the next chapter, because a story whose ceiling is already full has nothing left for a later
+        chapter to write towards, and should end there rather than spend another decode on it."""
         if self.chapter:
             room = self.marker_limit_total - self.slots
             self.markers.limit = self.markers.found + (1 if room > 0 else 0)
+        return self.marker_limit_total - self.slots > 0
 
     def watch(self, chunk):
         """One chunk of the answer, and the frames to write beside it.  The marker is taken out of the words the
@@ -9020,6 +9038,8 @@ def make_handler(svc: Service):
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
         jit_turn = None                                     # this request's synthesis turn, if one was armed
         jit_engine = None                                   # the engine its tap hook hangs on
+        jit_tap = None                                      # the folder its hidden states (and every chapter's) land in
+        jit_cancel = None                                   # the event whose tap= words still name that folder
         inline_turn = None                                  # this request's inline pictures, if it asked for any
 
         def log_message(self, fmt, *args):
@@ -10563,11 +10583,21 @@ def make_handler(svc: Service):
                 # on the prefill exactly as it always did, and hands the room back the way it found it.
                 ceiling = images_api.inline_limit(options)
                 claim = ceiling > 1 and images_api.chapter_cycle(options, True, ceiling)
+                # The folder belongs to the request, not to this turn.  A chapter-cycled answer asks every chapter
+                # through the same cancel event (chapter_chunks), and tap_suffix reads that event afresh for each
+                # request line, so chapters two, three and four keep re-arming the engine with the words this one
+                # line put on it.  The turn that grew beside chapter one is long gone by then - it ends with its own
+                # picture - so a folder it swept on the way out left every later chapter asking for a flush into a
+                # directory that was already gone.  Handed over here, it lives exactly as long as the request that
+                # keeps naming it, and _jit_finish below is the only thing that sweeps it.
+                self.jit_tap = images_api.jit_tap_dir(gen)
                 turn = images_api.JitTurn(gen, svc, gen.cfg, gen.jit, job, cancel, self._base_url(),
-                                          claim, images_api.JIT_PROMOTE_EMPTY if claim else "")
+                                          claim, images_api.JIT_PROMOTE_EMPTY if claim else "",
+                                          tap_dir=self.jit_tap)
                 cancel._strata_tap = str(turn.tap_dir)
                 cancel._strata_cold = int(gen.jit["cold"])
                 cancel._strata_taplayer = gen.jit["taplayer"]
+                self.jit_cancel = cancel
                 eng = svc.engine
                 eng.tap_hooks.append(turn.tap)
                 self.jit_turn, self.jit_engine = turn, eng
@@ -10578,16 +10608,27 @@ def make_handler(svc: Service):
         def _jit_finish(self) -> None:
             """The request's own finally for a synthesis turn: unhook its tap and hand the L2 tier back.  It runs for
             every way a request can end - answered, refused, cancelled, a client that hung up mid-stream, an internal
-            error - so the spare card can never be left stepped down by a turn nobody is waiting for any more."""
+            error - so the spare card can never be left stepped down by a turn nobody is waiting for any more.  It is
+            also the moment the tap folder goes: the request held it open on purpose, for every chapter ask it made,
+            and nothing else outlives this request to write into it."""
             turn, eng = self.jit_turn, self.jit_engine
-            if turn is None:
-                return
+            where, cancel, self.jit_tap, self.jit_cancel = self.jit_tap, self.jit_cancel, None, None
             self.jit_turn = self.jit_engine = None
+            if turn is not None:
+                with contextlib.suppress(Exception):
+                    turn.finish()
+                if eng is not None:
+                    with contextlib.suppress(ValueError):
+                        eng.tap_hooks.remove(turn.tap)
+            if where is None:
+                return
+            # The words first, then the folder: a tap= that outlives the directory it names is exactly what the live
+            # box printed as "h_pre-10.npy.tmp-...: No such file or directory", once per block of hidden states.
+            # Whatever is left of this request (a verdict ask, a tool round) may still build a line off this event.
             with contextlib.suppress(Exception):
-                turn.finish()
-            if eng is not None:
-                with contextlib.suppress(ValueError):
-                    eng.tap_hooks.remove(turn.tap)
+                if getattr(cancel, "_strata_tap", None) == str(where):
+                    cancel._strata_tap = None
+            images_api.jit_sweep_tap(where)
 
         def _write_inline(self, frames=None) -> None:
             """The inline picture frames that are ready, on this connection now.  Nothing waits unless the caller

@@ -656,6 +656,74 @@ class ChaptersOverHttp(unittest.TestCase):
         self.assertEqual([t["which"] for t in self.tier], ["demote", "promote"])
         self.assertNotIn("mode", self.tier[-1]["kwargs"])                      # no chapter ever borrowed a room
 
+    def test_a_quiet_chapter_does_not_end_a_story_that_still_owes_pictures(self):
+        """The live box lost a book this way: chapter 3 of 4 decoded 1,002 tokens, ended its own turn cleanly
+        (finish_reason "stop", no truncation - its block right after the chapter note reads "done: 1002 tokens in
+        35 s ... (stop, cancel=False)"), and simply chose not to bracket a scene.  The loop read "this chapter drew
+        no picture" as "the story is over", so a request with two chapters and two slots still open stopped at two
+        pictures (verify_c46_20261214_021459: its chapter log ends at "chapter=3/4 phase=write", and its pictures
+        are chapter_0 and chapter_1).  The ask was never the problem, so one quiet chapter is now skipped, not
+        fatal.
+        """
+        self.build([OUTLINE, CH_ONE, ONE_CHAPTER, CH_TWO])
+        port = self.serve_it()
+        body = asked(auto_image=True, stream=True, max_tokens=400,
+                     image_options={"max_images": 3, "seed": 5, "response_format": "b64_json",
+                                    "chapter_cycle": True})
+        stream = LiveStream(port, body)
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.drain()[-1], "data: [DONE]")
+        payloads = stream.payloads()
+        words = words_in(payloads)
+        self.assertIn("The keeper lit the lamp and said nothing more.", words)   # the quiet chapter, still read
+        self.assertIn("Chapter two.  Inside, the lamp burned low.", words)       # ... and the chapter after it
+        self.assertEqual([s["slot"] for s in slots_in(payloads)], [0, 1], payloads)
+        pics = pictures_in(payloads)
+        self.assertEqual([p["slot"] for p in pics], [0, 1], pics)                # the skipped slot was never faked
+        self.assertEqual([d["prompt"] for d in self.draws], [SCENE_ONE, SCENE_TWO], self.draws)
+        closings = [c for c in payloads if c.get("choices") and c["choices"][0].get("finish_reason")]
+        self.assertEqual(len(closings), 1, closings)                             # still ONE answer to the client
+        self.assertEqual(self.engine.calls, 4, "a plan and three chapters, not a plan and two")
+        # the chapter log: no render and no promote_empty for the chapter that promised nothing
+        self.assertEqual(self.phases(self.said), ["jit: chapter=1/3 phase=outline", "jit: chapter=1/3 phase=write",
+                                                  "jit: chapter=1/3 phase=render",
+                                                  "jit: chapter=1/3 phase=promote_empty",
+                                                  "jit: chapter=2/3 phase=write", "jit: chapter=3/3 phase=write",
+                                                  "jit: chapter=3/3 phase=render",
+                                                  "jit: chapter=3/3 phase=promote_empty"], self.said)
+        # the tier moved once per chapter that drew: the quiet one borrowed no room and handed nothing back
+        self.assertEqual([t["which"] for t in self.tier], ["demote", "promote", "demote", "promote"], self.tier)
+        self.assertTrue(self.settle(2), self.tier)
+        self.assertIsNone(self.svc.gpu_lease)
+
+    def test_a_chapter_cut_off_at_its_own_token_cap_is_not_the_last_chapter(self):
+        """The cap is a chapter's own, not the story's: chapter one here is handed 64 tokens for a 71 token script,
+        so it stops mid-sentence ("length") and writes no marker.  That is one quiet chapter, and a quiet chapter
+        no longer ends the book - chapter two is asked with a fresh cap, and the answer still closes exactly once
+        with no picture, which is what the one-picture verdict afterwards is for.  Nothing extra is spent: every
+        chapter is asked with one chapter's budget (serve/server.py: max(64, max_new // chapters)) and the loop
+        asks at most `chapters` of them, so the whole story cannot outrun the client's max_tokens."""
+        self.build([OUTLINE, ONE_CHAPTER])
+        port = self.serve_it()
+        body = asked(auto_image=True, stream=True, max_tokens=100,
+                     image_options={"max_images": 2, "seed": 5, "response_format": "b64_json",
+                                    "chapter_cycle": True})
+        stream = LiveStream(port, body)
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.drain()[-1], "data: [DONE]")
+        payloads = stream.payloads()
+        words = words_in(payloads)
+        self.assertIn("The keeper lit the lamp", words)
+        self.assertNotIn("said nothing more.", words, "no chapter was cut off, so this pins nothing")
+        self.assertEqual([p["slot"] for p in slots_in(payloads)], [])
+        closings = [c for c in payloads if c.get("choices") and c["choices"][0].get("finish_reason")]
+        self.assertEqual(len(closings), 1, closings)                             # one answer, one end
+        # the plan, then BOTH chapters (each cut at 64), then the single-picture verdict a markerless turn owes
+        self.assertEqual(self.engine.calls, 4, [p[-1].get("content") for p in self.prompts if p])
+        self.assertEqual([t["which"] for t in self.tier], ["demote", "promote"], self.tier)
+        self.assertNotIn("mode", self.tier[-1]["kwargs"])                        # no chapter ever borrowed a room
+        self.assertIsNone(self.svc.gpu_lease)
+
     def test_a_reader_that_walks_away_mid_picture_hands_the_room_back_once(self):
         self.build([OUTLINE, CH_ONE, CH_TWO])
         gate = threading.Event()

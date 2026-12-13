@@ -188,10 +188,15 @@ class Core {
     // currently hold an arena seat: only those can be a victim, so the seat hunt costs one pass over the residents
     // instead of one over every (layer, expert) the model has. Passing null falls back to scanning all of them,
     // which is what the host-only test does.
+    // `parked` optionally names the entries a bank lease is answering from its own RAM right now (one bit per
+    // entry, see l2_banks.hpp): those come back on demand from the lease that parked them, so naming them as a
+    // newcomer would only spend a page-locked row on an expert that is about to be handed its arena seat anyway.
+    // Null, or a bitmap with every bit clear, is the run that never demoted a bank: nothing here changes.
     void select(int round, const long long* at, const int* cls, const unsigned char* l1, int room,
-                const int* scan, size_t scan_n, std::vector<Pair>& out) {
+                const int* scan, size_t scan_n, std::vector<Pair>& out,
+                const std::atomic<unsigned long long>* parked = nullptr, int parked_words = 0) {
         if (room <= 0 || !at || !cls || !l1) return;
-        prune(round, at, cls, l1);
+        prune(round, at, cls, l1, parked, parked_words);
         if (cand_.empty()) return;
         // Seat and newcomer must share a shape, so only the classes some candidate belongs to are worth scanning
         int top = -1;
@@ -322,12 +327,23 @@ class Core {
 
     // stale candidates come off here: a resident, an in-flight entry, a shape nobody can pair, a first-tier holder and
     // anything whose decayed heat has fallen under a quarter of the bar all stop being interesting
-    void prune(int round, const long long* at, const int* cls, const unsigned char* l1) {
+    // Is entry i parked - answered from the bank lease's own held RAM? Such an entry's host bytes belong to that
+    // lease, which is free to release them the moment the row lands back in the arena, so they must not be taken
+    // on as a newcomer: a ledger row that names memory somebody else owns ends up lending bytes it cannot keep.
+    // A victim needs no such test, because the seat hunt already insists on at[i] >= 0 and a parked entry has -1.
+    static bool parked_row(const std::atomic<unsigned long long>* parked, int words, size_t i) {
+        if (!parked || words <= 0 || i >= (size_t) words * 64) return false;
+        return (parked[i >> 6].load(std::memory_order_acquire) & (1ULL << (i & 63))) != 0;
+    }
+
+    void prune(int round, const long long* at, const int* cls, const unsigned char* l1,
+               const std::atomic<unsigned long long>* parked = nullptr, int parked_words = 0) {
         const double floor_h = c_.min_heat * 0.25;
         size_t w = 0;
         for (size_t j = 0; j < cand_.size(); ++j) {
             const size_t i = cand_[j];
-            if (at[i] >= 0 || (flags_[i] & kBusy) || cls[i] < 0 || (l1 && l1[i]) || hot(i, round) < floor_h) {
+            if (at[i] >= 0 || (flags_[i] & kBusy) || cls[i] < 0 || (l1 && l1[i]) || hot(i, round) < floor_h ||
+                parked_row(parked, parked_words, i)) {
                 flags_[i] &= ~kCand;
                 continue;
             }
@@ -571,8 +587,15 @@ RowBytes vacated_row(Ptr gu, Ptr dn, size_t gs, size_t ds) {
 // exactly once, so a commit neither grows the pool by one entry each time nor lends a row two experts still hold.
 // False means the hand-over could not be described at all; the caller stops the policy for the run rather than
 // guess at it, because a row nobody can name is a row nobody may lend again.
+// `lease_holds_scratch` says the bytes being handed back belong to the bank lease rather than to this ledger: the
+// newcomer lived in RAM the demote borrowed for exactly that row, and the lease gives it back on its own when the
+// row comes home. Naming those bytes here would add a ledger row for memory that is about to be released, and the
+// next demote reuses the same address - which is how a committed trade ends up unable to name what it handed back.
+// Nothing is released and nothing is added: the staged row stays the victim's home, which is all a commit asks of
+// the hand-over. A parked newcomer is normally filtered out of select() before it gets here; this is the second
+// door, and it is the one that keeps an older bitmap (or a row parked between select and commit) from being fatal.
 template <class G, class Ptr>
-bool hand_back_land(G& g, int t, int i, Ptr raw, Ptr cdev, size_t cap, int cls) {
+bool hand_back_land(G& g, int t, int i, Ptr raw, Ptr cdev, size_t cap, int cls, bool lease_holds_scratch = false) {
     if (t < 0 || (size_t) t >= g.land.size() || i < 0 || (size_t) i >= g.land[(size_t) t].size()) return false;
     if (!raw || !cdev || cap == 0) return false;
     const int own = land_owner(g, t, (const void*) raw);
@@ -587,6 +610,7 @@ bool hand_back_land(G& g, int t, int i, Ptr raw, Ptr cdev, size_t cap, int cls) 
         g.free_land[(size_t) t].push_back(own);
         return true;
     }
+    if (lease_holds_scratch) return true;    // somebody else owns these bytes: nothing to lend, nothing to name
     auto spare = g.land[(size_t) t][(size_t) i];                   // an entry of this card's shape, a new address
     spare.raw = raw;
     spare.cdev = cdev;

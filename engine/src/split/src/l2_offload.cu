@@ -1623,9 +1623,12 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
                     const char* hg = mv[i].old_host[(size_t) t * 8 + 4];
                     const size_t gs = gs_of(pe, t), ds = ds_of(pe, t);
                     const RowBytes rb = vacated_row(hg, mv[i].old_host[(size_t) t * 8 + 5], gs, ds);
+                    // While the bank lease still answers this newcomer from L3, the bytes it vacated are the lease's
+                    // own held RAM, not one of this ledger's page-locked rows: the lease releases them the moment the
+                    // row is home, so naming them would put a lendable row over memory that is about to go away.
                     if (!hand_back_land(g, t, pe.land[(size_t) t], const_cast<char*>(hg),
                                         const_cast<char*>(mv[i].old_dev[(size_t) t * 8 + 4]), rb.cap,
-                                        rb.whole ? pe.cls : -1))
+                                        rb.whole ? pe.cls : -1, banks::holds_row(pe.ni)))
                         unnamed = true;
                 }
             } else if (c.dropped) {
@@ -1775,10 +1778,11 @@ void boundary(Model& m) {
     // and it must not be a bulk restore either, so the rows walk back in on the tier's own schedule, hottest first,
     // a bounded handful per boundary. With nothing parked this answers 0 at its first branch: a run that never
     // demoted pays one atomic read and changes nothing at all.
+    long long filled = 0;
     if (banks::rows_out() > 0) {
         static const long long rows_cap = refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
         static const long long mib_cap = refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
-        if (rows_cap > 0 && mib_cap > 0) banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
+        if (rows_cap > 0 && mib_cap > 0) filled = banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
     }
     if (!live_now) return;
 
@@ -1792,10 +1796,16 @@ void boundary(Model& m) {
     }
 
     const int room = (int) g.free_fr.size();
-    if (room > 0) {
+    // Empty seats go first. A trade moves a resident out into page-locked RAM to make room for a newcomer, so while
+    // this boundary just landed a parked row *and* the lease still says mapped arena is waiting unclaimed, the seat
+    // is worth more than the swap: fill it, and take the trade next round. The order is self-limiting, not a stall -
+    // a refill that lands nothing (no RAM ready, a lease crossing, the cap reached) reports 0 and trading resumes,
+    // and once the seats are gone seats_free() says so and nothing is held back any more.
+    if (room > 0 && !(filled > 0 && banks::seats_free() > 0)) {
         std::vector<Pair> pick;
         g.core.select((int) g.round, c.at.data(), g.cls.data(), g.l1.data(), room,
-                      g.scan_n ? g.scan.data() : nullptr, g.scan_n, pick);
+                      g.scan_n ? g.scan.data() : nullptr, g.scan_n, pick, banks::parked_bits(),
+                      banks::parked_words());
         stage(m, c, g, pick);
     }
     if (g.diag.rounds % kReportEvery == 0) report(g, nullptr);

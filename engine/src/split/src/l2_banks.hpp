@@ -19,6 +19,7 @@
 //  did not ask for banks.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <string>
 
@@ -50,6 +51,27 @@ long long rows_out();
 // answering. They may trade now; they must skip the spans this answers no to (span_live), and a seat inside a bank
 // that is out is masked out of the placement table before either policy looks at it.
 bool any_down();
+
+// Is entry i one of the rows this lease still answers from L3 (parked)? Lock-free, exactly like any_down(): a
+// decode boundary holds the table mutex and may never take this lease's. The point policy asks it about a
+// newcomer, because a parked expert's host entry names this lease's pageable scratch - and a page-locked row
+// ledger that adopts scratch as a lendable row ends up lending memory the lease is free to release. False with
+// the knob off, and false for every row nobody ever demoted, so a run that never borrowed a bank is unchanged.
+bool holds_row(int i);
+
+// The parked rows as a bitmap, for a policy that would otherwise ask holds_row() once per entry: word w holds
+// entries 64w .. 64w+63, a bit set while this lease answers that entry from L3. The width is fixed at build time
+// (every entry the arena can name), so it never changes under a reader; every bit is 0 until something was
+// demoted, which is what lets a caller hand the words to q2::Core::select on every run and change nothing on the
+// runs that have no banks. Published under this lease's mutex, read with acquire.
+int parked_words();
+const std::atomic<unsigned long long>* parked_bits();
+
+// How many parked rows sit on banks that are mapped again: the empty seats a promote in "empty" mode leaves,
+// derived from the same walk status() uses for free_slots so the two can never disagree. Lock-free for the same
+// reason as above, and the number a boundary reads when it decides whether the next bounded fill comes before
+// this round's trade. 0 until a demote has parked something that came back on mapped memory.
+long long seats_free();
 
 // May a kernel or a copy engine touch the arena span [off, off+bytes) right now? Every bank it crosses has to be
 // mapped. With the knob off, or with nothing handed back, this always says yes - the run that never called demote

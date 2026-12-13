@@ -559,6 +559,11 @@ struct Victim {
 // them, well inside this; a tier wider than the ledger answers any_down() the conservative way (see ledger_wide).
 constexpr int BANK_WORDS = 4;
 
+// How many words the parked-row ledger needs: entry i lives in word i/64, and the arena names NL * NEXP entries,
+// so this is exact rather than a guess with a fallback. A few KiB of statics, walked only when a bank moves.
+constexpr int PARK_WORDS = (NL * NEXP + 63) / 64;
+static_assert(PARK_WORDS * 64 >= NL * NEXP, "the parked-row ledger has to name every entry the arena can hold");
+
 // one lease's whole state. A demote and a promote cannot overlap each other, and neither can run while the caller is
 // measuring the card, so one mutex covers the lot: the calls are rare (a program borrowing the card) and the LLM
 // never takes this lock at all.
@@ -588,6 +593,16 @@ struct G {
     std::atomic<int> n_banks{0};
     std::atomic<bool> ledger_wide{false};   // more banks than the ledger can name: any_down() answers yes
     std::atomic<unsigned long long> resident[BANK_WORDS]{};
+    // The parked rows the same way, for the policies that decide *who* trades and may not take this lease's mutex:
+    // bit i is set while this lease answers entry i from L3, and `seats_free` counts the parked rows whose banks are
+    // mapped again (the empty seats a promote in "empty" mode leaves). Derived from `out` under s.mu, so the two
+    // can never drift apart, and read with no lock at all on a path that decides what the next token reads.
+    std::atomic<unsigned long long> parked[PARK_WORDS]{};
+    std::atomic<long long> seats_free{0};
+    // What the words above said the last time they were published. Guarded by s.mu like `out` itself, and the
+    // reason a publish writes only the words that changed: a reader that never takes this mutex then sees each
+    // word whole - never a cleared bitmap with the bits still to come.
+    unsigned long long park_pub[PARK_WORDS]{};
 };
 
 G& g() {
@@ -613,6 +628,37 @@ void publish_ledger(G& s) {
     s.bank_bytes_at.store((unsigned long long) s.bank_bytes, std::memory_order_release);
 }
 
+// Are the banks under this parked row mapped again? One answer for the two places that count empty seats - the
+// status() the API reports and the no-lock ledger the traders read - so a boundary's idea of "there is a seat
+// waiting" is exactly the number the operator sees. Called under s.mu.
+bool row_banks_up(const G& s, const Victim& v) {
+    for (int id : banks_of(s.banks, v.off, v.bytes))
+        if (!s.banks[(size_t) id].resident) return false;
+    return true;
+}
+
+// Rebuild the parked-row ledger from the parked list: one bit per row still answered from L3, plus the count of
+// parked rows whose banks are mapped again. Words are written whole and only when they changed, so a reader that
+// takes no lock can never see the bitmap half-cleared; a bit one publish behind costs one skipped candidate,
+// which is the safe side of the mistake. A handful of stores and one walk per demote, promote or bounded fill -
+// never per token.
+void publish_park(G& s) {
+    unsigned long long next[PARK_WORDS]{};
+    long long seats = 0;
+    for (const Victim& v : s.out) {
+        if (v.i >= 0 && v.i < NL * NEXP) next[(size_t) v.i >> 6] |= 1ULL << (v.i & 63);
+        if (row_banks_up(s, v)) ++seats;
+    }
+    for (int w = 0; w < PARK_WORDS; ++w)
+        if (next[w] != s.park_pub[w]) {
+            s.parked[w].store(next[w], std::memory_order_release);
+            s.park_pub[w] = next[w];
+        }
+    // the count goes last, so a boundary that reads seats_free() and then the words reads a bitmap at least as
+    // fresh as the number that made it look
+    s.seats_free.store(seats, std::memory_order_release);
+}
+
 // Is bank id mapped right now? Off the end of the ledger the answer is yes, and the caller has already ruled the
 // wide case out; with no banks at all the arena is one allocation, mapped as it has always been.
 bool ledger_up(const G& s, int id) {
@@ -636,6 +682,9 @@ void recount_rows_out(Model& m) {
             }
         }
     s.rows_out.store(n, std::memory_order_release);
+    // The parked list is what both numbers are built from, so the two ledgers move together: every caller that
+    // recounts the rows has, by now, finished whatever it did to `out`.
+    publish_park(s);
 }
 
 // The arena's untouched tail is the room a card's own demotion would write into (l2_offload.cu:2746 reads
@@ -831,6 +880,27 @@ bool any_down() {
     return false;
 }
 
+// Is entry i parked - answered from L3 while this lease holds its bytes in RAM? Takes no lock, for the same reason
+// as any_down(): the decode boundary that asks already holds the table mutex. Off the end of the arena nobody ever
+// parked anything, and with the knob off every bit is 0, so the run that never borrowed a bank reads only zeroes.
+bool holds_row(int i) {
+    if (i < 0 || i >= NL * NEXP) return false;
+    const G& s = g();
+    return (s.parked[(size_t) i >> 6].load(std::memory_order_acquire) & (1ULL << (i & 63))) != 0;
+}
+
+// The same answer as a bitmap, for a caller that would otherwise ask once per entry. The width is a build-time
+// constant, so the pointer stays valid and the shape never changes under a reader; before the first demote every
+// word is 0, which is why a caller may hand the words over on every run and change nothing on the runs that have
+// no banks.
+int parked_words() { return PARK_WORDS; }
+const std::atomic<unsigned long long>* parked_bits() { return g().parked; }
+
+// How many parked rows are sitting on banks the card handed back: the empty seats a promote in "empty" mode left.
+// No lock, and derived from the same walk status() reports free_slots from, so a boundary's "a seat is waiting" is
+// the number the operator sees.
+long long seats_free() { return g().seats_free.load(std::memory_order_acquire); }
+
 // May a kernel or a copy engine touch [off, off+bytes) right now? Every bank it crosses has to be mapped. The banks
 // are equal-width and side by side (make_banks(), and the reserve() that rounds the arena down to whole banks), so
 // crossing them is two divisions. Off the tier - a wider span than the arena, or no banks - the answer is yes.
@@ -894,18 +964,11 @@ Status status() {
     // whose banks are mapped again. Those last rows are the empty slots - mapped arena memory that owns nobody,
     // which is exactly what a refill or the point policy puts the next hot expert into.
     st.park_rows = (long long) s.out.size();
-    for (const Victim& v : s.out) {
-        bool up = true;
-        for (int id : banks_of(s.banks, v.off, v.bytes))
-            if (!s.banks[(size_t) id].resident) {
-                up = false;
-                break;
-            }
-        if (up) {
+    for (const Victim& v : s.out)
+        if (row_banks_up(s, v)) {
             ++st.free_slots;
             st.free_mib += (long long) (v.bytes / MIB);
         }
-    }
     st.last_demote_ms = s.last_demote_ms;
     st.last_promote_ms = s.last_promote_ms;
     if (s.banks.empty()) st.state = "unavailable";
@@ -982,6 +1045,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     s.bank_bytes = bank;
     s.banks = std::move(banks);
     publish_ledger(s);
+    publish_park(s);
     s.rows_out.store(0, std::memory_order_release);
     return true;
 }
@@ -1025,6 +1089,7 @@ void free_arena(char*& p) {
     s.va_bytes = 0;
     s.bank_bytes = 0;
     publish_ledger(s);   // no banks: the ledger says mapped again, which is what a plain arena is
+    publish_park(s);
     p = nullptr;
 }
 
@@ -1423,6 +1488,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
         }
     }
     publish_ledger(s);   // whatever went back is unmapped from here on, for the traders that never take this lock
+    publish_park(s);
     for (Victim& v : victims) s.ram_held += v.need;
     s.out.insert(s.out.end(), victims.begin(), victims.end());
     std::sort(s.out.begin(), s.out.end(), [](const Victim& a, const Victim& b) { return a.i < b.i; });
@@ -1532,6 +1598,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
         }
     }
     publish_ledger(s);   // the seats are mapped before anybody is allowed to read or fill them
+    publish_park(s);
     o.freed_mib = (long long) (mapped_bytes / MIB);
     if (mapped.empty()) {
         o.free_after_mib = tier_free_mib(c.dev);
@@ -1554,6 +1621,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
                 s.banks[(size_t) id].resident = false;
         }
         publish_ledger(s);
+        publish_park(s);
         o.free_after_mib = tier_free_mib(c.dev);
         o.freed_mib = 0;
         o.why = qwhy + ": the banks went back to the card untouched";

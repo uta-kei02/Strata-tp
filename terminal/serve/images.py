@@ -3159,7 +3159,11 @@ def jit_last_row(log: str) -> dict:
 
 def jit_tap_dir(gen: ImageGen) -> Path:
     """Where a turn's hidden states land: under the images folder, never /tmp.  The engine writes into it, and the
-    turn that made it is the thing that removes it."""
+    thing that still names it is the thing that removes it - which for a chapter-cycled answer is the request, not
+    the turn: every chapter ask re-sends the same tap= words off the request's own cancel event
+    (serve/server.py tap_suffix), so a folder that went away with chapter one's turn left chapters two and three
+    asking the engine to flush hidden states into a directory that had already been swept.  On the live box that
+    read as "h_pre-10.npy.tmp-...: No such file or directory", twice per chapter."""
     return Path(tempfile.mkdtemp(prefix="jit-tap-", dir=str(gen.dir)))
 
 
@@ -3806,7 +3810,7 @@ class JitTurn:
 
     def __init__(self, gen: ImageGen, svc, cfg: dict, s: dict, job: dict,
                  cancel: threading.Event | None = None, base_url: str = "",
-                 claim: bool = False, promote_mode: str = ""):
+                 claim: bool = False, promote_mode: str = "", tap_dir=None):
         self.gen, self.svc, self.cfg, self.s, self.job = gen, svc, cfg, s, job
         # Which file this turn draws from, resolved here, once.  The plain image path resolves it inside run(); a
         # Think-parallel turn never goes through run(), so its worker was handed no checkpoint at all - and xmoe_rw
@@ -3816,7 +3820,14 @@ class JitTurn:
         if not job.get("model_path"):
             gen.pick_model(job)
         self.cancel, self.base_url = cancel, base_url
-        self.tap_dir = jit_tap_dir(gen)
+        # Whose folder the hidden states land in.  Made here when nobody handed one over, and then this turn is the
+        # only thing that ever names it, so this turn's finally sweeps it (below) exactly as it always did.  Handed
+        # over - which only a request does, serve/server.py _jit_arm - means the request owns it: the request keeps
+        # arming the engine with it, chapter after chapter, long after this turn's one picture is drawn, and only
+        # the request's own finally may sweep it.  Sweeping it here anyway is what cost the live run chapters 2 and
+        # 3: the turn ended with its picture, the folder went with it, and the tap words stayed on the cancel event.
+        self.tap_dir = Path(tap_dir) if tap_dir else jit_tap_dir(gen)
+        self._owns_tap = tap_dir is None
         self.work = Path(tempfile.mkdtemp(prefix="jit-", dir=str(gen.dir)))
         self.out = self.work / "out.png"
         self.ctrl: queue.Queue = queue.Queue()
@@ -4048,7 +4059,10 @@ class JitTurn:
                 self._room_taken.clear()
                 with contextlib.suppress(Exception):
                     step.__exit__(None, None, None)
-            jit_sweep_tap(self.tap_dir)
+            if self._owns_tap:
+                # Ours: nothing else can ask the engine for it, so it leaves with us.  A folder the request handed
+                # us stays where it is - the next chapter's words are still on their way to it.
+                jit_sweep_tap(self.tap_dir)
             ImageGen._sweep(self.work)
             self.done.set()
 

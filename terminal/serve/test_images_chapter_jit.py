@@ -61,7 +61,8 @@ from serve.test_images_auto import fake_png                                     
 from serve.test_images_inline_lease import DOWN, UP, Staged                     # noqa: E402
 from serve.test_images_inline_stream import (                                   # noqa: E402
     HEAD, MARK_ONE, MARK_TWO, SCENE_ONE, SCENE_TWO, TAIL, VERDICT, pictures_in, slots_in, words_in)
-from serve.test_images_jit import jit_cfg                                       # noqa: E402
+from serve.test_images_jit import (                                             # noqa: E402
+    CKPT, DIM, GrownEngine, jit_cfg, npy, wait_tier_back)
 from serve.test_l2_tier import BankEngine                                       # noqa: E402
 
 TEMPLATE = ROOT / "serve" / "chat_template.jinja"
@@ -475,6 +476,23 @@ class TheRoomComesBeforeTheFirstWord(unittest.TestCase):
             self.assertEqual(turn.markers.feed(MARK_ONE)[1], [SCENE_ONE])
         self.assertEqual(turn.markers.feed(MARK_TWO)[1], [])
 
+    def test_a_turn_only_promises_another_chapter_while_its_own_ceiling_still_has_room(self):
+        """serve/server.py chapter_chunks asks for the next chapter only while arm_chapter_markers answers True.
+
+        A chapter that wrote no marker used to end the story; it no longer does, and the one case that must still
+        end it is a request whose pictures are all filled - there is nothing left for a later chapter to write
+        towards.  That answer is a return value now, so it is pinned here rather than left to the loop."""
+        turn = watcher(limit=2)
+        self.assertTrue(turn.arm_chapter_markers(), "a story that still owed a picture was told it was over")
+        turn.markers.feed(MARK_ONE)
+        turn.slots = 1                                    # the picture chapter one actually earned
+        self.assertTrue(turn.arm_chapter_markers(), "one picture short of the ceiling, and the loop was told to stop")
+        turn.markers.feed(MARK_TWO)
+        turn.slots = 2                                    # the ceiling the reader set is now full
+        self.assertFalse(turn.arm_chapter_markers(), "a full ceiling was reported as room for another chapter")
+        # a plain turn was never asked to answer this: it has one ceiling and no chapter loop
+        self.assertTrue(watcher(limit=4, chapter=False, chapters=1).arm_chapter_markers())
+
 
 class HttpBox:
     """The POST /v1/chat/completions harness of serve/test_images_chapter_cycle.py, kept private to this file.
@@ -858,3 +876,155 @@ class TheRoomIsLeasedOverHttp(TheRoomIsLeased):
         images_api._l2_step_up(self.svc, self.gen, job, 1.0, 3, images_api.JIT_PROMOTE_EMPTY)
         self.assertEqual(len(self.promotes_asked()), 2, self.engine.asks)
         self.assertEqual(len(self.svc.l2_room), 0)
+
+
+class StrictTapEngine(GrownEngine):
+    """The tier-and-tap mock of serve/test_images_jit.py, except that it refuses a folder that is already gone.
+
+    A live engine flushes its hidden states into the directory the request line named with tap=, and a directory
+    that is gone makes it print "h_pre-10.npy.tmp-...: No such file or directory" and take nothing at all
+    (engine/src/split/src/tap_rules.hpp; the words themselves come from engine/src/split/tools/sfnx.cpp).
+    GrownEngine mkdirs the folder back before writing, so the live box's failure could never show up here: the
+    second chapter's ask simply grew its own folder again and every row looked fine.  This mock records, for each
+    ask that arrived with tap words, the folder it was handed and whether that folder was still there, and leaves
+    rows only when it was - which is what turns "the folder outlived the chapter that made it" into a measurement.
+    """
+
+    def __init__(self, tok, script):
+        super().__init__(tok, script)
+        self.tap_asks: list = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        where = getattr(cancel, "_strata_tap", None)
+        row = None
+        if where and self.can_tap:
+            self.seq += 1
+            tap = Path(where)
+            live = tap.is_dir()
+            self.tap_asks.append({"seq": self.seq, "folder": tap.name, "live": live})
+            if live:
+                npy(tap / f"h_pre-{self.seq}.npy", 16)
+                self._tap_route(f"TAP {self.seq} pre={tap / f'h_pre-{self.seq}.npy'} pre_rows=16 dim={DIM} "
+                                f"layer=31 cold=3:12,7:900")
+                row = self.seq
+        got = list(self.reply.generate(ids, max_new, sampling, cancel, embeddings))
+        for i, tok in enumerate(got):
+            if row is not None and i == len(got) - 1:
+                npy(Path(where) / f"h_post-{row}.npy", 1)
+                self._tap_route(f"TAP {row} post={Path(where) / f'h_post-{row}.npy'} rows=1 dim={DIM} layer=31")
+            yield tok
+
+
+@mock.patch.object(images_api, "sd_cli_args", fake_args)
+class TheTapFolderOutlivesTheChapterThatMadeIt(unittest.TestCase):
+    """Bug 5, read off the same 8002 run: chapters two and three asked the engine to flush into a folder that
+    chapter one's synthesis turn had already swept, so neither of them ever got a hidden state back.
+
+    The folder is put on the request's own cancel event (serve/server.py _jit_arm), and serve/server.py
+    tap_suffix reads that event afresh for every request line - so serve/server.py chapter_chunks, which asks each
+    chapter through the same event, keeps re-arming the engine with the words chapter one's line put there.  The
+    turn that grew beside chapter one ends with chapter one's picture, and until now its finally swept the folder
+    with it: engine_8002.log then printed the same missing file twice per chapter, for the one directory
+    served/jit-tap-dyf8s0u_, at seq 10 and again at seq 14.  The request owns the folder now and serve/server.py
+    _jit_finish is the only thing that sweeps it, which is what this measures: every ask gets a live folder, all
+    the chapters' rows sit in ONE directory, that directory is swept exactly once, and after it nothing named
+    jit-tap-* is left behind.  The drawer is stood in for (serve/images.py JitWorker) so the whole thing runs on
+    the CPU, and chapter two's ordinary draw is stood in for as well - this test is about a folder, not a GPU."""
+
+    ASK = {"backend": images_api.JIT_RUNNER, "model": CKPT, "seed": 7, "max_images": 2, "steps": 4,
+           "response_format": "b64_json"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.httpd = None
+        self.ordinary = DrawStandIn()
+        patcher = mock.patch.object(server_api, "strata_image_for", self.ordinary)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+    def watch_sweeps(self) -> list:
+        """Every tap folder removed while the request ran, with the rows still inside it at that moment.  Both
+        halves ask for the module global (serve/server.py _jit_finish and serve/images.py JitTurn._run), so one
+        wrapper sees whichever of them decided the folder had had its turn."""
+        real, seen = images_api.jit_sweep_tap, []
+
+        def peek(where):
+            folder = Path(where)
+            rows = sorted(p.name for p in folder.glob("h_*.npy")) if folder.is_dir() else []
+            seen.append({"folder": folder.name, "rows": rows})
+            return real(where)
+
+        images_api.jit_sweep_tap = peek
+        self.addCleanup(setattr, images_api, "jit_sweep_tap", real)
+        return seen
+
+    def build(self):
+        cfg = jit_cfg(self.d)
+        cfg["xmoe_rw_bootstrap_prompts"] = []     # no vocabulary ask: this test is about one folder's lifetime
+        self.engine = StrictTapEngine(ByteTokenizer(), [OUTLINE, CH_ONE, CH_TWO])
+        self.engine.loaded = True                 # Service only moves the tier of an engine it believes is answering
+        self.svc = Service(self.engine, getattr(self.engine, "tok", None) or ByteTokenizer(), ChatTemplate(TEMPLATE))
+        self.svc.images = images_api.ImageGen(cfg)
+        pipe = PipeStandIn()
+        patcher = mock.patch.object(images_api, "JitWorker", lambda *a, **kw: pipe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.swept = self.watch_sweeps()
+        self.httpd = serve(self.svc, port=0)
+        return self.svc
+
+    def stream(self, body):
+        """One streamed answer, read whole: its frames as json, and the last frame on the wire."""
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=120)
+        try:
+            c.request("POST", CHAT, json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw, status = r.read(), r.status
+        finally:
+            c.close()
+        self.assertEqual(status, 200, raw[:400])
+        frames = [f for f in raw.decode().split("\n\n") if f]
+        payloads = [f.partition("data: ")[2] for f in frames if f.startswith("data: ")]
+        return ([json.loads(p) for p in payloads if p.strip() != "[DONE]"], frames[-1])
+
+    def test_every_chapter_of_an_answer_is_still_handed_the_folder_the_first_one_opened(self):
+        self.build()
+        payloads, last = self.stream(asked(auto_image=True, stream=True, max_tokens=400,
+                                           image_options=dict(self.ASK)))
+        self.assertEqual(last, "data: [DONE]")
+        # the story itself came through: two chapters, two slots, chapter one's picture from the expert that
+        # already held the room and chapter two's from the card, which is how it was before this fix as well
+        self.assertEqual([s["slot"] for s in slots_in(payloads)], [0, 1], payloads)
+        pictures = pictures_in(payloads)
+        self.assertEqual(len(pictures), 2, pictures)
+        self.assertIs(True, pictures[0].get("encoder_skipped"), pictures[0])
+        self.assertEqual([c["args"][2] for c in self.ordinary.calls], [SCENE_TWO], self.ordinary.calls)
+        self.assertEqual(self.engine.calls, 3, "Step 0 plus one ask per chapter, and nothing else")
+        # ... and what the live box lost: the tap folder every one of those asks was handed
+        asks = self.engine.tap_asks
+        self.assertGreaterEqual(len(asks), 2, f"only the first chapter was ever armed with a tap: {asks}")
+        self.assertEqual([a for a in asks if not a["live"]], [],
+                         f"a chapter asked the engine to flush into a folder that had already been swept: {asks}")
+        folders = {a["folder"] for a in asks}
+        self.assertEqual(len(folders), 1, f"one request grew more than one tap folder: {asks}")
+        swept = [s for s in self.swept if s["folder"] in folders]
+        self.assertEqual(len(swept), 1, f"the tap folder was swept more than once: {self.swept}")
+        rows = sorted(r for r in swept[0]["rows"] if r.startswith("h_pre-"))
+        self.assertGreaterEqual(len(rows), 2,
+                                f"the folder left with chapter one's rows, and the later chapters wrote nothing: "
+                                f"{swept}")
+        self.assertEqual([s["folder"] for s in self.swept], [swept[0]["folder"]] * len(self.swept), self.swept)
+        wait_tier_back(self.engine)
+        # nothing of this request outlives it: no folder, and no row inside one
+        store = Path(self.svc.images.dir)
+        self.assertTrue(wait_for(lambda: not list(store.glob("jit-tap-*")), 10.0),
+                        f"a tap folder outlived its own request: {sorted(p.name for p in store.iterdir())}")
