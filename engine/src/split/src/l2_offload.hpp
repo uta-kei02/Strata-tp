@@ -181,6 +181,14 @@ void note_miss(int layer, const int* ids, int n);
 // window's streams have been synchronized and nothing is in flight; anything else and it defers to the next one.
 void boundary(Model& m);
 
+// The heat of one index row (layer * NEXP + expert), read without taking this policy's lock. Somebody outside
+// the policy has to rank candidates and must never wait on a boundary for the answer: the seats a bank hand-back
+// left empty are filled by the lease's own thread, which cannot take the policy lock without inverting the
+// lease -> bank table order. The answer may be a round old, which is what an ordering hint is allowed to be, and
+// it decays nothing. A negative answer means this run has no heat for that row at all - not armed, switched off,
+// or out of range - so the caller sorts it last. What the bytes may hold is decided by the bank ledger, never here.
+double heat_hint(size_t i);
+
 // a prefill is about to read the arena on its own terms: drop everything that has not committed (nothing was
 // written, so the placement is untouched) and keep the policy quiet until the pass is over.
 void prefill_begin();
@@ -203,8 +211,11 @@ void drain_for_banks();
 void banks_lease_begin();
 void banks_lease_end();
 
-// true while a lease is held or any bank is out. The decode path never calls it; the two traders and the prompt
-// path do.
+// true while a lease is held - while the bank table itself is moving. The decode path never calls it; the two
+// traders and the prompt path do. Rows still answering from L3 (rows_out() non-zero) are NOT part of this answer:
+// that is the normal state of a tier that lent part of its card and kept serving from the rest, and a trader that
+// stopped for it would freeze for every hour a borrower held a bank. Each trader asks the ledger about the seats it
+// actually lands on (l2_banks' span_live) instead, which is the part that could really be unmapped.
 bool banks_lease_held();
 
 // the lease as a scope guard, so every return path - including a refusal partway through a hand-back - hands the
@@ -215,6 +226,17 @@ struct BanksLease {
     BanksLease(const BanksLease&) = delete;
     BanksLease& operator=(const BanksLease&) = delete;
 };
+
+// Lane 1 of the three the tier runs at once: the L2 hit maths themselves - l2_dec's decode round, l2_pf's prompt
+// tier work - share the card with a borrower's render or distillation kernels. FNX_L2_HIT_PRIORITY names the queue
+// they ask for: "high" (unset, the greatest priority the driver will give), "default" (the plain non-blocking queue,
+// exactly the one every one of these lanes had before this existed), or "low". Priority is a hint and never a
+// contract: a driver with no range, a range with no width, a request it refuses and a name this parser cannot read
+// all land on the plain queue, and none of those is a failure. out takes the address of the caller's cudaStream_t;
+// cuda_runtime.h stays out of this header because plain C++ translation units read it too, so the address travels
+// as void**. 1 = a queue at the greatest end, 2 = a queue at the least end, 0 = the plain queue, -1 = no stream.
+// who names the lane in the one start-up line it prints ("l2dec", "l2pf"), ASCII only.
+int hit_stream_open(void** out, const char* who);
 
 // FNX_L2_DIRECT_LOAD's first half: what the tier will hold, decided before the loader pins a byte of host RAM.
 // model.cpp calls preplan() the moment the L1 residency plan is final and before it sizes the page-locked expert

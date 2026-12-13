@@ -90,6 +90,26 @@ long long l2_kv(const std::string& line, const char* key, long long dflt) {
 
 std::string l2_num(const char* k, long long v) { return " " + std::string(k) + "=" + std::to_string(v); }
 
+// The same key=value reader for a word rather than a number: L2PROMOTE's mode=. An absent key answers `dflt`, so a
+// front end that never learned the word sends exactly the line it has always sent.
+std::string l2_word(const std::string& line, const char* key, const char* dflt) {
+    const std::string k = std::string(key) + "=";
+    for (size_t p = line.find(' '); p != std::string::npos;) {
+        const size_t q = line.find(' ', p + 1);
+        const std::string tok = line.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+        if (tok.rfind(k, 0) == 0) {
+            std::string v = tok.substr(k.size());
+            for (char& ch : v)
+                if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
+            if (v.empty() || v == "none" || v == "null") return dflt;
+            return v;
+        }
+        if (q == std::string::npos) break;
+        p = q;
+    }
+    return dflt;
+}
+
 // the tier's fields, with no leading command and no `ok=` of its own. Both lines are built from this one, so a
 // field added here can never land in the wrong place on either of them.
 std::string l2_status_fields(const fnx::l2::banks::Status& st) {
@@ -106,6 +126,12 @@ std::string l2_status_fields(const fnx::l2::banks::Status& st) {
     s += l2_num("demoted_experts", st.demoted_experts);
     s += l2_num("freed_bytes", (long long) st.freed_vram_bytes);
     s += l2_num("ram_bytes", (long long) st.ram_delta_bytes);
+    // The seats a hand-back left: mapped arena memory that owns nobody, and the rows still answering from L3. A
+    // caller that promoted in "empty" mode reads these to see the tier being filled by its own scoring instead of
+    // by a bulk copy, and the front end's status line carries them without knowing the layout.
+    s += l2_num("free_mib", st.free_mib);
+    s += l2_num("free_slots", st.free_slots);
+    s += l2_num("park_rows", st.park_rows);
     s += l2_num("last_demote_ms", (long long) st.last_demote_ms);
     s += l2_num("last_promote_ms", (long long) st.last_promote_ms);
     return s;
@@ -1213,8 +1239,17 @@ struct Server {
                                                                        l2_kv(line, "all", 0) != 0, l2_kv(line, "allow_pf_bypass", 1) != 0)));
                     } else {
                         const long long restore = l2_kv(line, "restore_mib", 0);
+                        const std::string mode = l2_word(line, "mode", "restore");
                         if (restore < 0) say("ERR L2PROMOTE: a negative MiB is not a room to take");
-                        else say(l2_outcome_line(fnx::l2::banks::promote(m, restore, l2_kv(line, "all", 1) != 0)));
+                        else if (mode != "restore" && mode != "empty")
+                            say("ERR L2PROMOTE: mode must be empty or restore (got '" + mode + "')");
+                        else {
+                            // The word goes back on the same line the outcome came on: a caller that asked for
+                            // seats and got them can tell that from a tier that silently restored, and an unbanked
+                            // arena answers with the word it was given rather than a guess of its own.
+                            say(l2_outcome_line(fnx::l2::banks::promote(m, restore, l2_kv(line, "all", 1) != 0,
+                                                                        mode == "empty")) + " mode=" + mode);
+                        }
                     }
                 } catch (const std::exception& ex) {
                     say("ERR " + cmd + std::string(": ") + ex.what());

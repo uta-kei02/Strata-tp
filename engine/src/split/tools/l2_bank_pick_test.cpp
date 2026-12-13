@@ -350,6 +350,94 @@ int main() {
         }
     }
 
+    // 6. the ledger a hand-back leaves behind. promote(mode="empty") remaps a bank's memory on purpose WITHOUT
+    //    writing anybody's weight into it - the seconds that bulk copy costs are the seconds the LLM waits - so the
+    //    bank comes back as unclaimed bytes. For the points trader that changes one question into three, and every
+    //    one of them is answered by this header alone, on the CPU, with no card: which bank is an offset in
+    //    (bank_index_of), may anything touch these bytes right now (span_live), which seats are empty (free_seats),
+    //    and when may the host block a parked row was held in go (park_is_stale). mask_unmapped() is the one edit
+    //    that turns the first answer into a placement table a live policy may keep using while a borrower holds part
+    //    of the card, which is the whole point of the 3-lane design.
+    {
+        const std::vector<Bank> A = make_banks(512 * MiB, 128 * MiB);
+        check(A.size() == 4, "512 MiB by 128 MiB: 4 banks");
+        check(bank_index_of(A, 0) == 0 && bank_index_of(A, 127 * MiB) == 0, "bank 0 holds 0 up to 128 MiB");
+        check(bank_index_of(A, 128 * MiB) == 1, "a bank line belongs to the bank it starts");
+        check(bank_index_of(A, 511 * MiB) == 3, "the last bank is still a bank");
+        check(bank_index_of(A, 512 * MiB) == -1 && bank_index_of(A, 900 * MiB) == -1, "past the arena is no bank");
+        check(bank_index_of(std::vector<Bank>{}, 0) == -1, "an arena cut into no banks has no bank id");
+
+        check(!any_down(A), "an untouched arena is not down: every bank of every run that never demoted is mapped");
+        std::vector<Bank> d2 = A;
+        d2[2].resident = false;
+        check(any_down(d2), "one bank out is already any_down()");
+
+        check(span_live(A, 0, 512 * MiB), "all mapped: the whole arena may be touched");
+        check(span_live(d2, 0, 128 * MiB) && span_live(d2, 384 * MiB, 8 * MiB), "the banks still mapped may be touched");
+        check(!span_live(d2, 256 * MiB, 8 * MiB), "a seat inside the down bank may not be");
+        check(!span_live(d2, 200 * MiB, 100 * MiB), "a row straddling out of a down bank may not be either");
+        check(span_live(d2, 120 * MiB, 8 * MiB), "a row ending exactly on a bank line never enters the next bank");
+        check(span_live(d2, 120 * MiB, 0), "zero bytes asks for nothing, lease or no lease");
+
+        // a placement table over that arena. Two of the six entries sit inside the down bank: they must leave the
+        // table as -1, which is the table's own "no seat", and the four on mapped bytes must keep their offsets
+        // entry for entry - a trader that re-numbered the survivors would move a warm expert by accident.
+        std::vector<long long> at(6, -1);
+        at[0] = 1 * MiB;
+        at[1] = 130 * MiB;
+        at[2] = 260 * MiB;
+        at[3] = 264 * MiB;
+        at[4] = 400 * MiB;
+        std::vector<long long> view;
+        check(mask_unmapped(A, at.data(), at.size(), view) == 0,
+              "an all-resident arena masks nothing: the run that never demoted reads the table it always read");
+        check(mask_unmapped(d2, at.data(), at.size(), view) == 2, "exactly the two rows inside the down bank go");
+        check(view.size() == at.size() && view[0] == at[0] && view[1] == at[1] && view[4] == at[4],
+              "the rows on mapped bytes keep their seats, entry for entry");
+        check(view[2] < 0 && view[3] < 0, "the masked rows answer no seat, victim and target alike");
+        check(mask_unmapped(d2, nullptr, 6, view) == 0, "no table: nothing to mask");
+
+        // the hand-back: bank 2's memory is mapped again and owns nobody, so it is one seat of 128 MiB.
+        std::vector<Bank> back = d2;
+        back[2].resident = true;
+        std::vector<std::pair<size_t, size_t>> claims;
+        for (int b = 0; b < 4; ++b)
+            if (b != 2) claims.push_back({(size_t) b * 128 * MiB, 128 * MiB});
+        const std::vector<FreeSeat> seats = free_seats(back, claims);
+        check(seats.size() == 1 && seats[0].off == 256 * MiB && seats[0].bytes == 128 * MiB,
+              "the hand-back leaves exactly one seat: the bank it remapped and did not refill");
+        check(seat_fits(seats[0], 2 * MiB) && seat_fits(seats[0], 128 * MiB), "a 2 MiB row and a 128 MiB row both fit");
+        check(!seat_fits(seats[0], 129 * MiB), "one MiB too many does not fit");
+        check(!seat_fits(seats[0], 0), "a zero-length row fits nothing, so it never claims a seat by accident");
+        check(!seat_is_claimed(claims, 256 * MiB, 2 * MiB), "the empty bank belongs to nobody yet");
+        check(seat_is_claimed(claims, 130 * MiB, 2 * MiB), "the bytes a resident row owns are claimed");
+        check(seat_is_claimed(claims, 255 * MiB, 2 * MiB), "a span that reaches into a claim counts as claimed");
+        check(seat_is_claimed(claims, 256 * MiB, 0), "no bytes is owned by definition, so it cannot be handed out");
+        const std::vector<FreeSeat> none_while_down = free_seats(d2, claims);
+        check(none_while_down.empty(), "while the bank is out its memory is the card's: no seat to aim a fill at");
+        check(free_seats(back, std::vector<std::pair<size_t, size_t>>{}).empty(),
+              "with no claim recorded there is no evidence of an empty seat, so a fill never starts");
+
+        {
+            // claims that touch merge into one hole, and a claim that starts inside a bank cuts that bank's head off.
+            const std::vector<std::pair<size_t, size_t>> part = {{0, 100 * MiB}, {100 * MiB, 40 * MiB}, {400 * MiB, 112 * MiB}};
+            const std::vector<FreeSeat> s2 = free_seats(back, part);
+            check(s2.size() == 3, "three holes: bank 1's tail, all of bank 2, bank 3's head");
+            check(s2.size() == 3 && s2[0].off == 140 * MiB && s2[0].bytes == 116 * MiB,
+                  "two claims that touch leave ONE seat (140..256 MiB), not one per claim");
+            check(s2.size() == 3 && s2[1].off == 256 * MiB && s2[1].bytes == 128 * MiB, "an unclaimed bank is one whole seat");
+            check(s2.size() == 3 && s2[2].off == 384 * MiB && s2[2].bytes == 16 * MiB,
+                  "a claim starting mid-bank cuts that bank's head out of the pool");
+        }
+
+        // the host block's release rule, which is what keeps FNX_L2_DROP_HOST=2 from losing a weight: a parked row's
+        // pageable copy goes only once its entry has a seat of its own. Until then rows_out() still counts the row,
+        // and prefill's staging safety valve stays closed (Xid 31).
+        check(park_is_stale(130 * MiB), "a re-lay gave the row its own seat: the parked copy is the last caller");
+        check(park_is_stale(0), "offset 0 is a seat like any other");
+        check(!park_is_stale(-1), "no seat yet: L3 still owns the row, and the valve stays shut");
+    }
+
     std::printf("l2_bank_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }

@@ -629,7 +629,9 @@ void setup(Model& m, int max_rows) {
         if (m.cards[0].L[(size_t) l].gu_e.s.q || m.cards[0].L[(size_t) l].down_e.s.q)
             return off("its experts carry split Q8_0 scales, which the tier copy does not carry");
     if (s.moe_q8) return off("FNX_PF_MOE_Q8: the q8_1 expert path has no twin for the tier's activation copy");
-    if (cudaStreamCreateWithFlags(&s.s5, cudaStreamNonBlocking) != cudaSuccess) return off("no stream for the tier");
+    // lane 1 again: s5 is the tier's own compute queue. The two copy lanes (sc, sx) stay on the plain queue -
+    // their job is to keep the compute lane fed, and a fed lane needs no rank.
+    if (hit_stream_open(reinterpret_cast<void**>(&s.s5), "l2pf") < 0) return off("no stream for the tier");
     if (cudaStreamCreateWithFlags(&s.sc, cudaStreamNonBlocking) != cudaSuccess) return off("no copy stream for the tier");
     if (cudaStreamCreateWithFlags(&s.sx, cudaStreamNonBlocking) != cudaSuccess) return off("no rows lane for the tier");
 

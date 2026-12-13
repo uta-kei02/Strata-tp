@@ -555,6 +555,10 @@ struct Victim {
     const char** slot_dn[NCARD] = {};
 };
 
+// How many banks the no-lock ledger can name: bank i lives in word i/64. A 12 GiB arena in 128 MiB banks is 96 of
+// them, well inside this; a tier wider than the ledger answers any_down() the conservative way (see ledger_wide).
+constexpr int BANK_WORDS = 4;
+
 // one lease's whole state. A demote and a promote cannot overlap each other, and neither can run while the caller is
 // measuring the card, so one mutex covers the lot: the calls are rare (a program borrowing the card) and the LLM
 // never takes this lock at all.
@@ -575,11 +579,45 @@ struct G {
     size_t munlock_bytes = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
     std::atomic<long long> rows_out{0};   // rows the cards can no longer read in place; see rows_out()
+    // The same residency, readable with no mutex at all. A decode boundary holds the table lock and may never take
+    // this lease's mutex - the order is lease -> table, never table -> lease - so it asks any_down() / span_live() /
+    // mask_unmapped() instead of status(): bank i's bit is 1 while its physical memory sits on the card. make_banks()
+    // lays the banks side by side from offset 0 at one width, so a span's banks are the two quotients of a division -
+    // no scan and no wait, on a path that decides what the next token reads.
+    std::atomic<unsigned long long> bank_bytes_at{0};
+    std::atomic<int> n_banks{0};
+    std::atomic<bool> ledger_wide{false};   // more banks than the ledger can name: any_down() answers yes
+    std::atomic<unsigned long long> resident[BANK_WORDS]{};
 };
 
 G& g() {
     static G v;
     return v;
+}
+
+// Rebuild the no-lock ledger from the bank table. Called under s.mu wherever a bank's memory goes or comes back - a
+// handful of stores per demote or promote, never per token, and never while anyone else holds the ledger.
+void publish_ledger(G& s) {
+    const int nb = (int) s.banks.size();
+    for (int w = 0; w < BANK_WORDS; ++w) s.resident[w].store(0, std::memory_order_release);
+    if (nb > BANK_WORDS * 64) {
+        // Too many banks for these words: stand aside rather than guess. An answer of yes here simply puts the old
+        // stop-trading rule back, which is the safe side of the mistake - a trade that skips a bank loses nothing.
+        s.ledger_wide.store(true, std::memory_order_release);
+    } else {
+        for (const Bank& b : s.banks)
+            if (b.resident && b.id >= 0) s.resident[b.id >> 6].fetch_or(1ULL << (b.id & 63), std::memory_order_release);
+        s.ledger_wide.store(false, std::memory_order_release);
+    }
+    s.n_banks.store(nb, std::memory_order_release);
+    s.bank_bytes_at.store((unsigned long long) s.bank_bytes, std::memory_order_release);
+}
+
+// Is bank id mapped right now? Off the end of the ledger the answer is yes, and the caller has already ruled the
+// wide case out; with no banks at all the arena is one allocation, mapped as it has always been.
+bool ledger_up(const G& s, int id) {
+    if (id < 0 || id >= BANK_WORDS * 64) return true;
+    return (s.resident[id >> 6].load(std::memory_order_acquire) & (1ULL << (id & 63))) != 0;
 }
 
 // Recount the rows that lost their in-place answer. A parked block is pageable scratch (std::malloc), so only a
@@ -651,6 +689,120 @@ bool give_back_entry(Victim& v) {
     return true;
 }
 
+// ------------------------------------------------------------------ putting one parked row back in
+//
+// The promote and the seat refill do the same three things to one row: prove the banks under it are mapped again and
+// its bytes are still unclaimed, copy it in from wherever its bytes live, and claim its entry. Both call these, so
+// the two can never drift apart about who owns an arena span - the one question a half-restored arena can get wrong.
+enum Fill {
+    FILL_LANDED = 0,   // the bytes are in and the entry is claimed; the caller publishes the pick maps once, at the end
+    FILL_WAIT = 1,     // its bank is still out, or someone else claimed its bytes: it answers from L3 a while longer
+    FILL_FAIL = 2      // a copy died: the row stays parked, and whoever asked knows the hand-back was not clean
+};
+
+// A between-rounds trade gave this entry a row of its own while it sat out in L3: the record is stale. Hand the
+// table back if it still says our block, leave whatever the trade installed otherwise, and stop calling the held
+// bytes ours. True when the entry no longer belongs to this lease, so the record can go.
+bool drop_stale(l2::Ctx& c, G& s, Victim& v) {
+    // park_is_stale(): the entry has a seat of its own. While it has not, L3 owns the row and its held block stays.
+    if (!park_is_stale(c.at[(size_t) v.i])) return false;
+    if (v.block) {
+        if (give_back_entry(v)) std::free(v.block);
+        else {
+            s.stray_blocks.push_back(v.block);
+            s.stray_held += v.need;
+        }
+    }
+    s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
+    v.block = nullptr;
+    return true;
+}
+
+// one row's slice for one card, refilled from wherever its bytes are: the card's own host copy, the block this
+// lease is holding, or the model's own GGUF read again (the L4 lane - no spill file, ever)
+bool refill_card(const Model& m, const l2::Ctx& c, const Victim& v, int t, const std::vector<FileGeo>& g) {
+    if (t >= NCARD || (size_t) t >= m.cards.size()) return false;
+    const int l = (int) ((size_t) v.i / (size_t) NEXP);
+    char* slice = c.arena + v.off + v.row_pre[t];
+    const size_t whole = v.gs[t] + v.ds[t];
+    if (!v.miss[t]) {
+        const CardW& cw = m.cards[(size_t) t];
+        if ((size_t) v.i >= cw.cpu_host_gu.size() || (size_t) v.i >= cw.cpu_host_dn.size()) return false;
+        const char* gu = cw.cpu_host_gu[(size_t) v.i];
+        const char* dn = cw.cpu_host_dn[(size_t) v.i];
+        if (!gu || !dn) return false;
+        if (dn == gu + v.gs[t])
+            return cudaMemcpy(slice, gu, whole, cudaMemcpyHostToDevice) == cudaSuccess;
+        return cudaMemcpy(slice, gu, v.gs[t], cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(slice + v.gs[t], dn, v.ds[t], cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    if (v.one_shot && v.block) return cudaMemcpy(slice, v.block, v.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (v.block) {
+        size_t at = 0;
+        for (int u = 0; u < t; ++u)
+            if (v.miss[u]) at += v.gs[u] + v.ds[u];
+        return cudaMemcpy(slice, v.block + at, whole, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    // the row this card never had, and never paid to hold: read it out of the file, straight into the arena
+    const FileGeo& fg = g[(size_t) t * (size_t) NL + (size_t) l];
+    if (!fg.ok) return false;
+    std::vector<char> tmp(whole);
+    if (!fill_from_file(fg, (int) ((size_t) v.i % (size_t) NEXP), tmp.data())) return false;
+    return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+// Land one parked row onto arena bytes that are up again, without publishing it. The caller owns the publish - the
+// placement table is already written here, but the pick maps go once, after a whole batch, exactly as the promote
+// has always done it.
+Fill fill_row(G& s, l2::Ctx& c, const Model& m, const std::vector<size_t>& width, const std::vector<FileGeo>& geo,
+              Victim& v) {
+    // span_live(): every bank the row crosses is mapped again. span_free(): and nobody claimed the bytes meanwhile.
+    // Both are the header's, so the CPU desk test (tools/l2_bank_pick_test.cpp) is the proof of the card's answer.
+    if (!span_live(s.banks, v.off, v.bytes) || !span_free(c, width, (size_t) v.i, v.off, v.bytes)) return FILL_WAIT;
+    OnDevice on_tier(c.dev);
+    if (!on_tier.ok) return FILL_FAIL;
+    if (v.one_shot && v.block) {
+        if (cudaMemcpy(c.arena + v.off, v.block, v.bytes, cudaMemcpyHostToDevice) != cudaSuccess) return FILL_FAIL;
+    } else {
+        for (int t = 0; t < NCARD; ++t)
+            if (!refill_card(m, c, v, t, geo)) return FILL_FAIL;
+    }
+    c.at[(size_t) v.i] = v.prev_at;
+    return FILL_LANDED;
+}
+
+// The rows are live again, so the host bytes held for them are surplus. Hand each table back its own value first,
+// and free the block only once every host worker is out of the round that could still be reading it - otherwise it
+// goes on the stray list and a later call gives it back. Same rule for a promote and for a refill, so they cannot
+// disagree about when a park block is gone.
+void release_held(G& s, std::vector<Victim>& home) {
+    if (home.empty()) return;
+    // The same gate the demote stands behind: with the decode tier off, quiesce()'s device syncs are the whole
+    // standstill and nothing is reading a RAM row, so the blocks may go. With it on, wait for the workers to come
+    // out of the window that could still hold our address - and leave the block on the stray list if they do not.
+    const bool dec_on = dec::map(0) != nullptr;
+    bool idle = !dec_on;
+    for (int attempt = 0; dec_on && !idle && attempt < DRAIN_TRIES; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        idle = dec::host_idle();
+    }
+    for (Victim& v : home) {
+        if (!v.block) continue;
+        if (!give_back_entry(v)) {
+            s.stray_blocks.push_back(v.block);
+            s.stray_held += v.need;
+        } else if (idle) {
+            std::free(v.block);
+            s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
+            continue;   // freed: nothing to carry over
+        } else {
+            s.stray_blocks.push_back(v.block);
+            s.stray_held += v.need;
+        }
+        s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
+    }
+}
+
 }   // namespace
 
 // ------------------------------------------------------------------ what the knob says, and whether this arena answers to it
@@ -667,6 +819,55 @@ long long ram_floor_mib() {
 bool enabled() { return g().on; }
 
 long long rows_out() { return g().rows_out.load(std::memory_order_acquire); }
+
+// Is any bank handed back right now? Takes no lock, so a decode boundary may ask it while holding the table. With
+// the knob off there are no banks and the answer is no - the run that never called demote changes nothing.
+bool any_down() {
+    G& s = g();
+    const int nb = s.n_banks.load(std::memory_order_acquire);
+    if (nb <= 0 || s.ledger_wide.load(std::memory_order_acquire)) return nb > 0;
+    for (int id = 0; id < nb; ++id)
+        if (!ledger_up(s, id)) return true;
+    return false;
+}
+
+// May a kernel or a copy engine touch [off, off+bytes) right now? Every bank it crosses has to be mapped. The banks
+// are equal-width and side by side (make_banks(), and the reserve() that rounds the arena down to whole banks), so
+// crossing them is two divisions. Off the tier - a wider span than the arena, or no banks - the answer is yes.
+bool span_live(size_t off, size_t bytes) {
+    G& s = g();
+    const unsigned long long bb = s.bank_bytes_at.load(std::memory_order_acquire);
+    const int nb = s.n_banks.load(std::memory_order_acquire);
+    if (!bb || nb <= 0 || s.ledger_wide.load(std::memory_order_acquire) || !bytes) return true;
+    if (off + bytes > (size_t) bb * (size_t) nb) return false;   // off the end of what the ledger can name
+    const size_t first = off / (size_t) bb, last = (off + bytes - 1) / (size_t) bb;
+    for (size_t id = first; id <= last; ++id)
+        if (!ledger_up(s, (int) id)) return false;
+    return true;
+}
+
+// The same mask the desk test proves (l2_bank_pick.hpp), from the ledger instead of a bank vector: copy the
+// placement table and set -1 every entry sitting in a bank the lease handed back, so neither re-lay policy can pick
+// it or land on it. No lock, and 0 masked with a plain copy when the arena is not banked - the unchanged run.
+size_t mask_unmapped(const long long* at, size_t n, std::vector<long long>& out) {
+    G& s = g();
+    out.assign(at, at + n);
+    const unsigned long long bb = s.bank_bytes_at.load(std::memory_order_acquire);
+    const int nb = s.n_banks.load(std::memory_order_acquire);
+    if (!bb || nb <= 0 || s.ledger_wide.load(std::memory_order_acquire) || !at) return 0;
+    size_t masked = 0;
+    for (size_t k = 0; k < n; ++k) {
+        const long long v = out[k];
+        if (v < 0) continue;
+        const size_t id = (size_t) v / (size_t) bb;
+        if (id >= (size_t) nb) continue;
+        if (!ledger_up(s, (int) id)) {
+            out[k] = -1;
+            ++masked;
+        }
+    }
+    return masked;
+}
 
 bool owns(const void* p) {
     const G& s = g();
@@ -689,6 +890,22 @@ Status status() {
         if (!b.resident) st.freed_vram_bytes += b.bytes;
     if (s.pf_down) st.freed_vram_bytes += s.pf_bytes;
     st.ram_delta_bytes = s.ram_held + s.stray_held;
+    // The seat count, derived rather than stored: every row this lease still answers from L3, and of those the ones
+    // whose banks are mapped again. Those last rows are the empty slots - mapped arena memory that owns nobody,
+    // which is exactly what a refill or the point policy puts the next hot expert into.
+    st.park_rows = (long long) s.out.size();
+    for (const Victim& v : s.out) {
+        bool up = true;
+        for (int id : banks_of(s.banks, v.off, v.bytes))
+            if (!s.banks[(size_t) id].resident) {
+                up = false;
+                break;
+            }
+        if (up) {
+            ++st.free_slots;
+            st.free_mib += (long long) (v.bytes / MIB);
+        }
+    }
     st.last_demote_ms = s.last_demote_ms;
     st.last_promote_ms = s.last_promote_ms;
     if (s.banks.empty()) st.state = "unavailable";
@@ -764,6 +981,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     s.va_bytes = logical;
     s.bank_bytes = bank;
     s.banks = std::move(banks);
+    publish_ledger(s);
     s.rows_out.store(0, std::memory_order_release);
     return true;
 }
@@ -806,6 +1024,7 @@ void free_arena(char*& p) {
     s.va = 0;
     s.va_bytes = 0;
     s.bank_bytes = 0;
+    publish_ledger(s);   // no banks: the ledger says mapped again, which is what a plain arena is
     p = nullptr;
 }
 
@@ -1203,6 +1422,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
             ++unmap_count;
         }
     }
+    publish_ledger(s);   // whatever went back is unmapped from here on, for the traders that never take this lock
     for (Victim& v : victims) s.ram_held += v.need;
     s.out.insert(s.out.end(), victims.begin(), victims.end());
     std::sort(s.out.begin(), s.out.end(), [](const Victim& a, const Victim& b) { return a.i < b.i; });
@@ -1243,7 +1463,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
 // nobody else's - FNX_L2_DYN trades experts while a record sits out, and a row re-published onto claimed bytes would
 // put two experts behind one weight. What the card will not give back stays down: a half-restored tier still runs the
 // LLM, and the caller is told so it can try again.
-Outcome promote(Model& m, long long restore_mib, bool all) {
+Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     Outcome o;
     // Take the traders' lease before the table lock and hold it for the whole hand-back: relay_picks() (FNX_L2_DYN=2)
@@ -1311,6 +1531,7 @@ Outcome promote(Model& m, long long restore_mib, bool all) {
             mapped_bytes += b.bytes;
         }
     }
+    publish_ledger(s);   // the seats are mapped before anybody is allowed to read or fill them
     o.freed_mib = (long long) (mapped_bytes / MIB);
     if (mapped.empty()) {
         o.free_after_mib = tier_free_mib(c.dev);
@@ -1332,9 +1553,50 @@ Outcome promote(Model& m, long long restore_mib, bool all) {
             if (unmap_bank((char*) (s.va + s.banks[(size_t) id].off), s.banks[(size_t) id].bytes, ignored))
                 s.banks[(size_t) id].resident = false;
         }
+        publish_ledger(s);
         o.free_after_mib = tier_free_mib(c.dev);
         o.freed_mib = 0;
         o.why = qwhy + ": the banks went back to the card untouched";
+        s.last_promote_ms = o.took_ms = ms_since(t0);
+        return o;
+    }
+
+    // -------------------------------------------------- the hand-back that writes nothing at all
+    //
+    // A borrower that finished while the card is still busy - one chapter's draw, one distill chunk - does not want
+    // the arena's old occupants back: it wants the room. Writing the parked rows in is the only part of a promote
+    // that costs seconds, so here the memory comes back alone. The banks go into the ledger mapped, every parked
+    // row keeps its record and keeps answering from L3 (rows_out() does not move, so the prefill staging safety
+    // valve stays shut and not one weight is lost), and the arena spans they own now name nobody: mapped, unheld,
+    // and therefore the first place a point policy will put whatever is hot right now. q2::boundary() calls
+    // banks::refill_parked() at its own standstills and fills these seats a bounded handful at a time, while the
+    // LLM keeps answering from L1 + L2 + L3 on the rest.
+    if (empty_slots) {
+        if (s.pf_down) {
+            if (pf::restore_stream_slots()) {
+                s.pf_down = false;
+                s.pf_bytes = 0;
+            } else {
+                o.why = "the prompt path's streamed slots are still out: the card will not give their memory back yet";
+            }
+        }
+        recount_rows_out(m);
+        clamp_demote_room(c, s.banks);
+        o.banks = (long long) mapped.size();
+        o.experts = 0;   // no weight moved: these are seats, not rows
+        o.ram_mib = (long long) ((s.ram_held + s.stray_held) / MIB);
+        o.pf_bypassed = s.pf_down;
+        o.met_target = mapped.size() == want_banks.size();
+        o.ok = o.met_target && !s.pf_down;
+        o.free_after_mib = tier_free_mib(c.dev);
+        if (o.ok && o.why.empty())
+            o.why = "the banks came back as empty seats: " + std::to_string(mapped.size()) + " mapped, nothing " +
+                    "written back, " + std::to_string(s.out.size()) + " rows still answering from L3 until the " +
+                    "point policy fills them";
+        else if (!o.met_target && o.why.empty())
+            o.why = "the card gave back " + std::to_string(mapped.size()) + " of " +
+                    std::to_string(want_banks.size()) + " banks (free " + std::to_string(o.free_after_mib) +
+                    " MiB): retry when it is quieter";
         s.last_promote_ms = o.took_ms = ms_since(t0);
         return o;
     }
@@ -1344,84 +1606,21 @@ Outcome promote(Model& m, long long restore_mib, bool all) {
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
     const std::vector<size_t> width = widths(m);
 
-    // one row's slice for one card, refilled from wherever its bytes are: the card's own host copy, the block this
-    // lease is holding, or the model's own GGUF read again (the L4 lane - no spill file, ever)
-    auto refill_card = [&](const Victim& v, int t, const std::vector<FileGeo>& g) {
-        if (t >= NCARD || (size_t) t >= m.cards.size()) return false;
-        const int l = (int) ((size_t) v.i / (size_t) NEXP);
-        char* slice = c.arena + v.off + v.row_pre[t];
-        const size_t whole = v.gs[t] + v.ds[t];
-        if (!v.miss[t]) {
-            const CardW& cw = m.cards[(size_t) t];
-            if ((size_t) v.i >= cw.cpu_host_gu.size() || (size_t) v.i >= cw.cpu_host_dn.size()) return false;
-            const char* gu = cw.cpu_host_gu[(size_t) v.i];
-            const char* dn = cw.cpu_host_dn[(size_t) v.i];
-            if (!gu || !dn) return false;
-            if (dn == gu + v.gs[t])
-                return cudaMemcpy(slice, gu, whole, cudaMemcpyHostToDevice) == cudaSuccess;
-            return cudaMemcpy(slice, gu, v.gs[t], cudaMemcpyHostToDevice) == cudaSuccess &&
-                   cudaMemcpy(slice + v.gs[t], dn, v.ds[t], cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        if (v.one_shot && v.block) return cudaMemcpy(slice, v.block, v.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-        if (v.block) {
-            size_t at = 0;
-            for (int u = 0; u < t; ++u)
-                if (v.miss[u]) at += v.gs[u] + v.ds[u];
-            return cudaMemcpy(slice, v.block + at, whole, cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        // the row this card never had, and never paid to hold: read it out of the file, straight into the arena
-        const FileGeo& fg = g[(size_t) t * (size_t) NL + (size_t) l];
-        if (!fg.ok) return false;
-        std::vector<char> tmp(whole);
-        if (!fill_from_file(fg, (int) ((size_t) v.i % (size_t) NEXP), tmp.data())) return false;
-        return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
-    };
-
     long long restored = 0;
     bool copy_failed = false;
     std::vector<Victim> keep;
     keep.reserve(s.out.size());
     std::vector<Victim> home;   // rows back in the arena, whose held bytes can go once the workers let them
     for (Victim& v : s.out) {
-        if (c.at[(size_t) v.i] >= 0) {
-            // a between-rounds trade gave this entry a row of its own while it sat out: the record is stale. Hand the
-            // table back (or leave what the trade installed) and stop calling these bytes ours.
-            if (v.block) {
-                if (give_back_entry(v)) std::free(v.block);
-                else {
-                    s.stray_blocks.push_back(v.block);
-                    s.stray_held += v.need;
-                }
-            }
-            s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
-            v.block = nullptr;
-            continue;
-        }
-        bool whole_row = true;
-        for (int id : banks_of(s.banks, v.off, v.bytes))
-            if (!s.banks[(size_t) id].resident) whole_row = false;
-        if (!whole_row || !span_free(c, width, (size_t) v.i, v.off, v.bytes)) {
-            keep.push_back(v);   // its bank is still down, or its bytes were claimed: it answers from L3 a while longer
-            continue;
-        }
-        bool ok_copy = false;
-        {
-            OnDevice on_tier(c.dev);
-            if (on_tier.ok) {
-                ok_copy = true;
-                if (v.one_shot && v.block) {
-                    ok_copy = cudaMemcpy(c.arena + v.off, v.block, v.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-                } else {
-                    for (int t = 0; t < NCARD && ok_copy; ++t) ok_copy = refill_card(v, t, geo);
-                }
-            }
-        }
-        if (!ok_copy) {
+        // a between-rounds trade gave this entry a row of its own while it sat out: the record is stale
+        if (drop_stale(c, s, v)) continue;
+        const Fill f = fill_row(s, c, m, width, geo, v);
+        if (f != FILL_LANDED) {
+            // its bank is still down, its bytes were claimed, or a copy died: it answers from L3 a while longer
             keep.push_back(v);
-            copy_failed = true;
+            if (f == FILL_FAIL) copy_failed = true;
             continue;
         }
-        c.at[(size_t) v.i] = v.prev_at;
         ++restored;
         home.push_back(v);
     }
@@ -1438,35 +1637,7 @@ Outcome promote(Model& m, long long restore_mib, bool all) {
         }
     }
 
-    // The rows are live again, so the held bytes are surplus. Hand each table back its own value first, and free the
-    // block only once every host worker is out of the round that could still be reading it - otherwise it goes on the
-    // stray list and a later call gives it back.
-    if (!home.empty()) {
-        // The same gate the demote stands behind: with the decode tier off, quiesce()'s device syncs are the whole
-        // standstill and nothing is reading a RAM row, so the blocks may go. With it on, wait for the workers to come
-        // out of the window that could still hold our address - and leave the block on the stray list if they do not.
-        const bool dec_on = dec::map(0) != nullptr;
-        bool idle = !dec_on;
-        for (int attempt = 0; dec_on && !idle && attempt < DRAIN_TRIES; ++attempt) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            idle = dec::host_idle();
-        }
-        for (Victim& v : home) {
-            if (!v.block) continue;
-            if (!give_back_entry(v)) {
-                s.stray_blocks.push_back(v.block);
-                s.stray_held += v.need;
-            } else if (idle) {
-                std::free(v.block);
-                s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
-                continue;   // freed: nothing to carry over
-            } else {
-                s.stray_blocks.push_back(v.block);
-                s.stray_held += v.need;
-            }
-            s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
-        }
-    }
+    release_held(s, home);   // the rows are live again, so the host bytes held for them are surplus
     s.out = std::move(keep);
     recount_rows_out(m);
 
@@ -1500,6 +1671,110 @@ Outcome promote(Model& m, long long restore_mib, bool all) {
                 " banks (free " + std::to_string(o.free_after_mib) + " MiB): retry when it is quieter";
     s.last_promote_ms = o.took_ms = ms_since(t0);
     return o;
+}
+
+// ------------------------------------------------------------------ filling the empty seats
+//
+// A promote in "empty" mode remaps banks without writing anybody into them: the arena memory is up, every entry it
+// used to hold says -1, and nobody owns those spans. Something has to put rows back, and it must not be a second
+// bulk promote - the whole reason the hand-back wrote nothing is that the borrower stopped for seconds, not minutes.
+// So the fill runs where the tier already stands still: at a q2::boundary(), a bounded handful of rows per round,
+// hottest entry first, each one the same copy and claim the promote does.
+//
+// The lock order is the reason this does not take a BanksLease. The caller is inside q2's own table mutex; a demote
+// or a promote takes the lease first and only then that mutex, and taking the lease here would drain the very
+// boundary that is holding it - lease -> table forever, never table -> lease. Every map and unmap of a bank happens
+// under this mutex, so holding it is what actually stops a bank going out from under a copy; try_lock means a
+// hand-over crossing us costs one boundary and nothing else, which is what lets a decode round call this at all.
+long long refill_parked(Model& m, int max_rows, long long max_bytes) {
+    G& s = g();
+    if (!s.on || s.banks.empty() || s.out.empty()) return 0;
+    if (max_rows <= 0 || max_bytes <= 0) return 0;
+    const size_t row_cap = (size_t) max_rows;
+    const size_t byte_cap = (size_t) max_bytes;   // bytes, not MiB: the caller already multiplied
+    std::unique_lock<std::mutex> lk(s.mu, std::try_to_lock);
+    if (!lk.owns_lock()) return 0;   // a demote or a promote is crossing: try again at the next standstill
+    l2::Ctx& c = ctx_mutable();
+    if (!c.ok || c.arena == nullptr) return 0;
+
+    const size_t n = s.out.size();
+    // A row leaves this list for one of two reasons: its entry got a row of its own while it sat out (the record is
+    // stale, and the held bytes went with it), or its bytes are back in the arena. Both are the same flag here.
+    std::vector<char> gone(n, 0);
+    std::vector<size_t> cand;
+    cand.reserve(n);
+    for (size_t k = 0; k < n; ++k) {
+        if (drop_stale(c, s, s.out[k])) {
+            gone[k] = 1;
+            continue;
+        }
+        cand.push_back(k);
+    }
+    if (cand.empty()) {
+        recount_rows_out(m);
+        return 0;
+    }
+
+    // Order the seats by how hot their entry is right now. The heat is an ordering hint, not a decision - what a row
+    // may go back into is decided under this mutex, by fill_row(), which will not touch a span somebody claimed or a
+    // bank that is still out. An entry with no heat (a tier that traded it away entirely) sorts last, and equal heat
+    // breaks on the entry index so the same run always fills the same seats in the same order.
+    std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
+        const double ha = q2::heat_hint(s.out[a].i), hb = q2::heat_hint(s.out[b].i);
+        if (ha != hb) {
+            if (ha < 0.0) return false;
+            if (hb < 0.0) return true;
+            return ha > hb;
+        }
+        return s.out[a].i < s.out[b].i;
+    });
+
+    std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
+    for (int t = 0; t < NCARD; ++t)
+        for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    const std::vector<size_t> width = widths(m);
+
+    std::vector<Victim> home;
+    size_t rows = 0, bytes = 0;
+    for (size_t k : cand) {
+        if (rows >= row_cap || bytes >= byte_cap) break;
+        const Victim& v = s.out[k];
+        if (bytes + v.bytes > byte_cap) continue;   // the cap is a cap, not a "one row anyway"
+        const Fill f = fill_row(s, c, m, width, geo, s.out[k]);
+        if (f != FILL_LANDED) continue;   // still no bank, someone claimed it, or a copy died: next boundary
+        home.push_back(v);
+        gone[k] = 1;
+        ++rows;
+        bytes += v.bytes;
+    }
+    if (home.empty()) {
+        recount_rows_out(m);
+        return 0;
+    }
+
+    // An empty seat was never in a pick map - an entry of -1 maps nowhere - so publishing a filled seat is one
+    // relayout of the placement tables, exactly the one the promote does after a whole batch of rows.
+    if (dec::map(0) != nullptr) {
+        if (!dec::relayout()) {
+            for (const Victim& v : home) c.at[(size_t) v.i] = -1;   // un-publish what never made it onto a map
+            (void) dec::relayout();
+            // The parked list never lost them, so the rows still answer from L3 and the next boundary tries again -
+            // with the host blocks still held, which is the only reason a failed publish costs nothing at all.
+            recount_rows_out(m);
+            return 0;
+        }
+    }
+
+    // The rows are live again, so the host bytes held for them are surplus - same rule, same helper, same moment as
+    // the promote. Then the parked list loses them for good.
+    release_held(s, home);
+    std::vector<Victim> left;
+    left.reserve(n - home.size());
+    for (size_t k = 0; k < n; ++k)
+        if (!gone[k]) left.push_back(s.out[k]);
+    s.out = std::move(left);
+    recount_rows_out(m);
+    return (long long) home.size();
 }
 
 }  // namespace banks

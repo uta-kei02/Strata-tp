@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace fnx {
@@ -207,11 +208,155 @@ inline RowAnswer row_answer(const std::vector<char>& have_host, const std::vecto
 // read a page fault - and neither shows up as an error the trader can see, because the address range stayed
 // reserved on purpose so the decode CUDA Graphs never had to be rebuilt.
 //
+// This is the strict whole-arena answer, and it is still the right one for a caller that moves rows anywhere in the
+// arena in one step. The two live policies no longer gate on it: they gate on the lease alone and ask about each
+// seat they land on instead - mask_unmapped() takes the unmapped seats out of the placement table before either one
+// reads it, span_live() answers again at the moment bytes move, and free_seats() only ever names mapped memory.
+// That is what lets the tier keep trading (and keep filling the seats a promote left empty) behind a borrower that
+// holds a handful of banks, which is the window in which this function says no to everything.
+//
 // A run that never demoted has every bank resident, so this says yes exactly as loud as it always did.
 inline bool dyn_may_trade(const std::vector<Bank>& banks) {
     for (const Bank& b : banks)
         if (!b.resident) return false;
     return true;
+}
+
+// any_down(): is part of the arena unmapped right now? The two live re-lay policies used to answer this with
+// rows_out() and stop trading for the whole lease, which also stopped them for the hours a borrow left a few banks
+// out while the rest of the tier kept serving. They ask this instead, and mask what they cannot touch (below).
+inline bool any_down(const std::vector<Bank>& banks) {
+    for (const Bank& b : banks)
+        if (!b.resident) return true;
+    return false;
+}
+
+// bank_index_of(): which bank an arena offset falls in, -1 outside the arena. make_banks() lays the banks side by
+// side and every bank but the last is exactly bank_bytes wide, so the id is one division - no search, no map.
+inline int bank_index_of(const std::vector<Bank>& banks, size_t off) {
+    if (banks.empty() || !banks[0].bytes) return -1;
+    const Bank& last = banks.back();
+    if (off >= last.off + last.bytes) return -1;
+    const size_t id = off / banks[0].bytes;
+    return id < banks.size() ? (int) id : (int) banks.size() - 1;
+}
+
+// span_live(): may a kernel or a copy engine touch the arena span [off, off+bytes) right now? Only while every bank
+// it crosses is mapped. The address range stays reserved on purpose (a demote must not rebuild the decode graphs),
+// so nothing faults here - an unmapped span answers with whatever the card last wrote, which is why a trader that
+// publishes into one loses a weight in silence.
+inline bool span_live(const std::vector<Bank>& banks, size_t off, size_t bytes) {
+    if (!bytes) return true;
+    if (banks.empty()) return true;   // one allocation: nothing was ever handed back
+    for (int id = bank_index_of(banks, off); id >= 0 && (size_t) id < banks.size(); ++id) {
+        const Bank& b = banks[(size_t) id];
+        if (b.off >= off + bytes) break;
+        if (!b.resident) return false;
+    }
+    return true;
+}
+
+// mask_unmapped(): copy a placement table and set every entry whose arena offset lies in a bank the lease unmapped
+// to -1, which is the table's own way of saying "no seat". A live policy reads at[] as a seat, so this is the one
+// edit that makes it safe to keep trading while part of the arena is out: a parked row's entry already reads -1,
+// and an entry this call masks can be neither a victim nor a target. Returns how many entries went out of the
+// table - 0 for an all-resident arena, which is every run that never called demote.
+inline size_t mask_unmapped(const std::vector<Bank>& banks, const long long* at, size_t n, std::vector<long long>& out) {
+    out.clear();
+    if (!at || !n || banks.empty() || !banks[0].bytes) return 0;
+    bool down = false;
+    for (const Bank& b : banks)
+        if (!b.resident) { down = true; break; }
+    if (!down) return 0;
+    out.assign(at, at + n);
+    size_t masked = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const long long v = out[i];
+        if (v < 0) continue;
+        const int id = bank_index_of(banks, (size_t) v);
+        if (id >= 0 && !banks[(size_t) id].resident) {
+            out[i] = -1;
+            ++masked;
+        }
+    }
+    return masked;
+}
+
+// FreeSeat: mapped arena bytes that own nobody. promote(mode="empty") hands a bank's memory back and deliberately
+// does not write the demoted weights into it - the seconds that bulk copy costs are the seconds the LLM waits - so
+// the bank comes back as one or more seats a hot L3 row may move into. `off` is an arena offset, `bytes` the run of
+// unclaimed bytes from there.
+struct FreeSeat {
+    size_t off = 0, bytes = 0;
+};
+
+// free_seats(): the unclaimed runs inside the banks that are mapped, given what does claim bytes. `claimed` is any
+// list of {arena offset, length} pairs, in any order, and may overlap itself; everything outside a claim inside a
+// resident bank is free. Down banks answer with nothing - their memory is the card's, not the arena's - and an
+// arena with no banks at all answers with nothing either, because then nobody ever emptied one.
+//
+// First-fit, lowest address first: with no victim to evict there is no coldness to rank, and a fixed order is what
+// lets the CPU test and the card agree on the same answer.
+inline std::vector<FreeSeat> free_seats(const std::vector<Bank>& banks,
+                                        const std::vector<std::pair<size_t, size_t>>& claimed) {
+    std::vector<FreeSeat> out;
+    std::vector<std::pair<size_t, size_t>> runs;
+    for (const std::pair<size_t, size_t>& q : claimed)
+        if (q.second) runs.push_back(q);
+    if (runs.empty()) return out;
+    std::sort(runs.begin(), runs.end());
+    // Merge the claims once, so a row that straddles two banks (or two claims that touch) leaves one hole, not two.
+    // The merged list is {first byte, one past}: a run that grew in place used to leave a length in the same field
+    // it had just stored an end in, and the bank walk below reads that field as an end - so the LAST claim of every
+    // merged run was read as ending before it began and cut no bank at all. Converting on the way in is what makes
+    // the answer the desk test and the card agree on.
+    std::vector<std::pair<size_t, size_t>> solid;   // {first byte, one past}
+    for (const std::pair<size_t, size_t>& q : runs) {
+        const size_t end = q.first + q.second;
+        if (!solid.empty() && q.first <= solid.back().second) {
+            if (end > solid.back().second) solid.back().second = end;
+            continue;
+        }
+        solid.push_back({q.first, end});
+    }
+    for (const Bank& b : banks) {
+        if (!b.resident) continue;
+        size_t at = b.off;
+        for (const std::pair<size_t, size_t>& q : solid) {
+            if (q.first >= b.off + b.bytes) break;
+            if (q.second <= at) continue;
+            if (q.first > at && q.first - at) out.push_back({at, q.first - at});
+            at = q.second > at ? q.second : at;
+            if (at >= b.off + b.bytes) break;
+        }
+        if (at < b.off + b.bytes) out.push_back({at, b.off + b.bytes - at});
+    }
+    return out;
+}
+
+// seat_fits(): the only gate a free seat has. Filling it evicts nothing and parks nothing, so heat does not have to
+// beat a victim's heat - the newcomer just has to fit, and the answer must be finite bytes the tier can hold.
+inline bool seat_fits(const FreeSeat& seat, size_t need) {
+    return need && seat.bytes >= need;
+}
+
+// seat_is_claimed(): does something own this span already? A fill and a promote can both eye the same bytes: the
+// first one to publish owns them, and the other must keep the row in L3 rather than put two experts behind one
+// weight. `table` is the same {offset, length} list free_seats() was built from.
+inline bool seat_is_claimed(const std::vector<std::pair<size_t, size_t>>& table, size_t off, size_t bytes) {
+    if (!bytes) return true;
+    const size_t end = off + bytes;
+    for (const std::pair<size_t, size_t>& q : table)
+        if (q.second && q.first < end && q.first + q.second > off) return true;
+    return false;
+}
+
+// park_is_stale(): the held host block for a demoted row may go as soon as the entry has been given a seat of its
+// own - a re-lay filled it, or a restore put the row back - because then this record is the only thing left calling
+// those bytes ours. While the answer is no, the row stays owned by L3 and rows_out() keeps counting it, which is
+// what holds the prefill staging safety valve closed (Xid 31).
+inline bool park_is_stale(long long at_now) {
+    return at_now >= 0;
 }
 
 // RowHome: where one expert row's bytes are for the pass that is being planned, and - the point of the whole enum -

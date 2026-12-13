@@ -1139,6 +1139,11 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
         const int l = pe.ni / NEXP;
         bool fit = l >= 0 && l < NL && g.lay[(size_t) l].ok;
         if (fit) fit = c.at[(size_t) pe.vi] == pe.row && c.at[(size_t) pe.vi] >= 0 && c.at[(size_t) pe.ni] < 0;
+        // The seat was chosen before any bank went out, and a lease may have unmapped it since. The address range
+        // stays reserved on purpose, so neither the copy nor the publish would raise anything a trader could see -
+        // the write would simply land in memory the card already gave somebody else. One read of the ledger answers
+        // it, and an unfit pair leaves the way every other unfit pair does: abandoned, frame and RAM rows given back.
+        if (fit) fit = banks::span_live((size_t) pe.row, g.lay[(size_t) (pe.ni / NEXP)].need);
         for (int t = 0; t < NCARD && fit; ++t) {
             const std::vector<Land>& lv = g.land[(size_t) t];
             const int li = pe.land[(size_t) t];
@@ -1707,6 +1712,19 @@ void note_miss(int layer, const int* ids, int n) {
     g.feed_host.note(layer, ids, n);
 }
 
+// how much of one boundary the empty seats may take. A fill is a copy-engine job per row at a standstill, so the
+// cost is a bounded piece of one round; the defaults keep that below what one token is worth, and the caps keep a
+// mis-set knob from turning a boundary into the bulk restore the empty hand-back exists to avoid. Never throws.
+long long refill_cap(const char* name, long long def, long long hi) {
+    try {
+        const long long v = env_int(name, def);
+        if (v <= 0) return 0;
+        return v > hi ? hi : v;
+    } catch (const std::exception&) {
+        return def;
+    }
+}
+
 // One decode round has ended and every reader of the arena stands still. This is the only place the policy thinks,
 // and it never blocks: it commits what has already landed, folds this window's observations into the heat, and asks
 // for the next pair only while a stage frame is free. A round that finds nothing to do costs one lock and one pass
@@ -1715,11 +1733,14 @@ void boundary(Model& m) {
     St& g = qs();
     if (!g.ready.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g.mu);
-    // a bank lease owns the arena: its bytes may already be unmapped, so a trade made now could publish a row onto
-    // physical memory the driver took back. rows_out() stays non-zero for as long as any bank is out, which is
-    // exactly the window in which this policy has no business re-laying anything.
+    // A bank lease is the only thing that stops this policy now. A lease rewrites the bank table - the first
+    // cuMemUnmap can land while a commit is halfway through a pair - so trading inside one is the corruption case.
+    // A bank that is merely out is not: a parked row's entry already reads -1, a resident row always sits inside a
+    // resident bank (a bank goes down only once every row crossing it has been parked), and commit() asks the ledger
+    // about the seat before a byte moves. So the tier keeps trading - and keeps filling the seats a hand-back left
+    // empty - through the hours a borrower holds part of the card, instead of going quiet for all of them.
     if (!g.ready.load(std::memory_order_seq_cst) || g.prefill || g.off_forever ||
-        banks_lease.load(std::memory_order_acquire) > 0 || banks::rows_out() > 0) return;
+        banks_lease.load(std::memory_order_acquire) > 0) return;
     Ctx& c = shared();
     const size_t nidx = (size_t) NL * NEXP;
     if (!c.ok || c.at.size() != nidx) return;
@@ -1748,6 +1769,17 @@ void boundary(Model& m) {
     g.feed_tier.drain(feed);
     g.feed_host.drain(feed);
     g.core.end_window();
+
+    // The hand-back that wrote nothing leaves seats behind: mapped arena memory that owns nobody, which is exactly
+    // where the next hot expert should go. Filling it is not the borrower's job - the borrower has already gone -
+    // and it must not be a bulk restore either, so the rows walk back in on the tier's own schedule, hottest first,
+    // a bounded handful per boundary. With nothing parked this answers 0 at its first branch: a run that never
+    // demoted pays one atomic read and changes nothing at all.
+    if (banks::rows_out() > 0) {
+        static const long long rows_cap = refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
+        static const long long mib_cap = refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
+        if (rows_cap > 0 && mib_cap > 0) banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
+    }
     if (!live_now) return;
 
     // The long check of everything a card reads, at a standstill and once every kReportEvery rounds. It waits for
@@ -1827,6 +1859,18 @@ void prefill_end() {
         if (c.at[i] >= 0) g.scan.push_back((int) i);
     g.scan_n = g.scan.size();
 }
+
+// The heat, handed out without taking this policy's lock. Somebody else's fill - the empty seats a bank hand-back
+// left - ranks with it once per candidate and must never wait on a boundary for the answer. ready and off_forever
+// are the same atomics every early branch here already reads, Core::hot() is const and decays nothing, and the
+// round counter is the one this policy publishes at its own boundary. The answer may be a round old, which is what
+// an ordering hint is allowed to be; what the bytes may hold is decided by the ledger, never by the heat. A
+// negative answer means "this run has no heat for that row at all", which sorts last.
+double heat_hint(size_t i) {
+    St& g = qs();
+    if (!g.ready.load(std::memory_order_acquire) || g.off_forever || i >= (size_t) NL * NEXP) return -1.0;
+    return g.core.hot(i, (int) g.round);
+}
 }  // namespace q2
 
 // ------------------------------------------------------------------ FNX_L2_BANK_MIB: who owns the tier right now
@@ -1845,7 +1889,62 @@ void banks_lease_end() {
 }
 
 bool banks_lease_held() {
-    return banks_lease.load(std::memory_order_acquire) > 0 || banks::rows_out() > 0;
+    // Only the lease. Rows still answering from L3 is the normal state of a tier that lent part of the card and kept
+    // serving from the rest; it is not a reason for a trader or the prompt path to stop. The lease is the window in
+    // which the bank table itself is moving, and that is the one thing they have to step around.
+    return banks_lease.load(std::memory_order_acquire) > 0;
+}
+
+// ------------------------------------------------------------------ lane 1: which queue the hit maths ride
+// FNX_L2_HIT_PRIORITY: "high" (unset), "default", "low" - the same shape FNX_ST2_PRIO uses (engine.cu), read the
+// same lower-cased way. cudaDeviceGetStreamPriorityRange's SECOND answer is the greatest priority, which is the
+// most negative number the driver hands out, so the two ends must never be swapped. The hit lanes ask for the
+// greatest end because their grid is a handful of blocks: what they compete for is the launch slot, not the SMs,
+// while a borrower's kernels are the long ones that hold an SM for milliseconds. Priority stays a hint: no range,
+// an empty range, a refused request and an unreadable name all get the plain non-blocking queue this code used
+// before, so a card that cannot grant a priority loses nothing but the preference.
+//
+// What FNX_L2_HIT_PRIORITY asked for: 1 = the greatest end, 2 = the least end, 0 = the plain queue. -1 means the
+// name could not be read, which asks for the greatest end and says so in the line below rather than throwing: a
+// decode lane that will not start is a server that does not answer, and one typo in an environment variable is
+// not worth that.
+int hit_prio_choice() {
+    const char* v = std::getenv("FNX_L2_HIT_PRIORITY");
+    if (!v) return 1;
+    char name[16] = {0};
+    size_t n = 0;
+    for (; v[n] != '\0' && n + 1 < sizeof(name); ++n)
+        name[n] = (v[n] >= 'A' && v[n] <= 'Z') ? (char) (v[n] - 'A') : v[n];
+    if (std::strcmp(name, "high") == 0) return 1;
+    if (std::strcmp(name, "default") == 0) return 0;
+    if (std::strcmp(name, "low") == 0) return 2;
+    return -1;
+}
+
+int hit_stream_open(void** out, const char* who) {
+    if (!out) return -1;
+    *out = nullptr;
+    const int asked = hit_prio_choice();
+    const int want = asked < 0 ? 1 : asked;
+    cudaStream_t* stream = reinterpret_cast<cudaStream_t*>(out);
+    int pri_lo = 0, pri_hi = 0;
+    int got = 0;   // 0 = the plain queue, whatever was asked for
+    if (want != 0) {
+        // The range first: the greatest end is the SECOND answer, and only once both ends are known may either one
+        // be asked for. An empty range (pri_lo == pri_hi) means the driver has one queue, so the plain stream below
+        // is the same queue with one fewer call.
+        if (cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi) != cudaSuccess || pri_lo == pri_hi
+            || cudaStreamCreateWithPriority(stream, cudaStreamNonBlocking, (want == 1) ? pri_hi : pri_lo) != cudaSuccess) {
+            if (cudaStreamCreateWithFlags(stream, cudaStreamNonBlocking) != cudaSuccess) return -1;
+        } else got = want;
+    } else if (cudaStreamCreateWithFlags(stream, cudaStreamNonBlocking) != cudaSuccess) return -1;
+    const char* lane = (got == 1) ? "greatest priority" : (got == 2) ? "least priority" : "plain queue";
+    if (asked < 0)
+        std::fprintf(stderr, "fnx: %s: hit lane: %s (FNX_L2_HIT_PRIORITY names none of high, default, low)%s",
+                     who ? who : "l2", lane, "\n");
+    else
+        std::fprintf(stderr, "fnx: %s: hit lane: %s%s", who ? who : "l2", lane, "\n");
+    return got;
 }
 
 // FNX_L2_DIRECT_LOAD's first half, run by model.cpp while the model is still on disk. Everything here is what
@@ -3037,11 +3136,11 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         said[why] = true;
         std::fprintf(stderr, "fnx: l2: dyn: swap: off: %s%c", why, 10);
     };
-    // A bank lease holds the tier: while a hand-back runs, or while any bank is out, part of the arena is not mapped
-    // at all. Trading into one of those bytes would be a silent write into freed memory, so this re-lay simply does
-    // not happen - the placement stays exactly as the lease left it and the LLM answers from L1 plus the banks that
-    // are still up.
-    if (banks_lease.load(std::memory_order_acquire) > 0 || banks::rows_out() > 0) {
+    // A bank lease holds the tier: a hand-back is rewriting the bank table right now, so a bank can go unmapped
+    // between the pick and the copy, and a write into it would be silent. A bank that is simply out is not a reason
+    // to stop: the pick loop below asks the ledger about every seat it lands on, and every row still live sits in a
+    // bank that is still up - which is how the tier keeps trading behind a borrower instead of freezing with it.
+    if (banks_lease.load(std::memory_order_acquire) > 0) {
         say("a bank lease holds the tier");
         return;
     }
@@ -3188,6 +3287,13 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             continue;
         }
         ++u;
+        // Is the victim's seat still real? A lease that unmapped its bank left the address reserved, so the copy
+        // would land nowhere with no error to see; an entry of -1 says the same thing about a row that is parked.
+        // Either way this victim is skipped - the next coldest of its shape answers - and not one byte moves.
+        {
+            const long long seat = c.at[(size_t) vi];
+            if (seat < 0 || !banks::span_live((size_t) seat, ly.need)) continue;
+        }
         Pair pr;
         pr.ni = ni;
         pr.vi = vi;
@@ -3585,6 +3691,15 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
                  picked.size(), slot_victims, seconds_since(t0) * 1000.0, moved, 100.0 * (double) covered / (double) since,
                  100.0 * (double) (covered + moved) / (double) since, verify ? "ok" : "off");
     last = cum;
+
+    // The same seat fill the 2Q boundary drives, for the run where FNX_L2_2Q is off and this policy owns the tier:
+    // a few of the hottest rows the tier does not hold, into mapped memory nobody claimed, at the standstill this
+    // re-lay already reached. Nothing parked means nothing to do, so a run that never demoted never gets here.
+    if (banks::rows_out() > 0) {
+        const long long rows_cap = q2::refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
+        const long long mib_cap = q2::refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
+        if (rows_cap > 0 && mib_cap > 0) banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
+    }
 }
 
 }  // namespace l2

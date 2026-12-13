@@ -45,6 +45,17 @@ bool enabled();
 // never called demote behaves exactly as it always did.
 long long rows_out();
 
+// Is any bank unmapped right now? The two live re-lay policies used to stop trading for as long as rows_out() was
+// non-zero, which also stopped them for every hour a program borrowed a few banks while the rest of the tier kept
+// answering. They may trade now; they must skip the spans this answers no to (span_live), and a seat inside a bank
+// that is out is masked out of the placement table before either policy looks at it.
+bool any_down();
+
+// May a kernel or a copy engine touch the arena span [off, off+bytes) right now? Every bank it crosses has to be
+// mapped. With the knob off, or with nothing handed back, this always says yes - the run that never called demote
+// pays one read and changes nothing.
+bool span_live(size_t off, size_t bytes);
+
 struct Status {
     bool enabled = false;          // the arena is banked
     std::string state = "unavailable";   // active | partial_l3 | demoted_l3 | unavailable
@@ -56,6 +67,12 @@ struct Status {
     int demoted_experts = 0;       // arena rows this lease has sent to L3 (0 until something was demoted)
     unsigned long long freed_vram_bytes = 0;   // what the last demote actually gave the card back
     unsigned long long ram_delta_bytes = 0;    // host RAM this lease is holding on top of what was there
+    // The empty-slot ledger, and the reason the tier can be handed back without a bulk rewrite: `free_mib` is mapped
+    // arena memory that owns nobody because a promote in "empty" mode remapped its bank without writing the old
+    // weights into it, `free_slots` is the same rows named the way a policy picks them, and `park_rows` is every row
+    // this lease still answers from L3 (parked block or the model's own file) - which is the number the prefill
+    // staging safety valve reads before it lets a kernel touch a table row.
+    long long free_mib = 0, free_slots = 0, park_rows = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
 };
 
@@ -108,7 +125,18 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
 // experts that came back with it are live again, and the rest keep answering from L3. Never a crash - a tier that is
 // only half restored still runs the LLM - but ok=false when the card gave back less than was asked, so a caller that
 // wants the whole arena back knows to retry.
-Outcome promote(Model& m, long long restore_mib, bool all);
+// `empty_slots` hands the banks back as seats that own nobody: the physical memory is mapped again, the rows this
+// lease parked stay in L3 and stay counted by rows_out(), and not one weight is written - the seconds a bulk
+// restore costs are the seconds the caller stopped. Call it through promote_empty(); the argument is here so the
+// one implementation stays in one place.
+Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots = false);
+
+// Fill the empty seats a promote_empty() left, a few rows at a time, at a standstill: exactly the copy and the
+// publish the promote does, without waiting for the whole arena. It takes the lease's own mutex with try_lock and
+// returns 0 when a demote or a promote is crossing, so a decode boundary may call it and can never invert the
+// lease -> table lock order. `max_rows` and `max_bytes` cap one call, so the fill costs the next token a bounded
+// piece of one boundary and nothing else.
+long long refill_parked(Model& m, int max_rows, long long max_bytes);
 
 }  // namespace banks
 }  // namespace l2

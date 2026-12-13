@@ -5673,6 +5673,7 @@ class Service:
         "enabled": False, "state": "unavailable", "tier_gpu": -1, "tier_free_mib": 0, "bank_mib": 0,
         "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
         "freed_vram_bytes": 0, "ram_delta_bytes": 0, "last_demote_ms": 0.0, "last_promote_ms": 0.0,
+        "free_mib": 0, "free_slots": 0, "park_rows": 0, "mode": "",
     }
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
@@ -5719,10 +5720,17 @@ class Service:
     @staticmethod
     def _l2_view(raw: dict) -> dict:
         """the engine's line in the shape the endpoints promise: the tier's ordinal spelled out (tier_gpu), the two
-        running totals named in full, and every key present even when the engine's line left it out."""
+        running totals named in full, and every key present even when the engine's line left it out.
+
+        The three seat figures (`free_mib` / `free_slots` / `park_rows`) are the empty-slot ledger of src/l2_banks.hpp:
+        mapped arena memory that owns nobody after a promote in "empty" mode, the same rows named the way a policy
+        picks them, and every row this lease still answers from L3.  They are a different thing from `tier_free_mib`,
+        which is what the driver reports as free; a caller that handed the card its room back reads the first to see
+        the tier refilling itself.  `mode` is the word the engine understood on a move line ("" on a status)."""
         view = dict(Service.L2_UNAVAILABLE)
         for k in ("state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active", "banks_demoted",
-                  "demoted_experts", "last_demote_ms", "last_promote_ms"):
+                  "demoted_experts", "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms",
+                  "last_promote_ms"):
             if raw.get(k) is not None:
                 view[k] = raw[k]
         for dst, src in (("enabled", "enabled"), ("l2_pf_active", "l2_pf_active"),

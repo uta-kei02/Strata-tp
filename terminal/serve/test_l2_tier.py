@@ -33,11 +33,11 @@ MIB = 1024 * 1024
 # GET /v1/l2/status promises exactly these keys, whether or not the tier can be moved
 PROMISED = ("enabled", "state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active",
             "banks_demoted", "l2_pf_active", "demoted_experts", "freed_vram_bytes", "ram_delta_bytes",
-            "last_demote_ms", "last_promote_ms")
+            "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms", "last_promote_ms")
 
 ACTIVE_LINE = ("L2 ok=1 enabled=1 state=active tier_gpu=0 tier_free_mib=4100 bank_mib=128 banks_total=56 "
                "banks_active=56 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 ram_bytes=0 "
-               "last_demote_ms=0 last_promote_ms=0\n")
+               "free_mib=0 free_slots=0 park_rows=0 last_demote_ms=0 last_promote_ms=0\n")
 
 UNBANKED_LINE = ACTIVE_LINE.replace("ok=1 enabled=1 state=active", "ok=1 enabled=0 state=unavailable").replace(
     "tier_gpu=0 tier_free_mib=4100 bank_mib=128 banks_total=56", "tier_gpu=-1 tier_free_mib=0 bank_mib=0 banks_total=0")
@@ -66,6 +66,13 @@ class BankEngine(ResidentEngine):
         self.status_raises = False
         self.last_demote_ms = self.last_promote_ms = 0.0
         self.asks: list[tuple] = []
+        self.modes: list[str] = []                             # the word each promote was asked with ("" = never asked)
+        # src/l2_banks.cu's own ledger, mirrored: `rows_out` is every row this lease answers from L3 (a parked block,
+        # or - with drop_host=0 - the model's own file), `seats` is the rows of it whose bank is mapped again and
+        # therefore belongs to nobody yet.  Both derive from the same demote, so a restore promote moves them
+        # together and an "empty" promote moves neither.
+        self.rows_out, self.seats = 0, 0
+        self.seat_mib = max(1, self.bank_mib // max(1, self.experts_per_bank))
 
     @property
     def state(self) -> str:
@@ -81,12 +88,29 @@ class BankEngine(ResidentEngine):
         out = {"enabled": True, "state": self.state, "tier_gpu": self.tier_gpu, "tier_free_mib": self.free,
                "bank_mib": self.bank_mib, "banks_total": self.banks_total, "banks_active": sum(self.live),
                "banks_demoted": demoted, "l2_pf_active": self.pf_active,
-               "demoted_experts": demoted * self.experts_per_bank,
+               "demoted_experts": self.rows_out,
                "freed_bytes": (demoted * self.bank_mib + (0 if self.pf_active else self.pf_mib)) * MIB,
-               "ram_bytes": self.parked_mib * MIB, "last_demote_ms": self.last_demote_ms,
-               "last_promote_ms": self.last_promote_ms}
+               "ram_bytes": self.parked_mib * MIB, "free_mib": self.seats * self.seat_mib,
+               "free_slots": self.seats, "park_rows": self.rows_out,
+               "last_demote_ms": self.last_demote_ms, "last_promote_ms": self.last_promote_ms}
         out.update(extra)
         return out
+
+    def _mode_word(self) -> dict:
+        """the word the last promote was asked with, echoed back exactly as the engine's line does (`mode=empty`).
+        A status line carries no mode of its own, and neither does a caller that never learned the word."""
+        return {"mode": self.modes[-1]} if self.modes and self.modes[-1] else {}
+
+    def l2_refill(self, rows: int) -> int:
+        """What the tier's own scoring does at a standstill (q2::boundary / q2::relay_picks calling
+        banks::refill_parked, src/l2_offload.cu): it copies hot L3 rows into the empty seats.  Nothing outside the
+        engine calls it, so a test drives it the way a decode round would - each row that lands takes one seat out
+        of the ledger, and once its parked block is empty the host RAM goes with it."""
+        moved = max(0, min(int(rows), self.seats, self.rows_out))
+        self.seats -= moved
+        self.rows_out -= moved
+        self.parked_mib = max(0, self.parked_mib - moved * self.seat_mib)
+        return moved
 
     def l2_status(self, timeout: float = 15.0) -> dict:
         if self.status_raises:
@@ -120,6 +144,7 @@ class BankEngine(ResidentEngine):
         for i in take:
             self.live[i] = False
         self.parked_mib += need
+        self.rows_out += len(take) * self.experts_per_bank     # every row of a cold bank answers from L3 now
         if pf_down:
             self.pf_active = False
         before, self.free = self.free, self.free + room
@@ -141,14 +166,20 @@ class BankEngine(ResidentEngine):
                          free_after_mib=self.free, take_ms=self.last_demote_ms,
                          why=why)
 
-    def l2_promote(self, restore_mib: int | None = None, all_: bool = True, timeout: float = 30.0) -> dict:
+    def l2_promote(self, restore_mib: int | None = None, all_: bool = True, timeout: float = 30.0,
+                   mode: str = "") -> dict:
+        """`mode="empty"` (src/l2_banks.cu's hand-back that writes nothing): the banks are mapped again and the
+        parked rows stay in L3, so the arena comes back as seats the point policy fills with whatever is hot now.
+        Any other word - and every caller that predates it - restores the weights, exactly as before."""
         self.asks.append(("promote", restore_mib, all_, timeout))
+        self.modes.append(str(mode or "").strip().lower())
+        empty = self.modes[-1] == "empty"
         t0 = time.monotonic()
         down = [i for i, up in enumerate(self.live) if not up]
         if not down:
             return self._raw(ok=True, met=True, banks=0, experts=0, freed_mib=0, ram_mib=self.parked_mib,
                              pf_bypassed=not self.pf_active, free_before_mib=self.free, free_after_mib=self.free,
-                             take_ms=0.0, why="the arena is already whole")
+                             take_ms=0.0, why="the arena is already whole", **self._mode_word())
         want = down if all_ or restore_mib is None else down[: -(-int(restore_mib) // self.bank_mib)]
         budget = (len(down) * self.bank_mib + self.pf_mib) if self.give_back is True else (
             0 if self.give_back is False else int(self.give_back))
@@ -161,22 +192,33 @@ class BankEngine(ResidentEngine):
         pf_back = (not self.pf_active) and len(back) == len(want) and left >= self.pf_mib
         for i in back:
             self.live[i] = True
-        if self.drop_host:
-            self.parked_mib = max(0, self.parked_mib - len(back) * self.bank_mib)
+        if empty:
+            # nothing was written: the memory is mapped again and owns nobody, so it is a seat, not a row
+            self.seats += len(back) * self.experts_per_bank
+        else:
+            self.rows_out = max(0, self.rows_out - len(back) * self.experts_per_bank)
+            if self.drop_host:
+                self.parked_mib = max(0, self.parked_mib - len(back) * self.bank_mib)
         self.pf_active = self.pf_active or pf_back
         # a promote takes the room back: what was free on the card is allocated to the tier again
         before, self.free = self.free, self.free - len(back) * self.bank_mib - (self.pf_mib if pf_back else 0)
         self.last_promote_ms = round((time.monotonic() - t0) * 1000, 3)
         met = len(back) == len(want)
-        why = (f"the card gave back {len(back)} of {len(want)} banks (free {self.free} MiB): retry when it is quieter"
-               if not met else ("the arena is whole again" if self.pf_active else
-                                "the prompt path's streamed slots are still out: the card will not give their "
-                                "memory back yet"))
+        if met and self.pf_active and empty:
+            why = (f"the banks came back as empty seats: {len(back)} mapped, nothing written back, "
+                   f"{self.rows_out} rows still answering from L3 until the point policy fills them")
+        elif not met:
+            why = (f"the card gave back {len(back)} of {len(want)} banks (free {self.free} MiB): retry when it "
+                   f"is quieter")
+        else:
+            why = ("the arena is whole again" if self.pf_active else
+                   "the prompt path's streamed slots are still out: the card will not give their memory back yet")
         return self._raw(ok=met and self.pf_active, met=met, banks=len(back),
-                         experts=len(back) * self.experts_per_bank,
+                         experts=0 if empty else len(back) * self.experts_per_bank,
                          freed_mib=len(back) * self.bank_mib + (self.pf_mib if pf_back else 0),
                          ram_mib=self.parked_mib, pf_bypassed=not self.pf_active, free_before_mib=before,
-                         free_after_mib=self.free, take_ms=self.last_promote_ms, why=why)
+                         free_after_mib=self.free, take_ms=self.last_promote_ms, why=why,
+                         **self._mode_word())
 
 
 class EngineLines(unittest.TestCase):
@@ -230,6 +272,37 @@ class EngineLines(unittest.TestCase):
         self.assertEqual(sent, "L2PROMOTE restore_mib=none all=1\n")
         sent, _ = self.ask(lambda e: e.l2_promote(restore_mib=512, all_=False))
         self.assertEqual(sent, "L2PROMOTE restore_mib=512 all=0\n")
+
+    def test_the_promote_line_can_ask_for_the_seats_instead_of_the_weights(self):
+        """`mode=` is one more key on the same line (tools/sfnx.cpp).  A word the front end does not know is never
+        written at all, so the engine before the word sees the line it has always seen."""
+        sent, _ = self.ask(lambda e: e.l2_promote(mode="empty"))
+        self.assertEqual(sent, "L2PROMOTE restore_mib=none all=1 mode=empty\n")
+        sent, _ = self.ask(lambda e: e.l2_promote(restore_mib=1024, all_=False, mode="restore"))
+        self.assertEqual(sent, "L2PROMOTE restore_mib=1024 all=0 mode=restore\n")
+        sent, _ = self.ask(lambda e: e.l2_promote(mode="sideways"))
+        self.assertEqual(sent, "L2PROMOTE restore_mib=none all=1\n")
+
+    def test_the_empty_hand_back_line_carries_the_seat_ledger_and_the_word(self):
+        # what sfnx answers a promote(mode=empty) with: the banks back as seats (experts=0 - not one weight moved),
+        # the ledger showing every row still answered from L3, and `mode=empty` on the same line it answered on
+        line = ("L2 ok=1 met=1 banks=21 experts=0 freed_mib=2688 ram_mib=2688 pf_bypassed=0 free_before_mib=4593 "
+                "free_after_mib=1906 take_ms=41 state=active enabled=1 tier_gpu=0 tier_free_mib=1906 bank_mib=128 "
+                "banks_total=45 banks_active=45 banks_demoted=0 l2_pf_active=1 demoted_experts=1326 freed_bytes=0 "
+                "ram_bytes=3473408000 free_mib=2688 free_slots=1326 park_rows=1326 last_demote_ms=1671 "
+                "last_promote_ms=41 mode=empty why=the banks came back as empty seats: 21 mapped, nothing written "
+                "back, 1326 rows still answering from L3 until the point policy fills them\n")
+        out = StrataEngine._l2_parse(line)
+        self.assertEqual(out["mode"], "empty")
+        self.assertEqual(out["experts"], 0)
+        self.assertEqual((out["free_mib"], out["free_slots"], out["park_rows"]), (2688, 1326, 1326))
+        self.assertTrue(out["why"].startswith("the banks came back as empty seats"))
+        view = Service._l2_view(out)
+        self.assertEqual(view["mode"], "empty")
+        self.assertEqual(view["state"], "active")
+        self.assertEqual((view["banks_active"], view["banks_demoted"]), (45, 0))
+        self.assertEqual((view["free_mib"], view["free_slots"], view["park_rows"]), (2688, 1326, 1326))
+        self.assertEqual(view["tier_free_mib"], 1906)             # the driver's room, a different number entirely
 
     def test_a_refusal_is_the_engines_reason_and_a_dead_engine_is_engine_died(self):
         with self.assertRaisesRegex(ValueError, "host RAM"):
@@ -585,6 +658,12 @@ class TheView(unittest.TestCase):
         self.assertEqual(view["banks_total"], 0)
         self.assertIs(view["enabled"], False)
 
+    def test_a_tier_that_was_never_moved_reports_no_seats_and_no_word(self):
+        view = Service._l2_view({"state": "active", "banks_total": 45, "banks_active": 45})
+        self.assertEqual(sorted(view), sorted(PROMISED))
+        self.assertEqual((view["free_mib"], view["free_slots"], view["park_rows"]), (0, 0, 0))
+        self.assertEqual(view["mode"], "")
+
 
 class Http(unittest.TestCase):
     """The three endpoints over the mock: a partial demote, a full one, the LLM through it, and back."""
@@ -834,7 +913,93 @@ class Http(unittest.TestCase):
         self.engine.give_back = True                                                # and the retry finishes it
         self.assertEqual(self.promote(all=True)[1]["state"], "active")
 
-    # ------------------------------------------------------------------ the body and the window
+    # ------------------------------------------------------------------ the hand-back that writes nothing
+    def test_a_promote_in_empty_mode_hands_back_the_seats_and_keeps_every_weight_in_l3(self):
+        """The borrower that finished mid-story wants the room, not the arena's old tenants.  The banks are mapped
+        again, no D2H copy runs, so `park_rows` (and the host RAM holding them) does not move - which is exactly what
+        keeps the prefill staging safety valve shut - while the whole card is answerable again as empty seats."""
+        self.assertEqual(self.demote(all=True)[1]["state"], "demoted_l3")
+        code, body = self.promote(all=True, mode="empty")
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["met_target"])
+        self.assertEqual(body["state"], "active")
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (0, 56))
+        self.assertEqual(body["mode"], "empty")                                 # the word the engine understood
+        self.assertEqual((body["free_slots"], body["free_mib"]), (56 * 8, 56 * 128))
+        self.assertEqual(sum(self.engine.live), 56)                             # every bank mapped again
+        self.assertEqual(body["park_rows"], 56 * 8)                             # all of them still answered from L3
+        self.assertEqual(body["demoted_experts"], 56 * 8)                       # rows_out did not move
+        self.assertEqual(body["ram_delta_bytes"], 56 * 128 * MIB)               # and neither did the parked RAM
+        self.assertEqual(body["free_after_mib"], 4100)                          # the room went back to the banks
+        self.assertTrue(body["l2_pf_active"])
+        self.assertEqual(self.engine.modes, ["empty"])
+        self.assertEqual(self.chat()[0], 200)                                   # the LLM never stopped
+
+    def test_a_restore_hand_back_moves_the_weights_and_leaves_no_seats(self):
+        """The same tier, the ordinary word: the parked rows are written back, so the ledger empties with the park."""
+        self.assertEqual(self.demote(all=True)[1]["state"], "demoted_l3")
+        code, body = self.promote(all=True, mode="restore")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["mode"], "restore")
+        self.assertEqual((body["free_mib"], body["free_slots"], body["park_rows"]), (0, 0, 0))
+        self.assertEqual(self.engine.seats, 0)                                  # seats only ever come from "empty"
+        self.assertEqual(body["demoted_experts"], 0)
+        self.assertEqual(body["ram_delta_bytes"], 0)                            # the park released with it
+        self.assertEqual(self.engine.modes, ["restore"])
+
+    def test_a_partial_empty_hand_back_leaves_the_cold_banks_down_and_their_seats_empty(self):
+        """Status through a partial demote and a partial hand-back: seats only ever appear in banks the promote
+        mapped again, and the banks it left out keep answering from L3."""
+        self.assertEqual(self.demote(target_free_mib=8000)[1]["banks_demoted"], 31)
+        code, body = self.promote(restore_mib=1280, mode="empty")               # 10 banks back, as seats
+        self.assertEqual(code, 200, body)
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (21, 35))
+        self.assertEqual(body["state"], "partial_l3")
+        self.assertEqual(body["free_slots"], 10 * 8)                            # only what it mapped again
+        self.assertEqual(body["park_rows"], 31 * 8)                             # nothing came out of L3
+        self.assertEqual(self.tier()["state"], "partial_l3")
+        self.assertEqual(self.tier()["free_slots"], 10 * 8)
+        self.assertEqual(self.promote(all=True, mode="empty")[1]["state"], "active")
+        tier = self.tier()
+        self.assertEqual((tier["banks_demoted"], tier["banks_active"]), (0, 56))
+        self.assertEqual(tier["free_slots"], 31 * 8)                            # all 31 banks are seats now
+        self.assertEqual(tier["park_rows"], 31 * 8)
+
+    def test_the_tier_fills_its_own_seats_and_the_ledger_walks_down_with_them(self):
+        """The reason an empty hand-back is not a lie about the weights: FNX_L2_DYN / 2Q fill the seats from L3 at
+        their own standstill (banks::refill_parked), each row that lands closing one seat and - when its parked
+        block is empty - giving the host RAM back.  The status line is what a caller watches happen."""
+        self.assertEqual(self.demote(all=True)[0], 200)
+        self.assertEqual(self.promote(all=True, mode="empty")[1]["free_slots"], 56 * 8)
+        self.assertEqual(self.engine.l2_refill(64), 64)                         # one decode round's hot rows
+        body = self.tier()
+        self.assertEqual((body["banks_active"], body["banks_demoted"]), (56, 0))  # the banks never went back down
+        self.assertEqual((body["free_slots"], body["free_mib"]), (56 * 8 - 64, (56 * 8 - 64) * 16))
+        self.assertEqual((body["park_rows"], body["demoted_experts"]), (56 * 8 - 64, 56 * 8 - 64))
+        self.assertEqual(body["ram_delta_bytes"], (56 * 128 - 64 * 16) * MIB)   # parked blocks freed as they land
+        self.assertEqual(self.engine.l2_refill(1 << 20), 56 * 8 - 64)           # the rest of the way, capped
+        whole = self.tier()
+        self.assertEqual((whole["free_mib"], whole["free_slots"], whole["park_rows"]), (0, 0, 0))
+        self.assertEqual(whole["ram_delta_bytes"], 0)
+        self.assertEqual(whole["state"], "active")
+        self.assertEqual(self.demote(target_free_mib=8000)[1]["banks_demoted"], 31)   # and it all demotes again
+
+    def test_a_demote_that_parked_nothing_still_hands_back_seats(self):
+        """FNX_L2_DROP_HOST=0: the L3 copies never left, so the rows answer from the model's own file.  The empty
+        hand-back is the same shape - seats, no writes - and the RAM figure it reports stays zero."""
+        self.tearDown()
+        self.setUp(BankEngine(ByteTokenizer(), drop_host=0))
+        self.assertEqual(self.demote(all=True)[1]["state"], "demoted_l3")
+        code, body = self.promote(all=True, mode="empty")
+        self.assertEqual(code, 200, body)
+        self.assertEqual((body["banks_demoted"], body["banks_active"]), (0, 56))
+        self.assertEqual(body["free_slots"], 56 * 8)
+        self.assertEqual(body["park_rows"], 56 * 8)
+        self.assertEqual(body["ram_delta_bytes"], 0)
+        self.assertEqual(self.promote(all=True)[1]["state"], "active")           # restore afterwards: still fine
+
+        # ------------------------------------------------------------------ the body and the window
     def test_the_body_is_validated_before_the_tier_moves(self):
         for bad in ({"target_free_mib": True}, {"target_free_mib": -1}, {"target_free_mib": 1.5},
                     {"target_free_mib": "8 GiB"}, {"release_mib": -100}, {"all": "maybe"}, {"all": 2},
@@ -842,10 +1007,11 @@ class Http(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.demote(**bad)[0], 400, bad)
         for bad in ({"restore_mib": True}, {"restore_mib": -1}, {"restore_mib": 1.5}, {"all": "maybe"},
-                    {"timeout_s": -0.5}):
+                    {"mode": "sideways"}, {"mode": 2}, {"timeout_s": -0.5}):
             with self.subTest(bad=bad):
                 self.assertEqual(self.promote(**bad)[0], 400, bad)
         self.assertEqual(self.engine.asks, [])
+        self.assertEqual(self.engine.modes, [])                                 # a bad body never reaches the tier
 
     def test_a_whole_number_of_mib_written_as_a_float_is_still_a_whole_number(self):
         """The client that serializes its ask as JSON writes 4500.0; the tier is banks, so a whole number of floats
