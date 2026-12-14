@@ -319,12 +319,15 @@ class Settings(unittest.TestCase):
         # is a name, not a number, so a twin of the table is the only place a renamed strategy can be caught.
         "evolve_strategy", "bg_evolve_max_steps", "bg_evolve_budget_s", "bg_evolve_target_cos",
         "bg_evolve_target_pooled",
-        # and the six that decide who conditions a picture and how the borrowed card is promised back: whose encoder
-        # draws, whether a fork graduates on an absolute cosine or on the best it reached inside a time budget,
-        # whether the very first picture may come from the learned expert, how long the distiller may run before it
-        # must answer, whether the banks come home full or as empty slots, and whether the learner may ask for room.
+        # and the seven that decide who conditions a picture and how the borrowed card is promised back: whose
+        # encoder draws, whether a fork graduates on an absolute cosine or on the best it reached inside a time
+        # budget, whether the very first picture may come from the learned expert, how long the distiller may run
+        # before it must answer, whether the banks come home full or as empty slots, whether the learner may ask
+        # for room, and which seats a fork may be grown on at all - the rows a prompt really fired on, or the
+        # coldest ones the tier could find.  The last one went missing exactly the way the five above did: a
+        # settings file that asked the pool for fired experts got no name to ask about.
         "use_default_encoder", "graduation_mode", "apply_from_first", "time_budget_s", "promote_mode",
-        "bg_l2_auto_demote"})
+        "bg_l2_auto_demote", "fork_source_policy"})
     # the front of a guarded command: a transient systemd scope, which execs the worker as this very process
     GUARD = ["systemd-run", "--user", "--scope", "--quiet"]
 

@@ -46,6 +46,7 @@
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/l2_banks.hpp"
+#include "../src/l2_offload.hpp"
 #include "../src/l2_sim_trace.hpp"
 #include "../src/session.hpp"
 #include "../src/tap.hpp"
@@ -64,6 +65,19 @@ void say(const std::string& line) {
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+}
+
+// How many fired rows a tap line names for the warm fork policy (FNX_TAP_WARM, default 16; 0 names none). Asking
+// must never cost a turn its tap, so a garbage value answers with the default rather than throwing on the way out.
+int warm_k() {
+    long long k = 16;
+    try {
+        k = fnx::env_int("FNX_TAP_WARM", 16);
+    } catch (const std::exception&) {
+        k = 16;
+    }
+    if (k <= 0) return 0;
+    return k > 4096 ? 4096 : (int) k;   // one word on a line, so a huge K is a mistake, not a plan
 }
 
 // L2STATUS / L2DEMOTE / L2PROMOTE (src/l2_banks.hpp): the spare card's expert tier, as banks the LLM keeps while a
@@ -966,8 +980,43 @@ struct Server {
         }
     };
 
-    // h_pre and the coldest slots, said the moment the prompt has been read: whoever grows an adapter out of these
-    // rows (xmoe_rw's cold-slot clone) starts on them while the reply is still being thought.
+    // Is entry i one of the rows a bank lease still answers from L3? Read out of the lease's published bitmap
+    // (l2_banks.hpp: parked_words / parked_bits, acquire order): no lease taken, nothing waited for, and every bit
+    // is 0 on a run that never demoted. Such a row keeps its arena offset, yet no card can read it in place until a
+    // promote lifts it back, so the arena must not offer it as a fork seat that is warm.
+    static bool parked_row(size_t i) {
+        const int words = fnx::l2::banks::parked_words();
+        if (words <= 0) return false;
+        const std::atomic<unsigned long long>* bits = fnx::l2::banks::parked_bits();
+        if (bits == nullptr) return false;
+        const size_t w = i >> 6;
+        if (w >= (size_t) words) return false;
+        return ((bits[w].load(std::memory_order_acquire) >> (i & 63)) & 1ULL) != 0;
+    }
+
+    // Who can run this expert between two windows, as one word: "L2" the spare card's arena, "L1" a first-tier
+    // card's own slot, "" nobody right now. Every table read here is a published snapshot the LLM's own paths read
+    // too - the arena's offsets, the lease's parked bitmap, the model's residency table - so asking takes a couple
+    // of loads and no lock, and answers nothing about the cards the engine has never placed. An expert the model
+    // never loaded (resident[l][x] == 0) is left nameless: a fork on a slot this run cannot run is worse than no
+    // fork at all, so it drops out of the warm list instead of reaching a worker as an unreachable seat.
+    const char* expert_tier(int l, int x) const {
+        const size_t i = (size_t) l * (size_t) fnx::NEXP + (size_t) x;
+        const fnx::l2::Ctx& c = fnx::l2::ctx();
+        if (c.ok && i < (size_t) c.at.size() && c.at[i] >= 0 && !parked_row(i)) return "L2";
+        if (m.resident.empty()) return "L1";   // no table built: every routed expert sits in a card's own slot
+        if (l >= 0 && l < (int) m.resident.size() && x >= 0 && x < (int) m.resident[l].size())
+            return m.resident[l][x] ? "L1" : "";
+        return "";
+    }
+
+    // h_pre, the coldest slots and the warmest runnable ones, said the moment the prompt has been read: whoever
+    // grows an adapter out of these rows (xmoe_rw's cold-slot clone) starts on them while the reply is still being
+    // thought, and its warm fork policy (l2_fork_pool) books the seats the prompt actually fired on - so both leave
+    // together, before a single token of the answer exists. warm is read-only: the tally is looked at and never
+    // flushed, the arena offsets and residency table are only read, and the tier's own refill may move a row to
+    // another tier between this line and the fork. Right after a promote in "empty" mode the parked rows are still
+    // answering from L3, so a row that fired can be nameless here; the next window's list holds it again.
     void tap_pre(const GenReq& r) {
         if (r.tap.empty() || !fnx::tap::armed()) return;
         int rows = 0;
@@ -984,9 +1033,14 @@ struct Server {
             if (!err.empty()) std::fprintf(stderr, "sfnx: tap=%s: h_pre: %s\n", r.tap.c_str(), err.c_str());
             return;   // a prompt that reused its whole cache has no new rows to give
         }
+        // hottest first, and only rows some tier can run: the pool's own rank drops fire_count 0 and any other tier,
+        // so a tall tally with no L2/L1 answer says nothing here rather than sending a worker chasing cold slots
+        const auto hot = fnx::tap::pick_warm(tally, fnx::NL, fnx::NEXP, warm_k(),
+                                             [this](int l, int x) { return expert_tier(l, x); });
         say("TAP " + std::to_string(r.seq) + " pre=" + path + " pre_rows=" + std::to_string(rows) + " dim=" +
             std::to_string(fnx::tap::dim()) + " layer=" + std::to_string(fnx::tap::layer()) + " cold=" +
-            fnx::tap::cold_csv(fnx::tap::pick_cold(tally, fnx::NL, fnx::NEXP, r.cold)));
+            fnx::tap::cold_csv(fnx::tap::pick_cold(tally, fnx::NL, fnx::NEXP, r.cold)) + " warm=" +
+            fnx::tap::warm_csv(hot));
     }
 
     // h_post: the newest row of the window that ended this turn - the head mixer's read, the buffer dd("result_norm")

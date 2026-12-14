@@ -9,6 +9,7 @@
 //    h_post  the newest row of the window that ended the turn, the head mixer's read (the same buffer
 //            dd("result_norm") dumps), as one float16 [1, N] .npy;
 //    cold    the K (layer, expert) pairs the routing tally fired least often, as l:e,l:e.
+//    warm    the K pairs it fired most often that some tier can still run, as l:e:fires:TIER (TIER = L2 | L1).
 //
 //  Both files land through a name nobody reads and a rename, so a reader never sees half a tensor. The row math -
 //  which rows of a chunk belong to the tail, and in which order a round buffer holds them - is here rather than in the
@@ -191,6 +192,66 @@ inline std::string cold_csv(const std::vector<std::pair<int, int>>& v) {
     for (const auto& p : v) {
         if (!s.empty()) s += ",";
         s += std::to_string(p.first) + ":" + std::to_string(p.second);
+    }
+    return s;
+}
+
+// The warm side of the same tally, for the learner that grows a fork out of the slots a prompt actually used
+// (xmoe_rw's warm L2/L1 fork policy) rather than out of the coldest ones. The tally alone is not enough for that:
+// a fork has to sit on an expert some tier can run right now, and an expert whose bank went back to a borrower
+// answers from L3 - the parked block or the model's own file - until the tier's refill lifts it up again. So each
+// fired pair carries the tier that holds its weights:
+//
+//   fires  the pair's fire count: both halves of the [decode | prompt][NL][NEXP] tally together
+//   tier   who holds the weights - "L2" the spare card's arena, "L1" a first-tier card's own slot, "" nobody.
+struct Fired {
+    int layer = 0;
+    int expert = 0;
+    unsigned long long fires = 0;
+    std::string tier;
+};
+
+// The K hottest pairs that both fired and have a tier. `tier_of(layer, expert)` answers from the caller's own
+// tables - the arena's offsets, the bank lease's parked bitmap, the model's residency table - so this file keeps
+// touching no Engine, no tier, no CUDA and no lock. A pair it leaves nameless drops out instead of reaching a
+// worker as a slot no card can run, and a pair that never fired is not anybody's warm expert. Ordering is
+// deterministic: fires descending, then the lower layer, then the lower expert, so two turns of one engine that
+// fired the same way name the same rows.
+template <class TierFn>
+inline std::vector<Fired> pick_warm(const std::vector<unsigned>& counts, int nl, int nexp, int k,
+                                    const TierFn& tier_of) {
+    std::vector<Fired> out;
+    if (nl <= 0 || nexp <= 0 || k <= 0) return out;
+    const size_t half = (size_t) nl * (size_t) nexp;
+    if (counts.size() < half) return out;   // a tally that is not the whole table is not guessed at
+    for (int l = 0; l < nl; ++l)
+        for (int x = 0; x < nexp; ++x) {
+            const size_t i = (size_t) l * (size_t) nexp + (size_t) x;
+            unsigned long long f = counts[i];
+            if (counts.size() >= 2 * half) f += counts[half + i];
+            if (f == 0) continue;
+            const std::string t = tier_of(l, x);
+            if (t.empty()) continue;
+            out.push_back({l, x, f, t});
+        }
+    const size_t want = (size_t) k < out.size() ? (size_t) k : out.size();
+    std::partial_sort(out.begin(), out.begin() + want, out.end(), [](const Fired& a, const Fired& b) {
+        if (a.fires != b.fires) return a.fires > b.fires;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+    out.resize(want);
+    return out;
+}
+
+// the same list a python worker can book: "l:e:fires:TIER,l:e:fires:TIER,...". One word, no spaces, and only the
+// two tiers the pool's own rank reads are ever spelled here.
+inline std::string warm_csv(const std::vector<Fired>& v) {
+    std::string s;
+    for (const Fired& f : v) {
+        if (!s.empty()) s += ",";
+        s += std::to_string(f.layer) + ":" + std::to_string(f.expert) + ":" + std::to_string(f.fires) + ":" +
+             f.tier;
     }
     return s;
 }

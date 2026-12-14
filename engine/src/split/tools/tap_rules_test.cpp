@@ -7,7 +7,9 @@
 //      and on failure says why without leaving a half file at the name a reader would open;
 //   4. pick_cold() names the K coldest (layer, expert) pairs of the engine's own [decode | prompt][NL][NEXP] tally,
 //      deterministically (ties to the lower layer, then the lower expert), and cold_csv() spells them for a worker;
-//   5. dir_ok() refuses the one word a request line cannot carry (a space).
+//   5. pick_warm() names the K hottest pairs that fired AND that some tier can run (tier_of() non-empty), in the
+//      same deterministic order, and warm_csv() spells "l:e:fires:TIER" for a worker's warm fork policy;
+//   6. dir_ok() refuses the one word a request line cannot carry (a space).
 // Exit 0 when all pass; each failure printed.
 #include <cerrno>
 #include <cstdint>
@@ -229,7 +231,48 @@ int main() {
         check(cold_csv({}).empty(), "an empty list is an empty word");
     }
 
-    // 6. the one word a request line carries
+    // 6. the warm side of the same tally: hottest first, and only rows a tier can actually run
+    {
+        // the same desk as section 5: [decode | prompt][NL][NEXP], two layers, three experts
+        std::vector<unsigned> c(2 * 2 * 3, 0);
+        const auto at = [](int half, int l, int x) { return (size_t) half * 6 + (size_t) l * 3 + (size_t) x; };
+        c[at(0, 0, 0)] = 5;
+        c[at(1, 0, 0)] = 9;    // (0,0) fires 5 + 9 = 14, and the arena holds its weights
+        c[at(0, 0, 1)] = 40;   // (0,1) fires 40: the hottest pair a tier can run
+        c[at(1, 0, 2)] = 3;    // (0,2) fires only on the prompt side, in a first-tier card's own slot
+        c[at(0, 1, 0)] = 100;  // (1,0) fires 100 - the warmest row on the desk - but nobody can run it right now
+        c[at(1, 1, 1)] = 7;    // (1,1) fires 7, also in the arena; (1,2) never fired, and would be "L2" too
+        const auto tier = [](int l, int x) -> std::string {
+            if (l == 1 && x == 0) return "";   // its bank went back to a borrower: L3 answers, so it is not warm
+            if (l == 0 && x == 2) return "L1";
+            return "L2";
+        };
+        const std::vector<Fired> hot = pick_warm(c, 2, 3, 4, tier);
+        check(warm_csv(hot) == "0:1:40:L2,0:0:14:L2,1:1:7:L2,0:2:3:L1",
+              "hottest first, both tally halves counted, and the nameless pair drops out of the list");
+        // a bigger K than there are runnable rows hands back every runnable row, still ordered
+        const std::vector<Fired> all = pick_warm(c, 2, 3, 99, tier);
+        check(all.size() == 4, "K over the runnable count clamps to that count");
+        check(warm_csv(all) == "0:1:40:L2,0:0:14:L2,1:1:7:L2,0:2:3:L1", "and the whole list keeps the same order");
+        // ties break by layer then expert, so two turns that fired the same way name the same rows
+        std::vector<unsigned> even(2 * 2 * 3, 4);   // every row, both halves: 4 + 4 fires each
+        const std::vector<Fired> flat = pick_warm(even, 2, 3, 4, [](int, int) { return std::string("L2"); });
+        check(warm_csv(flat) == "0:0:8:L2,0:1:8:L2,0:2:8:L2,1:0:8:L2", "tied fires break by layer then expert");
+        // a row that fired for every layer but names no tier is not anybody's warm expert
+        const std::vector<Fired> none = pick_warm(even, 2, 3, 8, [](int, int) { return std::string(); });
+        check(none.empty(), "no runnable tier anywhere: an empty warm list, not a guess");
+        // one half of the table is a legal tally (FNX_ROUTE_COUNT writes both, but a caller may hold only one)
+        const std::vector<Fired> one = pick_warm(std::vector<unsigned>(6, 2), 2, 3, 99, tier);
+        check(warm_csv(one) == "0:0:2:L2,0:1:2:L2,0:2:2:L1,1:1:2:L2,1:2:2:L2", "one half tallies on its own");
+        // a tally that is off, too short, or asks for nothing
+        check(pick_warm({}, 2, 3, 8, tier).empty(), "no tally at all (FNX_ROUTE_COUNT off): no warm rows");
+        check(pick_warm(c, 2, 3, 0, tier).empty(), "K 0 asks for nothing");
+        check(pick_warm(std::vector<unsigned>(5, 1), 2, 3, 8, tier).empty(),
+              "a tally that is not the whole table is not guessed at");
+        check(warm_csv({}).empty(), "an empty list is an empty word");
+    }
+
+    // 7. the one word a request line carries
     check(dir_ok("/some/where"), "a plain directory is fine");
     check(dir_ok("a/b-c.d_e/1"), "so is one with the punctuation a path may hold");
     check(!dir_ok(""), "empty is not a directory");

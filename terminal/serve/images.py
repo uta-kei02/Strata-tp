@@ -1672,28 +1672,43 @@ class ImageGen:
                 # Whose experts are these growing into?  Told to the ledger once, before the grow, and never a reason
                 # to lose a picture when the ledger says no
                 jit_fork_l2(self, worker, cfg, s, job, jit_fork_rows(pre))
-            if why is None and worker.send(jit_row("pre_evolve", cfg, s, job,
-                                                   hidden_pre_path=str(pre.get("path")),
-                                                   cold_experts=pre.get("cold") or None,
-                                                   bootstrap_prompts=jit_seeds(self, cfg, s) or None,
-                                                   prompt=job["prompt"], threaded=True)):
-                why = self._jit_settled(
-                    worker.wait_for(("pre_evolve_accepted", "pre_evolve_ready"), float(s["timeout_s"]), cancel),
-                    worker, s, cancel, "growing")
-            elif why is None:
-                why = "the xmoe_rw synthesis worker died before it was asked to grow"
-            if why is None and worker.send(jit_row("finalize_and_render", cfg, s, job,
-                                                   hidden_pre_path=str(pre.get("path")),
-                                                   h_post_path=(post or {}).get("path"), prompt=job["prompt"],
-                                                   negative_prompt=job.get("negative_prompt") or None,
-                                                   width=job["width"], height=job["height"], steps=job["steps"],
-                                                   cfg_scale=_scale_of(job, cfg), seed=job["seed"],
-                                                   keep_open=True if keep else None,
-                                                   out_png=str(out if out is not None else work / "out.png"))):
-                why = self._jit_settled(worker.wait_for(("done",), float(s["timeout_s"]), cancel),
-                                        worker, s, cancel, "drawing")
-            elif why is None:
-                why = "the xmoe_rw synthesis worker died before it was asked to draw"
+            # Which seats may a fork be grown on this turn?  Read off the tap line the moment the prefill fired it,
+            # and carried on both commands: the grow books them, and a fresh turn opened by the draw command needs
+            # the same names to book them with.  Empty means the tier could name nothing it can run - a promote in
+            # "empty" mode leaves the fired rows parked in L3 until the refill lifts them - and then the row simply
+            # carries nothing, which is what every run that fell back to cold slots has always sent.
+            warm = jit_warm_note(self._say, pre) if why is None else []
+            if why is None:
+                got, alive = jit_send_once(worker, jit_row("pre_evolve", cfg, s, job,
+                                                           hidden_pre_path=str(pre.get("path")),
+                                                           cold_experts=pre.get("cold") or None,
+                                                           warm_experts=warm or None,
+                                                           bootstrap_prompts=jit_seeds(self, cfg, s) or None,
+                                                           prompt=job["prompt"], threaded=True),
+                                           ("pre_evolve_accepted", "pre_evolve_ready"),
+                                           float(s["timeout_s"]), cancel)
+                if not alive:
+                    why = "the xmoe_rw synthesis worker died before it was asked to grow"
+                else:
+                    why = self._jit_settled(got, worker, s, cancel, "growing")
+            if why is None:
+                got, alive = jit_send_once(worker, jit_row("finalize_and_render", cfg, s, job,
+                                                           hidden_pre_path=str(pre.get("path")),
+                                                           h_post_path=(post or {}).get("path"),
+                                                           prompt=job["prompt"],
+                                                           negative_prompt=job.get("negative_prompt") or None,
+                                                           warm_experts=warm or None,
+                                                           width=job["width"], height=job["height"],
+                                                           steps=job["steps"], cfg_scale=_scale_of(job, cfg),
+                                                           seed=job["seed"],
+                                                           keep_open=True if keep else None,
+                                                           out_png=str(out if out is not None
+                                                                       else work / "out.png")),
+                                           ("done",), float(s["timeout_s"]), cancel)
+                if not alive:
+                    why = "the xmoe_rw synthesis worker died before it was asked to draw"
+                else:
+                    why = self._jit_settled(got, worker, s, cancel, "drawing")
         finally:
             if why:
                 self._jit_hang_up(worker, cfg, s, why, job)
@@ -2599,22 +2614,41 @@ JIT_CONFIG_FIELDS = frozenset({
     # settings file and no environment name can reach any of them.
     "evolve_strategy", "bg_evolve_max_steps", "bg_evolve_budget_s", "bg_evolve_target_cos",
     "bg_evolve_target_pooled",
-    # and the six that decide who conditions a picture and how the card is promised back.  Left out here, no
+    # and the seven that decide who conditions a picture and how the card is promised back.  Left out here, no
     # settings file and no environment name can reach them: whether the model's own encoder or the learned expert
     # draws, whether a fork graduates on an absolute cosine or on the best it reached inside its time budget,
     # whether the very first picture may be drawn by that expert, how long the distiller may run before it must
-    # answer, whether the borrowed banks come home full or as empty slots for the tier to refill, and whether the
-    # learner may ask for room at all.
+    # answer, whether the borrowed banks come home full or as empty slots for the tier to refill, whether the
+    # learner may ask for room at all, and which seats a fork may be grown on at all - the slots a prompt really
+    # fired on, or the coldest ones the tier could find.  Left out, a settings file that asks the pool for fired
+    # experts gets no names to ask about and silently matures on cold slots instead.
     "use_default_encoder", "graduation_mode", "apply_from_first", "time_budget_s", "promote_mode",
-    "bg_l2_auto_demote"})
+    "bg_l2_auto_demote", "fork_source_policy"})
 # ... and the keys that steer one request rather than configure it (the worker's own REQUEST_ONLY_KEYS).
 # "keep_open" is the one that changes what a finished turn means: on a closing command it retires the turn and
 # leaves the process, so the idle window before the next request is spent maturing the fork instead of loading a
-# fresh torch and a cold bank.  xmoe_rw's loop reads it and nothing else about it.
+# fresh torch and a cold bank.  xmoe_rw's loop reads it and nothing else about it.  "warm_experts" is the other
+# half of what the tier can say about a fork: the (layer, expert) rows this prompt's prefill actually fired on,
+# each with its fire count and the tier that holds its weights right now.  Unlike "cold_experts" - a configuration
+# field, because how many cold slots to clone is a decision about the machine - which rows fired is a fact about
+# one prefill, so it belongs to the request and never to a settings file.
 JIT_REQUEST_KEYS = frozenset({"cmd", "hidden_pre_path", "h_post_path", "hidden_post_path", "tap_key",
                               "h_post_key", "bootstrap_prompts", "prompt", "negative_prompt", "reason",
                               "threaded", "width", "height", "steps", "cfg_scale", "seed", "out_png",
-                              "keep_open"})
+                              "keep_open", "warm_experts"})
+# The keys of that set a worker may honestly not know yet, and the words its refusal arrives in.  A checkout of
+# xmoe_rw older than the warm fork policy refuses the row outright rather than ignoring it - "unknown request
+# key(s): warm_experts; valid keys: ..." - which is that worker telling us which version it is, and one refusal
+# teaching every turn that follows.  Only the names in here negotiate: a key misspelled in a settings file is not
+# in JIT_REQUEST_KEYS at all, and still falls over loudly exactly as it did before any of this existed.
+JIT_NEGOTIABLE_KEYS = frozenset({"warm_experts"})
+_JIT_UNKNOWN_KEY_HINT = "unknown request key(s): "
+# what the workers on this machine have refused so far.  Process-wide on purpose: every turn spawns its worker out
+# of the same xmoe_rw checkout, so one refusal answers for all of them and a run never loses a picture to the same
+# old worker twice.  Read without the lock from jit_row (one membership test, atomic under the GIL); written under
+# it, because two turns can learn the same lesson from the same line and only the first of them may report it.
+_jit_refused_keys: set = set()
+_jit_refused_lock = threading.Lock()
 # an answer that means "the worker is finished with us", whichever of the three ways it happened: it said no, its
 # stdin closed, or its own idle timer went off.  wait_for takes one of these as soon as it sees it.
 _JIT_STOP_EVENTS = frozenset({"error", "eof", "idle_timeout"})
@@ -3108,6 +3142,64 @@ def jit_resident(row_cfg: dict) -> bool:
     return str((row_cfg or {}).get("evolve_strategy") or JIT_STRATEGY_INLINE) != JIT_STRATEGY_INLINE
 
 
+def jit_reset_refusals() -> None:
+    """Forget what the workers refused - what a fresh xmoe_rw checkout means, and what a test that wants to watch
+    the first refusal happen needs to be able to ask for."""
+    with _jit_refused_lock:
+        _jit_refused_keys.clear()
+
+
+def jit_note_refusal(row) -> bool:
+    """Did that answer mean "I have no such key"?  If it did, remember which of the negotiating keys it named, and
+    say whether anything new was learned.
+
+    The worker's own words are the only contract there is: it refuses an unknown key on purpose, and the names come
+    out in front ("unknown request key(s): warm_experts; valid keys: apply_from_first, ..."), so the part before
+    the ";" is split on commas and kept only where it names something in JIT_NEGOTIABLE_KEYS.  A refusal that names
+    none of them - a missing argument, a value that is not a number, a dead session - is handed straight back to
+    the turn to report, because a command that failed for a real reason does not get better the second time.
+    An answer that is not an error at all is not looked at."""
+    if not isinstance(row, dict) or str(row.get("event") or "") != "error":
+        return False
+    text = " ".join(str(row.get(k) or "") for k in ("error", "reason", "message"))
+    at = text.find(_JIT_UNKNOWN_KEY_HINT)
+    if at < 0:
+        return False
+    named = text[at + len(_JIT_UNKNOWN_KEY_HINT):].split(";", 1)[0]
+    learned = {name.strip() for name in named.split(",")} & JIT_NEGOTIABLE_KEYS
+    if not learned:
+        return False
+    with _jit_refused_lock:
+        fresh = bool(learned - _jit_refused_keys)
+        _jit_refused_keys.update(learned)     # not "|=": that operator would make the module's set a local
+    return fresh
+
+
+def jit_send_once(worker, row: dict, events, timeout_s: float,
+                  cancel: threading.Event | None = None) -> tuple[dict | None, bool]:
+    """One command down and the answer back, with exactly one retry when the answer was "I have no such key".
+
+    Returns (the answer row, whether the worker is still there).  Not-alive means the pipe closed - the worker died
+    before taking the command - which is the one thing a synthesis turn is allowed to settle on, and the caller
+    says so in its own words.  A refusal is the opposite: a healthy worker that simply predates part of this
+    contract, so the same command goes down again with the refused keys taken out and the turn gets back exactly
+    the request that used to work.  jit_note_refusal remembers the lesson for every later row, so that round trip
+    is paid once per process and never again.
+
+    The answer is read by the caller just as it always was: wait_for already returns the first row whose event it
+    was waiting for or that says the worker is finished with us, so an "error" still reaches the turn's own check
+    (or _jit_settled) holding whatever the worker said."""
+    if not worker.send(row):
+        return None, False
+    got = worker.wait_for(events, timeout_s, cancel)
+    if jit_note_refusal(got) and any(k in row for k in JIT_NEGOTIABLE_KEYS):
+        again = {k: v for k, v in row.items() if k not in JIT_NEGOTIABLE_KEYS}
+        if not worker.send(again):
+            return None, False
+        return worker.wait_for(events, timeout_s, cancel), True
+    return got, True
+
+
 def jit_row(cmd: str, cfg: dict, s: dict, job: dict | None = None, **over) -> dict:
     """One NDJSON request, carrying only keys xmoe_rw's worker accepts.  It refuses an unknown one loudly, and this
     refuses it before that, so the mistake names the settings rather than the worker.  `job` is the turn's own
@@ -3118,6 +3210,8 @@ def jit_row(cmd: str, cfg: dict, s: dict, job: dict | None = None, **over) -> di
     for k, v in {**jit_config(cfg, s, job), **over}.items():
         if k == "cmd" or v is None:
             continue
+        if k in JIT_NEGOTIABLE_KEYS and k in _jit_refused_keys:
+            continue        # every worker here has refused it: send the request that used to work
         if k not in JIT_REQUEST_KEYS and k not in JIT_CONFIG_FIELDS and not (pooling and k in JIT_POOL_KEYS):
             raise ImageRequestError(f"the xmoe_rw synthesis worker has no {k!r} to be told")
         row[k] = v
@@ -3214,6 +3308,98 @@ def parse_cold(value) -> list:
     return out
 
 
+# the two tiers xmoe_rw's own ranking reads (l2_fork_pool.rank_warm_experts).  Anything else - a row the tier has
+# let go, a tier of its own - is a seat no card can run this instant, and a fork grown on one is worse than no
+# fork at all, so it never reaches the pool.
+JIT_WARM_TIERS = frozenset({"L2", "L2-L1", "L1"})
+# how many fired rows one request may name.  The engine already caps the word it prints (FNX_TAP_WARM, default 16);
+# this is the same ceiling seen from this side, so a hand-written tap line cannot ask the pool to rank a thousand.
+JIT_WARM_CAP = 16
+
+
+def parse_warm(value) -> list:
+    """The engine's warm list, read as gently as parse_cold reads the cold one.
+
+    Three shapes are accepted: the one word off a TAP line ("l:e:fires:TIER,l:e:fires:TIER,..."), a list of such
+    words, and a list of dicts that already names its fields.  The dict form is what a richer engine will send one
+    day, so a fire count is read under each of the names it may honestly arrive as ("fire_count", "count",
+    "fires").  An entry that cannot be read is dropped rather than failed - one lost warm row costs a fork, not the
+    picture - and the tier is upper-cased so an engine that spells it lower still books it."""
+    out: list = []
+    if value is None:
+        return out
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = []
+    for item in items:
+        if isinstance(item, dict):
+            fires = item.get("fire_count")
+            if fires is None:
+                fires = item.get("count", item.get("fires"))
+            entry = {"layer": item.get("layer"), "expert": item.get("expert"), "fires": fires,
+                     "tier": str(item.get("tier") or "").strip().upper()}
+        else:
+            parts = str(item).strip().split(":")
+            if len(parts) != 4:
+                continue
+            entry = {"layer": parts[0], "expert": parts[1], "fires": parts[2], "tier": parts[3].strip().upper()}
+        out.append(entry)
+    return out
+
+
+def jit_warm_experts(pre: dict) -> list:
+    """The experts this turn's prefill fired, in the six-key shape xmoe_rw's learning pool books them
+    (l2_fork_pool.warm_experts_from_rows): layer, expert, tier, fire_count, router_weight, score.
+
+    Three things are dropped here rather than argued about downstream, because the pool's own ranking drops them
+    the same way and the request is one JSON line on a pipe: a row that never fired, a row no tier can run right
+    now, and a pair named twice.  What is left is ordered the way the engine ordered it - fires descending, then
+    the lower layer, then the lower expert - and cut at JIT_WARM_CAP.  router_weight stays 0.0 on purpose: the
+    engine's tally counts how often the router chose a row, not what one token of its weights said, and the pool
+    reads the count.  score carries that same count, so a reader never has to work out which figure the ordering
+    was decided on."""
+    rows: list = []
+    seen: set = set()
+    for entry in parse_warm((pre or {}).get("warm")):
+        try:
+            layer = int(entry.get("layer"))
+            expert = int(entry.get("expert"))
+            fires = int(entry.get("fires") or 0)
+        except (TypeError, ValueError):
+            continue
+        tier = str(entry.get("tier") or "")
+        if fires <= 0 or tier not in JIT_WARM_TIERS:
+            continue
+        if (layer, expert) in seen:
+            continue
+        seen.add((layer, expert))
+        rows.append({"layer": layer, "expert": expert, "tier": tier, "fire_count": fires,
+                     "router_weight": 0.0, "score": float(fires)})
+    rows.sort(key=lambda row: (-row["fire_count"], row["layer"], row["expert"]))
+    return rows[:JIT_WARM_CAP]
+
+
+def jit_warm_note(say, pre: dict) -> list:
+    """The fired experts this turn may grow a fork on, with one line of server log saying how many there were.
+
+    The count is the number worth logging: warm_experts=0 is what a run that fell back to cold slots looks like
+    from the outside - it is the line that says whether the tier is answering at all - and 0 is a legitimate
+    answer right after a promote in "empty" mode, while the parked rows are still coming back up from L3.  Only
+    numbers and tier names leave here; no path, no prompt."""
+    warm = jit_warm_experts(pre)
+    if callable(say):
+        if warm:
+            top = warm[0]
+            say(f"synthesis: warm_experts={len(warm)} (hottest layer={top['layer']} expert={top['expert']} "
+                f"fire_count={top['fire_count']} tier={top['tier']})")
+        else:
+            say("synthesis: warm_experts=0 (the tier named nothing it can run this instant)")
+    return warm
+
+
 def last_words(messages) -> str:
     """The newest user turn of a conversation as one string ("" when there is none)."""
     for msg in reversed(list(messages) if isinstance(messages, list) else []):
@@ -3251,8 +3437,12 @@ def tap_row(line, tap_dir=None) -> dict | None:
 
     pre= is the [rows, dim] block the prompt pushed through a late layer (the rows the 5070's prefill booster
     read), cold= the (layer, expert) pairs the routing tally fired least often; post= is the row of that layer's
-    read that ended the answer.  Both paths are the engine's, under the directory the turn handed it - so a turn
-    only ever reads its own rows, even when two turns are alive at once."""
+    read that ended the answer.  warm= is the other end of the same tally: the pairs it fired most often that some
+    tier can still run, each as l:e:fires:TIER, for the learner that grows a fork on the slots a prompt actually
+    used instead of on the coldest ones it could find.  A word an older engine never prints, and read as gently as
+    parse_cold reads the cold list - a tap line missing it means no warm rows, never a lost picture.  Both paths are
+    the engine's, under the directory the turn handed it - so a turn only ever reads its own rows, even when two
+    turns are alive at once."""
     s = str(line or "").strip()
     if not s.startswith("TAP "):
         return None
@@ -3278,6 +3468,8 @@ def tap_row(line, tap_dir=None) -> dict | None:
             out[name] = _int_or(fields[key])
     if "cold" in fields:
         out["cold"] = parse_cold(fields["cold"])
+    if "warm" in fields:
+        out["warm"] = parse_warm(fields["warm"])
     return out
 
 
@@ -3997,16 +4189,22 @@ class JitTurn:
             self.state = "growing"
             if keep:
                 jit_fork_l2(self.gen, worker, self.cfg, self.s, self.job, jit_fork_rows(self.pre))
-            if not worker.send(jit_row("pre_evolve", self.cfg, self.s, self.job,
-                                       hidden_pre_path=str((self.pre or {}).get("path")),
-                                       prompt=self.job.get("prompt"),
-                                       cold_experts=(self.pre or {}).get("cold") or None,
-                                       bootstrap_prompts=jit_seeds(self.gen, self.cfg, self.s) or None,
-                                       threaded=True)):
+            # the same two lists the plain synthesis dialogue sends: cold for the clone that still works, warm for
+            # the fork policy that would otherwise ask for fired experts and get none
+            warm = jit_warm_note(self.gen._say, self.pre)
+            got, alive = jit_send_once(worker, jit_row("pre_evolve", self.cfg, self.s, self.job,
+                                                       hidden_pre_path=str((self.pre or {}).get("path")),
+                                                       prompt=self.job.get("prompt"),
+                                                       cold_experts=(self.pre or {}).get("cold") or None,
+                                                       warm_experts=warm or None,
+                                                       bootstrap_prompts=jit_seeds(self.gen, self.cfg, self.s)
+                                                                       or None,
+                                                       threaded=True),
+                                       ("pre_evolve_accepted", "pre_evolve_ready", "error"),
+                                       float(self.s["timeout_s"]), self.cancel)
+            if not alive:
                 self.state = "worker gone"
                 return
-            got = worker.wait_for(("pre_evolve_accepted", "pre_evolve_ready", "error"),
-                                  float(self.s["timeout_s"]), self.cancel)
             if got is None or got.get("event") == "error":
                 self.state = "no pre_evolve"
                 return
@@ -4021,17 +4219,21 @@ class JitTurn:
                                    "l2": self.job.get("l2")}
                 return
             jit_apply_verdict(self.job, payload if isinstance(payload, dict) else {}, self.cfg)
-            if not worker.send(jit_row("finalize_and_render", self.cfg, self.s, self.job,
-                                       hidden_pre_path=str((self.pre or {}).get("path")),
-                                       h_post_path=(self.post or {}).get("path"), prompt=self.job["prompt"],
-                                       negative_prompt=self.job.get("negative_prompt") or None,
-                                       width=self.job["width"], height=self.job["height"],
-                                       steps=self.job["steps"], cfg_scale=_scale_of(self.job, self.cfg),
-                                       seed=self.job["seed"], keep_open=True if keep else None,
-                                       out_png=str(self.out))):
+            row, alive = jit_send_once(worker, jit_row("finalize_and_render", self.cfg, self.s, self.job,
+                                                       hidden_pre_path=str((self.pre or {}).get("path")),
+                                                       h_post_path=(self.post or {}).get("path"),
+                                                       prompt=self.job["prompt"],
+                                                       negative_prompt=self.job.get("negative_prompt") or None,
+                                                       warm_experts=warm or None,
+                                                       width=self.job["width"], height=self.job["height"],
+                                                       steps=self.job["steps"],
+                                                       cfg_scale=_scale_of(self.job, self.cfg),
+                                                       seed=self.job["seed"], keep_open=True if keep else None,
+                                                       out_png=str(self.out)),
+                                       ("done", "error"), float(self.s["timeout_s"]), self.cancel)
+            if not alive:
                 self.state = "worker gone"
                 return
-            row = worker.wait_for(("done", "error"), float(self.s["timeout_s"]), self.cancel)
             with self._lock:
                 self.state = "settled"
                 self.result = self._picture(row if isinstance(row, dict) else {})
