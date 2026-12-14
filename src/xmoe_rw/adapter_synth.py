@@ -114,6 +114,33 @@ STEP_INVARIANCE_TOLERANCE = 1e-6
 #: was built for the sampler instead of for the diffusion
 SCHEDULE_ALT_NUM_STEPS = 50
 
+#: --------------------------------------------------------------------------- #
+#:  the noise floor: in range, monotone and long enough is still not reachable
+#: --------------------------------------------------------------------------- #
+#: A cumulative table only drives a sampler that can start where the table ends.
+#: Reading one retention as a noise standard deviation --
+#: ``sqrt((1 - alpha_bar) / alpha_bar)`` -- is arithmetic, and it is exactly the
+#: question the two worst pictures on the real box were missing: one table clipped
+#: its tail to a hair above zero and asked for noise in the tens of thousands, and
+#: one beta ramp two orders of magnitude too hot asked for more than a hundred and
+#: fifty.  Both sit far outside the amplitude a latent space lives at, and neither
+#: number is a checkpoint fact: the terminus alone says it.
+SIGMA_MAX_CEILING = 50.0
+#: the other direction: a terminus that never walks far from 1 leaves the starting
+#: picture inside the latents, so the sampler cannot destroy what it was handed
+SIGMA_MAX_FLOOR = 3.0
+#: the largest one-step fall a per-index product can show.  A table that is
+#: accumulated moves a fraction of a percent at a time, so a cliff several orders
+#: of magnitude deep is a tail that was clipped or pasted rather than multiplied.
+STEP_DROP_RATIO_MAX = 12.0
+#: a short table cannot promise a sampler a starting point at all, so the noise
+#: floor is only asked of tables long enough to be a diffusion
+NOISE_GATE_MIN_STEPS = 256
+#: how many measured input widths the portrait may carry.  The backbone prefix
+#: keeps this a handful in practice; the cap keeps a portrait bounded whatever the
+#: checkpoint happens to look like.
+CONTEXT_WIDTH_MAX = 12
+
 #: How much of the answer the reasoning phase may spend.  On the real 8002 box
 #: the 8-bit vessel spent 3,072 of its 4,096 tokens thinking and answered with
 #: ``finish_reason: "length"`` and a python file cut in half -- every retry, both
@@ -299,6 +326,12 @@ def inspect_checkpoint_summary(
     )[: int(max_groups)]
 
     names = [entry.name for entry in header.tensors]
+    rows = [
+        {"name": entry.name, "shape": [int(dim) for dim in entry.shape]}
+        for entry in header.tensors
+    ]
+    unet = R.unet_prefix(names)
+    cross_widths, every_width = _context_width_rows(rows, unet)
     components: Dict[str, Any] = {}
     for name in sorted(set(R.classify_component(item) for item in names)):
         components[name] = sum(1 for item in names if R.classify_component(item) == name)
@@ -319,7 +352,9 @@ def inspect_checkpoint_summary(
         "dtypes": header.dtype_summary(),
         "prefixes": ordered,
         "components": components,
-        "unet_prefix": R.unet_prefix(names),
+        "unet_prefix": unet,
+        "cross_attention_widths": cross_widths,
+        "projection_input_widths": every_width,
         "metadata": metadata,
     }
 
@@ -347,6 +382,10 @@ The file must contain exactly these top-level names and no import side effects:
       # vae_down_factor (int > 0), vae_scaling_factor (float, finite),
       # ctx_dim (int > 0), pooled_dim (int > 0), time_ids_dim (int > 0),
       # value_range ("tanh" or "01").
+      # ctx_dim must be a width this checkpoint can actually hand the backbone:
+      # the portrait names the input width of every key/value projection under the
+      # backbone prefix, and cross-attention consumes exactly that. A width from
+      # some other component -- one text tower's own vocabulary, say -- is not it.
 
   def make_schedule(num_steps, total_timesteps=1000):
       # return the diffusion's cumulative signal-retention table: a list of
@@ -363,6 +402,12 @@ The file must contain exactly these top-level names and no import side effects:
       # portrait above -- nothing here tells you its shape or its endpoints. The
       # deeper the table, the closer its last entry must come to zero, because a
       # terminus still sitting near 1 leaves the noise in the picture.
+      # And the last entry is where a sampler has to begin, so it must stop at a
+      # noise level a latent space can live at: read the terminus as
+      # sqrt((1 - alpha_bar) / alpha_bar) and keep that number ordinary. A tail
+      # clipped down to a rounding error asks for noise in the tens of thousands,
+      # and a ramp of betas far too hot asks for more than a hundred; both leave
+      # the latent space on the first step -- one as static, the other burned.
 
   def build_extra_cond(width, height, pooled):
       # pooled is a torch.Tensor of shape [1, pooled_dim] on some device/dtype.
@@ -863,6 +908,101 @@ def schedule_invariance_problems(primary: Sequence[float],
     return []
 
 
+def sigma_from_alpha_bar(alpha_bar: Any) -> float:
+    """How much noise a cumulative table is standing at, at one retention.
+
+    ``sqrt((1 - alpha_bar) / alpha_bar)`` is the walk a variance-preserving
+    diffusion takes at that point, so the last entry of the table names the noise
+    level a sampler would have to begin from.  Nothing about a model enters here:
+    no ramp shape, no shift, no reference endpoint -- the terminus alone decides.
+    A terminus at or below zero is ``inf``, which is the same failure by another
+    name, and a terminus at exactly 1 is no diffusion at all.
+    """
+    try:
+        retention = float(alpha_bar)
+    except (TypeError, ValueError):
+        return float("inf")
+    if not math.isfinite(retention) or retention <= 0.0:
+        return float("inf")
+    if retention >= 1.0:
+        return 0.0
+    return math.sqrt((1.0 - retention) / retention)
+
+
+def _steepest_step(numbers: Sequence[float]) -> Tuple[float, int]:
+    """The biggest one-step fall in a falling table, and the entry it happened at."""
+    steepest, where = 1.0, 0
+    for index in range(1, len(numbers)):
+        before, after = numbers[index - 1], numbers[index]
+        if not (math.isfinite(before) and math.isfinite(after)):
+            continue
+        if before > 0.0 and after > 0.0 and before / after > steepest:
+            steepest, where = before / after, index
+    return steepest, where
+
+
+def schedule_noise_problems(values: Sequence[float],
+                            total_timesteps: int = DEFAULT_TOTAL_TIMESTEPS) -> List[str]:
+    """Refuse a table whose end no sampler could start from.
+
+    :func:`schedule_problems` already asks the length, the fall, the decay of the
+    back half and the number of distinct levels.  Two real pictures passed every
+    one of those and still came back ruined, because nobody asked *how much noise
+    does this table end at*: a clipped cosine tail stopped a hair above zero and
+    implied noise in the tens of thousands, and a beta ramp two orders of
+    magnitude too hot implied more than a hundred and fifty.  A latent space sits
+    at an amplitude of a few, so both walks left it on the very first step -- one
+    drew blue static, the other a burned cyan field.
+
+    Both bounds are general noise levels, not one checkpoint's endpoints: above
+    :data:`SIGMA_MAX_CEILING` the walk starts where no encoder has ever been,
+    below :data:`SIGMA_MAX_FLOOR` it never destroys the picture it was handed.  A
+    table shorter than :data:`NOISE_GATE_MIN_STEPS` is a probe rather than a
+    diffusion and is not asked, and a table the length gate already refused is
+    left to that gate.
+    """
+    try:
+        numbers = [float(item) for item in values]
+    except (TypeError, ValueError):
+        return []
+    steps = max(1, int(total_timesteps))
+    if steps < NOISE_GATE_MIN_STEPS or not numbers or len(numbers) != steps:
+        return []
+    terminus = numbers[-1]
+    if not math.isfinite(terminus) or terminus <= 0.0:
+        return []
+    sigma = sigma_from_alpha_bar(terminus)
+    problems: List[str] = []
+    if sigma > SIGMA_MAX_CEILING:
+        problems.append(
+            f"alpha-bar ends at {terminus:.3g}, which means the walk reaches a noise "
+            f"standard deviation of {sigma:.3g}: no sampler starts that far out, so "
+            "the latents leave their own space on the first step and the picture "
+            f"comes back as static. Stopping no lower than "
+            f"{1.0 / (1.0 + SIGMA_MAX_CEILING ** 2):.3g} keeps the end of the "
+            "schedule reachable, so let one beta per index decide where the product "
+            "lands instead of clipping the tail down to a rounding error."
+        )
+    elif sigma < SIGMA_MAX_FLOOR:
+        problems.append(
+            f"alpha-bar ends at {terminus:.3g}, so the schedule never walks past "
+            f"{sigma:.3g} of noise: the sampler cannot destroy the picture it was "
+            "handed, and every draw keeps the blur it started with. Carrying the "
+            "product well below "
+            f"{1.0 / (1.0 + SIGMA_MAX_FLOOR ** 2):.3g} is what ends the diffusion "
+            "in noise rather than in the input."
+        )
+    cliff, where = _steepest_step(numbers)
+    if cliff > STEP_DROP_RATIO_MAX:
+        problems.append(
+            f"the table falls by a factor of {cliff:.3g} between entry {where - 1} "
+            f"and entry {where}: a running product of one beta per index moves a "
+            "little at every step, so a single cliff that deep is a tail that was "
+            "clipped or pasted on rather than accumulated"
+        )
+    return problems
+
+
 def _schedule_numbers(fn: Callable[..., Any], num_steps: int,
                       total_timesteps: int) -> List[float]:
     """Call ``make_schedule`` the way the runtime will, and flatten the answer."""
@@ -889,6 +1029,7 @@ def cached_schedule_complaint(path: str | Path,
             return ""
         primary = _schedule_numbers(make_schedule, 4, total_timesteps)
         problems = list(schedule_problems(primary, total_timesteps))
+        problems += schedule_noise_problems(primary, total_timesteps)
         problems += schedule_invariance_problems(
             primary, _schedule_numbers(make_schedule, SCHEDULE_ALT_NUM_STEPS, total_timesteps))
     except Exception:
@@ -972,6 +1113,111 @@ def describe_geometry_problems(describe: Mapping[str, Any]) -> List[str]:
                 f"from {where}."
             )
     return problems
+
+
+#: the leaf every key/value projection ends with: the width such a projection
+#: maps *in* from is the width cross-attention consumes, which is the reading the
+#: portrait guide already teaches
+CONTEXT_PROJECTION_LEAVES = (".to_k.weight", ".to_v.weight")
+
+
+def _context_width_rows(entries: Iterable[Mapping[str, Any]],
+                        prefix: str = "") -> Tuple[List[int], List[int]]:
+    """``(cross-attention input widths, every key/value input width)`` of a header.
+
+    A key projection that changes width -- ``shape[0] != shape[1]`` -- takes its
+    input from somewhere other than the block it lives in, which is what
+    cross-attention *is*: the width it maps in from is the conditioning width.  A
+    square key projection only ever sees its own block, so on its own it proves
+    nothing; it is kept as the wider fallback for a backbone whose context
+    happens to be exactly as wide as itself.  Only a shape is read here, so a gate
+    built on it cannot leak an architecture or a number.
+    """
+    cross: List[int] = []
+    every: List[int] = []
+    for row in entries:
+        record = dict(row or {})
+        name = str(record.get("name") or "")
+        if not name.endswith(CONTEXT_PROJECTION_LEAVES):
+            continue
+        if prefix and not name.startswith(prefix):
+            continue
+        shape = list(record.get("shape") or [])
+        if len(shape) != 2:
+            continue
+        try:
+            width_out, width_in = int(shape[0]), int(shape[1])
+        except (TypeError, ValueError):
+            continue
+        if width_in <= 0:
+            continue
+        if width_in not in every:
+            every.append(width_in)
+        if width_in != width_out and width_in not in cross:
+            cross.append(width_in)
+    return sorted(cross)[:CONTEXT_WIDTH_MAX], sorted(every)[:CONTEXT_WIDTH_MAX]
+
+
+def measured_context_widths(header_summary: Optional[Mapping[str, Any]]) -> List[int]:
+    """The conditioning widths a portrait can actually show, or an empty list.
+
+    The widths are measured from the header while the portrait is built, because
+    the portrait only carries a few example tensors per prefix and a backbone with
+    thousands of weights would otherwise never show one.  Empty means nothing in
+    the portrait settles the question -- a backbone with no key/value projection,
+    or a context read out of a tower that lives in another file -- and a grader
+    with no measurement has no claim to make.
+    """
+    if not isinstance(header_summary, Mapping):
+        return []
+    for key in ("cross_attention_widths", "projection_input_widths"):
+        raw = header_summary.get(key)
+        if isinstance(raw, (list, tuple)):
+            widths = sorted({int(item) for item in raw if _whole_number(item)})
+            if widths:
+                return widths[:CONTEXT_WIDTH_MAX]
+    rows: List[Mapping[str, Any]] = []
+    for group in list(header_summary.get("prefixes") or []):
+        for example in list(dict(group or {}).get("examples") or []):
+            rows.append(example)
+    cross, every = _context_width_rows(rows, str(header_summary.get("unet_prefix") or ""))
+    return (cross or every)[:CONTEXT_WIDTH_MAX]
+
+
+def describe_context_problems(describe: Mapping[str, Any],
+                              header_summary: Optional[Mapping[str, Any]] = None) -> List[str]:
+    """Refuse a conditioning width the checkpoint itself never shows.
+
+    The geometry gate asks whether ``ctx_dim`` is *a* width; this one asks whether
+    it is a width **this** file has.  The portrait now carries the input width of
+    every key/value projection under the backbone prefix, which is the one number
+    cross-attention cannot escape: a real box answered the vocabulary width of one
+    text tower it could see in the portrait, the runtime pushed a narrow context
+    through a wide projection, and every picture came back as blue static.
+
+    Model-free by construction -- both numbers come out of the header being
+    graded, no architecture is named, and no checkpoint's width is written into
+    this file.  With nothing measurable in the portrait the gate stays quiet.
+    """
+    if not isinstance(describe, Mapping):
+        return []
+    widths = measured_context_widths(header_summary)
+    if not widths:
+        return []
+    value = describe.get("ctx_dim")
+    if not _whole_number(value):
+        return []
+    if int(value) in widths:
+        return []
+    listed = ", ".join(str(item) for item in widths)
+    return [
+        f"ctx_dim = {int(value)} is not a width this checkpoint can hand the "
+        f"backbone: its own key/value projections measure their input at [{listed}], "
+        "and cross-attention consumes exactly what those projections map in from. "
+        "Read shape[1] of every to_k / to_v weight under the backbone prefix and "
+        "answer with that width -- the width of some other component, such as one "
+        "text tower's own vocabulary, is not the conditioning width."
+    ]
 
 
 #: What a normaliser that shrinks instead of grows is told -- in words that name
@@ -1061,7 +1307,9 @@ def cached_describe_complaint(path: str | Path,
         answer = describe_model(dict(header_summary or {}))
     except Exception:
         return ""
-    return "; ".join(problem[:400] for problem in describe_geometry_problems(answer)[:3])
+    problems = describe_geometry_problems(answer) + describe_context_problems(
+        answer, header_summary)
+    return "; ".join(problem[:400] for problem in problems[:3])
 
 
 def cached_normalize_complaint(path: str | Path,
@@ -1151,6 +1399,18 @@ except Exception:
     check("geometry_grader", False, traceback.format_exc())
 
 try:
+    from xmoe_rw.adapter_synth import describe_context_problems as grade_context
+except Exception:
+    grade_context = None
+    check("context_grader", False, traceback.format_exc())
+
+try:
+    from xmoe_rw.adapter_synth import schedule_noise_problems as grade_schedule_noise
+except Exception:
+    grade_schedule_noise = None
+    check("noise_grader", False, traceback.format_exc())
+
+try:
     from xmoe_rw.adapter_synth import (
         normalize_latent_direction_problems as grade_normalize,
     )
@@ -1221,6 +1481,18 @@ if module is not None:
                 else:
                     check("describe_geometry", not misread,
                           "; ".join(str(item) for item in list(misread)))
+            # a whole number is not the same thing as a width this checkpoint has:
+            # the header the portrait came from measured the real one already
+            if grade_context is None:
+                check("describe_context", False, "the context grader could not be imported")
+            else:
+                try:
+                    wrong_width = call(grade_context, describe, spec["header_summary"])
+                except Exception:
+                    check("describe_context", False, traceback.format_exc())
+                else:
+                    check("describe_context", not wrong_width,
+                          "; ".join(str(item) for item in list(wrong_width)))
 
         try:
             try:
@@ -1285,6 +1557,17 @@ if module is not None:
                                  + traceback.format_exc()]
                     check("schedule_invariance", not drift,
                           "; ".join(str(item) for item in drift))
+                    # in range, falling, long enough and still unreachable: the same
+                    # noise gate the parent runs, so a terminus that asks for noise
+                    # no latent space lives at pays here instead of in the picture
+                    try:
+                        unreachable = grade_schedule_noise(
+                            values, int(spec["total_timesteps"]))
+                    except Exception:
+                        unreachable = ["the noise gate could not run: "
+                                       + traceback.format_exc()]
+                    check("schedule_sigma", not unreachable,
+                          "; ".join(str(item) for item in list(unreachable)))
 
         pooled_dim = int(describe.get("pooled_dim") or spec["pooled_dim"])
         time_ids_dim = int(describe.get("time_ids_dim") or 0)
@@ -2050,6 +2333,8 @@ __all__ = [
     "ADAPTER_DIR_NAME",
     "ADAPTER_FILE",
     "ALLOWED_MODULES",
+    "CONTEXT_PROJECTION_LEAVES",
+    "CONTEXT_WIDTH_MAX",
     "AdapterHandle",
     "AdapterSynthError",
     "CONTRACT",
@@ -2062,12 +2347,16 @@ __all__ = [
     "MODE_REQUIRE",
     "LLM_THINKING_BUDGET_ENV",
     "MODES",
+    "NOISE_GATE_MIN_STEPS",
     "NORMALIZE_DIRECTION_NOTE",
     "NORMALIZE_PROBE_SCALING",
     "OPTIONAL_HOOKS",
     "REQUIRED_DESCRIBE_KEYS",
     "REQUIRED_HOOKS",
     "SCHEDULE_ALT_NUM_STEPS",
+    "SIGMA_MAX_CEILING",
+    "SIGMA_MAX_FLOOR",
+    "STEP_DROP_RATIO_MAX",
     "SOURCE_BUILTIN",
     "SOURCE_CACHE",
     "SOURCE_SYNTHESIZED",
@@ -2084,6 +2373,7 @@ __all__ = [
     "cached_schedule_complaint",
     "commit_adapter",
     "default_llm_fn",
+    "describe_context_problems",
     "describe_geometry_problems",
     "extract_python_code",
     "inspect_checkpoint_summary",
@@ -2092,12 +2382,15 @@ __all__ = [
     "lint_source",
     "looks_truncated",
     "load_adapter_module",
+    "measured_context_widths",
     "normalize_latent_direction_problems",
     "read_cached_adapter",
     "resolve_thinking_budget",
     "run_isolated_checks",
     "schedule_invariance_problems",
     "schedule_problems",
+    "schedule_noise_problems",
+    "sigma_from_alpha_bar",
     "solve_adapter",
     "summary_digest",
     "tail_ceiling",

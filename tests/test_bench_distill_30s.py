@@ -24,7 +24,12 @@ Three things are pinned here, and none of them is a model dimension:
   while the bridge this repository ships today, trained on the same pairs for
   the same seconds, does not;
 * a fit answers inside the budget it was handed, the command line reports
-  numbers rather than prompts or paths, and mode 2 stays shut until asked.
+  numbers rather than prompts or paths, and mode 2 stays shut until asked;
+* which weights an arm ships is graded on both halves of the answer at once,
+  so a peak on ``cond`` bought with a hole in ``pooled`` cannot be shipped;
+* the walk's output basis is swept from what a prompt *adds* on both halves, so
+  a direction the ``T_empty`` anchor already ships never eats the pooled share
+  of its rank, and how large that shared row is changes no answer at all.
 """
 
 from __future__ import annotations
@@ -32,9 +37,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -568,6 +575,170 @@ class HoldoutContractTest(unittest.TestCase):
         row = CLI.fit_and_score("residual_ridge", self.train, [], self.baseline, budget_s=1.0)
         self.assertIsNone(row["val_delta_cos_cond"])
         self.assertGreaterEqual(float(row["train_delta_cos_cond"]), DELTA_FLOOR)
+
+
+class BalancedCheckpointTest(unittest.TestCase):
+    """The weights an arm ships are graded on both halves of the answer.
+
+    A run taught a bridge that read ``val delta_cos_cond 0.807`` while handing
+    ``val delta_cos_pooled`` back at 0.609, down from the 0.773 a plainer ruler
+    had already reached: the early-best pick read the loss, and the loss prices
+    ``cond`` and ``pooled`` into one number, so a walk could pay for a peak on
+    one half with a hole on the other.  A picture is drawn from both halves at
+    once, so the pick is now the weighted mean of the two empty-condition
+    cosines, charged for whichever half sits under the floor -- a mean no arm
+    can win by trading one half away.  No difference to average, and the
+    report says so rather than inventing a grade.
+    """
+
+    @staticmethod
+    def _marks(cond: Any, pooled: Any, loss: float) -> Dict[str, Any]:
+        return {"loss": loss, "delta_cos_cond": cond, "delta_cos_pooled": pooled}
+
+    def test_a_peak_on_one_half_loses_to_a_run_that_carries_both(self) -> None:
+        arm = bench.build_method("ridge_plus_fork_swiglu")
+        peak = arm._selection_score(self._marks(0.99, 0.50, 1.0))
+        steady = arm._selection_score(self._marks(0.80, 0.75, 1.3))
+        # the loss alone would ship the peak, because it is the cheaper number
+        self.assertLess(1.0, 1.3)
+        # both halves together, plus the 0.2 a pooled miss at 0.50 has earned,
+        # is what the shipped picture actually wants: the steady walk
+        self.assertAlmostEqual(peak, -0.545, places=6)
+        self.assertAlmostEqual(steady, -0.775, places=6)
+        self.assertLess(steady, peak)
+
+    def test_only_a_ruler_blind_to_pooled_still_picks_the_peak(self) -> None:
+        blind = bench.build_method("ridge_plus_fork_swiglu", select_pooled_weight=0.0)
+        self.assertAlmostEqual(
+            blind._selection_score(self._marks(0.99, 0.50, 1.0)), -0.99, places=6
+        )
+        self.assertAlmostEqual(
+            blind._selection_score(self._marks(0.80, 0.75, 1.3)), -0.80, places=6
+        )
+        # the two verdicts differ only because one ruler dropped the pooled half,
+        # which is the hole that let the regression through: the loop ships the
+        # smaller grade, so a pooled-blind ruler still ships the peak
+        self.assertLess(
+            blind._selection_score(self._marks(0.99, 0.50, 1.0)),
+            blind._selection_score(self._marks(0.80, 0.75, 1.3)),
+        )
+
+    def test_a_row_with_nothing_to_balance_leaves_the_choice_to_the_loss(self) -> None:
+        arm = bench.build_method("ridge_plus_fork_swiglu")
+        self.assertIsNone(arm._selection_score({"loss": 2.0}))
+        self.assertIsNone(arm._selection_score(self._marks(None, None, 2.0)))
+        self.assertIsNone(
+            arm._selection_score(self._marks(float("nan"), float("nan"), 2.0))
+        )
+        # one honest half is still a grade, floor charge included
+        self.assertAlmostEqual(
+            arm._selection_score(self._marks(0.90, None, 2.0)), -0.90, places=6
+        )
+
+    def test_the_shipped_weights_report_the_grade_that_picked_them(self) -> None:
+        detail = fitted("ridge_plus_fork_swiglu")["report"]
+        for key in (
+            "loss_best",
+            "select_best",
+            "delta_cos_cond_best",
+            "delta_cos_pooled_best",
+        ):
+            value = detail.get(key)
+            self.assertIsInstance(value, float, msg=f"{key} is not a number")
+            self.assertTrue(math.isfinite(value), msg=f"{key} is not finite")
+        self.assertEqual(float(detail["select_pooled_weight"]), bench.DEFAULT_SELECT_POOLED_WEIGHT)
+        halves = (
+            float(detail["delta_cos_cond_best"]),
+            float(detail["delta_cos_pooled_best"]),
+        )
+        # neither half of the shipped answer may sit under the floor it asked for
+        self.assertGreaterEqual(min(halves), bench.DEFAULT_SELECT_FLOOR)
+        # the number shipped is the balanced mean of those two halves, not the loss
+        charge = bench.DEFAULT_SELECT_FLOOR_PENALTY * max(
+            0.0, bench.DEFAULT_SELECT_FLOOR - min(halves)
+        )
+        self.assertAlmostEqual(float(detail["select_best"]), -(sum(halves) / 2.0 - charge), places=6)
+
+    def test_the_closed_form_is_never_handed_a_ruler_it_cannot_use(self) -> None:
+        accepted = bench.inspect_signature(bench.ResidualRidge)
+        for key in ("select_cond_weight", "select_pooled_weight", "select_floor"):
+            self.assertNotIn(key, accepted, msg=f"a solve has no {key}")
+        arm = bench.build_method("residual_ridge", select_pooled_weight=0.0)
+        self.assertEqual(arm.name, "residual_ridge")
+
+class PooledHalfIsTaughtWhatAPromptAdds(unittest.TestCase):
+    """No direction the walk may step in is the offset the anchor already ships.
+
+    ``T_empty`` carries the pooled row every scene shares, so an output basis
+    swept from the *raw* pooled row finds that offset first and spends the
+    pooled share of the rank ceiling moving a constant that was already there.
+    Sweeping the same half from the difference against ``T_empty`` -- the units
+    the closed form solved in and the units ``fork_swiglu_bridge`` answers in --
+    is the whole fix, and it measured itself on the 08:09 replay: nine training
+    scenes took ``delta_cos_pooled`` 0.80 before and 0.99 after, and the
+    three-scene hold-out went 0.609 -> 0.766 with ``delta_cos_cond`` held over
+    the 0.75 gate.  A synthetic hold-out cannot see the difference, because
+    there the closed form already answers the held scenes, so what is pinned
+    here is the invariant that caused it, measured at a scale no model names.
+    """
+
+    #: how much bigger the shared pooled row is made, to ask whether the walk
+    #: notices: an offset the anchor ships costs nothing either way
+    OFFSET_GAIN = 20.0
+
+    #: a pooled direction may lean on the shared row, but one that is *almost*
+    #: it is that offset wearing a different name
+    OFFSET_OVERLAP_MAX = 0.9
+
+    def amplified(self, gain: float, pairs: int = 12) -> Tuple[List[Any], Any]:
+        """The bias-heavy fixture with only its shared pooled row scaled."""
+        built, anchor = bench.synthetic_bias_pairs(n_pairs=pairs)
+        rows = [replace(pair, pooled=pair.pooled * float(gain)) for pair in built]
+        base = bench.ConditionBaseline(cond=anchor.cond, pooled=anchor.pooled * float(gain))
+        return rows, base
+
+    def walked_overlap(self, rows: List[Any], anchor: Any) -> float:
+        """How close any shipped pooled direction sits to the shared pooled row."""
+        method = bench.build_method("ridge_plus_fork_swiglu")
+        method.fit(rows, anchor, budget_s=BUDGET_S, device="cpu")
+        self.assertIsNotNone(method.out_basis, msg="a fit with a basis answers nothing")
+        geometry = bench.read_geometry(rows)
+        edge = int(geometry["n_tokens"]) * int(geometry["cond_dim"])
+        shared = bench.baseline_matrices(anchor, geometry)[1]
+        self.assertIsNotNone(shared, msg="an offset to measure needs a T_empty")
+        columns = torch.nn.functional.normalize(method.out_basis[edge:, :], dim=0)
+        shared = torch.nn.functional.normalize(shared.reshape(1, -1), dim=1)
+        return float((shared @ columns).abs().max().item())
+
+    def test_no_pooled_direction_is_the_offset_the_anchor_already_ships(self) -> None:
+        rows, anchor = self.amplified(self.OFFSET_GAIN)
+        overlap = self.walked_overlap(rows, anchor)
+        self.assertLess(
+            overlap,
+            self.OFFSET_OVERLAP_MAX,
+            msg=f"the walk spent a pooled direction on the shared row ({overlap:.4f})",
+        )
+
+    def test_how_big_the_shared_offset_is_changes_no_answer(self) -> None:
+        answers: Dict[float, Dict[str, Any]] = {}
+        for gain in (1.0, self.OFFSET_GAIN):
+            rows, anchor = self.amplified(gain)
+            method = bench.build_method("ridge_plus_fork_swiglu")
+            method.fit(rows, anchor, budget_s=BUDGET_S, device="cpu")
+            answers[gain] = bench.evaluate(method, rows, baseline=anchor)
+        self.assertGreaterEqual(
+            float(answers[self.OFFSET_GAIN]["delta_cos_pooled"]),
+            DELTA_FLOOR,
+            msg="a wide shared pooled row stopped the arm learning what a prompt adds",
+        )
+        for key in ("delta_cos_cond", "delta_cos_pooled"):
+            with self.subTest(metric=key):
+                self.assertAlmostEqual(
+                    float(answers[1.0][key]),
+                    float(answers[self.OFFSET_GAIN][key]),
+                    places=3,
+                    msg=f"{key} moved with the size of an offset the anchor carries",
+                )
 
 
 if __name__ == "__main__":

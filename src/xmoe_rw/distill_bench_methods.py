@@ -110,6 +110,20 @@ DEFAULT_BASIS_MAX = 64
 #: before their residual starts; the solve itself is milliseconds.
 DEFAULT_CLOSED_FORM_SHARE = 0.25
 
+#: how the two anchored arms choose which weights to ship.  Reading one half of
+#: the answer alone is how a run shipped a bridge that nailed ``cond`` and handed
+#: ``pooled`` back at three quarters of what it had already reached: the picture is
+#: drawn from both at once, so the pick is the weighted mean of the two honest
+#: cosines, charged for whichever half sits below the floor.  A mean of two equal
+#: weights cannot be won by trading one half away for the other.
+DEFAULT_SELECT_COND_WEIGHT = 1.0
+DEFAULT_SELECT_POOLED_WEIGHT = 1.0
+#: the floor the softer half is asked for, and what a miss costs the mean.  Below
+#: it a candidate pays, so a peak on one half with a hole on the other loses to a
+#: run that carries both.
+DEFAULT_SELECT_FLOOR = 0.6
+DEFAULT_SELECT_FLOOR_PENALTY = 2.0
+
 #: the shape of the fixture that stands in for a real teacher tensor when there is
 #: no replay buffer on hand: one position worth ``bias_gain`` times the rest, a
 #: shared padding tail, and a feature axis whose first half sits ``band_gain``
@@ -529,6 +543,10 @@ class _RidgeAnchored(BenchMethod):
         contrast_weight: float = DEFAULT_CONTRAST_WEIGHT,
         contrast_temperature: float = DEFAULT_CONTRAST_TEMPERATURE,
         lambdas: Sequence[float] = DEFAULT_RIDGE_LAMBDA_GRID,
+        select_cond_weight: float = DEFAULT_SELECT_COND_WEIGHT,
+        select_pooled_weight: float = DEFAULT_SELECT_POOLED_WEIGHT,
+        select_floor: float = DEFAULT_SELECT_FLOOR,
+        select_floor_penalty: float = DEFAULT_SELECT_FLOOR_PENALTY,
         seed: int = DEFAULT_SEED,
     ) -> None:
         super().__init__(seed=seed)
@@ -540,6 +558,10 @@ class _RidgeAnchored(BenchMethod):
         self.output_rank = max(1, int(output_rank))
         self.contrast_weight = float(contrast_weight)
         self.contrast_temperature = max(1e-3, float(contrast_temperature))
+        self.select_cond_weight = float(select_cond_weight)
+        self.select_pooled_weight = float(select_pooled_weight)
+        self.select_floor = float(select_floor)
+        self.select_floor_penalty = max(0.0, float(select_floor_penalty))
         self.ridge = ResidualRidge(lambdas=lambdas, seed=seed)
         self.residual: nn.Module | None = None
         self.place = torch.device("cpu")
@@ -548,6 +570,45 @@ class _RidgeAnchored(BenchMethod):
 
     def _residual(self, width_in: int, width_out: int) -> nn.Module:
         return residual_block(self.residual_kind, width_in, width_out, self.hidden_width)
+
+    def _selection_score(self, marks: "Mapping[str, Any]") -> "float | None":
+        """One number for which weights to ship: both honest cosines, at once.
+
+        The loss is the cheapest thing to grade a checkpoint by, and it is the
+        number that lied: it mixes the constant every prompt shares into the raw
+        cosine, and it prices ``cond`` and ``pooled`` together, so a walk can pay
+        for a peak on one half with a hole on the other.  The picture is drawn
+        from both halves at once, so the pick is the weighted mean of the two
+        empty-condition cosines, charged for whichever half sits under the floor.
+        Fewer than two halves to average -- no ``T_empty`` on hand, say -- and
+        there is nothing to balance, so ``None`` hands the choice back to the loss.
+        Negated, because the loop keeps the smallest grade.
+        """
+        halves: "list[tuple[float, float]]" = []
+        for key, weight in (
+            ("delta_cos_cond", self.select_cond_weight),
+            ("delta_cos_pooled", self.select_pooled_weight),
+        ):
+            value = marks.get(key)
+            if value is None:
+                continue
+            try:
+                number = float(value)
+                factor = float(weight)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(number) or factor <= 0.0:
+                continue
+            halves.append((number, factor))
+        if not halves:
+            return None
+        total = sum(factor for _, factor in halves)
+        mean = sum(number * factor for number, factor in halves) / total
+        if self.select_floor > 0.0:
+            weakest = min(number for number, _ in halves)
+            if weakest < self.select_floor:
+                mean -= self.select_floor_penalty * (self.select_floor - weakest)
+        return -mean
 
     # --------------------------------------------------------------- one tap in
     def _answer_span(self, design: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
@@ -614,8 +675,17 @@ class _RidgeAnchored(BenchMethod):
         # constant every scene shares taken out: a shared offset is no scene's
         # identity, and asking an answer to recognise it is what let a constant pass.
         batch["anchor"] = batch["cond"] if base_cond is None else batch["cond"] - base_cond
+        # The pooled half is asked in the same units as the conditioning half:
+        # what a prompt adds to ``T_empty``.  The row scale this is divided by
+        # comes from the ridge, whose target is that same difference, so a basis
+        # built from the raw pooled row would price the shared constant at the
+        # price of a difference and spend the pooled share of the rank ceiling on
+        # an offset the anchor already carries.
+        batch["anchor_pooled"] = (
+            batch["pooled"] if base_pooled is None else batch["pooled"] - base_pooled
+        )
         flat_target = torch.stack(
-            [_flatten(a, b) for a, b in zip(batch["anchor"], batch["pooled"])], dim=0
+            [_flatten(a, b) for a, b in zip(batch["anchor"], batch["anchor_pooled"])], dim=0
         )
         basis = block_output_basis(
             flat_target / self.target_scale,
@@ -635,7 +705,9 @@ class _RidgeAnchored(BenchMethod):
         optimizer = torch.optim.AdamW(params, lr=self.learn_rate, weight_decay=self.weight_decay)
         graded = val if val is not None else batch
 
-        def score(block: nn.Module, pack: "Mapping[str, Any]", contrast: bool) -> torch.Tensor:
+        def marks_of(
+            block: nn.Module, pack: "Mapping[str, Any]"
+        ) -> "tuple[dict[str, Any], torch.Tensor]":
             flat = pack["closed"] + block(pack["span"]) @ self.out_basis.transpose(0, 1)
             delta_cond, delta_pooled = _split(flat, geo)
             pred_cond = delta_cond if base_cond is None else base_cond + delta_cond
@@ -649,7 +721,11 @@ class _RidgeAnchored(BenchMethod):
                 baseline_pooled=base_pooled,
                 balance_weight=DEFAULT_DISTILL_BALANCE_WEIGHT,
             )
-            if not contrast or not self.contrast_weight:
+            return marks, delta_cond
+
+        def steer(block: nn.Module, pack: "Mapping[str, Any]") -> torch.Tensor:
+            marks, delta_cond = marks_of(block, pack)
+            if not self.contrast_weight:
                 return marks["loss"]
             count = int(delta_cond.shape[0])
             return marks["loss"] + self.contrast_weight * _contrastive_loss(
@@ -658,17 +734,39 @@ class _RidgeAnchored(BenchMethod):
                 temperature=self.contrast_temperature,
             )
 
-        best_loss: "float | None" = None
+        def pick(
+            block: nn.Module, pack: "Mapping[str, Any]"
+        ) -> "tuple[float | None, dict[str, Any]]":
+            # A checkpoint is only as good as both halves of the answer it would
+            # ship, so the grade is the balanced score and the loss rides along
+            # for the readers that still ask for it.  Nothing is scored on the
+            # batch the step just walked unless no holdout was named, exactly as
+            # before; only the ruler changed.
+            with torch.no_grad():
+                marks, _ = marks_of(block, pack)
+            row = {
+                "loss": float(marks["loss"].detach().item()),
+                "delta_cos_cond": marks.get("delta_cos_cond"),
+                "delta_cos_pooled": marks.get("delta_cos_pooled"),
+            }
+            combined = self._selection_score(marks)
+            value = row["loss"] if combined is None else combined
+            if not math.isfinite(value):
+                return None, row
+            return value, row
+
+        best_grade: "float | None" = None
+        best_row: "dict[str, Any] | None" = None
         best_state: "dict[str, Any] | None" = None
         steps = 0
-        with torch.no_grad():
-            opening = float(score(module, graded, False).detach().item())
-        if math.isfinite(opening):
-            best_loss = opening
+        opening, first = pick(module, graded)
+        if opening is not None:
+            best_grade = opening
+            best_row = first
             best_state = {key: value.detach().clone() for key, value in module.state_dict().items()}
         while steps < self.max_steps and time.monotonic() < deadline:
             optimizer.zero_grad(set_to_none=True)
-            score(module, batch, True).backward()
+            steer(module, batch).backward()
             clip_grads_(params, DEFAULT_MAX_GRAD_NORM)
             optimizer.step()
             steps += 1
@@ -677,10 +775,10 @@ class _RidgeAnchored(BenchMethod):
             # the held-out ones when a caller named them -- are the ones shipped.
             if steps % self.eval_every:
                 continue
-            with torch.no_grad():
-                grade = float(score(module, graded, False).detach().item())
-            if math.isfinite(grade) and (best_loss is None or grade < best_loss):
-                best_loss = grade
+            grade, row = pick(module, graded)
+            if grade is not None and (best_grade is None or grade < best_grade):
+                best_grade = grade
+                best_row = row
                 best_state = {key: value.detach().clone() for key, value in module.state_dict().items()}
         if best_state is not None:
             module.load_state_dict(best_state)
@@ -691,7 +789,12 @@ class _RidgeAnchored(BenchMethod):
             "lambda": self.ridge.chosen_lambda,
             "loo_relative_error": self.ridge.loo_error,
             "closed_form_fit_s": closed.get("fit_s"),
-            "loss_best": best_loss,
+            "loss_best": None if best_row is None else best_row.get("loss"),
+            "select_best": best_grade,
+            "delta_cos_cond_best": None if best_row is None else best_row.get("delta_cos_cond"),
+            "delta_cos_pooled_best": None if best_row is None else best_row.get("delta_cos_pooled"),
+            "select_cond_weight": self.select_cond_weight,
+            "select_pooled_weight": self.select_pooled_weight,
             "holdout_used": val is not None,
             "n_pairs": int(batch["cond"].shape[0]),
             "n_holdout": int(val["cond"].shape[0]) if val is not None else 0,
