@@ -32,6 +32,9 @@ Covered:
 * ``keep_open: true`` holds the worker between two turns, and with
   ``evolve_strategy`` = ``background_after_clip`` the post-draw learner spends
   ``bg_grace_s`` maturing the fork *after* the PNG has been handed back;
+* ``warm_experts`` / ``fired_experts`` ride on the request, never on the
+  configuration: a host the router actually fired names itself as the
+  learning fork's parent instead of an untrained cold slot;
 * subprocess end to end: ``--ndjson`` and ``--request``, plus ``--print-config``.
 """
 
@@ -63,6 +66,7 @@ import torch
 
 from xmoe_rw.jit_synthesis import STRATEGY_BACKGROUND, STRATEGY_INLINE
 from xmoe_rw.l2_fork_pool import (
+    FORK_POLICY_WARM_L2_L1,
     POOL_MANIFEST_FILENAME,
     STATE_FORKED,
     STATE_PRUNED,
@@ -70,6 +74,7 @@ from xmoe_rw.l2_fork_pool import (
     STATE_MATURING,
     TRACK_LINGUISTIC_RW,
     TRACK_MODALITY_GEN,
+    TIER_L2,
 )
 from xmoe_rw.linguistic_rw import ACTIONS
 from xmoe_rw.loaders import sdxl_runtime as R
@@ -80,6 +85,17 @@ HAVE_DIFFUSERS = importlib.util.find_spec("diffusers") is not None
 DIM = 32
 PROMPT_DIM = 24
 SLOTS = [[0, 0], [1, 3]]
+
+#: one host exactly as ``out/Strata`` describes it: the six keys of its own
+#: fired-expert summary, hottest first
+FIRED_HOST = {
+    "layer": 12,
+    "expert": 345,
+    "tier": "L2",
+    "fire_count": 42,
+    "router_weight": 0.18,
+    "score": 42.0,
+}
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 #: where diffusers lives in this environment, so a subprocess can see it too
@@ -862,8 +878,13 @@ class PostDrawMaturationTest(PoolPipeTestCase):
 
     def test_keep_open_holds_the_worker_between_two_turns(self) -> None:
         tmp = self.state_dir()
+        #: this residency check needs a learner that is still walking.  A closed
+        #: form that already answers at cosine one graduates on its first look,
+        #: and a graduated bridge has nothing left to learn; asking this fixture
+        #: for a perfect cosine keeps it maturing, which is the state the two
+        #: turns are meant to be observed in
         growing = {"evolve_strategy": STRATEGY_BACKGROUND, "bg_evolve_target_cos": 0.55,
-                   "bg_evolve_target_pooled": 0.90, "bg_evolve_max_steps": 32,
+                   "bg_evolve_target_pooled": 1.0, "bg_evolve_max_steps": 32,
                    "bg_evolve_budget_s": 60.0}
         tap = npy_file(tmp, rows=16, seed=4)
         worker = self.resident(unet_loader=tiny_unet_loader)
@@ -935,6 +956,88 @@ class PostDrawMaturationTest(PoolPipeTestCase):
         worker.close_write()
         self.assertTrue(worker.join(), "EOF must still retire a resident worker")
         self.assertEqual([0], worker.codes)
+
+
+class WarmExpertWiringTest(WorkerTestCase):
+    """A fired-expert window is a request field, not a misspelled config key.
+
+    ``out/Strata`` measures which L2/L1 hosts the router actually fired and
+    ships that window with every learning command.  The box measured the wire
+    contract breaking on the way in: ``pre_evolve`` answered
+    ``JitSynthesisError: unknown request key(s): warm_experts``, so every turn
+    lost the fired hosts before ``start_pre_evolve`` could see them and each
+    fork grew from an untrained cold slot instead.  A request key the config
+    validator has never heard of is refused at :func:`config_from_request`,
+    which is one step *before* the session that would have used it, so the fix
+    has to live in ``REQUEST_ONLY_KEYS`` -- and the proof is a turn that books a
+    warm parent on SSD rather than a unit test of a list membership.
+    """
+
+    def turn_rows(self, tmp: Path, *, png: str = "fox.png",
+                  **kw: Any) -> List[Dict[str, Any]]:
+        """One think-parallel turn, with ``kw`` carried on both commands.
+
+        The caller ships the fired window on every line of a turn, not only the
+        first, because a worker started mid-turn still has to know which hosts
+        fired.
+        """
+        tap = npy_file(tmp, rows=16, seed=4)
+        post = npy_file(tmp, rows=6, seed=9)
+        return [
+            cmd_row(tmp, W.PRE_EVOLVE, hidden_pre_path=str(tap),
+                    prompt="a red fox at dusk",
+                    bootstrap_prompts=["snow on a tin roof"], **kw),
+            cmd_row(tmp, W.FINALIZE_AND_RENDER, prompt="a red fox at dusk",
+                    h_post_path=str(post), out_png=str(tmp / png), **kw),
+        ]
+
+    def test_a_fired_window_survives_config_validation(self) -> None:
+        tmp = self.state_dir()
+        for field in ("warm_experts", "fired_experts"):
+            row = cmd_row(tmp, W.PRE_EVOLVE, **{field: [dict(FIRED_HOST)]})
+            cfg = W.config_from_request(row)
+            self.assertEqual(DIM, int(cfg.anchor_dim))
+        self.assertIn("warm_experts", W.REQUEST_ONLY_KEYS)
+        self.assertIn("fired_experts", W.REQUEST_ONLY_KEYS)
+
+    def test_a_fired_window_reaches_the_fork_recorded_on_ssd(self) -> None:
+        tmp = self.state_dir()
+        rows = self.turn_rows(
+            tmp,
+            evolve_strategy=STRATEGY_BACKGROUND,
+            bg_evolve_target_cos=0.55,
+            bg_evolve_target_pooled=0.90,
+            bg_evolve_max_steps=32,
+            bg_evolve_budget_s=60.0,
+            warm_experts=[dict(FIRED_HOST)],
+        )
+        code, events = self.serve(rows, bg_grace_s=1.0)
+        self.assertEqual(0, code, msg=str(events))
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]), msg=str(events))
+
+        # the window is visible on the channel, so an operator can tell a warm
+        # turn from a cold one without opening the ledger
+        seeded = [row for row in events if str(row.get("phase")) == "seed"]
+        self.assertTrue(seeded, msg="no seed row ever reached the caller")
+        self.assertEqual(1, int(seeded[0].get("warm_experts") or 0), msg=str(seeded[0]))
+
+        forks = pool_forks(tmp)
+        self.assertEqual(1, len(forks), msg=str(forks))
+        fork = forks[0]
+        self.assertEqual(FORK_POLICY_WARM_L2_L1, str(fork["fork_policy"]))
+        self.assertEqual("L12/E345", str(fork["origin_key"]))
+        self.assertEqual(TIER_L2, str(fork["origin_tier"]))
+        self.assertEqual(42, int(fork["fire_count"]))
+        self.assertAlmostEqual(0.18, float(fork["router_weight"]), places=9)
+
+    def test_an_empty_window_still_draws_and_falls_back_to_cold(self) -> None:
+        tmp = self.state_dir()
+        rows = self.turn_rows(tmp, warm_experts=[])
+        code, events = self.serve(rows)
+        self.assertEqual(0, code, msg=str(events))
+        self.assertEqual([], by_name(events, W.ERROR_EVENT), msg=str(events))
+        self.assertTrue(bool(first(events, W.DONE_EVENT)["ok"]), msg=str(events))
 
 
 class SubprocessTest(unittest.TestCase):

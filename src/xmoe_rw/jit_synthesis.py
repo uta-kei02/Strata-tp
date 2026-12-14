@@ -3516,6 +3516,10 @@ class JitSynthesisSession:
         #: beat their own record -- an anytime cutoff ships from these without
         #: touching the card again, and a walk that never improved ships nothing
         self._bg_best: dict[str, Any] = {}
+        #: a measured empty-condition difference that has not reached the
+        #: ledger file yet -- a background chunk teaches, and the next process
+        #: has to be able to read what it learned
+        self._delta_ledger_dirty = False
         #: whether this turn shipped its very first picture from the expert, the
         #: reason the teaching stopped, and the host-side retrieval numbers
         self._apply_row: dict[str, Any] = {}
@@ -5071,7 +5075,15 @@ class JitSynthesisSession:
                         json.dumps(
                             {
                                 key: solved.get(key)
-                                for key in ("solved", "lambda", "output_rank", "reason")
+                                for key in (
+                                    "solved",
+                                    "lambda",
+                                    "output_rank",
+                                    "flat_cos_cond",
+                                    "flat_cos_pooled",
+                                    "mean_floor",
+                                    "reason",
+                                )
                             }
                         ),
                     )
@@ -5105,15 +5117,63 @@ class JitSynthesisSession:
                 seen.add(text.lower())
         return len(seen)
 
+    def _remember_delta(self, probe: "Mapping[str, Any] | None") -> dict[str, Any]:
+        """Carry a measured empty-condition difference to every later reader.
+
+        ``delta_cos_cond`` is the number a later turn quotes when it decides
+        whether a draw may skip the teacher.  Only stage A-2 and the pre-draw
+        apply used to be allowed to say it, so a background chunk could measure
+        it, watch it clear the bar and graduate the bridge while the ledger went
+        on holding the value from before that walk: the next chapter then refused
+        ``direct_clip_free`` on a stale number while the weights on disk already
+        answered.  Every measurement now lands in the session fields and in the
+        replay ledger, and graduation carries it into the fork as well, so the
+        value survives a chunk, a turn and a process.
+        """
+        measured = {
+            "delta_cos_cond": _finite_or_none((probe or {}).get("delta_cos_cond")),
+            "delta_cos_pooled": _finite_or_none((probe or {}).get("delta_cos_pooled")),
+            "delta_rel_mse_cond": _finite_or_none((probe or {}).get("delta_rel_mse_cond")),
+        }
+        if all(value is None for value in measured.values()):
+            return measured
+        self._delta_ledger_dirty = True
+        if measured["delta_cos_cond"] is not None:
+            self.eval_delta_cos = measured["delta_cos_cond"]
+        if measured["delta_cos_pooled"] is not None:
+            self.eval_delta_cos_pooled = measured["delta_cos_pooled"]
+        if measured["delta_rel_mse_cond"] is not None:
+            self.eval_delta_rel_mse_cond = measured["delta_rel_mse_cond"]
+        try:
+            self.replay.record_delta(
+                measured["delta_cos_cond"],
+                measured["delta_cos_pooled"],
+                measured["delta_rel_mse_cond"],
+            )
+        except JitReplayError as exc:
+            self._note(
+                f"the empty-condition difference could not join the ledger: {exc}"
+            )
+        return measured
+
     def _persisted_delta_cos(self) -> float | None:
         """The newest empty-condition difference this state ever measured.
 
         A ``direct_clip_free`` draw has no teacher and therefore no probe of its
         own, yet it is the draw that dropped the teacher entirely.  The replay
         ledger carries the last measurement made while a baseline existed, and
-        that is the number the drop has to stand on.
+        that is the number the drop has to stand on.  The ledger's own newest
+        word comes before any single row: a row remembers the turn it was added
+        in, while the ledger remembers the last walk of any kind, including a
+        background graduation that never added a row of its own.
         """
-        candidates: list[Any] = [self.eval_delta_cos]
+        candidates: list[Any] = [self.eval_delta_cos, self.replay.last_delta_cos]
+        graduated = self.pool.get(self.fork_id)
+        if graduated is not None and isinstance(graduated.meta, dict):
+            # a fork adopted from the pool remembers the difference it graduated
+            # on, which is the number this turn stands on even when every replay
+            # row was written before that graduation
+            candidates.append(graduated.meta.get("delta_cos_cond"))
         candidates.extend(
             (getattr(item, "meta", None) or {}).get("eval_delta_cos")
             for item in reversed(self.replay.all())
@@ -5708,6 +5768,7 @@ class JitSynthesisSession:
         self.eval_delta_rel_mse_cond = _finite_or_none(
             best_probe.get("delta_rel_mse_cond")
         )
+        self._remember_delta(best_probe)
         row.update(
             applied=True,
             teacher_blend=0.0,
@@ -7042,6 +7103,9 @@ class JitSynthesisSession:
                     row["eval_cos_pooled"] = probe.get("cos_pooled")
                     self._persist_background(len(rows))
                     self._bg_note_best(probe, steps=int(row["steps"]))
+                    # a chunk that measured a better difference says so where the
+                    # next turn will read it, not only in this chunk's progress
+                    self._remember_delta(probe)
                     self._progress(
                         "bg_evolve",
                         "chunk",
@@ -7214,10 +7278,34 @@ class JitSynthesisSession:
             # best it ever scored back on the bridge before the card goes home
             self._bg_anytime_cutoff(row, taught_for=taught_for)
             self._bg_close_card()
+            # The walk's last chunk measured a difference the ledger file has not
+            # seen yet: only a graduation or a following chunk writes it, so a walk
+            # that ran out of clock on its best chunk left the next chapter reading
+            # the number from before that walk.
+            self._persist_delta_ledger()
             row["elapsed_sec"] = round(taught_for, 6)
             row["recipe_sec"] = round(setup_sec, 6)
             if row.get("state") == "running":
                 row["state"] = "idle"
+
+    def _persist_delta_ledger(self) -> None:
+        """Write the newest difference the learners measured, once per need.
+
+        ``record_quality`` and graduation already write this file, so the flag
+        only exists for the walk between those two points: a background chunk
+        that taught the bridge without graduating it still taught the next
+        chapter something, and a ledger left on disk at the number from before
+        that walk refuses a graduation already earned.
+        """
+        if not self._delta_ledger_dirty:
+            return
+        if self.replay_path is None or not self.config.persist:
+            return
+        try:
+            self.replay.save(self.replay_path)
+            self._delta_ledger_dirty = False
+        except (ColdCloneError, OSError, RuntimeError, JitReplayError) as exc:
+            self._note(f"the delta ledger could not be written: {exc}")
 
     def _persist_background(self, chunk_steps: int) -> None:
         """Push the newest weights into both the bank file and the fork slot."""
@@ -7228,6 +7316,7 @@ class JitSynthesisSession:
         except (ColdCloneError, OSError) as exc:
             self._note(f"background save of the RW bank failed: {exc}")
             return
+        self._persist_delta_ledger()
         if self.pool.get(self.fork_id) is None:
             return
         try:
@@ -7534,6 +7623,10 @@ class JitSynthesisSession:
             return False
         cos_cond = probe.get("cos_cond")
         cos_pooled = probe.get("cos_pooled")
+        # the graduation gate is a delta verdict, so the delta it passed is part of
+        # the graduation: the ledger is written a few lines below and the next
+        # chapter reads that, not a number from before this walk
+        measured = self._remember_delta(probe)
         self.bank.bump_version()
         if self.bank_path is not None:
             try:
@@ -7545,6 +7638,7 @@ class JitSynthesisSession:
             try:
                 self.replay.record_quality(float(quality))
                 self.replay.save(self.replay_path)
+                self._delta_ledger_dirty = False
             except (ColdCloneError, OSError, RuntimeError) as exc:
                 self._note(f"graduation could not update the replay ledger: {exc}")
         record = self.pool.get(self.fork_id)
@@ -7565,6 +7659,18 @@ class JitSynthesisSession:
                     f"{float(cos_cond or 0.0):.4f} cos_pooled={float(cos_pooled or 0.0):.4f}"
                 ),
             )
+            fresh = self.pool.get(self.fork_id)
+            if fresh is not None and isinstance(fresh.meta, dict):
+                # a re-adopted fork carries the difference it graduated on, so the
+                # gate a later turn runs sees this graduation and not the one the
+                # fork was born with
+                fresh.meta.update(
+                    {
+                        "delta_cos_cond": measured["delta_cos_cond"],
+                        "delta_cos_pooled": measured["delta_cos_pooled"],
+                        "delta_rel_mse_cond": measured["delta_rel_mse_cond"],
+                    }
+                )
             self.pool.save()
         except (L2ForkPoolError, ColdCloneError, OSError) as exc:
             self._note(f"fork {self.fork_id} could not graduate: {exc}")

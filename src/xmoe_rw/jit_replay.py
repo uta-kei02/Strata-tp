@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -186,6 +187,11 @@ class JitReplayBuffer:
         self._rng = torch.Generator()
         self._rng.manual_seed(int(seed))
         self._last_eval_cos: float | None = None
+        #: the same measurement with the encoder's own ``""`` subtracted, which is
+        #: the score a turn that never opens the teacher has to draw on
+        self._last_delta_cos: float | None = None
+        self._last_delta_cos_pooled: float | None = None
+        self._last_delta_rel_mse: float | None = None
         self._quality_streak = 0
         #: completed drawing turns, the counter the CLIP-decay curve walks down
         self._turns = 0
@@ -277,6 +283,61 @@ class JitReplayBuffer:
         else:
             self._quality_streak = 0
         return self.quality()
+
+    def record_delta(
+        self,
+        delta_cos: float | None,
+        delta_cos_pooled: float | None = None,
+        delta_rel_mse: float | None = None,
+    ) -> dict[str, float | None]:
+        """Remember the newest empty-condition difference, whatever taught it.
+
+        The raw cosine gets a streak and a shortcut; the difference gets kept
+        flat, because it is the number a ``direct_clip_free`` turn re-reads after
+        a background walk graduated the bridge.  A learner that measured it and
+        wrote only the bank left the next turn quoting the number from before
+        that walk, which refused a graduation it had already earned.
+        """
+        for name, value in (
+            ("delta_cos", delta_cos),
+            ("delta_cos_pooled", delta_cos_pooled),
+            ("delta_rel_mse", delta_rel_mse),
+        ):
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise JitReplayError(f"{name} is not a number") from exc
+            if not math.isfinite(number):
+                raise JitReplayError(f"{name} is not finite")
+        if delta_cos is not None:
+            self._last_delta_cos = float(delta_cos)
+        if delta_cos_pooled is not None:
+            self._last_delta_cos_pooled = float(delta_cos_pooled)
+        if delta_rel_mse is not None:
+            self._last_delta_rel_mse = float(delta_rel_mse)
+        return self.delta()
+
+    def delta(self) -> dict[str, float | None]:
+        """The last difference the ledger was told about, newest first."""
+        return {
+            "delta_cos_cond": self._last_delta_cos,
+            "delta_cos_pooled": self._last_delta_cos_pooled,
+            "delta_rel_mse_cond": self._last_delta_rel_mse,
+        }
+
+    @property
+    def last_delta_cos(self) -> float | None:
+        return self._last_delta_cos
+
+    @property
+    def last_delta_cos_pooled(self) -> float | None:
+        return self._last_delta_cos_pooled
+
+    @property
+    def last_delta_rel_mse(self) -> float | None:
+        return self._last_delta_rel_mse
 
     def quality(self) -> dict[str, Any]:
         return {
@@ -381,6 +442,9 @@ class JitReplayBuffer:
             "skip_threshold": self.skip_threshold,
             "quality_threshold": self.quality_threshold,
             "last_eval_cos": self._last_eval_cos,
+            "last_delta_cos": self._last_delta_cos,
+            "last_delta_cos_pooled": self._last_delta_cos_pooled,
+            "last_delta_rel_mse": self._last_delta_rel_mse,
             "quality_streak": self._quality_streak,
             "turns": self._turns,
             "rows": rows,
@@ -445,6 +509,9 @@ class JitReplayBuffer:
             path=source,
         )
         buffer._last_eval_cos = blob.get("last_eval_cos")
+        buffer._last_delta_cos = blob.get("last_delta_cos")
+        buffer._last_delta_cos_pooled = blob.get("last_delta_cos_pooled")
+        buffer._last_delta_rel_mse = blob.get("last_delta_rel_mse")
         buffer._quality_streak = int(blob.get("quality_streak", 0) or 0)
         buffer._turns = int(blob.get("turns", 0) or 0)
         for i, row in enumerate(rows):

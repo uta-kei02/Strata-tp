@@ -16,7 +16,10 @@ closed form
     the empty condition, on a log grid of ``lambda`` with the grid point chosen by
     leave-one-out error.  ``N`` remembered scenes is always far smaller than the
     width of a teacher row, so the dual solve is milliseconds and step zero of
-    the walk is already an answer that follows the prompt.
+    the walk is already an answer that follows the prompt.  The design is
+    centred, so a coefficient row can only describe how the remembered scenes
+    *differ*; the answer they share is carried beside the coefficients as an
+    intercept and added back on the way out.
 zero-initialised residual
     a small feed-forward block reading the closed form's own span -- the kernel
     row against the remembered taps -- added on top.  Zero init means step zero
@@ -247,6 +250,37 @@ def scale_output_basis(
     live = gains > 0
     safe = torch.where(live, gains, torch.ones_like(gains))
     return (torch.where(live, scaled / safe, torch.zeros_like(scaled)).contiguous(), gains)
+
+
+def half_cosines(
+    answers: torch.Tensor,
+    targets: torch.Tensor,
+    cond_width: int,
+) -> "tuple[float, float]":
+    """Mean row cosine for each half of a flat answer, scored apart.
+
+    The two halves of a conditioning row are wildly different sizes, so a single
+    cosine over the whole flat row is decided by whichever half is wider and the
+    narrower answer is never asked at all.  Scoring them apart is how a solve
+    that only moved the wide half is caught.  An absent half scores zero, which
+    leaves any comparison between two answers of the same shape unchanged.
+    """
+    def score(part: torch.Tensor, whole: torch.Tensor) -> float:
+        if int(part.shape[-1]) < 1 or int(part.shape[0]) < 1:
+            return 0.0
+        values = torch.nn.functional.cosine_similarity(part, whole, dim=-1)
+        if not bool(torch.isfinite(values).all()):
+            return float("nan")
+        return float(values.mean().item())
+
+    flat = int(answers.shape[-1])
+    edge = max(0, min(int(cond_width), flat))
+    if not (0 < edge < flat):
+        return (score(answers, targets), 0.0)
+    return (
+        score(answers[:, :edge], targets[:, :edge]),
+        score(answers[:, edge:], targets[:, edge:]),
+    )
 
 
 def block_output_basis(
@@ -485,6 +519,10 @@ class ForkSwigluCondBridge(nn.Module):
         self.register_buffer("ridge_feature_inv_scale", torch.ones(self.feature_count))
         self.register_buffer("ridge_design", torch.zeros(self.ridge_rows, self.feature_count))
         self.register_buffer("ridge_coef", torch.zeros(self.ridge_rows, self.output_rank))
+        #: What the remembered scenes share, in the units ``ridge_coef`` answers
+        #: in.  The design is centred, so the coefficients only describe how the
+        #: scenes differ; every prompt's common half of a teacher row lives here.
+        self.register_buffer("ridge_answer_mean", torch.zeros(self.output_rank))
         self.register_buffer("ridge_dirs", torch.zeros(self.ridge_rows, self.ridge_rows))
         self.register_buffer("out_basis", torch.zeros(self.flat_width, self.output_rank))
         self.register_buffer("ridge_n_rows", torch.zeros((), dtype=torch.int64))
@@ -567,6 +605,13 @@ class ForkSwigluCondBridge(nn.Module):
         ``[N, flat_width]`` holding the *difference from the empty condition*,
         which is the only part a prompt explains; ``baseline`` is the empty
         condition itself and lands on the anchor buffers the output is built on.
+
+        The solved coefficients carry only the difference *between* scenes; the
+        mean of the answers is installed beside them as ``ridge_answer_mean`` so
+        the shared half of a teacher row survives a centred design.  A solve that
+        answers its own rows worse than that shared answer is dropped in favour of
+        it, which is why an over-fitted lambda can no longer open the gate on
+        scatter.
         """
         if baseline is not None:
             self.set_anchor(baseline[0], baseline[1])
@@ -575,6 +620,11 @@ class ForkSwigluCondBridge(nn.Module):
             "rows": 0,
             "lambda": None,
             "loo_relative_error": None,
+            #: every path reports the same keys, so a caller can read the numbers
+            #: it starts from whether or not this solve happened
+            "flat_cos_cond": None,
+            "flat_cos_pooled": None,
+            "mean_floor": False,
             "reason": "",
         }
         feats = features.detach().to(torch.float32)
@@ -612,8 +662,24 @@ class ForkSwigluCondBridge(nn.Module):
         # (alpha multiplies a delta that is itself exactly zero, so neither the
         # gate nor the walk has anywhere to step out from).
         follows = rows >= 2 and bool(design.any())
+        # The design is centred, so its coefficients can only ever answer what
+        # these scenes *differ* in: the part every prompt shares -- the anchor
+        # slot, the padding rows, the loud half of the feature axis -- sits in
+        # the mean of the answers, and a centred solve throws that mean away.
+        # The 20:59 box measured the cost of throwing it away: the installed
+        # solve answered its own twelve scenes at ``delta_cos_cond`` 0.379 where
+        # simply replying with the mean of those scenes reached 0.664, and the
+        # pre-draw walk then spent 331 steps climbing out of a hole the solve had
+        # dug for it.  Keeping that mean as an intercept puts the shared half back
+        # inside the gate, where a tap that explains nothing still costs nothing.
+        answer_rows = scaled @ basis
+        mean_answer = (
+            answer_rows.mean(dim=0, keepdim=True)
+            if follows
+            else torch.zeros((1, width), dtype=torch.float32, device=design.device)
+        )
         if follows:
-            solved = ridge_dual_solve(design, scaled @ basis, lambdas)
+            solved = ridge_dual_solve(design, answer_rows - mean_answer, lambdas)
         else:
             solved = {
                 "coef": torch.zeros((rows, width), dtype=torch.float32, device=design.device),
@@ -621,16 +687,52 @@ class ForkSwigluCondBridge(nn.Module):
                 "loo_error": None,
                 "degenerate": True,
             }
+        coef = solved["coef"]
+        # A solve that answers the very rows it was fitted on worse than "reply
+        # with what the scenes share" is scattering them, not following them:
+        # near-duplicate taps under a small lambda do exactly that, and the gate
+        # would open on the scatter.  Falling back to the intercept costs nothing,
+        # because the intercept is this solve's own constant term.
+        flat_cos_cond: float | None = None
+        flat_cos_pooled: float | None = None
+        mean_floor = False
+        if follows:
+            scale_row = scale.reshape(1, -1)
+
+            def restated(answer_basis: torch.Tensor) -> torch.Tensor:
+                return (answer_basis @ basis.transpose(0, 1)) * scale_row
+
+            graded = half_cosines(
+                restated((design @ design.transpose(0, 1)) @ coef + mean_answer),
+                tgts,
+                self.cond_width,
+            )
+            constant = half_cosines(
+                restated(mean_answer).expand(rows, int(tgts.shape[1])),
+                tgts,
+                self.cond_width,
+            )
+            flat_cos_cond, flat_cos_pooled = graded
+            if (
+                math.isfinite(graded[0] + graded[1])
+                and math.isfinite(constant[0] + constant[1])
+                and (graded[0] + graded[1]) < (constant[0] + constant[1])
+            ):
+                coef = torch.zeros_like(coef)
+                mean_floor = True
+                flat_cos_cond, flat_cos_pooled = constant
         with torch.no_grad():
             self.ridge_feature_mean.copy_(mean)
             self.ridge_feature_inv_scale.copy_(inv_scale)
             self.ridge_design.zero_()
             self.ridge_coef.zero_()
+            self.ridge_answer_mean.zero_()
             self.ridge_dirs.zero_()
             self.out_basis.zero_()
             if follows:
                 self.ridge_design[:rows].copy_(design)
-                self.ridge_coef[:rows, :width].copy_(solved["coef"] * gains)
+                self.ridge_coef[:rows, :width].copy_(coef * gains)
+                self.ridge_answer_mean[:width].copy_((mean_answer * gains).reshape(-1))
                 dirs = ridge_dirs(design, self.ridge_rows)
                 self.ridge_dirs[: int(dirs.shape[0]), : int(dirs.shape[1])].copy_(dirs)
             self.out_basis[:, :width].copy_(normalised)
@@ -667,6 +769,11 @@ class ForkSwigluCondBridge(nn.Module):
             "feature_count": int(self.feature_count),
             "output_rank": int(width),
             "residual_gain": gain,
+            #: what the installed closed form answers on the rows it was just
+            #: fitted on, half by half -- the number the walk starts from
+            "flat_cos_cond": flat_cos_cond,
+            "flat_cos_pooled": flat_cos_pooled,
+            "mean_floor": mean_floor,
             "reason": reason,
         }
 
@@ -697,7 +804,15 @@ class ForkSwigluCondBridge(nn.Module):
         plane = self.plane_dtype
         span = (rows_like @ self.ridge_dirs).to(plane)
         residual = self.residual(span).to(torch.float32) * self.residual_gain
-        flat_coef = rows_like @ self.ridge_coef + residual
+        # The shared half of the answer belongs to the delta, not to the anchor:
+        # it is what these prompts add to nothing on average, which the gate is
+        # free to scale down, while the anchor is the amplitude the encoder pays
+        # for even an empty prompt.
+        flat_coef = (
+            rows_like @ self.ridge_coef
+            + self.ridge_answer_mean.unsqueeze(0)
+            + residual
+        )
         flat = flat_coef @ self.out_basis.transpose(0, 1)
         return (
             flat[:, : self.cond_width].reshape(batch, self.n_prompt_tokens, self.prompt_dim),
@@ -849,6 +964,7 @@ __all__ = [
     "feature_row",
     "feature_rows",
     "geometry_from_tensors",
+    "half_cosines",
     "output_basis",
     "scale_output_basis",
     "resample_tokens",

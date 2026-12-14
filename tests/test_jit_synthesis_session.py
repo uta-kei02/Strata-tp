@@ -43,7 +43,9 @@ import torch
 
 from xmoe_rw.cold_clone_rw import R_STATE_FILENAME, ColdExpertCloneBank
 from xmoe_rw.jit_replay import REPLAY_STATE_FILENAME
+from xmoe_rw.interface_lora import SDXL_COND_BRIDGE
 from xmoe_rw.jit_synthesis import (
+    COND_BRIDGE_PERCEIVER,
     JitGuard,
     JitSynthesisConfig,
     JitSynthesisError,
@@ -233,11 +235,26 @@ class StageFlowTest(JitSessionTestCase):
         self.assertEqual("", row["stage_a1_error"], msg=str(row["notes"]))
         self.assertFalse(session.pre_running())
 
-        first, last = row["loss_first"], row["loss_last"]
+        first = row["loss_first"]
         self.assertIsNotNone(first)
-        assert first is not None and last is not None
-        self.assertLess(float(last), float(first))
-        self.assertGreater(float(row["loss_drop_pct"]), 0.0)
+        assert first is not None
+        # The ridge is solved before step zero, so the first accepted row of a
+        # primed stage already sits on the floor of the CLIP objective: this
+        # turn opens at 0.000136 where the same scenario opened at 2.915 while
+        # the bridge still had to climb out of silence.  Nothing under a floor
+        # can fall further, and every later step is graded on a rotating router
+        # term over a different scene, so a primed stage keeps one progress
+        # promise -- the conditioning it hands stage B, measured on the same bar
+        # that let stage A-2 stop at zero steps.  The descent promise lives on
+        # in the bridge that cannot prime, in the test just below.
+        self.assertTrue(
+            any(str(note).startswith("closed form primed") for note in row["notes"]),
+            msg=str(row["notes"]),
+        )
+        self.assertLess(float(first), 0.05)
+        self.assertGreaterEqual(
+            float(row["eval_cos"]), float(session.config.stage_a2_target_cos)
+        )
         self.assertEqual(0, int(row["guard_stage_a1"]["refused_non_finite_grads"]))
         self.assertEqual(
             int(row["stage_a1_steps"]), int(row["guard_stage_a1"]["accepted"])
@@ -257,6 +274,44 @@ class StageFlowTest(JitSessionTestCase):
         self.assertEqual(
             sorted([R_STATE_FILENAME, REPLAY_STATE_FILENAME]),
             listed(tmp),
+        )
+
+    def test_a_bridge_that_cannot_prime_pays_for_its_descent(self) -> None:
+        """The loss-curve promise survives on the bridge that has no closed form.
+
+        ``cond_bridge_backend="perceiver"`` asks for the cross-attention answer,
+        which cannot solve a ridge and so never primes: its stage A-1 must still
+        walk downhill one accepted step at a time, exactly as it did before the
+        closed form existed.
+        """
+        tmp = self.state_dir()
+        session = JitSynthesisSession(
+            config(tmp, cond_bridge_backend=COND_BRIDGE_PERCEIVER),
+            unet_loader=tiny_unet_loader,
+        )
+        session.start_pre_evolve(
+            tap(16),
+            "a red fox at dusk",
+            bootstrap_prompts=["snow on a tin roof", "a lighthouse in the rain"],
+        )
+        self.wait_until(
+            lambda: int(session.report()["stage_a1_steps"]) >= 2,
+            what="stage A-1 to accept steps on an unprimed bridge",
+        )
+        row = session.finish_evolve(tap(8, seed=9), "a red fox at dusk")
+        self.assertEqual("finished", row["state"])
+        self.assertEqual(SDXL_COND_BRIDGE, row["cond_bridge"]["backend"])
+        self.assertFalse(
+            any(str(note).startswith("closed form primed") for note in row["notes"]),
+            msg=str(row["notes"]),
+        )
+        first, last = row["loss_first"], row["loss_last"]
+        self.assertIsNotNone(first)
+        assert first is not None and last is not None
+        self.assertLess(float(last), float(first))
+        self.assertGreater(float(row["loss_drop_pct"]), 0.0)
+        self.assertEqual(
+            int(row["stage_a1_steps"]), int(row["guard_stage_a1"]["accepted"])
         )
 
     def test_render_is_clip_free_and_writes_a_real_png(self) -> None:

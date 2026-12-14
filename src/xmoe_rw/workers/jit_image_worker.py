@@ -149,6 +149,8 @@ REQUEST_ONLY_KEYS = frozenset(
         "tap_key",
         "h_post_key",
         "bootstrap_prompts",
+        "warm_experts",
+        "fired_experts",
         "prompt",
         "negative_prompt",
         "reason",
