@@ -326,6 +326,17 @@ struct Ctx {
     std::vector<char*> new_host;        // [NCARD * NL]: drop_host's block for this card's layer (null: its old block stayed)
     std::vector<size_t> new_host_bytes;  // [NCARD * NL]: the bytes of that block, so a row inside it can be measured
 
+    // What a drop handed BACK, as the byte ranges it released. The table guard needs these and nothing else gives
+    // them: the device alias of a block that was cudaFreeHost'ed stays in a card's expert tables, and it sits inside
+    // the one span drawn around the addresses those same tables still name, so "alive" cannot be decided without
+    // being told which ranges are provably gone. Recorded per card and per layer, only for a block this function
+    // really freed, and never cleared - a freed address is never alive again.
+    struct GivenBack {
+        const char* base = nullptr;
+        size_t bytes = 0;
+    };
+    std::vector<GivenBack> freed_spans;
+
     // one answer to one question: is a page-locked block that another context laid down usable from the tier?
     struct Probe {
         bool ran = false;             // the knob asked and the tier is up (otherwise the probe never ran at all)

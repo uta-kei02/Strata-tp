@@ -434,7 +434,10 @@ struct Stats {
     // The table guard, which runs with the checking knob off: entries it put a row back into, and entries whose row
     // nobody could name (reported, never invented). Both are the same fault seen from either side - a first-tier
     // slot that names no bytes is the address a 2080 Ti faults on - so they travel on the periodic line.
-    long long healed = 0, unnameable = 0;
+    // wrongpair counts the entries whose two halves name live bytes that are not the pair they should: a seat
+    // somebody else holds, or a copy that outlived the slot. The guard counts those and writes nothing, because
+    // deciding who owns a seat is the tier's job - but 2,142 tokens of prefill is what they cost when it is wrong.
+    long long healed = 0, unnameable = 0, wrongpair = 0;
 };
 
 struct St {
@@ -514,12 +517,16 @@ void turn_off(St& g, const char* reason) {
 void report(St& g, const char* tail) {
     const double avg = g.diag.committed > 0 ? g.diag.us_sum / (double) g.diag.committed : 0.0;
     const double vavg = g.diag.committed > 0 ? g.diag.vus_sum / (double) g.diag.committed : 0.0;
+    // Only when there is something to say: the line an operator greps for has to keep its shape on a healthy run.
+    char wrong[48];
+    wrong[0] = 0;
+    if (g.diag.wrongpair) std::snprintf(wrong, sizeof(wrong), " wrongpair=%lld", g.diag.wrongpair);
     std::fprintf(stderr,
                  "fnx: l2: 2q: rounds=%lld staged=%lld committed=%lld deferred=%lld no_land=%lld no_frame=%lld "
-                 "no_piece=%lld no_post=%lld bad=%lld healed=%lld unnameable=%lld commit_us=%.0f/%.0f "
+                 "no_piece=%lld no_post=%lld bad=%lld healed=%lld unnameable=%lld%s commit_us=%.0f/%.0f "
                  "verify_us=%.0f/%.0f verify=%s%s%s\n",
                  g.diag.rounds, g.diag.staged, g.diag.committed, g.diag.deferred, g.diag.no_land, g.diag.no_frame,
-                 g.diag.no_piece, g.diag.no_post, g.diag.verify_bad, g.diag.healed, g.diag.unnameable, avg,
+                 g.diag.no_piece, g.diag.no_post, g.diag.verify_bad, g.diag.healed, g.diag.unnameable, wrong, avg,
                  g.diag.us_max, vavg, g.diag.vus_max,
                  g.do_verify ? "on" : "off", tail ? " " : "", tail ? tail : "");
 }
@@ -692,38 +699,87 @@ void audit_tables(Model& m, Ctx& c, St& g, bool baseline) {
 // dn_off[p] after it - the same row the swap kernels derive. An entry whose row nobody can name is counted and left
 // exactly as it is: inventing an address is how a wrong one becomes a fault a thousand rounds later. baseline is
 // arm()'s first look, which records the model's own arrangement as exempt and writes nothing.
+//
+// And the question a null test cannot ask: is the NON-null address this entry holds still bytes anybody owns? A
+// first-tier slot with an address inside a page-locked block that was given back (drop_host frees the block two
+// lines after it publishes the tables) names a place just as loudly as a live row does, and both cards read the
+// same UVA because those blocks are Mapped | Portable - which is why a 2080 Ti of one card and a 2080 Ti of the
+// other fault with the same Out Of Range Address in the same second. So this pass mirrors the two host tables as
+// well, asks heal_slot_row_pair with the ranges this card can still vouch for, and rewrites BOTH halves of a pair
+// that names bytes that are gone.
 void heal_slot_tables(Model& m, St& g, bool baseline) {
     const size_t nidx = (size_t) NL * NEXP;
     if (g.guard_n < nidx || g.guard_base.size() < (size_t) NCARD) return;
+    const Ctx& c = shared();
     const size_t per = nidx * sizeof(char*);
     for (int t = 0; t < NCARD; ++t) {
         const CardW& cw = m.cards[(size_t) t];
         char* pin = g.guard_pin[(size_t) t];
-        if (!pin || !cw.ec.ep_gu || !cw.ec.ep_dn || !cw.ec.slot_of) continue;
+        if (!pin || !cw.ec.ep_gu || !cw.ec.ep_dn || !cw.ec.slot_of || !cw.ec.host_gu || !cw.ec.host_dn) continue;
         if (g.guard_base[(size_t) t].size() != nidx) g.guard_base[(size_t) t].assign(nidx, 0);
         OnDevice on_card(cw.dev);
         if (!on_card.ok) continue;
+        // Five tables, laid out the way the checking knob mirrors them (audit_read): the two the card reads in
+        // place, the two host addresses they are paired with, and the slot table that is the authority on both.
         char* gu_tab = pin;
         char* dn_tab = pin + per;
-        int* slot_tab = (int*) (pin + 2 * per);
-        if (cudaMemcpy(gu_tab, (void*) cw.ec.ep_gu, per, cudaMemcpyDeviceToHost) != cudaSuccess ||
-            cudaMemcpy(dn_tab, (void*) cw.ec.ep_dn, per, cudaMemcpyDeviceToHost) != cudaSuccess ||
-            cudaMemcpy(slot_tab, (void*) cw.ec.slot_of, nidx * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        char* hgu_tab = pin + 2 * per;
+        char* hdn_tab = pin + 3 * per;
+        int* slot_tab = (int*) (pin + 4 * per);
+        const void* src[(size_t) 5] = {cw.ec.ep_gu, cw.ec.ep_dn, cw.ec.host_gu, cw.ec.host_dn, cw.ec.slot_of};
+        const size_t len[(size_t) 5] = {per, per, per, per, nidx * sizeof(int)};
+        bool read_ok = true;
+        size_t off = 0;
+        for (int w = 0; w < 5 && read_ok; ++w) {
+            read_ok = cudaMemcpy(pin + off, src[w], len[w], cudaMemcpyDeviceToHost) == cudaSuccess;
+            off += len[w];
+        }
+        if (!read_ok) {
             (void) cudaGetLastError();
             continue;
         }
+        // Which bytes this card may still be handed as an address. Its pools (the seats themselves), the page-locked
+        // rows the policy reserved for a staged victim, the smaller blocks drop_host laid down, and one span over
+        // every address this card's own host tables name - the page-locked originals never wrote their bounds down
+        // anywhere else, and their UVA is what a table legitimately points at. That last one is drawn wide on
+        // purpose, which is also why it cannot be the whole answer: the block a drop handed back lies between the
+        // lowest and the highest address these same tables still name, so the ranges drop_host recorded as freed
+        // have to outrank it or the proof that an alias is dead is swallowed by its own span. A card whose list
+        // runs out fails open: the guard keeps the null test it always had and rewrites nothing it cannot prove dead.
+        ReadRanges live;
+        for (int p = 0; p < EC_POOLS; ++p)
+            if (cw.ec.pool[p] && cw.ec.n[p] > 0 && cw.ec.slot_bytes[p] > 0)
+                live.add(cw.ec.pool[p], (size_t) cw.ec.n[p] * cw.ec.slot_bytes[p]);
+        for (size_t q = 0; q < g.land[(size_t) t].size(); ++q)
+            live.add(g.land[(size_t) t][q].cdev, g.land[(size_t) t][q].cap);
+        for (size_t q = 0; q < c.freed_spans.size(); ++q)
+            live.add_dead(c.freed_spans[q].base, c.freed_spans[q].bytes);
+        for (int l = 0; l < NL; ++l) {
+            const size_t k = (size_t) t * (size_t) NL + (size_t) l;
+            if (k < c.new_host.size())
+                live.add(c.new_host[k], k < c.new_host_bytes.size() ? c.new_host_bytes[k] : (size_t) 0);
+        }
+        // The five tables, in the shape the loop below reads them. Declared before the coarse span is drawn,
+        // because that span is drawn from what the host tables name.
         char** gu = (char**) gu_tab;
         char** dn = (char**) dn_tab;
+        const char* const* hgu = (const char* const*) hgu_tab;
+        const char* const* hdn = (const char* const*) hdn_tab;
+        {
+            const char* lo = nullptr;
+            const char* hi = nullptr;
+            for (size_t i = 0; i < nidx; ++i)
+                for (int w = 0; w < 2; ++w) {
+                    const char* v = w ? hdn[i] : hgu[i];
+                    if (!v) continue;
+                    if (!lo || v < lo) lo = v;
+                    if (!hi || v > hi) hi = v;
+                }
+            if (lo && hi) live.add_coarse(lo, (size_t) (hi - lo) + 1);
+        }
         std::vector<unsigned char> fix_gu(nidx, 0), fix_dn(nidx, 0);
-        long long healed = 0, unnameable = 0;
+        long long healed = 0, unnameable = 0, wrongpair = 0;
         for (size_t i = 0; i < nidx; ++i) {
-            if (slot_tab[i] < 0) continue;          // no slot: naming the row below the card is the honest answer
-            if (gu[i] && dn[i]) continue;           // a pair that names two places is not this guard's business
-            if (baseline) {
-                g.guard_base[(size_t) t][i] = 1;    // the model's arrangement, exempt from here on
-                continue;
-            }
-            if (g.guard_base[(size_t) t][i]) continue;
             const int p = cw.ec.pool_of[i / (size_t) NEXP];
             PoolRows pr;
             if (p >= 0 && p < EC_POOLS) {
@@ -733,20 +789,47 @@ void heal_slot_tables(Model& m, St& g, bool baseline) {
                 pr.row_bytes = cw.ec.slot_bytes[p];
                 pr.dn_at = cw.ec.dn_off[p];
             }
-            const char* wg = nullptr;
-            const char* wd = nullptr;
-            const int r = heal_slot_row<const char*>(pr, (long long) slot_tab[i], gu[i], dn[i], &wg, &wd);
-            if (r <= 0) {
-                if (r < 0) ++unnameable;
+            const char* wg = gu[i];
+            const char* wd = dn[i];
+            const int r = heal_slot_row_pair<const char*, ReadRanges>(pr, live, (long long) slot_tab[i], gu[i], dn[i],
+                                                                     hgu[i], hdn[i], &wg, &wd);
+            if (baseline) {
+                // The model's own arrangement, exempt from here on - with one exception. "An address inside bytes
+                // that are gone" is exempted by nothing, whenever it was written: drop_host runs before arm() does,
+                // so the stale alias a drop leaves behind would otherwise be recorded as the layout this run has to
+                // live with, and the next prefill would be the one to answer for it.
+                if (r != 0 && r != 4) g.guard_base[(size_t) t][i] = 1;
                 continue;
             }
-            if (r & 1) {
-                gu[i] = (char*) wg;
-                fix_gu[i] = 1;
+            if (g.guard_base[(size_t) t][i]) continue;
+            if (r == -2) {
+                ++wrongpair;
+                continue;
             }
-            if (r & 2) {
+            if (r < 0) {
+                ++unnameable;
+                continue;
+            }
+            // A row that already names its own bytes has nothing to say. This is the state a healthy table stays
+            // in, and the reason a quiet run still reports healed=0 rather than the size of its tables.
+            if (r == 0) continue;
+            if (r == 4) {
+                // Neither half is the pair this entry should name and at least one half is gone: put the whole pair
+                // back, never one half of it. A surviving stale half is the address a warp faults on, and a row
+                // split between two allocations is a wrong answer rather than a repair.
+                gu[i] = (char*) wg;
                 dn[i] = (char*) wd;
+                fix_gu[i] = 1;
                 fix_dn[i] = 1;
+            } else {
+                if (r & 1) {
+                    gu[i] = (char*) wg;
+                    fix_gu[i] = 1;
+                }
+                if (r & 2) {
+                    dn[i] = (char*) wd;
+                    fix_dn[i] = 1;
+                }
             }
             ++healed;
             if (g.heal_said < 6) {
@@ -759,7 +842,7 @@ void heal_slot_tables(Model& m, St& g, bool baseline) {
         // Up again: only the halves that were found missing, and only in the runs they were found in. A table with
         // nothing wrong costs no write at all, which is the state every healthy run stays in.
         const unsigned char* flags[2] = {fix_gu.data(), fix_dn.data()};
-        const char* src[2] = {gu_tab, dn_tab};
+        const char* src2[2] = {gu_tab, dn_tab};
         char* dst[2] = {(char*) (void*) cw.ec.ep_gu, (char*) (void*) cw.ec.ep_dn};
         for (int w = 0; w < 2; ++w) {
             for (size_t i = 0; i < nidx;) {
@@ -769,8 +852,8 @@ void heal_slot_tables(Model& m, St& g, bool baseline) {
                 }
                 size_t j = i + 1;
                 while (j < nidx && flags[w][j]) ++j;
-                const size_t off = i * sizeof(char*);
-                if (cudaMemcpy(dst[w] + off, src[w] + off, (j - i) * sizeof(char*),
+                const size_t off2 = i * sizeof(char*);
+                if (cudaMemcpy(dst[w] + off2, src2[w] + off2, (j - i) * sizeof(char*),
                                cudaMemcpyHostToDevice) != cudaSuccess) {
                     (void) cudaGetLastError();
                     break;
@@ -780,6 +863,7 @@ void heal_slot_tables(Model& m, St& g, bool baseline) {
         }
         g.diag.healed += healed;
         g.diag.unnameable += unnameable;
+        g.diag.wrongpair += wrongpair;
     }
 }
 
@@ -1065,12 +1149,15 @@ void do_arm(Model& m) {
     }
 
     // The guard's mirror of the same tables, reserved whatever the checking knob says: what it prevents is a warp
-    // faulting on page zero, not a line in a report. Room for a card's gate|up table, its down table and its slot
-    // table, plus the two slot numbers of each of the k trades one commit publishes at once. Out of room the guard
+    // faulting on page zero, not a line in a report. Room for a card's gate|up table, its down table, the two host
+    // tables it is paired with and its slot table - the host tables because the pair a slot-less expert is supposed
+    // to name is exactly what they say, and without them the guard cannot tell "an arrangement" from "an address
+    // inside a block that was given back". Plus the two slot numbers of each of the k trades one commit publishes
+    // at once. Out of room the guard
     // stands down by itself and the run keeps the behaviour it had before; only the checking knob insists on room,
     // because only it pays for a megabyte of read-back on every trade.
     if (!bad) {
-        const size_t guard_bytes = nidx * (2 * sizeof(char*) + sizeof(int));
+        const size_t guard_bytes = nidx * (4 * sizeof(char*) + sizeof(int));
         const size_t live_bytes = (size_t) g.k * 2 * sizeof(int);
         bool all_guard = true, all_live = true;
         for (int t = 0; t < NCARD; ++t) {
@@ -1099,7 +1186,15 @@ void do_arm(Model& m) {
         // named no row is the model's arrangement rather than this policy's, so it is exempted the way the audit
         // exempts it - repairing it here would change a layout the run has been answering from since it loaded.
         g.guard_base.assign((size_t) NCARD, std::vector<unsigned char>(nidx, 0));
-        if (g.do_heal) heal_slot_tables(m, g, true);
+        if (g.do_heal) {
+            heal_slot_tables(m, g, true);
+            // A second look, on the mirrors the first look already paid for. The baseline refused to exempt only
+            // one finding - an address inside bytes somebody handed back - so this pass can act on that finding
+            // and nothing else: every entry the model itself arranged is marked, and every entry that named its
+            // own bytes has nothing to say. A stale pinned alias therefore cannot survive into the first window
+            // that reads the table, whatever the drop left behind.
+            heal_slot_tables(m, g, false);
+        }
     }
 
     if (!bad) {
@@ -2797,6 +2892,11 @@ void drop_host(Model& m)
         std::vector<size_t> exp_b, seen, keep;
         std::vector<unsigned char> gone;                   // [NL * NEXP]: this card gives this expert back
         std::vector<const char*> ogu, o_dn, ohu, ohd;      // what its tables said, read back
+        std::vector<int> slot_h;                           // [NL * NEXP]: the seat each expert holds, off the card
+        std::vector<const char*> old_dev;                  // per layer: the device name of the block being given back
+        std::vector<size_t> dead_b;                        // per layer: how far into that block the tables may point
+        std::vector<const char*> dead_base;                // the blocks this card really freed, for the table guard
+        std::vector<size_t> dead_len;
         int stopped = -1;                                  // the first layer this card could not move
         size_t freed = 0;
     };
@@ -2809,6 +2909,9 @@ void drop_host(Model& m)
         p.seen.assign(NL, 0);
         p.keep.assign(NL, 0);
         p.gone.assign(nidx, 0);
+        p.slot_h.assign(nidx, -1);
+        p.old_dev.assign(NL, nullptr);
+        p.dead_b.assign(NL, 0);
     }
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -2829,6 +2932,16 @@ void drop_host(Model& m)
             if (cudaMemcpy(p.o_dn.data(), cw.ec.ep_dn, nidx * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess) return;
             if (cudaMemcpy(p.ohu.data(), cw.ec.host_gu, nidx * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess) return;
             if (cudaMemcpy(p.ohd.data(), cw.ec.host_dn, nidx * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+            // Which seat each expert holds, asked of the card and not of the host mirror: round 2 may have to name a
+            // seat's row in a table whose alias is about to die, and a mirror that is one window old answers "no
+            // seat" for an expert the card has promoted since. Best effort on purpose - the mirror is a sound enough
+            // answer when the card cannot give one, and a read that fails here must not turn the whole drop off.
+            p.slot_h.assign(cw.ec_slot0.begin(), cw.ec_slot0.end());
+            std::vector<int> live_slot(nidx, -1);
+            if (cudaMemcpy(live_slot.data(), cw.ec.slot_of, nidx * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess)
+                p.slot_h.swap(live_slot);
+            else
+                (void) cudaGetLastError();
             for (int l = 0; l < NL; ++l) {
                 const size_t gs = cw.L[l].gu_e_stride, ds = cw.L[l].down_e_stride;
                 if (gs == 0 || ds == 0) return;
@@ -2843,7 +2956,7 @@ void drop_host(Model& m)
                 }
                 char* ob = nullptr;
                 char* mb = nullptr;
-                size_t n_seen = 0, n_keep = 0;
+                size_t n_seen = 0, n_keep = 0, maxrk = 0;
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     const char* hp = cw.cpu_host_gu[i];
@@ -2870,6 +2983,7 @@ void drop_host(Model& m)
                     const size_t rk = off / eb;
                     if (cw.cpu_host_dn[i] != hp + gs || p.ohu[i] != mb + rk * eb || p.ohd[i] != mb + rk * eb + gs) return;
                     ++n_seen;
+                    if (rk > maxrk) maxrk = rk;   // the farthest row this block was ever allowed to name
                     // the arena holds it, so its RAM copy buys nothing; with value 2 that includes an expert that
                     // also holds a swap slot, whose RAM copy only ever caught a demotion (the tier answers it after)
                     if (c.at[i] >= 0 && (also_slot || cw.ec_slot0[i] < 0)) { p.gone[i] = 1; continue; }
@@ -2878,7 +2992,15 @@ void drop_host(Model& m)
                 p.exp_b[l] = eb;
                 p.seen[l] = n_seen;
                 p.keep[l] = n_keep;
-                if (ob && n_keep < n_seen) p.old_h[l] = ob;   // round 2 replaces this layer's block with a smaller one
+                if (ob && n_keep < n_seen) {
+                    // round 2 replaces this layer's block with a smaller one. Write down the address it is about to
+                    // unmap and how wide it was: every alias inside those bytes dies with it, whoever wrote the alias
+                    // and whether it ever matched the layer's host row, and both the republished tables and the
+                    // table guard have to be able to say so.
+                    p.old_h[l] = ob;
+                    p.old_dev[l] = mb;
+                    p.dead_b[l] = (maxrk + 1) * eb;
+                }
             }
             p.ok = true;
         });
@@ -2906,6 +3028,29 @@ void drop_host(Model& m)
             // card's own host side will hold, and they go in only once the first four have landed
             std::vector<const char*> row_gu(NEXP), row_dn(NEXP), row_hgu(NEXP), row_hdn(NEXP);
             std::vector<char*> row_cg(NEXP), row_cd(NEXP);
+            // The seat a slot names, derived the way the swap kernels derive it (kernels.cu:1929) and the table
+            // guard repeats it (l2_table_guard.hpp): a pool owns the half-open range [s0, s0 + n) of the slot
+            // numbers, and row s starts (s - s0) * slot_bytes into it with dn_off before the down slice. This card's
+            // pools only - a row of bytes belongs to one device, so another card's seat is not an address this card
+            // can read. Null for an expert that holds no seat, and for a seat this card cannot place at all.
+            const auto seat_row = [&](int l, long long slot, const char** out_gu, const char** out_dn) {
+                *out_gu = nullptr;
+                *out_dn = nullptr;
+                if (slot < 0) return;
+                const int own = (l >= 0 && l < NL) ? cw.ec.pool_of[l] : -1;
+                for (int q = -1; q < EC_POOLS; ++q) {
+                    const int pp = (q < 0) ? own : q;   // q < 0 tries this card's layer pool, q >= 0 every other one
+                    if (pp < 0 || pp >= EC_POOLS || pp == own) continue;
+                    if (!cw.ec.pool[pp] || cw.ec.n[pp] <= 0 || cw.ec.slot_bytes[pp] == 0) continue;
+                    if (cw.ec.dn_off[pp] == 0 || cw.ec.dn_off[pp] >= cw.ec.slot_bytes[pp]) continue;
+                    const long long first = cw.ec.s0[pp];
+                    if (slot < first || slot >= first + cw.ec.n[pp]) continue;
+                    const char* row = cw.ec.pool[pp] + (size_t) (slot - first) * cw.ec.slot_bytes[pp];
+                    *out_gu = row;
+                    *out_dn = row + cw.ec.dn_off[pp];
+                    return;
+                }
+            };
             for (int l = 0; l < NL; ++l) {
                 char* ob = p.old_h[l];
                 if (!ob) continue;                                   // this layer has nothing to give back
@@ -2934,12 +3079,32 @@ void drop_host(Model& m)
                     if (p.gone[i]) {
                         row_hgu[e] = row_hdn[e] = nullptr;
                         row_cg[e] = row_cd[e] = nullptr;
-                        // A bank lease reads the host copy of a dropped row, never its device alias. The alias is the
-                        // old pinned block, which goes away right after the tables land, so a bank run must not leave
-                        // it in the table the card reads in place: null means 'no tier, no in-place read' to moe.cuh.
-                        if (l2::banks::enabled()) {
-                            if (p.ogu[i] == p.ohu[i]) row_gu[e] = nullptr;
-                            if (p.o_dn[i] == p.ohd[i]) row_dn[e] = nullptr;
+                        // A bank lease reads the host copy of a dropped row, never its device alias, and the alias is
+                        // the old pinned block, which goes away as soon as these rows land: null means 'no tier, no
+                        // in-place read' to moe.cuh. The old rule nulled such an alias only when it matched this
+                        // layer's host row exactly, and only while a bank lease was already on - but a lease is what
+                        // a demote turns on (l2_banks.cu:868), and the drop runs at load, so every dropped entry kept
+                        // an address inside a block about to be cudaFreeHost'ed in the table the card reads in place.
+                        // moe_expert() hands that table back with no null check at all (moe_w.cuh:9), and moe.cuh:364
+                        // keeps the job on this card for every entry whose slot says >= 0: that is the Out Of Range
+                        // Address both 2080 Ti take in the same second, and page-zero tests never see it coming.
+                        // So ask the block, not the host row: anything inside the bytes being given back dies,
+                        // whoever wrote it and whether it ever matched - and the pair moves as one, because half a
+                        // row is the same fault with the other half's address.
+                        const char* mb = p.old_dev[l];
+                        const size_t span = p.dead_b[l];
+                        const bool gu_dies = mb != nullptr && span != 0 && p.ogu[i] >= mb && p.ogu[i] < mb + span;
+                        const bool dn_dies = mb != nullptr && span != 0 && p.o_dn[i] >= mb && p.o_dn[i] < mb + span;
+                        if (gu_dies || dn_dies) {
+                            const char* seat = nullptr;
+                            const char* seat_dn = nullptr;
+                            seat_row(l, (long long) p.slot_h[i], &seat, &seat_dn);
+                            // An entry that still holds a seat must never be left naming page zero, so a seat that
+                            // cannot be placed is left to the table guard rather than guessed at here.
+                            if (seat != nullptr || p.slot_h[i] < 0) {
+                                row_gu[e] = seat;
+                                row_dn[e] = seat ? seat_dn : nullptr;
+                            }
                         }
                         continue;
                     }
@@ -2986,6 +3151,15 @@ void drop_host(Model& m)
                 p.old_h[l] = nullptr;
                 p.new_h[l] = nh;
                 p.freed += (p.seen[l] - keep) * eb;
+                // Both names of the block, for as far as the tables were ever allowed to point into it. The guard
+                // cannot prove an address dead without being told which bytes went back, and a freed block's address
+                // is inside the one span drawn around the addresses these same tables still name.
+                p.dead_base.push_back(ob);
+                p.dead_len.push_back(p.dead_b[l]);
+                if (p.old_dev[l] != nullptr && p.old_dev[l] != ob) {
+                    p.dead_base.push_back(p.old_dev[l]);
+                    p.dead_len.push_back(p.dead_b[l]);
+                }
             }
             if (p.stopped >= 0) {
                 // a layer this card never published still holds every expert of its own, so only what really went
@@ -3004,6 +3178,18 @@ void drop_host(Model& m)
             p.wrote = true;
         });
     for (int card = 0; card < NCARD; ++card) th[card].join();
+
+    // Every block a card handed back, under both of its names, in the one list the table guard asks about. Merged
+    // here because the two cards filled their own lists in parallel; nothing clears it later, because bytes that
+    // went back are never alive again - the allocator may lend the same address to somebody new, and that new
+    // owner is on the guard's live list, which outranks this one.
+    for (int card = 0; card < NCARD; ++card)
+        for (size_t q = 0; q < cd[card].dead_base.size(); ++q) {
+            Ctx::GivenBack gb;
+            gb.base = cd[card].dead_base[q];
+            gb.bytes = cd[card].dead_len[q];
+            c.freed_spans.push_back(gb);
+        }
 
     size_t freed = 0;
     int gone = 0, with_slot = 0, cards = 0;

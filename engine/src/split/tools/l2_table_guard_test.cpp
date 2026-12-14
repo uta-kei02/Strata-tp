@@ -17,6 +17,12 @@
 //      table, because a bookkeeping list read before the window double-books a seat - two experts, one row of
 //      bytes, and a pair rule alone that never sees it;
 //      and the rows nobody can name: a pool whose down slice does not fit inside one row;
+//   5. the alias a drop hands back: an address inside a block that no longer exists names a place just as loudly
+//      as a live row does, so a null test never sees it. Walked over two demote / promote cycles, with the dead
+//      range recorded the way drop_host records it, and with the two questions that decide it - does a recorded
+//      hand-back outrank the coarse span drawn around the same addresses, and does a live list outrank a hand-back
+//      whose address somebody else has taken since;
+//   6. live bytes in the wrong seat: counted, never rewritten, because the guard does not decide who owns a seat.
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <string>
@@ -51,6 +57,8 @@ struct Card {
     std::vector<int> slot_of;
     // a page-locked row per expert: where an expert with no slot is read from
     std::vector<std::vector<char>> ram;
+    // [NL * NEXP]: this expert's page-locked block has been handed back, so the host tables now name nothing for it
+    std::vector<unsigned char> handed_back;
 
     Card() {
         const int ns[kPools] = {6, 5};
@@ -69,6 +77,7 @@ struct Card {
         slot_of.assign(kNidx, -1);
         ram.resize(kNidx);
         for (int i = 0; i < kNidx; ++i) ram[i].assign(64, 0);
+        handed_back.assign(kNidx, 0);
     }
 
     int pool_of(int i) const { return i < kNexp ? 0 : 1; }
@@ -87,6 +96,11 @@ struct Card {
         return pool[p].data() + (size_t) (slot - s0[p]) * slot_bytes[p];
     }
     size_t dn_at(int i) const { return dn_off[pool_of(i)]; }
+    // The pair this card's own host tables name for an entry: its page-locked row, or nothing at all once a drop
+    // has given that block back (drop_host's round 2 writes row_hgu[e] = row_hdn[e] = nullptr for a dropped entry).
+    void give_back(int i) { handed_back[i] = 1; }
+    const char* host_gu(int i) const { return handed_back[i] ? nullptr : ram[i].data(); }
+    const char* host_dn(int i) const { return handed_back[i] ? nullptr : ram[i].data() + 32; }
 };
 
 // k_dmz_commit (kernels.cu:1940-1950) and k_cache_commit (kernels.cu:1925-1935): the card gives an expert a slot and
@@ -194,6 +208,66 @@ void run_guard(Card& c, long long& healed, long long& unnameable, int& worst) {
     }
 }
 
+// Which bytes this card may still be handed as an address, built the way heal_slot_tables() builds it
+// (l2_offload.cu:749-773): its pools, the page-locked rows it still holds, and one coarse span drawn around every
+// address its own host tables name. The originals never wrote their bounds down anywhere else, so the span is the
+// only way to call them alive - and it is wide enough to swallow the block a drop gave back, which is exactly why
+// that block has to be handed over as dead as well or the proof is buried under its own span.
+q2::ReadRanges live_of(const Card& c, const char* gone, size_t gone_bytes, bool mark_dead) {
+    q2::ReadRanges live;
+    for (int p = 0; p < kPools; ++p) live.add(c.pool[p].data(), (size_t) c.n[p] * c.slot_bytes[p]);
+    for (int i = 0; i < kNidx; ++i) live.add(c.ram[i].data(), c.ram[i].size());
+    const char* lo = nullptr;
+    const char* hi = nullptr;
+    const auto wider = [&](const char* a, const char* b) {
+        if (lo == nullptr || a < lo) lo = a;
+        if (hi == nullptr || b > hi) hi = b;
+    };
+    for (int i = 0; i < kNidx; ++i) wider(c.ram[i].data(), c.ram[i].data() + (long long) c.ram[i].size());
+    if (gone != nullptr && gone_bytes != 0) wider(gone, gone + (long long) gone_bytes);
+    if (lo != nullptr && hi != nullptr) live.add_coarse(lo, (size_t) (hi - lo));
+    if (mark_dead && gone != nullptr && gone_bytes != 0) live.add_dead(gone, gone_bytes);
+    return live;
+}
+
+// One entry, asked the way the run's own guard pass asks it: the pair the card's host tables name, and the ranges
+// the card can still vouch for, next to the slot and the two addresses the card reads in place.
+int guard_one(const Card& c, const q2::ReadRanges& live, int i, const char** want_gu, const char** want_dn) {
+    return q2::heal_slot_row_pair<const char*, q2::ReadRanges>(c.rows(i), live, (long long) c.slot_of[i], c.ep_gu[i],
+                                                               c.ep_dn[i], c.host_gu(i), c.host_dn(i), want_gu, want_dn);
+}
+
+// The pass l2_offload.cu runs at every boundary: code 4 rewrites BOTH halves, 1 and 2 one each, -2 is counted and
+// left alone, -1 is reported and left alone. A table with nothing wrong writes nothing at all.
+void run_guard_pair(Card& c, const q2::ReadRanges& live, long long& healed, long long& unnameable,
+                    long long& wrongpair) {
+    healed = unnameable = wrongpair = 0;
+    for (int i = 0; i < kNidx; ++i) {
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        const int r = guard_one(c, live, i, &wg, &wd);
+        if (r == -2) {
+            ++wrongpair;
+            continue;
+        }
+        if (r < 0) {
+            ++unnameable;
+            continue;
+        }
+        // a row that already names its own bytes has nothing to say: a healthy table stays at healed=0
+        if (r == 0) continue;
+        if (r == 4) {
+            // the pair moves as one: half a row, with the other half left on a dead address, is the same fault
+            c.ep_gu[i] = wg;
+            c.ep_dn[i] = wd;
+        } else {
+            if (r & 1) c.ep_gu[i] = wg;
+            if (r & 2) c.ep_dn[i] = wd;
+        }
+        ++healed;
+    }
+}
+
 // commit() step (3) as it stands today: an expert with no slot follows the page-locked row, and the newcomer's row
 // has gone to the victim - so its two table entries become null. "No slot" is decided by the mirror it was handed.
 void publish_nulls(Card& c, const std::vector<int>& mirror, int i) {
@@ -202,10 +276,58 @@ void publish_nulls(Card& c, const std::vector<int>& mirror, int i) {
     c.ep_dn[i] = nullptr;
 }
 
+// The pass l2_offload.cu runs once at arm(), and it writes nothing: it records the arrangement this run has to
+// live with, so no later pass rewrites it. Exactly one finding stays unrecorded - an address inside bytes that
+// were handed back - because sitting in the table before this policy started is no proof those bytes were alive:
+// a drop runs at load, and the alias it leaves behind is the address both 2080 Ti fault on together.
+void run_guard_baseline(Card& c, const q2::ReadRanges& live, std::vector<unsigned char>& exempt,
+                        long long& dead_alias) {
+    exempt.assign((size_t) kNidx, 0);
+    dead_alias = 0;
+    for (int i = 0; i < kNidx; ++i) {
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        const int r = guard_one(c, live, i, &wg, &wd);
+        if (r != 0 && r != 4) exempt[(size_t) i] = 1;
+        if (r == 4) ++dead_alias;
+    }
+}
+
+// The repair pass that follows it, honouring that exemption list: the shape of run_guard_pair with the entries arm
+// recorded skipped before they are even asked. The two passes together are what arm leaves behind - the model's own
+// layout untouched, and no dead alias surviving into the first window that reads the table.
+void run_guard_exempt(Card& c, const q2::ReadRanges& live, const std::vector<unsigned char>& exempt,
+                      long long& healed, long long& unnameable, long long& wrongpair) {
+    healed = unnameable = wrongpair = 0;
+    for (int i = 0; i < kNidx; ++i) {
+        if (exempt[(size_t) i]) continue;
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        const int r = guard_one(c, live, i, &wg, &wd);
+        if (r == -2) {
+            ++wrongpair;
+            continue;
+        }
+        if (r < 0) {
+            ++unnameable;
+            continue;
+        }
+        if (r == 0) continue;
+        if (r == 4) {
+            c.ep_gu[i] = wg;
+            c.ep_dn[i] = wd;
+        } else {
+            if (r & 1) c.ep_gu[i] = wg;
+            if (r & 2) c.ep_dn[i] = wd;
+        }
+        ++healed;
+    }
+}
+
 }  // namespace
 
 int main() {
-    long long healed_total = 0, unnameable_total = 0;
+    long long healed_total = 0, unnameable_total = 0, wrongpair_total = 0;
 
     // ---- 1. the run's own sequence, invariant checked at every step ------------------------------
     {
@@ -451,11 +573,210 @@ int main() {
         check(healed == 0 && unnameable == 0, "the guard repairs missing rows, it does not decide who owns one");
     }
 
+    // ---- 5. the alias a drop hands back, over two demote / promote cycles --------------------
+    {
+        Card c;
+        std::vector<char> given(512, 0);   // one page-locked block, shared by a whole layer's experts
+        lay_out_full(c);
+        // the layout a load leaves for one layer: its experts read one block, and a demote left some of them naming
+        // it while a seat still says >= 0 for others
+        for (int i = 0; i < kNexp; ++i) {
+            c.ep_gu[i] = given.data() + (size_t) i * 16;
+            c.ep_dn[i] = given.data() + (size_t) i * 16 + 8;
+        }
+        check(!pairs_name_their_slot(c), "a shared block leaves a seated expert naming bytes instead of its seat");
+
+        // FNX_L2_DROP_HOST: the block goes back, so this card's host tables say nothing for these entries any more,
+        // and every address inside those bytes is gone - including the one a seat still names. A pair that points is
+        // exactly what the old bar called fine, which is why both 2080 Ti take the same Out Of Range Address: the
+        // block is Mapped | Portable, so both cards were handed the same UVA.
+        for (int i = 0; i < kNexp; ++i) c.give_back(i);
+        q2::ReadRanges live = live_of(c, given.data(), given.size(), true);
+        long long healed = 0, unnameable = 0, wrongpair = 0;
+        run_guard_pair(c, live, healed, unnameable, wrongpair);
+        check(healed == kNexp && unnameable == 0 && wrongpair == 0,
+              "a seated expert naming a freed block is repaired, and so is a parked one");
+        check(invariant_holds(c), "after the repair every seat names its own row again, and a dropped expert names nothing");
+        healed_total += healed;
+        unnameable_total += unnameable;
+        wrongpair_total += wrongpair;
+
+        // the same table one boundary later: nothing left to say, which is the state a healthy run stays in
+        run_guard_pair(c, live, healed, unnameable, wrongpair);
+        check(healed == 0 && unnameable == 0 && wrongpair == 0, "a repaired table costs the next pass nothing");
+
+        // promote in "empty" mode: the banks come back mapped and every seat unclaimed, and the freed block is
+        // already gone. The tables still name rows - counted, not rewritten, because a seat is not the guard's to
+        // hand out - and the refill that follows gives each of them a row of their own.
+        int named_a_row = 0;
+        for (int i = 0; i < kNidx; ++i)
+            if (c.slot_of[i] >= 0) ++named_a_row;
+        for (int i = 0; i < kNidx; ++i) c.slot_of[i] = -1;
+        run_guard_pair(c, live, healed, unnameable, wrongpair);
+        check(wrongpair == named_a_row && healed == 0 && unnameable == 0,
+              "an empty promote counts the rows its seats went quiet about, and rewrites none of them");
+        long long filled = 0;
+        refill_unclaimed(c, filled);
+        check(filled == seats_of(c), "the refill takes every seat the promote left behind");
+        check(resident(c) == seats_of(c) && invariant_holds(c), "and each seat goes to exactly one expert's row");
+        run_guard_pair(c, live, healed, unnameable, wrongpair);
+        check(healed == 0 && unnameable == 0 && wrongpair == 0, "a refilled pool is silent, dead block and all");
+
+        // cycle two, the shape chapter 2 of the run reaches: a second demote, a second block back, and an entry that
+        // still holds a seat left naming the FIRST block - freed a cycle ago. bad=0 healed=0 unnameable=0 is what a
+        // null-only test prints here while the card is already reading a dead address.
+        for (int i = 5; i < kNidx; ++i) device_park(c, i);
+        check(resident(c) == 5, "the second demote leaves exactly the seats it meant to");
+        std::vector<char> given2(512, 0);
+        for (int i = 5; i < kNexp; ++i) {
+            c.give_back(i);
+            c.ep_gu[i] = given2.data() + (size_t) i * 16;
+            c.ep_dn[i] = given2.data() + (size_t) i * 16 + 8;
+        }
+        c.ep_gu[0] = given.data();
+        c.ep_dn[0] = given.data() + 8;
+        check(!invariant_holds(c), "a seated expert left on a block freed one cycle ago breaks the bar again");
+        q2::ReadRanges live2 = live_of(c, given.data(), given.size(), true);
+        live2.add_coarse(given2.data(), given2.size());
+        live2.add_dead(given2.data(), given2.size());
+        run_guard_pair(c, live2, healed, unnameable, wrongpair);
+        check(healed == 4 && unnameable == 0 && wrongpair == 0,
+              "the stale alias and the freshly freed rows are answered in the same pass");
+        check(invariant_holds(c), "cycle two ends with every seat naming its own row");
+        healed_total += healed;
+        unnameable_total += unnameable;
+        wrongpair_total += wrongpair;
+        run_guard_pair(c, live2, healed, unnameable, wrongpair);
+        check(healed == 0 && unnameable == 0 && wrongpair == 0, "and the second cycle has nothing left to repair");
+        refill_unclaimed(c, filled);
+        check(filled == (long long) (seats_of(c) - 5), "2q fills the seats a demote let go, and only those");
+        check(invariant_holds(c), "the pool is full and named again, which is the state that keeps 2q on");
+    }
+
+    // ---- 6. a recorded hand-back has to outrank the span that covers it ----------------------
+    {
+        Card c;
+        std::vector<char> given(256, 0);
+        const int i = 2, slot = c.s0[0] + 3;
+        c.slot_of[i] = slot;
+        c.ep_gu[i] = given.data() + 32;
+        c.ep_dn[i] = given.data() + 40;
+        c.give_back(i);
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        // asked without the drop's record: the alias sits inside the span drawn around the addresses the host tables
+        // still name, so it looks alive - counted, nothing written, and the dead address stays in the table. That is
+        // the state a guard that only knows spans dies in.
+        q2::ReadRanges blind = live_of(c, given.data(), given.size(), false);
+        check(guard_one(c, blind, i, &wg, &wd) == -2, "an alias no one recorded as freed is only counted");
+        check(wg == c.ep_gu[i] && wd == c.ep_dn[i], "and the counted entry writes nothing: the dead address survives it");
+        // the same pair once the hand-back is written down: the proof beats its own span, and both halves move
+        q2::ReadRanges told = live_of(c, given.data(), given.size(), true);
+        wg = nullptr;
+        wd = nullptr;
+        check(guard_one(c, told, i, &wg, &wd) == 4, "a recorded hand-back outranks the coarse span that covers it");
+        check(wg == c.row_of(i, slot) && wd == c.row_of(i, slot) + c.dn_at(i), "and both halves go to the row that seat owns");
+    }
+
+    // ---- 7. an address somebody else took back is alive --------------------------------------
+    {
+        Card c;
+        std::vector<char> given(256, 0);
+        const int i = 2, slot = c.s0[0] + 3;
+        c.slot_of[i] = slot;
+        c.ep_gu[i] = given.data() + 32;
+        c.ep_dn[i] = given.data() + 40;
+        q2::ReadRanges reused = live_of(c, given.data(), given.size(), true);
+        reused.add(given.data(), given.size());   // a new allocation holds those bytes now
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        check(guard_one(c, reused, i, &wg, &wd) == -2, "a reused address is somebody's bytes, dead list or not");
+    }
+
+    // ---- 8. live bytes that are simply not this entry's pair ---------------------------------
+    {
+        Card d;
+        const int i = 0, slot = d.s0[0] + 1;
+        d.slot_of[i] = slot;
+        d.ep_gu[i] = d.row_of(i, d.s0[0]);   // a neighbouring seat's row: live, and another expert's
+        d.ep_dn[i] = d.row_of(i, d.s0[0]) + d.dn_at(i);
+        const char* keep_gu = d.ep_gu[i];
+        const char* keep_dn = d.ep_dn[i];
+        long long healed = 0, unnameable = 0, wrongpair = 0;
+        run_guard_pair(d, live_of(d, nullptr, 0, false), healed, unnameable, wrongpair);
+        check(wrongpair == 1 && healed == 0 && unnameable == 0, "a live pair in the wrong seat is counted, not rewritten");
+        check(d.ep_gu[i] == keep_gu && d.ep_dn[i] == keep_dn, "the guard does not decide who owns a seat");
+        wrongpair_total += wrongpair;
+    }
+
+    // ---- 9. the pair bar the other callers still ask ------------------------------------------
+    {
+        Card c;
+        lay_out_full(c);
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        bool quiet = true;
+        for (int i = 0; i < kNidx; ++i)
+            if (q2::heal_slot_row<const char*>(c.rows(i), (long long) c.slot_of[i], c.ep_gu[i], c.ep_dn[i], &wg, &wd) != 0)
+                quiet = false;
+        check(quiet, "the pair bar still finds nothing wrong with a boot layout");
+    }
+
+    // ---- 10. what arm() records, and what it refuses to record ------------------------------
+    {
+        Card c;
+        std::vector<char> given(512, 0);
+        lay_out_full(c);
+        for (int i = 0; i < kNexp; ++i) {
+            c.ep_gu[i] = given.data() + (size_t) i * 16;
+            c.ep_dn[i] = given.data() + (size_t) i * 16 + 8;
+        }
+        for (int i = 0; i < kNexp; ++i) c.give_back(i);
+        const q2::ReadRanges live = live_of(c, given.data(), given.size(), true);
+        // the first look at load time: it writes no table, and it calls exactly the handed-back aliases dead.
+        // Everything else it saw - the boot layout the model arranged - it marks as this run's own
+        std::vector<unsigned char> exempt;
+        long long dead_alias = 0;
+        run_guard_baseline(c, live, exempt, dead_alias);
+        check(dead_alias == kNexp, "arm's first look names every alias a drop left behind");
+        bool any_exempt = false;
+        for (int i = 0; i < kNidx; ++i)
+            if (exempt[(size_t) i]) any_exempt = true;
+        check(!any_exempt, "and it exempts nothing that this run may still have to repair");
+        // the pass right behind it, on the same mirrors: the dead aliases go, and the run never reads one in a window
+        long long healed = 0, unnameable = 0, wrongpair = 0;
+        run_guard_exempt(c, live, exempt, healed, unnameable, wrongpair);
+        check(healed == kNexp && unnameable == 0 && wrongpair == 0,
+              "the repair that follows arm acts on the dead aliases and nothing else");
+        check(invariant_holds(c), "so no table reaches a window still naming bytes that were given back");
+        healed_total += healed;
+        unnameable_total += unnameable;
+        wrongpair_total += wrongpair;
+
+        // the other half of the contract: a finding the model itself arranged IS recorded, and the pass behind arm
+        // leaves it exactly as the run has been answering from it. A missing gate|up half over a live down half is
+        // that shape - the policy never wrote that pair, so it is not the policy's to invent one for
+        Card b;
+        lay_out_full(b);
+        const int m = 4;
+        b.ep_gu[m] = nullptr;
+        std::vector<unsigned char> exempt2;
+        long long dead_alias2 = 0;
+        run_guard_baseline(b, live_of(b, nullptr, 0, false), exempt2, dead_alias2);
+        check(dead_alias2 == 0, "with no hand-back written down, arm's first look calls nothing dead");
+        check(exempt2[m], "the layout the model arranged is recorded as the run's own");
+        const char* keep_gu = b.ep_gu[m];
+        const char* keep_dn = b.ep_dn[m];
+        run_guard_exempt(b, live_of(b, nullptr, 0, false), exempt2, healed, unnameable, wrongpair);
+        check(healed == 0 && unnameable == 0 && wrongpair == 0, "and the pass behind arm rewrites none of it");
+        check(b.ep_gu[m] == keep_gu && b.ep_dn[m] == keep_dn, "the boot layout survives arm exactly as it was");
+    }
+
     if (fails == 0)
         std::printf("ok (0 failures)\n");
     else
         std::printf("%d failure(s)\n", fails);
-    std::printf("l2_table_guard_test: walk entries=%d pools=%d healed_total=%lld unnameable_total=%lld\n", kNidx,
-                kPools, healed_total, unnameable_total);
+    std::printf("l2_table_guard_test: walk entries=%d pools=%d healed_total=%lld unnameable_total=%lld wrongpair_total=%lld\n",
+                kNidx, kPools, healed_total, unnameable_total, wrongpair_total);
     return fails;
 }
