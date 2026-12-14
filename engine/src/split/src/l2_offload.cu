@@ -8,6 +8,7 @@
 #include "l2_banks.hpp"
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
+#include "l2_table_guard.hpp"
 
 #include <cuda_runtime.h>
 
@@ -430,6 +431,10 @@ struct Stats {
     long long no_land = 0, no_frame = 0, no_piece = 0, no_post = 0;
     double us_sum = 0, us_max = 0;      // the publishing path alone: what a run without the verify knob would cost
     double vus_sum = 0, vus_max = 0;    // the FNX_L2_2Q_VERIFY folds, timed apart so the line above stays honest
+    // The table guard, which runs with the checking knob off: entries it put a row back into, and entries whose row
+    // nobody could name (reported, never invented). Both are the same fault seen from either side - a first-tier
+    // slot that names no bytes is the address a 2080 Ti faults on - so they travel on the periodic line.
+    long long healed = 0, unnameable = 0;
 };
 
 struct St {
@@ -454,6 +459,19 @@ struct St {
     char* audit_pin[(size_t) NCARD] = {};
     std::vector<std::vector<unsigned char>> audit_base;
     int audit_said = 0;                 // a few lines at most: a broken table must not flood the log
+    // The table guard, which runs with the checking knob off because the fault it prevents is an illegal access on
+    // a card rather than a diagnostic. guard_pin mirrors a card's gate|up table, its down table and its slot
+    // table; guard_base remembers the entries that already named no row when arm() first looked - the model's own
+    // arrangement, exempted exactly as the audit exempts it. live_pin holds the two slot numbers of every trade,
+    // read off the card itself: g.slot[] is a boundary-old mirror, and a card moves slots in mid-window
+    // (cache_plan, moe.cuh:155-157), so a commit may not publish "this expert follows the page-locked row" alone.
+    char* guard_pin[(size_t) NCARD] = {};
+    std::vector<std::vector<unsigned char>> guard_base;
+    int* live_pin[(size_t) NCARD] = {};
+    size_t guard_n = 0;                 // entries a card's guard mirror has room for
+    int live_cap = 0;                   // trades a card's live-slot read covers in one pass
+    bool do_heal = false, do_live = false;
+    int heal_said = 0;                  // a few lines at most, like the audit's
     cudaStream_t cs = nullptr;                  // the tier's spare stream: phase A and the arena write
     cudaStream_t gst[(size_t) NCARD] = {};      // one per card, only for the four tables of a committed trade
     const char** ptab[(size_t) NCARD] = {};     // page-locked scratch for those tables
@@ -498,9 +516,11 @@ void report(St& g, const char* tail) {
     const double vavg = g.diag.committed > 0 ? g.diag.vus_sum / (double) g.diag.committed : 0.0;
     std::fprintf(stderr,
                  "fnx: l2: 2q: rounds=%lld staged=%lld committed=%lld deferred=%lld no_land=%lld no_frame=%lld "
-                 "no_piece=%lld no_post=%lld bad=%lld commit_us=%.0f/%.0f verify_us=%.0f/%.0f verify=%s%s%s\n",
+                 "no_piece=%lld no_post=%lld bad=%lld healed=%lld unnameable=%lld commit_us=%.0f/%.0f "
+                 "verify_us=%.0f/%.0f verify=%s%s%s\n",
                  g.diag.rounds, g.diag.staged, g.diag.committed, g.diag.deferred, g.diag.no_land, g.diag.no_frame,
-                 g.diag.no_piece, g.diag.no_post, g.diag.verify_bad, avg, g.diag.us_max, vavg, g.diag.vus_max,
+                 g.diag.no_piece, g.diag.no_post, g.diag.verify_bad, g.diag.healed, g.diag.unnameable, avg,
+                 g.diag.us_max, vavg, g.diag.vus_max,
                  g.do_verify ? "on" : "off", tail ? " " : "", tail ? tail : "");
 }
 
@@ -653,6 +673,113 @@ void audit_tables(Model& m, Ctx& c, St& g, bool baseline) {
     if (!baseline && fresh > 0) {
         ++g.diag.verify_bad;
         turn_off(g, "an audit of the tables a card reads found a pointer it cannot explain");
+    }
+}
+
+// The guard the run pays for with the checking knob OFF. A slot number and a row pointer are ONE pair: a card keeps
+// the job of an expert whose slot_of entry is >= 0 (moe.cuh:364) and reads it through w.ep[e] with no null check at
+// all (moe_w.cuh:9), so a slot that names no bytes is a warp faulting on page zero - on 2080 Ti that is Xid 13
+// "Out Of Range Address", and it surfaces as "sfnx: failed: window sync: an illegal memory access".
+//
+// The pair moves on both sides at once: the card promotes and demotes mid-window (k_dmz_commit, kernels.cu:1945-1947
+// and k_dmz_commit_tail, kernels.cu:2002-2004; cache_plan's own demote, moe.cuh:156-157), while commit() step (3)
+// publishes "this expert now follows the page-locked row" from g.slot[], a mirror of the slot table read at the head
+// of the boundary. When the card moved a slot in between, that mirror is the only authority the publish reads, and
+// it can name an expert a slot while writing nulls over the row it owns.
+//
+// So this pass asks each entry the one question the desk test drives (l2_table_guard.hpp) and repairs the missing
+// half from the slot the card itself reported: pool[p] + (slot - s0[p]) * slot_bytes[p], with the down slice
+// dn_off[p] after it - the same row the swap kernels derive. An entry whose row nobody can name is counted and left
+// exactly as it is: inventing an address is how a wrong one becomes a fault a thousand rounds later. baseline is
+// arm()'s first look, which records the model's own arrangement as exempt and writes nothing.
+void heal_slot_tables(Model& m, St& g, bool baseline) {
+    const size_t nidx = (size_t) NL * NEXP;
+    if (g.guard_n < nidx || g.guard_base.size() < (size_t) NCARD) return;
+    const size_t per = nidx * sizeof(char*);
+    for (int t = 0; t < NCARD; ++t) {
+        const CardW& cw = m.cards[(size_t) t];
+        char* pin = g.guard_pin[(size_t) t];
+        if (!pin || !cw.ec.ep_gu || !cw.ec.ep_dn || !cw.ec.slot_of) continue;
+        if (g.guard_base[(size_t) t].size() != nidx) g.guard_base[(size_t) t].assign(nidx, 0);
+        OnDevice on_card(cw.dev);
+        if (!on_card.ok) continue;
+        char* gu_tab = pin;
+        char* dn_tab = pin + per;
+        int* slot_tab = (int*) (pin + 2 * per);
+        if (cudaMemcpy(gu_tab, (void*) cw.ec.ep_gu, per, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(dn_tab, (void*) cw.ec.ep_dn, per, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(slot_tab, (void*) cw.ec.slot_of, nidx * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        char** gu = (char**) gu_tab;
+        char** dn = (char**) dn_tab;
+        std::vector<unsigned char> fix_gu(nidx, 0), fix_dn(nidx, 0);
+        long long healed = 0, unnameable = 0;
+        for (size_t i = 0; i < nidx; ++i) {
+            if (slot_tab[i] < 0) continue;          // no slot: naming the row below the card is the honest answer
+            if (gu[i] && dn[i]) continue;           // a pair that names two places is not this guard's business
+            if (baseline) {
+                g.guard_base[(size_t) t][i] = 1;    // the model's arrangement, exempt from here on
+                continue;
+            }
+            if (g.guard_base[(size_t) t][i]) continue;
+            const int p = cw.ec.pool_of[i / (size_t) NEXP];
+            PoolRows pr;
+            if (p >= 0 && p < EC_POOLS) {
+                pr.base = cw.ec.pool[p];
+                pr.first = cw.ec.s0[p];
+                pr.count = cw.ec.n[p];
+                pr.row_bytes = cw.ec.slot_bytes[p];
+                pr.dn_at = cw.ec.dn_off[p];
+            }
+            const char* wg = nullptr;
+            const char* wd = nullptr;
+            const int r = heal_slot_row<const char*>(pr, (long long) slot_tab[i], gu[i], dn[i], &wg, &wd);
+            if (r <= 0) {
+                if (r < 0) ++unnameable;
+                continue;
+            }
+            if (r & 1) {
+                gu[i] = (char*) wg;
+                fix_gu[i] = 1;
+            }
+            if (r & 2) {
+                dn[i] = (char*) wd;
+                fix_dn[i] = 1;
+            }
+            ++healed;
+            if (g.heal_said < 6) {
+                ++g.heal_said;
+                std::fprintf(stderr, "fnx: l2: 2q: heal: card %d layer %d expert %d slot %d halves=%d%c", t,
+                             (int) (i / (size_t) NEXP), (int) (i % (size_t) NEXP), slot_tab[i], (int) r, 10);
+            }
+        }
+        if (baseline) continue;
+        // Up again: only the halves that were found missing, and only in the runs they were found in. A table with
+        // nothing wrong costs no write at all, which is the state every healthy run stays in.
+        const unsigned char* flags[2] = {fix_gu.data(), fix_dn.data()};
+        const char* src[2] = {gu_tab, dn_tab};
+        char* dst[2] = {(char*) (void*) cw.ec.ep_gu, (char*) (void*) cw.ec.ep_dn};
+        for (int w = 0; w < 2; ++w) {
+            for (size_t i = 0; i < nidx;) {
+                if (!flags[w][i]) {
+                    ++i;
+                    continue;
+                }
+                size_t j = i + 1;
+                while (j < nidx && flags[w][j]) ++j;
+                const size_t off = i * sizeof(char*);
+                if (cudaMemcpy(dst[w] + off, src[w] + off, (j - i) * sizeof(char*),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    break;
+                }
+                i = j;
+            }
+        }
+        g.diag.healed += healed;
+        g.diag.unnameable += unnameable;
     }
 }
 
@@ -935,6 +1062,44 @@ void do_arm(Model& m) {
                 break;
             }
         }
+    }
+
+    // The guard's mirror of the same tables, reserved whatever the checking knob says: what it prevents is a warp
+    // faulting on page zero, not a line in a report. Room for a card's gate|up table, its down table and its slot
+    // table, plus the two slot numbers of each of the k trades one commit publishes at once. Out of room the guard
+    // stands down by itself and the run keeps the behaviour it had before; only the checking knob insists on room,
+    // because only it pays for a megabyte of read-back on every trade.
+    if (!bad) {
+        const size_t guard_bytes = nidx * (2 * sizeof(char*) + sizeof(int));
+        const size_t live_bytes = (size_t) g.k * 2 * sizeof(int);
+        bool all_guard = true, all_live = true;
+        for (int t = 0; t < NCARD; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            OnDevice on_card(cw.dev);
+            if (!on_card.ok) break;
+            if (!g.guard_pin[(size_t) t] &&
+                cudaHostAlloc((void**) &g.guard_pin[(size_t) t], guard_bytes,
+                              cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                g.guard_pin[(size_t) t] = nullptr;
+            if (!g.live_pin[(size_t) t] &&
+                cudaHostAlloc((void**) &g.live_pin[(size_t) t], live_bytes,
+                              cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                g.live_pin[(size_t) t] = nullptr;
+            if (!g.guard_pin[(size_t) t] || !g.live_pin[(size_t) t]) break;
+        }
+        for (int t = 0; t < NCARD; ++t) {
+            if (!g.guard_pin[(size_t) t]) all_guard = false;
+            if (!g.live_pin[(size_t) t]) all_live = false;
+        }
+        g.guard_n = all_guard ? nidx : 0;
+        g.live_cap = all_live ? g.k : 0;
+        g.do_heal = all_guard;
+        g.do_live = all_live;
+        // The guard's own first look, before this policy has moved a pointer: an entry that already held a slot and
+        // named no row is the model's arrangement rather than this policy's, so it is exempted the way the audit
+        // exempts it - repairing it here would change a layout the run has been answering from since it loaded.
+        g.guard_base.assign((size_t) NCARD, std::vector<unsigned char>(nidx, 0));
+        if (g.do_heal) heal_slot_tables(m, g, true);
     }
 
     if (!bad) {
@@ -1334,6 +1499,52 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     // missing is caught on the host, where failing costs no wait, instead of halfway up a stream.
     std::vector<const char*> wval(go.size() * (size_t) NCARD * 8, nullptr);
     std::vector<unsigned char> wput(go.size() * (size_t) NCARD * 8, 0);
+    // Which expert follows the page-locked row is a question about the FIRST-TIER SLOT, and the slot belongs to the
+    // card. g.slot[] is the mirror read at the head of this boundary; the card promotes and demotes through the
+    // window on its own (k_dmz_commit, kernels.cu:1945-1947, k_dmz_commit_tail, kernels.cu:2002-2004, and
+    // cache_plan's demote at moe.cuh:155-157), so an expert can hold a slot the mirror never saw. Publish a null
+    // pair over that slot and the next warp reads w.ep[e] with no null check at all (moe_w.cuh:9) - which on a
+    // 2080 Ti is Xid 13 "Out Of Range Address" under "window sync". So ask the card the two questions this commit
+    // is about to answer for, once per card on the stream its tables are exchanged on, and fall back to the mirror
+    // only where the card would not answer.
+    std::vector<int> live((size_t) go.size() * (size_t) NCARD * 2, 0);
+    if (ok && c.dropped) {
+        for (size_t q = 0; q < go.size(); ++q) {
+            const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
+            for (int t = 0; t < NCARD; ++t) {
+                live[((size_t) q * (size_t) NCARD + (size_t) t) * 2 + 0] = g.slot[(size_t) t][(size_t) pe.ni];
+                live[((size_t) q * (size_t) NCARD + (size_t) t) * 2 + 1] = g.slot[(size_t) t][(size_t) pe.vi];
+            }
+        }
+        if (g.do_live) {
+            for (int t = 0; t < NCARD; ++t) {
+                const CardW& cw = m.cards[(size_t) t];
+                if (!cw.ec.slot_of || !g.live_pin[(size_t) t] || go.size() > (size_t) g.live_cap) continue;
+                OnDevice on_card(cw.dev);
+                if (!on_card.ok) continue;
+                int* pin = g.live_pin[(size_t) t];
+                bool asked = true;
+                for (size_t q = 0; q < go.size() && asked; ++q) {
+                    const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
+                    if (cudaMemcpyAsync(pin + q * 2, cw.ec.slot_of + (size_t) pe.ni, sizeof(int),
+                                        cudaMemcpyDeviceToHost, g.gst[(size_t) t]) != cudaSuccess)
+                        asked = false;
+                    else if (cudaMemcpyAsync(pin + q * 2 + 1, cw.ec.slot_of + (size_t) pe.vi, sizeof(int),
+                                             cudaMemcpyDeviceToHost, g.gst[(size_t) t]) != cudaSuccess)
+                        asked = false;
+                }
+                if (asked) asked = cudaStreamSynchronize(g.gst[(size_t) t]) == cudaSuccess;
+                if (!asked) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                for (size_t q = 0; q < go.size(); ++q) {
+                    live[((size_t) q * (size_t) NCARD + (size_t) t) * 2 + 0] = pin[q * 2 + 0];
+                    live[((size_t) q * (size_t) NCARD + (size_t) t) * 2 + 1] = pin[q * 2 + 1];
+                }
+            }
+        }
+    }
     if (ok && c.dropped) {
         for (size_t q = 0; q < go.size() && ok; ++q) {
             const Pend& pe = g.pend[(size_t) mv[go[q]].pe];
@@ -1368,11 +1579,13 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
                 wval[b + 7] = ld.cdev + gs;
                 wput[b + 6] = 1;
                 wput[b + 7] = 1;
-                if (g.slot[(size_t) t][(size_t) pe.ni] < 0) {     // only an expert with no slot follows the row
+                // only an expert with no slot follows the row - and "no slot" is the card's answer above, not the
+                // mirror's guess from before the window ran
+                if (may_publish_null(live[((size_t) q * (size_t) NCARD + (size_t) t) * 2])) {
                     wput[b + 0] = 1;
                     wput[b + 1] = 1;
                 }
-                if (g.slot[(size_t) t][(size_t) pe.vi] < 0) {
+                if (may_publish_null(live[((size_t) q * (size_t) NCARD + (size_t) t) * 2 + 1])) {
                     wval[b + 2] = ld.cdev;
                     wval[b + 3] = ld.cdev + gs;
                     wput[b + 2] = 1;
@@ -1761,6 +1974,7 @@ void boundary(Model& m) {
         turn_off(g, why);
         return;
     }
+    const long long committed_before = g.diag.committed;
     if (!todo.empty()) commit(m, c, g, todo);
 
     // the window's observations, against the placement as it stands now: an expert a card picked out of the arena is
@@ -1808,6 +2022,13 @@ void boundary(Model& m) {
                       banks::parked_words());
         stage(m, c, g, pick);
     }
+    // The guard, at the one point in a round every card has answered and nobody is reading the tables (every
+    // card's stream synchronized just above engine_common.cu:900-903, and no worker is between windows). It runs
+    // after a commit published rows - the moment a null pair could have gone over a slot the card took during the
+    // window - and otherwise on the periodic line, so a table a pass moved is still caught well before the next
+    // chapter's window reads it.
+    if (g.do_heal && (g.diag.committed != committed_before || g.diag.rounds % kReportEvery == 0))
+        heal_slot_tables(m, g, false);
     if (g.diag.rounds % kReportEvery == 0) report(g, nullptr);
 }
 
@@ -1817,6 +2038,17 @@ void boundary(Model& m) {
 void drain_for_banks() {
     St& g = qs();
     std::lock_guard<std::mutex> lock(g.mu);
+    // The lock says nothing is staged or committed any more; it does not say the tier's stream is finished with
+    // what an earlier round put on it. The first cuMemUnmap of the hand-back can land as soon as this returns
+    // (l2_banks.cu:162-165) and the address it unmaps is still readable - mapped, but with no backing - so a tier
+    // copy crossing that window faults on it. prefill_begin() waits for the same stream for the same reason.
+    if (g.cs) {
+        OnDevice on_tier(shared().dev);
+        if (on_tier.ok) {
+            (void) cudaStreamSynchronize(g.cs);
+            (void) cudaGetLastError();
+        }
+    }
 }
 
 // A prefill pass is about to run. It re-plans the streamed slots and may re-lay the arena, so anything still
