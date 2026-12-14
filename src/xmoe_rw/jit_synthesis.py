@@ -77,6 +77,9 @@ from .cold_clone_rw import (
     sequence_embedding,
     sequence_shapes,
 )
+from .fork_swiglu_bridge import BRIDGE_KIND as FORK_BRIDGE_KIND
+from .fork_swiglu_bridge import feature_rows as cond_bridge_feature_rows
+from .interface_lora import SDXL_COND_BRIDGE
 from .jit_replay import (
     DEFAULT_CAPACITY,
     DEFAULT_QUALITY_THRESHOLD,
@@ -421,6 +424,34 @@ EMPTY_BASELINE_FILENAME = "empty_baseline.safetensors"
 #: always was -- a measuring stick for distillation, the empty-condition
 #: difference and the gate -- and only an explicit opt-in makes it a negative.
 UNCOND_EMPTY_BASELINE_ENV = "XMOE_RW_UNCOND_EMPTY_BASELINE"
+#: Which conditioning bridge a freshly built bank answers with.  The Perceiver
+#: only ever answers by descent, and the box measured what that costs: a val
+#: ``delta_cos_cond`` of 0.002 after a whole turn, because thousands of steps of
+#: a cross-attention stack had to grow the difference from nothing one gradient
+#: at a time.  The fork bridge instead *solves* that difference in closed form
+#: the moment a teacher row exists -- a dual ridge on the empty-condition
+#: residual, ``lambda`` chosen by leave-one-out error -- and puts a
+#: zero-initialised residual on top, so step zero already follows the prompt and
+#: learning can only add to it.  ``perceiver`` asks for the old answer by name.
+COND_BRIDGE_ENV = "XMOE_RW_JIT_COND_BRIDGE"
+COND_BRIDGE_FORK = "fork_swiglu"
+COND_BRIDGE_PERCEIVER = "perceiver"
+COND_BRIDGE_MODES = (COND_BRIDGE_FORK, COND_BRIDGE_PERCEIVER)
+#: The name a caller uses -> the kind written into an interface header.  Both
+#: spellings of each backend resolve, so a request may say either the knob name
+#: or the kind a saved file already carries.
+COND_BRIDGE_KINDS: "dict[str, str]" = {
+    COND_BRIDGE_FORK: FORK_BRIDGE_KIND,
+    "fork": FORK_BRIDGE_KIND,
+    "swiglu": FORK_BRIDGE_KIND,
+    FORK_BRIDGE_KIND: FORK_BRIDGE_KIND,
+    COND_BRIDGE_PERCEIVER: SDXL_COND_BRIDGE,
+    "sdxl": SDXL_COND_BRIDGE,
+    SDXL_COND_BRIDGE: SDXL_COND_BRIDGE,
+}
+#: The fork is the default; an unknown name resolves to it rather than ending a
+#: turn, and the report always says which bridge actually answered.
+DEFAULT_COND_BRIDGE = COND_BRIDGE_FORK
 #: How closely two different probe taps must agree on "" before the answer is
 #: called the encoder's own rather than one more scene code.  A teacher that reads
 #: its handed hidden state answers a different "" for every tap; a real text tower
@@ -1989,6 +2020,7 @@ _CONFIG_KINDS: dict[str, str] = {
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
     "uncond_empty_baseline": "bool?",
+    "cond_bridge_backend": "str",
 }
 
 
@@ -2145,6 +2177,12 @@ class JitSynthesisConfig:
     #: constant the renderer was never trained to subtract, and the burn-in behind
     #: that constant decided it.  It stays a measuring stick for distillation.
     uncond_empty_baseline: bool | None = None
+    #: Which conditioning backend a bank is built with: ``"fork_swiglu"`` (the
+    #: closed-form ridge on the empty-condition difference plus a zero-init
+    #: residual) or ``"perceiver"``.  Empty asks :data:`COND_BRIDGE_ENV` and
+    #: finally means the fork.  A bank already on disk keeps the bridge it was
+    #: built with until this asks for a different one.
+    cond_bridge_backend: str = ""
 
     def __post_init__(self) -> None:
         mode = str(self.adapter_mode or "").strip().lower()
@@ -2477,6 +2515,19 @@ class JitSynthesisConfig:
         if self.uncond_empty_baseline is None:
             return _env_flag(UNCOND_EMPTY_BASELINE_ENV, False)
         return bool(self.uncond_empty_baseline)
+
+    def cond_bridge_backend_choice(self) -> str:
+        """Which conditioning bridge to build, as the kind its header will carry.
+
+        Blank asks :data:`COND_BRIDGE_ENV`, and a name that means nothing falls
+        back to :data:`DEFAULT_COND_BRIDGE` instead of refusing the turn: the
+        vessel sends this field over a wire, and a typo is worth a note in the
+        report rather than a lost picture.
+        """
+        raw = str(self.cond_bridge_backend or "").strip().lower()
+        if not raw:
+            raw = str(os.environ.get(COND_BRIDGE_ENV, "") or "").strip().lower()
+        return COND_BRIDGE_KINDS.get(raw, COND_BRIDGE_KINDS[DEFAULT_COND_BRIDGE])
 
     def promote_mode_choice(self) -> str:
         """How borrowed banks are handed back: field, else environment.
@@ -3367,6 +3418,12 @@ class JitSynthesisSession:
         self.empty_baseline_probe: dict[str, Any] = {}
         #: plane copies of the baseline, keyed by ``"<device>|<dtype>"``
         self._empty_baseline_plane: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        #: the scenes the closed form was last solved from, so the background
+        #: walk does not re-solve the same ridge at every chunk edge and hand
+        #: the loss curve a free win each time
+        self._cond_bridge_prime: dict[str, str] = {}
+        #: what the last closed-form solve answered, as bare numbers
+        self._cond_bridge_solve: dict[str, Any] = {}
         #: which branch the last stage B draw actually subtracted
         self.uncond_source = ""
         #: the empty-condition difference of the last probe that could measure one
@@ -3554,7 +3611,18 @@ class JitSynthesisSession:
                         "saved RW bank lacks " + ", ".join(missing) + "; rebuilding it"
                     )
                 else:
-                    return saved
+                    asked = cfg.cond_bridge_backend_choice()
+                    remembered = str(getattr(saved, "cond_bridge", "") or "")
+                    if remembered != asked:
+                        # Two bridges answer through the same face but carry
+                        # different weights, so a saved bank cannot be bent into
+                        # the other backend -- it is rebuilt and the note says so.
+                        self._note(
+                            "saved RW bank answers with %s and this turn asked for "
+                            "%s; rebuilding it" % (remembered or "unknown", asked)
+                        )
+                    else:
+                        return saved
         return ColdExpertCloneBank(
             slots,
             anchor_dim=cfg.anchor_dim,
@@ -3567,6 +3635,7 @@ class JitSynthesisSession:
             latent_dim=cfg.latent_dim,
             heads=cfg.heads,
             seed=cfg.seed,
+            cond_bridge=cfg.cond_bridge_backend_choice(),
         )
 
     def _open_replay(self) -> JitReplayBuffer:
@@ -4149,8 +4218,19 @@ class JitSynthesisSession:
         baseline_cond = None if baseline_pair is None else baseline_pair[0]
         baseline_pooled = None if baseline_pair is None else baseline_pair[1]
         balance_weight = float(self.config.distill_balance_weight_choice())
+        # A fork bridge starts every pass already following the prompt: the ridge
+        # is solved from the scenes about to be trained on, before step zero, so
+        # the walk descends from an answer instead of from silence.  It is a
+        # no-op for the Perceiver, and a no-op once the same scenes are in hand.
+        self._prime_cond_bridge_closed_form(pairs)
         for step in range(int(steps)):
-            if stage == "stage_a1" and (
+            # A step boundary is where the cut lands, and step zero is not one:
+            # a stage A-1 that stopped before its first step has done no work at
+            # all, so ``stage_a1_steps`` -- what the caller reads back as "the
+            # distill ran during the think" -- would sit at zero for a think that
+            # happened to answer first.  The box proved the race is real: the same
+            # turn cut at step 0 depending on nothing but thread order.
+            if step and stage == "stage_a1" and (
                 self._cancel.is_set() or self._think_done.is_set()
             ):
                 self._note(f"stage A-1 cut short at step {step} of {int(steps)}")
@@ -4821,6 +4901,182 @@ class JitSynthesisSession:
             return None
         self._empty_baseline_plane[key] = moved
         return moved
+
+    # ---------------------------------------------- closed-form bridge priming
+    def _fork_bridge(self, clone: int) -> Any:
+        """The bridge behind one clone, when it is the closed-form kind."""
+        bridge = getattr(self.bank.interfaces[int(clone)], "bridge", None)
+        if bridge is None or not hasattr(bridge, "fit_closed_form"):
+            return None
+        return bridge
+
+    def _cond_bridge_rows(
+        self,
+        clone: int,
+        pairs: Sequence[ScenePair],
+        bridge: Any,
+        baseline: "tuple[Any, Any] | None",
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Feature rows and answer rows for the same scenes, in step with each other.
+
+        The feature is the exact tensor the bridge is about to be handed -- the
+        tap after the anchor adapter and its LoRA -- so what the ridge fits is
+        what a draw will feed it, not a guess made from the raw tap.  The answer
+        is ``T - T_empty``, the same subtraction the loss and the gate read; a
+        row whose teacher does not already carry this bridge's widths is dropped
+        rather than stretched, because a token count that moved is a question
+        nobody asked.
+        """
+        bank = self.bank
+        device = bank.anchor_rw[int(clone)].down.weight.device
+        features: list[torch.Tensor] = []
+        answers: list[torch.Tensor] = []
+        for pair in pairs:
+            teacher_cond, teacher_pooled = pair.cond, pair.pooled
+            if not isinstance(teacher_cond, torch.Tensor):
+                continue
+            if not isinstance(teacher_pooled, torch.Tensor):
+                continue
+            if int(teacher_cond.numel()) != int(bridge.cond_width):
+                continue
+            if int(teacher_pooled.numel()) != int(bridge.pooled_dim):
+                continue
+            batched, _ = normalize_hidden(pair.tap, dim=bank.anchor_dim)
+            batched = batched.to(bank.anchor_rw[int(clone)].down.weight)
+            hidden_tilde, _ = bank.anchor_rw[int(clone)](batched)
+            feed, _ = bank.interfaces[int(clone)].apply_anchor(hidden_tilde)
+            features.append(
+                cond_bridge_feature_rows(feed, int(bridge.n_prompt_tokens))[0].to(device)
+            )
+            head = teacher_cond.detach().to(device=device, dtype=torch.float32).reshape(-1)
+            tail = teacher_pooled.detach().to(device=device, dtype=torch.float32).reshape(-1)
+            if baseline is not None:
+                head = head - baseline[0].detach().to(
+                    device=device, dtype=torch.float32
+                ).reshape(-1)
+                tail = tail - baseline[1].detach().to(
+                    device=device, dtype=torch.float32
+                ).reshape(-1)
+            answers.append(torch.cat((head, tail), dim=0))
+        return features, answers
+
+    def _prime_cond_bridge_closed_form(self, pairs: Sequence[ScenePair]) -> dict[str, Any]:
+        """Solve the ridge a fork bridge answers from, once per set of scenes.
+
+        Both learners reach this through :meth:`_train`, and both would otherwise
+        spend their budget climbing out of a zero output: the box measured a
+        ``val delta_cos_cond`` of 0.002 after a whole turn of descent.  A dual
+        ridge over the empty-condition difference is milliseconds and is already
+        an answer, so step zero starts there and learning only adds what the
+        closed form could not express.
+
+        Scenes are taken with each *distinct prompt* first.  Twelve draws of one
+        chapter summary teach a ridge one question, and the collapse this is
+        written against was always the question nobody had asked yet.  The solve
+        runs under ``no_grad`` -- it is an initial answer, not a step -- and it
+        can never end a turn: whatever it cannot do it declines and notes.
+        """
+        report: dict[str, Any] = {"primed": 0, "reason": ""}
+        forks = {
+            int(clone): self._fork_bridge(int(clone)) for clone in self.train_slots
+        }
+        forks = {
+            clone: bridge for clone, bridge in forks.items() if bridge is not None
+        }
+        if not forks:
+            report["reason"] = "no closed-form bridge"
+            return report
+        # A closed form that is already installed is the ground the walk is
+        # standing on: re-solving it moves the answer basis out from under a
+        # residual trained against the old one, which rebuilds the turn instead
+        # of stepping it, so only a bridge still waiting for an answer is solved.
+        clones = sorted(
+            clone for clone, bridge in forks.items() if not bool(bridge.solved)
+        )
+        if not clones:
+            report["reason"] = "closed form already installed"
+            return report
+        if not pairs:
+            report["reason"] = "no scenes"
+            return report
+        fingerprint = hashlib.sha1(
+            ("%s|%s" % (
+                "|".join(str(pair.prompt or "") for pair in pairs),
+                self._empty_baseline_pair() is not None,
+            )).encode("utf-8")
+        ).hexdigest()[:16]
+        if self._cond_bridge_prime.get("fingerprint") == fingerprint:
+            report["reason"] = "scenes unchanged"
+            return report
+        self._cond_bridge_prime["fingerprint"] = fingerprint
+        baseline = self._empty_baseline_pair()
+        if baseline is not None:
+            probe = forks[clones[0]]
+            if int(baseline[0].numel()) != int(probe.cond_width) or int(
+                baseline[1].numel()
+            ) != int(probe.pooled_dim):
+                self._note(
+                    "the cached empty answer does not fit this bridge geometry; "
+                    "solving the ridge against the raw rows"
+                )
+                baseline = None
+        ordered: list[ScenePair] = []
+        seen: set[str] = set()
+        for distinct_first in (True, False):
+            for pair in pairs:
+                key = str(pair.prompt or "")
+                if key and key in seen:
+                    continue
+                if distinct_first and not key:
+                    continue
+                if key:
+                    seen.add(key)
+                ordered.append(pair)
+        if not ordered:
+            ordered = list(pairs)
+        with torch.no_grad():
+            for clone in clones:
+                bridge = forks[clone]
+                features, answers = self._cond_bridge_rows(
+                    clone, ordered, bridge, baseline
+                )
+                if not features:
+                    report["reason"] = "no row at this geometry"
+                    continue
+                solved = bridge.fit_closed_form(
+                    torch.stack(features),
+                    torch.stack(answers),
+                    baseline=baseline,
+                    step_rate=self.config.lr,
+                )
+                if float(bridge.alpha.detach().item()) == 0.0:
+                    # Open the gate.  A fork bridge multiplies an answer that is
+                    # exactly zero until the ridge or the walk fills it, so a
+                    # gate parked at zero is a double zero: the gradient of the
+                    # gate is proportional to a delta of zero, the residual
+                    # cannot move the loss while the gate is shut, every step is
+                    # refused and the turn ends with ``cos_cond = 0`` -- what the
+                    # 8002 box measured for a Perceiver that had nothing to say.
+                    # Opening it costs nothing, because the delta is still zero,
+                    # so the conditioning is still the anchor; where the ridge
+                    # solved it is already the answer the walk would in the end
+                    # learn, which makes every measured step an improvement on
+                    # something instead of on silence.
+                    bridge.alpha.data.fill_(1.0)
+                self._cond_bridge_solve = dict(solved, clone=int(clone))
+                report["primed"] += 1
+                self._note(
+                    "closed form primed from %d scenes: %s" % (
+                        int(solved.get("rows") or 0),
+                        json.dumps(
+                            {
+                                key: solved.get(key)
+                                for key in ("solved", "lambda", "output_rank", "reason")
+                            }
+                        ),
+                    )
+                )
+        return report
 
     def _distinct_teacher_prompts(self) -> int:
         """How many *different* scenes the teacher was actually asked about.
@@ -8401,6 +8657,15 @@ class JitSynthesisSession:
             "cold_slots_used": len(self.train_keys),
             "cold_slot_keys": list(self.train_keys),
             "primary_slot": self.bank.slots[self.primary].key if self.train_slots else "",
+            # which conditioning bridge answered, and what the closed form solved
+            # from: the fork answers ``T_empty + delta`` in one solve at step
+            # zero, the Perceiver answers only by descent, and the difference is
+            # the whole reason the box stalled at ``delta_cos_cond`` 0.002
+            "cond_bridge": {
+                "backend": str(getattr(self.bank, "cond_bridge", "") or ""),
+                "requested": str(cfg.cond_bridge_backend_choice()),
+                "solve": dict(self._cond_bridge_solve),
+            },
             "evolve_strategy": str(cfg.evolve_strategy),
             "decision_source": self.decision_source,
             "fork_id": str(self.fork_id),
@@ -8507,6 +8772,12 @@ __all__ = [
     "BLEND_HIGH_COS",
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
+    "COND_BRIDGE_ENV",
+    "COND_BRIDGE_FORK",
+    "COND_BRIDGE_KINDS",
+    "COND_BRIDGE_MODES",
+    "COND_BRIDGE_PERCEIVER",
+    "DEFAULT_COND_BRIDGE",
     "DEFAULT_ADAPTER_MAX_REPAIRS",
     "DEFAULT_APPLY_BUDGET_S",
     "DEFAULT_BG_EVOLVE_BUDGET_S",

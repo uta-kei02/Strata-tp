@@ -59,6 +59,7 @@ from xmoe_rw.jit_replay import (
 from xmoe_rw.jit_synthesis import (
     BLEND_HIGH_COS,
     BLEND_LOW_COS,
+    COND_BRIDGE_PERCEIVER,
     DEFAULT_BLEND_CURVE,
     DEFAULT_REPLAY_BATCH,
     DEFAULT_STAGE_A2_BUDGET_S,
@@ -372,16 +373,33 @@ class RealVesselTapTest(CurveTestCase):
         self.assertEqual("cpu", report["device"])
         return report
 
+    def assert_a2_honest(self, report: Dict[str, Any]) -> None:
+        """Stage A-2 either walked under the gate, or handed off for a reason.
+
+        Every finish step is judged on the post-think scene, so on a bank whose
+        prime already beats the bar the gate rewinds each step: the honest A-2
+        span stays empty and a reported ``loss_first_a2`` would be a fake
+        improvement written into the log.  A fork bridge solves its ridge before
+        step zero and clears the bar outright, which is the other honest answer
+        -- recorded as zero steps *because* the measured conditioning already
+        clears :data:`DEFAULT_STAGE_A2_TARGET_COS`.  What may never happen is a
+        span that claims a gain, or a hand-off that cannot say why.
+        """
+        self.assertIsNone(report["loss_first_a2"])
+        if int(report["stage_a2_steps"]):
+            self.assertGreaterEqual(
+                int(report["guard_stage_a2"]["refused_quality_regression"]), 1
+            )
+        else:
+            self.assertGreaterEqual(
+                float(report["eval_cos"]), float(DEFAULT_STAGE_A2_TARGET_COS)
+            )
+
     def test_a_short_turn_on_the_real_distribution_improves_both_cosines(self) -> None:
         report = self.assert_climbing(8)
         self.assertEqual(MODE_BOOTSTRAP, report["mode"])
-        # stage A-2 really ran, and every finish step was judged on the post-think
-        # scene: on a fresh bank the A-1 prime already beats it, so the gate
-        # rewinds each step and the honest A-2 span stays empty -- a reported
-        # ``loss_first_a2`` here would be a fake improvement written into the log.
-        self.assertGreaterEqual(int(report["stage_a2_steps"]), 1)
-        self.assertIsNone(report["loss_first_a2"])
-        self.assertGreaterEqual(int(report["guard_stage_a2"]["refused_quality_regression"]), 1)
+        # stage A-2 really ran -- or answered before it had to
+        self.assert_a2_honest(report)
 
     def test_a_long_turn_does_not_go_beyond_the_short_one(self) -> None:
         short = self.assert_climbing(8)
@@ -391,8 +409,7 @@ class RealVesselTapTest(CurveTestCase):
         # no-worse-than cosine (the pre-fix vessel went -0.55 -> -0.73).
         self.assertGreater(float(long["loss_drop_pct_a1"]), float(short["loss_drop_pct_a1"]))
         self.assertGreaterEqual(float(long["eval_cos"]), float(short["eval_cos"]) - 0.1)
-        self.assertIsNone(long["loss_first_a2"])
-        self.assertGreaterEqual(int(long["guard_stage_a2"]["refused_quality_regression"]), 1)
+        self.assert_a2_honest(long)
 
 
 # --------------------------------------------------------------------------- #
@@ -423,6 +440,12 @@ class SixTurnCurveTest(CurveTestCase):
                 tap(1, seed=400 + index - 1),
                 "scene %d" % (index - 1),
                 **self.STRONG,
+                # The fixture is chosen so the Perceiver never clears 0.88, which is
+                # what forces the quality floor to override the curve.  A fork bridge
+                # passes that bar on its very first draw -- the graduation is pinned
+                # in ``test_fork_swiglu_production_integration.py`` -- so this file
+                # would have no under-trained slot left to hold at a share.
+                cond_bridge_backend=COND_BRIDGE_PERCEIVER,
             )
             report = turned["row"]
             gate = report["blend_gate"]

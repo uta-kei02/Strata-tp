@@ -55,6 +55,25 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.nn as nn
 
+from .fork_swiglu_bridge import (
+    DEFAULT_OUTPUT_RANK_MAX,
+    DEFAULT_RESIDUAL_EVAL_EVERY,
+    DEFAULT_RESIDUAL_HIDDEN,
+    DEFAULT_RESIDUAL_LR,
+    DEFAULT_RESIDUAL_WEIGHT_DECAY,
+    DEFAULT_RIDGE_LAMBDA_GRID,
+    RESIDUAL_MLP,
+    RESIDUAL_SWIGLU,
+    block_output_basis,
+    column_scale,
+    feature_row,
+    resample_tokens,
+    residual_block,
+    ridge_dirs,
+    ridge_dual_solve,
+    scale_output_basis,
+    standardize,
+)
 from .interface_lora import SdxlCondBridge
 from .jit_synthesis import (
     DEFAULT_DELTA_GATE_COS,
@@ -71,19 +90,13 @@ from .jit_synthesis import (
 #: the seed every method draws from, so two runs of one bench agree
 DEFAULT_SEED = 20261214
 
-#: ``lambda`` for the closed form, one decade and a half of it (1e-2 .. 1e4).
-#: Features are standardised and divided by the square root of their own width,
-#: so the system's diagonal sits at 1 and this range really does straddle
-#: "no regularisation at all" and "answer almost nothing".
-DEFAULT_RIDGE_LAMBDA_GRID: tuple[float, ...] = tuple(
-    float(10.0 ** (-2.0 + 6.0 * index / 12.0)) for index in range(13)
-)
-
-#: the residual blocks.  Width, learning rate and step ceiling are knobs, not
-#: measurements of any model; the ceiling exists so a small box stays inside the
-#: budget it was promised even when a step is cheap.
-DEFAULT_RESIDUAL_HIDDEN = 128
-DEFAULT_RESIDUAL_LR = 3.0e-3
+#: the step ceiling, the contrastive term, and how often a step is scored.  All
+#: three are knobs, not measurements of any model: the ceiling exists so a small
+#: box stays inside the budget it was promised even when a step is cheap, and the
+#: cadence exists because reading a loss back to the host every step costs more
+#: than the step does.  The lambda grid, the block width and its learning rate
+#: are imported from ``fork_swiglu_bridge``, because that is the path these arms
+#: exist to predict and one number for both keeps the comparison honest.
 DEFAULT_RESIDUAL_STEPS = 4000
 DEFAULT_CONTRAST_TEMPERATURE = 0.07
 DEFAULT_CONTRAST_WEIGHT = 0.5
@@ -195,7 +208,7 @@ def _cond_matrix(raw: Any, n_tokens: int) -> torch.Tensor:
     if int(tensor.shape[0]) != 1:
         raise ValueError(f"a conditioning target carries {int(tensor.shape[0])} rows, one is expected")
     if int(tensor.shape[1]) != n_tokens:
-        tensor = _resample_tokens(tensor.reshape(1, int(tensor.shape[1]), -1), n_tokens)
+        tensor = resample_tokens(tensor.reshape(1, int(tensor.shape[1]), -1), n_tokens)
     return tensor.reshape(n_tokens, int(tensor.shape[-1]))
 
 
@@ -206,26 +219,6 @@ def _pooled_vector(raw: Any) -> torch.Tensor:
     tensor = raw if isinstance(raw, torch.Tensor) else torch.as_tensor(raw)
     tensor = tensor.detach().to(torch.float32).cpu()
     return tensor.reshape(-1)
-
-
-def _resample_tokens(rows: torch.Tensor, n_out: int) -> torch.Tensor:
-    """Move the token axis of ``[n, L, D]`` to ``n_out`` slots, linearly."""
-    if int(rows.shape[1]) == n_out:
-        return rows
-    moved = rows.permute(0, 2, 1).contiguous()
-    out = nn.functional.interpolate(moved, size=int(n_out), mode="linear", align_corners=False)
-    return out.permute(0, 2, 1).contiguous()
-
-
-def _feature_vector(seq: torch.Tensor, n_tokens: int) -> torch.Tensor:
-    """One feature row for a tap: resampled slots, then mean and last token.
-
-    The slots carry the sequence, the two pooled rows carry the summary a
-    conditioning vector is mostly made of, and the width of the result is
-    ``(n_tokens + 2) * D`` -- derived, never declared.
-    """
-    slots = _resample_tokens(seq.unsqueeze(0), n_tokens).reshape(n_tokens, -1)
-    return torch.cat((slots.reshape(-1), seq.mean(dim=0), seq[-1]), dim=0)
 
 
 def read_geometry(pairs: Sequence[ScenePair]) -> dict[str, Any]:
@@ -385,6 +378,17 @@ def _anchored(
     return cond_out, pooled_out
 
 
+def _device_of(device: Any) -> torch.device:
+    """The place to keep tensors; a CUDA request demotes itself when there is no card."""
+    try:
+        wanted = torch.device(str(device))
+    except (RuntimeError, TypeError, ValueError):
+        wanted = torch.device("cpu")
+    if str(wanted.type) == "cuda" and not torch.cuda.is_available():
+        return torch.device("cpu")
+    return wanted
+
+
 # --------------------------------------------------------------------------- #
 # method 1: the closed form
 # --------------------------------------------------------------------------- #
@@ -407,7 +411,7 @@ class ResidualRidge(BenchMethod):
         self.feature_inv_scale: torch.Tensor | None = None
         self.target_scale: torch.Tensor | None = None
         self.design: torch.Tensor | None = None
-        self.basis: torch.Tensor | None = None
+        self.dirs: torch.Tensor | None = None
         self.chosen_lambda: float | None = None
         self.loo_error: float | None = None
 
@@ -422,7 +426,9 @@ class ResidualRidge(BenchMethod):
         started = time.monotonic()
         deadline, geo, rows = self._start(train_pairs, baseline, budget_s)
         base_cond, base_pooled = baseline_matrices(self.baseline, geo)
-        features = torch.stack([_feature_vector(row["seq"], int(geo["n_tokens"])) for row in rows], dim=0)
+        features = torch.stack(
+            [feature_row(row["seq"], int(geo["n_tokens"])) for row in rows], dim=0
+        )
         targets = torch.stack(
             [
                 _flatten(
@@ -433,62 +439,32 @@ class ResidualRidge(BenchMethod):
             ],
             dim=0,
         )
-        # Standardise every column, then divide by the square root of the width:
-        # the design Gram matrix then sits with a diagonal near 1, which is what
+        # One standardisation, one solve, for every arm of this bench: both live
+        # in ``fork_swiglu_bridge``, which is the production path these arms are
+        # meant to predict.  Standardising every column and then dividing by the
+        # square root of the width puts the design diagonal near 1, which is what
         # lets one lambda grid mean the same thing for a 40-feature toy tap and a
         # 197k-feature real one.
-        self.feature_mean = features.mean(dim=0)
-        spread = features.std(dim=0, unbiased=False)
-        width = float(features.shape[-1]) ** 0.5
-        self.feature_inv_scale = (1.0 / spread.clamp_min(1e-6)) / width
-        design = (features - self.feature_mean) * self.feature_inv_scale
-        self.target_scale = targets.detach().pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
-        scaled = targets / self.target_scale
-        gram = design @ design.transpose(0, 1)
-        identity = torch.eye(int(gram.shape[0]), dtype=torch.float32)
-        best: "tuple[float, float, torch.Tensor] | None" = None
-        for value in self.lambdas:
-            try:
-                inverse = torch.linalg.inv(gram + float(value) * identity)
-            except Exception:
-                continue
-            coef = inverse @ scaled
-            residual = scaled - gram @ coef
-            if int(gram.shape[0]) > 1:
-                # Leave-one-out error without a refit: the hat matrix of a ridge
-                # is ``X (X^T X + lambda I)^-1 X^T``, whose diagonal is exactly
-                # what one remembered scene contributes to its own answer.
-                hat = (gram @ inverse).diagonal()
-                score = float(
-                    ((residual / (1.0 - hat.unsqueeze(-1)).clamp_min(1e-3)).pow(2).mean()).item()
-                )
-            else:
-                score = float(residual.pow(2).mean().item())
-            if not math.isfinite(score):
-                continue
-            if best is None or score < best[1]:
-                best = (float(value), score, coef)
-            if time.monotonic() > deadline:
-                break
-        if best is None:
-            coef = torch.zeros((int(design.shape[0]), int(scaled.shape[1])), dtype=torch.float32)
-            chosen, loo = float(self.lambdas[-1]), None
-        else:
-            chosen, loo, coef = best
-        self.coef = coef
+        self.feature_mean, self.feature_inv_scale, design = standardize(features)
+        self.target_scale = column_scale(targets)
+        solved = ridge_dual_solve(design, targets / self.target_scale, self.lambdas)
+        self.coef = solved["coef"]
         self.design = design
-        self.basis = self._basis(design)
-        self.chosen_lambda = chosen
-        self.loo_error = loo
+        # The span the residual arms read, kept in dual coordinates on purpose:
+        # a primal basis would be one tensor per feature, and on a real tap that
+        # is 197k x 64 numbers to allocate for a space of at most N directions.
+        self.dirs = ridge_dirs(design, DEFAULT_BASIS_MAX)
+        self.chosen_lambda = solved["lambda"]
+        self.loo_error = solved["loo_error"]
         self.fit_report = {
             "method": self.name,
             "fit_s": round(time.monotonic() - started, 4),
-            "steps": len(self.lambdas) if best is not None else 0,
-            "lambda": chosen,
-            "loo_relative_error": loo,
+            "steps": len(self.lambdas) if not solved["degenerate"] else 0,
+            "lambda": solved["lambda"],
+            "loo_relative_error": solved["loo_error"],
             "n_pairs": int(design.shape[0]),
             "feature_count": int(features.shape[-1]),
-            "degenerate": best is None,
+            "degenerate": bool(solved["degenerate"]),
         }
         return self.fit_report
 
@@ -499,32 +475,11 @@ class ResidualRidge(BenchMethod):
         kernel = design @ self.design.transpose(0, 1)
         return (kernel @ self.coef) * self.target_scale
 
-    def _basis(self, design: torch.Tensor) -> torch.Tensor:
-        """The closed form's own directions, most explained first.
-
-        A residual block only needs to speak where the closed form could not, and
-        the closed form can only ever speak inside the span of the remembered
-        taps -- so it reads that span, at most ``DEFAULT_BASIS_MAX`` directions of
-        it in feature space, instead of the raw feature row.
-        """
-        gram = design @ design.transpose(0, 1)
-        try:
-            values, vectors = torch.linalg.eigh(gram)
-        except Exception:
-            return torch.zeros((int(design.shape[-1]), 1), dtype=torch.float32)
-        order = torch.argsort(values, descending=True)
-        values = values[order].clamp_min(1e-8)
-        vectors = vectors[:, order]
-        rows = int(design.shape[0])
-        keep = max(1, min(rows - 1 if rows > 1 else 1, int(DEFAULT_BASIS_MAX)))
-        directions = vectors[:, :keep] / values[:keep].sqrt()
-        return (design.transpose(0, 1) @ directions).contiguous()
-
     def _features(self, hidden: Any) -> torch.Tensor:
         seq = _sequence(hidden)
         if int(seq.shape[-1]) != int(self.geometry["d_in"]):
             raise ValueError(f"a tap carries {int(seq.shape[-1])} features, the fit saw {self.geometry['d_in']}")
-        row = _feature_vector(seq, int(self.geometry["n_tokens"]))
+        row = feature_row(seq, int(self.geometry["n_tokens"]))
         return (row - self.feature_mean) * self.feature_inv_scale
 
     def predict(
@@ -540,44 +495,27 @@ class ResidualRidge(BenchMethod):
 # --------------------------------------------------------------------------- #
 # methods 2 and 3: the closed form plus a zero-initialised residual
 # --------------------------------------------------------------------------- #
-class _MlpResidual(nn.Module):
-    """LayerNorm -> Linear -> SiLU -> Linear, the last layer zero."""
-
-    def __init__(self, width_in: int, width_out: int, hidden: int) -> None:
-        super().__init__()
-        self.norm = nn.LayerNorm(int(width_in))
-        self.down = nn.Linear(int(width_in), int(hidden))
-        self.up = nn.Linear(int(hidden), int(width_out))
-        nn.init.zeros_(self.up.weight)
-        nn.init.zeros_(self.up.bias)
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        hidden = nn.functional.silu(self.down(self.norm(features)))
-        return self.up(hidden)
-
-
-class _SwigluResidual(nn.Module):
-    """The same block as a SwiGLU feed-forward: gate and up open, down zero."""
-
-    def __init__(self, width_in: int, width_out: int, hidden: int) -> None:
-        super().__init__()
-        self.norm = nn.LayerNorm(int(width_in))
-        self.gate = nn.Linear(int(width_in), int(hidden))
-        self.up = nn.Linear(int(width_in), int(hidden))
-        self.down = nn.Linear(int(hidden), int(width_out))
-        nn.init.zeros_(self.down.weight)
-        nn.init.zeros_(self.down.bias)
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        opened = nn.functional.silu(self.gate(self.norm(features))) * self.up(self.norm(features))
-        return self.down(opened)
-
-
 class _RidgeAnchored(BenchMethod):
-    """Closed form first, then a residual that starts at exactly zero."""
+    """Closed form first, then a residual that starts at exactly zero.
+
+    Everything a step needs is stacked once, before the loop: one feature matrix,
+    one target matrix, one span to answer inside.  A step is then two small
+    matmuls plus the production loss, which is what turned 15 seconds of learning
+    on a real card from ~100 steps into thousands -- the dense output layer this
+    replaced carried ~20M parameters for a nine-scene replay, and stepping it cost
+    far more than the arithmetic did.
+
+    The residual answers as coefficients against a stored basis built from the
+    remembered answers themselves.  That basis holds the whole span of those
+    answers as long as the rank ceiling is not the binding constraint, which every
+    replay this bench has seen satisfies, and the closed form lives inside it too:
+    zero init therefore means step zero *is* the ridge, exactly, so the walk can
+    only add what the solve could not express and a step that buys nothing costs
+    nothing.
+    """
 
     name = "ridge_plus_residual"
-    residual_factory = _MlpResidual
+    residual_kind = RESIDUAL_MLP
 
     def __init__(
         self,
@@ -585,6 +523,9 @@ class _RidgeAnchored(BenchMethod):
         hidden_width: int = DEFAULT_RESIDUAL_HIDDEN,
         learn_rate: float = DEFAULT_RESIDUAL_LR,
         max_steps: int = DEFAULT_RESIDUAL_STEPS,
+        weight_decay: float = DEFAULT_RESIDUAL_WEIGHT_DECAY,
+        eval_every: int = DEFAULT_RESIDUAL_EVAL_EVERY,
+        output_rank: int = DEFAULT_OUTPUT_RANK_MAX,
         contrast_weight: float = DEFAULT_CONTRAST_WEIGHT,
         contrast_temperature: float = DEFAULT_CONTRAST_TEMPERATURE,
         lambdas: Sequence[float] = DEFAULT_RIDGE_LAMBDA_GRID,
@@ -594,13 +535,48 @@ class _RidgeAnchored(BenchMethod):
         self.hidden_width = max(1, int(hidden_width))
         self.learn_rate = float(learn_rate)
         self.max_steps = max(1, int(max_steps))
+        self.weight_decay = max(0.0, float(weight_decay))
+        self.eval_every = max(1, int(eval_every))
+        self.output_rank = max(1, int(output_rank))
         self.contrast_weight = float(contrast_weight)
         self.contrast_temperature = max(1e-3, float(contrast_temperature))
         self.ridge = ResidualRidge(lambdas=lambdas, seed=seed)
         self.residual: nn.Module | None = None
+        self.place = torch.device("cpu")
+        self.dirs: torch.Tensor | None = None
+        self.out_basis: torch.Tensor | None = None
 
     def _residual(self, width_in: int, width_out: int) -> nn.Module:
-        raise NotImplementedError
+        return residual_block(self.residual_kind, width_in, width_out, self.hidden_width)
+
+    # --------------------------------------------------------------- one tap in
+    def _answer_span(self, design: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
+        """Where design rows sit among the scenes, and what the closed form answers.
+
+        A training batch and a held-out batch go through these same two matmuls,
+        so a held-out number is never measured on a definition of its own.
+        """
+        if self.coef is None or self.design is None or self.dirs is None:
+            raise ValueError(f"{self.name} was never fit")
+        kernel = design @ self.design.transpose(0, 1)
+        span = (kernel @ self.dirs).detach()
+        closed = ((kernel @ self.coef) * self.target_scale).detach()
+        return span, closed
+
+    def _batch(self, pairs: Sequence[ScenePair], geo: "Mapping[str, Any]") -> dict[str, Any]:
+        """One stacked batch: span rows, the closed answer, and both target halves."""
+        _, rows = teacher_rows(pairs, geo)
+        features = torch.stack(
+            [feature_row(row["seq"], int(geo["n_tokens"])) for row in rows], dim=0
+        )
+        design = (features - self.ridge.feature_mean) * self.ridge.feature_inv_scale
+        span, closed = self._answer_span(design.to(self.place))
+        return {
+            "span": span,
+            "closed": closed,
+            "cond": torch.stack([row["cond"] for row in rows], dim=0).to(self.place),
+            "pooled": torch.stack([row["pooled"] for row in rows], dim=0).to(self.place),
+        }
 
     def fit(
         self,
@@ -609,71 +585,102 @@ class _RidgeAnchored(BenchMethod):
         *,
         budget_s: float = 10.0,
         device: Any = "cpu",
+        holdout: "Sequence[ScenePair] | None" = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
-        deadline, geo, rows = self._start(train_pairs, baseline, budget_s)
+        deadline, geo, _ = self._start(train_pairs, baseline, budget_s)
+        self.place = _device_of(device)
         share = max(0.05, min(0.9, float(DEFAULT_CLOSED_FORM_SHARE)))
-        closed = self.ridge.fit(train_pairs, self.baseline, budget_s=(deadline - started) * share, device=device)
-        # keep the closed form's state on this object: predict() has to answer
-        # from it whatever the residual does next
-        self.coef = self.ridge.coef
+        closed = self.ridge.fit(
+            train_pairs,
+            self.baseline,
+            budget_s=(deadline - started) * share,
+            device=self.place,
+        )
+        # The solve stays reachable -- predict() has to answer from it whatever the
+        # residual does next -- and every tensor the loop reads lives on one place,
+        # so a step never moves a matrix to find the next number.
         self.feature_mean = self.ridge.feature_mean
         self.feature_inv_scale = self.ridge.feature_inv_scale
-        self.target_scale = self.ridge.target_scale
-        self.design = self.ridge.design
-        self.basis = self.ridge.basis
+        self.coef = self.ridge.coef.to(self.place)
+        self.design = self.ridge.design.to(self.place)
+        self.dirs = self.ridge.dirs.to(self.place)
+        self.target_scale = self.ridge.target_scale.to(self.place)
         base_cond, base_pooled = baseline_matrices(self.baseline, geo)
-        targets_cond = torch.stack([row["cond"] for row in rows], dim=0)
-        targets_pooled = torch.stack([row["pooled"] for row in rows], dim=0)
-        anchor_cond = targets_cond if base_cond is None else targets_cond - base_cond.unsqueeze(0)
-        anchor_pooled = targets_pooled if base_pooled is None else targets_pooled - base_pooled.unsqueeze(0)
-        design = self.ridge.design
-        basis = self.ridge.basis
-        features = design @ basis
-        flat_closed = self.ridge._closed_flat(design)
-        closed_cond, closed_pooled = _split(flat_closed, geo)
-        batch_base_cond = None if base_cond is None else base_cond.unsqueeze(0).expand_as(targets_cond)
-        batch_base_pooled = None if base_pooled is None else base_pooled.unsqueeze(0).expand_as(targets_pooled)
-        module = self._residual(int(features.shape[-1]), int(flat_closed.shape[-1]))
+        base_cond = None if base_cond is None else base_cond.to(self.place)
+        base_pooled = None if base_pooled is None else base_pooled.to(self.place)
+        batch = self._batch(train_pairs, geo)
+        # The contrastive term is told the prompt's own share of the row, with the
+        # constant every scene shares taken out: a shared offset is no scene's
+        # identity, and asking an answer to recognise it is what let a constant pass.
+        batch["anchor"] = batch["cond"] if base_cond is None else batch["cond"] - base_cond
+        flat_target = torch.stack(
+            [_flatten(a, b) for a, b in zip(batch["anchor"], batch["pooled"])], dim=0
+        )
+        basis = block_output_basis(
+            flat_target / self.target_scale,
+            int(geo["n_tokens"]) * int(geo["cond_dim"]),
+            self.output_rank,
+        )
+        rank = max(1, min(int(basis.shape[1]), self.output_rank))
+        # Restated in units of a row's own amplitude: a coefficient then moves the
+        # picture as fast as a dense head's weight does, which is the only reason
+        # trading that head for a rank ceiling buys anything at all.  The closed
+        # form here divides by its own scale on the way out, so it needs no factor.
+        self.out_basis = scale_output_basis(basis[:, :rank], self.target_scale)[0].detach()
+        val = self._batch(holdout, geo) if holdout else None
+        module = self._residual(int(batch["span"].shape[-1]), rank).to(self.place)
         self.residual = module
         params = [param for param in module.parameters() if param.requires_grad]
-        optimizer = torch.optim.AdamW(params, lr=self.learn_rate)
-        best_loss: float | None = None
-        best_state: "dict[str, Any] | None" = None
-        steps = 0
-        while steps < self.max_steps and time.monotonic() < deadline:
-            optimizer.zero_grad(set_to_none=True)
-            added = module(features)
-            cond_width = int(geo["n_tokens"]) * int(geo["cond_dim"])
-            delta_cond = closed_cond + added[:, :cond_width].reshape(
-                int(design.shape[0]), int(geo["n_tokens"]), int(geo["cond_dim"])
-            )
-            delta_pooled = closed_pooled + added[:, cond_width:].reshape(
-                int(design.shape[0]), int(geo["pooled_dim"])
-            )
-            pred_cond = delta_cond if batch_base_cond is None else batch_base_cond + delta_cond
-            pred_pooled = delta_pooled if batch_base_pooled is None else batch_base_pooled + delta_pooled
-            graded = clip_distill_loss(
+        optimizer = torch.optim.AdamW(params, lr=self.learn_rate, weight_decay=self.weight_decay)
+        graded = val if val is not None else batch
+
+        def score(block: nn.Module, pack: "Mapping[str, Any]", contrast: bool) -> torch.Tensor:
+            flat = pack["closed"] + block(pack["span"]) @ self.out_basis.transpose(0, 1)
+            delta_cond, delta_pooled = _split(flat, geo)
+            pred_cond = delta_cond if base_cond is None else base_cond + delta_cond
+            pred_pooled = delta_pooled if base_pooled is None else base_pooled + delta_pooled
+            marks = clip_distill_loss(
                 pred_cond,
-                targets_cond,
+                pack["cond"],
                 pred_pooled,
-                targets_pooled,
+                pack["pooled"],
                 baseline_cond=base_cond,
                 baseline_pooled=base_pooled,
                 balance_weight=DEFAULT_DISTILL_BALANCE_WEIGHT,
             )
-            loss = graded["loss"] + self.contrast_weight * _contrastive_loss(
-                delta_cond.reshape(int(design.shape[0]), -1),
-                anchor_cond.reshape(int(design.shape[0]), -1),
+            if not contrast or not self.contrast_weight:
+                return marks["loss"]
+            count = int(delta_cond.shape[0])
+            return marks["loss"] + self.contrast_weight * _contrastive_loss(
+                delta_cond.reshape(count, -1),
+                pack["anchor"].reshape(count, -1),
                 temperature=self.contrast_temperature,
             )
-            loss.backward()
+
+        best_loss: "float | None" = None
+        best_state: "dict[str, Any] | None" = None
+        steps = 0
+        with torch.no_grad():
+            opening = float(score(module, graded, False).detach().item())
+        if math.isfinite(opening):
+            best_loss = opening
+            best_state = {key: value.detach().clone() for key, value in module.state_dict().items()}
+        while steps < self.max_steps and time.monotonic() < deadline:
+            optimizer.zero_grad(set_to_none=True)
+            score(module, batch, True).backward()
             clip_grads_(params, DEFAULT_MAX_GRAD_NORM)
             optimizer.step()
             steps += 1
-            score = float(graded["loss"].detach().item())
-            if math.isfinite(score) and (best_loss is None or score < best_loss):
-                best_loss = score
+            # Reading a number back to the host is a synchronisation, so it happens
+            # on a cadence rather than once per step, and the best weights seen --
+            # the held-out ones when a caller named them -- are the ones shipped.
+            if steps % self.eval_every:
+                continue
+            with torch.no_grad():
+                grade = float(score(module, graded, False).detach().item())
+            if math.isfinite(grade) and (best_loss is None or grade < best_loss):
+                best_loss = grade
                 best_state = {key: value.detach().clone() for key, value in module.state_dict().items()}
         if best_state is not None:
             module.load_state_dict(best_state)
@@ -685,9 +692,14 @@ class _RidgeAnchored(BenchMethod):
             "loo_relative_error": self.ridge.loo_error,
             "closed_form_fit_s": closed.get("fit_s"),
             "loss_best": best_loss,
-            "n_pairs": int(design.shape[0]),
-            "basis_width": int(features.shape[-1]),
+            "holdout_used": val is not None,
+            "n_pairs": int(batch["cond"].shape[0]),
+            "n_holdout": int(val["cond"].shape[0]) if val is not None else 0,
+            "span_width": int(batch["span"].shape[-1]),
+            "output_rank": rank,
             "residual_hidden": self.hidden_width,
+            "residual_kind": self.residual_kind,
+            "residual_parameters": int(sum(int(param.numel()) for param in params)),
         }
         return self.fit_report
 
@@ -696,13 +708,12 @@ class _RidgeAnchored(BenchMethod):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.ridge.coef is None:
             raise ValueError(f"{self.name} was never fit")
-        design = self.ridge._features(hidden)
-        flat_closed = self.ridge._closed_flat(design)
-        if self.residual is not None:
+        design = self.ridge._features(hidden).to(self.place)
+        span, flat_closed = self._answer_span(design)
+        if self.residual is not None and self.out_basis is not None:
             with torch.no_grad():
-                added = self.residual(design @ self.ridge.basis)
-            flat_closed = flat_closed + added
-        delta_cond, delta_pooled = _split(flat_closed, self.geometry)
+                flat_closed = flat_closed + self.residual(span) @ self.out_basis.transpose(0, 1)
+        delta_cond, delta_pooled = _split(flat_closed.cpu(), self.geometry)
         return _anchored(delta_cond, delta_pooled, self._resolve_baseline(baseline))
 
 
@@ -710,18 +721,14 @@ class RidgePlusResidualMlp(_RidgeAnchored):
     """Closed form, then a zero-initialised two-layer residual MLP."""
 
     name = "ridge_plus_residual_mlp"
-
-    def _residual(self, width_in: int, width_out: int) -> nn.Module:
-        return _MlpResidual(width_in, width_out, self.hidden_width)
+    residual_kind = RESIDUAL_MLP
 
 
 class RidgePlusForkSwiglu(_RidgeAnchored):
     """Closed form, then a SwiGLU block of the shape a fork would carry."""
 
     name = "ridge_plus_fork_swiglu"
-
-    def _residual(self, width_in: int, width_out: int) -> nn.Module:
-        return _SwigluResidual(width_in, width_out, self.hidden_width)
+    residual_kind = RESIDUAL_SWIGLU
 
 
 def _contrastive_loss(

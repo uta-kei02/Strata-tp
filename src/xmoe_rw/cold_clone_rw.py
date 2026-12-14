@@ -52,8 +52,10 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from .coactivation import CoactivationIndex
+from .fork_swiglu_bridge import BRIDGE_KIND as FORK_BRIDGE_KIND, ForkSwigluCondBridge
 from .interface_lora import (
     BidirectionalInterfaceLoRA,
+    SDXL_COND_BRIDGE,
     SdxlCondBridge,
     _build_bridge,
     verify_compat,
@@ -453,6 +455,7 @@ class ColdExpertCloneBank(torch.nn.Module):
         evolution_step: int = 0,
         guest_target: str = "unet_attn",
         bridge_alpha: float = 0.0,
+        cond_bridge: str = SDXL_COND_BRIDGE,
         extra_meta: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__()
@@ -470,6 +473,12 @@ class ColdExpertCloneBank(torch.nn.Module):
             "latent_dim": int(latent_dim),
             "heads": int(heads),
         }
+        #: which conditioning projection each clone owns.  ``sdxl_cond`` is the
+        #: Perceiver the bank has always built; the fork bridge of
+        #: :mod:`xmoe_rw.fork_swiglu_bridge` is the other answer.  The name is
+        #: written into every interface header, so a saved bank asks for the
+        #: bridge it left behind instead of being rebuilt as something else.
+        self.cond_bridge = str(cond_bridge or SDXL_COND_BRIDGE).strip()
         self.seed = int(seed)
         self.slots: list[ColdSlot] = slots
         self._index = {slot.key: i for i, slot in enumerate(slots)}
@@ -490,7 +499,7 @@ class ColdExpertCloneBank(torch.nn.Module):
                 anchor_family=SourceFamily.QWEN,
                 guest_family=SourceFamily.GPT_OSS,
                 guest_kind=SlotKind.ITERATIVE_GEN,
-                bridge=SdxlCondBridge(self.anchor_dim, alpha=bridge_alpha, **self.geometry),
+                bridge=self._new_cond_bridge(bridge_alpha),
                 guest_target=guest_target,
                 evolution_step=int(evolution_step),
                 extra_meta={"cold_slot": slot.key, **self._extra_meta},
@@ -504,6 +513,20 @@ class ColdExpertCloneBank(torch.nn.Module):
             threshold=router_threshold,
             seed=seed,
         )
+
+    def _new_cond_bridge(self, alpha: float) -> torch.nn.Module:
+        """The conditioning projection this bank was asked for.
+
+        Both answers are built from the same ``geometry`` the bank already
+        carries, so switching the backend never invents a width.  The Perceiver
+        is the default and stays the default for every caller that does not ask;
+        the fork bridge trades its cross-attention stages for a closed-form
+        ridge on the empty-condition difference, and answers the face
+        :class:`~xmoe_rw.interface_lora.SdxlCondBridge` already has.
+        """
+        if self.cond_bridge == FORK_BRIDGE_KIND:
+            return ForkSwigluCondBridge(self.anchor_dim, alpha=float(alpha), **self.geometry)
+        return SdxlCondBridge(self.anchor_dim, alpha=float(alpha), **self.geometry)
 
     # ------------------------------------------------------------------ identity
     @property
@@ -712,6 +735,7 @@ class ColdExpertCloneBank(torch.nn.Module):
             "rank": self.rank,
             "lora_rank": self.lora_rank,
             "geometry": dict(self.geometry),
+            "cond_bridge": self.cond_bridge,
             "rw_version": self.rw_version,
             "dtype": TAG_BY_DTYPE.get(self.plane_dtype, str(self.plane_dtype)),
             "param_bytes": self.param_bytes(),
@@ -812,10 +836,18 @@ class ColdExpertCloneBank(torch.nn.Module):
             # The coactivation rows are not parameters, so ``load_state_dict``
             # alone would drop them; ``load`` rebuilds the index from those rows
             # plus the interface's own header, and so does this.
+            #
+            # A name is not enough to be the same tensor.  ``load_state_dict``
+            # raises on a size mismatch even under ``strict=False``, and a warm
+            # fork inherits across whatever the remembered bank happened to be
+            # built with -- a different conditioning bridge, a different ridge
+            # capacity -- so rows that do not fit are left where they are.
+            mine = dict(self.interfaces[clone].state_dict())
             own = {
                 name: value
                 for name, value in iface_tensors.items()
-                if name in self.interfaces[clone].state_dict()
+                if name in mine
+                and tuple(mine[name].shape) == tuple(getattr(value, "shape", ()))
             }
             self.interfaces[clone].coactivation = CoactivationIndex.from_tensor_dict(
                 iface_tensors, self.interfaces[clone].coactivation.export_meta()
@@ -845,6 +877,7 @@ class ColdExpertCloneBank(torch.nn.Module):
                     "rw_version": self.rw_version,
                     "dtype": TAG_BY_DTYPE.get(self.plane_dtype, "F32"),
                     "seed": self.seed,
+                    "cond_bridge": self.cond_bridge,
                     "router": {
                         "gain": float(self.router.gain.detach().item()),
                         "threshold": float(self.router.threshold.detach().item()),
@@ -926,6 +959,13 @@ class ColdExpertCloneBank(torch.nn.Module):
         if row.get("format") != COLD_CLONE_FORMAT:
             raise ColdCloneError(f"{source.name} is format {row.get('format')!r}")
         geometry = dict(row.get("geometry") or {})
+        # A file says which conditioning projection it was written from, and the
+        # bridge is part of the shape: rebuild a fork bank with a Perceiver and
+        # every solved ridge row in it would simply be dropped as unknown.
+        stored_ifaces = row.get("interfaces") or []
+        bridge_kind = row.get("cond_bridge") or (
+            str((stored_ifaces[0] or {}).get("bridge_kind", "")) if stored_ifaces else ""
+        )
         bank = cls(
             row.get("slots") or [],
             anchor_dim=int(row.get("anchor_dim", DEFAULT_ANCHOR_DIM)),
@@ -942,6 +982,7 @@ class ColdExpertCloneBank(torch.nn.Module):
                 (row.get("router") or {}).get("threshold", DEFAULT_ROUTER_THRESHOLD)
             ),
             seed=int(row.get("seed", DEFAULT_SEED)),
+            cond_bridge=str(bridge_kind or SDXL_COND_BRIDGE),
             extra_meta=row.get("extra"),
         )
         expected = {"anchor_dim": bank.anchor_dim, "rank": bank.rank}

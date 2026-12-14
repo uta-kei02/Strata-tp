@@ -376,5 +376,199 @@ class CommandLineReportsNumbers(unittest.TestCase):
         self.assertIn("--replay", str(raised.exception))
 
 
+class RenderPlumbingTest(unittest.TestCase):
+    """The parts of mode 2 that decide whether a draw means anything.
+
+    Mode 2 answers exactly one question -- does a bridge fitted on some scenes
+    still paint a scene it was never shown -- and three pieces of plumbing decide
+    the answer.  A negative branch that keeps the size row (an all-zero ``time_ids``
+    asks the UNet about a picture of size zero), a fit that is allowed to see the
+    very scene it is being scored on, and a score read off the raw row instead of
+    the difference from ``T_empty`` each turn a real holdout into a memorised one.
+    """
+
+    def setUp(self) -> None:
+        self.pairs, self.baseline = fixture(4)
+
+    def test_the_negative_branch_blanks_the_cond_but_keeps_the_size_row(self) -> None:
+        calls: List[Tuple[Any, ...]] = []
+
+        class RecordingUnet:
+            def __call__(self, sample: Any, timestep: Any, cond: Any, extra: Any) -> Any:
+                calls.append((sample, timestep, cond, extra))
+                return sample
+
+        cond = torch.randn(1, 77, 24).mul(3.0)
+        extra = {
+            "time_ids": torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]),
+            "cross_attention_adamn": torch.randn(1, 8).add(7.0),
+            "sampler_note": "fixed adapter",
+        }
+        kept = {key: value.clone() for key, value in extra.items() if isinstance(value, torch.Tensor)}
+
+        cond_fn, uncond_fn = CLI._eps_fn(RecordingUnet(), cond, torch.randn(1, 16), extra, guidance_scale=5.0)
+        self.assertIsNotNone(uncond_fn, msg="a guidance scale above 1 needs a negative branch")
+        cond_fn(torch.zeros(1, 4, 8, 8), torch.tensor(500), 0)
+        self.assertIs(calls[0][2], cond, msg="the positive branch answers with the row it was handed")
+
+        uncond_fn(torch.zeros(1, 4, 8, 8), torch.tensor(500), 1)
+        _, _, neg_cond, neg_extra = calls[1]
+        self.assertEqual(tuple(neg_cond.shape), tuple(cond.shape))
+        self.assertEqual(float(neg_cond.abs().max()), 0.0, msg="CFG pushed away from something non-zero")
+        self.assertEqual(float(neg_extra["time_ids"].abs().max()), 6.0, msg="the size row got blanked too")
+        self.assertTrue(
+            torch.equal(neg_extra["time_ids"], extra["time_ids"]),
+            msg="the negative branch must ask about the same picture size",
+        )
+        self.assertFalse(bool(neg_extra["time_ids"].requires_grad))
+        self.assertEqual(float(neg_extra["cross_attention_adamn"].abs().max()), 0.0)
+        self.assertEqual(str(neg_extra["sampler_note"]), "fixed adapter")
+        for key, value in kept.items():
+            self.assertTrue(
+                torch.equal(extra[key], value),
+                msg=f"_eps_fn rewrote the caller's {key!r} while building a copy",
+            )
+
+        _, single = CLI._eps_fn(RecordingUnet(), cond, torch.randn(1, 16), extra, guidance_scale=1.0)
+        self.assertIsNone(single, msg="guidance 1 has no negative branch to build")
+
+    def test_a_held_out_target_is_asked_and_never_taught(self) -> None:
+        pairs = self.pairs
+        self.assertEqual(len(CLI._fit_pairs(pairs, 1, holdout_target=True)), 3)
+        self.assertNotIn(
+            id(pairs[1]),
+            [id(row) for row in CLI._fit_pairs(pairs, 1, holdout_target=True)],
+            msg="the scored scene was left in the fit",
+        )
+        self.assertEqual(
+            len(CLI._fit_pairs(pairs[:1], 0, holdout_target=True)),
+            1,
+            msg="holding out the only pair leaves nothing to fit on",
+        )
+        whole = CLI._fit_pairs(pairs, 0, holdout_target=False)
+        self.assertEqual(len(whole), len(pairs))
+        self.assertIsNot(whole, pairs, msg="the default handed back the caller's own list")
+
+    def test_one_answer_is_scored_on_the_difference_from_the_empty_row(self) -> None:
+        pairs, baseline = self.pairs, self.baseline
+        pair, other = pairs[2], pairs[3]
+
+        # Scoring one scene is mode 2's whole point, so it is pinned on the three
+        # answers that matter: the empty row itself, the right teacher row, and a
+        # neighbour's teacher row.  ``T_empty`` reads 0.98 raw and exactly zero on
+        # the difference, which is the bug the scorecard exists to close.
+        empty = (
+            baseline.cond.reshape(pair.cond.shape),
+            baseline.pooled.reshape(pair.pooled.shape),
+        )
+        delta = CLI._eval_single_delta(empty[0], empty[1], pair, baseline)
+        self.assertEqual(
+            float(delta["delta_cos_cond"]),
+            0.0,
+            msg="an answer that only returns T_empty was paid for the prompt part",
+        )
+        self.assertEqual(float(delta["delta_cos_pooled"]), 0.0)
+        raw = CLI._eval_single_delta(empty[0], empty[1], pair, None)
+        self.assertGreater(
+            float(raw["delta_cos_cond"]),
+            0.98,
+            msg="with no baseline the same answer still looks healthy raw, which is the bug",
+        )
+        no_rows = CLI._eval_single_delta(empty[0], empty[1], pair, {"cond": None, "pooled": None})
+        self.assertEqual(
+            float(no_rows["delta_cos_cond"]),
+            float(raw["delta_cos_cond"]),
+            msg="a baseline with no rows in it did not fall back to the raw row",
+        )
+
+        right = CLI._eval_single_delta(pair.cond, pair.pooled, pair, baseline)
+        self.assertAlmostEqual(float(right["delta_cos_cond"]), 1.0, places=6)
+        self.assertAlmostEqual(float(right["delta_cos_pooled"]), 1.0, places=6)
+
+        wrong = CLI._eval_single_delta(other.cond, other.pooled, pair, baseline)
+        self.assertLess(
+            float(wrong["delta_cos_cond"]),
+            float(right["delta_cos_cond"]) - 0.05,
+            msg="another prompt's row was scored as a fit for this one",
+        )
+        self.assertLess(float(wrong["delta_cos_pooled"]), float(right["delta_cos_pooled"]) - 0.05)
+
+        spellings = [
+            baseline,
+            (baseline.cond, baseline.pooled),
+            {"cond": baseline.cond, "pooled": baseline.pooled},
+            {"prompt_embeds": baseline.cond, "pooled_embeds": baseline.pooled},
+        ]
+        scores = [CLI._eval_single_delta(pair.cond, pair.pooled, pair, form) for form in spellings]
+        for row in scores[1:]:
+            self.assertAlmostEqual(
+                float(row["delta_cos_cond"]),
+                float(scores[0]["delta_cos_cond"]),
+                places=6,
+                msg="the same ``T_empty`` scored differently depending on how it was handed over",
+            )
+            self.assertAlmostEqual(float(row["delta_cos_pooled"]), float(scores[0]["delta_cos_pooled"]), places=6)
+        self.assertAlmostEqual(float(scores[0]["delta_cos_cond"]), 1.0, places=6)
+
+    def test_only_the_arms_that_can_be_shown_a_holdout_are_shown_one(self) -> None:
+        val = self.pairs[2:]
+        for name in bench.METHOD_NAMES:
+            kwargs = CLI._fit_kwargs(bench.build_method(name), val, budget_s=1.0, device="cpu")
+            self.assertEqual(float(kwargs["budget_s"]), 1.0)
+            self.assertEqual(str(kwargs["device"]), "cpu")
+            if name in ("residual_ridge", "current_bridge_baseline"):
+                self.assertNotIn(
+                    "holdout",
+                    kwargs,
+                    msg=f"{name} was handed a knob its own fit never asked for",
+                )
+            else:
+                self.assertEqual(kwargs.get("holdout"), list(val), msg=f"{name} got no holdout")
+        for name in bench.METHOD_NAMES:
+            kwargs = CLI._fit_kwargs(bench.build_method(name), [], budget_s=1.0, device="cpu")
+            self.assertNotIn("holdout", kwargs, msg=f"{name} was handed an empty holdout")
+
+
+class HoldoutContractTest(unittest.TestCase):
+    """A table row keeps the held-out half out of the fit, and says so."""
+
+    def setUp(self) -> None:
+        pairs, baseline = fixture(8)
+        self.train, self.val, self.baseline = pairs[:6], pairs[6:], baseline
+
+    def test_the_table_reports_what_each_arm_was_allowed_to_see(self) -> None:
+        rows = {
+            name: CLI.fit_and_score(name, self.train, self.val, self.baseline, budget_s=1.0)
+            for name in bench.METHOD_NAMES
+        }
+        for name in ("ridge_plus_residual_mlp", "ridge_plus_fork_swiglu"):
+            detail = rows[name]["fit_detail"]
+            self.assertIs(bool(detail.get("holdout_used")), True, msg=f"{name} fitted blind")
+            self.assertEqual(int(detail.get("n_holdout") or 0), len(self.val))
+
+        ridge = rows["residual_ridge"]
+        self.assertIsNone(ridge["fit_detail"].get("holdout_used"))
+        self.assertIsNone(ridge["fit_detail"].get("n_holdout"))
+
+        # Early-best may only ever keep weights that were better on the held-out
+        # half than the closed form they started from, so an anchored arm can be
+        # no worse there than the arm that has nothing to learn.
+        for name in ("ridge_plus_residual_mlp", "ridge_plus_fork_swiglu"):
+            self.assertGreaterEqual(
+                float(rows[name]["val_delta_cos_cond"]),
+                float(ridge["val_delta_cos_cond"]) - 0.05,
+                msg=f"{name} shipped weights worse on the holdout than its own closed form",
+            )
+
+        shipped = rows["current_bridge_baseline"]
+        self.assertLess(float(shipped["val_delta_cos_cond"]), 0.2)
+        self.assertFalse(bool(shipped["gate_passed"]))
+
+    def test_a_table_row_survives_a_half_with_nothing_in_it(self) -> None:
+        row = CLI.fit_and_score("residual_ridge", self.train, [], self.baseline, budget_s=1.0)
+        self.assertIsNone(row["val_delta_cos_cond"])
+        self.assertGreaterEqual(float(row["train_delta_cos_cond"]), DELTA_FLOOR)
+
+
 if __name__ == "__main__":
     unittest.main()

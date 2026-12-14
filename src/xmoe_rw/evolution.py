@@ -25,7 +25,7 @@ from safetensors.torch import save_file
 
 from .interface_lora import (
     BidirectionalInterfaceLoRA,
-    SdxlCondBridge,
+    is_cond_bridge,
     procrustes_initialize,
 )
 from .rw_arena import ArenaError, TIER_J2, TIER_J3, TieredArena
@@ -498,7 +498,7 @@ class SelfEvolutionTrainer:
         rot = result["transform"]
         bridge = self.interface.bridge
         with torch.no_grad():
-            if isinstance(bridge, SdxlCondBridge):
+            if is_cond_bridge(bridge):
                 # A generative bridge has no anchor<->guest projection pair; seed only
                 # its upstream deform so the aligned map survives without breaking the
                 # alpha = 0 zero-delta guarantee.

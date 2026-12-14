@@ -44,6 +44,7 @@ from xmoe_rw.jit_synthesis import (
     DEFAULT_BG_EVOLVE_MAX_STEPS,
     DEFAULT_BG_EVOLVE_TARGET_COS,
     DEFAULT_BG_EVOLVE_TARGET_POOLED,
+    DEFAULT_STAGE_A2_TARGET_COS,
     JitSynthesisConfig,
     JitSynthesisError,
     JitSynthesisSession,
@@ -243,7 +244,15 @@ class GraduationTest(BackgroundTestCase):
 
         fin = session.finish_evolve(tap(1, seed=9), "a red fox at dusk", "")
         self.assertNotIn("forced_by_strategy", fin["blend_gate"])
-        self.assertGreater(float(fin["stage_a2_steps"]), 0.0)
+        # A-2 either walks under the quality gate, or hands off at step zero
+        # because the closed form already clears the bar.  A silent skip is the
+        # failure this pins, so the zero-step case has to be paid for by the
+        # cosine the renderer is about to consume, not by a step count.
+        if int(fin["stage_a2_steps"]) == 0:
+            self.assertIsNotNone(session.eval_cos)
+            self.assertGreaterEqual(
+                float(session.eval_cos or 0.0), float(DEFAULT_STAGE_A2_TARGET_COS)
+            )
 
         status = session.start_background_evolve(threaded=False)
         self.assertIn("inline", str(status["reason"]))

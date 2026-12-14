@@ -35,6 +35,8 @@ from safetensors.torch import save_file
 from safetensors import safe_open
 
 from .coactivation import CoactivationIndex
+from .fork_swiglu_bridge import BRIDGE_KIND as FORK_BRIDGE_KIND
+from .fork_swiglu_bridge import ForkSwigluCondBridge, bridge_from_row
 from .slot_abi import SlotKind, SourceFamily
 
 FORMAT_VERSION = "xmoe.if_lora.1"
@@ -42,6 +44,15 @@ DTYPE_BY_NAME = {"f32": torch.float32, "i64": torch.int64, "f64": torch.float64}
 NAME_BY_DTYPE = {torch.float32: "F32", torch.int64: "I64", torch.float64: "F64"}
 
 GUEST_TARGETS = ("dense_ffn", "moe_expert", "unet_attn", "iterative_gen")
+
+#: What ``bridge_kind`` says about the conditioning projection a header carries.
+#: ``sdxl_cond`` is the Perceiver that resamples a hidden stream into token
+#: slots; ``zero_init`` means there is no conditioning projection at all, only
+#: the anchor<->guest pair.  A third answer -- the closed-form fork bridge --
+#: names itself in :mod:`xmoe_rw.fork_swiglu_bridge`, so this file never has to
+#: learn it: ``cond_bridge_kind`` reads the name straight off the module.
+SDXL_COND_BRIDGE = "sdxl_cond"
+ZERO_INIT_BRIDGE = "zero_init"
 
 
 class InterfaceError(RuntimeError):
@@ -282,6 +293,36 @@ class SdxlCondBridge(nn.Module):
         self.alpha.data.fill_(0.0)
 
 
+def is_cond_bridge(module: Any) -> bool:
+    """True for any module that answers ``forward(hidden) -> cond pair``.
+
+    The Perceiver bridge and the closed-form fork bridge have the same face --
+    a gate on top of a ``prompt_embeds`` / ``pooled`` pair -- so the sites below
+    ask what a module *answers* rather than which class it was built from.  A
+    new bridge opts in with one class attribute; nothing here has to learn its
+    name, and a bridge that opts out stays on the ``guest_act`` path unchanged.
+    """
+    return isinstance(module, SdxlCondBridge) or bool(
+        getattr(module, "cond_bridge_marker", False)
+    )
+
+
+def cond_bridge_kind(module: Any) -> str:
+    """The ``bridge_kind`` a header must carry so ``load`` rebuilds this module.
+
+    A header that names the bridge is the only reason a file can come back as
+    the same object it left: the geometry alone cannot tell a Perceiver from a
+    ridge, and guessing wrong would silently drop a solved closed form.
+    """
+    if module is None:
+        return ZERO_INIT_BRIDGE
+    if isinstance(module, SdxlCondBridge):
+        return SDXL_COND_BRIDGE
+    if bool(getattr(module, "cond_bridge_marker", False)):
+        return str(getattr(module, "BRIDGE_KIND", "") or FORK_BRIDGE_KIND)
+    return ZERO_INIT_BRIDGE
+
+
 # --------------------------------------------------------------------------- #
 # Procrustes / least-squares space alignment
 # --------------------------------------------------------------------------- #
@@ -392,7 +433,7 @@ class InterfaceMeta:
     guest_kind: str = "moe_expert"
     guest_dim: int = 0
     lora_rank: int = 8
-    bridge_kind: str = "zero_init"
+    bridge_kind: str = ZERO_INIT_BRIDGE
     evolution_step: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -455,7 +496,7 @@ class BidirectionalInterfaceLoRA(nn.Module):
             self.bridge = bridge
         else:
             self.bridge = ZeroInitCrossBridge(self.meta.anchor_dim, self.meta.guest_dim)
-        self.bridge_kind = "sdxl_cond" if isinstance(bridge, SdxlCondBridge) else "zero_init"
+        self.bridge_kind = cond_bridge_kind(self.bridge)
         self.meta.bridge_kind = self.bridge_kind
         self.meta.extra.update(self._bridge_geometry())
         target = guest_target or self._default_guest_target()
@@ -465,13 +506,22 @@ class BidirectionalInterfaceLoRA(nn.Module):
         self.coactivation = coactivation if coactivation is not None else CoactivationIndex()
 
     # ------------------------------------------------------------------ helpers
-    def _bridge_geometry(self) -> dict[str, int]:
+    def _bridge_geometry(self) -> dict[str, Any]:
         """Dims ``load`` needs to rebuild the *same* bridge without guessing.
 
         ``ZeroInitCrossBridge`` is fully described by ``anchor_dim``/``guest_dim``
         in the compat header, so it contributes nothing here.
+
+        A bridge that can describe itself is asked, which is how a solved
+        closed form survives: its ridge capacity and residual width are part of
+        its shape, and a header that left them out would rebuild an empty shell.
         """
         bridge = self.bridge
+        if hasattr(bridge, "bridge_geometry"):
+            geometry: dict[str, Any] = dict(bridge.bridge_geometry())
+            if kind := str(getattr(bridge, "residual_kind", "") or ""):
+                geometry["residual_kind"] = kind
+            return geometry
         if not isinstance(bridge, SdxlCondBridge):
             return {}
         return {
@@ -492,7 +542,7 @@ class BidirectionalInterfaceLoRA(nn.Module):
         return "moe_expert"
 
     def _guest_act_dim(self) -> int:
-        if isinstance(self.bridge, SdxlCondBridge):
+        if is_cond_bridge(self.bridge):
             return int(self.bridge.prompt_dim)
         return int(self.meta.guest_dim)
 
@@ -523,7 +573,7 @@ class BidirectionalInterfaceLoRA(nn.Module):
         return self.anchor_lora(hidden)
 
     def cross(self, hidden: torch.Tensor, guest_act: torch.Tensor | None = None) -> dict[str, Any]:
-        if isinstance(self.bridge, SdxlCondBridge):
+        if is_cond_bridge(self.bridge):
             return self.bridge(hidden)
         return self.bridge(hidden, guest_act)
 
@@ -550,13 +600,13 @@ class BidirectionalInterfaceLoRA(nn.Module):
                 dev, dt = self._plane(self.anchor_lora)
                 probe = torch.ones(2, 3, self.meta.anchor_dim, device=dev, dtype=dt)
             _, anchor_delta = self.apply_anchor(probe)
-            if isinstance(self.bridge, SdxlCondBridge):
+            if is_cond_bridge(self.bridge):
                 bdev, bdt = self._plane(self.bridge)
                 bridge_probe = probe.to(device=bdev, dtype=bdt)
             else:
                 bridge_probe = probe
             out = self.cross(bridge_probe)
-            if isinstance(self.bridge, SdxlCondBridge):
+            if is_cond_bridge(self.bridge):
                 bridge_flags = {
                     "sdxl_prompt_embeds": bool((out["prompt_embeds"] == 0).all()),
                     "sdxl_pooled": bool((out["pooled"] == 0).all()),
@@ -782,7 +832,9 @@ def _bridge_geometry_from_tensors(tensors: Mapping[str, torch.Tensor]) -> dict[s
 
 
 def _build_bridge(row: Mapping[str, Any], tensors: Mapping[str, torch.Tensor]) -> nn.Module:
-    if row.get("bridge_kind") == "sdxl_cond":
+    if row.get("bridge_kind") == FORK_BRIDGE_KIND:
+        return bridge_from_row(row, tensors)
+    if row.get("bridge_kind") == SDXL_COND_BRIDGE:
         extra = row.get("extra") or {}
         inferred = _bridge_geometry_from_tensors(tensors)
         dims = {}
@@ -829,6 +881,7 @@ def verify_compat(
 __all__ = [
     "AnchorLoRAAdapter",
     "BidirectionalInterfaceLoRA",
+    "ForkSwigluCondBridge",
     "FORMAT_VERSION",
     "GuestLoRAAdapter",
     "IncompatibleInterfaceError",
@@ -836,7 +889,10 @@ __all__ = [
     "InterfaceMeta",
     "PerceiverCondCrossAttention",
     "SdxlCondBridge",
+    "SDXL_COND_BRIDGE",
     "ZeroInitCrossBridge",
+    "ZERO_INIT_BRIDGE",
+    "cond_bridge_kind",
     "procrustes_initialize",
     "verify_compat",
 ]

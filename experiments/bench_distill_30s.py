@@ -34,6 +34,7 @@ import importlib.util
 import json
 import math
 import sys
+import inspect
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -148,6 +149,25 @@ def _round(value: Any, digits: int = 6) -> float | None:
     return round(number, digits) if math.isfinite(number) else None
 
 
+def _fit_kwargs(
+    method: Any,
+    val: Sequence[ScenePair],
+    *,
+    budget_s: float,
+    device: str,
+) -> dict[str, Any]:
+    """Only the keywords a method's own ``fit`` accepts, so one loop drives all four.
+
+    The anchored arms can name a held-out half and keep the best weights they saw
+    there; the closed form and the shipped bridge have no such knob, and passing
+    one they never asked for would be a crash dressed up as a feature.
+    """
+    kwargs: dict[str, Any] = {"budget_s": float(budget_s), "device": str(device)}
+    if len(val) and "holdout" in inspect.signature(method.fit).parameters:
+        kwargs["holdout"] = list(val)
+    return kwargs
+
+
 def fit_and_score(
     name: str,
     train: Sequence[ScenePair],
@@ -159,7 +179,7 @@ def fit_and_score(
 ) -> dict[str, Any]:
     """One row of the table: the fit, then the production scorecard on both halves."""
     method = bench.build_method(name)
-    report = method.fit(train, baseline, budget_s=float(budget_s), device=device)
+    report = method.fit(train, baseline, **_fit_kwargs(method, val, budget_s=budget_s, device=device))
     seen = bench.evaluate(method, train, baseline=baseline)
     held = bench.evaluate(method, val, baseline=baseline) if val else {}
     verdict = bench.gate_for(held or seen, bench.distinct_prompts(train))
@@ -168,7 +188,11 @@ def fit_and_score(
         "fit_s": _round(report.get("fit_s"), 4),
         "steps": int(report.get("steps") or 0),
         "fit_detail": {
-            key: _round(value, 6) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+            key: (
+                _round(value, 6)
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                else value
+            )
             for key, value in report.items()
             if key not in {"method"}
         },
@@ -301,7 +325,13 @@ def _eps_fn(
         return cond_fn, None
 
     blank = {
-        key: value.detach().zeros_like() if isinstance(value, torch.Tensor) else value
+        key: (
+            value.detach()
+            if key == "time_ids"
+            else torch.zeros_like(value.detach())
+        )
+        if isinstance(value, torch.Tensor)
+        else value
         for key, value in extra.items()
     }
 
@@ -323,6 +353,55 @@ def _projected_time_ids(extra: dict[str, Any], *, dtype: Any) -> dict[str, Any]:
     out = dict(extra)
     out["time_ids"] = runtime.sdxl_time_ids(values, dim=int(runtime.TIME_IDS_DIM), dtype=dtype)
     return out
+
+
+def _fit_pairs(
+    pairs: Sequence[ScenePair],
+    index: int,
+    *,
+    holdout_target: bool,
+) -> list[ScenePair]:
+    """The scenes a method may learn from; a held-out target is asked, never taught.
+
+    The one question a fixed-adapter A/B can answer about the live box is whether
+    a bridge drawn on some scenes still paints one it was never shown -- what the
+    second chapter of a turn actually asks.  Dropping the target pair from the fit
+    is the difference between "it memorised the buffer" and evidence.
+    """
+    if holdout_target and len(pairs) > 1:
+        return [row for number, row in enumerate(pairs) if number != index]
+    return list(pairs)
+
+
+def _eval_single_delta(
+    pred_cond: torch.Tensor,
+    pred_pooled: torch.Tensor,
+    pair: Any,
+    baseline: Any,
+) -> dict[str, Any]:
+    """Score one answer the way the production scorecard does: prompt minus constant."""
+    pc = pred_cond.detach().float().reshape(-1)
+    tc = pair.cond.detach().float().reshape(-1)
+    pp = pred_pooled.detach().float().reshape(-1)
+    tp = pair.pooled.detach().float().reshape(-1)
+    bc, bp = None, None
+    if isinstance(baseline, (tuple, list)) and len(baseline) >= 2:
+        bc, bp = baseline[0], baseline[1]
+    elif isinstance(baseline, dict):
+        bc = baseline.get("cond") if baseline.get("cond") is not None else baseline.get("prompt_embeds")
+        bp = baseline.get("pooled") if baseline.get("pooled") is not None else baseline.get("pooled_embeds")
+    elif baseline is not None:
+        bc = getattr(baseline, "cond", None)
+        bp = getattr(baseline, "pooled", None)
+    if isinstance(bc, torch.Tensor):
+        pc = pc - bc.detach().float().reshape(-1)
+        tc = tc - bc.detach().float().reshape(-1)
+    if isinstance(bp, torch.Tensor):
+        pp = pp - bp.detach().float().reshape(-1)
+        tp = tp - bp.detach().float().reshape(-1)
+    cos_c = float(torch.nn.functional.cosine_similarity(pc.unsqueeze(0), tc.unsqueeze(0)).item())
+    cos_p = float(torch.nn.functional.cosine_similarity(pp.unsqueeze(0), tp.unsqueeze(0)).item())
+    return {"delta_cos_cond": round(cos_c, 6), "delta_cos_pooled": round(cos_p, 6)}
 
 
 def _image_metrics(left: torch.Tensor, right: torch.Tensor) -> dict[str, Any]:
@@ -358,13 +437,21 @@ def run_mode2(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     adapter = load_adapter(args.adapter)
     pairs = load_pairs(args.replay)
     baseline = load_baseline(args.baseline)
-    name = str(args.method or "residual_ridge")
-    method = bench.build_method(name)
-    report = method.fit(pairs, baseline, budget_s=float(args.budget_s), device=str(args.fit_device))
-
     index = int(args.pair_index) % len(pairs)
     pair = pairs[index]
+    fit_pairs = _fit_pairs(
+        pairs, index, holdout_target=bool(getattr(args, "holdout_target", False))
+    )
+    name = str(args.method or "residual_ridge")
+    method = bench.build_method(name)
+    report = method.fit(fit_pairs, baseline, budget_s=float(args.budget_s), device=str(args.fit_device))
     answer = method.predict(pair.tap, baseline)
+    target_eval = _eval_single_delta(answer[0], answer[1], pair, baseline)
+    # The fit is over: its activations and optimiser state have no business
+    # holding a card down while the UNet and the VAE load on top of them.
+    del method
+    if str(args.fit_device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
     arms = {
         "teacher_blend1": (pair.cond.to(torch.float32), pair.pooled.to(torch.float32)),
         "distilled_blend0": (answer[0].to(torch.float32), answer[1].to(torch.float32)),
@@ -395,7 +482,7 @@ def run_mode2(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     draws: dict[str, Any] = {}
     with torch.no_grad():
         for arm, (cond, pooled) in arms.items():
-            cond = cond.to(device=str(args.device), dtype=core_dtype)
+            cond = (cond.unsqueeze(0) if cond.ndim == 2 else cond).to(device=str(args.device), dtype=core_dtype)
             pooled = pooled.to(device=str(args.device), dtype=core_dtype)
             extra = adapter.build_extra_cond(pixel_side, pixel_side, pooled)
             moved = {
@@ -425,6 +512,8 @@ def run_mode2(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             }
     del unet
     handle.model = None
+    if str(args.device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     vae = runtime.load_sdxl_vae_only(
         checkpoint, header=header, device=str(args.device), dtype=core_dtype
@@ -433,7 +522,7 @@ def run_mode2(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     written: dict[str, Any] = {}
     with torch.no_grad():
         for arm, tensor in latents.items():
-            image = vae.decode(tensor.to(device=str(args.device), dtype=core_dtype), rescale=True)
+            image = vae.decode(tensor.to(device=str(args.device), dtype=core_dtype), rescale=False)
             images[arm] = image.detach().cpu()
             written[arm] = png_io.write_png(out_dir / f"{arm}.png", image, value_range="tanh")
     del vae
@@ -442,6 +531,9 @@ def run_mode2(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     out = {
         "mode": "render",
         "method": name,
+        "pair_index": index,
+        "holdout_target": bool(getattr(args, "holdout_target", False)),
+        "target_eval": target_eval,
         "fit": report,
         "seed": int(args.seed),
         "steps": int(args.steps),
@@ -452,7 +544,12 @@ def run_mode2(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "png": {arm: {"ok": bool(row.get("ok"))} for arm, row in written.items()},
         "teacher_vs_distilled": metrics,
     }
-    print("== fixed adapter render A/B ==")
+    print(
+        "== fixed adapter render A/B "
+        f"(pair={index}, holdout={bool(getattr(args, 'holdout_target', False))}, "
+        f"target_delta_cos_cond={target_eval.get('delta_cos_cond')}, "
+        f"target_delta_cos_pooled={target_eval.get('delta_cos_pooled')}) =="
+    )
     for arm in ("teacher_blend1", "distilled_blend0"):
         print(f"{arm}: latent_rms={draws[arm]['latent_rms']} png_ok={written[arm].get('ok')}")
     print(
@@ -504,6 +601,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", help="where --render writes its two PNGs")
     parser.add_argument("--method", default="residual_ridge", help="which arm --render distills with")
     parser.add_argument("--pair-index", type=int, default=0, help="which remembered scene --render draws")
+    parser.add_argument("--holdout-target", action="store_true", help="exclude --pair-index from fit")
     parser.add_argument("--steps", type=int, default=DEFAULT_RENDER_STEPS, help="denoise steps for --render")
     parser.add_argument("--sampler", default=DEFAULT_RENDER_SAMPLER, help="sampler name for --render")
     parser.add_argument("--guidance-scale", type=float, default=DEFAULT_GUIDANCE_SCALE, help="CFG for --render")
