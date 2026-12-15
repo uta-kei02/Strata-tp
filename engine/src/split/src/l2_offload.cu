@@ -2207,23 +2207,9 @@ void prefill_begin() {
     St& g = qs();
     std::lock_guard<std::mutex> lock(g.mu);
     if (g.ready.load(std::memory_order_seq_cst)) {
-        std::vector<Pair> freed;
-        g.core.clear_pending(&freed);
-        // One walk of pend[] decides each entry on its own: the ones the core has just let go are handed back
-        // exactly once, the ones it did not are kept. Reaching them through the first match of a ni released
-        // the wrong entry whenever two shared a name, and dropped a live one without handing its frame back
-        // at all - a frame nobody can take again is a slot the tier silently lost.
-        std::vector<Pend> kept;
-        for (size_t j = 0; j < g.pend.size(); ++j) {
-            bool let_go = false;
-            for (const Pair& p : freed)
-                if (p.ni == g.pend[j].ni) {
-                    let_go = true;
-                    break;
-                }
-            if (let_go) release_pair(g, g.pend[j]);
-            else kept.push_back(g.pend[j]);
-        }
+        // The copies still on the policy's stream come first. Nothing below this line hands a frame or a row back
+        // before they are done: the wait is what makes "back on the free list" mean "nobody is reading it any
+        // more", and every other user of this stream takes the same lock, so no pick can run ahead of it either.
         if (g.cs) {
             OnDevice on_tier(shared().dev);
             if (on_tier.ok) {
@@ -2231,6 +2217,13 @@ void prefill_begin() {
                 (void) cudaGetLastError();
             }
         }
+        std::vector<Pair> freed;
+        g.core.clear_pending(&freed);
+        // One walk of pend[] decides each entry on its own: the ones the core has just let go are handed back
+        // exactly once, the ones it did not are kept, and the survivors become the list. Reaching them through the
+        // first match of a ni released the wrong entry whenever two shared a name, and leaving a released pair on
+        // the list handed back a frame the next trade had already taken again - two trades over one stage frame.
+        drop_let_go(g.pend, freed, [&](const Pend& pe) { release_pair(g, pe); });
     }
     g.prefill = true;   // set even when the policy never armed, so the guard always clears what it set
 }

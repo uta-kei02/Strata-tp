@@ -504,7 +504,7 @@ int take_land(G& g, int t, int cls, size_t need) {
             if (cap < need) continue;
             if (exact != (v[(size_t) i].cls == cls)) continue;
             if (!exact && !land_spare(g, t, need, cap)) continue;
-            if (best == (size_t) -1 || cap < v[best].cap) best = pick;
+            if (best == (size_t) -1 || cap < v[(size_t) fq[best]].cap) best = pick;
         }
         if (best == (size_t) -1) continue;
         const int i = fq[best];
@@ -643,6 +643,31 @@ void settle_pend(G& g, const std::vector<unsigned char>& drop) {
     for (size_t j = 0; j < g.pend.size(); ++j)
         if (!drop[j]) kept.push_back(g.pend[j]);
     g.pend.swap(kept);
+}
+
+// A prefill is about to read the arena on its own terms, so the crossing list goes with it: clear_pending() has
+// already let the core's whole queue go and hands those pairs back here. One walk decides each entry on its own -
+// the pairs the core released are handed back exactly once, the rest are kept - and the list is kept by swapping
+// in the survivors, exactly as settle_pend() does. Walking it by find_pend()'s first match instead, and never
+// swapping, left a released pair behind: its frame and rows were already back on the free lists, so the next
+// boundary that reached it - or the next trade to take that same frame, now marked borrowed again - handed a live
+// trade's frame back a second time, and two trades ran over one stage frame. This lives here so the host-only
+// check drives the same walk the cards run.
+template <class P, class Release>
+void drop_let_go(std::vector<P>& pend, const std::vector<Pair>& freed, Release release) {
+    std::vector<P> kept;
+    kept.reserve(pend.size());
+    for (size_t j = 0; j < pend.size(); ++j) {
+        bool let_go = false;
+        for (const Pair& p : freed)
+            if (p.ni == pend[j].ni) {
+                let_go = true;
+                break;
+            }
+        if (let_go) release(pend[j]);
+        else kept.push_back(pend[j]);
+    }
+    pend.swap(kept);
 }
 
 // How one expert of a layer is laid out across the cards and inside the arena row that replaces it: each card's

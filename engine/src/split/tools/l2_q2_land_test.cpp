@@ -100,6 +100,20 @@ Frames make_frames(int n) {
     return f;
 }
 
+// Is this frame home? The question a hand-over has to answer exactly once, and the one a stale list entry gets
+// wrong: a frame that goes back while a trade is still writing into it is a frame two trades will use at once.
+bool frame_free(const Frames& f, int i) {
+    return std::find(f.free_fr.begin(), f.free_fr.end(), i) != f.free_fr.end();
+}
+
+// The CUDA side's pend entry (l2_offload.cu:414), as far as prefill_begin() reads it: the newcomer's name and the
+// frame that trade borrowed. drop_let_go() is the walk those lines run, so these two fields are all the host
+// check needs to drive the same rule the cards run.
+struct Live {
+    int ni = 0;
+    int frame = -1;
+};
+
 }   // namespace
 
 int main() {
@@ -428,6 +442,74 @@ int main() {
                     "freed_rows=%lld resident=%d seats_free=%lld pool=%zu\n",
                     rounds, fills_done, suppressed, committed, first_trade, freed_rows, resident, seats_free,
                     ledger.land[0].size());
+    }
+
+    // ---- 6. best-fit compares the row it is holding, not the row its list position happens to be written in
+    {
+        // arm() sizes every row for the largest layer on the card, while the rows a committed trade hands back are
+        // sized for the shape that just committed: a run leaves the free list holding several sizes, in whatever
+        // order they came back. A pick for a small shape must spend the row that fits it tightest. Comparing the
+        // candidate against v[best] - the pick's position in the free list, used as a row number - let the pick
+        // walk past the row that fit and take the arm()-sized one, whose surplus then went out with the commit's
+        // cut. The bigger shape class was left with free rows too small to fit and called every pick a failure:
+        // that is the shape of the no_land count of 22,307 in 3,000 rounds, reported with the pool still holding
+        // plenty of bytes (l2_q2_core.hpp, the take_land header).
+        Ledger g = make_ledger(3, 4096, 1024);
+        g.shapes[0] = {1024, 2048, 4096};     // three shapes this card is asked for
+        g.land[0][0].cap = 1024;              // a row a small trade handed back
+        g.land[0][1].cap = 4096;              // a full arm() row, still untouched
+        g.land[0][2].cap = 2048;              // and one from a middling shape
+        g.free_land[0] = {1, 2, 0};           // the order a run leaves them: mixed sizes, newest first
+
+        const int small_pick = take_land(g, 0, -1, 1024);
+        check(small_pick == 0, "the 1024 pick spends the 1024 row, not the arm()-sized one");
+        check(small_pick >= 0 && g.land[0][(size_t) small_pick].cap == 1024,
+              "and takes that row whole: no cut, so no bytes leave the ledger with it");
+        const int big_pick = take_land(g, 0, -1, 4096);
+        check(big_pick == 1, "the 4096 row is still on the ledger for the layer that needs 4096");
+        size_t free_bytes = 0;
+        for (size_t q = 0; q < g.free_land[0].size(); ++q) {
+            const int i = g.free_land[0][q];
+            if (i >= 0 && (size_t) i < g.land[0].size() && !g.land_used[0][(size_t) i])
+                free_bytes += g.land[0][(size_t) i].cap;
+        }
+        check(free_bytes == 2048, "the free list still accounts for every byte the pool was given");
+    }
+
+    // ---- 7. the prefill hand-back releases every let-go pair once, and the survivors become the list
+    {
+        // A prefill re-plans the arena, so everything still crossing is dropped: clear_pending() reports the pairs
+        // the core released and prefill_begin() hands their frames and rows back through drop_let_go
+        // (l2_offload.cu:2216-2229). Two of the three entries share one newcomer name, which is exactly the case a
+        // first-match walk got wrong, and the list must come out holding only the trade that never went out.
+        Frames frames = make_frames(4);
+        std::vector<Live> pend;
+        pend.push_back(Live{0, take_frame(frames)});
+        pend.push_back(Live{1, take_frame(frames)});
+        pend.push_back(Live{0, take_frame(frames)});
+        const int f0 = pend[0].frame, f2 = pend[2].frame;
+        const int kept_frame = pend[1].frame;
+        check(frames.free_fr.size() == 1, "three frames are out on trades, one is still free");
+
+        std::vector<Pair> freed(2);       // the core let both of the trades named 0 go
+        freed[0].ni = 0;
+        freed[1].ni = 0;
+        int releases = 0;
+        drop_let_go(pend, freed, [&](const Live& pe) { give_frame(frames, pe.frame); ++releases; });
+        check(releases == 2, "both entries that shared the name were handed back, not just the first of them");
+        check(pend.size() == 1 && pend[0].ni == 1 && pend[0].frame == kept_frame,
+              "and the list now holds only the pair that is still crossing");
+        check(frames.free_fr.size() == 3, "the two released frames are back on the free list");
+        check(frame_free(frames, f0) && frame_free(frames, f2) && !frame_free(frames, kept_frame),
+              "the frame the survivor holds stays out, so the next trade cannot be handed it as well");
+
+        // What a released entry left on the list cost, stated once so the mechanism is on the record: the frame it
+        // freed goes straight into the next trade, and handing the stale entry back then puts that same frame on
+        // the free list while the new trade is still writing into it - two trades over one stage frame.
+        const int reused = take_frame(frames);
+        check(reused == f0 || reused == f2, "a released frame is the first one the next trade takes");
+        give_frame(frames, reused);
+        check(frame_free(frames, reused), "a second hand-back of a stale entry frees it out from under that trade");
     }
 
     if (fails == 0)
