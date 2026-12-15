@@ -51,7 +51,7 @@ struct Conf {
 // one side's picks of the window that is running: the tier's worker writes the arena's hits (l2_dec.cu), the host
 // manager writes the picks that fell to RAM (engine.cu), and both do it while this thread is somewhere else. Each
 // Feed therefore has exactly one writer, and the reader only ever arrives at a window boundary - the point where the
-// previous window's last layer already spun on that side's done counter (kernels.cu:2461 / 2472), so every record of
+// previous window's last layer already spun on that side's done counter (kernels.cu:2485 / 2496), so every record of
 // the window that just ended is in the ring before the reader looks. A list is written slot-first and its count
 // published afterwards, so the worst a racing writer can do is let one entry of the *next* window be counted a round
 // early. Heat is a heuristic; that is worth zero extra synchronization.

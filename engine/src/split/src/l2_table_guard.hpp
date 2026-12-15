@@ -4,7 +4,7 @@
 //   a slot number and a row pointer are ONE pair. An expert the first tier holds (slot_of[i] >= 0) is read straight
 //   out of that slot - moe.cuh:364 keeps the job on this card, and moe_expert() (moe_w.cuh:9) hands back w.ep[e]
 //   with no null check at all. So ep_gu[i] / ep_dn[i] must name pool[p] + (slot - s0[p]) * slot_bytes[p]
-//   (the same row the swap kernels derive, kernels.cu:1929), and a slot that names nothing is a warp faulting on
+//   (the same row the swap kernels derive, kernels.cu:1938), and a slot that names nothing is a warp faulting on
 //   page zero: on 2080 Ti that is Xid 13 "Out Of Range Address" under "window sync".
 //
 // Nothing here decides policy; it answers "can this row be named, and if it is missing, what must it become".
@@ -75,6 +75,27 @@ int heal_slot_row(const PoolRows& pr, long long slot, Ptr gu, Ptr dn, Ptr* want_
 // Only while it holds no first-tier slot - and only while the answer is the card's own, not a mirror that was read
 // before the card moved the slot underneath it (cache_plan promotes mid-window, moe.cuh:155-157).
 inline bool may_publish_null(long long live_slot) { return live_slot < 0; }
+
+// Whether a boundary may TRADE (move a resident expert out and a newcomer in) and whether it may still FILL the
+// seats a bank hand-back left empty. Two different questions, and the 2080 Ti proved the difference:
+//   lease  - part of the arena is being remapped. The bank table itself changes, so the whole boundary stands down.
+//   out    - rows are simply not mapped right now: a demote is still parking them, or a promote in "empty" mode has
+//            handed mapped seats back unclaimed. Filling such a seat writes no expert's numbers, so it goes on;
+//            trading does, and the copy that reads a trade's page-locked row runs on the card's own streams
+//            (k_cache_copy, kernels.cu:1920-1925, and its deferred twin on b.st_tail, kernels.cu:2000-2005),
+//            which this boundary has no way to wait for. Trading inside that window is what put both cards at one
+//            address under Xid 13 "Out Of Range Address".
+inline bool trade_allowed(long long rows_out, long long lease) { return lease <= 0 && rows_out <= 0; }
+// Filling a seat asks the lease and nothing else: rows_out is on purpose not consulted, because an unclaimed seat
+// is exactly what the next hot expert goes into, and no expert's numbers move while it does.
+inline bool refill_allowed(long long rows_out, long long lease) { (void) rows_out; return lease <= 0; }
+
+// Whether an expert's page-locked pair still exists at all: the one question a card's deferred L1 copy has to answer
+// before it reads (kernels.cu:1920-1925, :2000-2005), and the publish behind it has to answer before it makes an
+// unfilled slot visible (kernels.cu:1958, :2024). A null pair is only half the story - see ReadRanges for the
+// address that is NOT null and still gone - but reading one is the same fault, and the plan that checked this an
+// entire window ago cannot answer it any more.
+inline bool pair_live(const char* gu, const char* dn) { return gu != nullptr && dn != nullptr; }
 
 // Which bytes a card may still be handed as an address, right now, as live ranges. The slot answers "what MUST this
 // entry name"; it cannot answer "is the address the entry DOES name still somebody's bytes". A bank that has been
@@ -177,7 +198,7 @@ int heal_slot_row_pair(const PoolRows& pr, const Live& live, long long slot, Ptr
     if (want_gu) *want_gu = gu;
     if (want_dn) *want_dn = dn;
     if (slot < 0) {
-        // No slot: the pair the card's host tables name is the answer (kernels.cu:2067, moe.cuh:157), and a null
+        // No slot: the pair the card's host tables name is the answer (kernels.cu:2091, moe.cuh:157), and a null
         // pair is the honest encoding of "nobody reads this entry in place". Anything else that still names live
         // bytes is an arrangement, not a fault - but an address inside a block that no longer exists IS the fault,
         // and the host pair is the only truthful thing to put in its place.

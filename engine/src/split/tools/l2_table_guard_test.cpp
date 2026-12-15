@@ -23,6 +23,13 @@
 //      hand-back outrank the coarse span drawn around the same addresses, and does a live list outrank a hand-back
 //      whose address somebody else has taken since;
 //   6. live bytes in the wrong seat: counted, never rewritten, because the guard does not decide who owns a seat.
+//   7. the two questions a boundary asks before it moves anything: trading stands down while part of the arena is
+//      out (a demote is still parking rows, or an empty promote is still leaving mapped seats unclaimed), the refill
+//      that takes those seats goes on either way. Driven as a desk over two demote / empty-promote cycles, with the
+//      pair rule checked in every round and with a lease crossing in the middle of it;
+//   8. the refusals a card makes for itself: the copy and the publish behind it both stand down when the page-locked
+//      pair they were planned against has gone, and the address the field actually died on - NOT null, and gone
+//      anyway - which only the ranges the card can still vouch for call dead.
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <string>
@@ -770,6 +777,193 @@ int main() {
         run_guard_exempt(b, live_of(b, nullptr, 0, false), exempt2, healed, unnameable, wrongpair);
         check(healed == 0 && unnameable == 0 && wrongpair == 0, "and the pass behind arm rewrites none of it");
         check(b.ep_gu[m] == keep_gu && b.ep_dn[m] == keep_dn, "the boot layout survives arm exactly as it was");
+    }
+
+    // ---- 11. the two gates one boundary reads: a lease closes the round, rows out closes trading -----
+    {
+        // trade_allowed() and refill_allowed() (l2_table_guard.hpp) are what boundary() asks at l2_offload.cu:2118
+        // and again at :2163. They are two questions, and the 8002 run paid for the difference: while a demote is
+        // still parking rows, or an empty promote is still leaving mapped seats unclaimed, filling a seat moves no
+        // expert's numbers but a trade moves four, and the copy that reads a trade's page-locked pair runs on the
+        // card's own streams.
+        check(q2::trade_allowed(0, 0), "a mapped, unleased arena trades");
+        check(!q2::trade_allowed(43, 0), "a demote with 43 rows out closes the trade");
+        check(!q2::trade_allowed(1, 0), "and one row out is enough to close it");
+        check(!q2::trade_allowed(0, 1), "a bank lease closes it too");
+        check(q2::refill_allowed(0, 0), "a mapped arena takes its seats back");
+        check(q2::refill_allowed(43, 0), "and an arena that is part out does too: an empty seat is the borrower's leftover");
+        check(!q2::refill_allowed(0, 1), "but a lease closes the refill with everything else");
+        check(!q2::refill_allowed(43, 1), "and a lease over an arena that is part out closes it the same way");
+
+        // The desk's boundary, in the shipped order: the due pairs first (commit, or requeue while the trade gate is
+        // shut - l2_q2_core.hpp:284-292), then the refill a hand-back left behind, then the select that stages the
+        // next trade. rows_out is what l2_banks hands over; lease is the bank table's lease.
+        Card c;
+        lay_out_full(c);
+        const int full = resident(c);
+        long long rows_out = 0;
+        long long committed = 0, filled = 0, requeued = 0, staged = 0;
+        long long committed_while_out = 0, refills_while_out = 0, rounds = 0;
+        bool invariant = true;
+
+        auto seats_free = [&c]() {
+            int free_seats = 0;
+            for (int p = 0; p < kPools; ++p)
+                for (int sd = c.s0[p]; sd < c.s0[p] + c.n[p]; ++sd) {
+                    bool taken = false;
+                    for (int j = 0; j < kNidx; ++j)
+                        if (c.slot_of[j] == sd) taken = true;
+                    if (!taken) ++free_seats;
+                }
+            return free_seats;
+        };
+        auto round = [&](long long lease, long long due) {
+            ++rounds;
+            if (!q2::refill_allowed(rows_out, lease)) return;   // a lease closes the round outright
+            const bool trade = q2::trade_allowed(rows_out, lease);
+            if (due > 0) {
+                if (!trade) {
+                    requeued += due;
+                } else {
+                    // a committed pair, as commit() leaves it: one resident out to its page-locked row, one newcomer
+                    // into the seat that row's owner just gave back
+                    int victim = -1, incomer = -1, pool = 0;
+                    for (int j = 0; j < kNidx && victim < 0; ++j)
+                        if (c.slot_of[j] >= 0 && j % 4 != 0) {
+                            victim = j;
+                            pool = c.pool_of(j);
+                        }
+                    for (int j = 0; j < kNidx && incomer < 0; ++j)
+                        if (c.slot_of[j] < 0 && c.pool_of(j) == pool) incomer = j;
+                    if (victim >= 0 && incomer >= 0) {
+                        const int sd = c.slot_of[victim];
+                        device_park(c, victim);
+                        device_promote(c, incomer, sd);
+                    }
+                    ++committed;
+                    if (rows_out > 0) ++committed_while_out;
+                }
+            }
+            long long got = 0;
+            if (rows_out > 0) {
+                refill_unclaimed(c, got);
+                if (got > 0) {
+                    filled += got;
+                    ++refills_while_out;
+                    rows_out -= got;
+                    if (rows_out < 0) rows_out = 0;
+                }
+            }
+            if (trade && !(got > 0 && seats_free() > 0)) ++staged;
+        };
+
+        for (int cycle = 0; cycle < 2 && invariant; ++cycle) {
+            // (a) the demote: part of the arena is handed back and its experts answer from RAM again
+            rows_out = 0;
+            for (int j = 0; j < kNidx; ++j)
+                if ((j + cycle) % 3 == 0 && c.slot_of[j] >= 0) {
+                    device_park(c, j);
+                    ++rows_out;
+                }
+            check(invariant_holds(c), "a demote leaves every entry naming its own bytes or none");
+            check(seats_free() == rows_out && rows_out > 0, "and it really did leave mapped seats unclaimed");
+
+            // (b) promote in "empty" mode: the banks come back mapped with nobody in them. The borrower has gone, so
+            //     only the refill takes the seats - and the trade gate stays shut the whole time.
+            for (int r = 0; r < 8 && rows_out > 0; ++r) {
+                round(0, 4);
+                if (!invariant_holds(c)) invariant = false;
+            }
+            check(rows_out == 0, "the refill took every seat an empty promote left behind");
+            check(resident(c) == full, "so residency recovered without one trade being committed");
+
+            // (c) the arena whole again: the normal 2Q round, stage then commit, the way the run resumes it
+            for (int r = 0; r < 24; ++r) {
+                round(0, 3);
+                if (!invariant_holds(c)) invariant = false;
+            }
+            // and a lease crossing while all of that is going on: the whole boundary stands down, tables and all
+            const long long committed_at_lease = committed, filled_at_lease = filled;
+            round(1, 3);
+            check(committed == committed_at_lease && filled == filled_at_lease, "a lease stops the round outright");
+            check(invariant_holds(c), "and the tables are untouched across it");
+        }
+        check(invariant, "every round of two demote / empty-promote cycles kept the pair rule");
+        check(committed_while_out == 0, "no trade was ever committed while part of the arena was out");
+        check(refills_while_out > 0, "while rows were out the refill kept going, which is what recovered residency");
+        check(committed > 0 && staged > 0, "and trading resumed as soon as the arena was mapped whole again");
+        std::printf("l2_table_guard_test desk: rounds=%lld committed=%lld requeued=%lld staged=%lld filled=%lld\n",
+                    rounds, committed, requeued, staged, filled);
+    }
+
+    // ---- 12. the card's own refusals, and the address a null test cannot see ----------------------
+    {
+        // k_cache_copy (kernels.cu:1920-1925) and its deferred twin on b.st_tail (kernels.cu:2000-2005) read the
+        // page-locked pair an ENTIRE WINDOW after cache_plan checked it (moe.cuh:112), and k_dmz_commit
+        // (kernels.cu:1958) with its twin (kernels.cu:2024) publishes the seat behind that copy. A dropped-host
+        // commit is the one place that pair changes owner mid-window. The desk runs both answers: with the launch
+        // asking pair_live() first, and without it.
+        auto copy_then_publish = [](Card& c, int i, int seat, const char* pair_gu, const char* pair_dn, bool guarded,
+                                    bool* touched, bool* claimed) {
+            *touched = false;
+            *claimed = false;
+            if (guarded && !q2::pair_live(pair_gu, pair_dn)) return;   // the copy skips, and so does the publish
+            *touched = true;
+            device_promote(c, i, seat);
+            *claimed = true;
+        };
+
+        Card c;
+        lay_out_full(c);
+        int seat = -1;
+        for (int j = 0; j < kNexp && seat < 0; ++j)
+            if (c.slot_of[j] >= 0 && j % 4 != 0) {
+                seat = c.slot_of[j];
+                device_park(c, j);
+            }
+        check(seat >= 0, "the desk has one unclaimed seat to hand a newcomer");
+        const int incomer = kNexp - 1;   // pool 0, no seat: the parked row a refill or a trade is promoting
+        check(c.slot_of[incomer] < 0 && c.pool_of(incomer) == c.pool_of(0), "and the newcomer belongs to that pool");
+
+        // (a) the pair a dropped-host commit has already turned into nothing
+        bool touched = false, claimed = false;
+        copy_then_publish(c, incomer, seat, nullptr, nullptr, true, &touched, &claimed);
+        check(!touched && !claimed, "the guarded launch never reads a pair that went away");
+        check(c.slot_of[incomer] < 0, "and it leaves the seat unclaimed rather than naming bytes nobody copied");
+        long long healed = 0, unnameable = 0;
+        int worst = 0;
+        run_guard(c, healed, unnameable, worst);
+        check(healed == 0 && unnameable == 0, "so the table guard has nothing to repair behind the refusal");
+        check(invariant_holds(c), "and the hole it leaves is first-tier room, not a fault");
+
+        Card b;
+        lay_out_full(b);
+        copy_then_publish(b, incomer, seat, nullptr, nullptr, false, &touched, &claimed);
+        check(touched && claimed, "the launch that never asks would have read page zero and claimed the seat");
+        healed = unnameable = 0;
+        worst = 0;
+        run_guard(b, healed, unnameable, worst);
+        check(healed == 0 && unnameable == 0, "and the pair rule alone cannot see that the row was never filled");
+        check(b.slot_of[incomer] == seat, "so the run would answer from bytes no copy ever wrote");
+
+        // (b) the address the field actually died on: NOT null, and gone anyway. A null test hands it straight to
+        //     the copy; only the ranges the card can still vouch for call it dead.
+        Card d;
+        lay_out_full(d);
+        std::vector<char> handed_back(96, 0);
+        for (int j = 0; j < kNexp; ++j)
+            if (d.slot_of[j] >= 0 && j % 4 != 0) device_park(d, j);
+        const int stale = kNexp - 1;
+        d.ep_gu[stale] = handed_back.data();
+        d.ep_dn[stale] = handed_back.data() + 32;
+        const q2::ReadRanges live = live_of(d, handed_back.data(), handed_back.size(), true);
+        check(q2::pair_live(d.ep_gu[stale], d.ep_dn[stale]), "a dropped block leaves a NON-null address to read");
+        check(!live.covers(d.ep_gu[stale]), "and the card's own ranges are the only thing that calls it gone");
+        const char* wg = nullptr;
+        const char* wd = nullptr;
+        check(guard_one(d, live, stale, &wg, &wd) == 4, "the pair bar answers with the host pair, both halves");
+        d.give_back(stale);
+        check(guard_one(d, live, stale, &wg, &wd) == 4, "and still answers when the hand-back left no host pair");
     }
 
     if (fails == 0)

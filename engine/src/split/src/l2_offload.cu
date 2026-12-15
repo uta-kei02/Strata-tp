@@ -445,6 +445,11 @@ struct St {
     bool off_forever = false;
     bool prefill = false;
     bool do_verify = false;
+    // Whether a trade waits for the cards to stand still before it moves a page-locked row. The two waits at
+    // the head of commit() count the tier's and the host workers' own queues; neither knows that a card is
+    // still inside a window's deferred L1 copies, and this policy has no handle on a card's streams. FNX_L2_2Q_QUIESCE=0
+    // takes the wait back out.
+    bool do_quiesce = true;
     std::mutex mu;
     int k = 0;
     size_t frame_bytes = 0;
@@ -688,8 +693,8 @@ void audit_tables(Model& m, Ctx& c, St& g, bool baseline) {
 // all (moe_w.cuh:9), so a slot that names no bytes is a warp faulting on page zero - on 2080 Ti that is Xid 13
 // "Out Of Range Address", and it surfaces as "sfnx: failed: window sync: an illegal memory access".
 //
-// The pair moves on both sides at once: the card promotes and demotes mid-window (k_dmz_commit, kernels.cu:1945-1947
-// and k_dmz_commit_tail, kernels.cu:2002-2004; cache_plan's own demote, moe.cuh:156-157), while commit() step (3)
+// The pair moves on both sides at once: the card promotes and demotes mid-window (k_dmz_commit, kernels.cu:1959-1963
+// and k_dmz_commit_tail, kernels.cu:2025-2029; cache_plan's own demote, moe.cuh:156-157), while commit() step (3)
 // publishes "this expert now follows the page-locked row" from g.slot[], a mirror of the slot table read at the head
 // of the boundary. When the card moved a slot in between, that mirror is the only authority the publish reads, and
 // it can name an expert a slot while writing nulls over the row it owns.
@@ -1049,6 +1054,7 @@ void do_arm(Model& m) {
         if (g.k > kMaxFrames) g.k = kMaxFrames;
         if (g.k < 1) g.k = 1;
         g.do_verify = verify() != 0;
+        g.do_quiesce = env_int("FNX_L2_2Q_QUIESCE", 1) != 0;
     }
 
     if (!bad) {
@@ -1514,6 +1520,36 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
         vus += seconds_since(tv0) * 1000000.0;
     }
 
+    // ---- (1c) the cards stand still, before any of this trade moves. The two waits at the head of commit()
+    //      (dec::quiescent(), l2_dec.cu:752 and dec::host_idle(), :946) are counters over the tier worker's and the
+    //      host workers' own queues: neither of them knows that a card is still inside a window's deferred L1
+    //      copies, and this policy has no way to reach a card's streams - b.st and b.st_tail live in CardBuf
+    //      (engine_impl.hpp:31 and :33), on the far side of the engine. Those copies read the page-locked pair
+    //      (kernels.cu:1920-1925, kernels.cu:2000-2005), and a dropped-host commit is the one place that pair
+    //      changes owner: step (3) writes nullptr or a new row over it and step (9) lends the vacated row to the
+    //      next pick. Both 2080 Ti faulting at one address under "window sync" is what that looked like in the
+    //      field. The wait is coarse and it is nearly free: the boundary runs right after every card's stream
+    //      synchronized (engine_common.cu:900-903, the call at :943), and the rows_out gate in boundary() keeps it
+    //      off the rounds a bank hand-back is still crossing. FNX_L2_2Q_QUIESCE=0 takes it back out; the time is
+    //      measured into vus so commit_us keeps meaning the trade's own cost.
+    if (ok && c.dropped && g.do_quiesce) {
+        const std::chrono::steady_clock::time_point tq0 = std::chrono::steady_clock::now();
+        for (int t = 0; t < NCARD && ok; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            OnDevice on_card(cw.dev);
+            if (!on_card.ok) {
+                ok = false;
+                break;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+                why = "a card would not stop reading while a trade took its page-locked row";
+            }
+        }
+        vus += seconds_since(tq0) * 1000000.0;
+    }
+
     // ---- (2) the arena rows. One stream, one wait: the bytes land while nobody is allowed to read them.
     for (size_t i = 0; i < mv.size() && ok; ++i) {
         if (!mv[i].go) continue;
@@ -1596,7 +1632,7 @@ void commit(Model& m, Ctx& c, St& g, std::vector<Pair>& todo) {
     std::vector<unsigned char> wput(go.size() * (size_t) NCARD * 8, 0);
     // Which expert follows the page-locked row is a question about the FIRST-TIER SLOT, and the slot belongs to the
     // card. g.slot[] is the mirror read at the head of this boundary; the card promotes and demotes through the
-    // window on its own (k_dmz_commit, kernels.cu:1945-1947, k_dmz_commit_tail, kernels.cu:2002-2004, and
+    // window on its own (k_dmz_commit, kernels.cu:1959-1963, k_dmz_commit_tail, kernels.cu:2025-2029, and
     // cache_plan's demote at moe.cuh:155-157), so an expert can hold a slot the mirror never saw. Publish a null
     // pair over that slot and the next warp reads w.ep[e] with no null check at all (moe_w.cuh:9) - which on a
     // 2080 Ti is Xid 13 "Out Of Range Address" under "window sync". So ask the card the two questions this commit
@@ -2044,12 +2080,14 @@ void boundary(Model& m) {
     St& g = qs();
     if (!g.ready.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g.mu);
-    // A bank lease is the only thing that stops this policy now. A lease rewrites the bank table - the first
-    // cuMemUnmap can land while a commit is halfway through a pair - so trading inside one is the corruption case.
-    // A bank that is merely out is not: a parked row's entry already reads -1, a resident row always sits inside a
-    // resident bank (a bank goes down only once every row crossing it has been parked), and commit() asks the ledger
-    // about the seat before a byte moves. So the tier keeps trading - and keeps filling the seats a hand-back left
-    // empty - through the hours a borrower holds part of the card, instead of going quiet for all of them.
+    // A bank lease stops this boundary outright: a lease rewrites the bank table - the first cuMemUnmap can land
+    // while a commit is halfway through a pair - so trading inside one is the corruption case. Rows that are merely
+    // out are the sharper half of the same story, and they are gated below rather than here: while a demote is still
+    // parking rows, or an empty promote is still handing mapped seats back unclaimed, the cards keep answering from
+    // the tables a commit is about to rewrite, and the page-locked row a commit hands back is a row a card may still
+    // be reading (k_cache_copy, kernels.cu:1920-1925, and its deferred twin on b.st_tail, kernels.cu:2000-2005).
+    // Filling those seats goes on either way, because refilling is the part a borrower left behind and it moves no
+    // expert's numbers.
     if (!g.ready.load(std::memory_order_seq_cst) || g.prefill || g.off_forever ||
         banks_lease.load(std::memory_order_acquire) > 0) return;
     Ctx& c = shared();
@@ -2069,8 +2107,22 @@ void boundary(Model& m) {
         turn_off(g, why);
         return;
     }
+    // Trading stops while part of the arena is out. A trade moves a resident expert's bytes out into page-locked RAM
+    // and pulls a newcomer in, and both halves of it end somewhere a card is looking: step (3) publishes the four
+    // numbers over the moved rows, and step (9) hands the newcomer's page-locked row back to the ledger, where the
+    // next pick lends it out again. None of that is safe while a demote is still parking rows or an empty promote is
+    // still leaving seats mapped and unclaimed, because the copy that reads a page-locked row runs on the card's own
+    // streams (b.st, and b.st_tail for the deferred half) and the boundary has no way to wait for those from here.
+    // requeue() is what the core's own "the cards are still busy" answer is (l2_q2_core.hpp:284-292), so a due pair
+    // loses nothing by waiting one more boundary; the claims on its seat and its newcomer stay exactly as they were.
+    const long long lease_now = banks_lease.load(std::memory_order_acquire);   // a lease may have been taken since the gate
+    const bool trade = trade_allowed(banks::rows_out(), lease_now);
+    const bool fill = refill_allowed(banks::rows_out(), lease_now);
     const long long committed_before = g.diag.committed;
-    if (!todo.empty()) commit(m, c, g, todo);
+    if (!todo.empty()) {
+        if (trade) commit(m, c, g, todo);
+        else for (const Pair& p : todo) g.core.requeue(p, (int) g.round);
+    }
 
     // the window's observations, against the placement as it stands now: an expert a card picked out of the arena is
     // not a candidate, and one that fell to the host (or to a first-tier slot) is counted the way the dry-run counts
@@ -2087,8 +2139,10 @@ void boundary(Model& m) {
     // and it must not be a bulk restore either, so the rows walk back in on the tier's own schedule, hottest first,
     // a bounded handful per boundary. With nothing parked this answers 0 at its first branch: a run that never
     // demoted pays one atomic read and changes nothing at all.
+    // refill_allowed() is the question the refill asks: a lease closes it with the rest of the round, rows that
+    // are merely out do not - those empty seats are what the refill exists for.
     long long filled = 0;
-    if (banks::rows_out() > 0) {
+    if (fill && banks::rows_out() > 0) {
         static const long long rows_cap = refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
         static const long long mib_cap = refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
         if (rows_cap > 0 && mib_cap > 0) filled = banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
@@ -2110,7 +2164,7 @@ void boundary(Model& m) {
     // is worth more than the swap: fill it, and take the trade next round. The order is self-limiting, not a stall -
     // a refill that lands nothing (no RAM ready, a lease crossing, the cap reached) reports 0 and trading resumes,
     // and once the seats are gone seats_free() says so and nothing is held back any more.
-    if (room > 0 && !(filled > 0 && banks::seats_free() > 0)) {
+    if (room > 0 && trade && !(filled > 0 && banks::seats_free() > 0)) {
         std::vector<Pair> pick;
         g.core.select((int) g.round, c.at.data(), g.cls.data(), g.l1.data(), room,
                       g.scan_n ? g.scan.data() : nullptr, g.scan_n, pick, banks::parked_bits(),
@@ -3028,7 +3082,7 @@ void drop_host(Model& m)
             // card's own host side will hold, and they go in only once the first four have landed
             std::vector<const char*> row_gu(NEXP), row_dn(NEXP), row_hgu(NEXP), row_hdn(NEXP);
             std::vector<char*> row_cg(NEXP), row_cd(NEXP);
-            // The seat a slot names, derived the way the swap kernels derive it (kernels.cu:1929) and the table
+            // The seat a slot names, derived the way the swap kernels derive it (kernels.cu:1938) and the table
             // guard repeats it (l2_table_guard.hpp): a pool owns the half-open range [s0, s0 + n) of the slot
             // numbers, and row s starts (s - s0) * slot_bytes into it with dn_off before the down slice. This card's
             // pools only - a row of bytes belongs to one device, so another card's seat is not an address this card
