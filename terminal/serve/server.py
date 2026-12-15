@@ -7851,6 +7851,7 @@ def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, si
 
 
 JIT_TAP_PROBE_S, JIT_SEED_ASK_S = 45.0, 8.0          # the two asks a synthesis turn may make of the text engine
+JIT_TAP_NONCE = "u7k2"                                # cache-breaking prefix for the tap retry (deterministic)
 
 
 def jit_ask_wait(gen, key: str, fallback: float) -> float:
@@ -7879,32 +7880,40 @@ def jit_tap_probe(svc: Service, checkpoint: str, words: str, tap_dir: str, cold:
     hooks = getattr(eng, "tap_hooks", None)
     if hooks is None:
         return None, None
-    rows: list = []
+    def one_attempt(body: dict) -> tuple:
+        """Single tap attempt: run body through the engine with tap hooks, return (pre, post) or (None, None)."""
+        rows: list = []
 
-    def hook(line: str) -> None:
-        row = images_api.tap_row(line, tap_dir)
-        if row is not None:
-            rows.append(row)
+        def hook(line: str) -> None:
+            row = images_api.tap_row(line, tap_dir)
+            if row is not None:
+                rows.append(row)
 
-    cancel = threading.Event()
-    cancel._strata_tap, cancel._strata_cold, cancel._strata_taplayer = str(tap_dir), int(cold), taplayer
-    hooks.append(hook)
+        cancel = threading.Event()
+        cancel._strata_tap, cancel._strata_cold, cancel._strata_taplayer = str(tap_dir), int(cold), taplayer
+        hooks.append(hook)
 
-    def ask() -> None:
-        with contextlib.suppress(Exception):
-            side_generation(svc, images_api.jit_probe_body(svc.model, words), cancel)
+        def ask() -> None:
+            with contextlib.suppress(Exception):
+                side_generation(svc, body, cancel)
 
-    worker = threading.Thread(target=ask, name="xmoe-jit-probe", daemon=True)
-    try:
-        worker.start()
-        worker.join(timeout=jit_ask_wait(svc.images, "tap_wait_s", JIT_TAP_PROBE_S))
-    finally:
-        with contextlib.suppress(ValueError):
-            hooks.remove(hook)
-        if worker.is_alive():
-            cancel.set()                              # the cap ran out: stop the ask, do not let it answer forever
-    pre = next((r for r in reversed(rows) if r.get("kind") == "pre"), None)
-    post = next((r for r in reversed(rows) if r.get("kind") == "post"), None)
+        worker = threading.Thread(target=ask, name="xmoe-jit-probe", daemon=True)
+        try:
+            worker.start()
+            worker.join(timeout=jit_ask_wait(svc.images, "tap_wait_s", JIT_TAP_PROBE_S))
+        finally:
+            with contextlib.suppress(ValueError):
+                hooks.remove(hook)
+            if worker.is_alive():
+                cancel.set()                          # the cap ran out: stop the ask
+        pre = next((r for r in reversed(rows) if r.get("kind") == "pre"), None)
+        post = next((r for r in reversed(rows) if r.get("kind") == "post"), None)
+        return pre, post
+
+    pre, post = one_attempt(images_api.jit_probe_body(svc.model, words))
+    if pre is None:
+        print("[strata] synthesis: the tap caught no rows; retrying with a cache-breaking nonce", flush=True)
+        pre, post = one_attempt(images_api.jit_probe_body(svc.model, words, JIT_TAP_NONCE))
     if pre is None:
         print(f"[strata] synthesis: the tap caught nothing for {checkpoint}; the prompt reused its whole cache, "
               "so there are no rows to grow from", flush=True)

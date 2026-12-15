@@ -3567,11 +3567,15 @@ def jit_seeds(gen: ImageGen, cfg: dict, s: dict) -> list:
     return seeds
 
 
-def jit_probe_body(model, words: str) -> dict:
+def jit_probe_body(model, words: str, nonce: str = "") -> dict:
     """A chat request whose only purpose is to leave a tap behind: one token of answer, the picture's own words as
-    the prompt.  The ask rides through the very same request line, so tap= goes with it and the rows are real."""
+    the prompt.  The ask rides through the very same request line, so tap= goes with it and the rows are real.
+    A nonce prepended to the words forces extra prefill rows when the prompt would otherwise reuse its whole cache."""
+    content = str(words or "a picture")
+    if nonce:
+        content = nonce + " " + content
     return {"model": model or MODEL_NAME,
-            "messages": [{"role": "user", "content": str(words or "a picture")}],
+            "messages": [{"role": "user", "content": content}],
             "max_tokens": 1, "temperature": 0.0, "stream": False}
 
 
