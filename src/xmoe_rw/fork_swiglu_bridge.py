@@ -319,7 +319,7 @@ def block_output_basis(
         padded = torch.zeros(
             (flat_total, keep), dtype=torch.float32, device=scaled_targets.device
         )
-        padded[start:stop] = piece[: stop - start]
+        padded[start:stop, :keep] = piece[:, :keep]
         columns.append(padded)
     if not columns:
         return torch.zeros((flat_total, 0), dtype=torch.float32)

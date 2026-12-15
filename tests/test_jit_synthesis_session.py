@@ -376,6 +376,18 @@ class StageFlowTest(JitSessionTestCase):
                 seed=17,
             )
 
+        # A chapter may only drop CLIP over a clone that was actually taught.
+        # The 07:52 box forced the shortcut onto a blank bank, drew two chapters
+        # from one fixed vector and wrote the blanks back over the learned file,
+        # so a "known scene" here is now a scene this state dir has paid for.
+        taught = JitSynthesisSession(
+            config(tmp), teacher_factory=factory, unet_loader=tiny_unet_loader
+        )
+        taught.start_pre_evolve(tap(16), "a red fox at dusk", threaded=False)
+        taught.finish_evolve(tap(6, seed=9), "a red fox at dusk")
+        taught_calls = len(calls)
+        self.assertGreater(taught_calls, 0, msg="the teacher never opened to teach")
+
         session = JitSynthesisSession(
             config(tmp), teacher_factory=factory, unet_loader=tiny_unet_loader
         )
@@ -386,18 +398,18 @@ class StageFlowTest(JitSessionTestCase):
         self.assertTrue(bool(row["clip_skipped"]))
         self.assertFalse(bool(row["clip_loaded"]))
         self.assertEqual(0.0, float(row["teacher_blend"]))
-        self.assertEqual(0, len(calls))
+        self.assertEqual(taught_calls, len(calls))
         self.assertEqual("pre_done", row["state"])
 
         row = session.finish_evolve(tap(6, seed=9), "a red fox at dusk")
         self.assertEqual("finished", row["state"])
         self.assertEqual(0, int(row["stage_a2_steps"]))
         self.assertEqual(0.0, float(row["teacher_blend"]))
-        self.assertEqual(0, len(calls))
+        self.assertEqual(taught_calls, len(calls))
 
         row = session.render(out_png=str(tmp / "direct.png"))
         self.assertTrue(bool(row["png"]["ok"]), msg=str(row["png"]))
-        self.assertEqual(0, len(calls))
+        self.assertEqual(taught_calls, len(calls))
         self.assertFalse(bool(row["teacher_open"]))
         self.assertEqual(0, int(row["render"]["clip_tensors_read_in_stage_b"]))
         self.assertEqual(0.0, float(row["render"]["teacher_blend"]))

@@ -78,7 +78,15 @@ from .cold_clone_rw import (
     sequence_shapes,
 )
 from .fork_swiglu_bridge import BRIDGE_KIND as FORK_BRIDGE_KIND
+from .fork_swiglu_bridge import DEFAULT_RIDGE_LAMBDA_GRID
+from .fork_swiglu_bridge import RESIDUAL_MLP
+from .fork_swiglu_bridge import RESIDUAL_SWIGLU
 from .fork_swiglu_bridge import feature_rows as cond_bridge_feature_rows
+from .fork_swiglu_bridge import block_output_basis as cond_bridge_block_basis
+from .fork_swiglu_bridge import column_scale as cond_bridge_column_scale
+from .fork_swiglu_bridge import half_cosines as cond_bridge_half_cosines
+from .fork_swiglu_bridge import ridge_dual_solve as cond_bridge_ridge_solve
+from .fork_swiglu_bridge import standardize as cond_bridge_standardize
 from .interface_lora import SDXL_COND_BRIDGE
 from .jit_replay import (
     DEFAULT_CAPACITY,
@@ -469,6 +477,38 @@ DEFAULT_DELTA_GATE_COS = BLEND_LOW_COS
 #: call it a style; the collapse only shows up against a prompt it has never seen.
 TEACHER_SAMPLE_MIN_ENV = "XMOE_RW_TEACHER_SAMPLE_MIN"
 DEFAULT_TEACHER_SAMPLE_MIN = 4
+#: Whether a graduation may trust a number measured on the very scenes the solve
+#: was fitted on.  A closed-form ridge over a handful of rows is the easiest
+#: overfit in this pipeline: the 07:52 box fitted twelve scenes into a rank-
+#: limited answer span, read ``delta_cos_cond`` 0.999977 back off its own rows,
+#: promoted the fork at step eight and drew the next chapter at 0.437.  So
+#: graduation refits on the scenes it set aside and reads *that* instead, and the
+#: in-sample number stays where it belongs -- in the progress row.
+GENERALISATION_GATE_ENV = "XMOE_RW_GENERALISATION_GATE"
+#: How many of the distinct scenes a solve saw are held back from it.  One row in
+#: four is the smallest slice that still leaves a twelve-scene replay nine rows to
+#: fit on, and the split is by index rather than by chance so the same ledger
+#: always produces the same held-out score.
+DEFAULT_GENERALISATION_HOLDOUT = 0.25
+#: Every tensor of a fork bridge that can carry an answer: the amplitude the
+#: encoder pays for every prompt, the directions the answers span, the
+#: coefficients that walk them, and the one layer of the residual branch that was
+#: zeroed at build time.  All of them start at exactly zero, so a clone where all
+#: of them are *still* zero answers every tap with nothing at all -- and that is
+#: the state a ``direct_clip_free`` turn must never be allowed to draw from.
+BRIDGE_ANSWER_KEYS: "tuple[str, ...]" = (
+    "anchor_cond",
+    "anchor_pooled",
+    "ridge_coef",
+    "ridge_answer_mean",
+    "out_basis",
+)
+#: Which leg of a residual block closes it, by block shape rather than by name:
+#: the SwiGLU block carries its width on the gate, the plain MLP on its up leg.
+BRIDGE_RESIDUAL_CLOSING: "dict[str, str]" = {
+    RESIDUAL_MLP: "residual.up",
+    RESIDUAL_SWIGLU: "residual.down",
+}
 #: How loudly the position / feature-block balance term speaks.  A row-mean MSE
 #: lets one position -- the BOS row -- take most of the squared error, and one half
 #: of the feature axis take most of the rest, so a bridge can clear a 0.78 cosine
@@ -1028,6 +1068,207 @@ def think_distill_loss(
         "loss": loss_mse + cos_loss,
         "loss_mse": loss_mse,
         "cos": float(sims.mean().detach().item()),
+    }
+
+
+def _shown(value: Any, *, digits: int = 4) -> str:
+    """A number for a note, or the plain word that says it was never measured."""
+    number = _finite_or_none(value)
+    if number is None:
+        return "unmeasured"
+    return f"{number:.{max(0, int(digits))}f}"
+
+
+def bridge_carries_an_answer(bridge: Any) -> bool:
+    """False only when every tensor that could answer a tap is still exactly zero.
+
+    This is the question a ``direct_clip_free`` turn has to be able to ask: it
+    opens no encoder, so it cannot measure what it is about to draw, and the
+    07:52 box drew two chapters off a rebuilt clone whose answer tensors were all
+    still zero -- the same picture twice, one byte apart from itself.  ``solved``
+    is a different question: a teacher that never reads the tap leaves a learned
+    basis with no coefficients to drive it, and that clone was still taught
+    something, so its turn keeps the shortcut it always had.
+    """
+    try:
+        state = bridge.state_dict()
+    except (AttributeError, RuntimeError, TypeError):
+        return True
+    closing = BRIDGE_RESIDUAL_CLOSING.get(str(getattr(bridge, "residual_kind", "")))
+    names = list(BRIDGE_ANSWER_KEYS)
+    if closing:
+        names.append(closing + ".weight")
+        names.append(closing + ".bias")
+    for name in names:
+        tensor = state.get(name)
+        if tensor is None:
+            continue
+        try:
+            energy = float(tensor.detach().abs().amax())
+        except (RuntimeError, ValueError, TypeError):
+            continue
+        if energy > 0.0:
+            return True
+    return False
+
+
+def closed_form_generalisation(
+    features: torch.Tensor,
+    answers: torch.Tensor,
+    *,
+    cond_width: int,
+    output_rank: int,
+    holdout: Any = DEFAULT_GENERALISATION_HOLDOUT,
+    lambdas: "Sequence[float] | None" = None,
+) -> dict[str, Any]:
+    """Refit the closed form on some scenes and score it on the ones it did not see.
+
+    A dual ridge over a dozen scenes answers *its own* rows almost for free: the
+    answer span is rank-limited, the design is centred, and the intercept carries
+    whatever every prompt shares, so an in-sample ``delta_cos_cond`` of 0.999977
+    only proves the solve remembered twelve rows.  The 07:52 box graduated a fork
+    on exactly that number -- twelve scenes, eight steps -- and the next chapter
+    scored the same scene at 0.437, so a gate that reads a fitted number is a gate
+    that opens on memorisation.  This asks the one question a solve cannot answer
+    about itself: what does it say about a scene it was never shown?
+
+    ``features`` is ``[N, feature_count]`` and ``answers`` is ``[N, flat_width]``
+    holding the *difference from the empty condition* -- the same rows, with the
+    same subtraction, that ``fit_closed_form`` is handed.  Rows are split by index
+    and never by chance, so one ledger always yields one score.  The fit is the
+    arithmetic of ``fit_closed_form`` (centred design, one scale per answer column,
+    a per-half output basis, a lambda picked by leave-one-out) run on the kept rows
+    alone, and the score is that refit read against the held rows: a rank-limited
+    basis that caught the picture keeps its cosine, and a solve that only caught
+    the shared constant falls to whatever a stranger is worth.
+
+    Fewer than three scenes means there is nothing to hold out; every score then
+    comes back ``None`` with a reason, so a small state keeps the decision it used
+    to make instead of being refused by arithmetic.
+    """
+    unmeasured: dict[str, Any] = {
+        "delta_cos_cond": None,
+        "delta_cos_pooled": None,
+        "delta_rel_mse_cond": None,
+        "seen_cos_cond": None,
+        "seen_cos_pooled": None,
+        "rows": 0,
+        "fitted_rows": 0,
+        "held_rows": 0,
+        "lambda": None,
+        "loo_relative_error": None,
+        "reason": "",
+    }
+    feats = features.detach().to(torch.float32)
+    tgts = answers.detach().to(torch.float32)
+    if int(feats.dim()) != 2 or int(tgts.dim()) != 2:
+        return dict(unmeasured, reason="rows must be matrices")
+    rows = int(feats.shape[0])
+    if rows < 1 or rows != int(tgts.shape[0]):
+        return dict(unmeasured, rows=rows, reason="feature and answer counts disagree")
+    if int(feats.shape[1]) < 1 or int(tgts.shape[1]) < 1:
+        return dict(unmeasured, rows=rows, reason="there is nothing to follow")
+    if not bool(torch.isfinite(feats).all()) or not bool(torch.isfinite(tgts).all()):
+        return dict(unmeasured, rows=rows, reason="a row is not finite")
+    share = _finite_or_none(holdout)
+    if share is None or not (0.0 < share < 1.0):
+        share = float(DEFAULT_GENERALISATION_HOLDOUT)
+    ceiling = max(2, int(round(1.0 / share)))
+    held = [index for index in range(rows) if (index + 1) % ceiling == 0]
+    if not held:
+        held = [rows - 1]
+    picked = set(held)
+    kept = [index for index in range(rows) if index not in picked]
+    if rows < 3 or len(kept) < 2:
+        return dict(
+            unmeasured,
+            rows=rows,
+            fitted_rows=len(kept),
+            held_rows=len(held),
+            reason="too few distinct scenes to hold one out",
+        )
+    train_features, train_answers = feats[kept], tgts[kept]
+    mean, inv_scale, design = cond_bridge_standardize(train_features)
+    if not bool(design.any()):
+        return dict(
+            unmeasured,
+            rows=rows,
+            fitted_rows=len(kept),
+            held_rows=len(held),
+            reason="the fitted scenes do not differ",
+        )
+    scale = cond_bridge_column_scale(train_answers)
+    scaled = train_answers / scale
+    rank = max(1, int(output_rank))
+    basis = cond_bridge_block_basis(scaled, int(cond_width), rank)
+    width = min(int(basis.shape[1]), rank)
+    basis = basis[:, :width]
+    if width < 1:
+        return dict(
+            unmeasured,
+            rows=rows,
+            fitted_rows=len(kept),
+            held_rows=len(held),
+            reason="the answers have no direction",
+        )
+    answer_rows = scaled @ basis
+    mean_answer = answer_rows.mean(dim=0, keepdim=True)
+    grid = tuple(DEFAULT_RIDGE_LAMBDA_GRID) if lambdas is None else tuple(lambdas)
+    solved = cond_bridge_ridge_solve(design, answer_rows - mean_answer, grid)
+    coef = solved["coef"]
+    scale_row = scale.reshape(1, -1)
+    gram = design @ design.transpose(0, 1)
+
+    def restated(rows_like: torch.Tensor) -> torch.Tensor:
+        """A row read against the fitted scenes, in the teacher's own units.
+
+        The bridge answers a tap the same way (``fork_swiglu_bridge.kernel``
+        then ``delta_parts``): a row becomes its inner products with the
+        *fitted* design, and the closed form reads those products.  A held
+        scene is therefore not a dual row -- it is a stranger, and it has to be
+        read through the fitted rows exactly as a live tap is.
+        """
+        return (rows_like @ coef + mean_answer) @ basis.transpose(0, 1) * scale_row
+
+    stranger = (feats[held] - mean) * inv_scale
+    unseen = restated(stranger @ design.transpose(0, 1))
+    seen = restated(gram)
+    held_answers = tgts[held]
+    delta_cos_cond, delta_cos_pooled = cond_bridge_half_cosines(
+        unseen, held_answers, int(cond_width)
+    )
+    seen_cos_cond, seen_cos_pooled = cond_bridge_half_cosines(
+        seen, train_answers, int(cond_width)
+    )
+    edge = max(0, min(int(cond_width), int(tgts.shape[1])))
+    rel_mse: float | None = None
+    if edge > 0:
+        rel_mse = float(
+            _scale_free_mse(
+                unseen[:, :edge],
+                held_answers[:, :edge],
+                floor_ref=held_answers[:, :edge],
+            )
+            .detach()
+            .item()
+        )
+    return {
+        #: the number the gate reads: this solve, refit without these scenes,
+        #  answering scenes it has never been asked about
+        "delta_cos_cond": _finite_or_none(delta_cos_cond),
+        "delta_cos_pooled": _finite_or_none(delta_cos_pooled),
+        "delta_rel_mse_cond": _finite_or_none(rel_mse),
+        #: the same solve read back on the rows it *was* fitted on, for the note
+        "seen_cos_cond": _finite_or_none(seen_cos_cond),
+        "seen_cos_pooled": _finite_or_none(seen_cos_pooled),
+        "rows": int(rows),
+        "fitted_rows": int(len(kept)),
+        "held_rows": int(len(held)),
+        "lambda": _finite_or_none(solved.get("lambda")),
+        #: the dual solve's own leave-one-out score, in units of a normalised
+        #  answer: a second, independent reading of the same overfit
+        "loo_relative_error": _finite_or_none(solved.get("loo_error")),
+        "reason": "" if not bool(solved.get("degenerate")) else "degenerate solve",
     }
 
 
@@ -2017,6 +2258,7 @@ _CONFIG_KINDS: dict[str, str] = {
     "promote_mode": "str",
     "delta_gate_cos": "float?",
     "teacher_sample_min": "int?",
+    "generalisation_gate": "bool?",
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
     "uncond_empty_baseline": "bool?",
@@ -2177,6 +2419,12 @@ class JitSynthesisConfig:
     #: constant the renderer was never trained to subtract, and the burn-in behind
     #: that constant decided it.  It stays a measuring stick for distillation.
     uncond_empty_baseline: bool | None = None
+    #: Whether a graduation may only be trusted on a score measured on scenes the
+    #: solve never saw.  ``None`` asks :data:`GENERALISATION_GATE_ENV` and finally
+    #: means on: an in-sample ridge number is a memory test, not evidence, and the
+    #: 07:52 box promoted a fork on one.  Turning it off puts the old, much easier
+    #: bar back for anyone comparing the two on a real box.
+    generalisation_gate: bool | None = None
     #: Which conditioning backend a bank is built with: ``"fork_swiglu"`` (the
     #: closed-form ridge on the empty-condition difference plus a zero-init
     #: residual) or ``"perceiver"``.  Empty asks :data:`COND_BRIDGE_ENV` and
@@ -2515,6 +2763,19 @@ class JitSynthesisConfig:
         if self.uncond_empty_baseline is None:
             return _env_flag(UNCOND_EMPTY_BASELINE_ENV, False)
         return bool(self.uncond_empty_baseline)
+
+    def generalisation_gate_choice(self) -> bool:
+        """Whether a graduation has to survive a held-out scene to count.
+
+        ``None`` asks :data:`GENERALISATION_GATE_ENV` and finally means on.  A
+        state with fewer than three distinct scenes cannot be scored this way at
+        all, and :func:`closed_form_generalisation` says so rather than refusing;
+        so this switch only ever changes the judgement on a run that genuinely has
+        scenes to spare, which is exactly the run the collapse was measured on.
+        """
+        if self.generalisation_gate is None:
+            return _env_flag(GENERALISATION_GATE_ENV, True)
+        return bool(self.generalisation_gate)
 
     def cond_bridge_backend_choice(self) -> str:
         """Which conditioning bridge to build, as the kind its header will carry.
@@ -3354,6 +3615,13 @@ class JitSynthesisSession:
         self.core_dtype, self.core_dtype_selection = R.resolve_core_dtype(
             self.device, cfg.dtype
         )
+        #: whether this turn's clone came off the SSD rather than out of a
+        #: generator.  A ``direct_clip_free`` draw has no teacher to catch it, so
+        #: it is the one mode that must never start from a blank bank -- and the
+        #: 07:52 box proved a blank bank really did answer for one, twice, with
+        #: byte-identical pictures.  Opening the bank is what decides this, so
+        #: the flag has to exist before that call rather than be reset after it.
+        self._bank_remembered = False
         #: one bank, one plane.  A bank handed in by a caller sits wherever its
         #: owner parked it, while every tensor this turn produces is asked for by
         #: ``_plane()`` -- so an injected bank is pulled onto the resolved device
@@ -3424,6 +3692,11 @@ class JitSynthesisSession:
         self._cond_bridge_prime: dict[str, str] = {}
         #: what the last closed-form solve answered, as bare numbers
         self._cond_bridge_solve: dict[str, Any] = {}
+        #: what the last held-out scoring said about this state's closed form, as
+        #: bare numbers.  Empty until a graduation is judged, and the reason a
+        #: ``gated_active`` claim in the fork ledger is no longer just the number
+        #: the solve read back off its own rows.
+        self._generalisation_report: dict[str, Any] = {}
         #: which branch the last stage B draw actually subtracted
         self.uncond_source = ""
         #: the empty-condition difference of the last probe that could measure one
@@ -3605,30 +3878,67 @@ class JitSynthesisSession:
                 self._note(f"saved RW bank unreadable, rebuilding: {exc}")
                 saved = None
             if saved is not None:
-                missing = [
-                    ColdSlot.from_any(slot).key
-                    for slot in slots
-                    if not saved.has_slot(slot)
-                ]
-                if missing:
+                asked = cfg.cond_bridge_backend_choice()
+                remembered = str(getattr(saved, "cond_bridge", "") or "")
+                if remembered != asked:
+                    # Two bridges answer through the same face but carry
+                    # different weights, so a saved bank cannot be bent into
+                    # the other backend -- it is rebuilt and the note says so.
                     self._note(
-                        "saved RW bank lacks " + ", ".join(missing) + "; rebuilding it"
+                        "saved RW bank answers with %s and this turn asked for "
+                        "%s; rebuilding it" % (remembered or "unknown", asked)
                     )
                 else:
-                    asked = cfg.cond_bridge_backend_choice()
-                    remembered = str(getattr(saved, "cond_bridge", "") or "")
-                    if remembered != asked:
-                        # Two bridges answer through the same face but carry
-                        # different weights, so a saved bank cannot be bent into
-                        # the other backend -- it is rebuilt and the note says so.
-                        self._note(
-                            "saved RW bank answers with %s and this turn asked for "
-                            "%s; rebuilding it" % (remembered or "unknown", asked)
-                        )
-                    else:
+                    missing = [
+                        ColdSlot.from_any(slot).key
+                        for slot in slots
+                        if not saved.has_slot(slot)
+                    ]
+                    if not missing:
+                        self._bank_remembered = True
                         return saved
+                    # The vessel hands out a different cold slot set per chapter,
+                    # and that used to be reason enough to throw the bank away:
+                    # the 07:52 box renamed L0/E13..E59 to L0/E86..E413, rebuilt a
+                    # brand-new blank clone, drew two chapters with it while the
+                    # teacher was off, and wrote the blanks back over the learned
+                    # file.  A row is addressed by *slot index*, not by name, so
+                    # the same weights fit a bank built for tonight's names --
+                    # which is exactly what a warmed fork already does through
+                    # ``apply_tensor_payload``.
+                    bank = self._fresh_bank(slots)
+                    try:
+                        counts = bank.apply_tensor_payload(saved.tensor_payload())
+                    except (ColdCloneError, RuntimeError) as exc:
+                        self._note(
+                            "saved RW weights do not fit this slot set, starting "
+                            f"blank: {type(exc).__name__}: {exc}"
+                        )
+                        return bank
+                    # Learning is measured in saved versions, and a rename is not
+                    # a restart: the ledger keeps counting from where it was.
+                    bank.bump_version(step=int(saved.rw_version))
+                    self._bank_remembered = True
+                    self._note(
+                        "saved RW bank lacks "
+                        + ", ".join(missing)
+                        + "; retargeted it onto this turn's slots instead of "
+                        "rebuilding it (%d anchor rows, %d interface rows, %d "
+                        "rows the new bank has no place for)"
+                        % (
+                            int(counts.get("anchor_rw") or 0),
+                            int(counts.get("iface") or 0),
+                            int(counts.get("ignored") or 0),
+                        )
+                    )
+                    return bank
+        return self._fresh_bank(slots)
+
+    def _fresh_bank(self, slots: "tuple[Any, ...] | list[Any]") -> ColdExpertCloneBank:
+        """Build an untrained bank for exactly these cold slots."""
+        cfg = self.config
         return ColdExpertCloneBank(
-            slots,
+            tuple(slots) or ((0, 0),),
             anchor_dim=cfg.anchor_dim,
             rank=cfg.rank,
             lora_rank=cfg.lora_rank,
@@ -3718,12 +4028,48 @@ class JitSynthesisSession:
             return {"anchor_rw": 0, "iface": 0, "router": 0, "ignored": 0}
         counts = self.bank.apply_tensor_payload(weights)
         self.fork_id = str(record.fork_id)
+        if any(int(value or 0) > 0 for value in counts.values()):
+            # A fork borrowed from the pool is remembered state by definition,
+            # even when this turn built the bank itself: what matters to the
+            # CLIP-free invariants below is that the clone was taught something.
+            self._bank_remembered = True
         return counts
 
     def _fork_is_gated(self) -> bool:
         """True when this turn's fork already proved it can draw without CLIP."""
         record = self.pool.get(self.fork_id) if self.fork_id else None
         return bool(record is not None and record.state == STATE_GATED_ACTIVE)
+
+    def _bank_is_blank(self) -> bool:
+        """True when this turn's clone has nothing on it to draw with.
+
+        A ``direct_clip_free`` turn opens no encoder, so it has no way to notice
+        that the clone in front of it is brand new: every tap gets the same fixed
+        vector, the ledger still says the scene is graduated, and the 07:52 box
+        drew two chapters that were one byte apart from each other.  The question
+        is asked of the answer-carrying tensors themselves, so a bank a *previous*
+        build already overwrote with blanks is caught too.  A Perceiver bank
+        answers through other weights entirely, and it is the answer this
+        pipeline shipped with for a year, so it is not called blank.
+        """
+        try:
+            bridge = self._fork_bridge(int(self.primary))
+        except (ColdCloneError, RuntimeError, TypeError, ValueError):
+            return False
+        if bridge is None:
+            return False
+        return not bridge_carries_an_answer(bridge)
+
+    def _may_write_the_bank_file(self) -> bool:
+        """Whether this turn holds weights worth putting on the SSD.
+
+        A CLIP-free turn teaches nothing, so its bank is either remembered state
+        or a blank sheet -- and the blank sheet used to be written back over the
+        learned file, which is how one bad rename cost every chapter after it.
+        """
+        if not (bool(self.clip_skipped) or str(self.mode) == MODE_DIRECT):
+            return True
+        return bool(self._bank_remembered)
 
     def _plane(self) -> tuple[torch.device, torch.dtype]:
         return self.bank.plane_device, self.bank.plane_dtype
@@ -4472,16 +4818,15 @@ class JitSynthesisSession:
             self.primary = int(self.bank.route(self.h_pre)["primary"])
             background = str(cfg.evolve_strategy) != STRATEGY_INLINE
             pool_ready = self._pool_ready()
-            if (
-                background
-                and pool_ready
-                and force_mode is None
-                and self.mode != MODE_DIRECT
-            ):
+            if background and pool_ready and force_mode is None:
                 # A fork that already cleared both cosines needs no teacher at
                 # all.  This is the second way into ``direct_clip_free``: the
                 # replay buffer may still call the scene new, but the pool
-                # remembers teaching this domain and graduating it.
+                # remembers teaching this domain and graduating it.  A turn the
+                # replay already called direct asks the same question, because
+                # the fork it needs to draw with is the one that earned the word
+                # -- an empty ``fork_id`` here is how a graduated scene ends up
+                # drawing from whatever the bank happened to be holding.
                 sim, gated = self._gated_match(remembered)
                 if gated is not None:
                     self._adopt_fork(gated)
@@ -4495,6 +4840,12 @@ class JitSynthesisSession:
                     )
         forced_encoder = bool(cfg.use_default_encoder_choice())
         if self.mode == MODE_DIRECT and not forced_encoder:
+            # Nothing will be encoded this turn, so whatever it draws with has to
+            # be picked up now: the cached ``""`` is the stick every later delta
+            # is measured against, and a blank clone is the one thing a turn with
+            # no teacher may never answer with.
+            self._empty_baseline_pair()
+            blank = self._bank_is_blank()
             remembered_delta = self._persisted_delta_cos()
             self.teacher_blend, self.blend_gate = blend_for_turn(
                 self.turn_index,
@@ -4509,7 +4860,29 @@ class JitSynthesisSession:
                 teacher_sample_min=cfg.teacher_sample_min_choice(),
             )
             verdict = dict(self.blend_gate.get("delta_gate") or {})
-            if bool(verdict.get("passed", True)) or force_mode is not None:
+            if blank:
+                # An untrained clone answers with the anchor alone, so a
+                # ``teacher_blend`` of 0.0 on top of it is not a CLIP-free draw
+                # but a fixed vector: the 07:52 box shipped two chapters of it
+                # under two different prompts, byte for byte the same picture.
+                verdict = {
+                    "delta_cos_cond": verdict.get("delta_cos_cond"),
+                    "delta_gate_cos": verdict.get("delta_gate_cos"),
+                    "distinct_prompts": verdict.get("distinct_prompts"),
+                    "teacher_sample_min": verdict.get("teacher_sample_min"),
+                    "trust": 0.0,
+                    "passed": False,
+                    "blank_bank": True,
+                    "reason": (
+                        "the RW bank this turn would draw with holds no learned "
+                        "conditioning, so dropping the teacher is refused"
+                    ),
+                }
+                self.blend_gate = dict(self.blend_gate)
+                self.blend_gate["delta_gate"] = verdict
+            if not blank and (
+                bool(verdict.get("passed", True)) or force_mode is not None
+            ):
                 self.clip_skipped = True
                 self.stage = STAGE_PRE_DONE
                 self._note(
@@ -4542,8 +4915,13 @@ class JitSynthesisSession:
                 f"{str(verdict.get('reason') or 'delta gate failed')}"
             )
             self._note(
-                "direct_clip_free refused: the remembered scoring only matches what "
-                "every prompt shares, so this turn teaches instead of drawing blind"
+                "direct_clip_free refused: %s, so this turn teaches instead of "
+                "drawing blind"
+                % (
+                    "this state's clone was never trained"
+                    if blank
+                    else "the remembered scoring only matches what every prompt shares"
+                )
             )
         if forced_encoder:
             # The flag reads inverted on purpose: asking for the default encoder
@@ -7278,6 +7656,15 @@ class JitSynthesisSession:
             # best it ever scored back on the bridge before the card goes home
             self._bg_anytime_cutoff(row, taught_for=taught_for)
             self._bg_close_card()
+            # Each chunk wrote the difference it measured on the scenes the closed
+            # form was fitted on -- the honest number for a progress row, and the
+            # one a memorising ridge is best at.  A refusal on unseen scenes
+            # followed by one more chunk therefore put the memorised 0.999977 back
+            # where the next chapter reads it, reopening the very shortcut the gate
+            # had just closed.  A walk the gate turned away therefore ends by
+            # writing its held-out score, so the ledger's last word is the one an
+            # unseen chapter can stand on.
+            self._remember_generalisation_in_ledger()
             # The walk's last chunk measured a difference the ledger file has not
             # seen yet: only a graduation or a following chunk writes it, so a walk
             # that ran out of clock on its best chunk left the next chapter reading
@@ -7287,6 +7674,25 @@ class JitSynthesisSession:
             row["recipe_sec"] = round(setup_sec, 6)
             if row.get("state") == "running":
                 row["state"] = "idle"
+
+    def _remember_generalisation_in_ledger(self) -> None:
+        """Give the held-out score the last word in the ledger, when there is one.
+
+        Graduation already writes the score it passed, so this only speaks for a
+        walk the gate turned away: its fork stays ``maturing``, the teacher stays
+        on the card, and the number the next chapter has to quote is the one
+        measured on scenes the solve was never shown.  A state with nothing to
+        say -- no closed form, no cached ``""``, or a walk that never reached the
+        gate -- leaves the ledger exactly where the walk left it.
+        """
+        report = dict(self._generalisation_report or {})
+        if report.get("delta_cos_cond") is None:
+            return
+        record = self.pool.get(str(self.fork_id)) if self.fork_id else None
+        if record is not None and str(record.state) == STATE_GATED_ACTIVE:
+            # a graduation already wrote this number, from this measurement
+            return
+        self._remember_delta(report)
 
     def _persist_delta_ledger(self) -> None:
         """Write the newest difference the learners measured, once per need.
@@ -7310,6 +7716,16 @@ class JitSynthesisSession:
     def _persist_background(self, chunk_steps: int) -> None:
         """Push the newest weights into both the bank file and the fork slot."""
         if self.bank_path is None or not self.config.persist:
+            return
+        if not self._may_write_the_bank_file():
+            # A walk that never taught anything must not become the file the next
+            # chapter trains from; the delta it measured still belongs in the
+            # ledger, because a measurement is not a weight.
+            self._note(
+                "background save of the RW bank skipped: this turn draws CLIP-free "
+                "from a bank it never trained"
+            )
+            self._persist_delta_ledger()
             return
         try:
             self.bank.save(self.bank_path)
@@ -7588,6 +8004,93 @@ class JitSynthesisSession:
             "quality": quality,
         }
 
+    def _generalisation_rows(self, ceiling: int) -> list[ScenePair]:
+        """The distinct scenes a solve may be scored on, this turn's lessons first.
+
+        Twelve draws of one chapter summary are one lesson, so holding one of them
+        out proves nothing about a stranger: rows are keyed by the sentence the
+        teacher was actually asked, and what is held out is therefore a *scene*.
+        The pairs this turn walked on come first because those are the rows a solve
+        was really fitted on; the ledger fills in whatever the turn has since let
+        go, and the ceiling is the bridge's own row count because that is how many
+        rows a solve can use at all.
+        """
+        limit = max(3, int(ceiling))
+        rows: list[ScenePair] = []
+        seen: set[str] = set()
+
+        def offer(pair: Any) -> None:
+            if len(rows) >= limit:
+                return
+            tap = getattr(pair, "tap", None)
+            cond = getattr(pair, "cond", None)
+            pooled = getattr(pair, "pooled", None)
+            if not isinstance(tap, torch.Tensor) or not isinstance(cond, torch.Tensor):
+                return
+            if not isinstance(pooled, torch.Tensor):
+                return
+            marker = " ".join(str(getattr(pair, "prompt", "") or "").split()).lower()
+            if not marker or marker in seen:
+                return
+            seen.add(marker)
+            rows.append(pair)
+
+        for source in (self._bg_pairs, self._pre_pairs):
+            for pair in source:
+                offer(pair)
+        for item in self.replay.all():
+            if len(rows) >= limit:
+                break
+            offer(
+                ScenePair(
+                    tap=item.hidden_pre,
+                    cond=item.target_prompt_embeds,
+                    pooled=item.target_pooled,
+                    prompt=str(getattr(item, "prompt", "") or ""),
+                )
+            )
+        return rows
+
+    def _generalisation_probe(self) -> dict[str, Any] | None:
+        """Refit the closed form without some scenes, then ask it about those scenes.
+
+        Only the closed form is asked.  Its residual starts at zero and is grown by
+        the walk, so a held-out score that mixed the two would credit the walk with
+        what the solve memorised and blame it the other way round; the walk keeps
+        its own per-chunk number, and this is the half that says whether any of it
+        travels.  A Perceiver bridge has no closed form to refit and a state with no
+        cached ``""`` has no difference to score, so both answer ``None`` and the
+        graduation keeps the bar it has always stood on.
+        """
+        try:
+            bridge = self._fork_bridge(int(self.primary))
+            if bridge is None:
+                return None
+            baseline = self._empty_baseline_pair()
+            if baseline is None:
+                return None
+            rows = self._generalisation_rows(int(bridge.ridge_rows))
+            if len(rows) < 3:
+                return None
+            features, answers = self._cond_bridge_rows(
+                int(self.primary), rows, bridge, baseline
+            )
+            if len(features) < 3 or len(features) != len(answers):
+                return None
+            report = closed_form_generalisation(
+                torch.stack(features, dim=0),
+                torch.stack(answers, dim=0),
+                cond_width=int(bridge.cond_width),
+                output_rank=int(bridge.output_rank),
+            )
+        except (ColdCloneError, RuntimeError, TypeError, ValueError) as exc:
+            self._note(
+                f"held-out scoring unavailable: {type(exc).__name__}: {exc}"
+            )
+            return None
+        self._generalisation_report = dict(report)
+        return self._generalisation_report
+
     def _graduate_fork(self, probe: Mapping[str, Any], *, steps: int) -> bool:
         """Open the gate: this fork has proven it can draw without CLIP.
 
@@ -7605,28 +8108,65 @@ class JitSynthesisSession:
         # So graduation is refused while the empty-condition difference says the
         # scene was never actually learned, which keeps the fork maturing and the
         # teacher on the card instead.
+        # Even that difference is not enough on its own when the gate is a closed
+        # form: a ridge fitted on a dozen scenes answers those dozen scenes at
+        # 0.999977 whatever it says about the thirteenth, which is the number the
+        # 07:52 box graduated on and the 0.437 it drew next.  So the number this
+        # gate reads is the one measured on the scenes the solve was *not* fitted
+        # on, whenever they can be measured at all; the fitted number stays in the
+        # progress row, where it was always the honest thing to watch.
+        scored: Mapping[str, Any] = probe
+        generalisation = (
+            self._generalisation_probe()
+            if self.config.generalisation_gate_choice()
+            else None
+        )
+        if generalisation is not None and generalisation.get("delta_cos_cond") is not None:
+            scored = generalisation
         gate = delta_gate_verdict(
-            probe.get("delta_cos_cond"),
+            scored.get("delta_cos_cond"),
             (
                 self._distinct_teacher_prompts()
-                if probe.get("delta_cos_cond") is not None
+                if scored.get("delta_cos_cond") is not None
                 else None
             ),
             delta_gate_cos=self.config.delta_gate_cos_choice(),
             teacher_sample_min=self.config.teacher_sample_min_choice(),
         )
         if not bool(gate["passed"]):
+            # A refusal has to be quoted back, too.  Every chunk wrote the number
+            # it walked on into the ledger, so a fork the gate turned away still
+            # left the next chapter reading 0.999977 -- the same memorised figure
+            # that opened this gate a chapter too early -- and it dropped CLIP on
+            # the strength of a solve answering its own rows.  The held-out score
+            # is the newest honest word this state has, so it is the word written.
+            self._remember_delta(generalisation)
             self._note(
                 f"fork {self.fork_id} stays maturing: "
                 f"{str(gate['reason'] or 'delta gate failed')}"
+                + (
+                    ""
+                    if generalisation is None
+                    else " -- answering %d scene(s) it was fitted on: %s, and %d it "
+                    "was never shown: %s"
+                    % (
+                        int(generalisation.get("fitted_rows") or 0),
+                        _shown(probe.get("delta_cos_cond")),
+                        int(generalisation.get("held_rows") or 0),
+                        _shown(generalisation.get("delta_cos_cond")),
+                    )
+                )
             )
             return False
         cos_cond = probe.get("cos_cond")
         cos_pooled = probe.get("cos_pooled")
         # the graduation gate is a delta verdict, so the delta it passed is part of
         # the graduation: the ledger is written a few lines below and the next
-        # chapter reads that, not a number from before this walk
-        measured = self._remember_delta(probe)
+        # chapter reads that, not a number from before this walk.  ``scored`` and
+        # not ``probe``: the ledger is quoted by a chapter the walk has never been
+        # shown, so the number written into it is the one measured on unseen scenes
+        # when such a measurement exists.
+        measured = self._remember_delta(scored)
         self.bank.bump_version()
         if self.bank_path is not None:
             try:
@@ -7806,7 +8346,18 @@ class JitSynthesisSession:
         # the file written a few lines below is the only place they can survive
         self._persist_seed_pairs()
         self.turn_index = int(self.replay.bump_turn())
-        bank_file = self.bank.save(self.bank_path)
+        # The learned file is only ever replaced by a bank that is learned.  A
+        # CLIP-free turn that came in blank -- refused or not, it still persists
+        # its experience row -- used to write its blanks straight over the rows a
+        # whole chapter had cost seconds to grow.
+        bank_file = (
+            self.bank.save(self.bank_path) if self._may_write_the_bank_file() else None
+        )
+        if bank_file is None:
+            self._note(
+                "cold_clone write skipped: this turn drew CLIP-free from a bank it "
+                "never trained, so the learned rows on disk stay as they are"
+            )
         replay_file = self.replay.save(self.replay_path)
         # The bank and the replay are the files a turn is allowed to leave behind;
         # the encoder's answer for nothing belongs with them, and only here and at
@@ -7816,9 +8367,16 @@ class JitSynthesisSession:
             "written": True,
             "rw_version": int(self.bank.rw_version),
             "completed_turns": int(self.replay.turns),
-            "bank_bytes": int(Path(bank_file).stat().st_size),
+            "bank_bytes": (
+                0 if bank_file is None else int(Path(bank_file).stat().st_size)
+            ),
             "replay_bytes": int(Path(replay_file).stat().st_size),
-            "bank": bank_file.name,
+            "bank": (
+                bank_file.name
+                if bank_file is not None
+                else str(Path(self.bank_path).name)
+            ),
+            "bank_save_skipped": bool(bank_file is None),
             "replay": replay_file.name,
         }
 
@@ -8745,6 +9303,10 @@ class JitSynthesisSession:
             "eval_delta_cos": self.eval_delta_cos,
             "eval_delta_cos_pooled": self.eval_delta_cos_pooled,
             "eval_delta_rel_mse_cond": self.eval_delta_rel_mse_cond,
+            # the same difference scored on scenes the closed form was *not* fitted
+            # on, which is the reading that says whether any of it travels.  Empty
+            # until a graduation is judged: nothing here was measured otherwise.
+            "generalisation": dict(self._generalisation_report),
             # which unconditional branch the draw actually pushed against
             "uncond_source": str(self.uncond_source or ""),
             # how many *different* prompts the teacher was asked about, which is
@@ -8879,6 +9441,8 @@ __all__ = [
     "BLEND_LOW_COS",
     "CHECKPOINT_ENV",
     "COND_BRIDGE_ENV",
+    "BRIDGE_ANSWER_KEYS",
+    "BRIDGE_RESIDUAL_CLOSING",
     "COND_BRIDGE_FORK",
     "COND_BRIDGE_KINDS",
     "COND_BRIDGE_MODES",
@@ -8907,6 +9471,7 @@ __all__ = [
     "DEFAULT_FEATURE_BLOCK_UNIT",
     "DEFAULT_FEATURE_BLOCKS",
     "DEFAULT_FINISH_STEPS",
+    "DEFAULT_GENERALISATION_HOLDOUT",
     "DEFAULT_LR",
     "DEFAULT_MAX_GRAD_NORM",
     "DEFAULT_QUALITY_EPS",
@@ -8929,6 +9494,7 @@ __all__ = [
     "EMPTY_BASELINE_FILENAME",
     "EMPTY_BASELINE_STABLE_COS",
     "FORK_POLICY_ENV",
+    "GENERALISATION_GATE_ENV",
     "GRADUATION_MODE_ANYTIME",
     "GRADUATION_MODE_ENV",
     "GRADUATION_MODE_THRESHOLD",
@@ -8978,9 +9544,11 @@ __all__ = [
     "ExternalClipTeacher",
     "SyntheticCondTeacher",
     "align_pair",
+    "bridge_carries_an_answer",
     "build_teacher",
     "clip_distill_loss",
     "clip_grads_",
+    "closed_form_generalisation",
     "count_clip_tensors",
     "cuda_mem_mib",
     "delta_gate_verdict",

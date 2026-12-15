@@ -23,6 +23,12 @@ What is pinned here:
 * and the ledger field round-trips through the file, while a file written
   before it existed still loads (as ``None``, not as a crash).
 
+The two walks that *graduate* here run with ``generalisation_gate=False``.  This
+teacher's closed form answers its own scenes at 0.99998 and a scene it was never
+fitted on at 0.4375, which is the pathology the next file pins; these tests are
+about where a measured number lands, so they stand on the bar they were written
+against and ask the held-out question nowhere else.
+
 CPU only: synthetic teacher, hand-built UNet, one torch thread, fixed seed.
 """
 
@@ -184,6 +190,10 @@ class BackgroundDeltaLedgerTest(DeterministicTestCase):
                 finish_steps=3,
                 bg_evolve_target_cos=0.90,
                 bg_evolve_target_pooled=0.90,
+                # this teacher's closed form memorises -- it answers a scene it was
+                # not fitted on at 0.4375 -- so the held-out gate would rightly keep
+                # this fork maturing and this test would measure nothing
+                generalisation_gate=False,
             ),
             teacher_factory=BiasTeacher,
             unet_loader=tiny_unet_loader,
@@ -262,6 +272,10 @@ class BackgroundDeltaLedgerTest(DeterministicTestCase):
                 finish_steps=3,
                 bg_evolve_target_cos=0.90,
                 bg_evolve_target_pooled=0.90,
+                # this teacher's closed form memorises -- it answers a scene it was
+                # not fitted on at 0.4375 -- so the held-out gate would rightly keep
+                # this fork maturing and this test would measure nothing
+                generalisation_gate=False,
             ),
             teacher_factory=BiasTeacher,
             unet_loader=tiny_unet_loader,
