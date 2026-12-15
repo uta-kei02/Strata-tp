@@ -219,6 +219,17 @@ BG_CHUNK_STEPS = 8
 DEFAULT_BG_STALL_CHUNKS = 4
 #: the smallest gain in either cosine that still counts as progress.
 DEFAULT_BG_STALL_EPS = 1.0e-3
+#: how many chunks in a row may move *both* scores backwards before the walk is
+#: put back on the best it ever scored and handed the built-in loss.  The 11:39 box
+#: was taught by its own lesson and got worse the whole way.  Over its twelve
+#: chunks the referee's loss climbed 3.1006 -> 3.7229, ``cos_cond`` fell 0.7689
+#: -> 0.7096 and ``delta_cos_cond`` fell 0.6977 -> 0.6126; a lesson revision cost
+#: 95 s between chunks 5 and 6, and the walk only stopped at step 96 -- every
+#: chunk of that had already been written to SSD.  The stall watch cannot see it,
+#: because it asks whether *anything* moved rather than whether the walk is
+#: retreating.  Three chunks is the shortest run that is a trend rather than one
+#: noisy step, and it hands the rest of the budget back to a loss that can teach.
+DEFAULT_BG_REGRESSION_CHUNKS = 3
 #: how many clone slots one background step may teach at a time.  The real box
 #: taught all eight on every step of every chunk: 112 steps cost 896 slot-steps
 #: and 124 s of host time, and the cosine was still climbing when the budget
@@ -485,6 +496,12 @@ DEFAULT_TEACHER_SAMPLE_MIN = 4
 #: graduation refits on the scenes it set aside and reads *that* instead, and the
 #: in-sample number stays where it belongs -- in the progress row.
 GENERALISATION_GATE_ENV = "XMOE_RW_GENERALISATION_GATE"
+#: Whether a background walk that only goes backwards may be cut short.  The
+#: guard is a safety net under a self-written lesson: it moves the walk back onto
+#: the weights it scored best and drops to the built-in loss, it never refuses a
+#: graduation and it never touches a walk that is improving.  A walk that keeps
+#: walking backwards on the built-in loss still stops on the existing stall rule.
+BG_REGRESSION_GUARD_ENV = "XMOE_RW_BG_REGRESSION_GUARD"
 #: How many of the distinct scenes a solve saw are held back from it.  One row in
 #: four is the smallest slice that still leaves a twelve-scene replay nine rows to
 #: fit on, and the split is by index rather than by chance so the same ledger
@@ -2259,6 +2276,7 @@ _CONFIG_KINDS: dict[str, str] = {
     "delta_gate_cos": "float?",
     "teacher_sample_min": "int?",
     "generalisation_gate": "bool?",
+    "bg_regression_guard": "bool?",
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
     "uncond_empty_baseline": "bool?",
@@ -2425,6 +2443,11 @@ class JitSynthesisConfig:
     #: 07:52 box promoted a fork on one.  Turning it off puts the old, much easier
     #: bar back for anyone comparing the two on a real box.
     generalisation_gate: bool | None = None
+    #: Whether a walk that retreats on both scores is put back on its own best and
+    #: handed the built-in loss.  ``None`` asks :data:`BG_REGRESSION_GUARD_ENV` and
+    #: finally means on: a lesson that makes the model worse is not a schedule worth
+    #: 96 steps, and the 11:39 box paid for exactly that.
+    bg_regression_guard: bool | None = None
     #: Which conditioning backend a bank is built with: ``"fork_swiglu"`` (the
     #: closed-form ridge on the empty-condition difference plus a zero-init
     #: residual) or ``"perceiver"``.  Empty asks :data:`COND_BRIDGE_ENV` and
@@ -2776,6 +2799,20 @@ class JitSynthesisConfig:
         if self.generalisation_gate is None:
             return _env_flag(GENERALISATION_GATE_ENV, True)
         return bool(self.generalisation_gate)
+
+    def bg_regression_guard_choice(self) -> bool:
+        """Whether a retreating background walk may be cut short.
+
+        ``None`` asks :data:`BG_REGRESSION_GUARD_ENV` and finally means on.  The
+        watch only ever speaks for a chunk a self-written lesson actually taught,
+        only once the walk has reached its named rate, and only when both the raw
+        quality floor and the empty-condition difference fell together -- a walk
+        climbing toward its answer dips the raw cosine on the way up all the time,
+        and that walk is left exactly as it was.
+        """
+        if self.bg_regression_guard is None:
+            return _env_flag(BG_REGRESSION_GUARD_ENV, True)
+        return bool(self.bg_regression_guard)
 
     def cond_bridge_backend_choice(self) -> str:
         """Which conditioning bridge to build, as the kind its header will carry.
@@ -7180,6 +7217,18 @@ class JitSynthesisSession:
         one revision still unspent gets that revision *first*, because a stuck
         walk may be the lesson's fault rather than the problem's.
 
+        A walk that is going *backwards* is cut short sooner.  Once
+        :data:`DEFAULT_BG_REGRESSION_CHUNKS` chunks in a row have each lost both
+        the quality floor and the empty-condition difference while the lesson was
+        doing the teaching, the walk is put back on the best weights it ever
+        banked and handed the built-in loss: the 11:39 box retreated for 96 steps
+        on its own lesson -- ``delta_cos_cond`` 0.6977 down to 0.6126, every
+        degraded chunk written to SSD on the way -- and neither the stall rule nor
+        the one revision noticed, because both of them only ask whether anything
+        moved.  Requiring *both* scores to fall is what keeps a healthy walk alone:
+        one climbing toward its answer dips the raw cosine while the difference
+        runs up behind it.
+
         The maturation budget counts maths, not waiting.  Solving the lesson --
         the hold for the L2 banks, the vessel call, the isolated grading, and any
         one-shot revision -- is banked in ``setup_sec`` and reported as
@@ -7217,6 +7266,14 @@ class JitSynthesisSession:
         best_delta = float("-inf")
         last_loss: "float | None" = None
         flat_chunks = 0
+        # the regression watch: what the previous chunk measured, how many chunks
+        # in a row both scores have fallen on, which lesson this chunk was taught
+        # by, and whether the walk has already been put back on its best
+        prev_quality: "float | None" = None
+        prev_delta: "float | None" = None
+        slip_chunks = 0
+        lesson_id = 0
+        rolled_back = False
 
         def learning_time() -> float:
             """Seconds spent on steps: the wall clock minus the lesson's own time."""
@@ -7455,6 +7512,11 @@ class JitSynthesisSession:
                     # ``_bg_oom_rescue`` is the only thing that may swallow this:
                     # it says no for any other failure, and it says no twice, so
                     # the chunk is retried on the host exactly once.
+                    # what the lesson had taught before this chunk, and which
+                    # lesson it was, so the chunk can say whether the lesson moved
+                    # the model at all -- and whether a rewrite just landed
+                    lesson_steps_before = int(self._recipe_loss_steps)
+                    lesson_id_now = id(recipe)
                     try:
                         rows = self._train(
                             BG_CHUNK_STEPS,
@@ -7604,6 +7666,92 @@ class JitSynthesisSession:
                         flat_chunks = 0
                     else:
                         flat_chunks += 1
+                    # ---- regression watch.  A lesson can be well-behaved and
+                    # still teach the wrong thing, and then the walk simply
+                    # retreats: the 11:39 box lost quality AND the empty-condition
+                    # difference on every chunk after the first: over twelve chunks
+                    # the referee's loss climbed 3.1006 -> 3.7229 while the
+                    # difference fell 0.6977 -> 0.6126, and 95 s went on a lesson
+                    # rewrite between chunks 5 and 6.  It stopped only at step 96,
+                    # and every chunk of that retreat was already written to SSD.
+                    # The stall watch cannot see a retreat,
+                    # because it only asks whether anything moved.  Both halves have
+                    # to fall together for a chunk to count: a walk climbing toward
+                    # its answer routinely dips ``cos_cond`` while
+                    # ``delta_cos_cond`` runs up behind it, and that walk is exactly
+                    # what this guard must never touch.  Only a chunk the lesson
+                    # itself taught counts, so a walk already running on the
+                    # built-in loss keeps the patience it has always had, and
+                    # nothing is judged before the walk has reached its named rate.
+                    taught_by_lesson = (
+                        int(self._recipe_loss_steps) - lesson_steps_before > 0
+                    )
+                    quality_now = _finite_or_none(probe.get("quality"))
+                    if lesson_id_now != lesson_id:
+                        # a rewritten lesson gets its own patience window, exactly
+                        # the way the stall watch does one chunk up
+                        lesson_id = lesson_id_now
+                        slip_chunks = 0
+                        prev_quality, prev_delta = None, None
+                    quality_was, delta_was = prev_quality, prev_delta
+                    prev_quality, prev_delta = quality_now, delta_now
+                    if (
+                        taught_by_lesson
+                        and quality_now is not None
+                        and delta_now is not None
+                        and quality_was is not None
+                        and delta_was is not None
+                        and float(quality_now)
+                        < float(quality_was) - DEFAULT_BG_STALL_EPS
+                        and float(delta_now) < float(delta_was) - DEFAULT_BG_STALL_EPS
+                        and int(row["steps"])
+                        >= max(ramp + BG_REVISION_MIN_PAD, BG_REVISION_MIN_STEPS)
+                    ):
+                        slip_chunks += 1
+                    else:
+                        slip_chunks = 0
+                    if (
+                        slip_chunks >= DEFAULT_BG_REGRESSION_CHUNKS
+                        and not rolled_back
+                        and cfg.bg_regression_guard_choice()
+                    ):
+                        loss_txt = "n/a" if loss_now is None else f"{float(loss_now):.4f}"
+                        retreating = (
+                            f"the self-written lesson moved the walk backwards on "
+                            f"{slip_chunks} chunks in a row: quality "
+                            f"{float(quality_was):.4f} -> {float(quality_now):.4f} "
+                            f"and delta_cos_cond {float(delta_was):.4f} -> "
+                            f"{float(delta_now):.4f}, loss {loss_txt} at step "
+                            f"{int(row['steps'])}"
+                        )
+                        outcome = self._bg_rollback_to_best(reason=retreating)
+                        rolled_back = True
+                        slip_chunks = 0
+                        # the lesson has been shown making this model worse, over
+                        # and over; the built-in loss carries the rest of the walk
+                        recipe = None
+                        # the walk starts again from the weights it was just handed
+                        # back, under a loss it has not been judged on yet
+                        flat_chunks = 0
+                        restored = dict(outcome.get("probe") or {})
+                        self._progress(
+                            "bg_evolve",
+                            "regressed",
+                            fields={
+                                "step": int(row["steps"]),
+                                "chunks": int(row["chunks"]),
+                                "rolled_back_to_step": int(outcome.get("steps") or 0),
+                                "restored": bool(outcome.get("rolled_back")),
+                                "cos_cond": row.get("eval_cos"),
+                                "cos_pooled": row.get("eval_cos_pooled"),
+                                "delta_cos_cond": restored.get("delta_cos_cond"),
+                                "loss": restored.get("loss"),
+                                "loss_source": "builtin",
+                                "device": str(self._bg_card.get("device") or ""),
+                                "l2_banks_active": self._bg_banks_active(),
+                            },
+                        )
+                        self._note(f"background learner cut its own lesson: {retreating}")
                     if flat_chunks >= DEFAULT_BG_STALL_CHUNKS and not cleared:
                         cos_now = "n/a" if cos_cond is None else f"{float(cos_cond):.4f}"
                         pooled_now = (
@@ -7860,6 +8008,58 @@ class JitSynthesisSession:
         # whole point of ``top1_retrieval_acc`` is the expert after the walk.
         self._eval_row = None
         return row
+
+    def _bg_rollback_to_best(self, *, reason: str) -> "dict[str, Any]":
+        """Put a retreating walk back on the best weights it ever banked.
+
+        :meth:`_bg_ship_best` is the same move at the end of a walk, and it
+        graduates on the way: this one is the mid-walk version, which must not
+        promote anything, because a walk that has just been shown going
+        backwards has earned its snapshot back and nothing else.  The SSD copy is
+        rewritten from the restored weights too -- a chunk edge is exactly where
+        the file gets written, so without this the degraded walk would sit there
+        and be the weights the next chapter trains from.
+
+        Like the cutoff, it reports what it managed instead of raising: a walk
+        that cannot be rolled back carries on, and the turn still has to render.
+        """
+        outcome: "dict[str, Any]" = {
+            "rolled_back": False,
+            "reason": "",
+            "steps": 0,
+            "probe": {},
+        }
+        best = self._bg_best or {}
+        probe = dict(best.get("probe") or {})
+        weights = dict(best.get("weights") or {})
+        outcome["steps"] = int(best.get("steps") or 0)
+        if not weights or probe.get("quality") is None:
+            outcome["reason"] = "no scored weights were banked"
+            return outcome
+        try:
+            with self._lock:
+                self.bank.apply_tensor_payload(weights)
+        except (ColdCloneError, RuntimeError) as exc:
+            self._note(
+                "the regression guard could not restore the best weights: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            outcome["reason"] = type(exc).__name__
+            return outcome
+        # The bridge moved back under the identification numbers, and the walk is
+        # standing where it scored best again: the score it just measured on the
+        # worse weights is not the number the next chapter may be told.
+        self._eval_row = None
+        measured = self._bg_probe()
+        row = self._bg_row
+        row["eval_cos"] = measured.get("cos_cond")
+        row["eval_cos_pooled"] = measured.get("cos_pooled")
+        self._remember_delta(measured)
+        self._persist_background(0)
+        outcome["rolled_back"] = True
+        outcome["reason"] = str(reason)
+        outcome["probe"] = measured
+        return outcome
 
     def _bg_anytime_cutoff(self, row: "dict[str, Any]", *, taught_for: float) -> None:
         """Say how this walk ended -- and, under ``anytime``, ship its best.
@@ -9495,6 +9695,7 @@ __all__ = [
     "EMPTY_BASELINE_STABLE_COS",
     "FORK_POLICY_ENV",
     "GENERALISATION_GATE_ENV",
+    "BG_REGRESSION_GUARD_ENV",
     "GRADUATION_MODE_ANYTIME",
     "GRADUATION_MODE_ENV",
     "GRADUATION_MODE_THRESHOLD",

@@ -136,6 +136,14 @@ STEP_DROP_RATIO_MAX = 12.0
 #: a short table cannot promise a sampler a starting point at all, so the noise
 #: floor is only asked of tables long enough to be a diffusion
 NOISE_GATE_MIN_STEPS = 256
+#: the retention the very first step of the walk must still be standing at.  A
+#: variance-preserving diffusion starts at the picture and only then adds noise,
+#: so entry 0 sits at or near 1; a table that starts at, say, 0.617 is already
+#: sigma 0.79 into the noise before the sampler has taken a step, and every draw
+#: comes back fried.  This is how a real box multiplied its whole table by
+#: ``0.001 / final_alpha`` to "hit" a target endpoint: the tail looked right and
+#: the head was gone.  Nothing about a model enters here -- the head alone says it.
+ALPHA_BAR_START_FLOOR = 0.95
 #: how many measured input widths the portrait may carry.  The backbone prefix
 #: keeps this a handful in practice; the cap keeps a portrait bounded whatever the
 #: checkpoint happens to look like.
@@ -408,6 +416,12 @@ The file must contain exactly these top-level names and no import side effects:
       # clipped down to a rounding error asks for noise in the tens of thousands,
       # and a ramp of betas far too hot asks for more than a hundred; both leave
       # the latent space on the first step -- one as static, the other burned.
+      # The other end of the table is entry 0, the least-corrupted end, and it
+      # is graded the same way: read it as the same noise standard deviation and
+      # ask that it be a rounding error. A table whose every entry has been
+      # multiplied by one constant to land the tail can leave that end standing
+      # in the noise, and then the diffusion never reaches the picture at all --
+      # every draw comes back burned while the terminus still looks perfect.
 
   def build_extra_cond(width, height, pooled):
       # pooled is a torch.Tensor of shape [1, pooled_dim] on some device/dtype.
@@ -1003,6 +1017,50 @@ def schedule_noise_problems(values: Sequence[float],
     return problems
 
 
+def schedule_onset_problems(values: Sequence[float],
+                           total_timesteps: int = DEFAULT_TOTAL_TIMESTEPS) -> List[str]:
+    """Refuse a table that is already noisy before the first step.
+
+    :func:`schedule_noise_problems` grades where a walk *ends*, and that is the
+    half a sampler starts from.  The other half is entry 0: a variance-preserving
+    diffusion hands the model the picture at retention 1 and only then corrupts
+    it, so a table whose head has been pulled down has already destroyed the
+    input on step zero.  A real box scaled its whole cumulative product by
+    ``0.001 / final_alpha`` to land the tail on a target, and the head fell to
+    0.617 -- ``sigma_0`` about 0.79, an order of magnitude past what a first step
+    may ask.  Six pictures came back deep-fried with 34% of their pixels clipped,
+    and not one existing gate noticed, because every one of them looked at the
+    tail.
+
+    A constant retention is a scalar, not a schedule: the fix is always to build
+    one beta per index and let the running product decide its own endpoints.  A
+    probe table that cannot be read is no complaint, so anything short, ragged or
+    non-finite answers with an empty list and is left to the gates that can grade
+    it.
+    """
+    try:
+        numbers = [float(item) for item in values]
+    except (TypeError, ValueError):
+        return []
+    steps = max(1, int(total_timesteps))
+    if not numbers or len(numbers) != steps:
+        return []
+    head = numbers[0]
+    if not math.isfinite(head) or not 0.0 < head <= 1.0:
+        return []
+    if head >= ALPHA_BAR_START_FLOOR:
+        return []
+    return [
+        f"the schedule starts too noisy: alphas_cumprod[0] = {head:.4f} is under "
+        f"{ALPHA_BAR_START_FLOOR:.2f}, which means the first step of the walk is "
+        f"already standing at a noise standard deviation of "
+        f"{sigma_from_alpha_bar(head):.3g}. A cumulative table must begin at the "
+        "picture, so keep alphas_cumprod[0] near 1.0. Never rescale the whole "
+        "table by a constant factor to reach an endpoint -- build one beta per "
+        "index and let the running product decide where it lands."
+    ]
+
+
 def _schedule_numbers(fn: Callable[..., Any], num_steps: int,
                       total_timesteps: int) -> List[float]:
     """Call ``make_schedule`` the way the runtime will, and flatten the answer."""
@@ -1030,6 +1088,7 @@ def cached_schedule_complaint(path: str | Path,
         primary = _schedule_numbers(make_schedule, 4, total_timesteps)
         problems = list(schedule_problems(primary, total_timesteps))
         problems += schedule_noise_problems(primary, total_timesteps)
+        problems += schedule_onset_problems(primary, total_timesteps)
         problems += schedule_invariance_problems(
             primary, _schedule_numbers(make_schedule, SCHEDULE_ALT_NUM_STEPS, total_timesteps))
     except Exception:
@@ -1411,6 +1470,12 @@ except Exception:
     check("noise_grader", False, traceback.format_exc())
 
 try:
+    from xmoe_rw.adapter_synth import schedule_onset_problems as grade_schedule_onset
+except Exception:
+    grade_schedule_onset = None
+    check("onset_grader", False, traceback.format_exc())
+
+try:
     from xmoe_rw.adapter_synth import (
         normalize_latent_direction_problems as grade_normalize,
     )
@@ -1568,6 +1633,16 @@ if module is not None:
                                        + traceback.format_exc()]
                     check("schedule_sigma", not unreachable,
                           "; ".join(str(item) for item in list(unreachable)))
+                    # the tail is only half the story: a table that scaled its whole
+                    # body to land the tail starts the walk inside the noise and fries
+                    # every picture, so the head is graded with the parent's own gate
+                    try:
+                        onset = grade_schedule_onset(values, int(spec["total_timesteps"]))
+                    except Exception:
+                        onset = ["the onset gate could not run: "
+                                 + traceback.format_exc()]
+                    check("schedule_onset", not onset,
+                          "; ".join(str(item) for item in list(onset)))
 
         pooled_dim = int(describe.get("pooled_dim") or spec["pooled_dim"])
         time_ids_dim = int(describe.get("time_ids_dim") or 0)
@@ -2347,6 +2422,7 @@ __all__ = [
     "MODE_REQUIRE",
     "LLM_THINKING_BUDGET_ENV",
     "MODES",
+    "ALPHA_BAR_START_FLOOR",
     "NOISE_GATE_MIN_STEPS",
     "NORMALIZE_DIRECTION_NOTE",
     "NORMALIZE_PROBE_SCALING",
@@ -2390,6 +2466,7 @@ __all__ = [
     "schedule_invariance_problems",
     "schedule_problems",
     "schedule_noise_problems",
+    "schedule_onset_problems",
     "sigma_from_alpha_bar",
     "solve_adapter",
     "summary_digest",
