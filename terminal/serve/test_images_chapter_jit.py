@@ -1016,6 +1016,11 @@ class TheTapFolderOutlivesTheChapterThatMadeIt(unittest.TestCase):
                          f"a chapter asked the engine to flush into a folder that had already been swept: {asks}")
         folders = {a["folder"] for a in asks}
         self.assertEqual(len(folders), 1, f"one request grew more than one tap folder: {asks}")
+        # The sweep is the request's own finally (serve/server.py, _jit_finish), which runs after the last frame is
+        # on the wire, so the list can still be empty when a streamed answer has already been read whole: waiting
+        # for it is what makes "swept exactly once, with every chapter's rows inside" a check instead of luck.
+        self.assertTrue(wait_for(lambda: bool(self.swept), 10.0),
+                        f"the tap folder was never swept: {self.swept}")
         swept = [s for s in self.swept if s["folder"] in folders]
         self.assertEqual(len(swept), 1, f"the tap folder was swept more than once: {self.swept}")
         rows = sorted(r for r in swept[0]["rows"] if r.startswith("h_pre-"))

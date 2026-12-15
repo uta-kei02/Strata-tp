@@ -1438,6 +1438,16 @@ class SynthesisOverHttp(unittest.TestCase):
         self.addCleanup(setattr, images_api, "jit_sweep_tap", real)
         return seen
 
+    def wait_swept(self, seen: list, seconds: float = 10.0) -> list:
+        """Wait until the sweep has really run.  The answer is on the wire before the request's own finally
+        (serve/server.py, _jit_finish) takes the tap folder away, so a client that already holds its rows can still
+        be ahead of that finally: reading the list the moment the request comes back is scheduling luck, and on a
+        quiet box the luck runs out.  Waiting is what makes the check say what it means."""
+        until = time.monotonic() + seconds
+        while not seen and time.monotonic() < until:
+            time.sleep(0.02)
+        return seen
+
     # ---------------------------------------------------------------------------------- the turn that grew
     def test_a_turn_the_prompt_asked_for_grows_beside_its_own_answer(self):
         with self.watched() as calls:
@@ -1477,7 +1487,7 @@ class SynthesisOverHttp(unittest.TestCase):
         self.assertEqual(pre["rw_state_dir"], str(self.d / "rw-state"))
         self.assertTrue(pre["hidden_pre_path"].endswith("h_pre-1.npy"), pre["hidden_pre_path"])
         self.assertIn("/jit-tap-", pre["hidden_pre_path"])     # one turn's scratch, never /tmp
-        self.assertIn(Path(pre["hidden_pre_path"]).name, swept,
+        self.assertIn(Path(pre["hidden_pre_path"]).name, self.wait_swept(swept),
                       "the rows the tap left have to really be there for the worker to grow from")
         self.assertNotIn("bootstrap_prompts", pre)   # no state folder and no vocabulary: nothing to bootstrap
         self.assertEqual(fin["h_post_path"], pre["hidden_pre_path"].replace("h_pre-1.npy", "h_post-1.npy"))
