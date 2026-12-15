@@ -129,8 +129,8 @@ def _rel_mse(a, b):
 
 
 def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
-    cc = float(_cos(pred_cond, target_cond).mean().item())
-    cp = float(_cos(pred_pooled, target_pooled).mean().item())
+    cc = _cos(pred_cond, target_cond).mean()
+    cp = _cos(pred_pooled, target_pooled).mean()
     loss = _rel_mse(pred_cond, target_cond).mean() + _rel_mse(pred_pooled, target_pooled).mean()
     loss = loss + (1.0 - cc) + (1.0 - cp)
     return {"loss": loss, "cos_cond": cc, "cos_pooled": cp}

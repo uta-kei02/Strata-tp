@@ -309,8 +309,9 @@ class LengthBlindKeyTest(StateDirCase):
 
     def test_the_key_holds_the_width_and_not_the_token_count(self) -> None:
         structure = DS._structure_of(page_for(102))
-        self.assertEqual({"ndim": 3, "width": 2560}, structure["h_pre_frame"])
-        self.assertEqual({"ndim": 3, "width": 2560}, structure["h_post_frame"])
+        self.assertEqual(2560, structure["h_pre_width"])
+        self.assertNotIn("h_pre_frame", structure)
+        self.assertNotIn("h_post_frame", structure)
         self.assertNotIn("h_pre_shape", structure)
         self.assertEqual(DS.recipe_fingerprint(page_for(102)),
                          DS.recipe_fingerprint(page_for(92)),

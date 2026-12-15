@@ -32,6 +32,7 @@ touches belong to an isolated fork and the gate that opens them stays here.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -83,6 +84,10 @@ SOURCE_CACHE = adapter_synth.SOURCE_CACHE
 RECIPE_DIR_NAME = "recipes"
 RECIPE_FILE = "distill_recipe.py"
 META_FILE = adapter_synth.META_FILE
+#: The write-off a walk leaves beside a lesson that measured badly.  A cache hit
+#: is otherwise forever: the 22:13 box re-adopted a page whose first real chunk
+#: came back at ``loss=1.58e10``, and only a re-diagnosis could break the loop.
+QUARANTINE_FILE = "quarantine.json"
 FINGERPRINT_HEX = 32
 
 #: Hooks a generated lesson must define, and how many arguments they take.
@@ -124,6 +129,17 @@ DELTA_PROBE_COS_REGRESS = 0.25
 #: an init that leaves the RMS of the whole bridge under a tenth of the weights
 #: it was handed has reset the bridge (the real box wrote ``p.mul_(0.02)``)
 MIN_INIT_RMS_RATIO = 0.1
+#: An init may retune one surface; it may not re-amplify the bridge.  The gate
+#: is measured on the *forward answer*, not on the weights: the 22:13 box wrote
+#: ``ratio = target_rms / param_rms`` clamped to 4.0 across every trainable, the
+#: weight RMS moved exactly 4x (measured 0.116971 -> 0.467884 in the sandbox
+#: probe, which accepted it), and through a multi-layer body the scene arrived at
+#: ``loss=15816392704.0`` with ``cos_pooled=-0.094`` (server_8002.log:1147).
+#: Two gains therefore have to stay bounded, and both numbers are ordinary: an
+#: alignment that leaves the answer within 3x and the first loss within 10x can
+#: still place a projection anywhere it likes.
+MAX_INIT_RMS_GAIN = 3.0
+MAX_INIT_LOSS_GAIN = 10.0
 #: a delta loss this many times the scene's own scale-free error means a
 #: denominator found a zero somewhere, whatever the descent looks like after it
 DELTA_PROBE_SCALE_CEIL = 1000.0
@@ -212,6 +228,10 @@ class DistillSynthError(RuntimeError):
 # 1. reading the two sides: the vessel and the outside model
 # --------------------------------------------------------------------------- #
 def _finite_float(value: Any) -> Optional[float]:
+    if isinstance(value, torch.Tensor):
+        # a telemetry number never needs its history, and asking for one on a
+        # tensor that still carries gradients is what torch warns about
+        value = value.detach()
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -667,22 +687,43 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     from ``L0/E88`` to ``L0/E311`` threw a verified 145-line lesson out of the
     cache and paid for a whole regeneration.  The key keeps how many hosts the
     lesson was written beside, never their ids.
+
+    Two more runtime-only axes were dropped after the same accident was measured
+    a second time on a single checkpoint.  A tap arrives as ``[1, 102, 2560]`` on
+    one turn and as a flat ``[2560]`` row on the next (a turn that reused its
+    whole conversation cache has no new sequence to hand over), and the post tap
+    exists on 4 of the 13 turns of the 22:13 run: ranking either one split one
+    piece of maths into four questions, each paying 355-535 s of regeneration and
+    starving the maturation walk to ``step=0``.  The only axis a lesson writes
+    against is the hidden width, so that is all a frame contributes now, and a
+    teacher target keeps its shape with the leading batch axis removed.
     """
     self_row = dict(snapshot.get("self_expert") or {})
     target = dict(snapshot.get("target_model") or {})
 
-    def _frame_of(key: str) -> dict[str, int]:
-        """How a tensor is built, never how much of it the turn happened to feed.
+    def _width_of(key: str) -> int:
+        """The hidden axis of a scene tensor, nothing else about the turn.
 
-        ``h_pre`` / ``h_post`` are prompt-shaped: the same model, the same bridge
-        and the same slot count arrive at 102 tokens on one turn and 92 on the
-        next, and on the real box that alone threw a verified lesson out of cache.
-        Only the axis a recipe writes maths against -- the hidden width, plus the
-        rank that says whether it faces a sequence at all -- is fixed structure.
+        ``h_pre`` is prompt-shaped: the same model, the same bridge and the same
+        slot count arrive at 102 tokens on one turn and 92 on the next, and a turn
+        that reused its whole cache hands over one flat row instead of a sequence.
+        Only the width a lesson writes maths along is fixed structure.
         """
         row = dict((self_row if key in self_row else target).get(key) or {})
         shape = [int(n) for n in (row.get("shape") or [])]
-        return {"ndim": len(shape), "width": shape[-1] if shape else 0}
+        return shape[-1] if shape else 0
+
+    def _plain_shape(row: Mapping[str, Any]) -> List[int]:
+        """A teacher target's shape with its batch axis taken out.
+
+        The cond / pooled tensors arrive as ``[1, 77, 2048]`` on one turn and
+        ``[77, 2048]`` on the next depending on which code path packed them; the
+        maths a lesson writes for the two is the same.
+        """
+        shape = [int(n) for n in (row.get("shape") or [])]
+        while len(shape) > 1 and shape[0] == 1:
+            shape = shape[1:]
+        return shape
 
     cond = dict(target.get("cond") or {})
     pooled = dict(target.get("pooled") or {})
@@ -694,12 +735,11 @@ def _structure_of(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             [row for row in list(self_row.get("experts") or []) if isinstance(row, Mapping)]
         ),
         "trainable": _trainable_structure(self_row.get("trainable")),
-        "h_pre_frame": _frame_of("h_pre"),
-        "h_post_frame": _frame_of("h_post"),
+        "h_pre_width": _width_of("h_pre"),
         "architecture": str(target.get("architecture") or ""),
         "checkpoint_fingerprint": str(target.get("fingerprint") or ""),
-        "cond_shape": [int(n) for n in (cond.get("shape") or [])],
-        "pooled_shape": [int(n) for n in (pooled.get("shape") or [])],
+        "cond_shape": _plain_shape(cond),
+        "pooled_shape": _plain_shape(pooled),
         # part of the identity on purpose: the maths a lesson is expected to
         # write changed, so an old cached file must not answer a new question
         "lesson_spec": int(LESSON_SPEC_VERSION),
@@ -983,14 +1023,14 @@ def estimate_vram_mib(
 #: so a model that ignores one fails loud instead of drawing badly.
 RECIPE_CONTRACT = """\
 Write ONE python file that distills the outside model's conditioning into the
-vessel's own fork. It must contain exactly these
-top-level names and no import side effects:
+vessel's own fork, with exactly these top-level names and no import side
+effects:
 
   RECIPE_API_VERSION = 1
 
   def plan_partial_opt(snapshot):
-      # The JSON above in. Hyper-parameters for a PARTIAL optimisation -- named
-      # fork surfaces only, never a host expert. Keys you may set:
+      # Hyper-parameters for a PARTIAL optimisation over named fork surfaces only,
+      # never a host expert. Keys you may set:
       #   learning_rate (float, 0 < lr <= 1, REQUIRED); max_grad_norm (float >= 0,
       #   0 disables); weight_decay (float >= 0); optimizer ("adam" or "adamw");
       #   schedule ("constant", "cosine" or "warmup_cosine"); warmup_steps (>= 0);
@@ -999,40 +1039,41 @@ top-level names and no import side effects:
 
   def init_bridge_from_pair(bank, train_slots, tap, target_cond, target_pooled, snapshot):
       # OPTIONAL. bank is an nn.Module with trainable_parameters(); adjust it in
-      # place so the first step starts aligned. Return a stats dict or None.
+      # place so the first step starts aligned.
       # An empty dict is a complete and welcome answer -- if you do align a scale,
-      # keep it under ten lines. Never scale or zero the whole parameter list:
-      # LayerNorm and the learned rows belong to the vessel, and an init that
-      # shrinks the RMS of all weights under a tenth of what it was handed fails.
+      # keep it under ten lines. Never scale or zero the whole parameter list: the
+      # learned rows belong to the vessel, and an init that drops the RMS of every
+      # weight under a tenth of what it was handed fails. So does one that leaves
+      # the bridge's own answer louder than it arrived, or one that rewrites
+      # weights in place outside torch.no_grad().
 
   def compute_distill_loss(pred_cond, target_cond, pred_pooled, target_pooled, extra):
       # REQUIRED. pred_* carry grad, target_* do not. Return a dict with:
       #   "loss"       a SCALAR torch.Tensor that still requires grad
       #   "cos_cond"   float in [-1, 1]
       #   "cos_pooled" float in [-1, 1]
-      # extra carries "snapshot", "plan", "step", "history" plus, when the
-      # encoder was ever asked, "baseline_cond" / "baseline_pooled": the teacher's
-      # own answer for an empty prompt, or None. A whole-row loss fits the constant
-      # every prompt shares and still draws one fixed picture, so price what the
-      # prompt explains: pred - baseline against target - baseline, for cond and
-      # for pooled; without a baseline the plain terms are all there is. Charge
-      # each position and each feature block by its own floored energy; derive
-      # every width from the handed tensors. Where a sentence and nothing mean the
-      # same -- anchor row, padding -- the difference is exactly zero, so a
-      # per-position RMS may not be a denominator nor a log argument: over its own
-      # epsilon it explodes and the gradient flips. Floor every such divisor on a
-      # fraction of the GLOBAL RMS of target - baseline, or weight the position by
-      # its energy; the grader trains a fixture carrying such a dead position.
+      # A similarity that reaches "loss" as a python float (float(), .item(), or a
+      # helper returning one) carries no gradient, and the grader refuses it.
+      # extra carries "snapshot", "plan", "step", "history" plus, when the encoder
+      # was ever asked, "baseline_cond" / "baseline_pooled": the teacher's answer
+      # for an empty prompt, or None. Price what the prompt explains, not what
+      # every prompt shares: pred - baseline against target - baseline, for cond
+      # and pooled; with no baseline the plain terms are all. Derive every width
+      # from the handed tensors, and charge each position and block by its own
+      # floored energy. Where a sentence and nothing mean the same (anchor row,
+      # padding) the difference is zero, so a per-position RMS may not divide nor
+      # feed a log: it explodes and flips the gradient. Floor every such divisor
+      # on a fraction of the GLOBAL RMS of target - baseline, or weight the
+      # position by its energy; a fixture carrying one is graded.
 
   def diagnose_progress(history, snapshot):
       # history is {"step", "loss", "cos_cond", "cos_pooled", "grad_norm"} rows,
       # oldest first. Return a dict with "status" one of "ok", "stalled",
       # "oscillating", "diverged", "graduated", plus "action" and "reason".
 
-Rules: python 3 only; import at most math, typing, torch, numpy and xmoe_rw
-helpers; never use open, exec, eval, compile, __import__, getattr, setattr, type,
-super or any dunder attribute; no prints; never touch a file, a socket or a
-subprocess.
+Rules: python 3; import at most math, typing, torch, numpy, xmoe_rw helpers;
+no open, exec, eval, compile, __import__, getattr, setattr, type, super, dunder
+attributes, prints, files, sockets or subprocesses.
 
 Size: the whole file must land between 80 and 140 lines. Write the four contract
 functions and nothing else -- no docstrings, no long comments, no unused helpers.
@@ -1134,15 +1175,277 @@ def synthesize_recipe(
 # --------------------------------------------------------------------------- #
 # 3a. the static gate, shared with the adapter loop
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 3a-bis. two shapes that silently kill a gradient
+# --------------------------------------------------------------------------- #
+#: Calls that fold two tensors into an agreement score.  Whatever arithmetic the
+#: lesson wraps around one of these is the term the optimiser is supposed to steer.
+_SIMILARITY_CALLS: Tuple[str, ...] = (
+    "cosine_similarity",
+    "cos",
+    "dot",
+    "vdot",
+    "inner",
+    "matmul",
+    "mm",
+    "bmm",
+)
+#: Reductions that can turn a product into a score.  A reduction over a *self*
+#: product (``mean(x * x)``) is an energy and keeps its own gradient path, so only
+#: a product of two different things counts as a similarity here.
+_REDUCTION_CALLS: Tuple[str, ...] = ("sum", "mean", "prod", "norm", "vecdot")
+#: How many complaints one lesson gets before the list is truncated.
+_GRAPH_CUT_LIMIT = 3
+#: The loss the optimiser actually differentiates, and the initialiser that is
+#: allowed to touch weights.
+_LOSS_HOOK = "compute_distill_loss"
+_INIT_HOOK = "init_bridge_from_pair"
+
+
+def _call_leaf(node: ast.AST) -> str:
+    """The last name a call or attribute node names, or ``""`` for anything else."""
+    if isinstance(node, ast.Attribute):
+        return str(node.attr)
+    if isinstance(node, ast.Name):
+        return str(node.id)
+    return ""
+
+
+def _module_functions(tree: ast.AST) -> Dict[str, Any]:
+    """The top-level functions of a lesson, by name."""
+    return {
+        str(node.name): node
+        for node in getattr(tree, "body", [])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _reduces_a_similarity(node: ast.AST) -> bool:
+    """True when this subtree folds *two different things* into one number.
+
+    ``sum(a * b)``, ``dot(a, b)``, ``cosine_similarity(a, b)`` -- that shape is how
+    an agreement score is written, and it is exactly the term whose gradient a
+    lesson keeps losing.  A self product such as ``mean(x * x)`` is an energy, so
+    the two sides have to differ before this says anything.
+    """
+    for step in ast.walk(node):
+        if not isinstance(step, ast.Call):
+            continue
+        leaf = _call_leaf(step.func)
+        if leaf in _SIMILARITY_CALLS:
+            return True
+        if leaf not in _REDUCTION_CALLS:
+            continue
+        attached: List[ast.AST] = list(step.args)
+        attached += [keyword.value for keyword in step.keywords]
+        if isinstance(step.func, ast.Attribute):
+            attached.append(step.func.value)
+        for item in attached:
+            if isinstance(item, ast.BinOp) and isinstance(item.op, ast.Mult):
+                if ast.dump(item.left) != ast.dump(item.right):
+                    return True
+    return False
+
+
+def _answers_in_float(fn: ast.AST) -> bool:
+    """True when this helper hands its answer back as a python number.
+
+    ``return float(...)`` and ``return <tensor>.item()`` both drop the tensor the
+    maths was built on, so anything the caller adds to its loss afterwards is a
+    python float standing outside the autograd graph: the term shows up in the
+    telemetry and contributes nothing to the weights.
+    """
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Return) or node.value is None:
+            continue
+        value = node.value
+        if not isinstance(value, ast.Call):
+            continue
+        if _call_leaf(value.func) == "float":
+            return True
+        if isinstance(value.func, ast.Attribute) and value.func.attr == "item":
+            return True
+    return False
+
+
+def _left_the_graph(
+    node: ast.AST,
+    shaped: frozenset,
+    floated: frozenset,
+) -> bool:
+    """True when this expression is an agreement score that is no longer a tensor.
+
+    Either a call to a helper that returns a float, or a ``float(...)`` / ``.item()``
+    wrapper sitting around a similarity -- the two ways a lesson reads its own
+    cosine out of the graph before adding it to the loss.
+    """
+    if not isinstance(node, ast.Call):
+        return False
+    leaf = _call_leaf(node.func)
+    if leaf in floated:
+        return True
+    if leaf != "float" and not (
+        isinstance(node.func, ast.Attribute) and node.func.attr == "item"
+    ):
+        return False
+    for child in list(node.args) + [keyword.value for keyword in node.keywords]:
+        if _similarity_inside(child, shaped):
+            return True
+    return False
+
+
+def _similarity_inside(node: ast.AST, shaped: frozenset) -> bool:
+    """True when this subtree computes an agreement score, by helper name or shape."""
+    if _reduces_a_similarity(node):
+        return True
+    for step in ast.walk(node):
+        if isinstance(step, ast.Call) and _call_leaf(step.func) in shaped:
+            return True
+    return False
+
+
+def _dead_label(
+    node: ast.AST,
+    shaped: frozenset,
+    floated: frozenset,
+    dead: Mapping[str, int],
+) -> str:
+    """Name the operand of a BinOp that is not a tensor, or ``""`` when it is."""
+    if isinstance(node, ast.Name):
+        line = dead.get(str(node.id))
+        if line:
+            return f"{node.id}, which line {line} already read out as a python float"
+        return ""
+    if not isinstance(node, ast.Call):
+        return ""
+    leaf = _call_leaf(node.func)
+    if leaf in floated:
+        return f"{leaf}(), which hands back a python float"
+    if _left_the_graph(node, shaped, floated):
+        return f"{leaf or 'float'}(...), which reads a similarity out as a python float"
+    return ""
+
+
+def _gradient_cut_problems(tree: ast.AST) -> List[str]:
+    """Refuse a lesson whose loss does arithmetic with an already-floated similarity.
+
+    Both real lessons of the 22:13 box are built this way: one scores with
+    ``_cosine`` returning ``float(sum(a * b) / denom)``, the other with ``_safe_cos``
+    returning ``float(clamp(cos).mean().item())``, and each adds ``1.0 - cos_*`` to
+    its loss.  The number in the log looked like a cosine, the optimiser never saw
+    one, and the walk that followed sat at ``cos_pooled = -0.094`` while the mean
+    squared error alone dragged it around.
+    """
+    functions = _module_functions(tree)
+    loss = functions.get(_LOSS_HOOK)
+    if loss is None:
+        return []
+    shaped = frozenset(
+        name for name, fn in functions.items() if _reduces_a_similarity(fn)
+    )
+    floated = frozenset(
+        name for name in shaped if _answers_in_float(functions[name])
+    )
+    dead: Dict[str, int] = {}
+    for node in ast.walk(loss):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        if _left_the_graph(node.value, shaped, floated):
+            dead[str(target.id)] = int(node.lineno)
+    problems: List[str] = []
+    for node in ast.walk(loss):
+        if not isinstance(node, ast.BinOp):
+            continue
+        for side in (node.left, node.right):
+            label = _dead_label(side, shaped, floated, dead)
+            if not label:
+                continue
+            problems.append(
+                f"line {node.lineno}: the loss does arithmetic with {label}, so that term "
+                "carries no gradient at all.  Keep the similarity itself as a tensor inside "
+                "the loss and let .item() appear only in the telemetry numbers the returned "
+                "dict reports."
+            )
+            if len(problems) >= _GRAPH_CUT_LIMIT:
+                return problems
+    return problems
+
+
+def _no_grad_shelter(fn: ast.AST) -> frozenset:
+    """The lines of a helper that sit inside a ``no_grad()`` / ``inference_mode()`` block."""
+    shelter: set = set()
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.With):
+            continue
+        guarded = any(
+            isinstance(item.context_expr, ast.Call)
+            and _call_leaf(item.context_expr.func) in ("no_grad", "inference_mode")
+            for item in node.items
+        )
+        if not guarded or not node.body:
+            continue
+        for child in node.body:
+            for step in ast.walk(child):
+                first = getattr(step, "lineno", None)
+                last = getattr(step, "end_lineno", None) or first
+                if first:
+                    shelter.update(range(int(first), int(last) + 1))
+    return frozenset(shelter)
+
+
+def _unguarded_inplace_problems(tree: ast.AST) -> List[str]:
+    """Refuse an initialiser that rewrites weights where autograd is still watching.
+
+    The second real lesson of the 22:13 box multiplies every matrix parameter with
+    a bare ``p.mul_(scale)``.  An in-place write is recorded as a version bump, so
+    on a resumed or matured fork -- where those tensors may already carry a history
+    -- the rewrite is either refused mid-run or quietly folded into the next
+    backward pass, and neither is what an *initialiser* means to do.
+    """
+    init = _module_functions(tree).get(_INIT_HOOK)
+    if init is None:
+        return []
+    shelter = _no_grad_shelter(init)
+    problems: List[str] = []
+    for node in ast.walk(init):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        name = str(node.func.attr)
+        if not name.endswith("_") or name.startswith("__"):
+            continue
+        receiver = node.func.value
+        if isinstance(receiver, ast.Attribute) and receiver.attr == "data":
+            continue
+        if int(node.lineno) in shelter:
+            continue
+        problems.append(
+            f"line {node.lineno}: {name}() rewrites tensors in place with no "
+            "torch.no_grad() around it.  Wrap the in-place pass in torch.no_grad() (or "
+            "write through .data) so re-initialising a bridge cannot bump the version of "
+            "weights a running optimiser still owns."
+        )
+        if len(problems) >= _GRAPH_CUT_LIMIT:
+            break
+    return problems
+
+
 def lint_recipe(source: str) -> dict[str, Any]:
     """Refuse an unsafe or non-conforming lesson *before* executing it.
 
     The rules are :mod:`xmoe_rw.adapter_synth`'s, because the danger is the same:
     a lesson that wants ``os`` or ``open`` is not a lesson.  Only the dialect
     differs -- the version constant is ``RECIPE_API_VERSION`` and the required
-    hooks are the four planning ones.
+    hooks are the four planning ones.  Two more rules are checked here because
+    they are maths rules, not safety rules: a similarity term that has already been
+    read out as a python float carries no gradient (:func:`_gradient_cut_problems`),
+    and an initialiser that writes tensors in place outside ``torch.no_grad()`` puts
+    a version bump on weights the optimiser may still own
+    (:func:`_unguarded_inplace_problems`).
     """
-    return adapter_synth.lint_source(
+    verdict = adapter_synth.lint_source(
         source,
         version_const="RECIPE_API_VERSION",
         required_hooks=REQUIRED_RECIPE_HOOKS,
@@ -1150,6 +1453,17 @@ def lint_recipe(source: str) -> dict[str, Any]:
         filename=RECIPE_FILE,
         kind="distill recipe",
     )
+    try:
+        tree = ast.parse(source, filename=RECIPE_FILE)
+    except SyntaxError:
+        return verdict
+    problems = _gradient_cut_problems(tree) + _unguarded_inplace_problems(tree)
+    if not problems:
+        return verdict
+    merged = dict(verdict)
+    merged["errors"] = list(verdict.get("errors") or []) + problems
+    merged["ok"] = False
+    return merged
 
 
 # --------------------------------------------------------------------------- #
@@ -1518,6 +1832,62 @@ def cosine_of(left, right):
     return number
 
 
+def scene_answer(bank, tap, target_cond, target_pooled, snapshot, plan):
+    """What the bridge answers at this moment: output RMS and the first loss.
+
+    Weights are the wrong thing to grade an init on.  A body with a LayerNorm and
+    two stacked linear maps can multiply its answer by orders of magnitude while
+    its weight RMS moves by a tame factor, and that is exactly how the 22:13 box
+    shipped a 4x init that arrived at ``loss=1.58e10``.  The answer is measured
+    here so the gate can read it in the units the walk will actually train in.
+    """
+    try:
+        pred_cond, pred_pooled = bank.forward(tap)
+        joined = torch.cat([
+            pred_cond.reshape(-1).to(torch.float32),
+            pred_pooled.reshape(-1).to(torch.float32),
+        ])
+        if int(joined.numel()) == 0:
+            return None, None
+        out_rms = float(joined.pow(2).mean().sqrt().item())
+        row = call(ns["compute_distill_loss"], pred_cond, target_cond, pred_pooled,
+                   target_pooled,
+                   {"snapshot": snapshot, "plan": plan, "step": 0, "history": [],
+                    "baseline_cond": None, "baseline_pooled": None})
+        loss = finite_number(row.get("loss")) if isinstance(row, dict) else None
+        return out_rms, loss
+    except Exception:
+        return None, None
+
+
+def amplification_problems(before, after, spec):
+    """How much louder the bridge got across an init, in its own units."""
+    if before is None or after is None:
+        return []
+    pre_rms, pre_loss = before
+    post_rms, post_loss = after
+    problems = []
+    limit_rms = finite_number(spec.get("max_init_rms_gain")) or 0.0
+    limit_loss = finite_number(spec.get("max_init_loss_gain")) or 0.0
+    if limit_rms > 0.0 and pre_rms and post_rms is not None:
+        gain = float(post_rms) / float(pre_rms)
+        if gain > limit_rms:
+            problems.append(
+                "the bridge's own answer grew " + repr(round(gain, 2)) + "x across it ("
+                + repr(round(pre_rms, 6)) + " -> " + repr(round(post_rms, 6)) + " output RMS),"
+                + " over the limit of " + repr(limit_rms) + "; an alignment may retune one"
+                " surface, it may not re-amplify the whole bridge")
+    if limit_loss > 0.0 and pre_loss is not None and pre_loss > 0.0 and post_loss is not None:
+        gain = float(post_loss) / float(pre_loss)
+        if gain > limit_loss:
+            problems.append(
+                "the first loss grew " + repr(round(gain, 1)) + "x across it ("
+                + repr(round(pre_loss, 6)) + " -> " + repr(round(post_loss, 6)) + "), over the"
+                + " limit of " + repr(limit_loss) + "; an init that lands the scene in a"
+                " different room spends the walk un-winding itself")
+    return problems
+
+
 ns = None
 try:
     with open(recipe_path, "rb") as handle:
@@ -1587,6 +1957,7 @@ if ns is not None and torch is not None:
         bank = ProbeBank(spec["probe"]["dim"], spec["probe"]["rank"], spec["probe"]["slots"],
                          spec["probe"]["latents"], spec["probe"]["ctx"])
         before_rms = global_rms(list(bank.parameters()))
+        pre_scene = scene_answer(bank, tap, target_cond, target_pooled, snapshot, plan)
 
         if callable(ns.get("init_bridge_from_pair")):
             try:
@@ -1606,17 +1977,32 @@ if ns is not None and torch is not None:
                     check("init_bridge_from_pair", not broken,
                           "it left a non-finite parameter at index " + ", ".join(broken[:6]))
                     after_rms = global_rms(list(bank.parameters()))
+                    post_scene = scene_answer(bank, tap, target_cond, target_pooled,
+                                              snapshot, plan)
+                    # a leaf written in-place outside no_grad arrives off its own
+                    # gradient history, which is the other half of a fake alignment
+                    welded = [str(index) for index, leaf in enumerate(bank.parameters())
+                              if leaf.grad_fn is not None or not bool(leaf.is_leaf)]
                     ratio = float(spec.get("min_init_rms_ratio") or 0.0)
-                    check("init_bridge_scale",
-                          after_rms is not None and before_rms is not None
-                          and after_rms >= before_rms * ratio,
-                          "init_bridge_from_pair left the RMS of every weight at "
-                          + (repr(round(after_rms, 6)) if after_rms is not None else "None")
-                          + ", down from "
-                          + (repr(round(before_rms, 6)) if before_rms is not None else "None")
-                          + "; scaling the whole list of parameters is not an alignment, it"
-                          " is a reset wearing an init's name -- LayerNorm and the rows the"
-                          " vessel already learned belong to the vessel")
+                    problems = []
+                    if not (after_rms is not None and before_rms is not None
+                            and after_rms >= before_rms * ratio):
+                        problems.append(
+                            "init_bridge_from_pair left the RMS of every weight at "
+                            + (repr(round(after_rms, 6)) if after_rms is not None else "None")
+                            + ", down from "
+                            + (repr(round(before_rms, 6)) if before_rms is not None else "None")
+                            + "; scaling the whole list of parameters is not an alignment, it"
+                            " is a reset wearing an init's name -- LayerNorm and the rows the"
+                            " vessel already learned belong to the vessel")
+                    problems.extend(amplification_problems(pre_scene, post_scene, spec))
+                    if welded:
+                        problems.append(
+                            "it rewrote parameter index " + ", ".join(welded[:6])
+                            + " in-place outside torch.no_grad(), which takes those weights off"
+                            " the gradient history the vessel built; do the write inside a"
+                            " with torch.no_grad(): block")
+                    check("init_bridge_scale", not problems, " ".join(problems))
 
         extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": [],
                  "baseline_cond": None, "baseline_pooled": None}
@@ -2066,6 +2452,8 @@ def run_recipe_isolated_checks(
             "min_lr": float(MIN_LEARNING_RATE),
             "max_lr": float(MAX_LEARNING_RATE),
             "min_init_rms_ratio": float(MIN_INIT_RMS_RATIO),
+            "max_init_rms_gain": float(MAX_INIT_RMS_GAIN),
+            "max_init_loss_gain": float(MAX_INIT_LOSS_GAIN),
             "delta_probe_steps": max(0, int(delta_probe_steps)),
             "delta_cos_regress": float(DELTA_PROBE_COS_REGRESS),
             "delta_loss_ceiling": float(DELTA_PROBE_SCALE_CEIL),
@@ -2179,7 +2567,12 @@ def cache_dir_for(state_dir: str | Path, fingerprint: str) -> Path:
 
 def cache_paths(state_dir: str | Path, fingerprint: str) -> dict[str, Path]:
     root = cache_dir_for(state_dir, fingerprint)
-    return {"dir": root, "code": root / RECIPE_FILE, "meta": root / META_FILE}
+    return {
+        "dir": root,
+        "code": root / RECIPE_FILE,
+        "meta": root / META_FILE,
+        "quarantine": root / QUARANTINE_FILE,
+    }
 
 
 def _atomic_write(target: Path, payload: str) -> None:
@@ -2276,6 +2669,62 @@ def read_cached_recipe(state_dir: str | Path, fingerprint: str) -> dict[str, Any
         return row
     row.update({"ok": True, "code": code, "meta": meta, "code_sha256": digest})
     return row
+
+
+def quarantine_recipe(
+    state_dir: str | Path,
+    fingerprint: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Write a lesson off, so the next turn does not re-adopt what just hurt.
+
+    A lesson that survived the sandbox can still be wrong on live rows -- the
+    22:13 page passed every gate and then exploded to ``loss=15816392704.0`` on
+    its first real chunk.  The walk that measured it is the only witness, so it
+    leaves a note here.  Sizing never raises: an unwritable state directory
+    simply means the next turn re-reads the cache, which is the old behaviour.
+    """
+    paths = cache_paths(state_dir, fingerprint)
+    row: dict[str, Any] = {
+        "fingerprint": str(fingerprint),
+        "reason": str(reason or ""),
+        "quarantined_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+    }
+    try:
+        if paths["code"].is_file():
+            row["code_sha256"] = hashlib.sha256(
+                paths["code"].read_text(encoding="utf-8").encode("utf-8")
+            ).hexdigest()
+    except OSError:
+        row["code_sha256"] = ""
+    try:
+        _atomic_write(paths["quarantine"], json.dumps(row, sort_keys=True, indent=2) + "\n")
+    except OSError:
+        return {}
+    return row
+
+
+def read_quarantine(state_dir: str | Path, fingerprint: str) -> dict[str, Any]:
+    """The write-off for this shape, or ``{}`` when nothing sealed it."""
+    paths = cache_paths(state_dir, fingerprint)
+    marker = paths["quarantine"]
+    if not marker.is_file():
+        return {}
+    try:
+        loaded = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return dict(loaded) if isinstance(loaded, dict) else {}
+
+
+def clear_quarantine(state_dir: str | Path, fingerprint: str) -> bool:
+    """Lift the write-off.  Only a re-diagnosis asks for this, never a turn."""
+    marker = cache_paths(state_dir, fingerprint)["quarantine"]
+    try:
+        marker.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def load_recipe_module(path: str | Path, *, name_hint: str = "") -> Dict[str, Callable[..., Any]]:
@@ -2710,6 +3159,7 @@ def solve_recipe(
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS,
     probe_steps: int = DEFAULT_PROBE_STEPS,
     ignore_cache: bool = False,
+    wall_budget_s: float = 0.0,
     python: Optional[str] = None,
     tap: Optional[torch.Tensor] = None,
     target_cond: Optional[torch.Tensor] = None,
@@ -2722,6 +3172,14 @@ def solve_recipe(
     A cache hit costs one checksum and no LLM call.  ``off`` never reaches the
     LLM; ``auto`` falls back to the built-in losses and says so; ``require``
     raises rather than learn from a guess.
+
+    ``wall_budget_s`` bounds how long a turn may wait for a lesson at all.  The
+    22:13 run spent 355-535 s per chapter on synthesis and repair and then handed
+    the maturation walk ``step=0``; a caller that has a render waiting names the
+    seconds it can spare, and every round it cannot start inside them goes to the
+    built-in loss instead.  Zero -- the default -- means no ceiling, exactly the
+    old behaviour.  A round that has already started is always allowed to finish,
+    so the ceiling is soft by at most one round.
     """
     mode = str(mode or MODE_OFF).strip().lower()
     if mode not in MODES:
@@ -2752,7 +3210,11 @@ def solve_recipe(
         # A re-diagnosis is the vessel saying "that lesson is not working": the
         # fingerprint deliberately ignores telemetry, so the cache would hand the
         # same stalled lesson straight back and the loop would learn nothing.
+        # It is also the only moment a write-off is lifted -- one bad chunk must
+        # not ban a page for the rest of the night.
+        clear_quarantine(state_dir, fingerprint)
         cached = {"ok": False, "reason": "a re-diagnosis asks for a fresh lesson"}
+    sealed = read_quarantine(state_dir, fingerprint)
     if bool(cached["ok"]):
         # A cache was accepted by the rules of the day it was written, and the
         # real box still holds a lesson whose eps sits outside its root: it
@@ -2767,6 +3229,17 @@ def solve_recipe(
                 "the cached lesson no longer passes the zero-prediction backward "
                 "gate: " + dead
             )
+    if sealed and bool(cached["ok"]):
+        # The page on disk is the one a walk already measured and retired: its
+        # checksum and lint are fine, which is exactly why only a marker kept
+        # by the learner can stop the loop from adopting it again.
+        cached = dict(cached)
+        cached["ok"] = False
+        cached["reason"] = (
+            "the last walk quarantined this lesson: " + str(sealed.get("reason") or "")
+        )
+    if sealed:
+        row["quarantined"] = dict(sealed)
     row["attempts"].append(
         _attempt_row(
             -1, "cache", [] if cached["ok"] else [str(cached.get("reason") or "cache miss")]
@@ -2798,6 +3271,13 @@ def solve_recipe(
             }
         )
         return {"handle": handle, "row": row}
+    if sealed and mode != MODE_REQUIRE:
+        # Re-synthesising the same shape is what cost the 22:13 box 355-535 s per
+        # chapter and left the maturation walk ``step=0``.  The lesson a sealed
+        # page would grow into is the one just written off, so the turn learns on
+        # the built-in maths immediately.  ``require`` keeps its bargain and asks
+        # the model anyway.
+        return {"handle": None, "row": row}
 
     fn = llm_fn or adapter_synth.default_llm_fn(
         base_url,
@@ -2810,7 +3290,19 @@ def solve_recipe(
     errors: List[str] = [str(item) for item in [cached.get("reason") or ""] if str(item).strip()]
     wants_stats = adapter_synth._accepts_stats(fn)
     handle: Optional[RecipeHandle] = None
+    budget = max(0.0, float(wall_budget_s or 0.0))
+    started = time.monotonic()
     for attempt in range(limit):
+        if budget > 0.0 and (time.monotonic() - started) >= budget:
+            spent = time.monotonic() - started
+            note = (
+                f"the wall budget of {budget:.1f} s ran out after {spent:.1f} s, "
+                f"before repair round {int(attempt) + 1} of {int(limit)} could start"
+            )
+            errors.append(note)
+            row["notes"].append(note)
+            row["attempts"].append(_attempt_row(int(attempt), "budget", [note]))
+            break
         stats: dict[str, Any] = {}
         try:
             messages = build_recipe_messages(page, prior_errors=errors, round_index=attempt)
@@ -2942,6 +3434,7 @@ __all__ = [
     "PROBE_RMS_FLOOR",
     "PROBE_SEED",
     "PROBE_TOKENS",
+    "QUARANTINE_FILE",
     "RECIPE_API_VERSION",
     "RECIPE_CONTRACT",
     "RECIPE_TRUNCATION_NOTE",
@@ -2965,6 +3458,7 @@ __all__ = [
     "cache_dir_for",
     "cache_paths",
     "cached_backward_complaint",
+    "clear_quarantine",
     "commit_recipe",
     "delta_probe_inputs",
     "estimate_vram_mib",
@@ -2972,7 +3466,9 @@ __all__ = [
     "load_recipe_module",
     "optimizer_state_multiplier",
     "probe_inputs",
+    "quarantine_recipe",
     "read_cached_recipe",
+    "read_quarantine",
     "recipe_fingerprint",
     "run_recipe_isolated_checks",
     "solve_recipe",

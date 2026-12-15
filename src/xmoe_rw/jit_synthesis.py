@@ -249,6 +249,20 @@ DEFAULT_BG_SLOT_WINDOW = 4
 #: chunk of poisoned refusals is proof the page -- not the schedule -- is at
 #: fault, which is exactly the point at which carrying on costs another 32 steps.
 RECIPE_GRAD_FAULT_STEPS = 8
+#: The absolute loss a self-written lesson may reach before the walk stops
+#: trusting it.  The 22:13 box cached a page that passed every sandbox gate and
+#: then reported ``loss=15816392704.0`` with ``cos_pooled=-0.094`` and
+#: ``delta_rel_mse_cond=4.12e9`` on its first real chunk (`server_8002.log:1147`)
+#: -- its ``init_bridge_from_pair`` had multiplied every trainable tensor by up
+#: to 4x, which a multi-layer body turns into an exponential.  Every built-in
+#: term of this pipeline is a floored relative error around O(1), so a lesson
+#: that arrives four orders of magnitude louder is not learning a harder scale:
+#: it is describing a different picture.
+RECIPE_LOSS_EXPLOSION_ABS = 1.0e4
+#: ... and how far above the first step it *did* accept the same lesson may go.
+#: An absolute number alone is blind to a lesson that legitimately prices the
+#: scene higher, so the ceiling is the roomier of the two.
+RECIPE_LOSS_EXPLOSION_RATIO = 10.0
 #: closest remembered fork worth copying weights out of when a new scene forks
 WARM_FORK_MIN_SIM = 0.35
 
@@ -313,6 +327,15 @@ DISTILL_MODE_AUTO = distill_synth.MODE_AUTO
 DISTILL_MODE_OFF = distill_synth.MODE_OFF
 DISTILL_MODE_REQUIRE = distill_synth.MODE_REQUIRE
 DEFAULT_DISTILL_MAX_REPAIRS = int(distill_synth.DEFAULT_MAX_REPAIR_ROUNDS)
+#: How long one turn may wait for a lesson at all, in wall-clock seconds.  The
+#: 22:13 run spent 355-535 s per chapter on synthesis and self-repair, then ran
+#: out of ``bg_evolve_budget_s`` (120 s) before the maturation walk could take a
+#: single step: every chapter logged ``step=0``.  The first draft is always
+#: allowed to start -- it is the only attempt that can produce a lesson at all --
+#: and it is the *repair* rounds that this ceiling cuts, which is what turned
+#: 535 s (three repairs, four model calls) back into a draft plus the walk.
+#: Zero disables the ceiling and restores the old unbounded wait.
+DEFAULT_DISTILL_SYNTH_BUDGET_S = 90.0
 
 #: The learner's very first act is a chat call, and on the real 8002 box that
 #: call landed while the caller was still running ``l2_promote``: the promote
@@ -1783,7 +1806,13 @@ class JitGuard:
                 bad.append(name)
         return bad
 
-    def step(self, loss: torch.Tensor, *, params: Sequence[torch.Tensor] | None = None) -> dict[str, Any]:
+    def step(
+        self,
+        loss: torch.Tensor,
+        *,
+        params: Sequence[torch.Tensor] | None = None,
+        refuse_above: float | None = None,
+    ) -> dict[str, Any]:
         """Backward, guard, step.  Returns a row for the run log."""
         self.attempts += 1
         wanted = list(params) if params is not None else [
@@ -1803,6 +1832,17 @@ class JitGuard:
             self.rolled_back += 1
             self.restore(state)
             row["refused"] = "non_finite_loss"
+            return row
+        if refuse_above is not None and value > float(refuse_above):
+            # Finite is not the same as sane.  A page that prices the scene four
+            # orders of magnitude above the ceiling has already left the room the
+            # scene is in, and a backward through it costs the card a chunk to
+            # learn that -- so the step is refused before the graph is walked, and
+            # the weights go straight back to the last step that made sense.
+            self.rolled_back += 1
+            self.restore(state)
+            row["refused"] = "loss_explosion"
+            row["refuse_above"] = float(refuse_above)
             return row
         loss.backward()
         bad = non_finite_parameters(self.module)
@@ -2267,6 +2307,7 @@ _CONFIG_KINDS: dict[str, str] = {
     "adapter_max_repairs": "int",
     "distill_mode": "str",
     "distill_max_repairs": "int",
+    "distill_synth_budget_s": "float",
     "fork_source_policy": "str",
     "use_default_encoder": "bool?",
     "graduation_mode": "str",
@@ -2389,6 +2430,9 @@ class JitSynthesisConfig:
     #: install that never opted in is still taught by the built-in losses
     distill_mode: str = ""
     distill_max_repairs: int = DEFAULT_DISTILL_MAX_REPAIRS
+    #: seconds a turn may spend drafting a lesson before the built-in losses carry
+    #: the walk; see :data:`DEFAULT_DISTILL_SYNTH_BUDGET_S`
+    distill_synth_budget_s: float = DEFAULT_DISTILL_SYNTH_BUDGET_S
     #: empty asks ``XMOE_RW_FORK_POLICY``; the answer defaults to the warm L2/L1
     #: experts that actually fired and falls back to the cold slots when none did
     fork_source_policy: str = ""
@@ -2480,6 +2524,12 @@ class JitSynthesisConfig:
                 f"distill_max_repairs may not be negative, got {self.distill_max_repairs}"
             )
         self.distill_max_repairs = int(self.distill_max_repairs)
+        if float(self.distill_synth_budget_s) < 0.0:
+            raise JitSynthesisError(
+                "distill_synth_budget_s may not be negative, got "
+                f"{self.distill_synth_budget_s}"
+            )
+        self.distill_synth_budget_s = float(self.distill_synth_budget_s)
         policy = str(self.fork_source_policy or "").strip().lower()
         if policy:
             try:
@@ -3806,6 +3856,10 @@ class JitSynthesisSession:
         #: because a fresh page -- the one a revision hands over -- deserves its own
         #: window, so the count restarts the moment the handle changes.
         self._lesson_watched: "distill_synth.RecipeHandle | None" = None
+        #: why this turn stepped over the lesson's requested head start, once.
+        #: An alignment is a starting position, and a bank that arrived already
+        #: taught is not at a starting position -- see :meth:`_recipe_align`.
+        self._align_skipped = ""
         self._lesson_grad_refusals = 0
         self._header_summary: dict[str, Any] | None = None
         #: the experts this turn watched the router fire, and the policy that
@@ -4499,6 +4553,82 @@ class JitSynthesisSession:
                 "accepted_before_fallback": int(guard.accepted),
             }
 
+    def _watch_loss_explosion(
+        self,
+        recipe: "distill_synth.RecipeHandle",
+        row: Mapping[str, Any],
+        guard: JitGuard,
+        *,
+        stage: str,
+        step: int,
+    ) -> None:
+        """Write a lesson off the moment it prices the scene out of the room.
+
+        The 22:13 box cached a page that passed every sandbox gate and then ran
+        ``loss=15816392704.0`` with ``cos_pooled=-0.094`` and
+        ``delta_rel_mse_cond=4.12e9`` on its first live chunk
+        (`server_8002.log:1147`): its ``init_bridge_from_pair`` had multiplied
+        every trainable tensor by up to 4x, which a multi-layer body turns into
+        an exponential.  The number was finite, so :class:`JitGuard` accepted
+        all 96 steps of it and the maturation walk spent its whole budget
+        teaching a picture that had nothing to do with the one on disk.
+
+        Finite is not sane, so the ceiling lives next to the guard: once a step
+        is refused for price, the page is retired on the spot -- the walk keeps
+        going on the built-in maths instead of grinding to ``step=0`` -- and the
+        cache entry is quarantined so the *next* turn does not re-adopt the same
+        hurt.  The 11:39 run lost 96 steps to a slower version of this same
+        mistake (a monotone retreat it never noticed); a price tripwire stops it
+        at step one.
+
+        ``require`` keeps its bargain: the page stays, the fault is recorded,
+        and nothing is written off behind the operator's back.
+        """
+        if str(row.get("refused") or "") != "loss_explosion":
+            return
+        if self._lesson_dropped is recipe:
+            # Already retired: a bad page is not written off twice.
+            return
+        loss_value = _finite_or_none(row.get("loss"))
+        ceiling = _finite_or_none(row.get("refuse_above"))
+        measured = "not a number" if loss_value is None else format(loss_value, ".6g")
+        asked_for = "no ceiling" if ceiling is None else format(ceiling, ".6g")
+        fault = (
+            f"the self-written loss reached {measured} against a ceiling of "
+            f"{asked_for}, which is "
+            f"{RECIPE_LOSS_EXPLOSION_ABS:.6g} absolutely and "
+            f"{RECIPE_LOSS_EXPLOSION_RATIO:.6g} x the first step it accepted"
+        )
+        if self.config.distill_mode_choice() == distill_synth.MODE_REQUIRE:
+            self._record_lesson_fault(fault, stage=stage, step=step, fell_back=False)
+            self._note(
+                f"stage {stage} priced a require step out at {int(step)}: {fault}, "
+                "and the page is held because this run asked to be held to it"
+            )
+            return
+        self._lesson_dropped = recipe
+        self._record_lesson_fault(fault, stage=stage, step=step, fell_back=True)
+        self._note(
+            f"stage {stage} set the self-written lesson aside at step {int(step)}: "
+            f"{fault}, so the built-in loss carries the rest of the walk"
+        )
+        if self._recipe_row:
+            self._recipe_row["loss_explosion_fallback"] = {
+                "reason": fault,
+                "loss": loss_value,
+                "ceiling": ceiling,
+                "abs_ceiling": float(RECIPE_LOSS_EXPLOSION_ABS),
+                "ratio_ceiling": float(RECIPE_LOSS_EXPLOSION_RATIO),
+                "refused_above_step": int(step),
+                "accepted_before_fallback": int(guard.accepted),
+            }
+        state_dir = str(self.state_dir or self.config.rw_state_dir or "")
+        fingerprint = str(self._recipe_row.get("fingerprint") or "")
+        if state_dir and fingerprint:
+            sealed = distill_synth.quarantine_recipe(state_dir, fingerprint, fault)
+            if sealed and self._recipe_row:
+                self._recipe_row["quarantined"] = sealed
+
     def _train(
         self,
         steps: int,
@@ -4610,6 +4740,10 @@ class JitSynthesisSession:
         # the walk descends from an answer instead of from silence.  It is a
         # no-op for the Perceiver, and a no-op once the same scenes are in hand.
         self._prime_cond_bridge_closed_form(pairs)
+        # What a self-written lesson may cost is measured against that lesson,
+        # not against a magic number: the first step it accepts sets the scale,
+        # and the absolute floor is there for a page that is loud from step zero.
+        first_accepted_loss: float | None = None
         for step in range(int(steps)):
             # A step boundary is where the cut lands, and step zero is not one:
             # a stage A-1 that stopped before its first step has done no work at
@@ -4704,7 +4838,15 @@ class JitSynthesisSession:
                     terms += 1
             if total is None:
                 break
-            row = guard.step(total / max(1, terms))
+            refuse_above: float | None = None
+            if recipe is not None and self._lesson_dropped is not recipe:
+                refuse_above = RECIPE_LOSS_EXPLOSION_ABS
+                if first_accepted_loss is not None:
+                    refuse_above = max(
+                        refuse_above,
+                        float(first_accepted_loss) * RECIPE_LOSS_EXPLOSION_RATIO,
+                    )
+            row = guard.step(total / max(1, terms), refuse_above=refuse_above)
             n = max(1, terms)
             row.update(
                 {
@@ -4749,12 +4891,17 @@ class JitSynthesisSession:
                     row["refused"] = "quality_regression"
             rows.append(row)
             self.loss_curve.append(row)
+            if first_accepted_loss is None and str(row["refused"] or "") == "":
+                measured = _finite_or_none(row.get("loss"))
+                if measured is not None:
+                    first_accepted_loss = measured
             if recipe is not None:
                 # The forward value passed, so ask the question the guard alone
                 # can answer: did this lesson's backward teach anything at all?
                 self._watch_backward_fault(
                     recipe, row, guard, stage=stage, step=step
                 )
+                self._watch_loss_explosion(recipe, row, guard, stage=stage, step=step)
             if stage == "stage_a1":
                 # a worker polls this while the vessel is still thinking, so the
                 # counter has to move with every accepted step, not at the end
@@ -4970,6 +5117,16 @@ class JitSynthesisSession:
                 "teacher even where a graduated fork would have skipped it"
             )
         steps = int(cfg.bootstrap_steps if self.mode == MODE_BOOTSTRAP else cfg.evolve_steps)
+        # Whether the first picture of this scene ships from the expert or from
+        # the teacher decides what stage A-1 exists for.  A teacher draw needs no
+        # learned weights yet, so the pre-think window may stay empty; an expert
+        # draw is standing on exactly those weights, so the same window has to
+        # distil while the vessel is still writing.
+        try:
+            ship_from_expert = bool(cfg.apply_from_first_choice())
+        except Exception as exc:  # pragma: no cover - a bad knob must not bite
+            self._note(f"apply settings unreadable: {type(exc).__name__}: {exc}")
+            ship_from_expert = False
         self.teacher = self._teacher_factory()
         self.teacher_backend = str(getattr(self.teacher, "backend", cfg.teacher))
         # an ``auto`` backend says out loud which teacher it picked and why, so a
@@ -5012,11 +5169,21 @@ class JitSynthesisSession:
                 # owns that teaching is booked while the encoders are still up.
                 self._bg_pairs = list(self._pre_pairs)
                 self._register_fork(remembered)
-                steps = 0
-                self._note(
-                    f"{cfg.evolve_strategy}: draw one ships on the teacher, "
-                    "the fork matures after the render"
-                )
+                if ship_from_expert:
+                    # The card this turn draws with is the learner's own hand, so
+                    # the walk keeps its steps and runs beside the think: every
+                    # accepted step lands in the same bank the render reads, and
+                    # stage A-2 continues from there instead of starting cold.
+                    self._note(
+                        f"{cfg.evolve_strategy}: draw one ships from the expert, so "
+                        "stage A-1 distils beside the think and the render inherits it"
+                    )
+                else:
+                    steps = 0
+                    self._note(
+                        f"{cfg.evolve_strategy}: draw one ships on the teacher, "
+                        "the fork matures after the render"
+                    )
         self._a1_steps = steps
         self._a1_open = time.perf_counter()
         if steps <= 0:
@@ -8867,6 +9034,7 @@ class JitSynthesisSession:
                 base_url=cfg.llm_base_url,
                 model=cfg.llm_model,
                 max_repair_rounds=int(cfg.distill_max_repairs),
+                wall_budget_s=float(cfg.distill_synth_budget_s),
                 ignore_cache=bool(ignore_cache),
             )
         except distill_synth.DistillSynthError as exc:
@@ -8913,9 +9081,33 @@ class JitSynthesisSession:
 
         Alignment is a starting position, not a promise: a bridge that cannot be
         aligned still trains, so a failure here is reported and stepped over.
+
+        And it is a *starting* position only.  The 22:13 box reopened a maturing
+        fork for its next chapter, ran the lesson's ``init_bridge_from_pair`` over
+        weights that had already been taught for a chunk, and the walk spent its
+        budget un-winding the head start: a page that scales what it was handed
+        cannot tell a blank sheet from a trained one, but the session can.  A bank
+        that came off the SSD, a fork adopted from the pool, or a fork that has
+        already graduated therefore keeps its weights and says so, and only a
+        genuinely fresh bridge takes the alignment.
         """
         if not self._bg_pairs:
             return {}
+        if self._fork_is_gated():
+            reason = "this fork has already graduated, its weights are the answer"
+        elif self._bank_remembered and not self._bank_is_blank():
+            reason = "this turn inherited taught weights from the state directory"
+        else:
+            reason = ""
+        if reason:
+            if not self._align_skipped:
+                self._align_skipped = reason
+                self._note(
+                    "the self-written lesson asked for a head start and was told no: "
+                    + reason + ", so the alignment was stepped over and the learned "
+                    "weights kept"
+                )
+            return {"skipped": reason}
         pair = self._bg_pairs[0]
         try:
             with torch.no_grad():
@@ -9667,6 +9859,7 @@ __all__ = [
     "DEFAULT_DELTA_GATE_COS",
     "DEFAULT_DISTILL_BALANCE_WEIGHT",
     "DEFAULT_DISTILL_MAX_REPAIRS",
+    "DEFAULT_DISTILL_SYNTH_BUDGET_S",
     "DEFAULT_EVOLVE_STEPS",
     "DEFAULT_FEATURE_BLOCK_UNIT",
     "DEFAULT_FEATURE_BLOCKS",
@@ -9718,6 +9911,8 @@ __all__ = [
     "PHASE_A_BUDGET_GIB",
     "PHASE_B_BUDGET_GIB",
     "R_STATE_FILENAME",
+    "RECIPE_LOSS_EXPLOSION_ABS",
+    "RECIPE_LOSS_EXPLOSION_RATIO",
     "REPLAY_STATE_FILENAME",
     "STAGE_ABORTED",
     "STAGE_FINISHED",
