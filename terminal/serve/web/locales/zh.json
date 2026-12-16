@@ -309,5 +309,8 @@
   "chat.autoDrawing": "正在为本条回答绘制图片…",
   "chat.inlineDrawing": "正在绘制插图 #{n}…",
   "chat.autoImagePrompt": "绘制所用: {p}",
-  "chat.autoImageFail": "图片未能绘制"
+  "chat.autoImageFail": "图片未能绘制",
+  "images.progressive": "继续学习并重新绘制每一章",
+  "images.progressiveTitle": "关闭：每章只画一张，自我进化的回合一旦自认为完成就停止学习。开启：写下一章时仍继续蒸馏，并在每章结束时用最新的权重把之前所有章重新绘制 - 先前的图片留在页面上，新的重绘添加在它的下方。",
+  "chat.inlineRevisions": "后续重绘"
 }

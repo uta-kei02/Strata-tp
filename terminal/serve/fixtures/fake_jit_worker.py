@@ -30,11 +30,22 @@ STRATA_JIT_MOCK=<json>, how the stand-in behaves:
   bg_no_graduate    it keeps stepping and never opens the gate (a fork that stays immature)
   bg_strategy=<s>   what bg_evolve_status calls the strategy when the request named none
   metrics=<obj>     the self-evolution figures, over the ones its sibling module carries
+  post_target_reached
+                    whether the after-chapters walk cleared the bar (true) or ran out of its caps (false)
+  post_steps /
+  post_rolled_back /
+  post_before /
+  post_after        what that walk says it reached: steps taken, whether it shipped its opening weights, and the
+                    two scored points around it
+  post_reason       why it stopped
 
 Beside the four draw commands it answers xmoe_rw's five learning-pool ones - fork_l2 / meta_map / pool_status /
-bg_evolve_status / linguistic_step - from a ledger it keeps in its own memory, in the shapes the real pool hands
-over (ForkRecord.as_dict, L2ForkPool.stats, build_meta_map, _blank_bg_row), so serve's pool wiring and its status
-page are watched against a protocol rather than against something that only says ok.  Like the real worker it wants
+bg_evolve_status / linguistic_step - and the two commands of a progressive chapter cycle, rerender_chapters /
+post_chapter_evolve - from a ledger it keeps in its own memory, in the shapes the real pool hands
+over (ForkRecord.as_dict, L2ForkPool.stats, build_meta_map, _blank_bg_row, _picture_row, post_chapter_evolve), so
+serve's pool wiring, its progressive re-draw and its status page are watched against a protocol rather than against
+something that only says ok.  A re-draw books nothing new: it paints each chapter the walk remembered, from the one
+fork and slot set pinned on the first chapter, at the path the caller named.  Like the real worker it wants
 rw_state_dir (or XMOE_RW_STATE_DIR) before it will reach that ledger, and refuses in the same words when neither
 names one (xmoe_rw's error rows are "<cmd>: JitWorkerError: <why>", and a worker too old to know the command is
 exactly what serve has to survive).  keep_open: true on finalize_and_render or abort means this drawer stays for the
@@ -73,10 +84,21 @@ LEARN: dict = {"state": "new", "running": False, "steps": 0, "chunks": 0, "reaso
 POOL: dict = {}                                     # fork_id -> the record, as the pool would hand it over
 BOOKED: list = []                                   # in booking order, which is how this ledger counts turns
 T0 = time.monotonic()                               # when this process came up, for elapsed_sec
+# The progressive walk, in two halves.  "scenes" is what a re-draw needs to reproduce a chapter - its own prompt,
+# tap file, seed and size - and "fork_id" plus "cold_slot_keys" is the one thing that may not move while the walk
+# goes on, because chapter two re-drawing chapter one "with what it has learned" is only a fact while the fork and
+# the eight seats are the ones chapter one learned on.  The real worker keeps the pair in progressive_pin.json on
+# the SSD and the book in jit_synthesis.remember_progressive_scene; this drawer *is* the session, so memory holds
+# both for exactly as long as the session does.
+PROGRESSIVE: dict = {"fork_id": "", "cold_slot_keys": [], "scenes": []}
 # The commands that would open a new turn, and therefore make the learner hand its weights back first
 # (jit_synthesis.yield_background).  "status" and the two read-only status commands are not among them: the real
 # loop answers those without touching the session or the manifest at all.
-YIELDS = ("pre_evolve", "finalize_and_render", "abort", "fork_l2", "meta_map", "linguistic_step")
+# rerender_chapters and post_chapter_evolve are among them: xmoe_rw's own handlers call session.yield_background()
+# before drawing a revision and before teaching past the last chapter, so a revision never reads weights that are
+# mid-update and never writes a manifest behind a learner.
+YIELDS = ("pre_evolve", "finalize_and_render", "abort", "fork_l2", "meta_map", "linguistic_step",
+          "rerender_chapters", "post_chapter_evolve")
 
 
 def settings() -> dict:
@@ -155,6 +177,139 @@ def paint(row: dict, mock: dict) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def slot_keys(row: dict) -> list:
+    """The seats a fork was grown on, spelled the way a report spells them.
+
+    A request hands them over as [layer, expert] pairs (serve/images.py parse_cold); a report hands them over as
+    "L0/E13" strings.  A drawer handed neither pins the pair it has always drawn on: what a revision has to keep
+    is the same eight seats across every chapter of one walk, not whichever spelling happened to arrive."""
+    out: list = []
+    for item in (row.get("cold_experts") or []):
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            out.append(f"L{item[0]}/E{item[1]}")
+        elif isinstance(item, dict) and "layer" in item and "expert" in item:
+            out.append(f"L{item['layer']}/E{item['expert']}")
+        elif isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out or ["L0/E13", "L0/E59"]
+
+
+def pin(row: dict) -> dict:
+    """The one fork and the one slot set of this walk: taken on the first chapter, never moved after it."""
+    if not PROGRESSIVE["fork_id"]:
+        PROGRESSIVE["fork_id"] = str((BOOKED[-1] if BOOKED else {}).get("fork_id")
+                                     or LEARN["fork_id"] or "F00001")
+    if not PROGRESSIVE["cold_slot_keys"]:
+        PROGRESSIVE["cold_slot_keys"] = slot_keys(row)
+    return {"fork_id": PROGRESSIVE["fork_id"], "cold_slot_keys": list(PROGRESSIVE["cold_slot_keys"])}
+
+
+def remember(row: dict) -> dict:
+    """Book the chapter this command was drawing, so a later revision may ask for it again.
+
+    Off the walk nothing is booked at all - xmoe_rw's _remember_scene opens with that same guard - and a command
+    that named no scene names no chapter.  What gets kept is the request rather than a copy of the page: a re-draw
+    has to reproduce the chapter apart from the weights, so the prompt, seed and size are the chapter's own.
+    pre_evolve and finalize_and_render of one chapter land on the same tag; the fuller of the two replaces the
+    other instead of booking the story twice, which is how the real one avoids a second entry per chapter."""
+    if not bool(row.get("progressive_rerender")):
+        return {}
+    name = str(row.get("scene_tag") or "").strip()
+    if not name:
+        return {}
+    out = str(row.get("out_png") or "")
+    scene = {"tag": name, "prompt": str(row.get("prompt") or ""), "seed": row.get("seed"),
+             "width": row.get("width"), "height": row.get("height"), "steps": row.get("steps"),
+             "out_png": out if out and out != "None" else ""}
+    for at, old in enumerate(PROGRESSIVE["scenes"]):
+        if old["tag"] != name:
+            continue
+        if scene["out_png"] or not old["out_png"]:
+            PROGRESSIVE["scenes"][at] = scene
+        return dict(scene)
+    PROGRESSIVE["scenes"].append(scene)
+    return dict(scene)
+
+
+def out_pngs(row: dict) -> dict:
+    """`renders` as a scene-tag -> output-path map.  serve/images.py sends the bare map; the list of
+    {tag, out_png} rows is the other shape xmoe_rw's worker accepts.  Neither at all means nowhere to draw."""
+    if isinstance(row.get("renders"), dict):
+        return {str(k): str(v) for k, v in row["renders"].items() if v}
+    out: dict = {}
+    for item in (row.get("renders") or []):
+        if isinstance(item, dict) and item.get("tag") and (item.get("out_png") or item.get("path")):
+            out[str(item["tag"])] = str(item.get("out_png") or item.get("path"))
+    return out
+
+
+def redraw(tag: str, row: dict, mock: dict) -> dict:
+    """One remembered chapter, drawn again with the weights the walk has reached, in _picture_row's shape.
+
+    teacher_blend is 0.0 by definition: progressive mode ships every frame from the expert alone, so a revision
+    history is a history of one painter.  A scene whose file is gone answers ok=false with the reason, which is
+    what keeps one lost chapter from failing the whole re-draw (xmoe_rw's loop does the same per scene)."""
+    scene = next((s for s in PROGRESSIVE["scenes"] if s["tag"] == tag), None)
+    if scene is None:
+        return {"tag": tag, "ok": False, "error": f"this drawer has no scene {tag!r} to draw again"}
+    where = str(out_pngs(row).get(tag) or "")
+    if not where:
+        return {"tag": tag, "ok": False, "error": f"no output path was named for {tag!r}"}
+    landed = paint(dict(scene, out_png=where), mock)
+    fig = figures(mock)
+    return {"tag": tag, "ok": bool(landed), "path": where if landed else "",
+            "seed": scene.get("seed"), "teacher_blend": 0.0, "prompt": scene["prompt"],
+            "fork_id": pin(row)["fork_id"], "cold_slot_keys": list(pin(row)["cold_slot_keys"]),
+            "cos_cond": fig.get("eval_cos"), "cos_pooled": fig.get("eval_cos_pooled", 0.8642),
+            "delta_cos_cond": fig.get("eval_delta_cos", 0.9),
+            "delta_cos_pooled": fig.get("eval_delta_cos_pooled", 0.85),
+            "delta_rel_mse_cond": fig.get("eval_delta_rel_mse_cond", 0.12),
+            "png": {"ok": bool(landed)}}
+
+
+def walk(row: dict, mock: dict) -> dict:
+    """What the after-chapters teaching pass reached, as jit_synthesis.post_chapter_evolve reports it.
+
+    Whether the bar was cleared or the two caps ran out first is the branch serve has to tell apart, so
+    STRATA_JIT_MOCK names it: post_target_reached, post_steps, post_rolled_back, and post_before / post_after
+    rows of the six readings plus the quality the walk judged them by.  Untouched, this drawer clears the bar in
+    forty steps - the shape a chapter cycle's final four pictures are drawn from."""
+    reached = bool(mock.get("post_target_reached", True))
+    wanted = num(row.get("target_score"), 0.90)
+    limit = num(row.get("rel_mse_ceiling"), 0.25)
+    cap = int(num(row.get("max_steps"), 800))
+    steps = int(num(mock.get("post_steps"), 40 if reached else cap))
+    after = {"loss": 0.021, "cos_cond": 0.9123, "cos_pooled": 0.8642, "delta_cos_cond": 0.9012,
+             "delta_cos_pooled": 0.85, "delta_rel_mse_cond": 0.12}
+    if not reached:
+        after.update({"loss": 0.31, "cos_cond": 0.71, "cos_pooled": 0.69, "delta_cos_cond": 0.66,
+                      "delta_cos_pooled": 0.61, "delta_rel_mse_cond": 0.44})
+    for key in after:
+        after[key] = round(float(after[key]), 6)
+    before = {key: round(float(after[key]) - (0.2 if key.startswith("delta") or key.startswith("cos") else 0.3),
+                         6) for key in after}
+    over_before, over_after = mock.get("post_before"), mock.get("post_after")
+    if isinstance(over_before, dict):
+        before = dict(over_before)
+    if isinstance(over_after, dict):
+        after = dict(over_after)
+    for row_, scenes in ((before, len(PROGRESSIVE["scenes"])), (after, len(PROGRESSIVE["scenes"]))):
+        row_.setdefault("scenes", scenes)
+        row_.setdefault("target", wanted)
+        row_.setdefault("rel_mse_ceiling", limit)
+        if row_.get("quality") is None:
+            four = [row_.get(k) for k in ("cos_cond", "cos_pooled", "delta_cos_cond", "delta_cos_pooled")
+                    if isinstance(row_.get(k), (int, float))]
+            row_["quality"] = round(min(four), 6) if four else None
+    reason = str(mock.get("post_reason") or ("all four cosines and the length term cleared the bar"
+                                             if reached else f"out of room: {steps} steps"))
+    return {"ran": True, "steps": steps, "before": before, "after": after,
+            "final_target_reached": reached,
+            "rolled_back": bool(mock.get("post_rolled_back", False)), "reason": reason,
+            "target_score": wanted, "budget_s": num(row.get("budget_s"), 180.0),
+            "max_steps": cap, "rel_mse_ceiling": limit}
 
 
 def flags_of(argv: list) -> dict:
@@ -383,6 +538,10 @@ def dispatch(row: dict, cmd: str, mock: dict) -> int | None:
               "hidden_pre_exists": there(row.get("hidden_pre_path")),
               "cold_experts": row.get("cold_experts") or [], "threaded": bool(row.get("threaded")),
               "bootstrap_prompts": len(row.get("bootstrap_prompts") or [])})
+        # booked here, while the tap the vessel wrote is still in front of us: chapter four may ask for this
+        # chapter by name hours later, and the pair that must not move is pinned on the way in
+        remember(row)
+        pin(row)
         if mock.get("die_after_pre"):                     # it died mid-grow, before anything was ready
             return 0
         time.sleep(float(mock.get("sleep_pre") or 0))
@@ -392,6 +551,7 @@ def dispatch(row: dict, cmd: str, mock: dict) -> int | None:
     elif cmd == "finalize_and_render":
         if mock.get("die_mid_render"):                    # it died between the ask and the picture
             return 0
+        remember(row)                                     # the fuller half of the same chapter, by the same tag
         ok = paint(row, mock)
         STATE = "rendered"
         emit({"event": "done", "cmd": cmd, "ok": ok,
@@ -410,6 +570,32 @@ def dispatch(row: dict, cmd: str, mock: dict) -> int | None:
         # even a turn that drew nothing leaves its learner running when asked: the forks it booked this turn are
         # still worth maturing, and the next request is the one that takes the weights back
         return None if keep_open(row) else 0
+    elif cmd in ("rerender_chapters", "post_chapter_evolve"):
+        # The progressive walk's two commands.  Like the pool commands they answer and stay: the drawer is still
+        # standing on the same weights, the chapter cycle has more to ship after this answer, and neither command
+        # may end the turn.  Both need a session - a drawer that never tapped a chapter has nothing to draw again
+        # and nothing learned to keep teaching - and refuse in xmoe_rw's own words when asked too early, which is
+        # the error row serve has to survive with its chapters already shipped.
+        if STATE == "new":
+            emit({"event": "error", "cmd": cmd,
+                  "error": f"{cmd}: JitWorkerError: {cmd} needs a session: this worker has not drawn a chapter "
+                           "yet, so it has nothing to continue from"})
+        elif cmd == "rerender_chapters":
+            wanted = row.get("tags") or [s["tag"] for s in PROGRESSIVE["scenes"]]
+            if isinstance(wanted, str):
+                wanted = [wanted]
+            images = [redraw(str(tag), row, mock) for tag in wanted]
+            emit({"event": "rerender_chapters_ok", "cmd": cmd,
+                  "ok": bool(images) and all(bool(item.get("ok")) for item in images),
+                  "revision": str(row.get("revision") or ""), "images": images,
+                  "progressive": {"fork_id": PROGRESSIVE["fork_id"],
+                                  "cold_slot_keys": list(PROGRESSIVE["cold_slot_keys"]),
+                                  "scenes": [dict(s) for s in PROGRESSIVE["scenes"]]}})
+        else:
+            emit({"event": "post_chapter_evolve_ok", "cmd": cmd, "ok": True, "post_chapter": walk(row, mock),
+                  "progressive": {"fork_id": PROGRESSIVE["fork_id"],
+                                  "cold_slot_keys": list(PROGRESSIVE["cold_slot_keys"]),
+                                  "scenes": [dict(s) for s in PROGRESSIVE["scenes"]]}})
     else:
         emit({"event": "error", "error": f"no such command: {cmd!r}"})
         return 1

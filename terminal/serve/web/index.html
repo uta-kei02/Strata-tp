@@ -138,6 +138,11 @@
                  data-i18n-title="images.encoderDefaultTitle"><input type="checkbox" id="img-encoder-default">
             <span data-i18n="images.encoderDefault">Draw with the model's own encoder</span></label>
         </div>
+        <div class="img-row img-words-row" id="img-progressive-row" hidden>
+          <label class="img-check" title="Off: one picture per chapter, and the self-evolving turn stops learning as soon as it thinks it is done. On: the story keeps distilling while the next chapter is written, and at the end of every chapter all the chapters so far are drawn again with the newest weights - the earlier pictures stay on the page, the newer passes are added under them."
+                 data-i18n-title="images.progressiveTitle"><input type="checkbox" id="img-progressive-toggle">
+            <span data-i18n="images.progressive">Keep learning and redraw every chapter</span></label>
+        </div>
         <span class="img-words-used" id="img-prompt-used"></span>
         <label class="st-field"><span data-i18n="images.negative">Negative prompt</span>
           <textarea class="st-input img-prompt" id="img-negative" rows="2" placeholder="what to leave out"

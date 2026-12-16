@@ -309,5 +309,8 @@
   "chat.autoDrawing": "この回答の画像を描いています…",
   "chat.inlineDrawing": "挿絵 #{n} を描いています…",
   "chat.autoImagePrompt": "描画に使用: {p}",
-  "chat.autoImageFail": "画像を描けませんでした"
+  "chat.autoImageFail": "画像を描けませんでした",
+  "images.progressive": "学習を続け各章を描き直す",
+  "images.progressiveTitle": "オフ: 章ごとに 1 枚だけ描き、自己進化のターンは自分で終わったと思った時点で学習をやめます。オン: 次の章を書いている間も蒸留を続け、各章の終わりに、それまでの全章を最新の重みで描き直します。先に描いた画像はページに残り、新しい描き直しはその下に追加されます。",
+  "chat.inlineRevisions": "後の描き直し"
 }

@@ -32,7 +32,10 @@ from serve.test_web_auto_image import (HEX, PLAIN_END, PLAIN_START, WEB, STORED,
 
 NODE = shutil.which("node")
 LANGS = ("en", "de", "es", "fr", "he", "ja", "ko", "pt", "ru", "zh")
-SPEAK = ("chat.autoImageMax", "chat.autoImageMaxTitle", "chat.inlineDrawing")
+REV_B = "b0123456789abcdef0123456789abcde"                 # a re-draw, named like images.py store() names one
+REV_C = "c0123456789abcdef0123456789abcde"
+SPEAK = ("chat.autoImageMax", "chat.autoImageMaxTitle", "chat.inlineDrawing",
+       "images.progressive", "images.progressiveTitle", "chat.inlineRevisions")
 WEAVE_START = "// ------------------------------------------------------------------ an answer with its illustrations woven in"
 WEAVE_END = "\n// Follow the answer while"
 
@@ -83,6 +86,35 @@ inlineOpen(unfinished, 0, "a lamp");
 inlineWords(unfinished, "Chapter two.");
 inlineForgetWaiting(unfinished);
 runs.push({kinds: unfinished.map((s) => (s.kind === "text" ? "t" : "p" + s.slot)), text: inlineText(unfinished)});
+// a re-draw of a chapter the page already shows: the picture that shipped stays, the pass joins its history,
+// and a pass the story never opened - or the same pass twice - changes nothing at all
+const REV_B = "b0123456789abcdef0123456789abcde", REV_C = "c0123456789abcdef0123456789abcde";
+const revising = [];
+inlineWords(revising, "Chapter one. ");
+inlineOpen(revising, 0, "a lamp at dusk");
+inlineWords(revising, " Chapter two.");
+inlinePlace(revising, {slot: 0, draw: true, url: "/v1/images/files/" + A + ".png", seed: 7});
+const revAdds = [inlineRevise(revising, {slot: 0, draw: true, revision: "rev2", url: "/v1/images/files/" + REV_B
+                                          + ".png", prompt: "a lamp at dusk", seed: 7}),
+                 inlineRevise(revising, {slot: 0, draw: true, revision_label: "rev2",
+                                          url: "/v1/images/files/" + REV_C + ".png"}),
+                 inlineRevise(revising, {slot: 0, draw: true, revision_label: "final",
+                                          url: "/v1/images/files/" + REV_C + ".png"}),
+                 inlineRevise(revising, {slot: 5, draw: true, revision_label: "rev9",
+                                          url: "/v1/images/files/" + A + ".png"}),
+                 inlineRevise([], {slot: 0, draw: true, revision_label: "rev3",
+                                   url: "/v1/images/files/" + A + ".png"}),
+                 inlineRevise(revising, {slot: 0, draw: false, revision_label: "rev4",
+                                         error: "the card was busy"}),
+                 inlineRevise(revising, null)];
+runs.push({
+  revAdds,
+  shipped: [revising[1].state, revising[1].src],
+  passes: (revising[1].revisions || []).map((r) => [r.label, r.state, r.src, r.error]),
+  kinds: revising.map((s) => (s.kind === "text" ? "t" : "p" + s.slot)),
+  text: inlineText(revising),
+  untouched: [revising[0].text, revising[2].text],
+});
 console.log(JSON.stringify(runs));
 """
 
@@ -149,6 +181,33 @@ const m2 = {segments: [{kind: "text", text: "a"}, {kind: "pic", slot: 0, state: 
 renderWovenAnswer(grew, m2);
 m2.segments[0].text = "ab";
 renderWovenAnswer(grew, m2);
+// the server sends a newer pass for a chapter already on the page: the frame is still the very same node, the
+// shipped png is still the first thing it shows, and each pass lands under it - whitelist included
+const reads = (box) => ({
+  tags: box.children.filter((c) => c.className === "img-revision")
+        .map((c) => c.children[0].textContent),
+  pics: box.children.filter((c) => c.className === "img-revision")
+        .map((c) => (c.children[1].tag === "img" ? c.children[1].src : c.children[1].textContent)),
+  labels: box.children.filter((c) => c.className === "img-revision-label").length,
+  first: [box.children[0].tag, box.children[0].src],
+});
+m.segments[1].revisions = [{label: "rev2", state: "picture", src: "/v1/images/files/" + "b".repeat(32) + ".png",
+                            prompt: "a lamp at dusk", error: ""}];
+renderWovenAnswer(bubble, m);
+const frame = bubble.children[1];
+const onePass = reads(frame);
+// the next chapter is redrawn too: the pass already shown keeps its place and only the new row is added
+m.segments[1].revisions = m.segments[1].revisions.concat([
+  {label: "final", state: "picture", src: "/v1/images/files/" + "c".repeat(32) + ".png", prompt: "", error: ""},
+  {label: "rev3", state: "error", src: "javascript:alert(1)", prompt: "", error: "the card was busy"}]);
+renderWovenAnswer(bubble, m);
+const threePass = reads(bubble.children[1]);
+// the same passes again: the key did not move, so the frame is not even opened a second time
+const stableKey = frame.dataset.key;
+const stableKids = frame.children.length;
+renderWovenAnswer(bubble, m);
+const sameTwice = frame.dataset.key === stableKey && frame.children.length === stableKids &&
+                  bubble.children[1] === frame;
 console.log(JSON.stringify({
   shape: bubble.dataset.woven,
   classes: bubble.children.map((c) => c.className),
@@ -163,6 +222,12 @@ console.log(JSON.stringify({
   evilSrc: (() => { const im = deep(evil.children[0], "img"); return im.src; })(),
   errorWords: grew.children[1].children[0].textContent,
   regrew: grew.children[0].innerHTML,
+  frameSame: frame === picture,
+  topNodes: bubble.children.length,
+  onePass,
+  threePass,
+  sameTwice,
+  wordsStill: bubble.children[0] === first[0] && bubble.children[2] === first[2],
 }));
 """
 
@@ -181,20 +246,23 @@ const H = require("%HIST%");
 const story = {role: "assistant", text: "Chapter one. Chapter two.",
                segments: [{kind: "text", text: "Chapter one. "},
                           {kind: "pic", slot: 0, state: "picture", src: "%STORED%", prompt: "a lamp",
-                           seed: 7, error: ""},
+                           seed: 7, error: "", revisions: [{label: "rev2", state: "picture", src: "%REV%",
+                                                            prompt: "a lamp", seed: 7, error: ""}]},
                           {kind: "text", text: "Chapter two."}]};
 const back = JSON.parse(JSON.stringify(H.cleanMessages([story])));
 console.log(JSON.stringify({
   kinds: back[0].segments.map((s) => (s.kind === "text" ? "t" : "p" + s.slot + ":" + s.state)),
   src: back[0].segments[1].src,
   place: back[0].segments[1].slot,
+  passes: (back[0].segments[1].revisions || []).map((r) => [r.label, r.src]),
   text: back[0].text,
 }));
 """
 
 
 def _history_run() -> object:
-    script = HISTORY_RUN.replace("%HIST%", str(WEB / "history.js")).replace("%STORED%", STORED)
+    script = (HISTORY_RUN.replace("%HIST%", str(WEB / "history.js")).replace("%STORED%", STORED)
+                .replace("%REV%", f"/v1/images/files/{REV_B}.png"))
     done = subprocess.run([NODE, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60,
                           check=True)
     return json.loads(done.stdout)
@@ -237,6 +305,18 @@ class TheRuns(unittest.TestCase):
         self.assertEqual(self.out[2]["kinds"], ["t"])                         # promised, and never drawn at all
         self.assertEqual(self.out[2]["text"], "Chapter one. Chapter two.")
 
+    def test_a_newer_pass_joins_the_chapter_that_already_shipped(self):
+        answers = self.out[3]["revAdds"]
+        self.assertEqual(answers, [True, True, True, False, False, True, False])
+        # the same label twice is one row, a pass for a slot this story never opened is none, and null is none
+        self.assertEqual(self.out[3]["shipped"], ["picture", STORED])       # a re-draw never takes the shipped one
+        self.assertEqual(self.out[3]["passes"], [
+            ["rev2", "picture", f"/v1/images/files/{REV_B}.png", ""],
+            ["final", "picture", f"/v1/images/files/{REV_C}.png", ""],
+            ["rev4", "error", "", "the card was busy"]])
+        self.assertEqual(self.out[3]["kinds"], ["t", "p0", "t"])            # no chapter of the story moved
+        self.assertEqual(self.out[3]["untouched"], ["Chapter one. ", " Chapter two."])
+
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
 class TheWovenAnswer(unittest.TestCase):
@@ -276,6 +356,21 @@ class TheWovenAnswer(unittest.TestCase):
         self.assertEqual(self.out["htmlAfterOpen"], 2)                        # the two words runs, never the frame
         self.assertEqual(self.out["regrew"], "<p>ab</p>")
 
+    def test_a_newer_pass_is_added_under_the_picture_that_shipped(self):
+        self.assertTrue(self.out["frameSame"])                                # the frame is never replaced ...
+        self.assertEqual(self.out["shape"], "t,p0,t")                          # ... and no run joins the story ...
+        self.assertEqual(self.out["topNodes"], 3)                             # ... so nothing around it moved
+        self.assertTrue(self.out["wordsStill"])
+        one, three = self.out["onePass"], self.out["threePass"]
+        self.assertEqual(one["first"], ["img", STORED])                       # the shipped png stays first
+        self.assertEqual(one["tags"], ["rev2"])
+        self.assertEqual(three["tags"], ["rev2", "final", "rev3"])            # older passes keep their places
+        self.assertEqual([one["labels"], three["labels"]], [1, 1])            # one heading, however many passes
+        self.assertEqual(three["pics"], [f"/v1/images/files/{'b' * 32}.png",
+                                         f"/v1/images/files/{'c' * 32}.png",
+                                         "the card was busy"])                # a pass goes through the whitelist
+        self.assertTrue(self.out["sameTwice"])                                # the same passes print nothing new
+
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
 class TheRestoredStory(unittest.TestCase):
@@ -293,6 +388,9 @@ class TheRestoredStory(unittest.TestCase):
     def test_a_reloaded_frame_keeps_the_url_the_whitelist_accepts(self):
         self.assertEqual(self.out["src"], STORED)                             # a name, never a base64 blob
         self.assertEqual(self.out["src"], f"/v1/images/files/{HEX}.png")
+
+    def test_a_reloaded_answer_keeps_the_passes_it_had_shown(self):
+        self.assertEqual(self.out["passes"], [["rev2", f"/v1/images/files/{REV_B}.png"]])
 
 
 class TheMarkup(unittest.TestCase):
@@ -363,6 +461,37 @@ class TheMarkup(unittest.TestCase):
         for rule in (".img-check--max .st-input{", ".msg-seg+.msg-seg{", ".msg-inline-slot{"):
             self.assertIn(rule, css)
         self.assertIn(".msg-auto-image{", css)                                # the frame keeps the old width cap
+
+    def test_a_switch_for_the_redraw_sits_with_the_other_image_choices(self):
+        for part in ('id="img-progressive-row"', 'id="img-progressive-toggle"',
+                     'data-i18n="images.progressive"', 'data-i18n-title="images.progressiveTitle"'):
+            self.assertIn(part, self.html)
+        row = self.html.index('id="img-progressive-row"')
+        self.assertLess(self.html.index('id="img-encoder-row"'), row)        # under the encoder switch it belongs
+        self.assertRegex(self.html, r'id="img-progressive-row"[^>]*\shidden')   # off until the tab shows it
+
+    def test_the_switch_is_remembered_and_only_an_explicit_on_travels(self):
+        self.assertIn('$("img-progressive-toggle").checked = store.get("img_progressive", false) === true;',
+                      self.js)                                                # a reload keeps the reader's choice
+        self.assertIn('$("img-progressive-toggle").onchange = () => store.set("img_progressive", '
+                      '$("img-progressive-toggle").checked);', self.js)
+        self.assertIn('progressive_rerender: $("img-progressive-toggle").checked === true});', self.js)
+        self.assertIn("if (s.progressive_rerender === true) out.progressive_rerender = true;", self.js)
+        self.assertIn('$("img-progressive-row").hidden = !grew;', self.js)   # a plain drawing server shows nothing
+
+    def test_a_revision_never_replaces_the_picture_it_revises(self):
+        self.assertIn('if (info && typeof info === "object" && info.revision) {', self.js)
+        self.assertIn('if (!(m.tools || []).length && reviseInlinePicture(m, info)) return;', self.js)
+        block = self.js[self.js.index(WEAVE_START):self.js.index(WEAVE_END)]
+        self.assertIn('box.dataset.revisions = "";', block)                  # an emptied frame prints them again
+        self.assertIn('if (!box.dataset.revisions) {', block)
+        self.assertIn('(seg.revisions || []).map((r) => [r.label, r.state, r.src, r.error].join(":"))'
+                      '.join(",");', block)                              # the passes belong to the frame's key
+
+    def test_the_styles_for_the_revision_rows_exist(self):
+        css = (WEB / "app.css").read_text("utf-8")
+        for rule in (".img-revision-label{", ".img-revision{", ".img-revision img{", ".img-revision-tag{"):
+            self.assertIn(rule, css)
 
 
 class Catalogs(unittest.TestCase):

@@ -309,5 +309,8 @@
   "chat.autoDrawing": "Desenhando uma imagem para esta resposta…",
   "chat.inlineDrawing": "Desenhando a ilustração #{n}…",
   "chat.autoImagePrompt": "Desenhado com: {p}",
-  "chat.autoImageFail": "A imagem não pôde ser desenhada"
+  "chat.autoImageFail": "A imagem não pôde ser desenhada",
+  "images.progressive": "Continuar aprendendo e redesenhar cada capítulo",
+  "images.progressiveTitle": "Desligado: uma imagem por capítulo, e o turno autoevolutivo para de aprender assim que se acha pronto. Ligado: a história continua destilando enquanto o próximo capítulo é escrito, e no fim de cada capítulo todos os capítulos até agora são redesenhados com os pesos mais recentes - as imagens anteriores continuam na página e as novas passagens são adicionadas abaixo.",
+  "chat.inlineRevisions": "Passagens posteriores"
 }

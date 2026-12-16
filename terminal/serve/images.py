@@ -630,6 +630,13 @@ def image_request(options, prompt: str, negative_prompt=None, size=None, cfg=Non
     asked = option_flag(opts, "use_default_encoder")
     if asked is not None:
         body["use_default_encoder"] = asked
+    # whether this chapter cycle walks continuously is the client's as well: unsaid, the key is absent and the
+    # synthesis settings answer (and, past them, xmoe_rw's own default of off); said, it rides into every command
+    # of the turn, where it decides whether each chapter ships from the expert alone and whether the chapters
+    # already drawn ship again from the newer weights.
+    progressive = option_flag(opts, "progressive_rerender")
+    if progressive is not None:
+        body["progressive_rerender"] = progressive
     return body
 
 
@@ -717,7 +724,8 @@ def parse_request(req: dict, cfg: dict) -> dict:
     return {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "response_format": fmt,
             "background": background, "model": model, "backend": backend, "negative_prompt": negative,
             "cfg_scale": cfg_scale, "auto_translate": _bool_field(req, "auto_translate"),
-            "use_default_encoder": _tri_field(req, "use_default_encoder")}
+            "use_default_encoder": _tri_field(req, "use_default_encoder"),
+            "progressive_rerender": _tri_field(req, "progressive_rerender")}
 
 
 def write_prompt(work: Path, prompt: str) -> Path:
@@ -1684,7 +1692,8 @@ class ImageGen:
                                                            cold_experts=pre.get("cold") or None,
                                                            warm_experts=warm or None,
                                                            bootstrap_prompts=jit_seeds(self, cfg, s) or None,
-                                                           prompt=job["prompt"], threaded=True),
+                                                           prompt=job["prompt"],
+                                                           scene_tag=job.get("scene_tag"), threaded=True),
                                            ("pre_evolve_accepted", "pre_evolve_ready"),
                                            float(s["timeout_s"]), cancel)
                 if not alive:
@@ -1702,6 +1711,7 @@ class ImageGen:
                                                            steps=job["steps"], cfg_scale=_scale_of(job, cfg),
                                                            seed=job["seed"],
                                                            keep_open=True if keep else None,
+                                                           scene_tag=job.get("scene_tag"),
                                                            out_png=str(out if out is not None
                                                                        else work / "out.png")),
                                            ("done",), float(s["timeout_s"]), cancel)
@@ -2623,7 +2633,15 @@ JIT_CONFIG_FIELDS = frozenset({
     # fired on, or the coldest ones the tier could find.  Left out, a settings file that asks the pool for fired
     # experts gets no names to ask about and silently matures on cold slots instead.
     "use_default_encoder", "graduation_mode", "apply_from_first", "time_budget_s", "promote_mode",
-    "bg_l2_auto_demote", "fork_source_policy"})
+    "bg_l2_auto_demote", "fork_source_policy",
+    # and the six that decide the progressive schedule: whether a chapter cycle walks continuously (each chapter
+    # shipped at its deadline from the expert alone, every chapter already drawn shipped again from newer weights),
+    # whether that walk keeps teaching after the last chapter, the four-cosine bar it teaches towards, and the two
+    # caps that keep an unfinished walk from running the machine.  Left out here, no settings file and no
+    # environment name can reach any of them - and the walk would then mean only what xmoe_rw's own default says it
+    # means, which is off.
+    "progressive_rerender", "post_chapter_continue", "final_target_score", "post_chapter_budget_s",
+    "post_chapter_max_steps", "post_chapter_rel_mse_ceiling"})
 # ... and the keys that steer one request rather than configure it (the worker's own REQUEST_ONLY_KEYS).
 # "keep_open" is the one that changes what a finished turn means: on a closing command it retires the turn and
 # leaves the process, so the idle window before the next request is spent maturing the fork instead of loading a
@@ -2635,13 +2653,26 @@ JIT_CONFIG_FIELDS = frozenset({
 JIT_REQUEST_KEYS = frozenset({"cmd", "hidden_pre_path", "h_post_path", "hidden_post_path", "tap_key",
                               "h_post_key", "bootstrap_prompts", "prompt", "negative_prompt", "reason",
                               "threaded", "width", "height", "steps", "cfg_scale", "seed", "out_png",
-                              "keep_open", "warm_experts"})
+                              "keep_open", "warm_experts",
+                              # the progressive schedule's own request keys: which chapters to draw again, where each
+                              # re-drawn frame goes, which revision the frames belong to, the tag a chapter is
+                              # remembered under, and the caps of the walk that keeps teaching after chapter four.
+                              # Each one steers one request, so none of them is ever configuration.
+                              "renders", "tags", "revision", "scene_tag", "budget_s", "max_steps", "target_score",
+                              "rel_mse_ceiling"})
 # The keys of that set a worker may honestly not know yet, and the words its refusal arrives in.  A checkout of
 # xmoe_rw older than the warm fork policy refuses the row outright rather than ignoring it - "unknown request
 # key(s): warm_experts; valid keys: ..." - which is that worker telling us which version it is, and one refusal
-# teaching every turn that follows.  Only the names in here negotiate: a key misspelled in a settings file is not
-# in JIT_REQUEST_KEYS at all, and still falls over loudly exactly as it did before any of this existed.
-JIT_NEGOTIABLE_KEYS = frozenset({"warm_experts"})
+# teaching every turn that follows.  The progressive schedule's keys negotiate for the same reason: a checkout that
+# predates it answers an unknown-key line, and the turn that asked must still ship its picture rather than lose the
+# chapter to a worker that simply has never heard of a re-draw.
+# Only the names in here negotiate: a key misspelled in a settings file is not in JIT_REQUEST_KEYS at all, and
+# still falls over loudly exactly as it did before any of this existed.
+JIT_NEGOTIABLE_KEYS = frozenset({"warm_experts", "renders", "tags", "revision", "scene_tag", "budget_s",
+                                 "max_steps", "target_score", "rel_mse_ceiling",
+                                 "progressive_rerender", "post_chapter_continue", "final_target_score",
+                                 "post_chapter_budget_s", "post_chapter_max_steps",
+                                 "post_chapter_rel_mse_ceiling"})
 _JIT_UNKNOWN_KEY_HINT = "unknown request key(s): "
 # what the workers on this machine have refused so far.  Process-wide on purpose: every turn spawns its worker out
 # of the same xmoe_rw checkout, so one refusal answers for all of them and a run never loses a picture to the same
@@ -2688,6 +2719,14 @@ JIT_GRADUATION_MODES = ("threshold", "anytime")
 # operator's rather than the client's; a name belongs to the request that drew the picture.
 JIT_SWITCH_FIELDS = ("use_default_encoder", "apply_from_first", "graduation_mode", "time_budget_s",
                      "promote_mode", "bg_l2_auto_demote")
+# The six knobs of the progressive schedule, in the order jit_config resolves them.  Same rule as the switches
+# above: what this request said beats what the settings say, and neither saying anything leaves the key out of the
+# row entirely, so xmoe_rw answers with its own default - off, which is every byte of the old chapter cycle.
+# Unlike JIT_SWITCH_FIELDS these are not all the operator's: a chat page that turned the toggle on names
+# "progressive_rerender" on the request that drew the chapter.
+JIT_PROGRESSIVE_FIELDS = ("progressive_rerender", "post_chapter_continue", "final_target_score",
+                          "post_chapter_budget_s", "post_chapter_max_steps",
+                          "post_chapter_rel_mse_ceiling")
 # The pool-side commands xmoe_rw answers with "<cmd>_ok" and never ends a turn with.  Their own request keys are not
 # configuration fields, and a draw command that carried one would reach JitSynthesisConfig and be refused as
 # unknown - so this permission is per command rather than global, and a mistake stays a mistake.
@@ -2850,6 +2889,23 @@ def jit_settings(cfg: dict) -> dict:
     # how the learning fork is matured, decided once here rather than per turn: the config's
     # "xmoe_rw_evolve_strategy" beats XMOE_RW_EVOLVE_STRATEGY beats "inline", which is every older settings file.
     s["evolve_strategy"] = _jit_strategy(cfg)
+    # the progressive schedule, read the same tri-state way as the encoder switch: unsaid it stays absent from the
+    # request and xmoe_rw's own default answers, which is off - every byte of the chapter cycle that ran before the
+    # walk existed, one blend decision per picture and no re-draw at all.
+    s["progressive_rerender"] = _jit_tri(cfg, "xmoe_rw_progressive_rerender", "XMOE_RW_PROGRESSIVE_RERENDER")
+    s["post_chapter_continue"] = _jit_tri(cfg, "xmoe_rw_post_chapter_continue",
+                                          "XMOE_RW_POST_CHAPTER_CONTINUE")
+    # The four numbers are read with no default of their own, on purpose.  xmoe_rw keeps the figures it documents -
+    # final_target_score 0.90, post_chapter_budget_s 180.0, post_chapter_max_steps 800, and the 0.25 ceiling on the
+    # relative cond error - and copying them out a second time here is one more set of numbers that can drift out of
+    # step with the source that actually decides the walk.  Absent here means absent on the wire, which means the
+    # worker's own answer, which is what a settings file that never named one is asking for.
+    for key in ("final_target_score", "post_chapter_budget_s", "post_chapter_rel_mse_ceiling"):
+        s[key] = _jit_num(cfg, f"xmoe_rw_{key}", None, env=f"XMOE_RW_{key.upper()}")
+    # a whole number on the wire: it counts steps, so a settings file that typed 800.0 must not send a float where
+    # an int belongs (the worker's own kind check would refuse it, and the refusal would name the worker).
+    cap = _jit_num(cfg, "xmoe_rw_post_chapter_max_steps", None, env="XMOE_RW_POST_CHAPTER_MAX_STEPS")
+    s["post_chapter_max_steps"] = int(cap) if cap is not None else None
     return s
 
 
@@ -2963,6 +3019,22 @@ def jit_env(cfg: dict, s: dict) -> dict:
     budget = float(s.get("time_budget_s") or 0.0)
     if budget > 0:
         env["XMOE_RW_TIME_BUDGET_S"] = f"{budget:g}"
+    # the progressive schedule, under the very names xmoe_rw reads when its own config says nothing.  Unset, not one
+    # of them is written, so a machine that has never heard of the walk keeps the answer it always had - and the
+    # chapter cycle ships exactly the pictures it shipped before.
+    for name, key in (("XMOE_RW_PROGRESSIVE_RERENDER", "progressive_rerender"),
+                      ("XMOE_RW_POST_CHAPTER_CONTINUE", "post_chapter_continue")):
+        flag = s.get(key)
+        if flag is not None:
+            env[name] = "1" if flag else "0"
+    for name, key in (("XMOE_RW_FINAL_TARGET_SCORE", "final_target_score"),
+                      ("XMOE_RW_POST_CHAPTER_BUDGET_S", "post_chapter_budget_s"),
+                      ("XMOE_RW_POST_CHAPTER_REL_MSE_CEILING", "post_chapter_rel_mse_ceiling")):
+        number = s.get(key)
+        if number is not None:
+            env[name] = f"{float(number):g}"
+    if s.get("post_chapter_max_steps") is not None:
+        env["XMOE_RW_POST_CHAPTER_MAX_STEPS"] = "%d" % int(s["post_chapter_max_steps"])
     return env
 
 
@@ -3127,6 +3199,15 @@ def jit_config(cfg: dict, s: dict, job: dict | None = None) -> dict:
     # absent and xmoe_rw's own default answers.  A value already carried by "xmoe_rw_config" is left alone,
     # because that object is the operator naming the worker's field directly.
     for key in JIT_SWITCH_FIELDS:
+        asked = job.get(key) if isinstance(job, dict) else None
+        if asked is not None:
+            out[key] = asked
+        elif key not in out and s.get(key) is not None:
+            out[key] = s[key]
+    # the progressive schedule, resolved in exactly the same order and for the same reasons: the page that turned
+    # the toggle on knows best, then the settings file, then - neither saying a word - the key stays out of the row
+    # and xmoe_rw's own default answers.  A settings file that named one inside "xmoe_rw_config" is left alone.
+    for key in JIT_PROGRESSIVE_FIELDS:
         asked = job.get(key) if isinstance(job, dict) else None
         if asked is not None:
             out[key] = asked
@@ -3498,6 +3579,13 @@ def jit_apply_verdict(job: dict, verdict: dict, cfg: dict) -> dict:
     shape = usable_size(verdict.get("size"), cfg)
     if shape:
         job["width"], job["height"] = parse_size(shape, int(cfg.get("max_side") or 2048))
+    # which remembered scene this turn is: the chapter cycle names it, and the grow has to hear it on the same
+    # command that carries the tap, because a first chapter's pair is booked at pre_evolve -- by then no picture
+    # has been drawn, so a tag that only ever arrived with the render would leave chapter one out of the ledger a
+    # re-draw reads.  Unnamed turns keep their tag off the row entirely (jit_row drops a None), which is the
+    # request that ran before the walk existed.
+    if verdict.get("scene_tag"):
+        job["scene_tag"] = str(verdict["scene_tag"])
     return job
 
 
@@ -3923,6 +4011,138 @@ def jit_fork_l2(gen, worker, cfg: dict, s: dict, job: dict, rows: list) -> list:
     return out
 
 
+def jit_progressive_on(cfg: dict, s: dict, options: dict | None = None) -> bool:
+    """Is this turn walking continuously?  The same three-way answer as every other synthesis switch: what the
+    request said, then what the settings say, then off.
+
+    Resolved here rather than at each of the four places a re-draw could happen, so a chapter cycle asks once per
+    chapter and every half of the schedule agrees with the half that shipped the picture.  Nothing here raises: a
+    settings file that named the switch badly is caught when the request is checked, and a status walk that found a
+    junk value gets "off" rather than an exception in the middle of a turn.
+    """
+    asked = (options or {}).get("progressive_rerender")
+    try:
+        return bool(jit_config(cfg, s, {"progressive_rerender": asked}).get("progressive_rerender"))
+    except Exception:                                             # noqa: BLE001 - the walk never costs a chapter
+        return False
+
+
+def _jit_askable_worker(gen):
+    """Claim the one standing worker for a question that is not a turn, or None when nobody may ask right now.
+
+    Claimed inside the holder lock and only while the worker says it is askable: its reader thread owns stdout and
+    wait_for throws away every answer it was not waiting for, so a question asked during somebody else's draw eats
+    that draw's "done".  The caller hands it back with jit_park, which takes the same lock - so the lock is already
+    released by the time the answer goes down."""
+    lock = jit_holder_lock(gen)
+    with lock:
+        holder = getattr(gen, "jit_holder", None)
+        if holder is None or not holder.askable():
+            return None
+        holder.busy = True
+    return holder
+
+
+def jit_progressive_rerender(gen, cfg: dict, s: dict, job: dict, revision: str, tags, base_url: str,
+                             cancel: threading.Event | None = None, timeout_s: float | None = None) -> list:
+    """Draw every chapter this worker's session remembers, again, from the weights it is standing on now.
+
+    The walk's other half: chapter four has been shipped, the pages before it were shipped hours of distillation
+    ago, and the picture a chapter shipped is only as good as the fork of that instant.  One command re-draws them
+    all inside the same L2 demotion the chapter already borrowed, so the card is the one that is already empty and
+    the answer is one frame per remembered chapter.
+
+    A re-draw is a bonus on top of the chapter that already shipped, so it never costs anything: no worker standing,
+    a worker mid-draw for another turn, an "error" answer, a checkout that has never heard of the command, and a
+    client that hung up all mean no frames and a chapter cycle that goes on to hand the tier back.  The frames
+    themselves carry the measured blend and cosines that justified re-drawing them, stored like any other picture so
+    the page and the download link behave identically.
+    """
+    names = [str(tag).strip() for tag in (tags or ()) if str(tag or "").strip()]
+    if not names:
+        return []
+    worker = _jit_askable_worker(gen)
+    if worker is None:
+        return []
+    label = str(revision or "")
+    work = Path(getattr(worker, "work", ".") or ".")
+    renders = {tag: str(work / f"{tag}-{label}.png") for tag in names}
+    frames: list = []
+    try:
+        row = jit_row("rerender_chapters", cfg, s, job, tags=names, revision=label, renders=renders)
+        wait = float(timeout_s) if timeout_s is not None else max(
+            120.0, len(names) * float(s.get("timeout_s") or 900.0))
+        got, _alive = jit_send_once(worker, row, ("rerender_chapters_ok", "error"), wait, cancel)
+        if not isinstance(got, dict) or got.get("event") != "rerender_chapters_ok":
+            return []
+        for position, image in enumerate(list(got.get("images") or [])):
+            if not isinstance(image, dict):
+                continue
+            tag = str(image.get("tag") or "")
+            # "slot" is the chapter's place in the answer, so the page can put a re-draw back into the sentence the
+            # picture was drawn for instead of beside it.  The chapter cycle names its scenes ch1 / ch2 / ... in
+            # exactly the order it handed out slot numbers (server.py InlinePictureTurn._report), and that is the
+            # list these tags were asked for: the index in it is the slot.  A worker that answers a tag nobody asked
+            # for keeps its position, and a page that finds no slot leaves the frame where it always went.
+            frame = {"draw": False, "tag": tag, "slot": names.index(tag) if tag in names else position,
+                     "revision": label, "revision_label": str(got.get("revision") or label), "backend": JIT_RUNNER}
+            for key in ("seed", "teacher_blend", "prompt", "fork_id", "cold_slot_keys", "cos_cond", "cos_pooled",
+                        "delta_cos_cond", "delta_cos_pooled", "delta_rel_mse_cond"):
+                if image.get(key) is not None:
+                    frame[key] = image[key]
+            if not image.get("ok"):
+                frame["error"] = str(image.get("error") or "the re-draw wrote no picture")
+                frames.append(frame)
+                continue
+            try:
+                name = gen.store(Path(str(image.get("path") or "")).read_bytes())
+            except OSError as e:
+                frame["error"] = f"the re-drawn picture could not be stored: {e}"
+                frames.append(frame)
+                continue
+            frame["draw"] = True
+            frame["url"] = f"{base_url}/v1/images/files/{name}"
+            frames.append(frame)
+        return frames
+    except Exception:                                             # noqa: BLE001 - a re-draw never costs a chapter
+        return frames
+    finally:
+        jit_park(gen, worker)
+
+
+def jit_post_chapter_walk(gen, cfg: dict, s: dict, job: dict, cancel: threading.Event | None = None,
+                          timeout_s: float | None = None) -> dict:
+    """Keep teaching after the last chapter, on every scene the walk collected, until the bar is cleared.
+
+    The four cosines and the relative cond error are what xmoe_rw measures; this only hands over the bar and the two
+    caps that keep an unfinished walk from running the machine, and reports back the row the walk scored.  Nothing
+    raises: a walk that never got a worker, or never got an answer, is the {} of a cycle that already shipped its
+    chapters, and the tier still goes back the way it always did.
+    """
+    worker = _jit_askable_worker(gen)
+    if worker is None:
+        return {}
+    over: dict = {}
+    for key, wire in (("post_chapter_budget_s", "budget_s"), ("post_chapter_max_steps", "max_steps"),
+                      ("final_target_score", "target_score"),
+                      ("post_chapter_rel_mse_ceiling", "rel_mse_ceiling")):
+        if s.get(key) is not None:
+            over[wire] = s[key]
+    try:
+        wait = float(timeout_s) if timeout_s is not None else (
+            float(s.get("post_chapter_budget_s") or 180.0) + float(s.get("timeout_s") or 900.0) + 30.0)
+        got, _alive = jit_send_once(worker, jit_row("post_chapter_evolve", cfg, s, job, **over),
+                                    ("post_chapter_evolve_ok", "error"), wait, cancel)
+        if not isinstance(got, dict) or got.get("event") != "post_chapter_evolve_ok":
+            return {}
+        walk = got.get("post_chapter")
+        return dict(walk) if isinstance(walk, dict) else {}
+    except Exception:                                             # noqa: BLE001 - a walk never costs a chapter
+        return {}
+    finally:
+        jit_park(gen, worker)
+
+
 def jit_status(gen, ask: float = _JIT_POOL_ASK_S) -> dict:
     """Where the synthesis half of this server stands, for an operator's page or a log line - never for the browser.
 
@@ -3941,6 +4161,17 @@ def jit_status(gen, ask: float = _JIT_POOL_ASK_S) -> dict:
            "time_budget_s": s.get("time_budget_s"),
            "promote_mode": str(s.get("promote_mode") or JIT_PROMOTE_RESTORE),
            "adapter_mode": s.get("adapter_mode"), "distill_mode": s.get("distill_mode"),
+           # the progressive schedule as this server resolved it.  Said here as absent rather than guessed at: the
+           # numbers belong to xmoe_rw, and a page that shows 0.90 while the worker answers with something else is
+           # a page that lies.  The walk's own row - pinned fork, pinned slots, the scenes it can draw again - is
+           # filled in below from whatever a standing worker was willing to say.
+           "progressive_rerender": s.get("progressive_rerender"),
+           "post_chapter_continue": s.get("post_chapter_continue"),
+           "final_target_score": s.get("final_target_score"),
+           "post_chapter_budget_s": s.get("post_chapter_budget_s"),
+           "post_chapter_max_steps": s.get("post_chapter_max_steps"),
+           "post_chapter_rel_mse_ceiling": s.get("post_chapter_rel_mse_ceiling"),
+           "progressive": {"on": bool(s.get("progressive_rerender")), "scene_tags": []},
            "learner": None, "pool": None, "why": ""}
     worker = None
     with jit_holder_lock(gen):
@@ -3977,6 +4208,13 @@ def jit_status(gen, ask: float = _JIT_POOL_ASK_S) -> dict:
                 got = worker.wait_for((cmd + "_ok",), max(0.5, float(ask)))
                 if isinstance(got, dict) and got.get("ok"):
                     out[key] = {k: v for k, v in got.items() if k != "event"}
+                    # the walk speaks through the rows that already carry it: a worker that knows the schedule
+                    # answers with its own progressive row, and that is the only honest source of which fork and
+                    # which slots a re-draw is pinned to.  The scenes themselves are the heavy part and belong to
+                    # the command that draws them, so they stay out of a status page.
+                    walked = got.get("progressive")
+                    if isinstance(walked, dict):
+                        out["progressive"] = {k: v for k, v in walked.items() if k != "scenes"}
                 else:
                     out["why"] = f"it never answered {cmd}"
                     break
@@ -4203,6 +4441,7 @@ class JitTurn:
                                                        warm_experts=warm or None,
                                                        bootstrap_prompts=jit_seeds(self.gen, self.cfg, self.s)
                                                                        or None,
+                                                       scene_tag=self.job.get("scene_tag"),
                                                        threaded=True),
                                        ("pre_evolve_accepted", "pre_evolve_ready", "error"),
                                        float(self.s["timeout_s"]), self.cancel)
@@ -4233,6 +4472,7 @@ class JitTurn:
                                                        steps=self.job["steps"],
                                                        cfg_scale=_scale_of(self.job, self.cfg),
                                                        seed=self.job["seed"], keep_open=True if keep else None,
+                                                       scene_tag=self.job.get("scene_tag"),
                                                        out_png=str(self.out)),
                                        ("done", "error"), float(self.s["timeout_s"]), self.cancel)
             if not alive:

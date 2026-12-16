@@ -158,6 +158,8 @@ async function loadHealth() {
     // which encoder a self-evolving turn draws with: off (the default) lets the server switch to the expert it
     // learned, on forces the model's own encoder.  Kept here so a reload puts the box back exactly as it was.
     $("img-encoder-default").checked = store.get("img_default_encoder", false) === true;
+    // the same for the self-evolving story's redraw switch: a reload puts the box back exactly as it was
+    $("img-progressive-toggle").checked = store.get("img_progressive", false) === true;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     if (health.image_generation) loadImageSettings();   // the Images tab: its model name and the folders to browse
     StrataExperts.init({headers, timeStr});
@@ -1235,7 +1237,8 @@ function imgChatSelection() {
   return imgChatOptions({model: IMG.file ? `browse:${IMG.file.root}:${IMG.file.rel_path}` : "",
                          backend: $("img-backend").value, size: $("img-size").value,
                          steps: $("img-steps").value, cfg_scale: $("img-cfg").value,
-                         use_default_encoder: $("img-encoder-default").checked === true});
+                         use_default_encoder: $("img-encoder-default").checked === true,
+                         progressive_rerender: $("img-progressive-toggle").checked === true});
 }
 
 // the words of an answer, kept in two shapes at once: the one string everything else reads (copy, export, search,
@@ -1259,6 +1262,13 @@ function fillInlinePicture(m, info) {
 
 // the picture arrived (or did not) while the answer was still streaming: keep it on the message and say so quietly
 function onAutoImage(m, info) {
+  // a re-draw of a chapter the story already shows: the picture that shipped stays on the page and this pass joins
+  // that slot's revision list underneath it, so a newer attempt can never take an older one away
+  if (info && typeof info === "object" && info.revision) {
+    if (!(m.tools || []).length && reviseInlinePicture(m, info)) return;
+    if (info.slot != null) (m.revisions = m.revisions || []).push(info);   // a turn with no story of its own keeps the data
+    return;
+  }
   // a slot the woven answer is holding belongs inside the story, not in the box next to it
   if (info && typeof info === "object" && info.slot != null && !(m.tools || []).length && fillInlinePicture(m, info))
     return;
@@ -1327,7 +1337,9 @@ function renderChat() {
 // card has already drawn is never rebuilt and its png never reloads.  The words go through the very same markdown
 // escaper the plain bubble always used; every pixel goes through imgSrc(), and no other markup reaches the page.
 function wovenKey(seg) {
-  return [seg.state, seg.src, seg.error, seg.prompt].join("|");
+  // the re-draws below the picture belong to the key too, or a new pass would never be printed
+  const passes = (seg.revisions || []).map((r) => [r.label, r.state, r.src, r.error].join(":")).join(",");
+  return [seg.state, seg.src, seg.error, seg.prompt, passes].join("|");
 }
 function wovenWords(node, seg) {
   try {
@@ -1343,6 +1355,7 @@ function wovenWords(node, seg) {
 // one frame: waiting, a reason it will not come, or the picture itself with its download and its drawn prompt
 function wovenFrame(box, seg) {
   box.textContent = "";
+  box.dataset.revisions = "";                                            // the box is empty now, so the history row under it has to be printed again
   if (seg.state === "queued") {
     box.appendChild(imgEl("span", "muted cursor", tr("chat.inlineDrawing", "Drawing illustration #{n}...",
                                                      {n: seg.slot + 1})));
@@ -1366,6 +1379,29 @@ function wovenFrame(box, seg) {
   box.appendChild(tools);
   if (seg.prompt)
     box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: seg.prompt})));
+  // every later pass the server sent for this same chapter, oldest first: a row of thumbs under the shipped picture,
+  // each one through the very same url whitelist, so a re-draw never hides what the reader has already seen
+  for (const rev of seg.revisions || []) {
+    const label = String((rev && rev.label) || "");
+    if (!label) continue;
+    if (!box.dataset.revisions) {
+      box.appendChild(imgEl("span", "img-revision-label", tr("chat.inlineRevisions", "Later passes")));
+      box.dataset.revisions = "1";
+    }
+    const cell = imgEl("div", "img-revision", null);
+    cell.appendChild(imgEl("span", "img-revision-tag", label));
+    const again = imgSrc((rev && rev.src) || "");
+    if (again) {
+      const shot = document.createElement("img");
+      shot.src = again;
+      shot.alt = (rev && rev.prompt) || tr("chat.image", "image");
+      shot.onclick = () => imgZoom(again);
+      cell.appendChild(shot);
+    } else {
+      cell.appendChild(imgEl("span", "msg-error", String((rev && rev.error) || tr("chat.autoImageFail", "The picture could not be drawn"))));
+    }
+    box.appendChild(cell);
+  }
 }
 // a frame is built where the story can survive it: a helper that threw on one illustration costs that one frame its
 // picture and its caption, never the chapters around it - and with no key left, the next frame builds it again.
@@ -1813,6 +1849,7 @@ $("chat-auto-image").onchange = () => store.set("auto_image", $("chat-auto-image
 $("chat-auto-image").addEventListener("change", () => { $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked; });
 $("chat-auto-image-max").onchange = () => store.set("auto_image_max", inlineMaxChoice($("chat-auto-image-max").value));
 $("img-encoder-default").onchange = () => store.set("img_default_encoder", $("img-encoder-default").checked);
+$("img-progressive-toggle").onchange = () => store.set("img_progressive", $("img-progressive-toggle").checked);
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -2230,6 +2267,9 @@ function imgChatOptions(sel) {
   // only an explicit "use the model's own encoder" travels: a page that never saw the box, or left it off, sends
   // nothing at all and the server keeps its own default (the learned expert, once one is ready).
   if (s.use_default_encoder === true) out.use_default_encoder = true;
+  // and the same for the redraw switch: only an explicit "on" travels, so a page that never saw the box - or left it
+  // off - sends nothing and the server keeps its own default (one picture per chapter, as before)
+  if (s.progressive_rerender === true) out.progressive_rerender = true;
   return out;
 }
 
@@ -2286,6 +2326,24 @@ function inlinePlace(segs, info) {
   else Object.assign(segs[at], {state: state.kind, src: state.src, error: state.error,
                                 prompt: state.prompt || segs[at].prompt, seed: (info || {}).seed});
   return true;
+}
+// a newer pass at the same place in the story: the shipped picture stays, this one is added to the slot's history.
+// Raw data in, raw data out - no tr(), no DOM - so node can run it.  A revision label already seen changes nothing.
+function inlineRevise(segs, info) {
+  const state = autoImageState(info);
+  if (state.kind === "none") return false;                                   // nothing to remember, nothing to drop
+  const at = segs.findIndex((s) => s.kind === "pic" && s.slot === Number((info || {}).slot));
+  if (at < 0) return false;                                                   // a pass for a place this story never opened
+  const label = String((info && (info.revision_label || info.revision)) || "");
+  const list = segs[at].revisions || (segs[at].revisions = []);
+  if (list.some((r) => r && r.label === label)) return true;                  // the same pass twice changes nothing
+  list.push({label, state: state.kind, src: state.src, error: state.error,
+             prompt: state.prompt || segs[at].prompt, seed: (info || {}).seed});
+  return true;
+}
+// the frame for one re-draw, or false when the turn falls back to the box beside it
+function reviseInlinePicture(m, info) {
+  return !!(m && m.segments) && inlineRevise(m.segments, info);
 }
 // the stream is over and a slot never got its picture: say nothing about a frame that will never fill
 function inlineForgetWaiting(segs) {
@@ -2345,6 +2403,8 @@ async function loadImageSettings() {
     // the encoder switch only means something to a server that can grow an expert, so a plain drawing server
     // shows no pixel of it.
     $("img-encoder-row").hidden = !grew;
+    // the redraw switch is the same feature: a server that cannot grow an expert has nothing to redraw
+    $("img-progressive-row").hidden = !grew;
   } catch (e) { /* the tab still draws with the server's own model */ }
 }
 

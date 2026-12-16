@@ -327,7 +327,15 @@ class Settings(unittest.TestCase):
         # coldest ones the tier could find.  The last one went missing exactly the way the five above did: a
         # settings file that asked the pool for fired experts got no name to ask about.
         "use_default_encoder", "graduation_mode", "apply_from_first", "time_budget_s", "promote_mode",
-        "bg_l2_auto_demote", "fork_source_policy"})
+        "bg_l2_auto_demote", "fork_source_policy",
+        # and the six knobs of the progressive schedule: whether a chapter cycle walks continuously (each chapter
+        # shipped at its deadline from the expert alone, every chapter already drawn shipped again from newer
+        # weights), whether that walk keeps teaching after the last chapter, the four-cosine bar it teaches
+        # towards, and the two caps that keep an unfinished walk from running the machine.  They are configuration
+        # on the worker's side exactly like the seven above, so a settings file that names one must be able to
+        # reach it - and a key added over there must fail a test over here.
+        "progressive_rerender", "post_chapter_continue", "final_target_score", "post_chapter_budget_s",
+        "post_chapter_max_steps", "post_chapter_rel_mse_ceiling"})
     # the front of a guarded command: a transient systemd scope, which execs the worker as this very process
     GUARD = ["systemd-run", "--user", "--scope", "--quiet"]
 

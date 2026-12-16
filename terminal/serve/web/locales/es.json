@@ -309,5 +309,8 @@
   "chat.autoDrawing": "Dibujando una imagen para esta respuesta…",
   "chat.inlineDrawing": "Dibujando la ilustración #{n}…",
   "chat.autoImagePrompt": "Dibujado con: {p}",
-  "chat.autoImageFail": "No se pudo dibujar la imagen"
+  "chat.autoImageFail": "No se pudo dibujar la imagen",
+  "images.progressive": "Seguir aprendiendo y redibujar cada capítulo",
+  "images.progressiveTitle": "Apagado: una imagen por capítulo, y el turno autoevolutivo deja de aprender en cuanto se cree terminado. Encendido: la historia sigue destilando mientras se escribe el capítulo siguiente, y al final de cada capítulo se redibujan todos los capítulos anteriores con los pesos más recientes - las imágenes anteriores siguen en la página y los pases nuevos se añaden debajo.",
+  "chat.inlineRevisions": "Pases posteriores"
 }

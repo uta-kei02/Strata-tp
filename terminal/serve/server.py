@@ -7803,7 +7803,7 @@ def translate_words(svc: Service, job: dict, cancel=None):
 
 
 def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, size: str = "",
-                     base_url: str = "", cancel=None, lease=None) -> dict:
+                     base_url: str = "", cancel=None, lease=None, scene_tag: str = "") -> dict:
     """The picture an auto_image verdict asked for, through the very same pipeline POST /v1/images/generations
     runs (the GPU's turn and the config's gpu_policy, "l2_demote" included), plus the small object the client
     reads: draw / url / prompt / negative_prompt / size / model / seed / error.  Never raises.  A draw that went
@@ -7819,6 +7819,12 @@ def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, si
         if isinstance(options, dict) and options.get("auto_translate") is not None:
             # both switches at once: english tags first, then the draw
             job["auto_translate"] = bool(options["auto_translate"])
+        if scene_tag:
+            # which chapter this picture is.  Only the chapter cycle names it, and the synthesis worker needs the
+            # name on the very command that carries the tap: a re-draw of chapter two is asked for by that name,
+            # hours later, out of the tap this turn's prefill left behind.  Unnamed (every plain image request)
+            # leaves the key off the worker's row entirely, which is the request that ran before the walk existed.
+            job["scene_tag"] = str(scene_tag)
         translate_words(svc, job, cancel)
         svc.last_request_at = time.time()
         print(f"[strata] auto_image: {job['width']}x{job['height']}, {job['steps']} steps, seed {job['seed']}",
@@ -8012,6 +8018,72 @@ def chapter_note(gen, chapter: int, total: int, phase: str, encoder_skipped=None
     print(f"[strata] {line}", flush=True)
 
 
+def rerender_note(gen, chapter: int, total: int, phase: str, revision: str = "", frames=None,
+                  reached=None, steps=None) -> None:
+    """One line of the progressive walk's log, on the same [strata] channel as the chapter lines beside it.
+
+    Emitted at the same two step boundaries as serve/server.py chapter_note - a revision of the story handed over,
+    and the walk that keeps teaching after the last chapter finished - and says the same kind of thing: a phase
+    name, the revision it belongs to, how many frames landed, and what the walk scored against its bar.  Numbers
+    only: no path, no prompt, nothing anybody's words."""
+    line = ("jit: chapter=%d/%d phase=%s"
+            % (max(1, int(chapter or 1)), max(1, int(total or 1)), str(phase or "")))
+    if revision:
+        line += " revision=%s" % str(revision)
+    if frames is not None:
+        line += " frames=%d" % max(0, int(frames))
+    if steps is not None:
+        try:
+            line += " steps=%d" % max(0, int(steps))
+        except (TypeError, ValueError):
+            pass
+    if reached is not None:
+        line += " target=%s" % ("1" if reached else "0")
+    if gen is not None:
+        with contextlib.suppress(Exception):                  # a log line is never worth a story
+            gen._say(line)
+            return
+    print(f"[strata] {line}", flush=True)
+
+
+def chapter_walk_patience(gen, rows: int = 1, budget_s: float = 0.0) -> float:
+    """Seconds one step of the progressive walk may take before the story stops waiting on it.
+
+    The worker's own per-picture patience (images.py JIT_DEFAULTS["timeout_s"]) times the pictures it has to draw,
+    and for the walk after the last chapter its own seconds budget on top.  serve/images.py is handed the same
+    figure, so the two halves cannot disagree about when a re-draw is simply late - and the chapter cycle, which
+    only ever waits with keep-alives, never hangs on a card that decided to keep drawing."""
+    try:
+        per = float((getattr(gen, "jit", None) or {}).get("timeout_s") or 900.0)
+    except (TypeError, ValueError):
+        per = 900.0
+    return max(120.0, per * max(1, int(rows))) + float(budget_s or 0.0) + 60.0
+
+
+def chapter_walk_on(gen, turn) -> bool:
+    """Is this request walking continuously?  The one answer the whole chapter cycle agrees with, read once.
+
+    The three-way resolution is serve/images.py jit_progressive_on's (the request, then the settings, then off),
+    and the request that has no xmoe_rw turn at all cannot walk whatever its settings say - there is no standing
+    worker to draw chapter one again."""
+    if getattr(turn, "jit", None) is None:
+        return False
+    return bool(images_api.jit_progressive_on(getattr(gen, "cfg", None) or {},
+                                              getattr(gen, "jit", None) or {}, turn.options))
+
+
+def chapter_keeps_teaching(gen, turn) -> bool:
+    """Should the walk go on teaching after the last chapter?  Said by the request or the settings; unsaid, it is
+    on exactly when the walk is on - which is xmoe_rw's own rule for an unset post_chapter_continue, and the two
+    halves of one schedule that would otherwise disagree about when the story is over."""
+    asked = None
+    if isinstance(getattr(turn, "options", None), dict):
+        asked = turn.options.get("post_chapter_continue")
+    if asked is None:
+        asked = (getattr(gen, "jit", None) or {}).get("post_chapter_continue")
+    return True if asked is None else bool(asked)
+
+
 def chapter_usage_fold(total: dict, row) -> dict:
     """One swallowed chapter's usage, folded into the answer's totals.
 
@@ -8112,6 +8184,11 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
     business, so one thread remains the only writer of the connection."""
     total = max(1, int(turn.chapters or 1))
     gen = getattr(svc, "images", None)
+    # Does this story walk continuously?  Asked once, here, so four chapters cannot disagree about it: the request,
+    # then the server's settings, then off (serve/images.py jit_progressive_on).  Off, every line below is the old
+    # chapter cycle byte for byte - no walk thread is started, no frame is pushed, no extra tier round trip.
+    progressive = chapter_walk_on(gen, turn)
+    keeps_teaching = progressive and chapter_keeps_teaching(gen, turn)
     folded: dict = {}
     written: list = []                       # the chapters already written, as the messages they were
     base = list(messages) if isinstance(messages, list) else []
@@ -8163,6 +8240,45 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
         yield None                    # keep-alive: no chapter has been asked yet, so nothing is waiting behind it
         time.sleep(CHAPTER_POLL_S)
 
+    # The progressive walk's own hands, built once.  Each step is a plain callable that fills the list it is given,
+    # so chapter_walk() can run it on a daemon thread and keep the answer's thread the only writer of the socket.
+    walk_settings = getattr(gen, "jit", None) or {}
+    walk_job = getattr(getattr(turn, "jit", None), "job", None)
+    walk_job = walk_job if isinstance(walk_job, dict) else {}
+
+    def walk_redraw(wanted: list, revision: str, wait_s: float):
+        def step(box):
+            box.extend(images_api.jit_progressive_rerender(gen, gen.cfg, walk_settings, walk_job, revision,
+                                                           wanted, turn.base_url, turn.cancel, timeout_s=wait_s))
+        return step
+
+    def walk_teach(wait_s: float, budget: float):
+        def step(box):
+            box.append(images_api.jit_post_chapter_walk(gen, gen.cfg, walk_settings, walk_job, turn.cancel,
+                                                        timeout_s=wait_s))
+        return step
+
+    def chapter_walk(step, patience: float):
+        """One step of the progressive walk, run off the answer's thread while the reader gets keep-alives.
+
+        The step draws (or teaches) through a standing xmoe_rw worker, which can take minutes for four chapters; the
+        story may not go silent for that long, and may not hang on a card that decided to keep drawing either.  So
+        the step runs on a daemon thread, this yields the request's own keep-alive (which also flushes whatever
+        revision frame just landed), and the wait stops at `patience` seconds (serve/server.py
+        chapter_walk_patience - the same figure handed to serve/images.py for its half) or the moment the reader
+        hangs up.  The worker row carries the very cancel event, so a hung-up reader stops the draw and not merely
+        the wait.  Returns whatever the step put in its box: [] when it never answered."""
+        box: list = []
+        runner = threading.Thread(target=step, args=(box,), name="strata-chapter-walk", daemon=True)
+        runner.start()
+        until = time.monotonic() + float(patience)
+        while (runner.is_alive() and not turn._gone() and not turn._stop.is_set()
+               and time.monotonic() < until):
+            yield None
+            time.sleep(CHAPTER_POLL_S)
+        runner.join(15.0)                    # past the deadline: one grace period, then the story moves on
+        return box
+
     index, chunks, delivered = 1, first, False
     while True:
         state: dict = {}                     # whether THIS chapter saw its finish_reason, nothing else
@@ -8183,7 +8299,11 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
         # the chapter's own boundary: take the room back if the gate had been closed against it, wait for its
         # picture, then hand the room back as empty slots.  A chapter that marked nothing borrows nothing, so the
         # one-picture verdict the request may still fall back to keeps whatever room this turn already has.
-        if drew or turn.owing() > 0:
+        # The last chapter of a walking story gets this boundary even when it bracketed nothing of its own: the
+        # chapters before it did mark, and they are the ones still owed a re-draw from the newest weights, along
+        # with the teaching pass that follows them.  Off, rescuing is false and the test is exactly what it was.
+        rescuing = bool(progressive and index >= total and turn.scene_tags and getattr(turn, "jit", None) is not None)
+        if drew or turn.owing() > 0 or rescuing:
             turn.borrow_room()
             until = time.monotonic() + INLINE_TURN_WAIT_S
             while (turn.owing() > 0 and not turn._stop.is_set() and not turn._gone()
@@ -8197,6 +8317,38 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
             # chapter one's answer.  Order in the log is unchanged - write, render, promote_empty - the render line
             # simply arrives with the verdict instead of with the promise.
             chapter_note(gen, index, total, "render", turn.encoder_skipped)
+            if progressive:
+                # Nothing has been handed back yet, so the spare card still carries the UNet this chapter stepped
+                # down for: this is the only window in which chapters one, two and three can be drawn again without
+                # paying for a demote each.  Every chapter this story has already marked therefore gets drawn once
+                # more, from the same fork on the same eight experts with the weights the walk has reached by now -
+                # one picture after chapter one, two after chapter two, three after chapter three, four after four.
+                # The originals are never touched: a revision lands beside them under its own label.
+                tags = [str(t) for t in list(getattr(turn, "scene_tags", []) or ()) if str(t).strip()]
+                if tags:
+                    revision = "rev%d" % index
+                    wait_s = chapter_walk_patience(gen, rows=len(tags))
+                    frames = yield from chapter_walk(walk_redraw(tags, revision, wait_s), wait_s)
+                    turn.push_revisions(frames)
+                    rerender_note(gen, index, total, "rerender", revision, len(frames))
+                if index >= total and keeps_teaching:
+                    # The story is written and shipped, the walk is not over.  It goes on teaching every scene it
+                    # collected - each chapter's own prompt and tap, and every seed it drew them with - until the
+                    # four cosines and the relative cond error all clear the bar, or until its seconds and steps
+                    # run out.  Whichever comes first is a fine answer; the bar is a promise, not a threat.
+                    budget = float(walk_settings.get("post_chapter_budget_s") or 0.0)
+                    wait_s = chapter_walk_patience(gen, rows=1, budget_s=budget)
+                    walked = yield from chapter_walk(walk_teach(wait_s, budget), wait_s)
+                    row = walked[0] if walked and isinstance(walked[0], dict) else {}
+                    rerender_note(gen, index, total, "post_chapter", "", None,
+                                  row.get("final_target_reached"), row.get("steps"))
+                    if tags:
+                        # ... and whatever it reached by then is what the four chapters are drawn with, one last
+                        # time: the reader of a walking story gets the book, not the last chapter of it.
+                        wait_s = chapter_walk_patience(gen, rows=len(tags))
+                        frames = yield from chapter_walk(walk_redraw(tags, "final", wait_s), wait_s)
+                        turn.push_revisions(frames)
+                        rerender_note(gen, index, total, "rerender", "final", len(frames))
             turn.hand_room_back()
             chapter_note(gen, index, total, "promote_empty", turn.encoder_skipped)
         if delivered or index >= total or turn._gone() or turn._stop.is_set():
@@ -8364,6 +8516,9 @@ class InlinePictureTurn:
         self.encoder_skipped = None           # what the last picture this turn drew answered about its own encoder
         self.jit = None                       # this request's xmoe_rw synthesis turn, once it has one (attach_jit)
         self._jit_drawn = False               # its one verdict is spent: later chapters draw the ordinary way
+        self.scene_tags: list = []            # the chapters this story drew, in order, by the name the walk re-draws
+        #                                             them under.  Empty for every request that is not a chapter
+        #                                             cycle, and empty for a chapter that marked no scene.
         self.marker_limit_total = limit       # the request's own ceiling, so each chapter may be capped below it
         try:
             self.model = svc.model_for({})
@@ -8560,6 +8715,12 @@ class InlinePictureTurn:
 
     def _report(self, slot: int, prompt: str) -> None:
         self._drawing.set()                             # the card is busy: its lease may not be handed back yet
+        # Which chapter this picture is, said out loud.  A re-draw has to reproduce a chapter exactly - same tap,
+        # same words, same seed - and the only moment that tap exists is the prefill this very draw rode on, so the
+        # name has to travel with the request that books it.  An ordinary (unchaptered) inline turn has no chapter
+        # number and says nothing: the empty name is dropped from the worker's row, which is the request that ran
+        # before the walk existed.
+        tag = "ch%d" % (int(slot) + 1) if self.chapter else ""
         try:
             # A request whose answer is growing beside an xmoe_rw slot draws its first picture through that slot:
             # it is the only half that can answer with the learned expert rather than the model's own encoder, and
@@ -8573,27 +8734,47 @@ class InlinePictureTurn:
             info = None
             if self.jit is not None and not self._jit_drawn:
                 self._jit_drawn = True
-                info = self.jit.draw({"draw": True, "prompt": prompt})
+                info = self.jit.draw({"draw": True, "prompt": prompt, "scene_tag": tag})
             if info is None:
                 info = strata_image_for(self.svc, self.options, prompt, None, "", self.base_url, self.cancel,
-                                        lease=self.lease)
+                                        lease=self.lease, scene_tag=tag)
         except Exception as e:                            # strata_image_for never raises; this is for the pipes
             info = {"draw": False, "prompt": prompt, "error": str(e) or e.__class__.__name__}
         finally:
             self._drawing.clear()
         info["slot"] = slot
+        if tag and info.get("draw") and not info.get("error"):
+            self.scene_tags.append(tag)       # drawn, and answerable: chapter N may be asked for again by that name
         if "encoder_skipped" in info:         # the chapter log of the next round reports what this one saw
             self.encoder_skipped = info["encoder_skipped"]
         with self._wake:
             self._frames.append(self._frame("strata_image", info))
             self._wake.notify_all()
 
+    def push_revisions(self, frames: list) -> int:
+        """Frames of a re-draw, appended beside the pictures they redo.  Nothing here was promised to anybody: the
+        story owed one illustration per marker, and a revision is a second, better copy of one it already handed
+        over.  So the count of owed pictures is left exactly as it was - retiring a promise with a revision would
+        close the stream before chapter one's own frame had reached the reader."""
+        rows = [self._frame("strata_image", info) for info in list(frames or []) if isinstance(info, dict)]
+        if rows:
+            with self._wake:
+                self._frames.extend(rows)
+                self._wake.notify_all()
+        return len(rows)
+
     def _take(self) -> list:
         """The frames that are ready to be written, in order; a picture frame is one promise kept."""
         with self._wake:
             frames = list(self._frames)
             self._frames.clear()
-            self._owed = max(0, self._owed - sum(1 for f in frames if "strata_image" in f))
+            # A revision frame keeps no promise.  It carries no slot the reader was promised and no first copy of a
+            # marker: it is chapter one drawn a second time, after chapter four, under a label.  Counting it would
+            # let iter_wait_frames() decide the story was fully paid for while chapter three's first picture was
+            # still sitting in this very queue.
+            self._owed = max(0, self._owed - sum(
+                1 for f in frames
+                if "strata_image" in f and not (f.get("strata_image") or {}).get("revision")))
         return frames
 
     def iter_wait_frames(self, timeout=None):
@@ -10598,6 +10779,12 @@ def make_handler(svc: Service):
                 # on the prefill exactly as it always did, and hands the room back the way it found it.
                 ceiling = images_api.inline_limit(options)
                 claim = ceiling > 1 and images_api.chapter_cycle(options, True, ceiling)
+                if claim:
+                    # Chapter one's pair is gathered by the very prefill this turn is about to send, so its name has
+                    # to be on that command: no verdict exists yet at this point, and a scene booked without a name
+                    # would be re-drawable only by turn number.  Later chapters name themselves where their marker
+                    # lands (InlinePictureTurn._report).
+                    job["scene_tag"] = "ch1"
                 # The folder belongs to the request, not to this turn.  A chapter-cycled answer asks every chapter
                 # through the same cancel event (chapter_chunks), and tap_suffix reads that event afresh for each
                 # request line, so chapters two, three and four keep re-arming the engine with the words this one

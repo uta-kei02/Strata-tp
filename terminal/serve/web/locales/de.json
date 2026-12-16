@@ -309,5 +309,8 @@
   "chat.autoDrawing": "Ein Bild für diese Antwort wird gezeichnet…",
   "chat.inlineDrawing": "Bild #{n} wird gezeichnet…",
   "chat.autoImagePrompt": "Gezeichnet mit: {p}",
-  "chat.autoImageFail": "Das Bild konnte nicht gezeichnet werden"
+  "chat.autoImageFail": "Das Bild konnte nicht gezeichnet werden",
+  "images.progressive": "Weiter lernen und jedes Kapitel neu zeichnen",
+  "images.progressiveTitle": "Aus: ein Bild pro Kapitel, und der selbstlernende Durchlauf hört auf zu lernen, sobald er sich fertig glaubt. Ein: Die Geschichte distilliert weiter, während das nächste Kapitel geschrieben wird, und am Ende jedes Kapitels werden alle bisherigen Kapitel mit den neuesten Gewichten neu gezeichnet - die früheren Bilder bleiben auf der Seite, die neuen Durchläufe kommen darunter.",
+  "chat.inlineRevisions": "Spätere Durchläufe"
 }

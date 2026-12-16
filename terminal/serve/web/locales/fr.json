@@ -324,5 +324,8 @@
   "chat.autoDrawing": "Dessin d’une image pour cette réponse…",
   "chat.inlineDrawing": "Dessin de l’illustration #{n}…",
   "chat.autoImagePrompt": "Dessiné avec : {p}",
-  "chat.autoImageFail": "L’image n’a pas pu être dessinée"
+  "chat.autoImageFail": "L’image n’a pas pu être dessinée",
+  "images.progressive": "Continuer d'apprendre et redessiner chaque chapitre",
+  "images.progressiveTitle": "Inactif : une image par chapitre, et le tour auto-évolutif cesse d'apprendre dès qu'il se croit terminé. Actif : l'histoire continue de se distiller pendant que le chapitre suivant s'écrit, et à la fin de chaque chapitre tous les chapitres déjà écrits sont redessinés avec les poids les plus récents - les images précédentes restent sur la page, les nouveaux passages s'ajoutent dessous.",
+  "chat.inlineRevisions": "Passages ultérieurs"
 }

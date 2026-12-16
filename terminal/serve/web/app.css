@@ -279,6 +279,12 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .msg-seg+.msg-seg{margin-top:var(--st-s-3)}
 .msg-inline-slot{margin:var(--st-s-3) 0}
 .msg-auto-image{margin:8px 0 0;max-width:min(420px,100%)}
+/* the later passes of one chapter: the shipped picture stays above, each re-draw is a small thumb under it */
+.img-revision-label{display:block;font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-top:var(--st-s-2)}
+.img-revision{display:inline-flex;flex-direction:column;gap:2px;margin:4px 8px 0 0;max-width:128px;vertical-align:top}
+.img-revision img{display:block;width:128px;border-radius:var(--st-r-sm);border:1px solid var(--st-line);cursor:zoom-in}
+.img-revision-tag{font-size:var(--st-fs-xs);color:var(--st-ink-muted)}
+.img-revision .msg-error{font-size:var(--st-fs-xs);overflow-wrap:anywhere}
 .msg-auto-image img{display:block;width:100%;border-radius:var(--st-r-md);border:1px solid var(--st-line);cursor:zoom-in}
 .msg-auto-image .auto-caption{display:block;font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-top:4px;overflow-wrap:anywhere}
 .img-words-used{font-size:var(--st-fs-xs);color:var(--st-ink-muted);overflow-wrap:anywhere}
