@@ -93,6 +93,16 @@ def notes_of(row: Dict[str, Any]) -> str:
     return " | ".join(str(note) for note in (row.get("notes") or []))
 
 
+#: what a chapter that moved its experts may still do without a teacher.  The
+#: 07:20 box drew fog three chapters running on a bank whose hosts had all moved,
+#: so ``direct_clip_free_requires_slot_match`` now means on and a retargeted turn
+#: keeps its teacher (:meth:`JitSynthesisConfig.direct_slot_match_required_choice`).
+#: This fixture is about the *weights* surviving a rename, so it asks for the
+#: pre-retarget policy on purpose; the refusal itself is pinned in
+#: ``test_graduation_requires_generalisation_and_retarget``.
+NO_SLOT_GATE = {"direct_clip_free_requires_slot_match": False}
+
+
 class RenamedSlotsKeepTheirAnswerTest(DeterministicTestCase):
     def test_a_renamed_slot_set_draws_with_the_weights_it_earned(self) -> None:
         tmp = self.state_dir()
@@ -122,7 +132,7 @@ class RenamedSlotsKeepTheirAnswerTest(DeterministicTestCase):
 
         torch.manual_seed(SEED)
         second = JitSynthesisSession(
-            config(tmp, teacher="synthetic", cold_experts=SLOTS_RENAMED),
+            config(tmp, teacher="synthetic", cold_experts=SLOTS_RENAMED, **NO_SLOT_GATE),
             teacher_factory=boom_factory(),
             unet_loader=tiny_unet_loader,
         )
@@ -172,7 +182,7 @@ class RenamedSlotsKeepTheirAnswerTest(DeterministicTestCase):
         # and the collapse the box shipped -- two chapters, two prompts, one MD5
         torch.manual_seed(SEED)
         third = JitSynthesisSession(
-            config(tmp, teacher="synthetic"),
+            config(tmp, teacher="synthetic", **NO_SLOT_GATE),
             teacher_factory=boom_factory(),
             unet_loader=tiny_unet_loader,
         )

@@ -135,20 +135,60 @@ def column_scale(targets: torch.Tensor) -> torch.Tensor:
     return targets.detach().pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
 
 
+def loo_reference(answers: torch.Tensor) -> float:
+    """What "answer with nothing at all" costs, in a leave-one-out score's units.
+
+    A leave-one-out number on its own cannot be read.  The dual solve answers a
+    centred design whose columns have each been divided by their own amplitude,
+    so one solved row is worth whatever one answer row happens to be worth --
+    and the 07:52 box showed a ``loo_relative_error`` of 213.89 on a replay whose
+    answers were large enough that the same arithmetic reads as honest two
+    chapters later.  Dividing by the cost of replying with zero turns it into a
+    ratio: under one means the solve travels, above one means a stranger gets
+    answered worse than by saying nothing at all.
+    """
+    try:
+        value = float(answers.detach().to(torch.float32).pow(2).mean().item())
+    except (RuntimeError, TypeError, ValueError):  # pragma: no cover - no tensor
+        return 0.0
+    return value if math.isfinite(value) and value > 0.0 else 0.0
+
+
+def loo_over_reference(loo: Any, reference: Any) -> "float | None":
+    """A leave-one-out error restated against answering with nothing."""
+    try:
+        score = float(loo)
+        floor = float(reference)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(score) or not math.isfinite(floor) or floor <= 0.0:
+        return None
+    return score / floor
+
+
 def ridge_dual_solve(
     design: torch.Tensor,
     scaled: torch.Tensor,
     lambdas: Sequence[float] = DEFAULT_RIDGE_LAMBDA_GRID,
+    loo_ceiling: "float | None" = None,
 ) -> dict[str, Any]:
     """``(X X^T + lambda I)^-1 Y`` over a log grid, the grid point by leave-one-out.
 
     The hat matrix of a ridge is ``X (X^T X + lambda I)^-1 X^T`` and its diagonal
     is exactly what one remembered scene contributes to its own answer, so the
     leave-one-out error falls out of the same solve instead of a refit per row.
+
+    ``loo_ceiling`` is how far that score may run past "answer with nothing"
+    before the solve counts as memory rather than generalisation.  It changes no
+    choice -- the cheapest leave-one-out grid point is still the one taken, and a
+    caller that never names a ceiling gets the numbers it always got -- it only
+    reports ``overfit``, so a caller may refuse to draw with a solve that answers
+    a stranger worse than a blank sheet would.
     """
     gram = design @ design.transpose(0, 1)
     identity = torch.eye(int(gram.shape[0]), dtype=torch.float32, device=gram.device)
     best: tuple[float, float, torch.Tensor] | None = None
+    reference = loo_reference(scaled)
     for value in lambdas:
         try:
             inverse = torch.linalg.inv(gram + float(value) * identity)
@@ -174,12 +214,28 @@ def ridge_dual_solve(
             "lambda": float(lambdas[-1]) if lambdas else 0.0,
             "loo_error": None,
             "degenerate": True,
+            "loo_reference": reference or None,
+            "loo_ratio": None,
+            "overfit": False,
         }
+    ratio = loo_over_reference(best[1], reference)
+    try:
+        ceiling = None if loo_ceiling is None else float(loo_ceiling)
+    except (TypeError, ValueError):
+        ceiling = None
+    if ceiling is not None and not math.isfinite(ceiling):
+        ceiling = None
+    overfit = bool(
+        ratio is not None and ceiling is not None and ceiling >= 0.0 and ratio > ceiling
+    )
     return {
         "coef": best[2],
         "lambda": best[0],
         "loo_error": best[1],
         "degenerate": False,
+        "loo_reference": reference or None,
+        "loo_ratio": ratio,
+        "overfit": overfit,
     }
 
 
@@ -598,6 +654,7 @@ class ForkSwigluCondBridge(nn.Module):
         lambdas: Sequence[float] = DEFAULT_RIDGE_LAMBDA_GRID,
         max_rows: int | None = None,
         step_rate: Any = None,
+        loo_ceiling: "float | None" = None,
     ) -> dict[str, Any]:
         """Solve the ridge for these rows and install it, in place.
 
@@ -620,11 +677,13 @@ class ForkSwigluCondBridge(nn.Module):
             "rows": 0,
             "lambda": None,
             "loo_relative_error": None,
+            "loo_relative_ratio": None,
             #: every path reports the same keys, so a caller can read the numbers
             #: it starts from whether or not this solve happened
             "flat_cos_cond": None,
             "flat_cos_pooled": None,
             "mean_floor": False,
+            "overfit_skipped": False,
             "reason": "",
         }
         feats = features.detach().to(torch.float32)
@@ -679,15 +738,37 @@ class ForkSwigluCondBridge(nn.Module):
             else torch.zeros((1, width), dtype=torch.float32, device=design.device)
         )
         if follows:
-            solved = ridge_dual_solve(design, answer_rows - mean_answer, lambdas)
+            # The ceiling has to reach the solver: it changes no choice of lambda,
+            # it only reports ``overfit``, and a report nobody forwards is a guard
+            # that never fired -- which is how the 07:20 solve, leave-one-out
+            # 7475.53 over the cost of silence, was installed and graduated.
+            solved = ridge_dual_solve(
+                design,
+                answer_rows - mean_answer,
+                lambdas,
+                loo_ceiling=loo_ceiling,
+            )
         else:
             solved = {
                 "coef": torch.zeros((rows, width), dtype=torch.float32, device=design.device),
                 "lambda": None,
                 "loo_error": None,
                 "degenerate": True,
+                "loo_reference": None,
+                "loo_ratio": None,
+                "overfit": False,
             }
         coef = solved["coef"]
+        #: The leave-one-out ratio says this solve only remembered its own rows.
+        #  Dropping the coefficients -- but keeping the answer space and the mean
+        #  this solve was built around -- is the same move the intercept floor
+        #  below makes on a solve that scatters its rows, and for the same price:
+        #  a tap gets the answer every scene shares instead of a guess that costs
+        #  more than silence, which is what the 07:52 fork drew for three
+        #  chapters on the strength of a ``loo_relative_error`` of 7475.53.
+        overfit_skipped = bool(solved.get("overfit"))
+        if overfit_skipped:
+            coef = torch.zeros_like(coef)
         # A solve that answers the very rows it was fitted on worse than "reply
         # with what the scenes share" is scattering them, not following them:
         # near-duplicate taps under a small lambda do exactly that, and the gate
@@ -754,7 +835,11 @@ class ForkSwigluCondBridge(nn.Module):
         solved_fit = follows and not bool(solved["degenerate"])
         gain = float(self.residual_gain.detach().item())
         if solved_fit:
-            reason = ""
+            reason = (
+                "leave-one-out says this solve only remembered its own rows"
+                if overfit_skipped
+                else ""
+            )
         elif rows < 2:
             reason = "one scene cannot say what a prompt adds"
         elif not bool(design.any()):
@@ -766,6 +851,7 @@ class ForkSwigluCondBridge(nn.Module):
             "rows": int(rows),
             "lambda": solved["lambda"],
             "loo_relative_error": solved["loo_error"],
+            "loo_relative_ratio": solved.get("loo_ratio"),
             "feature_count": int(self.feature_count),
             "output_rank": int(width),
             "residual_gain": gain,
@@ -774,6 +860,7 @@ class ForkSwigluCondBridge(nn.Module):
             "flat_cos_cond": flat_cos_cond,
             "flat_cos_pooled": flat_cos_pooled,
             "mean_floor": mean_floor,
+            "overfit_skipped": overfit_skipped,
             "reason": reason,
         }
 

@@ -85,6 +85,8 @@ from .fork_swiglu_bridge import feature_rows as cond_bridge_feature_rows
 from .fork_swiglu_bridge import block_output_basis as cond_bridge_block_basis
 from .fork_swiglu_bridge import column_scale as cond_bridge_column_scale
 from .fork_swiglu_bridge import half_cosines as cond_bridge_half_cosines
+from .fork_swiglu_bridge import loo_over_reference as cond_bridge_loo_ratio
+from .fork_swiglu_bridge import loo_reference as cond_bridge_loo_reference
 from .fork_swiglu_bridge import ridge_dual_solve as cond_bridge_ridge_solve
 from .fork_swiglu_bridge import standardize as cond_bridge_standardize
 from .interface_lora import SDXL_COND_BRIDGE
@@ -530,6 +532,49 @@ BG_REGRESSION_GUARD_ENV = "XMOE_RW_BG_REGRESSION_GUARD"
 #: fit on, and the split is by index rather than by chance so the same ledger
 #: always produces the same held-out score.
 DEFAULT_GENERALISATION_HOLDOUT = 0.25
+#: How far a closed-form solve's leave-one-out error may run past "answer with
+#: nothing at all" before that solve counts as memory instead of travel.  A bare
+#: leave-one-out number cannot be read: the dual solve works on answers whose
+#: columns have each been divided by their own amplitude, so the same arithmetic
+#: reads 3.35 on a healthy twelve-row replay and 7475.53 on the fork that drew
+#: three chapters of fog.  The *ratio* against replying with zero is what the
+#: gate reads, and a solve that answers a stranger worse than a blank sheet does
+#: falls back to the answer every scene shares.
+CLOSED_FORM_LOO_CEILING_ENV = "XMOE_RW_CLOSED_FORM_LOO_CEILING"
+DEFAULT_CLOSED_FORM_LOO_CEILING = 2.0
+#: What a graduation has to clear besides the empty-condition difference.  The
+#: 07:20 fork cleared ``delta_cos_cond`` 0.79707 on held-out scenes while its
+#: pooled delta sat at 0.80283, its relative error at 0.29240 and its
+#: leave-one-out ratio in the thousands -- and the picture the next chapter drew
+#: against a real teacher scored ``cos_cond`` 0.0703.  Every number that was
+#: measured is checked; one that was never measured stays no objection, exactly
+#: as the cond gate already behaves.
+GRADUATION_POOLED_GATE_ENV = "XMOE_RW_GRADUATION_POOLED_GATE"
+DEFAULT_GRADUATION_POOLED_GATE = 0.80
+GRADUATION_REL_MSE_GATE_ENV = "XMOE_RW_GRADUATION_REL_MSE_GATE"
+DEFAULT_GRADUATION_REL_MSE_GATE = 0.45
+#: How much worse a chunk's loss may end than the loss it started from before the
+#: walk is put back on its own best.  The per-step guard refuses a forward value
+#: above ``max(1e4, first * 10)``, so a lesson that ran 0.797917 -> 48.195941
+#: across eight steps was accepted eight times and then graduated.  The ratio is
+#: paired with an absolute term so a walk starting from a tiny loss is not
+#: stopped for growing out of the noise floor.
+BG_DIVERGENCE_LOSS_RATIO_ENV = "XMOE_RW_BG_DIVERGENCE_LOSS_RATIO"
+DEFAULT_BG_DIVERGENCE_LOSS_RATIO = 4.0
+#: How far a chunk's largest gradient may run past the ceiling it was handed
+#: before that chunk counts as diverged.  A lesson that asks for room and then
+#: steps 200x past it is not learning, and the referee's own ``diverged`` verdict
+#: was already on the record for exactly such a chunk.
+BG_DIVERGENCE_GRAD_RATIO_ENV = "XMOE_RW_BG_DIVERGENCE_GRAD_RATIO"
+DEFAULT_BG_DIVERGENCE_GRAD_RATIO = 200.0
+#: Whether a turn whose cold slots moved under the bank may still drop the
+#: teacher.  LLM hidden states sit close together -- an unrelated English prompt
+#: measured ``nearest_sim`` 0.9265 against a Japanese chapter summary -- so a
+#: similarity score alone does not say this turn is asking the thing the fork was
+#: taught on.  Seven of eight slots retargeted, on top of a teacher that was
+#: never consulted, drew three chapters of fog; so a retargeted turn goes back to
+#: the teacher unless an operator says otherwise.
+DIRECT_REQUIRES_SLOT_MATCH_ENV = "XMOE_RW_DIRECT_REQUIRES_SLOT_MATCH"
 #: Every tensor of a fork bridge that can carry an answer: the amplitude the
 #: encoder pays for every prompt, the directions the answers span, the
 #: coefficients that walk them, and the one layer of the residual branch that was
@@ -1160,6 +1205,7 @@ def closed_form_generalisation(
     output_rank: int,
     holdout: Any = DEFAULT_GENERALISATION_HOLDOUT,
     lambdas: "Sequence[float] | None" = None,
+    predict_held: "Callable[[Sequence[int]], torch.Tensor] | None" = None,
 ) -> dict[str, Any]:
     """Refit the closed form on some scenes and score it on the ones it did not see.
 
@@ -1185,11 +1231,25 @@ def closed_form_generalisation(
     Fewer than three scenes means there is nothing to hold out; every score then
     comes back ``None`` with a reason, so a small state keeps the decision it used
     to make instead of being refused by arithmetic.
+
+    ``predict_held`` is the second half of the question.  A refit closed form is
+    not what a chapter draws with: the fork that graduates carries the live
+    bridge, residual and all, and the 07:20 box proved the two can disagree --
+    a held-out refit scored 0.79707 while the weights actually shipped scored
+    0.085305 against a real teacher.  When a caller hands in a callable that
+    answers the held rows *with the weights that will be saved*, those numbers
+    are reported alongside the refit as ``model_delta_cos_*``, and a graduation
+    gate may read the stricter pair.  Unusable or absent, the model scores come
+    back ``None`` and the refit stays the whole story.
     """
     unmeasured: dict[str, Any] = {
         "delta_cos_cond": None,
         "delta_cos_pooled": None,
         "delta_rel_mse_cond": None,
+        "model_delta_cos_cond": None,
+        "model_delta_cos_pooled": None,
+        "model_delta_rel_mse_cond": None,
+        "model_measured": False,
         "seen_cos_cond": None,
         "seen_cos_pooled": None,
         "rows": 0,
@@ -1197,6 +1257,7 @@ def closed_form_generalisation(
         "held_rows": 0,
         "lambda": None,
         "loo_relative_error": None,
+        "loo_relative_ratio": None,
         "reason": "",
     }
     feats = features.detach().to(torch.float32)
@@ -1292,12 +1353,59 @@ def closed_form_generalisation(
             .detach()
             .item()
         )
+    #: What this solve's own leave-one-out costs against "answer with nothing".
+    #  The bare number travels with the scale of the answers it was fitted on, so
+    #  213.89 on one replay and 7475.53 on another say nothing on their own; the
+    #  ratio says whether a stranger is answered worse than by silence.
+    loo_ratio = cond_bridge_loo_ratio(
+        solved.get("loo_error"),
+        cond_bridge_loo_reference(answer_rows - mean_answer),
+    )
+    #: The same held scenes asked of the weights that will actually be saved.
+    model_cos_cond: float | None = None
+    model_cos_pooled: float | None = None
+    model_rel_mse: float | None = None
+    model_measured = False
+    if predict_held is not None:
+        try:
+            live = predict_held(held)
+        except (ColdCloneError, RuntimeError, TypeError, ValueError):
+            live = None
+        if (
+            isinstance(live, torch.Tensor)
+            and int(live.dim()) == 2
+            and int(live.shape[0]) == int(held_answers.shape[0])
+            and int(live.shape[1]) >= 1
+            and bool(torch.isfinite(live).all())
+        ):
+            live = live.to(torch.float32)[:, : int(held_answers.shape[1])]
+            if int(live.shape[1]) == int(held_answers.shape[1]):
+                model_cos_cond, model_cos_pooled = cond_bridge_half_cosines(
+                    live, held_answers, int(cond_width)
+                )
+                if edge > 0:
+                    model_rel_mse = float(
+                        _scale_free_mse(
+                            live[:, :edge],
+                            held_answers[:, :edge],
+                            floor_ref=held_answers[:, :edge],
+                        )
+                        .detach()
+                        .item()
+                    )
+                model_measured = True
     return {
         #: the number the gate reads: this solve, refit without these scenes,
         #  answering scenes it has never been asked about
         "delta_cos_cond": _finite_or_none(delta_cos_cond),
         "delta_cos_pooled": _finite_or_none(delta_cos_pooled),
         "delta_rel_mse_cond": _finite_or_none(rel_mse),
+        #: the same held scenes answered by the live bridge, residual and all --
+        #  the weights ``put_weights`` is about to write into ``fork_F*.safetensors``
+        "model_delta_cos_cond": _finite_or_none(model_cos_cond),
+        "model_delta_cos_pooled": _finite_or_none(model_cos_pooled),
+        "model_delta_rel_mse_cond": _finite_or_none(model_rel_mse),
+        "model_measured": bool(model_measured),
         #: the same solve read back on the rows it *was* fitted on, for the note
         "seen_cos_cond": _finite_or_none(seen_cos_cond),
         "seen_cos_pooled": _finite_or_none(seen_cos_pooled),
@@ -1308,6 +1416,9 @@ def closed_form_generalisation(
         #: the dual solve's own leave-one-out score, in units of a normalised
         #  answer: a second, independent reading of the same overfit
         "loo_relative_error": _finite_or_none(solved.get("loo_error")),
+        #: ... and the same score against "reply with nothing at all", which is
+        #  the only reading that carries across replays of different amplitude
+        "loo_relative_ratio": _finite_or_none(loo_ratio),
         "reason": "" if not bool(solved.get("degenerate")) else "degenerate solve",
     }
 
@@ -1378,6 +1489,246 @@ def delta_gate_verdict(
         "passed": not reasons,
         "reason": "; ".join(reasons),
     }
+
+
+def graduation_quality_verdict(
+    report: "Mapping[str, Any] | None",
+    *,
+    cond_gate: Any = DEFAULT_DELTA_GATE_COS,
+    pooled_gate: Any = DEFAULT_GRADUATION_POOLED_GATE,
+    rel_mse_gate: Any = DEFAULT_GRADUATION_REL_MSE_GATE,
+    loo_gate: Any = DEFAULT_CLOSED_FORM_LOO_CEILING,
+) -> dict[str, Any]:
+    """Is every number this graduation carries strong enough to draw with?
+
+    One cosine is not a graduation.  The 07:20 box promoted a fork whose held-out
+    ``delta_cos_cond`` was 0.79707 -- a pass by any reading -- and three chapters
+    of fog came out of it, because the four other numbers on the same row were
+    never asked: the pooled half (0.80283), the relative error (0.29240), the
+    leave-one-out ratio (in the thousands), and the score of the weights that
+    were actually shipped (``delta_cos_cond`` 0.085305 against a real teacher).
+
+    So every bar is asked of every number that was measured, and where two
+    readings of the same quantity exist -- the refit closed form and the live
+    bridge -- the *stricter* one is the one the verdict stands on.  A number this
+    state has never measured counts as no objection rather than as a failure, the
+    same way :func:`delta_gate_verdict` has always behaved: a vessel with no
+    cached empty answer is not being refused by arithmetic, it is being judged on
+    what it can actually see.
+    """
+
+    def bar(value: Any, fallback: float) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float(fallback)
+        return number if math.isfinite(number) else float(fallback)
+
+    def read(key: str) -> "float | None":
+        try:
+            number = float(row.get(key))
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    row = dict(report or {})
+    checks: list[dict[str, Any]] = []
+    reasons: list[str] = []
+
+    def judged(
+        label: str,
+        keys: "Sequence[str]",
+        ceiling_or_floor: float,
+        at_least: bool,
+    ) -> None:
+        """One bar, asked of the strictest measured reading of it."""
+        values = [value for value in (read(key) for key in keys) if value is not None]
+        if not values:
+            #: nothing measured: no objection, but the row says so explicitly
+            checks.append(
+                {"check": label, "measured": False, "bar": round(ceiling_or_floor, 6)}
+            )
+            return
+        value = min(values) if at_least else max(values)
+        if at_least:
+            ok = ceiling_or_floor <= 0.0 or value >= ceiling_or_floor
+        else:
+            ok = ceiling_or_floor < 0.0 or value <= ceiling_or_floor
+        checks.append(
+            {
+                "check": label,
+                "measured": True,
+                "value": round(value, 6),
+                "bar": round(ceiling_or_floor, 6),
+                "passed": bool(ok),
+            }
+        )
+        if not ok:
+            reasons.append(
+                f"{label} {round(value, 4)} "
+                + (
+                    f"under {round(ceiling_or_floor, 4)}"
+                    if at_least
+                    else f"over {round(ceiling_or_floor, 4)}"
+                )
+            )
+
+    judged(
+        "delta_cos_cond",
+        ("model_delta_cos_cond", "delta_cos_cond"),
+        bar(cond_gate, DEFAULT_DELTA_GATE_COS),
+        True,
+    )
+    judged(
+        "delta_cos_pooled",
+        ("model_delta_cos_pooled", "delta_cos_pooled"),
+        bar(pooled_gate, DEFAULT_GRADUATION_POOLED_GATE),
+        True,
+    )
+    judged(
+        "delta_rel_mse_cond",
+        ("model_delta_rel_mse_cond", "delta_rel_mse_cond"),
+        bar(rel_mse_gate, DEFAULT_GRADUATION_REL_MSE_GATE),
+        False,
+    )
+    judged(
+        "loo_relative_ratio",
+        ("loo_relative_ratio",),
+        bar(loo_gate, DEFAULT_CLOSED_FORM_LOO_CEILING),
+        False,
+    )
+    return {
+        "passed": not reasons,
+        "reason": "; ".join(reasons),
+        "checks": checks,
+    }
+
+
+def chunk_divergence_verdict(
+    *,
+    loss_before: Any = None,
+    loss_now: Any = None,
+    grad_norm_max: Any = None,
+    max_grad_norm: Any = None,
+    diagnosis_status: Any = "",
+    diagnosis_action: Any = "",
+    loss_ratio: Any = DEFAULT_BG_DIVERGENCE_LOSS_RATIO,
+    loss_floor: float = 1.0,
+    grad_ratio: Any = DEFAULT_BG_DIVERGENCE_GRAD_RATIO,
+) -> dict[str, Any]:
+    """Did this chunk of the walk blow up, rather than merely cost more?
+
+    The per-step guard refuses a forward value above ``max(1e4, first * 10)``, so
+    the 07:20 lesson crept ``0.797917 -> 48.195941`` across eight steps, was
+    accepted eight times, and graduated on the in-sample cosine it left behind --
+    the referee itself had already written ``{"status": "diverged", "action":
+    "rollback", "reason": "loss rising"}`` for that very chunk and nothing read
+    it.  Three readings count: the lesson's own diagnosis, a chunk loss that ran
+    away from the loss it started on, and a gradient that stepped far past the
+    ceiling the walk was handed.  The ratio comes with an absolute term so a walk
+    climbing out of a near-zero loss is not called diverged for leaving the noise
+    floor.
+    """
+    reasons: list[str] = []
+    status = str(diagnosis_status or "").strip().lower()
+    action = str(diagnosis_action or "").strip().lower()
+    if status == "diverged" or action == "rollback":
+        reasons.append(
+            "the lesson diagnosed this chunk as "
+            f"{status or 'unknown'}"
+            + (f"/{action}" if action and action != status else "")
+        )
+    try:
+        before = float(loss_before)
+        now = float(loss_now)
+    except (TypeError, ValueError):
+        before = now = float("nan")
+    try:
+        ratio = float(loss_ratio)
+    except (TypeError, ValueError):
+        ratio = float(DEFAULT_BG_DIVERGENCE_LOSS_RATIO)
+    if (
+        math.isfinite(before)
+        and math.isfinite(now)
+        and before > 0.0
+        and ratio > 0.0
+        and now >= before * ratio
+        and (now - before) >= float(loss_floor)
+    ):
+        reasons.append(
+            f"loss ran {round(before, 6)} -> {round(now, 6)} "
+            f"({round(now / before, 2)}x) across one chunk"
+        )
+    try:
+        loudest = float(grad_norm_max)
+        ceiling = float(max_grad_norm)
+        step_ratio = float(grad_ratio)
+    except (TypeError, ValueError):
+        loudest = ceiling = step_ratio = float("nan")
+    if (
+        math.isfinite(loudest)
+        and math.isfinite(ceiling)
+        and math.isfinite(step_ratio)
+        and ceiling > 0.0
+        and step_ratio > 0.0
+        and loudest > ceiling * step_ratio
+    ):
+        reasons.append(
+            f"gradient norm {round(loudest, 4)} is {round(loudest / ceiling, 2)}x "
+            f"the {round(ceiling, 4)} it was handed"
+        )
+    return {"diverged": bool(reasons), "reason": "; ".join(reasons)}
+
+def _last_accepted_loss(rows: "Sequence[Mapping[str, Any]]") -> "float | None":
+    """The CLIP term the last accepted step of a chunk actually landed on.
+
+    Refused steps are skipped: the guard rolled each of them straight back, so
+    their loss never described the weights that survived.  ``loss_clip`` and not
+    the weighted sum is what a cross-chunk progress number may be measured on --
+    the think term only exists once an ``h_post`` is in hand (see
+    :meth:`JitSynthesisSession._loss_span`).
+    """
+    loss: "float | None" = None
+    for row in rows or ():
+        if str(row.get("refused") or "") != "":
+            continue
+        measured = _finite_or_none(row.get("loss_clip"))
+        if measured is not None:
+            loss = measured
+    return loss
+
+
+def probe_supersedes(
+    candidate: "Mapping[str, Any]",
+    banked: "Mapping[str, Any]",
+) -> bool:
+    """May a freshly measured probe retire the weight snapshot banked so far?
+
+    The raw floor -- the worse of the two cosines -- is the number a step may
+    never fall through, but it is also the one a constant every prompt shares can
+    pay for, and it dips on the way up: a walk on the real box kept banking a
+    snapshot four chunks behind its own learner because the newest chunk scored a
+    hair under the held ``cos_cond`` while its ``delta_cos_cond`` ran up behind
+    it.  So a dead heat on the floor only retires the older snapshot when what a
+    prompt adds to nothing also ran up, and a difference neither probe can read
+    is not an argument.
+    """
+    quality = (candidate or {}).get("quality")
+    if quality is None:
+        return False
+    held = (banked or {}).get("quality")
+    if held is None:
+        return True
+    gap = float(quality) - float(held)
+    if gap < -DEFAULT_BG_STALL_EPS:
+        return False
+    if gap <= DEFAULT_BG_STALL_EPS:
+        was = _finite_or_none((banked or {}).get("delta_cos_cond"))
+        now = _finite_or_none((candidate or {}).get("delta_cos_cond"))
+        if was is None or now is None:
+            return False
+        return float(now) > float(was) + DEFAULT_BG_STALL_EPS
+    return True
 
 
 def teacher_blend_for(
@@ -2318,6 +2669,12 @@ _CONFIG_KINDS: dict[str, str] = {
     "teacher_sample_min": "int?",
     "generalisation_gate": "bool?",
     "bg_regression_guard": "bool?",
+    "closed_form_loo_ceiling": "float?",
+    "graduation_pooled_gate": "float?",
+    "graduation_rel_mse_gate": "float?",
+    "direct_clip_free_requires_slot_match": "bool?",
+    "bg_divergence_loss_ratio": "float?",
+    "bg_divergence_grad_ratio": "float?",
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
     "uncond_empty_baseline": "bool?",
@@ -2492,6 +2849,38 @@ class JitSynthesisConfig:
     #: finally means on: a lesson that makes the model worse is not a schedule worth
     #: 96 steps, and the 11:39 box paid for exactly that.
     bg_regression_guard: bool | None = None
+    #: How far a closed-form solve may run past "answer with nothing" on scenes
+    #: it was never shown before the solve counts as memory.  ``None`` asks
+    #: :data:`CLOSED_FORM_LOO_CEILING_ENV` and finally means
+    #: :data:`DEFAULT_CLOSED_FORM_LOO_CEILING`: the 07:20 solve answered nine
+    #: rows at ``flat_cos_cond`` 0.9992 and a stranger at 0.085, and the only
+    #: number on the record that said so was a leave-one-out of 213.89.
+    closed_form_loo_ceiling: float | None = None
+    #: What ``delta_cos_pooled`` a graduation has to reach.  ``None`` asks
+    #: :data:`GRADUATION_POOLED_GATE_ENV`.  The pooled half is what the ADM
+    #: conditioning reads, and a fork that only matched the shared constant in the
+    #: cond half still measured 0.99 there.
+    graduation_pooled_gate: float | None = None
+    #: How much relative error the cond half may carry at graduation.  ``None``
+    #: asks :data:`GRADUATION_REL_MSE_GATE_ENV`.  A cosine is blind to scale: the
+    #: 07:20 fork measured a respectable delta and a ``delta_rel_mse_cond`` of
+    #: 61.40 against the real teacher, which is what a blown-up latent looks like.
+    graduation_rel_mse_gate: float | None = None
+    #: Whether a turn whose cold slot set moved may draw with no teacher at all.
+    #: ``None`` asks :data:`DIRECT_REQUIRES_SLOT_MATCH_ENV` and finally means on:
+    #: the bank's rows are addressed by slot index, so a retarget keeps the learned
+    #: weights and their slot *positions*, but nothing proves the new routing puts
+    #: the same prompt through the same experts.
+    direct_clip_free_requires_slot_match: bool | None = None
+    #: How much worse a chunk's loss may end than the loss it started on before
+    #: the walk is put back on its own best.  ``None`` asks
+    #: :data:`BG_DIVERGENCE_LOSS_RATIO_ENV` and finally means
+    #: :data:`DEFAULT_BG_DIVERGENCE_LOSS_RATIO`.
+    bg_divergence_loss_ratio: float | None = None
+    #: How far a chunk's largest gradient may run past the ceiling it was handed.
+    #: ``None`` asks :data:`BG_DIVERGENCE_GRAD_RATIO_ENV` and finally means
+    #: :data:`DEFAULT_BG_DIVERGENCE_GRAD_RATIO`.
+    bg_divergence_grad_ratio: float | None = None
     #: Which conditioning backend a bank is built with: ``"fork_swiglu"`` (the
     #: closed-form ridge on the empty-condition difference plus a zero-init
     #: residual) or ``"perceiver"``.  Empty asks :data:`COND_BRIDGE_ENV` and
@@ -2863,6 +3252,74 @@ class JitSynthesisConfig:
         if self.bg_regression_guard is None:
             return _env_flag(BG_REGRESSION_GUARD_ENV, True)
         return bool(self.bg_regression_guard)
+
+    def closed_form_loo_ceiling_choice(self) -> float:
+        """How far a solve's leave-one-out may run past replying with nothing.
+
+        Field, else environment, else :data:`DEFAULT_CLOSED_FORM_LOO_CEILING`.
+        The number is a ratio, not a probability, so it is only bounded from
+        below: zero keeps every solve that is worse than a blank sheet off the
+        picture, and a very large ceiling puts the old, unconditional trust back
+        for anyone comparing the two on a real box.
+        """
+        field = self.closed_form_loo_ceiling
+        if field is not None:
+            measured = _finite_or_none(field)
+            if measured is not None and measured >= 0.0:
+                return measured
+        return float(
+            _env_seconds(CLOSED_FORM_LOO_CEILING_ENV,
+                         DEFAULT_CLOSED_FORM_LOO_CEILING,
+                         floor=0.0, ceiling=1e9)
+        )
+
+    def graduation_pooled_gate_choice(self) -> float:
+        """What ``delta_cos_pooled`` a graduation has to reach."""
+        field = self.graduation_pooled_gate
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(GRADUATION_POOLED_GATE_ENV,
+                            float(DEFAULT_GRADUATION_POOLED_GATE),
+                            floor=0.0, ceiling=1.0)
+
+    def graduation_rel_mse_gate_choice(self) -> float:
+        """How much relative cond error a graduation may carry."""
+        field = self.graduation_rel_mse_gate
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(GRADUATION_REL_MSE_GATE_ENV,
+                            float(DEFAULT_GRADUATION_REL_MSE_GATE),
+                            floor=0.0, ceiling=1e9)
+
+    def direct_slot_match_required_choice(self) -> bool:
+        """Whether a turn that retargeted its bank may still skip CLIP.
+
+        ``None`` asks :data:`DIRECT_REQUIRES_SLOT_MATCH_ENV` and finally means on.
+        This is the one switch that decides between the two ways the 07:20 box
+        could have ended: keep the teacher on a chapter whose experts all moved,
+        or ship fog three chapters running.
+        """
+        if self.direct_clip_free_requires_slot_match is None:
+            return _env_flag(DIRECT_REQUIRES_SLOT_MATCH_ENV, True)
+        return bool(self.direct_clip_free_requires_slot_match)
+
+    def bg_divergence_loss_ratio_choice(self) -> float:
+        """How much a chunk's loss may grow over the loss it started from."""
+        field = self.bg_divergence_loss_ratio
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(BG_DIVERGENCE_LOSS_RATIO_ENV,
+                            float(DEFAULT_BG_DIVERGENCE_LOSS_RATIO),
+                            floor=0.0, ceiling=1e9)
+
+    def bg_divergence_grad_ratio_choice(self) -> float:
+        """How far past its ceiling a chunk's loudest gradient may run."""
+        field = self.bg_divergence_grad_ratio
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(BG_DIVERGENCE_GRAD_RATIO_ENV,
+                            float(DEFAULT_BG_DIVERGENCE_GRAD_RATIO),
+                            floor=0.0, ceiling=1e9)
 
     def cond_bridge_backend_choice(self) -> str:
         """Which conditioning bridge to build, as the kind its header will carry.
@@ -3709,6 +4166,12 @@ class JitSynthesisSession:
         #: byte-identical pictures.  Opening the bank is what decides this, so
         #: the flag has to exist before that call rather than be reset after it.
         self._bank_remembered = False
+        #: whether the cold slot set this turn moved the saved bank onto new
+        #: experts.  A rename keeps every learned weight -- the rows are addressed
+        #: by slot index -- but it says nothing at all about whether the new
+        #: routing answers the same question, and the 07:20 box retargeted seven
+        #: of eight slots and then drew three chapters with no teacher to notice.
+        self._bank_retargeted = False
         #: one bank, one plane.  A bank handed in by a caller sits wherever its
         #: owner parked it, while every tensor this turn produces is asked for by
         #: ``_plane()`` -- so an injected bank is pulled onto the resolved device
@@ -3794,6 +4257,15 @@ class JitSynthesisSession:
         self.turn_index = int(self.replay.turns)
         self.stage_a1_steps = 0
         self.stage_a1_sec = 0.0
+        #: steps already banked toward ``stage_a1_steps`` by finished chunks, so
+        #: the counter a worker polls keeps climbing across chunk edges
+        self._a1_step_base = 0
+        #: the best-scoring chunk edge this stage has measured, host-side
+        self._a1_best: dict[str, Any] = {}
+        #: whether the tail of stage A-1 was worse than its own best chunk
+        self.stage_a1_rolled_back = False
+        #: whether the lesson term ran away inside stage A-1
+        self._a1_diverged = False
         self.stage_a2_steps = 0
         self.stage_a2_sec = 0.0
         self.stage_b_sec = 0.0
@@ -3880,6 +4352,11 @@ class JitSynthesisSession:
         #: beat their own record -- an anytime cutoff ships from these without
         #: touching the card again, and a walk that never improved ships nothing
         self._bg_best: dict[str, Any] = {}
+        #: whether the last background walk was caught diverging.  A walk that
+        #: blew its own loss may get its snapshot back, but it may not graduate on
+        #: the in-sample cosine that blow-up left behind, and the flag has to
+        #: outlive the loop so ``_graduate_fork`` can see it from either caller.
+        self._bg_diverged = False
         #: a measured empty-condition difference that has not reached the
         #: ledger file yet -- a background chunk teaches, and the next process
         #: has to be able to read what it learned
@@ -4010,6 +4487,7 @@ class JitSynthesisSession:
                     # a restart: the ledger keeps counting from where it was.
                     bank.bump_version(step=int(saved.rw_version))
                     self._bank_remembered = True
+                    self._bank_retargeted = True
                     self._note(
                         "saved RW bank lacks "
                         + ", ".join(missing)
@@ -4904,8 +5382,11 @@ class JitSynthesisSession:
                 self._watch_loss_explosion(recipe, row, guard, stage=stage, step=step)
             if stage == "stage_a1":
                 # a worker polls this while the vessel is still thinking, so the
-                # counter has to move with every accepted step, not at the end
-                self.stage_a1_steps = len(rows)
+                # counter has to move with every accepted step, not at the end.
+                # ``_a1_step_base`` carries the chunks that already finished:
+                # without it a chunked walk would report the last chunk's count
+                # and the caller would read a 59-step think as 8.
+                self.stage_a1_steps = self._a1_step_base + len(rows)
             if gate:
                 quality = row.get("quality_quality")
                 if (
@@ -4934,15 +5415,178 @@ class JitSynthesisSession:
 
     # ------------------------------------------------------- stage A-1 (think)
     def _stage_a1(self) -> None:
-        """Run the pre-think distill; a worker thread must never die silently."""
+        """Run the pre-think distill; a worker thread must never die silently.
+
+        The walk is cut into :data:`BG_CHUNK_STEPS` chunks that share one Adam and
+        one guard -- the same reason the background learner shares them, a fresh
+        Adam throws away its moments at every edge -- and every edge is scored
+        teacher-free.  The 07:20 box ran this as one long pass and shipped whatever
+        its last step left behind: the lesson term climbed 0.147676 -> 1.876302
+        (+1,170%) over 59 steps, and every degraded step was still inside the
+        weights the render read.  Banking the best edge and putting it back when the
+        tail went backwards is what "keep the checkpoint, discard the steps" means
+        here; a walk that finished on its best chunk is left byte for byte alone.
+        """
         started = time.perf_counter()
         try:
-            self.stage_a1_steps = len(self._train(self._a1_steps, self._pre_pairs, stage="stage_a1"))
+            self._a1_step_base = 0
+            self._a1_best = {}
+            self._a1_diverged = False
+            self.stage_a1_rolled_back = False
+            params = self.bank.trainable_parameters(self.train_keys)
+            optimizer: "torch.optim.Adam | None" = None
+            guard: "JitGuard | None" = None
+            if params:
+                optimizer = torch.optim.Adam(params, lr=float(self.config.lr))
+                guard = JitGuard(
+                    self.bank, optimizer, max_grad_norm=self.config.max_grad_norm
+                )
+            remaining = int(self._a1_steps)
+            floor_loss: float | None = None
+            while remaining > 0:
+                chunk = min(BG_CHUNK_STEPS, remaining)
+                rows = self._train(
+                    chunk,
+                    self._pre_pairs,
+                    stage="stage_a1",
+                    optimizer=optimizer,
+                    guard=guard,
+                )
+                remaining -= chunk
+                self._a1_step_base += len(rows)
+                if not rows:
+                    break
+                if floor_loss is None:
+                    for row in rows:
+                        if str(row.get("refused") or "") != "":
+                            continue
+                        measured = _finite_or_none(row.get("loss_clip"))
+                        if measured is not None and measured > 0.0:
+                            floor_loss = measured
+                            break
+                self._a1_note_best(
+                    self._probe_from_pairs(self._pre_pairs),
+                    steps=int(self._a1_step_base),
+                    loss=_last_accepted_loss(rows),
+                    floor_loss=floor_loss,
+                )
+                # the answer may have landed while this chunk was training; the
+                # cut has to be honoured at the edge as well as inside the walk
+                if self._cancel.is_set() or self._think_done.is_set():
+                    break
+            self.stage_a1_steps = int(self._a1_step_base)
+            self._a1_ship_best()
         except Exception as exc:  # pragma: no cover - only a real bug reaches here
             self._a1_error = f"{type(exc).__name__}: {exc}"
             self._note(f"stage A-1 stopped early: {self._a1_error}")
         finally:
             self.stage_a1_sec = round(time.perf_counter() - started, 6)
+
+    def _a1_note_best(
+        self,
+        probe: "Mapping[str, Any]",
+        *,
+        steps: int,
+        loss: "float | None",
+        floor_loss: "float | None",
+    ) -> None:
+        """Bank the best-scoring chunk edge of the think-parallel distill.
+
+        The same host-side discipline as :meth:`_bg_note_best` -- an edge is the
+        only place a copy is both cheap and safe, and a card-resident best is gone
+        the moment the L2 demote hands the 5070 back -- plus one refusal the walk
+        does not need: a chunk whose lesson term has run away from the loss step
+        zero accepted is not a candidate best no matter what the raw cosine says,
+        because from the floor alone a climb and a blow-up look identical.
+
+        The refusal is the same reading the background walk already uses
+        (:func:`chunk_divergence_verdict`), ratio *and* absolute jump, and that is
+        not a detail: a fixture bridge opens at a lesson term of 0.000262, so a
+        plain ratio judged its first chunk to have run 137x away and banked
+        nothing at all for the whole pass, even though the same walk later fell
+        back to 0.001242.  What the 07:20 box actually did -- 0.147676 ->
+        1.876302 -- clears both terms, so the only thing the absolute term lets
+        through is a walk leaving the noise floor.
+        """
+        try:
+            ratio = float(self.config.bg_divergence_loss_ratio_choice())
+        except Exception:  # pragma: no cover - a bad knob must not bite
+            ratio = float(DEFAULT_BG_DIVERGENCE_LOSS_RATIO)
+        blow_up = chunk_divergence_verdict(
+            loss_before=floor_loss,
+            loss_now=loss,
+            loss_ratio=ratio,
+        )
+        if bool(blow_up["diverged"]):
+            self._a1_diverged = True
+            self._note(
+                f"stage A-1 {blow_up['reason']} after {int(steps)} steps: the best "
+                "edge so far keeps the draw"
+            )
+            return
+        banked = self._a1_best.get("probe") or {}
+        if banked and not probe_supersedes(probe, banked):
+            return
+        weights = self._host_weights()
+        if not weights:
+            return
+        self._a1_best = {
+            "weights": weights,
+            "probe": dict(probe),
+            "steps": int(steps),
+            "loss": loss,
+        }
+
+    def _a1_ship_best(self) -> None:
+        """Put the best chunk edge back when the tail of stage A-1 went backwards.
+
+        The steps that cost more than the banked edge are discarded -- not from the
+        loss curve, which stays an honest record of what was measured, but from the
+        weights the render and the background learner inherit.  Nothing is judged
+        when the banked edge IS the tail: a walk still standing on its best chunk
+        pays no re-probe.
+        """
+        best = self._a1_best or {}
+        weights = dict(best.get("weights") or {})
+        if not weights:
+            return
+        probe = dict(best.get("probe") or {})
+        if int(best.get("steps") or 0) >= int(self.stage_a1_steps) and not self._a1_diverged:
+            return
+        try:
+            with self._lock:
+                self.bank.apply_tensor_payload(weights)
+        except (ColdCloneError, RuntimeError) as exc:
+            self._note(
+                "stage A-1 could not put its best chunk back: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return
+        # the bridge moved back under the identification numbers
+        self._eval_row = None
+        self.stage_a1_rolled_back = True
+        measured = self._probe_from_pairs(self._pre_pairs)
+        self._progress(
+            "stage_a1",
+            "best_chunk",
+            fields={
+                "rolled_back": True,
+                "best_step": int(best.get("steps") or 0),
+                "steps": int(self.stage_a1_steps),
+                "best_cos_cond": probe.get("cos_cond"),
+                "best_delta_cos_cond": probe.get("delta_cos_cond"),
+                "best_loss": best.get("loss"),
+                "restored_cos_cond": measured.get("cos_cond"),
+                "restored_delta_cos_cond": measured.get("delta_cos_cond"),
+                "diverged": bool(self._a1_diverged),
+            },
+        )
+        self._note(
+            f"stage A-1 discarded the {int(self.stage_a1_steps) - int(best.get('steps') or 0)} "
+            f"steps past its best chunk at step {int(best.get('steps') or 0)} "
+            f"(cos_cond={float(probe.get('cos_cond') or 0.0):.4f}, "
+            f"delta_cos_cond={float(probe.get('delta_cos_cond') or 0.0):.4f})"
+        )
 
     def start_pre_evolve(
         self,
@@ -5030,6 +5674,24 @@ class JitSynthesisSession:
             # no teacher may never answer with.
             self._empty_baseline_pair()
             blank = self._bank_is_blank()
+            #: A rename moved the bank's rows onto tonight's experts.  The weights
+            #  came with them -- that part is pinned elsewhere, on purpose -- but
+            #  no measurement on this turn says the new routing answers what the
+            #  fork was taught on, and 7 of 8 slots moving was exactly how the
+            #  07:20 box shipped three chapters of fog.  So this refusal survives
+            #  ``force_mode``: an operator forcing the mode forces the draw, not
+            #  the evidence.
+            retargeted = bool(
+                self._bank_retargeted and cfg.direct_slot_match_required_choice()
+            )
+            #: The adopted fork may carry its own verdict.  A graduation recorded
+            #  under the held-out bars that says ``passed: false`` is no evidence
+            #  for dropping CLIP; a fork saved before those bars existed carries
+            #  no verdict at all and keeps the decision it always got.
+            ungraduated = bool(
+                cfg.direct_slot_match_required_choice()
+                and self._adopted_graduation_doubt()
+            )
             remembered_delta = self._persisted_delta_cos()
             self.teacher_blend, self.blend_gate = blend_for_turn(
                 self.turn_index,
@@ -5064,7 +5726,42 @@ class JitSynthesisSession:
                 }
                 self.blend_gate = dict(self.blend_gate)
                 self.blend_gate["delta_gate"] = verdict
-            if not blank and (
+            elif retargeted:
+                verdict = {
+                    "delta_cos_cond": verdict.get("delta_cos_cond"),
+                    "delta_gate_cos": verdict.get("delta_gate_cos"),
+                    "distinct_prompts": verdict.get("distinct_prompts"),
+                    "teacher_sample_min": verdict.get("teacher_sample_min"),
+                    "trust": 0.0,
+                    "passed": False,
+                    "slots_retargeted": True,
+                    "reason": (
+                        "this turn's cold slots moved onto different experts, so "
+                        "this bank's answer has never been measured on the routing "
+                        "it is about to draw through, and dropping the teacher is "
+                        "refused"
+                    ),
+                }
+                self.blend_gate = dict(self.blend_gate)
+                self.blend_gate["delta_gate"] = verdict
+            elif ungraduated:
+                verdict = {
+                    "delta_cos_cond": verdict.get("delta_cos_cond"),
+                    "delta_gate_cos": verdict.get("delta_gate_cos"),
+                    "distinct_prompts": verdict.get("distinct_prompts"),
+                    "teacher_sample_min": verdict.get("teacher_sample_min"),
+                    "trust": 0.0,
+                    "passed": False,
+                    "graduation_unproven": True,
+                    "reason": (
+                        "the fork this turn adopted records a graduation whose "
+                        "held-out quality bars were never met, so dropping the "
+                        "teacher is refused"
+                    ),
+                }
+                self.blend_gate = dict(self.blend_gate)
+                self.blend_gate["delta_gate"] = verdict
+            if not blank and not retargeted and not ungraduated and (
                 bool(verdict.get("passed", True)) or force_mode is not None
             ):
                 self.clip_skipped = True
@@ -5104,7 +5801,17 @@ class JitSynthesisSession:
                 % (
                     "this state's clone was never trained"
                     if blank
-                    else "the remembered scoring only matches what every prompt shares"
+                    else (
+                        "this turn's cold slots moved onto other experts"
+                        if retargeted
+                        else (
+                            "the fork it adopted never passed its held-out "
+                            "graduation bars"
+                            if ungraduated
+                            else "the remembered scoring only matches what every "
+                            "prompt shares"
+                        )
+                    )
                 )
             )
         if forced_encoder:
@@ -5461,6 +6168,28 @@ class JitSynthesisSession:
         self.empty_baseline = first
         self.empty_baseline_source = "teacher"
 
+    def _adopted_graduation_doubt(self) -> bool:
+        """Did the fork this turn adopted write down a failed graduation verdict?
+
+        ``direct_clip_free`` trusts a ``gated_active`` word that was written on an
+        earlier turn, possibly by a build whose gate read one in-sample cosine.  A
+        fork graduated under the held-out bars carries the whole verdict in its
+        metadata, so a recorded ``passed: false`` is read back here and the teacher
+        goes on the card; a fork with no verdict recorded -- born before those bars
+        -- is answered exactly as it always was.
+        """
+        if not self.fork_id:
+            return False
+        try:
+            record = self.pool.get(str(self.fork_id))
+        except (L2ForkPoolError, ColdCloneError):
+            return False
+        meta = getattr(record, "meta", None)
+        if not isinstance(meta, dict):
+            return False
+        verdict = meta.get("graduation_quality")
+        return isinstance(verdict, dict) and verdict.get("passed") is False
+
     def _empty_baseline_pair(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The cached ``""``, lifted onto whatever plane the bridge trains on.
 
@@ -5634,6 +6363,7 @@ class JitSynthesisSession:
                     torch.stack(answers),
                     baseline=baseline,
                     step_rate=self.config.lr,
+                    loo_ceiling=self.config.closed_form_loo_ceiling_choice(),
                 )
                 if float(bridge.alpha.detach().item()) == 0.0:
                     # Open the gate.  A fork bridge multiplies an answer that is
@@ -5664,6 +6394,9 @@ class JitSynthesisSession:
                                     "flat_cos_cond",
                                     "flat_cos_pooled",
                                     "mean_floor",
+                                    "loo_relative_error",
+                                    "loo_relative_ratio",
+                                    "overfit_skipped",
                                     "reason",
                                 )
                             }
@@ -7441,6 +8174,10 @@ class JitSynthesisSession:
         slip_chunks = 0
         lesson_id = 0
         rolled_back = False
+        # a new walk gets its own verdict: the ban below is per walk, not per
+        # session, so a maturation that diverged at 07:20 does not silence the
+        # next chapter's clean walk
+        self._bg_diverged = False
 
         def learning_time() -> float:
             """Seconds spent on steps: the wall clock minus the lesson's own time."""
@@ -7616,13 +8353,37 @@ class JitSynthesisSession:
                             try:
                                 rate = recipe.learn_rate(ceiling, ceiling=ceiling)
                                 # A lesson may ask for more room than the bridge
-                                # owns, never for less: the size budget is a
-                                # floor here too, or a plan that copies the
-                                # familiar flat 1.0 rebuilds the strangulation
-                                # the 0.440 plateau came from.
-                                clip_to = max(
-                                    recipe.max_grad_norm(fair_clip), fair_clip
-                                )
+                                # owns, never for less: the size budget is a floor
+                                # here too, or a plan that copies the familiar flat
+                                # 1.0 rebuilds the strangulation the 0.440 plateau
+                                # came from.  An *explicit* ceiling is a different
+                                # animal: the 07:20 lesson named 1.0, the floor
+                                # raised it to 73.0879, and the walk stepped at
+                                # 850.399 -- a guard that reports a number nobody
+                                # chose is a guard that is not guarding.  So a
+                                # named value stands as given, and only an
+                                # unnamed one takes the size budget.
+                                asked = None
+                                try:
+                                    asked = recipe.max_grad_norm_requested()
+                                except Exception as exc:  # pragma: no cover
+                                    self._note(
+                                        "the lesson's gradient ceiling was "
+                                        f"unreadable: {type(exc).__name__}: {exc}"
+                                    )
+                                if asked is not None and float(asked) > 0.0:
+                                    clip_to = float(asked)
+                                    if clip_to < fair_clip:
+                                        self._note(
+                                            "the lesson named a gradient ceiling of "
+                                            f"{clip_to:g}, tighter than this bridge's "
+                                            f"own budget of {fair_clip:g}, and the "
+                                            "named value is the one being enforced"
+                                        )
+                                else:
+                                    clip_to = max(
+                                        recipe.max_grad_norm(fair_clip), fair_clip
+                                    )
                                 trainable = recipe.param_groups(
                                     self._named_trainable_parameters(),
                                     rate,
@@ -7781,6 +8542,7 @@ class JitSynthesisSession:
                     allowed = (not gained) and int(row["steps"]) >= max(
                         ramp + BG_REVISION_MIN_PAD, BG_REVISION_MIN_STEPS
                     )
+                    diagnosis: "dict[str, Any] | None" = None
                     if recipe is not None:
                         diagnosis = recipe.diagnose(history, snapshot)
                         diagnoses = self._recipe_row.setdefault("diagnoses", [])
@@ -7805,6 +8567,87 @@ class JitSynthesisSession:
                         and float(cos_cond) >= float(cfg.bg_evolve_target_cos)
                         and float(cos_pooled) >= float(cfg.bg_evolve_target_pooled)
                     )
+                    #: ---- divergence watch.  A chunk that blows up is not a
+                    #  chunk that got worse: the 07:20 lesson ran 0.797917 ->
+                    #  48.195941 inside its first eight steps, the referee wrote
+                    #  {"status": "diverged", "action": "rollback", "reason": "loss
+                    #  rising"} for that very chunk, and the walk still accepted all
+                    #  eight steps, banked them as its best and graduated on the
+                    #  in-sample 0.999357 they left behind.  Three readings are
+                    #  asked, and any one of them is enough: the lesson's own
+                    #  verdict, a loss that ran away from the loss this chunk
+                    #  started on, and a gradient far past the ceiling the walk was
+                    #  handed.  The per-step refusal cannot see this -- it only
+                    #  rejects values above ``max(1e4, first * 10)`` -- and the
+                    #  regression watch cannot either, because it wants two
+                    #  *degraded* chunks in a row before it acts.
+                    loudest: "float | None" = None
+                    for entry in rows:
+                        value = _finite_or_none(entry.get("grad_norm"))
+                        if value is not None and (
+                            loudest is None or float(value) > float(loudest)
+                        ):
+                            loudest = float(value)
+                    blowup = chunk_divergence_verdict(
+                        loss_before=(
+                            rows[0].get("loss_clip") if rows else None
+                        ),
+                        loss_now=loss_now,
+                        grad_norm_max=loudest,
+                        max_grad_norm=(
+                            None if guard is None else float(guard.max_grad_norm)
+                        ),
+                        diagnosis_status=(diagnosis or {}).get("status"),
+                        diagnosis_action=(diagnosis or {}).get("action"),
+                        loss_ratio=cfg.bg_divergence_loss_ratio_choice(),
+                        grad_ratio=cfg.bg_divergence_grad_ratio_choice(),
+                    )
+                    if bool(blowup["diverged"]):
+                        self._bg_diverged = True
+                        blowing = str(blowup["reason"] or "this chunk diverged")
+                        outcome = self._bg_rollback_to_best(reason=blowing)
+                        restored = dict(outcome.get("probe") or {})
+                        # the lesson has just been shown blowing the model up; the
+                        # built-in loss carries the rest of the walk, and the
+                        # watches start over under it
+                        recipe = None
+                        flat_chunks = 0
+                        # and this chunk may not graduate however high it scored,
+                        # because the number it scored is the number it blew up on
+                        cleared = False
+                        if restored:
+                            cos_cond = restored.get("cos_cond")
+                            cos_pooled = restored.get("cos_pooled")
+                        self._progress(
+                            "bg_evolve",
+                            "diverged",
+                            fields={
+                                "step": int(row["steps"]),
+                                "chunks": int(row["chunks"]),
+                                "loss_first_chunk": _finite_or_none(
+                                    rows[0].get("loss_clip") if rows else None
+                                ),
+                                "loss_last_chunk": loss_now,
+                                "grad_norm_max": loudest,
+                                "max_grad_norm": (
+                                    None
+                                    if guard is None
+                                    else float(guard.max_grad_norm)
+                                ),
+                                "diagnosis_status": (diagnosis or {}).get("status"),
+                                "rolled_back_to_step": int(
+                                    outcome.get("steps") or 0
+                                ),
+                                "restored": bool(outcome.get("rolled_back")),
+                                "cos_cond": row.get("eval_cos"),
+                                "cos_pooled": row.get("eval_cos_pooled"),
+                                "delta_cos_cond": restored.get("delta_cos_cond"),
+                                "loss_source": "builtin",
+                                "device": str(self._bg_card.get("device") or ""),
+                                "l2_banks_active": self._bg_banks_active(),
+                            },
+                        )
+                        self._note(f"background walk diverged: {blowing}")
                     if cleared:
                         if self._graduate_fork(probe, steps=int(row["steps"])):
                             row["gated"] = True
@@ -8108,25 +8951,9 @@ class JitSynthesisSession:
         behind its own learner because the newest chunk scored a hair under the
         held ``cos_cond`` while its ``delta_cos_cond`` ran up behind it.
         """
-        quality = probe.get("quality")
-        if quality is None:
-            return
         banked = self._bg_best.get("probe") or {}
-        held = banked.get("quality")
-        if held is not None:
-            gap = float(quality) - float(held)
-            if gap < -DEFAULT_BG_STALL_EPS:
-                return
-            if gap <= DEFAULT_BG_STALL_EPS:
-                # a dead heat on the raw floor: only what a prompt adds to
-                # nothing may retire the older snapshot, and a difference that
-                # cannot be read is not an argument
-                was = _finite_or_none(banked.get("delta_cos_cond"))
-                now = _finite_or_none(probe.get("delta_cos_cond"))
-                if was is None or now is None:
-                    return
-                if float(now) <= float(was) + DEFAULT_BG_STALL_EPS:
-                    return
+        if banked and not probe_supersedes(probe, banked):
+            return
         weights = self._host_weights()
         if not weights:
             return
@@ -8315,12 +9142,13 @@ class JitSynthesisSession:
             },
         )
 
-    def _bg_probe(self) -> dict[str, Any]:
-        """Score what the grown clone would draw with right now, teacher-free.
+    def _probe_from_pairs(self, pairs: Sequence[ScenePair]) -> dict[str, Any]:
+        """Read the live bridge on one scene, teacher-free, and touch nothing else.
 
-        The bar is the same one :meth:`_probe_quality` uses -- both the
-        cross-attention embeds and the pooled ADM input -- because graduating a
-        fork on one cosine alone is how a picture ends up sharp and wrong.
+        The background walk and stage A-1 need the identical teacher-free reading
+        of the same weights; only the walk may move ``eval_cos`` under it.  Stage
+        A-1 runs on its own thread while the answer is still being written, and a
+        probe there that rewrote the turn's ledger would race the finish step.
         """
         empty = {
             "loss": None,
@@ -8331,9 +9159,9 @@ class JitSynthesisSession:
             "delta_rel_mse_cond": None,
             "quality": None,
         }
-        if not self._bg_pairs:
+        if not pairs:
             return empty
-        pair = self._bg_pairs[0]
+        pair = pairs[0]
         try:
             with torch.no_grad():
                 out = self.bank.condition(self.primary, pair.tap)
@@ -8357,10 +9185,6 @@ class JitSynthesisSession:
         quality = None
         if cos_cond is not None and cos_pooled is not None:
             quality = min(float(cos_cond), float(cos_pooled))
-        if cos_cond is not None:
-            self.eval_cos = cos_cond
-        if cos_pooled is not None:
-            self.eval_cos_pooled = cos_pooled
         return {
             "loss": _finite_or_none(measured["loss"].detach().item()),
             "cos_cond": cos_cond,
@@ -8370,6 +9194,21 @@ class JitSynthesisSession:
             "delta_rel_mse_cond": _finite_or_none(measured.get("delta_rel_mse_cond")),
             "quality": quality,
         }
+
+    def _bg_probe(self) -> dict[str, Any]:
+        """Score what the grown clone would draw with, and ledger what it found.
+
+        :meth:`_probe_from_pairs` is the reading; this is the reading plus the
+        ``eval_cos`` / ``eval_cos_pooled`` bookkeeping the walk has always done.
+        """
+        measured = self._probe_from_pairs(self._bg_pairs)
+        cos_cond = measured.get("cos_cond")
+        cos_pooled = measured.get("cos_pooled")
+        if cos_cond is not None:
+            self.eval_cos = cos_cond
+        if cos_pooled is not None:
+            self.eval_cos_pooled = cos_pooled
+        return measured
 
     def _generalisation_rows(self, ceiling: int) -> list[ScenePair]:
         """The distinct scenes a solve may be scored on, this turn's lessons first.
@@ -8418,6 +9257,68 @@ class JitSynthesisSession:
             )
         return rows
 
+    def _live_bridge_rows(
+        self,
+        clone: int,
+        pairs: Sequence[ScenePair],
+        baseline: "tuple[Any, Any]",
+    ) -> "Callable[[Sequence[int]], torch.Tensor]":
+        """A caller that answers held scenes with the weights about to be saved.
+
+        ``closed_form_generalisation`` refits the ridge without some scenes, which
+        is the right question for a solve -- but a chapter does not draw with a
+        refit.  It draws with the bridge that is standing in the fork, residual
+        included, and the 07:20 box proved the two disagree by an order of
+        magnitude: a refit scored ``delta_cos_cond`` 0.79707 while the shipped
+        weights scored 0.085305 against a real teacher.  This is that other half,
+        scored row by row through the same ``condition`` path a draw uses, with
+        the same subtraction of the remembered ``""`` the teacher rows carry.
+
+        Row layout is ``_cond_bridge_rows``' own -- the conditional half first, the
+        pooled half after -- because the cosine is cut in half by ``cond_width``
+        downstream.
+        """
+        device = self.bank.anchor_rw[int(clone)].down.weight.device
+
+        def answer(indices: Sequence[int]) -> torch.Tensor:
+            rows: list[torch.Tensor] = []
+            with torch.no_grad():
+                for index in indices:
+                    pair = pairs[int(index)]
+                    out = self.bank.condition(int(clone), pair.tap)
+                    head = out["prompt_embeds"].detach().to(
+                        device=device, dtype=torch.float32
+                    ).reshape(-1)
+                    tail = out["pooled"].detach().to(
+                        device=device, dtype=torch.float32
+                    ).reshape(-1)
+                    base_head = baseline[0].detach().to(
+                        device=device, dtype=torch.float32
+                    ).reshape(-1)
+                    base_tail = baseline[1].detach().to(
+                        device=device, dtype=torch.float32
+                    ).reshape(-1)
+                    if int(head.numel()) != int(base_head.numel()):
+                        raise RuntimeError(
+                            f"live conditional width {int(head.numel())} is not "
+                            f"{int(base_head.numel())}"
+                        )
+                    if int(tail.numel()) != int(base_tail.numel()):
+                        raise RuntimeError(
+                            f"live pooled width {int(tail.numel())} is not "
+                            f"{int(base_tail.numel())}"
+                        )
+                    rows.append(
+                        torch.cat(
+                            (head - base_head, tail - base_tail), dim=0
+                        )
+                    )
+            if not rows:
+                raise RuntimeError("no held scenes to ask the live bridge")
+            return torch.stack(rows, dim=0)
+
+        return answer
+
     def _generalisation_probe(self) -> dict[str, Any] | None:
         """Refit the closed form without some scenes, then ask it about those scenes.
 
@@ -8444,11 +9345,31 @@ class JitSynthesisSession:
             )
             if len(features) < 3 or len(features) != len(answers):
                 return None
+            #: The live bridge answers the same scenes, in the same row order, so
+            #  the gate can compare a refit solve with the weights about to ship.
+            #  ``_cond_bridge_rows`` drops a row whose teacher does not already
+            #  carry this bridge's widths, so the held-out caller is handed only
+            #  the scenes that survived that filter; if the two counts ever
+            #  disagree the model scores are simply not measured.
+            usable = [
+                pair
+                for pair in rows
+                if isinstance(getattr(pair, "cond", None), torch.Tensor)
+                and isinstance(getattr(pair, "pooled", None), torch.Tensor)
+                and int(pair.cond.numel()) == int(bridge.cond_width)
+                and int(pair.pooled.numel()) == int(bridge.pooled_dim)
+            ]
+            predict_held = None
+            if len(usable) == len(features):
+                predict_held = self._live_bridge_rows(
+                    int(self.primary), usable, baseline
+                )
             report = closed_form_generalisation(
                 torch.stack(features, dim=0),
                 torch.stack(answers, dim=0),
                 cond_width=int(bridge.cond_width),
                 output_rank=int(bridge.output_rank),
+                predict_held=predict_held,
             )
         except (ColdCloneError, RuntimeError, TypeError, ValueError) as exc:
             self._note(
@@ -8467,6 +9388,20 @@ class JitSynthesisSession:
         """
         quality = probe.get("quality")
         if quality is None:
+            return False
+        # A walk that blew up does not graduate on the cosine it left behind.  The
+        # 07:20 lesson ran 0.797917 -> 48.195941 in eight steps, its own referee
+        # wrote {"status": "diverged", "action": "rollback", "reason": "loss
+        # rising"}, the walk accepted all eight steps, and the gate promoted it on
+        # the in-sample 0.999357 -- three chapters of fog followed.  The weights
+        # were already put back on the best checkpoint by the divergence path; the
+        # verdict here is that a blown walk proved nothing, so the fork keeps
+        # maturing under whatever loss takes over the rest of the budget.
+        if self._bg_diverged:
+            self._note(
+                f"fork {self.fork_id} stays maturing: this background walk "
+                "diverged, so nothing it measured can open the gate"
+            )
             return False
         # Both cosines cleared, which is the historic bar -- and on a real text
         # tower it is not enough.  A fork that matched only the constant every
@@ -8525,6 +9460,37 @@ class JitSynthesisSession:
                 )
             )
             return False
+        # One cosine is not a graduation.  The row that opened this gate at 07:20
+        # read delta_cos_cond 0.79707 -- a pass by every reading of the gate above
+        # -- while the pooled half, the relative error, the leave-one-out ratio and
+        # the score of the weights that actually shipped were all never asked; a
+        # real teacher later measured that same fork at 0.085305.  So every number
+        # this state measured is asked now, and where a quantity has two readings
+        # (the refit solve and the live bridge) the stricter one stands.
+        quality_verdict = graduation_quality_verdict(
+            generalisation,
+            cond_gate=self.config.delta_gate_cos_choice(),
+            pooled_gate=self.config.graduation_pooled_gate_choice(),
+            rel_mse_gate=self.config.graduation_rel_mse_gate_choice(),
+            loo_gate=self.config.closed_form_loo_ceiling_choice(),
+        )
+        if not bool(quality_verdict["passed"]):
+            self._remember_delta(generalisation)
+            self._progress(
+                "bg_evolve",
+                "quality_gate",
+                fields={
+                    "steps": int(steps),
+                    "fork_id": self.fork_id,
+                    "passed": False,
+                    "checks": [dict(row) for row in quality_verdict["checks"]],
+                },
+            )
+            self._note(
+                f"fork {self.fork_id} stays maturing: "
+                + str(quality_verdict["reason"] or "graduation quality gate failed")
+            )
+            return False
         cos_cond = probe.get("cos_cond")
         cos_pooled = probe.get("cos_pooled")
         # the graduation gate is a delta verdict, so the delta it passed is part of
@@ -8576,6 +9542,10 @@ class JitSynthesisSession:
                         "delta_cos_cond": measured["delta_cos_cond"],
                         "delta_cos_pooled": measured["delta_cos_pooled"],
                         "delta_rel_mse_cond": measured["delta_rel_mse_cond"],
+                        # ... and the whole quality verdict behind this graduation,
+                        # so a turn that re-adopts this fork can see whether the
+                        # bars it passed were the held-out ones
+                        "graduation_quality": dict(quality_verdict),
                     }
                 )
             self.pool.save()
@@ -9733,6 +10703,12 @@ class JitSynthesisSession:
             "fork_sim": self.fork_sim,
             "stage_a1_steps": int(self.stage_a1_steps),
             "stage_a1_sec": float(self.stage_a1_sec),
+            # which chunk edge the draw actually stands on: on the 07:20 box these
+            # two numbers differed by 51 steps, the walk ran 51 steps past the
+            # best weights it ever scored and nobody could see it from the report
+            "stage_a1_best_step": int((self._a1_best or {}).get("steps") or 0),
+            "stage_a1_rolled_back": bool(self.stage_a1_rolled_back),
+            "stage_a1_diverged": bool(self._a1_diverged),
             "stage_a2_steps": int(self.stage_a2_steps),
             "stage_a2_sec": float(self.stage_a2_sec),
             "stage_b_sec": float(self.stage_b_sec),
@@ -9766,7 +10742,14 @@ class JitSynthesisSession:
             "apply_steps": apply_row.get("steps"),
             "apply_elapsed_s": apply_row.get("elapsed_s"),
             "encoder_skipped": bool(
-                apply_row.get("encoder_skipped") or self._bg_row.get("encoder_skipped")
+                apply_row.get("encoder_skipped")
+                or self._bg_row.get("encoder_skipped")
+                # a turn that skipped phase A outright never reaches either row:
+                # ``direct_clip_free`` sets ``clip_skipped`` in pre_evolve and
+                # ships on the grown clone, so the flag the caller reads has to
+                # come from the session too.  The 07:20 box drew three CLIP-free
+                # pictures while this key stayed False.
+                or bool(self.clip_skipped)
             ),
             "default_encoder_forced": bool(self._default_encoder_forced),
             "seed_sec": float(self.seed_sec),
@@ -9865,6 +10848,11 @@ __all__ = [
     "DEFAULT_FEATURE_BLOCKS",
     "DEFAULT_FINISH_STEPS",
     "DEFAULT_GENERALISATION_HOLDOUT",
+    "DEFAULT_CLOSED_FORM_LOO_CEILING",
+    "DEFAULT_GRADUATION_POOLED_GATE",
+    "DEFAULT_GRADUATION_REL_MSE_GATE",
+    "DEFAULT_BG_DIVERGENCE_LOSS_RATIO",
+    "DEFAULT_BG_DIVERGENCE_GRAD_RATIO",
     "DEFAULT_LR",
     "DEFAULT_MAX_GRAD_NORM",
     "DEFAULT_QUALITY_EPS",
@@ -9889,6 +10877,12 @@ __all__ = [
     "FORK_POLICY_ENV",
     "GENERALISATION_GATE_ENV",
     "BG_REGRESSION_GUARD_ENV",
+    "CLOSED_FORM_LOO_CEILING_ENV",
+    "GRADUATION_POOLED_GATE_ENV",
+    "GRADUATION_REL_MSE_GATE_ENV",
+    "BG_DIVERGENCE_LOSS_RATIO_ENV",
+    "BG_DIVERGENCE_GRAD_RATIO_ENV",
+    "DIRECT_REQUIRES_SLOT_MATCH_ENV",
     "GRADUATION_MODE_ANYTIME",
     "GRADUATION_MODE_ENV",
     "GRADUATION_MODE_THRESHOLD",
@@ -9948,6 +10942,9 @@ __all__ = [
     "count_clip_tensors",
     "cuda_mem_mib",
     "delta_gate_verdict",
+    "graduation_quality_verdict",
+    "chunk_divergence_verdict",
+    "probe_supersedes",
     "estimate_bg_vram_mib",
     "feature_block_bounds",
     "blend_for_turn",

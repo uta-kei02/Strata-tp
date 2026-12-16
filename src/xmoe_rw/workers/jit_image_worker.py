@@ -427,12 +427,19 @@ def run_fork_l2(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
     ``l1_promoted`` is the caller's statement that the parent already went back
     to the 2080 Ti.  Recording it true does not move anything here, which is the
     whole point: the child is grown out of the inference cache entirely.
+
+    The vessel repeats its cold list, so this command arrives with the same eight
+    hosts every turn.  While the child it booked has earned nothing it is renewed
+    rather than duplicated (``reuse_unstarted``): a twin of an unstarted fork has
+    no weights to lose, but it does hold a pool slot, and 37 records out of 11
+    hosts is how the 07:20 chapter cycle came to evict 21 of its own forks.
     """
     origin = str(row.get("origin_key") or "").strip()
     if not origin:
         raise JitWorkerError(
             'fork_l2 needs origin_key, the expert it was cloned from ("L12/E88")'
         )
+    before = int(pool.reuses)
     record = pool.fork_from_l2(
         origin,
         prefill_weight=row.get("prefill_weight", 0.0),
@@ -440,7 +447,9 @@ def run_fork_l2(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
         track=row.get("track", TRACK_MODALITY_GEN),
         seed_key=row.get("seed_key"),
         nearest_fork_id=row.get("nearest_fork_id"),
+        reuse_unstarted=True,
     )
+    reused = int(pool.reuses) > before
     if row.get("hidden_pre_path"):
         pool.set_key(
             record.fork_id,
@@ -451,6 +460,7 @@ def run_fork_l2(row: Mapping[str, Any], pool: L2ForkPool) -> dict[str, Any]:
         "fork": record.as_dict(),
         "pool": pool.stats(),
         "manifest": str(manifest) if manifest is not None else "",
+        "reused": reused,
     }
 
 

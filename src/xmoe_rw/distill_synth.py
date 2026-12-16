@@ -2967,6 +2967,22 @@ class RecipeHandle:
         number = _finite_float(plan.get("max_grad_norm"))
         return default if number is None else max(0.0, number)
 
+    def max_grad_norm_requested(self) -> "float | None":
+        """The gradient ceiling this lesson named for itself, or ``None``.
+
+        :meth:`max_grad_norm` is always called with the bridge's own budget as its
+        default, and the walk has taken the *larger* of the two -- a lesson that
+        copies the familiar flat 1.0 must not strangle a 53M-parameter bridge.  The
+        cost of that floor was measured on the 07:20 box: the lesson asked for 1.0,
+        ``guard_background.max_grad_norm`` reported 73.0879, and the walk stepped at
+        850.399.  A ceiling nobody honoured is a ceiling that was never asked.  The
+        caller reads this to tell "the lesson said nothing" from "the lesson said
+        1.0", which the defaulted reading cannot.
+        """
+        plan = self.plan()
+        number = _finite_float(plan.get("max_grad_norm"))
+        return None if number is None else max(0.0, number)
+
     def weight_decay(self, default: float = 0.0) -> float:
         plan = self.plan()
         number = _finite_float(plan.get("weight_decay"))

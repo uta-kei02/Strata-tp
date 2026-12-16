@@ -545,6 +545,7 @@ class L2ForkPool:
         self._seq = 0
         self._turn = 0
         self._evictions = 0
+        self._reuses = 0
         self._lock = threading.RLock()
 
     # ---------------------------------------------------------------- counters
@@ -565,6 +566,11 @@ class L2ForkPool:
     def evictions(self) -> int:
         return int(self._evictions)
 
+    @property
+    def reuses(self) -> int:
+        """How many re-asks for the same host found a child already waiting."""
+        return int(self._reuses)
+
     # -------------------------------------------------------------------- fork
     def fork_from_l2(
         self,
@@ -579,16 +585,40 @@ class L2ForkPool:
         origin_tier: Any = None,
         fire_count: Any = 0,
         router_weight: Any = 0.0,
+        reuse_unstarted: bool = False,
     ) -> ForkRecord:
         """Register a child of host ``origin_key`` as a learning fork.
 
         ``l1_promoted`` is recorded and believed: it says the *parent* has gone
         back to the 2080 Ti.  Nothing in this class reads or writes a host slot,
         so promoting the parent and maturing the child cannot interfere.
+
+        ``reuse_unstarted=True`` makes the same request idempotent while the
+        child it books has still earned nothing: the second ask renews that
+        standing child instead of issuing a fresh id.  Callers that genuinely
+        want one child per turn (a drawing session books a fork per scene)
+        leave it false and keep one id per call, whatever the host.
         """
         key, slot = canonical_origin(origin_key)
         which = normalize_track(track)
         with self._lock:
+            standing = self._unstarted_child(key, which) if reuse_unstarted else None
+            if standing is not None:
+                standing.prefill_weight = float(prefill_weight or standing.prefill_weight)
+                standing.l1_promoted = bool(l1_promoted)
+                if seed_key:
+                    standing.seed_key = str(seed_key)
+                if nearest_fork_id:
+                    standing.nearest_fork_id = str(nearest_fork_id)
+                if fork_policy is not None and str(fork_policy).strip():
+                    standing.fork_policy = normalize_fork_policy(fork_policy)
+                if origin_tier is not None and str(origin_tier).strip():
+                    standing.origin_tier = normalize_origin_tier(origin_tier)
+                standing.fire_count = int(fire_count or standing.fire_count)
+                standing.router_weight = float(router_weight or standing.router_weight)
+                standing.last_used_turn = int(self._turn)
+                self._reuses += 1
+                return standing
             self._seq += 1
             fork_id = f"F{self._seq:05d}"
             while fork_id in self._records:
@@ -617,6 +647,31 @@ class L2ForkPool:
             self._records[fork_id] = record
             self._enforce_capacity()
             return record
+
+    def _unstarted_child(self, key: str, which: str) -> ForkRecord | None:
+        """The standing child of ``key`` on track ``which`` that has earned nothing.
+
+        The vessel repeats its cold list, so the chapter cycle asks for the same
+        eight hosts every turn.  A twin booked for the second ask has no weights,
+        no score and no steps of its own, yet it holds a pool slot and evicts its
+        siblings: the 07:20 run bred 37 records out of 11 hosts and evicted 21.
+        A record is only reusable while it is alive, unweighted, unstepped,
+        unscored and carries no seed lineage.  Once a session has grown or
+        claimed it, it is its own fork again.
+        """
+        found: ForkRecord | None = None
+        for row in self._records.values():
+            if row.origin_key != key or row.track != which:
+                continue
+            if row.state not in (STATE_FORKED, STATE_MATURING):
+                continue
+            if row.has_weights or int(row.steps) or float(row.score) or float(row.score_pooled):
+                continue
+            if str(row.seed_key or "") or str(row.nearest_fork_id or ""):
+                continue
+            if found is None or row.fork_id < found.fork_id:
+                found = row
+        return found
 
     # ------------------------------------------------------------------- reads
     def get(self, fork_id: Any) -> ForkRecord | None:
@@ -900,6 +955,7 @@ class L2ForkPool:
             "turn": int(self._turn),
             "seq": int(self._seq),
             "evictions": int(self._evictions),
+            "reuses": int(self._reuses),
             "forks": [row.as_dict() for _, row in sorted(self._records.items())],
             "pruned": [dict(row) for row in self._pruned],
         }
@@ -967,6 +1023,7 @@ class L2ForkPool:
         pool._turn = int(blob.get("turn", 0) or 0)
         pool._seq = int(blob.get("seq", 0) or 0)
         pool._evictions = int(blob.get("evictions", 0) or 0)
+        pool._reuses = int(blob.get("reuses", 0) or 0)
         pool._pruned = [dict(row) for row in (blob.get("pruned") or [])][-PRUNED_HISTORY:]
         for row in blob.get("forks") or []:
             record = ForkRecord.from_row(row)
@@ -1000,6 +1057,7 @@ class L2ForkPool:
                 "ledger": len(self._records),
                 "keys": len(self._keys),
                 "evictions": int(self._evictions),
+                "reuses": int(self._reuses),
                 "tracks": per_track,
                 "forks": [
                     {
