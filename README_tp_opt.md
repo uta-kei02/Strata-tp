@@ -1,5 +1,11 @@
 # Strata テンソル並列 TP 拡張（マルチ GPU / 異種 GPU 対応）
 
+> **Strata-TP の表紙は [`README.md`](README.md) / [`README.ja.md`](README.ja.md) です。**
+> このリポジトリはテンソル並列拡張から始まりましたが、いまは異種 GPU の非対称 3 階層実行（L1 / L2 / L3）と、
+> 推論と並走して新しいエキスパートを育てるライブ Read-Write 蒸留（同梱の `xmoe_rw`）を 1 つに束ねた
+> **Transformer Parallel & Read-Write エンジン** になっています。ここからは engine 側の TP / L2 tier の
+> 実装詳細・スイッチ・実測履歴だけを扱います（RW 側は [`xmoe_rw/README.md`](xmoe_rw/README.md)）。
+
 本家 Strata の既定挙動を 1 バイトも変えずに、2 枚以上への **テンソル並列（TP）** と、余力のある 3 枚目を
 **L2 = エキスパート専用枠**として足す階層化を実装した fork です。追加した挙動はすべて既定 off のスイッチの
 後ろにあり、設定が要求しない限り実行は本家と同じです。
@@ -559,6 +565,25 @@ Decode 平均の差は 0.17 tok/s でほぼ同じです。`L2_2Q=1` は publish 
 | Phase 11（`dyn_draft`） | 同上 | 言語が変わっても追従 | 初回 swap `29.3% -> 100.0%`、`gather_us = 0.43 ms`、全件 `verify=ok`、再キャプチャ 0 回 |
 | Hardening（`9a6c44e88`） | 1,431.5 tok/s（推奨 `L2_2Q=0`） | **81.28 tok/s / 21.49 ms** | slot 表の検査が「その slot の行」を読むようになった／page-locked 行は貸した寸法で返す／読み直した会話は言語を維持。全件監査 `exempt=0 / new_bad=0`・`bad=0`・Xid 0 |
 
+## Commit 46 以降の進展（`xmoe_rw` 統合と RW 運用）
+
+時系列の真実は `git log` にあります。ここでは RW 側に触れた主要進展だけを、各コミットメッセージに記録された
+実測付きで抜粋します。表紙側の要約は [`README.ja.md`](README.ja.md)、RW 実装の詳細は
+[`xmoe_rw/README.md`](xmoe_rw/README.md)。すべて既定 off で、off のときは既存の挙動そのままです。
+
+| コミット | 足したもの / 直したもの | 実測（コミットメッセージに記録された値） |
+|---|---|---|
+| `67115c5a2` | カードを貸しているあいだも tier が取引を続けられるように。`L2PROMOTE` と `POST /v1/l2/promote` に `mode=empty`（bank を張り替えるだけの返却）を追加 | `terminal/serve/test_l2_tier.py` が 2 つの返却 mode を end to end で網羅 |
+| `9e7acb61a` | 階層を降ろした draw だけが promote を返せる（他人の promote は `L2 promote: refused`）。章サイクルは outline 直後に self で step down し、絵が出た瞬間に `mode=empty` で返す | `serve/test_images_chapter_jit.py` へ 33 テスト追加、serve 全件 **3229 PASS**（skipped 24）を CPU で完走（CUDA なし・稼働中サーバ非接触） |
+| `ba780a1d2` | 階層が直前に fire した expert を名指しで返す（`warm_experts`、`JIT_WARM_CAP 16`）。fork は cold ではなく warm で開始できる | `warm_experts` / `fired_experts` は request 専用キーとして受理（設定キーではない） |
+| `3e77df812` | Xid 13 第一段 - drop した側が解放済み alias を消す。両 2080 Ti が同一の失効 UVA を読んでいた | CPU の desk test 10 セクション PASS、`-Wall -Wextra` 警告 0、`healed_total = 21` / `unnameable_total = 0`、`cuobjdump --dump-resource-usage -arch sm_75` は `ba780a1d2` と**バイト一致** |
+| `9a0d0e955` | Xid 13 第二段 - arena を外している間は 2Q が stand down、page-locked 原本を nullptr へ書く前にカードの stream 静止を待ち、copy をスキップした L1 枠を公開しない | `cuobjdump` 7516 行で行数不変、全 `k_moe_*` / gemv / gemm は**差分 0 行**。guard を入れた 4 kernel のレジスタのみ移動（`k_dmz_commit` 25 -> 26、`k_dmz_commit_tail` 24 -> 28、`k_cache_copy` 34 / `k_cache_copy_tail` 42 は不変）。serve 3 モジュール 94 tests OK、10 ループと 8002 フルランで Xid / NVRM 0 件 |
+| `5d350a5ad` | Xid 13 第三段 - 解放した pick が stage frame を二重に返していた（`g.pend` に幽霊が残る）と、`take_land()` の best-fit が free list の position を cap と比較していた不具合（3,000 rounds で `no_land` 22,307 件） | 修正前の host-only walk は 3 failures（exit 3）、修正後は ok。`l2_table_guard_test` / `l2_bank_pick_test` / `expert_residency_test` も 0 failures、`cuobjdump` は 7516 行中**差分 0 行**、`FNX_L2_2Q=1` 10 ループと 8002 フルランで Xid / NVRM 0 件 |
+| `83bfaeeb7` | `progressive_rerender`（段階再描画）- 6 キーを config / env / API の 3 顔で解決。`rerender_chapters` と `post_chapter_evolve` の 2 コマンドを追加。出荷する絵は常に `teacher_blend 0.0` | 試走ログで `frames total = 18`（原画 4・revision 14）、全描き直しが単一フォーク `F00002` の `teacher_blend 0.0`、階層返却はすべて `mode="empty"`。`test_web_inline_pictures` 33 tests OK（実 `app.js` を node で実行） |
+| `fd8c55dff` | 再描画は階層を降ろした状態でのみ要求する（promote 済みの 5070 で OutOfMemoryError になっていたリース順序） | serve 6 モジュール **208 OK**（1 skipped）69.458 s、4 章 walk に対し demote / promote の 5 組が balance |
+| `2e852d341` | slot 名の表記揺れを 1 つの reader へ（engine の `"L0/E86"` と pin の `"[0, 86]"`）。ピンした 8 枠へ各章の要求を差し向け、卒業しても walk は学び続ける | `tests/test_progressive_pin_slot_rewrite` 11 OK、関連 17 モジュール **264 OK** を 213.242 s（CPU） |
+| `94c1cdbe9` | `xmoe_rw` を `git subtree` で同梱し、engine / serve / RW / installer を 1 つのモノレポへ | serve 層は 1 本の NDJSON パイプでしか話さないため、このサーバは `torch` を import しない |
+
 ## 診断ログの読み方
 
 2Q の周期ログ（`engine/src/split/src/l2_offload.cu:488-491`）:
@@ -706,6 +731,8 @@ clone 直後のツリーには無いので、`install.sh` のビルドか `--dep
 - `engine/src/tpopt/` - 待機ガード（`WaitGuard`）・ペア同期
 - `engine/src/split/src/hip/rccl_dl.hpp` - dlopen 候補を汎用名のみへ（自前 NCCL は `FNX_RCCL_LIB`）
 - `terminal/serve/server.py` と `terminal/tools/dyn_draft_meta.py` - tokenizer から語彙分類メタを 1 回生成（`FNX_DYN_DRAFT` が 0 のときは environment を触らない）
+- `terminal/serve/images.py` - RW 側の要求解決（`xmoe_rw_*` キーと `XMOE_RW_*` 環境変数の 3 顔解決、`xmoe_rw_dir` の `auto` は同梱の `<repo>/xmoe_rw`、L2 の step down / `mode=empty` 返却、章サイクルの段階再描画と revision 払い出し）
+- `terminal/serve/web/` - 画像設定のトグル（progressive re-render など、10 ロケール）。`xmoe_rw/` は `git subtree` 同梱で、別クローン不要
 - 検証: `tools/check --only docs`（リポジトリ内の相対リンク）と、同梱の source guard / 停止プロトコル check
 
 ## 運用制約

@@ -8,6 +8,13 @@ granularity, with generation counters and commit boundaries, so the engine can
 keep rewriting the *interface* between its anchor model and everything else —
 while serving.  The anchor stays frozen; the interface evolves.
 
+**Inside Strata-tp this package is a bundled component, not a second clone.**  It rides in the
+Strata-tp monorepo under `xmoe_rw/` by `git subtree`, and `terminal/serve` drives it over one NDJSON
+pipe - the HTTP server never imports `torch`, and a machine without this directory simply stops
+offering the Read-Write backend.  The vessel side of the story (the L2 lease, the chapter cycle, the
+progressive re-draw walk and its WebUI toggle) lives one level up in
+[`../README.md`](../README.md); everything below is the engine's own contract.
+
 - **Anchor:** a Qwen-family LLM (language, long context, Japanese).
 - **Guests:** fragments of other models — `gpt-oss` MoE experts, Dense FFNs, a
   CLIP-free SDXL/Illustrious rendering core — pulled from an NVMe warehouse (JFL)
@@ -166,6 +173,38 @@ python -m xmoe_rw.workers.jit_image_worker --ndjson --idle-exit-s 120    # think
 Pin the GPU deliberately: query `nvidia-smi` for the intended card's index first and
 export `CUDA_DEVICE_ORDER=PCI_BUS_ID` plus `CUDA_VISIBLE_DEVICES=<that index>`,
 because PyTorch device numbering does not always match `nvidia-smi` order.
+
+## Progressive re-render (the walk the vessel asks for)
+
+Off by default, and off is every byte of the previous behaviour.  With `progressive_rerender` the
+chapter cycle stops treating one graduation as the end of learning: each chapter ships at its own
+deadline **from the expert alone** (`teacher_blend 0.0`, CLIP never loaded), the distillation keeps
+running under the next chapter, and every chapter already drawn is drawn again from the same fork on
+the newest weights - `rev1` after one chapter, `rev2` after two, `rev3` after three, `rev4` after
+four, then `final` after the extra teaching that follows the last chapter.  A complete story is
+**18 frames: 4 untouched originals plus 14 revisions**.
+
+- Six keys, three faces (config `images.xmoe_rw_*` / env `XMOE_RW_*` / a request's `image_options`),
+  each with its own default: `progressive_rerender` (false), `post_chapter_continue` (on exactly when
+  the walk is on), `final_target_score` (0.90), `post_chapter_budget_s` (180.0),
+  `post_chapter_max_steps` (800), `post_chapter_rel_mse_ceiling` (0.25).
+- Two commands the vessel may call, and neither closes the turn: `rerender_chapters` draws one frame
+  per remembered scene into its own `out_png` and answers `{revision, images[], progressive}`;
+  `post_chapter_evolve` teaches on the accumulated scenes until the four cosines and the relative cond
+  error clear the bar (or the seconds / step cap runs out) and answers
+  `{ran, steps, before, after, final_target_reached, rolled_back, reason}`.
+- One fork and one expert-seat list, pinned for the whole story: `progressive_pin.json` carries the
+  pair, and the request's slot names are re-aimed onto the pinned seats before a single slot is
+  resolved - the 19:41 box lost chapters two to four to exactly that mismatch
+  (`ColdCloneError: slot L0/E86 is not cloned by this bank`).  A re-draw never calls `_persist`, so
+  revisiting a scene cannot corrupt the weights the next chapter trains on.
+- The scenes a re-draw needs are booked, not held in RAM: each turn's prefill tap is archived into
+  `progressive_taps/`, so chapter four can re-draw chapter one without the vessel keeping a single
+  activation alive.
+- Measured on CPU (no CUDA device, no API key): `tests/test_progressive_rerender_continuous_walk`
+  11 OK and `tests/test_progressive_pin_slot_rewrite` 11 OK, the 17-module related suite 264 OK in
+  213.242 s, and the walking story's own log closed at `frames total = 18` with every re-draw at
+  `teacher_blend 0.0` on one fork.
 
 ## The rules that make it safe
 
