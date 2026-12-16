@@ -149,7 +149,19 @@ async function loadHealth() {
     renderEmptyChat();
     syncThinkingUI();
     $("tab-btn-images").hidden = !health.image_generation;
+    // the chat's picture switch belongs to the Images feature: a server that cannot draw shows no pixel of it (#5601)
+    $("chat-auto-image-row").hidden = !health.image_generation;
+    $("chat-auto-image").checked = !!health.image_generation && store.get("auto_image", false) === true;
+    // how many illustrations one long answer may ask for: the box shows only while the switch beside it is on
+    $("chat-auto-image-max").value = String(inlineMaxChoice(store.get("auto_image_max", 4)));
+    $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked;
+    // which encoder a self-evolving turn draws with: off (the default) lets the server switch to the expert it
+    // learned, on forces the model's own encoder.  Kept here so a reload puts the box back exactly as it was.
+    $("img-encoder-default").checked = store.get("img_default_encoder", false) === true;
+    // the same for the self-evolving story's redraw switch: a reload puts the box back exactly as it was
+    $("img-progressive-toggle").checked = store.get("img_progressive", false) === true;
     if (location.hash === "#images" && health.image_generation) showTab("images");
+    if (health.image_generation) loadImageSettings();   // the Images tab: its model name and the folders to browse
     StrataExperts.init({headers, timeStr});
     StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
   } catch (e) {
@@ -588,6 +600,7 @@ function renderContext(live, eng, last, on) {
   $("ctx-note").hidden = !c.queued;
 }
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+  const lastDecode = last && last.output_tokens > 1 && Number.isFinite(last.decode_tok_s) ? last.decode_tok_s : null;
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
@@ -631,7 +644,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     detail = "Load brings it back. A message does too.";
   } else if (last) {
     delete prog.dataset.tone;
-    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
+    detail = `last: ${fmt(last.output_tokens)} tokens${lastDecode != null ? ` at ${fmt(lastDecode, 1)} tok/s` : ""}`;
   }
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
@@ -640,12 +653,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // the eight cards
   // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
   // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
-  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+  // #8545: a request's first token comes with the prefill, the decode rate is about the tokens after it: when every request gave one token (output_tokens == requests) the decode time is a few
+  // milliseconds of bookkeeping and the average would read thousands of tokens a second. Then there is no run average (and the last request is ignored the same way, lastDecode).
+  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? totals.output_tokens / (totals.decode_ms / 1000) : null;
   const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
-  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
+  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : lastDecode;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
+            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : lastDecode != null ? "Decode last request" : "Decode");
   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
@@ -725,7 +740,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const avg = [];
   if (totals && totals.requests) {
     const read = totals.prompt_tokens - totals.reused;
-    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
+    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
               "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
     avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
               "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."]);
@@ -809,7 +824,8 @@ function renderAbout(eng, hw, st) {
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
     ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
     // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
-    ["Speculation", eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
+    // #8052: strata-q4-lite's INFO says spec=mtp|off (a word, no mtp_max): the row then names the layer without a count, never "NaN tokens"
+    ["Speculation", eng.spec && eng.spec !== "off" && (eng.drafting == null || eng.drafting === "mtp") ? `${Number.isFinite(Number(eng.mtp_max || eng.spec)) ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens` : "MTP draft layer on"}${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", eng.images ? "on" : "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);
@@ -1190,8 +1206,13 @@ function updateAssistant(el, m, streaming) {
     bubble.firstChild.textContent = m.error;
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
     bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+  } else if (m.segments && m.segments.length && !(m.tools && m.tools.length)) {
+    // an answer with illustrations woven into it: its runs are their own nodes, so the pictures stay put
+    renderWovenAnswer(bubble, m);
+    if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
   } else {
     bubble.innerHTML = answerHtml(m);
+    bubble.dataset.woven = "";                             // the printed answer took the bubble back
     hydrateToolImages(bubble);
     if (settings.math) StrataMath.hydrate(bubble);
     if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
@@ -1200,7 +1221,104 @@ function updateAssistant(el, m, streaming) {
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
   const finish = el.querySelector("[data-msg-finish]");
   if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
+  renderAutoImage(el, m);
 }
+
+// ------------------------------------------------------------------ a picture the server drew for one turn
+// The "strata_image" field an auto_image reply carries (serve/server.py strata_image_for / _auto_image).  The box
+// lives beside the bubble, never inside it: updateAssistant rewrites the bubble's own html on every frame of a
+// stream, and an <img> rebuilt on each frame would reload the same png over and over.
+function chatAutoImageWanted() {
+  return !!(health && health.image_generation) && $("chat-auto-image").checked;
+}
+
+// the Images tab's own choices, sent along as image_options so the turn draws what this page would have drawn by hand
+function imgChatSelection() {
+  return imgChatOptions({model: IMG.file ? `browse:${IMG.file.root}:${IMG.file.rel_path}` : "",
+                         backend: $("img-backend").value, size: $("img-size").value,
+                         steps: $("img-steps").value, cfg_scale: $("img-cfg").value,
+                         use_default_encoder: $("img-encoder-default").checked === true,
+                         progressive_rerender: $("img-progressive-toggle").checked === true});
+}
+
+// the words of an answer, kept in two shapes at once: the one string everything else reads (copy, export, search,
+// history) and - only for a turn that wove illustrations into its own text - the ordered runs the bubble is built of
+function addAnswerWords(m, words) {
+  if (!words) return;
+  m.text += words;
+  if (m.segments) inlineWords(m.segments, words);
+}
+// a slot the server just opened: the answer is being woven, so the runs start here.  A reply that went through a tool
+// call keeps its one picture beside the bubble, where the tool blocks already live, so it is left out on purpose.
+function onInlineSlot(m, s) {
+  if (!s || typeof s !== "object" || (m.tools || []).length) return;
+  if (!m.segments) m.segments = [{kind: "text", text: m.text}];
+  inlineOpen(m.segments, s.slot, s.prompt);
+}
+// the frame for one slot: true when the woven answer took it, false when the turn falls back to the box beside it
+function fillInlinePicture(m, info) {
+  return !!(m && m.segments) && inlinePlace(m.segments, info);
+}
+
+// the picture arrived (or did not) while the answer was still streaming: keep it on the message and say so quietly
+function onAutoImage(m, info) {
+  // a re-draw of a chapter the story already shows: the picture that shipped stays on the page and this pass joins
+  // that slot's revision list underneath it, so a newer attempt can never take an older one away
+  if (info && typeof info === "object" && info.revision) {
+    if (!(m.tools || []).length && reviseInlinePicture(m, info)) return;
+    if (info.slot != null) (m.revisions = m.revisions || []).push(info);   // a turn with no story of its own keeps the data
+    return;
+  }
+  // a slot the woven answer is holding belongs inside the story, not in the box next to it
+  if (info && typeof info === "object" && info.slot != null && !(m.tools || []).length && fillInlinePicture(m, info))
+    return;
+  m.autoImage = (info && typeof info === "object") ? info : null;
+  if (m.autoImage && m.autoImage.error)
+    toast("warn", tr("chat.autoImageFail", "The picture could not be drawn"), String(m.autoImage.error), 8000);
+}
+
+// the box this turn owns: a direct child of the message row, never something deeper inside it.  An answer that wove
+// its illustrations into its own text builds frames that wear this same class inside the bubble (wovenNode), and a
+// search that reached into the story would take one of those frames away on every frame of the stream.
+function ownAutoImageBox(el) {
+  for (const child of (el && el.children) || [])
+    if (child.classList && child.classList.contains("msg-auto-image")) return child;
+  return null;
+}
+
+// draw (or drop) the box.  Only the parts that changed get rebuilt, and every word goes through textContent.
+function renderAutoImage(el, m) {
+  const state = autoImageState(m.autoImage);
+  const shown = ownAutoImageBox(el);
+  if (state.kind === "none") { if (shown) shown.remove(); return; }
+  const key = [state.kind, state.src, state.prompt, state.error].join("|");
+  if (shown && shown.dataset.key === key) return;
+  if (shown) shown.remove();
+  const box = imgEl("div", "msg-auto-image", null);
+  box.dataset.key = key;
+  if (state.kind === "drawing") {
+    box.appendChild(imgEl("span", "muted cursor", tr("chat.autoDrawing", "Drawing a picture for this answer...")));
+  } else if (state.kind === "error") {
+    box.appendChild(imgEl("span", "msg-error", state.error));
+  } else {
+    const img = document.createElement("img");
+    img.src = state.src;
+    img.alt = state.prompt || tr("chat.image", "image");
+    img.onclick = () => imgZoom(state.src);
+    box.appendChild(img);
+    const tools = imgEl("div", "img-tools", null);
+    const dl = imgEl("a", "st-btn st-btn--secondary", tr("images.download", "Download"));
+    dl.href = state.src;
+    dl.download = `strata-${(m.autoImage || {}).seed || "image"}.png`;
+    tools.appendChild(dl);
+    box.appendChild(tools);
+    if (state.prompt)
+      box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: state.prompt})));
+  }
+  const bubble = el.querySelector(".st-bubble");
+  el.insertBefore(box, bubble ? bubble.nextSibling : null);
+}
+
 function renderChat() {
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
@@ -1211,6 +1329,133 @@ function renderChat() {
   renderUndoBar();
   scrollDown(true);
 }
+
+// ------------------------------------------------------------------ an answer with its illustrations woven in
+// A turn that raised its ceiling (serve/images.py inline_limit, serve/server.py InlinePictureTurn) takes the marker
+// lines out of its own text and numbers the places they stood.  From that the bubble is built as an ordered row of
+// runs: words, a frame for one picture, words again.  Only the run that is still growing is touched, so a picture the
+// card has already drawn is never rebuilt and its png never reloads.  The words go through the very same markdown
+// escaper the plain bubble always used; every pixel goes through imgSrc(), and no other markup reaches the page.
+function wovenKey(seg) {
+  // the re-draws below the picture belong to the key too, or a new pass would never be printed
+  const passes = (seg.revisions || []).map((r) => [r.label, r.state, r.src, r.error].join(":")).join(",");
+  return [seg.state, seg.src, seg.error, seg.prompt, passes].join("|");
+}
+function wovenWords(node, seg) {
+  try {
+    node.innerHTML = answerMarkdown(seg.text);           // the escaper inside markdown() owns this text, as it always did
+    if (settings.math) StrataMath.hydrate(node);
+    node.dataset.md = seg.text;                    // a run remembers its words only once they really got printed
+  } catch (err) {
+    node.dataset.md = "";                                                              // the next frame tries again
+    node.textContent = seg.text;                                    // until then the story still reads unbroken
+    if (console && console.warn) console.warn("strata: an answer run could not be printed", err);
+  }
+}
+// one frame: waiting, a reason it will not come, or the picture itself with its download and its drawn prompt
+function wovenFrame(box, seg) {
+  box.textContent = "";
+  box.dataset.revisions = "";                                            // the box is empty now, so the history row under it has to be printed again
+  if (seg.state === "queued") {
+    box.appendChild(imgEl("span", "muted cursor", tr("chat.inlineDrawing", "Drawing illustration #{n}...",
+                                                     {n: seg.slot + 1})));
+    return;
+  }
+  if (seg.state === "error") {
+    box.appendChild(imgEl("span", "msg-error", seg.error || tr("chat.autoImageFail", "The picture could not be drawn")));
+    return;
+  }
+  const src = imgSrc(seg.src);
+  const img = document.createElement("img");
+  img.src = src;
+  img.alt = seg.prompt || tr("chat.image", "image");
+  img.onclick = () => imgZoom(src);
+  box.appendChild(img);
+  const tools = imgEl("div", "img-tools", null);
+  const dl = imgEl("a", "st-btn st-btn--secondary", tr("images.download", "Download"));
+  dl.href = src;
+  dl.download = "strata-" + (seg.seed != null ? seg.seed : "illustration-" + (seg.slot + 1)) + ".png";
+  tools.appendChild(dl);
+  box.appendChild(tools);
+  if (seg.prompt)
+    box.appendChild(imgEl("span", "auto-caption", tr("chat.autoImagePrompt", "Drawn with: {p}", {p: seg.prompt})));
+  // every later pass the server sent for this same chapter, oldest first: a row of thumbs under the shipped picture,
+  // each one through the very same url whitelist, so a re-draw never hides what the reader has already seen
+  for (const rev of seg.revisions || []) {
+    const label = String((rev && rev.label) || "");
+    if (!label) continue;
+    if (!box.dataset.revisions) {
+      box.appendChild(imgEl("span", "img-revision-label", tr("chat.inlineRevisions", "Later passes")));
+      box.dataset.revisions = "1";
+    }
+    const cell = imgEl("div", "img-revision", null);
+    cell.appendChild(imgEl("span", "img-revision-tag", label));
+    const again = imgSrc((rev && rev.src) || "");
+    if (again) {
+      const shot = document.createElement("img");
+      shot.src = again;
+      shot.alt = (rev && rev.prompt) || tr("chat.image", "image");
+      shot.onclick = () => imgZoom(again);
+      cell.appendChild(shot);
+    } else {
+      cell.appendChild(imgEl("span", "msg-error", String((rev && rev.error) || tr("chat.autoImageFail", "The picture could not be drawn"))));
+    }
+    box.appendChild(cell);
+  }
+}
+// a frame is built where the story can survive it: a helper that threw on one illustration costs that one frame its
+// picture and its caption, never the chapters around it - and with no key left, the next frame builds it again.
+function wovenPicture(box, seg) {
+  try {
+    wovenFrame(box, seg);
+    box.dataset.key = wovenKey(seg);
+  } catch (err) {
+    box.dataset.key = "";
+    box.textContent = seg.prompt || "";
+    if (console && console.warn) console.warn("strata: an illustration could not be built", err);
+  }
+}
+function wovenNode(seg, i) {
+  const box = document.createElement("div");
+  box.dataset.seg = String(i);
+  if (seg.kind === "text") {
+    box.className = "msg-seg";
+    wovenWords(box, seg);
+    return box;
+  }
+  box.className = "msg-auto-image msg-inline-slot";
+  box.dataset.imgSlot = String(seg.slot);
+  wovenPicture(box, seg);
+  return box;
+}
+// the bubble for a woven answer.  New run, new node; a run whose own words (or whose picture) did not change is left
+// exactly where it is - which is the whole point of weaving instead of reprinting the answer on every frame.
+function renderWovenAnswer(bubble, m) {
+  const segs = m.segments || [];
+  const shape = segs.map((s) => (s.kind === "text" ? "t" : "p" + s.slot)).join(",");
+  // a node taken away by something outside this function would leave the runs and the children out of step: drop the
+  // shape claim, so the story below is rebuilt whole instead of writing run i onto whatever child happens to sit at i.
+  if (bubble.dataset.woven === shape && bubble.children.length !== segs.length) bubble.dataset.woven = "";
+  // a new run, or a node that went missing under us: the whole story is rebuilt, in order.  The nodes are built
+  // before the bubble is emptied, so one run that threw leaves the runs beside it exactly where they were.
+  if (bubble.dataset.woven !== shape) {
+    const nodes = segs.map((seg, i) => wovenNode(seg, i));
+    bubble.textContent = "";
+    nodes.forEach((n) => bubble.appendChild(n));
+    bubble.dataset.woven = shape;              // the shape is claimed only once the last run is really in place
+    return;
+  }
+  segs.forEach((seg, i) => {
+    const node = bubble.children[i];
+    if (!node) return;
+    if (seg.kind === "text") {
+      if (node.dataset.md !== seg.text) wovenWords(node, seg);
+    } else if (node.dataset.key !== wovenKey(seg)) {
+      wovenPicture(node, seg);
+    }
+  });
+}
+
 // Follow the answer while the reader has not left (#4014). Asking "am I within 120 px of the bottom?" on every frame pulled
 // the view back after every wheel notch (a notch is about 100 px), so scrolling up during a long answer only worked by
 // dragging the scrollbar. Now the reader's own input lets go (wheel up, a finger or a key moving up, the scrollbar), and a
@@ -1408,11 +1653,14 @@ function releasePending() {
   if (!pending) return;
   const p = pending;
   pending = null;
+  returnToComposer(p);
+  setBusy(!!busy);
+}
+function returnToComposer(p) {
   if (!$("input").value.trim()) $("input").value = p.text;
   else $("input").value = `${p.text}\n\n${$("input").value}`;
   attachments = [...p.images, ...p.files, ...attachments];
   renderAttachments(); autosize();
-  setBusy(!!busy);
 }
 // after an answer: an interrupted one sends an interjection, a finished one sends a queued message
 function settlePending(cut, finished) {
@@ -1434,14 +1682,15 @@ async function send(payload) {
   if (panel) return;                                  // something is open above (an edit): finish it first
   if (busy) { park(p, own); return; }
   clearUndo();
-  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
+  const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()};
+  messages.push(user);
   if (own) {
     attachments = [];
     renderAttachments();
     $("input").value = "";
     autosize();
   }
-  return generateReply();
+  return generateReply({user});
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
 // with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
@@ -1481,6 +1730,18 @@ async function generateReply(opts = {}) {
   }
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
+  // the switch above the send button: off adds nothing to the request at all, on asks the server to decide whether
+  // this turn wants a picture and to draw it on the spare card while the answer keeps coming (serve/server.py).
+  const autoImage = chatAutoImageBody(chatAutoImageWanted(), imgChatSelection());
+  // the box next to the switch: how many illustrations one long answer may ask for.  Above one, the request also
+  // carries the marker contract (serve/server.py auto_image_line), and each marker the answer writes earns its own
+  // picture drawn behind the answer as it goes (serve/server.py InlinePictureTurn).
+  const weave = inlineMaxChoice($("chat-auto-image-max").value);
+  if (autoImage.auto_image && weave > 1) (autoImage.image_options = autoImage.image_options || {}).max_images = weave;
+  Object.assign(body, autoImage);
+  // one picture (the way it always was): the placeholder box waits beside the bubble.  A woven turn gets no box -
+  // every illustration comes into the answer itself, at the place the story asked for it.
+  if (autoImage.auto_image && weave <= 1) m.autoImage = {drawing: true};
 
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
@@ -1490,6 +1751,21 @@ async function generateReply(opts = {}) {
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
       try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+      const user = opts.user;
+      if (r.status === 400 && user?.images.length && messages.at(-2) === user &&
+          typeof msg === "string" && msg.startsWith("the image could not be read")) {
+        // The rejected turn will block later requests if its picture stays in the history.
+        messages.splice(-2);
+        busy = null;
+        setBusy(false);
+        returnToComposer(user);
+        renderChat();
+        paintLive();
+        saveChat();
+        toast("error", tr("toast.requestFailed", "The request failed"),
+              tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
+        return;
+      }
       if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
       throw new Error(msg);
     }
@@ -1515,6 +1791,8 @@ async function generateReply(opts = {}) {
           // an interjection waited for a running tool: it has its result now, so the answer can stop
           if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
         }
+        if (j.strata_image_slot) onInlineSlot(m, j.strata_image_slot);   // a place the story asked for a picture
+        if (j.strata_image) onAutoImage(m, j.strata_image);   // the last frame before [DONE] carries the picture
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
@@ -1526,8 +1804,8 @@ async function generateReply(opts = {}) {
         if (d.content) {
           if (!firstAt) firstAt = performance.now();
           if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
-          m.text += d.content;
+          if (lastTool && m.text && lastTool.at === m.text.length) addAnswerWords(m, "\n\n");
+          addAnswerWords(m, d.content);
         }
         if (!frame) frame = requestAnimationFrame(paint);
       }
@@ -1553,6 +1831,8 @@ async function generateReply(opts = {}) {
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
+  if (m.autoImage && m.autoImage.drawing) m.autoImage = null;   // the turn ended with no picture: leave no placeholder
+  if (m.segments) inlineForgetWaiting(m.segments);               // and no empty frame left inside the answer
   busy = null;
   setBusy(false);
   paintLive();
@@ -1565,6 +1845,11 @@ async function generateReply(opts = {}) {
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
 $("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
+$("chat-auto-image").onchange = () => store.set("auto_image", $("chat-auto-image").checked);
+$("chat-auto-image").addEventListener("change", () => { $("chat-auto-image-max-row").hidden = !$("chat-auto-image").checked; });
+$("chat-auto-image-max").onchange = () => store.set("auto_image_max", inlineMaxChoice($("chat-auto-image-max").value));
+$("img-encoder-default").onchange = () => store.set("img_default_encoder", $("img-encoder-default").checked);
+$("img-progressive-toggle").onchange = () => store.set("img_progressive", $("img-progressive-toggle").checked);
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -1605,7 +1890,7 @@ $("export-btn").onclick = () => {
 };
 
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
-const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
+const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|mq4|mq5|mqh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
@@ -1866,36 +2151,524 @@ async function start() {
 start();
 
 // ------------------------------------------------------------------ images (POST /v1/images/generations)
+// The Images tab draws with the model this server was set up with, or with a model file picked out of a folder the
+// server registered ("images.browse_roots", serve/images.py).  The page never types or sees a path: it names a
+// registered root and a place inside it, and GET /v1/images/browse answers with one level of that folder.
+// While a picture draws, the LLM stays where it is: with gpu_policy "l2_demote" the spare card hands its banks back
+// for the job and takes them back when it is done, so the chat keeps answering the whole time.
+
+// ---- images: the plain parts begin ----
+const IMG_EXT_BACKEND = {".safetensors": "sdxl_python", ".ckpt": "sdxl_python",
+                       ".gguf": "sd-cli", ".json": "comfy_api"};
+// the one backend this page may not offer on its own: xmoe_rw's self-evolving worker (serve/images.py JIT_RUNNER)
+// needs a checkout and a rw state folder, so it appears only when the server lists it in image_generation.backends
+const JIT_BACKEND = "xmoe_rw_jit";
+const IMG_UNITS = [[1099511627776, "TiB", 1], [1073741824, "GiB", 1], [1048576, "MiB", 0], [1024, "KiB", 0]];
+
+// a file size the way a models folder reads it: "6.9 GiB", "940 MiB", "512 KiB"
+function imgBytes(n) {
+  if (n == null || !Number.isFinite(n)) return fmt(n);
+  for (const [step, name, digits] of IMG_UNITS) {
+    if (n >= step) return `${fmt(n / step, digits)} ${name}`;
+  }
+  return `${fmt(n)} B`;
+}
+
+// ".safetensors" out of "illustrious.safetensors" - lowercase, "" when the name has no extension
+function imgExt(name) {
+  const s = String(name || ""), dot = s.lastIndexOf(".");
+  return dot > 0 ? s.slice(dot).toLowerCase() : "";
+}
+
+// which program draws a picked file: what the server suggested, else its extension, else the folder's own default
+function imgBackendFor(file, rootBackend) {
+  const guess = file && file.suggested_backend ? file.suggested_backend : IMG_EXT_BACKEND[imgExt(file && file.name)];
+  return guess || rootBackend || "";
+}
+
+// one listing narrowed by what the user typed: folders first, then model files (the server already sorted both)
+function imgRows(payload, filter) {
+  const want = String(filter || "").trim().toLowerCase();
+  const keep = (name) => !want || String(name || "").toLowerCase().includes(want);
+  return {dirs: (payload.dirs || []).filter((d) => keep(d.name)),
+          files: (payload.files || []).filter((f) => keep(f.name))};
+}
+
+// the pictures this page may show: our own base64 PNG, or a /v1/images/files/<name> url from this very server,
+// nothing else.  The ".png" is not decoration: images.py store() names every picture it keeps with 32 hex digits
+// plus ".png", and FILE_NAME serves nothing else - so a whitelist without the dot refused every picture the
+// server had actually drawn for the page (auto_image, and any response_format "url" reply).
+function imgSrc(src) {
+  const s = String(src || "");
+  if (/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+  if (!s || !globalThis.location) return "";
+  try {
+    const u = new URL(s, globalThis.location.origin);
+    if (u.origin !== globalThis.location.origin) return "";
+    return /^\/v1\/images\/files\/[A-Za-z0-9-]+(?:\.png)?$/.test(u.pathname) ? u.pathname : "";
+  } catch (e) { return ""; }
+}
+
+// what the model already on the card gets asked to do with words written in the user's own language.  English in,
+// English out, one line, no chatter - and the thinking budget is clipped in the request itself (imgTranslateBody).
+const IMG_TRANSLATE_SYSTEM = "Rewrite the image prompt I give you as an English image prompt. Answer with exactly "
+  + "one line: comma separated Danbooru style tags first, then a short plain English description of the same "
+  + "scene. Keep every detail, invent nothing. Think as little as possible. No explanation, no label, no quotes, "
+  + "no markdown, no line break.";
+
+// japanese, korean, chinese, full-width punctuation: anything outside plain ascii is worth handing to the model,
+// because sd-cli and the SDXL checkpoints behind this tab were both trained on english tags
+function imgNeedsTranslate(text) {
+  return /[^\x00-\x7F]/.test(String(text || ""));
+}
+
+// the chat request that does the translating: cold, short, and with the reasoning budget cut, so a Qwen-style
+// thinking model spends its tokens on the tags instead of on a paragraph about the picture
+function imgTranslateBody(model, text) {
+  return {model: model, messages: [{role: "system", content: IMG_TRANSLATE_SYSTEM},
+                                   {role: "user", content: String(text || "")}],
+          stream: false, temperature: 0.2, max_tokens: 256, reasoning_budget_tokens: 64};
+}
+
+// the drawable line out of a chat answer.  A thinking model wraps its work in <|im_start|> / <reasoning> and
+// likes to open with "Prompt:"; the ask was for a single line, so the first non-empty line that survives is the
+// answer and everything after it is chatter.  "" means "nothing to draw with", which the caller treats as a failure.
+function imgTranslatedText(payload) {
+  const choice = (((payload || {}).choices || [])[0]) || {};
+  const said = choice.message || choice.delta || {};
+  let s = typeof said.content === "string" ? said.content : (typeof said.text === "string" ? said.text : "");
+  s = s.replace(/<\s*(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(<\s*\/\s*\1\s*>|$)/gi, "");
+  const lines = String(s).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let line = lines.length ? lines[0] : "";
+  line = line.replace(/^[\s\-*#>]*?(?:prompt|tags?)\s*[:：]\s*/i, "");
+  return line.replace(/^["'`]+|["'`]+$/g, "").trim().slice(0, 4000);
+}
+
+// the chat's own switch (serve/server.py auto_image_switch): off sends nothing at all, so a request from a page
+// without the switch - or with the switch untouched - stays byte for byte what it always was.
+function chatAutoImageBody(on, options) {
+  if (!on) return {};
+  const body = {auto_image: true};
+  const opts = imgChatOptions(options);
+  if (Object.keys(opts).length) body.image_options = opts;
+  return body;
+}
+
+// the Images tab's boxes as "image_options", so the picture an auto turn draws is the one this page would have drawn
+// by hand.  An empty box is left out rather than sent as "" or 0: the server's own default is what should win then.
+function imgChatOptions(sel) {
+  const s = sel || {}, out = {};
+  for (const key of ["model", "backend", "size", "negative_prompt"]) if (s[key]) out[key] = String(s[key]);
+  for (const key of ["steps", "cfg_scale", "seed"]) {
+    if (s[key] === "" || s[key] == null) continue;
+    const n = Number(s[key]);
+    if (Number.isFinite(n)) out[key] = n;
+  }
+  // only an explicit "use the model's own encoder" travels: a page that never saw the box, or left it off, sends
+  // nothing at all and the server keeps its own default (the learned expert, once one is ready).
+  if (s.use_default_encoder === true) out.use_default_encoder = true;
+  // and the same for the redraw switch: only an explicit "on" travels, so a page that never saw the box - or left it
+  // off - sends nothing and the server keeps its own default (one picture per chapter, as before)
+  if (s.progressive_rerender === true) out.progressive_rerender = true;
+  return out;
+}
+
+// what one chat message's picture looks like.  Raw data in, raw data out (the words are the caller's, so tr() stays
+// outside this), which is what lets node test it.  "drawing" while the server works, "picture" once there is a png
+// this page may show at all (the imgSrc whitelist), "error" when the server said why it did not, "none" when the
+// turn simply had no picture and there is nothing to reserve room for.
+function autoImageState(info) {
+  const none = {kind: "none", src: "", prompt: "", error: ""};
+  if (!info || typeof info !== "object") return none;
+  const prompt = String(info.prompt || "");
+  if (info.drawing === true) return {kind: "drawing", src: "", prompt, error: ""};
+  const raw = info.url || (info.b64_json ? "data:image/png;base64," + info.b64_json : "");
+  const src = imgSrc(raw);
+  if (info.draw === true && src) return {kind: "picture", src, prompt, error: ""};
+  const error = String(info.error || "");
+  return error ? {kind: "error", src: "", prompt, error} : none;
+}
+
+// ---- the illustrations a long answer wove into its own text ----
+// A turn that raised its ceiling ("image_options": {"max_images": n}, n > 1) marks the places itself and the server
+// draws each one there (serve/server.py InlinePictureTurn).  What the page keeps is therefore no longer one string:
+// it is an ordered list of text runs and picture slots, and each slot fills in the moment its own frame arrives.
+// Raw data in, raw data out - no tr(), no DOM - which is what lets serve/test_web_inline_pictures.py run it in node.
+const INLINE_MAX_IMAGES = 8;                                      // the same ceiling serve/images.py inline_limit has
+function inlineMaxChoice(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n <= 1) return 1;                   // junk, 0, a fraction: one picture, as before
+  return Math.min(n, INLINE_MAX_IMAGES);
+}
+// the words of an answer keep going into the last run; a picture frame closes the run before it and opens a new one
+function inlineWords(segs, words) {
+  if (!words) return segs;
+  const last = segs.length ? segs[segs.length - 1] : null;
+  if (last && last.kind === "text") last.text += words;
+  else segs.push({kind: "text", text: words});
+  return segs;
+}
+// a "queued" frame: the marker is gone from the words and this is where its picture belongs.  A slot number already
+// seen is refused - a server that resent one must not open the same frame in the story twice.
+function inlineOpen(segs, slot, prompt) {
+  const n = Number(slot);
+  if (!Number.isInteger(n) || n < 0 || segs.some((s) => s.kind === "pic" && s.slot === n)) return false;
+  segs.push({kind: "pic", slot: n, state: "queued", prompt: String(prompt || ""), src: "", seed: null, error: ""});
+  return true;
+}
+// the picture itself (or the reason there is none).  "none" takes the frame away again: a slot that was promised and
+// then refused leaves a hole in the middle of a story for nothing.
+function inlinePlace(segs, info) {
+  const state = autoImageState(info);
+  const at = segs.findIndex((s) => s.kind === "pic" && s.slot === Number((info || {}).slot));
+  if (at < 0) return false;
+  if (state.kind === "none") { segs.splice(at, 1); inlineMend(segs, at); }
+  else Object.assign(segs[at], {state: state.kind, src: state.src, error: state.error,
+                                prompt: state.prompt || segs[at].prompt, seed: (info || {}).seed});
+  return true;
+}
+// a newer pass at the same place in the story: the shipped picture stays, this one is added to the slot's history.
+// Raw data in, raw data out - no tr(), no DOM - so node can run it.  A revision label already seen changes nothing.
+function inlineRevise(segs, info) {
+  const state = autoImageState(info);
+  if (state.kind === "none") return false;                                   // nothing to remember, nothing to drop
+  const at = segs.findIndex((s) => s.kind === "pic" && s.slot === Number((info || {}).slot));
+  if (at < 0) return false;                                                   // a pass for a place this story never opened
+  const label = String((info && (info.revision_label || info.revision)) || "");
+  const list = segs[at].revisions || (segs[at].revisions = []);
+  if (list.some((r) => r && r.label === label)) return true;                  // the same pass twice changes nothing
+  list.push({label, state: state.kind, src: state.src, error: state.error,
+             prompt: state.prompt || segs[at].prompt, seed: (info || {}).seed});
+  return true;
+}
+// the frame for one re-draw, or false when the turn falls back to the box beside it
+function reviseInlinePicture(m, info) {
+  return !!(m && m.segments) && inlineRevise(m.segments, info);
+}
+// the stream is over and a slot never got its picture: say nothing about a frame that will never fill
+function inlineForgetWaiting(segs) {
+  for (let i = segs.length - 1; i >= 0; i--)
+    if (segs[i].kind === "pic" && segs[i].state === "queued") { segs.splice(i, 1); inlineMend(segs, i); }
+  return segs;
+}
+// the frame that used to stand between two runs of words is gone: they are one run again, so the answer reads - and is
+// laid out - exactly as it would have if no picture had ever been asked for there
+function inlineMend(segs, at) {
+  if (at > 0 && at < segs.length && segs[at - 1].kind === "text" && segs[at].kind === "text") {
+    segs[at - 1].text += segs[at].text;
+    segs.splice(at, 1);
+  }
+}
+// the plain text of an answer, exactly what m.text holds: copy, export, search and history all read that one string
+function inlineText(segs) {
+  return segs.filter((s) => s.kind === "text").map((s) => s.text).join("");
+}
+
+// ---- images: the plain parts end ----
+
+const IMG = {root: null, subpath: "", payload: null, filter: "", file: null, roots: [], timer: null,
+             cfgTouched: false};
+const imgEl = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+};
+const imgRoot = (id) => IMG.roots.find((r) => r.id === id) || null;
+const imgRootBackend = (id) => (imgRoot(id) || {}).default_backend || "";
+const imgRootLabel = (id) => (imgRoot(id) || {}).label || id || "";
+const IMG_NO_DRIVE = () => tr("images.browserNoDrive", "That drive is not mounted on this computer right now.");
+
+function imgShowModel(label) {
+  $("img-model-name").textContent = label || tr("images.modelServer", "the model this server was set up with");
+}
+
+// where the tab starts: the server's own image settings - the model it was set up with, and the folders to browse
+async function loadImageSettings() {
+  try {
+    const st = await (await fetch("v1/status", {headers: headers()})).json();
+    const gen = st && st.image_generation;
+    if (!gen || !gen.enabled) return;
+    IMG.roots = gen.roots || [];
+    if (!IMG.file) imgShowModel(gen.model);
+    // the CFG the server was configured with, but only while nobody has typed over the box (poll keeps calling)
+    const cfg = Number(gen.cfg_scale);
+    if (!IMG.cfgTouched && Number.isFinite(cfg)) $("img-cfg").value = String(cfg);
+    // the self-evolving backend only exists on a server that was given an xmoe_rw checkout with a state folder,
+    // so the choice stays hidden here until the server itself says it can - the tab is otherwise untouched
+    const grew = (gen.backends || []).indexOf(JIT_BACKEND) >= 0;
+    const opt = $("img-backend").querySelector(`option[value="${JIT_BACKEND}"]`);
+    if (opt) opt.hidden = !grew;
+    if (!grew && $("img-backend").value === JIT_BACKEND) $("img-backend").value = "";
+    // the encoder switch only means something to a server that can grow an expert, so a plain drawing server
+    // shows no pixel of it.
+    $("img-encoder-row").hidden = !grew;
+    // the redraw switch is the same feature: a server that cannot grow an expert has nothing to redraw
+    $("img-progressive-row").hidden = !grew;
+  } catch (e) { /* the tab still draws with the server's own model */ }
+}
+
+// one level of one folder (GET /v1/images/browse): a folder nobody mounted lists as empty, never as a broken page
+async function imgBrowse(root, subpath) {
+  const q = new URLSearchParams();
+  if (root) q.set("root", root);
+  if (subpath) q.set("subpath", subpath);
+  $("img-browser-hint").textContent = tr("images.browserLoading", "Looking...");
+  let payload;
+  try {
+    const r = await fetch("v1/images/browse?" + q.toString(), {headers: headers()});
+    payload = await r.json();
+    if (!r.ok) throw new Error((payload && payload.error && payload.error.message) || String(r.status));
+  } catch (e) {
+    IMG.payload = null;
+    imgRoots();
+    imgCrumbs();
+    imgList(String((e && e.message) || e));
+    $("img-browser-hint").textContent = "";
+    return;
+  }
+  IMG.root = payload.root;
+  IMG.subpath = payload.subpath || "";
+  IMG.payload = payload;
+  if (payload.roots) IMG.roots = payload.roots;
+  imgRoots();
+  imgCrumbs();
+  imgList(payload.available ? "" : IMG_NO_DRIVE());
+  $("img-browser-hint").textContent = (payload.available && payload.truncated)
+    ? tr("images.browserMany", "The first {n} entries are listed.", {n: payload.limit}) : "";
+}
+
+// the registered folders as buttons; a drive that is not mounted is shown greyed out rather than hidden
+function imgRoots() {
+  const box = $("img-browser-roots");
+  box.textContent = "";
+  for (const r of IMG.roots) {
+    const b = imgEl("button", "st-btn st-btn--secondary", r.label);
+    b.type = "button";
+    b.disabled = r.available === false;
+    b.setAttribute("aria-current", r.id === IMG.root ? "true" : "false");
+    if (r.available === false) b.title = IMG_NO_DRIVE();
+    b.onclick = () => { if (r.id !== IMG.root) imgBrowse(r.id, ""); };
+    box.appendChild(b);
+  }
+}
+
+// where we are inside the folder, and the way back up
+function imgCrumbs() {
+  const nav = $("img-browser-crumbs");
+  nav.textContent = "";
+  const crumbs = (IMG.payload && IMG.payload.breadcrumbs) || [];
+  crumbs.forEach((c, i) => {
+    if (i + 1 < crumbs.length) {
+      const b = imgEl("button", null, c.label);
+      b.type = "button";
+      b.onclick = () => imgBrowse(IMG.root, c.subpath);
+      nav.appendChild(b);
+      nav.appendChild(imgEl("span", null, "/"));
+    } else {
+      nav.appendChild(imgEl("span", "here", c.label));
+    }
+  });
+  $("img-browser-up").disabled = !IMG.payload || IMG.payload.parent_subpath == null;
+}
+
+// the folders and the model files of this place, narrowed by what was typed into the filter box
+function imgList(note) {
+  const list = $("img-browser-list");
+  list.textContent = "";
+  if (!IMG.payload) {
+    list.appendChild(imgEl("div", "img-browser__empty", note || tr("images.browserEmpty", "Nothing to show here.")));
+    return;
+  }
+  const rows = imgRows(IMG.payload, IMG.filter);
+  for (const d of rows.dirs) {
+    const b = imgEl("button", "img-browser__row", null);
+    b.type = "button";
+    b.appendChild(imgEl("span", "img-browser__name", `${d.name}/`));
+    b.onclick = () => imgBrowse(IMG.root, d.rel_path);
+    list.appendChild(b);
+  }
+  for (const f of rows.files) {
+    const on = !!IMG.file && IMG.file.root === IMG.root && IMG.file.rel_path === f.rel_path;
+    const b = imgEl("button", "img-browser__row" + (on ? " img-browser__row--on" : ""), null);
+    b.type = "button";
+    b.appendChild(imgEl("span", "img-browser__name", f.name));
+    b.appendChild(imgEl("span", "img-browser__size", imgBytes(f.size_bytes)));
+    b.appendChild(imgEl("span", "img-browser__ext", imgExt(f.name).replace(/^\./, "")));
+    b.onclick = () => imgPick(f);
+    list.appendChild(b);
+  }
+  if (!rows.dirs.length && !rows.files.length) {
+    list.appendChild(imgEl("div", "img-browser__empty", note || (IMG.filter
+      ? tr("images.browserNone", "No name here matches what you typed.")
+      : tr("images.browserEmpty", "Nothing to show here."))));
+  }
+}
+
+// a picked file: the tab draws with it now, and the backend select shows what the server would use for it
+function imgPick(f) {
+  IMG.file = {root: IMG.root, rel_path: f.rel_path, name: f.name};
+  imgShowModel(`${imgRootLabel(IMG.root)}: ${f.name}`);
+  const want = imgBackendFor(f, imgRootBackend(IMG.root));
+  const sel = $("img-backend");
+  sel.value = Array.prototype.some.call(sel.options, (o) => o.value === want) ? want : "";
+  $("img-hint").textContent = tr("images.pickHint", "Chosen. Press Generate to draw with it.");
+  imgBrowserClose();
+}
+
+function imgBrowserOpen() {
+  $("img-browser").hidden = false;
+  $("img-browser-filter").value = "";
+  IMG.filter = "";
+  imgBrowse(IMG.file ? IMG.file.root : null, "");
+  $("img-browser-filter").focus();
+}
+function imgBrowserClose() { $("img-browser").hidden = true; }
+
+$("img-browse-btn").onclick = imgBrowserOpen;
+$("img-browser-close").onclick = imgBrowserClose;
+$("img-browser").onclick = (ev) => { if (ev.target === $("img-browser")) imgBrowserClose(); };
+$("img-browser-up").onclick = () => {
+  const parent = (IMG.payload || {}).parent_subpath;
+  if (parent != null) imgBrowse(IMG.root, parent);
+};
+$("img-browser-filter").oninput = (ev) => { IMG.filter = ev.target.value; imgList(); };
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  const zoom = document.querySelector(".img-zoom");
+  if (zoom) zoom.remove();
+  else if (!$("img-browser").hidden) imgBrowserClose();
+});
+
+// click a picture to see it full size; another click (or Escape) puts it back
+function imgZoom(src) {
+  const box = imgEl("div", "img-zoom", null);
+  const im = document.createElement("img");
+  im.src = src;
+  im.alt = "";
+  box.appendChild(im);
+  box.onclick = () => box.remove();
+  document.body.appendChild(box);
+}
+
+// one finished picture: the PNG, what drew it, and a download button that needs no server round trip
+function imgShow(j, d, prompt, seconds) {
+  const fig = document.createElement("figure");
+  const img = document.createElement("img");
+  const src = imgSrc("data:image/png;base64," + d.b64_json);
+  img.alt = prompt;
+  if (src) img.src = src;
+  fig.append(img, imgEl("figcaption", null,
+    [j.model, (j.strata || {}).runner, j.size, `seed ${d.seed}`, `${seconds} s`].filter(Boolean).join(", ") +
+    ": " + prompt));
+  const tools = imgEl("div", "img-tools", null);
+  const dl = imgEl("a", "st-btn st-btn--secondary", tr("images.download", "Download"));
+  dl.href = src || "#";
+  dl.download = `strata-${d.seed}.png`;
+  tools.appendChild(dl);
+  fig.appendChild(tools);
+  img.onclick = () => { if (src) imgZoom(src); };
+  $("img-results").prepend(fig);
+}
+
+// what the line under the form says while nothing is happening
+const imgIdle = () => tr("images.hintIdle", "One image at a time; a chat request waits for it (and the other way round).");
+
+// hand the words to the chat model that is already loaded and take back the english tags.  Nothing is downloaded,
+// nothing is moved: this is one plain /v1/chat/completions call, and the chat itself stays open while it runs.
+async function imgToEnglish(text) {
+  const r = await fetch("v1/chat/completions",
+                    {method: "POST", headers: headers(true),
+                     body: JSON.stringify(imgTranslateBody(health.model, text))});
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+    throw new Error(msg);
+  }
+  const said = imgTranslatedText(await r.json());
+  if (!said) throw new Error(tr("images.translateEmpty", "The model gave back nothing to draw with."));
+  return said;
+}
+
+// "To English" on its own, for anyone who wants to read the tags before pressing Generate: the result lands in
+// the boxes, and the original words are only ever replaced by something the user can still edit
+$("img-translate-btn").onclick = async () => {
+  const boxes = [$("img-prompt"), $("img-negative")];
+  const btn = $("img-translate-btn");
+  btn.disabled = true;
+  $("img-hint").textContent = tr("images.translating", "Turning your words into English tags...");
+  try {
+    for (const el of boxes) {
+      const text = el.value.trim();
+      if (text && imgNeedsTranslate(text)) el.value = await imgToEnglish(text);
+    }
+    $("img-prompt-used").textContent = tr("images.translateUsed", "Drawing with: {p}", {p: $("img-prompt").value.trim()});
+    $("img-hint").textContent = imgIdle();
+  } catch (e) {
+    $("img-hint").textContent = imgIdle();
+    toast("error", tr("images.translateFail", "The words could not be turned into English"),
+          String((e && e.message) || e), 8000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// from the moment someone types a CFG of their own, the server's configured default stops overwriting the box
+$("img-cfg").oninput = () => { IMG.cfgTouched = true; };
+
 $("img-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  const prompt = $("img-prompt").value.trim();
+  let prompt = $("img-prompt").value.trim();
   if (!prompt) return;
-  const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
-  if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
+  let negative = $("img-negative").value.trim();
+  // the picture is drawn with english tags, so a prompt written in Japanese goes to the model that is already
+  // loaded first.  The chat request is cheap, the LLM never stops, and a translation that fails costs a drawing
+  // nothing: the words are used exactly as they were typed.
   imageBusy = true;
   $("img-go").disabled = true;
   paintLive();
-  const t0 = performance.now();
-  $("img-hint").textContent = "Generating\u2026 (a minute or more on a small GPU)";
+  if ($("img-translate").checked && (imgNeedsTranslate(prompt) || imgNeedsTranslate(negative))) {
+    $("img-hint").textContent = tr("images.translating", "Turning your words into English tags...");
+    let kept = "";
+    try {
+      if (imgNeedsTranslate(prompt)) prompt = await imgToEnglish(prompt);
+      if (negative && imgNeedsTranslate(negative)) negative = await imgToEnglish(negative);
+    } catch (e) {
+      kept = String((e && e.message) || e);
+    }
+    $("img-prompt-used").textContent = kept
+      ? tr("images.translateKept", "The words stayed as they were: {m}", {m: kept})
+      : tr("images.translateUsed", "Drawing with: {p}", {p: prompt});
+  }
+  const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
+  if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
+  if ($("img-steps").value !== "") body.steps = Number($("img-steps").value);
+  if ($("img-cfg").value !== "") body.cfg_scale = Number($("img-cfg").value);
+  if (negative) body.negative_prompt = negative;
+  if (IMG.file) body.model = `browse:${IMG.file.root}:${IMG.file.rel_path}`;
+  if ($("img-backend").value) body.backend = $("img-backend").value;
+  if ($("img-encoder-default").checked) body.use_default_encoder = true;
+  const t0 = performance.now();                     // the clock starts after the words: this counts the drawing
+  const tick = () => {
+    const s = Math.round((performance.now() - t0) / 1000);
+    $("img-hint").textContent = tr("images.drawing", "Drawing ({s} s). The chat keeps answering while it works.", {s});
+  };
+  tick();
+  IMG.timer = setInterval(tick, 1000);
   try {
-    const r = await fetch("v1/images/generations", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
+    const r = await fetch("v1/images/generations",
+                      {method: "POST", headers: headers(true), body: JSON.stringify(body)});
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
-    for (const d of j.data) {
-      const fig = document.createElement("figure");
-      const img = document.createElement("img");
-      img.src = "data:image/png;base64," + d.b64_json;
-      img.alt = prompt;
-      const cap = document.createElement("figcaption");
-      cap.textContent = `${j.size}, seed ${d.seed}, ${((performance.now() - t0) / 1000).toFixed(0)} s: ${prompt}`;
-      fig.append(img, cap);
-      $("img-results").prepend(fig);
-    }
-    $("img-hint").textContent = "Done. Right-click an image to save it.";
+    const seconds = ((performance.now() - t0) / 1000).toFixed(0);
+    for (const d of j.data) imgShow(j, d, body.prompt, seconds);
+    $("img-hint").textContent = tr("images.done", "Done. Right-click an image to save it.");
   } catch (e) {
     $("img-hint").textContent = "";
-    toast("error", "No image", String(e.message || e), 8000);
+    toast("error", tr("images.noImage", "No image"), String((e && e.message) || e), 8000);
   } finally {
+    clearInterval(IMG.timer);
+    IMG.timer = null;
     imageBusy = false;
     $("img-go").disabled = false;
     paintLive();

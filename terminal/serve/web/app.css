@@ -267,10 +267,67 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .img-form{display:flex;flex-direction:column;gap:12px}
 .img-prompt{height:auto;padding:10px 14px;resize:vertical}
 .img-row{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+.img-words-row{align-items:center}
+.img-check{display:flex;align-items:center;gap:6px;font-size:var(--st-fs-sm);color:var(--st-ink-soft);cursor:pointer}
+.img-check input{width:15px;height:15px;accent-color:var(--st-accent);margin:0}
+/* the chat's own "Auto image" switch, sitting right above the send button (web/app.js chatAutoImageWanted), and the
+   picture an auto_image turn came back with.  The switch stays hidden until health.image_generation says true. */
+.composer-auto{display:flex;align-items:center;gap:8px;padding:0 2px}
+/* how many illustrations one long answer may ask for: the box belongs to the switch beside it, so it is as small */
+.img-check--max .st-input{width:auto;height:26px;padding:2px 6px;border-width:1px;font:400 var(--st-fs-xs) var(--st-font)}
+/* an answer with its illustrations woven in: each run is its own block inside the bubble (web/app.js wovenNode) */
+.msg-seg+.msg-seg{margin-top:var(--st-s-3)}
+.msg-inline-slot{margin:var(--st-s-3) 0}
+.msg-auto-image{margin:8px 0 0;max-width:min(420px,100%)}
+/* the later passes of one chapter: the shipped picture stays above, each re-draw is a small thumb under it */
+.img-revision-label{display:block;font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-top:var(--st-s-2)}
+.img-revision{display:inline-flex;flex-direction:column;gap:2px;margin:4px 8px 0 0;max-width:128px;vertical-align:top}
+.img-revision img{display:block;width:128px;border-radius:var(--st-r-sm);border:1px solid var(--st-line);cursor:zoom-in}
+.img-revision-tag{font-size:var(--st-fs-xs);color:var(--st-ink-muted)}
+.img-revision .msg-error{font-size:var(--st-fs-xs);overflow-wrap:anywhere}
+.msg-auto-image img{display:block;width:100%;border-radius:var(--st-r-md);border:1px solid var(--st-line);cursor:zoom-in}
+.msg-auto-image .auto-caption{display:block;font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-top:4px;overflow-wrap:anywhere}
+.img-words-used{font-size:var(--st-fs-xs);color:var(--st-ink-muted);overflow-wrap:anywhere}
 .img-results{display:flex;flex-direction:column;gap:12px}
 .img-results figure{margin:0}
 .img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}
 .img-results figcaption{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit);margin-top:4px}
+.img-model-field{flex:1;min-width:200px}
+.img-model-label{font-size:var(--st-fs-sm);color:var(--st-ink-soft)}
+.img-model-name{font-weight:var(--st-fw-bold);overflow-wrap:anywhere}
+.img-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px}
+/* the server-side model browser: an overlay the Images tab opens, never a path the page typed */
+.img-browser{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;
+  align-items:center;justify-content:center;padding:20px}
+.img-browser[hidden]{display:none}
+.img-browser__panel{width:min(720px,100%);max-height:min(86vh,900px);display:flex;flex-direction:column;
+  gap:10px;background:var(--st-surface);border:1px solid var(--st-line);border-radius:var(--st-r-lg);
+  box-shadow:var(--st-sh-pop);padding:18px 20px}
+.img-browser__head{display:flex;align-items:center;gap:10px}
+.img-browser__head .card-title{flex:1}
+.img-browser__roots{display:flex;gap:8px;flex-wrap:wrap}
+.img-browser__roots .st-btn{flex:0 0 auto;height:34px;padding:0 14px}
+.img-browser__roots [aria-current="true"]{background:var(--st-accent-tint);color:var(--st-accent-text)}
+.img-browser__nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.img-browser__crumbs{display:flex;gap:6px;flex-wrap:wrap;font-size:var(--st-fs-sm);color:var(--st-ink-soft)}
+.img-browser__crumbs button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;
+  text-decoration:underline}
+.img-browser__crumbs .here{color:var(--st-ink);font-weight:var(--st-fw-bold)}
+.img-browser__list{flex:1;min-height:120px;overflow:auto;display:flex;flex-direction:column;gap:2px;
+  border:1px solid var(--st-line);border-radius:var(--st-r-md);padding:6px}
+.img-browser__row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;
+  border:0;border-radius:var(--st-r-sm);padding:8px 10px;color:inherit;font:inherit;cursor:pointer}
+.img-browser__row:hover,.img-browser__row:focus-visible{background:var(--st-surface-2)}
+.img-browser__row--on{background:var(--st-accent-tint);color:var(--st-accent-text)}
+.img-browser__name{flex:1;overflow-wrap:anywhere}
+.img-browser__size{font-variant-numeric:tabular-nums;color:var(--st-ink-muted);font-size:var(--st-fs-sm)}
+.img-browser__ext{font-size:var(--st-fs-sm);color:var(--st-ink-muted);border:1px solid var(--st-line);
+  border-radius:var(--st-r-pill);padding:1px 8px}
+.img-browser__empty{padding:14px 10px;color:var(--st-ink-muted);font-size:var(--st-fs-sm)}
+/* a finished picture, clicked open */
+.img-zoom{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.82);display:flex;align-items:center;
+  justify-content:center;padding:24px;cursor:zoom-out}
+.img-zoom img{max-width:100%;max-height:100%;border-radius:var(--st-r-lg)}
 
 /* Raster MCP results remain visible outside the collapsed tool details. */
 .tool-image { margin: 16px 0; max-width: 100%; }

@@ -619,7 +619,9 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
         g.batch = env_int("FNX_L2_DEC_BATCH", 1) != 0;   // 0 = the shared stream, one round at a time, as before
         DevGuard on_tier(g.dev);   // everything below is the tier's memory, until a card's map says otherwise
         bool bad = !on_tier.ok;
-        if (!bad && cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking) != cudaSuccess) bad = true;
+        // lane 1: this stream IS the L2 hit maths, so it asks for the greatest priority the driver has
+        // (FNX_L2_HIT_PRIORITY; "default" puts it back on the plain queue, byte for byte as before).
+        if (!bad && hit_stream_open(reinterpret_cast<void**>(&g.st), "l2dec") < 0) bad = true;
         if (!bad && cudaMalloc((void**) &g.dblob, sizeof(Blob)) != cudaSuccess) bad = true;
         if (!bad && cudaMalloc(&g.xq, XQ_BYTES) != cudaSuccess) bad = true;
         if (!bad && cudaMalloc(&g.gu, (size_t) ROWS * 2 * g.ffs * sizeof(float)) != cudaSuccess) bad = true;

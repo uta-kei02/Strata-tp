@@ -1,45 +1,162 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Strata-TP
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+**Transformer Parallel & Read-Write (RW) - a local AI engine that keeps rewriting its own interface while it answers.**
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20NVIDIA%20CUDA-76B9A4" alt="Linux with NVIDIA CUDA">
+  <img src="https://img.shields.io/badge/engine-strata--split--2%20%C2%B7%20sm__75%20%C2%B7%20sm__120-0769AD" alt="engine target">
+  <img src="https://img.shields.io/badge/xmoe__rw-bundled%20(git%20subtree)-6F42C1" alt="xmoe_rw bundled">
+  <a href="https://github.com/uta-kei02/Strata-tp"><img src="https://img.shields.io/badge/repo-uta--kei02%2FStrata--tp-181717" alt="uta-kei02/Strata-tp"></a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+<p align="center"><b>English</b> | <a href="README.ja.md"><b>日本語</b></a></p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+<p align="center"><sub>Every added behaviour sits behind a switch that is <b>off</b> by default, so a run nothing asks<br>
+for is the run the engine has always made. Deleting <code>strata-tp.conf</code> is a complete uninstall.</sub></p>
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+Strata-TP began life as a **tensor-parallel extension for heterogeneous GPUs** - put two or more
+cards of different generations to work on one model. It has since grown into something the phrase
+"multi-GPU" no longer describes: an **asymmetric three-tier runtime (L1 / L2 / L3)** whose spare card
+is no longer a passive cache but a **writable workspace**, plus a **live Read-Write distillation
+loop (`xmoe_rw`, bundled in this repository)** that grows a new expert *beside* the token stream and
+eventually draws pictures with it and no teacher at all.
 
+The anchor weights stay read-only and protected. **What evolves is the interface between the anchor
+and everything else** - and it evolves while the model is serving.
 
-## This fork: Strata-tp
+```mermaid
+flowchart LR
+  TOK["Token stream<br/>decode + prefill"] --> L1
+  subgraph L1["L1 - dense core, attention, router<br/>old-generation high-capacity link (NVLink)"]
+    DENSE["Dense weights, tensor parallel"]
+  end
+  subgraph L2["L2 - expert tier on a newer PCIe card"]
+    EXP["Resident expert slots<br/>2Q swap, point-scored refill"]
+    RWG["RW workspace<br/>grown by xmoe_rw"]
+  end
+  subgraph L3["L3 - Host RAM + NVMe warehouse"]
+    PIN["Pinned rows<br/>(handed back after load)"]
+    DISK["Original files, demand-loaded"]
+  end
+  DENSE -- route --> EXP
+  EXP <-. "2Q: commit_us 0.28 ms, bad = 0" .-> PIN
+  PIN --> DISK
+  TOK -. "tap: h_pre / h_post" .-> RWG
+  RWG <-. "L2 demote / promote mode=empty" .-> EXP
+```
 
-This tree adds a **generic multi-GPU / mixed-GPU tensor-parallel extension** to
-[Strata](https://github.com/Niko1221/Strata), and nothing in it is tied to one machine. After a
-`git clone`, `./scripts/tp/install.sh` reads the GPUs, CUDA, RAM and memlock limit of whatever box it
-landed on, picks the build target and writes an editable `strata-tp.conf`. Every added behaviour sits
-behind a switch that is off by default, so a plain install behaves exactly like upstream. The engine
-diff, the installer, the check scripts and these notes are written by AI; what a human did was run the
-commands and collect the measured numbers.
+## Why Strata-TP, and not another three-tier offloader
 
-Current base: upstream `03bb4f48b` - Strata **0.2.24** with engine **0.1.72** - merged in as a normal
-merge commit, so `git log` shows both histories and every fork change stays on top of it.
+A read-only three-tier engine (GPU / RAM / SSD) answers one question: *how do I fit a model that is
+bigger than my cards*. Strata-TP answers that one and two more.
 
-**Quick start (three commands)**
+| | Read-only tiered offload | **Strata-TP** |
+|---|---|---|
+| Where weights live | mirrored down a hierarchy, immutable | **L1 / L2 / L3 with different jobs**, plus one tier whose bytes are writable |
+| What the spare card does | waits, or serves cold experts | serves experts **and** lends its arena, per millisecond, to distillation |
+| Learning after install | none; the model is fixed | **distils new experts while the answer is still being decoded** |
+| Who draws the picture | a separate, frozen text-to-image stack | the grown expert itself, at `teacher_blend = 0.0` |
+
+### 1. Heterogeneous Transformer Parallel (L1 / L2 / L3)
+
+The tiers are not three copies of the same thing; each does what its hardware is actually good at.
+
+- **L1** - dense weights, attention and the router, tensor-parallel across a group of like cards on
+  an older but **high-capacity** link (direct NVLink exchange, RCCL, or a `futex park` CPU hybrid that
+  stops spinning on the GPU).
+- **L2** - a spare card of a **different generation** cut off for experts only: the decode arena, a
+  Prefill addend stream that uses that card's own instruction width (`sm_120` runs `HMMA.16816.F32`),
+  a **2Q** second swap queue, and the **learning workbench** below.
+- **L3** - Host RAM plus the NVMe warehouse. Since `FNX_L2_DROP_HOST` the page-locked Host copies of
+  the experts already resident in the tier are **handed back after load**, one layer at a time, so
+  peak RAM stays flat and a 10 GiB-class model fits inside 64 GB.
+
+Roles are chosen from **measured** wiring, never from a model name: the PCIe ceiling of each card
+(`gen.max` x `width.max`, minimised per field against the bridge above it) and its VRAM bandwidth
+(`cuDeviceGetAttribute`, zero bytes allocated) feed a five-axis solver, so the same script plans a
+two-card TP box and a three-card L1-plus-booster box. `install.sh --check` prints the whole decision
+without touching the disk.
+
+### 2. Live Read-Write distillation (`xmoe_rw`, built in)
+
+This is the part no read-only tier has. A picture request does not hand its words to a fixed
+text-to-image model; it asks the LLM vessel to **teach one**, in the gap between tokens:
+
+- The engine leaves a **tap** on disk for the turn that opted in: `h_pre` (the rows the prompt pushed
+  through a late layer) and `h_post` (the row that ended the answer), together with the tier's own
+  fired-expert list - a fork can start **warm** (`warm_experts`, ranked and capped at 16) instead of
+  cold.
+- While the answer is still decoding, **Stage A-1** distils the SDXL conditioning translation into
+  cloned cold MoE slots on the spare card. The card is borrowed by **`L2 demote`** and returned by
+  **`promote(mode="empty")`** - remap the banks without pouring the old weights back - and the walk
+  only ever asks for a re-draw **while the tier is down**.
+- The anchor stays read-only. A **fork pool** keeps each grown expert, and a quality gate - held-out,
+  not memorised, cosine plus a divergence rollback to the best checkpoint - decides whether a fork
+  graduates.
+- Once it has, the next chapter draws with **`teacher_blend = 0.0`** and **CLIP never loaded**: the
+  expert alone, measured against the teacher it stopped reading.
+
+### 3. Progressive re-render - an evolution timelapse (off by default)
+
+`progressive_rerender` turns a chapter cycle into a visible timelapse of that learning:
+
+- each chapter ships **at its deadline from the expert alone**, and every chapter already drawn is
+  drawn again from the weights reached by now - `rev1` after one chapter, `rev2` after two, `rev3`
+  after three, `rev4` after four;
+- after the last chapter the walk keeps teaching until four cosines reach the bar (or the seconds
+  budget / step cap runs out) and then draws all four again as `final`;
+- one fork and one expert-seat list are **pinned for the whole story**, so a retarget between
+  chapters cannot reset what the walk built;
+- originals are never replaced: a complete story is **18 frames - 4 untouched originals plus 14
+  revisions**. Toggle it in the WebUI (all ten locales), in the settings file, or per request.
+
+## One repository, four layers
+
+```text
+Strata-tp/
+  engine/          C++ / CUDA - the asymmetric three-tier engine (L1 TP, L2 tier, L3 host + NVMe)
+  terminal/serve/  HTTP + SSE server, the L2 lease control, the WebUI (10 locales)
+  xmoe_rw/         the Read-Write side, bundled by git subtree: distillation, fork pool, re-draw walk
+  scripts/tp/      generic installer, launcher and the placement solver (no machine name baked in)
+  docs/            guides, hardware notes, and the archived previous cover (docs/UPSTREAM_README.md)
+```
+
+Nothing has to be cloned twice. `xmoe_rw` ships inside this tree, and the serve layer talks to it over
+one NDJSON pipe, so this server never imports `torch` and a machine without the RW backend simply does
+not offer it.
+
+## Measured highlights
+
+Every number below was measured on this project's own hardware and is reproduced from the repository's
+own documents and commit messages; a different box gives different numbers. Full tables:
+[`README_tp_opt.en.md`](README_tp_opt.en.md) / [`README_tp_opt.md`](README_tp_opt.md).
+
+**Reference box: modded RTX 2080 Ti 22 GB x2 (`sm_75`, Gen3 x4, NVLinked) + RTX 5070 12 GB (`sm_120`),
+TP on the 2080 Ti pair, L2 on the 5070.**
+
+| Measurement | Value |
+|---|---|
+| Decode, generation only, mean of 6 runs | **84.11 tok/s** (best 89.5) |
+| Prefill, 10K-class cold | **1,432.3 tok/s** |
+| Prefill fixed overhead, a 5-token round trip | 259.0 ms |
+| 2Q expert swap | `commit_us = 0.28 ms`, `bad = 0`; `wait_l3` 1.96-2.90 ms -> **0.85-1.31 ms** |
+| One dynamic draft-vocabulary swap | `gather_us = 0.43 ms`, zero CUDA Graph recaptures |
+| Host pinned copies handed back (`L2_DROP_HOST`) | **5.14-5.26 GiB** returned per run |
+| Prefill tier width picked by arch | `tier compute` about 1,912 ms -> **279 ms** |
+| Re-measured after hardening (`9a6c44e88`) | **81.28 tok/s** recommended / 81.45 with `L2_2Q=1`; Xid / segfault / OOM **0 / 0 / 0** |
+
+**The Read-Write side**, all measured on CPU (`CUDA_VISIBLE_DEVICES` empty, no API key):
+
+| What | Result |
+|---|---|
+| Xid 13 root fix, both 2080 Ti faulting on one dead UVA (`3e77df812`) | desk test 10 sections, `-Wall -Wextra` clean, `healed_total = 21`, `unnameable_total = 0`; `cuobjdump --dump-resource-usage -arch sm_75` **byte-identical**, no decode kernel moved a register |
+| Hand-back mode `promote(mode="empty")` (`67115c5a2`) | covered end to end by `terminal/serve/test_l2_tier.py`, both hand-back modes |
+| A walking story, end to end (`83bfaeeb7`) | `frames total=18`, originals 4, revisions 14; every re-draw at `teacher_blend 0.0` on one fork, and **every** tier hand-back in the ledger is `mode="empty"` |
+| Re-draws asked while the tier is down (`fd8c55dff`) | six-module serve suite **208 OK** (1 skipped) in 69.458 s; five balanced demote / promote pairs for a four-chapter walk |
+| A pinned walk across a slot retarget (`2e852d341`) | 17-module `xmoe_rw` suite **264 OK** in 213.242 s |
+
+## Quick start (one clone)
 
 ```bash
 git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
@@ -48,266 +165,84 @@ nano strata-tp.conf         # point MODEL / MTP / TOKENIZER / PACK at your own p
 ./scripts/tp/run.sh         # preflight -> put limits on the process group -> start the server
 ```
 
-Before it writes anything, `install.sh` answers the two questions a machine actually cares about: which
-cards should do which job, and what this box can afford. `--mode auto|tp|tp+booster|l1+booster|single`
-names the placement (or leaves it to the measurement, with the recommendation on Enter at a terminal),
-`--check` answers both without touching the disk, `--model <dir>` resolves a split GGUF set by itself,
-and `./scripts/tp/run.sh --print-systemd` prints a unit file for a box that should start at boot.
+Look before you build: `./scripts/tp/install.sh --check` answers *which cards do which job* and *what
+this box can afford* without writing anything, and `./scripts/tp/run.sh --dry-run` prints the exact run
+config the server will read.
 
-**What the extension adds**
+### Turning on the Read-Write side
 
-- **Tensor parallel across NVIDIA GPUs of any generation** - the cards, their arch and the build target come
-  from `nvidia-smi`, not from a hardwired model name: a custom P2P direct exchange over NVLink, RCCL (found on
-  standard paths, in conda or in pip's `nvidia-nccl-cu*`), and a CPU hybrid TP path that waits in `futex park`
-  instead of spinning on the GPU.
-- **Roles placed from measured bandwidth, not from guesswork** - the PCIe ceiling of each card
-  (`pcie.link.gen.max` x `link.width.max`, filled in from `/sys/bus/pci/.../max_link_*` when the query comes back
-  empty, and minimised per field against the bridge above it, because a wide card wired into a narrow slot only
-  ever gets the slot) and its theoretical VRAM bandwidth (`cuDeviceGetAttribute` of memory clock and bus width,
-  which reserves no GPU memory) decide the placement. The decode pool is the group with the highest **total memory
-  bandwidth** (VRAM breaks a tie, a real NVLink adds a bonus), because decoding reads the weights out once per
-  token; a pair of the same family therefore outruns a lone quick card, and a small card that is only fast on its
-  own gives way to a roomy one when a single card would have to hold everything. Prefill is only handed to a
-  booster whose link is wider than the decode pool - narrower or equal, and `L2_PF` drops to the resident-only
-  shape (`L2_PF = 2`), where the booster computes just the experts inside its own arena, and says why.
-- **Two unlike GPUs: one card decoding alone, plus a booster (`strata-split-1`)** - with
-  `STRATA_SPLIT_CARDS=1` the big card carries the model by itself with no ring and no collective library at all
-  (it starts on a box without `libnccl.so`), while the spare card holds the expert tier - and takes Prefill too,
-  but only while its link is the wider one. That is
-  the default (`l1+booster`) when a 2-GPU box holds two different cards, and every existing L2 knob works on it -
-  including `L2_PF = 2` with `L2_DIRECT_LOAD = 1`, which keeps the tier out of page-locked RAM entirely.
-- **A spare card as the L2 expert tier (hierarchical L1 + L2)** - with two like GPUs carrying TP, a third one
-  of another generation is cut off for experts only: Prefill addends and the Decode arena share are computed
-  there. The third card computes Prefill addends with its own width (`sm_120 HMMA.16816`). Measured on a
-  reference box of two modded RTX 2080 Ti 22 GB (`sm_75`) plus one RTX 5070 (`sm_120`): 10K-class cold **1,418-1,445 tok/s**, `tier compute` about 1,912 -> 279 ms, and a short Prefill pass hands
-  only its resident experts to the tier (**5 tok fixed 509 ms -> 300 ms**).
-- **The Host pinned RAM copy of the arena comes back (`FNX_L2_DROP_HOST=1|2`)** - the page-locked Host
-  originals of the experts resident in the tier are returned after load, one layer at a time, so the peak stays
-  flat (**5.14-5.26 GiB returned**, `shared` down 5 GiB and `available` up 10 GiB on the production host). A
-  tail pass too short to stream falls back onto the tier instead of reading a returned copy, and that is what
-  lets `MLOCK_MAX_GIB=10` fit inside 64 GB of RAM.
-- **Two more expert swaps in flight (`FNX_L2_2Q`, Phase 10)** - the next swap is staged into the free window of
-  the round, so the card-to-card wait halves (`wait_l3` 1.96-2.90 ms -> 0.85-1.31 ms) and a commit costs
-  `commit_us = 0.28 ms` with `bad = 0`.
-- **A draft vocabulary that follows the language (`FNX_DYN_DRAFT`, Phase 11)** - the draft head rows are swapped
-  **in place inside the GPU** as the conversation changes language, with zero CUDA Graph recaptures
-  (`gather_us = 0.43 ms`, every row `verify=ok`). It works off the tokenizer `server.py` already loads, so GGUF,
-  safetensors and Strata packs are all covered. Combined on the reference box: **84.11 tok/s mean over 6 runs
-  (best 89.5)**.
-- **The defaults do not move** - every added knob is off by default (and is not exported at all when the feature
-  it drives is absent), so upstream behaviour and the plain single-card numbers stand unless a config asks for
-  them. Deleting `strata-tp.conf` is a complete uninstall.
+All three faces - settings file, environment, and a request's `image_options` - resolve to the same
+answer, and **all of them are off until you say otherwise**.
 
-Full guide, switch table and measured history: [`README_tp_opt.en.md`](README_tp_opt.en.md) (English),
-[`README_tp_opt.md`](README_tp_opt.md) (Japanese).
-
-## Models
-
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
-
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
-
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
-
-The number in the name is the RAM the pack is made for.
-
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-[Model guide and compatibility](docs/QWEN36.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Sizes and setup](docs/MODELS.md#ornith-15-35b-a3b).
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.24-windows-x64-setup.exe` · `Strata-0.2.24-linux-x86_64.AppImage` · `Strata-0.2.24-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```jsonc
+// "images" section of the run config
+{
+  "xmoe_rw_dir": "auto",          // the bundled ./xmoe_rw; or an absolute checkout of your own
+  "runner": "xmoe_rw_jit",        // the run config spells it "runner"; a request may ask per call with "backend"
+  "xmoe_rw_use_default_encoder": false,   // let the grown expert condition the picture
+  "xmoe_rw_progressive_rerender": true    // the timelapse walk; default false
+}
 ```
 
-**Windows PowerShell**
+The same as environment variables:
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+```bash
+export XMOE_RW_DIR=auto                        # auto resolves the ./xmoe_rw inside this checkout
+export XMOE_RW_USE_DEFAULT_ENCODER=0
+export XMOE_RW_PROGRESSIVE_RERENDER=1          # also: XMOE_RW_POST_CHAPTER_CONTINUE=1
 ```
 
-On Windows, open a new terminal afterwards. Then:
+Or in the WebUI: open the image settings and use the **progressive re-render** toggle beside the
+encoder row - remembered in the browser, sent only when it is on, and every revision is appended
+under the original instead of replacing it.
 
-```sh
-strata launch
-```
+The schedule keys, and what each one answers for:
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+| Key (config `xmoe_rw_*`, env `XMOE_RW_*`) | Default | Meaning |
+|---|---|---|
+| `progressive_rerender` | `false` | continuous distillation on a time slice, re-drawing every past chapter non-destructively |
+| `post_chapter_continue` | `true` when the walk is on | keep teaching after the last chapter |
+| `final_target_score` | `0.90` | the four cosines the walk aims at before it calls the story final |
+| `post_chapter_budget_s` | `180.0` | wall-clock ceiling on that extra teaching |
+| `post_chapter_max_steps` | `800` | step ceiling on the same |
+| `post_chapter_rel_mse_ceiling` | `0.25` | the relative-cond-error ceiling that must also hold |
 
-</details>
+The worker's own documented defaults decide those figures; this server forwards what it was given and
+stays silent otherwise. Worker commands worth knowing: `rerender_chapters` (redraw remembered scenes
+with the newest weights) and `post_chapter_evolve` (teach on the accumulated scenes, then redraw).
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+## Planned / Roadmap
 
-<a id="build-from-source"></a>
+Not implemented yet - stated here so it is not mistaken for shipped behaviour.
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+- **Ship the grown experts as data.** INT4 / INT8 quantisation of distilled original experts, spread
+  over a single NVMe warehouse, free to move between L1 and L3, re-distilled on demand instead of
+  retrained from scratch.
+- **Let the mother MoE dismantle itself.** Retire it to one expert at a time with a dynamic threshold
+  of 3, switching whole clusters to a bulk read at once, so a cold start carries only the minimum that
+  is actually fired.
+- **Fold the dense image core in.** Staged quantisation of an SDXL-class UNet and a partial MoE
+  conversion of it, so the drawing core stops being a separate frozen blob.
 
-<a id="what-you-need"></a>
+## Documentation
 
-## Hardware
+| Topic | Where |
+|---|---|
+| Tensor parallel, L2 tier, switches, measured history | [`README_tp_opt.en.md`](README_tp_opt.en.md) / [`README_tp_opt.md`](README_tp_opt.md) |
+| `xmoe_rw` - the Read-Write engine | [`xmoe_rw/README.md`](xmoe_rw/README.md), [`xmoe_rw/docs/`](xmoe_rw/docs) |
+| Upstream guides (models, hardware, install) | [`docs/`](docs), [`docs/MODELS.md`](docs/MODELS.md) |
+| The cover this repository shipped before | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
+| Machine-readable technical reference | [`AGENTS.md`](AGENTS.md) |
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+## Credits & License
 
-<a id="using-it"></a>
+Strata-TP is a fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** - an upstream merge,
+not a reimplementation, so `git log` carries both histories and every fork change sits on top of it.
+Thanks to the upstream authors and community for the engine this grew from; the wording upstream
+shipped is preserved in [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md), and upstream's own
+sponsor and supporter pages remain in [SUPPORTERS.md](SUPPORTERS.md).
 
-## Tools
+Everything added here - the engine diff, the installer, the check scripts, `xmoe_rw` and this
+README - is written by AI; what a human did was run the commands and collect the measured numbers.
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+[MIT license](LICENSE).

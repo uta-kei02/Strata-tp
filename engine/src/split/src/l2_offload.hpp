@@ -181,12 +181,62 @@ void note_miss(int layer, const int* ids, int n);
 // window's streams have been synchronized and nothing is in flight; anything else and it defers to the next one.
 void boundary(Model& m);
 
+// The heat of one index row (layer * NEXP + expert), read without taking this policy's lock. Somebody outside
+// the policy has to rank candidates and must never wait on a boundary for the answer: the seats a bank hand-back
+// left empty are filled by the lease's own thread, which cannot take the policy lock without inverting the
+// lease -> bank table order. The answer may be a round old, which is what an ordering hint is allowed to be, and
+// it decays nothing. A negative answer means this run has no heat for that row at all - not armed, switched off,
+// or out of range - so the caller sorts it last. What the bytes may hold is decided by the bank ledger, never here.
+double heat_hint(size_t i);
+
 // a prefill is about to read the arena on its own terms: drop everything that has not committed (nothing was
 // written, so the placement is untouched) and keep the policy quiet until the pass is over.
 void prefill_begin();
 void prefill_end();
 
+// FNX_L2_BANK_MIB: a bank hand-back is about to move arena bytes. Take the policy's lock once, briefly, so nothing
+// is still mid-commit when the first byte moves - and give it straight back: holding it across a hand-back that
+// copies gigabytes would hold a decode round hostage with it, which is the one thing this feature may not do.
+void drain_for_banks();
+
 }  // namespace q2
+
+// FNX_L2_BANK_MIB lends the tier's VRAM to another program while the LLM keeps answering. Two live re-lay policies
+// move arena rows on their own schedule - FNX_L2_DYN=2's relay_picks() and FNX_L2_2Q's boundary() - and a lease
+// unmaps the very bytes they would read or write. So a lease stops both: every later call finds the flag and
+// returns at its own gate (no lock, no wait, no token lost), and the two lock hand-offs below drain a trade that was
+// already in flight. The flag counts, because a demote inside a promote is legal and the last one out turns it off.
+// Lock order is always lease -> bank table (l2_banks' own mutex), never the other way round: nothing that holds the
+// bank table ever takes a lease, so no path can cross.
+void banks_lease_begin();
+void banks_lease_end();
+
+// true while a lease is held - while the bank table itself is moving. The decode path never calls it; the two
+// traders and the prompt path do. Rows still answering from L3 (rows_out() non-zero) are NOT part of this answer:
+// that is the normal state of a tier that lent part of its card and kept serving from the rest, and a trader that
+// stopped for it would freeze for every hour a borrower held a bank. Each trader asks the ledger about the seats it
+// actually lands on (l2_banks' span_live) instead, which is the part that could really be unmapped.
+bool banks_lease_held();
+
+// the lease as a scope guard, so every return path - including a refusal partway through a hand-back - hands the
+// traders back their arena.
+struct BanksLease {
+    BanksLease() { banks_lease_begin(); }
+    ~BanksLease() { banks_lease_end(); }
+    BanksLease(const BanksLease&) = delete;
+    BanksLease& operator=(const BanksLease&) = delete;
+};
+
+// Lane 1 of the three the tier runs at once: the L2 hit maths themselves - l2_dec's decode round, l2_pf's prompt
+// tier work - share the card with a borrower's render or distillation kernels. FNX_L2_HIT_PRIORITY names the queue
+// they ask for: "high" (unset, the greatest priority the driver will give), "default" (the plain non-blocking queue,
+// exactly the one every one of these lanes had before this existed), or "low". Priority is a hint and never a
+// contract: a driver with no range, a range with no width, a request it refuses and a name this parser cannot read
+// all land on the plain queue, and none of those is a failure. out takes the address of the caller's cudaStream_t;
+// cuda_runtime.h stays out of this header because plain C++ translation units read it too, so the address travels
+// as void**. 1 = a queue at the greatest end, 2 = a queue at the least end, 0 = the plain queue, -1 = no stream.
+// who names the lane in the one start-up line it prints ("l2dec", "l2pf"), ASCII only.
+int hit_stream_open(void** out, const char* who);
 
 // FNX_L2_DIRECT_LOAD's first half: what the tier will hold, decided before the loader pins a byte of host RAM.
 // model.cpp calls preplan() the moment the L1 residency plan is final and before it sizes the page-locked expert
@@ -276,6 +326,17 @@ struct Ctx {
     std::vector<char*> new_host;        // [NCARD * NL]: drop_host's block for this card's layer (null: its old block stayed)
     std::vector<size_t> new_host_bytes;  // [NCARD * NL]: the bytes of that block, so a row inside it can be measured
 
+    // What a drop handed BACK, as the byte ranges it released. The table guard needs these and nothing else gives
+    // them: the device alias of a block that was cudaFreeHost'ed stays in a card's expert tables, and it sits inside
+    // the one span drawn around the addresses those same tables still name, so "alive" cannot be decided without
+    // being told which ranges are provably gone. Recorded per card and per layer, only for a block this function
+    // really freed, and never cleared - a freed address is never alive again.
+    struct GivenBack {
+        const char* base = nullptr;
+        size_t bytes = 0;
+    };
+    std::vector<GivenBack> freed_spans;
+
     // one answer to one question: is a page-locked block that another context laid down usable from the tier?
     struct Probe {
         bool ran = false;             // the knob asked and the tier is up (otherwise the probe never ran at all)
@@ -295,6 +356,11 @@ struct Ctx {
 };
 
 const Ctx& ctx();
+
+// the same table, writable. at[] is what says where an expert's bytes are, and outside setup() / preplan() only
+// one thing else may move a row: FNX_L2_BANK_MIB's demote and promote (l2_banks.cu), which take a bank's rows out
+// of the arena and bring them back between two windows. Everything else reads.
+Ctx& ctx_mutable();
 
 // takes the requested card, fills it, checks it and prints one line (off: none). Never throws: every refusal leaves
 // the tier off and the run on the old path, because losing the spare card must not stop a server that works without it

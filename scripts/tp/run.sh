@@ -921,6 +921,8 @@ xrt FNX_PF_TIMING "$PF_TIMING"
 # One card talks to nobody: the ring is compiled out of strata-split-1 (engine/src/split/src/engine.cu gates it on
 # NCARD > 1), so a single-card run does not go looking for a collective library at all. A box with no libnccl
 # anywhere then starts, which is the whole point of the one-decoding-card-plus-a-booster placement.
+# An explicit FNX_RCCL_LIB counts as an explicit choice too: going looking for a system libnccl would overwrite it.
+if [ -z "$NCCL_LIB" ] && [ -n "${FNX_RCCL_LIB:-}" ]; then NCCL_LIB="$FNX_RCCL_LIB"; fi
 if [ -z "$NCCL_LIB" ] && [ "$CARDS" != 1 ]; then NCCL_LIB="$(tp_find_nccl || true)"; fi
 if [ -n "$NCCL_LIB" ] && [ -e "$NCCL_LIB" ]; then
     export FNX_RCCL_LIB="$NCCL_LIB"

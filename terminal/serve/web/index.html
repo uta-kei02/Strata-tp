@@ -74,6 +74,15 @@
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
           <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
+          <div class="composer-auto" id="chat-auto-image-row" hidden>
+            <label class="img-check" title="Ask the server whether this turn wants a picture, and draw it on the spare card while the chat keeps answering" data-i18n-title="chat.autoImageTitle">
+              <input type="checkbox" id="chat-auto-image">
+              <span data-i18n="chat.autoImage">Auto image</span></label>
+            <label class="img-check img-check--max" id="chat-auto-image-max-row" title="The most illustrations one long answer may ask for, each drawn where the story asked for it" data-i18n-title="chat.autoImageMaxTitle" hidden>
+              <span data-i18n="chat.autoImageMax">Illustrations</span>
+              <select class="st-input" id="chat-auto-image-max">
+                <option value="1">1</option><option value="2">2</option><option value="4" selected>4</option><option value="6">6</option><option value="8">8</option></select></label>
+          </div>
           <div class="st-composer__bar">
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a text file (or drop it here)" aria-label="Attach a file" data-i18n-label="composer.attachLabel">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
@@ -101,20 +110,82 @@
   <section class="view view--images" id="view-images" role="tabpanel" aria-labelledby="tab-btn-images" hidden>
     <div class="about">
       <form class="st-card img-form" id="img-form">
-        <span class="card-title" id="img-title">Make an image</span>
-        <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"></textarea>
+        <span class="card-title" id="img-title" data-i18n="images.title">Make an image</span>
+        <div class="img-row img-model-row">
+          <span class="st-field img-model-field">
+            <span class="img-model-label" data-i18n="images.model">Model</span>
+            <span class="img-model-name" id="img-model-name">&mdash;</span></span>
+          <button type="button" class="st-btn st-btn--secondary" id="img-browse-btn" data-i18n="images.browse">Browse&hellip;</button>
+          <label class="st-field"><span data-i18n="images.backend">Backend</span>
+            <select class="st-input" id="img-backend">
+              <option value="" data-i18n="images.backendAuto">Automatic</option>
+              <option value="sdxl_python" data-i18n="images.backendSdxl">SDXL (.safetensors)</option>
+              <option value="sd-cli" data-i18n="images.backendGguf">GGUF (sd-cli)</option>
+              <option value="comfy_api" data-i18n="images.backendComfy">ComfyUI (.json)</option>
+              <option value="xmoe_rw_jit" data-i18n="images.backendJit" hidden>Self-evolving JIT (xmoe_rw)</option>
+            </select></label>
+        </div>
+        <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"
+                  data-i18n-placeholder="images.promptPlaceholder"></textarea>
+        <div class="img-row img-words-row">
+          <label class="img-check"><input type="checkbox" id="img-translate" checked>
+            <span data-i18n="images.translate">Turn the words into English tags</span></label>
+          <button type="button" class="st-btn st-btn--secondary" id="img-translate-btn"
+                  data-i18n="images.translateBtn">To English</button>
+        </div>
+        <div class="img-row img-words-row" id="img-encoder-row" hidden>
+          <label class="img-check" title="Off: once the server has learned its own expert for these scenes it draws with that, and the model's own encoder never loads. On: always draw with the model's own encoder, so the same seed can be compared side by side."
+                 data-i18n-title="images.encoderDefaultTitle"><input type="checkbox" id="img-encoder-default">
+            <span data-i18n="images.encoderDefault">Draw with the model's own encoder</span></label>
+        </div>
+        <div class="img-row img-words-row" id="img-progressive-row" hidden>
+          <label class="img-check" title="Off: one picture per chapter, and the self-evolving turn stops learning as soon as it thinks it is done. On: the story keeps distilling while the next chapter is written, and at the end of every chapter all the chapters so far are drawn again with the newest weights - the earlier pictures stay on the page, the newer passes are added under them."
+                 data-i18n-title="images.progressiveTitle"><input type="checkbox" id="img-progressive-toggle">
+            <span data-i18n="images.progressive">Keep learning and redraw every chapter</span></label>
+        </div>
+        <span class="img-words-used" id="img-prompt-used"></span>
+        <label class="st-field"><span data-i18n="images.negative">Negative prompt</span>
+          <textarea class="st-input img-prompt" id="img-negative" rows="2" placeholder="what to leave out"
+                    aria-label="Negative prompt" data-i18n-placeholder="images.negativePlaceholder"></textarea></label>
         <div class="img-row">
-          <label class="st-field">Size
+          <label class="st-field"><span data-i18n="images.size">Size</span>
             <select class="st-input" id="img-size">
               <option>1024x1024</option><option>1536x1024</option><option>1024x1536</option>
+              <option>832x1216</option><option>1216x832</option>
               <option>768x768</option><option>512x512</option></select></label>
-          <label class="st-field">Seed
-            <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"></label>
-          <button type="submit" class="st-btn st-btn--primary" id="img-go">Generate</button>
+          <label class="st-field"><span data-i18n="images.steps">Steps</span>
+            <input class="st-input" id="img-steps" type="number" min="1" max="100" placeholder="server default"></label>
+          <label class="st-field"><span data-i18n="images.cfg">CFG</span>
+            <input class="st-input" id="img-cfg" type="number" min="0" max="20" step="0.5" value="6"
+                   placeholder="server default"></label>
+          <label class="st-field"><span data-i18n="images.seed">Seed</span>
+            <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"
+                   data-i18n-placeholder="images.seedRandom"></label>
+          <button type="submit" class="st-btn st-btn--primary" id="img-go" data-i18n="images.generate">Generate</button>
         </div>
-        <span class="composer-hint" id="img-hint">One image at a time; a chat request waits for it (and the other way round).</span>
+        <span class="composer-hint" id="img-hint" data-i18n="images.hintIdle">One image at a time; a chat request waits for it (and the other way round).</span>
       </form>
       <div class="img-results" id="img-results"></div>
+      <!-- the server-side file browser: it lists folders the server registered, never a path the page typed -->
+      <div class="img-browser" id="img-browser" hidden role="dialog" aria-modal="true" aria-labelledby="img-browser-title">
+        <div class="img-browser__panel">
+          <div class="img-browser__head">
+            <span class="card-title" id="img-browser-title" data-i18n="images.browserTitle">Choose a model</span>
+            <button type="button" class="st-btn st-btn--icon" id="img-browser-close" aria-label="Close"
+                    data-i18n-label="images.browserClose">&#10005;</button>
+          </div>
+          <div class="img-browser__roots" id="img-browser-roots"></div>
+          <div class="img-browser__nav">
+            <button type="button" class="st-btn st-btn--secondary img-browser__up" id="img-browser-up"
+                    data-i18n="images.browserUp">Up one level</button>
+            <nav class="img-browser__crumbs" id="img-browser-crumbs" aria-label="Folders" data-i18n-label="images.browserFolders"></nav>
+          </div>
+          <input class="st-input img-browser__filter" id="img-browser-filter" type="search" placeholder="Filter names&hellip;"
+                 aria-label="Filter names" data-i18n-placeholder="images.browserFilter">
+          <div class="img-browser__list" id="img-browser-list"></div>
+          <span class="composer-hint" id="img-browser-hint"></span>
+        </div>
+      </div>
     </div>
   </section>
 

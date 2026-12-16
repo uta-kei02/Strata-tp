@@ -41,8 +41,8 @@ set(_fnx_hip OFF)
 if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
   set(_fnx_hip ON)
 endif()
-if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR WIN32 OR APPLE))
-  message(STATUS "STRATA_BUILD_SPLIT: needs a Linux CUDA or Linux/Windows HIP build, skipped")
+if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR APPLE))
+  message(STATUS "STRATA_BUILD_SPLIT: needs a CUDA build (Linux, or Windows via the wincompat-ready sources) or a Linux HIP build, skipped")
   return()
 endif()
 # the quant header (block layouts, codebook tables): Strata's include/strata/quant/strata-quant-common.h, the split's only header from the root include/; its dot products are its own
@@ -97,7 +97,8 @@ set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
   ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu
-  ${_sp}/src/dyn_draft.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+  ${_sp}/src/l2_banks.cu
+  ${_sp}/src/dyn_draft.cu ${_sp}/src/tap.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()
@@ -107,10 +108,13 @@ else()
   set(_fnx_lang CUDA)
 endif()
 set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
-                            ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
+                            ${_sp}/src/tap.cpp ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu
     ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu ${_sp}/src/dyn_draft.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
+  # l2_banks.cu is HIP-ready by construction: the driver API sits behind driver_ready(), which is false here, so a
+  # HIP run keeps the plain single-allocation arena and a demote simply refuses with one line.
+  set_source_files_properties(${_sp}/src/l2_banks.cu PROPERTIES LANGUAGE HIP)
 endif()
 # kernels.cu is compiled in nine parts (FNX_KPART), each with its share of the launchers, so the build runs in parallel
 set(_sp_kparts "")
@@ -223,7 +227,9 @@ endif()
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
 if(STRATA_BUILD_TESTS)
   set(_n0 ${_sp_multi_card})
-  foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test)
+  foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test
+          rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test
+          memlock_test l2_bank_pick_test tap_rules_test l2_q2_land_test l2_table_guard_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)

@@ -1,5 +1,12 @@
 # Strata tensor-parallel extension (multi-GPU / mixed-GPU)
 
+> **The cover of Strata-TP is [`README.md`](README.md) / [`README.ja.md`](README.ja.md).**
+> This repository started as a tensor-parallel extension and has grown into one **Transformer Parallel &
+> Read-Write engine**: the asymmetric three-tier runtime over mixed GPUs (L1 / L2 / L3) plus a live
+> Read-Write distillation loop (the bundled `xmoe_rw`) that grows a new expert beside the answer. What
+> follows here is only the engine side - the TP / L2 tier implementation, its switches and its measured
+> history; the RW side lives in [`xmoe_rw/README.md`](xmoe_rw/README.md).
+
 This fork adds **tensor parallelism (TP)** across two or more GPUs, and lets a spare third GPU
 join as an **L2 = expert-only tier**, without changing upstream Strata's default behaviour by a
 single byte. Every added behaviour sits behind a switch that is off by default, so a run that
@@ -590,6 +597,26 @@ does not make Decode faster. The recommendation stands: **run `L2_2Q=0`, and swi
 | Phase 11 (`dyn_draft`) | as above | follows the language as it turns | first swap `29.3 % -> 100.0 %`, `gather_us = 0.43 ms`, every row `verify=ok`, zero recaptures |
 | Hardening (`9a6c44e88`) | 1,431.5 tok/s (recommended `L2_2Q=0`) | **81.28 tok/s / 21.49 ms** | the slot-table audit reads the one row a slot owns, a page-locked row goes back at the size that lent it, a reused read keeps its language; full audit `exempt=0 / new_bad=0`, `bad=0`, Xid 0 |
 
+## What landed after Commit 46 (`xmoe_rw` integration and the RW walk)
+
+`git log` is the timeline; this section only pulls out the progress that touches the RW side, each line
+quoting what that commit message measured. Everything sits behind a switch that is off by default, and
+off is still every byte of the previous behaviour. The cover summary is
+[`README.md`](README.md); the RW implementation detail is [`xmoe_rw/README.md`](xmoe_rw/README.md).
+
+| Commit | Added / fixed | Measured (as recorded in that commit message) |
+|---|---|---|
+| `67115c5a2` | The tier keeps trading while its card is lent out; `L2PROMOTE` and `POST /v1/l2/promote` gained `mode=empty`, a hand-back that remaps the banks without pouring the old weights back | `terminal/serve/test_l2_tier.py` covers both hand-back modes end to end |
+| `9e7acb61a` | Only the draw that stepped the tier down may hand it back (a stranger's promote is refused with one `L2 promote: refused` line); a chapter cycle steps down after its outline and returns `mode=empty` the moment its picture is out | 33 tests added to `serve/test_images_chapter_jit.py`; the whole serve suite **3229 PASS** (24 skipped) on CPU, no CUDA device, the running server untouched |
+| `ba780a1d2` | The tier names the experts it just fired (`warm_experts`, `JIT_WARM_CAP 16`), so a fork can start warm instead of cold | `warm_experts` / `fired_experts` are accepted as request-only keys, never configuration |
+| `3e77df812` | Xid 13, step one - the drop kills the alias it freed; both 2080 Ti were reading one dead UVA | CPU desk test 10 sections, `-Wall -Wextra` with no warnings, `healed_total = 21` / `unnameable_total = 0`, and `cuobjdump --dump-resource-usage -arch sm_75` **byte-identical** to `ba780a1d2` |
+| `9a0d0e955` | Xid 13, step two - 2Q stands down while the arena is out, the card streams are joined before a page-locked pair is written to nullptr, and an L1 seat whose copy was skipped is never published | `cuobjdump` still 7516 lines, **0 diff lines** across every `k_moe_*` / gemv / gemm; only the four guarded kernels moved, and only registers (`k_dmz_commit` 25 -> 26, `k_dmz_commit_tail` 24 -> 28; `k_cache_copy` 34 and `k_cache_copy_tail` 42 unchanged). Three serve modules 94 tests OK; ten loops plus the full 8002 run finished with no Xid and no NVRM line |
+| `5d350a5ad` | Xid 13, step three - a released pick handed its stage frame back twice (a ghost stayed on `g.pend`), and `take_land()` compared a free-list position against a row cap (22,307 `no_land` answers in 3,000 rounds) | the host-only walk of the policy failed 3 times (exit 3) before the fix and prints ok after it; `l2_table_guard_test`, `l2_bank_pick_test` and `expert_residency_test` pass with 0 failures; `cuobjdump` **0 differing lines of 7516**; `FNX_L2_2Q=1` over ten loops and the full 8002 run finish with no Xid and no NVRM error |
+| `83bfaeeb7` | `progressive_rerender` - six knobs resolved through three faces (config / env / API), the two worker commands `rerender_chapters` and `post_chapter_evolve`, and a shipped picture that is always `teacher_blend 0.0` | a walking story logged `frames total = 18` (4 originals, 14 revisions), every re-draw at `teacher_blend 0.0` on the single fork `F00002`, and **every** tier hand-back in the ledger `mode="empty"`; `test_web_inline_pictures` 33 tests OK, including a node run of the real `app.js` |
+| `fd8c55dff` | A re-draw is only ever asked while the tier is down (the lease order had handed revisions a 5070 with 132 MiB free, which answered `OutOfMemoryError`) | six-module serve suite **208 OK** (1 skipped) in 69.458 s, five balanced demote / promote pairs for a four-chapter walk |
+| `2e852d341` | One reader for a slot name (the engine's `"L0/E86"` against a pin's `"[0, 86]"`); each chapter is re-aimed at the eight pinned seats, and a graduation no longer ends the walk | `tests/test_progressive_pin_slot_rewrite` 11 OK; the 17-module related suite **264 OK** in 213.242 s (CPU) |
+| `94c1cdbe9` | `xmoe_rw` bundled by `git subtree`, so engine / serve / RW / installer live in one monorepo | the serve layer talks to it over one NDJSON pipe, so this server never imports `torch` |
+
 ## Reading the diagnostics
 
 The 2Q periodic line (`engine/src/split/src/l2_offload.cu:488-491`):
@@ -752,6 +779,8 @@ tracked by git** (`.gitignore`). They are absent from a fresh tree, so the build
 - `engine/src/tpopt/` - the wait guard (`WaitGuard`) and peer synchronization
 - `engine/src/split/src/hip/rccl_dl.hpp` - dlopen candidates reduced to generic names (a local NCCL comes from `FNX_RCCL_LIB`)
 - `terminal/serve/server.py` and `terminal/tools/dyn_draft_meta.py` - write the vocabulary classification from the tokenizer once (`FNX_DYN_DRAFT` = 0 leaves the environment alone)
+- `terminal/serve/images.py` - the RW side of request resolution (the three faces of `xmoe_rw_*` keys and `XMOE_RW_*` variables, `xmoe_rw_dir` = `auto` resolving the bundled `<repo>/xmoe_rw`, the L2 step down and the `mode=empty` hand-back, the chapter cycle's progressive re-draw and revision billing)
+- `terminal/serve/web/` - the image-settings toggles (progressive re-render among them, ten locales); `xmoe_rw/` ships by `git subtree`, so nothing has to be cloned twice
 - Checks: `tools/check --only docs` (relative links inside the repository) plus the bundled source guard and shutdown-protocol checks
 
 ## Operational rules

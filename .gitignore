@@ -139,3 +139,6 @@ node_modules/
 /strata-tp.conf
 /.venv-tp/
 /dyn_draft_meta-*.bin
+
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/

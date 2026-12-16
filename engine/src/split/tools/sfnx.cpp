@@ -3,7 +3,7 @@
 //
 //   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--conversation-cache-slots K] [--batch SLOTS]
-//        [--l2-gpu N] [--l2-gib G] [--l2-reserve-gib G] [--l2-fill-mib M] [--l2-selftest 0|1]
+//        [--l2-gpu N] [--l2-gib G] [--l2-reserve-gib G] [--l2-fill-mib M] [--l2-selftest 0|1] [--l2-bank-mib M]
 //
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
 // <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified a window at a time),
@@ -45,8 +45,11 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/l2_banks.hpp"
+#include "../src/l2_offload.hpp"
 #include "../src/l2_sim_trace.hpp"
 #include "../src/session.hpp"
+#include "../src/tap.hpp"
 #include "sfnx_input.hpp"
 
 namespace {
@@ -62,6 +65,112 @@ void say(const std::string& line) {
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+}
+
+// How many fired rows a tap line names for the warm fork policy (FNX_TAP_WARM, default 16; 0 names none). Asking
+// must never cost a turn its tap, so a garbage value answers with the default rather than throwing on the way out.
+int warm_k() {
+    long long k = 16;
+    try {
+        k = fnx::env_int("FNX_TAP_WARM", 16);
+    } catch (const std::exception&) {
+        k = 16;
+    }
+    if (k <= 0) return 0;
+    return k > 4096 ? 4096 : (int) k;   // one word on a line, so a huge K is a mistake, not a plan
+}
+
+// L2STATUS / L2DEMOTE / L2PROMOTE (src/l2_banks.hpp): the spare card's expert tier, as banks the LLM keeps while a
+// program borrows the card. key=value after the command, so the front end can ask for MiB without knowing the layout.
+long long l2_kv(const std::string& line, const char* key, long long dflt) {
+    const std::string k = std::string(key) + "=";
+    for (size_t p = line.find(' '); p != std::string::npos;) {
+        const size_t q = line.find(' ', p + 1);
+        const std::string tok = line.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+        if (tok.rfind(k, 0) == 0) {
+            const std::string v = tok.substr(k.size());
+            if (v.empty() || v == "none" || v == "null") return dflt;
+            try {
+                return std::stoll(v);
+            } catch (...) {
+                return -1;   // garbage: the caller refuses rather than guessing
+            }
+        }
+        if (q == std::string::npos) break;
+        p = q;
+    }
+    return dflt;
+}
+
+std::string l2_num(const char* k, long long v) { return " " + std::string(k) + "=" + std::to_string(v); }
+
+// The same key=value reader for a word rather than a number: L2PROMOTE's mode=. An absent key answers `dflt`, so a
+// front end that never learned the word sends exactly the line it has always sent.
+std::string l2_word(const std::string& line, const char* key, const char* dflt) {
+    const std::string k = std::string(key) + "=";
+    for (size_t p = line.find(' '); p != std::string::npos;) {
+        const size_t q = line.find(' ', p + 1);
+        const std::string tok = line.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+        if (tok.rfind(k, 0) == 0) {
+            std::string v = tok.substr(k.size());
+            for (char& ch : v)
+                if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
+            if (v.empty() || v == "none" || v == "null") return dflt;
+            return v;
+        }
+        if (q == std::string::npos) break;
+        p = q;
+    }
+    return dflt;
+}
+
+// the tier's fields, with no leading command and no `ok=` of its own. Both lines are built from this one, so a
+// field added here can never land in the wrong place on either of them.
+std::string l2_status_fields(const fnx::l2::banks::Status& st) {
+    std::string s;
+    s += l2_num("enabled", st.enabled ? 1 : 0);
+    s += " state=" + st.state;
+    s += l2_num("tier_gpu", st.dev);
+    s += l2_num("tier_free_mib", st.tier_free_mib);
+    s += l2_num("bank_mib", st.bank_mib);
+    s += l2_num("banks_total", st.banks_total);
+    s += l2_num("banks_active", st.banks_active);
+    s += l2_num("banks_demoted", st.banks_demoted);
+    s += l2_num("l2_pf_active", st.l2_pf_active ? 1 : 0);
+    s += l2_num("demoted_experts", st.demoted_experts);
+    s += l2_num("freed_bytes", (long long) st.freed_vram_bytes);
+    s += l2_num("ram_bytes", (long long) st.ram_delta_bytes);
+    // The seats a hand-back left: mapped arena memory that owns nobody, and the rows still answering from L3. A
+    // caller that promoted in "empty" mode reads these to see the tier being filled by its own scoring instead of
+    // by a bulk copy, and the front end's status line carries them without knowing the layout.
+    s += l2_num("free_mib", st.free_mib);
+    s += l2_num("free_slots", st.free_slots);
+    s += l2_num("park_rows", st.park_rows);
+    s += l2_num("last_demote_ms", (long long) st.last_demote_ms);
+    s += l2_num("last_promote_ms", (long long) st.last_promote_ms);
+    return s;
+}
+
+// the tier as it stands, one line. `ok` is 1 because the question was answered; an unbanked arena answers too.
+std::string l2_status_line() {
+    return "L2 ok=1" + l2_status_fields(fnx::l2::banks::status());
+}
+
+// what a demote or a promote did, with the tier's state after it on the same line (one read answers both)
+std::string l2_outcome_line(const fnx::l2::banks::Outcome& o) {
+    std::string s = std::string("L2 ok=") + (o.ok ? "1" : "0");
+    s += l2_num("met", o.met_target ? 1 : 0);
+    s += l2_num("banks", o.banks);
+    s += l2_num("experts", o.experts);
+    s += l2_num("freed_mib", o.freed_mib);
+    s += l2_num("ram_mib", o.ram_mib);
+    s += l2_num("pf_bypassed", o.pf_bypassed ? 1 : 0);
+    s += l2_num("free_before_mib", o.free_before_mib);
+    s += l2_num("free_after_mib", o.free_after_mib);
+    s += l2_num("take_ms", (long long) o.took_ms);
+    s += l2_status_fields(fnx::l2::banks::status());   // state=... onwards; the ok= is already there
+    if (!o.why.empty()) s += " why=" + o.why;
+    return s;
 }
 
 struct Args {
@@ -115,6 +224,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--l2-gib") envarg("FNX_L2_GIB");
         else if (k == "--l2-reserve-gib") envarg("FNX_L2_RESERVE_GIB");
         else if (k == "--l2-fill-mib") envarg("FNX_L2_FILL_MIB");
+        else if (k == "--l2-bank-mib") envarg("FNX_L2_BANK_MIB");   // the tier as banks: L2DEMOTE / L2PROMOTE (src/l2_banks.hpp)
         else if (k == "--l2-selftest") envarg("FNX_L2_SELFTEST");
         else if (k == "--vision") a.vision = true;
         else throw std::runtime_error("unknown argument " + k);
@@ -142,6 +252,11 @@ struct GenReq {
     fnx::ReadHints hints;
     std::vector<int> ids;
     std::vector<float> img_rows;   // every image's rows, in prompt order (hints.images point into it)
+    // tap=<dir> (src/tap.hpp): this request's own hidden states, off unless the line names a directory. cold= how
+    // many (layer, expert) pairs the reply names, taplayer= which layer's FFN input the rows come from.
+    std::string tap;
+    int taplayer = -1;
+    int cold = 8;
     GenReq() = default;
     GenReq(GenReq&&) = default;   // a vector's move keeps its buffer, so hints.images stay valid
     GenReq& operator=(GenReq&&) = default;
@@ -307,6 +422,19 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             if (said.insert(k).second)
                 std::fprintf(stderr, "sfnx: %s= (Strata's per-request engine tuning or control vector) has nothing to set in sfnx: "
                                      "such requests go on without it\n", k.c_str());
+        }
+        // tap=<dir>: the prefill booster's tap. A directory on a line is one word, so a space in it is the caller's
+        // mistake rather than a request to split it; taplayer= and cold= only ever mean something next to a tap=.
+        else if (k == "tap") {
+            if (!fnx::tap::dir_ok(v)) throw std::runtime_error(cmd + ": tap=" + v + " is not one word of a path");
+            r.tap = v;
+        } else if (k == "taplayer") {
+            r.taplayer = field_int(cmd, k, v);
+            if (r.taplayer < 0 || r.taplayer >= fnx::NL)
+                throw std::runtime_error(cmd + ": taplayer=" + v + " is not a layer of this model (0.." + std::to_string(fnx::NL - 1) + ")");
+        } else if (k == "cold") {
+            r.cold = field_int(cmd, k, v);
+            if (r.cold < 0) throw std::runtime_error(cmd + ": cold=" + v + " is not a count");
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
     }
@@ -720,7 +848,7 @@ struct Server {
             // between two windows (this loop: upkeep, request polling, page rooms, finishing slots)
             static const bool wstats = fnx::env_flag("FNX_BATCH_STATS");
             static std::chrono::steady_clock::time_point t_prev_end{};
-            static double acc_out = 0, acc_win = 0, acc_ver = 0, acc_dr = 0, acc_say = 0;
+            static double acc_out = 0, acc_win = 0, acc_ver = 0, acc_dr = 0;
             static int nwin = 0;
             const auto tw0 = std::chrono::steady_clock::now();
             if (wstats && t_prev_end.time_since_epoch().count() != 0) {
@@ -739,7 +867,7 @@ struct Server {
                 if (++nwin == 100) {
                     std::fprintf(stderr, "fnx: window cycle (100 windows, means in ms): between windows %.1f, window() %.1f = verify_rows %.1f + draft_next %.1f + the rest %.1f\n", acc_out / nwin,
                                  acc_win / nwin, acc_ver / nwin, acc_dr / nwin, (acc_win - acc_ver - acc_dr) / nwin);
-                    acc_out = acc_win = acc_ver = acc_dr = acc_say = 0;
+                    acc_out = acc_win = acc_ver = acc_dr = 0;
                     nwin = 0;
                 }
             }
@@ -831,6 +959,111 @@ struct Server {
         say(buf);
     }
 
+    // tap=<dir> (src/tap.hpp): the rows one request pushed through a late layer, while it is still being answered.
+    // Every request that names no directory never reaches past the first line of this: no buffer, no copy, no file,
+    // no line. A tap that cannot be armed says so once on stderr and the request goes on without it - the tap is a
+    // favour the engine grants, never a reason for a reply to fail.
+    struct TapTurn {
+        bool on = false;
+        explicit TapTurn(const GenReq& r) {
+            if (r.tap.empty()) return;
+            std::string err;
+            fnx::tap::arm(r.tap, r.cold, r.taplayer >= 0 ? r.taplayer : fnx::NL - 2, fnx::N, err);
+            if (!fnx::tap::armed()) {
+                std::fprintf(stderr, "sfnx: tap=%s: %s: this request runs without it\n", r.tap.c_str(), err.c_str());
+                return;
+            }
+            on = true;
+        }
+        ~TapTurn() {
+            if (on) fnx::tap::disarm();
+        }
+    };
+
+    // Is entry i one of the rows a bank lease still answers from L3? Read out of the lease's published bitmap
+    // (l2_banks.hpp: parked_words / parked_bits, acquire order): no lease taken, nothing waited for, and every bit
+    // is 0 on a run that never demoted. Such a row keeps its arena offset, yet no card can read it in place until a
+    // promote lifts it back, so the arena must not offer it as a fork seat that is warm.
+    static bool parked_row(size_t i) {
+        const int words = fnx::l2::banks::parked_words();
+        if (words <= 0) return false;
+        const std::atomic<unsigned long long>* bits = fnx::l2::banks::parked_bits();
+        if (bits == nullptr) return false;
+        const size_t w = i >> 6;
+        if (w >= (size_t) words) return false;
+        return ((bits[w].load(std::memory_order_acquire) >> (i & 63)) & 1ULL) != 0;
+    }
+
+    // Who can run this expert between two windows, as one word: "L2" the spare card's arena, "L1" a first-tier
+    // card's own slot, "" nobody right now. Every table read here is a published snapshot the LLM's own paths read
+    // too - the arena's offsets, the lease's parked bitmap, the model's residency table - so asking takes a couple
+    // of loads and no lock, and answers nothing about the cards the engine has never placed. An expert the model
+    // never loaded (resident[l][x] == 0) is left nameless: a fork on a slot this run cannot run is worse than no
+    // fork at all, so it drops out of the warm list instead of reaching a worker as an unreachable seat.
+    const char* expert_tier(int l, int x) const {
+        const size_t i = (size_t) l * (size_t) fnx::NEXP + (size_t) x;
+        const fnx::l2::Ctx& c = fnx::l2::ctx();
+        if (c.ok && i < (size_t) c.at.size() && c.at[i] >= 0 && !parked_row(i)) return "L2";
+        if (m.resident.empty()) return "L1";   // no table built: every routed expert sits in a card's own slot
+        if (l >= 0 && l < (int) m.resident.size() && x >= 0 && x < (int) m.resident[l].size())
+            return m.resident[l][x] ? "L1" : "";
+        return "";
+    }
+
+    // h_pre, the coldest slots and the warmest runnable ones, said the moment the prompt has been read: whoever
+    // grows an adapter out of these rows (xmoe_rw's cold-slot clone) starts on them while the reply is still being
+    // thought, and its warm fork policy (l2_fork_pool) books the seats the prompt actually fired on - so both leave
+    // together, before a single token of the answer exists. warm is read-only: the tally is looked at and never
+    // flushed, the arena offsets and residency table are only read, and the tier's own refill may move a row to
+    // another tier between this line and the fork. Right after a promote in "empty" mode the parked rows are still
+    // answering from L3, so a row that fired can be nameless here; the next window's list holds it again.
+    void tap_pre(const GenReq& r) {
+        if (r.tap.empty() || !fnx::tap::armed()) return;
+        int rows = 0;
+        std::string err, path;
+        std::vector<unsigned> tally;
+        try {
+            path = fnx::tap::flush_pre(r.seq, rows, err);
+            if (rows > 0) tally = e.route_snapshot();   // looked at, never flushed or re-laid: another turn has the cards
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "sfnx: tap=%s: h_pre: %s\n", r.tap.c_str(), ex.what());
+            return;
+        }
+        if (rows <= 0) {
+            if (!err.empty()) std::fprintf(stderr, "sfnx: tap=%s: h_pre: %s\n", r.tap.c_str(), err.c_str());
+            return;   // a prompt that reused its whole cache has no new rows to give
+        }
+        // hottest first, and only rows some tier can run: the pool's own rank drops fire_count 0 and any other tier,
+        // so a tall tally with no L2/L1 answer says nothing here rather than sending a worker chasing cold slots
+        const auto hot = fnx::tap::pick_warm(tally, fnx::NL, fnx::NEXP, warm_k(),
+                                             [this](int l, int x) { return expert_tier(l, x); });
+        say("TAP " + std::to_string(r.seq) + " pre=" + path + " pre_rows=" + std::to_string(rows) + " dim=" +
+            std::to_string(fnx::tap::dim()) + " layer=" + std::to_string(fnx::tap::layer()) + " cold=" +
+            fnx::tap::cold_csv(fnx::tap::pick_cold(tally, fnx::NL, fnx::NEXP, r.cold)) + " warm=" +
+            fnx::tap::warm_csv(hot));
+    }
+
+    // h_post: the newest row of the window that ended this turn - the head mixer's read, the buffer dd("result_norm")
+    // dumps (engine.cu:1663). A speculative window's last row sits one draft past its last accepted token at worst;
+    // this is a teacher signal for a growing adapter, not a token, so the reply the user reads is untouched either way.
+    void tap_post(const GenReq& r) {
+        if (r.tap.empty() || !fnx::tap::armed()) return;
+        try {
+            const int dim = fnx::tap::dim();
+            const std::vector<float> h = e.last_hidden();
+            if (h.empty() || dim <= 0) return;
+            std::string err;
+            const std::string path = fnx::tap::flush_post(r.seq, h.data(), (int) (h.size() / (size_t) dim), err);
+            if (path.empty()) {
+                if (!err.empty()) std::fprintf(stderr, "sfnx: tap=%s: h_post: %s\n", r.tap.c_str(), err.c_str());
+                return;
+            }
+            say("TAP " + std::to_string(r.seq) + " post=" + path + " rows=1 dim=" + std::to_string(dim));
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "sfnx: tap=%s: h_post: %s\n", r.tap.c_str(), ex.what());
+        }
+    }
+
     // a prompt read the engine had no room for (fnx::Refused): ERR for the request, and no DONE (the front end reads
     // an ERR as the request's end). The message never starts "BGEN:", which the front end takes for a refused slot with
     // nothing read and sends again; this lane holds what was read, and the next request on it reuses that or parks it
@@ -875,6 +1108,7 @@ struct Server {
             return;
         }
         fnx::GenStats st;
+        TapTurn tap(r);   // tap=<dir>: armed before the read, off again on every way out of here
         try {
             reading = slot;
             e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
@@ -903,6 +1137,8 @@ struct Server {
             return;
         }
         say("RESUME " + std::to_string(st.reused));
+        // the prompt's rows are on disk and named before the first token of the reply: the reader of them starts now
+        tap_pre(r);
         // the reply's pages beyond what was made room for: idle lanes parked as it needs them (nothing else decodes)
         struct PoolShort {
             fnx::Engine& e;
@@ -910,6 +1146,7 @@ struct Server {
         } pool_short{e};
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
+        if (st.generated > 0) tap_post(r);   // the turn's last hidden state, before the tap lets go of it
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
@@ -962,6 +1199,7 @@ struct Server {
             decode_step();
         }
         fnx::GenStats st;
+        TapTurn tap(r);   // tap=<dir>: armed before the read, off again on every way out of here
         try {
             reading = i;
             e.set_pass_rows(any_decoding() ? 8192 : 0);
@@ -985,6 +1223,8 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
+        // the prompt's rows are on disk and named while this slot's reply is only just starting
+        tap_pre(r);
         // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
         const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
@@ -1001,6 +1241,7 @@ struct Server {
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
+        tap_post(r);   // the lane-alone window is the newest thing the head mixer read: h_post comes from it
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
@@ -1039,6 +1280,36 @@ struct Server {
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
+            // the tier's banks. These land between windows (the reader thread only queues), so no window is ever
+            // cut in half, and the LLM's own commands are untouched by them.
+            if (cmd == "L2STATUS" || cmd == "L2DEMOTE" || cmd == "L2PROMOTE") {
+                try {
+                    if (cmd == "L2STATUS") {
+                        say(l2_status_line());
+                    } else if (cmd == "L2DEMOTE") {
+                        const long long target = l2_kv(line, "target_free_mib", 0), release = l2_kv(line, "release_mib", 0);
+                        if (target < 0 || release < 0) say("ERR L2DEMOTE: a negative MiB is not a room to make");
+                        else say(l2_outcome_line(fnx::l2::banks::demote(m, target, release,
+                                                                       l2_kv(line, "all", 0) != 0, l2_kv(line, "allow_pf_bypass", 1) != 0)));
+                    } else {
+                        const long long restore = l2_kv(line, "restore_mib", 0);
+                        const std::string mode = l2_word(line, "mode", "restore");
+                        if (restore < 0) say("ERR L2PROMOTE: a negative MiB is not a room to take");
+                        else if (mode != "restore" && mode != "empty")
+                            say("ERR L2PROMOTE: mode must be empty or restore (got '" + mode + "')");
+                        else {
+                            // The word goes back on the same line the outcome came on: a caller that asked for
+                            // seats and got them can tell that from a tier that silently restored, and an unbanked
+                            // arena answers with the word it was given rather than a guess of its own.
+                            say(l2_outcome_line(fnx::l2::banks::promote(m, restore, l2_kv(line, "all", 1) != 0,
+                                                                        mode == "empty")) + " mode=" + mode);
+                        }
+                    }
+                } catch (const std::exception& ex) {
+                    say("ERR " + cmd + std::string(": ") + ex.what());
+                }
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1220,8 +1491,12 @@ int main(int argc, char** argv) {
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
             " conversation_cache_slots=" + std::to_string(a.cache_slots) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
-        say("READY " + std::to_string(a.max_ctx) + " stop");
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
+            // only when the arena really is banks: its absence tells the front end this build cannot demote
+            (fnx::l2::banks::enabled() ? " l2_banks=" + std::to_string(fnx::l2::banks::status().banks_total) : ""));
+        // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
+        // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
+        say("READY " + std::to_string(a.max_ctx) + " stop tap");
         std::thread reader([&] { in.run(); });
         reader.detach();
         try {

@@ -1911,9 +1911,18 @@ __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const
         const int slot = (int) (packed >> 16);
         const int target_slot = (slot > 0) ? slot : ec.slot_of[g];
         if (target_slot < ec.s0[p]) continue;
+        // FNX_L2_DROP_HOST: the plan checked this expert's page-locked pair (moe.cuh:112) an entire window ago, and
+        // a committed trade rewrites that pair on the tier's own stream while this copy runs on a card's. So the
+        // pair the plan saw can be gone by the time a thread here reads it. Take both numbers once, and let an
+        // expert whose pair went away fall through exactly as the plan left it - the tier answers it, which is the
+        // same answer. Reading what a trade had already handed back is what put both 2080 Ti at one address under
+        // Xid 13 "Out Of Range Address", and a null is the other half of the same fault.
+        const char* hgu = ec.host_gu[g];
+        const char* hdn = ec.host_dn[g];
+        if (hgu == nullptr || hdn == nullptr) continue;
         char* at = ec.pool[p] + (size_t) (target_slot - ec.s0[p]) * ec.slot_bytes[p];
-        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
-        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(hgu)[o];
+        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(hdn)[o - ug];
     }
 }
 }  // namespace
@@ -1941,6 +1950,12 @@ __global__ void __launch_bounds__(32) k_dmz_commit(ExpertCache ec, int p, const 
         const int g = (int) (packed & 0xffffu);
         const int slot = (int) (packed >> 16);
         if (slot >= ec.s0[p]) {
+            // The copy in front of this kernel skipped every expert whose page-locked pair had gone, and the decode
+            // GEMM reads the published pointer with no null test at all (moe_w.cuh:9). So a slot nobody filled must
+            // stay unpublished: leave the expert answering where it answered before. The seat keeps the plan's
+            // claim (-2) until the next arena lend or re-lay hands the range back, which is a hole in first-tier
+            // room, not a wrong answer - and a wrong answer is cheaper than a warp faulting at one address.
+            if (ec.host_gu[g] == nullptr || ec.host_dn[g] == nullptr) continue;
             ec.owner[slot] = g;
             ec.slot_of[g] = slot;
             char* at = ec.pool[p] + (size_t) (slot - ec.s0[p]) * ec.slot_bytes[p];
@@ -1979,9 +1994,15 @@ __global__ void __launch_bounds__(256) k_cache_copy_tail(ExpertCache ec, const i
             const int slot = (int) (packed >> 16);
             const int target_slot = (slot > 0) ? slot : ec.slot_of[g];
             if (target_slot < ec.s0[p]) continue;
+            // The head copy above's guard, for the deferred half: this grid runs beside the head on b.st_tail
+            // (engine.cu:1671-1681), so it is the reader a trade in the window's own boundary races with most
+            // often. Same one read, same skip, same reason.
+            const char* hgu = ec.host_gu[g];
+            const char* hdn = ec.host_dn[g];
+            if (hgu == nullptr || hdn == nullptr) continue;
             char* at = ec.pool[p] + (size_t) (target_slot - ec.s0[p]) * ec.slot_bytes[p];
-            if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
-            else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+            if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(hgu)[o];
+            else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(hdn)[o - ug];
         }
     }
 }
@@ -1998,6 +2019,9 @@ __global__ void __launch_bounds__(32) k_dmz_commit_tail(ExpertCache ec, const in
             const int g = (int) (packed & 0xffffu);
             const int slot = (int) (packed >> 16);
             if (slot >= ec.s0[p]) {
+                // Same refusal as k_dmz_commit above: this is the publish that follows the deferred copy grid, so a
+                // pair lost between the plan and this launch must not make an unfilled slot visible to a router.
+                if (ec.host_gu[g] == nullptr || ec.host_dn[g] == nullptr) continue;
                 ec.owner[slot] = g;
                 ec.slot_of[g] = slot;
                 char* at = ec.pool[p] + (size_t) (slot - ec.s0[p]) * ec.slot_bytes[p];

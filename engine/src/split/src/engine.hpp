@@ -147,6 +147,13 @@ public:
     std::vector<long> free_vram_mib() const;   // per card
     // with FNX_ROUTE_COUNT=1: how often each expert was picked, [decode | prompt][NL][NEXP] (empty when off)
     std::vector<unsigned> route_counts() const;
+    // the same tally with no side effect at all: no feed flush, no dry-run, no re-lay of the tier. route_counts() is a
+    // pass boundary's (engine.cu:1237); a reply mid-turn may only look (tap=<dir>, src/tap.hpp names it for that).
+    std::vector<unsigned> route_snapshot() const;
+    // How many rows the head mixer last read (0 until a window has run), and those rows themselves: the f32 buffer
+    // dd("result_norm") dumps, one reply's newest hidden state per turn (tap=<dir>'s h_post).
+    int head_rows() const { return head_rows_; }
+    std::vector<float> last_hidden() const;
     // FNX_PREFETCH_PROBE: distinct experts picked, guessed by the layer before's router, both, and layer-windows
     std::vector<unsigned long long> probe_counts() const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
@@ -293,6 +300,7 @@ private:
     void on_cards(const std::function<void(int)>& f);
     std::vector<int> history_;   // every token so far (the PLE n-grams read the two before)
     std::vector<int> pending_;   // the last verify's tokens, until its commit
+    int head_rows_ = 0;   // the rows of the window whose head mixer wrote cb_[0]->mixed last (set once per enqueue)
     struct Pinned {              // per-window host copies, page-locked
         float* R0;
         float* mtp_emb;
