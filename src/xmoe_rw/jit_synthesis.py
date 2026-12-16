@@ -4441,6 +4441,10 @@ class JitSynthesisSession:
         self._progressive_fork_id = ""
         self._progressive_pinned = False
         self._progressive_scenes: list[dict[str, Any]] = []
+        #: what a chapter's own ``cold_experts`` asked for versus the pinned set,
+        #: so the row can say out loud that the request was re-aimed (and never
+        #: quietly trains a different eight experts than the bank was taught on).
+        self._progressive_slot_rewrite: dict[str, Any] = {}
         self._post_chapter_row: dict[str, Any] = {}
         #: the Adam and guard the after-chapters walk owns across its chunks, kept
         #: beside the other two so :meth:`_retire_to_host` finds and releases them.
@@ -4757,6 +4761,42 @@ class JitSynthesisSession:
             return {}
         return raw
 
+    @staticmethod
+    def _pin_slot_key(raw: Any) -> str:
+        """One canonical ``L<layer>/E<expert>`` name, or "" when it cannot be read.
+
+        The same slot reaches a chapter cycle in two spellings: the engine names
+        what it fired as ``L0/E86``, while a pin or a hand-written config carries
+        ``[0, 86]``.  Comparing those as strings said "different sets" and let the
+        request's own names through to a bank cloned for the pin, which is the
+        ``ColdCloneError: slot L0/E86 is not cloned by this bank`` that killed
+        chapters two, three and four of the 19:41 box.  One reader, one spelling.
+        """
+        try:
+            return ColdSlot.from_any(raw).key
+        except (ColdCloneError, TypeError, ValueError):
+            return ""
+
+    def _pin_slot_keys(self, rows: Any) -> list[str]:
+        """Canonical, de-duplicated slot names from any spelling of any length.
+
+        An entry nothing can read is dropped with a note: a pin that names one
+        impossible expert still keeps the seven it can, rather than losing the
+        fixed set -- and with it the fork -- for the whole story.
+        """
+        keys: list[str] = []
+        seen: set[str] = set()
+        for entry in list(rows or ()):
+            key = self._pin_slot_key(entry)
+            if not key:
+                self._note(f"progressive pin: {entry!r} is not a cold slot, dropping it")
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+        return keys
+
     def _apply_progressive_pin(self) -> "dict[str, Any]":
         """Restore the pinned slot set, fork and scenes before the bank opens.
 
@@ -4789,11 +4829,7 @@ class JitSynthesisSession:
             row["fork_id"] = fork_id
         slots = raw.get("cold_experts")
         if isinstance(slots, list):
-            pinned = [
-                str(entry).strip()
-                for entry in slots
-                if str(entry or "").strip()
-            ]
+            pinned = self._pin_slot_keys(slots)
             if pinned:
                 self.config.cold_experts = tuple(pinned)
                 self._progressive_pinned = True
@@ -4824,13 +4860,9 @@ class JitSynthesisSession:
         if path is None:
             row["reason"] = "no rw_state_dir to pin into"
             return row
-        slots = [str(key).strip() for key in (self.train_keys or ()) if str(key or "").strip()]
+        slots = self._pin_slot_keys(self.train_keys)
         if not slots:
-            slots = [
-                str(key).strip()
-                for key in (tuple(self.config.cold_experts or ()))
-                if str(key or "").strip()
-            ]
+            slots = self._pin_slot_keys(tuple(self.config.cold_experts or ()))
         pinned = str(self._progressive_fork_id or "")
         if pinned and pinned != str(self.fork_id or "") and self._pool_ready():
             if self.pool.get(pinned) is None:
@@ -4912,6 +4944,44 @@ class JitSynthesisSession:
             else f"fork {fork_id} carries no weights to resume"
         )
         return row
+
+    def _aim_cold_experts_at_pin(self, cold_experts: Any) -> "list[Any] | Any":
+        """Re-aim a chapter's own fired experts at the pinned slot set, or change nothing.
+
+        Pinning the bank is only half of a fixed walk.  Every chapter hands over
+        the experts its own prefill happened to fire, and a standing worker hands
+        those straight to ``bank.slots_for`` -- which knows exactly the eight clones
+        the pin named and answers "slot L0/E86 is not cloned by this bank" for the
+        nine the engine fired tonight.  The 19:41 box lost chapters two, three and
+        four that way, and with them every re-draw.  Asked before the train slots
+        are resolved, this covers ``pre_evolve``, ``finalize_and_render``, a fresh
+        ``oneshot``, ``rerender_chapters`` and the after-chapters walk alike,
+        because all five resolve their slots here.
+
+        A walk that is not progressive, a session nobody pinned, and a chapter that
+        asked for the pinned set anyway are all untouched, byte for byte.
+        """
+        if not (self.progressive and self._progressive_pinned):
+            return cold_experts
+        pinned = self._pin_slot_keys(tuple(self.config.cold_experts or ()))
+        if not pinned:
+            return cold_experts
+        asked = self._pin_slot_keys(list(cold_experts or ()))
+        if not asked or asked == pinned:
+            return cold_experts
+        self._progressive_slot_rewrite = {
+            "asked": asked,
+            "used": pinned,
+            "reason": "progressive mode keeps one slot set from the first chapter "
+                      "to the last re-draw",
+        }
+        self._note(
+            "progressive mode: this chapter fired %s; the walk keeps its pinned "
+            "slots %s, so the trained bank and fork stay intact"
+            % (", ".join(asked[:3]) + ("" if len(asked) <= 3 else ", ..."),
+               ", ".join(pinned[:3]) + ("" if len(pinned) <= 3 else ", ..."))
+        )
+        return list(pinned)
 
     def progressive_scenes(self) -> "list[dict[str, Any]]":
         """Every chapter this run can draw again, oldest first.
@@ -5293,6 +5363,7 @@ class JitSynthesisSession:
             "fork_id": str(self.fork_id or ""),
             "cold_slot_keys": [str(key) for key in (self.train_keys or ())],
             "retargeted": bool(self._bank_retargeted),
+            "request_slot_rewrite": dict(self._progressive_slot_rewrite),
             "scenes": len(self._progressive_scenes),
             "scene_tags": [
                 str(scene.get("tag") or "") for scene in self._progressive_scenes
@@ -6569,7 +6640,10 @@ class JitSynthesisSession:
             remembered = self._host(batched)
             self.tap_provenance = provenance
             self.prompt = str(user_prompt or "")
-            self.train_slots = self.bank.slots_for(cold_experts)
+            # A pinned walk re-aims the chapter here, before a single slot name is
+            # resolved: the bank knows the eight clones it was taught on, and the
+            # experts tonight's prefill fired are somebody else's lesson.
+            self.train_slots = self.bank.slots_for(self._aim_cold_experts_at_pin(cold_experts))
             self.train_keys = [self.bank.slots[i].key for i in self.train_slots]
             # The fired experts are a *reference*, never a copy: reading their
             # shape and counts is how a fork gets a parent, and the 125B keeps
@@ -9139,10 +9213,20 @@ class JitSynthesisSession:
         if record is None:
             status["reason"] = f"fork {self.fork_id} is no longer in the pool"
             return status
-        if record.state == STATE_GATED_ACTIVE:
+        if record.state == STATE_GATED_ACTIVE and not self.progressive:
             status["gated"] = True
             status["reason"] = "this fork already graduated; CLIP is optional for it"
             return status
+        if record.state == STATE_GATED_ACTIVE:
+            # A graduated fork is a graduated *picture*, not the end of the lesson.
+            # The 19:41 walk opened its gate at the first chunk and every chapter
+            # after it had nothing left to learn from, so a walk that finds its own
+            # fork already gated keeps going here: the word stays in the pool, the
+            # steps keep accumulating on the scenes this chapter added.
+            self._note(
+                f"fork {self.fork_id} is already gated_active; progressive mode "
+                "keeps maturing it on every scene the story adds"
+            )
         chosen = list(self._bg_pairs) if pairs is None else list(pairs)
         if not chosen:
             status["reason"] = "no teacher conditioning was cached for this scene"
@@ -9865,9 +9949,10 @@ class JitSynthesisSession:
                         )
                         self._note(f"background walk diverged: {blowing}")
                     if cleared:
-                        if self._graduate_fork(probe, steps=int(row["steps"])):
+                        if not row["gated"] and self._graduate_fork(
+                            probe, steps=int(row["steps"])
+                        ):
                             row["gated"] = True
-                        row["state"] = "gated" if row["gated"] else "gate_refused"
                         row["reason"] = (
                             f"both cosines cleared the bar "
                             f"(cos_cond={float(cos_cond):.4f}, "
@@ -9881,12 +9966,36 @@ class JitSynthesisSession:
                                 "cos_cond": cos_cond,
                                 "cos_pooled": cos_pooled,
                                 "graduation_mode": cfg.graduation_mode_choice(),
+                                "progressive": bool(self.progressive),
                                 "device": str(self._bg_card.get("device") or ""),
                                 "l2_banks_active": self._bg_banks_active(),
                             },
                         )
-                        if str(cfg.evolve_strategy) == STRATEGY_BACKGROUND:
-                            break
+                        if self.progressive:
+                            # A walking story books the graduation and keeps the
+                            # lesson running.  Chapter one of the 19:41 box cleared
+                            # both cosines at step 1 of 120, wrote cutoff_reason
+                            # "gated", and every chapter after it was drawn from the
+                            # same one step -- the walk had ended because a gate
+                            # opened, which is exactly what progressive mode exists
+                            # to stop.  The graduation stays recorded (the fork is
+                            # gated_active in the pool, the ledger holds the delta);
+                            # only the state stops saying "over", so the reason this
+                            # walk really stopped -- the next chapter arriving, its
+                            # steps or its seconds -- is the reason written.
+                            row["state"] = "running"
+                            if row["gated"]:
+                                self._note(
+                                    f"fork {self.fork_id} is gated_active at step "
+                                    f"{int(row['steps'])}; progressive mode keeps "
+                                    "learning until the next chapter needs the card"
+                                )
+                        else:
+                            # The old contract: one graduation closes phase A, and the
+                            # row says so -- off stays every byte of what it always was.
+                            row["state"] = "gated" if row["gated"] else "gate_refused"
+                            if str(cfg.evolve_strategy) == STRATEGY_BACKGROUND:
+                                break
                     # ---- a wall is a wall, however much budget is left
                     if gained or cleared:
                         flat_chunks = 0

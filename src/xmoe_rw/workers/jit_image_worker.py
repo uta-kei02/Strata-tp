@@ -86,6 +86,7 @@ from ..jit_synthesis import (
     JitSynthesisSession,
     STAGE_PRE_DONE,
     STAGE_PRE_RUNNING,
+    release_card,
 )
 from ..l2_fork_pool import (
     POOL_MANIFEST_FILENAME,
@@ -1230,6 +1231,14 @@ def serve_ndjson(
                     ]
                 outs = _out_png_map(row.get("renders"))
                 images: list[dict[str, Any]] = []
+                # A re-draw walks onto the card right after a chapter shipped one,
+                # and the allocator still holds that chapter's blocks.  Four
+                # chapters x one revision each is exactly where the 19:41 box ran
+                # out ("Tried to allocate 14.00 MiB ... 132.12 MiB is free"), so the
+                # cache is handed back once before the loop rather than paying for a
+                # failed frame per chapter.  ``release_card`` is already safe on a
+                # machine with no card at all, which is where this is tested.
+                release_card()
                 for scene in scenes:
                     tag = str(scene.get("tag") or "")
                     try:
