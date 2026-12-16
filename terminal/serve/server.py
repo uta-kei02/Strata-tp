@@ -8185,12 +8185,18 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
         # one-picture verdict the request may still fall back to keeps whatever room this turn already has.
         if drew or turn.owing() > 0:
             turn.borrow_room()
-            chapter_note(gen, index, total, "render", turn.encoder_skipped)
             until = time.monotonic() + INLINE_TURN_WAIT_S
             while (turn.owing() > 0 and not turn._stop.is_set() and not turn._gone()
                    and time.monotonic() < until):
                 yield None                   # the picture is on the card: it reaches the reader as soon as it is
                 time.sleep(CHAPTER_POLL_S)   # ... and the next chapter has not been asked yet, so nothing waits
+            # the render line waits for its own picture on purpose.  The flag it carries is the answer THAT chapter's
+            # draw gave about its own encoder, and the draw only writes the flag when its frame lands (see
+            # TurnRunner._draw_one): asked before the wait, chapter 2, 3 and 4 of verify_c46_20261216_072003 each
+            # printed encoder_skipped=0 for a picture that had actually skipped CLIP, because what they printed was
+            # chapter one's answer.  Order in the log is unchanged - write, render, promote_empty - the render line
+            # simply arrives with the verdict instead of with the promise.
+            chapter_note(gen, index, total, "render", turn.encoder_skipped)
             turn.hand_room_back()
             chapter_note(gen, index, total, "promote_empty", turn.encoder_skipped)
         if delivered or index >= total or turn._gone() or turn._stop.is_set():

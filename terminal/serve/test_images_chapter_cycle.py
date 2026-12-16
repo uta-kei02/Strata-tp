@@ -581,6 +581,38 @@ class ChaptersOverHttp(unittest.TestCase):
         self.settle(3, seconds=1.0)
         self.assertEqual(sum(1 for t in self.tier if t["which"] == "promote"), 2)
 
+    def test_the_render_line_reports_the_verdict_of_its_own_chapter(self):
+        """A reader judges a chapter's picture by one log line, so that line may only carry what THAT chapter's draw
+        answered.  The flag is written when the frame lands (serve/server.py TurnRunner._draw_one), and chapters 2,
+        3 and 4 of verify_c46_20261216_072003 printed their render line BEFORE waiting for the frame, so each one
+        reported chapter one's answer: encoder_skipped=0 on pictures that had in fact skipped CLIP.  Two chapters,
+        two different verdicts, and the boundary order the log promises (write, render, promote_empty) unchanged."""
+        self.build([OUTLINE, CH_ONE, CH_TWO])
+        self.serve_it()
+        verdicts = iter([False, True])                       # chapter one kept its encoder, chapter two skipped it
+
+        def draw_with_verdict(*args, **kwargs):
+            info = self._saw_draw(*args, **kwargs)
+            info["encoder_skipped"] = next(verdicts)
+            return info
+
+        with mock.patch.object(server_api, "strata_image_for", draw_with_verdict):
+            body = asked(auto_image=True, stream=True, max_tokens=400,
+                         image_options={"max_images": 2, "seed": 5, "response_format": "b64_json",
+                                        "chapter_cycle": True})
+            payloads, _ = self.stream(body)
+        pics = pictures_in(payloads)
+        self.assertEqual([p.get("encoder_skipped") for p in pics], [False, True], pics)
+        renders = [str(line) for line in self.said
+                   if re.match(r"^jit: chapter=\d+/\d+ phase=render ", str(line))]
+        self.assertEqual(renders, ["jit: chapter=1/2 phase=render encoder_skipped=0",
+                                   "jit: chapter=2/2 phase=render encoder_skipped=1"], self.said)
+        self.assertEqual(self.phases(self.said),
+                         ["jit: chapter=1/2 phase=outline", "jit: chapter=1/2 phase=write",
+                          "jit: chapter=1/2 phase=render", "jit: chapter=1/2 phase=promote_empty",
+                          "jit: chapter=2/2 phase=write", "jit: chapter=2/2 phase=render",
+                          "jit: chapter=2/2 phase=promote_empty"], self.said)
+
     def test_chapter_two_is_asked_with_chapter_one_still_in_front_of_it(self):
         """The prefix the engine's cache reads as one story: the previous chapter's own words have to travel back
         in front of the next ask, which is only true if the pass handed them back."""
