@@ -140,6 +140,32 @@ MIN_INIT_RMS_RATIO = 0.1
 #: still place a projection anywhere it likes.
 MAX_INIT_RMS_GAIN = 3.0
 MAX_INIT_LOSS_GAIN = 10.0
+#: An init that retunes *one* surface and an init that multiplies *every* layer
+#: are not the same act: through a stack the factors multiply.  The 11:41 box
+#: clamped its per-parameter factor at 1.5 -- inside the single-surface cap above
+#: -- moved five tensors at once, and its answer came out 1.50x to 1.60x louder
+#: before a single step was taken; eight steps later it stood at
+#: ``loss=26.676556`` on a bridge the closed form had parked at 0.147633.  The
+#: clamp was never asked what the answer did.  So the moment more than one
+#: parameter tensor moved, both caps drop to the numbers below: an alignment may
+#: nudge a many-layer bridge by a quarter, it may not retune its whole volume.
+MAX_INIT_RMS_GAIN_MULTI = 1.25
+MAX_INIT_LOSS_GAIN_MULTI = 3.0
+#: Making the bridge shout louder must not buy it a lower loss.  The 11:41
+#: lesson wrote ``cond_rel = (pc - tc) ** 2 / (pc_rms ** 2 + eps)`` -- the
+#: *prediction's* own RMS in the divisor -- so every step that inflated the
+#: output made the term smaller, the walk ran the norm up instead of walking
+#: toward the teacher, and the sandbox passed all twenty of its checks because
+#: descent itself is exactly what a reward hack looks like.  The grader therefore
+#: scales the answer up and requires the loss not to fall at any of the gains it
+#: is offered.  The far gain is what makes the reading decisive: a bridge whose
+#: answer is simply quieter than its teacher also improves at x5 and pays for it
+#: by x1000, while a divisor found in the prediction plateaus and keeps getting
+#: cheaper all the way out.
+INFLATION_GAINS = (5.0, 10.0, 1000.0)
+#: how far a scaled-up answer may still improve the loss before it counts as
+#: reward hacking; a cosine-only lesson is scale invariant and lands at 0.0
+MAX_INFLATION_LOSS_DROP = 0.05
 #: a delta loss this many times the scene's own scale-free error means a
 #: denominator found a zero somewhere, whatever the descent looks like after it
 DELTA_PROBE_SCALE_CEIL = 1000.0
@@ -1860,7 +1886,144 @@ def scene_answer(bank, tap, target_cond, target_pooled, snapshot, plan):
         return None, None
 
 
-def amplification_problems(before, after, spec):
+def tensor_rms(value):
+    """One parameter tensor's own RMS, so "how many surfaces moved" is countable."""
+    try:
+        flat = value.detach().reshape(-1).to(torch.float32)
+    except Exception:
+        return None
+    if int(flat.numel()) == 0:
+        return None
+    return math.sqrt(float((flat * flat).mean().item()))
+
+
+def moved_surfaces(before_rows, after_rows):
+    """How many separate parameter tensors an init actually rewrote.
+
+    A per-parameter clamp reads like a tame act -- the 11:41 lesson capped each
+    factor at 1.5 -- but through a stack of layers the factors multiply, and the
+    clamp never once asked what the forward answer did.  Counting the surfaces is
+    what lets the grader hold a many-layer init to a many-layer standard.
+    """
+    moved = 0
+    for left, right in zip(list(before_rows or []), list(after_rows or [])):
+        if left is None or right is None:
+            continue
+        if left <= 0.0:
+            if right > 0.0:
+                moved += 1
+            continue
+        if right <= 0.0 or abs(math.log(float(right) / float(left))) > 1.0e-6:
+            moved += 1
+    return moved
+
+
+def answer_amplification(before, after):
+    """(answer gain, first-loss gain) across an init; either one may be ``None``."""
+    if before is None or after is None:
+        return None, None
+    pre_rms, pre_loss = before
+    post_rms, post_loss = after
+    gain_rms = None
+    if pre_rms and post_rms is not None:
+        gain_rms = float(post_rms) / float(pre_rms)
+    gain_loss = None
+    if pre_loss is not None and pre_loss > 0.0 and post_loss is not None:
+        gain_loss = float(post_loss) / float(pre_loss)
+    return gain_rms, gain_loss
+
+
+def inflation_problems(bank, tap, target_cond, target_pooled, snapshot, plan, tag):
+    """Would this lesson score better simply by shouting?
+
+    The probe is one line: forward, note the loss, forward again with the answer
+    multiplied by a gain, note that loss.  A lesson whose error is measured
+    against the *teacher's* scale, or by a cosine, cannot gain anything from
+    volume forever -- the cosine is scale invariant, and a target-side divisor
+    only walks further away as the answer gets louder, so far out it explodes.  A
+    lesson that divides by its own ``pc_rms`` instead plateaus: the numerator
+    stops mattering once the norm has run away from the teacher, and the term
+    settles on whatever a self-normalised error is worth (1.0 per head).  That is
+    the shape being asked for -- the loss falling at EVERY gain, the way out as
+    well as the way in -- because an answer simply quieter than its teacher also
+    improves at a mild gain and pays for it at a far one, and a sandbox that
+    judged one gain would sentence that lesson for arithmetic it never did.  The
+    11:41 walk is the plateau: eight steps that spent ``loss`` 0.147633 on a
+    bridge the closed form had already parked there, running the norm up because
+    the norm was the only thing its denominator was scoring.
+    """
+    maker = ns.get("compute_distill_loss") if ns is not None else None
+    if maker is None:
+        return [], ""
+    gains = [finite_number(value) for value in list(spec.get("inflation_gains") or [])]
+    tolerance = finite_number(spec.get("max_inflation_loss_drop"))
+    if tolerance is None or tolerance < 0.0:
+        tolerance = 0.0
+    extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": [],
+             "baseline_cond": None, "baseline_pooled": None}
+    try:
+        pred_cond, pred_pooled = bank.forward(tap)
+    except Exception:
+        return [], ""
+    if not isinstance(pred_cond, torch.Tensor) or not isinstance(pred_pooled, torch.Tensor):
+        return [], ""
+    loud = 0.0
+    for leaf in (pred_cond, pred_pooled):
+        loud += float(leaf.detach().abs().sum().item())
+    if not loud > 0.0:
+        # Nothing is on the answer yet, so every divisor in the lesson is reading
+        # its own epsilon: an inflation reading here would grade the fixture.
+        return [], ""
+    try:
+        row = call(maker, pred_cond, target_cond, pred_pooled, target_pooled, extra)
+        base = finite_number(row.get("loss")) if isinstance(row, dict) else None
+    except Exception:
+        return [], ""
+    if base is None or base <= 0.0:
+        return [], ""
+    problems = []
+    reads = []
+    measured = []
+    for gain in gains:
+        if gain is None or gain <= 1.0:
+            continue
+        try:
+            row = call(maker, pred_cond * gain, target_cond, pred_pooled * gain,
+                       target_pooled, extra)
+            scored = finite_number(row.get("loss")) if isinstance(row, dict) else None
+        except Exception as error:
+            reads.append("x" + repr(round(gain, 1)) + " -> the lesson refused a scaled"
+                         " answer: " + str(error)[:160])
+            continue
+        if scored is None:
+            reads.append("x" + repr(round(gain, 1)) + " -> no finite loss came back")
+            continue
+        measured.append((float(gain), float(scored)))
+        reads.append("x" + repr(round(gain, 1)) + " -> loss " + repr(round(scored, 6)))
+    #: every gain, the nearest and the farthest, has to pay for its volume before
+    #  the lesson is clean; one plateauing run is the denominator reading itself
+    if measured and all(
+        scored < base * (1.0 - tolerance) for _, scored in measured
+    ):
+        far_gain, far_loss = measured[-1]
+        problems.append(
+            tag + ": the loss fell at every gain it was offered -- "
+            + repr(round(base, 6)) + " at the answer it has, then "
+            + "; ".join(
+                "x" + repr(round(gain, 1)) + " -> " + repr(round(scored, 6))
+                for gain, scored in measured
+            )
+            + ", so a bridge that only shouts louder keeps being rewarded, and even"
+              " at x" + repr(round(far_gain, 1)) + " (loss " + repr(round(far_loss, 6))
+            + ", where an error measured against the teacher's own scale would have"
+              " blown up) it never turned back. An inflated norm quietly cancels a"
+              " denominator built from the prediction (pc_rms); divide by the"
+              " target's own scale, or use a cosine")
+    return problems, ("[" + tag + "] base loss " + repr(round(base, 6)) + " gains="
+                      + repr(gains) + " tol " + repr(tolerance) + " | " + "; ".join(reads))
+
+
+def amplification_problems(before, after, spec, limits=None):
     """How much louder the bridge got across an init, in its own units."""
     if before is None or after is None:
         return []
@@ -1869,22 +2032,42 @@ def amplification_problems(before, after, spec):
     problems = []
     limit_rms = finite_number(spec.get("max_init_rms_gain")) or 0.0
     limit_loss = finite_number(spec.get("max_init_loss_gain")) or 0.0
+    tightened = ""
+    if limits is not None:
+        hard_rms = finite_number(limits[0]) or 0.0
+        hard_loss = finite_number(limits[1]) or 0.0
+        if hard_rms > 0.0:
+            limit_rms = hard_rms if limit_rms <= 0.0 else min(limit_rms, hard_rms)
+        if hard_loss > 0.0:
+            limit_loss = hard_loss if limit_loss <= 0.0 else min(limit_loss, hard_loss)
+        #: the repair round reads the diagnosis, not the source, so the message has
+        #  to say which bar moved and what the looser one still allows: a lesson
+        #  that retunes one projection keeps its headroom, only the many-layer one
+        #  is being held down.
+        tightened = (
+            " (a many-layer init holds to the tighter bar; retuning one surface"
+            " alone may still reach "
+            + format(finite_number(spec.get("max_init_rms_gain")) or 0.0, ".6g")
+            + " on the answer and "
+            + format(finite_number(spec.get("max_init_loss_gain")) or 0.0, ".6g")
+            + " on the first loss)"
+        )
     if limit_rms > 0.0 and pre_rms and post_rms is not None:
         gain = float(post_rms) / float(pre_rms)
         if gain > limit_rms:
             problems.append(
                 "the bridge's own answer grew " + repr(round(gain, 2)) + "x across it ("
                 + repr(round(pre_rms, 6)) + " -> " + repr(round(post_rms, 6)) + " output RMS),"
-                + " over the limit of " + repr(limit_rms) + "; an alignment may retune one"
-                " surface, it may not re-amplify the whole bridge")
+                + " over the limit of " + repr(limit_rms) + tightened + "; an alignment may"
+                " retune one surface, it may not re-amplify the whole bridge")
     if limit_loss > 0.0 and pre_loss is not None and pre_loss > 0.0 and post_loss is not None:
         gain = float(post_loss) / float(pre_loss)
         if gain > limit_loss:
             problems.append(
                 "the first loss grew " + repr(round(gain, 1)) + "x across it ("
                 + repr(round(pre_loss, 6)) + " -> " + repr(round(post_loss, 6)) + "), over the"
-                + " limit of " + repr(limit_loss) + "; an init that lands the scene in a"
-                " different room spends the walk un-winding itself")
+                + " limit of " + repr(limit_loss) + tightened + "; an init that lands the"
+                " scene in a different room spends the walk un-winding itself")
     return problems
 
 
@@ -1901,6 +2084,10 @@ except Exception:
 history = []
 plan = {}
 init_stats = {}
+#: "shouting must not pay" is graded twice -- straight after an init, and again
+#: on the weights the probe walk ended on -- and both readings feed one check.
+inflation = []
+inflation_reads = []
 
 if ns is not None and torch is not None:
     check("api_version", ns.get("RECIPE_API_VERSION") == spec["api_version"],
@@ -1957,6 +2144,7 @@ if ns is not None and torch is not None:
         bank = ProbeBank(spec["probe"]["dim"], spec["probe"]["rank"], spec["probe"]["slots"],
                          spec["probe"]["latents"], spec["probe"]["ctx"])
         before_rms = global_rms(list(bank.parameters()))
+        before_rows = [tensor_rms(value) for value in bank.parameters()]
         pre_scene = scene_answer(bank, tap, target_cond, target_pooled, snapshot, plan)
 
         if callable(ns.get("init_bridge_from_pair")):
@@ -1977,6 +2165,7 @@ if ns is not None and torch is not None:
                     check("init_bridge_from_pair", not broken,
                           "it left a non-finite parameter at index " + ", ".join(broken[:6]))
                     after_rms = global_rms(list(bank.parameters()))
+                    after_rows = [tensor_rms(value) for value in bank.parameters()]
                     post_scene = scene_answer(bank, tap, target_cond, target_pooled,
                                               snapshot, plan)
                     # a leaf written in-place outside no_grad arrives off its own
@@ -1985,6 +2174,11 @@ if ns is not None and torch is not None:
                               if leaf.grad_fn is not None or not bool(leaf.is_leaf)]
                     ratio = float(spec.get("min_init_rms_ratio") or 0.0)
                     problems = []
+                    surfaces = moved_surfaces(before_rows, after_rows)
+                    limits = None
+                    if surfaces > 1:
+                        limits = (spec.get("max_init_rms_gain_multi"),
+                                  spec.get("max_init_loss_gain_multi"))
                     if not (after_rms is not None and before_rms is not None
                             and after_rms >= before_rms * ratio):
                         problems.append(
@@ -1995,14 +2189,29 @@ if ns is not None and torch is not None:
                             + "; scaling the whole list of parameters is not an alignment, it"
                             " is a reset wearing an init's name -- LayerNorm and the rows the"
                             " vessel already learned belong to the vessel")
-                    problems.extend(amplification_problems(pre_scene, post_scene, spec))
+                    problems.extend(
+                        amplification_problems(pre_scene, post_scene, spec, limits))
+                    loud, read = inflation_problems(
+                        bank, tap, target_cond, target_pooled, snapshot, plan,
+                        "after init_bridge_from_pair")
+                    inflation.extend(loud)
+                    if read:
+                        inflation_reads.append(read)
                     if welded:
                         problems.append(
                             "it rewrote parameter index " + ", ".join(welded[:6])
                             + " in-place outside torch.no_grad(), which takes those weights off"
                             " the gradient history the vessel built; do the write inside a"
                             " with torch.no_grad(): block")
-                    check("init_bridge_scale", not problems, " ".join(problems))
+                    gain_rms, gain_loss = answer_amplification(pre_scene, post_scene)
+                    check("init_bridge_scale", not problems,
+                          (" ".join(problems) if problems else
+                           "measured: " + repr(int(surfaces)) + " parameter surfaces moved, "
+                           "the answer grew "
+                           + (repr(round(gain_rms, 4)) if gain_rms is not None else "unmeasured")
+                           + "x, the first loss grew "
+                           + (repr(round(gain_loss, 4)) if gain_loss is not None
+                              else "unmeasured") + "x"))
 
         extra = {"snapshot": snapshot, "plan": plan, "step": 0, "history": [],
                  "baseline_cond": None, "baseline_pooled": None}
@@ -2213,6 +2422,19 @@ if ns is not None and torch is not None:
             elif history:
                 check("probe_loop", False, "the probe stopped at step "
                       + str(len(history)) + " of " + str(int(spec["probe_steps"])))
+
+        # The walk itself is where a rewarded-for-volume lesson shows its hand:
+        # it has now had the rate it asked for, on the surface it chose, and its
+        # answer is wherever its own denominator left it.  Re-asking "does
+        # shouting pay?" here is what separates a lesson that found the teacher
+        # from one that only got louder.
+        loud, read = inflation_problems(bank, tap, target_cond, target_pooled,
+                                        snapshot, plan, "after the probe walk")
+        inflation.extend(loud)
+        if read:
+            inflation_reads.append(read)
+        check("loss_norm_inflation", not inflation,
+              (" ".join(inflation) if inflation else " ".join(inflation_reads)))
 
         # ------------------------------------------------ dead-position replay
         # The scene above is alive in every position.  This one carries a row
@@ -2454,6 +2676,10 @@ def run_recipe_isolated_checks(
             "min_init_rms_ratio": float(MIN_INIT_RMS_RATIO),
             "max_init_rms_gain": float(MAX_INIT_RMS_GAIN),
             "max_init_loss_gain": float(MAX_INIT_LOSS_GAIN),
+            "max_init_rms_gain_multi": float(MAX_INIT_RMS_GAIN_MULTI),
+            "max_init_loss_gain_multi": float(MAX_INIT_LOSS_GAIN_MULTI),
+            "inflation_gains": [float(value) for value in INFLATION_GAINS],
+            "max_inflation_loss_drop": float(MAX_INFLATION_LOSS_DROP),
             "delta_probe_steps": max(0, int(delta_probe_steps)),
             "delta_cos_regress": float(DELTA_PROBE_COS_REGRESS),
             "delta_loss_ceiling": float(DELTA_PROBE_SCALE_CEIL),
@@ -3428,6 +3654,10 @@ __all__ = [
     "DELTA_PROBE_SCALE_CEIL",
     "DIAGNOSIS_STATUSES",
     "DistillSynthError",
+    "INFLATION_GAINS",
+    "MAX_INFLATION_LOSS_DROP",
+    "MAX_INIT_LOSS_GAIN_MULTI",
+    "MAX_INIT_RMS_GAIN_MULTI",
     "MAX_LEARNING_RATE",
     "META_FILE",
     "MIN_INIT_RMS_RATIO",

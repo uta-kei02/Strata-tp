@@ -567,6 +567,34 @@ DEFAULT_BG_DIVERGENCE_LOSS_RATIO = 4.0
 #: was already on the record for exactly such a chunk.
 BG_DIVERGENCE_GRAD_RATIO_ENV = "XMOE_RW_BG_DIVERGENCE_GRAD_RATIO"
 DEFAULT_BG_DIVERGENCE_GRAD_RATIO = 200.0
+#: What a graduated fork's own measurement has to stay above before the word
+#: ``gated_active`` is taken back off it.  The 11:41 box let F00002 keep its
+#: graduation through a chapter that measured ``delta_cos_cond`` -0.121185 and
+#: ``delta_rel_mse_cond`` 172.508 against a real teacher, and the chapters after
+#: it asked that same broken fork to justify skipping CLIP.  A number this far
+#: under the graduation bars is not a bad day, it is a bridge answering a
+#: different question -- so the fork goes back to ``maturing`` and the teacher
+#: comes back on the card until the fork earns the word again.
+FORK_DEMOTE_DELTA_FLOOR_ENV = "XMOE_RW_FORK_DEMOTE_DELTA_FLOOR"
+DEFAULT_FORK_DEMOTE_DELTA_FLOOR = 0.50
+FORK_DEMOTE_REL_MSE_CEILING_ENV = "XMOE_RW_FORK_DEMOTE_REL_MSE_CEILING"
+DEFAULT_FORK_DEMOTE_REL_MSE_CEILING = 2.0
+#: How many of stage A-1's first steps ramp the learning rate in after the
+#: closed form has already landed the answer.  The 11:41 solve parked the bridge
+#: at ``loss=0.147633`` and the very next AdamW step asked for a gradient of
+#: 4395 and left at ``loss=26.676556``: Adam's first step is ``lr`` in whatever
+#: direction the gradient points, so a rate tuned for a walk starting from zero
+#: is a shove from a point that was already standing.  The ramp is the ordinary
+#: answer, and it only ever applies behind a solve -- a bridge that still has
+#: nothing on it keeps the whole rate it has always had.
+STAGE_A1_WARMUP_STEPS_ENV = "XMOE_RW_STAGE_A1_WARMUP_STEPS"
+DEFAULT_STAGE_A1_WARMUP_STEPS = 32
+#: How many chunks in a row may be refused as diverged before stage A-1 stops
+#: walking at all.  The same pass threw its best edge away at step 8 and then
+#: spent 112 more steps -- every one of them refused, none of them banked --
+#: before handing the render the weights of the last one.
+STAGE_A1_DIVERGENCE_STREAK_ENV = "XMOE_RW_STAGE_A1_DIVERGENCE_STREAK"
+DEFAULT_STAGE_A1_DIVERGENCE_STREAK = 2
 #: Whether a turn whose cold slots moved under the bank may still drop the
 #: teacher.  LLM hidden states sit close together -- an unrelated English prompt
 #: measured ``nearest_sim`` 0.9265 against a Japanese chapter summary -- so a
@@ -2675,6 +2703,10 @@ _CONFIG_KINDS: dict[str, str] = {
     "direct_clip_free_requires_slot_match": "bool?",
     "bg_divergence_loss_ratio": "float?",
     "bg_divergence_grad_ratio": "float?",
+    "fork_demote_delta_floor": "float?",
+    "fork_demote_rel_mse_ceiling": "float?",
+    "stage_a1_warmup_steps": "int?",
+    "stage_a1_divergence_streak": "int?",
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
     "uncond_empty_baseline": "bool?",
@@ -2881,6 +2913,25 @@ class JitSynthesisConfig:
     #: ``None`` asks :data:`BG_DIVERGENCE_GRAD_RATIO_ENV` and finally means
     #: :data:`DEFAULT_BG_DIVERGENCE_GRAD_RATIO`.
     bg_divergence_grad_ratio: float | None = None
+    #: How far below its graduation bars a ``gated_active`` fork's own measured
+    #: difference may fall before the word is taken back off it.  ``None`` asks
+    #: :data:`FORK_DEMOTE_DELTA_FLOOR_ENV` and finally means
+    #: :data:`DEFAULT_FORK_DEMOTE_DELTA_FLOOR`.
+    fork_demote_delta_floor: float | None = None
+    #: The other half of the same demote: how much relative cond error a
+    #: graduated fork may carry against a real teacher before it goes back to
+    #: ``maturing``.  ``None`` asks :data:`FORK_DEMOTE_REL_MSE_CEILING_ENV` and
+    #: finally means :data:`DEFAULT_FORK_DEMOTE_REL_MSE_CEILING`.
+    fork_demote_rel_mse_ceiling: float | None = None
+    #: How many of stage A-1's first steps ramp the rate in behind a closed-form
+    #: solve.  ``None`` asks :data:`STAGE_A1_WARMUP_STEPS_ENV` and finally means
+    #: :data:`DEFAULT_STAGE_A1_WARMUP_STEPS`; zero or one keeps the whole rate.
+    stage_a1_warmup_steps: int | None = None
+    #: How many chunks in a row stage A-1 may have refused as diverged before it
+    #: stops walking and ships its best.  ``None`` asks
+    #: :data:`STAGE_A1_DIVERGENCE_STREAK_ENV` and finally means
+    #: :data:`DEFAULT_STAGE_A1_DIVERGENCE_STREAK`.
+    stage_a1_divergence_streak: int | None = None
     #: Which conditioning backend a bank is built with: ``"fork_swiglu"`` (the
     #: closed-form ridge on the empty-condition difference plus a zero-init
     #: residual) or ``"perceiver"``.  Empty asks :data:`COND_BRIDGE_ENV` and
@@ -3320,6 +3371,46 @@ class JitSynthesisConfig:
         return _env_seconds(BG_DIVERGENCE_GRAD_RATIO_ENV,
                             float(DEFAULT_BG_DIVERGENCE_GRAD_RATIO),
                             floor=0.0, ceiling=1e9)
+
+    def fork_demote_delta_floor_choice(self) -> float:
+        """How low a graduated fork's measured difference may go before demote."""
+        field = self.fork_demote_delta_floor
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(FORK_DEMOTE_DELTA_FLOOR_ENV,
+                            float(DEFAULT_FORK_DEMOTE_DELTA_FLOOR),
+                            floor=0.0, ceiling=1.0)
+
+    def fork_demote_rel_mse_ceiling_choice(self) -> float:
+        """How much relative cond error a graduated fork may carry."""
+        field = self.fork_demote_rel_mse_ceiling
+        if field is not None:
+            return max(0.0, float(field))
+        return _env_seconds(FORK_DEMOTE_REL_MSE_CEILING_ENV,
+                            float(DEFAULT_FORK_DEMOTE_REL_MSE_CEILING),
+                            floor=0.0, ceiling=1e9)
+
+    def stage_a1_warmup_steps_choice(self) -> int:
+        """How many of stage A-1's steps come in at a gentler rate."""
+        field = self.stage_a1_warmup_steps
+        if field is not None:
+            return max(0, int(field))
+        return int(
+            _env_seconds(STAGE_A1_WARMUP_STEPS_ENV,
+                         float(DEFAULT_STAGE_A1_WARMUP_STEPS),
+                         floor=0.0, ceiling=4096.0)
+        )
+
+    def stage_a1_divergence_streak_choice(self) -> int:
+        """How many refused chunks in a row end stage A-1."""
+        field = self.stage_a1_divergence_streak
+        if field is not None:
+            return max(1, int(field))
+        return int(
+            _env_seconds(STAGE_A1_DIVERGENCE_STREAK_ENV,
+                         float(DEFAULT_STAGE_A1_DIVERGENCE_STREAK),
+                         floor=1.0, ceiling=64.0)
+        )
 
     def cond_bridge_backend_choice(self) -> str:
         """Which conditioning bridge to build, as the kind its header will carry.
@@ -4172,6 +4263,16 @@ class JitSynthesisSession:
         #: routing answers the same question, and the 07:20 box retargeted seven
         #: of eight slots and then drew three chapters with no teacher to notice.
         self._bank_retargeted = False
+        #: the ``gated_active`` forks this turn lifted its clone from.  A
+        #  graduation is a promise, and the only thing that can prove the promise
+        #  still stands is a later turn that opened the teacher and measured.  The
+        #  11:41 box did exactly that -- F00002 came back at ``delta_cos_cond``
+        #  -0.121185 and ``delta_rel_mse_cond`` 172.508 -- and then kept its word
+        #  anyway, so the chapters behind it went on skipping CLIP on a bridge that
+        #  was answering a different question.  Tracking which graduated forks a
+        #  turn actually drew through is what lets the next measurement take the
+        #  word back off them.
+        self._gated_adopted_forks: list[str] = []
         #: one bank, one plane.  A bank handed in by a caller sits wherever its
         #: owner parked it, while every tensor this turn produces is asked for by
         #: ``_plane()`` -- so an injected bank is pulled onto the resolved device
@@ -4602,6 +4703,13 @@ class JitSynthesisSession:
             # even when this turn built the bank itself: what matters to the
             # CLIP-free invariants below is that the clone was taught something.
             self._bank_remembered = True
+        try:
+            if str(getattr(record, "state", "")) == STATE_GATED_ACTIVE:
+                borrowed = str(record.fork_id)
+                if borrowed not in self._gated_adopted_forks:
+                    self._gated_adopted_forks.append(borrowed)
+        except (L2ForkPoolError, TypeError, ValueError):  # pragma: no cover
+            pass
         return counts
 
     def _fork_is_gated(self) -> bool:
@@ -5441,10 +5549,47 @@ class JitSynthesisSession:
                 guard = JitGuard(
                     self.bank, optimizer, max_grad_norm=self.config.max_grad_norm
                 )
+            #: Step zero is a best candidate like any other.  The 11:41 box banked
+            #  nothing at all on its first pass: the closed form had parked the
+            #  bridge at ``loss=0.147633`` and the first chunk threw it to
+            #  ``loss=26.676556``, so every edge was refused, there was no snapshot
+            #  to ship, and the render got the weights of step 120 with
+            #  ``stage_a1_best_step=0`` next to a ``rolled_back=false``.  Seeding
+            #  the opening weights is what makes "put the best back" mean something
+            #  when the best really was the point the solve landed on.
+            opening = self._probe_from_pairs(self._pre_pairs)
+            opening_weights = self._host_weights()
+            if opening_weights and opening.get("quality") is not None:
+                self._a1_best = {
+                    "weights": opening_weights,
+                    "probe": dict(opening),
+                    "steps": 0,
+                    "loss": opening.get("loss"),
+                }
+            #: a solve is a shove, not a start line: Adam's first step moves ``lr``
+            #  in whatever direction the gradient points, so a rate tuned for a walk
+            #  beginning from nothing is a 4395-norm kick from a point that was
+            #  already standing on its answer.  The ramp applies behind a solve and
+            #  nowhere else.
+            base_lr = float(self.config.lr)
+            warmup = int(self.config.stage_a1_warmup_steps_choice())
+            behind_solve = bool(self._cond_bridge_solve.get("solved"))
+            if behind_solve and warmup > 1 and params:
+                self._note(
+                    f"stage A-1 comes in over {warmup} steps at {base_lr:.6g}, the "
+                    "closed form already landed this bridge once"
+                )
+            refused_chunks = 0
+            streak = int(self.config.stage_a1_divergence_streak_choice())
             remaining = int(self._a1_steps)
             floor_loss: float | None = None
             while remaining > 0:
                 chunk = min(BG_CHUNK_STEPS, remaining)
+                if optimizer is not None and behind_solve and warmup > 1:
+                    reached = int(self._a1_step_base) + int(chunk)
+                    ramp = min(1.0, float(reached) / float(warmup))
+                    for group in optimizer.param_groups:
+                        group["lr"] = base_lr * ramp
                 rows = self._train(
                     chunk,
                     self._pre_pairs,
@@ -5464,12 +5609,30 @@ class JitSynthesisSession:
                         if measured is not None and measured > 0.0:
                             floor_loss = measured
                             break
-                self._a1_note_best(
+                refused = self._a1_note_best(
                     self._probe_from_pairs(self._pre_pairs),
                     steps=int(self._a1_step_base),
                     loss=_last_accepted_loss(rows),
                     floor_loss=floor_loss,
                 )
+                if refused:
+                    refused_chunks += 1
+                else:
+                    refused_chunks = 0
+                # Two chunks in a row that the walk itself refused is not a dip on
+                # the way up: the 11:41 pass threw its edge away at step 8 and then
+                # spent 112 more steps inside the same hole, every one of them
+                # refused and none of them banked, before handing the render the
+                # weights of the last.  Stop, and let the best -- which a seeded
+                # step zero now always is -- go back out.
+                if refused_chunks >= streak:
+                    self._note(
+                        f"stage A-1 stopped after {int(self._a1_step_base)} steps: "
+                        f"{refused_chunks} chunks in a row ran away from their loss, "
+                        f"the best edge at step {int((self._a1_best or {}).get('steps') or 0)} "
+                        "keeps the draw"
+                    )
+                    break
                 # the answer may have landed while this chunk was training; the
                 # cut has to be honoured at the edge as well as inside the walk
                 if self._cancel.is_set() or self._think_done.is_set():
@@ -5489,8 +5652,12 @@ class JitSynthesisSession:
         steps: int,
         loss: "float | None",
         floor_loss: "float | None",
-    ) -> None:
+    ) -> bool:
         """Bank the best-scoring chunk edge of the think-parallel distill.
+
+        The answer is whether this edge was refused as diverged, so the walk can
+        count its holes: one refused chunk is a dip, two in a row is a slide, and
+        the 11:41 pass ran 14 of them in a row without ever noticing.
 
         The same host-side discipline as :meth:`_bg_note_best` -- an edge is the
         only place a copy is both cheap and safe, and a card-resident best is gone
@@ -5523,19 +5690,20 @@ class JitSynthesisSession:
                 f"stage A-1 {blow_up['reason']} after {int(steps)} steps: the best "
                 "edge so far keeps the draw"
             )
-            return
+            return True
         banked = self._a1_best.get("probe") or {}
         if banked and not probe_supersedes(probe, banked):
-            return
+            return False
         weights = self._host_weights()
         if not weights:
-            return
+            return False
         self._a1_best = {
             "weights": weights,
             "probe": dict(probe),
             "steps": int(steps),
             "loss": loss,
         }
+        return False
 
     def _a1_ship_best(self) -> None:
         """Put the best chunk edge back when the tail of stage A-1 went backwards.
@@ -5644,6 +5812,8 @@ class JitSynthesisSession:
             )
             self.mode = str(self.decision.mode)
             self.primary = int(self.bank.route(self.h_pre)["primary"])
+            #: one pre-evolve, one set of borrowed graduations
+            self._gated_adopted_forks = []
             background = str(cfg.evolve_strategy) != STRATEGY_INLINE
             pool_ready = self._pool_ready()
             if background and pool_ready and force_mode is None:
@@ -5692,6 +5862,22 @@ class JitSynthesisSession:
                 cfg.direct_slot_match_required_choice()
                 and self._adopted_graduation_doubt()
             )
+            #: A graduation belongs to the routing it was measured on.  The 11:41
+            #  box graduated F00002 on ``L0/E13..E78``, retargeted the bank onto
+            #  ``L0/E86..E413`` a chapter later, wrote that retargeted answer over
+            #  the learned file, and so the chapter after it saw matching slot names
+            #  and skipped the teacher on a bridge nobody had ever measured.  The
+            #  fork itself now carries the slot set it graduated on, and a mismatch
+            #  is a refusal no saved file can talk its way out of.
+            misbound = bool(
+                cfg.direct_slot_match_required_choice()
+                and not self._adopted_fork_matches_these_slots()
+            )
+            #: And the last real measurement wins over any word in the pool.  Turn 3
+            #  of that run read ``quality_ok=false`` from its own ledger --
+            #  ``nearest_sim 0.9981 >= 0.9200 but distill quality not ok`` -- and a
+            #  ``gated_active`` fork name appended after it outvoted the measurement.
+            quality_failed = self._measured_quality_failed()
             remembered_delta = self._persisted_delta_cos()
             self.teacher_blend, self.blend_gate = blend_for_turn(
                 self.turn_index,
@@ -5761,8 +5947,52 @@ class JitSynthesisSession:
                 }
                 self.blend_gate = dict(self.blend_gate)
                 self.blend_gate["delta_gate"] = verdict
-            if not blank and not retargeted and not ungraduated and (
-                bool(verdict.get("passed", True)) or force_mode is not None
+            elif misbound:
+                verdict = {
+                    "delta_cos_cond": verdict.get("delta_cos_cond"),
+                    "delta_gate_cos": verdict.get("delta_gate_cos"),
+                    "distinct_prompts": verdict.get("distinct_prompts"),
+                    "teacher_sample_min": verdict.get("teacher_sample_min"),
+                    "trust": 0.0,
+                    "passed": False,
+                    "graduation_slots_moved": True,
+                    "trained_slot_keys": list(self._adopted_trained_slot_keys() or []),
+                    "turn_slot_keys": [str(key) for key in self.train_keys],
+                    "reason": (
+                        "the fork this turn adopted graduated on a different set of "
+                        "experts than the ones this turn routes through, so nothing "
+                        "it ever measured applies to the answer it is about to draw "
+                        "with, and dropping the teacher is refused"
+                    ),
+                }
+                self.blend_gate = dict(self.blend_gate)
+                self.blend_gate["delta_gate"] = verdict
+            elif quality_failed:
+                verdict = {
+                    "delta_cos_cond": verdict.get("delta_cos_cond"),
+                    "delta_gate_cos": verdict.get("delta_gate_cos"),
+                    "distinct_prompts": verdict.get("distinct_prompts"),
+                    "teacher_sample_min": verdict.get("teacher_sample_min"),
+                    "trust": 0.0,
+                    "passed": False,
+                    "measured_quality_failed": True,
+                    "last_eval_cos": self._last_measured_eval_cos(),
+                    "reason": (
+                        "the last turn that actually opened the teacher measured this "
+                        "state under the distill quality bar, so the CLIP-free word a "
+                        "graduated fork holds is worth less than the measurement on "
+                        "the ledger and the teacher goes back on the card"
+                    ),
+                }
+                self.blend_gate = dict(self.blend_gate)
+                self.blend_gate["delta_gate"] = verdict
+            if (
+                not blank
+                and not retargeted
+                and not ungraduated
+                and not misbound
+                and not quality_failed
+                and (bool(verdict.get("passed", True)) or force_mode is not None)
             ):
                 self.clip_skipped = True
                 self.stage = STAGE_PRE_DONE
@@ -5805,11 +6035,20 @@ class JitSynthesisSession:
                         "this turn's cold slots moved onto other experts"
                         if retargeted
                         else (
-                            "the fork it adopted never passed its held-out "
-                            "graduation bars"
-                            if ungraduated
-                            else "the remembered scoring only matches what every "
-                            "prompt shares"
+                            "the fork it adopted graduated on other experts"
+                            if misbound
+                            else (
+                                "the last teacher-backed measurement of this state "
+                                "failed its quality bar"
+                                if quality_failed
+                                else (
+                                    "the fork it adopted never passed its held-out "
+                                    "graduation bars"
+                                    if ungraduated
+                                    else "the remembered scoring only matches what "
+                                    "every prompt shares"
+                                )
+                            )
                         )
                     )
                 )
@@ -6189,6 +6428,142 @@ class JitSynthesisSession:
             return False
         verdict = meta.get("graduation_quality")
         return isinstance(verdict, dict) and verdict.get("passed") is False
+
+    def _adopted_trained_slot_keys(self) -> "tuple[str, ...] | None":
+        """The experts the fork this turn adopted was actually graduated on.
+
+        ``None`` means the fork was booked before slot binding was recorded at all
+        -- a fork written by an older build -- and the answer is the one that run
+        always got: no opinion, no refusal.  An empty list is different and means
+        something: the fork recorded a graduation with no routing at all.
+        """
+        if not self.fork_id:
+            return None
+        try:
+            record = self.pool.get(str(self.fork_id))
+        except (L2ForkPoolError, ColdCloneError):
+            return None
+        meta = getattr(record, "meta", None)
+        if not isinstance(meta, dict) or "trained_slot_keys" not in meta:
+            return None
+        rows = meta.get("trained_slot_keys")
+        if not isinstance(rows, (list, tuple)):
+            return None
+        return tuple(sorted(str(value) for value in rows))
+
+    def _adopted_fork_matches_these_slots(self) -> bool:
+        """Is this turn's routing the routing the adopted fork was graduated on?
+
+        Slot names are how a clone's rows are addressed, so a graduation is only
+        evidence about the answer that routes through them.  The comparison is a
+        set, not a count: eight slots moving to eight different experts still
+        "looks like eight slots", which is exactly how the 11:41 run read as fine.
+        """
+        trained = self._adopted_trained_slot_keys()
+        if trained is None:
+            return True
+        return set(trained) == {str(key) for key in self.train_keys}
+
+    def _last_measured_eval_cos(self) -> "float | None":
+        """The last cosine a teacher-backed turn actually recorded, or ``None``."""
+        try:
+            ledger = self.replay.quality()
+        except (ColdCloneError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if not isinstance(ledger, dict):
+            return None
+        return _finite_or_none(ledger.get("last_eval_cos"))
+
+    def _measured_quality_failed(self) -> bool:
+        """Did the most recent real measurement of this state fail its bar?
+
+        ``direct_clip_free`` is a claim about tomorrow made out of yesterday's
+        teacher run, and the ledger is where that run wrote its answer.  A ledger
+        with no measurement yet has no opinion -- the first turn of a scene is not
+        refused for want of evidence it could not have had -- but a measurement
+        that came in under the bar outranks any ``gated_active`` word the pool
+        still happens to hold for the same cosine.
+        """
+        try:
+            ledger = self.replay.quality()
+        except (ColdCloneError, OSError, RuntimeError, TypeError, ValueError):
+            return False
+        if not isinstance(ledger, dict):
+            return False
+        return (
+            _finite_or_none(ledger.get("last_eval_cos")) is not None
+            and not bool(ledger.get("quality_ok"))
+        )
+
+    def _demote_broken_graduations(self) -> dict[str, Any]:
+        """Take the CLIP-free word back off a fork reality just contradicted.
+
+        Graduation is a promise about the next draw; the only thing that can keep
+        the promise honest is the next draw that opens the teacher.  When that
+        measurement comes in far under the bars the fork passed to graduate -- the
+        11:41 box measured ``delta_cos_cond`` -0.121185 and
+        ``delta_rel_mse_cond`` 172.508 on a fork that had graduated at 0.99 -- the
+        fork goes back to ``maturing`` and stays in the pool, so the chapters
+        behind it teach again instead of queueing behind a broken bridge that keeps
+        vouching for itself.
+        """
+        if not self._gated_adopted_forks or self.eval_cos is None:
+            return {"demoted": [], "reason": ""}
+        floor = self.config.fork_demote_delta_floor_choice()
+        ceiling = self.config.fork_demote_rel_mse_ceiling_choice()
+        delta = _finite_or_none(self.eval_delta_cos)
+        rel_mse = _finite_or_none(self.eval_delta_rel_mse_cond)
+        reasons = []
+        if delta is not None and delta < floor:
+            reasons.append(f"delta_cos_cond {round(delta, 6)} is under {round(floor, 6)}")
+        if rel_mse is not None and rel_mse > ceiling:
+            reasons.append(
+                f"delta_rel_mse_cond {round(rel_mse, 6)} is over {round(ceiling, 6)}"
+            )
+        if not reasons:
+            return {"demoted": [], "reason": ""}
+        why = "; ".join(reasons)
+        demoted: list[str] = []
+        for fork_id in list(self._gated_adopted_forks):
+            try:
+                record = self.pool.get(fork_id)
+                if record is None or record.state != STATE_GATED_ACTIVE:
+                    continue
+                self.pool.mark(
+                    fork_id,
+                    STATE_MATURING,
+                    note=f"measured against the teacher and broke: {why}",
+                )
+                demoted.append(fork_id)
+            except (L2ForkPoolError, ColdCloneError, OSError) as exc:
+                self._note(f"fork {fork_id} could not be demoted: {exc}")
+                continue
+        if not demoted:
+            return {"demoted": [], "reason": why}
+        try:
+            self.pool.save()
+        except (L2ForkPoolError, ColdCloneError, OSError) as exc:
+            self._note(f"the demote of {', '.join(demoted)} could not be persisted: {exc}")
+        self._progress(
+            "finalize",
+            "fork_demoted",
+            fields={
+                "fork_ids": demoted,
+                "from": STATE_GATED_ACTIVE,
+                "to": STATE_MATURING,
+                "eval_cos": self.eval_cos,
+                "delta_cos_cond": delta,
+                "delta_rel_mse_cond": rel_mse,
+                "delta_floor": floor,
+                "rel_mse_ceiling": ceiling,
+                "reason": why,
+            },
+        )
+        self._note(
+            f"fork {', '.join(demoted)} goes back to maturing: {why}, so the next "
+            "chapter teaches rather than trusting it to skip CLIP"
+        )
+        return {"demoted": demoted, "reason": why}
 
     def _empty_baseline_pair(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The cached ``""``, lifted onto whatever plane the bridge trains on.
@@ -9542,6 +9917,15 @@ class JitSynthesisSession:
                         "delta_cos_cond": measured["delta_cos_cond"],
                         "delta_cos_pooled": measured["delta_cos_pooled"],
                         "delta_rel_mse_cond": measured["delta_rel_mse_cond"],
+                        # ... and the routing that graduation was measured through.
+                        #  A clone's rows are addressed by slot, so a fork is only
+                        #  evidence about the experts it was taught on; the 11:41 box
+                        #  retargeted eight slots, wrote the retargeted bank over the
+                        #  learned file, and the chapter behind it read matching slot
+                        #  names and skipped the teacher.
+                        "trained_slot_keys": sorted(
+                            str(key) for key in (self.train_keys or [])
+                        ),
                         # ... and the whole quality verdict behind this graduation,
                         # so a turn that re-adopts this fork can see whether the
                         # bars it passed were the held-out ones
@@ -9648,12 +10032,15 @@ class JitSynthesisSession:
             return {"written": False, "reason": f"no {STATE_DIR_ENV} or rw_state_dir given"}
         assert self.h_pre is not None
         self.bank.bump_version()
+        demoted: dict[str, Any] = {"demoted": [], "reason": ""}
         if self.eval_cos is not None:
             # Only a turn that actually distilled against CLIP may move the
             # quality ledger.  A ``direct_clip_free`` draw has no cosine to
             # report, and clearing the streak there would push the pipeline back
             # to square one and break the sixth-turn independence for good.
             self.replay.record_quality(self.eval_cos)
+            # ... and the same turn is the one entitled to take a graduation away.
+            demoted = self._demote_broken_graduations()
         target_cond, target_pooled = (
             self.teacher_target if self.teacher_target is not None else (None, None)
         )
@@ -9704,6 +10091,7 @@ class JitSynthesisSession:
             "written": True,
             "rw_version": int(self.bank.rw_version),
             "completed_turns": int(self.replay.turns),
+            "forks_demoted": list(demoted.get("demoted") or []),
             "bank_bytes": (
                 0 if bank_file is None else int(Path(bank_file).stat().st_size)
             ),
@@ -10853,6 +11241,10 @@ __all__ = [
     "DEFAULT_GRADUATION_REL_MSE_GATE",
     "DEFAULT_BG_DIVERGENCE_LOSS_RATIO",
     "DEFAULT_BG_DIVERGENCE_GRAD_RATIO",
+    "DEFAULT_FORK_DEMOTE_DELTA_FLOOR",
+    "DEFAULT_FORK_DEMOTE_REL_MSE_CEILING",
+    "DEFAULT_STAGE_A1_WARMUP_STEPS",
+    "DEFAULT_STAGE_A1_DIVERGENCE_STREAK",
     "DEFAULT_LR",
     "DEFAULT_MAX_GRAD_NORM",
     "DEFAULT_QUALITY_EPS",
@@ -10882,6 +11274,10 @@ __all__ = [
     "GRADUATION_REL_MSE_GATE_ENV",
     "BG_DIVERGENCE_LOSS_RATIO_ENV",
     "BG_DIVERGENCE_GRAD_RATIO_ENV",
+    "FORK_DEMOTE_DELTA_FLOOR_ENV",
+    "FORK_DEMOTE_REL_MSE_CEILING_ENV",
+    "STAGE_A1_WARMUP_STEPS_ENV",
+    "STAGE_A1_DIVERGENCE_STREAK_ENV",
     "DIRECT_REQUIRES_SLOT_MATCH_ENV",
     "GRADUATION_MODE_ANYTIME",
     "GRADUATION_MODE_ENV",
