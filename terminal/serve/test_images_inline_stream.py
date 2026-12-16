@@ -362,7 +362,8 @@ class TheCardsQueue(unittest.TestCase):
         seen, live = [], []
         lock = threading.Lock()
 
-        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None,
+                     scene_tag=None):
             with lock:
                 live.append(1)
                 seen.append((prompt, len(live)))
@@ -390,7 +391,8 @@ class TheCardsQueue(unittest.TestCase):
         in reading order - and answering all four - is what a chapter-by-chapter story depends on."""
         seen = []
 
-        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None,
+                     scene_tag=None):
             seen.append(prompt)
             return {"draw": True, "prompt": prompt}
 
@@ -419,7 +421,8 @@ class TheCardsQueue(unittest.TestCase):
         characters of a marker that really closed must not come back as prose."""
         seen = []
 
-        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None,
+                     scene_tag=None):
             seen.append(prompt)
             return {"draw": True, "prompt": prompt}
 
@@ -441,7 +444,8 @@ class TheCardsQueue(unittest.TestCase):
         started, gate = [], threading.Event()
         drawing = threading.Event()
 
-        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None):
+        def fake_for(svc, options, prompt, negative=None, size="", base_url="", cancel=None, lease=None,
+                     scene_tag=None):
             started.append(prompt)
             drawing.set()
             gate.wait(10.0)                                                        # the card is busy with #1
