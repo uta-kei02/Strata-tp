@@ -1588,7 +1588,8 @@ class ImageGen:
         if not jit_enabled(s):
             self.totals["failed"] += 1
             raise ImageJobFailed('backend "xmoe_rw_jit" needs an xmoe_rw checkout: give the "images" settings an '
-                                 '"xmoe_rw_dir" (or XMOE_RW_DIR) that holds src/xmoe_rw/workers/jit_image_worker.py')
+                                 '"xmoe_rw_dir" (or XMOE_RW_DIR, or "auto" for the xmoe_rw bundled in this repo) '
+                                 'that holds src/xmoe_rw/workers/jit_image_worker.py')
         ck = jit_checkpoint(cfg, job)
         if not ck:
             self.totals["failed"] += 1
@@ -2569,6 +2570,11 @@ def restore_session(svc) -> None:
 # talk about; the short name is what jit_worker_path / jit_python / jit_env read, so one place maps one to the other.
 JIT_PATH_KEYS = (("dir", "xmoe_rw_dir", "XMOE_RW_DIR"), ("python", "xmoe_rw_python", "XMOE_RW_PYTHON"),
                  ("state_dir", "xmoe_rw_state_dir", "XMOE_RW_STATE_DIR"))
+# The xmoe_rw that ships inside this repo: a bundled install keeps the checkout next to terminal/, so one clone
+# answers a synthesis turn with no path written anywhere.  "auto" - in the config or in XMOE_RW_DIR - is the only
+# word that means this; silence and every other string are taken exactly as they were before.
+JIT_BUNDLED_CHECKOUT = Path(__file__).resolve().parents[2] / "xmoe_rw"
+
 # The worker as python sees it: a module inside xmoe_rw, not a file to be run.  It lives in the package and reaches
 # its own siblings by relative import ("from ..jit_synthesis import ..."), which a file start cannot answer - it
 # dies with "attempted relative import with no known parent package" before it reads a word.  jit_env puts
@@ -2859,6 +2865,11 @@ def jit_settings(cfg: dict) -> dict:
     """What the synthesis backend of this server means: where the checkout is, which python runs it, where its RW
     state grows, how long each half of a turn may take, and how the spare card is asked to make room."""
     s = {name: _jit_text(cfg, key, env) for name, key, env in JIT_PATH_KEYS}
+    # the one path this file may know by heart: "auto" asks for the xmoe_rw bundled inside this repo, so a single
+    # clone runs a synthesis turn without anyone writing an absolute path into a settings file.  Silence stays
+    # silence, and a checkout without a worker in it stays disabled - jit_enabled is the one that answers that.
+    if (s["dir"] or "").strip().lower() == "auto":
+        s["dir"] = str(JIT_BUNDLED_CHECKOUT)
     for key, default in JIT_DEFAULTS.items():
         s[key] = _jit_num(cfg, f"xmoe_rw_{key}", default, env=f"XMOE_RW_{key.upper()}")
     # the same two spellings gpu_policy "l2_demote" has always accepted: "all" hands the whole tier back,

@@ -361,6 +361,35 @@ class Settings(unittest.TestCase):
         self.assertEqual((s["dir"], s["demote_mode"]), ("/x", "target"))
         self.assertEqual(images_api.jit_worker_path(s), Path("/x/src/xmoe_rw/workers/jit_image_worker.py"))
 
+    def test_auto_names_the_xmoe_rw_that_ships_inside_this_repo(self):
+        """One clone answers a synthesis turn with no path written anywhere.  "auto" is the only word that means
+        the xmoe_rw bundled next to terminal/; silence and every other string are read exactly as they were before,
+        so the plain config keeps its contract of having no synthesis backend at all."""
+        closed = {"XMOE_RW_DIR": "", "XMOE_RW_PYTHON": "", "XMOE_RW_STATE_DIR": ""}
+        with mock.patch.dict(os.environ, closed):
+            # a bundled install keeps the checkout, and its worker, at exactly this path
+            self.assertTrue(images_api.JIT_BUNDLED_CHECKOUT.is_dir())
+            self.assertTrue(images_api.jit_worker_path({"dir": str(images_api.JIT_BUNDLED_CHECKOUT)}).is_file())
+            for cfg in ({"xmoe_rw_dir": "auto"}, {"xmoe_rw_dir": "AUTO"}, {"xmoe_rw_dir": " Auto "}):
+                with self.subTest(cfg=cfg):
+                    s = images_api.jit_settings(cfg)
+                    self.assertEqual(s["dir"], str(images_api.JIT_BUNDLED_CHECKOUT))
+                    self.assertTrue(images_api.jit_enabled(s))
+            # the page may now be offered the backend that came with this clone, and nothing else changed
+            auto = browse_cfg(self.d)
+            auto["xmoe_rw_dir"] = "auto"
+            self.assertIn(images_api.JIT_RUNNER, images_api.ImageGen(auto).status()["backends"])
+            # silence is still silence: naming no checkout is the old no-backend server, byte for byte
+            for cfg in ({}, {"xmoe_rw_dir": str(self.d / "no-checkout")}):
+                with self.subTest(cfg=cfg):
+                    self.assertFalse(images_api.jit_enabled(images_api.jit_settings(cfg)))
+            # "auto" belongs to the checkout alone: an interpreter or a state dir spelled that way stays a word
+            s = images_api.jit_settings({"xmoe_rw_python": "auto", "xmoe_rw_state_dir": "auto"})
+            self.assertEqual((s["python"], s["state_dir"]), ("auto", "auto"))
+        # and the environment spells the same word
+        with mock.patch.dict(os.environ, {**closed, "XMOE_RW_DIR": "auto"}):
+            self.assertEqual(images_api.jit_settings({})["dir"], str(images_api.JIT_BUNDLED_CHECKOUT))
+
     def test_the_backend_exists_only_when_the_worker_is_really_in_the_checkout(self):
         self.assertTrue(images_api.jit_enabled(images_api.jit_settings({"xmoe_rw_dir": str(self.checkout)})))
         # a machine that keeps an xmoe_rw somewhere really exists, so the environment is closed here: "a server
