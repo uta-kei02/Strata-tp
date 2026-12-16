@@ -20,6 +20,8 @@ Protocol (request ``cmd`` -> reply ``event``)::
     linguistic_step       -> linguistic_step_ok (grow a read-back fork)
     pool_status           -> pool_status_ok  (the ledger, read only)
     bg_evolve_status      -> bg_evolve_status_ok (where the learner got to)
+    rerender_chapters     -> rerender_chapters_ok (remembered scenes, newest weights)
+    post_chapter_evolve   -> post_chapter_evolve_ok (teach on past the last chapter)
     stdin closes          -> eof + the abort report, because an unsettled turn
     idle past --idle-exit-s -> idle_timeout + the abort report
 
@@ -36,6 +38,15 @@ arriving request takes it back at a step boundary.  ``--bg-grace-s`` caps that
 window for a worker that is about to exit, so the newest weights are flushed
 rather than lost.  Maturing never emits an extra line -- a strict reply parser
 stays valid.
+
+Under ``progressive_rerender`` a turn is one chapter of a longer walk: the tap,
+prompt, seed and size of every chapter are booked as a re-drawable scene, the
+picture ships from the trained expert alone (``teacher_blend: 0.0``) at its
+deadline, and the vessel then asks for the chapters it already drew to be drawn
+again from the newer weights.  A scene lives only as long as its tap file does,
+so an accepted tap is copied into ``<state_dir>/progressive_taps/`` before the
+next turn can overwrite it.  Off -- the default -- none of that happens and the
+protocol is byte for byte what it always was.
 
 Two clip flags travel in every report: ``clip_loaded`` says the teacher was
 opened at some point in the turn, ``teacher_open`` says whether it is still
@@ -57,6 +68,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import select
 import sys
 import threading
@@ -107,6 +120,12 @@ META_MAP = "meta_map"
 LINGUISTIC_STEP = "linguistic_step"
 POOL_STATUS = "pool_status"
 BG_EVOLVE_STATUS = "bg_evolve_status"
+#: progressive-schedule commands: they answer ``<cmd>_ok`` and never end a turn,
+#: because a re-draw is one frame of a revision history rather than the picture
+#: a turn ships.  ``rerender_chapters`` draws remembered scenes again from the
+#: newest weights; ``post_chapter_evolve`` keeps teaching after the last chapter.
+RERENDER_CHAPTERS = "rerender_chapters"
+POST_CHAPTER_EVOLVE = "post_chapter_evolve"
 KNOWN_COMMANDS = (
     PRE_EVOLVE,
     FINALIZE_AND_RENDER,
@@ -118,6 +137,8 @@ KNOWN_COMMANDS = (
     LINGUISTIC_STEP,
     POOL_STATUS,
     BG_EVOLVE_STATUS,
+    RERENDER_CHAPTERS,
+    POST_CHAPTER_EVOLVE,
 )
 #: commands that close the turn unless the caller asked the worker to stay up
 CLOSING_COMMANDS = (FINALIZE_AND_RENDER, ONESHOT, ABORT)
@@ -162,6 +183,19 @@ REQUEST_ONLY_KEYS = frozenset(
         "seed",
         "out_png",
         "keep_open",
+        # the progressive schedule's own knobs: where each re-drawn chapter goes,
+        # which chapters to re-draw, which revision the frames belong to, the tag a
+        # scene is remembered under, and the caps of the after-chapters walk.  None
+        # of them is a configuration field, so an old worker would reject them and
+        # a new one must not.
+        "renders",
+        "tags",
+        "revision",
+        "scene_tag",
+        "budget_s",
+        "max_steps",
+        "target_score",
+        "rel_mse_ceiling",
     }
 )
 
@@ -305,6 +339,169 @@ def build_session(
 def _prompt_of(row: Mapping[str, Any]) -> str:
     """A request carries its own prompt; the synthesis config never holds one."""
     return str(row.get("prompt") or "")
+
+
+#: where an accepted tap is copied so a later chapter can still be re-drawn
+PROGRESSIVE_TAP_DIRNAME = "progressive_taps"
+
+#: a scene tag arrives from the caller and becomes a filename; nothing else survives
+_TAG_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_tag(value: Any, *, fallback: str = "scene") -> str:
+    """One filename-safe scene tag, so a chapter name can never walk out of its dir."""
+    text = _TAG_UNSAFE.sub("_", str(value or "").strip())[:64].strip("._")
+    return text or str(fallback)
+
+
+def _quiet_note(session: Any, text: str) -> None:
+    """Hand a note to the session when it keeps notes; a note never breaks a turn."""
+    writer = getattr(session, "_note", None)
+    if callable(writer):
+        try:
+            writer(str(text))
+        except Exception:  # pragma: no cover - the notes are not the lesson
+            pass
+
+
+def _archive_progressive_tap(session: Any, path: Any, tag: str) -> str:
+    """Copy an accepted tap beside the bank and answer with the copy's path.
+
+    A re-draw is only as good as the tap it re-routes, and the mother vessel writes
+    its taps into a per-turn temporary place: by the time chapter four asks for
+    chapter one again, that file is gone.  So the tap worth re-drawing from gets
+    copied next to the bank, where the session's own state dir lives.  Best effort
+    by design -- no state dir, a missing file or a read-only disk keeps the original
+    path, and the worst case is that one chapter cannot be re-drawn later.
+    """
+    original = str(path or "").strip()
+    if not original:
+        return ""
+    state_dir = getattr(session, "state_dir", None)
+    source = Path(original)
+    if state_dir is None or not source.exists():
+        return original
+    target_dir = Path(state_dir) / PROGRESSIVE_TAP_DIRNAME
+    target = target_dir / (_safe_tag(tag) + (source.suffix.lower() or ".npy"))
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    except OSError as exc:
+        _quiet_note(
+            session,
+            f"progressive mode could not archive tap {original!r}: "
+            f"{type(exc).__name__}: {exc}",
+        )
+        return original
+    return str(target)
+
+
+def _remember_scene(
+    session: Any,
+    row: Mapping[str, Any],
+    *,
+    tag: str = "",
+    tap_path: Any = None,
+) -> dict[str, Any]:
+    """Book this chapter so the vessel can ask for it again later.
+
+    Progressive mode ships each chapter at its deadline and then ships it again
+    from newer weights as every later chapter arrives -- 1 picture, then 2, then 3,
+    then 4 -- and a re-draw has to reproduce the chapter exactly: same tap, same
+    prompt, same seed and size, only the weights allowed to change.  So the request
+    that drew it is what gets recorded.  Off, and without a tap in hand, this
+    records nothing at all and answers an empty row.
+    """
+    if session is None or not bool(getattr(session, "progressive", False)):
+        return {}
+    name = str(tag or row.get("scene_tag") or "").strip()
+    if not name:
+        # ``turn_index`` counts the turns that already *closed*, so chapter one is
+        # standing on 0: the label is one ahead, and pre_evolve plus
+        # finalize_and_render of one chapter land on the same tag and replace each
+        # other instead of booking the chapter twice under two names.
+        name = "turn%d" % (max(0, int(getattr(session, "turn_index", 0) or 0)) + 1)
+    tap = str(tap_path or "").strip()
+    if not tap:
+        _quiet_note(session, f"scene {name!r} has no tap to re-draw from")
+        return {}
+    try:
+        return dict(
+            session.remember_progressive_scene(
+                name,
+                prompt=str(row.get("prompt") or ""),
+                hidden_pre_path=_archive_progressive_tap(session, tap, name),
+                seed=row.get("seed"),
+                width=row.get("width"),
+                height=row.get("height"),
+                steps=row.get("steps"),
+                cfg_scale=row.get("cfg_scale"),
+            )
+        )
+    except (JitSynthesisError, JitWorkerError, TypeError, ValueError, OSError) as exc:
+        _quiet_note(
+            session,
+            f"progressive mode could not book scene {name!r}: "
+            f"{type(exc).__name__}: {exc}",
+        )
+        return {}
+
+
+def _picture_row(rep: Mapping[str, Any], tag: str = "") -> dict[str, Any]:
+    """One drawn chapter as the vessel wants it: file, seed, blend, scores, tag.
+
+    ``render`` holds the draw's own facts -- where the PNG went, the seed it used,
+    the blend that actually shipped -- while the cosines sit at the top of the
+    report beside the fork the picture came from.  A revision frame needs both: the
+    vessel shows the picture and the score that justified re-drawing it.
+    """
+    render = dict(rep.get("render") or {})
+    png = dict(rep.get("png") or {})
+    progressive = dict(rep.get("progressive") or {})
+    return {
+        "tag": str(tag or ""),
+        "ok": bool(png.get("ok")),
+        "path": str(render.get("path") or ""),
+        "seed": render.get("seed"),
+        "teacher_blend": render.get("teacher_blend"),
+        "prompt": str(rep.get("prompt") or ""),
+        "fork_id": str(progressive.get("fork_id") or rep.get("fork_id") or ""),
+        "cold_slot_keys": [
+            str(key)
+            for key in (
+                progressive.get("cold_slot_keys") or rep.get("cold_slot_keys") or ()
+            )
+        ],
+        "cos_cond": rep.get("eval_cos"),
+        "cos_pooled": rep.get("eval_cos_pooled"),
+        "delta_cos_cond": rep.get("eval_delta_cos"),
+        "delta_cos_pooled": rep.get("eval_delta_cos_pooled"),
+        "delta_rel_mse_cond": rep.get("eval_delta_rel_mse_cond"),
+        "png": png,
+    }
+
+
+def _out_png_map(value: Any) -> dict[str, str]:
+    """``renders`` as a scene-tag -> output-path map, from either shape.
+
+    The vessel has its own naming (``ch1_rev2.png``), so the caller names the files;
+    a bare map is the natural shape and a list of ``{tag, out_png}`` rows is what a
+    caller that already built a per-scene list has to hand.  Anything else is
+    ignored, and a scene with no entry draws wherever the session would put it.
+    """
+    if isinstance(value, Mapping):
+        return {str(key): str(path) for key, path in value.items() if path}
+    if isinstance(value, (list, tuple)):
+        rows: dict[str, str] = {}
+        for item in value:
+            if not isinstance(item, Mapping):
+                continue
+            path = item.get("out_png") or item.get("path")
+            if not path:
+                continue
+            rows[str(item.get("tag") or "")] = str(path)
+        return rows
+    return {}
 
 
 def run_oneshot(
@@ -754,6 +951,9 @@ def serve_ndjson(
     # the tap this worker last read: a kept-open worker answering a second same
     # family turn is not blind, and a follow up line may omit the tap on purpose
     last_tap: Any = None
+    # ... and where it came from, because a progressive re-draw needs the file
+    # itself hours later, not the tensor still sitting in this loop's locals
+    last_tap_path: str = ""
     stop_watch = threading.Event()
     watcher: threading.Thread | None = None
     exit_code = 0
@@ -884,6 +1084,7 @@ def serve_ndjson(
                                         teacher_factory=teacher_factory,
                                         progress_sink=out.emit)
                 last_tap = load_tap(row.get("hidden_pre_path"))
+                last_tap_path = str(row.get("hidden_pre_path") or "") or last_tap_path
                 rep = session.start_pre_evolve(
                     last_tap,
                     _prompt_of(row),
@@ -900,6 +1101,10 @@ def serve_ndjson(
                     "sequence": rep["sequence"],
                     "decision": rep["decision"],
                 })
+                # the first chapter of a progressive walk is booked here, while the
+                # tap the vessel wrote still exists: a re-draw hours later reads that
+                # file back, and off the mode nothing is copied at all
+                _remember_scene(session, row, tap_path=last_tap_path)
                 if session.pre_running():
                     start_watcher()
                 else:
@@ -922,6 +1127,8 @@ def serve_ndjson(
                             "prefill tap to carry over into a new turn"
                         )
                     last_tap = h_pre
+                    if row.get("hidden_pre_path"):
+                        last_tap_path = str(row.get("hidden_pre_path"))
                     session = build_session(row, unet_loader=unet_loader, vae_loader=vae_loader,
                                             teacher_factory=teacher_factory,
                                             progress_sink=out.emit)
@@ -930,6 +1137,9 @@ def serve_ndjson(
                         row.get("bootstrap_prompts"), threaded=False,
                         warm_experts=row.get("warm_experts") or row.get("fired_experts"),
                     )
+                    # a vessel that skipped ``pre_evolve`` still gets its chapter
+                    # booked: the tap it handed this line is the one to re-draw from
+                    _remember_scene(session, row, tap_path=last_tap_path)
                 stop_watch.set()
                 if session is not None:
                     session.yield_background()
@@ -972,6 +1182,10 @@ def serve_ndjson(
                                     teacher_factory=teacher_factory)
                 rep = run_request(row, session=one, unet_loader=unet_loader,
                                   vae_loader=vae_loader, teacher_factory=teacher_factory)
+                _remember_scene(
+                    one, row,
+                    tap_path=str(row.get("hidden_pre_path") or "") or last_tap_path,
+                )
                 out.emit(_finish_row(rep, cmd))
                 exit_code = 0 if rep.get("png") and rep["png"].get("ok") else 1
                 keep = bool(row.get("keep_open", False))
@@ -993,6 +1207,91 @@ def serve_ndjson(
                     **(session.bg_evolve_status() if session is not None
                        else {"state": "new", "running": False,
                              "reason": "no session in this worker"}),
+                })
+            elif cmd == RERENDER_CHAPTERS:
+                if session is None:
+                    raise JitWorkerError(
+                        "rerender_chapters needs a session: this worker has not "
+                        "tapped a chapter yet, so it has nothing to draw again"
+                    )
+                session.yield_background()
+                scenes = session.progressive_scenes()
+                wanted = row.get("tags")
+                if wanted:
+                    keep = (
+                        {str(tag) for tag in wanted}
+                        if isinstance(wanted, (list, tuple, set))
+                        else {str(wanted)}
+                    )
+                    scenes = [
+                        scene
+                        for scene in scenes
+                        if str(scene.get("tag") or "") in keep
+                    ]
+                outs = _out_png_map(row.get("renders"))
+                images: list[dict[str, Any]] = []
+                for scene in scenes:
+                    tag = str(scene.get("tag") or "")
+                    try:
+                        tap = load_tap(
+                            scene.get("hidden_pre_path"),
+                            name="scene %r tap" % tag,
+                        )
+                    except JitWorkerError as exc:
+                        # one chapter's tap can be gone while the rest are fine: the
+                        # revision history ships the frames it can and names the one it
+                        # could not, instead of failing the whole re-draw
+                        images.append({"tag": tag, "ok": False, "error": str(exc)})
+                        continue
+                    images.append(
+                        _picture_row(
+                            session.rerender(
+                                tap,
+                                str(scene.get("prompt") or ""),
+                                width=_opt_int(scene.get("width"), "width"),
+                                height=_opt_int(scene.get("height"), "height"),
+                                steps=_opt_int(scene.get("steps"), "steps"),
+                                cfg_scale=_opt_float(
+                                    scene.get("cfg_scale"), "cfg_scale"
+                                ),
+                                seed=_opt_int(scene.get("seed"), "seed"),
+                                out_png=outs.get(tag),
+                                tag=tag,
+                            ),
+                            tag,
+                        )
+                    )
+                out.emit({
+                    "event": cmd + OK_SUFFIX,
+                    "cmd": cmd,
+                    "ok": bool(images) and all(
+                        bool(item.get("ok")) for item in images
+                    ),
+                    "revision": str(row.get("revision") or ""),
+                    "images": images,
+                    "progressive": session.progressive_status(),
+                })
+            elif cmd == POST_CHAPTER_EVOLVE:
+                if session is None:
+                    raise JitWorkerError(
+                        "post_chapter_evolve needs a session: this worker has "
+                        "nothing learned to keep teaching"
+                    )
+                session.yield_background()
+                walk = session.post_chapter_evolve(
+                    budget_s=_opt_float(row.get("budget_s"), "budget_s"),
+                    max_steps=_opt_int(row.get("max_steps"), "max_steps"),
+                    target_score=_opt_float(row.get("target_score"), "target_score"),
+                    rel_mse_ceiling=_opt_float(
+                        row.get("rel_mse_ceiling"), "rel_mse_ceiling"
+                    ),
+                )
+                out.emit({
+                    "event": cmd + OK_SUFFIX,
+                    "cmd": cmd,
+                    "ok": True,
+                    "post_chapter": dict(walk),
+                    "progressive": session.progressive_status(),
                 })
             else:
                 out.emit({"event": ERROR_EVENT, "cmd": cmd,

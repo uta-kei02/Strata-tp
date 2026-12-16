@@ -603,6 +603,56 @@ DEFAULT_STAGE_A1_DIVERGENCE_STREAK = 2
 #: never consulted, drew three chapters of fog; so a retargeted turn goes back to
 #: the teacher unless an operator says otherwise.
 DIRECT_REQUIRES_SLOT_MATCH_ENV = "XMOE_RW_DIRECT_REQUIRES_SLOT_MATCH"
+#: Whether a session runs the progressive schedule: every picture goes out at its
+#: deadline from the expert alone, the distill keeps running underneath the next
+#: chapter, and every chapter already drawn is drawn again from the same fork on
+#: the newest weights.  The 07:20 box shipped three chapters of fog because one
+#: graduation decision at the start of a chapter was read as the end of learning;
+#: this switch makes learning continuous and makes the picture a snapshot of
+#: wherever the walk had got to.  Off by default, and off is every byte of the old
+#: behaviour: one blend decision, one teacher-or-expert call, one picture.
+PROGRESSIVE_RERENDER_ENV = "XMOE_RW_PROGRESSIVE_RERENDER"
+#: Whether the vessel keeps distilling after the last chapter, and re-draws the
+#: whole set when it stops.  Unset means on whenever progressive mode is on: the
+#: last chapter is the least-trained one of the run, and calling it a finish is how
+#: a session with another minute of card available ships the weights it had at
+#: step zero.
+POST_CHAPTER_CONTINUE_ENV = "XMOE_RW_POST_CHAPTER_CONTINUE"
+#: What "finished" means for a progressive run: the smallest of ``cos_cond``,
+#: ``cos_pooled``, ``delta_cos_cond`` and ``delta_cos_pooled`` measured across every
+#: scene the session collected.  One in-sample cosine of 0.9994 bought three broken
+#: chapters, so four scores have to agree before a walk may call its result
+#: finished.
+FINAL_TARGET_SCORE_ENV = "XMOE_RW_FINAL_TARGET_SCORE"
+DEFAULT_FINAL_TARGET_SCORE = 0.90
+#: Wall-clock ceiling for the after-chapters walk, so a slow card still hands the
+#: vessel its last picture instead of distilling into next week.
+POST_CHAPTER_BUDGET_S_ENV = "XMOE_RW_POST_CHAPTER_BUDGET_S"
+DEFAULT_POST_CHAPTER_BUDGET_S = 180.0
+#: Step ceiling for the same walk: the clock is kind to a small synthetic bank and
+#: unkind to a real UNet, and an operator who asked for 180 s should not get 600
+#: steps either.
+POST_CHAPTER_MAX_STEPS_ENV = "XMOE_RW_POST_CHAPTER_MAX_STEPS"
+DEFAULT_POST_CHAPTER_MAX_STEPS = 800
+#: How much relative cond error the final bar tolerates beside the four cosines.
+#: A bridge can clear 0.90 on all four and still answer a hundred times off in
+#: length -- the shape of every blown-out picture this pipeline has produced -- so
+#: the distance is part of the bar and not a footnote to it.
+POST_CHAPTER_REL_MSE_CEILING_ENV = "XMOE_RW_POST_CHAPTER_REL_MSE_CEILING"
+DEFAULT_POST_CHAPTER_REL_MSE_CEILING = 0.25
+#: How many scenes a progressive session remembers for its re-draws.  Twelve draws
+#: of one chapter summary are one lesson, and a re-draw list that runs past a
+#: handful of chapters costs the vessel a minute it never asked for.
+PROGRESSIVE_SCENE_LIMIT = 24
+#: The floor a relative cond error is divided by when it is folded into one
+#: quality number.  A bridge that answers the teacher exactly leaves 0.0 behind,
+#: and a score built by dividing by that would be infinite rather than perfect.
+PROGRESSIVE_REL_MSE_FLOOR = 1e-9
+#: Where a progressive session pins the fork and the cold slot set it must not
+#: change between chapters, together with the scenes it collected for re-draws.  A
+#: chapter cycle builds a fresh session per chapter, so anything that has to
+#: survive from chapter one to the last re-draw has to live in a file.
+PROGRESSIVE_PIN_FILENAME = "progressive_pin.json"
 #: Every tensor of a fork bridge that can carry an answer: the amplitude the
 #: encoder pays for every prompt, the directions the answers span, the
 #: coefficients that walk them, and the one layer of the residual branch that was
@@ -2707,6 +2757,12 @@ _CONFIG_KINDS: dict[str, str] = {
     "fork_demote_rel_mse_ceiling": "float?",
     "stage_a1_warmup_steps": "int?",
     "stage_a1_divergence_streak": "int?",
+    "progressive_rerender": "bool?",
+    "post_chapter_continue": "bool?",
+    "final_target_score": "float",
+    "post_chapter_budget_s": "float",
+    "post_chapter_max_steps": "int",
+    "post_chapter_rel_mse_ceiling": "float",
     "distill_balance_weight": "float?",
     "bootstrap_seed_max": "int?",
     "uncond_empty_baseline": "bool?",
@@ -2932,6 +2988,26 @@ class JitSynthesisConfig:
     #: :data:`STAGE_A1_DIVERGENCE_STREAK_ENV` and finally means
     #: :data:`DEFAULT_STAGE_A1_DIVERGENCE_STREAK`.
     stage_a1_divergence_streak: int | None = None
+    #: Whether this session runs the progressive schedule.  ``None`` asks
+    #: :data:`PROGRESSIVE_RERENDER_ENV` and finally means off, which is every byte
+    #: of the behaviour the pictures were made with until now.
+    progressive_rerender: bool | None = None
+    #: Whether the walk keeps going after the last chapter.  ``None`` asks
+    #: :data:`POST_CHAPTER_CONTINUE_ENV`, and unset now means *on whenever
+    #: progressive mode is on*: a run that stopped at the least-trained chapter had
+    #: a card under it and did not use it.
+    post_chapter_continue: bool | None = None
+    #: The bar every one of the four cosines has to clear before a progressive run
+    #: calls itself finished.  ``None`` asks :data:`FINAL_TARGET_SCORE_ENV` and
+    #: finally means :data:`DEFAULT_FINAL_TARGET_SCORE`.
+    final_target_score: float = DEFAULT_FINAL_TARGET_SCORE
+    #: Seconds the after-chapters walk may spend before it ships what it scored.
+    post_chapter_budget_s: float = DEFAULT_POST_CHAPTER_BUDGET_S
+    #: Steps the same walk may take, so a fast synthetic bank cannot spend an hour
+    #: that a slow real card would have run out of minutes ago.
+    post_chapter_max_steps: int = DEFAULT_POST_CHAPTER_MAX_STEPS
+    #: The relative cond error the final bar will accept beside the four cosines.
+    post_chapter_rel_mse_ceiling: float = DEFAULT_POST_CHAPTER_REL_MSE_CEILING
     #: Which conditioning backend a bank is built with: ``"fork_swiglu"`` (the
     #: closed-form ridge on the empty-condition difference plus a zero-init
     #: residual) or ``"perceiver"``.  Empty asks :data:`COND_BRIDGE_ENV` and
@@ -2995,6 +3071,26 @@ class JitSynthesisConfig:
             self.use_default_encoder, "use_default_encoder"
         )
         self.apply_from_first = _tri_field(self.apply_from_first, "apply_from_first")
+        self.progressive_rerender = _tri_field(
+            self.progressive_rerender, "progressive_rerender"
+        )
+        self.post_chapter_continue = _tri_field(
+            self.post_chapter_continue, "post_chapter_continue"
+        )
+        if not -1.0 <= float(self.final_target_score) <= 1.0:
+            raise JitSynthesisError(
+                f"final_target_score must be a cosine in [-1, 1], got "
+                f"{self.final_target_score}"
+            )
+        for knob in (
+            "post_chapter_budget_s",
+            "post_chapter_max_steps",
+            "post_chapter_rel_mse_ceiling",
+        ):
+            if float(getattr(self, knob)) < 0.0:
+                raise JitSynthesisError(
+                    f"{knob} may not be negative, got {getattr(self, knob)}"
+                )
         if float(self.time_budget_s) < 0.0:
             raise JitSynthesisError(
                 f"time_budget_s may not be negative, got {self.time_budget_s}"
@@ -3410,6 +3506,69 @@ class JitSynthesisConfig:
             _env_seconds(STAGE_A1_DIVERGENCE_STREAK_ENV,
                          float(DEFAULT_STAGE_A1_DIVERGENCE_STREAK),
                          floor=1.0, ceiling=64.0)
+        )
+
+    def progressive_rerender_choice(self) -> bool:
+        """Whether the progressive schedule runs at all.
+
+        ``None`` asks :data:`PROGRESSIVE_RERENDER_ENV` and finally means off.  Off
+        is not a degraded mode, it is the old mode: one graduation decision per
+        chapter, one blend, one picture, and nothing written that a chapter had to
+        re-draw.
+        """
+        if self.progressive_rerender is None:
+            return _env_flag(PROGRESSIVE_RERENDER_ENV, False)
+        return bool(self.progressive_rerender)
+
+    def post_chapter_continue_choice(self) -> bool:
+        """Whether the walk keeps going after the last chapter of a run.
+
+        An explicit answer wins in both directions.  Otherwise it follows
+        progressive mode: outside the progressive schedule there is no
+        after-chapters walk to have an opinion about, and inside it the last
+        chapter is the least-trained picture of the set, so continuing is the
+        default the 07:20 fog argues for.
+        """
+        if self.post_chapter_continue is not None:
+            return bool(self.post_chapter_continue)
+        return _env_flag(POST_CHAPTER_CONTINUE_ENV, self.progressive_rerender_choice())
+
+    def final_target_score_choice(self) -> float:
+        """The cosine each of the four scores has to clear before a run is done."""
+        return _env_seconds(
+            FINAL_TARGET_SCORE_ENV,
+            float(self.final_target_score),
+            floor=-1.0,
+            ceiling=1.0,
+        )
+
+    def post_chapter_budget_s_choice(self) -> float:
+        """Seconds the after-chapters walk may spend before it has to ship."""
+        return _env_seconds(
+            POST_CHAPTER_BUDGET_S_ENV,
+            float(self.post_chapter_budget_s),
+            floor=0.0,
+            ceiling=86400.0,
+        )
+
+    def post_chapter_max_steps_choice(self) -> int:
+        """Steps the after-chapters walk may take before it has to ship."""
+        return int(
+            _env_seconds(
+                POST_CHAPTER_MAX_STEPS_ENV,
+                float(self.post_chapter_max_steps),
+                floor=0.0,
+                ceiling=1e6,
+            )
+        )
+
+    def post_chapter_rel_mse_ceiling_choice(self) -> float:
+        """How far off in length the final bar still accepts beside the cosines."""
+        return _env_seconds(
+            POST_CHAPTER_REL_MSE_CEILING_ENV,
+            float(self.post_chapter_rel_mse_ceiling),
+            floor=0.0,
+            ceiling=1e9,
         )
 
     def cond_bridge_backend_choice(self) -> str:
@@ -4273,6 +4432,26 @@ class JitSynthesisSession:
         #  turn actually drew through is what lets the next measurement take the
         #  word back off them.
         self._gated_adopted_forks: list[str] = []
+        #: progressive mode's carry-on bag: the fork, the cold slot set and the
+        #: scenes a chapter cycle has to hand from one session to the next.  The
+        #  cycle builds a fresh session per chapter (the worker rebuilds it on
+        #  every ``pre_evolve`` line), so nothing that lives only in RAM survives
+        #  from chapter one to the last re-draw -- these fields are loaded from
+        #  :data:`PROGRESSIVE_PIN_FILENAME` and written back at every persist.
+        self._progressive_fork_id = ""
+        self._progressive_pinned = False
+        self._progressive_scenes: list[dict[str, Any]] = []
+        self._post_chapter_row: dict[str, Any] = {}
+        #: the Adam and guard the after-chapters walk owns across its chunks, kept
+        #: beside the other two so :meth:`_retire_to_host` finds and releases them.
+        self.guard_post: "JitGuard | None" = None
+        if cfg.progressive_rerender_choice():
+            # Read before the bank opens on purpose: ``_open_bank`` builds its
+            # slots from ``cfg.cold_experts``, so a set that has to stay fixed
+            # from chapter one has to be in the config before the first clone is
+            # named.  A retarget mid-cycle is what moved 7 of 8 slots under a
+            # taught bridge and shipped three chapters of fog.
+            self._apply_progressive_pin()
         #: one bank, one plane.  A bank handed in by a caller sits wherever its
         #: owner parked it, while every tensor this turn produces is asked for by
         #: ``_plane()`` -- so an injected bank is pulled onto the resolved device
@@ -4532,6 +4711,601 @@ class JitSynthesisSession:
             except Exception:  # pragma: no cover - paper never breaks a run
                 pass
         return row
+
+    # ------------------------------------------- progressive schedule machinery
+    @property
+    def progressive(self) -> bool:
+        """Whether this session runs the progressive schedule.
+
+        One call, one answer, read from the resolved config, so every part that
+        has to agree -- the pin, the blend, the re-draw list, the after-chapters
+        walk -- sees the same decision an operator made in a field or in
+        :data:`PROGRESSIVE_RERENDER_ENV`.  Off is not a degraded mode: off is the
+        old mode, one graduation per chapter, one blend, one picture.
+        """
+        return bool(self.config.progressive_rerender_choice())
+
+    def _progressive_pin_path(self) -> "Path | None":
+        """Where the pinned fork, slot set and scenes live, or ``None``.
+
+        The mother-vessel cycle builds a fresh session for every chapter, so a
+        fork and a cold slot set that must not move between chapters cannot live
+        in RAM: they sit beside the bank, in one small JSON file.
+        """
+        if self.state_dir is None:
+            return None
+        return self.state_dir / PROGRESSIVE_PIN_FILENAME
+
+    def _read_progressive_pin(self) -> "dict[str, Any]":
+        """The pin as a dict; anything unreadable degrades to "no pin"."""
+        path = self._progressive_pin_path()
+        if path is None or not Path(path).exists():
+            return {}
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self._note(
+                f"the progressive pin was unreadable and was ignored: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return {}
+        if not isinstance(raw, dict):
+            self._note(
+                f"the progressive pin is a {type(raw).__name__}, not an object; "
+                "ignoring it"
+            )
+            return {}
+        return raw
+
+    def _apply_progressive_pin(self) -> "dict[str, Any]":
+        """Restore the pinned slot set, fork and scenes before the bank opens.
+
+        Called once from ``__init__``, ahead of :meth:`_open_bank`: that ordering
+        is the whole point.  A chapter cycle that let each chapter keep whatever
+        experts tonight's prefill happened to fire moved 7 of 8 slots under a
+        bridge taught on the previous set, then wrote the retargeted answer over
+        the learned file, and the chapter after that read matching slot names and
+        skipped CLIP on weights nobody had measured.  Pinning makes "the same
+        fork on the same experts, every chapter" a fact instead of a hope.
+        """
+        row: "dict[str, Any]" = {
+            "applied": False,
+            "slots": 0,
+            "scenes": 0,
+            "fork_id": "",
+        }
+        raw = self._read_progressive_pin()
+        if not raw:
+            return row
+        scenes = raw.get("scenes")
+        if isinstance(scenes, list):
+            for scene in scenes:
+                if isinstance(scene, dict) and str(scene.get("tag") or "").strip():
+                    self._progressive_scenes.append(dict(scene))
+        row["scenes"] = len(self._progressive_scenes)
+        fork_id = str(raw.get("fork_id") or "").strip()
+        if fork_id:
+            self._progressive_fork_id = fork_id
+            row["fork_id"] = fork_id
+        slots = raw.get("cold_experts")
+        if isinstance(slots, list):
+            pinned = [
+                str(entry).strip()
+                for entry in slots
+                if str(entry or "").strip()
+            ]
+            if pinned:
+                self.config.cold_experts = tuple(pinned)
+                self._progressive_pinned = True
+                row["applied"] = True
+                row["slots"] = len(pinned)
+                shown = ", ".join(pinned[:3])
+                if len(pinned) > 3:
+                    shown = f"{shown}, ... ({len(pinned)} total)"
+                self._note(
+                    "progressive mode: every chapter keeps the cold slots at "
+                    f"{shown} and continues fork {fork_id or '(unbound)'}"
+                )
+        return row
+
+    def _write_progressive_pin(self) -> "dict[str, Any]":
+        """Atomically rewrite the pin: temp file, then ``os.replace``.
+
+        A re-draw list written by a torn process is a chapter cycle that fails at
+        chapter four, so the write is one rename.  Nothing here may raise: a pin
+        that cannot be written costs the run its re-draws, never its picture.
+        """
+        row: "dict[str, Any]" = {
+            "written": False,
+            "scenes": len(self._progressive_scenes),
+            "path": "",
+        }
+        path = self._progressive_pin_path()
+        if path is None:
+            row["reason"] = "no rw_state_dir to pin into"
+            return row
+        slots = [str(key).strip() for key in (self.train_keys or ()) if str(key or "").strip()]
+        if not slots:
+            slots = [
+                str(key).strip()
+                for key in (tuple(self.config.cold_experts or ()))
+                if str(key or "").strip()
+            ]
+        pinned = str(self._progressive_fork_id or "")
+        if pinned and pinned != str(self.fork_id or "") and self._pool_ready():
+            if self.pool.get(pinned) is None:
+                # A fork that left the pool cannot be the walk any more.  The one
+                # this session is standing on takes the pin over, so the rest of
+                # the book keeps one fork instead of chasing a ghost and growing a
+                # new child every chapter.
+                self._note(
+                    f"pinned fork {pinned} has left the pool: the walk now follows "
+                    f"fork {self.fork_id or '(none)'}"
+                )
+                self._progressive_fork_id = str(self.fork_id or "")
+                pinned = self._progressive_fork_id
+        payload = {
+            "cold_experts": slots,
+            "fork_id": pinned or str(self.fork_id or ""),
+            "turn": int(self.turn_index),
+            "scenes": [dict(scene) for scene in self._progressive_scenes],
+        }
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            temp = Path(f"{path}.tmp")
+            temp.write_text(
+                json.dumps(payload, ensure_ascii=True, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(temp, path)
+            row["written"] = True
+            row["path"] = Path(path).name
+        except OSError as exc:
+            self._note(f"the progressive pin could not be written: {exc}")
+            row["reason"] = str(exc)
+        return row
+
+    def _resume_progressive_fork(self) -> "dict[str, Any]":
+        """Put the pinned fork back on the bank, in every chapter of the run.
+
+        The mother vessel builds a fresh session per chapter, and a fresh session
+        otherwise picks its fork by nearest neighbour.  With a pinned slot set that
+        lookup usually lands on the right fork anyway -- "usually" is what let a
+        retarget walk in at the 11:41 box.  Asking for the pinned id by name makes
+        it a fact, and a pin whose fork has left the pool degrades to the ordinary
+        lookup rather than losing the chapter.
+        """
+        row: "dict[str, Any]" = {"resumed": False, "fork_id": "", "reason": ""}
+        fork_id = str(self._progressive_fork_id or "")
+        row["fork_id"] = fork_id
+        if not fork_id:
+            row["reason"] = "no fork is pinned yet"
+            return row
+        if str(self.fork_id or "") == fork_id:
+            row.update({"resumed": True, "reason": "already standing"})
+            return row
+        if not self._pool_ready():
+            row["reason"] = "the fork pool is not open in this session"
+            return row
+        try:
+            record = self.pool.get(fork_id)
+        except (L2ForkPoolError, TypeError, ValueError) as exc:
+            row["reason"] = f"fork {fork_id} unreadable: {type(exc).__name__}: {exc}"
+            self._note(
+                f"progressive mode could not reopen fork {fork_id}: this session keeps "
+                "the weights it already holds"
+            )
+            return row
+        if record is None:
+            row["reason"] = f"fork {fork_id} is not in this pool"
+            self._note(
+                f"progressive mode lost fork {fork_id} from the pool: the chapter "
+                "continues from the saved bank instead"
+            )
+            return row
+        counts = self._adopt_fork(record, quiet=True)
+        row["resumed"] = bool(str(self.fork_id or "") == fork_id)
+        row["loaded"] = {str(key): int(value or 0) for key, value in dict(counts).items()}
+        row["reason"] = (
+            "the pinned fork is back on the bank"
+            if row["resumed"]
+            else f"fork {fork_id} carries no weights to resume"
+        )
+        return row
+
+    def progressive_scenes(self) -> "list[dict[str, Any]]":
+        """Every chapter this run can draw again, oldest first.
+
+        The vessel asks for re-draws by tag, so it needs the list the session is
+        holding -- including the tap each scene was drawn from, which is the only
+        way a later chapter can be re-drawn without the vessel keeping every
+        prefill activation of the run alive itself.
+        """
+        return [dict(scene) for scene in self._progressive_scenes]
+
+    def progressive_status(self) -> "dict[str, Any]":
+        """The progressive schedule as one JSON-ready row, for the vessel."""
+        return self._progressive_row()
+
+    def remember_progressive_scene(
+        self,
+        tag: str,
+        *,
+        prompt: str = "",
+        hidden_pre_path: str = "",
+        seed: "int | None" = None,
+        width: "int | None" = None,
+        height: "int | None" = None,
+        steps: "int | None" = None,
+        cfg_scale: "float | None" = None,
+    ) -> "dict[str, Any]":
+        """Book one chapter's tap, prompt and draw settings for later re-draws.
+
+        Progressive mode ships each chapter at its deadline and then ships it
+        again from newer weights as each later chapter arrives -- 1 picture, then
+        2, then 3, then 4.  A re-draw has to reproduce the chapter exactly: the
+        same prefill tap, the same prompt, the same seed and size, and only the
+        weights allowed to differ.  Off, this records nothing at all.
+        """
+        row: "dict[str, Any]" = {
+            "remembered": False,
+            "scenes": len(self._progressive_scenes),
+            "tag": str(tag or ""),
+        }
+        if not self.progressive:
+            row["reason"] = "progressive_rerender is off; nothing is re-drawn"
+            return row
+        name = str(tag or "").strip()
+        if not name:
+            row["reason"] = "a re-draw scene needs a tag"
+            return row
+        tap = str(hidden_pre_path or "").strip()
+        if not tap:
+            row["reason"] = (
+                f"scene {name!r} needs its prefill tap on disk to be re-drawable"
+            )
+            return row
+        scene: "dict[str, Any]" = {
+            "tag": name,
+            "prompt": str(prompt or ""),
+            "hidden_pre_path": tap,
+        }
+        for knob, value in (
+            ("seed", seed),
+            ("width", width),
+            ("height", height),
+            ("steps", steps),
+        ):
+            if value is not None:
+                try:
+                    scene[knob] = int(value)
+                except (TypeError, ValueError):
+                    self._note(f"scene {name!r} ignored a non-integer {knob}")
+        if cfg_scale is not None:
+            try:
+                scene["cfg_scale"] = float(cfg_scale)
+            except (TypeError, ValueError):
+                self._note(f"scene {name!r} ignored a non-numeric cfg_scale")
+        for index, existing in enumerate(self._progressive_scenes):
+            if str(existing.get("tag") or "") == name:
+                self._progressive_scenes[index] = scene
+                break
+        else:
+            self._progressive_scenes.append(scene)
+        if len(self._progressive_scenes) > int(PROGRESSIVE_SCENE_LIMIT):
+            self._progressive_scenes = self._progressive_scenes[
+                -int(PROGRESSIVE_SCENE_LIMIT):
+            ]
+        self._write_progressive_pin()
+        row["remembered"] = True
+        row["scenes"] = len(self._progressive_scenes)
+        return row
+
+    def _progressive_pairs(self) -> "list[ScenePair]":
+        """Every distinct scene this run has taught on, newest first.
+
+        :meth:`_generalisation_rows` already de-duplicates by the sentence the
+        teacher was asked and puts this turn's lessons before the ledger's, which
+        is exactly the scene set a progressive bar should be measured on; the only
+        thing it needs is a ceiling that does not clip the run.
+        """
+        room = max(
+            3,
+            len(self._bg_pairs) + len(self._pre_pairs) + len(self.replay.all()),
+        )
+        return list(self._generalisation_rows(room))
+
+    def _progressive_score(
+        self,
+        pairs: "Sequence[ScenePair]",
+        *,
+        ceiling: "float | None" = None,
+        target: "float | None" = None,
+    ) -> "dict[str, Any]":
+        """One bar for the whole scene set, read through the drawing path.
+
+        Every scene is probed on its own and the six readings averaged, but the
+        verdict is the *smallest* cosine in the set rather than the prettiest: the
+        box that shipped three chapters of fog was carried by an in-sample
+        ``cos_cond`` of 0.9994 while its ``cos_pooled`` sat at -0.166, and the
+        relative error was 61.  So all four cosines have to clear the bar, and a
+        bridge that answers two hundred times off in length -- the shape of every
+        blown-out picture this pipeline has produced -- has not answered at all.
+        """
+        cfg = self.config
+        wanted = float(cfg.final_target_score_choice() if target is None else target)
+        limit = float(
+            cfg.post_chapter_rel_mse_ceiling_choice() if ceiling is None else ceiling
+        )
+        keys = (
+            "loss",
+            "cos_cond",
+            "cos_pooled",
+            "delta_cos_cond",
+            "delta_cos_pooled",
+            "delta_rel_mse_cond",
+        )
+        sums = {key: 0.0 for key in keys}
+        seen = {key: 0 for key in keys}
+        for pair in pairs:
+            probe = self._probe_from_pairs([pair])
+            for key in keys:
+                value = probe.get(key)
+                if value is None:
+                    continue
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):  # pragma: no cover - a probe lied
+                    continue
+                if number != number or number in (float("inf"), float("-inf")):
+                    continue
+                sums[key] += number
+                seen[key] += 1
+        means = {
+            key: (round(sums[key] / seen[key], 6) if seen[key] else None)
+            for key in keys
+        }
+        worst: "float | None" = None
+        for key in (
+            "cos_cond",
+            "cos_pooled",
+            "delta_cos_cond",
+            "delta_cos_pooled",
+        ):
+            value = means[key]
+            if value is None:
+                continue
+            worst = value if worst is None else min(worst, value)
+        rel = means["delta_rel_mse_cond"]
+        if rel is None:
+            rel_score = wanted
+        else:
+            rel_score = min(
+                wanted, wanted * limit / max(float(rel), PROGRESSIVE_REL_MSE_FLOOR)
+            )
+        quality = None if worst is None else min(worst, rel_score)
+        row = dict(means)
+        row.update(
+            {
+                "quality": quality,
+                "scenes": len(list(pairs)),
+                "target": wanted,
+                "rel_mse_ceiling": limit,
+            }
+        )
+        return row
+
+    def rerender(
+        self,
+        h_pre: Any,
+        prompt: str = "",
+        *,
+        width: "int | None" = None,
+        height: "int | None" = None,
+        steps: "int | None" = None,
+        cfg_scale: "float | None" = None,
+        seed: "int | None" = None,
+        out_png: "str | None" = None,
+        tag: str = "",
+    ) -> "dict[str, Any]":
+        """Draw one remembered chapter again, with the newest weights.
+
+        The same turn machinery as :meth:`render`, aimed at a scene that was drawn
+        earlier: the tap, prompt and routing are re-pointed at that chapter, then
+        the draw runs.  Nothing here writes the bank -- ``render`` never calls
+        :meth:`_persist` -- so re-drawing a chapter cannot corrupt the weights the
+        next chapter trains on, which is what "non-destructive" has to mean.
+        """
+        cfg = self.config
+        batched, provenance = normalize_hidden(h_pre, dim=cfg.anchor_dim)
+        limit = cfg.max_pre_tap_tokens
+        if limit is not None and int(batched.shape[1]) > int(limit):
+            batched = batched[:, -int(limit) :, :]
+        with self._lock:
+            self.h_pre = self._cast(batched)
+            self.tap_provenance = provenance
+            self.prompt = str(prompt or "")
+            self.primary = int(self.bank.route(self.h_pre)["primary"])
+            if self.progressive and not self._default_encoder_forced:
+                # A re-draw is a shipped picture, not a measurement: it goes out from
+                # the expert alone, exactly like the chapter's own deadline draw, so a
+                # revision history never mixes teacher and expert between frames.
+                self.teacher_blend = 0.0
+            row = self.render(
+                width=width,
+                height=height,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+                out_png=out_png,
+            )
+            row["tag"] = str(tag or "")
+            row["progressive"] = self._progressive_row()
+            return row
+
+    def post_chapter_evolve(
+        self,
+        *,
+        budget_s: "float | None" = None,
+        max_steps: "int | None" = None,
+        target_score: "float | None" = None,
+        rel_mse_ceiling: "float | None" = None,
+    ) -> "dict[str, Any]":
+        """Keep distilling after the last chapter, then say what it reached.
+
+        The last chapter of a run is the least-trained picture in it, and the
+        07:20 box proved what happens when that is treated as finished: a
+        graduation decision taken at the start of chapter one was read as the end
+        of learning, and three chapters of fog shipped on it.  So the walk keeps
+        going on every scene the run collected, on the host, until the four
+        cosines and the length term all clear :data:`DEFAULT_FINAL_TARGET_SCORE`
+        -- or until its seconds or steps run out, whichever is first, because a
+        vessel owed a card still gets its card.  The weights it ships are the
+        best it scored, never the last ones it touched: a walk that ends by
+        falling off a cliff ships the flat ground behind it.
+        """
+        cfg = self.config
+        row: "dict[str, Any]" = {
+            "ran": False,
+            "steps": 0,
+            "before": {},
+            "after": {},
+            "final_target_reached": False,
+            "rolled_back": False,
+            "reason": "",
+            "target_score": float(
+                cfg.final_target_score_choice()
+                if target_score is None
+                else target_score
+            ),
+        }
+        if not self.progressive:
+            row["reason"] = "progressive_rerender is off; nothing continues after a chapter"
+            return row
+        if not cfg.post_chapter_continue_choice():
+            row["reason"] = "post_chapter_continue is off"
+            return row
+        pairs = self._progressive_pairs()
+        if not pairs:
+            row["reason"] = "no scenes were collected to continue on"
+            return row
+        seconds = float(
+            cfg.post_chapter_budget_s_choice() if budget_s is None else budget_s
+        )
+        ceiling = int(
+            cfg.post_chapter_max_steps_choice() if max_steps is None else max_steps
+        )
+        wanted = float(row["target_score"])
+        limit = float(
+            cfg.post_chapter_rel_mse_ceiling_choice()
+            if rel_mse_ceiling is None
+            else rel_mse_ceiling
+        )
+        row["budget_s"] = seconds
+        row["max_steps"] = ceiling
+        row["rel_mse_ceiling"] = limit
+        with self._lock:
+            # Off the card and on SSD: the vessel is done drawing, so this walk
+            # teaches the way the after-hours learner always has.
+            self._retire_to_host(reason="the after-chapters walk continues on the host")
+            opening = self._host_weights()
+            before = self._progressive_score(pairs, ceiling=limit, target=wanted)
+            row["before"] = before
+            optimizer = torch.optim.Adam(
+                self.bank.trainable_parameters(self.train_keys), lr=float(cfg.lr)
+            )
+            guard = JitGuard(
+                self.bank, optimizer, max_grad_norm=cfg.max_grad_norm
+            )
+            rows = self._train(
+                ceiling,
+                pairs,
+                stage="post_chapter",
+                score_fn=lambda: self._progressive_score(
+                    pairs, ceiling=limit, target=wanted
+                ),
+                until_cos=wanted,
+                budget_s=seconds,
+                optimizer=optimizer,
+                guard=guard,
+            )
+            after = self._progressive_score(pairs, ceiling=limit, target=wanted)
+            best_quality = before.get("quality")
+            if after.get("quality") is None or (
+                best_quality is not None
+                and float(after["quality"]) < float(best_quality)
+                and opening
+            ):
+                try:
+                    self.bank.apply_tensor_payload(opening)
+                    row["rolled_back"] = True
+                    self._note(
+                        "the after-chapters walk ended below the weights it started "
+                        f"with (quality {float(after.get('quality') or 0.0):.4f} vs "
+                        f"{float(best_quality or 0.0):.4f}); it ships the opening "
+                        "weights instead"
+                    )
+                except (ColdCloneError, RuntimeError) as exc:
+                    self._note(
+                        f"the after-chapters walk could not restore its opening "
+                        f"weights: {type(exc).__name__}: {exc}"
+                    )
+            row["steps"] = len(rows)
+            row["after"] = after
+            row["ran"] = True
+            row["final_target_reached"] = bool(
+                after.get("quality") is not None
+                and float(after["quality"]) >= wanted
+            )
+            row["reason"] = (
+                "the four cosines and the length term all cleared the bar"
+                if row["final_target_reached"]
+                else (
+                    f"stopped after {len(rows)} steps with quality "
+                    f"{float(after.get('quality') or 0.0):.4f} under {wanted:.2f}"
+                )
+            )
+        if int(row["steps"]) > 0:
+            # The walk either climbed or was rolled back to where it started, and in
+            # both cases the weights on disk should now match the weights it ships.
+            # ``_persist_background`` is the flush the idle learner already uses: bank
+            # file, fork slot and the delta ledger, without pretending a teaching walk
+            # was one more drawn turn.
+            self._persist_background(int(row["steps"]))
+        self._post_chapter_row = dict(row)
+        return row
+
+    def _progressive_row(self) -> "dict[str, Any]":
+        """What progressive mode is doing, for ``report()`` and the vessel."""
+        cfg = self.config
+        return {
+            "on": bool(cfg.progressive_rerender_choice()),
+            "pinned": bool(self._progressive_pinned),
+            "pin_file": (
+                ""
+                if self._progressive_pin_path() is None
+                else Path(self._progressive_pin_path()).name
+            ),
+            "pin_cold_experts": [
+                str(key) for key in (tuple(cfg.cold_experts or ()))
+            ],
+            "pin_fork_id": str(self._progressive_fork_id or ""),
+            "fork_id": str(self.fork_id or ""),
+            "cold_slot_keys": [str(key) for key in (self.train_keys or ())],
+            "retargeted": bool(self._bank_retargeted),
+            "scenes": len(self._progressive_scenes),
+            "scene_tags": [
+                str(scene.get("tag") or "") for scene in self._progressive_scenes
+            ],
+            "post_chapter_continue": bool(cfg.post_chapter_continue_choice()),
+            "final_target_score": float(cfg.final_target_score_choice()),
+            "post_chapter_budget_s": float(cfg.post_chapter_budget_s_choice()),
+            "post_chapter_max_steps": int(cfg.post_chapter_max_steps_choice()),
+            "post_chapter_rel_mse_ceiling": float(
+                cfg.post_chapter_rel_mse_ceiling_choice()
+            ),
+            "post_chapter": dict(self._post_chapter_row),
+        }
 
     def _open_bank(self) -> ColdExpertCloneBank:
         """Reuse the saved RW bank when it still fits this request."""
@@ -5814,6 +6588,11 @@ class JitSynthesisSession:
             self.primary = int(self.bank.route(self.h_pre)["primary"])
             #: one pre-evolve, one set of borrowed graduations
             self._gated_adopted_forks = []
+            if self.progressive:
+                # The walk belongs to one fork from the first chapter to the last
+                # re-draw.  Whatever tonight's prefill happened to fire, the pinned
+                # fork goes back on the bank here, before any gate reads it.
+                self._resume_progressive_fork()
             background = str(cfg.evolve_strategy) != STRATEGY_INLINE
             pool_ready = self._pool_ready()
             if background and pool_ready and force_mode is None:
@@ -5986,12 +6765,35 @@ class JitSynthesisSession:
                 }
                 self.blend_gate = dict(self.blend_gate)
                 self.blend_gate["delta_gate"] = verdict
+            progressive_walk = self.progressive
+            if progressive_walk and not (
+                blank or retargeted or ungraduated or misbound or quality_failed
+            ):
+                # Nothing is wrong with this state: a graduated fork would normally
+                # close phase A here and draw CLIP-free.  Progressive mode refuses
+                # that stop, because the point of the mode is that no single
+                # graduation ends the walk -- the picture goes out at the deadline
+                # from whatever the walk has reached, and the walk goes on.
+                verdict = {
+                    **dict(verdict),
+                    "trust": 1.0,
+                    "passed": bool(verdict.get("passed", True)),
+                    "progressive_continues": True,
+                    "reason": (
+                        "progressive mode keeps phase A open: this chapter ships from "
+                        "the newest weights at its deadline and the fork keeps "
+                        "teaching underneath, so the first graduation is not the end"
+                    ),
+                }
+                self.blend_gate = dict(self.blend_gate)
+                self.blend_gate["delta_gate"] = verdict
             if (
                 not blank
                 and not retargeted
                 and not ungraduated
                 and not misbound
                 and not quality_failed
+                and not progressive_walk
                 and (bool(verdict.get("passed", True)) or force_mode is not None)
             ):
                 self.clip_skipped = True
@@ -6045,8 +6847,13 @@ class JitSynthesisSession:
                                     "the fork it adopted never passed its held-out "
                                     "graduation bars"
                                     if ungraduated
-                                    else "the remembered scoring only matches what "
-                                    "every prompt shares"
+                                    else (
+                                        "this run walks every chapter on one fork and "
+                                        "never closes phase A at the first graduation"
+                                        if progressive_walk
+                                        else "the remembered scoring only matches "
+                                        "what every prompt shares"
+                                    )
                                 )
                             )
                         )
@@ -6061,6 +6868,19 @@ class JitSynthesisSession:
             self._note(
                 "the default encoder was asked for by name: this turn draws on the "
                 "teacher even where a graduated fork would have skipped it"
+            )
+        elif self.progressive:
+            # The teacher stays on the card underneath -- it collects and scores the
+            # pairs the walk needs -- but no CLIP vector is mixed into a picture this
+            # mode ships.  An explicit default-encoder request still wins: that flag
+            # is an operator's control arm, not an accident of the schedule.
+            self.teacher_blend = 0.0
+            self.blend_gate = dict(self.blend_gate)
+            self.blend_gate["progressive_expert_only"] = True
+            self.blend_gate["blend"] = 0.0
+            self._note(
+                "progressive mode: the picture ships from the expert alone "
+                "(teacher_blend 0.0); CLIP keeps teaching underneath"
             )
         steps = int(cfg.bootstrap_steps if self.mode == MODE_BOOTSTRAP else cfg.evolve_steps)
         # Whether the first picture of this scene ships from the expert or from
@@ -7000,6 +7820,19 @@ class JitSynthesisSession:
         """
         if not self._pool_ready():
             return ""
+        if self.progressive:
+            # One fork owns the whole walk.  A chapter that put the pinned fork
+            # back on the bank must not book a second child for its own scene:
+            # that is how the 11:41 box grew a fresh fork per chapter, evicted
+            # itself out of the pool and then skipped CLIP on whichever weights
+            # the pool still happened to name.
+            held = str(self.fork_id or "")
+            if held and self.pool.get(held) is not None:
+                self._note(
+                    f"progressive mode keeps fork {held} for this scene instead of "
+                    "growing another one"
+                )
+                return held
         cfg = self.config
         try:
             sim, near = self.pool.nearest(
@@ -7220,6 +8053,14 @@ class JitSynthesisSession:
             self.blend_gate["forced_by_strategy"] = True
             self.blend_gate["strategy"] = str(cfg.evolve_strategy)
             self.blend_gate["blend"] = 1.0
+        if self.progressive and not forced_default_encoder:
+            # Deadline semantics: whatever the walk has reached is what the chapter
+            # ships with, unblended.  The teacher's job in this mode is the pair it
+            # collects and the score it measures, never the picture itself.
+            self.teacher_blend = 0.0
+            self.blend_gate = dict(self.blend_gate)
+            self.blend_gate["progressive_expert_only"] = True
+            self.blend_gate["blend"] = 0.0
         for clone in self.train_slots:
             self.bank.observe(clone, self.h_pre, rate=cfg.router_observe_rate)
         self.persisted = self._persist()
@@ -10087,6 +10928,15 @@ class JitSynthesisSession:
         # the encoder's answer for nothing belongs with them, and only here and at
         # graduation -- an aborted turn writes nothing at all.
         self._write_empty_baseline()
+        pin: dict[str, Any] = {}
+        if self.progressive:
+            # One turn writes the two things that must never move again: the fork the
+            # walk belongs to, and the cold slot set every chapter has to re-use.  The
+            # id is bound here rather than at booking time so a turn that adopted a
+            # fork, refused it and grew another pins the one it actually keeps.
+            if not self._progressive_fork_id and self.fork_id:
+                self._progressive_fork_id = str(self.fork_id)
+            pin = self._write_progressive_pin()
         return {
             "written": True,
             "rw_version": int(self.bank.rw_version),
@@ -10103,6 +10953,7 @@ class JitSynthesisSession:
             ),
             "bank_save_skipped": bool(bank_file is None),
             "replay": replay_file.name,
+            "progressive_pin": pin,
         }
 
     # ---------------------------------------------------------------- abort
@@ -11120,6 +11971,10 @@ class JitSynthesisSession:
             # an anytime cutoff reports its own best weights and the reason it
             # stopped, so a reviewer can tell a graduated turn from a cutoff one
             "policy": self._policy_row(),
+            # what the progressive schedule is standing on: the pinned fork and slot
+            # set, the chapters it may re-draw, and where the after-chapters walk got
+            # to.  Off, every field reads back the idle answer.
+            "progressive": self._progressive_row(),
             "applied_from_first": bool(apply_row.get("applied")),
             "teacher_blend_from_first": apply_row.get("teacher_blend"),
             "cutoff_reason": str(
@@ -11130,14 +11985,20 @@ class JitSynthesisSession:
             "apply_steps": apply_row.get("steps"),
             "apply_elapsed_s": apply_row.get("elapsed_s"),
             "encoder_skipped": bool(
-                apply_row.get("encoder_skipped")
-                or self._bg_row.get("encoder_skipped")
-                # a turn that skipped phase A outright never reaches either row:
-                # ``direct_clip_free`` sets ``clip_skipped`` in pre_evolve and
-                # ships on the grown clone, so the flag the caller reads has to
-                # come from the session too.  The 07:20 box drew three CLIP-free
-                # pictures while this key stayed False.
-                or bool(self.clip_skipped)
+                not self.progressive
+                and (
+                    apply_row.get("encoder_skipped")
+                    or self._bg_row.get("encoder_skipped")
+                    # a turn that skipped phase A outright never reaches either row:
+                    # ``direct_clip_free`` sets ``clip_skipped`` in pre_evolve and
+                    # ships on the grown clone, so the flag the caller reads has to
+                    # come from the session too.  The 07:20 box drew three CLIP-free
+                    # pictures while this key stayed False.
+                    or bool(self.clip_skipped)
+                )
+                # progressive mode never reports a skipped encoder: the teacher is
+                # loaded on purpose there, to collect and score the pairs the walk
+                # keeps teaching on, whatever the ship-best rows say.
             ),
             "default_encoder_forced": bool(self._default_encoder_forced),
             "seed_sec": float(self.seed_sec),
