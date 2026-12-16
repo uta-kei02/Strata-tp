@@ -1,6 +1,6 @@
 # Strata-TP
 
-**Transformer Parallel & Read-Write (RW) エンジン - 回答しているあいだに自分のインターフェースを書き換え続けるローカル AI エンジン。**
+**Transformer Parallel & Read-Write (RW) エンジン — 推論と並走して新しいエキスパートを蒸留・進化させるローカル AI エンジン**
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
@@ -12,221 +12,183 @@
 
 <p align="center"><a href="README.md"><b>English</b></a> | <b>日本語</b></p>
 
-<p align="center"><sub>追加した挙動はすべて既定 <b>OFF</b> のスイッチの後ろに置いています。何も頼まないかぎり、<br>
-これまでと同じ走らせ方で動きます。<code>strata-tp.conf</code> を消すだけで完全なアンインストールになります。</sub></p>
+<p align="center"><sub>追加機能はすべて既定で <b>OFF</b> になっています。明示的に有効化しない限り、標準構成と同じ挙動で動作します。<br>
+<code>strata-tp.conf</code> を削除するだけで簡単に元へ戻せます。</sub></p>
 
-Strata-TP はもともと **異種 GPU のテンソル並列拡張** から始まりました - 世代のちがう 2 枚以上のカードで 1 つのモデルを動かすための拡張です。
-いまは「マルチ GPU」という言葉では言い表せない形になっています。
-**非対称の 3 階層実行（L1 / L2 / L3）** を備え、余らせた 1 枚はもはや受け身のキャッシュではなく **書き込める作業台** であり、
-さらに **ライブの Read-Write 蒸留ループ（このリポジトリに同梱した `xmoe_rw`）** が、トークン列のとなりで新しいエキスパートを育て、
-最終的には教師なしで絵まで描くようになります。
+Strata-TP はもともと、**世代の異なる複数の GPU で 1 つのモデルを動かすテンソル並列（Tensor Parallel）拡張**として始まりました。
+現在はその枠を超え、**異種 GPU による非対称 3 階層実行（L1 / L2 / L3）**と、**推論と並走するライブ Read-Write 蒸留ループ（同梱の `xmoe_rw`）**を 1 つに統合した **Transformer Parallel & Read-Write エンジン**へ進化しています。
 
-母艦となる重みは Read-Only のまま保護されています。**進化するのは母艦とその他のあいだのインターフェース** - そしてそれは、モデルが回答している最中に進化します。
+補助 GPU（L2）は単なる受け身のキャッシュではなく、ミリ秒単位で貸し借りできる**書き換え可能な演算・学習作業台**として機能します。母艦モデルの重みは Read-Only のまま安全に保護しつつ、テキスト生成の裏で別モダリティ向けの新しいエキスパートをゼロから蒸留し、最終的には教師エンコーダなし（`teacher_blend = 0.0`）のエキスパート単体で画像を生成します。
 
 ```mermaid
 flowchart LR
-  TOK["トークン列<br/>decode + prefill"] --> L1
-  subgraph L1["L1 - dense 核・attention・router<br/>旧世代だが大容量のリンク (NVLink)"]
-    DENSE["dense 重み・テンソル並列"]
+  TOK["トークン処理<br/>Decode + Prefill"] --> L1
+  subgraph L1["L1 — Dense コア / Attention / Router<br/>広帯域インターコネクト (NVLink)"]
+    DENSE["Dense 重み・テンソル並列"]
   end
-  subgraph L2["L2 - 別世代の PCIe カードをエキスパート専用に"]
-    EXP["常駐エキスパート枠<br/>2Q スワップ・ポイント制再充填"]
-    RWG["xmoe_rw が育てる<br/>RW 作業台"]
+  subgraph L2["L2 — 異種世代 PCIe GPU（エキスパート専用）"]
+    EXP["常駐エキスパート枠<br/>2Q スワップ・オンデマンド補充"]
+    RWG["xmoe_rw 蒸留・学習領域<br/>RW ワークスペース"]
   end
-  subgraph L3["L3 - Host RAM + NVMe 倉庫"]
-    PIN["ピン留め行<br/>ロード後に返却"]
-    DISK["元のファイル・必要分だけ読む"]
+  subgraph L3["L3 — Host RAM + NVMe ストレージ"]
+    PIN["ピン留め Host 領域<br/>ロード後に重複分を解放"]
+    DISK["モデル実体（必要分のみ読込）"]
   end
   DENSE -- route --> EXP
-  EXP <-. "2Q: commit_us 0.28 ms, bad = 0" .-> PIN
+  EXP <-. "2Q: commit 0.28 ms, bad = 0" .-> PIN
   PIN --> DISK
   TOK -. "tap: h_pre / h_post" .-> RWG
-  RWG <-. "L2 demote / promote mode=empty" .-> EXP
+  RWG <-. "L2 demote / promote(mode=empty)" .-> EXP
 ```
 
-## なぜ Strata-TP なのか - 3 階層オフロードエンジンとの違い
+## なぜ Strata-TP なのか — 一般的な Read-Only 階層オフロードとの違い
 
-Read-Only の 3 階層（GPU / RAM / SSD）エンジンが答える問いはひとつです: *カードに収まらないモデルをどう動かすか*。
-Strata-TP はその問いに加えて 2 つを答えます。
+従来の Read-Only な 3 階層オフロードエンジン（GPU / RAM / SSD）が解決するのは「VRAM に収まらない静的モデルをどう動かすか」の 1 点だけです。Strata-TP はそれに加え、**推論しながら能力を育て、別モダリティへ接続する**仕組みをエンジン本体に組み込んでいます。
 
-| | Read-Only の階層オフロード | **Strata-TP** |
+| 比較項目 | 一般的な Read-Only 階層オフロード | **Strata-TP** |
 |---|---|---|
-| 重みの置き方 | 階層に沿ってミラー化、内容は不変 | **役割のちがう L1 / L2 / L3**、そのうち 1 層のバイトは書き込める |
-| 余りカードの役割 | 待つか、冷たいエキスパートを担ぐ | エキスパートを担ぎつつ、**ミリ秒単位で**蒸留に arena を貸す |
-| インストール後の学習 | なし。モデルは固定 | **回答の decode 中に**新しいエキスパートを蒸留する |
-| 絵を描く主体 | 別系統の凍った text-to-image | 育てたエキスパート自身、`teacher_blend = 0.0` で |
+| 重みと階層の扱い | 階層間で静的にミラー配置（内容は不変） | **役割の異なる L1 / L2 / L3** に分離し、RW 領域は推論と並走して更新可能 |
+| 補助 GPU（L2）の役割 | 待機、またはコールドエキスパートの実行のみ | エキスパート実行に加え、**ミリ秒単位で**蒸留・描画用ワークスペースとして貸出 |
+| 導入後の学習・進化 | 不可（配布時の重みで固定） | **テキスト生成（Decode）と並走して**新規エキスパートをライブ蒸留 |
+| 画像生成の条件付け | 別系統の固定 Text-to-Image エンコーダ | 育てたエキスパート単体（`teacher_blend = 0.0`・CLIP 非ロード） |
 
 ### 1. 異種 Transformer 並列（L1 / L2 / L3）
 
-3 階層は同じものを 3 枚に配っただけではありません。それぞれのハードが本当に得意な仕事を割り当てます。
+すべての GPU に均等な処理を配るのではなく、各ハードウェアの特性に合わせて役割を最適化します。
 
-- **L1** - dense 重み・attention・router。世代のそろったカード群を、古いが**大容量**のリンク（NVLink 直接交換、RCCL、
-  または GPU を回し詰めしない `futex park` の CPU 混成）でテンソル並列に束ねます。
-- **L2** - **別の世代**のカードを 1 枚エキスパート専用に切り離します。decode の arena、そのカード自身の命令幅を使う
-  Prefill の加算項ストリーム（`sm_120` は `HMMA.16816.F32` を実行）、**2Q** の第 2 スワップキュー、そして下記の**学習作業台**。
-- **L3** - Host RAM と NVMe 倉庫。`FNX_L2_DROP_HOST` 以降、階層に常駐済みのエキスパートのページロック済み Host コピーは
-  **ロード後に返却**される（1 レイヤーずつ）ため、ピーク RAM は横ばいのまま、10 GiB 級モデルが 64 GB に収まります。
+- **L1（常駐コア・テンソル並列）:** Dense 重み・Attention・Router を担当。同世代 GPU を NVLink や RCCL（または GPU を無駄にスピンさせない `futex` 待機併用の CPU 混成）で束ねます。
+- **L2（異種 GPU キャッシュ＆作業台）:** 別世代の PCIe GPU をエキスパート専用階層として切り離します。Decode 用アリーナ、各世代アーキテクチャに最適化した Prefill 加算パス（`sm_120` では `HMMA.16816.F32` を使用）、2Q スワップキュー、そして後述のライブ蒸留用ワークスペースを兼ねます。
+- **L3（Host RAM ＋ NVMe ストレージ）:** `FNX_L2_DROP_HOST` により、L2 へ常駐済みのエキスパートが持つページロック済み Host コピーをレイヤー単位で解放します。ピーク RAM を抑え、大規模 MoE モデルでも 64 GB のホスト RAM 環境へ収められます。
 
-役割は**実測**された配線から決めます。モデル名では決めません。各カードの PCIe 上限
-（`gen.max` x `width.max`、上位のブリッジに対して項目ごとに最小化）と VRAM 帯域
-（`cuDeviceGetAttribute`、確保 0 バイト）を 5 軸ソルバーに渡すので、同じスクリプトで 2 枚 TP 機も
-3 枚の L1＋ブースター機も設計できます。`install.sh --check` はディスクに何も書かずにその判断結果をすべて出力します。
+各 GPU の役割配分は機種名のハードコードではなく、**実測トポロジ**から自動決定します。各カードの PCIe 実効上限（上位ブリッジを含めた `gen.max` × `width.max`）と VRAM 帯域（`cuDeviceGetAttribute`、VRAM 消費ゼロ）を 5 軸ソルバーで評価するため、同一スクリプトのまま 2 枚 TP 構成にも 3 枚（L1＋L2 ブースター）構成にも対応できます。`install.sh --check` を実行すれば、ファイルを一切書き換えずに自動設計の結果だけを確認できます。
 
 ### 2. ライブ Read-Write 蒸留（`xmoe_rw` 内蔵）
 
-Read-Only の階層にないのがこの部分です。画像の要求は、言葉を固定の text-to-image モデルへ渡しません。
-**トークンの空き時間で 1 つを教え込む**方を LLM 母艦に頼みます。
+Strata-TP の中核となる RW（読み書き）機能です。画像生成リクエストを外部の固定エンコーダへ丸投げするのではなく、**LLM の推論中に発生する隠れ状態を使って専用エキスパートをその場で育てます**。
 
-- 参加したターンについて、エンジンがディスクに **tap** を残します: `h_pre`（プロンプトが後層へ押し通した行）と
-  `h_post`（回答を終わらせた行）、それに階層自身の fired-expert 一覧。フォークは冷たい開始ではなく
-  **warm** に始められます（`warm_experts`、順位付けして 16 件で上限）。
-- 回答がまだ decode 中のあいだ、**Stage A-1** が SDXL 条件翻訳の蒸留を、余りカードの clone 済み cold MoE 枠で進めます。
-  カードは **`L2 demote`** で借り、**`promote(mode="empty")`** で返します - 古い重みを注ぎ戻さずに bank を張り替える - そして
-  再描画は**いつも階層を降ろした状態のあいだ**にしか要求しません。
-- 母艦は Read-Only のまま。**フォークプール**が育てたエキスパートを 1 つずつ保持し、品質ゲート -
-  丸暗記ではなく held-out の cosine と、最良チェックポイントへ戻す発散ロールバックとで卒業を判定します。
-- 卒業したあとの章は **`teacher_blend = 0.0`** で描き、**CLIP は一度もロードしません**: 育てたエキスパート単体で、
-  読みやめた教師と照合された実測値のとおりに出力します。
+- **隠れ状態タップ＆ウォームスタート:** 対象ターンごとに `h_pre`（プロンプト側の隠れ状態）、`h_post`（生成側の隠れ状態）、発火済みエキスパート一覧を軽量に記録します。頻度上位のエキスパート（最大 16 件の `warm_experts`）を引き継ぐことで、ゼロからの冷間開始を避けて高速に立ち上げられます。
+- **無停止の L2 貸し借り（`L2 demote` / `promote(mode="empty")`）:** テキスト生成を止めないまま補助 GPU の L2 バンクを一時退避（`L2 demote`）して SDXL 条件翻訳の蒸留（Stage A-1）と描画を実行し、終了後は古い重みを戻さず空枠で返却（`promote(mode="empty")`）して 2Q スワップで自然に再充填します。再描画は必ず L2 退避区間内で実行し、VRAM 競合による OOM を防ぎます。
+- **品質ゲートと発散ロールバック:** 母艦重みは Read-Only で保護し、育てたエキスパートはフォークプールで個別管理します。単なる過学習ではなく held-out 評価（`delta_cos` 等）と発散検知時の最良チェックポイント復元によって品質を担保します。
+- **エキスパート単体出力（`teacher_blend = 0.0`）:** 十分に育った段階では教師 CLIP をロードせず、蒸留済みエキスパート単体で SDXL の条件ベクトルを生成します。
 
-### 3. Progressive re-render - 進化タイムラプス（既定 OFF）
+### 3. Progressive Re-render — 段階再描画による進化タイムラプス（既定 OFF）
 
-`progressive_rerender` は章サイクルを、その学習の目に見えるタイムラプスに変えます。
+`progressive_rerender` を有効にすると、長文（章立て）の執筆と並行してエキスパートが育っていく過程を、挿絵の変化としてそのまま可視化できます。
 
-- 各章は**締切が来たらエキスパート単体**で出荷し、すでに描いた章は今の重みまでで描き直します -
-  1 章後に `rev1`、2 章後に `rev2`、3 章後に `rev3`、4 章後に `rev4`。
-- 最終章のあと、walk は 4 つの cosine が基準に届くまで（秒予算・ステップ上限に当たるまで）教え続け、
-  その後 4 章ぶんをまとめて `final` として描きます。
-- **1 つのフォークと 1 組のエキスパート枠を物語の最初から最後まで固定**するので、章をまたいだ retarget が
-  walk の積み上げをリセットできません。
-- 元画像は置き換えられません。完走すると **18 枚 - 触っていない原画 4 枚＋revision 14 枚**。
-  トグルは WebUI（10 言語すべて）、設定ファイル、リクエストのいずれからでも入れられます。
+- **章ごとの非破壊リビジョン出力:** 各章の完了時点でエキスパート単体（`teacher_blend = 0.0`）による挿絵を出力し、学習が進んだ最新重みで過去章もまとめて再描画します（1 章後に `rev1`、2 章後に `rev2`、3 章後に `rev3`、4 章後に `rev4`）。
+- **最終章後の継続蒸留:** 全章の執筆が終わったあとも、4 つのコサイン指標が目標値に達するまで（または時間・ステップ上限まで）継続蒸留し、全章を `final` として仕上げます。
+- **単一フォーク・スロット固定:** 物語の最初から最後まで同じフォークとエキスパート枠を固定して引き継ぐため、章をまたいで学習成果がリセットされません。
+- **元画像の保護と柔軟な切替:** 初期出力は上書きされず、4 章構成の完走時には計 18 枚（原画 4 枚＋リビジョン 14 枚）が保存されます。WebUI のトグル（10 言語対応）、設定ファイル、リクエストパラメータ、環境変数のいずれからでも切り替え可能です。
 
-## 1 つのリポジトリ、4 層
+## 統合モノレポ構成（1 リポジトリ・4 レイヤー）
 
 ```text
 Strata-tp/
-  engine/          C++ / CUDA - 非対称 3 階層エンジン（L1 TP、L2 tier、L3 host + NVMe）
-  terminal/serve/  HTTP + SSE サーバ、L2 リース制御、WebUI（10 ロケール）
-  xmoe_rw/         Read-Write 側を git subtree で同梱 - 蒸留・フォークプール・描き直し walk
-  scripts/tp/      汎用インストーラ・ランチャー・配置ソルバー（機種名を焼き込まない）
-  docs/            ガイド・ハードウェアメモ、および退避した以前の表紙（docs/UPSTREAM_README.md）
+  engine/          C++ / CUDA — 非対称 3 階層エンジン（L1 TP / L2 Tier / L3 Host + NVMe）
+  terminal/serve/  HTTP + SSE サーバ、L2 リース制御、WebUI（10 言語対応）
+  xmoe_rw/         Read-Write 蒸留エンジン（git subtree 統合・フォークプール・段階再描画）
+  scripts/tp/      汎用インストーラ、ランチャー、トポロジ自動配置ソルバー
+  docs/            各種ガイド・ハードウェア資料・退避した本家 README（docs/UPSTREAM_README.md）
 ```
 
-2 度クローンする必要はありません。`xmoe_rw` はこのツリーの中に同梱され、serve 層は 1 本の NDJSON パイプでしか話さないため、
-このサーバは `torch` を import せず、RW バックエンドのないマシンは単に選択肢に出ません。
+別リポジトリを個別にクローンする必要はありません。`terminal/serve/` と `xmoe_rw/` は NDJSON パイプ経由で疎結合に連携するため、サーバ本体は `torch` を直接 import せず、RW 機能を使わない環境でも余計な依存は発生しません。
 
 ## 実測ハイライト
 
-以下の数値はすべてこのプロジェクト自身のハードウェアで実測されたもので、リポジトリ内のドキュメントとコミットメッセージから
-引用しています。別の筐体なら別の数値になります。完全な表:
-[`README_tp_opt.en.md`](README_tp_opt.en.md) / [`README_tp_opt.md`](README_tp_opt.md)。
+以下はすべて開発機での実測値（リポジトリ内のベンチマーク記録およびコミットログ由来）です。構成やハードウェアによって実測値は変わります。詳細な検証ログは [`README_tp_opt.md`](README_tp_opt.md) / [`README_tp_opt.en.md`](README_tp_opt.en.md) を参照してください。
 
-**基準筐体: カスタム RTX 2080 Ti 22 GB x2（`sm_75`、Gen3 x4、NVLink）＋ RTX 5070 12 GB（`sm_120`）。
-TP を 2080 Ti ペア、L2 を 5070 で。**
+**検証環境:** カスタム RTX 2080 Ti 22 GB ×2（`sm_75`、PCIe Gen3 x4、NVLink）＋ RTX 5070 12 GB（`sm_120`）  
+（L1 TP＝RTX 2080 Ti ×2、L2＝RTX 5070）
 
-| 実測項目 | 数値 |
+| 実測項目 | 結果 |
 |---|---|
-| Decode 生成のみ、6 回平均 | **84.11 tok/s**（最高 89.5） |
-| Prefill 10K 級 cold | **1,432.3 tok/s** |
+| Decode 生成速度（6 ラウンド平均） | **84.11 tok/s**（ピーク 89.5 tok/s） |
+| Prefill 速度（10K トークン級・Cold） | **1,432.3 tok/s** |
 | Prefill 固定オーバーヘッド（5 トークン往復） | 259.0 ms |
-| 2Q エキスパートスワップ | `commit_us = 0.28 ms`、`bad = 0`。`wait_l3` 1.96-2.90 ms -> **0.85-1.31 ms** |
-| 動的 draft 語彙のスワップ 1 回 | `gather_us = 0.43 ms`、CUDA Graph 再捕捉 0 回 |
-| ピン留め Host コピーの返却（`L2_DROP_HOST`） | 1 ランで **5.14-5.26 GiB** を返却 |
-| arch が選んだ Prefill tier 幅 | `tier compute` 約 1,912 ms -> **279 ms** |
-| 強化後の再実測（`9a6c44e88`） | **81.28 tok/s**（推奨）/ `L2_2Q=1` で 81.45。Xid / segfault / OOM **0 / 0 / 0** |
+| 2Q エキスパートスワップ | `commit_us = 0.28 ms`、`bad = 0`、`wait_l3` 1.96–2.90 ms → **0.85–1.31 ms** |
+| 動的 Draft 語彙スワップ（1 回あたり） | `gather_us = 0.43 ms`、CUDA Graph 再捕捉 0 回 |
+| Host ピン留め領域の重複解放（`L2_DROP_HOST`） | 1 ランあたり **5.14–5.26 GiB** 削減 |
+| アーキテクチャ別 Prefill Tier 最適化 | `tier compute` 約 1,912 ms → **279 ms** |
+| ハードニング後の安定性再実測（`9a6c44e88`） | **81.28 tok/s**（推奨設定）/ `L2_2Q=1` 時 81.45 tok/s、Xid / segfault / OOM **0 / 0 / 0** |
 
-**Read-Write 側**（すべて CPU 実測: `CUDA_VISIBLE_DEVICES` 空、API キーなし）:
+**Read-Write 側・回帰検証（CPU 単体検証含む: `CUDA_VISIBLE_DEVICES=""`・API キーなし）**
 
-| 内容 | 結果 |
+| 検証内容 | 結果 |
 |---|---|
-| Xid 13 の根治（両 2080 Ti が同一の失効 UVA で停止、`3e77df812`） | CPU 上の desk test 10 セクション、`-Wall -Wextra` クリーン、`healed_total = 21`、`unnameable_total = 0`。`cuobjdump --dump-resource-usage -arch sm_75` は**バイト一致**で、decode カーネルはレジスタを 1 つも動かしていない |
-| 返却モード `promote(mode="empty")`（`67115c5a2`） | `terminal/serve/test_l2_tier.py` が両方の返却モードを end to end で網羅 |
-| 段階再描画の 1 編の物語を完走（`83bfaeeb7`） | `frames total=18`、原画 4・revision 14。すべての描き直しが単一フォーク `F00002` の `teacher_blend 0.0` で行われ、台帳の階層返却は**すべて** `mode="empty"` |
-| 階層を降ろした状態で再描画を要求（`fd8c55dff`） | serve 6 モジュール **208 OK**（1 skip）を 69.458 s。4 章 walk に対し demote / promote の 5 組がバランス |
-| slot retarget を跨いだ pinned walk（`2e852d341`） | `xmoe_rw` 17 モジュール **264 OK** を 213.242 s |
+| Xid 13 根治（両 2080 Ti の失効 UVA 参照停止、`3e77df812`） | デスクテスト 10 項目 PASS、`-Wall -Wextra` 警告 0、`healed_total = 21`、`unnameable_total = 0`、`cuobjdump -arch sm_75` **バイト完全一致**（Decode カーネルのレジスタ変動ゼロ） |
+| L2 空返却モード `promote(mode="empty")`（`67115c5a2`） | `terminal/serve/test_l2_tier.py` で両返却モードを E2E 検証済み |
+| 段階再描画 4 章完走検証（`83bfaeeb7`） | `frames total=18`（原画 4＋リビジョン 14）、全リビジョン単一フォーク `F00002`・`teacher_blend = 0.0`、全返却が `mode="empty"` |
+| L2 退避区間内の再描画保証（`fd8c55dff`） | serve 6 モジュール **208 OK**（1 skip、69.458 s）、4 章進行に対する `demote`/`promote` 5 往復の整合確認 |
+| スロット固定・リターゲット耐性（`2e852d341`） | `xmoe_rw` 17 モジュール **264 OK**（213.242 s） |
 
-## Quick Start（1 クローンで完結）
+## クイックスタート（1 クローン完結）
 
 ```bash
-git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
-./scripts/tp/install.sh     # 筐体を診断 -> strata-tp.conf を書く -> エンジンをビルド -> venv を作る
-nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパスへ向ける
-./scripts/tp/run.sh         # preflight -> プロセスグループに制限を掛ける -> サーバを起動
+git clone [https://github.com/uta-kei02/Strata-tp.git](https://github.com/uta-kei02/Strata-tp.git) && cd Strata-tp
+./scripts/tp/install.sh     # ハードウェア診断 → strata-tp.conf 生成 → エンジンビルド → venv 構築
+nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK のパスを設定
+./scripts/tp/run.sh         # 事前チェック → メモリ保護設定 → サーバ起動
 ```
 
-ビルドする前に見る: `./scripts/tp/install.sh --check` は何も書かずに *どのカードがどれの役割を担い*、*この筐体ならいくら budget を出せるか* を答えます。
-`./scripts/tp/run.sh --dry-run` はサーバが実際に読む run config をそのまま出力します。
+ビルド前に配置案だけ確認したい場合は `./scripts/tp/install.sh --check` を実行してください（ディスク変更なしで各 GPU の役割とメモリ予算を表示します）。また `./scripts/tp/run.sh --dry-run` でサーバへ渡される実際の設定を確認できます。
 
-### Read-Write 側を起動する
+### Read-Write 蒸留・段階再描画を有効化する
 
-設定ファイル・環境変数・リクエストの `image_options` - 3 つの顔はすべて同じ答えに解決され、
-**いずれも指定するまで OFF** です。
+設定ファイル・環境変数・リクエスト内 `image_options` のいずれでも同じ設定を指定できます。**明示的に指定しない限りすべて既定 OFF です。**
 
 ```jsonc
 // run config の "images" セクション
 {
-  "xmoe_rw_dir": "auto",          // 同梱の ./xmoe_rw。自分のチェックアウトの絶対パスでもよい
-  "runner": "xmoe_rw_jit",        // run config では "runner"、リクエストでは "backend" で指定
-  "xmoe_rw_use_default_encoder": false,   // 育てたエキスパートに条件付けさせる
-  "xmoe_rw_progressive_rerender": true    // タイムラプス walk。既定は false
+  "xmoe_rw_dir": "auto",                // 同梱の ./xmoe_rw を自動解決（任意の絶対パスも指定可）
+  "runner": "xmoe_rw_jit",              // run config では "runner"、API リクエストでは "backend"
+  "xmoe_rw_use_default_encoder": false, // 教師エンコーダではなく育てたエキスパートを使用
+  "xmoe_rw_progressive_rerender": true  // 段階再描画タイムラプスを有効化（既定 false）
 }
 ```
 
-同じ内容を環境変数で:
+環境変数で指定する場合:
 
 ```bash
-export XMOE_RW_DIR=auto                        # auto はこのチェックアウト内の ./xmoe_rw に解決
+export XMOE_RW_DIR=auto                        # リポジトリ同梱の ./xmoe_rw を自動解決
 export XMOE_RW_USE_DEFAULT_ENCODER=0
-export XMOE_RW_PROGRESSIVE_RERENDER=1          # XMOE_RW_POST_CHAPTER_CONTINUE=1 も可
+export XMOE_RW_PROGRESSIVE_RERENDER=1          # 必要に応じて XMOE_RW_POST_CHAPTER_CONTINUE=1
 ```
 
-WebUI なら: 画像設定を開き、encoder 行のとなりの **progressive re-render** トグルを使います -
-ブラウザに記憶され、ON のときだけ送信され、各 revision は元画像を消さずその下に加えられます。
+WebUI から切り替える場合は、画像設定パネル内の **progressive re-render** トグルを ON にしてください（設定はブラウザに保存され、各リビジョンは元画像を消さず下に追加表示されます）。
 
-スケジュール系のキーと、それぞれが何を担うか:
-
-| キー（config `xmoe_rw_*` / env `XMOE_RW_*`） | 既定 | 役割 |
+| 設定キー（config `xmoe_rw_*` / env `XMOE_RW_*`） | 既定値 | 役割 |
 |---|---|---|
-| `progressive_rerender` | `false` | 時間区切りで連続蒸留し、過去の章を非破壊で描き直す |
-| `post_chapter_continue` | walk が ON のとき `true` | 最終章のあとも教え続ける |
-| `final_target_score` | `0.90` | walk が「最終」と呼ぶ前に狙う 4 つの cosine |
-| `post_chapter_budget_s` | `180.0` | その追加学習の壁時間上限 |
-| `post_chapter_max_steps` | `800` | 同じ学習のステップ上限 |
-| `post_chapter_rel_mse_ceiling` | `0.25` | いっしょに満たすべき相対条件誤差の上限 |
+| `progressive_rerender` | `false` | 執筆と並行して連続蒸留し、過去章を非破壊で再描画する |
+| `post_chapter_continue` | 段階再描画 ON 時は `true` | 最終章完了あとも継続蒸留を行う |
+| `final_target_score` | `0.90` | 最終出力（`final`）前に到達目標とする 4 種のコサイン類似度 |
+| `post_chapter_budget_s` | `180.0` | 最終章後の継続蒸留における最大実行時間（秒） |
+| `post_chapter_max_steps` | `800` | 最終章後の継続蒸留における最大ステップ数 |
+| `post_chapter_rel_mse_ceiling` | `0.25` | 目標達成時に同時に満たすべき相対条件誤差の上限 |
 
-これらの数値は worker 自身の文書化された既定が決めました。このサーバは渡されたものを転送し、指定がなければ黙ります。
-覚えておくとよい worker コマンド: `rerender_chapters`（記憶したシーンを最新の重みで描き直す）、
-`post_chapter_evolve`（蓄積シーンで教え、その後描き直す）。
+主なワーカーコマンドとして、記憶済みシーンを最新重みで再描画する `rerender_chapters` と、蓄積シーンで追加学習してから再描画する `post_chapter_evolve` を備えています。
 
-## Planned / Roadmap
+## ロードマップ（Planned / Roadmap）
 
-まだ実装していません。出荷済みの挙動と取り違えないよう、ここに書きます。
+以下は現在構想・設計中の項目です（未実装）。
 
-- **育てたエキスパートをデータとして出荷する。** 蒸留したオリジナルエキスパートの INT4 / INT8 量子化、
-  単一の NVMe 倉庫への分散保存、L1 と L3 の自由移動、スクラッチからの再学習ではなく必要時の再蒸留。
-- **母艦 MoE に自己解体させる。** 動的しきい値 3 で 1 エキスパートずつ退役させ、クラスタ一括の read へ一度に切り替えることで、
-  cold start は実際に fire する最小分だけを運ぶようにする。
-- **dense の画像核を取り込む。** SDXL 級 UNet の段階的量子化と部分的な MoE 化で、描画核が別系統の凍った塊でなくなるようにする。
+- **蒸留済みオリジナルエキスパートの永続化と階層移動:** 育てたエキスパートを INT4 / INT8 量子化し、単一 NVMe ストレージへ分散保存。L1〜L3 間を自由に昇降させ、ゼロからの再学習ではなく必要時のみ再蒸留できる仕組みを構築。
+- **母艦 MoE の自己解体による高速起動:** 基本は 1 エキスパート単位でオンデマンド読み込みを行い、アクセスが集中した動的しきい値 3 のタイミングでクラスタ一括リードへ切り替えることで、起動時の読み込みと初期 RAM を最小化。
+- **Dense 画像生成コアの段階的取り込み:** SDXL 級 UNet などの Dense 画像コアを段階的に量子化・部分 MoE 化し、単一エンジン内へネイティブ統合。
 
-## ドキュメント
+## ドキュメント一覧
 
-| 主題 | 場所 |
+| 内容 | リンク |
 |---|---|
-| テンソル並列・L2 tier・スイッチ・実測履歴 | [`README_tp_opt.en.md`](README_tp_opt.en.md) / [`README_tp_opt.md`](README_tp_opt.md) |
-| `xmoe_rw` - Read-Write エンジン | [`xmoe_rw/README.md`](xmoe_rw/README.md)、[`xmoe_rw/docs/`](xmoe_rw/docs) |
-| 本家のガイド（モデル・ハードウェア・インストール） | [`docs/`](docs)、[`docs/MODELS.md`](docs/MODELS.md) |
-| このリポジトリがかつて出していた表紙 | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
-| 機械可読の技術リファレンス | [`AGENTS.md`](AGENTS.md) |
+| 異種並列・L2 Tier・環境変数・ベンチマーク履歴 | [`README_tp_opt.md`](README_tp_opt.md) / [`README_tp_opt.en.md`](README_tp_opt.en.md) |
+| `xmoe_rw` Read-Write 蒸留サブシステム詳細 | [`xmoe_rw/README.md`](xmoe_rw/README.md)、[`xmoe_rw/docs/`](xmoe_rw/docs) |
+| ベースエンジン（モデル・ハードウェア・基本ガイド） | [`docs/`](docs)、[`docs/MODELS.md`](docs/MODELS.md) |
+| 退避した本家 Strata の元 README | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
+| 技術リファレンス（エージェント・開発者向け） | [`AGENTS.md`](AGENTS.md) |
 
-## Credits & License
+## クレジット & ライセンス
 
-Strata-TP は **[Niko1221/Strata](https://github.com/Niko1221/Strata)** のフォークです - 再実装ではなく upstream merge なので、
-`git log` は両方の歴史を carry し、fork の変更はすべてその上に乗っています。
-このエンジンが育った土台を与えてくれた本家作者とコミュニティに感謝します。本家が出していた文言は
-[`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) に保存し、本家自身の sponsor・supporter 案内は
-[SUPPORTERS.md](SUPPORTERS.md) に残しています。
+Strata-TP は **[Niko1221/Strata](https://github.com/Niko1221/Strata)** をベースとしたフォークです。再実装ではなく upstream の履歴を維持したまま拡張を積み上げており、土台となる優れた推論エンジンを開発・公開している本家作者およびコミュニティに深く感謝します。本家 Strata の元 README は [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) に、本家のスポンサー・サポーター案内は [SUPPORTERS.md](SUPPORTERS.md) にそのまま保存しています。
 
-ここで加えたもの - エンジンの diff、インストーラ、check スクリプト、`xmoe_rw`、そしてこの README - はすべて AI が書きました。
-人間がやったのはコマンドを実行し、実測値を集めたことです。
+本フォークの拡張実装・検証スクリプト・ドキュメントは、実機検証を重ねながら AI との協働開発によって構築されています。
 
-[MIT ライセンス](LICENSE)。
+ライセンス: [MIT License](LICENSE)
