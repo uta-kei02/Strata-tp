@@ -8324,31 +8324,38 @@ def chapter_chunks(svc: Service, req: dict, messages, tools, kw, turn, first, ca
                 # more, from the same fork on the same eight experts with the weights the walk has reached by now -
                 # one picture after chapter one, two after chapter two, three after chapter three, four after four.
                 # The originals are never touched: a revision lands beside them under its own label.
-                tags = [str(t) for t in list(getattr(turn, "scene_tags", []) or ()) if str(t).strip()]
-                if tags:
-                    revision = "rev%d" % index
-                    wait_s = chapter_walk_patience(gen, rows=len(tags))
-                    frames = yield from chapter_walk(walk_redraw(tags, revision, wait_s), wait_s)
-                    turn.push_revisions(frames)
-                    rerender_note(gen, index, total, "rerender", revision, len(frames))
-                if index >= total and keeps_teaching:
-                    # The story is written and shipped, the walk is not over.  It goes on teaching every scene it
-                    # collected - each chapter's own prompt and tap, and every seed it drew them with - until the
-                    # four cosines and the relative cond error all clear the bar, or until its seconds and steps
-                    # run out.  Whichever comes first is a fine answer; the bar is a promise, not a threat.
-                    budget = float(walk_settings.get("post_chapter_budget_s") or 0.0)
-                    wait_s = chapter_walk_patience(gen, rows=1, budget_s=budget)
-                    walked = yield from chapter_walk(walk_teach(wait_s, budget), wait_s)
-                    row = walked[0] if walked and isinstance(walked[0], dict) else {}
-                    rerender_note(gen, index, total, "post_chapter", "", None,
-                                  row.get("final_target_reached"), row.get("steps"))
+                # And the walk may not be handed a tier that came back up behind its own lesson: the room is
+                # taken here when nobody else holds it, so every chapter is drawn again inside one demote and
+                # the banks go home once, after the last frame of the last revision has reached the reader.
+                turn.walk_room_open()
+                try:
+                    tags = [str(t) for t in list(getattr(turn, "scene_tags", []) or ()) if str(t).strip()]
                     if tags:
-                        # ... and whatever it reached by then is what the four chapters are drawn with, one last
-                        # time: the reader of a walking story gets the book, not the last chapter of it.
+                        revision = "rev%d" % index
                         wait_s = chapter_walk_patience(gen, rows=len(tags))
-                        frames = yield from chapter_walk(walk_redraw(tags, "final", wait_s), wait_s)
+                        frames = yield from chapter_walk(walk_redraw(tags, revision, wait_s), wait_s)
                         turn.push_revisions(frames)
-                        rerender_note(gen, index, total, "rerender", "final", len(frames))
+                        rerender_note(gen, index, total, "rerender", revision, len(frames))
+                    if index >= total and keeps_teaching:
+                        # The story is written and shipped, the walk is not over.  It goes on teaching every scene it
+                        # collected - each chapter's own prompt and tap, and every seed it drew them with - until the
+                        # four cosines and the relative cond error all clear the bar, or until its seconds and steps
+                        # run out.  Whichever comes first is a fine answer; the bar is a promise, not a threat.
+                        budget = float(walk_settings.get("post_chapter_budget_s") or 0.0)
+                        wait_s = chapter_walk_patience(gen, rows=1, budget_s=budget)
+                        walked = yield from chapter_walk(walk_teach(wait_s, budget), wait_s)
+                        row = walked[0] if walked and isinstance(walked[0], dict) else {}
+                        rerender_note(gen, index, total, "post_chapter", "", None,
+                                      row.get("final_target_reached"), row.get("steps"))
+                        if tags:
+                            # ... and whatever it reached by then is what the four chapters are drawn with, one last
+                            # time: the reader of a walking story gets the book, not the last chapter of it.
+                            wait_s = chapter_walk_patience(gen, rows=len(tags))
+                            frames = yield from chapter_walk(walk_redraw(tags, "final", wait_s), wait_s)
+                            turn.push_revisions(frames)
+                            rerender_note(gen, index, total, "rerender", "final", len(frames))
+                finally:
+                    turn.walk_room_back()       # exactly once, whatever happened to the walk or its reader
             turn.hand_room_back()
             chapter_note(gen, index, total, "promote_empty", turn.encoder_skipped)
         if delivered or index >= total or turn._gone() or turn._stop.is_set():
@@ -8508,6 +8515,7 @@ class InlinePictureTurn:
         self._stop = threading.Event()
         self._wake = threading.Condition()    # jobs in, frames out: one lock, reentrant, never held over a draw
         self.lease = None                     # the spare card this turn holds, if it managed to take one (arm_card)
+        self._walk_lease = None               # the room a re-draw borrowed for itself (walk_room_open)
         self._drawing = threading.Event()     # a picture is on the card: its tier may not be handed back yet
         self.chapter = bool(chapter)          # written one chapter at a time?  see images_api.chapter_cycle
         self.chapters = max(1, int(chapters or 1)) if self.chapter else 1
@@ -8920,6 +8928,48 @@ class InlinePictureTurn:
             ok = False                                       # promote; a story is not stopped by one
         self._close_gate()
         return ok
+
+    def walk_room_open(self) -> bool:
+        """The room a re-draw needs, borrowed here when nobody else is standing in it.
+
+        A chapter's own picture and its revisions were assumed to land in the same demote, and mostly they do: the
+        request holds a lease, or the synthesis turn of that very answer stepped the tier down before its first word
+        was decoded.  Not always.  On verify_c46_20261216_194128 the standing worker stepped the tier back up the
+        moment chapter one's lesson closed (server_8002.log:203), its synthesis turn errored one line later (:204),
+        and rev1 was handed a card with all 42 banks resident - 132 MiB free, OutOfMemoryError, frames=0 for every
+        chapter of the book.  So the walk asks for the room itself when nothing holds it, and pays for exactly one
+        demote and one promote when it gets one.
+
+        False is not a failed re-draw: the drawer then takes and gives back the tier per picture, which is the
+        slower path every picture used before any lease existed - and drawing late beats drawing on nothing."""
+        if self._gone():
+            return False
+        if self.lease is not None:
+            return bool(self.lease.held)      # this request's own room: the walk draws in it, returns nothing
+        if self.holds_room():
+            return True                       # the synthesis turn of this very answer is standing in the room
+        lease = self._take_lease()
+        if lease is None:
+            return False                      # no room to be had: each picture takes the tier for itself
+        self._walk_lease = lease
+        return bool(lease.held)
+
+    def walk_room_back(self) -> bool:
+        """The room the walk borrowed for itself, home exactly once - mode=empty, like every chapter boundary.
+
+        ``self.lease`` is a different lease or no lease at all, so the boundary's own hand_room_back() finds nothing
+        of its own to hand over and no promote happens twice; a walk that borrowed nothing answers False and changes
+        nothing.  The chapter cycle calls this from a ``finally``, so a reader who hangs up in the middle of a walk
+        still leaves the banks on the card instead of a parked UNet keeping 5070 from the next request."""
+        lease = self._walk_lease
+        self._walk_lease = None
+        if lease is None:
+            return False
+        with contextlib.suppress(Exception):                  # the lease records a failed promote on its own
+            lease.hand_back(images_api.JIT_PROMOTE_EMPTY)
+        with contextlib.suppress(Exception):                  # a room still held at the end goes home right here
+            lease.release()
+        return True
 
     def _frame(self, field: str, value: dict) -> dict:
         """One SSE frame of its own, wearing this stream's id / created / model: "choices": [] keeps it out of the

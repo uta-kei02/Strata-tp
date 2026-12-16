@@ -641,10 +641,64 @@ class WalkOverHttp(unittest.TestCase):
         for needle in ("phase=rerender revision=rev1", "phase=rerender revision=final", "phase=post_chapter"):
             self.assertTrue(any(needle in line for line in self.said),
                             f"the chapter log never said {needle!r}: {self.said}")
-        # the spare card is whole again, once per chapter, and every hand-back was the cheap one
+        # the spare card is whole again, one balanced staircase for the whole book, and every hand-back was the
+        # cheap one.  Five round trips rather than the off story's four: a walking chapter boundary that nobody is
+        # standing in borrows the room itself (serve/server.py walk_room_open), which is the one thing that keeps
+        # a re-draw off a card whose banks all came back up between two chapters -- verify_c46_20261216_194128.
         wait_tier_back(self.engine)
-        self.assertEqual([a[0] for a in self.engine.asks], ["demote", "promote"] * 4, self.engine.asks)
-        self.assertEqual(self.engine.modes, ["empty"] * 4, self.engine.modes)
+        self.assertEqual([a[0] for a in self.engine.asks], ["demote", "promote"] * 5, self.engine.asks)
+        self.assertEqual(self.engine.modes, ["empty"] * 5, self.engine.modes)
+
+    def test_every_revision_and_the_teaching_pass_are_asked_while_the_tier_is_down(self):
+        """A re-draw asked of a card with every bank resident is no re-draw at all: 194128 proves it.
+
+        That box promoted chapter one's banks the moment its lesson closed (server_8002.log:203), the synthesis
+        turn errored one line later (:204), and rev1 went in on 132 MiB free: OutOfMemoryError, frames=0 for
+        chapter one (:205) and for every chapter after it (:282, :347, :420, :422).  The ledger can only say
+        "balanced" after the fact, so this test asks the question at the moment it matters: it wraps the two hands
+        serve uses (serve/images.py jit_progressive_rerender / jit_post_chapter_walk) and records, on the way in,
+        what the tier was and which ask was the newest.  Every one of the five re-draws and the teaching pass must
+        be standing inside a step-down that has not been answered yet - newest ask "demote", state not "active" -
+        and all of them together may cost exactly one staircase, because the walk returns the room once and the
+        chapter boundary never promotes twice.
+
+        Recorded through the module attribute, which is how server.py reads it at call time, so the wrapper is the
+        real hand with one note taken on the way through: what the drawer receives down the pipe is untouched."""
+        self.start(True)
+        real_redraw, real_teach = images_api.jit_progressive_rerender, images_api.jit_post_chapter_walk
+        seen: list = []
+
+        def spy(which: str, hand):
+            def wrapped(*args, **kwargs):
+                seen.append((which, str(args[4]) if which == "rerender_chapters" else "",
+                             self.engine.state, [a[0] for a in self.engine.asks]))
+                return hand(*args, **kwargs)
+            return wrapped
+
+        with self.watched() as commands:
+            with mock.patch.object(images_api, "jit_progressive_rerender",
+                                   spy("rerender_chapters", real_redraw)), \
+                 mock.patch.object(images_api, "jit_post_chapter_walk", spy("post_chapter_evolve", real_teach)):
+                payloads, frames = self.story(self.ON)
+            asked = commands(want=6)
+        # the walk ran, and it ran the whole way: four revisions, the teaching pass, then the last four
+        self.assertEqual([row[0] for row in seen],
+                         ["rerender_chapters"] * 4 + ["post_chapter_evolve", "rerender_chapters"], seen)
+        self.assertEqual([row[1] for row in seen][:4], ["rev1", "rev2", "rev3", "rev4"], seen)
+        self.assertEqual(seen[-1][1], "final", seen)
+        for which, revision, state, asks in seen:
+            self.assertNotEqual(state, "active", f"{which} {revision!r} was asked of a card with its banks up: {asks}")
+            self.assertEqual(asks[-1], "demote", f"{which} {revision!r} walked after the promote: {asks}")
+        # the drawer got the same commands it always got, notes or no notes
+        names = [str(row.get("cmd") or "") for row in asked]
+        self.assertEqual(names.count("rerender_chapters"), 5, names)
+        self.assertEqual(names.count("post_chapter_evolve"), 1, names)
+        # and the room the walk borrowed came home: one staircase, all of it the cheap promote
+        wait_tier_back(self.engine)
+        asks = [a[0] for a in self.engine.asks]
+        self.assertEqual(asks, ["demote", "promote"] * (len(asks) // 2), self.engine.asks)
+        self.assertEqual(self.engine.modes, ["empty"] * len(self.engine.modes), self.engine.modes)
+        self.assertEqual(asks.count("promote"), 5, self.engine.asks)
 
     def test_the_same_story_with_the_switch_unsaid_ships_four_pictures_and_nothing_else(self):
         """Off is the chapter cycle that ran before the walk existed: four pictures, no re-draw, same tier ledger.
