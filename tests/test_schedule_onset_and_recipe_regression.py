@@ -410,6 +410,16 @@ class BackgroundRetreatCase(DeterministicTestCase):
             # the held-out question is the next file's subject; this one is about
             # where a retreating walk is put back, so the referee stays scripted
             "generalisation_gate": False,
+            # The divergence watch was written after this file, and it grades the
+            # same chunk for a loss that ran away from the loss it started on.  This
+            # fixture's lesson does exactly that inside every chunk -- 2e-06 -> 3.3
+            # on the first, then 0.169232 -> 3.28 out of the restored weights -- so
+            # it retires the lesson at step 8 and the regression guard under test
+            # here never gets to speak at all.  A ratio of zero turns that one
+            # reading off (chunk_divergence_verdict only trusts a positive ratio);
+            # the divergence watch itself stays pinned, on the real 07:20 numbers,
+            # in test_graduation_requires_generalisation_and_retarget.py:235-263.
+            "bg_divergence_loss_ratio": 0.0,
         }
         base.update(kw)
         return bg_config(state_dir, **base)
