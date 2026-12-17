@@ -160,6 +160,15 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots = fa
 // piece of one boundary and nothing else.
 long long refill_parked(Model& m, int max_rows, long long max_bytes);
 
+// Has this lease already handed the block containing `p` back to the host? A parked row's bytes live in a plain
+// pageable block, and the prompt path reads them LATER than it latches them: prefill.cu:1610-1621 puts a table
+// entry's value into the pass's own copy list, and stage_in issues that copy a layer at a time afterwards. A bank
+// lease that lets such a block go while a round is still inside it shows up as a read fault at the head of the
+// source range, inside libc's memcpy. The lease's release rule is what prevents that; this is the net under it, and
+// the diagnosis when it fires. Takes no lock (the asker is a prompt pass), and answers "no" for a pass that never
+// saw a bank move.
+bool park_let_go(const void* p);
+
 }  // namespace banks
 }  // namespace l2
 }  // namespace fnx

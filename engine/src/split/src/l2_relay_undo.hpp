@@ -1,0 +1,115 @@
+//  Which way a re-lay's undo may read a row back, and who may be asked to trade at all.
+//
+//  A re-lay (l2_offload.cu's relay_picks()) moves a newcomer's bytes into the arena row a victim leaves behind. With
+//  FNX_L2_DROP_HOST the tier gave its page-locked RAM copies back, so the victim's bytes take over the row the
+//  newcomer was read from. Give any step after that up and the undo has to read the newcomer's bytes back OUT OF THE
+//  ARENA ROW and write them where they came from - and the arena is the tier's own memory: banked, with every bank's
+//  access set to the device only (l2_banks.cu:167-190 map_bank()), so nothing in the process can read those addresses
+//  from a CPU. What the 8010 run died of, three times on 2026-12-17, is exactly that: a READ fault at the head of a
+//  source range inside libc's memcpy, on the request thread, each time right after a bank demote - the run's state
+//  was partial_l3, which is what put enough parked rows in front of a failure exit for the undo to be reached at all.
+//
+//  So the question per destination is not "memcpy or cudaMemcpy" by habit; it is decided by what the SOURCE is. A
+//  byte range the arena owns goes over the copy engine (cudaMemcpy DeviceToHost, on the tier's context, the same
+//  pairing every other step of that file already uses). A byte range in host memory - a page-locked row, or a bank
+//  lease's park block - stays a plain memcpy. A source the arena owns never goes to a CPU, and the route function
+//  below is what makes that a checked answer instead of a caller's assumption.
+//
+//  The other half is why a parked row may not be a newcomer in the first place. A demote holds a row's bytes in the
+//  lease's own pageable block and points the cards' host entries at them (l2_banks.cu:1536-1553), then sets the
+//  tier's seat to -1. So with FNX_L2_DROP_HOST a parked row still looks to a re-lay like "an outside expert with a
+//  pair of host rows" - while the memory behind those rows is the lease's to release, and the entries themselves are
+//  the lease's to hand back. Adopting such a row would copy over memory that can go away under it, write the victim's
+//  bytes into the lease's parked copy, and leave the lease's ledger naming an entry somebody else now owns. The 2Q
+//  boundary stopped doing that the same way (l2_offload.cu:1975 hands banks::holds_row() to hand_back_land()); this
+//  is the relay's turn, at the pick and at the hand-over.
+//
+//  Everything here is decision logic with no CUDA, no allocation and no global state, so a CPU desk test drives the
+//  whole table (tools/l2_relay_undo_test.cpp). What a caller does with the answers is exercised on a card.
+#pragma once
+
+#include <cstddef>
+
+namespace fnx {
+namespace l2 {
+namespace relay {
+
+// Does p name a byte inside the half-open span [base, base + bytes)? Null-safe on both sides - no base, no pointer,
+// or an empty span says no. The head is what classifies a copy source here: a range that STARTS inside a span was
+// addressed by whoever owns it, whatever its length, and a source that starts just outside it belongs to somebody
+// else. Both edges are checked separately by the desk test.
+inline bool names_span(const void* base, size_t bytes, const void* p) noexcept {
+    if (!base || !p || bytes == 0) return false;
+    const char* b = static_cast<const char*>(base);
+    const char* q = static_cast<const char*>(p);
+    return q >= b && q < b + bytes;
+}
+
+// How one destination's bytes may be read back, or whether anything may be read at all.
+//   Dma  - the source is the tier's own arena: only the copy engine can read it.
+//   Cpu  - the source is host memory: a plain memcpy is right.
+//   Skip - there is nothing this pair can read back: the row it sat on has no seat, or its seat sits inside a bank
+//          the card has handed back, so both the read-back and the restore would be addressed into memory the tier
+//          does not hold. The pair is left where it landed rather than guessed at.
+enum class Route { Skip, Dma, Cpu };
+
+struct Decision {
+    Route route = Route::Skip;
+    const char* why = "";   // empty when the route needs no explanation
+};
+
+// Is a seat something a copy may be addressed through at all - a real offset, into a span the card still maps? The
+// ledger owns the second half (only it knows which banks are up), and a seat of -1 is what a demote leaves behind.
+// Both halves are asked before a WRITE into the arena as well as before a read back, so the two can never disagree
+// about when a row has stopped being real.
+inline bool seat_is_real(long long seat, bool seat_live) noexcept { return seat >= 0 && seat_live; }
+
+// The undo's one question, in the order the answers matter: first whether the seat is real at all, then whether the
+// span it names is still mapped, and only then what kind of memory the source is. `seat_live` is the caller's answer
+// from the bank ledger (banks::span_live over this row's span), because only the ledger knows which banks are up.
+inline Decision put_back_route(const void* arena, size_t arena_bytes, long long seat, bool seat_live,
+                               const void* src) noexcept {
+    Decision d;
+    if (seat < 0) {
+        d.why = "the victim's row has no seat to read back from";
+        return d;
+    }
+    if (!seat_is_real(seat, seat_live)) {
+        d.why = "the victim's seat sits in a bank the card has handed back";
+        return d;
+    }
+    if (!src) {
+        d.why = "the row an undo would read is not addressed";
+        return d;
+    }
+    if (names_span(arena, arena_bytes, src)) {
+        d.route = Route::Dma;   // the arena is device-side memory: the copy engine reads it
+        return d;
+    }
+    d.route = Route::Cpu;   // a page-locked row or a lease block: host memory, so the CPU may read it
+    return d;
+}
+
+// Every fact a candidate has to answer before a re-lay may take its row. One of them false and the entry is simply
+// not a trade partner this pass - the next candidate answers instead, and not one byte moves.
+struct NewcomerFacts {
+    bool resident = false;     // the tier holds it already (an arena seat): then it is a victim, never a newcomer
+    bool wanted = false;       // it was picked at all over the window being traded on
+    bool holds_slot = false;   // a first-tier slot holds its weights: those bytes are the card's, not this tier's to take
+    bool ram_pair = false;     // a host row a copy can be read from, on every card
+    bool parked = false;       // a bank lease answers this row from L3: those "host rows" are the lease's park block
+};
+
+inline bool may_be_newcomer(const NewcomerFacts& f) noexcept {
+    return !f.resident && f.wanted && !f.holds_slot && f.ram_pair && !f.parked;
+}
+
+// May the row an expert leaves behind be handed to another row - the card's table entry and the host mirror that
+// follows it? Not while a bank lease still answers it: the pointer is the lease's, and the lease recorded the
+// ENTRY's address (l2_banks.cu:1543-1544) so it can hand it back on its own schedule. Whoever adopted it would read
+// memory the lease is free to let go, and the lease would hand back an entry that names somebody else's row.
+inline bool may_hand_over_row(bool parked_now) noexcept { return !parked_now; }
+
+}  // namespace relay
+}  // namespace l2
+}  // namespace fnx

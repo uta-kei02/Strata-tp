@@ -7857,7 +7857,7 @@ def strata_image_for(svc: Service, options: dict, prompt: str, negative=None, si
 
 
 JIT_TAP_PROBE_S, JIT_SEED_ASK_S = 45.0, 8.0          # the two asks a synthesis turn may make of the text engine
-JIT_TAP_NONCE = "u7k2"                                # cache-breaking prefix for the tap retry (deterministic)
+JIT_TAP_NONCE_HEX = 6                                 # how many hex digits break the cache on a tap retry
 
 
 def jit_ask_wait(gen, key: str, fallback: float) -> float:
@@ -7869,6 +7869,18 @@ def jit_ask_wait(gen, key: str, fallback: float) -> float:
         return fallback
 
 
+def jit_tap_nonce() -> str:
+    """The cache-breaking prefix of a tap retry, fresh for every trial.
+
+    It used to be one fixed word, and the fixed word was a bug of its own: the engine's prefix cache is keyed by the
+    tokens it has read, so a prompt asked twice in a row is fully reused on the second asking - and a retry prefixed
+    with the same word every time had been read into that cache once already, by the first asking.  A 4-chapter novel
+    drawn twice on one live engine therefore landed 0 prefill rows on both attempts and lost the second novel's
+    pictures, while the first novel's were fine.  Lower-case hex, so the prefix tokenizes the same way every time.
+    """
+    return uuid.uuid4().hex[:JIT_TAP_NONCE_HEX]
+
+
 def jit_tap_probe(svc: Service, checkpoint: str, words: str, tap_dir: str, cold: int = 8,
                   taplayer=None) -> tuple:
     """The hidden states a one-shot synthesis draw needs, taken from the engine that is already on the cards.
@@ -7878,16 +7890,27 @@ def jit_tap_probe(svc: Service, checkpoint: str, words: str, tap_dir: str, cold:
     prompt tail the streaming path would have caught.  It rides in a thread behind a capped join, because a side
     ask waits for the inference FIFO and somebody else may be holding it: the "pre" row lands as soon as the
     prompt has been read, which is all the worker needs, so a probe still answering when the cap runs out is not
-    a failure.  (None, None) means there is nothing to grow from - an engine that cannot tap, one that is not
-    loaded, a replica setup whose prompt never reaches this engine, or a prompt whose whole cache was reused."""
+    a failure.  -> (pre, post, why): when there is nothing to grow from, pre and post are None and `why` is the
+    sentence that says which way it went (serve/images.py TAP_*).  Silent before, and the live box read "the prompt
+    reused its whole cache" for an engine that had crashed and was still coming back up - four different failures
+    wearing one message, and only one of them is a cache."""
     eng = svc.engine
-    if not getattr(eng, "can_tap", False) or not svc.loaded():
-        return None, None
+    why = (images_api.TAP_NO_BUILD if not getattr(eng, "can_tap", False)
+           else images_api.TAP_NOT_LOADED if not svc.loaded() else "")
+    if why:
+        print(f"[strata] synthesis: no tap for {checkpoint}: {why}", flush=True)
+        return None, None, why
     hooks = getattr(eng, "tap_hooks", None)
     if hooks is None:
-        return None, None
+        print(f"[strata] synthesis: no tap for {checkpoint}: {images_api.TAP_NO_HOOKS}", flush=True)
+        return None, None, images_api.TAP_NO_HOOKS
+    wait_s = jit_ask_wait(svc.images, "tap_wait_s", JIT_TAP_PROBE_S)
+
     def one_attempt(body: dict) -> tuple:
-        """Single tap attempt: run body through the engine with tap hooks, return (pre, post) or (None, None)."""
+        """Single tap attempt: run body through the engine with tap hooks.
+
+        -> (pre, post, still_queued): `still_queued` says the cap ran out with the ask unfinished, which tells the
+        caller whether the empty answer means a cache hit or an engine that was never going to get to it."""
         rows: list = []
 
         def hook(line: str) -> None:
@@ -7904,9 +7927,11 @@ def jit_tap_probe(svc: Service, checkpoint: str, words: str, tap_dir: str, cold:
                 side_generation(svc, body, cancel)
 
         worker = threading.Thread(target=ask, name="xmoe-jit-probe", daemon=True)
+        queued = True
         try:
             worker.start()
-            worker.join(timeout=jit_ask_wait(svc.images, "tap_wait_s", JIT_TAP_PROBE_S))
+            worker.join(timeout=wait_s)
+            queued = worker.is_alive()
         finally:
             with contextlib.suppress(ValueError):
                 hooks.remove(hook)
@@ -7914,16 +7939,19 @@ def jit_tap_probe(svc: Service, checkpoint: str, words: str, tap_dir: str, cold:
                 cancel.set()                          # the cap ran out: stop the ask
         pre = next((r for r in reversed(rows) if r.get("kind") == "pre"), None)
         post = next((r for r in reversed(rows) if r.get("kind") == "post"), None)
-        return pre, post
+        return pre, post, queued
 
-    pre, post = one_attempt(images_api.jit_probe_body(svc.model, words))
+    pre, post, queued = one_attempt(images_api.jit_probe_body(svc.model, words))
     if pre is None:
-        print("[strata] synthesis: the tap caught no rows; retrying with a cache-breaking nonce", flush=True)
-        pre, post = one_attempt(images_api.jit_probe_body(svc.model, words, JIT_TAP_NONCE))
+        nonce = jit_tap_nonce()
+        print(f"[strata] synthesis: the tap caught no rows for {checkpoint}; retrying as a prompt the engine has "
+              f"not read (nonce={nonce})", flush=True)
+        pre, post, queued = one_attempt(images_api.jit_probe_body(svc.model, words, nonce))
     if pre is None:
-        print(f"[strata] synthesis: the tap caught nothing for {checkpoint}; the prompt reused its whole cache, "
-              "so there are no rows to grow from", flush=True)
-    return pre, post
+        why = images_api.TAP_STILL_WAITING.format(wait=wait_s) if queued else images_api.TAP_CACHE_HIT
+        print(f"[strata] synthesis: the tap caught nothing for {checkpoint}: {why}", flush=True)
+        return None, None, why
+    return pre, post, ""
 
 
 def jit_seed_prompts(svc: Service) -> str:

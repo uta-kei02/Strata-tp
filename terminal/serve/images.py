@@ -103,6 +103,21 @@ RUNNERS = ("sd-cli", "sdxl_python", "comfy_api")
 # what a request or a browse_roots entry may name.
 JIT_RUNNER = "xmoe_rw_jit"
 ALL_RUNNERS = RUNNERS + (JIT_RUNNER,)
+# Why a synthesis draw found no hidden states to grow from, said in one sentence each.  The probe (serve/server.py
+# jit_tap_probe), the job that gives up (ImageGen._run_jit) and the turn that falls back (JitTurn._run) all quote
+# this table, so the operator sees which of the four it was rather than one guess covering all of them: the live box
+# answered "this prompt reused its whole cache" for an engine that had died and not finished loading, which is the
+# one of these a cache can do nothing about.
+TAP_NO_ENGINE = ("a synthesis draw needs the engine's tap, and this server has no text engine running to take one "
+                 "from")
+TAP_NOT_LOADED = ("a synthesis draw needs the engine's tap, and the text engine that is running has no model loaded "
+                  "to take one from")
+TAP_NO_BUILD = "a synthesis draw needs the engine's tap, and this engine build cannot leave one behind"
+TAP_NO_HOOKS = "a synthesis draw needs the engine's tap, and this engine exposes no tap hooks to catch it"
+TAP_CACHE_HIT = ("the vessel left no hidden states to grow from: this prompt reused its whole cache, so there was "
+                 "nothing to tap")
+TAP_STILL_WAITING = ("the vessel left no hidden states to grow from: the probe's ask was still waiting behind the "
+                     "engine when its {wait:g} s cap ran out")
 # one directory listing stops here (a model folder can hold thousands of files; the page filters what it got)
 BROWSE_LIMIT = 1000
 # "browse:<root id>:<rel path>", the way a request names one picked file; the rel path may hold ":" but never "\"
@@ -1598,8 +1613,7 @@ class ImageGen:
         probe = self.tap_probe
         if not callable(probe):
             self.totals["failed"] += 1
-            raise ImageJobFailed("a synthesis draw needs the engine's tap, and this server has no text engine "
-                                 "running to take one from")
+            raise ImageJobFailed(TAP_NO_ENGINE)
         work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
         tap = jit_tap_dir(self)
         worker = None
@@ -1609,11 +1623,19 @@ class ImageGen:
         keep = jit_resident(jit_config(cfg, s, job))
         out = work / "out.png"
         try:
-            pre, post = probe(str(ck), job["prompt"], str(tap), s["cold"], s["taplayer"])
+            # (pre, post, why) from the server's probe; a probe that only ever answered (pre, post) - every harness
+            # that predates the reason, and any third-party wiring - is still read correctly, and gets the cache
+            # answer it always got.
+            got = probe(str(ck), job["prompt"], str(tap), s["cold"], s["taplayer"])
+            pre, post, why = (list(got) + [None, TAP_CACHE_HIT])[:3] if isinstance(got, (tuple, list)) else (
+                got, None, TAP_CACHE_HIT)
             if not pre or not pre.get("path"):
                 self.totals["failed"] += 1
-                raise ImageJobFailed("the vessel left no hidden states to grow from: this prompt reused its whole "
-                                     "cache, so there was nothing to tap")
+                reason = str(why or "").strip() or TAP_CACHE_HIT
+                # raise alone leaves nothing in the log: the job's error reaches the client's chat answer and stops
+                # there, so the reason has to be written down where the person watching the card can grep it
+                self._say(f"image job failed: {reason}")
+                raise ImageJobFailed(reason)
             try:
                 if keep:
                     # the picture lands in the worker's own folder, not this one: the turn that finally closes that
@@ -4419,6 +4441,8 @@ class JitTurn:
                     return
             elif not self.has_pre.wait(max(1.0, float(self.s["tap_wait_s"]))):
                 self.state = "no tap"                  # the prefill left nothing to catch: draw the plain way
+                self.gen._say("jit: phase=tap event=no_rows: the answer's prompt reused its whole cache, so this "
+                              "turn has no rows of its own; the picture will ask the engine for a probe instead")
                 return
             step = _l2_demote_turn(self.svc, self.gen, self.job, jit_policy_cfg(self.cfg, self.s), self.cancel,
                                    self._promote_mode)
@@ -4427,6 +4451,8 @@ class JitTurn:
             self._room_taken.set()                     # the room is ours: the chapter may write, and may draw
             if self._claim and not self.has_pre.wait(max(1.0, float(self.s["tap_wait_s"]))):
                 self.state = "no tap"                  # the chapter left no rows to grow from: ordinary draw
+                self.gen._say("jit: phase=tap event=no_rows: this chapter left no rows of its own; the picture will "
+                              "ask the engine for a probe instead")
                 return
             keep = jit_resident(jit_config(self.cfg, self.s, self.job))
             if keep:

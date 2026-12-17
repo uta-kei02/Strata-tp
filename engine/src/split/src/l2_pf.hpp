@@ -52,6 +52,16 @@ const Ctx& ctx();
 // the prompt path asks this before it changes anything
 bool use();
 
+// Is a prompt pass in flight? A pass latches host addresses into its own copy list (prefill.cu:1610-1621 puts a
+// parked block's address into p.copies[l]) and issues the copies LATER, on the pass's own thread, so "the table
+// entry no longer names those bytes" says nothing about a pass that read the entry a moment ago. pass_begin() opens
+// the scope at the guard prefill.cu already declares for every pass - tier or not - and end_pass() closes it, so a
+// throw out of a collective cannot leave the flag standing. pass_active() answers with no lock and no wait: true
+// while such a guard is open, or while the tier's own pass flag stands. Nothing else in this namespace takes a
+// caller's lock, and nothing here is on a path a token waits on: a bank lease asks once per hand-back.
+void pass_begin();
+bool pass_active();
+
 // The streamed-expert slots are the prompt path's second allocation: one envelope (env_bytes, cut into npipe slots
 // by split_slots) that sits on the tier next to the arena. FNX_L2_BANK_MIB's demotion (l2_banks.cu) is asked for
 // MiB, and leaving those slots mapped while it works means the borrower gets less room than it named - so a demote

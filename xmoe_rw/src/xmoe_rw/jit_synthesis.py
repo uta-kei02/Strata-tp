@@ -2356,6 +2356,14 @@ class SyntheticCondTeacher:
 
     ``text_gain`` adds a prompt-derived term the bridge cannot predict; it is
     ``0.0`` by default so a CPU run measures learnability, not noise.
+
+    ``device`` / ``dtype`` name the plane the readout lives on, the way the real
+    ``clip_dual`` teacher is handed ``resolve_device(cfg.device)`` and ``cfg.dtype``
+    (:func:`build_teacher`).  A tap arrives on whatever card the engine parked it
+    on, and torch casts a dtype but never a device, so a host-resident weight
+    multiplied against a card-resident tap is a hard error and not a slow path.
+    The default stays the host, so every CPU fixture reads the numbers it always
+    read.
     """
 
     def __init__(
@@ -2372,6 +2380,8 @@ class SyntheticCondTeacher:
         text_gain: float = 0.0,
         n_clip_tensors: int = 0,
         pool_mode: str = "mean",
+        device: str = "cpu",
+        dtype: Any = "auto",
     ) -> None:
         if anchor_dim <= 0 or latent_dim <= 0 or prompt_dim <= 0:
             raise JitSynthesisError("teacher geometry must be positive")
@@ -2390,6 +2400,13 @@ class SyntheticCondTeacher:
         self.encode_calls = 0
         self.backend = TEACHER_SYNTHETIC
         self.n_clip_tensors = int(n_clip_tensors)
+        # resolved the way ``clip_teacher._teacher_dtype`` resolves it, through the
+        # same ``resolve_core_dtype`` the core uses: ``auto`` is bf16 on a card and
+        # fp32 on the host, and asking about a non-CUDA device never touches the
+        # driver.  ``clip_teacher`` itself is optional here (see :2521), so the rule
+        # comes from the runtime module rather than from the teacher that fell back.
+        self.device = torch.device(str(device))
+        self.dtype, _ = R.resolve_core_dtype(str(self.device), dtype)
         gain = 1.0 / math.sqrt(self.latent_dim)
         gen = torch.Generator()
         gen.manual_seed(self.seed)
@@ -2405,27 +2422,35 @@ class SyntheticCondTeacher:
         self.token_bias = torch.randn(self.n_prompt_tokens, self.prompt_dim, generator=gen) * (
             gain * 0.25 * self.target_scale
         )
+        # drawn on the host with its own generator, exactly as ``synthetic_tap``
+        # does, so one seed is one teacher whatever card it is headed for; only the
+        # finished set is handed to the plane it will be multiplied on.
+        for name in ("W_down", "W_pe", "W_pool", "token_gain", "token_bias"):
+            setattr(self, name, getattr(self, name).to(device=self.device, dtype=self.dtype))
 
     def encode(self, text: str, hidden: Any) -> tuple[torch.Tensor, torch.Tensor]:
         self.encode_calls += 1
         key = sequence_embedding(hidden, mode=self.pool_mode, dim=self.anchor_dim)
         if key.dim() == 1:
             key = key.unsqueeze(0)
-        z = key.to(self.W_down.dtype) @ self.W_down
+        # the tap rides the card the engine parked it on and the readout rides the
+        # plane this teacher was built for; both have to travel before the multiply,
+        # because ``to(dtype=...)`` alone leaves the tap where it is.
+        z = key.to(device=self.W_down.device, dtype=self.W_down.dtype) @ self.W_down
         z = z / z.norm(dim=-1, keepdim=True).clamp_min(1e-9)
         cond = z @ self.W_pe
         pooled = (z @ self.W_pool) * self.target_scale
         # the per-token ramp rides the token axis, so it needs a trailing 1 to
         # broadcast across prompt_dim rather than collide with it
-        cond = cond.unsqueeze(1) * self.token_gain.to(cond.dtype).view(1, -1, 1)
-        cond = cond + self.token_bias.to(cond.dtype).unsqueeze(0)
+        cond = cond.unsqueeze(1) * self.token_gain.to(cond).view(1, -1, 1)
+        cond = cond + self.token_bias.to(cond).unsqueeze(0)
         if self.text_gain and text:
             noise = torch.randn(
                 self.n_prompt_tokens,
                 self.prompt_dim,
                 generator=torch.Generator().manual_seed(_text_seed(text, salt="teacher_text")),
             )
-            cond = cond + self.text_gain * noise.to(cond.dtype).unsqueeze(0)
+            cond = cond + self.text_gain * noise.to(cond).unsqueeze(0)
         return cond, pooled
 
     def close(self) -> None:
@@ -2566,6 +2591,8 @@ def build_teacher(
             seed=int(seed),
             pool_mode=cfg.pool_mode,
             n_clip_tensors=int(n_clip) if n_clip is not None else count_clip_tensors(checkpoint),
+            device=resolve_device(cfg.device),
+            dtype=str(cfg.dtype),
             **kwargs,
         )
     if name in (TEACHER_CLIP_L, TEACHER_OPEN_CLIP_G):

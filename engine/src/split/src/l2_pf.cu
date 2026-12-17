@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -98,7 +99,12 @@ struct S {
     cudaEvent_t ev_cons[NCARD][PF_PASS_MAX] = {};
     cudaEvent_t ev_pull[NCARD][PF_PASS_MAX] = {};   // an addend has landed in a card's landing slot (the pull lane records it)
     cudaEvent_t ev_read[NCARD][PF_PASS_MAX] = {};   // ... and the card's sum has read it again (that card records it)
-    bool pass = false;
+    // Two flags a DIFFERENT thread asks about: a bank lease wants to know whether a prompt pass is in flight before
+    // it hands a host block back (prefill.cu reads what it latched later, on its own thread). Plain bools would let
+    // that reader spin on a cached byte forever, so both are atomic; every `s.pass &&` below is an acquire load,
+    // which on x86 is the same single mov it was before. The writes are pass boundaries, never a layer.
+    std::atomic<bool> pass{false};
+    std::atomic<int> in_prefill{0};   // guards open right now, tier pass or not
     int nk = 0, rows = 0;
     int filled_to = -1;         // the deepest layer whose slot fill this pass has handed to sc (layer_in runs each one once)
     // FNX_L2_PF_TIMING only: four marks per step (tm_a / tm_b on whatever lane carries the rows, tm_d / tm_c on the
@@ -483,6 +489,20 @@ const Ctx& ctx() {
 bool use() {
     const S& s = g();
     return s.ok;
+}
+
+// The prompt pass opens its scope here and closes it in end_pass(), from the one guard prefill.cu:1531 already
+// declares - so a pass that throws out of an NCCL group closes it too, and a run with no tier at all is counted the
+// same way as one with it (the stage copies read the parked host bytes either way).
+void pass_begin() {
+    g().in_prefill.fetch_add(1, std::memory_order_seq_cst);
+}
+
+// Lock-free, and cheap enough for the prompt path to ask once per staged row: the tier's own flag answers for a
+// plan() that has started but whose guard is not the asker, and the depth answers for every pass the guard covers.
+bool pass_active() {
+    S& s = g();
+    return s.pass.load(std::memory_order_seq_cst) || s.in_prefill.load(std::memory_order_seq_cst) > 0;
 }
 
 // A bank demotion (l2_banks.cu) borrows the tier's MiB while the LLM keeps answering. These three are the door it
@@ -1355,6 +1375,8 @@ void timing_report() {
 void end_pass() {
     S& s = g();
     s.pass = false;
+    if (s.in_prefill.load(std::memory_order_seq_cst) > 0)
+        s.in_prefill.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 }  // namespace pf
