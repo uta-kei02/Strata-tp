@@ -24,6 +24,7 @@
 #include "l2_dec.hpp"
 #include "l2_offload.hpp"
 #include "l2_pf.hpp"
+#include "l2_park_release.hpp"
 
 #include <cuda_runtime.h>
 #if !FNX_HIP
@@ -543,6 +544,8 @@ struct Victim {
     size_t off = 0, bytes = 0;
     size_t need = 0;   // host bytes held for the cards whose copy was gone (0: the original is still there)
     char* block = nullptr;
+    size_t blk_bytes = 0;   // the span malloc was given (a one-shot lane packs the whole arena row, so it is wider
+                            // than `need`, and a reader faulting past the end faults inside THAT span)
     bool one_shot = false;
     size_t row_pre[NCARD] = {}, blk_of[NCARD] = {}, gs[NCARD] = {}, ds[NCARD] = {};
     bool miss[NCARD] = {}, moved_ptr[NCARD] = {};
@@ -576,8 +579,14 @@ struct G {
     std::vector<Bank> banks;
     std::vector<Victim> out;   // rows in L3, ascending by entry
     size_t ram_held = 0;       // bytes of `out` we are holding
-    std::vector<char*> stray_blocks;   // a block some card's table still points at; given back once it does not
+    // Blocks the release rule would not free yet: a prompt pass or a host worker still inside a round, or a table
+    // entry that still names a byte inside them. Kept with their size so a quieter boundary can hand them back -
+    // see collect_stray(), which is what stops this list growing over a long run of leases.
+    std::vector<Parked> stray_blocks;
     size_t stray_held = 0;
+    // Every span this lease has handed back, so a prompt pass can ask whether a stage copy's source is already gone
+    // (park_let_go). Written under `mu`, read with no lock at all by the prompt path.
+    LetGoRing let_go;
     bool pf_down = false;
     size_t pf_bytes = 0;
     bool munlocked = false;
@@ -708,7 +717,8 @@ void clamp_demote_room(l2::Ctx& c, const std::vector<Bank>& banks) {
 // A held block belongs to this lease alone, but a card's host table may be pointing straight at it. Where the entry
 // ought to point while the block is held. A card that never lost its copy was never redirected at all - its entry
 // still says its own host block - so answering "block + offset" for it would make give_back_entry() declare the
-// block somebody else's and park it in `stray_blocks` for the rest of the run.
+// block somebody else's: the release parks it in `stray_blocks`, and collect_stray() keeps refusing it for as long
+// as that foreign value is in the entry, because the card that wrote it may still hold a copy of our address.
 inline const char* held_gu_of(const Victim& v, int t) {
     if (!v.miss[t]) return v.was_gu[t];
     return v.block ? v.block + v.blk_of[t] : nullptr;
@@ -738,6 +748,113 @@ bool give_back_entry(Victim& v) {
     return true;
 }
 
+// ------------------------------------------------------------------ when a park block may go back to the host
+//
+// Two moments free one - a record a between-rounds trade made stale, and the release of a row that came back - and
+// both ask the same question here, so they cannot disagree about when a park block is gone. The answer has to be
+// taken NOW and not "a moment ago": a prompt pass latches the table's address into its own copy list at plan time
+// and reads it layer by layer afterwards (prefill.cu:1610-1621 and :1673), and a host MoE worker is still reading a
+// window it was handed before the entry went home.
+Standstill standstill_now() {
+    Standstill st;
+    // With the decode tier off there is no host worker to be busy, and quiesce()'s device syncs are the whole
+    // standstill - the same reasoning the release has always stood on (see its comment below).
+    st.workers_out = dec::map(0) == nullptr || dec::host_idle();
+    // The prompt pass is the half this file used not to ask about at all.
+    st.pass_out = !pf::pass_active();
+    return st;
+}
+
+// The same question with the patience the release has always had (25 tries x 2 ms, mirrored from
+// l2_offload.cu:3146-3157). Only the worker half is waited for: a prompt pass belongs to a request thread, and the
+// stray list exists precisely so a block waits for the next quiet boundary instead of anybody waiting for the pass.
+Standstill standstill_drained() {
+    Standstill st = standstill_now();
+    for (int attempt = 0; dec::map(0) != nullptr && !st.workers_out && attempt < DRAIN_TRIES; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        st.workers_out = dec::host_idle();
+    }
+    st.pass_out = !pf::pass_active();
+    return st;
+}
+
+// How many entries of the model's own host tables point inside this block. prefill.cu:1610-1621 lays a stage copy
+// out of exactly these two vectors, so a non-zero answer is a source in memory this lease is about to take away:
+// the fault named before it happens rather than as a READ at the head of libc's memcpy afterwards.
+int table_refs(const Model& m, const char* base, size_t bytes) {
+    int hits = 0;
+    for (const CardW& cw : m.cards) {
+        hits += refs_inside(cw.cpu_host_gu.data(), cw.cpu_host_gu.size(), base, bytes);
+        hits += refs_inside(cw.cpu_host_dn.data(), cw.cpu_host_dn.size(), base, bytes);
+    }
+    return hits;
+}
+
+// The pass half, asked again at the moment of the decision. A host worker's round was already running when the
+// standstill was taken, so "a moment ago" is an honest reading for it; a prompt pass is not - the request thread
+// starts one whenever it likes, and that pass latches its copy list before this lease has answered. Two atomic
+// loads and no wait: the answer for a pass that just started is "park it", which is what the stray list is for.
+inline Standstill reask(const Standstill& quiet) {
+    Standstill st = quiet;
+    st.pass_out = !pf::pass_active();
+    return st;
+}
+
+// Hand one park block back, or keep it. Free it when the entry is home, no table anywhere names a byte inside it,
+// and the run is standing still; park it otherwise. Parking is not a failure - it is the lease holding RAM for a
+// while - and a block parked because a table entry we may not change still points inside it is worth saying once.
+void release_park_block(G& s, const Model* m, const Victim& v, bool entry_back, const Standstill& quiet,
+                        const char* who) {
+    if (!v.block) return;
+    const int refs = m ? table_refs(*m, v.block, v.blk_bytes) : 0;
+    const Standstill now = reask(quiet);
+    if (may_let_go(entry_back, now, refs)) {
+        std::free(v.block);
+        s.let_go.note_let_go(v.block, v.blk_bytes);
+        return;
+    }
+    s.stray_blocks.push_back({v.block, v.blk_bytes, v.need});
+    s.stray_held += v.need;
+    static int said = 0;
+    if (said < 3) {
+        ++said;
+        const char* why = (refs > 0)          ? "a host table entry still names a byte inside it"
+                          : (!now.workers_out) ? "a host MoE worker is still inside a round"
+                          : (!now.pass_out)    ? "a prompt pass is still inside its staging copies"
+                                               : "the entry this lease wrote did not come home";
+        std::fprintf(stderr, "fnx: l2: banks: %s kept a %zu MiB park block: %s\n", who, (size_t) (v.blk_bytes / MIB),
+                     why);
+    }
+}
+
+// The second chance for a parked block. A release parks one for one of three reasons: a reader was still inside the
+// round that could hold the address, an entry of the model's host tables still names a byte inside the block, or the
+// entry this lease wrote has been taken over by a between-rounds trade. The first kind goes quiet by itself and the
+// third never gets its entry back, so both are asked again here from the two questions that still matter - is a byte
+// inside the block named, and is anybody inside a round. Only the second is held on purpose, for as long as that
+// entry is a read some card may issue. The callers are the places the lease mutex is already held and the cards are
+// at rest: after a demote's or promote's quiesce(), at the release of a row, and at the refill's boundary. Without
+// them a stray block sat there until the tier came down, which on a long run of leases is RAM the lease no longer
+// needs and could not get back - the reason the list existed but never emptied.
+void collect_stray(G& s, const Model* m, const Standstill& quiet) {
+    if (s.stray_blocks.empty()) return;
+    const Standstill now = reask(quiet);
+    if (!now.holds()) return;
+    std::vector<Parked> keep;
+    keep.reserve(s.stray_blocks.size());
+    for (const Parked& b : s.stray_blocks) {
+        const int refs = m ? table_refs(*m, b.base, b.bytes) : 0;
+        if (may_let_go(true, now, refs)) {
+            std::free(b.base);
+            s.let_go.note_let_go(b.base, b.bytes);
+            s.stray_held = s.stray_held > b.tally ? s.stray_held - b.tally : 0;
+        } else {
+            keep.push_back(b);
+        }
+    }
+    s.stray_blocks = std::move(keep);
+}
+
 // ------------------------------------------------------------------ putting one parked row back in
 //
 // The promote and the seat refill do the same three things to one row: prove the banks under it are mapped again and
@@ -751,17 +868,13 @@ enum Fill {
 
 // A between-rounds trade gave this entry a row of its own while it sat out in L3: the record is stale. Hand the
 // table back if it still says our block, leave whatever the trade installed otherwise, and stop calling the held
-// bytes ours. True when the entry no longer belongs to this lease, so the record can go.
-bool drop_stale(l2::Ctx& c, G& s, Victim& v) {
+// bytes ours. True when the entry no longer belongs to this lease, so the record can go. The block goes by the same
+// rule it goes by everywhere else in this file - see release_park_block(); before, this one freed as soon as the
+// entry was home and asked nothing about who was still inside a round.
+bool drop_stale(l2::Ctx& c, G& s, const Model* m, Victim& v, const Standstill& quiet) {
     // park_is_stale(): the entry has a seat of its own. While it has not, L3 owns the row and its held block stays.
     if (!park_is_stale(c.at[(size_t) v.i])) return false;
-    if (v.block) {
-        if (give_back_entry(v)) std::free(v.block);
-        else {
-            s.stray_blocks.push_back(v.block);
-            s.stray_held += v.need;
-        }
-    }
+    if (v.block) release_park_block(s, m, v, give_back_entry(v), quiet, "a stale park record");
     s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
     v.block = nullptr;
     return true;
@@ -821,35 +934,18 @@ Fill fill_row(G& s, l2::Ctx& c, const Model& m, const std::vector<size_t>& width
 }
 
 // The rows are live again, so the host bytes held for them are surplus. Hand each table back its own value first,
-// and free the block only once every host worker is out of the round that could still be reading it - otherwise it
-// goes on the stray list and a later call gives it back. Same rule for a promote and for a refill, so they cannot
-// disagree about when a park block is gone.
-void release_held(G& s, std::vector<Victim>& home) {
-    if (home.empty()) return;
-    // The same gate the demote stands behind: with the decode tier off, quiesce()'s device syncs are the whole
-    // standstill and nothing is reading a RAM row, so the blocks may go. With it on, wait for the workers to come
-    // out of the window that could still hold our address - and leave the block on the stray list if they do not.
-    const bool dec_on = dec::map(0) != nullptr;
-    bool idle = !dec_on;
-    for (int attempt = 0; dec_on && !idle && attempt < DRAIN_TRIES; ++attempt) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        idle = dec::host_idle();
-    }
+// then let the block go only under the rule the helper spells out - entry home, no table entry anywhere naming a
+// byte inside it, and the run standing still. `quiet` comes from the caller, which is where the patience lives: a
+// promote waits for the host workers (standstill_drained), a decode boundary does not (standstill_now), because a
+// refill runs between two tokens. Either way a block that cannot go yet parks on the stray list, and collect_stray()
+// - which this calls last, so a release is also a collection point - gives it back at the next quiet boundary.
+void release_held(G& s, const Model* m, std::vector<Victim>& home, const Standstill& quiet) {
     for (Victim& v : home) {
         if (!v.block) continue;
-        if (!give_back_entry(v)) {
-            s.stray_blocks.push_back(v.block);
-            s.stray_held += v.need;
-        } else if (idle) {
-            std::free(v.block);
-            s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
-            continue;   // freed: nothing to carry over
-        } else {
-            s.stray_blocks.push_back(v.block);
-            s.stray_held += v.need;
-        }
+        release_park_block(s, m, v, give_back_entry(v), quiet, "a promoted row's park block");
         s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
     }
+    collect_stray(s, m, quiet);
 }
 
 }   // namespace
@@ -868,6 +964,12 @@ long long ram_floor_mib() {
 bool enabled() { return g().on; }
 
 long long rows_out() { return g().rows_out.load(std::memory_order_acquire); }
+
+// Has this lease already handed the block containing p back to the host? Takes no lock and no wait, for the same
+// reason any_down() does: the asker is the prompt path, and the lock order is lease -> table, never table -> lease.
+// The answer is "no" for every pass that never saw a bank move, which is why the prompt path can afford to ask once
+// per staged copy (prefill.cu:1673, right before it issues that copy from pageable memory).
+bool park_let_go(const void* p) { return g().let_go.covers(p); }
 
 // Is any bank handed back right now? Takes no lock, so a decode boundary may ask it while holding the table. With
 // the knob off there are no banks and the answer is no - the run that never called demote changes nothing.
@@ -1070,9 +1172,12 @@ void free_arena(char*& p) {
     // blocks: hand those entries back before the blocks go, so no card is left reading memory this run has given
     // back. Whatever owns a tier next builds its own tables from scratch, so nothing here has to survive.
     for (Victim& v : s.out) (void) give_back_entry(v);
-    for (char* b : s.stray_blocks) std::free(b);
+    for (const Parked& b : s.stray_blocks) std::free(b.base);
     s.stray_blocks.clear();
     s.stray_held = 0;
+    // The arena is going away, so its spans are somebody else's addresses now: a probe that went on calling them
+    // "already let go" would only invent windows for the next tier.
+    s.let_go.reset();
     for (Victim& v : s.out)
         if (v.block) std::free(v.block);
     s.out.clear();
@@ -1339,11 +1444,18 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
         if (lane.clean) ++clean_taken;
         walk_need += v.one_shot ? bytes : v.need;
         if (v.need) {
-            v.block = (char*) std::malloc(v.one_shot ? bytes : v.need);
+            const size_t blk = v.one_shot ? bytes : v.need;
+            v.block = (char*) std::malloc(blk);
             if (!v.block) {
                 alloc_failed = true;
                 break;
             }
+            // The span's size, kept so the release can say what it is letting go of: a one-shot lane's block is as
+            // wide as the arena row it packed, which is wider than the bytes this lease counts against the RAM floor.
+            v.blk_bytes = blk;
+            // The allocator hands the same span back, so the probe has to stop calling it "already let go" the
+            // moment it is live bytes again - an allocated source is a copy that is right to run.
+            s.let_go.note_taken(v.block, blk);
         }
         victims.push_back(v);
     }
@@ -1406,6 +1518,9 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
         s.last_demote_ms = o.took_ms = ms_since(t0);
         return o;
     }
+    // A quiesce is the quietest moment a lease has, so it is also where a block parked by an earlier round gets its
+    // second answer. Nothing below depends on it: it only hands back spans nothing can read any more.
+    collect_stray(s, &m, standstill_now());
     // a re-lay on another thread would have moved at[] while we were copying; the picks below are keyed to what we measured
     if (c.at != before) {
         if (dec_on) (void) dec::relayout();
@@ -1628,6 +1743,9 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
         s.last_promote_ms = o.took_ms = ms_since(t0);
         return o;
     }
+    // The same quiet moment as the demote's: a block an earlier release could not hand back is asked about again
+    // here, before this promote touches a row of its own.
+    collect_stray(s, &m, standstill_now());
 
     // -------------------------------------------------- the hand-back that writes nothing at all
     //
@@ -1674,6 +1792,10 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
     const std::vector<size_t> width = widths(m);
 
+    // One patient look at the standstill for the whole batch, taken before it: the drain for the host workers is
+    // the one the promote has always paid, and it is paid once, not once per row. The prompt-pass half is re-asked
+    // per block inside the release, because a pass can start while this batch is copying.
+    const Standstill quiet = standstill_drained();
     long long restored = 0;
     bool copy_failed = false;
     std::vector<Victim> keep;
@@ -1681,7 +1803,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
     std::vector<Victim> home;   // rows back in the arena, whose held bytes can go once the workers let them
     for (Victim& v : s.out) {
         // a between-rounds trade gave this entry a row of its own while it sat out: the record is stale
-        if (drop_stale(c, s, v)) continue;
+        if (drop_stale(c, s, &m, v, quiet)) continue;
         const Fill f = fill_row(s, c, m, width, geo, v);
         if (f != FILL_LANDED) {
             // its bank is still down, its bytes were claimed, or a copy died: it answers from L3 a while longer
@@ -1705,7 +1827,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
         }
     }
 
-    release_held(s, home);   // the rows are live again, so the host bytes held for them are surplus
+    release_held(s, &m, home, quiet);   // the rows are live again, so the host bytes held for them are surplus
     s.out = std::move(keep);
     recount_rows_out(m);
 
@@ -1756,7 +1878,9 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
 // hand-over crossing us costs one boundary and nothing else, which is what lets a decode round call this at all.
 long long refill_parked(Model& m, int max_rows, long long max_bytes) {
     G& s = g();
-    if (!s.on || s.banks.empty() || s.out.empty()) return 0;
+    // Stray blocks are collected here too, so a refill is not only a seat filler: with nothing left to fill but a
+    // block waiting for a quiet boundary, the boundary still comes to look.
+    if (!s.on || s.banks.empty() || (s.out.empty() && s.stray_blocks.empty())) return 0;
     if (max_rows <= 0 || max_bytes <= 0) return 0;
     const size_t row_cap = (size_t) max_rows;
     const size_t byte_cap = (size_t) max_bytes;   // bytes, not MiB: the caller already multiplied
@@ -1764,6 +1888,10 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
     if (!lk.owns_lock()) return 0;   // a demote or a promote is crossing: try again at the next standstill
     l2::Ctx& c = ctx_mutable();
     if (!c.ok || c.arena == nullptr) return 0;
+    // This is the boundary a decode round calls, so it is where a block parked because a prompt pass was inside a
+    // round comes back. No drain wait anywhere in this function: it runs between two tokens, and a block that is
+    // not ready yet simply stays on the list until the next boundary.
+    collect_stray(s, &m, standstill_now());
 
     const size_t n = s.out.size();
     // A row leaves this list for one of two reasons: its entry got a row of its own while it sat out (the record is
@@ -1772,7 +1900,7 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
     std::vector<size_t> cand;
     cand.reserve(n);
     for (size_t k = 0; k < n; ++k) {
-        if (drop_stale(c, s, s.out[k])) {
+        if (drop_stale(c, s, &m, s.out[k], standstill_now())) {
             gone[k] = 1;
             continue;
         }
@@ -1835,7 +1963,7 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
 
     // The rows are live again, so the host bytes held for them are surplus - same rule, same helper, same moment as
     // the promote. Then the parked list loses them for good.
-    release_held(s, home);
+    release_held(s, &m, home, standstill_now());
     std::vector<Victim> left;
     left.reserve(n - home.size());
     for (size_t k = 0; k < n; ++k)

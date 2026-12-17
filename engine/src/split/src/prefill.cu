@@ -1529,7 +1529,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // only ever means something once staging is on - and with no lease every value below is what it was.
     const bool pf_lease = staging && l2::banks::rows_out() > 0;
     std::string lease_gap;   // the first row nobody can read, named once the collective group is closed
+    // The scope a bank lease asks about before it hands a host block back (l2_banks.cu's standstill). Opening it
+    // here, rather than at pf::plan(), covers every pass this function runs - tier or no tier - because the stage
+    // copies below read the parked host bytes either way; a plan() that has started but whose guard is not the
+    // asker is still answered by the tier's own flag. Declared before the q2 guard on purpose: destruction runs in
+    // reverse, so the trader goes quiet first and the pass scope closes last, whichever way this scope is left.
     struct L2PfPassGuard {
+        L2PfPassGuard() { l2::pf::pass_begin(); }
         ~L2PfPassGuard() { l2::pf::end_pass(); }
     } l2_pf_pass_guard;
     // FNX_L2_2Q (l2_offload.hpp sec. M3-3): a pass re-plans the streamed slots and may re-lay the arena, so the
@@ -1670,7 +1676,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     auto stage_in = [&](int l) {
         each([&](int, CardBuf&, const CardW&, Pf& p) {
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
-            for (const Pf::Copy& c : p.copies[l]) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+            for (const Pf::Copy& c : p.copies[l]) {
+                // The source is pageable whenever it came out of a lease's park block, so it is THIS thread's memcpy
+                // that reads it, not the copy engine. The lease's release rule is what keeps those bytes alive until
+                // no copy can still name them; this is the net under that rule. A hit means the window leaked: skip
+                // the copy rather than fault on a span the process no longer owns (the answer then uses the stage as
+                // it stands - one layer of stale expert beats a process dying inside libc), and say so once.
+                if (l2::banks::park_let_go(c.src)) {
+                    static int let_go_said = 0;
+                    if (let_go_said < 6) {
+                        ++let_go_said;
+                        std::fprintf(stderr, "fnx: l2: park: a stage copy read a block already let go (%d so far)\n",
+                                     let_go_said);
+                    }
+                    continue;
+                }
+                ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+            }
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };

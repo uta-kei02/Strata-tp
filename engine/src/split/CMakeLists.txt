@@ -229,7 +229,7 @@ if(STRATA_BUILD_TESTS)
   set(_n0 ${_sp_multi_card})
   foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test
           rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test
-          memlock_test l2_bank_pick_test tap_rules_test l2_q2_land_test l2_table_guard_test)
+          memlock_test l2_bank_pick_test tap_rules_test l2_q2_land_test l2_table_guard_test l2_park_release_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
