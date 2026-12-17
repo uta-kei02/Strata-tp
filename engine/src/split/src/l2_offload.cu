@@ -9,6 +9,7 @@
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
 #include "l2_table_guard.hpp"
+#include "l2_relay_undo.hpp"
 
 #include <cuda_runtime.h>
 
@@ -3699,17 +3700,30 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         lay[(size_t) l] = ly;
     }
     const auto key_of = [&](int l) { return lay[(size_t) l].ok ? shape_key(m, l) : std::vector<unsigned long long>(); };
+    // Is a seat tradeable: a real offset, into a span of the arena every bank of which the card still maps? The
+    // ledger owns the mapped half, and short-circuiting the offset half keeps a seat of -1 (what a demote leaves)
+    // away from the ledger's walk. Asked at the pick, at the copy, and in the undo, so the three can never disagree
+    // about when a row stopped being real - an answer that used to be written down three different ways.
+    const auto seat_real = [&](long long seat, size_t bytes) {
+        return relay::seat_is_real(seat, seat >= 0 && banks::span_live((size_t) seat, bytes));
+    };
 
     // ---- who may trade. A newcomer must sit outside the arena, have been picked this while, hold no first-tier slot
-    //      (its weights would then be the card's own, not this tier's to take) and still have a page-locked copy on
-    //      every card. A victim is any resident of the same shape, coldest first.
+    //      (its weights would then be the card's own, not this tier's to take), still have a page-locked copy on
+    //      every card, and not be parked in L3 by a bank lease. A victim is any resident of the same shape, coldest
+    //      first. The last of those is the one a demote makes true of hundreds of rows at once: it sets the seat to
+    //      -1 and points cpu_host_gu / cpu_host_dn at the lease's held block (l2_banks.cu:1536-1553), so a parked
+    //      row answers every OTHER test here and would be taken as a newcomer - the copy would read memory the lease
+    //      may let go, the hand-over below would adopt an entry the lease still owns, and the bytes written over the
+    //      parked copy would be the row a later promote reads back. The 2Q boundary says the same thing at
+    //      l2_offload.cu:1975; here it is may_be_newcomer's parked fact.
     std::vector<int> inside, outside;
     for (size_t i = 0; i < nidx; ++i) {
         if (c.at[i] >= 0) {
             inside.push_back((int) i);
             continue;
         }
-        if (!heat[i] || holds_slot(i)) continue;
+        if (!heat[i]) continue;
         bool ram = true;
         for (int t = 0; t < NCARD; ++t) {
             const CardW& cw = m.cards[(size_t) t];
@@ -3718,7 +3732,8 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
                 break;
             }
         }
-        if (ram) outside.push_back((int) i);
+        if (!relay::may_be_newcomer({false, heat[i] != 0, holds_slot(i), ram, banks::holds_row((int) i)})) continue;
+        outside.push_back((int) i);
     }
     std::map<std::vector<unsigned long long>, std::vector<int>> cold;
     for (int i : inside) cold[key_of(i / NEXP)].push_back(i);
@@ -3765,10 +3780,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         // Is the victim's seat still real? A lease that unmapped its bank left the address reserved, so the copy
         // would land nowhere with no error to see; an entry of -1 says the same thing about a row that is parked.
         // Either way this victim is skipped - the next coldest of its shape answers - and not one byte moves.
-        {
-            const long long seat = c.at[(size_t) vi];
-            if (seat < 0 || !banks::span_live((size_t) seat, ly.need)) continue;
-        }
+        if (!seat_real(c.at[(size_t) vi], ly.need)) continue;
         Pair pr;
         pr.ni = ni;
         pr.vi = vi;
@@ -3828,23 +3840,84 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
     // put back what the first `upto` pairs took: a newcomer's bytes are still in the row they moved into, and each
     // victim's bytes are still in the scratch, so an undo is two copies per pair and no table guesswork. Forward order
     // is right, since every pair owns a row of its own.
+    //
+    // The read-back has to ask what its SOURCE is. The row is the tier's arena - banked memory whose access is set to
+    // the device only (l2_banks.cu:167-190) - so a CPU memcpy from it is not slow, it is a fault: the head of the
+    // source range, inside libc's memcpy, on whichever thread tried. That is the SIGSEGV the 8010 run took three
+    // times on 2026-12-17, always behind a failure exit after FNX_L2_DROP_HOST had made pr.wrote true (relay_picks'
+    // own undo used to do exactly that with two plain memcpy lines), and always silent, because the undo ran before
+    // the line naming the failure. So the arena's bytes come over the copy engine (the tier's context is open here,
+    // and the same pairing is what every forward copy in this function uses), and only a source that is really host
+    // memory - a page-locked row, or a lease's park block - is read by the CPU. put_back_route answers it.
+    bool undo_held = false;    // a pair was left holding bytes no one can name
+    size_t undo_stopped = 0;   // and which one
     const auto undo_after = [&](size_t upto) {
+        undo_held = false;
+        undo_stopped = 0;
         if (!stash) return;
         OnDevice on_undo(c.dev);
         for (size_t k = 0; k < upto && k < filled && k < picked.size(); ++k) {
             const Pair& pr = picked[k];
             const Lay& ly = lay[(size_t)(pr.ni / NEXP)];
-            const char* row = c.arena + (size_t) c.at[(size_t) pr.vi];
+            // Is the victim's seat still real? The pick checked it, and a bank lease cannot move the arena while this
+            // function holds banks_lease_mu - so asking again is the invariant guard, not a fix for a known race. A
+            // seat that is gone would address BOTH the read-back and the restore into memory the tier does not hold,
+            // so the pair is left alone and named instead.
+            const long long seat = c.at[(size_t) pr.vi];
+            const relay::Decision how =
+                relay::put_back_route(c.arena, c.bytes, seat, seat_real(seat, ly.need),
+                                      seat >= 0 ? c.arena + (size_t) seat : nullptr);
+            if (how.route == relay::Route::Skip) {
+                undo_held = true;
+                undo_stopped = k;
+                if (how.why && *how.why) say(how.why);
+                continue;
+            }
+            const char* row = c.arena + (size_t) seat;
             if (pr.wrote) {
+                // one destination: the newcomer's bytes, from wherever they really are, back into a host row
+                const auto put_back = [&](void* dst, const char* src, size_t n) {
+                    if (!n) return true;
+                    if (!dst) return false;
+                    if (how.route == relay::Route::Dma) {
+                        say("a row an undo had to read back lives on the tier, so the copy engine read it");
+                        return cudaMemcpy(dst, (const void*) src, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                    }
+                    std::memcpy(dst, (const void*) src, n);
+                    return true;
+                };
                 for (int t = 0; t < NCARD; ++t) {
                     CardW& cw = m.cards[(size_t) t];
                     const size_t gs = ly.gs[(size_t) t], ds = ly.ds[(size_t) t];
-                    std::memcpy((void*) cw.cpu_host_gu[(size_t) pr.ni], row + ly.pre[(size_t) t], gs);
-                    std::memcpy((void*) cw.cpu_host_dn[(size_t) pr.ni], row + ly.pre[(size_t) t] + gs, ds);
+                    bool ok = put_back((void*) cw.cpu_host_gu[(size_t) pr.ni], row + ly.pre[(size_t) t], gs) &&
+                              put_back((void*) cw.cpu_host_dn[(size_t) pr.ni], row + ly.pre[(size_t) t] + gs, ds);
+                    if (!ok) {
+                        undo_held = true;
+                        undo_stopped = k;
+                        return;
+                    }
                 }
             }
-            if (cudaMemcpy(c.arena + (size_t) c.at[(size_t) pr.vi], stash + pr.off, ly.need, cudaMemcpyHostToDevice) != cudaSuccess) return;
+            if (cudaMemcpy(c.arena + (size_t) seat, stash + pr.off, ly.need, cudaMemcpyHostToDevice) != cudaSuccess) {
+                undo_held = true;
+                undo_stopped = k;
+                return;
+            }
         }
+    };
+    // give a re-lay up. The reason goes out FIRST, because the undo is the step that used to die: a reason printed
+    // afterwards never got printed, which is why all three crashes left nothing but the dry-run's line behind.
+    const auto refuse = [&](const char* why) {
+        say(why);
+        undo_after(picked.size());
+        if (undo_held) {
+            say("an undo stopped before every pair was put back: a row it could not read is left where it landed");
+            // which pair, once: off_forever stops this policy for the run right after this, so it can never repeat
+            std::fprintf(stderr, "fnx: l2: dyn: swap: off: the undo stopped at pair %zu of %zu%c", undo_stopped,
+                         picked.size(), 10);
+        }
+        (void) dec::relayout();
+        off_forever = true;
     };
 
     // ---- the tier's context for every byte below: its own memory on one side, the cards' page-locked rows on the
@@ -3901,6 +3974,12 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         for (size_t k = 0; k < picked.size() && fail.empty(); ++k) {
             const Pair& pr = picked[k];
             const Lay& ly = lay[(size_t)(pr.ni / NEXP)];
+            // the seat the copies go through, asked once more for the reason the pick asked it: a bank handed back
+            // mid-pass would take the write silently, and a seat of -1 would land both copies outside the arena
+            if (!seat_real(c.at[(size_t) pr.vi], ly.need)) {
+                fail = "a victim's arena row stopped being real before a byte landed on it";
+                break;
+            }
             const char* row = c.arena + (size_t) c.at[(size_t) pr.vi];
             if (verify) {
                 if (!arena_fold(c.arena, (unsigned long long)(row - c.arena), ly.need, dseg, dfold, vsum[k], vxor[k])) {
@@ -3985,10 +4064,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             ++done;
         }
         if (!fail.empty()) {
-            undo_after(picked.size());
-            (void) dec::relayout();
-            say(fail.c_str());
-            off_forever = true;
+            refuse(fail.c_str());
             return;
         }
     }
@@ -4028,10 +4104,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             }
         }
         if (bad) {
-            undo_after(picked.size());
-            (void) dec::relayout();
-            say("a card's expert tables would not come down for the re-lay");
-            off_forever = true;
+            refuse("a card's expert tables would not come down for the re-lay");
             return;
         }
         // and the slots once more, immediately before the rows are written: a decode round may have moved one while
@@ -4047,10 +4120,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             slot[(size_t) t].swap(fresh);
         }
         if (bad) {
-            undo_after(picked.size());
-            (void) dec::relayout();
-            say("a card's first-tier slots moved while the bytes were crossing");
-            off_forever = true;
+            refuse("a card's first-tier slots moved while the bytes were crossing");
             return;
         }
         for (int t = 0; t < NCARD && !bad; ++t) {
@@ -4063,6 +4133,17 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
                 const char* mg = h0[(size_t) t][ip];
                 const char* md = k0[(size_t) t][ip];
                 if (!mg || !md) {   // the newcomer's RAM row went missing mid-pass: trade nothing for this card
+                    bad = true;
+                    break;
+                }
+                // and the row has to be ours to hand over. While a bank lease answers this newcomer from L3, mg / md
+                // name the lease's held block, and the entry itself is the lease's to hand back (l2_banks.cu:1543-1544
+                // recorded the address of the entry, not of the row). Adopting them would put memory the lease may
+                // let go under a row the victim reads, and leave the lease handing back an entry that now names the
+                // victim. Refused here - before one table row was written - rather than published and undone. The
+                // pick above excludes parked newcomers as well; this is the same rule asked where it has to hold
+                // whatever the pick decided, which is the moment the pointer actually changes hands.
+                if (!relay::may_hand_over_row(banks::holds_row(pr.ni))) {
                     bad = true;
                     break;
                 }
@@ -4083,10 +4164,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             }
         }
         if (bad) {
-            undo_after(picked.size());
-            (void) dec::relayout();
-            say("a re-lay's new table rows could not be built");
-            off_forever = true;
+            refuse("a re-lay's new table rows could not be built");
             return;
         }
         // up, and only once every card's rows are ready: a half-published card would answer a pick from a row its
@@ -4117,10 +4195,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
                     (void) cudaMemcpy((void*) tbl(t, w), src.data(), nidx * sizeof(void*), cudaMemcpyHostToDevice);
                 }
             }
-            undo_after(picked.size());
-            (void) dec::relayout();
-            say("a card would not take the re-lay's new table rows");
-            off_forever = true;
+            refuse("a card would not take the re-lay's new table rows");
             return;
         }
         // every card reads the new rows on both sides now, so the host mirrors may follow them (the same four names
