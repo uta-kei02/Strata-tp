@@ -8,6 +8,7 @@
 #include "load_trace.hpp"
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT: empty seats, and the rows they answer from (one rule with engine.cu and kernels.cu)
 #include "../../tpopt/tp_opt.hpp"
 
 #include "store.hpp"
@@ -365,6 +366,7 @@ struct Up {
         ExpertCache& ec = c.ec;
         const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
         const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
+        const bool zb = fnx::zero_boot();
         std::vector<std::pair<size_t, size_t>> sizes;
         for (int l = 0; l < NL; ++l) {
             const LayerW& L = c.L[(size_t) l];
@@ -388,29 +390,51 @@ struct Up {
             }
         }
         std::vector<int> owner, slot_of((size_t) NL * NEXP, -1);
+        // Which slot number each expert's seat carries. Under a zero boot the owner column answers empty for every
+        // seat, so this is the only way back from an expert to the row its bytes will land in; off, it records the
+        // number slot_of already carries and nothing reads it. The arena's cold-first pass below rewrites slot_of and
+        // is skipped by a zero boot, so the two of them cannot disagree about a seat number.
+        std::vector<int> seat_of((size_t) NL * NEXP, -1);
         int immortal[EC_POOLS] = {};
         for (int p = 0; p < ec.n_pools; ++p) {
             ec.s0[p] = (int) owner.size();
             for (int l = 0; l < NL; ++l)
                 if (ec.pool_of[l] == p)
                     for (int e = 0; e < NEXP; ++e)
-                        if (res[(size_t) l][(size_t) e]) owner.push_back(l * NEXP + e);
-            if (p == ec.arena_pool)
+                        if (res[(size_t) l][(size_t) e]) {
+                            seat_of[(size_t) l * NEXP + e] = (int) owner.size();
+                            owner.push_back(fnx::seat::owner_of(zb, l * NEXP + e));
+                        }
+            if (p == ec.arena_pool && !zb)
                 std::stable_sort(owner.begin() + ec.s0[p], owner.end(),
                                  [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
-            for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
+            // A seat whose owner is empty has no expert to point at: writing slot_of at -1 is a heap fault, and an
+            // expert with no seat is exactly what the plan expects to fill first (moe.cuh scores an empty seat below
+            // any freq). Off, every seat names an expert and this is the loop it has always been.
+            if (!zb)
+                for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
             ec.n[p] = (int) owner.size() - ec.s0[p];
             if (ec.n[p] < EXPERT_WINDOW_SLOTS)
                 throw std::runtime_error("expert cache: pool " + std::to_string(p) + " has " + std::to_string(ec.n[p]) + " slots, a window needs " +
                                          std::to_string(EXPERT_WINDOW_SLOTS) + " (fewer experts in RAM)");
             ec.dn_off[p] = sizes[(size_t) p].first;
             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
-            if (p == ec.arena_pool) continue;
+            if (p == ec.arena_pool) {
+                // the arena pool's VRAM is the engine's to allocate, not this loader's: zero it here if it is already there
+                if (zb && ec.pool[p]) ck(cudaMemset(ec.pool[p], 0, (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: empty seats read zero");
+                continue;
+            }
             if (!ec.pool[p]) {
                 ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
                 if (track) track->push_back(ec.pool[p]);
                 c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
             }
+            // A seat nobody has filled still gets read: the decode GEMM follows the published pointer with no null test
+            // at all (moe_w.cuh:9). So the row behind an empty seat is zeroed -- it adds nothing to the sum the layer
+            // is building -- and the cudaMalloc stays exactly the cudaMalloc it was: same size, same order, same
+            // address. A captured graph baked the address of the tables and of these pools, not the bytes inside them,
+            // which is the whole reason a zero boot cuts the bytes and keeps every allocation the load has always made.
+            if (zb) ck(cudaMemset(ec.pool[p], 0, (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: empty seats read zero");
             if (!arena_score && ec.n[p] > swap_slots) {
                 immortal[p] = ec.n[p] - swap_slots;
             }
@@ -419,6 +443,9 @@ struct Up {
         ec.arena_full = arena_score && ec.n_slots == NL * NEXP;
         std::vector<const char*> epg(hgu), epd(hdn);
         for (int s = 0; s < ec.n_slots; ++s) {
+            // A zero boot names no expert in any seat, so there is nothing to fill and nothing to publish from here;
+            // the rows every expert answers with come from the pool geometry just below instead.
+            if (zb) break;
             const int i = owner[(size_t) s], p = ec.pool_of[i / NEXP];
             if (p == ec.arena_pool) continue;
             const LayerW& L = c.L[(size_t) (i / NEXP)];
@@ -429,6 +456,31 @@ struct Up {
             }
             epg[(size_t) i] = at;
             epd[(size_t) i] = at + ec.dn_off[p];
+        }
+        if (zb) {
+            // Every expert of a pool answers with a row of that same pool, and that row is zeroed. An expert with a
+            // seat answers with its own seat -- the number the residency plan sized, and the row the plan's own copy
+            // fills the moment its bytes arrive. An expert with no seat of its own shares the pool's rows round robin:
+            // it is absent either way, it needs no row of its own to be answered safely, and it takes a row of its own
+            // as soon as the plan gives it a seat. A null here would be the GEMM reading address zero, so this loop is
+            // the one place that decides whether such a thing can happen at all.
+            for (int l = 0; l < NL; ++l) {
+                const int p = ec.pool_of[l];
+                if (p == ec.arena_pool || ec.n[p] <= 0 || !ec.pool[p]) continue;
+                for (int e = 0; e < NEXP; ++e) {
+                    const size_t i = (size_t) l * NEXP + (size_t) e;
+                    const int s = fnx::seat::row_of(seat_of[i], ec.s0[p], ec.n[p], e);
+                    char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
+                    epg[i] = at;
+                    epd[i] = at + ec.dn_off[p];
+                }
+            }
+            size_t nulls = 0;
+            for (size_t i = 0; i < epg.size(); ++i)
+                if (epg[i] == nullptr || epd[i] == nullptr) ++nulls;
+            if (nulls)
+                std::fprintf(stderr, "fnx: card %d zero boot: %zu of %zu expert rows answer with no address, the arena pool places its own\n",
+                             c.dev, nulls, epg.size());
         }
         ec.ep_gu = put<const char*>(epg.data(), epg.size() * sizeof(char*));
         ec.ep_dn = put<const char*>(epd.data(), epd.size() * sizeof(char*));
@@ -444,6 +496,9 @@ struct Up {
         ec.slot_of = put<int>(slot_and_freq.data(), slot_and_freq.size() * sizeof(int));
         c.ec_owner0 = owner;
         c.ec_slot0 = slot_of;
+        // the seat numbers themselves, which a zero boot's empty owner column would otherwise lose: the arena's own
+        // fill (Engine::arena_fill) publishes an absent expert at its seat's row and has no other way back to it
+        c.ec_seat0 = seat_of;
         ec.owner = put<int>(owner.data(), owner.size() * sizeof(int));
         const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
         ec.ref = put<unsigned char>(ref.data(), ref.size());
@@ -1040,6 +1095,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
             const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
             const double t_layer = fnx::load_ms();   // this layer, from the slab's repack to the temp slab's cudaFree
+            // FNX_ZERO_BOOT: the seats are cut and the bodies stay in the file. One switch decides the whole of it, and
+            // the three places that read the published tables (this file's expert_cache, engine.cu's arena, kernels.cu's
+            // k_arena_slots) agree through src/zero_boot.hpp alone. Off -- the default -- this branch is the branch it
+            // has always been, tensor for tensor and cudaHostAlloc for cudaHostAlloc.
+            const bool zb = fnx::zero_boot();
             // FNX_COLD_DIRECT_FILL: which experts, if any, this layer can leave out of the slab. The pick is everyone
             // else -- the residency plan's own experts, and (FNX_L2_DIRECT_LOAD) the tier's, which still need a slab
             // row to bounce through. It is taken from `direct`, not from the layer's own lay_direct a few lines below,
@@ -1050,7 +1110,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             std::vector<int> pick, sidx;
             size_t slab_rows = (size_t) NEXP;
             const double t_geo = fnx::load_ms();
-            if (cold_direct_fill_on() && !direct) {
+            // A zero boot leaves every expert out of the slab, so there is no cold row to single out: the file geometry
+            // it would have compared against is not asked for, and the stride check further down stays silent.
+            if (cold_direct_fill_on() && !direct && !zb) {
                 fg = file_row_geo(l);
                 // The row the file answers has to be the row the residency plan sized, or the pinned block and the
                 // pools drift apart. The plan's pool geometry comes from ec_pool_geometry() with the file's own sizes,
@@ -1088,11 +1150,20 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             fnx::load_add("model: cold fill's file row layout (per layer)", fnx::load_ms() - t_geo, 0);
             const double t_slab = fnx::load_ms();
             const int npick = cold_fill ? (int) pick.size() : 0;
-            if (cold_fill) slab_rows = (size_t) npick;
+            // A zero boot asks the two slab builders for the rows they would have held and for none of their bytes:
+            // the strides they read off the file are the strides every pool, plan and lease is sized from, and with
+            // zero rows neither the block nor its upload is asked for (expert_rows2 / expert_cols: no bytes, no place).
+            // A picked slab of zero rows is still a picked one, so the pick has to name a row: vector::data() may
+            // answer null for an empty vector, which would read as "not picked" and size the whole 512 rows again.
+            static const int k_no_expert_rows[1] = {0};
+            const int* slab_pick = zb ? k_no_expert_rows : (cold_fill ? pick.data() : nullptr);
+            const int slab_npick = zb ? 0 : npick;
+            if (zb) slab_rows = 0;
+            else if (cold_fill) slab_rows = (size_t) npick;
             w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr,
-                                     cold_fill ? pick.data() : nullptr, npick);
+                                     slab_pick, slab_npick);
             w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr,
-                                      cold_fill ? pick.data() : nullptr, npick);
+                                      slab_pick, slab_npick);
             fnx::load_add("model: layer expert slab (repack into tmp + upload to VRAM)", fnx::load_ms() - t_slab,
                           (long long) slab_rows * (long long) (w.gu_e_stride + w.down_e_stride));
             if (cold_fill && (w.gu_e_stride != fg.gs || w.down_e_stride != fg.ds))
@@ -1156,14 +1227,19 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 }
             }
             int sim_slot = slot_in_p;
-            for (int e = 0; e < NEXP; ++e) {
-                const bool res = resident[(size_t) l][(size_t) e] != 0;
-                const bool on_tier = !res && lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e];
-                // one predicate for three loops that must not disagree: src/expert_fill.hpp
-                const fnx::expert_fill::PlaceIn who{res, res && sim_slot < immortal_lim, on_tier};
-                if (res) ++sim_slot;
-                if (on_tier) ++ndirect;   // the tier answers this one: it never needs a page-locked original
-                if (fnx::expert_fill::needs_host_copy(who)) ++need_host;
+            // A zero boot pages nothing here: no expert keeps a page-locked original, and none arrives through the
+            // tier's one reused bounce row. Both blocks below are sized from these two counts, so zero of each means
+            // neither cudaHostAlloc runs -- which is where the 16.5 s of page-locking of a 118 s load used to be.
+            if (!zb) {
+                for (int e = 0; e < NEXP; ++e) {
+                    const bool res = resident[(size_t) l][(size_t) e] != 0;
+                    const bool on_tier = !res && lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e];
+                    // one predicate for three loops that must not disagree: src/expert_fill.hpp
+                    const fnx::expert_fill::PlaceIn who{res, res && sim_slot < immortal_lim, on_tier};
+                    if (res) ++sim_slot;
+                    if (on_tier) ++ndirect;   // the tier answers this one: it never needs a page-locked original
+                    if (fnx::expert_fill::needs_host_copy(who)) ++need_host;
+                }
             }
             const size_t exp_b = w.gu_e_stride + w.down_e_stride;
             char* h_block = nullptr;
@@ -1195,6 +1271,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             int h_idx = 0;
             const double t_place = fnx::load_ms();
             for (int e = 0; e < NEXP; ++e) {
+                // FNX_ZERO_BOOT: nobody is placed on either side of the card -- not into a VRAM seat, not into the
+                // page-locked block, not onto the tier. The pool slot still advances for a resident expert, so the
+                // seat the residency plan sized stays the seat the engine plans against; only its bytes are missing,
+                // and those come when the expert first fires (src/zero_boot.hpp).
+                if (zb) {
+                    if (resident[(size_t) l][(size_t) e]) ++slot_in_p;
+                    continue;
+                }
                 // FNX_COLD_DIRECT_FILL left the cold experts out of the slab, so a row is found through sidx and not
                 // by the expert id. A cold expert has no row here at all (-1), and none of the card paths below runs
                 // for it: it is answered from the file, further down this same loop.
@@ -1265,6 +1349,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             }
             fnx::load_add("model: layer experts handed to the pools, the host block or the tier", fnx::load_ms() - t_place,
                           (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
+            if (zb)
+                fnx::load_add("model: zero boot left these expert rows in the file", 0.0,
+                              (long long) NEXP * (long long) (w.gu_e_stride + w.down_e_stride));
             const double t_sync = fnx::load_ms();
             ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: sync (cudaStream_t)0");
             fnx::load_add("model: layer stream sync before the temp slab goes", fnx::load_ms() - t_sync, 0);
@@ -2459,7 +2546,11 @@ void card_fields(CardW& c, F f) {
 // reads from the environment, or a word the engine writes on the card, in every process - not addresses a worker
 // has to be told about, so they join neither card_fields nor the image, and this size only records that the holder's
 // picture of a card is thirty-two bytes wider than it was.
-static_assert(sizeof(CardW) == 976, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Grown again by FNX_ZERO_BOOT's seat column (ec_seat0, model.hpp): one more std::vector, 24 bytes of host numbers,
+// read only by the process that loaded the card (the arena's own fill reaches an absent expert through it). It joins
+// neither card_fields nor card_ptrs, so a worker's picture of a card does not change shape at all; this line only
+// records that a card here is twenty-four bytes wider than it was.
+static_assert(sizeof(CardW) == 1000, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

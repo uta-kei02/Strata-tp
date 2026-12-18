@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "qdot.cuh"        // the quantized decode dots (ggml vecdotq.cuh's arithmetic, MIT; see the file)
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT: which rows a slot's lend may publish
 #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)
 
 // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
@@ -2081,15 +2082,22 @@ void moe_cache_commit(int layer, const ExpertCache& ec, const int* list, void* s
 namespace {
 // the arena pool's slots [from, to) lent (their experts to RAM, the slots empty and ref 3), or [to, from) given back
 // (empty, ref 0: the first misses take them); then lent[p] = to and the hand past the lent ones
-__global__ void k_arena_slots(ExpertCache ec, int from, int to) {
+__global__ void k_arena_slots(ExpertCache ec, int from, int to, int never_null) {
     const int p = ec.arena_pool, s0 = ec.s0[p];
     const bool lend = to > from;
     for (int i = (lend ? from : to) + blockIdx.x * blockDim.x + threadIdx.x; i < (lend ? to : from); i += gridDim.x * blockDim.x) {
         const int s = s0 + i;
         if (const int o = ec.owner[s]; o >= 0) {
             ec.slot_of[o] = -1;
-            ec.ep_gu[o] = ec.host_gu[o];
-            ec.ep_dn[o] = ec.host_dn[o];
+            // Lending a slot sends its expert back to its page-locked pair, which is what these two rows have always
+            // been handed. A zero boot has no such pair to send it back to, and the decode GEMM reads this row with no
+            // null test at all (moe_w.cuh:9) - so on that path a null pair leaves the row answering where it answered
+            // before, which is a row of the same zeroed pool rather than address zero. Off, the pair is never null, so
+            // the two writes run exactly when they always ran.
+            if (!never_null || (ec.host_gu[o] && ec.host_dn[o])) {
+                ec.ep_gu[o] = ec.host_gu[o];
+                ec.ep_dn[o] = ec.host_dn[o];
+            }
         }
         ec.owner[s] = -1;
         ec.ref[s] = lend ? 3 : 0;
@@ -2104,7 +2112,7 @@ void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
     if (ec.arena_pool < 0 || from < 0 || to < 0 || from > ec.n[ec.arena_pool] || to > ec.n[ec.arena_pool])
         throw std::runtime_error("arena_slots: slots out of range");
     if (from == to) return;
-    k_arena_slots<<<64, 256, 0, (cudaStream_t) st>>>(ec, from, to);
+    k_arena_slots<<<64, 256, 0, (cudaStream_t) st>>>(ec, from, to, fnx::zero_boot() ? 1 : 0);
     ck_launch("arena_slots");
 }
 void route_trace(const int* topi, int n, int layer, unsigned* trace, unsigned long long* len, unsigned long long cap, void* st) {

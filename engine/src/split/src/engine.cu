@@ -12,6 +12,7 @@
 #include "dec_prof.hpp"
 #include "l2_sim_trace.hpp"
 #include "load_trace.hpp"
+#include "zero_boot.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -531,6 +532,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                 std::atomic<int> next_dn_task{0};
                 std::atomic<int> p1_done{0};
                 std::atomic<int> p2_done{0};
+                // FNX_ZERO_BOOT: how many routed experts this card's host worker was asked about and could not answer
+                // because no body has landed in RAM yet. Off, nothing ever increments it.
+                std::atomic<long long> host_absent{0};
                 int total_items = 0;
                 int layer = 0;
                 int n_miss = 0;
@@ -556,6 +560,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     // read yet.
                     // One row per worker, made once before the first round; the knob cannot move, so neither can this.
                     const bool f16 = merge_fp16();
+                    const bool zb_moe = fnx::zero_boot();
                     std::vector<float> row;
                     if (f16) row.resize((size_t) N);
                     while (true) {
@@ -598,10 +603,23 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 const size_t g_idx = (size_t) l * NEXP + exp_id;
                                 const uint8_t* gate_ptr = (const uint8_t*) w.cpu_host_gu[g_idx];
                                 const uint8_t* up_ptr = gate_ptr + half_gu;
-                                if (gate_ptr) {
+                                // gate|up and down are handed over as one pair by whoever owns them (model.cpp writes
+                                // both in the same step, l2_banks.cu rewinds both together), so asking for both is the
+                                // same answer off -- and under FNX_ZERO_BOOT it is the difference between an expert
+                                // that is missing and one that is half here. A missing one answers zero over exactly
+                                // the rows this task owns: leaving shared_ff as it was would hand the previous window's
+                                // activation to this expert, which is a wrong answer rather than a missing one.
+                                const bool here = gate_ptr != nullptr && w.cpu_host_dn[g_idx] != nullptr;
+                                if (here) {
                                     const void* acts[1] = {ppool->shared_act[tok_y]};
                                     float* ffs[1] = {ppool->shared_ff[idx]};
                                     strata::ds4::gguf::gg_cpu_gate_up(fmt, gate_ptr, up_ptr, acts, 1, ffs, r0, r1, 0.0f);
+                                } else if (zb_moe) {
+                                    std::memset(&ppool->shared_ff[idx][r0], 0, (size_t) (r1 - r0) * sizeof(float));
+                                    const long long n = ppool->host_absent.fetch_add(1, std::memory_order_relaxed) + 1;
+                                    if (n == 1 || n % 4096 == 0)
+                                        std::fprintf(stderr, "fnx: card %d CPU Hybrid TP: %lld expert rows are not in RAM yet and answered zero%c",
+                                                     w.dev, n, 10);
                                 }
                             }
                         }
@@ -633,7 +651,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 if (exp_id < 0 || exp_id >= NEXP || idx < 0 || idx >= MAXT * TOPK) continue;
                                 const size_t g_idx = (size_t) l * NEXP + exp_id;
                                 const uint8_t* down_ptr = (const uint8_t*) w.cpu_host_dn[g_idx];
-                                if (down_ptr) {
+                                // the other half of the same pair rule as above; the else branch already answers this
+                                // expert with zeros, which is what an absent body means here
+                                if (down_ptr && w.cpu_host_gu[g_idx] != nullptr) {
                                     const void* hqs[1] = {ppool->shared_hq[idx]};
                                     if (f16) {
                                         float* outs[1] = {row.data()};
@@ -1057,6 +1077,11 @@ void Engine::arena_fill(int c, cudaStream_t st) {
     // only the arena pool's part: the other pools' slots keep what an earlier engine copied into them, and their
     // tables say so
     const int s0 = ec.s0[p], n = ec.n[p];
+    const bool zb = fnx::zero_boot();
+    // FNX_ZERO_BOOT: this pool was allocated a moment ago and nothing has been written into it, so an empty seat read
+    // out of it would answer with whatever cudaMalloc left behind. Zeroing the rows once here is what lets a seat
+    // stand for "no bytes yet" without costing a branch in the GEMM that reads it.
+    if (zb) ck(cudaMemset(ec.pool[p], 0, (size_t) n * ec.slot_bytes[p]), "arena: empty seats read zero");
     ck(cudaMemcpy(ec.owner + s0, w.ec_owner0.data() + s0, (size_t) n * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
     std::vector<int> slot_of((size_t) NL * NEXP);
     ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: slots");
@@ -1075,21 +1100,48 @@ void Engine::arena_fill(int c, cudaStream_t st) {
         if (ec.pool_of[l] == p)
             for (int e = 0; e < NEXP; ++e) {
                 const size_t i = (size_t) l * NEXP + e;
-                epg[i] = w.ec_host_gu[i];
-                epd[i] = w.ec_host_dn[i];
+                if (!zb) {
+                    epg[i] = w.ec_host_gu[i];
+                    epd[i] = w.ec_host_dn[i];
+                    continue;
+                }
+                // FNX_ZERO_BOOT: no page-locked original to point at yet, and the GEMM that follows reads this row with
+                // no null test at all (moe_w.cuh:9). So an absent expert answers out of a row of this same pool, which
+                // was zeroed above: its own seat when the residency plan sized one, otherwise one of the pool's rows
+                // shared round robin. Same rule as the loader's table pass, and one row is later replaced by the
+                // expert's own bytes the moment they arrive (k_cache_copy / arena_refill publish it).
+                const int seat = (i < w.ec_seat0.size()) ? w.ec_seat0[i] : -1;
+                const int s = fnx::seat::row_of(seat, s0, n, e);
+                char* at = ec.pool[p] + (size_t) (s - s0) * ec.slot_bytes[p];
+                epg[i] = at;
+                epd[i] = at + ec.dn_off[p];
             }
     // the slots' experts in one kernel reading their host copies (a copy call each ran the cards one after another)
-    std::vector<int> list{n};
+    std::vector<int> list;
+    list.reserve((size_t) n + 1);
+    list.push_back(n);
     for (int s = 0; s < ec.n[p]; ++s) {
         const int i = owner[(size_t) s];
+        // An empty seat is not expert number -1: indexing a table there is a heap fault, not a wrong number. Off every
+        // seat names an expert, so this test has never been true and the count below stays exactly what it was.
+        if (!fnx::seat::has_owner(i)) continue;
         char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
         epg[(size_t) i] = at;
         epd[(size_t) i] = at + ec.dn_off[p];
         list.push_back(i);
     }
+    list[0] = (int) list.size() - 1;   // the kernel reads list[0] entries after the count, so the count follows the list
     int* dlist = dalloc<int>(list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
     cache_copy(ec, p, dlist, st);
+    if (zb) {
+        size_t nulls = 0;
+        for (size_t k = 0; k < epg.size(); ++k)
+            if (epg[k] == nullptr || epd[k] == nullptr) ++nulls;
+        if (nulls)
+            std::fprintf(stderr, "fnx: arena: card %d: %zu of %zu expert rows answer with no address, the GEMM reads one anyway\n",
+                         c, nulls, epg.size());
+    }
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
     // no wait here: the cards fill at once, and the constructor syncs every card before the engine is used (the tables
     // come from pageable vectors, copied out before cudaMemcpyAsync returns)
@@ -1118,6 +1170,7 @@ void Engine::arena_refill(int c, int from, int to) {
     ExpertCache& ec = m_.cards[c].ec;
     const CardW& w = m_.cards[c];
     const int p = ec.arena_pool, s0 = ec.s0[p];
+    const bool zb = fnx::zero_boot();
     std::vector<int> slot_of((size_t) NL * NEXP);
     ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: slots");
     std::vector<int> out;   // the pool's experts not in a slot
@@ -1126,10 +1179,14 @@ void Engine::arena_refill(int c, int from, int to) {
             for (int e = 0; e < NEXP; ++e)
                 if (slot_of[(size_t) l * NEXP + e] < 0) out.push_back(l * NEXP + e);
     std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return m_.score[(size_t) a] > m_.score[(size_t) b]; });
-    if (ec.arena_full && to == 0 && (int) out.size() > from)
+    // A zero boot starts with every expert out of a slot, which is the state this throw reads as an inconsistency; the
+    // seats fill from the file as experts fire, and a refill that finds no bytes leaves the seat open for the next one.
+    // Off, this is the same arithmetic it always was.
+    if (!zb && ec.arena_full && to == 0 && (int) out.size() > from)
         throw std::runtime_error("arena: " + std::to_string(out.size()) + " experts out of a slot, " + std::to_string(from) + " slots to take them");
     const int n = std::min((int) out.size(), from - to);
     std::vector<int> owner((size_t) (from - to), -1);
+    int no_body = 0;   // slots this refill could not fill because the expert's page-locked pair is not there
     std::vector<const char*> epg((size_t) NL * NEXP), epd(epg.size());
     ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
     ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
@@ -1137,6 +1194,14 @@ void Engine::arena_refill(int c, int from, int to) {
         const int i = out[(size_t) k], s = to + k;
         const LayerW& L = w.L[(size_t) (i / NEXP)];
         char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
+        // Both halves of the pair or neither: an expert whose page-locked original is not there yet cannot be copied,
+        // and claiming the seat anyway would publish a row nobody wrote. Leave the seat empty (its owner stays -1) and
+        // leave the expert out of a slot, so it is offered again at the next refill. Off, a full arena means every
+        // expert here has an original, so this never fires and the count stays 0.
+        if (w.ec_host_gu[(size_t) i] == nullptr || w.ec_host_dn[(size_t) i] == nullptr) {
+            ++no_body;
+            continue;
+        }
         ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
         ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "arena: refill");
         epg[(size_t) i] = at;
@@ -1144,6 +1209,9 @@ void Engine::arena_refill(int c, int from, int to) {
         slot_of[(size_t) i] = s0 + s;
         owner[(size_t) k] = i;
     }
+    if (no_body)
+        std::fprintf(stderr, "fnx: arena: %d of %d slots stayed empty: no page-locked copy yet, the bytes come from the file when the expert fires\n",
+                     no_body, n);
     ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");

@@ -226,6 +226,9 @@ struct CardW {
     std::vector<const char*> ec_host_gu, ec_host_dn;   // ec.host_gu / host_dn on the host
     std::vector<const char*> cpu_host_gu, cpu_host_dn; // pure host RAM ptrs for CPU MoE offload
     std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
+    // FNX_ZERO_BOOT only: each expert's own seat number as the residency plan sized it, even though a zero boot leaves
+    // the owner column empty for every one of them. Off, nothing reads it. (src/zero_boot.hpp)
+    std::vector<int> ec_seat0;
     std::vector<void*> expert_mem;     // what Model::place_experts allocated (freed by free_experts)
     size_t expert_bytes = 0;
 };

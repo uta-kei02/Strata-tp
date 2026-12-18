@@ -12,6 +12,7 @@
 #include "l2_table_guard.hpp"
 #include "l2_relay_undo.hpp"
 #include "load_trace.hpp"
+#include "zero_boot.hpp"
 
 #include <cuda_runtime.h>
 
@@ -2414,6 +2415,10 @@ void setup(Model& m) {
     const long long req = requested_device();
     if (req < 0) return;   // off, and no word printed: a run without the tier logs what it logged before
     c.dev = (int) req;
+    // FNX_ZERO_BOOT: the tier comes up as address space only. The arena, its banks and every table keep the shape and
+    // the addresses they have always had; the expert bytes that used to fill the arena's first rows stay in the file
+    // until the expert that needs them first fires. Off, none of this is read. (src/zero_boot.hpp)
+    const bool zb = fnx::zero_boot();
     // The loadtrace ruler for this function: t_all is its whole span, t_part the moment the last phase line ended.
     const double t_all = fnx::load_ms();
     double t_part = t_all;
@@ -2720,6 +2725,11 @@ void setup(Model& m) {
     for (const std::pair<double, int>& hnd : hot) {
         const size_t i = (size_t) hnd.second;
         const int l = (int) (i / (size_t) NEXP);
+        // A zero boot lists no pieces, so at stays -1 for every expert (the tier holds nothing), the arena stays
+        // unwritten, and the reserved row each expert will land in is handed out by the refill paths that already own
+        // it. The byte count this loop would carry (c.experts, at_b) is what drop_host() below reads as "resident", so
+        // leaving it at zero is also what makes the page-locked hand-back a no-op instead of a 10 s round trip.
+        if (zb) continue;
         size_t need = 0;
         for (int t = 0; t < NCARD; ++t) need += m.cards[(size_t) t].ec.slot_bytes[m.cards[(size_t) t].ec.pool_of[l]];
         if (at_b + need > c.bytes || at_b >= fill_limit) {
@@ -2740,7 +2750,10 @@ void setup(Model& m) {
         at_b += need;
         ++c.experts;
     }
-    if (!c.experts) return off("its arena of " + std::to_string((long long) (c.gib * 100) / 100.0) + " GiB holds no whole expert");
+    // A tier with no resident expert is normally a tier that cannot answer, and turns itself off. A zero boot is the
+    // one case where it is the point: the address space, the banks and the tables are what the graphs were captured
+    // against, and the bytes follow later, one expert at a time.
+    if (!c.experts && !zb) return off("its arena of " + std::to_string((long long) (c.gib * 100) / 100.0) + " GiB holds no whole expert");
     fnx::load_phase("l2: setup: the pieces to copy listed", t_part);
     t_part = fnx::load_ms();
 
@@ -2763,7 +2776,9 @@ void setup(Model& m) {
     c.h2d_pinned_gbs = c.seconds > 0 ? (double) c.moved / c.seconds / 1e9 : 0;   // this fill is the pinned H2D measurement
 
     unsigned long long hsum = 0, hxor = 0;
-    if (want_test) {
+    // Nothing to fold on either side when the arena came up empty: an empty list and an empty range answer with the
+    // same pair, and a launch over zero segments would fail the launch rather than the check.
+    if (want_test && !pieces.empty()) {
         // The ruler's four cuts inside the selftest, because one line for the whole of it hid which half of the tier
         // the load was paying for. The host fold reads the page-locked copies once more and prints its bytes with the
         // span, so it can be read against the pinned host -> card number a few lines below: a fold at a fraction of
@@ -2800,6 +2815,7 @@ void setup(Model& m) {
         fnx::load_phase("l2: setup: the selftest's pair read back and the blocks freed", t_part);
         t_part = fnx::load_ms();
     }
+    if (want_test && pieces.empty()) c.selftest_ok = true;
     fnx::load_phase("l2: setup: the selftest (host fold, device fold, compare)", t_part);
     t_part = fnx::load_ms();
 
