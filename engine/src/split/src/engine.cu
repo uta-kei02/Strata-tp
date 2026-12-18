@@ -1186,7 +1186,8 @@ void Engine::arena_refill(int c, int from, int to) {
         throw std::runtime_error("arena: " + std::to_string(out.size()) + " experts out of a slot, " + std::to_string(from) + " slots to take them");
     const int n = std::min((int) out.size(), from - to);
     std::vector<int> owner((size_t) (from - to), -1);
-    int no_body = 0;   // slots this refill could not fill because the expert's page-locked pair is not there
+    int no_body = 0;   // slots this refill could not fill because the expert's pair is not there yet
+    int from_l3 = 0;   // slots it filled by cutting the expert out of the file into its layer's cold pool (FNX_ZERO_BOOT)
     std::vector<const char*> epg((size_t) NL * NEXP), epd(epg.size());
     ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
     ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
@@ -1198,20 +1199,44 @@ void Engine::arena_refill(int c, int from, int to) {
         // and claiming the seat anyway would publish a row nobody wrote. Leave the seat empty (its owner stays -1) and
         // leave the expert out of a slot, so it is offered again at the next refill. Off, a full arena means every
         // expert here has an original, so this never fires and the count stays 0.
-        if (w.ec_host_gu[(size_t) i] == nullptr || w.ec_host_dn[(size_t) i] == nullptr) {
+        const char* src_gu = w.ec_host_gu[(size_t) i];
+        const char* src_dn = w.ec_host_dn[(size_t) i];
+        // FNX_ZERO_BOOT: no page-locked pair, because a zero boot never made one. The layer's cold pool cuts the row
+        // out of the model's own mapping (src/l3_pool.hpp), page-locked and bounded, and hands it over pinned: pinned
+        // for exactly as long as the two copies below take, then given back, so the pool's bound can be spent on
+        // somebody hotter. A pool that is still building the row, or has no room for one, leaves the seat empty for the
+        // next refill rather than publishing a row nobody wrote.
+        fnx::l3::Pool* pool = nullptr;
+        if ((!src_gu || !src_dn) && zb) {
+            const int l = i / NEXP, e = i % NEXP;
+            if ((size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l] && w.cold_pool[(size_t) l]->pool) {
+                fnx::l3::Pool* pl = w.cold_pool[(size_t) l]->pool.get();
+                const char* row = nullptr;
+                if (pl->ensure(e, &row) == fnx::l3::OK && row) {
+                    pool = pl;
+                    src_gu = row;
+                    src_dn = row + w.cold_pool[(size_t) l]->geo.gs;   // the row's down slice, exactly as the loader laid one out
+                }
+            }
+        }
+        if (!src_gu || !src_dn) {
             ++no_body;
             continue;
         }
-        ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
-        ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "arena: refill");
+        ck(cudaMemcpy(at, src_gu, L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
+        ck(cudaMemcpy(at + ec.dn_off[p], src_dn, L.down_e_stride, cudaMemcpyDefault), "arena: refill");
+        if (pool) {
+            pool->release(i % NEXP);   // copied: the room is the pool's again
+            ++from_l3;
+        }
         epg[(size_t) i] = at;
         epd[(size_t) i] = at + ec.dn_off[p];
         slot_of[(size_t) i] = s0 + s;
         owner[(size_t) k] = i;
     }
-    if (no_body)
-        std::fprintf(stderr, "fnx: arena: %d of %d slots stayed empty: no page-locked copy yet, the bytes come from the file when the expert fires\n",
-                     no_body, n);
+    if (from_l3 || no_body)
+        std::fprintf(stderr, "fnx: arena: %d of %d slots filled, %d of them cut from the file into the cold pool; %d stayed empty\n",
+                     n - no_body, n, from_l3, no_body);
     ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");

@@ -1,0 +1,317 @@
+// Cold expert bodies, where a cold body belongs: page-locked host RAM, cut out of the model's own file the first time
+// anything asks for one, and handed back when the pool needs the room for somebody else.
+//
+// Boot puts nothing here. The pool states a fixed upper bound in bytes and maps that bound in small chunks, and only
+// when a row actually needs one -- so turning it on costs no cudaHostAlloc time and no locked RAM at load, which is
+// the whole point on a 64 GB host where the page-locked ceiling is the run's real budget.
+//
+// A row is exactly what expert_fill::fill_row() writes (src/expert_fill.hpp): the gate half, the up half, then this
+// card's slice of every down row. The pool never reads a file itself; the caller hands it a Source that answers rows.
+// That is what lets a desk drive the whole state machine with a fake source and no GGUF in sight, and what lets the
+// engine hand the same helper that filled a page-locked block at load (FNX_COLD_DIRECT_FILL) the job of filling one at
+// runtime: one row layout, two moments.
+//
+// One row, one builder. A cold expert is claimed with a CAS before a byte is read, so two readers that race into the
+// same expert fill it exactly once and the loser reads the finished row. Publication is release/acquire: the bytes
+// first, then the address, then READY -- nothing can see a half-filled row.
+//
+// ensure() pins the row it answers, and the caller owns that reference until release(). A row with a reference on it
+// is never dropped and never handed to another expert, so the caller can copy from the address it was given without a
+// lock and without the bytes changing under it. A drop takes the row's bytes back for reuse; the chunk behind them
+// stays mapped until the pool dies, so an address a caller still holds never becomes unmapped memory under its feet.
+//
+// Host-only: no CUDA, no kernel, nothing that needs a card in sight. The engine passes an Alloc whose alloc() is a
+// cudaHostAlloc of one chunk; a desk passes malloc and reads every byte back.
+#ifndef SPLIT_L3_POOL_HPP
+#define SPLIT_L3_POOL_HPP
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace fnx {
+namespace l3 {
+
+// why an ensure() did not answer
+enum : int {
+    OK = 0,        // *out holds the row, and the caller owns a reference on it: release() when done copying
+    BUILDING = 1,  // another thread is filling it right now: ask again later
+    REFUSED = 2,   // no room it could take, no chunk it could map, or the source cannot answer this row
+};
+
+// The rows come from the caller. row_bytes() is asked on the first build and fixes the shape for the pool's life: the
+// engine keeps one pool per card per layer, where every row is the same size, so a differing size is a bug and not a
+// second shape -- it is refused and counted. fill() writes exactly row_bytes() bytes into dst; false, dst untouched,
+// means "this source has no such row".
+struct Source {
+    void* ud = nullptr;
+    std::size_t (*row_bytes)(void* ud) = nullptr;
+    bool (*fill)(void* ud, int expert, char* dst) = nullptr;
+};
+
+// The chunks come from the caller too, so this header stays free of CUDA and a desk can watch all of it. alloc()
+// returns 16-byte aligned memory or null. free() may be null, which means a chunk stays mapped until the pool is
+// destroyed: that is how the engine uses it, because freeing page-locked memory some copy might still be reading is a
+// fault, and the bound is fixed anyway.
+struct Alloc {
+    void* ud = nullptr;
+    void* (*alloc)(void* ud, std::size_t bytes) = nullptr;
+    void (*free)(void* ud, void* p, std::size_t bytes) = nullptr;
+};
+
+struct Stats {
+    unsigned long long built = 0, dropped = 0, refused = 0, size_mismatch = 0, pins = 0, pin_retries = 0;
+    std::size_t chunks = 0, mapped_bytes = 0, cap_bytes = 0, row_bytes = 0;
+    int ready_rows = 0, building_rows = 0, pinned_rows = 0, free_rows = 0;
+};
+
+// What the pool did, as counters anyone may bump without the lock: they feed a log line and a desk assertion, and a
+// torn count there is worse than a race, so each one is atomic on its own.
+struct Counters {
+    std::atomic<unsigned long long> built{0}, dropped{0}, refused{0}, size_mismatch{0}, pins{0}, pin_retries{0};
+    void snap(Stats& s) const {
+        s.built = built.load(std::memory_order_relaxed);
+        s.dropped = dropped.load(std::memory_order_relaxed);
+        s.refused = refused.load(std::memory_order_relaxed);
+        s.size_mismatch = size_mismatch.load(std::memory_order_relaxed);
+        s.pins = pins.load(std::memory_order_relaxed);
+        s.pin_retries = pin_retries.load(std::memory_order_relaxed);
+    }
+};
+
+class Pool {
+public:
+    enum : unsigned char { ABSENT = 0, BUILDING = 1, READY = 2 };
+
+    Pool(const Source& src, const Alloc& alloc, int n_experts, std::size_t cap_bytes, std::size_t chunk_bytes)
+        : src_(src), alloc_(alloc), cap_bytes_(cap_bytes), chunk_bytes_(chunk_bytes) {
+        if (chunk_bytes_ == 0) chunk_bytes_ = cap_bytes_;  // no chunk size named: one chunk is the whole bound
+        if (n_experts < 0) n_experts = 0;
+        nexp_ = n_experts;
+        if (nexp_ > 0) slots_ = std::make_unique<Slot[]>((std::size_t) nexp_);
+    }
+    ~Pool() {
+        for (std::size_t i = 0; i < chunks_.size(); ++i)
+            if (alloc_.free && chunks_[i].p) alloc_.free(alloc_.ud, chunks_[i].p, chunks_[i].bytes);
+    }
+    Pool(const Pool&) = delete;
+    Pool& operator=(const Pool&) = delete;
+
+    // Ask for expert `expert`. OK answers a pinned row; anything else leaves *out null and says why. A REFUSED row
+    // stays ABSENT, so a later ask can still build it once the room or the source comes back.
+    int ensure(int expert, const char** out) {
+        if (out) *out = nullptr;
+        if (expert < 0 || expert >= nexp_ || !src_.fill || !src_.row_bytes) {
+            ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            return REFUSED;
+        }
+        Slot& s = slots_[(std::size_t) expert];
+
+        // the row may already be here, and no lock is needed to find that out
+        for (int i = 0; i < 4; ++i) {
+            if (try_pin(s)) {
+                if (out) *out = (const char*) s.addr.load(std::memory_order_acquire);
+                return OK;
+            }
+        }
+
+        std::unique_lock<std::mutex> lk(mu_);
+        unsigned char st = s.st.load(std::memory_order_acquire);
+        if (st == BUILDING) {
+            ct_.refused.fetch_add(1, std::memory_order_relaxed);  // someone is on it; the answer is "later", not "never"
+            return BUILDING;
+        }
+        if (st == READY) {
+            if (try_pin(s)) {
+                lk.unlock();
+                if (out) *out = (const char*) s.addr.load(std::memory_order_acquire);
+                return OK;
+            }
+        }
+
+        // Claim it. Under the lock nothing else moves a slot except a drop, and a drop only reaches READY rows, so an
+        // ABSENT slot here is ours to take.
+        unsigned char expect = ABSENT;
+        if (!s.st.compare_exchange_strong(expect, BUILDING, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            return (expect == BUILDING) ? (int) fnx::l3::BUILDING : (int) fnx::l3::REFUSED;
+        }
+
+        std::size_t rb = src_.row_bytes(src_.ud);
+        char* dst = rb ? take_row_locked(rb) : nullptr;
+        if (!dst) {
+            s.st.store(ABSENT, std::memory_order_release);
+            ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            return REFUSED;
+        }
+        lk.unlock();
+
+        // filled outside the lock: a cold read of a few MiB from the file must not hold up every other cold expert
+        const bool filled = src_.fill(src_.ud, expert, dst);
+
+        lk.lock();
+        if (!filled) {
+            free_rows_.push_back(dst);  // nothing of it was written, so the bytes go straight back
+            s.st.store(ABSENT, std::memory_order_release);
+            ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            return REFUSED;
+        }
+        s.addr.store((uintptr_t) dst, std::memory_order_relaxed);
+        s.st.store(READY, std::memory_order_release);  // the bytes, then the address, then READY
+        s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        ct_.built.fetch_add(1, std::memory_order_relaxed);
+        s.ref.fetch_add(1, std::memory_order_acq_rel);  // the builder hands its own row to the asker, pinned
+        lk.unlock();
+
+        if (out) *out = dst;
+        return OK;
+    }
+
+    // Give back the reference ensure() handed over. Extra calls are harmless, and can never take the count negative.
+    void release(int expert) {
+        if (expert < 0 || expert >= nexp_) return;
+        Slot& s = slots_[(std::size_t) expert];
+        if (s.ref.fetch_sub(1, std::memory_order_acq_rel) <= 0) s.ref.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // for a desk: the state a row is in, right now
+    int state_of(int expert) const {
+        if (expert < 0 || expert >= nexp_) return -1;
+        return (int) slots_[(std::size_t) expert].st.load(std::memory_order_acquire);
+    }
+
+    Stats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        Stats r = st_;
+        ct_.snap(r);
+        r.cap_bytes = cap_bytes_;
+        r.row_bytes = row_bytes_;
+        r.chunks = chunks_.size();
+        r.mapped_bytes = mapped_bytes_;
+        r.free_rows = (int) free_rows_.size();
+        r.ready_rows = r.building_rows = r.pinned_rows = 0;
+        for (int i = 0; i < nexp_; ++i) {
+            const Slot& s = slots_[(std::size_t) i];
+            if (s.st.load(std::memory_order_acquire) == READY) ++r.ready_rows;
+            else if (s.st.load(std::memory_order_acquire) == BUILDING)
+                ++r.building_rows;
+            if (s.ref.load(std::memory_order_acquire) > 0) ++r.pinned_rows;
+        }
+        return r;
+    }
+
+private:
+    struct Slot {
+        std::atomic<unsigned char> st{ABSENT};
+        std::atomic<int> ref{0};
+        std::atomic<uintptr_t> addr{0};
+        std::atomic<unsigned long long> stamp{0};
+    };
+    struct Chunk {
+        void* p;
+        std::size_t bytes;
+    };
+
+    // A row can be dropped between reading its state and taking the reference, so the reference comes first and the
+    // state is read again after it. The fence is what makes that pair work against a dropper, which reads the
+    // reference and then moves the state: each side stores, fences, and reads the other's word (Dekker).
+    bool try_pin(Slot& s) {
+        if (s.st.load(std::memory_order_acquire) != READY) return false;
+        s.ref.fetch_add(1, std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (s.st.load(std::memory_order_acquire) == READY) {
+            s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            ct_.pins.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        s.ref.fetch_sub(1, std::memory_order_acq_rel);
+        ct_.pin_retries.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    // under mu_. the least recently touched row nobody is holding, if any
+    int pick_victim_locked() const {
+        int best = -1;
+        unsigned long long best_stamp = ~0ull;
+        for (int i = 0; i < nexp_; ++i) {
+            const Slot& s = slots_[(std::size_t) i];
+            if (s.st.load(std::memory_order_acquire) != READY) continue;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (s.ref.load(std::memory_order_acquire) != 0) continue;
+            unsigned long long ts = s.stamp.load(std::memory_order_relaxed);
+            if (ts < best_stamp) {
+                best_stamp = ts;
+                best = (int) i;
+            }
+        }
+        return best;
+    }
+
+    // under mu_. let one row go: the state moves first, so a reader either sees READY and holds a reference, or does
+    // not get the address at all. The chunk it lives in keeps its mapping either way.
+    bool drop_locked(int expert) {
+        Slot& s = slots_[(std::size_t) expert];
+        uintptr_t a = s.addr.load(std::memory_order_relaxed);
+        unsigned char expect = READY;
+        if (!a || !s.st.compare_exchange_strong(expect, ABSENT, std::memory_order_acq_rel, std::memory_order_acquire))
+            return false;
+        s.addr.store(0, std::memory_order_relaxed);
+        free_rows_.push_back((char*) a);
+        ct_.dropped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // under mu_. one row's worth of bytes to fill, or null when nothing can be given
+    char* take_row_locked(std::size_t rb) {
+        if (row_bytes_ == 0) row_bytes_ = rb;
+        else if (row_bytes_ != rb) {
+            ct_.size_mismatch.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+        if (row_bytes_ > cap_bytes_) return nullptr;  // the bound cannot hold even one row
+        // Room comes from what is already mapped first, then from the bound, and only then from somebody else's row:
+        // the bound is the locked-memory budget the run signed up for, so filling it is no reason to let a warm row go.
+        // Eviction is what happens once the bound is mapped and every row in it is held or warmer than this ask.
+        while (free_rows_.empty() && mapped_bytes_ < cap_bytes_) {
+            const std::size_t left = cap_bytes_ - mapped_bytes_;
+            const std::size_t want = chunk_bytes_ < left ? chunk_bytes_ : left;
+            if (want < row_bytes_) break;  // the tail of the bound is narrower than one row
+            void* p = alloc_.alloc ? alloc_.alloc(alloc_.ud, want) : nullptr;
+            if (!p) break;                 // the allocator says no; a held row may still be given back below
+            chunks_.push_back({p, want});
+            mapped_bytes_ += want;
+            const std::size_t rows = want / row_bytes_;
+            if (!rows) break;              // a chunk smaller than a row answers nothing
+            for (std::size_t r = rows; r-- > 0;)
+                free_rows_.push_back((char*) p + r * row_bytes_);
+        }
+        while (free_rows_.empty()) {
+            const int v = pick_victim_locked();
+            if (v < 0) return nullptr;     // every row inside the bound is held: nothing here can be given away
+            drop_locked(v);                // a row nobody is reading goes back, and the ask takes its place
+        }
+        char* out = free_rows_.back();
+        free_rows_.pop_back();
+        return out;
+    }
+
+    Source src_;
+    Alloc alloc_;
+    std::size_t cap_bytes_ = 0, chunk_bytes_ = 0, row_bytes_ = 0, mapped_bytes_ = 0;
+    int nexp_ = 0;
+    std::atomic<unsigned long long> clock_{0};  // LRU clock: an advisory order, so relaxed is enough
+    mutable std::mutex mu_;
+    std::unique_ptr<Slot[]> slots_;  // fixed at nexp_: an atomic is not a movable thing
+    std::vector<Chunk> chunks_;
+    std::vector<char*> free_rows_;
+    Stats st_;  // the shape fields of a snapshot; the moving counts live in ct_
+    Counters ct_;
+};
+
+}  // namespace l3
+}  // namespace fnx
+
+#endif  // SPLIT_L3_POOL_HPP

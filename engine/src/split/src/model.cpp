@@ -939,6 +939,38 @@ static bool cold_direct_fill_on() {
     return on;
 }
 
+// The row one (card, layer) can cut out of three tensors: their numbers into expert_fill::row_geometry(), which is
+// where the arithmetic and every rule live. Which three tensors is the caller's business -- the loader hands the
+// stager's, the fastest bytes there are but only until the card gives its group back, and a cold expert pool hands the
+// reader's own mapping, which still answers a row an hour later. `why` names the first rule broken, for the log, and
+// is cleared on an answer. The only calls here that can throw are the two type-table ones, and both are caught: a file
+// this loader cannot read is a file that leaves the layer on the path it has always had.
+static fnx::expert_fill::RowGeo row_geo_of_tensors(const Tensor& tg, const Tensor& tu, const Tensor& td, int ff0,
+                                                  int ff1, long long min_experts, const char** why) {
+    fnx::expert_fill::GeoIn gi;
+    gi.ff0 = ff0;
+    gi.ff1 = ff1;
+    gi.min_experts = min_experts;
+    gi.gate = {tg.data, tg.nbytes, (long long) tg.type, (long long) tg.ne[0], (long long) tg.ne[1], (long long) tg.ne[2], 0};
+    gi.up = {tu.data, tu.nbytes, (long long) tu.type, (long long) tu.ne[0], (long long) tu.ne[1], (long long) tu.ne[2], 0};
+    gi.down = {td.data, td.nbytes, (long long) td.type, (long long) td.ne[0], (long long) td.ne[1], (long long) td.ne[2], 0};
+    try {
+        gi.gate.row_bytes = tg.row_bytes();
+        gi.up.row_bytes = tu.row_bytes();
+        gi.down.row_bytes = td.row_bytes();
+        const TypeInfo dti = type_info(td.type);
+        gi.dn_block = dti.block;
+        gi.dn_type_bytes = (size_t) dti.bytes;
+    } catch (const std::exception&) {
+        if (why) *why = "a tensor of this layer has a type the loader has no table for";
+        return fnx::expert_fill::RowGeo{};
+    }
+    if (why) *why = nullptr;
+    fnx::expert_fill::RowGeo rg;
+    fnx::expert_fill::row_geometry(gi, rg, why);
+    return rg;
+}
+
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
                Store* store, bool host_experts) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
@@ -1015,31 +1047,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     // the loader does not have. cold_why is the refusal's reason for the log, fresh on every call.
     const char* cold_why = nullptr;
     auto file_row_geo = [&](int l) -> fnx::expert_fill::RowGeo {
-        const Tensor& tg = L(l, "ffn_gate_exps.weight");
-        const Tensor& tu = L(l, "ffn_up_exps.weight");
-        const Tensor& td = L(l, "ffn_down_exps.weight");
-        fnx::expert_fill::GeoIn gi;
-        gi.ff0 = c.ff0;
-        gi.ff1 = c.ff1;
-        gi.min_experts = NEXP;
-        gi.gate = {tg.data, tg.nbytes, (long long) tg.type, (long long) tg.ne[0], (long long) tg.ne[1], (long long) tg.ne[2], 0};
-        gi.up = {tu.data, tu.nbytes, (long long) tu.type, (long long) tu.ne[0], (long long) tu.ne[1], (long long) tu.ne[2], 0};
-        gi.down = {td.data, td.nbytes, (long long) td.type, (long long) td.ne[0], (long long) td.ne[1], (long long) td.ne[2], 0};
-        try {
-            gi.gate.row_bytes = tg.row_bytes();
-            gi.up.row_bytes = tu.row_bytes();
-            gi.down.row_bytes = td.row_bytes();
-            const TypeInfo dti = type_info(td.type);
-            gi.dn_block = dti.block;
-            gi.dn_type_bytes = (size_t) dti.bytes;
-        } catch (const std::exception&) {
-            cold_why = "a tensor of this layer has a type the loader has no table for";
-            return fnx::expert_fill::RowGeo{};
-        }
-        cold_why = nullptr;
-        fnx::expert_fill::RowGeo rg;
-        fnx::expert_fill::row_geometry(gi, rg, &cold_why);
-        return rg;
+        return row_geo_of_tensors(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), L(l, "ffn_down_exps.weight"),
+                                  c.ff0, c.ff1, NEXP, &cold_why);
     };
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
@@ -2344,6 +2353,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
     fnx::load_phase("model: every card placed (stager threads joined)", t_stage);
+    // FNX_ZERO_BOOT: the seats are there and the bodies are in the file, so a pool has to exist for the bodies to be
+    // cut into. This reads no expert byte and locks no page -- it only works out which layers can answer a cold row and
+    // what each pool's bound is (Model::prepare_cold_pools). Off, the switch's own answer and nothing else happens.
+    if (fnx::zero_boot()) {
+        const double t_cold = fnx::load_ms();
+        prepare_cold_pools();
+        fnx::load_phase("model: cold expert pools sized (FNX_ZERO_BOOT)", t_cold);
+    }
     const double t_advise = fnx::load_ms();
     // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
     // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
@@ -2370,6 +2387,115 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     fnx::load_phase("model: l2::setup (the tier's arena, its fill and its selftest)", t_tier);
     fnx::load_phase("model: ctor total (the gguf mapped to the tier up)", t_ctor);
     fnx::load_dump("model: counters, at the end of the model load");
+}
+
+// ---------------------------------------------------------------- FNX_ZERO_BOOT's cold expert pools
+//
+// A zero boot leaves every routed expert's bytes in the model's own file (src/zero_boot.hpp). The engine's arena still
+// answers every expert -- out of a seat of zeros -- and the moment a seat is offered to an expert whose bytes never
+// arrived, Engine::arena_refill cuts those bytes out of the file and into the seat. Where they are cut into is what
+// this builds: one bounded, page-locked pool per (card, layer), sized in bytes and never in rows.
+//
+// Nothing is page-locked here. A pool states its bound and maps a chunk of it the first time one of its rows is asked
+// for, so a start-up that fires no cold expert pays no cudaHostAlloc at all -- neither the seconds nor the locked RAM,
+// which on this box is the run's real ceiling. The bound is FNX_L3_CAP_MIB for a card, split across its layers; the
+// chunks are FNX_L3_CHUNK_MIB each, which is where a row's few MiB and a page-lock of sane size meet.
+//
+// The geometry comes from the reader's mapping (g) and not from the stager: a pool answers a row long after the loader
+// gave each staging group back, and expert_fill::fill_row() reads through the pointers it was handed. The row it cuts
+// is checked against the strides this card's pools were actually sized from, byte for byte, before a pool exists for
+// the layer; a layer that cannot answer keeps a null pool, which is what every reader of a null pair already means.
+namespace {
+// the pool's two answers, with this card's ColdPool behind `ud`
+size_t cold_row_bytes(void* ud) {
+    const ColdPool* cp = (const ColdPool*) ud;
+    return (cp && cp->geo.ok) ? cp->geo.gs + cp->geo.ds : 0;
+}
+bool cold_fill_row(void* ud, int expert, char* dst) {
+    const ColdPool* cp = (const ColdPool*) ud;
+    return cp && fnx::expert_fill::fill_row(cp->geo, (long long) expert, dst);
+}
+// one page-locked chunk, mapped on the card that is asking (the refill runs on it) and never given back while the run
+// lives: a chunk may still be under a copy the engine queued, and the pool's bound is fixed either way. A refusal is
+// not fatal -- the row stays unbuilt, the seat stays empty, and the answer comes out of the zeros until a later ask
+// finds room.
+void* cold_alloc_chunk(void* ud, size_t bytes) {
+    ColdPool* cp = (ColdPool*) ud;
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "fnx: card %d layer %d cannot page-lock a %s cold expert chunk; its rows wait for room\n",
+                     cp ? cp->dev : -1, cp ? cp->l : -1, size_text((double) bytes).c_str());
+        return nullptr;
+    }
+    return p;
+}
+long long mib_env(const char* name, long long dflt) {
+    long long v = dflt;
+    try {
+        v = fnx::env_int(name, dflt);
+    } catch (const std::exception&) {
+        v = dflt;   // a value this loader cannot read leaves the knob at its default, as every other FNX_* knob does
+    }
+    return v < 0 ? 0 : v;
+}
+}  // namespace
+
+void Model::prepare_cold_pools() {
+    const size_t cap_all = (size_t) mib_env("FNX_L3_CAP_MIB", 4096) * (1ull << 20);
+    const size_t chunk = (size_t) mib_env("FNX_L3_CHUNK_MIB", 64) * (1ull << 20);
+    const size_t cap = cap_all / (size_t) NL;   // one bound per layer, so a card cannot spend its whole budget on one
+    if (!cap || !chunk) {
+        std::fprintf(stderr, "fnx: zero boot: no cold expert pool (%s over %d layers, %lld MiB chunks): every cold row stays where it is\n",
+                     size_text((double) cap_all).c_str(), NL, (long long) (chunk / (1ull << 20)));
+        return;
+    }
+    for (size_t ci = 0; ci < cards.size(); ++ci) {
+        CardW& c = cards[ci];
+        c.cold_pool.clear();
+        c.cold_pool.resize((size_t) NL);   // unique_ptr has no copy, so the seats are default-built
+        int answered = 0, row_mib = 0;
+        for (int l = 0; l < NL; ++l) {
+            const LayerW& w = c.L[(size_t) l];
+            const size_t gs = w.gu_e_stride, ds = w.down_e_stride;
+            if (!gs || !ds) continue;   // no routed experts here: nothing to answer
+            const std::string base = "blk." + std::to_string(l) + ".";
+            const Tensor* tg = g.find(base + "ffn_gate_exps.weight");
+            const Tensor* tu = g.find(base + "ffn_up_exps.weight");
+            const Tensor* td = g.find(base + "ffn_down_exps.weight");
+            if (!tg || !tu || !td) continue;
+            const char* why = nullptr;
+            const fnx::expert_fill::RowGeo rg = row_geo_of_tensors(*tg, *tu, *td, c.ff0, c.ff1, NEXP, &why);
+            if (!rg.ok || rg.gs != gs || rg.gs + rg.ds != gs + ds) {
+                std::fprintf(stderr,
+                             "fnx: card %d layer %d keeps no cold pool: the file's expert row is %llu + %llu bytes, %s\n", c.dev, l,
+                             (unsigned long long) rg.gs, (unsigned long long) rg.ds,
+                             rg.ok ? "which is not the row this card's pools were sized from"
+                                   : (why ? why : "and the file cannot answer that row"));
+                continue;
+            }
+            std::unique_ptr<ColdPool> cp(new ColdPool());
+            cp->geo = rg;
+            cp->dev = c.dev;
+            cp->l = l;
+            fnx::l3::Source src;
+            src.ud = cp.get();   // the pool's Source points into its own record, which lives as long as it does
+            src.row_bytes = &cold_row_bytes;
+            src.fill = &cold_fill_row;
+            fnx::l3::Alloc al;
+            al.ud = cp.get();
+            al.alloc = &cold_alloc_chunk;
+            al.free = nullptr;   // a chunk that once held a row may still be under a copy: it goes with the process
+            cp->pool.reset(new fnx::l3::Pool(src, al, NEXP, cap, chunk));
+            c.cold_pool[(size_t) l] = std::move(cp);
+            ++answered;
+            row_mib = (int) ((gs + ds) / (1ull << 20));
+        }
+        std::fprintf(stderr,
+                     "fnx: card %d: %d of %d layers can cut a cold expert of %d MiB from the file; their rows land in "
+                     "page-locked pools of %s each, %s at a time, on the first ask\n",
+                     c.dev, answered, NL, row_mib, size_text((double) cap).c_str(), size_text((double) chunk).c_str());
+    }
 }
 
 void Model::choose_residency() {
@@ -2550,7 +2676,12 @@ void card_fields(CardW& c, F f) {
 // read only by the process that loaded the card (the arena's own fill reaches an absent expert through it). It joins
 // neither card_fields nor card_ptrs, so a worker's picture of a card does not change shape at all; this line only
 // records that a card here is twenty-four bytes wider than it was.
-static_assert(sizeof(CardW) == 1000, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Grown a third time by FNX_ZERO_BOOT's cold expert pools (cold_pool, model.hpp): one more std::vector of host
+// pointers, one per layer, each owning a page-locked pool and the file geometry it answers. The worker's image carries
+// expert addresses, not pools, and a cold pool belongs to the process that loaded the card. It joins neither
+// card_fields nor card_ptrs, so a worker's picture of a card does not change shape at all; this line only records that
+// a card here is twenty-four bytes wider than it was.
+static_assert(sizeof(CardW) == 1024, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>
