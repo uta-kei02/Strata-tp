@@ -6,6 +6,7 @@
 #include "../../tpopt/tp_opt.hpp"
 #include "l2_dec.hpp"
 #include "l2_banks.hpp"
+#include "l2_fold.hpp"
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
 #include "l2_table_guard.hpp"
@@ -31,6 +32,14 @@ namespace l2 {
 
 namespace {
 
+// The host half of the fold used to be written here. It lives in l2_fold.hpp now, where a CPU desk can drive it
+// against the shape it had before without pulling CUDA into the test; the names come in as they were, so the four
+// call sites and the arena's own Seg list read exactly as they did.
+using fold::Piece;
+using fold::HostSeg;
+using fold::host_fold;
+using fold::host_fold_all;
+
 // FNX_L2_BANK_MIB: how many bank leases are holding the tier right now (see l2_offload.hpp). An int, not a bool:
 // hand-backs nest (a promote that re-takes a bank an inner demote released), and the traders must stay down until
 // the outermost one is done. The shared mutex is relay_picks' own - taking it here is what drains a trade already in
@@ -45,13 +54,6 @@ constexpr size_t PROBE_D2H_BYTES = 256 * MIB;    // arena -> pinned host
 constexpr size_t PROBE_XDEV_BYTES = 32 * MIB;    // FNX_L2_DYN: one cross-context read and one write of a RAM copy
 constexpr size_t PROBE_RAW_BYTES = 64 * 1024;    // the same block by its raw host address, with no mapped name
 constexpr size_t RELAY_STASH_MAX_BYTES = 512 * MIB;   // M3-2 step 1: the most one re-lay may park in page-locked scratch
-
-// one card's slice of one expert, straight out of its page-locked copy. The host side of an expert is one contiguous
-// [gate|up | down] block (model.cpp:971-974 writes it that way), so this is normally one DMA per card per expert.
-struct Piece {
-    const char* src;
-    size_t len;
-};
 
 // the arena half of a piece: the same bytes as they sit on the card
 struct Seg {
@@ -100,39 +102,6 @@ inline double seconds_since(const std::chrono::steady_clock::time_point& t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void host_fold(const std::vector<Piece>& pieces, unsigned long long& sum, unsigned long long& xr) {
-    sum = 0;
-    xr = 0;
-    const int nth = std::min<int>(8, (int) pieces.size());
-    if (nth <= 0) return;
-    std::vector<unsigned long long> ps((size_t) nth, 0), px((size_t) nth, 0);
-    std::vector<std::thread> th;
-    for (int t = 0; t < nth; ++t)
-        th.emplace_back([&, t] {
-            const size_t a = pieces.size() * (size_t) t / (size_t) nth, b = pieces.size() * (size_t) (t + 1) / (size_t) nth;
-            for (size_t k = a; k < b; ++k) {
-                const unsigned char* p = (const unsigned char*) pieces[k].src;
-                const size_t n = pieces[k].len, nw = n >> 2;
-                for (size_t i = 0; i < nw; ++i) {
-                    const unsigned long long w = (unsigned long long) p[4 * i] | ((unsigned long long) p[4 * i + 1] << 8) |
-                                                 ((unsigned long long) p[4 * i + 2] << 16) | ((unsigned long long) p[4 * i + 3] << 24);
-                    ps[(size_t) t] += w;
-                    px[(size_t) t] ^= w;
-                }
-                for (size_t i = 4 * nw; i < n; ++i) {
-                    ps[(size_t) t] += p[i];
-                    px[(size_t) t] ^= (unsigned long long) p[i];
-                }
-            }
-        });
-    for (std::thread& x : th) x.join();
-    for (int t = 0; t < nth; ++t) {
-        sum += ps[(size_t) t];
-        xr ^= px[(size_t) t];
-    }
-}
-
-
 // Fold the arena's side of a byte range: one segment, the tier's own kernel, the same pair of numbers host_fold()
 // comes up with for the host's side of the same bytes. FNX_L2_DYN_VERIFY runs it on both sides of a re-lay
 // (docs/m3_plan.md sec.9.11); the caller stands in the tier's context and owns dseg / dfold.
@@ -149,63 +118,6 @@ bool arena_fold(const char* arena, unsigned long long off, size_t len, Seg* dseg
     sum = out[0];
     xr = out[1];
     return true;
-}
-
-// One byte range as the fold walks it, and which result pair it belongs to. The host and the card get handed the
-// same shape of list, which is the only way the two pairs can be expected to agree whatever the row strides are.
-struct HostSeg {
-    const char* p = nullptr;
-    unsigned long long len = 0;
-    int out = 0;
-};
-
-// Fold every range of a commit on the host: one pass, one pool of threads, one pair per range. A range starts its
-// 4-byte words at its own beginning, so it is only ever cut at a multiple of four - the same reason the card, which
-// strides its threads over the range instead, comes up with the identical pair. One pool for the whole commit
-// matters: eight threads per trade was most of what a checking run used to cost.
-void host_fold_all(const std::vector<HostSeg>& segs, int nres, std::vector<unsigned long long>& out) {
-    out.assign((size_t) nres * 2, 0ull);
-    std::vector<HostSeg> part;
-    for (const HostSeg& s : segs) {
-        for (unsigned long long cut = 0; cut < s.len;) {
-            unsigned long long take = s.len - cut;
-            if (take > (256ull << 10)) take = 256ull << 10;
-            if (take > 3ull) take &= ~3ull;      // multiples of four; what is left over stays with the last piece
-            part.push_back({s.p + cut, take, s.out});
-            cut += take;
-        }
-    }
-    const int nth = std::min<int>(8, (int) part.size());
-    if (nth <= 0) return;
-    std::vector<unsigned long long> ps((size_t) nth * (size_t) nres * 2, 0ull);
-    std::vector<std::thread> th;
-    for (int t = 0; t < nth; ++t)
-        th.emplace_back([&, t] {
-            const size_t a = part.size() * (size_t) t / (size_t) nth, b = part.size() * (size_t) (t + 1) / (size_t) nth;
-            unsigned long long* mine = &ps[(size_t) t * (size_t) nres * 2];
-            for (size_t k = a; k < b; ++k) {
-                const unsigned char* p = (const unsigned char*) part[k].p;
-                const size_t n = (size_t) part[k].len, nw = n >> 2;
-                for (size_t i = 0; i < nw; ++i) {
-                    const unsigned long long w = (unsigned long long) p[4 * i] |
-                                                 ((unsigned long long) p[4 * i + 1] << 8) |
-                                                 ((unsigned long long) p[4 * i + 2] << 16) |
-                                                 ((unsigned long long) p[4 * i + 3] << 24);
-                    mine[(size_t) part[k].out * 2] += w;
-                    mine[(size_t) part[k].out * 2 + 1] ^= w;
-                }
-                for (size_t i = 4 * nw; i < n; ++i) {
-                    mine[(size_t) part[k].out * 2] += p[i];
-                    mine[(size_t) part[k].out * 2 + 1] ^= (unsigned long long) p[i];
-                }
-            }
-        });
-    for (std::thread& x : th) x.join();
-    for (int t = 0; t < nth; ++t)
-        for (int r = 0; r < nres; ++r) {
-            out[(size_t) r * 2] += ps[(size_t) t * (size_t) nres * 2 + (size_t) r * 2];
-            out[(size_t) r * 2 + 1] ^= ps[(size_t) t * (size_t) nres * 2 + (size_t) r * 2 + 1];
-        }
 }
 
 // A fold the card can run in a batch: one buffer's name and the segments of it to read. Same layout the kernel takes.
