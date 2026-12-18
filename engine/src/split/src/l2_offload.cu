@@ -2852,7 +2852,13 @@ void setup(Model& m) {
 
     unsigned long long hsum = 0, hxor = 0;
     if (want_test) {
+        // The ruler's four cuts inside the selftest, because one line for the whole of it hid which half of the tier
+        // the load was paying for. The host fold reads the page-locked copies once more and prints its bytes with the
+        // span, so it can be read against the pinned host -> card number a few lines below: a fold at a fraction of
+        // that copy is where the seconds went. The three card lines say how much of it the card itself asked for.
         host_fold(pieces, hsum, hxor);
+        fnx::load_rate("l2: setup: the selftest's host fold (the page-locked copies read once)", t_part, c.moved);
+        t_part = fnx::load_ms();
         std::vector<Seg> segs(pieces.size());
         size_t cur = 0;
         for (size_t k = 0; k < pieces.size(); ++k) {
@@ -2865,16 +2871,22 @@ void setup(Model& m) {
         if (ok)
             ok = cudaMemcpy(dsegs, segs.data(), segs.size() * sizeof(Seg), cudaMemcpyHostToDevice) == cudaSuccess &&
                  cudaMemset(dout, 0, 2 * sizeof(unsigned long long)) == cudaSuccess;
+        fnx::load_phase("l2: setup: the selftest's segment table built and put on the card", t_part);
+        t_part = fnx::load_ms();
         if (ok) {
             const int grid = (int) std::min<size_t>(1024, segs.size());
             k_fold_one<<<grid, 256>>>(c.arena, dsegs, (int) segs.size(), dout);
             ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
         }
+        fnx::load_phase("l2: setup: the selftest's device fold run and waited for", t_part);
+        t_part = fnx::load_ms();
         unsigned long long g[2] = {0, 0};
         if (ok) ok = cudaMemcpy(g, dout, sizeof g, cudaMemcpyDeviceToHost) == cudaSuccess;
         if (dsegs) cudaFree(dsegs);
         if (dout) cudaFree(dout);
         c.selftest_ok = ok && g[0] == hsum && g[1] == hxor;
+        fnx::load_phase("l2: setup: the selftest's pair read back and the blocks freed", t_part);
+        t_part = fnx::load_ms();
     }
     fnx::load_phase("l2: setup: the selftest (host fold, device fold, compare)", t_part);
     t_part = fnx::load_ms();

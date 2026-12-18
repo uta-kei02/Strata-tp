@@ -6,6 +6,7 @@
 // runs once per layer per card, so a ruler that clocked while off would change the very number it is there to measure.
 //
 //   fnx: loadtrace: <phase> <ms> ms (cumulative <ms> ms)
+//   fnx: loadtrace: <phase> <ms> ms for <GiB> GiB = <MB/s> MB/s (cumulative <ms> ms)   (load_rate)
 //
 // One shared origin, taken at the first call in the process (the top of main). The two tensor-parallel cards place
 // their weights on their own threads, so each line carries the phase's own span and the moment it ended: two threads
@@ -71,6 +72,20 @@ inline void load_phase(const char* what, double since_ms) {
     const double now = load_ms();
     std::lock_guard<std::mutex> lk(load_trace_detail::mu());
     std::fprintf(stderr, "fnx: loadtrace: %s %.1f ms (cumulative %.1f ms)\n", what, now - since_ms, now);
+    std::fflush(stderr);
+}
+
+// a phase whose span is worth a rate: the load_phase line, plus the bytes it moved and what they came out to. The
+// selftest's host fold prints through this, because the number that matters there is not the span alone but the span
+// against the pinned host -> card copy a few lines above it. Off: a branch, nothing printed, nothing stored.
+inline void load_rate(const char* what, double since_ms, unsigned long long bytes) {
+    if (!load_trace_on()) return;
+    const double now = load_ms();
+    const double spent = now - since_ms;
+    const double mibs = spent > 0.0 ? (double) bytes / (spent / 1000.0) / 1e6 : 0.0;
+    std::lock_guard<std::mutex> lk(load_trace_detail::mu());
+    std::fprintf(stderr, "fnx: loadtrace: %s %.1f ms for %.2f GiB = %.1f MB/s (cumulative %.1f ms)\n", what, spent,
+                 (double) bytes / (1024.0 * 1024.0 * 1024.0), mibs, now);
     std::fflush(stderr);
 }
 
