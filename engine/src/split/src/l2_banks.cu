@@ -26,6 +26,7 @@
 #include "l2_offload.hpp"
 #include "l2_pf.hpp"
 #include "l2_park_release.hpp"
+#include "load_trace.hpp"
 
 #include <cuda_runtime.h>
 #if !FNX_HIP
@@ -1097,9 +1098,13 @@ Status status() {
 // ------------------------------------------------------------------ the arena allocation
 bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     const long long knob = want_mib();
+    // The loadtrace ruler for the reservation: t_all is the whole call, t_part the moment the last phase line ended.
+    const double t_all = fnx::load_ms();
+    double t_part = t_all;
     if (knob <= 0) {
         // the arena as it has always been: half the ask until the card takes it, and nothing else
         while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        fnx::load_phase("l2: banks: reserve: one plain allocation, because no banks were asked for", t_part);
         return *arena != nullptr;
     }
     G& s = g();
@@ -1108,6 +1113,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     if (s.on) {
         why = "this run already has a banked arena: this one stays a single allocation";
         while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        fnx::load_phase("l2: banks: reserve: a banked arena already exists, so this one stays plain", t_part);
         return *arena != nullptr;
     }
     const size_t bank = (size_t) knob * MIB;
@@ -1116,6 +1122,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
         why = "an arena of " + std::to_string(ask / MIB) + " MiB is fewer than two banks of " + std::to_string(knob) +
               " MiB: this one stays a single allocation";
         while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        fnx::load_phase("l2: banks: reserve: the ask is fewer than two banks, so it stays plain", t_part);
         return *arena != nullptr;
     }
     // everything the driver would rather not do falls back to the plain arena, with one line: a tier that works
@@ -1124,6 +1131,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
         why = reason;
         *bytes = ask;
         while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
+        fnx::load_phase("l2: banks: reserve: one plain allocation, after the banks gave up", t_part);
         return *arena != nullptr;
     };
     std::string dwhy;
@@ -1135,9 +1143,13 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
         return plain("a bank of " + std::to_string(knob) + " MiB is not a whole number of the card's " +
                      std::to_string(gran / MIB) + " MiB granules: a single allocation");
     }
+    fnx::load_phase("l2: banks: reserve: the driver ready and the card's allocation granule read", t_part);
+    t_part = fnx::load_ms();
     uintptr_t va = 0;
     if (!reserve_range(dev, logical, va, dwhy)) return plain("the card would not reserve " + std::to_string(logical / MIB) +
                                                              " MiB of address space (" + dwhy + "): a single allocation");
+    fnx::load_phase("l2: banks: reserve: the arena's address space reserved (cuMemAddressReserve)", t_part);
+    t_part = fnx::load_ms();
     std::vector<Bank> banks = make_banks(logical, bank);
     size_t mapped = 0;
     for (Bank& b : banks) {
@@ -1151,6 +1163,8 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
         return plain("the card would not map every bank of " + std::to_string(logical / MIB) + " MiB (" + dwhy +
                      "): a single allocation");
     }
+    fnx::load_phase("l2: banks: reserve: every bank created, mapped and given access (cuMemCreate / cuMemMap / cuMemSetAccess)", t_part);
+    t_part = fnx::load_ms();
     *arena = (char*) va;
     *bytes = logical;
     s.on = true;
@@ -1162,6 +1176,8 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     publish_ledger(s);
     publish_park(s);
     s.rows_out.store(0, std::memory_order_release);
+    fnx::load_phase("l2: banks: reserve: the ledger and the park table published", t_part);
+    fnx::load_phase("l2: banks: reserve: total (a banked arena)", t_all);
     return true;
 }
 

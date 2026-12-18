@@ -10,6 +10,7 @@
 #include "l2_q2_core.hpp"
 #include "l2_table_guard.hpp"
 #include "l2_relay_undo.hpp"
+#include "load_trace.hpp"
 
 #include <cuda_runtime.h>
 
@@ -2501,6 +2502,9 @@ void setup(Model& m) {
     const long long req = requested_device();
     if (req < 0) return;   // off, and no word printed: a run without the tier logs what it logged before
     c.dev = (int) req;
+    // The loadtrace ruler for this function: t_all is its whole span, t_part the moment the last phase line ended.
+    const double t_all = fnx::load_ms();
+    double t_part = t_all;
     // a malformed setting is the operator's mistake, not a reason to lose the run: say which variable and stay off
     double cap_env = 8.0, reserve = 2.0;
     long long fill_mib = 0;
@@ -2522,6 +2526,8 @@ void setup(Model& m) {
         pf_floor_mib = env_int("FNX_L2_PF_STAGE_MIB", 320);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "fnx: l2: card %d off: %s\n", c.dev, e.what());
+        fnx::load_phase("l2: setup: the knobs read", t_part);
+        fnx::load_phase("l2: setup: total (a malformed knob turned the tier off)", t_all);
         return;
     }
 
@@ -2536,6 +2542,8 @@ void setup(Model& m) {
             banks::free_arena(c.arena);
             c.bytes = 0;
         }
+        fnx::load_phase("l2: setup: the phase the tier turned off in", t_part);
+        fnx::load_phase("l2: setup: total (the tier turned off)", t_all);
         back();
         std::fprintf(stderr, "fnx: l2: card %d off: %s\n", c.dev, why.c_str());
     };
@@ -2559,6 +2567,8 @@ void setup(Model& m) {
     c.free_gib = (double) free_b / GIB;
     c.total_gib = (double) total_b / GIB;
     c.reserve_gib = reserve;
+    fnx::load_phase("l2: setup: the tier's card opened (count, set, properties, free memory)", t_part);
+    t_part = fnx::load_ms();
 
     // What one expert of this layer costs, all cards' slices together: the same sum the fill below walks, saved for
     // the dry-run of FNX_L2_DYN (docs/m3_plan.md sec.9.5), which has to size a re-lay without the arena in the way.
@@ -2574,6 +2584,8 @@ void setup(Model& m) {
         }
         c.expert_bytes[(size_t) l] = need;
     }
+    fnx::load_phase("l2: setup: what one expert costs a layer (both cards' slices)", t_part);
+    t_part = fnx::load_ms();
 
     // FNX_L2_DIRECT_LOAD: preplan() may already have budgeted this arena, and the loader may already have filled it,
     // before a byte of host RAM was page-locked. Take that over instead of budgeting a second one - the card's free
@@ -2684,10 +2696,15 @@ void setup(Model& m) {
                          "fnx: l2: card %d %s: FNX_L2_DIRECT_LOAD: %d experts (%.2f GiB) were written straight to the arena while the model "
                          "loaded, so they never had a page-locked original: %.2f GiB of host RAM was never pinned\n",
                          c.dev, c.name.c_str(), c.direct_experts, (double) c.direct_bytes / GIB, (double) c.direct_bytes / GIB);
+            fnx::load_phase("l2: setup: the arena the loader filled taken over", t_part);
+            fnx::load_phase("l2: setup: total (FNX_L2_DIRECT_LOAD took over, no fill here)", t_all);
             back();
             return;
         }
     }
+
+    fnx::load_phase("l2: setup: the FNX_L2_DIRECT_LOAD plan read", t_part);
+    t_part = fnx::load_ms();
 
     const double budget = tpopt::expert_budget_gib(c.total_gib, c.free_gib, reserve);   // the same rule as the cards, FNX_VRAM_PCT and all
     c.cap_gib = cap_env < budget ? cap_env : budget;
@@ -2695,6 +2712,8 @@ void setup(Model& m) {
     std::snprintf(num, sizeof num, "only %.2f GiB to spend (free %.2f, total %.2f, reserve %.2f, FNX_VRAM_PCT %.0f%%)", budget, c.free_gib,
                   c.total_gib, reserve, tpopt::vram_fraction() * 100.0);
     if (c.cap_gib < 2.0) return off(num);
+    fnx::load_phase("l2: setup: the envelope sized (budget and the FNX_L2_GIB cap)", t_part);
+    t_part = fnx::load_ms();
 
     // the experts host RAM holds, hottest first (score is the profile's, model.cpp:1832-1840, and the cards left the
     // coldest of them there). An expert is a candidate when every card has a host copy of its slice: that is what
@@ -2725,6 +2744,8 @@ void setup(Model& m) {
         return a.first > b.first;
     });
     if (hot.empty()) return off("no expert of this model is in host RAM (nothing to place)");
+    fnx::load_phase("l2: setup: the host experts listed and sorted", t_part);
+    t_part = fnx::load_ms();
 
     // M2b-1's streamed slots are reserved here, before the arena asks for a byte: arena + slots x2 share one envelope,
     // and the envelope is `budget` - the number expert_budget_gib() already holds FNX_L2_RESERVE_GIB back of, so the
@@ -2745,6 +2766,8 @@ void setup(Model& m) {
     // and what the startup line plus the prompt path read together: with FNX_L2_PF=2 nothing was reserved to stream,
     // so the tier answers for the experts its arena holds and for nothing else
     c.stream_off = !pf_stream;
+    fnx::load_phase("l2: setup: the streamed slots' envelope settled (l2_pf's ask)", t_part);
+    t_part = fnx::load_ms();
 
     // half the ask until the card takes it: a desktop that grew into the free memory costs the tier, never the run
     size_t want = (size_t) (arena_gib * GIB);   // cap_env, less the streamed slots reserved just above
@@ -2759,6 +2782,8 @@ void setup(Model& m) {
     }
     c.bytes = want;
     c.gib = (double) want / GIB;
+    fnx::load_phase("l2: setup: the arena reserved (banks, address space and mapping)", t_part);
+    t_part = fnx::load_ms();
 
     // the probes go first, while the arena is still empty and nothing of it is needed
     {
@@ -2774,6 +2799,8 @@ void setup(Model& m) {
             cudaFreeHost(pinned);
         }
     }
+    fnx::load_phase("l2: setup: the bandwidth probes (pageable H2D, a pinned block, D2H)", t_part);
+    t_part = fnx::load_ms();
 
     std::vector<Piece> pieces;
     size_t at_b = 0;
@@ -2802,6 +2829,8 @@ void setup(Model& m) {
         ++c.experts;
     }
     if (!c.experts) return off("its arena of " + std::to_string((long long) (c.gib * 100) / 100.0) + " GiB holds no whole expert");
+    fnx::load_phase("l2: setup: the pieces to copy listed", t_part);
+    t_part = fnx::load_ms();
 
     const std::chrono::steady_clock::time_point t_fill = std::chrono::steady_clock::now();
     size_t cursor = 0;
@@ -2814,6 +2843,8 @@ void setup(Model& m) {
         cursor += pc.len;
     }
     c.seconds = seconds_since(t_fill);
+    fnx::load_phase("l2: setup: the arena filled from the page-locked copies", t_part);
+    t_part = fnx::load_ms();
     c.moved = cursor;
     c.demote_room = c.bytes > c.moved ? c.bytes - c.moved : 0;   // the M3 demotion target: 0 when the arena came out full
     if (!copy_ok) return off("the host -> card copy failed after " + std::to_string(cursor >> 20) + " MiB");
@@ -2845,6 +2876,8 @@ void setup(Model& m) {
         if (dout) cudaFree(dout);
         c.selftest_ok = ok && g[0] == hsum && g[1] == hxor;
     }
+    fnx::load_phase("l2: setup: the selftest (host fold, device fold, compare)", t_part);
+    t_part = fnx::load_ms();
 
     c.ok = !want_test || c.selftest_ok;
     std::fprintf(stderr,
@@ -2854,6 +2887,7 @@ void setup(Model& m) {
                  c.dev, c.name.c_str(), c.major, c.minor, c.gib, c.free_gib, c.reserve_gib, c.cap_gib, c.experts, (double) c.moved / GIB,
                  c.skipped, c.seconds, c.h2d_pinned_gbs, c.h2d_pageable_gbs, c.d2h_gbs, want_test ? (c.selftest_ok ? "ok" : "FAILED") : "skipped",
                  hsum, c.stage_bytes >> 20);
+    fnx::load_phase("l2: setup: total", t_all);
     back();
 }
 
