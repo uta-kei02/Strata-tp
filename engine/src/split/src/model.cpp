@@ -3,6 +3,7 @@
 #include "dyn_draft.hpp"   // FNX_DYN_DRAFT: the draft head's re-chosen rows (dyn_draft_core.hpp decides them)
 #include "env.hpp"
 #include "expert_residency.hpp"
+#include "expert_fill.hpp"
 #include "l2_offload.hpp"
 #include "load_trace.hpp"
 #include "memlock.hpp"
@@ -692,11 +693,18 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
-    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
-    DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
+    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major. With `pick` (npick of them) the slab holds
+    // those experts only, in that order: slab row k is expert pick[k], and no other row is asked for. Not with host_of
+    // -- the table place() writes is indexed by expert id, and a partial slab has no such index.
+    DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr,
+                    const int* pick = nullptr, int npick = 0) {
         if (t1.type != t2.type || t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
         row_range(t1, r0, r1);
         row_range(t2, r0, r1);
+        if (pick && host_of) throw std::runtime_error(t1.name + ": a picked expert slab has no host table to fill");
+        if (pick && (npick < 0 || (int64_t) npick > t1.ne[2]))
+            throw std::runtime_error(t1.name + ": a picked slab of " + std::to_string(npick) + " rows, it has " +
+                                     std::to_string(t1.ne[2]) + " experts");
         DW w;
         w.type = t1.type;
         w.n_in = (int) t1.ne[0];
@@ -705,13 +713,16 @@ struct Up {
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
         std::vector<uint8_t> tmp;
-        const size_t bytes = (size_t) t1.ne[2] * stride;
+        const int64_t nslab = pick ? (int64_t) npick : t1.ne[2];
+        const size_t bytes = (size_t) nslab * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t1.ne[2]; ++e) {
-            std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
-            std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+        for (int64_t k = 0; k < nslab; ++k) {
+            const int64_t e = pick ? (int64_t) pick[k] : k;
+            std::memcpy(&h[k * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            std::memcpy(&h[k * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
         }
-        place(w, h, bytes, stride, host_of);
+        // an empty slab asks for no memory at all; the type and shape above still describe the rows it would have held
+        if (bytes) place(w, h, bytes, stride, host_of);
         return w;
     }
     // f32 tensors' rows one after another
@@ -725,8 +736,13 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
-    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
+    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr, const int* pick = nullptr,
+                   int npick = 0) {
         const TypeInfo ti = block32(t);
+        if (pick && host_of) throw std::runtime_error(t.name + ": a picked expert slab has no host table to fill");
+        if (pick && (npick < 0 || (int64_t) npick > t.ne[2]))
+            throw std::runtime_error(t.name + ": a picked slab of " + std::to_string(npick) + " rows, it has " +
+                                     std::to_string(t.ne[2]) + " experts");
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
@@ -738,12 +754,16 @@ struct Up {
             throw std::runtime_error(t.name + ": blocks [" + std::to_string(b0) + ", " + std::to_string(b1) + ") asked for, a row has " +
                                      std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> tmp;
-        const size_t bytes = (size_t) t.ne[2] * stride;
+        const int64_t nslab = pick ? (int64_t) npick : t.ne[2];
+        const size_t bytes = (size_t) nslab * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t.ne[2]; ++e)
+        for (int64_t k = 0; k < nslab; ++k) {
+            const int64_t e = pick ? (int64_t) pick[k] : k;
             for (int r = 0; r < w.n_out; ++r)
-                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
-        place(w, h, bytes, stride, host_of);
+                std::memcpy(&h[k * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes,
+                            w.row_bytes);
+        }
+        if (bytes) place(w, h, bytes, stride, host_of);
         return w;
     }
 };
@@ -847,6 +867,23 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 static std::vector<std::pair<size_t, size_t>> g_layer_exp_sizes;
 
+// FNX_COLD_DIRECT_FILL (off by default): an expert the residency plan left off both the cards' VRAM pools and the L2
+// tier has one copy for the run -- its page-locked host original. The loader used to reach it the long way round:
+// repack every expert of the layer into a VRAM slab, upload the slab, then copy this expert back out of the card it
+// had just entered. For the host-only experts that is a whole model's worth of upload and copy-back the file can
+// answer directly, straight into the pinned block. A value that is not a whole number means off, and the load takes
+// the path it has always had.
+static bool cold_direct_fill_on() {
+    static const bool on = [] {
+        try {
+            return fnx::env_int("FNX_COLD_DIRECT_FILL", 0) != 0;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }();
+    return on;
+}
+
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
                Store* store, bool host_experts) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
@@ -911,6 +948,59 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         pp.dir.size() == (size_t) NL * NEXP && pp.pre.size() == (size_t) NL * NCARD && pp.need_l.size() == (size_t) NL &&
         pp.sec.size() == (size_t) NCARD && pp.copied.size() == (size_t) NCARD)
         direct = true;
+    // What one (card, layer) can answer for one expert out of the file it staged, in the shape expert_rows2 and
+    // expert_cols pack into a slab row: gate half, up half, then the card's slice of every down row. Only
+    // FNX_COLD_DIRECT_FILL ever asks for it, and every number below is one those two builders use too, so the row this
+    // returns is the row the slab row would have been byte for byte. ok=false on any mismatch, which leaves the layer
+    // on the path it has always had.
+    auto file_row_geo = [&](int l) -> fnx::expert_fill::RowGeo {
+        fnx::expert_fill::RowGeo rg;
+        // the reader slices by whole 32-value blocks, exactly as the slab builders did
+        if (c.ff0 <= 0 || c.ff1 <= c.ff0 || c.ff0 % 32 != 0 || c.ff1 % 32 != 0) return rg;
+        const Tensor& tg = L(l, "ffn_gate_exps.weight");
+        const Tensor& tu = L(l, "ffn_up_exps.weight");
+        const Tensor& td = L(l, "ffn_down_exps.weight");
+        if (tg.type != tu.type || tg.ne[0] != tu.ne[0] || tg.ne[2] != tu.ne[2] || td.ne[2] != tg.ne[2]) return rg;
+        if (tg.ne[1] <= 0 || (int64_t) c.ff1 > tg.ne[1] || tg.ne[2] < NEXP) return rg;
+        size_t rb_gu = 0, ti_bytes = 0;
+        int ti_block = 0;
+        try {
+            rb_gu = tg.row_bytes();
+            ti_bytes = type_info(td.type).bytes;
+            ti_block = type_info(td.type).block;
+        } catch (const std::exception&) {
+            return rg;
+        }
+        if (!rb_gu || !ti_bytes || ti_block != 32) return rg;   // expert_cols cuts the down tensor by 32-value blocks
+        const int r0 = c.ff0, b0 = c.ff0 / 32, b1 = c.ff1 / 32;
+        rg.src_mat_gu = (size_t) tg.ne[1] * rb_gu;
+        rg.row_off = (size_t) r0 * rb_gu;
+        rg.half = (size_t) (c.ff1 - c.ff0) * rb_gu;
+        rg.gs = 2 * rg.half;
+        rg.src_row_dn = td.row_bytes();
+        rg.src_mat_dn = (size_t) td.ne[1] * rg.src_row_dn;
+        rg.blk_off = (size_t) b0 * ti_bytes;
+        rg.rb_dn = (size_t) (b1 - b0) * ti_bytes;
+        rg.n_out = (long long) td.ne[1];
+        rg.ds = (size_t) rg.n_out * rg.rb_dn;
+        rg.nexp = (long long) tg.ne[2];
+        if (!rg.half || !rg.rb_dn || !rg.n_out) return rg;
+        if ((size_t) b1 * ti_bytes > rg.src_row_dn) return rg;   // this card's block slice has to sit inside a down row
+        rg.g = tg.data;
+        rg.u = tu.data;
+        rg.d = td.data;
+        rg.g_end = tg.data + tg.nbytes;
+        rg.u_end = tu.data + tu.nbytes;
+        rg.d_end = td.data + td.nbytes;
+        // nothing may read past a mapping, not for the last expert nor for the last row of its down matrix
+        const size_t gu_last = (size_t) (tg.ne[2] - 1) * rg.src_mat_gu + rg.row_off + rg.half;
+        if (gu_last > tg.nbytes || gu_last > tu.nbytes) return rg;
+        const size_t dn_last =
+            (size_t) (td.ne[2] - 1) * rg.src_mat_dn + (size_t) (rg.n_out - 1) * rg.src_row_dn + rg.blk_off + rg.rb_dn;
+        if (dn_last > td.nbytes) return rg;
+        rg.ok = true;
+        return rg;
+    };
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
@@ -965,11 +1055,64 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
             const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
             const double t_layer = fnx::load_ms();   // this layer, from the slab's repack to the temp slab's cudaFree
-            const double t_slab = t_layer;
-            w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr);
-            w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
+            // FNX_COLD_DIRECT_FILL: which experts, if any, this layer can leave out of the slab. The pick is everyone
+            // else -- the residency plan's own experts, and (FNX_L2_DIRECT_LOAD) the tier's, which still need a slab
+            // row to bounce through. It is taken from `direct`, not from the layer's own lay_direct a few lines below,
+            // so a layer that gives up on the tier mid-load still finds a slab row for every expert it now wants to
+            // copy out of the card. sidx maps an expert to its slab row; -1 is a cold one, which has no slab row.
+            bool cold_fill = false;
+            fnx::expert_fill::RowGeo fg;
+            std::vector<int> pick, sidx;
+            size_t slab_rows = (size_t) NEXP;
+            const double t_geo = fnx::load_ms();
+            if (cold_direct_fill_on() && !direct) {
+                fg = file_row_geo(l);
+                // The row the file answers has to be the row the residency plan sized, or the pinned block and the
+                // pools drift apart. The plan's pool geometry comes from ec_pool_geometry() with the file's own sizes,
+                // so it is recomputed here instead of read off the card: at layer 0 the card's pools do not exist yet,
+                // and the two of them have to agree either way. Same function, same arguments, same answer.
+                int l_pool_of[NL], l_n_pools = 0, l_s0[EC_POOLS], l_n[EC_POOLS];
+                size_t l_dn[EC_POOLS], l_slot[EC_POOLS];
+                if (fg.ok &&
+                    ec_pool_geometry(resident, (size_t) (c.ff1 - c.ff0), g_layer_exp_sizes, l_pool_of, l_n_pools, l_s0, l_n, l_dn,
+                                     l_slot) &&
+                    l_pool_of[l] >= 0 && l_pool_of[l] < l_n_pools && fg.gs == l_dn[l_pool_of[l]] &&
+                    fg.gs + fg.ds == l_slot[l_pool_of[l]])
+                    cold_fill = true;
+                if (!cold_fill)
+                    std::fprintf(stderr,
+                                 "fnx: card %d layer %d keeps the old cold path: the file's expert row is %llu + %llu bytes, %s\n", c.dev, l,
+                                 (unsigned long long) fg.gs, (unsigned long long) fg.ds,
+                                 fg.ok ? "which is not the row the residency plan sized" : "and the file cannot answer that row");
+                if (cold_fill) {
+                    sidx.assign((size_t) NEXP, -1);
+                    for (int e = 0; e < NEXP; ++e) {
+                        const bool res = resident[(size_t) l][(size_t) e] != 0;
+                        // preplan names a tier row for an expert it left out of the residency plan, so a resident expert
+                        // is never on the tier; said out loud, the three loops below cannot drift by one expert
+                        const bool tier = !res && direct && pp.dir[(size_t) l * NEXP + (size_t) e];
+                        if (fnx::expert_fill::is_cold_row(fnx::expert_fill::PlaceIn{res, false, tier})) continue;
+                        sidx[(size_t) e] = (int) pick.size();
+                        pick.push_back(e);
+                    }
+                    // nothing cold after all: the slab would hold every expert, so take the path of the layer before
+                    if (pick.size() == (size_t) NEXP) cold_fill = false;
+                }
+            }
+            fnx::load_add("model: cold fill's file row layout (per layer)", fnx::load_ms() - t_geo, 0);
+            const double t_slab = fnx::load_ms();
+            const int npick = cold_fill ? (int) pick.size() : 0;
+            if (cold_fill) slab_rows = (size_t) npick;
+            w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr,
+                                     cold_fill ? pick.data() : nullptr, npick);
+            w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr,
+                                      cold_fill ? pick.data() : nullptr, npick);
             fnx::load_add("model: layer expert slab (repack into tmp + upload to VRAM)", fnx::load_ms() - t_slab,
-                          (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
+                          (long long) slab_rows * (long long) (w.gu_e_stride + w.down_e_stride));
+            if (cold_fill && (w.gu_e_stride != fg.gs || w.down_e_stride != fg.ds))
+                throw std::runtime_error("fnx: card " + std::to_string(c.dev) + " layer " + std::to_string(l) +
+                                         " cuts an expert row of " + std::to_string(w.gu_e_stride) + " + " + std::to_string(w.down_e_stride) +
+                                         " bytes, while FNX_COLD_DIRECT_FILL sized " + std::to_string(fg.gs) + " + " + std::to_string(fg.ds));
             ExpertCache& ec = c.ec;
             if (l == 0) {
                 // the same first-seen pooling ec_pool_geometry() gives l2_offload's pre-plan, so the loader's pools and
@@ -1028,14 +1171,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             }
             int sim_slot = slot_in_p;
             for (int e = 0; e < NEXP; ++e) {
-                if (resident[(size_t) l][(size_t) e]) {
-                    if (sim_slot >= immortal_lim) ++need_host;
-                    ++sim_slot;
-                } else if (lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e]) {
-                    ++ndirect;   // the tier answers this one: it never needs a page-locked original
-                } else {
-                    ++need_host;
-                }
+                const bool res = resident[(size_t) l][(size_t) e] != 0;
+                const bool on_tier = !res && lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e];
+                // one predicate for three loops that must not disagree: src/expert_fill.hpp
+                const fnx::expert_fill::PlaceIn who{res, res && sim_slot < immortal_lim, on_tier};
+                if (res) ++sim_slot;
+                if (on_tier) ++ndirect;   // the tier answers this one: it never needs a page-locked original
+                if (fnx::expert_fill::needs_host_copy(who)) ++need_host;
             }
             const size_t exp_b = w.gu_e_stride + w.down_e_stride;
             char* h_block = nullptr;
@@ -1067,8 +1209,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             int h_idx = 0;
             const double t_place = fnx::load_ms();
             for (int e = 0; e < NEXP; ++e) {
-                const char* src_gu = (const char*) w.gu_e.p + (size_t) e * w.gu_e_stride;
-                const char* src_dn = (const char*) w.down_e.p + (size_t) e * w.down_e_stride;
+                // FNX_COLD_DIRECT_FILL left the cold experts out of the slab, so a row is found through sidx and not
+                // by the expert id. A cold expert has no row here at all (-1), and none of the card paths below runs
+                // for it: it is answered from the file, further down this same loop.
+                const int slab_row = cold_fill ? sidx[(size_t) e] : e;
+                const size_t slab_at = (size_t) (slab_row >= 0 ? slab_row : 0);
+                const char* src_gu = (const char*) w.gu_e.p + slab_at * w.gu_e_stride;
+                const char* src_dn = (const char*) w.down_e.p + slab_at * w.down_e_stride;
                 if (resident[(size_t) l][(size_t) e]) {
                     char* at = ec.pool[p] + (size_t) slot_in_p * ec.slot_bytes[p];
                     ck(cudaMemcpyAsync(at, src_gu, w.gu_e_stride, cudaMemcpyDeviceToDevice, (cudaStream_t)0), "direct loader: vram gu");
@@ -1113,8 +1260,17 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     char* dst_h = h_block + (size_t) h_idx * exp_b;
                     char* dst_d = d_mapped + (size_t) h_idx * exp_b;
                     ++h_idx;
-                    ck(cudaMemcpyAsync(dst_h, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold gu");
-                    ck(cudaMemcpyAsync(dst_h + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold dn");
+                    if (cold_fill) {
+                        // straight from the mapping into the pinned block: no slab row, no upload, no copy back out
+                        // of the card. The bytes are the bytes the two copies below would have written.
+                        if (!fnx::expert_fill::fill_row(fg, e, dst_h))
+                            throw std::runtime_error("fnx: card " + std::to_string(c.dev) + " layer " + std::to_string(l) + " expert " +
+                                                     std::to_string(e) + " is not answerable from the file: FNX_COLD_DIRECT_FILL stopped");
+                    } else {
+                        ck(cudaMemcpyAsync(dst_h, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold gu");
+                        ck(cudaMemcpyAsync(dst_h + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0),
+                           "direct loader: cold dn");
+                    }
                     hg[e] = dst_d;
                     hd[e] = dst_d + w.gu_e_stride;
                     c.cpu_host_gu[(size_t) l * NEXP + e] = dst_h;
@@ -1135,8 +1291,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             const double t_free = fnx::load_ms();
             ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
             ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
-            fnx::load_add("model: temp expert slab cudaFree", fnx::load_ms() - t_free, (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
-            c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
+            fnx::load_add("model: temp expert slab cudaFree", fnx::load_ms() - t_free,
+                          (long long) slab_rows * (long long) (w.gu_e_stride + w.down_e_stride));
+            c.bytes -= slab_rows * (w.gu_e_stride + w.down_e_stride);
             w.gu_e.p = w.down_e.p = nullptr;
             if (c.dev == 0 && (l == 0 || l == 15 || l == 31 || l == 47)) {
                 size_t free_b = 0, total_b = 0;

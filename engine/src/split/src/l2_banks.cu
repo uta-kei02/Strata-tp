@@ -19,6 +19,7 @@
 
 #include "model.hpp"
 #include "env.hpp"
+#include "expert_fill.hpp"
 #include "gguf.hpp"
 #include "l2_bank_pick.hpp"
 #include "l2_dec.hpp"
@@ -250,6 +251,7 @@ struct FileGeo {
     size_t src_mat_gu = 0, rb_dn = 0, src_row_dn = 0, src_mat_dn = 0;
     int r0 = 0, r1 = 0, b0 = 0, b1 = 0, ti_bytes = 0;
     int64_t n_out = 0;
+    expert_fill::RowGeo rg;   // the same facts in the one shape the shared row-slicer takes (src/expert_fill.hpp)
 };
 
 FileGeo file_geo(const Model& m, int t, int l) {
@@ -320,25 +322,36 @@ FileGeo file_geo(const Model& m, int t, int l) {
     fg.b1 = b1;
     fg.ti_bytes = ti_bytes;
     fg.n_out = n_out;
+    // every number fill_row() needs is one this function already worked out; only the mapping ends and the row's own
+    // start and block offset are new, and they come from the same tensors
+    fg.rg.ok = true;
+    fg.rg.g = tg->data;
+    fg.rg.u = tu->data;
+    fg.rg.d = td->data;
+    fg.rg.src_mat_gu = fg.src_mat_gu;
+    fg.rg.row_off = (size_t) r0 * rb_gu;
+    fg.rg.half = half;
+    fg.rg.gs = gs;
+    fg.rg.src_mat_dn = fg.src_mat_dn;
+    fg.rg.src_row_dn = fg.src_row_dn;
+    fg.rg.blk_off = (size_t) b0 * (size_t) ti_bytes;
+    fg.rg.rb_dn = rb_dn;
+    fg.rg.ds = ds;
+    fg.rg.n_out = (long long) n_out;
+    fg.rg.nexp = (long long) tg->ne[2];
+    fg.rg.g_end = tg->data + tg->nbytes;
+    fg.rg.u_end = tu->data + tu->nbytes;
+    fg.rg.d_end = td->data + td->nbytes;
     return fg;
 }
 
-// expert `e` of this (card, layer), straight out of the mapping into one arena row (gate|up, then down)
-bool fill_from_file(const FileGeo& fg, int e, char* dst) {
-    if (!fg.ok || e < 0 || (int64_t) e >= fg.tg->ne[2]) return false;
-    const uint8_t* g_src = fg.tg->data + (size_t) e * fg.src_mat_gu + (size_t) fg.r0 * fg.rb_gu;
-    const uint8_t* u_src = fg.tu->data + (size_t) e * fg.src_mat_gu + (size_t) fg.r0 * fg.rb_gu;
-    std::memcpy(dst, g_src, fg.half);
-    std::memcpy(dst + fg.half, u_src, fg.half);
-    for (int64_t r = 0; r < fg.n_out; ++r)
-        std::memcpy(dst + fg.gs + (size_t) r * fg.rb_dn,
-                    fg.td->data + (size_t) e * fg.src_mat_dn + (size_t) r * fg.src_row_dn + (size_t) fg.b0 * fg.ti_bytes,
-                    fg.rb_dn);
-    return true;
-}
+// expert `e` of this (card, layer), straight out of the mapping into one arena row (gate|up, then down). The slicing
+// itself is model.cpp's cold fill's slicing too, so it lives in one header both of them call.
+bool fill_from_file(const FileGeo& fg, int e, char* dst) { return expert_fill::fill_row(fg.rg, (long long) e, dst); }
 
-// one arena row: where it sits and how wide it is, with each card's slice offsets (setup() laid these end to end,
-// l2_offload.cu:2253-2266, so the row is contiguous and a card's slice starts at off + pre[t])
+// one arena row: where it sits and how wide it is, with each card's slice offsets. preplan() laid the arena end to end
+// (l2_offload.cu:2473-2489 gives each expert its own at[]) and set each card's slice offset inside one expert side by
+// side (l2_offload.cu:2420-2427), so the row is contiguous and a card's slice starts at off + pre[t]
 bool row_span(const Model& m, const l2::Ctx& c, size_t i, size_t& off, size_t& bytes, size_t pre[NCARD], size_t gs[NCARD],
               size_t ds[NCARD]) {
     off = 0;
