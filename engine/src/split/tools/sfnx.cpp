@@ -48,6 +48,7 @@
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
 #include "../src/l2_sim_trace.hpp"
+#include "../src/load_trace.hpp"
 #include "../src/session.hpp"
 #include "../src/tap.hpp"
 #include "sfnx_input.hpp"
@@ -226,6 +227,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--l2-fill-mib") envarg("FNX_L2_FILL_MIB");
         else if (k == "--l2-bank-mib") envarg("FNX_L2_BANK_MIB");   // the tier as banks: L2DEMOTE / L2PROMOTE (src/l2_banks.hpp)
         else if (k == "--l2-selftest") envarg("FNX_L2_SELFTEST");
+        else if (k == "--load-trace") envarg("FNX_LOAD_TRACE");   // the start-up per-phase milliseconds (src/load_trace.hpp)
         else if (k == "--vision") a.vision = true;
         else throw std::runtime_error("unknown argument " + k);
     }
@@ -1452,28 +1454,41 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto t_load = std::chrono::steady_clock::now();
+    fnx::load_ms();   // the ruler starts here, so every loadtrace line below counts from this same moment
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
     try {
+        const double t_model = fnx::load_ms();
         m.emplace(a.gguf.c_str());
+        fnx::load_phase("main: model (gguf mapped, weights placed, tier set up)", t_model);
+        const double t_draft = fnx::load_ms();
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
         } else {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
+        fnx::load_phase(a.draft == "dflash2" ? "main: draft pack (DFlash2)" : "main: draft layer (Mtp)", t_draft);
+        const double t_engine = fnx::load_ms();
         e.emplace(*m, a.max_ctx, a.batch);
+        fnx::load_phase("main: engine ctor", t_engine);
+        const double t_attach = fnx::load_ms();
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2);
+        fnx::load_phase("main: engine attach (draft bridge)", t_attach);
+        fnx::load_dump("main: counters, after the engine is up and before the server");
     } catch (const std::exception& ex) {
         fail(ex);
     }
     Input in;
     try {
+        const double t_srv = fnx::load_ms();
         Server srv(a, *m, *e, in);
+        fnx::load_phase("main: server (lanes, graphs, warm windows)", t_srv);
+        fnx::load_dump("main: counters, at the moment the load is over");
         std::string vfree;   // each card's, "a / b / c"
         for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
         std::fprintf(stderr,

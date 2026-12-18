@@ -4,6 +4,7 @@
 #include "env.hpp"
 #include "expert_residency.hpp"
 #include "l2_offload.hpp"
+#include "load_trace.hpp"
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
 #include "../../tpopt/tp_opt.hpp"
@@ -334,7 +335,9 @@ struct Up {
             return tmp.data();
         }
         void* hp = nullptr;
+        const double t_pin = fnx::load_ms();
         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+        fnx::load_add("model: expert_buf cudaHostAlloc (the path with no residency plan)", fnx::load_ms() - t_pin, (long long) bytes);
         if (err != cudaSuccess)
             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                      cudaGetErrorString(err));
@@ -961,8 +964,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         if (!resident.empty() && !store && !arena_score && g_layer_exp_sizes.size() == (size_t) NL) {
             const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
             const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
+            const double t_layer = fnx::load_ms();   // this layer, from the slab's repack to the temp slab's cudaFree
+            const double t_slab = t_layer;
             w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr);
             w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
+            fnx::load_add("model: layer expert slab (repack into tmp + upload to VRAM)", fnx::load_ms() - t_slab,
+                          (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
             ExpertCache& ec = c.ec;
             if (l == 0) {
                 // the same first-seen pooling ec_pool_geometry() gives l2_offload's pre-plan, so the loader's pools and
@@ -1035,8 +1042,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             char* d_mapped = nullptr;
             if (need_host > 0) {
                 const size_t h_bytes = (size_t) need_host * exp_b;
+                const double t_pin = fnx::load_ms();
                 ck(cudaHostAlloc((void**) &h_block, h_bytes, cudaHostAllocMapped), "direct loader: host swap buf");
                 ck(cudaHostGetDevicePointer((void**) &d_mapped, (void*) h_block, 0), "direct loader: mapped ptr");
+                fnx::load_add("model: layer host block cudaHostAlloc (the page-locked originals)", fnx::load_ms() - t_pin, (long long) h_bytes);
                 c.host_bytes += h_bytes;
             }
             // The direct rows share one reused block instead: as large as a single expert of this layer, page-locked so
@@ -1046,12 +1055,17 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             double dsec = 0.0;
             size_t dcopied = 0;
             if (ndirect > 0)
+            {
+                const double t_pin = fnx::load_ms();
                 ck(cudaHostAlloc((void**) &bounce, exp_b, cudaHostAllocPortable), "direct loader: tier bounce");
+                fnx::load_add("model: tier bounce cudaHostAlloc (the FNX_L2_DIRECT_LOAD rows only)", fnx::load_ms() - t_pin, (long long) exp_b);
+            }
             if (c.cpu_host_gu.size() < (size_t) NL * NEXP) {
                 c.cpu_host_gu.resize((size_t) NL * NEXP, nullptr);
                 c.cpu_host_dn.resize((size_t) NL * NEXP, nullptr);
             }
             int h_idx = 0;
+            const double t_place = fnx::load_ms();
             for (int e = 0; e < NEXP; ++e) {
                 const char* src_gu = (const char*) w.gu_e.p + (size_t) e * w.gu_e_stride;
                 const char* src_dn = (const char*) w.down_e.p + (size_t) e * w.down_e_stride;
@@ -1107,15 +1121,21 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     c.cpu_host_dn[(size_t) l * NEXP + e] = dst_h + w.gu_e_stride;
                 }
             }
+            fnx::load_add("model: layer experts handed to the pools, the host block or the tier", fnx::load_ms() - t_place,
+                          (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
+            const double t_sync = fnx::load_ms();
             ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: sync (cudaStream_t)0");
+            fnx::load_add("model: layer stream sync before the temp slab goes", fnx::load_ms() - t_sync, 0);
             if (bounce) {
                 ck(cudaFreeHost(bounce), "direct loader: free tier bounce");
                 // one element per card, so the cards' threads never touch the same one while they load in parallel
                 l2::preplan_mutable().sec[(size_t) my_t] += dsec;
                 l2::preplan_mutable().copied[(size_t) my_t] += dcopied;
             }
+            const double t_free = fnx::load_ms();
             ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
             ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
+            fnx::load_add("model: temp expert slab cudaFree", fnx::load_ms() - t_free, (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
             c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
             w.gu_e.p = w.down_e.p = nullptr;
             if (c.dev == 0 && (l == 0 || l == 15 || l == 31 || l == 47)) {
@@ -1123,6 +1143,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 cudaMemGetInfo(&free_b, &total_b);
                 std::fprintf(stderr, "[DEBUG-FNX] Layer %2d/48 done: card0 gpu_alloc=%.2f GiB, host_pinned=%.2f GiB, free_vram=%.2f GiB%c",
                              l + 1, (double) c.bytes / (1ULL << 30), (double) c.host_bytes / (1ULL << 30), (double) free_b / (1ULL << 30), 10);
+                // the same four checkpoints the DEBUG line above already marks, on the loadtrace ruler
+                fnx::load_phase(("model: card " + std::to_string(c.dev) + " layer " + std::to_string(l + 1) + " of " +
+                                 std::to_string(NL) + " placed").c_str(), t_layer);
+                fnx::load_dump("model: counters, this layer");
             }
         } else {
             w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
@@ -1658,6 +1682,7 @@ static void check_supported(const Gguf& g) {
 }
 
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+    const double t_ctor = fnx::load_ms();   // the ruler's zero is main's: this says where the model's own share begins
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1736,6 +1761,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {
+        const double t_lock = fnx::load_ms();
         const auto t0 = std::chrono::steady_clock::now();
         // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
@@ -1745,6 +1771,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        fnx::load_phase("model: word tables read and page-locked (token_embd + PLE)", t_lock);
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
     for (int64_t v : g.ia(p + "ple.head_offsets")) ple_off.push_back((uint64_t) v);
@@ -1851,6 +1878,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         if (!store) throw std::runtime_error("fnx: attaching needs the store the holder's memory is mapped in");
         restore(*image, *store);
         place_experts();
+        fnx::load_phase("model: ATTACH (the holder's tables restored)", t_ctor);
         return;
     }
     if (how == Load::HOLD && !store) throw std::runtime_error("fnx: holding needs a store");
@@ -1860,7 +1888,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     double plan_host_experts_gib = -1.0;
 #if !FNX_27B
     if (how == Load::PLAIN) {
+        const double t_plan = fnx::load_ms();
         choose_residency();
+        fnx::load_phase("model: residency plan (expert-routes.bin)", t_plan);
         arena = false;
         g_layer_exp_sizes.resize((size_t) NL);
         size_t total_exp_b = 0;
@@ -2000,7 +2030,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // and the ceiling refuses a load that would have fitted. The arena itself is allocated here, by preplan().
         // A plan that cannot be made costs one line and changes nothing else: the loader pins what it always pinned.
         if (l2::direct_load_on() != 0 && !arena && !resident.empty() && g_layer_exp_sizes.size() == (size_t) NL) {
+            const double t_preplan = fnx::load_ms();
             l2::preplan(*this, resident, score, g_layer_exp_sizes);
+            fnx::load_phase("model: l2::preplan (the FNX_L2_DIRECT_LOAD arena)", t_preplan);
             const l2::PrePlan& pp = l2::preplan_ctx();
             if (pp.ok && pp.direct_bytes > 0) {
                 plan_host_experts_gib -= (double) pp.direct_bytes / (double) (1ULL << 30);
@@ -2017,6 +2049,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         }
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
+    const double t_ceiling = fnx::load_ms();
     const auto t0 = std::chrono::steady_clock::now();
     // the host RAM ceiling (default 56 GiB, OS 込み: STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB). A load that the OOM killer
     // stops half way through leaves a stuck engine and a stack of log lines; one line here says what the ceiling leaves and
@@ -2060,7 +2093,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                          "FNX_MEM_STRICT=0 starts anyway and lets the host OOM killer decide");
         }
     }
+    fnx::load_phase("model: host RAM ceiling decision", t_ceiling);
+    const double t_stager = fnx::load_ms();
     Stager st(g, stage_groups(g), NCARD);
+    fnx::load_phase("model: stager group plan", t_stager);
+    const double t_stage = fnx::load_ms();
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
@@ -2076,6 +2113,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+    fnx::load_phase("model: every card placed (stager threads joined)", t_stage);
+    const double t_advise = fnx::load_ms();
     // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
     // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
     for (int s = 0; s < g.shards(); ++s) {
@@ -2086,6 +2125,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             ::close(fd);
         }
     }
+    fnx::load_phase("model: gguf pages dropped (madvise then fadvise)", t_advise);
+    const double t_tier = fnx::load_ms();
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
@@ -2096,6 +2137,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // scores (choose_residency, and the load that filled them). The holder's shared memory is its own allocator, so the
     // lab path keeps the tier off rather than cudaMalloc something the image cannot carry (docs/m2_design_rtx5070_l2.md)
     if (!store) l2::setup(*this);
+    fnx::load_phase("model: l2::setup (the tier's arena, its fill and its selftest)", t_tier);
+    fnx::load_phase("model: ctor total (the gguf mapped to the tier up)", t_ctor);
+    fnx::load_dump("model: counters, at the end of the model load");
 }
 
 void Model::choose_residency() {

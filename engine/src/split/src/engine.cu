@@ -11,6 +11,7 @@
 #include "dec_stats.hpp"
 #include "dec_prof.hpp"
 #include "l2_sim_trace.hpp"
+#include "load_trace.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -106,6 +107,7 @@ inline int l3_step(const char* name, int def, int hi) {
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
     max_ctx = max_ctx_;
     lanes = 1;
+    const double t_eng = fnx::load_ms();   // the loadtrace ruler: the engine's own share, from here to the last line of this ctor
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -193,6 +195,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
     int peer_parts = 0;
+    const double t_p2p = fnx::load_ms();
 #if FNX_HIP
     {
         std::vector<int> devs;
@@ -258,6 +261,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         return p;
     };
 #endif
+    fnx::load_phase("engine: P2P / RCCL bring-up", t_p2p);
+    const double t_cards = fnx::load_ms();
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -446,7 +451,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             constexpr size_t PDE = (size_t) 2 << 20;
             const size_t box_span = ((sizeof(CpuMoeBox) + PDE - 1) / PDE) * PDE;
             void* box_raw = nullptr;
+            const double t_box = fnx::load_ms();
             ck(cudaHostAlloc(&box_raw, box_span + PDE, cudaHostAllocMapped | cudaHostAllocPortable), "cpu_box alloc");
+            fnx::load_add("engine: cpu_box cudaHostAlloc (the host expert worker's mailbox)", fnx::load_ms() - t_box,
+                          (long long) (box_span + PDE));
             b->cpu_box_raw = box_raw;
             b->cpu_box_bytes = box_span + PDE;
             hbox = (CpuMoeBox*) (((size_t) box_raw + (PDE - 1)) & ~(PDE - 1));
@@ -654,7 +662,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             // so the cards, the tier and the host worker each answer a disjoint part of the same window at the same
             // time; opening it here, per card, is what hands this card's box to that worker. False keeps decode exactly
             // as it was: no extra kernel, no extra event, no extra thread.
+            const double t_dec = fnx::load_ms();
             const bool l2_dec_on = l2::dec::open(c, m, hbox);
+            fnx::load_add("engine: l2::dec::open (the tier's decode worker, per card)", fnx::load_ms() - t_dec, 0);
             tpopt::WaitSlot* l2dec_wake = l2_dec_on ? l2::dec::wake() : nullptr;
             b->l2_dec_on = l2_dec_on;
             b->l2_dec_map = l2_dec_on ? l2::dec::map(c) : nullptr;
@@ -801,6 +811,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         }
         cb_.push_back(b);
     }
+    fnx::load_phase("engine: card buffers, pinned boxes, CPU workers and the tier decoder", t_cards);
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
     std::fprintf(stderr, "fnx: NVLink P2P Direct Exchange build: cards exchange directly through device memory over NVLink bridge (P2P=%s)%c", peer_on ? "ON" : "OFF", 10);
@@ -826,7 +837,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
     // the prompt path's buffers now, so the arena below is sized from what is left after them
+    const double t_pfalloc = fnx::load_ms();
     prefill_alloc();
+    fnx::load_phase("engine: the prompt path's buffers (prefill_alloc)", t_pfalloc);
+    const double t_arena = fnx::load_ms();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
     // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
@@ -867,7 +881,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             m.ram_extra += more;
             m.place_experts();
         }
+        const double t_stages = fnx::load_ms();
         prefill_stages();
+        fnx::load_add("engine: prefill stages, laid over the arena", fnx::load_ms() - t_stages, 0);
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             if (ec.arena_pool < 0) throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has no arena pool");
@@ -899,8 +915,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
     } else {
+        const double t_stages = fnx::load_ms();
         prefill_stages();
+        fnx::load_add("engine: prefill stages, no arena", fnx::load_ms() - t_stages, 0);
     }
+    fnx::load_phase("engine: the expert arena and the prompt path's stages", t_arena);
+    const double t_pool = fnx::load_ms();
     for (int c = 0; c < NCARD; ++c) {
         CardBuf* b = cb_[c];
         ck(cudaSetDevice(b->dev), "cudaSetDevice");
@@ -948,6 +968,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "init sync"); }
     lanes_.emplace_back();
+    fnx::load_phase("engine: the K/V pool and the lanes' page tables", t_pool);
     for (int i = m.arena ? arena_base_ : cb_[0]->n_pages; i-- > 0;) free_pages_.push_back(i);   // taken from the back: low pages first
     if (m.arena) {
         std::string per;
@@ -973,21 +994,31 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // tier on both paths. This is the last point at which nothing is running: no window has been captured, no round
     // is going, and the host worker only reads these mirrors when a request arrives. So the copies the arena made
     // redundant can be given back here and nothing else has to know the order.
+    const double t_drop = fnx::load_ms();
     l2::drop_host(m_);
+    fnx::load_phase("engine: l2::drop_host (the tier's redundant host copies given back)", t_drop);
     // FNX_MLOCK_AFTER_DROP: the pages that came back with those copies, spent at once on the two host-read word
     // tables (model.cpp). Off by default, and a no-op when the tier gave nothing back or the tables were already
     // locked end to end - the rows they hold are plain reads either way, so a start that locks nothing more runs the
     // same, only slower on a cold page.
+    const double t_lock = fnx::load_ms();
     m_.lock_after_drop();
+    fnx::load_phase("engine: lock_after_drop (the word tables take what came back)", t_lock);
     // M3-2 step 0 (docs/m3_plan.md sec.9.5): the same last quiet point, asked one question the code cannot answer by
     // reading it - can this context reach, read and write each of the two kinds of page-locked block a re-lay would
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
+    const double t_probe = fnx::load_ms();
     l2::probe_pinned(m_, 0);
     l2::probe_pinned(m_, 1);
+    fnx::load_phase("engine: probe_pinned (both kinds of page-locked block)", t_probe);
     // FNX_L2_2Q (l2_offload.hpp sec. M3-3): take the spare stream, the stage frames and the page-locked scratch.
     // Unset, this is one branch and reserves nothing; refused, it prints one line and the run keeps the placement
     // setup() left, for the rest of the run.
+    const double t_q2 = fnx::load_ms();
     l2::q2::arm(m_);
+    fnx::load_phase("engine: l2::q2::arm (the 2Q re-lay's stream, frames and scratch)", t_q2);
+    fnx::load_phase("engine: ctor total", t_eng);
+    fnx::load_dump("engine: counters, at the end of the engine load");
 }
 
 void Engine::clear_rings() {

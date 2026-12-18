@@ -1,5 +1,6 @@
 #include "gguf.hpp"
 #include "dyn_draft.hpp"   // knobs(): the one place FNX_DYN_DRAFT is read, and the reason a load keeps the token strings
+#include "load_trace.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -140,6 +141,7 @@ static int convert_threads(int jobs) {
 }
 
 Gguf::Gguf(const std::string& first) {
+    const double t_shards = fnx::load_ms();
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
@@ -152,7 +154,10 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
+    fnx::load_phase("gguf: the shards mapped and their metadata read", t_shards);
+    const double t_dense = fnx::load_ms();
     convert_small_tensors();
+    fnx::load_phase("gguf: the dense/small tensors converted", t_dense);
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,

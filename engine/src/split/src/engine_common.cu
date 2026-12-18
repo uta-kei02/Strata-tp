@@ -5,6 +5,7 @@
 #include "swap_epoch.hpp"
 #include "l2_sim_trace.hpp"
 #include "l2_offload.hpp"
+#include "load_trace.hpp"
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -346,6 +347,7 @@ void Engine::batch_graph_stash(int T) {
 
 void Engine::warm_graphs() {
     const int was = cur_;
+    const double t_warm = fnx::load_ms();
     warming_ = true;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
@@ -353,9 +355,11 @@ void Engine::warm_graphs() {
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
+    const double t_pf = fnx::load_ms();
     std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
     prefill(std::vector<int>(1100, tok), tok);
     std::fprintf(stderr, "fnx: warm: prompt path done\n");
+    fnx::load_phase("warm: the prompt path, 1100 tokens", t_pf);
     reset();
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
@@ -363,12 +367,14 @@ void Engine::warm_graphs() {
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
+    const double t_verify = fnx::load_ms();
     const int warm_max_t = (int) env_int("FNX_WARM_MAXT", 4);
     for (int T = 1; T <= warm_max_t; ++T) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
     }
+    fnx::load_phase("warm: the verify windows", t_verify);
     if (mtp_ && env_int("FNX_SPEC_DRAFTS", 3) > 0)
         for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
@@ -376,6 +382,7 @@ void Engine::warm_graphs() {
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
     if (batch_drafts() != BatchDrafts::off && precap()) {
+        const double t_precap = fnx::load_ms();
         // FNX_PRECAP: every uniform layout (k rows a lane) of the first n lanes, n = 1 .. lanes, kept as graphs: a window of the lanes
         // in order with the same drafts each (or none) then never captures. The mean capture is what the planner is charged
         const auto t0 = std::chrono::steady_clock::now();
@@ -395,6 +402,7 @@ void Engine::warm_graphs() {
         for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
         std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        fnx::load_phase("warm: the precaptured uniform batched windows", t_precap);
     } else if (batch_drafts() != BatchDrafts::off)
         for (int T = 2; T <= MAXT; ++T) {
             const int n = std::min((int) lanes.size(), T);
@@ -408,6 +416,7 @@ void Engine::warm_graphs() {
         reset();
     }
     use_lane(was);
+    fnx::load_phase("warm: all windows ready (total)", t_warm);
     warming_ = false;
 }
 
