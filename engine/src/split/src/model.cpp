@@ -953,52 +953,37 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     // FNX_COLD_DIRECT_FILL ever asks for it, and every number below is one those two builders use too, so the row this
     // returns is the row the slab row would have been byte for byte. ok=false on any mismatch, which leaves the layer
     // on the path it has always had.
+    //
+    // The arithmetic itself lives in expert_fill::row_geometry(), next to the row it describes, so a desk test can hand
+    // it card 0's numbers -- whose FF slice starts at 0, like every first card's does -- and watch it answer. All this
+    // does is read the three tensors' numbers out of the file and catch the two calls that can throw on a type table
+    // the loader does not have. cold_why is the refusal's reason for the log, fresh on every call.
+    const char* cold_why = nullptr;
     auto file_row_geo = [&](int l) -> fnx::expert_fill::RowGeo {
-        fnx::expert_fill::RowGeo rg;
-        // the reader slices by whole 32-value blocks, exactly as the slab builders did
-        if (c.ff0 <= 0 || c.ff1 <= c.ff0 || c.ff0 % 32 != 0 || c.ff1 % 32 != 0) return rg;
         const Tensor& tg = L(l, "ffn_gate_exps.weight");
         const Tensor& tu = L(l, "ffn_up_exps.weight");
         const Tensor& td = L(l, "ffn_down_exps.weight");
-        if (tg.type != tu.type || tg.ne[0] != tu.ne[0] || tg.ne[2] != tu.ne[2] || td.ne[2] != tg.ne[2]) return rg;
-        if (tg.ne[1] <= 0 || (int64_t) c.ff1 > tg.ne[1] || tg.ne[2] < NEXP) return rg;
-        size_t rb_gu = 0, ti_bytes = 0;
-        int ti_block = 0;
+        fnx::expert_fill::GeoIn gi;
+        gi.ff0 = c.ff0;
+        gi.ff1 = c.ff1;
+        gi.min_experts = NEXP;
+        gi.gate = {tg.data, tg.nbytes, (long long) tg.type, (long long) tg.ne[0], (long long) tg.ne[1], (long long) tg.ne[2], 0};
+        gi.up = {tu.data, tu.nbytes, (long long) tu.type, (long long) tu.ne[0], (long long) tu.ne[1], (long long) tu.ne[2], 0};
+        gi.down = {td.data, td.nbytes, (long long) td.type, (long long) td.ne[0], (long long) td.ne[1], (long long) td.ne[2], 0};
         try {
-            rb_gu = tg.row_bytes();
-            ti_bytes = type_info(td.type).bytes;
-            ti_block = type_info(td.type).block;
+            gi.gate.row_bytes = tg.row_bytes();
+            gi.up.row_bytes = tu.row_bytes();
+            gi.down.row_bytes = td.row_bytes();
+            const TypeInfo dti = type_info(td.type);
+            gi.dn_block = dti.block;
+            gi.dn_type_bytes = (size_t) dti.bytes;
         } catch (const std::exception&) {
-            return rg;
+            cold_why = "a tensor of this layer has a type the loader has no table for";
+            return fnx::expert_fill::RowGeo{};
         }
-        if (!rb_gu || !ti_bytes || ti_block != 32) return rg;   // expert_cols cuts the down tensor by 32-value blocks
-        const int r0 = c.ff0, b0 = c.ff0 / 32, b1 = c.ff1 / 32;
-        rg.src_mat_gu = (size_t) tg.ne[1] * rb_gu;
-        rg.row_off = (size_t) r0 * rb_gu;
-        rg.half = (size_t) (c.ff1 - c.ff0) * rb_gu;
-        rg.gs = 2 * rg.half;
-        rg.src_row_dn = td.row_bytes();
-        rg.src_mat_dn = (size_t) td.ne[1] * rg.src_row_dn;
-        rg.blk_off = (size_t) b0 * ti_bytes;
-        rg.rb_dn = (size_t) (b1 - b0) * ti_bytes;
-        rg.n_out = (long long) td.ne[1];
-        rg.ds = (size_t) rg.n_out * rg.rb_dn;
-        rg.nexp = (long long) tg.ne[2];
-        if (!rg.half || !rg.rb_dn || !rg.n_out) return rg;
-        if ((size_t) b1 * ti_bytes > rg.src_row_dn) return rg;   // this card's block slice has to sit inside a down row
-        rg.g = tg.data;
-        rg.u = tu.data;
-        rg.d = td.data;
-        rg.g_end = tg.data + tg.nbytes;
-        rg.u_end = tu.data + tu.nbytes;
-        rg.d_end = td.data + td.nbytes;
-        // nothing may read past a mapping, not for the last expert nor for the last row of its down matrix
-        const size_t gu_last = (size_t) (tg.ne[2] - 1) * rg.src_mat_gu + rg.row_off + rg.half;
-        if (gu_last > tg.nbytes || gu_last > tu.nbytes) return rg;
-        const size_t dn_last =
-            (size_t) (td.ne[2] - 1) * rg.src_mat_dn + (size_t) (rg.n_out - 1) * rg.src_row_dn + rg.blk_off + rg.rb_dn;
-        if (dn_last > td.nbytes) return rg;
-        rg.ok = true;
+        cold_why = nullptr;
+        fnx::expert_fill::RowGeo rg;
+        fnx::expert_fill::row_geometry(gi, rg, &cold_why);
         return rg;
     };
     for (int l = 0; l < NL; ++l) {
@@ -1083,7 +1068,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     std::fprintf(stderr,
                                  "fnx: card %d layer %d keeps the old cold path: the file's expert row is %llu + %llu bytes, %s\n", c.dev, l,
                                  (unsigned long long) fg.gs, (unsigned long long) fg.ds,
-                                 fg.ok ? "which is not the row the residency plan sized" : "and the file cannot answer that row");
+                                 fg.ok ? "which is not the row the residency plan sized"
+                                       : (cold_why ? cold_why : "and the file cannot answer that row"));
                 if (cold_fill) {
                     sidx.assign((size_t) NEXP, -1);
                     for (int e = 0; e < NEXP; ++e) {

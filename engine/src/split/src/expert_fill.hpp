@@ -15,6 +15,9 @@
 // read the bytes back, and it is what lets model.cpp fill a page-locked host block straight from the file: an expert
 // the residency plan left off the cards has no use for a slab row, an upload to the card, and a copy back.
 //
+// row_geometry() works the layout out from plain numbers -- the card's FF slice and three tensors' shapes -- so a desk
+// can hand it the numbers of a real card and watch it answer or refuse, without a GGUF reader or a card in sight.
+//
 // Every read is checked against the mapping's own end before the first memcpy runs. A byte short here is a wrong
 // expert's weight, and a byte past the end of a mapping is a fault, not a wrong number.
 #ifndef SPLIT_EXPERT_FILL_HPP
@@ -52,6 +55,86 @@ struct RowGeo {
     const uint8_t* d_end = nullptr;
     bool ok = false;
 };
+
+// One tensor of the file, as numbers: `row_bytes` is one output row at the tensor's full width, which the caller
+// measures with its own type table (the only two calls here that can throw, and it catches them). `type` is compared
+// and never interpreted, so this header needs no type table of its own.
+struct TensorFacts {
+    const uint8_t* p = nullptr;   // the tensor's mapping
+    size_t nbytes = 0;            // bytes it maps
+    long long type = 0;
+    long long ne0 = 0, ne1 = 0, ne2 = 0;
+    size_t row_bytes = 0;
+};
+
+// What one (card, layer) has to say before a byte of it is read. `dn_block` / `dn_type_bytes` are the down tensor's
+// quantization block shape, and `min_experts` is the expert count the loader was built for -- a file with fewer is a
+// different model, not a smaller row.
+struct GeoIn {
+    int ff0 = 0, ff1 = 0;   // this card's half-open slice of the FF width, in values
+    TensorFacts gate, up, down;
+    long long dn_block = 0;
+    size_t dn_type_bytes = 0;
+    long long min_experts = 0;
+};
+
+// The row the slab builders would have packed, or the first rule the file breaks. On a refusal out is the empty
+// geometry it started as, and `why` (when the caller asked for one) names the rule in one line for the log.
+//
+// An FF slice is half-open, so card 0 of every run starts at 0: ff0 == 0 is a normal answer, not a missing one. The
+// loader has always handed [0, ff1) to expert_rows2 and [0, ff1 / 32) to expert_cols, and model.cpp's own check is
+// that both ends are whole 32-value blocks -- so demanding a positive ff0 here refuses the first card and nothing
+// else, which is exactly the "0 + 0 bytes" refusal a two-card run printed for all 48 of its layers.
+inline bool row_geometry(const GeoIn& in, RowGeo& out, const char** why = nullptr) {
+    if (why) *why = nullptr;
+    auto refuse = [&](const char* m) {
+        out = RowGeo{};
+        if (why) *why = m;
+        return false;
+    };
+    if (in.ff0 < 0) return refuse("this card's FF slice starts below the first value");
+    if (in.ff1 <= in.ff0) return refuse("this card's FF slice is empty");
+    if (in.ff0 % 32 || in.ff1 % 32) return refuse("this card's FF slice is not whole 32-value blocks");
+    if (!in.gate.p || !in.up.p || !in.down.p) return refuse("a tensor of this layer has no mapping");
+    if (in.gate.type != in.up.type || in.gate.ne0 != in.up.ne0 || in.gate.ne2 != in.up.ne2)
+        return refuse("gate and up are not the same type and shape");
+    if (in.down.ne2 != in.gate.ne2) return refuse("down does not hold the experts gate and up hold");
+    if (in.gate.ne1 <= 0 || in.down.ne1 <= 0) return refuse("a tensor of this layer has no rows");
+    if (!in.gate.row_bytes || !in.down.row_bytes) return refuse("a tensor of this layer has rows of no bytes");
+    if ((long long) in.ff1 > in.gate.ne1) return refuse("this card's FF slice runs past the gate rows");
+    if (in.gate.ne2 < in.min_experts) return refuse("the file holds fewer experts than the loader was built for");
+    // expert_cols cuts the down tensor by 32-value blocks, and no other block size can answer that slice
+    if (in.dn_block != 32 || !in.dn_type_bytes) return refuse("the down tensor is not cut by 32-value blocks");
+
+    const int r0 = in.ff0, b0 = in.ff0 / 32, b1 = in.ff1 / 32;
+    out.src_mat_gu = (size_t) in.gate.ne1 * in.gate.row_bytes;
+    out.row_off = (size_t) r0 * in.gate.row_bytes;
+    out.half = (size_t) (in.ff1 - in.ff0) * in.gate.row_bytes;
+    out.gs = 2 * out.half;
+    out.src_row_dn = in.down.row_bytes;
+    out.src_mat_dn = (size_t) in.down.ne1 * out.src_row_dn;
+    out.blk_off = (size_t) b0 * in.dn_type_bytes;
+    out.rb_dn = (size_t) (b1 - b0) * in.dn_type_bytes;
+    out.n_out = in.down.ne1;
+    out.ds = (size_t) out.n_out * out.rb_dn;
+    out.nexp = in.gate.ne2;
+    out.g = in.gate.p;
+    out.u = in.up.p;
+    out.d = in.down.p;
+    out.g_end = in.gate.p + in.gate.nbytes;
+    out.u_end = in.up.p + in.up.nbytes;
+    out.d_end = in.down.p + in.down.nbytes;
+    if (!out.half || !out.rb_dn || !out.n_out) return refuse("this slice leaves a row of no bytes");
+    if ((size_t) b1 * in.dn_type_bytes > out.src_row_dn) return refuse("this card's block slice runs past a down row");
+    // nothing may read past a mapping, not for the last expert nor for the last row of its down matrix
+    const size_t gu_last = (size_t) (in.gate.ne2 - 1) * out.src_mat_gu + out.row_off + out.half;
+    if (gu_last > in.gate.nbytes || gu_last > in.up.nbytes) return refuse("the last gate or up row runs past its mapping");
+    const size_t dn_last =
+        (size_t) (in.down.ne2 - 1) * out.src_mat_dn + (size_t) (out.n_out - 1) * out.src_row_dn + out.blk_off + out.rb_dn;
+    if (dn_last > in.down.nbytes) return refuse("the last down row runs past its mapping");
+    out.ok = true;
+    return true;
+}
 
 // expert `e` into dst, which must hold gs + ds bytes. False, and dst untouched, when this row is not answerable: the
 // geometry was refused, the expert is one the tensors do not have, or a byte the copies would read lies outside a

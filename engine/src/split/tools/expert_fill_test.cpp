@@ -15,6 +15,11 @@
 //      which still needs a slab row was left out of the pick.
 //
 //  A CPU pass here proves the rule, not the load: model.cpp itself, and the card it runs on, are exercised separately.
+//
+//  A third section works the layout out the way the loader does, from a card's FF slice and three tensors' numbers:
+//  the first card of every run owns the slice [0, ff1), so a guard that reads ff0 == 0 as "no slice at all" answers
+//  for nothing and leaves half the trunk -- every layer of card 0 -- on the path FNX_COLD_DIRECT_FILL was written to
+//  leave. Each refusal below names the rule it broke, which is the line the load prints for such a layer.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +30,9 @@
 
 using fnx::expert_fill::PlaceIn;
 using fnx::expert_fill::RowGeo;
+using fnx::expert_fill::GeoIn;
 using fnx::expert_fill::fill_row;
+using fnx::expert_fill::row_geometry;
 using fnx::expert_fill::is_cold_row;
 using fnx::expert_fill::needs_host_copy;
 
@@ -102,6 +109,39 @@ void old_slab_row(const Mats& m, int e, char* dst) {
                     m.d.data() + (size_t) e * kSrcMatDn + (size_t) r * kSrcRowDn + (size_t) kB0 * kTiBytes, kRbDn);
 }
 
+// the same re-enactment for a slice other than [kFf0, kFf1): what a card owning FF rows [r0, r1) packed, down blocks
+// [r0 / 32, r1 / 32) -- the rule model.cpp's expert_rows2 / expert_cols follow for every card, the first one included
+void old_slab_row_at(const Mats& m, int e, char* dst, int r0, int r1) {
+    const size_t half = (size_t) (r1 - r0) * kRbGu, gs = 2 * half;
+    const size_t rb = (size_t) ((r1 - r0) / 32) * kTiBytes, off = (size_t) r0 * kRbGu;
+    std::memcpy(dst, m.g.data() + (size_t) e * kSrcMatGu + off, half);
+    std::memcpy(dst + half, m.u.data() + (size_t) e * kSrcMatGu + off, half);
+    for (int r = 0; r < kNout; ++r)
+        std::memcpy(dst + gs + (size_t) r * rb,
+                    m.d.data() + (size_t) e * kSrcMatDn + (size_t) r * kSrcRowDn + (size_t) (r0 / 32) * kTiBytes, rb);
+}
+
+// the three mappings said as plain numbers: exactly what model.cpp hands row_geometry() once it has read a layer out
+// of the file. The down tensor's type is a 32-value block of kTiBytes, as expert_cols requires.
+GeoIn make_in(const Mats& m, int ff0, int ff1) {
+    GeoIn gi;
+    gi.ff0 = ff0;
+    gi.ff1 = ff1;
+    gi.min_experts = kNexp;
+    gi.gate = {m.g.data(), m.g.size(), 1, kFF, kFF, kNexp, (size_t) kRbGu};
+    gi.up = {m.u.data(), m.u.size(), 1, kFF, kFF, kNexp, (size_t) kRbGu};
+    gi.down = {m.d.data(), m.d.size(), 1, kFF, kNout, kNexp, kSrcRowDn};
+    gi.dn_block = 32;
+    gi.dn_type_bytes = (size_t) kTiBytes;
+    return gi;
+}
+
+// where the last expert's gate/up row and down gather end for the slice [kFf0, kFf1), so a mapping can be cut one
+// byte short of an answer and, exactly at it, still be answered
+constexpr size_t kGuLast = (size_t) (kNexp - 1) * kSrcMatGu + (size_t) kFf0 * kRbGu + (size_t) (kFf1 - kFf0) * kRbGu;
+constexpr size_t kDnLast =
+    (size_t) (kNexp - 1) * kSrcMatDn + (size_t) (kNout - 1) * kSrcRowDn + (size_t) kB0 * kTiBytes + kRbDn;
+
 void byte_match() {
     const Mats m = make_mats(5);
     const RowGeo rg = make_geo(m, m.g.size(), m.u.size(), m.d.size());
@@ -158,6 +198,106 @@ void byte_match() {
     RowGeo clip = make_geo(m, (size_t) kFf0 * kRbGu + (size_t) kHalf, m.u.size(), m.d.size());
     check(fill_row(clip, 0, now.data()) != 0, "the first expert, which fits, was refused");
     check(!fill_row(clip, 1, now.data()), "a later expert past the cut was answered anyway");
+}
+
+// ---------------------------------------------------------------- 1b. whose slice is it
+// The FF split is half-open and the loader checks that the first card starts at 0 (model.cpp: "does not start where
+// the last ended"), so ff0 == 0 is what card 0 always gets. The guard FNX_COLD_DIRECT_FILL shipped with read that 0
+// as "no slice", and a real two-card load printed "the file's expert row is 0 + 0 bytes" for all 48 layers of card 0
+// -- the fill never happened, and nothing else about the load changed.
+void card_zero_is_answerable() {
+    const Mats m = make_mats(11);
+    // the guard as it shipped, kept here so this case cannot quietly stop meaning what it means
+    auto shipped_guard = [](int f0, int f1) { return f0 <= 0 || f1 <= f0 || f0 % 32 != 0 || f1 % 32 != 0; };
+    check(shipped_guard(0, kFf1), "card 0's slice is no longer the one the shipped guard refused");
+
+    RowGeo rg;
+    const char* why = "unset";
+    if (!row_geometry(make_in(m, 0, kFf1), rg, &why)) {
+        check(false, std::string("card 0's slice was refused: ") + (why ? why : "(no reason given)"));
+        return;
+    }
+    check(why == nullptr, "an accepted geometry still left a refusal reason set");
+    check(rg.row_off == 0, "card 0's row does not start at the matrix's first row");
+    check(rg.gs == 2 * (size_t) kFf1 * kRbGu, "card 0's down slice does not start after two halves of its own width");
+    check(rg.ds == (size_t) kNout * (size_t) (kFf1 / 32) * kTiBytes, "card 0's down slice is not every row of its blocks");
+    check(rg.nexp == kNexp, "card 0's row does not cover the file's experts");
+
+    const size_t row_bytes = rg.gs + rg.ds;
+    std::vector<char> now(row_bytes), old(row_bytes);
+    int answered = 0;
+    for (int e = 0; e < kNexp; ++e) {
+        std::fill(now.begin(), now.end(), 0);
+        std::fill(old.begin(), old.end(), 0);
+        if (!fill_row(rg, e, now.data())) {
+            check(false, "card 0 refused expert " + std::to_string(e) + " of a slice that holds it");
+            continue;
+        }
+        old_slab_row_at(m, e, old.data(), 0, kFf1);
+        check(now == old, "card 0 expert " + std::to_string(e) + ": the file's row is not the row the slab row was");
+        ++answered;
+    }
+    check(answered == kNexp, "card 0 did not answer every expert of its slice");
+
+    // and the card beside it, whose slice starts where card 0's ended: the two of them are the FF width, which is the
+    // invariant the loader itself throws on, so both slices have to answer
+    RowGeo rg1;
+    const char* why1 = "unset";
+    if (!row_geometry(make_in(m, kFf1, kFF), rg1, &why1))
+        check(false, std::string("the next card's slice was refused: ") + (why1 ? why1 : "(no reason given)"));
+    else
+        check(rg1.row_off == (size_t) kFf1 * kRbGu && rg1.blk_off == (size_t) (kFf1 / 32) * kTiBytes,
+              "the next card's row does not start where card 0's ended");
+    std::printf("expert_fill_test: card 0 slice [0, %d) answered %d experts\n", kFf1, answered);
+}
+
+// Every refusal has to say which rule it broke: the load prints that string next to the layer it left on the old
+// path, so an operator and a desk read the same sentence about the same file.
+void refusals_name_the_rule() {
+    const Mats m = make_mats(7);
+    const GeoIn base = make_in(m, kFf0, kFf1);
+    int refused = 0, cases = 0;
+
+    auto bad = [&](const char* label, GeoIn gi, const char* expect) {
+        RowGeo rg;
+        const char* why = "unset";
+        const bool ok = row_geometry(gi, rg, &why);
+        check(!ok, std::string(label) + ": accepted anyway");
+        check(why != nullptr, std::string(label) + ": refused without naming the rule");
+        if (why) check(std::string(why) == expect, std::string(label) + ": named a different rule (" + why + ")");
+        check(!rg.ok && rg.half == 0 && rg.gs == 0 && rg.g == nullptr, std::string(label) + ": left half a geometry set");
+        if (!ok) ++refused;
+        ++cases;
+    };
+
+    { GeoIn g = base; g.ff0 = -32; bad("slice below zero", g, "this card's FF slice starts below the first value"); }
+    { GeoIn g = base; g.ff1 = g.ff0; bad("empty slice", g, "this card's FF slice is empty"); }
+    { GeoIn g = base; g.ff0 = 34; bad("slice not whole blocks", g, "this card's FF slice is not whole 32-value blocks"); }
+    { GeoIn g = base; g.gate.p = nullptr; bad("gate unmapped", g, "a tensor of this layer has no mapping"); }
+    { GeoIn g = base; g.up.type += 1; bad("gate and up differ", g, "gate and up are not the same type and shape"); }
+    { GeoIn g = base; g.down.ne2 -= 1; bad("down holds other experts", g, "down does not hold the experts gate and up hold"); }
+    { GeoIn g = base; g.down.ne1 = 0; bad("no down rows", g, "a tensor of this layer has no rows"); }
+    { GeoIn g = base; g.gate.row_bytes = 0; bad("rows of no bytes", g, "a tensor of this layer has rows of no bytes"); }
+    { GeoIn g = base; g.ff1 = kFF + 32; bad("slice past the gate rows", g, "this card's FF slice runs past the gate rows"); }
+    { GeoIn g = base; g.min_experts = kNexp + 1; bad("fewer experts than built for", g, "the file holds fewer experts than the loader was built for"); }
+    { GeoIn g = base; g.dn_block = 64; bad("down not 32-value blocks", g, "the down tensor is not cut by 32-value blocks"); }
+    { GeoIn g = base; g.ff1 = kFF; g.dn_type_bytes = 40; bad("block slice past a down row", g, "this card's block slice runs past a down row"); }
+    { GeoIn g = base; g.gate.nbytes = kGuLast - 1; bad("gate mapping a byte short", g, "the last gate or up row runs past its mapping"); }
+    { GeoIn g = base; g.up.nbytes = kGuLast - 1; bad("up mapping a byte short", g, "the last gate or up row runs past its mapping"); }
+    { GeoIn g = base; g.down.nbytes = kDnLast - 1; bad("down mapping a byte short", g, "the last down row runs past its mapping"); }
+
+    check(refused == cases, "a refusal case was accepted, so the count is short");
+
+    // ending exactly at a mapping is not a fault: all three mappings ending at their deepest byte still answer
+    GeoIn tight = base;
+    tight.gate.nbytes = kGuLast;
+    tight.up.nbytes = kGuLast;
+    tight.down.nbytes = kDnLast;
+    RowGeo rg;
+    const char* why = "unset";
+    if (!row_geometry(tight, rg, &why))
+        check(false, std::string("mappings that end exactly where the row ends were refused: ") + (why ? why : "(none)"));
+    std::printf("expert_fill_test: refusal rules named=%d\n", cases);
 }
 
 // ---------------------------------------------------------------- 2. three loops, one predicate
@@ -341,6 +481,8 @@ void null_set_unchanged() {
 
 int main() {
     byte_match();
+    card_zero_is_answerable();
+    refusals_name_the_rule();
     one_owner_per_row();
     null_set_unchanged();
 
