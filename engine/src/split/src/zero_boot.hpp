@@ -238,8 +238,8 @@ inline int warm_tokens(bool zb, int want, int normal, int grain) {
 // ---- how a prompt read splits into passes (FNX_PROMPT_TAIL_MIN)
 //
 // A read cuts its rows at every message boundary it finds and leaves a checkpoint at each one. Under a zero boot the
-// tier streams a pass of MAXT rows or more and answers a shorter one out of the cards' own seats (l2_pf.cu:921), so
-// the ~11 rows that sit behind a ChatML header stream nothing at all -- and prefill.cu:1419 stages every pass a zero
+// tier streams a pass of MAXT rows or more and answers a shorter one out of the cards' own seats (l2_pf.cu:916), so
+// the ~11 rows that sit behind a ChatML header stream nothing at all -- and prefill.cu:1417 stages every pass a zero
 // boot runs, so those eleven rows made the cards stage every expert the tier did not take: l_zb1 measured 94 cold
 // reads of 24.13 GiB after the tier's 48 calls of 19.32 GiB, ~9.5 s of OCuLink for a row and a half of compute, at
 // the end of every request however long it was (a 12,831-token prompt paid the same 94 calls).
