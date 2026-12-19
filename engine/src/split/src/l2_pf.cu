@@ -8,6 +8,7 @@
 #include "kernels.hpp"
 #include "zero_boot.hpp"   // FNX_ZERO_BOOT: a streamed expert with no page-locked copy is cut out of the file
 #include "expert_fill.hpp"   // ... with the same row layout the loader and l2_banks.cu use
+#include "l2_pf_regions.hpp"   // ... and a layer wider than one streamed slot owns a run of them
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -105,6 +106,7 @@ struct S {
     cudaEvent_t zb_ev[ZB_SCRATCH_RING] = {};
     int zb_next = 0;
     size_t zb_maxrow = 0;   // the widest expert row any layer streams: what one line is sized by
+    int wide_said = 0;      // FNX_ZERO_BOOT only: how many of these plans have said a layer did not fit
     bool ltake[NL] = {};
     int taken = 0, n_arena = 0, n_stream = 0;
     size_t stream_bytes = 0;
@@ -129,6 +131,14 @@ struct S {
     std::atomic<int> in_prefill{0};   // guards open right now, tier pass or not
     int nk = 0, rows = 0;
     int filled_to = -1;         // the deepest layer whose slot fill this pass has handed to sc (layer_in runs each one once)
+    // FNX_ZERO_BOOT: which run of streamed slots each layer's bytes land in, and what a fill of it has to wait for
+    // (l2_pf_regions.hpp). A layer that fits one slot - and every layer, with the switch off - gets reg = {l % npipe,
+    // 1}, which is the address and the single event every run before this used. reg_prev names the deepest earlier
+    // layer that may still be reading this one's run: a fill waits that layer's ev_layer before it copies, so
+    // layer_in holds a fill back until that step has gone out (ran_layer) and the wait names the read it means.
+    pfreg::Reg reg[NL] = {};
+    int reg_prev[NL] = {};
+    int ran_layer = -1;         // the deepest layer whose step has closed its slots this pass (its ev_layer records)
     // FNX_L2_PF_TIMING only: four marks per step (tm_a / tm_b on whatever lane carries the rows, tm_d / tm_c on the
     // GEMM stream), two per fill on sc, two per step on the lane that carries an
     // addend to a card. They are made with timing (a timing event costs a little, a disabled one does not answer an
@@ -144,6 +154,13 @@ struct S {
 S& g() {
     static S s;
     return s;
+}
+
+// The first byte of the run of streamed slots layer l owns. With one slot per layer this is exactly s.slot[l % npipe],
+// because split_slots cuts those slots out of the envelope at env + q * slot_bytes - so a run of one is the address
+// every pass has always used, and the copies, the tier's tables and the events all name it the same way.
+inline char* reg_addr(const S& s, int l) {
+    return s.env + (size_t) s.reg[l].base * s.slot_bytes;
 }
 
 inline int blocks_for(size_t n, int threads = 256) {
@@ -897,6 +914,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
     if (do_stream && rows < MAXT && l2::ctx().dropped) do_stream = false;
     s.pass = false;
     s.filled_to = -1;   // a new pass fills its slots from the first layer again
+    s.ran_layer = -1;   // ... and no layer of this pass has closed one yet (layer_in reads that pair)
     for (int q = 0; q < XRING_MAX; ++q) s.prev_read[q] = -1;   // ... and every rows slot starts unread
     if (s.timing) {   // only this pass's own marks count (split_slots' line aside), so start the pass clean
         std::fill(s.tm_step.begin(), s.tm_step.end(), (unsigned char) 0);
@@ -953,6 +971,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
     };
     auto in_reach = [&](size_t i) { return in_host(i) || in_file(i); };
     std::vector<size_t> stride((size_t) NL, 0);
+    std::vector<size_t> wide_bytes((size_t) NL, 0);   // what each layer would stream if its run of slots were wide enough
     size_t need_max = 0;
     for (int l = 0; l < NL; ++l) {
         size_t tot = 0;
@@ -983,12 +1002,23 @@ bool plan(Model& m, int rows, int nk, bool stream) {
                 if (i < lc.at.size() && lc.at[i] >= 0) continue;
                 if (in_reach(i)) need += tot;
             }
+            wide_bytes[(size_t) l] = need;
             if (need > need_max) need_max = need;
         }
     }
     // one pass, one cut: nothing of it has been enqueued yet and no device memory has been touched here, so moving the
     // slots now costs the pass nothing and every table below is built against the slots that will really hold them
     if (do_stream) split_slots(s, need_max);
+    // FNX_ZERO_BOOT: which run of slots each layer streams into. Off, every layer gets {l % npipe, 1} and the layout is
+    // the one every pass has used. On, a layer whose rows want more than one slot owns a run of them and streams all
+    // of them, rather than the prefix that happened to fit and the 400 the rest of them turned into. The widest layer
+    // still cannot beat the envelope: slots_needed stops at npipe slots and what does not fit goes back to the cards,
+    // exactly as a short fill always handed it back. Sized after split_slots, because the slots it divides by are the
+    // ones that pass will really have.
+    {
+        const bool wide = zb_pf && do_stream && s.slot_bytes > 0;
+        pfreg::layout(NL, wide ? wide_bytes.data() : nullptr, s.slot_bytes, s.npipe, wide, s.reg);
+    }
     for (int l = 0; l < NL; ++l) {
         const size_t tot = stride[(size_t) l];
         if (!tot) continue;
@@ -1001,8 +1031,10 @@ bool plan(Model& m, int rows, int nk, bool stream) {
             // expert order, while the layer's slot has room: the first expert that would run past the end of the slot
             // ends the layer's streamed set, and everything after it keeps take = 0. The cards copy and compute those
             // exactly as they did before, which is why a partly filled slot neither double-counts a pair nor drops one.
+            // The room is the layer's whole run of slots, not one of them: a layer that owns two streams into both,
+            // and only a layer wider than the envelope still hands a tail back to the cards.
             if (!resident) {
-                if (!str_ok || (size_t) (k + 1) * tot > s.slot_bytes) continue;
+                if (!str_ok || (size_t) (k + 1) * tot > (size_t) s.reg[l].nreg * s.slot_bytes) continue;
                 if (!in_reach(i)) continue;   // nothing to stream: the cards keep this one, so no hole appears
                 s.off[i] = (long long) ((size_t) k++ * tot);
             }
@@ -1023,7 +1055,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
             if (s.off[i] < 0) ++n_res;
             else ++n_str;
         }
-        if (n_str * tot > s.slot_bytes)   // too many to stream: leave the whole layer to the cards
+        if (n_str * tot > (size_t) s.reg[l].nreg * s.slot_bytes)   // too many to stream: leave the whole layer to the cards
             for (int e = 0; e < NEXP; ++e) {
                 const size_t i = (size_t) l * NEXP + e;
                 if (s.off[i] >= 0) {
@@ -1031,10 +1063,24 @@ bool plan(Model& m, int rows, int nk, bool stream) {
                     s.off[i] = -1;
                 }
             }
-        size_t left = 0;
-        for (int e = 0; e < NEXP; ++e)
-            if (s.take[(size_t) l * NEXP + e]) ++left;
+        size_t left = 0, handed = 0;
+        for (int e = 0; e < NEXP; ++e) {
+            const size_t i = (size_t) l * NEXP + e;
+            if (s.take[i]) ++left;
+            else if (i >= lc.at.size() || lc.at[i] < 0) {
+                if (in_reach(i)) ++handed;   // rows the tier could have streamed, and the cards must answer instead
+            }
+        }
         s.ltake[l] = left > 0;
+        // FNX_ZERO_BOOT: a layer that hands rows back is the one thing a zero boot must never do quietly - the cards
+        // hold no copy of them, so those rows are what a prompt pass then refuses. Named four times at most, with the
+        // numbers that decide it (the run's slots, their size, and how many rows fell outside them).
+        if (zb_pf && handed && s.wide_said < 4) {
+            ++s.wide_said;
+            std::fprintf(stderr, "fnx: l2pf: layer %d streams %d of %d rows into %d slot(s) of %lld MiB and hands %d"
+                                 " back to cards that hold no copy of them\n", l, (int) left, NEXP, s.reg[l].nreg,
+                         (long long) (s.slot_bytes >> 20), (int) handed);
+        }
         (void) n_res;
     }
     s.taken = s.n_arena = s.n_stream = 0;
@@ -1067,7 +1113,10 @@ bool plan(Model& m, int rows, int nk, bool stream) {
             const CardW& cw = m.cards[(size_t) t];
             for (int q = 0; q < 2; ++q) std::memset(s.hep[t][q][par], 0, (size_t) NL * NEXP * sizeof(char*));
             for (int l = 0; l < NL; ++l) {
-                if ((l % s.npipe) != par || !s.ltake[l]) continue;
+                // A layer whose bytes land in more than one slot owns the same table in each of them: a fill writes
+                // all of them from one copy run, and the GEMM picks the table by the layer, so every slot of the run
+                // has to answer. With one slot per layer this is exactly the l % npipe test it always was.
+                if (!s.ltake[l] || !pfreg::holds(s.reg[l], par)) continue;
                 const int p = cw.ec.pool_of[l];
                 const size_t gs = cw.ec.dn_off[p];
                 size_t pre = 0;
@@ -1078,7 +1127,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     if (!s.take[i]) continue;
-                    char* at = s.off[i] < 0 ? lc.arena + lc.at[i] : s.slot[par] + s.off[i];
+                    char* at = s.off[i] < 0 ? lc.arena + lc.at[i] : reg_addr(s, l) + s.off[i];
                     s.hep[t][0][par][i] = at + pre;
                     s.hep[t][1][par][i] = at + pre + gs;
                 }
@@ -1110,7 +1159,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
                     const CardW& ow = m.cards[(size_t) u];
                     pre += ow.ec.slot_bytes[ow.ec.pool_of[l]];
                 }
-                char* dst = s.slot[l % s.npipe] + s.off[i] + pre;
+                char* dst = reg_addr(s, l) + s.off[i] + pre;
                 const char* gu = i < cw.cpu_host_gu.size() ? cw.cpu_host_gu[i] : nullptr;
                 const char* dn = i < cw.cpu_host_dn.size() ? cw.cpu_host_dn[i] : nullptr;
                 if (gu && dn) {
@@ -1139,6 +1188,16 @@ bool plan(Model& m, int rows, int nk, bool stream) {
         return false;
     }
 
+    // A fill may not land in a slot an earlier layer is still reading, and the wait that says so only counts once
+    // that layer's step has recorded it. prev_reader names the deepest of them per layer, counting only layers that
+    // put bytes in a slot themselves; with one slot per layer it is always l - npipe or none, so a pass of this run's
+    // old shape is never held back by a check it did not have.
+    {
+        bool wr[NL] = {};
+        for (int l = 0; l < NL; ++l) wr[l] = !s.pieces[(size_t) l].empty();
+        for (int l = 0; l < NL; ++l) s.reg_prev[l] = pfreg::prev_reader(NL, s.reg, wr, l);
+    }
+
     s.pass = true;
     c.taken = s.taken;
     c.n_arena = s.n_arena;
@@ -1158,14 +1217,15 @@ bool plan(Model& m, int rows, int nk, bool stream) {
     return true;
 }
 
-// One slot fill: layer q's streamed experts into slot q % npipe, then the event that closes it. The ordering is the
-// reason this path is exact at all, so it lives in one place however many fills a pass has queued:
-//   wait ev_layer[q % npipe] (s5 read that slot out) -> copies on sc -> record ev_fill[q % npipe] (step's GEMM waits
-// for it on s5). Both streams are non-blocking, so without those two events the copy and the GEMM race, and the card's
-// fp16 range check reports what it finds as `prefill: ring error 2`.
+// One slot fill: layer q's streamed experts into the run of slots it owns, then the events that close them. The
+// ordering is the reason this path is exact at all, so it lives in one place however many fills a pass has queued:
+//   wait ev_layer of every slot it owns (s5 read those slots out) -> copies on sc -> record ev_fill of every slot it
+// owns (step's GEMM waits for it on s5). Both streams are non-blocking, so without those events the copy and the GEMM
+// race, and the card's fp16 range check reports what it finds as `prefill: ring error 2`. A layer that owns one slot
+// - every layer, with FNX_ZERO_BOOT off - waits and marks the same one event on the same slot q % npipe as before.
 static bool fill_slot(int q) {
     S& s = g();
-    const int par = q % s.npipe;
+    const int rb = s.reg[q].base, rn = s.reg[q].nreg;
     tpopt::WaitGuard guard("the expert tier's slot fills");
     DevGuard on_tier(s.dev);
     if (!on_tier.ok) {
@@ -1174,8 +1234,9 @@ static bool fill_slot(int q) {
         std::fprintf(stderr, "fnx: l2pf: off: %s\n", s.why.c_str());
         return false;
     }
-    // the slot is free once the layer that used it last has read it; an event nothing recorded is no wait at all
-    if (s.ev_layer[par]) cudaStreamWaitEvent(s.sc, s.ev_layer[par], 0);
+    // the slots are free once the layer that used them last has read them; an event nothing recorded is no wait at all
+    for (int u = 0; u < rn; ++u)
+        if (s.ev_layer[rb + u]) cudaStreamWaitEvent(s.sc, s.ev_layer[rb + u], 0);
     // FNX_L2_PF_TIMING: after the wait, so the span says what the copies themselves cost and not how long the tier
     // spent queueing for the layer before it to finish reading the slot out
     if (s.timing && s.tm_f0[q]) cudaEventRecord(s.tm_f0[q], s.sc);
@@ -1258,11 +1319,14 @@ static bool fill_slot(int q) {
     zb_finish();
     // and the fill has to be over before the layer's GEMM reads the slot. Bailing here is safe the same way a short
     // fill is - run_card(q) is read when the layer's chunk runs, which is later, so the cards take the whole layer back.
-    if (!undelivered && s.ev_fill[par] && cudaEventRecord(s.ev_fill[par], s.sc) != cudaSuccess) {
-        s.pass = false;
-        s.why = "a slot fill would not mark itself done";
-        std::fprintf(stderr, "fnx: l2pf: off: %s\n", s.why.c_str());
-        undelivered = true;
+    for (int u = 0; !undelivered && u < rn; ++u) {
+        if (!s.ev_fill[rb + u]) continue;
+        if (cudaEventRecord(s.ev_fill[rb + u], s.sc) != cudaSuccess) {
+            s.pass = false;
+            s.why = "a slot fill would not mark itself done";
+            std::fprintf(stderr, "fnx: l2pf: off: %s\n", s.why.c_str());
+            undelivered = true;
+        }
     }
     if (s.timing) {
         if (!undelivered && s.timing && s.tm_f1[q]) cudaEventRecord(s.tm_f1[q], s.sc);
@@ -1283,8 +1347,14 @@ void layer_in(int l) {
     if (!s.pass || l < 0) return;
     if (l >= NL) l = NL - 1;
     while (s.filled_to < l) {
-        const int q = ++s.filled_to;
-        if (!s.ltake[q] || s.pieces[(size_t) q].empty()) continue;
+        const int q = s.filled_to + 1;
+        const bool writes = s.ltake[q] && !s.pieces[(size_t) q].empty();
+        // a slot still owed a read by an earlier layer of this run is not free yet: the wait would name a record that
+        // has not gone out, so this fill waits for the next ask instead (lookahead covers it, and the layer's own fill
+        // is always safe by the time the pass reaches the layer)
+        if (writes && s.reg_prev[q] > s.ran_layer) break;
+        ++s.filled_to;
+        if (!writes) continue;
         if (!fill_slot(q)) break;
     }
 }
@@ -1313,7 +1383,9 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
     // a layer whose slot fill never reached sc would read the previous occupant of that slot, so check the queue
     // covers this layer before anything is launched; layer_in fills every layer up to the one it names
     if (!s.pieces[(size_t) l].empty() && s.filled_to < l) lost("a step ran a layer whose slot was never filled");
-    const int par = l % s.npipe, sp = k % s.ring, xs = k % s.xring, P = C * TOPK;
+    // the layer's run of slots: base names its table (every slot of the run holds the same one, and with one slot per
+    // layer base is exactly l % npipe as it always was), rb..rb+rn-1 names the fills this step reads
+    const int rb = s.reg[l].base, rn = s.reg[l].nreg, par = rb, sp = k % s.ring, xs = k % s.xring, P = C * TOPK;
     const cudaStream_t lane = s.xcopy ? s.sx : s.s5;   // the lane that carries this chunk's rows
     Model& m = *s.mp;
     tpopt::WaitGuard guard("the expert tier's step");
@@ -1321,8 +1393,10 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
     if (!on_tier.ok) lost("cudaSetDevice on the tier failed in a step");
     if (s.timing && s.tm_a[k]) cudaEventRecord(s.tm_a[k], lane);   // where this step's own time starts
     // streamed weights come first: their copies went out on sc, and every launch below reads them from s5
-    if (s.ev_fill[par] && !s.pieces[(size_t) l].empty() && cudaStreamWaitEvent(s.s5, s.ev_fill[par], 0) != cudaSuccess)
-        lost("a step would not wait for its layer's slot fill");
+    for (int u = 0; u < rn; ++u)
+        if (s.ev_fill[rb + u] && !s.pieces[(size_t) l].empty() &&
+            cudaStreamWaitEvent(s.s5, s.ev_fill[rb + u], 0) != cudaSuccess)
+            lost("a step would not wait for its layer's slot fill");
     const size_t in_bytes = (size_t) C * N * sizeof(__half);   // the chunk's rows, not the buffer's whole size
     bool bad = false;
     // FNX_L2_PF_XCOPY: the rows ride a lane of their own. Left on s5 this copy could only start behind the step
@@ -1397,7 +1471,14 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
         throw;
     }
     if (bad) lost("a step could not hand its addend to a card");
-    if (j == s.nk - 1 && s.ev_layer[par] && cudaEventRecord(s.ev_layer[par], s.s5) != cudaSuccess) lost("a step could not close a layer slot");
+    // the last chunk of the layer leaves every slot of its run readable: a later fill sharing any of them waits on
+    // these records, which is why its own wait always names a read that really came before it
+    if (j == s.nk - 1) {
+        for (int u = 0; u < rn; ++u)
+            if (s.ev_layer[rb + u] && cudaEventRecord(s.ev_layer[rb + u], s.s5) != cudaSuccess)
+                lost("a step could not close a layer slot");
+        s.ran_layer = l;
+    }
     if (s.timing && s.tm_c[k]) cudaEventRecord(s.tm_c[k], s.s5);
 }
 
