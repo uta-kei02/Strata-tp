@@ -214,10 +214,25 @@ private:
 
 public:
     // Give back the reference ensure() handed over. Extra calls are harmless, and can never take the count negative.
-    void release(int expert) {
+    //
+    // keep=false says more: this caller has finished with the row's bytes for good (a prompt pass copied the row into
+    // its stage and will never ask for it again), so inside a bound that is already mapped the seat goes straight back
+    // instead of staying READY for the next stranger to evict. Without that, one 99 token pass cuts ~285 rows per
+    // layer per card through a pool of ~213 rows and the LRU sweeps out the rows the decode is living on: every decode
+    // after it pays for the file again. Below the bound nothing is dropped, because an idle row there costs nobody.
+    void release(int expert, bool keep = true) {
         if (expert < 0 || expert >= nexp_) return;
         Slot& s = slots_[(std::size_t) expert];
         if (s.ref.fetch_sub(1, std::memory_order_acq_rel) <= 0) s.ref.fetch_add(1, std::memory_order_relaxed);
+        if (keep) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (mapped_bytes_ < cap_bytes_) return;   // the bound is not full: keeping the row evicts nobody
+        // the same pair the eviction path uses: the state first, then the count, so a reader that pinned the row a
+        // moment ago is not dropped out from under it
+        if (s.st.load(std::memory_order_acquire) != READY) return;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (s.ref.load(std::memory_order_acquire) != 0) return;
+        drop_locked(expert);
     }
 
     // for a desk: the state a row is in, right now

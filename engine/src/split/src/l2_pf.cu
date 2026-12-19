@@ -10,6 +10,7 @@
 #include "load_trace.hpp"   // FNX_LOAD_TRACE: what a slot's file reads actually cost
 #include "expert_fill.hpp"   // ... with the same row layout the loader and l2_banks.cu use
 #include "l2_pf_regions.hpp"   // ... and a layer wider than one streamed slot owns a run of them
+#include "l2_fill_order.hpp"   // ... and which rows the cards' own cache already answers
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -900,7 +901,7 @@ void record_pairs(int k, void* st_in) {
         throw std::runtime_error("l2pf: the card could not mark its rows ready for the tier");
 }
 
-bool plan(Model& m, int rows, int nk, bool stream) {
+bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     S& s = g();
     Ctx& c = const_cast<Ctx&>(ctx());
     if (!s.ok) return false;
@@ -971,6 +972,11 @@ bool plan(Model& m, int rows, int nk, bool stream) {
         return true;
     };
     auto in_reach = [&](size_t i) { return in_host(i) || in_file(i); };
+    // FNX_ZERO_BOOT: the rows every card already holds in its own expert cache. k_zb1 streamed 43.57 GiB of a
+    // 48.69 GiB model while the two cards sat on 11,200 of its 24,576 rows, and read what they already had;
+    // those rows leave the streamed set and the cards answer them out of the slot they own, which is what the same
+    // pass does without a zero boot. A pass whose mirrors were not handed over keeps every row it used to keep.
+    auto in_l1 = [&](size_t i) { return fnx::l2fill::held_by_every_card(l1_slots, NCARD, i); };
     std::vector<size_t> stride((size_t) NL, 0);
     std::vector<size_t> wide_bytes((size_t) NL, 0);   // what each layer would stream if its run of slots were wide enough
     size_t need_max = 0;
@@ -1001,6 +1007,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
             for (int e = 0; e < NEXP; ++e) {
                 const size_t i = (size_t) l * NEXP + e;
                 if (i < lc.at.size() && lc.at[i] >= 0) continue;
+                if (in_l1(i)) continue;   // a card's own slot: no copy for the tier to size, so no part of the need
                 if (in_reach(i)) need += tot;
             }
             wide_bytes[(size_t) l] = need;
@@ -1035,6 +1042,7 @@ bool plan(Model& m, int rows, int nk, bool stream) {
             // The room is the layer's whole run of slots, not one of them: a layer that owns two streams into both,
             // and only a layer wider than the envelope still hands a tail back to the cards.
             if (!resident) {
+                if (in_l1(i)) continue;   // the cards hold it: streaming it here would read the same row twice
                 if (!str_ok || (size_t) (k + 1) * tot > (size_t) s.reg[l].nreg * s.slot_bytes) continue;
                 if (!in_reach(i)) continue;   // nothing to stream: the cards keep this one, so no hole appears
                 s.off[i] = (long long) ((size_t) k++ * tot);
@@ -1069,7 +1077,9 @@ bool plan(Model& m, int rows, int nk, bool stream) {
             const size_t i = (size_t) l * NEXP + e;
             if (s.take[i]) ++left;
             else if (i >= lc.at.size() || lc.at[i] < 0) {
-                if (in_reach(i)) ++handed;   // rows the tier could have streamed, and the cards must answer instead
+                // rows the tier could have streamed, and the cards must answer instead -- a row a card's own slot
+                // already holds is not one of them, so handing it back says nothing a zero boot has to fear
+                if (in_reach(i) && !in_l1(i)) ++handed;
             }
         }
         s.ltake[l] = left > 0;

@@ -2620,8 +2620,12 @@ long long zb_cgroup_room_kib() {
 // table from. j_zb1 is what a gate alone costs: the drain never fired there, because every sample of MemAvailable
 // called the box 32..36 GiB free the whole way to 8.18 GiB in swap and 1,107,632 major faults -- that figure counts
 // the clean cache a streaming read is filling, and the 56 GiB cgroup the launcher put the engine in is nowhere in it.
-// So the floor is off by default (FNX_ZB_DRAIN_FLOOR_MIB=0: hand back whatever was streamed), and when a floor is
-// set the answer is the narrower of MemAvailable and the room this process's own cgroup still has. Under a floor, as
+// So the answer is the narrower of MemAvailable and the room this process's own cgroup still has, against a floor of
+// 4 GiB (FNX_ZB_DRAIN_FLOOR_MIB, 0 to hand back whatever was streamed). k_zb1 is why the floor is not zero: a run
+// with no floor handed back every page it streamed and read the same model seven times over one 12,831-token prompt
+// (340 GiB out of the file), and every cold expert the decode then wanted came off the SSD too -- while the same run,
+// once that prompt was over, sat flat at 40.6 GiB in RSS and 2.55 GiB in swap with some 13 GiB of its cgroup still
+// free. Pages dropped for a pressure that does not exist are not saving anything. Under a floor, as
 // without one, a streamed layer hands back exactly the pages it just touched -- this process's page tables first,
 // then the cache behind them, in the order the load's own drop uses (src/model.cpp's gguf page drop). Nothing is
 // handed back that the span did not touch, and the mapping is read-only, so the worst a hand-back can cost a

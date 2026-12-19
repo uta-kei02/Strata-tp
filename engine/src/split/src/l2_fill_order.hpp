@@ -76,6 +76,57 @@ inline size_t high_water(const long long* at, size_t n, size_t (*row_bytes_of)(s
     return end;
 }
 
+// Which experts the cards' own cache (L1) owns, and therefore which the tier below them must leave alone.
+//
+// A pool's slots take that pool's hottest experts (model.hpp:95-99: the loader fills each pool with the hottest by
+// the profile), so the split between the two tiers is decided before a byte of the model is loaded: walk the
+// profile's hot order, spend each pool's seat count as its layers come up, and every rank that still had a seat
+// when it was met belongs to the cards. Everything the walk leaves unmarked is overflow -- what the tier exists to
+// hold, and the same set a run with no zero boot seats there.
+//
+// Getting this wrong is invisible and expensive. k_zb1's tier filled all 2,672 of its seats from the top of the
+// hot order and every one of them was a row the cards' 11,200 seats already answered: 5.25 GiB of the tier bought
+// nothing, the band the tier was meant to hold was nowhere, and the decode ran at 17.4 tok/s (k_zb1) where the same
+// test with every expert loaded ran at 78.1 (k_zb0).
+//
+// `pool_of` names a layer's pool and covers n / per_layer entries; `seats` is each pool's capacity, `left` scratch
+// of the same length that comes back at zero. A layer with no pool nobody seats at all. Returns the marked count,
+// 0 when the inputs cannot describe a model. One case is deliberately conservative: with FNX_ARENA the idle refill
+// seats only the arena pool's window (zero_boot.hpp's hydrate_windows), a few slots short of the pool, so this
+// mark can name rows the cards never seat. The tier leaves those unseated rather than duplicating what it is sure
+// of, which costs seats and never bytes twice. Without FNX_ARENA (arena_pool of -1) the mark is exact.
+inline size_t mark_l1_owned(const int* order, size_t n, size_t per_layer, const int* pool_of, const int* seats,
+                            int n_pools, int* left, unsigned char* owned, size_t owned_n) {
+    if (!order || !pool_of || !seats || !left || !owned || !n || !per_layer || n % per_layer || n_pools <= 0)
+        return 0;
+    if (owned_n < n) return 0;
+    for (int p = 0; p < n_pools; ++p) left[p] = seats[p] > 0 ? seats[p] : 0;
+    size_t marked = 0;
+    for (size_t k = 0; k < n; ++k) {
+        const int i = order[k];
+        if (i < 0 || (size_t) i >= n) continue;
+        const int p = pool_of[(size_t) i / per_layer];
+        if (p < 0 || p >= n_pools || left[p] <= 0) continue;
+        --left[p];
+        owned[(size_t) i] = 1;
+        ++marked;
+    }
+    return marked;
+}
+
+// Does every card already hold this expert in its own cache? The mirrors are the cards' slot tables (a slot
+// number, or -1) -- the same rows the prompt path reads at the start of a pass before it decides where any byte
+// goes. A card with no mirror answers no: nothing is excluded on a tier of the model the caller cannot see, which
+// is what every pass was before this predicate existed.
+inline bool held_by_every_card(const int* const* slot_of, int n_cards, size_t i) {
+    if (!slot_of || n_cards <= 0) return false;
+    for (int t = 0; t < n_cards; ++t) {
+        const int* s = slot_of[t];
+        if (!s || s[i] < 0) return false;
+    }
+    return true;
+}
+
 }  // namespace l2fill
 }  // namespace fnx
 

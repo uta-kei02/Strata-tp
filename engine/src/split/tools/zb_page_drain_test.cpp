@@ -128,18 +128,19 @@ void t2_the_pressure_gate() {
     check(fnx::seat::want_drain(floor_kib - 1, floor_kib), "2: a host a KiB under a floor hands them back");
     check(!fnx::seat::want_drain(floor_kib + 1, floor_kib), "2: a host with room over a floor keeps its pages");
     check(!fnx::seat::want_drain(-1, floor_kib), "2: a room nobody named keeps its pages under a floor");
-    // With no floor -- the default -- there is no number to disbelieve, so every streamed layer hands its pages back.
+    // With no floor set (FNX_ZB_DRAIN_FLOOR_MIB=0) there is no number to disbelieve, so every streamed layer hands
+    // its pages back -- which is what k_zb1 paid 340 GiB of re-reads for, and why it is not the default any more.
     check(fnx::seat::want_drain(0, 0), "2: no floor hands back a host with nothing free");
     check(fnx::seat::want_drain(1LL << 40, 0), "2: no floor hands back a host that looks full of room");
     check(fnx::seat::want_drain(-1, 0), "2: no floor hands back a room nobody named");
     check(fnx::seat::want_drain(-1, -1), "2: a floor below zero hands back too");
 
-    // The knobs, at their defaults: on, with no floor. Skipped when the harness itself set one, so a run that drives
-    // the knob elsewhere cannot be failed by an assertion about what the knob defaults to.
+    // The knobs, at their defaults: on, and holding a floor of 4 GiB. Skipped when the harness itself set one, so a
+    // run that drives the knob elsewhere cannot be failed by an assertion about what the knob defaults to.
     if (!std::getenv("FNX_ZB_DRAIN"))
         check(fnx::seat::drain_on(), "2: a zero boot without FNX_ZB_DRAIN leaves its streamed pages behind");
     if (!std::getenv("FNX_ZB_DRAIN_FLOOR_MIB"))
-        check(fnx::seat::drain_floor_kib() == 0, "2: the drain's default floor is not zero");
+        check(fnx::seat::drain_floor_kib() == 4096 * 1024, "2: the drain's default floor is not 4 GiB");
     verdict("t2 the drain answers a floor it can believe, and always without one");
 }
 

@@ -325,8 +325,9 @@ struct Model {
     // the file or locking a page. A pool maps its chunks as rows arrive; the load calls this once, after the cards are
     // placed, and only while the switch is on (src/zero_boot.hpp).
     void prepare_cold_pools();
-    // FNX_ZB_DRAIN: should a streamed layer hand the model's pages back? With no floor set -- the default,
-    // FNX_ZB_DRAIN_FLOOR_MIB=0 -- the answer is yes and nothing is read at all. With a floor, it reads /proc/meminfo
+    // FNX_ZB_DRAIN: should a streamed layer hand the model's pages back? The default floor is 4 GiB, so on a host
+    // with room the answer is no and nothing is read at all; FNX_ZB_DRAIN_FLOOR_MIB=0 makes it a yes with nothing
+    // read either -- hand back every streamed layer whatever the host looks like. With a floor, it reads /proc/meminfo
     // and this process's memory cgroup at most every 250 ms, because a prompt pass asks this once a layer and neither
     // file is free. `avail_kib`, when given, takes the room the answer was based on: the narrower of MemAvailable and
     // the room this process's cgroup still has (-1: neither named one).

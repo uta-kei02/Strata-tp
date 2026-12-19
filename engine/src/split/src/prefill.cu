@@ -1597,18 +1597,26 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // FNX_ZERO_BOOT: read once for the pass, so the table pass below and the fills that follow it cannot disagree
     // about whether a row may be cut out of the model's own file. Off, every branch this turns on stays shut.
     const bool zb_boot = fnx::zero_boot();
+    // FNX_ZERO_BOOT: the cards' slot mirrors, read just below, are handed to the tier as well, so a row every card is
+    // already sitting on in VRAM leaves the streamed set instead of being cut out of the model's file a second time
+    // (k_zb1's 99 token pass read 43.57 GiB on the tier while the cards sat on 11,200 of the model's 24,576 rows).
+    // Without a zero
+    // boot the list stays null and the tier streams exactly the set every pass has streamed.
+    const int* l1_h[NCARD] = {};
     if (staging) {
     each([&](int, CardBuf& b, const CardW& w, Pf& p) {
         ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
         ckc(cudaStreamSynchronize(b.st), "slots");
     });
+    for (int t = 0; t < NCARD; ++t) l1_h[t] = zb_boot ? pf_[(size_t) t]->slot_h : nullptr;
     // one call for the whole pass, outside the per-card loop: the tier's table is the same for both cards
-    pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, !pf_lease);
+    pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, !pf_lease, l1_h);
     // rev.15-M3-1b: a staged pass can end in a tail shorter than the streaming bound (a 12 rows x 1 chunks pass of a
     // long prompt), and plan() then hands it back to the cards - which no longer hold a copy of what the arena holds.
     // Ask once more for the arena alone before anything decides where the bytes go: the tier keeps its residents, the
     // cards keep their own, and the pass neither copies from a null nor faults on one.
-    if (!pf_tier && !pf_lease && l2::ctx().dropped) pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, /*stream=*/false);
+    if (!pf_tier && !pf_lease && l2::ctx().dropped)
+        pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, /*stream=*/false, l1_h);
     // FNX_ZERO_BOOT: the rows a layer has past its stage's seats. A stage is sized by FNX_PF_STAGE_MIB, and 43 of this
     // model's 48 layers are wider than the 384 MiB it names (a layer's 512 rows are 368.8 to 650.0 MiB per card, and
     // the widest of layers 0..46 leaves 185.5 MiB of them past 345 seats), so a zero boot - where no expert has a copy
@@ -1922,13 +1930,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     held.push_back(cr.e);
                     if (held.size() == kZbBatch) {
                         ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
-                        for (int e : held) pl->release(e);
+                        for (int e : held) pl->release(e, /*keep=*/false);   // staged: the pool wants its seat back
                         held.clear();
                     }
                 }
                 if (!held.empty()) {
                     ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
-                    for (int e : held) pl->release(e);
+                    for (int e : held) pl->release(e, /*keep=*/false);   // staged: the pool wants its seat back
                 }
                 if (gone) {   // loud, per zero_boot.hpp: a stage row nobody wrote is a wrong answer, not a missing one
                     static int gone_said = 0;

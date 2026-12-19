@@ -276,12 +276,17 @@ inline long long mem_avail_kib(const char* text) {
 
 // Is the host under the pressure that makes a streamed layer hand its pages back?
 //
-// A floor at or below zero names no gate at all, and that is the default: what a pass streamed it does not need
-// again, so the pages go back however full the host looks. j_zb1 is why a gate could not be the rule -- the run
-// handed nothing back, ended with 8.18 GiB in swap and 1,107,632 major faults, and every sample of MemAvailable
-// along the way said 32..36 GiB free, because that figure counts the clean page cache a streaming read fills and
-// knows nothing of the 56 GiB cgroup this engine lives inside. A number that rises while the run drowns is not a
-// gate; it is only worth comparing against something that already names a limit.
+// A floor at or below zero names no gate at all: what a pass streamed it hands back however full the host looks.
+// j_zb1 is why handing everything back could not be the rule either -- the run with no floor streamed the same model
+// seven times over a single 12,831 token prompt (340 GiB read out of the file) and every decode L3 miss went back to
+// cold SSD, because the pages that would have answered them had been dropped for pressure nobody was under: after
+// that prompt the same run sat flat at 40.6 GiB in RSS and 2.55 GiB in swap with some 13 GiB of its cgroup still
+// free. So the default is a floor, and the number it is compared against is the one that names a real limit.
+//
+// j_zb1 is why that number cannot be MemAvailable alone: it saw 32..36 GiB free throughout a run that its own
+// cgroup had already taken 47 GiB of, ending in 8.18 GiB in swap and 1,107,632 major faults. A figure that rises
+// while the run drowns is not a gate; pressure_kib() narrows it with the cgroup's own room, and a floor set against
+// that is what k_zb1's re-reads and j_zb1's swap both agree on.
 //
 // With a floor set, `room_kib` is what the answer was based on -- the narrower of MemAvailable and the room the
 // process's own cgroup still has (Model::zb_drain_wanted). An unnamed reading there answers no: the run then keeps
@@ -327,9 +332,10 @@ inline long long pressure_kib(long long avail_kib, long long headroom_kib) {
 }
 
 // The switch and its floor, read once for the life of the process: FNX_ZB_DRAIN (default on) and
-// FNX_ZB_DRAIN_FLOOR_MIB (default 0: no floor, so what a pass streamed it hands back). An unreadable value leaves
-// the default, the way every other FNX_* knob does, because a typo in a knob must not change what a run does with
-// its page cache.
+// FNX_ZB_DRAIN_FLOOR_MIB (default 4096: streamed pages stay in the cache until the narrower of MemAvailable and the
+// process's cgroup room drops under 4 GiB, which is the pressure a run cannot read back cheaply). Set it to 0 for the
+// old always-hand-back behaviour. An unreadable value leaves the default, the way every other FNX_* knob does,
+// because a typo in a knob must not change what a run does with its page cache.
 inline bool drain_on() {
     static const bool v = []() {
         try {
@@ -342,11 +348,11 @@ inline bool drain_on() {
 }
 inline long long drain_floor_kib() {
     static const long long v = []() {
-        long long mib = 0;
+        long long mib = 4096;
         try {
-            mib = env_int("FNX_ZB_DRAIN_FLOOR_MIB", 0);
+            mib = env_int("FNX_ZB_DRAIN_FLOOR_MIB", 4096);
         } catch (const std::exception&) {
-            mib = 0;
+            mib = 4096;
         }
         return mib > 0 ? mib * 1024 : 0;   // 0 or below: no gate, and want_drain answers yes
     }();

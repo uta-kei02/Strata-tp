@@ -4320,6 +4320,7 @@ int idle_fill(Model& m, int max_rows) {
     // expert-routes.bin was read in (model.cpp:1832-1840), hottest first. The scan cursor belongs to the whole
     // process, not to the tick, so a tick that ran into a wall resumes at the hot end of what is still missing.
     static std::vector<int> order;
+    static std::vector<unsigned char> l1_owned;
     static size_t scan = 0;
     if (order.size() != nidx) {
         order.clear();
@@ -4327,6 +4328,36 @@ int idle_fill(Model& m, int max_rows) {
         for (size_t i = 0; i < nidx; ++i) order.push_back((int) i);
         fnx::seat::order_hot_first(order, m.score.size() == nidx ? m.score.data() : nullptr);
         scan = 0;
+
+        // Which rows the cards' own cache (L1) owns, and is therefore no use to the arena: the seats each pool
+        // holds, spent in the profile's hot order, are the same set the loader fills a VRAM cache with, so the split
+        // is fixed before a byte is read and does not drift with what the refill happens to have seated so far.
+        // k_zb1 filled all 2,672 arena seats from the top of the order and every one was a row the cards' 11,200
+        // seats already answered; the band this arena exists to hold was nowhere, and the decode ran at 17.4 tok/s.
+        // Cards that disagree about the layout, or a model with no VRAM cache (no seats), leave it empty: the scan
+        // then admits every row as it did before, which is right for both -- one has no plan to trust, the other
+        // nothing above it that would answer the row.
+        l1_owned.assign(nidx, 0);
+        std::vector<int> left(EC_POOLS, 0);
+        bool same = true;
+        const ExpertCache& ec0 = m.cards[0].ec;
+        for (int t = 1; t < NCARD && same; ++t) {
+            const ExpertCache& ec = m.cards[(size_t) t].ec;
+            if (ec.n_pools != ec0.n_pools) same = false;
+            else {
+                for (int l = 0; l < NL && same; ++l) same = ec.pool_of[l] == ec0.pool_of[l];
+                for (int p = 0; p < EC_POOLS && same; ++p) same = ec.n[p] == ec0.n[p];
+            }
+        }
+        const size_t owned =
+            same ? fnx::l2fill::mark_l1_owned(order.data(), nidx, NEXP, ec0.pool_of, ec0.n, ec0.n_pools, left.data(),
+                                              l1_owned.data(), nidx)
+                 : 0;
+        if (!owned) l1_owned.clear();
+        std::fprintf(stderr,
+                     "fnx: l2: card %d idle refill: %zu of %zu rows are the cards' own seats and are left to them, "
+                     "the arena takes the overflow band below\n",
+                     c.dev, owned, nidx);
     }
 
     // Where the next row goes: past the deepest row the arena already holds, including the rows a demote parked and
@@ -4349,6 +4380,8 @@ int idle_fill(Model& m, int max_rows) {
             ++scan;
             if (c.at[(size_t) cand] >= 0) continue;              // the arena already answers this one
             if (!layer_ok[(size_t) (cand / NEXP)]) continue;     // no file row of this shape: leave it out
+            if (!l1_owned.empty() && l1_owned[(size_t) cand]) continue;  // the cards answer this one: a second copy
+                                                                         // of the same bytes buys the arena nothing
             i = cand;
             break;
         }
