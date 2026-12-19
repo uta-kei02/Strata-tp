@@ -2660,7 +2660,14 @@ void setup(Model& m) {
     std::stable_sort(hot.begin(), hot.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
         return a.first > b.first;
     });
-    if (hot.empty()) return off("no expert of this model is in host RAM (nothing to place)");
+    // A tier with nothing of the model in host RAM normally turns itself off. A zero boot is the exception the check
+    // has to let through: on that path host RAM holds no expert on purpose, so an empty candidate list is the shape of
+    // the boot and not a verdict. The arena, its banks and the tables are what the CUDA graphs were captured against,
+    // and they are reserved below either way; the bytes arrive one expert at a time when an expert first fires.
+    if (hot.empty() && !zb) return off("no expert of this model is in host RAM (nothing to place)");
+    if (hot.empty())
+        std::fprintf(stderr, "fnx: l2: card %d comes up with no expert placed: the arena, its banks and the tables are "
+                             "kept, and the bytes follow the first expert that fires\n", c.dev);
     fnx::load_phase("l2: setup: the host experts listed and sorted", t_part);
     t_part = fnx::load_ms();
 
@@ -2672,11 +2679,18 @@ void setup(Model& m) {
     double arena_gib = c.cap_gib;
     if (pf_on && pf_stream && pf_floor_mib >= 0) {
         std::vector<size_t> per_layer((size_t) NL, 0);
-        for (const std::pair<double, int>& hnd : hot) {
-            const int l = (int) ((size_t) hnd.second / (size_t) NEXP);
-            size_t need = 0;
-            for (int t = 0; t < NCARD; ++t) need += m.cards[(size_t) t].ec.slot_bytes[m.cards[(size_t) t].ec.pool_of[l]];
-            per_layer[(size_t) l] += need;
+        if (zb) {
+            // Nothing is placed, so every expert of every layer is a row the stream may have to carry. What one costs
+            // is c.expert_bytes, which is summed above without ever looking at a host copy - the same sum the loop
+            // below would reach from the candidate list, which on this path is empty.
+            for (int l = 0; l < NL; ++l) per_layer[(size_t) l] = (size_t) NEXP * c.expert_bytes[(size_t) l];
+        } else {
+            for (const std::pair<double, int>& hnd : hot) {
+                const int l = (int) ((size_t) hnd.second / (size_t) NEXP);
+                size_t need = 0;
+                for (int t = 0; t < NCARD; ++t) need += m.cards[(size_t) t].ec.slot_bytes[m.cards[(size_t) t].ec.pool_of[l]];
+                per_layer[(size_t) l] += need;
+            }
         }
         c.stage_bytes = stage_envelope(budget, c.cap_gib, per_layer, pf_floor_mib, arena_gib);
     }
