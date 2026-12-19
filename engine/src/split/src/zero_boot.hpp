@@ -93,6 +93,34 @@ inline bool publish_pair(bool never_null, const char* gu, const char* dn, const 
 // tier. Off answers false, which is how a run without FNX_ZERO_BOOT keeps exactly the loop it always had.
 inline bool may_hydrate(bool quiet, int max_rows) { return quiet && max_rows > 0; }
 
+// Does a prompt pass read this layer's routed experts at all? It does not for the last one: the pass folds that
+// layer's attention write into the source it hands the draft layer and leaves the FFN half to the window that follows
+// it, so no kernel of the pass ever dereferences a pointer in the last layer's table rows (prefill.cu's `l == NL - 1`
+// continues). Two sites far apart have to agree about that. The overflow buffer's size asked for the layers below the
+// last one, so it reserved nothing for it; the table's promise did not ask, and counted seats for every expert of
+// every layer. i_zb1 paid for the disagreement 82 s into a 99-token prompt: "layer 47 expert 284 has no readable
+// copy at a zero boot", for a row of a layer that pass was never going to read.
+inline bool rows_read(int l, int nl) { return l + 1 < nl; }
+
+// The page-locked overflow buffer's size, in bytes: the widest tail of the rows past a stage's seats, over the layers
+// a prompt pass actually reads. `stage_bytes` is that stage, `row[l]` is one (card, layer)'s row (its gu stride plus
+// its down stride), `nexp` the experts in a layer. Said in one place because the table's promise counts the same
+// seats row by row: a layer the promise needs a seat for is a layer this reserved the seat for, and a layer that reads
+// no experts needs no seat and no promise. Seats are whole rows, so a stage that fits `seats` of them fits no more.
+inline size_t overflow_reserve(size_t stage_bytes, const std::vector<size_t>& row, long long nexp) {
+    size_t want = 0;
+    if (!stage_bytes || nexp <= 0) return 0;
+    const int nl = (int) row.size();
+    for (int l = 0; l < nl; ++l) {
+        if (!rows_read(l, nl) || !row[(size_t) l]) continue;
+        const size_t seats = stage_bytes / row[(size_t) l];
+        if (seats >= (size_t) nexp) continue;   // the stage answers this layer whole
+        const size_t tail = ((size_t) nexp - seats) * row[(size_t) l];
+        if (tail > want) want = tail;
+    }
+    return want;
+}
+
 // The seats of one card's window that nobody owns, in slot order, at most max_rows of them. The owner array is the
 // pool's own, read back from the card: an entry below zero is one of the empty seats, and those are the only seats a
 // refill may take -- a seat with an expert in it already has its bytes, and stealing it would evict a hot row.

@@ -1623,15 +1623,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             Pf& p = *pf_[c];
             const CardW& w = m_.cards[c];
             if (p.stage_ip_bytes || !p.stage_bytes || !w.ec.n_slots) continue;
-            size_t want = 0;
-            for (int l = 0; l < NL - 1; ++l) {   // the last layer runs no routed experts of its own here
-                const size_t row = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
-                if (!row) continue;
-                const size_t seats = p.stage_bytes / row;   // the same seats the table below counts out
-                if (seats >= (size_t) NEXP) continue;   // the stage answers this layer whole
-                const size_t tail = ((size_t) NEXP - seats) * row;
-                if (tail > want) want = tail;
-            }
+            // The same arithmetic the table below counts out, in one place: seats a stage has for a row of this width,
+            // and the rows of that layer left past them. The layers counted are the layers a prompt pass reads --
+            // fnx::seat::rows_read -- because the last layer's routed experts answer nothing in this pass, and i_zb1
+            // showed what happens when the size skips that layer but the promise does not: the widest layer's tail
+            // (228 rows, 289.4 MiB) had no buffer reserved for it, and the request died on "layer 47 expert 284".
+            std::vector<size_t> row((size_t) NL);
+            for (int l = 0; l < NL; ++l) row[(size_t) l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
+            const size_t want = fnx::seat::overflow_reserve(p.stage_bytes, row, NEXP);
             if (!want) continue;
             char* ip[2] = {};
             if (cudaHostAlloc(&ip[0], want, cudaHostAllocMapped) == cudaSuccess &&
@@ -1739,7 +1738,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         add(w.cpu_host_dn[i], dn_at + (size_t) k * ds, ds);
                         ++k;
                         p.staged += gs + ds;
-                    } else if (zb_boot && k < fit && cold_pl && cold_fit &&
+                    } else if (zb_boot && fnx::seat::rows_read(l, NL) && k < fit && cold_pl && cold_fit &&
                                     (cold_room || cold_pl->state_of(e) == (int) fnx::l3::Pool::READY)) {
                         // FNX_ZERO_BOOT: neither a slot nor a page-locked original, because the loader made neither.
                         // The row is promised to the stage here and cut out of the model's own mapping when this
@@ -1749,7 +1748,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         p.cold[l].push_back({e, gu_at + (size_t) k * gs, dn_at + (size_t) k * ds});
                         ++k;
                         p.staged += gs + ds;
-                    } else if (zb_boot && l < NL - 1 && p.stage_ip[l & 1] && cold_pl && cold_fit &&
+                    } else if (zb_boot && fnx::seat::rows_read(l, NL) && p.stage_ip[l & 1] && cold_pl && cold_fit &&
                                     !w.ec_host_gu[i] && !w.ec_host_dn[i] &&
                                     (size_t) (j + 1) * (gs + ds) <= p.stage_ip_bytes) {
                         // FNX_ZERO_BOOT: the stage is full (or its cold pool can seat nothing more) and this expert has
@@ -1768,7 +1767,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         // "invalid argument" for a null source and the whole pass dies with it (this is exactly how the
                         // 12-row tail of FNX_L2_DROP_HOST=2 ended). The entry falls back to where it was, and an entry
                         // neither the host nor the tier can read is named instead of faulting later as an Xid 31.
-                        if (!w.ec_host_gu[i] || !w.ec_host_dn[i]) {
+                        // A layer this pass never reads has nothing to name: no kernel of it dereferences a row of this
+                        // layer's table, so the null the loader left there is not a fault waiting and not a refusal.
+                        const bool unread = zb_boot && !fnx::seat::rows_read(l, NL);
+                        if (!unread && (!w.ec_host_gu[i] || !w.ec_host_dn[i])) {
                             // Under a lease this is the null that would fault: name the row and refuse the request
                             // (the throw runs after the group closes; throwing in here would skip GroupEnd and posts).
                             if (pf_lease && lease_gap.empty())
