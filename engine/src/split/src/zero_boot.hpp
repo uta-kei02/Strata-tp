@@ -24,6 +24,8 @@
 // CPU only: no CUDA, no file, nothing that cannot run in a desk test without a card in sight.
 
 #include <cstdlib>
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <vector>
 
@@ -181,6 +183,102 @@ inline int warm_tokens(bool zb, int want, int normal, int grain) {
     if (n < grain) n = grain;
     if (n > normal) n = normal;
     return (n / grain) * grain;
+}
+
+// ---- the page cache a zero boot's streaming leaves behind (FNX_ZB_DRAIN)
+//
+// A zero boot has no page-locked expert originals, so every cold row is cut out of the model's own mapping -- 46.84
+// GiB of GGUF on the measured model, read again for every pass that fires experts it has not fired before. The pages
+// those reads pull in stay in the host's page cache, and on a 64 GiB box they are what pushes the engine's own 27.5
+// GiB token table into swap: i_zb1 paid 6.51 GiB of VmSwap and 469,242 major faults for one 12,831-token prompt.
+// So a streamed layer hands the pages it just touched straight back -- this process's page tables first
+// (madvise), then the cache itself (posix_fadvise) -- and only while the host is actually under pressure. Off, or
+// with room to spare, nothing is advised and the run keeps the pages the way a normal boot's warm read always did.
+
+// The pages wholly inside [addr, addr+bytes): the range an advise call may be told about without touching a page a
+// neighbour's data still lives on. False when the span is narrower than a page, when `pg` is not a power of two, or
+// when the span would wrap. Pure integer arithmetic, so a desk can hand it any alignment and any remainder.
+inline bool inner_pages(std::uintptr_t addr, std::size_t bytes, std::size_t pg, std::uintptr_t* start,
+                        std::size_t* len) {
+    if (!start || !len || !pg || (pg & (pg - 1)) != 0 || bytes < pg) return false;
+    if (addr + bytes < addr) return false;   // unsigned wrap: the span does not fit the address space
+    const std::uintptr_t s = (addr + pg - 1) & ~(std::uintptr_t) (pg - 1);
+    const std::uintptr_t e = (addr + bytes) & ~(std::uintptr_t) (pg - 1);
+    if (e <= s) return false;
+    *start = s;
+    *len = (std::size_t) (e - s);
+    return true;
+}
+
+// MemAvailable out of /proc/meminfo's own text, in KiB: -1 when the text names none. The text is a caller's, so a
+// desk can hand it the lines of a real meminfo, and a host that answers nothing is treated as a host with room.
+inline long long mem_avail_kib(const char* text) {
+    if (!text) return -1;
+    const char* p = std::strstr(text, "MemAvailable:");
+    if (!p) return -1;
+    p += 13;
+    while (*p == ' ' || *p == '\t') ++p;
+    char* end = nullptr;
+    const long long v = std::strtoll(p, &end, 10);
+    if (!end || end == p || v < 0) return -1;
+    return v;
+}
+
+// Is the host under the pressure that makes a streamed layer hand its pages back? An unreadable MemAvailable answers
+// no: the run then behaves exactly as it did before anyone measured, rather than advising every layer on a guess.
+inline bool want_drain(long long avail_kib, long long floor_kib) {
+    if (avail_kib < 0 || floor_kib <= 0) return false;
+    return avail_kib < floor_kib;
+}
+
+// The switch and its floor, read once for the life of the process: FNX_ZB_DRAIN (default on) and
+// FNX_ZB_DRAIN_FLOOR_MIB (default 8192 MiB free). An unreadable value leaves the default, the way every other FNX_*
+// knob does, because a typo in a knob must not change what a run does with its page cache.
+inline bool drain_on() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_ZB_DRAIN", 1) != 0;
+        } catch (const std::exception&) {
+            return true;
+        }
+    }();
+    return v;
+}
+inline long long drain_floor_kib() {
+    static const long long v = []() {
+        long long mib = 8192;
+        try {
+            mib = env_int("FNX_ZB_DRAIN_FLOOR_MIB", 8192);
+        } catch (const std::exception&) {
+            mib = 8192;
+        }
+        return mib > 0 ? mib * 1024 : 0;   // 0: the floor is off, and want_drain answers no
+    }();
+    return v;
+}
+
+// How many cold rows to cut, copy and hand back in one go. Each batch ends on a stream sync, so a bigger batch is
+// fewer waits over the same bytes -- until the batch itself is the bulk of the cold pool's bound, which every reader
+// of that pool shares (the decode workers' expert_body and an arena refill ask the same pool the same rows). So at
+// most a quarter of the bound's rows are in flight, and a pool whose whole bound is narrower than four rows still
+// answers one at a time rather than refusing. cap_rows is the pool's own bound in rows (0: unnamed, which leaves the
+// caller's number exactly as it was).
+inline int zb_batch_rows(std::size_t cap_rows, int want) {
+    if (want <= 0) return 0;
+    if (cap_rows == 0) return want;
+    std::size_t room = cap_rows / 4;
+    if (room == 0) room = 1;
+    if (room > (std::size_t) want) room = (std::size_t) want;
+    return (int) room;
+}
+
+// Does the idle refill still have seats to fill? The serve loop asks this to decide how long to wait before its next
+// quiet boundary: h_zb1 waited 30 s idle on a 5 s tick and the refill got one look at most, because nothing in the
+// loop knew the refill still had empty seats. Off: never, which is how a run without FNX_ZERO_BOOT keeps the loop it
+// always had. Once a scan has said no empty seat is left: never. While a tick seated rows, or left empty seats
+// behind it: yes, because the next boundary may seat them.
+inline bool hydrate_pending(bool on, bool done, int empty_seats, int seated) {
+    return on && !done && (seated > 0 || empty_seats > 0);
 }
 
 }  // namespace seat

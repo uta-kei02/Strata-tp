@@ -1275,7 +1275,17 @@ struct Server {
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+            // FNX_ZERO_BOOT: while the idle refill still has seats to fill, an idle loop comes back for its next quiet
+            // boundary sooner than the five seconds below -- h_zb1 waited 30 s idle on 5 s ticks and the refill got one
+            // look at most. Only while nothing is decoding and the refill's own row cap allows a tick: a run with a
+            // window in flight, or a refill with nothing left to do, waits exactly what this loop always waited. The
+            // upkeep above has its own five-second gate, so a shorter wait here cannot make anything else run more.
+            static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 24);
+            static const auto hydrate_wait = std::chrono::milliseconds((int) fnx::env_int("FNX_ZERO_BOOT_HYDRATE_WAIT_MS", 250));
+            const bool quiet = !any_decoding();
+            const bool refill_waits = fnx::seat::may_hydrate(quiet, hydrate_rows) && e.zero_hydrate_pending();
+            const auto idle_wait = refill_waits ? hydrate_wait : std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP);
+            if (!in.next(line, seq, quiet, idle_wait)) {
                 if (in.closed()) return;
                 decode_step();
                 // FNX_ZERO_BOOT: nothing queued and no slot decoding is the one moment this thread, the cards and the
@@ -1283,8 +1293,7 @@ struct Server {
                 // the file (Engine::zero_hydrate). A capped handful of experts per turn, so a request that arrives a
                 // moment later is still answered at once; the pass is quiet and returns immediately when the switch is
                 // off, which is how a normal run keeps exactly the loop it had.
-                static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 24);
-                if (fnx::seat::may_hydrate(!any_decoding(), hydrate_rows)) e.zero_hydrate(hydrate_rows);
+                if (fnx::seat::may_hydrate(quiet, hydrate_rows)) e.zero_hydrate(hydrate_rows);
                 continue;
             }
             if (line.empty()) continue;

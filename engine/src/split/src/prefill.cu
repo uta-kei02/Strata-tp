@@ -1871,14 +1871,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             // above is what makes the stage row safe to overwrite. Off, there is no cold row and none of this runs.
             if (!p.cold[l].empty()) {
                 fnx::l3::Pool* pl = nullptr;
-                size_t gs = 0, ds = 0, gu_row = 0;
+                size_t gs = 0, ds = 0, gu_row = 0, cap_rows = 0;
                 if ((size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l] && w.cold_pool[(size_t) l]->pool) {
                     pl = w.cold_pool[(size_t) l]->pool.get();
                     gu_row = w.cold_pool[(size_t) l]->geo.gs;   // where the down slice starts in a row the file cut
                     gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
+                    // how many rows the pool's own bound can hold: the batch may not be a big part of what every
+                    // reader of this pool shares (the decode workers' expert_body and an arena refill ask it the
+                    // same rows), so the pool says how wide a batch is safe rather than a fixed number guessing
+                    const fnx::l3::Stats st = pl->stats();
+                    cap_rows = st.row_bytes ? st.cap_bytes / st.row_bytes : 0;
                 }
                 std::vector<int> held;
-                constexpr size_t kZbBatch = 8;   // rows cut, copied and handed back in one go
+                // Rows cut, copied and handed back in one go: every batch ends on a stream sync, and i_zb1 paid about
+                // 3,000 of those waits per card per pass at 8 rows apiece. Wider is fewer waits over the same bytes,
+                // up to the point where the rows in flight are the bulk of the pool's bound (fnx::seat::zb_batch_rows
+                // keeps a quarter of it free for the other readers), so the batch now grows as far as the pool allows.
+                const size_t kZbBatch = (size_t) fnx::seat::zb_batch_rows(cap_rows, 32);
                 held.reserve(kZbBatch);
                 int gone = 0;
                 for (const Pf::Cold& cr : p.cold[l]) {
@@ -1929,6 +1938,32 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                              " not answer; this pass read what the buffer already held\n", l, gone);
                     }
                 }
+            }
+            // FNX_ZB_DRAIN: what this layer's cold reads touched. Both paths above read the model's own mapping --
+            // one row at a time through the page-locked pool, one row at a time straight into page-locked RAM -- and
+            // a layer of them is 0.37..0.65 GiB of pages the host would otherwise keep until it chose to evict
+            // something the engine itself is using. i_zb1 is what that choice looked like: 6.51 GiB of the run in
+            // swap and 469,242 major faults for one prompt, because the pages it filled were the pages the kernel
+            // took the token table out of. Under pressure the pages of exactly the rows this layer read go back, as
+            // one range per tensor (fnx::expert_fill::read_spans); over the pressure nothing is advised, which is how
+            // a run with room to spare keeps the warm pages a normal boot's read always kept. By here the bytes are
+            // already in the stage and in the overflow buffer, so a page dropped now cannot change what this pass
+            // computes; the mapping is read-only, so the most a neighbour can pay is a fault that reads the same
+            // bytes back off the same file.
+            if (zb_boot && (!p.cold[l].empty() || !p.cold_ip[l].empty()) && m_.zb_drain_wanted()) {
+                const ColdPool* cpd = (size_t) l < w.cold_pool.size() ? w.cold_pool[(size_t) l].get() : nullptr;
+                long long lo = -1, hi = -1;
+                for (const Pf::Cold& cr : p.cold[l]) {
+                    if (lo < 0 || cr.e < lo) lo = cr.e;
+                    if (cr.e > hi) hi = cr.e;
+                }
+                for (const Pf::ColdIp& ci : p.cold_ip[l]) {
+                    if (lo < 0 || ci.e < lo) lo = ci.e;
+                    if (ci.e > hi) hi = ci.e;
+                }
+                fnx::expert_fill::Span sp[3];
+                if (cpd && hi >= lo && fnx::expert_fill::read_spans(cpd->geo, lo, hi + 1, sp) > 0)
+                    m_.zb_drain_spans(sp, 3);
             }
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });

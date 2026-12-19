@@ -325,6 +325,15 @@ struct Model {
     // the file or locking a page. A pool maps its chunks as rows arrive; the load calls this once, after the cards are
     // placed, and only while the switch is on (src/zero_boot.hpp).
     void prepare_cold_pools();
+    // FNX_ZB_DRAIN: is the host under the pressure that makes a streamed layer hand the model's pages back? Reads
+    // /proc/meminfo at most every 250 ms, because a prompt pass asks this once a layer and the file is not free.
+    // `avail_kib`, when given, takes the MemAvailable the answer was based on (-1: the host named none).
+    bool zb_drain_wanted(long long* avail_kib = nullptr) const;
+    // FNX_ZB_DRAIN: hand the spans one cold read just touched back to the operating system -- this process's page
+    // tables first (madvise), then the page cache behind them (posix_fadvise). Each span belongs to whichever shard
+    // of the model's own file holds it; a span no shard holds is left alone. Only ever spans of the read-only mapping,
+    // so a page handed back costs a re-read at worst and never a byte that was lost.
+    void zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const;
     // FNX_MLOCK_AFTER_DROP (docs/m3_plan.md sec.3): what lock_tables was handed, so the part of the word tables this
     // machine could not lock at load time can be locked once the expert tier has handed its host copies back. A name,
     // the bytes and how far the lock got - nothing else, and empty unless the knob asked for it.

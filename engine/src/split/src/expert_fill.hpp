@@ -159,6 +159,45 @@ inline bool fill_row(const RowGeo& fg, long long e, char* dst) {
     return true;
 }
 
+// The bytes a run of consecutive experts reads out of the file, said as ranges instead of as copies: the same bytes
+// fill_row() touches, for experts [e0, e1). A caller that has just streamed a layer's rows through fill_row() knows
+// which pages of the model's own mapping it touched, and can hand exactly those back to the operating system
+// (madvise, then posix_fadvise) without disturbing a neighbour's page -- which is what keeps a streamed pass from
+// pushing the engine's own tables into swap.
+//
+// Three ranges come back: gate's, up's, then down's, each a half-open [p, p+n) inside one mapping. None of the three
+// tensors is contiguous across experts -- every expert owns a whole matrix in each of them, and one card reads only
+// its own slice of it -- so a run's range is the hull from the first expert's slice to the last expert's slice, and
+// it covers the strides between them. That is the smallest range naming every byte a fill_row() of this run reads:
+// the bytes in between belong to the same tensors, so dropping them costs a re-read at worst and never a wrong number.
+//
+// Returns how many spans it wrote: 3, or 0 when the run is not one this geometry can answer -- a refused geometry, no
+// expert asked for, an expert below zero, or a run ending past the tensor's expert count. It never shortens a run
+// silently: a caller that asks for more experts than the layer holds gets nothing, which a desk test can see.
+struct Span {
+    const uint8_t* p = nullptr;
+    std::size_t n = 0;
+};
+
+inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3]) {
+    if (!out || !fg.ok || !fg.half || !fg.rb_dn || !fg.n_out) return 0;
+    if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return 0;
+    if (e0 < 0 || e1 <= e0 || e1 > fg.nexp) return 0;
+    // gate | up: one slice per expert, at the same offset inside each expert's matrix
+    const std::size_t off_gu = (std::size_t) e0 * fg.src_mat_gu + fg.row_off;
+    const std::size_t run_gu = (std::size_t) (e1 - 1 - e0) * fg.src_mat_gu + fg.half;
+    // down: the gather starts at this card's block slice of a row and ends inside the last row of the last expert
+    const std::size_t off_dn = (std::size_t) e0 * fg.src_mat_dn + fg.blk_off;
+    const std::size_t run_dn =
+        (std::size_t) (e1 - 1 - e0) * fg.src_mat_dn + (std::size_t) (fg.n_out - 1) * fg.src_row_dn + fg.rb_dn;
+    if (fg.g + off_gu + run_gu > fg.g_end || fg.u + off_gu + run_gu > fg.u_end || fg.d + off_dn + run_dn > fg.d_end)
+        return 0;
+    out[0] = {fg.g + off_gu, run_gu};
+    out[1] = {fg.u + off_gu, run_gu};
+    out[2] = {fg.d + off_dn, run_dn};
+    return 3;
+}
+
 // Where one expert goes at load, said once. Three loops have to agree about this and about nothing else: the count
 // that sizes the page-locked block, the loop that fills that block, and (FNX_COLD_DIRECT_FILL) the pick that leaves
 // cold rows out of the VRAM slab. Two owners of one row double-books the block; no owner leaves a null where a reader

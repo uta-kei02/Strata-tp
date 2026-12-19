@@ -1374,6 +1374,27 @@ void Engine::arena_refill(int c, int from, int to) {
     ck(cudaMemcpy(ec.owner + s0 + to, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
 }
 
+namespace {
+// FNX_ZERO_BOOT_HYDRATE: the switch, said once, because two places ask for it and their answers have to be one
+// answer -- the refill, and the serve loop that decides how long to sleep before the next quiet boundary.
+bool zero_hydrate_on() {
+    static const bool v = fnx::zero_boot() && env_int("FNX_ZERO_BOOT_HYDRATE", 1) != 0;
+    return v;
+}
+// How long the serve loop should wait before its next look: -1 until the refill has been asked once (armed, and what
+// it will find is unknown), 0 while it has nothing to come back for soon, 1 while seats are still waiting for their
+// bytes. The thread that takes a quiet boundary is the only one that writes it.
+std::atomic<int> s_zh_wait{-1};
+}  // namespace
+
+// Does the idle refill still have empty seats to fill? A caller that sleeps between quiet boundaries asks this: a
+// five second sleep between looks is what h_zb1 waited 30 s idle on and bought one tick with. Off, and once the refill
+// has either filled what it could or stopped making progress, the answer is false -- and the loop goes back to the
+// wait it has always used, which still comes back for the refill every five seconds.
+bool Engine::zero_hydrate_pending() {
+    return zero_hydrate_on() && s_zh_wait.load(std::memory_order_relaxed) != 0;
+}
+
 // FNX_ZERO_BOOT: the seats a zero boot left empty fill from the file while the run is quiet, hottest first. Opening
 // every tier with seats nobody owns is what makes the start-up cheap; it also means the first requests after it read
 // experts the start-up never loaded. This pass closes that gap off the critical path: the server calls it only at its
@@ -1383,7 +1404,7 @@ void Engine::arena_refill(int c, int from, int to) {
 // refill takes them (expert_body): the page-locked originals if the loader made them, otherwise the file. With the
 // switch off nothing here runs, so a run that never asked for a zero boot never sees any of it.
 int Engine::zero_hydrate(int max_rows) {
-    static const bool on = fnx::zero_boot() && env_int("FNX_ZERO_BOOT_HYDRATE", 1) != 0;
+    const bool on = zero_hydrate_on();
     // The arena window is not what this pass needs: it needs a pool with empty seats in it. h_zb1 ran without
     // FNX_ARENA, so the old `!arena_cap_` answer meant the refill never ran and, worse, never said anything -- an
     // idle run and an unarmed one looked identical in the log.
@@ -1391,6 +1412,7 @@ int Engine::zero_hydrate(int max_rows) {
     static bool said_start = false;
     static long long seated_total = 0, said_at = 0;
     static bool said_done = false;
+    static int no_progress = 0;
     constexpr long long HYDRATE_LOG_SEATS = 256;   // a line every this many seats, so a quiet hour stays quiet
     if (!said_start) {
         said_start = true;
@@ -1462,17 +1484,26 @@ int Engine::zero_hydrate(int max_rows) {
     }
     // The tier's own empty seats, at the same quiet boundary and in the same order. It packs its rows from the bank
     // a demote is slowest to hand back, which is the part of this the cards' pool order cannot say for it.
-    (void) fnx::l2::idle_fill(m_, max_rows);   // the tier counts and prints its own rows, so the two do not add up twice
+    const int tier_placed = fnx::l2::idle_fill(m_, max_rows);   // the tier counts and prints its own rows, so the two
+    // do not add up twice here: only the tally below reads this number
     seated_total += filled;
     if (filled && (seated_total >= said_at + HYDRATE_LOG_SEATS || said_at == 0)) {
         said_at = seated_total;
         std::fprintf(stderr, "fnx: zero boot: idle refill has seated %lld of the cards' experts in all; %d seats still empty\n",
                      seated_total, empty_seats);
     }
-    if (!filled && !empty_seats && scanned && !said_done) {
+    if (!filled && !tier_placed && !empty_seats && scanned && !said_done) {
         said_done = true;
         std::fprintf(stderr, "fnx: zero boot: idle refill has no empty card seat left (%lld seated in all)\n", seated_total);
     }
+    // How long the serve loop may sleep before its next look. It shortens only while this pass still has seats that
+    // its own tick can fill; once the pass has said it is done, or has moved nothing for 8 ticks in a row, the loop
+    // goes back to the five seconds it has always waited -- a seat whose bytes cannot be had is not worth waking for
+    // twenty times a second forever, and a request must never queue behind a refill that has nothing left to do.
+    no_progress = (filled + tier_placed == 0) ? no_progress + 1 : 0;
+    const bool stale = said_done || no_progress >= 8;
+    s_zh_wait.store(fnx::seat::hydrate_pending(on, stale, empty_seats, filled + tier_placed) ? 1 : 0,
+                    std::memory_order_relaxed);
     return filled;
 }
 

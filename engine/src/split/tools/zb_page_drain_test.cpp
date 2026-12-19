@@ -1,0 +1,383 @@
+//  What a zero boot's streaming owes the host it streamed through: on the CPU alone (src/zero_boot.hpp,
+//  src/expert_fill.hpp).
+//
+//  A zero boot keeps no page-locked expert originals, so every cold row of every pass is cut out of the model's own
+//  GGUF mapping -- 46.84 GiB of file on the measured model. Those pages do not just leave: the host keeps them, and
+//  keeping them is what pushed the engine's own 27.5 GiB token table into swap during i_zb1, where one 12,831-token
+//  prompt paid 6.51 GiB of VmSwap and took 469,242 major faults. The fix hands the pages back the moment the layer
+//  that touched them has been staged, and every part of that hand-back is arithmetic a desk can put on the table:
+//
+//    1. the pages an advise call may be told about. The span a cold read touched starts and ends inside pages that
+//       other data lives on -- the previous tensor's tail, the next tensor's head. inner_pages() rounds inwards, and
+//       a span with no whole page inside it must answer "nothing", or the round would drop a neighbour's bytes.
+//    2. the pressure gate. MemAvailable read out of the host's own text, and the two answers a host that names
+//       nothing (or names a broken number) has to give: behave exactly as the run did before anyone measured.
+//    3. how wide a cold batch may be. Every batch ends on a stream sync, and the pool it fills is shared with the
+//       decode workers and an arena refill, so the pool's own bound in rows says how wide a batch is affordable.
+//    4. the ranges themselves. read_spans() names the bytes a run of experts reads -- the same bytes fill_row()
+//       copies -- so a hand-back covers what was read and nothing else. Rebuilt from the three ranges alone, every
+//       row of the run must be byte-identical to fill_row(), and each range must start on the first byte read and
+//       end one past the last.
+//    5. the idle refill's pending answer, which is what lets the serve loop come back sooner than its five seconds
+//       while seats are still waiting, and stops waking for them once they are not.
+//
+//  The synthetic geometry (5 experts, 128 FF rows, 7-byte gate rows, 6 down rows of 34-byte blocks, this card owning
+//  FF rows [32,96) and down blocks [1,3)) is deliberately not the model's: it is small enough that every byte of a
+//  range is named by hand. Where a number is the measured model's, the case says so and cites where it came from.
+//  Nothing here reaches a GPU or a file.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "../src/expert_fill.hpp"
+#include "../src/zero_boot.hpp"
+
+static int fails = 0;
+static int marked = 0;
+static void verdict(const std::string& name) {
+    std::printf("%s: %s\n", name.c_str(), fails > marked ? "FAIL" : "ok");
+    marked = fails;
+}
+static void check(bool ok, const std::string& m) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", m.c_str());
+        ++fails;
+    }
+}
+
+namespace {
+
+constexpr std::size_t PG = 4096;   // the page size the engine advises in (model.cpp's own constant)
+
+// ---------------------------------------------------------------- 1. the pages inside a span
+void t1_the_pages_an_advise_may_be_told_about() {
+    std::uintptr_t at = 0;
+    std::size_t len = 0;
+
+    // an aligned span of whole pages: every page of it, exactly
+    const std::uintptr_t base = 0x7f0000000000ull;   // page-aligned, like a mapping's first byte
+    check(fnx::seat::inner_pages(base, 3 * PG, PG, &at, &len) && at == base && len == 3 * PG,
+          "1: an aligned span of three pages advises other than three pages");
+
+    // a span that starts 3 bytes into a page: that page is not wholly inside, and the range must not name it
+    check(fnx::seat::inner_pages(base + 3, 3 * PG, PG, &at, &len) && at == base + PG && len == 2 * PG,
+          "1: a span offset by 3 bytes advises a page its first bytes still live on");
+
+    // a span that ends 1 byte into the last page: same rule at the other end
+    check(fnx::seat::inner_pages(base, 3 * PG + 1, PG, &at, &len) && at == base && len == 3 * PG,
+          "1: a span one byte over a page boundary loses the whole page it filled");
+    check(fnx::seat::inner_pages(base + 3, 3 * PG + 1, PG, &at, &len) && at == base + PG && len == 2 * PG,
+          "1: an unaligned span rounding up advises a page its last bytes live on");
+
+    // the two narrow cases: nothing whole inside, and exactly one page whole inside
+    check(!fnx::seat::inner_pages(base, PG - 1, PG, &at, &len), "1: a span narrower than a page answers a range");
+    check(!fnx::seat::inner_pages(base + 1, PG, PG, &at, &len),
+          "1: a page-sized span that straddles a boundary answers a range");
+    check(fnx::seat::inner_pages(base, PG, PG, &at, &len) && at == base && len == PG,
+          "1: a span of exactly one whole page answers nothing");
+
+    // every alignment and every remainder of a 5-page walk: the answer is always page-aligned, whole, and inside
+    for (std::size_t off = 0; off < 5; ++off) {
+        for (std::size_t bytes = 1; bytes <= 5 * PG + 3; ++bytes) {
+            const bool ok = fnx::seat::inner_pages(base + off, bytes, PG, &at, &len);
+            if (!ok) continue;
+            check((at % PG) == 0 && (len % PG) == 0, "1: an advised range is not page aligned");
+            check(at >= base + off && at + len <= base + off + bytes, "1: an advised range names bytes outside the span");
+            check(len >= PG, "1: an advised range is narrower than a page");
+        }
+    }
+
+    // a hand-back is only ever as good as the page size it was told: zero and a non-power-of-two answer nothing
+    check(!fnx::seat::inner_pages(base, 4 * PG, 0, &at, &len), "1: a page size of zero was accepted");
+    check(!fnx::seat::inner_pages(base, 4 * PG, 3, &at, &len), "1: a page size that is not a power of two was accepted");
+    check(!fnx::seat::inner_pages(base, 4 * PG, PG, nullptr, &len), "1: a missing start pointer was accepted");
+    check(!fnx::seat::inner_pages(base, 4 * PG, PG, &at, nullptr), "1: a missing length pointer was accepted");
+
+    // and a span that wraps the address space is not a span
+    check(!fnx::seat::inner_pages(std::uintptr_t(-1) - 100, 4 * PG, PG, &at, &len),
+          "1: a span that wraps the address space answers a range");
+    verdict("t1 only whole pages inside the span go back");
+}
+
+// ---------------------------------------------------------------- 2. the pressure gate
+void t2_the_pressure_gate() {
+    // the host's own text: MemTotal comes first and MemFree is not the answer
+    const char* meminfo = "MemTotal:       64424509 kB\n"
+                          "MemFree:          182304 kB\n"
+                          "MemAvailable:   19712000 kB\n"
+                          "Buffers:            4096 kB\n";
+    check(fnx::seat::mem_avail_kib(meminfo) == 19712000, "2: MemAvailable was read as another number");
+    check(fnx::seat::mem_avail_kib("MemAvailable:\t  512 kB\n") == 512, "2: a tab between the name and the number is a miss");
+    check(fnx::seat::mem_avail_kib("MemAvailable:    0 kB\n") == 0, "2: zero free is not a miss");
+    check(fnx::seat::mem_avail_kib(nullptr) == -1, "2: no text at all answered a number");
+    check(fnx::seat::mem_avail_kib("MemTotal:  64424509 kB\nSwapTotal: 33552380 kB\n") == -1,
+          "2: a host that names no MemAvailable answered a number");
+    check(fnx::seat::mem_avail_kib("MemAvailable:   n/a kB\n") == -1, "2: a non-numeric MemAvailable answered a number");
+    check(fnx::seat::mem_avail_kib("MemAvailable:   -5 kB\n") == -1, "2: a negative MemAvailable answered a number");
+    check(fnx::seat::mem_avail_kib("MemAvailable:  \n") == -1, "2: an empty MemAvailable answered a number");
+
+    // the gate itself. The default floor is 8192 MiB (FNX_ZB_DRAIN_FLOOR_MIB); at it the run behaves as it always did
+    const long long floor_kib = 8192 * 1024;
+    check(!fnx::seat::want_drain(floor_kib, floor_kib), "2: a host exactly at the floor drains");
+    check(fnx::seat::want_drain(floor_kib - 1, floor_kib), "2: a host a KiB under the floor does not drain");
+    check(!fnx::seat::want_drain(floor_kib + 1, floor_kib), "2: a host with room to spare drains");
+    check(!fnx::seat::want_drain(-1, floor_kib), "2: a host that named nothing drains on a guess");
+    check(!fnx::seat::want_drain(0, 0), "2: a floor of zero drains every layer");
+    check(!fnx::seat::want_drain(0, -1), "2: a floor below zero drains every layer");
+
+    // the knobs, at their defaults: on, and 8192 MiB under. Skipped when the harness itself set one, so a run that
+    // drives the knob elsewhere cannot be failed by an assertion about what the knob defaults to.
+    if (!std::getenv("FNX_ZB_DRAIN"))
+        check(fnx::seat::drain_on(), "2: a zero boot without FNX_ZB_DRAIN leaves its streamed pages behind");
+    if (!std::getenv("FNX_ZB_DRAIN_FLOOR_MIB"))
+        check(fnx::seat::drain_floor_kib() == 8192 * 1024, "2: the drain's default floor is not 8192 MiB");
+    verdict("t2 the drain runs only where the host is out of room");
+}
+
+// ---------------------------------------------------------------- 3. how wide a cold batch may be
+void t3_the_batch_a_pool_can_afford() {
+    // a pool that has not said its bound leaves the caller's number exactly as it was
+    check(fnx::seat::zb_batch_rows(0, 32) == 32, "3: an unbounded pool changed the batch it used to run");
+    check(fnx::seat::zb_batch_rows(0, 1) == 1, "3: an unbounded pool changed a one-row batch");
+    check(fnx::seat::zb_batch_rows(0, 0) == 0, "3: a caller asking for nothing got a batch");
+    check(fnx::seat::zb_batch_rows(64, -5) == 0, "3: a caller asking for nothing got a batch");
+
+    // a bounded pool: at most a quarter of what every reader of the pool shares, and never less than one row
+    constexpr int kWant = 32;
+    for (std::size_t cap = 1; cap <= 4096; ++cap) {
+        const int b = fnx::seat::zb_batch_rows(cap, kWant);
+        check(b >= 1 && b <= kWant, "3: a batch is out of the range a pool can be asked for");
+        check((std::size_t) b <= cap, "3: a batch is wider than the pool that bounds it");
+        if (cap >= 4) check((std::size_t) b * 4 <= cap, "3: a batch is more than a quarter of the pool's bound");
+    }
+    check(fnx::seat::zb_batch_rows(1, kWant) == 1, "3: a pool one row wide refused to answer one row");
+    check(fnx::seat::zb_batch_rows(3, kWant) == 1, "3: a pool three rows wide refused to answer one row");
+    check(fnx::seat::zb_batch_rows(4, kWant) == 1, "3: a pool four rows wide does not answer a quarter of itself");
+    check(fnx::seat::zb_batch_rows(100, kWant) == 25, "3: a pool 100 rows wide answers other than a quarter");
+    check(fnx::seat::zb_batch_rows(128, kWant) == kWant, "3: a quarter of 128 is not what the batch was capped to");
+    check(fnx::seat::zb_batch_rows(1000, kWant) == kWant, "3: a wide pool grew the batch past the caller's number");
+
+    // the measured pools: a card's bound is FNX_L3_CAP_MIB (4096 MiB) divided by its 48 layers, one bound per layer
+    // (model.cpp's prepare_cold_pools), which the load prints as "85 MiB". Over the model's narrowest and widest
+    // (card, layer) row -- 755,200 B and 1,331,200 B, the byte counts read out of the GGUF tensor table -- that is
+    // 118 rows and 67 rows, and the batch below is what a pass now cuts in one go instead of the 8 rows i_zb1 paid
+    // about 3,000 stream syncs with.
+    const std::size_t kLayerBound = (4096ull << 20) / 48;
+    const std::size_t kRowNarrow = 755200, kRowWide = 1331200;
+    const std::size_t cap_narrow = kLayerBound / kRowNarrow, cap_wide = kLayerBound / kRowWide;
+    check(cap_narrow == 118 && cap_wide == 67,
+          "3: the measured cold pools bound other than 118 / 67 rows of the narrowest / widest layer");
+    check(kLayerBound / (1ull << 20) == 85, "3: the measured pool bound is not what the load prints (85 MiB)");
+    check(fnx::seat::zb_batch_rows(cap_narrow, kWant) == 29, "3: the narrowest layer's pool answers other than 29 rows");
+    check(fnx::seat::zb_batch_rows(cap_wide, kWant) == 16, "3: the widest layer's pool answers other than 16 rows");
+    check((size_t) fnx::seat::zb_batch_rows(cap_wide, kWant) * kRowWide < kLayerBound,
+          "3: the widest layer's batch no longer fits inside the pool's bound");
+    verdict("t3 the batch grows as far as the pool it shares allows");
+}
+
+// ---------------------------------------------------------------- 4. the ranges a run of experts reads
+// a synthetic (card, layer): 5 experts, 128 FF rows a matrix at 7 bytes a row, 6 down rows whose whole-FF width is
+// 4 blocks of 34 bytes; this card owns FF rows [32, 96) and down blocks [1, 3).
+constexpr int kNexp = 5, kFF = 128, kRbGu = 7, kNout = 6, kTiBytes = 34;
+constexpr int kFf0 = 32, kFf1 = 96, kB0 = 1, kB1 = 3;
+constexpr size_t kHalf = (size_t) (kFf1 - kFf0) * kRbGu;
+constexpr size_t kGs = 2 * kHalf;
+constexpr size_t kRbDn = (size_t) (kB1 - kB0) * kTiBytes;
+constexpr size_t kSrcRowDn = (size_t) kFF / 32 * kTiBytes;
+constexpr size_t kSrcMatGu = (size_t) kFF * kRbGu;
+constexpr size_t kSrcMatDn = (size_t) kNout * kSrcRowDn;
+constexpr size_t kDs = (size_t) kNout * kRbDn;
+constexpr size_t kRowBytes = kGs + kDs;
+
+uint8_t pat(size_t i, int salt) { return (uint8_t) ((i * 31u + (size_t) salt * 977u + 7u) & 0xFFu); }
+
+struct Mats {
+    std::vector<uint8_t> g, u, d;
+};
+
+Mats make_mats(int salt) {
+    Mats m;
+    m.g.assign((size_t) kNexp * kSrcMatGu, 0);
+    m.u.assign((size_t) kNexp * kSrcMatGu, 0);
+    m.d.assign((size_t) kNexp * kSrcMatDn, 0);
+    for (size_t i = 0; i < m.g.size(); ++i) m.g[i] = pat(i, salt);
+    for (size_t i = 0; i < m.u.size(); ++i) m.u[i] = pat(i, salt + 1);
+    for (size_t i = 0; i < m.d.size(); ++i) m.d[i] = pat(i, salt + 2);
+    return m;
+}
+
+fnx::expert_fill::RowGeo make_geo(const Mats& m) {
+    fnx::expert_fill::RowGeo rg;
+    rg.g = m.g.data();
+    rg.u = m.u.data();
+    rg.d = m.d.data();
+    rg.src_mat_gu = kSrcMatGu;
+    rg.row_off = (size_t) kFf0 * kRbGu;
+    rg.half = kHalf;
+    rg.gs = kGs;
+    rg.src_mat_dn = kSrcMatDn;
+    rg.src_row_dn = kSrcRowDn;
+    rg.blk_off = (size_t) kB0 * kTiBytes;
+    rg.rb_dn = kRbDn;
+    rg.ds = kDs;
+    rg.n_out = kNout;
+    rg.nexp = kNexp;
+    rg.g_end = m.g.data() + m.g.size();
+    rg.u_end = m.u.data() + m.u.size();
+    rg.d_end = m.d.data() + m.d.size();
+    rg.ok = true;
+    return rg;
+}
+
+void t4_the_ranges_name_the_bytes_a_run_reads() {
+    const Mats m = make_mats(11);
+    const fnx::expert_fill::RowGeo geo = make_geo(m);
+
+    struct Run { long long e0, e1; };
+    const Run runs[] = {{0, 1}, {2, 3}, {1, 4}, {4, 5}, {0, kNexp}, {3, 4}};
+    for (const Run& r : runs) {
+        fnx::expert_fill::Span sp[3];
+        check(fnx::expert_fill::read_spans(geo, r.e0, r.e1, sp) == 3, "4: a run the geometry can answer was refused");
+        // every range stays inside the one mapping it came from: an advise across two mappings would name the gap
+        check(sp[0].p >= m.g.data() && sp[0].p + sp[0].n <= m.g.data() + m.g.size(),
+              "4: gate's range leaves the mapping");
+        check(sp[1].p >= m.u.data() && sp[1].p + sp[1].n <= m.u.data() + m.u.size(), "4: up's range leaves the mapping");
+        check(sp[2].p >= m.d.data() && sp[2].p + sp[2].n <= m.d.data() + m.d.size(), "4: down's range leaves the mapping");
+        check(sp[0].n > 0 && sp[1].n > 0 && sp[2].n > 0, "4: a range of a run that reads bytes is empty");
+
+        // the hull is tight: it starts on the first byte fill_row(e0) reads and ends one past the last of fill_row(e1-1)
+        check(sp[0].p == m.g.data() + (size_t) r.e0 * kSrcMatGu + (size_t) kFf0 * kRbGu,
+              "4: gate's range does not start where the run's first read starts");
+        check(sp[0].p + sp[0].n == m.g.data() + (size_t) (r.e1 - 1) * kSrcMatGu + (size_t) kFf0 * kRbGu + kHalf,
+              "4: gate's range runs past the run's last byte");
+        check(sp[1].p == m.u.data() + (size_t) r.e0 * kSrcMatGu + (size_t) kFf0 * kRbGu,
+              "4: up's range is not gate's range in the up tensor");
+        check(sp[1].n == sp[0].n, "4: up's range is a different width than gate's");
+        check(sp[2].p == m.d.data() + (size_t) r.e0 * kSrcMatDn + (size_t) kB0 * kTiBytes,
+              "4: down's range does not start where the run's first gather starts");
+        check(sp[2].p + sp[2].n ==
+                  m.d.data() + (size_t) (r.e1 - 1) * kSrcMatDn + (size_t) (kNout - 1) * kSrcRowDn + (size_t) kB0 * kTiBytes +
+                      kRbDn,
+              "4: down's range runs past the run's last byte");
+
+        // and the three ranges are enough: every row of the run, rebuilt out of them alone, is fill_row()'s row
+        std::vector<uint8_t> bg(sp[0].p, sp[0].p + sp[0].n), bu(sp[1].p, sp[1].p + sp[1].n),
+            bd(sp[2].p, sp[2].p + sp[2].n);
+        for (long long e = r.e0; e < r.e1; ++e) {
+            std::vector<char> want(kRowBytes, 0), got(kRowBytes, 'x');
+            check(fnx::expert_fill::fill_row(geo, e, want.data()), "4: the run's own fill_row refused");
+            const size_t de = (size_t) (e - r.e0);
+            std::memcpy(got.data(), bg.data() + de * kSrcMatGu, kHalf);
+            std::memcpy(got.data() + kHalf, bu.data() + de * kSrcMatGu, kHalf);
+            for (int row = 0; row < kNout; ++row)
+                std::memcpy(got.data() + kGs + (size_t) row * kRbDn, bd.data() + de * kSrcMatDn + (size_t) row * kSrcRowDn,
+                            kRbDn);
+            check(want == got, "4: a row rebuilt from the three ranges is not the row fill_row answered");
+        }
+    }
+    verdict("t4 the hand-back covers the run's bytes and nothing else");
+}
+
+void t5_a_run_the_geometry_cannot_answer_is_refused_whole() {
+    const Mats m = make_mats(23);
+    fnx::expert_fill::RowGeo geo = make_geo(m);
+    fnx::expert_fill::Span sp[3];
+
+    // an empty or backwards run, and one past the last expert: never shortened silently
+    check(fnx::expert_fill::read_spans(geo, 2, 2, sp) == 0, "4: a run of no experts answered ranges");
+    check(fnx::expert_fill::read_spans(geo, 3, 2, sp) == 0, "4: a backwards run answered ranges");
+    check(fnx::expert_fill::read_spans(geo, 0, kNexp + 1, sp) == 0, "4: a run past the last expert answered ranges");
+    check(fnx::expert_fill::read_spans(geo, 5, 6, sp) == 0, "4: a run starting past the last expert answered ranges");
+    check(fnx::expert_fill::read_spans(geo, -1, 2, sp) == 0, "4: a negative expert answered ranges");
+
+    // a geometry that refused, and a caller with nowhere to put the answer
+    fnx::expert_fill::RowGeo no = make_geo(m);
+    no.ok = false;
+    check(fnx::expert_fill::read_spans(no, 0, 2, sp) == 0, "4: a refused geometry answered ranges");
+    check(fnx::expert_fill::read_spans(geo, 0, 2, nullptr) == 0, "4: no answer buffer was accepted");
+
+    // a mapping one byte short of what the run needs is a refusal, not a shorter answer: the same rule fill_row
+    // follows. "What the run needs" is the last byte the run reads plus one -- not the buffer's end, which is why a
+    // mapping wider than the run may still be trimmed without refusing it.
+    const size_t gu_need = (size_t) (kNexp - 1) * kSrcMatGu + (size_t) kFf0 * kRbGu + kHalf;
+    const size_t dn_need =
+        (size_t) (kNexp - 1) * kSrcMatDn + (size_t) (kNout - 1) * kSrcRowDn + (size_t) kB0 * kTiBytes + kRbDn;
+    check(gu_need < m.g.size() && dn_need < m.d.size(), "4: the synthetic mappings hold no room to trim");
+    fnx::expert_fill::RowGeo short_g = make_geo(m);
+    short_g.g_end = m.g.data() + gu_need - 1;
+    check(fnx::expert_fill::read_spans(short_g, 0, kNexp, sp) == 0, "4: a gate mapping a byte short answered ranges");
+    check(fnx::expert_fill::read_spans(make_geo(m), 0, kNexp, sp) == 3,
+          "4: the same run needs a mapping wider than the one above");
+    check(fnx::expert_fill::read_spans(short_g, 0, kNexp - 1, sp) == 3,
+          "4: a gate mapping a byte short refused a run it still fully covers");
+    fnx::expert_fill::RowGeo short_d = make_geo(m);
+    short_d.d_end = m.d.data() + dn_need - 1;
+    check(fnx::expert_fill::read_spans(short_d, 0, kNexp, sp) == 0, "4: a down mapping a byte short answered ranges");
+    check(fnx::expert_fill::read_spans(short_d, 0, kNexp - 1, sp) == 3,
+          "4: a down mapping a byte short refused a run it still fully covers");
+    fnx::expert_fill::RowGeo short_u = make_geo(m);
+    short_u.u_end = m.u.data() + gu_need - 1;
+    check(fnx::expert_fill::read_spans(short_u, 0, kNexp, sp) == 0, "4: an up mapping a byte short answered ranges");
+    check(fnx::expert_fill::read_spans(short_u, 0, kNexp - 1, sp) == 3,
+          "4: an up mapping a byte short refused a run it still fully covers");
+    for (int i = 0; i < 3; ++i) {
+        fnx::expert_fill::RowGeo gone = make_geo(m);
+        if (i == 0) gone.g = nullptr;
+        if (i == 1) gone.u = nullptr;
+        if (i == 2) gone.d = nullptr;
+        check(fnx::expert_fill::read_spans(gone, 0, kNexp, sp) == 0, "4: a mapping that is not there answered ranges");
+    }
+
+    // where the range arithmetic meets the page arithmetic: the synthetic row above is 1,304 bytes, narrower than a
+    // page, so a hand-back of one synthetic row skips it rather than guessing at a partial page (model.cpp's drain
+    // answers the same way). The measured model's rows are nothing like that -- 755,200 B narrowest, 1,331,200 B
+    // widest -- so a cold layer, which is 512 rows per card, always has whole pages to hand back.
+    std::uintptr_t at = 0;
+    std::size_t len = 0;
+    const std::uintptr_t kMapBase = 0x7f0000000000ull;   // a mapping's first byte is page aligned
+    check(!fnx::seat::inner_pages(kMapBase, kRowBytes, PG, &at, &len),
+          "4: a synthetic row narrower than a page answers a range");
+    for (const size_t row : {(size_t) 755200, (size_t) 1331200}) {
+        check(row > 8 * PG, "4: a measured row is narrower than eight pages");
+        const size_t layer = row * 512;   // one layer, one card: the model's 512 experts, not the synthetic 5 above
+        check(fnx::seat::inner_pages(kMapBase, layer, PG, &at, &len) && at == kMapBase && len == layer,
+              "4: a measured layer's span does not come back as whole pages");
+        check(fnx::seat::inner_pages(kMapBase + 1, layer, PG, &at, &len) && at == kMapBase + PG && len == layer - PG,
+              "4: a measured layer that starts mid-page hands back a page it partly names");
+    }
+    verdict("t5 a run nobody can answer is refused whole, and no range is ever guessed");
+}
+
+// ---------------------------------------------------------------- 5. the idle refill's pending answer
+void t6_the_refill_says_when_it_still_has_seats() {
+    // off: the serve loop keeps the wait it always had, whatever else is true
+    check(!fnx::seat::hydrate_pending(false, false, 4096, 24), "5: a run without a zero boot waits up for a refill");
+    // asked once and unknown: seats exist, so come back for the next quiet boundary sooner
+    check(fnx::seat::hydrate_pending(true, false, 4096, 0), "5: empty seats do not ask for another look");
+    // a tick that seated rows has more of the same order to work through
+    check(fnx::seat::hydrate_pending(true, false, 0, 24), "5: a tick that seated rows does not ask for another look");
+    // done, or nothing left: back to the five seconds
+    check(!fnx::seat::hydrate_pending(true, true, 4096, 24), "5: a refill that said it is done still asks to be woken");
+    check(!fnx::seat::hydrate_pending(true, false, 0, 0), "5: a refill with no seats and no progress still asks to be woken");
+    verdict("t6 the refill wakes the loop only while it has seats to fill");
+}
+
+}  // namespace
+
+int main() {
+    t1_the_pages_an_advise_may_be_told_about();
+    t2_the_pressure_gate();
+    t3_the_batch_a_pool_can_afford();
+    t4_the_ranges_name_the_bytes_a_run_reads();
+    t5_a_run_the_geometry_cannot_answer_is_refused_whole();
+    t6_the_refill_says_when_it_still_has_seats();
+    if (fails) {
+        std::printf("zb_page_drain_test: %d FAIL\n", fails);
+        return 1;
+    }
+    std::printf("zb_page_drain_test: all cases ok\n");
+    return 0;
+}

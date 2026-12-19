@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -2528,6 +2529,106 @@ void Model::prepare_cold_pools() {
                      "fnx: card %d: %d of %d layers can cut a cold expert of %d MiB from the file; their rows land in "
                      "page-locked pools of %s each, %s at a time, on the first ask\n",
                      c.dev, answered, NL, row_mib, size_text((double) cap).c_str(), size_text((double) chunk).c_str());
+    }
+}
+
+// ---------------------------------------------------------------- FNX_ZB_DRAIN: the pages a cold read leaves behind
+//
+// A zero boot has no page-locked expert originals, so every cold row is cut out of the model's own mapping (src/
+// zero_boot.hpp). On the measured model that mapping is 46.84 GiB, and a pass that fires experts it has not fired
+// before reads GiB of it -- pages the host then keeps, because keeping them is what a page cache does. i_zb1 is what
+// that costs on a 64 GiB box: one 12,831-token prompt left 6.51 GiB of the run in swap and took 469,242 major faults
+// doing it, because the pages it filled were the pages the kernel chose to evict the engine's own 27.5 GiB token
+// table from. The two answers are the run's own MemAvailable and a floor: over the floor the pages stay (a warm re-read
+// is worth what a normal boot's warm read was always worth), under it a streamed layer hands exactly the pages it just
+// touched back -- this process's page tables first, then the cache behind them, in the order the load's own drop uses
+// (src/model.cpp's gguf page drop). Nothing is handed back that the span did not touch, and the mapping is read-only,
+// so the worst a hand-back can cost a neighbour is a page fault that reads the same bytes back off the same file.
+bool Model::zb_drain_wanted(long long* avail_kib) const {
+    if (!fnx::seat::drain_on()) return false;
+    const long long floor_kib = fnx::seat::drain_floor_kib();
+    if (floor_kib <= 0) return false;
+    // The pass asks this once a layer, and the file is a syscall and a parse: keep the answer for a quarter of a
+    // second. The steady clock, so a host that moves its wall clock cannot freeze the answer in place.
+    static std::atomic<long long> s_at_ns{0};
+    static std::atomic<long long> s_avail{-1};
+    const long long now = (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+    long long avail = s_avail.load(std::memory_order_relaxed);
+    if (now - s_at_ns.load(std::memory_order_relaxed) > 250000000LL) {
+        std::ifstream f("/proc/meminfo");
+        std::string line;
+        long long read_avail = -1;
+        while (std::getline(f, line)) {
+            if (line.rfind("MemAvailable:", 0) != 0) continue;
+            read_avail = fnx::seat::mem_avail_kib(line.c_str());
+            break;
+        }
+        avail = read_avail;
+        s_avail.store(avail, std::memory_order_relaxed);
+        s_at_ns.store(now, std::memory_order_relaxed);
+    }
+    if (avail_kib) *avail_kib = avail;
+    return fnx::seat::want_drain(avail, floor_kib);
+}
+
+void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
+    if (!spans || n <= 0) return;
+    constexpr std::size_t PG = 4096;
+    std::size_t handed = 0;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* p = spans[i].p;
+        std::size_t bytes = spans[i].n;
+        if (!p || bytes < PG) continue;
+        // which shard of the model's own file this span lives in; one that lives in none is left alone
+        int shard = -1;
+        for (int s = 0; s < g.shards(); ++s) {
+            const uint8_t* base = g.shard_base(s);
+            if (!base) continue;
+            if (p >= base && p < base + g.shard_size(s)) {
+                shard = s;
+                break;
+            }
+        }
+        if (shard < 0) continue;
+        const uint8_t* base = g.shard_base(shard);
+        if (bytes > (std::size_t) ((base + g.shard_size(shard)) - p)) bytes = (std::size_t) ((base + g.shard_size(shard)) - p);
+        std::uintptr_t at = 0;
+        std::size_t len = 0;
+        if (!fnx::seat::inner_pages((std::uintptr_t) p, bytes, PG, &at, &len)) continue;   // no whole page inside
+        advise_inner_pages((const char*) p, bytes, MADV_DONTNEED);
+        // A mapping starts at its file's first byte, so the page-aligned pointer range is the page-aligned file range.
+        // Handing back that range, and not the range rounded down from the span's first byte, is what keeps a page
+        // another tensor's start lives on in the cache.
+        const off_t fo = (off_t) (at - (std::uintptr_t) base);
+        int fd = ::open(g.shard_path(shard).c_str(), O_RDONLY);
+        if (fd >= 0) {
+            ::posix_fadvise(fd, fo, (off_t) len, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+        handed += len;
+    }
+    if (!handed) return;
+    // One line the first time, then one every 16 GiB: a pass asks per layer, and a pass that streams 47 layers per
+    // chunk of tokens would otherwise drown the log in the very thing it is doing.
+    static std::atomic<unsigned long long> s_total{0};
+    static bool said = false;
+    constexpr unsigned long long LOG_EVERY = 16ull << 30;
+    const unsigned long long before = s_total.load(std::memory_order_relaxed);
+    const unsigned long long total = before + (unsigned long long) handed;
+    s_total.store(total, std::memory_order_relaxed);
+    if (!said || total / LOG_EVERY > before / LOG_EVERY) {
+        said = true;
+        long long avail = -1;
+        zb_drain_wanted(&avail);   // the cached answer: printing a line costs no second read
+        char freeb[64];
+        if (avail >= 0)
+            std::snprintf(freeb, sizeof freeb, "%s free", size_text((double) avail * 1024.0).c_str());
+        else
+            std::snprintf(freeb, sizeof freeb, "MemAvailable not reported");
+        std::fprintf(stderr, "fnx: zero boot: streamed expert pages handed back: %s in all (%s this layer), %s under the"
+                             " drain's floor (FNX_ZB_DRAIN_FLOOR_MIB)\n",
+                     size_text((double) total).c_str(), size_text((double) handed).c_str(), freeb);
     }
 }
 
