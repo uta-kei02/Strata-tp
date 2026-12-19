@@ -1,0 +1,316 @@
+# Step 1 設計書：統一 128 MiB バンク制御による 5 層モデル分解
+
+ブランチ `feat/step1-unified-128m-banks`（Phase 0 凍結点 `00cb89e86` から分岐）。
+本書は **設計のみ**（C++/CUDA の編集・ビルドなし）。出荷配置 `engine/strata-split-2-sm75`
+の MD5 は `ece65b410c61389b9ebd60f27138be17` のまま不変を前提とする。
+
+## 0. 前提（確定済み 5 層）
+
+| 層 | 実体 | 本設計での役割 |
+| --- | --- | --- |
+| L1 | RTX 2080 Ti x2 / NVLink | 母艦ホット帯＋L2 から帰化（汎化）した常駐器官。Decode ホットパス無劣化（~80 tok/s 維持） |
+| L2 | RTX 5070 12 GB / PCIe 5.0 | **統一 128 MiB バンク・アリーナ**（母艦 L2・母艦コールド実行・他 LLM・Illustrious コア・音声・教師・蒸留の混在空間） |
+| L3 | Host RAM 56 GiB 実用枠 | 共通ステージング＆高速退避（`cold_pool`、通過済みページは即 `drain`、`VmSwap ≈ 0` を全モデルへ適用） |
+| L4 | NVMe ~6.4 GB/s | 現役 GGUF（母艦・常用他 LLM）＋**128 MiB 分解済みバンク資産**（Illustrious コア・音声・蒸留成果物） |
+| L5 | HDD | コールド保管 GGUF・未分解原本・滅多に呼ばない教師原本・過去世代スナップショット |
+
+56 GiB 実用枠の根拠：`out/logs/boottrace/m_zb1/launcher.log` の `[guard] RAM: MemTotal=61.52 GiB … cap 56 GiB`。
+
+Phase 0 までの実測地点（`out/logs/boottrace/m_zb0` / `m_zb1`、同一バイナリ）：
+
+- 起動 27.5 s（`m_zb1/strata-tp.log:146`）、`l2: banks: reserve` 計 **8.1 ms**（`m_zb1:73`）
+- L2 アリーナ **5.25 GiB = 128 MiB x 42 バンク**（`m_zb1:79`、空き 9.55 / 予約 2.00 / cap 7.55、slots 1160 MiB x2）
+- 実測帯域：**pageable probe 15.06 GB/s / D2H 42.41 GB/s**（`m_zb1:79`）。H2D pinned は同起動で experts 0 のため 0.00 表記 → **要実測**
+- 背景充填：L1 24,460 席で満杯（`m_zb1:342`）、L2 は 2,624 席 / 5.19 GiB で **空きバンク 0**（`m_zb1:263`）、以後 promote を待つ（`m_zb1:265`）
+- Decode：通常起動 80.1 tok/s（`m_zb0:159`）に対しゼロブート充填後 33.5 tok/s（`m_zb1:364`）。`CPU Hybrid TP` は 32,768 行/card を今もファイル直読（`m_zb1:362-363`）、`l2pf` は 19.32 GiB/pass（`m_zb1:356`）
+
+→ Step 1 の存在理由はこの残ギャップ（L2 が満杯なのにファイル直読が消えない）である。
+
+## 1. 現行 128 MiB バンク機構と `xmoe_rw` の棚卸し
+
+### 1.1 VA 不動アーキテクチャ（CUDA Graph 非破壊の根拠）
+
+- 1 本の予約 VA をバンクに切り、バンク単位で `cuMemUnmap` + `cuMemRelease` して物理だけ返す。VA は動かさないためアリーナポインタも `l2_dec` のデバイス側ポインタも不動 → **Decode の CUDA Graph は再構築しない**（`engine/src/split/src/l2_banks.cu:1-40`）
+- L4 方針は冒頭に明文化済み：**clean drop ＋ demand load、スピンファイルなし、anonymous swap に決して預けない**（`l2_banks.cu:11-16`）
+- `FNX_L2_BANK_MIB=0`（既定）なら本ファイルは何もしない（`l2_banks.cu:15`）。最小アリーナ 2048 MiB（`l2_banks.cu:61`）
+- ドライバ呼び出し：`cuMemAddressReserve` `l2_banks.cu:158`、`cuMemUnmap` `:166`、`cuMemCreate` `:176`、`cuMemMap` `:177`、`cuMemSetAccess` `:186`（代替実装 `:196-235`）
+- `reserve()` `l2_banks.cu:1099-1183`：`want_mib()` の要求から `logical = ask / bank * bank`、`bank % granule == 0` を要求（`:1140`）、`make_banks()`（`:1165`）、バンク別 map（`:1166-1171`）、台帳と park 表の公開（`:1180-1181`）。バンク化が組めない場合は 1 行出して素の `cudaMalloc` へ退避（`:1129-1136`）
+- 実測：VA 予約 0.2 ms／全バンク create+map+access 2.6 ms（`m_zb1:70-71`）。**→ バンクの map/unmap 自体は起動コストとして無視可能。統一マネージャの追加 map/unmap も同じ桁で済む**（unmap 側の実測は 要実測）
+
+### 1.2 バンク選定ロジック（拡張の中心点）
+
+- `struct Bank {id, off, bytes, resident}` `engine/src/split/src/l2_bank_pick.hpp:33`、`make_banks()` `:42`、`banks_of()` `:57`
+- 冷たさ = アリーナオフセット：`cold[i] = (double) c.at[i]`（`l2_banks.cu:1286`）、選定は `pick_banks()`（`l2_bank_pick.hpp:92`、呼出 `l2_banks.cu:1392`）。1 バンクの key は **そのバンクを跨ぐ行のうち最も熱い行**（`:105-108`）、L3 で答えられない行が跨るバンクは `-inf`（`:109`）、未踏バンクは `+inf` で最優先、`stable_sort` 降順・同値は低アドレス（`:115-119`）
+- 空席探索 `free_seats()` `l2_bank_pick.hpp:300`（first-fit 低アドレス順）、`seat_fits()` `:339`、`seat_is_claimed()` `:346`、`park_is_stale()` `:358`
+- 1 行の回答先を決める純関数 `RowHome` / `row_home()` `l2_bank_pick.hpp:379 / :381`、`may_deref_gpu()` `:394`
+- **拡張点**：`pick_banks()` は CUDA を知らない純ヘッダ。ここに「クラス階層」を追加引数で渡すだけで Desk テスト可能（Gate A がそのまま使える）
+
+### 1.3 `demote` / `promote` / 充填の制約
+
+- `demote()` `l2_banks.cu:1231`：要求量は `release_mib` または `target_free_mib - free_before`（`:1259`）。行を 2 系統で価格付け（`price_rows()` `:1312`、ファイルレーン周回 `:1379`、`FNX_L2_DEMOTE_ALLOW_FILE` 既定 1 = L4 レーン `:233-237`）。退避ブロックは **`std::malloc` の pageable**（`:1477`）、D2H（`:1509`）。拒否 1 行は `:1430-1433` と `:1658-1660`
+- `promote()` `l2_banks.cu:1676`：bank 0 = 最も熱い地面。部分復元は **小さい id から順**（`:1713-1726`）、`empty_slots` モード（`:1789`）、充填は `fill_row()`（`:1836`）
+- `refill_parked()` `l2_banks.cu:1908`（呼出は `l2_offload.cu:2065` と `:4241`）
+- ロック順序は常に **lease → table、table → lease は無し**（`l2_banks.cu:1235`、`promote()` 冒頭コメント `:1679-1683`）。リース状態は `l2_banks.cu:584` 前後に「1 リースが全状態／demote と promote は重複しない」と明記
+- `clamp_demote_room()` `l2_banks.cu:716-728`、`Ctx::demote_room` `l2_offload.hpp:320`
+- **park は pageable Scratch**（`l2_banks.cu:692` コメント、`struct Parked` `l2_park_release.hpp:79`、`LetGoRing` `:90`）。実測 pageable probe 15.06 GB/s（`m_zb1:79`）＝ **退避が pinned より約 2.8 倍遅い**（同ログの D2H 42.41 GB/s と比較。H2D pinned は 要実測）
+- 台帳は原子的公開：`publish_ledger()` `l2_banks.cu:638`、`any_down()` `:990`、`parked_bits()` `:1013`、`span_live()` `:1023`、`mask_unmapped()` `:1038`。`BANK_WORDS = 4`（`l2_banks.cu:577`、`PARK_WORDS` `:581`、超幅時は `ledger_wide` `:617` で保守側へ倒す）は 256 バンクまで表現可能 → **現行 42 バンクは余裕がある**
+
+### 1.4 `idle_fill`（ゼロブート背景充填）と充填順序
+
+- エントリ `l2_offload.cu:4262`、発火条件 `zero_boot() && FNX_ZERO_BOOT_HYDRATE != 0`（`:4263`）、armed 1 行（`:4271`）
+- **静止ゲート**：`banks_lease_mu` で排他 → `banks_lease > 0` なら 0 → `dec::quiescent() && dec::host_idle()`（`l2_offload.cu:4283-4289`）。待たない、次の境界で再試行
+- バンク幅は `banks::want_mib()`（`:4290-4291`）、層別のファイル形状ゲート（`:4295-4310`、`cold_pool` の形状由来は `src/model.cpp:2501-2523`）
+- L1 担当行の確定 `mark_l1_owned()`（呼出 `l2_offload.cu:4353`、実装 `l2_fill_order.hpp:98`）、走査カーソル `high_water()`（`:4366` / 実装 `:68`）、候補スキップ（`:4377`）、`first_seat()`（`:4391` / 実装 `:41`）、カード毎 fill（`:4405`）、H2D（`:4420`）
+- 充填順序の設計思想：**熱い行をオフセット 0 側へ積むので、demote は末尾（冷たい）バンクから返せる**（`l2_fill_order.hpp:1-19`）
+- `held_by_every_card()`（`l2_fill_order.hpp:121`）は `l2_pf.cu:979` が使い、全カード L1 着席済みを `l2_pf` の読込対象から外している
+
+### 1.5 L3 / ページ drain の現行
+
+- `engine/src/split/src/l3_pool.hpp:1-25`：起動では何も置かない／上限だけ宣言し small chunk を遅延 map／1 行 1 builder／release-acquire で公開／`ensure()` は参照を pinned し `release()` まで消さない
+- `enum {OK=0, BUILDING=1, REFUSED=2}` `l3_pool.hpp:42-45`、`Source` `:52`、`Pool(...)` `:95`、`ensure(expert, out, wait=false, built=nullptr)` `:120`
+- GGUF 行読込の唯一実装：`expert_fill.hpp` `RowGeo` `:35` / `row_geometry()` `:88` / `fill_row()` `:142`。**転送後に返却すべき 3 スパン**を導く `struct Span` / `read_spans()` `:177 / :182`、`touch_row()` `:210`
+- drain 呼出箇所は 3 箇所のみ・すべてゼロブート限定：`engine.cu:1626-1637`（背景充填）、`prefill.cu:1998-2011`、`l2_pf.cu:1361-1370`。実装 `model.cpp:2641`（`zb_drain_wanted`）/ `:2689`（`zb_drain_spans`）/ `:2738`（進捗 1 行）
+- 既定値（`zero_boot.hpp`）：`FNX_ZERO_BOOT` `:49`、`FNX_L3_CAP_MIB` 4096/card `:196-203`、`FNX_ZERO_BOOT_WARM_TOKENS` 64 `:226`、`FNX_PROMPT_TAIL_MIN` `:269-276`、`FNX_ZB_DRAIN` 1 `:432`、`FNX_ZB_DRAIN_FLOOR_MIB` 4096 `:443`、`FNX_ZB_SWAP_FLOOR_MIB` 0 `:460`、`FNX_ZB_CUT_THREADS` 8 `:469`
+
+### 1.6 外部から見える単位（ここが問題の入口）
+
+- `POST /v1/l2/demote` / `POST /v1/l2/promote` / `GET /v1/l2/status`：`terminal/serve/server.py:5769 / :5776 / :5745`、promote の `mode=empty` 説明は `:8203` と `:8937`
+- CLI 側：`engine/src/split/tools/sfnx.cpp:1318`（demote）/ `:1330`（promote）、表示は `:131` / `:162`
+- **要求単位が「MiB をまとめて」である**ため、外部ジョブは 1 回の demote で N バンクを一括借用する（`images.py:2611` の既定 `target_free_mib: 4000` ＝ 128 MiB 換算で 32 バンク相当。合成実行は常にこの政を強制する：`images.py:1449`）
+
+### 1.7 `xmoe_rw` 側（別リポジトリ `main` @ `2e852d3`、読み取りのみ）
+
+- `src/xmoe_rw/l4_policy.py:1-24`：**統合 L4（NVMe）需要ロード＋クリーンドロップ方針**。`L4SourceRef`（`:188`）は file / format / 絶対 payload offset / byte count / dtype。`dirty=False`（不変重み：母艦 MoE・SDXL UNet/VAE 等）なら clean drop、`dirty=True`（RW 差分・bridge・LoRA）なら clean drop 拒否（`CleanDropRefusedError` `:136`、`clean_droppable()` `:379-380`、`dirty` `:359`）。`MADV_DONTNEED = 4`（`:48`）、書式 `L4Format` `:78`、役割 `L4Role` `:103`、パス・ノブ `${NAME}` マスク `PATH_KNOB_ENV` `:46`
+- `src/xmoe_rw/league.py:38-46`：`Tier` は **J1/J2/J3/JFL の 4 段のみ**（JFL = NVMe = 本設計の L4）。→ **L5（HDD）という階層がまだ存在しない＝拡張点**。`colder()` `:48`、`TierAffinity` `:84`、`max_tier` `:94`（`:101` で比較）
+- `src/xmoe_rw/slot_abi.py:17-21`：`SourceFamily` = `qwen` / `gpt_oss` / `dense` / `sdxl_core`（＋`unknown`）。1 guest = 1 slot（`SlotKind` `:35`）＝ **バンクロード種別タグの先行実装**
+- `src/xmoe_rw/header_catalog.py`：ヘッダのみの目録（`:13`）、`build_catalog()` `:387`、**`size + mtime` が動いたファイルだけ再読**（`:399-400`、`:422`）＝ L4/L5 カタログのそのままの先行実装
+- `src/xmoe_rw/l2_fork_pool.py:1-31`：5070 上 prefill で発火した行を **fork** し、推論キャッシュの外にある永続 RW プールで `forked → maturing → gated_active` を歩ませる。台帳は `pool_manifest.json` / `fork_keys.safetensors` / `fork_<id>.safetensors` の 3 点、`l1_promoted=True` で母艦へ返した後もホスト行の eviction はしない。**L2→L1 汎化の既存の受け皿**（クラスは `L2ForkPool` `:521`、`ForkRecord` `:422`）
+- `src/xmoe_rw/cold_clone_rw.py`：`ColdExpertCloneBank` `:436`（コールド `(layer, expert)` の書ける BF16/FP16 双子）、`slots_for()` `:566`、**1 バンクを 1 枚の `.safetensors`** にまとめる（`R_STATE_FILENAME` `:68`、書出し `:900`）
+- `src/xmoe_rw/workers/jit_image_worker.py:1241`：章サイクルの前に `release_card()`（import `:89`）＝カード返却の既存口
+
+### 1.8 「14〜26 バンク一括借用」の真因（構造的）
+
+1. **見積もりが「1 塊の resident VRAM」である**
+   - `jit_synthesis.py:128` `PHASE_A_BUDGET_GIB = 2.8`（`clip_teacher.py:8` に「phase A の ~2.8 GiB budget」と明記）→ 128 MiB 換算で **22.4 バンク**
+   - `distill_synth.py:953` `estimate_vram_mib()` は 重み + optimizer state（倍率既定 4.0 `:229`）+ activation（1 行あたり plane 10.0 `:245`、pass 2 回 `:236`）+ CUDA context 320 MiB（`:241`）+ fragment margin 10%（`:235`）を **合計 1 塊**で出す
+2. **要求量がバンクリースに直結する**
+   - `jit_synthesis.py:4115` `plan_bg_room_mib()`：`target = estimated * factor + margin`（`BG_ROOM_CAP_RATIO = 0.90` `:4043`、`BG_ROOM_SAFETY_CEIL = 4.0` `:4047` → `:4169`）、`sheet = bank_mib`（`:4188`）、**`k_demote = ceil(shortfall / sheet)`**（`:4207-4208`）、`k_park` / `k_clean` 分割は RAM floor（`:4058` → `:4193`）と pinned floor（`:4194-4196`）で決める（`:4214-4219`）。上限 `BG_STRAND_CAP_DEFAULT_MIB = 3200.0`（`:4053` → `:4197`）＝ **25 バンク**
+   - 要求は 1 発：`jit_synthesis.py:8568` `llm_client.l2_demote(base, target_free_mib=…, all=False)` → `llm_client.py:512`（`L2_DEMOTE_PATH = "/v1/l2/demote"` `:477`）→ エンジン `l2_banks.cu:1231` が **最も冷たい N バンクを 1 リースで一括**退避
+3. **スライディングウィンドウが存在しない**：エンジンの unmap 単位はバンク 1 枚だが、「この 2 枚だけ、この計算の間だけ、終わったら戻す」という API がない。よって借用中は 22〜32 枚が丸ごと消える
+4. **受け皿が満杯であることが被害を増幅**：`m_zb1:263` で L2 アリーナは 0 free bank。よって外部の 2.8 GiB 要求は 42 枚中 22 枚＝**L2 エキスパートアリーナの 52%** を母艦行ごと奪い、promote `mode=empty`（`server.py:8203`）後は `refill_parked()`（`l2_banks.cu:1908`）で L3/GGUF から埋め直しになる（PCIe 再転送コスト＝**要実測**）
+
+## 2. 統一 128 MiB バンク・マネージャ設計
+
+### 2.1 バンク種別タグと所有権
+
+`Bank`（`l2_bank_pick.hpp:33`）は POD のまま保ち、**別置のホスト側台帳**で class / owner / generation を持つ（`l2_banks.cu` の `G&` に追加、`BANK_WORDS` の 256 バンク枠内＝42 バンクで余裕）。
+
+| class | 内容 | 既定定員 | 追い出し順序 | 更新 |
+| --- | --- | --- | --- | --- |
+| `L2_HOT` | 母艦の L2 定常ホット帯（`m.score` 上位、充填済み） | 充填結果次第 | 最後（`all` 要求でのみ） | 読み取り可・書換不可 |
+| `L2_COLD` | 母艦コールド expert の L2 常駐（溢れ帯） | 充填結果次第 | 4 番目（**高オフセット端から**） | 同上 |
+| `COLD_STREAM` | Prefill ストリーミング slot（`l2_pf` の env 領域） | `stage_envelope()` 決定（`l2_offload.cu:2697`） | 3 番目（層完了直後に解放可） | 通過後は無価値 |
+| `DISTILL_RW` | 蒸留 RW / fork / cold clone | ≤ 4 バンク | 2 番目（dirty なら clean drop 不可） | 書換あり |
+| `TEACHER_RO` | CLIP 教師 | ≤ 2 バンク | 1 番目（通過済み） | 読み取りのみ |
+| `IMG_CORE_RO` | Illustrious UNet / VAE コア | ≤ 2 バンク | 1 番目（通過済み） | 読み取りのみ |
+| `AUDIO_CORE_RO` | 音声モデル | ≤ 2 バンク | 1 番目（通過済み） | 読み取りのみ |
+
+- `owner = {class, job_id, generation}`。**generation** は現行 park の stale 判定（`park_is_stale()` `l2_bank_pick.hpp:358`）と同じ考え方で行い、取り違え promote を防ぐ
+- 空席（ゼロブート由来の `owner == -1`、Commit 7 系）は class `FREE` 扱いで**最優先上書き対象**（Phase 0 の空席設計と同一の規則）
+- 外部ジョブは class を**宣言できるが上書きできない**。宣言できない class は `L2_COLD` として扱い、追い出し順序で最後に来る（安全側）
+
+### 2.2 台帳の公開順序
+
+- class 変更は **必ずリースの下で**行う（`l2_banks.cu:584`「1 リースが全状態」、順序 `:1235` / `:1679-1683`）。リース外で読む `status()`（`:1063-1097`）は原子的読み取り専用
+- 行の回答先は `row_home()`（`l2_bank_pick.hpp:381`）が既存の 5 値（`Slot / Tier / Stage / InPlace / None`）で決める。**外部ペイロードが占うバンクは、そのバンク上の母艦行について `InPlace` を返してはならない** → `span_live()`（`l2_banks.cu:1023`）／`mask_unmapped()`（`:1038`）が「外部占有＝母艦行には live でない」と正しく答えることが必須条件
+- 新規の原子的 ledger は作らず、既存の up / parked ビットに class を**マッピングし直す**（追加 bitfield は `l2::banks` の内部だけで公開形を変えない）
+
+### 2.3 追い出し順序（`pick_banks()` の拡張）
+
+`l2_bank_pick.hpp:92` に比較要素を 1 組追加する（純ヘッダなので Desk テストで全順路を網羅できる）：
+
+```
+order_key(bank) = (
+  1. passed_through(class) && class in {TEACHER_RO, IMG_CORE_RO, DISTILL_RW} ? 0 : 1,   // 通過済み外部が最前
+  2. class_evict_rank(class),                      // FREE < 外部 RO < DISTILL_RW < COLD_STREAM < L2_COLD < L2_HOT
+  3. 逆向き bank id                                // L2_COLD は高オフセット端から（1.2 の既存規則と一致）
+  4. 既存の warmest-row key                        // 同格のときの tie-break（:105-119）
+)
+```
+
+- 既存の `-inf`（答えのない行が跨るバンク、`:109`）は **1 より前**に置く（退避しても答えが無く、母艦行を壊すだけなので最優先で避ける現状維持）
+- `all=true`（promote/demote の `all`）のときは `L2_HOT` も対象に入れる（`sfnx.cpp:1318` の `all` 引数と互換）
+- OFF 時（`FNX_L2_BANK_CLASS=0`）はクラス行列を渡さない分岐を保ち、**key は従来と 1 ビット違わない**
+
+### 2.4 スライディングウィンドウ制御仕様
+
+外部ペイロード（教師 / Illustrious / 音声 / 蒸留）は「アリーナの一部を借りる」のではなく、**ストリームしている 1〜2 バンクだけを一時的に占う**：
+
+```
+window = banks::window_open(cls, need_banks, job_id, why)   // need_banks <= FNX_L2_WINDOW_BANKS（既定 2）
+  └ 台帳が空席 or 通過済み外部を拾えなければ、追い出し順序（2.3）で L2_COLD 高オフセット端から退避
+     退避した各母艦行は 2.5 の退避メタブックへ記録（unmap の前に公開）
+map(bank) → pread/payload → compute(slice) → unmap(bank)   // slice の計算が終わった瞬間に unmap
+banks::window_close(window)                                 // lease を離す。promote は呼ばない
+```
+
+- **同一 lease の中で完結させる**（`l2_banks.cu:584` の前提を壊さない）。外部ジョブは HTTP の `demote`/`promote` を**呼ばない**。Phase 0 の静止ゲート（`l2_offload.cu:4283-4289`）がすでに「リース中有の background fill 回避」を保証している
+- `cuMemMap` / `cuMemUnmap` のコストは create+map+access で 2.6 ms（42 バンク分、`m_zb1:71`）＝ 1 枚あたり 0.1 ms 未満（unmap 側は 要実測）。よって **1 slice 1 回の map/unmap は律速にならない**
+- VA は動かさない（1.1）ので、外部ジョブ側のデバイスポインタは `arena + bank * 128 MiB` で不動。**Graph を使う外部ワーカー（SDXL 側）でも再キャプチャ不要**（SDXL ワーカーが Graph を使うかは 要実測）
+- 上限 `FNX_L2_FOREIGN_MAX_BANKS`（既定 4）を超えて map できない。超過要求は拒否でなく **窓を絞って受け、残りは次 slice へ回す**
+- 追い出された `L2_COLD` 行は、promote されるまで `l3_pool`（`l3_pool.hpp:120`）または GGUF `fill_row()`（`l2_banks.cu:351`）で答える（Phase 0 の clean-drop 規律のまま）
+
+### 2.5 退避メタブック（evacuation book）と即時バースト復元
+
+**現状の損失**：退避ブロックが `std::malloc` の pageable（`l2_banks.cu:1477`、コメント `:692`、`Parked` `l2_park_release.hpp:79`）。実測 pageable probe 15.06 GB/s（`m_zb1:79`）で、pinned D2H 42.41 GB/s と比較して約 1/2.8。 pageable 退避は RAM も圧迫する（56 GiB 枠）。
+
+**設計**：退避そのものを RAM に写さず、**行の居所を記録するだけ**の本を持つ。
+
+```
+struct EvacEntry {                 // 1 行 1 件、unmap の前に公開（release）、promote 側は acquire
+  int row_id;                      // layer * NEXP + expert（既存の行番号体系）
+  size_t arena_off, bytes;         // 元居た場所（bank_of()/bank_start(): l2_fill_order.hpp:62-63）
+  uint64_t generation, crc64;
+  Home home;                       // L3_CHUNK | GGUF_SPAN | PARK_BLOCK | NONE
+  int l3_chunk_id;                 // L3_CHUNK のとき：l3_pool の chunk（l3_pool.hpp:95-104）
+  Span gguf[3];                    // GGUF_SPAN のとき：expert_fill::read_spans()（expert_fill.hpp:182）
+};
+```
+
+- **L3_CHUNK**：Phase 0 の `cold_pool` にすでに pinned にある行は、写しを作らず chunk id だけ記録する → 復元は **chunk 単位 1 本の H2D**（行あたり呼び出しをやめる）
+- **GGUF_SPAN**：pinned に無い行は 3 スパン（`read_spans()`）で GGUF を指す。復元は pread + 量子化（`fill_row()` の既存手順、`expert_fill.hpp:142`）
+- **PARK_BLOCK**：既存 pageable 退避は互換のため残すが、**新しい退避では使わない**（`FNX_L2_PARK_PAGEABLE=1` で従来動作に戻せる）
+- 復元バースト：promote（`l2_banks.cu:1676`）と `refill_parked()`（`:1908`）に「**本に載っている行だけ、home 別に束ねて返す**」モードを追加。期待効果は pinned H2D 実測（要実測）で確定させる。5.19 GiB 満杯アリーナ（`m_zb1:263`）の一括復元が現状どれだけ遅いかも **要実測**
+
+### 2.6 新規ノブ（すべて既定 OFF）
+
+`FNX_L2_BANK_CLASS=0`（総スイッチ）、`FNX_L2_WINDOW_BANKS=2`、`FNX_L2_FOREIGN_MAX_BANKS=4`、`FNX_L2_BOOK=0`、`FNX_L2_PARK_PAGEABLE=1`。OFF 時は `pick_banks()` にクラス行列を渡さない分岐を通し、**API・ログ・テーブル NULL 集合・ドライバ呼び出し順は現行と完全一致**を Gate A/B で確認する。
+
+## 3. モデル分解フォーマットと L4/L5 混在カタログ
+
+### 3.1 バンク資産のファイル契約（128 MiB 不変が生命線）
+
+```
+<asset>.bank128        # ちょうど 128 MiB。ペイロードのみ（ヘッダを内包しない）
+<asset>.bank128.idx    # 小メタ 1 枚（JSON）。ペイロードと同一ディレクトリ
+<asset>.manifest       # モデル単位の台帳（3.2）
+```
+
+- **ヘッダを 128 MiB の中に食わせない**。`bank_of()` / `bank_start()`（`l2_fill_order.hpp:62-63`）とアリーナオフセット算術を 1 文字も変えないため（`bank % granule == 0` 検査 `l2_banks.cu:1140` も自動的に成立）。5070 の granule 実値は 要実測
+- 1 行は **バンを跨がない**（`row_geometry()` `expert_fill.hpp:88` の `row_bytes` で決まる）。跨ぐ場合は行表で 2 片に分けて記録する（現行 GGUF 直読は 1 行 = 3 スパンなので、跨ぎ支持は分解ツール側の仕事）
+- `.idx` の必須項目：`magic FNBX` / `version` / `bank_bytes=134217728` / `payload_class`（2.1 の 7 種）/ `format_tag`（下表）/ `family`（`slot_abi.py:17-21` と同語彙）/ `model_id` / `bank_index` / `rows[{row_id, off_in_bank, bytes, dtype, quant, crc64}]` / `source{file_format, path_knob, payload_off, payload_bytes, dtype, size, mtime}` / `dirty` / `tier_hint=nvme|hdd` / `payload_crc64` / `delta{kind, base_digest, rank, chan_mask_off, plane_index}` / `idx_crc64`
+- `source` は `l4_policy.py:188` の `L4SourceRef` と同型（file / format / 絶対 payload offset / byte count / dtype）。`path_knob` は `${NAME}` マスク（`l4_policy.py:46`）を使って個人の絶対パスを台帳に残さない
+- `dirty=true` の資産は **clean drop 不可**（`l4_policy.py:379-380`）→ L2 から外すとき必ず L3 に保持し、`iface.safetensors` へ flush してから捨てる
+
+`format_tag` の語彙（未知の値は**読み込み拒否を 1 行で出す**。推測しない）：
+
+`GGUF_ROW` / `SAFETENSORS_TENSOR` / `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE` / `AUDIO_FRAME` / `RESERVED_80..`
+
+### 3.2 L4/L5 統一マニフェスト
+
+```
+{
+  "model_id", "family", "quant", "arch_note",
+  "assets": [{"path_knob", "idx_knob", "tier_hint": "nvme"|"hdd", "payload_class",
+              "size", "mtime_ns", "payload_crc64", "resident_default": bool}],
+  "tiers": {"nvme": {"path_knob"}, "hdd": {"path_knob"}},
+  "split": {"bank_bytes": 134217728, "rows_per_bank_max": N, "generated_at", "tool_version"}
+}
+```
+
+- 目録の無効化は `header_catalog` の規則をそのまま使う：**`size + mtime` が動いたファイルだけ再読**（`header_catalog.py:13, :399-400, :422`、`build_catalog()` `:387`）。アセット数が増えても stat 1 回/枚で済む
+- 母艦 GGUF も同一マニフェストに「`payload_class = GGUF_ROW`、`tier_hint = nvme`、`resident_default = true`」の 1 エントリとして乗せる。これで**GGUF 直読と分解バンクが同じ目録上の同格になる**
+
+### 3.3 L5（HDD）導入とホットパス境界条件
+
+- `league.py:38-46` の `Tier` に **`JHL`（HDD）を JFL の下（rank 5）**として追加し、`colder()` / `hotter()`（`:48-56`）の順に組み込む。既存の `TierAffinity.max_tier`（`:94`、比較 `:101`）で「レンダリングブロックは JFL まで」等の事実を宣言しているため、**HDD を上限に含む guest を 0 個に保つことが HDD シーク回避の第一の防御**になる
+- エンジン側の絶対条件（ホットパスに HDD を混ぜない）：
+  1. Decode の miss 応答が参照してよいのは **L1 / L2 / L3 / L4（NVMe）まで**。`tier_hint = hdd` の資産は miss 応答の候補にしない（回答先決定は `row_home()` `l2_bank_pick.hpp:381`）
+  2. HDD を読むのは (a) オフライン昇格コピー、(b) 128 MiB 分解、(c) 目録生成 の 3 箇所だけ
+  3. Prefill（非 decode）は `tier_hint = hdd` を**批量 1 回**で読むことを許すが、その際は必ず通過直後にページを返す（既存 drain 規律：`prefill.cu:1998-2011` / `l2_pf.cu:1361-1370` / `model.cpp:2689`）
+- L5→L4 昇格＆分解パイプライン（オフライン CLI、既定は手動実行）：
+  1. 原本のヘッダのみ読む（`header_catalog.py:387`）→ 行表を作る（GGUF は `row_geometry()` と同じ規則、safetensors は index をそのまま）
+  2. 128 MiB 単位で行を詰める（行は跨がない）→ `.bank128` ＋ `.idx` を L4 ディレクトリへ書く
+  3. crc と `size + mtime` を記録し、マニフェストの `tier_hint` を `nvme` へ更新（HDD 原本はそのまま残す＝アーカイブ）
+
+### 3.4 母艦コールドと他モデルのミックスロード IF
+
+エンジンが見るのは 1 種類の要求だけ：
+
+```
+struct BankRequest {
+  SourceRef   src;          // GGUF（RowGeo）でも分解バンク（.idx 行表）でも同じ形
+  PayloadClass cls;         // 2.1
+  int         need_banks;   // 2.4 の窓
+  int         priority;     // 2.3 の order_key に寄与
+  bool        must_answer;  // false のとき枠が無くても待たない（非必須経路）
+};
+```
+
+- 実体読み込みは 2 系統を**同じリース・同じ drain 規律**で回す：GGUF 行は `expert_fill::fill_row()`（`l2_banks.cu:351`）、分解済み資産は `.idx` 行表に基づく新リーダー（`pread` 1 発 → `cuMemcpyHtoD`）
+- 呼び出し側は `must_answer` の扱いだけ既存の規則に合わせる：Decode の必須行は `l3_pool::ensure(..., wait=true)`（`l3_pool.hpp:120`）で必ず実体化、非必須（arena refill 等）は従来どおりスキップ
+
+## 4. L2→L1 汎化（帰化）と OCuLink 差分スワップの予約口
+
+### 4.1 帰化契約
+
+1. 既存の受け皿：`l2_fork_pool.py:1-31`（`forked → maturing → gated_active`、3 点台帳、`l1_promoted`）と `cold_clone_rw.py:436` の clone bank（1 枚 `.safetensors` `:900`、`slots_for()` `:566`）
+2. 卒業時に **帰化レコード**を L4 資産として書く：`{organ_id, layer, expert|delta, bank 参照, payload_crc64, quant_target, gate 証跡, l1_seat_hint, generation}`
+3. エンジンはそれを **class `DISTILL_RW` の 1 バンク**として L2 に上げ、客観ゲートを通過したものだけ「同格昇格」レコードで **L1 席（`ec.slot_of`）へ書く**。L1 席の書込み権限は Phase 0 の `cache_plan` 系統（`engine.cu:1311` 注記が前提）と 2Q（`FNX_L2_2Q`、`engine.cu:1177-1182`）の両方から 1 箇所に集約する
+4. **決定性**：L1/L2 の担当分割は現在 `mark_l1_owned()`（`l2_fill_order.hpp:98`）が profile の.hot 順一意に決める。帰化器官はこの順序へ**明示的な上書きリスト**として加え、起動ごとに同じ分割になることを保証する（Commit 20 の L1/L2 非重複前提を壊さない）
+5. 定員：L1 は 24,460 席で満杯（`m_zb1:342`）。帰化器官を入れるには**追い出される行の選定規則**（hot 順末尾との交換）が要る。実測効果（33.5 tok/s → 目標 60〜80 tok/s）は **要実測**
+
+### 4.2 128 MiB バンクヘッダのペイロード種別予約口
+
+- `.idx` の `format_tag` と `delta{}` が予約口。将来の差分スワップは **同じ 1 バンク契約のまま `format_tag` を差し替える**だけで、ローダは新分岐を増やさない（未知 tag は 1 行で拒否）
+- 差分種の要求条件：`base_digest` が**基底行を一意に名乗ること**（母艦行は量子化 IQ3_S で保持されているため、基底の量子化名＋crc まで記録する）。差分が IQ3_S 基底の上で元の出力を再現できるかは **要実測**
+- OCuLink（PCIe Gen3 x4）の実測帯域は本設計では未測定 → **要実測**。設計上の要求は「1 行の `gs + ds` 全量を送らず、基底行＋差分（rank / channel mask / bitplane）で同等の更新を済ませる」こと
+
+### 4.3 Prefill 並走先読み
+
+`l2_pf.cu` の slot env は `s.env + reg[l].base * slot_bytes` で張られ（`:162-165`）、`plan()` はパスキー単位で組む（`:904`）。差分要求・次回層の行はこの**層境界の空きバーストに相乗り**させる（新しいストリームを作らない）。既存の drain 点（`:1361-1370`）の直前に発行する。
+
+## 5. 段階実装ロードマップと Gate
+
+| Step | 内容 | 触る場所 | 既定 | 期待効果 |
+| --- | --- | --- | --- | --- |
+| **1a** | C++ の バンク クラス台帳 ＋ 追い出し順序 ＋ 退避メタブック ＋ 復元バースト | `l2_bank_pick.hpp:92`（比較要素）、`l2_banks.cu`（台帳・demote/promote・refill）、`l2_offload.cu:4262`（静止ゲート） | 全 OFF | 退避を pinned/GGUF 基準にし、promote 復元を行単位 D2H から束ねた H2D へ |
+| **1b** | 128 MiB 分解フォーマット（`.bank128`/`.idx`/`.manifest`）＋ L4/L5 統一カタログ＋`Tier` に HDD | `xmoe_rw/header_catalog.py`、`league.py:38-56`、新規 分解 CLI、エンジン側は `.idx` リーダ | OFF | GGUF 直読（19.32 GiB/pass、`m_zb1:356`）を分解済み L4 資産の 1 発 pread へ置換える土台 |
+| **1c** | Illustrious コア／教師（CLIP）の 128 MiB スライディング実行 | `jit_synthesis.py:4115` の 一括 demote → window lease、`images.py:2611` の 4000 MiB 要求 | OFF | 借用ピーク **22.4〜32 バンク → ≤ 4 バンク**（42 枚中 38 枚を母艦に残す） |
+| **1d** | 音声モデル＋L2→L1 汎化接続 | 4.1 の 3・4（`mark_l1_owned()` 上書きリスト、L1 席 書込み） | OFF | Decode 33.5 → 60〜80 tok/s（要実測） |
+
+1a のコミット分割：`1a-i` クラス台帳と `pick_banks()` 順序（クラス OFF で完全互換）／`1a-ii` 退避メタブックと復元バースト（`refill_parked()` に home 別束ねモード）。
+
+### Gate A（CPU 机上・`CUDA_VISIBLE_DEVICES=""`）
+
+- 現行テスト全通過（Phase 0 最終 Gate A = 31 件中 30 pass、唯一の fail は GPU 要りの既知 `card_check_test`）＋新規：
+  - クラス OFF で `pick_banks()` の key が従来と 1 ビット違わないこと（総当たり）
+  - クラス ON の追い出し順序が 2.3 の 4 要素辞書順どおりであること（`-inf` が常に前、`L2_COLD` 高オフセット端、同値 tie-break）
+  - 退避メタブックの `absent → evac → home(L3_CHUNK|GGUF_SPAN)` 遷移と unmap 前公開（release/acquire）、generation 取り違え拒否
+  - `.idx` 行表の 1 行バイト一致・行の跨ぎ検出・ crc 不一致拒否・未知 `format_tag` 拒否
+  - 窓の上限超過時に**絞って受け**、`must_answer=false` は待たない
+- `build_diag=0`
+
+### Gate B（出荷バイナリ非侵襲）
+
+- 増分ビルド error 0・新規 warning 0
+- `cuobjdump --dump-resource-usage -arch sm_75`：1a は **ホスト専用なので差分 0 行**、1c/1d でカーネルを触る場合は変更カーネル行のみ明示。ELF 数 `sm_75` 33 / `sm_120` 34 不変
+- 新 MD5 を記録するが、**`engine/strata-split-2-sm75` への配置はユーザー判断まで行わない**（本ターンは MD5 `ece65b410c61389b9ebd60f27138be17` を保持）
+
+### Gate C（dev 8002 実測）
+
+- `FNX_ZERO_BOOT=0` は従来動作そのまま（起動・生成一致）、`=1` は起動 ≤ 30 s を維持（現在 27.5 s、`m_zb1:146`）
+- 蒸留／画像ターン中の **free bank 推移**（`GET /v1/l2/status`、`server.py:5745`）：ピーク借用 ≤ 4 バンク、ターン終了後に 42 バンクへ復旧
+- `det` / `pf10k` / `dec_after_idle` の tok/s と `l2pf` GiB/pass（基準 `m_zb1:356` = 19.32 GiB、`m_zb1:364` = 33.5 tok/s）
+- `VmSwap ≈ 0`、`majflt` 非爆増、Xid 0
+
+## 6. 未確定・要実測一覧
+
+- pinned H2D の実効 GB/s（`m_zb1:79` は experts 0 で 0.00 表記。D2H 42.41 GB/s は実測済み）
+- 満杯アリーナ 5.19 GiB の promote 復元時間（現在 要実測）と、home 別束ねによる短縮幅
+- `cuMemUnmap` 1 枚あたりの実時間（create+map+access 2.6 ms / 42 枚は実測、unmap は未測定）
+- 5070 の `allocationGranularity` 実値（`l2_banks.cu:1140` の検査を通る値であることは起動ログから自明だが、数値はログに出ていない）
+- SDXL／音声ワーカーが CUDA Graph を使うか（使っても VA 不動で非破壊、ただし 要実測）
+- IQ3_S 基底の上での低_RANK 差分・活性チャネル差分の出力忠実度
+- OCuLink（PCIe Gen3 x4）の現行実効帯域
+- 帰化器官の L1 定員（追い出す行の選定）と Decode 改善幅
