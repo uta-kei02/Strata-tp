@@ -174,6 +174,10 @@ public:
     int arena_pages() const { return arena_w_; }
     void arena_reclaim(double hold_s = 30.0);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
+    // FNX_ZERO_BOOT (FNX_ZERO_BOOT_HYDRATE, on by default with a zero boot): at a quiet moment, seat up to max_rows of
+    // the arena's unowned slots with the hottest experts whose bytes can be had, and return how many were seated.
+    // Nothing happens without a zero boot, and an engine with no arena pool does nothing either.
+    int zero_hydrate(int max_rows);
     std::vector<int> arena_lent() const;
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }
     int lane_pages(int i) const { return (int) lanes_[(size_t) i].pages.size(); }   // its K/V pages (not its block)

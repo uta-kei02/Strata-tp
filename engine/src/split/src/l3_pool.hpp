@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -64,6 +65,7 @@ struct Alloc {
 
 struct Stats {
     unsigned long long built = 0, dropped = 0, refused = 0, size_mismatch = 0, pins = 0, pin_retries = 0;
+    unsigned long long waits = 0;  // asks that went to sleep rather than take "later" for an answer
     std::size_t chunks = 0, mapped_bytes = 0, cap_bytes = 0, row_bytes = 0;
     int ready_rows = 0, building_rows = 0, pinned_rows = 0, free_rows = 0;
 };
@@ -72,6 +74,7 @@ struct Stats {
 // torn count there is worse than a race, so each one is atomic on its own.
 struct Counters {
     std::atomic<unsigned long long> built{0}, dropped{0}, refused{0}, size_mismatch{0}, pins{0}, pin_retries{0};
+    std::atomic<unsigned long long> waits{0};
     void snap(Stats& s) const {
         s.built = built.load(std::memory_order_relaxed);
         s.dropped = dropped.load(std::memory_order_relaxed);
@@ -79,6 +82,7 @@ struct Counters {
         s.size_mismatch = size_mismatch.load(std::memory_order_relaxed);
         s.pins = pins.load(std::memory_order_relaxed);
         s.pin_retries = pin_retries.load(std::memory_order_relaxed);
+        s.waits = waits.load(std::memory_order_relaxed);
     }
 };
 
@@ -102,7 +106,30 @@ public:
 
     // Ask for expert `expert`. OK answers a pinned row; anything else leaves *out null and says why. A REFUSED row
     // stays ABSENT, so a later ask can still build it once the room or the source comes back.
-    int ensure(int expert, const char** out) {
+    //
+    // BUILDING is the answer an opportunistic reader wants: it has another way to answer its question, so it can go
+    // do that and ask again. A reader with no other way -- the MoE worker that has to multiply by exactly this row,
+    // the prompt pass that has to stage it -- passes wait and sleeps until the builder holding the claim is done.
+    // Waiting is the only way a mandatory read can be guaranteed not to drop an expert on the floor, which is what
+    // keeps a model that started with empty seats answering with real numbers instead of zeros.
+    int ensure(int expert, const char** out, bool wait = false) {
+        if (!wait) return ensure_now(expert, out);
+        for (;;) {
+            const int r = ensure_now(expert, out);
+            if (r != BUILDING) return r;
+            std::unique_lock<std::mutex> lk(mu_);
+            // re-check under the lock: a builder moves the state and notifies while holding this same lock, so a
+            // waiter either sees the finished state here or is guaranteed to be woken by the one still to come
+            if (slots_[(std::size_t) expert].st.load(std::memory_order_acquire) == BUILDING) {
+                ct_.waits.fetch_add(1, std::memory_order_relaxed);
+                cv_.wait(lk);
+            }
+        }
+    }
+
+private:
+    // the single look half of ensure(): one attempt, never sleeps
+    int ensure_now(int expert, const char** out) {
         if (out) *out = nullptr;
         if (expert < 0 || expert >= nexp_ || !src_.fill || !src_.row_bytes) {
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
@@ -144,6 +171,7 @@ public:
         char* dst = rb ? take_row_locked(rb) : nullptr;
         if (!dst) {
             s.st.store(ABSENT, std::memory_order_release);
+            cv_.notify_all();  // under the lock: anyone asleep on this row asks again instead of sleeping on
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
             return REFUSED;
         }
@@ -156,6 +184,7 @@ public:
         if (!filled) {
             free_rows_.push_back(dst);  // nothing of it was written, so the bytes go straight back
             s.st.store(ABSENT, std::memory_order_release);
+            cv_.notify_all();  // the claim is gone: a sleeper may build it itself, or learn the file cannot answer
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
             return REFUSED;
         }
@@ -164,12 +193,14 @@ public:
         s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         ct_.built.fetch_add(1, std::memory_order_relaxed);
         s.ref.fetch_add(1, std::memory_order_acq_rel);  // the builder hands its own row to the asker, pinned
+        cv_.notify_all();  // every reader asleep on any row can now look, and this row is there for them
         lk.unlock();
 
         if (out) *out = dst;
         return OK;
     }
 
+public:
     // Give back the reference ensure() handed over. Extra calls are harmless, and can never take the count negative.
     void release(int expert) {
         if (expert < 0 || expert >= nexp_) return;
@@ -304,6 +335,7 @@ private:
     int nexp_ = 0;
     std::atomic<unsigned long long> clock_{0};  // LRU clock: an advisory order, so relaxed is enough
     mutable std::mutex mu_;
+    std::condition_variable cv_;  // wakes the mandatory readers parked on a row another thread is building
     std::unique_ptr<Slot[]> slots_;  // fixed at nexp_: an atomic is not a movable thing
     std::vector<Chunk> chunks_;
     std::vector<char*> free_rows_;

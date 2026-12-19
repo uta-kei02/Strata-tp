@@ -51,6 +51,7 @@
 #include "../src/load_trace.hpp"
 #include "../src/session.hpp"
 #include "../src/tap.hpp"
+#include "../src/zero_boot.hpp"
 #include "sfnx_input.hpp"
 
 namespace {
@@ -1277,6 +1278,13 @@ struct Server {
             if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
                 if (in.closed()) return;
                 decode_step();
+                // FNX_ZERO_BOOT: nothing queued and no slot decoding is the one moment this thread, the cards and the
+                // arena are all still at once -- so it is the moment the seats the start-up left empty get filled from
+                // the file (Engine::zero_hydrate). A capped handful of experts per turn, so a request that arrives a
+                // moment later is still answered at once; the pass is quiet and returns immediately when the switch is
+                // off, which is how a normal run keeps exactly the loop it had.
+                static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 24);
+                if (fnx::seat::may_hydrate(!any_decoding(), hydrate_rows)) e.zero_hydrate(hydrate_rows);
                 continue;
             }
             if (line.empty()) continue;

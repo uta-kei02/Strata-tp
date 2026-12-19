@@ -3,7 +3,7 @@
 //
 //  A zero boot leaves the routed experts at nothing, so the first ask for one has to answer from somewhere. That
 //  somewhere is a page-locked host pool with a fixed upper bound, mapped a chunk at a time on first need, and filled
-//  from the model's own file through expert_fill::fill_row. Three things about it cannot be proved on a card, only
+//  from the model's own file through expert_fill::fill_row. Four things about it cannot be proved on a card, only
 //  next to one -- the engine's boot path is where they matter and a desk is where they can be repeated -- so the pool
 //  is host-only and the file is injected:
 //
@@ -12,6 +12,10 @@
 //       back; nothing may see a half-filled row.
 //    2. one builder per row. Eight threads that race into the same cold expert fill it exactly once: the winner
 //       builds, the rest wait or re-read, and every one of them gets the same address holding the same bytes.
+//    4. the bytes are the file's own. A pool built over expert_fill's slicing answers the same row that fill_row()
+//       called straight into a stage buffer answers, which is what the prompt pass does when it cuts a cold expert
+//       into its streaming slot instead of routing it through a RAM copy first. If those two ever disagree, a
+//       zero-boot prompt weights one token with one expert and decodes the next with another.
 //    3. the bound. A row is taken from the free list, else from a victim nobody is holding (least recently touched),
 //       else from a fresh chunk, else the ask is refused -- and a refused row stays ABSENT, so it can still be built
 //       later. A row the caller is holding can never be given away, and a dropped row comes back byte for byte,
@@ -28,6 +32,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/expert_fill.hpp"
 #include "../src/l3_pool.hpp"
 
 static int fails = 0;
@@ -376,6 +381,128 @@ static void t8_stress() {
     verdict("t8 stress");
 }
 
+// 9 ------- the row a pool builds is the row the file's own slicing answers (src/expert_fill.hpp)
+namespace {
+
+// a synthetic (card, layer) of the shape a real one has: 5 experts, 128 rows a matrix, 7 bytes a row, this card
+// owning FF rows [32, 96) of the gate/up pair and blocks [1, 3) of every down row. Small numbers on purpose, so a
+// wrong half, a wrong gather or a wrong expert is one byte out instead of one invisible GiB out.
+constexpr int kFnexp = 5, kFf = 128, kFRbGu = 7, kFnout = 6, kFTi = 34;
+constexpr int kFFirst = 32, kFLast = 96;
+constexpr size_t kFSrcMatGu = (size_t) kFf * kFRbGu;
+constexpr size_t kFSrcRowDn = (size_t) kFf / 32 * kFTi;
+constexpr size_t kFSrcMatDn = (size_t) kFnout * kFSrcRowDn;
+constexpr size_t kFRowBytes = 2 * (size_t) (kFLast - kFFirst) * kFRbGu + (size_t) kFnout * 2 * kFTi;
+
+uint8_t file_pat(size_t i, int salt) { return (uint8_t) ((i * 31u + (size_t) salt * 977u + 7u) & 0xFFu); }
+
+// the pool's file, cutting its rows out of the shared header instead of out of a formula
+struct FSrc {
+    fnx::expert_fill::RowGeo geo;
+    std::atomic<int> fills{0};
+};
+std::size_t fs_row_bytes(void* ud) {
+    const fnx::expert_fill::RowGeo& rg = ((FSrc*) ud)->geo;
+    return rg.gs + rg.ds;
+}
+bool fs_fill(void* ud, int e, char* dst) {
+    FSrc* s = (FSrc*) ud;
+    s->fills.fetch_add(1, std::memory_order_relaxed);
+    return fnx::expert_fill::fill_row(s->geo, e, dst);
+}
+
+// the three mappings said as plain numbers, the way model.cpp says them once a layer has been read out of the file
+fnx::expert_fill::GeoIn file_in(const std::vector<uint8_t>& g, const std::vector<uint8_t>& u,
+                                const std::vector<uint8_t>& d) {
+    fnx::expert_fill::GeoIn in;
+    in.ff0 = kFFirst;
+    in.ff1 = kFLast;
+    in.min_experts = kFnexp;
+    in.gate = {g.data(), g.size(), 1, kFf, kFf, kFnexp, (size_t) kFRbGu};
+    in.up = {u.data(), u.size(), 1, kFf, kFf, kFnexp, (size_t) kFRbGu};
+    in.down = {d.data(), d.size(), 1, kFf, kFnout, kFnexp, kFSrcRowDn};
+    in.dn_block = 32;
+    in.dn_type_bytes = (size_t) kFTi;
+    return in;
+}
+
+}  // namespace
+
+static void t9_the_rows_are_the_files() {
+    std::vector<uint8_t> g((size_t) kFnexp * kFSrcMatGu), u(g.size()), d((size_t) kFnexp * kFSrcMatDn);
+    for (size_t i = 0; i < g.size(); ++i) g[i] = file_pat(i, 0);
+    for (size_t i = 0; i < u.size(); ++i) u[i] = file_pat(i, 1);
+    for (size_t i = 0; i < d.size(); ++i) d[i] = file_pat(i, 2);
+
+    FSrc src;
+    const char* why = nullptr;
+    if (!fnx::expert_fill::row_geometry(file_in(g, u, d), src.geo, &why)) {
+        check(false, std::string("9: the file was refused before a byte of it could answer: ") + (why ? why : "?"));
+        verdict("t9 the pool's row is the file's row");
+        return;
+    }
+    check(src.geo.gs + src.geo.ds == kFRowBytes, "9: the row the pool sizes is not the row the slicer writes");
+
+    Al al;
+    const fnx::l3::Source fsrc{&src, &fs_row_bytes, &fs_fill};
+    const fnx::l3::Alloc alloc{&al, &al_alloc, &al_free};
+    fnx::l3::Pool p(fsrc, alloc, kFnexp + 1, 3 * kFRowBytes, 2 * kFRowBytes);
+
+    // every expert this layer owns, twice over: once cut straight into a plain buffer the way the prompt pass cuts one
+    // into its streaming slot, once out of the pool the way the host MoE worker reads it
+    int cuts = 0;
+    for (int e = 0; e < kFnexp; ++e) {
+        std::vector<char> direct(kFRowBytes, 0x5a);
+        if (!fnx::expert_fill::fill_row(src.geo, e, direct.data())) {
+            check(false, "9: the file answers expert " + std::to_string(e) + " nowhere");
+            continue;
+        }
+        ++cuts;
+        const char* row = ask(p, e, nullptr);
+        if (!row) {
+            check(false, "9: the pool has no row where the file had one, expert " + std::to_string(e));
+            continue;
+        }
+        bool same = true;
+        for (size_t j = 0; j < kFRowBytes; ++j)
+            if ((unsigned char) row[j] != (unsigned char) direct[j]) {
+                check(false, "9: expert " + std::to_string(e) + " byte " + std::to_string(j) + ": the pool has " +
+                                 std::to_string((int) (unsigned char) row[j]) + " and a direct cut has " +
+                                 std::to_string((int) (unsigned char) direct[j]));
+                same = false;
+                break;
+            }
+        p.release(e);
+        (void) same;
+    }
+
+    // the row the tensors do not hold is refused twice, and a refused cut leaves the stage buffer alone -- the
+    // geometry that answers 0 + 0 bytes must never be taken for an answer
+    std::vector<char> beyond(kFRowBytes, 0x5a);
+    check(!fnx::expert_fill::fill_row(src.geo, kFnexp, beyond.data()),
+          "9: a row the tensors do not hold is not refused by the slicer");
+    for (size_t j = 0; j < kFRowBytes; ++j)
+        if ((unsigned char) beyond[j] != 0x5a) {
+            check(false, "9: a refused direct cut still touched the stage buffer");
+            break;
+        }
+    check(ask(p, kFnexp, nullptr) == nullptr, "9: the same row is built out of nothing instead of refused");
+
+    // and a row the bound let go comes back from the file identical, so the two routes cannot drift apart over a run
+    std::vector<char> direct0(kFRowBytes, 0);
+    check(fnx::expert_fill::fill_row(src.geo, 0, direct0.data()), "9: expert 0 is answerable directly");
+    const char* again = ask(p, 0, nullptr);
+    if (!again)
+        check(false, "9: expert 0 could not be had again after the bound let rows go");
+    else
+        check(std::memcmp(again, direct0.data(), kFRowBytes) == 0, "9: a row had after a let-go is not the file's bytes");
+    p.release(0);
+
+    std::printf("   (experts=%d direct cuts=%d pool fills=%d row_bytes=%zu)\n", kFnexp, cuts, src.fills.load(),
+                kFRowBytes);
+    verdict("t9 the pool's row is the file's row");
+}
+
 int main() {
     t1_states();
     t2_refusals();
@@ -385,6 +512,7 @@ int main() {
     t6_allocator_says_no();
     t7_one_shape();
     t8_stress();
+    t9_the_rows_are_the_files();
     if (fails) {
         std::printf("l3_pool_test: %d FAIL\n", fails);
         return 1;

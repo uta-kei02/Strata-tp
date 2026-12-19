@@ -21,9 +21,11 @@
 // pair as "this expert is not answerable out of RAM". One table says where the bytes are, the other says whether they
 // exist at all, and neither of them has to be looked at twice to know which is which.
 //
-// CPU only: no CUDA, no allocation, nothing that cannot run in a desk test without a card in sight.
+// CPU only: no CUDA, no file, nothing that cannot run in a desk test without a card in sight.
 
 #include <cstdlib>
+#include <algorithm>
+#include <vector>
 #ifndef SPLIT_ZERO_BOOT_HPP
 #define SPLIT_ZERO_BOOT_HPP
 
@@ -80,6 +82,33 @@ inline bool publish_pair(bool never_null, const char* gu, const char* dn, const 
     out_gu = gu;
     out_dn = dn;
     return true;
+}
+
+// The idle refill (Engine::zero_hydrate): the seats the start-up left empty get filled when the engine has nothing
+// else to do, in the order the residency profile says is hottest, so a run converges on its normal steady state
+// instead of paying a cold miss for every expert it has not reached yet. Two rules say when a tick may run at all:
+// it is at a quiet boundary (nothing queued, nothing decoding), and it seats a capped handful rather than the whole
+// tier. Off answers false, which is how a run without FNX_ZERO_BOOT keeps exactly the loop it always had.
+inline bool may_hydrate(bool quiet, int max_rows) { return quiet && max_rows > 0; }
+
+// The seats of one card's window that nobody owns, in slot order, at most max_rows of them. The owner array is the
+// pool's own, read back from the card: an entry below zero is one of the empty seats, and those are the only seats a
+// refill may take -- a seat with an expert in it already has its bytes, and stealing it would evict a hot row.
+inline std::vector<int> free_seats(const int* owner, int n_slots, int max_rows) {
+    std::vector<int> out;
+    if (!owner || max_rows <= 0) return out;
+    for (int s = 0; s < n_slots && (int) out.size() < max_rows; ++s)
+        if (!has_owner(owner[(size_t) s])) out.push_back(s);
+    return out;
+}
+
+// Order a pool's unseated experts hottest first. `score[i]` is what the residency profile gave expert i -- the same
+// per-byte heat the arena's own plan ranks by, and the order expert-routes.bin was read in -- so the refill fills
+// empty seats in that order and a cold expert never takes a seat a hot one is still waiting for. Stable, so two
+// experts the profile rates the same keep the order the scan found them in and the tick is reproducible.
+inline void order_hot_first(std::vector<int>& items, const double* score) {
+    if (!score) return;
+    std::stable_sort(items.begin(), items.end(), [&](int a, int z) { return score[(size_t) a] > score[(size_t) z]; });
 }
 
 }  // namespace seat
