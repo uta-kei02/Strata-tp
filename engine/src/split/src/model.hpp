@@ -328,10 +328,12 @@ struct Model {
     // FNX_ZB_DRAIN: should a streamed layer hand the model's pages back? The default floor is 4 GiB, so on a host
     // with room the answer is no and nothing is read at all; FNX_ZB_DRAIN_FLOOR_MIB=0 makes it a yes with nothing
     // read either -- hand back every streamed layer whatever the host looks like. With a floor, it reads /proc/meminfo
-    // and this process's memory cgroup at most every 250 ms, because a prompt pass asks this once a layer and neither
-    // file is free. `avail_kib`, when given, takes the room the answer was based on: the narrower of MemAvailable and
-    // the room this process's cgroup still has (-1: neither named one).
-    bool zb_drain_wanted(long long* avail_kib = nullptr) const;
+    // and this process's memory cgroup and swap at most every 250 ms, because a prompt pass asks this once a layer and
+    // none of those files is free. `avail_kib`, when given, takes the room the answer was based on: the narrower of
+    // MemAvailable and the room this process's cgroup still has (-1: neither named one). `why`, when given, takes the
+    // reading that said yes -- fnx::seat::DrainWhy as a number (0 none, 1 no floor, 2 room, 3 this process's own swap,
+    // 4 anonymous pages against the RAM ceiling), which is what the hand-back's own log line names.
+    bool zb_drain_wanted(long long* avail_kib = nullptr, long long* why = nullptr) const;
     // FNX_ZB_DRAIN: hand the spans one cold read just touched back to the operating system -- this process's page
     // tables first (madvise), then the page cache behind them (posix_fadvise). Each span belongs to whichever shard
     // of the model's own file holds it; a span no shard holds is left alone. Only ever spans of the read-only mapping,

@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "env.hpp"
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT / FNX_PROMPT_TAIL_MIN: how a read splits into passes (zero_boot.hpp)
 
 #include <algorithm>
 #include <cmath>
@@ -275,10 +276,21 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             }
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+    // A boundary that sits within FNX_PROMPT_TAIL_MIN rows of the last one is read along with the pass before it,
+    // and the checkpoint moves to that last row instead. l_zb1: with a ChatML header after the last message, that
+    // boundary left an ~11-row pass; a pass under the tier's streaming floor streams nothing (l2_pf.cu:916), and a
+    // zero boot stages whatever a tier did not take (prefill.cu:1417), so every request -- 99 tokens or 12,831 --
+    // paid 94 cold reads of 24.13 GiB, ~9.5 s of OCuLink, for a row and a half of compute. The checkpoint at `body`
+    // covers everything the dropped boundary's did, so the reuse point is not lost; `root` never drops, because the
+    // first message is what other conversations park on. Off a zero boot the tail is 1 and nothing merges.
+    const size_t tail_min = fnx::seat::prompt_tail_min();
+    const bool tail_cp = fnx::seat::merge_short_tails(cps, body, root, tail_min);
     cps.push_back(body);
     size_t pos = at;
+    size_t passes = 0;   // how many Prefill calls this read makes: FNX_PF_TIMING reports it, so a merged tail is visible
     for (size_t end : cps) {
         if (end > pos) {
+            ++passes;
             const PhaseTime ph{ms_pre};
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
             e_.on_prefill_chunk = [&, pos](int done) {
@@ -319,6 +331,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             checkpoint(live_);
         }
     }
+    // The boundary that merged away left its checkpoint behind: put it at the last row, where everything it covered
+    // (and the rest of the read with it) is now held.
+    if (tail_cp && pos == body) {
+        const PhaseTime ph{ms_ckpt};
+        checkpoint(live_);
+    }
     live_.len = body;
     {
         const PhaseTime ph{ms_ev};
@@ -329,9 +347,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     if (pf_timing())
         std::fprintf(stderr,
                      "fnx: prompt phases: %d tokens = %d reused + %d read in %.1f ms: state %.1f ms, park %.1f ms, first-message park %.1f ms, "
-                     "prefill %.1f ms, checkpoint %.1f ms, evict %.1f ms, held %.1f MiB of %.1f MiB, parked %zu\n",
-                     n, (int) at, n - (int) at, st.prompt_ms, ms_state, ms_park, ms_root, ms_pre, ms_ckpt, ms_ev,
-                     mib_of(bytes_held()), mib_of(cache_->budget), cache_->parked.size());
+                     "prefill %.1f ms (%zu passes, tail floor %zu), checkpoint %.1f ms, evict %.1f ms, held %.1f MiB "
+                     "of %.1f MiB, parked %zu\n",
+                     n, (int) at, n - (int) at, st.prompt_ms, ms_state, ms_park, ms_root, ms_pre, passes, tail_min,
+                     ms_ckpt, ms_ev, mib_of(bytes_held()), mib_of(cache_->budget), cache_->parked.size());
 }
 
 void Session::checkpoint(Conv& c) {

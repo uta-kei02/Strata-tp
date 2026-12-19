@@ -235,6 +235,53 @@ inline int warm_tokens(bool zb, int want, int normal, int grain) {
     return (n / grain) * grain;
 }
 
+// ---- how a prompt read splits into passes (FNX_PROMPT_TAIL_MIN)
+//
+// A read cuts its rows at every message boundary it finds and leaves a checkpoint at each one. Under a zero boot the
+// tier streams a pass of MAXT rows or more and answers a shorter one out of the cards' own seats (l2_pf.cu:921), so
+// the ~11 rows that sit behind a ChatML header stream nothing at all -- and prefill.cu:1419 stages every pass a zero
+// boot runs, so those eleven rows made the cards stage every expert the tier did not take: l_zb1 measured 94 cold
+// reads of 24.13 GiB after the tier's 48 calls of 19.32 GiB, ~9.5 s of OCuLink for a row and a half of compute, at
+// the end of every request however long it was (a 12,831-token prompt paid the same 94 calls).
+//
+// A boundary that close to the last row is therefore read along with the pass before it. The read keeps its reuse
+// point: it leaves the checkpoint one step later, at the last row, which covers everything the boundary's did.
+//
+// `cps` is that read's sorted boundaries -- every one below `body`, with `root` marking the first message's boundary
+// the conversation cache parks on its own. The trailing boundaries nearer to `body` than `tail_min` come out, and
+// `root` never does: parking the first message every conversation shares is worth a pass however short what follows
+// it is. The answer says whether anything came out, which is when the read has to leave that last checkpoint itself.
+// A `tail_min` of 1 or less drops nothing, and that is what off a zero boot means.
+inline bool merge_short_tails(std::vector<size_t>& cps, size_t body, size_t root, size_t tail_min) {
+    if (tail_min <= 1) return false;
+    bool moved = false;
+    while (!cps.empty() && cps.back() < body && cps.back() != root && body - cps.back() < tail_min) {
+        cps.pop_back();
+        moved = true;
+    }
+    return moved;
+}
+
+// The default each mode starts with: 512 rows under a zero boot (the pass it merges into is then comfortably over
+// the tier's 16-row streaming floor), 1 off it -- where a read splits exactly as it always split.
+inline long long prompt_tail_default(bool zb) { return zb ? 512 : 1; }
+
+// FNX_PROMPT_TAIL_MIN, read once for the life of the process the way every other FNX_* knob is. A value of 1 or
+// below (or one that cannot be read) means no merge at all.
+inline size_t prompt_tail_min() {
+    static const size_t v = []() {
+        const long long dflt = prompt_tail_default(zero_boot());
+        long long n = dflt;
+        try {
+            n = env_int("FNX_PROMPT_TAIL_MIN", dflt);
+        } catch (const std::exception&) {
+            n = dflt;
+        }
+        return n > 1 ? (size_t) n : (size_t) 1;
+    }();
+    return v;
+}
+
 // ---- the page cache a zero boot's streaming leaves behind (FNX_ZB_DRAIN)
 //
 // A zero boot has no page-locked expert originals, so every cold row is cut out of the model's own mapping -- 46.84
@@ -260,19 +307,32 @@ inline bool inner_pages(std::uintptr_t addr, std::size_t bytes, std::size_t pg, 
     return true;
 }
 
-// MemAvailable out of /proc/meminfo's own text, in KiB: -1 when the text names none. The text is a caller's, so a
-// desk can hand it the lines of a real meminfo, and a host that answers nothing is treated as a host with room.
-inline long long mem_avail_kib(const char* text) {
-    if (!text) return -1;
-    const char* p = std::strstr(text, "MemAvailable:");
+// One of the kB figures /proc spells the same way, out of text a caller hands in: MemAvailable and AnonPages come
+// out of /proc/meminfo, VmSwap out of /proc/self/status. The text is a caller's, so a desk can hand the parse the
+// lines of a real file; -1 when the text names none, names something that is not a number, or names a negative,
+// which is how a host that answers nothing is treated as a host with room.
+inline long long parse_kb_line(const char* text, const char* key) {
+    if (!text || !key) return -1;
+    const char* p = std::strstr(text, key);
     if (!p) return -1;
-    p += 13;
+    p += std::strlen(key);
     while (*p == ' ' || *p == '\t') ++p;
     char* end = nullptr;
     const long long v = std::strtoll(p, &end, 10);
     if (!end || end == p || v < 0) return -1;
     return v;
 }
+
+// MemAvailable, in KiB.
+inline long long mem_avail_kib(const char* text) { return parse_kb_line(text, "MemAvailable:"); }
+
+// This process's own anonymous pages that are out on disk, in KiB. The one reading of this box that a clean page
+// cache cannot inflate: it is the engine's own token table already written to swap.
+inline long long swap_used_kib(const char* text) { return parse_kb_line(text, "VmSwap:"); }
+
+// The anonymous pages the kernel counts against this box's RAM, in KiB. Page cache is not in this figure, which is
+// the point: it is what a streamed layer is filling, not what it owes.
+inline long long anon_pages_kib(const char* text) { return parse_kb_line(text, "AnonPages:"); }
 
 // Is the host under the pressure that makes a streamed layer hand its pages back?
 //
@@ -291,10 +351,40 @@ inline long long mem_avail_kib(const char* text) {
 // With a floor set, `room_kib` is what the answer was based on -- the narrower of MemAvailable and the room the
 // process's own cgroup still has (Model::zb_drain_wanted). An unnamed reading there answers no: the run then keeps
 // its pages exactly as it did before anyone measured, rather than advising every layer on a guess.
+//
+// l_zb1 is why two more readings have to be able to say yes. On a box whose cgroup spells memory.max as "max" the
+// cgroup half answers nothing at all, and MemAvailable read 32 GiB the whole way through a run that ended with
+// 7.40 GiB of its own anonymous pages in swap and 1.77 million major faults -- 20,572 of them in one warm 99-token
+// read. A floor of 4 GiB against that figure never fired once. So the gate also asks this process whether it has
+// anything out on swap at all (default: any), and whether its anonymous pages have eaten the RAM ceiling the
+// launcher set. Those two cannot be inflated by the very cache a streaming read is filling.
+enum class DrainWhy : unsigned char {
+    NONE = 0,      // every reading says there is room: keep the pages, which is what k_zb1's re-reads paid to learn
+    NO_FLOOR = 1,  // FNX_ZB_DRAIN_FLOOR_MIB at or below zero: no gate, hand back whatever a pass streamed
+    ROOM = 2,      // the narrower of MemAvailable and this cgroup's room has fallen under the floor
+    SWAP = 3,      // this process has anonymous pages out on disk: the box calls them free, the run pays in faults
+    ANON = 4,      // those pages have eaten the RAM ceiling the launcher set, cache and all
+};
+
+// The gate as one truth table a desk can put every reading of. `swap_floor_kib` below zero turns the swap half off,
+// and an unnamed (`-1`) swap, anon or ceiling answers nothing -- so the readings a caller cannot name leave the floor
+// and the room to decide exactly as they always did.
+inline DrainWhy drain_why(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
+                          long long anon_kib, long long anon_ceiling_kib) {
+    if (floor_kib <= 0) return DrainWhy::NO_FLOOR;
+    if (room_kib >= 0 && room_kib < floor_kib) return DrainWhy::ROOM;
+    if (swap_floor_kib >= 0 && swap_kib > swap_floor_kib) return DrainWhy::SWAP;
+    if (anon_ceiling_kib > 0 && anon_kib >= 0 && anon_kib + floor_kib > anon_ceiling_kib) return DrainWhy::ANON;
+    return DrainWhy::NONE;
+}
+
 inline bool want_drain(long long room_kib, long long floor_kib) {
-    if (floor_kib <= 0) return true;
-    if (room_kib < 0) return false;
-    return room_kib < floor_kib;
+    return drain_why(room_kib, floor_kib, -1, 0, -1, -1) != DrainWhy::NONE;
+}
+
+inline bool want_drain(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
+                       long long anon_kib, long long anon_ceiling_kib) {
+    return drain_why(room_kib, floor_kib, swap_kib, swap_floor_kib, anon_kib, anon_ceiling_kib) != DrainWhy::NONE;
 }
 
 // A cgroup's own limit, as its file spells it: "max" and "infinity" name no limit, and so does a line that cannot
@@ -355,6 +445,23 @@ inline long long drain_floor_kib() {
             mib = 4096;
         }
         return mib > 0 ? mib * 1024 : 0;   // 0 or below: no gate, and want_drain answers yes
+    }();
+    return v;
+}
+
+// FNX_ZB_SWAP_FLOOR_MIB (default 0): how much of this process's own swap may sit there before a streamed layer hands
+// its pages back. Zero is the default because anything above it is what l_zb1 paid for: 7.40 GiB of the engine's own
+// pages out on disk while the host kept insisting it had 32 GiB free. A negative value turns this half of the gate
+// off and leaves the room and the ceiling to decide, which is the behaviour before VmSwap was ever read.
+inline long long swap_floor_kib() {
+    static const long long v = []() {
+        long long mib = 0;
+        try {
+            mib = env_int("FNX_ZB_SWAP_FLOOR_MIB", 0);
+        } catch (const std::exception&) {
+            mib = 0;
+        }
+        return mib >= 0 ? mib * 1024 : -1;   // negative: this half of the gate does not answer
     }();
     return v;
 }

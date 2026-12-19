@@ -2630,37 +2630,60 @@ long long zb_cgroup_room_kib() {
 // then the cache behind them, in the order the load's own drop uses (src/model.cpp's gguf page drop). Nothing is
 // handed back that the span did not touch, and the mapping is read-only, so the worst a hand-back can cost a
 // neighbour is a page fault that reads the same bytes back off the same file.
-bool Model::zb_drain_wanted(long long* avail_kib) const {
+//
+// l_zb1 is why the room cannot be the only half of the question. Its MemAvailable read 32 GiB the whole way through
+// a run that ended 7.40 GiB in swap with 1.77 million major faults -- that figure counts the clean cache a streaming
+// read is filling, which is the very thing being weighed -- and its cgroup half said nothing at all, because the
+// launcher's memory.max is spelled "max" there. So the answer now reads two figures a page cache cannot inflate:
+// this process's own VmSwap (any of it, FNX_ZB_SWAP_FLOOR_MIB) and its anonymous pages against the RAM ceiling the
+// launcher set (STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB, 56 GiB by default -- the same number the cgroup carries).
+// A run that has neither and has room keeps its pages, exactly as k_zb1 wanted.
+bool Model::zb_drain_wanted(long long* avail_kib, long long* why) const {
     if (!fnx::seat::drain_on()) return false;
     const long long floor_kib = fnx::seat::drain_floor_kib();
     if (floor_kib <= 0) {
         // No gate, and nothing to read: the default costs no syscall at all, which matters because a prompt pass
         // asks this once a layer. What a pass streamed it does not need again, so the pages go back.
         if (avail_kib) *avail_kib = -1;
+        if (why) *why = (long long) fnx::seat::DrainWhy::NO_FLOOR;
         return true;
     }
-    // The pass asks this once a layer, and the answer costs two small files and a parse: keep it for a quarter of a
-    // second. The steady clock, so a host that moves its wall clock cannot freeze the answer in place.
+    // The pass asks this once a layer, and the answer costs three small files and a parse: keep it for a quarter of
+    // a second. The steady clock, so a host that moves its wall clock cannot freeze the answer in place.
     static std::atomic<long long> s_at_ns{0};
     static std::atomic<long long> s_room{-1};
+    static std::atomic<long long> s_why{(long long) fnx::seat::DrainWhy::NONE};
     const long long now = (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now().time_since_epoch()).count();
     long long room = s_room.load(std::memory_order_relaxed);
+    long long reason = s_why.load(std::memory_order_relaxed);
     if (now - s_at_ns.load(std::memory_order_relaxed) > 250000000LL) {
-        std::ifstream f("/proc/meminfo");
-        std::string line;
-        long long read_avail = -1;
-        while (std::getline(f, line)) {
-            if (line.rfind("MemAvailable:", 0) != 0) continue;
-            read_avail = fnx::seat::mem_avail_kib(line.c_str());
-            break;
+        // /proc/meminfo answers both of its halves now -- the free figure and the anonymous pages -- so the whole
+        // text is kept instead of stopping at the first line that matched, and /proc/self/status answers this
+        // process's own swap. Both together are a few kB, and they are read at most four times a second.
+        std::string meminfo, status, line;
+        {
+            std::ifstream f("/proc/meminfo");
+            while (std::getline(f, line)) meminfo += line + '\n';
         }
-        room = fnx::seat::pressure_kib(read_avail, zb_cgroup_room_kib());
+        {
+            std::ifstream f("/proc/self/status");
+            while (std::getline(f, line)) status += line + '\n';
+        }
+        room = fnx::seat::pressure_kib(fnx::seat::mem_avail_kib(meminfo.c_str()), zb_cgroup_room_kib());
+        const long long ceiling_kib = (long long) (tpopt::mem_cap_gib() * 1024.0 * 1024.0);
+        reason = (long long) fnx::seat::drain_why(room, floor_kib,
+                                                  fnx::seat::swap_used_kib(status.c_str()),
+                                                  fnx::seat::swap_floor_kib(),
+                                                  fnx::seat::anon_pages_kib(meminfo.c_str()),
+                                                  ceiling_kib);
         s_room.store(room, std::memory_order_relaxed);
+        s_why.store(reason, std::memory_order_relaxed);
         s_at_ns.store(now, std::memory_order_relaxed);
     }
     if (avail_kib) *avail_kib = room;
-    return fnx::seat::want_drain(room, floor_kib);
+    if (why) *why = reason;
+    return reason != (long long) fnx::seat::DrainWhy::NONE;
 }
 
 void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
@@ -2711,19 +2734,29 @@ void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
     if (!said || total / LOG_EVERY > before / LOG_EVERY) {
         said = true;
         long long room = -1;
-        zb_drain_wanted(&room);   // the cached answer: printing a line costs no second read
+        long long reason = 0;
+        zb_drain_wanted(&room, &reason);   // the cached answer: printing a line costs no second read
         const long long floor_kib = fnx::seat::drain_floor_kib();
-        char room_b[128];
-        if (floor_kib <= 0)
-            std::snprintf(room_b, sizeof room_b, "no floor set");
-        else if (room >= 0)
-            std::snprintf(room_b, sizeof room_b, "%s of room under a floor of %lld MiB",
-                          size_text((double) room * 1024.0).c_str(), floor_kib / 1024);
-        else
-            std::snprintf(room_b, sizeof room_b, "no room reported under a floor of %lld MiB", floor_kib / 1024);
-        std::fprintf(stderr, "fnx: zero boot: streamed expert pages handed back: %s in all (%s this layer), %s"
-                             " (the room is the narrower of MemAvailable and this cgroup: FNX_ZB_DRAIN_FLOOR_MIB)\n",
-                     size_text((double) total).c_str(), size_text((double) handed).c_str(), room_b);
+        // Which half of the host asked. l_zb1 is the case where naming the room alone would have lied: the line would
+        // have read "32 GiB of room" over 7.40 GiB of this process's own pages out on disk.
+        char why_b[224];
+        if (floor_kib <= 0) {
+            std::snprintf(why_b, sizeof why_b, "no floor set (FNX_ZB_DRAIN_FLOOR_MIB=0)");
+        } else {
+            const char* half = "";
+            if ((fnx::seat::DrainWhy) reason == fnx::seat::DrainWhy::SWAP)
+                half = "; this process has its own pages out on swap (FNX_ZB_SWAP_FLOOR_MIB)";
+            else if ((fnx::seat::DrainWhy) reason == fnx::seat::DrainWhy::ANON)
+                half = "; its anonymous pages have eaten the RAM ceiling (STRATA_TP_MEM_CAP_GIB)";
+            if (room >= 0)
+                std::snprintf(why_b, sizeof why_b, "%s of room under a floor of %lld MiB%s",
+                              size_text((double) room * 1024.0).c_str(), floor_kib / 1024, half);
+            else
+                std::snprintf(why_b, sizeof why_b, "no room reported under a floor of %lld MiB%s",
+                              floor_kib / 1024, half);
+        }
+        std::fprintf(stderr, "fnx: zero boot: streamed expert pages handed back: %s in all (%s this layer), %s\n",
+                     size_text((double) total).c_str(), size_text((double) handed).c_str(), why_b);
     }
 }
 

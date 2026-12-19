@@ -10,8 +10,9 @@
 //    1. the pages an advise call may be told about. The span a cold read touched starts and ends inside pages that
 //       other data lives on -- the previous tensor's tail, the next tensor's head. inner_pages() rounds inwards, and
 //       a span with no whole page inside it must answer "nothing", or the round would drop a neighbour's bytes.
-//    2. the pressure gate. MemAvailable read out of the host's own text, and the two answers a host that names
-//       nothing (or names a broken number) has to give: behave exactly as the run did before anyone measured.
+//    2. the pressure gate. MemAvailable, this process's own VmSwap and the host's AnonPages read out of the text a
+//       caller hands in, the three readings put through one truth table, and the answers a host that names nothing
+//       (or names a broken number) has to give: behave exactly as the run did before anyone measured.
 //    3. how wide a cold batch may be. Every batch ends on a stream sync, and the pool it fills is shared with the
 //       decode workers and an arena refill, so the pool's own bound in rows says how wide a batch is affordable.
 //    4. the ranges themselves. read_spans() names the bytes a run of experts reads -- the same bytes fill_row()
@@ -135,13 +136,91 @@ void t2_the_pressure_gate() {
     check(fnx::seat::want_drain(-1, 0), "2: no floor hands back a room nobody named");
     check(fnx::seat::want_drain(-1, -1), "2: a floor below zero hands back too");
 
+    // l_zb1 is the run where the room alone lied. Its cgroup spelled memory.max as "max", so the cgroup half of the
+    // room answered nothing, and MemAvailable read 32 GiB the whole way through a run that ended with 7.40 GiB of
+    // this process's own pages out on swap and 1.77 million major faults -- 20,572 of them in one warm 99-token read.
+    // The two figures a page cache cannot inflate come out of the same text shape, so they are parsed the same way.
+    const char* self_status = "Name:   strata-split-2\n"
+                              "VmRSS:   40429568 kB\n"
+                              "VmSwap:   7759468 kB\n"
+                              "Threads:         64\n";
+    check(fnx::seat::swap_used_kib(self_status) == 7759468, "2: VmSwap was read as another number");
+    check(fnx::seat::swap_used_kib("VmSwap:  0 kB\n") == 0, "2: nothing out on swap answered a miss");
+    check(fnx::seat::swap_used_kib("VmSwap:\t  512 kB\n") == 512, "2: a tab between VmSwap and its number is a miss");
+    check(fnx::seat::swap_used_kib(nullptr) == -1, "2: no status text at all answered a number");
+    check(fnx::seat::swap_used_kib("VmPin:  0 kB\n") == -1, "2: a status that names no VmSwap answered a number");
+    check(fnx::seat::swap_used_kib("VmSwap:  max\n") == -1, "2: a non-numeric VmSwap answered a number");
+
+    const char* meminfo2 = "MemAvailable:   33554432 kB\n"
+                           "Node 1 AnonHugePages: 0 kB\n"
+                           "AnonPages:    26214400 kB\n"
+                           "Mapped:       4096000 kB\n";
+    check(fnx::seat::anon_pages_kib(meminfo2) == 26214400, "2: AnonPages was read as another number");
+    check(fnx::seat::anon_pages_kib("AnonPages: 0 kB\n") == 0, "2: no anonymous pages answered a miss");
+    check(fnx::seat::anon_pages_kib(meminfo) == -1, "2: a meminfo that names no AnonPages answered a number");
+    check(fnx::seat::mem_avail_kib(meminfo2) == 33554432, "2: the same text read for MemAvailable answered another number");
+
+    // One parse behind all three: the key has to be spelled as the file spells it, and a key that names no line, or
+    // a number that is not there, is the same -1 a missing figure has always been.
+    check(fnx::seat::parse_kb_line(self_status, "VmRSS:") == 40429568, "2: parse_kb_line read a different line than it was asked for");
+    check(fnx::seat::parse_kb_line(self_status, "VmSwap") == -1, "2: a key without the colon the file spells answered a number");
+    check(fnx::seat::parse_kb_line(nullptr, "VmSwap:") == -1, "2: no text answered a number");
+    check(fnx::seat::parse_kb_line(self_status, nullptr) == -1, "2: no key answered a number");
+    check(fnx::seat::parse_kb_line("", "VmSwap:") == -1, "2: empty text answered a number");
+
+    // The gate as one truth table a desk can put every reading of. The order is the rule: no floor first, then the
+    // room (the only half before l_zb1), then this process's swap, then the anonymous pages against the ceiling.
+    using DW = fnx::seat::DrainWhy;
+    constexpr long long kCeil = 56LL * 1024 * 1024;   // the launcher's 56 GiB, in KiB
+    check(fnx::seat::drain_why(1LL << 30, 0, -1, 0, -1, -1) == DW::NO_FLOOR, "2: no floor is not reported as no floor");
+    check(fnx::seat::drain_why(-1, 0, -1, 0, -1, -1) == DW::NO_FLOOR, "2: no floor needs a reading it never took");
+    check(fnx::seat::drain_why(floor_kib - 1, floor_kib, -1, 0, -1, -1) == DW::ROOM, "2: a room under the floor is not the room");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, 0, -1, -1) == DW::NONE, "2: a room nobody named drains under a floor");
+    check(fnx::seat::drain_why(floor_kib + 1, floor_kib, 1, 0, -1, -1) == DW::SWAP, "2: a page of its own swap is not the swap half");
+    check(fnx::seat::drain_why(floor_kib - 1, floor_kib, 1, 0, -1, -1) == DW::ROOM, "2: the swap half overrode a room that had already said yes");
+    check(fnx::seat::drain_why(-1, floor_kib, 0, 0, -1, -1) == DW::NONE, "2: swap exactly at its own floor is pressure");
+    check(fnx::seat::drain_why(-1, floor_kib, 1, 1, -1, -1) == DW::NONE, "2: swap exactly at a floor above zero is pressure");
+    check(fnx::seat::drain_why(-1, floor_kib, 1 << 30, -1, -1, -1) == DW::NONE, "2: a swap floor below zero did not turn that half off");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, -1, kCeil, kCeil) == DW::ANON, "2: anonymous pages over the ceiling are not the ceiling half");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, -1, kCeil - floor_kib, kCeil) == DW::NONE,
+          "2: anonymous pages exactly filling the room the floor keeps is pressure");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, -1, kCeil - floor_kib + 1, kCeil) == DW::ANON,
+          "2: a KiB of anonymous pages over the room the floor keeps is not pressure");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, -1, 1LL << 30, -1) == DW::NONE, "2: a ceiling nobody named is pressure");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, -1, 1LL << 30, 0) == DW::NONE, "2: a ceiling of zero is pressure");
+    check(fnx::seat::drain_why(-1, floor_kib, -1, -1, -1, kCeil) == DW::NONE, "2: anonymous pages nobody named is pressure");
+    check(fnx::seat::drain_why(floor_kib + 1, floor_kib, 1, 0, kCeil, kCeil) == DW::SWAP,
+          "2: the ceiling half overrode the swap that had already said yes");
+
+    // The six-reading question agrees with the table, and the two-reading question leaves it exactly as it was: for
+    // every room and floor, drain when there is no floor or when a named room has fallen under it, and never otherwise.
+    const long long kRooms[] = {-1, 0, 1, floor_kib - 1, floor_kib, floor_kib + 1, 1LL << 30};
+    const long long kFloors[] = {-1, 0, 1, floor_kib};
+    for (long long room : kRooms) {
+        for (long long floor : kFloors) {
+            check(fnx::seat::want_drain(room, floor) == (floor <= 0 || (room >= 0 && room < floor)),
+                  "2: the two-reading gate changed the answer it always gave");
+            check(fnx::seat::want_drain(room, floor, -1, -1, -1, -1) == (floor <= 0 || (room >= 0 && room < floor)),
+                  "2: readings nobody named left the old rule and answered something else");
+        }
+    }
+    for (long long swap : {0LL, 1LL, 4096LL, 1LL << 30})
+        for (long long swap_floor : {-1LL, 0LL, 1LL, 4096LL})
+            check(fnx::seat::want_drain(-1, floor_kib, swap, swap_floor, -1, -1) ==
+                      (fnx::seat::drain_why(-1, floor_kib, swap, swap_floor, -1, -1) != DW::NONE) &&
+                      fnx::seat::want_drain(-1, floor_kib, swap, swap_floor, -1, -1) == (swap_floor >= 0 && swap > swap_floor),
+                  "2: the swap half of the question disagrees with the table");
+
     // The knobs, at their defaults: on, and holding a floor of 4 GiB. Skipped when the harness itself set one, so a
     // run that drives the knob elsewhere cannot be failed by an assertion about what the knob defaults to.
     if (!std::getenv("FNX_ZB_DRAIN"))
         check(fnx::seat::drain_on(), "2: a zero boot without FNX_ZB_DRAIN leaves its streamed pages behind");
     if (!std::getenv("FNX_ZB_DRAIN_FLOOR_MIB"))
         check(fnx::seat::drain_floor_kib() == 4096 * 1024, "2: the drain's default floor is not 4 GiB");
-    verdict("t2 the drain answers a floor it can believe, and always without one");
+    // The swap half defaults to "any of it at all", which is the only reading that caught l_zb1.
+    if (!std::getenv("FNX_ZB_SWAP_FLOOR_MIB"))
+        check(fnx::seat::swap_floor_kib() == 0, "2: the swap half of the gate does not default to any swap at all");
+    verdict("t2 the drain answers a floor, a page of swap, and a ceiling it can believe");
 }
 
 // ---------------------------------------------------------------- 3. how wide a cold batch may be
