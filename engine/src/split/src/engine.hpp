@@ -177,6 +177,9 @@ public:
     // FNX_ZERO_BOOT (FNX_ZERO_BOOT_HYDRATE, on by default with a zero boot): at a quiet moment, seat up to max_rows of
     // the arena's unowned slots with the hottest experts whose bytes can be had, and return how many were seated.
     // Nothing happens without a zero boot, and an engine with no arena pool does nothing either.
+    // FNX_ZERO_BOOT only. Seats the start-up left empty, on the cards and on the L2 tier, from the model's own file,
+    // hottest first, at the caller's quiet boundary. Returns the seats this pass filled in the cards' pools; the
+    // tier's own rows are counted and printed by l2::idle_fill. Off, both numbers are zero and nothing runs.
     int zero_hydrate(int max_rows);
     std::vector<int> arena_lent() const;
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }

@@ -3,10 +3,12 @@
 #include "l2_offload.hpp"
 
 #include "model.hpp"
+#include "expert_fill.hpp"
 #include "../../tpopt/tp_opt.hpp"
 #include "l2_dec.hpp"
 #include "l2_banks.hpp"
 #include "l2_fold.hpp"
+#include "l2_fill_order.hpp"
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
 #include "l2_table_guard.hpp"
@@ -4238,6 +4240,201 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         const long long mib_cap = q2::refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
         if (rows_cap > 0 && mib_cap > 0) banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
     }
+}
+
+
+// FNX_ZERO_BOOT's idle refill for this tier (src/l2_offload.hpp). A zero boot reserves the arena, its banks and the
+// tables over them and writes none of the bytes, so the rows have to arrive afterwards -- and which 128 MiB of the
+// tier a picture lease can take back is decided by the order they arrive in. So the row this takes is the hottest
+// expert the residency profile still has no arena row for, and the place it takes is the first seat at or above the
+// cursor whose whole span sits inside live banks (src/l2_fill_order.hpp): rows packed from offset 0 upwards land in
+// the banks a demote is slowest to hand back, and the empty tail is what gets lent.
+//
+// Nothing moves unless the run stands still. The banks' lease is taken under the same mutex relay_picks() trades
+// under, and refused while any demote holds a bank; the tier's own worker and both cards' host workers have to answer
+// idle exactly as commit() checks them. One row at a time, at most `max_rows`, and the tables over whatever got
+// seated go up once at the end -- relayout() reads at[] as the truth, so a row becomes real when its bytes are in the
+// arena and its entry is set, in that order. A row that cannot be seated is left where the profile has it, so the
+// next quiet boundary tries the same expert again instead of letting a colder one buy its seat.
+//
+// Off, with the tier down, or at a boundary somebody else is using: it answers 0 and touches nothing, which is what
+// keeps a run without FNX_ZERO_BOOT exactly the run it always was.
+int idle_fill(Model& m, int max_rows) {
+    static const bool on = fnx::zero_boot() && env_int("FNX_ZERO_BOOT_HYDRATE", 1) != 0;
+    if (!on || max_rows <= 0) return 0;
+    Ctx& c = ctx_mutable();
+    const size_t nidx = (size_t) NL * NEXP;
+    if (!c.ok || !c.arena || !c.bytes || c.at.size() != nidx || c.expert_bytes.size() != (size_t) NL) return 0;
+
+    // One line the first time anyone asks, because h_zb1 waited 30 s idle and the log could not tell an armed refill
+    // that had found nothing to do from a refill that never started.
+    static bool said_armed = false;
+    if (!said_armed) {
+        said_armed = true;
+        std::fprintf(stderr, "fnx: l2: card %d idle refill armed: rows laid down from offset 0 upwards, %s\n", c.dev,
+                     banks::want_mib() > 0 ? "one bank at a time, so the hot experts sit in the banks a demote is slowest to take back"
+                                           : "the whole arena as one bank (FNX_L2_BANK_MIB off)");
+    }
+
+    // The quiet gate, in the order the two trading policies already use: the mutex drains a trade in flight, the lease
+    // count says a demote is still holding room the picture worker asked for, and the two worker pairs say no weight
+    // is being read. It never waits -- a caller that is not idle simply tries again at the next boundary.
+    std::lock_guard<std::mutex> relay_lock(banks_lease_mu);
+    if (banks_lease.load(std::memory_order_acquire) > 0) return 0;
+    if (!dec::quiescent() || !dec::host_idle()) return 0;
+    const OnDevice on_tier(c.dev);
+    if (!on_tier.ok) return 0;
+
+    // The width the demote's ledger counts in. With FNX_L2_BANK_MIB off span_live() answers for the arena as one
+    // whole, and one bank is the same walk, so both cases share it.
+    const long long ask = banks::want_mib();
+    const size_t bank_bytes = ask > 0 ? (size_t) ask * MIB : c.bytes;
+
+    // Which layers this tick may seat at all: every card's slice of the row has to be answerable from the model's own
+    // file, at exactly the width the arena row was sized for. cold_pool[] is the geometry the loader cut these rows
+    // from (src/model.cpp:2501-2523); a layer it left null, or a row that disagrees with the pool's slot or with the
+    // arena's own sum for the layer, is left where it is. The same three checks the pools were accepted on, restated
+    // here against the arena, because the two sizes come from different places and a row that is one byte off is a
+    // wrong expert rather than a small one.
+    std::vector<char> layer_ok((size_t) NL, 0);
+    for (int l = 0; l < NL; ++l) {
+        size_t sum = 0;
+        bool can = true;
+        for (int t = 0; t < NCARD && can; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            const int p = cw.ec.pool_of[l];
+            if (p < 0 || p >= EC_POOLS || !cw.ec.slot_bytes[p]) { can = false; break; }
+            const ColdPool* cp = (size_t) l < cw.cold_pool.size() ? cw.cold_pool[(size_t) l].get() : nullptr;
+            if (!cp || !cp->geo.ok) { can = false; break; }
+            const fnx::expert_fill::RowGeo& rg = cp->geo;
+            if (rg.gs != cw.L[(size_t) l].gu_e_stride || rg.gs + rg.ds != cw.ec.slot_bytes[p] || cw.ec.dn_off[p] != rg.gs) {
+                can = false;
+                break;
+            }
+            sum += cw.ec.slot_bytes[p];
+        }
+        if (can && sum && sum == c.expert_bytes[(size_t) l]) layer_ok[(size_t) l] = 1;
+    }
+
+    // The profile's order, worked out once: Model::score is the residency plan's own heat, the order
+    // expert-routes.bin was read in (model.cpp:1832-1840), hottest first. The scan cursor belongs to the whole
+    // process, not to the tick, so a tick that ran into a wall resumes at the hot end of what is still missing.
+    static std::vector<int> order;
+    static size_t scan = 0;
+    if (order.size() != nidx) {
+        order.clear();
+        order.reserve(nidx);
+        for (size_t i = 0; i < nidx; ++i) order.push_back((int) i);
+        fnx::seat::order_hot_first(order, m.score.size() == nidx ? m.score.data() : nullptr);
+        scan = 0;
+    }
+
+    // Where the next row goes: past the deepest row the arena already holds, including the rows a demote parked and
+    // left counting (l2_fill_order.hpp's high_water), because writing over one of those would overwrite an expert
+    // somebody still owns.
+    size_t cursor = fnx::l2fill::high_water(c.at.data(), nidx, [](size_t i) -> size_t {
+        const Ctx& k = ctx();
+        const size_t l = i / (size_t) NEXP;
+        return l < k.expert_bytes.size() ? k.expert_bytes[l] : 0;
+    });
+
+    std::vector<char> buf;   // one row, cut out of the file card slice by card slice
+    int placed = 0;
+    bool no_room = false, walked_all = false, copy_bad = false;
+    static bool said_room = false, said_cut = false;
+    for (int step = 0; step < max_rows; ++step) {
+        int i = -1;
+        while (scan < order.size()) {
+            const int cand = order[scan];
+            ++scan;
+            if (c.at[(size_t) cand] >= 0) continue;              // the arena already answers this one
+            if (!layer_ok[(size_t) (cand / NEXP)]) continue;     // no file row of this shape: leave it out
+            i = cand;
+            break;
+        }
+        if (i < 0) { walked_all = true; scan = 0; break; }       // the whole profile walked: start over next tick
+
+        const size_t need = c.expert_bytes[(size_t) (i / NEXP)];
+        const fnx::l2fill::Seat seat =
+            fnx::l2fill::first_seat(cursor, need, c.bytes, bank_bytes, [](size_t off, size_t n) { return banks::span_live(off, n); });
+        if (!seat.placed) {
+            // Nothing mapped is left for a row this wide, at or after the cursor. Put the candidate back where it
+            // was: a promote may hand a bank of the arena back before the next boundary, and the hot expert must not
+            // lose its turn to a colder one that happens to be narrower.
+            no_room = true;
+            if (scan) --scan;
+            break;
+        }
+
+        if (buf.size() < need) buf.resize(need);
+        size_t acc = 0;
+        bool built = true;
+        for (int t = 0; t < NCARD; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            const ColdPool* cp = cw.cold_pool[(size_t) (i / NEXP)].get();
+            if (!fnx::expert_fill::fill_row(cp->geo, (long long) (i % NEXP), buf.data() + acc)) { built = false; break; }
+            acc += cw.ec.slot_bytes[cw.ec.pool_of[i / NEXP]];
+        }
+        if (!built) {
+            if (!said_cut) {
+                said_cut = true;
+                std::fprintf(stderr, "fnx: l2: card %d idle refill: layer %d expert %d would not cut out of the file, so the refill lets it "
+                                     "go and answers it from its pool instead\n", c.dev, i / NEXP, i % NEXP);
+            }
+            continue;
+        }
+        if (cudaMemcpy(c.arena + seat.off, buf.data(), need, cudaMemcpyHostToDevice) != cudaSuccess) {
+            // Half a row is a wrong expert, so the entry stays empty and the next boundary asks again. The bytes the
+            // copy did write are unread: nothing has published the seat yet.
+            copy_bad = true;
+            if (scan) --scan;
+            break;
+        }
+
+        // The bytes are in the arena, so the row may be published: at[] first, and the tables over it in one round
+        // after the loop.
+        c.at[(size_t) i] = (long long) seat.off;
+        ++c.experts;
+        c.moved += need;
+        cursor = seat.off + need;
+        ++placed;
+    }
+
+    static long long placed_total = 0, said_at = 0;
+    static bool said_none = false;
+    constexpr long long IDLE_FILL_LOG_ROWS = 256;   // a line every this many rows, so a quiet hour stays quiet
+    if (!placed) {
+        if (no_room && !said_room) {
+            said_room = true;
+            std::fprintf(stderr, "fnx: l2: card %d idle refill: no mapped span is left at offset %zu of %.2f GiB, so it waits for a "
+                                 "promote to hand a bank back\n", c.dev, cursor, (double) c.bytes / GIB);
+        }
+        if (copy_bad) std::fprintf(stderr, "fnx: l2: card %d idle refill: the card would not take a row at offset %zu, so the row waits for "
+                                           "the next quiet boundary\n", c.dev, cursor);
+        if (walked_all && !said_none) {
+            said_none = true;
+            size_t empty = 0;
+            for (size_t k = 0; k < nidx; ++k)
+                if (c.at[k] < 0) ++empty;
+            std::fprintf(stderr, "fnx: l2: card %d idle refill: the profile is walked and %zu of its experts still have no arena row "
+                                 "(their rows come from the pool, one expert at a time, when a request fires one)\n", c.dev, empty);
+        }
+        return 0;
+    }
+
+    c.demote_room = c.bytes > c.moved ? c.bytes - c.moved : 0;   // the room a picture lease may take, and nothing else moved it
+    if (!dec::relayout()) {
+        std::fprintf(stderr, "fnx: l2: card %d idle refill: %d rows are in the arena but the tables over them did not go up; they follow "
+                             "at the next quiet boundary\n", c.dev, placed);
+    }
+    placed_total += placed;
+    if (said_at == 0 || placed_total >= said_at + IDLE_FILL_LOG_ROWS) {
+        said_at = placed_total;
+        std::fprintf(stderr, "fnx: l2: card %d idle refill: %lld of its %zu experts seated (%.2f GiB of %.2f, %d %zu MiB bank(s) of that "
+                             "still free)\n", c.dev, placed_total, nidx, (double) c.moved / GIB, (double) c.bytes / GIB,
+                     (int) (c.demote_room / (bank_bytes ? bank_bytes : 1)), bank_bytes / MIB);
+    }
+    return placed;
 }
 
 }  // namespace l2

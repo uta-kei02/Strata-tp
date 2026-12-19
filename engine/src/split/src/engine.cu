@@ -630,7 +630,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     // pushed through it are the rows the first real request then has to read again. The warm-up answers
                     // with the same zeros a pool that cannot answer answers with, and the run pays for the reads it
                     // needs. (src/warm_pass.hpp; the pass still runs the kernels, which is all it was ever for.)
-                    const bool warm_no_cold = zb_moe && fnx::warm_pass::on();
+                    // ... asked once a round, not once a thread. The guard that answers it is held for the span of
+                    // Engine::warm_graphs() (engine_common.cu:355), which begins long after these workers were
+                    // detached -- read here, where the thread had not started warming yet, it froze to false for the
+                    // life of the run and the warm-up bought and threw away every row it routed (h_zb1: 3,006 rows
+                    // and 10,241.5 ms of file reads inside a warm-up that was supposed to cost none of them).
                     std::vector<float> row;
                     if (f16) row.resize((size_t) N);
                     while (true) {
@@ -648,6 +652,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                         }
                         p1_wait.reset();
                         my_p1 = p1;
+                        // Which pass this round belongs to. The guard (src/warm_pass.hpp) is the warm-up's own depth,
+                        // so this has to be read per round: it is one acquire load, it short-circuits to false with
+                        // FNX_ZERO_BOOT off exactly as it always did, and it is the only way a worker built before the
+                        // warm-up can see a span that starts after it.
+                        const bool warm_no_cold = zb_moe && fnx::warm_pass::on();
                         const int l = ppool->layer;
                         const int n_miss = ppool->n_miss;
                         const int total_items = ppool->total_items;
@@ -1375,16 +1384,30 @@ void Engine::arena_refill(int c, int from, int to) {
 // switch off nothing here runs, so a run that never asked for a zero boot never sees any of it.
 int Engine::zero_hydrate(int max_rows) {
     static const bool on = fnx::zero_boot() && env_int("FNX_ZERO_BOOT_HYDRATE", 1) != 0;
-    if (!on || !arena_cap_ || max_rows <= 0) return 0;
-    int filled = 0, from_l3 = 0, empty_seats = 0;
+    // The arena window is not what this pass needs: it needs a pool with empty seats in it. h_zb1 ran without
+    // FNX_ARENA, so the old `!arena_cap_` answer meant the refill never ran and, worse, never said anything -- an
+    // idle run and an unarmed one looked identical in the log.
+    if (!on || max_rows <= 0) return 0;
+    static bool said_start = false;
+    static long long seated_total = 0, said_at = 0;
+    static bool said_done = false;
+    constexpr long long HYDRATE_LOG_SEATS = 256;   // a line every this many seats, so a quiet hour stays quiet
+    if (!said_start) {
+        said_start = true;
+        std::fprintf(stderr, "fnx: zero boot: idle refill armed: at most %d seats a quiet boundary, hottest first\n", max_rows);
+    }
+    int filled = 0, from_l3 = 0, empty_seats = 0, scanned = 0;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         CardW& w = m_.cards[c];   // the cache this pass seats experts into, exactly as arena_refill takes it
         ExpertCache& ec = w.ec;
         const int p = ec.arena_pool;
-        if (!ec.pool[p] || !ec.n[p]) continue;
-        const int n_win = arena_slots_for(c, arena_w_);   // only the slots this window actually has, and their tables
+        if (p < 0 || p >= EC_POOLS || !ec.pool[p] || !ec.n[p]) continue;
+        // With FNX_ARENA the window says how many slots are in play; without one every slot the pool has is in play,
+        // because nothing is lending them to K/V.
+        const int n_win = arena_cap_ ? arena_slots_for(c, arena_w_) : (int) ec.n[p];
         if (n_win <= 0) continue;
+        ++scanned;
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaDeviceSynchronize(), "zero boot: hydrate idle");   // the caller is at a quiet boundary: make it real
         std::vector<int> slot_of((size_t) NL * NEXP), owner((size_t) n_win);
@@ -1437,9 +1460,19 @@ int Engine::zero_hydrate(int max_rows) {
         ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
         ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "zero boot: slots");
     }
-    if (filled)
-        std::fprintf(stderr, "fnx: zero boot: idle refill seated %d experts (%d of them cut from the file); %d seats still empty\n",
-                     filled, from_l3, empty_seats);
+    // The tier's own empty seats, at the same quiet boundary and in the same order. It packs its rows from the bank
+    // a demote is slowest to hand back, which is the part of this the cards' pool order cannot say for it.
+    (void) fnx::l2::idle_fill(m_, max_rows);   // the tier counts and prints its own rows, so the two do not add up twice
+    seated_total += filled;
+    if (filled && (seated_total >= said_at + HYDRATE_LOG_SEATS || said_at == 0)) {
+        said_at = seated_total;
+        std::fprintf(stderr, "fnx: zero boot: idle refill has seated %lld of the cards' experts in all; %d seats still empty\n",
+                     seated_total, empty_seats);
+    }
+    if (!filled && !empty_seats && scanned && !said_done) {
+        said_done = true;
+        std::fprintf(stderr, "fnx: zero boot: idle refill has no empty card seat left (%lld seated in all)\n", seated_total);
+    }
     return filled;
 }
 

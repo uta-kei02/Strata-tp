@@ -416,5 +416,16 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n);
 // below 2 nothing here runs, so at[], the six card tables and both maps are exactly what startup wrote.
 void relay_picks(Model& m, const unsigned* counts, size_t n);
 
+// FNX_ZERO_BOOT's idle refill for this tier (FNX_ZERO_BOOT_HYDRATE, on when the zero boot is). The zero boot leaves
+// the arena holding addresses and no expert bytes, so the rows arrive afterwards: from the model's own GGUF, in the
+// order the residency profile rates them, and -- because FNX_L2_BANK_MIB hands the tier back to the picture worker
+// bank by bank from the coldest end -- laid down from bank 0 upwards so the hot experts sit in the banks a demote is
+// slowest to take (src/l2_fill_order.hpp). Called from the one thread that runs the request loop, at the moment it
+// has nothing queued; it takes the banks' lease and the decode worker's quiet gate, and seats at most `max_rows`
+// experts before giving the run back. Returns how many it placed, and prints one line when it armed, one every so
+// often as it goes, one when the tier has nothing left for it to do. Off, or with the tier down, or while anything
+// is in flight: it returns 0 and touches nothing.
+int idle_fill(Model& m, int max_rows);
+
 }  // namespace l2
 }  // namespace fnx

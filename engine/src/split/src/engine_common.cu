@@ -409,10 +409,17 @@ void Engine::warm_graphs() {
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
     }
     fnx::load_phase("warm: the verify windows", t_verify);
+    // Everything after this point used to be dark: the ruler stopped at "the verify windows" and started again at
+    // "all windows ready", so a zero boot's 5,958 ms between those two lines (h_zb1) had no name. Each of the three
+    // groups below captures graphs and answers windows the same way a run does, so each is worth its own line.
+    const double t_after = fnx::load_ms();
     if (mtp_ && env_int("FNX_SPEC_DRAFTS", 3) > 0)
         for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+    fnx::load_phase("warm: the draft layers", t_after);
+    const double t_lanes = fnx::load_ms();
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
+    fnx::load_phase("warm: the one-draft windows per lane count", t_lanes);
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
     if (batch_drafts() != BatchDrafts::off && precap()) {
@@ -437,7 +444,11 @@ void Engine::warm_graphs() {
         std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         fnx::load_phase("warm: the precaptured uniform batched windows", t_precap);
-    } else if (batch_drafts() != BatchDrafts::off)
+    } else if (batch_drafts() != BatchDrafts::off) {
+        // No precapture, so every row count from 2 to MAXT gets its first capture here -- the window the dark span
+        // above was hiding. Under FNX_ZERO_BOOT every expert of every one of these windows is a seat the start-up
+        // left empty, so what this costs is what the host MoE workers do about it, not what it computes.
+        const double t_batch = fnx::load_ms();
         for (int T = 2; T <= MAXT; ++T) {
             const int n = std::min((int) lanes.size(), T);
             std::vector<int> counts((size_t) n, T / n);
@@ -445,10 +456,14 @@ void Engine::warm_graphs() {
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+        fnx::load_phase("warm: the batched windows, one capture per row count", t_batch);
+    }
+    const double t_reset = fnx::load_ms();
     for (int i : lanes) {
         use_lane(i);
         reset();
     }
+    fnx::load_phase("warm: the lanes put back", t_reset);
     use_lane(was);
     fnx::load_phase("warm: all windows ready (total)", t_warm);
     warming_ = false;
