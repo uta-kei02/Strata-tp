@@ -19,6 +19,10 @@
 //       arena's fill for the pool the engine owns) take their row from one helper, so they cannot disagree.
 //    4. the host-side tables keep null as their answer for "no body yet", which is what every host reader already
 //       means by it; publish_pair() is where that difference is decided, and it is graded here for both switch states.
+//    5. the start's own arithmetic: what a zero boot may page-lock (its pools' bound, not the residency plan's GiB of
+//       expert originals) and how long its warm-up runs. Both are read at two moments far apart that must agree --
+//       the host RAM ceiling, before a single pool exists, and the pools once they are sized (model.cpp) -- and the
+//       warm-up's rounding decides what the first real request pays for, so neither number is left to a caller.
 //
 //  Nothing here reaches a GPU: the pools are host vectors standing in for cudaMalloc'd rows, and every case comes from
 //  a rule rather than from chance, so a failure repeats.
@@ -288,6 +292,58 @@ void off_keeps_the_table_the_load_always_had() {
     for (int e = 0; e < nexp; ++e) check(slot_of2[e] == -1, "on, no expert has a seat yet");
 }
 
+// 9 ------------------------------ the two numbers a zero boot plans its start with
+// The page-lock bound is one knob read at two moments seconds apart, so both of them read it through one helper; the
+// warm-up's length is a knob read by the pass that warms cuBLAS and the kernels, and a length there is paid for twice
+// -- once in seconds, once in cold rows. A malformed setting leaves the default rather than losing a two-minute load,
+// which is how every other FNX_* knob in this engine behaves, and a length never leaves a partial window behind.
+void the_boot_keeps_its_own_numbers() {
+    // ---- the pools' bound, in MiB a card (FNX_L3_CAP_MIB)
+    ::unsetenv("FNX_L3_CAP_MIB");
+    check(fnx::seat::cold_budget_mib() == 4096, "unset, the bound is the 4 GiB a card was sized with");
+    ::setenv("FNX_L3_CAP_MIB", "8192", 1);
+    check(fnx::seat::cold_budget_mib() == 8192, "a bound the operator set is the bound the pools get");
+    ::setenv("FNX_L3_CAP_MIB", "0", 1);
+    check(fnx::seat::cold_budget_mib() == 0, "a bound of 0 says no cold rows at all, and stays 0");
+    ::setenv("FNX_L3_CAP_MIB", "-1", 1);
+    check(fnx::seat::cold_budget_mib() == 0, "a negative bound means no bound, and is not read as a huge one");
+    ::setenv("FNX_L3_CAP_MIB", "8192x", 1);
+    check(fnx::seat::cold_budget_mib() == 4096, "a value that is not a whole number leaves the default, not garbage");
+    ::setenv("FNX_L3_CAP_MIB", "0x2000", 1);
+    check(fnx::seat::cold_budget_mib() == 4096, "a hexadecimal value is not a whole number either");
+    ::unsetenv("FNX_L3_CAP_MIB");
+    check(fnx::seat::cold_budget_mib(2048) == 2048, "a caller's own default is honoured when the variable is unset");
+
+    // ---- what that bound is worth in the host RAM ceiling check, in GiB
+    check(fnx::seat::host_budget_gib(4096, 2) == 8.0, "two cards at 4 GiB each may page-lock 8 GiB, no more");
+    check(fnx::seat::host_budget_gib(4096, 1) == 4.0, "one card's bound is that card's, and not doubled");
+    check(fnx::seat::host_budget_gib(1024, 4) == 4.0, "the bound scales with the cards in the run");
+    check(fnx::seat::host_budget_gib(0, 2) == 0.0, "no bound means this boot locks none of that RAM up front");
+    check(fnx::seat::host_budget_gib(4096, 0) == 0.0, "a run with no cards has no page-lock budget");
+    check(fnx::seat::host_budget_gib(-1, 2) == 0.0, "a bound read as none is not a negative budget");
+
+    // ---- the warm-up's length (FNX_ZERO_BOOT_WARM_TOKENS), and the window it must land on
+    constexpr int kNormal = 1100, kWindow = 16;
+    check(fnx::seat::warm_tokens(false, 64, kNormal, kWindow) == kNormal, "off, the warm-up is the 1100 tokens it always was");
+    check(fnx::seat::warm_tokens(false, 4000, kNormal, kWindow) == kNormal, "off, the knob cannot lengthen a warm-up that is off");
+    check(fnx::seat::warm_tokens(false, 1, kNormal, kWindow) == kNormal, "off, the knob cannot shorten one either");
+    check(fnx::seat::warm_tokens(true, 64, kNormal, kWindow) == 64, "on, the default warm-up is four whole windows");
+    check(fnx::seat::warm_tokens(true, 70, kNormal, kWindow) == 64, "a length between windows rounds down: a partial window is a shape nothing asks for");
+    check(fnx::seat::warm_tokens(true, 79, kNormal, kWindow) == 64, "the same, at the other end of the same window");
+    check(fnx::seat::warm_tokens(true, 1, kNormal, kWindow) == kWindow, "never below one window: the kernels need a pass, not a token");
+    check(fnx::seat::warm_tokens(true, 0, kNormal, kWindow) == kWindow, "a length of 0 is the same floor, not an empty pass");
+    check(fnx::seat::warm_tokens(true, 4000, kNormal, kWindow) == 1088, "never above the warm-up a normal boot runs, and still a whole number of windows");
+    check(fnx::seat::warm_tokens(true, 1100, kNormal, kWindow) == 1088, "a knob set to the normal length lands on the last whole window of it");
+    check(fnx::seat::warm_tokens(true, 30, 10, kWindow) == 10, "a window as wide as the warm-up is no window to round by");
+    check(fnx::seat::warm_tokens(true, 30, kNormal, 0) == 30, "a window of 0 rounds by nothing, and leaves the length alone");
+    check(fnx::seat::warm_tokens(true, 64, 0, kWindow) == 0, "a build with no warm-up at all keeps that answer");
+    for (int want = 1; want <= kNormal; ++want) {
+        const int got = fnx::seat::warm_tokens(true, want, kNormal, kWindow);
+        check(got % kWindow == 0 || got == kNormal, "a warm-up length leaves a partial window behind");
+        check(got >= kWindow && got <= kNormal, "a warm-up length steps outside [one window, the normal length]");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -299,11 +355,13 @@ int main() {
     the_two_publishing_passes_agree();
     a_slot_walk_with_no_experts_in_it();
     off_keeps_the_table_the_load_always_had();
+    the_boot_keeps_its_own_numbers();
 
     if (fails == 0)
         std::printf("ok (0 failures)\n");
     else
         std::printf("%d failure(s)\n", fails);
-    std::printf("zero_boot_seat_test: empty seats fill first, and no published expert row is null in either switch state\n");
+    std::printf("zero_boot_seat_test: empty seats fill first, no published expert row is null in either switch state,"
+                " and the start keeps its page-lock bound and its warm-up length to one rule\n");
     return fails;
 }

@@ -1114,15 +1114,30 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // is going, and the host worker only reads these mirrors when a request arrives. So the copies the arena made
     // redundant can be given back here and nothing else has to know the order.
     const double t_drop = fnx::load_ms();
-    l2::drop_host(m_);
-    fnx::load_phase("engine: l2::drop_host (the tier's redundant host copies given back)", t_drop);
+    // FNX_ZERO_BOOT: there is nothing here to give back. A zero boot never made the tier's page-locked expert copies
+    // (model.cpp places nobody on either side of a card), so this call would walk the same tables to find no block and
+    // print a refusal for a condition that is the whole point of the switch. Off, the line below is the first word.
+    if (fnx::zero_boot())
+        fnx::load_phase("engine: l2::drop_host skipped (FNX_ZERO_BOOT: the tier made no host copies)", t_drop);
+    else {
+        l2::drop_host(m_);
+        fnx::load_phase("engine: l2::drop_host (the tier's redundant host copies given back)", t_drop);
+    }
     // FNX_MLOCK_AFTER_DROP: the pages that came back with those copies, spent at once on the two host-read word
     // tables (model.cpp). Off by default, and a no-op when the tier gave nothing back or the tables were already
     // locked end to end - the rows they hold are plain reads either way, so a start that locks nothing more runs the
     // same, only slower on a cold page.
     const double t_lock = fnx::load_ms();
-    m_.lock_after_drop();
-    fnx::load_phase("engine: lock_after_drop (the word tables take what came back)", t_lock);
+    // FNX_ZERO_BOOT: the same reason one step later. This second pass exists to spend RAM a hand-back just freed, and
+    // here nothing was ever spent; the tables also took the whole page-lock allowance at the top of the load, because
+    // the credit that normally holds part of it back answers 0 under the switch (model.cpp's drop_credit_gib). Skipped,
+    // so a zero boot waits for no RAM that was never given back.
+    if (fnx::zero_boot())
+        fnx::load_phase("engine: lock_after_drop skipped (FNX_ZERO_BOOT: the first lock took the whole allowance)", t_lock);
+    else {
+        m_.lock_after_drop();
+        fnx::load_phase("engine: lock_after_drop (the word tables take what came back)", t_lock);
+    }
     // M3-2 step 0 (docs/m3_plan.md sec.9.5): the same last quiet point, asked one question the code cannot answer by
     // reading it - can this context reach, read and write each of the two kinds of page-locked block a re-lay would
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.

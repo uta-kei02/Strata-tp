@@ -6,6 +6,7 @@
 #include "l2_sim_trace.hpp"
 #include "l2_offload.hpp"
 #include "load_trace.hpp"
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT: the warm-up's length, and the promotions it must not spend
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -356,10 +357,39 @@ void Engine::warm_graphs() {
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
     const double t_pf = fnx::load_ms();
-    std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
-    prefill(std::vector<int>(1100, tok), tok);
+    // FNX_ZERO_BOOT: a warm-up this long is a warm-up this expensive, and under a zero boot the cost is not the pass.
+    // It is every expert the pass routes. Each of them still lives in the model's own file, so 1100 tokens would cut
+    // its routed experts out of that file into the cold pools before the first request has asked for any of them --
+    // the pools' bound (FNX_L3_CAP_MIB) spent on a warm-up, and the warm-up's seconds back where they started. What
+    // the pass is actually for is what only a pass opens: the prefill buffers, cuBLAS's plans for these shapes, and a
+    // kernel's first launch. All three happen inside one window of rows, so the length drops to whole windows at or
+    // below the normal warm-up (fnx::seat::warm_tokens, FNX_ZERO_BOOT_WARM_TOKENS default 64 = four MAXT windows).
+    // Off, which is the default, the helper hands back 1100 and these lines read exactly as they always did.
+    const int warm_rows = fnx::seat::warm_tokens(fnx::zero_boot(), (int) env_int("FNX_ZERO_BOOT_WARM_TOKENS", 64), 1100, MAXT);
+    // The same reason reaches what the pass could do with the experts it routes: a zero boot's warm-up plans and moves
+    // nobody, because a first team named here is a first team named before the run has any evidence for one, and each
+    // move is a row cut out of the file plus a copy over a link. The word the plan reads lives on the card so a
+    // captured graph can see it (swap_epoch.hpp), so the warm-up sends it the way a window would and takes it back
+    // afterwards, with the controller's memory of the word (pushed) moved along with it -- leave that saying 1 while
+    // the card holds 0 and the first window of the run believes a word it never sent and promotes nobody at all.
+    // The prompt path does not read the word itself: it builds its tables from the published rows and plans no victim.
+    // It is the decode plan that a warm-up's rows can leave promoted, and that is what this stands between.
+    const bool hold_promote = fnx::zero_boot();
+    auto promote_word = [&](int v) {
+        for (size_t c = 0; c < cb_.size(); ++c) {
+            int* go = m_.cards[c].ec.promote_go;
+            if (!go) continue;   // a card with no slots has no plan to gate, and keeps its null that means "always"
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            ck(cudaMemcpy(go, &v, sizeof v, cudaMemcpyHostToDevice), "warm: the promotion word");
+        }
+        fnx::swap_epoch::ctrl().pushed = v;
+    };
+    if (hold_promote) promote_word(0);
+    std::fprintf(stderr, "fnx: warm: prompt path (%d tokens) ...\n", warm_rows);
+    prefill(std::vector<int>((size_t) warm_rows, tok), tok);
+    if (hold_promote) promote_word(1);
     std::fprintf(stderr, "fnx: warm: prompt path done\n");
-    fnx::load_phase("warm: the prompt path, 1100 tokens", t_pf);
+    fnx::load_phase(("warm: the prompt path, " + std::to_string(warm_rows) + " tokens").c_str(), t_pf);
     reset();
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");

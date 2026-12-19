@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <algorithm>
 #include <vector>
+
+#include "env.hpp"
 #ifndef SPLIT_ZERO_BOOT_HPP
 #define SPLIT_ZERO_BOOT_HPP
 
@@ -109,6 +111,48 @@ inline std::vector<int> free_seats(const int* owner, int n_slots, int max_rows) 
 inline void order_hot_first(std::vector<int>& items, const double* score) {
     if (!score) return;
     std::stable_sort(items.begin(), items.end(), [&](int a, int z) { return score[(size_t) a] > score[(size_t) z]; });
+}
+
+// The cold pools' bound for one card, in MiB (FNX_L3_CAP_MIB). Read in one place, because two moments far apart have
+// to mean the same number: the host RAM check that runs before a single pool exists, and the pools themselves when
+// they are sized (Model::prepare_cold_pools). The loader's tolerance is part of the rule -- a value that is not a
+// whole number leaves the default the way every other FNX_* knob does, and a negative one means no bound at all.
+inline long long cold_budget_mib(long long dflt = 4096) {
+    long long v = dflt;
+    try {
+        v = env_int("FNX_L3_CAP_MIB", dflt);
+    } catch (const std::exception&) {
+        v = dflt;   // an unreadable setting leaves the knob at its default rather than losing the run
+    }
+    return v < 0 ? 0 : v;
+}
+
+// The host RAM a zero boot plans to page-lock, in GiB: that bound for every card in the run. A normal boot's plan is
+// the residency plan's GiB of page-locked expert originals (24.6 GiB measured on this model), because it really does
+// pin them; a zero boot promises none of that and may spend only what its pools are capped at, mapped in chunks as
+// rows arrive and let go again when the bound is full. The ceiling check has to run against the smaller number, or a
+// 64 GiB box refuses a boot that would page-lock a tenth of what the check asked for. Not positive on either side
+// means no budget: a run that cannot cut a cold row locks none of this.
+inline double host_budget_gib(long long cap_mib_per_card, int ncard) {
+    if (cap_mib_per_card <= 0 || ncard <= 0) return 0.0;
+    return (double) cap_mib_per_card * (double) ncard / 1024.0;
+}
+
+// How many tokens the start-up sends down the prompt path to warm it. A normal boot sends 1100, which is long enough
+// to run the pass through more than one chunk and leave its kernels and cuBLAS's plans resident. Under a zero boot the
+// same pass also routes experts, and every one of them it fires has to be cut out of the model's file before the
+// first real request -- the pools' bound spent on a warm-up, and the seconds of that warm-up back where they started.
+// So the length drops to the shortest run that still opens the buffers, the plan and the kernels:
+// FNX_ZERO_BOOT_WARM_TOKENS (default 64), kept inside [one window, the normal length] and rounded down to a whole
+// number of windows (grain = MAXT), because a warm-up that ends mid-window leaves a shape nothing will ask for again.
+// Off, the caller passes zb = false and gets the normal length unchanged, whatever the knob says.
+inline int warm_tokens(bool zb, int want, int normal, int grain) {
+    if (!zb || normal <= 0) return normal;
+    if (grain <= 0 || grain > normal) grain = 1;   // a window as wide as the warm-up is no window to round by
+    int n = want;
+    if (n < grain) n = grain;
+    if (n > normal) n = normal;
+    return (n / grain) * grain;
 }
 
 }  // namespace seat

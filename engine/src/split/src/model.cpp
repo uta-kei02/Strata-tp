@@ -230,6 +230,12 @@ const float* f32_data(const Tensor& t, size_t n) {
 // on: the knob itself, FNX_L2_DROP_HOST at 1 or 2, and a tier card asked for. With the knob off - the default - this
 // reads one variable and returns 0, so the lock and the check say exactly what they used to.
 double drop_credit_gib() {
+    // FNX_ZERO_BOOT: the tier comes up with no page-locked expert copy at all, so drop_host has nothing to hand back
+    // and this credit would be a promise the load never collects: the tables would hold back 5 GiB of the memory-lock
+    // account for RAM that is already free, and Model::lock_after_drop() would be left waiting for a hand-back that
+    // does not come. Answering 0 here is also what makes the first lock take the whole allowance at once, which is
+    // what a zero boot wants. Off, the line below is the first word and the number is what it always was.
+    if (fnx::zero_boot()) return 0.0;
     if (env_int("FNX_MLOCK_AFTER_DROP", 0) != 1) return 0.0;
     const long long how = env_int("FNX_L2_DROP_HOST", 0);
     if (how != 1 && how != 2) return 0.0;
@@ -2288,6 +2294,16 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         }
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
+    // FNX_ZERO_BOOT: the plan above counted the expert originals this load was going to page-lock, and a zero boot
+    // reads none of them: every routed expert stays in the model's own file until the expert first fires, and what the
+    // run may page-lock after that is its cold pools' bound -- FNX_L3_CAP_MIB per card, mapped in chunks as rows
+    // arrive and let go again when the bound is full (Model::prepare_cold_pools). That, not the residency plan's
+    // 24.6 GiB, is the number this ceiling is about; on two cards it is 8.0 GiB, and the difference is a start that
+    // fits a 64 GiB box instead of a refusal of a load that would have needed a tenth of it. Only a run that has a
+    // plan is reworded: with no plan (a FNX_27B build, an ATTACHing worker) the floor below still speaks. Off, this
+    // line does not exist and the check reads the residency plan exactly as it did.
+    if (fnx::zero_boot() && plan_host_experts_gib >= 0.0)
+        plan_host_experts_gib = fnx::seat::host_budget_gib(fnx::seat::cold_budget_mib(4096), NCARD);
     const double t_ceiling = fnx::load_ms();
     const auto t0 = std::chrono::steady_clock::now();
     // the host RAM ceiling (default 56 GiB, OS 込み: STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB). A load that the OOM killer
@@ -2362,17 +2378,32 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         fnx::load_phase("model: cold expert pools sized (FNX_ZERO_BOOT)", t_cold);
     }
     const double t_advise = fnx::load_ms();
-    // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
-    // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
-    for (int s = 0; s < g.shards(); ++s) {
-        advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
-        int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
-        if (fd >= 0) {
-            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            ::close(fd);
+    if (fnx::zero_boot()) {
+        // FNX_ZERO_BOOT: this is where a normal boot lets go of the model, because it has read every byte of it it is
+        // going to read. A zero boot has read none of the routed experts: its first cold ask cuts rows out of this very
+        // mapping, and dropping the pages here would make that ask pay twice -- once for the page tables, and once for
+        // the disk behind a mapping that was still open. So the pages stay, and the file keeps answering rows at
+        // page-cache speed for as long as the host's own reclaim decides otherwise. The ruler line is printed either
+        // way, under the name of what actually happened, so the trace of a zero boot does not read as a drop.
+        size_t kept = 0;
+        for (int s = 0; s < g.shards(); ++s) kept += g.shard_size(s);
+        std::fprintf(stderr, "fnx: zero boot: the model's own pages stay: %s of GGUF mapping is what a cold expert row"
+                             " is cut from, so dropping it now would make the first ask read it twice%c",
+                     size_text((double) kept).c_str(), 10);
+        fnx::load_phase("model: gguf pages kept (FNX_ZERO_BOOT)", t_advise);
+    } else {
+        // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
+        // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
+        for (int s = 0; s < g.shards(); ++s) {
+            advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
+            int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
+            if (fd >= 0) {
+                ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                ::close(fd);
+            }
         }
+        fnx::load_phase("model: gguf pages dropped (madvise then fadvise)", t_advise);
     }
-    fnx::load_phase("model: gguf pages dropped (madvise then fadvise)", t_advise);
     const double t_tier = fnx::load_ms();
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
@@ -2442,7 +2473,9 @@ long long mib_env(const char* name, long long dflt) {
 }  // namespace
 
 void Model::prepare_cold_pools() {
-    const size_t cap_all = (size_t) mib_env("FNX_L3_CAP_MIB", 4096) * (1ull << 20);
+    // the same bound the host RAM ceiling was checked against some seconds earlier, read the same way, so the two
+    // moments cannot state different numbers about one boot (fnx::seat::cold_budget_mib)
+    const size_t cap_all = (size_t) fnx::seat::cold_budget_mib(4096) * (1ull << 20);
     const size_t chunk = (size_t) mib_env("FNX_L3_CHUNK_MIB", 64) * (1ull << 20);
     const size_t cap = cap_all / (size_t) NL;   // one bound per layer, so a card cannot spend its whole budget on one
     if (!cap || !chunk) {
