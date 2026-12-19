@@ -374,9 +374,10 @@ inline int cut_threads() {
 }
 
 // Split n items over at most `threads` workers -- the calling thread included, and it takes the FIRST range while
-// the helpers take the rest. A batch of one number needs no helper at all, so it starts none. n <= 0 or a null body does nothing at all, which is what a pass with no
-// cold rows pays. body(a, b) is called once per worker with half-open ranges that tile [0, n), and every worker is
-// joined before this returns.
+// the helpers take the rest. A batch of one number needs no helper at all, so it starts none. A
+// batch of nothing -- n <= 0, or a null body -- does nothing either, which is what a pass with no
+// cold rows pays. body(a, b) is called once per worker with half-open ranges that tile [0, n), and
+// every worker is joined before this returns.
 //
 // CPU reads only: a body that touches a card would race the caller's stream, and nothing here is device-aware. A
 // body must not throw -- a helper that dies with an exception on its hands would take the process down, and every
