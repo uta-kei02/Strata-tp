@@ -198,6 +198,32 @@ inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3])
     return 3;
 }
 
+// Touch every page of one expert's row, and write nothing: the read the file owes the run, paid for ahead of the copy
+// that will ask for it. A cold row is a strided read -- 448 KiB of gate/up half, then one 32-value block slice per
+// output row of down -- and one thread doing those in order measured 0.38 GiB/s of a 6.4 GB/s device on this model's
+// own mapping, 1.37 GiB/s across four and 1.90 across eight. So the rows a batch is about to cut get touched from
+// several threads at once first; the copies that follow hit pages the kernel already has, in the order they always
+// did. The volatile reads are what stop a compiler deciding nobody looks at the bytes.
+//
+// False for a row this geometry cannot name -- the same refusal fill_row() gives it, so a caller that warms what it
+// is about to cut needs no second error path.
+inline bool touch_row(const RowGeo& fg, long long e) {
+    Span sp[3];
+    if (read_spans(fg, e, e + 1, sp) != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+        const volatile unsigned char* p = (const volatile unsigned char*) sp[i].p;
+        const std::size_t n = sp[i].n;
+        if (!p || n == 0) continue;
+        for (std::size_t k = 0; k + 4096 < n; k += 4096) {
+            const volatile unsigned char page_byte = p[k];
+            (void) page_byte;
+        }
+        const volatile unsigned char last_byte = p[n - 1];
+        (void) last_byte;
+    }
+    return true;
+}
+
 // Where one expert goes at load, said once. Three loops have to agree about this and about nothing else: the count
 // that sizes the page-locked block, the loop that fills that block, and (FNX_COLD_DIRECT_FILL) the pick that leaves
 // cold rows out of the VRAM slab. Two owners of one row double-books the block; no owner leaves a null where a reader

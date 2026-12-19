@@ -2532,6 +2532,84 @@ void Model::prepare_cold_pools() {
     }
 }
 
+namespace {
+// A procfs / cgroupfs file that holds one short line, read into the caller's buffer: the bytes it holds, or 0 when
+// the file is not there or holds nothing. No string and no heap: the drain can ask for this once a layer when a floor
+// is set, and a page-locked engine does not want an allocator on that path.
+ssize_t read_small_file(const char* path, char* buf, std::size_t cap) {
+    if (!path || !buf || cap < 2) return 0;
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t got = 0;
+    while (got + 1 < static_cast<ssize_t>(cap)) {
+        const ssize_t n = ::read(fd, buf + got, static_cast<std::size_t>(cap) - static_cast<std::size_t>(got) - 1);
+        if (n <= 0) break;
+        got += n;
+    }
+    ::close(fd);
+    buf[got] = '\0';
+    return got;
+}
+
+// The first number such a line holds, as the cgroup files spell it: -1 when the line names none ("max", "infinity",
+// a v1 sentinel, or text that does not start with a digit).
+long long read_small_number(const char* path) {
+    char line[128];
+    return read_small_file(path, line, sizeof line) ? fnx::seat::parse_limit_kib(line) : -1;
+}
+
+// This process's memory cgroup path, out of /proc/self/cgroup: empty when nothing names one. A v2 box writes one
+// line, "0::<path>"; a v1 box writes one line per controller, and its memory line is "<n>:memory:<path>". Filled once
+// into static storage and handed out as a plain C string, so nothing on the drain path ever asks the heap.
+const char* zb_mem_cgroup_path() {
+    static const char* const path = []() -> const char* {
+        static char found[1024];
+        char raw[8192];
+        const ssize_t got = read_small_file("/proc/self/cgroup", raw, sizeof raw);
+        if (got <= 0) return found;   // no file, no cgroup named
+        for (char* line = raw; *line;) {
+            char* nl = std::strchr(line, '\n');
+            if (nl) *nl = '\0';
+            const char* rest = nullptr;
+            if (std::strncmp(line, "0::", 3) == 0)
+                rest = line + 3;   // v2: the one line there is
+            else if (const char* m = std::strstr(line, ":memory:"))
+                rest = m + 8;   // v1: the memory controller's line
+            if (rest) {
+                std::size_t n = 0;
+                while (n + 1 < sizeof found && rest[n]) ++n;
+                found[n] = '\0';
+                while (n > 0 && (found[n - 1] == '\n' || found[n - 1] == '\r')) found[--n] = '\0';
+                break;
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+        return found;
+    }();
+    return path;
+}
+
+// What this process may still take before its own cgroup stops it, in KiB; -1 when no cgroup names a limit. The
+// engine lives inside a systemd scope whose memory.max is 56 GiB (measured: 60129542144 bytes, with memory.current
+// at 47.19 GiB on a box whose /proc/meminfo called itself 32..36 GiB free), and the kernel evicts against the scope
+// rather than against the machine. cgroup v2's pair first, v1's two differently-named files as the fallback.
+long long zb_cgroup_room_kib() {
+    const char* const path = zb_mem_cgroup_path();
+    if (!path[0]) return -1;
+    char file[1200];
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup%s/memory.max", path);
+    const long long limit_v2 = read_small_number(file);
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup%s/memory.current", path);
+    const long long head_v2 = fnx::seat::cgroup_headroom_kib(limit_v2, read_small_number(file));
+    if (head_v2 >= 0) return head_v2;
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup/memory%s/memory.limit_in_bytes", path);
+    const long long limit_v1 = read_small_number(file);
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup/memory%s/memory.usage_in_bytes", path);
+    return fnx::seat::cgroup_headroom_kib(limit_v1, read_small_number(file));
+}
+}  // namespace
+
 // ---------------------------------------------------------------- FNX_ZB_DRAIN: the pages a cold read leaves behind
 //
 // A zero boot has no page-locked expert originals, so every cold row is cut out of the model's own mapping (src/
@@ -2539,22 +2617,31 @@ void Model::prepare_cold_pools() {
 // before reads GiB of it -- pages the host then keeps, because keeping them is what a page cache does. i_zb1 is what
 // that costs on a 64 GiB box: one 12,831-token prompt left 6.51 GiB of the run in swap and took 469,242 major faults
 // doing it, because the pages it filled were the pages the kernel chose to evict the engine's own 27.5 GiB token
-// table from. The two answers are the run's own MemAvailable and a floor: over the floor the pages stay (a warm re-read
-// is worth what a normal boot's warm read was always worth), under it a streamed layer hands exactly the pages it just
-// touched back -- this process's page tables first, then the cache behind them, in the order the load's own drop uses
-// (src/model.cpp's gguf page drop). Nothing is handed back that the span did not touch, and the mapping is read-only,
-// so the worst a hand-back can cost a neighbour is a page fault that reads the same bytes back off the same file.
+// table from. j_zb1 is what a gate alone costs: the drain never fired there, because every sample of MemAvailable
+// called the box 32..36 GiB free the whole way to 8.18 GiB in swap and 1,107,632 major faults -- that figure counts
+// the clean cache a streaming read is filling, and the 56 GiB cgroup the launcher put the engine in is nowhere in it.
+// So the floor is off by default (FNX_ZB_DRAIN_FLOOR_MIB=0: hand back whatever was streamed), and when a floor is
+// set the answer is the narrower of MemAvailable and the room this process's own cgroup still has. Under a floor, as
+// without one, a streamed layer hands back exactly the pages it just touched -- this process's page tables first,
+// then the cache behind them, in the order the load's own drop uses (src/model.cpp's gguf page drop). Nothing is
+// handed back that the span did not touch, and the mapping is read-only, so the worst a hand-back can cost a
+// neighbour is a page fault that reads the same bytes back off the same file.
 bool Model::zb_drain_wanted(long long* avail_kib) const {
     if (!fnx::seat::drain_on()) return false;
     const long long floor_kib = fnx::seat::drain_floor_kib();
-    if (floor_kib <= 0) return false;
-    // The pass asks this once a layer, and the file is a syscall and a parse: keep the answer for a quarter of a
+    if (floor_kib <= 0) {
+        // No gate, and nothing to read: the default costs no syscall at all, which matters because a prompt pass
+        // asks this once a layer. What a pass streamed it does not need again, so the pages go back.
+        if (avail_kib) *avail_kib = -1;
+        return true;
+    }
+    // The pass asks this once a layer, and the answer costs two small files and a parse: keep it for a quarter of a
     // second. The steady clock, so a host that moves its wall clock cannot freeze the answer in place.
     static std::atomic<long long> s_at_ns{0};
-    static std::atomic<long long> s_avail{-1};
+    static std::atomic<long long> s_room{-1};
     const long long now = (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now().time_since_epoch()).count();
-    long long avail = s_avail.load(std::memory_order_relaxed);
+    long long room = s_room.load(std::memory_order_relaxed);
     if (now - s_at_ns.load(std::memory_order_relaxed) > 250000000LL) {
         std::ifstream f("/proc/meminfo");
         std::string line;
@@ -2564,12 +2651,12 @@ bool Model::zb_drain_wanted(long long* avail_kib) const {
             read_avail = fnx::seat::mem_avail_kib(line.c_str());
             break;
         }
-        avail = read_avail;
-        s_avail.store(avail, std::memory_order_relaxed);
+        room = fnx::seat::pressure_kib(read_avail, zb_cgroup_room_kib());
+        s_room.store(room, std::memory_order_relaxed);
         s_at_ns.store(now, std::memory_order_relaxed);
     }
-    if (avail_kib) *avail_kib = avail;
-    return fnx::seat::want_drain(avail, floor_kib);
+    if (avail_kib) *avail_kib = room;
+    return fnx::seat::want_drain(room, floor_kib);
 }
 
 void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
@@ -2619,16 +2706,20 @@ void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
     s_total.store(total, std::memory_order_relaxed);
     if (!said || total / LOG_EVERY > before / LOG_EVERY) {
         said = true;
-        long long avail = -1;
-        zb_drain_wanted(&avail);   // the cached answer: printing a line costs no second read
-        char freeb[64];
-        if (avail >= 0)
-            std::snprintf(freeb, sizeof freeb, "%s free", size_text((double) avail * 1024.0).c_str());
+        long long room = -1;
+        zb_drain_wanted(&room);   // the cached answer: printing a line costs no second read
+        const long long floor_kib = fnx::seat::drain_floor_kib();
+        char room_b[128];
+        if (floor_kib <= 0)
+            std::snprintf(room_b, sizeof room_b, "no floor set");
+        else if (room >= 0)
+            std::snprintf(room_b, sizeof room_b, "%s of room under a floor of %lld MiB",
+                          size_text((double) room * 1024.0).c_str(), floor_kib / 1024);
         else
-            std::snprintf(freeb, sizeof freeb, "MemAvailable not reported");
-        std::fprintf(stderr, "fnx: zero boot: streamed expert pages handed back: %s in all (%s this layer), %s under the"
-                             " drain's floor (FNX_ZB_DRAIN_FLOOR_MIB)\n",
-                     size_text((double) total).c_str(), size_text((double) handed).c_str(), freeb);
+            std::snprintf(room_b, sizeof room_b, "no room reported under a floor of %lld MiB", floor_kib / 1024);
+        std::fprintf(stderr, "fnx: zero boot: streamed expert pages handed back: %s in all (%s this layer), %s"
+                             " (the room is the narrower of MemAvailable and this cgroup: FNX_ZB_DRAIN_FLOOR_MIB)\n",
+                     size_text((double) total).c_str(), size_text((double) handed).c_str(), room_b);
     }
 }
 

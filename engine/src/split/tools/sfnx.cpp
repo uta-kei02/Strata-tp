@@ -1158,6 +1158,9 @@ struct Server {
                      st.decode_ms / std::max(1, st.rounds));
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
+        // With FNX_LOAD_TRACE=1 this prints what the pass spent its time on, and clears the counters: the prewarm and
+        // the cut apart, so a slow prompt shows whether the file or the copy was the one waiting. Off: a branch.
+        fnx::load_dump("turn: counters, after a slot's pass");
     }
 
     void admit(const GenReq& r) {

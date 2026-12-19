@@ -28,6 +28,8 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#include <functional>
+#include <thread>
 
 #include "env.hpp"
 #ifndef SPLIT_ZERO_BOOT_HPP
@@ -272,16 +274,62 @@ inline long long mem_avail_kib(const char* text) {
     return v;
 }
 
-// Is the host under the pressure that makes a streamed layer hand its pages back? An unreadable MemAvailable answers
-// no: the run then behaves exactly as it did before anyone measured, rather than advising every layer on a guess.
-inline bool want_drain(long long avail_kib, long long floor_kib) {
-    if (avail_kib < 0 || floor_kib <= 0) return false;
-    return avail_kib < floor_kib;
+// Is the host under the pressure that makes a streamed layer hand its pages back?
+//
+// A floor at or below zero names no gate at all, and that is the default: what a pass streamed it does not need
+// again, so the pages go back however full the host looks. j_zb1 is why a gate could not be the rule -- the run
+// handed nothing back, ended with 8.18 GiB in swap and 1,107,632 major faults, and every sample of MemAvailable
+// along the way said 32..36 GiB free, because that figure counts the clean page cache a streaming read fills and
+// knows nothing of the 56 GiB cgroup this engine lives inside. A number that rises while the run drowns is not a
+// gate; it is only worth comparing against something that already names a limit.
+//
+// With a floor set, `room_kib` is what the answer was based on -- the narrower of MemAvailable and the room the
+// process's own cgroup still has (Model::zb_drain_wanted). An unnamed reading there answers no: the run then keeps
+// its pages exactly as it did before anyone measured, rather than advising every layer on a guess.
+inline bool want_drain(long long room_kib, long long floor_kib) {
+    if (floor_kib <= 0) return true;
+    if (room_kib < 0) return false;
+    return room_kib < floor_kib;
+}
+
+// A cgroup's own limit, as its file spells it: "max" and "infinity" name no limit, and so does a line that cannot
+// be read. Bytes become KiB. The v1 kernel writes its "no limit" sentinel as 2^63-1 rounded down to a page, which
+// is a number rather than a word, so anything at or above 2^62 bytes is read as no limit too.
+inline long long parse_limit_kib(const char* text) {
+    if (!text) return -1;
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0') return -1;
+    if (std::strncmp(p, "max", 3) == 0 || std::strncmp(p, "infinity", 8) == 0) return -1;
+    char* end = nullptr;
+    const long long v = std::strtoll(p, &end, 10);
+    if (!end || end == p || v < 0) return -1;
+    if (v >= (1LL << 62)) return -1;   // the sentinel, not a limit
+    return v / 1024;
+}
+
+// How much a cgroup would still let this process take: its limit minus what it holds now. Either half unnamed
+// ("max", a file that is not there) answers -1, and a group already over its limit answers 0.
+inline long long cgroup_headroom_kib(long long limit_kib, long long current_kib) {
+    if (limit_kib <= 0 || current_kib < 0) return -1;
+    const long long room = limit_kib - current_kib;
+    return room > 0 ? room : 0;
+}
+
+// The room worth believing: the narrower of what the host calls free and what this process's cgroup still has. j_zb1
+// needs both halves -- the free figure saw 32..36 GiB throughout a run that its own cgroup had already taken 47 GiB
+// of, and the cgroup figure says nothing at all on a box that puts the engine in a scope with no limit. Neither named:
+// -1, which with a floor set means keep the pages.
+inline long long pressure_kib(long long avail_kib, long long headroom_kib) {
+    if (avail_kib < 0) return headroom_kib;
+    if (headroom_kib < 0) return avail_kib;
+    return avail_kib < headroom_kib ? avail_kib : headroom_kib;
 }
 
 // The switch and its floor, read once for the life of the process: FNX_ZB_DRAIN (default on) and
-// FNX_ZB_DRAIN_FLOOR_MIB (default 8192 MiB free). An unreadable value leaves the default, the way every other FNX_*
-// knob does, because a typo in a knob must not change what a run does with its page cache.
+// FNX_ZB_DRAIN_FLOOR_MIB (default 0: no floor, so what a pass streamed it hands back). An unreadable value leaves
+// the default, the way every other FNX_* knob does, because a typo in a knob must not change what a run does with
+// its page cache.
 inline bool drain_on() {
     static const bool v = []() {
         try {
@@ -294,15 +342,61 @@ inline bool drain_on() {
 }
 inline long long drain_floor_kib() {
     static const long long v = []() {
-        long long mib = 8192;
+        long long mib = 0;
         try {
-            mib = env_int("FNX_ZB_DRAIN_FLOOR_MIB", 8192);
+            mib = env_int("FNX_ZB_DRAIN_FLOOR_MIB", 0);
         } catch (const std::exception&) {
-            mib = 8192;
+            mib = 0;
         }
-        return mib > 0 ? mib * 1024 : 0;   // 0: the floor is off, and want_drain answers no
+        return mib > 0 ? mib * 1024 : 0;   // 0 or below: no gate, and want_drain answers yes
     }();
     return v;
+}
+
+// How many threads a cold batch may read the model's file on. FNX_ZB_CUT_THREADS (default 8), kept inside 1..16:
+// the launcher's cgroup gives this engine 16 CPUs (measured: the app scope's cpu.max), so a ninth reader past that
+// buys queueing rather than bytes.
+inline int clamp_cut_threads(int v) {
+    if (v <= 0) return 8;
+    return v > 16 ? 16 : v;
+}
+inline int cut_threads() {
+    static const int v = []() {
+        int n = 8;
+        try {
+            n = env_int("FNX_ZB_CUT_THREADS", 8);
+        } catch (const std::exception&) {
+            n = 8;
+        }
+        return clamp_cut_threads(n);
+    }();
+    return v;
+}
+
+// Split n items over at most `threads` workers -- the calling thread included, and it takes the FIRST range while
+// the helpers take the rest. A batch of one number needs no helper at all, so it starts none. n <= 0 or a null body does nothing at all, which is what a pass with no
+// cold rows pays. body(a, b) is called once per worker with half-open ranges that tile [0, n), and every worker is
+// joined before this returns.
+//
+// CPU reads only: a body that touches a card would race the caller's stream, and nothing here is device-aware. A
+// body must not throw -- a helper that dies with an exception on its hands would take the process down, and every
+// body this file has ever handed it is a loop of reads that answers by return value.
+inline void fan_out(int n, int threads, const std::function<void(int, int)>& body) {
+    if (n <= 0 || !body) return;
+    int nth = threads <= 0 ? 8 : threads;
+    if (nth > n) nth = n;
+    if (nth <= 1) {
+        body(0, n);
+        return;
+    }
+    std::vector<std::thread> helpers;
+    helpers.reserve((size_t) (nth - 1));
+    for (int t = 1; t < nth; ++t)
+        helpers.emplace_back([&, t]() {
+            body((int) ((long long) n * t / nth), (int) ((long long) n * (t + 1) / nth));
+        });
+    body(0, (int) ((long long) n / nth));
+    for (std::thread& h : helpers) h.join();
 }
 
 // How many cold rows to cut, copy and hand back in one go. Each batch ends on a stream sync, so a bigger batch is

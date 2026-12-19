@@ -119,22 +119,28 @@ void t2_the_pressure_gate() {
     check(fnx::seat::mem_avail_kib("MemAvailable:   -5 kB\n") == -1, "2: a negative MemAvailable answered a number");
     check(fnx::seat::mem_avail_kib("MemAvailable:  \n") == -1, "2: an empty MemAvailable answered a number");
 
-    // the gate itself. The default floor is 8192 MiB (FNX_ZB_DRAIN_FLOOR_MIB); at it the run behaves as it always did
+    // The gate itself, with a floor set: the drain runs only where the room has fallen under it, and a room nobody
+    // named is not a reason to advise anything. j_zb1 is why a floor alone cannot be the rule -- MemAvailable read
+    // 32..36 GiB through a run that ended with 8.18 GiB in swap, because that figure counts the clean cache a
+    // streaming read fills and knows nothing of the 56 GiB cgroup the run lives inside.
     const long long floor_kib = 8192 * 1024;
-    check(!fnx::seat::want_drain(floor_kib, floor_kib), "2: a host exactly at the floor drains");
-    check(fnx::seat::want_drain(floor_kib - 1, floor_kib), "2: a host a KiB under the floor does not drain");
-    check(!fnx::seat::want_drain(floor_kib + 1, floor_kib), "2: a host with room to spare drains");
-    check(!fnx::seat::want_drain(-1, floor_kib), "2: a host that named nothing drains on a guess");
-    check(!fnx::seat::want_drain(0, 0), "2: a floor of zero drains every layer");
-    check(!fnx::seat::want_drain(0, -1), "2: a floor below zero drains every layer");
+    check(!fnx::seat::want_drain(floor_kib, floor_kib), "2: a host exactly at a floor keeps its pages");
+    check(fnx::seat::want_drain(floor_kib - 1, floor_kib), "2: a host a KiB under a floor hands them back");
+    check(!fnx::seat::want_drain(floor_kib + 1, floor_kib), "2: a host with room over a floor keeps its pages");
+    check(!fnx::seat::want_drain(-1, floor_kib), "2: a room nobody named keeps its pages under a floor");
+    // With no floor -- the default -- there is no number to disbelieve, so every streamed layer hands its pages back.
+    check(fnx::seat::want_drain(0, 0), "2: no floor hands back a host with nothing free");
+    check(fnx::seat::want_drain(1LL << 40, 0), "2: no floor hands back a host that looks full of room");
+    check(fnx::seat::want_drain(-1, 0), "2: no floor hands back a room nobody named");
+    check(fnx::seat::want_drain(-1, -1), "2: a floor below zero hands back too");
 
-    // the knobs, at their defaults: on, and 8192 MiB under. Skipped when the harness itself set one, so a run that
-    // drives the knob elsewhere cannot be failed by an assertion about what the knob defaults to.
+    // The knobs, at their defaults: on, with no floor. Skipped when the harness itself set one, so a run that drives
+    // the knob elsewhere cannot be failed by an assertion about what the knob defaults to.
     if (!std::getenv("FNX_ZB_DRAIN"))
         check(fnx::seat::drain_on(), "2: a zero boot without FNX_ZB_DRAIN leaves its streamed pages behind");
     if (!std::getenv("FNX_ZB_DRAIN_FLOOR_MIB"))
-        check(fnx::seat::drain_floor_kib() == 8192 * 1024, "2: the drain's default floor is not 8192 MiB");
-    verdict("t2 the drain runs only where the host is out of room");
+        check(fnx::seat::drain_floor_kib() == 0, "2: the drain's default floor is not zero");
+    verdict("t2 the drain answers a floor it can believe, and always without one");
 }
 
 // ---------------------------------------------------------------- 3. how wide a cold batch may be

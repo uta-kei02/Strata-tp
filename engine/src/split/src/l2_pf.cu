@@ -7,6 +7,7 @@
 #include "model.hpp"
 #include "kernels.hpp"
 #include "zero_boot.hpp"   // FNX_ZERO_BOOT: a streamed expert with no page-locked copy is cut out of the file
+#include "load_trace.hpp"   // FNX_LOAD_TRACE: what a slot's file reads actually cost
 #include "expert_fill.hpp"   // ... with the same row layout the loader and l2_banks.cu use
 #include "l2_pf_regions.hpp"   // ... and a layer wider than one streamed slot owns a run of them
 #include "../../tpopt/tp_opt.hpp"
@@ -1291,6 +1292,28 @@ static bool fill_slot(int q) {
         zb_line = line;
         return zb_line;
     };
+    // The pages this fill is about to read, brought in by several threads at once. A streamed piece is a strided read
+    // of the model's own mapping, and one thread doing them in order measured 0.38 GiB/s of a 6.4 GB/s device on this
+    // very file (448 KiB reads 2.1 MiB apart: 1.37 GiB/s across four threads, 1.90 across eight). The copy loop below
+    // is untouched -- same pieces, same order, same stream -- so the ring and its events keep exactly the semantics
+    // they had; only the pages arrive before the copy that reads them asks for them. A boot with page-locked originals
+    // has no geo pieces, and this whole block is behind that switch.
+    unsigned long long geo_bytes = 0;
+    double t_fill = 0.0;
+    if (fnx::zero_boot()) {
+        for (const Piece& pc : s.pieces[(size_t) q])
+            if (pc.geo) geo_bytes += (unsigned long long) pc.len;
+        const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+        if (geo_bytes)
+            fnx::seat::fan_out((int) s.pieces[(size_t) q].size(), fnx::seat::cut_threads(), [&](int a, int b) {
+                for (int i = a; i < b; ++i) {
+                    const Piece& pc = s.pieces[(size_t) q][(size_t) i];
+                    if (pc.geo) (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
+                }
+            });
+        fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
+        t_fill = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+    }
     for (const Piece& pc : s.pieces[(size_t) q]) {
         const char* src = pc.src;
         if (pc.geo) {
@@ -1317,6 +1340,27 @@ static bool fill_slot(int q) {
     }
     // the last line of the fill is marked like any other, so the next pass that reuses it waits for these copies
     zb_finish();
+    if (geo_bytes)
+        fnx::load_add("l2pf: slot rows cut and copied", fnx::load_ms() - t_fill, (long long) geo_bytes);
+    // FNX_ZB_DRAIN: the pages this fill read out of the model's mapping, handed straight back. A streamed slot's rows
+    // are read once and then live on the tier, so keeping the cache behind them buys the tier nothing while the kernel
+    // evicts the engine's own tables to make room for it -- j_zb1's 8.18 GiB in swap and 1,107,632 major faults are
+    // that trade, and the tier streamed a layer of it per pass. Ranges are the same per (geometry, expert run) ones
+    // the prefill hands back, so a page where a neighbour tensor's first byte lives is never advised away. A boot
+    // whose experts have page-locked originals has no geo pieces, so this whole block costs it nothing.
+    if (geo_bytes && s.mp && s.mp->zb_drain_wanted()) {
+        const std::vector<Piece>& v = s.pieces[(size_t) q];
+        for (size_t k = 0; k < v.size();) {
+            if (!v[k].geo) { ++k; continue; }
+            int last = v[k].expert;
+            size_t z = k + 1;
+            while (z < v.size() && v[z].geo == v[k].geo && v[z].expert == last + 1) { ++last; ++z; }
+            fnx::expert_fill::Span sp[3];
+            if (fnx::expert_fill::read_spans(*v[k].geo, (long long) v[k].expert, (long long) last + 1, sp) == 3)
+                s.mp->zb_drain_spans(sp, 3);
+            k = z;
+        }
+    }
     // and the fill has to be over before the layer's GEMM reads the slot. Bailing here is safe the same way a short
     // fill is - run_card(q) is read when the layer's chunk runs, which is later, so the cards take the whole layer back.
     for (int u = 0; !undelivered && u < rn; ++u) {

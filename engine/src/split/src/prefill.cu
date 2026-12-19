@@ -17,6 +17,7 @@
 #include "l2_offload.hpp"   // rev.15-M3-1: FNX_L2_DROP_HOST asks a short pass to run the arena's experts on the tier
 #include "l2_banks.hpp"   // FNX_L2_BANK_MIB: a bank lease left rows only host RAM can answer
 #include "zero_boot.hpp"   // FNX_ZERO_BOOT: a stage row with no page-locked original comes out of the model's own file
+#include "load_trace.hpp"   // FNX_LOAD_TRACE: what a cold layer's file reads actually cost, per pass
 #include "warm_pass.hpp"   // FNX_ZERO_BOOT: the warm-up is the one pass a zero boot lets answer with zeros
 #include "expert_fill.hpp"   // ... cut the same row the loader would have cut, for the rows past the stage
 #include "l2_pf_regions.hpp"   // ... and how many of them there are, said once per layer before anything is reserved
@@ -1889,6 +1890,27 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 // keeps a quarter of it free for the other readers), so the batch now grows as far as the pool allows.
                 const size_t kZbBatch = (size_t) fnx::seat::zb_batch_rows(cap_rows, 32);
                 held.reserve(kZbBatch);
+                const long long row_bytes =
+                    (size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l]
+                        ? (long long) (w.cold_pool[(size_t) l]->geo.gs + w.cold_pool[(size_t) l]->geo.ds)
+                        : 0;
+                // The pages this layer is about to read, brought in by several threads at once. A cold row is a strided
+                // read of the model's own mapping -- gate half, up half, then one block slice per output row of down --
+                // and one thread doing those back to back measured 0.38 GiB/s of a 6.4 GB/s device on this very file
+                // (448 KiB reads 2.1 MiB apart: 1.37 GiB/s across four threads, 1.90 across eight). i_zb1's 77..199 s
+                // passes are that shape. Nothing below changes: the same rows, in the same order, cut by the same
+                // ensure() and released the same way -- only their pages arrive before the copy asks for them.
+                if (row_bytes > 0) {
+                    const fnx::expert_fill::RowGeo& geo = w.cold_pool[(size_t) l]->geo;
+                    const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                    fnx::seat::fan_out((int) p.cold[l].size(), fnx::seat::cut_threads(), [&](int a, int b) {
+                        for (int i = a; i < b; ++i)
+                            (void) fnx::expert_fill::touch_row(geo, (long long) p.cold[l][(size_t) i].e);
+                    });
+                    fnx::load_add("prefill: cold rows prewarmed from the file", fnx::load_ms() - t_pre,
+                                  (long long) p.cold[l].size() * row_bytes);
+                }
+                const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
                 int gone = 0;
                 for (const Pf::Cold& cr : p.cold[l]) {
                     const char* row = nullptr;
@@ -1916,6 +1938,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                              " answer; this pass read what the stage already held\n", l, gone);
                     }
                 }
+                fnx::load_add("prefill: cold rows cut and staged", fnx::load_ms() - t_st,
+                              (long long) p.cold[l].size() * row_bytes);
             }
             // FNX_ZERO_BOOT: the rows past the stage. They spend no cold-pool row at all - each one is cut straight
             // out of the model's own mapping into the page-locked buffer the table above already pointed at, and the
@@ -1925,11 +1949,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             // already means. The write lands before ev_ready, so the layer that reads it waits for it.
             if (!p.cold_ip[l].empty()) {
                 const ColdPool* cp = (size_t) l < w.cold_pool.size() ? w.cold_pool[(size_t) l].get() : nullptr;
+                // The same warm-up for the rows past the stage: they are cut straight out of the mapping, one after
+                // another, by this one thread -- the slowest shape a file has.
+                const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                if (cp)
+                    fnx::seat::fan_out((int) p.cold_ip[l].size(), fnx::seat::cut_threads(), [&](int a, int b) {
+                        for (int i = a; i < b; ++i)
+                            (void) fnx::expert_fill::touch_row(cp->geo, (long long) p.cold_ip[l][(size_t) i].e);
+                    });
+                fnx::load_add("prefill: overflow rows prewarmed from the file", fnx::load_ms() - t_pre,
+                              cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
                 if (p.ev_done[l & 1] && cudaEventSynchronize(p.ev_done[l & 1]) != cudaSuccess)
                     (void) cudaGetLastError();
+                const double t_cut = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
                 int gone = 0;
                 for (const Pf::ColdIp& ci : p.cold_ip[l])
                     if (!cp || !fnx::expert_fill::fill_row(cp->geo, (long long) ci.e, ci.gu)) ++gone;
+                fnx::load_add("prefill: overflow rows cut into pinned", fnx::load_ms() - t_cut,
+                              cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
                 if (gone) {
                     static int ip_gone_said = 0;
                     if (ip_gone_said < 3) {

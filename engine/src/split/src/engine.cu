@@ -1495,6 +1495,34 @@ int Engine::zero_hydrate(int max_rows) {
     for (int c = 0; c < NCARD; ++c)
         if (!ctx[(size_t) c].wins.empty()) slot_ptrs[(size_t) c] = ctx[(size_t) c].slot_of.data();
     const std::vector<int> cand = fnx::seat::hydrate_candidates(slot_ptrs.data(), NCARD, NL * NEXP, m_.score.data());
+    // The rows this tick is about to seat, brought in by several threads at once. They are strided reads of the
+    // model's own mapping, and one thread at a time measured 0.38 GiB/s of a 6.4 GB/s device on this very file; the
+    // refill that took a 30 s idle window to seat 24 rows is that shape. The candidate list is every empty seat of
+    // the model ranked by the route file -- 24,576 entries -- while a tick seats max_rows, so warming more than twice
+    // what the tick can take would read rows it throws away. A card that already has the expert, or has no window for
+    // its layer, is not warmed either: this tick would not seat it.
+    if (!cand.empty()) {
+        const size_t n_pre = std::min<size_t>(cand.size(), (size_t) std::max(1, max_rows) * 2);
+        const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+        std::atomic<unsigned long long> warmed{0};
+        fnx::seat::fan_out((int) n_pre, fnx::seat::cut_threads(), [&](int a, int b) {
+            for (int t = a; t < b; ++t) {
+                const int i = cand[(size_t) t];
+                const int l = i / NEXP;
+                for (int c = 0; c < NCARD; ++c) {
+                    Ctx& x = ctx[(size_t) c];
+                    if (x.slot_of.empty() || x.slot_of[(size_t) i] >= 0) continue;
+                    if (l >= (int) x.win_of.size() || x.win_of[(size_t) l] < 0) continue;
+                    if (l >= (int) x.w->cold_pool.size() || !x.w->cold_pool[(size_t) l]) continue;
+                    const fnx::expert_fill::RowGeo& geo = x.w->cold_pool[(size_t) l]->geo;
+                    if (fnx::expert_fill::touch_row(geo, (long long) (i % NEXP)))
+                        warmed += (unsigned long long) (geo.gs + geo.ds);
+                }
+            }
+        });
+        fnx::load_add("zero boot: hydrate rows prewarmed from the file", fnx::load_ms() - t_pre,
+                      (long long) warmed.load(std::memory_order_relaxed));
+    }
     int put = 0;   // experts seated on every card that was missing them, and the tick's own cap
     for (int i : cand) {
         if (put >= max_rows) break;

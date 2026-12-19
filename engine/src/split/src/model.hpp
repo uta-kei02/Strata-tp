@@ -325,9 +325,11 @@ struct Model {
     // the file or locking a page. A pool maps its chunks as rows arrive; the load calls this once, after the cards are
     // placed, and only while the switch is on (src/zero_boot.hpp).
     void prepare_cold_pools();
-    // FNX_ZB_DRAIN: is the host under the pressure that makes a streamed layer hand the model's pages back? Reads
-    // /proc/meminfo at most every 250 ms, because a prompt pass asks this once a layer and the file is not free.
-    // `avail_kib`, when given, takes the MemAvailable the answer was based on (-1: the host named none).
+    // FNX_ZB_DRAIN: should a streamed layer hand the model's pages back? With no floor set -- the default,
+    // FNX_ZB_DRAIN_FLOOR_MIB=0 -- the answer is yes and nothing is read at all. With a floor, it reads /proc/meminfo
+    // and this process's memory cgroup at most every 250 ms, because a prompt pass asks this once a layer and neither
+    // file is free. `avail_kib`, when given, takes the room the answer was based on: the narrower of MemAvailable and
+    // the room this process's cgroup still has (-1: neither named one).
     bool zb_drain_wanted(long long* avail_kib = nullptr) const;
     // FNX_ZB_DRAIN: hand the spans one cold read just touched back to the operating system -- this process's page
     // tables first (madvise), then the page cache behind them (posix_fadvise). Each span belongs to whichever shard
