@@ -33,6 +33,8 @@
 #include <mutex>
 #include <vector>
 
+#include "load_trace.hpp"   // FNX_LOAD_TRACE: one named counter for the rows this pool actually cut
+
 namespace fnx {
 namespace l3 {
 
@@ -112,10 +114,14 @@ public:
     // the prompt pass that has to stage it -- passes wait and sleeps until the builder holding the claim is done.
     // Waiting is the only way a mandatory read can be guaranteed not to drop an expert on the floor, which is what
     // keeps a model that started with empty seats answering with real numbers instead of zeros.
-    int ensure(int expert, const char** out, bool wait = false) {
-        if (!wait) return ensure_now(expert, out);
+    // `built`, when given, answers true only when this call was the one that read the row out of the source. A call
+    // that found it already here, or that slept until somebody else finished it, says false: which is what a caller
+    // counting file reads wants, because a row read twice is still one row read.
+    int ensure(int expert, const char** out, bool wait = false, bool* built = nullptr) {
+        if (built) *built = false;
+        if (!wait) return ensure_now(expert, out, built);
         for (;;) {
-            const int r = ensure_now(expert, out);
+            const int r = ensure_now(expert, out, built);
             if (r != BUILDING) return r;
             std::unique_lock<std::mutex> lk(mu_);
             // re-check under the lock: a builder moves the state and notifies while holding this same lock, so a
@@ -129,7 +135,7 @@ public:
 
 private:
     // the single look half of ensure(): one attempt, never sleeps
-    int ensure_now(int expert, const char** out) {
+    int ensure_now(int expert, const char** out, bool* built = nullptr) {
         if (out) *out = nullptr;
         if (expert < 0 || expert >= nexp_ || !src_.fill || !src_.row_bytes) {
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
@@ -177,8 +183,13 @@ private:
         }
         lk.unlock();
 
-        // filled outside the lock: a cold read of a few MiB from the file must not hold up every other cold expert
+        // filled outside the lock: a cold read of a few MiB from the file must not hold up every other cold expert.
+        // The ruler's named counter sits here rather than at the callers because this is the only place that knows
+        // whether a byte was read: a hundred asks for a row that is already pinned cost nothing, and a caller that
+        // counted its own asks would report a hundred reads. Off: no clock, no lock, nothing stored.
+        const double t_cut = fnx::load_ms();
         const bool filled = src_.fill(src_.ud, expert, dst);
+        fnx::load_add("l3: cold expert rows cut out of the file", fnx::load_ms() - t_cut, (long long) rb);
 
         lk.lock();
         if (!filled) {
@@ -192,6 +203,7 @@ private:
         s.st.store(READY, std::memory_order_release);  // the bytes, then the address, then READY
         s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         ct_.built.fetch_add(1, std::memory_order_relaxed);
+        if (built) *built = true;  // this thread, and only this thread, read the row
         s.ref.fetch_add(1, std::memory_order_acq_rel);  // the builder hands its own row to the asker, pinned
         cv_.notify_all();  // every reader asleep on any row can now look, and this row is there for them
         lk.unlock();

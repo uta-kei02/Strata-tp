@@ -17,6 +17,7 @@
 #include "l2_offload.hpp"   // rev.15-M3-1: FNX_L2_DROP_HOST asks a short pass to run the arena's experts on the tier
 #include "l2_banks.hpp"   // FNX_L2_BANK_MIB: a bank lease left rows only host RAM can answer
 #include "zero_boot.hpp"   // FNX_ZERO_BOOT: a stage row with no page-locked original comes out of the model's own file
+#include "warm_pass.hpp"   // FNX_ZERO_BOOT: the warm-up is the one pass a zero boot lets answer with zeros
 #include "tap.hpp"   // tap=<dir>: a request's own tail rows, off until a GEN / BGEN line names a directory
 #include "../../tpopt/tp_opt.hpp"
 #if FNX_HIP
@@ -1298,8 +1299,15 @@ size_t Engine::pf_stage_bytes(int c) const {
         for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) l][(size_t) e] ? 0 : 1;
         most = std::max(most, n * (w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride));
     }
+    const char* named = std::getenv("FNX_PF_STAGE_MIB");
     const long long stage_mib = env_int("FNX_PF_STAGE_MIB", 384);
     if (stage_mib < 0) throw std::runtime_error("FNX_PF_STAGE_MIB: want MiB >= 0, got " + std::to_string(stage_mib));
+    // FNX_ZERO_BOOT: the 384 MiB default was sized against a boot where most experts already sit in a device slot or a
+    // page-locked copy, so the rows a stage has to carry are the tail of a layer. A zero boot has no such thing: every
+    // expert of every layer is a row the stage may be asked for, and a stage capped at 384 MiB ran out of rows partway
+    // through layer 0 (347 of 512) and refused the request outright. Left unnamed under a zero boot the stage is sized
+    // for a whole layer; a value the operator named by hand still wins, and still throws when it is negative.
+    if (fnx::zero_boot() && !named) return most;
     return std::min(most, (size_t) stage_mib << 20);
 }
 
@@ -1379,7 +1387,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (pf_lease && !pf_[0]->stage[0])
         throw Refused("prefill: a bank lease left rows only host RAM can answer, and this run has no prompt stage"
                       " (FNX_PF_STAGE_MIB)");
-    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || pf_lease);
+    // FNX_ZERO_BOOT: a pass that does not stage reads the expert table the graphs were captured against, and on a zero
+    // boot a published seat still points at its zeroed pool -- so a 99-token prompt read a whole layer of zeros, agreed
+    // with nothing and answered EOS on its first token. Every real pass under a zero boot therefore stages, however few
+    // rows it carries, and the rows come from the tier or out of the model's file one at a time. The warm-up is the one
+    // pass that keeps answering with zeros: it exists to open the kernels and capture the windows, and staging here
+    // would read a layer of rows per pass before the run has routed a single expert.
+    const bool zb_stage = fnx::zero_boot() && !fnx::warm_pass::on();
+    if (zb_stage && !pf_[0]->stage[0])
+        throw Refused("prefill: a zero boot leaves no page-locked copy for a pass to read in place, and this run has no"
+                      " prompt stage (FNX_PF_STAGE_MIB)");
+    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || pf_lease || zb_stage);
     int K = PF_PASS;
     for (const Pf* p : pf_) K = std::min(K, p->pass);
     if (pass_rows_ > 0) K = std::max(1, std::min(K, pass_rows_ / pf_c_));

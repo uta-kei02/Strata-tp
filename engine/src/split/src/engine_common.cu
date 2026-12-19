@@ -7,6 +7,7 @@
 #include "l2_offload.hpp"
 #include "load_trace.hpp"
 #include "zero_boot.hpp"   // FNX_ZERO_BOOT: the warm-up's length, and the promotions it must not spend
+#include "warm_pass.hpp"   // the detached host workers cannot see warming_, but they can see this
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -349,6 +350,9 @@ void Engine::batch_graph_stash(int T) {
 void Engine::warm_graphs() {
     const int was = cur_;
     const double t_warm = fnx::load_ms();
+    // the same span, spelled where the threads that cut cold rows can read it: warming_ above is a member, and the
+    // host MoE workers were detached before they could ever hold an Engine (src/warm_pass.hpp)
+    const fnx::warm_pass::Guard warm_guard;
     warming_ = true;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);

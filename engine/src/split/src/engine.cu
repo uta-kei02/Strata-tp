@@ -13,6 +13,7 @@
 #include "l2_sim_trace.hpp"
 #include "load_trace.hpp"
 #include "zero_boot.hpp"
+#include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -49,7 +50,7 @@ namespace fnx {
 // Null is the answer only when the row genuinely cannot be had (no pool for this layer, the pool refused, the source
 // cannot answer); the caller then says so out loud rather than answering with a silent zero.
 // Off, nothing calls this: every pair a reader can ask about was page-locked at load.
-fnx::l3::Pool* cold_pair(const CardW& w, int l, int e, bool must, const char** gu, const char** dn) {
+fnx::l3::Pool* cold_pair(const CardW& w, int l, int e, bool must, const char** gu, const char** dn, bool* built = nullptr) {
     if (gu) *gu = nullptr;
     if (dn) *dn = nullptr;
     if (l < 0 || l >= NL || e < 0 || e >= NEXP) return nullptr;
@@ -57,7 +58,7 @@ fnx::l3::Pool* cold_pair(const CardW& w, int l, int e, bool must, const char** g
     const ColdPool* cp = w.cold_pool[(size_t) l].get();
     if (!cp->pool || !cp->geo.ok) return nullptr;
     const char* row = nullptr;
-    if (cp->pool->ensure(e, &row, must) != fnx::l3::OK || !row) return nullptr;
+    if (cp->pool->ensure(e, &row, must, built) != fnx::l3::OK || !row) return nullptr;
     // The row is only an answer if it is laid out the way this card's readers read one: gate|up first, then the down
     // slice at the offset the layer's own stride says. That is the same test l2_pf.cu makes before it streams a file
     // row into a tier slot; here it guards the host MoE worker (which splits the row at gu_e_stride / 2), the arena
@@ -623,6 +624,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     // One row per worker, made once before the first round; the knob cannot move, so neither can this.
                     const bool f16 = merge_fp16();
                     const bool zb_moe = fnx::zero_boot();
+                    // FNX_ZERO_BOOT, again: a warm-up pass routes experts nobody asked for and throws the answer away,
+                    // so under a zero boot the rows it would cut out of the model's file are cut for nothing -- and cut
+                    // twice over, because the pool's bound is smaller than one layer's fan-out and the rows the warm-up
+                    // pushed through it are the rows the first real request then has to read again. The warm-up answers
+                    // with the same zeros a pool that cannot answer answers with, and the run pays for the reads it
+                    // needs. (src/warm_pass.hpp; the pass still runs the kernels, which is all it was ever for.)
+                    const bool warm_no_cold = zb_moe && fnx::warm_pass::on();
                     std::vector<float> row;
                     if (f16) row.resize((size_t) N);
                     while (true) {
@@ -679,10 +687,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 // readers (with the prompt pass) that a BUILDING answer cannot be handed to, since it
                                 // has no other way to answer this token.
                                 fnx::l3::Pool* pool = nullptr;
-                                if (!here && zb_moe) {
+                                bool cut = false;   // did this task read the row, or find it already here?
+                                if (!here && zb_moe && !warm_no_cold) {
                                     const char* gu = nullptr;
                                     const char* dn = nullptr;
-                                    pool = cold_pair(w, l, exp_id, true, &gu, &dn);
+                                    pool = cold_pair(w, l, exp_id, true, &gu, &dn, &cut);
                                     if (pool) {
                                         gate_ptr = (const uint8_t*) gu;
                                         up_ptr = gate_ptr + half_gu;
@@ -694,19 +703,30 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                     strata::ds4::gguf::gg_cpu_gate_up(fmt, gate_ptr, up_ptr, acts, 1, ffs, r0, r1, 0.0f);
                                     if (pool) {
                                         pool->release(exp_id);  // read: the page-locked room is the pool's again
-                                        const long long n = ppool->cold_reads.fetch_add(1, std::memory_order_relaxed) + 1;
-                                        if (n == 1 || n % 4096 == 0)
-                                            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP: %lld expert rows read "
-                                                         "out of the file, because no copy was in RAM for them%c",
-                                                         w.dev, n, 10);
+                                        // One row, one count. A task is a column slice, and one row answers every slice
+                                        // of its expert, so counting tasks reported ~20 reads where one had happened
+                                        // (ff_slice / FNX_TP_GU_STEP) and the line became a wall of them.
+                                        if (cut) {
+                                            const long long n = ppool->cold_reads.fetch_add(1, std::memory_order_relaxed) + 1;
+                                            if (n == 1 || n % 4096 == 0)
+                                                std::fprintf(stderr, "fnx: card %d CPU Hybrid TP: %lld expert rows read "
+                                                             "out of the file, because no copy was in RAM for them%c",
+                                                             w.dev, n, 10);
+                                        }
                                     }
                                 } else if (zb_moe) {
+                                    // The zeros are not optional: an answer row this task did not write still holds
+                                    // whatever the task before it left there, and the card adds whatever it finds.
                                     std::memset(&ppool->shared_ff[idx][r0], 0, (size_t) (r1 - r0) * sizeof(float));
-                                    const long long n = ppool->host_absent.fetch_add(1, std::memory_order_relaxed) + 1;
-                                    if (n == 1 || n % 4096 == 0)
-                                        std::fprintf(stderr, "fnx: card %d CPU Hybrid TP: %lld expert rows answered "
-                                                             "zero because neither RAM nor the file could give them%c",
-                                                     w.dev, n, 10);
+                                    // Counting them during a warm-up would be honest and useless: that pass has no
+                                    // answer to be missing, and the count would drown the real ones.
+                                    if (!warm_no_cold) {
+                                        const long long n = ppool->host_absent.fetch_add(1, std::memory_order_relaxed) + 1;
+                                        if (n == 1 || n % 4096 == 0)
+                                            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP: %lld expert rows answered "
+                                                                 "zero because neither RAM nor the file could give them%c",
+                                                         w.dev, n, 10);
+                                    }
                                 }
                             }
                         }
@@ -745,7 +765,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 // card is reading.
                                 const bool host_pair = down_ptr != nullptr && w.cpu_host_gu[g_idx] != nullptr;
                                 fnx::l3::Pool* pool = nullptr;
-                                if (!host_pair && zb_moe) {
+                                if (!host_pair && zb_moe && !warm_no_cold) {
                                     const char* gu = nullptr;
                                     const char* dn = nullptr;
                                     pool = cold_pair(w, l, exp_id, true, &gu, &dn);
