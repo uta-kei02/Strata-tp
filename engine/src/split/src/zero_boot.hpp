@@ -143,6 +143,54 @@ inline void order_hot_first(std::vector<int>& items, const double* score) {
     std::stable_sort(items.begin(), items.end(), [&](int a, int z) { return score[(size_t) a] > score[(size_t) z]; });
 }
 
+// Which pool windows the idle refill may seat into, and how many of their slots are in play. A model's layers sit in
+// up to EC_POOLS pools, and the pass used to look at one pool -- the arena's -- so a run started without FNX_ARENA
+// (arena_pool of -1, model.hpp:119) seated nothing at all and said nothing either. Every pool with slots in it is in
+// play; only the arena's own pool is narrowed to the window the engine has lent back, because the rest of that pool
+// is K/V pages. `n[p]` is a pool's slots, `arena_pool` the pool the arena borrows (-1: none), and `arena_win` how
+// many of that pool's slots are free of K/V -- -1 asks for the whole pool, 0 asks for none of it. Pools without slots
+// drop out, and a window wider than its pool is the pool. `out` holds `cap` entries and the scan stops once they are
+// full -- a table of one still finds the first pool with slots, it just cannot report the second. Returns how many
+// windows it wrote.
+struct HydrateWin {
+    int pool = -1;
+    int n_win = 0;
+};
+
+inline int hydrate_windows(const int* n, int n_pools, int arena_pool, int arena_win, HydrateWin* out, int cap) {
+    if (!n || !out || cap <= 0) return 0;
+    int k = 0;
+    for (int p = 0; p < n_pools && k < cap; ++p) {
+        if (n[(size_t) p] <= 0) continue;
+        int n_win = n[(size_t) p];
+        if (p == arena_pool) n_win = (arena_win < 0) ? n[(size_t) p] : arena_win;
+        if (n_win > n[(size_t) p]) n_win = n[(size_t) p];
+        if (n_win <= 0) continue;
+        out[k].pool = p;
+        out[k].n_win = n_win;
+        ++k;
+    }
+    return k;
+}
+
+// The experts at least one card has no seat for, hottest first. With tensor parallelism a card owns only its own
+// slice of a row, so half a pair seated answers nothing: the expert one card is missing while its peer already has
+// it is exactly the one this pass should try for, and it cannot try for what it does not see. The pairing rule (the
+// seats only when every card that lacks the expert has one) is what keeps the pair whole. An expert every card
+// already seats drops out, which is how a filled tier stops asking.
+inline std::vector<int> hydrate_candidates(const int* const* slot_of, int ncards, int n_items, const double* score) {
+    std::vector<int> out;
+    if (!slot_of || ncards <= 0 || n_items <= 0) return out;
+    for (int i = 0; i < n_items; ++i)
+        for (int c = 0; c < ncards; ++c)
+            if (slot_of[c] && slot_of[c][(size_t) i] < 0) {
+                out.push_back(i);
+                break;
+            }
+    order_hot_first(out, score);
+    return out;
+}
+
 // The cold pools' bound for one card, in MiB (FNX_L3_CAP_MIB). Read in one place, because two moments far apart have
 // to mean the same number: the host RAM check that runs before a single pool exists, and the pools themselves when
 // they are sized (Model::prepare_cold_pools). The loader's tolerance is part of the rule -- a value that is not a

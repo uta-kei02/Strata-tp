@@ -1280,8 +1280,12 @@ struct Server {
             // look at most. Only while nothing is decoding and the refill's own row cap allows a tick: a run with a
             // window in flight, or a refill with nothing left to do, waits exactly what this loop always waited. The
             // upkeep above has its own five-second gate, so a shorter wait here cannot make anything else run more.
-            static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 24);
-            static const auto hydrate_wait = std::chrono::milliseconds((int) fnx::env_int("FNX_ZERO_BOOT_HYDRATE_WAIT_MS", 250));
+            // 24 seats on a 250 ms wait is 96 seats a second: j_zb1 sat idle for 30 s and filled 1,872 tier rows while
+            // the cards' 12,070 seats needed two minutes. 64 seats every 25 ms is the same concession per second a
+            // request could otherwise be using, and a request that lands still wins the boundary -- the refill's own
+            // cap bounds one tick, and the wait only applies while nothing is queued and nothing is decoding.
+            static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 64);
+            static const auto hydrate_wait = std::chrono::milliseconds((int) fnx::env_int("FNX_ZERO_BOOT_HYDRATE_WAIT_MS", 25));
             const bool quiet = !any_decoding();
             const bool refill_waits = fnx::seat::may_hydrate(quiet, hydrate_rows) && e.zero_hydrate_pending();
             const auto idle_wait = refill_waits ? hydrate_wait : std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP);

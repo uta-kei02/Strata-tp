@@ -1403,11 +1403,21 @@ bool Engine::zero_hydrate_pending() {
 // (data/expert-routes.bin), exactly the order a refill would have used, and the bytes come from the same place a
 // refill takes them (expert_body): the page-locked originals if the loader made them, otherwise the file. With the
 // switch off nothing here runs, so a run that never asked for a zero boot never sees any of it.
+//
+// j_zb1 is what it costs when three parts of that rule are missing, so all three are part of it now:
+//   * every pool, not just the arena's. A model's layers sit in up to EC_POOLS pools (model.hpp:104-107), and this
+//     pass looked at ec.arena_pool alone. A run without FNX_ARENA has that pool number at -1 (model.hpp:119), so
+//     card 0 and card 1 were both skipped: the tier's own refill seated 1,872 rows in 30 s while the cards seated 0
+//     of theirs, and the decode stayed at 7.4 tok/s with 45,056 expert rows read out of the file per card.
+//   * both cards, or neither. A slot holds one card's slice of a matrix, so an expert seated on card 0 alone is half
+//     a pair: card 1 still answers it out of its cold pool, and the seat bought nothing. A candidate is seated only
+//     when every card that lacks it has a free seat in the pool its layer belongs to AND bytes that fit that seat,
+//     and every row this attempt borrowed is handed back whole when any one of them does not.
+//   * the model's pages back. The rows a tick cut out of the file go back to the host once the card has them
+//     (Model::zb_drain_spans), because a refill that runs for minutes is otherwise what pushes the engine's own
+//     tables into swap -- the same accounting a prompt pass has to keep (src/model.cpp's FNX_ZB_DRAIN note).
 int Engine::zero_hydrate(int max_rows) {
     const bool on = zero_hydrate_on();
-    // The arena window is not what this pass needs: it needs a pool with empty seats in it. h_zb1 ran without
-    // FNX_ARENA, so the old `!arena_cap_` answer meant the refill never ran and, worse, never said anything -- an
-    // idle run and an unarmed one looked identical in the log.
     if (!on || max_rows <= 0) return 0;
     static bool said_start = false;
     static long long seated_total = 0, said_at = 0;
@@ -1419,68 +1429,189 @@ int Engine::zero_hydrate(int max_rows) {
         std::fprintf(stderr, "fnx: zero boot: idle refill armed: at most %d seats a quiet boundary, hottest first\n", max_rows);
     }
     int filled = 0, from_l3 = 0, empty_seats = 0, scanned = 0;
+    // One window of one card's cache: the seats in it nobody owns, and the owners read back so they can be written
+    // once instead of one memcpy per expert.
+    struct Win {
+        int pool = -1;
+        int n_win = 0;
+        std::vector<int> owner;      // the window's owners, as the card has them now
+        std::vector<int> seats;      // the seats inside it that answer EMPTY, window slot numbers
+        size_t at = 0;               // the next of those seats to hand out
+        bool dirty = false;
+    };
+    // One card: the tables it seats into, the windows it can seat into, and what it still has to give back.
+    struct Ctx {
+        CardBuf* b = nullptr;
+        CardW* w = nullptr;
+        std::vector<int> slot_of;                       // [NL * NEXP]: the expert's slot, or -1
+        std::vector<const char*> gu, dn;                // [NL * NEXP]: where its bytes are published
+        std::vector<int> win_of;                        // [NL]: which window this layer's pool is, or -1
+        std::vector<Win> wins;
+        std::vector<std::pair<int, fnx::l3::Pool*>> held;   // rows read out of the file, released after the copies
+        std::vector<std::vector<int>> read_e;           // per layer: which experts came from the file
+        int put = 0;
+    };
+    std::vector<Ctx> ctx((size_t) NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        CardBuf& b = *cb_[c];
-        CardW& w = m_.cards[c];   // the cache this pass seats experts into, exactly as arena_refill takes it
-        ExpertCache& ec = w.ec;
-        const int p = ec.arena_pool;
-        if (p < 0 || p >= EC_POOLS || !ec.pool[p] || !ec.n[p]) continue;
-        // With FNX_ARENA the window says how many slots are in play; without one every slot the pool has is in play,
-        // because nothing is lending them to K/V.
-        const int n_win = arena_cap_ ? arena_slots_for(c, arena_w_) : (int) ec.n[p];
-        if (n_win <= 0) continue;
-        ++scanned;
-        ck(cudaSetDevice(b.dev), "set");
+        Ctx& x = ctx[(size_t) c];
+        x.b = &*cb_[c];
+        x.w = &m_.cards[c];
+        ExpertCache& ec = x.w->ec;
+        // With FNX_ARENA the arena's window says how many of that pool's slots are free of K/V; every other pool --
+        // and every pool when no arena is lending -- is in play whole.
+        const int arena_win = arena_cap_ ? arena_slots_for(c, arena_w_) : -1;
+        fnx::seat::HydrateWin hw[EC_POOLS];
+        const int nw = fnx::seat::hydrate_windows(ec.n, ec.n_pools, ec.arena_pool, arena_win, hw, EC_POOLS);
+        if (nw <= 0) continue;
+        ck(cudaSetDevice(x.b->dev), "set");
         ck(cudaDeviceSynchronize(), "zero boot: hydrate idle");   // the caller is at a quiet boundary: make it real
-        std::vector<int> slot_of((size_t) NL * NEXP), owner((size_t) n_win);
-        ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "zero boot: slots");
-        ck(cudaMemcpy(owner.data(), ec.owner + ec.s0[p], owner.size() * sizeof(int), cudaMemcpyDeviceToHost), "zero boot: owners");
-        // the slots this card has and nobody owns: the empty seats, and nothing else
-        std::vector<int> seats = fnx::seat::free_seats(owner.data(), n_win, max_rows);
-        if (seats.empty()) continue;
-        std::vector<int> out;   // this pool's experts with no slot, hottest first
-        for (int l = 0; l < NL; ++l)
-            if (ec.pool_of[l] == p)
-                for (int e = 0; e < NEXP; ++e)
-                    if (slot_of[(size_t) l * NEXP + e] < 0) out.push_back(l * NEXP + e);
-        fnx::seat::order_hot_first(out, m_.score.data());   // the file's own order, hottest first
-        if (out.empty()) {
-            empty_seats += (int) seats.size();
+        ++scanned;
+        x.slot_of.assign((size_t) NL * NEXP, -1);
+        x.gu.assign((size_t) NL * NEXP, nullptr);
+        x.dn.assign((size_t) NL * NEXP, nullptr);
+        ck(cudaMemcpy(x.slot_of.data(), ec.slot_of, x.slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "zero boot: slots");
+        ck(cudaMemcpy(x.gu.data(), ec.ep_gu, x.gu.size() * sizeof(char*), cudaMemcpyDeviceToHost), "zero boot: tables");
+        ck(cudaMemcpy(x.dn.data(), ec.ep_dn, x.dn.size() * sizeof(char*), cudaMemcpyDeviceToHost), "zero boot: tables");
+        x.win_of.assign((size_t) NL, -1);
+        x.read_e.resize((size_t) NL);
+        for (int k = 0; k < nw; ++k) {
+            Win wn;
+            wn.pool = hw[(size_t) k].pool;
+            wn.n_win = hw[(size_t) k].n_win;
+            wn.owner.assign((size_t) wn.n_win, fnx::seat::EMPTY);
+            ck(cudaMemcpy(wn.owner.data(), ec.owner + ec.s0[wn.pool], wn.owner.size() * sizeof(int), cudaMemcpyDeviceToHost),
+               "zero boot: owners");
+            wn.seats = fnx::seat::free_seats(wn.owner.data(), wn.n_win, max_rows);
+            if (wn.seats.empty()) continue;   // this window has nothing left to seat: the plan will not be asked to
+            empty_seats += (int) wn.seats.size();
+            for (int l = 0; l < NL; ++l)
+                if (ec.pool_of[l] == wn.pool) x.win_of[(size_t) l] = (int) x.wins.size();
+            x.wins.push_back(std::move(wn));
+        }
+    }
+    // The experts at least one card has no seat for, hottest first. A card with no window to seat into is not asked
+    // about: what it lacks it cannot take, and the pairing rule below reads only the cards that can.
+    std::vector<const int*> slot_ptrs((size_t) NCARD, nullptr);
+    for (int c = 0; c < NCARD; ++c)
+        if (!ctx[(size_t) c].wins.empty()) slot_ptrs[(size_t) c] = ctx[(size_t) c].slot_of.data();
+    const std::vector<int> cand = fnx::seat::hydrate_candidates(slot_ptrs.data(), NCARD, NL * NEXP, m_.score.data());
+    int put = 0;   // experts seated on every card that was missing them, and the tick's own cap
+    for (int i : cand) {
+        if (put >= max_rows) break;
+        const int e = i % NEXP;
+        // First pass: does every card that lacks this expert have a seat for it AND bytes that fit that seat? The
+        // rows this question borrows from a cold pool are only kept once the answer is yes on every card.
+        int widx[NCARD];
+        const char* sgu[NCARD];
+        const char* sdn[NCARD];
+        fnx::l3::Pool* pool[NCARD];
+        bool ok = true;
+        for (int c = 0; c < NCARD; ++c) {
+            widx[c] = -1;
+            sgu[c] = nullptr;
+            sdn[c] = nullptr;
+            pool[c] = nullptr;
+            Ctx& x = ctx[(size_t) c];
+            if (x.slot_of.empty() || x.slot_of[(size_t) i] >= 0) continue;   // this card has it in a seat already
+            const int l = i / NEXP;
+            if (l >= (int) x.win_of.size() || x.win_of[(size_t) l] < 0) {
+                ok = false;   // no window for this layer: half a pair is not worth seating
+                break;
+            }
+            Win& wn = x.wins[(size_t) x.win_of[(size_t) l]];
+            if (wn.at >= wn.seats.size()) {
+                ok = false;
+                break;
+            }
+            const char* g = nullptr;
+            const char* d = nullptr;
+            fnx::l3::Pool* pl = expert_body(*x.w, i, &g, &d);
+            if (!g || !d) {
+                ok = false;
+                break;
+            }
+            const ExpertCache& ec = x.w->ec;
+            const LayerW& L = x.w->L[(size_t) l];
+            if (L.gu_e_stride > ec.dn_off[wn.pool] || ec.dn_off[wn.pool] + L.down_e_stride > ec.slot_bytes[wn.pool]) {
+                if (pl) pl->release(e);   // the row would land outside the slot: give it straight back
+                ok = false;
+                break;
+            }
+            widx[c] = x.win_of[(size_t) l];
+            sgu[c] = g;
+            sdn[c] = d;
+            pool[c] = pl;
+        }
+        if (!ok) {
+            for (int z = 0; z < NCARD; ++z)
+                if (pool[z]) pool[z]->release(e);   // the pair waits for its other card: the pool keeps its row
             continue;
         }
-        std::vector<const char*> epg((size_t) NL * NEXP), epd(epg.size());
-        ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "zero boot: tables");
-        ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "zero boot: tables");
-        // one expert per free seat. An expert whose bytes cannot be had right now keeps its place in line for the next
-        // tick rather than spending a seat on a row nobody wrote.
-        int put = 0;
-        for (size_t k = 0; k < out.size() && put < (int) seats.size(); ++k) {
-            const int i = out[k], s = seats[(size_t) put];
-            const char* src_gu = nullptr;
-            const char* src_dn = nullptr;
-            fnx::l3::Pool* pool = expert_body(w, i, &src_gu, &src_dn);
-            if (!src_gu || !src_dn) continue;
-            const LayerW& L = w.L[(size_t) (i / NEXP)];
+        // Second pass: seat it on every card that was missing it. The slot's bytes ride the card's own stream and the
+        // tables are written after a sync, so a plan can never see a row whose bytes are still on their way.
+        for (int c = 0; c < NCARD; ++c) {
+            if (widx[c] < 0) continue;
+            Ctx& x = ctx[(size_t) c];
+            ExpertCache& ec = x.w->ec;
+            Win& wn = x.wins[(size_t) widx[c]];
+            const int s = wn.seats[wn.at], p = wn.pool;
+            const LayerW& L = x.w->L[(size_t) (i / NEXP)];
+            ck(cudaSetDevice(x.b->dev), "set");
             char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
-            ck(cudaMemcpy(at, src_gu, L.gu_e_stride, cudaMemcpyDefault), "zero boot: hydrate");
-            ck(cudaMemcpy(at + ec.dn_off[p], src_dn, L.down_e_stride, cudaMemcpyDefault), "zero boot: hydrate");
-            if (pool) {
-                pool->release(i % NEXP);   // copied: the page-locked room is the pool's again
+            ck(cudaMemcpyAsync(at, sgu[c], L.gu_e_stride, cudaMemcpyDefault, (cudaStream_t) 0), "zero boot: hydrate");
+            ck(cudaMemcpyAsync(at + ec.dn_off[p], sdn[c], L.down_e_stride, cudaMemcpyDefault, (cudaStream_t) 0),
+               "zero boot: hydrate");
+            x.gu[(size_t) i] = at;
+            x.dn[(size_t) i] = at + ec.dn_off[p];
+            x.slot_of[(size_t) i] = ec.s0[p] + s;
+            wn.owner[(size_t) s] = i;
+            wn.dirty = true;
+            ++wn.at;
+            ++x.put;
+            ++filled;
+            if (pool[c]) {
+                x.held.push_back({e, pool[c]});   // copied out of the pool's pinned row: released after the sync
+                x.read_e[(size_t) (i / NEXP)].push_back(e);
                 ++from_l3;
             }
-            epg[(size_t) i] = at;
-            epd[(size_t) i] = at + ec.dn_off[p];
-            slot_of[(size_t) i] = ec.s0[p] + s;
-            const int one = i;
-            ck(cudaMemcpy(ec.owner + ec.s0[p] + s, &one, sizeof(int), cudaMemcpyHostToDevice), "zero boot: owner");
-            ++put;
-            ++filled;
         }
-        empty_seats += (int) seats.size() - put;
-        if (!put) continue;
-        ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
-        ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
-        ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "zero boot: slots");
+        ++put;
+    }
+    empty_seats -= filled;
+    for (int c = 0; c < NCARD; ++c) {
+        Ctx& x = ctx[(size_t) c];
+        if (!x.w || !x.put) continue;
+        ExpertCache& ec = x.w->ec;
+        ck(cudaSetDevice(x.b->dev), "set");
+        ck(cudaDeviceSynchronize(), "zero boot: hydrate bytes");
+        for (const std::pair<int, fnx::l3::Pool*>& h : x.held) h.second->release(h.first);
+        x.held.clear();
+        ck(cudaMemcpy(ec.ep_gu, x.gu.data(), x.gu.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
+        ck(cudaMemcpy(ec.ep_dn, x.dn.data(), x.dn.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
+        ck(cudaMemcpy(ec.slot_of, x.slot_of.data(), x.slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "zero boot: slots");
+        for (Win& wn : x.wins)
+            if (wn.dirty)
+                ck(cudaMemcpy(ec.owner + ec.s0[wn.pool], wn.owner.data(), wn.owner.size() * sizeof(int),
+                              cudaMemcpyHostToDevice), "zero boot: owners");
+        // The file pages this card read go back to the host, coalesced into the runs it actually touched so a cold
+        // neighbour's page is not handed over for nothing.
+        if (m_.zb_drain_wanted()) {
+            for (int l = 0; l < NL; ++l) {
+                std::vector<int>& es = x.read_e[(size_t) l];
+                if (es.empty() || (size_t) l >= x.w->cold_pool.size() || !x.w->cold_pool[(size_t) l]) continue;
+                const fnx::expert_fill::RowGeo& geo = x.w->cold_pool[(size_t) l]->geo;
+                if (!geo.ok) continue;
+                std::sort(es.begin(), es.end());
+                for (size_t k = 0; k < es.size();) {
+                    size_t z = k;
+                    while (z + 1 < es.size() && es[z + 1] == es[z] + 1) ++z;
+                    fnx::expert_fill::Span sp[3];
+                    if (fnx::expert_fill::read_spans(geo, es[k], es[z] + 1, sp) == 3) m_.zb_drain_spans(sp, 3);
+                    k = z + 1;
+                }
+                es.clear();
+            }
+        }
     }
     // The tier's own empty seats, at the same quiet boundary and in the same order. It packs its rows from the bank
     // a demote is slowest to hand back, which is the part of this the cards' pool order cannot say for it.
