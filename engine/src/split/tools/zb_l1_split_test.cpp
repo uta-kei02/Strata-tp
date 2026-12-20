@@ -21,6 +21,9 @@
 //       list at all and no cards all answer no, so nothing is excluded on a part of the model the caller cannot see.
 //    5. the page drain's floor, at the new default of 4 GiB, keeps the streamed pages while the cgroup still has
 //       room (k_zb1's 340 GiB of re-reads) and hands them back when it presses (j_zb1's 8.18 GiB of swap).
+//    6. a graduation's organs (src/l2_naturalize.hpp's ledger) take a seat in the cards' band, cost exactly one
+//       seat each, never a second one for a row the cut already seated, and leave the row they displaced to the
+//       tier -- so cards plus tier cover the same ranks as they did without the ledger.
 //
 //  Nothing here reaches a GPU.
 #include <cstddef>
@@ -28,6 +31,8 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#include <algorithm>
 
 #include "../src/l2_fill_order.hpp"
 #include "../src/zero_boot.hpp"
@@ -275,6 +280,126 @@ void t4_the_floor_keeps_pages_it_has_no_reason_to_drop() {
     verdict("the knob can still name no gate, and means it");
 }
 
+// ---------------------------------------------------------------- 5. a graduation's organs, and what a seat costs
+void t5_a_graduations_organs_cost_one_seat_each() {
+    const std::vector<int> order = hot_order();
+    const std::vector<int> pool_of = pool_table();
+    const int seats[2] = {6, 10};
+    std::vector<int> left(2, 0);
+
+    // one place to ask, so a case cannot forget to clear the table it is about to read
+    auto mark = [&](const std::vector<int>& pools, const int* cap, std::vector<unsigned char>& table,
+                    const unsigned char* ledger) {
+        std::fill(table.begin(), table.end(), 0);
+        return fnx::l2fill::mark_l1_owned(order.data(), kN, kPerLayer, pools.data(), cap, 2, left.data(),
+                                          table.data(), kN, ledger);
+    };
+
+    // the hot cut on its own, written down so the cases below can name the row each one moves: pool 0's band is
+    // rows 26..31 (its layers' six hottest), pool 1's is 54..63, and 20 sits just below the cut
+    std::vector<unsigned char> plain(kN, 0);
+    const size_t plain_n = mark(pool_of, seats, plain, nullptr);
+    check(plain_n == 16, "5: the plain hot cut no longer owns what its two quotas seat");
+    for (int e = 26; e <= 31; ++e) check(plain[(size_t) e] == 1, "5: pool 0's six hottest rows are not its band");
+    check(plain[20] == 0, "5: a row below pool 0's cut was already owned");
+    verdict("the hot cut on its own is the table the ledger has to move");
+
+    // no ledger, and a ledger that names nobody: the same table, so the switch being off is the cut alone
+    std::vector<unsigned char> none(kN, 0), empty_ledger_table(kN, 0), nobody(kN, 0);
+    const size_t none_n = mark(pool_of, seats, none, nullptr);
+    const size_t empty_n = mark(pool_of, seats, empty_ledger_table, nobody.data());
+    check(none_n == plain_n && empty_n == plain_n, "5: a ledger that names nobody marked a different count");
+    check(none == plain && empty_ledger_table == plain, "5: a ledger that names nobody marked different rows");
+    verdict("an off switch, and an empty ledger, are the hot cut byte for byte");
+
+    // an organ below the cut takes a seat and costs exactly one: the coldest row of that pool's band falls out,
+    // and no other row moves at all
+    std::vector<unsigned char> led(kN, 0), one(kN, 0);
+    led[20] = 1;
+    const size_t one_n = mark(pool_of, seats, one, led.data());
+    check(one_n == plain_n, "5: an organ inside a pool's quota grew the marked total");
+    check(one[20] == 1, "5: the ledger's organ did not get the seat it was granted");
+    check(one[26] == 0, "5: the row the organ displaced stayed in the cards' band");
+    for (int e = 27; e <= 31; ++e) check(one[(size_t) e] == 1, "5: the organ pushed out a row other than the coldest");
+    bool only_two_moved = true;
+    for (size_t i = 0; i < kN; ++i)
+        if (i != 20 && i != 26 && one[i] != plain[i]) only_two_moved = false;
+    check(only_two_moved, "5: the organ moved rows other than the one it took and the one it displaced");
+    verdict("one organ costs one seat, and costs the coldest row of the band");
+
+    // an organ the cut already seated spends no second seat, and moves nothing
+    std::vector<unsigned char> hot_led(kN, 0), hot(kN, 0);
+    hot_led[31] = 1;
+    const size_t hot_n = mark(pool_of, seats, hot, hot_led.data());
+    check(hot_n == plain_n, "5: an organ the hot cut seated spent a second seat");
+    check(hot == plain, "5: an organ the cards already own moved another row");
+    verdict("an organ inside the band is already seated and changes nothing");
+
+    // a layer nobody pools, and a pool with no slots: an organ there takes nothing and moves nothing
+    std::vector<int> lonely = pool_table();
+    lonely[3] = -1;
+    const int four[2] = {0, 4};
+    std::vector<unsigned char> base(kN, 0);
+    const size_t base_n = mark(lonely, four, base, nullptr);
+    check(base_n == 4, "5: four seats in the only pooled layer did not seat four rows");
+    std::vector<unsigned char> unpooled_led(kN, 0), unpooled(kN, 0);
+    unpooled_led[3 * kPerLayer + 5] = 1;
+    const size_t unpooled_n = mark(lonely, four, unpooled, unpooled_led.data());
+    check(unpooled_n == base_n && unpooled == base, "5: an organ in a layer nobody pools took a seat anyway");
+    std::vector<unsigned char> seatless_led(kN, 0), seatless(kN, 0);
+    seatless_led[20] = 1;   // pool 0 holds no slots in this shape
+    const size_t seatless_n = mark(pool_of, four, seatless, seatless_led.data());
+    check(seatless_n == 4, "5: an organ in a pool with no slots still spent a seat");
+    check(!seatless[20] && seatless[63] && seatless[62] && seatless[61] && seatless[60],
+          "5: an organ with nowhere to sit moved the rows that did have somewhere");
+    verdict("an organ with no pool, or no seats, is left to the tier as it should be");
+
+    // more organs than seats: the hottest of them keeps the seat, whatever order the ledger was written in
+    const int tight[2] = {1, 10};
+    std::vector<unsigned char> two_led(kN, 0), tight_table(kN, 0);
+    two_led[20] = 1;
+    two_led[21] = 1;
+    const size_t tight_n = mark(pool_of, tight, tight_table, two_led.data());
+    check(tight_n == 11, "5: a ledger of two organs for one seat marked a number of seats neither quota has");
+    check(tight_table[21] == 1 && tight_table[20] == 0, "5: the colder organ kept the seat the hotter one should");
+    verdict("a short pool seats its ledger's hottest organ, and no more");
+
+    // determinism: the same ledger, asked twice, is the same table -- a restart rebuilds the plan it had
+    std::vector<unsigned char> again(kN, 0);
+    const size_t again_n = mark(pool_of, seats, again, led.data());
+    check(again_n == one_n && again == one, "5: the same ledger seated a different set the second time");
+    verdict("the ledger's plan does not move between calls");
+
+    // and the row the organ displaced is not lost: the tier, filling 32 seats through the same map in the same
+    // hot order, takes it -- cards plus tier cover the same number of ranks as they did without the ledger
+    auto fill_tier = [&](const std::vector<unsigned char>& owned, std::vector<unsigned char>& seated) {
+        seated.assign(kN, 0);
+        size_t placed = 0;
+        for (size_t k = 0; k < order.size() && placed < 32; ++k) {
+            const int cand = order[k];
+            if (owned[(size_t) cand]) continue;
+            seated[(size_t) cand] = 1;
+            ++placed;
+        }
+    };
+    std::vector<unsigned char> tier_plain(kN, 0), tier_one(kN, 0);
+    fill_tier(plain, tier_plain);
+    fill_tier(one, tier_one);
+    check(tier_plain[20] == 1 && tier_plain[26] == 0,
+          "5: without a ledger the tier does not hold the row the cut left it");
+    check(tier_one[26] == 1 && tier_one[20] == 0, "5: the tier did not pick up the row the organ pushed out of L1");
+    size_t cover_plain = 0, cover_one = 0;
+    for (size_t i = 0; i < kN; ++i) {
+        check(!(plain[i] && tier_plain[i]), "5: the tier seated a row the cards own, with a ledger off");
+        check(!(one[i] && tier_one[i]), "5: the tier seated a row the cards own, with a ledger on");
+        if (plain[i] || tier_plain[i]) ++cover_plain;
+        if (one[i] || tier_one[i]) ++cover_one;
+    }
+    check(cover_plain == plain_n + 32 && cover_one == one_n + 32,
+          "5: a ledger changed how much of the model the two tiers cover");
+    verdict("the tier receives what the ledger pushed out, and cover does not move");
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +407,7 @@ int main() {
     t2_the_tier_never_seats_a_row_the_cards_answer();
     t3_only_a_row_every_card_holds_is_left_out();
     t4_the_floor_keeps_pages_it_has_no_reason_to_drop();
+    t5_a_graduations_organs_cost_one_seat_each();
     std::printf("zb_l1_split_test: %d check(s) failed\n", fails);
     return fails ? 1 : 0;
 }

@@ -95,21 +95,40 @@ inline size_t high_water(const long long* at, size_t n, size_t (*row_bytes_of)(s
 // seats only the arena pool's window (zero_boot.hpp's hydrate_windows), a few slots short of the pool, so this
 // mark can name rows the cards never seat. The tier leaves those unseated rather than duplicating what it is sure
 // of, which costs seats and never bytes twice. Without FNX_ARENA (arena_pool of -1) the mark is exact.
+//
+// `forced`, when the caller passes one, is a row-wide bitmap of the organs a graduation handed the cards
+// (src/l2_naturalize.hpp's record ledger). Those organs go into the cards' cache below the hot cut, in place of
+// the coldest rows of the band; a tier that read only the hot cut would go on holding rows the cards now answer
+// themselves. So the walk spends the seats twice -- the ledger's rows first, hottest first, then the rest in the
+// hot order -- and the rows the ledger pushed out of the band fall back to the tier, so the marked total and the
+// cover both stay exactly what they were. A ledger row whose pool is already full stays unowned, which is what a
+// quota of more organs than seats has to mean. With no list the second walk is the only one, and the answer is
+// byte for byte what it has always been.
 inline size_t mark_l1_owned(const int* order, size_t n, size_t per_layer, const int* pool_of, const int* seats,
-                            int n_pools, int* left, unsigned char* owned, size_t owned_n) {
+                            int n_pools, int* left, unsigned char* owned, size_t owned_n,
+                            const unsigned char* forced = nullptr) {
     if (!order || !pool_of || !seats || !left || !owned || !n || !per_layer || n % per_layer || n_pools <= 0)
         return 0;
     if (owned_n < n) return 0;
     for (int p = 0; p < n_pools; ++p) left[p] = seats[p] > 0 ? seats[p] : 0;
     size_t marked = 0;
-    for (size_t k = 0; k < n; ++k) {
-        const int i = order[k];
-        if (i < 0 || (size_t) i >= n) continue;
-        const int p = pool_of[(size_t) i / per_layer];
-        if (p < 0 || p >= n_pools || left[p] <= 0) continue;
-        --left[p];
-        owned[(size_t) i] = 1;
-        ++marked;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 0 && !forced) continue;
+        for (size_t k = 0; k < n; ++k) {
+            const int i = order[k];
+            if (i < 0 || (size_t) i >= n) continue;
+            if (forced) {
+                const bool f = forced[(size_t) i] != 0;
+                // the first walk is the ledger's rows alone; the second is everyone else's, and a row the first
+                // walk already owned must not spend a second seat
+                if (pass == 0 ? !f : (f || owned[(size_t) i])) continue;
+            }
+            const int p = pool_of[(size_t) i / per_layer];
+            if (p < 0 || p >= n_pools || left[p] <= 0) continue;
+            --left[p];
+            owned[(size_t) i] = 1;
+            ++marked;
+        }
     }
     return marked;
 }
