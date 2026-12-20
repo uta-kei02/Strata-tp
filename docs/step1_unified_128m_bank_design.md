@@ -187,6 +187,15 @@ struct EvacEntry {                 // 1 行 1 件、unmap の前に公開（rele
 - **PARK_BLOCK**：既存 pageable 退避は互換のため残すが、**新しい退避では使わない**（`FNX_L2_PARK_PAGEABLE=1` で従来動作に戻せる）
 - 復元バースト：promote（`l2_banks.cu:1676`）と `refill_parked()`（`:1908`）に「**本に載っている行だけ、home 別に束ねて返す**」モードを追加。期待効果は pinned H2D 実測（要実測）で確定させる。5.19 GiB 満杯アリーナ（`m_zb1:263`）の一括復元が現状どれだけ遅いかも **要実測**
 
+**1a-ii 実装時点の反映（Commit 24 `d869efea0`、`FNX_L2_BOOK=0` 既定）**
+
+- 実体は `src/l2_evac_book.hpp`（namespace `fnx::l2::evac`、CPU 専用・286 行）。設計スケッチとの差分は意図的なもの：**`crc64` と `Span gguf[3]` は持たない**（GGUF 側のスパンは復元時に `FileGeo.rg` ＋ `expert_fill::read_spans()` から毎回導出する方が正しく、写しを持つと層配置が変わった瞬間に古くなる）。`l3_chunk_id` の代わりに `src`（ホストバイトの実アドレス）を持ち、追い出し順序の手がかりとして `bank` を持つ。
+- 行番号は `row = layer * NEXP + expert`（`c.at[]` の添字そのもの）。公開は `note()` 内で **claim（absent→building）→ stage → publish（release）**、読取は `get()` で state→copy→state（`l3_pool.hpp:276-289` と同形）。**同一 row の書手は 1 人**：demote / promote / refill はいずれも `l2_banks.cu` の `G::mu` を取っているためで、アトミックは「書手の肩越しに読む側」用。
+- **世代（generation）**はlease カウンタ（`l2_banks.cu:650`）。新しい demote が古い Ready 行を上書きするのは `s->e.gen < gen` のときだけ（`l2_evac_book.hpp:141`）。旧世代が新行を消そうとしても refuse される。
+- 復元バーストは設計スケッチの「home 別に**コピーを束ねる**」ではなく、**既存の `fill_row()` を変えずに、その前に GGUF 側だけ先読みする**形にした（`burst_warm()` `l2_banks.cu:1121-1183`）。L3_CHUNK / PARK_BLOCK の行は RAM が答えるので **touch しない**（=ページキャッシュを「読み直す必要のないバイト」で汚さない）。GGUF_SPAN の行だけ `expert_fill::touch_row()`（`expert_fill.hpp:210`、1T 0.38 GiB/s・4T 1.37 GiB/s・8T 1.90 GiB/s 実測済み）を `FNX_L2_BURST_THREADS`（既定 4、clamp 0..32＝0 で先読みだけ OFF）＋呼び出し側のスレッドで当てる。promote `:2038-2047` と `refill_parked()` `:2188-2197` の 2 箇所から呼び、`FNX_LOAD_TRACE=1` では `l2: promote: / l2: refill: read ahead ...` の区間行、ログ本体は 1 回目と 64 回目ごとに 1 行（過去 114 万行スパムの教訓）。
+- 延期した項目（1b 以降・要実測）：**L3_CHUNK の chunk 単位 1 本 H2D**（行あたり `cudaMemcpy` をやめる束ねコピー）、`refill_card()` の per-row `std::vector<char> tmp(whole)` 再利用（`l2_banks.cu:947`、RLIMIT_MEMLOCK と相談）、park ブロック 1 枚共有の参照カウント手術、そして burst 自体の GiB/s 実測（Gate C）。
+- Gate A に `tools/l2_evac_book_test.cpp`（33 本目）を追加済み：home 3 種のラウンドトリップ、状態機械（building 中は読めない／abort で復帰）、世代の手渡し、`plan_burst` の home 優先と `max_rows`/`max_bytes` 境界、8 スレッドで同一 row の claim 成功は 1 件、writer 2000 回の肩越し reader が半分でも答えを受け取ること。
+
 ### 2.6 新規ノブ（すべて既定 OFF）
 
 `FNX_L2_BANK_CLASS=0`（総スイッチ）、`FNX_L2_WINDOW_BANKS=2`、`FNX_L2_FOREIGN_MAX_BANKS=4`、`FNX_L2_BOOK=0`、`FNX_L2_PARK_PAGEABLE=1`。OFF 時は `pick_banks()` にクラス行列を渡さない分岐を通し、**API・ログ・テーブル NULL 集合・ドライバ呼び出し順は現行と完全一致**を Gate A/B で確認する。
