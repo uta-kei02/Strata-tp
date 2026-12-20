@@ -25,6 +25,10 @@
 //       reproducible and keeps design 4.1's non-duplication promise alive;
 //    8. one seat holds one organ: a seat an earlier record took inside the same plan is stepped over, not stolen
 //       back, and planning leaves the caller's mirrors untouched until the write pass says otherwise.
+//    9. the payload's shape is said by src/bank128.hpp's own format_tag dictionary (design 3.1/4.2): the ledger
+//       takes those names and no others, the whole-row tags seat and the three delta tags are a known reservation
+//       this build refuses by name, and a name outside the dictionary -- a typo, a lower-case tag, a reserved slot
+//       -- is a refusal that says which line, never a quiet fall back to RAW.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -766,6 +770,92 @@ int main() {
               "twelve records and a quota of three: three seat, six are already held, three are cut");
         check_one_seat_one_organ(mp, "a quota's worth of organs out of a full pool");
         verdict("one seat holds one organ, and planning never touches the cards");
+    }
+
+    // ---------------------------------------------------------------- 10. the payload's tag is the bank's dictionary
+    {
+        // The names are borrowed, not invented: a graduation writes what src/bank128.hpp calls a bank, and this
+        // ledger carries that exact name.  The four whole-row tags seat today; the three delta tags are design
+        // 4.2's reservation -- known, parseable, refused by name -- so the contract can be held on a desk now and
+        // the decoder can arrive in Step 2 without either side changing the file format.
+        static const char* WHOLE[] = {"RAW", "GGUF_ROW", "SAFETENSORS_TENSOR", "AUDIO_FRAME"};
+        static const char* DELTA[] = {"LOWRANK_DELTA", "ACTIVE_CHAN_DELTA", "BITPLANE_SLICE"};
+
+        Organ fresh;
+        fresh.layer = 0;
+        fresh.expert = 1;
+        check(fresh.format_tag == "RAW", "a record that names no tag carries the whole-row default, not a guess");
+        check(!fnx::nat::organ_is_delta(fresh), "and the default is a row this build can seat");
+
+        for (const char* name : WHOLE) {
+            std::vector<Organ> got;
+            std::string err;
+            const std::string line =
+                "layer=0 expert=1 organ=t-" + std::string(name) + " tag=" + std::string(name) + "\n";
+            check(fnx::nat::parse_records(line, got, err) && got.size() == 1,
+                  "the whole-row tag " + std::string(name) + " walks through the parser: " + err);
+            if (got.size() != 1) continue;
+            check(got[0].format_tag == name, "and keeps its exact name: " + std::string(name));
+            check(!fnx::nat::organ_is_delta(got[0]), "and is seated, not refused: " + std::string(name));
+        }
+
+        for (const char* name : DELTA) {
+            std::vector<Organ> got;
+            std::string err;
+            const std::string line = "layer=2 expert=5 organ=g9-delta tag=" + std::string(name) + "\n";
+            check(fnx::nat::parse_records(line, got, err) && got.size() == 1,
+                  "the delta tag " + std::string(name) + " is known, not a typo to refuse: " + err);
+            if (got.size() != 1) continue;
+            check(got[0].format_tag == name, "and travels through the ledger untouched: " + std::string(name));
+            check(fnx::nat::organ_is_delta(got[0]), "and is recognised as half a story: " + std::string(name));
+            const std::string refusal = fnx::nat::delta_refusal(got[0]);
+            check(refusal.find(name) != std::string::npos && refusal.find("g9-delta") != std::string::npos &&
+                      refusal.find("whole rows") != std::string::npos,
+                  "and the refusal names both the organ and its tag: " + refusal);
+        }
+
+        // The dictionary, walked from the dictionary rather than from a list copied into this test: if bank128
+        // takes a new tag tomorrow, an organ written with that tag today must not read as a delta by accident.
+        for (unsigned char t = fnx::bank128::TagUnknown + 1; t < fnx::bank128::TagCount; ++t) {
+            const std::string name = fnx::bank128::tag_name(t);
+            std::vector<Organ> got;
+            std::string err;
+            check(fnx::bank128::tag_known(fnx::bank128::tag_from_name(name)),
+                  "bank128's own name for tag " + std::to_string(t) + " is a tag it knows");
+            check(fnx::nat::parse_records("layer=0 expert=2 tag=" + name + "\n", got, err) && got.size() == 1,
+                  "and the ledger accepts it: " + name + " -- " + err);
+            if (got.size() != 1) continue;
+            check(fnx::nat::organ_is_delta(got[0]) == fnx::bank128::delta_tag(t),
+                  "and calls it a delta exactly when bank128 does: " + name);
+        }
+
+        // Outside the dictionary there is no nearest tag. A typo, a lower-case name, a slot the dictionary has
+        // reserved but not taken, and an empty value are each a refusal that names the line it went wrong on.
+        std::vector<Organ> got;
+        std::string err;
+        check(!fnx::nat::parse_records("layer=0 expert=1 tag=MYSTERY_TAG\n", got, err),
+              "a tag nobody defined is refused");
+        check(err.find("MYSTERY_TAG") != std::string::npos && err.find("line 1") != std::string::npos,
+              "and the refusal repeats the tag and the line: " + err);
+        check(err.find("outside the bank128 dictionary") != std::string::npos,
+              "and says plainly that the dictionary does not hold it: " + err);
+
+        check(!fnx::nat::parse_records("layer=0 expert=1\nlayer=1 expert=2 tag=raw\n", got, err),
+              "a tag that differs only by case is a different string, and is refused");
+        check(err.find("line 2") != std::string::npos && err.find("raw") != std::string::npos,
+              "naming the second line: " + err);
+
+        check(!fnx::nat::parse_records("layer=0 expert=1 tag=RESERVED_80\n", got, err),
+              "a reserved slot is refused too, rather than guessed at");
+        check(err.find("reserved a slot") != std::string::npos, "and says it is a slot: " + err);
+
+        check(!fnx::nat::parse_records("layer=0 expert=1 tag=\n", got, err), "an empty tag is refused");
+        check(err.find("outside the bank128 dictionary") != std::string::npos, "as not a tag: " + err);
+
+        // A refused record leaves the ledger holding nothing half-parsed: the caller's vector is the parser's to
+        // clear, and a caller that went on seating would otherwise seat the previous line's organ twice.
+        check(got.empty(), "and a refusal hands back no organ at all, not the last one it read");
+        verdict("a payload's shape is named by bank128's dictionary, and a delta is a reservation this build says so");
     }
 
     std::printf("l2_naturalize_test: %d check(s) failed\n", fails);

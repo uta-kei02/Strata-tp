@@ -1306,6 +1306,16 @@ public:
             err = "a row of " + path_ + " was asked for with no room to put it";
             return false;
         }
+        // 4.2's reservation, kept honestly. A delta bank opens -- its header, its row table and its delta record are
+        // all readable and checkable today, which is what lets a graduation write one now and a decoder arrive later
+        // without either side inventing a format. What this build cannot do is hand back a delta's bytes as if they
+        // were the row itself: that would seat wrong weights under a running graph. So the row is refused here, in
+        // one place, before a byte is pread, and fill_row()'s BANK128 branch (src/expert_fill.hpp) refuses with it.
+        if (delta_tag(idx_.tag)) {
+            err = path_ + " holds " + std::string(tag_name(idx_.tag)) +
+                  " bytes, which add onto a base: this build reads whole rows, and Step 2 decodes the deltas";
+            return false;
+        }
         const Row* r = row_at(idx_, row_id);
         if (!r) {
             err = idx_path(path_) + " holds no row " + std::to_string(row_id);

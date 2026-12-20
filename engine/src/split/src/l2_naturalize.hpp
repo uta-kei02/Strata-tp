@@ -32,6 +32,12 @@
 // order a pool's owners happened to be read back in. Boot the same box twice and the same 24,460 seats are the
 // same 24,460 experts.
 //
+// What the organ's bytes are is said by the bank they came out of, not by this ledger: `tag=` carries the very
+// format_tag dictionary src/bank128.hpp owns (3.1), so a graduation that produced a whole row and one that produced
+// a low-rank delta travel through one interface without either side inventing a field.  The three delta tags are a
+// reservation, not a decoder -- this build seats whole rows, so an organ whose tag is a delta is refused before a
+// seat moves and the contract that the tag round-trips is what the desk tests hold today (4.2).
+//
 // CPU only: no CUDA, no GPU, one file read for the record list. Everything else is arithmetic a desk test walks.
 
 #include <cstdio>
@@ -39,6 +45,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "bank128.hpp"
 
 #ifndef SPLIT_L2_NATURALIZE_HPP
 #define SPLIT_L2_NATURALIZE_HPP
@@ -75,6 +83,8 @@ struct Organ {
                                 // way a bank128 ledger names a bank (src/bank128.hpp's resolve_ref). A record with
                                 // no bank is a well-formed record the planner can still seat; it is the engine that
                                 // needs the bytes, and it is the engine that refuses such a record.
+    std::string format_tag = "RAW";   // the tag the bank its rows live in carries. Exact dictionary match: a name
+                                      // outside it is a parse refusal, never a quiet fall back to RAW.
 };
 
 // The record list as the graduation writes it: one organ per line, `key=value` pairs, `#` starts a comment. The
@@ -130,6 +140,18 @@ inline bool parse_records(const std::string& text, std::vector<Organ>& out, std:
             else if (k == "quant") o.quant_target = v;
             else if (k == "gate") o.gate = v;
             else if (k == "bank") o.bank = v;
+            else if (k == "tag") {
+                if (!bank128::tag_known(bank128::tag_from_name(v))) {
+                    err = "record line " + std::to_string(ln) + " names a format_tag " +
+                          (bank128::tag_reserved_name(v)
+                               ? "the bank128 dictionary has only reserved a slot for: "
+                               : "outside the bank128 dictionary: ") +
+                          v;
+                    bad = true;
+                    break;
+                }
+                o.format_tag = v;
+            }
             else {
                 err = "record line " + std::to_string(ln) + " names a key this engine does not know: " + k;
                 bad = true;
@@ -180,6 +202,23 @@ inline bool load_records(const std::string& path, std::vector<Organ>& out, std::
         return false;
     }
     return parse_records(text, out, err);
+}
+
+// ------------------------------------------------------------------ the payload's shape
+//
+// Whether an organ's bytes are a whole row this build can seat, or half a story that needs a base added to them.
+// A delta tag is not a broken record: a graduation is allowed to write one, and the manifest, the index and this
+// ledger all carry the name through untouched.  It is a promise this build does not keep yet -- seating a delta as
+// if it were a row would answer that layer wrong, which costs more than not seating it at all -- so the engine
+// asks this before it plans a seat and refuses the organ with its tag named.  Step 2 decodes them.
+inline bool organ_is_delta(const Organ& o) { return bank128::delta_tag(bank128::tag_from_name(o.format_tag)); }
+
+// The refusal, said once so the tier and the cards say the same sentence about the same organ.
+inline std::string delta_refusal(const Organ& o) {
+    return "organ " + (o.organ_id.empty() ? std::string("layer ") + std::to_string(o.layer) + ", expert " +
+                                                 std::to_string(o.expert)
+                                          : o.organ_id) +
+           " carries " + o.format_tag + ": its bytes add onto a base, and this build seats whole rows";
 }
 
 // ------------------------------------------------------------------ the knobs

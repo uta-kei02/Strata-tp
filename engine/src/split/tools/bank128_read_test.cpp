@@ -19,6 +19,11 @@
 //  row's own check value on the way out unless the caller states otherwise, and fresh() decides whether an open lease
 //  still describes the asset it was granted for -- a re-cut of the same bank continues, a bank that turned into
 //  somebody else's asset does not, and a row at the very end of a bank (section 6) is still one pread.
+//
+//  Section 8 holds design 4.2's reserved half of the contract: a delta bank (LOWRANK_DELTA, ACTIVE_CHAN_DELTA,
+//  BITPLANE_SLICE) writes and opens today, its delta record round-trips, and its audit pass still walks it -- but a
+//  row of it is refused by every path that could hand the tier its bytes, because seating a delta as if it were a
+//  whole row would answer that layer wrong.  A whole-row twin of the same slices proves the tag alone is the cause.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -167,12 +172,13 @@ static bool write_fake_gguf(const std::string& path, const std::vector<std::vect
 // The same rows handed to the builder, one slice a row, at the offsets the fake file holds them. This is what the
 // split tool will do for real (Commit 31's CLI); here it is the shortest way to a bank whose rows are known good.
 static bool cut_bank(const std::string& bank, const std::string& knob, const Conf& c, const Cut& cut,
-                     std::size_t payload_bytes, std::string& err, Idx* idx_out = nullptr) {
+                     std::size_t payload_bytes, std::string& err, Idx* idx_out = nullptr,
+                     unsigned char tag = 0, const Delta* dlt = nullptr) {
     BuildIn in;
     in.family = "qwen";
     in.model_id = c.model_id;
     in.bank_index = 0;
-    in.tag = (c.dtype && *c.dtype == '\0') ? TagRaw : TagGgufRow;
+    in.tag = tag ? tag : static_cast<unsigned char>((c.dtype && *c.dtype == '\0') ? TagRaw : TagGgufRow);
     in.payload_class = (unsigned char) bankcls::L2Cold;
     in.tier_hint = "nvme";
     in.source.file_format = "gguf";
@@ -180,6 +186,7 @@ static bool cut_bank(const std::string& bank, const std::string& knob, const Con
     in.source.payload_off = kPayloadOff;
     in.source.payload_bytes = payload_bytes;
     in.source.dtype = c.dtype;
+    if (dlt) in.delta = *dlt;
     std::size_t at = 0;
     for (std::size_t k = 0; k < cut.rows.size(); ++k) {
         Slice s;
@@ -565,6 +572,85 @@ int main() {
               "the audit pass agrees, hole included: " + err);
         check(row_at(rd.index(), 1) == nullptr && row_at(rd.index(), -1) == nullptr,
               "and a table answers a row it does not hold with nothing, never with the row next door");
+    }
+
+    // ---------------------------------------------------------------- 8. a delta bank: written today, decoded tomorrow
+    {
+        // The three tags design 4.2 reserves for the OCuLink differential swaps. A graduation is allowed to write
+        // one now, and nothing about the format has to be invented later for it: the bank, the index, the delta
+        // record and the audit pass all work today.  What does not work today is reading a delta as a row -- those
+        // bytes only mean something with a base added to them, and seating them under a running graph would answer
+        // that layer wrong, which costs more than not seating it at all.  So every door into the bytes refuses, and
+        // Step 2 opens it.  The twin is the proof: identical slices, identical offsets, only the tag different.
+        static const struct { const char* name; unsigned char tag; } kDelta[] = {
+            {"LOWRANK_DELTA", TagLowrankDelta},
+            {"ACTIVE_CHAN_DELTA", TagActiveChanDelta},
+            {"BITPLANE_SLICE", TagBitplaneSlice},
+        };
+        for (const auto& d : kDelta) {
+            const std::string bank = dir + "/d-" + d.name + ".bank128";
+            const std::string twin = dir + "/w-" + d.name + ".bank128";
+            Delta rec;
+            rec.kind = d.name;
+            rec.base_digest = "0123456789abcdef0123456789abcdef";
+            rec.rank = 8;
+            rec.chan_mask_off = 4096;
+            rec.plane_index = 1;
+            std::string err;
+            std::string one;
+            const bool built = cut_bank(bank, "${" + envs[2] + "}", kConfs[2], cuts[2], payloads[2], err, nullptr,
+                                        d.tag, &rec);
+            check(built, "a graduation can write a " + std::string(d.name) + " bank: " + err);
+            check(cut_bank(twin, "${" + envs[2] + "}", kConfs[2], cuts[2], payloads[2], err),
+                  "and the same slices under a whole-row tag: " + err);
+
+            Reader rd, wd;
+            const bool opened = rd.open(bank, err);
+            check(opened, "a " + std::string(d.name) + " bank opens -- the contract holds without a decoder: " + err);
+            check(wd.open(twin, err), "and so does its whole-row twin: " + err);
+            if (opened && rd.is_open()) {
+                check(rd.index().tag == d.tag && std::string(tag_name(rd.index().tag)) == d.name,
+                      "the tag comes back out of the index by its exact name");
+                check(delta_tag(rd.index().tag), "and bank128 itself calls it a delta, from its own dictionary");
+                check(rd.index().delta.kind == d.name && rd.index().delta.base_digest == rec.base_digest &&
+                          rd.index().delta.rank == rec.rank &&
+                          rd.index().delta.chan_mask_off == rec.chan_mask_off &&
+                          rd.index().delta.plane_index == rec.plane_index,
+                      "and the delta record round-trips: without the base digest a clean drop could never be rebuilt");
+                check(rd.index().rows.size() == cuts[2].rows.size(),
+                      "and its row table is the table a whole-row bank would carry");
+
+                std::vector<unsigned char> hold;
+                check(!rd.read_row(0, hold, one), "a row of it is refused rather than read as a row");
+                want_err(one, "Step 2 decodes the deltas", "a delta bank's row");
+                want_err(one, d.name, "and the refusal names the tag it refused");
+                check(!read_bank_row(bank, 0, hold, one), "and so does the one-call helper every caller reaches for");
+                want_err(one, "Step 2 decodes the deltas", "read_bank_row() against a delta bank");
+
+                const efill::RowGeo bg = bank_geo(cuts[2].rg, rd, kConfs[2].dtype);
+                std::vector<char> out(cuts[2].row_bytes, 0);
+                check(!efill::fill_row(bg, 0, out.data()),
+                      "and fill_row()'s BANK128 branch, the tier's own door, refuses it too");
+
+                // The audit pass needs no decoder: a delta bank is auditable, and therefore clean-droppable against
+                // its base, exactly like a whole-row bank is clean-droppable against the model's own file.
+                check(verify_bank(bank, rd.index(), one), "the audit pass still walks a delta bank: " + one);
+            }
+            if (wd.is_open()) {
+                const efill::RowGeo wg = bank_geo(cuts[2].rg, wd, kConfs[2].dtype);
+                std::vector<char> out(cuts[2].row_bytes, 0);
+                std::size_t got = 0;
+                check(wd.read_row(0, out.data(), cuts[2].row_bytes, got, one) && got == cuts[2].row_bytes,
+                      "the twin reads its first row with one pread: " + one);
+                check(efill::fill_row(wg, 0, out.data()) &&
+                          std::memcmp(out.data(), cuts[2].rows[0].data(), cuts[2].row_bytes) == 0,
+                      "and its row answers byte for byte, so it was the tag and nothing else that refused");
+            }
+            ::unlink(bank.c_str());
+            ::unlink(idx_path(bank).c_str());
+            ::unlink(twin.c_str());
+            ::unlink(idx_path(twin).c_str());
+        }
     }
 
     for (int k = 0; k < 5; ++k) {
