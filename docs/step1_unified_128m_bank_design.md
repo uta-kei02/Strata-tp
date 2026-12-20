@@ -310,6 +310,15 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 4. **決定性**：L1/L2 の担当分割は現在 `mark_l1_owned()`（`l2_fill_order.hpp:98`）が profile の.hot 順一意に決める。帰化器官はこの順序へ**明示的な上書きリスト**として加え、起動ごとに同じ分割になることを保証する（Commit 20 の L1/L2 非重複前提を壊さない）
 5. 定員：L1 は 24,460 席で満杯（`m_zb1:342`）。帰化器官を入れるには**追い出される行の選定規則**（hot 順末尾との交換）が要る。実測効果（33.5 tok/s → 目標 60〜80 tok/s）は **要実測**
 
+as-built（Step 1d、Commit 34..39）。契約はそのまま実装に降りた（既定 off、`FNX_ZERO_BOOT=0` の起動は 1 行も変わらない）：
+
+- 帰化レコードとゲートは `engine/src/split/src/l2_naturalize.hpp`（読み取り専用の `graduates.txt`、1 行 1 器官）。`format_tag` は `bank128` の辞書でしか解釈せず、差分 3 種は `delta_refusal()`（`l2_naturalize.hpp:218-223`）が「Step 2 の復号器待ち」を両数値付きで 1 行拒否する＝**契約は通るが実体は書かない**境界を明示した
+- 席の実書き込みは `Engine::naturalize_seats()`（`engine.cu:1778-2246`）。書く前に 4 つの質問へ答える（`l2_naturalize.hpp:313-329` の `Quiet` / `may_write()`、呼び出し側 `engine.cu:1877-1891`）＝① カードの stream が同期済み ② CUDA Graph が non in-flight（`warming_` と `warm_pass::on()` が両方下りている） ③ 他 tenant の lease が無い ④ 画像／音声ワーカーが動いていない。1 つでも足りなければ 1 席も書かず次の静止境界へ回す
+- 1 境界で書く器官数は `FNX_L2_NATURALIZE_ROWS`（既定 16、`engine.cu:1727-1735`）。帰化定員は record の `l1_seat_hint` と各プール定員 `ec.n[p]` の交差で決まり、追い出した行の owner は表ごと巻き戻る（復帰は `engine.cu:2201-2219`）。Xid 13 を踏まないため書き込みは `cudaDeviceSynchronize()` の後 only
+- 決定性：`mark_l1_owned()`（`l2_fill_order.hpp:98`）が profile の hot 順で組んだ計画へ**上書きリストとしてだけ**加わる。同じ `graduates.txt` から同じ席が入ることは `l2_naturalize_test.cpp:865-971`（group 11 の (a)-(h)）が GPU なしで検証する
+- idle ループの配線は `sfnx.cpp:1305-1325`：`zero_hydrate()` より先に `naturalize_seats()` を置く（帰化が予約済みの席を refill に踏ませない）。両 pass は自分のノブが off なら即 return するので、通常起動のループは 1 命令も増えない
+- ノブ：`FNX_L2_NATURALIZE`（既定 off）／`FNX_L2_NATURALIZE_SRC`／`FNX_L2_NATURALIZE_ROWS`。off のとき Gate B の `cuobjdump` 差分は 0 行
+
 ### 4.2 128 MiB バンクヘッダのペイロード種別予約口
 
 - `.idx` の `format_tag` と `delta{}` が予約口。将来の差分スワップは **同じ 1 バンク契約のまま `format_tag` を差し替える**だけで、ローダは新分岐を増やさない（未知 tag は 1 行で拒否）
@@ -367,6 +376,11 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 - 増分ビルド RC=0・新規警告 0、`cuobjdump --dump-resource-usage -arch sm_75` は基準 `logs/tmp/b_res_c15.txt` に対して **差分 0 行**、ELF 数 `sm_75` 33 / `sm_120` 34 不変（`logs/tmp/c33_gateb.txt`）。1c で触れたのはホスト側（C++ ヘッダ・CLI・Python）だけで、`l2_banks.cu` の変更（C32）もホストの台帳のみ＝カーネルは 1 本も再コンパイルしていない
 - ビルド生成物の MD5 は **`cd0f4f88c67dcd67221277e557fc9c42`**（記録のみ）。出荷 `engine/strata-split-2-sm75` は **`ece65b410c61389b9ebd60f27138be17` のまま配置せず**保持（本番 `8010` 非接触）
 
+**as-built（Step 1d、Commit 34..39 通し実測）**
+
+- 増分ビルド RC=0・新規警告 0、`cuobjdump --dump-resource-usage -arch sm_75` は基準 `logs/tmp/b_res_c15.txt` に対して **差分 0 行**（7,516 行）、ELF 数 `sm_75` 33 / `sm_120` 34 不変、ビルド生成物 MD5 **`e6006de07384b49e83aeda803f49d3b0`**（記録のみ・出荷配置せず）
+- **Gate B を 1 枚ふやした犯人は C++ の 1 行だった（次に同じ目を見る人のために残す）**: `engine/src/split/src/bank128.hpp:879` の 1 引数 `out.resize(n)` は 2 引数版へ委譲され、その `basic_string::resize(size_type, char)` の weak 定義はこのツリーのどのアーカイブにも無い。リンクが解決先を引いた先は `libstrata_core.a(pinned.cu.o)` で、**デバイス関数 0 個の空 fatbin（`.nv_fatbin 0x1068`）**が 1 枚足され ELF が 33 → 34 になった。`out.assign(n, '\0')`（呼ぶのは `_M_replace_aux` 1 個。定義はどのメンバにも無く共有 `libstdc++.so.6` が export）へ置くと挙動はバイト同一のまま、pull 集合は 58 メンバで HEAD と差分 0 に戻った（`logs/tmp/probe_c39/members_head.txt` / `members_c39fix.txt`、map は `map_head.txt` / `map_c39fix.txt`）
+
 ### Gate C（dev 8002 実測）
 
 **Step 1a の基準（ユーザー確定版に更新）**
@@ -385,6 +399,25 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 - 「42 枚 0 バンク空き」（`m_zb1:263`）は **L2 枯渇ではなく 2,656 席が満席着席した正常状態**（§1.8-4 と同じ読み）。見るべきは空き枚数ではなく、その席が**誰のバンクを踏んでいるか**（Commit 32 の tenant 台帳が初めて観測できるようにした）
 - `80.1 → 33.5 tok/s`（`m_zb0:159` → `m_zb1:364`）の低下要因は **`VmSwap 4.72 GiB` による常時 drain**（L3 ミスが毎回 NVMe を再読込する）であって、4 枚の借用ではない。**Gate C は `VmSwap` を 0 へ戻した状態でのみ回す**こと（でないと窓の効き目が drain の影に埋もれる）
 - **外部 ≤4 枚上限の実証は Step 1c の Gate C 基準**（1a の基準ではない）。実測は dev `8002` でユーザーが行い、実装ターンの Gate A/B では GPU を占有しない
+
+**Step 1b の基準（分解資産が実際に読めること）**
+
+- `bank_split` で生成した `.bank128` + `.idx` + `.manifest` の CRC-64/XZ 検証と往復（原子的配置・既存資産の上書き不可）、および L5（HDD）登録資産が `DecodeHot` でも `PrefillBatch` でも拒否され、昇格／分解／目録の 3 経路だけが通ること
+
+**Step 1d の基準（帰化が実際に Decode を戻すこと）**
+
+- `FNX_L2_NATURALIZE=1` で `fnx: naturalize: armed` → 進捗 → `done: N of M seat(s) hold a graduation's organs` が出、Decode が 33.5 tok/s 帯から 60〜80 帯へ戻る（`m_zb1:364` 基準）。席を書いた瞬間にリクエストが動いていれば `no seat is written at this boundary` だけで 0 席、次境界で入ること。off／on で `temperature=0` 生成が一致し、on のまま再起動しても同じ席へ入る（決定性）
+
+**dev `8002` で 1 回でまとめて回す手順（1a..1d 共通）**
+
+1. 前提：`VmSwap ≈ 0` を確認してから測る（drain の影が残っていると窓の効き目が読めない）
+2. 通常起動（既定・全ノブ off）：起動秒数、`temperature=0` の 256 tok 生成、`det` / `pf10k` / `dec_after_idle` の tok/s（基準 `m_zb0:159` = 80.1）、`L2STATUS` が 1 バイトも変わっていないこと
+3. 1a：`FNX_L2_BANK_CLASS=1` + `FNX_L2_BOOK=1` でクラス内訳と tenant タグが出ること、生成は 2 と一致、`demote` → `promote` / `refill_parked()` の復元秒数（満杯 5.19 GiB の復元はここまで 要実測）
+4. 1b：1 資産を real 分解して CRC 検証・往復、L5 要求が `DecodeHot` / `PrefillBatch` とも拒否されること
+5. 1c：Illustrious／CLIP ターン中のピーク借用 ≤ 4 枚とターン終了後の 42 バンク復旧（`GET /v1/l2/status`）、例外・キャンセル経路でも lease が必ず返ること
+6. 1d（音声）：音声ターンを同じ窓で動かし、画像と同時でも合計 ≤ 4 枚・通過即解放・混在競合がないこと
+7. 1d（帰化）：上記の Step 1d 基準。`graduates.txt` を差分 tag に差し替えると 1 行拒否で起動し、拒否数がログに出ること（実復号は Step 2）
+8. 終始：Xid 0、`VmSwap` 非増、`majflt` 非爆増、本番 `8010` 非接触
 
 ## 6. 未確定・要実測一覧
 
