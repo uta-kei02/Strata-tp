@@ -24,6 +24,7 @@
 #include "l2_bank_pick.hpp"
 #include "l2_bank_class.hpp"
 #include "l2_dec.hpp"
+#include "l2_evac_book.hpp"
 #include "l2_offload.hpp"
 #include "l2_pf.hpp"
 #include "l2_park_release.hpp"
@@ -634,6 +635,23 @@ G& g() {
     return v;
 }
 
+// FNX_L2_BOOK: one line per evacuated row, and the generation of the lease that wrote it. The book has one writer at
+// a time because the demote, the promote and a refill all hold the mutex above - the atomics inside it exist for the
+// reader that looks over that writer's shoulder, not to make two writers safe. OFF (the default) this is never even
+// sized: nothing is allocated, no line is written, and no restore asks it anything.
+evac::Book& evac_book() {
+    static evac::Book b;
+    return b;
+}
+
+// The lease counter every line is stamped with. Under the same mutex, so it needs no atomic of its own: what it is
+// for is the other direction, a demote that comes back from a retry and finds a newer lease has already answered
+// the same row (see l2_evac_book.hpp:141, where the older of the two is the one that is refused).
+unsigned long long& evac_gen() {
+    static unsigned long long n = 0;
+    return n;
+}
+
 // Rebuild the no-lock ledger from the bank table. Called under s.mu wherever a bank's memory goes or comes back - a
 // handful of stores per demote or promote, never per token, and never while anyone else holds the ledger.
 void publish_ledger(G& s) {
@@ -892,6 +910,9 @@ bool drop_stale(l2::Ctx& c, G& s, const Model* m, Victim& v, const Standstill& q
     if (v.block) release_park_block(s, m, v, give_back_entry(v), quiet, "a stale park record");
     s.ram_held = s.ram_held > v.need ? s.ram_held - v.need : 0;
     v.block = nullptr;
+    // The entry has a row of its own again, so nothing is evacuated: the line would send a later burst to a block
+    // that has already been freed.
+    if (evac::book_on()) evac_book().clear(v.i);
     return true;
 }
 
@@ -945,6 +966,9 @@ Fill fill_row(G& s, l2::Ctx& c, const Model& m, const std::vector<size_t>& width
             if (!refill_card(m, c, v, t, geo)) return FILL_FAIL;
     }
     c.at[(size_t) v.i] = v.prev_at;
+    // Back inside the arena, so whatever the demote wrote down about where its bytes live is out of date - and the
+    // block that line pointed at is about to be handed back.
+    if (evac::book_on()) evac_book().clear(v.i);
     return FILL_LANDED;
 }
 
@@ -1031,6 +1055,141 @@ bool span_live(size_t off, size_t bytes) {
     for (size_t id = first; id <= last; ++id)
         if (!ledger_up(s, (int) id)) return false;
     return true;
+}
+
+// ------------------------------------------------------------------ what a demote knew, and the burst it buys
+//
+// One parked row, in the shape the book keeps (l2_evac_book.hpp). A demote already knows all three answers below and
+// then throws them away, so a later promote re-derives them by trying - and a row that RAM still holds pays a
+// strided cold read of the GGUF anyway. Writing the answer down is what lets a restore pre-touch exactly the rows
+// the file owes and leave the rows RAM answers alone.
+//
+// Three homes exist and a row always has at least one: a card's own page-locked original (a card that never missed
+// its copy was never redirected at all - held_gu_of(), :755), this lease's malloced block, or nothing but the
+// model's file (the clean lane, where filling a block was never worth the RAM). A TP pair can split one row between
+// the first two; that is not a contradiction, it only means the line names the block, because the block is the half
+// this lease has to keep alive. The reader still answers each card the way it always did - refill_card() asks per
+// card - so the book is an order hint and a byte count, never the copy source.
+evac::Entry evac_line(G& s, const Victim& v) {
+    evac::Entry e;
+    e.gen = evac_gen();
+    e.bytes = (unsigned long long) v.bytes;
+    const std::vector<int> hit = banks_of(s.banks, v.off, v.bytes);
+    e.bank = hit.empty() ? -1 : hit.front();
+    bool any_miss = false, own = false;
+    int first_miss = -1;
+    for (int t = 0; t < NCARD; ++t) {
+        if (!v.miss[t]) {
+            if (!own && v.was_gu[t] != nullptr) { e.src = v.was_gu[t]; own = true; }
+            continue;
+        }
+        any_miss = true;
+        if (first_miss < 0) first_miss = t;
+    }
+    if (!any_miss && own) {
+        e.home = evac::Home::L3Chunk;   // every card can answer its half out of RAM it already owns
+        return e;
+    }
+    if (v.block) {
+        e.home = evac::Home::ParkBlock;
+        e.src = v.block;
+        // A one-shot block packed the whole arena row, so the row starts at its front. A packed block holds only the
+        // cards that had no copy, and the first of them starts where the copy walk above left it (:1710).
+        e.off = v.one_shot ? 0 : (first_miss >= 0 ? (unsigned long long) v.blk_of[first_miss] : 0);
+        return e;
+    }
+    e.home = evac::Home::GgufSpan;      // no host copy anywhere: only the file answers, and that read is the cold one
+    return e;
+}
+
+// What one read-ahead cost. `file_rows` is what it actually read; the rest are the rows it left alone. `left` is the
+// rows it asked about and did not plan - no line written, or a cap reached - so they wait for the next boundary.
+struct Burst {
+    int file_rows = 0, ram_rows = 0, park_rows = 0, left = 0, bank_down = 0;
+    unsigned long long bytes = 0;
+    int threads = 0;
+    double ms = 0.0;
+};
+
+// Read ahead, from several threads, the file spans the rows in `rows` will need on the way back in. The book says
+// which of them the file owes at all, and a row RAM answers is left out on purpose: touching it would spend page
+// cache on bytes nobody has to re-read, and that cache is the same RAM the model's own tables live in. Rows whose
+// bank is still out are not warmed either - this batch cannot copy them, and the borrower still owns the card.
+//
+// Caps are caps: plan_burst() stops at max_rows / max_bytes and the rest waits for the next boundary, which is how
+// a refill between two tokens stays small while still naming the hottest rows first. max_bytes 0 means no cap.
+Burst burst_warm(const std::vector<const Victim*>& rows, size_t max_rows, unsigned long long max_bytes,
+                 const std::vector<FileGeo>& geo) {
+    Burst b;
+    if (!evac::book_on() || rows.empty()) return b;
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    evac::Book& bk = evac_book();
+    std::vector<int> ask;
+    ask.reserve(rows.size());
+    for (const Victim* v : rows) {
+        if (!v) continue;
+        if (!span_live(v->off, v->bytes)) { ++b.bank_down; continue; }
+        ask.push_back(v->i);
+    }
+    if (ask.empty()) return b;
+    std::vector<int> plan(ask.size());
+    const int n = bk.plan_burst(ask.data(), ask.size(), max_rows, max_bytes, plan.data(), nullptr);
+    if (n < (int) ask.size()) b.left = (int) ask.size() - n;
+    if (n <= 0) return b;
+    // The plan is already in cheapest-home-first order, so one serial walk here decides the touch list and the
+    // threads below have nothing to agree about.
+    std::vector<int> want;
+    want.reserve((size_t) n);
+    for (int k = 0; k < n; ++k) {
+        evac::Entry e;
+        if (!bk.get(plan[k], e)) continue;   // the line went away between the plan and here: leave it alone
+        if (e.home == evac::Home::L3Chunk) ++b.ram_rows;
+        else if (e.home == evac::Home::ParkBlock) ++b.park_rows;
+        else if (e.home == evac::Home::GgufSpan) {
+            want.push_back(plan[k]);
+            b.bytes += e.bytes;
+        }
+    }
+    b.file_rows = (int) want.size();
+    const int nthr = evac::burst_threads();
+    if (want.empty() || nthr <= 0) { b.ms = ms_since(t0); return b; }   // the book knew; the touch stays off
+    std::atomic<size_t> next{0};
+    const size_t total = want.size();
+    auto walk = [&]() {
+        for (size_t k = next.fetch_add(1, std::memory_order_relaxed); k < total;
+             k = next.fetch_add(1, std::memory_order_relaxed)) {
+            const int row = want[k];
+            const int l = (int) ((size_t) row / (size_t) NEXP);
+            const int eid = (int) ((size_t) row % (size_t) NEXP);
+            if (l < 0 || l >= NL) continue;
+            for (int t = 0; t < NCARD; ++t) {
+                const FileGeo& fg = geo[(size_t) t * (size_t) NL + (size_t) l];
+                if (!fg.ok) continue;
+                (void) expert_fill::touch_row(fg.rg, eid);
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve((size_t) nthr);
+    for (int i = 0; i < nthr; ++i) pool.emplace_back(walk);
+    walk();
+    for (std::thread& th : pool) th.join();
+    b.threads = nthr + 1;   // the caller works the same queue, which is why the knob says 4 and 5 threads run
+    b.ms = ms_since(t0);
+    return b;
+}
+
+// One line about a burst: the first one, and every 64th after it. A refill runs on a decode boundary, so a line per
+// call would print tens of thousands of them per answer - the log spam this whole branch has been fixing. The
+// counter is shared by the promote and the refill because both hold G::mu, which is also why it needs no atomic.
+void burst_note(const char* who, const Burst& b) {
+    static unsigned long long passes = 0;
+    ++passes;
+    if (passes != 1 && passes % 64 != 0) return;
+    std::fprintf(stderr, "fnx: l2: %s burst: %d rows out of the file (%.2f GiB), %d from RAM, %d from a held "
+                         "block, %d not planned, %d on a bank still out, %.1f ms over %d thread(s) (#%llu)\n", who,
+                 b.file_rows, (double) b.bytes / (double) (1024.0 * (double) MIB), b.ram_rows, b.park_rows,
+                 b.left, b.bank_down, b.ms, b.threads, passes);
 }
 
 // The same mask the desk test proves (l2_bank_pick.hpp), from the ledger instead of a bank vector: copy the
@@ -1618,6 +1777,19 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
         }
         c.at[(size_t) v.i] = -1;
     }
+    // The book, while this lease still knows every answer. One line per evacuated row, stamped with this lease's
+    // generation: a row a newer lease already answered keeps its newer line (l2_evac_book.hpp:141), and a reader
+    // never sees half of either. Sized here rather than at reserve(), because the book only ever exists for an arena
+    // a demote has actually emptied - with the knob off it stays a null array, nothing is written, and nothing asks.
+    if (evac::book_on()) {
+        evac::Book& bk = evac_book();
+        if (bk.rows() != (int) c.at.size()) bk.reset_rows((int) c.at.size());
+        ++evac_gen();
+        for (const Victim& v : victims) {
+            const evac::Entry e = evac_line(s, v);
+            (void) bk.note(v.i, evac_gen(), e.home, e.off, e.bytes, e.src, e.bank);
+        }
+    }
     bool relayout_ok = true;
     if (dec::map(0) != nullptr) {
         relayout_ok = dec::relayout();
@@ -1633,6 +1805,11 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
                 c.at[(size_t) v.i] = v.prev_at;
             }
             (void) dec::relayout();
+            // Nothing left the arena after all, so the lines written a moment ago describe something that did not
+            // happen. A wrong line can only ever cost a wasted read-ahead, but a rollback is the cheap moment to fix it.
+            if (evac::book_on()) {
+                for (const Victim& v : victims) evac_book().clear(v.i);
+            }
             drop_blocks(victims);
             o.why = "a pick map would not follow the demote";
             s.last_demote_ms = o.took_ms = ms_since(t0);
@@ -1856,6 +2033,19 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
     const std::vector<size_t> width = widths(m);
 
+    // Before a single byte moves back in: every row this batch is about to copy gets the file span it owes read
+    // ahead of it, in parallel, and only where the book says the file owes it. Under the same mutex, so no other
+    // lease can evacuate a row mid-burst and leave the touch pointing at nothing.
+    if (evac::book_on()) {
+        const double burst_t0 = fnx::load_ms();
+        std::vector<const Victim*> all;
+        all.reserve(s.out.size());
+        for (const Victim& v : s.out) all.push_back(&v);
+        const Burst b = burst_warm(all, all.size(), 0, geo);
+        burst_note("promote", b);
+        fnx::load_phase("l2: promote: read ahead the rows only the file answers", burst_t0);
+    }
+
     // One patient look at the standstill for the whole batch, taken before it: the drain for the host workers is
     // the one the promote has always paid, and it is paid once, not once per row. The prompt-pass half is re-asked
     // per block inside the release, because a pass can start while this batch is copying.
@@ -1993,6 +2183,18 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
     for (int t = 0; t < NCARD; ++t)
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
     const std::vector<size_t> width = widths(m);
+
+    // Same read-ahead, same rule, and the caller's own caps: a refill runs between two tokens, so it reads ahead no
+    // more than this boundary can copy back in - and it names the hot seats first, exactly as the fill below does.
+    if (evac::book_on()) {
+        const double burst_t0 = fnx::load_ms();
+        std::vector<const Victim*> all;
+        all.reserve(cand.size());
+        for (size_t k : cand) all.push_back(&s.out[k]);
+        const Burst b = burst_warm(all, row_cap, (unsigned long long) byte_cap, geo);
+        burst_note("refill", b);
+        fnx::load_phase("l2: refill: read ahead the rows only the file answers", burst_t0);
+    }
 
     std::vector<Victim> home;
     size_t rows = 0, bytes = 0;
