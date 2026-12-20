@@ -3,9 +3,12 @@
 #include "dyn_draft.hpp"   // FNX_DYN_DRAFT: the draft head's re-chosen rows (dyn_draft_core.hpp decides them)
 #include "env.hpp"
 #include "expert_residency.hpp"
+#include "expert_fill.hpp"
 #include "l2_offload.hpp"
+#include "load_trace.hpp"
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT: empty seats, and the rows they answer from (one rule with engine.cu and kernels.cu)
 #include "../../tpopt/tp_opt.hpp"
 
 #include "store.hpp"
@@ -33,6 +36,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -227,6 +231,12 @@ const float* f32_data(const Tensor& t, size_t n) {
 // on: the knob itself, FNX_L2_DROP_HOST at 1 or 2, and a tier card asked for. With the knob off - the default - this
 // reads one variable and returns 0, so the lock and the check say exactly what they used to.
 double drop_credit_gib() {
+    // FNX_ZERO_BOOT: the tier comes up with no page-locked expert copy at all, so drop_host has nothing to hand back
+    // and this credit would be a promise the load never collects: the tables would hold back 5 GiB of the memory-lock
+    // account for RAM that is already free, and Model::lock_after_drop() would be left waiting for a hand-back that
+    // does not come. Answering 0 here is also what makes the first lock take the whole allowance at once, which is
+    // what a zero boot wants. Off, the line below is the first word and the number is what it always was.
+    if (fnx::zero_boot()) return 0.0;
     if (env_int("FNX_MLOCK_AFTER_DROP", 0) != 1) return 0.0;
     const long long how = env_int("FNX_L2_DROP_HOST", 0);
     if (how != 1 && how != 2) return 0.0;
@@ -334,7 +344,9 @@ struct Up {
             return tmp.data();
         }
         void* hp = nullptr;
+        const double t_pin = fnx::load_ms();
         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+        fnx::load_add("model: expert_buf cudaHostAlloc (the path with no residency plan)", fnx::load_ms() - t_pin, (long long) bytes);
         if (err != cudaSuccess)
             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                      cudaGetErrorString(err));
@@ -361,6 +373,7 @@ struct Up {
         ExpertCache& ec = c.ec;
         const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
         const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
+        const bool zb = fnx::zero_boot();
         std::vector<std::pair<size_t, size_t>> sizes;
         for (int l = 0; l < NL; ++l) {
             const LayerW& L = c.L[(size_t) l];
@@ -384,29 +397,51 @@ struct Up {
             }
         }
         std::vector<int> owner, slot_of((size_t) NL * NEXP, -1);
+        // Which slot number each expert's seat carries. Under a zero boot the owner column answers empty for every
+        // seat, so this is the only way back from an expert to the row its bytes will land in; off, it records the
+        // number slot_of already carries and nothing reads it. The arena's cold-first pass below rewrites slot_of and
+        // is skipped by a zero boot, so the two of them cannot disagree about a seat number.
+        std::vector<int> seat_of((size_t) NL * NEXP, -1);
         int immortal[EC_POOLS] = {};
         for (int p = 0; p < ec.n_pools; ++p) {
             ec.s0[p] = (int) owner.size();
             for (int l = 0; l < NL; ++l)
                 if (ec.pool_of[l] == p)
                     for (int e = 0; e < NEXP; ++e)
-                        if (res[(size_t) l][(size_t) e]) owner.push_back(l * NEXP + e);
-            if (p == ec.arena_pool)
+                        if (res[(size_t) l][(size_t) e]) {
+                            seat_of[(size_t) l * NEXP + e] = (int) owner.size();
+                            owner.push_back(fnx::seat::owner_of(zb, l * NEXP + e));
+                        }
+            if (p == ec.arena_pool && !zb)
                 std::stable_sort(owner.begin() + ec.s0[p], owner.end(),
                                  [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
-            for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
+            // A seat whose owner is empty has no expert to point at: writing slot_of at -1 is a heap fault, and an
+            // expert with no seat is exactly what the plan expects to fill first (moe.cuh scores an empty seat below
+            // any freq). Off, every seat names an expert and this is the loop it has always been.
+            if (!zb)
+                for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
             ec.n[p] = (int) owner.size() - ec.s0[p];
             if (ec.n[p] < EXPERT_WINDOW_SLOTS)
                 throw std::runtime_error("expert cache: pool " + std::to_string(p) + " has " + std::to_string(ec.n[p]) + " slots, a window needs " +
                                          std::to_string(EXPERT_WINDOW_SLOTS) + " (fewer experts in RAM)");
             ec.dn_off[p] = sizes[(size_t) p].first;
             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
-            if (p == ec.arena_pool) continue;
+            if (p == ec.arena_pool) {
+                // the arena pool's VRAM is the engine's to allocate, not this loader's: zero it here if it is already there
+                if (zb && ec.pool[p]) ck(cudaMemset(ec.pool[p], 0, (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: empty seats read zero");
+                continue;
+            }
             if (!ec.pool[p]) {
                 ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
                 if (track) track->push_back(ec.pool[p]);
                 c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
             }
+            // A seat nobody has filled still gets read: the decode GEMM follows the published pointer with no null test
+            // at all (moe_w.cuh:9). So the row behind an empty seat is zeroed -- it adds nothing to the sum the layer
+            // is building -- and the cudaMalloc stays exactly the cudaMalloc it was: same size, same order, same
+            // address. A captured graph baked the address of the tables and of these pools, not the bytes inside them,
+            // which is the whole reason a zero boot cuts the bytes and keeps every allocation the load has always made.
+            if (zb) ck(cudaMemset(ec.pool[p], 0, (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: empty seats read zero");
             if (!arena_score && ec.n[p] > swap_slots) {
                 immortal[p] = ec.n[p] - swap_slots;
             }
@@ -415,6 +450,9 @@ struct Up {
         ec.arena_full = arena_score && ec.n_slots == NL * NEXP;
         std::vector<const char*> epg(hgu), epd(hdn);
         for (int s = 0; s < ec.n_slots; ++s) {
+            // A zero boot names no expert in any seat, so there is nothing to fill and nothing to publish from here;
+            // the rows every expert answers with come from the pool geometry just below instead.
+            if (zb) break;
             const int i = owner[(size_t) s], p = ec.pool_of[i / NEXP];
             if (p == ec.arena_pool) continue;
             const LayerW& L = c.L[(size_t) (i / NEXP)];
@@ -425,6 +463,31 @@ struct Up {
             }
             epg[(size_t) i] = at;
             epd[(size_t) i] = at + ec.dn_off[p];
+        }
+        if (zb) {
+            // Every expert of a pool answers with a row of that same pool, and that row is zeroed. An expert with a
+            // seat answers with its own seat -- the number the residency plan sized, and the row the plan's own copy
+            // fills the moment its bytes arrive. An expert with no seat of its own shares the pool's rows round robin:
+            // it is absent either way, it needs no row of its own to be answered safely, and it takes a row of its own
+            // as soon as the plan gives it a seat. A null here would be the GEMM reading address zero, so this loop is
+            // the one place that decides whether such a thing can happen at all.
+            for (int l = 0; l < NL; ++l) {
+                const int p = ec.pool_of[l];
+                if (p == ec.arena_pool || ec.n[p] <= 0 || !ec.pool[p]) continue;
+                for (int e = 0; e < NEXP; ++e) {
+                    const size_t i = (size_t) l * NEXP + (size_t) e;
+                    const int s = fnx::seat::row_of(seat_of[i], ec.s0[p], ec.n[p], e);
+                    char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
+                    epg[i] = at;
+                    epd[i] = at + ec.dn_off[p];
+                }
+            }
+            size_t nulls = 0;
+            for (size_t i = 0; i < epg.size(); ++i)
+                if (epg[i] == nullptr || epd[i] == nullptr) ++nulls;
+            if (nulls)
+                std::fprintf(stderr, "fnx: card %d zero boot: %zu of %zu expert rows answer with no address, the arena pool places its own\n",
+                             c.dev, nulls, epg.size());
         }
         ec.ep_gu = put<const char*>(epg.data(), epg.size() * sizeof(char*));
         ec.ep_dn = put<const char*>(epd.data(), epd.size() * sizeof(char*));
@@ -440,6 +503,9 @@ struct Up {
         ec.slot_of = put<int>(slot_and_freq.data(), slot_and_freq.size() * sizeof(int));
         c.ec_owner0 = owner;
         c.ec_slot0 = slot_of;
+        // the seat numbers themselves, which a zero boot's empty owner column would otherwise lose: the arena's own
+        // fill (Engine::arena_fill) publishes an absent expert at its seat's row and has no other way back to it
+        c.ec_seat0 = seat_of;
         ec.owner = put<int>(owner.data(), owner.size() * sizeof(int));
         const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
         ec.ref = put<unsigned char>(ref.data(), ref.size());
@@ -689,11 +755,18 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
-    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
-    DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
+    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major. With `pick` (npick of them) the slab holds
+    // those experts only, in that order: slab row k is expert pick[k], and no other row is asked for. Not with host_of
+    // -- the table place() writes is indexed by expert id, and a partial slab has no such index.
+    DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr,
+                    const int* pick = nullptr, int npick = 0) {
         if (t1.type != t2.type || t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
         row_range(t1, r0, r1);
         row_range(t2, r0, r1);
+        if (pick && host_of) throw std::runtime_error(t1.name + ": a picked expert slab has no host table to fill");
+        if (pick && (npick < 0 || (int64_t) npick > t1.ne[2]))
+            throw std::runtime_error(t1.name + ": a picked slab of " + std::to_string(npick) + " rows, it has " +
+                                     std::to_string(t1.ne[2]) + " experts");
         DW w;
         w.type = t1.type;
         w.n_in = (int) t1.ne[0];
@@ -702,13 +775,16 @@ struct Up {
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
         std::vector<uint8_t> tmp;
-        const size_t bytes = (size_t) t1.ne[2] * stride;
+        const int64_t nslab = pick ? (int64_t) npick : t1.ne[2];
+        const size_t bytes = (size_t) nslab * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t1.ne[2]; ++e) {
-            std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
-            std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+        for (int64_t k = 0; k < nslab; ++k) {
+            const int64_t e = pick ? (int64_t) pick[k] : k;
+            std::memcpy(&h[k * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            std::memcpy(&h[k * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
         }
-        place(w, h, bytes, stride, host_of);
+        // an empty slab asks for no memory at all; the type and shape above still describe the rows it would have held
+        if (bytes) place(w, h, bytes, stride, host_of);
         return w;
     }
     // f32 tensors' rows one after another
@@ -722,8 +798,13 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
-    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
+    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr, const int* pick = nullptr,
+                   int npick = 0) {
         const TypeInfo ti = block32(t);
+        if (pick && host_of) throw std::runtime_error(t.name + ": a picked expert slab has no host table to fill");
+        if (pick && (npick < 0 || (int64_t) npick > t.ne[2]))
+            throw std::runtime_error(t.name + ": a picked slab of " + std::to_string(npick) + " rows, it has " +
+                                     std::to_string(t.ne[2]) + " experts");
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
@@ -735,12 +816,16 @@ struct Up {
             throw std::runtime_error(t.name + ": blocks [" + std::to_string(b0) + ", " + std::to_string(b1) + ") asked for, a row has " +
                                      std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> tmp;
-        const size_t bytes = (size_t) t.ne[2] * stride;
+        const int64_t nslab = pick ? (int64_t) npick : t.ne[2];
+        const size_t bytes = (size_t) nslab * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t.ne[2]; ++e)
+        for (int64_t k = 0; k < nslab; ++k) {
+            const int64_t e = pick ? (int64_t) pick[k] : k;
             for (int r = 0; r < w.n_out; ++r)
-                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
-        place(w, h, bytes, stride, host_of);
+                std::memcpy(&h[k * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes,
+                            w.row_bytes);
+        }
+        if (bytes) place(w, h, bytes, stride, host_of);
         return w;
     }
 };
@@ -844,6 +929,55 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 static std::vector<std::pair<size_t, size_t>> g_layer_exp_sizes;
 
+// FNX_COLD_DIRECT_FILL (off by default): an expert the residency plan left off both the cards' VRAM pools and the L2
+// tier has one copy for the run -- its page-locked host original. The loader used to reach it the long way round:
+// repack every expert of the layer into a VRAM slab, upload the slab, then copy this expert back out of the card it
+// had just entered. For the host-only experts that is a whole model's worth of upload and copy-back the file can
+// answer directly, straight into the pinned block. A value that is not a whole number means off, and the load takes
+// the path it has always had.
+static bool cold_direct_fill_on() {
+    static const bool on = [] {
+        try {
+            return fnx::env_int("FNX_COLD_DIRECT_FILL", 0) != 0;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }();
+    return on;
+}
+
+// The row one (card, layer) can cut out of three tensors: their numbers into expert_fill::row_geometry(), which is
+// where the arithmetic and every rule live. Which three tensors is the caller's business -- the loader hands the
+// stager's, the fastest bytes there are but only until the card gives its group back, and a cold expert pool hands the
+// reader's own mapping, which still answers a row an hour later. `why` names the first rule broken, for the log, and
+// is cleared on an answer. The only calls here that can throw are the two type-table ones, and both are caught: a file
+// this loader cannot read is a file that leaves the layer on the path it has always had.
+static fnx::expert_fill::RowGeo row_geo_of_tensors(const Tensor& tg, const Tensor& tu, const Tensor& td, int ff0,
+                                                  int ff1, long long min_experts, const char** why) {
+    fnx::expert_fill::GeoIn gi;
+    gi.ff0 = ff0;
+    gi.ff1 = ff1;
+    gi.min_experts = min_experts;
+    gi.gate = {tg.data, tg.nbytes, (long long) tg.type, (long long) tg.ne[0], (long long) tg.ne[1], (long long) tg.ne[2], 0};
+    gi.up = {tu.data, tu.nbytes, (long long) tu.type, (long long) tu.ne[0], (long long) tu.ne[1], (long long) tu.ne[2], 0};
+    gi.down = {td.data, td.nbytes, (long long) td.type, (long long) td.ne[0], (long long) td.ne[1], (long long) td.ne[2], 0};
+    try {
+        gi.gate.row_bytes = tg.row_bytes();
+        gi.up.row_bytes = tu.row_bytes();
+        gi.down.row_bytes = td.row_bytes();
+        const TypeInfo dti = type_info(td.type);
+        gi.dn_block = dti.block;
+        gi.dn_type_bytes = (size_t) dti.bytes;
+    } catch (const std::exception&) {
+        if (why) *why = "a tensor of this layer has a type the loader has no table for";
+        return fnx::expert_fill::RowGeo{};
+    }
+    if (why) *why = nullptr;
+    fnx::expert_fill::RowGeo rg;
+    fnx::expert_fill::row_geometry(gi, rg, why);
+    return rg;
+}
+
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
                Store* store, bool host_experts) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
@@ -908,6 +1042,21 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         pp.dir.size() == (size_t) NL * NEXP && pp.pre.size() == (size_t) NL * NCARD && pp.need_l.size() == (size_t) NL &&
         pp.sec.size() == (size_t) NCARD && pp.copied.size() == (size_t) NCARD)
         direct = true;
+    // What one (card, layer) can answer for one expert out of the file it staged, in the shape expert_rows2 and
+    // expert_cols pack into a slab row: gate half, up half, then the card's slice of every down row. Only
+    // FNX_COLD_DIRECT_FILL ever asks for it, and every number below is one those two builders use too, so the row this
+    // returns is the row the slab row would have been byte for byte. ok=false on any mismatch, which leaves the layer
+    // on the path it has always had.
+    //
+    // The arithmetic itself lives in expert_fill::row_geometry(), next to the row it describes, so a desk test can hand
+    // it card 0's numbers -- whose FF slice starts at 0, like every first card's does -- and watch it answer. All this
+    // does is read the three tensors' numbers out of the file and catch the two calls that can throw on a type table
+    // the loader does not have. cold_why is the refusal's reason for the log, fresh on every call.
+    const char* cold_why = nullptr;
+    auto file_row_geo = [&](int l) -> fnx::expert_fill::RowGeo {
+        return row_geo_of_tensors(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), L(l, "ffn_down_exps.weight"),
+                                  c.ff0, c.ff1, NEXP, &cold_why);
+    };
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
@@ -961,8 +1110,82 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         if (!resident.empty() && !store && !arena_score && g_layer_exp_sizes.size() == (size_t) NL) {
             const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
             const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
-            w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr);
-            w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
+            const double t_layer = fnx::load_ms();   // this layer, from the slab's repack to the temp slab's cudaFree
+            // FNX_ZERO_BOOT: the seats are cut and the bodies stay in the file. One switch decides the whole of it, and
+            // the three places that read the published tables (this file's expert_cache, engine.cu's arena, kernels.cu's
+            // k_arena_slots) agree through src/zero_boot.hpp alone. Off -- the default -- this branch is the branch it
+            // has always been, tensor for tensor and cudaHostAlloc for cudaHostAlloc.
+            const bool zb = fnx::zero_boot();
+            // FNX_COLD_DIRECT_FILL: which experts, if any, this layer can leave out of the slab. The pick is everyone
+            // else -- the residency plan's own experts, and (FNX_L2_DIRECT_LOAD) the tier's, which still need a slab
+            // row to bounce through. It is taken from `direct`, not from the layer's own lay_direct a few lines below,
+            // so a layer that gives up on the tier mid-load still finds a slab row for every expert it now wants to
+            // copy out of the card. sidx maps an expert to its slab row; -1 is a cold one, which has no slab row.
+            bool cold_fill = false;
+            fnx::expert_fill::RowGeo fg;
+            std::vector<int> pick, sidx;
+            size_t slab_rows = (size_t) NEXP;
+            const double t_geo = fnx::load_ms();
+            // A zero boot leaves every expert out of the slab, so there is no cold row to single out: the file geometry
+            // it would have compared against is not asked for, and the stride check further down stays silent.
+            if (cold_direct_fill_on() && !direct && !zb) {
+                fg = file_row_geo(l);
+                // The row the file answers has to be the row the residency plan sized, or the pinned block and the
+                // pools drift apart. The plan's pool geometry comes from ec_pool_geometry() with the file's own sizes,
+                // so it is recomputed here instead of read off the card: at layer 0 the card's pools do not exist yet,
+                // and the two of them have to agree either way. Same function, same arguments, same answer.
+                int l_pool_of[NL], l_n_pools = 0, l_s0[EC_POOLS], l_n[EC_POOLS];
+                size_t l_dn[EC_POOLS], l_slot[EC_POOLS];
+                if (fg.ok &&
+                    ec_pool_geometry(resident, (size_t) (c.ff1 - c.ff0), g_layer_exp_sizes, l_pool_of, l_n_pools, l_s0, l_n, l_dn,
+                                     l_slot) &&
+                    l_pool_of[l] >= 0 && l_pool_of[l] < l_n_pools && fg.gs == l_dn[l_pool_of[l]] &&
+                    fg.gs + fg.ds == l_slot[l_pool_of[l]])
+                    cold_fill = true;
+                if (!cold_fill)
+                    std::fprintf(stderr,
+                                 "fnx: card %d layer %d keeps the old cold path: the file's expert row is %llu + %llu bytes, %s\n", c.dev, l,
+                                 (unsigned long long) fg.gs, (unsigned long long) fg.ds,
+                                 fg.ok ? "which is not the row the residency plan sized"
+                                       : (cold_why ? cold_why : "and the file cannot answer that row"));
+                if (cold_fill) {
+                    sidx.assign((size_t) NEXP, -1);
+                    for (int e = 0; e < NEXP; ++e) {
+                        const bool res = resident[(size_t) l][(size_t) e] != 0;
+                        // preplan names a tier row for an expert it left out of the residency plan, so a resident expert
+                        // is never on the tier; said out loud, the three loops below cannot drift by one expert
+                        const bool tier = !res && direct && pp.dir[(size_t) l * NEXP + (size_t) e];
+                        if (fnx::expert_fill::is_cold_row(fnx::expert_fill::PlaceIn{res, false, tier})) continue;
+                        sidx[(size_t) e] = (int) pick.size();
+                        pick.push_back(e);
+                    }
+                    // nothing cold after all: the slab would hold every expert, so take the path of the layer before
+                    if (pick.size() == (size_t) NEXP) cold_fill = false;
+                }
+            }
+            fnx::load_add("model: cold fill's file row layout (per layer)", fnx::load_ms() - t_geo, 0);
+            const double t_slab = fnx::load_ms();
+            const int npick = cold_fill ? (int) pick.size() : 0;
+            // A zero boot asks the two slab builders for the rows they would have held and for none of their bytes:
+            // the strides they read off the file are the strides every pool, plan and lease is sized from, and with
+            // zero rows neither the block nor its upload is asked for (expert_rows2 / expert_cols: no bytes, no place).
+            // A picked slab of zero rows is still a picked one, so the pick has to name a row: vector::data() may
+            // answer null for an empty vector, which would read as "not picked" and size the whole 512 rows again.
+            static const int k_no_expert_rows[1] = {0};
+            const int* slab_pick = zb ? k_no_expert_rows : (cold_fill ? pick.data() : nullptr);
+            const int slab_npick = zb ? 0 : npick;
+            if (zb) slab_rows = 0;
+            else if (cold_fill) slab_rows = (size_t) npick;
+            w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr,
+                                     slab_pick, slab_npick);
+            w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr,
+                                      slab_pick, slab_npick);
+            fnx::load_add("model: layer expert slab (repack into tmp + upload to VRAM)", fnx::load_ms() - t_slab,
+                          (long long) slab_rows * (long long) (w.gu_e_stride + w.down_e_stride));
+            if (cold_fill && (w.gu_e_stride != fg.gs || w.down_e_stride != fg.ds))
+                throw std::runtime_error("fnx: card " + std::to_string(c.dev) + " layer " + std::to_string(l) +
+                                         " cuts an expert row of " + std::to_string(w.gu_e_stride) + " + " + std::to_string(w.down_e_stride) +
+                                         " bytes, while FNX_COLD_DIRECT_FILL sized " + std::to_string(fg.gs) + " + " + std::to_string(fg.ds));
             ExpertCache& ec = c.ec;
             if (l == 0) {
                 // the same first-seen pooling ec_pool_geometry() gives l2_offload's pre-plan, so the loader's pools and
@@ -1020,14 +1243,18 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 }
             }
             int sim_slot = slot_in_p;
-            for (int e = 0; e < NEXP; ++e) {
-                if (resident[(size_t) l][(size_t) e]) {
-                    if (sim_slot >= immortal_lim) ++need_host;
-                    ++sim_slot;
-                } else if (lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e]) {
-                    ++ndirect;   // the tier answers this one: it never needs a page-locked original
-                } else {
-                    ++need_host;
+            // A zero boot pages nothing here: no expert keeps a page-locked original, and none arrives through the
+            // tier's one reused bounce row. Both blocks below are sized from these two counts, so zero of each means
+            // neither cudaHostAlloc runs -- which is where the 16.5 s of page-locking of a 118 s load used to be.
+            if (!zb) {
+                for (int e = 0; e < NEXP; ++e) {
+                    const bool res = resident[(size_t) l][(size_t) e] != 0;
+                    const bool on_tier = !res && lay_direct && pp.dir[(size_t) l * NEXP + (size_t) e];
+                    // one predicate for three loops that must not disagree: src/expert_fill.hpp
+                    const fnx::expert_fill::PlaceIn who{res, res && sim_slot < immortal_lim, on_tier};
+                    if (res) ++sim_slot;
+                    if (on_tier) ++ndirect;   // the tier answers this one: it never needs a page-locked original
+                    if (fnx::expert_fill::needs_host_copy(who)) ++need_host;
                 }
             }
             const size_t exp_b = w.gu_e_stride + w.down_e_stride;
@@ -1035,8 +1262,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             char* d_mapped = nullptr;
             if (need_host > 0) {
                 const size_t h_bytes = (size_t) need_host * exp_b;
+                const double t_pin = fnx::load_ms();
                 ck(cudaHostAlloc((void**) &h_block, h_bytes, cudaHostAllocMapped), "direct loader: host swap buf");
                 ck(cudaHostGetDevicePointer((void**) &d_mapped, (void*) h_block, 0), "direct loader: mapped ptr");
+                fnx::load_add("model: layer host block cudaHostAlloc (the page-locked originals)", fnx::load_ms() - t_pin, (long long) h_bytes);
                 c.host_bytes += h_bytes;
             }
             // The direct rows share one reused block instead: as large as a single expert of this layer, page-locked so
@@ -1046,15 +1275,33 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             double dsec = 0.0;
             size_t dcopied = 0;
             if (ndirect > 0)
+            {
+                const double t_pin = fnx::load_ms();
                 ck(cudaHostAlloc((void**) &bounce, exp_b, cudaHostAllocPortable), "direct loader: tier bounce");
+                fnx::load_add("model: tier bounce cudaHostAlloc (the FNX_L2_DIRECT_LOAD rows only)", fnx::load_ms() - t_pin, (long long) exp_b);
+            }
             if (c.cpu_host_gu.size() < (size_t) NL * NEXP) {
                 c.cpu_host_gu.resize((size_t) NL * NEXP, nullptr);
                 c.cpu_host_dn.resize((size_t) NL * NEXP, nullptr);
             }
             int h_idx = 0;
+            const double t_place = fnx::load_ms();
             for (int e = 0; e < NEXP; ++e) {
-                const char* src_gu = (const char*) w.gu_e.p + (size_t) e * w.gu_e_stride;
-                const char* src_dn = (const char*) w.down_e.p + (size_t) e * w.down_e_stride;
+                // FNX_ZERO_BOOT: nobody is placed on either side of the card -- not into a VRAM seat, not into the
+                // page-locked block, not onto the tier. The pool slot still advances for a resident expert, so the
+                // seat the residency plan sized stays the seat the engine plans against; only its bytes are missing,
+                // and those come when the expert first fires (src/zero_boot.hpp).
+                if (zb) {
+                    if (resident[(size_t) l][(size_t) e]) ++slot_in_p;
+                    continue;
+                }
+                // FNX_COLD_DIRECT_FILL left the cold experts out of the slab, so a row is found through sidx and not
+                // by the expert id. A cold expert has no row here at all (-1), and none of the card paths below runs
+                // for it: it is answered from the file, further down this same loop.
+                const int slab_row = cold_fill ? sidx[(size_t) e] : e;
+                const size_t slab_at = (size_t) (slab_row >= 0 ? slab_row : 0);
+                const char* src_gu = (const char*) w.gu_e.p + slab_at * w.gu_e_stride;
+                const char* src_dn = (const char*) w.down_e.p + slab_at * w.down_e_stride;
                 if (resident[(size_t) l][(size_t) e]) {
                     char* at = ec.pool[p] + (size_t) slot_in_p * ec.slot_bytes[p];
                     ck(cudaMemcpyAsync(at, src_gu, w.gu_e_stride, cudaMemcpyDeviceToDevice, (cudaStream_t)0), "direct loader: vram gu");
@@ -1099,30 +1346,53 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     char* dst_h = h_block + (size_t) h_idx * exp_b;
                     char* dst_d = d_mapped + (size_t) h_idx * exp_b;
                     ++h_idx;
-                    ck(cudaMemcpyAsync(dst_h, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold gu");
-                    ck(cudaMemcpyAsync(dst_h + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold dn");
+                    if (cold_fill) {
+                        // straight from the mapping into the pinned block: no slab row, no upload, no copy back out
+                        // of the card. The bytes are the bytes the two copies below would have written.
+                        if (!fnx::expert_fill::fill_row(fg, e, dst_h))
+                            throw std::runtime_error("fnx: card " + std::to_string(c.dev) + " layer " + std::to_string(l) + " expert " +
+                                                     std::to_string(e) + " is not answerable from the file: FNX_COLD_DIRECT_FILL stopped");
+                    } else {
+                        ck(cudaMemcpyAsync(dst_h, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold gu");
+                        ck(cudaMemcpyAsync(dst_h + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0),
+                           "direct loader: cold dn");
+                    }
                     hg[e] = dst_d;
                     hd[e] = dst_d + w.gu_e_stride;
                     c.cpu_host_gu[(size_t) l * NEXP + e] = dst_h;
                     c.cpu_host_dn[(size_t) l * NEXP + e] = dst_h + w.gu_e_stride;
                 }
             }
+            fnx::load_add("model: layer experts handed to the pools, the host block or the tier", fnx::load_ms() - t_place,
+                          (long long) NEXP * (w.gu_e_stride + w.down_e_stride));
+            if (zb)
+                fnx::load_add("model: zero boot left these expert rows in the file", 0.0,
+                              (long long) NEXP * (long long) (w.gu_e_stride + w.down_e_stride));
+            const double t_sync = fnx::load_ms();
             ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: sync (cudaStream_t)0");
+            fnx::load_add("model: layer stream sync before the temp slab goes", fnx::load_ms() - t_sync, 0);
             if (bounce) {
                 ck(cudaFreeHost(bounce), "direct loader: free tier bounce");
                 // one element per card, so the cards' threads never touch the same one while they load in parallel
                 l2::preplan_mutable().sec[(size_t) my_t] += dsec;
                 l2::preplan_mutable().copied[(size_t) my_t] += dcopied;
             }
+            const double t_free = fnx::load_ms();
             ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
             ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
-            c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
+            fnx::load_add("model: temp expert slab cudaFree", fnx::load_ms() - t_free,
+                          (long long) slab_rows * (long long) (w.gu_e_stride + w.down_e_stride));
+            c.bytes -= slab_rows * (w.gu_e_stride + w.down_e_stride);
             w.gu_e.p = w.down_e.p = nullptr;
             if (c.dev == 0 && (l == 0 || l == 15 || l == 31 || l == 47)) {
                 size_t free_b = 0, total_b = 0;
                 cudaMemGetInfo(&free_b, &total_b);
                 std::fprintf(stderr, "[DEBUG-FNX] Layer %2d/48 done: card0 gpu_alloc=%.2f GiB, host_pinned=%.2f GiB, free_vram=%.2f GiB%c",
                              l + 1, (double) c.bytes / (1ULL << 30), (double) c.host_bytes / (1ULL << 30), (double) free_b / (1ULL << 30), 10);
+                // the same four checkpoints the DEBUG line above already marks, on the loadtrace ruler
+                fnx::load_phase(("model: card " + std::to_string(c.dev) + " layer " + std::to_string(l + 1) + " of " +
+                                 std::to_string(NL) + " placed").c_str(), t_layer);
+                fnx::load_dump("model: counters, this layer");
             }
         } else {
             w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
@@ -1658,6 +1928,7 @@ static void check_supported(const Gguf& g) {
 }
 
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+    const double t_ctor = fnx::load_ms();   // the ruler's zero is main's: this says where the model's own share begins
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1736,6 +2007,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {
+        const double t_lock = fnx::load_ms();
         const auto t0 = std::chrono::steady_clock::now();
         // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
@@ -1745,6 +2017,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        fnx::load_phase("model: word tables read and page-locked (token_embd + PLE)", t_lock);
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
     for (int64_t v : g.ia(p + "ple.head_offsets")) ple_off.push_back((uint64_t) v);
@@ -1851,6 +2124,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         if (!store) throw std::runtime_error("fnx: attaching needs the store the holder's memory is mapped in");
         restore(*image, *store);
         place_experts();
+        fnx::load_phase("model: ATTACH (the holder's tables restored)", t_ctor);
         return;
     }
     if (how == Load::HOLD && !store) throw std::runtime_error("fnx: holding needs a store");
@@ -1860,7 +2134,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     double plan_host_experts_gib = -1.0;
 #if !FNX_27B
     if (how == Load::PLAIN) {
+        const double t_plan = fnx::load_ms();
         choose_residency();
+        fnx::load_phase("model: residency plan (expert-routes.bin)", t_plan);
         arena = false;
         g_layer_exp_sizes.resize((size_t) NL);
         size_t total_exp_b = 0;
@@ -2000,7 +2276,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // and the ceiling refuses a load that would have fitted. The arena itself is allocated here, by preplan().
         // A plan that cannot be made costs one line and changes nothing else: the loader pins what it always pinned.
         if (l2::direct_load_on() != 0 && !arena && !resident.empty() && g_layer_exp_sizes.size() == (size_t) NL) {
+            const double t_preplan = fnx::load_ms();
             l2::preplan(*this, resident, score, g_layer_exp_sizes);
+            fnx::load_phase("model: l2::preplan (the FNX_L2_DIRECT_LOAD arena)", t_preplan);
             const l2::PrePlan& pp = l2::preplan_ctx();
             if (pp.ok && pp.direct_bytes > 0) {
                 plan_host_experts_gib -= (double) pp.direct_bytes / (double) (1ULL << 30);
@@ -2017,6 +2295,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         }
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
+    // FNX_ZERO_BOOT: the plan above counted the expert originals this load was going to page-lock, and a zero boot
+    // reads none of them: every routed expert stays in the model's own file until the expert first fires, and what the
+    // run may page-lock after that is its cold pools' bound -- FNX_L3_CAP_MIB per card, mapped in chunks as rows
+    // arrive and let go again when the bound is full (Model::prepare_cold_pools). That, not the residency plan's
+    // 24.6 GiB, is the number this ceiling is about; on two cards it is 8.0 GiB, and the difference is a start that
+    // fits a 64 GiB box instead of a refusal of a load that would have needed a tenth of it. Only a run that has a
+    // plan is reworded: with no plan (a FNX_27B build, an ATTACHing worker) the floor below still speaks. Off, this
+    // line does not exist and the check reads the residency plan exactly as it did.
+    if (fnx::zero_boot() && plan_host_experts_gib >= 0.0)
+        plan_host_experts_gib = fnx::seat::host_budget_gib(fnx::seat::cold_budget_mib(4096), NCARD);
+    const double t_ceiling = fnx::load_ms();
     const auto t0 = std::chrono::steady_clock::now();
     // the host RAM ceiling (default 56 GiB, OS 込み: STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB). A load that the OOM killer
     // stops half way through leaves a stuck engine and a stack of log lines; one line here says what the ceiling leaves and
@@ -2060,7 +2349,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                          "FNX_MEM_STRICT=0 starts anyway and lets the host OOM killer decide");
         }
     }
+    fnx::load_phase("model: host RAM ceiling decision", t_ceiling);
+    const double t_stager = fnx::load_ms();
     Stager st(g, stage_groups(g), NCARD);
+    fnx::load_phase("model: stager group plan", t_stager);
+    const double t_stage = fnx::load_ms();
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
@@ -2076,16 +2369,43 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
-    // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
-    // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
-    for (int s = 0; s < g.shards(); ++s) {
-        advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
-        int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
-        if (fd >= 0) {
-            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            ::close(fd);
-        }
+    fnx::load_phase("model: every card placed (stager threads joined)", t_stage);
+    // FNX_ZERO_BOOT: the seats are there and the bodies are in the file, so a pool has to exist for the bodies to be
+    // cut into. This reads no expert byte and locks no page -- it only works out which layers can answer a cold row and
+    // what each pool's bound is (Model::prepare_cold_pools). Off, the switch's own answer and nothing else happens.
+    if (fnx::zero_boot()) {
+        const double t_cold = fnx::load_ms();
+        prepare_cold_pools();
+        fnx::load_phase("model: cold expert pools sized (FNX_ZERO_BOOT)", t_cold);
     }
+    const double t_advise = fnx::load_ms();
+    if (fnx::zero_boot()) {
+        // FNX_ZERO_BOOT: this is where a normal boot lets go of the model, because it has read every byte of it it is
+        // going to read. A zero boot has read none of the routed experts: its first cold ask cuts rows out of this very
+        // mapping, and dropping the pages here would make that ask pay twice -- once for the page tables, and once for
+        // the disk behind a mapping that was still open. So the pages stay, and the file keeps answering rows at
+        // page-cache speed for as long as the host's own reclaim decides otherwise. The ruler line is printed either
+        // way, under the name of what actually happened, so the trace of a zero boot does not read as a drop.
+        size_t kept = 0;
+        for (int s = 0; s < g.shards(); ++s) kept += g.shard_size(s);
+        std::fprintf(stderr, "fnx: zero boot: the model's own pages stay: %s of GGUF mapping is what a cold expert row"
+                             " is cut from, so dropping it now would make the first ask read it twice%c",
+                     size_text((double) kept).c_str(), 10);
+        fnx::load_phase("model: gguf pages kept (FNX_ZERO_BOOT)", t_advise);
+    } else {
+        // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
+        // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
+        for (int s = 0; s < g.shards(); ++s) {
+            advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
+            int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
+            if (fd >= 0) {
+                ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                ::close(fd);
+            }
+        }
+        fnx::load_phase("model: gguf pages dropped (madvise then fadvise)", t_advise);
+    }
+    const double t_tier = fnx::load_ms();
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
@@ -2096,6 +2416,348 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // scores (choose_residency, and the load that filled them). The holder's shared memory is its own allocator, so the
     // lab path keeps the tier off rather than cudaMalloc something the image cannot carry (docs/m2_design_rtx5070_l2.md)
     if (!store) l2::setup(*this);
+    fnx::load_phase("model: l2::setup (the tier's arena, its fill and its selftest)", t_tier);
+    fnx::load_phase("model: ctor total (the gguf mapped to the tier up)", t_ctor);
+    fnx::load_dump("model: counters, at the end of the model load");
+}
+
+// ---------------------------------------------------------------- FNX_ZERO_BOOT's cold expert pools
+//
+// A zero boot leaves every routed expert's bytes in the model's own file (src/zero_boot.hpp). The engine's arena still
+// answers every expert -- out of a seat of zeros -- and the moment a seat is offered to an expert whose bytes never
+// arrived, Engine::arena_refill cuts those bytes out of the file and into the seat. Where they are cut into is what
+// this builds: one bounded, page-locked pool per (card, layer), sized in bytes and never in rows.
+//
+// Nothing is page-locked here. A pool states its bound and maps a chunk of it the first time one of its rows is asked
+// for, so a start-up that fires no cold expert pays no cudaHostAlloc at all -- neither the seconds nor the locked RAM,
+// which on this box is the run's real ceiling. The bound is FNX_L3_CAP_MIB for a card, split across its layers; the
+// chunks are FNX_L3_CHUNK_MIB each, which is where a row's few MiB and a page-lock of sane size meet.
+//
+// The geometry comes from the reader's mapping (g) and not from the stager: a pool answers a row long after the loader
+// gave each staging group back, and expert_fill::fill_row() reads through the pointers it was handed. The row it cuts
+// is checked against the strides this card's pools were actually sized from, byte for byte, before a pool exists for
+// the layer; a layer that cannot answer keeps a null pool, which is what every reader of a null pair already means.
+namespace {
+// the pool's two answers, with this card's ColdPool behind `ud`
+size_t cold_row_bytes(void* ud) {
+    const ColdPool* cp = (const ColdPool*) ud;
+    return (cp && cp->geo.ok) ? cp->geo.gs + cp->geo.ds : 0;
+}
+bool cold_fill_row(void* ud, int expert, char* dst) {
+    const ColdPool* cp = (const ColdPool*) ud;
+    return cp && fnx::expert_fill::fill_row(cp->geo, (long long) expert, dst);
+}
+// one page-locked chunk, mapped on the card that is asking (the refill runs on it) and never given back while the run
+// lives: a chunk may still be under a copy the engine queued, and the pool's bound is fixed either way. A refusal is
+// not fatal -- the row stays unbuilt, the seat stays empty, and the answer comes out of the zeros until a later ask
+// finds room.
+void* cold_alloc_chunk(void* ud, size_t bytes) {
+    ColdPool* cp = (ColdPool*) ud;
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "fnx: card %d layer %d cannot page-lock a %s cold expert chunk; its rows wait for room\n",
+                     cp ? cp->dev : -1, cp ? cp->l : -1, size_text((double) bytes).c_str());
+        return nullptr;
+    }
+    return p;
+}
+long long mib_env(const char* name, long long dflt) {
+    long long v = dflt;
+    try {
+        v = fnx::env_int(name, dflt);
+    } catch (const std::exception&) {
+        v = dflt;   // a value this loader cannot read leaves the knob at its default, as every other FNX_* knob does
+    }
+    return v < 0 ? 0 : v;
+}
+}  // namespace
+
+void Model::prepare_cold_pools() {
+    // the same bound the host RAM ceiling was checked against some seconds earlier, read the same way, so the two
+    // moments cannot state different numbers about one boot (fnx::seat::cold_budget_mib)
+    const size_t cap_all = (size_t) fnx::seat::cold_budget_mib(4096) * (1ull << 20);
+    const size_t chunk = (size_t) mib_env("FNX_L3_CHUNK_MIB", 64) * (1ull << 20);
+    const size_t cap = cap_all / (size_t) NL;   // one bound per layer, so a card cannot spend its whole budget on one
+    if (!cap || !chunk) {
+        std::fprintf(stderr, "fnx: zero boot: no cold expert pool (%s over %d layers, %lld MiB chunks): every cold row stays where it is\n",
+                     size_text((double) cap_all).c_str(), NL, (long long) (chunk / (1ull << 20)));
+        return;
+    }
+    for (size_t ci = 0; ci < cards.size(); ++ci) {
+        CardW& c = cards[ci];
+        c.cold_pool.clear();
+        c.cold_pool.resize((size_t) NL);   // unique_ptr has no copy, so the seats are default-built
+        int answered = 0, row_mib = 0;
+        for (int l = 0; l < NL; ++l) {
+            const LayerW& w = c.L[(size_t) l];
+            const size_t gs = w.gu_e_stride, ds = w.down_e_stride;
+            if (!gs || !ds) continue;   // no routed experts here: nothing to answer
+            const std::string base = "blk." + std::to_string(l) + ".";
+            const Tensor* tg = g.find(base + "ffn_gate_exps.weight");
+            const Tensor* tu = g.find(base + "ffn_up_exps.weight");
+            const Tensor* td = g.find(base + "ffn_down_exps.weight");
+            if (!tg || !tu || !td) continue;
+            const char* why = nullptr;
+            const fnx::expert_fill::RowGeo rg = row_geo_of_tensors(*tg, *tu, *td, c.ff0, c.ff1, NEXP, &why);
+            if (!rg.ok || rg.gs != gs || rg.gs + rg.ds != gs + ds) {
+                std::fprintf(stderr,
+                             "fnx: card %d layer %d keeps no cold pool: the file's expert row is %llu + %llu bytes, %s\n", c.dev, l,
+                             (unsigned long long) rg.gs, (unsigned long long) rg.ds,
+                             rg.ok ? "which is not the row this card's pools were sized from"
+                                   : (why ? why : "and the file cannot answer that row"));
+                continue;
+            }
+            std::unique_ptr<ColdPool> cp(new ColdPool());
+            cp->geo = rg;
+            cp->dev = c.dev;
+            cp->l = l;
+            fnx::l3::Source src;
+            src.ud = cp.get();   // the pool's Source points into its own record, which lives as long as it does
+            src.row_bytes = &cold_row_bytes;
+            src.fill = &cold_fill_row;
+            fnx::l3::Alloc al;
+            al.ud = cp.get();
+            al.alloc = &cold_alloc_chunk;
+            al.free = nullptr;   // a chunk that once held a row may still be under a copy: it goes with the process
+            cp->pool.reset(new fnx::l3::Pool(src, al, NEXP, cap, chunk));
+            c.cold_pool[(size_t) l] = std::move(cp);
+            ++answered;
+            row_mib = (int) ((gs + ds) / (1ull << 20));
+        }
+        std::fprintf(stderr,
+                     "fnx: card %d: %d of %d layers can cut a cold expert of %d MiB from the file; their rows land in "
+                     "page-locked pools of %s each, %s at a time, on the first ask\n",
+                     c.dev, answered, NL, row_mib, size_text((double) cap).c_str(), size_text((double) chunk).c_str());
+    }
+}
+
+namespace {
+// A procfs / cgroupfs file that holds one short line, read into the caller's buffer: the bytes it holds, or 0 when
+// the file is not there or holds nothing. No string and no heap: the drain can ask for this once a layer when a floor
+// is set, and a page-locked engine does not want an allocator on that path.
+ssize_t read_small_file(const char* path, char* buf, std::size_t cap) {
+    if (!path || !buf || cap < 2) return 0;
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t got = 0;
+    while (got + 1 < static_cast<ssize_t>(cap)) {
+        const ssize_t n = ::read(fd, buf + got, static_cast<std::size_t>(cap) - static_cast<std::size_t>(got) - 1);
+        if (n <= 0) break;
+        got += n;
+    }
+    ::close(fd);
+    buf[got] = '\0';
+    return got;
+}
+
+// The first number such a line holds, as the cgroup files spell it: -1 when the line names none ("max", "infinity",
+// a v1 sentinel, or text that does not start with a digit).
+long long read_small_number(const char* path) {
+    char line[128];
+    return read_small_file(path, line, sizeof line) ? fnx::seat::parse_limit_kib(line) : -1;
+}
+
+// This process's memory cgroup path, out of /proc/self/cgroup: empty when nothing names one. A v2 box writes one
+// line, "0::<path>"; a v1 box writes one line per controller, and its memory line is "<n>:memory:<path>". Filled once
+// into static storage and handed out as a plain C string, so nothing on the drain path ever asks the heap.
+const char* zb_mem_cgroup_path() {
+    static const char* const path = []() -> const char* {
+        static char found[1024];
+        char raw[8192];
+        const ssize_t got = read_small_file("/proc/self/cgroup", raw, sizeof raw);
+        if (got <= 0) return found;   // no file, no cgroup named
+        for (char* line = raw; *line;) {
+            char* nl = std::strchr(line, '\n');
+            if (nl) *nl = '\0';
+            const char* rest = nullptr;
+            if (std::strncmp(line, "0::", 3) == 0)
+                rest = line + 3;   // v2: the one line there is
+            else if (const char* m = std::strstr(line, ":memory:"))
+                rest = m + 8;   // v1: the memory controller's line
+            if (rest) {
+                std::size_t n = 0;
+                while (n + 1 < sizeof found && rest[n]) ++n;
+                found[n] = '\0';
+                while (n > 0 && (found[n - 1] == '\n' || found[n - 1] == '\r')) found[--n] = '\0';
+                break;
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+        return found;
+    }();
+    return path;
+}
+
+// What this process may still take before its own cgroup stops it, in KiB; -1 when no cgroup names a limit. The
+// engine lives inside a systemd scope whose memory.max is 56 GiB (measured: 60129542144 bytes, with memory.current
+// at 47.19 GiB on a box whose /proc/meminfo called itself 32..36 GiB free), and the kernel evicts against the scope
+// rather than against the machine. cgroup v2's pair first, v1's two differently-named files as the fallback.
+long long zb_cgroup_room_kib() {
+    const char* const path = zb_mem_cgroup_path();
+    if (!path[0]) return -1;
+    char file[1200];
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup%s/memory.max", path);
+    const long long limit_v2 = read_small_number(file);
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup%s/memory.current", path);
+    const long long head_v2 = fnx::seat::cgroup_headroom_kib(limit_v2, read_small_number(file));
+    if (head_v2 >= 0) return head_v2;
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup/memory%s/memory.limit_in_bytes", path);
+    const long long limit_v1 = read_small_number(file);
+    std::snprintf(file, sizeof file, "/sys/fs/cgroup/memory%s/memory.usage_in_bytes", path);
+    return fnx::seat::cgroup_headroom_kib(limit_v1, read_small_number(file));
+}
+}  // namespace
+
+// ---------------------------------------------------------------- FNX_ZB_DRAIN: the pages a cold read leaves behind
+//
+// A zero boot has no page-locked expert originals, so every cold row is cut out of the model's own mapping (src/
+// zero_boot.hpp). On the measured model that mapping is 46.84 GiB, and a pass that fires experts it has not fired
+// before reads GiB of it -- pages the host then keeps, because keeping them is what a page cache does. i_zb1 is what
+// that costs on a 64 GiB box: one 12,831-token prompt left 6.51 GiB of the run in swap and took 469,242 major faults
+// doing it, because the pages it filled were the pages the kernel chose to evict the engine's own 27.5 GiB token
+// table from. j_zb1 is what a gate alone costs: the drain never fired there, because every sample of MemAvailable
+// called the box 32..36 GiB free the whole way to 8.18 GiB in swap and 1,107,632 major faults -- that figure counts
+// the clean cache a streaming read is filling, and the 56 GiB cgroup the launcher put the engine in is nowhere in it.
+// So the answer is the narrower of MemAvailable and the room this process's own cgroup still has, against a floor of
+// 4 GiB (FNX_ZB_DRAIN_FLOOR_MIB, 0 to hand back whatever was streamed). k_zb1 is why the floor is not zero: a run
+// with no floor handed back every page it streamed and read the same model seven times over one 12,831-token prompt
+// (340 GiB out of the file), and every cold expert the decode then wanted came off the SSD too -- while the same run,
+// once that prompt was over, sat flat at 40.6 GiB in RSS and 2.55 GiB in swap with some 13 GiB of its cgroup still
+// free. Pages dropped for a pressure that does not exist are not saving anything. Under a floor, as
+// without one, a streamed layer hands back exactly the pages it just touched -- this process's page tables first,
+// then the cache behind them, in the order the load's own drop uses (src/model.cpp's gguf page drop). Nothing is
+// handed back that the span did not touch, and the mapping is read-only, so the worst a hand-back can cost a
+// neighbour is a page fault that reads the same bytes back off the same file.
+//
+// l_zb1 is why the room cannot be the only half of the question. Its MemAvailable read 32 GiB the whole way through
+// a run that ended 7.40 GiB in swap with 1.77 million major faults -- that figure counts the clean cache a streaming
+// read is filling, which is the very thing being weighed -- and its cgroup half said nothing at all, because the
+// launcher's memory.max is spelled "max" there. So the answer now reads two figures a page cache cannot inflate:
+// this process's own VmSwap (any of it, FNX_ZB_SWAP_FLOOR_MIB) and its anonymous pages against the RAM ceiling the
+// launcher set (STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB, 56 GiB by default -- the same number the cgroup carries).
+// A run that has neither and has room keeps its pages, exactly as k_zb1 wanted.
+bool Model::zb_drain_wanted(long long* avail_kib, long long* why) const {
+    if (!fnx::seat::drain_on()) return false;
+    const long long floor_kib = fnx::seat::drain_floor_kib();
+    if (floor_kib <= 0) {
+        // No gate, and nothing to read: the default costs no syscall at all, which matters because a prompt pass
+        // asks this once a layer. What a pass streamed it does not need again, so the pages go back.
+        if (avail_kib) *avail_kib = -1;
+        if (why) *why = (long long) fnx::seat::DrainWhy::NO_FLOOR;
+        return true;
+    }
+    // The pass asks this once a layer, and the answer costs three small files and a parse: keep it for a quarter of
+    // a second. The steady clock, so a host that moves its wall clock cannot freeze the answer in place.
+    static std::atomic<long long> s_at_ns{0};
+    static std::atomic<long long> s_room{-1};
+    static std::atomic<long long> s_why{(long long) fnx::seat::DrainWhy::NONE};
+    const long long now = (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+    long long room = s_room.load(std::memory_order_relaxed);
+    long long reason = s_why.load(std::memory_order_relaxed);
+    if (now - s_at_ns.load(std::memory_order_relaxed) > 250000000LL) {
+        // /proc/meminfo answers both of its halves now -- the free figure and the anonymous pages -- so the whole
+        // text is kept instead of stopping at the first line that matched, and /proc/self/status answers this
+        // process's own swap. Both together are a few kB, and they are read at most four times a second.
+        std::string meminfo, status, line;
+        {
+            std::ifstream f("/proc/meminfo");
+            while (std::getline(f, line)) meminfo += line + '\n';
+        }
+        {
+            std::ifstream f("/proc/self/status");
+            while (std::getline(f, line)) status += line + '\n';
+        }
+        room = fnx::seat::pressure_kib(fnx::seat::mem_avail_kib(meminfo.c_str()), zb_cgroup_room_kib());
+        const long long ceiling_kib = (long long) (tpopt::mem_cap_gib() * 1024.0 * 1024.0);
+        reason = (long long) fnx::seat::drain_why(room, floor_kib,
+                                                  fnx::seat::swap_used_kib(status.c_str()),
+                                                  fnx::seat::swap_floor_kib(),
+                                                  fnx::seat::anon_pages_kib(meminfo.c_str()),
+                                                  ceiling_kib);
+        s_room.store(room, std::memory_order_relaxed);
+        s_why.store(reason, std::memory_order_relaxed);
+        s_at_ns.store(now, std::memory_order_relaxed);
+    }
+    if (avail_kib) *avail_kib = room;
+    if (why) *why = reason;
+    return reason != (long long) fnx::seat::DrainWhy::NONE;
+}
+
+void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
+    if (!spans || n <= 0) return;
+    constexpr std::size_t PG = 4096;
+    std::size_t handed = 0;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* p = spans[i].p;
+        std::size_t bytes = spans[i].n;
+        if (!p || bytes < PG) continue;
+        // which shard of the model's own file this span lives in; one that lives in none is left alone
+        int shard = -1;
+        for (int s = 0; s < g.shards(); ++s) {
+            const uint8_t* base = g.shard_base(s);
+            if (!base) continue;
+            if (p >= base && p < base + g.shard_size(s)) {
+                shard = s;
+                break;
+            }
+        }
+        if (shard < 0) continue;
+        const uint8_t* base = g.shard_base(shard);
+        if (bytes > (std::size_t) ((base + g.shard_size(shard)) - p)) bytes = (std::size_t) ((base + g.shard_size(shard)) - p);
+        std::uintptr_t at = 0;
+        std::size_t len = 0;
+        if (!fnx::seat::inner_pages((std::uintptr_t) p, bytes, PG, &at, &len)) continue;   // no whole page inside
+        advise_inner_pages((const char*) p, bytes, MADV_DONTNEED);
+        // A mapping starts at its file's first byte, so the page-aligned pointer range is the page-aligned file range.
+        // Handing back that range, and not the range rounded down from the span's first byte, is what keeps a page
+        // another tensor's start lives on in the cache.
+        const off_t fo = (off_t) (at - (std::uintptr_t) base);
+        int fd = ::open(g.shard_path(shard).c_str(), O_RDONLY);
+        if (fd >= 0) {
+            ::posix_fadvise(fd, fo, (off_t) len, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+        handed += len;
+    }
+    if (!handed) return;
+    // One line the first time, then one every 16 GiB: a pass asks per layer, and a pass that streams 47 layers per
+    // chunk of tokens would otherwise drown the log in the very thing it is doing.
+    static std::atomic<unsigned long long> s_total{0};
+    static bool said = false;
+    constexpr unsigned long long LOG_EVERY = 16ull << 30;
+    const unsigned long long before = s_total.load(std::memory_order_relaxed);
+    const unsigned long long total = before + (unsigned long long) handed;
+    s_total.store(total, std::memory_order_relaxed);
+    if (!said || total / LOG_EVERY > before / LOG_EVERY) {
+        said = true;
+        long long room = -1;
+        long long reason = 0;
+        zb_drain_wanted(&room, &reason);   // the cached answer: printing a line costs no second read
+        const long long floor_kib = fnx::seat::drain_floor_kib();
+        // Which half of the host asked. l_zb1 is the case where naming the room alone would have lied: the line would
+        // have read "32 GiB of room" over 7.40 GiB of this process's own pages out on disk.
+        char why_b[224];
+        if (floor_kib <= 0) {
+            std::snprintf(why_b, sizeof why_b, "no floor set (FNX_ZB_DRAIN_FLOOR_MIB=0)");
+        } else {
+            const char* half = "";
+            if ((fnx::seat::DrainWhy) reason == fnx::seat::DrainWhy::SWAP)
+                half = "; this process has its own pages out on swap (FNX_ZB_SWAP_FLOOR_MIB)";
+            else if ((fnx::seat::DrainWhy) reason == fnx::seat::DrainWhy::ANON)
+                half = "; its anonymous pages have eaten the RAM ceiling (STRATA_TP_MEM_CAP_GIB)";
+            if (room >= 0)
+                std::snprintf(why_b, sizeof why_b, "%s of room under a floor of %lld MiB%s",
+                              size_text((double) room * 1024.0).c_str(), floor_kib / 1024, half);
+            else
+                std::snprintf(why_b, sizeof why_b, "no room reported under a floor of %lld MiB%s",
+                              floor_kib / 1024, half);
+        }
+        std::fprintf(stderr, "fnx: zero boot: streamed expert pages handed back: %s in all (%s this layer), %s\n",
+                     size_text((double) total).c_str(), size_text((double) handed).c_str(), why_b);
+    }
 }
 
 void Model::choose_residency() {
@@ -2272,7 +2934,16 @@ void card_fields(CardW& c, F f) {
 // reads from the environment, or a word the engine writes on the card, in every process - not addresses a worker
 // has to be told about, so they join neither card_fields nor the image, and this size only records that the holder's
 // picture of a card is thirty-two bytes wider than it was.
-static_assert(sizeof(CardW) == 976, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Grown again by FNX_ZERO_BOOT's seat column (ec_seat0, model.hpp): one more std::vector, 24 bytes of host numbers,
+// read only by the process that loaded the card (the arena's own fill reaches an absent expert through it). It joins
+// neither card_fields nor card_ptrs, so a worker's picture of a card does not change shape at all; this line only
+// records that a card here is twenty-four bytes wider than it was.
+// Grown a third time by FNX_ZERO_BOOT's cold expert pools (cold_pool, model.hpp): one more std::vector of host
+// pointers, one per layer, each owning a page-locked pool and the file geometry it answers. The worker's image carries
+// expert addresses, not pools, and a cold pool belongs to the process that loaded the card. It joins neither
+// card_fields nor card_ptrs, so a worker's picture of a card does not change shape at all; this line only records that
+// a card here is twenty-four bytes wider than it was.
+static_assert(sizeof(CardW) == 1024, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

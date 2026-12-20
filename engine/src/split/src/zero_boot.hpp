@@ -1,0 +1,543 @@
+// FNX_ZERO_BOOT: a card comes up with every routed expert's seat there and none of its bytes, and the bytes come when
+// the expert first fires.
+//
+// Off is the default, and off means off: any value but exactly "1" leaves every phase of the load on the path it has
+// always taken - the same tensors uploaded, the same page-locked block sized, the same expert in each pool slot, and
+// the same address in every row of the published tables. These rules live in one header because three sites have to
+// agree about them and nothing else: the loader's seat initialization (model.cpp's expert_cache), the arena's first
+// fill and its refills (engine.cu), and a slot's publish when it is lent (kernels.cu's k_arena_slots).
+//
+// An empty seat is a seat with no expert in it, and the number that says so is the one the plan already answers with:
+// a slot's owner of -1. The plan's own victim scan (moe.cuh) scores any owner below zero at -1, colder than the lowest
+// freq an expert can carry, so the plan reaches for the empty seats first and needs no rule of its own to do it. The
+// seat's memory is zeroed at load, so a row read out of an empty seat is a row of zeros, which adds nothing to the
+// sum the layer is building. Nothing is subtracted either: an expert that has not come back yet is answered zero by
+// every path that looks at it, and saying so out loud (rather than quietly) is the other half of that rule.
+//
+// The published tables never hold a null. The decode GEMM reads ep_gu / ep_dn with no null test at all (moe_w.cuh:9),
+// so "the body is not here yet" has to be a real address - the seat's own zeroed row - and not the absence of one.
+// The host-side tables keep null as their answer for "no body yet", which is what every host-side reader already
+// means by it: l2_banks.cu:427, l2_pf.cu:891 and the tier's own miss list at l2_banks.cu:1461-1462 all read a null
+// pair as "this expert is not answerable out of RAM". One table says where the bytes are, the other says whether they
+// exist at all, and neither of them has to be looked at twice to know which is which.
+//
+// CPU only: no CUDA, no file, nothing that cannot run in a desk test without a card in sight.
+
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <algorithm>
+#include <vector>
+#include <functional>
+#include <thread>
+
+#include "env.hpp"
+#ifndef SPLIT_ZERO_BOOT_HPP
+#define SPLIT_ZERO_BOOT_HPP
+
+namespace fnx {
+
+namespace zero_boot_detail {
+// the switch's own answer, as a function a desk can hand any string: only exactly "1" means on, and that is the same
+// rule every other FNX_* switch in this engine keeps (unset, "0", "1x", "" and "true" all mean off)
+inline bool env_says(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+}  // namespace zero_boot_detail
+
+// Read once for the life of the process. The loader asks this once per expert per layer on two threads at once, and a
+// getenv() in that loop would move the very seconds the start-up ruler (load_trace.hpp) is there to measure.
+inline bool zero_boot() {
+    static const bool on = zero_boot_detail::env_says(std::getenv("FNX_ZERO_BOOT"));
+    return on;
+}
+
+namespace seat {
+
+// a slot with nobody in it, in the slot table's own numbering
+inline constexpr int EMPTY = -1;
+
+// what one slot's owner says at load: the expert it holds, or an empty seat when the body is coming later
+inline int owner_of(bool zb, int expert_id) { return zb ? EMPTY : expert_id; }
+
+// is there an expert in this seat? every site that indexes an expert table by a slot's owner has to ask this first:
+// an empty seat is not expert number -1, and reading a table at -1 is a heap fault, not a wrong number
+inline bool has_owner(int owner) { return owner >= 0; }
+
+// Which pool slot an expert's answer comes out of while its bytes are still in the file. An expert the residency plan
+// gave a seat to answers out of that seat - the row its bytes land in when they arrive - and one with no seat of its
+// own shares the pool's rows round robin, because it is absent either way and needs no row of its own to be answered
+// safely. Both passes that publish these addresses (model.cpp's table pass and the arena's own fill) call this, so
+// neither of them can hand the GEMM a different row for the same expert. pool_first_slot is the pool's own first
+// global slot number, n_rows the number of slots in the pool, and expert the expert's number within its layer.
+inline int row_of(int seat, int pool_first_slot, int n_rows, int expert) {
+    if (seat >= 0) return seat;
+    return pool_first_slot + (int) ((unsigned int) expert % (unsigned int) (n_rows > 0 ? n_rows : 1));
+}
+
+// the plan's victim scan (moe.cuh, the coldest seat in the pool). An empty seat is colder than any expert's score,
+// which is exactly why a zero boot needs no eviction rule of its own: the seats it left empty are the first ones the
+// existing plan fills. A desk test walks this over a pool of mixed seats and watches the order it comes out in.
+inline int victim_score(int owner, int owner_freq) { return owner < 0 ? -1 : owner_freq; }
+
+// Where an expert's two matrices get published. gate|up and down are always written as one pair by whoever owns them
+// (model.cpp:1220-1221, model.cpp:1262-1263, l2_banks.cu:1576-1580), so a pair is either two addresses or two nulls.
+// never_null says whether a null pair may go into a published table: off (the load as it has always been) writes
+// whatever it was handed, null included; on leaves the entry where it already answered and writes only a real pair.
+// Returns whether the entry was written, so a caller that wants to leave the seat empty can count what it left out.
+inline bool publish_pair(bool never_null, const char* gu, const char* dn, const char*& out_gu, const char*& out_dn) {
+    if (never_null && (gu == nullptr || dn == nullptr)) return false;
+    out_gu = gu;
+    out_dn = dn;
+    return true;
+}
+
+// The idle refill (Engine::zero_hydrate): the seats the start-up left empty get filled when the engine has nothing
+// else to do, in the order the residency profile says is hottest, so a run converges on its normal steady state
+// instead of paying a cold miss for every expert it has not reached yet. Two rules say when a tick may run at all:
+// it is at a quiet boundary (nothing queued, nothing decoding), and it seats a capped handful rather than the whole
+// tier. Off answers false, which is how a run without FNX_ZERO_BOOT keeps exactly the loop it always had.
+inline bool may_hydrate(bool quiet, int max_rows) { return quiet && max_rows > 0; }
+
+// Does a prompt pass read this layer's routed experts at all? It does not for the last one: the pass folds that
+// layer's attention write into the source it hands the draft layer and leaves the FFN half to the window that follows
+// it, so no kernel of the pass ever dereferences a pointer in the last layer's table rows (prefill.cu's `l == NL - 1`
+// continues). Two sites far apart have to agree about that. The overflow buffer's size asked for the layers below the
+// last one, so it reserved nothing for it; the table's promise did not ask, and counted seats for every expert of
+// every layer. i_zb1 paid for the disagreement 82 s into a 99-token prompt: "layer 47 expert 284 has no readable
+// copy at a zero boot", for a row of a layer that pass was never going to read.
+inline bool rows_read(int l, int nl) { return l + 1 < nl; }
+
+// The page-locked overflow buffer's size, in bytes: the widest tail of the rows past a stage's seats, over the layers
+// a prompt pass actually reads. `stage_bytes` is that stage, `row[l]` is one (card, layer)'s row (its gu stride plus
+// its down stride), `nexp` the experts in a layer. Said in one place because the table's promise counts the same
+// seats row by row: a layer the promise needs a seat for is a layer this reserved the seat for, and a layer that reads
+// no experts needs no seat and no promise. Seats are whole rows, so a stage that fits `seats` of them fits no more.
+inline size_t overflow_reserve(size_t stage_bytes, const std::vector<size_t>& row, long long nexp) {
+    size_t want = 0;
+    if (!stage_bytes || nexp <= 0) return 0;
+    const int nl = (int) row.size();
+    for (int l = 0; l < nl; ++l) {
+        if (!rows_read(l, nl) || !row[(size_t) l]) continue;
+        const size_t seats = stage_bytes / row[(size_t) l];
+        if (seats >= (size_t) nexp) continue;   // the stage answers this layer whole
+        const size_t tail = ((size_t) nexp - seats) * row[(size_t) l];
+        if (tail > want) want = tail;
+    }
+    return want;
+}
+
+// The seats of one card's window that nobody owns, in slot order, at most max_rows of them. The owner array is the
+// pool's own, read back from the card: an entry below zero is one of the empty seats, and those are the only seats a
+// refill may take -- a seat with an expert in it already has its bytes, and stealing it would evict a hot row.
+inline std::vector<int> free_seats(const int* owner, int n_slots, int max_rows) {
+    std::vector<int> out;
+    if (!owner || max_rows <= 0) return out;
+    for (int s = 0; s < n_slots && (int) out.size() < max_rows; ++s)
+        if (!has_owner(owner[(size_t) s])) out.push_back(s);
+    return out;
+}
+
+// Order a pool's unseated experts hottest first. `score[i]` is what the residency profile gave expert i -- the same
+// per-byte heat the arena's own plan ranks by, and the order expert-routes.bin was read in -- so the refill fills
+// empty seats in that order and a cold expert never takes a seat a hot one is still waiting for. Stable, so two
+// experts the profile rates the same keep the order the scan found them in and the tick is reproducible.
+inline void order_hot_first(std::vector<int>& items, const double* score) {
+    if (!score) return;
+    std::stable_sort(items.begin(), items.end(), [&](int a, int z) { return score[(size_t) a] > score[(size_t) z]; });
+}
+
+// Which pool windows the idle refill may seat into, and how many of their slots are in play. A model's layers sit in
+// up to EC_POOLS pools, and the pass used to look at one pool -- the arena's -- so a run started without FNX_ARENA
+// (arena_pool of -1, model.hpp:119) seated nothing at all and said nothing either. Every pool with slots in it is in
+// play; only the arena's own pool is narrowed to the window the engine has lent back, because the rest of that pool
+// is K/V pages. `n[p]` is a pool's slots, `arena_pool` the pool the arena borrows (-1: none), and `arena_win` how
+// many of that pool's slots are free of K/V -- -1 asks for the whole pool, 0 asks for none of it. Pools without slots
+// drop out, and a window wider than its pool is the pool. `out` holds `cap` entries and the scan stops once they are
+// full -- a table of one still finds the first pool with slots, it just cannot report the second. Returns how many
+// windows it wrote.
+struct HydrateWin {
+    int pool = -1;
+    int n_win = 0;
+};
+
+inline int hydrate_windows(const int* n, int n_pools, int arena_pool, int arena_win, HydrateWin* out, int cap) {
+    if (!n || !out || cap <= 0) return 0;
+    int k = 0;
+    for (int p = 0; p < n_pools && k < cap; ++p) {
+        if (n[(size_t) p] <= 0) continue;
+        int n_win = n[(size_t) p];
+        if (p == arena_pool) n_win = (arena_win < 0) ? n[(size_t) p] : arena_win;
+        if (n_win > n[(size_t) p]) n_win = n[(size_t) p];
+        if (n_win <= 0) continue;
+        out[k].pool = p;
+        out[k].n_win = n_win;
+        ++k;
+    }
+    return k;
+}
+
+// The experts at least one card has no seat for, hottest first. With tensor parallelism a card owns only its own
+// slice of a row, so half a pair seated answers nothing: the expert one card is missing while its peer already has
+// it is exactly the one this pass should try for, and it cannot try for what it does not see. The pairing rule (the
+// seats only when every card that lacks the expert has one) is what keeps the pair whole. An expert every card
+// already seats drops out, which is how a filled tier stops asking.
+inline std::vector<int> hydrate_candidates(const int* const* slot_of, int ncards, int n_items, const double* score) {
+    std::vector<int> out;
+    if (!slot_of || ncards <= 0 || n_items <= 0) return out;
+    for (int i = 0; i < n_items; ++i)
+        for (int c = 0; c < ncards; ++c)
+            if (slot_of[c] && slot_of[c][(size_t) i] < 0) {
+                out.push_back(i);
+                break;
+            }
+    order_hot_first(out, score);
+    return out;
+}
+
+// The cold pools' bound for one card, in MiB (FNX_L3_CAP_MIB). Read in one place, because two moments far apart have
+// to mean the same number: the host RAM check that runs before a single pool exists, and the pools themselves when
+// they are sized (Model::prepare_cold_pools). The loader's tolerance is part of the rule -- a value that is not a
+// whole number leaves the default the way every other FNX_* knob does, and a negative one means no bound at all.
+inline long long cold_budget_mib(long long dflt = 4096) {
+    long long v = dflt;
+    try {
+        v = env_int("FNX_L3_CAP_MIB", dflt);
+    } catch (const std::exception&) {
+        v = dflt;   // an unreadable setting leaves the knob at its default rather than losing the run
+    }
+    return v < 0 ? 0 : v;
+}
+
+// The host RAM a zero boot plans to page-lock, in GiB: that bound for every card in the run. A normal boot's plan is
+// the residency plan's GiB of page-locked expert originals (24.6 GiB measured on this model), because it really does
+// pin them; a zero boot promises none of that and may spend only what its pools are capped at, mapped in chunks as
+// rows arrive and let go again when the bound is full. The ceiling check has to run against the smaller number, or a
+// 64 GiB box refuses a boot that would page-lock a tenth of what the check asked for. Not positive on either side
+// means no budget: a run that cannot cut a cold row locks none of this.
+inline double host_budget_gib(long long cap_mib_per_card, int ncard) {
+    if (cap_mib_per_card <= 0 || ncard <= 0) return 0.0;
+    return (double) cap_mib_per_card * (double) ncard / 1024.0;
+}
+
+// How many tokens the start-up sends down the prompt path to warm it. A normal boot sends 1100, which is long enough
+// to run the pass through more than one chunk and leave its kernels and cuBLAS's plans resident. Under a zero boot the
+// same pass also routes experts, and every one of them it fires has to be cut out of the model's file before the
+// first real request -- the pools' bound spent on a warm-up, and the seconds of that warm-up back where they started.
+// So the length drops to the shortest run that still opens the buffers, the plan and the kernels:
+// FNX_ZERO_BOOT_WARM_TOKENS (default 64), kept inside [one window, the normal length] and rounded down to a whole
+// number of windows (grain = MAXT), because a warm-up that ends mid-window leaves a shape nothing will ask for again.
+// Off, the caller passes zb = false and gets the normal length unchanged, whatever the knob says.
+inline int warm_tokens(bool zb, int want, int normal, int grain) {
+    if (!zb || normal <= 0) return normal;
+    if (grain <= 0 || grain > normal) grain = 1;   // a window as wide as the warm-up is no window to round by
+    int n = want;
+    if (n < grain) n = grain;
+    if (n > normal) n = normal;
+    return (n / grain) * grain;
+}
+
+// ---- how a prompt read splits into passes (FNX_PROMPT_TAIL_MIN)
+//
+// A read cuts its rows at every message boundary it finds and leaves a checkpoint at each one. Under a zero boot the
+// tier streams a pass of MAXT rows or more and answers a shorter one out of the cards' own seats (l2_pf.cu:916), so
+// the ~11 rows that sit behind a ChatML header stream nothing at all -- and prefill.cu:1417 stages every pass a zero
+// boot runs, so those eleven rows made the cards stage every expert the tier did not take: l_zb1 measured 94 cold
+// reads of 24.13 GiB after the tier's 48 calls of 19.32 GiB, ~9.5 s of OCuLink for a row and a half of compute, at
+// the end of every request however long it was (a 12,831-token prompt paid the same 94 calls).
+//
+// A boundary that close to the last row is therefore read along with the pass before it. The read keeps its reuse
+// point: it leaves the checkpoint one step later, at the last row, which covers everything the boundary's did.
+//
+// `cps` is that read's sorted boundaries -- every one below `body`, with `root` marking the first message's boundary
+// the conversation cache parks on its own. The trailing boundaries nearer to `body` than `tail_min` come out, and
+// `root` never does: parking the first message every conversation shares is worth a pass however short what follows
+// it is. The answer says whether anything came out, which is when the read has to leave that last checkpoint itself.
+// A `tail_min` of 1 or less drops nothing, and that is what off a zero boot means.
+inline bool merge_short_tails(std::vector<size_t>& cps, size_t body, size_t root, size_t tail_min) {
+    if (tail_min <= 1) return false;
+    bool moved = false;
+    while (!cps.empty() && cps.back() < body && cps.back() != root && body - cps.back() < tail_min) {
+        cps.pop_back();
+        moved = true;
+    }
+    return moved;
+}
+
+// The default each mode starts with: 512 rows under a zero boot (the pass it merges into is then comfortably over
+// the tier's 16-row streaming floor), 1 off it -- where a read splits exactly as it always split.
+inline long long prompt_tail_default(bool zb) { return zb ? 512 : 1; }
+
+// FNX_PROMPT_TAIL_MIN, read once for the life of the process the way every other FNX_* knob is. A value of 1 or
+// below (or one that cannot be read) means no merge at all.
+inline size_t prompt_tail_min() {
+    static const size_t v = []() {
+        const long long dflt = prompt_tail_default(zero_boot());
+        long long n = dflt;
+        try {
+            n = env_int("FNX_PROMPT_TAIL_MIN", dflt);
+        } catch (const std::exception&) {
+            n = dflt;
+        }
+        return n > 1 ? (size_t) n : (size_t) 1;
+    }();
+    return v;
+}
+
+// ---- the page cache a zero boot's streaming leaves behind (FNX_ZB_DRAIN)
+//
+// A zero boot has no page-locked expert originals, so every cold row is cut out of the model's own mapping -- 46.84
+// GiB of GGUF on the measured model, read again for every pass that fires experts it has not fired before. The pages
+// those reads pull in stay in the host's page cache, and on a 64 GiB box they are what pushes the engine's own 27.5
+// GiB token table into swap: i_zb1 paid 6.51 GiB of VmSwap and 469,242 major faults for one 12,831-token prompt.
+// So a streamed layer hands the pages it just touched straight back -- this process's page tables first
+// (madvise), then the cache itself (posix_fadvise) -- and only while the host is actually under pressure. Off, or
+// with room to spare, nothing is advised and the run keeps the pages the way a normal boot's warm read always did.
+
+// The pages wholly inside [addr, addr+bytes): the range an advise call may be told about without touching a page a
+// neighbour's data still lives on. False when the span is narrower than a page, when `pg` is not a power of two, or
+// when the span would wrap. Pure integer arithmetic, so a desk can hand it any alignment and any remainder.
+inline bool inner_pages(std::uintptr_t addr, std::size_t bytes, std::size_t pg, std::uintptr_t* start,
+                        std::size_t* len) {
+    if (!start || !len || !pg || (pg & (pg - 1)) != 0 || bytes < pg) return false;
+    if (addr + bytes < addr) return false;   // unsigned wrap: the span does not fit the address space
+    const std::uintptr_t s = (addr + pg - 1) & ~(std::uintptr_t) (pg - 1);
+    const std::uintptr_t e = (addr + bytes) & ~(std::uintptr_t) (pg - 1);
+    if (e <= s) return false;
+    *start = s;
+    *len = (std::size_t) (e - s);
+    return true;
+}
+
+// One of the kB figures /proc spells the same way, out of text a caller hands in: MemAvailable and AnonPages come
+// out of /proc/meminfo, VmSwap out of /proc/self/status. The text is a caller's, so a desk can hand the parse the
+// lines of a real file; -1 when the text names none, names something that is not a number, or names a negative,
+// which is how a host that answers nothing is treated as a host with room.
+inline long long parse_kb_line(const char* text, const char* key) {
+    if (!text || !key) return -1;
+    const char* p = std::strstr(text, key);
+    if (!p) return -1;
+    p += std::strlen(key);
+    while (*p == ' ' || *p == '\t') ++p;
+    char* end = nullptr;
+    const long long v = std::strtoll(p, &end, 10);
+    if (!end || end == p || v < 0) return -1;
+    return v;
+}
+
+// MemAvailable, in KiB.
+inline long long mem_avail_kib(const char* text) { return parse_kb_line(text, "MemAvailable:"); }
+
+// This process's own anonymous pages that are out on disk, in KiB. The one reading of this box that a clean page
+// cache cannot inflate: it is the engine's own token table already written to swap.
+inline long long swap_used_kib(const char* text) { return parse_kb_line(text, "VmSwap:"); }
+
+// The anonymous pages the kernel counts against this box's RAM, in KiB. Page cache is not in this figure, which is
+// the point: it is what a streamed layer is filling, not what it owes.
+inline long long anon_pages_kib(const char* text) { return parse_kb_line(text, "AnonPages:"); }
+
+// Is the host under the pressure that makes a streamed layer hand its pages back?
+//
+// A floor at or below zero names no gate at all: what a pass streamed it hands back however full the host looks.
+// j_zb1 is why handing everything back could not be the rule either -- the run with no floor streamed the same model
+// seven times over a single 12,831 token prompt (340 GiB read out of the file) and every decode L3 miss went back to
+// cold SSD, because the pages that would have answered them had been dropped for pressure nobody was under: after
+// that prompt the same run sat flat at 40.6 GiB in RSS and 2.55 GiB in swap with some 13 GiB of its cgroup still
+// free. So the default is a floor, and the number it is compared against is the one that names a real limit.
+//
+// j_zb1 is why that number cannot be MemAvailable alone: it saw 32..36 GiB free throughout a run that its own
+// cgroup had already taken 47 GiB of, ending in 8.18 GiB in swap and 1,107,632 major faults. A figure that rises
+// while the run drowns is not a gate; pressure_kib() narrows it with the cgroup's own room, and a floor set against
+// that is what k_zb1's re-reads and j_zb1's swap both agree on.
+//
+// With a floor set, `room_kib` is what the answer was based on -- the narrower of MemAvailable and the room the
+// process's own cgroup still has (Model::zb_drain_wanted). An unnamed reading there answers no: the run then keeps
+// its pages exactly as it did before anyone measured, rather than advising every layer on a guess.
+//
+// l_zb1 is why two more readings have to be able to say yes. On a box whose cgroup spells memory.max as "max" the
+// cgroup half answers nothing at all, and MemAvailable read 32 GiB the whole way through a run that ended with
+// 7.40 GiB of its own anonymous pages in swap and 1.77 million major faults -- 20,572 of them in one warm 99-token
+// read. A floor of 4 GiB against that figure never fired once. So the gate also asks this process whether it has
+// anything out on swap at all (default: any), and whether its anonymous pages have eaten the RAM ceiling the
+// launcher set. Those two cannot be inflated by the very cache a streaming read is filling.
+enum class DrainWhy : unsigned char {
+    NONE = 0,      // every reading says there is room: keep the pages, which is what k_zb1's re-reads paid to learn
+    NO_FLOOR = 1,  // FNX_ZB_DRAIN_FLOOR_MIB at or below zero: no gate, hand back whatever a pass streamed
+    ROOM = 2,      // the narrower of MemAvailable and this cgroup's room has fallen under the floor
+    SWAP = 3,      // this process has anonymous pages out on disk: the box calls them free, the run pays in faults
+    ANON = 4,      // those pages have eaten the RAM ceiling the launcher set, cache and all
+};
+
+// The gate as one truth table a desk can put every reading of. `swap_floor_kib` below zero turns the swap half off,
+// and an unnamed (`-1`) swap, anon or ceiling answers nothing -- so the readings a caller cannot name leave the floor
+// and the room to decide exactly as they always did.
+inline DrainWhy drain_why(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
+                          long long anon_kib, long long anon_ceiling_kib) {
+    if (floor_kib <= 0) return DrainWhy::NO_FLOOR;
+    if (room_kib >= 0 && room_kib < floor_kib) return DrainWhy::ROOM;
+    if (swap_floor_kib >= 0 && swap_kib > swap_floor_kib) return DrainWhy::SWAP;
+    if (anon_ceiling_kib > 0 && anon_kib >= 0 && anon_kib + floor_kib > anon_ceiling_kib) return DrainWhy::ANON;
+    return DrainWhy::NONE;
+}
+
+inline bool want_drain(long long room_kib, long long floor_kib) {
+    return drain_why(room_kib, floor_kib, -1, 0, -1, -1) != DrainWhy::NONE;
+}
+
+inline bool want_drain(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
+                       long long anon_kib, long long anon_ceiling_kib) {
+    return drain_why(room_kib, floor_kib, swap_kib, swap_floor_kib, anon_kib, anon_ceiling_kib) != DrainWhy::NONE;
+}
+
+// A cgroup's own limit, as its file spells it: "max" and "infinity" name no limit, and so does a line that cannot
+// be read. Bytes become KiB. The v1 kernel writes its "no limit" sentinel as 2^63-1 rounded down to a page, which
+// is a number rather than a word, so anything at or above 2^62 bytes is read as no limit too.
+inline long long parse_limit_kib(const char* text) {
+    if (!text) return -1;
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0') return -1;
+    if (std::strncmp(p, "max", 3) == 0 || std::strncmp(p, "infinity", 8) == 0) return -1;
+    char* end = nullptr;
+    const long long v = std::strtoll(p, &end, 10);
+    if (!end || end == p || v < 0) return -1;
+    if (v >= (1LL << 62)) return -1;   // the sentinel, not a limit
+    return v / 1024;
+}
+
+// How much a cgroup would still let this process take: its limit minus what it holds now. Either half unnamed
+// ("max", a file that is not there) answers -1, and a group already over its limit answers 0.
+inline long long cgroup_headroom_kib(long long limit_kib, long long current_kib) {
+    if (limit_kib <= 0 || current_kib < 0) return -1;
+    const long long room = limit_kib - current_kib;
+    return room > 0 ? room : 0;
+}
+
+// The room worth believing: the narrower of what the host calls free and what this process's cgroup still has. j_zb1
+// needs both halves -- the free figure saw 32..36 GiB throughout a run that its own cgroup had already taken 47 GiB
+// of, and the cgroup figure says nothing at all on a box that puts the engine in a scope with no limit. Neither named:
+// -1, which with a floor set means keep the pages.
+inline long long pressure_kib(long long avail_kib, long long headroom_kib) {
+    if (avail_kib < 0) return headroom_kib;
+    if (headroom_kib < 0) return avail_kib;
+    return avail_kib < headroom_kib ? avail_kib : headroom_kib;
+}
+
+// The switch and its floor, read once for the life of the process: FNX_ZB_DRAIN (default on) and
+// FNX_ZB_DRAIN_FLOOR_MIB (default 4096: streamed pages stay in the cache until the narrower of MemAvailable and the
+// process's cgroup room drops under 4 GiB, which is the pressure a run cannot read back cheaply). Set it to 0 for the
+// old always-hand-back behaviour. An unreadable value leaves the default, the way every other FNX_* knob does,
+// because a typo in a knob must not change what a run does with its page cache.
+inline bool drain_on() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_ZB_DRAIN", 1) != 0;
+        } catch (const std::exception&) {
+            return true;
+        }
+    }();
+    return v;
+}
+inline long long drain_floor_kib() {
+    static const long long v = []() {
+        long long mib = 4096;
+        try {
+            mib = env_int("FNX_ZB_DRAIN_FLOOR_MIB", 4096);
+        } catch (const std::exception&) {
+            mib = 4096;
+        }
+        return mib > 0 ? mib * 1024 : 0;   // 0 or below: no gate, and want_drain answers yes
+    }();
+    return v;
+}
+
+// FNX_ZB_SWAP_FLOOR_MIB (default 0): how much of this process's own swap may sit there before a streamed layer hands
+// its pages back. Zero is the default because anything above it is what l_zb1 paid for: 7.40 GiB of the engine's own
+// pages out on disk while the host kept insisting it had 32 GiB free. A negative value turns this half of the gate
+// off and leaves the room and the ceiling to decide, which is the behaviour before VmSwap was ever read.
+inline long long swap_floor_kib() {
+    static const long long v = []() {
+        long long mib = 0;
+        try {
+            mib = env_int("FNX_ZB_SWAP_FLOOR_MIB", 0);
+        } catch (const std::exception&) {
+            mib = 0;
+        }
+        return mib >= 0 ? mib * 1024 : -1;   // negative: this half of the gate does not answer
+    }();
+    return v;
+}
+
+// How many threads a cold batch may read the model's file on. FNX_ZB_CUT_THREADS (default 8), kept inside 1..16:
+// the launcher's cgroup gives this engine 16 CPUs (measured: the app scope's cpu.max), so a ninth reader past that
+// buys queueing rather than bytes.
+inline int clamp_cut_threads(int v) {
+    if (v <= 0) return 8;
+    return v > 16 ? 16 : v;
+}
+inline int cut_threads() {
+    static const int v = []() {
+        int n = 8;
+        try {
+            n = env_int("FNX_ZB_CUT_THREADS", 8);
+        } catch (const std::exception&) {
+            n = 8;
+        }
+        return clamp_cut_threads(n);
+    }();
+    return v;
+}
+
+// Split n items over at most `threads` workers -- the calling thread included, and it takes the FIRST range while
+// the helpers take the rest. A batch of one number needs no helper at all, so it starts none. A
+// batch of nothing -- n <= 0, or a null body -- does nothing either, which is what a pass with no
+// cold rows pays. body(a, b) is called once per worker with half-open ranges that tile [0, n), and
+// every worker is joined before this returns.
+//
+// CPU reads only: a body that touches a card would race the caller's stream, and nothing here is device-aware. A
+// body must not throw -- a helper that dies with an exception on its hands would take the process down, and every
+// body this file has ever handed it is a loop of reads that answers by return value.
+inline void fan_out(int n, int threads, const std::function<void(int, int)>& body) {
+    if (n <= 0 || !body) return;
+    int nth = threads <= 0 ? 8 : threads;
+    if (nth > n) nth = n;
+    if (nth <= 1) {
+        body(0, n);
+        return;
+    }
+    std::vector<std::thread> helpers;
+    helpers.reserve((size_t) (nth - 1));
+    for (int t = 1; t < nth; ++t)
+        helpers.emplace_back([&, t]() {
+            body((int) ((long long) n * t / nth), (int) ((long long) n * (t + 1) / nth));
+        });
+    body(0, (int) ((long long) n / nth));
+    for (std::thread& h : helpers) h.join();
+}
+
+// How many cold rows to cut, copy and hand back in one go. Each batch ends on a stream sync, so a bigger batch is
+// fewer waits over the same bytes -- until the batch itself is the bulk of the cold pool's bound, which every reader
+// of that pool shares (the decode workers' expert_body and an arena refill ask the same pool the same rows). So at
+// most a quarter of the bound's rows are in flight, and a pool whose whole bound is narrower than four rows still
+// answers one at a time rather than refusing. cap_rows is the pool's own bound in rows (0: unnamed, which leaves the
+// caller's number exactly as it was).
+inline int zb_batch_rows(std::size_t cap_rows, int want) {
+    if (want <= 0) return 0;
+    if (cap_rows == 0) return want;
+    std::size_t room = cap_rows / 4;
+    if (room == 0) room = 1;
+    if (room > (std::size_t) want) room = (std::size_t) want;
+    return (int) room;
+}
+
+// Does the idle refill still have seats to fill? The serve loop asks this to decide how long to wait before its next
+// quiet boundary: h_zb1 waited 30 s idle on a 5 s tick and the refill got one look at most, because nothing in the
+// loop knew the refill still had empty seats. Off: never, which is how a run without FNX_ZERO_BOOT keeps the loop it
+// always had. Once a scan has said no empty seat is left: never. While a tick seated rows, or left empty seats
+// behind it: yes, because the next boundary may seat them.
+inline bool hydrate_pending(bool on, bool done, int empty_seats, int seated) {
+    return on && !done && (seated > 0 || empty_seats > 0);
+}
+
+}  // namespace seat
+}  // namespace fnx
+
+#endif  // SPLIT_ZERO_BOOT_HPP

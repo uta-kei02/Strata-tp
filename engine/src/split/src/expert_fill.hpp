@@ -1,0 +1,247 @@
+// One expert row, cut out of the model's own GGUF mapping: the layout model.cpp's expert_rows2 / expert_cols assemble
+// in a VRAM slab, and the layout l2_banks.cu uses when it refills an arena row from the file -- as one function
+// instead of two that have to agree.
+//
+// A row is the gate half, then the up half, then the down slice:
+//
+//   [0, half)                 rows [r0, r1) of ffn_gate_exps.weight, for one expert
+//   [half, 2 * half)          the same rows of ffn_up_exps.weight
+//   [gs, gs + n_out * rb_dn)  every output row of ffn_down_exps.weight, input blocks [b0, b1)
+//
+// with gs = 2 * half. The down part is gathered row by row because the file keeps a whole output row (every FF value)
+// while one card owns only its own slice of 32-value blocks of it.
+//
+// CPU only: no CUDA, no allocation, and the destination buffer belongs to the caller. That is what lets a desk test
+// read the bytes back, and it is what lets model.cpp fill a page-locked host block straight from the file: an expert
+// the residency plan left off the cards has no use for a slab row, an upload to the card, and a copy back.
+//
+// row_geometry() works the layout out from plain numbers -- the card's FF slice and three tensors' shapes -- so a desk
+// can hand it the numbers of a real card and watch it answer or refuse, without a GGUF reader or a card in sight.
+//
+// Every read is checked against the mapping's own end before the first memcpy runs. A byte short here is a wrong
+// expert's weight, and a byte past the end of a mapping is a fault, not a wrong number.
+#ifndef SPLIT_EXPERT_FILL_HPP
+#define SPLIT_EXPERT_FILL_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace fnx {
+namespace expert_fill {
+
+// What one (card, layer) can answer from one file: the three tensors' mappings, and the arithmetic that slices them
+// the way the loader sliced them. Worked out once per (card, layer); fill_row() then answers any expert of it.
+struct RowGeo {
+    // gate | up: rows [r0, r1) of two matrices of the same type and shape, stacked per expert
+    const uint8_t* g = nullptr;      // ffn_gate_exps.weight's mapping
+    const uint8_t* u = nullptr;      // ffn_up_exps.weight's mapping
+    size_t src_mat_gu = 0;           // one expert's whole matrix inside either of them
+    size_t row_off = 0;              // r0 * one output row's bytes
+    size_t half = 0;                 // (r1 - r0) * one output row's bytes: one of the two halves
+    size_t gs = 0;                   // 2 * half: where the down slice starts in the destination row
+    // down: every output row, input blocks [b0, b1)
+    const uint8_t* d = nullptr;      // ffn_down_exps.weight's mapping
+    size_t src_mat_dn = 0;           // one expert's whole matrix in the down tensor
+    size_t src_row_dn = 0;           // one output row of the down tensor, whole FF width
+    size_t blk_off = 0;              // b0 * the bytes of one quantization block
+    size_t rb_dn = 0;                // (b1 - b0) * those bytes: this card's slice of one output row
+    size_t ds = 0;                   // n_out * rb_dn
+    long long n_out = 0;             // the down tensor's output rows
+    long long nexp = 0;              // experts the three tensors hold
+    // the ends of the three mappings: nothing below may read past one of them
+    const uint8_t* g_end = nullptr;
+    const uint8_t* u_end = nullptr;
+    const uint8_t* d_end = nullptr;
+    bool ok = false;
+};
+
+// One tensor of the file, as numbers: `row_bytes` is one output row at the tensor's full width, which the caller
+// measures with its own type table (the only two calls here that can throw, and it catches them). `type` is compared
+// and never interpreted, so this header needs no type table of its own.
+struct TensorFacts {
+    const uint8_t* p = nullptr;   // the tensor's mapping
+    size_t nbytes = 0;            // bytes it maps
+    long long type = 0;
+    long long ne0 = 0, ne1 = 0, ne2 = 0;
+    size_t row_bytes = 0;
+};
+
+// What one (card, layer) has to say before a byte of it is read. `dn_block` / `dn_type_bytes` are the down tensor's
+// quantization block shape, and `min_experts` is the expert count the loader was built for -- a file with fewer is a
+// different model, not a smaller row.
+struct GeoIn {
+    int ff0 = 0, ff1 = 0;   // this card's half-open slice of the FF width, in values
+    TensorFacts gate, up, down;
+    long long dn_block = 0;
+    size_t dn_type_bytes = 0;
+    long long min_experts = 0;
+};
+
+// The row the slab builders would have packed, or the first rule the file breaks. On a refusal out is the empty
+// geometry it started as, and `why` (when the caller asked for one) names the rule in one line for the log.
+//
+// An FF slice is half-open, so card 0 of every run starts at 0: ff0 == 0 is a normal answer, not a missing one. The
+// loader has always handed [0, ff1) to expert_rows2 and [0, ff1 / 32) to expert_cols, and model.cpp's own check is
+// that both ends are whole 32-value blocks -- so demanding a positive ff0 here refuses the first card and nothing
+// else, which is exactly the "0 + 0 bytes" refusal a two-card run printed for all 48 of its layers.
+inline bool row_geometry(const GeoIn& in, RowGeo& out, const char** why = nullptr) {
+    if (why) *why = nullptr;
+    auto refuse = [&](const char* m) {
+        out = RowGeo{};
+        if (why) *why = m;
+        return false;
+    };
+    if (in.ff0 < 0) return refuse("this card's FF slice starts below the first value");
+    if (in.ff1 <= in.ff0) return refuse("this card's FF slice is empty");
+    if (in.ff0 % 32 || in.ff1 % 32) return refuse("this card's FF slice is not whole 32-value blocks");
+    if (!in.gate.p || !in.up.p || !in.down.p) return refuse("a tensor of this layer has no mapping");
+    if (in.gate.type != in.up.type || in.gate.ne0 != in.up.ne0 || in.gate.ne2 != in.up.ne2)
+        return refuse("gate and up are not the same type and shape");
+    if (in.down.ne2 != in.gate.ne2) return refuse("down does not hold the experts gate and up hold");
+    if (in.gate.ne1 <= 0 || in.down.ne1 <= 0) return refuse("a tensor of this layer has no rows");
+    if (!in.gate.row_bytes || !in.down.row_bytes) return refuse("a tensor of this layer has rows of no bytes");
+    if ((long long) in.ff1 > in.gate.ne1) return refuse("this card's FF slice runs past the gate rows");
+    if (in.gate.ne2 < in.min_experts) return refuse("the file holds fewer experts than the loader was built for");
+    // expert_cols cuts the down tensor by 32-value blocks, and no other block size can answer that slice
+    if (in.dn_block != 32 || !in.dn_type_bytes) return refuse("the down tensor is not cut by 32-value blocks");
+
+    const int r0 = in.ff0, b0 = in.ff0 / 32, b1 = in.ff1 / 32;
+    out.src_mat_gu = (size_t) in.gate.ne1 * in.gate.row_bytes;
+    out.row_off = (size_t) r0 * in.gate.row_bytes;
+    out.half = (size_t) (in.ff1 - in.ff0) * in.gate.row_bytes;
+    out.gs = 2 * out.half;
+    out.src_row_dn = in.down.row_bytes;
+    out.src_mat_dn = (size_t) in.down.ne1 * out.src_row_dn;
+    out.blk_off = (size_t) b0 * in.dn_type_bytes;
+    out.rb_dn = (size_t) (b1 - b0) * in.dn_type_bytes;
+    out.n_out = in.down.ne1;
+    out.ds = (size_t) out.n_out * out.rb_dn;
+    out.nexp = in.gate.ne2;
+    out.g = in.gate.p;
+    out.u = in.up.p;
+    out.d = in.down.p;
+    out.g_end = in.gate.p + in.gate.nbytes;
+    out.u_end = in.up.p + in.up.nbytes;
+    out.d_end = in.down.p + in.down.nbytes;
+    if (!out.half || !out.rb_dn || !out.n_out) return refuse("this slice leaves a row of no bytes");
+    if ((size_t) b1 * in.dn_type_bytes > out.src_row_dn) return refuse("this card's block slice runs past a down row");
+    // nothing may read past a mapping, not for the last expert nor for the last row of its down matrix
+    const size_t gu_last = (size_t) (in.gate.ne2 - 1) * out.src_mat_gu + out.row_off + out.half;
+    if (gu_last > in.gate.nbytes || gu_last > in.up.nbytes) return refuse("the last gate or up row runs past its mapping");
+    const size_t dn_last =
+        (size_t) (in.down.ne2 - 1) * out.src_mat_dn + (size_t) (out.n_out - 1) * out.src_row_dn + out.blk_off + out.rb_dn;
+    if (dn_last > in.down.nbytes) return refuse("the last down row runs past its mapping");
+    out.ok = true;
+    return true;
+}
+
+// expert `e` into dst, which must hold gs + ds bytes. False, and dst untouched, when this row is not answerable: the
+// geometry was refused, the expert is one the tensors do not have, or a byte the copies would read lies outside a
+// mapping. The bytes it does write are the bytes the loader's own slicing would have written for the same expert.
+inline bool fill_row(const RowGeo& fg, long long e, char* dst) {
+    if (!fg.ok || !dst || !fg.half || !fg.rb_dn || !fg.n_out || e < 0 || e >= fg.nexp) return false;
+    if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return false;
+    const std::size_t off_gu = (std::size_t) e * fg.src_mat_gu + fg.row_off;
+    const uint8_t* g_src = fg.g + off_gu;
+    const uint8_t* u_src = fg.u + off_gu;
+    // the deepest byte of the gather is its last output row; the block slice never runs past a row
+    const uint8_t* d_last = fg.d + (std::size_t) e * fg.src_mat_dn + (std::size_t) (fg.n_out - 1) * fg.src_row_dn +
+                            fg.blk_off + fg.rb_dn;
+    if (g_src + fg.half > fg.g_end || u_src + fg.half > fg.u_end || d_last > fg.d_end) return false;
+
+    char* out = dst;
+    std::memcpy(out, g_src, fg.half);
+    std::memcpy(out + fg.half, u_src, fg.half);
+    for (long long r = 0; r < fg.n_out; ++r)
+        std::memcpy(out + fg.gs + (std::size_t) r * fg.rb_dn,
+                    fg.d + (std::size_t) e * fg.src_mat_dn + (std::size_t) r * fg.src_row_dn + fg.blk_off, fg.rb_dn);
+    return true;
+}
+
+// The bytes a run of consecutive experts reads out of the file, said as ranges instead of as copies: the same bytes
+// fill_row() touches, for experts [e0, e1). A caller that has just streamed a layer's rows through fill_row() knows
+// which pages of the model's own mapping it touched, and can hand exactly those back to the operating system
+// (madvise, then posix_fadvise) without disturbing a neighbour's page -- which is what keeps a streamed pass from
+// pushing the engine's own tables into swap.
+//
+// Three ranges come back: gate's, up's, then down's, each a half-open [p, p+n) inside one mapping. None of the three
+// tensors is contiguous across experts -- every expert owns a whole matrix in each of them, and one card reads only
+// its own slice of it -- so a run's range is the hull from the first expert's slice to the last expert's slice, and
+// it covers the strides between them. That is the smallest range naming every byte a fill_row() of this run reads:
+// the bytes in between belong to the same tensors, so dropping them costs a re-read at worst and never a wrong number.
+//
+// Returns how many spans it wrote: 3, or 0 when the run is not one this geometry can answer -- a refused geometry, no
+// expert asked for, an expert below zero, or a run ending past the tensor's expert count. It never shortens a run
+// silently: a caller that asks for more experts than the layer holds gets nothing, which a desk test can see.
+struct Span {
+    const uint8_t* p = nullptr;
+    std::size_t n = 0;
+};
+
+inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3]) {
+    if (!out || !fg.ok || !fg.half || !fg.rb_dn || !fg.n_out) return 0;
+    if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return 0;
+    if (e0 < 0 || e1 <= e0 || e1 > fg.nexp) return 0;
+    // gate | up: one slice per expert, at the same offset inside each expert's matrix
+    const std::size_t off_gu = (std::size_t) e0 * fg.src_mat_gu + fg.row_off;
+    const std::size_t run_gu = (std::size_t) (e1 - 1 - e0) * fg.src_mat_gu + fg.half;
+    // down: the gather starts at this card's block slice of a row and ends inside the last row of the last expert
+    const std::size_t off_dn = (std::size_t) e0 * fg.src_mat_dn + fg.blk_off;
+    const std::size_t run_dn =
+        (std::size_t) (e1 - 1 - e0) * fg.src_mat_dn + (std::size_t) (fg.n_out - 1) * fg.src_row_dn + fg.rb_dn;
+    if (fg.g + off_gu + run_gu > fg.g_end || fg.u + off_gu + run_gu > fg.u_end || fg.d + off_dn + run_dn > fg.d_end)
+        return 0;
+    out[0] = {fg.g + off_gu, run_gu};
+    out[1] = {fg.u + off_gu, run_gu};
+    out[2] = {fg.d + off_dn, run_dn};
+    return 3;
+}
+
+// Touch every page of one expert's row, and write nothing: the read the file owes the run, paid for ahead of the copy
+// that will ask for it. A cold row is a strided read -- 448 KiB of gate/up half, then one 32-value block slice per
+// output row of down -- and one thread doing those in order measured 0.38 GiB/s of a 6.4 GB/s device on this model's
+// own mapping, 1.37 GiB/s across four and 1.90 across eight. So the rows a batch is about to cut get touched from
+// several threads at once first; the copies that follow hit pages the kernel already has, in the order they always
+// did. The volatile reads are what stop a compiler deciding nobody looks at the bytes.
+//
+// False for a row this geometry cannot name -- the same refusal fill_row() gives it, so a caller that warms what it
+// is about to cut needs no second error path.
+inline bool touch_row(const RowGeo& fg, long long e) {
+    Span sp[3];
+    if (read_spans(fg, e, e + 1, sp) != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+        const volatile unsigned char* p = (const volatile unsigned char*) sp[i].p;
+        const std::size_t n = sp[i].n;
+        if (!p || n == 0) continue;
+        for (std::size_t k = 0; k + 4096 < n; k += 4096) {
+            const volatile unsigned char page_byte = p[k];
+            (void) page_byte;
+        }
+        const volatile unsigned char last_byte = p[n - 1];
+        (void) last_byte;
+    }
+    return true;
+}
+
+// Where one expert goes at load, said once. Three loops have to agree about this and about nothing else: the count
+// that sizes the page-locked block, the loop that fills that block, and (FNX_COLD_DIRECT_FILL) the pick that leaves
+// cold rows out of the VRAM slab. Two owners of one row double-books the block; no owner leaves a null where a reader
+// expects an address.
+struct PlaceIn {
+    bool resident = false;         // the residency plan keeps this expert in one of the card's VRAM pools
+    bool below_immortal = false;   // its slot is one the run never re-lays, so VRAM alone answers it
+    bool on_tier = false;          // FNX_L2_DIRECT_LOAD put the expert on the tier card instead, slice by slice
+};
+
+// does this expert need a page-locked host original for the run?
+inline bool needs_host_copy(const PlaceIn& s) { return s.resident ? !s.below_immortal : !s.on_tier; }
+
+// cold: neither a pool slot nor a tier row, so its only copy is the host block. Such a row is exactly what the file
+// can answer without the card: no slab row, no upload, no copy back.
+inline bool is_cold_row(const PlaceIn& s) { return !s.resident && !s.on_tier; }
+
+}  // namespace expert_fill
+}  // namespace fnx
+
+#endif  // SPLIT_EXPERT_FILL_HPP

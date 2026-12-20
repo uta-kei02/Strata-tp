@@ -8,7 +8,9 @@
 #include <string>
 #include <vector>
 
+#include "expert_fill.hpp"
 #include "gguf.hpp"
+#include "l3_pool.hpp"
 
 namespace fnx {
 
@@ -184,6 +186,18 @@ struct LayerW {
 #endif
 };
 
+// FNX_ZERO_BOOT only: one layer's cold routed expert rows, and how to cut one. The pool is the bounded, lazily
+// page-locked place they land in (src/l3_pool.hpp); the geometry says which bytes of the model's own mapping one row
+// is, taken from the reader rather than the stager because a pool answers a row long after the stager gave its group
+// buffer back. A pool's Source points at this record's own geometry, so the two of them are held as one and can never
+// move apart. Nothing here exists unless the switch is on, and a layer the file cannot answer keeps a null: its experts
+// stay where they are, which is what every reader of a null pair already means.
+struct ColdPool {
+    fnx::expert_fill::RowGeo geo;
+    int dev = 0, l = 0;
+    std::unique_ptr<fnx::l3::Pool> pool;
+};
+
 struct CardW {
     int dev = 0;
     // recurrent split
@@ -226,6 +240,13 @@ struct CardW {
     std::vector<const char*> ec_host_gu, ec_host_dn;   // ec.host_gu / host_dn on the host
     std::vector<const char*> cpu_host_gu, cpu_host_dn; // pure host RAM ptrs for CPU MoE offload
     std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
+    // FNX_ZERO_BOOT only: each expert's own seat number as the residency plan sized it, even though a zero boot leaves
+    // the owner column empty for every one of them. Off, nothing reads it. (src/zero_boot.hpp)
+    std::vector<int> ec_seat0;
+    // FNX_ZERO_BOOT only: each layer's cold expert pool, or null where the file cannot answer that layer's rows.
+    // Asked for the first time an expert whose bytes never arrived is offered a slot, so a start-up that fires no cold
+    // expert maps no page-locked chunk and pays no cudaHostAlloc at all (Model::prepare_cold_pools).
+    std::vector<std::unique_ptr<ColdPool>> cold_pool;
     std::vector<void*> expert_mem;     // what Model::place_experts allocated (freed by free_experts)
     size_t expert_bytes = 0;
 };
@@ -300,6 +321,24 @@ struct Model {
     // largest pool left to the engine). free_experts gives that back, so new settings can place them again
     void place_experts();
     void free_experts();
+    // FNX_ZERO_BOOT: size each card's cold expert pools and read each layer's row geometry, without reading a byte of
+    // the file or locking a page. A pool maps its chunks as rows arrive; the load calls this once, after the cards are
+    // placed, and only while the switch is on (src/zero_boot.hpp).
+    void prepare_cold_pools();
+    // FNX_ZB_DRAIN: should a streamed layer hand the model's pages back? The default floor is 4 GiB, so on a host
+    // with room the answer is no and nothing is read at all; FNX_ZB_DRAIN_FLOOR_MIB=0 makes it a yes with nothing
+    // read either -- hand back every streamed layer whatever the host looks like. With a floor, it reads /proc/meminfo
+    // and this process's memory cgroup and swap at most every 250 ms, because a prompt pass asks this once a layer and
+    // none of those files is free. `avail_kib`, when given, takes the room the answer was based on: the narrower of
+    // MemAvailable and the room this process's cgroup still has (-1: neither named one). `why`, when given, takes the
+    // reading that said yes -- fnx::seat::DrainWhy as a number (0 none, 1 no floor, 2 room, 3 this process's own swap,
+    // 4 anonymous pages against the RAM ceiling), which is what the hand-back's own log line names.
+    bool zb_drain_wanted(long long* avail_kib = nullptr, long long* why = nullptr) const;
+    // FNX_ZB_DRAIN: hand the spans one cold read just touched back to the operating system -- this process's page
+    // tables first (madvise), then the page cache behind them (posix_fadvise). Each span belongs to whichever shard
+    // of the model's own file holds it; a span no shard holds is left alone. Only ever spans of the read-only mapping,
+    // so a page handed back costs a re-read at worst and never a byte that was lost.
+    void zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const;
     // FNX_MLOCK_AFTER_DROP (docs/m3_plan.md sec.3): what lock_tables was handed, so the part of the word tables this
     // machine could not lock at load time can be locked once the expert tier has handed its host copies back. A name,
     // the bytes and how far the lock got - nothing else, and empty unless the knob asked for it.

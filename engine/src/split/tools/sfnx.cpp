@@ -48,8 +48,10 @@
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
 #include "../src/l2_sim_trace.hpp"
+#include "../src/load_trace.hpp"
 #include "../src/session.hpp"
 #include "../src/tap.hpp"
+#include "../src/zero_boot.hpp"
 #include "sfnx_input.hpp"
 
 namespace {
@@ -226,6 +228,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--l2-fill-mib") envarg("FNX_L2_FILL_MIB");
         else if (k == "--l2-bank-mib") envarg("FNX_L2_BANK_MIB");   // the tier as banks: L2DEMOTE / L2PROMOTE (src/l2_banks.hpp)
         else if (k == "--l2-selftest") envarg("FNX_L2_SELFTEST");
+        else if (k == "--load-trace") envarg("FNX_LOAD_TRACE");   // the start-up per-phase milliseconds (src/load_trace.hpp)
         else if (k == "--vision") a.vision = true;
         else throw std::runtime_error("unknown argument " + k);
     }
@@ -1155,6 +1158,9 @@ struct Server {
                      st.decode_ms / std::max(1, st.rounds));
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
+        // With FNX_LOAD_TRACE=1 this prints what the pass spent its time on, and clears the counters: the prewarm and
+        // the cut apart, so a slow prompt shows whether the file or the copy was the one waiting. Off: a branch.
+        fnx::load_dump("turn: counters, after a slot's pass");
     }
 
     void admit(const GenReq& r) {
@@ -1272,9 +1278,29 @@ struct Server {
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+            // FNX_ZERO_BOOT: while the idle refill still has seats to fill, an idle loop comes back for its next quiet
+            // boundary sooner than the five seconds below -- h_zb1 waited 30 s idle on 5 s ticks and the refill got one
+            // look at most. Only while nothing is decoding and the refill's own row cap allows a tick: a run with a
+            // window in flight, or a refill with nothing left to do, waits exactly what this loop always waited. The
+            // upkeep above has its own five-second gate, so a shorter wait here cannot make anything else run more.
+            // 24 seats on a 250 ms wait is 96 seats a second: j_zb1 sat idle for 30 s and filled 1,872 tier rows while
+            // the cards' 12,070 seats needed two minutes. 64 seats every 25 ms is the same concession per second a
+            // request could otherwise be using, and a request that lands still wins the boundary -- the refill's own
+            // cap bounds one tick, and the wait only applies while nothing is queued and nothing is decoding.
+            static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 64);
+            static const auto hydrate_wait = std::chrono::milliseconds((int) fnx::env_int("FNX_ZERO_BOOT_HYDRATE_WAIT_MS", 25));
+            const bool quiet = !any_decoding();
+            const bool refill_waits = fnx::seat::may_hydrate(quiet, hydrate_rows) && e.zero_hydrate_pending();
+            const auto idle_wait = refill_waits ? hydrate_wait : std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP);
+            if (!in.next(line, seq, quiet, idle_wait)) {
                 if (in.closed()) return;
                 decode_step();
+                // FNX_ZERO_BOOT: nothing queued and no slot decoding is the one moment this thread, the cards and the
+                // arena are all still at once -- so it is the moment the seats the start-up left empty get filled from
+                // the file (Engine::zero_hydrate). A capped handful of experts per turn, so a request that arrives a
+                // moment later is still answered at once; the pass is quiet and returns immediately when the switch is
+                // off, which is how a normal run keeps exactly the loop it had.
+                if (fnx::seat::may_hydrate(quiet, hydrate_rows)) e.zero_hydrate(hydrate_rows);
                 continue;
             }
             if (line.empty()) continue;
@@ -1452,28 +1478,41 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto t_load = std::chrono::steady_clock::now();
+    fnx::load_ms();   // the ruler starts here, so every loadtrace line below counts from this same moment
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
     try {
+        const double t_model = fnx::load_ms();
         m.emplace(a.gguf.c_str());
+        fnx::load_phase("main: model (gguf mapped, weights placed, tier set up)", t_model);
+        const double t_draft = fnx::load_ms();
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
         } else {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
+        fnx::load_phase(a.draft == "dflash2" ? "main: draft pack (DFlash2)" : "main: draft layer (Mtp)", t_draft);
+        const double t_engine = fnx::load_ms();
         e.emplace(*m, a.max_ctx, a.batch);
+        fnx::load_phase("main: engine ctor", t_engine);
+        const double t_attach = fnx::load_ms();
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2);
+        fnx::load_phase("main: engine attach (draft bridge)", t_attach);
+        fnx::load_dump("main: counters, after the engine is up and before the server");
     } catch (const std::exception& ex) {
         fail(ex);
     }
     Input in;
     try {
+        const double t_srv = fnx::load_ms();
         Server srv(a, *m, *e, in);
+        fnx::load_phase("main: server (lanes, graphs, warm windows)", t_srv);
+        fnx::load_dump("main: counters, at the moment the load is over");
         std::string vfree;   // each card's, "a / b / c"
         for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
         std::fprintf(stderr,

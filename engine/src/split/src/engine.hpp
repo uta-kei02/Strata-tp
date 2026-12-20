@@ -174,6 +174,15 @@ public:
     int arena_pages() const { return arena_w_; }
     void arena_reclaim(double hold_s = 30.0);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
+    // FNX_ZERO_BOOT only. Seats the start-up left empty, on the cards and on the L2 tier, from the model's own file,
+    // hottest first, at the caller's quiet boundary. Returns the seats this pass filled in the cards' pools; the
+    // tier's own rows are counted and printed by l2::idle_fill. Off, both numbers are zero and nothing runs.
+    int zero_hydrate(int max_rows);
+    // FNX_ZERO_BOOT only. Does the idle refill still have seats it could fill at the next quiet boundary? The serve
+    // loop asks this before it sleeps: a five second wait between looks is what h_zb1 slept through 30 s idle on, and
+    // the refill got one tick out of it. True until the refill has been asked once (what it will find is unknown, so
+    // look sooner), false with the switch off, once it has filled what it can, and once it stops making progress.
+    bool zero_hydrate_pending();
     std::vector<int> arena_lent() const;
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }
     int lane_pages(int i) const { return (int) lanes_[(size_t) i].pages.size(); }   // its K/V pages (not its block)

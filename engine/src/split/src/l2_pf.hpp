@@ -90,7 +90,11 @@ void setup(Model& m, int max_rows);
 // tables, so the cards can leave those bytes in host RAM instead of copying them. False: the pass is today's
 // stream=false is M3-1's resident-only ask: a short prompt has no streaming slots to spare, but the tier still takes
 // what its arena holds so the cards never read a host copy that FNX_L2_DROP_HOST gave back. Nothing is streamed then.
-bool plan(Model& m, int rows, int nk, bool stream = true);
+// l1_slots is one mirror per card of that card's expert-cache slots, read at the start of the pass: an expert every
+// card already holds in VRAM is streamed by nobody, because the cards compute it from the slot they own and the tier
+// reading it out of the file would be the same bytes paid for twice. Null (or a card with no mirror) keeps the pass
+// exactly as it was.
+bool plan(Model& m, int rows, int nk, bool stream = true, const int* const* l1_slots = nullptr);
 
 bool take(size_t i);          // [NL * NEXP]: the tier computes this expert this pass
 bool layer_taken(int l);      // and this layer's worth of them fits

@@ -16,6 +16,11 @@
 #include "l2_pf.hpp"   // rev.15-M2b-1: the routed experts on an opt-in third card
 #include "l2_offload.hpp"   // rev.15-M3-1: FNX_L2_DROP_HOST asks a short pass to run the arena's experts on the tier
 #include "l2_banks.hpp"   // FNX_L2_BANK_MIB: a bank lease left rows only host RAM can answer
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT: a stage row with no page-locked original comes out of the model's own file
+#include "load_trace.hpp"   // FNX_LOAD_TRACE: what a cold layer's file reads actually cost, per pass
+#include "warm_pass.hpp"   // FNX_ZERO_BOOT: the warm-up is the one pass a zero boot lets answer with zeros
+#include "expert_fill.hpp"   // ... cut the same row the loader would have cut, for the rows past the stage
+#include "l2_pf_regions.hpp"   // ... and how many of them there are, said once per layer before anything is reserved
 #include "tap.hpp"   // tap=<dir>: a request's own tail rows, off until a GEN / BGEN line names a directory
 #include "../../tpopt/tp_opt.hpp"
 #if FNX_HIP
@@ -476,6 +481,30 @@ struct Engine::Pf {
         size_t n;
     };
     std::vector<Copy> copies[NL];
+    // FNX_ZERO_BOOT: a stage row whose bytes are still in the model's own file. Where it lands is decided with the
+    // rest of the pass's tables, but nothing is read or page-locked until this layer's stage is actually being
+    // filled (stage_in below): a whole layer cut out of the file up front would hold the cold pool's bound
+    // (FNX_L3_CAP_MIB) for the entire pass instead of for the one copy that needs each row.
+    struct Cold {
+        int e;
+        char* gu;
+        char* dn;
+    };
+    std::vector<Cold> cold[NL];
+    // FNX_ZERO_BOOT: the rows past even the stage's seats. A cold row is promised a stage seat and cut one at a time
+    // only while a seat is free; a layer wider than the stage (43 of this model's 48 are wider than FNX_PF_STAGE_MIB
+    // as shipped) then runs out of them, and a row with no page-locked original of its own has nowhere left - which is
+    // the 400 of a measured layer 31. Those rows get a page-locked buffer of their own: host RAM the card reads in
+    // place, exactly as it has always read an ec_host_gu row, so no VRAM is spent (the Turing cards' is the scarce
+    // thing) and no copy is queued. One pair of them, sized for the widest layer of a pass, held for the process.
+    struct ColdIp {
+        int e;
+        char* gu;
+        char* dn;
+    };
+    std::vector<ColdIp> cold_ip[NL];
+    char* stage_ip[2] = {};
+    size_t stage_ip_bytes = 0;   // what one of them holds; 0 until a pass has needed it, and stays 0 if it could not
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     size_t tier = 0;                  // ... and the ones an expert tier card computed from there instead (M2b-1)
     cudaStream_t cs = nullptr;
@@ -1287,8 +1316,15 @@ size_t Engine::pf_stage_bytes(int c) const {
         for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) l][(size_t) e] ? 0 : 1;
         most = std::max(most, n * (w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride));
     }
+    const char* named = std::getenv("FNX_PF_STAGE_MIB");
     const long long stage_mib = env_int("FNX_PF_STAGE_MIB", 384);
     if (stage_mib < 0) throw std::runtime_error("FNX_PF_STAGE_MIB: want MiB >= 0, got " + std::to_string(stage_mib));
+    // FNX_ZERO_BOOT: the 384 MiB default was sized against a boot where most experts already sit in a device slot or a
+    // page-locked copy, so the rows a stage has to carry are the tail of a layer. A zero boot has no such thing: every
+    // expert of every layer is a row the stage may be asked for, and a stage capped at 384 MiB ran out of rows partway
+    // through layer 0 (347 of 512) and refused the request outright. Left unnamed under a zero boot the stage is sized
+    // for a whole layer; a value the operator named by hand still wins, and still throws when it is negative.
+    if (fnx::zero_boot() && !named) return most;
     return std::min(most, (size_t) stage_mib << 20);
 }
 
@@ -1368,7 +1404,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (pf_lease && !pf_[0]->stage[0])
         throw Refused("prefill: a bank lease left rows only host RAM can answer, and this run has no prompt stage"
                       " (FNX_PF_STAGE_MIB)");
-    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || pf_lease);
+    // FNX_ZERO_BOOT: a pass that does not stage reads the expert table the graphs were captured against, and on a zero
+    // boot a published seat still points at its zeroed pool -- so a 99-token prompt read a whole layer of zeros, agreed
+    // with nothing and answered EOS on its first token. Every real pass under a zero boot therefore stages, however few
+    // rows it carries, and the rows come from the tier or out of the model's file one at a time. The warm-up is the one
+    // pass that keeps answering with zeros: it exists to open the kernels and capture the windows, and staging here
+    // would read a layer of rows per pass before the run has routed a single expert.
+    const bool zb_stage = fnx::zero_boot() && !fnx::warm_pass::on();
+    if (zb_stage && !pf_[0]->stage[0])
+        throw Refused("prefill: a zero boot leaves no page-locked copy for a pass to read in place, and this run has no"
+                      " prompt stage (FNX_PF_STAGE_MIB)");
+    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || pf_lease || zb_stage);
     int K = PF_PASS;
     for (const Pf* p : pf_) K = std::min(K, p->pass);
     if (pass_rows_ > 0) K = std::max(1, std::min(K, pass_rows_ / pf_c_));
@@ -1548,24 +1594,99 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         L2Q2PassGuard() { l2::q2::prefill_begin(); }
         ~L2Q2PassGuard() { l2::q2::prefill_end(); }
     } l2_q2_pass_guard;
+    // FNX_ZERO_BOOT: read once for the pass, so the table pass below and the fills that follow it cannot disagree
+    // about whether a row may be cut out of the model's own file. Off, every branch this turns on stays shut.
+    const bool zb_boot = fnx::zero_boot();
+    // FNX_ZERO_BOOT: the cards' slot mirrors, read just below, are handed to the tier as well, so a row every card is
+    // already sitting on in VRAM leaves the streamed set instead of being cut out of the model's file a second time
+    // (k_zb1's 99 token pass read 43.57 GiB on the tier while the cards sat on 11,200 of the model's 24,576 rows).
+    // Without a zero
+    // boot the list stays null and the tier streams exactly the set every pass has streamed.
+    const int* l1_h[NCARD] = {};
     if (staging) {
     each([&](int, CardBuf& b, const CardW& w, Pf& p) {
         ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
         ckc(cudaStreamSynchronize(b.st), "slots");
     });
+    for (int t = 0; t < NCARD; ++t) l1_h[t] = zb_boot ? pf_[(size_t) t]->slot_h : nullptr;
     // one call for the whole pass, outside the per-card loop: the tier's table is the same for both cards
-    pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, !pf_lease);
+    pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, !pf_lease, l1_h);
     // rev.15-M3-1b: a staged pass can end in a tail shorter than the streaming bound (a 12 rows x 1 chunks pass of a
     // long prompt), and plan() then hands it back to the cards - which no longer hold a copy of what the arena holds.
     // Ask once more for the arena alone before anything decides where the bytes go: the tier keeps its residents, the
     // cards keep their own, and the pass neither copies from a null nor faults on one.
-    if (!pf_tier && !pf_lease && l2::ctx().dropped) pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, /*stream=*/false);
-    each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+    if (!pf_tier && !pf_lease && l2::ctx().dropped)
+        pf_tier = l2::pf::use() && l2::pf::plan(m_, pf_rows, nk, /*stream=*/false, l1_h);
+    // FNX_ZERO_BOOT: the rows a layer has past its stage's seats. A stage is sized by FNX_PF_STAGE_MIB, and 43 of this
+    // model's 48 layers are wider than the 384 MiB it names (a layer's 512 rows are 368.8 to 650.0 MiB per card, and
+    // the widest of layers 0..46 leaves 185.5 MiB of them past 345 seats), so a zero boot - where no expert has a copy
+    // of its own - runs out of stage rows partway through such a layer. That is the 400 of a measured layer 31. Those
+    // rows get a page-locked buffer of their own and are read in place, exactly as a run has always read a page-locked
+    // expert row: no VRAM is spent (the Turing cards' free room is the scarce thing, 921 MiB at boot), nothing is
+    // copied over the link, and the cold pool pays nothing, because the row is cut straight out of the model's own
+    // mapping into the buffer. Two buffers per card - one per stage parity, for the same reason stage[] is doubled -
+    // sized for the widest tail of a layer, made on the first pass that needs them and held for the process.
+    if (zb_boot) {
+        for (int c = 0; c < NCARD; ++c) {
+            ckc(cudaSetDevice(cb_[c]->dev), "set");
+            Pf& p = *pf_[c];
+            const CardW& w = m_.cards[c];
+            if (p.stage_ip_bytes || !p.stage_bytes || !w.ec.n_slots) continue;
+            // The same arithmetic the table below counts out, in one place: seats a stage has for a row of this width,
+            // and the rows of that layer left past them. The layers counted are the layers a prompt pass reads --
+            // fnx::seat::rows_read -- because the last layer's routed experts answer nothing in this pass, and i_zb1
+            // showed what happens when the size skips that layer but the promise does not: the widest layer's tail
+            // (228 rows, 289.4 MiB) had no buffer reserved for it, and the request died on "layer 47 expert 284".
+            std::vector<size_t> row((size_t) NL);
+            for (int l = 0; l < NL; ++l) row[(size_t) l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
+            const size_t want = fnx::seat::overflow_reserve(p.stage_bytes, row, NEXP);
+            if (!want) continue;
+            char* ip[2] = {};
+            if (cudaHostAlloc(&ip[0], want, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostAlloc(&ip[1], want, cudaHostAllocMapped) == cudaSuccess) {
+                own_pinned(ip[0]);
+                own_pinned(ip[1]);
+                p.stage_ip[0] = ip[0];
+                p.stage_ip[1] = ip[1];
+                p.stage_ip_bytes = want;
+                std::fprintf(stderr, "fnx: zero boot: card %d keeps a %zu MiB page-locked overflow stage for the rows"
+                                     " past its prompt stage\n", c, want >> 20);
+            } else {
+                for (char* q : ip) if (q) cudaFreeHost(q);
+                (void) cudaGetLastError();   // asked and answered: nothing here may leak into the next call
+                static int ip_said = 0;
+                if (ip_said < 3) {
+                    ++ip_said;
+                    std::fprintf(stderr, "fnx: zero boot: card %d cannot page-lock an overflow stage: a layer's rows"
+                                         " past its prompt stage go back where they were\n", c);
+                }
+            }
+        }
+    }
+    each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
             const ExpertCache& ec = w.ec;
             static int no_host = 0;   // an entry nobody can read is named three times at most, never quietly
             p.staged = p.in_place = p.tier = 0;
             for (int l = 0; l < NL; ++l) {
                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
+                // FNX_ZERO_BOOT: this (card, layer)'s cold pool, and whether it can seat a row at all right now. A
+                // row is only promised to the stage when it can be cut; an expert it cannot answer is named below and
+                // the request refused there, rather than left as a null for a kernel to fault on (Xid 31).
+                fnx::l3::Pool* cold_pl = nullptr;
+                bool cold_fit = false;  // the row the file cuts is the row this stage would read, half for half
+                bool cold_room = false;  // ... and its cold pool can spare one right now
+                if (zb_boot && (size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l] &&
+                    w.cold_pool[(size_t) l]->pool && w.cold_pool[(size_t) l]->geo.ok) {
+                    const ColdPool& cp = *w.cold_pool[(size_t) l];
+                    cold_pl = cp.pool.get();
+                    cold_fit = (cp.geo.gs == gs) && (cp.geo.gs + cp.geo.ds == gs + ds);
+                    const fnx::l3::Stats cst = cold_pl->stats();
+                    // A row is spare if the pool has a free slot, can still map one, or holds a READY row nobody is
+                    // reading: take_row_locked() let-go's exactly such a row to seat a new one (l3_pool.hpp:311-341),
+                    // so a full-but-cold pool answers too and does not refuse a stage it could have filled.
+                    cold_room = (cst.free_rows > 0) || (cst.mapped_bytes < cst.cap_bytes) ||
+                                (cst.ready_rows > cst.pinned_rows);
+                }
                 int n_ram = 0;
                 for (int e = 0; e < NEXP; ++e) n_ram += p.slot_h[l * NEXP + e] < 0 ? 1 : 0;
                 const int cap = (int) (p.stage_bytes / (gs + ds));   // rows the stage holds, the gu half and the dn half
@@ -1590,11 +1711,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 char* dn_at = gu_at + (size_t) (pf_lease ? cap : fit) * gs;
                 std::vector<Pf::Copy>& cp = p.copies[l];
                 cp.clear();
+                p.cold[l].clear();
+                p.cold_ip[l].clear();
                 auto add = [&](const char* src, char* dst, size_t n) {
                     if (!cp.empty() && cp.back().src + cp.back().n == src && cp.back().dst + cp.back().n == dst) cp.back().n += n;
                     else cp.push_back({src, dst, n});
                 };
-                int k = 0;
+                int k = 0, j = 0;   // stage rows used, and overflow-stage rows used
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     const int s = p.slot_h[i];
@@ -1624,21 +1747,78 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         add(w.cpu_host_dn[i], dn_at + (size_t) k * ds, ds);
                         ++k;
                         p.staged += gs + ds;
+                    } else if (zb_boot && fnx::seat::rows_read(l, NL) && k < fit && cold_pl && cold_fit &&
+                                    (cold_room || cold_pl->state_of(e) == (int) fnx::l3::Pool::READY)) {
+                        // FNX_ZERO_BOOT: neither a slot nor a page-locked original, because the loader made neither.
+                        // The row is promised to the stage here and cut out of the model's own mapping when this
+                        // layer's stage is filled, a few rows at a time and each one handed straight back (stage_in
+                        // below) -- so a layer of them costs the cold pool one row at a time, not its whole bound.
+                        p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
+                        p.cold[l].push_back({e, gu_at + (size_t) k * gs, dn_at + (size_t) k * ds});
+                        ++k;
+                        p.staged += gs + ds;
+                    } else if (zb_boot && fnx::seat::rows_read(l, NL) && p.stage_ip[l & 1] && cold_pl && cold_fit &&
+                                    !w.ec_host_gu[i] && !w.ec_host_dn[i] &&
+                                    (size_t) (j + 1) * (gs + ds) <= p.stage_ip_bytes) {
+                        // FNX_ZERO_BOOT: the stage is full (or its cold pool can seat nothing more) and this expert has
+                        // no original of its own, so the layer is wider than the stage. The row goes to the overflow
+                        // buffer instead, at the same seat arithmetic one stage row further on, and is read in place:
+                        // host RAM the card reads over PCIe, exactly the way a page-locked expert row has always been
+                        // read, so no VRAM and no copy-engine byte is spent on it. stage_in below cuts it out of the
+                        // model's own file a moment before the layer that reads it.
+                        char* at = p.stage_ip[l & 1] + (size_t) j * (gs + ds);
+                        p.ep_hgu[i] = at, p.ep_hdn[i] = at + gs;
+                        p.cold_ip[l].push_back({e, at, at + gs});
+                        ++j;
+                        p.in_place += gs + ds;
                     } else {
                         // no byte is ever copied out of a copy that does not exist: cudaMemcpyAsync answers
                         // "invalid argument" for a null source and the whole pass dies with it (this is exactly how the
                         // 12-row tail of FNX_L2_DROP_HOST=2 ended). The entry falls back to where it was, and an entry
                         // neither the host nor the tier can read is named instead of faulting later as an Xid 31.
-                        if (!w.ec_host_gu[i] || !w.ec_host_dn[i]) {
+                        // A layer this pass never reads has nothing to name: no kernel of it dereferences a row of this
+                        // layer's table, so the null the loader left there is not a fault waiting and not a refusal.
+                        const bool unread = zb_boot && !fnx::seat::rows_read(l, NL);
+                        if (!unread && (!w.ec_host_gu[i] || !w.ec_host_dn[i])) {
                             // Under a lease this is the null that would fault: name the row and refuse the request
                             // (the throw runs after the group closes; throwing in here would skip GroupEnd and posts).
                             if (pf_lease && lease_gap.empty())
                                 lease_gap = "layer " + std::to_string(l) + " expert " + std::to_string(e) +
                                             " has no readable copy after a bank hand-back: FNX_PF_STAGE_MIB is too"
                                             " small for the rows the lease took";
+                            // Under a zero boot the same null is a fault waiting too: the stage had no row left for
+                            // this expert, or its cold pool had none, and there is no page-locked original to read in
+                            // place. Named and refused here, before the pass launches anything - and named for the
+                            // overflow buffer too when one exists and still had no seat for it, so the message says
+                            // what this boot is short of rather than blaming a knob that is already sized.
+                            if (zb_boot && lease_gap.empty()) {
+                                lease_gap = "layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                                            " has no readable copy at a zero boot: the stage has no row left"
+                                            " (FNX_PF_STAGE_MIB) or its cold pool none (FNX_L3_CAP_MIB)";
+                                if (p.stage_ip[l & 1])
+                                    lease_gap += " nor has the page-locked overflow stage";
+                            }
                             if (no_host < 3) {
                                 ++no_host;
                                 std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no host copy and no tier for this pass\n", l, e);
+                                // FNX_ZERO_BOOT: which of the three rooms ran out. The numbers are the ones the branch
+                                // above just tested - rows without a slot, seats of this width in the stage, the seats
+                                // this pass gave away, and the cold pool's own count - so a desk can tell a stage that
+                                // was too narrow from a pool that had nothing to let go, without another boot.
+                                if (zb_boot) {
+                                    fnx::l3::Stats cst = {};
+                                    if (cold_pl) cst = cold_pl->stats();
+                                    std::fprintf(stderr,
+                                                 "fnx: zero boot: card %d layer %d: %d rows have no slot, the stage"
+                                                 " seats %d of them and used %d, its overflow holds %zu MiB and used"
+                                                 " %d; this row wanted one of the pool's %d free / %d of %zu MiB mapped,"
+                                                 " %d of %d rows cut and %d of those held%s%s\n",
+                                                 c, l, n_ram, cap, k, p.stage_ip_bytes >> 20, j, cst.free_rows,
+                                                 (int) (cst.mapped_bytes >> 20), (size_t) (cst.cap_bytes >> 20),
+                                                 cst.ready_rows, NEXP, cst.pinned_rows,
+                                                 cold_fit ? "" : ": this layer's row is not the row the file cuts",
+                                                 p.stage_ip[l & 1] ? "" : ", and no overflow stage could be made");
+                                }
                             }
                         }
                         p.ep_hgu[i] = w.ec_host_gu[i], p.ep_hdn[i] = w.ec_host_dn[i];
@@ -1674,7 +1854,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     }
     // layer l's experts into stage[l & 1] once the layer two before is done with it
     auto stage_in = [&](int l) {
-        each([&](int, CardBuf&, const CardW&, Pf& p) {
+        each([&](int, CardBuf&, const CardW& w, Pf& p) {
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
             for (const Pf::Copy& c : p.copies[l]) {
                 // The source is pageable whenever it came out of a lease's park block, so it is THIS thread's memcpy
@@ -1692,6 +1872,143 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     continue;
                 }
                 ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+            }
+            // FNX_ZERO_BOOT: the rows the table pass promised this layer. They are cut out of the model's own mapping
+            // a few at a time and each one handed straight back to its pool once the copy that read it is over, which
+            // is what keeps a 400-row layer from spending the cold pool's whole bound (FNX_L3_CAP_MIB) on one layer.
+            // p.cs carries nothing but stage copies, so a sync on it waits for this batch and for no compute; the wait
+            // above is what makes the stage row safe to overwrite. Off, there is no cold row and none of this runs.
+            if (!p.cold[l].empty()) {
+                fnx::l3::Pool* pl = nullptr;
+                size_t gs = 0, ds = 0, gu_row = 0, cap_rows = 0;
+                if ((size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l] && w.cold_pool[(size_t) l]->pool) {
+                    pl = w.cold_pool[(size_t) l]->pool.get();
+                    gu_row = w.cold_pool[(size_t) l]->geo.gs;   // where the down slice starts in a row the file cut
+                    gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
+                    // how many rows the pool's own bound can hold: the batch may not be a big part of what every
+                    // reader of this pool shares (the decode workers' expert_body and an arena refill ask it the
+                    // same rows), so the pool says how wide a batch is safe rather than a fixed number guessing
+                    const fnx::l3::Stats st = pl->stats();
+                    cap_rows = st.row_bytes ? st.cap_bytes / st.row_bytes : 0;
+                }
+                std::vector<int> held;
+                // Rows cut, copied and handed back in one go: every batch ends on a stream sync, and i_zb1 paid about
+                // 3,000 of those waits per card per pass at 8 rows apiece. Wider is fewer waits over the same bytes,
+                // up to the point where the rows in flight are the bulk of the pool's bound (fnx::seat::zb_batch_rows
+                // keeps a quarter of it free for the other readers), so the batch now grows as far as the pool allows.
+                const size_t kZbBatch = (size_t) fnx::seat::zb_batch_rows(cap_rows, 32);
+                held.reserve(kZbBatch);
+                const long long row_bytes =
+                    (size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l]
+                        ? (long long) (w.cold_pool[(size_t) l]->geo.gs + w.cold_pool[(size_t) l]->geo.ds)
+                        : 0;
+                // The pages this layer is about to read, brought in by several threads at once. A cold row is a strided
+                // read of the model's own mapping -- gate half, up half, then one block slice per output row of down --
+                // and one thread doing those back to back measured 0.38 GiB/s of a 6.4 GB/s device on this very file
+                // (448 KiB reads 2.1 MiB apart: 1.37 GiB/s across four threads, 1.90 across eight). i_zb1's 77..199 s
+                // passes are that shape. Nothing below changes: the same rows, in the same order, cut by the same
+                // ensure() and released the same way -- only their pages arrive before the copy asks for them.
+                if (row_bytes > 0) {
+                    const fnx::expert_fill::RowGeo& geo = w.cold_pool[(size_t) l]->geo;
+                    const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                    fnx::seat::fan_out((int) p.cold[l].size(), fnx::seat::cut_threads(), [&](int a, int b) {
+                        for (int i = a; i < b; ++i)
+                            (void) fnx::expert_fill::touch_row(geo, (long long) p.cold[l][(size_t) i].e);
+                    });
+                    fnx::load_add("prefill: cold rows prewarmed from the file", fnx::load_ms() - t_pre,
+                                  (long long) p.cold[l].size() * row_bytes);
+                }
+                const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                int gone = 0;
+                for (const Pf::Cold& cr : p.cold[l]) {
+                    const char* row = nullptr;
+                    // must=true: this row has no other answer. If another thread is cutting the same one, wait for it
+                    // rather than leaving the stage row at whatever it held before (the pool's own rule, l3_pool.hpp)
+                    if (!pl || pl->ensure(cr.e, &row, /*must=*/true) != (int) fnx::l3::OK || !row) { ++gone; continue; }
+                    ckc(cudaMemcpyAsync(cr.gu, row, gs, cudaMemcpyDefault, p.cs), "zero boot: stage gu");
+                    ckc(cudaMemcpyAsync(cr.dn, row + gu_row, ds, cudaMemcpyDefault, p.cs), "zero boot: stage dn");
+                    held.push_back(cr.e);
+                    if (held.size() == kZbBatch) {
+                        ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
+                        for (int e : held) pl->release(e, /*keep=*/false);   // staged: the pool wants its seat back
+                        held.clear();
+                    }
+                }
+                if (!held.empty()) {
+                    ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
+                    for (int e : held) pl->release(e, /*keep=*/false);   // staged: the pool wants its seat back
+                }
+                if (gone) {   // loud, per zero_boot.hpp: a stage row nobody wrote is a wrong answer, not a missing one
+                    static int gone_said = 0;
+                    if (gone_said < 3) {
+                        ++gone_said;
+                        std::fprintf(stderr, "fnx: zero boot: layer %d: %d promised stage rows the cold pool could not"
+                                             " answer; this pass read what the stage already held\n", l, gone);
+                    }
+                }
+                fnx::load_add("prefill: cold rows cut and staged", fnx::load_ms() - t_st,
+                              (long long) p.cold[l].size() * row_bytes);
+            }
+            // FNX_ZERO_BOOT: the rows past the stage. They spend no cold-pool row at all - each one is cut straight
+            // out of the model's own mapping into the page-locked buffer the table above already pointed at, and the
+            // card reads it in place. Nothing is enqueued here, so the wait that makes the buffer safe is a host wait
+            // on the very event the stream copy above waits on: the layer two below, with this parity, must be done
+            // with it. An unrecorded event (the first layer of a pass) answers at once, which is what that stream wait
+            // already means. The write lands before ev_ready, so the layer that reads it waits for it.
+            if (!p.cold_ip[l].empty()) {
+                const ColdPool* cp = (size_t) l < w.cold_pool.size() ? w.cold_pool[(size_t) l].get() : nullptr;
+                // The same warm-up for the rows past the stage: they are cut straight out of the mapping, one after
+                // another, by this one thread -- the slowest shape a file has.
+                const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                if (cp)
+                    fnx::seat::fan_out((int) p.cold_ip[l].size(), fnx::seat::cut_threads(), [&](int a, int b) {
+                        for (int i = a; i < b; ++i)
+                            (void) fnx::expert_fill::touch_row(cp->geo, (long long) p.cold_ip[l][(size_t) i].e);
+                    });
+                fnx::load_add("prefill: overflow rows prewarmed from the file", fnx::load_ms() - t_pre,
+                              cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
+                if (p.ev_done[l & 1] && cudaEventSynchronize(p.ev_done[l & 1]) != cudaSuccess)
+                    (void) cudaGetLastError();
+                const double t_cut = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                int gone = 0;
+                for (const Pf::ColdIp& ci : p.cold_ip[l])
+                    if (!cp || !fnx::expert_fill::fill_row(cp->geo, (long long) ci.e, ci.gu)) ++gone;
+                fnx::load_add("prefill: overflow rows cut into pinned", fnx::load_ms() - t_cut,
+                              cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
+                if (gone) {
+                    static int ip_gone_said = 0;
+                    if (ip_gone_said < 3) {
+                        ++ip_gone_said;
+                        std::fprintf(stderr, "fnx: zero boot: layer %d: %d overflow rows the model's own file could"
+                                             " not answer; this pass read what the buffer already held\n", l, gone);
+                    }
+                }
+            }
+            // FNX_ZB_DRAIN: what this layer's cold reads touched. Both paths above read the model's own mapping --
+            // one row at a time through the page-locked pool, one row at a time straight into page-locked RAM -- and
+            // a layer of them is 0.37..0.65 GiB of pages the host would otherwise keep until it chose to evict
+            // something the engine itself is using. i_zb1 is what that choice looked like: 6.51 GiB of the run in
+            // swap and 469,242 major faults for one prompt, because the pages it filled were the pages the kernel
+            // took the token table out of. Under pressure the pages of exactly the rows this layer read go back, as
+            // one range per tensor (fnx::expert_fill::read_spans); over the pressure nothing is advised, which is how
+            // a run with room to spare keeps the warm pages a normal boot's read always kept. By here the bytes are
+            // already in the stage and in the overflow buffer, so a page dropped now cannot change what this pass
+            // computes; the mapping is read-only, so the most a neighbour can pay is a fault that reads the same
+            // bytes back off the same file.
+            if (zb_boot && (!p.cold[l].empty() || !p.cold_ip[l].empty()) && m_.zb_drain_wanted()) {
+                const ColdPool* cpd = (size_t) l < w.cold_pool.size() ? w.cold_pool[(size_t) l].get() : nullptr;
+                long long lo = -1, hi = -1;
+                for (const Pf::Cold& cr : p.cold[l]) {
+                    if (lo < 0 || cr.e < lo) lo = cr.e;
+                    if (cr.e > hi) hi = cr.e;
+                }
+                for (const Pf::ColdIp& ci : p.cold_ip[l]) {
+                    if (lo < 0 || ci.e < lo) lo = ci.e;
+                    if (ci.e > hi) hi = ci.e;
+                }
+                fnx::expert_fill::Span sp[3];
+                if (cpd && hi >= lo && fnx::expert_fill::read_spans(cpd->geo, lo, hi + 1, sp) > 0)
+                    m_.zb_drain_spans(sp, 3);
             }
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });

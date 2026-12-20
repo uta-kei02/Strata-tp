@@ -5,6 +5,9 @@
 #include "swap_epoch.hpp"
 #include "l2_sim_trace.hpp"
 #include "l2_offload.hpp"
+#include "load_trace.hpp"
+#include "zero_boot.hpp"   // FNX_ZERO_BOOT: the warm-up's length, and the promotions it must not spend
+#include "warm_pass.hpp"   // the detached host workers cannot see warming_, but they can see this
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -346,6 +349,10 @@ void Engine::batch_graph_stash(int T) {
 
 void Engine::warm_graphs() {
     const int was = cur_;
+    const double t_warm = fnx::load_ms();
+    // the same span, spelled where the threads that cut cold rows can read it: warming_ above is a member, and the
+    // host MoE workers were detached before they could ever hold an Engine (src/warm_pass.hpp)
+    const fnx::warm_pass::Guard warm_guard;
     warming_ = true;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
@@ -353,9 +360,40 @@ void Engine::warm_graphs() {
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
-    std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
-    prefill(std::vector<int>(1100, tok), tok);
+    const double t_pf = fnx::load_ms();
+    // FNX_ZERO_BOOT: a warm-up this long is a warm-up this expensive, and under a zero boot the cost is not the pass.
+    // It is every expert the pass routes. Each of them still lives in the model's own file, so 1100 tokens would cut
+    // its routed experts out of that file into the cold pools before the first request has asked for any of them --
+    // the pools' bound (FNX_L3_CAP_MIB) spent on a warm-up, and the warm-up's seconds back where they started. What
+    // the pass is actually for is what only a pass opens: the prefill buffers, cuBLAS's plans for these shapes, and a
+    // kernel's first launch. All three happen inside one window of rows, so the length drops to whole windows at or
+    // below the normal warm-up (fnx::seat::warm_tokens, FNX_ZERO_BOOT_WARM_TOKENS default 64 = four MAXT windows).
+    // Off, which is the default, the helper hands back 1100 and these lines read exactly as they always did.
+    const int warm_rows = fnx::seat::warm_tokens(fnx::zero_boot(), (int) env_int("FNX_ZERO_BOOT_WARM_TOKENS", 64), 1100, MAXT);
+    // The same reason reaches what the pass could do with the experts it routes: a zero boot's warm-up plans and moves
+    // nobody, because a first team named here is a first team named before the run has any evidence for one, and each
+    // move is a row cut out of the file plus a copy over a link. The word the plan reads lives on the card so a
+    // captured graph can see it (swap_epoch.hpp), so the warm-up sends it the way a window would and takes it back
+    // afterwards, with the controller's memory of the word (pushed) moved along with it -- leave that saying 1 while
+    // the card holds 0 and the first window of the run believes a word it never sent and promotes nobody at all.
+    // The prompt path does not read the word itself: it builds its tables from the published rows and plans no victim.
+    // It is the decode plan that a warm-up's rows can leave promoted, and that is what this stands between.
+    const bool hold_promote = fnx::zero_boot();
+    auto promote_word = [&](int v) {
+        for (size_t c = 0; c < cb_.size(); ++c) {
+            int* go = m_.cards[c].ec.promote_go;
+            if (!go) continue;   // a card with no slots has no plan to gate, and keeps its null that means "always"
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            ck(cudaMemcpy(go, &v, sizeof v, cudaMemcpyHostToDevice), "warm: the promotion word");
+        }
+        fnx::swap_epoch::ctrl().pushed = v;
+    };
+    if (hold_promote) promote_word(0);
+    std::fprintf(stderr, "fnx: warm: prompt path (%d tokens) ...\n", warm_rows);
+    prefill(std::vector<int>((size_t) warm_rows, tok), tok);
+    if (hold_promote) promote_word(1);
     std::fprintf(stderr, "fnx: warm: prompt path done\n");
+    fnx::load_phase(("warm: the prompt path, " + std::to_string(warm_rows) + " tokens").c_str(), t_pf);
     reset();
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
@@ -363,19 +401,29 @@ void Engine::warm_graphs() {
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
+    const double t_verify = fnx::load_ms();
     const int warm_max_t = (int) env_int("FNX_WARM_MAXT", 4);
     for (int T = 1; T <= warm_max_t; ++T) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
     }
+    fnx::load_phase("warm: the verify windows", t_verify);
+    // Everything after this point used to be dark: the ruler stopped at "the verify windows" and started again at
+    // "all windows ready", so a zero boot's 5,958 ms between those two lines (h_zb1) had no name. Each of the three
+    // groups below captures graphs and answers windows the same way a run does, so each is worth its own line.
+    const double t_after = fnx::load_ms();
     if (mtp_ && env_int("FNX_SPEC_DRAFTS", 3) > 0)
         for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+    fnx::load_phase("warm: the draft layers", t_after);
+    const double t_lanes = fnx::load_ms();
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
+    fnx::load_phase("warm: the one-draft windows per lane count", t_lanes);
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
     if (batch_drafts() != BatchDrafts::off && precap()) {
+        const double t_precap = fnx::load_ms();
         // FNX_PRECAP: every uniform layout (k rows a lane) of the first n lanes, n = 1 .. lanes, kept as graphs: a window of the lanes
         // in order with the same drafts each (or none) then never captures. The mean capture is what the planner is charged
         const auto t0 = std::chrono::steady_clock::now();
@@ -395,7 +443,12 @@ void Engine::warm_graphs() {
         for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
         std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    } else if (batch_drafts() != BatchDrafts::off)
+        fnx::load_phase("warm: the precaptured uniform batched windows", t_precap);
+    } else if (batch_drafts() != BatchDrafts::off) {
+        // No precapture, so every row count from 2 to MAXT gets its first capture here -- the window the dark span
+        // above was hiding. Under FNX_ZERO_BOOT every expert of every one of these windows is a seat the start-up
+        // left empty, so what this costs is what the host MoE workers do about it, not what it computes.
+        const double t_batch = fnx::load_ms();
         for (int T = 2; T <= MAXT; ++T) {
             const int n = std::min((int) lanes.size(), T);
             std::vector<int> counts((size_t) n, T / n);
@@ -403,11 +456,16 @@ void Engine::warm_graphs() {
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+        fnx::load_phase("warm: the batched windows, one capture per row count", t_batch);
+    }
+    const double t_reset = fnx::load_ms();
     for (int i : lanes) {
         use_lane(i);
         reset();
     }
+    fnx::load_phase("warm: the lanes put back", t_reset);
     use_lane(was);
+    fnx::load_phase("warm: all windows ready (total)", t_warm);
     warming_ = false;
 }
 
