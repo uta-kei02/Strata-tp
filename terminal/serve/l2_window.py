@@ -1,9 +1,10 @@
 """serve/l2_window.py - Opt-in: hold one or two banks of the spare card's L2 at a time, not twenty-two
 (FNX_IMG_WINDOW=1).
 
-A foreign core - a picture's UNet and VAE, a CLIP teacher pass - wants room on the card that answers the cold
-experts.  Today it asks for that room in one word (POST /v1/l2/demote, serve/server.py:5785) and the word carries
-ONE estimate of ONE resident block: 2.8 GiB for a synthesis phase is 22.4 banks of 128 MiB, and the engine's demote
+A foreign core - a picture's UNet and VAE, a CLIP teacher pass, an audio model's encoder and decoder - wants
+room on the card that answers the cold experts.  Today it asks for that room in one word (POST /v1/l2/demote,
+serve/server.py:5785) and the word carries ONE estimate of ONE resident block: 2.8 GiB for a synthesis phase is
+22.4 banks of 128 MiB, and the engine's demote
 sends the coldest 22 of them down for as long as the draw stands there (docs/step1_unified_128m_bank_design.md
 1.8).  The LLM keeps answering either way - over L1 plus L3 - but with 22 banks of the tier gone the hit rate that
 survives is not the one the operator measured.
@@ -32,6 +33,26 @@ DEFAULT_WINDOW_BANKS = 2       # banks held while one slice computes (FNX_IMG_WI
 MAX_WINDOW_BANKS = 4           # the most one worker may hold at once (FNX_L2_FOREIGN_MAX_BANKS, design 2.4)
 IMG_TENANT = "img_core"        # the name a picture draw borrows under (serve/images.py)
 CLIP_TENANT = "clip"           # ... and the name a text-encoder pass borrows under
+AUDIO_TENANT = "audio_core"    # ... and the name an audio turn borrows under (serve/audio.py)
+
+# A name is one half of a tenant; the payload class is the other.  The ledger records the name
+# (engine/src/split/src/l2_bank_class.hpp:245-258) while the pick orders the banks by the class
+# (same header :41-49, its names at :94-101), so a worker that calls itself one thing and declares another is
+# exactly the disagreement design 2.1 warns about.  The two are kept side by side, and a name here that is not
+# one of the engine's eight classes is a bug in this file rather than a runtime surprise.
+TENANT_CLASS = {
+    IMG_TENANT: "IMG_CORE_RO",     # a picture's UNet and VAE core (engine :44)
+    CLIP_TENANT: "TEACHER_RO",     # a text-encoder pass over a frozen teacher (engine :43)
+    AUDIO_TENANT: "AUDIO_CORE_RO", # an audio model's encoder and decoder blocks (engine :45)
+}
+
+
+def klass_of(tenant) -> str:
+    """The payload class a tenant name claims, or "" for a name the tier has no column for.
+
+    An empty tenant asks room the way every ask did before C32 - un-named, no ledger entry, no class - and is
+    not a mistake; an unknown *named* tenant is, and the caller sees "" rather than a guessed class."""
+    return TENANT_CLASS.get(str(tenant or ""), "")
 
 MIB = 1024 * 1024
 
@@ -41,7 +62,7 @@ def enabled(env=None) -> bool:
     return env.get("FNX_IMG_WINDOW", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _count(env, name, dflt, floor, ceil) -> int:
+def count(env, name, dflt, floor, ceil) -> int:
     """one of the two bank counts, clamped rather than guessed: a knob that asks for 400 banks is a typo, and the
     ceiling is the whole point of the window, so it is the clamp and not the suggestion."""
     raw = str(env.get(name, "") or "").strip()
@@ -57,13 +78,13 @@ def _count(env, name, dflt, floor, ceil) -> int:
 def window_banks(env=None) -> int:
     """Banks one slice may hold.  FNX_IMG_WINDOW_BANKS, 1..FNX_IMG_WINDOW_MAX, default 2."""
     env = os.environ if env is None else env
-    return _count(env, "FNX_IMG_WINDOW_BANKS", DEFAULT_WINDOW_BANKS, 1, max_banks(env))
+    return count(env, "FNX_IMG_WINDOW_BANKS", DEFAULT_WINDOW_BANKS, 1, max_banks(env))
 
 
 def max_banks(env=None) -> int:
     """The ceiling one worker may hold at once.  FNX_IMG_WINDOW_MAX, 1..64, default 4."""
     env = os.environ if env is None else env
-    return _count(env, "FNX_IMG_WINDOW_MAX", MAX_WINDOW_BANKS, 1, 64)
+    return count(env, "FNX_IMG_WINDOW_MAX", MAX_WINDOW_BANKS, 1, 64)
 
 
 def ceil_div(numerator, denominator) -> int:
