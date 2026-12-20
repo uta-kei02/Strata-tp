@@ -220,7 +220,10 @@ struct EvacEntry {                 // 1 行 1 件、unmap の前に公開（rele
 
 `format_tag` の語彙（未知の値は**読み込み拒否を 1 行で出す**。推測しない）：
 
-`GGUF_ROW` / `SAFETENSORS_TENSOR` / `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE` / `AUDIO_FRAME` / `RESERVED_80..`
+`RAW` / `GGUF_ROW` / `SAFETENSORS_TENSOR` / `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE` / `AUDIO_FRAME`
+
+- as-built（Commit 27 `src/bank128.hpp:58-107`＝tag 辞書 `:58-68`、`tag_name()` `:70-81`、`tag_from_name()` `:87-91`）：上記 7 語が辞書で、`RAW` は「構造を何も主張しない opaque な 1 枚」（行表を空で持つ唯一の形）。大小含めて完全一致のみで、近似名は `TagUnknown` → 拒否。`RESERVED_<数字>` は辞書がまだ取っていない枠として弁別し、拒否文で「typo ではなく未実装の tag 名」であると書く（`tag_reserved_name()` `:102-107`、拒否文は `:1118-1121`）
+- 差分 3 語（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）は `delta_tag()` `:96-98` が真を返し、その場合 `.idx` は `delta{}` を必ず持つ（単独 clean drop 不可。書込み側 `:699-706`、読込み検証側 `:824-842`）
 
 ### 3.2 L4/L5 統一マニフェスト
 
@@ -236,6 +239,17 @@ struct EvacEntry {                 // 1 行 1 件、unmap の前に公開（rele
 
 - 目録の無効化は `header_catalog` の規則をそのまま使う：**`size + mtime` が動いたファイルだけ再読**（`header_catalog.py:13, :399-400, :422`、`build_catalog()` `:387`）。アセット数が増えても stat 1 回/枚で済む
 - 母艦 GGUF も同一マニフェストに「`payload_class = GGUF_ROW`、`tier_hint = nvme`、`resident_default = true`」の 1 エントリとして乗せる。これで**GGUF 直読と分解バンクが同じ目録上の同格になる**
+
+as-built（Commit 28、実装 `engine/src/split/src/tier_catalog.hpp`／検証 `engine/src/split/tools/tier_catalog_test.cpp`）。上記の契約を、語彙を重複させずに `bank128` の上へ乗せた：
+
+- `fnx::tier` は `bank128` の JSON パーサ・knob 検査・`write_atomic` をそのまま使う（`tier_catalog.hpp:44-45`）。tier 語彙も `bank128::tier_hint_known()` に一任（`tier_from_name()` `:66-70`、呼出 `:67`）し、辞書が 2 本になる事故を防ぐ
+- `payload_class` は 2.1 の **L2 テナント辞書そのもの**（`l2_bank_class.hpp:41-115` の 7 種）。`FREE` は「空席」で借り手ではないので宣言を拒否する（`tier_catalog.hpp:288`。要求側は `BankRequest::check()` `:217`）
+- `format_tag` は 3.1 の語彙（`bank128.hpp:58-107`）。**誰の席か（class）と中身の形（tag）は別軸**で、両方が `.idx` の記録と一致しなければリースは出ない（`check_asset()` `:633-666`。model / family / tier / crc も含む）
+- 判別式は **「`idx_knob` が無い＝原本」**。原本は `format_tag == GGUF_ROW` かつ `payload_crc64 == 0` に限る（`:304-312`＝そこから切り出した bank が 1 枚も無い、という意味）。それ以外は `size == 134217728` かつ `idx_knob == path_knob + ".idx"`（`:315-322`。パス規約は `bank128.hpp:947`）
+- アセットは宣言済み tier のノブ配下にしか置けない（`:466`）。同一 `path_knob` を 2 エントリに載せない（`:472`）、`path_knob` は **1 ファイルを名乗る**（`${NAME}` 単体のディレクトリは拒否：`:281`。mtime 失効判定と重複判定が意味を失うため）、`size > 0` と `mtime_ns > 0` も必須（`:296, :300`）
+- 台帳ファイル自身に crc は無い（`:380-381`）。失効は **ledger file の `size + mtime`**（`Catalog::refresh()` `:709-736`）。動いた台帳だけ再読し、1 枚でも読めなければ**台帳は最後の正常値を残す**。戻り値は再読枚数で、`0`（動き無し）と `-1`（壊れた）を区別する
+- 書き込みは `write_manifest()` `:624-627` ＝ `check()` → `bank128::write_atomic()`（`bank128.hpp:919-944` の `.new` + rename）。半書きの台帳は存在しないのと同じ
+- `resident_default` は as-built でも持つ（`:263`）。既定 `false`（外部資産は不常駐）で、母艦 GGUF だけ推奨値として宣言する。実際の常駐判断は L2 側の充填順序（`l2_fill_order.hpp`）が決める
 
 ### 3.3 L5（HDD）導入とホットパス境界条件
 
@@ -266,6 +280,14 @@ struct BankRequest {
 - 実体読み込みは 2 系統を**同じリース・同じ drain 規律**で回す：GGUF 行は `expert_fill::fill_row()`（`l2_banks.cu:351`）、分解済み資産は `.idx` 行表に基づく新リーダー（`pread` 1 発 → `cuMemcpyHtoD`）
 - 呼び出し側は `must_answer` の扱いだけ既存の規則に合わせる：Decode の必須行は `l3_pool::ensure(..., wait=true)`（`l3_pool.hpp:120`）で必ず実体化、非必須（arena refill 等）は従来どおりスキップ
 
+as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字段（`tier_catalog.hpp:205-235`）：`src` / `cls` / `tier_hint` / `need_banks` / `priority` / `must_answer` / `hand_back_pages`。`PayloadClass` は 1 バイトで運ぶため `bankcls` の数値をそのまま使い、`Free` は要求側でも拒否する（`:217`）
+
+- `SourceRef` の kind は 2 種だけ（`:133-137`）：`GGUF_ROWS`（`expert_fill` の `row_geometry()` と同じ行切断。`payload_off` / `payload_bytes` / `dtype` を名乗り、bank も行も持たない）と `BANK128`（`.idx` の行表が教えた `bank_index` / `row_id` を名乗り、1 バンク超の要求は拒否）。**kind を間違えると check が落ちる**（`:172-191`）
+- パスは絶対パスも `..` も許さない `${NAME}` 系のみ（`SourceRef::check()` の shape 検査 `:163-165`、規則は `bank128.hpp:971-993` ＋ `resolve_ref()` `:995-1010`）。解錠は読み手の判断（`resolve()` `:196-201`）で、**未設定ノブは台帳の不正ではなく実行時の拒否**
+- _HOT パスの絶対条件は `route_allows()` の表になった（`:106-127`）。`nvme` は 5 ルート全て可。`hdd` は `catalog` / `split` / `promote` の 3 経路だけ可で、`decode_hot` は常に拒否（拒否文は「先に nvme へ昇格」を名指し：`:116-119`）、`prefill_batch` は `hand_back_pages` を要求する（`:121-124`）
+- 呼び出し側が尋ねる問いは 2 つだけ：`BankRequest::answerable(route, err)`（`:232-234`）と `Catalog::allow(asset, route, hand_back_pages, err)`（`:748-755`）。どちらも**ファイルを 1 回も読まず**に desk テストで全組合せを網羅できる（`tier_catalog_test.cpp` が route × tier × promise を全走査）
+- 未実装（次ステップへ残し）：`.idx` 行表に基づく実リーダー（`pread` 1 発系）と、`fill_row()` 側の `BANK128` 分岐。1b で契約と目録までを置き、実読み込みは 1c のスライディングウィンドウで接続する（**1b ではエンジン実行経路を 1 行も変えない**）
+
 ## 4. L2→L1 汎化（帰化）と OCuLink 差分スワップの予約口
 
 ### 4.1 帰化契約
@@ -291,20 +313,26 @@ struct BankRequest {
 | Step | 内容 | 触る場所 | 既定 | 期待効果 |
 | --- | --- | --- | --- | --- |
 | **1a** | C++ の バンク クラス台帳 ＋ 追い出し順序 ＋ 退避メタブック ＋ 復元バースト | `l2_bank_pick.hpp:92`（比較要素）、`l2_banks.cu`（台帳・demote/promote・refill）、`l2_offload.cu:4262`（静止ゲート） | 全 OFF | 退避を pinned/GGUF 基準にし、promote 復元を行単位 D2H から束ねた H2D へ |
-| **1b** | 128 MiB 分解フォーマット（`.bank128`/`.idx`/`.manifest`）＋ L4/L5 統一カタログ＋`Tier` に HDD | `xmoe_rw/header_catalog.py`、`league.py:38-56`、新規 分解 CLI、エンジン側は `.idx` リーダ | OFF | GGUF 直読（19.32 GiB/pass、`m_zb1:356`）を分解済み L4 資産の 1 発 pread へ置換える土台 |
+| **1b** | 128 MiB 分解フォーマット（`.bank128`/`.idx`/`.manifest`）＋ L4/L5 統一カタログ＋ホットパスの route ゲート | 新規 `engine/src/split/src/bank128.hpp`、`src/tier_catalog.hpp`、`tools/bank128_test.cpp`、`tools/tier_catalog_test.cpp`（`CMakeLists.txt:236` に登録） | OFF | GGUF 直読（19.32 GiB/pass、`m_zb1:356`）を分解済み L4 資産の 1 発 pread へ置換える土台。**1b は契約と目録までで、エンジン実行経路は不変** |
 | **1c** | Illustrious コア／教師（CLIP）の 128 MiB スライディング実行 | `jit_synthesis.py:4115` の 一括 demote → window lease、`images.py:2611` の 4000 MiB 要求 | OFF | 借用ピーク **22.4〜32 バンク → ≤ 4 バンク**（42 枚中 38 枚を母艦に残す） |
 | **1d** | 音声モデル＋L2→L1 汎化接続 | 4.1 の 3・4（`mark_l1_owned()` 上書きリスト、L1 席 書込み） | OFF | Decode 33.5 → 60〜80 tok/s（要実測） |
 
 1a のコミット分割：`1a-i` クラス台帳と `pick_banks()` 順序（クラス OFF で完全互換）／`1a-ii` 退避メタブックと復元バースト（`refill_parked()` に home 別束ねモード）。
 
+**1b の配置方針（ユーザー方針訂正を反映）**：`xmoe_rw` は Strata-TP と同一システムなので独立させない。1b の実装・検証は **Strata の `feat/step1-unified-128m-banks` に一本化**し、`xmoe_rw` は `main @ 2e852d3` を clean に保ったまま読み取り参照だけする（`header_catalog.py:399-400` の stamp 規則と `league.py:38-56` の `Tier` 順序は、HDD 昇格 CLI を書く時点で踏襲すれば足りる）。1b のコミット分割は `1b-i` 分解フォーマット（`bank128.hpp`）／`1b-ii` burst 返却・`L2STATUS` 内訳（Commit 26）／`1b-iii` 統一カタログと route ゲート（`tier_catalog.hpp`）。
 ### Gate A（CPU 机上・`CUDA_VISIBLE_DEVICES=""`）
 
-- 現行テスト全通過（Phase 0 最終 Gate A = 31 件中 30 pass、唯一の fail は GPU 要りの既知 `card_check_test`）＋新規：
+- 現行テスト全通過＋新規。as-built（Commit 28）：`engine/src/split/CMakeLists.txt:230-236` の 35 本を `-Wall -Wextra` でビルド（`warn_total=0`・`build_diag` 合計 0）、34 pass、唯一の fail は GPU 要りの既知 `card_check_test`
   - クラス OFF で `pick_banks()` の key が従来と 1 ビット違わないこと（総当たり）
   - クラス ON の追い出し順序が 2.3 の 4 要素辞書順どおりであること（`-inf` が常に前、`L2_COLD` 高オフセット端、同値 tie-break）
   - 退避メタブックの `absent → evac → home(L3_CHUNK|GGUF_SPAN)` 遷移と unmap 前公開（release/acquire）、generation 取り違え拒否
   - `.idx` 行表の 1 行バイト一致・行の跨ぎ検出・ crc 不一致拒否・未知 `format_tag` 拒否
   - 窓の上限超過時に**絞って受け**、`must_answer=false` は待たない
+
+**Step 1b で追加した 2 テスト（Commit 27 / 28、as-built）**
+
+- `bank128_test`（`tools/bank128_test.cpp`、Commit 27 `b7299b9fe`、`check()` 呼び出し 97 箇所）：`build_bank()` → `verify_bank()` の 128 MiB 往復で行が index の記録どおり 1 バイト違わず着くこと・末尾 padding が 0 であること・行の重なり/超え拒否・crc-64/XZ が published 値に一致・**1 文字の移動を行番号で名指し**・未知 tag（typo と `RESERVED_<数字>` の弁別）・`${NAME}` マスクと再解決・原本の `size + mtime`（秒）が変わった瞬間に index が失効すること
+- `tier_catalog_test`（`tools/tier_catalog_test.cpp`、Commit 28）：マニフェストの `check()` → `dump()` → 再 parse 往復、**台帳の嘘 19 種**（呼び出し 19 件は `tier_catalog_test.cpp:281-382`、`refuses` ラムダ自体は `:269-275`＝tier 外配置・重複 path・原本に idx・cut bank が 128 MiB でない・class に `FREE`・tag 辞書外・size/mtime 欠落・`bank_bytes` 不一致など）と **path 形の不正 7 種**（`kBad` `:393-394` の 6 種 ＋ ディレクトリ単体の `` `:400-405`）の拒否、`utimensat()` の nsec 込み `mtime_ns` 失効と `Catalog::refresh()` の**アトミック性**（1 枚が壊れたら全 entry が最後の正常値を残し、戻り値 `-1`）、route × tier × promise 全組合せ（`hdd` + `decode_hot` は常に拒否）、`write_manifest()` の残骸（`.new`）が残らないこと
 - `build_diag=0`
 
 ### Gate B（出荷バイナリ非侵襲）
