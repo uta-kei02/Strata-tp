@@ -30,11 +30,15 @@ from serve.test_lifecycle import ResidentEngine  # noqa: E402
 
 MIB = 1024 * 1024
 
-# GET /v1/l2/status promises exactly these keys, whether or not the tier can be moved
+# GET /v1/l2/status promises exactly these keys, whether or not the tier can be moved - and whether or not
+# FNX_L2_BANK_CLASS is on.  The three keys that switch added (`bank_cls` / `bank_cls_hot_banks` / `bank_tenants`) are
+# NOT part of this set: src/l2_banks.cu:1346 leaves them off the engine's line while the knob is off, and
+# serve/server.py invents no stand-in for them, so an OFF run (the default) answers exactly these 18 keys - the same
+# 18 keys a production run answers, one byte per byte.  Turning the knob on is what adds them: PROMISED_CLS below.
 PROMISED = ("enabled", "state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active",
             "banks_demoted", "l2_pf_active", "demoted_experts", "freed_vram_bytes", "ram_delta_bytes",
-            "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms", "last_promote_ms", "bank_cls",
-            "bank_cls_hot_banks")
+            "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms", "last_promote_ms")
+PROMISED_CLS = PROMISED + ("bank_cls", "bank_cls_hot_banks")
 
 ACTIVE_LINE = ("L2 ok=1 enabled=1 state=active tier_gpu=0 tier_free_mib=4100 bank_mib=128 banks_total=56 "
                "banks_active=56 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 ram_bytes=0 "
@@ -672,18 +676,22 @@ class TheView(unittest.TestCase):
         raw = StrataEngine._l2_parse(line)
         self.assertEqual(raw["bank_cls"], "FREE:6,L2_COLD:36")
         view = Service._l2_view(raw)
-        self.assertEqual(sorted(view), sorted(PROMISED))
+        self.assertEqual(sorted(view), sorted(PROMISED_CLS))
         self.assertEqual(view["bank_cls"], "FREE:6,L2_COLD:36")
         self.assertEqual(view["bank_cls_hot_banks"], 20)
 
-    def test_a_run_that_never_named_its_banks_reports_the_knob_off(self):
-        # FNX_L2_BANK_CLASS=0 (the default): the engine's line carries no bank_cls at all, so the endpoint answers
-        # "off" instead of inventing a breakdown - and the key set the endpoint promises does not change shape.
+    def test_a_run_that_never_named_its_banks_reports_none_of_the_three_keys(self):
+        # FNX_L2_BANK_CLASS=0 (the default): the engine's line carries none of the three words, and the endpoint
+        # invents nothing for them - no "off", no 0, no empty ledger.  A caller that diffs key sets against an older
+        # build (a production 8010 answer, say) must see no addition at all, which is what the 18-key PROMISED set
+        # holds the view to here.  A caller that wants to know whether the knob is on asks for the key.
         raw = StrataEngine._l2_parse(ACTIVE_LINE)
-        self.assertNotIn("bank_cls", raw)
+        for key in ("bank_cls", "bank_cls_hot_banks", "bank_tenants"):
+            self.assertNotIn(key, raw)
         view = Service._l2_view(raw)
         self.assertEqual(sorted(view), sorted(PROMISED))
-        self.assertEqual(view["bank_cls"], "off")
+        for key in ("bank_cls", "bank_cls_hot_banks", "bank_tenants"):
+            self.assertNotIn(key, view)
 
     def test_the_tenant_ledger_passes_through_and_answers_for_whole_lease(self):
         # FNX_L2_BANK_CLASS=1 with borrowers: whose banks they are travels as one value, the same shape as bank_cls
@@ -695,7 +703,7 @@ class TheView(unittest.TestCase):
         self.assertEqual(raw["bank_tenants"], "img_core:6,clip:2")
         view = Service._l2_view(raw)
         self.assertEqual(view["bank_tenants"], "img_core:6,clip:2")
-        self.assertEqual(sorted(view), sorted(PROMISED + ("bank_tenants",)))
+        self.assertEqual(sorted(view), sorted(PROMISED_CLS + ("bank_tenants",)))
         self.assertEqual(view["bank_cls"], "FREE:6,L2_COLD:36")
 
     def test_a_tier_with_no_borrower_leaves_the_key_out_rather_than_inventing_one(self):
@@ -760,6 +768,23 @@ class Http(unittest.TestCase):
         self.assertEqual((body["banks_total"], body["banks_active"], body["banks_demoted"]), (56, 56, 0))
         self.assertEqual(body["bank_mib"], 128)
         self.assertTrue(body["l2_pf_active"])
+
+    def test_the_endpoint_adds_the_class_keys_only_when_the_line_named_them(self):
+        # The mock engine answers an unclassed line, exactly as a run with FNX_L2_BANK_CLASS off does: over HTTP the
+        # answer is the 18 keys and nothing else, so a key-set diff against a production baseline comes out empty.
+        code, body = self.request("/v1/l2/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(body), sorted(PROMISED))
+        for key in ("bank_cls", "bank_cls_hot_banks", "bank_tenants"):
+            self.assertNotIn(key, body)
+        # Same endpoint, a line that does name its banks: the class keys arrive, and only because the line named them.
+        base = self.engine.l2_status()
+        self.engine.l2_status = lambda timeout=15.0: {**base, "bank_cls": "FREE:6,L2_COLD:36",
+                                                      "bank_cls_hot_banks": 20, "bank_tenants": "img_core:6"}
+        code, body = self.request("/v1/l2/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(body), sorted(PROMISED_CLS + ("bank_tenants",)))
+        self.assertEqual(body["bank_tenants"], "img_core:6")
 
     def test_a_tier_was_banked_only_when_the_engine_says_so(self):
         self.engine.info.pop("l2_banks")                        # FNX_L2_BANK_MIB was left at 0: one allocation

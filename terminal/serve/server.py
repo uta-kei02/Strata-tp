@@ -5684,14 +5684,14 @@ class Service:
         "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
         "freed_vram_bytes": 0, "ram_delta_bytes": 0, "last_demote_ms": 0.0, "last_promote_ms": 0.0,
         "free_mib": 0, "free_slots": 0, "park_rows": 0, "mode": "",
-        # FNX_L2_BANK_CLASS off (the default): the engine's line names no bank, so the endpoint reports the knob
-        # rather than inventing a breakdown.  On, the engine's own "FREE:6,L2_COLD:36" replaces it.
-        "bank_cls": "off",
-        # the same switch's figure of how many banks the model's hot band owns; 0 while the knob is off
-        "bank_cls_hot_banks": 0,
-        # bank_tenants deliberately has no entry here: the engine only prints it with FNX_L2_BANK_CLASS on AND
-        # somebody actually holding banks, and an answer that never got asked gains no key at all.  A caller reads
-        # the key with view.get("bank_tenants", "") -- its absence is the answer "nobody is borrowing right now".
+        # The three keys of FNX_L2_BANK_CLASS (`bank_cls` / `bank_cls_hot_banks` / `bank_tenants`) deliberately have
+        # no entry here at all.  Off (the default) the engine's status line names no bank - src/l2_banks.cu:1346
+        # guards the whole block, so the wire carries none of the three words - and an answer that never got asked
+        # gains no key: the endpoint keeps exactly the key set a build without the feature has, byte for byte the one
+        # a production run answers.  Writing "off" or 0 in this table would be a second way to say "the knob is off"
+        # and would show up as an added key to a caller that diffs key sets.  On, the engine's own "FREE:6,L2_COLD:36",
+        # the figure behind it, and - only while a borrower actually holds banks - "img_core:6,clip:2" are copied in
+        # below from the line.  A caller reads the absence with view.get("bank_tenants", "").
     }
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
@@ -5738,7 +5738,8 @@ class Service:
     @staticmethod
     def _l2_view(raw: dict) -> dict:
         """the engine's line in the shape the endpoints promise: the tier's ordinal spelled out (tier_gpu), the two
-        running totals named in full, and every key present even when the engine's line left it out.
+        running totals named in full, and every key present even when the engine's line left it out - except the
+        three keys FNX_L2_BANK_CLASS added, which appear only while the engine's line names them.
 
         The three seat figures (`free_mib` / `free_slots` / `park_rows`) are the empty-slot ledger of src/l2_banks.hpp:
         mapped arena memory that owns nobody after a promote in "empty" mode, the same rows named the way a policy
@@ -5747,14 +5748,16 @@ class Service:
         the tier refilling itself.  `mode` is the word the engine understood on a move line ("" on a status).
         `bank_cls` is the same lease's banks sorted by what lives on them (src/l2_bank_class.hpp's Tally, the class
         dictionary of docs/step1_unified_128m_bank_design.md 2.1): one value with no spaces, "FREE:6,L2_COLD:36".
-        The engine only prints it with FNX_L2_BANK_CLASS on, so off it stays "off" - a caller can tell a tier with one
-        tenant from a tier that priced its banks and had none of them named.  `bank_cls_hot_banks` rides along as the
-        figure behind that breakdown: how many of the banks sit inside the model's reserved hot band
-        (FNX_L2_HOT_MIB).  Off, it is 0 - the same answer an unpriced tier gives.
+        The engine only prints it with FNX_L2_BANK_CLASS on (src/l2_banks.cu:1346), and off neither this server nor
+        the endpoint invents a stand-in: the key is simply not in the answer.  A caller tells the two apart by asking
+        for the key - absent means the knob is off, and a value means the tier priced its banks (an on tier that has
+        named nothing yet answers "unpriced").  `bank_cls_hot_banks` rides along with the breakdown as the figure
+        behind it: how many of the banks sit inside the model's reserved hot band (FNX_L2_HOT_MIB).
         `bank_tenants` is the one addition of the same switch, and it rides along only while a borrower actually
         holds banks: "img_core:6,clip:2", the banks each named worker (L2DEMOTE tenant=..., src/l2_bank_class.hpp's
         Tenants) took and has not brought back.  Absent is not an error and not a missing figure - it is the answer
-        nobody is borrowing, and it is why the OFF view keeps exactly the keys it has always had."""
+        nobody is borrowing, nor that the knob was never turned on; it is why the OFF view keeps exactly the keys it
+        has always had, and the three of them are added here only because the engine's own line named them first."""
         view = dict(Service.L2_UNAVAILABLE)
         for k in ("state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active", "banks_demoted",
                   "demoted_experts", "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms",
