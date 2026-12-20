@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include "l2_bank_class.hpp"
+
 namespace fnx {
 namespace l2 {
 namespace banks {
@@ -83,6 +85,12 @@ struct Sel {
 //                              be read again. A resident row without such an answer pins its banks in place - that is
 //                              the one thing that keeps a demotion from losing a weight.
 //   all                        the full demotion: every bank that may go, whatever the ask.
+//   cls[b]                     what kind of bytes bank b holds (l2_bank_class.hpp). Null (the default) means the
+//                              tier has one tenant: the coldness key below is the only order, exactly as before.
+//   through[b]                 non-null, and 1 where an outsider's payload has already streamed past bank b. Those
+//                              banks leave before anything still being read (design 2.3, element 1).
+//   max_foreign                how many banks a borrower (a teacher, a picture core, a distilled pass) may hold for
+//                              one lease. -1 (the default) sets no ceiling at all.
 //
 // The ask is a stopping point, not a constraint on the choice: banks are taken strictly coldest-first until
 // freed + headroom reaches it, so a partial demotion never pays for a warm row it did not need. An ask of 0 means
@@ -91,7 +99,8 @@ struct Sel {
 // expert that straddles two banks leaves its other bank holding unread bytes behind - room, not a hazard.
 inline Sel pick_banks(const std::vector<Bank>& banks, const std::vector<size_t>& exp_off, const std::vector<size_t>& exp_bytes,
                       const std::vector<double>& cold, const std::vector<char>& droppable, size_t want_bytes,
-                      size_t headroom_bytes, bool all) {
+                      size_t headroom_bytes, bool all, const unsigned char* cls = nullptr,
+                      const unsigned char* through = nullptr, int max_foreign = -1) {
     Sel s;
     const size_t nexp = exp_off.size();
     const double never = -std::numeric_limits<double>::infinity();
@@ -115,17 +124,38 @@ inline Sel pick_banks(const std::vector<Bank>& banks, const std::vector<size_t>&
     std::vector<int> order(banks.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        if (key[(size_t) a] != key[(size_t) b]) return key[(size_t) a] > key[(size_t) b];
-        return a < b;   // equal coldness: the lower address first, so two calls of the same ask decide the same way
+        if (!cls) {
+            if (key[(size_t) a] != key[(size_t) b]) return key[(size_t) a] > key[(size_t) b];
+            return a < b;   // equal coldness: the lower address first, so two calls decide the same way
+        }
+        // A classed pick orders by what lives in a bank, not by where it sits: spent external bytes first, then the
+        // class dictionary, then the higher bank id (a zero boot lays its hottest rows down at offset 0, so the tail
+        // of the arena is the part a borrower should get). The "no answer for a row" rule below still outranks all
+        // of this: it is a refusal, not an order, and it is checked in the walk rather than here.
+        const int ga = bankcls::through_gate(cls[(size_t) a], through && through[(size_t) a]);
+        const int gb = bankcls::through_gate(cls[(size_t) b], through && through[(size_t) b]);
+        if (ga != gb) return ga < gb;
+        const int ra = bankcls::evict_rank(cls[(size_t) a]), rb = bankcls::evict_rank(cls[(size_t) b]);
+        if (ra != rb) return ra < rb;
+        return a > b;
     });
 
     std::vector<char> taken(banks.size(), 0), gone(nexp, 0);
+    bankcls::ForeignBudget room = bankcls::budget(max_foreign);
     for (int id : order) {
         const Bank& b = banks[(size_t) id];
         if (!b.resident) continue;                       // already handed back; it cannot free a second time
         if (key[(size_t) id] == never) continue;         // a row this call will not drop lives across it
+        if (cls) {
+            // The model's hot band leaves only to a caller that asked for the whole arena, and an outsider's budget
+            // stops at max_foreign banks. Neither one quits: the model's own overflow rows are still behind them, so
+            // an outsider that cannot get its full ask still gets a narrower window instead of nothing.
+            if (cls[(size_t) id] == bankcls::L2Hot && !all) continue;
+            if (!room.may_take(cls[(size_t) id])) continue;
+        }
         if (!all && (!want_bytes || headroom_bytes + s.freed_bytes >= want_bytes)) break;
         s.banks.push_back(id);
+        if (cls) room.take(cls[(size_t) id]);
         s.freed_bytes += b.bytes;
         taken[(size_t) id] = 1;
         for (int e : cross[(size_t) id])

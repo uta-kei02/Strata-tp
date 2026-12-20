@@ -21,8 +21,13 @@ Phase 0 までの実測地点（`out/logs/boottrace/m_zb0` / `m_zb1`、同一バ
 - 起動 27.5 s（`m_zb1/strata-tp.log:146`）、`l2: banks: reserve` 計 **8.1 ms**（`m_zb1:73`）
 - L2 アリーナ **5.25 GiB = 128 MiB x 42 バンク**（`m_zb1:79`、空き 9.55 / 予約 2.00 / cap 7.55、slots 1160 MiB x2）
 - 実測帯域：**pageable probe 15.06 GB/s / D2H 42.41 GB/s**（`m_zb1:79`）。H2D pinned は同起動で experts 0 のため 0.00 表記 → **要実測**
-- 背景充填：L1 24,460 席で満杯（`m_zb1:342`）、L2 は 2,624 席 / 5.19 GiB で **空きバンク 0**（`m_zb1:263`）、以後 promote を待つ（`m_zb1:265`）
+- 背景充填：L1 24,460 席で満杯（`m_zb1:342`）、L2 は 2,624 席 / 5.19 GiB（5.25 GiB 中）で **空きバンク 0**（`m_zb1:263`）、以後 promote を待つ（`m_zb1:265`）。以後の pass では 2,656 席が resident（`m_zb1:359`）
+  - **是正（ユーザー指摘）:** この「空きバンク 0」は L2 枯渇ではなく **アリーナが満席に着席した正常状態**（5.19 / 5.25 GiB を埋め切ったという表示）であり、被害の増幅要因ではない
 - Decode：通常起動 80.1 tok/s（`m_zb0:159`）に対しゼロブート充填後 33.5 tok/s（`m_zb1:364`）。`CPU Hybrid TP` は 32,768 行/card を今もファイル直読（`m_zb1:362-363`）、`l2pf` は 19.32 GiB/pass（`m_zb1:356`）
+  - **是正（ユーザー指摘・実ログで裏付け）:** 低下の要因は L2 枯渇ではなく **スワップを踏んだ状態での常時 `drain`** ＝ L3 ミスの NVMe 再読込。ユーザー外部計測で `VmSwap 4.72 GiB`。
+    ログ側の根拠は `m_zb1:355` = `l3: cold expert rows cut out of the file 17176.6 ms in 27498 call(s), 27.32 GiB`、直後の pass では `m_zb1:370` = `5304.0 ms in 1330 call(s), 1.34 GiB` と call 数が 1/20 へ落ちる。
+    drain 自体は `m_zb1:214-359` で 33 回発火し 512.0 GiB を返却（各末尾が `this process has its own pages out on swap (FNX_ZB_SWAP_FLOOR_MIB)`）。`VmSwap` の数値は strata-tp.log に出ないため、
+    ログから確定できるのは発火回数と L3 再読込の秒数 / MiB まで（GiB 数は **要実測**）
 
 → Step 1 の存在理由はこの残ギャップ（L2 が満杯なのにファイル直読が消えない）である。
 
@@ -97,7 +102,7 @@ Phase 0 までの実測地点（`out/logs/boottrace/m_zb0` / `m_zb1`、同一バ
    - `jit_synthesis.py:4115` `plan_bg_room_mib()`：`target = estimated * factor + margin`（`BG_ROOM_CAP_RATIO = 0.90` `:4043`、`BG_ROOM_SAFETY_CEIL = 4.0` `:4047` → `:4169`）、`sheet = bank_mib`（`:4188`）、**`k_demote = ceil(shortfall / sheet)`**（`:4207-4208`）、`k_park` / `k_clean` 分割は RAM floor（`:4058` → `:4193`）と pinned floor（`:4194-4196`）で決める（`:4214-4219`）。上限 `BG_STRAND_CAP_DEFAULT_MIB = 3200.0`（`:4053` → `:4197`）＝ **25 バンク**
    - 要求は 1 発：`jit_synthesis.py:8568` `llm_client.l2_demote(base, target_free_mib=…, all=False)` → `llm_client.py:512`（`L2_DEMOTE_PATH = "/v1/l2/demote"` `:477`）→ エンジン `l2_banks.cu:1231` が **最も冷たい N バンクを 1 リースで一括**退避
 3. **スライディングウィンドウが存在しない**：エンジンの unmap 単位はバンク 1 枚だが、「この 2 枚だけ、この計算の間だけ、終わったら戻す」という API がない。よって借用中は 22〜32 枚が丸ごと消える
-4. **受け皿が満杯であることが被害を増幅**：`m_zb1:263` で L2 アリーナは 0 free bank。よって外部の 2.8 GiB 要求は 42 枚中 22 枚＝**L2 エキスパートアリーナの 52%** を母艦行ごと奪い、promote `mode=empty`（`server.py:8203`）後は `refill_parked()`（`l2_banks.cu:1908`）で L3/GGUF から埋め直しになる（PCIe 再転送コスト＝**要実測**）
+ 4. **「0 free bank」は満席の表示であり、被害の増幅要因ではない（是正）**：`m_zb1:263` の空き 0 は 5.19 / 5.25 GiB を埋め切った正常状態（§0 の是正参照）。しかも `m_zb1` には `l2_demote` の形跡がなく、`l2: banks:` は reserve 6 行（`m_zb1:69-73`）のみ＝**この run で demote は一度も起きていない**。したがって「42 枚中 22 枚を奪う」は `jit_synthesis.py:128` の 2.8 GiB ÷ 128 MiB から出る**要求算術の推導値**で、実測ではない（実借用枚数・実占用秒数は **要実測**）。奪い返しが起きる場合の埋め直し経路は promote `mode=empty`（`server.py:8203`）後の `refill_parked()`（`l2_banks.cu:1908`）で、その PCIe 再転送コストも **要実測**
 
 ## 2. 統一 128 MiB バンク・マネージャ設計
 
@@ -185,6 +190,8 @@ struct EvacEntry {                 // 1 行 1 件、unmap の前に公開（rele
 ### 2.6 新規ノブ（すべて既定 OFF）
 
 `FNX_L2_BANK_CLASS=0`（総スイッチ）、`FNX_L2_WINDOW_BANKS=2`、`FNX_L2_FOREIGN_MAX_BANKS=4`、`FNX_L2_BOOK=0`、`FNX_L2_PARK_PAGEABLE=1`。OFF 時は `pick_banks()` にクラス行列を渡さない分岐を通し、**API・ログ・テーブル NULL 集合・ドライバ呼び出し順は現行と完全一致**を Gate A/B で確認する。
+
+- 1a-i 実装時点の反映：HOT 帯の境界は `FNX_L2_BANK_HOT_MIB`（既定 0＝HOT 帯を作らない）で受け、`l2_banks.cu` の割当側が resident 行のバンク跨ぎから埋める。`pick_banks()` の `through[]`（通過済みフラグ）は **1a では常に 0 を渡す**＝通過判定の実供給は 1c のスライディングウィンドウ側で行う。`cls[]` / `through[]` / `max_foreign` は既定引数で、OFF 時は `nullptr` / `nullptr` / `-1` を渡すため比較器も walk も従来コードそのものを通る（Gate B 差分 0 行で確認済み）
 
 ## 3. モデル分解フォーマットと L4/L5 混在カタログ
 
@@ -299,10 +306,16 @@ struct BankRequest {
 
 ### Gate C（dev 8002 実測）
 
-- `FNX_ZERO_BOOT=0` は従来動作そのまま（起動・生成一致）、`=1` は起動 ≤ 30 s を維持（現在 27.5 s、`m_zb1:146`）
-- 蒸留／画像ターン中の **free bank 推移**（`GET /v1/l2/status`、`server.py:5745`）：ピーク借用 ≤ 4 バンク、ターン終了後に 42 バンクへ復旧
-- `det` / `pf10k` / `dec_after_idle` の tok/s と `l2pf` GiB/pass（基準 `m_zb1:356` = 19.32 GiB、`m_zb1:364` = 33.5 tok/s）
-- `VmSwap ≈ 0`、`majflt` 非爆増、Xid 0
+**Step 1a の基準（ユーザー確定版に更新）**
+
+- 通常起動（`FNX_ZERO_BOOT=0`、80.1 tok/s 帯 `m_zb0:159`）での `demote` → `promote` / `refill_parked()` 復元時間の短縮と L2 ヒット復帰（`CPU Hybrid TP` のファイル直読行数が減ること）
+- 既定 OFF（`FNX_L2_BANK_CLASS=0` / `FNX_L2_BOOK=0`）時の**完全無劣化**：起動秒数・`temperature=0` 生成一致・`L2STATUS` 出力・`cuobjdump` が現行と同一
+- `FNX_ZERO_BOOT=1` は起動 ≤ 30 s を維持（現在 27.5 s、`m_zb1:146`）、`VmSwap ≈ 0`、`majflt` 非爆増、Xid 0
+
+**Step 1c の基準（1a では実証しない）**
+
+- 蒸留／画像ターン中の free bank ピーク借用 ≤ 4 バンクとターン終了後の 42 バンク復旧（`GET /v1/l2/status`、`server.py:5745`）。`m_zb1` では demote が一度も起きていないため（§1.8-4）、4 枚上限の実証はスライディングウィンドウが実際に動く 1c 以降の専用 run に分ける
+- 補助観測：`det` / `pf10k` / `dec_after_idle` の tok/s と `l2pf` GiB/pass（基準 `m_zb1:356` = 19.32 GiB、`m_zb1:364` = 33.5 tok/s ＝ `VmSwap` 起因の常時 drain 下での値）
 
 ## 6. 未確定・要実測一覧
 

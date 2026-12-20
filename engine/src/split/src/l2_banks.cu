@@ -22,6 +22,7 @@
 #include "expert_fill.hpp"
 #include "gguf.hpp"
 #include "l2_bank_pick.hpp"
+#include "l2_bank_class.hpp"
 #include "l2_dec.hpp"
 #include "l2_offload.hpp"
 #include "l2_pf.hpp"
@@ -1354,6 +1355,38 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
                " MiB against a floor of " + std::to_string(ram_floor_mib()) + " MiB";
     };
 
+    // FNX_L2_BANK_CLASS: give every bank a name, so the room a classed demote takes back is chosen by what lives
+    // there (design docs/step1_unified_128m_bank_design.md 2.2 / 2.3) instead of by whatever sits highest in the
+    // arena. Off (the default) hands the pick a null class row: none of this is consulted, and the comparator that
+    // has always run is the comparator that runs.
+    const bool use_cls = bankcls::class_on();
+    std::vector<unsigned char> cls, through;
+    if (use_cls) {
+        std::vector<unsigned char> crossed(s.banks.size(), 0);
+        for (size_t i = 0; i < nidx; ++i) {
+            if (!exp_bytes[i]) continue;
+            for (int b : banks_of(s.banks, exp_off[i], exp_bytes[i])) crossed[(size_t) b] = 1;
+        }
+        // Step 1c is where an outsider gets to declare a bank as its own. Until then nothing is declared: a bank no
+        // model row stands on is an empty seat, and every bank a model row stands on carries the model's own class.
+        const long long hot = bankcls::hot_mib();
+        size_t hot_banks = 0;
+        if (hot > 0 && s.bank_bytes) hot_banks = (size_t) ((unsigned long long) hot * MIB / s.bank_bytes);
+        cls.assign(s.banks.size(), (unsigned char) bankcls::Free);
+        bankcls::assign(cls.data(), cls.size(), crossed.data(), nullptr, hot_banks);
+        through.assign(s.banks.size(), 0);   // nothing has streamed past yet: the payload route (1c) will say so
+        size_t seats = 0, hot_seats = 0, model_rows = 0;
+        for (size_t b = 0; b < cls.size(); ++b) {
+            if (cls[b] == bankcls::Free) ++seats;
+            else if (cls[b] == bankcls::L2Hot) ++hot_seats;
+            else if (cls[b] == bankcls::L2Cold) ++model_rows;
+        }
+        std::fprintf(stderr, "fnx: l2: banks class: %zu banks of %llu MiB, %zu empty seats first, %zu hot-band banks "
+                             "held for %lld MiB, %zu overflow banks, one lease may take %d foreign banks, ask %lld MiB\n",
+                     cls.size(), (unsigned long long) (s.bank_bytes / MIB), seats, hot_seats, hot, model_rows,
+                     bankcls::foreign_max_banks(), ask);
+    }
+
     const long long floor_mib = ram_floor_mib();
     const long long avail = mem_available_mib();
     const size_t tail = table_tail_bytes(m);
@@ -1389,7 +1422,9 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
                 const long long ask_try = ask > (long long) guard * s.bank_bytes / (long long) MIB ? ask - (long long) guard * s.bank_bytes / (long long) MIB : 0;
                 const size_t w = all ? 0 : (size_t) (free_before + ask_try) * MIB;
                 if (!all && !w) break;
-                const Sel sel = pick_banks(s.banks, exp_off, exp_bytes, cold, droppable, w, (size_t) free_before * MIB + head, all);
+                const Sel sel = pick_banks(s.banks, exp_off, exp_bytes, cold, droppable, w, (size_t) free_before * MIB + head,
+                                           all, use_cls ? cls.data() : nullptr, use_cls ? through.data() : nullptr,
+                                           use_cls ? bankcls::foreign_max_banks() : -1);
                 // no bank to take: the streamed slots alone can still be the answer, and shrinking the ask will not
                 // make a pinned bank let go, so that one is evaluated here and the walk stops either way.
                 if (sel.banks.empty() && !use_pf) break;
