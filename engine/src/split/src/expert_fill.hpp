@@ -31,6 +31,34 @@
 namespace fnx {
 namespace expert_fill {
 
+// One row a bank of cut bytes already holds, said the way that bank's index describes it (src/bank128.hpp is the
+// only reader this build ships). A bank row carries no mapping and no slicing arithmetic: the split tool worked the
+// geometry out when it cut the row, wrote the bytes down end to end, and wrote their length beside them. `bytes` is
+// therefore the one figure that proves the bank and this card agree about the model -- a bank cut with another card's
+// FF slice holds rows of another length, and reading one as this row is a wrong weight, not an error.
+//
+// `dtype` and `quant` are names, compared and never interpreted, exactly like TensorFacts::type above. A bank may
+// leave them blank (a RAW bank has to); an empty name comes back as null, so a caller that asked for a name and got
+// null knows the bank cannot vouch for it.
+struct BankRow {
+    long long row_id = -1;
+    std::size_t bytes = 0;
+    const char* dtype = nullptr;
+    const char* quant = nullptr;
+    unsigned long long crc64 = 0;
+};
+
+// A source of already-cut rows, said as a handle and two functions: one that names a row, one that reads it. This
+// header stays free of the bank format and the bank format stays free of the row geometry, while fill_row() can
+// answer from either -- which is what lets an Illustrious core's rows and a distilled model's rows travel on the same
+// path as the trunk's own GGUF rows without a third copy of the arithmetic. The caller owns the handle for as long as
+// a geometry points at it; a Reader must outlive the RowGeo that carries it.
+struct Bank {
+    const void* handle = nullptr;
+    bool (*look)(const void* handle, long long row_id, BankRow& out) = nullptr;
+    bool (*pread_row)(const void* handle, long long row_id, char* dst, const BankRow& row) = nullptr;
+};
+
 // What one (card, layer) can answer from one file: the three tensors' mappings, and the arithmetic that slices them
 // the way the loader sliced them. Worked out once per (card, layer); fill_row() then answers any expert of it.
 struct RowGeo {
@@ -54,6 +82,17 @@ struct RowGeo {
     const uint8_t* g_end = nullptr;
     const uint8_t* u_end = nullptr;
     const uint8_t* d_end = nullptr;
+    // rows a bank already cut answer instead of the three mappings. Null -- the default, and what every caller that
+    // reads the model's own file leaves it -- keeps every read below exactly as it was. A bank geometry carries no
+    // mapping pointers at all: g / u / d are null and only gs + ds, the row's length, still mean anything.
+    //
+    // bank_dtype / bank_quant, when a caller names them, are the names the bank's rows have to carry. They are the
+    // only check here that can tell one model's cut from another's when the row lengths happen to match, so a run
+    // that knows its tensor type should say so: a bank of the neighbouring model's rows is then a refusal rather
+    // than a plausible expert whose weights came from somewhere else.
+    const Bank* bank = nullptr;
+    const char* bank_dtype = nullptr;
+    const char* bank_quant = nullptr;
     bool ok = false;
 };
 
@@ -137,10 +176,30 @@ inline bool row_geometry(const GeoIn& in, RowGeo& out, const char** why = nullpt
     return true;
 }
 
+// expert `e` out of a bank and into dst, which must hold gs + ds bytes. The bank's own answer for that row has to
+// name the same row id and the same length this geometry would cut; a bank that answers with a different length is a
+// different slicing (another card's FF slice, or another model), and its bytes are refused rather than trimmed or
+// padded to fit. The names, if this run asked for any, are compared the same way.
+//
+// What lands in dst when this refuses is whatever pread_row() left there -- it is not cleared, and neither is
+// fill_row()'s mapping path cleared on a refusal, so a caller that reuses a buffer keeps the bytes it had.
+inline bool fill_row_from_bank(const Bank& bank, const RowGeo& fg, long long e, char* dst) {
+    if (!bank.handle || !bank.look || !bank.pread_row || !dst) return false;
+    if (!fg.ok || !fg.half || !fg.rb_dn || !fg.n_out || e < 0 || e >= fg.nexp) return false;
+    BankRow br;
+    if (!bank.look(bank.handle, e, br)) return false;
+    if (br.row_id != e || br.bytes != fg.gs + fg.ds) return false;
+    if (fg.bank_dtype && (!br.dtype || std::strcmp(br.dtype, fg.bank_dtype) != 0)) return false;
+    if (fg.bank_quant && (!br.quant || std::strcmp(br.quant, fg.bank_quant) != 0)) return false;
+    return bank.pread_row(bank.handle, e, dst, br);
+}
+
 // expert `e` into dst, which must hold gs + ds bytes. False, and dst untouched, when this row is not answerable: the
 // geometry was refused, the expert is one the tensors do not have, or a byte the copies would read lies outside a
 // mapping. The bytes it does write are the bytes the loader's own slicing would have written for the same expert.
 inline bool fill_row(const RowGeo& fg, long long e, char* dst) {
+    // a bank answers instead of the mapping, and asked for first: a bank geometry has no mappings to range-check
+    if (fg.bank) return fill_row_from_bank(*fg.bank, fg, e, dst);
     if (!fg.ok || !dst || !fg.half || !fg.rb_dn || !fg.n_out || e < 0 || e >= fg.nexp) return false;
     if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return false;
     const std::size_t off_gu = (std::size_t) e * fg.src_mat_gu + fg.row_off;
@@ -182,6 +241,10 @@ struct Span {
 
 inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3]) {
     if (!out || !fg.ok || !fg.half || !fg.rb_dn || !fg.n_out) return 0;
+    // a bank's rows live in a file of their own, not in the model's mapping: there is nothing here whose pages could
+    // be handed back, so a caller that streams bank rows asks for spans and gets none. Said out loud, because the
+    // null mapping pointers would answer the same thing and read like a broken geometry.
+    if (fg.bank) return 0;
     if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return 0;
     if (e0 < 0 || e1 <= e0 || e1 > fg.nexp) return 0;
     // gate | up: one slice per expert, at the same offset inside each expert's matrix

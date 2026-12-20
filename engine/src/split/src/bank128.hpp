@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include "l2_bank_class.hpp"
+#include "expert_fill.hpp"
 
 namespace fnx {
 namespace bank128 {
@@ -1178,6 +1179,279 @@ inline bool write_idx(const std::string& path, const Idx& in, std::string& err) 
     return write_atomic(path, copy.text() + "\n", err);
 }
 
+// ------------------------------------------------------------------ reading a row back out of a bank
+// The point of the row table is that a reader can answer one expert without touching the rest of the model: one
+// pread at the recorded offset, the recorded length, and the row is in the caller's buffer. That is the contract the
+// tier leans on -- a lease holds a bank for the few rows a pass needs, not for the asset -- and it is why a row may
+// not cross a bank boundary (3.1): a row that had to be stitched from two files would need a second lease, and a
+// second lease is a second thing that can be dropped underneath it.
+//
+// Nothing here maps the bank into memory. A mapped bank is resident whether the pass wants it or not, and on a host
+// whose ceiling is the point (56 GiB with a 27.5 GiB embedding table in it) the whole reason a bank exists is that
+// its bytes can be asked for and handed straight back.
+
+// The row table is written in row order and holds each id once -- check() refuses a repeat and a step back -- so a
+// binary search answers it and a reader needs no map of its own. Null for a row this bank does not hold, which is a
+// refusal the caller can see, not a row of zeros.
+inline const Row* row_at(const Idx& idx, long long row_id) {
+    const std::vector<Row>& rs = idx.rows;
+    std::size_t lo = 0, hi = rs.size();
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (rs[mid].row_id == row_id) return &rs[mid];
+        if (rs[mid].row_id < row_id) lo = mid + 1;
+        else hi = mid;
+    }
+    return nullptr;
+}
+
+// One open bank, and the index that says what is inside it.
+//
+// Open is where the cheap proofs are made: the index's own check value (so a hand-edited row table is caught before
+// its offsets are trusted), and the bank's size (so a truncated download is not read as a bank with a short tail).
+// The per-row check value is proved on the way out, unless the caller turns that off -- see verify_rows().
+//
+// A Reader is a lease, not a value: it holds a descriptor, it cannot be copied, and it closes itself. A RowGeo that
+// points at source() must therefore not outlive it.
+class Reader {
+public:
+    Reader() = default;
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+    ~Reader() { close(); }
+
+    // Open a bank for reading. A bank cut out of the model's own file is only as good as that file still being the
+    // one it was cut from, and a caller that can be wrong about that -- a bank on a mount an operator rotates -- asks
+    // for check_src, which refuses an open whose source has moved. A caller that leaves it off has decided the bank
+    // is its own copy of the truth (a distilled asset nobody re-cuts), and pays nothing on open for that decision.
+    bool open(const std::string& bank_path, std::string& err, bool check_src = false) {
+        close();
+        err.clear();
+        const std::string ip = idx_path(bank_path);
+        Idx made;
+        if (!load_idx(ip, made, err)) return false;
+        Stamp istamp;
+        if (!stamp_of(ip, istamp, err)) return false;
+        const int fd = ::open(bank_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            err = "cannot open " + bank_path + " to read rows out of it";
+            return false;
+        }
+        struct stat bs;
+        if (::fstat(fd, &bs) != 0 || !S_ISREG(bs.st_mode)) {
+            err = bank_path + " is not a regular file";
+            ::close(fd);
+            return false;
+        }
+        if ((unsigned long long) bs.st_size != BANK_BYTES) {
+            err = bank_path + " is " + std::to_string(bs.st_size) + " bytes, and a bank is " +
+                  std::to_string(BANK_BYTES);
+            ::close(fd);
+            return false;
+        }
+        if (check_src) {
+            bool same = false;
+            if (!source_unchanged(made.source, same, err)) {
+                ::close(fd);
+                return false;
+            }
+            if (!same) {
+                err = bank_path + " was cut from " + made.source.path_knob + ", which has moved since it was cut";
+                ::close(fd);
+                return false;
+            }
+        }
+        path_ = bank_path;
+        idx_ = std::move(made);
+        idx_size_ = istamp.size;
+        idx_mtime_ = istamp.mtime;
+        stamp_source_ = check_src;
+        fd_ = fd;
+        return true;
+    }
+
+    void close() {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+        path_.clear();
+        idx_ = Idx{};
+        idx_size_ = 0;
+        idx_mtime_ = 0;
+        stamp_source_ = false;
+    }
+
+    bool is_open() const { return fd_ >= 0; }
+    const std::string& path() const { return path_; }
+    const Idx& index() const { return idx_; }
+
+    // Should every row read out of this bank be checked against the value the index recorded for it? On by default,
+    // and off is a decision the caller states: a caller that has just built the bank, or that wraps the read in an
+    // outer check of its own, does not want a second pass over the bytes. A mismatch refuses the row and says which
+    // row and both values, and the bytes stay in the caller's buffer -- the audit pass is what the tier needs to
+    // trust a bank, and the bytes are what the model needs to run, and one printed line says both.
+    void verify_rows(bool on) { crc_ = on; }
+
+    // One row, in one pread (and the short reads a busy drive answers with, chased). `cap` is what dst holds: a row
+    // that does not fit is a refusal rather than a truncation, because every caller's buffer is sized from the row
+    // length it has already agreed with the index. `got` is the bytes read, and it is zero on every refusal that
+    // could not complete.
+    bool read_row(long long row_id, char* dst, std::size_t cap, std::size_t& got, std::string& err) const {
+        got = 0;
+        err.clear();
+        if (!is_open()) {
+            err = path_.empty() ? "no bank is open to read a row out of" : path_ + " is closed";
+            return false;
+        }
+        if (!dst || !cap) {
+            err = "a row of " + path_ + " was asked for with no room to put it";
+            return false;
+        }
+        const Row* r = row_at(idx_, row_id);
+        if (!r) {
+            err = idx_path(path_) + " holds no row " + std::to_string(row_id);
+            return false;
+        }
+        if (r->bytes > cap) {
+            err = "row " + std::to_string(row_id) + " of " + path_ + " is " + std::to_string(r->bytes) +
+                  " bytes and the buffer holds " + std::to_string(cap);
+            return false;
+        }
+        std::size_t at = 0;
+        while (at < r->bytes) {
+            const ssize_t n = ::pread(fd_, dst + at, r->bytes - at, (off_t) (r->off_in_bank + at));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                err = "cannot read " + path_ + " at byte " + std::to_string(r->off_in_bank + at);
+                return false;
+            }
+            if (n == 0) {
+                err = path_ + " ran out at byte " + std::to_string(r->off_in_bank + at);
+                return false;
+            }
+            at += (std::size_t) n;
+        }
+        got = at;
+        if (crc_) {
+            const unsigned long long seen = crc64_xz(dst, at);
+            if (seen != r->crc64) {
+                err = path_ + " reads row " + std::to_string(row_id) + " as " + j_hex(seen) +
+                      " and its index recorded " + j_hex(r->crc64);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The same row into a buffer the reader sizes. dst is left alone unless the row came back whole and checked.
+    bool read_row(long long row_id, std::vector<unsigned char>& dst, std::string& err) const {
+        const Row* r = row_at(idx_, row_id);
+        if (!r) {
+            err = is_open() ? idx_path(path_) + " holds no row " + std::to_string(row_id)
+                            : "no bank is open to read a row out of";
+            return false;
+        }
+        std::vector<unsigned char> hold(r->bytes);
+        std::size_t got = 0;
+        if (!read_row(row_id, (char*) hold.data(), r->bytes, got, err)) return false;
+        dst.swap(hold);
+        return true;
+    }
+
+    // Is the open bank still the bank this lease was granted for? Three things can move under a lease: the bank file
+    // (its size), the index's text, and -- only for a reader armed for it -- the source the bank was cut from. The
+    // bank's size and the index's stamp are two stats; the index's text is read again only when its stamp moved, and
+    // then the three figures that say what is inside (bank_index, model_id and the payload check value) decide
+    // whether the lease continues. A re-cut of the same bank under the same name continues; a bank that turned into
+    // somebody else's asset is a new lease, and the caller has to decide what to do with the rows it already read.
+    bool fresh(bool& same, std::string& err) {
+        same = false;
+        err.clear();
+        if (!is_open()) {
+            err = "no bank is open to ask whether it is still the same one";
+            return false;
+        }
+        struct stat bs;
+        if (::fstat(fd_, &bs) != 0 || (unsigned long long) bs.st_size != BANK_BYTES) {
+            err = path_ + " is no longer one bank of " + std::to_string(BANK_BYTES) + " bytes";
+            return false;
+        }
+        const std::string ip = idx_path(path_);
+        if (stamp_source_) {
+            bool same_src = false;
+            if (!source_unchanged(idx_.source, same_src, err)) return false;
+            if (!same_src) {
+                err = path_ + " was cut from " + idx_.source.path_knob + ", which has moved since it was cut";
+                return false;
+            }
+        }
+        Stamp now;
+        if (!stamp_of(ip, now, err)) return false;
+        if (now.size == idx_size_ && now.mtime == idx_mtime_) {
+            same = true;
+            return true;
+        }
+        Idx again;
+        if (!load_idx(ip, again, err)) return false;
+        if (again.bank_index != idx_.bank_index || again.model_id != idx_.model_id ||
+            again.payload_crc64 != idx_.payload_crc64) {
+            err = ip + " now describes bank " + std::to_string(again.bank_index) + " of " + again.model_id +
+                  ", and this lease was granted for bank " + std::to_string(idx_.bank_index) + " of " +
+                  idx_.model_id;
+            return false;
+        }
+        idx_ = std::move(again);
+        idx_size_ = now.size;
+        idx_mtime_ = now.mtime;
+        same = true;
+        return true;
+    }
+
+    // The bank as a source of rows for fill_row(): put this in RowGeo::bank and an expert of this bank answers
+    // wherever a mapping of the model's own file used to, with the row's length the only arithmetic left.
+    const expert_fill::Bank* source() const { return &src_; }
+
+private:
+    static bool look_at(const void* handle, long long row_id, expert_fill::BankRow& out) {
+        const Reader* self = (const Reader*) handle;
+        if (!self) return false;
+        const Row* r = row_at(self->idx_, row_id);
+        if (!r) return false;
+        out.row_id = r->row_id;
+        out.bytes = r->bytes;
+        out.dtype = r->dtype.empty() ? nullptr : r->dtype.c_str();
+        out.quant = r->quant.empty() ? nullptr : r->quant.c_str();
+        out.crc64 = r->crc64;
+        return true;
+    }
+
+    static bool pread_one(const void* handle, long long row_id, char* dst, const expert_fill::BankRow& row) {
+        const Reader* self = (const Reader*) handle;
+        if (!self) return false;
+        std::size_t got = 0;
+        std::string err;
+        if (!self->read_row(row_id, dst, row.bytes, got, err)) return false;
+        return got == row.bytes;
+    }
+
+    int fd_ = -1;
+    std::string path_;
+    Idx idx_;
+    unsigned long long idx_size_ = 0;
+    long long idx_mtime_ = 0;
+    bool stamp_source_ = false;
+    bool crc_ = true;
+    expert_fill::Bank src_ = {this, look_at, pread_one};
+};
+
+// One row of one bank, with no lease kept: open, read, close. A pass that wants a layer's rows keeps a Reader and its
+// descriptor; this is for the caller that needs one row once, and wants the format's checks without ceremony.
+inline bool read_bank_row(const std::string& bank_path, long long row_id, std::vector<unsigned char>& dst,
+                          std::string& err) {
+    Reader rd;
+    if (!rd.open(bank_path, err)) return false;
+    return rd.read_row(row_id, dst, err);
+}
+
 // ------------------------------------------------------------------ cutting a bank out of a source
 // One row of a build. `p` is the row's offset inside the source's payload range and `n` its byte count, so the
 // builder reads exactly the bytes that row is and nothing else; where they land inside the bank is the builder's to
@@ -1189,6 +1463,13 @@ struct Slice {
     std::size_t n = 0;
     std::string dtype;
     std::string quant;
+};
+
+// Rows the builder cannot reach by one pread each. See BuildIn::gather: the gather is what a GGUF cut answers
+// through, and it is deliberately two function pointers and a handle so bank128 stays free of the row geometry.
+struct Gather {
+    const void* handle = nullptr;
+    bool (*read)(const void* handle, long long row_id, char* dst, std::size_t n) = nullptr;
 };
 
 struct BuildIn {
@@ -1203,6 +1484,14 @@ struct BuildIn {
     Delta delta;
     std::vector<Slice> slices;
     std::size_t pad_bytes = 0;   // the tail fill that lands the file on exactly 128 MiB
+    // A row that is not one range of its source. A GGUF expert row is three spans -- one slice of gate, the same
+    // slice of up, and a block slice of every output row of down -- so no single (offset, length) pair names its
+    // bytes, and a tool that cuts banks out of a GGUF has to gather them the way the loader would. Setting both
+    // fields makes build_bank() ask the gather for each row instead of pread'ing the source, and the source record
+    // stays exactly what it was: invalidation is measured against the original file, not against whatever staging
+    // the tool happened to use. read() answers one whole row -- exactly n bytes into dst, or false -- and Slice::p
+    // still names where the row's first span sits, so the payload range keeps its meaning.
+    Gather gather;
 };
 
 // The audit pass, defined below: the build reads the bank back before anybody is told the file exists.
@@ -1214,6 +1503,13 @@ inline bool verify_bank(const std::string& path, const Idx& idx, std::string& er
 // figure nobody checked, and the invalidation rule depends on them being the truth at split time.
 inline bool build_bank(const std::string& path, const BuildIn& in, std::string& err, Idx* idx_out = nullptr) {
     static const std::size_t kBuf = 1u << 16;
+    // A gather is a handle plus a reader, or it is nothing: a build that set one and not the other would read its
+    // rows from the file while the row table says otherwise.
+    if ((in.gather.handle == nullptr) != (in.gather.read == nullptr)) {
+        err = "refusing to build " + path + ": a gather is a handle and a reader together";
+        return false;
+    }
+    const bool gathered = (in.gather.handle != nullptr);
     Idx idx;
     idx.family = in.family;
     idx.model_id = in.model_id;
@@ -1238,7 +1534,11 @@ inline bool build_bank(const std::string& path, const BuildIn& in, std::string& 
             return false;
         }
         at_id = s.row_id;
-        if (s.p > in.source.payload_bytes || s.n > in.source.payload_bytes - s.p) {
+        // The payload range bounds a straight cut: the bytes are a range of the file, so they have to sit inside it.
+        // A gathered row is not one range -- it is three spans, and expert_fill's row geometry range-checks every one
+        // of them when the row is answered -- so what is checkable here is only that the row has a chance to fit.
+        if (gathered ? (s.n > in.source.payload_bytes)
+                     : (s.p > in.source.payload_bytes || s.n > in.source.payload_bytes - s.p)) {
             err = "refusing to build " + path + ": row " + std::to_string(s.row_id) +
                   " reaches outside the source's payload range";
             return false;
@@ -1294,10 +1594,14 @@ inline bool build_bank(const std::string& path, const BuildIn& in, std::string& 
             }
         }
     } f;
-    f.sfd = ::open(src_file.c_str(), O_RDONLY | O_CLOEXEC);
-    if (f.sfd < 0) {
-        err = "cannot open the source " + src_file + " to cut a bank out of it";
-        return false;
+    // A gathered build never opens the original: its size and mtime were taken above, and its bytes come through the
+    // gather. The stamp is what invalidation is measured against, so it is still the original file's.
+    if (!gathered) {
+        f.sfd = ::open(src_file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (f.sfd < 0) {
+            err = "cannot open the source " + src_file + " to cut a bank out of it";
+            return false;
+        }
     }
     f.tmp = path + ".new";
     f.dfd = ::open(f.tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1311,6 +1615,27 @@ inline bool build_bank(const std::string& path, const BuildIn& in, std::string& 
     std::size_t off = 0;
     for (std::size_t k = 0; k < in.slices.size(); ++k) {
         const Slice& s = in.slices[k];
+        // The gather answers a whole row, and the bytes it answers with are the bytes the loader would have packed.
+        // The row is checked and folded here exactly as the pread path folds a range of the file, so a bank cut from
+        // three spans and a bank cut from one carry the same two check values.
+        if (gathered) {
+            std::vector<unsigned char> hold(s.n);
+            if (!in.gather.read(in.gather.handle, s.row_id, reinterpret_cast<char*>(hold.data()), s.n)) {
+                err = "refusing to build " + path + ": row " + std::to_string(s.row_id) +
+                      " was asked of a gather that could not answer the whole row";
+                f.drop_tmp();
+                return false;
+            }
+            const unsigned long long g_crc = crc64_xz(hold.data(), s.n);
+            bank_crc = crc64_xz(hold.data(), s.n, bank_crc);
+            if (!write_all(f.dfd, hold.data(), s.n, f.tmp, err)) {
+                f.drop_tmp();
+                return false;
+            }
+            idx.rows[k].crc64 = g_crc;
+            off += s.n;
+            continue;
+        }
         const unsigned long long from = in.source.payload_off + s.p;
         unsigned long long row_crc = 0;
         std::size_t done = 0;
