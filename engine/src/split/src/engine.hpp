@@ -183,6 +183,17 @@ public:
     // the refill got one tick out of it. True until the refill has been asked once (what it will find is unknown, so
     // look sooner), false with the switch off, once it has filled what it can, and once it stops making progress.
     bool zero_hydrate_pending();
+    // FNX_L2_NATURALIZE only. Seats one graduation's organs (src/l2_naturalize.hpp's ledger) in the seats its
+    // residency plan already reserved, at the caller's quiet boundary, a capped handful per boundary: read the row
+    // out of the `.bank128` it lives in, write each card's slice into the seat that card gave, publish the two
+    // address tables. Returns the organs whose bytes actually landed. Off, no file is read, no bank opened and no
+    // CUDA call made, so a run without the switch keeps exactly the layout and the loop it always had.
+    int naturalize_seats();
+    // FNX_L2_NATURALIZE only. Does the ledger still have an organ this process has not seated? The serve loop asks
+    // this before it sleeps, for the same reason it asks the one above: a five second wait between looks is what
+    // h_zb1 waited an idle hour on. True until the ledger has been armed, false with the switch off, once the quota
+    // is seated, and once the pass has stopped making progress.
+    bool naturalize_pending();
     std::vector<int> arena_lent() const;
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }
     int lane_pages(int i) const { return (int) lanes_[(size_t) i].pages.size(); }   // its K/V pages (not its block)

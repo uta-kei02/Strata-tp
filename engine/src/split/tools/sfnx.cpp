@@ -1302,7 +1302,11 @@ struct Server {
             static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 64);
             static const auto hydrate_wait = std::chrono::milliseconds((int) fnx::env_int("FNX_ZERO_BOOT_HYDRATE_WAIT_MS", 25));
             const bool quiet = !any_decoding();
-            const bool refill_waits = fnx::seat::may_hydrate(quiet, hydrate_rows) && e.zero_hydrate_pending();
+            // FNX_L2_NATURALIZE: a graduation's organs are seated at the same boundary, so the loop wakes for that
+            // pass too. One knob's answer is not enough: with only the refill asked, a 30 s idle hour buys the
+            // ledger one tick and the seats it reserved keep answering out of the tier.
+            const bool refill_waits = fnx::seat::may_hydrate(quiet, hydrate_rows) &&
+                                      (e.zero_hydrate_pending() || e.naturalize_pending());
             const auto idle_wait = refill_waits ? hydrate_wait : std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP);
             if (!in.next(line, seq, quiet, idle_wait)) {
                 if (in.closed()) return;
@@ -1312,7 +1316,13 @@ struct Server {
                 // the file (Engine::zero_hydrate). A capped handful of experts per turn, so a request that arrives a
                 // moment later is still answered at once; the pass is quiet and returns immediately when the switch is
                 // off, which is how a normal run keeps exactly the loop it had.
-                if (fnx::seat::may_hydrate(quiet, hydrate_rows)) e.zero_hydrate(hydrate_rows);
+                // Naturalize first: an organ's reserved seat is a seat the residency plan already costed, and the
+                // refill should fill what is left over rather than take the coldest seat from under it. Both passes
+                // are quiet, and both return at once when their switch is off.
+                if (fnx::seat::may_hydrate(quiet, hydrate_rows)) {
+                    e.naturalize_seats();
+                    e.zero_hydrate(hydrate_rows);
+                }
                 continue;
             }
             if (line.empty()) continue;

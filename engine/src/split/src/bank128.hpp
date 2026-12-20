@@ -876,7 +876,9 @@ inline bool read_small(const std::string& path, std::string& out, std::string& e
         ::close(fd);
         return false;
     }
-    out.resize(n);
+    /* A one-argument resize hands off to the two-argument one, whose member libstdc++ keeps out of every archive
+       here; asking for it would drag in one more module, and with it an empty device image, at link time. */
+    out.assign(n, '\0');
     std::size_t got = 0;
     while (got < n) {
         const ssize_t r = ::read(fd, &out[got], n - got);

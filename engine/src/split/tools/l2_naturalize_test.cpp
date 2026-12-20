@@ -29,6 +29,9 @@
 //       takes those names and no others, the whole-row tags seat and the three delta tags are a known reservation
 //       this build refuses by name, and a name outside the dictionary -- a typo, a lower-case tag, a reserved slot
 //       -- is a refusal that says which line, never a quiet fall back to RAW.
+//   10. a ledger row is a whole expert, and a seat is one card's slice of it: row_slices() splits the row the only
+//       way TP can read it -- the cards' slices joined in card order -- and refuses anything that is not that sum
+//       with both numbers named, so an organ cut for one card is never seated whole across two.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -78,7 +81,7 @@ struct Board {
     int layer_pool[NL];   // which pool one layer's rows answer out of
     std::vector<std::vector<int>> own;   // own[card * NP + pool][seat] = the expert id sitting there, or EMPTY
     std::vector<std::vector<int>> slot;  // slot[card][layer * NE + expert] = the slot it answers from, or EMPTY
-    std::vector<int> heat;               // expert-routes.bin's heat, per expert id
+    std::vector<double> heat;            // expert-routes.bin's heat, per expert id (Model::score's own type)
 
     Board() : heat(NL * NE, 0) {
         for (int p = 0; p < NP; ++p) {
@@ -856,6 +859,115 @@ int main() {
         // clear, and a caller that went on seating would otherwise seat the previous line's organ twice.
         check(got.empty(), "and a refusal hands back no organ at all, not the last one it read");
         verdict("a payload's shape is named by bank128's dictionary, and a delta is a reservation this build says so");
+    }
+
+    {
+        // 11. One ledger row is a whole expert, and a card's seat holds one card's slice of it.  row_slices() is the
+        //     only place that says how the two are related (src/l2_naturalize.hpp), and there is one right answer:
+        //     the row is the cards' slices joined end to end in card order.  Anything that is not that sum is a
+        //     refusal that names both numbers, because half a row seated as a whole one answers the layer wrong --
+        //     the same mistake the pairing rule above refuses to make, one level further down.
+        using fnx::nat::Slice;
+
+        // (a) a single card: the row and the slice are the same thing, from byte 0.
+        {
+            const std::size_t one[1] = {4096};
+            Slice got[1] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, one, 1, got, err), "one card holds a one-card row whole: " + err);
+            check(got[0].off == 0 && got[0].bytes == 4096, "and its slice is the whole row from byte 0");
+        }
+
+        // (b) TP=2 at equal width: the shape the model is actually built with.
+        {
+            const std::size_t two[2] = {2048, 2048};
+            Slice got[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, two, 2, got, err), "two equal slices make one row: " + err);
+            check(got[0].off == 0 && got[0].bytes == 2048, "card 0 takes the row's front half");
+            check(got[1].off == 2048 && got[1].bytes == 2048, "card 1 takes the back half, in card order");
+            check(got[1].off + got[1].bytes == 4096, "and the last slice ends exactly at the row's end");
+        }
+
+        // (c) uneven cards. A slice is a card's own gu_e_stride + down_e_stride, so two cards of different FF share
+        //     are not equal widths, and the offsets have to follow the sizes rather than a fixed half.
+        {
+            const std::size_t odd[2] = {1536, 2560};
+            Slice got[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, odd, 2, got, err), "unequal slices still make one row: " + err);
+            check(got[0].off == 0 && got[0].bytes == 1536, "card 0 stays at the front");
+            check(got[1].off == 1536 && got[1].bytes == 2560, "and card 1 starts where card 0 ends, not at 2048");
+        }
+
+        // (d) eight cards, because Action::card is sized for 8 and a plan can ask for all of them.
+        {
+            std::size_t eight[8];
+            for (int c = 0; c < 8; ++c) eight[c] = 512;
+            Slice got[8] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, eight, 8, got, err), "eight slices of 512 make the row whole: " + err);
+            bool walk = true;
+            for (int c = 0; c < 8; ++c) walk = walk && got[c].off == (std::size_t) c * 512 && got[c].bytes == 512;
+            check(walk, "and the walk is the card order, one slice after another");
+        }
+
+        // (e) a row that is one card's worth against two cards' worth of seats: refused, and the refusal repeats
+        //     both figures so the operator knows which side of the mismatch to look at.
+        {
+            const std::size_t two[2] = {2048, 2048};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(2048, two, 2, got, err), "a one-card row is not a two-card row");
+            check(err.find("2048") != std::string::npos && err.find("4096") != std::string::npos,
+                  "and the refusal names the row's bytes and the slices' sum: " + err);
+        }
+
+        // (f) and the other way round: more row than there are seats for it.
+        {
+            const std::size_t two[2] = {2048, 1024};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(6144, two, 2, got, err), "a row longer than both slices is refused too");
+            check(err.find("6144") != std::string::npos && err.find("3072") != std::string::npos,
+                  "with both numbers again: " + err);
+        }
+
+        // (g) a card that holds nothing cannot be part of a row: it would be seated as an empty slice and the layer
+        //     would silently lose a share.
+        {
+            const std::size_t hole[2] = {2048, 0};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(2048, hole, 2, got, err), "a card with no slice is refused");
+            check(err.find("card 1") != std::string::npos, "and the refusal says which card: " + err);
+        }
+
+        // (h) the shapes a caller gets wrong rather than the model does.
+        {
+            const std::size_t two[2] = {2048, 2048};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(4096, nullptr, 2, got, err), "no slice sizes is a refusal, not a guess");
+            check(!fnx::nat::row_slices(4096, two, 0, got, err), "and so is no card at all");
+            check(!fnx::nat::row_slices(4096, two, -1, got, err), "or a negative one");
+            check(!fnx::nat::row_slices(4096, two, 2, nullptr, err), "and no room for the answers");
+            check(!fnx::nat::row_slices(0, two, 2, got, err), "a zero byte row is no row between two cards");
+        }
+
+        // (i) arithmetic, so it is repeatable: the same sizes asked twice answer the same way, which is what keeps
+        //     one boot's seat layout reproducible (group 8's promise, one level down).
+        {
+            const std::size_t two[2] = {1000, 2000};
+            Slice a[2] = {}, b[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(3000, two, 2, a, err) && fnx::nat::row_slices(3000, two, 2, b, err),
+                  "the same sizes answer twice");
+            check(a[0].off == b[0].off && a[0].bytes == b[0].bytes && a[1].off == b[1].off && a[1].bytes == b[1].bytes,
+                  "and both answers are the same bytes");
+        }
+
+        verdict("a ledger row is the cards' slices joined in card order, and anything else is refused by both numbers");
     }
 
     std::printf("l2_naturalize_test: %d check(s) failed\n", fails);

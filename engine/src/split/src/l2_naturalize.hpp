@@ -18,7 +18,8 @@
 //      so an organ seated on one card and not the other is a wrong answer, not a faster one -- the same reason the
 //      refill below it pairs its cards (engine.cu:1568-1573: "the pair waits for its other card"). A plan is
 //      therefore all-or-nothing per organ, and a card that cannot seat it stops the organ rather than half-seating
-//      it.
+//      it.  row_slices() states the split itself -- a ledger's row is the cards' slices joined in card order, and a
+//      row that is not that sum is refused with both numbers named rather than fitted to one card.
 //
 // A seat write is a weight write under a running CUDA graph, and Xid 13 is what the engine calls it when the graph
 // was still reading. The pass is allowed at one boundary and one only -- the cards' streams synced, no graph in
@@ -221,6 +222,62 @@ inline std::string delta_refusal(const Organ& o) {
            " carries " + o.format_tag + ": its bytes add onto a base, and this build seats whole rows";
 }
 
+// ------------------------------------------------------------------ one row, shared by the cards
+//
+// A `.bank128` row is a whole expert -- the graduation wrote it as one payload, with one check value -- and a card's
+// seat holds one card's slice of it.  TP=2 answers a MoE layer by summing the two slices, so the row and the seats
+// are the same bytes seen at two widths, and there is exactly one way to see them: the row is the cards' slices
+// joined end to end, in card order (engine.cu's own seating does that, one card's gate|up and down into one slot at
+// a time, and mark_l1_owned's split is the same expert on every card).  Anything else is a mismatch the engine has
+// to refuse rather than guess at: half a row seated as a whole one answers that layer wrong, and a silent wrong
+// answer under a CUDA graph is the expensive kind.
+//
+// So this is arithmetic and nothing else.  `row_bytes` is what the index says the row is (bank128::Row::bytes),
+// `card_bytes[c]` is what card c's seat holds for that layer -- its own `gu_e_stride` plus its own
+// `down_e_stride`, the two a slot is written with -- and the answer is where inside the row each card's slice
+// begins.  A row that is not the sum of the slices is refused with both numbers named, because the operator who has
+// to read the log is the one who knows which of the two is wrong.
+struct Slice {
+    std::size_t off = 0;     // where this card's slice begins inside the row
+    std::size_t bytes = 0;   // and how many bytes it is
+};
+
+inline bool row_slices(std::size_t row_bytes, const std::size_t* card_bytes, int n_cards, Slice* out,
+                       std::string& err) {
+    if (n_cards <= 0) {
+        err = "a row was asked to divide between " + std::to_string(n_cards) + " cards";
+        return false;
+    }
+    if (!card_bytes) {
+        err = "the slices of " + std::to_string(n_cards) + " cards were not given";
+        return false;
+    }
+    for (int c = 0; c < n_cards; ++c)
+        if (card_bytes[c] == 0) {
+            err = "card " + std::to_string(c) + " claims no slice of a " + std::to_string(row_bytes) +
+                  " byte row: every card that answers a layer holds part of it";
+            return false;
+        }
+    std::size_t total = 0;
+    for (int c = 0; c < n_cards; ++c) total += card_bytes[c];
+    if (total != row_bytes) {
+        err = std::to_string(row_bytes) + " bytes of row are not the " + std::to_string(total) +
+              " bytes the " + std::to_string(n_cards) + " card slices add up to";
+        return false;
+    }
+    if (!out) {
+        err = "the row's " + std::to_string(n_cards) + " slices were asked for with nowhere to write them";
+        return false;
+    }
+    std::size_t at = 0;
+    for (int c = 0; c < n_cards; ++c) {
+        out[c].off = at;
+        out[c].bytes = card_bytes[c];
+        at += card_bytes[c];
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ the knobs
 //
 // The switch's own answer is the engine's one rule: exactly "1" means on (zero_boot.hpp's env_says).
@@ -286,7 +343,11 @@ struct Seats {
     int (*pool_seats)(const void* ctx, int pool) = nullptr;
     int (*slot_of)(const void* ctx, int card, int expert) = nullptr;
     int (*owner)(const void* ctx, int card, int pool, int seat) = nullptr;
-    const int* score = nullptr;   // the route file's heat per expert id, or null when nothing is known
+    // The route file's heat, one entry per expert id (layer * n_experts + expert).  The engine's copy is the
+    // profile's own double column -- Model::score, model.hpp:316 -- so the ledger compares what the residency plan
+    // compares and never rescales it into an int and loses the order near the bottom, which is exactly the end of
+    // the list an organ buys a seat from.  Null when nothing is known.
+    const double* score = nullptr;
 };
 
 // One card's part of seating one organ: the pool and seat it takes, and who was sitting there. A victim of EMPTY
@@ -357,7 +418,8 @@ inline Move pick_seat(const Seats& cards, const Organ& o, int card, int pool, co
             return mv;
         }
     }
-    int best = EMPTY, best_score = 0, best_owner = EMPTY;
+    int best = EMPTY, best_owner = EMPTY;
+    double best_score = 0.0;
     for (int s = 0; s < n; ++s) {
         const long long k = seat_key(card, pool, s);
         int own = cards.owner ? cards.owner(cards.ctx, card, pool, s) : EMPTY;
@@ -366,7 +428,7 @@ inline Move pick_seat(const Seats& cards, const Organ& o, int card, int pool, co
             if (t.key == k) { own = t.owner; reserved = (t.owner == RESERVED); }
         if (reserved) continue;   // an earlier organ in this plan answers from here already
         if (own == EMPTY) { mv.seat = s; mv.victim = EMPTY; mv.taken = true; return mv; }
-        const int sc = cards.score && own >= 0 ? cards.score[own] : 0;
+        const double sc = cards.score && own >= 0 ? cards.score[own] : 0.0;
         // The coldest owner pays, and a tie goes to the largest expert id -- compared on the owner, not on the
         // seat number: two boards that recorded the same owners in a different order would otherwise send two
         // different rows home, and design 4.1's determinism promise is exactly about that.
