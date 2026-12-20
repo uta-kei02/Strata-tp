@@ -148,6 +148,13 @@ std::string l2_status_fields(const fnx::l2::banks::Status& st) {
     s += l2_num("free_mib", st.free_mib);
     s += l2_num("free_slots", st.free_slots);
     s += l2_num("park_rows", st.park_rows);
+    // FNX_L2_BANK_CLASS only: which banks are whose, in one value with no spaces ("FREE:6,L2_COLD:36"). Off, both
+    // fields are empty / zero and neither is printed, so a run that did not name its banks sees the status line it
+    // always saw.
+    if (!st.bank_cls.empty()) {
+        s += " bank_cls=" + st.bank_cls;
+        s += l2_num("bank_cls_hot_banks", st.bank_cls_hot_banks);
+    }
     s += l2_num("last_demote_ms", (long long) st.last_demote_ms);
     s += l2_num("last_promote_ms", (long long) st.last_promote_ms);
     return s;

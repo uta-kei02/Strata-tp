@@ -628,6 +628,12 @@ struct G {
     // reason a publish writes only the words that changed: a reader that never takes this mutex then sees each
     // word whole - never a cleared bitmap with the bits still to come.
     unsigned long long park_pub[PARK_WORDS]{};
+    // What the class row said the last time a demote priced one, kept so a status line can answer without asking the
+    // pick again. Written and read under `mu`. FNX_L2_BANK_CLASS off (the default) nothing here is ever touched and
+    // status() never asks for it, so the off path costs no counter, no string and no byte of output.
+    bankcls::Tally cls_seen;
+    bool cls_seen_valid = false;
+    size_t cls_hot_banks = 0;
 };
 
 G& g() {
@@ -1104,11 +1110,17 @@ evac::Entry evac_line(G& s, const Victim& v) {
 
 // What one read-ahead cost. `file_rows` is what it actually read; the rest are the rows it left alone. `left` is the
 // rows it asked about and did not plan - no line written, or a cap reached - so they wait for the next boundary.
+//
+// `touched` names the same bytes the touch walked, so the caller can hand them back once its copies are done with
+// them (burst_handback, below). It stays empty unless FNX_L2_BOOK is on, which is the only way a burst runs at all.
 struct Burst {
     int file_rows = 0, ram_rows = 0, park_rows = 0, left = 0, bank_down = 0;
     unsigned long long bytes = 0;
     int threads = 0;
     double ms = 0.0;
+    std::vector<fnx::expert_fill::Span> touched;
+    int handed_runs = 0;              // runs actually released, 0 until a hand-back has run
+    unsigned long long handed_bytes = 0;
 };
 
 // Read ahead, from several threads, the file spans the rows in `rows` will need on the way back in. The book says
@@ -1155,7 +1167,12 @@ Burst burst_warm(const std::vector<const Victim*>& rows, size_t max_rows, unsign
     if (want.empty() || nthr <= 0) { b.ms = ms_since(t0); return b; }   // the book knew; the touch stays off
     std::atomic<size_t> next{0};
     const size_t total = want.size();
-    auto walk = [&]() {
+    // One list per worker, so the threads never touch the same vector: slot 0 is the caller's, slot i+1 is thread i's.
+    // Each list holds the spans that worker walked, as read_spans() named them; joining them after the join costs one
+    // pass and no lock, and the join is already there for the byte counters.
+    std::vector<std::vector<expert_fill::Span>> mine((size_t) nthr + 1);
+    auto walk = [&](size_t slot) {
+        std::vector<expert_fill::Span>& got = mine[slot];
         for (size_t k = next.fetch_add(1, std::memory_order_relaxed); k < total;
              k = next.fetch_add(1, std::memory_order_relaxed)) {
             const int row = want[k];
@@ -1165,15 +1182,23 @@ Burst burst_warm(const std::vector<const Victim*>& rows, size_t max_rows, unsign
             for (int t = 0; t < NCARD; ++t) {
                 const FileGeo& fg = geo[(size_t) t * (size_t) NL + (size_t) l];
                 if (!fg.ok) continue;
-                (void) expert_fill::touch_row(fg.rg, eid);
+                expert_fill::Span sp[3];
+                if (expert_fill::read_spans(fg.rg, eid, eid + 1, sp) != 3) continue;
+                expert_fill::touch_spans(sp);
+                for (int i = 0; i < 3; ++i)
+                    if (sp[i].p && sp[i].n) got.push_back(sp[i]);
             }
         }
     };
     std::vector<std::thread> pool;
     pool.reserve((size_t) nthr);
-    for (int i = 0; i < nthr; ++i) pool.emplace_back(walk);
-    walk();
+    for (int i = 0; i < nthr; ++i) pool.emplace_back(walk, (size_t) i + 1);
+    walk(0);
     for (std::thread& th : pool) th.join();
+    size_t walked = 0;
+    for (const std::vector<expert_fill::Span>& v : mine) walked += v.size();
+    b.touched.reserve(walked);
+    for (std::vector<expert_fill::Span>& v : mine) b.touched.insert(b.touched.end(), v.begin(), v.end());
     b.threads = nthr + 1;   // the caller works the same queue, which is why the knob says 4 and 5 threads run
     b.ms = ms_since(t0);
     return b;
@@ -1191,6 +1216,58 @@ void burst_note(const char* who, const Burst& b) {
                  b.file_rows, (double) b.bytes / (double) (1024.0 * (double) MIB), b.ram_rows, b.park_rows,
                  b.left, b.bank_down, b.ms, b.threads, passes);
 }
+
+// What the read-ahead warmed, the operating system can have back. The touch exists so the copies that follow hit
+// pages the kernel already holds; after those copies the pages are worth only their place in the page cache, and the
+// page cache is the same RAM the model's own tables live in. l_zb1 is the shape this pays for: MemAvailable read
+// 32 GiB the whole way through a run that ended 7.40 GiB in swap with 1.77 million major faults, because that figure
+// counts the clean cache a streamed read is filling. So a burst asks the same question the streamed layers ask --
+// Model::zb_drain_wanted(), which reads this process's own swap and its anonymous pages against the RAM ceiling the
+// launcher set, not just the room a cache can inflate -- and hands back exactly the spans it touched when that says
+// the host is short. With room the answer is no and the cache stays, which is what k_zb1's re-reads paid to learn.
+//
+// Runs rather than spans where they touch: expert_fill::coalesce_spans folds the list, one madvise over a run is what
+// the load's own page drop does, and the shards clamp themselves. A run that happens to run past the end of the shard
+// its first byte lives in is cut short by Model::zb_drain_spans(), which costs its tail a re-read at worst and is
+// tried again by the next burst.
+void burst_handback(const Model& m, Burst& b, const char* who) {
+    if (b.touched.empty() || b.handed_runs) return;
+    long long why = 0;
+    if (!m.zb_drain_wanted(nullptr, &why)) return;   // the host has room: the pages earn their keep as cache
+    const size_t n = expert_fill::coalesce_spans(b.touched.data(), b.touched.size());
+    if (!n) return;
+    m.zb_drain_spans(b.touched.data(), (int) n);
+    unsigned long long bytes = 0;
+    for (size_t i = 0; i < n; ++i) bytes += b.touched[i].n;
+    b.handed_runs = (int) n;
+    b.handed_bytes = bytes;
+}
+
+// Hand back on the way out of whichever call warmed the bytes. Both call sites declare this outside the book's own
+// block, because a promote returns early in several places after the read-ahead (every bank still out, a copy that
+// died) and a refill keeps copying for as long as its cap lets it: either way the pages stay until that call is
+// done, and neither of them has to remember the hand-back.
+struct BurstGuard {
+    const Model& m;
+    Burst& b;
+    const char* who;
+    BurstGuard(const Model& m_, Burst& b_, const char* who_) : m(m_), b(b_), who(who_) {}
+    BurstGuard(const BurstGuard&) = delete;
+    BurstGuard& operator=(const BurstGuard&) = delete;
+    ~BurstGuard() {
+        burst_handback(m, b, who);
+        if (!b.handed_runs) return;
+        // One line the first time and every 64th after it, exactly like burst_note(): a refill runs on a decode
+        // boundary, and a line per boundary is the log spam this branch has been fixing since it started.
+        static unsigned long long handbacks = 0;
+        ++handbacks;
+        if (handbacks != 1 && handbacks % 64 != 0) return;
+        std::fprintf(stderr, "fnx: l2: %s burst hand-back: %zu span(s) warmed, %d run(s) of %.2f GiB handed back "
+                             "while the host is short (FNX_ZB_DRAIN_FLOOR_MIB) (#%llu)\n", who, b.touched.size(),
+                     b.handed_runs,
+                     (double) b.handed_bytes / (double) (1024.0 * 1024.0 * 1024.0), handbacks);
+    }
+};
 
 // The same mask the desk test proves (l2_bank_pick.hpp), from the ledger instead of a bank vector: copy the
 // placement table and set -1 every entry sitting in a bank the lease handed back, so neither re-lay policy can pick
@@ -1247,6 +1324,14 @@ Status status() {
         }
     st.last_demote_ms = s.last_demote_ms;
     st.last_promote_ms = s.last_promote_ms;
+    // FNX_L2_BANK_CLASS only. With the knob off the field stays empty, l2_status_fields() prints nothing for it, and
+    // the status line is byte for byte the one this server has always written - which is what terminal/serve/
+    // test_l2_tier.py:353-355 holds that line to.
+    if (bankcls::class_on()) {
+        const std::string breakdown = s.cls_seen_valid ? s.cls_seen.line() : std::string();
+        st.bank_cls = breakdown.empty() ? "unpriced" : breakdown;
+        st.bank_cls_hot_banks = (long long) s.cls_hot_banks;
+    }
     if (s.banks.empty()) st.state = "unavailable";
     else if (st.banks_active == 0) st.state = "demoted_l3";
     else if (st.banks_demoted) st.state = "partial_l3";
@@ -1333,6 +1418,10 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     s.va_bytes = logical;
     s.bank_bytes = bank;
     s.banks = std::move(banks);
+    // A fresh arena has shown a pick nothing yet: the class breakdown starts over with it.
+    s.cls_seen.reset();
+    s.cls_seen_valid = false;
+    s.cls_hot_banks = 0;
     publish_ledger(s);
     publish_park(s);
     s.rows_out.store(0, std::memory_order_release);
@@ -1544,6 +1633,12 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
                              "held for %lld MiB, %zu overflow banks, one lease may take %d foreign banks, ask %lld MiB\n",
                      cls.size(), (unsigned long long) (s.bank_bytes / MIB), seats, hot_seats, hot, model_rows,
                      bankcls::foreign_max_banks(), ask);
+        // The same row, remembered as a count for the status line. Remembered even when the demote goes on to refuse:
+        // what the tier is made of stays true whatever the ask decided.
+        s.cls_seen.reset();
+        s.cls_seen.count_of(cls.data(), cls.size());
+        s.cls_seen_valid = true;
+        s.cls_hot_banks = hot_banks;
     }
 
     const long long floor_mib = ram_floor_mib();
@@ -2036,13 +2131,19 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
     // Before a single byte moves back in: every row this batch is about to copy gets the file span it owes read
     // ahead of it, in parallel, and only where the book says the file owes it. Under the same mutex, so no other
     // lease can evacuate a row mid-burst and leave the touch pointing at nothing.
+    //
+    // The burst and its guard are declared out here, not inside the book's block: the pages the read-ahead pulls in
+    // are not free until this call's last copy is done with them, and promote() returns early in several places
+    // below this point.
+    Burst warm;
+    const BurstGuard warm_guard{m, warm, "promote"};
     if (evac::book_on()) {
         const double burst_t0 = fnx::load_ms();
         std::vector<const Victim*> all;
         all.reserve(s.out.size());
         for (const Victim& v : s.out) all.push_back(&v);
-        const Burst b = burst_warm(all, all.size(), 0, geo);
-        burst_note("promote", b);
+        warm = burst_warm(all, all.size(), 0, geo);
+        burst_note("promote", warm);
         fnx::load_phase("l2: promote: read ahead the rows only the file answers", burst_t0);
     }
 
@@ -2186,13 +2287,17 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
 
     // Same read-ahead, same rule, and the caller's own caps: a refill runs between two tokens, so it reads ahead no
     // more than this boundary can copy back in - and it names the hot seats first, exactly as the fill below does.
+    // Declared out here for the same reason as the promote's: the copies that use these pages come after the block,
+    // and the guard lets every way out of this function pay the cache back.
+    Burst warm;
+    const BurstGuard warm_guard{m, warm, "refill"};
     if (evac::book_on()) {
         const double burst_t0 = fnx::load_ms();
         std::vector<const Victim*> all;
         all.reserve(cand.size());
         for (size_t k : cand) all.push_back(&s.out[k]);
-        const Burst b = burst_warm(all, row_cap, (unsigned long long) byte_cap, geo);
-        burst_note("refill", b);
+        warm = burst_warm(all, row_cap, (unsigned long long) byte_cap, geo);
+        burst_note("refill", warm);
         fnx::load_phase("l2: refill: read ahead the rows only the file answers", burst_t0);
     }
 

@@ -96,6 +96,12 @@ struct Status {
     // staging safety valve reads before it lets a kernel touch a table row.
     long long free_mib = 0, free_slots = 0, park_rows = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
+    // FNX_L2_BANK_CLASS only (design 2.2): what the class row said the last time a demote priced one, shaped
+    // "FREE:6,L2_COLD:36" with no spaces so it travels as one value of the status line, and how many of the youngest
+    // banks the hot reservation covers. Empty / 0 with the knob off - the off line gains no character at all - and
+    // "unpriced" with the knob on but no classed demote priced yet.
+    std::string bank_cls;
+    long long bank_cls_hot_banks = 0;
 };
 
 Status status();

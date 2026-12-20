@@ -5676,6 +5676,11 @@ class Service:
         "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
         "freed_vram_bytes": 0, "ram_delta_bytes": 0, "last_demote_ms": 0.0, "last_promote_ms": 0.0,
         "free_mib": 0, "free_slots": 0, "park_rows": 0, "mode": "",
+        # FNX_L2_BANK_CLASS off (the default): the engine's line names no bank, so the endpoint reports the knob
+        # rather than inventing a breakdown.  On, the engine's own "FREE:6,L2_COLD:36" replaces it.
+        "bank_cls": "off",
+        # the same switch's figure of how many banks the model's hot band owns; 0 while the knob is off
+        "bank_cls_hot_banks": 0,
     }
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
@@ -5728,11 +5733,17 @@ class Service:
         mapped arena memory that owns nobody after a promote in "empty" mode, the same rows named the way a policy
         picks them, and every row this lease still answers from L3.  They are a different thing from `tier_free_mib`,
         which is what the driver reports as free; a caller that handed the card its room back reads the first to see
-        the tier refilling itself.  `mode` is the word the engine understood on a move line ("" on a status)."""
+        the tier refilling itself.  `mode` is the word the engine understood on a move line ("" on a status).
+        `bank_cls` is the same lease's banks sorted by what lives on them (src/l2_bank_class.hpp's Tally, the class
+        dictionary of docs/step1_unified_128m_bank_design.md 2.1): one value with no spaces, "FREE:6,L2_COLD:36".
+        The engine only prints it with FNX_L2_BANK_CLASS on, so off it stays "off" - a caller can tell a tier with one
+        tenant from a tier that priced its banks and had none of them named.  `bank_cls_hot_banks` rides along as the
+        figure behind that breakdown: how many of the banks sit inside the model's reserved hot band
+        (FNX_L2_HOT_MIB).  Off, it is 0 - the same answer an unpriced tier gives."""
         view = dict(Service.L2_UNAVAILABLE)
         for k in ("state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active", "banks_demoted",
                   "demoted_experts", "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms",
-                  "last_promote_ms"):
+                  "last_promote_ms", "bank_cls", "bank_cls_hot_banks"):
             if raw.get(k) is not None:
                 view[k] = raw[k]
         for dst, src in (("enabled", "enabled"), ("l2_pf_active", "l2_pf_active"),

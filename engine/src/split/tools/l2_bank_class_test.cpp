@@ -350,6 +350,46 @@ int main() {
     check(bankcls::window_banks() == 64, "and a wild window is clamped, not believed");
     for (const char* n : names) unsetenv(n);
 
+    // ---------------------------------------------------------------- 8. the tally a status line carries
+    // The row assign() produced, counted: what GET /v1/l2/status answers when FNX_L2_BANK_CLASS is on. The string is
+    // proven here rather than on a card because the status line is one key per whitespace token
+    // (terminal/serve/server.py's _l2_parse), so a space inside the breakdown would split a figure in half.
+    {
+        const size_t n = 42;
+        std::vector<unsigned char> crossed(n, 0), declared(n, 0), cls(n, 0);
+        for (size_t b = 0; b < 30; ++b) crossed[b] = 1;    // the model's rows, the youngest 20 of them the hot band
+        declared[30] = (unsigned char) bankcls::TeacherRo;   // one teacher window out on the arena
+        declared[31] = (unsigned char) bankcls::DistillRw;   // and one distilled pass's own pages
+        bankcls::assign(cls.data(), n, crossed.data(), declared.data(), 20);
+        bankcls::Tally t;
+        check(t.empty(), "a fresh tally has counted nothing");
+        t.count_of(cls.data(), n);
+        check(t.of(bankcls::L2Hot) == 20 && t.of(bankcls::L2Cold) == 10,
+              "the model's two bands count exactly as assign() laid them");
+        check(t.of(bankcls::TeacherRo) == 1 && t.of(bankcls::DistillRw) == 1,
+              "a declared bank counts in its own class");
+        check(t.of(bankcls::Free) == 10, "the banks nobody stands on are the empty seats");
+        check(!t.empty(), "a tally with banks in it is not empty");
+        const std::string breakdown = t.line();
+        check(breakdown == "FREE:10,TEACHER_RO:1,DISTILL_RW:1,L2_COLD:10,L2_HOT:20",
+              "the breakdown is this one value: " + breakdown);
+        check(breakdown.find(' ') == std::string::npos && breakdown.find('=') == std::string::npos,
+              "and it holds no space and no '=', so one status token carries it whole");
+        t.reset();
+        check(t.empty() && t.line().empty(), "reset leaves nothing behind, not even a comma");
+        // what the desk refuses to guess: a byte outside the dictionary is counted nowhere, rather than read as
+        // L2_COLD the way a pick's comparator does - a status figure has to be one an operator can add up.
+        const unsigned char odd[] = {(unsigned char) 200, (unsigned char) 201, bankcls::Free};
+        bankcls::Tally u;
+        u.count_of(odd, sizeof(odd) / sizeof(odd[0]));
+        check(u.of(bankcls::Free) == 1 && u.of((unsigned char) 200) == 0 && u.line() == "FREE:1",
+              "an out-of-range class byte is not guessed into a class");
+        bankcls::Tally v;
+        v.count_of(nullptr, 12);
+        v.add((unsigned char) 99);
+        check(v.empty() && v.of(bankcls::L2Cold) == 0, "a class row that is not there counts as nothing");
+    }
+
     std::printf("l2_bank_class_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }

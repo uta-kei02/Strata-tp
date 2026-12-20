@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
 
 namespace fnx {
 namespace expert_fill {
@@ -205,11 +206,10 @@ inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3])
 // several threads at once first; the copies that follow hit pages the kernel already has, in the order they always
 // did. The volatile reads are what stop a compiler deciding nobody looks at the bytes.
 //
-// False for a row this geometry cannot name -- the same refusal fill_row() gives it, so a caller that warms what it
-// is about to cut needs no second error path.
-inline bool touch_row(const RowGeo& fg, long long e) {
-    Span sp[3];
-    if (read_spans(fg, e, e + 1, sp) != 3) return false;
+// Touch every page the spans name, and write nothing. Cut out of touch_row() so a caller that warmed a row can name
+// the same bytes afterwards and give them back when it is done with them (l2_banks.cu's burst hand-back): one list
+// of bytes, touched and released, and no second arithmetic that could drift from read_spans().
+inline void touch_spans(const Span sp[3]) {
     for (int i = 0; i < 3; ++i) {
         const volatile unsigned char* p = (const volatile unsigned char*) sp[i].p;
         const std::size_t n = sp[i].n;
@@ -221,7 +221,46 @@ inline bool touch_row(const RowGeo& fg, long long e) {
         const volatile unsigned char last_byte = p[n - 1];
         (void) last_byte;
     }
+}
+
+// False for a row this geometry cannot name -- the same refusal fill_row() gives it, so a caller that warms what it
+// is about to cut needs no second error path.
+inline bool touch_row(const RowGeo& fg, long long e) {
+    Span sp[3];
+    if (read_spans(fg, e, e + 1, sp) != 3) return false;
+    touch_spans(sp);
     return true;
+}
+
+// Fold a list of spans into whole runs: sorted by address, and every span that starts at or before the end of the run
+// before it becomes part of that run. A caller that warmed a batch of rows hands those bytes back (l2_banks.cu's
+// burst hand-back) with one madvise and one fadvise per run, which is what the load's own page drop does -- one call
+// per 448 KiB span across tens of thousands of experts is a syscall per row on a path that decides what the next
+// token reads. Returns how many runs the front of `sp` holds; what sits past that is whatever the sort left, and a
+// caller must not read it. Empty spans (no address, or no bytes) are dropped rather than counted.
+//
+// Two spans flush end to end fold into one run on purpose: they are one range of pages, and dropping a page both of
+// them named together costs no neighbour a byte either of them still needed. A one-byte gap does not fold, because
+// the byte in the gap belongs to whatever tensor starts there.
+inline std::size_t coalesce_spans(Span* sp, std::size_t n) {
+    if (!sp || !n) return 0;
+    std::sort(sp, sp + n, [](const Span& x, const Span& y) { return x.p < y.p; });
+    std::size_t runs = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const Span one = sp[i];   // by value: the fold below rewrites the slots ahead of `i`
+        if (!one.p || !one.n) continue;
+        if (runs) {
+            Span& prev = sp[runs - 1];
+            const uint8_t* prev_end = prev.p + prev.n;
+            if (one.p <= prev_end) {
+                const uint8_t* end = one.p + one.n;
+                if (end > prev_end) prev.n = (std::size_t) (end - prev.p);
+                continue;   // inside the run, or ending short of it: nothing to add
+            }
+        }
+        sp[runs++] = one;
+    }
+    return runs;
 }
 
 // Where one expert goes at load, said once. Three loops have to agree about this and about nothing else: the count

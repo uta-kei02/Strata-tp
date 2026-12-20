@@ -177,6 +177,56 @@ inline void assign(unsigned char* cls, size_t n_banks, const unsigned char* cros
     }
 }
 
+// A desk proves the class row it hands a pick; this counts what that row says, so a status line can say the same
+// thing. Nothing but a counter and a string: same rules as the rest of this header - no card, no allocation, no
+// thread.
+//
+// How many banks sit in each class, and the one string a status line carries. Built only where FNX_L2_BANK_CLASS is
+// on, and written without a single space: the status line is `key=value` pairs that terminal/serve/server.py's
+// _l2_parse splits on whitespace (:1648-1673), so the breakdown travels as one value shaped "FREE:6,L2_COLD:36".
+// Classes come out in this header's own dictionary order, zero counts left out, and an out-of-range byte is not
+// counted at all rather than guessed into L2_COLD - a status figure has to be one the desk can reproduce.
+struct Tally {
+    unsigned long long n[Count]{};
+
+    void reset() {
+        for (unsigned char c = 0; c < Count; ++c) n[c] = 0;
+    }
+
+    void add(unsigned char c) {
+        if (known(c)) ++n[c];
+    }
+
+    unsigned long long of(unsigned char c) const { return known(c) ? n[c] : 0; }
+
+    // True when nothing has been counted, which is how status() tells "no classed lease has priced a demote yet"
+    // from a lease where every bank really is an empty seat.
+    bool empty() const {
+        for (unsigned char c = 0; c < Count; ++c)
+            if (n[c]) return false;
+        return true;
+    }
+
+    // One whole class row, as assign() left it: how a caller records what the pick was shown without keeping a copy
+    // of the row itself.
+    void count_of(const unsigned char* cls, size_t n_banks) {
+        if (!cls) return;
+        for (size_t b = 0; b < n_banks; ++b) add(cls[b]);
+    }
+
+    std::string line() const {
+        std::string s;
+        for (unsigned char c = 0; c < Count; ++c) {
+            if (!n[c]) continue;
+            if (!s.empty()) s += ",";
+            s += name_of(c);
+            s += ":";
+            s += std::to_string(n[c]);
+        }
+        return s;
+    }
+};
+
 // The ceiling one lease holds while it walks: every bank is admissible, a foreign one only while the budget lasts.
 // A pick that runs out keeps going through the model's own banks, which is what "answer with a narrower window
 // instead of refusing" means at the level of a loop. `left` below 0 means the caller set no ceiling at all (the

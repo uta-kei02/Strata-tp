@@ -33,7 +33,8 @@ MIB = 1024 * 1024
 # GET /v1/l2/status promises exactly these keys, whether or not the tier can be moved
 PROMISED = ("enabled", "state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active",
             "banks_demoted", "l2_pf_active", "demoted_experts", "freed_vram_bytes", "ram_delta_bytes",
-            "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms", "last_promote_ms")
+            "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms", "last_promote_ms", "bank_cls",
+            "bank_cls_hot_banks")
 
 ACTIVE_LINE = ("L2 ok=1 enabled=1 state=active tier_gpu=0 tier_free_mib=4100 bank_mib=128 banks_total=56 "
                "banks_active=56 banks_demoted=0 l2_pf_active=1 demoted_experts=0 freed_bytes=0 ram_bytes=0 "
@@ -663,6 +664,26 @@ class TheView(unittest.TestCase):
         self.assertEqual(sorted(view), sorted(PROMISED))
         self.assertEqual((view["free_mib"], view["free_slots"], view["park_rows"]), (0, 0, 0))
         self.assertEqual(view["mode"], "")
+
+    def test_the_class_breakdown_passes_through_as_one_value(self):
+        # FNX_L2_BANK_CLASS=1: the engine names its banks, and the breakdown travels as a single value with no spaces
+        # (serve/server.py's _l2_parse splits the line on whitespace, so a space here would split the figure).
+        line = ACTIVE_LINE.rstrip("\n") + " bank_cls=FREE:6,L2_COLD:36 bank_cls_hot_banks=20\n"
+        raw = StrataEngine._l2_parse(line)
+        self.assertEqual(raw["bank_cls"], "FREE:6,L2_COLD:36")
+        view = Service._l2_view(raw)
+        self.assertEqual(sorted(view), sorted(PROMISED))
+        self.assertEqual(view["bank_cls"], "FREE:6,L2_COLD:36")
+        self.assertEqual(view["bank_cls_hot_banks"], 20)
+
+    def test_a_run_that_never_named_its_banks_reports_the_knob_off(self):
+        # FNX_L2_BANK_CLASS=0 (the default): the engine's line carries no bank_cls at all, so the endpoint answers
+        # "off" instead of inventing a breakdown - and the key set the endpoint promises does not change shape.
+        raw = StrataEngine._l2_parse(ACTIVE_LINE)
+        self.assertNotIn("bank_cls", raw)
+        view = Service._l2_view(raw)
+        self.assertEqual(sorted(view), sorted(PROMISED))
+        self.assertEqual(view["bank_cls"], "off")
 
 
 class Http(unittest.TestCase):
