@@ -1,0 +1,975 @@
+//  FNX_L2_NATURALIZE moves an organ that a distillation run grew on the tier (payload class DISTILL_RW) into a seat
+//  in the cards' own cache, L1, and sends the coldest row that was sitting in that seat back down the tiers
+//  (src/l2_naturalize.hpp).  Nothing here reaches a GPU: the four questions the pass asks the cards -- which pool a
+//  layer's rows live in, how many seats that pool has, which slot an expert answers from, and who owns one seat --
+//  are answered out of two vectors, and the seat writes land on the same two vectors, so a desk walks the whole
+//  contract before a card ever does.
+//
+//  What has to hold, and which group below holds it:
+//
+//    1. the record list is one organ per line, with design 4.1.2's fields and nothing else: an unknown key is a
+//       refusal rather than a rule somebody thought they set, a record with no layer or no expert is a refusal, a
+//       second record for one (layer, expert) is a refusal, and every refusal names the line that got it wrong;
+//    2. the quiet boundary is four answers and never three -- a stream still copying, a graph still reading the
+//       tables, a bank leased out, or a decode worker reading weights -- and the reason says which one stopped it;
+//    3. seating prefers an empty seat, honours a seat hint only while that hint is free, and otherwise buys the
+//       seat from the coldest owner by the route file's heat, a tie going to the largest expert id so the choice
+//       never rides on the order the owners happened to be read back in;
+//    4. TP=2 is all-or-nothing: one row is the sum of both cards' slices, so a card that cannot seat an organ stops
+//       the organ rather than half-seating it and answering that layer wrong;
+//    5. the quota is the ceiling on seats: zero -- the default -- plans nothing and writes nothing, and the ceiling
+//       clamps a typo instead of seating a typo's worth of weights;
+//    6. apply and undo are each other's exact inverse, seat for seat and slot for slot, and the row an organ
+//       displaces loses its slot on the way in and gets the one it had on the way out;
+//    7. the same records against the same tables plan the same way twice, which is what makes one boot's L1 layout
+//       reproducible and keeps design 4.1's non-duplication promise alive;
+//    8. one seat holds one organ: a seat an earlier record took inside the same plan is stepped over, not stolen
+//       back, and planning leaves the caller's mirrors untouched until the write pass says otherwise.
+//    9. the payload's shape is said by src/bank128.hpp's own format_tag dictionary (design 3.1/4.2): the ledger
+//       takes those names and no others, the whole-row tags seat and the three delta tags are a known reservation
+//       this build refuses by name, and a name outside the dictionary -- a typo, a lower-case tag, a reserved slot
+//       -- is a refusal that says which line, never a quiet fall back to RAW.
+//   10. a ledger row is a whole expert, and a seat is one card's slice of it: row_slices() splits the row the only
+//       way TP can read it -- the cards' slices joined in card order -- and refuses anything that is not that sum
+//       with both numbers named, so an organ cut for one card is never seated whole across two.
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include "../src/l2_naturalize.hpp"
+
+static int fails = 0;
+static int marked = 0;
+static void verdict(const std::string& name) {
+    std::printf("%s: %s\n", name.c_str(), fails > marked ? "FAIL" : "ok");
+    marked = fails;
+}
+static void check(bool ok, const std::string& m) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", m.c_str());
+        ++fails;
+    }
+}
+
+namespace {
+
+using fnx::nat::Action;
+using fnx::nat::EMPTY;
+using fnx::nat::Move;
+using fnx::nat::Organ;
+using fnx::nat::Plan;
+using fnx::nat::Quiet;
+using fnx::nat::Seats;
+using fnx::nat::SlotBase;
+using fnx::nat::Write;
+
+// A stand-in for the model: 4 layers of 8 experts on 2 cards, in 2 pools.  The numbers are small on purpose --
+// every seat the planner can pick is one a test can write down by hand.
+constexpr int NL = 4;              // layers
+constexpr int NE = 8;              // experts per layer
+constexpr int NC = 2;              // cards, so TP=2 is the shape every plan has to survive
+constexpr int NP = 2;              // pools: layers 0 and 1 answer out of pool 0, layers 2 and 3 out of pool 1
+constexpr int SEATS_OF[NP] = {6, 5};
+constexpr int FIRST_OF[NP] = {0, 100};   // the engine's answer is `ec.s0[pool] + seat`
+
+struct Board {
+    int seats_of[NP];
+    int first_of[NP];
+    int layer_pool[NL];   // which pool one layer's rows answer out of
+    std::vector<std::vector<int>> own;   // own[card * NP + pool][seat] = the expert id sitting there, or EMPTY
+    std::vector<std::vector<int>> slot;  // slot[card][layer * NE + expert] = the slot it answers from, or EMPTY
+    std::vector<double> heat;            // expert-routes.bin's heat, per expert id (Model::score's own type)
+
+    Board() : heat(NL * NE, 0) {
+        for (int p = 0; p < NP; ++p) {
+            seats_of[p] = SEATS_OF[p];
+            first_of[p] = FIRST_OF[p];
+        }
+        for (int l = 0; l < NL; ++l) layer_pool[l] = (l < 2 ? 0 : 1);
+        for (int c = 0; c < NC; ++c) {
+            for (int p = 0; p < NP; ++p) own.push_back(std::vector<int>(seats_of[p], EMPTY));
+            slot.push_back(std::vector<int>(NL * NE, EMPTY));
+        }
+    }
+
+    // Seat one expert by hand, tables kept consistent the way the engine keeps them: an owner column and a slot.
+    void put(int card, int pool, int seat, int expert) {
+        own[card * NP + pool][seat] = expert;
+        slot[card][expert] = first_of[pool] + seat;
+    }
+    // ... on every card, which is the only state a real row is ever in.
+    void put_everywhere(int pool, int seat, int expert) {
+        for (int c = 0; c < NC; ++c) put(c, pool, seat, expert);
+    }
+    // Pack a pool on every card from its lowest seat upwards, with the given experts in the given order.
+    void pack(int pool, const int* experts, int n) {
+        for (int k = 0; k < n && k < seats_of[pool]; ++k) put_everywhere(pool, k, experts[k]);
+    }
+
+    static int t_pool_of(const void* ctx, int layer) {
+        const Board* b = static_cast<const Board*>(ctx);
+        return (layer >= 0 && layer < NL) ? b->layer_pool[layer] : EMPTY;
+    }
+    static int t_pool_seats(const void* ctx, int pool) {
+        const Board* b = static_cast<const Board*>(ctx);
+        return (pool >= 0 && pool < NP) ? b->seats_of[pool] : 0;
+    }
+    static int t_slot_of(const void* ctx, int card, int expert) {
+        const Board* b = static_cast<const Board*>(ctx);
+        if (card < 0 || card >= NC || expert < 0 || expert >= NL * NE) return EMPTY;
+        return b->slot[card][expert];
+    }
+    static int t_owner(const void* ctx, int card, int pool, int seat) {
+        const Board* b = static_cast<const Board*>(ctx);
+        if (card < 0 || card >= NC || pool < 0 || pool >= NP) return EMPTY;
+        const std::vector<int>& col = b->own[card * NP + pool];
+        return (seat >= 0 && seat < (int) col.size()) ? col[seat] : EMPTY;
+    }
+    static void t_set_slot_of(void* ctx, int card, int expert, int slot) {
+        Board* b = static_cast<Board*>(ctx);
+        if (card >= 0 && card < NC && expert >= 0 && expert < NL * NE) b->slot[card][expert] = slot;
+    }
+    static void t_set_owner(void* ctx, int card, int pool, int seat, int owner) {
+        Board* b = static_cast<Board*>(ctx);
+        if (card < 0 || card >= NC || pool < 0 || pool >= NP) return;
+        std::vector<int>& col = b->own[card * NP + pool];
+        if (seat >= 0 && seat < (int) col.size()) col[seat] = owner;
+    }
+    static int t_first_slot(const void* ctx, int pool) {
+        const Board* b = static_cast<const Board*>(ctx);
+        return (pool >= 0 && pool < NP) ? b->first_of[pool] : 0;
+    }
+
+    Seats seats() const {
+        Seats s;
+        s.ctx = this;
+        s.n_layers = NL;
+        s.n_experts = NE;
+        s.n_cards = NC;
+        s.pool_of = &t_pool_of;
+        s.pool_seats = &t_pool_seats;
+        s.slot_of = &t_slot_of;
+        s.owner = &t_owner;
+        s.score = heat.data();
+        return s;
+    }
+    Write writer() {
+        Write w;
+        w.ctx = this;
+        w.set_slot_of = &t_set_slot_of;
+        w.set_owner = &t_set_owner;
+        return w;
+    }
+    SlotBase slots() const {
+        SlotBase sb;
+        sb.ctx = this;
+        sb.first_slot = &t_first_slot;
+        return sb;
+    }
+
+    // What the tables looked like before a pass, so "restored" can mean every entry and not a sample of them.
+    std::vector<std::vector<int>> take_own() const { return own; }
+    std::vector<std::vector<int>> take_slot() const { return slot; }
+};
+
+struct Snap {
+    std::vector<std::vector<int>> own;
+    std::vector<std::vector<int>> slot;
+};
+static Snap take(const Board& b) {
+    Snap s;
+    s.own = b.take_own();
+    s.slot = b.take_slot();
+    return s;
+}
+static bool restored(const Snap& s, const Board& b) { return s.own == b.own && s.slot == b.slot; }
+
+static Organ organ(int layer, int expert, int hint = EMPTY) {
+    Organ o;
+    o.layer = layer;
+    o.expert = expert;
+    o.row_id = layer * NE + expert;
+    o.generation = 7;
+    o.payload_crc64 = 0x2b7575c2b6f84abfull;
+    o.organ_id = "g7-" + std::to_string(layer) + "-" + std::to_string(expert);
+    o.quant_target = "q4_k";
+    o.gate = "agree";
+    o.seat_hint = hint;
+    return o;
+}
+
+static const Action* action_for(const Plan& p, int organ_index) {
+    for (const Action& a : p.actions)
+        if (a.organ == organ_index) return &a;
+    return nullptr;
+}
+
+static std::string where(const char* tag, int card, int organ_index) {
+    return std::string(tag) + " (card " + std::to_string(card) + ", organ " + std::to_string(organ_index) + ")";
+}
+
+// No two organs in one plan may end up in one seat on one card, and no two may displace the same row.
+static void check_one_seat_one_organ(const Plan& p, const char* tag) {
+    for (size_t i = 0; i < p.actions.size(); ++i)
+        for (size_t j = i + 1; j < p.actions.size(); ++j)
+            for (int c = 0; c < NC; ++c) {
+                const Move& x = p.actions[i].card[c];
+                const Move& y = p.actions[j].card[c];
+                if (!x.taken || !y.taken) continue;
+                check(!(x.pool == y.pool && x.seat == y.seat),
+                      std::string(tag) + ": organs " + std::to_string(i) + " and " + std::to_string(j) +
+                      " both took card " + std::to_string(c) + "'s pool " + std::to_string(x.pool) + " seat " +
+                      std::to_string(x.seat));
+                if (x.victim >= 0 && y.victim >= 0)
+                    check(x.victim != y.victim,
+                          std::string(tag) + ": organs " + std::to_string(i) + " and " + std::to_string(j) +
+                          " both sent expert " + std::to_string(y.victim) + " home from card " + std::to_string(c));
+            }
+}
+
+// A plan is described by its numbers alone, so "the same plan twice" is a comparison and not a feeling.
+static std::string fingerprint(const Plan& p) {
+    std::string s;
+    s += "seated=" + std::to_string(p.seated) + " held=" + std::to_string(p.held) +
+         " no_room=" + std::to_string(p.no_room) + " cut=" + std::to_string(p.cut) +
+         " refused=" + std::to_string(p.refused) + "\n";
+    for (const Action& a : p.actions) {
+        s += "organ " + std::to_string(a.organ) + " expert " + std::to_string(a.expert) + " cards " +
+             std::to_string(a.cards_used) + ":";
+        for (int c = 0; c < a.cards_used; ++c)
+            s += " [" + std::to_string(a.card[c].pool) + "/" + std::to_string(a.card[c].seat) + "/victim " +
+                 std::to_string(a.card[c].victim) + "/slot " + std::to_string(a.card[c].victim_slot) +
+                 "/taken " + std::to_string(a.card[c].taken ? 1 : 0) + "]";
+        s += "\n";
+    }
+    return s;
+}
+
+// Which row goes home is what the recorded order must not change; which seat it came out of is a fact about
+// where that owner was sitting, and the plan puts the organ in exactly that seat.
+static std::string victims_of(const Plan& p) {
+    std::string s;
+    for (const Action& a : p.actions)
+        for (int c = 0; c < a.cards_used; ++c)
+            s += "organ " + std::to_string(a.organ) + " card " + std::to_string(c) + " victim " +
+                 std::to_string(a.card[c].victim) + "\n";
+    return s;
+}
+
+static std::string scratch() {
+    const char* t = std::getenv("TMPDIR");
+    std::string tmpl = std::string((t && *t) ? t : ".") + "/l2_nat_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* made = ::mkdtemp(buf.data());
+    return made ? std::string(made) : std::string();
+}
+
+static bool write_file(const std::string& path, const std::string& text) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const size_t put = std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+    return put == text.size();
+}
+
+}  // namespace
+
+int main() {
+    // ---------------------------------------------------------------- 1. the record list
+    {
+        std::vector<Organ> got;
+        std::string err;
+        const std::string good =
+            "# a graduation's ledger: one organ per line\n"
+            "layer=0 expert=3 row=41 gen=7 crc64=0x2b7575c2b6f84abf seat=5 organ=g7-0-3 quant=q4_k gate=agree "
+            "bank=${L2_GRADS}/g7.bank128\n"
+            "\n"
+            "   layer=2 expert=7 row=19 organ=g7-2-7 gate=agree   # trailing spaces and a comment\n"
+            "layer=3 expert=0 row=0 organ=g7-3-0\r\n";
+        check(fnx::nat::parse_records(good, got, err), "a well-formed list parses: " + err);
+        check(got.size() == 3, "three records in, three organs out, not " + std::to_string(got.size()));
+        if (got.size() == 3) {
+            check(got[0].layer == 0 && got[0].expert == 3, "the first organ is layer 0 expert 3");
+            check(got[0].row_id == 41, "the first organ names row 41 of its asset");
+            check(got[0].generation == 7, "the first organ belongs to generation 7");
+            check(got[0].payload_crc64 == 0x2b7575c2b6f84abfull, "the first organ's payload checksum round-trips");
+            check(got[0].seat_hint == 5, "the first organ hints at seat 5");
+            check(got[0].organ_id == "g7-0-3", "the first organ carries the graduation's own name");
+            check(got[0].quant_target == "q4_k" && got[0].gate == "agree", "the quant and the gate travel with it");
+            check(got[0].bank == "${L2_GRADS}/g7.bank128", "and so does the bank its bytes came out of");
+            check(got[1].bank.empty() && got[2].bank.empty(),
+                  "an organ that names no bank is still a record: it is the engine that needs the bytes");
+            check(got[1].layer == 2 && got[1].expert == 7 && got[1].seat_hint == EMPTY,
+                  "an organ without a seat hint is un-hinted, not hinted at seat 0");
+            check(got[2].layer == 3 && got[2].expert == 0 && got[2].generation == 0,
+                  "a record with no generation is generation 0, the first one");
+        }
+
+        got.clear();
+        check(fnx::nat::parse_records("", got, err) && got.empty(), "an empty list is an empty plan, not an error");
+        got.clear();
+        check(fnx::nat::parse_records("# only a header\n\n# and another comment\n", got, err) && got.empty(),
+              "a ledger of comments asks for nothing");
+
+        got.clear();
+        err.clear();
+        check(!fnx::nat::parse_records("layer=0 expert=1 ladder=2\n", got, err),
+              "a key the design does not name is refused, not ignored");
+        check(err.find("ladder") != std::string::npos && err.find("line 1") != std::string::npos,
+              "and the refusal says which key on which line: " + err);
+
+        got.clear();
+        err.clear();
+        check(!fnx::nat::parse_records("layer=1 expert=2\nlayer=0\n", got, err), "a record with no expert is refused");
+        check(err.find("line 2") != std::string::npos, "and it names the second line: " + err);
+
+        got.clear();
+        err.clear();
+        check(!fnx::nat::parse_records("expert=2\n", got, err), "a record with no layer is refused");
+
+        got.clear();
+        err.clear();
+        check(!fnx::nat::parse_records("layer=-1 expert=2\n", got, err), "a negative layer is refused");
+
+        got.clear();
+        err.clear();
+        check(!fnx::nat::parse_records("layer=1 expert=4\nlayer=1 expert=4\n", got, err),
+              "two records for one organ are refused: the winner would depend on the file");
+        check(err.find("again") != std::string::npos && err.find("line 2") != std::string::npos,
+              "and it says which line repeats: " + err);
+
+        got.clear();
+        err.clear();
+        check(!fnx::nat::parse_records("layer=1 expert=2 token=9\n", got, err), "a stray word is refused too");
+
+        const std::string dir = scratch();
+        check(!dir.empty(), "the desk has somewhere to write a ledger");
+        if (!dir.empty()) {
+            const std::string path = dir + "/graduates.txt";
+            check(write_file(path, good), "the ledger went to disk");
+            got.clear();
+            err.clear();
+            check(fnx::nat::load_records(path, got, err) && got.size() == 3, "the same list loads back: " + err);
+            err.clear();
+            check(!fnx::nat::load_records(dir + "/not-here.txt", got, err),
+                  "a missing ledger is a refusal with the path in it");
+            check(err.find("not-here.txt") != std::string::npos, "and the path is the one asked for: " + err);
+            check(write_file(path, "layer=0 expert=1 ladder=2\n"), "a bad ledger goes to disk too");
+            err.clear();
+            check(!fnx::nat::load_records(path, got, err) && err.find("line 1") != std::string::npos,
+                  "and loading it says which line of that file is wrong");
+        }
+        verdict("the record list is one organ per line and nothing else");
+    }
+
+    // ---------------------------------------------------------------- 2. the quiet boundary
+    {
+        Quiet q;
+        std::string why;
+        check(!fnx::nat::may_write(q, &why), "a pass with nothing answered yet may not write a seat");
+        check(why == "a card's stream is still copying", "it names the stream first: " + why);
+        q.stream_synced = true;
+        why.clear();
+        check(!fnx::nat::may_write(q, &why), "a synced stream alone is not quiet");
+        check(why == "a CUDA graph is still reading the tables", "it names the graph: " + why);
+        q.no_graph_inflight = true;
+        why.clear();
+        check(!fnx::nat::may_write(q, &why), "no graph alone is not quiet");
+        check(why == "a bank is leased out", "it names the lease: " + why);
+        q.lease_zero = true;
+        why.clear();
+        check(!fnx::nat::may_write(q, &why), "no lease alone is not quiet");
+        check(why == "a decode worker is reading weights", "it names the worker: " + why);
+        q.host_idle = true;
+        check(fnx::nat::may_write(q, &why), "four nothings together are a quiet boundary");
+        check(fnx::nat::may_write(q), "and the same answer without asking for a reason");
+
+        Quiet broken = q;
+        broken.stream_synced = false;
+        check(!fnx::nat::may_write(broken), "and taking one of the four away breaks it again");
+        verdict("a seat changes only while all four are standing still");
+    }
+
+    // ---------------------------------------------------------------- 3. which seat
+    {
+        // (a) an empty pool: the lowest seat, nobody displaced.
+        Board fresh;
+        std::vector<Organ> one = {organ(0, 2)};
+        Plan p = fnx::nat::plan(one, fresh.seats(), 8);
+        check(p.seated == 1 && p.actions.size() == 1, "one organ in an empty pool seats");
+        if (!p.actions.empty()) {
+            const Action& a = p.actions[0];
+            check(a.expert == 2 && a.cards_used == NC, "it is expert 2 of layer 0, seated on both cards");
+            for (int c = 0; c < NC; ++c) {
+                check(a.card[c].pool == 0 && a.card[c].seat == 0,
+                      where("the organ wants pool 0 seat 0", c, 0));
+                check(a.card[c].victim == EMPTY && a.card[c].victim_slot == EMPTY,
+                      where("an empty seat displaces nobody", c, 0));
+            }
+        }
+
+        // (b) a free seat in a busy pool: the free one wins, the hint does not buy a held seat.
+        Board half;
+        const int packed[5] = {0, 1, 2, 3, 4};
+        half.pack(0, packed, 5);              // seats 0..3 and 5 hold experts; seat 4 is the free one
+        for (int c = 0; c < NC; ++c) {
+            half.own[c * NP + 0][3] = EMPTY;  // ... and the free seat is 3, below the hint at 4
+            half.slot[c][3] = EMPTY;
+        }
+        std::vector<Organ> hinted = {organ(1, 6, 4)};   // expert id 14, hinting at a seat that is occupied
+        Plan hp = fnx::nat::plan(hinted, half.seats(), 8);
+        check(hp.seated == 1, "the hinted organ still seats, on the free seat");
+        if (!hp.actions.empty())
+            for (int c = 0; c < NC; ++c) {
+                check(hp.actions[0].card[c].seat == 3,
+                      where("a hint never buys a held seat: the free one wins", c, 0));
+                check(hp.actions[0].card[c].victim == EMPTY,
+                      where("and the free seat still displaces nobody", c, 0));
+            }
+        // a hint that is free wins, even when another seat is free below it...
+        Board hint_free;
+        hint_free.pack(0, packed, 5);
+        for (int c = 0; c < NC; ++c) {
+            hint_free.own[c * NP + 0][3] = EMPTY;
+            hint_free.slot[c][3] = EMPTY;
+            hint_free.own[c * NP + 0][0] = EMPTY;
+            hint_free.slot[c][0] = EMPTY;
+        }
+        std::vector<Organ> hinted2 = {organ(1, 6, 3)};
+        Plan hp2 = fnx::nat::plan(hinted2, hint_free.seats(), 8);
+        check(hp2.seated == 1 && hp2.actions[0].card[0].seat == 3,
+              "a free hint keeps its seat while a lower free seat is what an un-hinted organ would take");
+        // ... and an un-hinted organ takes the lowest free one instead.
+        std::vector<Organ> plain = {organ(1, 6)};
+        Plan hp3 = fnx::nat::plan(plain, hint_free.seats(), 8);
+        check(hp3.seated == 1 && hp3.actions[0].card[0].seat == 0,
+              "without a hint the lowest free seat is the seat");
+
+        // (c) a full pool: the coldest owner pays, by the route file's heat.
+        Board full;
+        const int owners[6] = {0, 1, 2, 3, 4, 5};
+        full.pack(0, owners, 6);
+        full.heat[0] = 500;
+        full.heat[1] = 100;
+        full.heat[2] = 300;
+        full.heat[3] = 100;
+        full.heat[4] = 100;
+        full.heat[5] = 100;
+        std::vector<Organ> cold = {organ(0, 7)};      // expert id 7: nothing owns it
+        Plan cp = fnx::nat::plan(cold, full.seats(), 8);
+        check(cp.seated == 1, "a full pool still seats, by displacing somebody");
+        if (!cp.actions.empty())
+            for (int c = 0; c < NC; ++c) {
+                check(cp.actions[0].card[c].victim == 5,
+                      where("three owners tie at the coldest score and the largest expert id pays", c, 0));
+                check(cp.actions[0].card[c].seat == 5, "the coldest owner's own seat is the seat");
+                check(cp.actions[0].card[c].victim_slot == 0 + 5,
+                      "the victim's old slot number is remembered for the way back");
+            }
+        // a colder owner elsewhere wins outright
+        Board colder = full;
+        colder.heat[2] = 1;
+        Plan c2 = fnx::nat::plan(cold, colder.seats(), 8);
+        check(!c2.actions.empty() && c2.actions[0].card[0].victim == 2 && c2.actions[0].card[0].seat == 2,
+              "one genuinely colder owner takes the blame, whoever is numbered higher");
+
+        // (d) no heat at all: still deterministic, still the largest expert id
+        Board dark;
+        dark.pack(0, owners, 6);
+        Seats noseat = dark.seats();
+        noseat.score = nullptr;
+        Plan d1 = fnx::nat::plan(cold, noseat, 8);
+        Plan d2 = fnx::nat::plan(cold, noseat, 8);
+        check(!d1.actions.empty() && d1.actions[0].card[0].victim == 5,
+              "with no route file the pick is the largest expert id, not whatever the table happened to read first");
+        check(fingerprint(d1) == fingerprint(d2), "and it is the same pick twice over");
+
+        // (e) the same owners written down in the other order pick the same victim
+        Board flipped;
+        const int backwards[6] = {5, 4, 3, 2, 1, 0};
+        flipped.pack(0, backwards, 6);
+        flipped.heat = full.heat;
+        Plan f1 = fnx::nat::plan(cold, flipped.seats(), 8);
+        const bool same_victim = !f1.actions.empty() && !cp.actions.empty() &&
+                                   f1.actions[0].card[0].victim == cp.actions[0].card[0].victim;
+        check(same_victim, "the order the owners were recorded in changes nothing about who is coldest");
+        verdict("an empty seat wins, a hint buys only a free one, and the coldest owner pays otherwise");
+    }
+
+    // ---------------------------------------------------------------- 4. TP=2 is all-or-nothing
+    {
+        Board b;
+        const int owners[6] = {0, 1, 2, 3, 4, 5};
+        b.pack(0, owners, 6);            // both cards full
+        b.slot[1][2] = EMPTY;             // ... and card 1 alone has the seat under expert 2 loose
+        b.own[1 * NP + 0][2] = EMPTY;
+        std::vector<Organ> two = {organ(0, 6)};    // expert id 6, unseated everywhere
+        // card 0 is full: its coldest is 5. card 1 has seat 2 free. Both must be seated or neither is.
+        b.heat[0] = 500; b.heat[1] = 500; b.heat[2] = 500; b.heat[3] = 500; b.heat[4] = 500; b.heat[5] = 1;
+        Plan p = fnx::nat::plan(two, b.seats(), 8);
+        check(p.seated == 1 && p.actions.size() == 1, "a card with room seats it on both cards, and both moves exist");
+        if (!p.actions.empty()) {
+            const Action& a = p.actions[0];
+            check(a.cards_used == NC && a.card[0].taken && a.card[1].taken,
+                  "no card is left out of the row: half a row is a wrong answer, not a faster one");
+            check(a.card[1].seat == 2 && a.card[1].victim == EMPTY, "card 1 uses its free seat");
+            check(a.card[0].victim == 5, "card 0 buys its seat from its coldest owner");
+        }
+
+        // A card that cannot seat it at all stops the organ everywhere.
+        Board jammed;
+        jammed.pack(0, owners, 6);
+        jammed.seats_of[0] = 0;          // a pool with no seat in it at all, on every card at once
+        // The fixture's seat counts are per pool and therefore shared by both cards, so this is the shape
+        // "no card can hold it": the organ is counted as no_room and seated nowhere, never on one card.
+        Plan jp = fnx::nat::plan(two, jammed.seats(), 8);
+        check(jp.seated == 0 && jp.no_room == 1 && jp.actions.empty(),
+              "no room anywhere is no seat at all, and the organ is counted as no_room rather than half-seated");
+
+        // A layer whose pool the engine does not know is refused rather than guessed.
+        Board nopool;
+        std::vector<Organ> odd = {organ(0, 0)};
+        Seats s = nopool.seats();
+        s.pool_of = [](const void*, int) -> int { return -1; };
+        Plan np = fnx::nat::plan(odd, s, 8);
+        check(np.seated == 0 && np.no_room == 1, "a layer with no pool seats nothing, and says so in the count");
+
+        // Already seated on both cards: held, and nothing to do or to log.
+        Board held_board;
+        held_board.put_everywhere(0, 0, 2);
+        std::vector<Organ> two2 = {organ(0, 2)};
+        Snap before = take(held_board);
+        Plan hp = fnx::nat::plan(two2, held_board.seats(), 8);
+        check(hp.seated == 0 && hp.held == 1 && hp.actions.empty(),
+              "an organ every card already holds is held, not re-seated and not logged as work every tick");
+        check(restored(before, held_board), "and holding it writes nothing at all");
+        verdict("one card short is no seat at all, and a row is seated on every card or on none");
+    }
+
+    // ---------------------------------------------------------------- 5. the quota
+    {
+        Board b;
+        std::vector<Organ> list;
+        for (int e = 0; e < 6; ++e) list.push_back(organ(0, e));
+        Plan p0 = fnx::nat::plan(list, b.seats(), 0);
+        check(p0.actions.empty() && p0.seated == 0 && p0.cut == 6,
+              "a quota of zero -- the default -- reads nothing, plans nothing and cuts the whole list");
+        Snap snap = take(b);
+        fnx::nat::apply(p0, b.writer(), b.slots());
+        check(restored(snap, b), "and applying an empty plan writes nothing to either card");
+        fnx::nat::undo(p0, b.writer());
+        check(restored(snap, b), "and undoing one writes nothing either");
+
+        Plan p2 = fnx::nat::plan(list, b.seats(), 2);
+        check(p2.seated == 2 && p2.cut == 4 && p2.actions.size() == 2,
+              "a quota of two seats two organs and cuts the rest, in the ledger's own order");
+        if (p2.actions.size() == 2) {
+            check(action_for(p2, 0) != nullptr && action_for(p2, 1) != nullptr &&
+                      action_for(p2, 2) == nullptr,
+                  "the two seated organs are the first two records, not whichever two came to mind");
+            check(p2.actions[0].card[0].seat == 0 && p2.actions[1].card[0].seat == 1,
+                  "they land on different seats: the quota does not stack them");
+        }
+        Plan pbig = fnx::nat::plan(list, b.seats(), 4096);
+        check(pbig.seated == 6 && pbig.cut == 0, "a quota over the list seats the whole list");
+
+        check(fnx::nat::clamp_quota(-7) == 0, "a negative quota is zero, not a very large number");
+        check(fnx::nat::clamp_quota(0) == 0, "zero stays zero");
+        check(fnx::nat::clamp_quota(fnx::nat::QUOTA_CEILING) == fnx::nat::QUOTA_CEILING,
+              "the ceiling itself passes through");
+        check(fnx::nat::clamp_quota(fnx::nat::QUOTA_CEILING + 1) == fnx::nat::QUOTA_CEILING,
+              "a typo over the ceiling becomes the ceiling, and never a typo's worth of weight writes");
+        check(fnx::nat::knob_says("1"), "the switch is on for exactly 1");
+        check(!fnx::nat::knob_says("0") && !fnx::nat::knob_says("") && !fnx::nat::knob_says("1x") &&
+                  !fnx::nat::knob_says("true") && !fnx::nat::knob_says(nullptr),
+              "and off for anything else, including a 1 with a word after it");
+        verdict("the quota is a ceiling on seats, and zero is a pass that does nothing");
+    }
+
+    // ---------------------------------------------------------------- 6. records that are not this model
+    {
+        Board b;
+        std::vector<Organ> list = {organ(4, 0), organ(0, 3)};
+        Plan p = fnx::nat::plan(list, b.seats(), 8);
+        check(p.refused == 1 && p.seated == 1, "a record outside the model is refused and its neighbour still seats");
+        check(p.why.find("layer 4") != std::string::npos && p.why.find("4 x 8") != std::string::npos,
+              "and the first refusal says what it got wrong: " + p.why);
+
+        std::vector<Organ> wide = {organ(0, 8)};
+        Plan w = fnx::nat::plan(wide, b.seats(), 8);
+        check(w.refused == 1 && w.actions.empty(), "an expert number over the model's count is refused too");
+
+        // A record list for a bigger model never writes a seat, whatever else it promised.
+        Snap before = take(b);
+        fnx::nat::apply(p, b.writer(), b.slots());
+        check(!restored(before, b), "the good record did write its seat");
+        fnx::nat::undo(p, b.writer());
+        check(restored(before, b), "and the pass takes it back, refusal and all");
+        verdict("a record that does not describe this model is refused with a reason");
+    }
+
+    // ---------------------------------------------------------------- 7. apply and undo are inverses
+    {
+        Board b;
+        const int owners[6] = {0, 1, 2, 3, 4, 5};
+        b.pack(0, owners, 6);
+        const int p1owners[5] = {8, 9, 10, 11, 12};
+        b.pack(1, p1owners, 5);          // pool 1 is full on both cards too
+        for (int e = 0; e < 6; ++e) b.heat[e] = 600 - 100 * e;
+        for (int e = 8; e < 13; ++e) b.heat[e] = 400 - 10 * e;
+
+        std::vector<Organ> list = {organ(0, 6),     // expert id 6,  pool 0, full  -> displaces somebody
+                                   organ(1, 7),     // expert id 15, pool 0, full  -> displaces somebody else
+                                   organ(2, 3),     // expert id 19, pool 1, full  -> displaces somebody
+                                   organ(3, 4)};    // expert id 28, pool 1, full  -> displaces somebody
+        Plan p = fnx::nat::plan(list, b.seats(), 8);
+        check(p.seated == 4, "four organs, four pools' worth of seats: all four seat");
+        check_one_seat_one_organ(p, "planning alone must not share a seat");
+
+        const Snap before = take(b);
+        fnx::nat::apply(p, b.writer(), b.slots());
+
+        for (const Action& a : p.actions)
+            for (int c = 0; c < a.cards_used; ++c) {
+                const Move& mv = a.card[c];
+                if (!mv.taken) continue;
+                check(b.own[c * NP + mv.pool][mv.seat] == a.expert,
+                      where("the owner column names the organ", c, a.organ));
+                check(b.slot[c][a.expert] == b.first_of[mv.pool] + mv.seat,
+                      where("the organ's slot is the pool's first slot plus the seat", c, a.organ));
+                if (mv.victim >= 0) {
+                    check(b.slot[c][mv.victim] == EMPTY,
+                          where("the row it displaced has no slot to answer from any more", c, a.organ));
+                    check(mv.victim_slot == b.first_of[mv.pool] + mv.seat,
+                          where("the victim's remembered slot is the one it had", c, a.organ));
+                }
+            }
+        check(!restored(before, b), "and the tables really moved");
+
+        fnx::nat::undo(p, b.writer());
+        check(restored(before, b), "undo returns every owner entry and every slot number, not a sample of them");
+
+        // Twice through, twice back: a pass that fails half way and retries cannot drift.
+        fnx::nat::apply(p, b.writer(), b.slots());
+        fnx::nat::undo(p, b.writer());
+        fnx::nat::apply(p, b.writer(), b.slots());
+        check(!restored(before, b), "the third apply is still an apply");
+        fnx::nat::undo(p, b.writer());
+        check(restored(before, b), "and the third undo is still an undo");
+
+        // An organ that displaced nobody leaves an empty seat behind, which is where a zero boot put it anyway.
+        Board open_board;
+        std::vector<Organ> just_one = {organ(0, 2)};
+        Plan one = fnx::nat::plan(just_one, open_board.seats(), 8);
+        const Snap clean = take(open_board);
+        fnx::nat::apply(one, open_board.writer(), open_board.slots());
+        check(open_board.own[0 * NP + 0][0] == 2 && open_board.slot[0][2] == 0,
+              "seating into an empty seat writes the owner and the slot");
+        fnx::nat::undo(one, open_board.writer());
+        check(restored(clean, open_board), "and undoing it leaves an empty seat and an unset slot, exactly as it was");
+        verdict("apply and undo are each other's exact inverse, seat for seat and slot for slot");
+    }
+
+    // ---------------------------------------------------------------- 8. determinism
+    {
+        auto fixture = [](const int* order) {
+            Board b;
+            b.pack(0, order, 6);
+            for (int e = 0; e < 6; ++e) b.heat[e] = 300;      // every owner equally cold
+            const int tail[5] = {16, 17, 18, 19, 20};
+            b.pack(1, tail, 5);
+            for (int e = 16; e < 21; ++e) b.heat[e] = 200;
+            return b;
+        };
+        std::vector<Organ> list = {organ(0, 6), organ(1, 7), organ(2, 3), organ(3, 4), organ(0, 5)};
+        // organ(0, 5) is expert id 5, which pool 0 already owns, and organ(2, 3) is expert id 19, which
+        // pool 1 owns: both of those are held, not re-seated, so three of the five records ask for a seat.
+        const int ascending[6] = {0, 1, 2, 3, 4, 5};
+        const int shuffled[6] = {4, 0, 5, 2, 1, 3};
+
+        Board a = fixture(ascending);
+        Board b = fixture(shuffled);
+        Plan pa = fnx::nat::plan(list, a.seats(), 8);
+        Plan pb = fnx::nat::plan(list, b.seats(), 8);
+        check(victims_of(pa) == victims_of(pb),
+              "the same ledger over the same owners in a different recorded order sends the same rows home");
+        check(pa.seated == 3 && pa.held == 2,
+              "three organs seat and the two rows both cards already hold stay held");
+
+        Plan again = fnx::nat::plan(list, a.seats(), 8);
+        check(fingerprint(pa) == fingerprint(again), "and planning the same thing twice changes nothing about it");
+
+        // A whole pass, applied, undone and applied again, lands on the same tables.
+        const Snap start = take(a);
+        fnx::nat::apply(pa, a.writer(), a.slots());
+        fnx::nat::undo(pa, a.writer());
+        check(restored(start, a), "a round trip is the identity on the tables");
+        fnx::nat::apply(pa, a.writer(), a.slots());
+        const Snap after = take(a);
+        Board a2 = fixture(ascending);
+        fnx::nat::apply(again, a2.writer(), a2.slots());
+        check(after.own == a2.own && after.slot == a2.slot,
+              "a second boot applies the same plan to the same tables and gets the same L1 layout");
+        verdict("the same ledger on the same cards plans, writes and restores the same way every time");
+    }
+
+    // ---------------------------------------------------------------- 9. one seat, one organ
+    {
+        // One loose seat, three organs: the first takes it, the other two must buy their seats from owners, and
+        // none of the three may end up in the same place.
+        Board b;
+        const int owners[6] = {0, 1, 2, 3, 4, 5};
+        b.pack(0, owners, 6);
+        for (int c = 0; c < NC; ++c) {
+            b.own[c * NP + 0][5] = EMPTY;
+            b.slot[c][5] = EMPTY;
+        }
+        std::vector<Organ> list = {organ(0, 6), organ(1, 6), organ(1, 7)};   // expert ids 6, 14, 15
+        Plan p = fnx::nat::plan(list, b.seats(), 8);
+        check(p.seated == 3, "three organs seat in a pool with one loose seat and five owners to displace");
+        if (p.actions.size() == 3) {
+            check(p.actions[0].card[0].seat == 5 && p.actions[0].card[0].victim == EMPTY,
+                  "the loose seat goes to the first record in the ledger");
+            check(p.actions[1].card[0].seat != 5 && p.actions[2].card[0].seat != 5,
+                  "a seat an earlier record took is stepped over, not stolen back");
+            check_one_seat_one_organ(p, "one loose seat and two displacements");
+        }
+
+        // No loose seat at all: every organ pays an owner, and the owners never repeat.
+        Board full;
+        full.pack(0, owners, 6);
+        std::vector<Organ> three = {organ(0, 6), organ(1, 6), organ(1, 7)};
+        Plan fp = fnx::nat::plan(three, full.seats(), 8);
+        check(fp.seated == 3, "a full pool still seats three organs");
+        if (fp.actions.size() == 3) {
+            check(fp.actions[0].card[0].victim == 5 && fp.actions[1].card[0].victim == 4 &&
+                      fp.actions[2].card[0].victim == 3,
+                  "all equally cold, so the largest expert id pays first, then the next, and never the same row twice");
+            check_one_seat_one_organ(fp, "a full pool, three organs, three different victims");
+        }
+
+        // Planning reads the cards; it never writes them.
+        Board watched;
+        watched.pack(0, owners, 6);
+        const Snap untouched = take(watched);
+        fnx::nat::plan(three, watched.seats(), 8);
+        check(restored(untouched, watched), "a plan on its own leaves both cards' tables exactly as it found them");
+
+        // A plan is bounded by the quota even when the pool could take more.
+        Board wide;
+        const int small[6] = {0, 1, 2, 3, 4, 5};
+        wide.pack(0, small, 6);
+        std::vector<Organ> many;
+        for (int e = 0; e < 8; ++e) many.push_back(organ(0, e));
+        for (int e = 0; e < 4; ++e) many.push_back(organ(1, e));
+        Plan mp = fnx::nat::plan(many, wide.seats(), 3);
+        // Records 0..5 name rows both cards already answer from, so they are held; 6, 7 and 8 buy the quota;
+        // 9, 10 and 11 arrive after the quota is spent and are cut.
+        check(mp.seated == 3 && mp.held == 6 && mp.cut == 3,
+              "twelve records and a quota of three: three seat, six are already held, three are cut");
+        check_one_seat_one_organ(mp, "a quota's worth of organs out of a full pool");
+        verdict("one seat holds one organ, and planning never touches the cards");
+    }
+
+    // ---------------------------------------------------------------- 10. the payload's tag is the bank's dictionary
+    {
+        // The names are borrowed, not invented: a graduation writes what src/bank128.hpp calls a bank, and this
+        // ledger carries that exact name.  The four whole-row tags seat today; the three delta tags are design
+        // 4.2's reservation -- known, parseable, refused by name -- so the contract can be held on a desk now and
+        // the decoder can arrive in Step 2 without either side changing the file format.
+        static const char* WHOLE[] = {"RAW", "GGUF_ROW", "SAFETENSORS_TENSOR", "AUDIO_FRAME"};
+        static const char* DELTA[] = {"LOWRANK_DELTA", "ACTIVE_CHAN_DELTA", "BITPLANE_SLICE"};
+
+        Organ fresh;
+        fresh.layer = 0;
+        fresh.expert = 1;
+        check(fresh.format_tag == "RAW", "a record that names no tag carries the whole-row default, not a guess");
+        check(!fnx::nat::organ_is_delta(fresh), "and the default is a row this build can seat");
+
+        for (const char* name : WHOLE) {
+            std::vector<Organ> got;
+            std::string err;
+            const std::string line =
+                "layer=0 expert=1 organ=t-" + std::string(name) + " tag=" + std::string(name) + "\n";
+            check(fnx::nat::parse_records(line, got, err) && got.size() == 1,
+                  "the whole-row tag " + std::string(name) + " walks through the parser: " + err);
+            if (got.size() != 1) continue;
+            check(got[0].format_tag == name, "and keeps its exact name: " + std::string(name));
+            check(!fnx::nat::organ_is_delta(got[0]), "and is seated, not refused: " + std::string(name));
+        }
+
+        for (const char* name : DELTA) {
+            std::vector<Organ> got;
+            std::string err;
+            const std::string line = "layer=2 expert=5 organ=g9-delta tag=" + std::string(name) + "\n";
+            check(fnx::nat::parse_records(line, got, err) && got.size() == 1,
+                  "the delta tag " + std::string(name) + " is known, not a typo to refuse: " + err);
+            if (got.size() != 1) continue;
+            check(got[0].format_tag == name, "and travels through the ledger untouched: " + std::string(name));
+            check(fnx::nat::organ_is_delta(got[0]), "and is recognised as half a story: " + std::string(name));
+            const std::string refusal = fnx::nat::delta_refusal(got[0]);
+            check(refusal.find(name) != std::string::npos && refusal.find("g9-delta") != std::string::npos &&
+                      refusal.find("whole rows") != std::string::npos,
+                  "and the refusal names both the organ and its tag: " + refusal);
+        }
+
+        // The dictionary, walked from the dictionary rather than from a list copied into this test: if bank128
+        // takes a new tag tomorrow, an organ written with that tag today must not read as a delta by accident.
+        for (unsigned char t = fnx::bank128::TagUnknown + 1; t < fnx::bank128::TagCount; ++t) {
+            const std::string name = fnx::bank128::tag_name(t);
+            std::vector<Organ> got;
+            std::string err;
+            check(fnx::bank128::tag_known(fnx::bank128::tag_from_name(name)),
+                  "bank128's own name for tag " + std::to_string(t) + " is a tag it knows");
+            check(fnx::nat::parse_records("layer=0 expert=2 tag=" + name + "\n", got, err) && got.size() == 1,
+                  "and the ledger accepts it: " + name + " -- " + err);
+            if (got.size() != 1) continue;
+            check(fnx::nat::organ_is_delta(got[0]) == fnx::bank128::delta_tag(t),
+                  "and calls it a delta exactly when bank128 does: " + name);
+        }
+
+        // Outside the dictionary there is no nearest tag. A typo, a lower-case name, a slot the dictionary has
+        // reserved but not taken, and an empty value are each a refusal that names the line it went wrong on.
+        std::vector<Organ> got;
+        std::string err;
+        check(!fnx::nat::parse_records("layer=0 expert=1 tag=MYSTERY_TAG\n", got, err),
+              "a tag nobody defined is refused");
+        check(err.find("MYSTERY_TAG") != std::string::npos && err.find("line 1") != std::string::npos,
+              "and the refusal repeats the tag and the line: " + err);
+        check(err.find("outside the bank128 dictionary") != std::string::npos,
+              "and says plainly that the dictionary does not hold it: " + err);
+
+        check(!fnx::nat::parse_records("layer=0 expert=1\nlayer=1 expert=2 tag=raw\n", got, err),
+              "a tag that differs only by case is a different string, and is refused");
+        check(err.find("line 2") != std::string::npos && err.find("raw") != std::string::npos,
+              "naming the second line: " + err);
+
+        check(!fnx::nat::parse_records("layer=0 expert=1 tag=RESERVED_80\n", got, err),
+              "a reserved slot is refused too, rather than guessed at");
+        check(err.find("reserved a slot") != std::string::npos, "and says it is a slot: " + err);
+
+        check(!fnx::nat::parse_records("layer=0 expert=1 tag=\n", got, err), "an empty tag is refused");
+        check(err.find("outside the bank128 dictionary") != std::string::npos, "as not a tag: " + err);
+
+        // A refused record leaves the ledger holding nothing half-parsed: the caller's vector is the parser's to
+        // clear, and a caller that went on seating would otherwise seat the previous line's organ twice.
+        check(got.empty(), "and a refusal hands back no organ at all, not the last one it read");
+        verdict("a payload's shape is named by bank128's dictionary, and a delta is a reservation this build says so");
+    }
+
+    {
+        // 11. One ledger row is a whole expert, and a card's seat holds one card's slice of it.  row_slices() is the
+        //     only place that says how the two are related (src/l2_naturalize.hpp), and there is one right answer:
+        //     the row is the cards' slices joined end to end in card order.  Anything that is not that sum is a
+        //     refusal that names both numbers, because half a row seated as a whole one answers the layer wrong --
+        //     the same mistake the pairing rule above refuses to make, one level further down.
+        using fnx::nat::Slice;
+
+        // (a) a single card: the row and the slice are the same thing, from byte 0.
+        {
+            const std::size_t one[1] = {4096};
+            Slice got[1] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, one, 1, got, err), "one card holds a one-card row whole: " + err);
+            check(got[0].off == 0 && got[0].bytes == 4096, "and its slice is the whole row from byte 0");
+        }
+
+        // (b) TP=2 at equal width: the shape the model is actually built with.
+        {
+            const std::size_t two[2] = {2048, 2048};
+            Slice got[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, two, 2, got, err), "two equal slices make one row: " + err);
+            check(got[0].off == 0 && got[0].bytes == 2048, "card 0 takes the row's front half");
+            check(got[1].off == 2048 && got[1].bytes == 2048, "card 1 takes the back half, in card order");
+            check(got[1].off + got[1].bytes == 4096, "and the last slice ends exactly at the row's end");
+        }
+
+        // (c) uneven cards. A slice is a card's own gu_e_stride + down_e_stride, so two cards of different FF share
+        //     are not equal widths, and the offsets have to follow the sizes rather than a fixed half.
+        {
+            const std::size_t odd[2] = {1536, 2560};
+            Slice got[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, odd, 2, got, err), "unequal slices still make one row: " + err);
+            check(got[0].off == 0 && got[0].bytes == 1536, "card 0 stays at the front");
+            check(got[1].off == 1536 && got[1].bytes == 2560, "and card 1 starts where card 0 ends, not at 2048");
+        }
+
+        // (d) eight cards, because Action::card is sized for 8 and a plan can ask for all of them.
+        {
+            std::size_t eight[8];
+            for (int c = 0; c < 8; ++c) eight[c] = 512;
+            Slice got[8] = {};
+            std::string err;
+            check(fnx::nat::row_slices(4096, eight, 8, got, err), "eight slices of 512 make the row whole: " + err);
+            bool walk = true;
+            for (int c = 0; c < 8; ++c) walk = walk && got[c].off == (std::size_t) c * 512 && got[c].bytes == 512;
+            check(walk, "and the walk is the card order, one slice after another");
+        }
+
+        // (e) a row that is one card's worth against two cards' worth of seats: refused, and the refusal repeats
+        //     both figures so the operator knows which side of the mismatch to look at.
+        {
+            const std::size_t two[2] = {2048, 2048};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(2048, two, 2, got, err), "a one-card row is not a two-card row");
+            check(err.find("2048") != std::string::npos && err.find("4096") != std::string::npos,
+                  "and the refusal names the row's bytes and the slices' sum: " + err);
+        }
+
+        // (f) and the other way round: more row than there are seats for it.
+        {
+            const std::size_t two[2] = {2048, 1024};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(6144, two, 2, got, err), "a row longer than both slices is refused too");
+            check(err.find("6144") != std::string::npos && err.find("3072") != std::string::npos,
+                  "with both numbers again: " + err);
+        }
+
+        // (g) a card that holds nothing cannot be part of a row: it would be seated as an empty slice and the layer
+        //     would silently lose a share.
+        {
+            const std::size_t hole[2] = {2048, 0};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(2048, hole, 2, got, err), "a card with no slice is refused");
+            check(err.find("card 1") != std::string::npos, "and the refusal says which card: " + err);
+        }
+
+        // (h) the shapes a caller gets wrong rather than the model does.
+        {
+            const std::size_t two[2] = {2048, 2048};
+            Slice got[2] = {};
+            std::string err;
+            check(!fnx::nat::row_slices(4096, nullptr, 2, got, err), "no slice sizes is a refusal, not a guess");
+            check(!fnx::nat::row_slices(4096, two, 0, got, err), "and so is no card at all");
+            check(!fnx::nat::row_slices(4096, two, -1, got, err), "or a negative one");
+            check(!fnx::nat::row_slices(4096, two, 2, nullptr, err), "and no room for the answers");
+            check(!fnx::nat::row_slices(0, two, 2, got, err), "a zero byte row is no row between two cards");
+        }
+
+        // (i) arithmetic, so it is repeatable: the same sizes asked twice answer the same way, which is what keeps
+        //     one boot's seat layout reproducible (group 8's promise, one level down).
+        {
+            const std::size_t two[2] = {1000, 2000};
+            Slice a[2] = {}, b[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(3000, two, 2, a, err) && fnx::nat::row_slices(3000, two, 2, b, err),
+                  "the same sizes answer twice");
+            check(a[0].off == b[0].off && a[0].bytes == b[0].bytes && a[1].off == b[1].off && a[1].bytes == b[1].bytes,
+                  "and both answers are the same bytes");
+        }
+
+        verdict("a ledger row is the cards' slices joined in card order, and anything else is refused by both numbers");
+    }
+
+    std::printf("l2_naturalize_test: %d check(s) failed\n", fails);
+    return fails ? 1 : 0;
+}

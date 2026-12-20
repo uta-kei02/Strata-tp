@@ -1574,18 +1574,24 @@ class StrataEngine:
             return self._l2_cmd("L2STATUS", timeout)
 
     def l2_demote(self, target_free_mib: int = 0, release_mib: int | None = None, all_: bool = False,
-                  allow_pf_bypass: bool = True, timeout: float = 30.0) -> dict:
-        """`L2DEMOTE target_free_mib=.. release_mib=.. all=.. allow_pf_bypass=..`: room on the tier, in MiB, while
-        the LLM keeps serving.  The ask the tier already satisfies takes nothing and says so (idempotent)."""
+                  allow_pf_bypass: bool = True, timeout: float = 30.0, tenant: str = "") -> dict:
+        """`L2DEMOTE target_free_mib=.. release_mib=.. all=.. allow_pf_bypass=.. tenant=..`: room on the tier, in
+        MiB, while the LLM keeps serving.  The ask the tier already satisfies takes nothing and says so
+        (idempotent).
+
+        `tenant` is who is borrowing the banks (Step 1a's ledger).  Empty - every caller here until a window
+        learned the word - leaves the line exactly as it was; the engine then files the banks in nobody's column,
+        which is what an untagged draw has always done."""
         with self._exclusive_control():
             return self._l2_cmd("L2DEMOTE " + " ".join((
                 f"target_free_mib={int(target_free_mib)}",
                 "release_mib=" + ("none" if release_mib is None else str(int(release_mib))),
                 "all=" + ("1" if all_ else "0"),
-                "allow_pf_bypass=" + ("1" if allow_pf_bypass else "0"))), timeout)
+                "allow_pf_bypass=" + ("1" if allow_pf_bypass else "0")))
+                + (f" tenant={tenant}" if str(tenant or "").strip() else ""), timeout)
 
     def l2_promote(self, restore_mib: int | None = None, all_: bool = True, timeout: float = 30.0,
-                   mode: str = "") -> dict:
+                   mode: str = "", tenant: str = "") -> dict:
         """`L2PROMOTE restore_mib=.. all=.. mode=..`: the banks back on the tier.  A bank the card will not give
         back stops the walk there - what came back is live, the rest keep answering from L3, and ok=false says so.
 
@@ -1599,6 +1605,8 @@ class StrataEngine:
             word = str(mode or "").strip().lower()
             if word in L2_PROMOTE_MODES:
                 line += f" mode={word}"
+            if str(tenant or "").strip():
+                line += f" tenant={str(tenant).strip()}"
             return self._l2_cmd(line, timeout)
 
     def _l2_cmd(self, cmd: str, timeout: float) -> dict:
@@ -5676,6 +5684,14 @@ class Service:
         "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
         "freed_vram_bytes": 0, "ram_delta_bytes": 0, "last_demote_ms": 0.0, "last_promote_ms": 0.0,
         "free_mib": 0, "free_slots": 0, "park_rows": 0, "mode": "",
+        # The three keys of FNX_L2_BANK_CLASS (`bank_cls` / `bank_cls_hot_banks` / `bank_tenants`) deliberately have
+        # no entry here at all.  Off (the default) the engine's status line names no bank - src/l2_banks.cu:1346
+        # guards the whole block, so the wire carries none of the three words - and an answer that never got asked
+        # gains no key: the endpoint keeps exactly the key set a build without the feature has, byte for byte the one
+        # a production run answers.  Writing "off" or 0 in this table would be a second way to say "the knob is off"
+        # and would show up as an added key to a caller that diffs key sets.  On, the engine's own "FREE:6,L2_COLD:36",
+        # the figure behind it, and - only while a borrower actually holds banks - "img_core:6,clip:2" are copied in
+        # below from the line.  A caller reads the absence with view.get("bank_tenants", "").
     }
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
@@ -5722,17 +5738,30 @@ class Service:
     @staticmethod
     def _l2_view(raw: dict) -> dict:
         """the engine's line in the shape the endpoints promise: the tier's ordinal spelled out (tier_gpu), the two
-        running totals named in full, and every key present even when the engine's line left it out.
+        running totals named in full, and every key present even when the engine's line left it out - except the
+        three keys FNX_L2_BANK_CLASS added, which appear only while the engine's line names them.
 
         The three seat figures (`free_mib` / `free_slots` / `park_rows`) are the empty-slot ledger of src/l2_banks.hpp:
         mapped arena memory that owns nobody after a promote in "empty" mode, the same rows named the way a policy
         picks them, and every row this lease still answers from L3.  They are a different thing from `tier_free_mib`,
         which is what the driver reports as free; a caller that handed the card its room back reads the first to see
-        the tier refilling itself.  `mode` is the word the engine understood on a move line ("" on a status)."""
+        the tier refilling itself.  `mode` is the word the engine understood on a move line ("" on a status).
+        `bank_cls` is the same lease's banks sorted by what lives on them (src/l2_bank_class.hpp's Tally, the class
+        dictionary of docs/step1_unified_128m_bank_design.md 2.1): one value with no spaces, "FREE:6,L2_COLD:36".
+        The engine only prints it with FNX_L2_BANK_CLASS on (src/l2_banks.cu:1346), and off neither this server nor
+        the endpoint invents a stand-in: the key is simply not in the answer.  A caller tells the two apart by asking
+        for the key - absent means the knob is off, and a value means the tier priced its banks (an on tier that has
+        named nothing yet answers "unpriced").  `bank_cls_hot_banks` rides along with the breakdown as the figure
+        behind it: how many of the banks sit inside the model's reserved hot band (FNX_L2_HOT_MIB).
+        `bank_tenants` is the one addition of the same switch, and it rides along only while a borrower actually
+        holds banks: "img_core:6,clip:2", the banks each named worker (L2DEMOTE tenant=..., src/l2_bank_class.hpp's
+        Tenants) took and has not brought back.  Absent is not an error and not a missing figure - it is the answer
+        nobody is borrowing, nor that the knob was never turned on; it is why the OFF view keeps exactly the keys it
+        has always had, and the three of them are added here only because the engine's own line named them first."""
         view = dict(Service.L2_UNAVAILABLE)
         for k in ("state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active", "banks_demoted",
                   "demoted_experts", "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms",
-                  "last_promote_ms"):
+                  "last_promote_ms", "bank_cls", "bank_cls_hot_banks", "bank_tenants"):
             if raw.get(k) is not None:
                 view[k] = raw[k]
         for dst, src in (("enabled", "enabled"), ("l2_pf_active", "l2_pf_active"),
@@ -5765,14 +5794,15 @@ class Service:
             return {"ok": False, "why": str(e)}
 
     def l2_demote(self, target_free_mib: int = 0, release_mib: int | None = None, all_: bool = False,
-                  allow_pf_bypass: bool = True, timeout_s: float | None = None) -> dict:
+                  allow_pf_bypass: bool = True, timeout_s: float | None = None, tenant: str = "") -> dict:
         """POST /v1/l2/demote: free MiB on the spare card for a draw (a program rendering a picture, an RW pass)
         without stopping the LLM - the coldest banks go to L3, and the tokens keep flowing over L1 plus L3."""
         return self._l2_move("demote", self.engine.l2_demote, target_free_mib, release_mib, all_, allow_pf_bypass,
-                             timeout_s=timeout_s)
+                             timeout_s=timeout_s, tenant=tenant)
 
     def l2_promote(self, restore_mib: int | None = None, all_: bool = True,
-                   timeout_s: float | None = None, mode: str = "", owner=None, force: bool = False) -> dict:
+                   timeout_s: float | None = None, mode: str = "", owner=None, force: bool = False,
+                   tenant: str = "") -> dict:
         """POST /v1/l2/promote: the banks back on the card.  ok=false (a 503) when the card gave back less than was
         asked; the LLM ran on what it had either way.
 
@@ -5793,9 +5823,11 @@ class Service:
                 print(f"[strata] L2 promote: refused - {why}", flush=True)
                 return {"status": "refused", "ok": False, "met_target": False, "why": why,
                         "took_ms": 0.0, "state": "unchanged"}
-        return self._l2_move("promote", self.engine.l2_promote, restore_mib, all_, timeout_s=timeout_s, mode=mode)
+        return self._l2_move("promote", self.engine.l2_promote, restore_mib, all_, timeout_s=timeout_s, mode=mode,
+                             tenant=tenant)
 
-    def _l2_move(self, kind: str, call, *args, timeout_s: float | None = None, mode: str = "") -> dict:
+    def _l2_move(self, kind: str, call, *args, timeout_s: float | None = None, mode: str = "",
+                 tenant: str = "") -> dict:
         """one demote or promote.  The FIFO goes in first, as POST /v1/vram takes it: a request that is decoding
         finishes its answer first (409 when it will not within the wait), so the L2 line is the only thing on the
         engine's stdout.  That is a wait for one answer, not a stop: nothing is unloaded, and a demote that is
@@ -5809,6 +5841,10 @@ class Service:
             raise ModelBusy(f"a request is still running; the L2 {kind} waits for its window")
         try:
             ask = {"mode": mode} if kind == "promote" and str(mode or "").strip().lower() in L2_PROMOTE_MODES else {}
+            # A name goes onto the engine's line only when somebody actually has one: an anonymous move keeps the
+            # exact bytes it sent before the ledger existed, so an older engine never sees a word it would refuse.
+            if str(tenant or "").strip():
+                ask["tenant"] = str(tenant).strip()
             raw = call(*args, **ask, timeout=wait)
         finally:
             self.fifo.release()

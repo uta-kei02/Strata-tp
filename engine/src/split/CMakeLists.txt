@@ -232,7 +232,9 @@ if(STRATA_BUILD_TESTS)
           memlock_test l2_bank_pick_test tap_rules_test l2_q2_land_test l2_table_guard_test l2_park_release_test
           l2_relay_undo_test expert_fill_test l2_fold_parity_test zero_boot_seat_test l3_pool_test l3_wait_test
           zero_hydrate_test l2_pf_region_test zb_stage_parity_test l2_fill_order_test zb_row_seats_test
-          zb_page_drain_test zb_fan_out_test zb_l1_split_test zb_tail_pass_test)
+          zb_page_drain_test zb_fan_out_test zb_l1_split_test zb_tail_pass_test l2_bank_class_test l2_evac_book_test
+          bank128_test tier_catalog_test bank128_read_test
+          bank_split_test l2_naturalize_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
@@ -249,6 +251,13 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(split_convert_dump PRIVATE cxx_std_17)
   set_target_properties(split_convert_dump PROPERTIES CUDA_ARCHITECTURES OFF)
   target_link_libraries(split_convert_dump PRIVATE Threads::Threads)
+  # the tool that cuts a model into 128 MiB banks and writes the ledger that came with them (a desk tool, not a ctest)
+  add_executable(split_bank_split ${_sp}/tools/bank_split_main.cpp)
+  target_include_directories(split_bank_split PRIVATE ${_sp}/src ${_sp}/tools)
+  target_compile_definitions(split_bank_split PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
+  target_compile_features(split_bank_split PRIVATE cxx_std_17)
+  set_target_properties(split_bank_split PROPERTIES CUDA_ARCHITECTURES OFF)
+  target_link_libraries(split_bank_split PRIVATE Threads::Threads)
   # the weight tiles of the prompt kernel run on a GPU against the file (tests/split/tile_check.py reads its output); not a ctest
   if(NOT _fnx_hip)
     add_executable(split_moe_tile_test ${_sp}/tools/moe_tile_test.cu ${_sp}/src/gguf.cpp)

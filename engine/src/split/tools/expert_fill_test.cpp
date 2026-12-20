@@ -35,6 +35,8 @@ using fnx::expert_fill::fill_row;
 using fnx::expert_fill::row_geometry;
 using fnx::expert_fill::is_cold_row;
 using fnx::expert_fill::needs_host_copy;
+using fnx::expert_fill::Span;
+using fnx::expert_fill::coalesce_spans;
 
 static int fails = 0;
 static void check(bool ok, const std::string& m) {
@@ -477,6 +479,73 @@ void null_set_unchanged() {
     check(c.need_host >= cold_rows, "the pinned block is smaller than the cold rows it has to hold");
 }
 
+// --------------------------------------------------------------------------- the run folding a hand-back does
+//
+// The bytes a read-ahead touched (touch_spans) come back to the operating system as runs, not as one syscall per
+// span: coalesce_spans folds the list. What a desk can prove is the one thing that matters for a
+// madvise -- the runs must cover exactly the bytes the spans covered. A byte lost is a page an innocent tensor was
+// holding in cache; a byte gained is somebody else's weights dropped clean out from under them.
+void spans_coalesce() {
+    check(coalesce_spans(nullptr, 4) == 0, "a list that is not there folds to nothing");
+    std::vector<char> buf(1u << 18, 0);
+    const uint8_t* base = (const uint8_t*) buf.data();
+
+    Span one[] = {{base + 4096, 8192}};
+    check(coalesce_spans(one, 1) == 1 && one[0].p == base + 4096 && one[0].n == 8192,
+          "a single span is one run, untouched");
+    Span flush[] = {{base + 4096, 4096}, {base + 8192, 4096}};
+    check(coalesce_spans(flush, 2) == 1 && flush[0].p == base + 4096 && flush[0].n == 8192,
+          "spans flush end to end fold into one run, because they are one range of pages");
+    Span back[] = {{base + 8192, 4096}, {base + 4096, 4096}};
+    check(coalesce_spans(back, 2) == 1 && back[0].p == base + 4096 && back[0].n == 8192,
+          "an out-of-order list is sorted before it folds -- the list arrives from several threads at once");
+    Span over[] = {{base, 100}, {base + 99, 200}, {base + 400, 10}};
+    check(coalesce_spans(over, 3) == 2 && over[0].p == base && over[0].n == 299 &&
+              over[1].p == base + 400 && over[1].n == 10,
+          "an overlap folds to the union and a real gap keeps two runs, in address order");
+    Span apart[] = {{base, 100}, {base + 101, 200}};
+    check(coalesce_spans(apart, 2) == 2 && apart[0].n == 100 && apart[1].p == base + 101,
+          "one byte of slack between two spans is not swallowed: that byte belongs to someone else");
+    Span inside[] = {{base + 10, 500}, {base + 100, 20}};
+    check(coalesce_spans(inside, 2) == 1 && inside[0].p == base + 10 && inside[0].n == 500,
+          "a span wholly inside a run adds nothing to it");
+    Span empties[] = {{nullptr, 0}, {base + 64, 0}, {base + 32, 8}, {nullptr, 4096}, {base + 40, 8}};
+    check(coalesce_spans(empties, 5) == 1 && empties[0].p == base + 32 && empties[0].n == 16,
+          "an empty span is dropped rather than handed back as a run");
+
+    // The fuzz: random spans over one buffer, and a byte-for-byte check that folding neither invents bytes nor loses
+    // any. 64 rounds of 400 spans covers flush, overlap, containment and gaps on every alignment the model's own
+    // 448 KiB halves and 32-value block slices can land on.
+    for (int round = 0; round < 64; ++round) {
+        std::vector<Span> list;
+        std::vector<unsigned char> wanted(buf.size(), 0), folded(buf.size(), 0);
+        for (int i = 0; i < 400; ++i) {
+            const std::size_t at = (std::size_t) rnd() % buf.size();
+            std::size_t len = (std::size_t) rnd() % 4096;
+            if (i % 5 == 0) len = 0;   // the refusals read_spans can hand back, mixed into the same list
+            const std::size_t room = buf.size() - at;
+            const std::size_t run = len > room ? room : len;
+            list.push_back(Span{base + at, run});
+            for (std::size_t k = at; k < at + run; ++k) wanted[k] = 1;
+        }
+        const std::size_t runs = coalesce_spans(list.data(), list.size());
+        bool ordered = true;
+        std::size_t bytes = 0;
+        for (std::size_t r = 0; r < runs; ++r) {
+            // strict, and never even flush: two runs touching would have been folded into one
+            if (r && list[r].p <= list[r - 1].p + list[r - 1].n) ordered = false;
+            for (const uint8_t* p = list[r].p; p < list[r].p + list[r].n; ++p) folded[(std::size_t) (p - base)] = 1;
+            bytes += list[r].n;
+        }
+        check(ordered, "round folds into address-ordered runs no run of which touches the next");
+        check(std::memcmp(wanted.data(), folded.data(), wanted.size()) == 0,
+              "and those runs cover exactly the bytes the spans covered -- no page gained, none lost");
+        std::size_t marked = 0;
+        for (unsigned char b : wanted) marked += b;
+        check(bytes == marked, "the run lengths add up to the same total the spans marked");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -485,6 +554,7 @@ int main() {
     refusals_name_the_rule();
     one_owner_per_row();
     null_set_unchanged();
+    spans_coalesce();
 
     if (fails == 0)
         std::printf("ok (0 failures)\n");

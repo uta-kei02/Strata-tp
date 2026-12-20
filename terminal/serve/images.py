@@ -2093,6 +2093,39 @@ def _l2_figures(out: dict, tries: int) -> dict:
     return fig
 
 
+def _l2_window_room(svc, gen: ImageGen, job: dict, target: int, mode: str = "all") -> tuple[int, str]:
+    """Opt-in (FNX_IMG_WINDOW=1, serve/l2_window.py): keep one tier ask inside the window's ceiling.
+
+    This is the funnel every picture draw walks - _l2_plan's `target` is one estimate of one resident block, and
+    2.8 GiB is 22.4 banks of 128 MiB (docs/step1_unified_128m_bank_design.md 1.8).  Capping the ask here, where the
+    three callers (the demote turn, GpuLease.acquire and GpuLease.retake) all land, means a lease and a draw ask
+    the same room: the number in the figures and the number the engine moved are one number.
+
+    Returns the MiB to ask for and the name to ask under.  The name only goes out with the window, because a
+    tenant column filled by an ordinary draw would say "the picture owns these banks" on a box that never decided
+    that.  Off - how every box starts - both are exactly what they were, and no status poll is made at all.
+    """
+    try:
+        from serve import l2_window
+        if not l2_window.enabled():
+            return int(target), ""
+        ask_mib, banks, why = l2_window.bounded_room(l2_window.WindowDoor(svc), int(target))
+    except Exception as e:                    # noqa: BLE001 - a window that cannot read the tier is no window
+        gen._say(f"image job: the L2 window cannot read the tier ({e}); the room asked for is the room planned")
+        return int(target), ""
+    planned = str(mode or "all").strip().lower()
+    job["l2"]["window"] = {"requested_mib": int(target), "asked_mib": int(ask_mib), "banks": int(banks),
+                           "ceiling_banks": l2_window.max_banks(), "bank_mib": l2_window.BANK_MIB,
+                           "tenant": l2_window.IMG_TENANT, "why": why,
+                           # what _l2_step_down will actually put on the wire: a window never empties the tier, so
+                           # an "all" plan goes out as a target-demote, and the figures say so
+                           "mode_used": "target" if planned == "all" else planned}
+    if int(ask_mib) != int(target):
+        gen._say(f"image job: the L2 window keeps the ask at {ask_mib} MiB free - {banks} banks of "
+                 f"{l2_window.BANK_MIB} MiB - instead of {target} MiB; the core walks the rest through the window")
+    return int(ask_mib), l2_window.IMG_TENANT
+
+
 def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: int, wait: float,
                   cancel: threading.Event | None, tries: int = 3) -> None:
     """One half of gpu_policy "l2_demote": ask the spare card for room.  ModelBusy means an answer is still being
@@ -2100,10 +2133,19 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
     warning, not a refusal.  A client that hangs up while waiting leaves here - the caller's finally hands the
     tier back either way, so no bank stays down by accident."""
     busy = _busy_class(svc)
+    target, tenant = _l2_window_room(svc, gen, job, target, mode)
+    named = {} if not tenant else {"tenant": tenant}
+    # "all" is the draw taking the card to itself: 45 banks down, whatever the ceiling says.  A window never wants
+    # that - its whole point is that the LLM keeps its hot experts while the core walks through - so with a name on
+    # the ask the tier is stepped down to the window's target and not emptied.
+    all_ = (str(mode or "").strip().lower() == "all") and not named
     attempts = max(1, int(tries))
     for attempt in range(1, attempts + 1):
         try:
-            out = svc.l2_demote(target, None, mode == "all", bool(cfg.get("allow_pf_bypass", True)), wait)
+            try:
+                out = svc.l2_demote(target, None, all_, bool(cfg.get("allow_pf_bypass", True)), wait, **named)
+            except TypeError:              # a serve or a test double with no word for a name: the ask it has always
+                out = svc.l2_demote(target, None, all_, bool(cfg.get("allow_pf_bypass", True)), wait)
             job["l2"]["demote"] = _l2_figures(out, attempt)
             if out.get("ok"):
                 # the room this made is this draw's: write its name in the book, so the tier cannot be stepped
@@ -2132,7 +2174,7 @@ def _l2_step_down(svc, gen: ImageGen, job: dict, cfg: dict, mode: str, target: i
             return
 
 
-def _l2_promote_move(svc, wait: float, want: str, owner=None) -> tuple[dict, str, bool]:
+def _l2_promote_move(svc, wait: float, want: str, owner=None, tenant: str = "") -> tuple[dict, str, bool]:
     """One POST /v1/l2/promote, in the mode the tier on this box understands.
 
     "empty" hands back the *slots* a draw was working in: the banks get their memory again but the cold weights are
@@ -2147,8 +2189,15 @@ def _l2_promote_move(svc, wait: float, want: str, owner=None) -> tuple[dict, str
     `owner` names the draw asking, so a service that leases its room (serve/server.py Service.l2_promote) knows the
     hand-back belongs to a draw that is standing in it.  A service with no word for an owner is taken the way an
     older serve takes it - the same call without the name - which is not a mode fallback: the mode asked for is
-    still the mode used."""
+    still the mode used.
+
+    `tenant` is the ledger name the banks went down under (serve/l2_window.py).  It is handed to the same column
+    they were filed in, so a pass that borrowed as "img_core" closes that column instead of leaving it open and a
+    tier that looks occupied while nothing is drawing.  Empty - every draw but a windowed one - sends the promote
+    this has always sent."""
     named = {} if owner is None else {"owner": owner}
+    if tenant:
+        named["tenant"] = tenant
     if not want:
         try:
             return svc.l2_promote(None, True, wait, **named), "", False
@@ -2200,9 +2249,11 @@ def _l2_step_up_move(svc, gen: ImageGen, job: dict, wait: float, tries: int, mod
     if want not in JIT_PROMOTE_MODES:
         want = ""
     attempts = max(1, int(tries))
+    window = (job.get("l2") or {}).get("window") or {}
+    tenant = str(window.get("tenant") or "") if window else ""
     for attempt in range(1, attempts + 1):
         try:
-            out, used, fell_back = _l2_promote_move(svc, wait, want, owner)
+            out, used, fell_back = _l2_promote_move(svc, wait, want, owner, tenant)
             job["l2"]["promote"] = _l2_figures(out, attempt)
             if want:
                 job["l2"]["promote"]["mode_requested"] = want

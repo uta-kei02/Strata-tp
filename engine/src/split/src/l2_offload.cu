@@ -9,6 +9,7 @@
 #include "l2_banks.hpp"
 #include "l2_fold.hpp"
 #include "l2_fill_order.hpp"
+#include "l2_naturalize.hpp"
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
 #include "l2_table_guard.hpp"
@@ -4349,15 +4350,47 @@ int idle_fill(Model& m, int max_rows) {
                 for (int p = 0; p < EC_POOLS && same; ++p) same = ec.n[p] == ec0.n[p];
             }
         }
+        // A graduation's organs (src/l2_naturalize.hpp's ledger) go into the cards' cache below the hot cut, and
+        // the rows they displace fall back to this arena. Without the list the arena keeps holding rows the cards
+        // now answer themselves -- the same double seat that cost k_zb1 its decode -- so the ledger is read once,
+        // here, and turned into the row-wide bitmap mark_l1_owned walks before the hot order. Off (the default)
+        // this is a nullptr and the split is the hot cut alone.
+        std::vector<unsigned char> forced;
+        size_t named = 0;
+        if (same && fnx::nat::on() && fnx::nat::quota() > 0 && fnx::nat::src() && *fnx::nat::src()) {
+            std::vector<fnx::nat::Organ> organs;
+            std::string why;
+            if (!fnx::nat::load_records(fnx::nat::src(), organs, why)) {
+                std::fprintf(stderr,
+                             "fnx: l2: card %d idle refill reads no graduation ledger from %s: %s; the tier keeps "
+                             "every row the hot cut leaves it\n",
+                             c.dev, fnx::nat::src(), why.c_str());
+            } else {
+                forced.assign(nidx, 0);
+                for (const fnx::nat::Organ& o : organs) {
+                    if (o.layer < 0 || o.layer >= NL || o.expert < 0 || o.expert >= NEXP) continue;
+                    const size_t i = (size_t) o.layer * (size_t) NEXP + (size_t) o.expert;
+                    if (!forced[i]) {
+                        forced[i] = 1;
+                        ++named;
+                    }
+                }
+            }
+        }
         const size_t owned =
             same ? fnx::l2fill::mark_l1_owned(order.data(), nidx, NEXP, ec0.pool_of, ec0.n, ec0.n_pools, left.data(),
-                                              l1_owned.data(), nidx)
+                                              l1_owned.data(), nidx, forced.empty() ? nullptr : forced.data())
                  : 0;
         if (!owned) l1_owned.clear();
         std::fprintf(stderr,
                      "fnx: l2: card %d idle refill: %zu of %zu rows are the cards' own seats and are left to them, "
                      "the arena takes the overflow band below\n",
                      c.dev, owned, nidx);
+        if (named)
+            std::fprintf(stderr,
+                         "fnx: l2: card %d idle refill: %zu of those rows are a graduation's organs, and the tier "
+                         "leaves them out as well\n",
+                         c.dev, named);
     }
 
     // Where the next row goes: past the deepest row the arena already holds, including the rows a demote parked and

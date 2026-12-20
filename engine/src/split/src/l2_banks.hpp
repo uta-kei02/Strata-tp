@@ -96,6 +96,17 @@ struct Status {
     // staging safety valve reads before it lets a kernel touch a table row.
     long long free_mib = 0, free_slots = 0, park_rows = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
+    // FNX_L2_BANK_CLASS only (design 2.2): what the class row said the last time a demote priced one, shaped
+    // "FREE:6,L2_COLD:36" with no spaces so it travels as one value of the status line, and how many of the youngest
+    // banks the hot reservation covers. Empty / 0 with the knob off - the off line gains no character at all - and
+    // "unpriced" with the knob on but no classed demote priced yet.
+    std::string bank_cls;
+    long long bank_cls_hot_banks = 0;
+    // FNX_L2_BANK_CLASS only, and only once somebody has borrowed: who is holding banks right now, in the same
+    // one-value-no-spaces shape ("img_core:6,clip:2"). Empty while nobody holds anything - before the first
+    // demote that named a tenant, and in every run with the knob off - so the status line gains no character
+    // for a caller that did not ask who is in the arena.
+    std::string bank_tenants;
 };
 
 Status status();
@@ -140,7 +151,11 @@ struct Outcome {
 //
 // ok=false, with a `why`, when the ask cannot be met without losing a weight or risking the host: nothing moved, the
 // LLM never stopped, and the tier is exactly as it was.
-Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool all, bool allow_pf_bypass);
+// `tenant` is a name for whoever is asking (FNX_L2_BANK_CLASS only): the demote records the banks it moved
+// under that name, and a promote naming the same one hands them back. An empty tag - the tag every caller has
+// always sent - records nothing, so the ledger stays silent until somebody identifies themselves.
+Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool all, bool allow_pf_bypass,
+               const std::string& tenant = std::string());
 
 // Bring the banks back. `restore_mib` takes the hottest banks up to that much; `all` (or a restore of 0) takes every
 // bank that is down. A bank the card will not give back stops the walk where it is: what was mapped stays mapped, the
@@ -151,7 +166,10 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
 // lease parked stay in L3 and stay counted by rows_out(), and not one weight is written - the seconds a bulk
 // restore costs are the seconds the caller stopped. Call it through promote_empty(); the argument is here so the
 // one implementation stays in one place.
-Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots = false);
+// `tenant` names whoever is giving the banks back, and clears that name from the ledger once its last bank is
+// home; empty, as always, says nothing and records nothing.
+Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots = false,
+                const std::string& tenant = std::string());
 
 // Fill the empty seats a promote_empty() left, a few rows at a time, at a standstill: exactly the copy and the
 // publish the promote does, without waiting for the whole arena. It takes the lease's own mutex with try_lock and

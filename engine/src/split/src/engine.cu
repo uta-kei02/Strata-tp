@@ -13,6 +13,7 @@
 #include "l2_sim_trace.hpp"
 #include "load_trace.hpp"
 #include "zero_boot.hpp"
+#include "l2_naturalize.hpp"   // the graduation's ledger: which organ takes which seat, and what "quiet" has to mean
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
 #include <cuda_runtime.h>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <condition_variable>
 #include <mutex>
 #include <stdexcept>
@@ -1664,6 +1666,583 @@ int Engine::zero_hydrate(int max_rows) {
     s_zh_wait.store(fnx::seat::hydrate_pending(on, stale, empty_seats, filled + tier_placed) ? 1 : 0,
                     std::memory_order_relaxed);
     return filled;
+}
+
+// ------------------------------------------------------------------ a graduation's organs, seated in the cards
+//
+// C36's ledger (src/l2_naturalize.hpp) says which organs a graduation produced and where their bytes live, and
+// C38's mark_l1_owned() has already made the cards' residency plan reserve a seat for every one of them and leave
+// the rows they displace to the L2 tier (l2_offload.cu:4347-4390). What is left is the seat write itself: read the
+// row out of the `.bank128` it lives in, put each card's slice of it into the seat that card agreed to give, and
+// publish the two address tables. It happens at one boundary and one only -- the cards' streams synced, no graph
+// reading the tables, no bank leased, no decode worker holding a weight -- because a seat write under a graph that
+// is still reading it is what this engine calls Xid 13.
+//
+// The state is one thread's and one process's: the serve loop's quiet boundary is its only caller
+// (tools/sfnx.cpp:1315), and the verdicts cached below are decided once per organ. Same shape as the statics
+// zero_hydrate keeps above, and the same reason -- a seat layout half-decided between two windows is a layout
+// nothing asked for, and design 4.1's promise is that a restart comes back to the same one.
+namespace {
+// One `.bank128` this ledger points into, opened once. A Reader is a lease rather than a value (bank128.hpp:1216:
+// it holds a descriptor, it cannot be copied) so the vector holds pointers, and what a RowGeo points at stays
+// valid as the vector grows. `rd` empty means the path refused, once, and says the same thing to every organ.
+struct NatBank {
+    std::string path;
+    std::unique_ptr<fnx::bank128::Reader> rd;
+    std::string why_open;
+};
+
+// What this process decided about one organ, once. `asked` caches the verdict, so a bank is opened, its row table
+// searched and its check value compared one time per organ and not one time per quiet boundary -- and a refusal is
+// permanent, because a mount an operator brings up later is a restart, not a seat to keep guessing about.
+struct NatRow {
+    bool asked = false;
+    bool ok = false;
+    std::string why;
+    int bank = -1;                  // index into NatState::banks
+    long long row_id = -1;
+    std::size_t bytes = 0;
+    fnx::nat::Slice slice[NCARD];   // where each card's part of the row begins inside it
+};
+
+struct NatState {
+    bool armed = false;
+    bool done = false;
+    bool why_said = false;      // one bad line says what it got wrong, once, and then the loop stays quiet
+    bool ready_valid = false;   // `ready`/`ready_org` match the verdicts; cleared by a read that just failed
+    int seated = 0;             // organs whose bytes landed in the cards, over the life of the process
+    int said_at = 0;            // the tally the last progress line was printed at
+    int no_progress = 0;        // boundaries in a row that seated nothing: three and the pass says it is done
+    std::vector<fnx::nat::Organ> organs;      // the ledger, as read
+    std::vector<NatRow> rows;                 // one verdict per ledger line
+    std::vector<NatBank> banks;               // the banks opened to answer them
+    std::vector<fnx::nat::Organ> ready;       // the organs a plan may be asked about, in the ledger's order
+    std::vector<int> ready_org;               // the same, as indexes into `organs` and `rows`
+};
+NatState& nat_state() {
+    static NatState s;
+    return s;
+}
+
+// FNX_L2_NATURALIZE_ROWS: organs one quiet boundary may seat. The cap bounds pick_seat's walk over a pool as much
+// as it bounds the copies: a plan that seats 4,096 organs walks a full pool 4,096 times per card, which is seconds
+// of host time spent in the one moment the run is supposed to be idle -- and idle time is exactly what a request
+// that lands behind it waits through. 16 a boundary seats a 4,096-seat quota in 30 s of idle all by itself.
+int nat_tick_rows() {
+    static const int v = env_int("FNX_L2_NATURALIZE_ROWS", 16);
+    return v > 0 ? v : 0;
+}
+
+inline std::string nat_hex(unsigned long long v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%016llx", (unsigned long long) v);
+    return std::string(b);
+}
+
+// The name a log line calls an organ: the graduation's own id when the ledger carried one, its coordinates when it
+// did not. Said the same way by the tier (l2_naturalize.hpp's delta_refusal) so two lines about one organ match.
+inline std::string nat_name(const fnx::nat::Organ& o) {
+    return o.organ_id.empty()
+               ? ("layer " + std::to_string(o.layer) + ", expert " + std::to_string(o.expert))
+               : o.organ_id;
+}
+}  // namespace
+
+// Does the graduation's ledger still hold an organ this process has not seated? The serve loop asks this before it
+// sleeps, exactly as it asks the one above it (engine.cu:1394). Off, and once the quota is seated or the pass has
+// stopped making progress, the answer is false -- which is how a run without FNX_L2_NATURALIZE keeps the wait it
+// always used, and the loop it always had.
+bool Engine::naturalize_pending() {
+    if (!fnx::nat::on()) return false;
+    if (fnx::nat::quota() <= 0 || nat_tick_rows() <= 0) return false;
+    NatState& st = nat_state();
+    if (!st.armed) return true;   // what arming will find is unknown until the ledger has been read
+    return !st.done && st.seated < fnx::nat::quota();
+}
+
+// FNX_L2_NATURALIZE: seat a graduation's organs, at the caller's quiet boundary, a capped handful per boundary.
+// Returns the organs whose bytes actually landed. The seats are not chosen here: the residency plan decided them at
+// load time (l2_offload.cu's mark_l1_owned), and this is the byte half of that decision, which is why the pass is
+// all-or-nothing per organ -- a card that cannot give its slice seats the organ nowhere rather than half an answer.
+//
+// Three rules make it safe, and each is checked before a byte is written:
+//   * the cards have to agree about the layout the ledger's rows divide between them. A seat is one card's slice of
+//     one expert, so pools, first slots or widths that differ between cards would seat half a pair and answer that
+//     layer wrong -- a silent wrong answer, the expensive kind under a graph.
+//   * the row has to be the cards' slices joined in card order (l2_naturalize.hpp's row_slices), its check value
+//     the one the bank says, its quant the one the ledger asked for, and its two halves small enough for one seat.
+//     A row that is any of those things differently is refused with both numbers named, not fitted to one card.
+//   * the boundary has to be real. The sync above is what turns the caller's "nothing is queued" into "nothing is
+//     running", and the four answers below (streams, graph, lease, workers) are the same four l2_banks.cu's
+//     standstill asks, because a seat write is a weight write.
+int Engine::naturalize_seats() {
+    if (!fnx::nat::on()) return 0;
+    const int quota = fnx::nat::quota();
+    const int tick_rows = nat_tick_rows();
+    if (quota <= 0 || tick_rows <= 0) return 0;
+    NatState& st = nat_state();
+    if (st.done) return 0;
+    if (st.seated >= quota) {
+        st.done = true;
+        std::fprintf(stderr, "fnx: naturalize: the quota is seated: %d organ(s) answer from the cards' own seats\n",
+                     st.seated);
+        return 0;
+    }
+    // ---- arm once: read the ledger, and refuse a delta organ before a seat moves rather than after a copy
+    if (!st.armed) {
+        st.armed = true;
+        const char* src = fnx::nat::src();
+        if (!src || !*src) {
+            std::fprintf(stderr, "fnx: naturalize: on with no FNX_L2_NATURALIZE_SRC, so no graduation has been "
+                                 "named and no seat is asked for\n");
+            st.done = true;
+            return 0;
+        }
+        std::string err;
+        if (!fnx::nat::load_records(src, st.organs, err)) {
+            std::fprintf(stderr, "fnx: naturalize: %s\n", err.c_str());
+            st.done = true;
+            return 0;
+        }
+        st.rows.resize(st.organs.size());
+        int waiting = 0;
+        for (size_t k = 0; k < st.organs.size(); ++k) {
+            if (!fnx::nat::organ_is_delta(st.organs[k])) continue;
+            st.rows[k].asked = true;
+            st.rows[k].why = fnx::nat::delta_refusal(st.organs[k]);
+            if (++waiting <= 16) std::fprintf(stderr, "fnx: naturalize: %s\n", st.rows[k].why.c_str());
+        }
+        std::fprintf(stderr,
+                     "fnx: naturalize: armed from %s: %zu organ(s), %d waiting on a Step 2 decoder, at most %d a "
+                     "quiet boundary, %d seats in all\n",
+                     src, st.organs.size(), waiting, tick_rows, quota);
+        if (waiting > 16)
+            std::fprintf(stderr, "fnx: naturalize: the other %d delta organ(s) are refused the same way\n",
+                         waiting - 16);
+        if (st.organs.empty()) {
+            std::fprintf(stderr, "fnx: naturalize: %s names no organ: nothing to seat\n", src);
+            st.done = true;
+            return 0;
+        }
+    }
+    // ---- the cards have to agree about the layout, and this is decided from m_ alone, before a byte is read
+    int pool_of[NL];
+    int win[EC_POOLS];
+    int pool_first[EC_POOLS];
+    for (int p = 0; p < EC_POOLS; ++p) {
+        win[p] = 0;
+        pool_first[p] = -1;
+    }
+    const ExpertCache& ec0 = m_.cards[0].ec;
+    for (int l = 0; l < NL; ++l) pool_of[l] = ec0.pool_of[l];
+    bool same = ec0.n_pools > 0;
+    for (int p = 0; p < EC_POOLS && same; ++p) {
+        int wmin = -1;
+        for (int c = 0; c < NCARD && same; ++c) {
+            const ExpertCache& ec = m_.cards[(size_t) c].ec;
+            if (ec.n_pools != ec0.n_pools) {
+                same = false;
+                break;
+            }
+            for (int l = 0; l < NL && same; ++l) same = (ec.pool_of[l] == pool_of[l]);
+            if (!same) break;
+            if (ec.s0[p] != ec0.s0[p] || ec.n[p] != ec0.n[p]) {
+                same = false;
+                break;
+            }
+            // How many of this pool's seats a card may hand over: the width the idle refill uses, so a graduation
+            // cannot take a seat the arena is lending to K/V (zero_hydrate's own formula, engine.cu:1451-1453).
+            const int arena_win = arena_cap_ ? arena_slots_for(c, arena_w_) : -1;
+            fnx::seat::HydrateWin hw[EC_POOLS];
+            const int nw = fnx::seat::hydrate_windows(ec.n, ec.n_pools, ec.arena_pool, arena_win, hw, EC_POOLS);
+            int mine = 0;
+            for (int k = 0; k < nw; ++k)
+                if (hw[(size_t) k].pool == p) mine = hw[(size_t) k].n_win;
+            wmin = (wmin < 0) ? mine : std::min(wmin, mine);
+        }
+        if (!same) break;
+        win[p] = wmin;
+        pool_first[p] = ec0.s0[p];
+    }
+    if (!same) {
+        st.done = true;
+        std::fprintf(stderr,
+                     "fnx: naturalize: the cards disagree about the pools' layout, so no organ can hold a whole row "
+                     "between them: %d seat(s) seated so far, and no more\n", st.seated);
+        return 0;
+    }
+    // ---- make the quiet boundary real, then answer for it honestly rather than assuming the caller checked
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cb_[(size_t) c]->dev), "set");
+        ck(cudaDeviceSynchronize(), "naturalize: cards idle");
+    }
+    fnx::nat::Quiet q;
+    q.stream_synced = true;   // synced just above, on every card, before anything was planned
+    q.no_graph_inflight = !warming_ && !fnx::warm_pass::on();
+    q.lease_zero = !fnx::l2::banks_lease_held();
+    // dec::host_idle() answers false when the decode tier was never opened -- there is no worker there to be idle --
+    // and a run with no tier is a run where nothing is reading weights. The same reading l2_banks.cu:805 stands on,
+    // and the reason the two halves are or'd rather than and'd: a missing tier cannot be a busy one.
+    q.host_idle = (fnx::l2::dec::map(0) == nullptr) || fnx::l2::dec::host_idle();
+    std::string quiet_why;
+    if (!fnx::nat::may_write(q, &quiet_why)) {
+        if (!st.why_said) {
+            st.why_said = true;
+            std::fprintf(stderr, "fnx: naturalize: %s: no seat is written at this boundary\n", quiet_why.c_str());
+        }
+        return 0;
+    }
+    // ---- the cards' tables mirrored to the host, so a plan can be asked about them and written back in one copy
+    // each. The mirrors are the only truth a plan sees, and they are read after the sync above: mid-window they
+    // would say whatever the last plan said rather than what the card has now.
+    struct CardM {
+        int dev = 0;
+        CardW* w = nullptr;
+        std::vector<int> slot_of;          // [NL * NEXP]: the expert's slot, or EMPTY
+        std::vector<const char*> gu, dn;   // [NL * NEXP]: where its two halves answer from
+        std::vector<int> own[EC_POOLS];    // one pool's owners, by seat number inside the pool
+        unsigned char dirty[EC_POOLS] = {};
+        bool wrote = false;
+    };
+    std::vector<CardM> cards((size_t) NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        CardM& cm = cards[(size_t) c];
+        cm.dev = cb_[(size_t) c]->dev;
+        cm.w = &m_.cards[(size_t) c];
+        ExpertCache& ec = cm.w->ec;
+        ck(cudaSetDevice(cm.dev), "set");
+        cm.slot_of.assign((size_t) NL * NEXP, fnx::nat::EMPTY);
+        cm.gu.assign((size_t) NL * NEXP, nullptr);
+        cm.dn.assign((size_t) NL * NEXP, nullptr);
+        ck(cudaMemcpy(cm.slot_of.data(), ec.slot_of, cm.slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost),
+           "naturalize: slots");
+        ck(cudaMemcpy(cm.gu.data(), ec.ep_gu, cm.gu.size() * sizeof(char*), cudaMemcpyDeviceToHost),
+           "naturalize: tables");
+        ck(cudaMemcpy(cm.dn.data(), ec.ep_dn, cm.dn.size() * sizeof(char*), cudaMemcpyDeviceToHost),
+           "naturalize: tables");
+        for (int p = 0; p < EC_POOLS; ++p) {
+            cm.own[p].assign((size_t) (ec.n[p] > 0 ? ec.n[p] : 0), fnx::nat::EMPTY);
+            if (!cm.own[p].empty())
+                ck(cudaMemcpy(cm.own[p].data(), ec.owner + ec.s0[p], cm.own[p].size() * sizeof(int),
+                              cudaMemcpyDeviceToHost), "naturalize: owners");
+        }
+    }
+    // The four questions the ledger's planner asks (l2_naturalize.hpp:343), answered out of the mirrors. Plain
+    // lambdas with no capture, so they are function pointers and the board travels as the context -- the same shape
+    // the desk test answers them with, which is the point of asking them this way at all.
+    struct Board {
+        const int* pool_of;
+        const int* win;
+        std::vector<CardM>* cards;
+    };
+    Board board{pool_of, win, &cards};
+    fnx::nat::Seats seats;
+    seats.ctx = &board;
+    seats.n_layers = NL;
+    seats.n_experts = NEXP;
+    seats.n_cards = NCARD;
+    seats.pool_of = [](const void* ctx, int layer) {
+        const Board* b = static_cast<const Board*>(ctx);
+        return (layer >= 0 && layer < NL) ? b->pool_of[layer] : fnx::nat::EMPTY;
+    };
+    seats.pool_seats = [](const void* ctx, int pool) {
+        const Board* b = static_cast<const Board*>(ctx);
+        return (pool >= 0 && pool < EC_POOLS) ? b->win[pool] : 0;
+    };
+    seats.slot_of = [](const void* ctx, int card, int expert) {
+        const Board* b = static_cast<const Board*>(ctx);
+        if (card < 0 || card >= NCARD || expert < 0 || expert >= NL * NEXP) return fnx::nat::EMPTY;
+        return (*b->cards)[(size_t) card].slot_of[(size_t) expert];
+    };
+    seats.owner = [](const void* ctx, int card, int pool, int seat) {
+        const Board* b = static_cast<const Board*>(ctx);
+        if (card < 0 || card >= NCARD || pool < 0 || pool >= EC_POOLS) return fnx::nat::EMPTY;
+        const std::vector<int>& own = (*b->cards)[(size_t) card].own[pool];
+        if (seat < 0 || seat >= (int) own.size()) return fnx::nat::EMPTY;
+        return own[(size_t) seat];
+    };
+    // The route file's heat in the model's own double column (model.hpp:316): the ledger evicts the coldest owner
+    // by the same number the residency plan ranks by, never by an int copy of it -- the bottom of the list is
+    // exactly where an organ buys a seat, and that is where an int copy loses the order.
+    seats.score = (m_.score.size() >= (size_t) NL * NEXP) ? m_.score.data() : nullptr;
+    // ---- one verdict per organ, decided once, before a seat moves. The bank's own index is the truth about the
+    // bytes (its tag, its row table, its check value); the ledger's tag is advisory, and the parser already
+    // refused a name outside the dictionary. A refusal here is permanent: see NatRow above.
+    auto resolve = [&](size_t k) -> bool {
+        NatRow& nr = st.rows[k];
+        if (nr.asked) return nr.ok;
+        nr.asked = true;
+        const fnx::nat::Organ& o = st.organs[k];
+        if (o.layer < 0 || o.layer >= NL || o.expert < 0 || o.expert >= NEXP) {
+            nr.why = "organ " + nat_name(o) + " names layer " + std::to_string(o.layer) + ", expert " +
+                     std::to_string(o.expert) + " of a " + std::to_string(NL) + " x " + std::to_string(NEXP) + " model";
+            return false;
+        }
+        if (o.bank.empty()) {
+            nr.why = "organ " + nat_name(o) + " names no bank, so its bytes are nowhere this process can read";
+            return false;
+        }
+        if (o.row_id < 0) {
+            nr.why = "organ " + nat_name(o) + " names a bank but no row of it";
+            return false;
+        }
+        std::string path, err;
+        if (!fnx::bank128::resolve_ref(o.bank, path, err)) {
+            nr.why = "organ " + nat_name(o) + ": " + err;
+            return false;
+        }
+        int bi = -1;
+        for (size_t z = 0; z < st.banks.size(); ++z)
+            if (st.banks[z].path == path) {
+                bi = (int) z;
+                break;
+            }
+        if (bi < 0) {
+            NatBank nb;
+            nb.path = path;
+            nb.rd.reset(new fnx::bank128::Reader());
+            // check_src left off: a graduated organ is its own copy of the truth, not a re-cut of the model's file
+            // (bank128.hpp:1222-1227). A bank that will not open is remembered closed, so every organ naming it
+            // gets the same refusal and the file is not opened again at every quiet boundary.
+            if (!nb.rd->open(path, err)) {
+                nb.why_open = err;
+                nb.rd.reset();
+            }
+            st.banks.push_back(std::move(nb));
+            bi = (int) st.banks.size() - 1;
+        }
+        if (!st.banks[(size_t) bi].rd) {
+            nr.why = st.banks[(size_t) bi].why_open;
+            if (nr.why.empty()) nr.why = path + ": refused earlier, and a bank is opened once";
+            return false;
+        }
+        const fnx::bank128::Idx& idx = st.banks[(size_t) bi].rd->index();
+        // The bank's tag is checked again here even though read_row() refuses a delta too: a seat that is planned
+        // and then fails to fill costs a victim's row for nothing, so the organ is refused before the plan.
+        if (fnx::bank128::delta_tag(idx.tag)) {
+            nr.why = path + " holds " + std::string(fnx::bank128::tag_name(idx.tag)) +
+                     " bytes, which add onto a base: this build seats whole rows, and Step 2 decodes the deltas";
+            return false;
+        }
+        const fnx::bank128::Row* r = fnx::bank128::row_at(idx, o.row_id);
+        if (!r) {
+            nr.why = path + " holds no row " + std::to_string(o.row_id);
+            return false;
+        }
+        if (r->bytes == 0) {
+            nr.why = "row " + std::to_string(o.row_id) + " of " + path + " is recorded as 0 bytes";
+            return false;
+        }
+        if (o.payload_crc64 != 0 && o.payload_crc64 != r->crc64) {
+            nr.why = path + " row " + std::to_string(o.row_id) + " checks " + nat_hex(r->crc64) +
+                     ", the ledger says " + nat_hex(o.payload_crc64);
+            return false;
+        }
+        // A quant name is compared and never interpreted (design 4.1.2). The cards' seats carry no quant name of
+        // their own to match against, so the only test that means anything is the one the ledger asked for: ask for
+        // nothing and any row is accepted, ask by name and a row that says otherwise is refused.
+        if (!o.quant_target.empty() && o.quant_target != r->quant) {
+            nr.why = "row " + std::to_string(o.row_id) + " of " + path + " is " + r->quant +
+                     ", the ledger asked for " + o.quant_target;
+            return false;
+        }
+        std::size_t card_bytes[NCARD];
+        for (int c = 0; c < NCARD; ++c) {
+            const LayerW& L = m_.cards[(size_t) c].L[(size_t) o.layer];
+            card_bytes[c] = L.gu_e_stride + L.down_e_stride;
+        }
+        if (!fnx::nat::row_slices(r->bytes, card_bytes, NCARD, nr.slice, err)) {
+            nr.why = path + " row " + std::to_string(o.row_id) + ": " + err;
+            return false;
+        }
+        // Would the two halves actually fit one seat? apply() is all-or-nothing per organ, so a seat too small has
+        // to be refused before the plan rather than found between two copies. Same arithmetic zero_hydrate uses
+        // (engine.cu:1558-1560) because the slots are the same slots, and dn_off is where a seat's down half lives.
+        const int pl = pool_of[o.layer];
+        for (int c = 0; c < NCARD; ++c) {
+            const ExpertCache& ec = m_.cards[(size_t) c].ec;
+            const LayerW& L = m_.cards[(size_t) c].L[(size_t) o.layer];
+            if (pl < 0 || pl >= EC_POOLS || L.gu_e_stride > ec.dn_off[pl] ||
+                ec.dn_off[pl] + L.down_e_stride > ec.slot_bytes[pl]) {
+                nr.why = path + " row " + std::to_string(o.row_id) + " does not fit a seat of pool " +
+                         std::to_string(pl);
+                return false;
+            }
+        }
+        nr.bank = bi;
+        nr.row_id = o.row_id;
+        nr.bytes = r->bytes;
+        nr.ok = true;
+        return true;
+    };
+    // ---- the organs a plan may be asked about, in the ledger's own order. Rebuilt when a read has just failed and
+    // never on the ordinary boundary, so a bank is searched once per organ rather than once per tick.
+    if (!st.ready_valid) {
+        st.ready.clear();
+        st.ready_org.clear();
+        for (size_t k = 0; k < st.organs.size(); ++k) {
+            if (!resolve(k)) continue;
+            st.ready.push_back(st.organs[k]);
+            st.ready_org.push_back((int) k);
+        }
+        st.ready_valid = true;
+        if (st.ready.empty()) {
+            st.done = true;
+            std::string first_why;
+            for (const NatRow& nr : st.rows)
+                if (!nr.ok && !nr.why.empty()) {
+                    first_why = nr.why;
+                    break;
+                }
+            std::fprintf(stderr, "fnx: naturalize: none of the %zu organ(s) can be seated by this build: %s\n",
+                         st.organs.size(), first_why.empty() ? "the ledger names nothing" : first_why.c_str());
+            return 0;
+        }
+    }
+    // ---- what the cards can give, decided for the whole boundary at once. plan() seats an organ on every card or
+    // on none, honours a seat hint only while it is free, and otherwise takes the pool's coldest owner by the route
+    // file -- C36's layout contract, and the reason the ledger's order is the only order a restart can reproduce.
+    const fnx::nat::Plan pl2 = fnx::nat::plan(st.ready, seats, std::min(tick_rows, quota - st.seated));
+    // Where the writes go: the mirrors above, and the dirty flags that say which pools have to be copied back. The
+    // pool's first global slot number is identical on every card (checked before the sync), which is what lets one
+    // SlotBase answer for all of them.
+    struct Wr {
+        Board* b;
+    };
+    Wr wr{&board};
+    fnx::nat::Write writer;
+    writer.ctx = &wr;
+    writer.set_slot_of = [](void* ctx, int card, int expert, int slot) {
+        Board* b = static_cast<Wr*>(ctx)->b;
+        if (card < 0 || card >= NCARD || expert < 0 || expert >= NL * NEXP) return;
+        (*b->cards)[(size_t) card].slot_of[(size_t) expert] = slot;
+    };
+    writer.set_owner = [](void* ctx, int card, int pool, int seat, int owner) {
+        Board* b = static_cast<Wr*>(ctx)->b;
+        if (card < 0 || card >= NCARD || pool < 0 || pool >= EC_POOLS) return;
+        std::vector<int>& own = (*b->cards)[(size_t) card].own[pool];
+        if (seat < 0 || seat >= (int) own.size()) return;
+        own[(size_t) seat] = owner;
+        (*b->cards)[(size_t) card].dirty[pool] = 1;
+    };
+    fnx::nat::SlotBase firsts;
+    firsts.ctx = pool_first;
+    firsts.first_slot = [](const void* ctx, int pool) {
+        const int* f = static_cast<const int*>(ctx);
+        return (pool >= 0 && pool < EC_POOLS) ? f[pool] : 0;
+    };
+    // ---- seat it, one organ at a time: read the row, copy each card's slice, publish, then keep the bytes alive
+    // until the card has them. apply() per action rather than per plan because a read that fails half-way through
+    // must leave the organs before it seated and this one not seated at all.
+    int landed = 0;
+    std::vector<std::vector<char>> staged;
+    for (const fnx::nat::Action& a : pl2.actions) {
+        const int oi = st.ready_org[(size_t) a.organ];
+        NatRow& nr = st.rows[(size_t) oi];
+        std::string err;
+        std::vector<char> stage(nr.bytes);
+        std::size_t got = 0;
+        // The row's own check value is verified on the way out (Reader's default): the organ that is about to answer
+        // under a graph is the one worth checking, and a bank that fails here stops being asked about.
+        if (!st.banks[(size_t) nr.bank].rd->read_row(nr.row_id, stage.data(), nr.bytes, got, err)) {
+            nr.ok = false;
+            nr.why = err;
+            st.ready_valid = false;
+            if (!st.why_said) {
+                st.why_said = true;
+                std::fprintf(stderr, "fnx: naturalize: %s: %s and its seat stays empty\n",
+                             nat_name(st.organs[(size_t) oi]).c_str(), err.c_str());
+            }
+            continue;
+        }
+        for (int c = 0; c < a.cards_used; ++c) {
+            const fnx::nat::Move& mv = a.card[c];
+            if (!mv.taken) continue;
+            CardM& cm = cards[(size_t) c];
+            ExpertCache& ec = cm.w->ec;
+            const int p = mv.pool;
+            const LayerW& L = cm.w->L[(size_t) (a.expert / NEXP)];
+            ck(cudaSetDevice(cm.dev), "set");
+            char* at = ec.pool[p] + (size_t) mv.seat * ec.slot_bytes[p];
+            ck(cudaMemcpyAsync(at, stage.data() + nr.slice[c].off, L.gu_e_stride, cudaMemcpyDefault, (cudaStream_t) 0),
+               "naturalize: gate|up");
+            ck(cudaMemcpyAsync(at + ec.dn_off[p], stage.data() + nr.slice[c].off + L.gu_e_stride, L.down_e_stride,
+                               cudaMemcpyDefault, (cudaStream_t) 0), "naturalize: down");
+            cm.gu[(size_t) a.expert] = at;
+            cm.dn[(size_t) a.expert] = at + ec.dn_off[p];
+            // And the row this seat displaced. Its bytes are gone from the seat, so leaving its two addresses
+            // pointing here would read the organ's weights twice and the displaced row not at all: it goes back to
+            // its page-locked original when the loader made one, and otherwise to a row of the same pool -- the
+            // same answer arena_slots() gives a zero boot (engine.cu:1246-1261), and the row the tier's refill
+            // replaces the moment its bytes arrive.
+            if (mv.victim >= 0) {
+                const size_t iv = (size_t) mv.victim;
+                const char* hg = (iv < cm.w->ec_host_gu.size()) ? cm.w->ec_host_gu[iv] : nullptr;
+                const char* hd = (iv < cm.w->ec_host_dn.size()) ? cm.w->ec_host_dn[iv] : nullptr;
+                if (hg && hd) {
+                    cm.gu[iv] = hg;
+                    cm.dn[iv] = hd;
+                } else {
+                    const int seat = (iv < cm.w->ec_seat0.size()) ? cm.w->ec_seat0[iv] : -1;
+                    const int s = fnx::seat::row_of(seat, ec.s0[p], ec.n[p], mv.victim % NEXP);
+                    char* at2 = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
+                    cm.gu[iv] = at2;
+                    cm.dn[iv] = at2 + ec.dn_off[p];
+                }
+            }
+            cm.wrote = true;
+        }
+        staged.emplace_back(std::move(stage));
+        fnx::nat::Plan one;
+        one.actions.push_back(a);
+        fnx::nat::apply(one, writer, firsts);
+        ++landed;
+    }
+    // ---- the tables go back after the bytes have landed: one copy per card, owners only for the pools touched.
+    // The staging buffers outlive the sync below for the same reason: an async copy reads its source on the stream,
+    // not when the call returns.
+    for (int c = 0; c < NCARD; ++c) {
+        CardM& cm = cards[(size_t) c];
+        if (!cm.wrote) continue;
+        ExpertCache& ec = cm.w->ec;
+        ck(cudaSetDevice(cm.dev), "set");
+        ck(cudaDeviceSynchronize(), "naturalize: bytes landed");
+        ck(cudaMemcpy(ec.ep_gu, cm.gu.data(), cm.gu.size() * sizeof(char*), cudaMemcpyHostToDevice),
+           "naturalize: tables");
+        ck(cudaMemcpy(ec.ep_dn, cm.dn.data(), cm.dn.size() * sizeof(char*), cudaMemcpyHostToDevice),
+           "naturalize: tables");
+        ck(cudaMemcpy(ec.slot_of, cm.slot_of.data(), cm.slot_of.size() * sizeof(int), cudaMemcpyHostToDevice),
+           "naturalize: slots");
+        for (int p = 0; p < EC_POOLS; ++p) {
+            if (!cm.dirty[p] || ec.n[p] <= 0) continue;
+            ck(cudaMemcpy(ec.owner + ec.s0[p], cm.own[p].data(), cm.own[p].size() * sizeof(int),
+                          cudaMemcpyHostToDevice), "naturalize: owners");
+            cm.dirty[p] = 0;
+        }
+    }
+    staged.clear();
+    if (!pl2.why.empty() && !st.why_said) {
+        st.why_said = true;
+        std::fprintf(stderr, "fnx: naturalize: %s\n", pl2.why.c_str());
+    }
+    st.seated += landed;
+    constexpr int NAT_LOG_SEATS = 256;   // a line every this many seats, so a quiet hour stays quiet
+    if (landed && (st.seated >= st.said_at + NAT_LOG_SEATS || st.said_at == 0)) {
+        st.said_at = st.seated;
+        std::fprintf(stderr, "fnx: naturalize: %d of %d seat(s) hold a graduation's organs\n", st.seated, quota);
+    }
+    // Three boundaries that seat nothing is the pass saying it has finished: what is left is either every card's
+    // own seat already, or a seat no card can give, and in both cases waking for it twenty times a second forever
+    // costs a request more than the seat is worth.
+    st.no_progress = landed ? 0 : st.no_progress + 1;
+    if (st.seated >= quota || st.no_progress >= 3) {
+        st.done = true;
+        std::fprintf(stderr,
+                     "fnx: naturalize: done: %d of %d seat(s) hold a graduation's organs, %d organ(s) already "
+                     "answered from one, %d no card can hold\n",
+                     st.seated, quota, pl2.held, pl2.no_room);
+    }
+    return landed;
 }
 
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
