@@ -9,7 +9,9 @@
 //   3. through - external bytes that have streamed past leave before an empty seat, because those bytes are spent;
 //   4. the per-lease foreign ceiling - an outsider that asks for more than its budget gets a narrower window and
 //      the model's own rows still keep walking, rather than a refusal;
-//   5. assign() - a bank a model row stands on carries the model's class whatever an outsider declared there.
+//   5. assign() - a bank a model row stands on carries the model's class whatever an outsider declared there;
+//   6. the tenant ledger - who is holding banks right now, the three rules a tag has to pass, and the one line
+//      a status carries, so a front end can tell a picture turn's banks from a distilled pass's.
 // Exit 0 when all pass; each failure printed.
 #include <algorithm>
 #include <cstdio>
@@ -388,6 +390,59 @@ int main() {
         v.count_of(nullptr, 12);
         v.add((unsigned char) 99);
         check(v.empty() && v.of(bankcls::L2Cold) == 0, "a class row that is not there counts as nothing");
+    }
+
+    // ---------------------------------------------------------------- 9. who is holding the banks
+    // The class row says what kind of byte is on a bank; the tenant ledger says whose. It goes out on the status
+    // line as one value ("img_core:6,clip:2"), so both of its rules - a name the line can carry, and a count that
+    // comes back when the banks do - are proven here rather than on a card.
+    {
+        check(!bankcls::usable_name(""), "an empty tag names nobody");
+        check(bankcls::usable_name("img_core") && bankcls::usable_name("cli-core"),
+              "a worker's word and a manifest's leaf are both names");
+        check(!bankcls::usable_name("img core"), "a space would cut the status value in half");
+        check(!bankcls::usable_name("img:core") && !bankcls::usable_name("img,core"),
+              "neither separator may appear inside a name");
+        check(!bankcls::usable_name(std::string("img\x01")), "a byte the terminal cannot print is not a name");
+        check(!bankcls::usable_name("\xe3\x83\xa1"), "and neither is a byte that is not ASCII at all");
+        check(bankcls::usable_name(std::string(bankcls::kMaxName, 'x')), "the longest allowed tag is a tag");
+        check(!bankcls::usable_name(std::string(bankcls::kMaxName + 1, 'x')), "one character more is not");
+
+        bankcls::Tenants t;
+        check(t.empty() && t.line().empty() && t.total() == 0, "a tier with no borrower says nothing");
+        check(t.add("img_core", 6) && t.add("clip", 2), "two workers name themselves");
+        check(t.add("img_core", 4), "the same worker asking twice is one column, not two");
+        check(t.of("img_core") == 10 && t.of("clip") == 2 && t.of("audio") == 0, "the counts land where the names are");
+        check(t.total() == 12, "and the total adds up the way an operator can check it");
+        const std::string held = t.line();
+        check(held == "img_core:10,clip:2", "first-seen order, one value: " + held);
+        check(held.find(' ') == std::string::npos && held.find('=') == std::string::npos,
+              "so one status token carries the whole ledger");
+        check(t.add("audio_core", 0), "an ask of no banks borrows nothing, so it is not a refusal");
+        check(t.line() == held && t.n == 2, "and it leaves the ledger exactly as it was");
+
+        // the ceiling, refused rather than folded: a ninth worker's banks must not disappear into a name it did not
+        // choose, because the line is how the operator finds out who to ask for them back.
+        check(t.add("a1", 1) && t.add("a2", 1) && t.add("a3", 1) && t.add("a4", 1) && t.add("a5", 1) &&
+              t.add("a6", 1), "the ledger fills to its promise");
+        check(t.n == bankcls::kMaxTenants, "and no further");
+        const std::string full = t.line();
+        check(!t.add("ninth", 3), "a ninth borrower is refused");
+        check(t.line() == full && t.of("ninth") == 0, "and the refusal changes nothing at all");
+
+        // handing room back: an unknown name is a no-op, more than borrowed clamps, and the last bank closes the
+        // column without disturbing the order of the ones that stay.
+        check(!t.give_back("whoever", 4), "a promote that names nobody's ledger answers false");
+        check(t.give_back("clip", 9), "more back than borrowed is a bookkeeping slip, not a lost weight");
+        check(t.of("clip") == 0 && t.index_of("clip") < 0, "so the column closes when its last bank comes home");
+        check(t.give_back("img_core", 4), "and a worker that brings part of it back keeps its column");
+        check(t.of("img_core") == 6, "with only what it still holds in it");
+        check(t.line() == "img_core:6,a1:1,a2:1,a3:1,a4:1,a5:1,a6:1",
+              "the order of the rest does not move: " + t.line());
+        for (const char* who : {"img_core", "a1", "a2", "a3", "a4", "a5", "a6"}) t.give_back(who, 64);
+        check(t.empty() && t.line().empty(), "an arena that is whole again names no borrower");
+        t.reset();
+        check(t.empty() && t.of("img_core") == 0, "and a fresh arena has lent nothing to anybody");
     }
 
     std::printf("l2_bank_class_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);

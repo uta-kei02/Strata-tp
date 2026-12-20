@@ -227,6 +227,116 @@ struct Tally {
     }
 };
 
+// ------------------------------------------------------------------ whose banks these are right now
+// The class row says what kind of byte sits on a bank; it does not say who put it there. A tier that lent 30 banks
+// to a picture turn and 2 to a distilled pass answers differently when the LLM wants the arena back, and the front
+// end watching a demote go by wants to know which of its workers to ask about the room that has not come home. So
+// the ledger keeps the borrower too: a name and a count, nothing else, and no lock - the tier's own mutex already
+// covers the only two callers (a demote that names one, a promote that names the same one).
+//
+// A tag has to survive the trip to the status line: terminal/serve/server.py's _l2_parse (:1650-1673) splits the
+// line into `key=value` pairs on whitespace, so the whole ledger travels as one value with no spaces in it -
+// "img_core:6,clip:2". Hence the three rules a name passes before anything is recorded under it.
+constexpr int kMaxTenants = 8;   // who may hold banks at once; an overflow is refused, never folded into a guess
+constexpr int kMaxName = 32;     // a manifest leaf fits with room to spare, and one line stays readable
+
+// Printable ASCII, no space, neither separator, and not empty. A `.manifest` leaf (src/tier_catalog.hpp) is
+// already that shape, which is why the short identifier the archive carries can be handed here unchanged.
+inline bool usable_name(const std::string& s) {
+    if (s.empty() || s.size() > (size_t) kMaxName) return false;
+    for (char ch : s) {
+        const unsigned char u = (unsigned char) ch;
+        if (u < 0x21 || u > 0x7e) return false;
+        if (ch == ':' || ch == ',') return false;
+    }
+    return true;
+}
+
+// First-seen order, so the same borrowers in the same order print the same line and a desk can compare two runs
+// string for string. An entry at zero banks is dropped rather than remembered: a tenant that holds nothing is not
+// a tenant, and a status line full of zeroes is a status line nobody can act on.
+struct Tenants {
+    struct Entry {
+        std::string name;
+        unsigned long long banks = 0;
+    };
+    Entry e[kMaxTenants];
+    int n = 0;
+
+    void reset() {
+        for (int k = 0; k < n; ++k) {
+            e[k].name.clear();
+            e[k].banks = 0;
+        }
+        n = 0;
+    }
+
+    int index_of(const std::string& name) const {
+        for (int k = 0; k < n; ++k)
+            if (e[k].name == name) return k;
+        return -1;
+    }
+
+    unsigned long long of(const std::string& name) const {
+        const int k = index_of(name);
+        return k < 0 ? 0 : e[k].banks;
+    }
+
+    unsigned long long total() const {
+        unsigned long long t = 0;
+        for (int k = 0; k < n; ++k) t += e[k].banks;
+        return t;
+    }
+
+    bool empty() const { return n == 0; }
+
+    // False leaves the ledger exactly as it was, which is what lets a caller say "your banks are in nobody's
+    // column" instead of quietly losing them: an unusable tag, or a ninth borrower, is a refusal. An ask of no
+    // banks at all answers true without opening an entry - nothing was borrowed, so there is nothing to say.
+    bool add(const std::string& name, unsigned long long banks) {
+        if (!usable_name(name)) return false;
+        if (!banks) return true;
+        int k = index_of(name);
+        if (k < 0) {
+            if (n >= kMaxTenants) return false;
+            k = n++;
+            e[k].name = name;
+            e[k].banks = 0;
+        }
+        e[k].banks += banks;
+        return true;
+    }
+
+    // A promote hands some of it back. An unknown name answers false and changes nothing; a count larger than what
+    // that tenant borrowed clamps to zero, because handing back more than you borrowed is a bookkeeping slip and
+    // losing a weight is not.
+    bool give_back(const std::string& name, unsigned long long banks) {
+        const int k = index_of(name);
+        if (k < 0) return false;
+        e[k].banks = e[k].banks > banks ? e[k].banks - banks : 0;
+        if (!e[k].banks) {
+            for (int j = k; j + 1 < n; ++j) e[j] = e[j + 1];
+            --n;
+            e[n].name.clear();
+        }
+        return true;
+    }
+
+    // The one value a status line carries. Empty when nobody is holding anything, which is how the caller tells
+    // "no borrower yet" without inventing a word for it.
+    std::string line() const {
+        std::string s;
+        for (int k = 0; k < n; ++k) {
+            if (!e[k].banks) continue;
+            if (!s.empty()) s += ",";
+            s += e[k].name;
+            s += ":";
+            s += std::to_string(e[k].banks);
+        }
+        return s;
+    }
+};
+
 // The ceiling one lease holds while it walks: every bank is admissible, a foreign one only while the budget lasts.
 // A pick that runs out keeps going through the model's own banks, which is what "answer with a narrower window
 // instead of refusing" means at the level of a loop. `left` below 0 means the caller set no ceiling at all (the

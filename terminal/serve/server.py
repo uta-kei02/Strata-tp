@@ -5681,6 +5681,9 @@ class Service:
         "bank_cls": "off",
         # the same switch's figure of how many banks the model's hot band owns; 0 while the knob is off
         "bank_cls_hot_banks": 0,
+        # bank_tenants deliberately has no entry here: the engine only prints it with FNX_L2_BANK_CLASS on AND
+        # somebody actually holding banks, and an answer that never got asked gains no key at all.  A caller reads
+        # the key with view.get("bank_tenants", "") -- its absence is the answer "nobody is borrowing right now".
     }
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
@@ -5739,11 +5742,15 @@ class Service:
         The engine only prints it with FNX_L2_BANK_CLASS on, so off it stays "off" - a caller can tell a tier with one
         tenant from a tier that priced its banks and had none of them named.  `bank_cls_hot_banks` rides along as the
         figure behind that breakdown: how many of the banks sit inside the model's reserved hot band
-        (FNX_L2_HOT_MIB).  Off, it is 0 - the same answer an unpriced tier gives."""
+        (FNX_L2_HOT_MIB).  Off, it is 0 - the same answer an unpriced tier gives.
+        `bank_tenants` is the one addition of the same switch, and it rides along only while a borrower actually
+        holds banks: "img_core:6,clip:2", the banks each named worker (L2DEMOTE tenant=..., src/l2_bank_class.hpp's
+        Tenants) took and has not brought back.  Absent is not an error and not a missing figure - it is the answer
+        nobody is borrowing, and it is why the OFF view keeps exactly the keys it has always had."""
         view = dict(Service.L2_UNAVAILABLE)
         for k in ("state", "tier_gpu", "tier_free_mib", "bank_mib", "banks_total", "banks_active", "banks_demoted",
                   "demoted_experts", "free_mib", "free_slots", "park_rows", "mode", "last_demote_ms",
-                  "last_promote_ms", "bank_cls", "bank_cls_hot_banks"):
+                  "last_promote_ms", "bank_cls", "bank_cls_hot_banks", "bank_tenants"):
             if raw.get(k) is not None:
                 view[k] = raw[k]
         for dst, src in (("enabled", "enabled"), ("l2_pf_active", "l2_pf_active"),

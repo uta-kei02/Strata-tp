@@ -634,6 +634,10 @@ struct G {
     bankcls::Tally cls_seen;
     bool cls_seen_valid = false;
     size_t cls_hot_banks = 0;
+    // Who is holding banks right now, for as long as they hold them (Step 1c). A demote that names a tenant
+    // lends the banks it moved to that name; the promote that names the same one gives them back. Under `mu`,
+    // like everything else here - and with FNX_L2_BANK_CLASS off it is never even looked at.
+    bankcls::Tenants tenants;
 };
 
 G& g() {
@@ -1297,6 +1301,18 @@ bool owns(const void* p) {
     return s.on && p != nullptr && (uintptr_t) p == s.va;
 }
 
+// FNX_L2_BANK_CLASS only: move the borrower's count with the banks it took or brought back. Off, or with no name
+// given, this touches nothing - not a counter, not a string, not a byte of the status line. A tag the ledger
+// cannot hold (see bankcls::usable_name) is dropped here rather than guessed at: sfnx refuses one out loud, and
+// a card-side caller that slipped one past would otherwise park its banks in a column nobody can name.
+void note_tenant(G& s, const std::string& who, long long banks, bool taking) {
+    if (!bankcls::class_on() || !bankcls::usable_name(who) || banks <= 0) return;
+    if (taking)
+        s.tenants.add(who, (unsigned long long) banks);
+    else
+        s.tenants.give_back(who, (unsigned long long) banks);
+}
+
 Status status() {
     G& s = g();
     std::lock_guard<std::mutex> guard(s.mu);
@@ -1331,6 +1347,9 @@ Status status() {
         const std::string breakdown = s.cls_seen_valid ? s.cls_seen.line() : std::string();
         st.bank_cls = breakdown.empty() ? "unpriced" : breakdown;
         st.bank_cls_hot_banks = (long long) s.cls_hot_banks;
+        // And whose they are, once somebody has borrowed: "img_core:6,clip:2", empty while nobody holds a bank,
+        // so a classed tier before the first named demote prints exactly the line it printed before this.
+        st.bank_tenants = s.tenants.line();
     }
     if (s.banks.empty()) st.state = "unavailable";
     else if (st.banks_active == 0) st.state = "demoted_l3";
@@ -1422,6 +1441,7 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
     s.cls_seen.reset();
     s.cls_seen_valid = false;
     s.cls_hot_banks = 0;
+    s.tenants.reset();   // and nobody has borrowed a bank of it yet
     publish_ledger(s);
     publish_park(s);
     s.rows_out.store(0, std::memory_order_release);
@@ -1477,7 +1497,8 @@ void free_arena(char*& p) {
 }
 
 // ------------------------------------------------------------------ hand room back while the LLM keeps answering
-Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool all, bool allow_pf_bypass) {
+Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool all, bool allow_pf_bypass,
+               const std::string& tenant) {
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     Outcome o;
     // Take the traders' lease before the table lock and hold it for the whole hand-back: relay_picks() (FNX_L2_DYN=2)
@@ -1969,6 +1990,9 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
         o.why = std::to_string(clean_taken) +
                 " rows with no host copy were dropped clean: they read back from the model file when they fire or on promote";
     else if (!relayout_ok) o.why = "a pick map would not follow the demote";
+    // The banks that came down belong to whoever asked for room, as long as they said who they were. Recorded on
+    // a partial hand-back too: six banks borrowed are six banks somebody has to bring back.
+    note_tenant(s, tenant, o.banks, true);
     s.last_demote_ms = o.took_ms = ms_since(t0);
     return o;
 }
@@ -1980,7 +2004,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
 // nobody else's - FNX_L2_DYN trades experts while a record sits out, and a row re-published onto claimed bytes would
 // put two experts behind one weight. What the card will not give back stays down: a half-restored tier still runs the
 // LLM, and the caller is told so it can try again.
-Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
+Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots, const std::string& tenant) {
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     Outcome o;
     // Take the traders' lease before the table lock and hold it for the whole hand-back: relay_picks() (FNX_L2_DYN=2)
@@ -2119,6 +2143,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
             o.why = "the card gave back " + std::to_string(mapped.size()) + " of " +
                     std::to_string(want_banks.size()) + " banks (free " + std::to_string(o.free_after_mib) +
                     " MiB): retry when it is quieter";
+        note_tenant(s, tenant, o.banks, false);   // seats that came home are no longer anybody's borrow
         s.last_promote_ms = o.took_ms = ms_since(t0);
         return o;
     }
@@ -2214,6 +2239,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots) {
     else if (!o.met_target && o.why.empty())
         o.why = "the card gave back " + std::to_string(mapped.size()) + " of " + std::to_string(want_banks.size()) +
                 " banks (free " + std::to_string(o.free_after_mib) + " MiB): retry when it is quieter";
+    note_tenant(s, tenant, o.banks, false);   // the arena is whole, or the borrower still holds what the card kept
     s.last_promote_ms = o.took_ms = ms_since(t0);
     return o;
 }

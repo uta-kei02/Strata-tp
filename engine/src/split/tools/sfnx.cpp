@@ -45,6 +45,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/l2_bank_class.hpp"
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
 #include "../src/l2_sim_trace.hpp"
@@ -155,6 +156,10 @@ std::string l2_status_fields(const fnx::l2::banks::Status& st) {
         s += " bank_cls=" + st.bank_cls;
         s += l2_num("bank_cls_hot_banks", st.bank_cls_hot_banks);
     }
+    // FNX_L2_BANK_CLASS only, and only while somebody is actually holding banks: "img_core:6,clip:2", one value with
+    // no spaces in it. Printed after the class breakdown so a parser that stops at the fields it knows is untouched,
+    // and not printed at all while nobody borrowed - which is the same line an unclassed run has always written.
+    if (!st.bank_tenants.empty()) s += " bank_tenants=" + st.bank_tenants;
     s += l2_num("last_demote_ms", (long long) st.last_demote_ms);
     s += l2_num("last_promote_ms", (long long) st.last_promote_ms);
     return s;
@@ -1321,21 +1326,38 @@ struct Server {
                         say(l2_status_line());
                     } else if (cmd == "L2DEMOTE") {
                         const long long target = l2_kv(line, "target_free_mib", 0), release = l2_kv(line, "release_mib", 0);
+                        // A demote may say who is borrowing. The word is lowercased on the way in, like every other
+                        // word here, so the same worker asking twice lands in one column of the ledger. A tag with a
+                        // space, a comma, a colon or a byte the status line cannot carry is refused rather than
+                        // quietly dropped: those banks would have ended up in nobody's column.
+                        const std::string tenant = l2_word(line, "tenant", "");
                         if (target < 0 || release < 0) say("ERR L2DEMOTE: a negative MiB is not a room to make");
-                        else say(l2_outcome_line(fnx::l2::banks::demote(m, target, release,
-                                                                       l2_kv(line, "all", 0) != 0, l2_kv(line, "allow_pf_bypass", 1) != 0)));
+                        else if (!tenant.empty() && !fnx::l2::bankcls::usable_name(tenant))
+                            say("ERR L2DEMOTE: tenant must be 1..32 printable characters with no space, ':' or ','");
+                        else {
+                            const fnx::l2::banks::Outcome gone =
+                                fnx::l2::banks::demote(m, target, release, l2_kv(line, "all", 0) != 0,
+                                                       l2_kv(line, "allow_pf_bypass", 1) != 0, tenant);
+                            say(l2_outcome_line(gone) + (tenant.empty() ? std::string() : " tenant=" + tenant));
+                        }
                     } else {
                         const long long restore = l2_kv(line, "restore_mib", 0);
                         const std::string mode = l2_word(line, "mode", "restore");
+                        const std::string tenant = l2_word(line, "tenant", "");
                         if (restore < 0) say("ERR L2PROMOTE: a negative MiB is not a room to take");
                         else if (mode != "restore" && mode != "empty")
                             say("ERR L2PROMOTE: mode must be empty or restore (got '" + mode + "')");
+                        else if (!tenant.empty() && !fnx::l2::bankcls::usable_name(tenant))
+                            say("ERR L2PROMOTE: tenant must be 1..32 printable characters with no space, ':' or ','");
                         else {
                             // The word goes back on the same line the outcome came on: a caller that asked for
                             // seats and got them can tell that from a tier that silently restored, and an unbanked
                             // arena answers with the word it was given rather than a guess of its own.
-                            say(l2_outcome_line(fnx::l2::banks::promote(m, restore, l2_kv(line, "all", 1) != 0,
-                                                                        mode == "empty")) + " mode=" + mode);
+                            const fnx::l2::banks::Outcome back =
+                                fnx::l2::banks::promote(m, restore, l2_kv(line, "all", 1) != 0, mode == "empty",
+                                                        tenant);
+                            say(l2_outcome_line(back) + " mode=" + mode +
+                                (tenant.empty() ? std::string() : " tenant=" + tenant));
                         }
                     }
                 } catch (const std::exception& ex) {

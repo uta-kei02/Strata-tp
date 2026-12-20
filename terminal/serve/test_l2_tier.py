@@ -685,6 +685,29 @@ class TheView(unittest.TestCase):
         self.assertEqual(sorted(view), sorted(PROMISED))
         self.assertEqual(view["bank_cls"], "off")
 
+    def test_the_tenant_ledger_passes_through_and_answers_for_whole_lease(self):
+        # FNX_L2_BANK_CLASS=1 with borrowers: whose banks they are travels as one value, the same shape as bank_cls
+        # (no spaces, so _l2_parse's whitespace split keeps it whole).  img_core:6,clip:2 is what src/l2_banks.cu's
+        # note_tenant leaves behind once a clip pass has handed its two banks home - see l2_bank_class_test section 9.
+        line = ACTIVE_LINE.rstrip("\n") + (" bank_cls=FREE:6,L2_COLD:36 bank_cls_hot_banks=20 "
+                                           "bank_tenants=img_core:6,clip:2\n")
+        raw = StrataEngine._l2_parse(line)
+        self.assertEqual(raw["bank_tenants"], "img_core:6,clip:2")
+        view = Service._l2_view(raw)
+        self.assertEqual(view["bank_tenants"], "img_core:6,clip:2")
+        self.assertEqual(sorted(view), sorted(PROMISED + ("bank_tenants",)))
+        self.assertEqual(view["bank_cls"], "FREE:6,L2_COLD:36")
+
+    def test_a_tier_with_no_borrower_leaves_the_key_out_rather_than_inventing_one(self):
+        # An empty ledger is not a column of zeroes: src/l2_bank_class.hpp's Tenants.line() answers "" and
+        # l2_banks.cu leaves the word off, so the endpoint keeps the key set it has always had.  A caller reads the
+        # absence as "nobody is borrowing", which is the truth; an empty string here would be a second way to say it.
+        raw = StrataEngine._l2_parse(ACTIVE_LINE)
+        self.assertNotIn("bank_tenants", raw)
+        view = Service._l2_view(raw)
+        self.assertNotIn("bank_tenants", view)
+        self.assertEqual(sorted(view), sorted(PROMISED))
+
 
 class Http(unittest.TestCase):
     """The three endpoints over the mock: a partial demote, a full one, the LLM through it, and back."""
