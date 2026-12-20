@@ -76,7 +76,7 @@ enum : unsigned char {
     RouteCatalog = 0,       // reading a ledger and its indexes: the 3.3 item (c) way
     RouteSplit = 1,         // cutting 128 MiB banks out of an original: item (b)
     RoutePromote = 2,       // an offline copy up from the archive: item (a)
-    RoutePrefillBatch = 3,  // one batch through the prompt path, pages handed back after (3.3's item 3)
+    RoutePrefillBatch = 3,  // one batch through the prompt path: nvme only, and its pages handed back after (3.3 (3))
     RouteDecodeHot = 4,     // the answer to a decode miss: L1 / L2 / L3 / L4, never a platter
     RouteCount = 5
 };
@@ -118,9 +118,15 @@ inline bool route_allows(unsigned char route, unsigned char tier, bool hand_back
               "to nvme first (design 3.3)";
         return false;
     }
-    if (route == RoutePrefillBatch && !hand_back_pages) {
-        err = "a prefill batch may read the archive once, but it has to promise the pages back "
-              "(hand_back_pages), or the next batch reads the same platter again";
+    if (route == RoutePrefillBatch) {
+        // Step 1c's boundary correction. The promise used to be the key that opened the archive for a batch, and that
+        // was wrong twice over: a batch is where a seek hurts the wall clock the most, and no promise makes the seek
+        // cheaper. Handing pages back is the discipline an nvme batch owes the page cache (3.3 item 3, and what
+        // FNX_ZB_DRAIN does on the SSD side), so it stays part of the request -- it just does not license a platter.
+        err = std::string("a prefill batch may not reach for the archive either: this asset is on hdd, and it has to "
+                          "be promoted to nvme first (design 3.3). The pages-back promise is the discipline that "
+                          "makes a batch on nvme safe (hand_back_pages is ")
+              + (hand_back_pages ? "set" : "unset") + "), and it does not open the platter";
         return false;
     }
     return true;
@@ -209,7 +215,7 @@ struct BankRequest {
     int need_banks = 1;                                    // how wide a window (2.4)
     int priority = 0;                                      // feeds the pick's order key (2.3)
     bool must_answer = true;              // false: a caller that can live without these bytes never waits (3.4)
-    bool hand_back_pages = false;         // the 3.3 item 3 promise: pages given back the moment the batch is done
+    bool hand_back_pages = false;   // the 3.3 item 3 promise an nvme batch owes the page cache; it never opens the hdd
 
     bool check(std::string& err) const {
         if (!src.check(err)) return false;

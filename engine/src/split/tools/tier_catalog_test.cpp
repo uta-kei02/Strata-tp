@@ -147,8 +147,8 @@ int main() {
             {RouteCatalog, TierHdd, false, true, ""},
             {RouteSplit, TierHdd, false, true, ""},
             {RoutePromote, TierHdd, false, true, ""},
-            {RoutePrefillBatch, TierHdd, false, false, "promise the pages back"},
-            {RoutePrefillBatch, TierHdd, true, true, ""},
+            {RoutePrefillBatch, TierHdd, false, false, "may not reach for the archive"},
+            {RoutePrefillBatch, TierHdd, true, false, "does not open the platter"},
             {RouteDecodeHot, TierHdd, false, false, "may not reach for the archive"},
             {RouteDecodeHot, TierHdd, true, false, "may not reach for the archive"},
         };
@@ -164,6 +164,23 @@ int main() {
         std::string err;
         check(!route_allows(RouteCount, TierNvme, false, err), "a route this build does not know is refused");
         check(!route_allows(RouteDecodeHot, TierCount, false, err), "and so is a tier it does not know");
+
+        // Step 1c's boundary correction, pinned from both ends. The archive answers to exactly three ways -- catalog,
+        // split, promote -- and to neither inference route, with or without the pages-back promise. On nvme the same
+        // table says yes to all five: the promise is a discipline the caller keeps while streaming, not a key the
+        // gate hands out.
+        for (unsigned char r = 0; r < RouteCount; ++r) {
+            for (int promise = 0; promise <= 1; ++promise) {
+                std::string e;
+                const bool got = route_allows(r, TierHdd, promise != 0, e);
+                const bool want = (r == RouteCatalog || r == RouteSplit || r == RoutePromote);
+                check(got == want, std::string("the archive keeps to its three ways: route ") + route_name(r) +
+                                      " with the promise " + (promise ? "on" : "off"));
+            }
+            std::string e;
+            check(route_allows(r, TierNvme, false, e),
+                  std::string("nvme answers yes to route ") + route_name(r) + " even without the promise");
+        }
     }
 
     // ---------------------------------------------------------------- 3. a real bank for the ledger to point at
@@ -663,8 +680,15 @@ int main() {
                   Catalog::allow(teacher, RouteCatalog, false, err),
               "the three ways an archive is read all answer may");
         err.clear();
-        check(!Catalog::allow(teacher, RoutePrefillBatch, false, err), "a batch off the archive needs the promise");
-        check(Catalog::allow(teacher, RoutePrefillBatch, true, err), "and gets through with it");
+        check(!Catalog::allow(teacher, RoutePrefillBatch, false, err), "and a batch off the archive is shut out too");
+        want_err(err, "may not reach for the archive", "the refusal names the archive, not just the promise");
+        err.clear();
+        check(!Catalog::allow(teacher, RoutePrefillBatch, true, err),
+              "and the pages-back promise does not talk this gate open");
+        want_err(err, "does not open the platter", "the refusal says the promise is not a licence");
+        err.clear();
+        check(Catalog::allow(gguf, RoutePrefillBatch, false, err) && Catalog::allow(cut, RoutePrefillBatch, true, err),
+              "the same two assets answer may to a batch once they are on the working drive");
 
         int resident = 0;
         for (std::size_t k = 0; k < en->manifest.assets.size(); ++k)
