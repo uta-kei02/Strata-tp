@@ -165,6 +165,16 @@ banks::window_close(window)                                 // lease を離す�
 - 上限 `FNX_L2_FOREIGN_MAX_BANKS`（既定 4）を超えて map できない。超過要求は拒否でなく **窓を絞って受け、残りは次 slice へ回す**
 - 追い出された `L2_COLD` 行は、promote されるまで `l3_pool`（`l3_pool.hpp:120`）または GGUF `fill_row()`（`l2_banks.cu:351`）で答える（Phase 0 の clean-drop 規律のまま）
 
+**1c 実装時点の反映（Commit 33 `bd9447b07`、`FNX_IMG_WINDOW` 既定 OFF）**
+
+- 窓は **Python 側に作った**（`terminal/serve/l2_window.py`、270 行）。Phase 0 のエンジンには窓 API が無く、外部ワーカーが叩ける扉は HTTP の `demote` / `promote`（`server.py:1576` / `:1593`、`Service` 側 `:5793` / `:5800`、共通土台 `_l2_move()` `:5826`）だけだからである。上の `banks::window_open()` / `window_close()` は **C++ 側の窓として将来へ譲る**（呼び側は `WindowDoor`（`:214`）の 2 本を差し替えるだけで済む形に切り分けてある）
+- ノブは `FNX_IMG_WINDOW`（`:41`、既定 OFF）、`FNX_IMG_WINDOW_BANKS`（`:57`、既定 2、1..ceiling）、`FNX_IMG_WINDOW_MAX`（`:63`、既定 4、1..64）。2.6 の `FNX_L2_WINDOW_BANKS` / `FNX_L2_FOREIGN_MAX_BANKS` は **C++ 窓が実装されるときの予約**で、1c は Python 側 3 ノブで同じ値を受ける
+- 骨子：`plan_slices()` `:73` が 128 MiB 毎の `(offset, bytes)` を組み、`Window.borrow()` `:123` が **二重に絞って**要求する（窓と、盤がすでに空けている分の両方。空き 0 は 1 回だけ半減してから 0 を返し、0 は「叩き直さず止まる」合図）。`Window.hand_back()` `:151` は slice が終わり次第 **同一 lease のまま返す**（冪等）。`Window.walk()` `:161` は slice ごとに borrow → compute → hand_back を繰り返し `peak_banks` を報告する。満窗判定は `_banks_open()` `:197`（60 MiB でも 128 MiB でも **0 枚なら 0**）
+- 「外部ジョブは `demote`/`promote` を呼ばない」は **close が全量 promote を呼ばない**という意味に読み替えた。`Window.close()` `:187` は lease を離すだけ。返却は `WindowDoor.hand_back()` `:246` が `promote` を `mode="empty"`（空いた席だけを埋める）。母艦 hot 帯の埋め戻しは画像側の既存周期（`images.py:2256` の `_l2_promote_move()`）に委ねる
+- 漏斗は `images.py:_l2_window_room()` `:2096`（3 経路共通）。ask を ceiling へ上限し figures へ `mode_used` を残す。`_l2_step_down()` `:2129` は **tenant 名（`l2_window.IMG_TENANT` = `img_core`、`:33`）を付与**して降ろし、**窓 ON では `mode="all"` を target-demote へ反転**させる（`:2140`。`all` は 45 枚全降ろしなので ceiling が無意味になるため）。引擎側が `tenant` を知らなければ `TypeError` で従来呼びへ戻る
+- 外部要求の元値 2.8 GiB（`xmoe_rw/src/xmoe_rw/jit_synthesis.py:128 PHASE_A_BUDGET_GIB`＝22.4 枚、`main @ 2e852d3` で凍結）への対応は **Strata 側の `bounded_room()` `:252`**（`cap = free + ceiling * 128 MiB`）であり、`xmoe_rw` は編集していない
+- 検証は `terminal/serve/test_l2_window.py`（24 tests）：2.8 GiB が 12 slice で **peak 2 枚**（末尾 51 MiB は 1 枚）／32 枚要求も ceiling 4 枚の worker で完走／slice 例外と `with` 離脱で lease が返る／部屋が無いなら半減→`short`／既存の空きだけで満たす／全 ask に tenant が付く／**窓 OFF 時は呼び形が従来と 1 バイトも変わらない**
+
 ### 2.5 退避メタブック（evacuation book）と即時バースト復元
 
 **現状の損失**：退避ブロックが `std::malloc` の pageable（`l2_banks.cu:1477`、コメント `:692`、`Parked` `l2_park_release.hpp:79`）。実測 pageable probe 15.06 GB/s（`m_zb1:79`）で、pinned D2H 42.41 GB/s と比較して約 1/2.8。 pageable 退避は RAM も圧迫する（56 GiB 枠）。
@@ -262,6 +272,7 @@ as-built（Commit 28、実装 `engine/src/split/src/tier_catalog.hpp`／検証 `
   1. 原本のヘッダのみ読む（`header_catalog.py:387`）→ 行表を作る（GGUF は `row_geometry()` と同じ規則、safetensors は index をそのまま）
   2. 128 MiB 単位で行を詰める（行は跨がない）→ `.bank128` ＋ `.idx` を L4 ディレクトリへ書く
   3. crc と `size + mtime` を記録し、マニフェストの `tier_hint` を `nvme` へ更新（HDD 原本はそのまま残す＝アーカイブ）
+  as-built（Commit 31 `c2cdd794c`）：上記 1〜3 は **オフライン CLI として実装済み**。`engine/src/split/src/bank_split.hpp`（1,354 行）が `GgufRows`（`:205`、`expert_fill::row_geometry()` と同じ行切断）→ `FlatRows`（`:133`）→ `cut_banks()`（`:392`）で `.bank128` + `.idx` を書き、`verify_ledger()`（`:629`）が盤上の 1 枚をヘッダから検算し、`promote_copy()`（`:756`）が L5→L4 昇格コピーを担う（`hdd` からホットパスへ出ようとする要求は拒否）。CLI は `engine/src/split/tools/bank_split_main.cpp`（`do_split`:103 / `do_promote`:171 / `do_verify`:196 / `do_catalog`:209 / `main`:249）で、`split_bank_split` ターゲット（`engine/src/split/CMakeLists.txt:255-260`、`EXCLUDE_FROM_ALL`）。**推論ホットパスは 1 行も触っていない**（Gate B 差分 0 行で確認）
 
 ### 3.4 母艦コールドと他モデルのミックスロード IF
 
@@ -286,7 +297,8 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 - パスは絶対パスも `..` も許さない `${NAME}` 系のみ（`SourceRef::check()` の shape 検査 `:169-171`、規則は `bank128.hpp:971-993` ＋ `resolve_ref()` `:995-1010`）。解錠は読み手の判断（`resolve()` `:202-207`）で、**未設定ノブは台帳の不正ではなく実行時の拒否**
 - _HOT パスの絶対条件は `route_allows()` の表になった（`:106-133`）。`nvme` は 5 ルート全て可。`hdd` は `catalog` / `split` / `promote` の 3 経路だけ可で、`decode_hot` は常に拒否（拒否文は「先に nvme へ昇格」を名指し：`:116-119`）、**`prefill_batch` も Step 1c の境界補正で全面拒否**（`:121-131`。拒否文は「返却誓約は NVMe 上の批量を安全にする規律であって、プラッターの通行証ではない」と述べる）。`hand_back_pages` は NVMe 側の規律として要求字段に残す
 - 呼び出し側が尋ねる問いは 2 つだけ：`BankRequest::answerable(route, err)`（`:238-240`）と `Catalog::allow(asset, route, hand_back_pages, err)`（`:754-761`）。どちらも**ファイルを 1 回も読まず**に desk テストで全組合せを網羅できる（`tier_catalog_test.cpp` が route × tier × promise を全走査）
-- 未実装（次ステップへ残し）：`.idx` 行表に基づく実リーダー（`pread` 1 発系）と、`fill_row()` 側の `BANK128` 分岐。1b で契約と目録までを置き、実読み込みは 1c のスライディングウィンドウで接続する（**1b ではエンジン実行経路を 1 行も変えない**）
+- as-built（Commit 30 `6245e1e8c`）：`.idx` 行表に基づく実リーダーと `fill_row()` の `BANK128` 分岐を **1c で実装した**。`bank128::Reader`（`src/bank128.hpp:1216`、`open()` `:1227` / `index()` `:1285` / `verify_rows()` `:1292` / `read_row()` `:1298`（1 発 `pread`）ともう 1 形 `:1346` / `fresh()` `:1366`）が 3.1 の契約を読み、`expert_fill` 側は `RowGeo` に `bank` / `bank_dtype` / `bank_quant`（`src/expert_fill.hpp:93-95`）を載せるだけで `fill_row()` `:200` が `fill_row_from_bank()` `:186` へ分岐する（`read_spans()` `:242` も bank 対応、`BankRow` `:43` / `Bank` `:55`）。**`bank` を渡さない呼び手は GGUF 経路を 1 行も進まない**（既定 OFF。Gate A で 1 バイト一致）
+- as-built（Commit 32 `375a3fd4a`）：リースは **誰の席か** を憶える。`demote` / `promote` の `tenant` 列（`server.py:1576` / `:1593` / `Service` 側 `:5793` / `:5800`、`_l2_move()` `:5826`、`ask["tenant"]` `:5844`）→ エンジン側台帳 `bankcls` の Tenants（`src/l2_bank_class.hpp:245` / `:258`、登録 `src/l2_banks.cu:1308`）→ `L2STATUS` の `bank_tenants`（`tools/sfnx.cpp:1333` / `:1346`）。**`FNX_L2_BANK_CLASS=1` のときだけ**露出し、OFF 時は `L2STATUS` が 1 バイトも動かない（`terminal/serve/test_l2_tier.py:688` / `:701`）
 
 ## 4. L2→L1 汎化（帰化）と OCuLink 差分スワップの予約口
 
@@ -320,6 +332,8 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 1a のコミット分割：`1a-i` クラス台帳と `pick_banks()` 順序（クラス OFF で完全互換）／`1a-ii` 退避メタブックと復元バースト（`refill_parked()` に home 別束ねモード）。
 
 **1b の配置方針（ユーザー方針訂正を反映）**：`xmoe_rw` は Strata-TP と同一システムなので独立させない。1b の実装・検証は **Strata の `feat/step1-unified-128m-banks` に一本化**し、`xmoe_rw` は `main @ 2e852d3` を clean に保ったまま読み取り参照だけする（`header_catalog.py:399-400` の stamp 規則と `league.py:38-56` の `Tier` 順序は、HDD 昇格 CLI を書く時点で踏襲すれば足りる）。1b のコミット分割は `1b-i` 分解フォーマット（`bank128.hpp`）／`1b-ii` burst 返却・`L2STATUS` 内訳（Commit 26）／`1b-iii` 統一カタログと route ゲート（`tier_catalog.hpp`）。
+
+**1c のコミット分割（as-built・Commit 30〜34）**：`1c-i` `.idx` 実リーダー＋`fill_row()` の `BANK128` 分岐（Commit 30 `6245e1e8c`）／`1c-ii` L5→L4 昇格＆128 MiB 分解 CLI（Commit 31 `c2cdd794c`、`src/bank_split.hpp` + `tools/bank_split_main.cpp`）／`1c-iii` `L2STATUS` の tenant 露出（Commit 32 `375a3fd4a`）／`1c-iv` Illustrious／教師の 128 MiB スライディングウィンドウ（Commit 33 `bd9447b07`、`terminal/serve/l2_window.py`）／`1c-v` 本書の as-built と Gate C 事実補正（Commit 34）。**1d（音声モデル＋L2→L1 汎化接続）は未着手**。
 ### Gate A（CPU 机上・`CUDA_VISIBLE_DEVICES=""`）
 
 - 現行テスト全通過＋新規。as-built（Commit 28）：`engine/src/split/CMakeLists.txt:230-236` の 35 本を `-Wall -Wextra` でビルド（`warn_total=0`・`build_diag` 合計 0）、34 pass、唯一の fail は GPU 要りの既知 `card_check_test`
@@ -335,11 +349,23 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 - `tier_catalog_test`（`tools/tier_catalog_test.cpp`、Commit 28）：マニフェストの `check()` → `dump()` → 再 parse 往復、**台帳の嘘 19 種**（呼び出し 19 件は `tier_catalog_test.cpp:281-382`、`refuses` ラムダ自体は `:269-275`＝tier 外配置・重複 path・原本に idx・cut bank が 128 MiB でない・class に `FREE`・tag 辞書外・size/mtime 欠落・`bank_bytes` 不一致など）と **path 形の不正 7 種**（`kBad` `:393-394` の 6 種 ＋ ディレクトリ単体の `` `:400-405`）の拒否、`utimensat()` の nsec 込み `mtime_ns` 失効と `Catalog::refresh()` の**アトミック性**（1 枚が壊れたら全 entry が最後の正常値を残し、戻り値 `-1`）、route × tier × promise 全組合せ（`hdd` + `decode_hot` は常に拒否）、`write_manifest()` の残骸（`.new`）が残らないこと
 - `build_diag=0`
 
+**Step 1c で追加した 3 テスト（Commit 30 / 31 / 33、as-built）**
+
+- `bank128_read_test`（`engine/src/split/tools/bank128_read_test.cpp`、584 行）：`.idx` 行表からの 1 発 `pread` が **生 GGUF 直読（`expert_fill::fill_row()`）と 1 バイト違わない**こと・4 サイズ（最小層〜最大層）で 512 行完走・1 行が跨いだ 2 片の接続・crc 不一致と未知 tag で Reader が座って沈黙しないこと・`RowGeo.bank` を渡さない限り GGUF 分岐は従来コードそのもの
+- `bank_split_test`（`engine/src/split/tools/bank_split_test.cpp`、1,184 行）：分解 → `verify_ledger()` → 再読みの **往復一致**・`slot_bytes` より大きい層をサブバッチ分割しても 1 バッチ版とバイト同一・失敗経路に `.new` の残骸が残らない・L5→L4 昇格コピーの往復と **`hdd` 拒否**
+- `test_l2_window`（`terminal/serve/test_l2_window.py`、24 tests）：ピーク借用 ≤ 窓／上限 4 枚で 32 枚要求を回す／例外・`with` 離脱で lease 返却／**窓 OFF 時は demote / promote の呼び形が従来と同一**
+- 実施結果（`CUDA_VISIBLE_DEVICES=""`）：C++ **37 本 = 36 pass / 1 fail（GPU 要りの既知 `card_check_test`）・`warn_total=0`**（`logs/tmp/c33_tests/results.txt`。C30 = 36 本、C31 以降 = 37 本で同じ形）、Python **8 スイート 276 本 OK**（`logs/tmp/c33_py_all.log`）
+
 ### Gate B（出荷バイナリ非侵襲）
 
 - 増分ビルド error 0・新規 warning 0
 - `cuobjdump --dump-resource-usage -arch sm_75`：1a は **ホスト専用なので差分 0 行**、1c/1d でカーネルを触る場合は変更カーネル行のみ明示。ELF 数 `sm_75` 33 / `sm_120` 34 不変
 - 新 MD5 を記録するが、**`engine/strata-split-2-sm75` への配置はユーザー判断まで行わない**（本ターンは MD5 `ece65b410c61389b9ebd60f27138be17` を保持）
+
+**as-built（Step 1c、Commit 30 / 31 / 32 / 33 通し実測）**
+
+- 増分ビルド RC=0・新規警告 0、`cuobjdump --dump-resource-usage -arch sm_75` は基準 `logs/tmp/b_res_c15.txt` に対して **差分 0 行**、ELF 数 `sm_75` 33 / `sm_120` 34 不変（`logs/tmp/c33_gateb.txt`）。1c で触れたのはホスト側（C++ ヘッダ・CLI・Python）だけで、`l2_banks.cu` の変更（C32）もホストの台帳のみ＝カーネルは 1 本も再コンパイルしていない
+- ビルド生成物の MD5 は **`cd0f4f88c67dcd67221277e557fc9c42`**（記録のみ）。出荷 `engine/strata-split-2-sm75` は **`ece65b410c61389b9ebd60f27138be17` のまま配置せず**保持（本番 `8010` 非接触）
 
 ### Gate C（dev 8002 実測）
 
@@ -353,6 +379,12 @@ as-built（Commit 28）。`fnx::tier::BankRequest` は宣言どおりの 7 字�
 
 - 蒸留／画像ターン中の free bank ピーク借用 ≤ 4 バンクとターン終了後の 42 バンク復旧（`GET /v1/l2/status`、`server.py:5745`）。`m_zb1` では demote が一度も起きていないため（§1.8-4）、4 枚上限の実証はスライディングウィンドウが実際に動く 1c 以降の専用 run に分ける
 - 補助観測：`det` / `pf10k` / `dec_after_idle` の tok/s と `l2pf` GiB/pass（基準 `m_zb1:356` = 19.32 GiB、`m_zb1:364` = 33.5 tok/s ＝ `VmSwap` 起因の常時 drain 下での値）
+
+**事実補正（ユーザー実測 `m_zb1` の読み方・Step 1a 着手時に確定）**
+
+- 「42 枚 0 バンク空き」（`m_zb1:263`）は **L2 枯渇ではなく 2,656 席が満席着席した正常状態**（§1.8-4 と同じ読み）。見るべきは空き枚数ではなく、その席が**誰のバンクを踏んでいるか**（Commit 32 の tenant 台帳が初めて観測できるようにした）
+- `80.1 → 33.5 tok/s`（`m_zb0:159` → `m_zb1:364`）の低下要因は **`VmSwap 4.72 GiB` による常時 drain**（L3 ミスが毎回 NVMe を再読込する）であって、4 枚の借用ではない。**Gate C は `VmSwap` を 0 へ戻した状態でのみ回す**こと（でないと窓の効き目が drain の影に埋もれる）
+- **外部 ≤4 枚上限の実証は Step 1c の Gate C 基準**（1a の基準ではない）。実測は dev `8002` でユーザーが行い、実装ターンの Gate A/B では GPU を占有しない
 
 ## 6. 未確定・要実測一覧
 
