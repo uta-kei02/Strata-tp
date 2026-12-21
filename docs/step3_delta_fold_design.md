@@ -44,7 +44,7 @@
 
 | ノブ | 既定 | 意味と clamp |
 | --- | --- | --- |
-| `FNX_PF_DELTA_FOLD` | `0` | 総开关。`on()` は値がちょうど `"1"` のときだけ true（`:43` `knob_says`） |
+| `FNX_PF_DELTA_FOLD` | `0` | 総スイッチ。`on()` は値がちょうど `"1"` のときだけ true（`:43` `knob_says`） |
 | `FNX_PF_DELTA_FOLD_RANK` | `8` | rank 上限。`rank_cap()`（`:53`）が 1..8 へ clamp、0 以下は 1 |
 | `FNX_PF_DELTA_FOLD_MIB` | `128` | tier の予約総枠（MiB）。`mib_cap()`（`:79`）が 0..256 へ clamp、**store と basis で半分こ**（`l2_pf.cu:1023-1041`） |
 
@@ -456,7 +456,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   この木で基底の名前として書くのは **CRC-64/XZ を 16 文字の小文字 hex** であり
   （`bank128.hpp:592` が出力・`bank128.hpp:830` が読み返して検証・
   `delta_decode.hpp:173` が `base=` として復元）、32 文字を書くものは存在しない。
-  `base=` に 32 文字を書いた资产はこの世に無いので、**正当な差分 2 行が毎回拒否**されていた。
+  `base=` に 32 文字を書いた資産はこの世に無いので、**正当な差分 2 行が毎回拒否**されていた。
   おまけに 33 バイトのコピーは 17 バイトの文字列から 16 バイト先まで読む（境界越え読み）。
 - 修正: `DA_DIGEST_HEX = 16`（`delta_fold.hpp:105`）と `digest_hex_ok()`（`:107`）を設け、
   受理・コピー（`memcpy` は 16 バイト＋末尾 0 を `digest[16]` へ）・拒否文言を 16 hex へ統一。
@@ -659,7 +659,7 @@ ELF `sm_75 34 -> 35` になった。訂正は `l2_naturalize.hpp:524-527` と同
     決定性指示）** を 1 本投げ、`folded` / `travels` / `prompt_ms` / `det_sanity` をその pass から読む
     （`--step3b` の Run 8a / 8b 双方に `long_run` 位相を追加。`LONG_MIN_PROMPT_TOKENS=1000` 未満なら FAIL）。
 - **真因 2: `0 streamed` pass が前 pass の数字をそのまま印字していた（4 回繰り返し）。**
-  `s.carry_*`（swap 会計）・`s.fold_*` / `s.fold_why[16]`（fold 会計）は `S` の成员だったため、
+  `s.carry_*`（swap 会計）・`s.fold_*` / `s.fold_why[16]`（fold 会計）は `S` のメンバだったため、
   plan が何も書かなかった pass（`0 streamed 0 MiB`）が前 pass の
   `swap 0 delta / 10310 whole for 21115 of 21115 MiB` と `no_entry 10310` を再印字した
   （`s3bon/strata-tp.log:158-172`）。`folded` と `travels` を pass 数で割っていたランナーの集計は、
