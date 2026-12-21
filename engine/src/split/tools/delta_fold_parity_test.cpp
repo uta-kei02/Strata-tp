@@ -15,13 +15,16 @@
 //      was), and a non-zero one lands within the fp64 oracle's error bars, on rank 1, 4 and 8, on both bands, on
 //      both cards, with the fp32 lane-tree reference agreeing with the fp64 sum to within the tolerance a float
 //      dot product of this width can promise;
-//   6. the registry - rank over the cap, a basis of another width, a digest that is not 32 characters, a base row
-//      nobody named, a coefficient that is not a number and a reach a float cannot hold are each refused with the
-//      reason named, and a refusal leaves the row answering "no delta" rather than half-noted;
+//   6. the registry - rank over the cap, a basis of another width, a digest that is not the 16 hex characters of a
+//      CRC-64/XZ, a base row nobody named, a coefficient that is not a number and a reach a float cannot hold are
+//      each refused with the reason named, and a refusal leaves the row answering "no delta" rather than half-noted;
 //   7. the undo and the mark - forget_row honours the generation the way l2_evac_book.hpp does, and mark_unusable
 //      turns a row that wrote a value that is not a number into a whole row without inventing a delta for it;
 //   8. DELTA_BASE_RO - where the tier puts a base when it has to make room: after a streamed slot, before the
 //      model's own overflow rows, not counted as an outsider's, and only ever claimed by name.
+//   9. the flag a plan asks every row - row_folds() says "whole" for a table fold_setup() never sized, which is the
+//      state FNX_PF_DELTA_FOLD=0 leaves the tier in.  Reading the vector itself there is a walk off its end, and the
+//      first warm prompt pays for it (run/20261222-013741: every OFF run segfaulted before /health).
 //
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
@@ -381,7 +384,11 @@ static void registry_check() {
     check(dfold::add_basis(nanb.data(), nanb.size() * sizeof(float), 8, chans, "nan.bank128", err) < 0,
           "a basis carrying a value that is not a number is refused, not stored");
 
-    const char* dig = "0123456789abcdef0123456789abcdef";
+    // The name a bank really writes for a base is the CRC-64/XZ of its row: 16 hex characters, exactly as
+    // bank128.hpp:592 formats it and delta_decode.hpp:173 reads it back.  A 32-character digest is a name from a
+    // scheme this tree never had, and asking for one refused both low-rank rows of a real bank
+    // (run/20261222-013741/s3aon/strata-tp.log:154-155).
+    const char* dig = "5a43dd85f6b147f4";
     float coef[8] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
     err.clear();
     check(dfold::note_row(9, 8, chans, sh.ffn, bi, coef, dig, 41, 1234, 0xa5ull, 3, err),
@@ -402,7 +409,41 @@ static void registry_check() {
     check(!dfold::get_row(10, e), "and leaves the row unnoted rather than half-noted");
     err.clear();
     check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "0123", 41, 1234, 0xa5ull, 3, err),
-          "a digest that is not 32 characters is refused");
+          "a digest shorter than the 16 hex characters of a CRC-64/XZ is refused");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "5a43dd85f6b147f", 41, 1234, 0xa5ull, 3, err),
+          "and so is one character short of one");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "5a43dd85f6b147f40", 41, 1234, 0xa5ull, 3, err),
+          "and one character over");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "0123456789abcdef0123456789abcdef", 41, 1234, 0xa5ull, 3, err),
+          "and the 32-character shape this ledger used to demand: nothing writes it, and a longer copy would have "
+          "read 16 bytes past a 17-byte string");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "", 41, 1234, 0xa5ull, 3, err),
+          "an empty name is refused, which is how the evac book spells an unnamed base too");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, nullptr, 41, 1234, 0xa5ull, 3, err),
+          "and so is no name at all");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "5a43dd85f6b147g4", 41, 1234, 0xa5ull, 3, err),
+          "sixteen characters that are not hex are refused");
+    err.clear();
+    check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, "5A43DD85F6B147F4", 41, 1234, 0xa5ull, 3, err),
+          "and so is the same number spelled with capitals, which no writer in this tree produces");
+    err.clear();
+    check(dfold::digest_hex_ok("0000000000000000") && !dfold::digest_hex_ok(nullptr),
+          "the digest test itself: all zeros is a name, no string is not");
+    err.clear();
+    {
+        // The flag a plan asks for must survive an empty table and answer for a sized one: fold_setup() is what
+        // sizes it, so the off path has no table at all and the on path has one row per expert of every layer.
+        std::vector<unsigned char> sized(64, 0);
+        sized[7] = 1;
+        check(dfold::row_folds(sized, 7) == 1 && dfold::row_folds(sized, 6) == 0 && dfold::row_folds(sized, 64) == 0,
+              "row_folds answers a sized table row for row, and says whole past the end");
+    }
     err.clear();
     check(!dfold::note_row(11, 8, chans, sh.ffn, bi, coef, dig, -1, 1234, 0xa5ull, 3, err),
           "and so is a base row nobody named");
@@ -509,12 +550,20 @@ static int knob_child(const KnobSet& k) {
     dfold::reset_rows(8);
     const int bi = dfold::add_basis(bv.data(), bv.size() * sizeof(float), 1, 64, "knob.bank128", err);
     const bool noted =
-        dfold::note_row(3, 1, 64, 8, bi, cf, "0123456789abcdef0123456789abcdef", 0, 100, 7ull, 1, err);
+        dfold::note_row(3, 1, 64, 8, bi, cf, "5a43dd85f6b147f4", 0, 100, 7ull, 1, err);
     dfold::Entry e;
     const bool readable = dfold::get_row(3, e);
 
+    // A pass that never asked for the fold has no row table, and the plan asks every row of the layer whether it
+    // folds.  An empty answer has to mean "whole" and not a walk off the end, or the warm prompt dies at the first
+    // request with FNX_PF_DELTA_FOLD=0 (run/20261222-013741: 6 of 6 runs, SIGSEGV).
+    const std::vector<unsigned char> unsized;
+    bool whole = true;
+    for (size_t r = 0; r < 8u; ++r) whole = whole && dfold::row_folds(unsized, r) == 0;
+    whole = whole && dfold::row_folds(unsized, 24576u) == 0 && dfold::row_folds(unsized, (size_t) -1) == 0;
+
     const bool right = asked == k.expect_on && cap_rank == k.expect_rank && cap_mib == k.expect_mib &&
-                       noted == k.expect_on && readable == k.expect_on;
+                       noted == k.expect_on && readable == k.expect_on && whole;
     if (!right) {
         std::fprintf(stderr,
                      "fold=%s rank=%s mib=%s answered on=%d rank=%d mib=%ld noted=%d, wanted on=%d rank=%d mib=%ld "

@@ -2471,8 +2471,8 @@ int Engine::naturalize_seats() {
                 // asset is.
                 if (!ferr.empty() && st.fold_said < 8) {
                     ++st.fold_said;
-                    std::fprintf(stderr, "fnx: naturalize: fold: %s/%d: %s\n", nat_name(o).c_str(), o.row_id,
-                                 ferr.c_str());
+                    std::fprintf(stderr, "fnx: naturalize: fold: %s/%lld: %s\n", nat_name(o).c_str(),
+                                 (long long) o.row_id, ferr.c_str());
                 }
             }
         }

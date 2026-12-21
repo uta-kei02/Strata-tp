@@ -94,6 +94,33 @@ inline size_t mib_cap() {
     return cap * ((size_t) 1u << 20);
 }
 
+// ------------------------------------------------------------------ what a base is named by, and who may ask
+//
+// A base is named by the CRC-64/XZ of its bytes, and every bank writes that number as 16 hex characters:
+// bank128.hpp:592 puts it into a manifest, and delta_decode.hpp:173 reads it back as the `base=` name a delta
+// carries.  A fold that asked for 32 characters was asking for a name nothing in this tree writes, so both
+// low-rank rows of a real bank were refused (run/20261222-013741/s3aon/strata-tp.log:154-155).  The 33-byte field
+// below stays the evac book's width (l2_evac_book.hpp:293) so one name fits in either ledger; the length that is
+// *accepted* is 16, which is also what stops a memcpy walking off a 17-byte string.
+constexpr int DA_DIGEST_HEX = 16;
+
+inline bool digest_hex_ok(const char* d) {
+    if (!d || (int) std::strlen(d) != DA_DIGEST_HEX) return false;
+    for (int i = 0; i < DA_DIGEST_HEX; ++i) {
+        const char c = d[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+// Whether a row arrives as a base plus a difference.  fold_setup() is the only thing that sizes these tables, and
+// with FNX_PF_DELTA_FOLD=0 it never ran - a plan that indexed the flags straight out of the vector walked NL * NEXP
+// entries past the end of an empty one, and the warm prompt path died of it (l2_pf.cu:1556 / :1588).  An
+// unsized table answers "this row travels whole", which is exactly what a pass with the switch off plans anyway.
+inline unsigned char row_folds(const std::vector<unsigned char>& res, std::size_t row) {
+    return row < res.size() ? res[row] : (unsigned char) 0;
+}
+
 // ------------------------------------------------------------------ why a row was not folded
 //
 // One enum for both halves: the content decisions live here (this delta is not a low-rank delta, its rank is over
@@ -425,17 +452,17 @@ inline int rows() {
 // Refused here, rather than at the copies: a row that could overflow is a row whose delta was cut for another base,
 // and the operator wants to hear that before the pass runs.
 //
-// `digest33` is the 32 hex characters of the base fold plus a terminator; `base_crc` is that base row's own check
-// value, which wide_crc() is asked to reproduce from the bytes the tier already holds.
+// `digest_hex` is the 16 hex characters of the base's own CRC-64/XZ as the bank wrote them; `base_crc` is that same
+// number as a value, which wide_crc() is asked to reproduce from the bytes the tier already holds.
 inline bool note_row(int row, int rank, long long chans, int ffn, int basis_idx, const float* coef,
-                     const char* digest33, long long base_row, unsigned long long row_bytes,
+                     const char* digest_hex, long long base_row, unsigned long long row_bytes,
                      unsigned long long base_crc, unsigned long long gen, std::string& err) {
     if (!on()) {
         err = "FNX_PF_DELTA_FOLD is off";
         return false;
     }
-    if (!coef || !digest33 || std::strlen(digest33) != 32) {
-        err = "a row was noted without its coefficients or without a 32 character base digest";
+    if (!coef || !digest_hex_ok(digest_hex)) {
+        err = "a row was noted without its coefficients or without the 16 hex characters of a base digest";
         return false;
     }
     if (rank < 1 || rank > rank_cap()) {
@@ -479,8 +506,8 @@ inline bool note_row(int row, int rank, long long chans, int ffn, int basis_idx,
     e.base_crc = base_crc;
     e.gen = gen;
     e.why = Why::NoEntry;
-    std::memcpy(e.digest, digest33, 32);
-    e.digest[32] = '\0';
+    std::memcpy(e.digest, digest_hex, DA_DIGEST_HEX);
+    e.digest[DA_DIGEST_HEX] = '\0';
     double reach = 0.0;
     for (int j = 0; j < rank; ++j) {
         if (!std::isfinite((double) coef[j])) {

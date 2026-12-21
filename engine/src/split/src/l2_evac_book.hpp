@@ -285,8 +285,9 @@ private:
 // read at - a promote, a refill, the naturalize pass - while a worker may be writing the next line, which is why
 // every field here sits behind the same absent -> building -> ready dance the Book above uses.
 
-// One base, named the way both sides can fold it without reading a byte of it: the asset's own base_digest (32 lower
-// hex), plus which row of it, plus what that asset's index says the row weighs. Four figures, because a digest on its
+// One base, named the way both sides can fold it without reading a byte of it: the asset's own base_digest (the
+// CRC-64/XZ written as 16 lower hex, bank128.hpp:592), plus which row of it, plus what that asset's index says the
+// row weighs. Four figures, because a digest on its
 // own names a library and not a row, and a row number on its own names every library there is.
 struct BaseKey {
     char digest[33] = {0};   // all zeros (digest[0] == 0) means "this side cannot name the asset"

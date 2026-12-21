@@ -1551,7 +1551,10 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                     // FNX_PF_DELTA_FOLD: a row that arrives as a base plus a difference names the base the tier is
                     // already holding, and its own bytes never enter a slot this pass. One different address in the
                     // same table: the GEMMs below read it with the strides they have always used.
-                    const long long fat = s.fold_res[i] ? s.fold_at[i * (size_t) NCARD + (size_t) t] : (long long) -1;
+                    // row_folds(), not the vector: with the switch off fold_setup() never sized it, and asking a
+                    // NL * NEXP row question of an empty answer is how this pass died (delta_fold.hpp:114).
+                    const long long fat = fnx::deltafold::row_folds(s.fold_res, i)
+                                              ? s.fold_at[i * (size_t) NCARD + (size_t) t] : (long long) -1;
                     if (fat >= 0) {
                         s.hep[t][0][par][i] = s.fold_store + fat;
                         s.hep[t][1][par][i] = s.fold_store + fat + gs;
@@ -1582,7 +1585,7 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
             if (!s.take[i] || s.off[i] < 0) continue;
             // FNX_PF_DELTA_FOLD: the base is already on the card, so this row has no copy left to make - only the
             // coefficients, which travel in the table above and cost a pass a few kilobytes.
-            if (s.fold_res[i]) continue;
+            if (fnx::deltafold::row_folds(s.fold_res, i)) continue;
             for (int t = 0; t < NCARD; ++t) {
                 const CardW& cw = m.cards[(size_t) t];
                 const int p = cw.ec.pool_of[l];
