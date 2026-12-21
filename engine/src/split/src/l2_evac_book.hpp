@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 
 #include "env.hpp"
@@ -258,6 +259,469 @@ private:
     unsigned long long refused_stale_ = 0, refused_building_ = 0, refused_home_ = 0, refused_range_ = 0;
 };
 
+// ===========================  Step 2c: what one row has to travel
+//
+// A delta bank says, per row, "I am the difference onto base row #k of asset X": the format_tag dictionary of
+// src/bank128.hpp, and delta_decode.hpp's base_fold_hex for the fold that names X. Only one half of that sentence is
+// cheaper on the wire than the row it describes. Where the destination already holds base row #k, an update is the
+// payload - 32 bytes for a rank-8 low-rank row, against the ~1.3 MiB a whole gate|up + down row costs across the
+// link. Where it does not, a difference with no subject is a whole row, and this section's whole job is to say which
+// one it is: a row whose base cannot be named travels in full, counted, and never silently half-copied. Design 4.2 of
+// docs/step1_unified_128m_bank_design.md reserves the shape; 3.3 of docs/step2_delta_naturalize_design.md is 2c.
+//
+// Three destinations exist, and one of them can name a base today:
+//
+//   * an organ seat the engine itself filled out of a bank whose row table it has read. The engine saw that table, so
+//     handing this ledger the (asset digest, row id, check value) of the bytes now in the seat costs it nothing - and
+//     the next generation's organ, learned on exactly those weights, then travels as its payload alone. Its base does
+//     not have to be read back out of the base asset either, which is the second half of the saving.
+//   * a streamed prefill slot (l2_pf.cu's fill_slot): empty before the row lands, and the kernel reads a whole row
+//     out of it, so there is nothing to add onto. plan_swap() names that NotHeld and counts the row as whole, which
+//     is what makes a Gate C line reading "0 rows as differences" a measurement instead of an excuse.
+//   * a seat filled at boot out of the model's own GGUF: no bank index is in sight to name it by, so it is NotHeld
+//     too, until a catalog step gives a GGUF row a key of its own. Counted, and it costs nothing but the count.
+//
+// Still CPU only: no CUDA, no card, no file, no thread of its own. A plan is read at the same boundaries the book is
+// read at - a promote, a refill, the naturalize pass - while a worker may be writing the next line, which is why
+// every field here sits behind the same absent -> building -> ready dance the Book above uses.
+
+// One base, named the way both sides can fold it without reading a byte of it: the asset's own base_digest (32 lower
+// hex), plus which row of it, plus what that asset's index says the row weighs. Four figures, because a digest on its
+// own names a library and not a row, and a row number on its own names every library there is.
+struct BaseKey {
+    char digest[33] = {0};   // all zeros (digest[0] == 0) means "this side cannot name the asset"
+    long long row_id = -1;
+    unsigned long long bytes = 0;
+    unsigned long long crc64 = 0;
+};
+
+// The three names that add themselves onto a base, spelled as src/bank128.hpp's dictionary spells them. Repeated here
+// instead of included: this header is read by CUDA translation units too, and a tag is only ever compared, never
+// interpreted. Anything outside these three is refused at the door, never guessed at.
+inline bool delta_tag_name(const char* tag) {
+    if (!tag) return false;
+    static const char* const kNames[] = {"LOWRANK_DELTA", "ACTIVE_CHAN_DELTA", "BITPLANE_SLICE"};
+    for (const char* n : kNames)
+        if (std::strcmp(tag, n) == 0) return true;
+    return false;
+}
+
+// A key that does not name an asset, a row and a width is not a key: it is a hint, and a hint cannot be checked.
+inline bool named(const BaseKey& k) { return k.digest[0] != '\0' && k.row_id >= 0 && k.bytes != 0; }
+
+// Two keys are the same row when every figure in them is the same. A digest that differs by one hex digit is a
+// different base, and a base that is a different base is a whole row - never a near miss.
+inline bool same_key(const BaseKey& a, const BaseKey& b) {
+    if (!named(a) || !named(b)) return false;
+    if (std::strncmp(a.digest, b.digest, 32) != 0) return false;
+    return a.row_id == b.row_id && a.bytes == b.bytes && a.crc64 == b.crc64;
+}
+
+// How one row reaches its destination. Whole is the safe answer, and it is the one every caller already implements,
+// so a caller that never asks this question keeps behaving exactly as it did before it was asked.
+enum class Carry : unsigned char {
+    Unknown = 0,        // nobody planned this row: do what a run with FNX_PF_DELTA_SWAP off does
+    Whole = 1,          // the full row travels, because its base is not provably where the row is going
+    BasePlusDelta = 2,  // the base is already sitting there: only the payload has to arrive
+};
+inline const char* name_of(Carry c) {
+    switch (c) {
+        case Carry::Whole: return "whole";
+        case Carry::BasePlusDelta: return "delta";
+        default: return "unplanned";
+    }
+}
+
+// Why a row that has a difference written for it still travels in full. Every one of these is counted, because a swap
+// that quietly stopped swapping looks, from the outside, exactly like a run that never had anything to swap.
+enum class Why : unsigned char {
+    None = 0,
+    NoLedger = 1,    // no line for this row: it is not a delta row at all
+    NoPayload = 2,   // a line that recorded no payload, or no row width: nothing was ever recorded as cheaper
+    NotWorth = 3,    // the payload is not smaller than the row: carrying the row is the smaller answer
+    UnnamedBase = 4, // the delta names no base asset, or names one without saying which row of it
+    NotHeld = 5,     // the destination cannot name what it holds: there is no base in front of us to add onto
+    Mismatch = 6,    // the destination holds a row, and it is not the row this delta was learned on
+};
+inline const char* name_of(Why w) {
+    switch (w) {
+        case Why::NoLedger: return "no_line";
+        case Why::NoPayload: return "no_payload";
+        case Why::NotWorth: return "payload_not_smaller";
+        case Why::UnnamedBase: return "base_unnamed";
+        case Why::NotHeld: return "base_not_held";
+        case Why::Mismatch: return "base_mismatch";
+        default: return "none";
+    }
+}
+
+// One row's difference, as the graduation and its bank describe it. `payload` may be null: the bytes stay readable
+// out of the asset they came from, and a caller that has to move them re-reads a few hundred of them. What a plan
+// needs is their width, and the pair of keys that says whether they can be used at all.
+struct Delta {
+    unsigned long long gen = 0;
+    char tag[24] = {0};                  // one of the three names above; anything else never got written
+    BaseKey base;                        // the row this difference adds itself onto
+    const unsigned char* payload = nullptr;
+    unsigned long long payload_bytes = 0;  // what has to travel when the base is held
+    unsigned long long row_bytes = 0;      // what would have travelled if the base were not
+    unsigned long long first_byte = 0;     // the byte range of the row this delta rewrites; touched_spans() widens it
+    unsigned long long last_byte = 0;
+};
+
+// What one destination holds right now, written down by whoever put it there.
+struct Held {
+    unsigned long long gen = 0;
+    BaseKey key;
+};
+
+// A byte range, widened outward to whole blocks. A payload that rewrites channels 100..300 still lives inside the
+// quantization blocks that hold them, and a read that takes the middle of a block answers with a block cut in half.
+struct Span {
+    unsigned long long off = 0;
+    unsigned long long bytes = 0;
+};
+
+// The span a delta actually has to answer for. `block_bytes` 0 means the format has no blocks: one span, exactly the
+// range. Otherwise the range grows outward to the blocks that contain it and is clamped to the row. `max_spans` caps
+// the list by merging the tail into the last span, so the caller's array size is a promise and never an overflow;
+// `out` may be null, which only counts. Returns the number of spans (written, or owed when counting).
+inline int touched_spans(unsigned long long row_bytes, unsigned long long first, unsigned long long last,
+                         unsigned long long block_bytes, Span* out, int max_spans) {
+    if (!row_bytes) return 0;
+    if (first >= row_bytes) first = row_bytes - 1;
+    if (last <= first) last = first + 1;
+    if (last > row_bytes) last = row_bytes;
+    if (!block_bytes || block_bytes >= row_bytes) {
+        if (out && max_spans >= 1) {
+            out[0].off = first;
+            out[0].bytes = last - first;
+        }
+        return 1;
+    }
+    const unsigned long long lo = (first / block_bytes) * block_bytes;
+    unsigned long long hi = ((last + block_bytes - 1) / block_bytes) * block_bytes;
+    if (hi > row_bytes) hi = row_bytes;
+    if (hi <= lo) hi = lo + block_bytes > row_bytes ? row_bytes : lo + block_bytes;
+    const int nblocks = (int) ((hi - lo + block_bytes - 1) / block_bytes);
+    if (!out || max_spans < 1) return nblocks;
+    const int n = nblocks < max_spans ? nblocks : max_spans;
+    for (int i = 0; i < n; ++i) {
+        out[i].off = lo + (unsigned long long) i * block_bytes;
+        const unsigned long long end = (i + 1 < n) ? lo + (unsigned long long) (i + 1) * block_bytes : hi;
+        out[i].bytes = end - out[i].off;
+    }
+    return n;
+}
+
+// What a plan, or a sweep of the whole ledger, found. `travels()` is the answer a Gate C line prints next to the
+// answer an unplanned run would have printed, and `saved()` is the difference between them.
+struct SwapCount {
+    int delta = 0, whole = 0, skipped = 0;
+    unsigned long long delta_payload = 0, delta_full = 0, whole_bytes = 0;
+    int no_ledger = 0, no_payload = 0, not_worth = 0, unnamed_base = 0, not_held = 0, mismatch = 0;
+    int total() const { return delta + whole; }
+    unsigned long long travels() const { return delta_payload + whole_bytes; }
+    unsigned long long plain() const { return delta_full + whole_bytes; }
+    unsigned long long saved() const { return plain() > travels() ? plain() - travels() : 0; }
+    void add_why(Why w) {
+        switch (w) {
+            case Why::NoLedger: ++no_ledger; break;
+            case Why::NoPayload: ++no_payload; break;
+            case Why::NotWorth: ++not_worth; break;
+            case Why::UnnamedBase: ++unnamed_base; break;
+            case Why::NotHeld: ++not_held; break;
+            case Why::Mismatch: ++mismatch; break;
+            default: break;
+        }
+    }
+};
+
+// One row a plan took, and what it decided about it.
+struct PlanRow {
+    int row = -1;
+    Carry carry = Carry::Whole;
+    Why why = Why::None;
+    unsigned long long bytes = 0;   // what this decision costs: the payload, or the row
+};
+
+class Ledger {
+public:
+    // Same reshape rule as the book: a different arena is a different set of answers, and a stale line here can only
+    // ever cost a row that travels in full, never a wrong byte.
+    void reset_rows(int rows) {
+        const int n = rows > 0 ? rows : 0;
+        slots_.reset(n ? new Slot[(size_t) n] : nullptr);
+        rows_ = n;
+    }
+    int rows() const { return rows_; }
+
+    // ---- the difference side. Refused, and counted why: a tag outside the three that add onto a base, a row outside
+    // the arena, or an older generation trying to rewrite a newer line.
+    bool note_delta(int row, unsigned long long gen, const char* tag, const BaseKey& base,
+                    const unsigned char* payload, unsigned long long payload_bytes, unsigned long long row_bytes,
+                    unsigned long long first_byte, unsigned long long last_byte) {
+        Slot* s = slot_of(row);
+        if (!s) {
+            ++refused_range_;
+            return false;
+        }
+        if (!delta_tag_name(tag)) {
+            ++refused_tag_;
+            return false;
+        }
+        if (s->dst.load(std::memory_order_acquire) == Ready && s->d.gen >= gen) {
+            ++refused_stale_;
+            return false;
+        }
+        if (!take(s->dst, gen, s->d.gen)) {
+            ++refused_building_;
+            return false;
+        }
+        Delta d;
+        d.gen = gen;
+        std::strncpy(d.tag, tag, sizeof(d.tag) - 1);
+        d.base = base;
+        d.payload = payload;
+        d.payload_bytes = payload_bytes;
+        d.row_bytes = row_bytes;
+        d.first_byte = first_byte;
+        d.last_byte = last_byte;
+        s->d = d;
+        s->dst.store(Ready, std::memory_order_release);
+        return true;
+    }
+    bool get_delta(int row, Delta& out) const {
+        const Slot* s = slot_of(row);
+        if (!s || s->dst.load(std::memory_order_acquire) != Ready) return false;
+        out = s->d;
+        if (s->dst.load(std::memory_order_acquire) != Ready) return false;
+        return true;
+    }
+
+    // ---- what the destination holds. Written by whoever filled the seat, from the index it read the bytes out of.
+    bool note_held(int row, unsigned long long gen, const BaseKey& key) {
+        Slot* s = slot_of(row);
+        if (!s) {
+            ++refused_held_range_;
+            return false;
+        }
+        if (!named(key)) return false;   // naming nothing is saying nothing, and saying nothing needs no line
+        if (s->hst.load(std::memory_order_acquire) == Ready && s->h.gen >= gen) {
+            ++refused_stale_;
+            return false;
+        }
+        if (!take(s->hst, gen, s->h.gen)) {
+            ++refused_building_;
+            return false;
+        }
+        s->h.gen = gen;
+        s->h.key = key;
+        s->hst.store(Ready, std::memory_order_release);
+        return true;
+    }
+    bool held_of(int row, Held& out) const {
+        const Slot* s = slot_of(row);
+        if (!s || s->hst.load(std::memory_order_acquire) != Ready) return false;
+        out = s->h;
+        if (s->hst.load(std::memory_order_acquire) != Ready) return false;
+        return true;
+    }
+    // The whole list at once, for a plan about to be made. An unnamed entry keeps digest[0] == 0, which resolve()
+    // reads as NotHeld - the same answer as asking one row at a time and getting nothing.
+    int held_keys(const int* rows, size_t n, BaseKey* out) const {
+        if (!out || !rows) return 0;
+        int named_n = 0;
+        for (size_t k = 0; k < n; ++k) {
+            out[k] = BaseKey{};
+            Held h;
+            if (held_of(rows[k], h)) {
+                out[k] = h.key;
+                ++named_n;
+            }
+        }
+        return named_n;
+    }
+
+    // The one question Step 2c asks: is this row's base already sitting where the row is going? Out always carries
+    // the line that was found (empty when there was none), and `why` always says why a delta was not used.
+    Carry resolve(int row, const BaseKey* held, Delta& out, Why* why) const {
+        if (why) *why = Why::None;
+        Delta d;
+        if (!get_delta(row, d)) {
+            out = Delta{};
+            if (why) *why = Why::NoLedger;
+            return Carry::Whole;
+        }
+        out = d;
+        if (!d.payload_bytes || !d.row_bytes) {
+            if (why) *why = Why::NoPayload;
+            return Carry::Whole;
+        }
+        if (d.payload_bytes >= d.row_bytes) {
+            if (why) *why = Why::NotWorth;
+            return Carry::Whole;
+        }
+        if (!named(d.base)) {
+            if (why) *why = Why::UnnamedBase;
+            return Carry::Whole;
+        }
+        if (!held || !named(*held)) {
+            if (why) *why = Why::NotHeld;
+            return Carry::Whole;
+        }
+        if (!same_key(*held, d.base)) {
+            if (why) *why = Why::Mismatch;
+            return Carry::Whole;
+        }
+        return Carry::BasePlusDelta;
+    }
+
+    // A plan over a list of rows, in the caller's own order: what each one would cost as a whole row (`row_bytes`,
+    // which only the caller knows) against what the ledger can make it cost. Caps are caps: max_rows / max_bytes
+    // bound what this call takes, and a row that does not fit is skipped, not trimmed - the same discipline as
+    // Book::plan_burst, which is why one boundary's burst can never grow because a delta turned up. `held` may be
+    // null (nothing anywhere can name a base), and `out` may be null (count only).
+    int plan_swap(const int* rows, const unsigned long long* row_bytes, size_t n, size_t max_rows,
+                  unsigned long long max_bytes, const BaseKey* held, PlanRow* out, SwapCount* taken) const {
+        SwapCount c;
+        size_t picked = 0;
+        unsigned long long bytes = 0;
+        for (size_t k = 0; k < n; ++k) {
+            const unsigned long long full = row_bytes ? row_bytes[k] : 0;
+            Delta d;
+            Why why = Why::None;
+            const Carry cy = resolve(rows[k], held ? &held[k] : nullptr, d, &why);
+            const unsigned long long cost = cy == Carry::BasePlusDelta ? d.payload_bytes : full;
+            if (max_rows && picked >= max_rows) {
+                ++c.skipped;
+                continue;
+            }
+            if (max_bytes && cost && bytes + cost > max_bytes) {
+                ++c.skipped;
+                continue;
+            }
+            if (cy == Carry::BasePlusDelta) {
+                ++c.delta;
+                c.delta_payload += d.payload_bytes;
+                c.delta_full += full ? full : d.row_bytes;
+            } else {
+                ++c.whole;
+                c.whole_bytes += cost;
+                c.add_why(why);
+            }
+            bytes += cost;
+            if (out) {
+                out[picked].row = rows[k];
+                out[picked].carry = cy;
+                out[picked].why = why;
+                out[picked].bytes = cost;
+            }
+            ++picked;
+        }
+        if (taken) *taken = c;
+        return (int) picked;
+    }
+
+    // A row back inside the arena holds nothing of its own, and its base is whatever the arena put there: both lines
+    // go, generation-free, exactly like Book::clear.
+    void clear(int row) {
+        Slot* s = slot_of(row);
+        if (!s) return;
+        s->dst.store(Absent, std::memory_order_release);
+        s->hst.store(Absent, std::memory_order_release);
+    }
+    bool clear_delta(int row, unsigned long long gen) {
+        Slot* s = slot_of(row);
+        if (!s || s->dst.load(std::memory_order_acquire) != Ready || s->d.gen != gen) return false;
+        s->dst.store(Absent, std::memory_order_release);
+        return true;
+    }
+    bool clear_held(int row, unsigned long long gen) {
+        Slot* s = slot_of(row);
+        if (!s || s->hst.load(std::memory_order_acquire) != Ready || s->h.gen != gen) return false;
+        s->hst.store(Absent, std::memory_order_release);
+        return true;
+    }
+
+    // Everything the ledger knows, for a status line or a desk test: the width of the swap it could offer if every
+    // base turned out to be held, which is the ceiling the plan is measured against.
+    SwapCount counts() const {
+        SwapCount c;
+        for (int i = 0; i < rows_; ++i) {
+            Delta d;
+            if (!get_delta(i, d)) continue;
+            Held h;
+            const bool held_ok = held_of(i, h) && named(h.key) && same_key(h.key, d.base);
+            if (d.payload_bytes && d.row_bytes && d.payload_bytes < d.row_bytes && named(d.base) && held_ok) {
+                ++c.delta;
+                c.delta_payload += d.payload_bytes;
+                c.delta_full += d.row_bytes;
+            } else {
+                ++c.whole;
+                c.add_why(d.payload_bytes && d.row_bytes && d.payload_bytes < d.row_bytes ? Why::NotHeld
+                          : (named(d.base) ? Why::NoPayload : Why::UnnamedBase));
+            }
+        }
+        return c;
+    }
+
+    struct Refusals {
+        unsigned long long stale = 0, building = 0, tag = 0, range = 0, held_range = 0;
+    };
+    Refusals refusals() const {
+        return Refusals{refused_stale_, refused_building_, refused_tag_, refused_range_, refused_held_range_};
+    }
+
+private:
+    enum State : unsigned char { Absent = 0, Building = 1, Ready = 2 };
+    struct Slot {
+        std::atomic<unsigned char> dst{Absent};
+        std::atomic<unsigned char> hst{Absent};
+        Delta d;
+        Held h;
+    };
+
+    // One line, one writer at a time, and a reader that never sees half an answer: the same three states the Book
+    // above runs on, because the reason is the same (the demote, the promote and a naturalize pass all hold
+    // l2_banks.cu's G::mu, and a plan reads over their shoulder). A Ready line written by an older generation is
+    // taken over rather than refused, which is what lets a newer organ answer the same seat - and a reader treats
+    // Building as "not written yet", so it sees either the whole old line or the whole new one.
+    bool take(std::atomic<unsigned char>& st, unsigned long long gen, unsigned long long have) {
+        if (st.load(std::memory_order_acquire) != Ready) return claim(st);
+        unsigned char ready = Ready;
+        return have < gen && st.compare_exchange_strong(ready, Building, std::memory_order_acq_rel);
+    }
+    static bool claim(std::atomic<unsigned char>& st) {
+        unsigned char absent = Absent;
+        return st.compare_exchange_strong(absent, Building, std::memory_order_acq_rel);
+    }
+    Slot* slot_of(int row) { return (row >= 0 && row < rows_) ? &slots_[(size_t) row] : nullptr; }
+    const Slot* slot_of(int row) const { return (row >= 0 && row < rows_) ? &slots_[(size_t) row] : nullptr; }
+
+    std::unique_ptr<Slot[]> slots_;
+    int rows_ = 0;
+    unsigned long long refused_stale_ = 0, refused_building_ = 0, refused_tag_ = 0, refused_range_ = 0;
+    unsigned long long refused_held_range_ = 0;
+};
+
+// The one ledger a process carries. The Book above is file-local in l2_banks.cu on purpose - a burst only ever asks
+// the book its own demote wrote - while this one is shared, because its writer is the naturalize pass in engine.cu
+// and its readers are a burst in l2_banks.cu and a prefill plan in l2_pf.cu. An inline function's static is the one
+// object that survives being read from three translation units, and a CUDA build reads headers too.
+inline Ledger& swap_ledger() {
+    static Ledger l;
+    return l;
+}
+
+// The generation stamped on every line the engine writes. Bumped once per organ whose bytes land, so a re-arm after
+// a rollback can rewrite its own answer while an older boundary cannot overwrite a newer one - the same rule as
+// evac_gen() beside the Book, for the same reason.
+inline unsigned long long& swap_gen() {
+    static unsigned long long n = 0;
+    return n;
+}
+
 // ------------------------------------------------------------------ the knobs (design 2.6), every one off by default
 // env.hpp:37 throws on a garbage value on purpose; a book knob has to read as "off" rather than stop a server that
 // was otherwise answering, exactly like l2_bank_class.hpp:119's env_safe.
@@ -279,6 +743,29 @@ inline int burst_threads() {
     if (v < 0) return 0;
     if (v > 32) return 32;
     return (int) v;
+}
+
+// FNX_PF_DELTA_SWAP (Step 2c, docs/step2_delta_naturalize_design.md 3.3): plan a row as its base plus its difference
+// instead of as the whole row, wherever the base is provably already where the row is going. Off is the default, and
+// off means none of this is asked: no ledger line is read, no plan is made, and a burst, a promote and a prefill pass
+// behave byte for byte as they did before the branch existed.
+inline bool pf_delta_swap() { return env_safe("FNX_PF_DELTA_SWAP", 0) != 0; }
+
+// how many rows one boundary's burst may carry as differences at a time. A cap and never a target: a boundary that
+// names fewer rows than this takes fewer, and a row that does not fit is left for the next boundary. 1 .. 4096.
+inline int pf_delta_burst_rows() {
+    const long long v = env_safe("FNX_PF_DELTA_SWAP_ROWS", 32);
+    if (v < 1) return 1;
+    if (v > 4096) return 4096;
+    return (int) v;
+}
+
+// the payload bytes one boundary's swap is allowed to cost. A swap that costs payload is already thousands of times
+// cheaper than the row it replaces, so the cap exists only to keep one boundary bounded, never to make a swap
+// competitive. 0 means no cap. MiB.
+inline unsigned long long pf_delta_burst_mib() {
+    const long long v = env_safe("FNX_PF_DELTA_SWAP_MIB", 64);
+    return v < 0 ? 0 : (unsigned long long) v;
 }
 
 }  // namespace evac

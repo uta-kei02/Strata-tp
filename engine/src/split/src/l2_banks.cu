@@ -1125,6 +1125,10 @@ struct Burst {
     std::vector<fnx::expert_fill::Span> touched;
     int handed_runs = 0;              // runs actually released, 0 until a hand-back has run
     unsigned long long handed_bytes = 0;
+    // FNX_PF_DELTA_SWAP (Step 2c): rows the swap ledger can answer from a base already held, and the whole-row bytes
+    // their read-ahead therefore does not spend. Off, both stay zero and not one of these rows is treated differently.
+    int delta_rows = 0;
+    unsigned long long delta_saved = 0;
 };
 
 // Read ahead, from several threads, the file spans the rows in `rows` will need on the way back in. The book says
@@ -1165,6 +1169,29 @@ Burst burst_warm(const std::vector<const Victim*>& rows, size_t max_rows, unsign
             want.push_back(plan[k]);
             b.bytes += e.bytes;
         }
+    }
+    // FNX_PF_DELTA_SWAP: a row whose difference the ledger has recorded, on a base the ledger can name as already
+    // held, does not have to be read out of the GGUF at all - the payload that turns the base into it is a few
+    // hundred bytes out of a bank. So its file span is left out of the read-ahead, which is where the saving is
+    // actually taken. Nothing about the copy changes: refill_card() still answers the row however it answers it
+    // today, so a ledger line that turned out to be optimistic costs a cold read at worst and never a wrong byte.
+    if (evac::pf_delta_swap() && !want.empty()) {
+        evac::Ledger& lg = evac::swap_ledger();
+        std::vector<int> keep;
+        keep.reserve(want.size());
+        for (int row : want) {
+            evac::Delta d;
+            evac::Why why = evac::Why::None;
+            evac::Held h;
+            const evac::BaseKey* hp = lg.held_of(row, h) ? &h.key : nullptr;
+            if (lg.resolve(row, hp, d, &why) == evac::Carry::BasePlusDelta) {
+                ++b.delta_rows;
+                b.delta_saved += (d.row_bytes > d.payload_bytes) ? (d.row_bytes - d.payload_bytes) : 0;
+                continue;
+            }
+            keep.push_back(row);
+        }
+        want.swap(keep);
     }
     b.file_rows = (int) want.size();
     const int nthr = evac::burst_threads();
@@ -1215,10 +1242,20 @@ void burst_note(const char* who, const Burst& b) {
     static unsigned long long passes = 0;
     ++passes;
     if (passes != 1 && passes % 64 != 0) return;
+    const double gib = 1024.0 * (double) MIB;
+    // Off prints the line this file printed before the swap existed, byte for byte.
+    if (!evac::pf_delta_swap()) {
+        std::fprintf(stderr, "fnx: l2: %s burst: %d rows out of the file (%.2f GiB), %d from RAM, %d from a held "
+                             "block, %d not planned, %d on a bank still out, %.1f ms over %d thread(s) (#%llu)\n",
+                     who, b.file_rows, (double) b.bytes / gib, b.ram_rows, b.park_rows, b.left, b.bank_down, b.ms,
+                     b.threads, passes);
+        return;
+    }
     std::fprintf(stderr, "fnx: l2: %s burst: %d rows out of the file (%.2f GiB), %d from RAM, %d from a held "
-                         "block, %d not planned, %d on a bank still out, %.1f ms over %d thread(s) (#%llu)\n", who,
-                 b.file_rows, (double) b.bytes / (double) (1024.0 * (double) MIB), b.ram_rows, b.park_rows,
-                 b.left, b.bank_down, b.ms, b.threads, passes);
+                         "block, %d not planned, %d on a bank still out, %.1f ms over %d thread(s), %d answerable "
+                         "from a base already held (%.3f GiB not read ahead) (#%llu)\n", who, b.file_rows,
+                 (double) b.bytes / gib, b.ram_rows, b.park_rows, b.left, b.bank_down, b.ms, b.threads,
+                 b.delta_rows, (double) b.delta_saved / gib, passes);
 }
 
 // What the read-ahead warmed, the operating system can have back. The touch exists so the copies that follow hit
@@ -1897,6 +1934,13 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     // generation: a row a newer lease already answered keeps its newer line (l2_evac_book.hpp:141), and a reader
     // never sees half of either. Sized here rather than at reserve(), because the book only ever exists for an arena
     // a demote has actually emptied - with the knob off it stays a null array, nothing is written, and nothing asks.
+    // FNX_PF_DELTA_SWAP: the swap ledger is sized on the same day the book is, and by the same number. It keeps its
+    // lines across a demote - what a row is made of is a property of the graduation, not of where the row happens to
+    // be - so it is never cleared here, only sized. Off it is never even allocated.
+    if (evac::pf_delta_swap()) {
+        evac::Ledger& lg = evac::swap_ledger();
+        if (lg.rows() != (int) c.at.size()) lg.reset_rows((int) c.at.size());
+    }
     if (evac::book_on()) {
         evac::Book& bk = evac_book();
         if (bk.rows() != (int) c.at.size()) bk.reset_rows((int) c.at.size());

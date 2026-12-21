@@ -15,6 +15,7 @@
 #include "zero_boot.hpp"
 #include "l2_naturalize.hpp"   // the graduation's ledger: which organ takes which seat, and what "quiet" has to mean
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
+#include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
 #include <cuda_runtime.h>
@@ -1733,6 +1734,13 @@ struct NatRow {
     std::size_t delta_bytes = 0;      // the delta row's own bytes, read out of `bank`
     int base_bank = -1;               // index into NatState::banks, for the base row
     long long base_row = -1;          // and its row id (a delta's rows keep their base's ids)
+    // What this organ's bytes answer to, by name.  A difference names the base it was learned on (the encoder's
+    // fold, confirmed row for row against the base bank in front of us); a whole row names itself.  FNX_PF_DELTA_SWAP
+    // is the only thing that asks for either, so with the switch off neither string is ever folded.
+    std::string base_hex;               // the base bank's digest, for a delta
+    unsigned long long base_crc = 0;    // and that base row's own check value
+    std::string land_hex;               // a whole row's own bank digest
+    unsigned long long land_crc = 0;    // and that row's own check value
     fnx::delta::Seg segs[NAT_WIDE_SEGS];
     int seg_type[NAT_WIDE_SEGS] = {};   // the ggml type behind each segment's name
     int n_segs = 0;
@@ -2251,6 +2259,10 @@ int Engine::naturalize_seats() {
                          "was trained on, not onto a bank that looks similar";
                 return false;
             }
+            // Verified, so it can be written down: this is the digest a later plan has to see in front of it before a
+            // difference may travel in place of the row.
+            nr.base_hex = hex;
+            nr.base_crc = brow->crc64;
             NatBank& nb = st.banks[(size_t) bi];
             if (!nb.meta_asked) {
                 nb.meta_asked = true;
@@ -2365,6 +2377,34 @@ int Engine::naturalize_seats() {
             nr.delta_bytes = r->bytes;
             nr.base_bank = bbi;
             nr.base_row = o.row_id;
+        }
+        // FNX_PF_DELTA_SWAP: what this organ is made of, where a later plan can ask it. Written here rather than at
+        // the copies because this is the one moment the organ has been proved - base folded, segments agreed, seat
+        // formats confirmed - and a line about a refused organ could buy a wrong byte somewhere else. A whole row
+        // names itself, so a difference learned on it in a later generation has something to be checked against.
+        // Off (the default) nothing is sized, folded, written or asked.
+        if (l2::evac::pf_delta_swap()) {
+            l2::evac::Ledger& lg = l2::evac::swap_ledger();
+            if (lg.rows() != NL * NEXP) lg.reset_rows(NL * NEXP);
+            const int arow = o.layer * NEXP + o.expert;
+            l2::evac::Delta seen;
+            if (nr.is_delta && !lg.get_delta(arow, seen)) {
+                l2::evac::BaseKey bk;
+                if (nr.base_hex.size() < sizeof(bk.digest)) {
+                    std::memcpy(bk.digest, nr.base_hex.c_str(), nr.base_hex.size() + 1);
+                    bk.row_id = nr.base_row;
+                    bk.bytes = nr.bytes;
+                    bk.crc64 = nr.base_crc;
+                }
+                (void) lg.note_delta(arow, l2::evac::swap_gen(), fnx::bank128::tag_name(idx.tag), bk, nullptr,
+                                     nr.delta_bytes, nr.bytes, 0, (unsigned long long) nr.bytes);
+            } else if (!nr.is_delta && nr.land_hex.empty()) {
+                std::string own, oerr;
+                if (fnx::delta::base_digest_of_index(idx, o.bank, own, oerr)) {
+                    nr.land_hex = own;
+                    nr.land_crc = r->crc64;
+                }
+            }
         }
         nr.ok = true;
         return true;
@@ -2579,6 +2619,26 @@ int Engine::naturalize_seats() {
                 }
             }
             cm.wrote = true;
+        }
+        // FNX_PF_DELTA_SWAP: and what the seat holds now, by name. A difference may only ever be added onto weights
+        // that are provably in front of it, so the party that filled the seat is the party that has to say what it
+        // filled it with: a delta seat reports its base, a whole-row seat reports the row. A seat nothing can name is
+        // a seat that gets the whole row next time, which is the safe answer and the one taken before this switch.
+        if (l2::evac::pf_delta_swap()) {
+            bool seated = false;
+            for (int c = 0; c < a.cards_used; ++c)
+                if (a.card[c].taken) seated = true;
+            const std::string& hex = nr.is_delta ? nr.base_hex : nr.land_hex;
+            l2::evac::Ledger& lg = l2::evac::swap_ledger();
+            if (seated && !hex.empty() && hex.size() < 33 && lg.rows() == NL * NEXP) {
+                ++l2::evac::swap_gen();
+                l2::evac::BaseKey hk;
+                std::memcpy(hk.digest, hex.c_str(), hex.size() + 1);
+                hk.row_id = nr.is_delta ? nr.base_row : nr.row_id;
+                hk.bytes = nr.bytes;
+                hk.crc64 = nr.is_delta ? nr.base_crc : nr.land_crc;
+                (void) lg.note_held(a.expert, l2::evac::swap_gen(), hk);
+            }
         }
         // The images, not the wide stage, are what the stream still has to read: a seat is what stays alive past
         // this loop, and the wide row is dropped here rather than kept for every organ the boundary seats.

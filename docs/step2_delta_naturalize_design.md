@@ -292,11 +292,72 @@ dev 8002 の `--step2` 実測（`logs/tmp/gatec_step1/run/20261221-134316`）で
 
 ### 3.3 Step 2c: **差分で運ぶ**（OCuLink 差分スワップ）
 
-- L2→L1 の昇格、および L1 が持たない行の埋め合わせを、**行の再送ではなく差分で**送る経路。
-  128 MiB バンクのペイロード種別フィールド（1.1 の 4）がそのまま配送単位の識別になるため、
-  ヘッダ拡張は不要である（Step 1 設計 4.2 の予約口がここで回収される）。
+L2→L1 の昇格、および L1 が持たない行の埋め合わせを、**行の再送ではなく差分で**送る経路。
+128 MiB バンクのペイロード種別フィールド（1.1 の 4）がそのまま配送単位の識別になるため、
+ヘッダ拡張は不要である（Step 1 設計 4.2 の予約口がここで回収される）。
+
+**本節は as-built**。2c が実装したのは **計画と帳簿**（`l2_evac_book.hpp` の台帳 + `l2_pf.cu` /
+`l2_banks.cu` / `engine.cu` の読み書き口）。今日実測で動くのは **read-ahead（SSD/L3 側）の削減とカウンタ**
+だけであり、**OCuLink の「行 → payload」置換自体は Step 3 のカード側 fold kernel 実装時の上限値**になる
+（3.3.4。ここを盛ると、実測できない利得を約束ことになる）。
+
+#### 3.3.1 ノブ契約（すべて既定 OFF）
+
+| ノブ | 既定 | 意味 |
+| --- | --- | --- |
+| `FNX_PF_DELTA_SWAP` | `0` | 差分スワップ計画の総开关。OFF は既存の Prefill・L2 スワップ・Step 1/2b の挙動を 1 バイトも変えない |
+| `FNX_PF_DELTA_SWAP_ROWS` | `32`（1..4096） | 1 バースト枠へ載せる差分行数の上限。`pf_delta_burst_rows()`（`l2_evac_book.hpp:755-764`）が clamp し、0 は 32 へ戻る |
+| `FNX_PF_DELTA_SWAP_MIB` | `64`（0 = 無制限） | 1 バースト枠の差分合計 MiB 上限。`plan_swap()`（`:585-632`）は上限を越えた行を **trim せず skip** する |
+
+いずれも `env_safe()`（`l2_evac_book.hpp:728`）で読む。`l2_bank_class.hpp:119` と同じ安全読みで、
+不正値・負値は既定へ落ちる。差分台帳は 1a の退避メタブックとは **別台帳**なので `FNX_L2_BOOK=0` でも動く。
+
+#### 3.3.2 差分台帳（`Ledger`）と 6 種の拒否
+
+- 行索引は **扁平 `layer * NEXP + expert`**（48 × 512 = 24,576）。`engine.cu` / `l2_pf.cu` / `l2_banks.cu`
+  の全経路が同一索引を使う（2b の `delta_decode` と同じ）。
+- `Ledger`（`l2_evac_book.hpp:441-660`）は 1 席あたり **差分 1 行**と **現在そこで答えている基底 1 行**を持つ。
+  書き手は 2 箇所だけ:
+  - `engine.cu:2386-2400` — 帰化の静止境界で `note_delta`。base 検値・tag・payload 幅・行幅を記録する。
+    基底行そのものは「自分を基底として」record するので、次世代の差分に照合先が残る。
+  - `engine.cu:2627-2641` — 着席した席の実体を `note_held`。delta 席は `base_hex`、全行席は `land_hex`。
+- 読み手は 3 箇所:
+  - `l2_pf.cu:1131-1168` — 層境界で `held_keys()` + `plan_swap()` を 1 回。cap 0 は「この pass は全部」。
+  - `l2_banks.cu:1173-1194` — read-ahead から「基底を既に持っていて差分で戻せる行」の file span を落とす。
+    前提 guard は `:1144` の `book_on()`。
+  - `l2_banks.cu:1937-1943` — demote でメタブックを採寸する日と同じ日に台帳を採寸する。**clear はしない**
+    （「行が何で出来ているか」は帰化の属性であって、席の位置ではない）。
+- `resolve()`（`:548-583`）は 3 値（`Carry`: `:322-336`）。差分が使えないときは必ず **`Whole`**、
+  つまり「このスイッチが存在しなかった run と同じ答え」になる。理由 6 種はすべて counted
+  （`Why`: `:337-345` / 印字名 `name_of(Why)`: `:346-356`）:
+  `no_line` / `no_payload` / `payload_not_smaller` / `base_unnamed` / `base_not_held` / `base_mismatch`。
+  **無音の破損を禁ずる** = この 6 件を数えるので、swap が止まった run は外から見て区別できる
+  （2b の Gate C で「拒否 0 行」を鵜呑みにした失敗が既にここへ繋がっている）。
+
+#### 3.3.3 バースト相乗り（新規ストリームを作らない）
+
+- `plan()` の判断は **既存の層境界**で走る（`l2_pf.cu:1131-1168`）。新規 CUDA ストリームは作らない:
+  `git diff` の追加行に `cudaStreamCreate` / `__global__` / `__device__` / `cudaMalloc` は **0 件**。
+- burst の印字も既存行の末尾へ句を足すだけ（`l2_banks.cu:1246-1258`）。OFF は従来の行を byte 単位で印字する。
+- CUDA Graph は非破壊。席書込みは 1d の静止境界ガードの下だけ（2b と同じ）。1 行逐次のメモリ規律も保つ
+  （差分 payload は数バイト〜数百 KiB をその場で読み、台帳へ渡して捨てる）。
+
+#### 3.3.4 転送量モデル
+
+- `SwapCount`（`l2_evac_book.hpp:419-440`）が pass ごとに 2 本の和を持つ。`plain()` = Σ row_bytes
+  （swap しなかった場合の運搬量）、`travels()` = Σ payload（基底が既にそこにある行）+ Σ row_bytes（他）。
+  `l2_pf.cu:1279-1293` の pass 行は ON のとき末尾に
+  `, swap N delta / M whole for X of Y MiB: no_line …` として両方を出す。
+- 実測スケールでの比（行幅の式は 1.2〜1.4）: 母艦 layer 47 の 1 行はカード側で **1.27 MiB**
+  （Phase 0 実測ログ `i_zb1/strata-tp.log:141-148` の「512 rows = 650 MiB/card」）。
+  `LOWRANK_DELTA rank=8` の行は `round8(8*4) = 32 B` なので payload/行 ≈ **1/40,000**。
+  `BITPLANE_SLICE` は `round8(ceil(chans/8))` ≈ 200 KiB、`ACTIVE_CHAN_DELTA` は実際に触れた列数に比例する。
+- **今日削減が実測できるのは read-ahead 側**（`l2_banks.cu:1173-1194`）: 基底が既にそこにある行は
+  GGUF の file span を warm しにいかない。burst 行末尾の
+  `, N answerable from a base already held (G GiB not read ahead)`（`:1253-1258`）が実測値になる。
+  stream slot へ載せる実体は現在も全行なので、`travels` の減少は Step 3 の fold kernel 実装後を待つ。
 - Gate C は dev 8002 で `--dry-run` 検証済みの単発スクリプト（8010 自動復旧つき）により、
-  0.3 の実測項目を満たすこと。
+  0.3 の実測項目を満たすこと（5.2）。
 
 ### 3.4 既定 OFF と `sm_75` 非侵襲の保ち方
 
@@ -305,6 +366,8 @@ dev 8002 の `--step2` 実測（`logs/tmp/gatec_step1/run/20261221-134316`）で
 - 2b: ノブ既定 OFF。`FNX_L2_NAT_DELTA=0` では Step 1d の `L2STATUS` 出力・実行パス・カーネルが完全不変。
   delta 合成の算術は host（`bank_split.hpp` の inline）に置き、`sm_75` カーネルへは new kernel を増やさない。
 - 2c: 転送経路の変更であり、カーネル不变を崩さないために「合成済み行を載せる」既存の書込み口を使う。
+  as-built でも `cuobjdump --dump-resource-usage -arch sm_75` は **差分 0 行**（2b 基準 7,516 行と突き合わせ）、
+  ELF `sm_75 33` / `sm_120 34` / `sm_120a 1` 不変。変更したのは host 側の計画・採寸・印字だけである。
 
 ## 4. リスクと判断事項
 
@@ -409,12 +472,68 @@ dev 8002 の `--step2` 実測（`logs/tmp/gatec_step1/run/20261221-134316`）で
   （`refused by this build` あり / Step 1 の旧文言 / 拒否 1 の Run 5c 形 / done 行なし）で、`dig_refusal_counts` は
   **digest 拒否だけ / NaN 拒否だけ（偽陽性の再現）/ 両方混在 / 拒否なし**の 4 ケースで区別を検証する。
 
-## 6. 未確定・要実測
+#### 5.2 Gate C の `--step2c` モード（as-built・Run 6a / 6b）
 
+`bash logs/tmp/gatec_step1/run_gatec_step1.sh --step2c` は `--step2` の Run 5 系を内包したまま
+（`--step2c` が `STEP2=1; STEP2C=1` を立てる: `run_gatec_step1.sh:107`）、Run 5c の後に
+**Run 6a / 6b を 1 コマンドで直列に**回す。stage の期待 MD5 はモード別既定
+（`:116-125`: Step 1 = 昇格ビルド、`--step2` = 2b-fix、`--step2c` = 2c ビルド `f1d7ec31…`）で、
+`GATEC_STAGE_MD5=<md5>` が常に優先する。出荷 `out/Strata/engine/strata-split-2-sm75` は非接触。
+
+- **起動 env（6a / 6b 共通）**: `FNX_L2_NATURALIZE=1` + `FNX_L2_NATURALIZE_SRC=$BOOK2`
+  + `FNX_L2_NATURALIZE_QUOTA=$NAT_STEP2` + `FNX_L2_NAT_DELTA=1` + `FNX_L2_BOOK=1` +
+  `FNX_PF_TIMING=1`（6a: `run_gatec_step1.sh:1352-1354` / 6b: `:1391-1393`）。
+  差分 **0 席の台帳では swap は永遠に計画されない**ので、2b で実着席を実証済みの delta 4 席を
+  そのまま基準に使う（6a と 6b の違いは `FNX_PF_DELTA_SWAP` の 0/1 だけ = 対照が成立する）。
+- **`FNX_PF_TIMING=1` が無いと比較不能**: l2pf の pass 行自体が出ないため swap 節の有無を
+  観察できない。この場合 `s2coff_print_unchanged` は黙って PASS せず **FAIL** で
+  「印字経路が通っていない」を宣言する（`:1365`）。
+- **Run 6a（`FNX_PF_DELTA_SWAP=0`）の判定 3 本**: `s2coff_print_unchanged`
+  （古典 pass 行 N 件のまま / swap 節 **0 行** / burst の read-ahead 節 **0 行** →
+  `l2_pf.cu:1278-1284`・`l2_banks.cu:1246-1252` の OFF 不変性の機械証拠）、
+  `s2coff_nat`（OFF 基準でも差分席は実着席 = 2b の挙動不変）、`s2coff_vmswap`。
+- **Run 6b（`=1`）の判定 6 本**: `s2con_swap_planned`（pass 行数・delta/whole 行数・
+  travels/plain MiB）、`s2con_no_mismatch`（`base_mismatch` 0）、`s2con_burst_readahead`
+  （read-ahead を省略した行数と GiB = **2c の実削減**）、`s2con_nat_intact`（帰化内訳が無傷）、
+  `s2con_banks_home`（全バンク active 復帰）、`s2con_vmswap`（1 行逐次規律）。
+  生成は 6b 対 6a の `det_soft_cmp`（`det_sanity` 必須・sha 不一致は near-tie 許容で WARN、`:1434`）。
+- **数え手 3 本**（`run_gatec_step1.sh:874-894`）: `swap_totals`（pass 行の swap 節 5 件）、
+  `swap_why_breakdown`（3.3.2 の 6 理由の内訳）、`burst_delta_rows`（burst 末尾の read-ahead 節）。
+- **踏んだ回帰（`tr` が改行を潰す）**: `tr -c '0-9' ' '` は既定で **改行も潰す**ため、
+  pf10k のように pass 行が 7 本出ると 1 レコードへ merge され、2 本目以降の数値が
+  `$5` 以降へ流れて無視された（1 本目の内訳だけ合計される偽計測）。
+  mock の `swap_val_check` が 7 本ログでこれを検出し、`tr -c '0-9\n' ' '`
+  （burst は小数点を通す `'0-9.\n'`）へ修正した（`:879-880`・`:886-887`・`:892-893`）。
+  **行単位カウンタは文字集合へ `\n` を残すのが前提**という一般則として mock に常設した。
+- **数の読み方（過大評価しない）**: 2c が今日実際に減らすのは read-ahead 側だけなので、
+  実測の利得は `s2con_burst_readahead` の GiB に出る。stream slot へは現在も全行が載るため
+  pass 行の `travels` は plain と同量でよく、**delta 計上 0 は「正しい内訳」**なので
+  `s2con_no_mismatch` は WARN に留める（FAIL にして Step 3 の仕事を前倒しにしない）。
+- **机上の実測（GPU 非接触）**: `--step2c --dry-run` = `PASS 24 / WARN 0 / FAIL 0`、
+  `--step2 --dry-run` = `PASS 23 / WARN 1 / FAIL 0`（期待 MD5 が 2b Fix のためで、
+  `GATEC_STAGE_MD5=f1d7ec31…` を与えると 24/0/0）、Step 1 既定 = `PASS 14 / WARN 1 / FAIL 0`、
+  `--only-run2` = `PASS 14 / WARN 1 / FAIL 0`。`mock/mock_check.sh` は 14 関数を実呼び
+  （`swap_totals` / `swap_why_breakdown` / `burst_delta_rows` を追加）、未定義変数 0 件・
+  判定向き 38 件一致・`rec: PASS 30 / WARN 3 / FAIL 6`（FAIL は期待どおり）で RC=0。
+  追加した 10 ケース（`mock_check.sh:222-250`）は **OFF 印字 0 件 / ON 2 行の合計 /
+  OFF+ON 混在 / ログ無し**を張り、`tr` 回帰と既定 OFF 契約の偽陰性を同時に潰している。
+
+## 6. 未確定・要実測（as-built で残ったもの）
+
+- **カード側の合成（Step 3 の本丸）**: stream slot へ載せる実体は 2c でも **全行**のまま
+  （`__global__` は 1 行も増やしていない）。`base + payload` を載せる fold kernel と、
+  3.3.4 の `travels` が実測で効き始めるのは Step 3 以降。ここを盛るまで swap の OCuLink 利得は
+  上限値（モデル）であり、Run 6b の `travels` を実測利得として報告しないこと。
+- **帰化取消と差分台帳**: 帰化のロールバックは `l2_naturalize.hpp:779` の `undo()` が席を戻すが、
+  差分台帳の `clear_delta()`（`l2_evac_book.hpp:634`）を呼ぶ本番経路は**現状 0 件**
+  （grep 実測: 呼び手は `l2_swap_plan_test.cpp:295,297` のみ）。取消後も `resolve()` は
+  `Whole` 側へ倒れるので配送は壊れないが、**swap の行数カウンタが実際より多く見える**。
+  「取消時に誰が台帳を消すか（`undo` の中か、席の再 `note_held` で上書きするか）」は Step 3 の要判断。
 - 蒸留成果物の実テンソル形状（`xmoe_rw` 側 jit_synthesis の出力 dtype / 形状）と、
-  1.2 の `rank` 上限 64・1.4 の int32 制約が実データで足りるか（2b 着手時に実物で確認）。
-- 基底として母艦 GGUF 直読（flat 路）と分解済み `.bank128`（idx 路）のどちらを既定にするか。
-  digest の二路一致は 2a で証明済みなので、運用上の選択（2b）。
-- 2c の転送量実測に対する `bank128` lease の上限（1 リーク内枚数）が、差分 1 行分の往復に足りるか。
+  1.2 の `rank` 上限 64・1.4 の int32 制約が実データで足りるか（**2a/2b/2c はいずれも合成データで
+  検証済み。実教師成果物では未検証**）。
+- 基底二路の運用既定: 実 Gate C（`run/20261221-165723`）は分解済み `.bank128`（idx 路）を
+  `base=` にして通した。母艦 GGUF 直読（flat 路）を既定にするかは、
+  2c の read-ahead 省略率が flat 路でどう出るかを見てから決める（Step 3 の実測項目）。
 - `LOWRANK_DELTA` の基底をバンク内メタ行でなく共有バンクへ寄せる最適化（現状は 1 バンク自己完結が
-  生命線なので、**やるなら 2c 以降・自己完結を壊さない形**）。要判断。
+  生命線なので、**やるなら Step 3 以降・自己完結を壊さない形**）。要判断。
