@@ -1,0 +1,370 @@
+# Step 3 設計書: カード側 fold による OCuLink 実転送量（`travels`）削減
+
+対象: `feat/step3-delta-fold`（基点 `main 88099fb46`）。
+前提: Step 1（128 MiB 統一バンク・退避メタブック・帰化）と Step 2（差分エンコーダ・ホスト復号・
+差分スワップ計画）は `main` へマージ済みで、本設計はその上にのみ載る（Step 1/2 の挙動は変えない）。
+本ファイルの行番号は 3a 実装コミット時点の実測（`rg -n` で機械確認済み）をそのまま書く。
+
+## 0. 確定方針（ユーザー回答 5 点）
+
+### 0.1 数値の正典 — 方式 C は fp32 出力側加算
+
+- 方式 C（出力側分離加算）は **fp32 の出力残差加算を正典**とする。重みを合成しないので
+  量子化形式・GPU 世代・TP 分割数に依存せず、再量子化も 0 回である。
+- Gate A は **CPU 参照 fp32 出力との数値一致**（ゼロ差分は bit-exact、非ゼロ差分は fp64 oracle に対し
+  相対 RMSE と cos 類似度の閾値）で判定する。Gate C は `det_sanity` + `det_soft_cmp`（near-tie 許容）。
+- **L1 永続席の正典は変えない**: Step 2b の「1 回だけ再量子化して着席」が L1 の席の作り方であり、
+  3a の fold は **tier（5070）の Prefill stream slot だけ**に載る（0.5）。
+
+### 0.2 Gate B 定義の改訂（人間確定 2 点）
+
+- 基準は `logs/tmp/s2b3_res.txt`（7,516 行、`logs/tmp/s2b3_warn.txt` は 0 行）。
+- 合格条件は **「既存全シンボル（特に `k_moe_mma` / `k_moe_gu` / `k_moe_down` / `k_l2_*`）の
+  REG / STACK / SHARED / LOCAL 差分 0 行」＋「新規独立シンボル（`delta_apply` 系）の追加行と
+  ELF 増分のみ」**。
+- 従って Step 3 は **新規 TU に関係コードを置く**（`src/delta_apply.cu` / `src/delta_apply.hpp`）。
+  既存 hot カーネルの `.cuh` へ 1 行も入れない。新規シンボルの REG/STACK/SHARED/LOCAL は
+  別建てで台帳化し、Gate B レポートに全件明記する。
+
+### 0.3 `BITPLANE_SLICE` の単位問題
+
+3a では **非接触**。`.idx` に scale / unit を持たせる形式拡張（後方互換つき）として **3b′** で
+根本修正するまで、`BITPLANE_SLICE` の行は fold 台帳で **`tag` 拒否**（`delta_fold.hpp:103-119` の
+`Why::Tag`）とし、全行転送のままにする。
+
+### 0.4 基底（basis）常駐ポリシー
+
+- `l2_bank_class.hpp:50` に **`DeltaBaseRo = 8`**（`Count = 9`）を追加し、統一 128 MiB バンの
+  追い出し管理へ組み込む。順序は `evict_rank`（`l2_bank_class.hpp:63-77`）で
+  `Free(0) < 通過済み stream slot(ColdStream) < DELTA_BASE_RO(4) < L2_COLD(5) < L2_HOT(6)`。
+  `is_foreign` は false（`:79`、外部 tenant の借用では追い出せない）、`through_gate` は 1
+  （`:87`、「通過済み」の扱い自体が基底には逆向き）。
+- 上限は **`rank <= 8`**（`delta_apply.hpp:45` の `DA_RANK_MAX`）。
+- 新規ノブ（すべて既定 OFF・`delta_fold.hpp:43-88`、初回呼び出しでラッチ）:
+
+| ノブ | 既定 | 意味と clamp |
+| --- | --- | --- |
+| `FNX_PF_DELTA_FOLD` | `0` | 総开关。`on()` は値がちょうど `"1"` のときだけ true（`:43` `knob_says`） |
+| `FNX_PF_DELTA_FOLD_RANK` | `8` | rank 上限。`rank_cap()`（`:53`）が 1..8 へ clamp、0 以下は 1 |
+| `FNX_PF_DELTA_FOLD_MIB` | `128` | tier の予約総枠（MiB）。`mib_cap()`（`:80`）が 0..256 へ clamp、**store と basis で半分こ**（`l2_pf.cu:1023-1041`） |
+
+### 0.5 射程と将来互換
+
+- 配線は **tier（`l2_pf.cu`）の Prefill stream slot 限定**。Decode の永続席・L1 側の fold は 3c。
+- `delta_apply` カーネルは **純 FMA（Tensor Core 非依存）かつステートレス**（`x` / `basis` /
+  `coeffs` / `out` をすべて引数で受ける）とし、将来の
+  `sm_70`（V100・INT8 MMA 非搭載）・UMA（L2 tier なし）・HIP（`gfx11`/`gfx12`）、
+  および多人数・多セッション（基底 1 拷贝＋セッション別係数）へそのまま再利用できる ABI にする。
+
+## 1. 方式 C の数理
+
+### 1.1 たし算の中身
+
+帯（band）= 既存 GEMM 1 本の出力。1 つのexpert・1 つのカードで:
+
+```
+out_base[p][r]  = SUM_c W_base[r][c] * x[p][c]          # 既存 moe_mma が既に書いた値
+out[p][r]       = out_base[p][r] + SUM_c D[r][c] * x[p][c]
+D[r][c]         = SUM_j coef_j * basis_j[ wide(r, c) ]  # j = 0..rank-1
+```
+
+- `basis_j` は **bank 単位で 1 組**（`LOWRANK_DELTA` の meta が rank × chans の f32）。
+  並び順は Step 2b の `delta_decode.hpp:88 lowrank_compose_row` が読む並びと同一で、
+  `delta_apply.hpp:152 da_delta_at` が同じ順（j 昇順・各項 1 回丸め）で畳む。
+  「1 つのプログラムで切った差分が、別の場所で同じ意味になる」唯一の根拠がこれ。
+- `coef_j == 0` の項は掛けない（`delta_apply.hpp:158`）。全係数が 0 の差分は
+  **出力の 1 ビットも動かさない**（Gate A で bit-exact に検証）。
+
+### 1.2 `wide(r, c)` — 2 つの band とチャネル写像
+
+行（wide row）は `l2_naturalize.hpp` の並び（gate 行 → up 行 → down 行）そのもの。
+`delta_fold.hpp:142 band_geom()` が `WideGeo` から 3 つの数値
+（`low_base` / `up_base` / `row_stride_vals`）を組み、`delta_apply.hpp:107 da_wide()` が使う。
+
+| band | rows_out | split_at | low_base | up_base | ncols（入力幅） |
+| --- | --- | --- | --- | --- | --- |
+| `gu`（gate\|up） | `2 * slice` | `slice` | `ff0 * gu_n_in` | `ffn * gu_n_in + low_base` | `gu_n_in` |
+| `dn`（down） | `dn_n_out` | `rows_out`（up 分岐を取らない） | `2 * ffn * gu_n_in + ff0` | — | `slice` |
+
+- up の開始位置は `l2_naturalize.hpp:479` の `up_at = gu_bytes / 2`、カードスライスの開始は
+  同 `:478` の `gu_from = ff0 * gu_row_bytes` を、カーネルが掛け算できる数値に直しただけ。
+- `band_geom` は **カードが行の中にある順に並んでいること**（`:153-166`）と
+  **最大 index が行の終端を超えること**（`:201-208`）を検証する。ここが
+  「別モデル向けに切った差分バン크」を読み飛ばしではなく拒否に変える場所。
+- 網羅性はテストで機械確認: `cover()` が **全 band 要素を walk し、各 channel がちょうど 1 回**
+  現れることを small（`ffn=64, n_in=64`, chans=12,288）と wide（`ffn=1024, n_in=1600`,
+  **chans=4,915,200 = 実モデル実測値**）の両方で見る。2 回なら二重計上、0 回なら
+  「その channel だけ基底の答えが残る」という静かな破損になる。
+
+### 1.3 fp32 のたし算順が正典（lane ツリー）
+
+- tile は `DA_TILE = 512`（`delta_apply.hpp:50`）、1 warp = 1 出力行、lane stride 32、
+  1 lane あたり `DA_PER_LANE = 16` 個。
+- 差分 `wv[u]` は **(tile, lane) 単位**で 1 回だけ計算し、token ループで使い回す
+  （`delta_apply.hpp:169 da_wv_tile`）。差分は token に依存しないので、これは順序を変えない。
+  `col0` は **lane 自身の値**（tile base + lane）でなければならない — tile 共通の base を
+  使うと「ある行の差分を別行の activation に掛ける」。3a の実装直後、この 1 件で
+  fp64 oracle との cos が **-0.27 → +0.05 前後**（= 無相関）に崩れ、`wv` を lane 単位へ
+  直して回復した（`delta_apply.hpp:163-167` にコメントとして残す）。
+- 32 lane の畳み込みは `shfl_xor(16,8,4,2,1)` と同一の対応・同一の「前の値」を使う
+  （`delta_apply.hpp:199 da_fold_rows` が host 側の同じ畳み込み）。tile は昇順、
+  lane 0 の値を `total` へ足す順もカーネルと同一。
+
+### 1.4 帯の幅を越えた列を読まない
+
+`delta_apply.hpp:180 da_lane_acc` は `c >= b.ncols` で **break** する。最後の tile
+（幅が 512 の倍数でない帯）で Activation バッファの背後のバイトを読むと、**f16 行ではそこが
+NaN になりうる**。差分 0 を NaN に掛けても 0 のままとは限らないので、
+「そもそも読まない」が正解（0 倍で済ませる実装は host と device で一致しなくなる）。
+
+### 1.5 NaN ガードは緩めない
+
+- カーネルは `isfinite(acc)` のときだけ足し、そうでなければ **出力へ一切書かず**
+  `bad[w] = 1` を立てる（`delta_apply.cu:71-76`）。
+- `l2_pf.cu:1059 fold_readback()` が mark を読み、その行は `delta_fold.hpp:527 mark_unusable` で
+  **以降すべて全行転送**になり、tier の基底行の台帳行も返す。
+  「差分が壊れている」を「重みを丸めた結果」に化けさせないためで、ここを緩めると
+  Step 2b の Gate C で通った NaN 着席が再発する。
+
+## 2. `travels`（実転送量）モデル
+
+### 2.1 何が減るか
+
+fold した行は、**pass ごとに slot へ入れるコピーそのものが消える**:
+
+- `l2_pf.cu:1583` — 充填 piece を組むループで `if (s.fold_res[i]) continue;`。
+  host pinned ミラー → tier slot の H2D がこの行分だけ発行されない。
+- `l2_pf.cu:1551` — hep（expert ポインタ表）はこの行について arena でも slot でもなく
+  **`s.fold_store + fat`**（tier が既に持っている基底）を指す。GEMM はいつもと同じ stride で
+  そのアドレスを読むだけ。カード側の link 往復（基底を読む分）は従来と同じ。
+
+削減量は 1 行あたり `gs + ds`（= slot 1 席の実体）で、母艦 layer 47 では **1.27 MiB/card**
+（Phase 0 実測 `i_zb1/strata-tp.log:141-148`「512 rows = 650 MiB/card」）→ NCARD=2 で
+**2.54 MiB / pass / 行**。
+
+### 2.2 初回だけ払うもの
+
+- **基底の H2D**（1 行 1 回）: `l2_pf.cu:1163-1200` が pinned ミラー（`cpu_host_gu` / `cpu_host_dn`）
+  から `fold_store` へ載せ、`fold_at[row * NCARD + card]` に位置を控える。
+  2 回目以降の pass は `fold_at >= 0` なのでコピー自体がない。
+- **bank の basis の H2D**（1 bank 1 回）: `l2_pf.cu:1120-1145`。サイズは
+  `rank * chans * 4 B` = **rank 1 項あたり 18.75 MiB**（chans=4,915,200）。
+  `delta_fold.hpp:357 add_basis` は `(src, rank, chans)` で dup を寄せる so、
+  同じ bank の 2 行目以降の basis コストは 0。
+
+### 2.3 上限規律（tier を食い潰さない）
+
+- `FNX_PF_DELTA_FOLD_MIB` は **予約総枠**。`fold_setup()`（`l2_pf.cu:1023-1057`）は
+  その半分の store（基底用）と半分の basis（bank ベクトル用）を確保し、確保に失敗したら
+  **折半しながら** retries し、それでも無ければ fold だけ off にして run はそのまま続ける。
+- 既定 128 → store 64 MiB（layer 47 の基底 **約 25 行**）＋ basis 64 MiB（**rank <= 3**）。
+  上限 256 → 約 50 行 / rank <= 6。枠を越えた行は理由付きで全行転送に残る
+  （`Why::StoreOverCap` / `Why::BasisOverCap`、`l2_pf.cu:1122` / `:1189`）。
+- **新規 pinned 0 個・新規 `cudaStreamCreate` 0 個・新規 `__global__` は `delta_apply.cu` の 1 個**。
+  `cudaMalloc` は `fold_setup` の 4 個（store / basis / tabs / bad）だけで、
+  `FNX_PF_DELTA_FOLD=0` では **1 回も呼ばれない**（`l2_pf.cu:807` の gate の内側）。
+- 実行順序は既存の `s.sc → s.s5` を維持し、fold の launch は **GEMM と同じ `s.s5` lane** へ
+  相乗りする（`l2_pf.cu:1956` / `:1959`）。新しい列を作らないので、CUDA Graph も壊れない。
+
+### 2.4 タグ別の成立
+
+| tag | 3a | 理由 |
+| --- | --- | --- |
+| `LOWRANK_DELTA` | **成立** | 係数と basis で `D[r][c]` が復元できる。出力側加算そのもの |
+| `ACTIVE_CHAN_DELTA` | 3b | 触れた列だけの疎寄与。`da_delta_at` の代替（列 index 表を張る）が必要 |
+| `BITPLANE_SLICE` | 3b′（0.3） | 位面のスライス単位が `.idx` に無い。`Why::Tag` で拒否して全行転送 |
+
+## 3. 実装 as-built
+
+### 3.1 `src/delta_apply.hpp`（host / device 共通の算術）
+
+`DA_*` 定数（`:45-53`）、`DeltaTab`（`:70`）、`DeltaBand`（`:87`）、
+`da_wide`（`:107`）/ `da_h2f`（`:116`）/ `da_xval`（`:143`）/ `da_delta_at`（`:152`）/
+`da_wv_tile`（`:169`）/ `da_lane_acc`（`:180`）/ `da_fold_rows`（`:199`）/
+`da_row_token`（`:209`・fp32 参照）/ `da_row_token_f64`（`:233`・fp64 oracle）、
+`delta_apply_launch` 宣言（`:248`）。`BigJob` は **前方宣言だけ**で
+`kernels.hpp` を引っ張らない — 素の C++ テストが同じヘッダを include するための条件。
+
+`da_h2f` は 16→32 bit を **IEEE の並びの組み替えとして**実装している（0・denormal・inf・NaN を含む
+全 65,536 パターンで `frexp`/`ldexp` から独立に作った期待値と一致。`half_check()`）。
+tier の activation 行は f16 なので、ここで 1 ビット違えば誰も気づけない重みになる。
+
+### 3.2 `src/delta_apply.cu`（Step 3 の唯一のカーネル）
+
+- `k_delta_apply`（`:45`）grid = `(njobs_cap, ceil(rows_out / DA_RPB))`、block = `DA_THREADS = 256`
+  （8 warp = 8 出力行）。`ji >= *njobs` で即 return（上の GEMM と同じ guard）。
+- tile 内で `wv` を hoist し、job の activation 行（`jb.y[i]`）ごとに 1 回の lane ツリー、
+  lane 0 が `out[jb.out[i] * out_stride + row] += acc`。
+  **アドレス規約は `moe_mma.cuh:521` の `out[jb.out[j] * w.nrows + row]` と同一**、
+  activation は同 `:309` の `x[jb.y[j] * ldx + k]` と同一（`jb.y` / `jb.out` は行 index の int 配列、
+  `kernels.hpp:33-38`）。
+- `da_load_job`（`:31`）は自前に持つ。`moe_mma.cuh` の `load_bigjob()` は同じことをするが、それは
+  Gate B が watch している header に住んでいる。helper が 1 行動くと、それを使う kernel も動く。
+- `delta_apply_launch`（`:83`）は band / tabs / jobs / bad のいずれかを欠いていれば launch しない。
+
+### 3.3 `src/delta_fold.hpp`（判断と台帳）
+
+- ノブ（0.4）、`Why` と印字名（`:99` / `:115`）、band 幾何（`:142`）、
+  **基底の身分証明 `wide_crc`（`:237`）**、`Basis`（`:312`）/ `Entry`（`:321`）/ 台帳（`:343`）、
+  `add_basis`（`:357`）/ `note_row`（`:426`）/ `get_row`（`:504`）/ `forget_row`（`:514`）/
+  `mark_unusable`（`:527`）。
+- `wide_crc()` は `l2_naturalize.hpp:445 gather_card()` を **内側に返した**もの:
+  tier が実際に持っているカード別 seat（gu ミラーと dn ミラー）を、gather と同じ順
+  （gate 行 → up 行 → out 行 1 行ずつ）で walk し、一時バッファ（1 行 2.6 MiB）を作らずに
+  `bank128.hpp:147 crc64_xz`（seed 0、chain）で `base_crc` を再現する。
+  padding のある stride は「walk できない」と拒否する（**部分検証の値を検証済みと呼ばない**）。
+- `note_row()` の拒否は **台帳へ何も書かない**（`:466-476`, `:489-492`）。
+  拒否された行が半端な entry を残すと、tier は係数の無い差分を畳もうとする。
+  「この行は差分ではない」は「全行で運ぶ」と同じ答えなので、どちらでも動きは同じだが、
+  外から見た台帳の意味が 1 つになる。
+- reach 上限（`:489`）: `SUM_j |coef_j| * max|basis_j|` が `1e30` を越える行は拒否。
+  float が加算を保持できるかの境界であり、テストは 1e32（拒否）と 1e29（受理）の両側を踏む。
+
+### 3.4 `src/l2_pf.cu` の配線
+
+| 場所 | 行 | やること |
+| --- | --- | --- |
+| 台帳フィールド | `:131-147` | `fold_on` / `fold_store` / `fold_basis` / `fold_tabs` / `fold_bad` / `fold_at` / `fold_res` / `fold_hgen` / `fold_ln` / `fold_band` / カウンタ / `fold_why[16]` |
+| setup | `:803-813` | ep テーブルの直後。`on()` でないは何もしない。SWAP OFF・確保失敗は理由を 1 行出して fold だけ off |
+| `fold_setup` | `:1019-1051` | store/basis/tabs/bad を確保（2.3 の折半リトライ） |
+| pass 頭 | `:1463-1464` | `fold_readback()` → `fold_plan()`（層境界・既存の判断地点で 1 回） |
+| `fold_plan` | `:1078-1226` | 台帳照会 → 幅照合 → basis 載せ → `wide_crc` → digest 一致 → store 枠 → hep 用の位置決定 → `DeltaTab` 記入。理由を全部 count |
+| hep | `:1550-1553` | fold 行は `fold_store + fat`（`pre` を足さない）を指す |
+| 充填 | `:1581` | fold 行は piece を作らない（= slot へコピーしない） |
+| step | `:1952` / `:1955` | `moe_gate_up_mma` 直後（`s.gu` へ）と `moe_down_mma` 直後（`s.part` へ）。同じ `s.s5` |
+| band 生成 | `:1004-1016` | pass の計画時に (layer, card) ごとへ解決。step では計算しない |
+| 解放 | `:370-383` | `free_all` で 4 種解放・`fold_at = -1` / `fold_hgen = 0` / `fold_res = 0` |
+| 印字 | `:1656-1668` | 既存 pass 行の **後に** `fnx: l2pf: fold: ...` を 1 行（OFF は 1 バイトも変えない） |
+
+`fold_apply()`（`:1229`）は band の `ncols` と実際の GEMM 入力幅
+（`L.gu_e.n_in` / `L.down_e.n_in`）が食い違ったら黙って何もしない（`:1237`）。
+基底だけの答え = 従来と同じ答えなので、安全側の停止である。
+
+### 3.5 `src/engine.cu`（帰化の静止境界で差分を登録）
+
+- `:18` `#include "delta_fold.hpp"`、`:1791` `NatState::fold_said`。
+- `:2435-2476` — `pf_delta_swap()` の下で帰化した行のうち `nr.is_delta && on()` のものだけを、
+  `LOWRANK_DELTA` に限定して登録: bank meta から `add_basis`、
+  payload から係数を読んで `note_row(row, rank, chans, ffn, basis, coef, base_hex, base_row,
+  row_bytes, base_crc, gen)`。拒否は `fold_said < 8` の間だけ 1 行出す。
+- `:2801` — 帰化取消（undo）では `forget_row(expert, gen)` を先に呼ぶ。
+  世代が新しい行は消さない（`l2_evac_book.hpp` と同じ規律）。
+- 基底の実体（`base_crc = wide 行の crc64_xz(seed 0)`）は 2c の台帳が既に知っている値で、
+  fold の `wide_crc` は **その値が tier の手元で今も成立しているか**を確かめる第二の照合。
+
+### 3.6 `CMakeLists.txt`
+
+`:101` の `_sp_engine` へ `${_sp}/src/delta_apply.cu`、`:116` の HIP ソース属性、
+`:239` のテスト foreach へ `delta_fold_parity_test`。
+
+## 4. 既定 OFF の契約と非侵襲の保ち方
+
+- `FNX_PF_DELTA_FOLD=0`（既定）:
+  - `deltafold::on()` false → setup を呼ばない → `cudaMalloc` 0 個、pinned 0 個、launch 0 回。
+  - `plan()` の fold 節は `if (s.fold_on)` の内側（`:1463-1470`）なので、
+    `fold_readback` / `fold_plan` は呼ばれず、デバイス操作（readback の D2H）も 0 回。
+  - 印字は既存 pass 行のみ。fold 行は 1 行も出ない。
+  - `engine.cu` の登録も `on()` を条件にするので、差分台帳にも書かない。
+  - カーネルは新規 TU の新規シンボルだけ。既存 hot カーネルの REG/STACK/SHARED/LOCAL は
+    **差分 0 行**（0.2 の Gate B）。
+- スペルは「ちょうど `1`」だけ ON。`""` / `0` / `11` / `yes` / `true` / 未設定は OFF
+  （`delta_fold.hpp:43`）。ラッチは初回読み取りで、run の途中で触っても変わらない。
+  どちらも **プロセス生涯**の性質なので、テストはつづりごとに子プロセスを割って検証する
+  （`tools/delta_fold_parity_test.cpp` の `knob_check()`、`l2_naturalize_test.cpp:1082` と同じ形）。
+- `FNX_PF_DELTA_FOLD=1` かつ `FNX_PF_DELTA_SWAP=0` は fold **off**（`l2_pf.cu:804-807`）。
+  差分を書き残した台帳が無い tier には、基底の身分を証明する手段が無いから。
+
+## 5. `prompt_ms +1.77 s` の切り分け（`run/20261221-212651`）
+
+一次ソース（`logs/tmp/gatec_step1/run/20261221-212651/det_*.json`）から確定した事実:
+
+| ファイル | `prompt_n` | `cache_n` | `prompt_ms` | `prompt_per_token_ms` |
+| --- | --- | --- | --- | --- |
+| `det_s2coff.json`（swap OFF・1 発目） | 67 | 0 | 2939.1 | 43.87 |
+| `det_s2con.json`（swap ON・1 発目） | 67 | 0 | **2857.3** | 42.65 |
+| `det_s2conb.json`（swap ON・2 発目） | **5** | **62** | 4708.5 | 941.7 |
+
+- **ON の 1 発目は OFF の 1 発目より 81.8 ms 速い**。`plan_swap()` 側に過剰コストは無い
+  （変更は `FNX_PF_DELTA_SWAP` の gate の内側のみ）。
+- 差のように見えた 4708.5 ms は **別物**: 2 発目は 67 token 中 62 がキャッシュ済みで、
+  測っているのは **5 token の末尾パス**（実測 941.7 ms/token）。
+  末尾トークンは計算量がほぼ無く、ストリーム充填と link 往復だけが乗る区間なので、
+  1 発目のフル prompt とは分母が違う。
+- ランナーはその 2 つを突き合わせていた:
+  OFF 基準を 1 発目から取る `logs/tmp/gatec_step1/run_gatec_step1.sh:1422` に対し、
+  比較を 2 発目で行うのが `:1495-1497`。OFF 側の 2 発目（`det_s2coffb`）はこの run に
+  **存在しない**（`ls det_*` で確認）。
+- 对策は **コード変更なし**、`--step3a` では **OFF / ON を同一系列（両方 1 発目、両方 2 発目）**
+  で採ること。キャッシュ条件まで揃えるため、同一リクエストを 2 回投げて 1 発目・2 発目を
+  両方記録し、同じ位相比较を出す。
+
+## 6. 検証ゲート
+
+### Gate A（CPU 机上・`CUDA_VISIBLE_DEVICES=""`）
+
+`tools/delta_fold_parity_test.cpp`（新規・CMake 登録済み）が 176 checks を数える。対象:
+
+1. ノブ（既定 OFF・clamp・スペル・ラッチ）を子プロセス 10 通りで。
+2. **band のチャネル写像**が行を重複も漏れなく 1 回だけ覆う（small / wide の 4,915,200 channel）。
+   gate 末尾・up 先頭・up 末尾・down 先頭はカード相対の値で検証し、
+   「card 0 の最後の gate channel の次に card 1 の最初の gate channel が来る」continuity も見る。
+3. **`wide_crc` が `gather_card` と同じ値を返す**（実 row の CRC と一致）＋
+   最後のカードの dn 末尾 1 バイトを変えると値が変わる＋ padding のある seat は拒否。
+4. `da_h2f` が全 65,536 パターンで IEEE と一致（NaN 2,046 パターンを含む）。
+5. **たし算**: ゼロ差分が 1 ビットも動かさないこと、fp32 参照が fp64 oracle と
+   相対 RMSE < 1e-4 / cos > 0.99999、2 回聞いて同じ float（決定性）、
+   f16 行が同じ値を返す — を band 2 種 × card 2 枚 × rank 1/4/8 と wide shape で。
+6. **台帳**: rank 9 拒否・別幅 basis 拒否・digest 32 文字以外拒否・基底 unnamed 拒否・
+   係数 NaN 拒否・reach 超過拒否（1e32）と受理（1e29）、いずれも**台帳を残さない**。
+7. **mark と取消**: `mark_unusable` で Why を覚えて全行へ戻す、
+   `forget_row`（`delta_fold.hpp:518`）は世代が古ければ消さない（`l2_evac_book.hpp:634` の `clear_delta` と同じ規律）。
+8. **`DELTA_BASE_RO`**: 辞書・境界・追い出し順序・`is_foreign` false・`through_gate`・
+   名前の往復・crossing bank の class 決定。
+
+基準: **全 41 テスト中 40 pass（GPU 要りの `card_check_test` のみ既知 fail）、
+`build_diag_total = 0`**、Python 9スイート rc=0。
+
+### Gate B（出荷バイナリ非侵襲・0.2 の改訂基準）
+
+`logs/tmp/s3a_gateB.sh`:
+
+- `ninja -C build_sm75` RC=0、`warning:` 0 行（基準 `logs/tmp/s2b3_warn.txt` との diff も 0 行）。
+- `cuobjdump --dump-resource-usage -arch sm_75` を **シンボル単位で正規化**して
+  `logs/tmp/s2b3_res.txt`（7,516 行）と比較:
+  **基準側にあって新ビルドで消えた/変わったシンボル 0 件**、
+  追加は `k_delta_apply` のブロックのみ（REG / STACK / SHARED / LOCAL を台帳化）。
+- `--list-elf` の構成を記録（基準 sm_75 33 / sm_120 34 / sm_120a 1 からの増分を明示）。
+- 新ビルド MD5 を記録し、**出荷 `engine/strata-split-2-sm75` は上書きしない**。
+
+### Gate C（dev 8002・ユーザー実測・`--step3a`）
+
+`logs/tmp/gatec_step1/run_gatec_step1.sh --step3a`（Run 7a / 7b）:
+
+- Run 7a `FNX_PF_DELTA_FOLD=0` → Run 7b `FNX_PF_DELTA_FOLD=1 FNX_PF_DELTA_SWAP=1`。
+  両方 **同一リクエストを 2 回**投げ、1 発目 / 2 発目を両方記録して同位相で比べる（5 章）。
+- 見る値: `fnx: l2pf: fold: N of M streamed rows ...` の N、
+  `travels`（`swap ... for X of Y MiB`）、`prompt_ms` / decode tok/s、
+  `det_sanity` + `det_soft_cmp`、`VmSwap` 非増（`smaps_rollup` 併記）、Xid 0、
+  終了後の 8010 自動復旧（`/health=200`）。
+- `fold: ...` 行の内訳（`store_over` / `basis_over` / `digest` / `no_mirror`）が
+  2.3 の上限と相談する材料になる。既定 128 MiB では rank 4 以上の差分は畳めない。
+
+## 7. 3b / 3c への境界
+
+- **3b**: `ACTIVE_CHAN_DELTA` の疎列寄与（列 index 表を `DeltaTab` へ足す）・
+  **3b′**: `BITPLANE_SLICE` の単位（`.idx` の scale/unit 拡張、後方互換）。
+- **3c**: Decode の永続席・L1 側 fold・**多セッション**（基底 1 拷贝＋セッション別 `coef`）。
+  `delta_apply_launch(band, tabs, jobs, njobs, cap, bad, st)` は
+  `x` / `basis` / `coef` / `out` をすべてポインタで受けるので、
+  `tabs` をセッション別に差し替えるだけで同じ基底を共有できる。
+- 世代・バックエンド: `k_delta_apply` は純 `fmaf` only。`sm_70` は 0.5 のとおりに別ブランチで
+  ビルドを通す（V100 実機 + CUDA 12.9 導入時）。HIP は `#if FNX_HIP` の既存ガードに乗る。
+
+## 8. 未確定・要実測
+
+- 実 `travels` 削減率（Gate C）。slot 予約自体は fold 行でも残っている（`s.off[i] >= 0`）ので、
+  slot を返す余地は 3b/3c の課題として残る。
+- `FNX_PF_DELTA_FOLD_MIB` の既定値の妥当性。rank 8 を実用的に畳むには
+  basis を 16 bit 化するかカードスライス単位で持つ（半分の 9.375 MiB/項）必要がある（3b 論点）。
+- PF_JOB=64（1 warp が 64 token を回す）ときの fold のコスト。fp32 出力側加算の token 数依存は
+  Gate C の decode tok/s でしか見えない。

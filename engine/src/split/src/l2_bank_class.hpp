@@ -47,8 +47,17 @@ enum : unsigned char {
     ColdStream = 5,   // the prompt path's streamed slots: worthless once the layer is done
     L2Cold = 6,       // the model's overflow experts - the band this tier exists to hold
     L2Hot = 7,        // the model's steady hot band: last out, and only for a caller that asked for everything
-    Count = 8
+    DeltaBaseRo = 8,  // Step 3: the base rows a graduated difference is added onto - read-only, and read again
+    Count = 9
 };
+
+// Step 3a's one addition to the dictionary (docs/step3_delta_fold_design.md 4). A delta base is the model's own
+// byte, not an outsider's: it is what a graduated expert is made of, and it is read on every prompt pass that
+// reaches that expert. So it is not `is_foreign` - a picture turn must not be able to evict it by borrowing banks -
+// and it is not `through_gate` either, because "streamed past" is exactly the opposite of what a base is for.
+// Where it sits in the queue is between a streamed slot and the model's overflow rows: a base the tier is holding
+// is worth more than an overflow row nobody has asked for since the last demote, and less than an overflow row the
+// next token is likely to reach for. Out of range still answers L2Cold, which is the safe side (design 2.1).
 
 // The dictionary, lower leaves first. Out of range reads as L2Cold.
 inline int evict_rank(unsigned char c) {
@@ -59,9 +68,10 @@ inline int evict_rank(unsigned char c) {
         case AudioCoreRo: return 1;
         case DistillRw: return 2;
         case ColdStream: return 3;
-        case L2Cold: return 4;
-        case L2Hot: return 5;
-        default: return 4;
+        case DeltaBaseRo: return 4;
+        case L2Cold: return 5;
+        case L2Hot: return 6;
+        default: return 5;
     }
 }
 
@@ -98,6 +108,7 @@ inline const char* name_of(unsigned char c) {
         case ColdStream: return "COLD_STREAM";
         case L2Cold: return "L2_COLD";
         case L2Hot: return "L2_HOT";
+        case DeltaBaseRo: return "DELTA_BASE_RO";
         default: return "L2_COLD";
     }
 }
