@@ -1,0 +1,296 @@
+# Step 2 設計書：差分バンク（delta bank）による L2→L1 帰化と OCuLink 差分スワップ
+
+Step 1 は 128 MiB バンクという単一の単位を、母艦 L2・外部モデル・蒸留・教師まで共通の台帳で扱えるようにした。
+Step 2 が埋めるのは、Step 1 が「-slot だけ予約しておいた」三つの `format_tag` である
+（`engine/src/split/src/bank128.hpp:64-66`）。slot の中身が埋まらない限り、蒸留の成果物は必ず
+**母艦の行を丸ごと**書き直すことになり、L2→L1 の帰化も OCuLink の転送量も、差分が得られるはずの利得を
+1 バイトも受け取れない。
+
+本設計の中心は次の一点に集約される。**差分はそれ単体では意味を持たない。だから差分バンクは
+「どの行へ乗る差分なのか」を自分の検値として持つ**（`base_digest`）。載せる先を名乗れない差分は
+モデルの縮小版ではなく、ただの第二のモデルである。
+
+## 0. 確定方針（ユーザー回答 5 点）
+
+### 0.1 差分の生成者は Strata 側 CLI
+
+`bank_split encode-delta <plan.json> [--dry-run]`（`engine/src/split/tools/bank_split_main.cpp:180`、
+dispatch は `:343-359`、usage は `:310`）。`xmoe_rw` 側（`jit_synthesis.py` 等）は非接触のまま据え置き、
+蒸留が書き出す差分テンソルを **読み取る側だけ** Strata が担う。生成ロジックを二箇所に置かない。
+
+### 0.2 合成・再量子化は 1 行単位のホスト逐次
+
+`合成 → 再量子化 → カードスライス → 即解放` を 1 行ずつ回す。22〜25 バンクを一括展開して
+「まとめて直してから載せる」やり方は禁止する（56 GiB 実用枠と `VmSwap ≈ 0` 規律のため）。
+エンコーダ側はすでにこの規律で書かれている。1 バンク分の差分ブロックだけをメモリに載せ
+（`MemRows`、`engine/src/split/src/bank_split.hpp:1832`）、ブロックの上限は 1 GiB
+（`DELTA_BLOCK_BYTES_MAX`、`:1506`、超過は `:2244-2249` で明示拒否）。
+カード側カーネル（`sm_75`）は Step 2 でも変更しない。**合成はホストの 1 行ループで起きる。**
+
+### 0.3 精度と Gate 基準
+
+- Gate A（机上・数学的忠実度）で厳密に検証するもの:
+  完全ゼロ差分の往復（bit 一致）、低ランク近似の RMSE / cos 類似度、活性チャネル配置の bit 一致、
+  32 プレイン再構成が元の整数へ戻る事、行ごとの CRC-64/XZ、`base_digest` の二路一致。
+- Gate C（dev 8002 実機・Step 2b/2c）は **`det_sanity` ＋ `det_soft_cmp`（near-tie 許容）** とする。
+  差分を載せた系と載せない系の生成が 1 ULP で分岐することは想定内であり、sha 一致を要求しない
+  （Step 1 Gate C でも greedy 1-ULP 分岐は実測済み）。要求するのは
+  **速度改善・Xid 0・`VmSwap` 非増・本番 8010 の自動復旧**。
+
+### 0.4 L5（HDD）安全弁
+
+カタログ走査・入力解決の時点で未完拡張子を自動除外し、multi-part の片欠損は **破損処理せず明示拒否**する。
+`incomplete_leaf()`（`:704`、`.crdownload` / `.part` / `.tmp` など末尾 8 種）、
+`shard_leaf()` / `shard_set_complete()`（`:726` / `:754`、`*-NNNNN-of-MMMMM` の組が揃っているか）、
+`input_guard()`（`:797`）を `split` / `promote` / `encode-delta` の入力解決へ配線した。
+メッセージは「何も切らず、何も消さなかった」ことを必ず言い添える（`:786-790`）。
+ツールが片付けたくなるのは自然だが、**ダウンロード中のファイルを消す道具は再ダウンロードを呼ぶ**。
+ホットパス側の L5 遮断は Step 1c 済みで、`DecodeHot` / `PrefillBatch` とも全面拒否
+（`engine/src/split/src/tier_catalog.hpp:116` / `:121`）。
+
+### 0.5 `sm_70`（Volta）は本ブランチの範囲外
+
+V100 実機と CUDA 12.9 の導入時に別ブランチで着手する。Step 2 のどの Gate にも `sm_70` を条件として含めない。
+
+## 1. 三つの `format_tag` が載せるもの（ペイロード仕様）
+
+### 1.1 共通の不変条件
+
+1. **バンクに自前のヘッダはない。** 128 MiB のペイロードは行を隙間なく並べ、末尾をゼロで埋めたもので、
+   インデックスこそがヘッダである（`bank128.hpp:1601-1700`、要点は `bank_split.hpp:1486-1488`）。
+   だから自己記述は **行として** 運ぶ。それがメタ行の定義であり、三 tag のうち二つがそれを使う。
+2. **行が自分の検値を持つ**（`bank128.hpp:699-706`）。基底ベクトル 1 本の破損は、2 時間後にその層を読んだ
+   者がではなく、それを含む行が捕まえる。
+3. **行の幅は 8 バイトへ切り上げる**（`DELTA_ALIGN`、`:1500`、`delta_round8`、`:1510`）。行内の float は
+   自然整列し、行末の pad バイトはゼロで、その pad も行の検値へ含まれる。幅が動けば crc が動く。
+4. **delta record は index 側に載る**（`bank128.hpp:699-712` に書き出され、`:824-845` で検証される）。
+   `kind`（自分の `format_tag` と一致しなければならない）・`base_digest`（16 桁 hex）・`rank`・
+   `plane_index`・`chan_mask_off` の五つで、delta でないバンクが record を持つことは拒否される
+   （`bank128.hpp:843-846`）。**delta でないのに record を持つ**でも、**delta なのに record が無い**でもなく、
+   読み手が誤読するほうで落ちる。
+5. **モデルが名乗れる行 id とメタ行 id は住み分け**る。メタ行は
+   `DELTA_META_ROW_ID0 + first_bank_index + bank_index`（`:1497`、`:2366`）で、
+   `BaseRef::check()` は基底行 id がこの帯へ入ること自体を拒否する（`:1631-1634`）。
+
+### 1.2 `LOWRANK_DELTA` — 行の座標と、その居場所となる基底
+
+| 項目 | 内容 |
+| --- | --- |
+| 行 | `rank` 個の float32 座標。`row_bytes = round8(rank*4)`（`delta_row_bytes`、`:1723-1726`）。行 id は基底の行 id そのもの |
+| メタ行 | `rank` × `chans` の float32 基底（正規直交・単位ノルム）。`meta_bytes = round8(rank*chans*4)`（`delta_meta_bytes`、`:1735-1738`）。**同じバンクの末尾**に座る |
+| record | `kind="LOWRANK_DELTA"`, `rank=plan.rank`, `base_digest`, `plane_index=0`, `chan_mask_off=0`（`:2403-2409`） |
+| 合成 | `out[c] = Σ_j coef[j] * basis[j*chans + c]`（`lowrank_compose_row`、`:1518`）。**基底を fetch しない**で自己完結する。1 バンク借りればその行は再構成できる |
+
+適合は冪乗反復（`lowrank_fit`、`:1775`）で、乱数を用いない。開始ベクトルは
+`floor((j+0.5)*chans/rank)` と決定的に選ばれ（`:1782-1786`）、正規直交化は double で 3 通（`:1746`）。
+**差分が完全ゼロのとき特別扱いしない**: 方向が見つからず（`zero_block`、`:1800`）基底は開始位置に留まり、
+全座標がゼロになり、合成は bit でゼロを返す。ゼロを「学習しすぎた成果物」として載せても基底行が bit で
+戻ることを、Gate A は実際にバンクを切って検証する。
+
+`rank` の上限は 64（`DELTA_RANK_MAX`、`:1498`）で、`rank > chans` は「行より広い基底」として拒否される
+（`:2104-2112`）。行より広い基底は行そのものなので、差分ではなく重みである。
+
+### 1.3 `ACTIVE_CHAN_DELTA` — 差分が実際に触れた列だけ
+
+| 項目 | 内容 |
+| --- | --- |
+| 行 | 活性チャネルを **チャネル番号の昇順**に詰めた float32。`row_bytes = round8(active*4)`（`:1727`） |
+| メタ行 | `(chans+7)/8` バイトのビットマスク（`meta_bytes`、`:1738`）。**同じバンクの末尾**に座り、`record.chan_mask_off` はそのメタ行のペイロード内オフセット（`rows * row_bytes`、`:2409`） |
+| record | `kind="ACTIVE_CHAN_DELTA"`, `rank=0`, `plane_index=0`, `chan_mask_off`, `base_digest` |
+| 合成 | 配置のみ（`active_chan_compose_row`、`:1528`）。演算が無いので **bit 一致** |
+
+マスクは plan が約束せず、**差分自身から読み出す**（`delta_shape` の 1 周、`:2195-2219`）。触れていない列を
+載せてもよく、触れた列を落とすと答えが間違るからで、1 周は「全列が埋まった時点で打ち切る」
+（46 GiB を二回読まない）。マスクは **plan 全域で単一**であり、各バンクのメタ行へ同じものが書かれる
+（行幅がバンク間で一定であるために必要）。だから 1 バンクを持っていれば、各行の float がどの列かを
+外部の台帳なしに言える。
+
+差分が全チャネルゼロなら拒否（`:2221-2225`）。ゼロの活性差分は行に 1 バイトも入れず、
+「ゼロである行」をリースとして空扱うより拒否のほうが安い。
+
+### 1.4 `BITPLANE_SLICE` — 階層ビットプレーンの 1 面
+
+| 項目 | 内容 |
+| --- | --- |
+| 行 | `ceil(chans/8)` バイト。チャネル c の bit は「差分を nearest-integer 丸めした整数」の `plane_index` ビット（`:2345-2358`）。`row_bytes = round8(ceil(chans/8))`（`:1728`） |
+| メタ行 | **無し**（`delta_meta_bytes` は 0 を返す、`:1740`）。面番号はすでに index の字段なので、空のメタ行は席だけ取って何も答えらない（`bank128.hpp:781` のゼロ長行拒否と同じ理由） |
+| record | `kind="BITPLANE_SLICE"`, `plane_index = plan.plane_index`（0..31）、`rank=0`, `chan_mask_off=0` |
+| 復元 | 32 面を `bitplane_apply_row`（`:1535`）で 1 つの unsigned int アキュムレータへ畳む。符号は 2 の補数の規約で戻す（Gate A は負値込みで 32 面を往復させる） |
+
+`int32` に収まらない値はエンコード時点で拒否（`:2349-2357`）。**分数は載せられない**（整数の各平面だけを
+運ぶため）。小数成分まで必要なら `LOWRANK_DELTA` 側の仕事であり、この tag は量子化された整数の差分
+（ビットプレーン差分スワップ）のための予約である。
+
+### 1.5 `base_digest` の畳み込み順（基底の身分証明書）
+
+`base_digest()`（`:1876`）は次の順で CRC-64/XZ を畳む。数値は 8 バイト little-endian（`fold_num`、`:1545`）、
+文字列はそのまま（`fold_text`、`:1550`）。
+
+1. 固定文言 `"strata-bank128-base-v1"`（`:1898`）
+2. `path_knob`（`${NAME}` または `${NAME}/相対path`。解決前 **名前**を畳む。実パスを畳むと、同じ基底が
+   マシンごと別物になる）
+3. `payload_off`, `row_bytes`, `first_row`, `count`（`:1899-1902`）
+4. 行の昇順で `(row id, row bytes, row crc)`（flat 路 `:1959-1961` / idx 路 `:1934-1936`）。
+   行 crc はバイト列への crc64_xz（シード 0）で、これはバンクの index が行について書き写す検値と同一
+   （`bank128.hpp:1786` 近傍）。
+
+だから **同じバイトが動かない限り、時刻が動いても基底は同じ基底**で、**1 バイト動けば基底は別人**になる。
+`mtime` を信用しない設計はこれによって成立している（Step 1 の invalidation と同じ方向）。
+
+畳む道は二本あり、**同じ答えを返すことを Gate A が実測する**:
+
+- flat 路: 未 index の 1 ファイルの範囲。行を読み、crc をここで畳む（`:1939-1965`）。
+- idx 路: 基底がバンクとして分解済み。その `.idx` がすでに書き写した行検値を信用し、128 MiB を読み直さない
+  （`:1905-1938`）。index を名指しした場合はその行表が **途切れのない昇順の続き**であること、行幅、
+  `dtype` が plan と一致することも要求する（`:1918-1933`）。
+
+二路が食い違う典型は「ファイルは動いたが index の検値が古い」であり、**index を信用する路だけが拒否する**
+べきではない（ファイルの今の bytes が真実）。この非対称も Gate A が両側から叩く。
+
+## 2. `graduates.txt` の拡張契約（`quant=` / `base=`）
+
+### 2.1 現行のキー辞書とその境界（Step 2a 時点）
+
+`layer`, `expert`, `row`, `gen`, `crc64`, `seat`, `organ`, `quant`, `gate`, `bank`, `tag` の 11 キー
+（`engine/src/split/src/l2_naturalize.hpp:134-152`）。未知キーは黙って無視せず拒否する
+（`:153-157`）—「無視されたキーは、誰かが設定したつもりになった規則」である。
+
+現在 `tag=` は三つの delta 名を **パース段階で拒否**する（`:144-152`、
+`tag_reserved_name`）。Step 1d の Gate C で `tag=LOWRANK_DELTA` の 1 行が落ちたのはこれで、
+これは仕様どおりの動作だった。
+
+### 2.2 Step 2b で開く境界
+
+- `tag=` の三 delta 名を **パースでは通し**、計画段階で判定する。判定関数は既にある
+  （`organ_is_delta`、`:216`）し、拒否文も一枚で済むようにしてある（`delta_refusal`、`:219-224`）。
+  つまり 2b の変更は「辞書を開く」ことであって、拒否の骨格を新設しない。
+- 新規キー `base=`: 差分が **どの基底行へ乗るか** を名乗る。値は `bank=` と同じ解決
+  （`${NAME}` または `${NAME}/相対path`）。解決した資産の `.idx` が delta record を持ち、
+  `record.base_digest` と **今から載せようとする行の `base_digest`** が一致することを持って着席。
+  不一致は「席を着けない」で終わり、部分書込みは起きない。
+- `quant=` の意味を確定する。現状は比較するだけで解釈しない（`:141`、`Organ::quant_target` `:82`）。
+  2b では **合成後にどの量子名へ切り直すか** を意味づけ、カードの席が持つ dtype と突き合わせる
+  （不一致は organ を拒否）。空は「delta の dtype がそのまま通る」（Step 2a で言えば `f32`）。
+
+### 2.3 帰化の順序とロールバック（Step 1d から変えないもの）
+
+Step 1d が確立した `armed → done`、稼働中 0 席ガード、静止境界（カード stream 同期済み・CUDA Graph 非破壊・
+Xid 13 防止）書込み、および復元順序の決定性はそのまま引き継ぐ。delta 着席はこの順序に
+**「合成 → 再量子化 → 検値照合」** の一段を差し込むだけで、合成が失敗した場合は 1d のロールバック
+（元の L1 席へ戻す）がそのまま効く位置に置く。**合成の失敗をカード上で気づかせる**設計は取らない
+（graph の下の誤答は最も高い種類の誤答である）。
+
+TP=2 の見方も 1d から変えない。1 行は両カードの slice を **カード順に連結したものと 1 とおり**に決まり
+（`l2_naturalize.hpp:17`、`:21`、`:225-235`）、合成は連結行の上で起きる。差分をカード側で足してから
+slice する順にすると、両カードで和が一致しなくなる。
+
+## 3. フェーズ分割
+
+### 3.1 Step 2a（本コミット）: 差分を **切れる** ようにする
+
+- 変更: `engine/src/split/src/bank_split.hpp`（delta 部一式と L5 安全弁）、
+  `engine/src/split/tools/bank_split_main.cpp`（`encode-delta`）、
+  `engine/src/split/tools/bank128_delta_test.cpp`（新設）、`engine/src/split/CMakeLists.txt`（テスト登録）。
+- **`.cu` は非変更**。ランタイムのパスは 1 バイトも動かない。新規ノブは無い（`encode-delta` は机の道具であり、
+  起動時動作に現れない）。
+- 到達点: 三 tag の `.bank128` / `.idx` / `.manifest` が **既存の検証を 1 カ所も変更せず**通る
+  （`bank128.hpp:699` の index 検査と `:824` の delta 条項）。**実デコードはまだ動かない**（意図した境界）。
+
+### 3.2 Step 2b: 差分を **載せられる** ようにする（ホスト合成・既定 OFF）
+
+- 新規ノブ `FNX_L2_NAT_DELTA=0`（既定 OFF で Step 1d の帰化と 1 バイト同一）。
+- `graduates.txt` の `tag=` 三 delta 受付と `base=` 追加（2.2）。
+- 合成・再量子化の 1 行ホスト逐次（0.2）。`lowrank_compose_row` / `active_chan_compose_row` /
+  `bitplane_apply_row`（`:1518` / `:1528` / `:1535`）は 2a で既に本物として書かれており、
+  2b はこれを **読む側** に載せるだけ。
+- 読みは既存の `bank128` リーダ（`expert_fill` の `BANK128` 分岐、Step 1c）を使う。差分行も基底行も
+  同じ lease 契約の下で、行単位で取得・解放する。
+- 停止条件: 基底解決失敗・digest 不一致・合成後の再量子化名が席と不一致・静止境界が取れない —
+  いずれも organ を拒否し、席は 1 つも動かない。
+
+### 3.3 Step 2c: **差分で運ぶ**（OCuLink 差分スワップ）
+
+- L2→L1 の昇格、および L1 が持たない行の埋め合わせを、**行の再送ではなく差分で**送る経路。
+  128 MiB バンクのペイロード種別フィールド（1.1 の 4）がそのまま配送単位の識別になるため、
+  ヘッダ拡張は不要である（Step 1 設計 4.2 の予約口がここで回収される）。
+- Gate C は dev 8002 で `--dry-run` 検証済みの単発スクリプト（8010 自動復旧つき）により、
+  0.3 の実測項目を満たすこと。
+
+### 3.4 既定 OFF と `sm_75` 非侵襲の保ち方
+
+- 2a: 机の道具。ビルド成果物（`strata-split-2`）の `cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行、
+  ELF 数不変を毎回確認する。
+- 2b: ノブ既定 OFF。`FNX_L2_NAT_DELTA=0` では Step 1d の `L2STATUS` 出力・実行パス・カーネルが完全不変。
+  delta 合成の算術は host（`bank_split.hpp` の inline）に置き、`sm_75` カーネルへは new kernel を増やさない。
+- 2c: 転送経路の変更であり、カーネル不变を崩さないために「合成済み行を載せる」既存の書込み口を使う。
+
+## 4. リスクと判断事項
+
+- `[High]` **基底の同一性**。同じ expert でも量子化が違えば差分は別物。`base_digest` は行単位（0.1 ではなく
+  1.5 の行検値）で取っており、`dtype` も比較する（`:1929-1933`）。判断事項: 母艦の量子化形式が変わったとき
+  差分資産を無効化して作り直す運用を推奨するか、`quant=` で再適合を自動化するか。2b では **無効化** を既定と
+  したい。
+- `[High]` **静止境界**。L1 席書込みは 1d のガード（graph 非破壊・stream 同期済み・Xid 13 防止）の下에서만。
+  delta 合成が失敗したときのロールバックは 1d の席復元に依存するため、2b の合成失敗処理は 1d のロールバック
+  記録を残した状態で書く。
+- `[Medium]` **`lowrank_fit` の決定性**。乱数は無く累算順も固定だが、double の SIMD 再結合は
+  コンパイラ/ハードで最下位ビットを動かしうる。よって「同じ plan を再エンコードして bit 一致」は
+  **同一マシン内の保証**とし、跨マシンはバンクの `payload_crc64` が一致することでもって同一性を認める
+  （要確認: 2b で実際の蒸留成果物を 2 台で切り、crc が揃うか実測）。
+- `[Medium]` **`ACTIVE_CHAN_DELTA` のマスクは plan 全域単一**。層やバンクごとに活性列が違うと、1 つのマスクは
+  行幅を全バンクで最悪に揃える（無駄な列を全行へ載せる）。母艦 MoE の層ごとに 1 台帳へ切る
+  （= asset ごとに 1 plan）ことを既定としたい。
+- `[Medium]` **BITPLANE は整数のみ**。分数を運べないことを運用側が知らないと、丸め誤差を「差分の精度」と
+  誤解する。量子化後の整数差分专用。
+- `[Low]` **L5 安全弁は名前レベル**。`incomplete_leaf` / `shard_set_complete`（`:704` / `:754`）は拡張子と
+  ファイル名の組を見るだけで、中身は検証しない。中身の担保は `verify` の crc 往復に委ねる。
+
+## 5. 検証ゲート仕様
+
+### Gate A（CPU 机上・`CUDA_VISIBLE_DEVICES=""`）
+
+- `bash logs/tmp/step1d_gate.sh <tag> <変更したコード path>` が 3 点を一発で回す
+  （C++ 全テスト / `build_sm75` / `cuobjdump` 差分 / ELF 数 / 追加行衛生 / Python 9 suite）。
+- 新規 `bank128_delta_test` の 8 ケース（`engine/src/split/tools/bank128_delta_test.cpp`）:
+  1. `lowrank-zero`: 完全ゼロ差分 8 行 / rank 2 → 1 バンク・基底正規直交 1e-9・合成がゼロへ bit 一致
+  2. `lowrank-fit`: rank 1 近似 → RMSE ≤ 1e-4・cos ≥ 0.9999・基底ノルム ±1e-6
+  3. `multi-bank`: 9 行 / 4 行每バンク / `first_bank=5`・`first_row=100` → 3 バンク・行表 5,5,2・
+     メタ行 id が `1e9+5/6/7`・バンクごとに自基底で RMSE ≤ 1e-4
+  4. `active-chan`: 活性 17 列 → `row_bytes=72`・`meta_bytes=8`・`chan_mask_off == 8*72`・
+     マスク実読一致・pad 4 バイトゼロ・合成 bit 完全
+  5. `bitplanes`: 32 面すべて cut → 畳み込みで元整数（負値込み）一致・`.bank128`/`.idx`/`.manifest` 各 32・
+     digest は 32 面すべて同一
+  6. `digest-roads`: flat 路と idx 路の一致・1 バイト移動で不一致・古い crc でも不一致
+  7. `refusals`: plan 級 12 件＋encoder 級 4 件の明示拒否（`rank=0`・`rank>64`・行より広い基底・
+     RAW を名乗る delta・plane 不整合・plane 範囲外・差分 short・NaN・int32 範囲外・全ゼロ活性差分）
+  8. `index-contract`: delta record の 3 tag 往復＋不正 digest・不正 kind・範囲外 rank/plane/`chan_mask_off` 拒否
+- L5 拒否は「**断ったあと入力がその場所に残っていること**」と「**バンクが 1 枚も書かれていないこと**」を
+  実測で確認する（`refusals` の末尾）。
+- 期待値: 全テスト pass（GPU 要りの `card_check_test` のみ既知 fail）、`build_diag_total=0`。
+
+### Gate B（出荷バイナリ非侵襲）
+
+- `build_sm75` 増分ビルド `build_rc=0`・`build_error_lines=0`・`build_warning_lines=0`。
+  （`warn_diff_lines=6` は増分ビルド由来の想定内で、基準 `logs/tmp/c26_build_warn_ref.txt` はフルビルド集計。
+  「新規警告 0」は `build_warning_lines=0` で担保する。）
+- `cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行、ELF `sm_75 33` / `sm_120 34` 不変。
+- 出荷配置 `out/Strata/engine/strata-split-2-sm75` は非接触（2a のビルド成果物は **記録のみ**、配置しない）。
+
+### Gate C（dev 8002・Step 2b/2c）
+
+- `logs/tmp/gatec_step1/run_gatec_step1.sh` と同じ流式（8010 ベースライン採取 → 安全停止 →
+  `trap` で `--daemon` 復旧と `/health=200` 確認）で、追加する実測項目は
+  `det_sanity`（生成が壊れていない）、`det_soft_cmp`（near-tie 許容の差分比較）、
+  帰化前後の Decode tok/s、`VmSwap` 非増、Xid 0。
+- 差分が実際に **行の再送より少ないバイトで** 帰化したことを、`promote` の転送バイト実測で示す
+  （2c の主目的。2b ではまだ行再送なので、この数値は 2c で初めて改善が出る）。
+
+## 6. 未確定・要実測
+
+- 蒸留成果物の実テンソル形状（`xmoe_rw` 側 jit_synthesis の出力 dtype / 形状）と、
+  1.2 の `rank` 上限 64・1.4 の int32 制約が実データで足りるか（2b 着手時に実物で確認）。
+- 基底として母艦 GGUF 直読（flat 路）と分解済み `.bank128`（idx 路）のどちらを既定にするか。
+  digest の二路一致は 2a で証明済みなので、運用上の選択（2b）。
+- 2c の転送量実測に対する `bank128` lease の上限（1 リーク内枚数）が、差分 1 行分の往復に足りるか。
+- `LOWRANK_DELTA` の基底をバンク内メタ行でなく共有バンクへ寄せる最適化（現状は 1 バンク自己完結が
+  生命線なので、**やるなら 2c 以降・自己完結を壊さない形**）。要判断。

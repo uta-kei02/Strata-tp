@@ -1,8 +1,9 @@
 //  The tool that lays a model out on the working drive: src/bank_split.hpp, driven from a command line.
 //
-//  Four questions, and every one of them is a step the scheduler takes for granted later:
+//  Five questions, and every one of them is a step the scheduler takes for granted later:
 //
 //    split <plan.json> [--dry-run]    pack the rows, cut the banks, write the ledger the banks deserve
+//    encode-delta <plan.json> [--dry-run]  cut a difference onto a base: the same banks, one tag apart
 //    promote <src> <dst-dir> [leaf]   one copy up from the archive, folded twice before anything trusts it
 //    verify <manifest>                open every bank the ledger names and prove its bytes a second time
 //    catalog <manifest>               what the catalogue holds, and what the hot path is allowed to touch
@@ -10,6 +11,8 @@
 //  Nothing here belongs to the hot path. split, promote and catalog are the three routes the tier gate opens for a
 //  platter (src/tier_catalog.hpp:106-133), and they are the only three: a decode or a prefill that ended up in this
 //  file would be an operator asking a tool a question at the wrong moment, and the seek would land on the request.
+//  encode-delta is a fourth desk route beside them: it reads the diff and the base the plan names, and it is never
+//  the hot path either -- a delta that reached a card mid-request would be a synthesis asking the same question late.
 //
 //  split writes from the files that exist. The banks are cut first, the ledger is built out of the banks that were
 //  actually written, and the ledger is read back and verified before the tool says a word about success -- a ledger
@@ -117,6 +120,8 @@ int do_split(const std::string& path, bool dry) {
     } else {
         std::string file;
         if (!book::resolve_knob(plan.source.path_knob, file, err)) return no("the plan's source knob", err, 4);
+        if (!cut128::input_guard(file, "the model a split is cutting from", err))
+            return no("the source is not ready to be cut", err, 4);
         if (!gr.open(file, err)) return no("the source will not map", err, 4);
         if (!plan.add_groups(gr, err)) return no("a group is not inside the mapped file", err, 4);
         if (!plan.gguf_rows(gr, rows, err)) return no("the plan's rows do not answer", err, 4);
@@ -164,6 +169,70 @@ int do_split(const std::string& path, bool dry) {
     say("the ledger answers at " + plan.manifest.path + ", " + std::to_string(seen_banks) + " banks and " +
         std::to_string(seen_rows) + " rows, the widest bank holds " +
         std::to_string(man.split.rows_per_bank_max) + " seats");
+    return 0;
+}
+
+// ------------------------------------------------------------------ encode-delta
+// A difference is cut the way a model is: one bank at a time, out of one block of the diff held in host memory, the
+// ledger built from the banks that actually landed, and that ledger read back and verified before the tool says a
+// word about success.  --dry-run answers with the shape and the base's digest and writes nothing, which is how a
+// desk checks a plan before 128 MiB at a time of the working drive is spent on it.
+int do_encode_delta(const std::string& path, bool dry) {
+    std::string err, text;
+    if (!read_whole(path, text, err)) return no("the plan cannot be read", err, 2);
+
+    cut128::DeltaPlan plan;
+    if (!plan.from_json(text, err)) return no("the delta plan is refused", err, 3);
+    if (!plan.check(err)) return no("the delta plan is refused", err, 3);
+
+    // The shape and the digest are asked before a byte is written: a plan that cannot say how wide its rows are, or
+    // cannot find the base it adds onto, is refused while the desk is still whole.
+    std::string diff_file;
+    if (!book::resolve_knob(plan.diff.path_knob, diff_file, err)) return no("the plan's diff knob", err, 4);
+    if (!cut128::input_guard(diff_file, "the diff a delta is cut from", err))
+        return no("the diff is not ready to be cut", err, 4);
+    cut128::DeltaShape shape;
+    if (!cut128::delta_shape(plan, diff_file, shape, err)) return no("the delta does not fit one bank", err, 4);
+    std::string digest;
+    if (!cut128::base_digest(plan.base, digest, err)) return no("the base this delta adds onto", err, 4);
+
+    if (dry) {
+        say("would cut " + std::to_string(plan.diff.count) + " rows of " + plan.model_id + " into " +
+            std::to_string(shape.banks) + " banks (" + std::to_string(shape.row_bytes) + " bytes a row, " +
+            plan.format_tag + ", tenant " + plan.payload_class_name + ")");
+        say("would write the banks under " + plan.out_knob + " and the ledger at " + plan.manifest.path);
+        say("the base folds to " + digest);
+        return 0;
+    }
+
+    std::string out_dir;
+    if (!book::resolve_knob(plan.out_knob, out_dir, err)) return no("the plan's out knob", err, 5);
+    if (!mkdir_p(out_dir, err)) return no("the bank directory", err, 5);
+
+    say("cutting " + std::to_string(plan.diff.count) + " rows of " + plan.model_id + " into " +
+        std::to_string(shape.banks) + " banks (" + std::to_string(shape.row_bytes) + " bytes a row, " +
+        plan.format_tag + ", tenant " + plan.payload_class_name + ")");
+
+    std::vector<cut128::Bank> banks;
+    cut128::DeltaShape cut_shape;
+    std::string cut_digest;
+    if (!cut128::encode_delta(plan, out_dir, banks, cut_digest, cut_shape, err)) return no("the delta stopped", err, 6);
+    if (cut_digest != digest) {
+        return no("the base moved while the delta was cut: it said " + digest + " before and " + cut_digest + " now",
+                  "", 6);
+    }
+
+    tier::Manifest man;
+    if (!cut128::delta_ledger(plan, banks, man, err)) return no("the ledger will not stand", err, 7);
+    if (!mkdir_for(plan.manifest.path, err)) return no("the ledger directory", err, 7);
+    if (!tier::write_manifest(plan.manifest.path, man, err)) return no("the ledger cannot be written", err, 7);
+    tier::Manifest back;
+    if (!tier::load_manifest(plan.manifest.path, back, err)) return no("the ledger will not read back", err, 8);
+    std::size_t seen_banks = 0, seen_rows = 0;
+    if (!cut128::verify_ledger(back, &seen_banks, &seen_rows, err)) return no("the ledger does not answer", err, 8);
+
+    say("the ledger answers at " + plan.manifest.path + ", " + std::to_string(seen_banks) + " banks and " +
+        std::to_string(seen_rows) + " rows over the base " + digest);
     return 0;
 }
 
@@ -238,6 +307,7 @@ void usage() {
     std::printf(
         "fnx bank_split -- the L5 -> L4 tool for 128 MiB banks (src/bank_split.hpp)\n"
         "  split <plan.json> [--dry-run]   cut the banks and write + verify the ledger\n"
+        "  encode-delta <plan.json> [--dry-run]  cut one bank of a difference onto the base it names\n"
         "  promote <src> <dst-dir> [leaf]  one copy up from the archive, folded twice (--tier hdd|nvme)\n"
         "  verify <manifest>               prove every bank the ledger names is still what it was\n"
         "  catalog <manifest>             list the catalogue and what the hot path may touch\n"
@@ -269,6 +339,24 @@ int main(int argc, char** argv) {
             return 2;
         }
         return do_split(plan_path, dry);
+    }
+    if (what == "encode-delta") {
+        bool dry = false;
+        std::string plan_path;
+        for (int k = 2; k < argc; ++k) {
+            const std::string a = argv[k];
+            if (a == "--dry-run")
+                dry = true;
+            else if (!plan_path.empty())
+                return no("encode-delta takes one plan and one --dry-run, and a second " + a + " arrived", "", 2);
+            else
+                plan_path = a;
+        }
+        if (plan_path.empty()) {
+            usage();
+            return 2;
+        }
+        return do_encode_delta(plan_path, dry);
     }
     if (what == "promote") {
         std::string tier_word = "hdd";
