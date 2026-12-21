@@ -222,6 +222,7 @@ struct Cfg {
     long long base_count = 8;         // a case that means to disagree about the base moves this one only
     long long base_first_row = 0;
     std::size_t elems = kChans;
+    std::size_t base_row_bytes = kBaseRowBytes;   // the width the plan names for the base's rows
     bool use_base_idx = false;        // the base arrives through a bank's row table instead of a flat range
 };
 
@@ -242,7 +243,7 @@ static std::string plan_text(const Cfg& c, const std::string& manifest_path) {
     s += ",\"base\":{\"path_knob\":\"${SPLIT128_BASE}\"";
     if (c.use_base_idx) s += ",\"idx_knob\":\"${SPLIT128_BASEIDX}\"";
     s += ",\"payload_off\":0";
-    s += ",\"row_bytes\":" + std::to_string(kBaseRowBytes);
+    s += ",\"row_bytes\":" + std::to_string(c.base_row_bytes);
     s += ",\"first_row\":" + std::to_string(c.base_first_row);
     s += ",\"count\":" + std::to_string(c.base_count);
     s += ",\"dtype\":\"f32\"}";
@@ -848,6 +849,21 @@ static void case_digest_roads(const std::string& top) {
     std::string wrong;
     check(cut128::base_digest(b, wrong, err), "the row table with one stale check value folds");
     check(wrong != flat, "and it is no longer the digest of those bytes");
+    // The name the base is reached through is part of what a digest folds.  A graduation aimed at a copy of the very
+    // same bytes under another name therefore refuses, which is the answer the desk wants: the same weights sitting
+    // in two places are not one base until somebody says which of them is authoritative.
+    book::Idx bix;
+    if (!book::load_idx(s.base_idx, bix, err)) {
+        check(false, "the base's row table reads back for a name test: " + err);
+    } else {
+        std::string here, copy, again;
+        check(dec::base_digest_of_index(bix, s.base, here, err), "the base folds under its own name: " + err);
+        check(dec::base_digest_of_index(bix, s.base + "-copy", copy, err),
+              "and under the name of a copy that holds those same bytes");
+        check(!here.empty() && here != copy, "a base under another name is another base: " + here + " against " + copy);
+        check(dec::base_digest_of_index(bix, s.base, again, err) && again == here,
+              "and one name folds the same digits every time it is asked");
+    }
     check(count_with_suffix(s.nvme, book::BANK_SUFFIX) == 0, "a digest folds bytes; it cuts no banks");
     close_shelf(s, before);
 }
@@ -1633,6 +1649,158 @@ static void case_decode_bitplanes(const std::string& top) {
     close_shelf(s, before);
 }
 
+// ------------------------------------------------------------------ one plane, at a mother ship's width
+// 64 channels proves the arithmetic and nothing else.  The plane a real card seats is 4,915,200 bits wide, and a
+// slice that picks its byte with a counter too narrow goes wrong somewhere above 65,535 channels -- quietly, in the
+// middle of a row nobody looks at.  Channel 1642592 is checked here by name because it is the channel a real
+// graduation named when a stage was read at the wrong width, and the first and last channel of the row are checked
+// beside it: a bitplane is only right if the byte at the far end of a 4.9M-channel row lands as surely as the byte
+// at the near end.  One row, all 32 planes, folded twice -- through the pack reader, and through the decoder that
+// writes the seat.  The second fold is the pass that once answered "a value no seat can hold".
+static void case_bitplanes_real_width(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "decode-bitplanes-wide", s)) {
+        check(false, "the wide bitplane desk could be laid out");
+        return;
+    }
+    std::string err;
+    const std::size_t chans = 4915200;      // the mother ship's whole FF row, as its experts were cut
+    const std::size_t wide = chans * 4u;    // ... and as the f32 rows a base is cut at
+    const std::size_t hard_chan = 1642592;  // the channel the real refusal named
+    std::vector<long long> want(chans, 0);
+    std::vector<float> diff(chans, 0.0f);
+    for (std::size_t ch = 0; ch < chans; ++ch) {
+        long long v = (long long) (rnd() % 4096ull) - 2048;
+        if (ch == hard_chan)
+            v = -2147483648ll;
+        else if (ch + 1 == chans)
+            v = 1073741824ll;
+        want[ch] = v;
+        diff[ch] = (float) v;
+    }
+    std::vector<unsigned char> raw(wide, 0);
+    check(write_whole(s.base, raw.data(), raw.size(), err), "a wide base of zeros is written: " + err);
+    check(write_diff(s.diff, diff, err), "and a wide integer diff beside it: " + err);
+    std::vector<Made> planes;
+    bool all_ok = true;
+    for (int p = 0; p < cut128::DELTA_PLANES; ++p) {
+        Cfg c;
+        c.model_id = "delta-wide-planes";
+        c.prefix = "delta-wide-planes";
+        c.tag = "BITPLANE_SLICE";
+        c.klass = "TEACHER_RO";
+        c.plane = p;
+        c.first_bank = p;
+        c.count = c.base_count = 1;
+        c.elems = chans;
+        c.base_row_bytes = wide;
+        Made m;
+        std::string leaf = "/ledger-wide-plane-";
+        leaf += std::string(3 - (int) std::to_string(p).size(), '0');
+        leaf += std::to_string(p) + ".manifest";
+        if (!cut_and_check(plan_text(c, s.root + leaf), s.nvme, m, err)) {
+            check(false, "the wide plane " + std::to_string(p) + " is cut: " + err);
+            all_ok = false;
+            break;
+        }
+        planes.push_back(std::move(m));
+    }
+    const std::size_t plane_row = cut128::delta_round8((chans + 7u) / 8u);
+    check(plane_row == 614400, "one bit over 4,915,200 channels is 614400 bytes, pad included");
+    if (all_ok && planes.size() == (std::size_t) cut128::DELTA_PLANES) {
+        for (std::size_t p = 0; p < planes.size(); ++p) {
+            const Made& m = planes[p];
+            check(m.shape.chans == chans, "plane " + std::to_string(p) + " knows the model's channel count");
+            check(m.shape.row_bytes == plane_row, "and cuts its slice at that width, not a truncated one");
+            check(m.shape.meta_bytes == 0 && m.banks.size() == 1 && m.banks[0].idx.rows.size() == 1,
+                  "one wide row, one bank, and no basis row of its own");
+            check(m.digest == planes[0].digest, "every plane of the wide base folds one digest");
+        }
+        // The bits as the pack reader hands them over, one plane at a time.
+        std::vector<unsigned int> acc(chans, 0);
+        for (std::size_t p = 0; p < planes.size() && all_ok; ++p) {
+            std::vector<unsigned char> rb;
+            if (!row_bytes_of(planes[p].banks[0], planes[p].banks[0].idx.rows[0], rb, err)) {
+                check(false, "the wide plane " + std::to_string(p) + " reads back: " + err);
+                all_ok = false;
+                break;
+            }
+            check(rb.size() == plane_row, "at the width its own row table recorded");
+            cut128::bitplane_apply_row(rb.data(), (int) p, chans, acc.data());
+        }
+        if (all_ok) {
+            std::size_t bad = chans;
+            for (std::size_t ch = 0; ch < chans; ++ch) {
+                long long v = (long long) acc[ch];
+                if (v >= 2147483648ll)
+                    v -= 4294967296ll;
+                if (v != want[ch]) {
+                    bad = ch;
+                    break;
+                }
+            }
+            if (bad != chans)
+                std::printf("  the wide fold stops at channel %zu: byte %zu bit %zu of a slice\n", bad, bad / 8u,
+                            bad % 8u);
+            check(bad == chans, "all 32 wide planes fold back into every channel of the row, negatives included");
+            check(acc[hard_chan] == (unsigned int) (long long) want[hard_chan],
+                  "channel 1642592 comes back as the int32 minimum it was cut from");
+            check(acc[0] == (unsigned int) (long long) want[0], "and so does the first channel of the row");
+            check(acc[chans - 1] == (unsigned int) (long long) want[chans - 1],
+                  "and the last, where a slice cut at a narrower width stops answering");
+        }
+        // The same 32 planes again through the decoder that writes the seat: base plus one plane, one segment, at the
+        // width the seat is.  A width that answers the pack reader but not this one is a graduation that never lands.
+        if (all_ok) {
+            dec::Seg segs[1] = {seg_of(0, chans, wide, "f32")};
+            const dec::Codec codec = f32_codec();
+            std::vector<double> total(chans, 0.0);
+            for (std::size_t p = 0; p < planes.size(); ++p) {
+                book::Reader rd;
+                if (!rd.open(planes[p].banks[0].path, err)) {
+                    check(false, "the wide plane " + std::to_string(p) + " opens for a decoder: " + err);
+                    all_ok = false;
+                    break;
+                }
+                dec::Meta meta;
+                check(dec::load_meta(rd, meta, err) && !meta.present,
+                      "a wide slice asks for no basis, and arrives with none: " + err);
+                std::vector<unsigned char> drow, dst;
+                if (!rd.read_row_raw(planes[p].banks[0].idx.rows[0].row_id, drow, err)) {
+                    check(false, "and hands its own row over raw: " + err);
+                    all_ok = false;
+                    break;
+                }
+                check(drow.size() == plane_row, "the row a decoder sees is the slice, pad and all");
+                dst.assign(wide, 0);
+                if (!dec::decode_row(rd.index(), meta, drow.data(), drow.size(), raw.data(), wide, segs, 1, codec,
+                                     dst.data(), dst.size(), err)) {
+                    check(false, "wide plane " + std::to_string(p) + " rebuilds the row: " + err);
+                    all_ok = false;
+                    break;
+                }
+                const float* gf = (const float*) dst.data();
+                for (std::size_t ch = 0; ch < chans; ++ch) total[ch] += (double) gf[ch];
+            }
+            if (all_ok) {
+                std::size_t bad = chans;
+                for (std::size_t ch = 0; ch < chans; ++ch) {
+                    if (total[ch] != (double) want[ch]) {
+                        bad = ch;
+                        break;
+                    }
+                }
+                check(bad == chans, "and the seat folds to the same 4,915,200 numbers, sign included");
+                check(total[hard_chan] == -2147483648.0,
+                      "channel 1642592 seats a whole weight, not a value no seat can hold");
+                check(total[chans - 1] == 1073741824.0, "and the last channel seats its own bit");
+            }
+        }
+    }
+    close_shelf(s, before);
+}
+
 // A difference of nothing.  2a proved the encoder cuts one; this proves the decoder answers it exactly rather than
 // "close enough after a round trip".  The whole economy of a delta rests here: an asset that changed nothing has to
 // seat the weights it started from, byte for byte, and not a sum that happens to be near them.
@@ -2019,6 +2187,7 @@ int main() {
     case_decode_lowrank(top);
     case_decode_active(top);
     case_decode_bitplanes(top);
+    case_bitplanes_real_width(top);
     case_decode_zero(top);
     case_decode_segs_requant();
     case_decode_refusals(top);

@@ -240,16 +240,55 @@ slice する順にすると、両カードで和が一致しなくなる。
   CRC-64/XZ 一致、`rank=0`・範囲外 `chan_mask_off`・負 `plane_index`・不正 `base_digest`・未完
   `.crdownload`・multi-part 片欠損を明示拒否。BITPLANE は plane 31 が `-2^31` で、面の差分を基底へは
   乗せない（32 面の合計が 2 の補数の差分になることをケースで固定）。
-- **幅の契約（2b で確定した 1 とおり）**: 席が持つ幅は **基底行の幅**である。`engine.cu:2147-2162` は
+- **幅の契約（Gate C 実測後に確定した 1 とおり）**: 席が持つ幅は **基底行の幅**である。`engine.cu:2147-2162` は
   delta 行に対して `seat_bytes = brow->bytes`（基底 `.idx` の行表）を席幅に使い、差分自身の幅は
   `nr.delta_bytes` として **読込専用にもう 1 列**保持する（`ACTIVE_CHAN_DELTA` の自前 72 B や plane 1 面は
-  席の幅にならない）。カード分割は `l2_naturalize.hpp:250` の `row_slices(seat_bytes, …)` の 1 枚で、
-  1 とおりは「カード順に連結した行」である（算術は一致し、行内のバイト順は GGUF 順と別物）。
+  席の幅にならない）。ただし **1 行の中身は「カード順に連結した行」ではない**: 実 bank128 の wide 行は
+  `gate` 512 行 → `up` 512 行 → `down` 行を **3 段すべて FF 全幅で**並べた 2,662,400 B
+  （4,915,200 ch）で、カードの席はその **3 段それぞれを自分の `ff0..ff1` で割ったスライス**である
+  （`l2_naturalize.hpp:331` の `wide_geometry()` と `:444` の `gather_card()`）。
+  2b 初版は `l2_naturalize.hpp:250` の `row_slices(seat_bytes, …)` でカード幅ぶんを先頭から切り、カード 0 の
+  `down` 段が `up` 段の IQ4_XS 領域を IQ4_NL で読む重ね置きをした（総和は一致するため検値では静か）。
+  Gate C の Run 5b で channel 1,642,592 が非有限になり、席を書かない拒否としてsurface化した（5.1 参照）。
 - `quant=` の実地: Gate C 用資産は母艦と同じ **`iq4_xs`**（`logs/tmp/gatec_step1/plans/graduates_step2.txt` の
   4 行すべて）。名前は行の quant 名（`engine.cu:2131-2136`）と席が実際に持つ 2 dtype（`:2249-2258`）の
   両方へ照合されるので、母艦席が持たない型を名乗った差分は stage 前に落ちる。
 - `[High]` 実機裏取り: 上記の幅契約と席順の自己整合は机で証明済みだが、生成一致は Gate C の `det_soft_cmp`
   で裏取って初めて確定する（1.1 の 6 と同じ境界）。
+
+##### 3.2.2 Gate C 実測 FAIL 2 件の根治（2b-fix・同一コミット）
+
+dev 8002 の `--step2` 実測（`logs/tmp/gatec_step1/run/20261221-134316`）で FAIL 3 件が出た。内訳は
+実バグ 2 件と判定の不整合 1 件で、`det_run1_vs_prod`（既知の greedy 1-ULP near-tie）以外は本節の通り直す。
+
+- **真因 1: wide 行のカード分割を重ね置きしていた（`FAIL s2on_no_refusal`）**。Run 5b の
+  `s2on/strata-tp.log` は `gatec-s2-plane-l47r503: the delta leaves channel 1642592 a value no seat can hold`
+  を出し、`BITPLANE_SLICE` だけが 12 行（他 3 種は 13 行）で切れていた。行数差は正常（BITPLANE には
+  meta row が無い）で、壊れていたのは合成側のみ。上書き直後の **3 段契約**（3.2.1 の幅の契約）へ直し、
+  合成後の wide 行から `gather_card()` でカード席を切って載せる。NaN を弾くガード
+  （`delta_decode.hpp:505-510`）は緩めていない。**機上の裏付け**: `bank128_delta_test.cpp` の wide ケースが
+  実チャネル幅（1,642,592 付近を含む 4,915,200 ch）で 3 タグの往復と有限性を通す。
+- **真因 2: 拒否理由が黙り、done 行の内訳が二重計上されていた（`FAIL s2bad_digest` / `s2bad_one_seat` 偽 PASS）**。
+  旧実装は `nr.why` を立てるだけで organ 単位に印字せず、`done` 行は「終身の累計」と「最終 1 pass の結果」を
+  まぜて出していた。Run 5b は `done: 1 of 4 … 3 organ(s) already answered from one`、Run 5c は
+  `0 hold / 2 already answered` と読み、base を差し替えた席の digest 拒否が聚合から消えていた。
+  直した契約は 3 点:
+  1. **organ 毎の終身判定**を持つ（`l2_naturalize.hpp:577-581` の `verdict[]` と `Plan.outcome`（`:615`））。
+     `OUT_SEATED` は書き換えず、`OUT_HELD` / `OUT_NO_ROOM` / `OUT_REFUSED` だけを確定させる。
+  2. **拒否は organ ごとに 1 文、必ず声に出す**（`engine.cu:2374-2400`）。16 件まで実体、残りは
+     `the other %d refused organ(s) say the same and are not repeated`。`base_digest` 不一致は
+     `was learned on a base that folds …`（`engine.cu:2249`）、席が非有限値を拒否するのは
+     `… and its seat stays empty`（`engine.cu:2388-2392`）で、 runner は **両方を含む行**だけを digest 拒否として数える。
+  3. **`done` 行は 4 数**（`engine.cu:2637-2641`）: 実着席 / 既存席で回答 / 席が出ない / **このビルドが拒否**。
+     既存席で回答した organ は `… already answers from the cards' own seats: nothing moves`
+     （`engine.cu:2417-2433`）で 1 席ぶん印字される。ランナーの `nat_done_counts()` は 5 フィールド
+     （held / answered / no room / refused / done 行）で読む。
+- **維持した文言**: `this build seats whole rows` と `waiting on a Step 2 decoder`（`FNX_L2_NAT_DELTA=0` の
+  Run 4 互換）、`armed` 定型、`none of the N organ(s) can be seated by this build`。新規の印字は追加のみ。
+- **席の選び方（Run 5p）**: layer 47 の experts 500..503 のうち 501 / 502 は既存 L1 席が埋めており、
+  差分 4 席がそこへ重なると復号が 1 回も通らない（`OUT_HELD` で即回答）。そこで Run 5p が基底 12 行を
+  `GGUF_ROW` で先に着席させ、**カードが応えなかった行だけ**を `pick_free_seats.py` で選んで差分席へ結び直す
+  （詳細は 5.1）。
 
 ### 3.3 Step 2c: **差分で運ぶ**（OCuLink 差分スワップ）
 
@@ -338,28 +377,37 @@ slice する順にすると、両カードで和が一致しなくなる。
 
 - **資産**: `make_step2_assets.py` が layer 47 の実基底 `gatec-l47-0010.bank128` へ `encode-delta` を走らせ、
   `l4/gatec-s2-{zero,rank1,active,plane}-0000.bank128`（各 128 MiB・`.idx` 付き）と `plans/delta/*.manifest` を書く。
-  台帳は `plans/graduates_step2.txt` の 4 行（expert / row = 500..503、tag は `LOWRANK_DELTA` × 2・
-  `ACTIVE_CHAN_DELTA`・`BITPLANE_SLICE`、`base=${ZB128_NVME}/gatec-l47-0010.bank128`、`quant=iq4_xs`）と、
+  台帳は `plans/graduates_step2.txt` の 4 行（tag は `LOWRANK_DELTA` × 2・`ACTIVE_CHAN_DELTA`・
+  `BITPLANE_SLICE`、`base=${ZB128_NVME}/gatec-l47-0010.bank128`、`quant=iq4_xs`）と、
   1 行目だけ `base` を `gatec-l47-0010.copy.bank128` へ差し替えた `graduates_step2_mismatch.txt`。
+  **row 番号は Run 5p が実機で選ぶ**（下の Run 5p を参照。既定の 504/506/508/510 は候補で、実測時は
+  `--ledger-only --rows <4 行>` へ結び直される）。
   `ZB128_*` は `plans/geometry.json` の `env` から復元する（`load_zb128_env()`）。
 - **Run 5a（`FNX_L2_NAT_DELTA=0`）**: 3 tag すべてが `carries <TAG>` で拒否され、`armed from …` の Step 2 待ち
   カウントが出て、`done: 0 of …`（1 席も書かない）ことを見る。文言は Step 1 のまま（`l2_naturalize.hpp:223`、
   `engine.cu:2093`）。
-- **Run 5b（`=1`）**: `armed` → `done`、`done` 行の 3 数（実着席 / 既存席で回答 / 席が出ない）を実着席 1 席以上で
-  PASS とし、拒否 6 種（`add onto a base` / `was learned on a base that folds` / `holds no row` /
-  `the ledger asked for` / `the ledger says` / `its seat stays empty`）0 行、`det_sanity`、Run 1 との
-  `det_soft_cmp`、Decode tok/s、`VmSwap` 非増、Xid 0 を見る。
-- **Run 5c（mismatch 台帳）**: 差し替えた 1 席だけが `was learned on a base that folds …` で拒否され
-  （`engine.cu:2189-2196`）、`and its seat stays empty` がその 1 席ぶんだけ出て残り 3 席は着くこと。
-- **`[Medium]` Run 5b の解釈注意**: layer 47 の experts 0..448 は既存 L1 席が埋めているため、`done` 行が
-  `held 0 / answered N` になる可能性がある（= 復号が席へ書いていない）。その場合は WARN として区別し、
-  `GATEC_LAYER` で空席側の層へ移して回し直すこと。3 数を読む所は `nat_done_counts()` へ集約した。
+- **Run 5p（空席プロブ・新規）**: 基底銀行 12 行（experts 500..511）を `GGUF_ROW` の `graduates_probe.txt` で
+  起動 → `naturalize` を走らせ、**カードが既に答えていた行を除外**して `pick_free_seats.py` が空席 4 行を選ぶ
+  （`done` 行の `… already answers from the cards' own seats` と席番号を突き合わせる）。選べた行番号で
+  `make_step2_assets.py --ledger-only --rows` をもう 1 度走らせ、差分 4 tag をその空席へ結び直す。
+  空席が 4 行未満なら `probe_free_seats` FAIL（`GATEC_LAYER` で別層へ移して回す）。
+- **Run 5b（`=1`）**: `armed` → `done`、`done` 行の **4 数**が `実着席 = 4 席 / already answered 0 / no room 0 /
+  refused 0`（= Run 5p の空席 4 席すべてへ実着席）であることを PASS とし、拒否 6 種
+  （`add onto a base` / `was learned on a base that folds` / `holds no row` / `the ledger asked for` /
+  `the ledger says` / `its seat stays empty`）0 行、`det_sanity`、Run 1 との `det_soft_cmp`、Decode tok/s、
+  `VmSwap` 非増、Xid 0 を見る。1 席でも `already answered` が混ざれば FAIL（復号が通っていない証拠）。
+- **Run 5c（mismatch 台帳）**: 差し替えた 1 席だけが `was learned on a base that folds …`（`engine.cu:2249`）で
+  拒否され、**`and its seat stays empty` を含む行がちょうど 1 行**（`dig_refusal_counts()` が数える）、
+  `done` 行が `実着席 3 / refused 1 / already answered 0` であること。**「拒否行が 1 行ある」だけでは PASS にしない**
+  （NaN 等の他拒否を digest 拒否と誤認する偽陽性が実際に出た）。
 - **stage / 出荷**: 実測バイナリは `logs/tmp/gatec_step1/stage_strata`（`build_sm75/src/split/strata-split-2` への
   symlink）で、`--step2` の期待 MD5 既定は 2b ビルド、Step 1 既定は昇格ビルド（`STAGE_MD5_ENV` で上書き）。
   出荷 `out/Strata/engine/strata-split-2-sm75` は非接触のまま。
 - **机上の実測（GPU 非接触）**: `--step2 --dry-run` は `PASS 24 / WARN 0 / FAIL 0`、Step 1 の `--dry-run` は
-  `PASS 14 / WARN 1 / FAIL 0` で据わりのまま。`logs/tmp/gatec_step1/mock/mock_check.sh` は 10 関数を `set -u` で
-  実呼びし、未定義変数 0 件・判定向き 23 件一致（`nat_done_counts` の 5 ケースは engine の実文言そのまま）。
+  `PASS 14 / WARN 1 / FAIL 0`。`logs/tmp/gatec_step1/mock/mock_check.sh` は 11 関数（`dig_refusal_counts` を追加）を
+  `set -u` で実呼びし、未定義変数 0 件・判定向き 28 件一致。`nat_done_counts` は engine の実文言 7 ケース
+  （`refused by this build` あり / Step 1 の旧文言 / 拒否 1 の Run 5c 形 / done 行なし）で、`dig_refusal_counts` は
+  **digest 拒否だけ / NaN 拒否だけ（偽陽性の再現）/ 両方混在 / 拒否なし**の 4 ケースで区別を検証する。
 
 ## 6. 未確定・要実測
 

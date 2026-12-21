@@ -18,8 +18,9 @@
 //      so an organ seated on one card and not the other is a wrong answer, not a faster one -- the same reason the
 //      refill below it pairs its cards (engine.cu:1568-1573: "the pair waits for its other card"). A plan is
 //      therefore all-or-nothing per organ, and a card that cannot seat it stops the organ rather than half-seating
-//      it.  row_slices() states the split itself -- a ledger's row is the cards' slices joined in card order, and a
-//      row that is not that sum is refused with both numbers named rather than fitted to one card.
+//      it.  row_slices() states the width of that split, and wide_geometry() / gather_card() state where each card's
+//      bytes sit inside the row: a ledger's row is the model's own wide row, and a row whose bytes are not the sum
+//      of what the cards hold is refused with both numbers named rather than fitted to one card.
 //
 // A seat write is a weight write under a running CUDA graph, and Xid 13 is what the engine calls it when the graph
 // was still reading. The pass is allowed at one boundary and one only -- the cards' streams synced, no graph in
@@ -231,17 +232,21 @@ inline std::string delta_refusal(const Organ& o) {
 //
 // A `.bank128` row is a whole expert -- the graduation wrote it as one payload, with one check value -- and a card's
 // seat holds one card's slice of it.  TP=2 answers a MoE layer by summing the two slices, so the row and the seats
-// are the same bytes seen at two widths, and there is exactly one way to see them: the row is the cards' slices
-// joined end to end, in card order (engine.cu's own seating does that, one card's gate|up and down into one slot at
-// a time, and mark_l1_owned's split is the same expert on every card).  Anything else is a mismatch the engine has
-// to refuse rather than guess at: half a row seated as a whole one answers that layer wrong, and a silent wrong
-// answer under a CUDA graph is the expensive kind.
+// are the same bytes seen at two widths -- but not laid out in card order.  The row a bank holds is the row
+// expert_fill.hpp's row_geometry() and fill_row() cut out of the model, because a bank is cut from the file and not
+// from a card: the full gate rows, then the full up rows, then the down matrix's rows at the full FF width.  A
+// card's seat is the same expert at the card's own FF slice: its gate rows, its up rows, and its own whole
+// 32-value blocks of every down row.  When the slices tile the FF width the two views hold the same number of
+// bytes -- which is exactly why an arithmetic sum agrees while the bytes underneath it sit somewhere else, and a
+// seat written from somewhere else answers the layer with weights read in a block format they were not written in.
+// That is the silent kind of wrong, and under a CUDA graph it is also the expensive kind.
 //
-// So this is arithmetic and nothing else.  `row_bytes` is what the index says the row is (bank128::Row::bytes),
-// `card_bytes[c]` is what card c's seat holds for that layer -- its own `gu_e_stride` plus its own
-// `down_e_stride`, the two a slot is written with -- and the answer is where inside the row each card's slice
-// begins.  A row that is not the sum of the slices is refused with both numbers named, because the operator who has
-// to read the log is the one who knows which of the two is wrong.
+// So two questions get two answers, both arithmetic and nothing else.  `row_slices` answers whether the row and the
+// seats agree in size at all: `row_bytes` is what the index says the row is (bank128::Row::bytes), `card_bytes[c]`
+// is what card c's seat holds for that layer -- its own `gu_e_stride` plus its own `down_e_stride`, the two a slot
+// is written with -- and a disagreement is refused with both numbers named, because the operator who has to read the
+// log is the one who knows which of the two is wrong.  `wide_geometry` and `gather_card` below answer where a card's
+// bytes live inside the row, and they are the ones engine.cu seats from.
 struct Slice {
     std::size_t off = 0;     // where this card's slice begins inside the row
     std::size_t bytes = 0;   // and how many bytes it is
@@ -280,6 +285,206 @@ inline bool row_slices(std::size_t row_bytes, const std::size_t* card_bytes, int
         out[c].bytes = card_bytes[c];
         at += card_bytes[c];
     }
+    return true;
+}
+
+// ------------------------------------------------------------------ where a card's bytes actually sit
+//
+// The row a bank holds, in the order the bytes come out of it:
+//
+//     gate rows [0, ffn) at the model's input width | up rows [0, ffn) | down row j = ffn values, for every j
+//
+// and card c's seat, in the order a slot is written (`gu_e_stride` at the slot's start, `down_e_stride` at its
+// `dn_off`):
+//
+//     gate rows [ff0, ff1) | up rows [ff0, ff1) | down row j = the 32-value blocks [ff0/32, ff1/32)
+//
+// Nothing here guesses a shape: every number is one the cards themselves report, and the checks below are the ones
+// expert_fill.hpp already makes when it cuts a row out of a model (`row_geometry`, which refuses a slice that is
+// not whole 32-value blocks and demands the same type and shape behind gate and up).  A card set that does not tile
+// the FF width -- a gap, an overlap, a card that disagrees with its sibling about the layer, or a seat whose halves
+// are not its own slice -- is refused with both numbers named rather than seated, because a seat built on a guess
+// here is a wrong answer that nobody can see from the outside.
+struct CardGeo {
+    int ff0 = 0, ff1 = 0;             // this card's half-open slice of the FF width, in values
+    std::size_t gu_row_bytes = 0;     // one gate row, and one up row, at the model's input width
+    std::size_t gu_n_in = 0;          // values in one of those rows
+    std::size_t dn_n_out = 0;         // down's rows: the model's width, which every card holds whole
+    std::size_t dn_type_bytes = 0;    // one whole 32-value block of a down row
+    std::size_t gu_stride = 0;        // what this card's seat holds for gate|up
+    std::size_t dn_stride = 0;        // ... and for down
+};
+
+struct WideGeo {
+    std::vector<CardGeo> cards;
+    int ffn = 0;                      // the FF width the row was cut at
+    std::size_t gu_row_bytes = 0, gu_n_in = 0, dn_n_out = 0, dn_type_bytes = 0;
+    std::size_t gu_bytes = 0;         // gate and up laid end to end: 2 * ffn * gu_row_bytes
+    std::size_t dn_row_bytes = 0;     // one down row at the full FF width
+    std::size_t dn_bytes = 0;
+    std::size_t bytes = 0;            // the row a bank holds, and a delta is measured over
+    std::size_t chans = 0;            // ... as this many numbers
+};
+
+// The row and the seats, from the cards the engine is holding.  On a refusal `out` is the empty geometry it started
+// with, and `err` names both figures so the log says which side of the pair is the odd one.
+inline bool wide_geometry(const CardGeo* cards, int n_cards, WideGeo& out, std::string& err) {
+    out = WideGeo{};
+    if (n_cards <= 0) {
+        err = "a row was asked to divide between " + std::to_string(n_cards) + " cards";
+        return false;
+    }
+    if (!cards) {
+        err = "the FF slices of " + std::to_string(n_cards) + " cards were not given";
+        return false;
+    }
+    out.cards.assign(cards, cards + (size_t) n_cards);
+    for (int c = 0; c < n_cards; ++c) {
+        const CardGeo& g = out.cards[(size_t) c];
+        if (g.ff1 <= g.ff0) {
+            err = "card " + std::to_string(c) + " holds FF rows [" + std::to_string(g.ff0) + ", " +
+                  std::to_string(g.ff1) + "): a card that answers a layer holds some of them";
+            return false;
+        }
+        if (g.ff0 % 32 || g.ff1 % 32) {
+            err = "card " + std::to_string(c) + "'s FF slice [" + std::to_string(g.ff0) + ", " +
+                  std::to_string(g.ff1) + ") is not whole 32-value blocks, which is the only width a down row cuts at";
+            return false;
+        }
+        if (!g.gu_row_bytes || !g.gu_n_in || !g.dn_n_out || !g.dn_type_bytes) {
+            err = "card " + std::to_string(c) + " describes the layer as " + std::to_string(g.gu_row_bytes) +
+                  " bytes a gate row, " + std::to_string(g.gu_n_in) + " values in one, " + std::to_string(g.dn_n_out) +
+                  " down rows and " + std::to_string(g.dn_type_bytes) + " bytes a 32-value block";
+            return false;
+        }
+        if (c > 0) {
+            const CardGeo& a = out.cards[0];
+            if (g.gu_row_bytes != a.gu_row_bytes || g.gu_n_in != a.gu_n_in || g.dn_n_out != a.dn_n_out ||
+                g.dn_type_bytes != a.dn_type_bytes) {
+                err = "card 0 and card " + std::to_string(c) + " are not the same layer: " +
+                      std::to_string(a.gu_row_bytes) + " bytes a gate row of " + std::to_string(a.gu_n_in) +
+                      " values, " + std::to_string(a.dn_n_out) + " down rows of " + std::to_string(a.dn_type_bytes) +
+                      " bytes a block against " + std::to_string(g.gu_row_bytes) + ", " + std::to_string(g.gu_n_in) +
+                      ", " + std::to_string(g.dn_n_out) + " and " + std::to_string(g.dn_type_bytes);
+                return false;
+            }
+        }
+        // The seat's two halves have to be this card's slice and nothing else: the copies are made at those widths,
+        // so a seat that is the slice plus padding, or the slice of another card, moves bytes without saying so.
+        const std::size_t half = (std::size_t) (g.ff1 - g.ff0) * g.gu_row_bytes;
+        if (g.gu_stride != 2 * half) {
+            err = "card " + std::to_string(c) + " seats gate|up as " + std::to_string(g.gu_stride) +
+                  " bytes and its FF slice [" + std::to_string(g.ff0) + ", " + std::to_string(g.ff1) + ") is " +
+                  std::to_string(2 * half) + ": two matrices of " + std::to_string(half) +
+                  " bytes each, gate's rows and then up's";
+            return false;
+        }
+        const std::size_t rb_dn = ((std::size_t) (g.ff1 - g.ff0) / 32) * g.dn_type_bytes;
+        if (g.dn_stride != g.dn_n_out * rb_dn) {
+            err = "card " + std::to_string(c) + " seats down as " + std::to_string(g.dn_stride) + " bytes and its FF "
+                  "slice cuts " + std::to_string(g.dn_n_out) + " rows of " + std::to_string(rb_dn);
+            return false;
+        }
+    }
+    // ---- the slices have to cover [0, ffn) exactly once. Sorted by where each one starts, the first starts at 0,
+    // every next one starts where the one before it ended, and the last ends at ffn. A gap means a range of FF rows
+    // nobody seats, and both cards around it are named, because "which card was supposed to hold row 320" is the
+    // question the operator has to answer.
+    std::vector<int> ord;
+    ord.reserve((size_t) n_cards);
+    for (int c = 0; c < n_cards; ++c) ord.push_back(c);
+    for (size_t i = 1; i < ord.size(); ++i) {
+        const int key = ord[i];
+        const int key_ff0 = out.cards[(size_t) key].ff0;
+        size_t j = i;
+        while (j > 0 && out.cards[(size_t) ord[j - 1]].ff0 > key_ff0) {
+            ord[j] = ord[j - 1];
+            --j;
+        }
+        ord[j] = key;
+    }
+    // (a straight insertion sort over at most a handful of cards: no <algorithm>, and no order that depends on a
+    // hash or a thread, which is what a restart has to be able to reproduce)
+    if (out.cards[(size_t) ord[0]].ff0 != 0) {
+        err = "no card holds FF row 0: the lowest slice starts at " + std::to_string(out.cards[(size_t) ord[0]].ff0);
+        return false;
+    }
+    for (size_t i = 1; i < ord.size(); ++i) {
+        const CardGeo& prev = out.cards[(size_t) ord[i - 1]];
+        const CardGeo& now = out.cards[(size_t) ord[i]];
+        if (now.ff0 != prev.ff1) {
+            err = "FF row " + std::to_string(prev.ff1) + " belongs to no card: card " + std::to_string(ord[i - 1]) +
+                  " ends its slice there and card " + std::to_string(ord[i]) + " starts its own at " +
+                  std::to_string(now.ff0);
+            return false;
+        }
+    }
+    const CardGeo& last = out.cards[(size_t) ord[ord.size() - 1]];
+    out.ffn = last.ff1;
+    out.gu_row_bytes = out.cards[(size_t) ord[0]].gu_row_bytes;
+    out.gu_n_in = out.cards[(size_t) ord[0]].gu_n_in;
+    out.dn_n_out = out.cards[(size_t) ord[0]].dn_n_out;
+    out.dn_type_bytes = out.cards[(size_t) ord[0]].dn_type_bytes;
+    out.gu_bytes = 2 * (size_t) out.ffn * out.gu_row_bytes;
+    out.dn_row_bytes = ((size_t) out.ffn / 32) * out.dn_type_bytes;
+    out.dn_bytes = out.dn_n_out * out.dn_row_bytes;
+    out.bytes = out.gu_bytes + out.dn_bytes;
+    out.chans = 2 * (size_t) out.ffn * out.gu_n_in + out.dn_n_out * (size_t) out.ffn;
+    if (!out.bytes || !out.chans) {
+        err = "FF rows [0, " + std::to_string(out.ffn) + ") leave a row of " + std::to_string(out.bytes) +
+              " bytes and " + std::to_string(out.chans) + " numbers";
+        return false;
+    }
+    return true;
+}
+
+// The row a bank holds, and one card's seat, in `dst`.  `wide` has to be exactly the row the geometry describes, and
+// `dst` at least what this card's seat holds; both are refused with the numbers named rather than trimmed.  The
+// gate|up half is two memcpys and the down half one per output row, so a 2.5 MB seat is gathered in the time it
+// takes to copy it, and nothing is expanded a second time (design 1.2's no-bulk-expansion rule).
+inline bool gather_card(const WideGeo& g, int card, const unsigned char* wide, std::size_t wide_bytes,
+                        unsigned char* dst, std::size_t dst_bytes, std::string& err) {
+    const int n = (int) g.cards.size();
+    if (g.bytes == 0 || n == 0) {
+        err = "a row was gathered before its geometry was agreed";
+        return false;
+    }
+    if (card < 0 || card >= n) {
+        err = "card " + std::to_string(card) + " was asked for a slice of a row held by " + std::to_string(n) +
+              " card(s)";
+        return false;
+    }
+    if (!wide) {
+        err = "the wide row card " + std::to_string(card) + " was asked to gather is not there";
+        return false;
+    }
+    if (!dst) {
+        err = "card " + std::to_string(card) + "'s seat was asked for with nowhere to write it";
+        return false;
+    }
+    if (wide_bytes != g.bytes) {
+        err = std::to_string(wide_bytes) + " bytes were handed over for a row of " + std::to_string(g.bytes) +
+              ": a card gathers a row, not part of one";
+        return false;
+    }
+    const CardGeo& c = g.cards[(size_t) card];
+    const std::size_t need = c.gu_stride + c.dn_stride;
+    if (dst_bytes < need) {
+        err = "card " + std::to_string(card) + "'s seat holds " + std::to_string(dst_bytes) +
+              " bytes and its slice needs " + std::to_string(need);
+        return false;
+    }
+    const std::size_t half = (std::size_t) (c.ff1 - c.ff0) * c.gu_row_bytes;
+    const std::size_t gu_from = (std::size_t) c.ff0 * c.gu_row_bytes;
+    const std::size_t up_at = g.gu_bytes / 2;   // up's rows begin where gate's end
+    std::memcpy(dst, wide + gu_from, half);
+    std::memcpy(dst + half, wide + up_at + gu_from, half);
+    const std::size_t rb_dn = ((std::size_t) (c.ff1 - c.ff0) / 32) * c.dn_type_bytes;
+    const std::size_t blk_from = ((std::size_t) c.ff0 / 32) * c.dn_type_bytes;
+    const unsigned char* src = wide + g.gu_bytes + blk_from;
+    unsigned char* out = dst + c.gu_stride;
+    for (std::size_t j = 0; j < g.dn_n_out; ++j)
+        std::memcpy(out + j * rb_dn, src + j * g.dn_row_bytes, rb_dn);
     return true;
 }
 
@@ -365,6 +570,17 @@ struct Seats {
     const double* score = nullptr;
 };
 
+// What became of one organ.  A plan is asked about a slice of the ledger at a time (the quota, and the organs the
+// cards' own seats have not answered yet), so the only way a run can say at the end what happened to every line the
+// operator wrote is to remember these codes per organ and add them up once.  They are codes, not a counter: an
+// organ seated in one pass stays seated, and an organ that was only free because its turn had not come is not the
+// same as an organ no card can hold.
+inline constexpr int OUT_NONE = 0;      // this plan was not asked about it
+inline constexpr int OUT_SEATED = 1;    // every card holds it, or has a seat reserved for it in this plan
+inline constexpr int OUT_HELD = 2;      // every card already seated it before the plan: nothing to move
+inline constexpr int OUT_NO_ROOM = 3;   // a card cannot hold it at all: no seat anywhere
+inline constexpr int OUT_REFUSED = 4;   // the record does not describe this model
+
 // One card's part of seating one organ: the pool and seat it takes, and who was sitting there. A victim of EMPTY
 // means the seat was free, and `victim_slot` is that expert's old slot number (EMPTY for a free seat), which is
 // exactly what an undo has to put back.
@@ -393,6 +609,11 @@ struct Plan {
     int cut = 0;            // organs the quota would not let through
     int refused = 0;        // records that do not describe this model
     std::string why;        // the first refusal's reason, so one bad line says what it got wrong
+    // One OUT_ code per organ, in the caller's own order.  `held` and `no_room` above answer for the organs this
+    // plan was handed, and a plan is asked for a slice of the ledger at a time; the engine's closing line answers
+    // for the whole ledger, so it keeps its own tally of these codes rather than printing one pass as if it were
+    // the whole run.  Organs the quota cut stay OUT_NONE: no card was asked about them, so nothing was decided.
+    std::vector<int> outcome;
 };
 
 // A seat this plan has already handed over, remembered while the caller's mirrors still say otherwise. Small
@@ -463,6 +684,7 @@ inline Move pick_seat(const Seats& cards, const Organ& o, int card, int pool, co
 // The plan, in the record list's own order and no other.
 inline Plan plan(const std::vector<Organ>& organs, const Seats& cards, int quota_ask) {
     Plan p;
+    p.outcome.assign(organs.size(), OUT_NONE);
     if (cards.n_cards <= 0 || cards.n_layers <= 0 || cards.n_experts <= 0 || !cards.pool_of || !cards.slot_of)
         return p;
     const int limit = clamp_quota(quota_ask);
@@ -476,6 +698,7 @@ inline Plan plan(const std::vector<Organ>& organs, const Seats& cards, int quota
         if ((int) p.actions.size() >= limit) { ++p.cut; continue; }
         if (o.layer >= cards.n_layers || o.expert >= cards.n_experts) {
             ++p.refused;
+            p.outcome[k] = OUT_REFUSED;
             if (p.why.empty())
                 p.why = "record " + std::to_string(k) + " is layer " + std::to_string(o.layer) + ", expert " +
                         std::to_string(o.expert) + " of a " + std::to_string(cards.n_layers) + " x " +
@@ -499,14 +722,23 @@ inline Plan plan(const std::vector<Organ>& organs, const Seats& cards, int quota
             a.card[c] = mv;
             a.cards_used = a.cards_used > c + 1 ? a.cards_used : c + 1;
         }
-        if (!all) { ++p.no_room; continue; }        // one card short is no seat at all: seat it nowhere
-        if (every_card_holds) { ++p.held; continue; }
+        if (!all) {                                 // one card short is no seat at all: seat it nowhere
+            ++p.no_room;
+            p.outcome[k] = OUT_NO_ROOM;
+            continue;
+        }
+        if (every_card_holds) {                     // the cards gave this answer before the ledger was read
+            ++p.held;
+            p.outcome[k] = OUT_HELD;
+            continue;
+        }
         for (int c = 0; c < cards.n_cards; ++c) {
             if (!a.card[c].taken) continue;
             taken.push_back({seat_key(c, a.card[c].pool, a.card[c].seat), RESERVED});
         }
         p.actions.push_back(a);
         ++p.seated;
+        p.outcome[k] = OUT_SEATED;
     }
     return p;
 }
