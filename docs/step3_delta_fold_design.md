@@ -154,7 +154,7 @@ fold した行は、**pass ごとに slot へ入れるコピーそのものが�
 
 ### 2.3 上限規律（tier を食い潰さない）
 
-- `FNX_PF_DELTA_FOLD_MIB` は **予約総枠**。`fold_setup()`（`l2_pf.cu:1023-1058`）は
+- `FNX_PF_DELTA_FOLD_MIB` は **予約総枠**。`fold_setup()`（`l2_pf.cu:1023-1062`）は
   その半分の store（基底用）と半分の basis（bank ベクトル用）を確保し、確保に失敗したら
   **折半しながら** retries し、それでも無ければ fold だけ off にして run はそのまま続ける。
 - 既定 128 → store 64 MiB（layer 47 の基底 **約 25 行**）＋ basis 64 MiB（**rank <= 3**）。
@@ -164,7 +164,10 @@ fold した行は、**pass ごとに slot へ入れるコピーそのものが�
   `cudaMalloc` は `fold_setup` の 4 個（store / basis / tabs / bad）だけで、
   `FNX_PF_DELTA_FOLD=0` では **1 回も呼ばれない**（`l2_pf.cu:807` の gate の内側）。
 - 実行順序は既存の `s.sc → s.s5` を維持し、fold の launch は **GEMM と同じ `s.s5` lane** へ
-  相乗りする（`l2_pf.cu:1959` / `:1962`）。新しい列を作らないので、CUDA Graph も壊れない。
+  相乗りする（`l2_pf.cu:1963` / `:1966`）。新しい列を作らないので、CUDA Graph も壊れない。
+- host 側で増えるのは **fold 台帳の 3.0 MiB だけ**（`Entry` 128 バイト × `NL*NEXP` = 24,576 行、
+  `delta_fold.hpp:352` / `:464`）。通常の heap であり pinned でも mlock でもない（Gate C の
+  `VmRSS` / `smaps_rollup` で確認できる）。`FNX_PF_DELTA_FOLD=0` では **この 3.0 MiB も確保しない**。
 
 ### 2.4 タグ別の成立
 
@@ -232,7 +235,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
      「席を埋める → 静止境界で帰化 → その後に最初の prefill」の順なので、`fold_setup()` を
      待っていたでは遅い（9.4）。
   2. `fold_setup()`（`l2_pf.cu:1060`）— デバイス側の同形テーブル（`fold_tabs` / `fold_res`）と
-     同じ末尾で確保し、`fold_plan()` が読む host 台帳を空のままにしない。
+     同じ末尾で host 台帳を確保し、`fold_plan()` が読む台帳を空のままにしない。
   同じ `n` での再確保は no-op（`reset_rows`（`:438`）が size 一致で何もしない）なので 2 手は互いの
   記入を消さない。`on()` でないときは **1 バイトも確保しない**。`note_row()` 側は範囲外行を
   **伸ばして受理せず**拒否する（呼び手がモデルを誤って説明した事実を隠さない）。
