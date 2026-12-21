@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -582,6 +583,187 @@ inline bool mark_unusable(int row, Why why) {
     if (!e.present) return false;
     e.usable = false;
     e.why = why;
+    return true;
+}
+
+
+// ------------------------------------------------------------------ rows that stream in two pieces (Step 3b-1)
+//
+// A graduation says "this organ, from now on, is its base plus a difference", and engine.cu writes the fold entry
+// beside the seat it filled. A streamed row has no seat to be written beside: a prompt pass asks for it out of the
+// tier, and the only party that knows the row is coming is an asset. FNX_PF_DELTA_FOLD_SRC names that asset - one
+// line per row that may travel as a base plus a difference *without* anybody seating it in L1.
+//
+// The grammar is graduates.txt on purpose (l2_naturalize.hpp:139-150): the same key names, an unknown key refused
+// the same way, a comment line led by '#'. What is not the same is what happens next. Nothing here picks a seat,
+// copies a weight, or touches an L1 slot; the ledger only tells a plan which rows it may answer in two pieces, and
+// fold_plan() (l2_pf.cu:1086) is still the party that decides, per pass, whether the bytes in front of it really are
+// the base this difference was measured against.
+//
+// A pointer into the environment, held in a static the way l2_naturalize.hpp:525 holds one -- and it has to stay a
+// pointer.  A function-local *std::string* here would be a static with a destructor, and registering that destructor
+// takes its address; because the standard library declares basic_string as an extern template, the address is an
+// undefined symbol, and the first archive on the link line that happens to define it is
+// libstrata_kernels.a(router_top10.cu.o).  One std::string, three router kernels and one cubin later, the image this
+// build ships had grown a TU it never launches (Gate B's added-symbol ledger caught it: ELF sm_75 34 -> 35).
+inline const char* src_path() {
+    static const char* p = std::getenv("FNX_PF_DELTA_FOLD_SRC");
+    return p ? p : "";
+}
+
+// The ledger is only looked at with the fold on: FNX_PF_DELTA_FOLD=0 must not open a file, size a row, or say a
+// word (design 4).
+inline bool src_on() { return on() && src_path()[0] != '\0'; }
+
+// One line of that ledger. `bank` is the difference, `base` is the row it adds itself onto, and both are refs a
+// bank128 reader resolves the way graduates.txt's are resolved - an asset that names a moved file says so at the
+// boundary rather than folding onto different bytes.
+struct SrcRow {
+    long long line = 0;
+    int layer = -1;
+    int expert = -1;
+    long long row_id = -1;
+    std::string bank;     // the delta bank: its rows are the coefficients, its meta row is the basis
+    std::string base;     // the base bank the difference was measured over
+    std::string quant;    // optional: the form the base row has to be in, compared and never interpreted
+    std::string digest;   // optional: the 16 hex characters the base's own row table has to fold to
+    std::string tag;      // LOWRANK_DELTA today; the other two names are refused with the step that folds them
+};
+
+// One line, refused with what it got wrong. The bounds (nl, nexp) come from the caller because a row number the
+// model does not have is the one mistake a plan cannot recover from by itself: it would ask for a slot that was
+// never sized (the failure run/20261222-022247 recorded as "row 24564 is outside a ledger of 0 rows").
+inline bool parse_src_line(const std::string& text, long long ln, int nl, int nexp, SrcRow& out, std::string& err) {
+    out = SrcRow{};
+    out.line = ln;
+    bool has_layer = false, has_expert = false, bad = false;
+    const std::string at = "fold source line " + std::to_string(ln);
+    size_t p = 0;
+    while (p < text.size()) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r')) ++p;
+        if (p >= text.size()) break;
+        size_t sp = text.find_first_of(" \t\r", p);
+        const std::string kv = (sp == std::string::npos) ? text.substr(p) : text.substr(p, sp - p);
+        p = (sp == std::string::npos) ? text.size() : sp + 1;
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) {
+            err = at + " is not a key=value pair: " + kv;
+            bad = true;
+            break;
+        }
+        const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+        if (k == "layer") {
+            out.layer = std::atoi(v.c_str());
+            has_layer = true;
+        } else if (k == "expert") {
+            out.expert = std::atoi(v.c_str());
+            has_expert = true;
+        } else if (k == "row") {
+            out.row_id = std::atoll(v.c_str());
+        } else if (k == "bank") {
+            out.bank = v;
+        } else if (k == "base") {
+            out.base = v;
+        } else if (k == "quant") {
+            out.quant = v;
+        } else if (k == "digest") {
+            out.digest = v;
+        } else if (k == "tag") {
+            if (!bank128::tag_known(bank128::tag_from_name(v))) {
+                err = at + " names a format_tag " +
+                      (bank128::tag_reserved_name(v) ? "the bank128 dictionary has only reserved a slot for: "
+                                                     : "outside the bank128 dictionary: ") +
+                      v;
+                bad = true;
+                break;
+            }
+            out.tag = v;
+        } else {
+            err = at + " names a key this engine does not know: " + k;
+            bad = true;
+            break;
+        }
+    }
+    if (bad) return false;
+    if (!has_layer || !has_expert) {
+        err = at + " names no layer and expert";
+        return false;
+    }
+    if (out.layer < 0 || out.layer >= nl || out.expert < 0 || out.expert >= nexp) {
+        err = at + " is layer " + std::to_string(out.layer) + ", expert " + std::to_string(out.expert) +
+              " of a " + std::to_string(nl) + " x " + std::to_string(nexp) + " model";
+        return false;
+    }
+    if (out.row_id < 0) {
+        err = at + " names a bank but no row of it";
+        return false;
+    }
+    if (out.bank.empty()) {
+        err = at + " names no bank=: the coefficients and the basis vectors live in a difference bank, not here";
+        return false;
+    }
+    if (out.base.empty()) {
+        err = at + " names no base=: a difference with no base named is a difference that cannot be checked against"
+                   " the bytes a tier is already holding";
+        return false;
+    }
+    if (out.digest.size() && !digest_hex_ok(out.digest.c_str())) {
+        err = at + " gives digest=" + out.digest + ", which is not the 16 hex characters a base is named by";
+        return false;
+    }
+    // Step 3b-1 adds coefficients. An ACTIVE_CHAN_DELTA names channels and a BITPLANE_SLICE names bits, and neither
+    // has a number to multiply a basis vector by - which is exactly the sentence fold_plan() answers with, before
+    // this ledger ever reaches it (Why::Tag, and Step 3b-2's work).
+    if (out.tag != bank128::tag_name(bank128::TagLowrankDelta)) {
+        err = at + " arrives as " + (out.tag.empty() ? "no format_tag" : out.tag) +
+              ", and this build adds only LOWRANK_DELTA onto a streamed row: the other differences have no"
+              " coefficients to multiply a basis by";
+        return false;
+    }
+    return true;
+}
+
+// The whole ledger. A line that is blank or led by '#' is not a row; every other line has to parse, because an
+// asset with a typo in the middle of it is an asset that quietly stopped folding the rows behind the typo.
+inline bool load_src(const std::string& path, int nl, int nexp, std::vector<SrcRow>& out, std::string& err) {
+    out.clear();
+    if (path.empty()) {
+        err = "no fold source ledger was named";
+        return false;
+    }
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = path + ": no fold source ledger is there to read";
+        return false;
+    }
+    std::string text;
+    char buf[65536];
+    size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, got);
+    std::fclose(f);
+    long long ln = 0;
+    size_t p = 0;
+    while (p <= text.size()) {
+        size_t nlpos = (p < text.size()) ? text.find('\n', p) : std::string::npos;
+        const bool last = (nlpos == std::string::npos);
+        std::string line = last ? text.substr(p) : text.substr(p, nlpos - p);
+        p = last ? text.size() + 1 : nlpos + 1;
+        ++ln;
+        size_t q = 0;
+        while (q < line.size() && (line[q] == ' ' || line[q] == '\t' || line[q] == '\r')) ++q;
+        if (q >= line.size() || line[q] == '#') {
+            if (last) break;
+            continue;
+        }
+        SrcRow sr;
+        if (!parse_src_line(line, ln, nl, nexp, sr, err)) {
+            err = path + ": " + err;
+            out.clear();
+            return false;
+        }
+        out.push_back(std::move(sr));
+        if (last) break;
+    }
     return true;
 }
 

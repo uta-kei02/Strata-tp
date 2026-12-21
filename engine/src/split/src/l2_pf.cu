@@ -14,6 +14,7 @@
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
 #include "delta_apply.hpp"   // FNX_PF_DELTA_FOLD: the band a difference is added onto, and the launch that adds it
 #include "delta_fold.hpp"   // ... with the ledger of which rows are differences, and where each one's channels are
+#include "delta_decode.hpp"   // ... and how wide one difference row is, which is what travels in place of the row itself
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -1085,6 +1086,13 @@ void fold_readback(S& s) {
 // what it cost before and the slot layout of a pass cannot drift.
 void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
     const size_t nrow = (size_t) NL * NEXP;
+    // What folded on the pass before this one, remembered before the table is wiped. A row that folded and no
+    // longer does -- marked not-a-number, or pushed out of the store by a row that needed the room first -- has to
+    // give the swap ledger's two lines back, or the figures keep discounting bytes that are travelling again
+    // (delta_fold.hpp:577 mark_unusable, and l2_evac_book.hpp's clear, which is generation-free for exactly this).
+    std::vector<unsigned char> folded_before;
+    folded_before.assign(s.fold_res.begin(), s.fold_res.end());
+    folded_before.resize(nrow, 0);
     std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
     std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);
     std::fill(s.fold_tabs_host.begin(), s.fold_tabs_host.end(), DeltaTab{});
@@ -1213,6 +1221,17 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
                     bk.bytes = en.row_bytes;
                     bk.crc64 = en.base_crc;
                     (void) lg.note_held((int) i, gen, bk);
+                    // Step 3b-1: and what this row is made of, written by the same party that put the base here.
+                    // Without this second line the swap ledger still holds a *whole* row for a row whose copies were
+                    // just skipped (l2_pf.cu:1594) and whose file span the read-ahead is about to leave alone
+                    // (l2_banks.cu:1177), and the two figures it prints -- the MiB that travel, the MiB a pass with
+                    // no fold would have moved -- would answer a question nobody asked. The payload is the
+                    // difference bank's own row: rank floats, which is what has to come out of the asset. The base
+                    // does not travel at all, because it is already sitting in the tier's own store.
+                    const unsigned long long pbytes =
+                        fnx::delta::delta_row_bytes(fnx::bank128::TagLowrankDelta, en.rank, (std::size_t) en.chans, 0);
+                    (void) lg.note_delta((int) i, gen, fnx::bank128::tag_name(fnx::bank128::TagLowrankDelta), bk,
+                                         nullptr, pbytes, en.row_bytes, 0, en.row_bytes);
                     s.fold_hgen[i] = gen;
                 }
             }
@@ -1228,6 +1247,18 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
             for (int j = 0; j < en.rank && j < DA_RANK_MAX; ++j) tab.coef[j] = en.coef[j];
         }
     }
+    // A row that folded last pass and does not this one: both ledger lines go, and the row answers Whole from here
+    // on -- which is also what its slot piece and the read-ahead go back to, since both ask fold_res on this pass.
+    // The two lines are given back with the generation this pass wrote them at, so a newer line somebody else wrote
+    // for the same row -- a graduation seated in the meantime, engine.cu:2652 -- survives a plan that no longer
+    // streams the row at all. Generation-free here would be a plan erasing a seat's answer.
+    if (lg.rows() == NL * NEXP)
+        for (size_t i = 0; i < nrow; ++i)
+            if (folded_before[i] && !s.fold_res[i] && s.fold_hgen[i]) {
+                (void) lg.clear_delta((int) i, s.fold_hgen[i]);
+                (void) lg.clear_held((int) i, s.fold_hgen[i]);
+                s.fold_hgen[i] = 0;
+            }
     if (cudaMemcpy(s.fold_tabs, s.fold_tabs_host.data(), nrow * sizeof(DeltaTab), cudaMemcpyHostToDevice) != cudaSuccess)
         std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);   // nothing to add with: the bases answer alone, as before
 }

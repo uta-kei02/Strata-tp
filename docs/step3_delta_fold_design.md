@@ -506,3 +506,132 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   受理・24,576 と -1 は拒否、(d) 再確保と `ensure_rows(0,…)` / `(-1,-1)` が記入を消さないこと、
   (e) 未記入行は「差分なし」を答えることを数える。`knob_child()` は OFF の子プロセスで
   `ensure_rows(48, 512)` を呼んでも `rows()==0`（**確保 0**）であることを要求する。
+
+## 10. Step 3b-1: 非着席の streamed 行を fold 台帳へ（`FNX_PF_DELTA_FOLD_SRC`）
+
+### 10.1 3a で実際に畳めなかった理由（一次ログ）
+
+実測 `logs/tmp/gatec_step1/run/20261222-041141/s3aon/strata-tp.log:133`:
+
+```
+fnx: l2pf: fold: 0 of 10310 streamed rows arrive as a base plus a difference (…): no_entry 10310 …
+```
+
+`note_row()` を通るのは **L1 へ帰化した席だけ**（`engine.cu` の帰化静止境界）で、tier の Prefill が
+流す行（＝帰化していない行）は 1 行も台帳に無く、全部 `Why::NoEntry` で全行転送になっていた。
+3a の配線（hep 差し替え・piece スキップ・`k_delta_apply`）は生きたままだが、**対象行が 0 行**だった。
+
+### 10.2 入口（新規ノブ・既定 OFF）
+
+| ノブ | 既定 | 契約 |
+|---|---|---|
+| `FNX_PF_DELTA_FOLD_SRC` | 未設定 | `FNX_PF_DELTA_FOLD=1` と併用のときだけ読む。**非常駐 streamed 行**の差分台帳（1 行 1 レコード）。設定しても `FNX_PF_DELTA_FOLD=0` ならファイルを開かず確保 0・登録 0・launch 0・印字 0（4 章の OFF 契約は変わらない）。 |
+
+- 書式は `graduates.txt` と同じ文法を意図的に再利用（`l2_naturalize.hpp:139-160`）:
+  空白区切り `k=v`、**未知 key は即拒否**、`#` は行頭コメントのみ（行末コメント不可＝typos を黙って飲み込まない）。
+- key 白名单: `layer` `expert` `row` `tag` `bank` `base`（必須）＋ `quant` `digest`（省略可）。
+- `tag` は bank128 辞書に無い名前は即拒否、辞書に在っても **`LOWRANK_DELTA` 以外は拒否**
+  （`ACTIVE_CHAN_DELTA` は列を、`BITPLANE_SLICE` はビットを名乗るだけで、掛ける数を持たない → 3b-2 / 3b′）。
+- コード: 解釈は `src/delta_fold.hpp:609-771`（`src_path` 609 / `src_on` 616 / `SrcRow` 621 /
+  `parse_src_line` 636 / `load_src` 728、CUDA 非依存なので机上演習が同じ語彙をそのまま検証できる）。
+  登録は `src/engine.cu:1914` `nat_fold_src_note()`（銀行開けは帰化と同じ `nat_open_bank()` 1864）、
+  呼び出しは静止境界の頭 `src/engine.cu:2138`
+  （**帰化が席を書いたかどうかに関係なく**、また **1 プロセスで 1 回だけ**読む）。
+- 印字は `fnx: l2pf: foldsrc: …`（`fnx: l2pf: fold:` でも `fnx: naturalize: fold:` でもない。
+  3 つのカウンタが互いに読み違えられないようにするため）。拒否は 8 行まで、最後に 1 行サマリ。
+
+### 10.3 基底解決（fail-closed）
+
+登録時点で照合するのは次の順。**1 つでも外れた行は台帳に入れない**（入らない行は従来どおり全行転送）。
+
+1. wide 幾何: その層の席が実際に何をどこまで持つのか（`CardW`/`LayerW` から `nat::wide_geometry`、
+   帰化と同じ手順・同じ数値から）。
+2. 差分銀行: 開いて tag が `LOWRANK_DELTA`、`row` が行表に在る。
+3. 基底銀行: `base=` を開き、同じ `row_id` の行が **その層の席の幅と 1 バイト違わず一致**。
+4. digest: 差分銀行自身の `delta.base_digest` と、基底銀行の行表から fold した
+   `delta::base_digest_of_index()` が **一致**（「似ている別銀行」へ差分を足さない）。`digest=` を書いた行は
+   そちらとも 3 WAY 一致を見る。
+5. 量子化名: `quant=` は基底行の `quant` **または** `dtype` に一致すれば受理する。
+   GGUF から切った銀行は形式名を `dtype` へ書き `quant` は空、差分銀行は再量子化の目標を `quant` へ書く
+   （`bank_split.hpp` の 2 つの切り口）ため、同じ形式の名前がファイルによって別 field に居る。
+   どちらも違うなら拒否（解釈はせず名前だけ比べる）。
+6. basis / 係数: meta row（basis）のバイト数が `delta_meta_bytes(tag, rank, chans)` と一致、
+   `add_basis` は `rank ≤ FNX_PF_DELTA_FOLD_RANK`（上限 8）と非有限値拒否、係数は `read_row_raw` で読み
+   `note_row` の reach 上限（float が加重を足せる範囲）を通す。
+
+**tier の実バイト（host ミラー）照合**: `cpu_host_gu/cpu_host_dn` は銀行の lease に合わせて
+差し替わる（`l2_banks.cu:1915-1929`）ので、静止境界では通常 **在らない**。在った行だけその場で
+`deltafold::wide_crc()`（= `gather_card` を内側から返したwalk）で実バイトを fold して基底行 crc と比べ、
+**不一致なら登録しない**（理由 1 行）。不在の行は `unchecked` として数えだけする — 実バイトの最終判断は
+`fold_plan()` がその pass の該当行で必ず同じ walk をやり直しており、不一致なら `Why::Digest` で全行転送に
+なる（`l2_pf.cu:1183-1188`）。登記だけ通って実バイトが違う行が畳まれる経路は無い。
+
+### 10.4 `travels` が実際に減る根拠（会計と実体の一致）
+
+3b-1 の変更前は、fold 行でも swap 台帳へ **「差分行」の line が無かった**ため `plan_swap()` は
+その行を `whole` に数え、`travels()` と `plain()` が同値のままだった（= 削減 0 表示）。実体はすでに
+(1) hep を `fold_store` へ差し替え（`l2_pf.cu:1586-1596`）、(2) slot への piece を作らない（`l2_pf.cu:1623`）、
+(3) read-ahead burst も基底 held + 差分 line の行を GGUF span から除外（`l2_banks.cu:1177-1195`）していた。
+そこで `fold_plan()` は基底を載せたとき **同じ生成で** `note_delta()` も書く（`l2_pf.cu:1226-1237`）:
+
+- payload 幅 = 差分銀行自身の行幅 = `delta::delta_row_bytes(LOWRANK_DELTA, rank, chans, 0)` = `round8(rank×4)`
+  （rank 1 → **8 B**。basis 自体は 1 銀行 1 回の upload で、これは 2.2 の「初回だけ払うもの」）
+- `row_bytes` = wide 行幅（このモデル 1 行 2,662,400 B）
+
+よって `travels = Σ payload + whole`、`plain = Σ full + whole` で、**畳んだ行 1 行あたり
+≈ 2.54 MiB**（2,662,400 − 8 B）がPass ごとに減る。実測の見た目は
+`fnx: l2pf: pass … swap N delta / M whole for <travels> of <plain> MiB` の 2 数値。
+
+### 10.5 畳まなくなった行の返却（会計が実体から前に進まない）
+
+`fold_plan()` は pass ごとに fold 表を塗り直す。前 pass で畳んで今回畳まなかった行
+（`mark_unusable` で NaN 確定、store/basis 枠から押し出された、行が stream から外れた）は、
+**自分が書いた生成で** `clear_delta()` / `clear_held()` を呼んで 2 つの line を返す（`l2_pf.cu:1251-1261`）。
+無条件 `clear()` にしないのは、同じ行へ**帰化が後から書いた** line（`engine.cu:2652`）を
+plan が消してしまうと、席の答えを tier の側から消すことになるため（世代規律は
+`l2_evac_book.hpp:635-646` と同じ）。返却された行は `Whole` に戻る＝安全側。
+
+### 10.6 上限と実容量（このモデルの実数）
+
+- basis 1 組 = `rank × chans × 4 B`。chans = 4,915,200（gate+up+down の和）なので **rank 1 で 18.75 MiB**。
+  `FNX_PF_DELTA_FOLD_MIB=128` は 2 分割（basis 64 MiB / store 64 MiB、2.3 章）なので
+  basis は高々 **3 組**、store には 1 行 ≈2.54 MiB で **25 行程度**。
+- Gate C 資産は 2 銀行（ゼロ差分 + rank 1、basis 2 組 = 37.5 MiB）× 数行で、この枠内に収める。
+- rank 8 を実用に畳むには basis の 16 bit 化 / カードスライス化が必要（8 章の論点のまま、3b で扱う）。
+
+### 10.7 3b-2 / 3b′ との境界
+
+- **3b-2**: `ACTIVE_CHAN_DELTA` の疎列寄与（列 index 表を `DeltaTab` へ足す。掛ける数を持たない tag なので
+  方式 C の出力側加算の形が変わる）。3b-1 の `parse_src_line()` は今、この tag を「3b-2 まで未対応」と明示拒否している。
+- **3b′**: `BITPLANE_SLICE` の単位（`.idx` の scale/unit 拡張・後方互換）。7 章および 0.3 のまま。
+- 非常駐行の差分を **L1 席へ帰化する**（＝1 回だけ合成して席へ書く）道は Step 2b の正典のまま触っていない。
+  3b-1 が開けたのは「席を書かずに Prefill の実転送だけ減らす」道まで。
+
+### 10.8 Gate B が実際に捕まえたもの（`std::string` 1 個が cubin を増やした）
+
+`src_path()` の初版は関数局部の `static std::string` を返していた。静的オブジェクトの破棄関数を登録するには
+そのアドレスが必要で、標準ライブラリは `basic_string` を extern template 宣言しているためアドレスは
+**未定義シンボル**。リンク行で最初に出会う archive — `libstrata_kernels.a(router_top10.cu.o)` — がそれを
+満たすので、この build は一度も launch しない `k_router_*` 3 カーネルと埋め込み cubin が画像へ増え、
+ELF `sm_75 34 -> 35` になった。訂正は `l2_naturalize.hpp:524-527` と同じ **`static const char*`** の形
+（根拠コメントを `src/delta_fold.hpp:603-608` に残す）。
+
+- **教訓:** host-only header の function-local static で destructor を作らない（環境変数は `char*` で保持する）。
+  既存 hot カーネルに一切触れていなくても、**追加シンボル台帳（1 行 = `k_delta_apply` のみ）でしか
+  見えない侵襲**になる。Gate B の ELF 構成確認（`sm_75 33 / sm_120 34` 基準 + fold のとき +1）はまさにこのため、つまり「追加台帳以外に差分を出さない」ことを見るためにある。
+
+### 10.9 3b-1 の検証台帳（この変更が通ったゲート）
+
+- 新規・拡張テスト:
+  - `tools/delta_fold_parity_test.cpp`: `decode_parity_check()`（host `delta_apply()` と `delta_decode.hpp`
+    の合成一致）537 行、`stream_ledger_check()`（非常駐台帳の解析・`note_delta`/`clear_delta` の会計が
+    `travels` に載る）616 行、`knob_child()` は `FNX_PF_DELTA_FOLD=0` の子で `src_on() == false` を要求する
+    （848 行）。**231 checks / 0 failures**。
+  - `tools/l2_swap_plan_test.cpp`: 3b-1 の会計ケース（payload `p1 == 8`・`p8 == 32`、実チャネル幅
+    `row_bytes = 2,662,400`、`travels < plain`、line を返すと全行コストへ戻る）。
+- **Gate A:** `cpp_tests=42 pass=41 fail=1 build_diag_total=0`（fail は GPU 要りの `card_check_test` のみ・既知）
+  ／ Python 9 suites 302 tests・`suites_failed=0`。
+- **Gate B（改訂基準・基準 `logs/tmp/s2b3_res.txt` 7,516 行）:** 増分ビルド rc=0・警告 0・
+  `cuobjdump --dump-resource-usage -arch sm_75` の既存シンボル 3,539 件 **差分 0 行**、追加 1 件は
+  `k_delta_apply`（`REG:63 STACK:56 SHARED:520 LOCAL:0`）、ELF `sm_75 34 / sm_120 35 / sm_120a 1`。
+  新ビルド MD5 `4ce2e03b537c0843dc8c6bc29a4619ba`（出荷 `6c8f612c3a638e9d2a78ba11ceab5890` は非接触・不変）。

@@ -25,6 +25,13 @@
 //   9. the flag a plan asks every row - row_folds() says "whole" for a table fold_setup() never sized, which is the
 //      state FNX_PF_DELTA_FOLD=0 leaves the tier in.  Reading the vector itself there is a walk off its end, and the
 //      first warm prompt pays for it (run/20261222-013741: every OFF run segfaulted before /health).
+//  11. the composition, said twice - delta_decode.hpp's row-at-a-time low-rank compose (Step 2b, the seat path)
+//      and delta_apply.hpp's band arithmetic (Step 3a, what k_delta_apply repeats) answer the same float for the
+//      same channel, or one model would score one row two ways;
+//  12. the Step 3b-1 ledger of *streamed* rows -- FNX_PF_DELTA_FOLD_SRC.  A row that keeps streaming can still be
+//      added at the output, and the asset that says so is parsed here: an unknown key, a missing base=, a digest
+//      that is not 16 lowercase hex, a row outside the model, and a tag with no coefficients are each refused with
+//      what is wrong, and a row that parses lands in the ledger at the flattened number the tier plans by.
 //  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
 //      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
@@ -45,6 +52,7 @@
 
 #include "bank128.hpp"
 #include "delta_apply.hpp"
+#include "delta_decode.hpp"
 #include "delta_fold.hpp"
 #include "l2_bank_class.hpp"
 #include "l2_naturalize.hpp"
@@ -519,6 +527,227 @@ static void class_check() {
     check(tally.line().find("DELTA_BASE_RO:1") != std::string::npos, "and the status line carries it, comma joined");
 }
 
+// ------------------------------------------------------------------ 11. the composition, said twice
+//
+// delta_decode.hpp composes a delta row one channel at a time in double (Step 2b, the seat path); delta_apply.hpp
+// answers the same sum one band element at a time in float (Step 3a, what k_delta_apply repeats on a card). They
+// are two steps written by two hands, and a seat composed one way with a streamed row added the other way would be
+// one model scoring one row twice. The tolerance below is the rounding of an fp32 result of an fp64 sum, not a
+// fudge: every term here is under 0.02 x 0.3, so both sides land within a couple of ulps of the same float.
+static void decode_parity_check() {
+    Shape sh;
+    sh.ffn = 64;
+    sh.n_in = 64;
+    std::string err;
+    if (!sh.build({{0, 32}, {32, 64}}, err)) {
+        check(false, "compose shape: " + err);
+        return;
+    }
+    const std::size_t chans = sh.geo.chans;
+    for (int rank : {1, 4}) {
+        std::vector<float> basis((std::size_t) rank * chans);
+        unsigned long long x = 0x9e3779b97f4a7c15ull + (unsigned long long) rank * 104729ull;
+        auto rnd = [&]() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            return (float) (((double) (x >> 11) / 9007199254740992.0) * 2.0 - 1.0);
+        };
+        for (std::size_t i = 0; i < basis.size(); ++i) basis[i] = rnd() * 0.02f;
+        std::vector<float> coef((std::size_t) rank);
+        for (int j = 0; j < rank; ++j) coef[j] = rnd() * 0.3f;
+
+        // a difference of nothing composes to nothing at all, on either side of the boundary between the steps
+        std::vector<float> zero_coef((std::size_t) rank, 0.f), zero_row(chans, 7.f);
+        fnx::delta::lowrank_compose_row(zero_coef.data(), basis.data(), rank, chans, zero_row.data());
+        bool zero_exact = true;
+        for (std::size_t c = 0; c < chans; ++c) zero_exact = zero_exact && zero_row[c] == 0.0f;
+        check(zero_exact, "rank " + std::to_string(rank) + ": a difference of nothing composes to nothing at all");
+
+        std::vector<float> composed(chans, 12345.f);
+        fnx::delta::lowrank_compose_row(coef.data(), basis.data(), rank, chans, composed.data());
+
+        DeltaTab t;
+        t.basis = basis.data();
+        t.chans = (long long) chans;
+        t.rank = rank;
+        t.ok = 1;
+        for (int j = 0; j < rank; ++j) t.coef[j] = coef[j];
+
+        long long sampled = 0, worst_at = -1;
+        double worst = 0.0;
+        for (int which = 0; which < 2; ++which) {
+            DeltaBand b;
+            std::string berr;
+            const bool ok = which ? dfold::band_dn(sh.geo, 0, b, berr) : dfold::band_gu(sh.geo, 0, b, berr);
+            if (!ok) {
+                check(false, std::string("compose band ") + (which ? "dn" : "gu") + ": " + berr);
+                continue;
+            }
+            for (long long r = 0; r < b.rows_out; ++r)
+                for (long long c = 0; c < b.ncols; ++c) {
+                    const long long w = fnx::da_wide(b, r, c);
+                    if (w < 0 || (std::size_t) w >= chans) {
+                        check(false, "a band element points outside the row the delta was measured over");
+                        continue;
+                    }
+                    const double mine = (double) fnx::da_delta_at(b, t, r, c);
+                    const double theirs = (double) composed[(std::size_t) w];
+                    const double d = std::fabs(mine - theirs);
+                    if (d > worst) {
+                        worst = d;
+                        worst_at = w;
+                    }
+                    ++sampled;
+                }
+        }
+        check(sampled > 0 && worst <= 1.0e-6,
+              "rank " + std::to_string(rank) + ": " + std::to_string(sampled) +
+                  " band channels answer the same float both ways (largest difference " + std::to_string(worst) +
+                  " at channel " + std::to_string(worst_at) + ")");
+    }
+}
+
+// ------------------------------------------------------------------ 12. the ledger of streamed rows
+//
+// FNX_PF_DELTA_FOLD_SRC (Step 3b-1) is the asset that tells a tier which rows may travel as a base plus a
+// difference without anybody seating them. Everything the engine refuses at the boundary is refused here first, with
+// the same words, because an asset with a typo in it is an asset that quietly stopped folding.
+static void stream_ledger_check() {
+    constexpr int kNL = 48, kNEXP = 512;
+    const long long ln = 3;
+    std::string err;
+    dfold::SrcRow sr;
+
+    if (dfold::parse_src_line("layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=/tmp/a/gatec-s2-zero-0000.bank128 "
+                              "base=/tmp/a/gatec-l47-0000.bank128 quant=iq3_s digest=5a43dd85f6b147f4",
+                              ln, kNL, kNEXP, sr, err)) {
+        check(sr.layer == 47 && sr.expert == 500 && sr.row_id == 500 && sr.tag == "LOWRANK_DELTA" &&
+                  sr.bank == "/tmp/a/gatec-s2-zero-0000.bank128" && sr.base == "/tmp/a/gatec-l47-0000.bank128" &&
+                  sr.quant == "iq3_s" && sr.digest == "5a43dd85f6b147f4",
+              "a fold source line reads back what it says");
+    } else {
+        check(false, "a whole fold source line refused: " + err);
+    }
+
+    struct Bad {
+        const char* line;
+        const char* wants;
+    };
+    static const Bad BAD[] = {
+        {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 seat=3", "key this engine"},
+        {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128", "no base="},
+        {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA base=b.bank128", "no bank="},
+        {"expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128", "no layer and expert"},
+        {"layer=48 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128", "48 x 512"},
+        {"layer=47 expert=-1 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128", "48 x 512"},
+        {"layer=47 expert=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128", "no row of it"},
+        {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 digest=5a43dd85", "16 hex"},
+        {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 digest=5A43DD85F6B147F4",
+         "16 hex"},   // bank128.hpp:494 writes a digest lowercase: two spellings of one base are two names for it
+        {"layer=47 expert=500 row=500 tag=NOT_A_TAG bank=a.bank128 base=b.bank128", "bank128 dictionary"},
+        {"layer=47 expert=500 row=500 tag=ACTIVE_CHAN_DELTA bank=a.bank128 base=b.bank128", "LOWRANK_DELTA"},
+        {"layer=47 expert=500 row=500 tag=BITPLANE_SLICE bank=a.bank128 base=b.bank128", "LOWRANK_DELTA"},
+        {"layer=47 expert=500 row=500 bank=a.bank128 base=b.bank128", "no format_tag"},
+        {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 # a trailing word",
+         "not a key=value pair"},
+    };
+    for (const Bad& b : BAD) {
+        dfold::SrcRow bad;
+        std::string berr;
+        const bool ok = dfold::parse_src_line(b.line, ln, kNL, kNEXP, bad, berr);
+        check(!ok && berr.find(b.wants) != std::string::npos,
+              std::string("a line refused with the reason: ") + b.line + " -> " + (ok ? "(accepted)" : berr));
+    }
+
+    // the file itself: comments and blanks skipped, line numbers kept, and one typo stopping the whole ledger
+    const std::string path = std::string("/tmp/delta_fold_src_") + std::to_string((long) ::getpid()) + ".txt";
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        check(f != nullptr, "a fold source ledger can be written for the reader to read");
+        if (f) {
+            std::fprintf(f,
+                         "# Step 3b-1: two streamed rows, one a difference of nothing and one rank 1\n"
+                         "\n"
+                         "layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=/tmp/a/zero.bank128 "
+                         "base=/tmp/a/l47.bank128\n"
+                         "   layer=47 expert=501 row=501 tag=LOWRANK_DELTA bank=/tmp/a/rank1.bank128 "
+                         "base=/tmp/a/l47.bank128 digest=5a43dd85f6b147f4\n"                         "# a comment leads a line; a word that is not a pair is a refusal\n"
+                         "# and a comment at the end\n");
+            std::fclose(f);
+        }
+        std::vector<dfold::SrcRow> rows;
+        if (dfold::load_src(path, kNL, kNEXP, rows, err)) {
+            check(rows.size() == 2 && rows[0].line == 3 && rows[1].line == 4 && rows[1].expert == 501 &&
+                      rows[1].digest == "5a43dd85f6b147f4",
+                  "a ledger reads back its rows and keeps the line numbers it refuses by (" +
+                      std::to_string(rows.size()) + " rows)");
+        } else {
+            check(false, "a ledger of two rows refused: " + err);
+        }
+
+        if ((f = std::fopen(path.c_str(), "wb")) != nullptr) {
+            std::fprintf(f, "layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a base=b\n"
+                            "layer=47 expert=501 row=501 tag=LOWRANK_DELTA bank=a base=b seat=3\n");
+            std::fclose(f);
+            std::vector<dfold::SrcRow> rows2;
+            const bool ok = dfold::load_src(path, kNL, kNEXP, rows2, err);
+            check(!ok && rows2.empty() && err.find("line 2") != std::string::npos,
+                  "one bad line stops the ledger and says which one: " + (ok ? "(accepted)" : err));
+
+            std::vector<dfold::SrcRow> rows3;
+            const bool gone = dfold::load_src(path + ".not-there", kNL, kNEXP, rows3, err);
+            check(!gone && err.find("no fold source ledger") != std::string::npos,
+                  "a missing ledger is named, not ignored: " + (gone ? "(accepted)" : err));
+        }
+        std::remove(path.c_str());
+    }
+
+    // and a row that parses really lands in the ledger a plan reads, at the flattened number the tier asks by
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (f) {
+            std::fprintf(f, "layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a-zero.bank128 base=b-l47.bank128\n");
+            std::fclose(f);
+        }
+        std::vector<dfold::SrcRow> rows;
+        if (!dfold::load_src(path, kNL, kNEXP, rows, err)) {
+            check(false, "a one-line ledger refused: " + err);
+        } else {
+            const dfold::SrcRow& one = rows[0];
+            const int arow = one.layer * kNEXP + one.expert;
+            dfold::ensure_rows(kNL, kNEXP);
+            std::vector<float> bv(64, 0.0125f);
+            std::string berr;
+            const int bi = dfold::add_basis(bv.data(), bv.size() * sizeof(float), 1, 64, "a-zero.bank128", berr);
+            const float cf[1] = {0.25f};
+            std::string nerr;
+            const bool noted =
+                dfold::note_row(arow, 1, 64, 8, bi, cf, "5a43dd85f6b147f4", one.row_id, 64ull, 0x5a43dd85f6b147f4ull,
+                                7ull, nerr);
+            dfold::Entry e;
+            const bool readable = dfold::get_row(arow, e);
+            check(arow == 24564, "the layer and expert an asset names flatten to the row the tier plans on");
+            check(bi >= 0 && noted && readable && e.usable && e.rank == 1 && e.chans == 64 &&
+                      std::string(e.digest) == "5a43dd85f6b147f4" && e.base_row == one.row_id && e.gen == 7ull,
+                  "a streamed row that parsed is a row a plan may add at row 24564: " + nerr);
+
+            std::string over_err;
+            const bool over =
+                dfold::note_row(kNL * kNEXP, 1, 64, 8, bi, cf, "5a43dd85f6b147f4", 0, 64ull, 1ull, 7ull, over_err);
+            dfold::Entry out;
+            const bool overread = dfold::get_row(kNL * kNEXP, out);
+            check(!over && !overread && over_err.find("outside a ledger") != std::string::npos,
+                  "a row outside the ledger is refused with both figures: " + over_err);
+
+            const bool back = dfold::forget_row(arow, 7ull);
+            dfold::Entry again;
+            check(back && !dfold::get_row(arow, again), "a streamed row handed back stops folding");
+        }
+        std::remove(path.c_str());
+    }
+}
+
 // ------------------------------------------------------------------ 10. who sizes the ledger, and when
 //
 // The order a boot really takes is: seats filled, organs naturalized at the quiescent boundary, and only later a
@@ -623,8 +852,12 @@ static int knob_child(const KnobSet& k) {
     else ::unsetenv("FNX_PF_DELTA_FOLD_RANK");
     if (k.mib) ::setenv("FNX_PF_DELTA_FOLD_MIB", k.mib, 1);
     else ::unsetenv("FNX_PF_DELTA_FOLD_MIB");
+    // A ledger named in the environment is looked at only when the fold itself is on: with the switch off the tier
+    // opens no file, sizes no row and says nothing, whatever else the environment carries.
+    ::setenv("FNX_PF_DELTA_FOLD_SRC", "gatec-stream.foldsrc.txt", 1);
 
     const bool asked = dfold::on();
+    const bool src_asked = dfold::src_on();
     const int cap_rank = dfold::rank_cap();
     const long cap_mib = (long) (dfold::mib_cap() / ((size_t) 1u << 20));
 
@@ -653,8 +886,8 @@ static int knob_child(const KnobSet& k) {
     for (size_t r = 0; r < 8u; ++r) whole = whole && dfold::row_folds(unsized, r) == 0;
     whole = whole && dfold::row_folds(unsized, 24576u) == 0 && dfold::row_folds(unsized, (size_t) -1) == 0;
 
-    const bool right = asked == k.expect_on && cap_rank == k.expect_rank && cap_mib == k.expect_mib &&
-                       noted == k.expect_on && readable == k.expect_on && whole && sized;
+    const bool right = asked == k.expect_on && src_asked == k.expect_on && cap_rank == k.expect_rank &&
+                       cap_mib == k.expect_mib && noted == k.expect_on && readable == k.expect_on && whole && sized;
     if (!right) {
         std::fprintf(stderr,
                      "fold=%s rank=%s mib=%s answered on=%d rank=%d mib=%ld noted=%d sized=%d, wanted on=%d"
@@ -794,6 +1027,10 @@ int main() {
 
     // 8
     class_check();
+
+    // 11 and 12: Step 3b-1's composition parity, and its ledger of streamed rows
+    decode_parity_check();
+    stream_ledger_check();
 
     // 10
     boot_order_check();

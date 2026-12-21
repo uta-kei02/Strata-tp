@@ -17,6 +17,8 @@
 //      arena forgets everything (which is what makes a rollback go back to whole rows);
 //   8. races - a reader looking over a writer's shoulder never sees half a line;
 //   9. the knobs, every one off by default;
+//  10b. the Step 3b-1 accounting of a streamed row - the payload is the difference bank's row (rank floats), so
+//      travels < plain at the real row width, and a row that stops folding gives both lines back;
 //  10. the cancel path - a graduation taken back (an undo, an arena lending its slot) takes the ledger line naming
 //      it with it, so the swap counters say what the seats actually are; an older generation cannot wipe a newer
 //      line, a caller that stamped nothing forgets the row the way a reshaped arena does, and with
@@ -33,6 +35,7 @@
 
 #include "../src/l2_evac_book.hpp"
 #include "../src/l2_naturalize.hpp"      // the seat, its mirrors and the cancel an undo hands a ledger
+#include "../src/delta_decode.hpp"       // how wide one difference row really is, which is what travels instead
 
 static int fails = 0;
 static void check(bool ok, const std::string& m) {
@@ -249,6 +252,50 @@ int main() {
         lk.plan_swap(rows.data(), no_rb.data(), rows.size(), 64, 0, held.data(), nullptr, &c5);
         check(c5.whole_bytes == 0 && c5.delta == 2 && c5.delta_full == 2 * RB,
               "an unknown row width costs the plan nothing, but a swap still knows the row it saved");
+
+        // ---- Step 3b-1: the two lines a tier writes for a *streamed* row (l2_pf.cu:1226-1236).
+        // fold_plan() keeps the base in its own store and notes, from the same generation, what the difference
+        // costs -- the delta bank's own row width, rank floats (delta_decode.hpp:127).  At this model's real
+        // expert row (2,662,400 B = gatec-l47-0010's row_bytes) that is the whole saving: a rank 1 difference
+        // travels 8 bytes where its row travels 2.54 MiB.  A row that stops folding gives both lines back
+        // (l2_pf.cu:1252-1262), or the printed counters keep discounting bytes that are travelling again.
+        Ledger lk2;
+        const int M2 = 2;
+        lk2.reset_rows(M2);
+        const unsigned long long REAL_ROW = 2662400ull;
+        const unsigned long long p1 = fnx::delta::delta_row_bytes(fnx::bank128::TagLowrankDelta, 1, 4915200ull, 0);
+        const unsigned long long p8 = fnx::delta::delta_row_bytes(fnx::bank128::TagLowrankDelta, 8, 4915200ull, 0);
+        check(p1 == 8 && p8 == 32,
+              "a low-rank difference row is rank floats rounded up to 8 bytes, whatever the row it was measured over");
+        std::vector<int> rows2 = {0, 1};
+        std::vector<unsigned long long> rb2(M2, REAL_ROW);
+        std::vector<BaseKey> held2(M2);
+        held2[0] = key('z', 0, REAL_ROW, 0x5a43dd85f6b147f4ull);
+        held2[1] = key('r', 1, REAL_ROW, 0x5a43dd85f6b147f4ull);
+        check(lk2.note_delta(0, 3, "LOWRANK_DELTA", held2[0], nullptr, p1, REAL_ROW, 0, 40),
+              "the difference of nothing notes its 8 bytes");
+        check(lk2.note_held(0, 3, held2[0]), "and the tier says it is holding that row's base");
+        check(lk2.note_delta(1, 3, "LOWRANK_DELTA", held2[1], nullptr, p8, REAL_ROW, 0, 40),
+              "and the rank 8 difference its 32");
+        check(lk2.note_held(1, 3, held2[1]), "for the streamed row beside it");
+        std::vector<PlanRow> out2(M2);
+        SwapCount c6;
+        const int n6 = lk2.plan_swap(rows2.data(), rb2.data(), rows2.size(), 64, 0, held2.data(), out2.data(), &c6);
+        check(n6 == 2 && c6.delta == 2 && c6.whole == 0, "both streamed rows are carried as a base plus a difference");
+        check(c6.travels() == p1 + p8 && c6.plain() == 2 * REAL_ROW && c6.travels() < c6.plain(),
+              "travels is the two payloads (" + std::to_string(c6.travels()) + ") and plain is the two rows (" +
+                  std::to_string(c6.plain()) + ")");
+        check(c6.plain() - c6.travels() == 2 * REAL_ROW - p1 - p8,
+              "the saving is named to the byte: 5 MiB of two rows, and a fold that saved nothing prints equal figures");
+        SwapCount c7;
+        check(!lk2.clear_delta(0, 2), "an older generation cannot take the streamed row's line back");
+        lk2.plan_swap(rows2.data(), rb2.data(), rows2.size(), 64, 0, held2.data(), out2.data(), &c7);
+        check(c7.delta == 2 && c7.travels() == c6.travels(), "and a clear that missed leaves the discount standing");
+        check(lk2.clear_delta(0, 3) && lk2.clear_held(0, 3), "the plan that stopped folding gives both lines back");
+        SwapCount c8;
+        lk2.plan_swap(rows2.data(), rb2.data(), rows2.size(), 64, 0, held2.data(), out2.data(), &c8);
+        check(c8.delta == 1 && c8.whole == 1 && c8.travels() == p8 + REAL_ROW,
+              "and the next plan counts that row's whole row again -- no discount for bytes that are travelling");
     }
 
     // ---------------------------------------------------------------- 6. touched_spans
