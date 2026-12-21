@@ -15,6 +15,7 @@
 #include "delta_apply.hpp"   // FNX_PF_DELTA_FOLD: the band a difference is added onto, and the launch that adds it
 #include "delta_fold.hpp"   // ... with the ledger of which rows are differences, and where each one's channels are
 #include "delta_decode.hpp"   // ... and how wide one difference row is, which is what travels in place of the row itself
+#include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -116,14 +117,10 @@ struct S {
     bool ltake[NL] = {};
     int taken = 0, n_arena = 0, n_stream = 0;
     size_t stream_bytes = 0;
-    // FNX_PF_DELTA_SWAP: what the swap ledger answered about the rows this pass streams. With the switch off the
-    // ledger is never asked, so every one of these stays zero and the pass plans, copies and launches exactly the
-    // bytes it always did. `carry_plain` is what a pass with no swap would move; `carry_travels` is what a pass
-    // whose kernels could add onto a resident base would move. They are equal today, and the plan says why.
-    int carry_delta = 0, carry_whole = 0;
-    size_t carry_travels = 0, carry_plain = 0;
-    int carry_no_line = 0, carry_no_payload = 0, carry_not_worth = 0;
-    int carry_unnamed = 0, carry_not_held = 0, carry_mismatch = 0;
+    // FNX_PF_DELTA_SWAP and FNX_PF_DELTA_FOLD: what a pass decided lives in that pass's own SwapPass / FoldPass
+    // locals (pf_pass_stats.hpp), planned into them and printed from them. They sat in this struct until
+    // run/20261222-074007/s3bon:158-172, where three `0 streamed 0 MiB` passes went on printing the warm pass's
+    // `swap 0 delta / 10310 whole for 21115 of 21115 MiB` and `no_entry 10310` because nothing wrote them again.
     // FNX_PF_DELTA_FOLD (Step 3a): a row the delta ledger knows as "base plus a difference" can be answered in two
     // pieces. The tier keeps each such base once, in its own store, and k_delta_apply adds the difference after the
     // GEMM that read the base. Everything below exists only with the switch on: an off run allocates none of it,
@@ -143,9 +140,9 @@ struct S {
     std::vector<int> fold_ln;                   // [layer]: how many rows of this layer fold, 0 skips both launches
     std::vector<DeltaBand> fold_band;           // [layer * NCARD + card][2]: the channel map, built once a plan
     std::vector<unsigned char> fold_band_ok;
-    int fold_delta = 0, fold_whole = 0, fold_marked = 0, fold_basis_up = 0;
-    size_t fold_base_bytes = 0;                 // what the bases cost this pass, the first time only
-    int fold_why[16] = {};                      // deltafold::Why, tallied; index 0 is "off" and stays empty
+    // fold_delta / fold_whole / fold_marked / fold_basis_up / fold_base_bytes / fold_why are the FoldPass local a
+    // plan carries (pf_pass_stats.hpp). What stays here is what really outlives the pass that made it: the bases
+    // in the tier's own store, the vectors loaded once, and the row tables the next pass reads back.
     size_t slot_bytes = 0;      // one streamed-expert slot (s.npipe of them)
     size_t xin_bytes = 0;       // one card's activation rows for a chunk, as f16 or q8_1
     cudaStream_t s5 = nullptr, sc = nullptr, sx = nullptr;
@@ -978,13 +975,8 @@ void record_pairs(int k, void* st_in) {
 // because a plan that only says "whole" cannot be fixed by the person reading the log.
 namespace {
 
-inline void fold_tally(S& s, fnx::deltafold::Why w) {
-    const int k = (int) w;
-    if (k >= 0 && k < (int) (sizeof(s.fold_why) / sizeof(s.fold_why[0]))) ++s.fold_why[k];
-}
-
 // The row geometry one layer's experts are cut along, from the same LayerW and CardW a decode window and
-// engine.cu:2219-2228 read. Said once here so the bands and the base check below cannot disagree with each other.
+// engine.cu:2232-2241 read. Said once here so the bands and the base check below cannot disagree with each other.
 bool fold_geo(const Model& m, int l, fnx::nat::WideGeo& g, std::string& err) {
     fnx::nat::CardGeo cg[NCARD];
     for (int c = 0; c < NCARD; ++c) {
@@ -1065,7 +1057,7 @@ bool fold_setup(S& s) {
 // An addition that could not be written. k_delta_apply marks the row rather than seating a value that is not a
 // number; this is where the mark comes back, and what it means is that the row streams whole from now on and the
 // tier's line about its base is given back, so the next plan says so out loud instead of repeating the mistake.
-void fold_readback(S& s) {
+void fold_readback(S& s, FoldPass& fp) {
     const size_t nrow = (size_t) NL * NEXP;
     if (cudaMemcpy(s.fold_bad_host.data(), s.fold_bad, nrow, cudaMemcpyDeviceToHost) != cudaSuccess) return;
     bool any = false;
@@ -1074,8 +1066,8 @@ void fold_readback(S& s) {
             s.fold_bad_host[i] = 0;
             any = true;
             if (fnx::deltafold::mark_unusable((int) i, fnx::deltafold::Why::Marked)) {
-                ++s.fold_marked;
-                fold_tally(s, fnx::deltafold::Why::Marked);
+                ++fp.fold_marked;
+                fold_tally(fp, fnx::deltafold::Why::Marked);
             }
         }
     if (any) (void) cudaMemcpy(s.fold_bad, s.fold_bad_host.data(), nrow, cudaMemcpyHostToDevice);
@@ -1084,7 +1076,7 @@ void fold_readback(S& s) {
 // Who folds this pass, and where each base lives. `stride[l]` is the bytes one expert's row costs in a slot, the
 // same figure the slot sizing above and the swap accounting below use, so a row that stops folding costs exactly
 // what it cost before and the slot layout of a pass cannot drift.
-void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
+void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) {
     const size_t nrow = (size_t) NL * NEXP;
     // What folded on the pass before this one, remembered before the table is wiped. A row that folded and no
     // longer does -- marked not-a-number, or pushed out of the store by a row that needed the room first -- has to
@@ -1096,10 +1088,8 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
     std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
     std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);
     std::fill(s.fold_tabs_host.begin(), s.fold_tabs_host.end(), DeltaTab{});
-    s.fold_delta = 0;
-    s.fold_whole = 0;
-    s.fold_base_bytes = 0;
-    s.fold_basis_up = 0;
+    // No reset of fold_delta / fold_whole / fold_base_bytes / fold_basis_up here: the caller handed in a fresh
+    // FoldPass, and that is the reset (pf_pass_stats.hpp).
     for (int l = 0; l < NL; ++l) fold_bands(s, m, l);
 
     evac::Ledger& lg = evac::swap_ledger();
@@ -1119,38 +1109,38 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t i = (size_t) l * NEXP + (size_t) e;
             if (!s.take[i] || s.off[i] < 0) continue;   // not streamed: nothing here could add anything
-            if (!geo_ok) { ++s.fold_whole; fold_tally(s, fnx::deltafold::Why::Width); continue; }
+            if (!geo_ok) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::Width); continue; }
             fnx::deltafold::Entry en;
-            if (!fnx::deltafold::get_row((int) i, en)) { ++s.fold_whole; fold_tally(s, fnx::deltafold::Why::NoEntry); continue; }
-            if (!en.usable) { ++s.fold_whole; fold_tally(s, en.why); continue; }
+            if (!fnx::deltafold::get_row((int) i, en)) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoEntry); continue; }
+            if (!en.usable) { ++fp.fold_whole; fold_tally(fp, en.why); continue; }
             if (en.ffn != g.ffn || en.chans != (long long) g.chans) {
-                ++s.fold_whole;
-                fold_tally(s, fnx::deltafold::Why::Width);
+                ++fp.fold_whole;
+                fold_tally(fp, fnx::deltafold::Why::Width);
                 continue;
             }
             // The bank's vectors, once per bank. They are the same numbers for every row of that bank, which is
             // what "low rank across the experts of one bank" means, so the first row that asks for them pays for
             // all the rows behind it.
-            if (en.basis < 0) { ++s.fold_whole; fold_tally(s, fnx::deltafold::Why::NoBasis); continue; }
+            if (en.basis < 0) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoBasis); continue; }
             if (s.fold_basis_dev.size() <= (size_t) en.basis)
                 s.fold_basis_dev.resize((size_t) en.basis + 1, nullptr);
             const size_t bbytes = (size_t) en.rank * (size_t) en.chans * sizeof(float);
             if (!s.fold_basis_dev[(size_t) en.basis]) {
                 if (s.fold_basis_used + bbytes > s.fold_basis_bytes) {
-                    ++s.fold_whole;
-                    fold_tally(s, fnx::deltafold::Why::BasisOverCap);
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::BasisOverCap);
                     continue;
                 }
                 const float* dst = (const float*) (s.fold_basis + s.fold_basis_used);
                 const fnx::deltafold::Basis* bs = fnx::deltafold::basis_at(en.basis);
                 if (!bs || cudaMemcpy((void*) dst, bs->v.data(), bbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    ++s.fold_whole;
-                    fold_tally(s, fnx::deltafold::Why::NoBasis);
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoBasis);
                     continue;
                 }
                 s.fold_basis_used += bbytes;
                 s.fold_basis_dev[(size_t) en.basis] = dst;
-                ++s.fold_basis_up;
+                ++fp.fold_basis_up;
             }
             const float* bdev = s.fold_basis_dev[(size_t) en.basis];
 
@@ -1177,18 +1167,18 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
                     all += need[(size_t) t];
                     if (!gu[t] || !dn[t]) mirrors = false;
                 }
-                if (!mirrors) { ++s.fold_whole; fold_tally(s, fnx::deltafold::Why::NoMirror); continue; }
+                if (!mirrors) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoMirror); continue; }
                 unsigned long long got = 0;
                 std::string cerr;
                 if (!fnx::deltafold::wide_crc(g, gu, dn, gu_len, dn_len, got, cerr)) {
-                    ++s.fold_whole;
-                    fold_tally(s, fnx::deltafold::Why::NoMirror);
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoMirror);
                     continue;
                 }
-                if (got != en.base_crc) { ++s.fold_whole; fold_tally(s, fnx::deltafold::Why::Digest); continue; }
+                if (got != en.base_crc) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::Digest); continue; }
                 if (s.fold_store_used + all > s.fold_store_bytes) {
-                    ++s.fold_whole;
-                    fold_tally(s, fnx::deltafold::Why::StoreOverCap);
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::StoreOverCap);
                     continue;
                 }
                 bool copied = true;
@@ -1206,11 +1196,11 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
                 }
                 if (!copied) {
                     for (int t = 0; t < NCARD; ++t) s.fold_at[i * (size_t) NCARD + (size_t) t] = -1;
-                    ++s.fold_whole;
-                    fold_tally(s, fnx::deltafold::Why::NoMirror);
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoMirror);
                     continue;
                 }
-                s.fold_base_bytes += all;
+                fp.fold_base_bytes += all;
                 // The ledger's line, from the party that filled the place: the tier, holding the base, right now.
                 // plan_swap() reads it on this same pass, which is what makes the swap figures below true rather than
                 // promised.
@@ -1223,7 +1213,7 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
                     (void) lg.note_held((int) i, gen, bk);
                     // Step 3b-1: and what this row is made of, written by the same party that put the base here.
                     // Without this second line the swap ledger still holds a *whole* row for a row whose copies were
-                    // just skipped (l2_pf.cu:1594) and whose file span the read-ahead is about to leave alone
+                    // just skipped (l2_pf.cu:1589) and whose file span the read-ahead is about to leave alone
                     // (l2_banks.cu:1177), and the two figures it prints -- the MiB that travel, the MiB a pass with
                     // no fold would have moved -- would answer a question nobody asked. The payload is the
                     // difference bank's own row: rank floats, which is what has to come out of the asset. The base
@@ -1238,7 +1228,7 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
 
             s.fold_res[i] = 1;
             ++s.fold_ln[(size_t) l];
-            ++s.fold_delta;
+            ++fp.fold_delta;
             DeltaTab& tab = s.fold_tabs_host[i];
             tab.basis = bdev;
             tab.chans = en.chans;
@@ -1250,7 +1240,7 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride) {
     // A row that folded last pass and does not this one: both ledger lines go, and the row answers Whole from here
     // on -- which is also what its slot piece and the read-ahead go back to, since both ask fold_res on this pass.
     // The two lines are given back with the generation this pass wrote them at, so a newer line somebody else wrote
-    // for the same row -- a graduation seated in the meantime, engine.cu:2652 -- survives a plan that no longer
+    // for the same row -- a graduation seated in the meantime, engine.cu:2665 -- survives a plan that no longer
     // streams the row at all. Generation-free here would be a plan erasing a seat's answer.
     if (lg.rows() == NL * NEXP)
         for (size_t i = 0; i < nrow; ++i)
@@ -1501,12 +1491,17 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     // and put their bases where the tier will read them. Doing it here - on the existing per-layer boundary, with
     // the tables about to be uploaded, and with no stream of its own - is what lets the accounting below tell the
     // truth about a pass rather than the promise of one.
+    // The pass's two bundles of figures, made here rather than kept: every one of them is either written below or
+    // answers zero, so a pass that streams nothing says 0 delta / 0 whole for 0 of 0 MiB and no_entry 0 instead of
+    // repeating, verbatim, the 1100-token pass that came before it.
+    SwapPass sp;
+    FoldPass fp;
     if (s.fold_on) {
         DevGuard on_fold(s.dev);
         if (!on_fold.ok) s.fold_on = false;   // the pass goes on planning exactly the bytes it always planned
         else {
-            fold_readback(s);
-            fold_plan(s, m, stride);
+            fold_readback(s, fp);
+            fold_plan(s, m, stride, fp);
         }
     }
 
@@ -1544,16 +1539,16 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
             // row's own width, so a boundary cannot grow because a delta turned up.
             (void) lg.plan_swap(swap_rows.data(), widths.data(), swap_rows.size(), 0, 0ull, held.data(), nullptr,
                                 &cnt);
-            s.carry_delta = cnt.delta;
-            s.carry_whole = cnt.whole;
-            s.carry_travels = (size_t) cnt.travels();
-            s.carry_plain = (size_t) cnt.plain();
-            s.carry_no_line = cnt.no_ledger;
-            s.carry_no_payload = cnt.no_payload;
-            s.carry_not_worth = cnt.not_worth;
-            s.carry_unnamed = cnt.unnamed_base;
-            s.carry_not_held = cnt.not_held;
-            s.carry_mismatch = cnt.mismatch;
+            sp.carry_delta = cnt.delta;
+            sp.carry_whole = cnt.whole;
+            sp.carry_travels = (size_t) cnt.travels();
+            sp.carry_plain = (size_t) cnt.plain();
+            sp.carry_no_line = cnt.no_ledger;
+            sp.carry_no_payload = cnt.no_payload;
+            sp.carry_not_worth = cnt.not_worth;
+            sp.carry_unnamed = cnt.unnamed_base;
+            sp.carry_not_held = cnt.not_held;
+            sp.carry_mismatch = cnt.mismatch;
         }
     }
 
@@ -1693,20 +1688,20 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                          "%zu MiB: no_line %d no_payload %d not_smaller %d base_unnamed %d base_not_held %d "
                          "base_mismatch %d)\n",
                          c.passes, rows, nk, s.taken, s.dev, s.n_arena, s.n_stream, s.stream_bytes >> 20,
-                         s.slot_bytes >> 20, s.npipe, s.ring, s.carry_delta, s.carry_whole, s.carry_travels >> 20,
-                         s.carry_plain >> 20, s.carry_no_line, s.carry_no_payload, s.carry_not_worth, s.carry_unnamed,
-                         s.carry_not_held, s.carry_mismatch);
+                         s.slot_bytes >> 20, s.npipe, s.ring, sp.carry_delta, sp.carry_whole, sp.carry_travels >> 20,
+                         sp.carry_plain >> 20, sp.carry_no_line, sp.carry_no_payload, sp.carry_not_worth, sp.carry_unnamed,
+                         sp.carry_not_held, sp.carry_mismatch);
         // ... and, only for a run that is folding, what the fold itself did. Said after the line above rather than
         // inside it, so the line a run before Step 3 would have printed is still printed one byte at a time.
         if (s.fold_on) {
-            const int* w = s.fold_why;
+            const int* w = fp.fold_why;
             std::fprintf(stderr,
                          "fnx: l2pf: fold: %d of %d streamed rows arrive as a base plus a difference (%zu MiB of"
                          " bases this pass, %zu MiB of vectors, %d new, %d marked not-a-number): no_entry %d tag %d"
                          " rank_over %d no_basis %d basis_over %d store_over %d width %d no_mirror %d digest %d"
                          " overflows %d marked %d\n",
-                         s.fold_delta, s.n_stream, s.fold_base_bytes >> 20, s.fold_basis_used >> 20, s.fold_basis_up,
-                         s.fold_marked, w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+                         fp.fold_delta, s.n_stream, fp.fold_base_bytes >> 20, s.fold_basis_used >> 20, fp.fold_basis_up,
+                         fp.fold_marked, w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
         }
     }
     return true;

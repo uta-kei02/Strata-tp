@@ -121,7 +121,7 @@ NaN になりうる**。差分 0 を NaN に掛けても 0 のままとは限ら
 
 - カーネルは `isfinite(acc)` のときだけ足し、そうでなければ **出力へ一切書かず**
   `bad[w] = 1` を立てる（`delta_apply.cu:71-76`）。
-- `l2_pf.cu:1063 fold_readback()` が mark を読み、その行は `delta_fold.hpp:558 mark_unusable` で
+- `l2_pf.cu:1060 fold_readback()` が mark を読み、その行は `delta_fold.hpp:558 mark_unusable` で
   **以降すべて全行転送**になり、tier の基底行の台帳行も返す。
   「差分が壊れている」を「重みを丸めた結果」に化けさせないためで、ここを緩めると
   Step 2b の Gate C で通った NaN 着席が再発する。
@@ -132,9 +132,9 @@ NaN になりうる**。差分 0 を NaN に掛けても 0 のままとは限ら
 
 fold した行は、**pass ごとに slot へ入れるコピーそのものが消える**:
 
-- `l2_pf.cu:1588` — 充填 piece を組むループで `if (row_folds(s.fold_res, i)) continue;`。
+- `l2_pf.cu:1618` — 充填 piece を組むループで `if (row_folds(s.fold_res, i)) continue;`。
   host pinned ミラー → tier slot の H2D がこの行分だけ発行されない。
-- `l2_pf.cu:1556` — hep（expert ポインタ表）はこの行について arena でも slot でもなく
+- `l2_pf.cu:1589` — hep（expert ポインタ表）はこの行について arena でも slot でもなく
   **`s.fold_store + fat`**（tier が既に持っている基底）を指す。GEMM はいつもと同じ stride で
   そのアドレスを読むだけ。カード側の link 往復（基底を読む分）は従来と同じ。
 
@@ -144,17 +144,17 @@ fold した行は、**pass ごとに slot へ入れるコピーそのものが�
 
 ### 2.2 初回だけ払うもの
 
-- **基底の H2D**（1 行 1 回）: `l2_pf.cu:1164-1201` が pinned ミラー（`cpu_host_gu` / `cpu_host_dn`）
+- **基底の H2D**（1 行 1 回）: `l2_pf.cu:1153-1196` が pinned ミラー（`cpu_host_gu` / `cpu_host_dn`）
   から `fold_store` へ載せ、`fold_at[row * NCARD + card]` に位置を控える。
   2 回目以降の pass は `fold_at >= 0` なのでコピー自体がない。
-- **bank の basis の H2D**（1 bank 1 回）: `l2_pf.cu:1123-1140`。サイズは
+- **bank の basis の H2D**（1 bank 1 回）: `l2_pf.cu:1124-1143`。サイズは
   `rank * chans * 4 B` = **rank 1 項あたり 18.75 MiB**（chans=4,915,200）。
   `delta_fold.hpp:388 add_basis` は `(src, rank, chans)` で dup を寄せる so、
   同じ bank の 2 行目以降の basis コストは 0。
 
 ### 2.3 上限規律（tier を食い潰さない）
 
-- `FNX_PF_DELTA_FOLD_MIB` は **予約総枠**。`fold_setup()`（`l2_pf.cu:1023-1062`）は
+- `FNX_PF_DELTA_FOLD_MIB` は **予約総枠**。`fold_setup()`（`l2_pf.cu:1016-1054`）は
   その半分の store（基底用）と半分の basis（bank ベクトル用）を確保し、確保に失敗したら
   **折半しながら** retries し、それでも無ければ fold だけ off にして run はそのまま続ける。
 - 既定 128 → store 64 MiB（layer 47 の基底 **約 25 行**）＋ basis 64 MiB（**rank <= 3**）。
@@ -162,9 +162,9 @@ fold した行は、**pass ごとに slot へ入れるコピーそのものが�
   （`Why::StoreOverCap` / `Why::BasisOverCap`、`l2_pf.cu:1179` / `:1129`）。
 - **新規 pinned 0 個・新規 `cudaStreamCreate` 0 個・新規 `__global__` は `delta_apply.cu` の 1 個**。
   `cudaMalloc` は `fold_setup` の 4 個（store / basis / tabs / bad）だけで、
-  `FNX_PF_DELTA_FOLD=0` では **1 回も呼ばれない**（`l2_pf.cu:807` の gate の内側）。
+  `FNX_PF_DELTA_FOLD=0` では **1 回も呼ばれない**（`l2_pf.cu:805-814` の gate の内側）。
 - 実行順序は既存の `s.sc → s.s5` を維持し、fold の launch は **GEMM と同じ `s.s5` lane** へ
-  相乗りする（`l2_pf.cu:1963` / `:1966`）。新しい列を作らないので、CUDA Graph も壊れない。
+  相乗りする（`l2_pf.cu:1989` / `:1992`）。新しい列を作らないので、CUDA Graph も壊れない。
 - host 側で増えるのは **fold 台帳の 3.0 MiB だけ**（`Entry` 128 バイト × `NL*NEXP` = 24,576 行、
   `delta_fold.hpp:352` / `:464`）。通常の heap であり pinned でも mlock でもない（Gate C の
   `VmRSS` / `smaps_rollup` で確認できる）。`FNX_PF_DELTA_FOLD=0` では **この 3.0 MiB も確保しない**。
@@ -230,13 +230,15 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   float が加算を保持できるかの境界であり、テストは 1e32（拒否）と 1e29（受理）の両側を踏む。
 - **台帳を誰が確保するか（`ensure_rows(nl, nexp)`、`:464`）**: 行番号は `layer * NEXP + expert`
   のフラットな座標なので、台帳はモデルのかたち（`NL * NEXP`）だけが分かっていれば確保できる。
-  呼び手は 2 箇所、どちらも `on()` の内側だけ:
-  1. 帰化の静止境界（`engine.cu:2439`）— **最初の行を書く手**が書く前に確保する。起動は
+  呼び手は 3 箇所、どれも `on()`（非常駐台帳では `src_on()`）の内側だけ:
+  1. 起動直後の差分台帳読み込み（`engine.cu:1930`、`Engine::fold_source_note()`（`:2115`）経由）—
+     warm prompt より前に書く手（10.10）。
+  2. 帰化の静止境界（`engine.cu:2684`）— **最初の行を書く手**が書く前に確保する。起動は
      「席を埋める → 静止境界で帰化 → その後に最初の prefill」の順なので、`fold_setup()` を
      待っていたでは遅い（9.4）。
-  2. `fold_setup()`（`l2_pf.cu:1060`）— デバイス側の同形テーブル（`fold_tabs` / `fold_res`）と
+  3. `fold_setup()`（`l2_pf.cu:1053`）— デバイス側の同形テーブル（`fold_tabs` / `fold_res`）と
      同じ末尾で host 台帳を確保し、`fold_plan()` が読む台帳を空のままにしない。
-  同じ `n` での再確保は no-op（`reset_rows`（`:438`）が size 一致で何もしない）なので 2 手は互いの
+  同じ `n` での再確保は no-op（`reset_rows`（`:438`）が size 一致で何もしない）なので 3 手は互いの
   記入を消さない。`on()` でないときは **1 バイトも確保しない**。`note_row()` 側は範囲外行を
   **伸ばして受理せず**拒否する（呼び手がモデルを誤って説明した事実を隠さない）。
 
@@ -244,32 +246,32 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 
 | 場所 | 行 | やること |
 | --- | --- | --- |
-| 台帳フィールド | `:131-147` | `fold_on` / `fold_store` / `fold_basis` / `fold_tabs` / `fold_bad` / `fold_at` / `fold_res` / `fold_hgen` / `fold_ln` / `fold_band` / カウンタ / `fold_why[16]` |
-| setup | `:804-816` | ep テーブルの直後。`on()` でないは何もしない。SWAP OFF・確保失敗は理由を 1 行出して fold だけ off |
-| `fold_setup` | `:1023-1062` | store/basis/tabs/bad を確保（2.3 の折半リトライ）。`fold_at` / `fold_res` に行ぶんの箱を割り当てる唯一の場所（`:1051-1052`）で、host 台帳 `deltafold::ensure_rows(NL, NEXP)` も同じ末尾（`:1060`） |
-| pass 頭 | `:1473-1480` | `fold_readback()` → `fold_plan()`（層境界・既存の判断地点で 1 回） |
-| `fold_plan` | `:1086-1233` | 台帳照会 → 幅照合 → basis 載せ → `wide_crc` → digest 一致 → store 枠 → hep 用の位置決定 → `DeltaTab` 記入。理由を全部 count |
-| hep | `:1559-1565` | fold 行は `fold_store + fat`（`pre` を足さない）を指す。`fat` は `row_folds()` で聞く（9.1） |
-| 充填 | `:1592` | fold 行は piece を作らない（= slot へコピーしない）。ここも `row_folds()` |
-| step | `:1963` / `:1966` | `moe_gate_up_mma` 直後（`s.gu` へ）と `moe_down_mma` 直後（`s.part` へ）。同じ `s.s5` |
-| band 生成 | `:1008-1019` | pass の計画時に (layer, card) ごとへ解決。step では計算しない |
-| 解放 | `:370-383` | `free_all` で 4 種解放・`fold_at = -1` / `fold_hgen = 0` / `fold_res = 0` |
-| 印字 | `:1668-1678` | 既存 pass 行の **後に** `fnx: l2pf: fold: ...` を 1 行（OFF は 1 バイトも変えない） |
+| 台帳フィールド | `:129-145` | `fold_on` / `fold_store` / `fold_basis` / `fold_tabs` / `fold_bad` / `fold_at` / `fold_res` / `fold_hgen` / `fold_ln` / `fold_band` / カウンタ / `fold_why[16]` |
+| setup | `:802-814` | ep テーブルの直後。`on()` でないは何もしない。SWAP OFF・確保失敗は理由を 1 行出して fold だけ off |
+| `fold_setup` | `:1016-1054` | store/basis/tabs/bad を確保（2.3 の折半リトライ）。`fold_at` / `fold_res` に行ぶんの箱を割り当てる唯一の場所（`:1044-1045`）で、host 台帳 `deltafold::ensure_rows(NL, NEXP)` も同じ末尾（`:1053`） |
+| pass 頭 | `:1499-1506` | `fold_readback()` → `fold_plan()`（層境界・既存の判断地点で 1 回） |
+| `fold_plan` | `:1079-1254` | 台帳照会 → 幅照合 → basis 載せ → `wide_crc` → digest 一致 → store 枠 → hep 用の位置決定 → `DeltaTab` 記入。理由を全部 count |
+| hep | `:1586-1591` | fold 行は `fold_store + fat`（`pre` を足さない）を指す。`fat` は `row_folds()` で聞く（9.1） |
+| 充填 | `:1618` | fold 行は piece を作らない（= slot へコピーしない）。ここも `row_folds()` |
+| step | `:1989` / `:1992` | `moe_gate_up_mma` 直後（`s.gu` へ）と `moe_down_mma` 直後（`s.part` へ）。同じ `s.s5` |
+| band 生成 | `:1001-1012` | pass の計画時に (layer, card) ごとへ解決。step では計算しない |
+| 解放 | `:368-381` | `free_all` で 4 種解放・`fold_at = -1` / `fold_hgen = 0` / `fold_res = 0` |
+| 印字 | `:1677-1706` | 既存 pass 行の **後に** `fnx: l2pf: fold: ...` を 1 行（OFF は 1 バイトも変えない） |
 
-`fold_apply()`（`:1237`）は band の `ncols` と実際の GEMM 入力幅
-（`L.gu_e.n_in` / `L.down_e.n_in`）が食い違ったら黙って何もしない（`:1245`）。
+`fold_apply()`（`:1258`）は band の `ncols` と実際の GEMM 入力幅
+（`L.gu_e.n_in` / `L.down_e.n_in`）が食い違ったら黙って何もしない（`:1260`）。
 基底だけの答え = 従来と同じ答えなので、安全側の停止である。
 
 ### 3.5 `src/engine.cu`（帰化の静止境界で差分を登録）
 
 - `:18` `#include "delta_fold.hpp"`、`:1791` `NatState::fold_said`。
-- `:2439` — 登録の前に `deltafold::ensure_rows(NL, NEXP)`。**最初の行を書く手が確保する**
+- `:2684` — 登録の前に `deltafold::ensure_rows(NL, NEXP)`。**最初の行を書く手が確保する**
   契約の実側で、これを欠くと起動時の帰化が空台帳へ当たって差分行が全行配送に戻る（9.4）。
-- `:2440-2481` — `pf_delta_swap()` の下で帰化した行のうち `nr.is_delta && on()` のものだけを、
+- `:2680-2723` — `pf_delta_swap()` の下で帰化した行のうち `nr.is_delta && on()` のものだけを、
   `LOWRANK_DELTA` に限定して登録: bank meta から `add_basis`、
   payload から係数を読んで `note_row(row, rank, chans, ffn, basis, coef, base_hex, base_row,
   row_bytes, base_crc, gen)`。拒否は `fold_said < 8` の間だけ 1 行出す。
-- `:2805` — 帰化取消（undo）では `forget_row(expert, gen)` を先に呼ぶ。
+- `:3050` — 帰化取消（undo）では `forget_row(expert, gen)` を先に呼ぶ。
   世代が新しい行は消さない（`l2_evac_book.hpp` と同じ規律）。
 - 基底の実体（`base_crc = wide 行の crc64_xz(seed 0)`）は 2c の台帳が既に知っている値で、
   fold の `wide_crc` は **その値が tier の手元で今も成立しているか**を確かめる第二の照合。
@@ -283,7 +285,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 
 - `FNX_PF_DELTA_FOLD=0`（既定）:
   - `deltafold::on()` false → setup を呼ばない → `cudaMalloc` 0 個、pinned 0 個、launch 0 回。
-  - `plan()` の fold 節は `if (s.fold_on)` の内側（`:1473-1480`）なので、
+  - `plan()` の fold 節は `if (s.fold_on)` の内側（`:1499-1506`）なので、
     `fold_readback` / `fold_plan` は呼ばれず、デバイス操作（readback の D2H）も 0 回。
   - 印字は既存 pass 行のみ。fold 行は 1 行も出ない。
   - `engine.cu` の登録も `on()` を条件にするので、差分台帳にも書かない。host 台帳の確保
@@ -291,8 +293,8 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
     **台帳の箱すら空**のまま（Gate A item 10）。
   - カーネルは新規 TU の新規シンボルだけ。既存 hot カーネルの REG/STACK/SHARED/LOCAL は
     **差分 0 行**（0.2 の Gate B）。
-  - fold の行表 `fold_res` を割り当てるのは `fold_setup()`（`l2_pf.cu:1052`）だけなので、
-    OFF の process では **箱そのものが空** である。計画の 2 箇所（hep `:1559`・充填 `:1592`）
+  - fold の行表 `fold_res` を割り当てるのは `fold_setup()`（`l2_pf.cu:1044-1045`）だけなので、
+    OFF の process では **箱そのものが空** である。計画の 2 箇所（hep `:1586`・充填 `:1618`）
     は vector を直接読まず `row_folds()`（`delta_fold.hpp:120`）で読み、空は「全行で運ぶ」と
     答える。実測 1 巡目ではここが空 vector の境界越えで、OFF の 6 Run すべてが warm prompt の
     1 発目に SIGSEGV した（9.1）。
@@ -300,7 +302,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   （`delta_fold.hpp:43`）。ラッチは初回読み取りで、run の途中で触っても変わらない。
   どちらも **プロセス生涯**の性質なので、テストはつづりごとに子プロセスを割って検証する
   （`tools/delta_fold_parity_test.cpp` の `knob_check()`、`l2_naturalize_test.cpp:1082` と同じ形）。
-- `FNX_PF_DELTA_FOLD=1` かつ `FNX_PF_DELTA_SWAP=0` は fold **off**（`l2_pf.cu:807-814`）。
+- `FNX_PF_DELTA_FOLD=1` かつ `FNX_PF_DELTA_SWAP=0` は fold **off**（`l2_pf.cu:805-814`）。
   差分を書き残した台帳が無い tier には、基底の身分を証明する手段が無いから。
 
 ## 5. `prompt_ms +1.77 s` の切り分け（`run/20261221-212651`）
@@ -398,7 +400,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 - `fold: ...` 行の内訳（`store_over` / `basis_over` / `digest` / `no_mirror`）が
   2.3 の上限と相談する材料になる。既定 128 MiB では rank 4 以上の差分は畳めない。
 - 台帳登録の合否は `s3aon_register` が **拒否 0 行**を要求する（`fold_reg_verdict()`）。
-  `naturalize: fold:` 印字は `LOWRANK_DELTA` の拒否にしか出ない（`engine.cu:2443-2445` は
+  `naturalize: fold:` 印字は `LOWRANK_DELTA` の拒否にしか出ない（`engine.cu:2680-2723` は
   他 2 タグだと黙る）ので、1 行でも出れば FAIL。1 巡目は「拒否を理由付きで読めれば PASS」
   としており、これが緩かった（9.2）。
 
@@ -433,14 +435,14 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   `Xid` は 0 で、GPU 側ではなく host の Segfault である。唯一 `FNX_PF_DELTA_FOLD=1` の `s3aon` だけが
   起動した（**ON が助かり OFF が死む**という形なので、原因は fold の有無そのもの）。
 - 真因: fold の行表 `fold_at` / `fold_res` へ箱を割り当てるのは `fold_setup()`
-  （`l2_pf.cu:1051-1052`）だけであり、それは門（`l2_pf.cu:807`）の内側。ところが計画側は
-  `s.fold_res[i]` を無条件に読んでいた（hep `:1556`・充填 `:1588`）。`i` は 0..NL*NEXP-1
+  （`l2_pf.cu:1044-1045`）だけであり、それは門（`l2_pf.cu:805-814`）の内側。ところが計画側は
+  `s.fold_res[i]` を無条件に読んでいた（hep `:1586`・充填 `:1618` の位置）。`i` は 0..NL*NEXP-1
   （24,576）まで回るので、空 vector の `operator[]` は境界越えの読み取りであり、読めた値が
   0 でないと `fold_at`（これも空）と `fold_store`（nullptr）を足したアドレスを hep へ書く。
   warm prompt の 1100 token 目あたりでそのアドレスが踏まれて落ちる。
 - 修正: 読み口を `fnx::deltafold::row_folds(res, row)`（`delta_fold.hpp:120`）に集約した。
   **未確保なら 0 =「全行で運ぶ」**、確保済みなら行ごとに答える。書き手（`fold_plan` の
-  `:1216`）と消し手（`:1084`・`free_all` の `:383`）は `fold_on` の内側だけなので変えていない。
+  `:1229`）と消し手（`:1088`・`free_all` の `:381`）は `fold_on` の内側だけなので変えていない。
   つまり ON のときの挙動は 1 バイトも変わらず、OFF は「常に 0」を安全に読むだけ。
 - 回帰: `delta_fold_parity_test.cpp` の `registry_check()` が未確保 / 確保済み / 末尾越えの
   3 通りを数え、`knob_child()` は OFF の子プロセスでも同じ答えを要求する（Gate A item 9）。
@@ -463,7 +465,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 - 回帰: 16 hex 受理／15・17・32 文字拒否／空・`nullptr`・非 hex・大文字拒否＋
   `digest_hex_ok()` 自身の境界（Gate A item 6）。正例は実 bank の `5a43dd85f6b147f4`。
 - ランナー: `s3aon_register` は 1 巡目「拒否 2 行でも理由が読めれば PASS」だった。
-  `naturalize: fold:` 印字は `LOWRANK_DELTA` の拒否にしか出ない（`engine.cu:2439-2441`）のだから、
+  `naturalize: fold:` 印字は `LOWRANK_DELTA` の拒否にしか出ない（`engine.cu:2680-2723`）のだから、
   **拒否 0 行**を要求する向きへ是正した（`fold_reg_verdict()` / `mock_check.sh` に 5 ケース）。
 
 ### 9.3 `s3aon_nat_intact`（held 2 / answered 2）は 9.1 の連鎖
@@ -486,16 +488,17 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   （`rank1-l47r503` も 24567 で同じ）。9.2 の digest 修正後は **登録拒否 0 行**になるはずが、
   拒否の理由が「桁数」から「空台帳」へ変わっただけだった。
   同じ Run の `:134` `l2pf: fold: 0 of 10310 streamed rows ...: no_entry 10310` も同じ事故の
-  下請けで、`fold_plan()`（`l2_pf.cu:1116`）が `get_row()` を **1 行もヒットせず**に全行
+  下請けで、`fold_plan()`（`l2_pf.cu:1079`）が `get_row()`（`:1114`）を **1 行もヒットせず**に全行
   `NoEntry` へ落としている。
 - 真因: host 台帳 `deltafold` の行表を確保する `reset_rows()` を呼ぶ場所が **テストしかなかった**。
   `l2_pf.cu` が確保していたのはデバイス側の同形テーブル（`fold_tabs` / `fold_res` /
   `fold_at` / `fold_bad` / `fold_band`）だけで、`evac::swap_ledger().reset_rows()`
-  （`engine.cu:2409`・`l2_pf.cu:1491`）は **2c の別台帳**。`delta_fold.hpp` の `s.rows` は
+  （`engine.cu:2652`・`l2_pf.cu:1540`）は **2c の別台帳**。`delta_fold.hpp` の `s.rows` は
   `Entry{}` 0 個のまま boot を迎え、静止境界の `note_row(24564)` が范围 checks で落ちた。
   ON の Run だけがこの道を通るので、OFF の 6 Run（9.1 とは別）は以前どおり正常だった。
 - 修正: `ensure_rows(nl, nexp)`（`delta_fold.hpp:464`）を新設し、**最初の行を書く手**
-  （`engine.cu:2439`・帰化の静止境界）と **tier の setup**（`l2_pf.cu:1060`）の 2 箇所から呼んだ。
+  （`engine.cu:2684`・帰化の静止境界）と **tier の setup**（`l2_pf.cu:1053`）の 2 箇所から呼んだ
+  （10.10 で起動直後の `engine.cu:1930` も加わって 3 手）。
   - `on()` でないときはいずこでも **確保 0**（OFF 契約は 4 章のまま、印字も確保も launch も 0）。
   - 同じ `n` での再確保は no-op なので、boot の記入を後から tier が消すこともない。
   - `note_row()` 側の范围拒否は残した（伸ばして受理するのは「呼び手がモデルを誤説明した」
@@ -535,7 +538,8 @@ fnx: l2pf: fold: 0 of 10310 streamed rows arrive as a base plus a difference (�
 - コード: 解釈は `src/delta_fold.hpp:609-771`（`src_path` 609 / `src_on` 616 / `SrcRow` 621 /
   `parse_src_line` 636 / `load_src` 728、CUDA 非依存なので机上演習が同じ語彙をそのまま検証できる）。
   登録は `src/engine.cu:1914` `nat_fold_src_note()`（銀行開けは帰化と同じ `nat_open_bank()` 1864）、
-  呼び出しは静止境界の頭 `src/engine.cu:2138`
+  呼び出しは 2 手: 静止境界の頭 `src/engine.cu:2151` と、**起動直後** `src/engine.cu:2115`
+  `Engine::fold_source_note()`（`src/engine.hpp:198` 宣言・`tools/sfnx.cpp:1550` から呼ぶ・10.10）
   （**帰化が席を書いたかどうかに関係なく**、また **1 プロセスで 1 回だけ**読む）。
 - 印字は `fnx: l2pf: foldsrc: …`（`fnx: l2pf: fold:` でも `fnx: naturalize: fold:` でもない。
   3 つのカウンタが互いに読み違えられないようにするため）。拒否は 8 行まで、最後に 1 行サマリ。
@@ -564,15 +568,15 @@ fnx: l2pf: fold: 0 of 10310 streamed rows arrive as a base plus a difference (�
 `deltafold::wide_crc()`（= `gather_card` を内側から返したwalk）で実バイトを fold して基底行 crc と比べ、
 **不一致なら登録しない**（理由 1 行）。不在の行は `unchecked` として数えだけする — 実バイトの最終判断は
 `fold_plan()` がその pass の該当行で必ず同じ walk をやり直しており、不一致なら `Why::Digest` で全行転送に
-なる（`l2_pf.cu:1183-1188`）。登記だけ通って実バイトが違う行が畳まれる経路は無い。
+なる（`l2_pf.cu:1173-1178`）。登記だけ通って実バイトが違う行が畳まれる経路は無い。
 
 ### 10.4 `travels` が実際に減る根拠（会計と実体の一致）
 
 3b-1 の変更前は、fold 行でも swap 台帳へ **「差分行」の line が無かった**ため `plan_swap()` は
 その行を `whole` に数え、`travels()` と `plain()` が同値のままだった（= 削減 0 表示）。実体はすでに
-(1) hep を `fold_store` へ差し替え（`l2_pf.cu:1586-1596`）、(2) slot への piece を作らない（`l2_pf.cu:1623`）、
+(1) hep を `fold_store` へ差し替え（`l2_pf.cu:1586-1591`）、(2) slot への piece を作らない（`l2_pf.cu:1618`）、
 (3) read-ahead burst も基底 held + 差分 line の行を GGUF span から除外（`l2_banks.cu:1177-1195`）していた。
-そこで `fold_plan()` は基底を載せたとき **同じ生成で** `note_delta()` も書く（`l2_pf.cu:1226-1237`）:
+そこで `fold_plan()` は基底を載せたとき **同じ生成で** `note_delta()` も書く（`l2_pf.cu:1214-1224`）:
 
 - payload 幅 = 差分銀行自身の行幅 = `delta::delta_row_bytes(LOWRANK_DELTA, rank, chans, 0)` = `round8(rank×4)`
   （rank 1 → **8 B**。basis 自体は 1 銀行 1 回の upload で、これは 2.2 の「初回だけ払うもの」）
@@ -586,8 +590,8 @@ fnx: l2pf: fold: 0 of 10310 streamed rows arrive as a base plus a difference (�
 
 `fold_plan()` は pass ごとに fold 表を塗り直す。前 pass で畳んで今回畳まなかった行
 （`mark_unusable` で NaN 確定、store/basis 枠から押し出された、行が stream から外れた）は、
-**自分が書いた生成で** `clear_delta()` / `clear_held()` を呼んで 2 つの line を返す（`l2_pf.cu:1251-1261`）。
-無条件 `clear()` にしないのは、同じ行へ**帰化が後から書いた** line（`engine.cu:2652`）を
+**自分が書いた生成で** `clear_delta()` / `clear_held()` を呼んで 2 つの line を返す（`l2_pf.cu:1245-1251`）。
+無条件 `clear()` にしないのは、同じ行へ**帰化が後から書いた** line（`engine.cu:2665`）を
 plan が消してしまうと、席の答えを tier の側から消すことになるため（世代規律は
 `l2_evac_book.hpp:635-646` と同じ）。返却された行は `Whole` に戻る＝安全側。
 
@@ -635,3 +639,64 @@ ELF `sm_75 34 -> 35` になった。訂正は `l2_naturalize.hpp:524-527` と同
   `cuobjdump --dump-resource-usage -arch sm_75` の既存シンボル 3,539 件 **差分 0 行**、追加 1 件は
   `k_delta_apply`（`REG:63 STACK:56 SHARED:520 LOCAL:0`）、ELF `sm_75 34 / sm_120 35 / sm_120a 1`。
   新ビルド MD5 `4ce2e03b537c0843dc8c6bc29a4619ba`（出荷 `6c8f612c3a638e9d2a78ba11ceab5890` は非接触・不変）。
+
+### 10.10 実測 3 巡目（`logs/tmp/gatec_step1/run/20261222-074007`）: 登録が warm の後、数字が前 pass の残り
+
+実測は `PASS 76 / WARN 17 / FAIL 2` で、FAIL は `s3b_fold_engaged`（`folded > 0` が 0）と
+`s3b_travels`（`travels < plain` が出ない）の 2 件。どちらも 3b-1 の実体（hep 差し替え・piece 削除・
+`note_delta` 会計）ではなく、**台帳を読む順番**と**印字する数字の持ち主**の事故だった。
+
+- **真因 1: `foldsrc:` の登録が、この process が唯一 1 万行以上流す pass の後だった。**
+  `s3bon/strata-tp.log:132-134` の `warm: prompt path (1100 tokens)` が `streamed 10310`（`21115 MiB`）の
+  唯一 pass で、台帳読込（`:154` `l2pf: foldsrc:`）はその **後**。以降のリクエスト（`:158` / `:161` / `:171`）は
+  `62 / 4 / 4 rows` で `0 streamed` だから、畳む機会そのものが無い。
+  - 修正（エンジン）: `Engine::fold_source_note()`（`src/engine.cu:2115`、宣言 `src/engine.hpp:198`）を
+    `Server` を起こす直前（`tools/sfnx.cpp:1550`）から呼ぶ。host だけ（bank は pread、基底照合も host、
+    書くのも `delta_fold.hpp` の host 行表）なので静止境界を要らず、warm より前に置ける。
+    帰化の静止境界（`src/engine.cu:2151`）も従来どおり同じ手をたずね、`NatState::fold_src_done`（`:1794`）で
+    済みと判る。**`FNX_PF_DELTA_FOLD=0` ではファイルを開かず・登録せず・印字もせず**（`src_on()` の門）。
+  - 修正（ランナー）: 登録完了後に **tier streaming を確実に踏む長文（1,100 token 相当・末尾に素数 20 個の
+    決定性指示）** を 1 本投げ、`folded` / `travels` / `prompt_ms` / `det_sanity` をその pass から読む
+    （`--step3b` の Run 8a / 8b 双方に `long_run` 位相を追加。`LONG_MIN_PROMPT_TOKENS=1000` 未満なら FAIL）。
+- **真因 2: `0 streamed` pass が前 pass の数字をそのまま印字していた（4 回繰り返し）。**
+  `s.carry_*`（swap 会計）・`s.fold_*` / `s.fold_why[16]`（fold 会計）は `S` の成员だったため、
+  plan が何も書かなかった pass（`0 streamed 0 MiB`）が前 pass の
+  `swap 0 delta / 10310 whole for 21115 of 21115 MiB` と `no_entry 10310` を再印字した
+  （`s3bon/strata-tp.log:158-172`）。`folded` と `travels` を pass 数で割っていたランナーの集計は、
+  これを 4 倍に水増しして読んだ。
+  - 修正: **pass の数字は pass 自分のもの**にした。新規 `src/pf_pass_stats.hpp` が
+    `SwapPass`（`:29`）と `FoldPass`（`:40`）と `fold_tally()`（`:46`）を受け、`plan()` は pass ごとに
+    ローカルを作る（`l2_pf.cu:1497-1498`）なので、**構築そのものがリセット**。`fold_readback()`（`:1060`）と
+    `fold_plan()`（`:1079`）はその参照先を受け取り、印字（`:1677-1706`）もそのローカルから読む。
+    `S` に残るのは pass をまたぐ実体だけ（store の基底・1 回だけ載せる basis 行表・次 pass が読む行表）。
+    `fold_basis_used`（basis の積載量）は**実体側**のままなので pass ごとにリセットしない。
+  - 修正（ランナー）: `swap_totals_live` / `fold_totals_live` / `fold_why_live`（`streamed > 0` の pass 行だけ
+    数える）を `s3b_fold_engaged` / `s3b_travels` の集計に使う。昔の総量 helper は 3b-1 までの Run を
+    読むために残し、`mock/mock_check.sh` に「残留 pass を混ぜた旧集計と live 集計が違う」ケースを追加した。
+
+数値の正典（1 章）は変えていない: fold された行の加算は fp32 出力側、基底・係数・payload の CRC は
+`base_digest` 16 hex のまま、基底が不一致の行は全行転送（`Why::Digest`）に落ちる。
+
+- **期待削減（この asset の実数）:** 台帳は `LOWRANK_DELTA` 8 行で、うち **host ミラー実照合まで通った 5 行**
+  （`foldsrc: ... 8 streamed row(s) noted ..., 0 refused, 5 checked against the tier's own copies and 3 with
+  no copy at this boundary`）が 1 pass で畳める見込み。
+  1 行 = `gs + ds` = 2.54 MiB（NCARD=2、layer 47 の実測 1.27 MiB/card）なので **約 12.7 MiB / pass**。
+  残る 3 行は host ミラー未 resident（`Why::NoMirror`）で、plan が pass ごとに実バイトを walk して
+  全行転送へ安全フォールバックする。store 枠（既定 128 → store 64 MiB ≒ 基底 25 行）と basis 枠
+  （rank 8 まで）は 2.3 のまま。
+- **Gate A:** `cpp_tests=42 pass=41 fail=1 build_diag_total=0`（fail は GPU 要りの `card_check_test` のみ・既知）
+  ／ Python 9 suites 302 tests・`suites_failed=0`。`tools/delta_fold_parity_test.cpp` の
+  `pass_stats_check()`（`:858`）が「pass が何も stream さなければ SwapPass / FoldPass の数字は 0、
+  `fold_tally()` は名前の付いた slot だけ増やす（index 0 = off は空のまま）」を検証し、
+  **240 checks / 0 failures**（10.9 の 231 から増えた分はこれ）。
+- **Gate B（改訂基準・基準 `logs/tmp/s2b3_res.txt` 7,516 行）:** 増分ビルド rc=0・警告 0・
+  既存シンボル 3,539 件 **差分 0 行**、追加 1 件は `k_delta_apply`
+  （`REG:63 STACK:56 SHARED:520 LOCAL:0`）、ELF `sm_75 34 / sm_120 35 / sm_120a 1`。
+  新ビルド MD5 `3c1f911353c3c3f5a98380226af60182`（出荷 `6c8f612c3a638e9d2a78ba11ceab5890` は非接触・不変、
+  記録のみで配置していない）。**10.9 の `4ce2e03b537c0843dc8c6bc29a4619ba`、および 2 巡目の
+  `2edbbd4eda989e5d6b1955cb207d625a` はこの値に置き換わる**（同一ブランチの作り直し）。
+- **ランナー:** `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step3b`（dev 8002 のみ、本番 8010 は
+  `trap` で自動復旧）。`--dry-run` は `PASS 26 / WARN 0 / FAIL 0`、`mock/mock_check.sh` は
+  27 関数を実呼び・未定義変数 0 件・判定向き 82 件一致。
+- **3b-2 / 3b′ との境界は 10.7 のまま。** `ACTIVE_CHAN_DELTA`（疎列）と `BITPLANE_SLICE`（単位）は
+  非常駐台帳でも明示拒否（`src/delta_fold.hpp:609-771` の `parse_src_line()`）。

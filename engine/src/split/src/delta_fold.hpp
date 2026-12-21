@@ -116,7 +116,7 @@ inline bool digest_hex_ok(const char* d) {
 
 // Whether a row arrives as a base plus a difference.  fold_setup() is the only thing that sizes these tables, and
 // with FNX_PF_DELTA_FOLD=0 it never ran - a plan that indexed the flags straight out of the vector walked NL * NEXP
-// entries past the end of an empty one, and the warm prompt path died of it (l2_pf.cu:1556 / :1588).  An
+// entries past the end of an empty one, and the warm prompt path died of it (l2_pf.cu:1586 / :1618).  An
 // unsized table answers "this row travels whole", which is exactly what a pass with the switch off plans anyway.
 inline unsigned char row_folds(const std::vector<unsigned char>& res, std::size_t row) {
     return row < res.size() ? res[row] : (unsigned char) 0;
@@ -252,7 +252,7 @@ inline bool band_dn(const nat::WideGeo& g, int card, DeltaBand& out, std::string
 // ------------------------------------------------------------------ the base's bytes, checked
 //
 // The tier is about to answer with bytes it already holds. Are they the base this delta was measured against? The
-// bank says so: engine.cu:2284-2285 stores the base row's own check value (`brow->crc64`) beside the digest, and
+// bank says so: engine.cu:2297-2299 stores the base row's own check value (`brow->crc64`) beside the digest, and
 // that value is a CRC-64/XZ of the row as the bank holds it - the wide row, gate rows then up rows then down rows,
 // from seed 0 (bank128.hpp:147, and its chaining rule at :144-146).
 //
@@ -597,7 +597,7 @@ inline bool mark_unusable(int row, Why why) {
 // The grammar is graduates.txt on purpose (l2_naturalize.hpp:139-150): the same key names, an unknown key refused
 // the same way, a comment line led by '#'. What is not the same is what happens next. Nothing here picks a seat,
 // copies a weight, or touches an L1 slot; the ledger only tells a plan which rows it may answer in two pieces, and
-// fold_plan() (l2_pf.cu:1086) is still the party that decides, per pass, whether the bytes in front of it really are
+// fold_plan() (l2_pf.cu:1079) is still the party that decides, per pass, whether the bytes in front of it really are
 // the base this difference was measured against.
 //
 // A pointer into the environment, held in a static the way l2_naturalize.hpp:525 holds one -- and it has to stay a

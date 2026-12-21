@@ -32,6 +32,11 @@
 //      added at the output, and the asset that says so is parsed here: an unknown key, a missing base=, a digest
 //      that is not 16 lowercase hex, a row outside the model, and a tag with no coefficients are each refused with
 //      what is wrong, and a row that parses lands in the ledger at the flattened number the tier plans by.
+//  13. whose figures a pass prints -- SwapPass / FoldPass in pf_pass_stats.hpp.  run/20261222-074007/s3bon:158-172
+//      printed the warm pass's "swap 0 delta / 10310 whole for 21115 of 21115 MiB" and "no_entry 10310" on three
+//      requests that streamed nothing, because those figures were the plan's state instead of the pass's answer.
+//      A fresh bundle answers zero for every number the line prints, the bundle the previous pass filled keeps its
+//      own, and a refusal lands in the slot the line reads it from.
 //  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
 //      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
@@ -54,6 +59,7 @@
 #include "delta_apply.hpp"
 #include "delta_decode.hpp"
 #include "delta_fold.hpp"
+#include "pf_pass_stats.hpp"
 #include "l2_bank_class.hpp"
 #include "l2_naturalize.hpp"
 
@@ -845,6 +851,71 @@ struct KnobSet {
     long expect_mib;   // in MiB
 };
 
+// 13: what one pass may say about itself.  These figures used to be members of the prefill plan's state, which is
+// how a run that streamed nothing got to print the 1100-token pass's numbers beside "0 streamed 0 MiB" three times
+// (run/20261222-074007/s3bon:158-172).  The plan answers into a fresh bundle per pass now, so the reset is a
+// construction and not a thing a caller can forget -- and the line a run reads is the line that pass earned.
+static void pass_stats_check() {
+    using fnx::l2::pf::FoldPass;
+    using fnx::l2::pf::SwapPass;
+
+    // The warm pass, as its line said it: nothing folded, everything whole, and the reason was no_entry.
+    SwapPass warm;
+    warm.carry_whole = 10310;
+    warm.carry_travels = 21115ull << 20;
+    warm.carry_plain = 21115ull << 20;
+    warm.carry_no_line = 10310;
+    FoldPass warm_fold;
+    warm_fold.fold_whole = 10310;
+    fnx::l2::pf::fold_tally(warm_fold, dfold::Why::NoEntry);
+    warm_fold.fold_delta = 0;
+
+    // The next request in that same process: 62 rows, 0 streamed. It asks a fresh bundle, and a fresh bundle says
+    // zero -- which is the whole of the fix, and what a reader of the log needs to be able to trust.
+    SwapPass quiet;
+    check(quiet.carry_delta == 0 && quiet.carry_whole == 0, "a pass that streams nothing answers 0 delta / 0 whole");
+    check(quiet.carry_travels == 0 && quiet.carry_plain == 0, "and 0 of 0 MiB, not the 21115 the pass before it moved");
+    check(quiet.carry_no_line == 0 && quiet.carry_no_payload == 0 && quiet.carry_not_worth == 0 &&
+              quiet.carry_unnamed == 0 && quiet.carry_not_held == 0 && quiet.carry_mismatch == 0,
+          "and every swap refusal reason answers 0 rather than inheriting no_line 10310");
+
+    FoldPass quiet_fold;
+    bool tallies_clear = true;
+    for (int k = 0; k < 16; ++k)
+        if (quiet_fold.fold_why[k] != 0) tallies_clear = false;
+    check(quiet_fold.fold_delta == 0 && quiet_fold.fold_whole == 0 && quiet_fold.fold_marked == 0 &&
+              quiet_fold.fold_basis_up == 0 && quiet_fold.fold_base_bytes == 0 && tallies_clear,
+          "a fresh FoldPass says 0 folded / 0 whole / 0 marked / 0 bases and no reason tallied");
+
+    // ... and the bundles are values: the warm pass's line does not change because a later pass printed zeros.
+    check(warm.carry_whole == 10310 && warm.carry_travels == (21115ull << 20) && warm_fold.fold_whole == 10310 &&
+              warm_fold.fold_why[1] == 1,
+          "and the pass that did stream keeps its own figures beside it, unread by the pass after it");
+
+    // Where a refusal lands, because the log reads the slots by position (l2_pf.cu:1697-1710).
+    FoldPass folded;
+    folded.fold_delta = 3;
+    const dfold::Why reasons[] = {dfold::Why::NoEntry, dfold::Why::NoMirror, dfold::Why::Digest, dfold::Why::Marked,
+                                  dfold::Why::RankOver, dfold::Why::Overflows};
+    for (const dfold::Why w : reasons) fnx::l2::pf::fold_tally(folded, w);
+    fnx::l2::pf::fold_tally(folded, dfold::Why::NoEntry);   // twice, as 10310 rows did
+    check(folded.fold_why[1] == 2 && folded.fold_why[8] == 1 && folded.fold_why[9] == 1 && folded.fold_why[11] == 1 &&
+              folded.fold_why[3] == 1 && folded.fold_why[10] == 1,
+          "each reason tallies into the slot the fold line prints it in");
+    check(folded.fold_why[0] == 0, "and slot 0 stays empty: it is the switch-was-off slot, never a count");
+
+    // A reason outside the dictionary is not a free write past the end of the array.
+    fnx::l2::pf::fold_tally(folded, static_cast<dfold::Why>(static_cast<int>(dfold::Why::Count_) + 40));
+    int inside = 0;
+    for (int k = 0; k < 16; ++k) inside += folded.fold_why[k];
+    check(inside == 7, "and a reason the dictionary does not have is refused, not written somewhere");
+
+    // The pass line's shape, so a reader can tell "this pass streamed nothing" from "this pass streamed and folded
+    // nothing": the two differ by the streamed count the same line carries, and by nothing else.
+    check(quiet.carry_plain == quiet.carry_travels && quiet.carry_delta == 0,
+          "a pass with nothing to move reports plain == travels at zero, which is a saving of zero and not a lie");
+}
+
 static int knob_child(const KnobSet& k) {
     if (k.fold) ::setenv("FNX_PF_DELTA_FOLD", k.fold, 1);
     else ::unsetenv("FNX_PF_DELTA_FOLD");
@@ -1031,6 +1102,9 @@ int main() {
     // 11 and 12: Step 3b-1's composition parity, and its ledger of streamed rows
     decode_parity_check();
     stream_ledger_check();
+
+    // 13: the per-pass figures, and 10: who sizes the ledger
+    pass_stats_check();
 
     // 10
     boot_order_check();

@@ -189,6 +189,13 @@ public:
     // address tables. Returns the organs whose bytes actually landed. Off, no file is read, no bank opened and no
     // CUDA call made, so a run without the switch keeps exactly the layout and the loop it always had.
     int naturalize_seats();
+    // FNX_PF_DELTA_FOLD_SRC only. Reads the ledger of streamed rows that may travel as a base plus a difference,
+    // once, before this process makes its first prompt pass. The warm 1100-token pass is the only pass a start-up
+    // streams thousands of experts through (run/20261222-074007/s3bon:132-171), so a ledger first read at the
+    // quiet boundary afterwards folds nothing at all. Host work only: it opens the asset banks, checks each row's
+    // base and writes a host table -- no seat, no weight, no CUDA call -- so it is safe before a single window
+    // exists. With FNX_PF_DELTA_FOLD=0 it opens nothing, notes nothing and says nothing. Rows noted.
+    int fold_source_note();
     // FNX_L2_NATURALIZE only. Does the ledger still have an organ this process has not seated? The serve loop asks
     // this before it sleeps, for the same reason it asks the one above: a five second wait between looks is what
     // h_zb1 waited an idle hour on. True until the ledger has been armed, false with the switch off, once the quota

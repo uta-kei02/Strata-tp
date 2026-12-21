@@ -1892,7 +1892,7 @@ bool nat_open_bank(NatState& st, const std::string& p, int& bi_out, std::string&
 // difference, without seating anything.
 //
 // Step 3a wrote a fold entry for an organ this process *seated*: the graduation knew the row, so the tier was told
-// about it on the way (engine.cu:2435-2481). Every other streamed row of a real run answered no_entry -- all
+// about it on the way (engine.cu:2447-2494). Every other streamed row of a real run answered no_entry -- all
 // 10,310 of them, in run/20261222-041141/s3aon/strata-tp.log:133 -- and nothing folded, because a tier that has
 // never been told a row is a base, or is a difference, has no way to invent one.
 //
@@ -2103,6 +2103,19 @@ int nat_fold_src_note(NatState& st, const Model& m) {
     return noted;
 }
 }  // namespace
+
+// FNX_PF_DELTA_FOLD_SRC: read the streamed-row ledger before the first prompt pass instead of after it.
+// run/20261222-074007/s3bon ran the only pass this process streams thousands of experts through -- the warm
+// 1100-token one, :132-134 with 10310 streamed rows and no_entry for every one of them -- and noted the ledger
+// afterwards, at :154; the three requests that followed (:158 / :161 / :171) streamed nothing, so the fold never
+// fired on a request anyone waited for. Noting it at load needs no quiet boundary because none of the note
+// touches a device: the banks are pread, each base is compared host-side, and what gets written is
+// delta_fold.hpp's host row table. The quiet boundary keeps asking through naturalize_seats() and finds it done
+// (NatState::fold_src_done), so a front end that never reaches the load hook still gets its ledger.
+int Engine::fold_source_note() {
+    if (!fnx::deltafold::src_on()) return 0;   // off: no file opened, no row noted, no word said
+    return nat_fold_src_note(nat_state(), m_);
+}
 
 // Does the graduation's ledger still hold an organ this process has not seated? The serve loop asks this before it
 // sleeps, exactly as it asks the one above it (engine.cu:1394). Off, and once the quota is seated or the pass has
