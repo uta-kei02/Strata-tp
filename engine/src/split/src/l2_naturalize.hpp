@@ -599,6 +599,10 @@ struct Action {
     int expert = -1;        // layer * n_experts + expert, the number the tables index by
     Move card[8];
     int cards_used = 0;
+    // Which generation of the caller's ledger this seat's answer belongs to. plan() cannot know it -- only the
+    // party that filled the seat and wrote the line does -- so the writer stamps it before it applies the plan.
+    // 0 says no line was written, and an undo then forgets the row the way a reshaped arena does.
+    unsigned long long seated_gen = 0;
 };
 
 struct Plan {
@@ -773,21 +777,39 @@ inline void apply(const Plan& p, const Write& w, const SlotBase& sb) {
         }
 }
 
+// Who hands back the ledger line a seat carries. The Step 2c swap ledger (l2_evac_book.hpp's Ledger) is keyed by
+// exactly the number Action::expert holds -- the model's own wide row -- so one organ is one line however many cards
+// it sits on, and the hook is called once per action.  An organ whose bytes landed wrote a line naming what the seat
+// holds; a plan that hands the seat back without saying so leaves the ledger promising a base that is no longer in
+// front of it, which is a wrong count at best and a difference added onto somebody else's weights at worst.
+//
+// Null (the default) is every caller that carries no ledger, and it changes nothing about the seats: the eight
+// desk calls that existed before this hook are exactly that call.
+struct Cancel {
+    void* ctx = nullptr;
+    bool (*forget)(void* ctx, int expert, unsigned long long seated_gen) = nullptr;
+};
+
 // Back to exactly the layout before the plan, newest organ first: its seat goes back to the victim it displaced,
 // and that expert's slot number goes back to what it was. An organ that evicted nothing leaves an empty seat, which
-// is where a zero boot put it in the first place.
-inline void undo(const Plan& p, const Write& w) {
+// is where a zero boot put it in the first place. Once the seat is back, cx (when there is one) is told the organ
+// is no longer there, with the generation the seat was stamped at -- so the ledger forgets this organ's line and
+// never a newer one written by a later boundary.
+inline void undo(const Plan& p, const Write& w, const Cancel* cx = nullptr) {
     for (size_t k = p.actions.size(); k-- > 0;) {
         const Action& a = p.actions[k];
+        bool gave_back = false;
         for (int c = a.cards_used; c-- > 0;) {
             const Move& mv = a.card[c];
             if (!mv.taken) continue;
+            gave_back = true;
             if (w.set_owner) w.set_owner(w.ctx, c, mv.pool, mv.seat, mv.victim);
             if (w.set_slot_of) {
                 w.set_slot_of(w.ctx, c, a.expert, EMPTY);
                 if (mv.victim >= 0) w.set_slot_of(w.ctx, c, mv.victim, mv.victim_slot);
             }
         }
+        if (gave_back && cx && cx->forget) cx->forget(cx->ctx, a.expert, a.seated_gen);
     }
 }
 

@@ -1746,6 +1746,18 @@ struct NatRow {
     int n_segs = 0;
 };
 
+// One naturalized seat, as the party that filled it remembers it: which card's pool and seat, which expert answers
+// from there, and which generation of the swap ledger wrote the line naming it. FNX_PF_DELTA_SWAP is the only thing
+// that fills this list, and it exists because a seat is not the organ's forever -- an arena lend takes the slot back
+// (arena_set), and the ledger has to stop promising a base that is no longer sitting in front of it.
+struct NatSeat {
+    int card = -1;
+    int pool = -1;
+    int seat = -1;
+    int expert = -1;                  // layer * NEXP + expert: the ledger's own row number
+    unsigned long long gen = 0;
+};
+
 struct NatState {
     bool armed = false;
     bool done = false;
@@ -1768,6 +1780,10 @@ struct NatState {
     // A plan answers for the organs it was handed this time, and the closing line has to answer for the ledger, so
     // the two are kept apart rather than one of them printed as if it were the other.
     std::vector<int> verdict;
+    // Every seat a graduation holds right now, per card. A slot lent to K/V erases what sat in it, and the line
+    // naming it has to be taken back with the slot -- so the seat, its expert and its generation are kept here for
+    // the one path that takes a slot back (arena_set's lending side).
+    std::vector<NatSeat> seats;
 };
 NatState& nat_state() {
     static NatState s;
@@ -2620,6 +2636,7 @@ int Engine::naturalize_seats() {
             }
             cm.wrote = true;
         }
+        unsigned long long land_gen = 0;   // the ledger generation this seat was stamped at; 0 when none was written
         // FNX_PF_DELTA_SWAP: and what the seat holds now, by name. A difference may only ever be added onto weights
         // that are provably in front of it, so the party that filled the seat is the party that has to say what it
         // filled it with: a delta seat reports its base, a whole-row seat reports the row. A seat nothing can name is
@@ -2631,13 +2648,19 @@ int Engine::naturalize_seats() {
             const std::string& hex = nr.is_delta ? nr.base_hex : nr.land_hex;
             l2::evac::Ledger& lg = l2::evac::swap_ledger();
             if (seated && !hex.empty() && hex.size() < 33 && lg.rows() == NL * NEXP) {
-                ++l2::evac::swap_gen();
+                const unsigned long long gen = ++l2::evac::swap_gen();
                 l2::evac::BaseKey hk;
                 std::memcpy(hk.digest, hex.c_str(), hex.size() + 1);
                 hk.row_id = nr.is_delta ? nr.base_row : nr.row_id;
                 hk.bytes = nr.bytes;
                 hk.crc64 = nr.is_delta ? nr.base_crc : nr.land_crc;
-                (void) lg.note_held(a.expert, l2::evac::swap_gen(), hk);
+                (void) lg.note_held(a.expert, gen, hk);
+                land_gen = gen;
+                // And where the seat is. The line above says what a difference may be added onto; this says which
+                // slot has to speak up when the arena lends that slot to K/V and the base stops being there.
+                for (int c = 0; c < a.cards_used; ++c)
+                    if (a.card[c].taken)
+                        st.seats.push_back({c, a.card[c].pool, a.card[c].seat, a.expert, gen});
             }
         }
         // The images, not the wide stage, are what the stream still has to read: a seat is what stays alive past
@@ -2646,6 +2669,7 @@ int Engine::naturalize_seats() {
             if (!img[(size_t) c].empty()) staged.emplace_back(std::move(img[(size_t) c]));
         fnx::nat::Plan one;
         one.actions.push_back(a);
+        one.actions.back().seated_gen = land_gen;
         fnx::nat::apply(one, writer, firsts);
         ++landed;
     }
@@ -2702,6 +2726,38 @@ int Engine::naturalize_seats() {
     return landed;
 }
 
+// A slot lent to K/V stops holding whatever sat in it, and a naturalized organ is one of the things that can: the
+// seat is bought out of the arena pool like any other, and the swap ledger keeps saying "the base is home for this
+// row" until somebody says otherwise.  Nobody else can know it happened, so the party that seats the organ keeps the
+// seat's address (NatState::seats) and this takes the ledger line back with the slot -- through the very Cancel hook
+// l2_naturalize.hpp's undo() uses, so an undo and an arena lend hand a seat back the one way.  A row whose line is
+// gone resolves to Whole, which is the safe side: the next plan carries the row instead of a difference onto weights
+// it is no longer sure of, and the swap counters stop counting seats that are not there.  Off -- the default -- the
+// list is empty, nothing is asked and nothing is printed, exactly as before the switch existed.
+void nat_take_back_lent(int card, int pool, int from, int to) {
+    if (!l2::evac::pf_delta_swap()) return;
+    NatState& st = nat_state();
+    if (from >= to || st.seats.empty()) return;
+    fnx::nat::Cancel cx;
+    cx.ctx = nullptr;
+    cx.forget = [](void*, int expert, unsigned long long gen) -> bool {
+        return l2::evac::cancel_graduation(expert, gen);
+    };
+    size_t keep = 0;
+    int taken = 0;
+    for (const NatSeat& s : st.seats) {
+        if (s.card == card && s.pool == pool && s.seat >= from && s.seat < to) {
+            if (cx.forget) cx.forget(cx.ctx, s.expert, s.gen);
+            ++taken;
+        } else
+            st.seats[keep++] = s;
+    }
+    st.seats.resize(keep);
+    if (!taken) return;
+    std::fprintf(stderr, "fnx: naturalize: %d organ(s) lent their slot to K/V: the swap ledger forgets their bases, "
+                         "and those rows travel whole again\n", taken);
+}
+
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
 // the slots come back and are filled again at once (arena_refill). Every card idle first: a window or a prompt pass in
 // flight may read a slot being lent, or a page being given back
@@ -2718,6 +2774,7 @@ void Engine::arena_set(int w) {
         if (to > ec.n[ec.arena_pool] - EXPERT_WINDOW_SLOTS) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
         arena_slots(ec, from, to, b.st);
         ck(cudaStreamSynchronize(b.st), "arena: slots");
+        if (to > from) nat_take_back_lent(c, ec.arena_pool, from, to);   // a lent slot takes its graduation with it
         if (to < from) arena_refill(c, from, to);
     }
     if (w > arena_w_) {

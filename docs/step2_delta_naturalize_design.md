@@ -524,11 +524,21 @@ L2→L1 の昇格、および L1 が持たない行の埋め合わせを、**行
   （`__global__` は 1 行も増やしていない）。`base + payload` を載せる fold kernel と、
   3.3.4 の `travels` が実測で効き始めるのは Step 3 以降。ここを盛るまで swap の OCuLink 利得は
   上限値（モデル）であり、Run 6b の `travels` を実測利得として報告しないこと。
-- **帰化取消と差分台帳**: 帰化のロールバックは `l2_naturalize.hpp:779` の `undo()` が席を戻すが、
-  差分台帳の `clear_delta()`（`l2_evac_book.hpp:634`）を呼ぶ本番経路は**現状 0 件**
-  （grep 実測: 呼び手は `l2_swap_plan_test.cpp:295,297` のみ）。取消後も `resolve()` は
-  `Whole` 側へ倒れるので配送は壊れないが、**swap の行数カウンタが実際より多く見える**。
-  「取消時に誰が台帳を消すか（`undo` の中か、席の再 `note_held` で上書きするか）」は Step 3 の要判断。
+- **帰化取消と差分台帳（解決済み・Step 2c 仕上げコミット）**: 取消は `undo()`
+  （`engine/src/split/src/l2_naturalize.hpp:798`、第 3 引数に新設の `Cancel`（`:788`）を既定 `nullptr` で受ける）が
+  席を戻した直後、**organ（action）ごとに 1 回** `cx->forget(expert, seated_gen)` を呼ぶ（`:812`）。
+  `seated_gen` は `Action` の新フィールド（`:605`）で、席を埋めた側＝`engine.cu:2672` が書き手の世代を刻む。
+  台帳側は `Ledger::cancel_graduation(row, gen)`（`engine/src/split/src/l2_evac_book.hpp:653`）が
+  `clear_delta()`（`:634`）と `clear_held()` の 2 行を一緒に消し、既定 OFF を尊重する free ラッパ
+  `evac::cancel_graduation()`（`:774`）が呼び口の門になる。取消後の `resolve()` は `Whole`（`Why::NoLedger`）へ
+  倒れるので、**swap の行数カウンタは実席と一致する**（回帰: `engine/src/split/tools/l2_swap_plan_test.cpp`
+  「7b」ブロック取消→`counts().delta == 0`、世代不一致は消えない、`gen == 0` は arena 再確保相当で全消し、
+  既定 OFF では共有台帳を 1 行も触らない）。
+  engine の**実取消経路は `arena_set()` の貸出側**（`engine/src/split/src/engine.cu:2777` の `to > from`）で、
+  `FNX_PF_DELTA_SWAP` ON 限定の `nat_take_back_lent()`（`:2737`）が `NatState::seats`（`:1786`、席を埋めた側が
+  `:2663` で記録）から貸された枠 `[from, to)` に座る帰化席を引いて、同じ `Cancel` 実装経由で台帳を消す。
+  `FNX_PF_DELTA_SWAP=0` では `seats` は空のまま・`nat_take_back_lent()` は即 return で、**既定は 1 バイトも変わらない**。
+  尚、席そのものの返却语义（貸出時に organ の表がどこへ戻るが）は既存 arena の挙動のまま（Step 3 の実測事項）。
 - 蒸留成果物の実テンソル形状（`xmoe_rw` 側 jit_synthesis の出力 dtype / 形状）と、
   1.2 の `rank` 上限 64・1.4 の int32 制約が実データで足りるか（**2a/2b/2c はいずれも合成データで
   検証済み。実教師成果物では未検証**）。

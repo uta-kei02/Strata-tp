@@ -644,6 +644,22 @@ public:
         return true;
     }
 
+    // A graduation taken back: the seat that carried the organ is gone, so everything the ledger says about that
+    // row has to go with it - both the difference it was made of and the name of what the seat held. A generation
+    // is honoured the way the two clears above honour it, so an old rollback cannot wipe what a newer boundary
+    // wrote; generation 0 means the caller never stamped a line, and the row is forgotten the way a reshaped arena
+    // forgets every line. Either way the row falls back to Whole, which is the safe answer: a plan that cannot name
+    // a base carries the whole row rather than a difference onto weights it is no longer sure of.
+    bool cancel_graduation(int row, unsigned long long gen) {
+        if (!gen) {
+            clear(row);
+            return true;
+        }
+        const bool gone = clear_delta(row, gen);
+        const bool free = clear_held(row, gen);
+        return gone || free;
+    }
+
     // Everything the ledger knows, for a status line or a desk test: the width of the swap it could offer if every
     // base turned out to be held, which is the ceiling the plan is measured against.
     SwapCount counts() const {
@@ -750,6 +766,17 @@ inline int burst_threads() {
 // off means none of this is asked: no ledger line is read, no plan is made, and a burst, a promote and a prefill pass
 // behave byte for byte as they did before the branch existed.
 inline bool pf_delta_swap() { return env_safe("FNX_PF_DELTA_SWAP", 0) != 0; }
+
+// The one cancel the engine calls when a naturalized seat is taken back (an arena lend, a rollback): off -- the
+// default -- nothing was ever written to this ledger, so there is nothing to forget and the call leaves every byte
+// of the switch's own path as it found it. The row is the model's own wide row, which is the same number the seat's
+// expert id carries (engine.cu's note_delta / note_held), so the caller passes what it has.
+inline bool cancel_graduation(int row, unsigned long long gen) {
+    if (!pf_delta_swap()) return false;
+    Ledger& l = swap_ledger();
+    if (row < 0 || row >= l.rows()) return false;
+    return l.cancel_graduation(row, gen);
+}
 
 // how many rows one boundary's burst may carry as differences at a time. A cap and never a target: a boundary that
 // names fewer rows than this takes fewer, and a row that does not fit is left for the next boundary. 1 .. 4096.

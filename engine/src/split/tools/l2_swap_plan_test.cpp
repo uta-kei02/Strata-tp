@@ -16,7 +16,11 @@
 //   7. clearing - a landing drops both lines, a generation-guarded clear leaves a newer line alone, and a reshaped
 //      arena forgets everything (which is what makes a rollback go back to whole rows);
 //   8. races - a reader looking over a writer's shoulder never sees half a line;
-//   9. the knobs, every one off by default.
+//   9. the knobs, every one off by default;
+//  10. the cancel path - a graduation taken back (an undo, an arena lending its slot) takes the ledger line naming
+//      it with it, so the swap counters say what the seats actually are; an older generation cannot wipe a newer
+//      line, a caller that stamped nothing forgets the row the way a reshaped arena does, and with
+//      FNX_PF_DELTA_SWAP off the whole path touches nothing.
 // Exit 0 when all pass; each failure printed.
 #include <atomic>
 #include <cstdio>
@@ -28,6 +32,7 @@
 #include <cstdlib>
 
 #include "../src/l2_evac_book.hpp"
+#include "../src/l2_naturalize.hpp"      // the seat, its mirrors and the cancel an undo hands a ledger
 
 static int fails = 0;
 static void check(bool ok, const std::string& m) {
@@ -311,6 +316,115 @@ int main() {
         check(lk.rows() == 0, "a negative shape is no arena");
         Delta dd;
         check(!lk.get_delta(0, dd) && !lk.held_of(0, h), "and no row is readable in it");
+    }
+
+    // -------------------  7b. a graduation taken back takes the ledger's line about it back too
+    //
+    // engine.cu seats an organ and writes two lines: the difference it is made of (note_delta) and the name of what
+    // the seat holds (note_held).  A slot is not the organ's forever -- an arena lend hands the slot to K/V -- and a
+    // ledger that still says "the base is home" after that sends a difference onto weights that are not there.  The
+    // undo path is what takes the line back, through the Cancel hook l2_naturalize.hpp now carries; this is that
+    // path wired the way engine.cu wires it, on the CPU alone.
+    {
+        Ledger lk;
+        lk.reset_rows(2048);
+        const unsigned long long RB = 1 << 20;
+        const BaseKey b = key('m', 7, RB, 7);
+        const int row = 1031;                       // layer * n_experts + expert, the number the seat reports
+        lk.note_delta(row, 5, "LOWRANK_DELTA", b, nullptr, 32, RB, 0, 40);
+        lk.note_held(row, 5, b);
+        Delta d;
+        Held h;
+        Why why = Why::None;
+        check(lk.counts().delta == 1, "while the organ holds its seat the row counts as a swap");
+        lk.held_of(row, h);
+        check(lk.resolve(row, &h.key, d, &why) == Carry::BasePlusDelta, "and a plan carries it as a difference");
+
+        // the seat, the two mirrors it publishes, and the cancel -- one organ, one card, one free seat
+        struct Mir {
+            std::vector<int> slot_of;
+            std::vector<int> owner;
+        } mir{{std::vector<int>(2048, -1)}, {std::vector<int>(4096, -1)}};
+        fnx::nat::Write w;
+        w.ctx = &mir;
+        w.set_slot_of = [](void* ctx, int, int expert, int slot) {
+            Mir* m = static_cast<Mir*>(ctx);
+            if (expert >= 0 && expert < (int) m->slot_of.size()) m->slot_of[(size_t) expert] = slot;
+        };
+        w.set_owner = [](void* ctx, int, int pool, int seat, int own) {
+            Mir* m = static_cast<Mir*>(ctx);
+            const size_t k = (size_t) pool * 1024 + (size_t) seat;
+            if (k < m->owner.size()) m->owner[k] = own;
+        };
+        fnx::nat::Plan one;
+        fnx::nat::Action a;
+        a.organ = 0;
+        a.expert = row;
+        a.cards_used = 1;
+        a.card[0].card = 0;
+        a.card[0].pool = 0;
+        a.card[0].seat = 41;
+        a.card[0].taken = true;
+        a.seated_gen = 5;                                   // what the party that wrote the lines stamped
+        one.actions.push_back(a);
+        one.seated = 1;
+        fnx::nat::apply(one, w, fnx::nat::SlotBase{});
+        check(mir.slot_of[(size_t) row] == 41 && mir.owner[41] == row, "the seat lands on both mirrors");
+
+        struct Cx {
+            Ledger* lk;
+            int calls = 0;
+            int expert = -1;
+            unsigned long long gen = 0;
+        } cb{&lk, 0, -1, 0};
+        fnx::nat::Cancel cx;
+        cx.ctx = &cb;
+        cx.forget = [](void* ctx, int expert, unsigned long long gen) -> bool {
+            Cx* c = static_cast<Cx*>(ctx);
+            ++c->calls;
+            c->expert = expert;
+            c->gen = gen;
+            return c->lk->cancel_graduation(expert, gen);
+        };
+
+        // the generation guard first: the boundary that wrote the line is the one that may take it back
+        check(!lk.cancel_graduation(row, 4), "an older rollback cannot wipe a newer boundary's line");
+        check(lk.counts().delta == 1, "and the counter stays where it was");
+
+        fnx::nat::undo(one, w, &cx);
+        check(cb.calls == 1 && cb.expert == row && cb.gen == 5,
+              "one undo names the organ once, with the generation the seat carried - not once per card");
+        check(mir.slot_of[(size_t) row] == -1 && mir.owner[41] == -1, "the seat is back to nobody");
+        check(lk.counts().delta == 0, "and the swap counter goes back with the seat, which is the whole point");
+        check(!lk.get_delta(row, d) && !lk.held_of(row, h), "both lines are gone: the difference and the base's name");
+        check(lk.resolve(row, &h.key, d, &why) == Carry::Whole && why == Why::NoLedger,
+              "the row travels whole again, so a plan can never add a difference onto a base that left");
+
+        // a newer boundary seats the same organ, and a caller with no generation stamped forgets the row outright
+        lk.note_delta(row, 6, "LOWRANK_DELTA", b, nullptr, 32, RB, 0, 40);
+        lk.note_held(row, 6, b);
+        check(lk.counts().delta == 1, "a newer boundary seats the organ again");
+        check(lk.cancel_graduation(row, 0),
+              "a cancel that stamped no generation still clears the row, the way a reshaped arena does");
+        check(lk.counts().delta == 0 && !lk.get_delta(row, d) && !lk.held_of(row, h),
+              "and both lines go with it, older or not");
+
+        // the switch itself: off (the default) there is no ledger to cancel in, and nothing moves
+        {
+            Ledger& g = evac::swap_ledger();
+            g.reset_rows(64);
+            g.note_delta(9, 7, "LOWRANK_DELTA", b, nullptr, 32, RB, 0, 40);
+            g.note_held(9, 7, b);
+            check(g.counts().delta == 1, "the shared ledger knows the row");
+            check(!evac::cancel_graduation(9, 7), "off, the cancel path is not asked at all");
+            check(g.counts().delta == 1, "and the shared ledger keeps every line it had");
+            setenv("FNX_PF_DELTA_SWAP", "1", 1);
+            check(evac::cancel_graduation(9, 7), "on, the generation that wrote the line takes it back");
+            check(g.counts().delta == 0, "and the counter comes down with it");
+            check(!evac::cancel_graduation(-1, 7) && !evac::cancel_graduation(64, 7),
+                  "a row outside the arena is refused rather than guessed at");
+            unsetenv("FNX_PF_DELTA_SWAP");
+        }
     }
 
     // ----------------------------  5b. counts(): the ceiling a plan is measured against
