@@ -14,6 +14,7 @@
 #include "load_trace.hpp"
 #include "zero_boot.hpp"
 #include "l2_naturalize.hpp"   // the graduation's ledger: which organ takes which seat, and what "quiet" has to mean
+#include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
 #include <cuda_runtime.h>
@@ -1690,6 +1691,13 @@ struct NatBank {
     std::string path;
     std::unique_ptr<fnx::bank128::Reader> rd;
     std::string why_open;
+    // A delta bank's meta row -- the basis vectors, or the channel mask (delta_decode.hpp:265).  Read once per bank
+    // rather than once per organ: rank 2 over this model's width is 39 MB of basis, and a quiet boundary seats 16
+    // organs, so an unread meta row would be 16 preads of the same bytes.  `meta_why` non-empty is the bank's
+    // permanent answer, and every organ naming it gets that sentence instead of another read.
+    fnx::delta::Meta meta;
+    bool meta_asked = false;   // the load was attempted: a delta bank's meta row is read once, not once an organ
+    std::string meta_why;
 };
 
 // What this process decided about one organ, once. `asked` caches the verdict, so a bank is opened, its row table
@@ -1703,6 +1711,18 @@ struct NatRow {
     long long row_id = -1;
     std::size_t bytes = 0;
     fnx::nat::Slice slice[NCARD];   // where each card's part of the row begins inside it
+    // ---- a delta row, decided the same one time.  The row a difference adds itself onto lives in another bank
+    // (the ledger's `base=`), and the seat it is decoded into is not one matrix: it is this card's gate|up half in
+    // one block type and this card's down half in another, per card, in card order.  So the row is described by the
+    // segments it really is -- two per card, `2 * NCARD` at most -- each named by ggml's own type name rather than
+    // guessed from a byte count, and delta_decode.hpp refuses a row whose segments do not add up to its width.
+    bool is_delta = false;
+    std::size_t delta_bytes = 0;      // the delta row's own bytes, read out of `bank`
+    int base_bank = -1;               // index into NatState::banks, for the base row
+    long long base_row = -1;          // and its row id (a delta's rows keep their base's ids)
+    fnx::delta::Seg segs[2 * NCARD];
+    int seg_type[2 * NCARD] = {};     // the ggml type behind each segment's name
+    int n_segs = 0;
 };
 
 struct NatState {
@@ -1745,6 +1765,38 @@ inline std::string nat_name(const fnx::nat::Organ& o) {
     return o.organ_id.empty()
                ? ("layer " + std::to_string(o.layer) + ", expert " + std::to_string(o.expert))
                : o.organ_id;
+}
+
+// The two directions a delta needs, for one seat's segments, through ggml-cpu (ds4_gg_cpu.cpp) -- the same reader
+// and writer that produced the GGUF's blocks, so a requantized row is written the way the file it came out of was.
+// The context is the row's own verdict: the segment names were taken from the model's LayerW at arm time, so a name
+// the row did not declare is a refusal here rather than a block type guessed at.  Both calls are function pointers
+// into a struct delta_decode.hpp owns, which is why they take a `const void*` and not this Engine.
+bool nat_codec_to_float(const void* ctx, const char* dtype, const unsigned char* row, std::size_t values,
+                        float* out) {
+    const NatRow* nr = static_cast<const NatRow*>(ctx);
+    if (!nr || !dtype) return false;
+    for (int k = 0; k < nr->n_segs; ++k) {
+        if (nr->segs[k].dtype != dtype) continue;
+        if (nr->segs[k].values != values) return false;
+        return strata::ds4::gguf::gg_row_to_f32(nr->seg_type[k], row, (int64_t) values, out);
+    }
+    return false;
+}
+
+bool nat_codec_from_float(const void* ctx, const char* dtype, const float* row, std::size_t values,
+                          unsigned char* dst) {
+    const NatRow* nr = static_cast<const NatRow*>(ctx);
+    if (!nr || !dtype) return false;
+    for (int k = 0; k < nr->n_segs; ++k) {
+        if (nr->segs[k].dtype != dtype) continue;
+        if (nr->segs[k].values != values) return false;
+        // The reason ggml gives back (an imatrix-only type, a value count that is not whole blocks) is the row's
+        // segment count and format, which delta_decode.hpp already says more precisely than this could.
+        std::string why;
+        return strata::ds4::gguf::gg_quant_row(nr->seg_type[k], row, (int64_t) values, dst, why);
+    }
+    return false;
 }
 }  // namespace
 
@@ -1807,7 +1859,9 @@ int Engine::naturalize_seats() {
         st.rows.resize(st.organs.size());
         int waiting = 0;
         for (size_t k = 0; k < st.organs.size(); ++k) {
-            if (!fnx::nat::organ_is_delta(st.organs[k])) continue;
+            // FNX_L2_NAT_DELTA=1 (default 0) is what lets a delta through to the decoder added below; off, an organ
+            // whose tag is a delta is refused here, before a seat moves, with the same sentence it always said.
+            if (!fnx::nat::organ_is_delta(st.organs[k]) || fnx::nat::delta_on()) continue;
             st.rows[k].asked = true;
             st.rows[k].why = fnx::nat::delta_refusal(st.organs[k]);
             if (++waiting <= 16) std::fprintf(stderr, "fnx: naturalize: %s\n", st.rows[k].why.c_str());
@@ -1991,39 +2045,73 @@ int Engine::naturalize_seats() {
             nr.why = "organ " + nat_name(o) + ": " + err;
             return false;
         }
+        // Open one bank, once, and remember a refusal: check_src is left off because a graduated organ is its own
+        // copy of the truth, not a re-cut of the model's file (bank128.hpp:1222-1227), and a bank that will not open
+        // is remembered closed, so every organ naming it gets the same refusal and the file is not opened again at
+        // every quiet boundary.  The vector grows inside this call, so nothing above or below it holds a reference
+        // into `st.banks` across the call: an organ's bank and a delta's base bank are both open before either
+        // index is looked at.
+        auto open_bank = [&](const std::string& p, int& bi_out, std::string& why) -> bool {
+            int bi = -1;
+            for (size_t z = 0; z < st.banks.size(); ++z)
+                if (st.banks[z].path == p) {
+                    bi = (int) z;
+                    break;
+                }
+            if (bi < 0) {
+                NatBank nb;
+                nb.path = p;
+                nb.rd.reset(new fnx::bank128::Reader());
+                if (!nb.rd->open(p, why)) {
+                    nb.why_open = why;
+                    nb.rd.reset();
+                }
+                st.banks.push_back(std::move(nb));
+                bi = (int) st.banks.size() - 1;
+            }
+            if (!st.banks[(size_t) bi].rd) {
+                why = st.banks[(size_t) bi].why_open;
+                if (why.empty()) why = p + ": refused earlier, and a bank is opened once";
+                return false;
+            }
+            bi_out = bi;
+            return true;
+        };
         int bi = -1;
-        for (size_t z = 0; z < st.banks.size(); ++z)
-            if (st.banks[z].path == path) {
-                bi = (int) z;
-                break;
-            }
-        if (bi < 0) {
-            NatBank nb;
-            nb.path = path;
-            nb.rd.reset(new fnx::bank128::Reader());
-            // check_src left off: a graduated organ is its own copy of the truth, not a re-cut of the model's file
-            // (bank128.hpp:1222-1227). A bank that will not open is remembered closed, so every organ naming it
-            // gets the same refusal and the file is not opened again at every quiet boundary.
-            if (!nb.rd->open(path, err)) {
-                nb.why_open = err;
-                nb.rd.reset();
-            }
-            st.banks.push_back(std::move(nb));
-            bi = (int) st.banks.size() - 1;
-        }
-        if (!st.banks[(size_t) bi].rd) {
-            nr.why = st.banks[(size_t) bi].why_open;
-            if (nr.why.empty()) nr.why = path + ": refused earlier, and a bank is opened once";
+        if (!open_bank(path, bi, err)) {
+            nr.why = err;
             return false;
         }
-        const fnx::bank128::Idx& idx = st.banks[(size_t) bi].rd->index();
+        const unsigned char tag = st.banks[(size_t) bi].rd->index().tag;
+        const bool is_delta = fnx::bank128::delta_tag(tag);
         // The bank's tag is checked again here even though read_row() refuses a delta too: a seat that is planned
-        // and then fails to fill costs a victim's row for nothing, so the organ is refused before the plan.
-        if (fnx::bank128::delta_tag(idx.tag)) {
-            nr.why = path + " holds " + std::string(fnx::bank128::tag_name(idx.tag)) +
+        // and then fails to fill costs a victim's row for nothing, so the organ is refused before the plan.  With
+        // FNX_L2_NAT_DELTA=1 the delta is not refused: it is resolved onto the base the ledger names, and the
+        // refusal below is exactly the one this build gave before the switch existed.
+        if (is_delta && !fnx::nat::delta_on()) {
+            nr.why = path + " holds " + std::string(fnx::bank128::tag_name(tag)) +
                      " bytes, which add onto a base: this build seats whole rows, and Step 2 decodes the deltas";
             return false;
         }
+        std::string bpath;
+        int bbi = -1;
+        if (is_delta) {
+            if (o.base_ref.empty()) {
+                nr.why = "organ " + nat_name(o) + " carries " + std::string(fnx::bank128::tag_name(tag)) +
+                         " bytes and names no base=: a difference with no base named is a difference that cannot be "
+                         "checked against the weights it was learned on";
+                return false;
+            }
+            if (!fnx::bank128::resolve_ref(o.base_ref, bpath, err)) {
+                nr.why = "organ " + nat_name(o) + ": " + err;
+                return false;
+            }
+            if (!open_bank(bpath, bbi, err)) {
+                nr.why = "the base " + bpath + " of organ " + nat_name(o) + ": " + err;
+                return false;
+            }
+        }
+        const fnx::bank128::Idx& idx = st.banks[(size_t) bi].rd->index();
         const fnx::bank128::Row* r = fnx::bank128::row_at(idx, o.row_id);
         if (!r) {
             nr.why = path + " holds no row " + std::to_string(o.row_id);
@@ -2051,8 +2139,27 @@ int Engine::naturalize_seats() {
             const LayerW& L = m_.cards[(size_t) c].L[(size_t) o.layer];
             card_bytes[c] = L.gu_e_stride + L.down_e_stride;
         }
-        if (!fnx::nat::row_slices(r->bytes, card_bytes, NCARD, nr.slice, err)) {
-            nr.why = path + " row " + std::to_string(o.row_id) + ": " + err;
+        // A seat's width and a row's width are the same number for a whole row and different ones for a difference.
+        // A whole row is the cards' slices joined in card order, so the index's `bytes` is the width the seat holds.
+        // A delta row stores only its own part -- rank coefficients, masked channels, or one bit plane -- while what
+        // lands in the seat is the row that difference was measured over: the base bank's row of the same id.  So the
+        // width a delta's seat holds comes from the base's row table, and the delta's own width travels beside it as
+        // `delta_bytes` for the read below.  delta_decode.hpp is what reconciles the two, once per row.
+        const fnx::bank128::Idx* bidx = nullptr;
+        const fnx::bank128::Row* brow = nullptr;
+        std::size_t seat_bytes = r->bytes;
+        if (is_delta) {
+            bidx = &st.banks[(size_t) bbi].rd->index();
+            brow = fnx::bank128::row_at(*bidx, o.row_id);
+            if (!brow) {
+                nr.why = "the base " + bpath + " holds no row " + std::to_string(o.row_id) +
+                         ", which is the row this delta carries: a delta's rows keep their base's ids";
+                return false;
+            }
+            seat_bytes = brow->bytes;
+        }
+        if (!fnx::nat::row_slices(seat_bytes, card_bytes, NCARD, nr.slice, err)) {
+            nr.why = (is_delta ? bpath + " row " : path + " row ") + std::to_string(o.row_id) + ": " + err;
             return false;
         }
         // Would the two halves actually fit one seat? apply() is all-or-nothing per organ, so a seat too small has
@@ -2071,7 +2178,107 @@ int Engine::naturalize_seats() {
         }
         nr.bank = bi;
         nr.row_id = o.row_id;
-        nr.bytes = r->bytes;
+        nr.bytes = seat_bytes;
+        // ---- a delta, resolved.  Three things have to be true before a difference is ever added: the base is the
+        // base the encoder folded (row for row, check value for check value), the bank carries the meta its tag
+        // needs, and the seat's own two formats per card are the width and the names the delta was measured over.
+        // All three are decided once per organ, here, and none of them is re-checked at the copies.
+        if (is_delta) {
+            std::string hex, derr;
+            if (!fnx::delta::base_digest_of_index(*bidx, o.base_ref, hex, derr)) {
+                nr.why = "organ " + nat_name(o) + ": " + derr;
+                return false;
+            }
+            if (idx.delta.base_digest != hex) {
+                nr.why = path + " was learned on a base that folds " + idx.delta.base_digest + ", and " + bpath +
+                         " folds " + hex + " out of its own row table: the difference is added onto the weights it "
+                         "was trained on, not onto a bank that looks similar";
+                return false;
+            }
+            NatBank& nb = st.banks[(size_t) bi];
+            if (!nb.meta_asked) {
+                nb.meta_asked = true;
+                if (!fnx::delta::load_meta(*nb.rd, nb.meta, nb.meta_why)) nb.meta.bytes.clear();
+            }
+            if (!nb.meta_why.empty()) {
+                nr.why = path + ": " + nb.meta_why;
+                return false;
+            }
+            // The base row's width is the seat's width, which row_slices() above already demanded of both cards; what
+            // is left to say here is that the base names weights at all.  A delta's own bytes are narrower or wider
+            // than that by their tag's arithmetic, and decode_row() is where those two widths are reconciled.
+            if (brow->bytes == 0) {
+                nr.why = "the base " + bpath + " row " + std::to_string(o.row_id) + " is recorded as 0 bytes: a "
+                         "difference adds itself onto weights, and this base row names none";
+                return false;
+            }
+            // The segments the seat really is: gate|up and down, per card, in card order, named by ggml rather than
+            // guessed from a byte count.  A seat whose formats ggml cannot name is refused here -- a decoded row
+            // seated in a format nobody can read is the silent wrong answer this pass exists to avoid.
+            int nseg = 0;
+            std::size_t off = 0;
+            for (int c = 0; c < NCARD; ++c) {
+                const LayerW& L = m_.cards[(size_t) c].L[(size_t) o.layer];
+                const int tgu = (int) L.gu_e.type, tdn = (int) L.down_e.type;
+                const char* gname = strata::ds4::gguf::gg_type_name(tgu);
+                const char* dname = strata::ds4::gguf::gg_type_name(tdn);
+                if (!gname || !dname) {
+                    nr.why = "card " + std::to_string(c) + "'s seat for layer " + std::to_string(o.layer) +
+                             " is a block type ggml has no name for: nothing can be requantized into it";
+                    return false;
+                }
+                if (L.gu_e.n_out <= 0 || L.gu_e.n_in <= 0 || L.down_e.n_out <= 0 || L.down_e.n_in <= 0) {
+                    nr.why = "card " + std::to_string(c) + "'s seat for layer " + std::to_string(o.layer) +
+                             " has a matrix with no shape to decode";
+                    return false;
+                }
+                if (L.gu_e.row_bytes * (std::size_t) L.gu_e.n_out != L.gu_e_stride ||
+                    L.down_e.row_bytes * (std::size_t) L.down_e.n_out != L.down_e_stride) {
+                    nr.why = "card " + std::to_string(c) + "'s seat for layer " + std::to_string(o.layer) +
+                             " is not rows of its own row_bytes: a segment would be decoded at a width it was not "
+                             "written at";
+                    return false;
+                }
+                const std::size_t vgu = (std::size_t) L.gu_e.n_out * (std::size_t) L.gu_e.n_in;
+                const std::size_t vdn = (std::size_t) L.down_e.n_out * (std::size_t) L.down_e.n_in;
+                if (strata::ds4::gguf::gg_row_bytes(tgu, (int64_t) vgu) != L.gu_e_stride ||
+                    strata::ds4::gguf::gg_row_bytes(tdn, (int64_t) vdn) != L.down_e_stride) {
+                    nr.why = "card " + std::to_string(c) + " seats layer " + std::to_string(o.layer) + " as " +
+                             std::to_string(L.gu_e_stride) + " + " + std::to_string(L.down_e_stride) +
+                             " bytes of " + std::string(gname) + " and " + std::string(dname) +
+                             ", and ggml writes those shapes differently: the delta is decoded into the bytes ggml "
+                             "says, not into these";
+                    return false;
+                }
+                fnx::delta::Seg sg[2] = {{off, vgu, L.gu_e_stride, gname},
+                                         {off + L.gu_e_stride, vdn, L.down_e_stride, dname}};
+                for (int h = 0; h < 2; ++h) {
+                    nr.segs[nseg] = sg[h];
+                    nr.seg_type[nseg] = (h == 0) ? tgu : tdn;
+                    ++nseg;
+                }
+                off += card_bytes[c];
+            }
+            nr.n_segs = nseg;
+            // A quant name asked for by the ledger is a name the seat has to actually be: the decoder requantizes
+            // into the seat's two formats, and a ledger that names a third is asking for weights the seat cannot
+            // hold. The row's own name is compared above (the check this build always made).
+            if (!o.quant_target.empty()) {
+                bool holds = false;
+                for (int k = 0; k < nr.n_segs; ++k)
+                    if (nr.segs[k].dtype == o.quant_target) holds = true;
+                if (!holds) {
+                    nr.why = "organ " + nat_name(o) + " asked for " + o.quant_target + ", and the seat it would take "
+                             "is " + nr.segs[0].dtype + " and " + nr.segs[1].dtype + ": requantizing into a format " +
+                             "the seat does not hold would answer this layer with weights that are not there";
+                    return false;
+                }
+            }
+            nr.is_delta = true;
+            nr.delta_bytes = r->bytes;
+            nr.base_bank = bbi;
+            nr.base_row = o.row_id;
+        }
         nr.ok = true;
         return true;
     };
@@ -2136,15 +2343,44 @@ int Engine::naturalize_seats() {
     // must leave the organs before it seated and this one not seated at all.
     int landed = 0;
     std::vector<std::vector<char>> staged;
+    // One organ's bytes, in the shape a seat holds them: a whole row read straight out of its bank, or a difference
+    // added onto the base it was learned on and requantized back into the seat's own formats.  One row at a time,
+    // and the staging buffer below is the only copy of it that exists -- 2b's contract is no bulk expansion, because
+    // twenty-some banks of composed weights is exactly what makes this box swap (design 1.2).
+    auto stage_row = [&](const NatRow& nr, char* dst, std::string& why) -> bool {
+        std::size_t got = 0;
+        if (!nr.is_delta) return st.banks[(size_t) nr.bank].rd->read_row(nr.row_id, dst, nr.bytes, got, why);
+        std::vector<unsigned char> base(nr.bytes);
+        if (!st.banks[(size_t) nr.base_bank].rd->read_row(nr.base_row, (char*) base.data(), nr.bytes, got, why)) {
+            why = "the base row " + std::to_string(nr.base_row) + ": " + why;
+            return false;
+        }
+        std::vector<unsigned char> drow;
+        if (!st.banks[(size_t) nr.bank].rd->read_row_raw(nr.row_id, drow, why)) {
+            why = "the delta row " + std::to_string(nr.row_id) + ": " + why;
+            return false;
+        }
+        if (drow.size() != nr.delta_bytes) {
+            why = "the delta row " + std::to_string(nr.row_id) + " answered with " + std::to_string(drow.size()) +
+                  " bytes and its index says " + std::to_string(nr.delta_bytes);
+            return false;
+        }
+        fnx::delta::Codec codec;
+        codec.ctx = &nr;
+        codec.to_float = nat_codec_to_float;
+        codec.from_float = nat_codec_from_float;
+        return fnx::delta::decode_row(st.banks[(size_t) nr.bank].rd->index(), st.banks[(size_t) nr.bank].meta,
+                                      drow.data(), drow.size(), base.data(), base.size(), nr.segs, nr.n_segs, codec,
+                                      (unsigned char*) dst, nr.bytes, why);
+    };
     for (const fnx::nat::Action& a : pl2.actions) {
         const int oi = st.ready_org[(size_t) a.organ];
         NatRow& nr = st.rows[(size_t) oi];
         std::string err;
         std::vector<char> stage(nr.bytes);
-        std::size_t got = 0;
         // The row's own check value is verified on the way out (Reader's default): the organ that is about to answer
         // under a graph is the one worth checking, and a bank that fails here stops being asked about.
-        if (!st.banks[(size_t) nr.bank].rd->read_row(nr.row_id, stage.data(), nr.bytes, got, err)) {
+        if (!stage_row(nr, stage.data(), err)) {
             nr.ok = false;
             nr.why = err;
             st.ready_valid = false;

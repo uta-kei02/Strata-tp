@@ -208,6 +208,49 @@ slice する順にすると、両カードで和が一致しなくなる。
 - 停止条件: 基底解決失敗・digest 不一致・合成後の再量子化名が席と不一致・静止境界が取れない —
   いずれも organ を拒否し、席は 1 つも動かない。
 
+#### 3.2.1 Step 2b 実装完了（本コミット・as-built）
+
+3.2 は 2a 時点の計画なので、実装で動いた場所を先に書く。合成 3 関数は `bank_split.hpp:1518` / `:1528` /
+`:1535` から **`delta_decode.hpp:88` / `:98` / `:105`** へ移った（`bank_split.hpp` 側は using alias で
+旧名を残す）。切った差分と載せ戻る差分が同じ畳み込みを共有しなければならないためで、`base_fold_*` と
+`base_digest_of_index()`（`delta_decode.hpp:181`）も同じ理由でこちらへ出した。1.1 と 3.1 の実行番号は
+そのままだが、合成を読んでいる行番号は 2b 以降ここである。
+
+- ノブ `FNX_L2_NAT_DELTA` は既定 OFF・起動時に 1 回だけ読む。`l2_naturalize.hpp:289` の `knob_says` は
+  文字列 `"1"` のみを true とし、`:303` の `delta_on()` がそれを返す。OFF のときの拒否文は Step 1 の
+  `engine.cu:2024`（commit 96371d5c8）から 1 文字も変えていない（いま `engine.cu:2091-2094`）。台帳側の
+  拒否文は `l2_naturalize.hpp:223` の `delta_refusal()` の 1 枚で、全文一致をテストに固定した。
+- 辞書 `base=`（`l2_naturalize.hpp:148`、解決は `bank=` と同じ `bank128::resolve_ref`）。delta タグは
+  `base=` を必須とし（`engine.cu:2098-2104`）、解決した基底資産の `.idx` から `base_digest_of_index()` を
+  作って差分側の `base_digest` と突き合わせる（`engine.cu:2170`）。flat 路（母艦 GGUF 直読）か idx 路
+  （分解済み `.bank128`）かは 6 の判断ではなく **台帳が 1 行ごとに名乗る**（`resolve_ref` が両方を通す）。
+- `quant=` は行の検値名との比較（`engine.cu:2132-2135`）に加えて、**合成後の再量子化先が席が実際に持つ
+  2 dtype のどちらかであること**を要求する（`engine.cu:2249-2258`）。席が持たない名を頼んだ場合は
+  存在しない重量でその層が答えることになるので、こちらは拒否側である。
+- 1 行ずつの合成: `engine.cu:2336` の `stage_row` が基底行を `read_row` で、差分行を `read_row_raw`
+  （`bank128.hpp:1319` / `:1383`）で読み、`delta_decode.hpp:364` の `decode_row` へ渡す。解いた行は
+  1 席ぶんだけを確保し、席へ写したその場で捨てる（0.2 の一括展開禁止の規律）。
+- ggml 橋渡しは `ds4_gg_cpu.cpp:287`（`gg_type_name`）/ `:292`（`gg_row_to_f32`）/ `:302`
+  （`gg_row_bytes`）/ `:309`（`gg_quant_row`）。imatrix を要求する型と block に割り切れない値数は err 付き
+  で拒否する。ggml を含まないビルドでは `:362-365` の同一シンボルが false / 0 を返すだけで不変。
+- `__global__` / `__device__` は 1 つも増やしていない（`engine.cu` の変更は host 制御のみ）。Gate B 実測:
+  増分ビルド RC=0・`build_warning_lines=0`・`cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行
+  （7,516 行一致）・ELF `sm_75 33` / `sm_120 34` 不変。
+- 精度（Gate A 実測）: 3 タグのラウンドトリップで RMSE 4e-8 / cos 1.0（ゼロ差分は基底バイトの恒等一致）、
+  CRC-64/XZ 一致、`rank=0`・範囲外 `chan_mask_off`・負 `plane_index`・不正 `base_digest`・未完
+  `.crdownload`・multi-part 片欠損を明示拒否。BITPLANE は plane 31 が `-2^31` で、面の差分を基底へは
+  乗せない（32 面の合計が 2 の補数の差分になることをケースで固定）。
+- **幅の契約（2b で確定した 1 とおり）**: 席が持つ幅は **基底行の幅**である。`engine.cu:2147-2162` は
+  delta 行に対して `seat_bytes = brow->bytes`（基底 `.idx` の行表）を席幅に使い、差分自身の幅は
+  `nr.delta_bytes` として **読込専用にもう 1 列**保持する（`ACTIVE_CHAN_DELTA` の自前 72 B や plane 1 面は
+  席の幅にならない）。カード分割は `l2_naturalize.hpp:250` の `row_slices(seat_bytes, …)` の 1 枚で、
+  1 とおりは「カード順に連結した行」である（算術は一致し、行内のバイト順は GGUF 順と別物）。
+- `quant=` の実地: Gate C 用資産は母艦と同じ **`iq4_xs`**（`logs/tmp/gatec_step1/plans/graduates_step2.txt` の
+  4 行すべて）。名前は行の quant 名（`engine.cu:2131-2136`）と席が実際に持つ 2 dtype（`:2249-2258`）の
+  両方へ照合されるので、母艦席が持たない型を名乗った差分は stage 前に落ちる。
+- `[High]` 実機裏取り: 上記の幅契約と席順の自己整合は机で証明済みだが、生成一致は Gate C の `det_soft_cmp`
+  で裏取って初めて確定する（1.1 の 6 と同じ境界）。
+
 ### 3.3 Step 2c: **差分で運ぶ**（OCuLink 差分スワップ）
 
 - L2→L1 の昇格、および L1 が持たない行の埋め合わせを、**行の再送ではなく差分で**送る経路。
@@ -282,8 +325,41 @@ slice する順にすると、両カードで和が一致しなくなる。
   `trap` で `--daemon` 復旧と `/health=200` 確認）で、追加する実測項目は
   `det_sanity`（生成が壊れていない）、`det_soft_cmp`（near-tie 許容の差分比較）、
   帰化前後の Decode tok/s、`VmSwap` 非増、Xid 0。
+  2b 向けは同じ-runner の `--step2` モードで、実 `.bank128` へ `encode-delta` を走らせて
+  `graduates_step2.txt`（`tag=... base=... quant=...`）を作り、`FNX_L2_NAT_DELTA=0`（Run 4 互換の拒否）と
+  `=1`（`naturalize: armed -> done`・delta 拒否 0 行）の 2 起跑を 1 コマンドで回す。
 - 差分が実際に **行の再送より少ないバイトで** 帰化したことを、`promote` の転送バイト実測で示す
   （2c の主目的。2b ではまだ行再送なので、この数値は 2c で初めて改善が出る）。
+
+#### 5.1 Gate C の `--step2` モード（as-built・Run 5a / 5b / 5c）
+
+`logs/tmp/gatec_step1/run_gatec_step1.sh --step2` が 2b の実機裏取りを 1 コマンドで回す（Step 1 の Run 1 は
+必ず一緒に走り、Run 2/3/3b/4 は走らない）。資産は `step_2a()` が実 `.bank128` から毎回切り直す。
+
+- **資産**: `make_step2_assets.py` が layer 47 の実基底 `gatec-l47-0010.bank128` へ `encode-delta` を走らせ、
+  `l4/gatec-s2-{zero,rank1,active,plane}-0000.bank128`（各 128 MiB・`.idx` 付き）と `plans/delta/*.manifest` を書く。
+  台帳は `plans/graduates_step2.txt` の 4 行（expert / row = 500..503、tag は `LOWRANK_DELTA` × 2・
+  `ACTIVE_CHAN_DELTA`・`BITPLANE_SLICE`、`base=${ZB128_NVME}/gatec-l47-0010.bank128`、`quant=iq4_xs`）と、
+  1 行目だけ `base` を `gatec-l47-0010.copy.bank128` へ差し替えた `graduates_step2_mismatch.txt`。
+  `ZB128_*` は `plans/geometry.json` の `env` から復元する（`load_zb128_env()`）。
+- **Run 5a（`FNX_L2_NAT_DELTA=0`）**: 3 tag すべてが `carries <TAG>` で拒否され、`armed from …` の Step 2 待ち
+  カウントが出て、`done: 0 of …`（1 席も書かない）ことを見る。文言は Step 1 のまま（`l2_naturalize.hpp:223`、
+  `engine.cu:2093`）。
+- **Run 5b（`=1`）**: `armed` → `done`、`done` 行の 3 数（実着席 / 既存席で回答 / 席が出ない）を実着席 1 席以上で
+  PASS とし、拒否 6 種（`add onto a base` / `was learned on a base that folds` / `holds no row` /
+  `the ledger asked for` / `the ledger says` / `its seat stays empty`）0 行、`det_sanity`、Run 1 との
+  `det_soft_cmp`、Decode tok/s、`VmSwap` 非増、Xid 0 を見る。
+- **Run 5c（mismatch 台帳）**: 差し替えた 1 席だけが `was learned on a base that folds …` で拒否され
+  （`engine.cu:2189-2196`）、`and its seat stays empty` がその 1 席ぶんだけ出て残り 3 席は着くこと。
+- **`[Medium]` Run 5b の解釈注意**: layer 47 の experts 0..448 は既存 L1 席が埋めているため、`done` 行が
+  `held 0 / answered N` になる可能性がある（= 復号が席へ書いていない）。その場合は WARN として区別し、
+  `GATEC_LAYER` で空席側の層へ移して回し直すこと。3 数を読む所は `nat_done_counts()` へ集約した。
+- **stage / 出荷**: 実測バイナリは `logs/tmp/gatec_step1/stage_strata`（`build_sm75/src/split/strata-split-2` への
+  symlink）で、`--step2` の期待 MD5 既定は 2b ビルド、Step 1 既定は昇格ビルド（`STAGE_MD5_ENV` で上書き）。
+  出荷 `out/Strata/engine/strata-split-2-sm75` は非接触のまま。
+- **机上の実測（GPU 非接触）**: `--step2 --dry-run` は `PASS 24 / WARN 0 / FAIL 0`、Step 1 の `--dry-run` は
+  `PASS 14 / WARN 1 / FAIL 0` で据わりのまま。`logs/tmp/gatec_step1/mock/mock_check.sh` は 10 関数を `set -u` で
+  実呼びし、未定義変数 0 件・判定向き 23 件一致（`nat_done_counts` の 5 ケースは engine の実文言そのまま）。
 
 ## 6. 未確定・要実測
 

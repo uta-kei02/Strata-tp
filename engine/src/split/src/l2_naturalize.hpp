@@ -84,6 +84,10 @@ struct Organ {
                                 // way a bank128 ledger names a bank (src/bank128.hpp's resolve_ref). A record with
                                 // no bank is a well-formed record the planner can still seat; it is the engine that
                                 // needs the bytes, and it is the engine that refuses such a record.
+    std::string base_ref;       // the same kind of reference, but to the asset whose rows this organ adds onto: the
+                                // `base=` of a delta record (Step 2 design 1.3). Required by a delta tag and refused
+                                // without it, because a difference with no named base is a difference that cannot be
+                                // checked against the weights it was learned on. A RAW record leaves it empty.
     std::string format_tag = "RAW";   // the tag the bank its rows live in carries. Exact dictionary match: a name
                                       // outside it is a parse refusal, never a quiet fall back to RAW.
 };
@@ -141,6 +145,7 @@ inline bool parse_records(const std::string& text, std::vector<Organ>& out, std:
             else if (k == "quant") o.quant_target = v;
             else if (k == "gate") o.gate = v;
             else if (k == "bank") o.bank = v;
+            else if (k == "base") o.base_ref = v;
             else if (k == "tag") {
                 if (!bank128::tag_known(bank128::tag_from_name(v))) {
                     err = "record line " + std::to_string(ln) + " names a format_tag " +
@@ -287,6 +292,16 @@ inline bool knob_says(const char* v) { return v != nullptr && v[0] == '1' && v[1
 // never asked for.
 inline bool on() {
     static const bool yes = knob_says(std::getenv("FNX_L2_NATURALIZE"));
+    return yes;
+}
+
+// Whether this build decodes a delta, or says what it has always said about one.  Off (the default) is Step 1's
+// engine exactly: a delta organ is refused with delta_refusal()'s sentence, its bytes never read.  On is Step 2b:
+// the record's base is opened, its digest compared with the one the delta was cut against, and the row rebuilt one
+// at a time (split/src/delta_decode.hpp).  Read once, like every other knob here: a build that decides half-way
+// through a run which rows it believes would seat some organs twice and lose others.
+inline bool delta_on() {
+    static const bool yes = knob_says(std::getenv("FNX_L2_NAT_DELTA"));
     return yes;
 }
 

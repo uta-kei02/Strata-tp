@@ -31,15 +31,24 @@
 //       -- is a refusal that says which line, never a quiet fall back to RAW.
 //   10. a ledger row is a whole expert, and a seat is one card's slice of it: row_slices() splits the row the only
 //       way TP can read it -- the cards' slices joined in card order -- and refuses anything that is not that sum
-//       with both numbers named, so an organ cut for one card is never seated whole across two.
+//       with both numbers named, so an organ cut for one card is never seated whole across two;
+//   12. a delta says which rows it adds onto and which quant it answers in (Step 2b): `base=` and `quant=` travel
+//       through the ledger byte for byte, a Step 1 line without `base=` is still readable, the keys next door to
+//       them are still refused, the refusal a Step 1 operator read is the characters the default reads today,
+//       FNX_L2_NAT_DELTA is read once per process and on for exactly "1", and the seat arithmetic never asks about
+//       the tag -- one organ seats, displaces and restores the same way whether it is a row or a difference.  A
+//       difference arrives with two widths, and only one of them is a seat's: its packed bytes are refused by the
+//       same row_slices() that accepts its base's width, which is why the engine reads the seat's width from the base.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "../src/l2_naturalize.hpp"
+#include "../src/delta_decode.hpp"
 
 static int fails = 0;
 static int marked = 0;
@@ -970,6 +979,221 @@ int main() {
         verdict("a ledger row is the cards' slices joined in card order, and anything else is refused by both numbers");
     }
 
+
+    // ---------------------------------------------------------------- 12. a delta names the base it adds onto
+    {
+        // Step 2b's two ledger keys (design 1.3): `base=` names the asset whose rows a difference adds onto, and
+        // `quant=` says which quantization the rebuilt row has to answer in.  Neither is interpreted by the parser.
+        // The base is a reference of the same kind `bank=` is -- the engine resolves it, and only the engine knows
+        // whether the file behind it is there -- and the quant is a name compared with the seat's own names.  What
+        // the parser owns is carrying both exactly, and still refusing a key nobody told it about.
+        std::vector<Organ> got;
+        std::string err;
+        const std::string with_base =
+            "layer=31 expert=279 organ=g7-31-279 row=97 gen=12 crc64=0x2b7575c2b6f84abf "
+            "bank=${ORG}/core.bank128 base=${BASE}/qwen.gguf quant=iq4_xs tag=LOWRANK_DELTA\n";
+        check(fnx::nat::parse_records(with_base, got, err) && got.size() == 1,
+              "a delta record with base= and quant= parses: " + err);
+        if (got.size() == 1) {
+            check(got[0].base_ref == "${BASE}/qwen.gguf",
+                  "and base_ref is carried byte for byte, never resolved here: " + got[0].base_ref);
+            check(got[0].quant_target == "iq4_xs", "and quant= keeps the name it was given: " + got[0].quant_target);
+            check(got[0].format_tag == "LOWRANK_DELTA", "and the tag beside it stays the dictionary's own name");
+            check(got[0].layer == 31 && got[0].expert == 279 && got[0].row_id == 97 && got[0].generation == 12 &&
+                      got[0].payload_crc64 == 0x2b7575c2b6f84abfull && got[0].bank == "${ORG}/core.bank128",
+                  "and no Step 1 field moved out of the way to make room for the two new ones");
+        }
+
+        // A Step 1 ledger is one key shorter and reads exactly as it always did -- Step 1's Gate C Run 4 fed these
+        // very lines to the engine.  An empty base_ref is not a half-parsed delta: it is a whole row.
+        got.clear();
+        const std::string step1 =
+            "layer=31 expert=279 organ=g7-31-279 row=97 gen=12 crc64=0x2b7575c2b6f84abf "
+            "bank=${ORG}/core.bank128 quant=q4_k\n";
+        check(fnx::nat::parse_records(step1, got, err) && got.size() == 1,
+              "the same record without base= still parses: " + err);
+        if (got.size() == 1) {
+            check(got[0].base_ref.empty(), "and its base_ref stays empty, because a whole row adds onto nothing");
+            check(got[0].quant_target == "q4_k", "and the quant a Step 1 ledger named is the quant it still names");
+            check(!fnx::nat::organ_is_delta(got[0]), "and it is still a row this build seats");
+        }
+
+        // A whole row is allowed to say where it came from, and a delta without a base is allowed to be read: the
+        // requirement belongs to the engine, which is the one that needs the weights.  A parser that demanded it
+        // would refuse a file it has always read.
+        got.clear();
+        check(fnx::nat::parse_records("layer=0 expert=3 tag=RAW base=${BASE}/qwen.gguf\n", got, err) &&
+                  got.size() == 1,
+              "a whole row that names a base parses too: " + err);
+        check(got.size() == 1 && got[0].base_ref == "${BASE}/qwen.gguf" && !fnx::nat::organ_is_delta(got[0]),
+              "and the base rides along without turning the row into a difference");
+        got.clear();
+        check(fnx::nat::parse_records("layer=0 expert=3 tag=LOWRANK_DELTA\n", got, err) && got.size() == 1 &&
+                  got[0].base_ref.empty(),
+              "and a delta with no base parses, with the refusal left to the engine: " + err);
+
+        // The keys an operator might type instead are refused, not read as the one they meant: an ignored key is a
+        // rule somebody thought they had set, and `base` is precisely the kind of field a near-miss would silently
+        // drop -- a delta seated against the wrong base answers that layer wrong.
+        static const char* WRONG_KEYS[] = {"bases", "Base", "requant", "delta_base", "base_path", "quant_target"};
+        for (const char* k : WRONG_KEYS) {
+            got.clear();
+            const std::string line = std::string("layer=0 expert=4 ") + k + "=${BASE}/qwen.gguf\n";
+            check(!fnx::nat::parse_records(line, got, err),
+                  "a key spelled next to base= is refused: " + std::string(k));
+            check(err.find("does not know") != std::string::npos && err.find(k) != std::string::npos,
+                  "and the refusal names the key it did not recognise: " + err);
+            check(got.empty(), "and a refused line hands back no half-parsed organ");
+        }
+
+        // The sentence a Step 1 operator read is the sentence the default reads today, character for character:
+        // design 1.2 keeps Run 4's log greppable, so the comparison is the whole string rather than a fragment.
+        Organ named = organ(31, 279);
+        named.format_tag = "LOWRANK_DELTA";
+        check(fnx::nat::delta_refusal(named) ==
+                  "organ g7-31-279 carries LOWRANK_DELTA: its bytes add onto a base, and this build seats whole rows",
+              "the delta refusal is still the same characters it was in Step 1: " + fnx::nat::delta_refusal(named));
+        Organ anonymous;
+        anonymous.layer = 31;
+        anonymous.expert = 279;
+        anonymous.format_tag = "BITPLANE_SLICE";
+        check(fnx::nat::delta_refusal(anonymous) ==
+                  "organ layer 31, expert 279 carries BITPLANE_SLICE: its bytes add onto a base, and this build "
+                  "seats whole rows",
+              "and an organ with no name of its own is named by its layer and expert: " +
+                  fnx::nat::delta_refusal(anonymous));
+
+        // Whether this build decodes is decided once, from a knob that is on for exactly "1".  A static latch lives
+        // for the life of a process, so every spelling needs a process of its own: each child sets the knob and
+        // asks before anybody in it has asked before.
+        struct Spell {
+            const char* value;   // nullptr is the knob not set at all
+            bool expect;
+        };
+        static const Spell SPELLS[] = {{"1", true}, {"0", false}, {"", false},   {"11", false},
+                                       {"yes", false}, {"true", false}, {nullptr, false}};
+        std::string wrong;
+        fflush(nullptr);
+        for (const Spell& sp : SPELLS) {
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                if (sp.value) ::setenv("FNX_L2_NAT_DELTA", sp.value, 1);
+                else ::unsetenv("FNX_L2_NAT_DELTA");
+                const bool asked = fnx::nat::delta_on();
+                const bool again = fnx::nat::delta_on();
+                const bool right = asked == sp.expect && again == sp.expect;
+                if (!right) {
+                    std::fprintf(stderr, "FNX_L2_NAT_DELTA=%s answered %d then %d, wanted %d\n",
+                                 sp.value ? sp.value : "(unset)", (int) asked, (int) again, (int) sp.expect);
+                    std::fflush(stderr);
+                }
+                _exit(right ? 0 : 1);
+            }
+            int st = 0;
+            if (pid < 0 || ::waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+                wrong += wrong.empty() ? std::string(sp.value ? sp.value : "(unset)")
+                                       : std::string(", ") + (sp.value ? sp.value : "(unset)");
+        }
+        check(wrong.empty(), "and only \"1\" turns the decoder on, set in every other spelling or not set at all" +
+                                 (wrong.empty() ? std::string() : ": not " + wrong));
+
+        // ... and in the process that has answered, turning the knob afterwards changes nothing: a build that
+        // decided half-way through a run which rows believe would seat some organs twice and lose the others.
+        ::setenv("FNX_L2_NAT_DELTA", "0", 1);
+        const bool first_reading = fnx::nat::delta_on();
+        ::setenv("FNX_L2_NAT_DELTA", "1", 1);
+        const bool later_reading = fnx::nat::delta_on();
+        check(!first_reading && !later_reading, "and the latch is the first reading, not the last one");
+        ::unsetenv("FNX_L2_NAT_DELTA");
+
+        // The seat arithmetic never asks about the tag.  What a delta changes is how a row's bytes are made, not
+        // which seat they belong in: the same organ planned as a whole row and as a difference takes the same seat,
+        // buys the same victim, remembers the same slot, and writes and restores identically.  That is what lets a
+        // decoder arrive without moving the layout a Step 1 boot had already decided.
+        {
+            Board full;
+            const int owners[6] = {0, 1, 2, 3, 4, 5};
+            full.pack(0, owners, 6);
+            for (int e = 0; e < 6; ++e) full.heat[e] = 600 - 100 * e;
+
+            Organ as_row = organ(0, 6);
+            Organ as_delta = organ(0, 6);
+            as_delta.format_tag = "LOWRANK_DELTA";
+            as_delta.base_ref = "${BASE}/qwen.gguf";
+            as_delta.quant_target = "iq4_xs";
+
+            const Plan row_plan = fnx::nat::plan(std::vector<Organ>{as_row}, full.seats(), 8);
+            const Plan delta_plan = fnx::nat::plan(std::vector<Organ>{as_delta}, full.seats(), 8);
+            const Action* ra = action_for(row_plan, 0);
+            const Action* da = action_for(delta_plan, 0);
+            check(row_plan.seated == 1 && delta_plan.seated == 1 && ra && da,
+                  "the organ seats once as a row and once as a delta, so the tag is no planning question");
+            if (ra && da) {
+                check(ra->expert == da->expert && ra->cards_used == da->cards_used && ra->cards_used == NC,
+                      "and it is the same expert, on every card, in both plans");
+                bool same = ra->cards_used == da->cards_used;
+                for (int c = 0; c < ra->cards_used && c < da->cards_used; ++c)
+                    same = same && ra->card[c].pool == da->card[c].pool && ra->card[c].seat == da->card[c].seat &&
+                           ra->card[c].victim == da->card[c].victim &&
+                           ra->card[c].victim_slot == da->card[c].victim_slot;
+                check(same, "seat for seat: the pool, the seat, the victim and the victim's slot are identical");
+                check(ra->card[0].victim >= 0 && da->card[0].victim >= 0,
+                      "and this board was full, so a real row was displaced either way");
+            }
+
+            const Snap before = take(full);
+            fnx::nat::apply(delta_plan, full.writer(), full.slots());
+            check(!restored(before, full), "the delta plan's write moves the tables like any other write");
+            fnx::nat::undo(delta_plan, full.writer());
+            check(restored(before, full), "and undo takes every row of it back, owner and slot both");
+        }
+
+        // ---- 2b's two widths, and which one is a seat's.  A difference carries its own packed bytes -- rank
+        //     coefficients, the values of the channels its mask opens, or one plane of a bit split -- and what has to
+        //     land in a seat is the row those bytes were measured over: the base's row.  The engine therefore asks
+        //     row_slices() for the base bank's width and keeps the packed width beside it as delta_bytes.  Asked the
+        //     other way round every delta is refused, which is the point of this group: the numbers are the mother
+        //     ship's own (one expert row of 1,331,200 bytes per card over 4,915,200 channels), so a future edit that
+        //     confuses the two fails here instead of on a card.
+        {
+            const std::size_t card[2] = {1331200, 1331200};
+            const std::size_t seat = 2662400;
+            const std::size_t chans = 4915200;
+            fnx::nat::Slice got[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(seat, card, 2, got, err), "a base row of two cards' slices seats");
+            check(got[0].off == 0 && got[0].bytes == card[0] && got[1].off == card[0] && got[1].bytes == card[1],
+                  "at card order, the first slice first: " + std::to_string(got[1].off));
+
+            const unsigned char tags[3] = {fnx::bank128::TagLowrankDelta, fnx::bank128::TagActiveChanDelta,
+                                           fnx::bank128::TagBitplaneSlice};
+            const std::size_t packed[3] = {fnx::delta::delta_row_bytes(tags[0], 2, chans, chans),
+                                           fnx::delta::delta_row_bytes(tags[1], 0, chans, 1024),
+                                           fnx::delta::delta_row_bytes(tags[2], 0, chans, 0)};
+            for (int t = 0; t < 3; ++t) {
+                const std::string name = fnx::bank128::tag_name(tags[t]);
+                check(packed[t] != 0 && packed[t] != seat, name + " carries its own width, not the seat's");
+                fnx::nat::Slice no[2] = {};
+                err.clear();
+                check(!fnx::nat::row_slices(packed[t], card, 2, no, err),
+                      name + "'s packed width is refused as a seat width: " + err);
+                check(err.find(std::to_string(packed[t])) != std::string::npos &&
+                          err.find(std::to_string(seat)) != std::string::npos,
+                      "and the refusal names both widths, so the log says which one to read: " + err);
+            }
+
+            // A delta that opens every channel is wider than the seat it lands in, not narrower: 4,915,200 fp32
+            // values are 19,660,800 bytes against a 2,662,400 byte row.  Nothing in the seat's arithmetic assumes a
+            // delta is the smaller of the two, so this too is refused only as a seat width and never as a rule.
+            const std::size_t wide = fnx::delta::delta_row_bytes(tags[1], 0, chans, chans);
+            check(wide > seat, "a fully open mask is wider than the row it adds onto, and that is legal");
+            fnx::nat::Slice nope[2] = {};
+            check(!fnx::nat::row_slices(wide, card, 2, nope, err), "and it is refused as a seat width by the same sum");
+        }
+
+        verdict("a delta carries its base and its quant, the default says what Step 1 said, and the seat "
+                "arithmetic ignores the tag");
+    }
     std::printf("l2_naturalize_test: %d check(s) failed\n", fails);
     return fails ? 1 : 0;
 }

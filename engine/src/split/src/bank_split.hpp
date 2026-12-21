@@ -45,6 +45,7 @@
 #include <unistd.h>
 
 #include "bank128.hpp"
+#include "delta_decode.hpp"
 #include "expert_fill.hpp"
 #include "tier_catalog.hpp"
 
@@ -1494,62 +1495,27 @@ struct Plan {
 //
 // The row ids of a delta are the row ids of its base -- one delta row per base row, no more and no fewer -- and a
 // bank's rows ascend (bank128.hpp:771-786), so the meta row takes an id above every row a model can name.
-inline constexpr long long DELTA_META_ROW_ID0 = 1000000000LL;
-inline constexpr int DELTA_RANK_MAX = 64;
-inline constexpr int DELTA_PLANES = 32;
-inline constexpr std::size_t DELTA_ALIGN = 8;
-
-// One bank's worth of delta resident on the host, and one bank's worth of composed rows on their way to a card.
-// 2a's discipline (design 0.2) is that a synthesis is one row at a time: 22 to 25 banks spread out at once is what
-// fills a 56 GiB cgroup and puts the anonymous pages into swap, and a desk tool that swaps is a desk tool nobody
-// can run next to a serving engine. A plan that would need more than this is refused rather than allowed to thrash.
-inline constexpr unsigned long long DELTA_BLOCK_BYTES_MAX = 1ull << 30;
-
-// The channel bit convention, shared by the active-channel mask and by a bitplane slice: channel c lives in byte
-// c/8 at bit c%8. One reader answers both, and a byte order invented twice is a byte order that drifts.
-inline std::size_t delta_round8(std::size_t n) { return (n + (DELTA_ALIGN - 1)) & ~(DELTA_ALIGN - 1); }
-inline bool chan_get(const unsigned char* mask, std::size_t c) { return ((mask[c >> 3] >> (c & 7)) & 1u) != 0; }
-inline void chan_put(unsigned char* mask, std::size_t c) {
-    mask[c >> 3] = (unsigned char) (mask[c >> 3] | (1u << (c & 7)));
-}
-
-// The three compositions, one row at a time, in double. 2b's card-side composer is written against these: the math
-// that decides whether a graduation helped is said once, on the host, where a test can read it.
-inline void lowrank_compose_row(const float* coef, const float* basis, int rank, std::size_t chans, float* out) {
-    for (std::size_t c = 0; c < chans; ++c) out[c] = 0.0f;
-    for (int j = 0; j < rank; ++j) {
-        const double w = (double) coef[j];
-        if (w == 0.0) continue;
-        const float* v = basis + (std::size_t) j * chans;
-        for (std::size_t c = 0; c < chans; ++c) out[c] = (float) ((double) out[c] + w * (double) v[c]);
-    }
-}
-
-inline void active_chan_compose_row(const float* packed, const unsigned char* mask, std::size_t chans, float* out) {
-    std::size_t at = 0;
-    for (std::size_t c = 0; c < chans; ++c) out[c] = chan_get(mask, c) ? packed[at++] : 0.0f;
-}
-
-// One plane of a 32-plane integer split, applied onto an accumulator. Plane 31 is the sign bit of the two's
-// complement integer; the full value is all 32 planes together, which is why a slice names the plane it is.
-inline void bitplane_apply_row(const unsigned char* bits, int plane, std::size_t chans, unsigned int* acc) {
-    const unsigned int keep = ~(1u << (unsigned int) plane);
-    for (std::size_t c = 0; c < chans; ++c) {
-        const unsigned int b = (unsigned int) ((bits[c >> 3] >> (c & 7)) & 1u);
-        acc[c] = (acc[c] & keep) | (b << (unsigned int) plane);
-    }
-}
-
-// The digest fold.  Little-endian eight bytes per number, so the same figures fold to the same answer whichever
-// machine cut them, and the running seed is the same CRC-64 the banks and the ledgers are folded with.
-inline unsigned long long fold_num(unsigned long long seed, unsigned long long v) {
-    unsigned char b[8];
-    for (int k = 0; k < 8; ++k) b[k] = (unsigned char) ((v >> (8 * k)) & 0xFFull);
-    return book::crc64_xz(b, sizeof(b), seed);
-}
-inline unsigned long long fold_text(unsigned long long seed, const std::string& s) {
-    return book::crc64_xz(s.data(), s.size(), seed);
-}
+// Step 2b moved the constants, the channel bit convention, the three compositions and the digest fold into
+// src/delta_decode.hpp, which the engine's host-side decoder reads too.  They are named here, not copied: the
+// encoder, the composer and the test have to agree on one width, one byte order and one fold, and a second copy of
+// any of them is a second opinion -- and the second opinion is the one that is wrong.  The width of a delta row and
+// of its meta row is named just below, where the encoder asks for it.
+using fnx::delta::DELTA_ALIGN;
+using fnx::delta::DELTA_BLOCK_BYTES_MAX;
+using fnx::delta::DELTA_META_ROW_ID0;
+using fnx::delta::DELTA_PLANES;
+using fnx::delta::DELTA_RANK_MAX;
+using fnx::delta::active_chan_compose_row;
+using fnx::delta::bitplane_apply_row;
+using fnx::delta::chan_count;
+using fnx::delta::chan_get;
+using fnx::delta::chan_put;
+using fnx::delta::fold_num;
+using fnx::delta::fold_text;
+using fnx::delta::delta_meta_bytes;
+using fnx::delta::delta_round8;
+using fnx::delta::delta_row_bytes;
+using fnx::delta::lowrank_compose_row;
 
 // One complete read of a byte range, because pread answers what it feels like answering.
 inline bool read_at_all(int fd, unsigned long long off, void* dst, std::size_t n, const std::string& file,
@@ -1704,7 +1670,8 @@ struct DiffPlan {
 
 // ------------------------------------------------------------------ what one delta row costs
 // Each of the three reserved tags answers a different question about the base row, and the answer decides how wide a
-// delta row is.  The widths live in one place each, so the encoder here, 2b's composer and the test cannot drift:
+// delta row is.  The widths live in one place (src/delta_decode.hpp:127-142), named here for the encoder and for the
+// test, so the encoder, the composer and the reader cannot drift:
 //
 //   LOWRANK_DELTA      rank floats a row -- this row's coordinates in the basis that was fitted on its own bank.
 //                      The basis travels as that bank's meta row (rank x chans floats), which is what makes a bank
@@ -1720,26 +1687,6 @@ struct DiffPlan {
 // Rounding the width up to eight leaves every float of a row naturally aligned inside the bank, which is what a host
 // that adds a delta onto a row wants; the pad bytes at the end of a row are zero, and they sit inside the row's check
 // value, so a width that drifted changes a crc instead of drifting quietly.
-inline std::size_t delta_row_bytes(unsigned char tag, int rank, std::size_t chans, std::size_t active) {
-    switch (tag) {
-        case book::TagLowrankDelta: return delta_round8((std::size_t) rank * 4u);
-        case book::TagActiveChanDelta: return delta_round8(active * 4u);
-        case book::TagBitplaneSlice: return delta_round8((chans + 7u) / 8u);
-        default: return 0;
-    }
-}
-
-// The meta row: what a bank has to say about itself that is not a row of the model.  A BITPLANE_SLICE needs none,
-// because its plane number is already a field of the index, and an empty meta row would take a seat and answer
-// nothing (bank128.hpp:781 refuses a row of no bytes).
-inline std::size_t delta_meta_bytes(unsigned char tag, int rank, std::size_t chans) {
-    switch (tag) {
-        case book::TagLowrankDelta: return delta_round8((std::size_t) rank * chans * 4u);
-        case book::TagActiveChanDelta: return delta_round8((chans + 7u) / 8u);
-        default: return 0;
-    }
-}
-
 // Gram-Schmidt over the basis vectors, twice, in double.  A vector that collapsed onto the ones before it gets the
 // coordinate it started on and another pass: the start below picks a different coordinate for every vector, so the
 // retry has something to normalise, and a basis row of zeros never reaches a bank.
@@ -1908,6 +1855,21 @@ inline bool base_digest(const BaseRef& base, std::string& hex_out, std::string& 
         book::Idx ix;
         if (!book::load_idx(ip, ix, err)) {
             err = "the base index " + ip + ": " + err;
+            return false;
+        }
+        // A banked base is folded out of its index, and the fold starts from the range the index itself names. A
+        // plan that says a different range is not describing this bank -- and 2b's decoder has only the index in
+        // front of it, so a range the decoder cannot reach is a digest the decoder cannot reproduce. The same
+        // agreement is why the flat path below reads exactly the range it folds.
+        if (ix.source.payload_off != base.payload_off) {
+            err = ip + " starts its rows at " + std::to_string(ix.source.payload_off) + " bytes and the delta's base "
+                  "says " + std::to_string(base.payload_off) + ": an index named as a base is folded where that "
+                  "index says its rows start";
+            return false;
+        }
+        if (book::delta_tag(ix.tag)) {
+            err = ip + " is a " + std::string(book::tag_name(ix.tag)) + " index, and a delta cannot add itself onto "
+                  "a delta: the base has to be whole rows";
             return false;
         }
         if (ix.rows.size() != base.count) {

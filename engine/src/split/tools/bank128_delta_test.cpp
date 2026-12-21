@@ -50,11 +50,13 @@
 #include <unistd.h>
 
 #include "../src/bank_split.hpp"
+#include "../src/delta_decode.hpp"
 
 namespace book = fnx::bank128;
 namespace tier = fnx::tier;
 namespace cut128 = fnx::split128;
 namespace bankcls = fnx::l2::bankcls;
+namespace dec = fnx::delta;
 
 static int fails = 0;
 
@@ -1198,6 +1200,805 @@ static void case_index_contract(const std::string& top) {
     close_shelf(s, before);
 }
 
+// ------------------------------------------------------------------ the row put back
+//
+// 2a cut a delta; 2b has to add it back.  The math lives in src/delta_decode.hpp, and this is where it is answered
+// against the diff it started from rather than against itself: a composer checked only against its own arithmetic is
+// a composer that can be wrong all the way through and say so confidently.
+//
+// Two codecs answer here.  Floats that are their own format keep the addition in view.  A signed byte per value is a
+// format a seat holds that the base does not, which is the only way to show the decoder quantizes on the way out
+// instead of handing back the sum it made.  The engine hands ggml's reader and writer into the same two slots
+// (engine.cu's nat_codec_to_float / nat_codec_from_float); the header never learns the difference.
+static bool codec_f32_to_float(const void*, const char* dtype, const unsigned char* row, std::size_t values,
+                               float* out) {
+    if (!dtype || std::strcmp(dtype, "f32") != 0) return false;
+    std::memcpy(out, row, values * 4u);
+    return true;
+}
+static bool codec_f32_from_float(const void*, const char* dtype, const float* row, std::size_t values,
+                                 unsigned char* dst) {
+    if (!dtype || std::strcmp(dtype, "f32") != 0) return false;
+    std::memcpy(dst, row, values * 4u);
+    return true;
+}
+static bool codec_i8_to_float(const void*, const char* dtype, const unsigned char* row, std::size_t values,
+                              float* out) {
+    if (!dtype || std::strcmp(dtype, "toy_i8") != 0) return false;
+    for (std::size_t k = 0; k < values; ++k) out[k] = (float) ((signed char) row[k]);
+    return true;
+}
+static bool codec_i8_from_float(const void*, const char* dtype, const float* row, std::size_t values,
+                                unsigned char* dst) {
+    if (!dtype || std::strcmp(dtype, "toy_i8") != 0) return false;
+    for (std::size_t k = 0; k < values; ++k) {
+        double v = std::nearbyint((double) row[k]);
+        if (v > 127.0) v = 127.0;
+        if (v < -128.0) v = -128.0;
+        dst[k] = (unsigned char) ((signed char) (long long) v);
+    }
+    return true;
+}
+static dec::Codec f32_codec() {
+    dec::Codec c;
+    c.to_float = codec_f32_to_float;
+    c.from_float = codec_f32_from_float;
+    return c;
+}
+// One seat is two matrices in two formats, so the codec a real caller hands over answers on the name it is asked for
+// and refuses every other name.  engine.cu does exactly this over ggml's type names (its nat_codec_to_float /
+// nat_codec_from_float); the desk does it over these two, so a row of two formats is asked of one codec -- which is
+// what the decoder actually gets, and what would otherwise quietly refuse the first half of every seat.
+static bool codec_two_to_float(const void* ctx, const char* dtype, const unsigned char* row, std::size_t values,
+                               float* out) {
+    if (dtype && std::strcmp(dtype, "f32") == 0) return codec_f32_to_float(ctx, dtype, row, values, out);
+    if (dtype && std::strcmp(dtype, "toy_i8") == 0) return codec_i8_to_float(ctx, dtype, row, values, out);
+    return false;
+}
+static bool codec_two_from_float(const void* ctx, const char* dtype, const float* row, std::size_t values,
+                                 unsigned char* dst) {
+    if (dtype && std::strcmp(dtype, "f32") == 0) return codec_f32_from_float(ctx, dtype, row, values, dst);
+    if (dtype && std::strcmp(dtype, "toy_i8") == 0) return codec_i8_from_float(ctx, dtype, row, values, dst);
+    return false;
+}
+static dec::Codec two_format_codec() {
+    dec::Codec c;
+    c.to_float = codec_two_to_float;
+    c.from_float = codec_two_from_float;
+    return c;
+}
+
+// A seat is two matrices in two formats, and a delta that pretends otherwise seats one half of them wrong.  The desk
+// uses one segment where the arithmetic is the subject and two where the layout is.
+static dec::Seg seg_of(std::size_t off, std::size_t values, std::size_t bytes, const char* dtype) {
+    dec::Seg s;
+    s.off = off;
+    s.values = values;
+    s.bytes = bytes;
+    s.dtype = dtype;
+    return s;
+}
+
+// A delta bank's record made in memory, for the questions decode_row answers out of an index alone: which tag it is,
+// what rank it carries, which plane it cut.  The row table and the seal are nobody's business in those cases.
+static book::Idx handcut(const char* kind, int rank, long long plane) {
+    book::Idx ix;
+    ix.payload_class = (unsigned char) bankcls::DistillRw;
+    ix.tag = book::tag_from_name(kind);
+    ix.family = "qwen";
+    ix.model_id = "handcut";
+    ix.bank_index = 0;
+    ix.tier_hint = "nvme";
+    ix.delta.kind = kind;
+    ix.delta.base_digest = kHex16;
+    ix.delta.rank = rank;
+    ix.delta.plane_index = plane;
+    return ix;
+}
+
+// A base of real numbers.  A digest is content with any pattern, but a decoder reads the base in the row's own
+// format and adds itself onto it, and "not a number plus one" comes back as a refusal rather than a weight.
+static bool write_base_rows(const std::string& path, long long rows, std::vector<unsigned char>& bytes,
+                            std::vector<float>& values, std::string& err) {
+    values.assign((std::size_t) rows * kChans, 0.0f);
+    for (std::size_t k = 0; k < values.size(); ++k) values[k] = (float) ((long long) (k % 251) - 125) / 16.0f;
+    bytes.assign(values.size() * 4u, 0);
+    std::memcpy(bytes.data(), values.data(), bytes.size());
+    return write_whole(path, bytes.data(), bytes.size(), err);
+}
+
+// How many bytes of a decoded row stopped being the base's.  A delta that added nothing and a delta that was ignored
+// answer the same way here, which is why every case that means to add something also says this is not zero.
+static std::size_t bytes_moved(const unsigned char* base, const unsigned char* got, std::size_t n) {
+    std::size_t moved = 0;
+    for (std::size_t k = 0; k < n; ++k)
+        if (base[k] != got[k]) ++moved;
+    return moved;
+}
+
+// LOWRANK_DELTA, rebuilt.  The bank the encoder wrote, opened by bank128's own reader, its basis reached through the
+// one door allowed to touch it, and eight rows put back one at a time.  The comparison is the whole seat -- base plus
+// diff -- because that is what a card is handed, and the fit's error is measured against the answer rather than
+// against the coefficient that produced it.
+static void case_decode_lowrank(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "decode-lowrank", s)) {
+        check(false, "the lowrank decode desk could be laid out");
+        return;
+    }
+    std::string err;
+    const long long rows = 8;
+    std::vector<float> d0(kChans), d1(kChans), diff((std::size_t) rows * kChans, 0.0f);
+    for (std::size_t ch = 0; ch < kChans; ++ch) {
+        d0[ch] = (float) ((ch % 7) + 1) / 8.0f * ((ch & 1) ? -1.0f : 1.0f);
+        d1[ch] = (float) ((ch % 5) + 1) / 16.0f * ((ch & 2) ? -1.0f : 1.0f);
+    }
+    for (long long r = 0; r < rows; ++r) {
+        const double a0 = (double) (r + 1) * 0.5, a1 = (double) (rows - r) * 0.25;
+        for (std::size_t ch = 0; ch < kChans; ++ch)
+            diff[(std::size_t) r * kChans + ch] = (float) (a0 * (double) d0[ch] + a1 * (double) d1[ch]);
+    }
+    std::vector<unsigned char> raw;
+    std::vector<float> bval;
+    check(write_base_rows(s.base, rows, raw, bval, err), "a base of real numbers is written");
+    // The base arrives through its own row table here, because that is the road an engine can walk: a graduation
+    // names a bank, not a byte range of somebody's file.
+    check(write_base_idx(s, rows, raw, "f32", false, false, err), "and the base keeps a row table");
+    check(write_diff(s.diff, diff, err), "a rank-2 diff is written");
+    Cfg c;
+    c.model_id = "delta-decode";
+    c.prefix = "delta-decode";
+    c.rank = 2;
+    c.use_base_idx = true;
+    c.count = c.base_count = rows;
+    Made m;
+    const bool ok = cut_and_check(plan_text(c, s.root + "/ledger.manifest"), s.nvme, m, err);
+    check(ok, "a rank-2 delta is cut for a decoder to read: " + err);
+    if (ok) {
+        book::Reader rd;
+        if (!rd.open(m.banks[0].path, err)) check(false, "the delta bank opens for decoding: " + err);
+        std::vector<unsigned char> refused;
+        check(!rd.read_row(m.banks[0].idx.rows[0].row_id, refused, err) &&
+              err.find("LOWRANK_DELTA") != std::string::npos,
+              "and the whole-rows door still refuses a coordinate vector: " + err);
+        dec::Meta meta;
+        if (!dec::load_meta(rd, meta, err)) check(false, "the bank's own basis reads in: " + err);
+        check(meta.present && meta.bytes.size() == m.shape.meta_bytes,
+              "the basis row is the width the encoder recorded");
+        dec::Seg segs[1] = {seg_of(0, kChans, kBaseRowBytes, "f32")};
+        const dec::Codec codec = f32_codec();
+        std::vector<float> got_all(diff.size(), 0.0f), want_all(diff.size(), 0.0f);
+        bool every = true;
+        for (long long r = 0; r < rows && every; ++r) {
+            std::vector<unsigned char> drow, dst, again;
+            if (!rd.read_row_raw(m.banks[0].idx.rows[(std::size_t) r].row_id, drow, err)) {
+                check(false, "a coordinate row reads through the raw door: " + err);
+                every = false;
+                break;
+            }
+            check(drow.size() == m.shape.row_bytes, "and is the width the index recorded");
+            const unsigned char* brow = raw.data() + (std::size_t) r * kBaseRowBytes;
+            dst.assign(kBaseRowBytes, 0);
+            if (!dec::decode_row(rd.index(), meta, drow.data(), drow.size(), brow, kBaseRowBytes, segs, 1, codec,
+                                 dst.data(), dst.size(), err)) {
+                check(false, "row " + std::to_string(r) + " rebuilds: " + err);
+                every = false;
+                break;
+            }
+            // The same row a second time answers byte for byte: what a seat is written from has to be reproducible,
+            // and a restart that lands on different weights is the kind of nondeterminism a graph cannot be
+            // rebuilt around.
+            again.assign(kBaseRowBytes, 0);
+            if (!dec::decode_row(rd.index(), meta, drow.data(), drow.size(), brow, kBaseRowBytes, segs, 1, codec,
+                                 again.data(), again.size(), err)) {
+                check(false, "row " + std::to_string(r) + " rebuilds twice: " + err);
+                every = false;
+                break;
+            }
+            check(std::memcmp(dst.data(), again.data(), kBaseRowBytes) == 0,
+                  "and the same row twice lands on the same bytes");
+            check(bytes_moved(brow, dst.data(), kBaseRowBytes) > 0,
+                  "row " + std::to_string(r) + " is not the base it started from");
+            const float* gotf = (const float*) dst.data();
+            for (std::size_t ch = 0; ch < kChans; ++ch) {
+                got_all[(std::size_t) r * kChans + ch] = gotf[ch];
+                want_all[(std::size_t) r * kChans + ch] =
+                    (float) ((double) bval[(std::size_t) r * kChans + ch] +
+                             (double) diff[(std::size_t) r * kChans + ch]);
+            }
+        }
+        if (every) {
+            double rmse = 0.0, cosine = 0.0;
+            compare_rows(want_all, got_all, rmse, cosine);
+            check(rmse <= 1e-3, "eight seats rebuild within 1e-3 of base + diff (rmse " + std::to_string(rmse) + ")");
+            check(cosine >= 0.9999, "and point the same way as it (cos " + std::to_string(cosine) + ")");
+            std::printf("decoded lowrank: rmse=%.8f cos=%.8f\n", rmse, cosine);
+        }
+        // The digest a delta carries is only useful if the engine can fold the same one out of the base it is handed,
+        // with no plan in front of it.  The encoder folded the base's row table; this is that fold again.
+        book::Idx bix;
+        std::string hex;
+        if (!book::load_idx(s.base_idx, bix, err)) {
+            check(false, "the base's row table reads back for a digest: " + err);
+        } else if (!dec::base_digest_of_index(bix, "${SPLIT128_BASE}", hex, err)) {
+            check(false, "and folds the way an engine folds it: " + err);
+        } else {
+            check(hex == m.digest, "one base folds to one digest, by either road (" + hex + " and " + m.digest + ")");
+        }
+        // And a delta is not a base.  The ledger has one base field, no chain, and no test for a chain either.
+        check(!dec::base_digest_of_index(m.banks[0].idx, "${SPLIT128_DIFF}", hex, err) &&
+              err.find("cannot add itself onto a delta") != std::string::npos,
+              "a delta refused as a base says that it is: " + err);
+    }
+    close_shelf(s, before);
+}
+
+// ACTIVE_CHAN_DELTA, rebuilt.  The mask the encoder read out of the diff is the only thing that says which channel a
+// number belongs to, so this is where the decoder is asked to place them: the masked channels come back base + diff
+// bit for bit, and the channels the delta never carried are still the base's own bytes.  Placement, no arithmetic --
+// a decoder that rounds here has quantized when it was only asked to move bytes.
+static void case_decode_active(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "decode-active", s)) {
+        check(false, "the active-channel decode desk could be laid out");
+        return;
+    }
+    std::string err;
+    const long long rows = 6;
+    std::vector<float> diff((std::size_t) rows * kChans, 0.0f);
+    for (long long r = 0; r < rows; ++r) {
+        for (std::size_t ch = 0; ch < kChans; ++ch)
+            if (ch % 4 == 1) diff[(std::size_t) r * kChans + ch] = (float) ((long long) ch - 30) / 8.0f;
+        if (r == rows - 1) diff[(std::size_t) r * kChans + (kChans - 1)] = -1.25f;
+    }
+    std::vector<bool> ever(kChans, false);
+    for (std::size_t ch = 0; ch < kChans; ++ch)
+        for (long long r = 0; r < rows; ++r)
+            if (diff[(std::size_t) r * kChans + ch] != 0.0f) ever[ch] = true;
+    std::vector<unsigned char> raw;
+    std::vector<float> bval;
+    check(write_base_rows(s.base, rows, raw, bval, err), "a base of real numbers is written");
+    check(write_base_idx(s, rows, raw, "f32", false, false, err), "and the base keeps a row table");
+    check(write_diff(s.diff, diff, err), "a sparse diff is written");
+    Cfg c;
+    c.model_id = "delta-decode-chan";
+    c.prefix = "delta-decode-chan";
+    c.tag = "ACTIVE_CHAN_DELTA";
+    c.rank = 0;
+    c.use_base_idx = true;
+    c.count = c.base_count = rows;
+    Made m;
+    const bool ok = cut_and_check(plan_text(c, s.root + "/ledger.manifest"), s.nvme, m, err);
+    check(ok, "an active-channel delta is cut for a decoder: " + err);
+    if (ok) {
+        check(m.shape.active == 17 && m.shape.meta_bytes == (kChans + 7) / 8,
+              "seventeen carried channels is one mask byte per eight of them");
+        book::Reader rd;
+        if (!rd.open(m.banks[0].path, err)) check(false, "the delta bank opens for decoding: " + err);
+        dec::Meta meta;
+        if (!dec::load_meta(rd, meta, err)) check(false, "the bank's own mask reads in: " + err);
+        check(meta.present && meta.bytes == m.shape.mask, "and it is the mask the encoder recorded");
+        dec::Seg segs[1] = {seg_of(0, kChans, kBaseRowBytes, "f32")};
+        const dec::Codec codec = f32_codec();
+        bool every = true;
+        for (long long r = 0; r < rows && every; ++r) {
+            std::vector<unsigned char> drow, dst;
+            if (!rd.read_row_raw(m.banks[0].idx.rows[(std::size_t) r].row_id, drow, err)) {
+                check(false, "a masked row reads through the raw door: " + err);
+                every = false;
+                break;
+            }
+            const unsigned char* brow = raw.data() + (std::size_t) r * kBaseRowBytes;
+            dst.assign(kBaseRowBytes, 0);
+            if (!dec::decode_row(rd.index(), meta, drow.data(), drow.size(), brow, kBaseRowBytes, segs, 1, codec,
+                                 dst.data(), dst.size(), err)) {
+                check(false, "row " + std::to_string(r) + " rebuilds: " + err);
+                every = false;
+                break;
+            }
+            std::vector<unsigned char> wantrow(kBaseRowBytes, 0);
+            float* wf = (float*) wantrow.data();
+            for (std::size_t ch = 0; ch < kChans; ++ch) {
+                const std::size_t at = (std::size_t) r * kChans + ch;
+                wf[ch] = ever[ch] ? (float) ((double) bval[at] + (double) diff[at]) : bval[at];
+            }
+            check(std::memcmp(dst.data(), wantrow.data(), kBaseRowBytes) == 0,
+                  "row " + std::to_string(r) + " comes back bit for bit, carried and skipped alike");
+            // A channel the diff never filled is not carried at all, so its bytes have to be the base's still.  A
+            // decoder that rewrote all 64 of them paid for a whole row and bought seventeen numbers.
+            bool held = true;
+            for (std::size_t ch = 0; ch < kChans; ++ch) {
+                if (ever[ch]) continue;
+                if (std::memcmp(dst.data() + ch * 4u, brow + ch * 4u, 4u) != 0) held = false;
+            }
+            check(held, "and the channels this row's delta skipped are still the base's");
+            check(bytes_moved(brow, dst.data(), kBaseRowBytes) > 0,
+                  "and the row is not the base it started from");
+        }
+    }
+    close_shelf(s, before);
+}
+
+// BITPLANE_SLICE, rebuilt.  One plane is one bit per channel, so the only honest question is the whole set: the 32
+// slices of the same rows, folded back one channel at a time, have to answer with the integer they were cut from.
+// The base here is zeros, which does two things at once -- the fold becomes an exact sum, and a plane whose bits are
+// all zero takes the short path that hands the base back, the same answer arrived at differently.  The two edges of
+// a signed integer are named on purpose: -2^31 lives only in plane 31, and 2^30 only in plane 30.
+static void case_decode_bitplanes(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "decode-bitplanes", s)) {
+        check(false, "the bitplane decode desk could be laid out");
+        return;
+    }
+    std::string err;
+    const long long rows = 2;
+    std::vector<long long> want((std::size_t) rows * kChans, 0);
+    std::vector<float> diff((std::size_t) rows * kChans, 0.0f);
+    for (std::size_t k = 0; k < want.size(); ++k) {
+        long long v = (long long) (rnd() % 4096ull) - 2048;
+        if (k == 0)
+            v = -2147483648ll;
+        else if (k == 1)
+            v = 1073741824ll;
+        want[k] = v;
+        diff[k] = (float) v;
+    }
+    std::vector<unsigned char> raw((std::size_t) rows * kBaseRowBytes, 0);
+    check(write_whole(s.base, raw.data(), raw.size(), err), "a base of zeros is written");
+    check(write_base_idx(s, rows, raw, "f32", false, false, err), "and it keeps a row table");
+    check(write_diff(s.diff, diff, err), "an integer diff is written");
+    std::vector<Made> planes;
+    bool all_ok = true;
+    for (int p = 0; p < cut128::DELTA_PLANES; ++p) {
+        Cfg c;
+        c.model_id = "delta-decode-planes";
+        c.prefix = "delta-decode-planes";
+        c.tag = "BITPLANE_SLICE";
+        c.klass = "TEACHER_RO";
+        c.plane = p;
+        c.first_bank = p;
+        c.count = c.base_count = rows;
+        Made m;
+        std::string leaf = "/ledger-plane-";
+        leaf += std::string(3 - (int) std::to_string(p).size(), '0');
+        leaf += std::to_string(p) + ".manifest";
+        if (!cut_and_check(plan_text(c, s.root + leaf), s.nvme, m, err)) {
+            check(false, "plane " + std::to_string(p) + " is cut for a decoder: " + err);
+            all_ok = false;
+            break;
+        }
+        planes.push_back(std::move(m));
+    }
+    if (all_ok && planes.size() == (std::size_t) cut128::DELTA_PLANES) {
+        dec::Seg segs[1] = {seg_of(0, kChans, kBaseRowBytes, "f32")};
+        const dec::Codec codec = f32_codec();
+        for (long long r = 0; r < rows; ++r) {
+            std::vector<double> acc(kChans, 0.0);
+            bool every = true;
+            for (std::size_t p = 0; p < planes.size() && every; ++p) {
+                book::Reader rd;
+                if (!rd.open(planes[p].banks[0].path, err)) {
+                    check(false, "plane " + std::to_string(p) + " opens for decoding: " + err);
+                    every = false;
+                    break;
+                }
+                dec::Meta meta;
+                if (!dec::load_meta(rd, meta, err)) {
+                    check(false, "and asks for no meta row of its own: " + err);
+                    every = false;
+                    break;
+                }
+                check(!meta.present, "plane " + std::to_string(p) + " arrives with no basis and needs none");
+                std::vector<unsigned char> drow, dst;
+                if (!rd.read_row_raw(planes[p].banks[0].idx.rows[(std::size_t) r].row_id, drow, err)) {
+                    check(false, "a plane's row reads through the raw door: " + err);
+                    every = false;
+                    break;
+                }
+                const unsigned char* brow = raw.data() + (std::size_t) r * kBaseRowBytes;
+                dst.assign(kBaseRowBytes, 0);
+                if (!dec::decode_row(rd.index(), meta, drow.data(), drow.size(), brow, kBaseRowBytes, segs, 1, codec,
+                                     dst.data(), dst.size(), err)) {
+                    check(false, "plane " + std::to_string(p) + " rebuilds row " + std::to_string(r) + ": " + err);
+                    every = false;
+                    break;
+                }
+                const double unit = (p == 31u) ? -2147483648.0 : (double) (1u << (unsigned int) p);
+                const float* gf = (const float*) dst.data();
+                bool none = true, exact = true;
+                for (std::size_t k = 0; k < (kChans + 7) / 8; ++k)
+                    if (drow[k]) none = false;
+                for (std::size_t ch = 0; ch < kChans; ++ch) {
+                    const unsigned int bits = (unsigned int) want[(std::size_t) r * kChans + ch];
+                    const double one = ((bits >> (unsigned int) p) & 1u) ? unit : 0.0;
+                    if ((double) gf[ch] != one) exact = false;
+                    acc[ch] += (double) gf[ch];
+                }
+                check(exact, "plane " + std::to_string(p) + " answers its own bit in every channel of row " +
+                                 std::to_string(r));
+                if (none)
+                    check(std::memcmp(dst.data(), brow, kBaseRowBytes) == 0,
+                          "a plane that set no bit hands the base straight back");
+            }
+            if (!every) break;
+            bool exact = true;
+            for (std::size_t ch = 0; ch < kChans; ++ch)
+                if (acc[ch] != (double) want[(std::size_t) r * kChans + ch]) exact = false;
+            check(exact, "all 32 planes fold back into row " + std::to_string(r) + " exactly, sign included");
+        }
+    }
+    close_shelf(s, before);
+}
+
+// A difference of nothing.  2a proved the encoder cuts one; this proves the decoder answers it exactly rather than
+// "close enough after a round trip".  The whole economy of a delta rests here: an asset that changed nothing has to
+// seat the weights it started from, byte for byte, and not a sum that happens to be near them.
+static void case_decode_zero(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "decode-zero", s)) {
+        check(false, "the zero-difference decode desk could be laid out");
+        return;
+    }
+    std::string err;
+    const long long rows = 4;
+    std::vector<float> diff((std::size_t) rows * kChans, 0.0f);
+    std::vector<unsigned char> raw;
+    std::vector<float> bval;
+    check(write_base_rows(s.base, rows, raw, bval, err), "a base of real numbers is written");
+    check(write_base_idx(s, rows, raw, "f32", false, false, err), "and the base keeps a row table");
+    check(write_diff(s.diff, diff, err), "a difference with nothing in it is written");
+    Cfg c;
+    c.model_id = "delta-decode-zero";
+    c.prefix = "delta-decode-zero";
+    c.rank = 2;
+    c.use_base_idx = true;
+    c.count = c.base_count = rows;
+    Made m;
+    const bool ok = cut_and_check(plan_text(c, s.root + "/ledger.manifest"), s.nvme, m, err);
+    check(ok, "a zero low-rank delta is cut: " + err);
+    if (ok) {
+        book::Reader rd;
+        if (!rd.open(m.banks[0].path, err)) check(false, "the zero delta bank opens for decoding: " + err);
+        dec::Meta meta;
+        if (!dec::load_meta(rd, meta, err)) check(false, "and its basis reads in: " + err);
+        dec::Seg segs[1] = {seg_of(0, kChans, kBaseRowBytes, "f32")};
+        const dec::Codec codec = f32_codec();
+        bool every = true;
+        for (long long r = 0; r < rows && every; ++r) {
+            std::vector<unsigned char> drow, dst;
+            if (!rd.read_row_raw(m.banks[0].idx.rows[(std::size_t) r].row_id, drow, err)) {
+                check(false, "a zero coordinate row reads through the raw door: " + err);
+                every = false;
+                break;
+            }
+            const unsigned char* brow = raw.data() + (std::size_t) r * kBaseRowBytes;
+            dst.assign(kBaseRowBytes, 0);
+            if (!dec::decode_row(rd.index(), meta, drow.data(), drow.size(), brow, kBaseRowBytes, segs, 1, codec,
+                                 dst.data(), dst.size(), err)) {
+                check(false, "a zero difference rebuilds row " + std::to_string(r) + ": " + err);
+                every = false;
+                break;
+            }
+            check(std::memcmp(dst.data(), brow, kBaseRowBytes) == 0,
+                  "row " + std::to_string(r) + " of a nothing delta is its base, byte for byte");
+            check(bytes_moved(brow, dst.data(), kBaseRowBytes) == 0, "and not one channel of it moved");
+        }
+    }
+    // An active-channel difference of nothing is the one case the encoder refuses outright: the mask would carry no
+    // channel, and a bank of nothing with a mask of nothing is a lease nobody can rebuild.  That refusal lives with
+    // the other encoder refusals (case_refusals); what matters here is that the two tags answer differently.
+    close_shelf(s, before);
+}
+
+// Two formats in one row.  A card's seat of one expert is its gate|up half and its down half, in two quantizations
+// side by side, and a delta that decoded the row as one blob would seat one of them in the other's format.  Here the
+// first half is floats, which survive exactly, and the second is a signed byte, which cannot: the answer is a first
+// half bit for bit and a second half inside one quantization step of the sum.  That gap is what "requantized on the
+// way out" looks like from the outside, and it is why the decoder is handed a reader and a writer rather than a blob.
+static void case_decode_segs_requant() {
+    const book::Idx dix = handcut("LOWRANK_DELTA", 1, 0);
+    std::string err;
+    dec::Meta meta;
+    meta.present = true;
+    meta.row_id = dec::DELTA_META_ROW_ID0;
+    meta.bytes.assign(dec::delta_meta_bytes(dix.tag, 1, kChans), 0);
+    check(meta.bytes.size() == 256, "one basis vector over 64 channels is a meta row of 256 bytes");
+    float* basis = (float*) meta.bytes.data();
+    for (std::size_t ch = 0; ch < kChans; ++ch) basis[ch] = (float) ((long long) (ch % 7) + 1) / 8.0f;
+    std::vector<unsigned char> drow(dec::delta_round8(4), 0);
+    const float coef = 8.0f;
+    std::memcpy(drow.data(), &coef, sizeof(coef));
+    const std::size_t row_bytes = 160;
+    std::vector<unsigned char> brow(row_bytes, 0);
+    float* gf = (float*) brow.data();
+    for (std::size_t k = 0; k < 32; ++k) gf[k] = (float) ((long long) (k % 16) - 8) / 2.0f;
+    signed char* dn = (signed char*) (brow.data() + 128);
+    for (std::size_t k = 0; k < 32; ++k) dn[k] = (signed char) (long long) (-100 + (long long) ((k * 37) % 200));
+    dec::Seg segs[2] = {seg_of(0, 32, 128, "f32"), seg_of(128, 32, 32, "toy_i8")};
+    const dec::Codec codec = two_format_codec();
+    std::vector<unsigned char> dst(row_bytes, 0);
+    // The answer is taken out of the call before the message is built: a check that names its reason hands over a
+    // string the call may not have filled yet, and the log then blames the previous case.
+    const bool built = dec::decode_row(dix, meta, drow.data(), drow.size(), brow.data(), brow.size(), segs, 2, codec,
+                                       dst.data(), dst.size(), err);
+    check(built, "a row that is two formats rebuilds in one call: " + err);
+    std::vector<unsigned char> want_gf(128, 0);
+    float* wf = (float*) want_gf.data();
+    std::vector<float> want_all(kChans, 0.0f), got_all(kChans, 0.0f);
+    for (std::size_t k = 0; k < 32; ++k) {
+        wf[k] = (float) ((double) gf[k] + (double) coef * (double) basis[k]);
+        want_all[k] = wf[k];
+        got_all[k] = ((const float*) dst.data())[k];
+    }
+    check(std::memcmp(dst.data(), want_gf.data(), 128) == 0, "the half the seat holds as floats is bit exact");
+    const signed char* gd = (const signed char*) (dst.data() + 128);
+    bool within = true;
+    for (std::size_t k = 0; k < 32; ++k) {
+        const double sum = (double) dn[k] + (double) coef * (double) basis[32 + k];
+        want_all[32 + k] = (float) sum;
+        got_all[32 + k] = (float) gd[k];
+        if ((double) gd[k] - sum > 0.5 || (double) gd[k] - sum < -0.5) within = false;
+    }
+    check(within, "the half it holds as a signed byte lands within one step of the same sum");
+    check(bytes_moved(brow.data() + 128, dst.data() + 128, 32) > 0,
+          "and that half really was written back, not carried through untouched");
+    double rmse = 0.0, cosine = 0.0;
+    compare_rows(want_all, got_all, rmse, cosine);
+    check(rmse <= 0.5,
+          "the whole seat is inside a quantization step of base + diff (rmse " + std::to_string(rmse) + ")");
+    check(cosine >= 0.99, "and still points the same way (cos " + std::to_string(cosine) + ")");
+    // A format the codec was not handed is a refusal, not a guess: guessing here seats one matrix's bytes under the
+    // other matrix's reader and nothing downstream can tell.
+    dec::Seg blind[2] = {seg_of(0, 32, 128, "bf16"), seg_of(128, 32, 32, "toy_i8")};
+    std::vector<unsigned char> out(row_bytes, 0);
+    const std::vector<unsigned char> as_found = out;
+    const bool blind_refused =
+        !dec::decode_row(dix, meta, drow.data(), drow.size(), brow.data(), brow.size(), blind, 2, codec, out.data(),
+                         out.size(), err) &&
+        err.find("cannot be read as bf16") != std::string::npos;
+    check(blind_refused, "a format nobody handed it a reader for is refused by name: " + err);
+    check(bytes_moved(as_found.data(), out.data(), row_bytes) == 0,
+          "and a refusal leaves the caller's buffer alone: " + std::to_string(bytes_moved(as_found.data(), out.data(),
+                                                                                         row_bytes)) +
+              " of " + std::to_string(row_bytes) + " bytes moved");
+}
+
+// What the decoder turns away, and in whose words.  The first block is asked of records made in memory -- a lease
+// handed a bank whose row table stopped matching what it claims -- and the second of one real bank whose index has
+// been rewritten underneath it, which is the only way to ask load_meta the same questions.
+static void case_decode_refusals(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "decode-refusals", s)) {
+        check(false, "the decode refusal desk could be laid out");
+        return;
+    }
+    std::string err;
+    std::vector<unsigned char> base(kBaseRowBytes, 0), dst(kBaseRowBytes, 0);
+    float* bf = (float*) base.data();
+    for (std::size_t ch = 0; ch < kChans; ++ch) bf[ch] = 1.0f;
+    const dec::Codec codec = f32_codec();
+    dec::Seg one[1] = {seg_of(0, kChans, kBaseRowBytes, "f32")};
+    const book::Idx lowrank = handcut("LOWRANK_DELTA", 1, 0);
+    dec::Meta lrmeta;
+    lrmeta.present = true;
+    lrmeta.row_id = dec::DELTA_META_ROW_ID0;
+    lrmeta.bytes.assign(dec::delta_meta_bytes(lowrank.tag, 1, kChans), 0);
+    float* basis = (float*) lrmeta.bytes.data();
+    for (std::size_t ch = 0; ch < kChans; ++ch) basis[ch] = 1.0f;
+    std::vector<unsigned char> lrdelta(dec::delta_round8(4), 0);
+    const float one_f = 1.0f;
+    std::memcpy(lrdelta.data(), &one_f, sizeof(one_f));
+    const bool handcut_decodes =
+        dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                        dst.data(), dst.size(), err);
+    check(handcut_decodes, "a record made in memory decodes as well as one cut to a drive: " + err);
+
+    const book::Idx raw = handcut("RAW", 1, 0);
+    check(!dec::decode_row(raw, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("not one of the tags that add themselves onto a base") != std::string::npos,
+          "a RAW bank is refused before a value moves: " + err);
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           nullptr, 0, err) && err.find("no room to put it") != std::string::npos,
+          "and a row with nowhere to land is refused: " + err);
+    std::vector<unsigned char> wider(kBaseRowBytes + 4, 0);
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           wider.data(), wider.size(), err) &&
+              err.find("keeps a row the width it found") != std::string::npos,
+          "a seat of another width is refused: " + err);
+    const dec::Codec blind;
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, blind,
+                           dst.data(), dst.size(), err) &&
+              err.find("no reader and no writer") != std::string::npos,
+          "and a row nobody can read or write is refused: " + err);
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), nullptr, 0, one, 1, codec, dst.data(),
+                           dst.size(), err) && err.find("add itself onto no base bytes") != std::string::npos,
+          "a delta with no base in hand is refused: " + err);
+    check(!dec::decode_row(lowrank, lrmeta, nullptr, 0, base.data(), base.size(), one, 1, codec, dst.data(),
+                           dst.size(), err) && err.find("no bytes of its own") != std::string::npos,
+          "and a delta with no bytes of its own is refused: " + err);
+
+    // The segments.  A row is its segments laid end to end, in order, in formats the caller named.
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 0, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("divide between 0 segments") != std::string::npos,
+          "a row split between no segments is refused: " + err);
+    dec::Seg gap[2] = {seg_of(0, 32, 128, "f32"), seg_of(136, 32, 120, "f32")};
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), gap, 2, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("laid end to end, in order") != std::string::npos,
+          "a hole between two segments is refused: " + err);
+    dec::Seg novals[1] = {seg_of(0, 0, kBaseRowBytes, "f32")};
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), novals, 1, codec,
+                           dst.data(), dst.size(), err) && err.find("holds no values") != std::string::npos,
+          "a segment with no numbers in it is refused: " + err);
+    dec::Seg nodtype[1] = {seg_of(0, kChans, kBaseRowBytes, "")};
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), nodtype, 1,
+                           codec, dst.data(), dst.size(), err) &&
+              err.find("names no format to be read and written as") != std::string::npos,
+          "a segment with no format named is refused: " + err);
+    dec::Seg shorty[1] = {seg_of(0, kChans, 128, "f32")};
+    check(!dec::decode_row(lowrank, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), shorty, 1, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("are not the 128 bytes its 1 segments add up to") != std::string::npos,
+          "segments that stop short of the row are refused: " + err);
+
+    // The record against the row: rank, basis width, mask, plane.
+    const book::Idx rank0 = handcut("LOWRANK_DELTA", 0, 0);
+    check(!dec::decode_row(rank0, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) && err.find("names rank 0") != std::string::npos,
+          "a low-rank bank with no rank is refused: " + err);
+    const book::Idx rank99 = handcut("LOWRANK_DELTA", dec::DELTA_RANK_MAX + 1, 0);
+    check(!dec::decode_row(rank99, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("between 1 and 64 coefficients a row") != std::string::npos,
+          "and a rank past the reservation is refused: " + err);
+    dec::Meta nobasis;
+    nobasis.present = false;
+    check(!dec::decode_row(lowrank, nobasis, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("came without the bank's meta row") != std::string::npos,
+          "a low-rank bank whose basis stayed on the drive is refused: " + err);
+    const book::Idx rank2 = handcut("LOWRANK_DELTA", 2, 0);
+    check(!dec::decode_row(rank2, lrmeta, lrdelta.data(), lrdelta.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) &&
+              err.find("does not add onto another") != std::string::npos,
+          "a basis learned over another width is refused: " + err);
+    std::vector<unsigned char> twocoef(dec::delta_round8(8), 0);
+    std::memcpy(twocoef.data(), &one_f, sizeof(one_f));
+    dec::Meta wide2;
+    wide2.present = true;
+    wide2.row_id = dec::DELTA_META_ROW_ID0;
+    wide2.bytes.assign(dec::delta_meta_bytes(rank2.tag, 2, kChans), 0);
+    const bool wide_decodes =
+        dec::decode_row(rank2, wide2, twocoef.data(), twocoef.size(), base.data(), base.size(), one, 1, codec,
+                        dst.data(), dst.size(), err);
+    check(wide_decodes, "the same record with a basis of its own width decodes: " + err);
+
+    const book::Idx act = handcut("ACTIVE_CHAN_DELTA", 0, 0);
+    dec::Meta nomask;
+    nomask.present = true;
+    nomask.row_id = dec::DELTA_META_ROW_ID0;
+    nomask.bytes.assign(dec::delta_meta_bytes(act.tag, 0, kChans), 0);
+    std::vector<unsigned char> eight(dec::delta_round8(4), 0);
+    std::memcpy(eight.data(), &one_f, sizeof(one_f));
+    check(!dec::decode_row(act, nomask, eight.data(), eight.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) && err.find("masks no channel") != std::string::npos,
+          "an active-channel bank that masks nothing is refused: " + err);
+    dec::Meta tightmask = nomask;
+    tightmask.bytes.push_back(0);
+    const bool tight_refused = !dec::decode_row(act, tightmask, eight.data(), eight.size(), base.data(), base.size(),
+                                                one, 1, codec, dst.data(), dst.size(), err);
+    const std::string tight_err = err;
+    check(tight_refused && tight_err.find("64 channels need 8") != std::string::npos,
+          "and a mask a byte longer than the row is refused: " + tight_err);
+    dec::Meta onemask = nomask;
+    onemask.bytes[0] = 0x01;
+    const bool one_channel_decodes =
+        dec::decode_row(act, onemask, eight.data(), eight.size(), base.data(), base.size(), one, 1, codec, dst.data(),
+                        dst.size(), err);
+    check(one_channel_decodes, "a mask that names one channel decodes that channel: " + err);
+
+    const book::Idx plane_low = handcut("BITPLANE_SLICE", 0, -1);
+    const book::Idx plane_high = handcut("BITPLANE_SLICE", 0, dec::DELTA_PLANES);
+    check(!dec::decode_row(plane_low, nobasis, eight.data(), eight.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) && err.find("names plane -1") != std::string::npos,
+          "a slice below plane zero is refused: " + err);
+    check(!dec::decode_row(plane_high, nobasis, eight.data(), eight.size(), base.data(), base.size(), one, 1, codec,
+                           dst.data(), dst.size(), err) && err.find("names plane 32") != std::string::npos,
+          "and a slice past the sign bit is refused: " + err);
+
+    // A sum no seat can hold.  This is the one refusal that cannot be settled by looking at the record alone, and the
+    // one that would otherwise seat an infinity under a running graph.
+    std::vector<unsigned char> huge(kBaseRowBytes, 0);
+    float* hf = (float*) huge.data();
+    for (std::size_t ch = 0; ch < kChans; ++ch) hf[ch] = 2.0e38f;
+    std::vector<unsigned char> out(kBaseRowBytes, 0);
+    std::vector<unsigned char> bigcoef(dec::delta_round8(4), 0);
+    const float big = 2.0e38f;
+    std::memcpy(bigcoef.data(), &big, sizeof(big));
+    check(!dec::decode_row(lowrank, lrmeta, bigcoef.data(), bigcoef.size(), huge.data(), huge.size(), one, 1, codec,
+                           out.data(), out.size(), err) &&
+              err.find("a weight that is not a number is seated nowhere") != std::string::npos,
+          "a sum wider than a weight is refused, not clamped: " + err);
+
+    // load_meta, over a real bank whose index has been rewritten underneath it.
+    std::vector<unsigned char> rawbase;
+    check(write_base(s.base, 2, rawbase, err), "a base is written for the meta refusals");
+    check(write_diff(s.diff, std::vector<float>((std::size_t) 2 * kChans, 1.0f), err), "and a diff to cut from");
+    Cfg c;
+    c.model_id = "delta-meta-refusals";
+    c.prefix = "delta-meta-refusals";
+    c.rank = 1;
+    c.count = c.base_count = 2;
+    Made m;
+    const bool cut_ok = cut_and_check(plan_text(c, s.root + "/ledger.manifest"), s.nvme, m, err);
+    check(cut_ok, "one low-rank bank is cut for the meta refusals: " + err);
+    if (cut_ok) {
+        const std::string bank = m.banks[0].path;
+        const std::string ip = book::idx_path(bank);
+        dec::Meta meta;
+        book::Reader fresh;
+        check(!dec::load_meta(fresh, meta, err) && err.find("no bank is open") != std::string::npos,
+              "a reader with no bank says so: " + err);
+        book::Idx ix;
+        if (!book::load_idx(ip, ix, err)) {
+            check(false, "the cut bank's row table reads back: " + err);
+        } else {
+            book::Idx as_raw = ix;
+            as_raw.tag = book::TagRaw;
+            as_raw.delta = book::Delta{};
+            as_raw.idx_crc64 = 0;
+            if (!book::write_idx(ip, as_raw, err))
+                check(false, "a row table retagged RAW writes: " + err);
+            book::Reader rd;
+            if (!rd.open(bank, err))
+                check(false, "and the bank still opens under it: " + err);
+            else
+                check(!dec::load_meta(rd, meta, err) && err.find("tagged RAW") != std::string::npos,
+                      "but a meta row asked for in a RAW bank is refused: " + err);
+
+            book::Idx no_meta = ix;
+            std::vector<book::Row> keep;
+            for (const book::Row& r : no_meta.rows)
+                if (r.row_id < dec::DELTA_META_ROW_ID0) keep.push_back(r);
+            no_meta.rows.swap(keep);
+            no_meta.idx_crc64 = 0;
+            if (!book::write_idx(ip, no_meta, err))
+                check(false, "a row table with its meta row removed writes: " + err);
+            book::Reader rd2;
+            if (!rd2.open(bank, err))
+                check(false, "and the bank still opens under it: " + err);
+            else
+                check(!dec::load_meta(rd2, meta, err) && err.find("carries 0 meta row") != std::string::npos,
+                      "a low-rank bank with no basis row is refused by name: " + err);
+
+            book::Idx as_plane = ix;
+            as_plane.tag = book::TagBitplaneSlice;
+            as_plane.delta.kind = "BITPLANE_SLICE";
+            as_plane.delta.rank = 0;
+            as_plane.delta.chan_mask_off = 0;
+            as_plane.delta.plane_index = 3;
+            as_plane.idx_crc64 = 0;
+            if (!book::write_idx(ip, as_plane, err))
+                check(false, "a row table retagged BITPLANE_SLICE writes: " + err);
+            book::Reader rd3;
+            if (!rd3.open(bank, err))
+                check(false, "and the bank still opens under it: " + err);
+            else
+                check(!dec::load_meta(rd3, meta, err) &&
+                          err.find("bitplane bank and carries 1 meta row") != std::string::npos,
+                      "a bitplane that kept a meta row is refused: " + err);
+        }
+    }
+    close_shelf(s, before);
+}
+
 // 38 whole banks of 128 MiB change hands here, so the run wants room on the drive it is pointed at (TMPDIR).  Each
 // case wipes its own shelf when it passed; a case that failed leaves it where it is, because the wreckage of a
 // refused delta is the finding.
@@ -1215,6 +2016,12 @@ int main() {
     case_digest_roads(top);
     case_refusals(top);
     case_index_contract(top);
+    case_decode_lowrank(top);
+    case_decode_active(top);
+    case_decode_bitplanes(top);
+    case_decode_zero(top);
+    case_decode_segs_requant();
+    case_decode_refusals(top);
     if (!fails) {
         ::nftw(top.c_str(), wipe, 8, FTW_DEPTH | FTW_PHYS);
         ::rmdir(top.c_str());

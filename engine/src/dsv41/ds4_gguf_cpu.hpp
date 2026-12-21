@@ -51,6 +51,22 @@ bool gg_cpu_type(int type);
 /// One row of a GGUF block type (Q4_K / Q5_K / Q6_K / Q8_0 / any type ggml has a to_float for) -> k values as BF16
 /// (round to nearest even), the host embedding's format.  False: ggml has no decode for this type.
 bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out);
+/// The name ggml gives a block type ("iq4_xs", "iq4_nl"), or nullptr for a type ggml does not know.  Step 2's delta
+/// decoder names the two segments of a seat with it (split/src/delta_decode.hpp) instead of guessing them from a
+/// byte count: a name it cannot get is a refusal, and a refusal is cheaper than weights seated wrong.
+const char* gg_type_name(int type);
+/// One row of a GGUF block type -> values F32, ggml's own to_float and no BF16 round in between (the embedding
+/// reader above rounds because the host embedding is BF16; a delta is added in F32).  False: ggml has no decode.
+bool gg_row_to_f32(int type, const uint8_t* row, int64_t values, float* out);
+/// values F32 -> one row in block type `type`, by the same quantizer that wrote the GGUF (ggml_quantize_chunk).
+/// False, and err says why, for a type ggml does not know, for a type that cannot be quantized without an importance
+/// matrix (IQ2_XXS / IQ2_XS / IQ1_S: k-means over corpus statistics nobody has at a desk at boot), for a value count
+/// that is not a whole number of blocks, or for a size the quantizer did not fill.
+bool gg_quant_row(int type, const float* x, int64_t values, void* dst, std::string& err);
+/// How many bytes ggml's own row layout gives `values` of block type `type`, or 0 for a type ggml does not know.  The
+/// delta decoder checks the two segments of a seat against it (split/src/delta_decode.hpp) before it reads anything,
+/// so a row whose byte count disagrees with the type it names is a refusal and not an overrun.
+size_t gg_row_bytes(int type, int64_t values);
 bool gg_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err);
 void gg_cpu_quant(int act, const float* x, int k, void* dst);
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff,
