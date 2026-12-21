@@ -679,6 +679,24 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     return s;
 }
 
+// save_state()'s arithmetic without its memory: state_pieces() is host-only pointer and size work (engine.cu:3080),
+// a kv state wants the lane's pages in place first exactly as save_state() does (engine_common.cu:655), and the
+// answer is rounded per card the way the aligned_alloc at engine_common.cu:668 is handed it. Nothing is allocated,
+// no card is touched, and no exception comes from a card: the same guard save_state() runs, in the same order.
+size_t Engine::state_bytes(bool kv) {
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("state_bytes: a window is not committed");
+    if (kv) ensure_pages(pos_);
+    const unsigned half = (tag_ + 1u) & 1u;
+    size_t total = 0;
+    for (int c = 0; c < NCARD; ++c) {
+        size_t n = 0;
+        for (const auto& p : state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages))
+            n += p.second;
+        total += (n + 4095) / 4096 * 4096;
+    }
+    return total;
+}
+
 void Engine::load_state(const SeqState& s) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("load_state: a window is not committed");
     if ((int) s.tokens.size() + 1 > max_ctx_) throw std::runtime_error("load_state: the state does not fit the context");

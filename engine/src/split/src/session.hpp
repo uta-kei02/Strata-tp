@@ -133,6 +133,10 @@ private:
     Conv live_;
     size_t bytes_held() const;
     void evict(size_t need);
+    // the room for a park, taken back before the copy: parked conversations out, oldest use first, until the budget
+    // and the slots have room for `added` more bytes and `joining` more conversations (conv_budget.hpp)
+    void hand_back_(size_t added, size_t joining);
+    void release_parked_(size_t at, size_t need);
     void park_live_();
     void checkpoint(Conv& c);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)

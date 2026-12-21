@@ -236,6 +236,10 @@ public:
         ~SeqState();
     };
     std::shared_ptr<SeqState> save_state(bool kv);
+    // what save_state(kv) would cost in host memory, asked before the allocator is: the same pieces per card, the
+    // same rounding aligned_alloc will apply, no byte copied. A park that cannot fit its budget decides with this
+    // number (conv_budget.hpp), and a decision made after the copy is not a decision.
+    size_t state_bytes(bool kv);
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);

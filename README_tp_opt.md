@@ -643,6 +643,25 @@ fnx: mtp: dyn_draft: swap #3 M_card=49152+49152 scripts=cjk_symbol+han+kana cove
   （`engine/src/split/src/dyn_draft.hpp:74-79`）。
 - 照合不一致は `fnx: mtp: dyn_draft: off: swap #N verify=bad: ...` を 1 行出して、diff を元へ戻してから降ります。
 
+会話キャッシュ（`--conversation-cache-mib`）の発布行（`engine/src/split/src/session.cpp:378-495`、判定そのものは
+`engine/src/split/src/conv_budget.hpp`）:
+
+```
+conversation cache: parked 7856 tokens in 77 ms, conv=370.5 MiB, parked=6 held=2056.7 MiB of 4096.0 MiB
+conversation cache: 261544 tokens would park as 4302.1 MiB over a 4096.0 MiB budget: skipped, nothing allocated and nothing evicted for a conversation the cache could never hold
+```
+
+- `held` は **1 個の状態を 1 度数えた実体**です（`engine/src/split/src/session.cpp:378`）。lane の checkpoint と park
+  した会話は同じ状態を共有するため、容器別の合計（旧実装）では 4 GiB の park が 7.8 GiB と表示され、その見かけに
+  合わせて退避が余分に走っていました。
+- 順序は **`evict` 先行 → park 後行**です（`engine/src/split/src/session.cpp:422` と `:477`）。`held + 新規実体 >
+  budget` のとき、最も古い parked を必要分だけ返却してからコピーするので、park の途中だけで budget を超える山
+  （一時的スパイク）が発生せず、そこに伴う OS のスワップアウトが消えます。LRU が選ぶ会話そのものは従来と同じ行を
+  選ぶことが `engine/src/split/tools/conv_budget_test.cpp` の 64 卓比較で固定されています。
+- `skipped` 行は**機能の低下ではありません**。次回その会話が来たときに読み直しになるだけで、4 GiB の確保 + 約 0.9 s
+  の D2H（上の `parked` 行の 370.5 MiB / 77 ms から換算）+ 直後の退避が消えます。`first_message` 単独パークも同じ
+  契約です（`engine/src/split/src/session.cpp:313-344`）。
+
 ## トラブルシューティング
 
 - **集合通信 setup で止まる**: `CUDA_LAUNCH_BLOCKING=1` が立っていると NCCL setup がハングします（実測で

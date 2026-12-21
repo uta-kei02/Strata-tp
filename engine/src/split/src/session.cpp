@@ -1,6 +1,7 @@
 #include "session.hpp"
 #include "env.hpp"
 #include "zero_boot.hpp"   // FNX_ZERO_BOOT / FNX_PROMPT_TAIL_MIN: how a read splits into passes (zero_boot.hpp)
+#include "conv_budget.hpp"  // what a park costs, and which parked conversation pays for it, before a byte is asked for
 
 #include <algorithm>
 #include <cmath>
@@ -309,21 +310,37 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end == root) {
             bool have = false;
             for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
-            if (!have) {
-                const auto t_root = std::chrono::steady_clock::now();
-                Conv c;
-                c.kv = e_.save_state(true);
-                for (const State& s : live_.ckpts)   // the checkpoints inside it (every ROOT_STEP)
-                    if (s->tokens.size() < root) c.ckpts.push_back(s);
-                c.len = root;
-                c.used = ++cache_->clock;
-                cache_->parked.push_back(std::move(c));
-                std::fprintf(stderr,
-                             "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms, "
-                             "conv=%.1f MiB: held %.1f MiB of %.1f MiB\n",
-                             root, cache_->parked.back().ckpts.size(), ms_since(t_root), mib_of(conv_bytes(cache_->parked.back())),
-                             mib_of(bytes_held()), mib_of(cache_->budget));
-                ms_root += ms_since(t_root);
+            if (!have && cache_->budget != 0) {
+                // The same contract park_live_() keeps, one row earlier in the read: price the snapshot before the
+                // allocator is asked, and a first message the cache could never hold whole is skipped - no allocation,
+                // no device-to-host copy, and no neighbour evicted for it. The checkpoints below its end are already
+                // held by this lane, so only the state itself is new; the room is taken back before the copy.
+                const size_t added = e_.state_bytes(true);
+                size_t whole = added;
+                for (const State& s : live_.ckpts)
+                    if (s->tokens.size() < root) whole += s->total();
+                if (convcache::decide({whole, added, cache_->budget}) != convcache::Way::park) {
+                    std::fprintf(stderr,
+                                 "conversation cache: the first message (%zu tokens) would park as %.1f MiB over a %.1f MiB budget: "
+                                 "skipped, nothing allocated and nothing evicted for a first message the cache could never hold\n",
+                                 root, mib_of(whole), mib_of(cache_->budget));
+                } else {
+                    const auto t_root = std::chrono::steady_clock::now();
+                    hand_back_(added, 1);
+                    Conv c;
+                    c.kv = e_.save_state(true);
+                    for (const State& s : live_.ckpts)   // the checkpoints inside it (every ROOT_STEP)
+                        if (s->tokens.size() < root) c.ckpts.push_back(s);
+                    c.len = root;
+                    c.used = ++cache_->clock;
+                    cache_->parked.push_back(std::move(c));
+                    std::fprintf(stderr,
+                                 "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms, "
+                                 "conv=%.1f MiB: held %.1f MiB of %.1f MiB\n",
+                                 root, cache_->parked.back().ckpts.size(), ms_since(t_root), mib_of(conv_bytes(cache_->parked.back())),
+                                 mib_of(bytes_held()), mib_of(cache_->budget));
+                    ms_root += ms_since(t_root);
+                }
             }
         }
         {
@@ -359,11 +376,25 @@ void Session::checkpoint(Conv& c) {
 }
 
 size_t Session::bytes_held() const {
+    // A parked conversation shares its checkpoints with the lane that made them: park_live_() hands over the
+    // shared_ptr, and a first-message park takes the ones below its end the same way. Summing every container counted
+    // those bytes twice, which is the other half of the 7.8 GiB a 4 GiB park reported: the state was new, the
+    // checkpoints beside it were not. Count every state once, whatever number of hands hold it - what the budget
+    // bounds is the host memory, not the number of places its address appears.
+    std::vector<const Engine::SeqState*> seen;
+    seen.reserve(1 + live_.ckpts.size() + cache_->parked.size() * (MAX_CKPTS + 1));
     size_t t = 0;
-    for (const State& s : live_.ckpts) t += s->total();
+    auto once = [&](const State& s) {
+        if (!s) return;
+        for (const Engine::SeqState* p : seen)
+            if (p == s.get()) return;
+        seen.push_back(s.get());
+        t += s->total();
+    };
+    for (const State& s : live_.ckpts) once(s);
     for (const Conv& c : cache_->parked) {
-        t += c.kv->total();
-        for (const State& s : c.ckpts) t += s->total();
+        once(c.kv);
+        for (const State& s : c.ckpts) once(s);
     }
     return t;
 }
@@ -374,12 +405,27 @@ void Session::park_live_() {
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
     for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
         if (p.kv->tokens == hist) return;
+    // The price first, before the allocator is asked. `added` is the bytes a park really adds - the state; the
+    // checkpoints it takes along are already held. `whole` is what the parked conversation costs in total, and a
+    // conversation over the budget on its own is skipped: the copy would finish, the evict that enforces the budget
+    // would drop it again, and the neighbours that were parked would have been evicted for nothing.
+    const size_t added = e_.state_bytes(true);
+    size_t whole = added;
+    for (const State& s : live_.ckpts) whole += s->total();
+    if (convcache::decide({whole, added, cache_->budget}) != convcache::Way::park) {
+        std::fprintf(stderr,
+                     "conversation cache: %zu tokens would park as %.1f MiB over a %.1f MiB budget: skipped, nothing "
+                     "allocated and nothing evicted for a conversation the cache could never hold\n",
+                     hist.size(), mib_of(whole), mib_of(cache_->budget));
+        return;
+    }
+    hand_back_(added, 1);   // the room first, then the copy: held never climbs past the budget on its way through
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
     c.len = hist.size();
-    c.used = live_.used;
+    c.used = ++cache_->clock;   // just parked is just used: the oldest reach leaves first, not the newest arrival
     cache_->parked.push_back(std::move(c));
     std::fprintf(stderr,
                  "conversation cache: parked %zu tokens in %.0f ms, conv=%.1f MiB, parked=%zu held=%.1f MiB of %.1f MiB\n",
@@ -412,24 +458,40 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
+// one parked conversation gone, with the account the evict has always printed
+void Session::release_parked_(size_t at, size_t need) {
+    const size_t out_len = cache_->parked[at].len;
+    const double out_mib = mib_of(conv_bytes(cache_->parked[at]));
+    const char* why = convcache::over_bytes(bytes_held(), need, cache_->budget) ? "budget" : "slots";
+    cache_->parked.erase(cache_->parked.begin() + (long) at);
+    ++cache_->evictions;
+    std::fprintf(stderr,
+                 "conversation cache: evicted %zu tokens, %.1f MiB freed (%s): held %.1f MiB of %.1f MiB, slots %zu of %zu\n",
+                 out_len, out_mib, why, mib_of(bytes_held()), mib_of(cache_->budget), cache_->parked.size(), cache_->slots);
+}
+
+// parked conversations out, oldest use first, until the cache has room for `added` more bytes and `joining` more
+// conversations. Parked ones only: the live lane's checkpoints belong to a read that is still standing on them, and
+// digging those is evict()'s last resort, not a park's first move. The choice is convcache::pick_room()'s, which is
+// the walk the evict below used to run - the same conversation leaves, one step before the memory is asked for.
+void Session::hand_back_(size_t added, size_t joining) {
+    for (;;) {
+        std::vector<convcache::Slot> view;
+        view.reserve(cache_->parked.size());
+        for (size_t i = 0; i < cache_->parked.size(); ++i)
+            view.push_back(convcache::Slot{i, conv_bytes(cache_->parked[i]), cache_->parked[i].used});
+        const size_t at = convcache::pick_room(view, bytes_held(), added, cache_->budget, cache_->slots, joining);
+        if (at == SIZE_MAX) return;
+        release_parked_(at, added);
+    }
+}
+
 // least recently used parked conversations out until the held states and `need` more fit the budget, and until what is
 // parked fits the cache's slots: with more clients taking turns than --conversation-cache-slots, the oldest parked
-// conversation leaves and that client reads its whole prompt again when it comes back
+// conversation leaves and that client reads its whole prompt again when it comes back. The checkpoints of the live
+// lane go last, and only when the parked ones have all gone and it is still over - a read mid-flight needs them.
 void Session::evict(size_t need) {
-    while ((bytes_held() + need > cache_->budget || (cache_->slots > 0 && cache_->parked.size() > cache_->slots)) &&
-           !cache_->parked.empty()) {
-        size_t old = 0;
-        for (size_t i = 1; i < cache_->parked.size(); ++i)
-            if (cache_->parked[i].used < cache_->parked[old].used) old = i;
-        const size_t out_len = cache_->parked[old].len;
-        const double out_mib = mib_of(conv_bytes(cache_->parked[old]));
-        const char* why = bytes_held() + need > cache_->budget ? "budget" : "slots";
-        cache_->parked.erase(cache_->parked.begin() + old);
-        ++cache_->evictions;
-        std::fprintf(stderr,
-                     "conversation cache: evicted %zu tokens, %.1f MiB freed (%s): held %.1f MiB of %.1f MiB, slots %zu of %zu\n",
-                     out_len, out_mib, why, mib_of(bytes_held()), mib_of(cache_->budget), cache_->parked.size(), cache_->slots);
-    }
+    hand_back_(need, 0);
     while (bytes_held() + need > cache_->budget && !live_.ckpts.empty()) live_.ckpts.erase(live_.ckpts.begin());
 }
 
