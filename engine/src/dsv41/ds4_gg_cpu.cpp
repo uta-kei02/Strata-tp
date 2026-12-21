@@ -280,6 +280,73 @@ bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out) {
     }
     return true;
 }
+
+// the block type's own name (split/src/delta_decode.hpp names a seat's segments rather than guessing them), and the
+// two directions a graduation needs: a quantized row to F32 to add a difference onto, and the sum back into the
+// format the seat actually holds - ggml's own quantizer, so the requantized row is written the way the GGUF was.
+const char* gg_type_name(int type) {
+    init_once();
+    return ggml_type_name((ggml_type) type);
+}
+
+bool gg_row_to_f32(int type, const uint8_t* row, int64_t values, float* out) {
+    init_once();
+    const ggml_type_traits* t = ggml_get_type_traits((ggml_type) type);
+    if (t == nullptr || t->to_float == nullptr) return false;
+    if (row == nullptr || out == nullptr) return false;
+    if (values < 0 || values > INT32_MAX) return false;
+    t->to_float(row, out, (int32_t) values);
+    return true;
+}
+
+size_t gg_row_bytes(int type, int64_t values) {
+    init_once();
+    if (ggml_type_name((ggml_type) type) == nullptr) return 0;
+    if (values < 0 || values > INT32_MAX) return 0;
+    return ggml_row_size((ggml_type) type, values);
+}
+
+bool gg_quant_row(int type, const float* x, int64_t values, void* dst, std::string& err) {
+    init_once();
+    const ggml_type t = (ggml_type) type;
+    const char* name = ggml_type_name(t);
+    if (name == nullptr) {
+        err = "ggml has no block type " + std::to_string(type);
+        return false;
+    }
+    if (x == nullptr || dst == nullptr) {
+        err = std::string("no room, or nothing to requantize, into ") + name;
+        return false;
+    }
+    if (values < 0) {
+        err = std::to_string(values) + " values is below zero";
+        return false;
+    }
+    if (ggml_quantize_requires_imatrix(t)) {
+        err = std::string("ggml cannot requantize ") + name +
+              " without an importance matrix: a graduation is requantized into a format the mother ship already "
+              "carries, not into one that needs a corpus behind it";
+        return false;
+    }
+    const int64_t blck = ggml_blck_size(t);
+    if (blck <= 0) {
+        err = std::string("ggml reports no block size for ") + name;
+        return false;
+    }
+    if (values % blck != 0) {
+        err = std::to_string(values) + " values is not a whole number of " + name + " blocks of " +
+              std::to_string(blck);
+        return false;
+    }
+    const size_t want = ggml_row_size(t, values);
+    const size_t got = ggml_quantize_chunk(t, x, dst, 0, 1, values, nullptr);
+    if (got != want) {
+        err = std::string("ggml wrote ") + std::to_string(got) + " bytes of " + name + " and asked for " +
+              std::to_string(want);
+        return false;
+    }
+    return true;
+}
 }  // namespace strata::ds4::gguf
 #else
 namespace strata::ds4::gguf {
@@ -292,5 +359,12 @@ void gg_cpu_quant(int, const float*, int, void*) {}
 void gg_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int, float) {}
 void gg_cpu_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 bool gg_row_to_bf16(int, const uint8_t*, int, uint16_t*) { return false; }
+const char* gg_type_name(int) { return nullptr; }
+bool gg_row_to_f32(int, const uint8_t*, int64_t, float*) { return false; }
+size_t gg_row_bytes(int, int64_t) { return 0; }
+bool gg_quant_row(int, const float*, int64_t, void*, std::string& err) {
+    err = "this build has no ggml-cpu lane (STRATA_NATIVE_EXPERTS=OFF)";
+    return false;
+}
 }  // namespace strata::ds4::gguf
 #endif

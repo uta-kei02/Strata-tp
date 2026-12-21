@@ -1298,16 +1298,6 @@ public:
     // length it has already agreed with the index. `got` is the bytes read, and it is zero on every refusal that
     // could not complete.
     bool read_row(long long row_id, char* dst, std::size_t cap, std::size_t& got, std::string& err) const {
-        got = 0;
-        err.clear();
-        if (!is_open()) {
-            err = path_.empty() ? "no bank is open to read a row out of" : path_ + " is closed";
-            return false;
-        }
-        if (!dst || !cap) {
-            err = "a row of " + path_ + " was asked for with no room to put it";
-            return false;
-        }
         // 4.2's reservation, kept honestly. A delta bank opens -- its header, its row table and its delta record are
         // all readable and checkable today, which is what lets a graduation write one now and a decoder arrive later
         // without either side inventing a format. What this build cannot do is hand back a delta's bytes as if they
@@ -1316,6 +1306,25 @@ public:
         if (delta_tag(idx_.tag)) {
             err = path_ + " holds " + std::string(tag_name(idx_.tag)) +
                   " bytes, which add onto a base: this build reads whole rows, and Step 2 decodes the deltas";
+            return false;
+        }
+        return read_row_raw(row_id, dst, cap, got, err);
+    }
+
+    // The same read, without the whole-rows rule. Step 2's decoder (src/delta_decode.hpp) is the caller this was
+    // reserved for: it knows a delta row is not a row of the model, and it wants exactly those bytes so it can add
+    // them onto a base it read itself. Everything else is the same reader -- the same row table, the same one pread
+    // per row, and the same per-row check value, which is what lets a decoder trust a basis vector it is about to
+    // multiply into weights. read_row() above stays the only door a model walks through.
+    bool read_row_raw(long long row_id, char* dst, std::size_t cap, std::size_t& got, std::string& err) const {
+        got = 0;
+        err.clear();
+        if (!is_open()) {
+            err = path_.empty() ? "no bank is open to read a row out of" : path_ + " is closed";
+            return false;
+        }
+        if (!dst || !cap) {
+            err = "a row of " + path_ + " was asked for with no room to put it";
             return false;
         }
         const Row* r = row_at(idx_, row_id);
@@ -1365,6 +1374,22 @@ public:
         std::vector<unsigned char> hold(r->bytes);
         std::size_t got = 0;
         if (!read_row(row_id, (char*) hold.data(), r->bytes, got, err)) return false;
+        dst.swap(hold);
+        return true;
+    }
+
+    // A delta's rows, and its meta row, into a buffer the reader sizes -- the raw door again, sized from the row
+    // table rather than from what the caller thinks a row of the model is.
+    bool read_row_raw(long long row_id, std::vector<unsigned char>& dst, std::string& err) const {
+        const Row* r = row_at(idx_, row_id);
+        if (!r) {
+            err = is_open() ? idx_path(path_) + " holds no row " + std::to_string(row_id)
+                            : "no bank is open to read a row out of";
+            return false;
+        }
+        std::vector<unsigned char> hold(r->bytes);
+        std::size_t got = 0;
+        if (!read_row_raw(row_id, (char*) hold.data(), r->bytes, got, err)) return false;
         dst.swap(hold);
         return true;
     }

@@ -31,15 +31,37 @@
 //       -- is a refusal that says which line, never a quiet fall back to RAW.
 //   10. a ledger row is a whole expert, and a seat is one card's slice of it: row_slices() splits the row the only
 //       way TP can read it -- the cards' slices joined in card order -- and refuses anything that is not that sum
-//       with both numbers named, so an organ cut for one card is never seated whole across two.
+//       with both numbers named, so an organ cut for one card is never seated whole across two;
+//   12. a delta says which rows it adds onto and which quant it answers in (Step 2b): `base=` and `quant=` travel
+//       through the ledger byte for byte, a Step 1 line without `base=` is still readable, the keys next door to
+//       them are still refused, the refusal a Step 1 operator read is the characters the default reads today,
+//       FNX_L2_NAT_DELTA is read once per process and on for exactly "1", and the seat arithmetic never asks about
+//       the tag -- one organ seats, displaces and restores the same way whether it is a row or a difference.  A
+//       difference arrives with two widths, and only one of them is a seat's: its packed bytes are refused by the
+//       same row_slices() that accepts its base's width, which is why the engine reads the seat's width from the base.
+//   13. a bank row is the whole layer row at the full FF width and a seat is one card's slice of it (Step 2b's
+//       gather): wide_geometry() agrees the row and the seats from the numbers the cards report, and gather_card()
+//       cuts a seat out of the decoded row, checked byte for byte against expert_fill's own row_geometry and
+//       fill_row.  The front of the stage is exactly as long as a seat and holds different bytes, which is how a
+//       graduation whose sums all added up landed a weight that is not a number once;
+//   14. one ledger, one closing tally: a plan answers for the slice it was handed and each organ keeps one OUT_ code
+//       for the whole run, so a graduation seated over three boundaries still closes with the seats it filled, the
+//       organs the cards answered for themselves and the one a base check refused, all counted exactly once -- and
+//       an organ the quota cut is not counted at all.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "../src/l2_naturalize.hpp"
+#include "../src/delta_decode.hpp"
+// expert_fill.hpp is the desk's witness for both layouts: it cuts a row out of the tensors the way a card does, and
+// group 13 checks gather_card() against it rather than against itself.
+#include "../src/expert_fill.hpp"
 
 static int fails = 0;
 static int marked = 0;
@@ -970,6 +992,555 @@ int main() {
         verdict("a ledger row is the cards' slices joined in card order, and anything else is refused by both numbers");
     }
 
+
+    // ---------------------------------------------------------------- 12. a delta names the base it adds onto
+    {
+        // Step 2b's two ledger keys (design 1.3): `base=` names the asset whose rows a difference adds onto, and
+        // `quant=` says which quantization the rebuilt row has to answer in.  Neither is interpreted by the parser.
+        // The base is a reference of the same kind `bank=` is -- the engine resolves it, and only the engine knows
+        // whether the file behind it is there -- and the quant is a name compared with the seat's own names.  What
+        // the parser owns is carrying both exactly, and still refusing a key nobody told it about.
+        std::vector<Organ> got;
+        std::string err;
+        const std::string with_base =
+            "layer=31 expert=279 organ=g7-31-279 row=97 gen=12 crc64=0x2b7575c2b6f84abf "
+            "bank=${ORG}/core.bank128 base=${BASE}/qwen.gguf quant=iq4_xs tag=LOWRANK_DELTA\n";
+        check(fnx::nat::parse_records(with_base, got, err) && got.size() == 1,
+              "a delta record with base= and quant= parses: " + err);
+        if (got.size() == 1) {
+            check(got[0].base_ref == "${BASE}/qwen.gguf",
+                  "and base_ref is carried byte for byte, never resolved here: " + got[0].base_ref);
+            check(got[0].quant_target == "iq4_xs", "and quant= keeps the name it was given: " + got[0].quant_target);
+            check(got[0].format_tag == "LOWRANK_DELTA", "and the tag beside it stays the dictionary's own name");
+            check(got[0].layer == 31 && got[0].expert == 279 && got[0].row_id == 97 && got[0].generation == 12 &&
+                      got[0].payload_crc64 == 0x2b7575c2b6f84abfull && got[0].bank == "${ORG}/core.bank128",
+                  "and no Step 1 field moved out of the way to make room for the two new ones");
+        }
+
+        // A Step 1 ledger is one key shorter and reads exactly as it always did -- Step 1's Gate C Run 4 fed these
+        // very lines to the engine.  An empty base_ref is not a half-parsed delta: it is a whole row.
+        got.clear();
+        const std::string step1 =
+            "layer=31 expert=279 organ=g7-31-279 row=97 gen=12 crc64=0x2b7575c2b6f84abf "
+            "bank=${ORG}/core.bank128 quant=q4_k\n";
+        check(fnx::nat::parse_records(step1, got, err) && got.size() == 1,
+              "the same record without base= still parses: " + err);
+        if (got.size() == 1) {
+            check(got[0].base_ref.empty(), "and its base_ref stays empty, because a whole row adds onto nothing");
+            check(got[0].quant_target == "q4_k", "and the quant a Step 1 ledger named is the quant it still names");
+            check(!fnx::nat::organ_is_delta(got[0]), "and it is still a row this build seats");
+        }
+
+        // A whole row is allowed to say where it came from, and a delta without a base is allowed to be read: the
+        // requirement belongs to the engine, which is the one that needs the weights.  A parser that demanded it
+        // would refuse a file it has always read.
+        got.clear();
+        check(fnx::nat::parse_records("layer=0 expert=3 tag=RAW base=${BASE}/qwen.gguf\n", got, err) &&
+                  got.size() == 1,
+              "a whole row that names a base parses too: " + err);
+        check(got.size() == 1 && got[0].base_ref == "${BASE}/qwen.gguf" && !fnx::nat::organ_is_delta(got[0]),
+              "and the base rides along without turning the row into a difference");
+        got.clear();
+        check(fnx::nat::parse_records("layer=0 expert=3 tag=LOWRANK_DELTA\n", got, err) && got.size() == 1 &&
+                  got[0].base_ref.empty(),
+              "and a delta with no base parses, with the refusal left to the engine: " + err);
+
+        // The keys an operator might type instead are refused, not read as the one they meant: an ignored key is a
+        // rule somebody thought they had set, and `base` is precisely the kind of field a near-miss would silently
+        // drop -- a delta seated against the wrong base answers that layer wrong.
+        static const char* WRONG_KEYS[] = {"bases", "Base", "requant", "delta_base", "base_path", "quant_target"};
+        for (const char* k : WRONG_KEYS) {
+            got.clear();
+            const std::string line = std::string("layer=0 expert=4 ") + k + "=${BASE}/qwen.gguf\n";
+            check(!fnx::nat::parse_records(line, got, err),
+                  "a key spelled next to base= is refused: " + std::string(k));
+            check(err.find("does not know") != std::string::npos && err.find(k) != std::string::npos,
+                  "and the refusal names the key it did not recognise: " + err);
+            check(got.empty(), "and a refused line hands back no half-parsed organ");
+        }
+
+        // The sentence a Step 1 operator read is the sentence the default reads today, character for character:
+        // design 1.2 keeps Run 4's log greppable, so the comparison is the whole string rather than a fragment.
+        Organ named = organ(31, 279);
+        named.format_tag = "LOWRANK_DELTA";
+        check(fnx::nat::delta_refusal(named) ==
+                  "organ g7-31-279 carries LOWRANK_DELTA: its bytes add onto a base, and this build seats whole rows",
+              "the delta refusal is still the same characters it was in Step 1: " + fnx::nat::delta_refusal(named));
+        Organ anonymous;
+        anonymous.layer = 31;
+        anonymous.expert = 279;
+        anonymous.format_tag = "BITPLANE_SLICE";
+        check(fnx::nat::delta_refusal(anonymous) ==
+                  "organ layer 31, expert 279 carries BITPLANE_SLICE: its bytes add onto a base, and this build "
+                  "seats whole rows",
+              "and an organ with no name of its own is named by its layer and expert: " +
+                  fnx::nat::delta_refusal(anonymous));
+
+        // Whether this build decodes is decided once, from a knob that is on for exactly "1".  A static latch lives
+        // for the life of a process, so every spelling needs a process of its own: each child sets the knob and
+        // asks before anybody in it has asked before.
+        struct Spell {
+            const char* value;   // nullptr is the knob not set at all
+            bool expect;
+        };
+        static const Spell SPELLS[] = {{"1", true}, {"0", false}, {"", false},   {"11", false},
+                                       {"yes", false}, {"true", false}, {nullptr, false}};
+        std::string wrong;
+        fflush(nullptr);
+        for (const Spell& sp : SPELLS) {
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                if (sp.value) ::setenv("FNX_L2_NAT_DELTA", sp.value, 1);
+                else ::unsetenv("FNX_L2_NAT_DELTA");
+                const bool asked = fnx::nat::delta_on();
+                const bool again = fnx::nat::delta_on();
+                const bool right = asked == sp.expect && again == sp.expect;
+                if (!right) {
+                    std::fprintf(stderr, "FNX_L2_NAT_DELTA=%s answered %d then %d, wanted %d\n",
+                                 sp.value ? sp.value : "(unset)", (int) asked, (int) again, (int) sp.expect);
+                    std::fflush(stderr);
+                }
+                _exit(right ? 0 : 1);
+            }
+            int st = 0;
+            if (pid < 0 || ::waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+                wrong += wrong.empty() ? std::string(sp.value ? sp.value : "(unset)")
+                                       : std::string(", ") + (sp.value ? sp.value : "(unset)");
+        }
+        check(wrong.empty(), "and only \"1\" turns the decoder on, set in every other spelling or not set at all" +
+                                 (wrong.empty() ? std::string() : ": not " + wrong));
+
+        // ... and in the process that has answered, turning the knob afterwards changes nothing: a build that
+        // decided half-way through a run which rows believe would seat some organs twice and lose the others.
+        ::setenv("FNX_L2_NAT_DELTA", "0", 1);
+        const bool first_reading = fnx::nat::delta_on();
+        ::setenv("FNX_L2_NAT_DELTA", "1", 1);
+        const bool later_reading = fnx::nat::delta_on();
+        check(!first_reading && !later_reading, "and the latch is the first reading, not the last one");
+        ::unsetenv("FNX_L2_NAT_DELTA");
+
+        // The seat arithmetic never asks about the tag.  What a delta changes is how a row's bytes are made, not
+        // which seat they belong in: the same organ planned as a whole row and as a difference takes the same seat,
+        // buys the same victim, remembers the same slot, and writes and restores identically.  That is what lets a
+        // decoder arrive without moving the layout a Step 1 boot had already decided.
+        {
+            Board full;
+            const int owners[6] = {0, 1, 2, 3, 4, 5};
+            full.pack(0, owners, 6);
+            for (int e = 0; e < 6; ++e) full.heat[e] = 600 - 100 * e;
+
+            Organ as_row = organ(0, 6);
+            Organ as_delta = organ(0, 6);
+            as_delta.format_tag = "LOWRANK_DELTA";
+            as_delta.base_ref = "${BASE}/qwen.gguf";
+            as_delta.quant_target = "iq4_xs";
+
+            const Plan row_plan = fnx::nat::plan(std::vector<Organ>{as_row}, full.seats(), 8);
+            const Plan delta_plan = fnx::nat::plan(std::vector<Organ>{as_delta}, full.seats(), 8);
+            const Action* ra = action_for(row_plan, 0);
+            const Action* da = action_for(delta_plan, 0);
+            check(row_plan.seated == 1 && delta_plan.seated == 1 && ra && da,
+                  "the organ seats once as a row and once as a delta, so the tag is no planning question");
+            if (ra && da) {
+                check(ra->expert == da->expert && ra->cards_used == da->cards_used && ra->cards_used == NC,
+                      "and it is the same expert, on every card, in both plans");
+                bool same = ra->cards_used == da->cards_used;
+                for (int c = 0; c < ra->cards_used && c < da->cards_used; ++c)
+                    same = same && ra->card[c].pool == da->card[c].pool && ra->card[c].seat == da->card[c].seat &&
+                           ra->card[c].victim == da->card[c].victim &&
+                           ra->card[c].victim_slot == da->card[c].victim_slot;
+                check(same, "seat for seat: the pool, the seat, the victim and the victim's slot are identical");
+                check(ra->card[0].victim >= 0 && da->card[0].victim >= 0,
+                      "and this board was full, so a real row was displaced either way");
+            }
+
+            const Snap before = take(full);
+            fnx::nat::apply(delta_plan, full.writer(), full.slots());
+            check(!restored(before, full), "the delta plan's write moves the tables like any other write");
+            fnx::nat::undo(delta_plan, full.writer());
+            check(restored(before, full), "and undo takes every row of it back, owner and slot both");
+        }
+
+        // ---- 2b's two widths, and which one is a seat's.  A difference carries its own packed bytes -- rank
+        //     coefficients, the values of the channels its mask opens, or one plane of a bit split -- and what has to
+        //     land in a seat is the row those bytes were measured over: the base's row.  The engine therefore asks
+        //     row_slices() for the base bank's width and keeps the packed width beside it as delta_bytes.  Asked the
+        //     other way round every delta is refused, which is the point of this group: the numbers are the mother
+        //     ship's own (one expert row of 1,331,200 bytes per card over 4,915,200 channels), so a future edit that
+        //     confuses the two fails here instead of on a card.
+        {
+            const std::size_t card[2] = {1331200, 1331200};
+            const std::size_t seat = 2662400;
+            const std::size_t chans = 4915200;
+            fnx::nat::Slice got[2] = {};
+            std::string err;
+            check(fnx::nat::row_slices(seat, card, 2, got, err), "a base row of two cards' slices seats");
+            check(got[0].off == 0 && got[0].bytes == card[0] && got[1].off == card[0] && got[1].bytes == card[1],
+                  "at card order, the first slice first: " + std::to_string(got[1].off));
+
+            const unsigned char tags[3] = {fnx::bank128::TagLowrankDelta, fnx::bank128::TagActiveChanDelta,
+                                           fnx::bank128::TagBitplaneSlice};
+            const std::size_t packed[3] = {fnx::delta::delta_row_bytes(tags[0], 2, chans, chans),
+                                           fnx::delta::delta_row_bytes(tags[1], 0, chans, 1024),
+                                           fnx::delta::delta_row_bytes(tags[2], 0, chans, 0)};
+            for (int t = 0; t < 3; ++t) {
+                const std::string name = fnx::bank128::tag_name(tags[t]);
+                check(packed[t] != 0 && packed[t] != seat, name + " carries its own width, not the seat's");
+                fnx::nat::Slice no[2] = {};
+                err.clear();
+                check(!fnx::nat::row_slices(packed[t], card, 2, no, err),
+                      name + "'s packed width is refused as a seat width: " + err);
+                check(err.find(std::to_string(packed[t])) != std::string::npos &&
+                          err.find(std::to_string(seat)) != std::string::npos,
+                      "and the refusal names both widths, so the log says which one to read: " + err);
+            }
+
+            // A delta that opens every channel is wider than the seat it lands in, not narrower: 4,915,200 fp32
+            // values are 19,660,800 bytes against a 2,662,400 byte row.  Nothing in the seat's arithmetic assumes a
+            // delta is the smaller of the two, so this too is refused only as a seat width and never as a rule.
+            const std::size_t wide = fnx::delta::delta_row_bytes(tags[1], 0, chans, chans);
+            check(wide > seat, "a fully open mask is wider than the row it adds onto, and that is legal");
+            fnx::nat::Slice nope[2] = {};
+            check(!fnx::nat::row_slices(wide, card, 2, nope, err), "and it is refused as a seat width by the same sum");
+        }
+
+        verdict("a delta carries its base and its quant, the default says what Step 1 said, and the seat "
+                "arithmetic ignores the tag");
+    }
+
+    // ---------------------------------------------------------------- 13. a seat is the card's slice of the row
+    {
+        // A bank holds one whole layer row at the FF width the row was cut at; a card's seat is that card's slice of
+        // it.  Group 10 checked the seat's arithmetic on bare sizes, so the two ways of reading a seat had to be
+        // told apart by their bytes: the engine used to take a seat from the front of the decoded row, which is the
+        // same length and a different set of bytes.  The proportions below are the model that failed Gate C -- 640
+        // FF rows of 2,560 input values at 1,360 bytes a row, and 2,560 down rows at 18 bytes a 32-value block --
+        // because the refusal named channel 1,642,592 of exactly this row.
+        constexpr int kFfn = 640, kGuNin = 2560, kDnNout = 2560, kNexp = 2;
+        const std::size_t kGuRb = 1360, kDnBlk = 18, kDnRow = 360;
+        std::vector<uint8_t> gmat((std::size_t) kNexp * (std::size_t) kFfn * kGuRb);
+        std::vector<uint8_t> umat(gmat.size());
+        std::vector<uint8_t> dmat((std::size_t) kNexp * (std::size_t) kDnNout * kDnRow);
+        for (std::size_t k = 0; k < gmat.size(); ++k) gmat[k] = (uint8_t) ((k * 131 + 17) & 0xff);
+        for (std::size_t k = 0; k < umat.size(); ++k) umat[k] = (uint8_t) ((k * 131 + 91) & 0xff);
+        for (std::size_t k = 0; k < dmat.size(); ++k) dmat[k] = (uint8_t) ((k * 131 + 211) & 0xff);
+
+        fnx::expert_fill::GeoIn in;
+        in.ff0 = 0;
+        in.ff1 = kFfn;
+        in.gate.p = gmat.data();
+        in.gate.nbytes = gmat.size();
+        in.gate.type = 1;
+        in.gate.ne0 = kGuNin;
+        in.gate.ne1 = kFfn;
+        in.gate.ne2 = kNexp;
+        in.gate.row_bytes = kGuRb;
+        in.up = in.gate;
+        in.up.p = umat.data();
+        in.down.p = dmat.data();
+        in.down.nbytes = dmat.size();
+        in.down.type = 2;
+        in.down.ne0 = kFfn;
+        in.down.ne1 = kDnNout;
+        in.down.ne2 = kNexp;
+        in.down.row_bytes = kDnRow;
+        in.dn_block = 32;
+        in.dn_type_bytes = kDnBlk;
+        in.min_experts = kNexp;
+
+        fnx::expert_fill::RowGeo wfg;
+        const char* why = nullptr;
+        check(fnx::expert_fill::row_geometry(in, wfg, &why),
+              "the row at the whole FF width is a row: " + std::string(why ? why : ""));
+        check(wfg.ok && wfg.gs == (std::size_t) 1740800 && wfg.ds == (std::size_t) 921600,
+              "and it is gate|up of 1,740,800 bytes over down of 921,600, not " + std::to_string(wfg.gs) + " + " +
+                  std::to_string(wfg.ds));
+        std::vector<char> wide[2];
+        for (int e = 0; e < kNexp; ++e) {
+            wide[e].assign(wfg.gs + wfg.ds, 0);
+            check(fnx::expert_fill::fill_row(wfg, e, wide[e].data()), "the whole row of expert " +
+                      std::to_string(e) + " is cut");
+        }
+
+        fnx::nat::CardGeo cgeo[2] = {};
+        cgeo[0].ff0 = 0;
+        cgeo[0].ff1 = 320;
+        cgeo[1].ff0 = 320;
+        cgeo[1].ff1 = kFfn;
+        for (int c = 0; c < 2; ++c) {
+            const std::size_t span = (std::size_t) (cgeo[c].ff1 - cgeo[c].ff0);
+            cgeo[c].gu_row_bytes = kGuRb;
+            cgeo[c].gu_n_in = kGuNin;
+            cgeo[c].dn_n_out = kDnNout;
+            cgeo[c].dn_type_bytes = kDnBlk;
+            cgeo[c].gu_stride = 2 * span * kGuRb;
+            cgeo[c].dn_stride = (std::size_t) kDnNout * (span / 32) * kDnBlk;
+        }
+        const std::size_t seat_bytes = cgeo[0].gu_stride + cgeo[0].dn_stride;
+        check(cgeo[0].gu_stride == (std::size_t) 870400 && cgeo[0].dn_stride == (std::size_t) 460800 &&
+                  seat_bytes == (std::size_t) 1331200,
+              "a card's seat is 870,400 + 460,800 = 1,331,200 bytes, half the row and no more");
+
+        fnx::nat::WideGeo wg;
+        std::string err;
+        check(fnx::nat::wide_geometry(cgeo, 2, wg, err), "the two slices agree on one row: " + err);
+        check(wg.ffn == kFfn && wg.bytes == wide[0].size() && wg.chans == (std::size_t) 4915200,
+              "and the row they describe is " + std::to_string(wg.bytes) + " bytes over " +
+                  std::to_string(wg.chans) + " channels, which is the width a delta is measured over");
+        check(wg.gu_bytes == wfg.gs && wg.dn_bytes == wfg.ds,
+              "geometry and fill agree on both halves: " + std::to_string(wg.gu_bytes) + " + " +
+                  std::to_string(wg.dn_bytes));
+
+        for (int e = 0; e < kNexp; ++e) {
+            for (int c = 0; c < 2; ++c) {
+                fnx::expert_fill::GeoIn card_in = in;
+                card_in.ff0 = cgeo[c].ff0;
+                card_in.ff1 = cgeo[c].ff1;
+                fnx::expert_fill::RowGeo cfg;
+                const char* cwhy = nullptr;
+                check(fnx::expert_fill::row_geometry(card_in, cfg, &cwhy), "card " + std::to_string(c) +
+                          " cuts its own slice: " + std::string(cwhy ? cwhy : ""));
+                check(cfg.gs + cfg.ds == seat_bytes, "and its seat is the length the two copies use");
+                std::vector<char> ref(cfg.gs + cfg.ds, -1);
+                std::vector<unsigned char> got(cfg.gs + cfg.ds, 0);
+                check(fnx::expert_fill::fill_row(cfg, e, ref.data()), "the tensors answer for that slice");
+                check(fnx::nat::gather_card(wg, c, (const unsigned char*) wide[e].data(), wide[e].size(), got.data(),
+                                            got.size(), err), "and the row gathers to the same answer");
+                check(std::memcmp(got.data(), ref.data(), got.size()) == 0,
+                      "card " + std::to_string(c) + " expert " + std::to_string(e) +
+                                      ": the gathered seat is the sliced seat, byte for byte");
+            }
+        }
+
+        // The old read took card 0's seat from the front of the stage: both are 1,331,200 bytes, so every length
+        // check and every sum agreed and only the bytes disagreed.  Channel 1,642,592 -- up row 1, block 51 -- sits
+        // at byte 872,627 of the row, where a card's seat wants down row 12's block offset 67: byte 1,745,187.
+        {
+            const std::size_t gu_blk = kGuRb * 32 / (std::size_t) kGuNin;
+            const std::size_t probe_chan = 1642592;
+            const std::size_t up_idx = probe_chan - (std::size_t) kFfn * (std::size_t) kGuNin;
+            const std::size_t at = wg.gu_bytes / 2 + (up_idx / (std::size_t) kGuNin) * kGuRb +
+                                   (up_idx % (std::size_t) kGuNin / 32) * gu_blk;
+            check(at == (std::size_t) 872627, "the refused channel is byte 872,627 of the row, not of a seat");
+            std::vector<char> old0(seat_bytes, 0);
+            std::vector<unsigned char> got0(seat_bytes, 0);
+            std::memcpy(old0.data(), wide[0].data(), seat_bytes);
+            check(fnx::nat::gather_card(wg, 0, (const unsigned char*) wide[0].data(), wide[0].size(), got0.data(),
+                                        got0.size(), err), "card 0 gathers its seat once more");
+            check(std::memcmp(old0.data(), got0.data(), seat_bytes) != 0,
+                  "the front of the row is not the seat: an equal length is not an equal row");
+            const std::size_t down_at = wg.gu_bytes + (std::size_t) 12 * wg.dn_row_bytes + 67;
+            check(down_at == (std::size_t) 1745187 && got0[at] == (unsigned char) wide[0][down_at],
+                  "what belongs at byte 872,627 of the seat is down row 12 of the row, at " +
+                      std::to_string(down_at));
+            check((unsigned char) old0[at] != got0[at],
+                  "the old read had an up byte sitting in a down block: decoded in the wrong format, that is the "
+                  "value no seat can hold");
+        }
+
+        // A card set that does not tile the FF width is refused with both figures, never seated on a guess.  Every
+        // case goes through one helper, because a message built at the call site can be built before the call: a
+        // check that reads the error of the case before it passes for the wrong reason, and the operator reading
+        // the log later is shown the wrong reason too.
+        {
+            auto refused = [&](const fnx::nat::CardGeo* cs, int n, const char* want, const std::string& what) {
+                fnx::nat::WideGeo bad;
+                std::string e2;
+                const bool refused_it = !fnx::nat::wide_geometry(cs, n, bad, e2);
+                check(refused_it && e2.find(want) != std::string::npos, what + ": " + e2);
+            };
+            // A slice is three figures at once: the range and the two strides it implies.  Changing the range alone
+            // tests the seat check, not the one it is meant to test, so a mutated card gets all three.
+            auto slice_of = [&](fnx::nat::CardGeo& g, int f0, int f1) {
+                g.ff0 = f0;
+                g.ff1 = f1;
+                const std::size_t span = (std::size_t) (f1 - f0);
+                g.gu_stride = 2 * span * kGuRb;
+                g.dn_stride = (std::size_t) kDnNout * (span / 32) * kDnBlk;
+            };
+            refused(cgeo, 0, "divide between", "no card at all is refused");
+            refused(nullptr, 2, "FF slices of", "and so is no set of slices");
+            const fnx::nat::CardGeo dup[2] = {cgeo[0], cgeo[0]};
+            refused(dup, 2, "FF row 320 belongs to no card", "two cards claiming one slice strand the rest");
+            fnx::nat::CardGeo gap[2] = {cgeo[0], cgeo[1]};
+            slice_of(gap[1], 352, kFfn);
+            refused(gap, 2, "FF row 320 belongs to no card", "a gap names the row nobody holds");
+            fnx::nat::CardGeo off[2] = {cgeo[0], cgeo[1]};
+            slice_of(off[0], 32, 352);
+            refused(off, 2, "no card holds FF row 0", "a set that starts above zero strands the layer's bottom");
+            fnx::nat::CardGeo odd[2] = {cgeo[0], cgeo[1]};
+            odd[0].ff1 = 321;
+            odd[1].ff0 = 321;
+            refused(odd, 2, "not whole 32-value blocks", "a slice that is not whole blocks cannot cut a down row");
+            fnx::nat::CardGeo other[2] = {cgeo[0], cgeo[1]};
+            other[1].gu_row_bytes = kGuRb + 1;
+            refused(other, 2, "are not the same layer", "a card that disagrees about the layer is refused");
+            fnx::nat::CardGeo pad_gu[2] = {cgeo[0], cgeo[1]};
+            pad_gu[1].gu_stride += 1;
+            refused(pad_gu, 2, "seats gate|up as", "a padded gate|up half moves bytes without saying so");
+            fnx::nat::CardGeo pad_dn[2] = {cgeo[0], cgeo[1]};
+            pad_dn[1].dn_stride += 1;
+            refused(pad_dn, 2, "seats down as", "and so does a padded down half");
+            fnx::nat::CardGeo hole[1] = {cgeo[0]};
+            hole[0].ff1 = hole[0].ff0;
+            refused(hole, 1, "holds some of them", "a card that seats no FF row is not a card that seats a layer");
+        }
+
+        // The caller's own mistakes, refused with the numbers named rather than trimmed into place.
+        {
+            std::vector<unsigned char> seat(seat_bytes, 0);
+            auto bad_gather = [&](const fnx::nat::WideGeo& g, int card, const unsigned char* row,
+                                  std::size_t row_bytes, unsigned char* dst, std::size_t dst_bytes,
+                                  const char* want, const std::string& what) {
+                std::string e3;
+                const bool refused_it = !fnx::nat::gather_card(g, card, row, row_bytes, dst, dst_bytes, e3);
+                check(refused_it && e3.find(want) != std::string::npos, what + ": " + e3);
+            };
+            bad_gather(wg, 0, nullptr, wg.bytes, seat.data(), seat.size(), "is not there", "no row to gather");
+            bad_gather(wg, 0, (const unsigned char*) wide[0].data(), wg.bytes, nullptr, seat_bytes,
+                       "nowhere to write it", "no seat to write into");
+            bad_gather(wg, -1, (const unsigned char*) wide[0].data(), wg.bytes, seat.data(), seat.size(),
+                       "was asked for a slice of a row held by", "card -1 is not a card");
+            bad_gather(wg, 2, (const unsigned char*) wide[0].data(), wg.bytes, seat.data(), seat.size(),
+                       "held by 2", "card 2 of a two-card row is not either");
+            bad_gather(wg, 0, (const unsigned char*) wide[0].data(), wg.bytes - 1, seat.data(), seat.size(),
+                       "handed over for a row of", "part of a row is not a row");
+            bad_gather(wg, 0, (const unsigned char*) wide[0].data(), wg.bytes, seat.data(), seat_bytes - 1,
+                       "its slice needs", "and a seat too small is refused, not trimmed");
+            const fnx::nat::WideGeo nothing;
+            bad_gather(nothing, 0, (const unsigned char*) wide[0].data(), wide[0].size(), seat.data(), seat.size(),
+                       "geometry was agreed", "gathering before the geometry is agreed is refused too");
+        }
+
+        verdict("a card's seat is gathered out of the whole row, and the front of the row is not that seat");
+    }
+
+    // ---------------------------------------------------------------- 14. one ledger, one closing tally
+    {
+        // The engine's closing line answers for the whole ledger, while plan() answers for the slice it was handed:
+        // a graduation seats its organs over several quiet boundaries, and printing the last boundary's numbers is
+        // how one boot read "0 of 4 ... 2 already answered" out of a four-organ graduation whose base check had
+        // refused exactly one organ.  The engine keeps one verdict per organ and folds each plan's outcome vector
+        // into it; the fold and the count below are that same code, so the sentence a real boot prints is a sentence
+        // a desk can reproduce without a card.
+        struct Tally {
+            int seated = 0, answered = 0, noroom = 0, refused = 0;
+            int whole() const { return seated + answered + noroom + refused; }
+        };
+        auto fold = [](std::vector<int>& verdict, const std::vector<int>& ready_org,
+                       const std::vector<int>& outcome) {
+            for (std::size_t j = 0; j < outcome.size() && j < ready_org.size(); ++j) {
+                const int k = ready_org[j];
+                const int code = outcome[j];
+                if (verdict[k] == fnx::nat::OUT_SEATED || code == fnx::nat::OUT_NONE) continue;
+                if (code == fnx::nat::OUT_HELD || code == fnx::nat::OUT_NO_ROOM || code == fnx::nat::OUT_SEATED)
+                    verdict[k] = code;
+            }
+        };
+        auto tally = [](const std::vector<int>& verdict) {
+            Tally t;
+            for (int v : verdict) {
+                if (v == fnx::nat::OUT_SEATED) ++t.seated;
+                else if (v == fnx::nat::OUT_HELD) ++t.answered;
+                else if (v == fnx::nat::OUT_NO_ROOM) ++t.noroom;
+                else if (v == fnx::nat::OUT_REFUSED) ++t.refused;
+            }
+            return t;
+        };
+
+        Board full;
+        const int packed[6] = {0, 1, 2, 3, 4, 5};
+        full.pack(0, packed, 6);
+        for (int e = 0; e < NL * NE; ++e) full.heat[(std::size_t) e] = 600 - 100 * e;
+        // Experts 0..5 sit in every card's pool 0; these four organs are the ones no card holds yet, so a seat has
+        // to be bought for each of them.
+        const std::vector<Organ> four = {organ(0, 6), organ(0, 7), organ(1, 0), organ(1, 1)};
+        const std::vector<int> all = {0, 1, 2, 3};
+
+        {
+            std::vector<int> verdict(four.size(), fnx::nat::OUT_NONE);
+            const Plan pl = plan(four, full.seats(), 8);
+            fold(verdict, all, pl.outcome);
+            const Tally t = tally(verdict);
+            check(pl.seated == 4 && pl.held == 0 && pl.no_room == 0 && pl.refused == 0 && pl.cut == 0,
+                  "four organs nobody holds and a quota of 8: four seats, nothing held");
+            check(t.seated == 4 && t.answered == 0 && t.noroom == 0 && t.refused == 0,
+                  "and the closing line reads four seats and no other word");
+            check(t.whole() == (int) four.size(), "every organ is counted exactly once");
+        }
+
+        {
+            std::vector<int> verdict(1, fnx::nat::OUT_NONE);
+            const std::vector<int> one = {0};
+            const Plan pl = plan({organ(0, 0)}, full.seats(), 8);
+            fold(verdict, one, pl.outcome);
+            check(pl.held == 1 && pl.seated == 0 && pl.actions.empty(),
+                  "an organ every card already seats is answered, not seated a second time");
+            check(verdict[0] == fnx::nat::OUT_HELD, "its verdict says which one, so the log can name it once");
+        }
+
+        {
+            std::vector<int> verdict(four.size(), fnx::nat::OUT_NONE);
+            const Plan pl = plan(four, full.seats(), 2);
+            fold(verdict, all, pl.outcome);
+            const Tally t = tally(verdict);
+            check(pl.seated == 2 && pl.cut == 2, "a quota of 2 lets two through and cuts two");
+            check(pl.outcome[0] == fnx::nat::OUT_SEATED && pl.outcome[1] == fnx::nat::OUT_SEATED &&
+                      pl.outcome[2] == fnx::nat::OUT_NONE && pl.outcome[3] == fnx::nat::OUT_NONE,
+                  "the cut organs carry no verdict at all: no card was asked about them");
+            check(t.seated == 2 && t.whole() == 2, "so a cut organ is never counted as held, refused or seated");
+        }
+
+        {
+            // Run 5c's shape: one organ refused by the base digest before the cards were asked, three seated.
+            std::vector<int> verdict(four.size(), fnx::nat::OUT_NONE);
+            verdict[3] = fnx::nat::OUT_REFUSED;   // resolve(): "was learned on a base that folds ..."
+            const std::vector<int> three = {0, 1, 2};
+            const std::vector<Organ> ready = {four[0], four[1], four[2]};
+            const Plan pl = plan(ready, full.seats(), 8);
+            fold(verdict, three, pl.outcome);
+            const Tally t = tally(verdict);
+            check(pl.seated == 3 && pl.held == 0, "the three organs the cards were asked about all seat");
+            check(t.seated == 3 && t.answered == 0 && t.noroom == 0 && t.refused == 1,
+                  "and the run still closes with the refused one: three hold, one refused");
+            check(t.whole() == (int) four.size(), "four records in, four counted once");
+        }
+
+        {
+            const std::vector<Organ> mixed = {organ(0, 0), organ(0, 1), organ(0, 6), organ(0, 7)};
+            std::vector<int> verdict(mixed.size(), fnx::nat::OUT_NONE);
+            const Plan pl = plan(mixed, full.seats(), 8);
+            fold(verdict, all, pl.outcome);
+            const Tally t = tally(verdict);
+            check(pl.held == 2 && pl.seated == 2, "two the cards answered themselves, two the ledger seats");
+            check(t.answered == 2 && t.seated == 2 && t.noroom == 0 && t.refused == 0 && t.whole() == 4,
+                  "and both halves reach the closing line, not only the one the last boundary filled");
+        }
+
+        {
+            // A seat filled at an earlier boundary keeps its verdict while a later boundary plans around it: the
+            // fold is sticky for a seat, which is the only way a graduation spread over three boundaries can close
+            // with all of its seats and still name the organs the cards answered for themselves.
+            Board open_board;
+            open_board.pack(0, packed, 6);
+            for (int e = 0; e < NL * NE; ++e) open_board.heat[(std::size_t) e] = 600 - 100 * e;
+            std::vector<int> verdict(2, fnx::nat::OUT_NONE);
+            const std::vector<Organ> first_ask = {organ(0, 6)};
+            const std::vector<Organ> both_ask = {organ(0, 6), organ(0, 7)};
+            const Plan first = plan(first_ask, open_board.seats(), 8);
+            fold(verdict, std::vector<int>(1, 0), first.outcome);
+            fnx::nat::apply(first, open_board.writer(), open_board.slots());
+            const Plan next = plan(both_ask, open_board.seats(), 8);
+            fold(verdict, all, next.outcome);
+            const Tally t = tally(verdict);
+            check(first.seated == 1, "the first boundary seats one organ");
+            check(next.seated == 1 && next.held == 1, "the second seats the other and finds the first answered");
+            check(t.seated == 2 && t.answered == 0 && t.whole() == 2,
+                  "and the tally keeps the seat the run really filled instead of recounting it as the cards' own");
+        }
+
+        verdict("one ledger closes with one tally: seats, the cards' own answers, and refusals, each counted once");
+    }
     std::printf("l2_naturalize_test: %d check(s) failed\n", fails);
     return fails ? 1 : 0;
 }

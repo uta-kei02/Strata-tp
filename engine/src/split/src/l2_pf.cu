@@ -11,6 +11,7 @@
 #include "expert_fill.hpp"   // ... with the same row layout the loader and l2_banks.cu use
 #include "l2_pf_regions.hpp"   // ... and a layer wider than one streamed slot owns a run of them
 #include "l2_fill_order.hpp"   // ... and which rows the cards' own cache already answers
+#include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -112,6 +113,14 @@ struct S {
     bool ltake[NL] = {};
     int taken = 0, n_arena = 0, n_stream = 0;
     size_t stream_bytes = 0;
+    // FNX_PF_DELTA_SWAP: what the swap ledger answered about the rows this pass streams. With the switch off the
+    // ledger is never asked, so every one of these stays zero and the pass plans, copies and launches exactly the
+    // bytes it always did. `carry_plain` is what a pass with no swap would move; `carry_travels` is what a pass
+    // whose kernels could add onto a resident base would move. They are equal today, and the plan says why.
+    int carry_delta = 0, carry_whole = 0;
+    size_t carry_travels = 0, carry_plain = 0;
+    int carry_no_line = 0, carry_no_payload = 0, carry_not_worth = 0;
+    int carry_unnamed = 0, carry_not_held = 0, carry_mismatch = 0;
     size_t slot_bytes = 0;      // one streamed-expert slot (s.npipe of them)
     size_t xin_bytes = 0;       // one card's activation rows for a chunk, as f16 or q8_1
     cudaStream_t s5 = nullptr, sc = nullptr, sx = nullptr;
@@ -1112,6 +1121,53 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     }
     if (!s.taken) return false;
 
+    // FNX_PF_DELTA_SWAP: the one question Step 2c asks of a prompt pass - could these rows arrive as a base plus a
+    // difference instead of as themselves? Every row here is one the tier has to bring in, so its width is known.
+    // What the answer changes today is only the accounting: a stream slot is filled fresh each pass and the tier's
+    // kernels read a whole row out of it, so a streamed row that has no base named in front of it is the row itself,
+    // which is what `base_not_held` below counts. The decision path lives here, on the existing per-layer boundary
+    // and with no stream of its own, so the pass that can add onto a resident base has one place to read from and a
+    // cap it cannot exceed. Off, none of this is asked.
+    if (evac::pf_delta_swap()) {
+        evac::Ledger& lg = evac::swap_ledger();
+        if (lg.rows() != NL * NEXP) lg.reset_rows(NL * NEXP);
+        // `swap_rows`, not `rows`: plan() already carries the token count under that name, and a row here is a
+        // flattened layer * NEXP + expert, not a count of anything.
+        std::vector<int> swap_rows;
+        std::vector<unsigned long long> widths;
+        swap_rows.reserve((size_t) s.n_stream);
+        widths.reserve((size_t) s.n_stream);
+        for (int l = 0; l < NL; ++l) {
+            if (!s.ltake[l]) continue;
+            const size_t tot = stride[(size_t) l];
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t i = (size_t) l * NEXP + e;
+                if (!s.take[i] || s.off[i] < 0) continue;
+                swap_rows.push_back((int) i);
+                widths.push_back((unsigned long long) tot);
+            }
+        }
+        if (!swap_rows.empty()) {
+            std::vector<evac::BaseKey> held(swap_rows.size());
+            lg.held_keys(swap_rows.data(), swap_rows.size(), held.data());
+            evac::SwapCount cnt;
+            // Caps 0 means "this pass, all of it": the plan only reads, and what it costs a row is decided by the
+            // row's own width, so a boundary cannot grow because a delta turned up.
+            (void) lg.plan_swap(swap_rows.data(), widths.data(), swap_rows.size(), 0, 0ull, held.data(), nullptr,
+                                &cnt);
+            s.carry_delta = cnt.delta;
+            s.carry_whole = cnt.whole;
+            s.carry_travels = (size_t) cnt.travels();
+            s.carry_plain = (size_t) cnt.plain();
+            s.carry_no_line = cnt.no_ledger;
+            s.carry_no_payload = cnt.no_payload;
+            s.carry_not_worth = cnt.not_worth;
+            s.carry_unnamed = cnt.unnamed_base;
+            s.carry_not_held = cnt.not_held;
+            s.carry_mismatch = cnt.mismatch;
+        }
+    }
+
     // the run tables: the tier runs what take says, the cards run everything else
     std::vector<int> ht((size_t) NL * NEXP), hc((size_t) NL * NEXP);
     for (size_t i = 0; i < s.take.size(); ++i) ht[i] = s.take[i], hc[i] = s.take[i] ? 0 : 1;
@@ -1219,12 +1275,24 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     c.stream = s.stream;
     c.ring = s.ring;
     ++c.passes;
-    if (env_flag("FNX_PF_TIMING"))
-        std::fprintf(stderr,
-                     "fnx: l2pf: pass %d of %d rows x %d chunks: %d experts to card %d (%d resident, %d streamed %zu MiB into %zu MiB x%d, "
-                     "ring %d)\n",
-                     c.passes, rows, nk, s.taken, s.dev, s.n_arena, s.n_stream, s.stream_bytes >> 20, s.slot_bytes >> 20, s.npipe,
-                     s.ring);
+    if (env_flag("FNX_PF_TIMING")) {
+        if (!evac::pf_delta_swap())
+            std::fprintf(stderr,
+                         "fnx: l2pf: pass %d of %d rows x %d chunks: %d experts to card %d (%d resident, "
+                         "%d streamed %zu MiB into %zu MiB x%d, ring %d)\n",
+                         c.passes, rows, nk, s.taken, s.dev, s.n_arena, s.n_stream, s.stream_bytes >> 20,
+                         s.slot_bytes >> 20, s.npipe, s.ring);
+        else
+            std::fprintf(stderr,
+                         "fnx: l2pf: pass %d of %d rows x %d chunks: %d experts to card %d (%d resident, "
+                         "%d streamed %zu MiB into %zu MiB x%d, ring %d, swap %d delta / %d whole for %zu of "
+                         "%zu MiB: no_line %d no_payload %d not_smaller %d base_unnamed %d base_not_held %d "
+                         "base_mismatch %d)\n",
+                         c.passes, rows, nk, s.taken, s.dev, s.n_arena, s.n_stream, s.stream_bytes >> 20,
+                         s.slot_bytes >> 20, s.npipe, s.ring, s.carry_delta, s.carry_whole, s.carry_travels >> 20,
+                         s.carry_plain >> 20, s.carry_no_line, s.carry_no_payload, s.carry_not_worth, s.carry_unnamed,
+                         s.carry_not_held, s.carry_mismatch);
+    }
     return true;
 }
 

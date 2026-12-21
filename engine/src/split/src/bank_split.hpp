@@ -35,6 +35,7 @@
 #include <cstring>
 #include <ctime>
 #include <cerrno>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@
 #include <unistd.h>
 
 #include "bank128.hpp"
+#include "delta_decode.hpp"
 #include "expert_fill.hpp"
 #include "tier_catalog.hpp"
 
@@ -689,6 +691,125 @@ inline bool verify_ledger(const tier::Manifest& m, std::size_t* banks_out, std::
     return true;
 }
 
+// ------------------------------------------------------------------ an archive that is still being copied (design 0.4)
+// L5 is a directory an archiver writes into, not a list of finished assets. A downloader parks its unfinished work
+// beside the real files under a leaf that looks like the asset and is half of it, and a multi-part GGUF arrives a
+// shard at a time -- so a tool that opens the name it was given can cut banks out of bytes that were never meant to
+// be there, seal them, and have the ledger read back perfectly happy about it.  46.84 GiB of mother ship read from
+// half a model is not a slower answer, it is a wrong one, and the wrong answer carries a crc.
+//
+// This is deliberately a NAME test and a stat pass, not a read: the guard runs before the source is opened, on the
+// three routes the tier gate already allows (promote, split, encode-delta), and never on the hot path.  Nothing here
+// deletes or repairs: an unfinished file is somebody's in-flight work, and a tool that removes it turns a download
+// into a re-download.
+inline bool incomplete_leaf(const std::string& path) {
+    // The tails the downloaders on this machine actually leave, plus the ones a browser or a resume tool leaves on
+    // the same shelf. Compared lower-case, because the same tool writes .CrDownload on one run and .crdownload on
+    // the next; a leaf must be longer than its tail, so a file NAMED ".part" is not an unfinished one.
+    static const char* const kTail[] = {".crdownload", ".partial", ".part", ".tmp", ".download", ".opdownload",
+                                        ".aria2", ".!sync"};
+    const std::size_t at = path.rfind('/');
+    const std::string leaf = at == std::string::npos ? path : path.substr(at + 1);
+    std::string low;
+    low.reserve(leaf.size());
+    for (std::size_t k = 0; k < leaf.size(); ++k)
+        low.push_back((leaf[k] >= 'A' && leaf[k] <= 'Z') ? (char) (leaf[k] - 'A' + 'a') : leaf[k]);
+    for (std::size_t k = 0; k < sizeof(kTail) / sizeof(kTail[0]); ++k) {
+        const std::string t = kTail[k];
+        if (low.size() > t.size() && low.compare(low.size() - t.size(), t.size(), t) == 0) return true;
+    }
+    return false;
+}
+
+// The multi-part shape llama.cpp writes: <stem>-00003-of-00008.gguf. Parsed, not guessed -- a file with "-of-" in
+// its name and no digits around it is one file with an odd name, and it stays one file. The widths are kept because
+// the siblings are named with the same zero padding the leaf carries.
+inline bool shard_leaf(const std::string& leaf, std::string& stem, std::string& ext, int& index, int& total,
+                       int& width_index, int& width_total) {
+    static const std::string mid = "-of-";
+    const std::size_t at = leaf.rfind(mid);
+    if (at == std::string::npos) return false;
+    std::size_t b = at;
+    while (b > 0 && leaf[b - 1] >= '0' && leaf[b - 1] <= '9') --b;
+    const std::size_t e = at + mid.size();
+    std::size_t e2 = e;
+    while (e2 < leaf.size() && leaf[e2] >= '0' && leaf[e2] <= '9') ++e2;
+    if (b == 0 || b == at) return false;                                // no index, or no stem in front of it
+    if (e2 == e || e2 >= leaf.size() || leaf[e2] != '.') return false;  // no total, or no extension behind it
+    if (at - b > 8 || e2 - e > 8) return false;   // more digits than an int carries is not a shard number
+    int vi = 0, vt = 0;
+    for (std::size_t k = b; k < at; ++k) vi = vi * 10 + (leaf[k] - '0');
+    for (std::size_t k = e; k < e2; ++k) vt = vt * 10 + (leaf[k] - '0');
+    stem = leaf.substr(0, b);
+    ext = leaf.substr(e2);
+    index = vi;
+    total = vt;
+    width_index = (int) (at - b);
+    width_total = (int) (e2 - e);
+    return true;
+}
+
+// A shard set is one model. Missing pieces are read as an archiver that has not finished, never as damage: the
+// message names the first absent leaf so the operator goes and looks at that one file, and it says plainly that
+// nothing was cut and nothing was deleted.
+inline bool shard_set_complete(const std::string& path, std::string& err) {
+    const std::size_t sl = path.rfind('/');
+    const std::string dir = sl == std::string::npos ? std::string(".") : path.substr(0, sl);
+    const std::string leaf = sl == std::string::npos ? path : path.substr(sl + 1);
+    std::string stem, ext;
+    int index = 0, total = 0, wi = 0, wt = 0;
+    if (!shard_leaf(leaf, stem, ext, index, total, wi, wt)) return true;   // not a shard set: nothing to promise
+    if (total <= 1) {
+        err = path + " names itself shard " + std::to_string(index) + " of " + std::to_string(total) +
+              ", and a set of one or fewer is not a set: the split this name came out of is wrong";
+        return false;
+    }
+    if (index < 1 || index > total) {
+        err = path + " names itself shard " + std::to_string(index) + " of " + std::to_string(total) +
+              ", outside the set it belongs to";
+        return false;
+    }
+    int holes = 0;
+    std::string first;
+    for (int k = 1; k <= total; ++k) {
+        if (k == index) continue;
+        char mid_part[32];
+        std::snprintf(mid_part, sizeof(mid_part), "-%0*d-of-%0*d", wi, k, wt, total);
+        const std::string sib = dir + "/" + stem + mid_part + ext;
+        struct stat st;
+        if (::stat(sib.c_str(), &st) != 0) {
+            ++holes;
+            if (first.empty()) first = sib;
+        }
+    }
+    if (holes) {
+        err = std::to_string(holes) + " of the " + std::to_string(total) + " shards of " + stem + "*" + ext +
+              " are not in " + dir + "; the first one missing is " + first + ". A set with a shard missing reads "
+              "as a download that has not finished, not as damage, so nothing was cut from it and nothing was "
+              "deleted";
+        return false;
+    }
+    return true;
+}
+
+// The two questions one input file has to answer before a tool opens it: is this leaf an in-flight copy, and if it
+// is one shard of a set, is the set whole. `what` is the caller's word for the file, so the refusal names the role
+// that failed and not just the path.
+inline bool input_guard(const std::string& path, const char* what, std::string& err) {
+    if (incomplete_leaf(path)) {
+        err = std::string(what) + ", " + path + ", is a leaf a downloader leaves behind (.crdownload, .part, .tmp "
+              "and the rest): the copy has not finished, and banks cut out of half a model are banks nobody can "
+              "answer a layer with";
+        return false;
+    }
+    std::string why;
+    if (!shard_set_complete(path, why)) {
+        err = std::string(what) + ": " + why;
+        return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ L5 -> L4, the one copy that is allowed
 // The three ways a platter is touched (3.3's item 2), and this is the first of them. The gate is asked before the
 // source is opened, so a request to promote something that is already on the SSD -- or to promote a tier word that is
@@ -766,6 +887,11 @@ inline bool promote_copy(const PromoteIn& in, Promoted& out, std::string& err) {
     }
     const std::string dst = in.dst_dir + "/" + in.name;
     const std::string part = dst + ".part";
+
+    // The archive's leaf is asked the same two questions the cutter asks before it opens anything: an in-flight
+    // copy promoted onto the SSD becomes a bank source nobody can invalidate, and one shard of a set becomes a
+    // model with a hole in the middle of it. Asked before the open, so nothing was written when this refuses.
+    if (!input_guard(in.src_path, "the archive original a promote is copying up", err)) return false;
 
     const int sfd = ::open(in.src_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (sfd < 0) {
@@ -1349,6 +1475,975 @@ struct Plan {
         return true;
     }
 };
+
+// ------------------------------------------------------------------ a delta, said in bytes (Step 2 design 1)
+// What a distilled pass learns is rarely the whole row: it is the difference between the row the mother ship
+// already carries and the row that answers better. Cutting the whole row again costs the same OCuLink bytes it
+// always cost, so bank128 reserved three tags for the difference and one record to name the base it adds onto
+// (src/bank128.hpp:53-79's dictionary, :634-641's record, :699-706 writes it, :824-842 proves it).
+//
+// Three rules follow from the format rather than from this header, and they decide every shape below:
+//
+//   1. a bank carries no header of its own. The index is the header, and a bank's payload is rows laid end to end
+//      up to exactly 128 MiB with a zero tail (bank128.hpp:1601-1700). So anything a bank has to say about itself
+//      that is not a row has to travel as a row -- which is what the meta row is for;
+//   2. every row carries its own crc (bank128.hpp:699-706), so one corrupted basis vector is caught by the row that
+//      holds it, not by the layer that read it two hours later;
+//   3. a delta names its base by digest. base_digest() is the identity of the exact rows this delta adds onto: the
+//      path, the byte range, the row count and one crc per base row. A base that moved is refused at load, because
+//      the only other answer is adding a learned difference onto weights that are not the ones it was learned on.
+//
+// The row ids of a delta are the row ids of its base -- one delta row per base row, no more and no fewer -- and a
+// bank's rows ascend (bank128.hpp:771-786), so the meta row takes an id above every row a model can name.
+// Step 2b moved the constants, the channel bit convention, the three compositions and the digest fold into
+// src/delta_decode.hpp, which the engine's host-side decoder reads too.  They are named here, not copied: the
+// encoder, the composer and the test have to agree on one width, one byte order and one fold, and a second copy of
+// any of them is a second opinion -- and the second opinion is the one that is wrong.  The width of a delta row and
+// of its meta row is named just below, where the encoder asks for it.
+using fnx::delta::DELTA_ALIGN;
+using fnx::delta::DELTA_BLOCK_BYTES_MAX;
+using fnx::delta::DELTA_META_ROW_ID0;
+using fnx::delta::DELTA_PLANES;
+using fnx::delta::DELTA_RANK_MAX;
+using fnx::delta::active_chan_compose_row;
+using fnx::delta::bitplane_apply_row;
+using fnx::delta::chan_count;
+using fnx::delta::chan_get;
+using fnx::delta::chan_put;
+using fnx::delta::fold_num;
+using fnx::delta::fold_text;
+using fnx::delta::delta_meta_bytes;
+using fnx::delta::delta_round8;
+using fnx::delta::delta_row_bytes;
+using fnx::delta::lowrank_compose_row;
+
+// One complete read of a byte range, because pread answers what it feels like answering.
+inline bool read_at_all(int fd, unsigned long long off, void* dst, std::size_t n, const std::string& file,
+                        std::string& err) {
+    unsigned char* at = (unsigned char*) dst;
+    std::size_t done = 0;
+    while (done < n) {
+        const ssize_t got = ::pread(fd, at + done, n - done, (off_t) (off + done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            err = "cannot read " + file + " at byte " + std::to_string(off + done);
+            return false;
+        }
+        if (got == 0) {
+            err = file + " ran out at byte " + std::to_string(off + done);
+            return false;
+        }
+        done += (std::size_t) got;
+    }
+    return true;
+}
+
+// Where the base rows live. A banked base names its bank and answers its row crcs out of that bank's own index --
+// no 128 MiB reread to prove what the index already wrote down. A flat base is a range of one file that nothing has
+// ever indexed, so its rows are read once and folded here.
+struct BaseRef {
+    std::string path_knob;      // ${NAME} or ${NAME}/a/relative/path
+    std::string idx_knob;       // empty says the base is one flat range of path_knob, not a banked asset
+    unsigned long long payload_off = 0;
+    unsigned long long row_bytes = 0;
+    long long first_row = 0;
+    unsigned long long count = 0;
+    std::string dtype;          // compared and never interpreted: what the base's rows were cut as
+
+    bool from_json(const book::Json& j, std::string& err) {
+        static const char* const kKeys[] = {"path_knob", "idx_knob", "payload_off", "row_bytes", "first_row",
+                                            "count", "dtype"};
+        const char* what = "a delta plan's base";
+        if (j.type != book::Json::Obj) {
+            err = "a delta plan's base is not an object";
+            return false;
+        }
+        if (!book::only_keys(j, kKeys, sizeof(kKeys) / sizeof(kKeys[0]), what, err)) return false;
+        BaseRef b;
+        if (!book::as_str(j, "path_knob", b.path_knob, what, err)) return false;
+        if (!json_opt_str(j, "idx_knob", b.idx_knob, err)) return false;
+        if (!json_u64(j, "payload_off", b.payload_off, what, err)) return false;
+        if (!json_u64(j, "row_bytes", b.row_bytes, what, err)) return false;
+        if (!book::as_int(j, "first_row", b.first_row, what, err)) return false;
+        if (!json_u64(j, "count", b.count, what, err)) return false;
+        if (!json_opt_str(j, "dtype", b.dtype, err)) return false;
+        *this = b;
+        return true;
+    }
+
+    bool check(std::string& err) const {
+        if (!book::knob_ref_shape(path_knob)) {
+            err = "a delta plan's base path has to be ${NAME} or ${NAME}/a/relative/path, and this one is " +
+                  path_knob;
+            return false;
+        }
+        if (!idx_knob.empty() && !book::knob_ref_shape(idx_knob)) {
+            err = "a delta plan's base index has to be ${NAME} or ${NAME}/a/relative/path, and this one is " +
+                  idx_knob;
+            return false;
+        }
+        if (!row_bytes) {
+            err = "a delta plan's base rows have no bytes: nothing is being added on top of anything";
+            return false;
+        }
+        if (!count) {
+            err = "a delta plan names no base rows";
+            return false;
+        }
+        if (first_row < 0) {
+            err = "a delta plan's first base row is below zero";
+            return false;
+        }
+        if ((unsigned long long) first_row + count > (unsigned long long) DELTA_META_ROW_ID0) {
+            err = "a delta plan's base rows reach row " + std::to_string(first_row + (long long) count) +
+                  ", and row ids at or above " + std::to_string(DELTA_META_ROW_ID0) +
+                  " are the meta rows every delta bank ends with";
+            return false;
+        }
+        if (!dtype.empty() && !book::plain_ascii(dtype, "a delta plan's base dtype", err)) return false;
+        return true;
+    }
+};
+
+// The difference itself, as plain f32: elems_per_row floats per row, rows laid end to end from payload_off. Plain
+// floats are the point -- a delta is added onto whatever the base's quantization was, and an error that has already
+// been rounded twice cannot be added to a quantized row and expected to mean anything.
+struct DiffPlan {
+    std::string file_format = "safetensors";
+    std::string path_knob;      // exactly ${NAME}: a bank's source is named one way (bank128.hpp's knob_shape)
+    unsigned long long payload_off = 0;
+    long long first_row = 0;
+    unsigned long long count = 0;
+    std::size_t elems_per_row = 0;
+
+    bool from_json(const book::Json& j, std::string& err) {
+        static const char* const kKeys[] = {"file_format", "path_knob", "payload_off", "first_row", "count",
+                                            "elems_per_row"};
+        const char* what = "a delta plan's diff";
+        if (j.type != book::Json::Obj) {
+            err = "a delta plan's diff is not an object";
+            return false;
+        }
+        if (!book::only_keys(j, kKeys, sizeof(kKeys) / sizeof(kKeys[0]), what, err)) return false;
+        DiffPlan d;
+        if (!book::as_str(j, "file_format", d.file_format, what, err)) return false;
+        if (!book::as_str(j, "path_knob", d.path_knob, what, err)) return false;
+        if (!json_u64(j, "payload_off", d.payload_off, what, err)) return false;
+        if (!book::as_int(j, "first_row", d.first_row, what, err)) return false;
+        if (!json_u64(j, "count", d.count, what, err)) return false;
+        if (!book::as_count(j, "elems_per_row", d.elems_per_row, what, err)) return false;
+        *this = d;
+        return true;
+    }
+
+    std::size_t row_bytes() const { return elems_per_row * 4u; }
+
+    bool check(std::string& err) const {
+        if (!book::file_format_known(file_format)) {
+            err = "a delta plan's diff names a file format no bank is cut out of: " + file_format;
+            return false;
+        }
+        if (!book::knob_shape(path_knob)) {
+            err = "a delta plan's diff path has to be exactly ${NAME}, and this one is " + path_knob;
+            return false;
+        }
+        if (!elems_per_row) {
+            err = "a delta plan's rows carry no channels, so a delta of them carries nothing";
+            return false;
+        }
+        if (elems_per_row > (std::size_t) 1 << 28) {
+            err = "a delta row of " + std::to_string(elems_per_row) + " floats is wider than this tool will hold";
+            return false;
+        }
+        if (!count) {
+            err = "a delta plan names no diff rows";
+            return false;
+        }
+        if (first_row < 0) {
+            err = "a delta plan's first diff row is below zero";
+            return false;
+        }
+        return true;
+    }
+};
+
+
+// ------------------------------------------------------------------ what one delta row costs
+// Each of the three reserved tags answers a different question about the base row, and the answer decides how wide a
+// delta row is.  The widths live in one place (src/delta_decode.hpp:127-142), named here for the encoder and for the
+// test, so the encoder, the composer and the reader cannot drift:
+//
+//   LOWRANK_DELTA      rank floats a row -- this row's coordinates in the basis that was fitted on its own bank.
+//                      The basis travels as that bank's meta row (rank x chans floats), which is what makes a bank
+//                      self-contained: lease one bank and that bank's rows rebuild, with nothing else to fetch.
+//   ACTIVE_CHAN_DELTA  active floats a row -- the channels that were not flat zero somewhere in the diff, in channel
+//                      order.  The mask is one for the whole asset (every bank of one diff shares it), and it
+//                      travels as each bank's meta row so the row is still decodable from the bank alone;
+//                      delta.chan_mask_off names where in this bank the mask sits.
+//   BITPLANE_SLICE     ceil(chans/8) bytes a row -- bit c of plane delta.plane_index of channel c, the integer being
+//                      the nearest-integer rounding of the diff.  All 32 planes together rebuild the value, so a
+//                      slice names the plane it is and carries no meta row of its own.
+//
+// Rounding the width up to eight leaves every float of a row naturally aligned inside the bank, which is what a host
+// that adds a delta onto a row wants; the pad bytes at the end of a row are zero, and they sit inside the row's check
+// value, so a width that drifted changes a crc instead of drifting quietly.
+// Gram-Schmidt over the basis vectors, twice, in double.  A vector that collapsed onto the ones before it gets the
+// coordinate it started on and another pass: the start below picks a different coordinate for every vector, so the
+// retry has something to normalise, and a basis row of zeros never reaches a bank.
+inline void orthonormalise_rows(double* v, int rank, std::size_t chans, const double* fallback) {
+    for (int j = 0; j < rank; ++j) {
+        double* q = v + (std::size_t) j * chans;
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int i = 0; i < j; ++i) {
+                const double* p = v + (std::size_t) i * chans;
+                double dot = 0.0;
+                for (std::size_t c = 0; c < chans; ++c) dot += q[c] * p[c];
+                for (std::size_t c = 0; c < chans; ++c) q[c] -= dot * p[c];
+            }
+            double norm = 0.0;
+            for (std::size_t c = 0; c < chans; ++c) norm += q[c] * q[c];
+            norm = std::sqrt(norm);
+            if (norm > 1e-12) {
+                for (std::size_t c = 0; c < chans; ++c) q[c] /= norm;
+                break;
+            }
+            for (std::size_t c = 0; c < chans; ++c) q[c] = fallback[(std::size_t) j * chans + c];
+        }
+    }
+}
+
+// The low-rank fit: alternating least squares on one bank's block of the diff, started from coordinates spread
+// evenly across the row.  No random number is drawn anywhere, so the same block answers the same basis out on any
+// machine and in any order -- and an all-zero block answers with all-zero coefficients, which is what lets 2b add a
+// "learned nothing" graduation onto a base row and get the base row back bit for bit.
+//
+// The basis is returned unit-norm and row-major; the coefficients are against that final basis, so a composer needs
+// nothing but these two arrays (lowrank_compose_row above is exactly that product).
+inline void lowrank_fit(const float* x, long long rows, std::size_t chans, int rank, std::vector<float>& basis_out,
+                        std::vector<float>& coef_out) {
+    const std::size_t wide = (std::size_t) rank * chans;
+    std::vector<double> z(wide, 0.0), zn(wide, 0.0), start(wide, 0.0);
+    std::vector<double> a((std::size_t) rows * (std::size_t) rank, 0.0);
+    for (int j = 0; rank && j < rank; ++j) {
+        // floor((j + 0.5) * chans / rank): strictly increasing because rank <= chans, so the start is a set of
+        // different unit vectors and the first orthonormalisation has nothing to do.
+        std::size_t coord = (std::size_t) (((double) j + 0.5) * (double) chans / (double) rank);
+        if (coord >= chans) coord = chans - 1;
+        start[(std::size_t) j * chans + coord] = 1.0;
+    }
+    z = start;
+    bool zero_block = false;
+    for (int sweep = 0; sweep < 8; ++sweep) {
+        for (std::size_t k = 0; k < a.size(); ++k) a[k] = 0.0;
+        zero_block = true;
+        for (long long r = 0; r < rows; ++r) {
+            const float* xr = x + (std::size_t) r * chans;
+            for (int j = 0; j < rank; ++j) {
+                const double* zj = z.data() + (std::size_t) j * chans;
+                double dot = 0.0;
+                for (std::size_t c = 0; c < chans; ++c) dot += (double) xr[c] * zj[c];
+                a[(std::size_t) r * (std::size_t) rank + (std::size_t) j] = dot;
+                if (dot != 0.0) zero_block = false;
+            }
+        }
+        if (zero_block) break;   // no direction to learn: the basis stays where it started
+        for (std::size_t k = 0; k < wide; ++k) zn[k] = 0.0;
+        for (long long r = 0; r < rows; ++r) {
+            const float* xr = x + (std::size_t) r * chans;
+            for (int j = 0; j < rank; ++j) {
+                const double w = a[(std::size_t) r * (std::size_t) rank + (std::size_t) j];
+                if (w == 0.0) continue;
+                double* zj = zn.data() + (std::size_t) j * chans;
+                for (std::size_t c = 0; c < chans; ++c) zj[c] += w * (double) xr[c];
+            }
+        }
+        z = zn;
+        orthonormalise_rows(z.data(), rank, chans, start.data());
+    }
+    basis_out.assign(wide, 0.0f);
+    for (std::size_t k = 0; k < wide; ++k) basis_out[k] = (float) z[k];
+    coef_out.assign((std::size_t) rows * (std::size_t) rank, 0.0f);
+    for (long long r = 0; r < rows; ++r) {
+        const float* xr = x + (std::size_t) r * chans;
+        for (int j = 0; j < rank; ++j) {
+            const double* zj = z.data() + (std::size_t) j * chans;
+            double dot = 0.0;
+            for (std::size_t c = 0; c < chans; ++c) dot += (double) xr[c] * zj[c];
+            coef_out[(std::size_t) r * (std::size_t) rank + (std::size_t) j] = (float) dot;
+        }
+    }
+}
+
+// One bank's encoded rows, held in memory while the bank is cut.  A bank is 128 MiB and the caller keeps one of these
+// at a time, which is 0.2's discipline: the diff's whole 22 GiB is never spread out at once.
+struct MemRows {
+    std::vector<unsigned char> bytes;
+    std::vector<long long> ids;
+    std::vector<std::size_t> off;
+    std::vector<std::size_t> len;
+
+    void add(long long row_id, const void* p, std::size_t n) {
+        const std::size_t at = bytes.size();
+        bytes.resize(at + n);
+        if (n && p) std::memcpy(bytes.data() + at, p, n);
+        ids.push_back(row_id);
+        off.push_back(at);
+        len.push_back(n);
+    }
+};
+
+// The gather's reader: one whole row, exactly n bytes, or nothing.  bank128 asks for each row in the order it lays
+// them, and a lookup answers in the same table whatever the order is.
+inline bool mem_row_read(const void* handle, long long row_id, char* dst, std::size_t n) {
+    const MemRows* m = (const MemRows*) handle;
+    if (!m || m->ids.size() != m->off.size() || m->ids.size() != m->len.size()) return false;
+    std::size_t lo = 0, hi = m->ids.size();
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (m->ids[mid] < row_id) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= m->ids.size() || m->ids[lo] != row_id) return false;
+    if (m->len[lo] != n) return false;
+    if (n) std::memcpy(dst, m->bytes.data() + m->off[lo], n);
+    return true;
+}
+
+// ------------------------------------------------------------------ which base this delta adds onto
+// The digest of a base is the identity of the exact rows the delta was learned on: where they live, what shape they
+// are, and one check value per row.  A base whose bytes moved changes the digest, and a delta bank whose digest no
+// longer answers is refused at load rather than added onto weights it was not learned on -- which is the only
+// failure mode a distilled organ can be allowed to have.
+//
+// Two roads fold the same answer.  A banked base (idx_knob set) hands over its row check values, because its index
+// already wrote them down and a 128 MiB reread to re-derive them is a promise, not a proof; a flat base is a range
+// of one unindexed file, so its rows are read once and folded here.  Both fold (row id, row bytes, row crc) in row
+// order, and a bank's row crc is crc64_xz over the row's bytes with a zero seed (bank128.hpp:1786), so the two roads
+// agree on the same bytes.  A base that only moved on the clock, and kept every byte, is still the same base.
+inline bool base_digest(const BaseRef& base, std::string& hex_out, std::string& err) {
+    if (!base.check(err)) return false;
+    std::string path;
+    if (!book::resolve_ref(base.path_knob, path, err)) return false;
+    if (!input_guard(path, "the base a delta adds itself onto", err)) return false;
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        err = "cannot stat the base " + path + " a delta adds itself onto";
+        return false;
+    }
+    if (base.count > (~0ull) / base.row_bytes) {
+        err = "a delta plan's base rows overflow a file offset: " + std::to_string(base.count) + " rows of " +
+              std::to_string(base.row_bytes) + " bytes";
+        return false;
+    }
+    const unsigned long long wanted = base.payload_off + base.row_bytes * base.count;
+    if (wanted > (unsigned long long) st.st_size) {
+        err = "the base " + path + " holds " + std::to_string(st.st_size) + " bytes and the delta's base rows reach " +
+              std::to_string(wanted);
+        return false;
+    }
+
+    unsigned long long seed = fold_text(0, "strata-bank128-base-v1");
+    seed = fold_text(seed, base.path_knob);
+    seed = fold_num(seed, base.payload_off);
+    seed = fold_num(seed, base.row_bytes);
+    seed = fold_num(seed, (unsigned long long) base.first_row);
+    seed = fold_num(seed, base.count);
+
+    if (!base.idx_knob.empty()) {
+        std::string ip;
+        if (!book::resolve_ref(base.idx_knob, ip, err)) return false;
+        book::Idx ix;
+        if (!book::load_idx(ip, ix, err)) {
+            err = "the base index " + ip + ": " + err;
+            return false;
+        }
+        // A banked base is folded out of its index, and the fold starts from the range the index itself names. A
+        // plan that says a different range is not describing this bank -- and 2b's decoder has only the index in
+        // front of it, so a range the decoder cannot reach is a digest the decoder cannot reproduce. The same
+        // agreement is why the flat path below reads exactly the range it folds.
+        if (ix.source.payload_off != base.payload_off) {
+            err = ip + " starts its rows at " + std::to_string(ix.source.payload_off) + " bytes and the delta's base "
+                  "says " + std::to_string(base.payload_off) + ": an index named as a base is folded where that "
+                  "index says its rows start";
+            return false;
+        }
+        if (book::delta_tag(ix.tag)) {
+            err = ip + " is a " + std::string(book::tag_name(ix.tag)) + " index, and a delta cannot add itself onto "
+                  "a delta: the base has to be whole rows";
+            return false;
+        }
+        if (ix.rows.size() != base.count) {
+            err = ip + " holds " + std::to_string(ix.rows.size()) + " rows and the delta's base names " +
+                  std::to_string(base.count) + ": an index named as a base is that bank's whole row table";
+            return false;
+        }
+        for (std::size_t k = 0; k < ix.rows.size(); ++k) {
+            const long long want = base.first_row + (long long) k;
+            if (ix.rows[k].row_id != want) {
+                err = ip + " holds row " + std::to_string(ix.rows[k].row_id) + " where the delta's base row " +
+                      std::to_string(want) + " was expected: a base's rows are one unbroken run";
+                return false;
+            }
+            if (ix.rows[k].bytes != base.row_bytes) {
+                err = ip + " holds row " + std::to_string(want) + " as " + std::to_string(ix.rows[k].bytes) +
+                      " bytes and the delta's base says " + std::to_string(base.row_bytes) + " a row";
+                return false;
+            }
+            if (!base.dtype.empty() && ix.rows[k].dtype != base.dtype) {
+                err = ip + " cut row " + std::to_string(want) + " as " + ix.rows[k].dtype + ", and the delta's base " +
+                      "says " + base.dtype + ": a difference learned on one dtype does not add onto another";
+                return false;
+            }
+            seed = fold_num(seed, (unsigned long long) want);
+            seed = fold_num(seed, ix.rows[k].bytes);
+            seed = fold_num(seed, ix.rows[k].crc64);
+        }
+    } else {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            err = "cannot open the base " + path + " to fold its rows";
+            return false;
+        }
+        const std::size_t kBuf = 1u << 20;
+        std::vector<unsigned char> chunk(kBuf);
+        for (unsigned long long k = 0; k < base.count; ++k) {
+            unsigned long long crc = 0, left = base.row_bytes;
+            unsigned long long at = base.payload_off + k * base.row_bytes;
+            while (left) {
+                const std::size_t want = (left < kBuf) ? (std::size_t) left : kBuf;
+                if (!read_at_all(fd, at, chunk.data(), want, path, err)) {
+                    ::close(fd);
+                    return false;
+                }
+                crc = book::crc64_xz(chunk.data(), want, crc);
+                at += want;
+                left -= want;
+            }
+            seed = fold_num(seed, (unsigned long long) (base.first_row + (long long) k));
+            seed = fold_num(seed, base.row_bytes);
+            seed = fold_num(seed, crc);
+        }
+        ::close(fd);
+    }
+
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "%016llx", seed);
+    hex_out = hex;
+    if (!book::hex_digest(hex_out, 16, "a delta's base_digest", err)) return false;
+    return true;
+}
+
+
+// ------------------------------------------------------------------ a delta plan
+// The plan a desk tool is handed.  It is deliberately as plain as the split plan: one model, one tag, the rows to
+// learn from, and the base those rows add onto.  A delta is not a second copy of the model, so the base is not
+// copied in -- it is named by digest (base_digest above), which is also what makes the delta refuse later.
+struct DeltaPlan {
+    std::string model_id;
+    std::string family;
+    std::string payload_class_name;
+    unsigned char payload_class = (unsigned char) bankcls::DistillRw;
+    std::string format_tag;
+    bool dirty = false;
+    int rows_per_bank_max = 0;
+    long long first_bank_index = 0;
+    std::string out_knob;
+    std::string asset_prefix;
+    int rank = 0;            // LOWRANK_DELTA
+    int plane_index = 0;     // BITPLANE_SLICE
+    std::string quant;       // written into every delta row; compared, never interpreted
+    BaseRef base;
+    DiffPlan diff;
+    ManifestPlan manifest;
+
+    unsigned char tag() const { return book::tag_from_name(format_tag); }
+
+    bool from_json(const std::string& text, std::string& err) {
+        book::Json root;
+        if (!book::json_parse(text, root, err)) return false;
+        static const char* const kKeys[] = {"model_id", "family", "payload_class", "format_tag", "dirty",
+                                            "rows_per_bank_max", "first_bank_index", "out_knob", "asset_prefix",
+                                            "rank", "plane_index", "quant", "base", "diff", "manifest"};
+        const char* what = "a delta plan";
+        if (root.type != book::Json::Obj) {
+            err = "a delta plan is not an object";
+            return false;
+        }
+        if (!book::only_keys(root, kKeys, sizeof(kKeys) / sizeof(kKeys[0]), what, err)) return false;
+        DeltaPlan p;
+        if (!book::as_str(root, "model_id", p.model_id, what, err)) return false;
+        if (!book::as_str(root, "family", p.family, what, err)) return false;
+        if (!book::as_str(root, "payload_class", p.payload_class_name, what, err)) return false;
+        if (!bankcls::kind_from_name(p.payload_class_name, p.payload_class)) {
+            err = "a delta plan's payload_class names " + p.payload_class_name +
+                  ", which is not a tenant the tier can hold";
+            return false;
+        }
+        if (!book::as_str(root, "format_tag", p.format_tag, what, err)) return false;
+        if (!book::as_bool(root, "dirty", p.dirty, what, err)) return false;
+        if (!json_i32(root, "rows_per_bank_max", p.rows_per_bank_max, what, err)) return false;
+        if (!book::as_int(root, "first_bank_index", p.first_bank_index, what, err)) return false;
+        if (!book::as_str(root, "out_knob", p.out_knob, what, err)) return false;
+        if (!book::as_str(root, "asset_prefix", p.asset_prefix, what, err)) return false;
+        if (!json_i32(root, "rank", p.rank, what, err)) return false;
+        if (!json_i32(root, "plane_index", p.plane_index, what, err)) return false;
+        if (!book::as_str(root, "quant", p.quant, what, err)) return false;
+        const book::Json* one = book::want(root, "base", what, err);
+        if (!one || !p.base.from_json(*one, err)) return false;
+        one = book::want(root, "diff", what, err);
+        if (!one || !p.diff.from_json(*one, err)) return false;
+        one = book::want(root, "manifest", what, err);
+        if (!one || !p.manifest.from_json(*one, err)) return false;
+        if (!p.check(err)) {
+            err = std::string(what) + ": " + err;
+            return false;
+        }
+        *this = p;
+        return true;
+    }
+
+    // A delta tag that has no shape cannot be decoded later, so the fields each tag needs are refused here rather
+    // than written and discovered at load.  rank above DELTA_RANK_MAX is the same kind of refusal: past the point
+    // where a bank's own rows can carry a basis, a "delta" is just the row again in two pieces.
+    bool check(std::string& err) const {
+        if (model_id.empty() || !book::plain_ascii(model_id, "a delta plan's model_id", err)) return false;
+        if (!book::family_known(family)) {
+            err = "a delta plan's family is not in the dictionary: " + family;
+            return false;
+        }
+        const unsigned char t = tag();
+        if (!book::delta_tag(t)) {
+            err = "a delta plan's format_tag names " + format_tag +
+                  ", and encode-delta writes one of the three reserved delta slots: LOWRANK_DELTA, "
+                  "ACTIVE_CHAN_DELTA or BITPLANE_SLICE";
+            return false;
+        }
+        if (!bankcls::known(payload_class) || payload_class == bankcls::Free) {
+            err = "a delta plan's payload_class is not a tenant the tier can hold bytes on";
+            return false;
+        }
+        if (!book::knob_shape(out_knob)) {
+            err = "a delta plan's out_knob has to be exactly ${NAME}, and this one is " + out_knob;
+            return false;
+        }
+        if (asset_prefix.empty() || asset_prefix.find('/') != std::string::npos) {
+            err = "a delta plan's asset_prefix is empty or names a directory: " + asset_prefix;
+        }
+        if (!err.empty()) return false;
+        if (!book::plain_ascii(asset_prefix, "a delta plan's asset_prefix", err)) return false;
+        if (rows_per_bank_max < 0) {
+            err = "a delta plan's rows_per_bank_max is below zero; zero says the bank's bytes are the only ceiling";
+            return false;
+        }
+        if (first_bank_index < 0) {
+            err = "a delta plan's first bank index is below zero";
+            return false;
+        }
+        if (!quant.empty() && !book::plain_ascii(quant, "a delta plan's quant", err)) return false;
+        if (!base.check(err)) return false;
+        if (!diff.check(err)) return false;
+        if (base.count != diff.count) {
+            err = "the delta names " + std::to_string(diff.count) + " diff rows onto " + std::to_string(base.count) +
+                  " base rows: one delta row per base row, no more and no fewer";
+            return false;
+        }
+        if (base.first_row != diff.first_row) {
+            err = "the delta's rows start at row " + std::to_string(diff.first_row) + " and its base starts at row " +
+                  std::to_string(base.first_row) + ": a delta is cut row onto row";
+            return false;
+        }
+        if (t == book::TagLowrankDelta) {
+            if (rank <= 0) {
+                err = "a LOWRANK_DELTA plan names no rank: an empty basis would answer zero for every row and seat "
+                      "silence where a graduation was meant to go";
+                return false;
+            }
+            if (rank > DELTA_RANK_MAX) {
+                err = "a LOWRANK_DELTA plan names rank " + std::to_string(rank) + ", and a basis above " +
+                      std::to_string(DELTA_RANK_MAX) + " is the row itself written down twice";
+                return false;
+            }
+            if ((unsigned long long) rank > diff.elems_per_row) {
+                err = "a LOWRANK_DELTA plan's rank " + std::to_string(rank) + " is wider than its rows are long (" +
+                      std::to_string(diff.elems_per_row) + " channels), so the basis could not span them";
+                return false;
+            }
+            if (plane_index != 0) {
+                err = "a LOWRANK_DELTA plan names a plane, and a plane belongs to a bitplane";
+                return false;
+            }
+        } else if (t == book::TagActiveChanDelta) {
+            if (rank != 0 || plane_index != 0) {
+                err = "an ACTIVE_CHAN_DELTA plan names a rank or a plane, and its shape comes from the channels the "
+                      "diff itself carries";
+                return false;
+            }
+        } else {
+            if (rank != 0) {
+                err = "a BITPLANE_SLICE plan names a rank, and a plane holds one bit per channel";
+                return false;
+            }
+            if (plane_index < 0) {
+                err = "a BITPLANE_SLICE plan names a plane below zero";
+                return false;
+            }
+            if (plane_index >= DELTA_PLANES) {
+                err = "a BITPLANE_SLICE plan names plane " + std::to_string(plane_index) + ", and an integer has "
+                      "planes 0 to " + std::to_string(DELTA_PLANES - 1);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+// ------------------------------------------------------------------ how the cut will come out
+// The width of a delta row, how many rows share a bank, and how many banks the asset becomes.  Every figure here is
+// derived from the diff's own bytes (the channel mask is read out of it, not promised by the plan), which is what
+// keeps an ACTIVE_CHAN_DELTA honest: a channel the diff never filled is not carried, and a channel it did fill has
+// to be, or the graduation lands on the wrong columns.
+struct DeltaShape {
+    std::string diff_file;
+    std::size_t chans = 0;
+    std::size_t row_bytes = 0;
+    std::size_t meta_bytes = 0;
+    long long rows_per_bank = 0;
+    long long banks = 0;
+    std::size_t active = 0;
+    std::vector<unsigned char> mask;   // ACTIVE_CHAN_DELTA only; empty for the other two tags
+};
+
+inline bool delta_shape(const DeltaPlan& plan, const std::string& diff_file, DeltaShape& out, std::string& err) {
+    const unsigned char tag = plan.tag();
+    if (!book::delta_tag(tag)) {
+        err = "a delta shape was asked for outside the delta dictionary";
+        return false;
+    }
+    struct stat st;
+    if (::stat(diff_file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        err = "cannot stat the diff " + diff_file + " a delta is cut from";
+        return false;
+    }
+    const std::size_t chans = plan.diff.elems_per_row;
+    if ((unsigned long long) plan.diff.count > (~0ull) / plan.diff.row_bytes()) {
+        err = "a delta plan's diff rows overflow a file offset: " + std::to_string(plan.diff.count) + " rows of " +
+              std::to_string(plan.diff.row_bytes()) + " bytes";
+        return false;
+    }
+    const unsigned long long wanted = plan.diff.payload_off + plan.diff.count * plan.diff.row_bytes();
+    if (wanted > (unsigned long long) st.st_size) {
+        err = "the diff " + diff_file + " holds " + std::to_string(st.st_size) + " bytes and the delta's rows reach " +
+              std::to_string(wanted);
+        return false;
+    }
+
+    struct Fd {
+        int fd = -1;
+        ~Fd() {
+            if (fd >= 0) ::close(fd);
+        }
+    } f;
+    f.fd = ::open(diff_file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (f.fd < 0) {
+        err = "cannot open the diff " + diff_file + " to encode it";
+        return false;
+    }
+
+    DeltaShape s;
+    s.diff_file = diff_file;
+    s.chans = chans;
+    if (tag == book::TagActiveChanDelta) {
+        // One walk of the diff, and the walk stops the moment every channel has answered: past that the mask cannot
+        // change, and 46 GiB does not have to be read twice for a table that is already full.
+        s.mask.assign((chans + 7u) / 8u, 0);
+        std::size_t unset = chans;
+        std::size_t block_rows = (std::size_t) (262144u / (chans ? chans : 1u));
+        if (block_rows == 0) block_rows = 1;
+        std::vector<float> block(block_rows * chans, 0.0f);
+        long long left = plan.diff.count;
+        unsigned long long at = plan.diff.payload_off;
+        long long row_at = 0;
+        while (left > 0 && unset) {
+            const long long take = (left < (long long) block_rows) ? left : (long long) block_rows;
+            if (!read_at_all(f.fd, at, block.data(), (std::size_t) take * chans * 4u, diff_file, err)) return false;
+            for (long long r = 0; r < take && unset; ++r) {
+                const float* xr = block.data() + (std::size_t) r * chans;
+                for (std::size_t c = 0; c < chans; ++c) {
+                    if (!chan_get(s.mask.data(), c) && xr[c] != 0.0f) {
+                        chan_put(s.mask.data(), c);
+                        --unset;
+                        if (!unset) break;
+                    }
+                }
+                ++row_at;
+            }
+            at += (unsigned long long) take * chans * 4u;
+            left -= take;
+        }
+        s.active = chans - unset;
+        if (!s.active) {
+            err = "the diff " + diff_file + " is flat zero in every channel of all " +
+                  std::to_string(plan.diff.count) + " rows: an ACTIVE_CHAN_DELTA of nothing would put no bytes in a "
+                  "row, and a row of no bytes is refused rather than leased as a zero";
+            return false;
+        }
+    }
+
+    s.row_bytes = delta_row_bytes(tag, plan.rank, chans, s.active);
+    s.meta_bytes = delta_meta_bytes(tag, plan.rank, chans);
+    if (!s.row_bytes || s.meta_bytes >= book::BANK_BYTES) {
+        err = "this delta's rows or meta do not fit inside one bank of " + std::to_string(book::BANK_BYTES) + " bytes";
+        return false;
+    }
+    const std::size_t room = book::BANK_BYTES - s.meta_bytes;
+    long long per = (long long) (room / s.row_bytes);
+    if (plan.rows_per_bank_max > 0 && (long long) plan.rows_per_bank_max < per) {
+        per = (long long) plan.rows_per_bank_max;
+    }
+    // A bank is fitted and encoded from one block of the diff held in host memory.  Design 0.2 says a synthesis is
+    // one bank at a time, so the block is capped rather than allowed to grow into the 56 GiB ceiling and push the
+    // engine's anonymous pages into swap; a plan that wants a wider bank raises the cap deliberately.
+    const unsigned long long cap = (DELTA_BLOCK_BYTES_MAX / 4ull) / (chans ? chans : 1ull);
+    if ((unsigned long long) per > cap) per = (long long) cap;
+    if (per <= 0) {
+        err = "one bank of " + std::to_string(book::BANK_BYTES) + " bytes cannot hold a single row of this delta of " +
+              std::to_string(chans) + " channels inside " + std::to_string(DELTA_BLOCK_BYTES_MAX) +
+              " bytes of host memory";
+        return false;
+    }
+    s.rows_per_bank = per;
+    s.banks = (plan.diff.count + per - 1) / per;
+    if (s.banks <= 0) {
+        err = "a delta plan names rows that need no banks";
+        return false;
+    }
+    out = std::move(s);
+    return true;
+}
+
+// ------------------------------------------------------------------ cut the delta
+// One bank at a time: read the block, learn what the tag asks for, hold that bank's rows in memory, and hand them to
+// the same cut_banks() that cuts a whole model -- so a delta bank is the same file format, with the same row table,
+// the same check values and the same 128 MiB, and only the delta record in its index says it is a difference.
+//
+// A non-finite diff element is refused before a byte is written.  A NaN in a low-rank fit does not stay in one place:
+// it spreads through the basis, seals into a crc, and the corruption is then permanent and unremarkable.  A refusal
+// says which row was meant and leaves the desk as it found it.
+inline bool encode_delta(const DeltaPlan& plan, const std::string& out_dir, std::vector<Bank>& out,
+                         std::string& digest_out, DeltaShape& shape_out, std::string& err) {
+    if (!plan.check(err)) return false;
+    if (out_dir.empty() || out_dir[out_dir.size() - 1] == '/') {
+        err = "a delta cut's out_dir is empty or ends in a separator: pass the directory, not a path";
+        return false;
+    }
+    std::string diff_file;
+    if (!book::resolve_knob(plan.diff.path_knob, diff_file, err)) return false;
+    if (!input_guard(diff_file, "the diff a delta is cut from", err)) return false;
+
+    DeltaShape shape;
+    if (!delta_shape(plan, diff_file, shape, err)) return false;
+    std::string digest;
+    if (!base_digest(plan.base, digest, err)) return false;
+
+    struct Fd {
+        int fd = -1;
+        ~Fd() {
+            if (fd >= 0) ::close(fd);
+        }
+    } f;
+    f.fd = ::open(diff_file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (f.fd < 0) {
+        err = "cannot open the diff " + diff_file + " to encode it";
+        return false;
+    }
+
+    const unsigned char tag = plan.tag();
+    std::vector<std::size_t> pos;
+    if (tag == book::TagActiveChanDelta) {
+        for (std::size_t c = 0; c < shape.chans; ++c)
+            if (chan_get(shape.mask.data(), c)) pos.push_back(c);
+    }
+
+    std::vector<Bank> made;
+    std::vector<float> block, basis, coef;
+    std::vector<unsigned char> pack;
+    for (long long b = 0; b < shape.banks; ++b) {
+        const long long first = b * shape.rows_per_bank;
+        const long long left = (long long) (plan.diff.count - (unsigned long long) first);
+        const long long rows = left < shape.rows_per_bank ? left : shape.rows_per_bank;
+        const std::size_t wide_bytes = shape.chans * 4u;
+        block.assign((std::size_t) rows * shape.chans, 0.0f);
+        if (!read_at_all(f.fd, plan.diff.payload_off + (unsigned long long) first * plan.diff.row_bytes(),
+                         block.data(), (std::size_t) rows * wide_bytes, diff_file, err))
+            return false;
+        for (std::size_t k = 0; k < block.size(); ++k) {
+            if (!std::isfinite(block[k])) {
+                err = "the diff " + diff_file + " carries a value that is not a number in the block starting at row " +
+                      std::to_string(plan.diff.first_row + first) + ": a difference that is not a number cannot be "
+                      "added onto a weight, and it would seal a crc nobody can read back";
+                return false;
+            }
+        }
+
+        MemRows mem;
+        const long long id0 = plan.base.first_row + first;
+        pack.assign(shape.row_bytes, 0);
+        if (tag == book::TagLowrankDelta) {
+            lowrank_fit(block.data(), rows, shape.chans, plan.rank, basis, coef);
+            const std::size_t payload = (std::size_t) plan.rank * 4u;
+            for (long long r = 0; r < rows; ++r) {
+                std::memcpy(pack.data(), coef.data() + (std::size_t) r * (std::size_t) plan.rank, payload);
+                mem.add(id0 + r, pack.data(), shape.row_bytes);
+            }
+        } else if (tag == book::TagActiveChanDelta) {
+            for (long long r = 0; r < rows; ++r) {
+                const float* xr = block.data() + (std::size_t) r * shape.chans;
+                float* out_row = (float *) pack.data();
+                for (std::size_t k = 0; k < pos.size(); ++k) out_row[k] = xr[pos[k]];
+                mem.add(id0 + r, pack.data(), shape.row_bytes);
+            }
+        } else {
+            for (long long r = 0; r < rows; ++r) {
+                const float* xr = block.data() + (std::size_t) r * shape.chans;
+                std::memset(pack.data(), 0, shape.row_bytes);
+                for (std::size_t c = 0; c < shape.chans; ++c) {
+                    const double v = (double) xr[c];
+                    const long double q = std::nearbyintl((long double) v);
+                    if (q < -2147483648.0L || q > 2147483647.0L) {
+                        err = "the diff " + diff_file + " row " + std::to_string(id0 + r) + " channel " +
+                              std::to_string(c) + " is " + std::to_string((long long) q) +
+                              ", outside the 32 planes an integer split has: a bitplane slice needs a value that "
+                              "fits the planes it is cut into";
+                        return false;
+                    }
+                    const unsigned int bits = (unsigned int) (long long) q;
+                    if ((bits >> (unsigned int) plan.plane_index) & 1u) chan_put(pack.data(), c);
+                }
+                mem.add(id0 + r, pack.data(), shape.row_bytes);
+            }
+        }
+
+        // The meta row goes last: a bank's rows ascend, and the ids a model can name stop well below the meta band
+        // (BaseRef::check refuses a base that reaches it).
+        const long long meta_id = DELTA_META_ROW_ID0 + plan.first_bank_index + b;
+        if (shape.meta_bytes) {
+            pack.assign(shape.meta_bytes, 0);
+            if (tag == book::TagLowrankDelta) {
+                std::memcpy(pack.data(), basis.data(), (std::size_t) plan.rank * shape.chans * 4u);
+            } else {
+                std::memcpy(pack.data(), shape.mask.data(), (shape.chans + 7u) / 8u);
+            }
+            mem.add(meta_id, pack.data(), shape.meta_bytes);
+        }
+
+        std::vector<RowPlan> want;
+        for (std::size_t k = 0; k < mem.ids.size(); ++k) {
+            RowPlan rp;
+            rp.row_id = mem.ids[k];
+            // A gathered row is not a range of the source, so p names where the row's bytes would sit inside the
+            // diff's payload -- and the meta row is not in the diff at all, so it names nothing.
+            rp.p = (k + 1 == mem.ids.size() && shape.meta_bytes) ? 0ull
+                                                                 : (unsigned long long) (first + (long long) k) *
+                                                                       plan.diff.row_bytes();
+            rp.n = mem.len[k];
+            rp.dtype = "f32";
+            rp.quant = ((k + 1 == mem.ids.size() && shape.meta_bytes) ? std::string() : plan.quant);
+            want.push_back(rp);
+        }
+
+        CutIn in;
+        in.family = plan.family;
+        in.model_id = plan.model_id;
+        in.tag = plan.format_tag;
+        in.payload_class = plan.payload_class;
+        in.dirty = plan.dirty;
+        in.source.file_format = plan.diff.file_format;
+        in.source.path_knob = plan.diff.path_knob;
+        in.source.payload_off = plan.diff.payload_off;
+        in.source.payload_bytes = (unsigned long long) plan.diff.count * plan.diff.row_bytes();
+        in.source.dtype = "f32";
+        in.delta.kind = plan.format_tag;
+        in.delta.base_digest = digest;
+        in.delta.rank = (tag == book::TagLowrankDelta) ? (long long) plan.rank : 0;
+        in.delta.plane_index = (tag == book::TagBitplaneSlice) ? (long long) plan.plane_index : 0;
+        // The mask sits after this bank's rows, and its offset is arithmetic the packer will reproduce exactly: the
+        // rows are all one width and they are laid end to end from zero.
+        in.delta.chan_mask_off = (tag == book::TagActiveChanDelta) ? (std::size_t) rows * shape.row_bytes : 0;
+        in.rows_per_bank_max = 0;   // the shape already decided the split, bank by bank
+        in.first_bank_index = plan.first_bank_index + b;
+        in.out_dir = out_dir;
+        in.asset_prefix = plan.asset_prefix;
+        in.rows = want;
+        in.gather.handle = &mem;
+        in.gather.read = mem_row_read;
+
+        std::vector<Bank> one;
+        if (!cut_banks(in, one, err)) {
+            err = "the delta of " + plan.model_id + " stopped at bank " + std::to_string(in.first_bank_index) + ": " +
+                  err;
+            return false;
+        }
+        if (one.size() != 1) {
+            err = "the shape promised one bank at " + std::to_string(in.first_bank_index) + " and the cut made " +
+                  std::to_string(one.size()) + ": the shape and the packer disagree about how wide a row is";
+            return false;
+        }
+        made.push_back(std::move(one[0]));
+    }
+
+    out = std::move(made);
+    digest_out = digest;
+    shape_out = shape;
+    return true;
+}
+
+// The ledger a delta cut writes.  The base is not in it: a delta bank names its base by digest, and a ledger that
+// carried both the base's banks and the delta's would seat every row twice, which verify_ledger refuses for exactly
+// that reason (one expert, two seats).  The original line, when the plan asks for one, is the diff file itself.
+inline bool delta_ledger(const DeltaPlan& plan, const std::vector<Bank>& banks, tier::Manifest& out,
+                         std::string& err) {
+    if (banks.empty()) {
+        err = "the delta of " + plan.model_id + " made no banks, and a ledger with no assets leases nothing";
+        return false;
+    }
+    std::vector<tier::Asset> assets;
+    if (plan.manifest.include_original) {
+        tier::Asset orig;
+        const std::string tag = (plan.diff.file_format == "gguf") ? "GGUF_ROW" : "SAFETENSORS_TENSOR";
+        if (!original_asset(plan.manifest.original_knob, plan.manifest.original_tier, plan.payload_class, tag,
+                            plan.manifest.original_resident, orig, err))
+            return false;
+        assets.push_back(orig);
+    }
+    int widest = 0;
+    for (std::size_t k = 0; k < banks.size(); ++k) {
+        tier::Asset a;
+        if (!bank_asset(plan.out_knob, banks[k], a, err)) return false;
+        assets.push_back(a);
+        const int seats = (int) banks[k].idx.rows.size();
+        if (seats > widest) widest = seats;
+    }
+    tier::Manifest m;
+    m.model_id = plan.model_id;
+    m.family = plan.family;
+    m.quant = plan.manifest.quant;
+    m.arch_note = plan.manifest.arch_note;
+    m.nvme_knob = plan.manifest.nvme_knob;
+    m.hdd_knob = plan.manifest.hdd_knob;
+    m.assets = std::move(assets);
+    m.split.bank_bytes = book::BANK_BYTES;
+    m.split.rows_per_bank_max = widest;
+    m.split.generated_at = plan.manifest.generated_at.empty()
+                               ? std::to_string((long long) std::time(nullptr))
+                               : plan.manifest.generated_at;
+    m.split.tool_version = plan.manifest.tool_version.empty() ? TOOL_VERSION : plan.manifest.tool_version;
+    if (!m.check(err)) {
+        err = "the ledger this delta produced: " + err;
+        return false;
+    }
+    out = std::move(m);
+    return true;
+}
 
 }  // namespace split128
 }  // namespace fnx
