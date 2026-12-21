@@ -2433,6 +2433,10 @@ int Engine::naturalize_seats() {
             // coefficients at all: an ACTIVE_CHAN_DELTA names channels and a BITPLANE_SLICE names bits, and neither
             // has a number to multiply a vector by, so both keep travelling whole (design 2, and Step 3b's work).
             if (nr.is_delta && fnx::deltafold::on()) {
+                // Sized here, in front of the first note_row(): a boot naturalizes its organs at the quiescent
+                // boundary, before any prompt pass has run plan() and before the tier has had a fold_setup() to
+                // thank, and a row written into a ledger nobody sized is a row that answers "no delta" forever.
+                fnx::deltafold::ensure_rows(NL, NEXP);
                 std::string ferr;
                 const int rank = idx.delta.rank;
                 NatBank& nb = st.banks[(size_t) nr.bank];

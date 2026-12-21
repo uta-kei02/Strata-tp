@@ -25,6 +25,10 @@
 //   9. the flag a plan asks every row - row_folds() says "whole" for a table fold_setup() never sized, which is the
 //      state FNX_PF_DELTA_FOLD=0 leaves the tier in.  Reading the vector itself there is a walk off its end, and the
 //      first warm prompt pays for it (run/20261222-013741: every OFF run segfaulted before /health).
+//  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
+//      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
+//      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
+//      0 rows" for both low-rank rows and then streamed them whole (run/20261222-022247/s3aon/strata-tp.log:155-156).
 //
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
@@ -515,6 +519,88 @@ static void class_check() {
     check(tally.line().find("DELTA_BASE_RO:1") != std::string::npos, "and the status line carries it, comma joined");
 }
 
+// ------------------------------------------------------------------ 10. who sizes the ledger, and when
+//
+// The order a boot really takes is: seats filled, organs naturalized at the quiescent boundary, and only later a
+// prompt pass that lets the tier run fold_setup() and plan().  The first two ask the fold ledger for row
+// layer * NEXP + expert before the tier ever saw it, so the ledger has to be sized by whoever writes first.  The
+// real boot found it empty and refused both rows (run/20261222-022247/s3aon/strata-tp.log:155-156), which is the
+// state the first three checks below re-enact and the rest keep from ever coming back.
+static void boot_order_check() {
+    // This model, the way the engine is built: FNX_27B=0 gives NL 48 and NEXP 512 (model.hpp:43), so layer 47's
+    // organ 500 is row 24564 and organ 503 is 24567 - the two rows the gate-c asset ledger names.
+    constexpr int kNL = 48, kNEXP = 512;
+    constexpr int kRowA = 47 * kNEXP + 500, kRowB = 47 * kNEXP + 503;
+    check(kRowA == 24564 && kRowB == 24567, "the two rows a real boot tried to note are 24564 and 24567");
+
+    Shape sh;
+    sh.ffn = 64;
+    sh.n_in = 64;
+    std::string err;
+    if (!sh.build({{0, 32}, {32, 64}}, err)) {
+        check(false, "boot-order shape: " + err);
+        return;
+    }
+    const long long chans = (long long) sh.geo.chans;
+    std::vector<float> basis((std::size_t) 1 * (std::size_t) chans, 0.f);
+    for (std::size_t i = 0; i < basis.size(); ++i) basis[i] = (float) ((int) (i % 5) - 2) * 0.01f;
+    const int bi = dfold::add_basis(basis.data(), basis.size() * sizeof(float), 1, chans, "gatec-s2-rank1.bank128", err);
+    check(bi >= 0, "a rank 1 basis is registered for the boot-order rows" + (err.empty() ? err : ": " + err));
+    float coef[1] = {0.25f};
+    const char* dig = "5a43dd85f6b147f4";
+
+    // a). the state the old boot stood in: nothing sized yet, and the row the boundary asks for is refused by name.
+    dfold::reset_rows(0);
+    check(dfold::rows() == 0, "a ledger nobody has sized holds no rows at all");
+    err.clear();
+    check(!dfold::note_row(kRowA, 1, chans, sh.ffn, bi, coef, dig, 41, 1234, 0xa5ull, 3, err),
+          "the first naturalize of such a boot is refused rather than written blind");
+    check(err.find("outside a ledger of 0 rows") != std::string::npos,
+          "and the refusal names the empty ledger the log showed" + (err.empty() ? err : ": " + err));
+
+    // b). the writer sizes it: same figures, now accepted, and both rows read back whole.
+    dfold::ensure_rows(kNL, kNEXP);
+    check(dfold::rows() == kNL * kNEXP, "ensure_rows sizes a ledger for the model it was told about");
+    err.clear();
+    check(dfold::note_row(kRowA, 1, chans, sh.ffn, bi, coef, dig, 41, 1234, 0xa5ull, 3, err),
+          "the row a boot naturalizes is noted once the ledger knows its model" + (err.empty() ? err : ": " + err));
+    err.clear();
+    check(dfold::note_row(kRowB, 1, chans, sh.ffn, bi, coef, dig, 42, 1234, 0xa6ull, 3, err),
+          "and so is its neighbour" + (err.empty() ? err : ": " + err));
+    dfold::Entry e;
+    check(dfold::get_row(kRowA, e) && e.present && e.usable && e.rank == 1 && e.base_row == 41 &&
+              std::strcmp(e.digest, dig) == 0,
+          "the first row answers with its own coefficients, base row and digest");
+    check(dfold::get_row(kRowB, e) && e.present && e.usable && e.base_row == 42 && e.base_crc == 0xa6ull,
+          "and the second answers for itself, not with its neighbour's figures");
+
+    // c). only a row outside the table is refused: the end of this model, and one past it.
+    err.clear();
+    check(dfold::note_row(kNL * kNEXP - 1, 1, chans, sh.ffn, bi, coef, dig, 43, 1234, 0xa7ull, 3, err),
+          "the last row of the last layer is inside the ledger" + (err.empty() ? err : ": " + err));
+    err.clear();
+    check(!dfold::note_row(kNL * kNEXP, 1, chans, sh.ffn, bi, coef, dig, 44, 1234, 0xa8ull, 3, err),
+          "one row past the end is refused, and the ledger is not grown to hide it");
+    check(err.find("outside a ledger of " + std::to_string(kNL * kNEXP) + " rows") != std::string::npos,
+          "with the size it was told named" + (err.empty() ? err : ": " + err));
+    err.clear();
+    check(!dfold::note_row(-1, 1, chans, sh.ffn, bi, coef, dig, 45, 1234, 0xa9ull, 3, err), "and a row nobody is"
+          " on is refused the same way");
+
+    // d). a second caller sizing the same n is a no-op, so the tier's fold_setup() cannot wipe what the boot noted;
+    // a caller with no model to describe cannot shrink it either.
+    dfold::ensure_rows(kNL, kNEXP);
+    check(dfold::rows() == kNL * kNEXP, "sizing the same model twice changes nothing");
+    check(dfold::get_row(kRowA, e) && e.present && e.usable, "and the notes a boot wrote survive it");
+    dfold::ensure_rows(0, kNEXP);
+    dfold::ensure_rows(-1, -1);
+    check(dfold::rows() == kNL * kNEXP, "a caller with no layers to describe neither sizes nor empties the ledger");
+
+    // e). a row in range that was never noted is "no delta", which is what a plan must hear for the other 24,574.
+    check(!dfold::get_row(kRowA + 1, e), "a row inside the ledger but never noted answers no delta");
+    check(!dfold::get_row(kNL * kNEXP - 2, e), "and so does one near the end nobody has written");
+}
+
 // ------------------------------------------------------------------ 1. the knobs, one process per spelling
 //
 // Every knob here is read once and lives for the life of the process, so a spelling that has to be seen cold needs a
@@ -544,6 +630,11 @@ static int knob_child(const KnobSet& k) {
 
     // Whether a row can be noted at all is the switch's doing, not the caller's: off means the ledger stays shut even
     // for a row whose every figure is right, which is what keeps FNX_PF_DELTA_FOLD=0 from touching a byte.
+    // The switch owns the ledger's size too: off, the caller that writes the first row still sizes nothing, so
+    // FNX_PF_DELTA_FOLD=0 neither allocates nor reads a byte of it (delta_fold.hpp:464 ensure_rows).
+    dfold::ensure_rows(48, 512);
+    const bool sized = dfold::rows() == (k.expect_on ? 48 * 512 : 0);
+
     std::string err;
     std::vector<float> bv(64, 0.01f);
     float cf[1] = {0.5f};
@@ -563,13 +654,14 @@ static int knob_child(const KnobSet& k) {
     whole = whole && dfold::row_folds(unsized, 24576u) == 0 && dfold::row_folds(unsized, (size_t) -1) == 0;
 
     const bool right = asked == k.expect_on && cap_rank == k.expect_rank && cap_mib == k.expect_mib &&
-                       noted == k.expect_on && readable == k.expect_on && whole;
+                       noted == k.expect_on && readable == k.expect_on && whole && sized;
     if (!right) {
         std::fprintf(stderr,
-                     "fold=%s rank=%s mib=%s answered on=%d rank=%d mib=%ld noted=%d, wanted on=%d rank=%d mib=%ld "
-                     "noted=%d\n",
+                     "fold=%s rank=%s mib=%s answered on=%d rank=%d mib=%ld noted=%d sized=%d, wanted on=%d"
+                     " rank=%d mib=%ld noted=%d\n",
                      k.fold ? k.fold : "(unset)", k.rank ? k.rank : "(unset)", k.mib ? k.mib : "(unset)", (int) asked,
-                     cap_rank, cap_mib, (int) noted, (int) k.expect_on, k.expect_rank, k.expect_mib, (int) k.expect_on);
+                     cap_rank, cap_mib, (int) noted, (int) sized, (int) k.expect_on, k.expect_rank, k.expect_mib,
+                     (int) k.expect_on);
         std::fflush(stderr);
     }
     return right ? 0 : 1;
@@ -702,6 +794,9 @@ int main() {
 
     // 8
     class_check();
+
+    // 10
+    boot_order_check();
 
     // 1, again: the latch is the first reading, not the last one. A run that decided half-way through which rows
     // it was adding to would be a run whose answers depend on when the environment happened to be read.

@@ -208,8 +208,8 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   **基底の名前 `DA_DIGEST_HEX`（`:105`）/ `digest_hex_ok()`（`:107`）**、
   **未確保台帳の読み口 `row_folds()`（`:120`）**、
   **基底の身分証明 `wide_crc`（`:268`）**、`Basis`（`:343`）/ `Entry`（`:352`）/
-  台帳 `State`（`:374`）、`add_basis`（`:388`）/ `note_row`（`:457`）/ `get_row`（`:535`）/
-  `forget_row`（`:545`）/ `mark_unusable`（`:558`）。
+  台帳 `State`（`:374`）、`add_basis`（`:388`）/ `ensure_rows`（`:464`）/ `note_row`（`:476`）/
+  `get_row`（`:554`）/ `forget_row`（`:564`）/ `mark_unusable`（`:577`）。
 - 基底の身元は **CRC-64/XZ を 16 文字の小文字 hex** で書く。`bank128.hpp:592` が manifest へ
   出し、`bank128.hpp:830` が読み返して検証し、`delta_decode.hpp:173` が `base=` として復元する。
   `Entry::digest` の箱は evac 台帳と同じ 33 バイト（`l2_evac_book.hpp:293`）だが、
@@ -219,12 +219,23 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   （gate 行 → up 行 → out 行 1 行ずつ）で walk し、一時バッファ（1 行 2.6 MiB）を作らずに
   `bank128.hpp:147 crc64_xz`（seed 0、chain）で `base_crc` を再現する。
   padding のある stride は「walk できない」と拒否する（**部分検証の値を検証済みと呼ばない**）。
-- `note_row()` の拒否は **台帳へ何も書かない**（`:462-497`, `:513-519`）。
+- `note_row()` の拒否は **台帳へ何も書かない**（`:479-514`, `:532-538`）。
   拒否された行が半端な entry を残すと、tier は係数の無い差分を畳もうとする。
   「この行は差分ではない」は「全行で運ぶ」と同じ答えなので、どちらでも動きは同じだが、
   外から見た台帳の意味が 1 つになる。
-- reach 上限（`:525`）: `SUM_j |coef_j| * max|basis_j|` が `1e30` を越える行は拒否。
+- reach 上限（`:545`）: `SUM_j |coef_j| * max|basis_j|` が `1e30` を越える行は拒否。
   float が加算を保持できるかの境界であり、テストは 1e32（拒否）と 1e29（受理）の両側を踏む。
+- **台帳を誰が確保するか（`ensure_rows(nl, nexp)`、`:464`）**: 行番号は `layer * NEXP + expert`
+  のフラットな座標なので、台帳はモデルのかたち（`NL * NEXP`）だけが分かっていれば確保できる。
+  呼び手は 2 箇所、どちらも `on()` の内側だけ:
+  1. 帰化の静止境界（`engine.cu:2439`）— **最初の行を書く手**が書く前に確保する。起動は
+     「席を埋める → 静止境界で帰化 → その後に最初の prefill」の順なので、`fold_setup()` を
+     待っていたでは遅い（9.4）。
+  2. `fold_setup()`（`l2_pf.cu:1060`）— デバイス側の同形テーブル（`fold_tabs` / `fold_res`）と
+     同じ末尾で確保し、`fold_plan()` が読む host 台帳を空のままにしない。
+  同じ `n` での再確保は no-op（`reset_rows`（`:438`）が size 一致で何もしない）なので 2 手は互いの
+  記入を消さない。`on()` でないときは **1 バイトも確保しない**。`note_row()` 側は範囲外行を
+  **伸ばして受理せず**拒否する（呼び手がモデルを誤って説明した事実を隠さない）。
 
 ### 3.4 `src/l2_pf.cu` の配線
 
@@ -232,28 +243,30 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 | --- | --- | --- |
 | 台帳フィールド | `:131-147` | `fold_on` / `fold_store` / `fold_basis` / `fold_tabs` / `fold_bad` / `fold_at` / `fold_res` / `fold_hgen` / `fold_ln` / `fold_band` / カウンタ / `fold_why[16]` |
 | setup | `:804-816` | ep テーブルの直後。`on()` でないは何もしない。SWAP OFF・確保失敗は理由を 1 行出して fold だけ off |
-| `fold_setup` | `:1023-1058` | store/basis/tabs/bad を確保（2.3 の折半リトライ）。`fold_at` / `fold_res` に行ぶんの箱を割り当てる唯一の場所（`:1051-1052`） |
-| pass 頭 | `:1469-1476` | `fold_readback()` → `fold_plan()`（層境界・既存の判断地点で 1 回） |
-| `fold_plan` | `:1082-1229` | 台帳照会 → 幅照合 → basis 載せ → `wide_crc` → digest 一致 → store 枠 → hep 用の位置決定 → `DeltaTab` 記入。理由を全部 count |
-| hep | `:1556-1562` | fold 行は `fold_store + fat`（`pre` を足さない）を指す。`fat` は `row_folds()` で聞く（9.1） |
-| 充填 | `:1588` | fold 行は piece を作らない（= slot へコピーしない）。ここも `row_folds()` |
-| step | `:1959` / `:1962` | `moe_gate_up_mma` 直後（`s.gu` へ）と `moe_down_mma` 直後（`s.part` へ）。同じ `s.s5` |
+| `fold_setup` | `:1023-1062` | store/basis/tabs/bad を確保（2.3 の折半リトライ）。`fold_at` / `fold_res` に行ぶんの箱を割り当てる唯一の場所（`:1051-1052`）で、host 台帳 `deltafold::ensure_rows(NL, NEXP)` も同じ末尾（`:1060`） |
+| pass 頭 | `:1473-1480` | `fold_readback()` → `fold_plan()`（層境界・既存の判断地点で 1 回） |
+| `fold_plan` | `:1086-1233` | 台帳照会 → 幅照合 → basis 載せ → `wide_crc` → digest 一致 → store 枠 → hep 用の位置決定 → `DeltaTab` 記入。理由を全部 count |
+| hep | `:1559-1565` | fold 行は `fold_store + fat`（`pre` を足さない）を指す。`fat` は `row_folds()` で聞く（9.1） |
+| 充填 | `:1592` | fold 行は piece を作らない（= slot へコピーしない）。ここも `row_folds()` |
+| step | `:1963` / `:1966` | `moe_gate_up_mma` 直後（`s.gu` へ）と `moe_down_mma` 直後（`s.part` へ）。同じ `s.s5` |
 | band 生成 | `:1008-1019` | pass の計画時に (layer, card) ごとへ解決。step では計算しない |
 | 解放 | `:370-383` | `free_all` で 4 種解放・`fold_at = -1` / `fold_hgen = 0` / `fold_res = 0` |
-| 印字 | `:1665-1675` | 既存 pass 行の **後に** `fnx: l2pf: fold: ...` を 1 行（OFF は 1 バイトも変えない） |
+| 印字 | `:1668-1678` | 既存 pass 行の **後に** `fnx: l2pf: fold: ...` を 1 行（OFF は 1 バイトも変えない） |
 
-`fold_apply()`（`:1233`）は band の `ncols` と実際の GEMM 入力幅
-（`L.gu_e.n_in` / `L.down_e.n_in`）が食い違ったら黙って何もしない（`:1241`）。
+`fold_apply()`（`:1237`）は band の `ncols` と実際の GEMM 入力幅
+（`L.gu_e.n_in` / `L.down_e.n_in`）が食い違ったら黙って何もしない（`:1245`）。
 基底だけの答え = 従来と同じ答えなので、安全側の停止である。
 
 ### 3.5 `src/engine.cu`（帰化の静止境界で差分を登録）
 
 - `:18` `#include "delta_fold.hpp"`、`:1791` `NatState::fold_said`。
-- `:2435-2477` — `pf_delta_swap()` の下で帰化した行のうち `nr.is_delta && on()` のものだけを、
+- `:2439` — 登録の前に `deltafold::ensure_rows(NL, NEXP)`。**最初の行を書く手が確保する**
+  契約の実側で、これを欠くと起動時の帰化が空台帳へ当たって差分行が全行配送に戻る（9.4）。
+- `:2440-2481` — `pf_delta_swap()` の下で帰化した行のうち `nr.is_delta && on()` のものだけを、
   `LOWRANK_DELTA` に限定して登録: bank meta から `add_basis`、
   payload から係数を読んで `note_row(row, rank, chans, ffn, basis, coef, base_hex, base_row,
   row_bytes, base_crc, gen)`。拒否は `fold_said < 8` の間だけ 1 行出す。
-- `:2801` — 帰化取消（undo）では `forget_row(expert, gen)` を先に呼ぶ。
+- `:2805` — 帰化取消（undo）では `forget_row(expert, gen)` を先に呼ぶ。
   世代が新しい行は消さない（`l2_evac_book.hpp` と同じ規律）。
 - 基底の実体（`base_crc = wide 行の crc64_xz(seed 0)`）は 2c の台帳が既に知っている値で、
   fold の `wide_crc` は **その値が tier の手元で今も成立しているか**を確かめる第二の照合。
@@ -267,14 +280,16 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 
 - `FNX_PF_DELTA_FOLD=0`（既定）:
   - `deltafold::on()` false → setup を呼ばない → `cudaMalloc` 0 個、pinned 0 個、launch 0 回。
-  - `plan()` の fold 節は `if (s.fold_on)` の内側（`:1469-1476`）なので、
+  - `plan()` の fold 節は `if (s.fold_on)` の内側（`:1473-1480`）なので、
     `fold_readback` / `fold_plan` は呼ばれず、デバイス操作（readback の D2H）も 0 回。
   - 印字は既存 pass 行のみ。fold 行は 1 行も出ない。
-  - `engine.cu` の登録も `on()` を条件にするので、差分台帳にも書かない。
+  - `engine.cu` の登録も `on()` を条件にするので、差分台帳にも書かない。host 台帳の確保
+    （`ensure_rows`、`delta_fold.hpp:464`）も `on()` の内側なので、OFF の process では
+    **台帳の箱すら空**のまま（Gate A item 10）。
   - カーネルは新規 TU の新規シンボルだけ。既存 hot カーネルの REG/STACK/SHARED/LOCAL は
     **差分 0 行**（0.2 の Gate B）。
   - fold の行表 `fold_res` を割り当てるのは `fold_setup()`（`l2_pf.cu:1052`）だけなので、
-    OFF の process では **箱そのものが空** である。計画の 2 箇所（hep `:1556`・充填 `:1588`）
+    OFF の process では **箱そのものが空** である。計画の 2 箇所（hep `:1559`・充填 `:1592`）
     は vector を直接読まず `row_folds()`（`delta_fold.hpp:120`）で読み、空は「全行で運ぶ」と
     答える。実測 1 巡目ではここが空 vector の境界越えで、OFF の 6 Run すべてが warm prompt の
     1 発目に SIGSEGV した（9.1）。
@@ -282,7 +297,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
   （`delta_fold.hpp:43`）。ラッチは初回読み取りで、run の途中で触っても変わらない。
   どちらも **プロセス生涯**の性質なので、テストはつづりごとに子プロセスを割って検証する
   （`tools/delta_fold_parity_test.cpp` の `knob_check()`、`l2_naturalize_test.cpp:1082` と同じ形）。
-- `FNX_PF_DELTA_FOLD=1` かつ `FNX_PF_DELTA_SWAP=0` は fold **off**（`l2_pf.cu:807-810`）。
+- `FNX_PF_DELTA_FOLD=1` かつ `FNX_PF_DELTA_SWAP=0` は fold **off**（`l2_pf.cu:807-814`）。
   差分を書き残した台帳が無い tier には、基底の身分を証明する手段が無いから。
 
 ## 5. `prompt_ms +1.77 s` の切り分け（`run/20261221-212651`）
@@ -313,7 +328,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 
 ### Gate A（CPU 机上・`CUDA_VISIBLE_DEVICES=""`）
 
-`tools/delta_fold_parity_test.cpp`（新規・CMake 登録済み）が 185 checks を数える。対象:
+`tools/delta_fold_parity_test.cpp`（新規・CMake 登録済み）が 204 checks を数える。対象:
 
 1. ノブ（既定 OFF・clamp・スペル・ラッチ）を子プロセス 10 通りで。
 2. **band のチャネル写像**が行を重複も漏れなく 1 回だけ覆う（small / wide の 4,915,200 channel）。
@@ -336,6 +351,13 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 9. **既定 OFF の計画読み口**: `row_folds()`（`delta_fold.hpp:120`）が **未確保の表では 0
    （= 全行で運ぶ）**、確保済みの表では行ごとに答え、末尾越えでも落ちない。ノブ子プロセス
    側（`knob_child()`）でも OFF で同じ答えを要求する（9.1 の SIGSEGV の回帰）。
+10. **台帳を誰がいつ確保するか**（`boot_order_check()`）: 未確保（`rows()==0`）で
+    `note_row(24564)` を当てると **「outside a ledger of 0 rows」で拒否**（9.4 の実ログと同じ答えを
+    まず再現する）。`ensure_rows(48, 512)` の後は **layer 47 / expert 500 と 503（24564・24567）が
+    実登録**され、digest・base row・base_crc まで往復する。末尾 24,575 は受理、24,576 と -1 は
+    「ledger of 24576 rows」で拒否。同じ `n` の再確保も `ensure_rows(0, …)` / `(-1, -1)` も
+    **記入を消さない**。未記入の行は「差分なし」。ノブ子プロセス側では **OFF のとき
+    `ensure_rows(48, 512)` でも `rows()==0`**（確保 0）を要求する。
 
 基準: **全 41 テスト中 40 pass（GPU 要りの `card_check_test` のみ既知 fail）、
 `build_diag_total = 0`**、Python 9スイート rc=0。
@@ -373,7 +395,7 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 - `fold: ...` 行の内訳（`store_over` / `basis_over` / `digest` / `no_mirror`）が
   2.3 の上限と相談する材料になる。既定 128 MiB では rank 4 以上の差分は畳めない。
 - 台帳登録の合否は `s3aon_register` が **拒否 0 行**を要求する（`fold_reg_verdict()`）。
-  `naturalize: fold:` 印字は `LOWRANK_DELTA` の拒否にしか出ない（`engine.cu:2439-2441` は
+  `naturalize: fold:` 印字は `LOWRANK_DELTA` の拒否にしか出ない（`engine.cu:2443-2445` は
   他 2 タグだと黙る）ので、1 行でも出れば FAIL。1 巡目は「拒否を理由付きで読めれば PASS」
   としており、これが緩かった（9.2）。
 
@@ -453,3 +475,31 @@ tier の activation 行は f16 なので、ここで 1 ビット違えば誰も�
 - fold ON 側に帰化の破損が無い根拠は同じ log の `:159`
   `done: ... 0 no card can hold, 0 refused by this build` と、`s3aon_banks_home`（46/46 active）
   および `s3aon_vmswap`（VmSwap 非増）である。
+
+### 9.4 実測 2 巡目（`logs/tmp/gatec_step1/run/20261222-022247`）: 台帳を誰も確保していなかった
+
+- 症状（`s3aon/strata-tp.log:155-156`）:
+  `naturalize: fold: gatec-s2-zero-l47r500/500: row 24564 is outside a ledger of 0 rows`
+  （`rank1-l47r503` も 24567 で同じ）。9.2 の digest 修正後は **登録拒否 0 行**になるはずが、
+  拒否の理由が「桁数」から「空台帳」へ変わっただけだった。
+  同じ Run の `:134` `l2pf: fold: 0 of 10310 streamed rows ...: no_entry 10310` も同じ事故の
+  下請けで、`fold_plan()`（`l2_pf.cu:1116`）が `get_row()` を **1 行もヒットせず**に全行
+  `NoEntry` へ落としている。
+- 真因: host 台帳 `deltafold` の行表を確保する `reset_rows()` を呼ぶ場所が **テストしかなかった**。
+  `l2_pf.cu` が確保していたのはデバイス側の同形テーブル（`fold_tabs` / `fold_res` /
+  `fold_at` / `fold_bad` / `fold_band`）だけで、`evac::swap_ledger().reset_rows()`
+  （`engine.cu:2409`・`l2_pf.cu:1491`）は **2c の別台帳**。`delta_fold.hpp` の `s.rows` は
+  `Entry{}` 0 個のまま boot を迎え、静止境界の `note_row(24564)` が范围 checks で落ちた。
+  ON の Run だけがこの道を通るので、OFF の 6 Run（9.1 とは別）は以前どおり正常だった。
+- 修正: `ensure_rows(nl, nexp)`（`delta_fold.hpp:464`）を新設し、**最初の行を書く手**
+  （`engine.cu:2439`・帰化の静止境界）と **tier の setup**（`l2_pf.cu:1060`）の 2 箇所から呼んだ。
+  - `on()` でないときはいずこでも **確保 0**（OFF 契約は 4 章のまま、印字も確保も launch も 0）。
+  - 同じ `n` での再確保は no-op なので、boot の記入を後から tier が消すこともない。
+  - `note_row()` 側の范围拒否は残した（伸ばして受理するのは「呼び手がモデルを誤説明した」
+    事実を隠す）。NaN ガード・digest 16 hex・`rank > cap` 拒否も不変。
+- 回帰（Gate A item 10）: `boot_order_check()` が (a) 未確保で 24564 が「ledger of 0 rows」で
+  拒否されること（実ログと同じ文言）を**先に**再現し、(b) `ensure_rows(48, 512)` 後は
+  24564 / 24567 が実登録されて digest・base row・base_crc まで往復すること、(c) 末尾 24,575 は
+  受理・24,576 と -1 は拒否、(d) 再確保と `ensure_rows(0,…)` / `(-1,-1)` が記入を消さないこと、
+  (e) 未記入行は「差分なし」を答えることを数える。`knob_child()` は OFF の子プロセスで
+  `ensure_rows(48, 512)` を呼んでも `rows()==0`（**確保 0**）であることを要求する。

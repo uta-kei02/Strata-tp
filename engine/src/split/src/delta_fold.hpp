@@ -448,6 +448,25 @@ inline int rows() {
     return (int) s.rows.size();
 }
 
+// Size the ledger for a model of nl layers of nexp organs, and only while the switch is on.
+//
+// Who is allowed to ask this is the interesting part. The tier sizes it inside fold_setup(), next to the device
+// mirrors of the same table; and the engine sizes it at the quiescent boundary, in front of the first note_row(),
+// because a boot naturalizes its graduated organs before its first prompt pass has ever run plan().  Before that
+// second caller existed, the first naturalize of a boot walked up to a ledger nobody had sized yet: the run
+// log said so twice (run/20261222-022247/s3aon/strata-tp.log:155-156, "row 24564 is outside a ledger of 0
+// rows") and the pass then streamed both rows whole with no_entry for every row of the layer.
+//
+// A caller that sizes to the same n is a no-op, so the two callers cannot wipe each other's notes; a switch that
+// is off sizes nothing at all, which is what keeps FNX_PF_DELTA_FOLD=0 from allocating a byte it never reads.
+// note_row() still refuses a row outside the table rather than growing it: a row number past the end is a model
+// the caller described wrong, and growing here would hide that.
+inline void ensure_rows(int nl, int nexp) {
+    if (!on()) return;
+    if (nl <= 0 || nexp <= 0) return;
+    reset_rows(nl * nexp);
+}
+
 // One row's own half of a low-rank delta: its coefficients, and the four figures that say which base they belong to.
 // Refused here, rather than at the copies: a row that could overflow is a row whose delta was cut for another base,
 // and the operator wants to hear that before the pass runs.

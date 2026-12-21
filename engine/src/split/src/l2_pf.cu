@@ -1054,6 +1054,10 @@ bool fold_setup(S& s) {
     s.fold_ln.assign((size_t) NL, 0);
     s.fold_band.assign((size_t) NL * NCARD * 2, DeltaBand{});
     s.fold_band_ok.assign((size_t) NL * NCARD * 2, 0);
+    // The host half of the same table. fold_plan() asks it for every streamed row, and a tier that sized its
+    // device mirrors but not the ledger it reads first was a tier that streamed everything whole with no_entry
+    // (delta_fold.hpp:464 ensure_rows, and run/20261222-022247/s3aon/strata-tp.log:134).
+    fnx::deltafold::ensure_rows(NL, NEXP);
     return true;
 }
 
