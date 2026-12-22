@@ -906,3 +906,62 @@ round8(active * 4) < row_bytes        # この行幅では active <= 665,600（�
   （LOWRANK 1 行 2,662,392 B + 薄い ACTIVE 1 行 2,355,200 B）、初回 streamed pass には
   `landing` ≒ 56.8 MiB（基底 17.8 + basis 37.5 + mask / vals 1.5）。`VmSwap` 非増・`Xid 0`・
   `det_sanity` PASS・全バンク active 復帰・8010 `/health=200` が残りの合格条件。
+
+## 12. Step 3b-3: この pass の畳みが唯一の真実源、そして定常 pass を測る長文 2 本
+
+### 12.1 一次証拠（`logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log`）
+
+| 行 | 印字 | 読み取れる事実 |
+|---|---|---|
+| 130 | `foldsrc: ...: 8 streamed row(s) noted ... 0 refused, 5 checked ... 3 with no copy ... 4 carry coefficients and 4 carry masked channels` | 両タグが登録済み（拒否 0） |
+| 133–134 | 帰化前 pass 1: `swap 5 delta / 10305 whole for 21136 of 21115 MiB: no_line 10305 ... landing 32 MiB fold_unmatched 0` / `fold: 5 of 10310 ... 5 new` | **完全一致**（`delta == folded`、`no_line == no_entry`）で、初回載せ 32 MiB を同 line に計上 |
+| 156–158 | 帰化 4 席の `done:` 直後の pass 2: `swap 8 delta / 10302 whole for 21120 of 21115 MiB: no_line 10301 no_payload 0 not_smaller 1 ... landing 23 MiB fold_unmatched 0` / `fold: 7 of 10310 ... 1 new ... no_entry 10303 ... not_worth 0: 4 low-rank plus 3 masked` | **`swap 8` ≠ `fold 7`**、`no_line 10301` ≠ `no_entry 10303`、`travels 21120 > plain 21115` |
+| 160 以降 | `0 streamed 0 MiB ... landing 0 MiB fold_unmatched 0` | pass ローカルリセットは無傷（3b-2 の効き確認） |
+
+### 12.2 真因 1: 2 人の書き手が同じ pass を別々に答えていた
+
+席に着いた器官は **着いた tag そのまま**差分台帳へ 1 行書く（`engine.cu:2712` の `note_delta`）。一方 fold 台帳へは fold が係数または channel mask を运べる行しか入らない（`engine.cu:2740` 以降は `LOWRANK_DELTA` を送り、`src_tag_ok()` は `BITPLANE_SLICE` を 3b′ まで明示拒否）。結果として pass 2 では
+
+- swap 台帳: 器官 4 席ぶんの差分 line（`LOWRANK` 2 + 濃い `ACTIVE` 1 + `BITPLANE` 1）。うち `BITPLANE` は `payload >= row` で `payload_not_smaller` の Whole、残り 3 行は `BasePlusDelta` に解ける → pass 1 の 5 行と合わせて **8 delta**。
+- fold 台帳: 同じ境界で増えたのは畳めた 2 行だけ → **7 folded**。
+
+`plan_swap()` は swap 台帳だけ見ていたので、畳まれていない 1 行を「割引済み」と数え、`travels` は実在しない 2 MiB を差し引いた。`fold_unmatched` は「畳んだのに whole で運んだ」方向しか見ておらず、しかも計画の後で別ループ読んでいたため、この逆方向（差分 line があるのに畳んでいない）を捕まえられなかった。
+
+### 12.3 修正: `plan_swap()` に pass の畳みマスクを渡す（`l2_pf.cu:1697-1712` / `l2_evac_book.hpp:596-651`）
+
+- `plan_swap()` の末尾引数に `const unsigned char* fold_ok`（`rows[]`と同順・1 行 1 バイト）を追加。既定 `nullptr` は Step 2c 側の従来の答えで、**fold が OFF のときは 1 バイトも挙動が変わらない**。
+- `l2_pf.cu` は `s.fold_on` のときだけ、`fold_plan()` が埋めた `s.fold_res` からマスクを作る。`fold_res` は slot piece と read-ahead が同じ pass で読む表そのものなので、**会計と実配送が同じ真実源を見る**。
+- `offered == BasePlusDelta` なのにマスクが 0 の行は `Whole` へ落ち、理由として新種 **`Why::FoldUnpicked`（印字 `fold_declined`）** を計上する。`whole = no_line + no_payload + payload_not_smaller + base_unnamed + base_not_held + base_mismatch + fold_declined` が常に成立し、pass 2 なら `10301 + 1 + 1 = 10303 = fold の no_entry` になる。
+- 自己照合は `plan_swap()` の中（= 決定が起こる場所）で**双方向**行う。`fold_unmatched` は「実際に取った決定」とマスクの矛盾だけを数える（`mask 1 なのに Whole` / `delta で運んだのに mask 0`）。veto は正当な返事なので `fold_veto` 側に落ち、`fold_unmatched` は 0 のまま = バグ専用のカウンタでいられる。
+- 印字は swap 行の末尾に `fold_declined %d` を追加しただけ（追加字段。既存 17 字段の順序は不変）。`SwapPass` には `carry_fold_veto` を追加（`pf_pass_stats.hpp:41`）。
+
+### 12.4 真因 2: 測るべき定常 pass が存在しなかった
+
+pass 2（長文 1 本目）は帰化が足した 2 行分の初回載せ `bases 5 MiB + vectors 19 MiB = landing 23 MiB` を運ぶ**過渡 pass**で、`travels 21120 > plain 21115` はこの pass では正しい答えだった。実行ログには以降 `0 streamed` の短文 pass しか続かず、**`new 0 / landing 0` の定常 pass が 1 本も無かった**。
+
+ランナー（`logs/tmp/gatec_step1/run_gatec_step1.sh` Run 8a / 8b）は `naturalize done` の後、キャッシュ非ヒットの決定性長文を **2 本**投げる。
+
+- `long_run <tag>`（`long1`）= 過渡 pass。landing が乗ることを `s3b_landing` が実測で確認する。
+- `long_run <tag>2 "$PORT" 2`（`long2`）= **定常 pass**。`long_req_write` の `PHASE` で本文の先頭に 1 文足すだけ（トークン数はほぼ同一・8a/8b で同一文字列）なので、プロンプト再利用で `0 streamed` にならない。
+- `fold_swap_ledger` は最後に `streamed > 0` だった pass を定常として `landing`（swap 字段 16）と `new`（fold 字段 5）まで返し、`s3b_steady_calm` が `new == 0 && landing == 0` を検査する（満たさないが削減が実在なら WARN、`travels >= plain` なら FAIL）。位相比較（`prompt_ms` / `det_sanity` / `det_soft_cmp`）も long2 同士になった。
+
+### 12.5 期待値（実ログから逆算した byte 会計）
+
+| pass | 畳んだ行数 | `landing` | 期待 `travels - plain` |
+|---|---|---|---|
+| pass 1（warm） | 5 | 32 MiB | `21115 - (21136-32) = -11 MiB` の割引 − 32 MiB の載せ = **+21 MiB**（過渡） |
+| pass 2（long1） | 7 | 23 MiB | `21115 - (21120-23) = -18 MiB` の割引 − 23 MiB = **+5 MiB**（過渡） |
+| long2（定常） | 7 | 0 MiB | **`travels = plain - 18 MiB`（約 21097 of 21115 MiB / 0.085%）** |
+
+畳んだ行 1 行あたりの payload 割引は low-rank rank-1 で約 2.2 MiB、masked（1/64）で 0.15 MiB 弱。基底と basis は 1 回だけ載せれば以降 0 なので、定常の削減は行数に比例する（`3b′` で `BITPLANE_SLICE` が加われれば 8 行ぶんへ増える）。
+
+### 12.6 検証台帳（3b-3）
+
+| ゲート | 実測 | 根拠 |
+|---|---|---|
+| Gate A C++ | `cpp_tests=42 pass=41 fail=1 build_diag_total=0`（`card_check_test` は GPU 要りの既知 fail） | `logs/tmp/s3f_gateA_cpp.txt` |
+| Gate A 追加検査 | `l2_swap_plan_test` の 10d: マスクありで `delta == folded`・`fold_veto == 1`・`fold_unmatched == 0`、双方向の矛盾検知、マスク無しは従来の答え、定常 pass で `landing 0` かつ `travels < plain`（1 行ぶんの差分Exactly） | `engine/src/split/tools/l2_swap_plan_test.cpp` の 10d |
+| Gate A Python | 9スイート 302 tests rc=0 | `logs/tmp/s3f_gateA_py.txt` |
+| Gate B | `build_rc=0` / 警告 0 / 新規警告 0。`cuobjdump --dump-resource-usage -arch sm_75` を `logs/tmp/s2b3_res.txt`（7,516 行）と比較して **既存 3,539 シンボルの REG/STACK/SHARED/LOCAL 差分 0 行**、追加は `k_delta_apply` / `k_delta_apply_chan` の 2 件のみ（`REG:63 STACK:56` / `REG:64 STACK:0`、SHARED 520・LOCAL 0）。ELF は `sm_75 34 / sm_120 35 / sm_120a 1` | `logs/tmp/s3g_gateB.txt` / `s3g_syms_gone.txt`（0 行） |
+| ビルド MD5 | `f2f1d7f01696db2f7e40c3bce18b0c47`（`build_sm75/src/split/strata-split-2`）。出荷 `engine/strata-split-2-sm75` は `6c8f612c3a638e9d2a78ba11ceab5890` のまま不変 | 同上 |
+| ランナー検査 | `bash -n` OK / `--step3b --dry-run` = `PASS 27 / WARN 0 / FAIL 0` / `mock/mock_check.sh` = RC 0（30 関数実呼び・未定義変数 0・判定向き 92 件一致） | `logs/tmp/s3h_dryrun.txt` / mock サマリ |
