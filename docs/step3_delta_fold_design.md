@@ -965,3 +965,141 @@ pass 2（長文 1 本目）は帰化が足した 2 行分の初回載せ `bases 
 | Gate B | `build_rc=0` / 警告 0 / 新規警告 0。`cuobjdump --dump-resource-usage -arch sm_75` を `logs/tmp/s2b3_res.txt`（7,516 行）と比較して **既存 3,539 シンボルの REG/STACK/SHARED/LOCAL 差分 0 行**、追加は `k_delta_apply` / `k_delta_apply_chan` の 2 件のみ（`REG:63 STACK:56` / `REG:64 STACK:0`、SHARED 520・LOCAL 0）。ELF は `sm_75 34 / sm_120 35 / sm_120a 1` | `logs/tmp/s3g_gateB.txt` / `s3g_syms_gone.txt`（0 行） |
 | ビルド MD5 | `f2f1d7f01696db2f7e40c3bce18b0c47`（`build_sm75/src/split/strata-split-2`）。出荷 `engine/strata-split-2-sm75` は `6c8f612c3a638e9d2a78ba11ceab5890` のまま不変 | 同上 |
 | ランナー検査 | `bash -n` OK / `--step3b --dry-run` = `PASS 27 / WARN 0 / FAIL 0` / `mock/mock_check.sh` = RC 0（30 関数実呼び・未定義変数 0・判定向き 92 件一致） | `logs/tmp/s3h_dryrun.txt` / mock サマリ |
+
+---
+
+## 13. Step 3b′: ビットプレーンへ単位を与えて 3 タグをそろえる（もう 1 列、印字の話も）
+
+### 13.1 ① `l2pf: pass` に無かった 1 列（`logs/tmp/gatec_step1/run/20261222-164200` の唯一の FAIL）
+
+実ログではエンジン実動作は全 8 pass で一致していた。Pass 2 と Pass 4 の
+`no_line 10301 + not_smaller 1 + 畳み辞退 1 = whole 10303 == no_entry 10303` は正しく、
+違っていたのは **印字だけ** だった。
+
+| 見た場所 | 実ログが実際に答えていたこと | ランナーの期待 | 事故の形 |
+|---|---|---|---|
+| `l2pf: pass` 行 | `fold_declined` が印字されていない（`pf_pass_stats.hpp` の `carry_fold_veto` は立っていた） | `fold_swap_ledger` は 18 字段を読む | 1 列ずつ左へズレ、fold 行の `not_worth` が `fold_declined 合計` の座に座った |
+
+直前の 3b-3 が `plan_swap()` へ渡した pass の畳みマスク（`l2_pf.cu:1697-1712`）は辞退件数を
+`carry_fold_veto` として数え始めていたのに、`l2_pf.cu:1944` の printf がその 1 本を渡していなかった。
+「印字を正として直す」ならパーサを 17 字段へ戻すことになるが、辞退は実在する会計なので **印字側へ足す** 方を選んだ。
+
+- `l2_pf.cu:1944`: swap 句の末尾を `... base_mismatch %d landing %zu MiB fold_unmatched %d fold_declined %d)` へ（18 字段）
+- `l2_pf.cu:1958-1960`: fold 行の末尾を `...: %d low-rank plus %d masked and %d bit-plane differences` へ（21 字段）。
+  3 つの加算は 3 つの独立 kernel が応えるので、「どの kernel が何歩動か走ったか」を 1 行で答えさせる列でもある。
+
+**ログの無い mock でも列ズレを落とす**。`--dry-run` では実印字を見ないため、パーサだけ先へ進む変更は
+そのまま通ってしまう。`logs/tmp/gatec_step1/mock/printf_shape_check.py` は `l2_pf.cu` / `engine.cu` の
+printf 書式リテラルを（隣接連結した形で）拾い、`fold_swap_ledger` / `foldsrc_counts` が末尾まで読む必須句
+（anchor: `fold_unmatched %d fold_declined %d)` / `low-rank plus %d masked and %d bit-plane differences` /
+`carry coefficients, %d carry masked channels and %d carry bit planes)`）を含む書式にだけサンプル行を
+完全一致させる。`mock_check.sh` の `shape_print`（6 サンプル）がそれで、逆方向 — 印字から列が落ちた形 — を
+`col_swap_old17`（18 → 17 列に縮む）と `col_fold_old0`（fold 行が 0 本になる）として検査する。
+
+### 13.2 ② `BITPLANE_SLICE` には単位がなかった（3a で 3b′ へ回した論点）
+
+2b の復号器は「set bit = 2^plane」という規約で重みへ戻していた（`src/delta_decode.hpp:136` の注記と
+`bitplane_apply_row()`）。これは整数 split をそのまま slice した場合の規約で、重み 1e-2 台の行を unit 1 で
+切った差分は量子 1 未満なので **0 に丸まる**。つまり unit 1 のまま方式 C で足すと、asset が一度も意味し
+なかった数を出力へ足すことになる。3b′ はその単位を銀行の index の中へ書く、というだけの話である。
+
+### 13.3 `.idx` の後方互換拡張（`scale` / `unit`）
+
+| 項目 | 実装 | 規則 |
+|---|---|---|
+| 2 つの小数 | `src/bank128.hpp:690-691` の `delta.scale` / `delta.unit`（文字列） | どちらも**任意**。無い日は 2b の規約（scale 1 / unit 2^plane）で、Step 1 / Step 2 の `.idx`・manifest・`bank128` テスト・`naturalize` は 1 バイトも変わらない |
+| 綴り | `bank128.hpp:603 j_float()`（`snprintf("%.9g")`） | index は cat して diff する文書で、crc は**本文テキスト**を見る。なので綴りは `j_float()` が書く形と同一でなければならない（`bank128.hpp:612 float_of_canonical_text()` が検査）。`2^-20` は `9.53674316e-07`（`9.5367432e-07` ではない） |
+| 片方だけ | `bank128.hpp:897-908` | 「unit の無い scale」は単位を失った半分の数なので、推測せず拒否 |
+| 値域 | 同上 | scale が 0・負・非有限は拒否（割る数が 0 の split は無い）、unit が 0・非有限も拒否（set bit が何も足さない平面は畳まない） |
+| 相互整合 | `bank128.hpp:925-938` | `unit == scale × 2^plane`（plane 31 は符号）でなければならない。手編集された index はここで落ちる |
+| RAW 銀行 | `bank128.hpp:748 / :938` | 量子化された float をそのまま載せる RAW 銀行に scale は付けない（付けたら事故の元なので書く側も読む側も拒否） |
+| 書き手 | `src/bank_split.hpp` の `encode-delta` | `BITPLANE_SLICE` のときだけ `"scale"` を plan へ載せる。`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` に scale は出ない |
+
+fold 側の答えは「単位が言えていない plane は畳まない」である。bank を開いた境界で
+`idx.delta.unit.empty()` を見て理由を 1 行言い、その行は従来どおり全行で運ぶ
+（streamed 台帳は `src/engine.cu:2046`、帰化席は `src/engine.cu:2785`）。旧資産は無傷で、
+`k_delta_apply_plane` は一度も走らない。
+
+### 13.4 方式 C の算術（`src/delta_apply.hpp`）
+
+- `DeltaPlaneTab{bits, unit, chans, ok}` — 1 set bit が足す値は `unit` だけ。`scale` は unit を決めるための数で、
+  加算そのものには出てこない。bank 共有の meta row（basis / mask）を持たない唯一のタグなので、行の payload
+  自体がテーブルである。
+- `da_bit()` は `delta_decode.hpp:75 chan_get` と同じ bit 規約（byte `c/8` の bit `c%8`）を cubin 側で言い直した
+  もの（host-only header を cubin が引きずらないため）。
+- 幅の門は band の列ではなく **channel** である（`da_plane_wv_tile()` で `row_base + c < t.chans`）。自分の行より
+  狭い row 用に切られた plane の残り byte が、行ったことのない channel の値として足されるのを防ぐ。
+  2026-12-22 の実ログで channel `1642592` を非有限へしたのと同じ種類の「行をまたいだ読み」を、カーネル側で
+  構造的に不允许にしている。
+- `da_plane_row_token()`（fp32）は `k_delta_apply_plane` と**同じ tile / lane / fold** を歩く。テストが 2 つの別々の
+  和を突き合わせることにならないためだ。`da_plane_row_token_f64()`（fp64）が RMSE / cos の基準側。
+
+### 13.5 新規独立カーネル `k_delta_apply_plane`
+
+- `src/delta_apply.cu:133`（本体）/ `:189`（`delta_apply_plane_launch()`）。純 FMA、Tensor Core 非依存、
+  `x / bits / unit / out` をポインタで受けるステートレス ABI（将来のセッション別差分・`sm_70`・UMA・HIP に
+  そのまま使える形）。非有限の `x` は `out` へ書かない（`bad` mark 側へ逃がす）。
+- 配線は既存 stream `s.s5` のみ。`l2_pf.cu:2253`（`s.gu` / swiglu 前）と `l2_pf.cu:2258`（`s.part` / reduce 前）で、
+  どちらも `s.fold_on && s.fold_plane_ln[l]` の門の中。**新規 CUDA stream 0・新規 event 0・CUDA Graph 非破壊**。
+- 追加した device メモリは `DeltaPlaneTab` の `NL * NEXP` 個だけ（`l2_pf.cu` の fold 確保ブロック内、
+  `FNX_PF_DELTA_FOLD=0` ではこのブロック自体に入らないので確保 0）。新規 pinned 0・mlock 増 0。
+- Gate B（改訂基準）で既存 3,539 シンボルは 1 行も動かない。追加は `k_delta_apply` / `k_delta_apply_chan` /
+  `k_delta_apply_plane` の 3 件だけで、`LOCAL:0`（スピル無し）を保つ。
+
+### 13.6 台帳入口・fail-closed・会計
+
+- `src/delta_fold.hpp:838 src_tag_ok()` が 3 タグすべて受理する（3b-1 が LOWRANK、3b-2 が ACTIVE、3b′ が
+  BITPLANE）。plane の畳める／畳めないは tag では答えられないので、bank を開いた場所
+  （`src/engine.cu:2041-2060`）で決める。`parse_src_line()` の白名单は unchanged（未知 key は即拒否）。
+- `note_plane_row()`（`src/delta_fold.hpp:742`）が拒否する理由の一覧（すべて全行転送へフォールバックし、
+  理由カウンタへ計上される）:
+  | 条件 | 言い分 |
+  |---|---|
+  | bits が無い / digest が 16 hex でない | `a row was noted without its plane bits or without the 16 hex characters of a base digest` |
+  | `plane_index` が 0..31 の外 | `plane N is outside the 0 to 31 an integer split has` |
+  | bits 長が行幅と合わない | `... bytes of plane bits were offered for N channels ...: a plane cut for another width is another row's plane` |
+  | `unit` が 0・非有限 | `this plane's unit is ...` |
+  | 到達値 `|unit| x chans >= 1e30` | `the plane was cut at too large a scale`（float が載せられない範囲） |
+  | `base_digest` が基底行表の値と違う | 基底解決の拒否（3b-1 と同じ門） |
+- payload が全行より減らない plane は `Why::NotWorth` で辞退する（`entry_payload_bytes()`
+  `src/delta_fold.hpp:823` が `delta_row_bytes(TagBitplaneSlice, ...)` を答える）。basis 枠
+  （`FNX_PF_DELTA_FOLD_RANK` 上限 8 / `FNX_PF_DELTA_FOLD_MIB` 上限 256 clamp）超過は `Why::BasisOverCap`。
+- 会計は 3b-3 のまま：`plan_swap()` は同じ pass の `fold_plan()` が畳んだ行だけを `delta` にする。plane が
+  加わっても `swap delta == folded` は壊れない（`l2_swap_plan_test` の 10d が検査）。
+
+### 13.7 3 タグがそろった状態と期待削減（実 asset の実数）
+
+expert 行は 4,915,200 通道 / 量子化後 2,662,400 B（`plans/geometry.json` の `row_wide_bytes`）。
+
+| タグ | 1 行が運ぶ payload | 1 行 1 pass あたり削減 | Run 8b 台帳での行数 |
+|---|---|---|---|
+| `LOWRANK_DELTA`（rank 1・payload 8 B） | 係数 8 B（basis は bank 共有で初回 landing） | **2.540 MiB** | 3 行（504 / 506 / 510） |
+| `ACTIVE_CHAN_DELTA`（薄い 1/64・active 76,800） | 307,200 B | **2.246 MiB** | 3 行（505 / 507 / 511） |
+| `BITPLANE_SLICE`（1 平面 = chans bit） | 614,400 B | **1.953 MiB** | 1 行（509） |
+| `ACTIVE_CHAN_DELTA`（濃い 1/7・active 702,172） | 2,808,688 B（行より 146,288 B 大きい） | 畳まない（`not_worth`） | 1 行（508） |
+
+定常 pass（`new 0` / `landing 0 MiB`）での期待は **約 16.3 MiB / streamed pass**（`travels = plain - 16.3 MiB`）、
+`folded 7 / not_worth 1`、タグ内訳は `low-rank 3 / masked 3 / bit-plane 1`。初回 pass には基底 7 行ぶん・basis・
+mask・plane bits の初載せ（landing）が同じ pass に課金されるので、過渡 pass が `plain` を上回るのは仕様
+（3b-3 の long1 / long2 2 本で測る）。
+
+### 13.8 3b′ で解消する境界
+
+- 11.7 の「`BITPLANE_SLICE` は畳まない」はここで解消する。畳まない残りはいない（`BITPLANE_SLICE` の
+  旧 index ＝ unit の無い銀行と、濃い ACTIVE の `not_worth` だけ）。
+- 3c（カード側 fold）へ残る論点は 3b′ では変わらない: ここで増えたのは **host 側台帳と独立 kernel** までで、
+  stream slot を埋める copy は従来どおり host が握っている。
+
+### 13.9 検証台帳（3b′）
+
+| ゲート | 実測 | 根拠 |
+|---|---|---|
+| Gate A C++ | `cpp_tests=42 pass=41 fail=1 build_diag_total=0`（`card_check_test` は GPU 要りの既知 fail） | `logs/tmp/s3f_gateA_cpp.txt` |
+| Gate A 追加検査（index） | `bank128_delta_test: ok (0 failures)`。`scale` 付き plan の受理・綴りは `j_float()` の canonical 形のみ（`0.06250` は拒否）・crc が本文テキストで生きること・fold 後整数 = 差分 / 量子 の一致、`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` への scale 混入拒否、index 側の契約拒否 10 件（片方だけ / 非 canonical / nan / 量子 0 / unit 0 / `unit != scale x plane` / RAW への scale） | `engine/src/split/tools/bank128_delta_test.cpp` |
+| Gate A 追加検査（fold） | `delta_fold_parity: 400 checks, 0 failures`。plane の fp32 = カーネルと同じ tile / lane / fold、fp64 oracle（= `delta_decode` の規約）との RMSE / cos、同一台帳 2 回で同一値、f16 行、行窓の locality（行 probe をまたいでも値が移らない）、自分の行より狭い plane の width 門、拒否（幅不一致 / bits 無し / plane -1・32 / unit 0・NaN・inf / 到達値 over / 32 桁 digest / unnamed base / 台帳外）、拒否後も行は無傷、3 タグ混在 src と `GGUF_ROW` / `RAW` / `SAFETENSORS_TENSOR` の tag 拒否、`not_worth` の plane、`forget_row` の隔離、pass 統計の 3 タグ列 | `engine/src/split/tools/delta_fold_parity_test.cpp` |
+| Gate A 追加検査（会計） | `l2_swap_plan_test: ok (0 failures)`（3b-3 の 10d: 同じ pass の畳みと `swap delta` の一致、双方向 `fold_unmatched`） | `engine/src/split/tools/l2_swap_plan_test.cpp` |
+| Gate A Python | 9 スイート 302 tests、`rc=0` x 9（1 スイートに skip 1 件）、suites_failed=0 | `logs/tmp/s3f_py_all.log` / `s3f_gateA_py.txt` |
+| Gate B | `build_rc=0` / 警告 0 / 新規警告 0。`cuobjdump --dump-resource-usage -arch sm_75` を `logs/tmp/s2b3_res.txt`（7,516 行）と比較して差分は**追加 17 行・削除 0 行**、既存 3,539 シンボルの REG/STACK/SHARED/LOCAL 差分 0 行。追加は `k_delta_apply` / `k_delta_apply_chan` / `k_delta_apply_plane` の 3 件だけ（`REG:63 STACK:56 SHARED:520 LOCAL:0` x1、`REG:64 STACK:0 SHARED:520 LOCAL:0` x2）。ELF は `sm_75 34 / sm_120 35 / sm_120a 1` | `logs/tmp/s3i_gateB.txt` / `s3i_res_diff.txt` |
+| ビルド MD5 | `7eb606540e4b51cf0e62c7dc9229582f`（`build_sm75/src/split/strata-split-2`）。出荷 `engine/strata-split-2-sm75` は `6c8f612c3a638e9d2a78ba11ceab5890` のまま不変 | 同上 |
+| ランナー検査 | `bash -n` OK / `--step3b --dry-run` = `PASS 27 / WARN 0 / FAIL 0` / `mock/mock_check.sh` = RC 0（30 関数実呼び・未定義変数 0・判定向き 98 件一致。うち 6 件が 13.1 の印字形状と列数検査） | `logs/tmp/s3ip/dry3b_final.txt` / mock サマリ |
+| アセット側（repo 外） | `make_step2_assets.py` は `BITPLANE_SLICE` の plan へ `scale=9.53674316e-07`（`2^-20` の canonical 綴り）を出し、差分値を `1.0 + scale`（量子 1 未満なので plane 0 の bit が実際に立つ位置）へ、`gatec-s2-plane-0000` を fold 台帳の cycle へ追加。`check_inputs.py` も同じ契約をミラー。旧 `bank_split` CLI は `scale` キーを拒否するので、3b′ の CLI へ更新した | `logs/tmp/gatec_step1/make_step2_assets.py:45,122,146,193,200` / `check_inputs.py` |

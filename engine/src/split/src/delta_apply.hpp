@@ -94,6 +94,24 @@ struct DeltaChanTab {
     int ok = 0;
 };
 
+// Step 3b': the third difference tag, and the one that carries no numbers of its own. A BITPLANE_SLICE row is a
+// bit per channel of an integer split -- the same bit convention delta_decode.hpp:75 chan_get reads and its
+// bitplane_apply_row moves -- and the decoder answers such a row by writing the plane back into a whole row.
+// Method C again writes no row: the set channels of this band's slice contribute one number each, and that number
+// is the plane's *unit*, which is the only arithmetic a bit knows (src/bank128.hpp's delta record carries it,
+// beside the scale it was derived from; bank128.hpp's check() has already made the two agree).
+//
+// `unit` is a float rather than a scale and a plane index, because that is the one figure this arithmetic needs:
+// the tile's weights are unit-or-zero, so a plane's difference is a mask and not a product. A separate table and a
+// separate kernel, for the same reason as the masked half above -- the 3,539 symbols Gate B watches keep the code
+// they were compiled with (docs/step3_delta_fold_design.md 0.2, revised).
+struct DeltaPlaneTab {
+    const unsigned char* bits = nullptr;   // one bit per wide channel of the row: the bank's payload row
+    float unit = 0.f;                      // what one set bit adds, in the row's own weight units
+    long long chans = 0;                   // the width the bits were cut over, so a pad bit is never read
+    int ok = 0;
+};
+
 // Where one band's elements are. Two bands exist for one expert on one card, and each is one GEMM's output:
 //   gate|up  rows_out = gu_e.n_out, split_at = the card's slice, one row of gu_n_in input values each
 //   down     rows_out = down_e.n_out, split_at = rows_out (the up branch is never taken), ffn values each
@@ -238,6 +256,28 @@ DA_FN float da_chan_lane_acc(const DeltaChanTab& t, const DeltaBand& b, long lon
 // multiplied rather than skipped - fmaf(0, v, acc) is exactly acc for a finite v - but a column past the band's
 // width is not read at all: the last tile of a band whose width is not a multiple of 512 would otherwise multiply
 // whatever bytes happened to sit behind the activation, and on a half row those bytes can be a NaN no delta caused.
+// The plane half's tile: this lane's DA_PER_LANE channels of this band's row, each its plane's unit or nothing.
+// The bit convention is delta_decode.hpp's (byte c/8 at bit c%8), said again here as da_bit() because this header is
+// compiled into a cubin and must not drag a host-only header with a std::vector in it along with it.
+DA_FN bool da_bit(const unsigned char* bits, long long c) {
+    return ((bits[c >> 3] >> (c & 7)) & 1u) != 0;
+}
+
+DA_FN void da_plane_wv_tile(const DeltaBand& b, const DeltaPlaneTab& t, long long r, long long col0,
+                            float wv[DA_PER_LANE]) {
+    const long long row_base = da_wide(b, r, 0);
+    for (int u = 0; u < DA_PER_LANE; ++u) {
+        const long long c = col0 + (long long) u * DA_LANES;
+        // Past the band's width there is no activation to multiply, so the value is never used -- and past the row's
+        // own width sits a pad bit nobody agreed to, so it reads as nothing instead of as somebody's left over byte.
+        // The width limit belongs to the *channel* the bit stands for, not to the band's column: a plane cut over a
+        // narrower row than this band reads would otherwise have its last bytes attributed to channels that were
+        // never part of the row it was learned on.
+        const long long chan = row_base + c;
+        wv[u] = (c < b.ncols && chan < t.chans && da_bit(t.bits, chan)) ? t.unit : 0.f;
+    }
+}
+
 DA_FN float da_lane_acc(const DeltaBand& b, long long token_row, long long col0, const float wv[DA_PER_LANE]) {
     float acc = 0.f;
     for (int u = 0; u < DA_PER_LANE; ++u) {
@@ -319,6 +359,42 @@ inline double da_chan_row_token_f64(const DeltaChanTab& t, const DeltaBand& b, l
     return total;
 }
 
+// ... and the same two answers for the plane half. The fp32 one walks the same tiles, lanes and fold as
+// k_delta_apply_plane, so a test comparing them compares one sum twice rather than two sums that happen to agree;
+// the fp64 one is the oracle the RMSE / cosine figures are measured against, as it is for the other two halves.
+inline float da_plane_row_token(const DeltaPlaneTab& t, const DeltaBand& b, long long r, long long token_row) {
+    float total = 0.f;
+    if (!t.ok || !t.bits) return total;
+    for (long long t0 = 0; t0 < b.ncols; t0 += DA_TILE) {
+        float part[DA_LANES];
+        for (int lane = 0; lane < DA_LANES; ++lane) {
+            const long long col0 = t0 + (long long) lane;
+            if (col0 >= b.ncols) {
+                part[lane] = 0.f;
+                continue;
+            }
+            float wv[DA_PER_LANE];
+            da_plane_wv_tile(b, t, r, col0, wv);
+            part[lane] = da_lane_acc(b, token_row, col0, wv);
+        }
+        da_fold_rows(part);
+        total += part[0];
+    }
+    return total;
+}
+
+inline double da_plane_row_token_f64(const DeltaPlaneTab& t, const DeltaBand& b, long long r, long long token_row) {
+    double total = 0.0;
+    if (!t.ok || !t.bits) return total;
+    const long long row_base = da_wide(b, r, 0);
+    for (long long c = 0; c < b.ncols; ++c) {
+        const long long chan = row_base + c;
+        if (chan >= t.chans || !da_bit(t.bits, chan)) continue;
+        total += (double) t.unit * (double) da_xval(b, token_row, c);
+    }
+    return total;
+}
+
 // Launch one band's addition onto the output the band's GEMM wrote. Declared here and defined in
 // src/delta_apply.cu, which is the only place a kernel of Step 3a lives: a separate translation unit is what keeps
 // this out of the register budget of the decode and prefill kernels a Gate B diff is watching (design 6).
@@ -335,6 +411,12 @@ void delta_apply_launch(const DeltaBand& band, const DeltaTab* tabs, const BigJo
 // other one, so neither of them can move a register in the kernels Gate B is watching.
 void delta_apply_chan_launch(const DeltaBand& band, const DeltaChanTab* tabs, const BigJob* jobs, const int* njobs,
                              int njobs_cap, unsigned char* bad, void* st);
+
+// The plane half's launch (Step 3b'), on the same rule as the other two: the caller's stream, its job table, its
+// mark array, and a kernel that takes x / bits / unit / out by pointer and knows nothing about a pass. Defined in
+// src/delta_apply.cu beside them, so none of the three can move a register in a kernel Gate B is watching.
+void delta_apply_plane_launch(const DeltaBand& band, const DeltaPlaneTab* tabs, const BigJob* jobs, const int* njobs,
+                              int njobs_cap, unsigned char* bad, void* st);
 
 
 }  // namespace fnx

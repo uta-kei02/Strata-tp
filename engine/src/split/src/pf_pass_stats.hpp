@@ -54,9 +54,10 @@ struct SwapPass {
 struct FoldPass {
     int fold_delta = 0, fold_whole = 0, fold_marked = 0, fold_basis_up = 0;
     // Step 3b-2: of the rows this pass folded, how many came as coefficients (LOWRANK_DELTA) and how many as
-    // masked channels (ACTIVE_CHAN_DELTA). Two kernels answer those, and a pass that folded only one kind should
-    // not be read as if both are working -- the log line says the split rather than leaving it to a guess.
-    int fold_lr = 0, fold_ch = 0;
+    // masked channels (ACTIVE_CHAN_DELTA) and how many as one plane of an integer split (BITPLANE_SLICE, 3b').
+    // Three kernels answer those, and a pass that folded one kind should not be read as if all three are working
+    // -- the log line says the split rather than leaving it to a guess.
+    int fold_lr = 0, fold_ch = 0, fold_pl = 0;
     std::size_t fold_base_bytes = 0;   // what the bases cost this pass, the first time only
     int fold_why[16] = {};
 };

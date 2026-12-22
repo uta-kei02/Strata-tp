@@ -45,9 +45,18 @@
 //      float delta_decode.hpp's active_chan_compose_row would have multiplied -- to the bit, in fp64.  The refusals
 //      are here too: a mask cut for another width, a list naming nothing, padding bits past the row's width, a
 //      count that is not the mask's, a value that is not a number, and a reach a float cannot add onto a weight.
-//  15. a ledger of both addable tags at once -- a LOWRANK_DELTA row and an ACTIVE_CHAN_DELTA row beside each other,
-//      each carrying the payload width its own tag means, and a BITPLANE_SLICE still refused with the step that will
-//      fold it.  (src_tag_ok is the one place that answers which tags a streamed row may be answered with.)
+//  5c. the plane (Step 3b') -- a BITPLANE_SLICE added onto the GEMM's answer instead of composed into a row.  A bit
+//      of an integer split has no value until its index names one (src/bank128.hpp's delta record, read back by
+//      delta_decode.hpp's plane_unit_of_index), so the tab this half reads is a bit list plus one number: the unit.
+//      Proven here: every set bit lands at the answer of its own row and no other row's, the answer is the one
+//      delta_decode.hpp would have multiplied had it built the whole row first (to the bit, in fp64), a slice cut
+//      over a narrower row than the band reads adds nothing past that row's last channel, and a plane with no bits
+//      set writes nothing at all.  The refusals are here too: a bit width cut for another row, a plane outside the
+//      32 an integer has, a unit of zero or of not-a-number, a reach a float cannot add onto a weight.
+//  15. a ledger of all three addable tags at once -- a LOWRANK_DELTA row, an ACTIVE_CHAN_DELTA row and a
+//      BITPLANE_SLICE row beside each other, each carrying the payload width its own tag means, a dense mask refused
+//      because folding it would ship more than streaming it, and a whole-row tag refused because a difference is the
+//      only thing a streamed row may be answered with.  (src_tag_ok is the one place that answers which tags.)
 //  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
 //      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
@@ -79,6 +88,7 @@ namespace nat = fnx::nat;
 using fnx::DeltaBand;
 using fnx::DeltaTab;
 using fnx::DeltaChanTab;
+using fnx::DeltaPlaneTab;
 
 namespace ddec = fnx::delta;
 
@@ -562,6 +572,186 @@ static void chan_add_check(const Shape& sh, int which, int card, std::size_t ste
     check(window_exact, std::string(tag) + ": a row adds its own masked channels and no other row's");
 }
 
+// ------------------------------------------------------------------ 5c. the plane, added onto the answer
+//
+// A BITPLANE_SLICE names neither vectors nor floats: it is one bit per channel of an integer split, and the only
+// arithmetic it knows is the unit its index carries (src/bank128.hpp's delta record, which bank128.hpp:892's check
+// has already tied to the plane the record names).  Method C adds that unit onto the answer the band's GEMM wrote,
+// once per set bit this band's slice names, and three things are then provable -- the same three the masked half
+// proves, in the shape a bit list can get them wrong in:
+//   * a set bit lands at the answer of its own row and nowhere else.  A bit list makes a neighbour row's channel one
+//     index away, which is precisely how the seat path left channel 1,642,592 with no value it could hold
+//     (run/20261221-182537), so channel 1,642,592 is set in every fixture below;
+//   * the figure is the one delta_decode.hpp:520 would have multiplied had it composed the whole row first.  The
+//     oracle spells the row exactly the way that line does -- unit where the bit is set, nothing where it is not --
+//     and is dotted with the activation in fp64, so "close" is not the standard: one model must not score a folded
+//     row differently from a seated one;
+//   * the width the bits were cut over is the row's own.  A slice cut over a narrower row than the band reads has
+//     bytes that belong to no channel of this row, and those bytes must add nothing rather than somebody's left over
+//     bit.
+static void plane_add_check(const Shape& sh, int which, int card, std::size_t step, float unit, const char* tag) {
+    DeltaBand b;
+    std::string err;
+    const bool ok = which ? dfold::band_dn(sh.geo, card, b, err) : dfold::band_gu(sh.geo, card, b, err);
+    if (!ok) {
+        check(false, std::string(tag) + ": plane band refused: " + err);
+        return;
+    }
+    const std::size_t chans = sh.geo.chans;
+    std::vector<unsigned char> bits(ddec::delta_round8((chans + 7u) / 8u), 0);
+    for (std::size_t c = 0; c < chans; c += step) ddec::chan_put(bits.data(), c);
+    ddec::chan_put(bits.data(), chans - 1);
+    if (chans > 1642592u) ddec::chan_put(bits.data(), 1642592u);
+
+    DeltaPlaneTab t;
+    t.bits = bits.data();
+    t.unit = unit;
+    t.chans = (long long) chans;
+    t.ok = 1;
+    check(ddec::delta_row_bytes(fnx::bank128::TagBitplaneSlice, 0, chans, 0) == bits.size(),
+          std::string(tag) + ": a plane's payload is one bit per channel of this row, rounded to the bank's align (" +
+              std::to_string(bits.size()) + " bytes over " + std::to_string(chans) + " channels)");
+
+    // ---- 1. a plane with no bits set writes nothing at all, which is the one case a seat used to fake by writing 0
+    std::vector<unsigned char> nobits(bits.size(), 0);
+    DeltaPlaneTab z = t;
+    z.bits = nobits.data();
+
+    // ---- 2. the activation, the answer, and the two readings
+    const int tokens = 3;
+    std::vector<float> xrow((std::size_t) tokens * (std::size_t) b.ncols);
+    std::vector<unsigned short> hrow(xrow.size());
+    for (std::size_t i = 0; i < xrow.size(); ++i) {
+        const int k = (int) ((i * 41u + 7u) % 31u) - 15;   // exact in f16 (k/16), and every row different
+        xrow[i] = (float) k / 16.0f;
+        hrow[i] = h16_of(k);
+    }
+    const long long out_stride = b.rows_out;
+    std::vector<float> out((std::size_t) tokens * (std::size_t) out_stride, 0.f);
+    b.x = xrow.data();
+    b.x_f16 = 0;
+    b.x_stride = b.ncols;
+    b.x_col0 = 0;
+    b.out = out.data();
+    b.out_stride = out_stride;
+
+    bool zero_exact = true;
+    for (long long r = 0; r < b.rows_out; ++r)
+        for (int p = 0; p < tokens; ++p)
+            if (fnx::da_plane_row_token(z, b, r, p) != 0.0f) zero_exact = false;
+    check(zero_exact, std::string(tag) + ": a plane with no bit set writes nothing at all");
+
+    // The row the seat path would have built, spelled the way delta_decode.hpp spells it, then dotted in fp64.
+    std::vector<float> composed(chans, 0.f);
+    for (std::size_t c = 0; c < chans; ++c) composed[c] = ddec::chan_get(bits.data(), c) ? unit : 0.0f;
+    bool bit_exact = true;
+    double se = 0.0, ref2 = 0.0, orc2 = 0.0, dot = 0.0;
+    long long n = 0;
+    std::vector<float> refv((std::size_t) tokens * (std::size_t) out_stride);
+    for (long long r = 0; r < b.rows_out; ++r) {
+        const long long row_base = fnx::da_wide(b, r, 0);
+        for (int p = 0; p < tokens; ++p) {
+            double seated = 0.0;
+            for (long long c = 0; c < b.ncols; ++c) {
+                const long long chan = row_base + c;
+                if (chan >= (long long) chans) break;
+                seated += (double) composed[(std::size_t) chan] *
+                          (double) xrow[(std::size_t) p * (std::size_t) b.ncols + (std::size_t) c];
+            }
+            const double want64 = seated;
+            const double got64 = fnx::da_plane_row_token_f64(t, b, r, p);
+            if (got64 != want64) bit_exact = false;
+            const float got = fnx::da_plane_row_token(t, b, r, p);
+            refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r] = got;
+            const double e = (double) got - want64;
+            se += e * e;
+            ref2 += (double) got * (double) got;
+            orc2 += want64 * want64;
+            dot += (double) got * want64;
+            ++n;
+        }
+    }
+    check(bit_exact, std::string(tag) + ": added at the output, the same fp64 answer as composing the whole row");
+    const double rmse = n ? std::sqrt(se / (double) n) : 0.0;
+    const double scale = std::sqrt(orc2 / (double) n) + 1e-300;
+    const double cosv = (ref2 > 0.0 && orc2 > 0.0) ? dot / (std::sqrt(ref2) * std::sqrt(orc2)) : 0.0;
+    check(rmse / scale < 1e-4, std::string(tag) + ": the fp32 lane sum is within 1e-4 relative RMSE of it (rel=" +
+                                    std::to_string(rmse / scale) + ")");
+    check(cosv > 0.99999, std::string(tag) + ": cosine with it above 0.99999 (cos=" + std::to_string(cosv) + ")");
+
+    bool same = true;
+    for (long long r = 0; r < b.rows_out && same; ++r)
+        for (int p = 0; p < tokens; ++p)
+            if (refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r] !=
+                fnx::da_plane_row_token(t, b, r, p))
+                same = false;
+    check(same, std::string(tag) + ": asked twice, the same float every time");
+
+    b.x = hrow.data();
+    b.x_f16 = 1;
+    bool h_ok = true;
+    for (long long r = 0; r < b.rows_out && h_ok; ++r)
+        for (int p = 0; p < tokens; ++p)
+            if (refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r] !=
+                fnx::da_plane_row_token(t, b, r, p))
+                h_ok = false;
+    check(h_ok, std::string(tag) + ": an f16 row of the same values answers the same floats");
+    b.x = xrow.data();
+    b.x_f16 = 0;
+
+    // ---- 3. a row adds its own slice and no other row's.  Keep only the bits inside this row's own window of the
+    // row: the answer has to be unchanged; keep only the bits outside it and the answer has to be exactly zero.
+    // A wide band is 4.9M channels over a thousand rows, so the two probes below walk a stride of rows rather than
+    // every one: the first row, the row that carries channel 1,642,592, the last row, and a stride between them.
+    bool window_exact = true;
+    long long window_probe = 1;
+    while (window_probe * 256ll < b.rows_out) window_probe *= 2;
+    std::vector<long long> probes;
+    for (long long r = 0; r < b.rows_out; r += window_probe) probes.push_back(r);
+    probes.push_back(b.rows_out - 1);
+    for (long long r : probes) {
+        const long long row_base = fnx::da_wide(b, r, 0);
+        std::vector<unsigned char> mine(bits.size(), 0), theirs(bits.size(), 0);
+        for (long long c = row_base - (row_base % window_probe); c < row_base; c += window_probe) {
+            if (c >= 0 && c < (long long) chans && ddec::chan_get(bits.data(), (std::size_t) c))
+                ddec::chan_put(theirs.data(), (std::size_t) c);
+        }
+        for (long long c = row_base; c < row_base + b.ncols && c < (long long) chans; ++c)
+            if (ddec::chan_get(bits.data(), (std::size_t) c)) ddec::chan_put(mine.data(), (std::size_t) c);
+        for (long long c = row_base + b.ncols; c < (long long) chans; c += window_probe)
+            if (ddec::chan_get(bits.data(), (std::size_t) c)) ddec::chan_put(theirs.data(), (std::size_t) c);
+        DeltaPlaneTab mine_t = t, theirs_t = t;
+        mine_t.bits = mine.data();
+        theirs_t.bits = theirs.data();
+        for (int p = 0; p < tokens; ++p) {
+            if (fnx::da_plane_row_token(mine_t, b, r, p) !=
+                refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r])
+                window_exact = false;
+            if (fnx::da_plane_row_token(theirs_t, b, r, p) != 0.0f) window_exact = false;
+        }
+    }
+    check(window_exact, std::string(tag) + ": a row adds its own slice's bits and no other row's");
+
+    // ---- 4. the row's own width, and not the band's column count.  Narrow the row to the channels below this row's
+    // first and the row answers exactly zero while every other row keeps its answer byte for byte.
+    bool width_exact = true;
+    for (long long r : probes) {
+        const long long row_base = fnx::da_wide(b, r, 0);
+        DeltaPlaneTab cut = t;
+        cut.chans = row_base;
+        for (int p = 0; p < tokens; ++p) {
+            if (fnx::da_plane_row_token(cut, b, r, p) != 0.0f) width_exact = false;
+            for (long long other : probes) {
+                if (other >= r) continue;
+                if (fnx::da_plane_row_token(cut, b, other, p) !=
+                    refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) other])
+                    width_exact = false;
+            }
+        }
+    }
+    check(width_exact, std::string(tag) + ": a slice cut for a narrower row adds nothing to channels it never had");
+}
+
 // The mask's byte width, its padding bits and its deduplication -- the three ways a bit list is refused.
 static void chan_pad_check() {
     const long long narrow = 100;   // 100 channels: 13 bytes of mask rounded up to 16, so bits 100..127 are padding
@@ -679,6 +869,101 @@ static void chan_refuse_check() {
     check(!dfold::note_chan_row(row, narrow, 8, ci, nullptr, v.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull, 9ull,
                                 over_err),
           "and a row with no floats at all is refused rather than added as nothing: " + over_err);
+}
+
+// The way a plane is refused: a bit list cut for another width, a plane outside the 32 an integer has, a unit that
+// adds nothing or is not a number, a reach a float cannot hold, and the same base naming the other two tags have to
+// answer to.  Every one of these leaves the row noted before it standing -- a refusal that half-writes is how a
+// silent wrong weight gets a seat.
+static void plane_refuse_check() {
+    constexpr int kNL = 48, kNEXP = 512;
+    dfold::ensure_rows(kNL, kNEXP);
+    const long long narrow = 256;
+    const std::size_t nb = ddec::delta_round8(((std::size_t) narrow + 7u) / 8u);
+    std::vector<unsigned char> bits(nb, 0);
+    for (long long c = 0; c < narrow; c += 32) ddec::chan_put(bits.data(), (std::size_t) c);
+
+    std::string nerr;
+    const int row = 24561;
+    const bool wrote = dfold::note_plane_row(row, narrow, 8, bits.data(), nb, 4, 0.0625f, "5a43dd85f6b147f4", 500,
+                                             4096ull, 0x5a43dd85f6b147f4ull, 11ull, nerr);
+    dfold::Entry good;
+    (void) dfold::get_row(row, good);
+    check(wrote && good.usable && good.kind == 2 && good.plane_index == 4 && good.unit == 0.0625f &&
+              good.bits.size() == nb && good.chan < 0 && good.basis < 0 && good.n_active == 0 &&
+              good.chans == narrow && good.gen == 11ull && std::string(good.digest) == "5a43dd85f6b147f4",
+          "a plane row is noted with its own kind, its bits, its unit and its digest: " + nerr);
+
+    const unsigned long long payload =
+        ddec::delta_row_bytes(fnx::bank128::TagBitplaneSlice, 0, (std::size_t) narrow, 0);
+    check(dfold::entry_payload_bytes(good) == payload && payload == nb && payload < good.row_bytes,
+          "and what it carries in place of the row is the bit list itself: " + std::to_string(payload) +
+              " bytes against a " + std::to_string(good.row_bytes) + " byte row");
+
+    bool refused = true;
+    // 264 channels are 33 bytes of bits rounded up to 40, and 256 are 32: one width too wide is one row too many
+    if (dfold::note_plane_row(row, 264, 8, bits.data(), nb, 4, 0.0625f, "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                              11ull, nerr) || nerr.find("another row's plane") == std::string::npos) {
+        refused = false;
+        std::printf("  plane width: %s\n", nerr.c_str());
+    }
+    if (dfold::note_plane_row(row, narrow, 8, bits.data(), nb + 8, 4, 0.0625f, "5a43dd85f6b147f4", 500, 4096ull,
+                              1ull, 11ull, nerr) || nerr.find("another row's plane") == std::string::npos) {
+        refused = false;
+        std::printf("  plane bit count: %s\n", nerr.c_str());
+    }
+    if (dfold::note_plane_row(row, narrow, 8, nullptr, nb, 4, 0.0625f, "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                              11ull, nerr) || nerr.find("plane bits") == std::string::npos) {
+        refused = false;
+        std::printf("  no bits at all: %s\n", nerr.c_str());
+    }
+    for (const int bad_plane : {-1, 32}) {
+        if (dfold::note_plane_row(row, narrow, 8, bits.data(), nb, bad_plane, 0.0625f, "5a43dd85f6b147f4", 500,
+                                  4096ull, 1ull, 11ull, nerr) ||
+            nerr.find("outside the 0 to 31") == std::string::npos) {
+            refused = false;
+            std::printf("  plane %d: %s\n", bad_plane, nerr.c_str());
+        }
+    }
+    {
+        const float bad_units[] = {0.0f, std::numeric_limits<float>::quiet_NaN(),
+                                   std::numeric_limits<float>::infinity()};
+        for (const float u : bad_units) {
+            if (dfold::note_plane_row(row, narrow, 8, bits.data(), nb, 4, u, "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                                      11ull, nerr) || nerr.find("is not a difference") == std::string::npos) {
+                refused = false;
+                std::printf("  unit %g: %s\n", (double) u, nerr.c_str());
+            }
+        }
+    }
+    if (dfold::note_plane_row(row, narrow, 8, bits.data(), nb, 4, 1.0e29f, "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                              11ull, nerr) || nerr.find("too large a scale") == std::string::npos) {
+        refused = false;
+        std::printf("  unreachable plane: %s\n", nerr.c_str());
+    }
+    if (dfold::note_plane_row(row, narrow, 8, bits.data(), nb, 4, 0.0625f, "5a43dd85f6b147f45a43dd85", 500, 4096ull,
+                              1ull, 11ull, nerr) || nerr.find("16 hex characters") == std::string::npos) {
+        refused = false;
+        std::printf("  wrong digest: %s\n", nerr.c_str());
+    }
+    if (dfold::note_plane_row(row, narrow, 8, bits.data(), nb, 4, 0.0625f, "5a43dd85f6b147f4", -1, 4096ull, 1ull,
+                              11ull, nerr) || nerr.find("a base nobody can name") == std::string::npos) {
+        refused = false;
+        std::printf("  unnamed base: %s\n", nerr.c_str());
+    }
+    std::string over_err;
+    if (dfold::note_plane_row(kNL * kNEXP, narrow, 8, bits.data(), nb, 4, 0.0625f, "5a43dd85f6b147f4", 500,
+                              4096ull, 1ull, 11ull, over_err) ||
+        over_err.find("outside a ledger") == std::string::npos) {
+        refused = false;
+        std::printf("  outside the ledger: %s\n", over_err.c_str());
+    }
+    check(refused, "every mismatch a plane row can carry is refused with the words for it");
+
+    dfold::Entry after;
+    check(dfold::get_row(row, after) && after.usable && after.kind == 2 && after.unit == 0.0625f &&
+              after.plane_index == 4 && after.bits.size() == nb && after.gen == 11ull,
+          "and a refusal leaves the plane noted before it standing, not half-written");
 }
 
 // ------------------------------------------------------------------ 6 and 7. the registry
@@ -952,6 +1237,24 @@ static void stream_ledger_check() {
         check(false, "a whole fold source line refused: " + err);
     }
 
+    // Step 3b' admits the third tag at the line too.  Whether the *bank* behind the line is foldable is a different
+    // question -- a plane is bits, and bits are only worth something at an output when the index names the unit they
+    // add -- and that question is answered where the bank is open, not here (engine.cu's foldsrc note).
+    {
+        dfold::SrcRow pl;
+        std::string perr;
+        if (!dfold::parse_src_line("layer=47 expert=503 row=503 tag=BITPLANE_SLICE "
+                                   "bank=/tmp/a/gatec-s2-plane-0000.bank128 base=/tmp/a/gatec-l47-0010.bank128 "
+                                   "quant=iq4_xs digest=5a43dd85f6b147f4",
+                                   ln, kNL, kNEXP, pl, perr)) {
+            check(false, "a BITPLANE_SLICE fold source line refused: " + perr);
+        } else {
+            check(pl.tag == "BITPLANE_SLICE" && pl.layer == 47 && pl.expert == 503 && pl.row_id == 503 &&
+                      pl.digest == "5a43dd85f6b147f4",
+                  "a plane line reads back what it says, and asks nothing of the line that a bank cannot answer");
+        }
+    }
+
     struct Bad {
         const char* line;
         const char* wants;
@@ -968,7 +1271,9 @@ static void stream_ledger_check() {
         {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 digest=5A43DD85F6B147F4",
          "16 hex"},   // bank128.hpp:494 writes a digest lowercase: two spellings of one base are two names for it
         {"layer=47 expert=500 row=500 tag=NOT_A_TAG bank=a.bank128 base=b.bank128", "bank128 dictionary"},
-        {"layer=47 expert=500 row=500 tag=BITPLANE_SLICE bank=a.bank128 base=b.bank128", "Step 3b'"},
+        {"layer=47 expert=500 row=500 tag=GGUF_ROW bank=a.bank128 base=b.bank128", "difference tag"},
+        {"layer=47 expert=500 row=500 tag=RAW bank=a.bank128 base=b.bank128", "difference tag"},
+        {"layer=47 expert=500 row=500 tag=SAFETENSORS_TENSOR bank=a.bank128 base=b.bank128", "difference tag"},
         {"layer=47 expert=500 row=500 bank=a.bank128 base=b.bank128", "no format_tag"},
         {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 # a trailing word",
          "not a key=value pair"},
@@ -1069,10 +1374,10 @@ static void stream_ledger_check() {
     }
 }
 
-// ------------------------------------------------------------------ 15. one ledger, two addable tags
+// ------------------------------------------------------------------ 15. one ledger, three addable tags
 //
-// 3b-1 admitted a LOWRANK_DELTA and 3b-2 an ACTIVE_CHAN_DELTA; a BITPLANE_SLICE waits for the scale Step 3b' puts
-// into its index.  A mixed ledger asks three questions in one place, and each has exactly one answer here:
+// 3b-1 admitted a LOWRANK_DELTA, 3b-2 an ACTIVE_CHAN_DELTA, and 3b' a BITPLANE_SLICE now that its index names the
+// unit a set bit adds.  A mixed ledger asks three questions in one place, and each has exactly one answer here:
 //   * which tags a streamed row may be answered with at all (src_tag_ok, the same answer engine.cu reads off a
 //     bank's own .idx, so a line and a bank cannot claim different tags for one row);
 //   * what one row's difference weighs (entry_payload_bytes -- the number fold_plan() measures the row against
@@ -1095,9 +1400,10 @@ static void mixed_src_check() {
               "an ACTIVE_CHAN_DELTA line reads back what it says, digest and all");
     }
     check(dfold::src_tag_ok(fnx::bank128::TagLowrankDelta) && dfold::src_tag_ok(fnx::bank128::TagActiveChanDelta) &&
-              !dfold::src_tag_ok(fnx::bank128::TagBitplaneSlice) && !dfold::src_tag_ok(fnx::bank128::TagRaw) &&
-              !dfold::src_tag_ok(fnx::bank128::TagGgufRow),
-          "the tags a streamed row may be answered with are exactly the two that add themselves");
+              dfold::src_tag_ok(fnx::bank128::TagBitplaneSlice) && !dfold::src_tag_ok(fnx::bank128::TagRaw) &&
+              !dfold::src_tag_ok(fnx::bank128::TagGgufRow) &&
+              !dfold::src_tag_ok(fnx::bank128::TagSafetensorsTensor),
+          "the tags a streamed row may be answered with are exactly the three differences, and no whole-row tag");
 
     // the width one row's difference carries, at this model's real row width (4,915,200 channels over a 2,662,400
     // byte iq4_xs row): 8 bytes for a rank 1 difference, 300 KiB for one channel in 64, and 2.68 MiB for one in 7
@@ -1166,16 +1472,56 @@ static void mixed_src_check() {
               "and a rank above the cap is still refused, tag or no tag: " + nerr);
     }
 
-    // three rows of one mixed ledger, each carrying its own tag's width -- and each answerable on its own, so
+    // the plane row beside them (Step 3b'): one bit per channel of an integer split over the real width, and the
+    // unit that bit adds.  A slice is a third of the row it replaces, so it folds; the same slice cut over a row
+    // narrower than its own bit list is the same tag with arithmetic that no longer pays, and it declines itself.
+    {
+        constexpr float kUnit = 9.5367431640625e-07f;   // 2^-20: a plane of a difference measured on weights of 1e-2
+        std::vector<unsigned char> plbits(ddec::delta_round8(((std::size_t) wide + 7u) / 8u), 0);
+        for (std::size_t c = 0; c < (std::size_t) wide; c += 3u) ddec::chan_put(plbits.data(), c);
+        std::string nerr;
+        const bool noted = dfold::note_plane_row(24569, wide, 1024, plbits.data(), plbits.size(), 0, kUnit,
+                                                 "5a43dd85f6b147f4", 509, row_bytes, 0x5a43dd85f6b147f4ull, 5ull,
+                                                 nerr);
+        dfold::Entry e;
+        (void) dfold::get_row(24569, e);
+        const unsigned long long want_payload =
+            ddec::delta_row_bytes(fnx::bank128::TagBitplaneSlice, 0, (std::size_t) wide, 0);
+        check(noted && e.usable && e.kind == 2 && e.plane_index == 0 && e.unit == kUnit && e.rank == 0 &&
+                  e.basis < 0 && e.chan < 0 && e.bits.size() == plbits.size() &&
+                  dfold::entry_payload_bytes(e) == want_payload && want_payload < e.row_bytes,
+              "a plane row weighs " + std::to_string(want_payload >> 20) + " MiB against its row's " +
+                  std::to_string(row_bytes >> 20) + " MiB, so it folds: " + nerr);
+
+        std::string werr;
+        const bool thin = dfold::note_plane_row(24570, wide, 1024, plbits.data(), plbits.size(), 0, kUnit,
+                                                "5a43dd85f6b147f4", 510, want_payload - 1ull,
+                                                0x5a43dd85f6b147f4ull, 5ull, werr);
+        dfold::Entry ne;
+        (void) dfold::get_row(24570, ne);
+        check(thin && dfold::entry_payload_bytes(ne) >= ne.row_bytes,
+              "and the same slice over a row smaller than its own bit list weighs " +
+                  std::to_string(dfold::entry_payload_bytes(ne)) + " bytes against " +
+                  std::to_string(ne.row_bytes) + ", so neither ledger folds it: " + werr);
+    }
+
+    // four rows of one mixed ledger, each carrying its own tag's width -- and each answerable on its own, so
     // forgetting one of them cannot move the others
-    dfold::Entry m0, m1, m2;
-    const bool three = dfold::get_row(24565, m0) && dfold::get_row(24566, m1) && dfold::get_row(24567, m2);
-    check(three && m0.kind == 1 && m1.kind == 1 && m2.kind == 0 && m0.chan != m1.chan,
-          "one ledger holds a sparse masked row, a dense one and a low-rank row at once, each with its own bank");
+    dfold::Entry m0, m1, m2, m3;
+    const bool three =
+        dfold::get_row(24565, m0) && dfold::get_row(24566, m1) && dfold::get_row(24567, m2) && dfold::get_row(24569, m3);
+    check(three && m0.kind == 1 && m1.kind == 1 && m2.kind == 0 && m3.kind == 2 && m0.chan != m1.chan &&
+              m2.bits.empty() && !m3.bits.empty() && m3.chan < 0 && m3.basis < 0,
+          "one ledger holds a sparse masked row, a dense one, a low-rank row and a plane at once, each with its own "
+          "tag's numbers");
     check(dfold::forget_row(24566, 5ull), "the dense row can be handed back on its own generation");
     dfold::Entry still;
     check(dfold::get_row(24565, still) && still.usable && still.n_active > 0 && !dfold::get_row(24566, still),
           "and handing it back leaves the sparse row noted, neither widened nor moved");
+    dfold::Entry kept;
+    check(dfold::forget_row(24569, 5ull) && dfold::get_row(24567, kept) && kept.usable && kept.kind == 0 &&
+              !dfold::get_row(24569, kept),
+          "and a plane row is handed back the same way, leaving the low-rank row beside it standing");
 }
 // ------------------------------------------------------------------ 10. who sizes the ledger, and when
 //
@@ -1314,6 +1660,16 @@ static void pass_stats_check() {
     check(warm.carry_whole == 10310 && warm.carry_travels == (21115ull << 20) && warm_fold.fold_whole == 10310 &&
               warm_fold.fold_why[1] == 1,
           "and the pass that did stream keeps its own figures beside it, unread by the pass after it");
+
+    // The three tag columns the fold line prints at its end ("N low-rank plus N masked and N bit-plane
+    // differences"), which are three separate counters precisely so that a pass which folded only one of them says
+    // so.  A fresh bundle answers 0 in all three; setting one leaves the other two at zero.
+    check(quiet_fold.fold_lr == 0 && quiet_fold.fold_ch == 0 && quiet_fold.fold_pl == 0,
+          "a fresh FoldPass answers 0 low-rank, 0 masked and 0 bit-plane, the way the fold line prints it");
+    FoldPass only_planes;
+    only_planes.fold_pl = 2;
+    check(only_planes.fold_pl == 2 && only_planes.fold_lr == 0 && only_planes.fold_ch == 0,
+          "and a pass that folded only planes keeps the other two columns at zero");
 
     // Where a refusal lands, because the log reads the slots by position (l2_pf.cu:1697-1710).
     FoldPass folded;
@@ -1543,6 +1899,33 @@ int main() {
             check(false, "wide chan add shape: " + err);
     }
 
+    // 5c. the plane half, both bands, both cards -- small shape, and one as wide as this model's rows (a slice set
+    // one channel in three, at a quantum small enough for a difference measured on weights to land inside a plane)
+    {
+        Shape sh;
+        sh.ffn = 64;
+        sh.n_in = 64;
+        std::string err;
+        if (sh.build({{0, 32}, {32, 64}}, err)) {
+            plane_add_check(sh, 0, 0, 4, 0.0625f, "plane gu card 0");
+            plane_add_check(sh, 0, 1, 4, 0.0625f, "plane gu card 1");
+            plane_add_check(sh, 1, 0, 4, 0.0625f, "plane dn card 0");
+            plane_add_check(sh, 1, 1, 4, 1.0f, "plane dn card 1");
+        } else
+            check(false, "plane add shape: " + err);
+    }
+    {
+        Shape sh;
+        sh.ffn = 1024;
+        sh.n_in = 1600;
+        std::string err;
+        if (sh.build({{0, 512}, {512, 1024}}, err)) {
+            plane_add_check(sh, 0, 0, 64, 9.5367431640625e-07f, "wide plane gu card 0");
+            plane_add_check(sh, 1, 1, 64, 9.5367431640625e-07f, "wide plane dn card 1");
+        } else
+            check(false, "wide plane add shape: " + err);
+    }
+
     // 6 and 7
     registry_check();
 
@@ -1556,6 +1939,7 @@ int main() {
     // 5c and 15: how a masked row is refused, and what one ledger of both addable tags answers
     chan_pad_check();
     chan_refuse_check();
+    plane_refuse_check();
     mixed_src_check();
 
     // 13: the per-pass figures, and 10: who sizes the ledger

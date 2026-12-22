@@ -215,6 +215,7 @@ struct Cfg {
     std::string file_format = "safetensors";
     int rank = 0;
     int plane = 0;
+    std::string scale;              // BITPLANE_SLICE (Step 3b'): the quantum the split is cut at
     int rpm = 8;                      // rows_per_bank_max: how many delta rows share a bank
     long long first_bank = 0;
     long long count = 8;
@@ -239,6 +240,7 @@ static std::string plan_text(const Cfg& c, const std::string& manifest_path) {
     s += ",\"asset_prefix\":" + jstr(c.prefix);
     s += ",\"rank\":" + std::to_string(c.rank);
     s += ",\"plane_index\":" + std::to_string(c.plane);
+    if (!c.scale.empty()) s += ",\"scale\":" + jstr(c.scale);   // optional: absent means the 2b quantum of 1
     s += ",\"quant\":\"f32\"";
     s += ",\"base\":{\"path_knob\":\"${SPLIT128_BASE}\"";
     if (c.use_base_idx) s += ",\"idx_knob\":\"${SPLIT128_BASEIDX}\"";
@@ -724,6 +726,16 @@ static void case_bitplanes(const std::string& top) {
             check(m.banks[0].idx.delta.plane_index == (long long) p, "and the slice says which plane it is");
             check(m.banks[0].idx.delta.kind == "BITPLANE_SLICE", "the record names the tag");
             check(m.digest == planes[0].digest, "every plane of one base carries one digest");
+            // Step 3b' added two optional decimals to a plane's record. A bank cut without one carries neither, and
+            // the reader's answer for it is still the 2b convention -- 2^plane, sign bit negative -- so every slice
+            // this file cut before 3b' (and every one on somebody's drive) decodes as it always did.
+            check(m.banks[0].idx.delta.scale.empty() && m.banks[0].idx.delta.unit.empty(),
+                  "a plane cut without a scale carries neither decimal, so its index is the bytes it always was");
+            float lunit = 0.f;
+            std::string uerr;
+            const float legacy = (p == 31) ? -2147483648.0f : (float) (1u << (unsigned) p);
+            check(dec::plane_unit_of_index(m.banks[0].idx, lunit, uerr) && lunit == legacy,
+                  "and such a plane still answers its 2b unit of " + book::j_float(legacy) + ": " + uerr);
         }
         std::vector<unsigned int> acc(kChans, 0);
         for (long long r = 0; r < rows; ++r) {
@@ -749,6 +761,118 @@ static void case_bitplanes(const std::string& top) {
         check(count_with_suffix(s.nvme, book::BANK_SUFFIX) == 32, "32 plane banks are on the drive");
         check(count_with_suffix(s.nvme, ".idx") == 32, "each with its own row table");
         check(count_with_suffix(s.root, ".manifest") == 32, "each with its own ledger");
+    }
+    close_shelf(s, before);
+}
+
+// A plane cut at a quantum (Step 3b').  The 32 slices above are cut at 1, which is the convention Step 2b left
+// behind and which is only right for a diff already measured in integers: a difference learned on weights of order
+// 1e-2 rounds to zero at that quantum, so no plane of it is ever set.  Here the same two rows are cut at a quantum
+// of 1/16, which makes the same diff land inside the planes while keeping the numbers small enough that every figure
+// below is exact rather than approximate.  Three things are under test:
+//   * the index carries both decimals, spelled the one way its crc can follow (src/bank128.hpp j_float), and the
+//     pair round-trips through write / load with the same seal;
+//   * the unit is the scale times *this* plane, which is the promise check() makes and the only arithmetic a bit
+//     knows at an output;
+//   * the 32 slices fold back into the diff they were cut from -- the integer times the quantum, exactly -- which is
+//     what delta_decode.hpp:520 answers a row with, and what src/delta_apply.hpp's kernel adds onto a GEMM's answer.
+static void case_bitplane_scaled(const std::string& top) {
+    const int before = fails;
+    Shelf s;
+    if (!open_shelf(top, "bitplanes-scaled", s)) {
+        check(false, "the scaled bitplane desk could be laid out");
+        return;
+    }
+    constexpr float kScale = 0.0625f;      // the quantum, in the row's own weight units
+    std::string err;
+    const long long rows = 2;
+    std::vector<int> want((std::size_t) rows * kChans, 0);
+    std::vector<float> diff((std::size_t) rows * kChans, 0.0f);
+    for (std::size_t k = 0; k < want.size(); ++k) {
+        want[k] = (int) (rnd() % 4096ull) - 2048;      // not multiples of the quantum's own plane step by design
+        diff[k] = (float) want[k];
+    }
+    std::vector<unsigned char> raw;
+    check(write_base(s.base, rows, raw, err), "the base is written");
+    check(write_diff(s.diff, diff, err), "an integer diff is written");
+
+    std::vector<Made> planes;
+    bool all_ok = true;
+    for (int p = 0; p < cut128::DELTA_PLANES; ++p) {
+        Cfg c;
+        c.model_id = "delta-planes-scaled";
+        c.tag = "BITPLANE_SLICE";
+        c.klass = "TEACHER_RO";
+        c.prefix = "delta-planes-scaled";
+        c.plane = p;
+        c.scale = "0.0625";
+        c.first_bank = p;
+        c.count = c.base_count = rows;
+        Made m;
+        std::string leaf = "/ledger-scaled-";
+        leaf += std::string(3 - (int) std::to_string(p).size(), '0');
+        leaf += std::to_string(p) + ".manifest";
+        if (!cut_and_check(plan_text(c, s.root + leaf), s.nvme, m, err)) {
+            check(false, "scaled plane " + std::to_string(p) + " is cut: " + err);
+            all_ok = false;
+            break;
+        }
+        planes.push_back(std::move(m));
+    }
+    if (all_ok && planes.size() == (std::size_t) cut128::DELTA_PLANES) {
+        for (std::size_t p = 0; p < planes.size(); ++p) {
+            const book::Idx& ix = planes[p].banks[0].idx;
+            const float pu = (p == 31) ? -2147483648.0f : (float) (1u << (unsigned) p);
+            check(ix.delta.scale == "0.0625", "plane " + std::to_string(p) + " carries the quantum it was cut at");
+            check(ix.delta.unit == book::j_float(kScale * pu),
+                  "and the unit one set bit adds, spelled the way its crc can follow (" +
+                      book::j_float(kScale * pu) + " is what it says: " + ix.delta.unit + ")");
+            float unit = 0.f;
+            std::string uerr;
+            check(dec::plane_unit_of_index(ix, unit, uerr) && unit == kScale * pu,
+                  "the reader agrees, plane by plane: " + uerr);
+            // the seal follows the spelling: rewrite what was read and the crc is the same number
+            const std::string back = s.root + "/rescaled-" + std::to_string(p) + ".idx";
+            if (book::write_idx(back, ix, err)) {
+                book::Idx again;
+                check(book::load_idx(back, again, err) && again.idx_crc64 == ix.idx_crc64 &&
+                          again.delta.scale == ix.delta.scale && again.delta.unit == ix.delta.unit,
+                      "a sealed scaled index rewritten reads back with the same crc: " + err);
+            } else {
+                check(false, "a scaled index can be rewritten: " + err);
+            }
+        }
+        // 32 planes folded at the quantum are the diff, and nothing else: the integer is what the bits say, and the
+        // float is that integer times the scale.  A unit that had drifted from the scale would show here.
+        for (long long r = 0; r < rows; ++r) {
+            std::vector<unsigned int> acc(kChans, 0u);
+            bool readable = true;
+            for (std::size_t p = 0; p < planes.size() && readable; ++p) {
+                std::vector<unsigned char> rb;
+                const book::Idx& ix = planes[p].banks[0].idx;
+                if (!row_bytes_of(planes[p].banks[0], ix.rows[(std::size_t) r], rb, err)) {
+                    check(false, "a scaled plane's row reads back");
+                    readable = false;
+                    break;
+                }
+                cut128::bitplane_apply_row(rb.data(), (int) p, kChans, acc.data());
+            }
+            if (!readable) break;
+            bool int_same = true, scaled_same = true;
+            for (std::size_t ch = 0; ch < kChans; ++ch) {
+                const std::size_t k = (std::size_t) r * kChans + ch;
+                long long v = (long long) acc[ch];
+                if (v >= 2147483648ll) v -= 4294967296ll;
+                // The integer the 32 planes name is the diff over the quantum, not the diff: at a quantum of 1/16
+                // that is 16 times the weight, and it is the next line that promises the walk back onto the weight.
+                const long long qi = (long long) std::llround((double) diff[k] / (double) kScale);
+                if (v != qi) int_same = false;
+                const float scaled = kScale * (float) v;
+                if (!(scaled == diff[k])) scaled_same = false;
+            }
+            check(int_same, "the 32 scaled planes name row " + std::to_string(r) + "'s diff over the quantum");
+            check(scaled_same, "and that integer times the quantum is row " + std::to_string(r) + "'s diff exactly");
+        }
     }
     close_shelf(s, before);
 }
@@ -947,6 +1071,41 @@ static void case_refusals(const std::string& top) {
         Cfg c = base_cfg;
         c.tag = "ACTIVE_CHAN_DELTA";
         refuse_plan(plan_text(c, mpath), "names a rank or a plane", "an ACTIVE_CHAN plan that names a rank");
+    }
+    {
+        Cfg c = base_cfg;
+        c.scale = "0.0625";
+        refuse_plan(plan_text(c, mpath), "a coefficient is already a weight", "a LOWRANK plan that names a scale");
+    }
+    {
+        Cfg c = base_cfg;
+        c.tag = "ACTIVE_CHAN_DELTA";
+        c.rank = 0;
+        c.scale = "0.0625";
+        refuse_plan(plan_text(c, mpath), "a masked float is already a weight",
+                    "an ACTIVE_CHAN plan that names a scale");
+    }
+    {
+        Cfg c = base_cfg;
+        c.tag = "BITPLANE_SLICE";
+        c.rank = 0;
+        c.scale = "0.06250";
+        refuse_plan(plan_text(c, mpath), "the only spelling that reads back",
+                    "a slice whose quantum is spelled wider than the float it seals");
+    }
+    {
+        Cfg c = base_cfg;
+        c.tag = "BITPLANE_SLICE";
+        c.rank = 0;
+        c.scale = "0";
+        refuse_plan(plan_text(c, mpath), "no planes", "a slice cut by a quantum of zero");
+    }
+    {
+        Cfg c = base_cfg;
+        c.tag = "BITPLANE_SLICE";
+        c.rank = 0;
+        c.scale = "-0.0625";
+        refuse_plan(plan_text(c, mpath), "no planes", "a slice cut by a quantum below zero");
     }
     {
         Cfg c = base_cfg;
@@ -1178,6 +1337,92 @@ static void case_index_contract(const std::string& top) {
         book::Idx ix = delta_idx(s, book::TagRaw, "LOWRANK_DELTA", kHex16, 0, 0, 0);
         check(!ix.check(why), "a RAW bank carrying a delta record is refused");
         want_err(why, "still carries a delta record", "a RAW bank that would be read as a delta");
+    }
+
+    // Step 3b''s pair. Hand-written here rather than cut, because the point is what a reader does with a record
+    // somebody typed: half a pair, a spelling the seal cannot follow, a quantum of zero and a unit that is not the
+    // scale times the plane are each refused by name, and a whole pair is checked and round-trips.
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "0.0625";
+        ix.delta.unit = book::j_float(0.0625f * 16.0f);
+        check(ix.check(why), "a slice that carries its quantum and its unit is checkable: " + why);
+        const std::string path = s.root + "/contract-scaled.idx";
+        ix.idx_crc64 = 0;   // seal it here, so the number below is the one this record earned
+        if (!book::write_idx(path, ix, err)) {
+            check(false, "and written: " + err);
+        } else {
+            book::Idx back;
+            const bool read = book::load_idx(path, back, err);
+            check(read && back.delta.scale == ix.delta.scale && back.delta.unit == ix.delta.unit,
+                  "and it reads back with both decimals: " + err);
+            const std::string again = s.root + "/contract-scaled-again.idx";
+            book::Idx twice;
+            check(read && book::write_idx(again, back, err) && book::load_idx(again, twice, err) &&
+                      twice.idx_crc64 == back.idx_crc64,
+                  "and the seal follows the spelling: rewrite what was read and the crc is the same number");
+        }
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "0.0625";
+        check(!ix.check(why), "a scale with no unit is refused rather than guessed at");
+        want_err(why, "half a number", "a slice that carries only one of the two decimals");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.unit = "1";
+        check(!ix.check(why), "a unit with no scale is refused too");
+        want_err(why, "half a number", "a slice whose quantum went missing but whose unit stayed");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "0.06250";
+        ix.delta.unit = "1";
+        check(!ix.check(why), "a quantum spelled wider than the float is refused, not renormalized");
+        want_err(why, "the only spelling that reads back", "a hand-edited quantum whose crc cannot follow it");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "nan";
+        ix.delta.unit = "1";
+        check(!ix.check(why), "a quantum that is not a number is refused");
+        want_err(why, "not a finite number", "a slice whose quantum is not-a-number");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "0";
+        ix.delta.unit = "0";
+        check(!ix.check(why), "a quantum of zero is refused");
+        want_err(why, "no planes at all", "a slice cut by nothing");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "0.0625";
+        ix.delta.unit = "0";
+        check(!ix.check(why), "a unit of zero is refused: a plane that adds nothing was never cut");
+        want_err(why, "adds nothing", "a slice whose set bit is worth zero");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagBitplaneSlice, "BITPLANE_SLICE", kHex16, 0, 4, 0);
+        ix.delta.scale = "0.0625";
+        ix.delta.unit = "2";   // plane 4 at this quantum is 1, not 2: two readings of one number
+        check(!ix.check(why), "a unit that is not the scale times its plane is refused");
+        want_err(why, "is not its scale", "a hand-edited unit drifting from the quantum beside it");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagLowrankDelta, "LOWRANK_DELTA", kHex16, 3, 0, 0);
+        ix.delta.scale = "0.0625";
+        ix.delta.unit = "0.0625";
+        check(!ix.check(why), "a scale beside a low-rank record is refused");
+        want_err(why, "only a plane is cut out of an integer", "a quantum that belongs to no coefficient");
+    }
+    {
+        book::Idx ix = delta_idx(s, book::TagRaw, "", kHex16, 0, 0, 0);
+        ix.delta.scale = "0.0625";
+        ix.delta.unit = "0.0625";
+        check(!ix.check(why), "a RAW bank carrying only the two decimals is refused as a delta");
+        want_err(why, "still carries a delta record", "two decimals nobody asked for on a whole row");
     }
 
     // And the round trip: what was written is what a reader composes against, for each of the three tags.
@@ -2181,6 +2426,7 @@ int main() {
     case_multi_bank(top);
     case_active_chan(top);
     case_bitplanes(top);
+    case_bitplane_scaled(top);
     case_digest_roads(top);
     case_refusals(top);
     case_index_contract(top);

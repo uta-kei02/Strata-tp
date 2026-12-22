@@ -144,6 +144,14 @@ struct S {
     std::vector<long long> fold_val_at;
     std::vector<unsigned long long> fold_val_gen;
     std::vector<int> fold_chan_ln;               // [layer]: how many of this layer's rows are masked rows
+    // Step 3b': a third table for a third tag -- one plane of an integer split, whose row payload *is* the table
+    // (bits, and the value one set bit adds). It gets its own table and its own per-layer count for the same reason
+    // the other two do: a layer whose rows are all low-rank must not pay for a launch that adds nothing, and the
+    // three kernels must stay three symbols (docs/step3_delta_fold_design.md 0.2). A plane row has no bank-shared
+    // material, so it borrows fold_val_at / fold_val_gen below -- a row is one kind or another, never both.
+    DeltaPlaneTab* fold_plane_tabs = nullptr;    // device [NL * NEXP]
+    std::vector<DeltaPlaneTab> fold_plane_tabs_host;
+    std::vector<int> fold_plane_ln;              // [layer]: how many of this layer's rows are plane rows
     std::vector<long long> fold_at;             // [row * NCARD + card]: where this row's base sits, -1 = not yet
     std::vector<unsigned char> fold_res;        // [row]: this pass, this row arrives as base plus difference
     std::vector<unsigned long long> fold_hgen;  // [row]: the ledger generation that wrote the base's line
@@ -375,10 +383,12 @@ void free_all(S& s) {
     // FNX_PF_DELTA_FOLD: the base store and the vector store die with the rest of the tier, and every offset into
     // them goes back to "never": the delta ledger may keep what a row *is*, but nothing in it may keep an address
     // that has stopped being good.
+    if (s.fold_plane_tabs) cudaFree(s.fold_plane_tabs);
     if (s.fold_tabs) cudaFree(s.fold_tabs);
     if (s.fold_bad) cudaFree(s.fold_bad);
     if (s.fold_basis) cudaFree(s.fold_basis);
     if (s.fold_store) cudaFree(s.fold_store);
+    s.fold_plane_tabs = nullptr;
     s.fold_tabs = nullptr;
     s.fold_bad = nullptr;
     s.fold_basis = nullptr;
@@ -1045,19 +1055,23 @@ bool fold_setup(S& s) {
     const size_t nrow = (size_t) NL * NEXP;
     if (cudaMalloc((void**) &s.fold_tabs, nrow * sizeof(DeltaTab)) != cudaSuccess ||
         cudaMalloc((void**) &s.fold_bad, nrow) != cudaSuccess ||
-        cudaMalloc((void**) &s.fold_chan_tabs, nrow * sizeof(DeltaChanTab)) != cudaSuccess)
+        cudaMalloc((void**) &s.fold_chan_tabs, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||
+        cudaMalloc((void**) &s.fold_plane_tabs, nrow * sizeof(DeltaPlaneTab)) != cudaSuccess)
         return false;
     if (cudaMemset(s.fold_tabs, 0, nrow * sizeof(DeltaTab)) != cudaSuccess ||
         cudaMemset(s.fold_bad, 0, nrow) != cudaSuccess ||
-        cudaMemset(s.fold_chan_tabs, 0, nrow * sizeof(DeltaChanTab)) != cudaSuccess)
+        cudaMemset(s.fold_chan_tabs, 0, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||
+        cudaMemset(s.fold_plane_tabs, 0, nrow * sizeof(DeltaPlaneTab)) != cudaSuccess)
         return false;
     s.fold_tabs_host.assign(nrow, DeltaTab{});
     s.fold_bad_host.assign(nrow, 0);
     s.fold_chan_tabs_host.assign(nrow, DeltaChanTab{});
+    s.fold_plane_tabs_host.assign(nrow, DeltaPlaneTab{});
     s.fold_mask_dev.clear();
     s.fold_val_at.assign(nrow, -1);
     s.fold_val_gen.assign(nrow, 0);
     s.fold_chan_ln.assign((size_t) NL, 0);
+    s.fold_plane_ln.assign((size_t) NL, 0);
     s.fold_at.assign(nrow * (size_t) NCARD, -1);
     s.fold_res.assign(nrow, 0);
     s.fold_hgen.assign(nrow, 0);
@@ -1105,8 +1119,10 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
     std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
     std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);
     std::fill(s.fold_chan_ln.begin(), s.fold_chan_ln.end(), 0);
+    std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);
     std::fill(s.fold_tabs_host.begin(), s.fold_tabs_host.end(), DeltaTab{});
     std::fill(s.fold_chan_tabs_host.begin(), s.fold_chan_tabs_host.end(), DeltaChanTab{});
+    std::fill(s.fold_plane_tabs_host.begin(), s.fold_plane_tabs_host.end(), DeltaPlaneTab{});
     // No reset of fold_delta / fold_whole / fold_base_bytes / fold_basis_up here: the caller handed in a fresh
     // FoldPass, and that is the reset (pf_pass_stats.hpp).
     for (int l = 0; l < NL; ++l) fold_bands(s, m, l);
@@ -1162,6 +1178,7 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
             unsigned long long landing = 0;
             const float* bdev = nullptr;
             DeltaChanTab ctab{};
+            DeltaPlaneTab ptab{};
             if (en.kind == 1) {
                 // Step 3b-2: an ACTIVE_CHAN_DELTA row. The bank's channel list is one upload per bank,
                 // in the same room the basis vectors use (it is the same kind of thing: the tier's copy
@@ -1219,6 +1236,48 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
                 ctab.vals = (const float*) (s.fold_basis + (size_t) s.fold_val_at[i]);
                 ctab.n = (long long) cm->w.size();
                 ctab.ok = 1;
+            } else if (en.kind == 2) {
+                // Step 3b': one plane of an integer split. Nothing bank-shared exists for a plane: the bank's index
+                // carries the plane number and the value one set bit of it adds, and the row's payload *is* the
+                // table -- its bits, over this row's width. So the only thing that can cross here is the row's own
+                // bytes, once per noting, into the same room a masked row's floats use (which is why fold_val_at /
+                // fold_val_gen answer for both: a row is one kind or the other, never both, and a newer noting of the
+                // same row is uploaded again rather than trusted with bits it never agreed to).
+                //
+                // The unit was read out of the bank's index at the boundary that opened the bank, and note_plane_row
+                // refused it if it was not a number; it is re-checked here because a plan also runs after another
+                // process wrote the ledger it read, and an addition whose every term is a unit nobody measured would
+                // write numbers into a running graph. A NaN is asked for by what it is not equal to, so no math
+                // header has to come into this translation unit for one comparison.
+                if (en.unit != en.unit || en.unit == 0.f || en.bits.empty() ||
+                    (unsigned long long) en.bits.size() != pbytes) {
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                    continue;
+                }
+                const size_t nbytes = (size_t) en.bits.size();
+                if (s.fold_val_at[i] < 0 || s.fold_val_gen[i] != en.gen) {
+                    if (s.fold_basis_used + nbytes > s.fold_basis_bytes) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::BasisOverCap);
+                        continue;
+                    }
+                    const unsigned char* dst = (const unsigned char*) (s.fold_basis + s.fold_basis_used);
+                    if (cudaMemcpy((void*) dst, en.bits.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                        continue;
+                    }
+                    s.fold_basis_used += nbytes;
+                    s.fold_val_at[i] = (long long) (s.fold_basis_used - nbytes);
+                    s.fold_val_gen[i] = en.gen;
+                    ++fp.fold_basis_up;
+                    landing += nbytes;   // the plane's bits crossed on this pass, into the tier's own room
+                }
+                ptab.bits = (const unsigned char*) (s.fold_basis + (size_t) s.fold_val_at[i]);
+                ptab.unit = en.unit;
+                ptab.chans = en.chans;
+                ptab.ok = 1;
             } else {
                 // The bank's vectors, once per bank. They are the same numbers for every row of that bank, which is
                 // what "low rank across the experts of one bank" means, so the first row that asks for them pays for
@@ -1332,15 +1391,24 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
                 // to get here is `landing`, charged to this pass and to no other.
                 (void) lg.note_delta((int) i, gen,
                                      en.kind == 1 ? fnx::bank128::tag_name(fnx::bank128::TagActiveChanDelta)
-                                                  : fnx::bank128::tag_name(fnx::bank128::TagLowrankDelta),
+                                                  : (en.kind == 2 ? fnx::bank128::tag_name(
+                                                         fnx::bank128::TagBitplaneSlice)
+                                                                  : fnx::bank128::tag_name(
+                                                         fnx::bank128::TagLowrankDelta)),
                                      bk, nullptr, pbytes, en.row_bytes, 0, en.row_bytes, landing);
                 s.fold_hgen[i] = gen;
             }
 
             s.fold_res[i] = 1;
             ++fp.fold_delta;
-            if (en.kind == 1) {
-                // The masked half has its own table and its own kernel, and each of the two launches is guarded by
+            if (en.kind == 2) {
+                // ... and the plane half, the third of three. The same rule as the other two: the launch is guarded
+                // by this layer's own count, so a layer with no plane row never asks k_delta_apply_plane to run.
+                ++s.fold_plane_ln[(size_t) l];
+                s.fold_plane_tabs_host[i] = ptab;
+                ++fp.fold_pl;
+            } else if (en.kind == 1) {
+                // The masked half has its own table and its own kernel, and each of the three launches is guarded by
                 // its layer's count: a layer whose rows are all masked never asks k_delta_apply to look at it, and a
                 // layer whose rows are all low-rank never asks k_delta_apply_chan to.
                 ++s.fold_chan_ln[(size_t) l];
@@ -1375,6 +1443,9 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
     if (cudaMemcpy(s.fold_chan_tabs, s.fold_chan_tabs_host.data(), nrow * sizeof(DeltaChanTab),
                    cudaMemcpyHostToDevice) != cudaSuccess)
         std::fill(s.fold_chan_ln.begin(), s.fold_chan_ln.end(), 0);   // ... and the same for the masked half
+    if (cudaMemcpy(s.fold_plane_tabs, s.fold_plane_tabs_host.data(), nrow * sizeof(DeltaPlaneTab),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);   // ... and for the plane half (3b')
 }
 
 // One band's addition, with the two buffers a step owns filled in. The channel map was agreed at plan time, so a
@@ -1415,6 +1486,17 @@ void fold_apply_chan(S& s, int l, int t, int which, const void* x, float* out, c
     if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
     delta_apply_chan_launch(b, s.fold_chan_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
                             s.fold_bad + (size_t) l * NEXP, (void*) st);
+}
+
+// Step 3b': the plane half, again on the same band, the same job tables, the same mark array and the same stream
+// (s.s5, the one the GEMM that wrote these rows used). No new stream and no new event: a new stream would be a new
+// CUDA Graph a run has never seen, and Gate B is the rule that says nothing about the graphs may move.
+void fold_apply_plane(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, int cap,
+                      cudaStream_t st) {
+    DeltaBand b;
+    if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
+    delta_apply_plane_launch(b, s.fold_plane_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
+                             s.fold_bad + (size_t) l * NEXP, (void*) st);
 }
 
 }  // namespace
@@ -1859,11 +1941,12 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                          "fnx: l2pf: pass %d of %d rows x %d chunks: %d experts to card %d (%d resident, "
                          "%d streamed %zu MiB into %zu MiB x%d, ring %d, swap %d delta / %d whole for %zu of "
                          "%zu MiB: no_line %d no_payload %d not_smaller %d base_unnamed %d base_not_held %d "
-                         "base_mismatch %d landing %zu MiB fold_unmatched %d)\n",
+                         "base_mismatch %d landing %zu MiB fold_unmatched %d fold_declined %d)\n",
                          c.passes, rows, nk, s.taken, s.dev, s.n_arena, s.n_stream, s.stream_bytes >> 20,
                          s.slot_bytes >> 20, s.npipe, s.ring, sp.carry_delta, sp.carry_whole, sp.carry_travels >> 20,
                          sp.carry_plain >> 20, sp.carry_no_line, sp.carry_no_payload, sp.carry_not_worth, sp.carry_unnamed,
-                         sp.carry_not_held, sp.carry_mismatch, sp.carry_landing >> 20, sp.carry_fold_unmatched);
+                         sp.carry_not_held, sp.carry_mismatch, sp.carry_landing >> 20, sp.carry_fold_unmatched,
+                         sp.carry_fold_veto);
         // ... and, only for a run that is folding, what the fold itself did. Said after the line above rather than
         // inside it, so the line a run before Step 3 would have printed is still printed one byte at a time.
         if (s.fold_on) {
@@ -1872,10 +1955,11 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                          "fnx: l2pf: fold: %d of %d streamed rows arrive as a base plus a difference (%zu MiB of"
                          " bases this pass, %zu MiB of vectors, %d new, %d marked not-a-number): no_entry %d tag %d"
                          " rank_over %d no_basis %d basis_over %d store_over %d width %d no_mirror %d digest %d"
-                         " overflows %d marked %d not_worth %d: %d low-rank plus %d masked differences\n",
+                         " overflows %d marked %d not_worth %d: %d low-rank plus %d masked and %d bit-plane"
+                         " differences\n",
                          fp.fold_delta, s.n_stream, fp.fold_base_bytes >> 20, s.fold_basis_used >> 20, fp.fold_basis_up,
                          fp.fold_marked, w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
-                         fp.fold_lr, fp.fold_ch);
+                         fp.fold_lr, fp.fold_ch, fp.fold_pl);
         }
     }
     return true;
@@ -2166,10 +2250,12 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
             // channels has nothing in common with a difference that names vectors except where it lands -- and one
             // layer count each, so a layer with only one kind of difference launches one addition.
             if (s.fold_on && s.fold_chan_ln[l]) fold_apply_chan(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
+            if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
             swiglu_h16(s.gu, s.ffs, P, s.h16, s.s5);
             moe_down_mma(dn_e, L.down_e_stride, s.jobs_dn, s.njobs, cap, s.h16, s.part, s.s5);
             if (s.fold_on && s.fold_ln[l]) fold_apply(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             if (s.fold_on && s.fold_chan_ln[l]) fold_apply_chan(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
+            if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             // the slot's earlier addend must be off the card before this one lands on it
             if (s.ev_cons[t][sp] && cudaStreamWaitEvent(s.s5, s.ev_cons[t][sp], 0) != cudaSuccess) bad = true;
             const size_t voff = ((size_t) t * s.ring + sp) * (size_t) s.max_rows * N * (size_t) s.add_bytes;

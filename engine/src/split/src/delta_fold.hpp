@@ -381,9 +381,10 @@ struct Entry {
     long long chans = 0;
     int ffn = 0;
     int basis = -1;
-    // Step 3b-2: which of the two addable tags this row is. 0 is a LOWRANK_DELTA, and the fields above answer for
-    // it; 1 is an ACTIVE_CHAN_DELTA, and `chan` / `n_active` do. A BITPLANE_SLICE never gets here at all:
-    // parse_src_line() refuses it until Step 3b' gives a plane its scale (docs/step2_delta_naturalize_design.md).
+    // Which of the three addable tags this row is. 0 is a LOWRANK_DELTA, and the fields above answer for it; 1 is
+    // an ACTIVE_CHAN_DELTA, and `chan` / `n_active` do; 2 is a BITPLANE_SLICE, and `bits` / `unit` / `plane_index`
+    // do (Step 3b': the tag was only ever refused because a bit of an integer split has no value at an output, and
+    // the index has one now -- docs/step3_delta_fold_design.md 13).
     unsigned char kind = 0;
     int chan = -1;             // kind 1: which registered mask this row's floats belong to
     long long n_active = 0;    // kind 1: how many channels that mask names, = the payload's float count
@@ -392,6 +393,13 @@ struct Entry {
     // fold_val_at / fold_val_gen remember which noting of the row that copy answers to). A low-rank row's floats are
     // its coefficients, above, and leaves this empty.
     std::vector<float> vals;
+    // kind 2's own numbers: the plane's bits (one per wide channel of the row, the difference bank's own payload
+    // row) and the value one set bit adds. The bits are the row's, like a masked row's floats are its own, so they
+    // live with the row; the unit came out of the bank's index (delta_decode.hpp plane_unit_of_index) and is kept
+    // here as a float so the tier's table has nothing to work out per pass.
+    std::vector<unsigned char> bits;
+    float unit = 0.f;
+    int plane_index = -1;
     // The four figures a held base has to answer to, exactly as l2_evac_book.hpp:291's BaseKey carries them: a
     // line written by the tier and a line written by a seat are the same line or the plan refuses the difference,
     // and it refuses it because two names for one base is one name too many.
@@ -719,11 +727,102 @@ inline bool note_chan_row(int row, long long chans, int ffn, int chan_idx, const
     return true;
 }
 
+// One row's own half of a BITPLANE_SLICE (Step 3b'): the plane's bits over this row's width, and the value one set
+// bit adds.
+//
+// The width check is the one that keeps a plane honest: the bits are cut over the row's channels, so a bank whose
+// payload is ceil(4,915,200/8) bytes and a seat of half that width are two different rows, and the fold would add
+// one row's plane onto another row's answer. `unit` comes from the bank's index (delta_decode.hpp's
+// plane_unit_of_index), which bank128.hpp's check() has already tied to the plane the index names -- a unit of 0, a
+// unit that is not a number, and a plane number outside the 32 an integer has are all refused here rather than
+// turned into an output nobody measured. Nothing is written for a refusal, as always.
+//
+// The reach is the same promise in its third shape: one set bit adds |unit|, at most `chans` of them are set, and a
+// plane that could reach past what a float carries is a plane whose scale was chosen wrong.
+inline bool note_plane_row(int row, long long chans, int ffn, const unsigned char* bits, std::size_t n_bits,
+                           int plane_index, float unit, const char* digest_hex, long long base_row,
+                           unsigned long long row_bytes, unsigned long long base_crc, unsigned long long gen,
+                           std::string& err) {
+    if (!on()) {
+        err = "FNX_PF_DELTA_FOLD is off";
+        return false;
+    }
+    if (!bits || !digest_hex_ok(digest_hex)) {
+        err = "a row was noted without its plane bits or without the 16 hex characters of a base digest";
+        return false;
+    }
+    if (base_row < 0 || !row_bytes) {
+        err = "a delta named a base row " + std::to_string(base_row) + " of " + std::to_string(row_bytes) +
+              " bytes, and a base nobody can name is a base nothing can be added onto";
+        return false;
+    }
+    if (chans <= 0 || ffn <= 0) {
+        err = "a row of " + std::to_string(chans) + " channels at FF width " + std::to_string(ffn) + " was noted";
+        return false;
+    }
+    if (plane_index < 0 || plane_index >= fnx::delta::DELTA_PLANES) {
+        err = "plane " + std::to_string(plane_index) + " is outside the 0 to " +
+              std::to_string(fnx::delta::DELTA_PLANES - 1) + " an integer split has";
+        return false;
+    }
+    const std::size_t want = fnx::delta::delta_round8(((std::size_t) chans + 7u) / 8u);
+    if (n_bits != want) {
+        err = std::to_string(n_bits) + " bytes of plane bits were offered for " + std::to_string(chans) +
+              " channels, which are " + std::to_string(want) + " bytes of bits: a plane cut for another width is"
+              " another row's plane";
+        return false;
+    }
+    if (!std::isfinite((double) unit) || unit == 0.f) {
+        err = "this plane's unit is " + std::to_string((double) unit) +
+              ", and a bit that adds nothing (or adds a number that is not a number) is not a difference";
+        return false;
+    }
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    if (row < 0 || row >= (int) s.rows.size()) {
+        err = "row " + std::to_string(row) + " is outside a ledger of " + std::to_string(s.rows.size()) + " rows";
+        return false;
+    }
+    Entry e;
+    e.present = true;
+    e.kind = 2;
+    e.chan = -1;
+    e.n_active = 0;
+    e.chans = chans;
+    e.ffn = ffn;
+    e.rank = 0;
+    e.basis = -1;
+    e.plane_index = plane_index;
+    e.unit = unit;
+    e.base_row = base_row;
+    e.row_bytes = row_bytes;
+    e.base_crc = base_crc;
+    e.gen = gen;
+    e.why = Why::NoEntry;
+    std::memcpy(e.digest, digest_hex, DA_DIGEST_HEX);
+    e.digest[DA_DIGEST_HEX] = '\0';
+    // Every bit set is the worst this row can add, and it is a figure the scale alone answers -- so, as with the
+    // other two tags, no per-channel walk is needed to promise the float can hold it.
+    const double reach = std::fabs((double) unit) * (double) (unsigned long long) chans;
+    if (!(reach < 1.0e30)) {
+        err = "this plane's bits could reach " + std::to_string(reach) +
+              ", which a float cannot add onto a weight: the plane was cut at too large a scale";
+        return false;
+    }
+    e.bits.assign(bits, bits + n_bits);   // the row carries its own bits; nothing was written before this line
+    e.usable = true;
+    e.why = Why::Off;
+    s.rows[(size_t) row] = e;
+    return true;
+}
+
 // The bytes this row's difference carries in place of the row itself. Said here because both ledgers have to answer
 // the same question with the same number: fold_plan() refuses a difference that is not smaller than the row it
 // replaces (Why::NotWorth), and plan_swap() would refuse it again as payload_not_smaller -- two answers for one
 // pass is the mismatch this step is fixing.
 inline unsigned long long entry_payload_bytes(const Entry& e) {
+    if (e.kind == 2)
+        return fnx::delta::delta_row_bytes(bank128::TagBitplaneSlice, 0, (std::size_t) e.chans, 0);
     if (e.kind == 1)
         return fnx::delta::delta_row_bytes(bank128::TagActiveChanDelta, 0, (std::size_t) e.chans,
                                            (std::size_t) e.n_active);
@@ -731,11 +830,14 @@ inline unsigned long long entry_payload_bytes(const Entry& e) {
 }
 
 // Which difference tags a streamed row may be answered with at all, in this build. Said once here so the ledger's
-// parse_src_line() and the engine's read-the-bank check cannot drift apart, and so the next step adds its tag in
-// one place: 3b-1 admits a LOWRANK_DELTA, 3b-2 an ACTIVE_CHAN_DELTA, and Step 3b' will admit a BITPLANE_SLICE when
-// its index carries the scale a plane needs.
+// parse_src_line() and the engine's read-the-bank check cannot drift apart: 3b-1 admitted a LOWRANK_DELTA, 3b-2 an
+// ACTIVE_CHAN_DELTA, and Step 3b' admits a BITPLANE_SLICE -- with one condition the tag itself cannot answer, which
+// is why it is checked where the bank is opened rather than here. A plane's row is bits, and bits are only worth
+// something at an output when the index carries the unit they add (src/bank128.hpp's delta record); an index written
+// before 3b' carries neither scale nor unit, and such a bank keeps travelling whole, exactly as it did yesterday.
 inline bool src_tag_ok(unsigned char tag) {
-    return tag == bank128::TagLowrankDelta || tag == bank128::TagActiveChanDelta;
+    return tag == bank128::TagLowrankDelta || tag == bank128::TagActiveChanDelta ||
+           tag == bank128::TagBitplaneSlice;
 }
 
 inline bool get_row(int row, Entry& out) {
@@ -897,16 +999,15 @@ inline bool parse_src_line(const std::string& text, long long ln, int nl, int ne
         err = at + " gives digest=" + out.digest + ", which is not the 16 hex characters a base is named by";
         return false;
     }
-    // Step 3b-1 adds a LOWRANK_DELTA's coefficients; Step 3b-2 adds an ACTIVE_CHAN_DELTA's masked channels
-    // (delta_fold.hpp's Chan, and src/delta_apply.hpp's k_delta_apply_chan). A BITPLANE_SLICE names *bits*, and a
-    // bit of a 32-plane integer split has no value at an output until Step 3b' gives the plane its scale in the
-    // .idx (docs/step3_delta_fold_design.md 9) -- so it stays refused here, with the step that folds it named.
-    if (out.tag != bank128::tag_name(bank128::TagLowrankDelta) &&
-        out.tag != bank128::tag_name(bank128::TagActiveChanDelta)) {
+    // All three difference tags are names this build can act on now (3b-1 low rank, 3b-2 masked channels, 3b' one
+    // plane of an integer split). What is still refused is a tag that is not a difference at all: a whole-row tag
+    // here would say "this row's payload is a row of the model", which is the one thing a fold entry must never
+    // mean. Whether a *plane* line is foldable is answered one step later, where the bank is open and its index can
+    // be asked for the unit its bits add (engine.cu's foldsrc note) -- a name in a ledger is not a unit.
+    if (!bank128::delta_tag(bank128::tag_from_name(out.tag))) {
         err = at + " arrives as " + (out.tag.empty() ? "no format_tag" : out.tag) +
-              ", and this build adds onto a streamed row only a LOWRANK_DELTA's coefficients or an"
-              " ACTIVE_CHAN_DELTA's masked channels: a BITPLANE_SLICE has no scale to add with until Step 3b'"
-              " puts one in its index";
+              ", and a streamed row is only ever answered in two pieces by a difference tag: LOWRANK_DELTA,"
+              " ACTIVE_CHAN_DELTA or BITPLANE_SLICE";
         return false;
     }
     return true;
