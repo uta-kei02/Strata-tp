@@ -1,0 +1,327 @@
+# Step 4 設計書: 全エキスパートを 128 MiB バンクと `tier_catalog` で統一する
+
+対象: `feat/step4-unified-bank-catalog`（基点 `main a8990d9fe`）。
+前提: Step 1（統一 128 MiB バンク・退避メタブック）・Step 2（差分エンコーダとホスト復号）・
+Step 3（方式 C の fold: `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）は `main` へ
+マージ済みで、本設計はその上にのみ載る。Step 1/2/3 の挙動は変えない。
+本ファイルの行番号は 4a 実装時点の実測（`rg -n` で機械確認）をそのまま書く。
+
+## 0. 確定方針（ユーザー回答 5 点）
+
+### 0.1 順序 — catalog を先に通し、全層 cut は 4b 以降
+
+`tier_catalog` をエンジン起動へ接続し、24,576 行の解決表と原本 GGUF / 分解済み `.bank128` の
+混在解決を先に成立させる（4a）。母艦全 48 層（397 banks / 46.84 GiB、3 節の実測）の実 cut は
+4b 以降で進める。**catalog なしの cut は無い**順で積み、cut の前に「引ける台帳」を置く。
+
+### 0.2 row 空間の正典 — `global_row = layer * NEXP + expert`
+
+- エンジン内部の絶対座標は **`global_row = layer * NEXP + expert`（`0 .. 24,575`、`model.hpp:43`
+  の `NL = 48` / `NEXP = 512`）を唯一の正典**とする。
+- asset 単位は **1 層 1 asset（既存の層 47 展開 11 banks 等）と多層/全層 asset の両方**を受理する。
+  ただし manifest / `.idx` の対応規則は次の 2 とおりを 1 つに絞らない:
+  - asset が自前の `.idx` を **0 起点の層内 row 番号**で持つ場合 → `Asset::row_base`（新規字段、
+    省略は 0）がその asset の第一行の `global_row` を宣言する。既存の `gatec-l47` 台帳は row 番号を
+    `0..511` で書いており（`logs/tmp/gatec_step1/plans/gatec-l47.manifest`）、`row_base = 24064`
+    を持つようになったときだけ同じ数字が絶対行になる。
+  - asset がすでに **絶対 row 番号**で `.idx` を持つ場合 → `row_base` を書かない（= 0）。
+- 解決式は **`global_row = asset.row_base + idx.row_id`**（`l4_catalog.hpp:20`）。4d の差分照合と
+  二重管理にはしない（差分 asset も同じ絶対行空間に載る。5 点の 5 参照）。
+
+### 0.3 帰化時の L1 定員・追い出し — 二段構えを維持
+
+帰化（`DISTILL_RW`）で席を書くとき的顺序は変えない: **hot 順の末尾との交換**（Step 1 設計）＋
+**`DISTILL_RW` 占有上限の明示 clamp**（`l2_bank_class.hpp` の tenant 枠）の二段構えを維持する。
+4a はこのどちらのルールも触らず、**席を書く前にその行の home を問う**だけを追加する（2.7）。
+
+### 0.4 Decode の正典 — 4a〜4d は Step 2b の再量子化席
+
+- 4a〜4d では **Step 2b の「1 回だけ再量子化して L1 席へ着席」が Decode の正典**のまま。
+  優先するのは **L2/L3 の読み出し元をバンクへ統一**すること（catalog が行ける行を `fill_row()` の
+  bank seam 経由で読む）であり、Decode の算術ではない。
+- Decode / L1 側の方式 C（Step 3 §7 の 3c 論点）は **4e として分離**して維持する。既存 `sm_75`
+  Decode カーネルの REG/STACK 0 差分制約と CUDA Graph 非破壊は 4e まで持ち越す。
+
+### 0.5 差分銀行の catalog 表現 — 独立 asset・同一マニフェスト第一級
+
+- 差分銀行は通常バンクと**同居させない**。自己完結の **delta asset**（`payload_class = DISTILL_RW`、
+  `format_tag = LOWRANK_DELTA | ACTIVE_CHAN_DELTA | BITPLANE_SLICE`）のまま、**通常エキスパートと
+  同一个の `tier_catalog` マニフェストへ第一級エントリとして載せる**。
+- これで `graduates.txt` / `FNX_PF_DELTA_FOLD_SRC` という**特例の手編集台帳**は、catalog を読む
+  ための引数へ縮まる（4c で本来の第一級経路へ移す。それまで 4a は両方読める状態を保つ）。
+- **不変バンクの clean drop**（`xmoe_rw` 側 `2e852d3` の `clean_droppable`）と **`DISTILL_RW` の
+  世代更新**は分離して維持する。世代更新中の delta asset を clean drop 対象にしない。
+
+## 1. 現況の残存境界（生 GGUF 直読と `.bank128` / `tier_catalog`）
+
+Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` の STEP4-AUDIT と同じ）。
+
+- **(A) hot path は `.bank128` を 1 行も読んでいない。** 4a の作業ツリーでも `expert_fill::RowGeo::bank`
+  を代入している箇所は **0 件**（`grep -rn '\.bank\b *=' src/` の答えは `delta_fold.hpp:952` /
+  `engine.cu:2676` / `l2_banks.cu:1088` / `l2_evac_book.hpp:111` / `l2_naturalize.hpp:148` /
+  `l4_catalog.hpp:305` だけで、いずれも別 struct の field 名が同じだけ）。bank seam を使う本番経路は
+  無く、呼び手はすべて GGUF 幾何:
+  `model.cpp:955 / 1056 / 1132 / 1352 / 2446 / 2502 / 2518`（初期ロードと L1/L2/L3 配置）、
+  `l2_banks.cu:353 / 958 / 965`（demote/promote と `fill_from_file`）、
+  `l2_offload.cu:4300-4320`（2Q 補充）、`l2_pf.cu:2050-2069`（stream slot 充填の `touch_row` /
+  `fill_row`）、`prefill.cu:1912 / 1975`。
+- **(B) `tier_catalog.hpp` は CLI 専用だった。** Step 4a まで engine 側の include は 0
+  （`src/` で `tier_catalog.hpp` を読むのは `bank_split.hpp:50` と `bank128.hpp` 経由のみ）。
+  `Catalog::add / refresh / find` は `tier_catalog.hpp:705 / 733 / 765`、route 表は
+  `route_allows()` `tier_catalog.hpp:106-133`（`hdd` は `decode_hot` で常時拒否 `:116-119`、
+  `prefill_batch` は pages-back の約束でも開かない `:121-130`）。**4a はこの 2 つ
+  （`Catalog::refresh` の 1 stat/ledger と `route_allows`）を engine へ初めて接続する。**
+- **(C) 差分銀行は operator の手編集 2 台帳。** `FNX_L2_NATURALIZE_SRC`
+  （`l2_naturalize.hpp:525`、未知 key 即拒否 `:97-103`）と `FNX_PF_DELTA_FOLD_SRC`
+  （`delta_fold.hpp:898`）。`Home::GgufSpan`（`l2_evac_book.hpp:34-45`）が GGUF 直結の核で、
+  `l2_banks.cu:1100/1104/1111/1166-1168` が使う。`l2_offload.cu` / `l2_pf.cu` / `l2_dec.cu` は
+  `Home` を 1 回も参照しない。`l2_evac_book.hpp:282` に
+  「until a catalog step gives a GGUF row a key of its own」と残してあった钩が、まさに 4a の 2 節。
+- **(D) Decode は arena 専用。** `l2_dec.cu:585`（arena 無しなら従来）、`:590` `FNX_L2_DEC`、
+  `:594/:596-598` の Q8_0 拒否。bank 参照・差分参照は 0 → Step 3 の方式 C は Prefill にしか届いて
+  いない（0.4 の 4e がここを埋める）。
+- **(E) 統一の土台はすでにある。** `expert_fill.hpp` の `Bank`（`:55`）/ `BankRow`（`:43`）/
+  `RowGeo::bank`（`:93-95`）/ `fill_row()`（`:200` が bank を优先）/
+  `fill_row_from_bank()`（`:186` で `row_id`・`bytes`・`dtype`・`quant` を照合）/
+  `read_spans()`（`:242`、**bank 幾何は span を返さない**＝ページ返却の約束が無い）。
+  `bank128::Reader`（`open` / `index` / `verify_rows` / `read_row`）を 1 bank 1 本で使い回す実装
+  （多重 lease 禁止）は `engine.cu:1756` の `NatBank::rd`、open が `engine.cu:1936`、読みが
+  `engine.cu:2115 / 2135 / 2875`。ただしこれは**帰化と差分 note のために開く Reader**で、4b が欲しいのは
+  これを層単位・catalog 起点へ拡張すること。
+  → **4b/4c で新しく書くべき算術は 0 に近い。足りないのは「どの asset を引くか」だけ**だった。
+  それが 4a の解決表である。
+
+## 2. Step 4a の設計（`FNX_L4_CATALOG` 既定 OFF・非侵襲）
+
+### 2.1 ノブ契約
+
+| ノブ | 既定 | 意味 |
+| --- | --- | --- |
+| `FNX_L4_CATALOG` | 空（未設定＝OFF） | `:` 区切りで manifest（ledger）パスを並べる。読み込みは 1 度、その後は size/mtime が動いた台帳だけ再読（2.4） |
+
+- **OFF 契約:** 未設定か空文字のとき、`l4cat::armed()` は `l4_catalog.hpp:65` の 1 回のポインタ
+  検査で false を返す。`l4_note()` は最初の 1 行で return し、**台帳を開かない・stat しない・
+  解表を確保しない・印字 0 バイト**。`l4_route_ok()` は何も尋ねずに `true`（＝従来の GGUF 読み）。
+  確保されるもの 0、`mlock` 増 0、`cudaStreamCreate` 増 0。
+- ON のときの確保は **解表 `rows_` 1 本だけ**: `NL * NEXP = 24,576` 個 × `sizeof(Answer) = 24 B`
+  ＝ **589,824 B（0.56 MiB）**、heap の anonymous。pinned ではない。
+- 1 つの台帳が壊れても run は落ちない（fail-closed は「行」ではなく「台帳」に対して働く、2.4）。
+
+### 2.2 24,576 行の解決表（`l4_catalog.hpp`）
+
+- 台帳を 1 本ずつ `tier::load_manifest` で読み（別 model_id の台帳は catalog に入れない）、
+  asset ごとに `path_knob` / `idx_knob` を解決 → `stat` 1 回 → 記録 size と実 size を比べ →
+  `load_idx` → `tier::check_asset`（`payload_crc64` 一致・index と ledger の対応）を通過したものだけ
+  行を張る。
+- 行の主張は `global_row = asset.row_base + idx.rows[k].row_id`。**先に named った ledger が勝つ**
+  （second claim は `rows_conflict` に計上して行を取らない）。
+- model の行数を超える row 番号は `rows_range` に計上（`rows_[24576]` は存在しない、`answer()` は
+  nullptr）。ファイルが未マウントの asset は `payload_missing`（行は張る、`present = false`）。
+  記録 size と実 size が食い違った asset は **drop**（`payload_stale`）で、その行は原本 GGUF に戻る。
+- 集計は `Counts`（`l4_catalog.hpp:80-96`）の 15 項目。Gate C の 1 行はこの数値をそのまま印字する。
+
+### 2.3 route gate — L5（HDD）を hot path から閉じる
+
+`Ledger::route_ok(global_row, route, hand_back_pages, err)`（`l4_catalog.hpp:160-175`）は
+`tier::Catalog::allow()` → `route_allows()`（`tier_catalog.hpp:106-133`）へそのまま落ちる。
+
+| 状況 | 返答 |
+| --- | --- |
+| 表がその行を知らない（`bank == false`） | **allow**。従来の GGUF 読みそのもの |
+| model に無い行番号 | **allow**。gate は byte を拒否するのであって arithmetic を拒否しない |
+| nvme asset + どの route | allow |
+| hdd asset + `RouteDecodeHot` | **refuse**（platter を decode miss で触らない） |
+| hdd asset + `RoutePrefillBatch` | **refuse**。`hand_back_pages = true` でも開かない（`:121-130`） |
+| hdd asset + `RoutePromote` / `RouteSplit` / `RouteCatalog` | allow（offline の読みは許されている） |
+
+### 2.4 fail-closed と invalidation
+
+- 台帳が読めん／壊れてる場合は **理由 1 行**（`fnx: l4cat: <boundary>: <why> -- every row keeps
+  answering from the original`）を出して従来の GGUF 経路へフォールバックする。catalog が refused の対象であって、row は refused しない。
+- `refresh()` は **ledger 1 本につき stat 1 回**（`tier_catalog.hpp:733`、size と second 精度の
+  mtime を比べる）。動いた台帳だけ再読し、**1 本でも parse できなかったら commit しない**（`-1`）。
+  parse できなかった pass は stamp を更新せず、次の boundary で再び `-1`（壊れた台帳が黙って
+  正典へ昇格しない）。`-1` の間、engine の手前には**last good table** がそのまま残る。
+- 印字は `say()`（`l4_catalog.hpp:344-354`）で **1 行＋initial refusal があるときだけ 2 行目**。
+  OFF ではこの関数へ届かない。
+
+### 2.5 engine 側の接线（`engine.cu`）
+
+- `#include "l4_catalog.hpp"`（`engine.cu:20`）。
+- `l4_state()` / `l4_note(at)` / `l4_route_ok(row, route, err)`（`engine.cu:186-226`）。
+  `at` を渡すのは「load の line」と「naturalize の line」を分けるため。
+- **load の末尾**（`engine.cu:1235-1236`）: `l4_note("load")`。`load_phase` の計測は armed のときだけ
+  （OFF では trace の line 自体が増えん）。
+- `Engine::fold_source_note()` → `l4_note("load hook")`、`Engine::naturalize_seats()` →
+  `l4_note("naturalize")`。いずれも OFF では 1 test で return。
+- naturalize の arm ループ（`engine.cu:2332-2360`）: 席を動かす前に
+  `l4_route_ok(layer * NEXP + expert, RouteDecodeHot)` を尋ね、refuse された organ は
+  `OUT_REFUSED`（`st.rows[k].why` に理由、`said = true` で二重印字なし）＋ `unplugged` 計数。
+  印字は 16 件まで、残りは 1 行に集約。
+
+### 2.6 Gate B の罠を踏まん規律
+
+- `l4_catalog.hpp:60-63` の knob は **`static const char*`**。function-local の
+  `static std::string` や `std::string::resize(n)` を `.cu` 側の TU に置くと、その TU が
+  fatbin pull を増やす（`docs/step1_unified_128m_bank_design.md` §5、
+  `docs/step3_delta_fold_design.md` §10.8 の既知罠）。`l4cat::Ledger` は members を持つクラスで、
+  その members は engine TU で instantiate される（undefined symbol が link line を上らへん）ため、
+  `l4_state()` の function-local static で置く。
+- 4a は **新規 `__global__` を 1 つも追加せんの**で、Gate B は「既存 3,542 シンボル差分 0 行・
+  追加 0 行」で合格となる（5 節）。
+
+### 2.7 4a が「使う」答えと「使わん」答え
+
+- 4a が実際に判断へ使うのは **route gate（2.3）だけ**（naturalize の席）。
+- 解決表の残りの数（rows_bank / rows_present / stale ...）は **印字して観測させるだけ**。
+  4b で `fill_row()` の bank seam をこの表へつなぎ、4c で catalog から差分銀行を引く。
+  だから 4a の run は「何を言ったか」以外は何も変えん。
+
+### 2.8 Gate C 資産（`logs/tmp/gatec_step1/make_l4a_assets.py`）
+
+- Run 9b がエンジンへ渡すのは `:` 区切りで **2 枚だけ**。
+  - `plans/l4a/l4a_anchored.manifest`: 既存 layer 47 の銀行 11 枚へ `row_base = 47 * 512 = 24064` を
+    与えた版。エンジン絶対行は `row_base + .idx の row_id`（`tier_catalog.hpp:271-277`）。
+    `row_base` を省いた旧台帳は 0 を意味したまま 1 バイトも変わらん（後方互換）。
+  - うち銀行 1 枚（`0008`）だけを platter へ写す。payload は元と同一 crc のまま
+    `${ZB128_HDD}/gatec-l4a/gatec-l47-0008.bank128` へ置き、`.idx` の `tier_hint` だけ `hdd` へ
+    書き直して `idx_crc64` を封り直す（封い方は `bank128.hpp:778` の `seal_crc()`、エンジンの検査は
+    `bank128.hpp:1248-1250`）。**書き場所も hdd ノブ配下でないと台帳が立たん**（`tier_catalog.hpp:486-490`
+    は tier の言葉ではなく env knob の一致を見る）。
+  - `plans/l4a/l4a_twin.manifest`: 「1 model 1 台帳」規則（`tier_catalog.hpp:713-718`）の実演用。
+    **エンジンへは渡さん**（渡すと `already describes` で台帳ごと拒否され、`s4a_counts` の期待と衝突する）。
+    `check_inputs.py` の語彙検査にだけ出す。
+- 期待値は python が計算して 13 字段で印字し、runner が `say()` の 15 字段順へ写す。
+  - python: `2 14 2 12 516 516 0 0 0 0 1 1 1`
+  - engine 15 字段（`l4_catalog.hpp:344-357` の順）:
+    `ledgers 2 / assets 14 / rows_bank 516 / rows_total 24576 / rows_present 516 / originals 2 /`
+    `ledgers_refused 0 / assets_refused 0 / rows_range 0 / rows_conflict 0 / payload_missing 0 /`
+    `payload_stale 0 / decode_refused 1 / prefill_refused 1 / stats 12`
+  - `rows_total` は**モデルの行数**（`model.hpp:43` の `NL = 48` / `NEXP = 512`）で、台帳が知る行数では無い。
+  - `stats 12` は `.idx` を持つ asset 12 枚だけ stat する勘（原本 GGUF 2 枚は表が number を持つので stat せんの）。
+- veto は **1 席**。platter が答える行のうち expert 448（layer 47 → 絶対行 `47 * 512 + 448 = 24512`）を
+  `plans/graduates.txt` が帰化 organ として要求するので、naturalize の arm が
+  `l4_route_ok(row, RouteDecodeHot)` に拒否されて `OUT_REFUSED` になる（`engine.cu:2332-2360`）。
+  実際にエンジンと同じ読み方をした probe（`logs/tmp/s4a_probe/l4_counts_probe.cpp`）は
+  `row 24512` で `decode_ok = 0`、`decode refuses 1 / prompt batch 1` を返し、python の期待と
+  1 字段もズレんかった（`run_gatec_step1.sh` の `s4a_veto` が同じ 1 席を見る）。
+- runner パーサの落とし穴 2 つ（実装済み・`mock/mock_check.sh` に回帰ケースあり）。
+  - 印字語 `l4cat` に **数字の 4** が含まれるので、`sed 's/.*l4cat: load: //'` で接頭辞ごと落としてから読む。
+  - loadtrace のミリ秒は `engine: l4 catalog (...)` の **`)` の後**に続く。regex は
+    `engine: l4 catalog[^)]*\)[^0-9]*[0-9]+\.[0-9]+`。
+- **4b で直す残題**: Gate C の cut CLI（`logs/tmp/gatec_step1/bank_split` = Step 1、
+  `bank_split_step2` = Step 3b′）は `row_base` を白名单外として拒否する
+  （`"which this format does not define"`）。だから l4a の 2 枚は `plans/l4a/` へ別置きして、
+  `step_1b` の `plans/*.manifest` を歩く verify / catalog ループの外に置いてある（6 節）。
+
+## 3. 棚卸し §5 の未確認事項 — 一次ソース裏取り結果
+
+`logs/tmp/s4a_gguf_layers.txt`（母艦 shard 2 本の GGUF header を read-only で歩いた実測、
+`logs/tmp/gatec_step1/gguf_scan.py` 系）から確定した数。
+
+- **全 48 層が MoE / 512 experts**（`layers found: 48`）。expert tensor は每層
+  `blk.L.ffn_gate_exps.weight [2560, 640, 512]` と `blk.L.ffn_down_exps.weight [640, 2560, 512]`。
+- gate の量子化: **`IQ2_S` 20 層 / `IQ3_XXS` 17 層 / `IQ3_S` 10 層 / `IQ4_XS` 1 層（layer 47）**。
+  down: **`IQ4_NL` 39 層 / `Q2_0` 9 層**。→ 母艦は**層ごとに量子化形式が違うheterogeneous** model。
+- その結果、**wide 1 行の byte 数は 7 通り**:
+  `1,510,400`（5 層）/ `1,715,200`（3）/ `1,868,800`（1）/ `1,971,200`（15）/ `2,176,000`（14）/
+  `2,329,600`（9）/ `2,662,400`（1 = layer 47）。
+- 母艦 expert 実量 = **50,292,326,400 B = 46.84 GiB**（24,576 行の合計）。
+  128 MiB バンクへ cut すると **397 banks**（6 banks × 5 層 / 7 × 3 / 8 × 16 / 9 × 23 / 11 × 1）。
+  - Step 4 棚卸しで暫定見積もった **528 banks / 60.94 GiB（65,431,142,400 B）は過大**。
+    これは**全層を layer 47 の 1 行 2,662,400 B で uniform と仮定した数**で、実際は 397 banks /
+    49.63 GiB（bank space）に収まる。4b の disk 見積もりはこの 397 を使う。
+- **`plans/geometry.json` の `row_wide_bytes = 2,662,400` は layer 47 の行幅**であり、全層の定数
+  では無い（`step2_delta_naturalize_design.md:247` の 3 段構造＝ gate 512 行 → up 512 行 → down 全幅
+  の合計が layer 47 で 2,662,400 B）。
+- 実ログの「1 行あたり 2.05 MiB」の正体: `s3bon/strata-tp.log` の `streamed 10310 / 21115 MiB` は
+  `21115 / 10310 = 2.048 MiB/行`。**stream された行は複数層の混在**なので、これは層 47 の 2.54 MiB
+  とは最初から別の数。母艦全体の平均は `46.84 GiB / 24,576 = 1.951 MiB/行`で、2.048 は
+  「stream 対象が 2.08 / 2.22 / 2.54 MiB 層へ偏った平均」として整合する（層別内訳の実測 print は
+  無いので、偏りの正確な内訳は要確認のまま）。
+- **帰結（4b への制約）**: 行幅は層の関数。`fill_row()` の bank 照合
+  （`expert_fill.hpp:191` の `br.bytes == fg.gs + fg.ds`）は**層ごとに違う正しい width**を要求する。
+  全層を 1 つの `row_wide_bytes` で cut した台帳は layer 47 以外で reject される（＝それが正しい）。
+
+## 4. 段階分割（4b 〜 4e）
+
+| tag | 責務 | 変更ファイル | 新規ノブ | Gate | 最大のリスク |
+| --- | --- | --- | --- | --- | --- |
+| 4b | 解決表を **`fill_row()` の bank seam へ接続**（demote/promote/refill の読み出し元を catalog 経由に。行幅は層ごと） | `engine.cu`、`l2_banks.cu`、`expert_fill.hpp`（呼び出し側のみ）、`l2_offload.cu` | `FNX_L4_ROWS=0`（既定 OFF） | A: bank / GGUF 同一 bytes 一致・stale/dtype/width 不一致拒否。B: 既存 3,542 シンボル差分 0 行（新規 kernel 0 のまま）。C: `VmSwap` 非増・`decode tok/s` 非劣化 | bank geometry の page-return 欠落（`expert_fill.hpp:242-247`）で burst hand-back が空振りしない保証 |
+| 4c | 差分銀行を **catalog の第一級 entry** から引く（`graduates.txt` / `FNX_PF_DELTA_FOLD_SRC` を catalog 経由に縮める） | `engine.cu`、`delta_fold.hpp`、`l2_naturalize.hpp`、`bank_split.hpp`（delta ledger の `row_base` 運用） | `FNX_L4_DELTA=0`（既定 OFF） | A: 3 タグ対応・base_digest 16 hex・row_base の绝对対応。B: 同上（`k_delta_apply*` の 3 kernel は不変）。C: 3 タグ全発火・`travels < plain` 維持 | 世代更新中の delta asset を clean drop して base が消える race（0.5 の分離） |
+| 4d | 母艦**全 48 層の `.bank128` 実 cut**（397 banks）と NVMe/HDD 配置・`mark_l1_owned`（`l2_fill_order.hpp:107`）運用 | tool 側（`bank_split`）＋ operator 台帳 | 既存の plan JSON の `row_base` を全層分書く | A: 全 48 層の解表が 24,576 行すべて埋まる・行幅一致。B: kernel 不変。C: 起動秒・`fill` 実測 | HDD 配置層を decode が引く運用ミス（gate が閉じる＝fail-closed で助かる） |
+| 4e | **Decode / L1 側 方式 C（3c）**。arena 行の差分参照と出力側加算 | `l2_dec.cu`、`delta_apply.cu`（kernel 追加）、`l2_evac_book.hpp` | `FNX_DEC_DELTA_FOLD=0` | B: **新規独立 kernel のみ追加**・既存 decode カーネル REG/STACK 差分 0 行・CUDA Graph 非破壊 | 既存 decode 席との数値分岐（0.4 の正典を割らんこと） |
+
+## 5. Gate A / B / C 合格基準（4a 実測値つき）
+
+- **Gate A（CPU）:** `engine/src/split/tools/l4_catalog_engine_test.cpp`（新規・CMake の test list 登録
+  済み）が 5 節を検証する。
+  1. **anchor:** `Asset::row_base` は省略 0・後方互換（anchor 無し台帳の dump は Step 4a 前の byte と
+     同一）、`row_base` を書いた台帳は round trip で byte-identical、非数値 / 負数は field 名付きで拒否。
+     `Plan::row_base` / `DeltaPlan::row_base` は cut の全 asset へ伝搬（delta cut は base と同一絶対行へ）。
+  2. **解表:** 3 ledgers / 8 assets / 1 original / 24,576 rows に対し **`rows_bank 27`**（層 47 の
+     10+3、絶対 cut 3、archive 3、clone の空き 2、over の 6）、**`rows_present 24`**、
+     `payload_missing 1`、**`rows_conflict 3`**（先に named った者が勝つ）、`rows_range 2`
+     （model に無い行）、archive asset は `decode_refused 1 / prefill_refused 1`。
+  3. **route gate:** 層 47 の nvme bank は allow、archive 行は decode miss / prompt batch 拒否
+     （pages-back の約束でも開かない）、promote / split / catalog は allow、**表の知らない行と model の
+     外の行は allow**。
+  4. **動く台帳:** 壊台帳は counted して表は減らさん。**file が台帳の記録 size から動いた bank は
+     drop**（`payload_stale 1`）→ その行は原本へ戻り、空き行は 2 番目 ledger が取る（再構築であって
+     boot の真実ではない）。heal すれば `refresh 1` で戻る。台帳が動かんで parse できないなくなると
+     **`-1` で last good table を保持**、次の boundary でも `-1`（stamp は parse 出来た pass しか
+     commit せんの）、repair されれば `refresh 1` と count 0。
+  5. **ノブ 2 位置:** `fork` した child で stderr を file へ `freopen` し、OFF は **0 byte**＋解表 0、
+     ON は `fnx: l4cat: load:` / `of 24576 rows` / `decode refuses 1` を言う。
+   6. **1 model 1 台帳:** 同じ model を 2 枚で named った場合は **2 枚目が `already describes` で拒否**
+      （`tier_catalog.hpp:713-718`）され、`ledgers_refused 1` に計上される。そのときの解表は 1 枚だけで
+      読んだ場合と行数・asset 数とも同一（＝拒否は「黙って無視」ではなく「数えて前の表を保つ」）。
+   7. **stat は 1 asset 1 回:** `.idx` を持つ asset の数だけ `stats` が増える（`l4_catalog.hpp:257`）。
+      印字の `(N stat)` はこの数で、`Counts::stats` を `build()` の tail で写さんかった時代は
+      `(0 stat)` と噓を言っていた（`l4_catalog.hpp:328` で是正・この check で固定）。
+  - **Gate A 実測**（`logs/tmp/s4a_cpp.sh` → `logs/tmp/s4a_gateA_cpp.txt`）:
+    `cpp_tests=43 pass=42 fail=1 build_diag_total=0`、fail は `card_check_test`（GPU 要り・既知）のみ、
+    新規 `l4_catalog_engine_test: ok (0 failures)`。
+    Python は `logs/tmp/s4a_py.sh` → `logs/tmp/s4a_gateA_py.txt` で
+    `suites=9 suites_failed=0 / tests_ran=302`（9 モジュールすべて `rc=0`）。
+- **Gate B（改訂基準・新規 kernel 0）:** `build_sm75` 増分 build RC=0・warning 0。
+  `cuobjdump --dump-resource-usage -arch sm_75` を **Step 3 merge 済み `main` 基準
+  `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 symbols）** と機械比較し、**既存全シンボル差分 0 行・
+  追加 0 行**、ELF `sm_75 34 / sm_120 35 / sm_120a 1` 不変、new build MD5 を記録。
+  出荷 `engine/strata-split-2-sm75 = 7eb606540e4b51cf0e62c7dc9229582f` は不変。
+  - **Gate B 実測**（`logs/tmp/s4a_gateB.sh` → `logs/tmp/s4a_gateB.txt`）: `build_rc=0`、
+    `build_warning_lines=0`（新規 warning 0）、`res_lines=7533`、**`raw_diff_lines=0`**、
+    `sym_records 3542 -> 3542`（`existing_symbol_changed_or_gone=0`・`added_symbol_records=0`）、
+    ELF `sm_75 34 / sm_120 35 / sm_120a 1`、**new build MD5
+    `d2aaeaa24a728aa1154371979face223`**、出荷 `7eb606540e4b51cf0e62c7dc9229582f` 不変。
+    ランナーの `--step4a` はこの MD5 を `STAGE_MD5` として要求する。
+- **Gate C（`--step4a`・GPU 実機）:** Run 9a = `FNX_L4_CATALOG` 未設定、Run 9b = 既存層 47
+  manifest ＋ L5（HDD）manifest を込めて起動。判定は
+  **起動秒差（99 percentile ではなく same-phase 比較）**・**行解決件数（`of 24576 rows` と
+  `answer from a cut bank` の数が 9b での増減）**・**L5 拒否件数（`decode refuses` /
+  `naturalize:` の refuse 行）**・`det_sanity`・`VmSwap` 非増（`smaps_rollup`）・全バンク active 復帰・
+  `Xid 0`・`8010 /health=200` 自動復旧。`SHIP_MD5 = 7eb606540e4b51cf0e62c7dc9229582f`。
+  - 判定名は `s4aoff_quiet`（9a が `l4cat:` を 0 行）、`s4a_counts`（15 字段が 2.8 の期待と一致）、
+    `s4a_rows`（516 / 24,576 と 516 present）、`s4a_l5_gate`（decode 1 / prefill 1）、`s4a_veto`
+    （row 24512 の 1 席が `OUT_REFUSED` で `done:` の refused に 1）、`s4a_boot`（loadtrace の実 ms）、
+    `det_soft_cmp det_s4aon_vs_s4aoff`（4a は配送も席も変えんので同一答え）、`s4a_banks_home`、
+    `s4a_vmswap`（解決表 24,576 × `sizeof(Answer)` 24 = 589,824 B を上限勘定にする）。
+  - GPU 非接触の確認: `bash -n run_gatec_step1.sh`、`bash run_gatec_step1.sh --step4a --dry-run`、
+    `bash mock/mock_check.sh`。mock は `l4_*` 11 系の判定向きを含む。
+
+## 6. 4b で決める残論点
+
+- `RowGeo::bank` をどの boundary で立てるか（load 時に 1 層 1 Reader か、必要時に open して lease を
+  返すか）。`engine.cu:1863-1874` の「1 bank 1 Reader」を層単位へ広げると Reader が 48 本になる。
+- bank geometry の **page hand-back が 0 span**（`expert_fill.hpp:242-247`）であることを、
+  `l2_banks.cu` の burst hand-back 側どう扱うか（空 list で正しく「返さん」と分かる形にしたい）。
+- catalog に原本 GGUF 行の key を与える形（`l2_evac_book.hpp:282` の钩）。`Home::GgufSpan` を
+  catalog 経由へ置き換えるのは 4c か 4d か。
+- 帰化 asset の `resident_default` と `DISTILL_RW` 枠の clamp 値（0.3 の二段構えの実数）。
+- HDD 配置の層（L5）を **decode が永遠に引かんと保証**する運用側契約（`xmoe_rw` `2e852d3` の
+  `l4_policy.py` との接合）。
+- **cut CLI が `row_base` を知らん**（2.8）。`logs/tmp/gatec_step1/bank_split`（Step 1）と
+  `bank_split_step2`（Step 3b′）は manifest の語彙を白名单で検査し、`row_base` を
+  `"which this format does not define"` で落とす。4b で全層 cut を書くとき、この 2 つの CLI が
+  `row_base` を**書いて also 通す**側へ直し、`check_inputs.py` の語彙にも正式な field として昇格させる
+  （4a は読み側だけ実装済みで、書き側は l4a 台帳を `plans/l4a/` へ別置きして回避している）。

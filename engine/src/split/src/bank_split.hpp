@@ -377,6 +377,11 @@ struct CutIn {
     book::Delta delta;     // only meaningful with a delta tag, and then never empty
     int rows_per_bank_max = 0;
     long long first_bank_index = 0;
+    // Step 4a's anchor, written onto every bank this cut produces (tier_catalog.hpp's Asset::row_base). A plan that
+    // numbered its rows absolutely -- first_row counting from layer * nexp -- leaves this at 0 and the ids it wrote
+    // are already absolute. A plan that numbered a layer's experts from 0 names that layer's first absolute row
+    // here, so one number finds the plain bank and its delta bank alike (docs/step4_unified_bank_catalog_design.md 2.2).
+    long long row_base = 0;
     std::string out_dir;       // a real directory, already created
     std::string asset_prefix;  // no '/', because the name is one file
     std::vector<RowPlan> rows;
@@ -1223,6 +1228,12 @@ struct Plan {
     bool dirty = false;
     int rows_per_bank_max = 0;
     long long first_bank_index = 0;
+    // Step 4a's anchor for the ledger this plan writes (tier_catalog.hpp's Asset::row_base, and the reason a delta
+    // bank and a plain bank for one organ share a number). A plan whose groups number their rows absolutely --
+    // first_row counting from layer * nexp -- leaves this at 0; a plan cut layer by layer from 0, which is what this
+    // repo has cut so far (plans/plan_mother.json numbers layer 47's experts 0..511), names the layer's first
+    // absolute row here. Absent means 0, so a plan written before Step 4a cuts the ledger it cut then.
+    long long row_base = 0;
     std::string out_knob;
     std::string asset_prefix;
     SourcePlan source;
@@ -1255,7 +1266,7 @@ struct Plan {
         if (!book::json_parse(text, root, err)) return false;
         static const char* const kKeys[] = {"model_id", "family", "payload_class", "format_tag", "dirty",
                                             "rows_per_bank_max", "first_bank_index", "out_knob", "asset_prefix",
-                                            "source", "manifest", "flat", "groups"};
+                                            "source", "manifest", "flat", "groups", "row_base"};
         const char* what = "a plan";
         if (root.type != book::Json::Obj) {
             err = "a plan is not an object";
@@ -1282,6 +1293,12 @@ struct Plan {
             return false;
         }
         if (!book::as_int(root, "first_bank_index", p.first_bank_index, what, err)) return false;
+        // Optional, absent means 0, and a plan written before Step 4a cuts exactly the banks and the ledger it cut.
+        if (root.member("row_base") && !book::as_int(root, "row_base", p.row_base, what, err)) return false;
+        if (p.row_base < 0) {
+            err = "a plan's row_base is below zero, and a row number below the model's first row answers nothing";
+            return false;
+        }
         if (!book::as_str(root, "out_knob", p.out_knob, what, err)) return false;
         if (!book::knob_shape(p.out_knob)) {
             err = "a plan's out_knob has to be exactly ${NAME}, and this one is " + p.out_knob;
@@ -1411,6 +1428,7 @@ struct Plan {
         in.source = source.record();
         in.rows_per_bank_max = rows_per_bank_max;
         in.first_bank_index = first_bank_index;
+        in.row_base = row_base;   // carried, not consumed: the packer writes row ids, the ledger writes the anchor
         in.out_dir = out_dir;
         in.asset_prefix = asset_prefix;
         in.rows = rows;
@@ -1447,6 +1465,7 @@ struct Plan {
         for (std::size_t k = 0; k < banks.size(); ++k) {
             tier::Asset a;
             if (!bank_asset(out_knob, banks[k], a, err)) return false;
+            a.row_base = row_base;   // the same anchor on every bank of this cut: the ids are absolute across it
             assets.push_back(a);
         }
         int widest = 0;
@@ -1947,6 +1966,11 @@ struct DeltaPlan {
     bool dirty = false;
     int rows_per_bank_max = 0;
     long long first_bank_index = 0;
+    // Step 4a's anchor, the same field the plain plan carries. A delta's rows keep their base's row ids, so a delta
+    // cut made for layer 47's experts 500..511 numbers them 500..511 and sits at row_base = 47 * 512; a cut made
+    // against an absolutely numbered base leaves this at 0. Absent means 0, which keeps every delta bank written
+    // before Step 4a -- and the ledger that came with it -- meaning exactly what it meant then.
+    long long row_base = 0;
     std::string out_knob;
     std::string asset_prefix;
     int rank = 0;            // LOWRANK_DELTA
@@ -1969,7 +1993,8 @@ struct DeltaPlan {
         if (!book::json_parse(text, root, err)) return false;
         static const char* const kKeys[] = {"model_id", "family", "payload_class", "format_tag", "dirty",
                                             "rows_per_bank_max", "first_bank_index", "out_knob", "asset_prefix",
-                                            "rank", "plane_index", "scale", "quant", "base", "diff", "manifest"};
+                                            "rank", "plane_index", "scale", "quant", "base", "diff", "manifest",
+                                            "row_base"};
         const char* what = "a delta plan";
         if (root.type != book::Json::Obj) {
             err = "a delta plan is not an object";
@@ -1989,6 +2014,12 @@ struct DeltaPlan {
         if (!book::as_bool(root, "dirty", p.dirty, what, err)) return false;
         if (!json_i32(root, "rows_per_bank_max", p.rows_per_bank_max, what, err)) return false;
         if (!book::as_int(root, "first_bank_index", p.first_bank_index, what, err)) return false;
+        // Optional, absent means 0, and a delta plan written before Step 4a cuts exactly the bank and the ledger it cut.
+        if (root.member("row_base") && !book::as_int(root, "row_base", p.row_base, what, err)) return false;
+        if (p.row_base < 0) {
+            err = "a delta plan's row_base is below zero, and a row number below the model's first row answers nothing";
+            return false;
+        }
         if (!book::as_str(root, "out_knob", p.out_knob, what, err)) return false;
         if (!book::as_str(root, "asset_prefix", p.asset_prefix, what, err)) return false;
         if (!json_i32(root, "rank", p.rank, what, err)) return false;
@@ -2476,6 +2507,7 @@ inline bool delta_ledger(const DeltaPlan& plan, const std::vector<Bank>& banks, 
     for (std::size_t k = 0; k < banks.size(); ++k) {
         tier::Asset a;
         if (!bank_asset(plan.out_knob, banks[k], a, err)) return false;
+        a.row_base = plan.row_base;   // the same anchor on every bank of this delta, as on a plain cut
         assets.push_back(a);
         const int seats = (int) banks[k].idx.rows.size();
         if (seats > widest) widest = seats;

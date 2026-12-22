@@ -17,6 +17,7 @@
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
 #include "delta_fold.hpp"   // Step 3a: which of those rows a prompt pass may answer in two pieces instead of one
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
+#include "l4_catalog.hpp"   // FNX_L4_CATALOG: which ledger says where a row's bytes sleep, and what a route may reach
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
 #include <cuda_runtime.h>
@@ -169,6 +170,58 @@ inline int l3_step(const char* name, int def, int hi) {
         return cap;
     }
     return (int) v;
+}
+
+// FNX_L4_CATALOG: the L4 / L5 ledger, read at the engine's own boundary and turned into one absolute table of
+// row -> asset (src/l4_catalog.hpp, docs/step4_unified_bank_catalog_design.md 3). Step 4a only *asks* the two
+// questions that table answers -- which rows a cut bank would answer, and whether this route may reach them -- and
+// prints what it counted. Nothing is seated, copied or refused that a run without the knob would not do: unset or
+// empty, the whole path below is one test on a pointer, so the mother ship's GGUF answers every row the way it
+// always did.
+//
+// The state is a function-local object of a class with members, the way nat_state() below holds the graduation's:
+// a vector's members are instantiated in this translation unit, so no undefined symbol reaches the link line and no
+// archive member (and no cubin nobody launches twice) follows it -- the trap step1 design 5 and step3 design 10.8
+// both record. The knob itself stays a `static const char*` inside l4_catalog.hpp for the same reason.
+l4cat::Ledger& l4_state() {
+    static l4cat::Ledger s;
+    return s;
+}
+
+// Read every ledger the knob names, once, and after that re-read only one whose size or mtime moved -- the rule
+// tier_catalog.hpp keeps at :715: one stat per ledger per boundary, never a rescan. `at` names the boundary in the
+// line, so a load line and a naturalize line about one table can be told apart. Off, this is one test and a return:
+// no ledger opened, no index read, and not one word said.
+int l4_note(const char* at) {
+    if (!l4cat::armed()) return 0;
+    l4cat::Ledger& L = l4_state();
+    std::string err;
+    if (!L.opened()) {
+        if (!L.open(NL, NEXP, "", err)) {
+            // fail-closed the way the rest of the tree does it: the catalog is what is refused, never the row.
+            // Every row keeps answering from the GGUF, and the run says why the ledger did not.
+            std::fprintf(stderr, "fnx: l4cat: %s: %s -- every row keeps answering from the original\n",
+                         at ? at : "armed", err.c_str());
+            return -1;
+        }
+        L.say(at);
+        return 1;
+    }
+    const int moved = L.refresh(err);
+    if (moved != 0) L.say(at);   // moved, or moved and refused: either way the line names what changed
+    return moved;
+}
+
+// May this route reach the bytes this row's ledger names? A row the catalog does not know is not a refusal: it is
+// the GGUF read that has always happened, so the answer is yes and the run is the run it always was. Off, this
+// never asks the question at all.
+inline bool l4_route_ok(long long global_row, unsigned char route, std::string& err) {
+    if (!l4cat::armed()) return true;
+    l4cat::Ledger& L = l4_state();
+    if (!L.opened()) l4_note("naturalize");   // a front end that never reached the load hook still gets its ledger
+    // The pages-back promise is part of a batch's request, not of this one: 3.3's correction says a promise does not
+    // open a platter, so the answer for a seat or a decode miss is asked without it.
+    return L.route_ok(global_row, route, false, err);
 }
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
@@ -1172,6 +1225,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         m_.lock_after_drop();
         fnx::load_phase("engine: lock_after_drop (the word tables take what came back)", t_lock);
     }
+    // FNX_L4_CATALOG (docs/step4_unified_bank_catalog_design.md 3): the L4 / L5 ledger, read at the last point of the
+    // load where reading a file is still the expected thing to do. Unset or empty, l4_note() answers on its first
+    // line: no ledger opened, no stat, no index read, no word said, and every row keeps answering from the mother
+    // ship's GGUF exactly as it did before Step 4a. The line it does print is the run's own answer to "which rows
+    // would a bank answer, and is that bank actually there" - Step 4b is what starts spending that answer, so a 4a
+    // run changes nothing but what it says.
+    const double t_cat = fnx::load_ms();
+    l4_note("load");
+    if (l4cat::armed()) fnx::load_phase("engine: l4 catalog (the ledgers FNX_L4_CATALOG names)", t_cat);
     // M3-2 step 0 (docs/m3_plan.md sec.9.5): the same last quiet point, asked one question the code cannot answer by
     // reading it - can this context reach, read and write each of the two kinds of page-locked block a re-lay would
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
@@ -2198,6 +2260,7 @@ int nat_fold_src_note(NatState& st, const Model& m) {
 // delta_fold.hpp's host row table. The quiet boundary keeps asking through naturalize_seats() and finds it done
 // (NatState::fold_src_done), so a front end that never reaches the load hook still gets its ledger.
 int Engine::fold_source_note() {
+    l4_note("load hook");   // off unless FNX_L4_CATALOG names a ledger: then this returns on its first line
     if (!fnx::deltafold::src_on()) return 0;   // off: no file opened, no row noted, no word said
     return nat_fold_src_note(nat_state(), m_);
 }
@@ -2230,6 +2293,7 @@ bool Engine::naturalize_pending() {
 //     running", and the four answers below (streams, graph, lease, workers) are the same four l2_banks.cu's
 //     standstill asks, because a seat write is a weight write.
 int Engine::naturalize_seats() {
+    l4_note("naturalize");   // the same last-quiet-boundary rule the fold ledger is noted at; off, one test and done
     // FNX_PF_DELTA_FOLD_SRC is noted at this boundary whether or not a graduation seated anything: the rows it
     // names are the ones that keep streaming, and a tier that was never told about them answers no_entry for all of
     // them.  With FNX_PF_DELTA_FOLD=0 this returns on the first line and touches nothing (design 4).
@@ -2265,7 +2329,22 @@ int Engine::naturalize_seats() {
         st.rows.resize(st.organs.size());
         st.verdict.assign(st.organs.size(), fnx::nat::OUT_NONE);
         int waiting = 0;
+        int unplugged = 0;    // organs the ledger itself refused: their row sleeps where a decode may not reach
         for (size_t k = 0; k < st.organs.size(); ++k) {
+            // FNX_L4_CATALOG: a seat is what the next decode reads, so the row's home is asked before the seat
+            // moves, not after a copy. A ledger that says this row's bytes are on the archive refuses the seat the
+            // same way the delta switch above does -- named, counted, and with nothing written. No knob here means
+            // no question: l4_route_ok() answers yes before it looks at anything.
+            std::string l4why;
+            if (!l4_route_ok((long long) st.organs[k].layer * NEXP + st.organs[k].expert,
+                             (unsigned char) fnx::tier::RouteDecodeHot, l4why)) {
+                st.rows[k].asked = true;
+                st.rows[k].why = l4why;
+                st.rows[k].said = true;     // said here, so the plan below does not say it a second time
+                st.verdict[k] = fnx::nat::OUT_REFUSED;
+                if (++unplugged <= 16) std::fprintf(stderr, "fnx: l4cat: naturalize: %s\n", l4why.c_str());
+                continue;
+            }
             // FNX_L2_NAT_DELTA=1 (default 0) is what lets a delta through to the decoder added below; off, an organ
             // whose tag is a delta is refused here, before a seat moves, with the same sentence it always said.
             if (!fnx::nat::organ_is_delta(st.organs[k]) || fnx::nat::delta_on()) continue;
@@ -2275,6 +2354,9 @@ int Engine::naturalize_seats() {
             st.verdict[k] = fnx::nat::OUT_REFUSED;
             if (++waiting <= 16) std::fprintf(stderr, "fnx: naturalize: %s\n", st.rows[k].why.c_str());
         }
+        if (unplugged > 16)
+            std::fprintf(stderr, "fnx: l4cat: naturalize: the other %d organ(s) are refused the same way\n",
+                         unplugged - 16);
         std::fprintf(stderr,
                      "fnx: naturalize: armed from %s: %zu organ(s), %d waiting on a Step 2 decoder, at most %d a "
                      "quiet boundary, %d seats in all\n",

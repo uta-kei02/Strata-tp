@@ -267,6 +267,14 @@ struct Asset {
     long long mtime_ns = 0;        // and its mtime, nanoseconds, for the same reason
     unsigned long long payload_crc64 = 0;   // 0 for a GGUF entry: no bank, so nothing was sealed
     bool resident_default = false; // 3.2: the mother ship's rows start resident, an outsider's do not
+    // Step 4a's anchor (docs/step4_unified_bank_catalog_design.md 2.2). The engine's absolute row is
+    // global_row = row_base + row_id, where row_id is the number this asset's own index carries (bank_split.hpp:173
+    // writes first_row + k). A cut that numbered its rows absolutely leaves this at 0 -- a full-model cut, where
+    // first_row already counts from layer * nexp -- and a cut made layer by layer from 0 names the layer it sits on
+    // here. Both land in the same absolute space, which is the point: a delta bank and a plain bank for the same
+    // organ have to be findable by one number (Step 2's ledgers spell it layer * NEXP + expert, engine.cu:2145).
+    // Absent is 0, so a ledger written before Step 4a means exactly what it meant then.
+    long long row_base = 0;
 
     // The entry with no index beside it is an original -- the mother ship's GGUF, or a cold original waiting on the
     // archive. Everything else is one cut bank, and a cut bank without an index is a pile of bytes nobody can read.
@@ -289,6 +297,10 @@ struct Asset {
         }
         if (!book::tier_hint_known(tier_hint)) {
             err = "an asset's tier_hint has to be nvme or hdd, and this one is " + tier_hint;
+            return false;
+        }
+        if (row_base < 0) {
+            err = "an asset's row_base is below zero, and a row number below the model's first row answers nothing";
             return false;
         }
         if (!bankcls::known(payload_class) || payload_class == bankcls::Free) {
@@ -404,6 +416,9 @@ struct Manifest {
             out += ",\"payload_crc64\":" + book::j_hex(a.payload_crc64);
             out += ",\"resident_default\":";
             out += (a.resident_default ? "true" : "false");
+            // Written last, and only when it carries something, so a ledger whose assets need no anchor is the same
+            // text -- and therefore the same stamp -- it was before this field existed.
+            if (a.row_base != 0) out += ",\"row_base\":" + std::to_string(a.row_base);
             out += "}";
         }
         out += "]";
@@ -501,7 +516,7 @@ struct Manifest {
 // ------------------------------------------------------------------ reading one ledger
 inline bool asset_from_json(const book::Json& j, Asset& out, std::string& err) {
     static const char* const kKeys[] = {"path_knob", "idx_knob", "tier_hint", "payload_class", "format_tag", "size",
-                                        "mtime_ns", "payload_crc64", "resident_default"};
+                                        "mtime_ns", "payload_crc64", "resident_default", "row_base"};
     const char* what = "a ledger's asset";
     if (j.type != book::Json::Obj) {
         err = "a ledger's asset is not an object";
@@ -529,6 +544,9 @@ inline bool asset_from_json(const book::Json& j, Asset& out, std::string& err) {
     if (!book::as_int(j, "mtime_ns", a.mtime_ns, what, err)) return false;
     if (!book::as_crc(j, "payload_crc64", a.payload_crc64, what, err)) return false;
     if (!book::as_bool(j, "resident_default", a.resident_default, what, err)) return false;
+    // Optional, and absent means 0: every ledger written before Step 4a keeps parsing to the numbers it parsed to,
+    // and keeps the bytes it was written with.
+    if (j.member("row_base") && !book::as_int(j, "row_base", a.row_base, what, err)) return false;
     if (!a.check(err)) {
         err = std::string(what) + " under " + a.path_knob + ": " + err;
         return false;
