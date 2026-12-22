@@ -26,9 +26,18 @@ namespace pf {
 // pass with no swap would move; `carry_travels` is what a pass that could add onto a resident base moves. With
 // the switch off the ledger is never asked, so every one of these stays zero and the pass plans, copies and
 // launches exactly the bytes it always did.
+//
+// `carry_landing` is the part of `carry_travels` that is not payload: the bases, basis vectors and channel lists
+// that crossed for the first time on this pass (l2_evac_book.hpp's Delta.landing_bytes). It is printed beside the
+// two totals because a pass that saves 2 MiB while 37 MiB of vectors land under it is a pass a reader should be
+// able to see, and `saved()` alone would hide it. `carry_fold_unmatched` is the pass's own consistency check: rows
+// the fold decided to answer in two pieces that this same plan did not carry as differences. It answers 0 unless
+// something has come apart.
 struct SwapPass {
     int carry_delta = 0, carry_whole = 0;
     std::size_t carry_travels = 0, carry_plain = 0;
+    std::size_t carry_landing = 0;
+    int carry_fold_unmatched = 0;
     int carry_no_line = 0, carry_no_payload = 0, carry_not_worth = 0;
     int carry_unnamed = 0, carry_not_held = 0, carry_mismatch = 0;
 };
@@ -39,6 +48,10 @@ struct SwapPass {
 // is deliberately NOT here - the vectors a tier has loaded stay loaded, so that figure is state, not a pass's.
 struct FoldPass {
     int fold_delta = 0, fold_whole = 0, fold_marked = 0, fold_basis_up = 0;
+    // Step 3b-2: of the rows this pass folded, how many came as coefficients (LOWRANK_DELTA) and how many as
+    // masked channels (ACTIVE_CHAN_DELTA). Two kernels answer those, and a pass that folded only one kind should
+    // not be read as if both are working -- the log line says the split rather than leaving it to a guess.
+    int fold_lr = 0, fold_ch = 0;
     std::size_t fold_base_bytes = 0;   // what the bases cost this pass, the first time only
     int fold_why[16] = {};
 };

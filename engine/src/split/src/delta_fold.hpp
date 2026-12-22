@@ -29,6 +29,7 @@
 
 #include "bank128.hpp"
 #include "delta_apply.hpp"
+#include "delta_decode.hpp"   // Step 3b-2: the channel bit convention and how wide one difference row is, said once
 #include "l2_naturalize.hpp"
 
 namespace fnx {
@@ -141,6 +142,12 @@ enum class Why : unsigned char {
     Digest,         // the bytes that are there are not the base this delta was measured against
     Overflows,      // the terms could add to a value no float holds
     Marked,         // an earlier pass wrote a value that was not a number: this row streams whole now
+    // Step 3b-2: the difference is smaller than the row it replaces *never was*. An ACTIVE_CHAN_DELTA masks one
+    // channel in seven and its payload (4,915,200/7 floats) is bigger than the 2.6 MiB of quantized bytes the row
+    // already is, so folding it would ship more bytes than streaming it. fold_plan() refuses that here rather than
+    // letting plan_swap() answer payload_not_smaller after the fact -- the two ledgers then disagree about the same
+    // row in the same pass, which is exactly the mismatch this step is fixing.
+    NotWorth,
     Count_
 };
 
@@ -158,6 +165,7 @@ inline const char* name_of(Why w) {
         case Why::Digest: return "digest";
         case Why::Overflows: return "overflows";
         case Why::Marked: return "marked";
+        case Why::NotWorth: return "not_worth";
         default: return "unknown";
     }
 }
@@ -350,6 +358,22 @@ struct Basis {
     std::string src;            // the bank it came from, for the one line that names a refusal
 };
 
+// Step 3b-2: the same idea for a difference that names channels. The bank's meta row is a bit mask
+// (src/delta_decode.hpp:139 delta_meta_bytes gives its width, :75 chan_get says which bit is which channel), and
+// the mask is the same for every row of that bank -- so it is registered once, as a list of the channels it names,
+// in the ascending order active_chan_compose_row walks them. A row then contributes the floats of its own payload
+// row, beside that list (src/delta_apply.hpp DeltaChanTab), and nothing else.
+//
+// The bits past the row's width are padding and are ignored, exactly like delta_decode.hpp:436 chan_count ignores
+// them: a delta cut for a narrower row than this model has still adds onto the channels it named, and a mask with a
+// stray pad bit is not a delta that suddenly reaches into a channel it never mentioned.
+struct Chan {
+    std::vector<unsigned int> w;   // the masked channels, ascending, in the row's own channel space
+    long long chans = 0;
+    const unsigned int* dev = nullptr;   // the tier's copy of the list, set by l2_pf when it uploads one
+    std::string src;
+};
+
 struct Entry {
     bool present = false;
     bool usable = false;
@@ -357,6 +381,17 @@ struct Entry {
     long long chans = 0;
     int ffn = 0;
     int basis = -1;
+    // Step 3b-2: which of the two addable tags this row is. 0 is a LOWRANK_DELTA, and the fields above answer for
+    // it; 1 is an ACTIVE_CHAN_DELTA, and `chan` / `n_active` do. A BITPLANE_SLICE never gets here at all:
+    // parse_src_line() refuses it until Step 3b' gives a plane its scale (docs/step2_delta_naturalize_design.md).
+    unsigned char kind = 0;
+    int chan = -1;             // kind 1: which registered mask this row's floats belong to
+    long long n_active = 0;    // kind 1: how many channels that mask names, = the payload's float count
+    // kind 1's own numbers. Unlike the basis vectors these belong to one row and to nobody else, so they live with
+    // the row: l2_pf.cu uploads them into the tier's vector room the first time the row folds (l2_pf.cu's
+    // fold_val_at / fold_val_gen remember which noting of the row that copy answers to). A low-rank row's floats are
+    // its coefficients, above, and leaves this empty.
+    std::vector<float> vals;
     // The four figures a held base has to answer to, exactly as l2_evac_book.hpp:291's BaseKey carries them: a
     // line written by the tier and a line written by a seat are the same line or the plan refuses the difference,
     // and it refuses it because two names for one base is one name too many.
@@ -375,6 +410,7 @@ struct Entry {
 struct State {
     std::mutex mu;
     std::deque<Basis> bases;   // a deque, so a reference handed out under the lock stays good while more are added
+    std::deque<Chan> masks;    // ... and the same rule for a bank's channel list
     std::vector<Entry> rows;
 };
 
@@ -434,6 +470,47 @@ inline const Basis* basis_at(int k) {
     State& s = st();
     std::lock_guard<std::mutex> guard(s.mu);
     return (k >= 0 && k < (int) s.bases.size()) ? &s.bases[(size_t) k] : nullptr;
+}
+
+// A bank's channel mask, from its meta row. `bytes` has to be exactly the width that mask is cut at, because a
+// shorter one would leave the channels at the end of the row unasked about and a longer one belongs to a wider
+// model. Refused with the two figures, for the same reason add_basis() prints its two: an asset that names one
+// width and carries another is an asset that was cut for a different seat.
+inline int add_chan_mask(const unsigned char* mask, std::size_t bytes, long long chans, const std::string& src,
+                         std::string& err) {
+    if (!on()) {
+        err = "off";
+        return -1;
+    }
+    const std::size_t want = fnx::delta::delta_round8(((std::size_t) (chans > 0 ? chans : 0) + 7u) / 8u);
+    if (!mask || chans <= 0 || bytes != want) {
+        err = std::to_string(bytes) + " bytes of channel mask were offered for " + std::to_string(chans) +
+              " channels, which are " + std::to_string(want) + " bytes of mask";
+        return -1;
+    }
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    for (size_t k = 0; k < s.masks.size(); ++k)
+        if (s.masks[k].src == src && s.masks[k].chans == chans) return (int) k;
+    Chan c;
+    c.chans = chans;
+    c.src = src;
+    c.w.reserve((size_t) chans / 8u + 1u);
+    for (std::size_t k = 0; k < (std::size_t) chans; ++k)
+        if (fnx::delta::chan_get(mask, k)) c.w.push_back((unsigned int) k);
+    if (c.w.empty()) {
+        err = src + " masks no channel of the " + std::to_string(chans) + " this row has: a difference that names"
+                    " nothing adds itself onto nothing";
+        return -1;
+    }
+    s.masks.push_back(std::move(c));
+    return (int) s.masks.size() - 1;
+}
+
+inline const Chan* chan_at(int k) {
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    return (k >= 0 && k < (int) s.masks.size()) ? &s.masks[(size_t) k] : nullptr;
 }
 
 inline void reset_rows(int n) {
@@ -550,6 +627,115 @@ inline bool note_row(int row, int rank, long long chans, int ffn, int basis_idx,
     e.why = Why::Off;   // nothing about the row itself refused it; a plan may still stream it whole for a tier reason
     s.rows[(size_t) row] = e;
     return true;
+}
+
+// One row's own half of an ACTIVE_CHAN_DELTA: the floats of its payload row, beside the bank's channel list.
+//
+// `n_vals` has to be exactly how many channels that mask names -- the pairing is what the payload is, and a bank
+// whose mask names 702,172 channels and whose row carries 702,171 floats is a bank whose rows were cut against a
+// different mask. Nothing is written for a refusal, exactly as note_row() promises.
+//
+// The bound is the same promise in a different shape: |v| of every float finite, and the sum of them inside what a
+// float can take added onto a weight. A masked row reaches at most the sum of its own floats, so unlike the low-rank
+// case there is no coefficient to multiply the basis's largest value by -- the list itself is the reach.
+inline bool note_chan_row(int row, long long chans, int ffn, int chan_idx, const float* vals, std::size_t n_vals,
+                          const char* digest_hex, long long base_row, unsigned long long row_bytes,
+                          unsigned long long base_crc, unsigned long long gen, std::string& err) {
+    if (!on()) {
+        err = "FNX_PF_DELTA_FOLD is off";
+        return false;
+    }
+    if (!vals || !digest_hex_ok(digest_hex)) {
+        err = "a row was noted without its masked values or without the 16 hex characters of a base digest";
+        return false;
+    }
+    if (base_row < 0 || !row_bytes) {
+        err = "a delta named a base row " + std::to_string(base_row) + " of " + std::to_string(row_bytes) +
+              " bytes, and a base nobody can name is a base nothing can be added onto";
+        return false;
+    }
+    if (chans <= 0 || ffn <= 0) {
+        err = "a row of " + std::to_string(chans) + " channels at FF width " + std::to_string(ffn) + " was noted";
+        return false;
+    }
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    if (row < 0 || row >= (int) s.rows.size()) {
+        err = "row " + std::to_string(row) + " is outside a ledger of " + std::to_string(s.rows.size()) + " rows";
+        return false;
+    }
+    if (chan_idx < 0 || chan_idx >= (int) s.masks.size()) {
+        err = "channel mask " + std::to_string(chan_idx) + " was never registered for this row";
+        return false;
+    }
+    const Chan& c = s.masks[(size_t) chan_idx];
+    if (c.chans != chans) {
+        err = "a row of " + std::to_string(chans) + " channels points at mask " + std::to_string(chan_idx) +
+              ", which was cut over " + std::to_string(c.chans);
+        return false;
+    }
+    if ((std::size_t) c.w.size() != n_vals) {
+        err = "the mask names " + std::to_string(c.w.size()) + " channels and this row carries " +
+              std::to_string(n_vals) + " floats: a difference keeps the channels it was measured over";
+        return false;
+    }
+    Entry e;
+    e.present = true;
+    e.kind = 1;
+    e.chan = chan_idx;
+    e.n_active = (long long) n_vals;
+    e.chans = chans;
+    e.ffn = ffn;
+    e.rank = 0;
+    e.basis = -1;
+    e.base_row = base_row;
+    e.row_bytes = row_bytes;
+    e.base_crc = base_crc;
+    e.gen = gen;
+    e.why = Why::NoEntry;
+    std::memcpy(e.digest, digest_hex, DA_DIGEST_HEX);
+    e.digest[DA_DIGEST_HEX] = '\0';
+    double reach = 0.0;
+    for (std::size_t k = 0; k < n_vals; ++k) {
+        if (!std::isfinite((double) vals[k])) {
+            // Refused before the ledger is touched, for the same reason the low-rank path refuses a coefficient that
+            // is not a number: the kernel would mark the row and stream it whole, and a row that was never worth
+            // adding should not cost a pass to find that out.
+            err = "masked value " + std::to_string(k) + " of this row, at channel " +
+                  std::to_string(c.w[k]) + ", is not a number";
+            return false;
+        }
+        reach += std::fabs((double) vals[k]);
+    }
+    if (!(reach < 1.0e30)) {
+        err = "this row's masked values could reach " + std::to_string(reach) +
+              ", which a float cannot add onto a weight";
+        return false;
+    }
+    e.vals.assign(vals, vals + n_vals);   // the row carries its own numbers; nothing was written before this line
+    e.usable = true;
+    e.why = Why::Off;
+    s.rows[(size_t) row] = e;
+    return true;
+}
+
+// The bytes this row's difference carries in place of the row itself. Said here because both ledgers have to answer
+// the same question with the same number: fold_plan() refuses a difference that is not smaller than the row it
+// replaces (Why::NotWorth), and plan_swap() would refuse it again as payload_not_smaller -- two answers for one
+// pass is the mismatch this step is fixing.
+inline unsigned long long entry_payload_bytes(const Entry& e) {
+    if (e.kind == 1)
+        return fnx::delta::delta_row_bytes(bank128::TagActiveChanDelta, 0, (std::size_t) e.chans,
+                                           (std::size_t) e.n_active);
+    return fnx::delta::delta_row_bytes(bank128::TagLowrankDelta, e.rank, (std::size_t) e.chans, 0);
+}
+
+// Which difference tags a streamed row may be answered with at all, in this build. Said once here so the ledger's
+// parse_src_line() and the engine's read-the-bank check cannot drift apart, and so the next step adds its tag in
+// one place: 3b-1 admits a LOWRANK_DELTA, 3b-2 an ACTIVE_CHAN_DELTA, and Step 3b' will admit a BITPLANE_SLICE when
+// its index carries the scale a plane needs.
+inline bool src_tag_ok(unsigned char tag) {
+    return tag == bank128::TagLowrankDelta || tag == bank128::TagActiveChanDelta;
 }
 
 inline bool get_row(int row, Entry& out) {
@@ -711,13 +897,16 @@ inline bool parse_src_line(const std::string& text, long long ln, int nl, int ne
         err = at + " gives digest=" + out.digest + ", which is not the 16 hex characters a base is named by";
         return false;
     }
-    // Step 3b-1 adds coefficients. An ACTIVE_CHAN_DELTA names channels and a BITPLANE_SLICE names bits, and neither
-    // has a number to multiply a basis vector by - which is exactly the sentence fold_plan() answers with, before
-    // this ledger ever reaches it (Why::Tag, and Step 3b-2's work).
-    if (out.tag != bank128::tag_name(bank128::TagLowrankDelta)) {
+    // Step 3b-1 adds a LOWRANK_DELTA's coefficients; Step 3b-2 adds an ACTIVE_CHAN_DELTA's masked channels
+    // (delta_fold.hpp's Chan, and src/delta_apply.hpp's k_delta_apply_chan). A BITPLANE_SLICE names *bits*, and a
+    // bit of a 32-plane integer split has no value at an output until Step 3b' gives the plane its scale in the
+    // .idx (docs/step3_delta_fold_design.md 9) -- so it stays refused here, with the step that folds it named.
+    if (out.tag != bank128::tag_name(bank128::TagLowrankDelta) &&
+        out.tag != bank128::tag_name(bank128::TagActiveChanDelta)) {
         err = at + " arrives as " + (out.tag.empty() ? "no format_tag" : out.tag) +
-              ", and this build adds only LOWRANK_DELTA onto a streamed row: the other differences have no"
-              " coefficients to multiply a basis by";
+              ", and this build adds onto a streamed row only a LOWRANK_DELTA's coefficients or an"
+              " ACTIVE_CHAN_DELTA's masked channels: a BITPLANE_SLICE has no scale to add with until Step 3b'"
+              " puts one in its index";
         return false;
     }
     return true;

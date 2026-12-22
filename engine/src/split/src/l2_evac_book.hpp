@@ -368,6 +368,13 @@ struct Delta {
     unsigned long long row_bytes = 0;      // what would have travelled if the base were not
     unsigned long long first_byte = 0;     // the byte range of the row this delta rewrites; touched_spans() widens it
     unsigned long long last_byte = 0;
+    // The bytes this difference costs *besides* its payload, on the pass that pays them: the base's own copies
+    // landing in the tier's store for the first time, and the bank's basis vectors or channel mask coming up with
+    // them. A payload of 8 bytes that carries 18 MiB of vectors behind it is not an 8-byte pass, and a plan that
+    // counts only the payload prints a saving that pass never had (run/20261222-094759/s3bon:133-134 folded 5 rows
+    // while 12 MiB of bases and 37 MiB of vectors were crossing at the same moment). Charged once, by the pass that
+    // copies them; a later pass says 0, and the payload alone is the truth there.
+    unsigned long long landing_bytes = 0;
 };
 
 // What one destination holds right now, written down by whoever put it there.
@@ -420,9 +427,10 @@ inline int touched_spans(unsigned long long row_bytes, unsigned long long first,
 struct SwapCount {
     int delta = 0, whole = 0, skipped = 0;
     unsigned long long delta_payload = 0, delta_full = 0, whole_bytes = 0;
+    unsigned long long landing = 0;   // the once-per-base/vector bytes, charged to the pass that moved them
     int no_ledger = 0, no_payload = 0, not_worth = 0, unnamed_base = 0, not_held = 0, mismatch = 0;
     int total() const { return delta + whole; }
-    unsigned long long travels() const { return delta_payload + whole_bytes; }
+    unsigned long long travels() const { return delta_payload + landing + whole_bytes; }
     unsigned long long plain() const { return delta_full + whole_bytes; }
     unsigned long long saved() const { return plain() > travels() ? plain() - travels() : 0; }
     void add_why(Why w) {
@@ -461,7 +469,8 @@ public:
     // the arena, or an older generation trying to rewrite a newer line.
     bool note_delta(int row, unsigned long long gen, const char* tag, const BaseKey& base,
                     const unsigned char* payload, unsigned long long payload_bytes, unsigned long long row_bytes,
-                    unsigned long long first_byte, unsigned long long last_byte) {
+                    unsigned long long first_byte, unsigned long long last_byte,
+                    unsigned long long landing_bytes = 0) {
         Slot* s = slot_of(row);
         if (!s) {
             ++refused_range_;
@@ -488,6 +497,7 @@ public:
         d.row_bytes = row_bytes;
         d.first_byte = first_byte;
         d.last_byte = last_byte;
+        d.landing_bytes = landing_bytes;
         s->d = d;
         s->dst.store(Ready, std::memory_order_release);
         return true;
@@ -605,6 +615,7 @@ public:
             if (cy == Carry::BasePlusDelta) {
                 ++c.delta;
                 c.delta_payload += d.payload_bytes;
+                c.landing += d.landing_bytes;
                 c.delta_full += full ? full : d.row_bytes;
             } else {
                 ++c.whole;
@@ -673,6 +684,7 @@ public:
             if (d.payload_bytes && d.row_bytes && d.payload_bytes < d.row_bytes && named(d.base) && held_ok) {
                 ++c.delta;
                 c.delta_payload += d.payload_bytes;
+                c.landing += d.landing_bytes;
                 c.delta_full += d.row_bytes;
             } else {
                 ++c.whole;

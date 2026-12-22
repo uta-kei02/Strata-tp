@@ -75,6 +75,25 @@ struct DeltaTab {
     float coef[DA_RANK_MAX] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 };
 
+// Step 3b-2: what an ACTIVE_CHAN_DELTA row has to add, for the same two bands and the same output.
+//
+// Step 2b's decoder answers an active-channel difference by writing its floats back into a whole row
+// (src/delta_decode.hpp:98 active_chan_compose_row). Method C never builds that row: it adds the masked channels
+// onto the GEMM's answer, which needs one thing the low-rank table does not have -- the channel each float belongs
+// to. So the tier gets the mask turned inside out: `w` is the row's masked wide channels in ascending order (the
+// same bits delta_decode.hpp:75 chan_get reads, in the same ascending order its active_chan_compose_row walks them
+// in), and `vals` is the bank's payload row beside them. Both are the *row's own* numbers; the channel list is
+// shared by every row of that bank and is uploaded once.
+//
+// It is a second table and a second kernel rather than a field of DeltaTab so k_delta_apply and the 3,539 symbols
+// behind it keep the bytes they were compiled with (docs/step3_delta_fold_design.md 6, revised).
+struct DeltaChanTab {
+    const unsigned int* w = nullptr;   // masked wide channels, ascending, shared by the bank
+    const float* vals = nullptr;       // the payload floats, in the same order
+    long long n = 0;                   // how many of each
+    int ok = 0;
+};
+
 // Where one band's elements are. Two bands exist for one expert on one card, and each is one GEMM's output:
 //   gate|up  rows_out = gu_e.n_out, split_at = the card's slice, one row of gu_n_in input values each
 //   down     rows_out = down_e.n_out, split_at = rows_out (the up branch is never taken), ffn values each
@@ -173,6 +192,48 @@ DA_FN void da_wv_tile(const DeltaBand& b, const DeltaTab& t, long long r, long l
     }
 }
 
+// ------------------------------------------------------------------ the active-channel half
+//
+// A masked channel is named in the row's own channel space, so the first question is the same one da_wide() answers
+// from the other direction: which wide channels does this band's row actually read? The answer is one half-open
+// interval -- a band row covers row_stride_vals channels and the GEMM only multiplies the first ncols of them, and
+// the two bands of one card never overlap (delta_fold.hpp:236 checks the tiles cover the row once, and
+// tools/delta_fold_parity_test.cpp walks every channel to prove it).
+DA_FN void da_chan_span(const DeltaChanTab& t, const DeltaBand& b, long long r,
+                        long long& k0, long long& k1, long long& row_base) {
+    k0 = 0;
+    k1 = 0;
+    row_base = 0;
+    if (!t.w || !t.vals || t.n <= 0 || b.ncols <= 0) return;
+    row_base = da_wide(b, r, 0);
+    const long long hi = row_base + b.ncols;
+    // `w` is ascending, so the entries this row reads are one contiguous run of it: two lower bounds, no search per
+    // element and no per-row copy of a list every row of the bank shares.
+    long long lo = 0, up = t.n;
+    while (lo < up) {
+        const long long mid = lo + (up - lo) / 2;
+        if ((long long) t.w[mid] < row_base) lo = mid + 1; else up = mid;
+    }
+    k0 = lo;
+    up = t.n;
+    while (lo < up) {
+        const long long mid = lo + (up - lo) / 2;
+        if ((long long) t.w[mid] < hi) lo = mid + 1; else up = mid;
+    }
+    k1 = lo;
+}
+
+// This lane's share of one token's masked dot product: the entries lane, lane + 32, ... of that run, in ascending
+// order, each fused into the accumulator. Said once here so the kernel and the host reference cannot drift into
+// different orders -- with an fp32 sum, an order is a number.
+DA_FN float da_chan_lane_acc(const DeltaChanTab& t, const DeltaBand& b, long long k0, long long k1, long long lane,
+                             long long token_row, long long row_base) {
+    float acc = 0.f;
+    for (long long k = k0 + lane; k < k1; k += DA_LANES)
+        acc = fmaf(t.vals[k], da_xval(b, token_row, (long long) t.w[k] - row_base), acc);
+    return acc;
+}
+
 // ... and this lane's part of one token's dot product over that slice, in ascending u. A zero difference is still
 // multiplied rather than skipped - fmaf(0, v, acc) is exactly acc for a finite v - but a column past the band's
 // width is not read at all: the last tile of a band whose width is not a multiple of 512 would otherwise multiply
@@ -237,6 +298,27 @@ inline double da_row_token_f64(const DeltaBand& b, const DeltaTab& t, long long 
     return total;
 }
 
+// The same two answers for the masked half. The fp32 one walks the lanes exactly as k_delta_apply_chan does, so a
+// test comparing them is comparing sums and not two different sums.
+inline float da_chan_row_token(const DeltaChanTab& t, const DeltaBand& b, long long r, long long token_row) {
+    long long k0 = 0, k1 = 0, row_base = 0;
+    da_chan_span(t, b, r, k0, k1, row_base);
+    float part[DA_LANES];
+    for (int lane = 0; lane < DA_LANES; ++lane)
+        part[lane] = da_chan_lane_acc(t, b, k0, k1, lane, token_row, row_base);
+    da_fold_rows(part);
+    return part[0];
+}
+
+inline double da_chan_row_token_f64(const DeltaChanTab& t, const DeltaBand& b, long long r, long long token_row) {
+    long long k0 = 0, k1 = 0, row_base = 0;
+    da_chan_span(t, b, r, k0, k1, row_base);
+    double total = 0.0;
+    for (long long k = k0; k < k1; ++k)
+        total += (double) t.vals[k] * (double) da_xval(b, token_row, (long long) t.w[k] - row_base);
+    return total;
+}
+
 // Launch one band's addition onto the output the band's GEMM wrote. Declared here and defined in
 // src/delta_apply.cu, which is the only place a kernel of Step 3a lives: a separate translation unit is what keeps
 // this out of the register budget of the decode and prefill kernels a Gate B diff is watching (design 6).
@@ -247,6 +329,12 @@ inline double da_row_token_f64(const DeltaBand& b, const DeltaTab& t, long long 
 //         wrote the rows it is adding onto, and no new stream is created anywhere in Step 3 (design 4).
 void delta_apply_launch(const DeltaBand& band, const DeltaTab* tabs, const BigJob* jobs, const int* njobs,
                         int njobs_cap, unsigned char* bad, void* st);
+
+// The masked half's launch, on the same rule: the caller's stream, its job table, its mark array, and a kernel that
+// takes x / w / vals / out by pointer and knows nothing about a pass. Defined in src/delta_apply.cu, next to the
+// other one, so neither of them can move a register in the kernels Gate B is watching.
+void delta_apply_chan_launch(const DeltaBand& band, const DeltaChanTab* tabs, const BigJob* jobs, const int* njobs,
+                             int njobs_cap, unsigned char* bad, void* st);
 
 
 }  // namespace fnx

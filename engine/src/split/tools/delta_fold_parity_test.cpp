@@ -37,6 +37,17 @@
 //      requests that streamed nothing, because those figures were the plan's state instead of the pass's answer.
 //      A fresh bundle answers zero for every number the line prints, the bundle the previous pass filled keeps its
 //      own, and a refusal lands in the slot the line reads it from.
+//  14. the masked half (Step 3b-2) -- an ACTIVE_CHAN_DELTA added onto the GEMM's answer instead of composed into a
+//      row.  The bank's channel list is registered once and turned inside out (delta_apply.hpp's DeltaChanTab), and
+//      this checks the three things only a bit list can get wrong: which entries of that list belong to one band row
+//      (da_chan_span's two binary searches against a walk over the mask, on every row of every band of every card),
+//      that a masked channel lands at the answer of its own row and nowhere else, and that the answer is the same
+//      float delta_decode.hpp's active_chan_compose_row would have multiplied -- to the bit, in fp64.  The refusals
+//      are here too: a mask cut for another width, a list naming nothing, padding bits past the row's width, a
+//      count that is not the mask's, a value that is not a number, and a reach a float cannot add onto a weight.
+//  15. a ledger of both addable tags at once -- a LOWRANK_DELTA row and an ACTIVE_CHAN_DELTA row beside each other,
+//      each carrying the payload width its own tag means, and a BITPLANE_SLICE still refused with the step that will
+//      fold it.  (src_tag_ok is the one place that answers which tags a streamed row may be answered with.)
 //  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
 //      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
@@ -67,6 +78,9 @@ namespace dfold = fnx::deltafold;
 namespace nat = fnx::nat;
 using fnx::DeltaBand;
 using fnx::DeltaTab;
+using fnx::DeltaChanTab;
+
+namespace ddec = fnx::delta;
 
 static int fails = 0, checks = 0;
 
@@ -365,6 +379,308 @@ static void add_check(const Shape& sh, int which, int card, int rank, const char
     (void) se;
 }
 
+// ------------------------------------------------------------------ 5b. the masked half, added onto the answer
+//
+// An ACTIVE_CHAN_DELTA names channels where a LOWRANK_DELTA names vectors, so what has to be proven is a different
+// thing: not "the rank terms sum to the basis", but "every channel the bank's mask names lands at the answer of the
+// row that reads it, exactly once, and nowhere else".  Three independent readings of the same figure:
+//   * da_chan_span's two binary searches over the bank's ascending channel list,
+//   * a walk of that list which assigns each channel to a band row by arithmetic (a re-proof of da_wide, the same
+//     mapping cover() walks channel by channel), and
+//   * delta_decode.hpp:98 active_chan_compose_row -- Step 2b's seat path, which writes the masked floats back into a
+//     whole row -- dotted with the activation in fp64.  Method C never builds that row, so if the two agree to the
+//     bit then one model does not score a folded row differently from a seated one.
+static void chan_add_check(const Shape& sh, int which, int card, std::size_t step, const char* tag) {
+    DeltaBand b;
+    std::string err;
+    const bool ok = which ? dfold::band_dn(sh.geo, card, b, err) : dfold::band_gu(sh.geo, card, b, err);
+    if (!ok) {
+        check(false, std::string(tag) + ": chan band refused: " + err);
+        return;
+    }
+    const std::size_t chans = sh.geo.chans;
+    // The bank's mask: one channel in `step`, plus the edges a seat gets wrong -- the first channel of the row, the
+    // last one, and 1,642,592, the channel run/20261221-182537 saw a plane leave with no value it could seat.
+    std::vector<unsigned char> mask((chans + 7u) / 8u, 0);
+    for (std::size_t c = 0; c < chans; c += step) ddec::chan_put(mask.data(), c);
+    ddec::chan_put(mask.data(), chans - 1);
+    if (chans > 1642592u) ddec::chan_put(mask.data(), 1642592u);
+
+    std::string aerr;
+    const std::string src = std::string("chan-add-") + tag + "-" + std::to_string(step);
+    const int ci = dfold::add_chan_mask(mask.data(), mask.size(), (long long) chans, src, aerr);
+    const dfold::Chan* cm = (ci >= 0) ? dfold::chan_at(ci) : nullptr;
+    check(cm != nullptr, std::string(tag) + ": a bank's channel mask registers: " + aerr);
+    if (!cm) return;
+    check(cm->w.size() == ddec::chan_count(mask.data(), chans),
+          std::string(tag) + ": the list is exactly the channels the mask names (" +
+              std::to_string(cm->w.size()) + " of " + std::to_string(chans) + ")");
+    bool ascending = true, inside = true;
+    for (std::size_t k = 0; k < cm->w.size(); ++k) {
+        if (k && cm->w[k] <= cm->w[k - 1]) ascending = false;
+        if ((std::size_t) cm->w[k] >= chans) inside = false;
+    }
+    check(ascending && inside, std::string(tag) + ": the list is ascending and stays inside the row it was cut over");
+
+    std::vector<float> vals(cm->w.size());
+    for (std::size_t k = 0; k < vals.size(); ++k)
+        vals[k] = (float) (((double) ((k * 1000003u) % 2001u) - 1000.0) / 4.0e5);
+
+    DeltaChanTab t;
+    t.w = cm->w.data();
+    t.vals = vals.data();
+    t.n = (long long) cm->w.size();
+    t.ok = 1;
+
+    // ---- 1. which entries belong to this row: the two searches against arithmetic, for every row of this band
+    std::vector<long long> want((std::size_t) b.rows_out, 0);
+    for (std::size_t k = 0; k < cm->w.size(); ++k) {
+        const long long c = (long long) cm->w[k];
+        long long r = -1, col = -1;
+        if (c >= b.low_base && c < b.low_base + b.split_at * b.row_stride_vals) {
+            r = (c - b.low_base) / b.row_stride_vals;
+            col = (c - b.low_base) % b.row_stride_vals;
+        } else if (c >= b.up_base && c < b.up_base + (b.rows_out - b.split_at) * b.row_stride_vals) {
+            r = b.split_at + (c - b.up_base) / b.row_stride_vals;
+            col = (c - b.up_base) % b.row_stride_vals;
+        }
+        if (r >= 0 && r < b.rows_out && col < b.ncols) want[(std::size_t) r]++;
+    }
+    bool span_ok = true;
+    long long touched = 0;
+    for (long long r = 0; r < b.rows_out; ++r) {
+        long long k0 = 0, k1 = 0, rb = 0;
+        fnx::da_chan_span(t, b, r, k0, k1, rb);
+        if (k1 - k0 != want[(std::size_t) r]) span_ok = false;
+        touched += k1 - k0;
+    }
+    check(span_ok, std::string(tag) + ": every row takes exactly the entries that read it (" + std::to_string(touched) +
+                        " of " + std::to_string(cm->w.size()) + ")");
+    check(touched > 0, std::string(tag) + ": this band does read at least one masked channel");
+
+    // ---- 2. the activation, the answer, and the three readings
+    const int tokens = 3;
+    std::vector<float> xrow((std::size_t) tokens * (std::size_t) b.ncols);
+    std::vector<unsigned short> hrow((std::size_t) tokens * (std::size_t) b.ncols);
+    for (std::size_t i = 0; i < xrow.size(); ++i) {
+        const int k = (int) ((i * 41u + 7u) % 31u) - 15;   // exact in f16 (k/16), and every row different
+        xrow[i] = (float) k / 16.0f;
+        hrow[i] = h16_of(k);
+    }
+    const long long out_stride = b.rows_out;
+    std::vector<float> out((std::size_t) tokens * (std::size_t) out_stride, 0.f);
+    b.x = xrow.data();
+    b.x_f16 = 0;
+    b.x_stride = b.ncols;
+    b.x_col0 = 0;
+    b.out = out.data();
+    b.out_stride = out_stride;
+
+    // a difference of nothing: the base's answer stays exactly what it was, bit for bit
+    DeltaChanTab z = t;
+    std::vector<float> zeros(vals.size(), 0.f);
+    z.vals = zeros.data();
+    bool zero_exact = true;
+    for (long long r = 0; r < b.rows_out; ++r)
+        for (int p = 0; p < tokens; ++p)
+            if (fnx::da_chan_row_token(z, b, r, p) != 0.0f) zero_exact = false;
+    check(zero_exact, std::string(tag) + ": a masked difference of nothing writes nothing at all");
+
+    // Step 2b's row-at-a-time compose, dotted with the same activation in fp64.  Both readings walk the same
+    // channels in the same ascending order, so "close" is not the standard here: the answer has to be the same double.
+    std::vector<float> composed(chans, 0.f);
+    ddec::active_chan_compose_row(vals.data(), mask.data(), chans, composed.data());
+    bool bit_exact = true;
+    double se = 0.0, ref2 = 0.0, orc2 = 0.0, dot = 0.0;
+    long long n = 0;
+    std::vector<float> refv((std::size_t) tokens * (std::size_t) out_stride);
+    for (long long r = 0; r < b.rows_out; ++r) {
+        long long k0 = 0, k1 = 0, rb = 0;
+        fnx::da_chan_span(t, b, r, k0, k1, rb);
+        for (int p = 0; p < tokens; ++p) {
+            double seated = 0.0;
+            for (long long c = 0; c < b.ncols; ++c)
+                seated += (double) composed[rb + c] *
+                          (double) xrow[(std::size_t) p * (std::size_t) b.ncols + (std::size_t) c];
+            const double want64 = seated;
+            const double got64 = fnx::da_chan_row_token_f64(t, b, r, p);
+            if (got64 != want64) bit_exact = false;
+            const float got = fnx::da_chan_row_token(t, b, r, p);
+            refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r] = got;
+            const double e = (double) got - want64;
+            se += e * e;
+            ref2 += (double) got * (double) got;
+            orc2 += want64 * want64;
+            dot += (double) got * want64;
+            ++n;
+        }
+    }
+    check(bit_exact, std::string(tag) + ": added at the output, the same fp64 answer as composing the whole row");
+    const double rmse = n ? std::sqrt(se / (double) n) : 0.0;
+    const double scale = std::sqrt(orc2 / (double) n) + 1e-300;
+    const double cosv = (ref2 > 0.0 && orc2 > 0.0) ? dot / (std::sqrt(ref2) * std::sqrt(orc2)) : 0.0;
+    check(rmse / scale < 1e-4,
+          std::string(tag) + ": the fp32 lane sum is within 1e-4 relative RMSE of it (rel=" + std::to_string(rmse / scale) + ")");
+    check(cosv > 0.99999, std::string(tag) + ": cosine with it above 0.99999 (cos=" + std::to_string(cosv) + ")");
+
+    bool same = true;
+    for (long long r = 0; r < b.rows_out && same; ++r)
+        for (int p = 0; p < tokens; ++p)
+            if (refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r] != fnx::da_chan_row_token(t, b, r, p))
+                same = false;
+    check(same, std::string(tag) + ": asked twice, the same float every time");
+
+    b.x = hrow.data();
+    b.x_f16 = 1;
+    bool h_ok = true;
+    for (long long r = 0; r < b.rows_out && h_ok; ++r)
+        for (int p = 0; p < tokens; ++p)
+            if (refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r] != fnx::da_chan_row_token(t, b, r, p))
+                h_ok = false;
+    check(h_ok, std::string(tag) + ": an f16 row of the same values answers the same floats");
+
+    // ---- 3. a masked channel of another row's window adds nothing here.  Keep only the floats this row reads: the
+    // answer has to be unchanged, and with none of them kept it has to be exactly zero.  That is the proof that no
+    // window reaches into a neighbour row's channels -- the one thing a bit list makes easy to get wrong.
+    bool window_exact = true;
+    std::vector<float> only(vals.size(), 0.f);
+    for (long long r = 0; r < b.rows_out && window_exact; ++r) {
+        long long k0 = 0, k1 = 0, rb = 0;
+        fnx::da_chan_span(t, b, r, k0, k1, rb);
+        DeltaChanTab one = t;
+        for (std::size_t k = 0; k < only.size(); ++k)
+            only[k] = (k >= (std::size_t) k0 && k < (std::size_t) k1) ? vals[k] : 0.f;
+        one.vals = only.data();
+        for (int p = 0; p < tokens; ++p)
+            if (fnx::da_chan_row_token(one, b, r, p) != refv[(std::size_t) p * (std::size_t) out_stride + (std::size_t) r])
+                window_exact = false;
+        DeltaChanTab none = t;
+        none.vals = zeros.data();
+        for (int p = 0; p < tokens; ++p)
+            if (fnx::da_chan_row_token(none, b, r, p) != 0.0f) window_exact = false;
+    }
+    check(window_exact, std::string(tag) + ": a row adds its own masked channels and no other row's");
+}
+
+// The mask's byte width, its padding bits and its deduplication -- the three ways a bit list is refused.
+static void chan_pad_check() {
+    const long long narrow = 100;   // 100 channels: 13 bytes of mask rounded up to 16, so bits 100..127 are padding
+    std::string err;
+    std::vector<unsigned char> m(ddec::delta_round8(((std::size_t) narrow + 7u) / 8u), 0);
+    for (long long c = 0; c < narrow; ++c) ddec::chan_put(m.data(), (std::size_t) c);
+    const int a = dfold::add_chan_mask(m.data(), m.size(), narrow, "chan-pad", err);
+    const dfold::Chan* ca = (a >= 0) ? dfold::chan_at(a) : nullptr;
+    check(ca != nullptr && ca->w.size() == (std::size_t) narrow, "a narrow mask registers its whole row: " + err);
+
+    // a stray bit past the width is padding, exactly as delta_decode.hpp:436 chan_count ignores it
+    ddec::chan_put(m.data(), (std::size_t) narrow + 3);
+    const int again2 = dfold::add_chan_mask(m.data(), m.size(), narrow, "chan-pad-stray", err);
+    const dfold::Chan* cb = (again2 >= 0) ? dfold::chan_at(again2) : nullptr;
+    check(cb != nullptr && ca && cb->w == ca->w, "a padding bit past the row's width names no channel");
+
+    // the same bank asked twice is one list, not two (a row noted again must not cost the tier another copy)
+    const int again = dfold::add_chan_mask(m.data(), m.size(), narrow, "chan-pad", err);
+    check(again == a && a >= 0, "the same bank's mask asked for twice is the same list");
+
+    m.assign(ddec::delta_round8(((std::size_t) narrow + 7u) / 8u) + 8u, 0);
+    for (long long c = 0; c < narrow; ++c) ddec::chan_put(m.data(), (std::size_t) c);
+    check(dfold::add_chan_mask(m.data(), m.size(), narrow, "chan-pad-wide", err) < 0 &&
+              err.find("bytes of channel mask were offered for") != std::string::npos,
+          "a mask cut for another width is refused with both figures: " + err);
+    check(dfold::add_chan_mask(m.data(), 0, narrow, "chan-pad-empty", err) < 0, "no mask at all is refused");
+    const std::vector<unsigned char> none(16, 0);
+    check(dfold::add_chan_mask(none.data(), none.size(), 120, "chan-pad-none", err) < 0 &&
+              err.find("masks no channel") != std::string::npos,
+          "a mask that names nothing is refused, not folded into a difference of nothing: " + err);
+}
+
+// 5c. the row that owns masked floats: what is refused, and what a refusal leaves behind.
+//
+// The pairing between a bank's list and a row's floats is the whole safety of this tag -- a row carrying one float
+// more or less than the mask names is a bank cut against another mask, and the tier would add channel A's value to
+// channel B's activation forever.  So every mismatch is refused before a byte of the ledger is touched, and the row
+// that was there before keeps standing (the same promise note_row() makes).
+static void chan_refuse_check() {
+    constexpr int kNL = 48, kNEXP = 512;
+    dfold::ensure_rows(kNL, kNEXP);
+    const long long narrow = 256;
+    std::string err;
+    std::vector<unsigned char> m(ddec::delta_round8(((std::size_t) narrow + 7u) / 8u), 0);
+    for (long long c = 0; c < narrow; c += 32) ddec::chan_put(m.data(), (std::size_t) c);
+    const int ci = dfold::add_chan_mask(m.data(), m.size(), narrow, "chan-refuse", err);
+    const dfold::Chan* cm = (ci >= 0) ? dfold::chan_at(ci) : nullptr;
+    check(cm != nullptr && cm->w.size() == 8, "the refusal fixture: eight masked channels: " + err);
+    if (!cm) return;
+    std::vector<float> v(cm->w.size(), 2.5e-4f);
+    std::string nerr;
+    const int row = 24560;
+    const bool wrote = dfold::note_chan_row(row, narrow, 8, ci, v.data(), v.size(), "5a43dd85f6b147f4", 500, 4096ull,
+                                            0x5a43dd85f6b147f4ull, 9ull, nerr);
+    dfold::Entry good;
+    (void) dfold::get_row(row, good);
+    check(wrote && good.usable && good.kind == 1 && good.chan == ci && good.n_active == 8 && good.rank == 0 &&
+              good.basis < 0 && good.chans == narrow && good.gen == 9ull &&
+              std::string(good.digest) == "5a43dd85f6b147f4",
+          "a masked row is noted with its own kind, its bank's list and its digest: " + nerr);
+
+    std::vector<float> shortv(v.size() - 1, 1e-4f);
+    std::vector<float> nanv = v;
+    nanv[3] = std::numeric_limits<float>::quiet_NaN();
+    // finite floats, but summed they reach past what a float can take added onto a weight (delta_fold.hpp:700)
+    std::vector<float> hugev(v.size(), 5.0e29f);
+    bool refused = true;
+    if (dfold::note_chan_row(row, narrow, 8, ci, shortv.data(), shortv.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                             9ull, nerr) || nerr.find("channels and this row carries") == std::string::npos) {
+        refused = false;
+        std::printf("  float count refusal: %s\n", nerr.c_str());
+    }
+    if (dfold::note_chan_row(row, narrow, 8, -1, v.data(), v.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull, 9ull,
+                             nerr) || nerr.find("was never registered") == std::string::npos) {
+        refused = false;
+        std::printf("  unregistered list: %s\n", nerr.c_str());
+    }
+    if (dfold::note_chan_row(row, 200, 8, ci, v.data(), v.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull, 9ull, nerr) ||
+        nerr.find("points at mask") == std::string::npos) {
+        refused = false;
+        std::printf("  narrower row: %s\n", nerr.c_str());
+    }
+    if (dfold::note_chan_row(row, narrow, 8, ci, nanv.data(), nanv.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                             9ull, nerr) || nerr.find("is not a number") == std::string::npos) {
+        refused = false;
+        std::printf("  not-a-number: %s\n", nerr.c_str());
+    }
+    if (dfold::note_chan_row(row, narrow, 8, ci, hugev.data(), hugev.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull,
+                             9ull, nerr) || nerr.find("which a float cannot") == std::string::npos) {
+        refused = false;
+        std::printf("  unreachable: %s\n", nerr.c_str());
+    }
+    if (dfold::note_chan_row(row, narrow, 8, ci, v.data(), v.size(), "5a43dd85f6b147f45a43dd85", 500, 4096ull, 1ull,
+                             9ull, nerr) || nerr.find("16 hex characters") == std::string::npos) {
+        refused = false;
+        std::printf("  wrong digest: %s\n", nerr.c_str());
+    }
+    if (dfold::note_chan_row(row, narrow, 8, ci, v.data(), v.size(), "5a43dd85f6b147f4", -1, 4096ull, 1ull, 9ull,
+                             nerr) || nerr.find("a base nobody can name") == std::string::npos) {
+        refused = false;
+        std::printf("  unnamed base: %s\n", nerr.c_str());
+    }
+    dfold::Entry after;
+    check(refused, "every mismatch a masked row can carry is refused with the words for it");
+    check(dfold::get_row(row, after) && after.usable && after.n_active == 8 && after.gen == 9ull,
+          "and a refusal leaves the row noted before it standing, not half-written");
+
+    // out of the table: the same two figures the low-rank path answers with, so an asset aimed at another model says
+    // which row it tried to write and how big the ledger is
+    std::string over_err;
+    check(!dfold::note_chan_row(kNL * kNEXP, narrow, 8, ci, v.data(), v.size(), "5a43dd85f6b147f4", 500, 4096ull,
+                                1ull, 9ull, over_err) &&
+              over_err.find("outside a ledger") != std::string::npos,
+          "a masked row outside the ledger is refused with both figures: " + over_err);
+    check(!dfold::note_chan_row(row, narrow, 8, ci, nullptr, v.size(), "5a43dd85f6b147f4", 500, 4096ull, 1ull, 9ull,
+                                over_err),
+          "and a row with no floats at all is refused rather than added as nothing: " + over_err);
+}
+
 // ------------------------------------------------------------------ 6 and 7. the registry
 static void registry_check() {
     check(dfold::on(), "FNX_PF_DELTA_FOLD=1 is on");
@@ -652,8 +968,7 @@ static void stream_ledger_check() {
         {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 digest=5A43DD85F6B147F4",
          "16 hex"},   // bank128.hpp:494 writes a digest lowercase: two spellings of one base are two names for it
         {"layer=47 expert=500 row=500 tag=NOT_A_TAG bank=a.bank128 base=b.bank128", "bank128 dictionary"},
-        {"layer=47 expert=500 row=500 tag=ACTIVE_CHAN_DELTA bank=a.bank128 base=b.bank128", "LOWRANK_DELTA"},
-        {"layer=47 expert=500 row=500 tag=BITPLANE_SLICE bank=a.bank128 base=b.bank128", "LOWRANK_DELTA"},
+        {"layer=47 expert=500 row=500 tag=BITPLANE_SLICE bank=a.bank128 base=b.bank128", "Step 3b'"},
         {"layer=47 expert=500 row=500 bank=a.bank128 base=b.bank128", "no format_tag"},
         {"layer=47 expert=500 row=500 tag=LOWRANK_DELTA bank=a.bank128 base=b.bank128 # a trailing word",
          "not a key=value pair"},
@@ -754,6 +1069,114 @@ static void stream_ledger_check() {
     }
 }
 
+// ------------------------------------------------------------------ 15. one ledger, two addable tags
+//
+// 3b-1 admitted a LOWRANK_DELTA and 3b-2 an ACTIVE_CHAN_DELTA; a BITPLANE_SLICE waits for the scale Step 3b' puts
+// into its index.  A mixed ledger asks three questions in one place, and each has exactly one answer here:
+//   * which tags a streamed row may be answered with at all (src_tag_ok, the same answer engine.cu reads off a
+//     bank's own .idx, so a line and a bank cannot claim different tags for one row);
+//   * what one row's difference weighs (entry_payload_bytes -- the number fold_plan() measures the row against
+//     before a byte of it is uploaded, and the number l2_evac_book.hpp then carries as the payload);
+//   * whether a dense mask is refused honestly.  The real gatec-s2-active-0000 bank masks one channel in seven, which
+//     is 2.68 MiB of floats over a row that is 2.54 MiB of quantized bytes: folding it ships more than streaming it,
+//     and both ledgers have to say so in the same pass rather than one saying "folded" and the other "whole".
+static void mixed_src_check() {
+    constexpr int kNL = 48, kNEXP = 512;
+    std::string err;
+    dfold::SrcRow sr;
+    if (!dfold::parse_src_line("layer=47 expert=502 row=502 tag=ACTIVE_CHAN_DELTA "
+                               "bank=/tmp/a/gatec-s2-thin-0000.bank128 base=/tmp/a/gatec-l47-0010.bank128 "
+                               "quant=iq4_xs digest=5a43dd85f6b147f4",
+                               7, kNL, kNEXP, sr, err)) {
+        check(false, "an ACTIVE_CHAN_DELTA fold source line refused: " + err);
+    } else {
+        check(sr.tag == "ACTIVE_CHAN_DELTA" && sr.layer == 47 && sr.expert == 502 && sr.row_id == 502 &&
+                  sr.quant == "iq4_xs" && sr.digest == "5a43dd85f6b147f4",
+              "an ACTIVE_CHAN_DELTA line reads back what it says, digest and all");
+    }
+    check(dfold::src_tag_ok(fnx::bank128::TagLowrankDelta) && dfold::src_tag_ok(fnx::bank128::TagActiveChanDelta) &&
+              !dfold::src_tag_ok(fnx::bank128::TagBitplaneSlice) && !dfold::src_tag_ok(fnx::bank128::TagRaw) &&
+              !dfold::src_tag_ok(fnx::bank128::TagGgufRow),
+          "the tags a streamed row may be answered with are exactly the two that add themselves");
+
+    // the width one row's difference carries, at this model's real row width (4,915,200 channels over a 2,662,400
+    // byte iq4_xs row): 8 bytes for a rank 1 difference, 300 KiB for one channel in 64, and 2.68 MiB for one in 7
+    dfold::ensure_rows(kNL, kNEXP);
+    const long long wide = 4915200;
+    const unsigned long long row_bytes = 2662400ull;   // gatec-l47-0010's own row, as its .idx writes it
+    const std::size_t mask_bytes = ddec::delta_round8(((std::size_t) wide + 7u) / 8u);
+
+    std::vector<unsigned char> thin(mask_bytes, 0);
+    for (std::size_t c = 0; c < (std::size_t) wide; c += 64u) ddec::chan_put(thin.data(), c);
+    std::string terr;
+    const int ti = dfold::add_chan_mask(thin.data(), mask_bytes, wide, "gatec-s2-thin-0000.bank128", terr);
+    const dfold::Chan* thin_cm = (ti >= 0) ? dfold::chan_at(ti) : nullptr;
+    check(thin_cm != nullptr && thin_cm->w.size() == (std::size_t) ((wide + 63) / 64),
+          "a one-in-64 mask over the real row width registers: " + terr);
+    if (thin_cm) {
+        std::vector<float> tv(thin_cm->w.size(), 2.0e-4f);
+        std::string nerr;
+        const bool noted = dfold::note_chan_row(24565, wide, 1024, ti, tv.data(), tv.size(), "5a43dd85f6b147f4", 505,
+                                                row_bytes, 0x5a43dd85f6b147f4ull, 5ull, nerr);
+        dfold::Entry e;
+        const bool read = dfold::get_row(24565, e);
+        const unsigned long long want_payload = ddec::delta_round8(thin_cm->w.size() * sizeof(float));
+        check(noted && read && e.usable && e.kind == 1 && e.n_active == (long long) tv.size() &&
+                  dfold::entry_payload_bytes(e) == want_payload && want_payload < e.row_bytes,
+              "a sparse masked row weighs " + std::to_string(want_payload >> 20) +
+                  " MiB against its row's 2 MiB, so it folds: " + nerr);
+    }
+
+    std::vector<unsigned char> dense(mask_bytes, 0);
+    for (std::size_t c = 0; c < (std::size_t) wide; c += 7u) ddec::chan_put(dense.data(), c);
+    std::string derr;
+    const int di = dfold::add_chan_mask(dense.data(), mask_bytes, wide, "gatec-s2-active-0000.bank128", derr);
+    const dfold::Chan* dense_cm = (di >= 0) ? dfold::chan_at(di) : nullptr;
+    check(dense_cm != nullptr && dense_cm->w.size() == (std::size_t) ((wide + 6) / 7),
+          "the real dense bank's mask registers too: " + derr);
+    if (dense_cm) {
+        std::vector<float> dv(dense_cm->w.size(), 2.0e-4f);
+        std::string nerr;
+        const bool noted = dfold::note_chan_row(24566, wide, 1024, di, dv.data(), dv.size(), "5a43dd85f6b147f4", 506,
+                                                row_bytes, 0x5a43dd85f6b147f4ull, 5ull, nerr);
+        dfold::Entry e;
+        (void) dfold::get_row(24566, e);
+        const unsigned long long want_payload = ddec::delta_round8(dense_cm->w.size() * sizeof(float));
+        check(noted && dfold::entry_payload_bytes(e) == want_payload && want_payload >= e.row_bytes,
+              "a one-in-seven masked row weighs " + std::to_string(want_payload) + " bytes against a " +
+                  std::to_string(e.row_bytes) + " byte row, so neither ledger folds it: " + nerr);
+    }
+
+    // the low-rank row beside them: the same question, answered in bytes of coefficients instead of floats
+    {
+        const std::vector<float> bv((std::size_t) wide, 0.0125f);
+        std::string berr;
+        const int bi = dfold::add_basis(bv.data(), bv.size() * sizeof(float), 1, wide,
+                                        "gatec-s2-zero-0000.bank128", berr);
+        const float cf[1] = {0.25f};
+        std::string nerr;
+        const bool noted = dfold::note_row(24567, 1, wide, 1024, bi, cf, "5a43dd85f6b147f4", 507, row_bytes,
+                                           0x5a43dd85f6b147f4ull, 5ull, nerr);
+        dfold::Entry e;
+        (void) dfold::get_row(24567, e);
+        check(bi >= 0 && noted && e.usable && e.kind == 0 && dfold::entry_payload_bytes(e) == 8 &&
+                  dfold::entry_payload_bytes(e) < e.row_bytes,
+              "a rank 1 row of the same width weighs 8 bytes: " + nerr);
+        check(!dfold::note_row(24568, 9, wide, 1024, bi, cf, "5a43dd85f6b147f4", 508, row_bytes, 1ull, 5ull, nerr),
+              "and a rank above the cap is still refused, tag or no tag: " + nerr);
+    }
+
+    // three rows of one mixed ledger, each carrying its own tag's width -- and each answerable on its own, so
+    // forgetting one of them cannot move the others
+    dfold::Entry m0, m1, m2;
+    const bool three = dfold::get_row(24565, m0) && dfold::get_row(24566, m1) && dfold::get_row(24567, m2);
+    check(three && m0.kind == 1 && m1.kind == 1 && m2.kind == 0 && m0.chan != m1.chan,
+          "one ledger holds a sparse masked row, a dense one and a low-rank row at once, each with its own bank");
+    check(dfold::forget_row(24566, 5ull), "the dense row can be handed back on its own generation");
+    dfold::Entry still;
+    check(dfold::get_row(24565, still) && still.usable && still.n_active > 0 && !dfold::get_row(24566, still),
+          "and handing it back leaves the sparse row noted, neither widened nor moved");
+}
 // ------------------------------------------------------------------ 10. who sizes the ledger, and when
 //
 // The order a boot really takes is: seats filled, organs naturalized at the quiescent boundary, and only later a
@@ -1093,6 +1516,33 @@ int main() {
             check(false, "wide add shape: " + err);
     }
 
+    // 5b. the masked half, both bands, both cards -- on the small shape, and on one as wide as this model's rows
+    // with a mask as sparse as a real distilled correction (one channel in 64)
+    {
+        Shape sh;
+        sh.ffn = 64;
+        sh.n_in = 64;
+        std::string err;
+        if (sh.build({{0, 32}, {32, 64}}, err)) {
+            chan_add_check(sh, 0, 0, 4, "chan gu card 0");
+            chan_add_check(sh, 0, 1, 4, "chan gu card 1");
+            chan_add_check(sh, 1, 0, 4, "chan dn card 0");
+            chan_add_check(sh, 1, 1, 4, "chan dn card 1");
+        } else
+            check(false, "chan add shape: " + err);
+    }
+    {
+        Shape sh;
+        sh.ffn = 1024;
+        sh.n_in = 1600;
+        std::string err;
+        if (sh.build({{0, 512}, {512, 1024}}, err)) {
+            chan_add_check(sh, 0, 0, 64, "wide chan gu card 0");
+            chan_add_check(sh, 1, 1, 64, "wide chan dn card 1");
+        } else
+            check(false, "wide chan add shape: " + err);
+    }
+
     // 6 and 7
     registry_check();
 
@@ -1102,6 +1552,11 @@ int main() {
     // 11 and 12: Step 3b-1's composition parity, and its ledger of streamed rows
     decode_parity_check();
     stream_ledger_check();
+
+    // 5c and 15: how a masked row is refused, and what one ledger of both addable tags answers
+    chan_pad_check();
+    chan_refuse_check();
+    mixed_src_check();
 
     // 13: the per-pass figures, and 10: who sizes the ledger
     pass_stats_check();

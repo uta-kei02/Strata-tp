@@ -78,6 +78,49 @@ __global__ void __launch_bounds__(DA_THREADS) k_delta_apply(const DeltaBand b, c
     }
 }
 
+// Step 3b-2: the same shape for a difference that names channels instead of vectors. One warp per output row of one
+// band; this row's masked entries are one run of the bank's ascending channel list (delta_apply.hpp's da_chan_span
+// finds its two ends with two binary searches, so a step has nothing to build); lane l takes entries l, l + 32, ...
+// and multiplies each into the same activation column the GEMM above it read. A run that is empty -- the bank masked
+// channels this card's slice does not hold -- writes nothing at all, which is the same answer as no delta.
+//
+// Still pure fmaf, still no tensor core, and still nothing about a pass: the ABI is (x, w, vals, out) plus this
+// layer's job table, so the same kernel answers on sm_70, sm_75, sm_120 and a HIP build, on a decode window or over
+// one shared base for several sessions.
+__global__ void __launch_bounds__(DA_THREADS) k_delta_apply_chan(const DeltaBand b,
+                                                                 const DeltaChanTab* __restrict__ tabs,
+                                                                 const BigJob* __restrict__ jobs,
+                                                                 const int* __restrict__ njobs,
+                                                                 unsigned char* __restrict__ bad) {
+    const int ji = blockIdx.x;
+    if (ji >= *njobs) return;   // the guard the other kernel uses: no job, nothing of this block's to add
+    __shared__ BigJob jb;
+    da_load_job(jb, jobs[ji]);
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long long row = (long long) blockIdx.y * DA_RPB + warp;
+    if (row >= b.rows_out) return;
+    const DeltaChanTab t = tabs[jb.w];
+    if (!t.ok || !t.w || !t.vals) return;   // not an active-channel row: the base's answer stands alone
+    long long k0 = 0, k1 = 0, row_base = 0;
+    da_chan_span(t, b, row, k0, k1, row_base);
+    if (k1 <= k0) return;
+
+    for (int i = 0; i < jb.n; ++i) {
+        float acc = da_chan_lane_acc(t, b, k0, k1, lane, jb.y[i], row_base);
+#pragma unroll
+        for (int o = DA_LANES / 2; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        // The same rule as the low-rank addition above: a value no float can hold is not written, and the row is
+        // marked so the next plan stops folding it instead of seating a number that is not a number.
+        if (lane == 0) {
+            if (isfinite(acc))
+                b.out[(long long) jb.out[i] * b.out_stride + row] += acc;
+            else
+                bad[jb.w] = 1;
+        }
+    }
+}
+
 }  // namespace
 
 void delta_apply_launch(const DeltaBand& band, const DeltaTab* tabs, const BigJob* jobs, const int* njobs,
@@ -86,6 +129,15 @@ void delta_apply_launch(const DeltaBand& band, const DeltaTab* tabs, const BigJo
     const int gy = (int) ((band.rows_out + DA_RPB - 1) / DA_RPB);
     if (gy <= 0 || gy > 65535 || njobs_cap <= 0) return;
     k_delta_apply<<<dim3((unsigned) njobs_cap, (unsigned) gy), DA_THREADS, 0, (cudaStream_t) st>>>(
+        band, tabs, jobs, njobs, bad);
+}
+
+void delta_apply_chan_launch(const DeltaBand& band, const DeltaChanTab* tabs, const BigJob* jobs, const int* njobs,
+                             int njobs_cap, unsigned char* bad, void* st) {
+    if (band.rows_out <= 0 || band.ncols <= 0 || !band.x || !band.out || !tabs || !jobs || !njobs) return;
+    const int gy = (int) ((band.rows_out + DA_RPB - 1) / DA_RPB);
+    if (gy <= 0 || gy > 65535 || njobs_cap <= 0) return;
+    k_delta_apply_chan<<<dim3((unsigned) njobs_cap, (unsigned) gy), DA_THREADS, 0, (cudaStream_t) st>>>(
         band, tabs, jobs, njobs, bad);
 }
 

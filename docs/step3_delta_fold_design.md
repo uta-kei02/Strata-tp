@@ -698,5 +698,211 @@ ELF `sm_75 34 -> 35` になった。訂正は `l2_naturalize.hpp:524-527` と同
 - **ランナー:** `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step3b`（dev 8002 のみ、本番 8010 は
   `trap` で自動復旧）。`--dry-run` は `PASS 26 / WARN 0 / FAIL 0`、`mock/mock_check.sh` は
   27 関数を実呼び・未定義変数 0 件・判定向き 82 件一致。
-- **3b-2 / 3b′ との境界は 10.7 のまま。** `ACTIVE_CHAN_DELTA`（疎列）と `BITPLANE_SLICE`（単位）は
-  非常駐台帳でも明示拒否（`src/delta_fold.hpp:609-771` の `parse_src_line()`）。
+- **3b′ との境界（10.7）は 3b-2 で半分進んだ。** `ACTIVE_CHAN_DELTA`（疎列）は 11 章で受理した。
+  いま非常駐台帳が明示拒否するのは `BITPLANE_SLICE`（単位）だけ -- `src/delta_fold.hpp:737
+  src_tag_ok()` と `parse_src_line()`（`:822`）が「3b′ が .idx へ scale を入れるまで」断る。
+  （この bullet は 3b-2 で更新した。3b-1 の時点でACTIVE を拒否していた頃の話は 10.7 に残る。）
+
+---
+
+## 11. Step 3b-2: 会計を 1 pass に同期し、`ACTIVE_CHAN_DELTA` を非常駐 streamed 行へ疎適用
+
+10.10 の修正後実測（`logs/tmp/gatec_step1/run/20261222-094759`）は FAIL 0 だったが、印字された 2 行の数字が
+**同じ pass の答えではなかった**。3b-2 は (1) その会計の根治、(2) 2 番目に畳める tag
+`ACTIVE_CHAN_DELTA` の tier Prefill 開通（既定 OFF・方式 C の疎適用）。`BITPLANE_SLICE` は 3b′
+（`.idx` の scale / unit）まで非接触のまま据え置き。
+
+### 11.1 ズレの一次証拠と、切り分けた 3 原因
+
+| pass | `l2pf: pass` の swap 会計 | `l2pf: fold:` の fold 会計 |
+| --- | --- | --- |
+| 1（`s3bon/strata-tp.log:133-134`） | `swap 0 delta / 10310 whole … no_line 10310`（`-0 MiB`） | `fold: 5 of 10310`（基底 12 MiB・vec 37 MiB・新規 2） |
+| 2（`s3bon/strata-tp.log:157-158`） | `swap 3 delta / 10307 whole … not_smaller 1 … no_line 10306`（`-7 MiB`） | `fold: 7 of 10310`（基底 5 MiB・新規 0） |
+
+- **原因 A — swap 台帳の確保が fold の後だった。** `plan()` は swap 節（旧 `l2_pf.cu` の `plan_swap()` 直前）で
+  `reset_rows()` していたのに対し、fold はその**前**に `note_held()` / `note_delta()` を書く。未確保の行表への
+  note は全て拒否されるので、1 pass 目の 10,310 行がまるごと `no_line` になっていた。
+  → fold の前に確保する口を増やした（`src/l2_pf.cu:1643-1646`）。下の `reset_rows()`（`:1666-1667`）は
+  同じサイズなら no-op なので、**`FNX_PF_DELTA_FOLD=0`（既定）の動作は 1 バイトも変わらない**。
+- **原因 B — note が「基底が着いた pass」にしか書かれず、generation も進まなかった。** `note_delta()` /
+  `note_held()` は `have >= gen` を拒否する（`src/l2_evac_book.hpp:469-505` / `:624-656`）。fold は線を 1 度
+  しか書かなかったため、2 pass 目以降は**前 pass の線をそのまま印字**していた（`fold: 7` に対して
+  `3 delta + 1 not_smaller`）。→ pass ごとに `gen = ++evac::swap_gen()`（`src/l2_pf.cu:1120`）で counter を
+  前に出し、**畳んだ行は毎回自分の 2 行を書く**（`src/l2_pf.cu:1318-1341`。基底着席の分岐の外へ移した）。
+  graduation が同じ行へ書く線（`src/engine.cu:2954` 付近）より新しいこともこれで保証される。
+- **原因 C — 基底と basis が cross した byte がどこにも課金されていなかった。** payload 8 byte の差分が
+  18.75 MiB の basis を伴って来る pass の実転送を「8 byte 動いた」と印字していた。
+  `Delta::landing_bytes`（`src/l2_evac_book.hpp:377`）と `SwapCount::landing`（`:430`）を追加し、
+  `travels()` へ含めた（`:433`、`plan_swap()` `:618` / `counts()` `:687`）。
+  `plain()` は「fold が無かった pass が動かした量」のままなので、**初回 pass は正直に `travels > plain`**
+  と出る。`landing %zu MiB` を pass 行の末尾へ出した（`src/l2_pf.cu:1851-1855`）ので、読者は 1 行から
+  節約の内訳（ペイロード / 基底初載せ / basis 初載せ）を复元できる。
+
+### 11.2 目标不変条件（コードと印字の両方で機械検査する）
+
+1. **同一 pass で `fold:` の畳んだ行数 == `swap` 会計の `delta` 行数。** pass 自分の自己照合として
+   `fold_unmatched` を数える（`src/l2_pf.cu:1705-1713`。畳んだ行を `plan_swap()` が差分として運んでいるかを
+   `resolve()` で確かめ、pass 行末尾に `fold_unmatched %d` として印字）。0 でなければ会計が割れている。
+2. **`travels == payload + landing`（基底・basis が cross した pass）／ `travels == payload`（以降）。**
+   課金は 1 度だけ（`landing` はその pass の変数で、後 pass は 0 を渡す）。
+   `plain()` は据え置きなので `saved()` は水増しされない。
+3. **畳まなくなった行は両線を generation 付きで返す**（`src/l2_pf.cu:1362-1370`）。席側が同じ行へ新しい線を
+   書いていればその線は消えない（`clear_delta()` / `clear_held()` の gen 守り）。
+4. **採算の答えは 1 つ。** payload が行以上の差分は `fold_plan()` が `Why::NotWorth` で先に拒否する
+   （`src/l2_pf.cu:1147-1156`）。`plan_swap()` は同じ行を `payload_not_smaller`（`Why::NotWorth`）で Whole に
+   運ぶ（`src/l2_evac_book.hpp:569-571`）ので、**片方が「畳んだ」と言い片方が「全行」と言う**状態が起きない。
+
+### 11.3 `ACTIVE_CHAN_DELTA` の疎適用（方式 C・host / device 共通算術）
+
+Step 2b の復号（`src/delta_decode.hpp:98 active_chan_compose_row`）は masked float を**行へ書き戻す**。
+方式 C はその行を作らない。必要なのは「どの float がどの通道か」だけなので、bank の meta（bit mask、
+`delta_meta_bytes()` = `round8((chans+7)/8)`・`delta_decode.hpp:139`）を**裏返して昇順の通道一覧**にする。
+
+- `struct Chan`（`src/delta_fold.hpp:370`）がその一覧。bank ごとに 1 回登録（`add_chan_mask()` `:479`、
+  同じ bank path + 幅なら再登録せず同じ index を返す `:493-494`）。bit → 通道の読み方は
+  `delta_decode.hpp:75 chan_get()` をそのまま使い、walk 順も `active_chan_compose_row()` と同じ昇順。
+  行幅を越えた padding bit は無視（`chan_count()` と同じ）。
+- `struct DeltaChanTab {w, vals, n, ok}`（`src/delta_apply.hpp:90`）が 1 行の加算材料。`w` は bank 共有、
+  `vals` はその行の payload（`delta_row_bytes(TagActiveChanDelta,0,chans,active)` = `round8(active*4)`）。
+- 1 行が実際に読む通道区間は `da_chan_span()`（`src/delta_apply.hpp:202`）。band 行 r の wide 通道は
+  `da_wide(b,r,0)` から `+ncols` まで連続（`src/delta_apply.hpp:126`、cover 検査で既に証明済み）なので、
+  昇順の `w` に対する**2 回の lower bound**で決まる（要素ごとの探索なし・行ごとの list コピーなし）。
+- 加算は `da_chan_lane_acc()`（`:229`）が lane ごとに fmaf で accumulation、`k_delta_apply_chan`
+  （`src/delta_apply.cu:90`）が 1 warp = 1 出力行で shuffle fold。**純 FMA・Tensor Core 非依存・
+  ステートレス ABI（`x` / `w` / `vals` / `out` をポインタで受ける）**は 3a の `k_delta_apply` と同じで、
+  `sm_70` / `sm_120` / UMA / HIP でそのまま使える。
+- host 参照は `da_chan_row_token()`（`src/delta_apply.hpp:303`、lane 木をなぞる fp32）と
+  `da_chan_row_token_f64()`（`:313`、fp64 oracle）。Gate A はこれを `active_chan_compose_row` の fp64 dot と
+  **bit 一致**で突き合わせる（tools/delta_fold_parity_test.cpp の `chan_add_check()`）。
+- 注入点は 3a と同一: `s.gu`（swiglu 前）と `s.part`（reduce 前）、stream は **`s.s5` のみ**
+  （`src/l2_pf.cu:2156` / `:2160`）。新規 `cudaStreamCreate` 0・新規 event 0・CUDA Graph 非破壊。
+  低ランク側とは layer 単位のカウンタで分かれる（`fold_ln` / `fold_chan_ln`）ので、masked 行だけの layer は
+  `k_delta_apply` を呼ばず、その逆も呼ばない。
+- **この card の slice に masked channel が無い run は何も書かない**（= 差分なしと同答）。
+  加算結果が非有限なら**書かない**＋`bad[w]=1`（`src/delta_apply.cu:108-118`）で、次 pass からはその行を
+  全行転送へ落とす（`marked`）。NaN ガードは 3a から緩めていない。
+
+### 11.4 メモリ規律（新規 pinned 0・mlock 増 0・1 行逐次のまま）
+
+| 載せるもの | 大きさ（このモデル） | 回数 | 枠 |
+| --- | --- | --- | --- |
+| bank の通道一覧（mask） | 614,400 B | bank 1 回 | basis 枠（既定 128 MiB の半分 = 64 MiB） |
+| 1 行の payload float | 307,200 B | **行の noting 1 回だけ** | 同上 |
+| basis 行列（低ランク） | 18.75 MiB / rank | bank 1 回 | 同上 |
+| 基底行コピー | 2,662,400 B | 行 1 回 | store 枠（同じ 64 MiB） |
+
+- `fold_val_at` / `fold_val_gen`（`src/l2_pf.cu:143-145`）が「どの noting の copy か」を憶えるので、同じ
+  float を pass のたびに載し直さない。枠を超えた行は `Why::BasisOverCap` で全行転送
+  （`src/l2_pf.cu:1183-1189` / `:1204-1210`）。
+- `cudaMalloc` は `fold_setup()` の 1 回（`src/l2_pf.cu:1048`）に 1 枚増えただけで、新規 pinned・mlock 増は 0。
+  stream slot の大きさ・ring 深さ・`s.sc → s.s5` の順序（1 章）は不変。行をまとめて展開する経路は無い。
+
+### 11.5 fail-closed（拒否は理由付き、無音の破損なし）
+
+| 条件 | 言う場所 | 結果 |
+| --- | --- | --- |
+| `tag` が畳めない（`BITPLANE_SLICE`） | `src/delta_fold.hpp:700-745`（`parse_src_line()`） | 台帳ごと起動しない（1 行でもbadなら line 番号付き拒否） |
+| bank 自身の `format_tag` と行の `tag` が違う | `src/engine.cu:1973-1979` | その行だけ拒否（`foldsrc: … R refused`） |
+| meta が mask の期待幅と違う | `src/engine.cu:2034-2040` | 同上（両方の byte 数を出す） |
+| mask が何も名乗らない | `src/delta_fold.hpp:501-505` | 同上 |
+| payload float 数 != mask の数 | `src/delta_fold.hpp:676-681` | 同上 |
+| `base_digest`（16 hex）が基底行の実 CRC と違う | `src/engine.cu` の 3-WAY 照合、plan では `Why::Digest` | 全行転送（`digest` 計上） |
+| payload に非有限値 | `src/delta_fold.hpp:692-698` | 登録拒否（触る前に言う） |
+| payload >= 基底行 byte | `entry_payload_bytes()`（`src/delta_fold.hpp:726`）→ `Why::NotWorth` | 全行転送（両帳で同じ答え） |
+| mask / basis / store が枠超過 | `Why::BasisOverCap` / `Why::StoreOverCap` | 全行転送 |
+| 加算結果が非有限 | kernel が `bad[w]=1` | 次 pass から全行転送（`marked`） |
+
+`FNX_PF_DELTA_FOLD=0`（既定）では台帳ファイルを開かず・確保 0・登録 0・launch 0・印字 0 の契約は 3b-1 のまま
+（`src/delta_fold.hpp` の `src_on()` 門・Run 8a が印字 0 行で機械検証する）。
+
+### 11.6 採算（density rule）と asset の実数
+
+このモデルの expert 行は **4,915,200 通道 / 量子化後 2,662,400 B**（`plans/geometry.json` の
+`row_wide_bytes`、基底 `gatec-l47-0010` の実 `.idx`）。`ACTIVE_CHAN_DELTA` が畳める条件は
+
+```
+round8(active * 4) < row_bytes        # この行幅では active <= 665,600（約 1 通道 / 7.4 未満）
+```
+
+- 既存 `gatec-s2-active-0000`（1 通道 / 7、active 702,172）→ payload **2,808,688 B** で行より 146,288 B 大きい。
+  → **畳まない**（`not_worth`）。無理に畳むと pass は損をするので、これは仕様である。
+- 新規 `gatec-s2-thin-0000`（1 通道 / 64、active 76,800）→ payload **307,200 B**、
+  1 行 1 pass あたり **2,355,200 B = 2.246 MiB** の実削減。
+- `LOWRANK_DELTA` rank 1（payload 8 B）は 1 行 **2.540 MiB**。
+- Run 8b の想定台帳（`LOWRANK_DELTA` 4 行 + thin 3 行 + dense 1 行）では定常で **約 16.9 MiB / streamed pass**。
+  初回 pass にはそこへ基底 7 行（17.8 MiB）+ basis 2 組（37.5 MiB）+ mask / vals 1.5 MiB の
+  **landing 約 56.8 MiB** が載る（`travels` に正直に課金される）。
+- そこで Gate C の `s3b_travels` は **定常 pass（最後の `streamed > 0` pass）** で `travels < plain` を判定し、
+  `landing` は `s3b_landing` として別建て（畳んだ行が出た run で landing が 0 なら会計が嘘をついている）。
+  旧来どおり全 pass 総和だけを見ると、初回の基底・basis 初載せが節約を潰して見えるため、両方印字する。
+
+### 11.7 3b′ との境界
+
+`BITPLANE_SLICE` は 3b-2 でも畳まない。32 平面整数分割の 1 平面は `.idx` に scale / unit が無い限り
+出力へ加算できる値を持たない（`src/delta_fold.hpp:737 src_tag_ok()` が white list の単一回答、
+`src/engine.cu:1973` が bank 自身の tag で同じ答えを返す）。3b′ は `.idx` 後方互換拡張として根本解決し、
+その上で 11.3 と同じ疎適用経路（あるいは 3c のカード側 fold）へ載せる。
+
+### 11.8 印字契約（1 pass の 2 行が同じ件数を答えるための字段）
+
+`FNX_PF_DELTA_FOLD=0`（既定）ではこれらの行そのものが出ない（門は `src/l2_pf.cu:807` と
+`src/delta_fold.hpp` の `src_on()` / `on()`）。ON のときだけ増える字段は次の 3 处で、既存の文面は
+1 バイトも動かない（`pass N of ... (M streamed ... MiB ...)` の形は Step 3 導入前と同型）。
+
+| 印字 | 位置 | 3b-2 で足した字段 | 何を保証するか |
+| --- | --- | --- | --- |
+| pass 行（swap 会計） | `src/l2_pf.cu:1848-1855` | `landing %zu MiB` / `fold_unmatched %d` | 基底・basis・mask・vals の初回載せを**同じ pass** の実転送へ計上していること、畳んだ行が `plan_swap()` で `BasePlusDelta` に解けていること |
+| fold 行（fold 会計） | `src/l2_pf.cu:1858-1868` | 内訳 12 種目 `not_worth %d`、末尾 `: %d low-rank plus %d masked differences` | 畳まなかった行の理由を `no_entry`（台帳に無い）と混めないこと、2 つの kernel（`k_delta_apply` / `k_delta_apply_chan`）が実際に走ったこと |
+| foldsrc サマリ | `src/engine.cu:2139-2147` | `%d carry coefficients and %d carry masked channels` | 登録の側もタグの内訳を答える = refused 0 でも片タグ 0 行なら実測されていない |
+
+`fold: N of M streamed rows ...` の行は `folded + Σ(no_entry..not_worth) == streamed` を満たす
+（1 行につき理由は 1 つだけ tallies する -- `pf_pass_stats.hpp:57 fold_tally()`）。pass 行の
+`swap N delta` は同じ pass の `folded` と一致しなければならない。この対応を Gate C が機械で検査する
+（`logs/tmp/gatec_step1/run_gatec_step1.sh` の `swap_pass_fields()` / `fold_pass_fields()` /
+`fold_swap_ledger()`。突合条件は 4 つ: `delta == folded`・pass 行と fold 行の `streamed` 一致・
+`folded + Σwhy == streamed`・`fold_unmatched == 0`。加えて `streamed == 0` の pass に前 pass の数字が
+残っていたら別建てで数える -- `run/20261222-074007` の 4 倍水増しの回帰）。
+
+### 11.9 検証台帳（3b-2）
+
+- **資産（`logs/tmp/gatec_step1/make_step2_assets.py`）**
+  - 5 枚目の差分銀行 `l4/gatec-s2-thin-0000.bank128`（`ACTIVE_CHAN_DELTA` / 64 本に 1 本 = active 76,800 ch、
+    行 payload **307,200 B** < 行 2,662,400 B）。既存 4 枚（zero / rank1 / active / plane）の
+    `.bank128` と `.idx` は再生成後も MD5 一致（`plans/delta/*.manifest` は `generated_at` と
+    `mtime_ns` だけ更新、`payload_crc64` は同一）。帰化席 4 枚は `written[:4]` のまま = 不変。
+  - 濃い方 `gatec-s2-active-0000`（7 本に 1 本）は行 payload **2,808,688 B > 行 2,662,400 B** なので
+    fold は `not_worth` で断念する -- 同じ ACTIVE で採算の割れる実例を資産として置く。
+  - 台帳は `FOLD_CYCLE = (zero, thin, rank1, thin, active)` の順で非帰化行 8 行に配る
+    （LOWRANK 4 + thin 3 + 濃い ACTIVE 1）。各行は自分の銀行の tag を名乗る
+    （`engine.cu:1976-1979` が銀行自身の tag と違う名を弾くため、台帳は推測できない）。
+  - 修正 1 件: 新しい差分 knob（`ZB128_DIFF_THIN`）を `env_dirs` に入れるだけでは同じ呼び出しの
+    `encode-delta` に見えない（CLI は自分の `os.environ` を読む -- `make_step2_assets.py:252-254`）。
+    追加した knob はその場で `os.environ` にも立てる（初回生成が `path knob ... is not set` で
+    落ちる実バグだった）。
+- **Gate A（CPU）:** `cpp_tests=42 / pass=41 / fail=1 / build_diag_total=0`（fail は GPU 要りの
+  `card_check_test` のみ・既知）／ Python 9 suites 302 tests・`suites_failed=0`。
+  `tools/delta_fold_parity_test.cpp` は **334 checks / 0 failures**（`chan_add_check()` が
+  `src/delta_decode.hpp:98 active_chan_compose_row()` と fp64 で bit-exact に合い、ゼロ差分は完全一致、
+  RMSE < 1e-4・cos > 0.99999、`chan_pad_check()` / `chan_refuse_check()` / `mixed_src_check()` が
+  範囲外チャネル・空 mask・行数不一致・`BITPLANE_SLICE` 拒否を each 名前付きで弾く）。
+  `tools/l2_swap_plan_test.cpp` は block `10c` で **同一 pass の landing 課金・pass ごとの generation
+  （2 pass 目で同じ行を再 note できる）・density rule（1/7 は whole + `not_worth`、1/64 は delta）** を検証。
+  根拠: `logs/tmp/s3f_gateA_cpp.txt` / `logs/tmp/s3f_tests/results.txt`。
+- **Gate B（改訂基準・基準 `logs/tmp/s2b3_res.txt` 7,516 行）:** 増分ビルド rc=0・警告 0・
+  **既存シンボル 3,539 件 差分 0 行**、追加 2 件のみ --
+  `k_delta_apply` `REG:63 STACK:56 SHARED:520 LOCAL:0`、
+  `k_delta_apply_chan` `REG:64 STACK:0 SHARED:520 LOCAL:0`（どちらも `LOCAL:0` = スピルなし）、
+  ELF `sm_75 34 / sm_120 35 / sm_120a 1`。新ビルド MD5 **`258048f4a8c7c67f50bbf070c20cc181`**
+  （`out/Strata/build_sm75/src/split/strata-split-2`）。出荷
+  `out/Strata/engine/strata-split-2-sm75` = `6c8f612c3a638e9d2a78ba11ceab5890` は非接触・不変。
+  根拠: `logs/tmp/s3g_gateB.txt` / `logs/tmp/s3g_res_diff.txt`（差分 16 行はすべて追加分）。
+- **ランナー（GPU 非接触）:** `bash -n` OK／`--step3b --dry-run` は **PASS 27 / WARN 0 / FAIL 0**／
+  `logs/tmp/gatec_step1/mock/mock_check.sh` は **30 関数を実呼び・未定義変数 0 件・判定向き 89 件一致**
+  （新規 `fold_swap_ledger` 7 ケース: 正常一致・094759 型の 1 pass 遅延 mismatch・074007 型の残留 carry・
+  fold 行だけ余る印字・ログ無しで定常不在 `-1`・字段表 2 種）。
+  実測は `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step3b`（dev 8002、本番 8010 は `trap` で自動復旧）。
+- **Run 8b の期待値（この資産での見立て）:** 定常 pass で `folded 7`（low-rank 4 + masked 3）・
+  `not_worth 1`・`overflows 0`、`travels` 削減 ≒ **16.9 MiB / streamed pass**
+  （LOWRANK 1 行 2,662,392 B + 薄い ACTIVE 1 行 2,355,200 B）、初回 streamed pass には
+  `landing` ≒ 56.8 MiB（基底 17.8 + basis 37.5 + mask / vals 1.5）。`VmSwap` 非増・`Xid 0`・
+  `det_sanity` PASS・全バンク active 復帰・8010 `/health=200` が残りの合格条件。
