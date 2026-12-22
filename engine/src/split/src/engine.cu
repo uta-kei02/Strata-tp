@@ -15,6 +15,7 @@
 #include "zero_boot.hpp"
 #include "l2_naturalize.hpp"   // the graduation's ledger: which organ takes which seat, and what "quiet" has to mean
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
+#include "delta_fold.hpp"   // Step 3a: which of those rows a prompt pass may answer in two pieces instead of one
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
@@ -1784,6 +1785,13 @@ struct NatState {
     // naming it has to be taken back with the slot -- so the seat, its expert and its generation are kept here for
     // the one path that takes a slot back (arena_set's lending side).
     std::vector<NatSeat> seats;
+    // FNX_PF_DELTA_FOLD: how many registration refusals this process has printed. A fold that declines is not an
+    // error - the row simply travels whole - so the reason is said a few times rather than once an organ an asset
+    // happens to mention.
+    int fold_said = 0;
+    // FNX_PF_DELTA_FOLD_SRC: whether this process has read the streamed-row ledger yet. Read once, at the first
+    // quiet boundary -- a ledger an operator edits mid-run is a restart, not a seat to keep re-reading.
+    bool fold_src_done = false;
 };
 NatState& nat_state() {
     static NatState s;
@@ -1844,7 +1852,355 @@ bool nat_codec_from_float(const void* ctx, const char* dtype, const float* row, 
     }
     return false;
 }
+
+// Open one bank, once, and remember a refusal. Lifted out of resolve() (Step 3b-1) because the fold source ledger
+// below opens banks too, and a bank opened twice by one process is two leases on the same file. check_src is left
+// off because a graduated or noted organ is its own copy of the truth, not a re-cut of the model's file
+// (bank128.hpp:1222-1227); a bank that will not open is remembered closed, so every line naming it gets the same
+// refusal and the file is not opened again at every quiet boundary.
+//
+// The vector grows inside the call, so nothing above or below it may hold a reference into `st.banks` across it:
+// take an index, or a Reader pointer (the Reader is heap-owned by a unique_ptr and does not move), never a NatBank&.
+bool nat_open_bank(NatState& st, const std::string& p, int& bi_out, std::string& why) {
+    int bi = -1;
+    for (size_t z = 0; z < st.banks.size(); ++z)
+        if (st.banks[z].path == p) {
+            bi = (int) z;
+            break;
+        }
+    if (bi < 0) {
+        NatBank nb;
+        nb.path = p;
+        nb.rd.reset(new fnx::bank128::Reader());
+        if (!nb.rd->open(p, why)) {
+            nb.why_open = why;
+            nb.rd.reset();
+        }
+        st.banks.push_back(std::move(nb));
+        bi = (int) st.banks.size() - 1;
+    }
+    if (!st.banks[(size_t) bi].rd) {
+        why = st.banks[(size_t) bi].why_open;
+        if (why.empty()) why = p + ": refused earlier, and a bank is opened once";
+        return false;
+    }
+    bi_out = bi;
+    return true;
+}
+
+// FNX_PF_DELTA_FOLD + FNX_PF_DELTA_FOLD_SRC (Step 3b-1): note the rows that may stream as a base plus a
+// difference, without seating anything.
+//
+// Step 3a wrote a fold entry for an organ this process *seated*: the graduation knew the row, so the tier was told
+// about it on the way (engine.cu:2447-2494). Every other streamed row of a real run answered no_entry -- all
+// 10,310 of them, in run/20261222-041141/s3aon/strata-tp.log:133 -- and nothing folded, because a tier that has
+// never been told a row is a base, or is a difference, has no way to invent one.
+//
+// So this reads the asset an operator (or a Gate C runner) cut: one line per row, naming the difference bank and
+// the base bank. What it promises is deliberately narrower than a graduation:
+//
+//   * no seat is chosen, no L1 weight is written, no lease is taken. The row keeps streaming; the only thing that
+//     changes is that a prompt pass may answer it from bytes the tier already holds.
+//   * the base is bound the way a graduation binds one -- the difference bank's own base_digest has to be the one
+//     the named base bank's row table folds to, and the base row has to be the geometry this model's seats are.
+//   * when the tier's own host copies of that row happen to be in front of us at this boundary, they are walked
+//     and compared here too. They are usually *not*: a mirror lives while the bank under it is leased
+//     (l2_banks.cu:1915-1929), and a quiet boundary leases nothing. Absent is therefore recorded as unchecked, not
+//     as a refusal -- fold_plan() walks the same bytes on the pass that streams the row and refuses with
+//     Why::Digest if they are not what the base says, which is where a mismatch has to be caught anyway.
+//
+// Refused lines are said up to eight times, then counted; the one summary line is what a Gate C verdict reads.
+// Prefix is `l2pf: foldsrc:` and not `l2pf: fold:` so the two counts cannot be read as each other.
+int nat_fold_src_note(NatState& st, const Model& m) {
+    if (st.fold_src_done) return 0;
+    st.fold_src_done = true;
+    const std::string path = fnx::deltafold::src_path();
+    std::vector<fnx::deltafold::SrcRow> want;
+    std::string err;
+    if (!fnx::deltafold::load_src(path, NL, NEXP, want, err)) {
+        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s\n", err.c_str());
+        return 0;
+    }
+    if (want.empty()) {
+        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s names no row: nothing streams in two pieces\n", path.c_str());
+        return 0;
+    }
+    // Sized before the first note, exactly as the graduation path does it: an entry written into a table nobody
+    // sized is a row that answers "no delta" for the life of the process (delta_fold.hpp:464).
+    fnx::deltafold::ensure_rows(NL, NEXP);
+    int noted = 0, refused = 0, checked = 0, unchecked = 0;
+    // Step 3b-2: which of the noted rows answer with coefficients and which with masked channels. Said here because
+    // the two are added by different kernels, and a Gate C that says "N rows noted" cannot tell a ledger that is
+    // half ACTIVE_CHAN_DELTA from one that quietly never got past the low-rank branch.
+    int noted_lr = 0, noted_ch = 0, noted_pl = 0;
+    for (size_t q = 0; q < want.size(); ++q) {
+        const fnx::deltafold::SrcRow& sr = want[q];
+        std::string why;
+        // ---- 1. the geometry this layer's seats really are, from the same LayerW/CardW a decode window reads.
+        fnx::nat::WideGeo g;
+        fnx::nat::CardGeo cgeo[NCARD];
+        for (int c = 0; c < NCARD; ++c) {
+            const CardW& cw = m.cards[(size_t) c];
+            const LayerW& L = cw.L[(size_t) sr.layer];
+            const int nf = L.down_e.n_in;
+            cgeo[(size_t) c] = {cw.ff0,
+                                cw.ff1,
+                                (std::size_t) L.gu_e.row_bytes,
+                                (std::size_t) L.gu_e.n_in,
+                                (std::size_t) L.down_e.n_out,
+                                (nf > 0 && nf % 32 == 0) ? ((std::size_t) L.down_e.row_bytes * 32) / (std::size_t) nf
+                                                        : (std::size_t) 0,
+                                L.gu_e_stride,
+                                L.down_e_stride};
+        }
+        if (!fnx::nat::wide_geometry(cgeo, NCARD, g, err)) {
+            why = "layer " + std::to_string(sr.layer) + ": " + err;
+        }
+        // ---- 2. the difference: bank, row, and the meta row that carries its basis vectors.
+        std::string bpath, dpath;
+        int bi = -1, bbi = -1;
+        fnx::bank128::Reader* rd = nullptr;
+        const fnx::bank128::Idx* idx = nullptr;
+        if (why.empty()) {
+            if (!fnx::bank128::resolve_ref(sr.bank, dpath, err)) {
+                why = err;
+            } else if (!nat_open_bank(st, dpath, bi, err)) {
+                why = err;
+            } else {
+                rd = st.banks[(size_t) bi].rd.get();
+                idx = &rd->index();
+                // Step 3b-1 admits a LOWRANK_DELTA, Step 3b-2 an ACTIVE_CHAN_DELTA and Step 3b' a BITPLANE_SLICE,
+                // for the same reason and with the same fail-closed checks below: the payload names channels of a
+                // base the tier is already holding, so the GEMM answers with the base and the delta_apply kernel for
+                // that tag adds the difference onto the answer. What is refused here is a bank that is not a
+                // difference at all -- a whole-row tag would say "this row's payload is a row of the model", which
+                // is what a fold entry must never mean. A plane's own debt (a unit recorded in its index) is paid
+                // one step below, where the bytes of the bank can actually be asked (delta_fold.hpp src_tag_ok says
+                // which tags are in at all).
+                if (!fnx::deltafold::src_tag_ok(idx->tag))
+                    why = dpath + " is a " + std::string(fnx::bank128::tag_name(idx->tag)) +
+                          " bank, and a streamed row is only answered in two pieces by a difference:"
+                          " LOWRANK_DELTA, ACTIVE_CHAN_DELTA or BITPLANE_SLICE";
+                else if (idx->tag != fnx::bank128::tag_from_name(sr.tag))
+                    why = dpath + " is a " + std::string(fnx::bank128::tag_name(idx->tag)) +
+                          " bank, and the ledger line called it " + sr.tag;
+                else if (!fnx::bank128::row_at(*idx, sr.row_id))
+                    why = dpath + " holds no row " + std::to_string(sr.row_id);
+            }
+        }
+        // ---- 3. the base it was measured over, and the digest both banks agree on.
+        const fnx::bank128::Row* brow = nullptr;
+        std::string hex;
+        if (why.empty()) {
+            if (!fnx::bank128::resolve_ref(sr.base, bpath, err)) {
+                why = err;
+            } else if (!nat_open_bank(st, bpath, bbi, err)) {
+                why = "the base " + bpath + ": " + err;
+            } else {
+                // rd was taken before this push; the Reader is heap-owned, so it is still the same object.
+                const fnx::bank128::Idx& bidx = st.banks[(size_t) bbi].rd->index();
+                brow = fnx::bank128::row_at(bidx, sr.row_id);
+                if (!brow) {
+                    why = "the base " + bpath + " holds no row " + std::to_string(sr.row_id) +
+                          ", which is the row this difference carries: a delta's rows keep their base's ids";
+                } else if (brow->bytes != g.bytes) {
+                    why = bpath + " row " + std::to_string(sr.row_id) + " is " + std::to_string(brow->bytes) +
+                          " bytes and layer " + std::to_string(sr.layer) + "'s seats are " + std::to_string(g.bytes) +
+                          " at the FF width " + std::to_string(g.ffn) + ": the base was cut at a different width than"
+                          " the cards hold it";
+                } else if (!fnx::delta::base_digest_of_index(bidx, sr.base, hex, err)) {
+                    why = "the base " + bpath + ": " + err;
+                } else if (idx->delta.base_digest != hex) {
+                    why = dpath + " was learned on a base that folds " + idx->delta.base_digest + ", and " + bpath +
+                          " folds " + hex + " out of its own row table: the difference is added onto the bytes it was"
+                          " trained on, not onto a bank that looks similar";
+                } else if (sr.digest.size() && sr.digest != hex) {
+                    why = sr.base + " folds " + hex + " and the ledger line asked for " + sr.digest;
+                } else if (sr.quant.size() && sr.quant != brow->quant) {
+                    why = "the base " + bpath + " row " + std::to_string(sr.row_id) + " is " + brow->quant +
+                          ", the ledger line asked for " + sr.quant;
+                }
+            }
+        }
+        // ---- 4. the basis vectors or channel mask (once per bank), and this row's own half of the difference.
+        int fv = -1;
+        unsigned long long n_active = 0;   // an ACTIVE_CHAN_DELTA's float count; a LOWRANK_DELTA leaves it 0
+        float punit = 0.f;                 // a BITPLANE_SLICE's unit: what one set bit of its plane adds
+        int pplane = -1;                   // ... and which plane the bank says it cut
+        std::vector<unsigned char> hold;
+        if (why.empty()) {
+            NatBank& nb = st.banks[(size_t) bi];   // every open has happened: this reference outlives nothing
+            if (!nb.meta_asked) {
+                nb.meta_asked = true;
+                if (!fnx::delta::load_meta(*nb.rd, nb.meta, nb.meta_why)) nb.meta.bytes.clear();
+            }
+            const int rank = idx->delta.rank;
+            const bool chan_kind = (idx->tag == fnx::bank128::TagActiveChanDelta);
+            const bool plane_kind = (idx->tag == fnx::bank128::TagBitplaneSlice);
+            if (plane_kind) {
+                // A plane carries no meta row at all, and delta_decode.hpp:load_meta refuses a bank that pretends
+                // otherwise -- so there is nothing here to multiply or to name channels with. What a plane owes is
+                // the value one set bit adds, and that only exists if the index says so (Step 3b'). A bank cut
+                // before 3b' has neither scale nor unit: it is refused here, and the row keeps travelling whole,
+                // which is the same answer the pass gave yesterday and never a silent weight.
+                if (idx->delta.unit.empty()) {
+                    why = dpath + " is a BITPLANE_SLICE bank cut before Step 3b' put a scale and a unit in its"
+                          " index: the bits it holds add nothing at an output until they are named a value";
+                } else {
+                    std::string uerr;
+                    if (!fnx::delta::plane_unit_of_index(*idx, punit, uerr)) {
+                        why = dpath + ": " + uerr;
+                    } else if (!rd->read_row_raw(sr.row_id, hold, err)) {
+                        why = dpath + ": " + err;
+                    } else if (hold.size() < fnx::delta::delta_round8(((std::size_t) g.chans + 7u) / 8u)) {
+                        why = dpath + " row " + std::to_string(sr.row_id) + " is " + std::to_string(hold.size()) +
+                              " bytes of plane bits and " + std::to_string(g.chans) + " channels need at least " +
+                              std::to_string(fnx::delta::delta_round8(((std::size_t) g.chans + 7u) / 8u));
+                    } else {
+                        pplane = (int) idx->delta.plane_index;
+                    }
+                }
+            } else if (!nb.meta.present || nb.meta.bytes.empty()) {
+                why = dpath + (chan_kind ? " carries no channel mask, so its values belong to no channel"
+                                         : " carries no basis vectors, so its coefficients have nothing to multiply");
+            } else if (nb.meta.bytes.size() != fnx::delta::delta_meta_bytes(idx->tag, rank, g.chans)) {
+                why = dpath + " carries " + std::to_string(nb.meta.bytes.size()) +
+                      (chan_kind ? " bytes of channel mask, and a mask over " + std::to_string(g.chans) +
+                                   " channels is " +
+                                   std::to_string(fnx::delta::delta_meta_bytes(idx->tag, 0, g.chans)) + " of them"
+                                 : " bytes of basis vectors for " + std::to_string(rank) + " vectors of " +
+                                       std::to_string(g.chans) + " channels");
+            } else if (!rd->read_row_raw(sr.row_id, hold, err)) {
+                why = dpath + ": " + err;
+            } else if (chan_kind) {
+                // The mask first, because it is the only party that says how many floats this row owes. One list per
+                // bank (delta_fold.hpp add_chan_mask), ascending, in the same order the decoder walks the bits
+                // (src/delta_decode.hpp:98 active_chan_compose_row) -- and the row's payload has to carry exactly
+                // that many floats. A bank whose rows were cut against another mask is refused here, not on a card.
+                fv = fnx::deltafold::add_chan_mask(nb.meta.bytes.data(), nb.meta.bytes.size(), (long long) g.chans,
+                                                   nb.path, err);
+                const fnx::deltafold::Chan* cm = (fv >= 0) ? fnx::deltafold::chan_at(fv) : nullptr;
+                if (!cm) {
+                    why = fv < 0 ? err : dpath + ": its channel mask disappeared out of the fold ledger";
+                } else if (hold.size() < fnx::delta::delta_round8(cm->w.size() * sizeof(float))) {
+                    why = dpath + " row " + std::to_string(sr.row_id) + " is " + std::to_string(hold.size()) +
+                          " bytes and the " + std::to_string(cm->w.size()) + " channels its mask names need at least " +
+                          std::to_string(fnx::delta::delta_round8(cm->w.size() * sizeof(float)));
+                } else {
+                    n_active = (unsigned long long) cm->w.size();
+                }
+            } else if (hold.size() < (std::size_t) rank * sizeof(float)) {
+                why = dpath + " row " + std::to_string(sr.row_id) + " is " + std::to_string(hold.size()) +
+                      " bytes and rank " + std::to_string(rank) + " needs at least " +
+                      std::to_string((std::size_t) rank * sizeof(float));
+            } else {
+                fv = fnx::deltafold::add_basis((const float*) nb.meta.bytes.data(), nb.meta.bytes.size(), rank,
+                                               (long long) g.chans, nb.path, err);
+                if (fv < 0) why = err;
+            }
+        }
+        // ---- 5. the tier's own copies, when this boundary happens to be holding them.
+        if (why.empty()) {
+            const char* gu[NCARD];
+            const char* dn[NCARD];
+            size_t gu_len = 0, dn_len = 0;
+            bool mirrors = true;
+            for (int c = 0; c < NCARD; ++c) {
+                const CardW& cw = m.cards[(size_t) c];
+                const size_t i = (size_t) sr.layer * NEXP + (size_t) sr.expert;
+                gu[c] = i < cw.cpu_host_gu.size() ? cw.cpu_host_gu[i] : nullptr;
+                dn[c] = i < cw.cpu_host_dn.size() ? cw.cpu_host_dn[i] : nullptr;
+                const int p = cw.ec.pool_of[sr.layer];
+                if (p < 0 || p >= EC_POOLS) {
+                    mirrors = false;
+                    break;
+                }
+                const size_t gs = cw.ec.dn_off[p];
+                const size_t need = gs + (cw.ec.slot_bytes[p] - gs);
+                gu_len = gs;
+                dn_len = need - gs;
+                if (!gu[c] || !dn[c]) mirrors = false;
+            }
+            if (mirrors) {
+                unsigned long long got = 0;
+                std::string cerr;
+                if (!fnx::deltafold::wide_crc(g, gu, dn, gu_len, dn_len, got, cerr)) {
+                    why = std::string("the tier's own copies of layer ") + std::to_string(sr.layer) + ", expert " +
+                          std::to_string(sr.expert) + " cannot be walked: " + cerr;
+                } else if (got != brow->crc64) {
+                    why = "layer " + std::to_string(sr.layer) + ", expert " + std::to_string(sr.expert) + " holds " +
+                          nat_hex(got) + " and the base " + bpath + " row " + std::to_string(sr.row_id) + " is " +
+                          nat_hex(brow->crc64) + ": the bytes the tier is holding are not the bytes this difference"
+                          " was learned on";
+                } else {
+                    ++checked;
+                }
+            } else {
+                ++unchecked;   // no mirror at this boundary: the plan re-checks the same bytes on the pass that needs them
+            }
+        }
+        // ---- 6. written down, or refused with what it got wrong.
+        if (why.empty()) {
+            std::string nerr;
+            const int arow = sr.layer * NEXP + sr.expert;
+            const bool chan_kind_at = (idx && idx->tag == fnx::bank128::TagActiveChanDelta);
+            const bool plane_kind_at = (idx && idx->tag == fnx::bank128::TagBitplaneSlice);
+            bool wrote = false;
+            if (plane_kind_at)
+                wrote = fnx::deltafold::note_plane_row(arow, (long long) g.chans, g.ffn, hold.data(), hold.size(),
+                                                       pplane, punit, hex.c_str(), sr.row_id,
+                                                       (unsigned long long) g.bytes, brow->crc64,
+                                                       l2::evac::swap_gen(), nerr);
+            else if (chan_kind_at)
+                wrote = fnx::deltafold::note_chan_row(arow, (long long) g.chans, g.ffn, fv,
+                                                      (const float*) hold.data(), (std::size_t) n_active, hex.c_str(),
+                                                      sr.row_id, (unsigned long long) g.bytes, brow->crc64,
+                                                      l2::evac::swap_gen(), nerr);
+            else
+                wrote = fnx::deltafold::note_row(arow, idx->delta.rank, (long long) g.chans, g.ffn, fv,
+                                                 (const float*) hold.data(), hex.c_str(), sr.row_id,
+                                                 (unsigned long long) g.bytes, brow->crc64, l2::evac::swap_gen(), nerr);
+            if (!wrote) {
+                why = nerr;
+            } else {
+                ++noted;
+                if (plane_kind_at) ++noted_pl;
+                else if (chan_kind_at) ++noted_ch;
+                else ++noted_lr;
+            }
+        }
+        if (!why.empty()) {
+            ++refused;
+            if (st.fold_said < 8) {
+                ++st.fold_said;
+                std::fprintf(stderr, "fnx: l2pf: foldsrc: line %lld (layer %d expert %d): %s\n", sr.line, sr.layer,
+                             sr.expert, why.c_str());
+            }
+        }
+    }
+    std::fprintf(stderr,
+                 "fnx: l2pf: foldsrc: %s: %d streamed row(s) noted as a base plus a difference, %d refused, %d "
+                 "checked against the tier's own copies and %d with no copy at this boundary (rank cap %d, %zu MiB "
+                 "of bases and vectors: %d carry coefficients, %d carry masked channels and %d carry bit"
+                 " planes)\n",
+                 path.c_str(), noted, refused, checked, unchecked, fnx::deltafold::rank_cap(),
+                 (size_t) fnx::deltafold::mib_cap() >> 20, noted_lr, noted_ch, noted_pl);
+    return noted;
+}
 }  // namespace
+
+// FNX_PF_DELTA_FOLD_SRC: read the streamed-row ledger before the first prompt pass instead of after it.
+// run/20261222-074007/s3bon ran the only pass this process streams thousands of experts through -- the warm
+// 1100-token one, :132-134 with 10310 streamed rows and no_entry for every one of them -- and noted the ledger
+// afterwards, at :154; the three requests that followed (:158 / :161 / :171) streamed nothing, so the fold never
+// fired on a request anyone waited for. Noting it at load needs no quiet boundary because none of the note
+// touches a device: the banks are pread, each base is compared host-side, and what gets written is
+// delta_fold.hpp's host row table. The quiet boundary keeps asking through naturalize_seats() and finds it done
+// (NatState::fold_src_done), so a front end that never reaches the load hook still gets its ledger.
+int Engine::fold_source_note() {
+    if (!fnx::deltafold::src_on()) return 0;   // off: no file opened, no row noted, no word said
+    return nat_fold_src_note(nat_state(), m_);
+}
 
 // Does the graduation's ledger still hold an organ this process has not seated? The serve loop asks this before it
 // sleeps, exactly as it asks the one above it (engine.cu:1394). Off, and once the quota is seated or the pass has
@@ -1874,6 +2230,10 @@ bool Engine::naturalize_pending() {
 //     running", and the four answers below (streams, graph, lease, workers) are the same four l2_banks.cu's
 //     standstill asks, because a seat write is a weight write.
 int Engine::naturalize_seats() {
+    // FNX_PF_DELTA_FOLD_SRC is noted at this boundary whether or not a graduation seated anything: the rows it
+    // names are the ones that keep streaming, and a tier that was never told about them answers no_entry for all of
+    // them.  With FNX_PF_DELTA_FOLD=0 this returns on the first line and touches nothing (design 4).
+    if (fnx::deltafold::src_on()) nat_fold_src_note(nat_state(), m_);
     if (!fnx::nat::on()) return 0;
     const int quota = fnx::nat::quota();
     const int tick_rows = nat_tick_rows();
@@ -2094,37 +2454,12 @@ int Engine::naturalize_seats() {
             nr.why = "organ " + nat_name(o) + ": " + err;
             return false;
         }
-        // Open one bank, once, and remember a refusal: check_src is left off because a graduated organ is its own
-        // copy of the truth, not a re-cut of the model's file (bank128.hpp:1222-1227), and a bank that will not open
-        // is remembered closed, so every organ naming it gets the same refusal and the file is not opened again at
-        // every quiet boundary.  The vector grows inside this call, so nothing above or below it holds a reference
-        // into `st.banks` across the call: an organ's bank and a delta's base bank are both open before either
+        // Open one bank, once, and remember a refusal (nat_open_bank, lifted out for the fold source ledger that
+        // reads banks the same way).  The vector grows inside the call, so nothing above or below it holds a
+        // reference into `st.banks` across it: an organ's bank and a delta's base bank are both open before either
         // index is looked at.
         auto open_bank = [&](const std::string& p, int& bi_out, std::string& why) -> bool {
-            int bi = -1;
-            for (size_t z = 0; z < st.banks.size(); ++z)
-                if (st.banks[z].path == p) {
-                    bi = (int) z;
-                    break;
-                }
-            if (bi < 0) {
-                NatBank nb;
-                nb.path = p;
-                nb.rd.reset(new fnx::bank128::Reader());
-                if (!nb.rd->open(p, why)) {
-                    nb.why_open = why;
-                    nb.rd.reset();
-                }
-                st.banks.push_back(std::move(nb));
-                bi = (int) st.banks.size() - 1;
-            }
-            if (!st.banks[(size_t) bi].rd) {
-                why = st.banks[(size_t) bi].why_open;
-                if (why.empty()) why = p + ": refused earlier, and a bank is opened once";
-                return false;
-            }
-            bi_out = bi;
-            return true;
+            return nat_open_bank(st, p, bi_out, why);
         };
         int bi = -1;
         if (!open_bank(path, bi, err)) {
@@ -2419,6 +2754,117 @@ int Engine::naturalize_seats() {
                 if (fnx::delta::base_digest_of_index(idx, o.bank, own, oerr)) {
                     nr.land_hex = own;
                     nr.land_crc = r->crc64;
+                }
+            }
+            // FNX_PF_DELTA_FOLD (Step 3a): the same organ, written down a second time for a different reader. What
+            // went in above says "a difference could stand in for this row"; what goes in here says what the
+            // difference *is* - its rank, its coefficients, and the vectors they multiply - so a prompt pass can
+            // answer the row with the base a card is already holding plus a rank-long line. Only LOWRANK_DELTA has
+            // coefficients at all: an ACTIVE_CHAN_DELTA names channels and a BITPLANE_SLICE names bits, and neither
+            // has a number to multiply a vector by, so both keep travelling whole (design 2, and Step 3b's work).
+            //
+            // Step 3b-2 and 3b' answered that: a seat's organ is written down for the fold ledger under all three
+            // tags, because the fold ledger's job is to say what the *difference* is, and a masked row's floats and
+            // a plane's bits are that answer just as coefficients are. Two of the three are registered here now; the
+            // one case that still stays silent is a plane cut before 3b' gave it a unit -- the tag's own answer, not
+            // a fault to print, and the row travels whole exactly as it did before the tag opened.
+            if (nr.is_delta && fnx::deltafold::on()) {
+                // Sized here, in front of the first note_row(): a boot naturalizes its organs at the quiescent
+                // boundary, before any prompt pass has run plan() and before the tier has had a fold_setup() to
+                // thank, and a row written into a ledger nobody sized is a row that answers "no delta" forever.
+                fnx::deltafold::ensure_rows(NL, NEXP);
+                std::string ferr;
+                const int rank = idx.delta.rank;
+                NatBank& nb = st.banks[(size_t) nr.bank];
+                const bool chan_seat = (idx.tag == fnx::bank128::TagActiveChanDelta);
+                const bool plane_seat = (idx.tag == fnx::bank128::TagBitplaneSlice);
+                if (plane_seat) {
+                    // No meta row, and no bank-shared numbers: the row's payload *is* the table, and the number one
+                    // set bit adds came from the bank's own index. A bank cut before 3b' names neither scale nor
+                    // unit, and that is the tag's answer -- no line, no refusal, and the row keeps travelling whole.
+                    if (idx.delta.unit.empty()) {
+                        // the index has no unit to add with: nothing for this build to write down
+                    } else {
+                        std::vector<unsigned char> hold;
+                        std::string uerr;
+                        float unit = 0.f;
+                        if (!fnx::delta::plane_unit_of_index(idx, unit, uerr)) {
+                            ferr = path + ": " + uerr;
+                        } else if (!nb.rd->read_row_raw(o.row_id, hold, ferr)) {
+                            // the row's own bits could not be read
+                        } else if (!fnx::deltafold::note_plane_row(arow, (long long) nr.wide.chans, nr.wide.ffn,
+                                                                  hold.data(), hold.size(),
+                                                                  (int) idx.delta.plane_index, unit,
+                                                                  nr.base_hex.c_str(), nr.base_row, nr.bytes,
+                                                                  nr.base_crc, l2::evac::swap_gen(), ferr)) {
+                            // note_plane_row named what it refused
+                        }
+                    }
+                } else if (!chan_seat && idx.tag != fnx::bank128::TagLowrankDelta) {
+                    // no refusal to log: the tag itself is the answer, and the plan says it once per pass
+                } else if (!nb.meta.present || nb.meta.bytes.empty()) {
+                    ferr = path + (chan_seat ? " carries no channel mask, so its values belong to no channel"
+                                             : " carries no basis vectors, so its coefficients have nothing to multiply");
+                } else if (nb.meta.bytes.size() !=
+                           fnx::delta::delta_meta_bytes(idx.tag, rank, nr.wide.chans)) {
+                    ferr = path + " carries " + std::to_string(nb.meta.bytes.size()) +
+                           (chan_seat ? " bytes of channel mask, and a mask over " +
+                                        std::to_string(nr.wide.chans) + " channels is " +
+                                        std::to_string(fnx::delta::delta_meta_bytes(idx.tag, 0, nr.wide.chans)) +
+                                        " of them"
+                                      : " bytes of basis vectors for " + std::to_string(rank) +
+                                            " vectors of " + std::to_string(nr.wide.chans) + " channels");
+                } else if (chan_seat) {
+                    const int fv = fnx::deltafold::add_chan_mask(nb.meta.bytes.data(), nb.meta.bytes.size(),
+                                                                 (long long) nr.wide.chans, nb.path, ferr);
+                    const fnx::deltafold::Chan* cm = (fv >= 0) ? fnx::deltafold::chan_at(fv) : nullptr;
+                    if (!cm) {
+                        // add_chan_mask said why (or the mask vanished out of a ledger that was just sized)
+                    } else {
+                        std::vector<unsigned char> hold;
+                        if (!nb.rd->read_row_raw(o.row_id, hold, ferr)) {
+                            // the row's own masked floats could not be read
+                        } else if (hold.size() < fnx::delta::delta_round8(cm->w.size() * sizeof(float))) {
+                            ferr = path + " row " + std::to_string(o.row_id) + " is " + std::to_string(hold.size()) +
+                                   " bytes and the " + std::to_string(cm->w.size()) + " channels its mask names need"
+                                   " at least " +
+                                   std::to_string(fnx::delta::delta_round8(cm->w.size() * sizeof(float)));
+                        } else if (!fnx::deltafold::note_chan_row(arow, (long long) nr.wide.chans, nr.wide.ffn, fv,
+                                                                  (const float*) hold.data(), cm->w.size(),
+                                                                  nr.base_hex.c_str(), nr.base_row, nr.bytes,
+                                                                  nr.base_crc, l2::evac::swap_gen(), ferr)) {
+                            // note_chan_row named what it refused
+                        }
+                    }
+                } else {
+                    const int fv = fnx::deltafold::add_basis((const float*) nb.meta.bytes.data(),
+                                                             nb.meta.bytes.size(), rank, (long long) nr.wide.chans,
+                                                             nb.path, ferr);
+                    if (fv < 0) {
+                        // add_basis said why
+                    } else {
+                        std::vector<unsigned char> hold;
+                        if (!nb.rd->read_row_raw(o.row_id, hold, ferr)) {
+                            // the row's own coefficients could not be read
+                        } else if (hold.size() < (std::size_t) rank * sizeof(float)) {
+                            ferr = path + " row " + std::to_string(o.row_id) + " is " +
+                                   std::to_string(hold.size()) + " bytes and rank " + std::to_string(rank) +
+                                   " needs at least " + std::to_string((std::size_t) rank * sizeof(float));
+                        } else if (!fnx::deltafold::note_row(arow, rank, (long long) nr.wide.chans, nr.wide.ffn, fv,
+                                                             (const float*) hold.data(), nr.base_hex.c_str(),
+                                                             nr.base_row, nr.bytes, nr.base_crc,
+                                                             l2::evac::swap_gen(), ferr)) {
+                            // note_row named what it refused
+                        }
+                    }
+                }
+                // One line per organ that could not be registered, and only while somebody is looking: a fold that
+                // declines is a fold that streams the row whole, which is never wrong and often simply what the
+                // asset is.
+                if (!ferr.empty() && st.fold_said < 8) {
+                    ++st.fold_said;
+                    std::fprintf(stderr, "fnx: naturalize: fold: %s/%lld: %s\n", nat_name(o).c_str(),
+                                 (long long) o.row_id, ferr.c_str());
                 }
             }
         }
@@ -2741,6 +3187,10 @@ void nat_take_back_lent(int card, int pool, int from, int to) {
     fnx::nat::Cancel cx;
     cx.ctx = nullptr;
     cx.forget = [](void*, int expert, unsigned long long gen) -> bool {
+        // Step 3a's registry goes back with the seat: a difference whose organ has been taken back may not be left
+        // adding itself onto weights on the next prompt pass. The fold's own guard is the same generation rule
+        // cancel_graduation uses, so an older rollback cannot wipe what a newer boundary wrote.
+        if (fnx::deltafold::on()) (void) fnx::deltafold::forget_row(expert, gen);
         return l2::evac::cancel_graduation(expert, gen);
     };
     size_t keep = 0;

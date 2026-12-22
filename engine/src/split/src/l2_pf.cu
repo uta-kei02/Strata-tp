@@ -12,6 +12,10 @@
 #include "l2_pf_regions.hpp"   // ... and a layer wider than one streamed slot owns a run of them
 #include "l2_fill_order.hpp"   // ... and which rows the cards' own cache already answers
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
+#include "delta_apply.hpp"   // FNX_PF_DELTA_FOLD: the band a difference is added onto, and the launch that adds it
+#include "delta_fold.hpp"   // ... with the ledger of which rows are differences, and where each one's channels are
+#include "delta_decode.hpp"   // ... and how wide one difference row is, which is what travels in place of the row itself
+#include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -113,14 +117,50 @@ struct S {
     bool ltake[NL] = {};
     int taken = 0, n_arena = 0, n_stream = 0;
     size_t stream_bytes = 0;
-    // FNX_PF_DELTA_SWAP: what the swap ledger answered about the rows this pass streams. With the switch off the
-    // ledger is never asked, so every one of these stays zero and the pass plans, copies and launches exactly the
-    // bytes it always did. `carry_plain` is what a pass with no swap would move; `carry_travels` is what a pass
-    // whose kernels could add onto a resident base would move. They are equal today, and the plan says why.
-    int carry_delta = 0, carry_whole = 0;
-    size_t carry_travels = 0, carry_plain = 0;
-    int carry_no_line = 0, carry_no_payload = 0, carry_not_worth = 0;
-    int carry_unnamed = 0, carry_not_held = 0, carry_mismatch = 0;
+    // FNX_PF_DELTA_SWAP and FNX_PF_DELTA_FOLD: what a pass decided lives in that pass's own SwapPass / FoldPass
+    // locals (pf_pass_stats.hpp), planned into them and printed from them. They sat in this struct until
+    // run/20261222-074007/s3bon:158-172, where three `0 streamed 0 MiB` passes went on printing the warm pass's
+    // `swap 0 delta / 10310 whole for 21115 of 21115 MiB` and `no_entry 10310` because nothing wrote them again.
+    // FNX_PF_DELTA_FOLD (Step 3a): a row the delta ledger knows as "base plus a difference" can be answered in two
+    // pieces. The tier keeps each such base once, in its own store, and k_delta_apply adds the difference after the
+    // GEMM that read the base. Everything below exists only with the switch on: an off run allocates none of it,
+    // launches none of it, and copies the bytes it always copied. Off is the default, and off is what every run
+    // before Step 3 was.
+    bool fold_on = false;
+    char* fold_store = nullptr;    size_t fold_store_bytes = 0, fold_store_used = 0;   // the bases, one per card
+    char* fold_basis = nullptr;    size_t fold_basis_bytes = 0, fold_basis_used = 0;   // the bank's vectors, once
+    DeltaTab* fold_tabs = nullptr;      // device [NL * NEXP]: what may be added, and with what
+    unsigned char* fold_bad = nullptr;  // device [NL * NEXP]: an addition that could not be written
+    std::vector<DeltaTab> fold_tabs_host;
+    std::vector<unsigned char> fold_bad_host;
+    std::vector<const float*> fold_basis_dev;   // by basis index, this tier's copy (empty until one is asked for)
+    // Step 3b-2: the same two tables for an ACTIVE_CHAN_DELTA row, whose difference names channels instead of
+    // multiplying vectors. `fold_mask_dev` is one tier copy of a bank's ascending channel list (shared by every row
+    // of that bank, like the basis vectors above), and `fold_val_at` / `fold_val_gen` remember where a row's own
+    // floats were put and which noting of that row they belong to. Nothing here exists with the switch off.
+    DeltaChanTab* fold_chan_tabs = nullptr;
+    std::vector<DeltaChanTab> fold_chan_tabs_host;
+    std::vector<const unsigned int*> fold_mask_dev;
+    std::vector<long long> fold_val_at;
+    std::vector<unsigned long long> fold_val_gen;
+    std::vector<int> fold_chan_ln;               // [layer]: how many of this layer's rows are masked rows
+    // Step 3b': a third table for a third tag -- one plane of an integer split, whose row payload *is* the table
+    // (bits, and the value one set bit adds). It gets its own table and its own per-layer count for the same reason
+    // the other two do: a layer whose rows are all low-rank must not pay for a launch that adds nothing, and the
+    // three kernels must stay three symbols (docs/step3_delta_fold_design.md 0.2). A plane row has no bank-shared
+    // material, so it borrows fold_val_at / fold_val_gen below -- a row is one kind or another, never both.
+    DeltaPlaneTab* fold_plane_tabs = nullptr;    // device [NL * NEXP]
+    std::vector<DeltaPlaneTab> fold_plane_tabs_host;
+    std::vector<int> fold_plane_ln;              // [layer]: how many of this layer's rows are plane rows
+    std::vector<long long> fold_at;             // [row * NCARD + card]: where this row's base sits, -1 = not yet
+    std::vector<unsigned char> fold_res;        // [row]: this pass, this row arrives as base plus difference
+    std::vector<unsigned long long> fold_hgen;  // [row]: the ledger generation that wrote the base's line
+    std::vector<int> fold_ln;                   // [layer]: how many rows of this layer fold, 0 skips both launches
+    std::vector<DeltaBand> fold_band;           // [layer * NCARD + card][2]: the channel map, built once a plan
+    std::vector<unsigned char> fold_band_ok;
+    // fold_delta / fold_whole / fold_marked / fold_basis_up / fold_base_bytes / fold_why are the FoldPass local a
+    // plan carries (pf_pass_stats.hpp). What stays here is what really outlives the pass that made it: the bases
+    // in the tier's own store, the vectors loaded once, and the row tables the next pass reads back.
     size_t slot_bytes = 0;      // one streamed-expert slot (s.npipe of them)
     size_t xin_bytes = 0;       // one card's activation rows for a chunk, as f16 or q8_1
     cudaStream_t s5 = nullptr, sc = nullptr, sx = nullptr;
@@ -340,6 +380,25 @@ void free_all(S& s) {
     if (s.env) cudaFree(s.env);
     s.env = nullptr;
     s.env_bytes = 0;
+    // FNX_PF_DELTA_FOLD: the base store and the vector store die with the rest of the tier, and every offset into
+    // them goes back to "never": the delta ledger may keep what a row *is*, but nothing in it may keep an address
+    // that has stopped being good.
+    if (s.fold_plane_tabs) cudaFree(s.fold_plane_tabs);
+    if (s.fold_tabs) cudaFree(s.fold_tabs);
+    if (s.fold_bad) cudaFree(s.fold_bad);
+    if (s.fold_basis) cudaFree(s.fold_basis);
+    if (s.fold_store) cudaFree(s.fold_store);
+    s.fold_plane_tabs = nullptr;
+    s.fold_tabs = nullptr;
+    s.fold_bad = nullptr;
+    s.fold_basis = nullptr;
+    s.fold_store = nullptr;
+    s.fold_on = false;
+    s.fold_store_bytes = s.fold_basis_bytes = s.fold_store_used = s.fold_basis_used = 0;
+    s.fold_basis_dev.clear();
+    std::fill(s.fold_at.begin(), s.fold_at.end(), (long long) -1);
+    std::fill(s.fold_hgen.begin(), s.fold_hgen.end(), (unsigned long long) 0);
+    std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
     if (s.run_tier) cudaFree(s.run_tier);
     if (s.run_host) cudaFreeHost(s.run_host);
     s.run_tier = nullptr;
@@ -634,6 +693,10 @@ bool stream_slots_active() {
     return s.ok && s.env != nullptr;
 }
 
+// The room a folding pass keeps lives with the fold plumbing below (it is asked for under the tier's own device
+// context, next to the plan that fills it), but setup() is the one that asks - so the name comes here first.
+namespace { bool fold_setup(S& s); }
+
 void setup(Model& m, int max_rows) {
     Ctx& c = const_cast<Ctx&>(ctx());
     S& s = g();
@@ -756,6 +819,19 @@ void setup(Model& m, int max_rows) {
                 if (cudaMalloc((void**) &s.ep[t][q][r], tbytes) != cudaSuccess) return off("no room on the tier for its expert maps");
                 if (cudaMallocHost((void**) &s.hep[t][q][r], tbytes) != cudaSuccess) return off("no pinned host memory for its expert maps");
             }
+    // FNX_PF_DELTA_FOLD: the store a base lives in, and the vectors its differences are made of. Nothing here is
+    // asked for with the switch off, and a tier that cannot find the room says so once and carries on answering the
+    // way it answered before - the fold is an optimization, and an optimization that stops a server is a bug.
+    if (fnx::deltafold::on()) {
+        if (!evac::pf_delta_swap())
+            std::fprintf(stderr, "fnx: l2pf: fold: off (FNX_PF_DELTA_FOLD is on with no FNX_PF_DELTA_SWAP, and a"
+                                 " difference nobody has written down has nothing to be added onto)\n");
+        else if (fold_setup(s))
+            s.fold_on = true;
+        else
+            std::fprintf(stderr, "fnx: l2pf: fold: off (no room on the tier for %zu MiB of bases and vectors)\n",
+                         fnx::deltafold::mib_cap() >> 20);
+    }
     // Where an event is made is decided by the stream that records it, not by who owns the work: cudaEventRecord wants
     // event and stream in the same CUDA context. ev_in is recorded by card 0's stream and ev_cons by the stream of the
     // card that sums the addend, so both are made there; ev_done / ev_xread / ev_rows / ev_layer / ev_fill go on the tier's own
@@ -909,6 +985,521 @@ void record_pairs(int k, void* st_in) {
     if (!s.early_in && s.ev_in[k] && cudaEventRecord(s.ev_in[k], (cudaStream_t) st_in) != cudaSuccess)
         throw std::runtime_error("l2pf: the card could not mark its rows ready for the tier");
 }
+
+// ------------------------------------------------------------------ FNX_PF_DELTA_FOLD (Step 3a)
+//
+// The tier's half of answering a routed expert as "the base, plus a difference". Three things happen here and none
+// of them needs a new stream: a base is copied into the tier's own store once, the expert's table entry is made to
+// point at it instead of at a slot that would be refilled every pass, and k_delta_apply goes onto the same compute
+// lane the GEMM that read the base is already on. Everything is refused with a named reason (delta_fold.hpp's Why),
+// because a plan that only says "whole" cannot be fixed by the person reading the log.
+namespace {
+
+// The row geometry one layer's experts are cut along, from the same LayerW and CardW a decode window and
+// engine.cu:2232-2241 read. Said once here so the bands and the base check below cannot disagree with each other.
+bool fold_geo(const Model& m, int l, fnx::nat::WideGeo& g, std::string& err) {
+    fnx::nat::CardGeo cg[NCARD];
+    for (int c = 0; c < NCARD; ++c) {
+        const CardW& w = m.cards[(size_t) c];
+        const LayerW& Lc = w.L[(size_t) l];
+        const int nfc = Lc.down_e.n_in;
+        cg[c] = {w.ff0,
+                 w.ff1,
+                 (std::size_t) Lc.gu_e.row_bytes,
+                 (std::size_t) Lc.gu_e.n_in,
+                 (std::size_t) Lc.down_e.n_out,
+                 (nfc > 0 && nfc % 32 == 0) ? ((std::size_t) Lc.down_e.row_bytes * 32) / (std::size_t) nfc
+                                            : (std::size_t) 0,
+                 Lc.gu_e_stride,
+                 Lc.down_e_stride};
+    }
+    return fnx::nat::wide_geometry(cg, NCARD, g, err);
+}
+
+// Where this card's two GEMMs' elements live inside the row a difference was measured over. Built per (layer, card)
+// at plan time, so a step launches with nothing to compute and nothing to refuse.
+void fold_bands(S& s, const Model& m, int l) {
+    fnx::nat::WideGeo g;
+    std::string err;
+    const bool ok = fold_geo(m, l, g, err);
+    for (int t = 0; t < NCARD; ++t) {
+        const size_t k0 = ((size_t) l * NCARD + (size_t) t) * 2;
+        s.fold_band_ok[k0] = s.fold_band_ok[k0 + 1] = 0;
+        if (!ok) continue;
+        if (fnx::deltafold::band_gu(g, t, s.fold_band[k0], err)) s.fold_band_ok[k0] = 1;
+        if (fnx::deltafold::band_dn(g, t, s.fold_band[k0 + 1], err)) s.fold_band_ok[k0 + 1] = 1;
+    }
+}
+
+// The two buffers and the two tables. Halved on failure rather than refused, exactly like the slot envelope above:
+// a tier that cannot find room for an optimization must keep the run it was already having.
+bool fold_setup(S& s) {
+    // The knob is the whole reservation the tier is asked for, so the two pools split it: half for the bases, half for
+    // the vectors. Asked for 128, a pass keeps 64 + 64 - an operator reading "128" in the environment must not get a
+    // quarter gigabyte, which on this tier is room the streamed slots were promised.
+    size_t want = fnx::deltafold::mib_cap() / 2;
+    if (!want) return false;
+    for (; want >= (2 * MIB) && !s.fold_store; want /= 2) {
+        if (cudaMalloc((void**) &s.fold_store, want) == cudaSuccess) s.fold_store_bytes = want;
+        else s.fold_store = nullptr;
+    }
+    if (!s.fold_store) return false;
+    want = s.fold_store_bytes;   // the basis room is the same size as the base room: one row, one set of vectors
+    if (cudaMalloc((void**) &s.fold_basis, want) != cudaSuccess) {
+        cudaFree(s.fold_store);
+        s.fold_store = nullptr;
+        s.fold_store_bytes = 0;
+        return false;
+    }
+    s.fold_basis_bytes = want;
+    const size_t nrow = (size_t) NL * NEXP;
+    if (cudaMalloc((void**) &s.fold_tabs, nrow * sizeof(DeltaTab)) != cudaSuccess ||
+        cudaMalloc((void**) &s.fold_bad, nrow) != cudaSuccess ||
+        cudaMalloc((void**) &s.fold_chan_tabs, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||
+        cudaMalloc((void**) &s.fold_plane_tabs, nrow * sizeof(DeltaPlaneTab)) != cudaSuccess)
+        return false;
+    if (cudaMemset(s.fold_tabs, 0, nrow * sizeof(DeltaTab)) != cudaSuccess ||
+        cudaMemset(s.fold_bad, 0, nrow) != cudaSuccess ||
+        cudaMemset(s.fold_chan_tabs, 0, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||
+        cudaMemset(s.fold_plane_tabs, 0, nrow * sizeof(DeltaPlaneTab)) != cudaSuccess)
+        return false;
+    s.fold_tabs_host.assign(nrow, DeltaTab{});
+    s.fold_bad_host.assign(nrow, 0);
+    s.fold_chan_tabs_host.assign(nrow, DeltaChanTab{});
+    s.fold_plane_tabs_host.assign(nrow, DeltaPlaneTab{});
+    s.fold_mask_dev.clear();
+    s.fold_val_at.assign(nrow, -1);
+    s.fold_val_gen.assign(nrow, 0);
+    s.fold_chan_ln.assign((size_t) NL, 0);
+    s.fold_plane_ln.assign((size_t) NL, 0);
+    s.fold_at.assign(nrow * (size_t) NCARD, -1);
+    s.fold_res.assign(nrow, 0);
+    s.fold_hgen.assign(nrow, 0);
+    s.fold_ln.assign((size_t) NL, 0);
+    s.fold_band.assign((size_t) NL * NCARD * 2, DeltaBand{});
+    s.fold_band_ok.assign((size_t) NL * NCARD * 2, 0);
+    // The host half of the same table. fold_plan() asks it for every streamed row, and a tier that sized its
+    // device mirrors but not the ledger it reads first was a tier that streamed everything whole with no_entry
+    // (delta_fold.hpp:464 ensure_rows, and run/20261222-022247/s3aon/strata-tp.log:134).
+    fnx::deltafold::ensure_rows(NL, NEXP);
+    return true;
+}
+
+// An addition that could not be written. k_delta_apply marks the row rather than seating a value that is not a
+// number; this is where the mark comes back, and what it means is that the row streams whole from now on and the
+// tier's line about its base is given back, so the next plan says so out loud instead of repeating the mistake.
+void fold_readback(S& s, FoldPass& fp) {
+    const size_t nrow = (size_t) NL * NEXP;
+    if (cudaMemcpy(s.fold_bad_host.data(), s.fold_bad, nrow, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    bool any = false;
+    for (size_t i = 0; i < nrow; ++i)
+        if (s.fold_bad_host[i]) {
+            s.fold_bad_host[i] = 0;
+            any = true;
+            if (fnx::deltafold::mark_unusable((int) i, fnx::deltafold::Why::Marked)) {
+                ++fp.fold_marked;
+                fold_tally(fp, fnx::deltafold::Why::Marked);
+            }
+        }
+    if (any) (void) cudaMemcpy(s.fold_bad, s.fold_bad_host.data(), nrow, cudaMemcpyHostToDevice);
+}
+
+// Who folds this pass, and where each base lives. `stride[l]` is the bytes one expert's row costs in a slot, the
+// same figure the slot sizing above and the swap accounting below use, so a row that stops folding costs exactly
+// what it cost before and the slot layout of a pass cannot drift.
+void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) {
+    const size_t nrow = (size_t) NL * NEXP;
+    // What folded on the pass before this one, remembered before the table is wiped. A row that folded and no
+    // longer does -- marked not-a-number, or pushed out of the store by a row that needed the room first -- has to
+    // give the swap ledger's two lines back, or the figures keep discounting bytes that are travelling again
+    // (delta_fold.hpp:577 mark_unusable, and l2_evac_book.hpp's clear, which is generation-free for exactly this).
+    std::vector<unsigned char> folded_before;
+    folded_before.assign(s.fold_res.begin(), s.fold_res.end());
+    folded_before.resize(nrow, 0);
+    std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
+    std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);
+    std::fill(s.fold_chan_ln.begin(), s.fold_chan_ln.end(), 0);
+    std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);
+    std::fill(s.fold_tabs_host.begin(), s.fold_tabs_host.end(), DeltaTab{});
+    std::fill(s.fold_chan_tabs_host.begin(), s.fold_chan_tabs_host.end(), DeltaChanTab{});
+    std::fill(s.fold_plane_tabs_host.begin(), s.fold_plane_tabs_host.end(), DeltaPlaneTab{});
+    // No reset of fold_delta / fold_whole / fold_base_bytes / fold_basis_up here: the caller handed in a fresh
+    // FoldPass, and that is the reset (pf_pass_stats.hpp).
+    for (int l = 0; l < NL; ++l) fold_bands(s, m, l);
+
+    evac::Ledger& lg = evac::swap_ledger();
+    // One generation per pass, and every line below written at it. Bumping the shared counter (the same one a
+    // graduation bumps at engine.cu:2954 before it notes its own seats) keeps a fold's line newer than any seat's
+    // line written before this plan, and -- which is what Step 3b-2 is fixing -- lets the *next* pass write its own
+    // line for the same row instead of having note_held()/note_delta() refuse it as stale at the generation the
+    // previous pass left behind (l2_evac_book.hpp:471 and :511 refuse exactly that).
+    const unsigned long long gen = ++evac::swap_gen();
+
+    (void) stride;   // the bytes a whole row would cost are already counted by the pass; folding changes who moves them
+    for (int l = 0; l < NL; ++l) {
+        if (!s.ltake[l]) continue;
+        bool geo_ok = true;
+        for (int t = 0; t < NCARD; ++t) {
+            const size_t k0 = ((size_t) l * NCARD + (size_t) t) * 2;
+            if (!s.fold_band_ok[k0] || !s.fold_band_ok[k0 + 1]) geo_ok = false;
+        }
+        fnx::nat::WideGeo g;
+        std::string gerr;
+        if (geo_ok && !fold_geo(m, l, g, gerr)) geo_ok = false;
+        for (int e = 0; e < NEXP; ++e) {
+            const size_t i = (size_t) l * NEXP + (size_t) e;
+            if (!s.take[i] || s.off[i] < 0) continue;   // not streamed: nothing here could add anything
+            if (!geo_ok) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::Width); continue; }
+            fnx::deltafold::Entry en;
+            if (!fnx::deltafold::get_row((int) i, en)) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoEntry); continue; }
+            if (!en.usable) { ++fp.fold_whole; fold_tally(fp, en.why); continue; }
+            if (en.ffn != g.ffn || en.chans != (long long) g.chans) {
+                ++fp.fold_whole;
+                fold_tally(fp, fnx::deltafold::Why::Width);
+                continue;
+            }
+            // A difference that is not smaller than the row it replaces is not a difference worth
+            // shipping, and the plan says so with the reason plan_swap() would have said: an
+            // ACTIVE_CHAN_DELTA that masks one channel in seven carries 2.7 MiB of floats over a row
+            // whose quantized bytes are 2.5 MiB, and folding that ships more than streaming. Refusing
+            // it here, before a byte is uploaded, is what keeps one pass's fold line and one pass's
+            // swap line telling one story about the same row.
+            const unsigned long long pbytes = fnx::deltafold::entry_payload_bytes(en);
+            if (!pbytes || pbytes >= en.row_bytes) {
+                ++fp.fold_whole;
+                fold_tally(fp, fnx::deltafold::Why::NotWorth);
+                continue;
+            }
+            // What this pass pays besides the payload. The base's copies and the bank's vectors (or
+            // channel list) cross once, on the pass that lands them, and a plan that prints only the
+            // payload prints a saving this pass never had -- run/20261222-094759/s3bon:133-134 folded
+            // 5 rows while 12 MiB of bases and 37 MiB of vectors were crossing under the same line.
+            // Charged once, into the same pass's swap figures (l2_evac_book.hpp's Delta.landing_bytes).
+            unsigned long long landing = 0;
+            const float* bdev = nullptr;
+            DeltaChanTab ctab{};
+            DeltaPlaneTab ptab{};
+            if (en.kind == 1) {
+                // Step 3b-2: an ACTIVE_CHAN_DELTA row. The bank's channel list is one upload per bank,
+                // in the same room the basis vectors use (it is the same kind of thing: the tier's copy
+                // of what a difference is made of); this row's floats are their own upload, and only
+                // once -- a row that lands twice a run does not pay for them twice, and a row noted
+                // again with different floats (a newer gen) is uploaded again rather than trusted with
+                // a copy of numbers it never agreed to.
+                const fnx::deltafold::Chan* cm = fnx::deltafold::chan_at(en.chan);
+                if (!cm || (unsigned long long) cm->w.size() != (unsigned long long) en.n_active ||
+                    en.n_active <= 0 || (unsigned long long) en.n_active != en.vals.size()) {
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                    continue;
+                }
+                if (s.fold_mask_dev.size() <= (size_t) en.chan)
+                    s.fold_mask_dev.resize((size_t) en.chan + 1, nullptr);
+                const size_t mbytes = (size_t) cm->w.size() * sizeof(unsigned int);
+                if (!s.fold_mask_dev[(size_t) en.chan]) {
+                    if (s.fold_basis_used + mbytes > s.fold_basis_bytes) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::BasisOverCap);
+                        continue;
+                    }
+                    const unsigned int* dst = (const unsigned int*) (s.fold_basis + s.fold_basis_used);
+                    if (cudaMemcpy((void*) dst, cm->w.data(), mbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                        continue;
+                    }
+                    s.fold_basis_used += mbytes;
+                    s.fold_mask_dev[(size_t) en.chan] = dst;
+                    ++fp.fold_basis_up;
+                    landing += mbytes;
+                }
+                const size_t vbytes = (size_t) cm->w.size() * sizeof(float);
+                if (s.fold_val_at[i] < 0 || s.fold_val_gen[i] != en.gen) {
+                    if (s.fold_basis_used + vbytes > s.fold_basis_bytes) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::BasisOverCap);
+                        continue;
+                    }
+                    const float* dst = (const float*) (s.fold_basis + s.fold_basis_used);
+                    if (cudaMemcpy((void*) dst, en.vals.data(), vbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                        continue;
+                    }
+                    s.fold_basis_used += vbytes;
+                    s.fold_val_at[i] = (long long) (s.fold_basis_used - vbytes);
+                    s.fold_val_gen[i] = en.gen;
+                    ++fp.fold_basis_up;
+                    landing += vbytes;
+                }
+                ctab.w = s.fold_mask_dev[(size_t) en.chan];
+                ctab.vals = (const float*) (s.fold_basis + (size_t) s.fold_val_at[i]);
+                ctab.n = (long long) cm->w.size();
+                ctab.ok = 1;
+            } else if (en.kind == 2) {
+                // Step 3b': one plane of an integer split. Nothing bank-shared exists for a plane: the bank's index
+                // carries the plane number and the value one set bit of it adds, and the row's payload *is* the
+                // table -- its bits, over this row's width. So the only thing that can cross here is the row's own
+                // bytes, once per noting, into the same room a masked row's floats use (which is why fold_val_at /
+                // fold_val_gen answer for both: a row is one kind or the other, never both, and a newer noting of the
+                // same row is uploaded again rather than trusted with bits it never agreed to).
+                //
+                // The unit was read out of the bank's index at the boundary that opened the bank, and note_plane_row
+                // refused it if it was not a number; it is re-checked here because a plan also runs after another
+                // process wrote the ledger it read, and an addition whose every term is a unit nobody measured would
+                // write numbers into a running graph. A NaN is asked for by what it is not equal to, so no math
+                // header has to come into this translation unit for one comparison.
+                if (en.unit != en.unit || en.unit == 0.f || en.bits.empty() ||
+                    (unsigned long long) en.bits.size() != pbytes) {
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                    continue;
+                }
+                const size_t nbytes = (size_t) en.bits.size();
+                if (s.fold_val_at[i] < 0 || s.fold_val_gen[i] != en.gen) {
+                    if (s.fold_basis_used + nbytes > s.fold_basis_bytes) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::BasisOverCap);
+                        continue;
+                    }
+                    const unsigned char* dst = (const unsigned char*) (s.fold_basis + s.fold_basis_used);
+                    if (cudaMemcpy((void*) dst, en.bits.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                        continue;
+                    }
+                    s.fold_basis_used += nbytes;
+                    s.fold_val_at[i] = (long long) (s.fold_basis_used - nbytes);
+                    s.fold_val_gen[i] = en.gen;
+                    ++fp.fold_basis_up;
+                    landing += nbytes;   // the plane's bits crossed on this pass, into the tier's own room
+                }
+                ptab.bits = (const unsigned char*) (s.fold_basis + (size_t) s.fold_val_at[i]);
+                ptab.unit = en.unit;
+                ptab.chans = en.chans;
+                ptab.ok = 1;
+            } else {
+                // The bank's vectors, once per bank. They are the same numbers for every row of that bank, which is
+                // what "low rank across the experts of one bank" means, so the first row that asks for them pays for
+                // all the rows behind it.
+                if (en.basis < 0) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoBasis); continue; }
+                if (s.fold_basis_dev.size() <= (size_t) en.basis)
+                    s.fold_basis_dev.resize((size_t) en.basis + 1, nullptr);
+                const size_t bbytes = (size_t) en.rank * (size_t) en.chans * sizeof(float);
+                if (!s.fold_basis_dev[(size_t) en.basis]) {
+                    if (s.fold_basis_used + bbytes > s.fold_basis_bytes) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::BasisOverCap);
+                        continue;
+                    }
+                    const float* dst = (const float*) (s.fold_basis + s.fold_basis_used);
+                    const fnx::deltafold::Basis* bs = fnx::deltafold::basis_at(en.basis);
+                    if (!bs || cudaMemcpy((void*) dst, bs->v.data(), bbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        ++fp.fold_whole;
+                        fold_tally(fp, fnx::deltafold::Why::NoBasis);
+                        continue;
+                    }
+                    s.fold_basis_used += bbytes;
+                    s.fold_basis_dev[(size_t) en.basis] = dst;
+                    ++fp.fold_basis_up;
+                    landing += bbytes;   // the vectors crossed on this pass, whatever the payload's own 8 bytes say
+                }
+                bdev = s.fold_basis_dev[(size_t) en.basis];
+            }
+
+            // The base itself. Each card holds its own slice of it, so each card gets its own copy; and the copies
+            // are checked against the digest the bank wrote, once per row, before any of them is trusted.
+            if (s.fold_at[i * (size_t) NCARD] < 0) {
+                // The host bytes a whole copy of this row would have travelled out of, and their lengths: the same
+                // pair the pieces below are built from, so the bytes this check walks are the bytes that would have
+                // been copied, and not some third copy of them that happens to agree.
+                const char* gu[NCARD];
+                const char* dn[NCARD];
+                size_t need[NCARD];
+                size_t all = 0, gu_len = 0, dn_len = 0;
+                bool mirrors = true;
+                for (int t = 0; t < NCARD; ++t) {
+                    const CardW& cw = m.cards[(size_t) t];
+                    gu[t] = i < cw.cpu_host_gu.size() ? cw.cpu_host_gu[i] : nullptr;
+                    dn[t] = i < cw.cpu_host_dn.size() ? cw.cpu_host_dn[i] : nullptr;
+                    const int p = cw.ec.pool_of[l];
+                    const size_t gs = cw.ec.dn_off[p];
+                    need[(size_t) t] = gs + (cw.ec.slot_bytes[p] - gs);
+                    gu_len = gs;
+                    dn_len = need[(size_t) t] - gs;
+                    all += need[(size_t) t];
+                    if (!gu[t] || !dn[t]) mirrors = false;
+                }
+                if (!mirrors) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoMirror); continue; }
+                unsigned long long got = 0;
+                std::string cerr;
+                if (!fnx::deltafold::wide_crc(g, gu, dn, gu_len, dn_len, got, cerr)) {
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoMirror);
+                    continue;
+                }
+                if (got != en.base_crc) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::Digest); continue; }
+                if (s.fold_store_used + all > s.fold_store_bytes) {
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::StoreOverCap);
+                    continue;
+                }
+                bool copied = true;
+                for (int t = 0; t < NCARD && copied; ++t) {
+                    const CardW& cw = m.cards[(size_t) t];
+                    const int p = cw.ec.pool_of[l];
+                    const size_t gs = cw.ec.dn_off[p];
+                    char* at = s.fold_store + s.fold_store_used;
+                    if (cudaMemcpy(at, gu[t], gs, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(at + gs, dn[t], need[(size_t) t] - gs, cudaMemcpyHostToDevice) != cudaSuccess)
+                        copied = false;
+                    else
+                        s.fold_at[i * (size_t) NCARD + (size_t) t] = (long long) s.fold_store_used;
+                    s.fold_store_used += need[(size_t) t];
+                }
+                if (!copied) {
+                    for (int t = 0; t < NCARD; ++t) s.fold_at[i * (size_t) NCARD + (size_t) t] = -1;
+                    ++fp.fold_whole;
+                    fold_tally(fp, fnx::deltafold::Why::NoMirror);
+                    continue;
+                }
+                fp.fold_base_bytes += all;
+                landing += all;   // the base's own copies crossed on this pass -- into the tier's store rather than
+                                  // into a slot that would have been emptied again, but across the same link
+            }
+
+            // The ledger's two lines, from the party that decided this row travels in two pieces: the tier, right
+            // now, on this pass. They are written for *every* row this pass folds, not only for the one whose base
+            // has just landed, because the swap figures printed below are read on the same pass they are said: a row
+            // that folded and left no line is a row printed as whole bytes travelling, which is the mismatch
+            // run/20261222-094759/s3bon:157-158 recorded as 7 rows folded against 3 counted as differences. The
+            // generation moves with the pass (`gen`, above), so a note written on pass two is not refused as stale
+            // by the same row's note from pass one.
+            if (lg.rows() == NL * NEXP && s.fold_hgen[i] != gen) {
+                evac::BaseKey bk;
+                std::memcpy(bk.digest, en.digest, sizeof(bk.digest));
+                bk.row_id = en.base_row;
+                bk.bytes = en.row_bytes;
+                bk.crc64 = en.base_crc;
+                (void) lg.note_held((int) i, gen, bk);
+                // ... and what the row is made of, written by the same party that put the base here. Without this
+                // second line the swap ledger still holds a *whole* row for a row whose copies were just skipped
+                // (the slot piece below, and l2_banks.cu's read-ahead) -- and the two figures it prints, the MiB that
+                // travel and the MiB a pass with no fold would have moved, would answer a question nobody asked.
+                // The payload is the difference bank's own row under whichever of the two addable tags it carries:
+                // rank floats, or the floats of the channels its mask names. The base travels once, and what it cost
+                // to get here is `landing`, charged to this pass and to no other.
+                (void) lg.note_delta((int) i, gen,
+                                     en.kind == 1 ? fnx::bank128::tag_name(fnx::bank128::TagActiveChanDelta)
+                                                  : (en.kind == 2 ? fnx::bank128::tag_name(
+                                                         fnx::bank128::TagBitplaneSlice)
+                                                                  : fnx::bank128::tag_name(
+                                                         fnx::bank128::TagLowrankDelta)),
+                                     bk, nullptr, pbytes, en.row_bytes, 0, en.row_bytes, landing);
+                s.fold_hgen[i] = gen;
+            }
+
+            s.fold_res[i] = 1;
+            ++fp.fold_delta;
+            if (en.kind == 2) {
+                // ... and the plane half, the third of three. The same rule as the other two: the launch is guarded
+                // by this layer's own count, so a layer with no plane row never asks k_delta_apply_plane to run.
+                ++s.fold_plane_ln[(size_t) l];
+                s.fold_plane_tabs_host[i] = ptab;
+                ++fp.fold_pl;
+            } else if (en.kind == 1) {
+                // The masked half has its own table and its own kernel, and each of the three launches is guarded by
+                // its layer's count: a layer whose rows are all masked never asks k_delta_apply to look at it, and a
+                // layer whose rows are all low-rank never asks k_delta_apply_chan to.
+                ++s.fold_chan_ln[(size_t) l];
+                s.fold_chan_tabs_host[i] = ctab;
+                ++fp.fold_ch;
+            } else {
+                ++s.fold_ln[(size_t) l];
+                DeltaTab& tab = s.fold_tabs_host[i];
+                tab.basis = bdev;
+                tab.chans = en.chans;
+                tab.rank = en.rank;
+                tab.ok = 1;
+                for (int j = 0; j < en.rank && j < DA_RANK_MAX; ++j) tab.coef[j] = en.coef[j];
+                ++fp.fold_lr;   // the split the log line below prints
+            }
+        }
+    }
+    // A row that folded last pass and does not this one: both ledger lines go, and the row answers Whole from here
+    // on -- which is also what its slot piece and the read-ahead go back to, since both ask fold_res on this pass.
+    // The two lines are given back with the generation this pass wrote them at, so a newer line somebody else wrote
+    // for the same row -- a graduation seated in the meantime, engine.cu:2665 -- survives a plan that no longer
+    // streams the row at all. Generation-free here would be a plan erasing a seat's answer.
+    if (lg.rows() == NL * NEXP)
+        for (size_t i = 0; i < nrow; ++i)
+            if (folded_before[i] && !s.fold_res[i] && s.fold_hgen[i]) {
+                (void) lg.clear_delta((int) i, s.fold_hgen[i]);
+                (void) lg.clear_held((int) i, s.fold_hgen[i]);
+                s.fold_hgen[i] = 0;
+            }
+    if (cudaMemcpy(s.fold_tabs, s.fold_tabs_host.data(), nrow * sizeof(DeltaTab), cudaMemcpyHostToDevice) != cudaSuccess)
+        std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);   // nothing to add with: the bases answer alone, as before
+    if (cudaMemcpy(s.fold_chan_tabs, s.fold_chan_tabs_host.data(), nrow * sizeof(DeltaChanTab),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        std::fill(s.fold_chan_ln.begin(), s.fold_chan_ln.end(), 0);   // ... and the same for the masked half
+    if (cudaMemcpy(s.fold_plane_tabs, s.fold_plane_tabs_host.data(), nrow * sizeof(DeltaPlaneTab),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);   // ... and for the plane half (3b')
+}
+
+// One band's addition, with the two buffers a step owns filled in. The channel map was agreed at plan time, so a
+// step has nothing to work out here: either there is a map for this card and this band, or there is nothing to add.
+// The band one step is adding onto, filled from the map agreed at plan time. Shared by the two additions so a step
+// cannot launch the low-rank one with a band the masked one would have refused: the map, the activation, the output
+// and the two strides are the same six figures for both, and only the table and the kernel differ.
+bool fold_band_fill(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, DeltaBand& b) {
+    const size_t k0 = ((size_t) l * (size_t) NCARD + (size_t) t) * 2 + (size_t) which;
+    if (!s.fold_band_ok[k0]) return false;
+    b = s.fold_band[k0];
+    // The band's columns and the GEMM's input width are the same number by construction (fold_geo() reads both out of
+    // this layer), and if a future change ever moves one of them the addition stops rather than multiplying one row's
+    // difference into another row's activation. Saying so here, per layer, would be 192 lines a pass for a condition
+    // that cannot happen while both sides read the same LayerW.
+    if (b.ncols <= 0 || b.ncols != (which ? (long long) L.down_e.n_in : (long long) L.gu_e.n_in)) return false;
+    b.x = x;
+    b.x_f16 = 1;   // the prompt path keeps f16 activation rows (FNX_L2_PF_FP16), which da_h2f reads exactly
+    b.x_col0 = 0;
+    b.out = out;
+    b.x_stride = which ? (long long) L.down_e.n_in : (long long) L.gu_e.n_in;
+    b.out_stride = which ? (long long) L.down_e.n_out : (long long) L.gu_e.n_out;
+    return true;
+}
+
+void fold_apply(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, int cap, cudaStream_t st) {
+    DeltaBand b;
+    if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
+    delta_apply_launch(b, s.fold_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
+                       s.fold_bad + (size_t) l * NEXP, (void*) st);
+}
+
+// Step 3b-2: the masked half, on the same band, the same job tables, the same mark array and the same stream. A new
+// stream would be a new CUDA Graph a run has never seen; a new event would be one more thing to destroy.
+void fold_apply_chan(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, int cap,
+                     cudaStream_t st) {
+    DeltaBand b;
+    if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
+    delta_apply_chan_launch(b, s.fold_chan_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
+                            s.fold_bad + (size_t) l * NEXP, (void*) st);
+}
+
+// Step 3b': the plane half, again on the same band, the same job tables, the same mark array and the same stream
+// (s.s5, the one the GEMM that wrote these rows used). No new stream and no new event: a new stream would be a new
+// CUDA Graph a run has never seen, and Gate B is the rule that says nothing about the graphs may move.
+void fold_apply_plane(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, int cap,
+                      cudaStream_t st) {
+    DeltaBand b;
+    if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
+    delta_apply_plane_launch(b, s.fold_plane_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
+                             s.fold_bad + (size_t) l * NEXP, (void*) st);
+}
+
+}  // namespace
 
 bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     S& s = g();
@@ -1121,6 +1712,33 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     }
     if (!s.taken) return false;
 
+    // FNX_PF_DELTA_FOLD: before the swap is costed, decide which streamed rows can really be answered in two pieces
+    // and put their bases where the tier will read them. Doing it here - on the existing per-layer boundary, with
+    // the tables about to be uploaded, and with no stream of its own - is what lets the accounting below tell the
+    // truth about a pass rather than the promise of one.
+    // The pass's two bundles of figures, made here rather than kept: every one of them is either written below or
+    // answers zero, so a pass that streams nothing says 0 delta / 0 whole for 0 of 0 MiB and no_entry 0 instead of
+    // repeating, verbatim, the 1100-token pass that came before it.
+    // Step 3b-2: the swap ledger is sized *before* the fold writes into it. It used to be sized below, after the
+    // fold had already asked -- and a row in a ledger nobody sized answers "no delta", so the first pass of every
+    // run wrote nothing and printed no_line for all 10,310 of them
+    // (run/20261222-094759/s3bon:133-134: fold 5 rows, swap 0 delta / no_line 10310). The sizing below stays where
+    // it is: it is a no-op once the size agrees, and it is what a run with the fold off still needs.
+    if (evac::pf_delta_swap()) {
+        evac::Ledger& lg0 = evac::swap_ledger();
+        if (lg0.rows() != NL * NEXP) lg0.reset_rows(NL * NEXP);
+    }
+    SwapPass sp;
+    FoldPass fp;
+    if (s.fold_on) {
+        DevGuard on_fold(s.dev);
+        if (!on_fold.ok) s.fold_on = false;   // the pass goes on planning exactly the bytes it always planned
+        else {
+            fold_readback(s, fp);
+            fold_plan(s, m, stride, fp);
+        }
+    }
+
     // FNX_PF_DELTA_SWAP: the one question Step 2c asks of a prompt pass - could these rows arrive as a base plus a
     // difference instead of as themselves? Every row here is one the tier has to bring in, so its width is known.
     // What the answer changes today is only the accounting: a stream slot is filled fresh each pass and the tier's
@@ -1150,21 +1768,42 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
         if (!swap_rows.empty()) {
             std::vector<evac::BaseKey> held(swap_rows.size());
             lg.held_keys(swap_rows.data(), swap_rows.size(), held.data());
+            // Step 3b-3: with a fold in this pass, the fold's own answer for each row is handed to plan_swap() as a
+            // veto, so one pass cannot print "8 rows carried as a difference" beside "7 rows folded". fold_plan()
+            // above is what fills s.fold_res, and the slot pieces and the read-ahead ask that same table, so the
+            // veto has exactly the source of truth the copies will use. Null when the fold is off -- Step 2c asked
+            // the ledger alone, and it still does, one byte at a time.
+            // run/20261222-133005/s3bon:157-158 is what the veto fixes: the boundary seated four organs, and the
+            // ledger got a difference line for every one of them (engine.cu:2712) while the fold book took the two
+            // it can carry coefficients for. 8 delta, 7 folded, and a saving no byte ever made.
+            std::vector<unsigned char> fold_ok;
+            if (s.fold_on) {
+                fold_ok.assign(swap_rows.size(), 0);
+                for (size_t k = 0; k < swap_rows.size(); ++k)
+                    if (fnx::deltafold::row_folds(s.fold_res, (size_t) swap_rows[k])) fold_ok[k] = 1;
+            }
             evac::SwapCount cnt;
             // Caps 0 means "this pass, all of it": the plan only reads, and what it costs a row is decided by the
             // row's own width, so a boundary cannot grow because a delta turned up.
             (void) lg.plan_swap(swap_rows.data(), widths.data(), swap_rows.size(), 0, 0ull, held.data(), nullptr,
-                                &cnt);
-            s.carry_delta = cnt.delta;
-            s.carry_whole = cnt.whole;
-            s.carry_travels = (size_t) cnt.travels();
-            s.carry_plain = (size_t) cnt.plain();
-            s.carry_no_line = cnt.no_ledger;
-            s.carry_no_payload = cnt.no_payload;
-            s.carry_not_worth = cnt.not_worth;
-            s.carry_unnamed = cnt.unnamed_base;
-            s.carry_not_held = cnt.not_held;
-            s.carry_mismatch = cnt.mismatch;
+                                &cnt, s.fold_on ? fold_ok.data() : nullptr);
+            sp.carry_delta = cnt.delta;
+            sp.carry_whole = cnt.whole;
+            sp.carry_travels = (size_t) cnt.travels();
+            sp.carry_plain = (size_t) cnt.plain();
+            sp.carry_no_line = cnt.no_ledger;
+            sp.carry_no_payload = cnt.no_payload;
+            sp.carry_not_worth = cnt.not_worth;
+            sp.carry_unnamed = cnt.unnamed_base;
+            sp.carry_not_held = cnt.not_held;
+            sp.carry_mismatch = cnt.mismatch;
+            sp.carry_landing = (size_t) cnt.landing;
+            // Both figures of the self-check now come out of the place the decision is made, so a CPU test can
+            // drive the same code the tier runs: fold_unmatched is the contradiction (folded yet planned whole, or
+            // planned delta yet folded by nobody), fold_veto is the honest reason a row with a line still travelled
+            // whole. The old loop asked only one direction and asked it after the fact.
+            sp.carry_fold_unmatched = cnt.fold_unmatched;
+            sp.carry_fold_veto = cnt.fold_veto;
         }
     }
 
@@ -1194,6 +1833,18 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     if (!s.take[i]) continue;
+                    // FNX_PF_DELTA_FOLD: a row that arrives as a base plus a difference names the base the tier is
+                    // already holding, and its own bytes never enter a slot this pass. One different address in the
+                    // same table: the GEMMs below read it with the strides they have always used.
+                    // row_folds(), not the vector: with the switch off fold_setup() never sized it, and asking a
+                    // NL * NEXP row question of an empty answer is how this pass died (delta_fold.hpp:114).
+                    const long long fat = fnx::deltafold::row_folds(s.fold_res, i)
+                                              ? s.fold_at[i * (size_t) NCARD + (size_t) t] : (long long) -1;
+                    if (fat >= 0) {
+                        s.hep[t][0][par][i] = s.fold_store + fat;
+                        s.hep[t][1][par][i] = s.fold_store + fat + gs;
+                        continue;
+                    }
                     char* at = s.off[i] < 0 ? lc.arena + lc.at[i] : reg_addr(s, l) + s.off[i];
                     s.hep[t][0][par][i] = at + pre;
                     s.hep[t][1][par][i] = at + pre + gs;
@@ -1217,6 +1868,9 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t i = (size_t) l * NEXP + e;
             if (!s.take[i] || s.off[i] < 0) continue;
+            // FNX_PF_DELTA_FOLD: the base is already on the card, so this row has no copy left to make - only the
+            // coefficients, which travel in the table above and cost a pass a few kilobytes.
+            if (fnx::deltafold::row_folds(s.fold_res, i)) continue;
             for (int t = 0; t < NCARD; ++t) {
                 const CardW& cw = m.cards[(size_t) t];
                 const int p = cw.ec.pool_of[l];
@@ -1287,11 +1941,26 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                          "fnx: l2pf: pass %d of %d rows x %d chunks: %d experts to card %d (%d resident, "
                          "%d streamed %zu MiB into %zu MiB x%d, ring %d, swap %d delta / %d whole for %zu of "
                          "%zu MiB: no_line %d no_payload %d not_smaller %d base_unnamed %d base_not_held %d "
-                         "base_mismatch %d)\n",
+                         "base_mismatch %d landing %zu MiB fold_unmatched %d fold_declined %d)\n",
                          c.passes, rows, nk, s.taken, s.dev, s.n_arena, s.n_stream, s.stream_bytes >> 20,
-                         s.slot_bytes >> 20, s.npipe, s.ring, s.carry_delta, s.carry_whole, s.carry_travels >> 20,
-                         s.carry_plain >> 20, s.carry_no_line, s.carry_no_payload, s.carry_not_worth, s.carry_unnamed,
-                         s.carry_not_held, s.carry_mismatch);
+                         s.slot_bytes >> 20, s.npipe, s.ring, sp.carry_delta, sp.carry_whole, sp.carry_travels >> 20,
+                         sp.carry_plain >> 20, sp.carry_no_line, sp.carry_no_payload, sp.carry_not_worth, sp.carry_unnamed,
+                         sp.carry_not_held, sp.carry_mismatch, sp.carry_landing >> 20, sp.carry_fold_unmatched,
+                         sp.carry_fold_veto);
+        // ... and, only for a run that is folding, what the fold itself did. Said after the line above rather than
+        // inside it, so the line a run before Step 3 would have printed is still printed one byte at a time.
+        if (s.fold_on) {
+            const int* w = fp.fold_why;
+            std::fprintf(stderr,
+                         "fnx: l2pf: fold: %d of %d streamed rows arrive as a base plus a difference (%zu MiB of"
+                         " bases this pass, %zu MiB of vectors, %d new, %d marked not-a-number): no_entry %d tag %d"
+                         " rank_over %d no_basis %d basis_over %d store_over %d width %d no_mirror %d digest %d"
+                         " overflows %d marked %d not_worth %d: %d low-rank plus %d masked and %d bit-plane"
+                         " differences\n",
+                         fp.fold_delta, s.n_stream, fp.fold_base_bytes >> 20, s.fold_basis_used >> 20, fp.fold_basis_up,
+                         fp.fold_marked, w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
+                         fp.fold_lr, fp.fold_ch, fp.fold_pl);
+        }
     }
     return true;
 }
@@ -1572,8 +2241,21 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
             dn_e.ep = s.ep[t][1][par] + (size_t) l * NEXP;
             const int cap = P / PF_JOB + NEXP;
             moe_gate_up_mma(gu_e, L.gu_e_stride, s.jobs_gu, s.njobs, cap, reinterpret_cast<const uint16_t*>(s.xin[xs]), s.gu, s.s5);
+            // FNX_PF_DELTA_FOLD: this card's differences go onto the gate|up rows the GEMM just wrote, on the same
+            // lane and ahead of swiglu, so the stream's own order says what the GEMM answer means. A layer with
+            // nothing to fold launches nothing at all.
+            if (s.fold_on && s.fold_ln[l]) fold_apply(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
+            // FNX_PF_DELTA_FOLD / Step 3b-2: the masked rows of the same layer go onto the same rows, in front of
+            // the same swiglu, on the same lane. Two kernels rather than one because a difference that names
+            // channels has nothing in common with a difference that names vectors except where it lands -- and one
+            // layer count each, so a layer with only one kind of difference launches one addition.
+            if (s.fold_on && s.fold_chan_ln[l]) fold_apply_chan(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
+            if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
             swiglu_h16(s.gu, s.ffs, P, s.h16, s.s5);
             moe_down_mma(dn_e, L.down_e_stride, s.jobs_dn, s.njobs, cap, s.h16, s.part, s.s5);
+            if (s.fold_on && s.fold_ln[l]) fold_apply(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
+            if (s.fold_on && s.fold_chan_ln[l]) fold_apply_chan(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
+            if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             // the slot's earlier addend must be off the card before this one lands on it
             if (s.ev_cons[t][sp] && cudaStreamWaitEvent(s.s5, s.ev_cons[t][sp], 0) != cudaSuccess) bad = true;
             const size_t voff = ((size_t) t * s.ring + sp) * (size_t) s.max_rows * N * (size_t) s.add_bytes;

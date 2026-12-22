@@ -1951,6 +1951,12 @@ struct DeltaPlan {
     std::string asset_prefix;
     int rank = 0;            // LOWRANK_DELTA
     int plane_index = 0;     // BITPLANE_SLICE
+    // Step 3b': the weight-unit quantum a bitplane split is cut at, as the index spells it. Optional: absent means
+    // the 2b convention (unit 1), which keeps every delta bank written before 3b' byte for byte what it was. With
+    // one, the encoder rounds the difference by it before naming a plane, and the bank's index carries both the
+    // scale and what one set bit of this plane is worth -- without those two, a plane of an integer split has no
+    // value at an output at all, which is why 3a and 3b-1/3b-2 refused the tag.
+    std::string scale;
     std::string quant;       // written into every delta row; compared, never interpreted
     BaseRef base;
     DiffPlan diff;
@@ -1963,7 +1969,7 @@ struct DeltaPlan {
         if (!book::json_parse(text, root, err)) return false;
         static const char* const kKeys[] = {"model_id", "family", "payload_class", "format_tag", "dirty",
                                             "rows_per_bank_max", "first_bank_index", "out_knob", "asset_prefix",
-                                            "rank", "plane_index", "quant", "base", "diff", "manifest"};
+                                            "rank", "plane_index", "scale", "quant", "base", "diff", "manifest"};
         const char* what = "a delta plan";
         if (root.type != book::Json::Obj) {
             err = "a delta plan is not an object";
@@ -1987,6 +1993,7 @@ struct DeltaPlan {
         if (!book::as_str(root, "asset_prefix", p.asset_prefix, what, err)) return false;
         if (!json_i32(root, "rank", p.rank, what, err)) return false;
         if (!json_i32(root, "plane_index", p.plane_index, what, err)) return false;
+        if (!json_opt_str(root, "scale", p.scale, err)) return false;
         if (!book::as_str(root, "quant", p.quant, what, err)) return false;
         const book::Json* one = book::want(root, "base", what, err);
         if (!one || !p.base.from_json(*one, err)) return false;
@@ -2072,10 +2079,20 @@ struct DeltaPlan {
                 err = "a LOWRANK_DELTA plan names a plane, and a plane belongs to a bitplane";
                 return false;
             }
+            if (!scale.empty()) {
+                err = "a LOWRANK_DELTA plan names a scale, and a coefficient is already a weight: there is nothing"
+                      " for a plane's quantum to multiply";
+                return false;
+            }
         } else if (t == book::TagActiveChanDelta) {
             if (rank != 0 || plane_index != 0) {
                 err = "an ACTIVE_CHAN_DELTA plan names a rank or a plane, and its shape comes from the channels the "
                       "diff itself carries";
+                return false;
+            }
+            if (!scale.empty()) {
+                err = "an ACTIVE_CHAN_DELTA plan names a scale, and a masked float is already a weight: there is"
+                      " nothing for a plane's quantum to multiply";
                 return false;
             }
         } else {
@@ -2092,8 +2109,32 @@ struct DeltaPlan {
                       "planes 0 to " + std::to_string(DELTA_PLANES - 1);
                 return false;
             }
+            // The scale is checked here, at the plan, rather than at the bytes: a plan whose quantum is 0, infinite
+            // or spelled in a way the index cannot seal would otherwise produce a bank that only fails when a tier
+            // opens it, hours later, with a crc message that names nothing the operator typed.
+            if (!scale.empty()) {
+                float sc = 0.f;
+                if (!book::float_of_canonical_text(scale, sc, "a BITPLANE_SLICE plan's scale", err)) return false;
+                if (!(sc > 0.f)) {
+                    err = "a BITPLANE_SLICE plan's scale is " + scale + ", and a split by zero or by a negative"
+                          " quantum has no planes";
+                    return false;
+                }
+            }
         }
         return true;
+    }
+
+    // The quantum the cut rounds by: 1 (the 2b convention) when the plan named nothing, and the plan's own number
+    // otherwise. One place answers it, so the encoder's rounding, the bank's recorded scale and the bank's recorded
+    // unit cannot be three different readings of one string.
+    float scale_value() const {
+        float sc = 1.f;
+        if (!scale.empty()) {
+            std::string ignored;
+            (void) book::float_of_canonical_text(scale, sc, "a plan's scale", ignored);
+        }
+        return sc;
     }
 };
 
@@ -2306,12 +2347,19 @@ inline bool encode_delta(const DeltaPlan& plan, const std::string& out_dir, std:
             for (long long r = 0; r < rows; ++r) {
                 const float* xr = block.data() + (std::size_t) r * shape.chans;
                 std::memset(pack.data(), 0, shape.row_bytes);
+                // Step 3b': the integer the planes are cut from is the difference divided by the plan's quantum,
+                // not the difference itself. At a quantum of 1 (every bank written before 3b') that is the same
+                // nearbyint() it always was; at a quantum of, say, 2^-20 it is what a difference measured on weights
+                // of order 1e-2 needs before any plane of it is set at all. The bank records the quantum beside the
+                // plane, and delta_decode.hpp / the card-side apply read the value one set bit adds out of that.
+                const float sc = plan.scale_value();
                 for (std::size_t c = 0; c < shape.chans; ++c) {
                     const double v = (double) xr[c];
-                    const long double q = std::nearbyintl((long double) v);
+                    const long double q = std::nearbyintl((long double) v / (long double) sc);
                     if (q < -2147483648.0L || q > 2147483647.0L) {
                         err = "the diff " + diff_file + " row " + std::to_string(id0 + r) + " channel " +
-                              std::to_string(c) + " is " + std::to_string((long long) q) +
+                              std::to_string(c) + " is " + std::to_string((long long) q) + ", scaled by " +
+                              (plan.scale.empty() ? std::string("1") : plan.scale) +
                               ", outside the 32 planes an integer split has: a bitplane slice needs a value that "
                               "fits the planes it is cut into";
                         return false;
@@ -2366,6 +2414,15 @@ inline bool encode_delta(const DeltaPlan& plan, const std::string& out_dir, std:
         in.delta.base_digest = digest;
         in.delta.rank = (tag == book::TagLowrankDelta) ? (long long) plan.rank : 0;
         in.delta.plane_index = (tag == book::TagBitplaneSlice) ? (long long) plan.plane_index : 0;
+        // The two decimals a plane needs to be worth anything at an output (3b'). Written only when the plan asked
+        // for a quantum, so a bank cut at the 2b convention keeps the exact index -- and the exact crc -- it had.
+        if (tag == book::TagBitplaneSlice && !plan.scale.empty()) {
+            const float sc = plan.scale_value();
+            const float pu =
+                (plan.plane_index == 31) ? -2147483648.0f : (float) (1u << (unsigned) plan.plane_index);
+            in.delta.scale = plan.scale;
+            in.delta.unit = book::j_float(sc * pu);
+        }
         // The mask sits after this bank's rows, and its offset is arithmetic the packer will reproduce exactly: the
         // rows are all one width and they are laid end to end from zero.
         in.delta.chan_mask_off = (tag == book::TagActiveChanDelta) ? (std::size_t) rows * shape.row_bytes : 0;

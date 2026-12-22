@@ -98,6 +98,7 @@ set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
   ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu
   ${_sp}/src/l2_banks.cu
+  ${_sp}/src/delta_apply.cu   # Step 3a: one kernel of its own, so no existing kernel's registers move (docs/step3_delta_fold_design.md 6)
   ${_sp}/src/dyn_draft.cu ${_sp}/src/tap.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
@@ -111,7 +112,8 @@ set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/
                             ${_sp}/src/tap.cpp ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu
-    ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu ${_sp}/src/dyn_draft.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
+    ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu ${_sp}/src/dyn_draft.cu ${_sp}/src/selftest.cu
+    ${_sp}/src/delta_apply.cu PROPERTIES LANGUAGE HIP)
   # l2_banks.cu is HIP-ready by construction: the driver API sits behind driver_ready(), which is false here, so a
   # HIP run keeps the plain single-allocation arena and a demote simply refuses with one line.
   set_source_files_properties(${_sp}/src/l2_banks.cu PROPERTIES LANGUAGE HIP)
@@ -234,7 +236,7 @@ if(STRATA_BUILD_TESTS)
           zero_hydrate_test l2_pf_region_test zb_stage_parity_test l2_fill_order_test zb_row_seats_test
           zb_page_drain_test zb_fan_out_test zb_l1_split_test zb_tail_pass_test l2_bank_class_test l2_evac_book_test
           bank128_test tier_catalog_test bank128_read_test
-          bank_split_test l2_naturalize_test bank128_delta_test l2_swap_plan_test
+          bank_split_test l2_naturalize_test bank128_delta_test l2_swap_plan_test delta_fold_parity_test
           conv_budget_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)

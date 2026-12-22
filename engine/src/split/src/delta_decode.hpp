@@ -83,6 +83,37 @@ inline std::size_t chan_count(const unsigned char* mask, std::size_t chans) {
     return n;
 }
 
+// The value one set bit of a bank's plane adds, in the units the row's own weights are in.
+//
+// An index written before Step 3b' names neither scale nor unit, and the answer for such a bank is the convention
+// 2b's encoder cut to: nearbyint() of the difference, so one unit is one weight unit and plane p is worth 2^p
+// (plane 31 being the sign, -2^31). That is byte for byte what those banks have always decoded to.
+//
+// An index that does carry them (bank_split.hpp's encode-delta writes both, and bank128.hpp's check() has already
+// made sure the unit is the scale times this very plane) answers with the recorded unit -- which is the whole point
+// of 3b': a difference measured on weights of order 1e-2 rounds to zero at a unit of 1, so a plane cut at unit 1
+// carries no information about such a row, and a fold that adds it onto an output adds a number the asset never
+// meant. A text that will not parse or that is not finite is refused rather than read as 1; a plane whose unit has
+// to be guessed is a weight that has to be guessed.
+inline bool plane_unit_of_index(const book::Idx& ix, float& unit, std::string& err) {
+    const long long plane = ix.delta.plane_index;
+    if (ix.delta.unit.empty()) {
+        if (plane < 0 || plane >= DELTA_PLANES) {
+            err = "a " + ix.model_id + " plane " + std::to_string(plane) +
+                  " names neither a scale nor a unit, and it is not one of the planes an integer split has";
+            return false;
+        }
+        unit = (plane == 31) ? -2147483648.0f : (float) (1u << (unsigned) plane);
+        return true;
+    }
+    if (!book::float_of_canonical_text(ix.delta.unit, unit, "the plane's unit", err)) return false;
+    if (unit == 0.f) {
+        err = ix.model_id + " names a plane whose set bit adds nothing: a slice of nothing is seated as nothing";
+        return false;
+    }
+    return true;
+}
+
 // The three compositions, one row at a time, in double.  The card-side composer of a later step is written against
 // these: the math that decides whether a graduation helped is said once, on the host, where a test can read it.
 inline void lowrank_compose_row(const float* coef, const float* basis, int rank, std::size_t chans, float* out) {
@@ -102,6 +133,8 @@ inline void active_chan_compose_row(const float* packed, const unsigned char* ma
 
 // One plane of a 32-plane integer split, applied onto an accumulator.  Plane 31 is the sign bit of the two's
 // complement integer; the full value is all 32 planes together, which is why a slice names the plane it is.
+// What this header's *value* convention is -- how much one set bit is worth -- is answered by plane_unit_of_index()
+// below, not here: this function moves bits, and the number a bit stands for lives in the bank's index.
 inline void bitplane_apply_row(const unsigned char* bits, int plane, std::size_t chans, unsigned int* acc) {
     const unsigned int keep = ~(1u << (unsigned int) plane);
     for (std::size_t c = 0; c < chans; ++c) {
@@ -484,7 +517,8 @@ inline bool decode_row(const book::Idx& dix, const Meta& meta, const unsigned ch
     } else if (dix.tag == book::TagActiveChanDelta) {
         active_chan_compose_row((const float*) delta, meta.bytes.data(), chans, diff.data());
     } else {
-        const float unit = (plane == 31) ? -2147483648.0f : (float) (1u << (unsigned int) plane);
+        float unit = 0.f;
+        if (!plane_unit_of_index(dix, unit, err)) return false;
         for (std::size_t c = 0; c < chans; ++c) diff[c] = chan_get(delta, c) ? unit : 0.0f;
     }
 

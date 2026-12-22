@@ -1542,6 +1542,12 @@ int main(int argc, char** argv) {
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2);
         fnx::load_phase("main: engine attach (draft bridge)", t_attach);
+        // FNX_PF_DELTA_FOLD_SRC: the server's warm pass is the one pass a start-up streams thousands of experts
+        // through, so the ledger of rows that may travel as a base plus a difference has to be read before this
+        // line and not at the first quiet boundary after it (run/20261222-074007/s3bon:132-171). Host-only, and
+        // with FNX_PF_DELTA_FOLD=0 it opens no file and prints nothing, so a run without the switch is unchanged
+        // one byte at a time; the boundary in Engine::naturalize_seats() still asks, and finds it done.
+        e->fold_source_note();
         fnx::load_dump("main: counters, after the engine is up and before the server");
     } catch (const std::exception& ex) {
         fail(ex);

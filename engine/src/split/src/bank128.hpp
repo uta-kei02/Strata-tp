@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -593,6 +594,44 @@ inline std::string j_hex(unsigned long long v) {
     return std::string(buf);
 }
 
+// A float that travels in an index travels as text, and Step 3b' gives a bitplane slice two of them (its scale and
+// its plane's unit). An index is a document somebody cats and diffs, and its crc covers the *text* of the body --
+// `Idx::body()` rebuilds that text from the parsed values and compares. So there is exactly one spelling that can
+// survive a read-and-rewrite, and it is the shortest decimal that reads back as the same float32: `%.9g`. A file
+// that spells the same number a different way would seal for its writer and not for its reader, which is the kind of
+// breakage an operator finds at three in the morning, so `check()` refuses the non-canonical spelling by name.
+inline std::string j_float(float v) {
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%.9g", (double) v);
+    return std::string(buf);
+}
+
+// ... and back. The whole text has to be the number (no trailing words), the number has to be a finite float32, and
+// the text has to be the spelling j_float() would have written for it. `nan` and `inf` parse on most hosts, so
+// finiteness is said out loud rather than left to the parser's mood.
+inline bool float_of_canonical_text(const std::string& t, float& out, const char* what, std::string& err) {
+    if (t.empty()) {
+        err = std::string(what) + " is empty";
+        return false;
+    }
+    if (!plain_ascii(t, what, err)) return false;
+    const char* p = t.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(p, &end);
+    if (end == p || *end != '\0' || errno == ERANGE || !std::isfinite((double) v)) {
+        err = std::string(what) + " reads " + t + ", which is not a finite number this build can hold";
+        return false;
+    }
+    if (j_float(v) != t) {
+        err = std::string(what) + " is written " + t + " where " + j_float(v) +
+              " is the only spelling that reads back the same number: the crc below it cannot follow two spellings";
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 // ... and back. Exactly sixteen characters, no `0x`, no capitals: a crc that is one digit short is a different
 // number, and a reader that padded it would pass a file the writer never wrote.
 inline bool u64_from_hex(const std::string& s, unsigned long long& out) {
@@ -642,6 +681,14 @@ struct Delta {
     long long rank = 0;          // LOWRANK_DELTA: the factorisation's rank
     std::size_t chan_mask_off = 0;   // ACTIVE_CHAN_DELTA: where the channel mask sits in this bank
     long long plane_index = 0;   // BITPLANE_SLICE: which plane this is
+    // Step 3b': the two decimals a plane needs to be worth anything at an output. `scale` is the weight-unit
+    // quantum the integer split was cut at (the encoder rounds the difference by it before it names a plane), and
+    // `unit` is what one set bit of *this* plane adds, in the same weight units. Both are optional: an index
+    // written before Step 3b' has neither, and the reader's answer for such a bank is the 2b convention -- scale
+    // 1, unit 2^plane -- byte for byte. What they are never allowed to be is half present, non-finite, or spelled
+    // in a way the crc cannot follow (check() refuses each of those by name).
+    std::string scale;
+    std::string unit;
 };
 
 struct Idx {
@@ -698,12 +745,17 @@ struct Idx {
         // A record is written whenever one is carried, not only when the tag says so: silently dropping a record the
         // reader would refuse is how an index written by hand turns into a different bank on its way to disk.
         if (delta_tag(tag) || !delta.kind.empty() || !delta.base_digest.empty() || delta.rank != 0 ||
-            delta.plane_index != 0 || delta.chan_mask_off != 0) {
+            delta.plane_index != 0 || delta.chan_mask_off != 0 || !delta.scale.empty() || !delta.unit.empty()) {
             out += ",\"delta\":{\"kind\":" + j_esc(delta.kind);
             out += ",\"base_digest\":" + j_esc(delta.base_digest);
             out += ",\"rank\":" + std::to_string(delta.rank);
             out += ",\"chan_mask_off\":" + std::to_string(delta.chan_mask_off);
-            out += ",\"plane_index\":" + std::to_string(delta.plane_index) + "}";
+            out += ",\"plane_index\":" + std::to_string(delta.plane_index);
+            // Written last and only when carried, so every index written before Step 3b' keeps the exact bytes --
+            // and therefore the exact idx_crc64 -- it was sealed with.
+            if (!delta.scale.empty()) out += ",\"scale\":" + j_esc(delta.scale);
+            if (!delta.unit.empty()) out += ",\"unit\":" + j_esc(delta.unit);
+            out += "}";
         }
     }
 
@@ -840,8 +892,51 @@ struct Idx {
                 err = "an ACTIVE_CHAN_DELTA bank's channel mask sits outside the bank";
                 return false;
             }
+            // Step 3b''s two decimals. They belong to a plane and to nothing else: a low-rank coefficient and a
+            // masked float are already weights, so a scale beside them would be a number waiting to be multiplied
+            // by accident. Both are optional together and never one without the other -- a scale with no unit is
+            // the half of a unit that got lost, and it is refused rather than guessed at.
+            const bool has_sc = !delta.scale.empty(), has_un = !delta.unit.empty();
+            if (has_sc || has_un) {
+                if (tag != TagBitplaneSlice) {
+                    err = std::string("a ") + tag_name(tag) + " bank carries the scale of a bitplane slice, and " +
+                          "only a plane is cut out of an integer";
+                    return false;
+                }
+                if (has_sc != has_un) {
+                    err = std::string("a BITPLANE_SLICE bank carries ") +
+                          (has_sc ? "a scale with no unit" : "a unit with no scale") +
+                          ": one of the two is half a number";
+                    return false;
+                }
+                float sc = 0.f, un = 0.f;
+                if (!float_of_canonical_text(delta.scale, sc, "a delta's scale", err)) return false;
+                if (!float_of_canonical_text(delta.unit, un, "a delta's unit", err)) return false;
+                if (!(sc > 0.f)) {
+                    err = "a BITPLANE_SLICE bank's scale is " + delta.scale + ", and a split by zero or by a negative"
+                          " quantum has no planes at all";
+                    return false;
+                }
+                if (un == 0.f) {
+                    err = "a BITPLANE_SLICE bank's unit is " + delta.unit + ": a plane whose set bit adds nothing is"
+                          " a plane that was never cut";
+                    return false;
+                }
+                // The two have to be the same number seen twice. A bank whose unit is not its scale times its plane
+                // is a bank somebody hand-edited, and the fold adds the unit while the decoder adds the scale --
+                // agreeing here is what stops those two from drifting.
+                if (delta.plane_index >= 0 && delta.plane_index < 32) {
+                    const float expect = sc * ((delta.plane_index == 31) ? -2147483648.0f
+                                                                         : (float) (1u << (unsigned) delta.plane_index));
+                    if (!(expect == un)) {
+                        err = "a BITPLANE_SLICE bank's unit " + delta.unit + " is not its scale " + delta.scale +
+                              " times plane " + std::to_string(delta.plane_index) + " (" + j_float(expect) + ")";
+                        return false;
+                    }
+                }
+            }
         } else if (!delta.kind.empty() || !delta.base_digest.empty() || delta.rank != 0 || delta.plane_index != 0 ||
-                   delta.chan_mask_off != 0) {
+                   delta.chan_mask_off != 0 || !delta.scale.empty() || !delta.unit.empty()) {
             err = "a bank that is not a delta still carries a delta record: it would be read as one";
             return false;
         }
@@ -1074,7 +1169,8 @@ inline bool source_from_json(const Json& j, Source& out, std::string& err) {
 }
 
 inline bool delta_from_json(const Json& j, Delta& out, std::string& err) {
-    static const char* const kKeys[] = {"kind", "base_digest", "rank", "chan_mask_off", "plane_index"};
+    static const char* const kKeys[] = {"kind", "base_digest", "rank", "chan_mask_off", "plane_index", "scale",
+                                        "unit"};
     const char* what = "a bank's delta record";
     if (j.type != Json::Obj) {
         err = "a bank's delta record is not an object";
@@ -1087,6 +1183,10 @@ inline bool delta_from_json(const Json& j, Delta& out, std::string& err) {
     if (!as_int(j, "rank", d.rank, what, err)) return false;
     if (!as_count(j, "chan_mask_off", d.chan_mask_off, what, err)) return false;
     if (!as_int(j, "plane_index", d.plane_index, what, err)) return false;
+    // Absent is the answer Step 1 and Step 2 wrote, so absent is a default and not a refusal; the meaning of a
+    // *present* one is what check() makes sure cannot be a half-truth.
+    if (j.member("scale") && !as_str(j, "scale", d.scale, what, err)) return false;
+    if (j.member("unit") && !as_str(j, "unit", d.unit, what, err)) return false;
     out = d;
     return true;
 }

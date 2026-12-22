@@ -285,8 +285,9 @@ private:
 // read at - a promote, a refill, the naturalize pass - while a worker may be writing the next line, which is why
 // every field here sits behind the same absent -> building -> ready dance the Book above uses.
 
-// One base, named the way both sides can fold it without reading a byte of it: the asset's own base_digest (32 lower
-// hex), plus which row of it, plus what that asset's index says the row weighs. Four figures, because a digest on its
+// One base, named the way both sides can fold it without reading a byte of it: the asset's own base_digest (the
+// CRC-64/XZ written as 16 lower hex, bank128.hpp:592), plus which row of it, plus what that asset's index says the
+// row weighs. Four figures, because a digest on its
 // own names a library and not a row, and a row number on its own names every library there is.
 struct BaseKey {
     char digest[33] = {0};   // all zeros (digest[0] == 0) means "this side cannot name the asset"
@@ -342,6 +343,11 @@ enum class Why : unsigned char {
     UnnamedBase = 4, // the delta names no base asset, or names one without saying which row of it
     NotHeld = 5,     // the destination cannot name what it holds: there is no base in front of us to add onto
     Mismatch = 6,    // the destination holds a row, and it is not the row this delta was learned on
+    // A line the ledger offers for a row that this pass's fold declined: a tag the fold does not carry yet (a
+    // BITPLANE_SLICE until 3b'), or the dense ACTIVE a seated organ noted without ever carrying its channels
+    // into the fold book. The row travels whole, so the line is no lie -- but with a fold mask in hand it is
+    // the fold, not this ledger, that answers for the row, and the answer has to be counted as itself.
+    FoldUnpicked = 7,
 };
 inline const char* name_of(Why w) {
     switch (w) {
@@ -351,6 +357,7 @@ inline const char* name_of(Why w) {
         case Why::UnnamedBase: return "base_unnamed";
         case Why::NotHeld: return "base_not_held";
         case Why::Mismatch: return "base_mismatch";
+        case Why::FoldUnpicked: return "fold_declined";
         default: return "none";
     }
 }
@@ -367,6 +374,13 @@ struct Delta {
     unsigned long long row_bytes = 0;      // what would have travelled if the base were not
     unsigned long long first_byte = 0;     // the byte range of the row this delta rewrites; touched_spans() widens it
     unsigned long long last_byte = 0;
+    // The bytes this difference costs *besides* its payload, on the pass that pays them: the base's own copies
+    // landing in the tier's store for the first time, and the bank's basis vectors or channel mask coming up with
+    // them. A payload of 8 bytes that carries 18 MiB of vectors behind it is not an 8-byte pass, and a plan that
+    // counts only the payload prints a saving that pass never had (run/20261222-094759/s3bon:133-134 folded 5 rows
+    // while 12 MiB of bases and 37 MiB of vectors were crossing at the same moment). Charged once, by the pass that
+    // copies them; a later pass says 0, and the payload alone is the truth there.
+    unsigned long long landing_bytes = 0;
 };
 
 // What one destination holds right now, written down by whoever put it there.
@@ -419,9 +433,16 @@ inline int touched_spans(unsigned long long row_bytes, unsigned long long first,
 struct SwapCount {
     int delta = 0, whole = 0, skipped = 0;
     unsigned long long delta_payload = 0, delta_full = 0, whole_bytes = 0;
+    unsigned long long landing = 0;   // the once-per-base/vector bytes, charged to the pass that moved them
     int no_ledger = 0, no_payload = 0, not_worth = 0, unnamed_base = 0, not_held = 0, mismatch = 0;
+    // Two figures about a fold that shares the pass with this plan. `fold_veto` is how many rows carried a
+    // difference line that this pass's fold declined, so the plan answered Whole for them; `fold_unmatched` is
+    // the contradiction that is left after that veto -- a row folded but planned whole, or a row planned delta
+    // that nobody folded. One of them is a reason, the other is a bug, and printing both is how a Gate C line
+    // can tell them apart (run/20261222-133005/s3bon:157-158 is the first one, and it was read as the second).
+    int fold_veto = 0, fold_unmatched = 0;
     int total() const { return delta + whole; }
-    unsigned long long travels() const { return delta_payload + whole_bytes; }
+    unsigned long long travels() const { return delta_payload + landing + whole_bytes; }
     unsigned long long plain() const { return delta_full + whole_bytes; }
     unsigned long long saved() const { return plain() > travels() ? plain() - travels() : 0; }
     void add_why(Why w) {
@@ -432,6 +453,7 @@ struct SwapCount {
             case Why::UnnamedBase: ++unnamed_base; break;
             case Why::NotHeld: ++not_held; break;
             case Why::Mismatch: ++mismatch; break;
+            case Why::FoldUnpicked: ++fold_veto; break;
             default: break;
         }
     }
@@ -460,7 +482,8 @@ public:
     // the arena, or an older generation trying to rewrite a newer line.
     bool note_delta(int row, unsigned long long gen, const char* tag, const BaseKey& base,
                     const unsigned char* payload, unsigned long long payload_bytes, unsigned long long row_bytes,
-                    unsigned long long first_byte, unsigned long long last_byte) {
+                    unsigned long long first_byte, unsigned long long last_byte,
+                    unsigned long long landing_bytes = 0) {
         Slot* s = slot_of(row);
         if (!s) {
             ++refused_range_;
@@ -487,6 +510,7 @@ public:
         d.row_bytes = row_bytes;
         d.first_byte = first_byte;
         d.last_byte = last_byte;
+        d.landing_bytes = landing_bytes;
         s->d = d;
         s->dst.store(Ready, std::memory_order_release);
         return true;
@@ -582,8 +606,16 @@ public:
     // bound what this call takes, and a row that does not fit is skipped, not trimmed - the same discipline as
     // Book::plan_burst, which is why one boundary's burst can never grow because a delta turned up. `held` may be
     // null (nothing anywhere can name a base), and `out` may be null (count only).
+    //
+    // `fold_ok`, when a fold shares this pass, is one byte per row of `rows` in the same order: 1 for a row the
+    // fold of *this pass* decided to answer as a base plus a difference. It is the veto that keeps the two
+    // ledgers telling one story - a row the fold declined travels whole here as well, whatever an older line
+    // (a seated organ's note, engine.cu:2712) still offers for it, and the refusal is counted as itself rather
+    // than as a discount that no byte will ever confirm. Null is the answer Step 2c runs with: no fold, so the
+    // ledger's own answer is the answer, one byte at a time as before.
     int plan_swap(const int* rows, const unsigned long long* row_bytes, size_t n, size_t max_rows,
-                  unsigned long long max_bytes, const BaseKey* held, PlanRow* out, SwapCount* taken) const {
+                  unsigned long long max_bytes, const BaseKey* held, PlanRow* out, SwapCount* taken,
+                  const unsigned char* fold_ok = nullptr) const {
         SwapCount c;
         size_t picked = 0;
         unsigned long long bytes = 0;
@@ -591,7 +623,10 @@ public:
             const unsigned long long full = row_bytes ? row_bytes[k] : 0;
             Delta d;
             Why why = Why::None;
-            const Carry cy = resolve(rows[k], held ? &held[k] : nullptr, d, &why);
+            const Carry offered = resolve(rows[k], held ? &held[k] : nullptr, d, &why);
+            const bool folded = !fold_ok || fold_ok[k] != 0;
+            const Carry cy = (offered == Carry::BasePlusDelta && folded) ? Carry::BasePlusDelta : Carry::Whole;
+            const Why wy = (offered == Carry::BasePlusDelta && !folded) ? Why::FoldUnpicked : why;
             const unsigned long long cost = cy == Carry::BasePlusDelta ? d.payload_bytes : full;
             if (max_rows && picked >= max_rows) {
                 ++c.skipped;
@@ -604,17 +639,26 @@ public:
             if (cy == Carry::BasePlusDelta) {
                 ++c.delta;
                 c.delta_payload += d.payload_bytes;
+                c.landing += d.landing_bytes;
                 c.delta_full += full ? full : d.row_bytes;
             } else {
                 ++c.whole;
                 c.whole_bytes += cost;
-                c.add_why(why);
+                c.add_why(wy);
             }
+            // Both directions of one question, and both asked about the decision this plan actually made: a row
+            // the fold answered for that this plan is about to carry whole, and a row this plan is about to carry
+            // as a difference that no fold answered for. The veto above makes the second one unreachable by
+            // construction, which is exactly why it is still counted: a mask wired to the wrong vector, or a
+            // second writer between here and fold_plan(), shows up as a number instead of as two log lines that
+            // a reader has to compare by eye.
+            if (fold_ok && ((folded && cy != Carry::BasePlusDelta) || (!folded && cy == Carry::BasePlusDelta)))
+                ++c.fold_unmatched;
             bytes += cost;
             if (out) {
                 out[picked].row = rows[k];
                 out[picked].carry = cy;
-                out[picked].why = why;
+                out[picked].why = wy;
                 out[picked].bytes = cost;
             }
             ++picked;
@@ -672,6 +716,7 @@ public:
             if (d.payload_bytes && d.row_bytes && d.payload_bytes < d.row_bytes && named(d.base) && held_ok) {
                 ++c.delta;
                 c.delta_payload += d.payload_bytes;
+                c.landing += d.landing_bytes;
                 c.delta_full += d.row_bytes;
             } else {
                 ++c.whole;
