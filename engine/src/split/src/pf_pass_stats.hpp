@@ -33,11 +33,16 @@ namespace pf {
 // able to see, and `saved()` alone would hide it. `carry_fold_unmatched` is the pass's own consistency check: rows
 // the fold decided to answer in two pieces that this same plan did not carry as differences. It answers 0 unless
 // something has come apart.
+// `carry_fold_veto` is the reason beside it, not the bug: rows that carry a difference line in the swap ledger and
+// that this pass's fold still declined (a tag 3b' has not reached, a payload not smaller, a basis out of room), so
+// the plan answered Whole for them like the fold did. run/20261222-133005/s3bon:157-158 printed 8 delta beside 7
+// folded because a line like that was counted as a discount instead of as one of these.
 struct SwapPass {
     int carry_delta = 0, carry_whole = 0;
     std::size_t carry_travels = 0, carry_plain = 0;
     std::size_t carry_landing = 0;
     int carry_fold_unmatched = 0;
+    int carry_fold_veto = 0;
     int carry_no_line = 0, carry_no_payload = 0, carry_not_worth = 0;
     int carry_unnamed = 0, carry_not_held = 0, carry_mismatch = 0;
 };

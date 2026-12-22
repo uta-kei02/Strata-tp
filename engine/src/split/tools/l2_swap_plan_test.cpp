@@ -400,6 +400,111 @@ int main() {
                   std::to_string(c24.plain()) + " bytes");
     }
 
+    // ---------------------------------------------------------------- 10d. Step 3b-3: this pass's fold answers for the row
+    //
+    // run/20261222-133005/s3bon:157-158 printed "swap 8 delta ... no_line 10301" beside "fold: 7 ... no_entry
+    // 10303", and the pass claimed a saving it did not have (travels 21120 of plain 21115 MiB).  The reason was
+    // two writers, not a wrong byte: seating an organ writes a difference line for every tag it seats
+    // (engine.cu:2712), while the fold book only ever takes the rows it can carry coefficients or a channel mask
+    // for -- a BITPLANE_SLICE until 3b', and the dense ACTIVE a seat describes but never carried.  A ledger line
+    // for a row the fold declined is therefore not a discount.  What has to hold now:
+    //   * with the pass's fold mask handed in, plan_swap() counts delta for exactly the folded rows; a declined
+    //     row travels whole and is counted as Why::FoldUnpicked ("fold_declined"), so whole = no_line + ... +
+    //     fold_declined and the two log lines add up to the same streamed count;
+    //   * fold_unmatched is asked in both directions and answers 0 for an honest veto -- it stays the bug counter;
+    //   * with no mask (the fold off, or Step 2c running alone) the ledger's own answer is the answer, unchanged.
+    {
+        Ledger lk6;
+        const int M6 = 3;
+        lk6.reset_rows(M6);
+        const unsigned long long ROW6 = 2662400ull;            // the real gatec row width again
+        const unsigned long long PL6 = fnx::delta::delta_row_bytes(fnx::bank128::TagLowrankDelta, 1, 4915200ull, 0);
+        // The row the fold turned down has to be one the *ledger* would have shipped: the dense ACTIVE answers
+        // payload_not_smaller on its own, and what the log of run/20261222-133005 left behind was a BITPLANE_SLICE
+        // whose bits are smaller than the row -- a seat's line, no fold entry.  One channel in 64 is that shape.
+        const unsigned long long VETO6 =
+            fnx::delta::delta_row_bytes(fnx::bank128::TagActiveChanDelta, 0, 4915200ull, (4915200ull + 63ull) / 64ull);
+        std::vector<int> rows6 = {0, 1, 2};
+        std::vector<unsigned long long> rb6(M6, ROW6);
+        std::vector<BaseKey> held6(M6);
+        held6[0] = key('u', 0, ROW6, 0x5a43dd85f6b147f4ull);
+        held6[1] = key('v', 1, ROW6, 0x5a43dd85f6b147f4ull);
+        held6[2] = key('w', 2, ROW6, 0x5a43dd85f6b147f4ull);
+
+        // row 0: folded low-rank, base held, vectors landed on the pass that first noted it.
+        check(lk6.note_delta(0, 31, "LOWRANK_DELTA", held6[0], nullptr, PL6, ROW6, 0, ROW6, ROW6 + 18750000ull),
+              "a folded row notes its payload and the vectors that landed with it");
+        check(lk6.note_held(0, 31, held6[0]), "... and where the base it adds onto sits");
+        // row 1: a seated organ's line -- smaller than the row, so the ledger itself would call it a difference.
+        // This is exactly the dense ACTIVE row that the fold book has no entry for.
+        check(lk6.note_delta(1, 31, "ACTIVE_CHAN_DELTA", held6[1], nullptr, VETO6, ROW6, 0, ROW6),
+              "a seated organ notes a difference line for its own tag");
+        check(lk6.note_held(1, 31, held6[1]), "... with the base it was learned on");
+        // row 2: nothing at all -- the ordinary streamed row.
+        check(VETO6 * 6ull < ROW6, "and it is smaller than its row, so the ledger offers it as a delta (" +
+                                       std::to_string(VETO6) + " of " + std::to_string(ROW6) + " bytes)");
+
+        // ---- what the two writers answered for the same pass, one mask in hand
+        const unsigned char mask6[M6] = {1, 0, 0};   // fold_plan folded row 0 only
+        SwapCount c25;
+        (void) lk6.plan_swap(rows6.data(), rb6.data(), rows6.size(), 64, 0, held6.data(), nullptr, &c25, mask6);
+        check(c25.delta == 1, "one folded row is one delta -- the organ's line for a row the fold declined is not a "
+                              "second one (" + std::to_string(c25.delta) + ")");
+        check(c25.whole == 2 && c25.fold_veto == 1 && c25.no_ledger == 1,
+              "and both rows travel whole: one declined by the fold, one with no line at all (whole " +
+                  std::to_string(c25.whole) + " / fold_declined " + std::to_string(c25.fold_veto) + " / no_line " +
+                  std::to_string(c25.no_ledger) + ")");
+        check(c25.fold_unmatched == 0,
+              "an honest veto is not a contradiction: fold_unmatched stays 0 (" + std::to_string(c25.fold_unmatched) + ")");
+        check(c25.travels() == c25.plain() - (ROW6 - PL6) + (ROW6 + 18750000ull),
+              "travels charges the payload, the landing and two whole rows, nothing discounted twice");
+        check(c25.plain() == 3 * ROW6, "plain is still the three rows a fold-less pass would have moved");
+
+        // ---- the same three rows with no mask: Step 2c's answer, one byte at a time
+        SwapCount c26;
+        (void) lk6.plan_swap(rows6.data(), rb6.data(), rows6.size(), 64, 0, held6.data(), nullptr, &c26);
+        check(c26.delta == 2 && c26.whole == 1 && c26.fold_veto == 0 && c26.fold_unmatched == 0,
+              "no mask, no veto: the ledger's own two deltas stand, and neither self-check fires");
+
+        // ---- direction one of the self-check: the mask says "folded", the ledger has nothing to add onto.  Row 2
+        // has no line at all, so a mask that points there is the wrong-mask bug this counter exists for.
+        const unsigned char mask7[M6] = {0, 0, 1};
+        SwapCount c27;
+        (void) lk6.plan_swap(rows6.data(), rb6.data(), rows6.size(), 64, 0, held6.data(), nullptr, &c27, mask7);
+        check(c27.fold_unmatched == 1,
+              "a row the fold answered that this plan carries whole is a contradiction, counted (" +
+                  std::to_string(c27.fold_unmatched) + ")");
+        check(c27.delta == 0 && c27.whole == 3 && c27.fold_veto == 2,
+              "... and the two rows it vetoed instead are counted as their own reason, not as that contradiction "
+              "(delta " + std::to_string(c27.delta) + " / whole " + std::to_string(c27.whole) + " / declined " +
+                  std::to_string(c27.fold_veto) + ")");
+
+        // ---- direction two: a plan that carries a difference nobody folded.  Reachable only with a mask wired
+        // to the wrong rows, which is the point of keeping the second condition.
+        Ledger lk7;
+        lk7.reset_rows(1);
+        std::vector<int> rows8 = {0};
+        std::vector<unsigned long long> rb8(1, ROW6);
+        std::vector<BaseKey> held8(1, key('u', 0, ROW6, 0x5a43dd85f6b147f4ull));
+        SwapCount c28;
+        (void) lk7.plan_swap(rows8.data(), rb8.data(), rows8.size(), 64, 0, held8.data(), nullptr, &c28, nullptr);
+        check(c28.whole == 1 && c28.no_ledger == 1 && c28.fold_unmatched == 0,
+              "an empty ledger with no mask says whole and stays quiet");
+
+        // ---- steady state under a mask: the second pass of the same two folded rows, nothing left to land
+        check(lk6.note_delta(0, 32, "LOWRANK_DELTA", held6[0], nullptr, PL6, ROW6, 0, ROW6),
+              "the next pass writes its own line for the folded row");
+        check(lk6.note_held(0, 32, held6[0]), "... and its base again");
+        SwapCount c29;
+        (void) lk6.plan_swap(rows6.data(), rb6.data(), rows6.size(), 64, 0, held6.data(), nullptr, &c29, mask6);
+        check(c29.delta == 1 && c29.landing == 0 && c29.fold_veto == 1 && c29.fold_unmatched == 0,
+              "steady pass: one delta, landing 0, one row the fold declined (delta " + std::to_string(c29.delta) +
+                  " / landing " + std::to_string(c29.landing) + " / declined " + std::to_string(c29.fold_veto) + ")");
+        check(c29.travels() < c29.plain() && c29.plain() - c29.travels() == ROW6 - PL6,
+              "and the steady pass saves exactly the folded row minus its payload, in bytes: " +
+                  std::to_string(c29.plain() - c29.travels()) + " of " + std::to_string(c29.plain()));
+    }
+
     // ---------------------------------------------------------------- 6. touched_spans
     {
         Span sp[8];

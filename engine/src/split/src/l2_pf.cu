@@ -1686,11 +1686,25 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
         if (!swap_rows.empty()) {
             std::vector<evac::BaseKey> held(swap_rows.size());
             lg.held_keys(swap_rows.data(), swap_rows.size(), held.data());
+            // Step 3b-3: with a fold in this pass, the fold's own answer for each row is handed to plan_swap() as a
+            // veto, so one pass cannot print "8 rows carried as a difference" beside "7 rows folded". fold_plan()
+            // above is what fills s.fold_res, and the slot pieces and the read-ahead ask that same table, so the
+            // veto has exactly the source of truth the copies will use. Null when the fold is off -- Step 2c asked
+            // the ledger alone, and it still does, one byte at a time.
+            // run/20261222-133005/s3bon:157-158 is what the veto fixes: the boundary seated four organs, and the
+            // ledger got a difference line for every one of them (engine.cu:2712) while the fold book took the two
+            // it can carry coefficients for. 8 delta, 7 folded, and a saving no byte ever made.
+            std::vector<unsigned char> fold_ok;
+            if (s.fold_on) {
+                fold_ok.assign(swap_rows.size(), 0);
+                for (size_t k = 0; k < swap_rows.size(); ++k)
+                    if (fnx::deltafold::row_folds(s.fold_res, (size_t) swap_rows[k])) fold_ok[k] = 1;
+            }
             evac::SwapCount cnt;
             // Caps 0 means "this pass, all of it": the plan only reads, and what it costs a row is decided by the
             // row's own width, so a boundary cannot grow because a delta turned up.
             (void) lg.plan_swap(swap_rows.data(), widths.data(), swap_rows.size(), 0, 0ull, held.data(), nullptr,
-                                &cnt);
+                                &cnt, s.fold_on ? fold_ok.data() : nullptr);
             sp.carry_delta = cnt.delta;
             sp.carry_whole = cnt.whole;
             sp.carry_travels = (size_t) cnt.travels();
@@ -1702,17 +1716,12 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
             sp.carry_not_held = cnt.not_held;
             sp.carry_mismatch = cnt.mismatch;
             sp.carry_landing = (size_t) cnt.landing;
-            // The invariant the two ledgers have to keep for one pass to be readable at all: every row the fold
-            // decided to answer in two pieces is a row this same plan carried as a difference. Anything else is a
-            // pass that prints "5 rows folded" beside "0 delta" -- which is what a Gate C verdict is actually
-            // asking, so it is counted here rather than left to somebody comparing two log lines by eye.
-            for (size_t k = 0; k < swap_rows.size(); ++k) {
-                const int i = swap_rows[k];
-                if (!fnx::deltafold::row_folds(s.fold_res, (size_t) i)) continue;
-                evac::Delta d;
-                evac::Why wy = evac::Why::None;
-                if (lg.resolve(i, &held[k], d, &wy) != evac::Carry::BasePlusDelta) ++sp.carry_fold_unmatched;
-            }
+            // Both figures of the self-check now come out of the place the decision is made, so a CPU test can
+            // drive the same code the tier runs: fold_unmatched is the contradiction (folded yet planned whole, or
+            // planned delta yet folded by nobody), fold_veto is the honest reason a row with a line still travelled
+            // whole. The old loop asked only one direction and asked it after the fact.
+            sp.carry_fold_unmatched = cnt.fold_unmatched;
+            sp.carry_fold_veto = cnt.fold_veto;
         }
     }
 
