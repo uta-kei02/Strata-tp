@@ -19,6 +19,11 @@
 //      decision at all -- describing it later still lets its rows answer out of the bank.
 //   4. FNX_L4_BANK_FILL unset, or FNX_L4_CATALOG unset, is nothing at all: no table read, no bank opened, no scratch
 //      grown, no row counted and not one word printed. Measured as bytes, in a forked child with its own stderr.
+//   5. (Step 4c) FNX_L4_PF_BANK is a separate door over the same banks: the streamed slot reads the same bytes the
+//      cold pool's strided walk cuts, an archive asset is closed on the batch route too, the two read-aheads keep
+//      their own gates over one memo, and a shut door is again nothing at all.
+//   6. every call's columns add up: rows + the reason columns is the number of rows that call looked at, counted on
+//      rows rather than on card asks, and a refusal decided by an earlier call still answers the call after it.
 //
 // The knobs are read once per process (both headers hold theirs as a pointer in a static -- the fatbin trap step1
 // design 5 and step3 design 10.8 record), so every scenario below runs in its own child, which sets its environment
@@ -914,6 +919,9 @@ static int no_table_is_nothing() {
     check(!l4bank::fill_card(47, 0, 0, buf.data(), f.a.seat(0), w), "and no row answers out of a bank");
     check(!l4bank::decided_bank(47, 0), "and nothing is decided");
     check(!l4bank::answers(47, 0, w), "and the pricing question is answered false by the second gate too");
+    check(!l4bank::pf_on(), "FNX_L4_PF_BANK=1 with no FNX_L4_CATALOG is closed as well, for the same reason");
+    check(!l4bank::fill_pf_row(47, 0, 0, buf.data(), f.a.seat(0), w), "and the streamed slot reads the file");
+    check(!l4bank::pf_decided_bank(47, 0), "... warming its pages exactly as it always did");
     const l4bank::Counts c = l4bank::counts();
     check(c.rows == 0 && c.banks == 0 && c.slices == 0 && c.gguf == 0 && c.no_entry == 0 && c.width == 0 &&
               c.open == 0,
@@ -1054,8 +1062,12 @@ static int pricing_asks_quietly() {
     const l4bank::Counts last = l4bank::counts();
     check(last.gguf == mid.gguf + 1, "and that is where the GGUF column moves (was " + std::to_string(mid.gguf) +
                                          ", now " + std::to_string(last.gguf) + ")");
-    check(last.width == mid.width && last.rows == mid.rows,
-          "while the walk's own judgement stays a memo: no extra width, no extra row");
+    check(last.width == mid.width + 1,
+          "and so is the reason that refused it: the walk rolled its own judgement back, and the fallback this call "
+          "actually made is this call's to report (was " + std::to_string(mid.width) + ", now " +
+              std::to_string(last.width) + " -- the other reading is what lost 126 restored rows their column in "
+              "run/20261223-134504)");
+    check(last.rows == mid.rows, "while a refusal gathers no row");
     return fails;
 }
 
@@ -1170,11 +1182,301 @@ static int slice_shape_rule() {
 }
 
 typedef int (*Scenario)();
+// ------------------------------------------------------------------ the prompt path's own road (Step 4c)
+//
+// FNX_L4_PF_BANK is a second door and not a second copy of the first one, and what it fills is a page-locked scratch
+// line rather than an arena row. What has to hold before a pass is allowed to read its streamed rows out of a bank:
+// the bytes are the file road's bytes at both widths and both cards; the door closes on its own knob and on a missing
+// catalog; an archive asset is closed on the batch route for the batch's own reason (tier_catalog.hpp:111-134), which
+// is the same answer the hot route gives; the two read-aheads keep their own gates over one memo; and the pass's line
+// is one line, printed once, that a Gate C can parse back.
+static std::string captured_stderr(void (*fn)(void*), void* ctx) {
+    const std::string path = scratch() + "/cap.txt";
+    std::fflush(stderr);
+    const int saved = dup(2);
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        if (saved >= 0) ::close(saved);
+        return std::string();
+    }
+    dup2(fd, 2);
+    fn(ctx);
+    std::fflush(stderr);
+    close(fd);
+    dup2(saved, 2);
+    ::close(saved);
+    std::string text, e;
+    if (!book::read_small(path, text, e)) return std::string();
+    return text;
+}
+
+struct SayCtx {
+    l4bank::Counts base;
+    const char* at;
+    bool gate = true;   // which door asked: the arena's fill, or the prompt's streamed slot
+};
+
+static void say_since_thunk(void* v) {
+    SayCtx* c = (SayCtx*) v;
+    l4bank::say_since(c->at, c->base, c->gate);
+}
+
+static int count_lines(const std::string& text, const std::string& at) {
+    int n = 0;
+    for (std::string::size_type at_pos = 0; (at_pos = text.find(at, at_pos)) != std::string::npos; at_pos += at.size())
+        ++n;
+    return n;
+}
+
+static int prefill_parity() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why) || !describe(f.b, why)) {
+        std::printf("FAIL: a fixture layer was refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!l4bank::pf_on()) {
+        std::printf("FAIL: FNX_L4_PF_BANK=1 with a catalog standing did not open the prompt door\n");
+        return fails + 1;
+    }
+    const l4bank::Counts base = l4bank::counts();
+
+    // a streamed slot is one card's slice: the same bytes the strided walk cuts, out of one pread and a gather
+    for (int e : f.rows47) {
+        for (int t = 0; t < 2; ++t) {
+            const std::size_t need = f.a.seat(t);
+            std::vector<char> by_bank(need, 0), by_file(need, 0);
+            std::string w;
+            if (!l4bank::fill_pf_row(f.a.layer, e, t, by_bank.data(), need, w)) {
+                std::printf("FAIL: layer 47 expert %d card %d did not answer a streamed slot out of its bank: %s\n", e, t,
+                            w.c_str());
+                ++fails;
+                continue;
+            }
+            expert_fill::RowGeo rg;
+            if (!gguf_geo(f.a, f.sa, t, rg) || !expert_fill::fill_row(rg, e, by_file.data())) {
+                std::printf("FAIL: layer 47 expert %d card %d did not answer the same slot out of the file\n", e, t);
+                ++fails;
+                continue;
+            }
+            check(by_bank == by_file,
+                  "layer 47 expert " + std::to_string(e) + " card " + std::to_string(t) +
+                      " lands the same bytes in a streamed slot from the bank and from the file");
+        }
+    }
+    // the narrower layer, whose row is a different width: the same seat rule, the same bytes
+    {
+        const std::size_t need = f.b.seat(1);
+        std::vector<char> by_bank(need, 0), by_file(need, 0);
+        std::string w;
+        if (!l4bank::fill_pf_row(f.b.layer, 5, 1, by_bank.data(), need, w)) {
+            std::printf("FAIL: layer 12 expert 5 card 1 did not answer a streamed slot out of its bank: %s\n", w.c_str());
+            ++fails;
+        } else {
+            expert_fill::RowGeo rg;
+            if (!gguf_geo(f.b, f.sb, 1, rg) || !expert_fill::fill_row(rg, 5, by_file.data())) {
+                std::printf("FAIL: layer 12 expert 5 card 1 did not answer the same slot out of the file\n");
+                ++fails;
+            } else
+                check(by_bank == by_file, "and a narrower layer's slot lands the same bytes either way");
+        }
+    }
+    // the batch's own sentence for a platter row: an hdd asset is closed here too, and says why in batch words
+    {
+        std::vector<char> buf(f.a.seat(0), 0);
+        std::string w;
+        check(!l4bank::fill_pf_row(47, 448, 0, buf.data(), f.a.seat(0), w),
+              "a prompt batch may not reach for the archive either, and reads no byte of it");
+        check(w.find("hdd") != std::string::npos, "the refusal names the platter");
+        check(w.find("prefill batch") != std::string::npos, "... and the route that refused it");
+    }
+
+    const l4bank::Counts c = l4bank::since(l4bank::snapshot(), base);
+    check(c.rows == 5 && c.slices == 9,
+          "five rows out of the banks and nine card slices gathered, and the count says " + std::to_string(c.rows) +
+              " / " + std::to_string(c.slices));
+    check(c.archive == 1 && c.width == 0 && c.name == 0 && c.crc == 0 && c.delta == 0 && c.open == 0 && c.gguf == 1,
+          "one refusal, in the column for the route that made it, and no other column moved");
+    check(l4bank::pf_decided_bank(f.a.layer, 0) && !l4bank::pf_decided_bank(47, 448),
+          "the slot's read-ahead believes a row a bank answered and leaves the platter one to warm");
+    check(!l4bank::pf_decided_bank(47, 511), "a row nobody asked about is not promised cold");
+
+    // the pass's own line: one line, and a Gate C can read its figures back
+    SayCtx ctx{base, "prefill"};
+    ctx.gate = l4bank::pf_on();   // the gate l2_pf's end_pass() hands over
+    const std::string text = captured_stderr(say_since_thunk, &ctx);
+    check(count_lines(text, "fnx: l4fill: prefill:") == 1,
+          "one l4fill: prefill: line for one pass, and the capture says " + std::to_string(count_lines(text, "fnx: l4fill: prefill:")));
+    long long r = -1, ms = -1, bk = -1, sl = -1;
+    double mib = -1.0;
+    check(std::sscanf(text.c_str(),
+                      "fnx: l4fill: prefill: %lld row(s) and %lf MiB gathered out of .bank128 in %lld ms (%lld bank "
+                      "file(s) opened, %lld slice(s)",
+                      &r, &mib, &ms, &bk, &sl) == 5 && r == c.rows && sl == c.slices && bk == c.banks && ms == c.pread_ms,
+          "and the line says this pass's own figures: " + text.substr(0, 220));
+    return fails;
+}
+
+// ------------------------------------------------------------------ two doors, and neither opens the other
+static int pf_two_doors() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    check(!l4bank::on(), "FNX_L4_BANK_FILL unset keeps the arena's door shut");
+    check(l4bank::pf_on(), "... and FNX_L4_PF_BANK opens only its own");
+    std::vector<char> buf(f.a.seat(0), 0);
+    std::string w;
+    check(!l4bank::fill_card(47, 0, 0, buf.data(), buf.size(), w), "a shut arena door asks nothing of a bank");
+    const l4bank::Counts& shut = l4bank::counts();
+    check(shut.rows == 0 && shut.slices == 0 && shut.banks == 0 && shut.gguf == 0 && shut.no_entry == 0,
+          "and it reads no table, opens no file, counts nothing and refuses nothing");
+    check(!l4bank::decided_bank(47, 0), "the arena's read-ahead is shut with it, so its pages warm as they always did");
+    check(l4bank::fill_pf_row(47, 0, 0, buf.data(), buf.size(), w), "the streamed slot asks for itself");
+    check(l4bank::counts().rows == 1 && l4bank::counts().slices == 1 && l4bank::counts().banks == 1,
+          "and that is the only thing the count moves");
+    check(!l4bank::decided_bank(47, 0) && l4bank::pf_decided_bank(47, 0),
+          "the two read-aheads keep their own gates over one shared memo, so one door's answer cannot cool the other");
+    // ... and the prompt path can report on its own. With FNX_L4_BANK_FILL unset the only door that asked is
+    // FNX_L4_PF_BANK's; a pass that read a bank and printed nothing is unauditable (run/20261223-134504 had no
+    // prefill line to read at all, because say_since() listened to the arena's knob).
+    SayCtx asked{l4bank::Counts{}, "prefill"};
+    asked.gate = l4bank::pf_on();
+    const std::string text = captured_stderr(say_since_thunk, &asked);
+    check(count_lines(text, "fnx: l4fill: prefill:") == 1,
+          "the slot's own door prints its line with the arena's door still shut: " + text.substr(0, 160));
+    long long rows = -1;
+    check(std::sscanf(text.c_str(), "fnx: l4fill: prefill: %lld row(s)", &rows) == 1 && rows == 1,
+          "and the line names the one row this pass asked for: " + text.substr(0, 200));
+    SayCtx quiet{l4bank::Counts{}, "promote"};
+    quiet.gate = l4bank::on();
+    check(captured_stderr(say_since_thunk, &quiet).find("l4fill") == std::string::npos,
+          "while the arena's door, which asked nothing at all, still says nothing");
+    return fails;
+}
+
+// ------------------------------------------------------------------ a shut prompt door is nothing at all
+static int pf_off_is_nothing() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    check(!l4bank::pf_on(), "FNX_L4_PF_BANK unset or 0 is a closed door, catalog or no catalog");
+    std::vector<char> buf(f.a.seat(0), 0);
+    std::string w;
+    check(!l4bank::fill_pf_row(47, 0, 0, buf.data(), buf.size(), w), "and the slot reads the file as it always did");
+    check(!l4bank::pf_decided_bank(47, 0), "... warming its pages as it always did");
+    const l4bank::Counts& c = l4bank::counts();
+    check(c.rows == 0 && c.bytes == 0 && c.slices == 0 && c.banks == 0 && c.gguf == 0 && c.no_entry == 0 && c.archive == 0 &&
+              c.width == 0 && c.name == 0 && c.open == 0 && c.delta == 0 && c.crc == 0,
+          "twelve columns, all of them still zero");
+    SayCtx ctx{l4bank::Counts{}, "prefill"};
+    ctx.gate = l4bank::pf_on();   // closed: end_pass() hands over a false gate and the ledger stays silent
+    const std::string text = captured_stderr(say_since_thunk, &ctx);
+    check(text.find("l4fill") == std::string::npos, "and not one word printed: " + text.substr(0, 120));
+    return fails;
+}
+
+// ------------------------------------------------------------------ every call's columns add up
+//
+// run/20261223-134504 is the bug this pins down. A promote restored 2,934 rows and its own line named 85 + 2,708 + 14
+// + 1 of them: the GGUF column had been counting card slices (twice the rows), and a refusal was counted only by the
+// call that first made it, so the 126 rows an earlier boundary had already refused belonged to no column at all. Both
+// halves are fixed in fill_into(), and a row's two cards are asked back to back -- the same adjacency the one scratch
+// line already assumes -- so a row is one row.
+static int reasons_answer_twice() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    Geom h = geom47();
+    h.layer = 16;
+    if (!describe(h, why)) {
+        std::printf("FAIL: layer 16 refused layer 47's geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    // five rows, each asked for both cards back to back: two the bank answers, one the ledger leaves to the original,
+    // one cut at another width, one asleep on the platter
+    const int rows[5][2] = {{47, 0}, {47, 1}, {47, 4}, {16, 96}, {47, 448}};
+    auto batch = [&]() {
+        for (const int (&r)[2] : rows) {
+            std::vector<char> b0(f.a.seat(0), 0), b1(f.a.seat(0), 0);
+            std::string w;
+            l4bank::fill_card(r[0], r[1], 0, b0.data(), b0.size(), w);
+            l4bank::fill_card(r[0], r[1], 1, b1.data(), b1.size(), w);
+        }
+    };
+    const l4bank::Counts zero = l4bank::counts();
+    batch();
+    const l4bank::Counts one = l4bank::since(l4bank::snapshot(), zero);
+    check(one.rows == 2 && one.slices == 4,
+          "two rows out of the banks, four card slices: the line says " + std::to_string(one.rows) + " / " +
+              std::to_string(one.slices));
+    check(one.gguf == 3,
+          "three rows went to the model's mapping, counted as rows and not as the two cards of each (" +
+              std::to_string(one.gguf) + ")");
+    check(one.no_entry == 1 && one.width == 1 && one.archive == 1 && one.name == 0 && one.crc == 0 && one.open == 0 &&
+              one.delta == 0,
+          "each refusal in the column that names it");
+    const long long refused_one = one.no_entry + one.width + one.archive + one.name + one.crc + one.open + one.delta;
+    check(one.rows + one.gguf == 5 && refused_one == one.gguf,
+          "rows + the reason columns is the five rows this call looked at: " + std::to_string(one.rows) + " + " +
+              std::to_string(one.gguf) + ", reasons " + std::to_string(refused_one));
+
+    // the second call, which is what a promote is: all three refusals are memos now, and this call still has to say
+    // what it fell back on and why
+    const l4bank::Counts before2 = l4bank::snapshot();
+    batch();
+    const l4bank::Counts two = l4bank::since(l4bank::snapshot(), before2);
+    check(two.rows == 2 && two.slices == 4, "the second call reads its rows again, and its line says so");
+    check(two.gguf == 3,
+          "a row an earlier call refused is still a row this call handed to the model's mapping (" +
+              std::to_string(two.gguf) + ")");
+    check(two.no_entry == 1 && two.width == 1 && two.archive == 1,
+          "and this call can name why: the reason rides with the decision, which is what 126 restored rows could not");
+    const long long refused_two = two.no_entry + two.width + two.archive + two.name + two.crc + two.open + two.delta;
+    check(two.rows + two.gguf == 5 && refused_two == two.gguf,
+          "the identity closes in the second call too: " + std::to_string(two.rows) + " + " +
+              std::to_string(two.gguf) + ", reasons " + std::to_string(refused_two));
+    return fails;
+}
+
 struct Case {
     const char* name;
     Scenario fn;
-    const char* fill;      // FNX_L4_BANK_FILL
+    const char* fill;   // FNX_L4_BANK_FILL
     const char* catalog;   // FNX_L4_CATALOG
+    const char* pf = "";   // FNX_L4_PF_BANK (Step 4c)
 };
 
 static int run_case(const Case& cse) {
@@ -1193,6 +1495,10 @@ static int run_case(const Case& cse) {
             setenv("FNX_L4_CATALOG", cse.catalog, 1);
         else
             unsetenv("FNX_L4_CATALOG");
+        if (cse.pf && *cse.pf)
+            setenv("FNX_L4_PF_BANK", cse.pf, 1);
+        else
+            unsetenv("FNX_L4_PF_BANK");
         const int rc = cse.fn();
         std::fflush(stdout);
         _exit(rc > 255 ? 255 : rc);
@@ -1218,13 +1524,17 @@ int main() {
     const std::string cat = f.manifest;
     const Case cases[] = {
         {"off_is_nothing", off_is_nothing, "", cat.c_str()},
-        {"no_table_is_nothing", no_table_is_nothing, "1", ""},
+        {"no_table_is_nothing", no_table_is_nothing, "1", "", "1"},
         {"road_parity", road_parity, "1", cat.c_str()},
         {"refusals", refusals, "1", cat.c_str()},
         {"geometry_refusals", geometry_refusals, "1", cat.c_str()},
         {"pricing_asks_quietly", pricing_asks_quietly, "1", cat.c_str()},
         {"promote_says_its_own_line", promote_says_its_own_line, "1", cat.c_str()},
         {"slice_shape_rule", slice_shape_rule, "", ""},
+        {"reasons_answer_twice", reasons_answer_twice, "1", cat.c_str(), "1"},
+        {"prefill_parity", prefill_parity, "1", cat.c_str(), "1"},
+        {"pf_two_doors", pf_two_doors, "", cat.c_str(), "1"},
+        {"pf_off_is_nothing", pf_off_is_nothing, "", cat.c_str(), ""},
     };
     for (const Case& cse : cases) bad += run_case(cse);
 

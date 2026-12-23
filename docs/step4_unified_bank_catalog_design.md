@@ -663,3 +663,148 @@ Step 4a 系と `det_sanity` は全通過）。残った 5 件（`s4b_bank_rows` 
 
 **実機の次の一手**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4b`。
 `l4fill: promote:` 行数 0 / `experts` 欠落 / `demote_all` 不一致は、いずれも**別々の文言**で FAIL になる。
+
+## 11. Step 4b 実測 `run/20261223-134504` — 126 行の正体と Run 10 の台帳分離
+
+Gate C（`--step4b`）は **`PASS 58 / WARN 5 / FAIL 1`**（`47/47 active`・`Xid 0`・`8010 /health=200`・出荷 MD5
+`7eb606540e4b51cf0e62c7dc9229582f` 無傷）。`s4b_probe_{off2,offall,on2,onall}`・Step 4a 系は全通過。
+
+### 11.1 エンジン本線は実充填を完走している（`s4bon/strata-tp.log:157-162`）
+
+| probe | 降格 | `.bank128` 側 | GGUF 側 | 拒否 |
+|---|---|---|---|---|
+| A（2 枚） | 127 行 | **1 行 / 2.54 MiB / 2 slice / 17 ms / 1 file** | 252 slice（126 行 × 2 card） | 0 |
+| B（全 47 枚） | 2,934 行 | **85 行 / 215.82 MiB / 170 slice / 1,488 ms / 計 9 file** | 5,698 slice | `archive 14` / `width 1` |
+
+スライス合計は `170 + 5,698 = 5,868 = 2,934 × 2` で完全一致。promote（`mode=restore`）は 741〜911 ms で完走。
+
+### 11.2 唯一の FAIL は fail-closed の正常発火（`s4b_bank_rows` = `archive=14 width=1`）
+
+Run 10a / 10b が Step 4a 用の**トラップ台帳**（層 47 の銀行 1 枚を `${ZB128_HDD}/gatec-l4a/` へ写し `tier_hint=hdd`
+へ封り直したもの ＋ 別モデル `l5sample` の `row 0..3`）を使いまわしていたため、L5 拒否と幅不一致が正しく発火した。
+4a の L5 検証にはあの台帳が必要で、4b の実充填には不要。**役割で分ける**のが解。
+
+- `logs/tmp/gatec_step1/make_l4a_assets.py` に **`plans/l4a/l4a_clean.manifest`** を追加（platter 書き込みの**前**の
+  `anchored` をスナップショット → 11 枚すべて NVMe・`row_base 24064`・archive 行なし・`l5sample` なし）。
+- `run_gatec_step1.sh` の Run 10a / 10b・Run 11a / 11b は `$L4CAT_CLEAN`、Run 9b は `$L4CAT`（トラップ）のまま。
+  クリーン台帳では帰化拒否 **0 席**が期待値（`S4B_VETO=0`）。`rec l4a_clean` を追加。
+- `L4FILL_MIN_ROWS`（`GATEC_S4B_BANK_ROWS`）を `1 → 50` へ。層 47 の arena 席は 2,934 行中 **約 99 行**
+  （run/20261223-134504 の `85 + 14 + 1` がその全量）なので、50 行下限は「層 47 を跨いでいない demote」を FAIL にする。
+
+### 11.3 行数カウンタ 126 行の行方不明 — 2 つの数え方ズレ（`l4_bank.hpp`）
+
+`85（rows） + 2,708（no_entry） + 14（archive） + 1（width） = 2,808` で 2,934 に 126 足りない。真因は 2 件、**どちらも会計ではなく数え方**。
+
+1. **`gguf` 列が card slice 数だった。** `5,698 = 2,849 行 × 2 card`。`Counts` のコメント（`l4_bank.hpp:134`）は
+   rows を says していた。rows 列（85）と gguf 列（slice）を足していたので、单位が混ざっていた。
+2. **拒否理由は「初めて拒否を決めた call」しかカウンタを動かさなかった。** 行の判定は per-row memo
+   （`detail::Ent::state = 2`）に永久に残り、memo hit の行は理由列を動かさずに `gguf` だけ加算した。
+   126 行 = 先行する call（demote の pricing walk / 前回の `refill:` 境界）が既に拒否を決めていた行。
+
+**根治**（`engine/src/split/src/l4_bank.hpp`）:
+
+- 拒否列名を決定の瞬間に保存する: `enum WhyNone..WhyCrc` と `bump()`（`:146-161`）、`Ent::why`（`:173`）。
+  memo hit でも `if (count) bump(s.c, e.why)`（`decide()` は `:517`）で計上するので、**拒否した行は必ず理由列に入る**。
+- 同一行の 2 枚（card 0/1）は 1 行として数える: `State::last_asked`（`:192`）と `fill_into()` の
+  `fresh = (s.last_asked != g)`（`:710-718`）。同一行の 2 card は連続して聞かれる
+  （`l2_banks.cu:1016` の `refill_card` ループ → `:996`、`l2_offload.cu:4443-4456`、`l2_pf.cu:2090` の piece 順）ことが前提。
+- `gguf` は rows 基準（1 行 1 回）。`slices` が 2 倍の値として残るので gather 量は失わない。
+- 公開道路を 2 本に分離: `fill_card()` = `fill_into(..., RouteDecodeHot, on())`（`:766`）、
+  `fill_pf_row()` = `fill_into(..., RoutePrefillBatch, pf_on())`（`:775`）。
+
+**不変条件（テストで固定）**: 同一 call の印字について `rows + gguf == 見た行数`、`no_entry + archive + width +
+name + open + delta + crc == gguf`。例外は「誰にも describe されていない層」の行だけ（理由列なし・by design）。
+
+### 11.4 回帰テスト（`engine/src/split/tools/l4_bank_fill_test.cpp`、12 scenario）
+
+- `reasons_answer_twice` — 5 行 × 2 card を 2 回聞く（promote 相当）。2 回目は memo hit なので
+  `rows 2 / slices 4 / gguf 3 / no_entry 1 / width 1 / archive 1` が**同じ値で再計上**され、
+  `rows + gguf == 5` と `reasons == gguf` を検査。
+- `pricing_asks_quietly` — walk が巻き戻した拒否は byte を落とした call が報告する（`last.width == mid.width + 1`）。
+- promote 系の既存ケース（`promote_says_its_own_line`）は say_since の集計印字を維持。
+
+---
+
+## 12. Step 4c as-built（`FNX_L4_PF_BANK` — Prefill の stream slot を `.bank128` から）
+
+### 12.1 第 3 の扉（既定 OFF・catalog 二重門）
+
+| 位置 | 実装 |
+|---|---|
+| `l4_bank.hpp:86` | `pf_knob()` — `static const char*` 規律（fatbin pull 増なし） |
+| `l4_bank.hpp:91` | `pf_on()` — `FNX_L4_PF_BANK=1/true/yes` かつ `l4cat::armed()`。OFF は台帳を開かない |
+| `l2_pf.cu:2096` | slot 充填で `fill_pf_row(q, expert, card, room, len, why)` を先に聞く。false なら従来どおり `expert_fill::fill_row()` |
+| `l2_pf.cu:2078` | prewarm の `touch_row()` は `pf_decided_bank()` が真の行で**呼びません**（ページキャッシュ汚染止め） |
+| `l2_pf.cu:200, :1534-1536` | pass 開始時に `s.pf_base = snapshot()` と `note_layer()` で層 geometry を準備 |
+| `l2_pf.cu:2437` | `end_pass()` が `say_since("prefill", s.pf_base, pf_on())` |
+
+`fill_pf_row()` は `fill_into(..., (unsigned char) tier::RoutePrefillBatch, pf_on())`（`l4_bank.hpp:775`）。
+拒否はすべて fail-closed で `GGUF` 列へ落ち、**答えの小ささで破損することは構造上ない**。
+
+- **L5（HDD）絶対拒否**: `route_allows()` は `TierHdd` を `RouteDecodeHot` と `RoutePrefillBatch` の**両方**で拒否
+  （`tier_catalog.hpp:106-134`）。だから read-ahead の memo は 1 本で足りる（`memo_answers()` `:649`）。
+  ただし**門自体は 2 つ**別々に立てる: `decided_bank() = on() && memo_answers()`（`:661`）と
+  `pf_decided_bank() = pf_on() && memo_answers()`（`:669`）。片方の扉がもう片方の page-cache 戦略を冷やさない。
+- `bytes` / `dtype` / `quant` / `crc` / delta tag 不一致 → 拒否列へ計上して GGUF（`l4_bank.hpp` の `decide()`）。
+- **メモリ・スレッド・ストリーム**: 宛先は slot 充填が既に使っている page-locked line（`zb_room()` →
+  `l2_pf.cu:2088-2097`）。新規 pinned 0・mlock 増 0・`cudaStreamCreate` 0・event 0。wide scratch は 1 行ぶん
+  （`State::wide` / `held`、`l4_bank.hpp:190-191`）を再利用し、Reader は 1 bank file = 1 個の lazy open 固定プール
+  （`:487-508`、`engine.cu:1863-1874` 準拠）。CUDA Graph は非接触。
+
+### 12.2 印字の門を呼び出し側へ渡した（`say_since` の第三引数）
+
+`say_since(at, base)` は従来 `on()`（arena の扉）で無音に戻っていた。`FNX_L4_BANK_FILL` 未指定・
+`FNX_L4_PF_BANK=1` の Run では **bank から読んだのに 1 行も印字されない** = 監査不能になる。
+
+```
+l4_bank.hpp:476   inline void say_since(const char* at, const Counts& base, bool asked = on())
+l2_pf.cu:2437     say_since("prefill", s.pf_base, pf_on())   // prompt は自分の門で言う
+l2_banks.cu:2305  say_since("promote", l4_base)              // 既定 = on() のまま（挙動不変）
+l2_banks.cu:1023 / l2_offload.cu:4505  say_if_moved(...)     // on() のまま
+```
+
+`l4fill: prefill:` は pass ごとに 1 行（0 streamed の pass も 0 行ぶんとして出す）。12 字段は 4b と同一
+（`rows pread_ms banks slices gguf no_entry archive width name open delta crc` + `%.2f MiB`）。
+
+### 12.3 fold（Step 3 方式 C）との境界
+
+fold は**差分を足して**重みを作る経路（`FNX_PF_DELTA_FOLD`）、bank は**同じ行の原本を 1 発 pread で読む**経路。
+fold 対象行が bank でも答えられる場合、slot に入る値は bank の原本 gather → fold の addend 加算という
+順で決まり、4c はその順序を変えない（fold の解は不変）。`travels`（転送 MiB）自体は減らない ——
+4c は **I/O 形状の改善**（strided walk → 1 発 pread、page cache 非汚染）で、削減量の改善は Step 3 の fold が担う。
+
+### 12.4 期待値（実機 Run 11 の前に）
+
+1,100 token 級 prompt の streamed 行は過去実測 **10,310 行**（`run/20261222-074007/s3bon:132-134`）。そのうち
+層 47 の非 arena 席（2,934 席配置の arena から外れた分）は **概算 400 行 / 約 1.0 GiB**。層 47 の 1 行は
+**2.54 MiB**（11 bank 枚・`row_base 24064`）。だから Run 11b の `l4fill: prefill:` は
+
+- `rows > 0`（期待 ≥ 1、`GATEC_S4C_BANK_ROWS`。実測は数百行を期待）
+- `archive / width / names / open / delta / crc == 0`（クリーン台帳なので 0 が正常）
+- `rows + gguf == その pass の streamed 行数`、`reasons == gguf`
+
+### 12.5 Gate A / B / ランナー（GPU 非接触）
+
+| 項目 | 結果 | 記録 |
+|---|---|---|
+| Gate A（C++ 44 本） | `cpp_tests=44 pass=43 fail=1 build_diag_total=0`（fail は GPU 要りの `card_check_test`） | `logs/tmp/s4d_gateA_cpp.txt` / `logs/tmp/s4d_tests/results.txt` |
+| Gate A（Python 9 suite） | `suites_failed=0` / `tests_ran=302` | `logs/tmp/s4d_gateA_py.txt` |
+| Gate B（増分ビルド） | `build_rc=0` / `build_warning_lines=0` / `new_only_warn=0` / `build_error_lines=0` | `logs/tmp/s4d_gateB.txt` |
+| Gate B（resource usage） | 基準 `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）に対し `res_lines=7533`・**`raw_diff_lines=0`**・変更/削除 0・追加 0（**新規カーネル 0**） | `logs/tmp/s4d_res.txt` / `s4d_res_diff.txt` |
+| ELF 構成 | `sm_75 34 / sm_120 35 / sm_120a 1`（不変） | `logs/tmp/s4d_gateB.txt` |
+| 新ビルド MD5 | `da91c38c7d46ff8d0da0811960c331c2`（`build_sm75/src/split/strata-split-2`） | 同上 |
+| 出荷バイナリ | `7eb606540e4b51cf0e62c7dc9229582f`（本番稼働のまま） | 同上 |
+| `--step4a --dry-run` | `PASS 19 / WARN 1 / FAIL 0` | `logs/s4d_dry_step4a.log` |
+| `--step4b --dry-run` | `PASS 20 / WARN 0 / FAIL 0` | `logs/s4d_dry_step4b.log` |
+| `--step4c --dry-run` | `PASS 20 / WARN 0 / FAIL 0`（Run 11a / 11b 予定表示・`l4a_clean` 表示込み） | `logs/s4d_dry_step4c.log` |
+| mock ハーネス | `MOCK: PASS（53 関数を実呼び / 未定義変数 0 件 / 判定向き 188 件すべて一致）` | `logs/s4d_mock.log` |
+
+新規 mock 判定: `clean_promote_{lines_two,fields_sum,mib_sum,rows_plus_gguf,reasons_eq_gguf,slices_are_double,engaged}` /
+`trap_promote_refusals`（FAIL）/ `trap_old_gguf_is_slices` / `trap_column_sum_short`（`2808`）/
+`s4b_bank_rows_thin`（既定下限 50 行で FAIL）/ `l4fill_min_rows_default` /
+`prefill_{lines_two,fields_sum,mib_sum,rows_plus_gguf,reasons_eq_gguf,rows_engaged,rows_not_promote}` /
+`prefill_refusal_crc`（FAIL）/ `prefill_rows_zero`（FAIL）/ `prefill_no_print`（FAIL）/
+`prefill_rows_loose`（WARN）/ `s4c_off_quiet_ok` / `s4c_off_quiet_bad`（FAIL）。
+
+**実機の次の一手**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4c`
+（Run 9a / 9b → Run 10a / 10b（クリーン台帳）→ Run 11a / 11b）。

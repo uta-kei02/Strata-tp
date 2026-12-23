@@ -78,6 +78,24 @@ inline bool on() {
     return v != 0 && l4cat::armed();   // the second gate: no table, no bank rows
 }
 
+// FNX_L4_PF_BANK=1 lets the prompt path's streamed rows come out of a cut bank too. It is a third door and not a
+// copy of the first: the arena fill keeps its own switch, and a run that turns only this on asks the banks for the
+// streamed slot and nothing else. Off is the default and the contract -- one test on a pointer, no ledger read, no
+// bank opened, no scratch grown, no word said -- and the second gate is the same one: with no FNX_L4_CATALOG there
+// is no table to ask.
+inline const char* pf_knob() {
+    static const char* p = std::getenv("FNX_L4_PF_BANK");
+    return p ? p : "";
+}
+
+inline bool pf_on() {
+    static const int v = (std::strcmp(pf_knob(), "1") == 0 || std::strcmp(pf_knob(), "true") == 0 ||
+                          std::strcmp(pf_knob(), "yes") == 0)
+                             ? 1
+                             : 0;
+    return v != 0 && l4cat::armed();
+}
+
 // One card's slice of one layer, in the same eight numbers l2_naturalize.hpp's CardGeo carries -- on purpose, so a
 // caller can hand the two headers the same description of the same layout and a desk test can compare their answers.
 struct CardSlice {
@@ -123,6 +141,28 @@ struct Counts {
     long long crc = 0;         // the payload disagrees with the value the cut sealed
 };
 
+// Which column a refusal belongs to. The name is kept next to the decision, because the call that decided a row is
+// usually not the call that has to report it: a promote restoring a row some earlier boundary refused still fell
+// back to the model's mapping, and its own line has to say so. run/20261223-134504 is the proof -- its second
+// promote printed 85 + 2708 + 14 + 1 of the 2,934 rows it restored, and the 126 missing ones were exactly the rows
+// an earlier call had already decided.
+enum : unsigned char {
+    WhyNone = 0, WhyNoEntry = 1, WhyArchive = 2, WhyWidth = 3, WhyName = 4, WhyOpen = 5, WhyDelta = 6, WhyCrc = 7
+};
+
+inline void bump(Counts& c, unsigned char why) {
+    switch (why) {
+        case WhyNoEntry: ++c.no_entry; break;
+        case WhyArchive: ++c.archive; break;
+        case WhyWidth: ++c.width; break;
+        case WhyName: ++c.name; break;
+        case WhyOpen: ++c.open; break;
+        case WhyDelta: ++c.delta; break;
+        case WhyCrc: ++c.crc; break;
+        default: break;   // WhyNone: a row the fill never got as far as refusing (see decide's undescribed layer)
+    }
+}
+
 namespace detail {
 
 struct Ent {
@@ -130,6 +170,7 @@ struct Ent {
     // decision is permanent, the same way naturalize remembers one: a mount an operator brings up mid-run is a
     // restart, and re-asking at every boundary would pay a stat and an open for an answer that cannot change.
     unsigned char state = 0;
+    unsigned char why = WhyNone;   // for state 2, the column that refusal belongs to
     int reader = -1;
     long long row_id = -1;
     std::size_t bytes = 0;
@@ -148,6 +189,7 @@ struct State {
     std::vector<Bank> banks;             // one lease per bank file, opened lazily
     std::vector<char> wide;              // one row of scratch: grown once, reused, never pinned, never mlock'd
     long long held = -1;                 // which absolute row that scratch currently holds
+    long long last_asked = -1;           // the row the last fill ask named: a row's cards are asked back to back
     Counts c;
     long long last_say_rows = -1, last_say_ms = 0;
     std::mutex mu;
@@ -426,10 +468,13 @@ inline void say_if_moved(const char* at) {
 // One line about one call: the same twelve columns, read as the difference between the ledger the caller took before
 // the batch and the ledger it stands at now. Not rate limited, because a batch is one event and its number is the
 // whole batch -- which is what a Gate C line has to be able to read ("this promote answered N rows out of a bank,
-// the rest out of the model's mapping, refused these for these reasons"). Still silent with FNX_L4_BANK_FILL off,
-// and it leaves the limiter's witness where this call actually stands, so the boundary line does not repeat it.
-inline void say_since(const char* at, const Counts& base) {
-    if (!on()) return;   // off: this call never asked the banks anything, so it has nothing to say
+// the rest out of the model's mapping, refused these for these reasons"). The caller hands over the door that asked,
+// because there are two of them now: the arena's fill answers to FNX_L4_BANK_FILL and the prompt's streamed slot to
+// FNX_L4_PF_BANK, and a run that opens only the second one still has to be able to say what its passes read
+// (defaulting to the arena's door keeps promote, refill and idle fill speaking exactly when they always did). It
+// leaves the limiter's witness where this call actually stands, so the boundary line does not repeat it.
+inline void say_since(const char* at, const Counts& base, bool asked = on()) {
+    if (!asked) return;   // a door that never asked the banks has nothing to report
     std::lock_guard<std::mutex> lk(detail::st().mu);
     detail::State& s = detail::st();
     say_fields(at, since(s.c, base));
@@ -454,8 +499,7 @@ inline book::Reader* bank_open(const std::string& path, std::string& why) {
     b.rd.reset(new book::Reader());
     if (!b.rd->open(path, why)) {
         b.rd.reset();
-        s.banks.push_back(std::move(b));
-        ++s.c.open;
+        s.banks.push_back(std::move(b));   // the row that asked counts this: a file that will not open refuses rows
         return nullptr;
     }
     ++s.c.banks;
@@ -465,13 +509,24 @@ inline book::Reader* bank_open(const std::string& path, std::string& why) {
 
 // Decide one absolute row: the table, the gate, the open, the length and the names. Permanent either way, so a
 // boundary pays at most one decision per row for the rest of the run.
-inline const detail::Ent* decide(int layer, long long expert, std::string& why) {
+//
+// `route` is the request being served. It changes the sentence and not the answer: an nvme asset is allowed on both
+// the decode answer and the prompt batch, and an hdd one is refused on both (tier_catalog.hpp:111-134), so one memo
+// answers the arena and the streamed slot. `count` says whether this caller has to report the refusal: a row's two
+// cards are asked back to back, and a row is one row, so the caller marks the first ask of each row.
+inline const detail::Ent* decide(int layer, long long expert, std::string& why, unsigned char route, bool count) {
     detail::State& s = detail::st();
     if (layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return nullptr;
     const long long g = (long long) layer * NEXP + expert;
     if (s.rows.empty()) s.rows.assign((std::size_t) NL * NEXP, detail::Ent{});
     detail::Ent& e = s.rows[(std::size_t) g];
-    if (e.state) return e.state == 1 ? &e : nullptr;
+    if (e.state) {
+        if (e.state == 1) return &e;
+        // Refused before, by this call or by one that ran earlier. The fallback is this call's own -- the row still
+        // goes to the model's mapping here, for these bytes -- so the reason is kept with the decision.
+        if (count) bump(s.c, e.why);
+        return nullptr;
+    }
 
     // A layer nobody described is not a refusal and not a decision either: the tier asks about rows in whatever
     // order the profile names them, and a boundary that built no geometry for a layer has simply not looked at it.
@@ -479,7 +534,8 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why) 
     if (s.layers.empty() || !s.layer_asked[(std::size_t) layer]) return nullptr;
     if (!s.layers[(std::size_t) layer].ok) {
         e.state = 2;
-        ++s.c.width;
+        e.why = WhyWidth;
+        if (count) bump(s.c, WhyWidth);
         why = s.layers.empty() || (std::size_t) layer >= s.layer_why.size()
                   ? std::string("layer " + std::to_string(layer) + " was never described to the arena fill")
                   : s.layer_why[(std::size_t) layer];
@@ -490,7 +546,8 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why) 
     const l4cat::Ledger* Lp = detail::ledger_slot();
     if (!Lp || !Lp->opened()) {
         e.state = 2;
-        ++s.c.no_entry;
+        e.why = WhyNoEntry;
+        if (count) bump(s.c, WhyNoEntry);
         why = "no ledger was handed to the arena fill";
         return nullptr;
     }
@@ -498,42 +555,49 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why) 
     const l4cat::Answer* a = L.answer(g);
     if (!a || !a->bank || !a->present) {
         e.state = 2;
-        ++s.c.no_entry;
+        e.why = WhyNoEntry;
+        if (count) bump(s.c, WhyNoEntry);
         why = a && a->bank ? "the ledger's payload is not at the size it recorded"
                            : "the ledger leaves this row to the model's own file";
         return nullptr;
     }
     std::string gate;
-    if (!L.route_ok(g, (unsigned char) tier::RouteDecodeHot, false, gate)) {
+    if (!L.route_ok(g, route, false, gate)) {
         e.state = 2;
-        ++s.c.archive;
+        e.why = WhyArchive;
+        if (count) bump(s.c, WhyArchive);
         why = gate;
         return nullptr;
     }
     const tier::Asset* rec = L.asset_of(*a);
     if (!rec) {
         e.state = 2;
-        ++s.c.open;
+        e.why = WhyOpen;
+        if (count) bump(s.c, WhyOpen);
         why = "the table names an asset this catalog no longer holds";
         return nullptr;
     }
     std::string path, e2;
     if (!book::resolve_ref(rec->path_knob, path, e2)) {
         e.state = 2;
-        ++s.c.open;
+        e.why = WhyOpen;
+        if (count) bump(s.c, WhyOpen);
         why = path + ": " + e2;
         return nullptr;
     }
     book::Reader* rd = bank_open(path, e2);
     if (!rd) {
         e.state = 2;
+        e.why = WhyOpen;
+        if (count) bump(s.c, WhyOpen);
         why = path + ": " + e2;   // bank_open() counted this: one refusal counted once, whoever found it
         return nullptr;
     }
     const book::Idx& idx = rd->index();
     if (book::delta_tag(idx.tag)) {
         e.state = 2;
-        ++s.c.delta;
+        e.why = WhyDelta;
+        if (count) bump(s.c, WhyDelta);
         why = path + " holds " + std::string(book::tag_name(idx.tag)) +
               " bytes, which add onto a base: the arena fills whole rows";
         return nullptr;
@@ -547,13 +611,15 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why) 
     }
     if (!rr) {
         e.state = 2;
-        ++s.c.width;
+        e.why = WhyWidth;
+        if (count) bump(s.c, WhyWidth);
         why = path + " answers no row " + std::to_string(a->row_id);
         return nullptr;
     }
     if (rr->bytes != w.bytes) {
         e.state = 2;
-        ++s.c.width;
+        e.why = WhyWidth;
+        if (count) bump(s.c, WhyWidth);
         why = path + " row " + std::to_string(a->row_id) + " is " + std::to_string(rr->bytes) + " bytes and layer " +
               std::to_string(layer) + " is a row of " + std::to_string(w.bytes) + " at the FF width " +
               std::to_string(w.ffn) + ": a bank is read for the row it was cut for and not for one that looks close";
@@ -561,7 +627,8 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why) 
     }
     if (rr->dtype != w.gu_name || (!rr->quant.empty() && rr->quant != w.dn_name)) {
         e.state = 2;
-        ++s.c.name;
+        e.why = WhyName;
+        if (count) bump(s.c, WhyName);
         why = path + " row " + std::to_string(a->row_id) + " says " + rr->dtype +
               (rr->quant.empty() ? "" : (" / " + rr->quant)) + " and layer " + std::to_string(layer) + " is " +
               std::string(w.gu_name) + " and " + std::string(w.dn_name) + ": a bank whose payload ggml would name "
@@ -576,17 +643,31 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why) 
     return &e;
 }
 
-// The cached answer for one row, asked without opening anything. True only when an earlier decision already said the
-// bank answers it; a row nobody has decided about answers false, which is exactly what a read-ahead wants. The burst
-// that warms the page cache for a row asks this first, because warming a row a bank is going to answer spends page
-// cache on bytes nobody re-reads -- and page cache is the same RAM the model's own tables live in.
-inline bool decided_bank(int layer, long long expert) {
-    if (!on()) return false;
+// The memo, read without deciding anything: 1 means an earlier ask already found a bank that answers this row at
+// this model's width. Both gates read it the same way, so a caller that only wants to know whether it may leave a
+// row cold pays one lock and no stat.
+inline bool memo_answers(int layer, long long expert) {
     if (layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
     std::lock_guard<std::mutex> lk(detail::st().mu);
     detail::State& s = detail::st();
     if (s.rows.empty()) return false;
     return s.rows[(std::size_t) ((long long) layer * NEXP + expert)].state == 1;
+}
+
+// The cached answer for one row, asked without opening anything. True only when an earlier decision already said the
+// bank answers it; a row nobody has decided about answers false, which is exactly what a read-ahead wants. The burst
+// that warms the page cache for a row asks this first, because warming a row a bank is going to answer spends page
+// cache on bytes nobody re-reads -- and page cache is the same RAM the model's own tables live in.
+inline bool decided_bank(int layer, long long expert) {
+    return on() && memo_answers(layer, expert);
+}
+
+// The prompt path's "may I leave this row cold?", asked before the pages of a row are brought in. Warming a row a
+// bank is about to hand over spends the same RAM the model's own tables live in, and the answer is only trustworthy
+// once some ask has decided it -- an undecided row is warmed exactly as it was before Step 4c. Off with the knob, so
+// a run that never opens this door never claims a row cold.
+inline bool pf_decided_bank(int layer, long long expert) {
+    return pf_on() && memo_answers(layer, expert);
 }
 
 // The question the demote's pricing asks before it drops a row: would a cut bank answer this row, so the row can go
@@ -608,41 +689,52 @@ inline bool answers(int layer, long long expert, std::string& why) {
     std::lock_guard<std::mutex> lk(detail::st().mu);
     detail::State& s = detail::st();
     const Counts before = s.c;
-    const bool ok = decide(layer, expert, why) != nullptr;
+    const bool ok = decide(layer, expert, why, (unsigned char) tier::RouteDecodeHot, true) != nullptr;
     const long long opened = s.c.banks;
     s.c = before;
     s.c.banks = opened;
     return ok;
 }
 
-// Fill one card's slice of one row out of its bank: one pread of the row (shared by every card of it, so a two-card
-// run reads the row once) and the gather that cuts this card's slice out of it. False means "the GGUF answers this
-// row after all", and the caller's existing path is exactly what it was before this header existed.
-inline bool fill_card(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why) {
-    if (!on()) return false;   // off: no table read, no bank opened, no scratch grown, no word said
+// The body both roads share: one pread of the row (shared by every card of it, so a two-card run reads the row
+// once) and the gather that cuts this card's slice out of it. False means "the model's own mapping answers this row
+// after all", and the caller's existing path is exactly what it was before this header existed.
+//
+// Every column counts rows, not asks, and it counts them on the first ask of a row: a row's cards are asked back to
+// back, which is the same adjacency s.held already relies on to keep one scratch line for a whole run. A row the bank
+// refused is a row the model's mapping answered, so the GGUF column and the reason column move together and
+// `rows + the reason columns` is the number of rows one call looked at. run/20261223-134504 could not add up: its
+// GGUF column held card slices (twice the rows) and its reasons missed every row an earlier call had refused, so 126
+// of the 2,934 rows a promote restored belonged to no column at all. The one exception left is a row in a layer
+// nobody described -- decide() refuses to answer for that, counts nothing, and says why below.
+inline bool fill_into(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why,
+                      unsigned char route, bool gate) {
+    if (!gate) return false;   // off: no table read, no bank opened, no scratch grown, no word said
     if (!dst || card < 0 || card >= NCARD) return false;
     std::lock_guard<std::mutex> lk(detail::st().mu);
     detail::State& s = detail::st();
+    const long long g = (long long) layer * NEXP + expert;
+    const bool fresh = s.last_asked != g;   // the row's first ask: its second card follows right behind
+    s.last_asked = g;
     std::string w;
-    const detail::Ent* e = decide(layer, expert, w);
+    const detail::Ent* e = decide(layer, expert, w, route, fresh);
     if (!e) {
-        ++s.c.gguf;
+        if (fresh) ++s.c.gguf;   // rows that went to the model's mapping after all
         if (!w.empty()) why = w;
         return false;
     }
     const Wide& wd = s.layers[(size_t) layer];
     if (need < wd.seat[(size_t) card]) {
-        ++s.c.width;
+        if (fresh) { ++s.c.gguf; bump(s.c, WhyWidth); }
         why = "card " + std::to_string(card) + " was handed " + std::to_string(need) + " bytes for a slice of " +
               std::to_string(wd.seat[(size_t) card]);
         return false;
     }
     if (e->reader < 0 || (std::size_t) e->reader >= s.banks.size() || !s.banks[(size_t) e->reader].rd) {
-        ++s.c.open;
+        if (fresh) { ++s.c.gguf; bump(s.c, WhyOpen); }
         why = "the bank this row was decided on is no longer open";
         return false;
     }
-    const long long g = (long long) layer * NEXP + expert;
     if (s.held != g) {
         if (s.wide.size() < wd.bytes) s.wide.resize(wd.bytes);
         std::string err;
@@ -651,12 +743,12 @@ inline bool fill_card(int layer, long long expert, int card, char* dst, std::siz
         const bool ok = s.banks[(size_t) e->reader].rd->read_row(e->row_id, s.wide.data(), wd.bytes, got, err);
         s.c.pread_ms += detail::now_ms() - t0;
         if (!ok) {
-            ++s.c.crc;
+            if (fresh) { ++s.c.gguf; bump(s.c, WhyCrc); }
             why = err;
             return false;
         }
         if (got != wd.bytes) {
-            ++s.c.crc;
+            if (fresh) { ++s.c.gguf; bump(s.c, WhyCrc); }
             why = "the bank answered " + std::to_string(got) + " bytes of a row of " + std::to_string(wd.bytes);
             return false;
         }
@@ -667,6 +759,20 @@ inline bool fill_card(int layer, long long expert, int card, char* dst, std::siz
     s.c.slices += 1;
     s.c.bytes += wd.seat[(size_t) card];
     return true;
+}
+
+// The arena's own road (Step 4b): a row demoted out of the arena comes back on the decode answer's route.
+inline bool fill_card(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why) {
+    return fill_into(layer, expert, card, dst, need, why, (unsigned char) tier::RouteDecodeHot, on());
+}
+
+// The prompt path's road (Step 4c): a streamed row comes into the page-locked line the pass is filling, on the
+// batch's own route. FNX_L4_PF_BANK off returns on its first line, so the cold pool's geometry cuts that row out of
+// the model's mapping exactly as it did before this call existed -- same bytes, same strided walk, same page cache.
+// Whether the ask is worth making at all is the caller's test (src/l2_pf.cu:1990), and the two roads hand over the
+// same bytes: tools/l4_bank_fill_test.cpp compares them row for row at the arena's width and the slot's.
+inline bool fill_pf_row(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why) {
+    return fill_into(layer, expert, card, dst, need, why, (unsigned char) tier::RoutePrefillBatch, pf_on());
 }
 
 // A desk run's reset, so one binary can answer the same questions twice without remembering the last one's mount.
@@ -680,6 +786,7 @@ inline void reset_for_test() {
     s.banks.clear();
     s.wide.clear();
     s.held = -1;
+    s.last_asked = -1;
     s.c = Counts{};
     s.last_say_rows = -1;
     s.last_say_ms = 0;
