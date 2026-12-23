@@ -1452,6 +1452,130 @@ static int arm_off_keeps_the_table_to_itself() {
     return fails;
 }
 
+// ------------------------------------------------------------------ a streamed piece names its card
+//
+// plan() builds one layer's streamed copies as aggregates of its own Piece record (src/l2_pf.cu:60-72 and
+// :1899-1925), and for a zero boot the piece is {nullptr, dst, gs + ds, expert, &cp->geo, t}. The build that first
+// ran run/20261223-160836 stopped after the fifth member, so every geo piece carried card == -1; fill_into() answered
+// that with a bare false -- no column, no sentence -- and the pass printed "l4fill: prefill: 0 row(s) ... refused no
+// entry 0" across 49,016 streamed rows with FNX_L4_BANK_FILL unset, FNX_L4_PF_BANK=1, FNX_ZERO_BOOT=1 and a ledger
+// that named 512 of them. The record below is that caller at the same arity, in the same door combination, and what
+// it gets now is the two answers the contract says: the bank's own bytes when the piece names a card, and a refusal
+// the pass can count and name when it does not.
+static int pf_piece_names_its_card() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    check(!l4bank::on() && l4bank::pf_on(), "the arena's door shut and the prompt's door open is Run 11b's combination");
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+
+    // the caller's record, member for member with src/l2_pf.cu:60-72: leave the last one out and it stays at -1
+    struct SlotPiece {
+        const char* src;
+        char* dst;
+        std::size_t len;
+        int expert = -1;
+        const expert_fill::RowGeo* geo = nullptr;
+        int card = -1;
+    };
+
+    const l4bank::Counts base = l4bank::counts();
+
+    // 1. the shape of the bug, and the loudness it owes it
+    expert_fill::RowGeo lost_geo;
+    if (!gguf_geo(f.a, f.sa, 0, lost_geo)) {
+        std::printf("FAIL: layer 47 card 0 refused its own file geometry\n");
+        return fails + 1;
+    }
+    std::vector<char> lost(f.a.seat(0), 0);
+    SlotPiece forgotten{nullptr, lost.data(), f.a.seat(0), f.rows47[1], &lost_geo};
+    check(forgotten.card == -1, "an aggregate that stops before the card leaves it at -1, exactly as plan() did");
+    std::string w;
+    const l4bank::Counts before_lost = l4bank::counts();
+    check(!l4bank::fill_pf_row(f.a.layer, forgotten.expert, forgotten.card, forgotten.dst, forgotten.len, w),
+          "and the header refuses such a piece instead of answering it by accident");
+    const l4bank::Counts after_lost = l4bank::counts();
+    check(after_lost.gguf == before_lost.gguf + 1 && after_lost.width == before_lost.width + 1 &&
+              after_lost.rows == before_lost.rows && after_lost.slices == before_lost.slices,
+          "counted once, in the GGUF column and in the width column: gguf +" +
+              std::to_string(after_lost.gguf - before_lost.gguf) + ", width +" +
+              std::to_string(after_lost.width - before_lost.width));
+    check(w.find("card -1") != std::string::npos && w.find(std::to_string(fnx::NCARD)) != std::string::npos,
+          "and the sentence names the card it could not place: " + w);
+    check(!l4bank::fill_pf_row(f.a.layer, forgotten.expert, forgotten.card, forgotten.dst, forgotten.len, w),
+          "asked again for that row's second card, still refused");
+    check(l4bank::counts().gguf == after_lost.gguf && l4bank::counts().width == after_lost.width,
+          "and still one row counted, because a row is one row and not two asks");
+    check(!l4bank::pf_decided_bank(f.a.layer, f.rows47[1]), "... and an unplaceable ask promises nothing about the row");
+
+    // 2. the same piece with its card: the bank answers, and the bytes are the file's own
+    for (int t = 0; t < fnx::NCARD; ++t) {
+        expert_fill::RowGeo rg;
+        if (!gguf_geo(f.a, f.sa, t, rg)) {
+            std::printf("FAIL: layer 47 card %d refused its own file geometry\n", t);
+            ++fails;
+            continue;
+        }
+        std::vector<char> by_bank(f.a.seat(t), 0), by_file(f.a.seat(t), 0);
+        SlotPiece named{nullptr, by_bank.data(), f.a.seat(t), f.rows47[0], &rg, t};
+        if (!l4bank::fill_pf_row(f.a.layer, named.expert, named.card, named.dst, named.len, w)) {
+            std::printf("FAIL: layer 47 expert %d card %d did not answer a streamed slot once the piece named it: %s\n",
+                        f.rows47[0], t, w.c_str());
+            ++fails;
+            continue;
+        }
+        if (!expert_fill::fill_row(rg, f.rows47[0], by_file.data())) {
+            std::printf("FAIL: layer 47 expert %d card %d did not answer the same slot out of the file\n", f.rows47[0], t);
+            ++fails;
+            continue;
+        }
+        check(by_bank == by_file,
+              "layer 47 expert " + std::to_string(f.rows47[0]) + " card " + std::to_string(t) +
+                  " lands the same bytes from the bank as from the strided walk");
+    }
+
+    // 3. the row the ledger leaves to the model: no entry, and that is the GGUF column talking
+    std::vector<char> original(f.a.seat(0), 0);
+    check(!l4bank::fill_pf_row(f.a.layer, 4, 0, original.data(), original.size(), w),
+          "the row the ledger leaves to the model's own file answers from the file, counted");
+
+    const l4bank::Counts c = l4bank::since(l4bank::snapshot(), base);
+    const long long refused = c.no_entry + c.width + c.archive + c.name + c.crc + c.open + c.delta;
+    check(c.rows > 0 && c.gguf > 0 && c.no_entry > 0,
+          "this combination really fills the three columns a Gate C reads: rows " + std::to_string(c.rows) + ", gguf " +
+              std::to_string(c.gguf) + ", no_entry " + std::to_string(c.no_entry));
+    check(refused == c.gguf,
+          "and every row the model's mapping answered names its reason: reasons " + std::to_string(refused) +
+              " vs gguf " + std::to_string(c.gguf));
+    check(c.rows + c.gguf == 3 && c.slices == fnx::NCARD,
+          "three rows looked at (one unplaceable, one answered, one left to the model) and one bank row gathered once "
+          "per card: rows " + std::to_string(c.rows) + " + gguf " + std::to_string(c.gguf) + ", slices " +
+              std::to_string(c.slices));
+
+    SayCtx ctx{base, "prefill"};
+    ctx.gate = l4bank::pf_on();   // end_pass() hands over this path's own door
+    const std::string text = captured_stderr(say_since_thunk, &ctx);
+    long long r = -1, ms = -1, bk = -1, sl = -1;
+    double mib = -1.0;
+    check(std::sscanf(text.c_str(),
+                      "fnx: l4fill: prefill: %lld row(s) and %lf MiB gathered out of .bank128 in %lld ms (%lld bank "
+                      "file(s) opened, %lld slice(s)",
+                      &r, &mib, &ms, &bk, &sl) == 5 && r == c.rows && sl == c.slices && bk == c.banks && ms == c.pread_ms,
+          "and the pass's line carries these figures: " + text.substr(0, 220));
+    check(text.find("GGUF answered 2, refused no entry 1, archive 0, width 1, names 0, open 0, delta 0, crc 0") !=
+              std::string::npos,
+          "... in the one format the runner parses back: " + text.substr(0, 320));
+    return fails;
+}
+
 // ------------------------------------------------------------------ every call's columns add up
 //
 // run/20261223-134504 is the bug this pins down. A promote restored 2,934 rows and its own line named 85 + 2,708 + 14
@@ -1588,6 +1712,7 @@ int main() {
         {"prefill_parity", prefill_parity, "1", cat.c_str(), "1"},
         {"pf_two_doors", pf_two_doors, "", cat.c_str(), "1"},
         {"pf_off_is_nothing", pf_off_is_nothing, "", cat.c_str(), ""},
+        {"pf_piece_names_its_card", pf_piece_names_its_card, "", cat.c_str(), "1"},
         {"arm_one_door", arm_takes_the_table_for_one_door, "", cat.c_str(), "1"},
         {"arm_off_is_nothing", arm_off_keeps_the_table_to_itself, "", cat.c_str(), ""},
     };

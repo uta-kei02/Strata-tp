@@ -923,3 +923,119 @@ majflt 非爆増（`docs/step1_unified_128m_bank_design.md:390`）が確定済�
 
 **実機の次の一手**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4c`
 （Run 9a / 9b → Run 10a / 10b（クリーン台帳）→ Run 11a / 11b（ゼロブート + `FNX_PF_TIMING=1`））。
+
+## 14. Step 4c 実測 `run/20261223-160836` — 49,016 行が `0 row(s)` だった真因（`Piece` の `card`）
+
+`--step4c` は **`PASS 69 / WARN 11 / FAIL 2`**（`s4c_bank_rows` / `s4c_pf_account`）。Step 4a / Step 4b は継続
+完全 PASS で、`s4c_prompt_ms` は OFF `19,672.6 ms → ON 19,414.8 ms`、生成 1 バイト一致、`44/44 active`・
+`Xid 0`・`8010 /health=200`・出荷 MD5 `7eb606540e4b51cf0e62c7dc9229582f` 無傷。
+
+### 14.1 実ログが示していたこと（エンジン側は走っていた）
+
+| 実ログ（`s4pon/strata-tp.log`） | 実測 |
+|---|---|
+| `:114` | `l4cat: load: 1 ledger(s) and 12 asset(s) read, 512 of 24576 rows answer from a cut bank`（台帳は積めている） |
+| `:130` / `:167` / `:188` | pass 1 `24576 streamed 49987 MiB` / pass 2 `24440 streamed 49710 MiB` / pass 3 `24312 streamed 49452 MiB` |
+| `:155-156` ほか | `l2pf: slot rows prewarmed from the file 9337.1 ms in 48 call(s), 48.55 GiB` / `l2pf: slot rows cut and copied 5805.7 ms in 48 call(s), 48.55 GiB` |
+| `:139` / `:173` / `:194` | `l4fill: prefill: 0 row(s) and 0.00 MiB … GGUF answered 0, refused no entry 0, archive 0, width 0, names 0, open 0, delta 0, crc 0`（3 回とも 12 列すべて 0） |
+
+prewarm と cut & copy が 48 層ぶん走っている = `pc.geo` 片は実在し、`l2_pf.cu:2109` の `fill_pf_row()` は
+pass ごとに数万回呼ばれていた。なのに 12 列が全部 0 だったのは、**呼び出しが `l4_bank.hpp` の 2 行目で
+カウンタに触れず戻っていた**ため。
+
+### 14.2 真因 — geo 片が `card` を載せておらず、受け手は無言で断っていた
+
+- 片の構築は `l2_pf.cu:1890-1931`。カード `t`（`for (int t = 0; t < NCARD; ++t)`）ごとに
+  `pv.push_back({nullptr, dst, gs + ds, e, &cp->geo})` としており、`Piece::card`（`l2_pf.cu:73`）は
+  **aggregate 初期化の省略で既定値 `-1`** のままだった。Step 4c 初版はここで 5 つまで書いていた。
+- 受け手 `l4_bank.hpp::fill_into()`（`:733`）は改修前 `if (!dst || card < 0 || card >= NCARD) return false;`
+  を**ロック前・カウンタ前**で置いていた。ページングされた銀行でも `decide()` でもない、理由文すらない
+  無言 false。→ 49,016 行すべてが GGUF strided walk へ落ち、`l4fill: prefill:` は全列 0。
+- desk テストが捕まえられなかった理由: `prefill_parity` も `arm_one_door` も**実在するカード番号**で
+  `fill_pf_row()` を呼んでいた。壊れていたのは呼び出し側だけで、呼び出し側は `.cu` の中にいる。
+
+### 14.3 根治
+
+| 箇所 | 修正 |
+|---|---|
+| `l2_pf.cu:1931` | `pv.push_back({nullptr, dst, gs + ds, e, &cp->geo, t});` —— カードを片に載せる（1 発 pread の共有行からこのカード分だけを gather する） |
+| `l2_pf.cu:69-73` | `Piece::card` の注記を「geo 片は必ず載せる / 未載せは count 付き拒否」に更新 |
+| `l4_bank.hpp:746-755` | `card` 範囲外・`dst` 無しを **GGUF + width** に計上し、理由文を返す。`!gate`（扉が閉じている）は無計上・無印字の契約のまま |
+| `l2_pf.cu:1543` / `:2110` | pass ごとに「断られた最初の理由文」を 1 本だけ控える（hot loop に印字は無い。最初の 1 回だけ文字列を写す） |
+| `l2_pf.cu:2453-2458`（`end_pass()`） | その pass が `rows == 0 && gguf > 0` だったときだけ `fnx: l4fill: why: <文>` を 1 行出す。別ラベルなので `l4fill: prefill:` の 12 字段パーサは 1 列も食わない |
+
+`width` はランナーの硬い拒否列（`L4FILL_HARD="7 8 9 10 11 12"`）に入った。同じ regression が再発すると
+Run 11b の `s4c_bank_rows` は `width > 0` で即 FAIL するので、「音なしで 0 行に戻る」状態は消えた。
+
+### 14.4 無言 return の点検（毎行印字は足さない）
+
+| 箇所 | 条件 | 計上 | 結論 |
+|---|---|---|---|
+| `l4_bank.hpp::fill_into()` `!gate` | 扉が閉じている | 0（印字 0） | 契約どおり。`FNX_L4_PF_BANK=0` / `FNX_L4_BANK_FILL=0` は 1 バイト不変のまま |
+| 同 `card` 範囲外・`dst` 無し | 呼び出し側が配置を言えない | **GGUF + width**（本次） | 是正。`decide()` の memo は触らないので、同じ行を正しいカードで再依頼すればその後 bank から答える |
+| `decide()` 層未記述 | まだ誰もその層の幾何を作っていない | GGUF のみ（理由列は動かさない） | 両扉は依頼する前に全層を記述する（`l2_pf.cu:1544` / `l2_banks.cu:367` / `l2_offload.cu:4322`）ので到達不能。到達した場合は理由列合計 != GGUF として pass 単位の突合が音を出す |
+| `decide()` memo `state == 2` | 先に断われた行 | `count == fresh` のときだけ（同一行の 2 枚目は数えない） | 1 行 1 計上（`reasons_answer_twice` が固定） |
+| `answers()`（demote の価格付け） | 照会のみ | 巻き戻し（実際に open した銀行ファイルだけ計上） | 価格付けが会計を汚さない（`pricing_asks_quietly`） |
+
+### 14.5 `s4c_pf_account` の窓の点検 — `streamed 49016` の正体
+
+`--step4c` の `s4c_pf_account` は **`long_run` 直後・`det_run` 前**（`run_gatec_step1.sh:3255-3262`）で評価される。
+Run 11b の 3 pass のうち窓に入るのは pass 1（`24,576 streamed`）と pass 2（`24,440 streamed`）だけで、
+合計は **`24,576 + 24,440 = 49,016`**。pass 3（`24,312 streamed` / 全 3 pass 合計 73,328）は判定後の
+`det_run` ぶん。`pf_pass_totals()` は pass 行（`l2_pf.cu:1965`）から **`s.n_stream` = "streamed" の数値**を
+読むので窓と一致している（先頭の `24504 experts to card 2` のような「依頼総数」とは混同しない。pass 3 は
+`24440 experts / 24312 streamed` で、`resident 128` を引いた値が streamed）。
+
+合計だけの突合では 1 pass の過大計上が別 pass の過小を打ち消すため、**`l4fill_pf_pair()`**
+（`run_gatec_step1.sh:1735-1752`）を新設して、pass 行と `l4fill: prefill:` 印字行を出順に 1 組ずつ照合する
+（`end_pass()` は pass ごとに必ず 1 行出す）。
+
+- `streamed > 0` の pass → 対応する印字行の `rows + GGUF == streamed`（完全一致でなければ FAIL）
+- `streamed == 0` の pass → 対応する印字行も `0 行`（前回 pass の残留なら FAIL）
+- 本数が合わない（pass 行 without 印字行 / 印字行 without pass 行）も割れとして FAIL
+
+`l4fill_pf_account` は 3 引数目にこの 5 字段を受け取り、合計検査の前に照合する。
+
+### 14.6 Gate A
+
+`l4_bank_fill_test` へ **`pf_piece_names_its_card`** を追加（`FNX_L4_BANK_FILL` 未指定・
+`FNX_L4_PF_BANK=1`・catalog 有効という Run 11b と同一の扉で、`l2_pf.cu` と同一 arity の `SlotPiece` を使う）:
+
+- `card` を省略した片 → 拒否、`gguf +1` かつ `width +1`（同一行の 2 枚目を再依頼しても 1 行 1 計上）、
+  理由文は `the ask named card -1, and this run has 2`、`pf_decided_bank()` は何も約束しない
+- `card` を載せた片 → bank から答え、カード 2 枚ぶん**ファイルの strided walk と 1 バイト一致**
+- 台帳がモデル側へ残す行 → `no_entry`。`rows > 0 && gguf > 0 && no_entry > 0`（実機同一組み合わせの要求）
+- 会計 `rows + gguf == 3`・`reasons == gguf`・`slices == NCARD`、印字行は 12 字段の同一フォーマット
+
+変異確認: `fill_into()` の計上を外すと `pf_piece_names_its_card FAILED (3)`（7 failure）。
+
+- C++ 全 44 テスト（`logs/tmp/s4f_cpp.sh`）: `cpp_tests=44 pass=43 fail=1`（fail は GPU 要りの既知
+  `card_check_test`）/ `build_diag_total=0`（`logs/tmp/s4f_gateA_cpp.txt`）。`l4_bank_fill_test ok: 0 failure(s)`、
+  `delta_fold_parity: 400 checks, 0 failures`、`bank128_delta_test` / `l2_swap_plan_test` / `conv_budget_test` /
+  `l4_catalog_engine_test` すべて ok。
+- Python 9 スイート: `python_modules_ran=9 tests_ran=302`・`suites_failed=0`（`logs/tmp/s4f_gateA_py.txt`）。
+
+### 14.7 Gate B（新規カーネル 0）
+
+`build_rc=0`・`build_warning_lines=0`・`build_error_lines=0`・`new_only_warn=0`。
+`cuobjdump --dump-resource-usage -arch sm_75` を `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）と比較して
+**`raw_diff_lines=0`**・既存シンボル変更/削除 0・新規追加 0、ELF `sm_75 34 / sm_120 35 / sm_120a 1` 不変。
+新ビルド MD5 **`3985b5d4b48f0b9b2907b69050677a77`**（`logs/tmp/s4f_gateB.txt`。
+`run_gatec_step1.sh` の `--step4c` / `--step4b` の `STAGE_MD5` を同期済み）。出荷
+`out/Strata/engine/strata-split-2-sm75` は `7eb606540e4b51cf0e62c7dc9229582f` のまま（未昇格）。
+
+### 14.8 ランナー / mock
+
+- `l4fill_pf_pair()` 新設（`run_gatec_step1.sh:1735`）と `l4fill_pf_account` の 3 引目化（`:1754`）、
+  Run 11b の呼び出しで窓を明示（`:3260-3262`）+ summary へ突合 1 行。
+- `mock/mock_check.sh` へ fixture 4 本・case 14 件（`pf_pair_{ok,quiet,short,resid}` と
+  `l4fill_why_label` / `why_label_*`）。実機 `-160836` 同型の `quiet` は `3 3 73328 0 3` → FAIL、
+  修正後期待の `ok` は `3 0 49016 49016 3` → PASS。`fnx: l4fill: why:` が `l4fill: prefill:` の 12 字段へ
+  1 列も混入しないことを `why_label_prefill_fields` で固定（文中の "has 2" が混入したら即化ける）。
+
+### 14.9 次の実機 Run 11b に期待する数値
+
+層 47 の `.bank128` が答える行は 512（`l4cat: load` の `512 of 24576`）。帰化で L1 へ移った行は streamed から
+外れるので、pass あたりの期待は **`rows ≒ 448〜512`**、`GGUF = streamed − rows`、
+`archive / width / names / open / delta / crc = 0`、pass ごとに `rows + GGUF == streamed`（1 対 1 突合）、
+`l4fill: why:` 印字 0 行、`prompt_ms` は OFF 側 +15% 以内、`VmSwap` 非増・`Xid 0`。

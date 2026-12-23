@@ -726,16 +726,32 @@ inline bool answers(int layer, long long expert, std::string& why) {
 // `rows + the reason columns` is the number of rows one call looked at. run/20261223-134504 could not add up: its
 // GGUF column held card slices (twice the rows) and its reasons missed every row an earlier call had refused, so 126
 // of the 2,934 rows a promote restored belonged to no column at all. The one exception left is a row in a layer
-// nobody described -- decide() refuses to answer for that, counts nothing, and says why below.
+// nobody described -- decide() refuses to answer for that, counts nothing, and says why below. Neither door can
+// reach it as it stands (src/l2_pf.cu:1536 and src/l2_banks.cu:367 describe every layer before they ask, and
+// src/l2_offload.cu:4322 describes each layer it builds geometry for), and if one ever did, the GGUF column would
+// move alone and the per-line identity a Gate C reads would say so out loud instead of hiding it.
 inline bool fill_into(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why,
                       unsigned char route, bool gate) {
     if (!gate) return false;   // off: no table read, no bank opened, no scratch grown, no word said
-    if (!dst || card < 0 || card >= NCARD) return false;
     std::lock_guard<std::mutex> lk(detail::st().mu);
     detail::State& s = detail::st();
     const long long g = (long long) layer * NEXP + expert;
     const bool fresh = s.last_asked != g;   // the row's first ask: its second card follows right behind
     s.last_asked = g;
+    // A caller that cannot name the card it is filling used to be answered with a bare false, and that silence is
+    // what hid Step 4c's first shape: src/l2_pf.cu built its streamed pieces with `card` left at -1, so every ask
+    // of run/20261223-160836's s4pon went back uncounted and the pass said "l4fill: prefill: 0 row(s) ... GGUF
+    // answered 0" for 49,016 rows. The row does go to the model's mapping after this, so it belongs in the GGUF
+    // column, and the width column names which of the two the caller lost. Off above, still nothing counted.
+    if (!dst || card < 0 || card >= NCARD) {
+        if (fresh) {
+            ++s.c.gguf;
+            bump(s.c, WhyWidth);
+        }
+        why = !dst ? "the ask had no destination to gather into"
+                   : "the ask named card " + std::to_string(card) + ", and this run has " + std::to_string(NCARD);
+        return false;
+    }
     std::string w;
     const detail::Ent* e = decide(layer, expert, w, route, fresh);
     if (!e) {
