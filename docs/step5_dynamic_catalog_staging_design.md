@@ -1,0 +1,332 @@
+# Step 5 設計書 — 動的カタログ・ホットリロード と 発火駆動 L5 → L4 ステージング
+
+- 対象ブランチ: `feat/step5-dynamic-catalog-staging`（Step 4f 反映後の現行ソースを一次照合してある）。
+- 本設計書で引用する行番号はすべて本ターンの実測（`wc -l` と `grep -n`）にもとづく。
+  用語は「バンク」「解決」「フィールド」で統一し、ストレージ bank の漢字直訳や旧来の漢字表記は使わない。
+- Step 4a〜4f の as-built は `docs/step4_unified_bank_catalog_design.md`（§1〜§18）に既有。
+  ここでは **Step 5 が足すもの**と、**Step 5 が触らないもの**だけを書く。
+
+## 1. 目的と、最終目標（Step 6〜7）との接続
+
+### 1.1 最終目標（変わらない）
+
+ゼロブートで母艦の MoE 骨格だけを積み、プロンプトの発火に応じて L4（SSD）/ L5（HDD）の GGUF から
+エキスパートを直接ロードする（母艦と同 GGUF はそのまま、異 GGUF は蒸留してから）。L1 昇格時の量子化は
+廃止し、使用後の別推論時・アイドル時間に量子化＋LoRA 化して L4（SSD）へ保管する。次回からは母艦と
+同 GGUF 扱いで SSD からネイティブロードする。
+
+### 1.2 Step 5 の責務（そこで止める境界）
+
+| 責務 | Step 5 がやる | やらない（次ステップ） |
+|---|---|---|
+| 5a 動的カタログ | エンジン無停止で `tier_catalog` マニフェストを再読みし、解決表と差分索引を**原子的に差し替える** | 新しいバンクを作る（6）／発火ルーティングの方針を変える（7） |
+| 5b L5 → L4 昇格 | 発火イベント／L5 拒否をきっかけに、裏ワーカーで `.bank128` を L4 へ**コピーして台帳へ編入**する | 量子化・LoRA（差分バンク）生成は Step 2b の帰化経路がすでにやるので、5b は「置き場所を変える」だけ |
+
+- 5a が解決するのは「エンジンが起動した後に台帳が変わる」こと只有一个。4a の解決表は
+  `engine/src/split/src/l4_catalog.hpp:163` の `Ledger` が起動時に 1 度組み、以降は
+  `engine/src/split/src/engine.cu:196` の `l4_note()` が呼ぶ `Ledger::refresh()`
+  （`engine/src/split/src/l4_catalog.hpp:526`）で**同じ表をその場で作り替える**形になっている。
+  つまり today、更新は「ロード境界・帰化境界で呼ばれたときだけ」で、しかも**読み手がいる場で
+  `rows_` を書き換えている**（§3.2）。Step 5a はそこを世代差し替えにする。
+- 5b が解決するのは「hot path が触れない L5 の byte を、hot path の外で L4 へ移す」こと只有一个。
+  移動の部品（`.part` → `fsync` → `rename` → 読み直して check value を二度畳む）は desk ツール
+  `bank_split promote` として完成している（`engine/src/split/src/bank_split.hpp:861-880`、
+  `:965` の `fsync`、`:970` の `rename`。CLI 名は `tools/bank_split_main.cpp:413-426` の usage に
+  `promote <src> <dst-dir> [leaf]` として出ている）。5b は**同じ手順をエンジンの中で、アイドル時に、
+  quota と帯域制限つきで**やる。
+
+### 1.3 すでに在る足場（新設部品はここへ乗せる）
+
+- 解決表そのもの: `l4_catalog.hpp:163-247`（`cat_` / `rows_` / `delta_` / `counts_`）。
+  読み手の口は `answer()`（`:182`）と `delta_answer()`（`:190`）だけで、**どちらもロック-free**
+  （境界検査＋配列 index）。`asset_of()`（`:212`/`:198`）は `Catalog` の entry を跨いで index を
+  保持する（`:212` のコメントが「refresh をまたいでも index は有効」と約束している）。
+- 解決表を使う側: `l4_bank.hpp:564` `bank_open()`（1 bank file = 1 Reader のプール
+  `State::banks`、`:233`）、`l4_bank.hpp:953` `fill_slices()`、`l2_pf.cu:2166`/`:2248`（Step 4f の窓）、
+  `l2_banks.cu:1714` `price_rows()` と `:1006` `fill_row()`（arena の demote / promote）、
+  `l2_naturalize.hpp:245`（帰化が差分索引を読む口）、`delta_fold.hpp:1099`（Prefill の fold が差分索引を読む口）。
+- ゲート: `tier_catalog.hpp:106-131` `route_allows()`。L5（`hdd`）は `RouteDecodeHot` と
+  `RoutePrefillBatch` の両方で **byte を 1 バイトも読まずに拒否**する。この不変は Step 5 でも動かさない。
+- ノブ解決: `bank128.hpp:1093` `resolve_ref()`（`${NAME}` を env から引く）。マニフェストの
+  `path_knob` / `idx_knob` はこの形のままなので、**ステージングが新しい NVMe パスを作っても env を
+  書き換えない**（5b は `${ZB128_NVME}` の中のファイルを置くだけで、台帳の書き方は不変）。
+- 制御口: `engine/src/split/tools/sfnx.cpp:1333` の制御ループ（`L2STATUS` / `L2DEMOTE` / `L2PROMOTE`）。
+  「窓と窓のあいだでだけ効く」形がすでに実装済み（同所のコメント）。HTTP 側は
+  `terminal/serve/server.py:10194` の route、`server.py:5807` の `l2_demote`、`server.py:1576` の
+  `L2DEMOTE ...` 行組み立て。**5a の reload はこの形をそのまま借りる**。
+- アイドル窓: `zero_boot.hpp:98` `may_hydrate(quiet, max_rows)`（`sfnx.cpp:1322-1325` で
+  `naturalize_seats()` / `zero_hydrate()` を呼ぶのと同じ窓）と `l2_offload.cu:4264` `idle_fill()`。
+  5b のワーカーは「窓のあいだで呼ばれる」形に寄せる。
+
+## 2. 不変契約と既定 OFF 原則
+
+### 2.1 新設ノブ（すべて既定 OFF。既定値で 1 バイトも挙動が変わらない）
+
+| ノブ | 既定 | ON の意味 | OFF のとき |
+|---|---|---|---|
+| `FNX_L4_CATALOG_RELOAD` | 空（OFF） | `l4_note()` 以外の場所（制御口・アイドル窓）でも refresh を許す | refresh は従来どおりの境界のみ。新規 code path は 1 回も呼ばれない |
+| `FNX_L4_CATALOG_WATCH_S` | `0` | 指定秒数ごとに manifest 群の size / mtime を 1 stat/asset で見て、動いていれば reload | 0 では watcher を起こさない。timer も thread も増えない |
+| `FNX_L5_STAGE` | 空（OFF） | 発火駆動の L5 → L4 昇格を裏ワーカーで許す | ジョブ台帳は確保されず、`l4stage:` は 1 行も出ず、platter を 1 バイトも読まない |
+| `FNX_L5_STAGE_MIN` | `3` | 同じ行 span の拒否が this 回number を超えたときだけ昇格要求を出す | — （`FNX_L5_STAGE` が OFF なら読まれない） |
+| `FNX_L5_STAGE_QUOTA_MIB` | `0` | L4 側のステージ領域の上限。0 は「quota なし」。超過は LRU で退避 | 0 のままなら退避も計上だけ |
+| `FNX_L5_STAGE_KBPS` | `0` | 昇格ワーカーの read / write 帯域上限（0 = 無制限） | 無制限でも、1 行逐次＋`FNX_ZB_DRAIN` 規律で page cache を残さない |
+
+- 数値ノブの解析は `tier_catalog.hpp` の既存ノブと同じ `static const char*` 規律（関数内 `static`、
+  `std::string` を作らない）で読む。Step 1 §5 / Step 3 §10.8 の「`.cu.o` の fatbin を余計に引く」罠を
+  再度踏まないこと（`l4_bank.hpp` の door はすべて `static const char*` の比較で閉じている）。
+
+### 2.2 動かさない不変
+
+- **既定 OFF 契約**: `FNX_L4_CATALOG` / `FNX_L4_BANK_FILL` / `FNX_L4_PF_BANK` /
+  `FNX_DELTA_FROM_CATALOG` / `FNX_L5_STAGE` / `FNX_L4_CATALOG_RELOAD` が全部 OFF のとき、
+  確保 0・open 0・印字 0・既存 GGUF 経路と 1 バイト不変（4a〜4d の契約の延長）。
+- **GPU 側**: 新規 pinned 0・mlock 増 0・新規 `cudaStreamCreate` / `cudaEventCreate` 0・CUDA Graph
+  非接触。5a/5b は純 CPU・file I/O の仕事だけをする（`l2_pf.cu` の窓のように device 側の order に
+  触らない）。
+- **カーネル**: `cuobjdump --dump-resource-usage -arch sm_75` が基準 `logs/tmp/s3i_res.txt`
+  （7,533 行 / 3,542 シンボル）と**差分 0 行**・ELF `sm_75 34 / sm_120 35 / sm_120a 1` 不変のまま。
+  新規カーネル 0（5a/5b は kernel を増やさない）。
+- **L5（HDD）絶対拒否**: hot path（decode miss / prefill batch）が platter を読むことは 5a/5b でも
+  起きない。昇格は裏側だけで、昇格が済むまで hot path は同じ拒否を同じ列に計上し続ける。
+- **会計**: `l4fill:` の 12 列、`l4cat:` / `l4delta:` のフィールド、`rows + gguf == streamed` と
+  `reasons == gguf` の 1 対 1 突合（Gate C `s4c_pf_account`）は reload の前後で崩れないこと。
+- **CRC**: `.bank128` の行 CRC-64/XZ（`bank128.hpp:148`）と index の seal（`bank128.hpp:778` /
+  `:946`）を踏んだ行だけ「read 済み」と数える規律はそのまま。ステージングは**書き込み側でも seal を
+  計算し、書き終わったファイルを読み直して二度畳む**（`bank_split.hpp:861-880` と同じ規律）。
+
+## 3. Step 5a — 動的カタログ・ホットリロード
+
+### 3.1 現状（一次照合）
+
+- `l4_note()`（`engine.cu:196`）は (a) `l4bank::arm(&L)`（`:206`）、(b) 未 open なら `L.open(NL, NEXP, ...)`
+  ＋ `L.say()` / `L.say_delta()`、(c) 已 open なら `L.refresh(err)`（`:222`）して動いたら印字、という順。
+  呼ばれる場所は load 境界・naturalize 境界など「窓と窓のあいだ」に寄っている。
+- `Ledger::refresh()`（`l4_catalog.hpp:526`）は `cat_.refresh()`（`tier_catalog.hpp:733`、
+  asset ごとに 1 stat で size/mtime を比べる）を呼び、**1 つでも動いた ledger があれば `build()` で
+  `rows_` と `delta_` をその場で作り替える**。壊れていたら `-1` を返し、`remember()` で理由を残して
+  **直前の表をそのまま前において**いく（`tier_catalog.hpp` の invalidation rule、`:361-3374` の
+  per-asset 規則と同型）。
+- `build()` は `rows_`（24,576 個の `Answer`）と `delta_`（同数の `DeltaAnswer`、`:116`。`std::string
+  digest` を 1 つ持つ）を書き換える。`answer()` は `&rows_[g]` を返すので、**refresh の最中に
+  他の thread が pointer を握っていたらその中身が入れ替わる**。Step 4 では「refresh は読み手の少ない
+  境界でしか起きない」ことで成立していた。5a はこれを**世代**で解決する。
+
+### 3.2 世代管理（読み手 lock-free を崩さない）
+
+設計（採用案: **epoch + 二重 buffer**。引用 count リストは持たない）:
+
+1. `Ledger` は `rows_` / `delta_` を **不変の `Tables` オブジェクト**（`std::shared_ptr` ではなく
+   自作の `Tables*`）として持ち、公開ポインタを `std::atomic<Tables*>` 1 本で出す。
+   `answer()` / `delta_answer()` は (a) atomic load で現世代を取り、(b) その中を読むだけで、
+   **現世代の object は二度と書かれない**。
+2. refresh は新しい `Tables` を組み、`old = exchange(new)` する。**old は即時 delete しない**。
+3. 回収は epoch で行う: 「reload 可能な窓」は `l4_note()` が呼ばれる場所＝窓と窓のあいだ
+   （`sfnx.cpp:1333` の約束と同じ）に限定されるので、**reload から 1 回の窓経過之后**であれば
+   誰も old を握っていない。窓番号（`pass` / `window` counter、engine 側に既有）を
+   `Tables::retire_at` に書いておき、**retire 条件を満たした次の reload 時にだけ delete** する
+   （2 世代ぶんを残so old の read が走っている間に 2 回 reload しても安全）。
+4. `asset_of()` は `Catalog` の entry index を返す（`l4_catalog.hpp:212`）ので、entry 側の
+   **再生成は index を壊さない**（`tier_catalog.hpp` が entry を in-place に保つ約束を既に持つ）。
+   refresh が entry を delete する場合（ledger ごと消えた）は、`at()` が null を返すので
+   `asset_of()` は null になる＝「この行は原本が答える」に倒れる。fail-open ではなく fail-closed
+   （読まない）の方で揃う。
+5. `Catalog` 側の manifest list（env の `FNX_L4_CATALOG`）は **process 生存中は固定**のまま
+   （`l4_catalog.hpp` のコメント「a test that setenvs after the first armed() call would be testing a
+   pointer that was already read」）。5a が差し替えるのは**ファイルの中身**で、list 自体ではない。
+   list まで換える必要があれば 5a の範囲外（要確認 §6-1）。
+
+### 3.3 `l4bank` の Reader プール・16 bucket・memo との整合
+
+- `l4_bank.hpp` の決定事項は 3 箇所ある: `State::rows`（`Ent` の解決済み payload、`:186`）、
+  `State::row_state`（memo の atomic 表、`:232`）、`State::banks`（1 file = 1 Reader のプール、`:233`）。
+  ここに **解決表の世代番号**を添える:
+  - `Ent` に `gen`（解決したときの解決表世代）を持たせ、`published()` / `memo()`（`:274`）が
+    **世代が違います** を無効として扱う（`memo == 1 && ent.gen == current_gen` のときだけ bank と答える）。
+  - reload は memo を**消さない**。世代が違えば「まだ誰も聞いていない」のと同じ 0 答えになり、
+    次に聞いたとき新しい表で `decide()` が走り直す（`decide()` は `:595` から memo を見る）。
+    ただし `row_state` の atomic 配列を世代で割るのは 24,576 byte を 2 本持つことなので、
+    **1 本の `atomic<unsigned>` に「世代 tag × 3 状態」を詰める**（tag は 8 bit で足りる。wrap したら
+    その場で memo を 0 に戻す＝再決まり直しで、正しさは lost しない）。
+  - `banks` の Reader は**新旧世代で共有**してよい（同一 path・同一 content の lease）。ただし
+    **reload で path が変わった asset**（昇格後に `${ZB128_NVME}` へ移った）は、旧 Reader が
+    旧 path の fd を握ったまま残る。これは「fd が 1 本無駄に残る」だけで、正しさには効かない
+    （`Ent` が新しい Reader を指す）。退避・close は §6 の要確認（close する時機を誤ると
+    走っている pread を踏む）。
+  - bucket（`l4_bank.hpp:210` `Slot`）の `held` は **global_row** なので世代をまたいだ取り違えは
+    「行の byte が同じ行番号についている」限り無害。ただし**昇格で同じ行番号の中身が変わる**ことは
+    ありえる（L5 原本 → L4 `.bank128` の byte は同じ tensor のはず）。bucket を世代で無効化するのは
+    cheap（`held` を `-1` にするだけ、16 回）なので **reload 時に bucket を flush** する。
+  - `layer_bank`（`:224`）と `Wide`（層 geometry）は** reload で消す**（新しい表で 1 層 1 回 決まり直す）。
+    `note_layer()` は層ごとに 1 回しか走らないのでコストは無視できる。
+
+### 3.4 壊れ manifest・書きかけ `.bank128` に対する fail-closed
+
+- 書き込み側は原子性を持つ: `tier_catalog.hpp:647-651` `write_manifest()` は `book::write_atomic()`
+  （`bank128.hpp`）で「1 write + 1 rename」。`.bank128` 側も `bank_split.hpp:970` の rename で
+  完成品だけを露出させる。**rename 以前は engine から見え so ない**。
+- それでも壊れ（JSON が途中・`.idx` の seal が合わない・payload が recorded size と違う）を引いた場合:
+  - `refresh()` は `-1` を返し、**現世代を 1 バイトも壊さない**（`l4_catalog.hpp:528-535` が既にそう。
+    5a では「新しい `Tables` を組み上げきったときだけ exchange する」ことで guarantee を強める）。
+  - 計上は `Counts.ledgers_refused` / `assets_refused` / `payload_missing` / `payload_stale`
+    （`l4_catalog.hpp:128` の `Counts`）に乗り、`l4cat: reload:` の 1 行から読める（§3.6）。
+  - **行は元どおり原本 GGUF が答える**。カタログが読めないことは拒否ではなく fallback である、という
+    4a の約束（`engine.cu:210-215` の fail-closed 文）を reload でも同じにする。
+
+### 3.5 トリガー経路
+
+1. **HTTP 管理 API**: `POST /v1/l4/catalog/reload`（`server.py:10194` の route block と同じ形）。
+   body は無しでもよい（`{}`）。実装は `Service` 側に `l4_catalog_reload(timeout)` を増やし、
+   `_exclusive_control()` の下で `L4CATALOG reload` 行を engine へ渡す（`server.py:1576` の
+   `l2_demote` と同じ組み立て）。engine 側は `sfnx.cpp:1333` のループに `L4CATALOG` を足し、
+   `l4_note("reload")` を呼ぶ。**窓と窓のあいだでだけ効く**（decode worker が走っていても、
+   §3.2 の世代で安全）。
+2. **任意の更新検知（watcher）**: `FNX_L4_CATALOG_WATCH_S>0` のとき、**既存のアイドル窓**
+   （`sfnx.cpp:1322` の `may_hydrate()` が立つ場所、`l2_offload.cu:4264` `idle_fill()` と同じ呼び口）で
+   `Catalog::refresh()` の 1 stat/asset を走らせる。thread・timer fd・新增 lock は作らない。
+   動いていなければ 0 を返して何もせず、動いていれば §3.2 の世代切替に入り、§3.6 の 1 行を出す。
+3. **5b が昇格を終わらせたとき**: 5b は manifest を `write_manifest()` で原子更新したあと、同じ
+   アイドル窓で `l4_note("stage")` を呼ぶ（外部 API を待たない）。
+
+### 3.6 観測ログ仕様（機械検証対象）
+
+- `fnx: l4cat: reload: <n> ledger(s) and <a> asset(s) read, <r> of <t> rows answer from a cut bank,
+  <o> original(s) carry the rest; swapped in window <w> (+<d> rows, -<d2> rows); refused <l> ledger(s),
+  <a2> asset(s); <ms> ms (<k> stat)`
+- 既存の `l4cat: load:`（起動時）とは prefix を分ける（`load:` は 1 回だけ、`reload:` は 2 回目以降）。
+  Gate C は「`load:` は 1 行、`reload:` は要求回数ぶん、壊れ manifest では `reload:` が
+  `swapped` 0 行で refused を出す」を機械照合する。
+- 差分索引が変わったときは `l4delta: reload:` を 1 行足す（4d の `say_delta()` と同じ約束:
+  扉が閉じていれば 1 行も出さない）。
+- reload は**既存の 12 列台帳（`l4fill:`）を 1 文字も動かさない**（§3.3 の memo 消去は計上ではない）。
+
+## 4. Step 5b — 発火駆動の L5 (HDD) → L4 (SSD) 自動ステージング
+
+### 4.1 現状（一次照合）
+
+- hot path は L5 を読まない: `tier_catalog.hpp:106-131`。拒否は `Ledger::route_ok()`
+  （`l4_catalog.hpp:250`）を通した行に載り、`l4cat: ... decode refuses N and a prompt batch M`
+  （`l4_catalog.hpp:544` の say 文）と `l4fill:` の `archive` 列に現れる。
+- 5b の移動部品は desk に在る: `bank_split.hpp:861-880`（`.part` へ 1 pass、`fsync`、`rename`、
+  読み直して check value を再度畳む）と `.idx` 生成（`bank128.hpp:1265` 以降、seal は `:778` / `:946`）。
+  **platter は消さない**（`:864-866` のコメントが「archive は original を喰わない」と決めている）。
+- 解決表への編入は manifest 書き込み 1 回: `tier_catalog.hpp:647`。`row_base` の anchor は
+  `bank_split.hpp:380`（`CutIn::row_base`）／`tier_catalog.hpp:277`（`Asset::row_base`）で既に絶対行番号を
+  載せられる（`tools/bank_split_main.cpp` の `anchor` 操作）。
+
+### 4.2 発火イベント → 昇格ジョブ
+
+- きっかけは hot path 側が置く「昇格要求」の 1 レコードだけ。置く場所:
+  - `l4_bank.hpp` の `decide()` が `WhyArchive` を返したとき（`:642-648`）、
+  - `Ledger::route_ok()` が prefill で拒否したとき（`l4_catalog.hpp:250` 経由、`engine.cu:233` の
+    `l4_route_ok()`）。
+- 要求は `(layer, expert span) / asset path_knob / reason`。ジョブ台帳は **1 レコード 1 key**
+  （key は `path_knob + "#" + row_base 単位の span id`）で、同一 key の再要求は `asks` を加えるだけ
+  （dup 作成しない）。`FNX_L5_STAGE_MIN` を超えた key だけが待ち行列に入る（既定 3。しきい値の意味は
+  「1 回の miss で platter を起こさない」）。
+- 優先度: `asks`（hot さ）→ その key の待ち時間 → span が大きい順（1 回の seek で多く運ぶ）。
+- 待ち行列の上限は固定（既定 64 レコード）。満ちたら最も `asks` の小さい key を落として計上
+  （`l4stage: ... dropped <n>`）。**落としても hot path の挙動は 1 バイトも変わらない**。
+
+### 4.3 バックグラウンド昇格手順（1 ワーカー・1 行逐次）
+
+1. L5 の asset を開き、要求 span の行を **`pread` 1 行ずつ**読む（`expert_fill` の GGUF 解決ではなく
+   `l4cat::answer()` の source range を読む。`.bank128` の行は `bank128.hpp:1444` の read_row、
+   原本 GGUF は `expert_fill::fill_row()` の形）。
+2. L4 へ `.part` に書き、`fsync` → `rename`（`bank_split.hpp:965` / `:970` と同じ順）。
+3. `.idx` を書く（seal 付き、`bank128.hpp:1265`）→ **書き終わりのファイルを読み直して CRC-64/XZ を
+   二度畳む**（`:861-880` の audit と同じ規律）。合わなければ **昇格失敗**として計上し、
+   完成品を露出させない（rename 前に捨てる）。
+4. manifest を `write_manifest()`（`tier_catalog.hpp:647`）で原子更新（`path_knob` は `${ZB128_NVME}` のまま、
+   `tier_hint` を `nvme` に変え、size / mtime / payload_crc64 を書き換える）。
+5. §3.5-3 で `l4_note("stage")` を呼ぶ → §3.2 で解決表が世代差し替え → 次の窓から hot path が
+   `.bank128` を答える（4b/4c の経路で）。**エンジン無停止**、**GPU 側は 1 命令も増えない**。
+- 読み規律: 1 行ずつ・pinned 0・`cudaMalloc` 0・`cudaStreamCreate` 0。read した page は
+  `POSIX_FADV_DONTNEED` で返す（`FNX_ZB_DRAIN` と同じ規律で `VmSwap` を押上げない。4f の
+  `cool_run()` の形がそのまま使える）。
+- 帯域・並列度: `FNX_L5_STAGE_KBPS` で sleep して出す（既定 0 = 無制限だが 1 行逐次なので cold でも
+  単一スレッド帯域 ≒ 185〜200 MiB/s 以下）。**昇格は hot path と同じ NVMe を共有する**ので、
+  hot path が走っているあいだ（`may_hydrate()` が立たないあいだ）は走らない。
+
+### 4.4 容量（quota）と LRU 退避
+
+- quota は「5b が L4 へ置いてよい byte 総量」。超過分は**最も長く touch されていない昇格 asset** を
+  L4 から消し、manifest を `tier_hint: hdd` の元へ**戻す**（`write_manifest` で原子更新 → §3.2 の reload）。
+  戻した行は hot path から見てまた L5 になるので、`route_allows()` が同じ拒否を同じ列に出す
+  （＝退避は hot path にとって「元の挙動に戻った」ことであり、新しい失敗ではない）。
+- LRU の clock は昇格ワーカーだけが持つ（hot path に timestamp を足さない）。
+- 盤の実容量が尽きそう（`statvfs` で既知の floor を割った）ときは**ジョブを積まない**（書けない
+  ジョブ待ち行列を持たない）し、走っている昇格は `.part` を捨てて止める。
+
+### 4.5 観測ログ仕様
+
+- `fnx: l4stage: <j> job(s) asked, <g> promoted (<r> row(s), <m> MiB, <ms> ms, crc re-read <g2>),
+  <f> refused (crc <c>, disk <d>, cap <p>), <e> evicted (<m2> MiB), <k> platter read(s) <kb> KiB`
+- 1 行。ON でなければ 0 行。hot path が platter を 1 バイトも読まないことは
+  `l4stage:` の `platter read` 列ではなく **`l4fill:` の `archive` 列が減ること**で Gate C が読む
+  （§5.3）。
+
+## 5. Gate A / Gate B / Gate C の検証計画
+
+### 5.1 Gate A（CPU 単体・GPU 非接触）
+
+| ケース | 何を確かめるか | 置き場所（予定） |
+|---|---|---|
+| 並列 read 中の連続 reload | 8 スレッドが `fill_slices()` を読む横で 20 回 reload しても、1 行も 1 バイトも壊れず、`rows + gguf` が pass ごと同じ | `tools/l4_catalog_reload_test.cpp` |
+| 破れ manifest | 書きかけ JSON / seal 不一致 `.idx` / size 違い payload で `refresh()` が -1、**現世代の答えが reload 前と 1 バイト一致**、refused 列が動く | 同上 |
+| reload 後の door | reload で path が変わった asset を次の窓で bank から読み、bucket flush が旧 byte を答えないこと | 同上 |
+| 昇格の模擬（L5 → L4） | `.part` → `fsync` → `rename` → 読み直し audit まで通った資産だけを manifest が指す。audit 失敗では manifest が 1 バイトも変わらない | `tools/l5_stage_test.cpp` |
+| LRU / quota | 退避後は同じ行が `archive` 拒否に戻る（fail-closed）。hot path は platter を読まない | 同上 |
+| OFF 契約 | 新ノブが全部 OFF では `reload:` / `stage:` が 0 行、ジョブ台帳も epoch counter も確保されない | 同上 |
+| 4f の回帰 | Step 4f の窓（`row_slices_one_ask`）と advise span（`advise_runs`）が reload と同居しても壊れない | `tools/l4_bank_fill_test.cpp` |
+
+### 5.2 Gate B（カーネル差分 0）
+
+- `build_rc=0`・警告 0・`cuobjdump --dump-resource-usage -arch sm_75` が `logs/tmp/s3i_res.txt` と
+  **差分 0 行**・ELF `sm_75 34 / sm_120 35 / sm_120a 1` 不変（4f までと同じ基準）。
+- `memlock_test` が existing のまま通ること（pinned / mlock 増 0）。新規 `cudaStreamCreate` / event 増 0 は
+  `l2_pf.cu` 側の event 生成箇所が変わっていないことで担保する（レビュー＋ `grep`）。
+
+### 5.3 Gate C（実機・`run_gatec_step1.sh --step5a` / `--step5b`）
+
+- `--step5a`: Run 13a（reload なし）→ Run 13b（`bank_split` で作って載せた別 manifest へ
+  `POST /v1/l4/catalog/reload` を 3 回）で、`l4cat: reload:` 3 行・`load:` 1 行・reload 後の
+  「cut bank から答える行」数の変化・reload 前後の `det_sanity` 一致・`8010 /health=200`・`Xid 0`・
+  `VmSwap` 非増を機械判定。破れ manifest（途中 JSON）を 1 回混ぜ、**エンジンが 1 行も fallback を
+  言い換えない**（表がそのまま残る）ことを見る。
+- `--step5b`: Run 14a（`FNX_L5_STAGE=0`）→ Run 14b（`=1`）で、L5 配置の 2 バンク分を発火させて
+  `l4stage: ... promoted` 1 行 → その後の pass で `l4fill: promote:` / `l4fill: prefill:` の
+  `archive` 列が減り `.bank128` の `rows` が増えること（＝ hot path が platter を読まずに bank を
+  読むようになった）を機械判定。quota 超過時は `evicted` が出て、その行が `archive` へ戻ることを見る。
+- 共通: 出荷バイナリ `engine/strata-split-2-sm75`（`7eb606540e4b51cf0e62c7dc9229582f`）非接触、
+  stage へ上げた新ビルドの MD5 一致、`xmoe_rw` 非接触。
+
+## 6. Step 5a 実装前に人間の承認が要る判断点
+
+1. **env の list を換えるか**: `FNX_L4_CATALOG` の list 自体（どの manifest を読むか）を reload で
+   変えることを許すか。許すなら env 書き換え＋再読込の順序を決める必要がある。現設計は
+   「list は process 生存中は固定、中身だけ換える」にしている（`l4_catalog.hpp` の arm 規律と揃う）。
+2. **epoch 回収の粒度**: 2 世代ぶん残す（§3.2-3）で足りるか、それとも「窓番号 + 1 pass 経過」で
+   delete するか。後者は RAM は減るが、Very long window（画像 draw が 10 分走る等）で old を
+   踏みうる。draw の長さを source で確認してから決めたい。
+3. **Reader の close 時機**: 昇格で path が変わった asset の旧 Reader をいつ閉じるか。
+   close を誤ると走っている `pread` を踏む。当面「閉じない（fd 1 本の無駄）」で許容するか、
+   retire epoch に合わせて閉じるか。
+4. **manifest の書き手**: 5b が manifest を書くとき、**desk が編集した行を失わない**ための
+   read-modify-write の順序（`Catalog` を read してから 1 asset だけ変えて atomic write）で足りるか、
+   それとも lock file を置くか。`bank_split` の `split` / `anchor` が同じファイルを書くので
+   同時編集の運用規則を先に決める。
+5. **昇格の粒度**: ジョブ key を asset（=バンク単位）にするか span（=数行）にするか。asset 単位なら
+   台帳の形（1 asset = 1 file）は変わらないが 1 回の昇格が 128 MiB 級、span 単位なら file 数が増える
+   （`l4cat` の asset 数と Gate C の期待値が変わる）。
+
+## 7. Step 6 / 7 への引き継ぎ境界
+
+- **Step 6（使用後・アイドル時間の非同期量子化＆LoRA 結晶化）**: 推論で使った行を、別推論時・
+  アイドル窓で量子化＋LoRA（差分バンク）化し、L4 へ置く。5b が作った「昇格ワーカーの窓」「manifest
+  原子更新」「reload で hot path が次窓から読む」の 3 点の上に載る。**L1 昇格時量子化を廃止**する
+  判断（昇格席は生 byte で置く）は Step 6 で決める（5a/5b は席の作り方を変えない）。
+- **Step 7（異 GGUF 発火ルーティング＋蒸留パイプライン統合）**: 発火した行が母艦と同 GGUF なら
+  ネイティブロード、異 GGUF なら蒸留してからロード、L5 → L4 の自動ステージングのしきい値
+  （threshold=3 等）とクラスター一括読込の切り替え。5a の解決表世代差し替えが「新しい asset が
+  走りでも止まらず編入される」唯一の土台になる。
+- dense image core（SDXL 級 UNet の段階量子化と部分 MoE 化）は Step 5 の範囲外（未着手のまま）。
