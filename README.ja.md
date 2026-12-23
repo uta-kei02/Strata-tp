@@ -159,13 +159,13 @@ Strata-tp/
 | `.bank128` が答えたアリーナ行 | 2 枚 `promote` 中央値 **724.6 ms → 672.3 ms**。全 47 枚の手動復元は OFF 14,775.1 ms / ON 16,840.0 ms で、うち **1,799 ms** はエンジン自身が印字したバンク作業 |
 | `.bank128` が答えた Prefill stream slot（`FNX_ZERO_BOOT=1`） | **11 枚のバンクファイルから 1,015 行 / 2,030 slice / 2,577.15 MiB**、硬い拒否 0、`rows + GGUF == streamed` 完全一致、`VmSwap` **5,385,968 kB → 2,436,008 kB**。ただし充填ループが単一スレッドのため 1,794 tok プロンプトは **+9,962.7 ms**（WARN） |
 | マニフェストから読んだ差分銀行 | 手書き台帳と **18 字段**一致、帰化 `held / already / no_room / refused = 15 / 33 / 0 / 0`、定常 pass の往復量は **21,188 MiB**（plain 経路は 21,242 MiB）、プラッター上の delta 12 行は両 hot route で拒否 |
-| mutex の外へ移したバンク読込 | 実在の 11 バンを対象にしたデスクベンチ: 8 スレッドで **mutex あり 415 MiB/s / なし 2,643 MiB/s**、cold は 1 スレッド 202.7 MiB/s / 4 スレッド 373.8 MiB/s（`logs/tmp/s4j_io_bench.txt`） |
+| mutex の外へ移したバンク読込 | 実在の 11 バンクを対象にしたデスクベンチ: 8 スレッドで **mutex あり 415 MiB/s / なし 2,643 MiB/s**、cold は 1 スレッド 202.7 MiB/s / 4 スレッド 373.8 MiB/s（`logs/tmp/s4j_io_bench.txt`） |
 | `FNX_ZERO_BOOT=1` での起動 | 本機で **27.5 s** 起動完了（全エキスパート積載に対して）。代償は、対応バンクが揃うまで発火済みエキスパートごとにファイルを読む cold decode 経路 |
 
 ## クイックスタート（1 クローン完結）
 
 ```bash
-git clone [https://github.com/uta-kei02/Strata-tp.git](https://github.com/uta-kei02/Strata-tp.git) && cd Strata-tp
+git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
 ./scripts/tp/install.sh     # ハードウェア診断 → strata-tp.conf 生成 → エンジンビルド → venv 構築
 nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK のパスを設定
 ./scripts/tp/run.sh         # 事前チェック → メモリ保護設定 → サーバ起動
