@@ -1,0 +1,998 @@
+// Step 4b: an arena row answered out of a `.bank128` instead of out of the mother ship (src/l4_bank.hpp,
+// docs/step4_unified_bank_catalog_design.md 7). CPU only: no CUDA, no card, and every byte compared is a byte this
+// run wrote itself.
+//
+// What has to be true before the tier is allowed to read rows out of banks (design 7's contract):
+//
+//   1. the two roads give the same bytes. The arena has always been filled by slicing three GGUF tensors one expert
+//      at a time (expert_fill::fill_row, the loader's own slicing); a bank row is one contiguous span in the order
+//      gate | up | down. So the bank road is one pread plus a gather per card, and this desk builds both roads out of
+//      the same three mappings and compares them byte for byte -- for two cards, for two layers whose rows are
+//      different widths (the mother ship's 48 layers have seven different row widths, and a bank is cut for one of
+//      them), and against l2_naturalize.hpp's gather_card, which is the third place this layout is spelled.
+//   2. every mismatch is a refusal, and a refusal is the file read this run has always done: a row whose recorded
+//      length is one byte off, a row whose two matrix names are another model's, a payload that no longer folds to
+//      the value the cut sealed, an asset on the archive (a decode miss may not reach for a platter), a delta bank
+//      whose bytes add onto a base nobody decodes here, a row the ledger leaves to the original, and a seat smaller
+//      than the slice. Each one counted in the column that names it, and each one answered by the GGUF afterwards.
+//   3. a layer this model cannot describe is refused once and named, and a layer nobody described yet is not a
+//      decision at all -- describing it later still lets its rows answer out of the bank.
+//   4. FNX_L4_BANK_FILL unset, or FNX_L4_CATALOG unset, is nothing at all: no table read, no bank opened, no scratch
+//      grown, no row counted and not one word printed. Measured as bytes, in a forked child with its own stderr.
+//
+// The knobs are read once per process (both headers hold theirs as a pointer in a static -- the fatbin trap step1
+// design 5 and step3 design 10.8 record), so every scenario below runs in its own child, which sets its environment
+// before either header is first asked.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../src/bank128.hpp"
+#include "../src/expert_fill.hpp"
+#include "../src/l2_naturalize.hpp"
+#include "../src/l4_bank.hpp"
+#include "../src/l4_catalog.hpp"
+#include "../src/tier_catalog.hpp"
+
+namespace book = fnx::bank128;
+namespace bankcls = fnx::l2::bankcls;
+namespace tier = fnx::tier;
+namespace nat = fnx::nat;
+namespace l4bank = fnx::l4bank;
+namespace l4cat = fnx::l4cat;
+namespace expert_fill = fnx::expert_fill;
+using namespace fnx::l4cat;
+
+static int fails = 0;
+static void check(bool ok, const std::string& m) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", m.c_str());
+        ++fails;
+    }
+}
+
+static const int kNL = 48;              // model.hpp:43, the shape this split's engine is built with
+static const int kNEXP = 512;
+static const std::size_t kBankBytes = 134217728;   // 128 MiB: one bank, and nothing else
+static const int kNexp = 8;                        // experts this desk actually cuts; the ledger is sparse on purpose
+
+// ------------------------------------------------------------------ one layer, said twice
+//
+// The fixture's layer is plain numbers: the FF width it was cut at, one gate row's bytes at that width, down's rows
+// and its 32-value block width, and how the two cards divide the width. Everything else -- a card's seat, an arena
+// row, a bank row -- is arithmetic over those, and the same arithmetic appears in three headers.
+struct Geom {
+    int layer = 0;
+    int ffn = 0;                // the whole FF width a row was cut at
+    int cut = 0;                // where card 1's slice starts
+    std::size_t gu_row = 0;     // one gate row (and one up row) at the full width
+    long long dn_out = 0;       // down's output rows, held whole by every card
+    std::size_t dn_type = 0;    // one 32-value block of a down row
+    const char* gu_name = "iq4_xs";
+    const char* dn_name = "iq4_nl";
+
+    std::size_t ff(int card) const { return card == 0 ? (std::size_t) cut : (std::size_t) (ffn - cut); }
+    std::size_t gu_stride(int card) const { return 2 * ff(card) * gu_row; }
+    std::size_t dn_row_bytes() const { return ((std::size_t) ffn / 32) * dn_type; }
+    std::size_t dn_stride(int card) const { return (std::size_t) dn_out * ((ff(card) / 32) * dn_type); }
+    std::size_t seat(int card) const { return gu_stride(card) + dn_stride(card); }
+    std::size_t arena() const { return seat(0) + seat(1); }
+    std::size_t gu_bytes() const { return 2 * (std::size_t) ffn * gu_row; }
+    std::size_t wide_bytes() const { return gu_bytes() + (std::size_t) dn_out * dn_row_bytes(); }
+    std::size_t gu_mat() const { return (std::size_t) ffn * gu_row; }
+};
+
+// The mother ship's two layers, at two different widths: layer 47's row and a narrower layer's, so a bank cut for
+// one cannot answer the other by accident.
+static Geom geom47() {
+    Geom g;
+    g.layer = 47;
+    g.ffn = 1024;
+    g.cut = 512;
+    g.gu_row = 128;
+    g.dn_out = 64;
+    g.dn_type = 32;
+    return g;
+}
+static Geom geom12() {
+    Geom g;
+    g.layer = 12;
+    g.ffn = 768;
+    g.cut = 384;
+    g.gu_row = 96;
+    g.dn_out = 32;
+    g.dn_type = 32;
+    return g;
+}
+
+// The three mappings of a layer, filled with bytes that depend on where they sit. Zeros would pass a gather that
+// copied nothing, so every byte here is a different one.
+struct Src {
+    std::vector<unsigned char> gate, up, down;
+    std::size_t gu_mat = 0, dn_mat = 0, dn_row = 0;
+};
+
+static unsigned char byte_of(unsigned long long mix) {
+    unsigned long long h = mix * 0x9e3779b97f4a7c15ULL + 0x100000001b3ULL;
+    h ^= h >> 29;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 32;
+    return (unsigned char) (h & 0xffu);
+}
+
+static void fill_src(const Geom& g, Src& s) {
+    s.gu_mat = g.gu_mat();
+    s.dn_row = g.dn_row_bytes();
+    s.dn_mat = (std::size_t) g.dn_out * s.dn_row;
+    s.gate.assign((std::size_t) kNexp * s.gu_mat, 0);
+    s.up.assign((std::size_t) kNexp * s.gu_mat, 0);
+    s.down.assign((std::size_t) kNexp * s.dn_mat, 0);
+    for (int e = 0; e < kNexp; ++e) {
+        for (std::size_t k = 0; k < s.gu_mat; ++k) {
+            s.gate[(std::size_t) e * s.gu_mat + k] = byte_of((unsigned long long) (g.layer * 17 + 1) * 1000003ULL +
+                                                              (unsigned long long) e * 7919ULL + (unsigned long long) k);
+            s.up[(std::size_t) e * s.gu_mat + k] = byte_of((unsigned long long) (g.layer * 23 + 2) * 1000003ULL +
+                                                            (unsigned long long) e * 7919ULL + (unsigned long long) k);
+        }
+        for (std::size_t k = 0; k < s.dn_mat; ++k)
+            s.down[(std::size_t) e * s.dn_mat + k] =
+                byte_of((unsigned long long) (g.layer * 31 + 3) * 1000003ULL + (unsigned long long) e * 104729ULL +
+                        (unsigned long long) k);
+    }
+}
+
+// The row the loader would have packed for one expert: gate, up, down end to end. This is exactly what a bank holds.
+static std::vector<unsigned char> wide_row(const Geom& g, const Src& s, int e) {
+    std::vector<unsigned char> out(g.wide_bytes(), 0);
+    unsigned char* at = out.data();
+    std::memcpy(at, s.gate.data() + (std::size_t) e * s.gu_mat, s.gu_mat);
+    at += s.gu_mat;
+    std::memcpy(at, s.up.data() + (std::size_t) e * s.gu_mat, s.gu_mat);
+    at += s.gu_mat;
+    std::memcpy(at, s.down.data() + (std::size_t) e * s.dn_mat, s.dn_mat);
+    return out;
+}
+
+// The GGUF road: the geometry model.cpp's cold fill and l2_banks.cu's refill have always used, for one card.
+static bool gguf_geo(const Geom& g, const Src& s, int card, expert_fill::RowGeo& out) {
+    expert_fill::GeoIn in;
+    in.ff0 = card == 0 ? 0 : g.cut;
+    in.ff1 = card == 0 ? g.cut : g.ffn;
+    in.gate.p = s.gate.data();
+    in.gate.nbytes = s.gate.size();
+    in.gate.type = 10;                 // compared, never interpreted
+    in.gate.ne0 = g.ffn;
+    in.gate.ne1 = g.ffn;
+    in.gate.ne2 = kNexp;
+    in.gate.row_bytes = g.gu_row;
+    in.up = in.gate;
+    in.up.p = s.up.data();
+    in.down.p = s.down.data();
+    in.down.nbytes = s.down.size();
+    in.down.type = 12;
+    in.down.ne0 = g.ffn;
+    in.down.ne1 = g.dn_out;
+    in.down.ne2 = kNexp;
+    in.down.row_bytes = s.dn_row;
+    in.dn_block = 32;
+    in.dn_type_bytes = g.dn_type;
+    in.min_experts = kNexp;
+    return expert_fill::row_geometry(in, out);
+}
+
+// ------------------------------------------------------------------ the files
+static long long file_size(const std::string& path) {
+    struct stat st;
+    return ::stat(path.c_str(), &st) == 0 ? (long long) st.st_size : -1;
+}
+
+static std::string scratch() {
+    static std::string dir;
+    if (!dir.empty()) return dir;
+    char tmpl[512];
+    std::snprintf(tmpl, sizeof(tmpl), "%s/l4bank-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    const char* made = mkdtemp(tmpl);
+    dir = made ? made : "/tmp/l4bank-fallback";
+    return dir;
+}
+
+static bool put_sparse(const std::string& path, std::size_t bytes) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    const bool ok = ::ftruncate(fd, (off_t) bytes) == 0;
+    ::close(fd);
+    return ok;
+}
+
+static bool write_at(const std::string& path, std::size_t off, const unsigned char* p, std::size_t n) {
+    const int fd = ::open(path.c_str(), O_RDWR);
+    if (fd < 0) return false;
+    std::size_t at = 0;
+    while (at < n) {
+        const ssize_t w = ::pwrite(fd, p + at, n - at, (off_t) (off + at));
+        if (w <= 0) {
+            ::close(fd);
+            return false;
+        }
+        at += (std::size_t) w;
+    }
+    ::close(fd);
+    return true;
+}
+
+static bool stat_as(const std::string& path, unsigned long long& size, long long& mtime_ns) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) return false;
+    size = (unsigned long long) st.st_size;
+    mtime_ns = (long long) st.st_mtime * 1000000000LL + (long long) st.st_mtim.tv_nsec;
+    return true;
+}
+
+// One row as the bank's index will record it. `crc` 0 means "fold the bytes you were given", which is the honest
+// answer; a caller that wants a bank that lies says so by naming a value.
+struct Cut {
+    long long row_id = 0;
+    std::vector<unsigned char> bytes;
+    std::string dtype = "iq4_xs";
+    std::string quant = "iq4_nl";
+    unsigned long long crc = 0;
+};
+
+// Cut a bank: the payload written end to end at the offsets the index will name, and the index beside it. The file is
+// sparse out to 128 MiB because a bank is 128 MiB and a reader refuses anything else.
+static bool cut_bank(const std::string& path, const std::string& model_id, const std::string& tier_hint,
+                     const std::vector<Cut>& rows, std::string& err, unsigned char tag = book::TagGgufRow) {
+    if (!put_sparse(path, kBankBytes)) {
+        err = "cannot make " + path;
+        return false;
+    }
+    book::Idx ix;
+    ix.payload_class = (unsigned char) bankcls::ColdStream;
+    ix.tag = tag;
+    ix.family = "qwen";
+    ix.model_id = model_id;
+    ix.bank_index = 0;
+    ix.tier_hint = tier_hint;
+    ix.source.file_format = "gguf";
+    ix.source.path_knob = "${L4B_SRC}";
+    ix.source.payload_off = 0;
+    ix.source.payload_bytes = 1u << 20;
+    ix.source.dtype = "iq4_xs";
+    ix.source.size = 1ULL << 30;
+    ix.source.mtime = 1700000000;
+    std::size_t at = 0;
+    for (std::size_t k = 0; k < rows.size(); ++k) {
+        const Cut& c = rows[k];
+        if (!write_at(path, at, c.bytes.data(), c.bytes.size())) {
+            err = "cannot write row " + std::to_string(c.row_id) + " of " + path;
+            return false;
+        }
+        book::Row r;
+        r.row_id = c.row_id;
+        r.off_in_bank = at;
+        r.bytes = c.bytes.size();
+        r.dtype = c.dtype;
+        r.quant = c.quant;
+        r.crc64 = c.crc ? c.crc : book::crc64_xz(c.bytes.data(), c.bytes.size());
+        ix.rows.push_back(r);
+        at += r.bytes;
+    }
+    ix.payload_crc64 = 0x0123456789abcdefULL;
+    if (book::delta_tag(tag)) {
+        ix.delta.kind = book::tag_name(tag);
+        ix.delta.base_digest = "5a43dd85f6b147f4";   // a crc-64/xz of the base, 16 hex: the 4b form
+        ix.delta.rank = 4;
+    }
+    return book::write_idx(book::idx_path(path), ix, err);
+}
+
+static tier::Asset bank_asset(const std::string& knob, const std::string& leaf, const std::string& where,
+                              long long row_base, const std::string& format_tag = "GGUF_ROW") {
+    tier::Asset a;
+    a.path_knob = knob + "/" + leaf;
+    a.idx_knob = a.path_knob + book::IDX_SUFFIX;
+    a.tier_hint = where;
+    a.payload_class = (unsigned char) bankcls::ColdStream;
+    a.format_tag = format_tag;   // the ledger line has to carry the tag its index carries, or the ledger refuses the asset
+    a.row_base = row_base;
+    std::string got, e;
+    unsigned long long sz = 0;
+    long long mt = 0;
+    if (book::resolve_ref(a.path_knob, got, e) && stat_as(got, sz, mt)) {
+        a.size = sz;
+        a.mtime_ns = mt;
+    } else {
+        a.size = kBankBytes;
+        a.mtime_ns = 1700000001000000000LL;
+    }
+    a.payload_crc64 = 0x0123456789abcdefULL;
+    return a;
+}
+
+static tier::Asset gguf_asset(const std::string& knob, const std::string& leaf) {
+    tier::Asset a;
+    a.path_knob = knob + "/" + leaf;
+    a.idx_knob = "";
+    a.tier_hint = "nvme";
+    a.payload_class = (unsigned char) bankcls::ColdStream;
+    a.format_tag = "GGUF_ROW";
+    std::string got, e;
+    unsigned long long sz = 0;
+    long long mt = 0;
+    if (book::resolve_ref(a.path_knob, got, e) && stat_as(got, sz, mt)) {
+        a.size = sz;
+        a.mtime_ns = mt;
+    }
+    return a;
+}
+
+static bool write_ledger(const std::string& path, const std::string& model_id, const std::vector<tier::Asset>& assets,
+                         std::string& err) {
+    tier::Manifest m;
+    m.model_id = model_id;
+    m.family = "qwen";
+    m.quant = "iq4_xs";
+    m.arch_note = "the Step 4b desk fixture: two layers' banks, one archive bank, and the original for the rest";
+    m.nvme_knob = "${L4B_NVME}";
+    m.hdd_knob = "${L4B_HDD}";
+    m.assets = assets;
+    m.split.bank_bytes = kBankBytes;
+    m.split.rows_per_bank_max = 10;
+    m.split.generated_at = "1700000000";
+    m.split.tool_version = "l4_bank_fill_test-1";
+    return tier::write_manifest(path, m, err);
+}
+
+// ------------------------------------------------------------------ the fixture
+//
+// Every bank this desk needs, in two directories the manifest reaches by knob. The files are built once, in the
+// parent, before any child has read a knob.
+struct Fixture {
+    std::string nvme, hdd, manifest, model_id = "l4b-desk";
+    Geom a = geom47(), b = geom12();
+    Src sa, sb;
+    std::vector<int> rows47;   // the experts layer 47's bank actually holds
+};
+
+// The files, built once by the parent: re-cutting a bank in a child would move its mtime, and a ledger that records
+// a size and a time would then call its own bank stale. The byte buffers each scenario compares against are filled
+// separately, in the process that needs them.
+static bool build_files() {
+    Fixture f;                 // paths, the two geometries and their bytes: the ledger and the banks are what outlive us
+    const std::string root = scratch();
+    f.nvme = root + "/nvme";
+    f.hdd = root + "/hdd";
+    ::mkdir(root.c_str(), 0775);
+    ::mkdir(f.nvme.c_str(), 0775);
+    ::mkdir(f.hdd.c_str(), 0775);
+    setenv("L4B_NVME", f.nvme.c_str(), 1);
+    setenv("L4B_HDD", f.hdd.c_str(), 1);
+    setenv("L4B_SRC", (f.nvme + "/mother.gguf").c_str(), 1);
+    f.rows47 = {0, 1, 2, 3};
+    fill_src(f.a, f.sa);
+    fill_src(f.b, f.sb);
+
+    // the original: an asset with no index beside it, which is what the rest of the model means
+    put_sparse(f.nvme + "/mother.gguf", 1ULL << 20);
+
+    std::string err;
+    std::vector<tier::Asset> assets;
+
+    // 1. layer 47's bank, cut honestly: rows 0..3 of this desk's model, at row_base 47 * 512
+    {
+        std::vector<Cut> rows;
+        for (int e : f.rows47) {
+            Cut c;
+            c.row_id = e;
+            c.bytes = wide_row(f.a, f.sa, e);
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-l47.bank128", f.model_id, "nvme", rows, err)) {
+            std::printf("FAIL: the layer 47 bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-l47.bank128", "nvme", 47LL * 512LL));
+    }
+    // 2. a narrower layer, its own bank: the same header, another row width
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 5;
+            c.bytes = wide_row(f.b, f.sb, 5);
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-l12.bank128", f.model_id, "nvme", rows, err)) {
+            std::printf("FAIL: the layer 12 bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-l12.bank128", "nvme", 12LL * 512LL));
+    }
+    // 3. a bank whose row is one byte longer than this layer's: cut for another width, and nothing else says so
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 96;
+            c.bytes = wide_row(f.a, f.sa, 0);
+            c.bytes.push_back(0x5a);
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-wide.bank128", f.model_id, "nvme", rows, err)) {
+            std::printf("FAIL: the wrong-width bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-wide.bank128", "nvme", 16LL * 512LL));
+    }
+    // 4. a bank that names another model's two matrices at the right length
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 200;
+            c.bytes = wide_row(f.a, f.sa, 1);
+            c.dtype = "q4_k";
+            c.quant = "q4_k";
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-names.bank128", f.model_id, "nvme", rows, err)) {
+            std::printf("FAIL: the wrong-names bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-names.bank128", "nvme", 16LL * 512LL));
+    }
+    // 5. a bank whose payload no longer folds to the value its index sealed
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 300;
+            c.bytes = wide_row(f.a, f.sa, 2);
+            c.crc = 0x0f0f0f0f0f0f0f0fULL;
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-crc.bank128", f.model_id, "nvme", rows, err)) {
+            std::printf("FAIL: the bad-check bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-crc.bank128", "nvme", 16LL * 512LL));
+    }
+    // 6. a bank on the archive: the same bytes, a platter's word about itself
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 448;
+            c.bytes = wide_row(f.a, f.sa, 3);
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.hdd + "/l4b-platter.bank128", f.model_id, "hdd", rows, err)) {
+            std::printf("FAIL: the archive bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_HDD}", "l4b-platter.bank128", "hdd", 47LL * 512LL));
+    }
+    // 7. a difference bank: its bytes add onto a base, and the arena fills whole rows
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 400;
+            c.bytes = wide_row(f.a, f.sa, 0);
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-delta.bank128", f.model_id, "nvme", rows, err, book::TagLowrankDelta)) {
+            std::printf("FAIL: the delta bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-delta.bank128", "nvme", 16LL * 512LL, book::tag_name(book::TagLowrankDelta)));
+    }
+    // 8. a layer whose rows a bank would answer, but which the fill is never told about
+    {
+        std::vector<Cut> rows;
+        {
+            Cut c;
+            c.row_id = 7;
+            c.bytes = wide_row(f.b, f.sb, 5);
+            rows.push_back(c);
+        }
+        if (!cut_bank(f.nvme + "/l4b-undescribed.bank128", f.model_id, "nvme", rows, err)) {
+            std::printf("FAIL: the undescribed layer's bank would not be cut: %s\n", err.c_str());
+            ++fails;
+        }
+        assets.push_back(bank_asset("${L4B_NVME}", "l4b-undescribed.bank128", "nvme", 30LL * 512LL));
+    }
+    assets.push_back(gguf_asset("${L4B_NVME}", "mother.gguf"));
+
+    f.manifest = f.nvme + "/l4b.manifest";
+    if (!write_ledger(f.manifest, f.model_id, assets, err)) {
+        std::printf("FAIL: the ledger would not stand: %s\n", err.c_str());
+        ++fails;
+    }
+    return fails == 0;
+}
+
+static void load_fixture(Fixture& f) {
+    f.nvme = scratch() + "/nvme";
+    f.hdd = scratch() + "/hdd";
+    f.manifest = f.nvme + "/l4b.manifest";
+    f.rows47 = {0, 1, 2, 3};
+    fill_src(f.a, f.sa);
+    fill_src(f.b, f.sb);
+}
+
+// ------------------------------------------------------------------ the geometry the fill agrees to
+static l4bank::CardSlice slice_of(const Geom& g, int card) {
+    l4bank::CardSlice c;
+    c.ff0 = card == 0 ? 0 : g.cut;
+    c.ff1 = card == 0 ? g.cut : g.ffn;
+    c.gu_row_bytes = g.gu_row;
+    c.gu_n_in = (std::size_t) g.ffn;
+    c.dn_n_out = (std::size_t) g.dn_out;
+    c.dn_type_bytes = g.dn_type;
+    c.gu_stride = g.gu_stride(card);
+    c.dn_stride = g.dn_stride(card);
+    return c;
+}
+
+static bool describe(const Geom& g, std::string& why) {
+    l4bank::CardSlice cs[2] = {slice_of(g, 0), slice_of(g, 1)};
+    return l4bank::layer_setup(g.layer, cs, 2, g.arena(), g.gu_name, g.dn_name, why);
+}
+
+// The naturalize geometry for the same layer, so the third spelling of this layout can be compared too.
+static bool describe_nat(const Geom& g, nat::WideGeo& out, std::string& why) {
+    nat::CardGeo cg[2];
+    for (int t = 0; t < 2; ++t) {
+        const l4bank::CardSlice c = slice_of(g, t);
+        cg[(size_t) t] = {c.ff0, c.ff1, c.gu_row_bytes, c.gu_n_in, c.dn_n_out, c.dn_type_bytes, c.gu_stride, c.dn_stride};
+    }
+    return nat::wide_geometry(cg, 2, out, why);
+}
+
+// A ledger, opened the way the engine's boundary opens one: from the knob, into a table over this model's rows.
+static bool open_ledger(Ledger& L, std::string& why) {
+    if (!L.opened() && !L.open(kNL, kNEXP, "", why)) return false;
+    l4bank::use_ledger(&L);
+    return true;
+}
+
+// ------------------------------------------------------------------ scenario 1: the two roads, byte for byte
+static int road_parity() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why) || !describe(f.b, why)) {
+        std::printf("FAIL: a fixture layer was refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    nat::WideGeo wa, wb;
+    if (!describe_nat(f.a, wa, why) || !describe_nat(f.b, wb, why)) {
+        std::printf("FAIL: naturalize refused the same geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (wa.bytes != f.a.wide_bytes() || wb.bytes != f.b.wide_bytes()) {
+        std::printf("FAIL: the two geometries disagree about a row: %zu / %zu against %zu / %zu\n", (size_t) wa.bytes,
+                    (size_t) wb.bytes, f.a.wide_bytes(), f.b.wide_bytes());
+        ++fails;
+    }
+
+    for (int e : f.rows47) {
+        for (int t = 0; t < 2; ++t) {
+            const std::size_t need = f.a.seat(t);
+            std::vector<char> by_bank(need, 0), by_file(need, 0), by_nat(need, 0);
+            std::string w;
+            const bool got = l4bank::fill_card(f.a.layer, e, t, by_bank.data(), need, w);
+            if (!got) {
+                std::printf("FAIL: layer 47 expert %d card %d did not answer out of its bank: %s\n", e, t, w.c_str());
+                ++fails;
+                continue;
+            }
+            expert_fill::RowGeo rg;
+            if (!gguf_geo(f.a, f.sa, t, rg) || !expert_fill::fill_row(rg, e, by_file.data())) {
+                std::printf("FAIL: layer 47 expert %d card %d did not answer out of the file\n", e, t);
+                ++fails;
+                continue;
+            }
+            if (std::memcmp(by_bank.data(), by_file.data(), need) != 0) {
+                std::size_t at = 0;
+                while (at < need && by_bank[at] == by_file[at]) ++at;
+                std::printf("FAIL: layer 47 expert %d card %d reads byte %zu of %zu differently out of the bank and "
+                            "out of the file (%02x against %02x)\n",
+                            e, t, at, need, (unsigned char) by_bank[at], (unsigned char) by_file[at]);
+                ++fails;
+            }
+            if (!nat::gather_card(wa, t, (const unsigned char*) wide_row(f.a, f.sa, e).data(), wa.bytes,
+                                  (unsigned char*) by_nat.data(), need, w) ||
+                std::memcmp(by_bank.data(), by_nat.data(), need) != 0) {
+                std::printf("FAIL: layer 47 expert %d card %d and naturalize's gather disagree: %s\n", e, t, w.c_str());
+                ++fails;
+            }
+        }
+    }
+    // the narrower layer, same two roads
+    {
+        const std::size_t need = f.b.seat(1);
+        std::vector<char> by_bank(need, 0), by_file(need, 0);
+        std::string w;
+        if (!l4bank::fill_card(f.b.layer, 5, 1, by_bank.data(), need, w)) {
+            std::printf("FAIL: layer 12 expert 5 card 1 did not answer out of its bank: %s\n", w.c_str());
+            ++fails;
+        } else {
+            expert_fill::RowGeo rg;
+            if (!gguf_geo(f.b, f.sb, 1, rg) || !expert_fill::fill_row(rg, 5, by_file.data())) {
+                std::printf("FAIL: layer 12 expert 5 card 1 did not answer out of the file\n");
+                ++fails;
+            } else if (std::memcmp(by_bank.data(), by_file.data(), need) != 0) {
+                std::printf("FAIL: layer 12 expert 5 card 1 reads its slice differently out of the bank\n");
+                ++fails;
+            }
+        }
+    }
+    const l4bank::Counts& c = l4bank::counts();
+    check(c.rows == 5, "five rows answered out of a bank, and the count says " + std::to_string(c.rows));
+    check(c.slices == 9, "nine card slices were gathered, and the count says " + std::to_string(c.slices));
+    check(c.banks == 2, "two bank files were opened for five rows, and the count says " + std::to_string(c.banks));
+    check(c.width == 0 && c.name == 0 && c.crc == 0 && c.archive == 0 && c.open == 0 && c.delta == 0,
+          "nothing honest was refused (width " + std::to_string(c.width) + " / names " + std::to_string(c.name) +
+              " / check " + std::to_string(c.crc) + " / archive " + std::to_string(c.archive) + " / open " +
+              std::to_string(c.open) + " / delta " + std::to_string(c.delta) + ")");
+    check(c.pread_ms >= 0 && (long long) c.bytes > 0,
+          "the reads were timed and the bytes counted (" + std::to_string(c.bytes) + " bytes in " +
+              std::to_string(c.pread_ms) + " ms)");
+    check(l4bank::decided_bank(f.a.layer, 0) && l4bank::decided_bank(f.b.layer, 5),
+          "a decided row stays decided, and the read-ahead can ask it without opening a bank");
+    check(!l4bank::decided_bank(f.a.layer, 511), "a row nobody asked about is not decided");
+    check((unsigned long long) c.bytes == 4ull * f.a.arena() + f.b.seat(1),
+          "and the bytes are the seats that landed and nothing else: " + std::to_string(c.bytes) + " against " +
+              std::to_string(4ull * f.a.arena() + f.b.seat(1)));
+
+    // and the same row again, after another row has used the one scratch in between
+    {
+        std::vector<char> first(f.a.seat(0), 0), again(f.a.seat(0), 0);
+        std::string w;
+        std::vector<char> other(f.b.seat(0), 0);
+        l4bank::fill_card(f.b.layer, 5, 0, other.data(), other.size(), w);
+        l4bank::fill_card(f.a.layer, 2, 0, again.data(), again.size(), w);
+        if (!l4bank::fill_card(f.a.layer, 2, 0, first.data(), first.size(), w) || first != again || first.empty()) {
+            std::printf("FAIL: a row read after another row through the same scratch came back different\n");
+            ++fails;
+        }
+    }
+
+    // the one line the Gate C runner reads, printed and parsed back
+    std::fflush(stderr);
+    const std::string logpath = scratch() + "/say.txt";
+    const int saved = dup(2);
+    const int fd = open(logpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        dup2(fd, 2);
+        l4bank::say("desk");
+        std::fflush(stderr);
+        close(fd);
+        dup2(saved, 2);
+        ::close(saved);
+        std::string text, e;
+        if (book::read_small(logpath, text, e) && text.find("fnx: l4fill: desk:") == 0) {
+            long long r = -1, ms = -1, bk = -1, sl = -1;
+            double mib = -1.0;
+            if (std::sscanf(text.c_str(),
+                            "fnx: l4fill: desk: %lld row(s) and %lf MiB gathered out of .bank128 in %lld ms (%lld "
+                            "bank file(s) opened, %lld slice(s)",
+                            &r, &mib, &ms, &bk, &sl) != 5) {
+                std::printf("FAIL: the l4fill line does not read back: %s\n", text.substr(0, 200).c_str());
+                ++fails;
+            } else {
+                check(r == c.rows && bk == c.banks && sl == c.slices && ms == c.pread_ms,
+                      "the l4fill line says the same figures the counters hold");
+                check(text.find("refused no entry") != std::string::npos &&
+                      text.find("archive") != std::string::npos && text.find("crc") != std::string::npos,
+                      "the l4fill line names every refusal column a Gate C has to read");
+            }
+        } else {
+            std::printf("FAIL: nothing was printed about the bank fill: %s\n", e.c_str());
+            ++fails;
+        }
+    }
+    return fails;
+}
+
+// ------------------------------------------------------------------ scenario 2: every refusal, counted
+static int refusals() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    // The four banks that refuse live under layer 16, so layer 16 has to be described before any of them can be
+    // judged: an undescribed layer is not a refusal, and the whole point of that rule is that it costs no count.
+    Geom h = geom47();
+    h.layer = 16;
+    if (!describe(h, why)) {
+        std::printf("FAIL: layer 16 refused layer 47's geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    std::vector<char> buf(f.a.wide_bytes(), 0);
+    std::string w;
+
+    // the row the ledger leaves to the original: expert 4 of layer 47 has no bank line, and the file has it
+    check(!l4bank::fill_card(47, 4, 0, buf.data(), f.a.seat(0), w), "the original answers its own row");
+    check(l4bank::counts().no_entry >= 1, "and that is counted as no entry, not as a failure");
+    {
+        expert_fill::RowGeo rg;
+        check(gguf_geo(f.a, f.sa, 0, rg) && expert_fill::fill_row(rg, 4, buf.data()),
+              "the file road still answers a row the ledger does not know");
+    }
+
+    // a row whose recorded length is one byte off (layer 16 expert 96)
+    check(!l4bank::fill_card(16, 96, 0, buf.data(), f.a.seat(0), w), "a bank cut at another width is refused");
+    check(w.find("is") != std::string::npos && w.find("bytes") != std::string::npos,
+          "and the refusal names both lengths");
+    check(l4bank::counts().width >= 1, "counted in the width column");
+
+    // another model's two matrices, at the right length (layer 16 expert 200)
+    check(!l4bank::fill_card(16, 200, 0, buf.data(), f.a.seat(0), w), "a bank of another model's weights is refused");
+    check(w.find("q4_k") != std::string::npos, "and the refusal says what the bank called them");
+    check(l4bank::counts().name >= 1, "counted in the names column");
+
+    // a payload that no longer folds to the sealed value (layer 16 expert 300)
+    check(!l4bank::fill_card(16, 300, 0, buf.data(), f.a.seat(0), w), "a payload that moved is refused");
+    check(l4bank::counts().crc >= 1, "counted as a check-value disagreement");
+
+    // an asset on the archive, which a decode miss may not reach for (layer 47 expert 448)
+    check(!l4bank::fill_card(47, 448, 0, buf.data(), f.a.seat(0), w), "a platter row is refused on the hot route");
+    check(w.find("hdd") != std::string::npos, "and the refusal says the archive");
+    check(l4bank::counts().archive >= 1, "counted in the archive column");
+
+    // a difference bank, whose bytes are not a row (layer 16 expert 400)
+    check(!l4bank::fill_card(16, 400, 0, buf.data(), f.a.seat(0), w), "a delta bank is refused by the arena fill");
+    check(w.find("LOWRANK_DELTA") != std::string::npos, "and the refusal names the tag");
+    check(l4bank::counts().delta >= 1, "counted in the delta column");
+
+    // a seat smaller than the slice it was handed
+    {
+        std::vector<char> small(f.a.seat(0) - 1, 0);
+        check(!l4bank::fill_card(47, 1, 0, small.data(), small.size(), w), "a seat too small is refused with both sizes");
+        check(w.find(std::to_string(f.a.seat(0))) != std::string::npos, "and the refusal says the slice's own length");
+    }
+
+    // a layer nobody described: not a refusal, and not a decision either
+    {
+        const l4bank::Counts before = l4bank::counts();
+        std::vector<char> b2(f.b.seat(0), 0);
+        check(!l4bank::fill_card(30, 7, 0, b2.data(), b2.size(), w), "a layer nobody described answers from the file");
+        const l4bank::Counts after = l4bank::counts();
+        check(before.width == after.width && before.no_entry == after.no_entry && before.archive == after.archive &&
+                  before.open == after.open && before.name == after.name && before.crc == after.crc &&
+                  before.rows == after.rows && before.banks == after.banks,
+              "and asking about it judged nothing: no width, no entry, no bank opened, no row answered"
+              " -- the caller's own GGUF column moves, because the caller did go to the file");
+        Geom g = geom12();
+        g.layer = 30;
+        check(describe(g, w), "describing it afterwards is answered");
+        check(l4bank::fill_card(30, 7, 0, b2.data(), b2.size(), w), "and its rows do answer out of the bank");
+    }
+    return fails;
+}
+
+// ------------------------------------------------------------------ scenario 3: a geometry this model cannot describe
+static int geometry_refusals() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    const Geom g = geom47();
+    l4bank::CardSlice ok[2] = {slice_of(g, 0), slice_of(g, 1)};
+
+    {   // a gap: card 1 starts above where card 0 stopped, and its own seat still matches its own slice
+        l4bank::CardSlice cs[2] = {ok[0], slice_of(g, 1)};
+        cs[1].ff0 = g.cut + 32;
+        cs[1].gu_stride = 2 * (std::size_t) (g.ffn - cs[1].ff0) * g.gu_row;
+        cs[1].dn_stride = (std::size_t) g.dn_out * ((std::size_t) (g.ffn - cs[1].ff0) / 32) * g.dn_type;
+        check(!l4bank::layer_setup(g.layer, cs, 2, cs[0].gu_stride + cs[0].dn_stride + cs[1].gu_stride + cs[1].dn_stride,
+                                   g.gu_name, g.dn_name, why),
+              "a card that does not start where the last one ended is refused");
+        check(why.find(std::to_string(g.cut + 32)) != std::string::npos && why.find(std::to_string(g.cut)) != std::string::npos,
+              "and the refusal names both ends of the gap");
+    }
+    {   // a seat that is not its own slice
+        l4bank::CardSlice cs[2] = {ok[0], ok[1]};
+        cs[1].gu_stride = g.gu_stride(1) + 4096;
+        check(!l4bank::layer_setup(g.layer, cs, 2, g.arena(), g.gu_name, g.dn_name, why),
+              "a seat bigger than its slice is refused");
+    }
+    {   // an arena row one byte off the bank row
+        check(!l4bank::layer_setup(g.layer, ok, 2, g.arena() - 1, g.gu_name, g.dn_name, why),
+              "an arena row one byte away from the bank row is refused");
+        check(why.find(std::to_string(g.arena() - 1)) != std::string::npos, "and both figures are named");
+    }
+    {   // cards that disagree about the layer
+        l4bank::CardSlice cs[2] = {ok[0], ok[1]};
+        cs[1].dn_type_bytes = 16;
+        check(!l4bank::layer_setup(g.layer, cs, 2, g.arena(), g.gu_name, g.dn_name, why),
+              "two cards that disagree about a layer are refused");
+    }
+    {   // a slice that is not whole 32-value blocks
+        l4bank::CardSlice cs[2] = {ok[0], ok[1]};
+        cs[1].ff1 = g.ffn - 1;
+        check(!l4bank::layer_setup(g.layer, cs, 2, g.arena(), g.gu_name, g.dn_name, why),
+              "a slice that is not whole 32-value blocks is refused");
+    }
+    {   // no names: nothing to tell this bank from another model's
+        check(!l4bank::layer_setup(g.layer, ok, 2, g.arena(), "", g.dn_name, why),
+              "a layer with no matrix name is refused before any bank is opened");
+    }
+    {   // three cards, and a row that only divides between two
+        check(!l4bank::layer_setup(g.layer, ok, 3, g.arena(), g.gu_name, g.dn_name, why),
+              "a card count the slices do not answer is refused");
+    }
+    return fails;
+}
+
+// ------------------------------------------------------------------ scenario 4: off is nothing at all
+//
+// A knob unset is a claim about bytes, so it is measured as bytes: the child's stderr is redirected into a file and
+// the file has to be empty, and no bank may be opened and no counter may move.
+static int off_is_nothing() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!L.open(kNL, kNEXP, "", why)) {
+        std::printf("FAIL: the ledger would not open with the fill off: %s\n", why.c_str());
+        return fails + 1;
+    }
+    check(!l4bank::on(), "FNX_L4_BANK_FILL unset means the fill is off whatever the ledger says");
+    check(!l4bank::has_ledger(), "and the fill was never handed a table to ask");
+
+    std::vector<char> buf(f.a.wide_bytes(), 0);
+    std::string w;
+    check(!l4bank::fill_card(47, 0, 0, buf.data(), f.a.seat(0), w), "a row the bank would answer is not answered");
+    check(w.empty(), "and no reason is carried back, because nothing was asked");
+    check(!l4bank::fill_card(16, 96, 0, buf.data(), f.a.seat(0), w), "a row the fill would refuse is not answered either");
+    check(!l4bank::decided_bank(47, 0), "and nothing is decided");
+
+    const l4bank::Counts c = l4bank::counts();
+    check(c.rows == 0 && c.bytes == 0 && c.slices == 0 && c.banks == 0 && c.gguf == 0 && c.no_entry == 0 &&
+              c.archive == 0 && c.width == 0 && c.name == 0 && c.open == 0 && c.delta == 0 && c.crc == 0,
+          "no counter moved (rows " + std::to_string(c.rows) + " / banks " + std::to_string(c.banks) + " / gguf " +
+              std::to_string(c.gguf) + " / no entry " + std::to_string(c.no_entry) + ")");
+
+    std::fflush(stderr);
+    const int saved = dup(2);
+    const std::string logpath = scratch() + "/off.txt";
+    const int fd = open(logpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        dup2(fd, 2);
+        l4bank::fill_card(47, 0, 0, buf.data(), f.a.seat(0), w);
+        l4bank::say("off");
+        l4bank::say_if_moved("off");
+        std::fflush(stderr);
+        close(fd);
+        dup2(saved, 2);
+        ::close(saved);
+        check(file_size(logpath) == 0,
+              "and not one byte was printed about a fill that was never armed (" + std::to_string(file_size(logpath)) +
+                  " bytes)");
+    }
+    return fails;
+}
+
+// ------------------------------------------------------------------ scenario 5: no table, no bank rows
+static int no_table_is_nothing() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    // The fill is armed by two knobs, not one: with nothing to ask, a bank row is not a row anyone can name.
+    check(!l4bank::on(), "FNX_L4_BANK_FILL=1 with no FNX_L4_CATALOG is still off, because the table is the second gate");
+    check(!l4cat::armed(), "and no ledger was named");
+    std::vector<char> buf(f.a.wide_bytes(), 0);
+    std::string w;
+    check(!l4bank::fill_card(47, 0, 0, buf.data(), f.a.seat(0), w), "and no row answers out of a bank");
+    check(!l4bank::decided_bank(47, 0), "and nothing is decided");
+    const l4bank::Counts c = l4bank::counts();
+    check(c.rows == 0 && c.banks == 0 && c.slices == 0 && c.gguf == 0 && c.no_entry == 0 && c.width == 0 &&
+              c.open == 0,
+          "off by way of the second gate counts nothing either (rows " + std::to_string(c.rows) + " / banks " +
+              std::to_string(c.banks) + " / gguf " + std::to_string(c.gguf) + ")");
+
+    std::fflush(stderr);
+    const int saved = dup(2);
+    const std::string logpath = scratch() + "/no-table.txt";
+    const int fd = open(logpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        dup2(fd, 2);
+        Geom g = geom47();
+        describe(g, why);   // describing a layer is the tier's own call, and it is the fill that decides to ignore it
+        l4bank::say("no table");
+        l4bank::say_if_moved("no table");
+        std::fflush(stderr);
+        close(fd);
+        dup2(saved, 2);
+        ::close(saved);
+        check(file_size(logpath) == 0,
+              "and nothing was printed about a fill the second gate closed (" +
+                  std::to_string(file_size(logpath)) + " bytes)");
+    }
+    return fails;
+}
+
+// ------------------------------------------------------------------ the runner
+typedef int (*Scenario)();
+struct Case {
+    const char* name;
+    Scenario fn;
+    const char* fill;      // FNX_L4_BANK_FILL
+    const char* catalog;   // FNX_L4_CATALOG
+};
+
+static int run_case(const Case& cse) {
+    std::fflush(stdout);   // a child inherits the parent's buffer, and prints it a second time at its exit otherwise
+    pid_t kid = fork();
+    if (kid < 0) {
+        std::printf("FAIL: cannot fork %s\n", cse.name);
+        return 1;
+    }
+    if (kid == 0) {
+        if (cse.fill && *cse.fill)
+            setenv("FNX_L4_BANK_FILL", cse.fill, 1);
+        else
+            unsetenv("FNX_L4_BANK_FILL");
+        if (cse.catalog && *cse.catalog)
+            setenv("FNX_L4_CATALOG", cse.catalog, 1);
+        else
+            unsetenv("FNX_L4_CATALOG");
+        const int rc = cse.fn();
+        std::fflush(stdout);
+        _exit(rc > 255 ? 255 : rc);
+    }
+    int st = 0;
+    if (::waitpid(kid, &st, 0) < 0 || !WIFEXITED(st)) {
+        std::printf("FAIL: %s did not answer\n", cse.name);
+        return 1;
+    }
+    const int bad = WEXITSTATUS(st);
+    std::printf("%-24s %s\n", cse.name, bad == 0 ? "ok" : ("FAILED (" + std::to_string(bad) + ")").c_str());
+    return bad;
+}
+
+int main() {
+    if (!build_files()) return 1;
+    Fixture f;
+    load_fixture(f);
+    std::printf("l4_bank_fill_test: %s (%d x %d rows, 128 MiB banks, two layer widths)\n", f.manifest.c_str(), kNL,
+                kNEXP);
+
+    int bad = 0;
+    const std::string cat = f.manifest;
+    const Case cases[] = {
+        {"off_is_nothing", off_is_nothing, "", cat.c_str()},
+        {"no_table_is_nothing", no_table_is_nothing, "1", ""},
+        {"road_parity", road_parity, "1", cat.c_str()},
+        {"refusals", refusals, "1", cat.c_str()},
+        {"geometry_refusals", geometry_refusals, "1", cat.c_str()},
+    };
+    for (const Case& cse : cases) bad += run_case(cse);
+
+    std::printf("%s: %d failure(s)\n", bad == 0 ? "l4_bank_fill_test ok" : "l4_bank_fill_test FAILED", bad);
+    return bad == 0 ? 0 : 1;
+}

@@ -17,6 +17,7 @@
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
 #include "delta_fold.hpp"   // Step 3a: which of those rows a prompt pass may answer in two pieces instead of one
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
+#include "l4_bank.hpp"      // FNX_L4_BANK_FILL: the arena rows this ledger says a cut bank holds (src/l4_bank.hpp)
 #include "l4_catalog.hpp"   // FNX_L4_CATALOG: which ledger says where a row's bytes sleep, and what a route may reach
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
@@ -195,6 +196,10 @@ l4cat::Ledger& l4_state() {
 int l4_note(const char* at) {
     if (!l4cat::armed()) return 0;
     l4cat::Ledger& L = l4_state();
+    // Step 4b spends this table on rows: the arena fill reads the ledger this boundary opened, so it is pointed at it
+    // here and nowhere else. The address is a function-local object's, alive for the life of the process, and
+    // FNX_L4_BANK_FILL off means nobody ever points at it -- so a 4a run hands over nothing and stays a 4a run.
+    if (l4bank::on()) l4bank::use_ledger(&L);
     std::string err;
     if (!L.opened()) {
         if (!L.open(NL, NEXP, "", err)) {

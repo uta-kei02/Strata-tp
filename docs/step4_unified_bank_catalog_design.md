@@ -320,8 +320,142 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
 - 帰化 asset の `resident_default` と `DISTILL_RW` 枠の clamp 値（0.3 の二段構えの実数）。
 - HDD 配置の層（L5）を **decode が永遠に引かんと保証**する運用側契約（`xmoe_rw` `2e852d3` の
   `l4_policy.py` との接合）。
+- ~~**cut CLI が `row_base` を知らん**（2.8）~~ → **4b で解決**（8.4: `split --row-base` / `anchor` / `anchors`、
+  `check_inputs.py` の語彙にも 4a すで昇格済み）。
 - **cut CLI が `row_base` を知らん**（2.8）。`logs/tmp/gatec_step1/bank_split`（Step 1）と
   `bank_split_step2`（Step 3b′）は manifest の語彙を白名单で検査し、`row_base` を
   `"which this format does not define"` で落とす。4b で全層 cut を書くとき、この 2 つの CLI が
   `row_base` を**書いて also 通す**側へ直し、`check_inputs.py` の語彙にも正式な field として昇格させる
   （4a は読み側だけ実装済みで、書き側は l4a 台帳を `plans/l4a/` へ別置きして回避している）。
+
+---
+
+## 7. Step 4a 実測（`logs/tmp/gatec_step1/run/20261223-070657`）
+
+### 7.1 引擎の答え — 15 字段も 1 席の拒否も設計どおり
+
+- Run 9a（`FNX_L4_CATALOG` 未指定）は `fnx: l4cat:` が **0 行**で、`loadtrace` にも `engine: l4 catalog` 節が
+  出ない。`naturalize: done: 1 of 8 seat(s) hold a graduation's organs, 7 organ(s) already answered from one,
+  0 no card can hold, 0 refused by this build`（`run/20261223-070657/s4aoff/strata-tp.log:145-154`）。
+  2.1 の既定 OFF 契約（確保 0・stat 0・印字 0）は守られている。
+- Run 9b（層 47 台帳 + L5 sample 台帳）の `l4cat: load:` は 15 字段
+
+  `2 14 516 24576 516 2 0 0 0 0 0 0 1 1 12`
+
+  = `ledgers 2 / assets 14 / rows_bank 516 / rows_total 24576 / rows_present 516 / originals 2 /
+  ledgers_refused 0 / assets_refused 0 / rows_range 0 / rows_conflict 0 / payload_missing 0 / payload_stale 0 /
+  decode_refused 1 / prefill_refused 1 / stats 12`（`run/20261223-070657/s4aon/strata-tp.log:115`）。
+  2.8 の期待値と 1 字段違わず一致した。
+- 同じ run で `l4cat: naturalize:` が 1 行出る。platter（HDD）に座った `r448` = 絶対行 **24512** が
+  `a decode miss may not reach for the archive: this asset is on hdd, and it has to be promoted to nvme first (design 3.3)`
+  で named 拒否され、`done:` の refused 欄に 1 が乗った（`s4aon/strata-tp.log:115, 149-158`）。
+  2.3 の route gate は **decode 欠席の L1 着席側でも**効いていることが実機で確認できた。
+
+### 7.2 FAIL 2 件は引擎でなくランナーの目 — `held` だけ数えていた
+
+- `s4aoff_quiet` / `s4a_veto` の 2 件が FAIL になったが、7.1 のとおり引擎側は契約どおり。真因は
+  **通常起動で L1 に常駐済みの席（`already answered`）を数えず、`held` が organ 数（8）と一致することを期待していた**こと。
+  実機の 9a/9b は `held 1 + already 7` / `held 1 + already 6 + refused 1` で、いずれも 8 席の契約を満たしている。
+- 是正後の判定（`logs/tmp/gatec_step1/run_gatec_step1.sh`）:
+  - `s4aoff_quiet`（`:2591-2593`）は「`l4cat:` 印字 0 行 + `loadtrace` に `l4 catalog` 節なし + `done:` の refused 0」で PASS。
+  - `s4a_veto`（`:2642-2644`）は `nat_seat_verdict HELD ALREADY NO_ROOM REFUSED TOTAL VETO`
+    （`:1389-1400`）に替え、**`held + already == total - veto` かつ `refused == veto` かつ `no_room == 0`** を見る。
+  - `mock/mock_check.sh` は実関数で `1 7 0 0 8 0`（9a）と `1 6 0 1 8 1`（9b）を PASS、`already` を落とした
+    `1 6 0 1 8 0` を FAIL にする検査を `s4aoff_real_seats` / `s4aon_real_seats` / `s4aon_veto_blind` として固定した。
+
+## 8. Step 4b as-built（`FNX_L4_BANK_FILL` — arena 行を 1 発 pread で）
+
+### 8.1 ノブは二重門（`src/l4_bank.hpp:73-79`）
+
+- `FNX_L4_BANK_FILL=1|true|yes` でも `l4cat::armed()`（= `FNX_L4_CATALOG` が立っている）でなければ `on()` は false。
+  **catalog なしの bank fill は存在しない**。4a の run は `FNX_L4_BANK_FILL` を立てても何も読まない。
+- OFF のとき `note_layer()`（`:335-336`）・`decide()`（`:541-542` 経由）・`say()`（`:361`）は全部 1 行目で return。
+  確保 0・open 0・印字 0で、`fill_from_file()` の答えは 4a までと 1 バイト違わない。
+
+### 8.2 接线（呼び点は 3 ファイル・新規 kernel 0）
+
+- `src/engine.cu:202` — `l4_note()` の中で `if (l4bank::on()) l4bank::use_ledger(&L);`。エンジンが自分で開いた台帳だけを
+  渡す（関数内 static のアドレスなので process 生涯生きている）。4a はここへ誰も来ない。
+- `src/l2_banks.cu:361-364` `note_bank_layers(m)` を **demote `:1616` / promote `:2233` / refill_parked `:2392`** の 1 回ずつ。
+  層の幾何が既に作られている場所なので、bank 判定の下準備は 1 層 1 回で行ごとではない。
+- `src/l2_banks.cu:976` `refill_card()` — `fill_card()` が false を返した行だけ従来どおり `fill_from_file()`（= GGUF 原本）。
+- `src/l2_banks.cu:1001` `fill_row()` の末で `say_if_moved("refill")` — 5 秒に 1 行、動くが無ければ印字なし。
+- `src/l2_banks.cu:1197` burst の read-ahead は `decided_bank()` が true の行を `bank_rows` に数えて読み飛ばす
+  （**bank から読む行に page cache を積まない**。page cache は model の table が生きるのと同じ RAM）。
+- `src/l2_offload.cu:4322` idle_fill の層ループで `note_layer()`、`:4454` で card slice ごとに `fill_card()` → 従来 cold pool、
+  `:4505` で `say_if_moved("idle fill")`。
+- 新規 `.cu` は 0、新規 `__global__` は 0（Gate B は差分 0 行・追加 0 行で判定する。8.6）。
+
+### 8.3 fail-closed の理由 — 印字 1 行がそのまま Gate C の台帳
+
+`src/l4_bank.hpp:360-371` の `say()` が 1 行出す。13 数値のうち MiB だけ `%.2f` なので、読む側は MiB を落として 12 字段で取る
+（`run_gatec_step1.sh:1404-1419`）。落ちた理由の内訳は次のとおりで、**どれに落ちても GGUF が同じ bytes を答える**。
+
+| 字段 | 意味 | 決定箇所 |
+|---|---|---|
+| `rows` / MiB / `pread_ms` / `banks` / `slices` | bank から 1 発 pread で集めた行数・bytes・実 ms・開いた bank file 数・gather 数 | `:568-589` |
+| `gguf` | 結果的に GGUF が答えた行数（fallback そのもの） | `:548-552` |
+| `no_entry` | 台帳が行を知らない / payload が記録サイズに居ない / 台帳が渡っていない | `:436-450` |
+| `archive` | route gate が閉じた（asset が HDD）= 読みでなく rotation | `:452-458` |
+| `width` | 記録行長がこの層の行でない / 行が無い / slice より短い buffer を渡された | `:423-431`, `:489-509`, `:553-558` |
+| `names` | payload を ggml が別の型名で呼ぶ（= 別モデルの重み） | `:510-518` |
+| `open` | bank も index も開けない / asset が catalog から消えた | `:460-477` |
+| `delta` | delta bank（LOWRANK 等）は base に足す重みで、arena は全行を埋める | `:479-486` |
+| `crc` | payload が cut が封じた CRC-64/XZ と違う / 返った長さが足りない | `:568-583` |
+
+- 層の側で先に断った場合は 1 層 1 文（`layer_why`）を覚え、行ごとに同じ文を繰り返さない。
+- 一度決めた行は 2 度と聞かない（`Ent::state` `:133-142`）。mount を変える運用は restart という前提。
+- **HDD（archive）資産は絶対に読まない**（`:452-458` が false を返して GGUF 側へ落ちる）。
+
+### 8.4 `row_base` を CLI へ昇格 — ついでに実データで初めて出た実バグ
+
+- `bank_split split <plan> [--row-base N]` / `bank_split anchor <manifest> <row-base> <out>` /
+  `bank_split anchors <manifest>`（`tools/bank_split_main.cpp`）。`anchor` は **bank 行にだけ**書き、original 行には
+  書かない（original は 1 file 全体が 1 台帳なので、1 行の anchor は誤りになる）。
+- `anchors` は engine の読み方そのもので検算する（各行が claim する絶対行を全部数え、duplicate を named、
+  未読 index を number で数える）。層 47 の 11 枚は `512 absolute rows over 11 bank line(s), from row 24064 to row 24575`。
+  4a で `plans/l4a/l4a_anchored.manifest` に手置きした anchor はこれで機械生成・機械検証になる。
+- **実バグ根治（真因 3 件目・`src/bank_split.hpp:779-786`）**: `shard_set_complete()` が兄弟 leaf を
+  `...-IQ3_S--00002-of-00002.gguf`（**dash 2 本**）で探していた。`shard_leaf()` が stem を index の数字の手前で切るため、
+  数字の前の dash は既に stem 側に入っている。正しくは `%0*d-of-%0*d` を直接足す（dash 1 本）。
+  この検査は Step 2 に入ったもので、**Step 4b で `row_base` 付き CLI が初めて実データを走らせるまで誰も実装と突き合わせていなかった**。
+  実害は逆向きで、揃っている shard set を「incomplete」と呼んで cut を断る（`split --dry-run` が rc=4）。
+  回帰は `tools/bank_split_test.cpp` の `shard_names`（complete set / 欠番は単一 dash の leaf 名 / `-1-of-1` は
+  "a set of one or fewer" / `wide-1-of-100` の兄弟名）で固定した。
+- ゲージ側は `logs/tmp/gatec_step1/run_gatec_step1.sh` の `shard_siblings()` / `shard_sets()`（`:305-352`）が分解元の兄弟 leaf を
+  **link だけ**して揃える（platter へは何も書かない・copy しない）。揃わなければ `step_1b` は fail-closed で中止する。
+  `shard_sets()` の stdout は `<link 追加数> <欠番数>` の 1 行だけという契約（log は stderr へ逃がす）。
+  `mock/mock_check.sh` の `shard_sib_*` / `shard_sets_*` で、兄弟名の規則・幅の 0 埋め・冪等・欠番・
+  `$HERE` の外へ書かないことを検査した。
+
+### 8.5 Reader とメモリ規律
+
+- **1 bank file = 1 Reader**、lazy open・開き直しなし（`src/l4_bank.hpp:388-411`）。refusal にも slot を残すので
+  Reader は動かず、同じ path を 2 度開かない（`engine.cu:1925` の graduation と同じ型）。
+- scratch は **1 行ぶんだけ**（`State::wide` / `held`）。grow は 1 回、再利用、pinned 0・mlock 0
+  （この header から `cudaHostRegister` も `mlock` も呼ばない）。
+- lock は `State::mu` の 1 本だけ。`fill_card()` は lease の内側では呼ばれず、`lease -> table` の順序を変えない。
+- `static const char*`（`:69`）と関数内 `static` の規律で静的 `std::string` を持たず、`.cu.o` の fatbin pull 増を防ぐ
+  （`docs/step1_unified_128m_bank_design.md` §5 / `docs/step3_delta_fold_design.md` §10.8 の既知罠）。
+
+### 8.6 検証台帳（2026-12-23・GPU 非接触）
+
+| 検査 | 実測 | 記録 |
+|---|---|---|
+| Gate A（C++ 44 本） | `cpp_tests=44 pass=43 fail=1 build_diag_total=0`。fail は GPU 要りの `card_check_test` 1 本のみ（既知） | `logs/tmp/s4b_gateA_cpp.txt` |
+| 新規 `l4_bank_fill_test` | `l4_bank_fill_test ok: 0 failure(s)`（`off_is_nothing` / `no_table_is_nothing` / `road_parity` / `refusals` / `geometry_refusals`） | `logs/tmp/s4b_tests/results.txt` |
+| `bank_split_test` | `ok (0 failures)` — `shard_names` の dash 1 本規則と、bank + 原本混在台帳（`row_base` は bank 行のみ）を含む | 同上 |
+| Gate A（Python） | `python_unittest_suites=9 suites_failed=0` / `python_modules_ran=9 tests_ran=302` / `python_failed_lines=0` | `logs/tmp/s4b_gateA_py.txt` |
+| Gate B（増分ビルド） | `build_rc=0` / `build_warning_lines=0` / `new_only_warn=0` / `build_error_lines=0` | `logs/tmp/s4b_gateB.txt` |
+| Gate B（resource usage） | 基準 `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）に対し `raw_diff_lines=0`・`existing_symbol_changed_or_gone=0`・`added_symbol_records=0`（**新規カーネル 0**） | `logs/tmp/s4b_res.txt` / `s4b_res_diff.txt` |
+| ELF 構成 | `sm_75 34 / sm_120 35 / sm_120a 1`（不変） | `logs/tmp/s4b_gateB.txt` |
+| 新ビルド MD5 | `cfa3feb56fefcf83ae9d1d102b432540`（`build_sm75/src/split/strata-split-2`） | 同上 |
+| 出荷バイナリ | `7eb606540e4b51cf0e62c7dc9229582f`（本番稼働のまま・無傷） | 同上 |
+| ランナー構文 | `bash -n run_gatec_step1.sh` RC=0 | — |
+| `--step4a --dry-run` | `PASS 18 / WARN 1 / FAIL 0` | `logs/tmp/s4b_dry4a.log` |
+| `--step4b --dry-run` | `PASS 19 / WARN 0 / FAIL 0`（`shard_sets PASS` / `l4a_ledger_pair PASS` / `stage_binary PASS`） | `logs/tmp/s4b_dry4b.log` |
+| mock ハーネス | `MOCK: PASS（45 関数を実呼び / 未定義変数 0 件 / 判定向き 142 件すべて一致）`。`shard_sib_*`（兄弟名 dash 1 本・幅 0 埋め・非 shard で 0 行）と `shard_sets_*`（link 1 本 / 冪等 / 欠番 / `$HERE` の外へ書かない）を新規追加 | `logs/tmp/s4b_mock.log` |
+| 配置 CLI | `logs/tmp/gatec_step1/bank_split` を再 build（`04a2377abe559c2d0dd8042c4da70ca9`）。`split --row-base` / `anchor` / `anchors` / `verify` が rc=0 | — |
+
+**ゲージ資産の注意**: `logs/tmp/gatec_step1/l4/` は分解元 shard set の 2 枚目を **symlink** で置く（`shard_sets` が自動でやる / platter へは書かない）。
+`l4/` の bank と manifest を消すと `step_1b` が実分解（1.3 GiB 書き込み）をやり直すので、dry-run だけの運用では消さない。

@@ -779,7 +779,11 @@ inline bool shard_set_complete(const std::string& path, std::string& err) {
     for (int k = 1; k <= total; ++k) {
         if (k == index) continue;
         char mid_part[32];
-        std::snprintf(mid_part, sizeof(mid_part), "-%0*d-of-%0*d", wi, k, wt, total);
+        // shard_leaf cuts the stem right before the index's digits, so the dash that sat in front of them is already
+        // inside `stem`. The number goes on without another one: "model-00001-of-00002.gguf" asks its archive for
+        // "model-00002-of-00002.gguf", and never for a doubled-dash leaf no publisher has ever written. A rule that
+        // asked for the doubled dash would call a complete set incomplete and refuse a cut whose bytes are all there.
+        std::snprintf(mid_part, sizeof(mid_part), "%0*d-of-%0*d", wi, k, wt, total);
         const std::string sib = dir + "/" + stem + mid_part + ext;
         struct stat st;
         if (::stat(sib.c_str(), &st) != 0) {
