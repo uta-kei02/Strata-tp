@@ -564,10 +564,13 @@ static bool describe_nat(const Geom& g, nat::WideGeo& out, std::string& why) {
     return nat::wide_geometry(cg, 2, out, why);
 }
 
-// A ledger, opened the way the engine's boundary opens one: from the knob, into a table over this model's rows.
+// A ledger, opened the way the engine's boundary opens one: from the knob, into a table over this model's rows --
+// and handed over through arm(), which is the exact line engine.cu:200 executes. Going straight to use_ledger() is
+// what let run/20261223-151018 ship: every case here installed a table by hand, so a boot that opened only
+// FNX_L4_PF_BANK and therefore received no table at all was invisible to all twelve of them.
 static bool open_ledger(Ledger& L, std::string& why) {
     if (!L.opened() && !L.open(kNL, kNEXP, "", why)) return false;
-    l4bank::use_ledger(&L);
+    l4bank::arm(&L);
     return true;
 }
 
@@ -1399,6 +1402,56 @@ static int pf_off_is_nothing() {
     return fails;
 }
 
+// ------------------------------------------------------------------ the handoff a boot actually performs
+//
+// engine.cu hands the ledger over through l4bank::arm(), and note_layer() describes a layer only while
+// layers_wanted() says so. Before run/20261223-151018 both of them listened to FNX_L4_BANK_FILL alone, so a boot
+// that opened only the prompt's door -- Run 11b, FNX_L4_PF_BANK=1 -- reached a streamed slot with no table and no
+// layer geometry: every row fell back to the model's mapping, not one column moved, and the pass printed
+// "l4fill: prefill: 0 row(s) ... refused no entry 0". A desk run that installed its own table by hand could not see
+// that, which is why open_ledger() goes through arm() now and these two cases read the doors the boot reads.
+static int arm_takes_the_table_for_one_door() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    check(!l4bank::on() && l4bank::pf_on(), "FNX_L4_PF_BANK alone leaves the arena's own door shut");
+    check(l4bank::armed() && l4bank::layers_wanted(), "but a door stands open, so the table and the geometry are wanted");
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    check(l4bank::has_ledger(), "and the boot's own handoff handed it over, table and all");
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    std::vector<char> buf(f.a.seat(0), 0);
+    std::string w;
+    check(l4bank::fill_pf_row(47, 0, 0, buf.data(), buf.size(), w), "so the streamed slot reads its row from a bank: " + w);
+    check(l4bank::counts().rows == 1 && l4bank::counts().slices == 1 && l4bank::counts().no_entry == 0,
+          "one row, one slice, not one refusal: rows " + std::to_string(l4bank::counts().rows) + ", no_entry " +
+              std::to_string(l4bank::counts().no_entry));
+    return fails;
+}
+
+static int arm_off_keeps_the_table_to_itself() {
+    Fixture f;
+    load_fixture(f);
+    (void) f;
+    check(!l4bank::armed() && !l4bank::layers_wanted(),
+          "with neither FNX_L4_BANK_FILL nor FNX_L4_PF_BANK open, no door is open at all");
+    Ledger L;
+    l4bank::arm(&L);   // the boot's line, run behind two shut doors
+    check(!l4bank::has_ledger(), "and arm() hands nothing over: no table, no pointer, no ledger read");
+    std::vector<char> buf(64, 0);
+    std::string w;
+    check(!l4bank::fill_pf_row(47, 0, 0, buf.data(), buf.size(), w), "the slot keeps reading the file it always read");
+    const l4bank::Counts& c = l4bank::counts();
+    check(c.rows == 0 && c.banks == 0 && c.gguf == 0 && c.no_entry == 0, "and the twelve columns stay zero");
+    return fails;
+}
+
 // ------------------------------------------------------------------ every call's columns add up
 //
 // run/20261223-134504 is the bug this pins down. A promote restored 2,934 rows and its own line named 85 + 2,708 + 14
@@ -1535,6 +1588,8 @@ int main() {
         {"prefill_parity", prefill_parity, "1", cat.c_str(), "1"},
         {"pf_two_doors", pf_two_doors, "", cat.c_str(), "1"},
         {"pf_off_is_nothing", pf_off_is_nothing, "", cat.c_str(), ""},
+        {"arm_one_door", arm_takes_the_table_for_one_door, "", cat.c_str(), "1"},
+        {"arm_off_is_nothing", arm_off_keeps_the_table_to_itself, "", cat.c_str(), ""},
     };
     for (const Case& cse : cases) bad += run_case(cse);
 

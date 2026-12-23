@@ -196,10 +196,14 @@ l4cat::Ledger& l4_state() {
 int l4_note(const char* at) {
     if (!l4cat::armed()) return 0;
     l4cat::Ledger& L = l4_state();
-    // Step 4b spends this table on rows: the arena fill reads the ledger this boundary opened, so it is pointed at it
-    // here and nowhere else. The address is a function-local object's, alive for the life of the process, and
-    // FNX_L4_BANK_FILL off means nobody ever points at it -- so a 4a run hands over nothing and stays a 4a run.
-    if (l4bank::on()) l4bank::use_ledger(&L);
+    // Step 4b and 4c spend this table on rows: the arena fill and the prompt's streamed slot both read the ledger
+    // this boundary opened, so it is pointed at it here and nowhere else. The address is a function-local object's,
+    // alive for the life of the process, and arm() only takes it when one of the two doors is open -- so a 4a run,
+    // and any run with neither FNX_L4_BANK_FILL nor FNX_L4_PF_BANK, hands over nothing and stays a 4a run. Asked by
+    // the prompt's door alone, a run that pointed at nothing answered every streamed row from the model's mapping
+    // (run/20261223-151018's Run 11b: "l4fill: prefill: 0 row(s) ... refused no entry 0", because no layer had been
+    // described and no table handed over, so the ask never even reached the memo).
+    l4bank::arm(&L);
     std::string err;
     if (!L.opened()) {
         if (!L.open(NL, NEXP, "", err)) {

@@ -808,3 +808,118 @@ fold 対象行が bank でも答えられる場合、slot に入る値は bank �
 
 **実機の次の一手**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4c`
 （Run 9a / 9b → Run 10a / 10b（クリーン台帳）→ Run 11a / 11b）。
+
+## 13. Step 4c 実測 `run/20261223-151018` — FAIL 3 件の真因と `arm()` の根治
+
+`--step4c` は **`PASS 68 / WARN 10 / FAIL 3`**（`48/48 active`・`Xid 0`・`8010 /health=200`・出荷 MD5
+`7eb606540e4b51cf0e62c7dc9229582f` 無傷）。**Step 4a / Step 4b は完全 PASS** で、4b は `.bank128` から
+**100 行 / 200 スライス / 253.91 MiB / 9 ファイル open**、硬い拒否 0、会計 `100 + 2,961 = 3,061` 完全一致、
+2 枚 promote `839.2 → 707.6 ms`。FAIL は 4c の 3 件だけ。
+
+### 13.1 真因 1 — `l2pf: pass` の印字門を渡していなかった（ランナー）
+
+| 観測 | 事実 |
+|---|---|
+| Run 11a / 11b の env | `FNX_L4_CATALOG` + 帰化のみ（`FNX_PF_TIMING` 未渡与） |
+| `s4pon/strata-tp.log` の `l2pf: pass` 行数 | **0 本**（実 Prefill は `prompt 1794 tokens … in 1600 ms` で完走） |
+| pass 行の印字門 | `l2_pf.cu:1947` の `if (env_flag("FNX_PF_TIMING"))` |
+| `FNX_L2_PF_TIMING` の実体 | `l2_pf.cu:757` で読む `s.timing`。2,425 行の breakdown 1 行専用で、pass 行は出さない |
+| swap 節 | `l2_pf.cu:1957` の側は `evac::pf_delta_swap()`（`FNX_PF_DELTA_SWAP=1`）のときだけ付く |
+
+Run 11 は `FNX_PF_DELTA_SWAP` を立てないので pass 行は「素の格式」になる。旧判定の `swap_totals_live` は
+swap 節込みの正規表現（`l2_pf.cu:1957` 側）しか見ないので、`FNX_PF_TIMING=1` を渡しても 0 本のままだった。
+→ **`pf_pass_totals()`**（前置き `N streamed M MiB into S MiB xP, ring R` だけを見る両格式共通の読み方）を
+新設し、Run 11a / 11b へ `FNX_PF_TIMING=1` を明示した。
+
+### 13.2 真因 2 — ファイル読み枝はゼロブート以外で 1 回も通らない（測定設計）
+
+`l4bank::fill_pf_row()` は `l2_pf.cu:2096` のファイル読み枝（`pc.geo` を持つ片）からしか呼ばれない。
+
+- 片は `l2_pf.cu:1903` で `cpu_host_gu[i] && cpu_host_dn[i]` が揃えば **RAM 原本から**（`geo` 無し）で終わる。
+  通常起動の L1/L2 外の行は host RAM コピーを持つ（実ログ `2997 experts resident, 7789 outside with a RAM copy`）。
+- `geo` 片は `l2_pf.cu:1915-1918` で `cold_pool[l]` から作る。`cold_pool` は **`model.cpp:2376-2379` で
+  `fnx::zero_boot()` のときにだけ** `prepare_cold_pools()` が立てる。
+- したがって `FNX_ZERO_BOOT=1` でない Run は ON でも OFF でも `pc.geo` 片が 0 本で、`l4fill: prefill:` は
+  `0 row(s) … GGUF answered 0`（実ログ `s4pon/strata-tp.log:159-160`）になる。**エンジンの不具合ではない。**
+
+候補 B（通常起動で `demote(all, clean drop)` → `promote(mode=empty)`）は `l2_bank_pick.hpp:212-233` の
+`row_answer()` が `clean = missing && allow_file && file_all` —— **host コピーが 1 枚でも残る行は clean に
+ならない** —— なので、clean で降りるのは host コピーの無い行だけ。長文 Prefill が会う行の大半は RAM コピー側
+で、層 47 を確実に踏めない。**採用は候補 A（`FNX_ZERO_BOOT=1`）**: Step 1 実測で起動 27.5 s・`VmSwap ≈ 0`・
+majflt 非爆増（`docs/step1_unified_128m_bank_design.md:390`）が確定済みで、`FNX_ZB_DRAIN=1`（既定）が
+読んだ page を返す。OFF 側も同じゼロブート位相で GGUF strided walk を読むので比較がクリーン。
+
+### 13.3 真因 3 — PF だけの扉には台帳も層記述も渡っていなかった（引擎・ latent）
+
+`l2_pf.cu:1534-1536` は `pf_on()` のときだけ `snapshot()` と `note_layer()` を呼ぶが、
+
+- `l4_bank.hpp::note_layer()` の門が `if (!on()) return;`（**arena の扉**）だったため層記述が 0 層。
+  `decide()` は `l4_bank.hpp` の `s.layers.empty()` 検査で**計上せずに** `nullptr` を返す。
+- `engine.cu` の `l4_note()` が `if (l4bank::on()) l4bank::use_ledger(&L);` だったので、PF だけの Run は
+  台帳ポインタも `nullptr` のまま（`"no ledger was handed to the arena fill"` の枝にすら届かない）。
+
+151018 の Run 11b は真因 2 で ask が 0 件だったので症状は「全列 0」だったが、ゼロブートで測っていた場合は
+`GGUF answered <streamed 行数>` / `rows 0`（層未記述なので理由列も 0）になっていた。**どちらの門も 2 つの
+扉の共通項**なので `armed()` / `layers_wanted()` / `arm()` として集約した。
+
+| 修正 | 位置 |
+|---|---|
+| `armed()`（= `on() \|\| pf_on()`）新設 | `engine/src/split/src/l4_bank.hpp:106` |
+| `layers_wanted()`（= `armed()`）新設 | `engine/src/split/src/l4_bank.hpp:110` |
+| `note_layer()` の門を `layers_wanted()` へ | `engine/src/split/src/l4_bank.hpp:391` |
+| `arm(L)`（`armed()` のときだけ `use_ledger`）新設 | `engine/src/split/src/l4_bank.hpp:411` |
+| 起動境界を `l4bank::arm(&L)` へ | `engine/src/split/src/engine.cu:206` |
+
+既定 OFF 契約は不変: 両扉 closed → `armed()` false → 台帳ポインタ無し・層記述無し・open 0・印字 0。
+
+### 13.4 テスト（`l4_bank_fill_test.cpp`）
+
+- `open_ledger()` を `l4bank::use_ledger()` ではなく **`l4bank::arm()` 経由**へ変更
+  （`engine/src/split/tools/l4_bank_fill_test.cpp:568-576`）。 desk run が自分で台帳を差し込む形だと、
+  起動が台帳を渡すかどうかの契約が 12 本すべてから隠れていた。
+- 新規 case:
+  - `arm_one_door`（`FNX_L4_PF_BANK=1` / FILL 未指定）: `armed()` / `layers_wanted()` / `has_ledger()` が
+    すべて true になり、`fill_pf_row()` が bank から 1 行を返し `no_entry == 0`。
+  - `arm_off_is_nothing`（両扉 closed）: `armed()` / `layers_wanted()` false、`arm()` は台帳を渡さない
+    （`has_ledger()` false）、`fill_pf_row()` は false、12 列すべて 0。
+- **変異確認**（回帰が実際に効くことの証拠）: `arm()` の門を `if (on())` へ戻すと
+  `pf_two_doors FAILED (4)` / `arm_one_door FAILED (3)` / 合計 7 failures。元へ戻すと 14 case すべて ok。
+
+### 13.5 ランナー（`--step4c`）
+
+- Run 11a / 11b の env へ **`FNX_ZERO_BOOT=1 FNX_PF_TIMING=1`**（11b だけ `+ FNX_L4_PF_BANK=1`）。
+- `pf_pass_totals()`（pass 行の streamed 行数・MiB・streamed>0 pass 行数）を新設し、
+  `s4c_long_streams_{off,on}` をそれへ切り替え（swap 節の有無に依存しない）。
+- `l4fill_pf_line_identity()` / `l4fill_pf_account()` を新設し、Run 11b だけ **`s4c_pf_account`** を追加:
+  pass ごとの `GGUF == 理由列 7 種合計`（割れたら FAIL）と、`rows + GGUF == pass 行の streamed 行数合計`
+  （超過は FAIL、不足は WARN＝plan 後に席へ載った行が file 枝を通らないケース）。
+- `L4FILL_PF_MIN_ROWS` の既定を `1 → 100`（ゼロブートの長文 pass で cut の層 47 = 512 行が bank から返る）。
+  0 で WARN へ緩められる（`GATEC_S4C_BANK_ROWS`）。
+- `STAGE_MD5` を `--step4b` / `--step4c` とも新ビルドへ同期。
+
+期待値（実機）: Run 11b で `rows >= 100`（層 47 の streamed 席ぶん）、`no_entry` は cut 外 47 層ぶん、
+硬い拒否（archive / width / name / open / delta / crc）0、`rows + GGUF == streamed 合計`、
+`prompt_ms` は OFF 以下＋15% まで、`VmSwap` 非増、`Xid 0`、`8010` 自動復旧。
+
+### 13.6 Gate A / B / ランナー（GPU 非接触）
+
+| 項目 | 結果 | 記録 |
+|---|---|---|
+| Gate A（C++ 44 本） | `cpp_tests=44 pass=43 fail=1 build_diag_total=0`（fail は GPU 要りの `card_check_test`。`l4_bank_fill_test` は 14 case すべて ok） | `logs/tmp/s4e_gateA_cpp.txt` / `logs/tmp/s4e_tests/results.txt` |
+| Gate A（Python 9 suite） | `suites_failed=0` / `tests_ran=302` | `logs/tmp/s4e_gateA_py.txt` |
+| Gate B（増分ビルド） | `build_rc=0` / `build_warning_lines=0` / `new_only_warn=0` / `build_error_lines=0` | `logs/tmp/s4e_gateB.txt` |
+| Gate B（resource usage） | 基準 `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）に対し `res_lines=7533`・**`raw_diff_lines=0`**・変更/削除 0・追加 0（**新規カーネル 0**） | `logs/tmp/s4e_res.txt` / `s4e_res_diff.txt` |
+| ELF 構成 | `sm_75 34 / sm_120 35 / sm_120a 1`（不変） | `logs/tmp/s4e_gateB.txt` |
+| 新ビルド MD5 | `ba940afcbfe8a0747c4ae24931177d29`（`build_sm75/src/split/strata-split-2`） | 同上 |
+| 出荷バイナリ | `7eb606540e4b51cf0e62c7dc9229582f`（本番稼働のまま） | 同上 |
+| `--step4a --dry-run` | `PASS 19 / WARN 1 / FAIL 0` | `logs/s4e_dry_step4a.log` |
+| `--step4b --dry-run` | `PASS 20 / WARN 0 / FAIL 0` | `logs/s4e_dry_step4b.log` |
+| `--step4c --dry-run` | `PASS 20 / WARN 0 / FAIL 0`（Run 11a / 11b はゼロブート + `FNX_PF_TIMING=1` の予定表示） | `logs/s4e_dry_step4c.log` |
+| mock ハーネス | `MOCK: PASS（56 関数を実呼び / 未定義変数 0 件 / 判定向き 201 件すべて一致）` | `logs/s4e_mock.log` |
+
+新規 mock 判定: `pf_plain_{streamed_rows,streamed_mib,pass_lines}` /
+`long_pf_plain_verdict` / `long_pf_plain_no_pass` / `pf_swap_streamed_rows`（swap 節付きも同じ前置きで読める）/
+`zb_identity_five`（`3 0 515 10307 10307`）/ `pf_account_{exact,reason_split,over,short,no_rows,no_print}`。
+
+**実機の次の一手**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4c`
+（Run 9a / 9b → Run 10a / 10b（クリーン台帳）→ Run 11a / 11b（ゼロブート + `FNX_PF_TIMING=1`））。

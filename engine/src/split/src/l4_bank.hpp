@@ -96,6 +96,19 @@ inline bool pf_on() {
     return v != 0 && l4cat::armed();
 }
 
+// Either door. What a door needs to answer a row at all is the same two things whatever it is -- the table
+// engine.cu's load boundary opened, and the layer geometry note_layer() describes -- and neither of them belongs to
+// one door alone: a run that opens only FNX_L4_PF_BANK still has to be able to read a streamed row out of a bank.
+// run/20261223-151018's Run 11b opened exactly that door, and because both helpers below listened to the arena's
+// knob, the ledger stayed a nullptr, no layer was described, and every streamed row fell back to the model's own
+// mapping with "l4fill: prefill: 0 row(s)" and nothing counted at all. The contract the other way is unchanged:
+// both doors shut is still one test on a pointer, no table read, no bank opened, no word said.
+inline bool armed() { return on() || pf_on(); }
+
+// Does either door want a layer described? note_layer() answers this, and a desk run checks the same answer,
+// because "the knob nobody turned describes nothing" is a contract, not a comment.
+inline bool layers_wanted() { return armed(); }
+
 // One card's slice of one layer, in the same eight numbers l2_naturalize.hpp's CardGeo carries -- on purpose, so a
 // caller can hand the two headers the same description of the same layout and a desk test can compare their answers.
 struct CardSlice {
@@ -375,7 +388,7 @@ inline bool layer_of_model(const Model& m, int layer, std::string& why) {
 // it builds the geometry it already builds, so the checks are paid once per layer and not once per row; a refusal is
 // remembered, because a layer this model cannot describe is not going to become describable between two tokens.
 inline void note_layer(const Model& m, int layer) {
-    if (!on()) return;   // off: the tier never describes a layer it is never going to read from a bank
+    if (!layers_wanted()) return;   // off: the tier never describes a layer it is never going to read from a bank
     if (layer < 0 || layer >= NL) return;
     detail::State& s = detail::st();
     if (s.layers.empty()) {
@@ -391,6 +404,13 @@ inline void note_layer(const Model& m, int layer) {
 
 // The table this header reads. The engine hands its own over at the load boundary; a desk run hands over one it built.
 inline void use_ledger(const l4cat::Ledger* L) { detail::ledger_slot() = L; }
+
+// Hand the ledger over, but only to a run that opened one of the two doors. engine.cu's load boundary calls this
+// rather than use_ledger() so the gate lives in exactly one place -- and so a desk run can execute the very line a
+// boot executes instead of a copy of it.
+inline void arm(const l4cat::Ledger* L) {
+    if (armed()) use_ledger(L);
+}
 
 // Has a table ever been handed over? A desk run asks, because "the knob was off, so nobody pointed" is a fact it
 // intends to check and not a comment.
