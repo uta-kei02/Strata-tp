@@ -1386,6 +1386,12 @@ public:
     const std::string& path() const { return path_; }
     const Idx& index() const { return idx_; }
 
+    // Step 5a: the descriptor this lease holds, for a caller that has to ask *which file* it is. A reload compares
+    // dev/ino/size/mtime before it carries a lease into the next generation (src/l4_bank.hpp), and an fstat of a fd
+    // already open answers that without opening the path a second time. The lease keeps ownership: this is a look,
+    // not a share, and a Reader still closes itself.
+    int fd() const { return fd_; }
+
     // The row's span in this bank, for a caller that wants to ask the drive for it before it needs it. nullptr for a
     // row the index does not answer.
     const Row* row_span(long long row_id) const { return row_at(idx_, row_id); }

@@ -824,6 +824,9 @@ EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default -
 # ERR lines that name one of those commands as theirs - a refusal, and `not supported by <engine>` for a build
 # without the knob.  Every other line belongs to a request, so exactly these are routed away from the tokens.
 L2_ANSWER_PREFIXES = ("L2 ", "ERR L2STATUS:", "ERR L2DEMOTE:", "ERR L2PROMOTE:")
+# Step 5a's own control answer: POST /v1/l4/catalog/reload (sfnx.cpp's L4RELOAD, src/l4_reload.hpp).  Same side queue
+# as the tier's lines, for the same reason - swapping the seat table is an exchange, never part of somebody's tokens.
+L4_ANSWER_PREFIXES = ("L4RELOAD ", "ERR L4RELOAD:")
 # how the banks come back from a demote.  "restore" is the ordinary hand-back: the weights that stood on those
 # banks are put back on them.  "empty" hands back the *slots* - the memory is mapped again, the cold weights are
 # not, and the tier's own scoring fills the slots from L3 with whatever the next words will actually fire.  A
@@ -1257,8 +1260,8 @@ class StrataEngine:
             if line.startswith("TAP "):
                 self._tap_route(line)                   # whose hidden states these are; never part of the answer
                 continue
-            if line.startswith(L2_ANSWER_PREFIXES):
-                l2_q.put(line)                          # the tier's own answer, never a token of anybody's answer
+            if line.startswith(L2_ANSWER_PREFIXES) or line.startswith(L4_ANSWER_PREFIXES):
+                l2_q.put(line)              # the tier's own answer (and the catalog's), never a token of anybody's
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -1609,6 +1612,56 @@ class StrataEngine:
                 line += f" tenant={str(tenant).strip()}"
             return self._l2_cmd(line, timeout)
 
+    # ------------------------------------------------------------------ the seat table, re-read while serving
+    # (Step 5a: src/l4_reload.hpp).  A grown expert is a .bank128 written after the engine booted, and a restart to
+    # let it join throws a conversation away; L4RELOAD reads the ledgers again between windows and turns the answer
+    # over, so the next window seats rows out of the new table.  One control exchange, exactly like the tier's.
+    def l4_catalog_reload(self, manifests: str = "", timeout: float = 30.0) -> dict:
+        """`L4RELOAD [manifests=..]`: the bank catalog, re-read.  Empty - every caller until one learned the word -
+        asks for the ledgers this engine started with, which is all a run with FNX_L4_CATALOG_RELOAD_ALLOW_LIST off
+        will accept.  Raises ValueError with the engine's reason, EngineDied when the process ended."""
+        with self._exclusive_control():
+            line = "L4RELOAD"
+            word = str(manifests or "").strip()
+            if word:
+                # the engine's reader cuts the line on spaces, so a path list with a space in it is refused here
+                # rather than arriving as a half name and opening somebody else's manifest
+                if any(ch.isspace() for ch in word):
+                    raise ValueError("manifests: a ':' separated list of ledger paths, with no spaces")
+                line += f" manifests={word}"
+            return self._l4_cmd(line, timeout)
+
+    def _l4_cmd(self, cmd: str, timeout: float) -> dict:
+        """one catalog line, answered between the windows (the same boundary the tier's lines land on).  One lock and
+        the tier's own side queue: one engine, one control exchange at a time, and an answer that cannot be mistaken
+        for a token - see `_l2_cmd`, which this follows in every particular."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        answers = self._l2_queue()
+        lock = getattr(self, "_l2_lock", None) or threading.Lock()    # an engine built by hand still gets one exchange
+        with lock:
+            while True:                                   # an answer that arrived after some earlier caller gave up
+                try:
+                    answers.get_nowait()
+                except queue.Empty:
+                    break
+            self._send(cmd)                               # wlock: never half a line between two writers
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = answers.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the catalog command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused the catalog command")
+                if line.startswith("L4RELOAD "):
+                    return self._l2_parse(line, "L4RELOAD ")
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the catalog command")
+
     def _l2_cmd(self, cmd: str, timeout: float) -> dict:
         """one L2 line, answered between the windows (the engine reads stdin on the thread that decodes).  Raises
         ValueError with the engine's reason and EngineDied when the process ended; an engine without the knob
@@ -1653,11 +1706,12 @@ class StrataEngine:
         return q
 
     @staticmethod
-    def _l2_parse(line: str) -> dict:
+    def _l2_parse(line: str, prefix: str = "L2 ") -> dict:
         """`L2 ok=1 state=active tier_free_mib=8123 ... [why=free text]` -> a dict.  `why` is the engine's own
-        sentence and the last key on the line, so it is cut out before the k=v walk (it holds spaces)."""
+        sentence and the last key on the line, so it is cut out before the k=v walk (it holds spaces).  The same walk
+        reads `L4RELOAD ok=1 gen=..` (src/l4_reload.hpp's fields()), which is why the command word is a parameter."""
         out: dict = {}
-        head, why = line[3:].rstrip("\r\n"), ""
+        head, why = line[len(prefix):].rstrip("\r\n"), ""
         cut = head.find(" why=")
         if cut >= 0:
             why, head = head[cut + 5:], head[:cut]
@@ -5679,6 +5733,8 @@ class Service:
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
     l2_wait_s = 30.0                                     # the L2 tier's demote / promote: their own window, in seconds
     L2_WAIT_MAX_S = 600.0                                # a body's timeout_s is clamped to this
+    l4_reload_wait_s = 30.0                              # POST /v1/l4/catalog/reload: its own window, in seconds
+    L4_RELOAD_WAIT_MAX_S = 600.0                         # ... and the same clamp on a body's timeout_s
     L2_UNAVAILABLE = {                                   # what a tier that cannot be moved reports (never an error)
         "enabled": False, "state": "unavailable", "tier_gpu": -1, "tier_free_mib": 0, "bank_mib": 0,
         "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
@@ -5791,6 +5847,49 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[strata] L2 status: {e}", flush=True)
             return {**Service.L2_UNAVAILABLE, "why": str(e)}
+
+    def _engine_has_reload_command(self) -> bool:
+        """Does the running engine speak the catalog line?  It says so with its own INFO word, `l4_reload=1`
+        (tools/sfnx.cpp, src/l4_reload.hpp): absent means the reload door is shut, which is the default and every run
+        that has ever booted.  The endpoint then refuses before the engine hears the ask, and a shut engine never
+        grows a control line of its own."""
+        return "l4_reload" in (getattr(self.engine, "info", None) or {})
+
+    def l4_catalog_reload(self, manifests: str = "", timeout_s: float | None = None) -> dict:
+        """POST /v1/l4/catalog/reload: the bank catalog read again, between the windows (Step 5a,
+        src/l4_reload.hpp).  A grown expert is a `.bank128` written while the engine was answering, and a restart to
+        let it join is a conversation thrown away; this is the restart-free way in.
+
+        `manifests` names a different list of ledgers - an ask only a run with FNX_L4_CATALOG_RELOAD_ALLOW_LIST on
+        accepts (src/l4_catalog.hpp keeps FNX_L4_CATALOG the one way in for every other run).  Empty, the shape every
+        caller here uses, re-reads the ledgers this engine started with.
+
+        The FIFO goes in first, exactly as a demote takes it: a request that is decoding finishes its answer first
+        (409 when it will not within the wait), so the reload lands between windows and no window is cut in half.
+        Raises ValueError - the door shut, the model unloaded, a list this engine may not change - and the endpoint
+        answers the engine's own sentence rather than a code."""
+        if not hasattr(self.engine, "l4_catalog_reload") or not self._engine_has_reload_command():
+            raise ValueError("this engine cannot re-read its bank catalog "
+                             "(start it with FNX_L4_CATALOG and FNX_L4_CATALOG_RELOAD=1)")
+        if not self.loaded():
+            raise ValueError("the model is not loaded")
+        wait = (self.l4_reload_wait_s if timeout_s is None
+                else max(0.0, min(float(timeout_s), self.L4_RELOAD_WAIT_MAX_S)))
+        if not self.fifo.acquire(timeout=wait):
+            raise ModelBusy("a request is still running; the catalog reload waits for its window")
+        try:
+            raw = self.engine.l4_catalog_reload(manifests, timeout=wait)
+        finally:
+            self.fifo.release()
+        ok = bool(raw.get("ok"))
+        view = dict(raw)
+        view.update({"status": "ok" if ok else "refused", "ok": ok,
+                     "took_ms": float(raw.get("took_ms") or 0.0)})
+        print(f"[strata] catalog reload: ok={ok} gen {view.get('from_gen')} -> {view.get('gen')}, "
+              f"{view.get('rows_bank')}/{view.get('rows_total')} rows from a cut bank, leases carried "
+              f"{view.get('carried')} opened {view.get('opened')} retired {view.get('retired')} "
+              f"closed {view.get('closed')} ({view['took_ms']:.0f} ms)", flush=True)
+        return view
 
     def jit_status(self) -> dict:
         """GET /v1/jit/status: the synthesis half of this server, for an operator or a log line.  Which strategy the
@@ -10190,6 +10289,40 @@ def make_handler(svc: Service):
                         self._json(200, svc.vram(r, d))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/l4/catalog/reload":       # Step 5a: the seat table, re-read between the windows
+                    if not self._own_page("the bank catalog can be re-read"):
+                        return
+                    try:
+                        asked = req.get("manifests", "")
+                        if asked is None:
+                            asked = ""
+                        if not isinstance(asked, str):
+                            raise ValueError('manifests: a ":" separated list of ledger paths, or null')
+                        asked = asked.strip()
+                        if any(ch.isspace() for ch in asked):
+                            raise ValueError("manifests: a ':' separated list of ledger paths, with no spaces")
+                        tmo = req.get("timeout_s")
+                        if tmo is not None and (isinstance(tmo, bool) or not isinstance(tmo, (int, float)) or tmo < 0):
+                            raise ValueError("timeout_s: seconds, 0 or more, or null")
+                        out = svc.l4_catalog_reload(asked, float(tmo) if tmo is not None else None)
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                        return
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    except ValueError as e:
+                        # the door shut is a 400 with the engine's sentence, not a 500: nothing moved, and the LLM
+                        # is exactly where it was
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    if not out.get("ok"):
+                        self._json(503, {"error": {"type": "server_error",
+                                                   "message": out.get("why") or "the catalog was not re-read"},
+                                         **out})
+                        return
+                    self._json(200, out)
                     return
                 if path in ("/v1/l2/demote", "/v1/l2/promote"):     # #L2: lend the spare card back, in banks
                     if not self._own_page("the L2 expert tier can be moved"):
