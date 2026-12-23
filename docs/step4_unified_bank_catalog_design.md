@@ -1530,3 +1530,31 @@ read_row = 1 発 pread + seal した check value、gather は半行 memcpy）。
 - **要確認 3**: 窓 8 行（`ZB_SCRATCH_ROWS`）での queue depth。desk は 4t で頭打ちなので、実機でも
   `pread_ms` が OFF 比 2x 未満しか縮まないなら窓ではなく **pass 跨ぎの先読み**（次 pass の run を
   現 pass の末尾で advise する）が次の手。そのとき ring は 1 line 規則のまま、claim だけ超前へ出す。
+
+### 18.7 実機 Gate C 実測（`run/20261224-000726` / `--step4d` 通し / 2026-12-24）
+
+- **完走**: **PASS 105 / WARN 18 / FAIL 0**（`logs/work.log:12799`）。4a / 4b / 4c / 4d の全 Run が
+  FAIL 0 で、`Xid 0`・全バンク active・`8010 /health=200`・出荷バイナリ非接触。
+- **4b（Run 10a / 10b / `FNX_L4_BANK_FILL`）**: 実 demote 2 枚の `promote(mode=restore)` が
+  **OFF 996.2 ms -> ON 694.3 ms**（`run/20261224-000726/room_s4boff2.log` / `room_s4bon2.log`）。
+  4e まで OFF 比で負けていた 2 枚枠が **PASS へ復帰**（bank の 1 発 `pread` が GGUF の strided walk
+  より速い）。`all=true` の全枚側は OFF 15,061.6 ms -> ON 16,095.0 ms（+1,033.4 ms）で、ここだけが
+  まだ残差（WARN 18 のうち `s4b_promote_ms` 側）。
+- **4c（Run 11a / 11b / `FNX_ZERO_BOOT=1` + `FNX_L4_PF_BANK`）**: ON 側の長文 prompt が
+  **27,126.7 ms（4e `run/20261223-210851`）-> 21,870.5 ms** で **-5,256.2 ms**
+  （`run/20261224-000726/det_s4plongon.stats`）。OFF 側は 17,230.9 ms
+  （`run/20261224-000726/det_s4plongoff.stats`）なので、**still +4,639.6 ms（+26.9%）**が
+  `s4c_prompt_ms` の WARN として残る（§18.6 の期待「OFF 側と同等以下」には未達）。生成は
+  greedy 比較側（`det_soft_cmp`）で FAIL 0。
+- **会計は 4f でも 1 対 1**: `l4fill: prefill: 504 row(s) and 1,279.69 MiB gathered out of .bank128 in
+  29,514 ms (0 bank file(s) opened, 1008 slice(s)); GGUF answered 23,808, refused no entry 23,808,
+  archive 0, width 0, names 0, open 0, delta 0, crc 0`（`run/20261224-000726/s4pon/strata-tp.log`）。
+  `rows + gguf == streamed` と `reasons == gguf` は pass ごとに一致している。
+
+> **`in <N> ms` の読み方（4f 以降の仕様）**: 4f で Prefill の slot 充填を複数スレッドへ広げたため、
+> `l4fill:` の `in N ms` は **スレッド数のぶん累計した時間**になった（上の行は 1,279.69 MiB /
+> 29,514 ms で見かけ 43.4 MiB/s だが、これは wall clock ではなく per-thread 消費の合計）。
+> 実時間の比較は `prompt_ms` 側（Run 11a vs 11b）で読むこと。Gate C の
+> `l4fill_pf_verdict` / `s4c_pf_account` は行数と拒否の内訳だけを見ており、秒数は判定に使っていない。
+> 4b の `promote` 秒数（`drive_window.py` の median）は 1 回の API 呼びの実時間なので、今までどおり
+> そのまま比較できる。

@@ -65,7 +65,9 @@
 | ノブ | 既定 | ON の意味 | OFF のとき |
 |---|---|---|---|
 | `FNX_L4_CATALOG_RELOAD` | 空（OFF） | `l4_note()` 以外の場所（制御口・アイドル窓）でも refresh を許す | refresh は従来どおりの境界のみ。新規 code path は 1 回も呼ばれない |
-| `FNX_L4_CATALOG_WATCH_S` | `0` | 指定秒数ごとに manifest 群の size / mtime を 1 stat/asset で見て、動いていれば reload | 0 では watcher を起こさない。timer も thread も増えない |
+| `FNX_L4_CATALOG_RELOAD_ALLOW_LIST` | 空（OFF） | reload が **起動 list と違う manifest list** を受理する（5a 実装） | 起動 list 固定。違う list を頼んだ reload は `l4_reload.hpp:100` が両方を引用して拒否し、世代は動かない |
+| `FNX_L4_READER_IDLE_TTL_S` | `60` | 参照から外れた Reader の fd を idle プールで保持する秒数（5a 実装 / `l4_bank.hpp:129`） | reload 門が閉じているかぎり監視 thread 自体が 0 本なので、この値も読まれない |
+| `FNX_L4_CATALOG_WATCH_S` | `0` | **5a では未実装（計画上のトリガー）**。指定秒ごとに manifest 群の size / mtime を見て自動 reload | 5a のトリガーは `POST /v1/l4/catalog/reload` の 1 本だけ。timer も thread も増えない |
 | `FNX_L5_STAGE` | 空（OFF） | 発火駆動の L5 → L4 昇格を裏ワーカーで許す | ジョブ台帳は確保されず、`l4stage:` は 1 行も出ず、platter を 1 バイトも読まない |
 | `FNX_L5_STAGE_MIN` | `3` | 同じ行 span の拒否が this 回number を超えたときだけ昇格要求を出す | — （`FNX_L5_STAGE` が OFF なら読まれない） |
 | `FNX_L5_STAGE_QUOTA_MIB` | `0` | L4 側のステージ領域の上限。0 は「quota なし」。超過は LRU で退避 | 0 のままなら退避も計上だけ |
@@ -300,24 +302,49 @@
 - 共通: 出荷バイナリ `engine/strata-split-2-sm75`（`7eb606540e4b51cf0e62c7dc9229582f`）非接触、
   stage へ上げた新ビルドの MD5 一致、`xmoe_rw` 非接触。
 
-## 6. Step 5a 実装前に人間の承認が要る判断点
+## 6. 確定した 5 点（2026-12-24 の承認で仕様確定 / 5a はこのとおり実装した）
 
-1. **env の list を換えるか**: `FNX_L4_CATALOG` の list 自体（どの manifest を読むか）を reload で
-   変えることを許すか。許すなら env 書き換え＋再読込の順序を決める必要がある。現設計は
-   「list は process 生存中は固定、中身だけ換える」にしている（`l4_catalog.hpp` の arm 規律と揃う）。
-2. **epoch 回収の粒度**: 2 世代ぶん残す（§3.2-3）で足りるか、それとも「窓番号 + 1 pass 経過」で
-   delete するか。後者は RAM は減るが、Very long window（画像 draw が 10 分走る等）で old を
-   踏みうる。draw の長さを source で確認してから決めたい。
-3. **Reader の close 時機**: 昇格で path が変わった asset の旧 Reader をいつ閉じるか。
-   close を誤ると走っている `pread` を踏む。当面「閉じない（fd 1 本の無駄）」で許容するか、
-   retire epoch に合わせて閉じるか。
-4. **manifest の書き手**: 5b が manifest を書くとき、**desk が編集した行を失わない**ための
-   read-modify-write の順序（`Catalog` を read してから 1 asset だけ変えて atomic write）で足りるか、
-   それとも lock file を置くか。`bank_split` の `split` / `anchor` が同じファイルを書くので
-   同時編集の運用規則を先に決める。
-5. **昇格の粒度**: ジョブ key を asset（=バンク単位）にするか span（=数行）にするか。asset 単位なら
-   台帳の形（1 asset = 1 file）は変わらないが 1 回の昇格が 128 MiB 級、span 単位なら file 数が増える
-   （`l4cat` の asset 数と Gate C の期待値が変わる）。
+1. **`FNX_L4_CATALOG` の list は換えない（既定）**: reload が読むのは **起動時と同じ list** で、
+   変わるのはその **中身**だけ。別の list を渡せるようにするのは
+   `FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1`（既定 OFF）を付けた Run だけ。実装は
+   `l4_reload.hpp:100` が要求 list と `l4cat::knob()` を `strcmp` して、違う場合は両方を引用した
+   1 行で拒否する（`l4_catalog.hpp:614` / `:628` が同じ `static const char*` 規律で読む）。
+   list 変更を既定で許さないと決めた理由は、`l4_catalog.hpp::knob()` がすでに
+   「`FNX_L4_CATALOG` が唯一の入口」を守っており、env を触らず list だけ換われると
+   Gate C の期待値（15 フィールド / 12 フィールド）が Run の途中で意味を失ってしまうこと。不正パス・破損は
+   どちらの門でも fail-closed（下の 3 点と同じ）。
+2. **epoch 回収は世代ごとの atomic in-flight 参照カウント（RAII ガード）**: 2 世代固定も
+   「窓番号 + 1 pass 経過」も**不採用**。`Snapshot` は `std::atomic<int> refs`
+   （`l4_catalog.hpp:640`）を持ち、読み手は `hold()`（`:664`）で +1 した pointer を snapshot ごと
+   抱える。差し替え側は `publish()`（`:705`）で `current_slot()`（`:646`）を 1 度
+   `exchange` するだけ。回収は `refs` を CAS で 0 から -1 へ倒せた者だけが取りに行く（`:674`）ので、
+   回収と read の間に新しい参照が滑り込む隙がない。`reclaim()`（`:732`）が本当に delete し、
+   `pending()`（`:752`）が「まだ参照されている世代数」を印字列へ出す。
+   画像 draw が 10 分走っても old を踏まない（§6-2 の元懸案は window 数ではなく参照で解ける）。
+3. **Reader の fd close 時機**:
+   - リロード前後で `(path, dev, ino, size, mtime)` が一致する asset は **fd を閉じずに新世代へ
+     引き継ぐ**（`pread` は offset 指定なので、走っている読み取りをそのまま並列で続けられる）。
+     引き継いだ本数は `l4cat: reload:` の `leases carried` 列に出る。
+   - 参照から外れた旧 Reader は、`dev/ino` が差し替え済み・または `unlink` 済みなら
+     **`refs == 0` になった時点で即 `close()`**（NVMe 容量解放を妨げない）。
+   - 実体がディスクへ残っている場合だけ idle プールで保持し、既定 **60 秒**
+     （`FNX_L4_READER_IDLE_TTL_S` / `l4_bank.hpp:129`）で監視 thread が確実に閉じる。
+     再ヒットすれば即再利用（Gate A case 7）。
+   - **reload 門が閉じている Run は監視 thread を 1 本も起こさない**（`l4_bank.hpp:1490` は
+     `reload_armed()` の内側でしか呼ばれず、`start_watchdog` を呼ぶまで thread object も
+     生成されない）。終了時は `std::atexit` で join する（順序の罠は §8.4）。
+4. **manifest の read-modify-write**: 同一 manifest への書き手同士は `<manifest>.lock`
+   （`flock(LOCK_EX)`）で直列化し、ロック内で最新を read してマージし、`.tmp.<pid>.<tid>` へ
+   書いて `fsync` → 原子的 `rename` → 親 directory を `fsync`。読み手はロック不要
+   （rename 済みの inode だけを見る）。将来のマルチ蒸留（Step 6/7）に備え、複数のワーカーが
+   独立した shard / drop-in manifest へ書き、読む側が list ぶん read して 1 つの解決表へ
+   統合する形を前提にする。**5a で実装したのは読み手側だけ**（`Ledger::open_list()` が list を
+   順番に read して 1 つの `Ledger` にまとめる / 破損 asset は §3.4 のとおり asset 単位で降りる）。
+   書き手（`bank_split anchor` / 5b の昇格）の lock + rename は §4.3 の順序で Step 5b 側に実装する。
+5. **Step 5b の昇格粒度は `StageGroup`（1〜N 枚の all-or-nothing）**: 基本は 1 バンク
+   （`.bank128` 1 枚）だが、1 エキスパートが 128 MiB を越えるケースがあるため、論理昇格単位を
+   **`StageGroup`（1〜N 枚のバンク集合）** とし、quota 予約・copy・CRC 検証・manifest 公開・
+   LRU 退避を N 枚一括の all-or-nothing で扱う。**設計確定 / 実装は Step 5b**（5a は触らない）。
 
 ## 7. Step 6 / 7 への引き継ぎ境界
 
@@ -330,3 +357,132 @@
   （threshold=3 等）とクラスター一括読込の切り替え。5a の解決表世代差し替えが「新しい asset が
   走りでも止まらず編入される」唯一の土台になる。
 - dense image core（SDXL 級 UNet の段階量子化と部分 MoE 化）は Step 5 の範囲外（未着手のまま）。
+
+## 8. Step 5a as-built（2026-12-24 実装 / 載せた場所と、そこで決めた規則）
+
+### 8.1 変更面（エンジン本線は 4 ファイル + 制御口 1 ファイル）
+
+| ファイル | 追加 | 何をしたか |
+|---|---|---|
+| `engine/src/split/src/l4_reload.hpp` | 新設 222 行 | 1 回の reload を組み立てる場所（`Report` / `say()` / `run()` / `fields()`）。世代機構そのものではなく、`open_list()` → `publish()` → `adopt()` → `sweep()` の順序だけを持つ |
+| `engine/src/split/src/l4_catalog.hpp` | +218 行 | `Snapshot`（`:636`）・`refs`（`:640`）・`current_slot()`（`:646`）・`hold()/drop()`（`:664` / `:679`）・`publish()`（`:705`）・`reclaim()`（`:732`）・`pending()`（`:752`）・`Guard`（`:760`）・門 2 本（`:614` / `:628`） |
+| `engine/src/split/src/l4_bank.hpp` | +463 行 | `ledger_slot()` を atomic pointer 化（`:367`）、scratch の `table_epoch()`（`:378`）と `Slot::held_epoch`（`:325`）、`adopt()`（`:1319-1419`）、`sweep()`（`:1421-1461`）、監視 thread（`:1463-1512`）、idle TTL（`:129`） |
+| `engine/src/split/src/bank128.hpp` | +6 行 | 読み取り側の `Reader` を世代から引ける形へ開けた（呼び出し側は変えていない） |
+| `engine/src/split/tools/sfnx.cpp` | +40 行 | 制御口 `L4RELOAD [manifests=..]`（`:1396-1410`）と INFO の `l4_reload=1`（`:1616-1618`） |
+| `terminal/serve/server.py` | +143 行 | `POST /v1/l4/catalog/reload`（`:10295`）・`Service.l4_catalog_reload()`（`:5858`）・engine が見る INFO 検査（`:5852`）・FIFO 側の side queue（`:829`）client（`:1619` / `:1634`） |
+| `tools/l4_catalog_reload_test.cpp` | 新設 982 行 | Gate A の 10 case（次項） |
+| `terminal/serve/test_l4_catalog_reload.py` | 新設 259 行 | HTTP 口 17 test（409 / 400 / 503 / 200・timeout_s / manifests 型検査） |
+
+`engine/src/split/CMakeLists.txt:240` に `l4_catalog_reload_test` を追加。ビルド成果物は
+`build_sm75/src/split/strata-split-2` の MD5 が `e50a960c4c93ee59192bc292c165deb8`、
+出荷 `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` のまま（非接触）。
+
+### 8.2 世代の入れ替え方（読み手 lock-free を崩さない 1 手）
+
+`current_slot()` は `std::atomic<const Snapshot*>` 1 本（`l4_catalog.hpp:646`）。読み手は
+
+1. `current_slot().load(acquire)`（`:688`）→ `hold()`（`:664`）で `refs` を +1
+2. **もう一度 load して同じ pointer か確かめる**（`:691`）。違った場合は drop してやり直す
+
+という 2 段取りで、`exchange` の瞬間に古い表を掴んだまま新しい表の lease へ行くことを防いでいる。
+`publish()`（`:705`）は新しい `Snapshot` を作って `exchange` するだけで、古い表を一切触らない。
+差し替えた側は `retire()` → `sweep()`（`l4_bank.hpp:1429`）で、`refs` が 0 の世代だけを
+CAS（`:674`）で -1 にして `reclaim()`（`:732`）が delete する。まだ踏んでいる世代の数は
+`pending()`（`:752`）が出てくる `still pinned` 列で機械検証する。
+
+### 8.3 scratch と memo を世代と整合させた（5a で実際に踏んだ穴）
+
+`l4bank` の fill は決策を memo へ 1 行こぼし、scratch line には「どの席表の byte が入っているか」を
+覚えていないと、**新しい表の下に古い表の byte が残り続ける**。そこで：
+
+- `detail::table_epoch()`（`l4_bank.hpp:378`）を 1 本の atomic にし、`adopt()` が世代を差し替えるとき
+  `fetch_add` する（`:1355`）。
+- scratch line は `held`（世代）だけでなく `held_epoch`（`:325`）も持つ。fill は決策の前に epoch を
+  読み（`:1135`）、byte を載せる行を再利用するか決める条件を `held != g || held_epoch != epoch`
+  （`:1226`）に広げ、載せ終えたとき epoch も刻む（`:1243`）。
+- `adopt()` は先に memo を落としてから `ledger_slot()`（`:367` / 格納は `:1413`）を差し替える。
+  旧 `held = -1` の総なめは `slot->mu` と `s.mu` の取得順が fill 側と逆転するので**やめた**
+  （§8.5 の TSan が 0 件である根拠）。
+- `ledger_slot()` を素 pointer から atomic pointer へ変えたのは、reload が書き込む場所と
+  ロックフリーの読み（`:772` / `:1041`）が同じ語になったからだ。書き手は boot の
+  `use_ledger()`（`:592`）と `adopt()`（`:1413`）の 2 箇所だけで、読み手は release/acquire で読む。
+
+### 8.4 終了時の thread 順序（`std::terminate` になった 1 件）
+
+`start_watchdog()`（`l4_bank.hpp:1490`）は **静的 thread object を参照してから** `atexit` を
+hook する（`:1495-1500`）。逆順にすると、hook 内の `stop_watchdog()` がまだ構築されていない
+静的 object を参照して `std::terminate` になる（ASan 実行で実際に 1 本出た）。
+`atexit` handler は静的破棄より先に走る、という規則に合わせた形。
+
+### 8.5 拒否の形（fail-closed / 世代は 1 バイトも動かない）
+
+| 条件 | 動き | 印字列のどこに出るか |
+|---|---|---|
+| `FNX_L4_CATALOG` 未設定 | `run()` が `attempted = false` で戻る。**印字 0 行**・何も開かない（`l4_reload.hpp:93`） | 印字そのものが無い |
+| list を換える要求（ALLOW_LIST OFF） | 拒否。要求 list と起動 list を両方引用（`:100`） | `ok=0 gen N -> N ... asked for [...] / started with [...]` |
+| manifest が読めない／JSON が途中で切れている | `open_list()` が false、または `ledgers_refused > 0`（`:118` / `:141`）で全体を拒否 | `ok=0 ... refused 1 ledger(s) ... the table before answered 512 row(s)` |
+| 書きかけ `.bank128` / size が動いた | **asset 単位**で降ろす（行は模型の GGUF のまま） | `payload missing N / payload stale N（M stat）` |
+| list に 1 枚も読める台帳が無い | 拒否（`:148`） | `the list named no ledger this engine could open` |
+
+どの拒否でも `r.gen = r.from_gen`（`:108` / `:122` / `:145` / `:153`）で印字するので、
+「走っていた世代のまま、1 バイトも動いていない」ことが 1 行から読める。
+
+### 8.6 観測 1 行と HTTP 口
+
+```
+fnx: l4cat: reload: ok=1 gen 0 -> 1 in 41 ms: 1 ledger(s) and 11 asset(s) read, 512 of 24576 row(s) answer
+  from a cut bank (512 at their recorded size), 24064 original(s) carry the rest; leases carried 11, opened 0,
+  retired 0, closed 0, would-not-open 0; memo reset 512 row(s); generations freed 1, still pinned 0; refused 0
+  ledger(s), 0 asset(s), 0 payload missing, 0 payload stale (11 stat); the table before answered 512 row(s)
+```
+
+- engine 側の制御口は `L4RELOAD [manifests=..]`（`sfnx.cpp:1399`）。成功は `L4RELOAD ok=1` +
+  `l4reload::fields()`（`l4_reload.hpp:189`）、拒否は `ERR L4RELOAD: <文>`（`:1404`）。
+- INFO 線には門が開いている Run だけ ` l4_reload=1`（`sfnx.cpp:1618`）。server 側はこれを見て
+  門が閉じている Run への POST を 400 にする（`server.py:5852`）ので、**OFF の Run は
+  入口そのものが閉じている**ことが HTTP 側からも読める。
+- `POST /v1/l4/catalog/reload`（`server.py:10295`）は `manifests`（文字列 / `:` 区切り）と
+  `timeout_s` を受理し、FIFO を取ってから engine へ渡す。合図 4 本は 409 / 503 / 400 / 503、
+  成功は fields をそのまま flatten した 200。`/v1/l2/status` の key 集合は 1 つも増やしていない。
+
+### 8.7 Gate A / Gate B / ランナー（2026-12-24 実測 / GPU 非接触）
+
+- **Gate A C++**: `cpp_tests=46 pass=45 fail=1 build_diag_total=0`（`logs/tmp/s5a_gateA_cpp.txt`）。
+  fail は `card_check_test` 1 本だけ（GPU 要りの既知）。`l4_catalog_reload_test` は 10 case 全 ok
+  （`logs/tmp/s5a_run6.txt`）: threads read while reloading（8t fill 中の連続 reload）/
+  half a manifest stays out / list を変えられない / list を変えられる / platter は閉じたまま /
+  leases carry and close（TTL と unlink）/ different asset set / OFF の Run は何もしない /
+  recut reads again（epoch 判定）。**変異チェック**: epoch 判定（`:1226`）を外すと
+  `recut_reads_again` が 6 FAIL（`logs/tmp/s5a_run*.txt`）。
+- **ASan + UBSan / TSan**: `logs/tmp/s5a_all_asan.txt`（error 0・`std::terminate` 0）、
+  `logs/tmp/s5a_tsan_*.txt`（warning 0）。case 8（OFF 無影響）は fork harness の env 継承で 1 度
+  失敗し、`L4RL_ONE` で 1 case ずつ走る形へ直して確定させた。
+- **Gate A Python**: 10 suite 全 rc=0（`logs/tmp/s5a_gateA_py.txt` / serve 側の
+  `test_l4_catalog_reload` を含む）。
+- **Gate B**: `build_rc=0`・警告 0・`cuobjdump --dump-resource-usage -arch sm_75` が
+  `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）と**差分 0 行**（追加 0 / 変更 0 / 削除 0）、
+  ELF `sm_75 34 / sm_120 35 / sm_120a 1` 不変。新ビルド
+  `e50a960c4c93ee59192bc292c165deb8`（`logs/tmp/s5a_gateB.txt`）。
+- **ランナー**: `run_gatec_step1.sh` へ `--step5a`（4a+4b+4c+4d+Run 13a/13b）を追加し、
+  `SHIP_MD5` を新出荷 `443db65350dbde071a851c9350f419be`、`STAGE_MD5` を上の 5a ビルドへ同期
+  （4a/4b/4c/4d も同じ stage symlink を読む）。`bash -n` RC=0、`--step4a` / `--step4b` /
+  `--step4c` / `--step4d` / `--step5a` の `--dry-run` が **WARN 0 / FAIL 0**
+  （4a〜4c PASS 20 / 4d・5a PASS 28）。`mock/mock_check.sh` は **RC=0 / 74 関数 / 判定向き
+  277 件すべて一致**で、13 系の実印字同型 3 行と HTTP 本文 5 種（ok / 切れた manifest /
+  payload 欠落 / fd を開き直した / 世代が飛んだ）を回帰に固定した。
+
+### 8.8 実機で確認すること（次ターン）と要確認
+
+- 実行: `FNX_L4_CATALOG=... bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5a`
+  （Run 13a = RELOAD 未設定、Run 13b = `FNX_L4_CATALOG_RELOAD=1` + 同一 list POST →
+  壊れ manifest POST → 復元 POST、greedy は reload の前後で比較）。
+- 期待: 13a は `fnx: l4cat: reload:` **0 行**・POST **400**。13b は `gen 0 -> 1`・
+  `leases carried` = fast tier の枚数（クリーン台帳なら 11）・`opened 0`・
+  壊れ manifest で **503 / refused_ledgers 1 / gen は据わったまま**・復元 POST の
+  `from_gen` が拒否前と同一・印字 3 行・greedy 一致・`banks_active == banks_total`・
+  `VmSwap` 非増・`Xid 0`・`8010 /health=200`。
+- **要確認 1**: `carried` が台帳の asset 数より少ない Run（platter asset を載せた 4d 台帳など）では
+  `opened` が 0 でなくなる。Gate C の `s5a_reload_fds` は clean 台帳（fast tier 11 枚）で
+  `opened 0` を要求する。platter 付きで回すなら `GATEC_*` で期待値を変えること。
+- **要確認 2**: `memo reset` 列は 5a の実装が reload ごとに memo を落とす回数。実機で
+  `l2_pf` の pass が reload と同じ窓に重なったとき、この分だけ再決策が走る（解は変わらない）。
