@@ -153,6 +153,18 @@ int main() {
     const RowAnswer no_file = row_answer(no_host, slices, file_no, false);
     check(no_file.may_drop && !no_file.clean && no_file.park_bytes == 2 * MiB,
           "no copy and a file that cannot rebuild it: the row still goes, by paying for its own park");
+    // run/20261223-104743: the tier priced 0 of its 2,934 resident rows clean and refused all 503 demotes, because
+    // l2_banks.cu's file_geo() refused card 0 -- a two-card run's first slice starts at 0, and the guard there read
+    // "ff0 <= 0" as "no slice at all". One card with no way back is the whole shape of that bug: the lane is open,
+    // and the row still parks every byte of itself. The rule is expert_fill::slice_shape_ok() now, the one
+    // row_geometry() has always used; l4_bank_fill_test's slice_shape_rule is its other half.
+    const RowAnswer card_zero_refused = row_answer(no_host, slices, file_no, true);
+    check(card_zero_refused.may_drop && !card_zero_refused.clean && card_zero_refused.park_bytes == 2 * MiB,
+          "the lane open is not enough: one card whose file cannot rebuild it parks the whole row (the 0 clean run)");
+    const RowAnswer card_one_refused = row_answer(no_host, slices, std::vector<char>{0, 1}, true);
+    check(!card_one_refused.clean && card_one_refused.park_bytes == 2 * MiB,
+          "and it is the same answer whichever card is the one the file refused");
+    check(clean.clean && clean.park_bytes == 0, "both cards rebuildable: the row goes clean and parks nothing at all");
     check(!row_answer(std::vector<char>{}, slices, file_ok, true).may_drop, "an empty host table cannot be priced");
     check(!row_answer(no_host, std::vector<size_t>{1 * MiB}, file_ok, true).may_drop,
           "a host table that does not match the slices may not go");

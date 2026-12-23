@@ -111,6 +111,32 @@ text-to-image model; it asks the LLM vessel to **teach one**, in the gap between
 - originals are never replaced: a complete story is **18 frames - 4 untouched originals plus 14
   revisions**. Toggle it in the WebUI (all ten locales), in the settings file, or per request.
 
+### 4. One catalogue for every expert (off by default, measured on this box)
+
+Until now the engine asked an expert two different questions: *is it resident*, and *which bytes of the
+original GGUF do I cut*. Behind `FNX_L4_CATALOG` it can ask one. A **`tier_catalog` manifest** says where
+every row sleeps - a **128 MiB `.bank128` bank** on NVMe (L4), a platter (L5), or the original file - and one
+table resolves all **24,576** rows of a 48-layer mother model at boot. A row the table answers from a bank is
+read with **one `pread`** instead of a strided walk, and `route_allows()` refuses, fail-closed, to let a hot
+route (decode, or a prefill batch) reach for a platter.
+
+- **The bank contract** (`engine/src/split/src/bank128.hpp`): 128 MiB is invariant, every bank carries a
+  CRC-64/XZ check value, and the `.idx` names the payload (`GGUF_ROW`, or one of the three delta tags). A
+  size, dtype, quant, `crc` or geometry mismatch does not degrade - it falls back to the original GGUF and
+  counts the refusal.
+- **The difference shelf as a ledger entry** (`FNX_DELTA_FROM_CATALOG`): `LOWRANK_DELTA`, `ACTIVE_CHAN_DELTA`
+  and `BITPLANE_SLICE` live in their own self-contained assets, registered in the same manifest as
+  first-class entries, so a delta and a whole-row bank can share one `global_row` without either owning it.
+  Bit-plane assets carry their own units through a backward-compatible `.idx` extension (`delta.scale` /
+  `delta.unit`, `bank128.hpp:748-914`); missing or non-finite metadata falls back to the whole row.
+- **What reads banks today:** the L2 arena when it hands room back and takes it back again
+  (`FNX_L4_BANK_FILL`), the Prefill stream slots of a zero boot (`FNX_ZERO_BOOT=1` + `FNX_L4_PF_BANK`), the
+  seat a graduation is written into (`FNX_L2_NATURALIZE` / `FNX_L2_NAT_DELTA`), and the rows a prompt pass
+  streams as a base plus a difference (`FNX_PF_DELTA_FOLD` / `FNX_PF_DELTA_SWAP`).
+- **The discipline these steps were built to:** off means byte-for-byte the shipped behaviour (no allocation,
+  no `stat`, no print line), no new pinned block, no new mlock, no new CUDA stream or event, CUDA Graph
+  untouched, and `/v1/l2/status` keeps the key set it always had until a bank is actually named.
+
 ## One repository, four layers
 
 ```text
@@ -155,6 +181,46 @@ TP on the 2080 Ti pair, L2 on the 5070.**
 | A walking story, end to end (`83bfaeeb7`) | `frames total=18`, originals 4, revisions 14; every re-draw at `teacher_blend 0.0` on one fork, and **every** tier hand-back in the ledger is `mode="empty"` |
 | Re-draws asked while the tier is down (`fd8c55dff`) | six-module serve suite **208 OK** (1 skipped) in 69.458 s; five balanced demote / promote pairs for a four-chapter walk |
 | A pinned walk across a slot retarget (`2e852d341`) | 17-module `xmoe_rw` suite **264 OK** in 213.242 s |
+
+## Opt-in tier controls - implemented, measured, still off by default
+
+Three layers are kept apart on purpose. **(1)** With nothing set, the engine does what it has always done;
+every variable below is off and the `/v1/l2/status` contract, the kernel set and the shipped binary are
+unchanged. **(2)** What the opt-in tier path does is measured on this box and recorded in
+[`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md). **(3)** What is only a plan
+lives under *Planned / Roadmap* and is not implemented. The `logs/tmp/...` names below spell out
+verification runs this project keeps outside the repository; every figure they carry is transcribed into
+the report linked above.
+
+| Knob | Default | What it turns on |
+|---|---|---|
+| `FNX_LOAD_TRACE` | off | the start-up ruler: `fnx: loadtrace: <phase> <ms> ms (cumulative <ms> ms)`, 17 points |
+| `FNX_ZERO_BOOT` | off | boot with empty expert seats; the bodies arrive from the file when something first asks |
+| `FNX_L4_CATALOG` | unset | read `tier_catalog` manifests at boot: a 24,576-row resolution table, L5 (hdd) refused on both hot routes |
+| `FNX_L4_BANK_FILL` | off | the L2 arena reads a resolved row out of `.bank128` - one `pread`, run off the mutex |
+| `FNX_L4_PF_BANK` | off | a Prefill pass' stream slots read out of `.bank128` instead of the mother GGUF |
+| `FNX_DELTA_FROM_CATALOG` | off | the delta shelf (three tags) resolves naturalize and Prefill fold from the manifest, not from hand-written ledgers |
+| `FNX_L2_NATURALIZE`, `FNX_L2_NAT_DELTA` | off | a graduation writes into an L1 seat; a graduated row may be rebuilt from a base plus a difference |
+| `FNX_PF_DELTA_FOLD`, `FNX_PF_DELTA_SWAP` | off | a streamed row travels as a base plus a difference and adds itself where the answer is written |
+
+Every one of these is a single variable: `0`, junk, or an unset name all leave the previous behaviour
+standing. The tier path never allocates pinned RAM, never adds an mlock, never opens a CUDA stream or event,
+and never rewrites a CUDA Graph.
+
+| Gate | What was measured |
+|---|---|
+| Gate A (desk, `CUDA_VISIBLE_DEVICES=""`) | 45 C++ test binaries, **44 pass** (`card_check_test` alone needs a card), `build_diag_total=0`; python 9 suites / 302 tests rc=0; the Gate C runner's own `mock/mock_check.sh` agrees on **261** verdicts |
+| Gate B (shipped binary untouched) | incremental `build_sm75` rc=0 with **0 warnings**; `cuobjdump --dump-resource-usage -arch sm_75` **0 diff lines over all 3,542 symbols**; ELF `sm_75 34 / sm_120 35 / sm_120a 1`; the only differential kernels in the tree are `k_delta_apply`, `k_delta_apply_chan` and `k_delta_apply_plane` |
+| Gate C (real machine, `logs/tmp/gatec_step1/run/20261223-210851`) | **PASS 107 / WARN 16 / FAIL 0**, `Xid 0`, `48/48` banks active, production `8010 /health=200`, shipping binary `7eb606540e4b51cf0e62c7dc9229582f` untouched |
+
+| Measurement (opt-in) | Value |
+|---|---|
+| Arena rows answered by `.bank128` | 2-bank `promote` median **724.6 ms -> 672.3 ms**; a full 47-bank hand-restore 14,775.1 ms off vs 16,840.0 ms on, of which **1,799 ms** is bank work the engine itself printed |
+| Prefill stream slots answered by `.bank128` (`FNX_ZERO_BOOT=1`) | **1,015 rows / 2,030 slices / 2,577.15 MiB out of 11 bank files**, 0 hard refusals, `rows + GGUF == streamed` exactly, `VmSwap` **5,385,968 kB -> 2,436,008 kB**; a 1,794-token prompt still costs **+9,962.7 ms** (WARN) because that fill loop is single-threaded |
+| The delta shelf read from the manifest | 18 ledger fields identical to the hand-written ledger, naturalize `held / already / no_room / refused = 15 / 33 / 0 / 0`, a steady pass travelling **21,188 MiB where the plain path travels 21,242 MiB**, and 12 delta rows on a platter refused on both hot routes |
+| The bank read moved off the mutex | desk bench over the eleven real banks: **415 MiB/s with a mutex at 8 threads vs 2,643 MiB/s without one**, and 202.7 MiB/s cold on one thread vs 373.8 cold on four (`logs/tmp/s4j_io_bench.txt`) |
+| Boot with `FNX_ZERO_BOOT=1` | **27.5 s** to a booted engine on this box, against a full-expert load; the price is a cold decode path that reads the file per fired expert until those banks exist |
+
 
 ## Quick start (one clone)
 
@@ -215,14 +281,21 @@ with the newest weights) and `post_chapter_evolve` (teach on the accumulated sce
 
 Not implemented yet - stated here so it is not mistaken for shipped behaviour.
 
-- **Ship the grown experts as data.** INT4 / INT8 quantisation of distilled original experts, spread
-  over a single NVMe warehouse, free to move between L1 and L3, re-distilled on demand instead of
-  retrained from scratch.
-- **Let the mother MoE dismantle itself.** Retire it to one expert at a time with a dynamic threshold
-  of 3, switching whole clusters to a bulk read at once, so a cold start carries only the minimum that
-  is actually fired.
-- **Fold the dense image core in.** Staged quantisation of an SDXL-class UNet and a partial MoE
-  conversion of it, so the drawing core stops being a separate frozen blob.
+- **Ship the grown experts as data (partly on behind a switch, the rest unbuilt).** A graduation can
+  already write a grown expert into an L1 seat (`FNX_L2_NATURALIZE`), and a row can travel as a base plus
+  a difference instead of a re-quantised body (`FNX_PF_DELTA_FOLD`, `FNX_DELTA_FROM_CATALOG`). Not built:
+  INT4 / INT8 quantisation and LoRA-folding of an expert *after* it has been used, in another inference
+  window or in idle time, stored as a `.bank128` on the NVMe warehouse, and a running engine adopting a
+  manifest entry that appeared while it was serving. Until then a quantised seat is still written at
+  promotion time, and the ledgers a graduation or a fold reads are chosen at boot.
+- **Let the mother MoE dismantle itself (a zero boot exists, the dismantling does not).**
+  `FNX_ZERO_BOOT` boots this box in **27.5 s** with every expert seat empty, and a fired row arrives from
+  an L4 bank or the original GGUF as soon as something asks for it, with a platter (L5) refused on both
+  hot routes. Not built: retiring the mother model one expert at a time, the dynamic threshold of 3 that
+  switches whole clusters to a bulk read, automatic L5 (HDD) to L4 (SSD) staging driven by what is
+  firing, and a hot reload of the catalogue while the engine serves.
+- **Fold the dense image core in (not started).** Staged quantisation of an SDXL-class UNet and a
+  partial MoE conversion of it, so the drawing core stops being a separate frozen blob.
 
 ## Documentation
 
@@ -230,6 +303,8 @@ Not implemented yet - stated here so it is not mistaken for shipped behaviour.
 |---|---|
 | Tensor parallel, L2 tier, switches, measured history | [`README_tp_opt.en.md`](README_tp_opt.en.md) / [`README_tp_opt.md`](README_tp_opt.md) |
 | `xmoe_rw` - the Read-Write engine | [`xmoe_rw/README.md`](xmoe_rw/README.md), [`xmoe_rw/docs/`](xmoe_rw/docs) |
+| Step 0 - 4e, commit by commit (what landed, what was measured) | [`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) |
+| Tier designs - unified bank, delta shelf, catalogue | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md), [`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md), [`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md), [`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
 | Upstream guides (models, hardware, install) | [`docs/`](docs), [`docs/MODELS.md`](docs/MODELS.md) |
 | The cover this repository shipped before | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
 | Machine-readable technical reference | [`AGENTS.md`](AGENTS.md) |

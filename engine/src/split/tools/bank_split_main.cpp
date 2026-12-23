@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -103,12 +104,23 @@ std::string leaf_of(const std::string& path) {
 }
 
 // ------------------------------------------------------------------ split
-int do_split(const std::string& path, bool dry) {
+//
+// `row_base` is Step 4a's anchor (tier_catalog.hpp:271-277): the absolute row the first row of this cut answers.
+// A plan may carry one, and the command line may state one too -- stating it here is how an existing cut gets an
+// anchor without anyone editing the plan or the ledger by hand, which is exactly what Step 4a left for 4b
+// (docs/step4_unified_bank_catalog_design.md 6). A negative override means "the plan's own answer".
+int do_split(const std::string& path, bool dry, long long row_base = -1) {
     std::string err, text;
     if (!read_whole(path, text, err)) return no("the plan cannot be read", err, 2);
 
     cut128::Plan plan;
     if (!plan.from_json(text, err)) return no("the plan is refused", err, 3);
+    if (row_base >= 0) {
+        if (plan.row_base != 0 && plan.row_base != row_base)
+            say("the command line anchors this cut at " + std::to_string(row_base) + ", and the plan said " +
+                std::to_string(plan.row_base));
+        plan.row_base = row_base;
+    }
 
     // The rows, from whichever road the plan chose. A flat range is arithmetic over the payload the source names; a
     // group is the loader's own three tensors, mapped and answered through expert_fill.
@@ -168,7 +180,9 @@ int do_split(const std::string& path, bool dry) {
 
     say("the ledger answers at " + plan.manifest.path + ", " + std::to_string(seen_banks) + " banks and " +
         std::to_string(seen_rows) + " rows, the widest bank holds " +
-        std::to_string(man.split.rows_per_bank_max) + " seats");
+        std::to_string(man.split.rows_per_bank_max) + " seats" +
+        (plan.row_base == 0 ? "" : (", every row of this cut answering absolute row " + std::to_string(plan.row_base) +
+                                    " plus its own row id")));
     return 0;
 }
 
@@ -262,6 +276,8 @@ int do_promote(const std::string& src, const std::string& dst, const std::string
 }
 
 // ------------------------------------------------------------------ verify
+int do_anchors(const std::string& path);   // the same ledger read a second way, spelled below
+int do_anchor(const std::string& src, long long base, const std::string& dst);   // one number, written onto a ledger
 int do_verify(const std::string& path) {
     std::string err;
     tier::Manifest man;
@@ -271,7 +287,7 @@ int do_verify(const std::string& path) {
     say("the ledger at " + path + " answers: " + man.model_id + " (" + man.family + ", " + man.quant + "), " +
         std::to_string(banks) + " banks of " + std::to_string(rows) + " rows, cut " + man.split.generated_at +
         " by " + man.split.tool_version);
-    return 0;
+    return do_anchors(path);
 }
 
 // ------------------------------------------------------------------ catalog
@@ -282,12 +298,13 @@ int do_catalog(const std::string& path) {
 
     say("catalog of " + man.model_id + " (" + man.family + ", " + man.quant + "), " +
         std::to_string(man.assets.size()) + " lines under " + man.nvme_knob + " and " + man.hdd_knob);
-    std::size_t on_nvme = 0, on_hdd = 0, originals = 0;
+    std::size_t on_nvme = 0, on_hdd = 0, originals = 0, anchored = 0;
     for (std::size_t k = 0; k < man.assets.size(); ++k) {
         const tier::Asset& a = man.assets[k];
         const bool hdd = (a.tier_hint == "hdd");
         if (hdd) ++on_hdd; else ++on_nvme;
         if (a.is_gguf()) ++originals;
+        if (a.row_base != 0) ++anchored;
 
         // The two questions the hot path asks of this line, answered the way the gate answers them.
         std::string why;
@@ -296,11 +313,101 @@ int do_catalog(const std::string& path) {
         if (!decode) blocked = " -- the hot path is refused until it is promoted";
         say("  " + a.tier_hint + " " + bankcls::name_of(a.payload_class) + " " + a.format_tag + " " +
             std::to_string(a.size) + " bytes " + (a.is_gguf() ? "original" : "bank") +
-            (a.resident_default ? " resident" : " on demand") + " " + a.path_knob + blocked);
+            (a.resident_default ? " resident" : " on demand") +
+            (a.row_base == 0 ? std::string() : (" anchored at row " + std::to_string(a.row_base))) + " " + a.path_knob +
+            blocked);
     }
     say(std::to_string(on_nvme) + " lines on the working drive, " + std::to_string(on_hdd) + " still on the archive, " +
-        std::to_string(originals) + " of them originals an L5 -> L4 promote has not answered yet");
+        std::to_string(originals) + " of them originals an L5 -> L4 promote has not answered yet, " +
+        std::to_string(anchored) + " carrying a row_base anchor for the engine's absolute row table");
     return 0;
+}
+
+// Anchor an existing ledger: every bank line of one model gets the same absolute anchor, and nothing else about the
+// line moves. A cut made before Step 4a has 128 MiB of honest bytes and a ledger that cannot say which row of the
+// model they answer, and re-cutting them to say so is 128 MiB of writing for one number -- so the tool writes the
+// number and leaves the bytes, and says what it changed. A ledger line with no index beside it is an original: an
+// original answers the whole file, and an anchor on it would claim one row of it.
+int do_anchor(const std::string& src, long long base, const std::string& dst) {
+    std::string err;
+    tier::Manifest man;
+    if (!tier::load_manifest(src, man, err)) return no("the ledger will not read", err, 2);
+    std::size_t banks = 0, originals = 0;
+    for (std::size_t k = 0; k < man.assets.size(); ++k) {
+        if (man.assets[k].is_gguf() || man.assets[k].idx_knob.empty()) { ++originals; continue; }
+        man.assets[k].row_base = base;
+        ++banks;
+    }
+    if (!banks) return no("the ledger holds no bank line to anchor: every one of them is an original", "", 6);
+    if (base != 0) {
+        // The anchor has to be a row of this model the cut could honestly start at. The engine's table refuses a row
+        // outside 0..NL*NEXP (src/l4_catalog.hpp), and a desk that anchors a layer's banks at 47 * 512 states the
+        // model's own row arithmetic -- so the tool says the figure rather than trusting it.
+        const long long limit = 48LL * 512LL;   // model.hpp:43's NL and NEXP, the shape this build seats
+        if (base + (long long) man.split.rows_per_bank_max > limit)
+            return no("anchoring at " + std::to_string(base) + " puts a row of this cut past the model's last row " +
+                          std::to_string(limit - 1) +
+                          ", and a row past the last one answers nothing",
+                      "", 6);
+    }
+    if (!tier::write_manifest(dst, man, err)) return no("the anchored ledger cannot be written", err, 7);
+    say("anchored " + std::to_string(banks) + " bank line(s) of " + man.model_id + " at absolute row " +
+        std::to_string(base) + " plus their own row ids, and left " + std::to_string(originals) +
+        " original line(s) alone: " + dst);
+    return do_anchors(dst);
+}
+
+// The anchor, checked the way the engine's table will read it: every absolute row a line claims, named once. Two
+// lines claiming one row is not an error a ledger can resolve for itself -- the engine takes the first and counts the
+// collision (src/l4_catalog.hpp) -- so a desk that has just written a cut wants to hear about it here, and a line
+// with no anchor is a line whose rows are its own row ids, which is what a ledger written before Step 4a means.
+int do_anchors(const std::string& path) {
+    std::string err;
+    tier::Manifest man;
+    if (!tier::load_manifest(path, man, err)) return no("the ledger will not read", err, 2);
+    std::map<long long, std::size_t> claims;
+    std::size_t anchored = 0, rows = 0, unread = 0, refused = 0;
+    long long lowest = -1, highest = -1;
+    for (std::size_t k = 0; k < man.assets.size(); ++k) {
+        const tier::Asset& a = man.assets[k];
+        if (a.is_gguf() || a.idx_knob.empty()) continue;
+        std::string idx, e;
+        if (!book::resolve_ref(a.idx_knob, idx, e)) { ++unread; continue; }
+        book::Idx ix;
+        if (!book::load_idx(idx, ix, e)) { ++unread; continue; }
+        ++anchored;
+        for (std::size_t r = 0; r < ix.rows.size(); ++r) {
+            // The basis row a difference index carries (delta_decode.hpp:61's floor) names no expert: the engine
+            // skips it when it fills its shelf (l4_catalog.hpp:420-423), so it claims no absolute row here either.
+            // Without this the tool reads four difference banks as four lines claiming row 1000000000 + the anchor,
+            // and a desk that just wrote a clean difference ledger is told its anchors do not stand.
+            if (book::delta_tag(ix.tag) && ix.rows[r].row_id >= fnx::delta::DELTA_META_ROW_ID0) continue;
+            const long long g = a.row_base + ix.rows[r].row_id;
+            ++claims[g];
+            ++rows;
+            if (lowest < 0 || g < lowest) lowest = g;
+            if (g > highest) highest = g;
+        }
+    }
+    std::size_t twice = 0;
+    for (std::map<long long, std::size_t>::iterator it = claims.begin(); it != claims.end(); ++it)
+        if (it->second > 1) ++twice;
+    if (twice) {
+        std::string first = "none";
+        for (std::map<long long, std::size_t>::iterator it = claims.begin(); it != claims.end(); ++it)
+            if (it->second > 1) {
+                first = std::to_string((long long) it->first) + " claimed by " + std::to_string(it->second) + " lines";
+                break;
+            }
+        say(std::to_string(twice) + " absolute row(s) claimed by more than one line; the first is " + first);
+        ++refused;
+    }
+    say("the anchors answer " + std::to_string(rows) + " absolute rows over " + std::to_string(anchored) +
+        " bank line(s)" + (rows ? (", from row " + std::to_string(lowest) + " to row " + std::to_string(highest)) :
+                                 std::string()) +
+        (unread ? (", " + std::to_string(unread) + " line(s) whose index did not answer") : std::string()));
+    return refused ? no("the anchors do not stand", "a row is claimed twice, and the engine will take one of them", 6)
+                   : 0;
 }
 
 void usage() {
@@ -309,8 +416,11 @@ void usage() {
         "  split <plan.json> [--dry-run]   cut the banks and write + verify the ledger\n"
         "  encode-delta <plan.json> [--dry-run]  cut one bank of a difference onto the base it names\n"
         "  promote <src> <dst-dir> [leaf]  one copy up from the archive, folded twice (--tier hdd|nvme)\n"
-        "  verify <manifest>               prove every bank the ledger names is still what it was\n"
+        "  verify <manifest>               prove every bank the ledger names is still what it was, anchors included\n"
         "  catalog <manifest>             list the catalogue and what the hot path may touch\n"
+        "  anchors <manifest>             which absolute rows the ledger's row_base lines claim, and whether two claim one\n"
+        "  anchor <manifest> <row-base> <out-manifest>   write that anchor onto an existing cut's ledger and verify it\n"
+        "  split takes --row-base N to anchor every bank of the cut at absolute row N + its own row id\n"
         "A plan's ${NAME} knobs and an asset's ${NAME}/relative paths are read from the environment.\n");
 }
 
@@ -324,13 +434,22 @@ int main(int argc, char** argv) {
     const std::string what = argv[1];
     if (what == "split") {
         bool dry = false;
+        long long row_base = -1;
         std::string plan_path;
         for (int k = 2; k < argc; ++k) {
             const std::string a = argv[k];
             if (a == "--dry-run")
                 dry = true;
-            else if (!plan_path.empty())
-                return no("split takes one plan and one --dry-run, and a second " + a + " arrived", "", 2);
+            else if (a == "--row-base") {
+                if (k + 1 >= argc) return no("--row-base wants a row number", "", 2);
+                const std::string v = argv[++k];
+                char* end = nullptr;
+                const long long got = std::strtoll(v.c_str(), &end, 10);
+                if (!end || *end || got < 0)
+                    return no("--row-base wants a row number, and got " + v, "", 2);
+                row_base = got;
+            } else if (!plan_path.empty())
+                return no("split takes one plan, --dry-run and --row-base, and a second " + a + " arrived", "", 2);
             else
                 plan_path = a;
         }
@@ -338,7 +457,7 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
-        return do_split(plan_path, dry);
+        return do_split(plan_path, dry, row_base);
     }
     if (what == "encode-delta") {
         bool dry = false;
@@ -387,12 +506,24 @@ int main(int argc, char** argv) {
         }
         return do_promote(rest[0], dst, rest.size() == 2 ? "" : "", tier_word);
     }
-    if (what == "verify" || what == "catalog") {
+    if (what == "anchor") {
+        if (argc != 5 || std::strlen(argv[2]) == 0 || std::strlen(argv[4]) == 0) {
+            usage();
+            return 2;
+        }
+        char* end = nullptr;
+        const long long base = std::strtoll(argv[3], &end, 10);
+        if (!end || *end || base < 0) return no("anchor wants a row number of a row, and got " + std::string(argv[3]), "", 2);
+        return do_anchor(argv[2], base, argv[4]);
+    }
+    if (what == "verify" || what == "catalog" || what == "anchors") {
         if (argc != 3 || std::strlen(argv[2]) == 0) {
             usage();
             return 2;
         }
-        return (what == "verify") ? do_verify(argv[2]) : do_catalog(argv[2]);
+        if (what == "verify") return do_verify(argv[2]);
+        if (what == "anchors") return do_anchors(argv[2]);
+        return do_catalog(argv[2]);
     }
     say("this tool does not answer to " + what);
     usage();

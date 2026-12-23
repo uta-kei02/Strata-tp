@@ -49,6 +49,10 @@
 #include <vector>
 
 #include "bank128.hpp"
+// Step 4d: the difference shelf of the manifest FNX_L4_CATALOG names (src/l4_catalog.hpp). It carries the same
+// fields a graduation writes by hand -- organ, layer, expert, the row inside the asset, its check value, the base the
+// difference adds itself onto -- so the seat path below does not change to read it.
+#include "l4_catalog.hpp"
 
 #ifndef SPLIT_L2_NATURALIZE_HPP
 #define SPLIT_L2_NATURALIZE_HPP
@@ -209,6 +213,70 @@ inline bool load_records(const std::string& path, std::vector<Organ>& out, std::
         return false;
     }
     return parse_records(text, out, err);
+}
+
+// ------------------------------------------------------------------ the same list, off the catalog (Step 4d)
+//
+// Step 2's graduation writes graduates.txt by hand because the distillation run is the only party that knows which
+// organ it grew and which generation of it. A manifest written by Step 1d's cut or Step 2's encode-delta knows the
+// same things about its own bytes: the row, the row's check value, the tag, and the base_digest the difference was
+// learned on. `generation` is left at 0 here on purpose -- the catalog states no distillation generation, and the
+// engine's seat stamp treats 0 as "the ledger that named this organ did not say", which is the truth.
+//
+// A difference with no whole-row bank under it gets no organ at all: engine.cu:2574 refuses an organ whose `base=`
+// is empty, and refusing it here keeps the count next to the reason instead of twenty lines later.
+struct CatalogOrganCounts {
+    int organs = 0;      // organs handed back, in absolute row order
+    int lowrank = 0, chan = 0, plane = 0;   // ... by the tag the bank carries
+    int no_base = 0;     // no whole-row asset answers that number, so the difference has no named base
+    int route = 0;       // 3.3: a platter shuts a decode miss out, and a seat is what the next decode reads
+    int absent = 0;      // the difference bank is not there at the size its ledger recorded
+};
+
+// One organ per difference row the shelf answers, with `base_ref` set to whatever whole-row asset answers the same
+// absolute number -- which is the whole point of putting differences on the catalog: the seat, the base and the
+// tier they sleep on come out of one manifest instead of two files somebody has to keep in step.
+inline bool records_from_catalog(const l4cat::Ledger& L, int nl, int nexp, std::vector<Organ>& out,
+                                 CatalogOrganCounts& c) {
+    out.clear();
+    if (nl <= 0 || nexp <= 0) return false;
+    const long long n = (long long) nl * (long long) nexp;
+    for (long long g = 0; g < n; ++g) {
+        const l4cat::DeltaAnswer* d = L.delta_answer(g);
+        if (!d) continue;
+        if (!d->present) { ++c.absent; continue; }
+        std::string re;
+        if (!L.delta_route_ok(g, (unsigned char) fnx::tier::RouteDecodeHot, re)) { ++c.route; continue; }
+        const l4cat::Answer* under = L.answer(g);
+        const l4cat::DeltaAnswer held = *d;
+        const fnx::tier::Asset* rec = L.asset_of(held);
+        const fnx::tier::Asset* base_rec = (under && under->bank) ? L.asset_of(*under) : nullptr;
+        if (!rec) { ++c.no_base; continue; }
+        Organ o;
+        o.layer = (int) (g / nexp);
+        o.expert = (int) (g % nexp);
+        o.row_id = held.row_id;
+        o.payload_crc64 = held.row_crc64;      // the very value engine.cu:2599 compares against the bank's row
+        o.bank = rec->path_knob;
+        o.base_ref = base_rec ? base_rec->path_knob : std::string();
+        o.format_tag = bank128::tag_name(held.tag);
+        // The graduation's own name for the organ: the asset's model and the row inside it. Two ledgers naming the
+        // same row say so here rather than in a seat that cannot tell them apart.
+        if (const fnx::tier::Entry* en = L.catalog().at((std::size_t) held.ledger))
+            o.organ_id = en->manifest.model_id + "-r" + std::to_string(held.row_id);
+        else
+            o.organ_id = "layer " + std::to_string(o.layer) + ", expert " + std::to_string(o.expert);
+        if (o.base_ref.empty()) {
+            ++c.no_base;
+            continue;   // a difference with no base named is a difference that cannot be checked against its weights
+        }
+        out.push_back(std::move(o));
+        ++c.organs;
+        if (held.tag == bank128::TagLowrankDelta) ++c.lowrank;
+        else if (held.tag == bank128::TagActiveChanDelta) ++c.chan;
+        else if (held.tag == bank128::TagBitplaneSlice) ++c.plane;
+    }
+    return true;   // an empty list is a fact about the ledgers, not a parse failure
 }
 
 // ------------------------------------------------------------------ the payload's shape

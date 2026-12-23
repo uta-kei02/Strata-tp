@@ -626,6 +626,147 @@ static void ledger_round(const std::string& hdd, const std::string& nvme,
     nr = 0;
     check(!cut128::verify_ledger(one, &nb, &nr, err), "an original that moved is caught by its own stamp");
     want_err(err, "the original moved", "the ledger's refusal of a moved original");
+
+    // Step 4b: one ledger answering some rows out of cut banks and the rest out of the original -- the shape a
+    // partially cut layer has, and the shape the engine's 24,576 row table is built over (l4_catalog.hpp). The anchor
+    // goes on the bank lines, an original carries none, and a row seated twice across the mix is still refused.
+    {
+        std::string merr;
+        // A ledger line for an original carries the source's own size and mtime, so the file has to be there to
+        // be booked: 4 KiB of pattern is enough to be an original this desk never reads.
+        std::vector<unsigned char> mixb(4096);
+        for (std::size_t i = 0; i < mixb.size(); ++i) mixb[i] = pat(i, 17);
+        check(write_whole(hdd + "/mixed.gguf", mixb.data(), mixb.size(), merr),
+              "the mixed original is written: " + merr);
+        tier::Asset orig;
+        check(cut128::original_asset("${SPLIT128_HDD}/mixed.gguf", "hdd", (unsigned char) bankcls::L2Cold, "GGUF_ROW",
+                                     false, orig, merr),
+              "an original beside a cut is a ledger line: " + merr);
+        check(orig.row_base == 0, "and an original carries no anchor of its own");
+        std::vector<tier::Asset> lines = assets;
+        for (std::size_t k = 0; k < lines.size(); ++k)
+            if (!lines[k].is_gguf()) lines[k].row_base = 4096;   // this cut answers absolute row 4096 + its own id
+        lines.push_back(orig);
+        tier::Manifest mix;
+        // The banks keep their own index stamps, so the mix answers as the same model: an index that says one model
+        // and a ledger that says another is a mismatch, not a second name for the same bytes.
+        mix.model_id = m.model_id;
+        mix.family = m.family;
+        mix.nvme_knob = "${SPLIT128_NVME}";
+        mix.hdd_knob = "${SPLIT128_HDD}";
+        mix.assets = lines;
+        mix.split.bank_bytes = book::BANK_BYTES;
+        mix.split.rows_per_bank_max = 200;
+        mix.split.generated_at = "1700000002";
+        mix.split.tool_version = cut128::TOOL_VERSION;
+        check(mix.check(merr), "a mixed bank/original ledger stands on its own: " + merr);
+        std::size_t mb = 0, mr = 0;
+        const bool mix_ok = cut128::verify_ledger(mix, &mb, &mr, merr);
+        check(mix_ok, "the mixed ledger still answers: " + merr);
+        check(mb == by200.size() && mr == 512,
+              "the mixed ledger verified " + std::to_string(mb) + " banks and " + std::to_string(mr) +
+                  " rows: the original line adds neither a bank nor a row");
+        const std::string mixfile = nvme + "/mixed-full-7b.manifest";
+        check(tier::write_manifest(mixfile, mix, merr), "the mixed ledger is written: " + merr);
+        tier::Manifest back2;
+        check(tier::load_manifest(mixfile, back2, merr), "the mixed ledger reads back: " + merr);
+        check(back2.dump() == mix.dump(), "the mixed ledger that came back is the ledger that went in");
+        check(back2.assets.size() == lines.size() && back2.assets[lines.size() - 1].row_base == 0 &&
+                  back2.assets[lines.size() - 1].is_gguf(),
+              "and the anchors came back on the bank lines, leaving the original unanchored");
+        // The same bank named by a second line: each file is on its own correct, and only the ledger can say that two
+        // of its lines fill one expert. A row_base anchor does not excuse it -- two lines with the same anchor and the
+        // same row ids are two claims on one absolute row, which is the double bookkeeping Step 4 must not leave in.
+        {
+            std::size_t bank_at = back2.assets.size();
+            for (std::size_t k = 0; k < back2.assets.size(); ++k)
+                if (!back2.assets[k].is_gguf()) { bank_at = k; break; }
+            check(bank_at < back2.assets.size(), "the mix has a bank line to name twice");
+            if (bank_at < back2.assets.size()) {
+                // (a) the same line written twice: the same bytes booked as two tenants, caught before any file is read.
+                tier::Manifest again = back2;
+                std::vector<tier::Asset> two = back2.assets;
+                two.push_back(back2.assets[bank_at]);
+                again.assets = two;
+                std::size_t tb = 0, tr = 0;
+                std::string why;
+                const bool again_ok = cut128::verify_ledger(again, &tb, &tr, why);
+                check(!again_ok, "one bank named by two lines is not let through");
+                want_err(why, "again", "the mixed ledger's refusal of a line that names one file twice");
+                // (b) the same bytes under a second leaf: two files, one expert each side, and the seat check is the
+                // only thing that can see it. This is the shape a hand-copied bank leaves behind on a working drive.
+                std::string src;
+                if (back2.assets[bank_at].bank_path(src, merr)) {
+                    const std::string leaf = "mixed-dup-7b.bank128";
+                    const std::string cp = nvme + "/" + leaf;
+                    if (copy_whole(src, cp, merr) && copy_whole(src + book::IDX_SUFFIX, cp + book::IDX_SUFFIX, merr)) {
+                        tier::Asset dup = back2.assets[bank_at];
+                        dup.path_knob = "${SPLIT128_NVME}/" + leaf;
+                        dup.idx_knob = dup.path_knob + book::IDX_SUFFIX;
+                        tier::Manifest twice = back2;
+                        std::vector<tier::Asset> both = back2.assets;
+                        both.push_back(dup);
+                        twice.assets = both;
+                        std::size_t ub = 0, ur = 0;
+                        std::string why2;
+                        const bool twice_ok = cut128::verify_ledger(twice, &ub, &ur, why2);
+                        check(!twice_ok, "a row seated twice across a mix is not let through");
+                        want_err(why2, "seats row", "the mixed ledger's refusal of a duplicated seat");
+                    } else {
+                        check(false, "a bank cannot be copied for the mixed duplicate test: " + merr);
+                    }
+                } else {
+                    check(false, "the mixed bank line does not resolve for the copy: " + merr);
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ a shard set named the way an archive names it
+// The completeness rule that stands in front of a cut asks a sharded model for its sibling leaves. shard_leaf's stem
+// keeps the dash that sat in front of the index digits, so a sibling is spelled with ONE dash: "model-00002-of-
+// 00002.gguf". A rule that asked for "model--00002-of-00002.gguf" called every real two-shard model an unfinished
+// download -- which is how the promoted CLI refused the mother plan's --dry-run in Step 4b's first pass, on a model
+// whose bytes were all there.
+static void shard_names(const std::string& dir) {
+    const std::string box = dir + "/shards";
+    if (!make_dir(box)) {
+        check(false, "the shard box is not made");
+        return;
+    }
+    std::string err;
+    check(write_whole(box + "/model-00001-of-00002.gguf", (const unsigned char*) "a", 1, err),
+          "shard 1 of the box is written: " + err);
+    check(write_whole(box + "/model-00002-of-00002.gguf", (const unsigned char*) "b", 1, err),
+          "shard 2 of the box is written: " + err);
+    check(cut128::shard_set_complete(box + "/model-00001-of-00002.gguf", err),
+          "a complete two-shard set is complete: " + err);
+    check(cut128::shard_set_complete(box + "/model-00002-of-00002.gguf", err),
+          "and complete whichever shard it was asked about: " + err);
+
+    // Take the second shard away: the refusal has to name the leaf that is really missing, with one dash.
+    if (::unlink((box + "/model-00002-of-00002.gguf").c_str()) != 0) {
+        check(false, "the second shard is not removed for the hole test");
+        return;
+    }
+    check(!cut128::shard_set_complete(box + "/model-00001-of-00002.gguf", err), "a hole still stops the cut");
+    want_err(err, "/model-00002-of-00002.gguf", "the hole names the sibling by its real leaf");
+    check(err.find("--00002") == std::string::npos, "and the refusal invents no doubled dash: " + err);
+
+    // A leaf that is not a shard set promises nothing, and a set of one is not a set.
+    check(write_whole(box + "/plain.gguf", (const unsigned char*) "c", 1, err), "a plain gguf is written: " + err);
+    check(cut128::shard_set_complete(box + "/plain.gguf", err), "a leaf that is not a shard set is let through");
+    check(write_whole(box + "/solo-00001-of-00001.gguf", (const unsigned char*) "d", 1, err),
+          "the only shard of its set is written: " + err);
+    check(!cut128::shard_set_complete(box + "/solo-00001-of-00001.gguf", err), "a set of one is refused");
+    want_err(err, "a set of one or fewer", "and the refusal says why");
+
+    // The widths come off the leaf itself: a set written "1-of-100" asks for "2-of-100", not for a padded width.
+    check(write_whole(box + "/wide-1-of-100.gguf", (const unsigned char*) "e", 1, err),
+          "a narrow-width shard is written: " + err);
+    check(!cut128::shard_set_complete(box + "/wide-1-of-100.gguf", err), "99 of its siblings are a hole");
+    want_err(err, "/wide-2-of-100.gguf", "and the first hole keeps the leaf's own width");
 }
 
 // ------------------------------------------------------------------ what a cut is not allowed to do
@@ -1162,6 +1303,7 @@ int main() {
     refusals(hdd, nvme, models[0], 512);
     promote_road(hdd, nvme, models[3].bytes.size());
     plan_text(hdd, nvme, models[0], 512);
+    shard_names(dir);
 
     // Whatever passed or failed, no half file is left behind and no index sits beside a bank that is not there.
     check(count_with_suffix(nvme, ".new") == 0, "a .new outlives the cut that wrote it");
@@ -1169,8 +1311,8 @@ int main() {
     check(count_with_suffix(nvme, ".bank128") == count_with_suffix(nvme, ".idx"),
           std::to_string(count_with_suffix(nvme, ".bank128")) + " banks and " +
               std::to_string(count_with_suffix(nvme, ".idx")) + " indexes do not agree");
-    check(count_with_suffix(nvme, ".manifest") == 3,
-          "the desk wrote " + std::to_string(count_with_suffix(nvme, ".manifest")) + " ledgers, not 3");
+    check(count_with_suffix(nvme, ".manifest") == 4,
+          "the desk wrote " + std::to_string(count_with_suffix(nvme, ".manifest")) + " ledgers, not 4");
 
     if (!fails) {
         ::nftw(dir.c_str(), wipe, 8, FTW_DEPTH | FTW_PHYS);

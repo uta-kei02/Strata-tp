@@ -31,6 +31,9 @@
 #include "delta_apply.hpp"
 #include "delta_decode.hpp"   // Step 3b-2: the channel bit convention and how wide one difference row is, said once
 #include "l2_naturalize.hpp"
+// Step 4d: the catalog's difference shelf (src/l4_catalog.hpp), which is the same ledger a text fold list spells out
+// by hand -- one row, its difference bank, and the base it adds itself onto -- read off the manifest instead.
+#include "l4_catalog.hpp"
 
 namespace fnx {
 namespace deltafold {
@@ -901,7 +904,13 @@ inline const char* src_path() {
 
 // The ledger is only looked at with the fold on: FNX_PF_DELTA_FOLD=0 must not open a file, size a row, or say a
 // word (design 4).
-inline bool src_on() { return on() && src_path()[0] != '\0'; }
+//
+// Step 4d adds a second way for a fold ledger to exist: the difference shelf of the manifest FNX_L4_CATALOG names
+// (src/l4_catalog.hpp). Either one turns this on -- a run that names no text file and opens only the catalog shelf
+// still has rows to note -- and with FNX_PF_DELTA_FOLD=0 it stays off whatever else the environment says, so the
+// default still opens nothing, sizes nothing and says nothing.
+inline bool catalog_on() { return on() && l4cat::delta_armed(); }
+inline bool src_on() { return on() && (src_path()[0] != '\0' || l4cat::delta_armed()); }
 
 // One line of that ledger. `bank` is the difference, `base` is the row it adds itself onto, and both are refs a
 // bank128 reader resolves the way graduates.txt's are resolved - an asset that names a moved file says so at the
@@ -1055,6 +1064,69 @@ inline bool load_src(const std::string& path, int nl, int nexp, std::vector<SrcR
         if (last) break;
     }
     return true;
+}
+
+// ------------------------------------------------------------------ the same ledger off the catalog (Step 4d)
+//
+// What every count below means, and why the refusals are counted instead of merely skipped: a shelf that answers
+// "no rows" for three different reasons has to say which one, or an operator reads an empty fold the way they read
+// a model with no differences.
+struct CatalogCounts {
+    int rows = 0;        // rows handed back as foldable: the shelf says these may stream in two pieces
+    int lowrank = 0, chan = 0, plane = 0;   // ... by which of the three kernels the difference comes back
+    int no_base = 0;     // nothing whole-row answers that number: no base bank, so no digest can ever be bound
+    int route = 0;       // 3.3: a platter shut the prompt batch on this difference, and no promise opens it
+    int absent = 0;      // its payload is not there at the size the ledger recorded
+    int no_tag = 0;      // an index tag this build cannot add back (the dictionary has reserved slots it cannot)
+    int priced = 0;      // the payload is no smaller than the whole row: fold_plan() declines it (Why::NotWorth)
+};
+
+// The fold ledger the manifest writes, in the same SrcRow shape the text ledger produces -- which is the point: the
+// engine's note below does not change, so a catalog row meets exactly the checks a hand-written row meets (the tag
+// must be a difference, the base bank must hold that row at this model's width, and the base's own row table has to
+// fold to the digest the difference was learned on).
+//
+// Two refusals are made here rather than on a pass, because both are facts about the ledger and not about the bytes
+// in front of the tier: a difference on the archive is out of reach of a prompt batch (tier_catalog.hpp:121), and a
+// difference with no whole-row bank under it has nothing to be checked against. Everything else -- width, digest,
+// a NaN in the plan -- stays where it has always been decided, fail-closed, one row at a time.
+inline bool load_src_from_catalog(const l4cat::Ledger& L, int nl, int nexp, std::vector<SrcRow>& out,
+                                  CatalogCounts& c) {
+    out.clear();
+    if (nl <= 0 || nexp <= 0) return false;
+    const long long n = (long long) nl * (long long) nexp;
+    for (long long g = 0; g < n; ++g) {
+        const l4cat::DeltaAnswer* d = L.delta_answer(g);
+        if (!d) continue;
+        if (!d->present) { ++c.absent; continue; }
+        if (!src_tag_ok(d->tag)) { ++c.no_tag; continue; }
+        std::string re;
+        if (!L.delta_route_ok(g, (unsigned char) fnx::tier::RoutePrefillBatch, re)) { ++c.route; continue; }
+        const l4cat::Answer* under = L.answer(g);
+        const l4cat::DeltaAnswer held = *d;   // the asset_of() overloads want a stable object
+        const tier::Asset* rec = L.asset_of(held);
+        const tier::Asset* base_rec = (under && under->bank) ? L.asset_of(*under) : nullptr;
+        if (!rec || !base_rec) { ++c.no_base; continue; }
+        SrcRow sr;
+        sr.line = (long long) out.size() + 1;   // a shelf position, said as a line so one message says one shape
+        sr.layer = (int) (g / nexp);
+        sr.expert = (int) (g % nexp);
+        sr.row_id = held.row_id;
+        sr.bank = rec->path_knob;
+        sr.base = base_rec->path_knob;
+        sr.tag = bank128::tag_name(held.tag);
+        sr.digest = held.digest;   // empty only for an index that had none: the note then binds on the bank itself
+        out.push_back(std::move(sr));
+        ++c.rows;
+        if (held.tag == bank128::TagLowrankDelta) ++c.lowrank;
+        else if (held.tag == bank128::TagActiveChanDelta) ++c.chan;
+        else if (held.tag == bank128::TagBitplaneSlice) ++c.plane;
+        // The load-time price: a difference whose payload is no smaller than the row it replaces is not worth
+        // folding, and fold_plan() declines it on the pass (l2_pf.cu's Why::NotWorth column). Counted here so a Gate
+        // C can predict the column, never to *replace* it -- the pass still decides with the real seat widths.
+        if (under->bytes != 0 && held.bytes >= under->bytes) ++c.priced;
+    }
+    return !out.empty();
 }
 
 }  // namespace deltafold

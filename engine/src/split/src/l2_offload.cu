@@ -8,6 +8,7 @@
 #include "l2_dec.hpp"
 #include "l2_banks.hpp"
 #include "l2_fold.hpp"
+#include "l4_bank.hpp"   // FNX_L4_BANK_FILL: an arena row the ledger says a cut bank holds comes out of one pread, not out of the mother ship
 #include "l2_fill_order.hpp"
 #include "l2_naturalize.hpp"
 #include "l2_pf.hpp"
@@ -4315,6 +4316,10 @@ int idle_fill(Model& m, int max_rows) {
             sum += cw.ec.slot_bytes[p];
         }
         if (can && sum && sum == c.expert_bytes[(size_t) l]) layer_ok[(size_t) l] = 1;
+        // The same layer, described to the bank fill: eight numbers and two names, taken off the model rather than off
+        // the pool, and refused once here if the row a bank would answer is not this arena's row. Off, note_layer()
+        // returns on its first line and no layer is described at all.
+        fnx::l4bank::note_layer(m, l);
     }
 
     // The profile's order, worked out once: Model::score is the residency plan's own heat, the order
@@ -4438,8 +4443,17 @@ int idle_fill(Model& m, int max_rows) {
         for (int t = 0; t < NCARD; ++t) {
             const CardW& cw = m.cards[(size_t) t];
             const ColdPool* cp = cw.cold_pool[(size_t) (i / NEXP)].get();
-            if (!fnx::expert_fill::fill_row(cp->geo, (long long) (i % NEXP), buf.data() + acc)) { built = false; break; }
-            acc += cw.ec.slot_bytes[cw.ec.pool_of[i / NEXP]];
+            const int layer = (int) (i / NEXP), expert = (int) (i % NEXP);
+            const std::size_t slice = (std::size_t) cw.ec.slot_bytes[cw.ec.pool_of[i / NEXP]];
+            // Step 4b: the arena row is being assembled card slice by card slice, so this is where a bank row takes over
+            // -- one pread of the row behind the whole arena, gathered into this card's slice, instead of three strided
+            // walks out of the model's mapping. A refusal anywhere in that decision falls through to the cold pool's own
+            // geometry, which is the read this run has always done; the gather and the pool's slicing are the same bytes
+            // (tools/l4_bank_fill_test.cpp is the proof of that, byte for byte).
+            std::string bank_why;
+            if (!fnx::l4bank::fill_card(layer, expert, t, buf.data() + acc, slice, bank_why) &&
+                !fnx::expert_fill::fill_row(cp->geo, (long long) expert, buf.data() + acc)) { built = false; break; }
+            acc += slice;
         }
         if (!built) {
             if (!said_cut) {
@@ -4488,6 +4502,7 @@ int idle_fill(Model& m, int max_rows) {
         return 0;
     }
 
+    fnx::l4bank::say_if_moved("idle fill");   // off: one test; on: at most one line every five seconds that something moved
     c.demote_room = c.bytes > c.moved ? c.bytes - c.moved : 0;   // the room a picture lease may take, and nothing else moved it
     if (!dec::relayout()) {
         std::fprintf(stderr, "fnx: l2: card %d idle refill: %d rows are in the arena but the tables over them did not go up; they follow "

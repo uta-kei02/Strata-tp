@@ -17,6 +17,8 @@
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
 #include "delta_fold.hpp"   // Step 3a: which of those rows a prompt pass may answer in two pieces instead of one
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
+#include "l4_bank.hpp"      // FNX_L4_BANK_FILL: the arena rows this ledger says a cut bank holds (src/l4_bank.hpp)
+#include "l4_catalog.hpp"   // FNX_L4_CATALOG: which ledger says where a row's bytes sleep, and what a route may reach
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
 
 #include <cuda_runtime.h>
@@ -169,6 +171,72 @@ inline int l3_step(const char* name, int def, int hi) {
         return cap;
     }
     return (int) v;
+}
+
+// FNX_L4_CATALOG: the L4 / L5 ledger, read at the engine's own boundary and turned into one absolute table of
+// row -> asset (src/l4_catalog.hpp, docs/step4_unified_bank_catalog_design.md 3). Step 4a only *asks* the two
+// questions that table answers -- which rows a cut bank would answer, and whether this route may reach them -- and
+// prints what it counted. Nothing is seated, copied or refused that a run without the knob would not do: unset or
+// empty, the whole path below is one test on a pointer, so the mother ship's GGUF answers every row the way it
+// always did.
+//
+// The state is a function-local object of a class with members, the way nat_state() below holds the graduation's:
+// a vector's members are instantiated in this translation unit, so no undefined symbol reaches the link line and no
+// archive member (and no cubin nobody launches twice) follows it -- the trap step1 design 5 and step3 design 10.8
+// both record. The knob itself stays a `static const char*` inside l4_catalog.hpp for the same reason.
+l4cat::Ledger& l4_state() {
+    static l4cat::Ledger s;
+    return s;
+}
+
+// Read every ledger the knob names, once, and after that re-read only one whose size or mtime moved -- the rule
+// tier_catalog.hpp keeps at :715: one stat per ledger per boundary, never a rescan. `at` names the boundary in the
+// line, so a load line and a naturalize line about one table can be told apart. Off, this is one test and a return:
+// no ledger opened, no index read, and not one word said.
+int l4_note(const char* at) {
+    if (!l4cat::armed()) return 0;
+    l4cat::Ledger& L = l4_state();
+    // Step 4b and 4c spend this table on rows: the arena fill and the prompt's streamed slot both read the ledger
+    // this boundary opened, so it is pointed at it here and nowhere else. The address is a function-local object's,
+    // alive for the life of the process, and arm() only takes it when one of the two doors is open -- so a 4a run,
+    // and any run with neither FNX_L4_BANK_FILL nor FNX_L4_PF_BANK, hands over nothing and stays a 4a run. Asked by
+    // the prompt's door alone, a run that pointed at nothing answered every streamed row from the model's mapping
+    // (run/20261223-151018's Run 11b: "l4fill: prefill: 0 row(s) ... refused no entry 0", because no layer had been
+    // described and no table handed over, so the ask never even reached the memo).
+    l4bank::arm(&L);
+    std::string err;
+    if (!L.opened()) {
+        if (!L.open(NL, NEXP, "", err)) {
+            // fail-closed the way the rest of the tree does it: the catalog is what is refused, never the row.
+            // Every row keeps answering from the GGUF, and the run says why the ledger did not.
+            std::fprintf(stderr, "fnx: l4cat: %s: %s -- every row keeps answering from the original\n",
+                         at ? at : "armed", err.c_str());
+            return -1;
+        }
+        L.say(at);
+        // Step 4d's line, and only with FNX_DELTA_FROM_CATALOG on: a run that reads seats says one line, a run that
+        // also read the difference shelf says two, and a run with the door shut says the first and nothing else.
+        L.say_delta(at);
+        return 1;
+    }
+    const int moved = L.refresh(err);
+    if (moved != 0) {
+        L.say(at);   // moved, or moved and refused: either way the line names what changed
+        L.say_delta(at);
+    }
+    return moved;
+}
+
+// May this route reach the bytes this row's ledger names? A row the catalog does not know is not a refusal: it is
+// the GGUF read that has always happened, so the answer is yes and the run is the run it always was. Off, this
+// never asks the question at all.
+inline bool l4_route_ok(long long global_row, unsigned char route, std::string& err) {
+    if (!l4cat::armed()) return true;
+    l4cat::Ledger& L = l4_state();
+    if (!L.opened()) l4_note("naturalize");   // a front end that never reached the load hook still gets its ledger
+    // The pages-back promise is part of a batch's request, not of this one: 3.3's correction says a promise does not
+    // open a platter, so the answer for a seat or a decode miss is asked without it.
+    return L.route_ok(global_row, route, false, err);
 }
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
@@ -1172,6 +1240,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         m_.lock_after_drop();
         fnx::load_phase("engine: lock_after_drop (the word tables take what came back)", t_lock);
     }
+    // FNX_L4_CATALOG (docs/step4_unified_bank_catalog_design.md 3): the L4 / L5 ledger, read at the last point of the
+    // load where reading a file is still the expected thing to do. Unset or empty, l4_note() answers on its first
+    // line: no ledger opened, no stat, no index read, no word said, and every row keeps answering from the mother
+    // ship's GGUF exactly as it did before Step 4a. The line it does print is the run's own answer to "which rows
+    // would a bank answer, and is that bank actually there" - Step 4b is what starts spending that answer, so a 4a
+    // run changes nothing but what it says.
+    const double t_cat = fnx::load_ms();
+    l4_note("load");
+    if (l4cat::armed()) fnx::load_phase("engine: l4 catalog (the ledgers FNX_L4_CATALOG names)", t_cat);
     // M3-2 step 0 (docs/m3_plan.md sec.9.5): the same last quiet point, asked one question the code cannot answer by
     // reading it - can this context reach, read and write each of the two kinds of page-locked block a re-lay would
     // have to touch. Off unless FNX_L2_DYN says otherwise, and it changes nothing either way.
@@ -1917,12 +1994,31 @@ int nat_fold_src_note(NatState& st, const Model& m) {
     const std::string path = fnx::deltafold::src_path();
     std::vector<fnx::deltafold::SrcRow> want;
     std::string err;
-    if (!fnx::deltafold::load_src(path, NL, NEXP, want, err)) {
-        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s\n", err.c_str());
-        return 0;
+    // Step 4d: the catalog's difference shelf is the ledger, when the manifest holds one. The rows it yields go
+    // through the *same* note below -- the tag has to be a difference, the base bank has to hold that row at this
+    // model's width, and the base's own row table has to fold to the digest the difference was learned on -- so
+    // nothing about a catalog row is trusted further than a hand-written line is. With the shelf empty, or the door
+    // shut (the default), FNX_PF_DELTA_FOLD_SRC is read exactly as it has always been read.
+    bool from_catalog = false;
+    fnx::deltafold::CatalogCounts cc;
+    std::string src_label = path;
+    if (fnx::l4cat::delta_armed()) {
+        l4cat::Ledger& L = l4_state();
+        if (!L.opened()) l4_note("fold source");   // a front end that never reached the load hook still gets its ledger
+        if (L.opened() && fnx::deltafold::load_src_from_catalog(L, NL, NEXP, want, cc)) {
+            from_catalog = true;
+            src_label = std::string("the difference shelf of ") + fnx::l4cat::knob();
+        }
+    }
+    if (!from_catalog) {
+        if (!fnx::deltafold::load_src(path, NL, NEXP, want, err)) {
+            std::fprintf(stderr, "fnx: l2pf: foldsrc: %s\n", err.c_str());
+            return 0;
+        }
     }
     if (want.empty()) {
-        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s names no row: nothing streams in two pieces\n", path.c_str());
+        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s names no row: nothing streams in two pieces\n",
+                     src_label.c_str());
         return 0;
     }
     // Sized before the first note, exactly as the graduation path does it: an entry written into a table nobody
@@ -2178,12 +2274,22 @@ int nat_fold_src_note(NatState& st, const Model& m) {
             }
         }
     }
+    // What the shelf itself handed over, said once and apart: the summary above counts rows that reached the fold's
+    // own checks, and these numbers are the ones that never got that far (no base to bind to, a platter, a payload
+    // that is not there, a difference priced no smaller than its row). Off, this line does not exist.
+    if (from_catalog)
+        std::fprintf(stderr,
+                     "fnx: l4delta: fold: %d streamed row(s) offered by the catalog shelf (%d low-rank, %d "
+                     "masked-channel, %d bit-plane); %d with no whole-row base to bind to, %d shut out by the archive "
+                     "gate, %d with their payload missing, %d with a tag this build cannot add back, %d priced no "
+                     "smaller than their whole row\n",
+                     cc.rows, cc.lowrank, cc.chan, cc.plane, cc.no_base, cc.route, cc.absent, cc.no_tag, cc.priced);
     std::fprintf(stderr,
                  "fnx: l2pf: foldsrc: %s: %d streamed row(s) noted as a base plus a difference, %d refused, %d "
                  "checked against the tier's own copies and %d with no copy at this boundary (rank cap %d, %zu MiB "
                  "of bases and vectors: %d carry coefficients, %d carry masked channels and %d carry bit"
                  " planes)\n",
-                 path.c_str(), noted, refused, checked, unchecked, fnx::deltafold::rank_cap(),
+                 src_label.c_str(), noted, refused, checked, unchecked, fnx::deltafold::rank_cap(),
                  (size_t) fnx::deltafold::mib_cap() >> 20, noted_lr, noted_ch, noted_pl);
     return noted;
 }
@@ -2198,6 +2304,7 @@ int nat_fold_src_note(NatState& st, const Model& m) {
 // delta_fold.hpp's host row table. The quiet boundary keeps asking through naturalize_seats() and finds it done
 // (NatState::fold_src_done), so a front end that never reaches the load hook still gets its ledger.
 int Engine::fold_source_note() {
+    l4_note("load hook");   // off unless FNX_L4_CATALOG names a ledger: then this returns on its first line
     if (!fnx::deltafold::src_on()) return 0;   // off: no file opened, no row noted, no word said
     return nat_fold_src_note(nat_state(), m_);
 }
@@ -2230,6 +2337,7 @@ bool Engine::naturalize_pending() {
 //     running", and the four answers below (streams, graph, lease, workers) are the same four l2_banks.cu's
 //     standstill asks, because a seat write is a weight write.
 int Engine::naturalize_seats() {
+    l4_note("naturalize");   // the same last-quiet-boundary rule the fold ledger is noted at; off, one test and done
     // FNX_PF_DELTA_FOLD_SRC is noted at this boundary whether or not a graduation seated anything: the rows it
     // names are the ones that keep streaming, and a tier that was never told about them answers no_entry for all of
     // them.  With FNX_PF_DELTA_FOLD=0 this returns on the first line and touches nothing (design 4).
@@ -2249,23 +2357,62 @@ int Engine::naturalize_seats() {
     // ---- arm once: read the ledger, and refuse a delta organ before a seat moves rather than after a copy
     if (!st.armed) {
         st.armed = true;
-        const char* src = fnx::nat::src();
-        if (!src || !*src) {
-            std::fprintf(stderr, "fnx: naturalize: on with no FNX_L2_NATURALIZE_SRC, so no graduation has been "
-                                 "named and no seat is asked for\n");
-            st.done = true;
-            return 0;
-        }
         std::string err;
-        if (!fnx::nat::load_records(src, st.organs, err)) {
-            std::fprintf(stderr, "fnx: naturalize: %s\n", err.c_str());
-            st.done = true;
-            return 0;
+        // Step 4d: a graduation can be named by a manifest instead of by a text ledger. The difference shelf of
+        // FNX_L4_CATALOG already carries the organ, its row, the row's check value, the tag and the base it adds
+        // itself onto, so those organs come out of the catalog and into the same seat path -- the same
+        // FNX_L2_NAT_DELTA gate below, the same quota clamp, the same all-or-nothing per organ. An empty shelf, or
+        // the door shut (the default), leaves FNX_L2_NATURALIZE_SRC as the only way in, byte for byte.
+        std::string src = fnx::nat::src() ? std::string(fnx::nat::src()) : std::string();
+        bool from_catalog = false;
+        if (fnx::l4cat::delta_armed()) {
+            l4cat::Ledger& L = l4_state();
+            if (!L.opened()) l4_note("naturalize shelf");
+            fnx::nat::CatalogOrganCounts oc;
+            std::vector<fnx::nat::Organ> got;
+            if (L.opened() && fnx::nat::records_from_catalog(L, NL, NEXP, got, oc) && !got.empty()) {
+                st.organs = std::move(got);
+                from_catalog = true;
+                src = std::string("the difference shelf of ") + fnx::l4cat::knob();
+                std::fprintf(stderr,
+                             "fnx: l4delta: naturalize: %d organ(s) resolved off the catalog shelf (%d low-rank, %d "
+                             "masked-channel, %d bit-plane); %d with no base named, %d shut out by the archive gate, "
+                             "%d with their payload missing\n",
+                             oc.organs, oc.lowrank, oc.chan, oc.plane, oc.no_base, oc.route, oc.absent);
+            }
+        }
+        if (!from_catalog) {
+            if (src.empty()) {
+                std::fprintf(stderr, "fnx: naturalize: on with no FNX_L2_NATURALIZE_SRC, so no graduation has been "
+                                     "named and no seat is asked for\n");
+                st.done = true;
+                return 0;
+            }
+            if (!fnx::nat::load_records(src, st.organs, err)) {
+                std::fprintf(stderr, "fnx: naturalize: %s\n", err.c_str());
+                st.done = true;
+                return 0;
+            }
         }
         st.rows.resize(st.organs.size());
         st.verdict.assign(st.organs.size(), fnx::nat::OUT_NONE);
         int waiting = 0;
+        int unplugged = 0;    // organs the ledger itself refused: their row sleeps where a decode may not reach
         for (size_t k = 0; k < st.organs.size(); ++k) {
+            // FNX_L4_CATALOG: a seat is what the next decode reads, so the row's home is asked before the seat
+            // moves, not after a copy. A ledger that says this row's bytes are on the archive refuses the seat the
+            // same way the delta switch above does -- named, counted, and with nothing written. No knob here means
+            // no question: l4_route_ok() answers yes before it looks at anything.
+            std::string l4why;
+            if (!l4_route_ok((long long) st.organs[k].layer * NEXP + st.organs[k].expert,
+                             (unsigned char) fnx::tier::RouteDecodeHot, l4why)) {
+                st.rows[k].asked = true;
+                st.rows[k].why = l4why;
+                st.rows[k].said = true;     // said here, so the plan below does not say it a second time
+                st.verdict[k] = fnx::nat::OUT_REFUSED;
+                if (++unplugged <= 16) std::fprintf(stderr, "fnx: l4cat: naturalize: %s\n", l4why.c_str());
+                continue;
+            }
             // FNX_L2_NAT_DELTA=1 (default 0) is what lets a delta through to the decoder added below; off, an organ
             // whose tag is a delta is refused here, before a seat moves, with the same sentence it always said.
             if (!fnx::nat::organ_is_delta(st.organs[k]) || fnx::nat::delta_on()) continue;
@@ -2275,15 +2422,18 @@ int Engine::naturalize_seats() {
             st.verdict[k] = fnx::nat::OUT_REFUSED;
             if (++waiting <= 16) std::fprintf(stderr, "fnx: naturalize: %s\n", st.rows[k].why.c_str());
         }
+        if (unplugged > 16)
+            std::fprintf(stderr, "fnx: l4cat: naturalize: the other %d organ(s) are refused the same way\n",
+                         unplugged - 16);
         std::fprintf(stderr,
                      "fnx: naturalize: armed from %s: %zu organ(s), %d waiting on a Step 2 decoder, at most %d a "
                      "quiet boundary, %d seats in all\n",
-                     src, st.organs.size(), waiting, tick_rows, quota);
+                     src.c_str(), st.organs.size(), waiting, tick_rows, quota);
         if (waiting > 16)
             std::fprintf(stderr, "fnx: naturalize: the other %d delta organ(s) are refused the same way\n",
                          waiting - 16);
         if (st.organs.empty()) {
-            std::fprintf(stderr, "fnx: naturalize: %s names no organ: nothing to seat\n", src);
+            std::fprintf(stderr, "fnx: naturalize: %s names no organ: nothing to seat\n", src.c_str());
             st.done = true;
             return 0;
         }

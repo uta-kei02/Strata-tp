@@ -22,6 +22,7 @@
 #include "expert_fill.hpp"
 #include "gguf.hpp"
 #include "l2_bank_pick.hpp"
+#include "l4_bank.hpp"   // FNX_L4_BANK_FILL: the arena rows a cut bank answers, one pread instead of a strided walk
 #include "l2_bank_class.hpp"
 #include "l2_dec.hpp"
 #include "l2_evac_book.hpp"
@@ -271,8 +272,12 @@ FileGeo file_geo(const Model& m, int t, int l) {
     const size_t gs = cw.ec.dn_off[p];
     const size_t ds = slot - gs;
     if (gs == 0 || ds == 0) return fg;
-    // the reader slices by whole 32-value blocks, exactly as load_card did
-    if (cw.ff0 <= 0 || cw.ff1 <= cw.ff0 || cw.ff0 % 32 != 0 || cw.ff1 % 32 != 0) return fg;
+    // The reader slices by whole 32-value blocks, exactly as load_card did. Card 0's slice starts at 0, and this
+    // guard used to read that as "no slice at all": every two-card run therefore refused its first card, and a row
+    // with one refused card can never be priced clean -- the measured run/20261223-104743 said "0 clean to the
+    // original file" for all 2,934 resident rows, which is the same answer as a tier with no file lane at all.
+    // The rule is expert_fill::slice_shape_ok() now, the one row_geometry() already used.
+    if (!fnx::expert_fill::slice_shape_ok(cw.ff0, cw.ff1)) return fg;
     const std::string base = "blk." + std::to_string(l) + ".";
     const Tensor* tg = m.g.find(base + "ffn_gate_exps.weight");
     const Tensor* tu = m.g.find(base + "ffn_up_exps.weight");
@@ -352,6 +357,16 @@ FileGeo file_geo(const Model& m, int t, int l) {
 // itself is model.cpp's cold fill's slicing too, so it lives in one header both of them call.
 bool fill_from_file(const FileGeo& fg, int e, char* dst) { return expert_fill::fill_row(fg.rg, (long long) e, dst); }
 
+// Describe every layer this boundary is about to walk to the bank fill (src/l4_bank.hpp). The tier already works the
+// per-(card, layer) geometry out here, so describing it costs one walk over NL and nothing per row, and a layer whose
+// bank row is not this model's row is refused once with both figures named instead of once per expert. Off -- no
+// FNX_L4_BANK_FILL, or no FNX_L4_CATALOG to ask -- nothing is described, nothing is opened, and fill_from_file()
+// above answers every row exactly as it did before Step 4b.
+void note_bank_layers(const Model& m) {
+    if (!fnx::l4bank::on()) return;
+    for (int l = 0; l < NL; ++l) fnx::l4bank::note_layer(m, l);
+}
+
 // one arena row: where it sits and how wide it is, with each card's slice offsets. preplan() laid the arena end to end
 // (l2_offload.cu:2473-2489 gives each expert its own at[]) and set each card's slice offset inside one expert side by
 // side (l2_offload.cu:2420-2427), so the row is contiguous and a card's slice starts at off + pre[t]
@@ -422,6 +437,7 @@ Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i, const s
     if (l < 0 || l >= NL) return out;
     std::vector<char> have_host((size_t) NCARD, 0), file_ok((size_t) NCARD, 0);
     std::vector<size_t> slice((size_t) NCARD, 0);
+    bool needs_the_bank = false;
     for (int t = 0; t < NCARD; ++t) {
         if ((size_t) t >= m.cards.size()) return out;
         const CardW& cw = m.cards[(size_t) t];
@@ -431,7 +447,18 @@ Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i, const s
                 : 0;
         // no host copy: the other answer is the file, and only where the row can be rebuilt from it byte for byte
         file_ok[(size_t) t] = geo[(size_t) t * (size_t) NL + (size_t) l].ok ? 1 : 0;
+        if (!file_ok[(size_t) t] && !have_host[(size_t) t]) needs_the_bank = true;
         slice[(size_t) t] = gs[t] + ds[t];
+    }
+    // The other half of the L4 lane: a row the ledger says a cut bank holds answers with one pread, so dropping it
+    // costs the host no park block either -- the same clean answer, from a file that was cut for this row instead of
+    // a strided walk through the mother ship. Asked only when a card would otherwise be left with no way back, and
+    // only with the lane open, so a pricing that parks everything stays exactly the pricing it was. FNX_L4_BANK_FILL
+    // off (or no FNX_L4_CATALOG to read) answers false before it looks at anything.
+    if (needs_the_bank && file_lane && fnx::l4bank::on()) {
+        std::string bank_why;
+        if (fnx::l4bank::answers(l, (long long) (i % (size_t) NEXP), bank_why))
+            for (size_t t = 0; t < file_ok.size(); ++t) file_ok[t] = 1;
     }
     const RowAnswer ans = row_answer(have_host, slice, file_ok, file_lane);
     out.droppable = ans.may_drop;
@@ -951,11 +978,25 @@ bool refill_card(const Model& m, const l2::Ctx& c, const Victim& v, int t, const
             if (v.miss[u]) at += v.gs[u] + v.ds[u];
         return cudaMemcpy(slice, v.block + at, whole, cudaMemcpyHostToDevice) == cudaSuccess;
     }
-    // the row this card never had, and never paid to hold: read it out of the file, straight into the arena
+    // The row this card never had, and never paid to hold: read it out of the file, straight into the arena.
     const FileGeo& fg = g[(size_t) t * (size_t) NL + (size_t) l];
-    if (!fg.ok) return false;
+    const int e = (int) ((size_t) v.i % (size_t) NEXP);
     std::vector<char> tmp(whole);
-    if (!fill_from_file(fg, (int) ((size_t) v.i % (size_t) NEXP), tmp.data())) return false;
+    // Step 4b: for a row the ledger says a cut bank answers at exactly this width, the bank answers it -- one pread
+    // of one contiguous span, in place of the strided walk over three tensors. Every check that decides so lives in
+    // src/l4_bank.hpp and every one of them is fail-closed, so a refusal there is the file read this run has always
+    // done and never a smaller answer. The bytes are the same either way: tools/l4_bank_fill_test.cpp compares the
+    // two roads row for row.
+    //
+    // The bank is asked first, and it answers whether or not this (card, layer) has a GGUF geometry: the two roads
+    // are alternatives, and a layer whose file geometry is refused -- a down tensor the 32-value slicing cannot
+    // reach, a mapping this run never kept -- is exactly the layer a cut bank was made for. Without the geometry and
+    // without the bank, the answer is the one this function has always given: false.
+    std::string bank_why;
+    if (fnx::l4bank::fill_card(l, e, t, tmp.data(), whole, bank_why))
+        return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (!fg.ok) return false;
+    if (!fill_from_file(fg, e, tmp.data())) return false;
     return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
@@ -979,6 +1020,7 @@ Fill fill_row(G& s, l2::Ctx& c, const Model& m, const std::vector<size_t>& width
     // Back inside the arena, so whatever the demote wrote down about where its bytes live is out of date - and the
     // block that line pointed at is about to be handed back.
     if (evac::book_on()) evac_book().clear(v.i);
+    fnx::l4bank::say_if_moved("refill");   // off: one test; on: at most one line every five seconds that something moved
     return FILL_LANDED;
 }
 
@@ -1119,6 +1161,17 @@ evac::Entry evac_line(G& s, const Victim& v) {
 // them (burst_handback, below). It stays empty unless FNX_L2_BOOK is on, which is the only way a burst runs at all.
 struct Burst {
     int file_rows = 0, ram_rows = 0, park_rows = 0, left = 0, bank_down = 0;
+    // FNX_L4_BANK_FILL (Step 4b): rows already decided to answer out of a cut bank, whose GGUF span this read-ahead
+    // therefore leaves cold. Off, the count stays 0 and not one line about a burst changes.
+    int bank_rows = 0;
+    // FNX_L4_BANK_FILL (Step 4e): of those rows, the ones whose bank span this read-ahead asked the drive for, and
+    // the ones the hand-back gave back. A bank row is one contiguous span (bank128.hpp:1398), so the request is one
+    // fadvise and the row arrives before the copy that wants it -- which is the whole point, because a burst that
+    // leaves its bank rows cold hands the drive one request at a time and pays 160-185 MiB/s for the privilege
+    // (run/20261223-200751: 254 MiB of bank rows in 1,561 ms).
+    std::vector<int> bank_ask;
+    int bank_warms = 0, bank_handed = 0;
+    unsigned long long bank_handed_bytes = 0;
     unsigned long long bytes = 0;
     int threads = 0;
     double ms = 0.0;
@@ -1166,6 +1219,22 @@ Burst burst_warm(const std::vector<const Victim*>& rows, size_t max_rows, unsign
         if (e.home == evac::Home::L3Chunk) ++b.ram_rows;
         else if (e.home == evac::Home::ParkBlock) ++b.park_rows;
         else if (e.home == evac::Home::GgufSpan) {
+            // A row the fill has already decided a bank answers needs no page cache in front of it: the copy comes out
+            // of one pread of the bank. Undecided rows keep their read-ahead, because deciding a row is what opens its
+            // bank file, and a read-ahead between two tokens is not the place to be the first to ask.
+            const int l = (int) ((size_t) plan[k] / (size_t) NEXP);
+            const int eid = (int) ((size_t) plan[k] % (size_t) NEXP);
+            if (fnx::l4bank::decided_bank(l, eid)) {
+                ++b.bank_rows;
+                // Step 4e: leaving the row out of the read-ahead was right about the GGUF and wrong about the row.
+                // The bytes still arrive cold, and they arrive one at a time -- refill_card() asks the bank for them
+                // when the copy is already waiting. Ask for the bank's own span here instead (one fadvise, no lock,
+                // no open: src/l4_bank.hpp's warm_row reads the memo and the lease the decision published), so the
+                // promote's 100 bank rows go out to the drive together instead of trickling.
+                b.bank_ask.push_back(plan[k]);
+                if (fnx::l4bank::warm_row(l, eid)) ++b.bank_warms;
+                continue;
+            }
             want.push_back(plan[k]);
             b.bytes += e.bytes;
         }
@@ -1249,13 +1318,18 @@ void burst_note(const char* who, const Burst& b) {
                              "block, %d not planned, %d on a bank still out, %.1f ms over %d thread(s) (#%llu)\n",
                      who, b.file_rows, (double) b.bytes / gib, b.ram_rows, b.park_rows, b.left, b.bank_down, b.ms,
                      b.threads, passes);
-        return;
+        return;   // FNX_L4_BANK_FILL off leaves bank_rows at 0, and this is the line that printed before it existed
     }
     std::fprintf(stderr, "fnx: l2: %s burst: %d rows out of the file (%.2f GiB), %d from RAM, %d from a held "
                          "block, %d not planned, %d on a bank still out, %.1f ms over %d thread(s), %d answerable "
                          "from a base already held (%.3f GiB not read ahead) (#%llu)\n", who, b.file_rows,
                  (double) b.bytes / gib, b.ram_rows, b.park_rows, b.left, b.bank_down, b.ms, b.threads,
                  b.delta_rows, (double) b.delta_saved / gib, passes);
+    if (b.bank_rows) {
+        std::fprintf(stderr,
+                     "fnx: l2: %s burst: %d of those rows answer out of a cut bank, so their file spans stayed cold\n",
+                     who, b.bank_rows);
+    }
 }
 
 // What the read-ahead warmed, the operating system can have back. The touch exists so the copies that follow hit
@@ -1272,9 +1346,29 @@ void burst_note(const char* who, const Burst& b) {
 // its first byte lives in is cut short by Model::zb_drain_spans(), which costs its tail a re-read at worst and is
 // tried again by the next burst.
 void burst_handback(const Model& m, Burst& b, const char* who) {
-    if (b.touched.empty() || b.handed_runs) return;
+    if ((b.touched.empty() && b.bank_ask.empty()) || b.handed_runs) return;
     long long why = 0;
     if (!m.zb_drain_wanted(nullptr, &why)) return;   // the host has room: the pages earn their keep as cache
+    // Step 4e: the rows this burst warmed out of a cut bank rather than out of the model's mapping. The same rule,
+    // asked the same question -- a bank row is read once and then lives on the card, so its pages buy the tier
+    // nothing while the kernel evicts the engine's own tables to make room for them. One span per row, no coalescing
+    // (the rows a burst names are scattered across nine bank files), and always clean pages of a read-only file.
+    if (!b.bank_ask.empty()) {
+        unsigned long long handed = 0;
+        for (int i : b.bank_ask) {
+            const int l = (int) ((size_t) i / (size_t) NEXP);
+            const int eid = (int) ((size_t) i % (size_t) NEXP);
+            if (!fnx::l4bank::drain_row(l, eid)) continue;
+            ++b.bank_handed;
+            handed += 2621440ULL;   // a row of the model's widest layer, an upper bound on what the span can be
+        }
+        b.bank_handed_bytes = handed;
+        if (b.bank_handed)
+            std::fprintf(stderr, "fnx: l2: %s burst hand-back: %d bank row(s) of at most %.2f GiB handed back while "
+                                 "the host is short (FNX_ZB_DRAIN_FLOOR_MIB)\n", who, b.bank_handed,
+                         (double) handed / (double) (1024.0 * 1024.0 * 1024.0));
+    }
+    if (b.touched.empty()) { b.handed_runs = b.bank_handed; return; }
     const size_t n = expert_fill::coalesce_spans(b.touched.data(), b.touched.size());
     if (!n) return;
     m.zb_drain_spans(b.touched.data(), (int) n);
@@ -1579,6 +1673,7 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
     for (int t = 0; t < NCARD; ++t)
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    note_bank_layers(m);   // FNX_L4_BANK_FILL: which layers a bank can answer is decided once here, not once per row
     std::vector<size_t> exp_off(nidx, 0), exp_bytes(nidx, 0), need(nidx, 0);
     std::vector<double> cold(nidx, 0.0);
     std::vector<char> droppable(nidx, 0);
@@ -2195,6 +2290,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots, con
     std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
     for (int t = 0; t < NCARD; ++t)
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    note_bank_layers(m);   // FNX_L4_BANK_FILL: which layers a bank can answer is decided once here, not once per row
     const std::vector<size_t> width = widths(m);
 
     // Before a single byte moves back in: every row this batch is about to copy gets the file span it owes read
@@ -2222,6 +2318,12 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots, con
     const Standstill quiet = standstill_drained();
     long long restored = 0;
     bool copy_failed = false;
+    // Where the bank ledger stood before this batch. A promote is one event, and its Gate C number is the whole
+    // batch: the per-row line inside fill_row() is rate limited to one every five seconds, so a hand-back of a few
+    // hundred rows that finishes in under one leaves only the reading taken on its first row in the log
+    // (run/20261223-125426 printed "GGUF answered 2, refused no entry 1" for 127 and 254 restored rows). The line
+    // below is this call's difference, printed once, and FNX_L4_BANK_FILL off never takes the reading or says it.
+    const fnx::l4bank::Counts l4_base = fnx::l4bank::on() ? fnx::l4bank::snapshot() : fnx::l4bank::Counts{};
     std::vector<Victim> keep;
     keep.reserve(s.out.size());
     std::vector<Victim> home;   // rows back in the arena, whose held bytes can go once the workers let them
@@ -2238,6 +2340,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots, con
         ++restored;
         home.push_back(v);
     }
+    fnx::l4bank::say_since("promote", l4_base);   // off: one test on the knob, and nothing printed
 
     bool relayout_ok = true;
     if (dec::map(0) != nullptr) {
@@ -2353,6 +2456,7 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
     std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
     for (int t = 0; t < NCARD; ++t)
         for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    note_bank_layers(m);   // FNX_L4_BANK_FILL: which layers a bank can answer is decided once here, not once per row
     const std::vector<size_t> width = widths(m);
 
     // Same read-ahead, same rule, and the caller's own caps: a refill runs between two tokens, so it reads ahead no

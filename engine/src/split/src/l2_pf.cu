@@ -16,6 +16,7 @@
 #include "delta_fold.hpp"   // ... with the ledger of which rows are differences, and where each one's channels are
 #include "delta_decode.hpp"   // ... and how wide one difference row is, which is what travels in place of the row itself
 #include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
+#include "l4_bank.hpp"   // FNX_L4_PF_BANK: a streamed slot's row can come out of a cut bank instead of the platter
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -65,6 +66,11 @@ struct Piece {
     // own mapping that row is. fill_slot() cuts it into a page-locked line and copies the line.
     int expert = -1;
     const fnx::expert_fill::RowGeo* geo = nullptr;
+    // which card this slice belongs to: a bank row is one pread shared by both cards, and the gather cuts one card
+    // out of it. Only a `geo` piece needs it, and the page-locked pieces leave it at -1 as they always did.
+    // A `geo` piece names it: the slot's fill asks src/l4_bank.hpp::fill_pf_row() with this number, and a piece that
+    // left it at -1 is refused (counted) there rather than answered by accident.
+    int card = -1;
 };
 
 struct S {
@@ -190,6 +196,15 @@ struct S {
     pfreg::Reg reg[NL] = {};
     int reg_prev[NL] = {};
     int ran_layer = -1;         // the deepest layer whose step has closed its slots this pass (its ev_layer records)
+    // FNX_L4_PF_BANK (Step 4c): where the bank ledger stood when this pass began. end_pass() prints the difference,
+    // which is this pass's own line -- the running ledger inside a fill is rate limited to one every five seconds,
+    // so a pass of a few hundred slot fills would otherwise report only its first row (run/20261223-125426).
+    fnx::l4bank::Counts pf_base;
+    // ... and the first sentence this pass's refusals carried back. One string, remembered once: the twelve
+    // columns say how many rows went to the model's mapping, and this says why the first of them did. Only the
+    // pass that answered nothing prints it (end_pass()), so a healthy pass pays no line and the hot loop pays no
+    // print -- just the test that already decided whether the sentence is still empty.
+    std::string pf_why;
     // FNX_L2_PF_TIMING only: four marks per step (tm_a / tm_b on whatever lane carries the rows, tm_d / tm_c on the
     // GEMM stream), two per fill on sc, two per step on the lane that carries an
     // addend to a card. They are made with timing (a timing event costs a little, a disabled one does not answer an
@@ -1518,6 +1533,16 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     s.filled_to = -1;   // a new pass fills its slots from the first layer again
     s.ran_layer = -1;   // ... and no layer of this pass has closed one yet (layer_in reads that pair)
     for (int q = 0; q < XRING_MAX; ++q) s.prev_read[q] = -1;   // ... and every rows slot starts unread
+    // FNX_L4_PF_BANK (Step 4c): the pass's ledger starts here, and describing the layers happens once for the run.
+    // Describing is what turns "a bank cut for another layer" into a refusal naming both figures instead of an
+    // expert with somebody else's weights under it, so it is done before any row is asked. The second gate is the
+    // catalog's; with the door shut this is two tests on a pointer -- no layer walked, no ledger read, no bank
+    // opened, and end_pass() says nothing.
+    if (fnx::l4bank::pf_on()) {
+        s.pf_base = fnx::l4bank::snapshot();
+        s.pf_why.clear();   // this pass's own first refusal, so the line below can name this pass
+        for (int l = 0; l < NL; ++l) fnx::l4bank::note_layer(m, l);
+    }
     if (s.timing) {   // only this pass's own marks count (split_slots' line aside), so start the pass clean
         std::fill(s.tm_step.begin(), s.tm_step.end(), (unsigned char) 0);
         std::fill(s.tm_fill.begin(), s.tm_fill.end(), (unsigned char) 0);
@@ -1898,7 +1923,12 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                 const ColdPool* cp = ((size_t) l < cw.cold_pool.size()) ? cw.cold_pool[(size_t) l].get() : nullptr;
                 if (!cp || !cp->pool || !cp->geo.ok || cp->geo.nexp <= e || cp->geo.gs != gs ||
                     cp->geo.gs + cp->geo.ds != gs + ds) { ++unfilled; continue; }
-                pv.push_back({nullptr, dst, gs + ds, e, &cp->geo});
+                // The card travels with the piece. A bank row is one pread shared by both cards and the gather cuts
+                // one card's slice out of it, so a piece that leaves `card` at its -1 cannot be asked at all:
+                // Step 4c's first build did exactly that, and src/l4_bank.hpp::fill_into() sent every one of
+                // run/20261223-160836's s4pon 49,016 streamed rows back with an uncounted false, so the pass printed
+                // "l4fill: prefill: 0 row(s) ... GGUF answered 0" while the file walk did all the work.
+                pv.push_back({nullptr, dst, gs + ds, e, &cp->geo, t});
             }
         }
     }
@@ -2055,7 +2085,20 @@ static bool fill_slot(int q) {
             fnx::seat::fan_out((int) s.pieces[(size_t) q].size(), fnx::seat::cut_threads(), [&](int a, int b) {
                 for (int i = a; i < b; ++i) {
                     const Piece& pc = s.pieces[(size_t) q][(size_t) i];
-                    if (pc.geo) (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
+                    // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
+                    // mapping, because the pages this brings in are the same RAM the model's own tables live in and
+                    // nobody re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's
+                    // own span this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows
+                    // at 185 MiB/s because the rows it skipped arrived cold and one at a time, and the drive never
+                    // saw a second request while the first was still in. warm_row() is one fadvise over one
+                    // contiguous span, off every lock, so eight of these run together. The promise counts only once an
+                    // ask has made it, so a first pass warms every row exactly as it did before this line existed.
+                    if (!pc.geo) continue;
+                    if (fnx::l4bank::pf_decided_bank(q, pc.expert)) {
+                        (void) fnx::l4bank::warm_row(q, pc.expert);
+                        continue;
+                    }
+                    (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
                 }
             });
         fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
@@ -2066,7 +2109,15 @@ static bool fill_slot(int q) {
         if (pc.geo) {
             char* room = zb_room(pc.len);
             if (!room) { undelivered = true; break; }
-            if (!fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room)) {
+            // FNX_L4_PF_BANK: the bank is asked first, and it answers at exactly this card's slice or not at all --
+            // every check that decides so lives in src/l4_bank.hpp and is fail-closed, so a refusal there is the
+            // strided walk this run has always done and never a smaller answer. The line this lands in is the same
+            // page-locked scratch the file road uses: no new pinned block, no new stream, no new event, and the
+            // copies below keep the pieces, the order and the lane they had.
+            std::string bank_why;
+            const bool from_bank = fnx::l4bank::fill_pf_row(q, pc.expert, pc.card, room, pc.len, bank_why);
+            if (!from_bank && s.pf_why.empty() && !bank_why.empty()) s.pf_why = bank_why;
+            if (!from_bank && !fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room)) {
                 std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no readable row in the file\n", q,
                              pc.expert);
                 s.pass = false;
@@ -2107,6 +2158,15 @@ static bool fill_slot(int q) {
                 s.mp->zb_drain_spans(sp, 3);
             k = z;
         }
+    }
+    // FNX_ZB_DRAIN, again for the bytes this header added: the pages a bank row left behind. The streamed slot's rows
+    // are read once and then live on the tier, exactly as the model's own mapping's are, so the same question answers
+    // for both (Model::zb_drain_wanted) and the same worst case applies -- clean pages of a read-only file, a re-read
+    // at worst. Asked per row rather than per run because a bank's rows are scattered over nine files, and off unless
+    // FNX_L4_PF_BANK is open, so a run that never read a bank never advises one away.
+    if (geo_bytes && s.mp && fnx::l4bank::pf_on() && s.mp->zb_drain_wanted()) {
+        for (const Piece& pc : s.pieces[(size_t) q])
+            if (pc.geo) (void) fnx::l4bank::drain_row(q, pc.expert);
     }
     // and the fill has to be over before the layer's GEMM reads the slot. Bailing here is safe the same way a short
     // fill is - run_card(q) is read when the layer's chunk runs, which is later, so the cards take the whole layer back.
@@ -2401,6 +2461,20 @@ void timing_report() {
 void end_pass() {
     S& s = g();
     s.pass = false;
+    // One line for the pass that just closed: what its streamed slots really read out of a bank, gathered into the
+    // page-locked lines, and what the model's own mapping answered instead. Not rate limited -- a pass is one event,
+    // and its number is the whole pass. The gate is this path's own door, not the arena's: a run with
+    // FNX_L4_BANK_FILL unset and FNX_L4_PF_BANK=1 asked the banks for its streamed slots and must be able to say so.
+    // Off, no reading was taken and nothing is said.
+    fnx::l4bank::say_since("prefill", s.pf_base, fnx::l4bank::pf_on());
+    // A pass that opened the door and answered nothing is the shape run/20261223-160836 ended in, and its twelve
+    // zeros did not say why. One extra line, on its own label (nothing that reads "l4fill: prefill:" can mistake
+    // it), only for that shape: the first refusal this pass heard, in the header's own words.
+    if (fnx::l4bank::pf_on()) {
+        const fnx::l4bank::Counts d = fnx::l4bank::since(fnx::l4bank::snapshot(), s.pf_base);
+        if (d.rows == 0 && d.gguf > 0 && !s.pf_why.empty())
+            std::fprintf(stderr, "fnx: l4fill: why: %s\n", s.pf_why.c_str());
+    }
     if (s.in_prefill.load(std::memory_order_seq_cst) > 0)
         s.in_prefill.fetch_sub(1, std::memory_order_seq_cst);
 }
