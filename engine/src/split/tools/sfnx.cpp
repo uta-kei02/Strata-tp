@@ -1394,17 +1394,26 @@ struct Server {
                 continue;
             }
             // Step 5a: the seat table re-read while the engine serves (src/l4_reload.hpp). The same boundary the
-            // tier's lines land on, so no window is cut in half. With FNX_L4_CATALOG_RELOAD shut -- every run that
-            // has ever booted -- the door does not open: the answer is the reason, nothing moved, nothing printed.
+            // tier's lines land on, so no window is cut in half. Two answers, and they mean different things. With
+            // FNX_L4_CATALOG_RELOAD shut -- every run that has ever booted -- the door never opened: that is a
+            // command the engine does not take, so it comes back ERR with the reason and nothing else. A reload
+            // that was attempted and refused -- a broken manifest, a list the switch will not allow -- is the
+            // command's own answer: ok=0 with every column an ok=1 line carries, so the reader can see the
+            // generation it left standing (gen == from_gen) and the ledger it refused. run/20261224-032246 printed
+            // that refusal as a bare ERR and the front end could not tell it from a shut door: the HTTP body said
+            // "gen -1 -> -1" while the engine's own line said gen 1 -> 1.
             if (cmd == "L4RELOAD") {
                 try {
                     const std::string manifests = l2_raw(line, "manifests", "");
                     const fnx::l4reload::Report again = fnx::l4reload::run(manifests.c_str());
-                    if (!again.attempted || !again.ok)
+                    if (!again.attempted)
                         say("ERR L4RELOAD: " + (again.why.empty() ? std::string("the reload did not happen")
                                                                    : again.why));
-                    else
+                    else if (again.ok)
                         say("L4RELOAD ok=1" + fnx::l4reload::fields(again));
+                    else
+                        say("L4RELOAD ok=0" + fnx::l4reload::fields(again) + " why=" +
+                            (again.why.empty() ? std::string("the reload did not happen") : again.why));
                 } catch (const std::exception& ex) {
                     say("ERR " + cmd + std::string(": ") + ex.what());
                 }

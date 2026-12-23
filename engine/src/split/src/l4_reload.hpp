@@ -59,7 +59,7 @@ struct Report {
     int prev_rows_bank = 0;
     int refused_ledgers = 0, refused_assets = 0, payload_missing = 0, payload_stale = 0;
     long long stats = 0;
-    int carried = 0, opened = 0, retired = 0, closed = 0, refused_paths = 0, memo_reset = 0;
+    int carried = 0, opened = 0, retired = 0, closed = 0, deferred = 0, memo_reset = 0;
     int generations_freed = 0, generations_waiting = 0;
     std::string list, why;
 };
@@ -71,11 +71,11 @@ inline void say(const Report& r, const char* at) {
     std::fprintf(stderr,
                  "fnx: l4cat: %s: ok=%d gen %llu -> %llu in %lld ms: %d ledger(s) and %d asset(s) read, %d of %d "
                  "row(s) answer from a cut bank (%d at their recorded size), %d original(s) carry the rest; leases "
-                 "carried %d, opened %d, retired %d, closed %d, would-not-open %d; memo reset %d row(s); generations "
+                 "carried %d, opened %d, retired %d, closed %d, deferred %d; memo reset %d row(s); generations "
                  "freed %d, still pinned %d; refused %d ledger(s), %d asset(s), %d payload missing, %d payload stale "
                  "(%lld stat); the table before answered %d row(s)%s%s\n",
                  at ? at : "reload", r.ok ? 1 : 0, r.from_gen, r.gen, r.ms, r.ledgers, r.assets, r.rows_bank,
-                 r.rows_total, r.rows_present, r.originals, r.carried, r.opened, r.retired, r.closed, r.refused_paths,
+                 r.rows_total, r.rows_present, r.originals, r.carried, r.opened, r.retired, r.closed, r.deferred,
                  r.memo_reset, r.generations_freed, r.generations_waiting, r.refused_ledgers, r.refused_assets,
                  r.payload_missing, r.payload_stale, r.stats, r.prev_rows_bank,
                  r.why.empty() ? "" : " -- ", r.why.c_str());
@@ -168,7 +168,7 @@ r.why = "the list named no ledger this engine could open";
     r.opened = an.opened;
     r.retired = an.retired;
     r.closed = an.closed;
-    r.refused_paths = an.refused;
+    r.deferred = an.deferred;
     r.memo_reset = an.decided;
 
     // The unwinder. Started here rather than at boot so a run that never reloads -- every run that has ever booted --
@@ -207,7 +207,7 @@ inline std::string fields(const Report& r) {
     add("opened", r.opened);
     add("retired", r.retired);
     add("closed", r.closed);
-    add("refused_paths", r.refused_paths);
+    add("deferred", r.deferred);   // named by the new table, still shut: opens on the first row that asks
     add("memo_reset", r.memo_reset);
     add("generations_freed", r.generations_freed);
     add("generations_waiting", r.generations_waiting);

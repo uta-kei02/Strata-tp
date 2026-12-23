@@ -484,6 +484,8 @@ static int case_reload_adopts() {
     check(r.carried == 1 && r.opened == 0 && r.retired == 0,
           "the same ledgers re-read carried " + std::to_string(r.carried) + ", opened " + std::to_string(r.opened) +
               ", retired " + std::to_string(r.retired));
+    check(r.deferred == 0, "a table whose every bank is open still reported one waiting to open (deferred=" +
+                               std::to_string(r.deferred) + ")");
     check(r.memo_reset == kNL * kNEXP, "the memo reset " + std::to_string(r.memo_reset) + " rows of " +
                                            std::to_string(kNL * kNEXP));
     for (int e = 0; e <= 2; ++e)
@@ -496,8 +498,12 @@ static int case_reload_adopts() {
     check(g.rows_bank == 5, "the new table answers " + std::to_string(g.rows_bank) + " rows, and 5 were expected");
     check(g.carried == 1, "bank A was not carried into the generation that still names it (carried=" +
                               std::to_string(g.carried) + ")");
-    check(g.opened == 1, "bank B was not opened by the generation that names it (opened=" +
+    // The bank that just joined stays shut: boot opens lazily and so does a reload, or a run that adopts twelve
+    // manifests pays for twelve descriptors and twelve row tables before a row has asked for one.
+    check(g.opened == 0, "the reload opened a bank it did not need yet (opened=" +
                              std::to_string(g.opened) + ")");
+    check(g.deferred == 1, "bank B was not counted as waiting to open (deferred=" +
+                               std::to_string(g.deferred) + ")");
     for (int e = 3; e <= 4; ++e)
         check(fill_row(e, got, why) && got == expected_row(s, e),
               "row " + std::to_string(e) + " did not answer from the bank that just joined");
@@ -615,18 +621,26 @@ static int case_leases_carry_and_close() {
 
     // The table that no longer names bank A: with a TTL of 0 its descriptor goes straight back.
     const l4reload::Report gone = l4reload::run(t.swapped.c_str());
-    check(gone.ok && gone.retired == 1 && gone.closed == 1 && gone.opened == 1,
+    check(gone.ok && gone.retired == 1 && gone.closed == 1 && gone.opened == 0,
           "the lease A was not handed back (retired=" + std::to_string(gone.retired) + " closed=" +
               std::to_string(gone.closed) + " opened=" + std::to_string(gone.opened) + ")");
-    check(fd_count() == fds_open, "the descriptors did not come back to where they were (" +
-                                      std::to_string(fds_open) + " -> " + std::to_string(fd_count()) + ")");
+    check(gone.deferred == 1, "the bank the new table names was not counted as waiting to open (deferred=" +
+                                  std::to_string(gone.deferred) + ")");
+    // One descriptor back, and not one opened in its place: the reload that dropped A costs a descriptor and buys
+    // none. run/20261224-032246 bought eleven.
+    check(fd_count() == fds_open - 1, "the reload that dropped a lease also opened one (" +
+                                          std::to_string(fds_open) + " -> " + std::to_string(fd_count()) + ")");
     const l4bank::Sweep w = l4bank::sweep();
     check(w.waiting == 0, "a lease is still idle with a TTL of 0 (waiting=" + std::to_string(w.waiting) + ")");
     check(fill_row(3, got, why) && got == expected_row(s, 3), "bank B does not answer the generation that names it");
+    check(fd_count() == fds_open, "the first row that needed bank B did not open it lazily (" +
+                                      std::to_string(fds_open) + " -> " + std::to_string(fd_count()) + ")");
 
     // And back again: the file joins the table a third time, and opens once.
     const l4reload::Report back = l4reload::run(t.a_and_b.c_str());
-    check(back.ok && back.opened == 1, "the returning bank was not opened (opened=" + std::to_string(back.opened) + ")");
+    check(back.ok && back.opened == 0 && back.deferred == 1,
+          "the returning bank was opened by the reload instead of by the row that asked for it (opened=" +
+              std::to_string(back.opened) + " deferred=" + std::to_string(back.deferred) + ")");
     check(fill_row(0, got, why) && got == expected_row(s, 0), "the re-opened lease does not answer");
     check(fd_count() == fds_open + 1,
           "the third table holds the wrong number of descriptors (" + std::to_string(fd_count()) + ")");
@@ -661,8 +675,10 @@ static int case_idle_lease_waits() {
     const l4reload::Report r = l4reload::run(t.swapped.c_str());
     check(r.ok && r.retired == 1 && r.closed == 0,
           "the retired lease closed before its wait began (closed=" + std::to_string(r.closed) + ")");
-    check(fd_count() == fds_open + 1, "the retired descriptor went back early (" + std::to_string(fds_open) + " -> " +
-                                          std::to_string(fd_count()) + ")");
+    // The new table names a bank this run never opened, and a reload does not open it: so the descriptor count
+    // stands where it was, with the retired lease still held inside its wait.
+    check(fd_count() == fds_open, "the reload opened a bank it named, or the retired lease went back early (" +
+                                      std::to_string(fds_open) + " -> " + std::to_string(fd_count()) + ")");
     check(l4bank::watchdog_live(), "the watchdog is not standing with the reload door open");
     // The watchdog sweeps once a second, which is exactly the wait this case is measuring. Ask it to stand down
     // first (its own last pass runs inside the wait, so it can close nothing here) and drive the sweep by hand, so
@@ -684,8 +700,8 @@ static int case_idle_lease_waits() {
     const l4bank::Sweep late = l4bank::sweep();
     check(late.closed == 1, "the sweep did not close the lease whose wait was over (closed=" +
                                 std::to_string(late.closed) + ")");
-    check(fd_count() == fds_open, "the descriptor is still held after its wait (" + std::to_string(fds_open) + " -> " +
-                                      std::to_string(fd_count()) + ")");
+    check(fd_count() == fds_open - 1, "the descriptor is still held after its wait (" + std::to_string(fds_open) +
+                                          " -> " + std::to_string(fd_count()) + ")");
     return fails;
 }
 
@@ -889,9 +905,12 @@ static int case_recut_reads_again() {
     const l4reload::Report r = l4reload::run(recut.c_str());
     check(r.ok, "the re-cut table was refused: " + r.why);
     check(r.rows_bank == 5, "the re-cut table answers " + std::to_string(r.rows_bank) + " rows, and 5 were expected");
-    check(r.retired >= 1 && r.opened >= 1,
-          "the re-cut bank joined without its own lease (retired=" + std::to_string(r.retired) +
-              " opened=" + std::to_string(r.opened) + ")");
+    // The re-cut bank's path was never opened by this run, so the reload counts it as waiting and the row below
+    // opens it. What matters is that the old lease went back and the new one answers from the new file.
+    check(r.retired >= 1 && r.deferred >= 1,
+          "the re-cut bank joined without being counted as waiting to open (retired=" + std::to_string(r.retired) +
+              " deferred=" + std::to_string(r.deferred) + ")");
+    check(r.opened == 0, "the reload opened the re-cut bank itself (opened=" + std::to_string(r.opened) + ")");
     for (int e = 0; e <= 2; ++e) {
         check(fill_row(e, got, why), "row " + std::to_string(e) + " did not answer out of the re-cut bank");
         check(got == expected_row(alt, e),

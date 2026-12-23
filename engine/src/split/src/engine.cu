@@ -1842,6 +1842,12 @@ struct NatState {
     bool why_said = false;      // one bad line says what it got wrong, once, and then the loop stays quiet
     bool ready_valid = false;   // `ready`/`ready_org` match the verdicts; cleared by a read that just failed
     int seated = 0;             // organs whose bytes landed in the cards, over the life of the process
+    std::vector<unsigned char> landed_once;
+                                // one flag per ledger line: this run put this organ on the cards at least once.
+                                // `seated` is the count of these, not the number of copies made -- a seat the arena
+                                // lends away and this pass fills again is one seat, and summing the copies is what
+                                // made run/20261224-032246 close with "48 of 48 ... 33 already answered" over 48
+                                // organs.
     int said_at = 0;            // the tally the last progress line was printed at
     int no_progress = 0;        // boundaries in a row that seated nothing: three and the pass says it is done
     int plans = 0;              // boundaries a plan has been asked about.  The first one is the only moment the
@@ -2396,6 +2402,7 @@ int Engine::naturalize_seats() {
         }
         st.rows.resize(st.organs.size());
         st.verdict.assign(st.organs.size(), fnx::nat::OUT_NONE);
+        st.landed_once.assign(st.organs.size(), 0);
         int waiting = 0;
         int unplugged = 0;    // organs the ledger itself refused: their row sleeps where a decode may not reach
         for (size_t k = 0; k < st.organs.size(); ++k) {
@@ -3072,18 +3079,21 @@ int Engine::naturalize_seats() {
     // ---- what this boundary decided, kept per organ.  A plan answers for the organs it was handed now; the
     // closing line has to answer for the whole ledger, and printing one tally out of the other is how a run came
     // out reading "1 held / 3 already answered" out of a 4-organ graduation.  A seat this pass filled stays filled
-    // in the tally, and only the first boundary may call an organ's own card seat the boot's answer.
+    // in the tally, and only the first boundary may call an organ's own card seat the boot's answer -- so the
+    // sixteen names are read out of the verdicts *before* the fold moves them, and the fold itself is the shared
+    // one in l2_naturalize.hpp, which is what lets tools/l2_naturalize_test.cpp promise this sentence.
     ++st.plans;
-    for (size_t j = 0; j < pl2.outcome.size() && j < st.ready_org.size(); ++j) {
-        const int k = st.ready_org[j];
-        const int code = pl2.outcome[j];
-        if (st.verdict[k] == fnx::nat::OUT_SEATED || code == fnx::nat::OUT_NONE) continue;
-        if (code == fnx::nat::OUT_HELD || code == fnx::nat::OUT_NO_ROOM) st.verdict[k] = code;
-        else if (code == fnx::nat::OUT_SEATED) st.verdict[k] = code;
-        if (st.plans == 1 && code == fnx::nat::OUT_HELD && st.held_said++ < 16)
-            std::fprintf(stderr, "fnx: naturalize: %s already answers from the cards' own seats: nothing moves\n",
-                         nat_name(st.organs[(size_t) k]).c_str());
+    if (st.plans == 1) {
+        for (size_t j = 0; j < pl2.outcome.size() && j < st.ready_org.size(); ++j) {
+            const int k = st.ready_org[j];
+            if (k < 0 || k >= (int) st.verdict.size()) continue;
+            if (st.verdict[k] == fnx::nat::OUT_SEATED || pl2.outcome[j] != fnx::nat::OUT_HELD) continue;
+            if (st.held_said++ < 16)
+                std::fprintf(stderr, "fnx: naturalize: %s already answers from the cards' own seats: nothing moves\n",
+                             nat_name(st.organs[(size_t) k]).c_str());
+        }
     }
+    fnx::nat::fold(st.verdict, st.ready_org, pl2.outcome);
     if (st.plans == 1 && pl2.held > 16)
         std::fprintf(stderr, "fnx: naturalize: the other %d organ(s) already answer from the cards' own seats\n",
                      pl2.held - 16);
@@ -3119,6 +3129,8 @@ int Engine::naturalize_seats() {
     // until the card has them. apply() per action rather than per plan because a read that fails half-way through
     // must leave the organs before it seated and this one not seated at all.
     int landed = 0;
+    int fresh = 0;              // organs this boundary put on the cards for the first time: the only growth worth
+                                // printing, and the only growth worth waking for
     std::vector<std::vector<char>> staged;
     // One organ's bytes, in the shape a seat holds them: a whole row read straight out of its bank, or a difference
     // added onto the base it was learned on and requantized back into the seat's own formats.  One row at a time,
@@ -3268,6 +3280,13 @@ int Engine::naturalize_seats() {
         one.actions.back().seated_gen = land_gen;
         fnx::nat::apply(one, writer, firsts);
         ++landed;
+        // The proof this organ is now sitting on the cards, kept once per ledger line. A seat the arena lends to
+        // K/V stops holding it, the next boundary plans it again and the bytes land a second time -- the copy is
+        // new, the seat is not, and only the seat belongs in the closing line.
+        if (oi >= 0 && (size_t) oi < st.landed_once.size() && !st.landed_once[(size_t) oi]) {
+            st.landed_once[(size_t) oi] = 1;
+            ++fresh;
+        }
     }
     // ---- the tables go back after the bytes have landed: one copy per card, owners only for the pools touched.
     // The staging buffers outlive the sync below for the same reason: an async copy reads its source on the stream,
@@ -3296,28 +3315,32 @@ int Engine::naturalize_seats() {
         st.why_said = true;
         std::fprintf(stderr, "fnx: naturalize: %s\n", pl2.why.c_str());
     }
-    st.seated += landed;
+    // ---- the ledger, counted once per organ.  `landed` above is how many copies this boundary made, and an organ
+    // whose seat the arena lent to K/V between boundaries is copied a second time while it stays the one seat it
+    // already was.  Summing the copies is how run/20261224-032246's Run 12a closed with "48 of 48 seat(s) hold a
+    // graduation's organs, 33 organ(s) already answered from one" over a 48-organ ledger: 14 seats landed at the
+    // first boundary, then 16 + 16 + 2 copies at the next three, and the closing line printed the copies.  The
+    // tally below is l2_naturalize.hpp's own -- the function tools/l2_naturalize_test.cpp drives -- so seats plus
+    // the cards' answers plus no_room plus refused is the number of records the operator wrote, never more.
+    const fnx::nat::Tally tl = fnx::nat::tally(st.verdict, st.landed_once);
+    st.seated = tl.seated;
     constexpr int NAT_LOG_SEATS = 256;   // a line every this many seats, so a quiet hour stays quiet
-    if (landed && (st.seated >= st.said_at + NAT_LOG_SEATS || st.said_at == 0)) {
+    if (fresh && (st.seated >= st.said_at + NAT_LOG_SEATS || st.said_at == 0)) {
         st.said_at = st.seated;
         std::fprintf(stderr, "fnx: naturalize: %d of %d seat(s) hold a graduation's organs\n", st.seated, quota);
     }
-    // Three boundaries that seat nothing is the pass saying it has finished: what is left is either every card's
-    // own seat already, or a seat no card can give, and in both cases waking for it twenty times a second forever
-    // costs a request more than the seat is worth.
-    st.no_progress = landed ? 0 : st.no_progress + 1;
+    // Three boundaries that seat nothing *new* is the pass saying it has finished: what is left is either every
+    // card's own seat already, or a seat no card can give, and in both cases waking for it twenty times a second
+    // forever costs a request more than the seat is worth.  Counting copies here instead of new seats is the other
+    // half of the miscount above: a seat that keeps flapping back and forth with the arena kept the pass awake and
+    // kept eating its own quota, boundary after boundary.
+    st.no_progress = fresh ? 0 : st.no_progress + 1;
     if (st.seated >= quota || st.no_progress >= 3) {
         st.done = true;
-        int answered = 0, noroom = 0, refused = 0;
-        for (int v : st.verdict) {
-            if (v == fnx::nat::OUT_HELD) ++answered;
-            else if (v == fnx::nat::OUT_NO_ROOM) ++noroom;
-            else if (v == fnx::nat::OUT_REFUSED) ++refused;
-        }
         std::fprintf(stderr,
                      "fnx: naturalize: done: %d of %d seat(s) hold a graduation's organs, %d organ(s) already "
                      "answered from one, %d no card can hold, %d refused by this build\n",
-                     st.seated, quota, answered, noroom, refused);
+                     tl.seated, quota, tl.answered, tl.noroom, tl.refused);
     }
     return landed;
 }

@@ -1,8 +1,10 @@
 """Step 5a - the seat table re-read while the engine serves.  The control line (L4RELOAD, src/l4_reload.hpp), the
 shape POST /v1/l4/catalog/reload promises, and the OFF contract: a run that never opened the reload door answers with
-its own sentence, moves nothing, and gets a 400 rather than a table that quietly changed.  Also what the door must not
-disturb: GET /v1/l2/status keeps exactly the keys it has always had, and a reload waits for the window a request is
-decoding in.  No GPU, no pack: the catalog is a mock.
+its own sentence, moves nothing, and gets a 400 rather than a table that quietly changed.  A reload that *was*
+attempted and refused - a manifest cut in half - is the other animal: the engine answers ok=0 with every column an
+ok=1 carries, so the body can name the generation it left standing (gen == from_gen) and the ledger it refused, and
+the endpoint answers 503.  Also what the door must not disturb: GET /v1/l2/status keeps exactly the keys it has
+always had, and a reload waits for the window a request is decoding in.  No GPU, no pack: the catalog is a mock.
 
     python -m unittest serve.test_l4_catalog_reload -v
 """
@@ -27,17 +29,27 @@ from serve.test_lifecycle import ResidentEngine  # noqa: E402
 from serve.test_l2_tier import PROMISED  # the 18 keys GET /v1/l2/status has always promised  # noqa: E402
 
 # what tools/sfnx.cpp answers a reload that happened with, in the shape src/l4_reload.hpp's fields() builds.  Two
-# banks joined: 100 rows answer from a cut bank where 99 did before, one descriptor carried and one opened.
+# banks joined: 100 rows answer from a cut bank where 99 did before. One descriptor carried across, and the bank that
+# just joined still shut - a reload opens nothing it does not already have open, so it is counted in `deferred` and
+# the first row that needs it opens it (src/l4_bank.hpp::adopt).
 OK_LINE = ("L4RELOAD ok=1 gen=1 from_gen=0 took_ms=3 ledgers=1 assets=2 rows_total=24576 rows_bank=100 "
-           "rows_present=100 prev_rows_bank=99 carried=1 opened=1 retired=0 closed=0 refused_paths=0 memo_reset=24576 "
+           "rows_present=100 prev_rows_bank=99 carried=1 opened=0 retired=0 closed=0 deferred=1 memo_reset=24576 "
            "generations_freed=0 generations_waiting=0 refused_ledgers=0 refused_assets=0 payload_missing=0 "
            "payload_stale=0\n")
 
 OFF_LINE = "ERR L4RELOAD: FNX_L4_CATALOG_RELOAD is off, so no table was re-read\n"
 
+# ... and what it answers a reload it attempted and refused. The door was open, so this is the command's own answer
+# rather than ERR: ok=0 with every column, gen == from_gen to say the standing table did not move, and the ledger's
+# sentence last (server.py's _l2_parse cuts " why=" off the tail, spaces and all).
+REFUSED_LINE = ("L4RELOAD ok=0 gen=1 from_gen=1 took_ms=1 ledgers=0 assets=0 rows_total=0 rows_bank=0 rows_present=0 "
+                "prev_rows_bank=99 carried=0 opened=0 retired=0 closed=0 deferred=0 memo_reset=0 generations_freed=0 "
+                "generations_waiting=0 refused_ledgers=1 refused_assets=0 payload_missing=0 payload_stale=0 "
+                "why=refused 1 ledger(s): /l4/grown.manifest: an array is missing a comma or its closing bracket\n")
+
 # the columns POST /v1/l4/catalog/reload answers with, plus the three the endpoint adds of its own
 PROMISED_RELOAD = ("gen", "from_gen", "took_ms", "ledgers", "assets", "rows_total", "rows_bank", "rows_present",
-                   "prev_rows_bank", "carried", "opened", "retired", "closed", "refused_paths", "memo_reset",
+                   "prev_rows_bank", "carried", "opened", "retired", "closed", "deferred", "memo_reset",
                    "generations_freed", "generations_waiting", "refused_ledgers", "refused_assets", "payload_missing",
                    "payload_stale", "status", "ok")
 
@@ -68,7 +80,8 @@ class EngineLines(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual((out["from_gen"], out["gen"]), (0, 1))
         self.assertEqual((out["rows_bank"], out["prev_rows_bank"]), (100, 99))
-        self.assertEqual((out["carried"], out["opened"], out["retired"], out["closed"]), (1, 1, 0, 0))
+        self.assertEqual((out["carried"], out["opened"], out["retired"], out["closed"]), (1, 0, 0, 0))
+        self.assertEqual(out["deferred"], 1)          # the bank that joined opens when a row asks, not here
         self.assertEqual(out["memo_reset"], 24576)
         self.assertEqual(out["took_ms"], 3)
         self.assertNotIn("why", out)
@@ -87,6 +100,15 @@ class EngineLines(unittest.TestCase):
             self.ask(lambda e: e.l4_catalog_reload(), reply=OFF_LINE)
         # the command word stays on the front of the sentence, exactly as a refused L2DEMOTE keeps its own
         self.assertEqual(str(caught.exception), "L4RELOAD: FNX_L4_CATALOG_RELOAD is off, so no table was re-read")
+
+    def test_a_reload_the_engine_attempted_and_refused_keeps_every_column(self):
+        """A cut manifest is not a command the engine cannot take: it answered, refused, and left gen where it was."""
+        _, out = self.ask(lambda e: e.l4_catalog_reload(), reply=REFUSED_LINE)
+        self.assertFalse(out["ok"])
+        self.assertEqual((out["from_gen"], out["gen"]), (1, 1))     # the standing table, one byte
+        self.assertEqual(out["refused_ledgers"], 1)
+        self.assertEqual(out["carried"], 0)
+        self.assertIn("an array is missing a comma", out["why"])
 
     def test_the_answer_word_is_the_tiers_side_queue_and_never_a_token(self):
         self.assertEqual(L4_ANSWER_PREFIXES, ("L4RELOAD ", "ERR L4RELOAD:"))
@@ -115,6 +137,9 @@ class CatalogEngine(ResidentEngine):
             self.info["l4_reload"] = 1                      # the INFO word sfnx says with the door open
         self.door = door
         self.raise_why = raise_why
+        # A refusal the engine *answered* (ok=0 with its columns) rather than threw: a manifest it could not read,
+        # a list the switch will not allow. The generation does not move, and the columns say so.
+        self.refuse_why = ""
         self.rows_per_join = rows_per_join
         self.gen = 0
         self.rows_bank = 99
@@ -128,13 +153,19 @@ class CatalogEngine(ResidentEngine):
             raise ValueError("FNX_L4_CATALOG_RELOAD is off, so no table was re-read")
         if self.raise_why:
             raise ValueError(self.raise_why)
+        if self.refuse_why:
+            return {"ok": False, "gen": self.gen, "from_gen": self.gen, "took_ms": 1, "ledgers": 0,
+                    "assets": 0, "rows_total": 0, "rows_bank": 0, "rows_present": 0, "prev_rows_bank": self.rows_bank,
+                    "carried": 0, "opened": 0, "retired": 0, "closed": 0, "deferred": 0, "memo_reset": 0,
+                    "generations_freed": 0, "generations_waiting": 0, "refused_ledgers": 1, "refused_assets": 0,
+                    "payload_missing": 0, "payload_stale": 0, "why": self.refuse_why}
         self.gen += 1
         joined = 0 if manifests == "" else self.rows_per_join
         before, self.rows_bank = self.rows_bank, self.rows_bank + joined
         return {"ok": True, "gen": self.gen, "from_gen": self.gen - 1, "took_ms": 3, "ledgers": 1,
                 "assets": 2, "rows_total": 24576, "rows_bank": self.rows_bank, "rows_present": self.rows_bank,
                 "prev_rows_bank": before, "carried": 1, "opened": joined, "retired": 0, "closed": 0,
-                "refused_paths": 0, "memo_reset": 24576, "generations_freed": 0, "generations_waiting": 0,
+                "deferred": 0, "memo_reset": 24576, "generations_freed": 0, "generations_waiting": 0,
                 "refused_ledgers": 0, "refused_assets": 0, "payload_missing": 0, "payload_stale": 0}
 
 
@@ -220,12 +251,22 @@ class Http(unittest.TestCase):
         self.assertEqual(len(self.engine.asks), 1)
 
     def test_a_broken_manifest_refuses_the_reload_and_leaves_the_run_where_it_was(self):
-        self.engine.raise_why = ("refused 1 ledger(s): /l4/grown.manifest: a manifest has to name its model: "
-                                 "\"model_id\" is missing")
+        # The door was open and the engine answered: ok=0, refused_ledgers 1, gen == from_gen. That is a 503 with the
+        # columns still on it - not the 400 a shut door gets - because the caller has to be able to see that the
+        # standing table did not move by one byte (run/20261224-032246 saw "gen -1 -> -1" instead).
+        self.engine.refuse_why = ("refused 1 ledger(s): /l4/grown.manifest: a manifest has to name its model: "
+                                  "\"model_id\" is missing")
         code, body = self.reload()
-        self.assertEqual(code, 400)
+        self.assertEqual(code, 503)
         self.assertIn("model_id", body["error"]["message"])
         self.assertEqual(self.engine.gen, 0)                    # no generation, no table moved
+        self.assertFalse(body["ok"])
+        self.assertEqual((body["from_gen"], body["gen"]), (0, 0))
+        self.assertEqual(body["refused_ledgers"], 1)
+        for key in PROMISED_RELOAD:
+            if key != "status":
+                self.assertIn(key, body)                        # every column survives the refusal, and "status" alone
+                                                                # does not join a body that says error
 
     def test_an_unloaded_engine_reads_nothing(self):
         self.engine.loaded = False

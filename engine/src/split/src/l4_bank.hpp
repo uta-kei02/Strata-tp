@@ -1319,10 +1319,15 @@ inline bool fill_pf_row(int layer, long long expert, int card, char* dst, std::s
 struct AdoptNote {
     int decided = 0;      // rows whose decision was thrown away with the old table (the memo, always the whole of it)
     int carried = 0;      // leases the new generation inherited without opening the file again
-    int opened = 0;       // files the new table names that this run had not opened yet (opened now, counted once)
+    int opened = 0;       // descriptors this reload opened. It opens none: the column stays 0 by contract, and a
+                          // Gate C reads it as the proof that boot's lazy open survived the swap.
     int retired = 0;      // leases the new generation does not want
     int closed = 0;       // ... of which the descriptor went straight back (replaced, unlinked, or a TTL of 0)
-    int refused = 0;      // paths the new table names that would not open at all
+    int deferred = 0;     // paths the new table names that this run has not read a row out of: named, checked, and
+                          // deliberately left shut. A reload opens nothing it does not already have open -- see the
+                          // loop below -- because boot opens lazily and a reload that opens the whole list costs the
+                          // box 11 descriptors, 11 row tables and the page cache behind them (measured:
+                          // run/20261224-032246 opened 11 files at gen 0 -> 1 and VmSwap rose by 691,124 kB).
     unsigned long long gen = 0;
 };
 
@@ -1393,20 +1398,22 @@ inline bool adopt(const l4cat::Ledger* next, unsigned long long gen, AdoptNote& 
     }
     s.banks.swap(keep);
 
-    // Files the new table names and this run has never opened: open them here, so a bank that will not open is a
-    // refusal the reload line can name instead of one that surfaces halfway through a window. The count is the same
-    // column every open has ever moved -- the files this process opened to read rows out of.
+    // Files the new table names and this run has never read a row out of: count them and leave them shut. Opening
+    // them here was the obvious thing to want -- a bank that will not open would then be a refusal the reload line
+    // could name on the spot -- but the ledger already answered that question one call earlier, by stat: a payload
+    // that is missing or the wrong size drops out of the new table as `payload missing` / `payload stale` and its
+    // rows keep travelling on the model's own file, exactly as at boot. What a reload must not do is pay for 11
+    // descriptors, 11 row tables and the page cache behind them on the chance that a row asks. The lease opens on
+    // the first ask, through the same bank_open() the boot uses, and l4_reload.hpp's line reports the count in the
+    // `deferred` column so an operator can see how much of the new table is still waiting to be read.
     for (std::size_t k = 0; k < named.size(); ++k) {
-        bool have = false;
+        bool open_already = false;
         for (std::size_t j = 0; j < s.banks.size(); ++j)
             if (s.banks[j] && s.banks[j]->path == named[k] && s.banks[j]->rd) {
-                have = true;
+                open_already = true;
                 break;
             }
-        if (have) continue;
-        std::string why;
-        if (bank_open(named[k], why)) ++note.opened;
-        else ++note.refused;
+        if (!open_already) ++note.deferred;
     }
 
     s.gen = gen;

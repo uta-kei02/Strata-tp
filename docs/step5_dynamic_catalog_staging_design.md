@@ -432,12 +432,15 @@ hook する（`:1495-1500`）。逆順にすると、hook 内の `stop_watchdog(
 ```
 fnx: l4cat: reload: ok=1 gen 0 -> 1 in 41 ms: 1 ledger(s) and 11 asset(s) read, 512 of 24576 row(s) answer
   from a cut bank (512 at their recorded size), 24064 original(s) carry the rest; leases carried 11, opened 0,
-  retired 0, closed 0, would-not-open 0; memo reset 512 row(s); generations freed 1, still pinned 0; refused 0
+  retired 0, closed 0, deferred 0; memo reset 512 row(s); generations freed 1, still pinned 0; refused 0
   ledger(s), 0 asset(s), 0 payload missing, 0 payload stale (11 stat); the table before answered 512 row(s)
 ```
 
-- engine 側の制御口は `L4RELOAD [manifests=..]`（`sfnx.cpp:1399`）。成功は `L4RELOAD ok=1` +
-  `l4reload::fields()`（`l4_reload.hpp:189`）、拒否は `ERR L4RELOAD: <文>`（`:1404`）。
+- engine 側の制御口は `L4RELOAD [manifests=..]`（`sfnx.cpp:1405`）。成功は `L4RELOAD ok=1` +
+  `l4reload::fields()`（`l4_reload.hpp:194`）、**試みて拒否した場合も `L4RELOAD ok=0` + 同じ fields +
+  `why=<文>`**（`:1415`）。`ERR L4RELOAD: <文>` は試みてすらいない場合（`FNX_L4_CATALOG` 未設定など門が
+  閉じている場合 = `attempted == false`）だけ（`:1410`）で、server 側はそれを 400 にする。
+  `ok=0` の返事は `server.py:10320` の枝で **503 + fields そのまま**になる（§9.3）。
 - INFO 線には門が開いている Run だけ ` l4_reload=1`（`sfnx.cpp:1618`）。server 側はこれを見て
   門が閉じている Run への POST を 400 にする（`server.py:5852`）ので、**OFF の Run は
   入口そのものが閉じている**ことが HTTP 側からも読める。
@@ -476,13 +479,147 @@ fnx: l4cat: reload: ok=1 gen 0 -> 1 in 41 ms: 1 ledger(s) and 11 asset(s) read, 
 - 実行: `FNX_L4_CATALOG=... bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5a`
   （Run 13a = RELOAD 未設定、Run 13b = `FNX_L4_CATALOG_RELOAD=1` + 同一 list POST →
   壊れ manifest POST → 復元 POST、greedy は reload の前後で比較）。
-- 期待: 13a は `fnx: l4cat: reload:` **0 行**・POST **400**。13b は `gen 0 -> 1`・
-  `leases carried` = fast tier の枚数（クリーン台帳なら 11）・`opened 0`・
+- 期待: 13a は `fnx: l4cat: reload:` **0 行**・POST **400**。13b は前置きの 2 枚 promote で開いた
+  lease が `gen 0 -> 1` でそのまま `carried` され（クリーン台帳でも 11 ではなく **開いた枚数だけ**）・
+  `opened 0`・
   壊れ manifest で **503 / refused_ledgers 1 / gen は据わったまま**・復元 POST の
   `from_gen` が拒否前と同一・印字 3 行・greedy 一致・`banks_active == banks_total`・
   `VmSwap` 非増・`Xid 0`・`8010 /health=200`。
-- **要確認 1**: `carried` が台帳の asset 数より少ない Run（platter asset を載せた 4d 台帳など）では
-  `opened` が 0 でなくなる。Gate C の `s5a_reload_fds` は clean 台帳（fast tier 11 枚）で
-  `opened 0` を要求する。platter 付きで回すなら `GATEC_*` で期待値を変えること。
+- ~~**要確認 1**: `carried` が台帳の asset 数より少ない Run では `opened` が 0 でなくなる~~ →
+  **解決（§9.2）**: reload は 1 本も開かないので `opened` はどの Run でも 0。asset 数との差は
+  `deferred`（まだ 1 行も読んでいない payload 数。platter asset もここへ数える）に出る。
 - **要確認 2**: `memo reset` 列は 5a の実装が reload ごとに memo を落とす回数。実機で
   `l2_pf` の pass が reload と同じ窓に重なったとき、この分だけ再決策が走る（解は変わらない）。
+
+## 9. 実機 Gate C 初走行（`run/20261224-032246`）で割れた 2 点と、その根治（2026-12-24）
+
+### 9.1 実測の確定値
+
+- 完走: **PASS 112 / WARN 22 / FAIL 4**（`--step5a` 通し = Run 9〜11・Run 12a/12b・Run 13a/13b）。
+  `Xid 0`・`8010 /health=200`・出荷バイナリ `443db65350dbde071a851c9350f419be` 無傷。
+- 4a / 4b / 4c / 4d は FAIL 0 で継続 PASS。4d の解（棚 3 tag の 18 フィールド一致・`travels < plain`・
+  greedy 一致）は壊れていない。
+- FAIL 4 件の原因は 2 つ:
+
+  | FAIL | 一次証拠 | 原因 |
+  |---|---|---|
+  | `s5a_reload_ok` / `s5a_reload_fds` | `run/20261224-032246/s5aon/strata-tp.log:163` | §9.2（reload が 11 枚をまとめて開いた） |
+  | `s4doff_seats` / `s4d_nat_equals_text` | `run/20261224-032246/s4doff/strata-tp.log:176-177` | §9.4（帰化 done 行がコピー回数を足していた） |
+
+- WARN のうち `s5a_vmswap`（VmSwap **7,509,424 kB -> 8,200,548 kB = +691,124 kB**）は §9.2 の open と同じ原因。
+
+### 9.2 原因 A — `adopt()` が reload で 11 枚をまとめて開いていた（boot の遅延 open が壊れていた）
+
+一次証拠:
+
+- `s5aon/strata-tp.log:163`（1 発目の POST）: `ok=1 gen 0 -> 1 in 27 ms ... leases **carried 0, opened 11**,
+  retired 0, closed 0, would-not-open 1`。
+- 同じログに `l4fill:` 印字が **0 本** = l4bank はこの POST まで 1 行も bank 読みしておらず、lease は 0 本。
+  `carried 0` は嘘ではなく、**そもそも開いている fd が無かった**。
+- `s5aon/strata-tp.log:166`（3 発目）: `ok=1 gen 1 -> 2 in 2 ms ... carried 11, opened 0, retired 1`。
+  2 発目以降が通っているので、`(path, dev, ino, size, mtime)` 一致で carry する引き継ぎ側は最初から正しい。
+- POST のあいだに VmSwap が +691,124 kB 増えた。11 枚の descriptor・行表・そのうしろの page cache を
+  「行が要求するかもしれない」というだけで払っていた。
+
+`l4_bank.hpp` の `adopt()`（修正前 `:1400-1411`）が `named_payloads()` を 1 本ずつ `bank_open()` していた。
+**boot は遅延 open**（`fill_row()` / `fill_pf_row()` / `refill_card()` が最初の要求で `bank_open()` を呼ぶ）
+なので、reload だけ eager に開くのが非対称だった。
+
+修正（`l4_bank.hpp:1399-1417`）:
+
+- `adopt()` は **open 済みの lease を carry するだけで 1 本も開かない**。未 open の named payload は
+  `AdoptNote::deferred`（`:1326`）に数えて閉じたまま置く。要求が来た時点で boot と同じ
+  `bank_open()`（`:703`）が開く。
+- 「bank が開かないのか」を reload のその場で答える必要は無い。台帳は 1 手前（`open_list()`）で `stat` を
+  済ませており、payload 欠落 / size 変更は `payload missing` / `payload stale` として新しい表から既に
+  降りている。その行は model の GGUF のまま動く（boot と同一の fail-closed）。
+- 列名を `would-not-open` → **`deferred`** へ（印字は `l4_reload.hpp:74`、HTTP の `deferred=` は `:210`）。
+  **platter tier の payload は hot path で開かない規則なのでこの列に含まれる** = この列は
+  「新しい表が名乗っているが、この run がまだ 1 行も読んでいない payload 数」であり
+  「あとで開ける枚数」ではない。
+- **契約**: reload の `opened` は常に 0。Gate C の Run 13b は POST の前に実 bank 読みを 1 本挟む
+  （`room_run s5aprobe2` = 2 枚 demote → `promote(mode=restore)`、Step 4b の 2 枚プローブと同型）ことで、
+  **実稼働中に開いた fd が `gen 0 -> 1` でそのまま引き継がれること**（`carried >= 1` / `opened 0`）を見る。
+  VmSwap の基準もこの読みの直後に撮り直す（読み自身の page / swap を reload の会計に混ぜない）。
+  `s5a_reload_verdict` / `s5a_reload_fds` は最初から `opened 0` を要求していたので、
+  **期待が正しくて実装が壊れていた**側の FAIL だった。
+
+### 9.3 原因 A の副次 — 拒否が 400 に潰れて fields が消えていた（`gen -1 -> -1` 表示）
+
+- `run/20261224-032246/s5a_post2.json`（書きかけ manifest への POST）は
+  `400 {"error":{"type":"invalid_request_error","message":"L4RELOAD: refused 1 ledger(s): ..."}}` で
+  **fields を 1 列も含まない**。そのため runner は `gen -1 -> -1` と読んだ。エンジンログは同じ拒否を
+  `s5aon/strata-tp.log:164` に `ok=0 gen 1 -> 1 ... refused 1 ledger(s)` と出しており、
+  「世代が 1 バイトも動いていない」証明が HTTP 側から読めない状態だった。
+- 一次原因は `sfnx.cpp` が拒否も `ERR L4RELOAD: <文>` に潰していたこと。server 側は `ERR` を例外化して
+  400（`ValueError` 枝）へ流すので fields が 1 列も残らない。
+- 修正（`sfnx.cpp:1405-1416`）: `attempted == false`（`FNX_L4_CATALOG` 未設定など門が閉じている場合）だけ
+  `ERR L4RELOAD:` のまま **400**。試みて拒否した場合は `L4RELOAD ok=0` + `l4reload::fields()`（`:194`）+
+  `why=<文>` を返し、server は `out["ok"]` が偽のときに 503 へ fields をそのまま載せる
+  （`server.py:10320`）。**`server.py` は 1 文字も変えていない**。
+- 仕様として確定: **400 = 入口が閉じている（fields 無し）/ 503 = engine が読んで拒否した（fields 有り）**。
+  `s5a_refused_verdict` に `DOOR` 引数を足し、門の開いた Run（13b）で 400 が返れば FAIL
+  （mock の `s5a_refused_door_open_400`）。
+
+### 9.4 原因 B — 帰化の done 行が「コピーした回数」を足していた（`48 + 33 = 81` / organ 48）
+
+一次証拠:
+
+- `run/20261224-032246/s4doff/strata-tp.log:176-177`:
+  `naturalize: 14 of 48 seat(s) hold a graduation's organs` →
+  `done: **48 of 48** seat(s) hold a graduation's organs, **33 organ(s) already answered** from one,
+  0 no card can hold, 0 refused by this build`。held 48 + already 33 = **81** を organ 48 で出している。
+- 4f の `run/20261224-000726/s4doff/strata-tp.log:176-177` は `15 of 48` →
+  `done: 15 of 48 ..., 33 already`（= 15 + 33 = 48 で成立）。Run 12b（`FNX_DELTA_FROM_CATALOG=1`）は
+  どちらの Run でも無傷。**env と引数は `run.json` 比較で完全一致**で、差分は naturalize の印字だけ。
+- `st.seated += landed` は**境界ごとの land 回数の総和**だった。境界定員が
+  `std::min(tick_rows, quota - st.seated)`（`engine.cu:3078`、`tick_rows` は
+  `FNX_L2_NATURALIZE_ROWS` の既定 16 / `engine.cu:1888-1891`）を同じカウンタから取るので、
+  14 席のあと **14 + 16 + 16 + 2 = 48** で頭打ち（ログの 48 と完全一致）。arena が K/V へ席を貸している間
+  `l2_naturalize.hpp` の `every_card_holds`（`slot_of >= 0`）が反転し、同じ organ が席を戻されて再 land
+  していた。
+- つまり **ビルド時間差で顕在化した潜在バグ**であり、catalog 差分棚の解そのものは壊れていない
+  （`s4d_catalog_equals_text` と greedy 比較は FAIL していない）。
+
+修正（会計を organ 単位へ）:
+
+- `l2_naturalize.hpp:695` に `struct Tally{seated, answered, noroom, refused; whole()}`、`:703` に `fold()`
+  （engine がインラインで持っていた verdict 更新）、`:719` に `tally(verdict, landed)`。`landed` は
+  ledger 行ごとの flag で、**organ 単位のコピー重複を除外**する要になる。
+- `engine.cu`: `NatState::landed_once`（`:1845`）を arm 時に `assign`（`:2405`）、apply で初回 land を
+  マーク（`:3286-3288`）、`st.seated = fnx::nat::tally(...).seated`（`:3325`）、done 行は
+  `tl.seated / tl.answered / tl.noroom / tl.refused`（`:3341`）。`already answers` の 16 行印字は
+  fold の**前**の verdict を読む別ループへ移した（fold 後だと `held` が verdict に吸収されて消える）。
+- progress 印字と `no_progress`（3 境界で終了判定）は **fresh**（この境界が新しい席を増やしたか）基準
+  （`:3337`）。コピーを数えていた間は、席が arena と行ったり来たりする Run が永久に起き続き、
+  自分の重複で境界定員を削っていた。
+- ランナーは `nat_seat_verdict_4d`（`run_gatec_step1.sh:1932-1948`）で
+  **`held + already + no_room == organ 数`** をすでに要求していたので、**runner 無変更で 12a を捕まえた**。
+  mock には実測の形 `48 / 33 / 0 / 0`（FAIL）と修正後の形 `15 / 33 / 0 / 0`（PASS）を回帰に固定した
+  （`s4d_seats_repeat_landed` / `s4d_seats_counted_once`）。
+
+### 9.5 Gate A / Gate B / ランナー（§9.2〜§9.4 の修正後 / 2026-12-24 実測 / GPU 非接触）
+
+- **Gate A C++**: `cpp_tests=46 pass=45 fail=1 build_diag_total=0`（`logs/tmp/s5a_gateA_cpp2.txt`）。
+  fail は GPU 要りの `card_check_test` 1 本だけ（既知）。`l4_catalog_reload_test` は **9 case 全 ok**
+  （`case_idle_lease_waits` の fd 期待を遅延 open 契約へ同期したあと）、
+  `l2_naturalize_test` / `l4_bank_fill_test` は 0 failures。
+- **変異チェック**（`logs/tmp/s5a_mut/`）:
+  `tally()` が `landed` を無視すると `l2_naturalize_test` が 1 FAIL
+  （「the run's proof outranks a later label」）、`adopt()` を eager open へ戻すと
+  `l4_catalog_reload_test` が **4 case FAIL**（`leases_carry_and_close` / `idle_lease_waits` /
+  `recut_reads_again` など、`opened=1` と fd 数 5->6 を捕まえる）。どちらも元へ戻して差分 0 を確認。
+- **ASan + UBSan**: `logs/tmp/s5a_asan3.out` = `l4_catalog_reload_test` / `l2_naturalize_test` /
+  `l4_bank_fill_test` の 3 本、build_diag 0・run_rc 0・**error 0 行**。
+- **Gate A Python**: 10 suite 全 rc=0 / **320 tests**（`logs/tmp/s5a_gateA_py.txt`）。
+  `serve.test_l4_catalog_reload` は 18 tests OK で、拒否が **503 + fields 全列**（`gen == from_gen`）と
+  門閉の **400 / fields 無し**の両方を固定している。
+- **Gate B**: `build_rc=0`・警告 0・`cuobjdump --dump-resource-usage -arch sm_75` が
+  `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）と**差分 0 行**（追加 0 / 変更 0 / 削除 0）、
+  ELF `sm_75 34 / sm_120 35 / sm_120a 1` 不変。新ビルド
+  **`89168a31bf73c458104119cba935ace8`**（`logs/tmp/s5a_gateB.txt`）。
+- **ランナー**: `STAGE_MD5` を上のビルドへ同期（`SHIP_MD5` は `443db65350dbde071a851c9350f419be`）。
+  `bash -n` RC=0、`--step4a` / `--step4b` / `--step4c`（PASS 20）・`--step4d` / `--step5a`（PASS 28）の
+  `--dry-run` が **WARN 0 / FAIL 0**。`mock/mock_check.sh` は **RC=0 / 74 関数 / 判定向き 281 件**で、
+  §9.2〜§9.4 の回帰 4 件（`s5a_reload_probe_carry` / `s5a_refused_door_open_400` /
+  `s4d_seats_repeat_landed` / `s4d_seats_counted_once`）を新規に固定した。

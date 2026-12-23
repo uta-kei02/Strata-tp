@@ -20,7 +20,7 @@ Step 3（方式 C の fold: `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SL
   の `NL = 48` / `NEXP = 512`）を唯一の正典**とする。
 - asset 単位は **1 層 1 asset（既存の層 47 展開 11 banks 等）と多層/全層 asset の両方**を受理する。
   ただし manifest / `.idx` の対応規則は次の 2 とおりを 1 つに絞らない:
-  - asset が自前の `.idx` を **0 起点の層内 row 番号**で持つ場合 → `Asset::row_base`（新規字段、
+  - asset が自前の `.idx` を **0 起点の層内 row 番号**で持つ場合 → `Asset::row_base`（新規フィールド、
     省略は 0）がその asset の第一行の `global_row` を宣言する。既存の `gatec-l47` 台帳は row 番号を
     `0..511` で書いており（`logs/tmp/gatec_step1/plans/gatec-l47.manifest`）、`row_base = 24064`
     を持つようになったときだけ同じ数字が絶対行になる。
@@ -42,9 +42,9 @@ Step 3（方式 C の fold: `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SL
 - Decode / L1 側の方式 C（Step 3 §7 の 3c 論点）は **4e として分離**して維持する。既存 `sm_75`
   Decode カーネルの REG/STACK 0 差分制約と CUDA Graph 非破壊は 4e まで持ち越す。
 
-### 0.5 差分銀行の catalog 表現 — 独立 asset・同一マニフェスト第一級
+### 0.5 差分バンクの catalog 表現 — 独立 asset・同一マニフェスト第一級
 
-- 差分銀行は通常バンクと**同居させない**。自己完結の **delta asset**（`payload_class = DISTILL_RW`、
+- 差分バンクは通常バンクと**同居させない**。自己完結の **delta asset**（`payload_class = DISTILL_RW`、
   `format_tag = LOWRANK_DELTA | ACTIVE_CHAN_DELTA | BITPLANE_SLICE`）のまま、**通常エキスパートと
   同一个の `tier_catalog` マニフェストへ第一級エントリとして載せる**。
 - これで `graduates.txt` / `FNX_PF_DELTA_FOLD_SRC` という**特例の手編集台帳**は、catalog を読む
@@ -71,7 +71,7 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
   `route_allows()` `tier_catalog.hpp:106-133`（`hdd` は `decode_hot` で常時拒否 `:116-119`、
   `prefill_batch` は pages-back の約束でも開かない `:121-130`）。**4a はこの 2 つ
   （`Catalog::refresh` の 1 stat/ledger と `route_allows`）を engine へ初めて接続する。**
-- **(C) 差分銀行は operator の手編集 2 台帳。** `FNX_L2_NATURALIZE_SRC`
+- **(C) 差分バンクは operator の手編集 2 台帳。** `FNX_L2_NATURALIZE_SRC`
   （`l2_naturalize.hpp:525`、未知 key 即拒否 `:97-103`）と `FNX_PF_DELTA_FOLD_SRC`
   （`delta_fold.hpp:898`）。`Home::GgufSpan`（`l2_evac_book.hpp:34-45`）が GGUF 直結の核で、
   `l2_banks.cu:1100/1104/1111/1166-1168` が使う。`l2_offload.cu` / `l2_pf.cu` / `l2_dec.cu` は
@@ -174,16 +174,16 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
 
 - 4a が実際に判断へ使うのは **route gate（2.3）だけ**（naturalize の席）。
 - 解決表の残りの数（rows_bank / rows_present / stale ...）は **印字して観測させるだけ**。
-  4b で `fill_row()` の bank seam をこの表へつなぎ、4c で catalog から差分銀行を引く。
+  4b で `fill_row()` の bank seam をこの表へつなぎ、4c で catalog から差分バンクを引く。
   だから 4a の run は「何を言ったか」以外は何も変えん。
 
 ### 2.8 Gate C 資産（`logs/tmp/gatec_step1/make_l4a_assets.py`）
 
 - Run 9b がエンジンへ渡すのは `:` 区切りで **2 枚だけ**。
-  - `plans/l4a/l4a_anchored.manifest`: 既存 layer 47 の銀行 11 枚へ `row_base = 47 * 512 = 24064` を
+  - `plans/l4a/l4a_anchored.manifest`: 既存 layer 47 のバンク 11 枚へ `row_base = 47 * 512 = 24064` を
     与えた版。エンジン絶対行は `row_base + .idx の row_id`（`tier_catalog.hpp:271-277`）。
     `row_base` を省いた旧台帳は 0 を意味したまま 1 バイトも変わらん（後方互換）。
-  - うち銀行 1 枚（`0008`）だけを platter へ写す。payload は元と同一 crc のまま
+  - うちバンク 1 枚（`0008`）だけを platter へ写す。payload は元と同一 crc のまま
     `${ZB128_HDD}/gatec-l4a/gatec-l47-0008.bank128` へ置き、`.idx` の `tier_hint` だけ `hdd` へ
     書き直して `idx_crc64` を封り直す（封い方は `bank128.hpp:778` の `seal_crc()`、エンジンの検査は
     `bank128.hpp:1248-1250`）。**書き場所も hdd ノブ配下でないと台帳が立たん**（`tier_catalog.hpp:486-490`
@@ -191,9 +191,9 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
   - `plans/l4a/l4a_twin.manifest`: 「1 model 1 台帳」規則（`tier_catalog.hpp:713-718`）の実演用。
     **エンジンへは渡さん**（渡すと `already describes` で台帳ごと拒否され、`s4a_counts` の期待と衝突する）。
     `check_inputs.py` の語彙検査にだけ出す。
-- 期待値は python が計算して 13 字段で印字し、runner が `say()` の 15 字段順へ写す。
+- 期待値は python が計算して 13 フィールドで印字し、runner が `say()` の 15 フィールド順へ写す。
   - python: `2 14 2 12 516 516 0 0 0 0 1 1 1`
-  - engine 15 字段（`l4_catalog.hpp:344-357` の順）:
+  - engine 15 フィールド（`l4_catalog.hpp:344-357` の順）:
     `ledgers 2 / assets 14 / rows_bank 516 / rows_total 24576 / rows_present 516 / originals 2 /`
     `ledgers_refused 0 / assets_refused 0 / rows_range 0 / rows_conflict 0 / payload_missing 0 /`
     `payload_stale 0 / decode_refused 1 / prefill_refused 1 / stats 12`
@@ -204,7 +204,7 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
   `l4_route_ok(row, RouteDecodeHot)` に拒否されて `OUT_REFUSED` になる（`engine.cu:2332-2360`）。
   実際にエンジンと同じ読み方をした probe（`logs/tmp/s4a_probe/l4_counts_probe.cpp`）は
   `row 24512` で `decode_ok = 0`、`decode refuses 1 / prompt batch 1` を返し、python の期待と
-  1 字段もズレんかった（`run_gatec_step1.sh` の `s4a_veto` が同じ 1 席を見る）。
+  1 フィールドもズレんかった（`run_gatec_step1.sh` の `s4a_veto` が同じ 1 席を見る）。
 - runner パーサの落とし穴 2 つ（実装済み・`mock/mock_check.sh` に回帰ケースあり）。
   - 印字語 `l4cat` に **数字の 4** が含まれるので、`sed 's/.*l4cat: load: //'` で接頭辞ごと落としてから読む。
   - loadtrace のミリ秒は `engine: l4 catalog (...)` の **`)` の後**に続く。regex は
@@ -248,7 +248,7 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
 | tag | 責務 | 変更ファイル | 新規ノブ | Gate | 最大のリスク |
 | --- | --- | --- | --- | --- | --- |
 | 4b | 解決表を **`fill_row()` の bank seam へ接続**（demote/promote/refill の読み出し元を catalog 経由に。行幅は層ごと） | `engine.cu`、`l2_banks.cu`、`expert_fill.hpp`（呼び出し側のみ）、`l2_offload.cu` | `FNX_L4_ROWS=0`（既定 OFF） | A: bank / GGUF 同一 bytes 一致・stale/dtype/width 不一致拒否。B: 既存 3,542 シンボル差分 0 行（新規 kernel 0 のまま）。C: `VmSwap` 非増・`decode tok/s` 非劣化 | bank geometry の page-return 欠落（`expert_fill.hpp:242-247`）で burst hand-back が空振りしない保証 |
-| 4c | 差分銀行を **catalog の第一級 entry** から引く（`graduates.txt` / `FNX_PF_DELTA_FOLD_SRC` を catalog 経由に縮める） | `engine.cu`、`delta_fold.hpp`、`l2_naturalize.hpp`、`bank_split.hpp`（delta ledger の `row_base` 運用） | `FNX_L4_DELTA=0`（既定 OFF） | A: 3 タグ対応・base_digest 16 hex・row_base の绝对対応。B: 同上（`k_delta_apply*` の 3 kernel は不変）。C: 3 タグ全発火・`travels < plain` 維持 | 世代更新中の delta asset を clean drop して base が消える race（0.5 の分離） |
+| 4c | 差分バンクを **catalog の第一級 entry** から引く（`graduates.txt` / `FNX_PF_DELTA_FOLD_SRC` を catalog 経由に縮める） | `engine.cu`、`delta_fold.hpp`、`l2_naturalize.hpp`、`bank_split.hpp`（delta ledger の `row_base` 運用） | `FNX_L4_DELTA=0`（既定 OFF） | A: 3 タグ対応・base_digest 16 hex・row_base の绝对対応。B: 同上（`k_delta_apply*` の 3 kernel は不変）。C: 3 タグ全発火・`travels < plain` 維持 | 世代更新中の delta asset を clean drop して base が消える race（0.5 の分離） |
 | 4d | 母艦**全 48 層の `.bank128` 実 cut**（397 banks）と NVMe/HDD 配置・`mark_l1_owned`（`l2_fill_order.hpp:107`）運用 | tool 側（`bank_split`）＋ operator 台帳 | 既存の plan JSON の `row_base` を全層分書く | A: 全 48 層の解表が 24,576 行すべて埋まる・行幅一致。B: kernel 不変。C: 起動秒・`fill` 実測 | HDD 配置層を decode が引く運用ミス（gate が閉じる＝fail-closed で助かる） |
 | 4e | **Decode / L1 側 方式 C（3c）**。arena 行の差分参照と出力側加算 | `l2_dec.cu`、`delta_apply.cu`（kernel 追加）、`l2_evac_book.hpp` | `FNX_DEC_DELTA_FOLD=0` | B: **新規独立 kernel のみ追加**・既存 decode カーネル REG/STACK 差分 0 行・CUDA Graph 非破壊 | 既存 decode 席との数値分岐（0.4 の正典を割らんこと） |
 
@@ -301,7 +301,7 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
   `answer from a cut bank` の数が 9b での増減）**・**L5 拒否件数（`decode refuses` /
   `naturalize:` の refuse 行）**・`det_sanity`・`VmSwap` 非増（`smaps_rollup`）・全バンク active 復帰・
   `Xid 0`・`8010 /health=200` 自動復旧。`SHIP_MD5 = 7eb606540e4b51cf0e62c7dc9229582f`。
-  - 判定名は `s4aoff_quiet`（9a が `l4cat:` を 0 行）、`s4a_counts`（15 字段が 2.8 の期待と一致）、
+  - 判定名は `s4aoff_quiet`（9a が `l4cat:` を 0 行）、`s4a_counts`（15 フィールドが 2.8 の期待と一致）、
     `s4a_rows`（516 / 24,576 と 516 present）、`s4a_l5_gate`（decode 1 / prefill 1）、`s4a_veto`
     （row 24512 の 1 席が `OUT_REFUSED` で `done:` の refused に 1）、`s4a_boot`（loadtrace の実 ms）、
     `det_soft_cmp det_s4aon_vs_s4aoff`（4a は配送も席も変えんので同一答え）、`s4a_banks_home`、
@@ -332,20 +332,20 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
 
 ## 7. Step 4a 実測（`logs/tmp/gatec_step1/run/20261223-070657`）
 
-### 7.1 引擎の答え — 15 字段も 1 席の拒否も設計どおり
+### 7.1 引擎の答え — 15 フィールドも 1 席の拒否も設計どおり
 
 - Run 9a（`FNX_L4_CATALOG` 未指定）は `fnx: l4cat:` が **0 行**で、`loadtrace` にも `engine: l4 catalog` 節が
   出ない。`naturalize: done: 1 of 8 seat(s) hold a graduation's organs, 7 organ(s) already answered from one,
   0 no card can hold, 0 refused by this build`（`run/20261223-070657/s4aoff/strata-tp.log:145-154`）。
   2.1 の既定 OFF 契約（確保 0・stat 0・印字 0）は守られている。
-- Run 9b（層 47 台帳 + L5 sample 台帳）の `l4cat: load:` は 15 字段
+- Run 9b（層 47 台帳 + L5 sample 台帳）の `l4cat: load:` は 15 フィールド
 
   `2 14 516 24576 516 2 0 0 0 0 0 0 1 1 12`
 
   = `ledgers 2 / assets 14 / rows_bank 516 / rows_total 24576 / rows_present 516 / originals 2 /
   ledgers_refused 0 / assets_refused 0 / rows_range 0 / rows_conflict 0 / payload_missing 0 / payload_stale 0 /
   decode_refused 1 / prefill_refused 1 / stats 12`（`run/20261223-070657/s4aon/strata-tp.log:115`）。
-  2.8 の期待値と 1 字段違わず一致した。
+  2.8 の期待値と 1 フィールド違わず一致した。
 - 同じ run で `l4cat: naturalize:` が 1 行出る。platter（HDD）に座った `r448` = 絶対行 **24512** が
   `a decode miss may not reach for the archive: this asset is on hdd, and it has to be promoted to nvme first (design 3.3)`
   で named 拒否され、`done:` の refused 欄に 1 が乗った（`s4aon/strata-tp.log:115, 149-158`）。
@@ -388,10 +388,10 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
 
 ### 8.3 fail-closed の理由 — 印字 1 行がそのまま Gate C の台帳
 
-`src/l4_bank.hpp:360-371` の `say()` が 1 行出す。13 数値のうち MiB だけ `%.2f` なので、読む側は MiB を落として 12 字段で取る
+`src/l4_bank.hpp:360-371` の `say()` が 1 行出す。13 数値のうち MiB だけ `%.2f` なので、読む側は MiB を落として 12 フィールドで取る
 （`run_gatec_step1.sh:1404-1419`）。落ちた理由の内訳は次のとおりで、**どれに落ちても GGUF が同じ bytes を答える**。
 
-| 字段 | 意味 | 決定箇所 |
+| フィールド | 意味 | 決定箇所 |
 |---|---|---|
 | `rows` / MiB / `pread_ms` / `banks` / `slices` | bank から 1 発 pread で集めた行数・bytes・実 ms・開いた bank file 数・gather 数 | `:568-589` |
 | `gguf` | 結果的に GGUF が答えた行数（fallback そのもの） | `:548-552` |
@@ -500,7 +500,7 @@ room_s4bon4.json  demote.why: "... (0 of 47 resident banks pinned by a row with 
 - 修正: card ごとに host copy も file 帰り道も無い行があるときだけ、lane が開いている条件下で
   `l4bank::answers(layer, expert)`（`src/l4_bank.hpp:551-560`）を聞く。true なら全 card の帰り道が立った扱いになり、
   同じ pass の `refill_card()` が実際に bank から読む（**pricing と fill が同じ台帳を同じ規則で見る**）。
-- `answers()` は**数えない**。`say()` の 12 字段は「bytes を動かした台帳」であり、2,934 行の pricing walk が
+- `answers()` は**数えない**。`say()` の 12 フィールドは「bytes を動かした台帳」であり、2,934 行の pricing walk が
   拒否を数えると Gate C の 1 行が意味を失う。例外は実際に開いた bank file 数（`Counts::banks`）だけで、
   それは run が払った資源なので戻さない。回帰は `l4_bank_fill_test` の `pricing_asks_quietly`
   （12 行を walk して `rows/bytes/slices` と 8 種の拒否が増えないこと、開いた枚数だけが動くこと、
@@ -595,7 +595,7 @@ Step 4a 系と `det_sanity` は全通過）。残った 5 件（`s4b_bank_rows` 
   印字されるのは先頭行ぶんの読みだけ。その後の 506 スライスぶんは誰にも読まれず、`refill_parked()` が
   次に 5 秒を越えて動かない限り 2 行目すら出ない（`l4fill: promote:` は 0 行 = 元から存在しない語）。
 - 根治: `src/l4_bank.hpp` に `snapshot()`（ロック下の複写）・`since()`（台帳差分）・`moved()`（律速が見る和）、
-  および差分を 1 行出す `say_since()` を追加した（12 字段は `say_fields()` 1 箇所で綴るので、running 台帳と
+  および差分を 1 行出す `say_since()` を追加した（12 フィールドは `say_fields()` 1 箇所で綴るので、running 台帳と
   1 コールの差分は絶対に二通りへ綴れない）。`promote()` は復元ループの直前に読みを取り（`src/l2_banks.cu:2288`）、
   ループ直後に `say_since("promote", ...)`（`:2305`）で自分の行数を出す。`FNX_L4_BANK_FILL` がoffなら
   `say_since()` は先頭で戻るので **OFF は印字 0 行のまま**（`l4_bank_fill_test` の `off_is_nothing` が
@@ -626,7 +626,7 @@ Step 4a 系と `det_sanity` は全通過）。残った 5 件（`s4b_bank_rows` 
   promote 側も `src/l2_banks.cu:2340` で `o.experts = restored` を埋めている。消していたのは
   `terminal/serve/server.py` の `_l2_view`（`5762-5766` の転写表が status 専用の 17 キーしか写さず、
   move 専用の `banks` / `experts` / `freed_mib` / `ram_mib` / `pf_bypassed` を捨てていた）。
-- 根治: 同じ表の後に **move 専用 5 字段を「engine の行が named したときだけ」写す**ループを追加
+- 根治: 同じ表の後に **move 専用 5 フィールドを「engine の行が named したときだけ」写す**ループを追加
   （`terminal/serve/server.py:5775-5778`）。`GET /v1/l2/status` はこれらのキーを出さない（`sfnx.cpp:132` の
   `l2_status_fields` に無い）ので **status 応答の形は 1 キーも増えない**。absent は今でも
   「この行は move ではなかった」という答えで、値があれば engine の実数。
@@ -639,7 +639,7 @@ Step 4a 系と `det_sanity` は全通過）。残った 5 件（`s4b_bank_rows` 
 |---|---|
 | `s4b_probe_off2 / on2` | probe A（2 枚 / `promote mode=restore` / `allow_pf_bypass=0`）。`banks_gave >= 1`・clean 行数 > 0・`promote.experts` があり 1 以上・`demote_all == 0` |
 | `s4b_probe_offall / onall` | probe B（`--room-demote-all` = demote 本文 `all=true` / promote も `all` + `restore`）。同じ 4 項 + `demote_all == 1` |
-| `s4b_bank_rows` | `fnx: l4fill: promote:` 行の 12 字段合計。`rows >= GATEC_S4B_BANK_ROWS`（既定 1）で PASS、硬い拒否（archive / width / names / open / delta / crc）が 1 でもあれば FAIL、`promote` 印字 0 行は FAIL（= engine が自分の集計を言っていない） |
+| `s4b_bank_rows` | `fnx: l4fill: promote:` 行の 12 フィールド合計。`rows >= GATEC_S4B_BANK_ROWS`（既定 1）で PASS、硬い拒否（archive / width / names / open / delta / crc）が 1 でもあれば FAIL、`promote` 印字 0 行は FAIL（= engine が自分の集計を言っていない） |
 | `s4boff_quiet` | 既定 OFF Run で `fnx: l4fill:` 印字 0 行（say_since も含まない） |
 | `s4b_promote_ms` | 10a（GGUF strided walk）vs 10b（bank 1 発 pread）の promote 中央値。2 枚枠と all=true 枠の両方を転記 |
 
@@ -650,7 +650,7 @@ Step 4a 系と `det_sanity` は全通過）。残った 5 件（`s4b_bank_rows` 
 | Gate A（C++ 44 本） | `cpp_tests=44 pass=43 fail=1 build_diag_total=0`。fail は GPU 要りの `card_check_test` 1 本のみ（既知） | `logs/tmp/s4c_gateA_cpp.txt` |
 | `l4_bank_fill_test` | `ok: 0 failure(s)` — 8 本。**新規 `promote_says_its_own_line`**（別のコールの行を先に積んでから 3 行 x 2 card + 拒否 1 件の差分が `rows 3 / slices 6 / gguf 1 / width 1`、印字は 1 行で `l4fill: promote: 3 row(s)`、Run 総計 4 行は出ない）と `off_is_nothing` の `say_since` 沈黙追加 | `logs/tmp/s4c_tests/results.txt` |
 | 近縁テスト | `l2_bank_pick_test ok` / `bank128_delta_test ok` / `l2_swap_plan_test ok` / `delta_fold_parity: 400 checks, 0 failures` / `conv_budget_test ok` / `l4_catalog_engine_test ok` / `bank_split_test ok` | 同上 |
-| Gate A（Python） | `python_unittest_suites=9 suites_failed=0` / `python_modules_ran=9 tests_ran=302` / `python_failed_lines=0`（`_l2_view` の 5 字段追加で 9 スイート不変） | `logs/tmp/s4c_gateA_py.txt` |
+| Gate A（Python） | `python_unittest_suites=9 suites_failed=0` / `python_modules_ran=9 tests_ran=302` / `python_failed_lines=0`（`_l2_view` の 5 フィールド追加で 9 スイート不変） | `logs/tmp/s4c_gateA_py.txt` |
 | Gate B（増分ビルド） | `build_rc=0` / `build_warning_lines=0` / `new_only_warn=0` / `build_error_lines=0` | `logs/tmp/s4c_gateB.txt` |
 | Gate B（resource usage） | 基準 `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）に対し `res_lines=7533`・`raw_diff_lines=0`・`existing_symbol_changed_or_gone=0`・`added_symbol_records=0`（**新規カーネル 0**） | `logs/tmp/s4c_res.txt` / `s4c_res_diff.txt` |
 | ELF 構成 | `sm_75 34 / sm_120 35 / sm_120a 1`（不変） | `logs/tmp/s4c_gateB.txt` |
@@ -680,7 +680,7 @@ Gate C（`--step4b`）は **`PASS 58 / WARN 5 / FAIL 1`**（`47/47 active`・`Xi
 
 ### 11.2 唯一の FAIL は fail-closed の正常発火（`s4b_bank_rows` = `archive=14 width=1`）
 
-Run 10a / 10b が Step 4a 用の**トラップ台帳**（層 47 の銀行 1 枚を `${ZB128_HDD}/gatec-l4a/` へ写し `tier_hint=hdd`
+Run 10a / 10b が Step 4a 用の**トラップ台帳**（層 47 のバンク 1 枚を `${ZB128_HDD}/gatec-l4a/` へ写し `tier_hint=hdd`
 へ封り直したもの ＋ 別モデル `l5sample` の `row 0..3`）を使いまわしていたため、L5 拒否と幅不一致が正しく発火した。
 4a の L5 検証にはあの台帳が必要で、4b の実充填には不要。**役割で分ける**のが解。
 
@@ -763,7 +763,7 @@ l2_banks.cu:2305  say_since("promote", l4_base)              // 既定 = on() �
 l2_banks.cu:1023 / l2_offload.cu:4505  say_if_moved(...)     // on() のまま
 ```
 
-`l4fill: prefill:` は pass ごとに 1 行（0 streamed の pass も 0 行ぶんとして出す）。12 字段は 4b と同一
+`l4fill: prefill:` は pass ごとに 1 行（0 streamed の pass も 0 行ぶんとして出す）。12 フィールドは 4b と同一
 （`rows pread_ms banks slices gguf no_entry archive width name open delta crc` + `%.2f MiB`）。
 
 ### 12.3 fold（Step 3 方式 C）との境界
@@ -949,7 +949,7 @@ pass ごとに数万回呼ばれていた。なのに 12 列が全部 0 だっ�
   `pv.push_back({nullptr, dst, gs + ds, e, &cp->geo})` としており、`Piece::card`（`l2_pf.cu:73`）は
   **aggregate 初期化の省略で既定値 `-1`** のままだった。Step 4c 初版はここで 5 つまで書いていた。
 - 受け手 `l4_bank.hpp::fill_into()`（`:733`）は改修前 `if (!dst || card < 0 || card >= NCARD) return false;`
-  を**ロック前・カウンタ前**で置いていた。ページングされた銀行でも `decide()` でもない、理由文すらない
+  を**ロック前・カウンタ前**で置いていた。ページングされたバンクでも `decide()` でもない、理由文すらない
   無言 false。→ 49,016 行すべてが GGUF strided walk へ落ち、`l4fill: prefill:` は全列 0。
 - desk テストが捕まえられなかった理由: `prefill_parity` も `arm_one_door` も**実在するカード番号**で
   `fill_pf_row()` を呼んでいた。壊れていたのは呼び出し側だけで、呼び出し側は `.cu` の中にいる。
@@ -962,7 +962,7 @@ pass ごとに数万回呼ばれていた。なのに 12 列が全部 0 だっ�
 | `l2_pf.cu:69-73` | `Piece::card` の注記を「geo 片は必ず載せる / 未載せは count 付き拒否」に更新 |
 | `l4_bank.hpp:746-755` | `card` 範囲外・`dst` 無しを **GGUF + width** に計上し、理由文を返す。`!gate`（扉が閉じている）は無計上・無印字の契約のまま |
 | `l2_pf.cu:1543` / `:2110` | pass ごとに「断られた最初の理由文」を 1 本だけ控える（hot loop に印字は無い。最初の 1 回だけ文字列を写す） |
-| `l2_pf.cu:2453-2458`（`end_pass()`） | その pass が `rows == 0 && gguf > 0` だったときだけ `fnx: l4fill: why: <文>` を 1 行出す。別ラベルなので `l4fill: prefill:` の 12 字段パーサは 1 列も食わない |
+| `l2_pf.cu:2453-2458`（`end_pass()`） | その pass が `rows == 0 && gguf > 0` だったときだけ `fnx: l4fill: why: <文>` を 1 行出す。別ラベルなので `l4fill: prefill:` の 12 フィールドパーサは 1 列も食わない |
 
 `width` はランナーの硬い拒否列（`L4FILL_HARD="7 8 9 10 11 12"`）に入った。同じ regression が再発すると
 Run 11b の `s4c_bank_rows` は `width > 0` で即 FAIL するので、「音なしで 0 行に戻る」状態は消えた。
@@ -975,7 +975,7 @@ Run 11b の `s4c_bank_rows` は `width > 0` で即 FAIL するので、「音な
 | 同 `card` 範囲外・`dst` 無し | 呼び出し側が配置を言えない | **GGUF + width**（本次） | 是正。`decide()` の memo は触らないので、同じ行を正しいカードで再依頼すればその後 bank から答える |
 | `decide()` 層未記述 | まだ誰もその層の幾何を作っていない | GGUF のみ（理由列は動かさない） | 両扉は依頼する前に全層を記述する（`l2_pf.cu:1544` / `l2_banks.cu:367` / `l2_offload.cu:4322`）ので到達不能。到達した場合は理由列合計 != GGUF として pass 単位の突合が音を出す |
 | `decide()` memo `state == 2` | 先に断われた行 | `count == fresh` のときだけ（同一行の 2 枚目は数えない） | 1 行 1 計上（`reasons_answer_twice` が固定） |
-| `answers()`（demote の価格付け） | 照会のみ | 巻き戻し（実際に open した銀行ファイルだけ計上） | 価格付けが会計を汚さない（`pricing_asks_quietly`） |
+| `answers()`（demote の価格付け） | 照会のみ | 巻き戻し（実際に open したバンクファイルだけ計上） | 価格付けが会計を汚さない（`pricing_asks_quietly`） |
 
 ### 14.5 `s4c_pf_account` の窓の点検 — `streamed 49016` の正体
 
@@ -994,7 +994,7 @@ Run 11b の 3 pass のうち窓に入るのは pass 1（`24,576 streamed`）と 
 - `streamed == 0` の pass → 対応する印字行も `0 行`（前回 pass の残留なら FAIL）
 - 本数が合わない（pass 行 without 印字行 / 印字行 without pass 行）も割れとして FAIL
 
-`l4fill_pf_account` は 3 引数目にこの 5 字段を受け取り、合計検査の前に照合する。
+`l4fill_pf_account` は 3 引数目にこの 5 フィールドを受け取り、合計検査の前に照合する。
 
 ### 14.6 Gate A
 
@@ -1005,7 +1005,7 @@ Run 11b の 3 pass のうち窓に入るのは pass 1（`24,576 streamed`）と 
   理由文は `the ask named card -1, and this run has 2`、`pf_decided_bank()` は何も約束しない
 - `card` を載せた片 → bank から答え、カード 2 枚ぶん**ファイルの strided walk と 1 バイト一致**
 - 台帳がモデル側へ残す行 → `no_entry`。`rows > 0 && gguf > 0 && no_entry > 0`（実機同一組み合わせの要求）
-- 会計 `rows + gguf == 3`・`reasons == gguf`・`slices == NCARD`、印字行は 12 字段の同一フォーマット
+- 会計 `rows + gguf == 3`・`reasons == gguf`・`slices == NCARD`、印字行は 12 フィールドの同一フォーマット
 
 変異確認: `fill_into()` の計上を外すと `pf_piece_names_its_card FAILED (3)`（7 failure）。
 
@@ -1030,7 +1030,7 @@ Run 11b の 3 pass のうち窓に入るのは pass 1（`24,576 streamed`）と 
   Run 11b の呼び出しで窓を明示（`:3260-3262`）+ summary へ突合 1 行。
 - `mock/mock_check.sh` へ fixture 4 本・case 14 件（`pf_pair_{ok,quiet,short,resid}` と
   `l4fill_why_label` / `why_label_*`）。実機 `-160836` 同型の `quiet` は `3 3 73328 0 3` → FAIL、
-  修正後期待の `ok` は `3 0 49016 49016 3` → PASS。`fnx: l4fill: why:` が `l4fill: prefill:` の 12 字段へ
+  修正後期待の `ok` は `3 0 49016 49016 3` → PASS。`fnx: l4fill: why:` が `l4fill: prefill:` の 12 フィールドへ
   1 列も混入しないことを `why_label_prefill_fields` で固定（文中の "has 2" が混入したら即化ける）。
 
 ### 14.9 次の実機 Run 11b に期待する数値
@@ -1052,7 +1052,7 @@ WARN に落ちた 2 件（`s4c_prompt_ms` と Step 4b promote の遅延）を一
 | 観点 | 実測 | 一次証拠 |
 | --- | --- | --- |
 | Gate C 総計 | `PASS 68 / WARN 14 / FAIL 0` | `run/20261223-171244`（runner stdout） |
-| Step 4a | 継続 PASS（`l4cat: load:` 15 字段 / 帰化拒否 1 席 = platter の `r448`） | `s4aon/strata-tp.log` |
+| Step 4a | 継続 PASS（`l4cat: load:` 15 フィールド / 帰化拒否 1 席 = platter の `r448`） | `s4aon/strata-tp.log` |
 | Step 4b | `.bank128` **100 行 / 200 slice / 253.91 MiB / 9 枚**・硬い拒否 0 | `s4bon/strata-tp.log:158`（1 行 / 23 ms）、`:162`（99 行 / 1,609 ms） |
 | Step 4c Run 11b | `.bank128` **1,015 行 / 2,030 slice / 2,577.15 MiB / 11 枚**・硬い拒否 0 | `s4pon/strata-tp.log:137`、`:172` |
 | Prefill 会計 | `1,015 + 47,745 = 48,760`（`rows + GGUF == streamed`・`reasons == GGUF`・2 pass 1 対 1 突合） | `s4c_pf_account` |
@@ -1123,7 +1123,7 @@ restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一�
 
 ---
 
-## 16. Step 4d as-built（`FNX_DELTA_FROM_CATALOG` — 差分銀行を `tier_catalog` の第一級エントリへ）
+## 16. Step 4d as-built（`FNX_DELTA_FROM_CATALOG` — 差分バンクを `tier_catalog` の第一級エントリへ）
 
 ### 16.1 5 点の確定方針と実装の対応
 
@@ -1141,11 +1141,11 @@ restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一�
 - 引擎は catalog が読めた Run で `L.say()` に続けて `L.say_delta(at)` を呼ぶ（`engine.cu:220`、`:225`）。
   `say_delta()` の先頭は `if (!opened_ || !delta_armed()) return;`（`l4_catalog.hpp:562`）で、**扉が閉じていれば
   表を読まず 1 バイトも印字しない**。
-- 印字は 3 種。字段順は `plans/l4d/expected.json` と 1:1（runner は `l4delta_line_fields` で字段ごとに比べる）:
-  - `fnx: l4delta: load:` 12 字段（`l4_catalog.hpp:561-572`）= assets / rows / lowrank / chan / plane / paired /
+- 印字は 3 種。フィールド順は `plans/l4d/expected.json` と 1:1（runner は `l4delta_line_fields` でフィールドごとに比べる）:
+  - `fnx: l4delta: load:` 12 フィールド（`l4_catalog.hpp:561-572`）= assets / rows / lowrank / chan / plane / paired /
     meta / range / conflict / hdd / no_digest / unbuilt
-  - `fnx: l4delta: fold:` 9 字段（`engine.cu:2282`）
-  - `fnx: l4delta: naturalize:` 7 字段（`engine.cu:2378`）
+  - `fnx: l4delta: fold:` 9 フィールド（`engine.cu:2282`）
+  - `fnx: l4delta: naturalize:` 7 フィールド（`engine.cu:2378`）
 
 ### 16.3 fold（Prefill 方式 C）と naturalize の入口
 
@@ -1189,7 +1189,7 @@ restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一�
 | `gatec-s4d-dense-0000` | `ACTIVE_CHAN_DELTA` | nvme | 12 | 444 | 2,808,688 B（> 全行 2,662,400 B → `not_worth` 12 行） | `9f7362eac0755938` | `gatec-s4d-l47-0037` |
 | `gatec-s4d-hdd-0000` | `LOWRANK_DELTA` | hdd | 12 | 432 | 8 B | `0b14cf48e791d858` | `gatec-s4d-l47-0036` |
 
-- 基底台帳 `plans/l4d/gatec-s4d-l47.manifest` は **12 行銀行 43 枚**（`row_base 24064`）で層 47 の 512 行
+- 基底台帳 `plans/l4d/gatec-s4d-l47.manifest` は **12 行バンク 43 枚**（`row_base 24064`）で層 47 の 512 行
   （`24064..24575`）を覆う。1 枚 12 行にしたのは「1 差分 asset = 1 基底 bank の digest を名乗る」対応を 3 tag で
   素に保つため（`delta.base_digest` は基底 bank の digest。差分が差分を足し込めない制約は
   `bank_split.hpp:1914-1916`、delta plan の妥当性は `:2044-2046` / `:2103-2105`）。
@@ -1204,8 +1204,8 @@ restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一�
 | `s4d_off_quiet` | Run 12a（`FNX_DELTA_FROM_CATALOG=0`）で `fnx: l4delta:` 印字 0 行 |
 | `l4d_anchors` | 基底 43 枚と差分 5 枚が同一 `row_base 24064`（`l4d_anchor_cmp` + `anchors` が両台帳 rc=0） |
 | `l4d_models` | 差分 5 asset の `.idx` がすべて台帳と同じ model を名乗る |
-| `s4d_fold_catalog` | Run 12b の `load` / `fold` / `naturalize` 印字を expected.json と 1 字段ずつ照合 |
-| `l4d_ledger_cmp` | 12a（hand 編集 `plans/l4d/fold_source_s4d.txt`）と 12b（棚）の swap / fold 会計 18 字段が完全一致 |
+| `s4d_fold_catalog` | Run 12b の `load` / `fold` / `naturalize` 印字を expected.json と 1 フィールドずつ照合 |
+| `l4d_ledger_cmp` | 12a（hand 編集 `plans/l4d/fold_source_s4d.txt`）と 12b（棚）の swap / fold 会計 18 フィールドが完全一致 |
 | `nat_seat_verdict_4d` | 帰化 organ 48 席（`held + already + no_room == 48` かつ `refused 0`） |
 | 4a / 4b / 4c の全 record | 継続（4d は 4c までを内包したビルドで走る） |
 
@@ -1230,9 +1230,9 @@ restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一�
 
 ### 16.8 実機 Run 12a / 12b に期待する数値
 
-- 12a: `fnx: l4delta:` 印字 **0 行**、`fnx: l4cat: load:` は 4a と同じ 15 字段、挙動は 4c までと 1 バイト一致。
+- 12a: `fnx: l4delta:` 印字 **0 行**、`fnx: l4cat: load:` は 4a と同じ 15 フィールド、挙動は 4c までと 1 バイト一致。
 - 12b: `l4delta: load: 5 60 24 24 12 60 4 0 0 12 0 0` / `l4delta: fold: 48 12 24 12 0 12 0 0 12` /
-  `l4delta: naturalize: 48 12 24 12 0 12 0`、`l4d_ledger_cmp` が 12a と 18 字段一致、`swap delta == folded`
+  `l4delta: naturalize: 48 12 24 12 0 12 0`、`l4d_ledger_cmp` が 12a と 18 フィールド一致、`swap delta == folded`
   （双方向）、定常 pass で `new 0`・`landing 0 MiB`・`travels < plain`、`Xid 0`・全バンク active・`8010 /health=200`。
 - 実行: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4d`
 
@@ -1247,8 +1247,8 @@ new ノブを 1 つも増やさず、`l4_bank.hpp` の read 経路を 3 分割�
 - Gate C 判定: **PASS 106 / WARN 17 / FAIL 0**。4a / 4b / 4c も継続で全 PASS。
 - 4c の Prefill 会計: `l4fill: prefill:` の **1,016 行 + GGUF 47,872 = 48,888**（pass 側の streamed 数と 1 対 1 で完全一致）。
 - 4b の promote: **100 行 / 200 slice / 253.91 MiB / 8 枚**、硬い拒否 0。
-- 4d: `fnx: l4delta:` が 3 門（`load:` 12 字段 / `fold:` 9 字段 / `naturalize:` 7 字段）で期待字段完全一致。
-  手編集 `graduates_delta.txt` / `fold_source_step3b.txt` と **18 字段一致**、帰化は `15/33/0/0` 一致。
+- 4d: `fnx: l4delta:` が 3 門（`load:` 12 フィールド / `fold:` 9 フィールド / `naturalize:` 7 フィールド）で期待フィールド完全一致。
+  手編集 `graduates_delta.txt` / `fold_source_step3b.txt` と **18 フィールド一致**、帰化は `15/33/0/0` 一致。
   定常 pass `travels 21,188 < plain 21,242 MiB`、3 カーネル実発火 + `not_worth 7`、L5 delta 12 行拒否、
   `prompt_ms 1,671.6 → 1,625.4 ms`。
 - 保護: `48/48 active`・`Xid 0`・`8010 /health=200`・出荷バイナリ `7eb606540e4b51cf0e62c7dc9229582f` 無傷。
@@ -1308,7 +1308,7 @@ new ノブを 1 つも増やさず、`l4_bank.hpp` の read 経路を 3 分割�
 **会計の据え置き（重要）**: `rows` は「scratch line がその行を忘れた時」ではなく **`fresh`（その行の最初の ask）**
 に 1 加算するようになった。bucket 状態と独立に `rows + 理由列 == この call が見た行数` が保たれ、
 2 回目に同じ行を戻す promote では `pread_ms` が 0 ms になる（= drive はその行を再び読まない）。
-`slices` / `bytes` は ask の回数どおり。Gate C が読む 14 字段（`say_fields()`）は一切変えていない。
+`slices` / `bytes` は ask の回数どおり。Gate C が読む 14 フィールド（`say_fields()`）は一切変えていない。
 
 **既定 OFF 契約**: `FNX_L4_BANK_FILL=0` / `FNX_L4_PF_BANK=0` / `FNX_DELTA_FROM_CATALOG=0` の任一でも
 `armed()` が false なので、`fill_into()` は 2 行目で return、`warm_row()` / `drain_row()` も table を読まず、
@@ -1558,3 +1558,21 @@ read_row = 1 発 pread + seal した check value、gather は半行 memcpy）。
 > `l4fill_pf_verdict` / `s4c_pf_account` は行数と拒否の内訳だけを見ており、秒数は判定に使っていない。
 > 4b の `promote` 秒数（`drive_window.py` の median）は 1 回の API 呼びの実時間なので、今までどおり
 > そのまま比較できる。
+
+## 19. 帰化 done 行の会計（`run/20261224-032246` の Run 12a で割れた `81 / 48`）
+
+`--step5a` 通しの Gate C で、Step 4d の Run 12a（`FNX_DELTA_FROM_CATALOG` 未設定）だけが
+`done: 48 of 48 seat(s) hold a graduation's organs, 33 organ(s) already answered from one`
+（`s4doff/strata-tp.log:177`）を出し、**held 48 + already 33 = 81** が organ 48 と割れた
+（`s4doff_seats` / `s4d_nat_equals_text` FAIL）。Run 12b と 4f の `run/20261224-000726`
+（`15 of 48 ... 33 already` = 48）は無傷で、env・引数・資産は完全一致。
+
+- 正体は差分棚ではなく **帰化の会計そのもの**。`st.seated += landed` は境界ごとの **land 回数**で、
+  arena が K/V へ席を貸している間に `every_card_holds` が反転した organ が再 land しても加算された
+  （`held` 印字 14 → 境界定員 `min(FNX_L2_NATURALIZE_ROWS=16, quota - st.seated)` で 14+16+16+2 = 48 頭打ち）。
+- 修正は **organ 単位会計**（`l2_naturalize.hpp:695` の `Tally` / `:719` の `tally(verdict, landed)` と
+  `engine.cu:3325`、progress 印字と終了判定は「新しい席を増やしたか」基準 `engine.cu:3337`）。
+  done 行の文言・列順は 1 バイトも変えていないので `nat_done_counts` はそのまま読める。
+- ランナーの契約 `held + already + no_room == organ 数`（`nat_seat_verdict_4d`）は Step 2b の時点から
+  正しく、**実装のほうが壊れていた**。mock へ実測形 `48/33/0/0`（FAIL）と修正後 `15/33/0/0`（PASS）を
+  回帰として固定した。詳細と一次証拠は `docs/step5_dynamic_catalog_staging_design.md` §9.4。
