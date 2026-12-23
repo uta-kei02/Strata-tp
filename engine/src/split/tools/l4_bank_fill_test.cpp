@@ -870,6 +870,8 @@ static int off_is_nothing() {
     check(w.empty(), "and no reason is carried back, because nothing was asked");
     check(!l4bank::fill_card(16, 96, 0, buf.data(), f.a.seat(0), w), "a row the fill would refuse is not answered either");
     check(!l4bank::decided_bank(47, 0), "and nothing is decided");
+    check(!l4bank::answers(47, 0, w), "and the pricing question a demote asks is answered false before it looks");
+    check(w.empty(), "with no reason carried back, because nothing was asked");
 
     const l4bank::Counts c = l4bank::counts();
     check(c.rows == 0 && c.bytes == 0 && c.slices == 0 && c.banks == 0 && c.gguf == 0 && c.no_entry == 0 &&
@@ -909,6 +911,7 @@ static int no_table_is_nothing() {
     std::string w;
     check(!l4bank::fill_card(47, 0, 0, buf.data(), f.a.seat(0), w), "and no row answers out of a bank");
     check(!l4bank::decided_bank(47, 0), "and nothing is decided");
+    check(!l4bank::answers(47, 0, w), "and the pricing question is answered false by the second gate too");
     const l4bank::Counts c = l4bank::counts();
     check(c.rows == 0 && c.banks == 0 && c.slices == 0 && c.gguf == 0 && c.no_entry == 0 && c.width == 0 &&
               c.open == 0,
@@ -936,7 +939,142 @@ static int no_table_is_nothing() {
     return fails;
 }
 
+//
+// scenario 6: the demote's pricing asks this header the same question, quietly.
+//
+// run/20261223-104743 said "0 clean to the original file" for all 2,934 resident rows and refused every demote: a
+// row whose card has neither a host copy nor a file geometry costs the host a park block, and with the RAM floor
+// above what the host can give, a demote that has to park is a demote that says no. The arena fill is the other way
+// a row's bytes come back, so l2_banks.cu's row_lane() now asks this header before it prices such a row. Two things
+// have to hold at that boundary:
+//
+//   1. the answer is the answer the fill would give -- the same memo, the same refusal reasons, the same fail-closed
+//      rules (a row on the archive is not clean, a bank cut at another width is not clean, a row the ledger leaves
+//      to the original is priced by the original);
+//   2. the walk is silent. The twelve columns say() prints are the ledger of bytes that moved; a walk over every
+//      resident row would otherwise count thousands of refusals that never cost a byte. So every column is put back
+//      after a pricing question -- except the bank files the probe really opened, which are a resource the run spent.
+static int pricing_asks_quietly() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    Geom g47 = geom47();
+    if (!describe(g47, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    Geom g30 = geom12();
+    g30.layer = 30;
+    if (!describe(g30, why)) {
+        std::printf("FAIL: layer 30 refused layer 12's geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    Geom g16 = geom47();
+    g16.layer = 16;
+    if (!describe(g16, why)) {
+        std::printf("FAIL: layer 16 refused layer 47's geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+
+    // The four questions a demote asks before it drops a row, asked once each and judged exactly the way the fill
+    // would judge them. Asked first, because a memo carries no refusal reason: asking the same row a second time
+    // answers the same way and names nothing more.
+    std::string w;
+    const l4bank::Counts before = l4bank::counts();
+    w.clear();
+    check(l4bank::answers(47, 2, w), "a cut row is clean for a demote");
+    check(l4bank::decided_bank(47, 2), "and the decision is remembered, so the next pricing pays nothing");
+    w.clear();
+    check(!l4bank::answers(47, 448, w), "an archive row is not clean: a decode miss may not reach the platter");
+    check(w.find("hdd") != std::string::npos, "and the refusal says the archive");
+    w.clear();
+    check(!l4bank::answers(16, 96, w), "a bank cut at another width is not clean");
+    check(w.find("bytes") != std::string::npos, "and the refusal names both lengths");
+    w.clear();
+    check(!l4bank::answers(47, 4, w), "a row the ledger leaves to the original is priced by the original");
+
+    // Asked quietly: none of these four gathered a byte, and none of them reported itself. The one column allowed
+    // to move is the bank files the questions really opened -- a descriptor and an index read the run did spend.
+    const l4bank::Counts asked = l4bank::counts();
+    check(asked.rows == before.rows && asked.bytes == before.bytes && asked.slices == before.slices,
+          "a judgement gathers nothing: rows " + std::to_string(asked.rows) + " / slices " +
+              std::to_string(asked.slices));
+    check(asked.no_entry == before.no_entry && asked.width == before.width && asked.name == before.name &&
+              asked.archive == before.archive && asked.delta == before.delta && asked.crc == before.crc &&
+              asked.open == before.open,
+          "a fresh judgement reports no refusal: no_entry " + std::to_string(asked.no_entry) + " / width " +
+              std::to_string(asked.width) + " / names " + std::to_string(asked.name) + " / archive " +
+              std::to_string(asked.archive) + " / delta " + std::to_string(asked.delta) + " / crc " +
+              std::to_string(asked.crc) + " / open " + std::to_string(asked.open));
+    check(asked.gguf == before.gguf,
+          "and it claims no GGUF read it never did (gguf " + std::to_string(asked.gguf) + ")");
+    check(asked.banks > before.banks, "the one column allowed to move is the bank files opened (" +
+                                          std::to_string(before.banks) + " -> " + std::to_string(asked.banks) + ")");
+
+    // The walk itself: one question per row, over the twelve rows this desk can name. The six the cut banks answer
+    // are layer 47 experts 0..3, layer 30 expert 7, and layer 16 expert 300 (whose payload only fails at read time,
+    // which the fill catches and the pricing cannot); the six they do not are a row the ledger leaves out, a platter
+    // row, a bank cut at another width, another model's matrix names, a delta bank, and a row the bank does not
+    // hold. Four of the twelve were judged a moment ago, so those four come out of the memo for free and the walk
+    // judges the other eight -- silently, which is the whole point of this scenario.
+    const int kRows[][2] = {{47, 0}, {47, 1}, {47, 2}, {47, 3}, {47, 4}, {47, 448},
+                            {16, 96}, {16, 200}, {16, 300}, {16, 400}, {30, 7}, {30, 9}};
+    int bank_rows = 0;
+    for (const int (&r)[2] : kRows) {
+        w.clear();
+        if (l4bank::answers(r[0], r[1], w)) ++bank_rows;
+    }
+    const l4bank::Counts after = l4bank::counts();
+    check(bank_rows == 6, "of these 12 rows the cut banks answer 6 (got " + std::to_string(bank_rows) + ")");
+    check(after.rows == asked.rows && after.bytes == asked.bytes && after.slices == asked.slices,
+          "a walk over 12 resident rows gathers nothing: rows " + std::to_string(after.rows) + " / slices " +
+              std::to_string(after.slices));
+    check(after.no_entry == asked.no_entry && after.width == asked.width && after.name == asked.name &&
+              after.archive == asked.archive && after.delta == asked.delta && after.crc == asked.crc &&
+              after.open == asked.open,
+          "and reports none of the eight refusals it judged: no_entry " + std::to_string(after.no_entry) +
+              " / width " + std::to_string(after.width) + " / names " + std::to_string(after.name) + " / archive " +
+              std::to_string(after.archive) + " / delta " + std::to_string(after.delta) + " / crc " +
+              std::to_string(after.crc) + " / open " + std::to_string(after.open));
+    check(after.gguf == asked.gguf,
+          "and claims no GGUF read it never did (gguf " + std::to_string(after.gguf) + ")");
+
+    // and the memo the walk left behind is what the fill answers from: the refusal is reported where a byte moves
+    const l4bank::Counts mid = l4bank::counts();
+    std::vector<char> buf(f.a.seat(0), 0);
+    check(!l4bank::fill_card(16, 96, 0, buf.data(), f.a.seat(0), w),
+          "the fill after the walk still goes to the GGUF for a refused row");
+    const l4bank::Counts last = l4bank::counts();
+    check(last.gguf == mid.gguf + 1, "and that is where the GGUF column moves (was " + std::to_string(mid.gguf) +
+                                         ", now " + std::to_string(last.gguf) + ")");
+    check(last.width == mid.width && last.rows == mid.rows,
+          "while the walk's own judgement stays a memo: no extra width, no extra row");
+    return fails;
+}
+
+
 // ------------------------------------------------------------------ the runner
+//
+// The one rule about a card's FF slice. A two-card run's first card starts at 0, and l2_banks.cu's file_geo() used
+// to read that as "no slice at all": every (card 0, layer) geometry was refused, no row could be priced clean, and
+// run/20261223-104743 refused all 503 of its demotes with "0 clean to the original file". expert_fill.hpp spells
+// the rule once now, and row_geometry() above has always used it -- the desk's own file road (gguf_geo with card 0,
+// which every scenario here drives) is the proof that a slice starting at 0 is a slice.
+static int slice_shape_rule() {
+    check(expert_fill::slice_shape_ok(0, 512), "card 0's slice starts at 0, which is a whole number of 32-value blocks");
+    check(expert_fill::slice_shape_ok(512, 1024), "card 1's slice is accepted");
+    check(!expert_fill::slice_shape_ok(0, 0), "an empty slice is refused");
+    check(!expert_fill::slice_shape_ok(-1, 512), "a slice that starts below the first value is refused");
+    check(!expert_fill::slice_shape_ok(3, 512), "a slice that starts mid-block is refused");
+    check(!expert_fill::slice_shape_ok(0, 515), "a slice that ends mid-block is refused");
+    return fails;
+}
+
 typedef int (*Scenario)();
 struct Case {
     const char* name;
@@ -990,6 +1128,8 @@ int main() {
         {"road_parity", road_parity, "1", cat.c_str()},
         {"refusals", refusals, "1", cat.c_str()},
         {"geometry_refusals", geometry_refusals, "1", cat.c_str()},
+        {"pricing_asks_quietly", pricing_asks_quietly, "1", cat.c_str()},
+        {"slice_shape_rule", slice_shape_rule, "", ""},
     };
     for (const Case& cse : cases) bad += run_case(cse);
 

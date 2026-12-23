@@ -459,3 +459,121 @@ Step 4 着手時の read-only 棚卸しで確定した事実（`logs/work.log` �
 
 **ゲージ資産の注意**: `logs/tmp/gatec_step1/l4/` は分解元 shard set の 2 枚目を **symlink** で置く（`shard_sets` が自動でやる / platter へは書かない）。
 `l4/` の bank と manifest を消すと `step_1b` が実分解（1.3 GiB 書き込み）をやり直すので、dry-run だけの運用では消さない。
+
+## 9. Step 4b 実測 `run/20261223-104743` — FAIL 2 件の真因と根治
+
+`PASS 50 / WARN 6 / FAIL 2`。FAIL は `s4b_bank_rows`（`l4fill` 印字 0 行）と `det_sanity_s4aon`。
+一次ログは `run/20261223-104743/{room_s4bon2,room_s4bon4,det_s4aon}.json` と `s4bon/strata-tp.log` で、
+エンジン側の真因は **3 件**、ゲージ側は **2 件**だった。
+
+### 9.1 真因 1 — card 0 の slice を「slice なし」と読んでいた（`0 clean` 2,934 行）
+
+```
+room_s4bon4.json  demote.why: "... (0 of 47 resident banks pinned by a row with no L3 answer; rows: 2934 resident
+  (0 unmeasurable), 2934 would park 6016 MiB of host RAM, 0 clean to the original file,
+  6015 MiB of rows priced with the L4 lane open; MemAvailable 20008 MiB against a floor of 55307 MiB)"
+```
+
+- `src/l2_banks.cu:272-280` の `file_geo()` が `cw.ff0 <= 0` を「slice が無い」と解釈していた。2 枚 TP の **card 0 の
+  slice は 0 から始まる**（`ff0 = 0`）ので、**全層 × card 0** の geometry が不成立 → 1 枚でも host copy 無く
+  file でも復元できない行は clean になれない（`row_answer()` は全 card に帰り道が無いと clean を出さない）→
+  2,934 行すべてが park 行き → RAM floor（MemAvailable より上）で全面拒否（503 / `banks_demoted 0`）。
+- 同じ規則は `src/expert_fill.hpp:121-127` の `row_geometry()` が昔から `ff0 >= 0` で持っていて、**l2_banks.cu 側だけ
+  `> 0` をコピーし続けていた**（二重に書いた規則の drift）。根治は規則を `expert_fill::slice_shape_ok()`（`:127`）
+  一本に統一し、`l2_banks.cu:280` がそれを呼ぶ形。`ff0 = ff1 = 0`（未設定の CardW）は従来どおり不成立。
+- 回帰: `tools/l4_bank_fill_test.cpp` の `slice_shape_rule`（card 0 / card 1 / 空 / 負 / 中途）と、
+  `tools/l2_bank_pick_test.cpp` の「lane が開いていても 1 card でも file が復元できない行は clean でない」2 検査。
+
+### 9.2 真因 2 — `refill_card()` が bank を後に聞いていた（GGUF geometry の無い層で bank が永遠に呼ばれない）
+
+- down が `Q2_0` の層（本モデル 9 層）は `type_info(T_Q2_0).block = 64`（`src/gguf.cpp:70`）なので
+  `src/l2_banks.cu:297` の `ti_block != 32` で `file_geo()` が不成立。`IQ4_NL`（39 層）は block 32 で通る。
+- 修正前は `!fg.ok` で即 false、bank は `fill_from_file()` の代替として**後ろ**に居た（`git show 78a6798c3` の
+  `refill_card()`）。bank が答えるべき行こそが GGUF geometry を持たない層にいるので、順序そのものが逆だった。
+- 現在 `src/l2_banks.cu:988-1000`: **bank を先に**聞き、答えない行だけ `fg.ok` を見て GGUF strided walk へ落ちる。
+  どちらも無い行は従来どおり false。
+
+### 9.3 真因 3 — demote の pricing（`row_lane()`）が `.bank128` を知らなかった
+
+- clean 判定は GGUF geometry 一本でしたた `src/l2_banks.cu:437-462`。bank が 1 発 pread で答えられる行は
+  「host copy 無し・GGUF geometry 無し」の形Exactly なので、**clean として降ろせるのに park 扱い**だった。
+- 修正: card ごとに host copy も file 帰り道も無い行があるときだけ、lane が開いている条件下で
+  `l4bank::answers(layer, expert)`（`src/l4_bank.hpp:551-560`）を聞く。true なら全 card の帰り道が立った扱いになり、
+  同じ pass の `refill_card()` が実際に bank から読む（**pricing と fill が同じ台帳を同じ規則で見る**）。
+- `answers()` は**数えない**。`say()` の 12 字段は「bytes を動かした台帳」であり、2,934 行の pricing walk が
+  拒否を数えると Gate C の 1 行が意味を失う。例外は実際に開いた bank file 数（`Counts::banks`）だけで、
+  それは run が払った資源なので戻さない。回帰は `l4_bank_fill_test` の `pricing_asks_quietly`
+  （12 行を walk して `rows/bytes/slices` と 8 種の拒否が増えないこと、開いた枚数だけが動くこと、
+  埋め合わせた拒否は fill の側で数えること）。
+
+### 9.4 ゲージ側の真因 — promote が `mode=empty` / demote が `allow_pf_bypass=1`
+
+- `room_probe()` は従来 `mode="empty"` で返していた。empty は `src/l2_banks.cu:2233` で `o.experts = 0`（席だけ戻す）で
+  `fill_row()` / `refill_card()` を歩かないので、**file も bank も 1 回も読まない**。Step 4b の測定土台にならない。
+- 2 枚枠は `allow_pf_bypass=1` のままだと `l2_pf` の streamed slot 解放（1,770 MiB）で足り、`banks_demoted 0`
+  （`room_s4bon2.json`）。バン クを unmap した秒数を測るなら `allow_pf_bypass=0` が要る。
+- 现在 Run 10a / 10b は 1 Run に 2 本立てる:
+  **probe A** = 2 枚 / `promote(mode=restore)` / `allow_pf_bypass=0`、**probe B** = `all=true`（= この run が file lane で
+  降ろせるだけの枚数）/ `promote(all, mode=restore)`。判定は `room_probe_facts`（`room_<tag>.json` から
+  `banks_gave` / `N rows with no host copy were dropped clean|went clean`（`src/l2_banks.cu:2088-2092`）/
+  拒否時の `N clean to the original file`（`:1716`）/ `promote.experts`）を読み、
+  `s4b_probe_off2` / `s4b_probe_offall` / `s4b_probe_on2` / `s4b_probe_onall` として
+  (1) 1 枚も unmap していない、(2) demote が `0 clean` と明言した、(3) restore が 1 行も書き戻していない —
+  のどれでも FAIL にする。`drive_window.py` には `--room-demote-all` を追加し、all=true の期待範囲を
+  「ceiling 枚」ではなく「この run の全枚数」へ直した（`src/l2_banks.cu:2078` の `met_target = unmapped == best.freed_bytes`）。
+- `all=true` の promote は arena 全席ぶん（最大 ~6 GiB）を file から読み戻すので、door 側 HTTP timeout を
+  `ROOM_ALL_TIMEOUT_S`（既定 900 s）へ伸ばす。
+
+### 9.5 arena の席配置の裏取り — 層 47 は何席・どのバン クに入るか
+
+- arena の候補は **host RAM に残った行を hot 順**に並べたもの（`src/l2_offload.cu:2639-2666`。
+  `score` は `src/model.cpp:2800-2810` の per-byte heat）。demote は cold 順に降ろす
+  （`src/l2_banks.cu:1794` の `pick_banks(..., cold, ...)` / `terminal/serve/server.py:5799` "the coldest banks go to L3"）。
+- 本番同等起動の実測値（`s4bon/strata-tp.log:8,13,79,158`）:
+  `0 of 24576 routed experts (0.0 GiB) in RAM`（= `FNX_EXPERT_RAM_GIB=0` で residency は全行 resident）、
+  `Auto-offloaded 12346 experts -> VRAM_experts=24.25 GiB (12.13 GiB/card), Host_RAM_experts=24.57 GiB [pools: 4279, 5321, 2294, 336]`、
+  `experts 2934 (5.87 GiB, 10436 left in RAM)`、`2934 experts resident ... 867 of them still with a first-tier slot`。
+- `engine/src/split/data/expert-routes.bin`（49,152 tallies = 2×48×512）と層別行幅
+  （1,510,400..2,662,400 B / 層 47 は 2,662,400 B・`docs` §3 実測）で再現すると、host 残りの hot 側から
+  47×128 MiB に 3,070 席（実機 2,934 席）入り、**層 47 の行は 53 席**、hot 順の bank index で 1..46、
+  **cold 側から先に降ろす順序では bank 45・46（= 最初）に層 47 の行が入る**。
+  ただし席数は per-pool の window floor（`EXPERT_WINDOW_SLOTS = 2×16×10`）と L1 VRAM の自動 offload 幅で動くので
+  実機と完全一致ではない。**2 枚枠が層 47 の行を含むかを運に賭けない**ため probe B（all=true）を併走させる。
+- 再現台帳: `python3` で `expert-routes.bin` + `logs/tmp/s4a_gguf_layers.txt` の層別 row_full を読む
+  （本節の数字はその出力。エンジン側の席順を再現した推定であって実測ではない、という印）。
+
+### 9.6 `det_sanity` — `finish_reason="length"` の末尾途中トークン
+
+- 実測 `det_s4aon.json`: content `2,3,5,7,11,13,17,19,23,29,3` / `finish_reason="length"`。31 へ向かう途中の
+  `3` を非昇順と読んで `FAIL det_sanity_s4aon` になっていた（生成品質の異常ではなく max_tokens の切断副作用）。
+- 免除は **末尾 1 トークンだけ**・**`finish_reason == "length"` のときだけ**・**次の素数の 10 進表記の接頭辞であること**
+  （`...,29,3` → next prime 31 → `31`.startswith(`3`) ✓）。それ以外（途中の逆転・重複・非素数・`finish=stop` 時の
+  途中数字）は従来どおり FAIL。免除したときは DETAIL へ `末尾 1 トークン 3 は 31 の途中（finish=length）` を出す。
+- 回帰 5 本を `mock/mock_check.sh` へ追加: `sanity_trunc`（WARN / 10 個）, `sanity_trunc_full`（21 個目を切り末尾
+  `7` は 73 の途中 → PASS）, `sanity_reversal`（途中逆転 → FAIL）, `sanity_tail_reverse`（`...,5,4` は 7 の接頭辞で
+  ない → FAIL）, `sanity_stopped_partial`（`finish=stop` → FAIL）。
+
+### 9.7 検証台帳（2026-12-23 12:50 JST・GPU 非接触）
+
+| 検査 | 実測 | 記録 |
+|---|---|---|
+| Gate A（C++ 44 本） | `cpp_tests=44 pass=43 fail=1 build_diag_total=0`。fail は GPU 要りの `card_check_test` 1 本のみ（既知） | `logs/tmp/s4b_gateA_cpp.txt` |
+| 新規 `l4_bank_fill_test` | `l4_bank_fill_test ok: 0 failure(s)` — `off_is_nothing` / `no_table_is_nothing` / `road_parity` / `refusals` / `geometry_refusals` に加え **`pricing_asks_quietly`**（開いた bank file だけ数え、拒否は台帳へ残さない）と **`slice_shape_rule`**（card 0 の `ff0 = 0` を slice 扱い / `ff1 <= ff0`・非 32 境界は拒否）の 7 本 | `logs/tmp/s4b_tests/results.txt` |
+| `l2_bank_pick_test` | `ok (0 failures)` — 「lane が開いていても 1 card でも file が重建できんなら行は全部 park」（= `0 clean` の形）を card 0 / card 1 の両側 + 両 card 重建可の clean の 3 検査で固定 | 同上 |
+| 既存の近縁テスト | `bank128_delta_test ok` / `l2_swap_plan_test ok` / `delta_fold_parity: 400 checks, 0 failures` / `conv_budget_test ok` / `l4_catalog_engine_test ok` | 同上 |
+| Gate A（Python） | `python_unittest_suites=9 suites_failed=0` / `python_modules_ran=9 tests_ran=302` / `python_failed_lines=0` | `logs/tmp/s4b_gateA_py.txt` |
+| Gate B（増分ビルド） | `build_rc=0` / `build_log_lines=21433` / `build_warning_lines=0` / `new_only_warn=0` / `build_error_lines=0` | `logs/tmp/s4b_gateB.txt` |
+| Gate B（resource usage） | 基準 `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）に対し `res_lines=7533`・`raw_diff_lines=0`・`existing_symbol_changed_or_gone=0`・`added_symbol_records=0`（**新規カーネル 0**） | `logs/tmp/s4b_res.txt` / `s4b_res_diff.txt` |
+| ELF 構成 | `sm_75 34 / sm_120 35 / sm_120a 1`（不変） | `logs/tmp/s4b_gateB.txt` |
+| 新ビルド MD5 | `10c8591c5b4536543b102aaf1429d208`（`build_sm75/src/split/strata-split-2`） | 同上 |
+| 出荷バイナリ | `7eb606540e4b51cf0e62c7dc9229582f`（本番稼働のまま・無傷） | 同上 |
+| ランナー構文 | `bash -n run_gatec_step1.sh` RC=0 | — |
+| `--step4a --dry-run` | `PASS 18 / WARN 1 / FAIL 0`（rc=0） | `logs/tmp/s4b2_dry4a.log` |
+| `--step4b --dry-run` | `PASS 19 / WARN 0 / FAIL 0`（`stage_binary PASS` = stage MD5 `10c8591c…` 同期済み） | `logs/tmp/s4b2_dry4b.log` |
+| mock ハーネス | `MOCK: PASS（48 関数を実呼び / 未定義変数 0 件 / 判定向き 153 件すべて一致）`。rec 内訳 `PASS 131 / WARN 6 / FAIL 19`（FAIL は期待値）。det 5 本（`sanity_trunc` / `sanity_trunc_full` / `sanity_reversal` / `sanity_tail_reverse` / `sanity_stopped_partial`）と room probe 6 本（`rpf_banks2_rows` / `probe_off2_ok` / `probe_all_wired` PASS、`probe_zero_banks` / `probe_zero_clean` / `probe_no_restore` FAIL）を含む | `logs/tmp/s4b2_mock.log` |
+
+**実機 `--step4b` の見かた**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4b`。
+Run 10a / 10b は probe A（2 枚・`promote mode=restore`・`allow_pf_bypass=0`）と probe B（`all=true`＝降ろせる枚数だけ降ろす、
+HTTP タイムアウト `GATEC_ROOM_ALL_TIMEOUT_S` 既定 900 s）を併走させる。`s4b_probe_onall` が
+`banks_gave > 0`・clean 行数 > 0・`promote.experts > 0`、かつ `l4fill` の `bank_rows > 0`（硬い拒否 0）なら
+`.bank128` の 1 発 `pread` が実機で走った証拠になる。

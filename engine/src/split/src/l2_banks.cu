@@ -272,8 +272,12 @@ FileGeo file_geo(const Model& m, int t, int l) {
     const size_t gs = cw.ec.dn_off[p];
     const size_t ds = slot - gs;
     if (gs == 0 || ds == 0) return fg;
-    // the reader slices by whole 32-value blocks, exactly as load_card did
-    if (cw.ff0 <= 0 || cw.ff1 <= cw.ff0 || cw.ff0 % 32 != 0 || cw.ff1 % 32 != 0) return fg;
+    // The reader slices by whole 32-value blocks, exactly as load_card did. Card 0's slice starts at 0, and this
+    // guard used to read that as "no slice at all": every two-card run therefore refused its first card, and a row
+    // with one refused card can never be priced clean -- the measured run/20261223-104743 said "0 clean to the
+    // original file" for all 2,934 resident rows, which is the same answer as a tier with no file lane at all.
+    // The rule is expert_fill::slice_shape_ok() now, the one row_geometry() already used.
+    if (!fnx::expert_fill::slice_shape_ok(cw.ff0, cw.ff1)) return fg;
     const std::string base = "blk." + std::to_string(l) + ".";
     const Tensor* tg = m.g.find(base + "ffn_gate_exps.weight");
     const Tensor* tu = m.g.find(base + "ffn_up_exps.weight");
@@ -433,6 +437,7 @@ Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i, const s
     if (l < 0 || l >= NL) return out;
     std::vector<char> have_host((size_t) NCARD, 0), file_ok((size_t) NCARD, 0);
     std::vector<size_t> slice((size_t) NCARD, 0);
+    bool needs_the_bank = false;
     for (int t = 0; t < NCARD; ++t) {
         if ((size_t) t >= m.cards.size()) return out;
         const CardW& cw = m.cards[(size_t) t];
@@ -442,7 +447,18 @@ Lane row_lane(const Model& m, const std::vector<FileGeo>& geo, size_t i, const s
                 : 0;
         // no host copy: the other answer is the file, and only where the row can be rebuilt from it byte for byte
         file_ok[(size_t) t] = geo[(size_t) t * (size_t) NL + (size_t) l].ok ? 1 : 0;
+        if (!file_ok[(size_t) t] && !have_host[(size_t) t]) needs_the_bank = true;
         slice[(size_t) t] = gs[t] + ds[t];
+    }
+    // The other half of the L4 lane: a row the ledger says a cut bank holds answers with one pread, so dropping it
+    // costs the host no park block either -- the same clean answer, from a file that was cut for this row instead of
+    // a strided walk through the mother ship. Asked only when a card would otherwise be left with no way back, and
+    // only with the lane open, so a pricing that parks everything stays exactly the pricing it was. FNX_L4_BANK_FILL
+    // off (or no FNX_L4_CATALOG to read) answers false before it looks at anything.
+    if (needs_the_bank && file_lane && fnx::l4bank::on()) {
+        std::string bank_why;
+        if (fnx::l4bank::answers(l, (long long) (i % (size_t) NEXP), bank_why))
+            for (size_t t = 0; t < file_ok.size(); ++t) file_ok[t] = 1;
     }
     const RowAnswer ans = row_answer(have_host, slice, file_ok, file_lane);
     out.droppable = ans.may_drop;
@@ -962,19 +978,25 @@ bool refill_card(const Model& m, const l2::Ctx& c, const Victim& v, int t, const
             if (v.miss[u]) at += v.gs[u] + v.ds[u];
         return cudaMemcpy(slice, v.block + at, whole, cudaMemcpyHostToDevice) == cudaSuccess;
     }
-    // the row this card never had, and never paid to hold: read it out of the file, straight into the arena
+    // The row this card never had, and never paid to hold: read it out of the file, straight into the arena.
     const FileGeo& fg = g[(size_t) t * (size_t) NL + (size_t) l];
-    if (!fg.ok) return false;
     const int e = (int) ((size_t) v.i % (size_t) NEXP);
     std::vector<char> tmp(whole);
-    // Step 4b: for a row the ledger says a cut bank answers at exactly this width, the bank answers it -- one pread of
-    // one contiguous span, in place of the strided walk over three tensors. Every check that decides so lives in
+    // Step 4b: for a row the ledger says a cut bank answers at exactly this width, the bank answers it -- one pread
+    // of one contiguous span, in place of the strided walk over three tensors. Every check that decides so lives in
     // src/l4_bank.hpp and every one of them is fail-closed, so a refusal there is the file read this run has always
-    // done and never a smaller answer. The bytes are the same either way: tools/l4_bank_fill_test.cpp compares the two
-    // roads row for row.
+    // done and never a smaller answer. The bytes are the same either way: tools/l4_bank_fill_test.cpp compares the
+    // two roads row for row.
+    //
+    // The bank is asked first, and it answers whether or not this (card, layer) has a GGUF geometry: the two roads
+    // are alternatives, and a layer whose file geometry is refused -- a down tensor the 32-value slicing cannot
+    // reach, a mapping this run never kept -- is exactly the layer a cut bank was made for. Without the geometry and
+    // without the bank, the answer is the one this function has always given: false.
     std::string bank_why;
-    if (!fnx::l4bank::fill_card(l, e, t, tmp.data(), whole, bank_why) && !fill_from_file(fg, e, tmp.data()))
-        return false;
+    if (fnx::l4bank::fill_card(l, e, t, tmp.data(), whole, bank_why))
+        return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (!fg.ok) return false;
+    if (!fill_from_file(fg, e, tmp.data())) return false;
     return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 

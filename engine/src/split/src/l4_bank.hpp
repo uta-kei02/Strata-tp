@@ -535,6 +535,32 @@ inline bool decided_bank(int layer, long long expert) {
     return s.rows[(std::size_t) ((long long) layer * NEXP + expert)].state == 1;
 }
 
+// The question the demote's pricing asks before it drops a row: would a cut bank answer this row, so the row can go
+// clean and cost the host no park block at all? Same memo decide() keeps, so a pricing walk pays at most one
+// decision per row for the rest of the run and opens each bank file once (engine.cu:1863-1874's one lease per file).
+//
+// Asking must not *report*. The twelve columns say() prints are the ledger of what happened to bytes that moved; a
+// walk over 2,934 resident rows would otherwise count thousands of refusals that never cost a byte, and Gate C's one
+// line would stop meaning "what the arena fill actually did". So every column is put back exactly as it was, with one
+// exception: the bank files this probe really opened stay counted, because opening them is a resource the run spent.
+// A refusal stays a memo, which is what the rest of this header already does -- the row goes to the GGUF afterwards
+// and says so in the GGUF column when a byte of it really moves.
+//
+// Off -- FNX_L4_BANK_FILL unset, or FNX_L4_CATALOG with no table behind it -- this answers false before it looks at
+// anything, so the pricing that has always run is the pricing that runs.
+inline bool answers(int layer, long long expert, std::string& why) {
+    if (!on()) return false;
+    if (layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
+    std::lock_guard<std::mutex> lk(detail::st().mu);
+    detail::State& s = detail::st();
+    const Counts before = s.c;
+    const bool ok = decide(layer, expert, why) != nullptr;
+    const long long opened = s.c.banks;
+    s.c = before;
+    s.c.banks = opened;
+    return ok;
+}
+
 // Fill one card's slice of one row out of its bank: one pread of the row (shared by every card of it, so a two-card
 // run reads the row once) and the gather that cuts this card's slice out of it. False means "the GGUF answers this
 // row after all", and the caller's existing path is exactly what it was before this header existed.

@@ -118,6 +118,14 @@ struct GeoIn {
     long long min_experts = 0;
 };
 
+// The one rule every caller must pass before it slices the FF width: a slice is a non-empty, half-open range whose
+// both ends land on whole 32-value blocks, and its first end may be 0. Card 0 of every run starts at 0, so a rule
+// that asks for a positive start refuses the first card of a two-card tier and nothing else -- and a refused card 0
+// is a tier where no row can ever be dropped clean, because one card of every row has no way back. row_geometry()
+// below answers this rule with the sentence it broke, and l2_banks.cu's file_geo() asks it directly: the two used to
+// spell the same rule twice, and the copy in l2_banks.cu kept the "> 0" that this file gave up.
+inline bool slice_shape_ok(int ff0, int ff1) { return ff0 >= 0 && ff1 > ff0 && ff0 % 32 == 0 && ff1 % 32 == 0; }
+
 // The row the slab builders would have packed, or the first rule the file breaks. On a refusal out is the empty
 // geometry it started as, and `why` (when the caller asked for one) names the rule in one line for the log.
 //
@@ -134,7 +142,7 @@ inline bool row_geometry(const GeoIn& in, RowGeo& out, const char** why = nullpt
     };
     if (in.ff0 < 0) return refuse("this card's FF slice starts below the first value");
     if (in.ff1 <= in.ff0) return refuse("this card's FF slice is empty");
-    if (in.ff0 % 32 || in.ff1 % 32) return refuse("this card's FF slice is not whole 32-value blocks");
+    if (!slice_shape_ok(in.ff0, in.ff1)) return refuse("this card's FF slice is not whole 32-value blocks");
     if (!in.gate.p || !in.up.p || !in.down.p) return refuse("a tensor of this layer has no mapping");
     if (in.gate.type != in.up.type || in.gate.ne0 != in.up.ne0 || in.gate.ne2 != in.up.ne2)
         return refuse("gate and up are not the same type and shape");
