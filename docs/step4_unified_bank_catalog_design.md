@@ -1039,3 +1039,199 @@ Run 11b の 3 pass のうち窓に入るのは pass 1（`24,576 streamed`）と 
 外れるので、pass あたりの期待は **`rows ≒ 448〜512`**、`GGUF = streamed − rows`、
 `archive / width / names / open / delta / crc = 0`、pass ごとに `rows + GGUF == streamed`（1 対 1 突合）、
 `l4fill: why:` 印字 0 行、`prompt_ms` は OFF 側 +15% 以内、`VmSwap` 非増・`Xid 0`。
+
+---
+
+## 15. Step 4c 実測 `run/20261223-171244` — 完走の確定値と `pread 185 MiB/s` の原因切り分け（Read-Only）
+
+本節はコードを 1 行も変えていない。`--step4c` が `PASS 68 / WARN 14 / FAIL 0` で完走した実測を確定値として残し、
+WARN に落ちた 2 件（`s4c_prompt_ms` と Step 4b promote の遅延）を一次ログと再測だけで切り分ける。
+
+### 15.1 確定値
+
+| 観点 | 実測 | 一次証拠 |
+| --- | --- | --- |
+| Gate C 総計 | `PASS 68 / WARN 14 / FAIL 0` | `run/20261223-171244`（runner stdout） |
+| Step 4a | 継続 PASS（`l4cat: load:` 15 字段 / 帰化拒否 1 席 = platter の `r448`） | `s4aon/strata-tp.log` |
+| Step 4b | `.bank128` **100 行 / 200 slice / 253.91 MiB / 9 枚**・硬い拒否 0 | `s4bon/strata-tp.log:158`（1 行 / 23 ms）、`:162`（99 行 / 1,609 ms） |
+| Step 4c Run 11b | `.bank128` **1,015 行 / 2,030 slice / 2,577.15 MiB / 11 枚**・硬い拒否 0 | `s4pon/strata-tp.log:137`、`:172` |
+| Prefill 会計 | `1,015 + 47,745 = 48,760`（`rows + GGUF == streamed`・`reasons == GGUF`・2 pass 1 対 1 突合） | `s4c_pf_account` |
+| 健全性 | `44/44 active`・`Xid 0`・`8010 /health=200`・出荷 MD5 `7eb606540e4b51cf0e62c7dc9229582f` 無傷 | 同 run |
+
+### 15.2 `l4fill: prefill:` が 3 pass で見せた速度
+
+| pass | 印字行 | rows | MiB | ms | MiB/s | open | slices | GGUF answered |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `s4pon/strata-tp.log:137` | 512 | 1,300.00 | 6,979 | 186 | 11 | 1,024 | 24,064 |
+| 2 | `:172` | 503 | 1,277.15 | 6,919 | 185 | 0 | 1,006 | 23,681 |
+| 3 | `:192` | 503 | 1,277.15 | 3,063 | **417** | 0 | 1,006 | 23,553 |
+
+- runner の集計（1,015 行 / 2,577.15 MiB / 13,898 ms）は **pass 1 + pass 2** の和。pass 3 は 1 対 1 突合の窓の外。
+- **pass 3 だけ 2.3 倍速い**（417 vs 185 MiB/s）。同一行幅（2,662,400 B）・同一件数（1,015 行）を単一スレッドで
+  読み回した再測 `logs/tmp/s4i_crc_bench.txt`（warm）が **425 MiB/s** なので、**定常状態は既に単一スレッド read の
+  上限に張り付いている**。ここから速くするには「並列化」か「そもそも読まない」しかない。
+- `open` は pass 1 の 11 枚だけで pass 2 以降 0。Reader プール（`l4_bank.hpp:662` で同一 path を引き当てる）は
+  生きているので、初回 open は 1 回分しかない。
+
+### 15.3 `prompt_ms 17,533.2 → 21,125.8 ms`（+3,592.6 ms / +20.5%）の切り分け
+
+| 実測 | OFF | ON | 証拠 |
+| --- | --- | --- | --- |
+| long prompt_ms | 17,533.2 ms | 21,125.8 ms | `det_s4plongoff.stats:5` / `det_s4plongon.stats:5`（PROMPT_N=1794 同一） |
+| prewarm 合計（loadtrace・48 呼出） | 12,697.8 ms / 48.82 GiB = 3,938 MiB/s | 12,070.0 ms / 48.82 GiB = 4,143 MiB/s | `s4poff/strata-tp.log:153` / `s4pon/strata-tp.log:153` |
+| bank pread 計上 | 印字 0 行 | 13,898 ms（pass 1+2）／3 pass 計 16,961 ms | `:137` `:172` `:192` |
+| long 応答本文 | `finish=length`・48 tok・SHA `c823bc2c…` | `finish=length`・48 tok・SHA `3d6ed386…` | 両 json（本文は不一致 / `det_soft_cmp` の near-tie で non-FAIL・`run_gatec_step1.sh:3733`） |
+
+`prompt_ms` へ直接乗ったのは +3.6 s で、bank pread の 13.9 s は起動直後の 2 pass 側に計上されている。
+主因の候補を、証拠が強い順に置く（**確定していない項目は 要確認 と明記する**）:
+
+1. **[High] cold page cache。** ON は pass 1/2 で 11 枚 1.4 GiB に対して 2,577 MiB を `.bank128` から読み、
+   OFF は同じ Run で 48.82 GiB を GGUF strided walk で読む（`l2_pf.cu:2091` の prewarm は prewarm 側で別窓）。
+   pass 3 の warm 417 MiB/s ≒ 再測の 425 MiB/s は「cold のときだけ 185 MiB/s」の裏返しで、この説明と整合する。
+   **long request の span 読みが cold 側へ回った**という壁時計の直接計測は取れていないので 要確認。
+2. **[Medium] 単一スレッド直列。** bank 充填は 1 行ずつ（`l2_pf.cu:2100-2108`）で、prewarm の並列 span read
+   （4 GiB/s 級）の外側を走る。bank が約束した行は prewarm から除外されている（`l2_pf.cu:2088-2091`）ため、
+   bank 分だけ直列になる。ここは設計どおりだが、速度の面ではそのまま置けない。
+3. **[Low] global mutex。** `l4_bank.hpp:736` で取って pread（`:779`）まで同じスコープで保持する。単一スレッドの
+   再測が同じ warm 速度を出しているので、この Run で律速ではない可能性が高い。2 カード同時の競合は 要確認。
+4. **[Low] 行 CRC の再計算ではない。** 再測は crc のみ 447 MiB/s / pread のみ 425 / pread+crc 424-425 MiB/s で、
+   CRC は上加算にならない（`bank128.hpp:1856-1930` の byte 毎ループは read に隠れる）。
+5. **[Low] `open` / stat。** pass 1 の 11 枚のみ。13.9 s に対する説明量は小さい。
+
+次段候補（**本ターン未適用**。4d の変更面を最小に保つため切り分けたまま置く）:
+(a) bank 約束行を prewarm の並列 span へ載せ直す（`l2_pf.cu:2091` の除外を外し、fill 側は hit させる）、
+(b) mutex を per-asset 化して pread をロックの外へ出す、(c) 行 CRC を 1 回だけ計算して cache する、
+(d) cold span の readahead 枚数を増やす。
+
+### 15.4 Step 4b promote の `13,057 ms → 18,154 ms`
+
+| 実測 | OFF | ON |
+| --- | --- | --- |
+| promote（全 47 枚 restore） | 13,057 ms（`s4boff/launcher.log:80`） | 18,154 ms（`s4bon/launcher.log:82`） |
+| bank として計上された時間 | 0 | 23 ms（`s4bon/strata-tp.log:158`）+ 1,609 ms（`:162`）= **1,632 ms** |
+
++5,097 ms のうち bank 読みとして数えているのは 1,632 ms だけで、**残り 3,465 ms は説明が立っていない（要確認）**。
+候補は (1) 9 枚の初回 open + `.idx` parse（`:162` の `9 bank file(s) opened` は promote 内だが、その ms は
+`pread_ms` の外）、(2) ON が読んだ cold が GGUF page cache を圧して restore 側の GGUF 読みを cold にした、
+(3) `l4_bank.hpp:736` の mutex、(4) restore が 1 行直列（`l2_banks.cu:2289-2303`）。
+restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一位相で取れている。
+
+### 15.5 本節の範囲
+
+- コード変更 0。4c の実測ビルドは `3985b5d4b48f0b9b2907b69050677a77`（§14 までを内包）。
+- 速度最適化は 4d の後段（4e 相当）へ回し、§16 の 4d は catalog 配線だけに変更を留める。
+
+---
+
+## 16. Step 4d as-built（`FNX_DELTA_FROM_CATALOG` — 差分銀行を `tier_catalog` の第一級エントリへ）
+
+### 16.1 5 点の確定方針と実装の対応
+
+| 方針 | 実装 | 根拠 |
+| --- | --- | --- |
+| 独立 delta asset（通常バンクと同居させない） | 差分は別配列 `delta_` に保持し、通常バンクの `global_row -> Asset` 解決表 `answer_` を上書きしない | `l4_catalog.hpp:80-92`（型）、`:398-455`（差分の読込） |
+| 行空間の正典 `global_row = layer * NEXP + expert` | `.idx` の `row_id` に `Asset::row_base` を足して絶対行へ（4a と同一規則） | `l4_catalog.hpp:425`、`bank_split.hpp:1494` / `:2536`、CLI `--row-base` は `tools/bank_split_main.cpp:112-122` |
+| 帰化 L1 定員・追い出し | 席の定員（hot 末尾交換）と QUOTA は 4a まで 그대로。棚から organ を解決する入口だけ差し替え | `l2_naturalize.hpp:228-235`（扉）、`:239-284`（organ 解決） |
+| Decode 正典は Step 2b（再量子化席） | 4d は Prefill（fold）と naturalize の入口のみ。Decode kernel は新規 0 | Gate B §16.7（`cuobjdump` 差分 0 行） |
+| 同一 manifest への第一級登録 | 基底 43 枚と差分 5 枚を `:` 区切り 1 本として読む（4a の 2 台帳運用から拡張なし） | `FNX_L4_CATALOG=<banks>:<delta>`（§16.6 の実行例） |
+
+### 16.2 二重門と印字（既定 OFF 契約）
+
+- 扉は 2 重: `FNX_L4_CATALOG` が有効 **AND** `FNX_DELTA_FROM_CATALOG=1`。判定は `delta_armed()` の 1 本だけ。
+- 引擎は catalog が読めた Run で `L.say()` に続けて `L.say_delta(at)` を呼ぶ（`engine.cu:220`、`:225`）。
+  `say_delta()` の先頭は `if (!opened_ || !delta_armed()) return;`（`l4_catalog.hpp:562`）で、**扉が閉じていれば
+  表を読まず 1 バイトも印字しない**。
+- 印字は 3 種。字段順は `plans/l4d/expected.json` と 1:1（runner は `l4delta_line_fields` で字段ごとに比べる）:
+  - `fnx: l4delta: load:` 12 字段（`l4_catalog.hpp:561-572`）= assets / rows / lowrank / chan / plane / paired /
+    meta / range / conflict / hdd / no_digest / unbuilt
+  - `fnx: l4delta: fold:` 9 字段（`engine.cu:2282`）
+  - `fnx: l4delta: naturalize:` 7 字段（`engine.cu:2378`）
+
+### 16.3 fold（Prefill 方式 C）と naturalize の入口
+
+- `delta_fold.hpp:1093-1130` `load_src_from_catalog()`: 24,576 行を 1 行ずつ棚で照会する。
+  `:1100` `L.delta_answer(g)` で差分を引き、tag が build に無い行は `no_tag`（`:1102`）、
+  `:1105` `L.delta_route_ok(g, RoutePrefillBatch)` が落ちた行は `route`（platter の 12 行がここ）、
+  `:1106` `L.answer(g)` に下敷き（通常バンク）が無い行は `no_base`。
+  その先（幅・`base_digest`・`not_worth`・NaN ガード）は手編集台帳 `load_src()` と**同じ函数**を通るので、
+  Step 3b-3 の双方向会計（`swap delta == folded`）は 1 文字も変わらない。
+- `delta_fold.hpp:904-913` は catalog 専用のカウンタ（`CatalogCounts`）、`:1074-1082` は `parse_src_line()` の
+  後方互換（catalog 未指定時は `fold_source_step3b.txt` がそのまま効く）。
+- `l2_naturalize.hpp:239-284` は棚から帰化 organ（`base_digest` 照合・`FNX_L2_NAT_DELTA` 門・L1 定員）を組み立てる。
+  `graduates*.txt` は catalog 未指定時／扉が閉じた時の後方互換フォールバックとして無傷。
+
+### 16.4 先に割れていた 3 点（latent）と根治
+
+1. **`bank_split` が差分の basis 行を重複と誤判定**（`verify` / `anchors` が multi-delta 台帳を不当拒否）。
+   basis / mask 行は `row_id >= DELTA_META_ROW_ID0`（`delta_decode.hpp:61`）で、モデルの絶対行ではない。
+   引擎は `l4_catalog.hpp:420-423` でスキップしていたが、`verify_ledger`（`bank_split.hpp:636-712`）と
+   `do_anchors()`（`tools/bank_split_main.cpp:364-`）が同じ行を 2 度数えて「one expert, two seats」で落としていた。
+   → 両側へ basis skip を追加。Gate A 回帰は `tools/l4_delta_catalog_test.cpp` の block 7（basis 共有 2 枚で
+   `verify_ledger` true / `delta_rows 4` / `delta_meta 2` / `delta_conflict 0`）。skip を 1 行消すと 2 failures
+   （変異確認済）。**引擎の翻訳単位は `bank_split.hpp` を通さないので Gate B の差分は 0 のまま**。
+2. **差分 5 asset の `.idx` が別モデルを名乗っていた**。`make_l4d_assets.py` が asset ごとに
+   `gatec-s4d-<name>` を `model_id` へ書いていたため、`tier_catalog.hpp:662-665`（`l4_catalog.hpp:388` の
+   `check_asset` 経由）が 5 本とも拒否し、棚が空になっていた（引擎は fail-closed で正しい / 作った側が誤り）。
+   → generator を `gatec-s4d` へ統一し、5 本を `encode-delta` で再エンコード（`logs/tmp/s4i_l4d_reencode2.log`
+   rc=0、`verify plans/l4d/gatec-s4d.manifest` rc=0、`expected.json` の期待値は不変）。
+3. **基底 43 枚が無錨だった**（4b で昇格した `row_base` を 4d の plan が使っていなかった）。差分棚
+   `24064+480..491` と下敷き `480..491` が違う行になり、`delta_paired 0`・fold `no_base 48`。
+   → `make_l4d_assets.py` へ `anchor_ledger()`（`bank_split_step4d anchor`）と `geo_plan["row_base"]` を入れて
+   再生成。錨は `anchors` で機械検証する（§16.7 の read-back）。
+
+### 16.5 資産台帳 `plans/l4d/` と期待値
+
+| asset | tag | tier | rows | first_row | payload/row | `base_digest` | 乗る基底 bank |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `gatec-s4d-rank-0000` | `LOWRANK_DELTA` | nvme | 12 | 480 | 8 B | `2ce31c0f08d92629` | `gatec-s4d-l47-0040` |
+| `gatec-s4d-thin-0000` | `ACTIVE_CHAN_DELTA` | nvme | 12 | 468 | 307,200 B | `c4c100d4776f0ca6` | `gatec-s4d-l47-0039` |
+| `gatec-s4d-plane-0000` | `BITPLANE_SLICE` | nvme | 12 | 456 | 614,400 B | `a22904a87d6020b0` | `gatec-s4d-l47-0038` |
+| `gatec-s4d-dense-0000` | `ACTIVE_CHAN_DELTA` | nvme | 12 | 444 | 2,808,688 B（> 全行 2,662,400 B → `not_worth` 12 行） | `9f7362eac0755938` | `gatec-s4d-l47-0037` |
+| `gatec-s4d-hdd-0000` | `LOWRANK_DELTA` | hdd | 12 | 432 | 8 B | `0b14cf48e791d858` | `gatec-s4d-l47-0036` |
+
+- 基底台帳 `plans/l4d/gatec-s4d-l47.manifest` は **12 行銀行 43 枚**（`row_base 24064`）で層 47 の 512 行
+  （`24064..24575`）を覆う。1 枚 12 行にしたのは「1 差分 asset = 1 基底 bank の digest を名乗る」対応を 3 tag で
+  素に保つため（`delta.base_digest` は基底 bank の digest。差分が差分を足し込めない制約は
+  `bank_split.hpp:1914-1916`、delta plan の妥当性は `:2044-2046` / `:2103-2105`）。
+- 差分 5 枚が占める絶対行は `24496..24555`（60 行・互いに素なので `delta_conflict 0`）。
+- `plans/l4d/expected.json`（実 `.idx` から生成）: delta 60 行（lowrank 24 / chan 24 / plane 12 / meta 4）、
+  platter 12 行は route 拒否、fold 48 行（lowrank 12 / chan 24 / plane 12）+ `not_worth` 12、帰化 organ 48。
+
+### 16.6 Run 12a / 12b の判定（`--step4d`）
+
+| record | 期待 |
+| --- | --- |
+| `s4d_off_quiet` | Run 12a（`FNX_DELTA_FROM_CATALOG=0`）で `fnx: l4delta:` 印字 0 行 |
+| `l4d_anchors` | 基底 43 枚と差分 5 枚が同一 `row_base 24064`（`l4d_anchor_cmp` + `anchors` が両台帳 rc=0） |
+| `l4d_models` | 差分 5 asset の `.idx` がすべて台帳と同じ model を名乗る |
+| `s4d_fold_catalog` | Run 12b の `load` / `fold` / `naturalize` 印字を expected.json と 1 字段ずつ照合 |
+| `l4d_ledger_cmp` | 12a（hand 編集 `plans/l4d/fold_source_s4d.txt`）と 12b（棚）の swap / fold 会計 18 字段が完全一致 |
+| `nat_seat_verdict_4d` | 帰化 organ 48 席（`held + already + no_room == 48` かつ `refused 0`） |
+| 4a / 4b / 4c の全 record | 継続（4d は 4c までを内包したビルドで走る） |
+
+### 16.7 Gate A / B / ランナー（GPU 非接触）
+
+- **Gate A（C++）**: 45 本（新規 `engine/src/split/tools/l4_delta_catalog_test.cpp`）→ **44 pass**、fail は
+  `card_check_test`（GPU 要りの既知 1 本）・`build_diag_total=0`（`logs/tmp/s4i_gateA_cpp.txt`）。
+- **Gate A（Python）**: 9スイート 302 tests、`suites_failed=0`（`logs/tmp/s4i_gateA_py.txt`）。
+- **Gate B（新規カーネル 0）**: `build_rc=0`・警告 0・error 0。`cuobjdump --dump-resource-usage -arch sm_75` は
+  7,533 行 / 3,542 records で `logs/tmp/s3i_res.txt` と **差分 0 行（追加 0・変更 0・削除 0）**、ELF
+  `sm_75 34 / sm_120 35 / sm_120a 1` 不変。引擎 `40679928747b5a907046242ba4891679`、出荷
+  `7eb606540e4b51cf0e62c7dc9229582f` 不変（`logs/tmp/s4i_gateB.txt`）。
+- **desk tool**: `bank_split_step4d`（`tools/bank_split_main.cpp` を standalone g++ / 警告 0）MD5
+  `29c44e164a0305a718bdebb1c11f6182`。`anchors` の read-back は基底 **512 rows / 43 lines / 24064..24575**、
+  差分 **60 rows / 5 lines / 24496..24555**（payload は読まない / rc 0）。
+- **mock**: 68 関数を実呼び・判定向き 253 件すべて一致・RC=0。新規 fixture は `mock/run/4d/`
+  （`banks_ok` / `banks_unanchored` / `ledger_ok` / `ledger_unanchored` / `ledger_wrongmodel` + `.idx` 2 本）、
+  新規判定は `l4d_anchor_v_{ok,base_unanchored,delta_unanchored,other_base,anchors_rc,unreadable}` と
+  `l4d_models_v_{ok,wrong,unreadable}`（fixture → 事实抽出 → 判定 の 3 段を実コードでなぞる）。
+- **dry-run**: `--step4a` PASS 20 / `--step4b` PASS 20 / `--step4c` PASS 20 / `--step4d` PASS 28、
+  **WARN 0 / FAIL 0**（`logs/tmp/s4i_dry_step4*.log`）。`STAGE_MD5 = 40679928747b5a907046242ba4891679` 同期済。
+
+### 16.8 実機 Run 12a / 12b に期待する数値
+
+- 12a: `fnx: l4delta:` 印字 **0 行**、`fnx: l4cat: load:` は 4a と同じ 15 字段、挙動は 4c までと 1 バイト一致。
+- 12b: `l4delta: load: 5 60 24 24 12 60 4 0 0 12 0 0` / `l4delta: fold: 48 12 24 12 0 12 0 0 12` /
+  `l4delta: naturalize: 48 12 24 12 0 12 0`、`l4d_ledger_cmp` が 12a と 18 字段一致、`swap delta == folded`
+  （双方向）、定常 pass で `new 0`・`landing 0 MiB`・`travels < plain`、`Xid 0`・全バンク active・`8010 /health=200`。
+- 実行: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4d`

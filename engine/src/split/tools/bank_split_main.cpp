@@ -377,6 +377,11 @@ int do_anchors(const std::string& path) {
         if (!book::load_idx(idx, ix, e)) { ++unread; continue; }
         ++anchored;
         for (std::size_t r = 0; r < ix.rows.size(); ++r) {
+            // The basis row a difference index carries (delta_decode.hpp:61's floor) names no expert: the engine
+            // skips it when it fills its shelf (l4_catalog.hpp:420-423), so it claims no absolute row here either.
+            // Without this the tool reads four difference banks as four lines claiming row 1000000000 + the anchor,
+            // and a desk that just wrote a clean difference ledger is told its anchors do not stand.
+            if (book::delta_tag(ix.tag) && ix.rows[r].row_id >= fnx::delta::DELTA_META_ROW_ID0) continue;
             const long long g = a.row_base + ix.rows[r].row_id;
             ++claims[g];
             ++rows;

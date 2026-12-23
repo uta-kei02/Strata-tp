@@ -214,10 +214,16 @@ int l4_note(const char* at) {
             return -1;
         }
         L.say(at);
+        // Step 4d's line, and only with FNX_DELTA_FROM_CATALOG on: a run that reads seats says one line, a run that
+        // also read the difference shelf says two, and a run with the door shut says the first and nothing else.
+        L.say_delta(at);
         return 1;
     }
     const int moved = L.refresh(err);
-    if (moved != 0) L.say(at);   // moved, or moved and refused: either way the line names what changed
+    if (moved != 0) {
+        L.say(at);   // moved, or moved and refused: either way the line names what changed
+        L.say_delta(at);
+    }
     return moved;
 }
 
@@ -1988,12 +1994,31 @@ int nat_fold_src_note(NatState& st, const Model& m) {
     const std::string path = fnx::deltafold::src_path();
     std::vector<fnx::deltafold::SrcRow> want;
     std::string err;
-    if (!fnx::deltafold::load_src(path, NL, NEXP, want, err)) {
-        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s\n", err.c_str());
-        return 0;
+    // Step 4d: the catalog's difference shelf is the ledger, when the manifest holds one. The rows it yields go
+    // through the *same* note below -- the tag has to be a difference, the base bank has to hold that row at this
+    // model's width, and the base's own row table has to fold to the digest the difference was learned on -- so
+    // nothing about a catalog row is trusted further than a hand-written line is. With the shelf empty, or the door
+    // shut (the default), FNX_PF_DELTA_FOLD_SRC is read exactly as it has always been read.
+    bool from_catalog = false;
+    fnx::deltafold::CatalogCounts cc;
+    std::string src_label = path;
+    if (fnx::l4cat::delta_armed()) {
+        l4cat::Ledger& L = l4_state();
+        if (!L.opened()) l4_note("fold source");   // a front end that never reached the load hook still gets its ledger
+        if (L.opened() && fnx::deltafold::load_src_from_catalog(L, NL, NEXP, want, cc)) {
+            from_catalog = true;
+            src_label = std::string("the difference shelf of ") + fnx::l4cat::knob();
+        }
+    }
+    if (!from_catalog) {
+        if (!fnx::deltafold::load_src(path, NL, NEXP, want, err)) {
+            std::fprintf(stderr, "fnx: l2pf: foldsrc: %s\n", err.c_str());
+            return 0;
+        }
     }
     if (want.empty()) {
-        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s names no row: nothing streams in two pieces\n", path.c_str());
+        std::fprintf(stderr, "fnx: l2pf: foldsrc: %s names no row: nothing streams in two pieces\n",
+                     src_label.c_str());
         return 0;
     }
     // Sized before the first note, exactly as the graduation path does it: an entry written into a table nobody
@@ -2249,12 +2274,22 @@ int nat_fold_src_note(NatState& st, const Model& m) {
             }
         }
     }
+    // What the shelf itself handed over, said once and apart: the summary above counts rows that reached the fold's
+    // own checks, and these numbers are the ones that never got that far (no base to bind to, a platter, a payload
+    // that is not there, a difference priced no smaller than its row). Off, this line does not exist.
+    if (from_catalog)
+        std::fprintf(stderr,
+                     "fnx: l4delta: fold: %d streamed row(s) offered by the catalog shelf (%d low-rank, %d "
+                     "masked-channel, %d bit-plane); %d with no whole-row base to bind to, %d shut out by the archive "
+                     "gate, %d with their payload missing, %d with a tag this build cannot add back, %d priced no "
+                     "smaller than their whole row\n",
+                     cc.rows, cc.lowrank, cc.chan, cc.plane, cc.no_base, cc.route, cc.absent, cc.no_tag, cc.priced);
     std::fprintf(stderr,
                  "fnx: l2pf: foldsrc: %s: %d streamed row(s) noted as a base plus a difference, %d refused, %d "
                  "checked against the tier's own copies and %d with no copy at this boundary (rank cap %d, %zu MiB "
                  "of bases and vectors: %d carry coefficients, %d carry masked channels and %d carry bit"
                  " planes)\n",
-                 path.c_str(), noted, refused, checked, unchecked, fnx::deltafold::rank_cap(),
+                 src_label.c_str(), noted, refused, checked, unchecked, fnx::deltafold::rank_cap(),
                  (size_t) fnx::deltafold::mib_cap() >> 20, noted_lr, noted_ch, noted_pl);
     return noted;
 }
@@ -2322,18 +2357,42 @@ int Engine::naturalize_seats() {
     // ---- arm once: read the ledger, and refuse a delta organ before a seat moves rather than after a copy
     if (!st.armed) {
         st.armed = true;
-        const char* src = fnx::nat::src();
-        if (!src || !*src) {
-            std::fprintf(stderr, "fnx: naturalize: on with no FNX_L2_NATURALIZE_SRC, so no graduation has been "
-                                 "named and no seat is asked for\n");
-            st.done = true;
-            return 0;
-        }
         std::string err;
-        if (!fnx::nat::load_records(src, st.organs, err)) {
-            std::fprintf(stderr, "fnx: naturalize: %s\n", err.c_str());
-            st.done = true;
-            return 0;
+        // Step 4d: a graduation can be named by a manifest instead of by a text ledger. The difference shelf of
+        // FNX_L4_CATALOG already carries the organ, its row, the row's check value, the tag and the base it adds
+        // itself onto, so those organs come out of the catalog and into the same seat path -- the same
+        // FNX_L2_NAT_DELTA gate below, the same quota clamp, the same all-or-nothing per organ. An empty shelf, or
+        // the door shut (the default), leaves FNX_L2_NATURALIZE_SRC as the only way in, byte for byte.
+        std::string src = fnx::nat::src() ? std::string(fnx::nat::src()) : std::string();
+        bool from_catalog = false;
+        if (fnx::l4cat::delta_armed()) {
+            l4cat::Ledger& L = l4_state();
+            if (!L.opened()) l4_note("naturalize shelf");
+            fnx::nat::CatalogOrganCounts oc;
+            std::vector<fnx::nat::Organ> got;
+            if (L.opened() && fnx::nat::records_from_catalog(L, NL, NEXP, got, oc) && !got.empty()) {
+                st.organs = std::move(got);
+                from_catalog = true;
+                src = std::string("the difference shelf of ") + fnx::l4cat::knob();
+                std::fprintf(stderr,
+                             "fnx: l4delta: naturalize: %d organ(s) resolved off the catalog shelf (%d low-rank, %d "
+                             "masked-channel, %d bit-plane); %d with no base named, %d shut out by the archive gate, "
+                             "%d with their payload missing\n",
+                             oc.organs, oc.lowrank, oc.chan, oc.plane, oc.no_base, oc.route, oc.absent);
+            }
+        }
+        if (!from_catalog) {
+            if (src.empty()) {
+                std::fprintf(stderr, "fnx: naturalize: on with no FNX_L2_NATURALIZE_SRC, so no graduation has been "
+                                     "named and no seat is asked for\n");
+                st.done = true;
+                return 0;
+            }
+            if (!fnx::nat::load_records(src, st.organs, err)) {
+                std::fprintf(stderr, "fnx: naturalize: %s\n", err.c_str());
+                st.done = true;
+                return 0;
+            }
         }
         st.rows.resize(st.organs.size());
         st.verdict.assign(st.organs.size(), fnx::nat::OUT_NONE);
@@ -2369,12 +2428,12 @@ int Engine::naturalize_seats() {
         std::fprintf(stderr,
                      "fnx: naturalize: armed from %s: %zu organ(s), %d waiting on a Step 2 decoder, at most %d a "
                      "quiet boundary, %d seats in all\n",
-                     src, st.organs.size(), waiting, tick_rows, quota);
+                     src.c_str(), st.organs.size(), waiting, tick_rows, quota);
         if (waiting > 16)
             std::fprintf(stderr, "fnx: naturalize: the other %d delta organ(s) are refused the same way\n",
                          waiting - 16);
         if (st.organs.empty()) {
-            std::fprintf(stderr, "fnx: naturalize: %s names no organ: nothing to seat\n", src);
+            std::fprintf(stderr, "fnx: naturalize: %s names no organ: nothing to seat\n", src.c_str());
             st.done = true;
             return 0;
         }

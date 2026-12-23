@@ -635,7 +635,12 @@ inline bool original_asset(const std::string& path_knob, const std::string& tier
 // were somebody the router had never asked about.
 inline bool verify_ledger(const tier::Manifest& m, std::size_t* banks_out, std::size_t* rows_out, std::string& err) {
     if (!m.check(err)) return false;
-    std::vector<long long> ids;
+    // Step 4d: two shelves, two uniqueness rules. A whole-row bank and a difference bank written over the same row
+    // are one expert's weights and one expert's difference -- the same row number, and both are correct. What is
+    // still two seats for one expert is two *whole-row* banks that both claim it, and that is the case this check
+    // was written for. A difference is unique against differences (delta_decode.hpp:229 counts its rows apart for
+    // the same reason) and never against the bank underneath it.
+    std::vector<long long> ids, delta_ids;
     std::size_t banks = 0, rows = 0;
     for (std::size_t k = 0; k < m.assets.size(); ++k) {
         const tier::Asset& a = m.assets[k];
@@ -679,7 +684,16 @@ inline bool verify_ledger(const tier::Manifest& m, std::size_t* banks_out, std::
                   ": a re-cut bank keeps its name and changes its bytes";
             return false;
         }
-        for (std::size_t r = 0; r < idx.rows.size(); ++r) ids.push_back(idx.rows[r].row_id);
+        for (std::size_t r = 0; r < idx.rows.size(); ++r) {
+            // A difference carries one basis row of its own, above every row a model can name
+            // (delta_decode.hpp:61's floor). That row is a row of the *difference*, not of the model, and the engine
+            // skips it and counts it apart when it builds its shelf (l4_catalog.hpp:420-423) -- so five difference
+            // banks in one ledger naming the same basis number five times is five banks, not five claims on one
+            // expert. The shelf below therefore looks at model rows only, exactly as the engine's table does.
+            if (book::delta_tag(idx.tag) && idx.rows[r].row_id >= fnx::delta::DELTA_META_ROW_ID0) continue;
+            if (book::delta_tag(idx.tag)) delta_ids.push_back(idx.rows[r].row_id);
+            else ids.push_back(idx.rows[r].row_id);
+        }
         ++banks;
         rows += idx.rows.size();
     }
@@ -688,6 +702,14 @@ inline bool verify_ledger(const tier::Manifest& m, std::size_t* banks_out, std::
         if (ids[k] == ids[k - 1]) {
             err = m.model_id + " seats row " + std::to_string(ids[k]) + " in two banks at once: one expert, two seats, "
                   "and a lease that cannot say which one it filled";
+            return false;
+        }
+    }
+    std::sort(delta_ids.begin(), delta_ids.end());
+    for (std::size_t k = 1; k < delta_ids.size(); ++k) {
+        if (delta_ids[k] == delta_ids[k - 1]) {
+            err = m.model_id + " carries the difference for row " + std::to_string(delta_ids[k]) +
+                  " in two difference banks at once: the fold would not know which one to add";
             return false;
         }
     }
