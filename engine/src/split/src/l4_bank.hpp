@@ -217,6 +217,11 @@ struct State {
     std::vector<Wide> layers;            // one Wide per layer, `ok` false for a refused or undecided one
     std::vector<std::string> layer_why;  // and the sentence that refused it, said once
     std::vector<char> layer_asked;
+    // Step 4f: does this layer have a single row a cut bank can answer? 0 nobody has looked, 1 none of its rows is
+    // cut, 2 at least one is. Pure table lookups (l4_catalog.hpp:182's answer(), immutable once the ledger opened),
+    // so a pass can ask it before deciding whether to spread a layer's reads over threads, and pays nothing for a
+    // layer the banks do not cover at all -- which is 47 of this model's 48 layers today.
+    std::vector<unsigned char> layer_bank;
     std::vector<Ent> rows;               // NL x NEXP, absolute: what a decision remembered
     std::unique_ptr<std::atomic<unsigned char>[]> row_state;   // the same span: 0 never asked / 1 bank / 2 file
     std::atomic<bool> rows_ready{false}; // published with release once both tables above exist and are zeroed
@@ -395,6 +400,7 @@ inline bool layer_setup(int layer, const CardSlice* cards, int n, std::size_t ar
         s.layers.resize((size_t) layer + 1);
         s.layer_why.resize((size_t) layer + 1);
         s.layer_asked.resize((size_t) layer + 1, 0);
+        s.layer_bank.resize((size_t) layer + 1, 0);   // Step 4f: the bank note grows with the layer's other notes
     }
     s.layer_asked[(size_t) layer] = 1;
     s.layer_why[(size_t) layer].clear();
@@ -440,6 +446,7 @@ inline void note_layer(const Model& m, int layer) {
         s.layers.assign((std::size_t) NL, Wide{});
         s.layer_why.assign((std::size_t) NL, std::string());
         s.layer_asked.assign((std::size_t) NL, 0);
+        s.layer_bank.assign((std::size_t) NL, 0);
     }
     if (s.layer_asked[(size_t) layer]) return;
     s.layer_asked[(size_t) layer] = 1;
@@ -755,6 +762,75 @@ inline bool drain_row(int layer, long long expert) {
     return e && e->rd->cool_row(e->row_id);
 }
 
+// What one run of rows cost the page cache, in the two figures a Gate C can check: how many advise calls it took,
+// and how many rows and bytes those calls covered. The pair is the point -- a run that answers in one call per bank
+// file is the fix, and a run that answers in one call per row is the regression, and "the same rows, a twentieth of
+// the syscalls" is exactly the sentence a test and a log line can both agree on.
+struct RunAdvice {
+    int calls = 0;         // fadvise calls this run issued
+    long long rows = 0;    // rows of the run those spans cover
+    long long bytes = 0;   // ... and the payload bytes they name
+};
+
+// Step 4f: warm, or hand back, a run of consecutive rows as spans. Rows nobody has decided about are skipped exactly
+// as warm_row() and drain_row() skip them, so a first pass behaves as it always did and a later one gets the
+// read-ahead it has earned. A run never spans two files: rows of one bank are contiguous in it (the cut writes one
+// payload in row order), so consecutive rows extend the range, and a row that lands in the next bank closes one span
+// and opens another. A hole in the middle -- a row the ledger leaves to the model's own file -- closes the span too,
+// so an advise never names a byte this run has no claim on.
+//
+// Off, this returns before it looks at a table, like everything else here: no lease, no fd, no syscall.
+inline RunAdvice advise_run(int layer, long long first_expert, int n, bool warm) {
+    RunAdvice r;
+    if (!armed()) return r;
+    if (layer < 0 || layer >= NL || n <= 0) return r;
+    long long e = first_expert;
+    if (e < 0) { n += (int) e; e = 0; }
+    if (e + n > NEXP) n = (int) (NEXP - e);
+    if (n <= 0) return r;
+
+    book::Reader* cur = nullptr;
+    long long off = 0;
+    std::size_t len = 0;
+    auto flush = [&]() {
+        if (!cur) return;
+        if (warm) cur->warm_span((off_t) off, len);
+        else cur->cool_span((off_t) off, len);
+        ++r.calls;
+        cur = nullptr;
+        off = 0;
+        len = 0;
+    };
+    for (int k = 0; k < n; ++k) {
+        const detail::Ent* ent = published(layer, e + k);   // lock-free: the memo, and the lease it published
+        if (!ent) { flush(); continue; }
+        const book::Row* row = ent->rd->row_span(ent->row_id);
+        if (!row || row->bytes == 0) { flush(); continue; }
+        if (cur && ent->rd == cur && (unsigned long long) off + len == row->off_in_bank) {
+            len += row->bytes;
+            ++r.rows;
+            r.bytes += (long long) row->bytes;
+            continue;
+        }
+        flush();
+        cur = ent->rd;
+        off = (long long) row->off_in_bank;
+        len = row->bytes;
+        ++r.rows;
+        r.bytes += (long long) row->bytes;
+    }
+    flush();
+    return r;
+}
+
+inline RunAdvice warm_run(int layer, long long first_expert, int n) {
+    return advise_run(layer, first_expert, n, true);
+}
+
+inline RunAdvice cool_run(int layer, long long first_expert, int n) {
+    return advise_run(layer, first_expert, n, false);
+}
+
 // The cached answer for one row, asked without opening anything. True only when an earlier decision already said the
 // bank answers it; a row nobody has decided about answers false, which is exactly what a read-ahead wants. The burst
 // that warms the page cache for a row asks this first, because warming a row a bank is going to answer spends page
@@ -769,6 +845,44 @@ inline bool decided_bank(int layer, long long expert) {
 // a run that never opens this door never claims a row cold.
 inline bool pf_decided_bank(int layer, long long expert) {
     return pf_on() && memo_answers(layer, expert);
+}
+
+// Step 4f: does this layer have any row the ledger points at a present cut bank? A pass asks this before it decides
+// whether to spread a layer's bank reads over threads, because the answer for 47 of this model's 48 layers is "no",
+// and spawning readers for a layer whose rows all come out of the model's mapping is a cost with no byte behind it.
+//
+// It is a hint, not a promise: a bank the ledger points at can still be refused row by row for its width, its names
+// or its tier, and those refusals are counted where they always were. The only thing the note decides is whether
+// this pass spreads a layer's reads at all.
+//
+// The scan is 512 lookups in a table that does not change after the ledger opened, so it is done at most once per
+// layer and remembered next to the layer's other notes. It opens nothing, stats nothing and counts nothing: the
+// twelve columns stay the ledger of bytes that moved, exactly as answers() keeps them for a pricing walk. A ledger
+// that never opened, and a run that described no layers, answer "no" without looking.
+inline bool layer_has_banks(int layer) {
+    if (!armed()) return false;
+    if (layer < 0 || layer >= NL) return false;
+    detail::State& s = detail::st();
+    if (s.layer_bank.size() <= (size_t) layer) return false;   // nobody described this layer: nothing to say about it
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        const unsigned char noted = s.layer_bank[(size_t) layer];
+        if (noted) return noted == 2;
+    }
+    const l4cat::Ledger* Lp = detail::ledger_slot();
+    unsigned char note = 1;
+    if (Lp && Lp->opened()) {
+        for (long long x = 0; x < NEXP; ++x) {
+            const l4cat::Answer* a = Lp->answer((long long) layer * NEXP + x);
+            if (a && a->bank && a->present) {
+                note = 2;
+                break;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.layer_bank[(size_t) layer] = note;   // two threads may compute it: they compute the same byte
+    return note == 2;
 }
 
 // The question the demote's pricing asks before it drops a row: would a cut bank answer this row, so the row can go
@@ -836,9 +950,11 @@ inline void count_refusal(detail::State& s, bool fresh, unsigned char why) {
 // the buckets -- see the ledger block at the end of the body -- they move with rows, which is what every Gate C line
 // reads back. POSIX pread on a read-only fd is safe from any number of threads (bank128.hpp:1444 keeps no state
 // across a read), and a reader's row table is loaded at open and never written again.
-inline bool fill_into(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why,
-                      unsigned char route, bool gate) {
+inline bool fill_slices(int layer, long long expert, const int* cards, char* const* dsts,
+                        const std::size_t* needs, int n, std::string& why, unsigned char route, bool gate,
+                        bool row_unit) {
     if (!gate) return false;   // off: no table read, no bank opened, no scratch grown, no word said
+    if (n <= 0) return false;
     if (layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
     detail::State& s = detail::st();
     const long long g = (long long) layer * NEXP + expert;
@@ -848,24 +964,47 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
     detail::Slot* slot = nullptr;
     book::Reader* rd = nullptr;
     long long row_id = -1;
-    std::size_t row_bytes = 0, seat = 0;
+    std::size_t row_bytes = 0;
     Wide wd;
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        fresh = s.last_asked != g;   // the row's first ask: its second card follows right behind
-        s.last_asked = g;
+        // Who owns the row's one line in the ledger. A single-slice door keeps the rule it has always had: the row's
+        // first ask is the one whose predecessor was another row, remembered in last_asked, because the arena asks a
+        // row's two cards back to back from one thread. A row-unit door says so instead -- this call IS that row's
+        // ask, once, whatever another thread said in between. Step 4f needs the second rule: the prompt path now
+        // reads a window's rows on several threads, and a global "who was asked last" cannot tell two cards of one
+        // row from two cards of two rows when a third thread spoke between them. rows + gguf == streamed is a figure
+        // a Gate C reads back, so the count has to hold on the interleaving and not only on the tidy order.
+        fresh = row_unit || s.last_asked != g;
+        if (!row_unit) s.last_asked = g;
         // A caller that cannot name the card it is filling used to be answered with a bare false, and that silence is
         // what hid Step 4c's first shape: src/l2_pf.cu built its streamed pieces with `card` left at -1, so every ask
         // of run/20261223-160836's s4pon went back uncounted and the pass said "l4fill: prefill: 0 row(s) ... GGUF
         // answered 0" for 49,016 rows. The row does go to the model's mapping after this, so it belongs in the GGUF
         // column, and the width column names which of the two the caller lost. Off above, still nothing counted.
-        if (!dst || card < 0 || card >= NCARD) {
+        bool bad_dst = false;
+        bool bad_card = false;
+        int lost_card = -1;
+        for (int i = 0; i < n; ++i)
+            if (!dsts[i]) {
+                bad_dst = true;
+                break;
+            }
+        for (int i = 0; i < n; ++i)
+            if (cards[i] < 0 || cards[i] >= NCARD) {
+                bad_card = true;
+                lost_card = cards[i];
+                break;
+            }
+        if (bad_dst || bad_card) {
             if (fresh) {
                 ++s.c.gguf;
                 bump(s.c, WhyWidth);
             }
-            why = !dst ? "the ask had no destination to gather into"
-                       : "the ask named card " + std::to_string(card) + ", and this run has " + std::to_string(NCARD);
+            why = bad_dst
+                      ? "the ask had no destination to gather into"
+                      : ("the ask named card " + std::to_string(lost_card) + ", and this run has " +
+                         std::to_string(NCARD));
             return false;
         }
         std::string w;
@@ -876,10 +1015,11 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
             return false;
         }
         const Wide& seen = s.layers[(size_t) layer];
-        if (need < seen.seat[(size_t) card]) {
+        for (int i = 0; i < n; ++i) {
+            if (needs[i] >= seen.seat[(size_t) cards[i]]) continue;
             if (fresh) { ++s.c.gguf; bump(s.c, WhyWidth); }
-            why = "card " + std::to_string(card) + " was handed " + std::to_string(need) + " bytes for a slice of " +
-                  std::to_string(seen.seat[(size_t) card]);
+            why = "card " + std::to_string(cards[i]) + " was handed " + std::to_string(needs[i]) +
+                  " bytes for a slice of " + std::to_string(seen.seat[(size_t) cards[i]]);
             return false;
         }
         if (!e->rd) {
@@ -891,7 +1031,6 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
         rd = e->rd;
         row_id = e->row_id;
         row_bytes = wd.bytes;
-        seat = wd.seat[(size_t) card];
         slot = &s.slots[(size_t) (g % detail::SLOTS)];
     }
 
@@ -920,7 +1059,8 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
             slot->held = g;
             read_it = true;
         }
-        gather_into(wd, card, (const unsigned char*) slot->wide.data(), (unsigned char*) dst);
+        for (int i = 0; i < n; ++i)
+            gather_into(wd, cards[i], (const unsigned char*) slot->wide.data(), (unsigned char*) dsts[i]);
     }
 
     // ---- the ledger, back on the short lock: counters only, so a 15 ms read never holds up another thread's row.
@@ -936,10 +1076,28 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
         std::lock_guard<std::mutex> lk(s.mu);
         if (fresh) ++s.c.rows;
         if (read_it) s.c.pread_ms += spent;
-        s.c.slices += 1;
-        s.c.bytes += seat;
+        s.c.slices += n;
+        for (int i = 0; i < n; ++i) s.c.bytes += wd.seat[(size_t) cards[i]];
     }
     return true;
+}
+
+// The one-slice doors keep the shape they have always had: one card, and the row's first ask guessed from the row
+// that was asked before it. The arena's refill and every desk test come through here.
+inline bool fill_into(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why,
+                      unsigned char route, bool gate) {
+    return fill_slices(layer, expert, &card, &dst, &need, 1, why, route, gate, false);
+}
+
+// The prompt path's row door (Step 4f): the row a window is reading, asked once, with every card slice it owns. A
+// bank row is one pread, so the two -- or however many this run has -- gathers come out of the one read, and the
+// ledger sees one row for the one row the pass is filling. The row is answered by the bank whole or not at all: a
+// slice the caller mis-sized refuses the whole row, and every piece of it then takes the file road, which is the
+// only way `rows + gguf == streamed` can mean what it says when several threads are filling at once.
+inline bool fill_pf_row_slices(int layer, long long expert, const int* cards, char* const* dsts,
+                               const std::size_t* needs, int n, std::string& why) {
+    return fill_slices(layer, expert, cards, dsts, needs, n, why, (unsigned char) tier::RoutePrefillBatch, pf_on(),
+                       true);
 }
 
 // The arena's own road (Step 4b): a row demoted out of the arena comes back on the decode answer's route.
@@ -963,6 +1121,7 @@ inline void reset_for_test() {
     s.layers.clear();
     s.layer_why.clear();
     s.layer_asked.clear();
+    s.layer_bank.clear();
     s.rows.clear();
     s.row_state.reset();
     s.rows_ready.store(false, std::memory_order_release);

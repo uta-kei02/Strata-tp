@@ -1411,6 +1411,25 @@ public:
         return ::posix_fadvise(fd_, (off_t) r->off_in_bank, (off_t) r->bytes, POSIX_FADV_DONTNEED) == 0;
     }
 
+    // Step 4f: the same two asks over a span instead of over a row. A bank packs its rows back to back (the cut
+    // writes one payload in row order), so a run of consecutive rows is one contiguous range of one file and one
+    // fadvise, not one per row. That is not a micro-optimisation: run/20261223-210851's prefill prewarm spent 646 ms
+    // of fadvise over 512 rows -- 1.26 ms a row, the whole of its +4.5 s -- and the desk bench
+    // (logs/tmp/s4j_io_bench.txt) shows the read gain a per-row advise bought was about the same size as what it
+    // cost, so the only way the read-ahead pays is to stop being asked once per row. A caller names the range; this
+    // header keeps deciding which bytes a row actually is.
+    bool warm_span(off_t off, std::size_t n) const {
+        if (fd_ < 0 || n == 0) return false;
+        return ::posix_fadvise(fd_, off, (off_t) n, POSIX_FADV_WILLNEED) == 0;
+    }
+
+    // The span handed back. Same rule as cool_row(): clean pages of a read-only file, so the worst a hand-back can
+    // cost is a re-read, and a range that ends on a row boundary hands back exactly the bytes this run read.
+    bool cool_span(off_t off, std::size_t n) const {
+        if (fd_ < 0 || n == 0) return false;
+        return ::posix_fadvise(fd_, off, (off_t) n, POSIX_FADV_DONTNEED) == 0;
+    }
+
     // Should every row read out of this bank be checked against the value the index recorded for it? On by default,
     // and off is a decision the caller states: a caller that has just built the bank, or that wraps the read in an
     // outer check of its own, does not want a second pass over the bytes. A mismatch refuses the row and says which

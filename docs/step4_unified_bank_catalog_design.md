@@ -1387,3 +1387,146 @@ tier と同じ `book::Reader`（1 行 1 pread + 切り出し時に封印した C
   `MemAvailable` の実測で許容を確認する（設計 7 のメモリ規律の拡張なので、実測が許さなければ SLOTS を減らす）。
 - **要確認 3**: 2 回目 promote の `l4fill: promote: N row(s) … in 0 ms` を Gate C がどう読むか。
   mock では PASS を固定済み（`s4b_bank_rows_warm_0ms`）。
+
+## 18. Step 4f as-built（Prefill の窓を複数スレッドで読み、advise は run 単位 1 発）
+
+### 18.1 何を根治するのか（`run/20261223-210851` の WARN の内訳）
+
+- Run 11b（`FNX_ZERO_BOOT=1`）の Pass 2 で `prompt_ms` が `17,164 -> 27,127 ms`（**+9,962.7 ms**）。
+  §17 で切り分けた内訳は `prewarm +4,553 ms`（`7,161 -> 11,714 ms`）と `cut & copy +6,102 ms`
+  （`5,577 -> 11,679 ms`、うち `l4fill: prefill:` が `6,173 ms` ≒ **207 MiB/s**）。
+- `prewarm` 側は 4e の `warm_row()` が 1 行 1 発の `posix_fadvise(WILLNEED)` だったこと（desk では 512 行に
+  646 ms = **1.26 ms/行**、`logs/tmp/s4j_io_bench.txt`）と、`.bank128` 側へ読んだページが GGUF 側の
+  マッピングを押し出して `touch_row()` まで遅くなること。
+- `cut & copy` 側は `l4_bank.hpp` の read が 4e で 16 bucket・lock-free になったのに、**頼む側
+  （`l2_pf.cu` の充填ループ）が 1 行ずつしか聞いていなかった**こと。drive には常に 1 リクエストしか
+  届かず、cold の単一スレッド帯域（~200 MiB/s）で止まっていた。
+- pass ごとの `drain_row()`（`POSIX_FADV_DONTNEED`）も 1 行 1 発で、Pass 2/3 を cold に戻していた。
+
+### 18.2 as-built（変更した場所と、そこで決めた規則）
+
+1. `engine/src/split/src/bank128.hpp:1421` / `:1428` — `Reader::warm_span(off, n)` / `cool_span(off, n)`。
+   `posix_fadvise` の WILLNEED / DONTNEED を range 一発。`fd < 0` と `n == 0` では false を返して何もしない。
+2. `engine/src/split/src/l4_bank.hpp:769` `RunAdvice{calls, rows, bytes}`、`:783` `advise_run()`、
+   `:826` `warm_run()`、`:830` `cool_run()`。**解決済み（published memo）の行だけ**を、同一 Reader かつ
+   `off + len == 次の行の off` のあいだ span として伸ばす。穴（原本側へ残した行）・ファイル境界で flush するので、
+   advise はこの run が read する権利のある byte 以外を名乗らない。advise は 12 列の台帳を 1 文字も動かさない。
+3. `engine/src/split/src/l4_bank.hpp:224` `layer_bank`（0 未確認 / 1 行なし / 2 あり）と `:862`
+   `layer_has_banks()`。armed 時に `l4cat::Ledger::answer()` を 512 行なぞって 1 バイトへ記憶する。
+   open・stat・計上はゼロ。解決表は起動後不変なので、この答えも不変（48 層のうち 47 層は「行なし」）。
+4. `engine/src/split/src/l4_bank.hpp:953` `fill_slices()` — 本体の単位を **行**にした。`row_unit` が真の
+   call はそれ自体が「その行の唯一の ask」なので `last_asked`（`:978`）に手をつけない。単一 slice の door
+   （`fill_card` / `fill_pf_row`）は従来の「直前に別の行を聞いたか」判定をそのまま使う。
+   `:1097` `fill_pf_row_slices()` が Prefill 側の行 door（`RoutePrefillBatch`・`pf_on()` の二重門）。
+5. `engine/src/split/src/l2_pf.cu:2006` `for_each_streamed_row_run()` — streamed piece の列から連続行の run を
+   `(first, cnt)` で取り出す。**expert 単位**でグループ化し、`geo` の pointer 比較はしない（カードごとに ColdPool の
+   `RowGeo` が別物なので pointer では同じ行をまとめられない）。
+6. `engine/src/split/src/l2_pf.cu:2122-2125` — prewarm は `layer_has_banks(q)` が真の層だけ、run 単位で
+   `warm_run()`。`:2127` の fan_out は `.bank128` が答えると決まった行の `touch_row()` を呼ばない（`:2140`）。
+   GGUF 側の page cache を無駄に汚さないという 4c の方針はそのまま、先読みだけが bank 側へ移った。
+7. `engine/src/split/src/l2_pf.cu:2179-2323` — 充填窓。**1 窓 = scratch ring の 1 line**
+   （`win = ZB_SCRATCH_ROWS * NCARD` slice = このモデルで 8 行）。claim は行単位（`:2187-2245`）で、
+   行全体が line に乗らないならそこで窓を閉じる（`:2211`）。
+   **なぜ 1 line だけか**: `zb_room()` は「次の line を claim した瞬間」に前の line を閉じ、その line を読んだ
+   copy に対して `cudaEventRecord` する（`:2072`）。窓が 2 line 以上を先に claim すると、その record は
+   1 line 目の copy が発行される**前**に積まれ、次の窓の `cudaEventSynchronize()` は自分の copy をまたがないまま
+   走ってしまい、書き換え済みの line を copy が読む。claim を 1 line に張り付ければ record は必ず
+   「その line を読んだ copy を全部 issued した後」になるので、ring の約束は 1 ミリも動かない。
+8. `engine/src/split/src/l2_pf.cu:2246-2269` — 窓の `.bank128` 行を `fnx::seat::fan_out(ngroup,
+   cut_threads())` で `fill_pf_row_slices()`（行 1 発 pread + gather、bucket 16 分割で lock-free）。
+   fan-out は **行の prefix**（`whole_end`）に対してだけ走る。行の形が崩れた末尾は 1 piece ずつ claim して
+   従来の per-slice door に渡すので、`win_room` の並びと行の境界がズレることはない。
+9. `engine/src/split/src/l2_pf.cu:2270-2323` — copy は従来どおり単一スレッド・同一 piece 順・同一 stream
+   （`s.sc`）・同一 event。bank 行は claim 済みの line へ書き込まれた値を `cudaMemcpyAsync` するだけ。
+   `cudaMemcpyAsync` 失敗時にも `stop` を立てる（従来の break と同じ意味で、窓の外側は読まれない）。
+10. `engine/src/split/src/l2_pf.cu:2356-2359` — hand-back は run 単位 `cool_run()`。`FNX_ZB_DRAIN` の規律
+   （read した page は pass が使い終わったら返す）はそのまま、呼数だけが 1 行 1 発 → 1 run 1 発になった。
+
+### 18.3 4f で踏み直した穴（テストが先に気づいた 1 件）
+
+- `fill_slices()` を n 本ループにしたとき、bad card 判定を `int bad_card = -1` のまま `bad_card >= 0` で
+  見ていたため、**`card == -1` の unplaceable ask が素通りして `decide()` まで進む**形になった
+  （`engine/src/split/src/l4_bank.hpp:985-1008`）。4c の根治（`l2_pf.cu` が `card` を埋め忘れたとき
+  GGUF 列 + width 列へ 1 行計上し、文言に `card -1` を出す）が 4f で消えかける形で、既存の
+  `pf_piece_names_its_card` が即座に `!pf_decided_bank(...)` を FAIL として拾った。
+  判定を `bool bad_card` + `int lost_card` に変えて解決（文言は従来同型）。
+- 台帳の単位を row にしたことで、**2 回目以降の pass は拒否の文言を print しない**（`decide()` は
+  記憶した reason を列へ加算するだけで、`why` を埋めない。`l4_bank.hpp:600-607`）。テスト側は
+  文言を「その call が聞いた順」で読む設計に直し、列の会計（`rows + gguf == 見た行数`、
+  `reasons == gguf`）は 2 回目でも同じ数であることを別 check で固定した。
+
+### 18.4 CPU マイクロベンチ実測（GPU 非接触）
+
+`logs/tmp/s4f_io_bench.cpp`（実層 47 の 11 バンク / 512 行 / 1,300.00 MiB、`bank128.hpp` の Reader 実物、
+read_row = 1 発 pread + seal した check value、gather は半行 memcpy）。実測は `logs/tmp/s4f_io_bench.txt`。
+
+| 形 | 状態 | prewarm ms | read ms | MiB/s | fadvise 呼数 | 合計 ms | 合計 MiB/s |
+|---|---|---|---|---|---|---|---|
+| 4e 相当（1t / 先読みなし） | cold | 0.0 | 6,596.5 | 197.1 | 0 | 6,596.5 | 197.1 |
+| 4e 相当（1t / per-row prewarm） | cold | 662.2 | 7,072.8 | 183.8 | 512 | 7,734.9 | 168.1 |
+| 4f span prewarm（2t） | cold | 319.7 | 3,753.1 | 346.4 | 256 | 4,072.8 | 319.2 |
+| **4f span prewarm（4t）** | cold | 321.8 | 3,130.9 | **415.2** | 256 | **3,452.7** | **376.5** |
+| 4f span prewarm（8t） | cold | 322.7 | 3,144.8 | 413.4 | 256 | 3,467.5 | 374.9 |
+| 4f inline span（4t・advise は窓の内側） | cold | 0.0 | 3,441.5 | 377.7 | 256 | 3,441.5 | 377.7 |
+| 4e 相当（1t / 先読みなし） | warm | 0.0 | 3,145.8 | 413.3 | 0 | 3,145.8 | 413.3 |
+| **4f span prewarm（4t）** | warm | 0.5 | 854.9 | **1,520.7** | 256 | 855.4 | **1,519.7** |
+
+- 4e の cold 単一スレッド **197.1 MiB/s** は `run/20261223-210851` の 207 MiB/s と一致し、per-row prewarm の
+  **662 ms（1.29 ms/行）**は §15 の 646 ms（1.26 ms/行）と一致する。
+- 4f（4t）で cold は **376.5 MiB/s（2.24x）**、warm は **1,519.7 MiB/s（3.7x）**。cold の利得は 2t で大半に
+  達し（346 MiB/s）、4t 以降は drive 側で頭打ち（8t でも 413 MiB/s）なので、エンジンの窓（8 行）で十分。
+- **`posix_fadvise` のコストは advise した byte 数ではなく呼数に比例する**（span でも 1 呼 1.26 ms で、
+  span を 64 行へ広げても 1 呼のコストは変わらなかった）。エンジンは `warm_run()` を層あたり 1 run で
+  呼ぶので実機では **11 呼 ≒ 14 ms**（bench の 256 呼はスレッドごとに窓を切った上の上限値）。
+  prewarm の +4,553 ms は「advise 自体 0.7 s + GGUF 側の page cache 押し出し」の和なので、
+  押し出し側の実残りは実機で測る（§18.6 要確認）。
+- hand-back: 行単位 512 呼で 82.0 ms → run 単位（bench では 256 呼）で 0.0 ms。エンジンでは 11 呼 ≒ 1 ms 未満。
+- `no_entry` の高速判定: 24,576 行の解決表を 8 スレッドで読んでも **0.7 ns/行**（lock を張る形は 0.9 ns/行）。
+  `layer_has_banks()` は 1 層 1 バイトの記憶なので、窓の判定コストは 1 層 1 回だけ。
+
+### 18.5 Gate A / Gate B / ランナー（GPU 非接触）
+
+- **Gate A（C++）**: `logs/tmp/s4f_cpp.sh` → `cpp_tests=45 pass=44 fail=1 build_diag_total=0`。
+  fail は `card_check_test`（GPU 要り・既知）のみ。`l4_bank_fill_test` は 21 シナリオ全 ok。
+  新規 4 シナリオ（`engine/src/split/tools/l4_bank_fill_test.cpp`）:
+  - `advise_runs`（`:1792`）— run が **1 呼**になる／穴とファイル境界で span が閉じる／platter（L5）行には
+    warm も cool も 1 呼も出ない／advise を 64 回繰り返しても 12 列が 1 つも動かない。
+  - `row_slices_one_ask`（`:1888`）— 4 スレッド × 6 行（bank 4・原本 1・platter 1）で rows/slice/列の会計が
+    1 つも崩れない（`rows + gguf == 6`、`reasons == gguf`）／1 スレッドで読み直した数と完全一致／
+    拒否の文言は piece 順の最初の 1 行に載る。
+  - `row_slices_one_door`（`:2065`）— `FNX_L4_BANK_FILL=0` + `FNX_L4_PF_BANK=1` でも行 door は走り（1 行
+    2 slice）、arena 側の door は 1 文字も書かない。
+  - `row_slices_off`（`:2110`）— 両扉 OFF では解決表を積んでも `layer_has_banks` / `warm_run` / `cool_run` /
+    `fill_pf_row_slices` が全部 0 で、fd も列も scratch も動かない。
+- **Gate A（python）**: `logs/tmp/s4f_py.sh` → 9 suite / 302 tests / **suites_failed=0**（`python_failed_lines=0`）。
+- **Gate B**: `logs/tmp/s4f_gateB.sh` → `build_rc=0`・警告 0（`new_only_warn=0`）・
+  `cuobjdump --dump-resource-usage -arch sm_75` は基準 `logs/tmp/s3i_res.txt` と **差分 0 行**
+  （`res_lines=7533`、`sym_records_base=3542 == sym_records_new=3542`、変更・削除 0、追加 0）、
+  ELF は `sm_75 34 / sm_120 35 / sm_120a 1` 不変。新規カーネル 0。再コンパイルされた翻訳単位は
+  `l2_pf.cu` / `l2_banks.cu` / `l2_offload.cu` / `engine.cu`（`logs/tmp/s4f_build.log`）。
+- **新ビルド MD5**: `73532cf91649399dc1872e2f4c769553`（`build_sm75/src/split/strata-split-2`）。
+  `run_gatec_step1.sh` の `STAGE_MD5` 4 箇所（4a/4b/4c/4d）を同値へ同期。出荷バイナリ
+  `engine/strata-split-2-sm75` は `7eb606540e4b51cf0e62c7dc9229582f` のまま（非接触）。
+- **ランナー**: `bash -n` RC=0、`--step4a` / `--step4b` / `--step4c` の `--dry-run` が **PASS 20 / WARN 0 /
+  FAIL 0**、`--step4d` が **PASS 28 / WARN 0 / FAIL 0**（`logs/tmp/s4f_dry_step4*.log`）。
+- **mock（`mock/mock_check.sh`）**: **RC=0 / 68 関数実呼び / 判定向き 261 件すべて一致**。
+  4f は `l4fill:` の印字形を変えていないので new mock 関数は不要（回帰は Gate A の `row_slices_one_ask`
+  と、既存 `s4c_pf_account` の 1 対 1 突合で固定される）。
+
+### 18.6 実機で確認すること（次ターン）と要確認
+
+- 実行: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4d`（4a + 4b + 4c + 4d の通し。Run 11b の
+  `FNX_ZERO_BOOT=1` が 4f の窓を読む）。
+- 期待: Run 11b の `cut & copy` が **OFF 側と同等以下**（desk 比で cold 197 → 415 MiB/s なので
+  `l4fill: prefill:` の `pread_ms` 半分以下）、`prewarm` の +4.5 s が解消、会計
+  `rows + gguf == streamed`（`1,016 + 47,872 = 48,888` の同型）と `reasons == gguf` はそのまま、
+  `VmSwap` は 4e の実測（`5.39 -> 2.44 GiB`）より悪化しない、`Xid 0`・全バンク active・`8010 /health=200`。
+- **要確認 1**: run 単位 span の `WILLNEED` が実機で Positive か。desk では cold の read 自体が
+  2t で 346 MiB/s まで上がるので、advise の寄与は小さい（4f の read 並列度が主因）。advise が邪魔なら
+  prewarm の bank span 先読みだけを切る（`layer_has_banks` の枝 1 本で切れる形にしてある）。
+- **要確認 2**: GGUF 側の page cache と `.bank128` の押し出し競合（+4,553 ms の残り半分と仮定した分）。
+  実機で `prewarm` 実時間が OFF 側より大きくなるなら、`FNX_ZB_DRAIN` の `DONTNEED` 粒度
+  （pass 末 → run 末）と bank 側の `cool_run` のタイミングを 4g で決める。
+- **要確認 3**: 窓 8 行（`ZB_SCRATCH_ROWS`）での queue depth。desk は 4t で頭打ちなので、実機でも
+  `pread_ms` が OFF 比 2x 未満しか縮まないなら窓ではなく **pass 跨ぎの先読み**（次 pass の run を
+  現 pass の末尾で advise する）が次の手。そのとき ring は 1 line 規則のまま、claim だけ超前へ出す。
