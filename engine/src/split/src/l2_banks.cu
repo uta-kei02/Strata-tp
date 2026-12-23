@@ -1164,6 +1164,14 @@ struct Burst {
     // FNX_L4_BANK_FILL (Step 4b): rows already decided to answer out of a cut bank, whose GGUF span this read-ahead
     // therefore leaves cold. Off, the count stays 0 and not one line about a burst changes.
     int bank_rows = 0;
+    // FNX_L4_BANK_FILL (Step 4e): of those rows, the ones whose bank span this read-ahead asked the drive for, and
+    // the ones the hand-back gave back. A bank row is one contiguous span (bank128.hpp:1398), so the request is one
+    // fadvise and the row arrives before the copy that wants it -- which is the whole point, because a burst that
+    // leaves its bank rows cold hands the drive one request at a time and pays 160-185 MiB/s for the privilege
+    // (run/20261223-200751: 254 MiB of bank rows in 1,561 ms).
+    std::vector<int> bank_ask;
+    int bank_warms = 0, bank_handed = 0;
+    unsigned long long bank_handed_bytes = 0;
     unsigned long long bytes = 0;
     int threads = 0;
     double ms = 0.0;
@@ -1216,7 +1224,17 @@ Burst burst_warm(const std::vector<const Victim*>& rows, size_t max_rows, unsign
             // bank file, and a read-ahead between two tokens is not the place to be the first to ask.
             const int l = (int) ((size_t) plan[k] / (size_t) NEXP);
             const int eid = (int) ((size_t) plan[k] % (size_t) NEXP);
-            if (fnx::l4bank::decided_bank(l, eid)) { ++b.bank_rows; continue; }
+            if (fnx::l4bank::decided_bank(l, eid)) {
+                ++b.bank_rows;
+                // Step 4e: leaving the row out of the read-ahead was right about the GGUF and wrong about the row.
+                // The bytes still arrive cold, and they arrive one at a time -- refill_card() asks the bank for them
+                // when the copy is already waiting. Ask for the bank's own span here instead (one fadvise, no lock,
+                // no open: src/l4_bank.hpp's warm_row reads the memo and the lease the decision published), so the
+                // promote's 100 bank rows go out to the drive together instead of trickling.
+                b.bank_ask.push_back(plan[k]);
+                if (fnx::l4bank::warm_row(l, eid)) ++b.bank_warms;
+                continue;
+            }
             want.push_back(plan[k]);
             b.bytes += e.bytes;
         }
@@ -1328,9 +1346,29 @@ void burst_note(const char* who, const Burst& b) {
 // its first byte lives in is cut short by Model::zb_drain_spans(), which costs its tail a re-read at worst and is
 // tried again by the next burst.
 void burst_handback(const Model& m, Burst& b, const char* who) {
-    if (b.touched.empty() || b.handed_runs) return;
+    if ((b.touched.empty() && b.bank_ask.empty()) || b.handed_runs) return;
     long long why = 0;
     if (!m.zb_drain_wanted(nullptr, &why)) return;   // the host has room: the pages earn their keep as cache
+    // Step 4e: the rows this burst warmed out of a cut bank rather than out of the model's mapping. The same rule,
+    // asked the same question -- a bank row is read once and then lives on the card, so its pages buy the tier
+    // nothing while the kernel evicts the engine's own tables to make room for them. One span per row, no coalescing
+    // (the rows a burst names are scattered across nine bank files), and always clean pages of a read-only file.
+    if (!b.bank_ask.empty()) {
+        unsigned long long handed = 0;
+        for (int i : b.bank_ask) {
+            const int l = (int) ((size_t) i / (size_t) NEXP);
+            const int eid = (int) ((size_t) i % (size_t) NEXP);
+            if (!fnx::l4bank::drain_row(l, eid)) continue;
+            ++b.bank_handed;
+            handed += 2621440ULL;   // a row of the model's widest layer, an upper bound on what the span can be
+        }
+        b.bank_handed_bytes = handed;
+        if (b.bank_handed)
+            std::fprintf(stderr, "fnx: l2: %s burst hand-back: %d bank row(s) of at most %.2f GiB handed back while "
+                                 "the host is short (FNX_ZB_DRAIN_FLOOR_MIB)\n", who, b.bank_handed,
+                         (double) handed / (double) (1024.0 * 1024.0 * 1024.0));
+    }
+    if (b.touched.empty()) { b.handed_runs = b.bank_handed; return; }
     const size_t n = expert_fill::coalesce_spans(b.touched.data(), b.touched.size());
     if (!n) return;
     m.zb_drain_spans(b.touched.data(), (int) n);

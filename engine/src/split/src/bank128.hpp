@@ -1386,6 +1386,31 @@ public:
     const std::string& path() const { return path_; }
     const Idx& index() const { return idx_; }
 
+    // The row's span in this bank, for a caller that wants to ask the drive for it before it needs it. nullptr for a
+    // row the index does not answer.
+    const Row* row_span(long long row_id) const { return row_at(idx_, row_id); }
+
+    // Step 4e: ask the kernel for the pages a row lives on and come straight back. A row here is one contiguous span,
+    // so a read-ahead issued a row or two ahead is what turns one thread's serial walk into the drive's own queue
+    // depth -- run/20261223-200751 restored 254 MiB of bank rows cold at 160 MiB/s because every read-ahead in the
+    // tier skipped exactly the rows a bank was going to answer. A read-ahead nobody answered costs a re-read and
+    // never a wrong byte, which is what makes it safe to issue from a burst before the copy that wants it.
+    bool warm_row(long long row_id) const {
+        const Row* r = row_at(idx_, row_id);
+        if (!r || fd_ < 0) return false;
+        return ::posix_fadvise(fd_, (off_t) r->off_in_bank, (off_t) r->bytes, POSIX_FADV_WILLNEED) == 0;
+    }
+
+    // The same span handed back once it has been used. A bank row is read once and then lives on the card, so the
+    // pages behind it buy the tier nothing while the kernel evicts the engine's own tables to make room for them --
+    // the argument src/zero_boot.hpp:424-445 makes for the model's own mapping, applied to the bytes this header
+    // reads. Only ever clean pages of a read-only file, so handing one back costs a re-read at worst.
+    bool cool_row(long long row_id) const {
+        const Row* r = row_at(idx_, row_id);
+        if (!r || fd_ < 0) return false;
+        return ::posix_fadvise(fd_, (off_t) r->off_in_bank, (off_t) r->bytes, POSIX_FADV_DONTNEED) == 0;
+    }
+
     // Should every row read out of this bank be checked against the value the index recorded for it? On by default,
     // and off is a decision the caller states: a caller that has just built the bank, or that wraps the read in an
     // outer check of its own, does not want a second pass over the bytes. A mismatch refuses the row and says which

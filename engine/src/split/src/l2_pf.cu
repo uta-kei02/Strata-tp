@@ -2085,11 +2085,20 @@ static bool fill_slot(int q) {
             fnx::seat::fan_out((int) s.pieces[(size_t) q].size(), fnx::seat::cut_threads(), [&](int a, int b) {
                 for (int i = a; i < b; ++i) {
                     const Piece& pc = s.pieces[(size_t) q][(size_t) i];
-                    // Step 4c: a row a bank has already promised to answer is warmed for nothing, because the pages
-                    // this brings in are the same RAM the model's own tables live in. The promise counts only once an
+                    // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
+                    // mapping, because the pages this brings in are the same RAM the model's own tables live in and
+                    // nobody re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's
+                    // own span this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows
+                    // at 185 MiB/s because the rows it skipped arrived cold and one at a time, and the drive never
+                    // saw a second request while the first was still in. warm_row() is one fadvise over one
+                    // contiguous span, off every lock, so eight of these run together. The promise counts only once an
                     // ask has made it, so a first pass warms every row exactly as it did before this line existed.
-                    if (pc.geo && !fnx::l4bank::pf_decided_bank(q, pc.expert))
-                        (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
+                    if (!pc.geo) continue;
+                    if (fnx::l4bank::pf_decided_bank(q, pc.expert)) {
+                        (void) fnx::l4bank::warm_row(q, pc.expert);
+                        continue;
+                    }
+                    (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
                 }
             });
         fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
@@ -2149,6 +2158,15 @@ static bool fill_slot(int q) {
                 s.mp->zb_drain_spans(sp, 3);
             k = z;
         }
+    }
+    // FNX_ZB_DRAIN, again for the bytes this header added: the pages a bank row left behind. The streamed slot's rows
+    // are read once and then live on the tier, exactly as the model's own mapping's are, so the same question answers
+    // for both (Model::zb_drain_wanted) and the same worst case applies -- clean pages of a read-only file, a re-read
+    // at worst. Asked per row rather than per run because a bank's rows are scattered over nine files, and off unless
+    // FNX_L4_PF_BANK is open, so a run that never read a bank never advises one away.
+    if (geo_bytes && s.mp && fnx::l4bank::pf_on() && s.mp->zb_drain_wanted()) {
+        for (const Piece& pc : s.pieces[(size_t) q])
+            if (pc.geo) (void) fnx::l4bank::drain_row(q, pc.expert);
     }
     // and the fill has to be over before the layer's GEMM reads the slot. Bailing here is safe the same way a short
     // fill is - run_card(q) is read when the layer's chunk runs, which is later, so the cards take the whole layer back.

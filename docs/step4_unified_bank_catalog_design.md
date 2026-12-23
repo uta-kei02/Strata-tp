@@ -1235,3 +1235,155 @@ restore の実行数は OFF/ON で同じ（2,934 行）ので、比較は同一�
   `l4delta: naturalize: 48 12 24 12 0 12 0`、`l4d_ledger_cmp` が 12a と 18 字段一致、`swap delta == folded`
   （双方向）、定常 pass で `new 0`・`landing 0 MiB`・`travels < plain`、`Xid 0`・全バンク active・`8010 /health=200`。
 - 実行: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4d`
+
+## 17. Step 4e as-built（`.bank128` の read を lock の外へ — drive の queue depth を戻す）
+
+Step 4a〜4d で「bank が答える行」は機能として完全に通った。通ったが、**遅かった**。Step 4e は
+new ノブを 1 つも増やさず、`l4_bank.hpp` の read 経路を 3 分割して、drive にもう 1 本以上のリクエスト
+を同時に見せるターン。新規カーネル 0・新規 pinned 0・新規 stream / event 0・CUDA Graph 非接触。
+
+### 17.1 Step 4d 実測 `run/20261223-200751` の確定値（`--step4d`）
+
+- Gate C 判定: **PASS 106 / WARN 17 / FAIL 0**。4a / 4b / 4c も継続で全 PASS。
+- 4c の Prefill 会計: `l4fill: prefill:` の **1,016 行 + GGUF 47,872 = 48,888**（pass 側の streamed 数と 1 対 1 で完全一致）。
+- 4b の promote: **100 行 / 200 slice / 253.91 MiB / 8 枚**、硬い拒否 0。
+- 4d: `fnx: l4delta:` が 3 門（`load:` 12 字段 / `fold:` 9 字段 / `naturalize:` 7 字段）で期待字段完全一致。
+  手編集 `graduates_delta.txt` / `fold_source_step3b.txt` と **18 字段一致**、帰化は `15/33/0/0` 一致。
+  定常 pass `travels 21,188 < plain 21,242 MiB`、3 カーネル実発火 + `not_worth 7`、L5 delta 12 行拒否、
+  `prompt_ms 1,671.6 → 1,625.4 ms`。
+- 保護: `48/48 active`・`Xid 0`・`8010 /health=200`・出荷バイナリ `7eb606540e4b51cf0e62c7dc9229582f` 無傷。
+
+### 17.2 4b `promote` 残差（OFF → ON の +3.6 s）の正体
+
+5 回の実機 Run すべてで、全 48 枚 demote からの `promote(mode=restore)` は ON が遅い（同一マシン・同一資産）。
+
+| Run (`logs/tmp/gatec_step1/run/`) | OFF `promote` | ON `promote` | 差 |
+| --- | --- | --- | --- |
+| `20261223-134504` | 14,767 ms | 16,166 ms | +1,399 ms |
+| `20261223-151018` | 15,747 ms | 16,297 ms | +550 ms |
+| `20261223-160836` | 15,931 ms | 17,056 ms | +1,125 ms |
+| `20261223-171244` | 13,057 ms | 18,154 ms | +5,097 ms |
+| `20261223-200751` | 13,454 ms | 17,056 ms | **+3,602 ms** |
+
+`20261223-200751` の内訳（`s4bon/launcher.log:82` と `s4bon/strata-tp.log:158,162`）:
+
+- bank 台帳が実際に計上した pread: `refill/promote` の 22 ms（1 行）+ `promote:` の 1,561 ms（100 行 /
+  253.91 MiB / 8 枚）= **1,583 ms**。
+- 残り **2,019 ms は GGUF 側の遅化**。OFF 側の GGUF 7,614 MiB/13,454 ms = 566 MiB/s に対して、
+  ON 側は GGUF 7,358 MiB/15,473 ms = **476 MiB/s（-16%）**。
+
+一次ソースで特定できた原因は 4 つ、全部 `l4_bank.hpp` と read-ahead の 2 門にある。
+
+1. **pread が全部 1 本の mutex の中**（Step 4e 前の `src/l4_bank.hpp:736` の `std::lock_guard`）。
+   `decide()` → `book::Reader::read_row()`（`src/bank128.hpp:1425`、pread は `:1467`、CRC は `:1481`）→
+   `gather_into()` までを全部ロック下で実行していた。bank I/O が全スレッド直列で、drive には常に 1 リクエスト。
+2. **scratch が process で 1 本**（旧 `State::wide` / `State::held`）。行 1 本ぶんしか持てないから、
+   2 行を同時に読むこと自体ができない。
+3. **`memo_answers()` が同じ mutex を取っていた**（旧 `src/l4_bank.hpp:714-721`）。
+   prewarm の fan_out（`src/l2_pf.cu:2085-2091`）と burst（`src/l2_banks.cu:1219`）は 8 本で走るが、
+   判定 1 回ごとに refill の pread を待って直列化していた。
+4. **read-ahead が bank 行を丸ごと skip**（`src/l2_banks.cu:1219` の `continue`）。
+   Step 4c で「GGUF のページを無駄に温めない」ために入れたスキップで、bank 側の span を誰も要求しなかった。
+   つまり bank 行は **cold + 単一スレッド直列**で届く。実測 cold 単直列は 202.7 MiB/s（§17.4）、
+   エンジン実測の 163〜185 MiB/s（`:162` の 1,561 ms / 253.91 MiB、および §15 の 185 MiB/s）と同じ形。
+
+`open` / `fstat` / 拒否 3,022 行の `why` 文字列は残差の説明にならない（§17.4 で実測: bank open は
+11 枚で 14.8 ms、memo lookup は mutex を握ったままでも 0.7 ns/row）。**差は I/O の直列そのもの**だった。
+
+### 17.3 Step 4e の実装（変更したのは 3 ファイル＋テスト 1 本）
+
+| 場所 | 変更 |
+| --- | --- |
+| `src/bank128.hpp:1389-1412` | `Reader::row_span()` / `warm_row()`（`POSIX_FADV_WILLNEED`）/ `cool_row()`（`POSIX_FADV_DONTNEED`）。行は 1 本の連続 span なので advise は 1 発。`read_row_raw()` は const + `::pread(fd_, …, off)` でスレッドセーフ（`:1444-1489`）。 |
+| `src/l4_bank.hpp:205-215` | `detail::SLOTS = 16` と `Slot { mutex, wide, held }`。16 行ぶんの scratch（1 行 × 16、heap、page-lock しない・mlock しない）。同一行の 2 cards は同じ bucket → 1 pread のまま、別行は同時に読める。 |
+| `src/l4_bank.hpp:216-274` | `State` の memo を **payload（`Ent`）と state（`std::atomic<unsigned char>[24,576]`）へ分離**。`ensure_rows()` は `arm()` が 1 回だけ確保。`detail::memo()` は acquire load のみ（lock 無し）。 |
+| `src/l4_bank.hpp:587-721` | `decide()` は refuse 時に `e.why` を先に書き、state を `store(2, release)`。答えられる行は `rd` / `row_id` / `bytes` を書いた **最後に `store(1, release)`**。以後その行の payload は書かれないので、acquire した reader は lock 無しで読める。`Ent.reader`（index）は `Ent.rd`（lease の pointer）に置換。 |
+| `src/l4_bank.hpp:806-950` | `fill_into()` を 3 段分割:（1）短い lock で `fresh` 判定・`decide()`・読むために必要な 6 つの値だけコピー、（2）**lock の外**で bucket 内 `read_row` + `gather_into`、（3）短い lock でカウンタ加算。 |
+| `src/l4_bank.hpp:730-757` | `warm_row()` / `drain_row()` を公開。`published()`（acquire のみ）で lease を取り、fadvise は lock の外。`armed()` で無い者は最初の 1 行で return。 |
+| `src/l2_pf.cu:2091-2100` | prewarm の fan_out 内で、bank 確定行は GGUF の `touch_row()` の代わりに **bank の span を `warm_row()`**（同じ 8 本並列の中）。 |
+| `src/l2_pf.cu:2163-2171` | `FNX_ZB_DRAIN` が「足りない」と答えた時だけ、この pass が読んだ **bank 行のページを `drain_row()` で返す**（`Model::zb_drain_wanted` の同じ門。`FNX_L4_PF_BANK` が閉じていると 1 行も advise しない）。 |
+| `src/l2_banks.cu:1228-1237` | burst は bank 確定行を read-ahead から落とすのではなく **bank 側へ先読み**（`warm_row`）し、`Burst::bank_ask` / `bank_warms` に数える。 |
+| `src/l2_banks.cu:1348-1370` | `burst_handback()` は GGUF span の hand-back と同じ判定で **bank ページも返す**。返した時は 1 行だけ印字（`fnx: l2: %s burst hand-back: %d bank row(s) …`）。 |
+
+**会計の据え置き（重要）**: `rows` は「scratch line がその行を忘れた時」ではなく **`fresh`（その行の最初の ask）**
+に 1 加算するようになった。bucket 状態と独立に `rows + 理由列 == この call が見た行数` が保たれ、
+2 回目に同じ行を戻す promote では `pread_ms` が 0 ms になる（= drive はその行を再び読まない）。
+`slices` / `bytes` は ask の回数どおり。Gate C が読む 14 字段（`say_fields()`）は一切変えていない。
+
+**既定 OFF 契約**: `FNX_L4_BANK_FILL=0` / `FNX_L4_PF_BANK=0` / `FNX_DELTA_FROM_CATALOG=0` の任一でも
+`armed()` が false なので、`fill_into()` は 2 行目で return、`warm_row()` / `drain_row()` も table を読まず、
+`ensure_rows()` も呼ばれない（`arm()` は `armed()` の時だけ通す）。確保 0・open 0・印字 0・fadvise 0。
+新規 pinned 0・mlock 増 0・`cudaStreamCreate` 0・新規 event 0・CUDA Graph 非接触・L5（hdd）絶対拒否・
+CRC 検証（`src/bank128.hpp:1479-1487`）維持。
+
+### 17.4 CPU マイクロベンチ実測（`logs/tmp/s4j_io_bench.txt`、GPU 非接触）
+
+実資産 `logs/tmp/gatec_step1/l4/gatec-l47-0000..0010.bank128`（**11 枚 / 512 行 / 1,300.00 MiB**）を、
+tier と同じ `book::Reader`（1 行 1 pread + 切り出し時に封印した CRC）で読んだ数値。
+
+| shape | threads | 状態 | MiB/s（read 部） | total MiB/s |
+| --- | --- | --- | --- | --- |
+| serial（4d と同じ形・read-ahead 無し） | 1 | cold | **202.7** | 202.7 |
+| mutexed（1 本の mutex で read+gather を直列化＝4d の形） | 8 | warm | **415.3** | 415.3 |
+| parallel（Step 4e） | 1 | warm | 416.6 | 416.6 |
+| parallel | 2 | warm | 812.5 | 812.5 |
+| parallel | 4 | warm | 1,578.8 | 1,578.8 |
+| parallel | 8 | warm | **2,643.3** | 2,643.3 |
+| parallel | 4 | cold | 373.8 | 373.8 |
+| parallel + `WILLNEED`（burst 相当の先読み） | 4 | cold | 456.8 | 372.2（advise 646 ms / 512 本） |
+| parallel + `WILLNEED` | 8 | cold | 434.7 | 357.4（advise 646 ms / 512 本） |
+
+- **mutex の代価**: warm で 8 本にすると 4d の形は 415 MiB/s で止まり、1 本（416 MiB/s）と同一。
+  Step 4e の 8 本は 2,643 MiB/s（**6.4 倍**）。cold でも 1 本 202.7 → 4 本 373.8 MiB/s（1.84 倍）。
+- **bank open は残差の説明にならない**: 11 枚で 14.8 ms（1.34 ms/枚）。`fstat` も `.idx` read も入ってこの程度。
+- **memo lookup**: 24,576 行 walk を 8 本で 400 回。atomic load **0.1 ns/row**（walk 2.4 µs）に対し、
+  mutex を握ったまま **0.7 ns/row**（walk 17.2 µs）。CPU 原価そのものは小さく、 mutex の害は
+  握っている間に pread を直列にすること（上の 415 MiB/s）で出る。
+- **per-row `WILLNEED` は万能でない**: read 部は 373.8 → 456.8 MiB/s（+22%）だが、advise 自体が
+  1.26 ms/row（512 本で 646 ms）かかり、全面 sweep では total はほぼ中立（3,492 vs 3,478 ms）。
+  得るものは「fetch が copy の critical path から外れる」こと（H2D と重なる。このベンチには H2D が無い）と、
+  burst のように **散らばった plan** を先に名前を-known 順に読む場合の効果。実機で逆転が出ない場合は
+  advise 粒度（行おき → span まとめ）を 4f で検討する。
+- `DONTNEED` は `FNX_ZB_DRAIN` の門（`Model::zb_drain_wanted()`）が「足りない」と言った時だけ。
+  read-only ファイルの clean page なので、返しても worst case は re-read で失われる byte は無い。
+
+### 17.5 Gate A / Gate B / ランナー
+
+- **Gate A（C++）**: `cpp_tests=45 pass=44 fail=1 build_diag_total=0`。fail は `card_check_test`（GPU 要り・既知）。
+  `tools/l4_bank_fill_test.cpp` に **`parallel_fills`** を追加（16 场景目）: 8 本 × 12 周 × 3 順序で
+  同一 rows を `fill_card()` し、単一スレッド基準と **1 byte 一致**、`slices == fill 数`、
+  `bytes == seat 合計`、`rows` は「distinct rows 数以上・fill 数以下」、拒否列は全 0、
+  `warm_row` / `drain_row` / `memo_answers` を同時に呼んでも台帳は 1 列も動かさないこと、
+  archive 行（memo==2）は warm も drain も false。既存 `reasons_answer_twice`（2 回目 call の rows 計上）も
+  新しい bucket 設計でそのまま PASS。
+- **Gate B（`logs/tmp/s4j_gateB.txt`）**: `build_rc=0`、警告 0、エラー 0。
+  `cuobjdump --dump-resource-usage -arch sm_75` は基準 `logs/tmp/s3i_res.txt` と **差分 0 行**
+  （`res_lines=7533`、`sym_records_base=3542 == sym_records_new=3542`、変更・削除 0、追加 0）、
+  ELF は `sm_75 34 / sm_120 35 / sm_120a 1` 不変。新規カーネル 0。
+- **新ビルド MD5**: `854c52ce53377c7e9b2355154c45f907`（`build_sm75/src/split/strata-split-2`）。
+  `run_gatec_step1.sh` の `STAGE_MD5` 4 箇所（4a/4b/4c/4d）を同値へ同期。
+  出荷バイナリ `engine/strata-split-2-sm75` は `7eb606540e4b51cf0e62c7dc9229582f` のまま（非接触）。
+- **Gate A（python）**: 9 suite / 302 tests / 全 rc=0（`suites_failed=0`）。
+- **ランナー（GPU 非接触）**: `bash -n` RC=0、`--step4a` / `--step4b` / `--step4c` / `--step4d` の
+  `--dry-run` がすべて **WARN 0 / FAIL 0**（`logs/tmp/s4j_dry_step4*.log`）。
+- **mock（`mock/mock_check.sh`）**: **RC=0 / 68 関数実呼び / 判定向き 261 件すべて一致**。
+  追加した 8 件は Step 4e の形そのもの: `in 0 ms` でも `rows > 0` なら `s4b_bank_rows` PASS、
+  `rows 0 / in 0 ms` は FAIL のまま（warm bucket を口実に silent drop を通さない）、
+  および burst の `bank … handed back` 行が `l4fill:` 集計へ 1 行も混ざらないこと（列ズレ再発の回帰）。
+
+### 17.6 実機で確認すること（次ターン）と要確認
+
+- 実行: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4d`（4a + 4b + 4c + 4d の通し。Run 10a/10b の
+  `promote` が Step 4e の read を踏む）。
+- 期待: Run 10b の `fnx: l4fill: promote:` が **前回より小さい `pread_ms`**（1,561 ms → 数百 ms 级）、
+  `promote` 実時間が OFF 側と同等以下へ戻る、`s4b_bank_rows`（100 行 / 硬い拒否 0）と会計
+  `rows + gguf == 見た行数` はそのまま、`Xid 0`・全バンク active・`8010 /health=200`。
+  Run 11b（`FNX_ZERO_BOOT=1` の Prefill）でも `l4fill: prefill:` の `rows > 0` と `pread_ms` 短縮、
+  `prompt_ms` が OFF 側以下になること。
+- **要確認 1**: `warm_row` の per-row fadvise が実機の burst で Positive に効くか（§17.4 では全面 sweep では中立、
+  read 部は +22%）。効かなければ advise 粒度（行 → span）と `POSIX_FADV_SEQUENTIAL` の使い分けを 4f で決める。
+- **要確認 2**: scratch 16 bucket の heap（16 × 最大行 2,662,400 B ≒ 40.6 MiB を 1 回だけ grown）。
+  既存の単一 line（2.5 MiB）比で resident が増えるが pinned でも mlock でもない。`VmSwap` 非増と
+  `MemAvailable` の実測で許容を確認する（設計 7 のメモリ規律の拡張なので、実測が許さなければ SLOTS を減らす）。
+- **要確認 3**: 2 回目 promote の `l4fill: promote: N row(s) … in 0 ms` を Gate C がどう読むか。
+  mock では PASS を固定済み（`s4b_bank_rows_warm_0ms`）。

@@ -32,7 +32,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -1326,6 +1328,138 @@ static int prefill_parity() {
     return fails;
 }
 
+// ------------------------------------------------------------------ scenario: rows filled at the same time
+//
+// Step 4e's contract, at the desk. The tier asks banks for rows from more than one thread now: the prewarm's fan-out
+// (src/l2_pf.cu:2085), the burst's read-ahead (src/l2_banks.cu:1219), and a refill whose pread no longer runs inside
+// the decision lock. What may not change is the answer. A row out of a bank is the same bytes whoever asks, in
+// whatever order, and the ledger still counts rows, slices and reasons the way a Gate C line reads them back.
+//
+// The counters are checked where they are still deterministic: a slice and its bytes are one per successful fill no
+// matter how the threads interleave, a row is at least once per distinct row and at most once per fill (a bucket that
+// lost its row to a collision re-reads it, which is what sixteen buckets buy), and a refusal is zero because every
+// row this scenario asks has a bank behind it.
+static int parallel_fills() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why) || !describe(f.b, why)) {
+        std::printf("FAIL: a fixture layer was refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!l4bank::on() || !l4bank::pf_on()) {
+        std::printf("FAIL: neither door is open, and a storm of fills proves nothing\n");
+        return fails + 1;
+    }
+
+    // the reference roads, built one row at a time before a second thread exists
+    struct Ask { int layer, expert, card; std::size_t need; };
+    std::vector<Ask> asks;
+    for (int e : f.rows47)
+        for (int t = 0; t < 2; ++t) asks.push_back({f.a.layer, e, t, f.a.seat(t)});
+    asks.push_back({f.b.layer, 5, 1, f.b.seat(1)});
+    std::vector<std::vector<char> > want(asks.size());
+    for (size_t k = 0; k < asks.size(); ++k) {
+        want[k].assign(asks[k].need, 0);
+        std::string w;
+        if (!l4bank::fill_card(asks[k].layer, asks[k].expert, asks[k].card, want[k].data(), asks[k].need, w)) {
+            std::printf("FAIL: expert %d card %d refused its own reference fill: %s\n", asks[k].expert,
+                        asks[k].card, w.c_str());
+            ++fails;
+            return fails;
+        }
+        const bool wide = asks[k].layer == f.a.layer;
+        expert_fill::RowGeo rg;
+        std::vector<char> by_file(asks[k].need, 0);
+        if (!gguf_geo(wide ? f.a : f.b, wide ? f.sa : f.sb, asks[k].card, rg) ||
+            !expert_fill::fill_row(rg, asks[k].expert, by_file.data())) {
+            std::printf("FAIL: expert %d card %d had no file road to compare against\n", asks[k].expert,
+                        asks[k].card);
+            ++fails;
+            return fails;
+        }
+        check(want[k] == by_file, "expert " + std::to_string(asks[k].expert) + " card " +
+                                      std::to_string(asks[k].card) + ": the reference fill is the file's own bytes");
+    }
+
+    // The platter row is decided before the storm so its memo says "the file", and the read-ahead has to believe
+    // that without ever reaching for a bank -- the same rule the burst obeys at src/l2_banks.cu:1219.
+    {
+        std::vector<char> buf(f.a.seat(0), 0);
+        std::string w;
+        (void) l4bank::fill_pf_row(47, 448, 0, buf.data(), f.a.seat(0), w);
+        check(!l4bank::warm_row(47, 448) && !l4bank::drain_row(47, 448),
+              "a row the archive refused is neither warmed nor handed back by this header");
+    }
+
+    // ---- the storm: eight threads, the same rows, three different orders, and the read-ahead asked from the same
+    // threads that are filling. Everything they write is their own; the only shared things are the buckets, the
+    // lease pool, the memo and the ledger.
+    const l4bank::Counts base = l4bank::counts();
+    const int kThreads = 8, kRounds = 12;
+    std::atomic<int> wrong(0), good(0);
+    std::atomic<long long> good_bytes(0);
+    std::vector<std::thread> th;
+    for (int h = 0; h < kThreads; ++h) {
+        th.push_back(std::thread([&, h]() {
+            for (int r = 0; r < kRounds; ++r) {
+                const size_t k = (size_t) ((h * 7 + r * 3 + (h & 1) * 5) % asks.size());
+                const Ask& a = asks[k];
+                std::vector<char> got(a.need, 0);
+                std::string w;
+                if (!l4bank::fill_card(a.layer, a.expert, a.card, got.data(), a.need, w)) {
+                    ++wrong;
+                    continue;
+                }
+                if (got != want[k]) {
+                    ++wrong;
+                } else {
+                    ++good;
+                    good_bytes += (long long) a.need;
+                }
+                (void) l4bank::warm_row(a.layer, a.expert);
+                (void) l4bank::drain_row(a.layer, a.expert);
+                (void) l4bank::decided_bank(a.layer, a.expert);
+            }
+        }));
+    }
+    for (size_t k = 0; k < th.size(); ++k) th[k].join();
+
+    const long long fills = (long long) good + (long long) wrong;
+    check(wrong == 0, "eight threads over " + std::to_string(fills) +
+                          " bank fills, in three orders: every one of them landed the reference bytes");
+    const l4bank::Counts c = l4bank::since(l4bank::snapshot(), base);
+    check(c.slices == fills, "one slice per successful fill, and the ledger says " + std::to_string(c.slices) +
+                                 " of " + std::to_string(fills));
+    check((long long) c.bytes == good_bytes.load(), "and the bytes say so too: " + std::to_string((long long) c.bytes) +
+                                                        " of " + std::to_string(good_bytes.load()));
+    check(c.rows >= (long long) asks.size() && c.rows <= fills,
+          "rows counted per row read, never per card ask: " + std::to_string(c.rows) + " reads for " +
+              std::to_string(asks.size()) + " rows and " + std::to_string(fills) + " fills");
+    check(c.gguf == 0 && c.no_entry == 0 && c.archive == 0 && c.width == 0 && c.name == 0 && c.open == 0 &&
+              c.delta == 0 && c.crc == 0,
+          "no column of refusals moved while every row in the storm had a bank behind it");
+
+    // The read-ahead and the hand-back are a request to the kernel, not a line in the ledger: nothing they do may
+    // move a counter, and a run that never opened a door may not ask at all.
+    const l4bank::Counts quiet_before = l4bank::snapshot();
+    for (int k = 0; k < 64; ++k) {
+        check(l4bank::warm_row(f.a.layer, 0) == l4bank::warm_row(f.a.layer, 0), "warming a bank row twice is twice");
+        (void) l4bank::drain_row(f.a.layer, (k % 4));
+        (void) l4bank::memo_answers(f.a.layer, 0);
+    }
+    const l4bank::Counts quiet = l4bank::since(l4bank::snapshot(), quiet_before);
+    check(quiet.rows == 0 && quiet.slices == 0 && quiet.bytes == 0 && quiet.gguf == 0 && quiet.banks == 0 &&
+              quiet.pread_ms >= 0,
+          "and neither the read-ahead nor the hand-back wrote a figure into the ledger");
+    return fails;
+}
+
 // ------------------------------------------------------------------ two doors, and neither opens the other
 static int pf_two_doors() {
     Fixture f;
@@ -1715,6 +1849,7 @@ int main() {
         {"pf_piece_names_its_card", pf_piece_names_its_card, "", cat.c_str(), "1"},
         {"arm_one_door", arm_takes_the_table_for_one_door, "", cat.c_str(), "1"},
         {"arm_off_is_nothing", arm_off_keeps_the_table_to_itself, "", cat.c_str(), ""},
+        {"parallel_fills", parallel_fills, "1", cat.c_str(), "1"},
     };
     for (const Case& cse : cases) bad += run_case(cse);
 
