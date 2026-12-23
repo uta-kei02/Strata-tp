@@ -540,6 +540,10 @@ fnx: l4cat: reload: ok=1 gen 0 -> 1 in 41 ms: 1 ledger(s) and 11 asset(s) read, 
 - **契約**: reload の `opened` は常に 0。Gate C の Run 13b は POST の前に実 bank 読みを 1 本挟む
   （`room_run s5aprobe2` = 2 枚 demote → `promote(mode=restore)`、Step 4b の 2 枚プローブと同型）ことで、
   **実稼働中に開いた fd が `gen 0 -> 1` でそのまま引き継がれること**（`carried >= 1` / `opened 0`）を見る。
+  ただし **この前提が成立するのは demote が clean drop になったときだけ**なので、Run 13a / 13b の boot env へ
+  `FNX_L2_DEMOTE_RAM_FLOOR_MIB`（Run 10a / 10b と同じ算出）が要る。無いと demote は Host RAM コピー付きで
+  降り、promote は RAM から戻すので l4bank は 1 行も読まない（`run/20261224-073720` がちょうどそれで、
+  §9.6 に実測と根治を載せた）。
   VmSwap の基準もこの読みの直後に撮り直す（読み自身の page / swap を reload の会計に混ぜない）。
   `s5a_reload_verdict` / `s5a_reload_fds` は最初から `opened 0` を要求していたので、
   **期待が正しくて実装が壊れていた**側の FAIL だった。
@@ -623,3 +627,95 @@ fnx: l4cat: reload: ok=1 gen 0 -> 1 in 41 ms: 1 ledger(s) and 11 asset(s) read, 
   `--dry-run` が **WARN 0 / FAIL 0**。`mock/mock_check.sh` は **RC=0 / 74 関数 / 判定向き 281 件**で、
   §9.2〜§9.4 の回帰 4 件（`s5a_reload_probe_carry` / `s5a_refused_door_open_400` /
   `s4d_seats_repeat_landed` / `s4d_seats_counted_once`）を新規に固定した。
+
+
+### 9.6 実機 Gate C 2 回目（`run/20261224-073720`）— `carried 0` の残り 3 件はランナーの env 欠落
+
+実測の確定値（`--step5a` / GPU 占有あり / `Xid 0` / 本番 `8010` 復旧 / 出荷
+`443db65350dbde071a851c9350f419be` 不変）:
+
+| 区分 | 結果 |
+| --- | --- |
+| 全体 | **PASS 119 / WARN 17 / FAIL 3** |
+| Step 4a / 4b / 4c / 4d / 4f | 全 PASS（`s4c_prompt_ms` も PASS 復帰） |
+| Step 4d の Run 12a / 12b | **完全 PASS 復帰**（§9.4 の organ 単位会計が実機で効いた。`held 15 + already 33`、18 フィールド一致、帰化 `15/33/0/0`） |
+| Step 5a の Run 13a | PASS（`s5a_off_endpoint` 400 / `s5a_off_quiet` 印字 0 行 / 監視 thread 0 本） |
+| Step 5a の Run 13b | `s5a_reload_ok` / `s5a_reload_fds` / `s5a_reload_again_ok` が FAIL（**1 原因**） |
+
+3 件とも落ちている箇所は同じ 1 列でした。`s5aon/strata-tp.log:165-167` の reload 3 行:
+
+```
+165  fnx: l4cat: reload: ok=1 gen 0 -> 1 in  5 ms: 1 ledger(s) and 12 asset(s) read,
+     512 of 24576 row(s) answer from a cut bank ...; leases carried 0, opened 0,
+     retired 0, closed 0, deferred 12; memo reset 24576 row(s)
+166  fnx: l4cat: reload: ok=0 gen 1 -> 1 in  0 ms: ... leases carried 0, opened 0, ...
+167  fnx: l4cat: reload: ok=1 gen 1 -> 2 in  4 ms: ... leases carried 0, opened 0, ...
+```
+
+reload 自身は毎回 1 台帳 / 12 asset / 512 行を読み直し、世代も `0 -> 1 -> 2` と動き、拒否は `gen 1 -> 1`
+で fail-closed です。**`opened 0`（§9.2 の契約）も `deferred 12`（未 open を数える列）も正しい**。
+割れたのは `carried` だけで、`s5a_reload_verdict` は `carried >= 1` を要求します（`run_gatec_step1.sh` の
+`s5a_reload_verdict()` の `minc` 引数）。
+
+#### 9.6.1 `carried 0` の直接原因（読み前置きが 1 枚も bank を開いていない）
+
+- `s5aon/strata-tp.log:157-158`:
+  `l4fill: refill: 0 row(s) ... (0 bank file(s) opened, 0 slice(s))` /
+  `l4fill: promote: 0 row(s) ... (0 bank file(s) opened, 0 slice(s))`
+  = この run で l4bank は **1 本も `.bank128` を開いていない**。lease が 0 本なら `carried 0` は嘘ではなく事実。
+- `room_s5aprobe2.log:2`（読み前置きの本体）:
+  `room lane: promote mode=restore wrote **127 row(s)** back over 2 bank(s), pf_bypass=0 (**demote said: -**)`
+  括弧が `-` = demote が clean drop の会計を返していない。127 行は **Host RAM コピーから戻した**
+  （= l4bank を 1 行も通っていない）。
+- 対照として同じ run の Step 4b（floor あり）:
+  `room_s4bon2.log:2` の demote 文は
+  `127 rows with no host copy were dropped clean: they read back from the model file when they fire or on promote`、
+  `s4bon/strata-tp.log:158` は `l4fill: promote: 1 row(s) and 2.54 MiB ... (1 bank file(s) opened, 2 slice(s))`。
+  **同じ 2 枚 restore プロブでも、floor があれば bank が開く**ことを同 run が証明している。
+- env の差（`logs/work.log:13072` と `logs/work.log:13090`）:
+  `boot s4bon: env [... FNX_L4_CATALOG=... FNX_L2_DEMOTE_RAM_FLOOR_MIB=55122 FNX_L4_BANK_FILL=1]`
+  `boot s5aon: env [... FNX_L4_CATALOG=... FNX_L4_BANK_FILL=1 FNX_L4_CATALOG_RELOAD=1]`（**floor が無い**）。
+  `boot s5aoff`（`logs/work.log:13087`）にも無い。
+
+`l2_banks.cu` の lane 選びは「park した RAM が `FNX_L2_DEMOTE_RAM_FLOOR_MIB` より下へ `MemAvailable` を
+落とさない lane」なので、floor を `MemAvailable` より上へ置くと Host コピーを要する lane が弾かれて
+clean lane（元 file / `.bank128` が答える）へ降ります。floor が無いと demote は RAM コピー付きで降り、
+promote は RAM から戻すので `fill_row()` が `bank_open()` へ行きません。
+
+#### 9.6.2 判定 — ランナー側の env 欠落（エンジン側は無罪）
+
+`adopt()`（`l4_bank.hpp:1399-1417`）は **open 済みの lease を carry するだけで 1 本も開かない**契約で、
+open 済み が 0 本なら `carried 0` が正しい答えです。同じビルドで
+`run/20261224-032246` の 3 発目（`gen 1 -> 2`）は `carried 11 / opened 0` を実測しており
+（§9.1）、`(path, dev, ino, size, mtime)` 一致の引き継ぎは壊れていません。
+よって **C++ は変更せず**、ランナー（リポジトリ外の `logs/tmp/gatec_step1/run_gatec_step1.sh`）だけ直しました。
+
+1. Run 13a / 13b の boot env へ **`FNX_L2_DEMOTE_RAM_FLOOR_MIB="$S5A_FLOOR"`**（`run_gatec_step1.sh:4167` で
+   `s4b_ram_floor()` を呼び、Run 10a / 10b と同一の `MemAvailable + 512` 算出 / 未取得時 17724）。
+   13a / 13b は「reload の ON / OFF」以外同じ env でなければならないので**両方**に入れてある
+   （13a は読み前置きを持たないが、demote の lane 選びまで ON/OFF で変えないための対称条件）。
+2. 読み前置きが本当に bank を開いたかを **reload の判定より先**に機械検証する
+   **`s5a_probe_opened`** を追加（`run_gatec_step1.sh:4211-4214`）。
+   実測式は `l4fill_label_fields promote` と `refill` の banks 列（第 3 列）の和で、0 枚なら
+   `room_s5aprobe2.log` の restore 行数を添えて FAIL にし、**「carried 0 は reload の責任ではない」**と
+   名前だけで切り分けられるようにした。
+3. helper を 2 本（`run_gatec_step1.sh:1875-1893`）:
+   `room_restore_rows TAG`（`room_<TAG>.log` の `wrote N row(s) back over` の最大値）と
+   `s5a_probe_verdict BANK_FILES RESTORED_ROWS`。
+4. `--step5a` の dry-run 説明へ floor 必要条件と `s5a_probe_opened` の 2 行を追記。
+5. `mock/mock_check.sh` へ回帰 6 件を固定（fixture は `run/20261224-073720` の実ログ同型）:
+   `room_restore_rows_probe`（127 が読める）/ `room_restore_rows_missing`（ファイル無しは 0）/
+   **`s5a_probe_ram_copy_only`（floor 無し側の形 = FAIL）** / **`s5a_probe_bank_opened`（floor 有り側の形 = PASS）**/
+   `s5a_probe_banks_ram`（banks 列合計 0）/ `s5a_probe_banks_bank`（banks 列合計 1）。
+
+C++ を 1 行も触っていないので **再ビルド不要**で、`STAGE_MD5` は
+**`89168a31bf73c458104119cba935ace8`**（§9.5 のビルド）のまま、`SHIP_MD5` は
+`443db65350dbde071a851c9350f419be` を維持。
+
+検証（GPU 非接触 / 2026-12-24）: `bash -n` RC=0、`--step4a` / `--step4b` / `--step4c`（PASS 20）・
+`--step4d` / `--step5a`（PASS 28）の `--dry-run` がすべて **WARN 0 / FAIL 0**、
+`mock/mock_check.sh` は **RC=0 / 76 関数 / 判定向き 287 件すべて一致**（74 関数 / 281 件から +2 関数 / +6 件）。
+
+次の実機で期待する値: 読み前置きが `1 bank file(s) opened` 以上を返し、`s5a_probe_opened` PASS のうえで
+`gen 0 -> 1` が **`carried >= 1 / opened 0`**、`gen 1 -> 2` も `carried >= 1 / opened 0`
+（= `s5a_reload_ok` / `s5a_reload_fds` / `s5a_reload_again_ok` の 3 件が PASS へ戻る）。
