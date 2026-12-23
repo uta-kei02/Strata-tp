@@ -35,19 +35,19 @@
 | **Step 0** | 12-18 23:33（`9cfdf7478`） | 起動 130〜156 s のうち名前が付いていない 84.3 s を 1 ms 単位で割当てる | `FNX_LOAD_TRACE`（OFF・`--load-trace` CLI 併設） | `loadtrace: <phase> <ms> ms (cumulative …)` 17 点計装。以後のすべての Step で「どの line が秒を食ったか」を実測可能にした |
 | **Step 1-boot** | 12-19 00:09〜12-20 05:23（22 件） | 昇格しない cold expert を card 経由でなく **file → pinned 直接充填**、さらに空席起動（zero boot） | `FNX_COLD_DIRECT_FILL`（OFF）、`FNX_ZERO_BOOT`（OFF）、`FNX_ZERO_BOOT_HYDRATE`（zero boot 時 ON）、`FNX_ZERO_BOOT_WARM_TOKENS`、`FNX_ZB_DRAIN`／`FNX_ZB_DRAIN_FLOOR_MIB`、`FNX_ZB_CUT_THREADS`（既定 8・1..16）、`FNX_ZB_SWAP_FLOOR_MIB`、`FNX_L2_BANK_MIB` | 起動 27.5〜27.9 s（zero boot）を達成。代償として decode 17.4 tok/s（78.1 tok/s に対し）と swap 7.40 GiB を `bfd10748f` で実測し、`fnx: loadtrace:` の内訳で切り分け |
 | **Step 1** | 12-20 07:13〜12-21 00:38（21 件） | 128 MiB バンクの**クラス台帳**＋退避メタブック、`.bank128`/`.idx`/`.manifest` 分解フォーマット、L4/L5 統一カタログ（`tier_catalog`）、128 MiB スライディングウィンドウ、帰化（naturalize）席の確保 | `FNX_L2_BANK_CLASS`（OFF）、`FNX_L2_BANK_HOT_MIB`、`FNX_L2_WINDOW_BANKS`（既定 2）、`FNX_L2_FOREIGN_MAX_BANKS`（既定 4）、`FNX_L2_BOOK`（OFF）、`FNX_L2_BURST_THREADS`、`FNX_L2_NATURALIZE`（OFF）／`FNX_L2_NATURALIZE_SRC`／`FNX_L2_NATURALIZE_QUOTA`（0） | 借用ピーク 22 バンク級 → window lease で 4 バンク以下（`docs/step1_unified_128m_bank_design.md` §5 の 1c 期待値どおり）。CRC-64/XZ 往復と L5 hot path 拒否はこの段で契約化 |
-| **Step 2** | 12-21 09:32〜12-21 19:03（5 件） | 差分銀行（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）を**切れる・載せられる・運べる**ようにする | `FNX_L2_NAT_DELTA`（OFF）、`FNX_PF_DELTA_SWAP`（OFF・`l2_evac_book.hpp:813`）／`FNX_PF_DELTA_SWAP_ROWS`／`FNX_PF_DELTA_SWAP_MIB` | 帰化席への 1 行ずつの delta 着席、広い行の 3 分節読込、基底＋差分での OCuLink 差分スワップ会計 |
+| **Step 2** | 12-21 09:32〜12-21 19:03（5 件） | 差分バンク（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）を**切れる・載せられる・運べる**ようにする | `FNX_L2_NAT_DELTA`（OFF）、`FNX_PF_DELTA_SWAP`（OFF・`l2_evac_book.hpp:813`）／`FNX_PF_DELTA_SWAP_ROWS`／`FNX_PF_DELTA_SWAP_MIB` | 帰化席への 1 行ずつの delta 着席、広い行の 3 分節読込、基底＋差分での OCuLink 差分スワップ会計 |
 | **Step 3** | 12-22 00:39〜12-22 18:33（14 件） | Prefill 側で**基底＋差分を出力点で加算**（方式 C）。非着席 streamed 行へ拡張し、3 タグをそろえる | `FNX_PF_DELTA_FOLD`（OFF）、`FNX_PF_DELTA_FOLD_MIB`／`FNX_PF_DELTA_FOLD_RANK`／`FNX_PF_DELTA_FOLD_SRC` | `run/20261222-164200`（3b-3）で 8 pass 完全一致、`run/20261222-184232`（3b′・PR #13 統合前）で **PASS 92 / WARN 17 / FAIL 0**、`travels 21224 < plain 21242 MiB`。ビルド MD5 `7eb606540e4b51cf0e62c7dc9229582f`（のち本番へ昇格） |
 | **Step 4a** | 12-22 21:21（`ce33da9bf`） | `tier_catalog` を**エンジン起動側へ接続**（24,576 行の `global_row → Asset / BankRef` 解決表・L5 hot path 拒否） | `FNX_L4_CATALOG=<manifest 群>`（未設定で OFF・`engine/src/split/src/l4_catalog.hpp:64`） | `run/20261223-070657` でエンジン動作は正常（`l4cat: load:` 516 行解決・L5 拒否 1）。FAIL 2 件はランナー期待値側の誤判定で、次ターンで根治 |
 | **Step 4b** | 12-23 10:25〜13:33（3 件） | L2 arena の demote→promote 復元を **`.bank128` 1 発 `pread`** へ切り替え | `FNX_L4_BANK_FILL`（OFF・`l4_bank.hpp:74`、`FNX_L4_CATALOG` 有効時のみ動く二重門） | `run/20261223-210851`：2 枚 promote **724.6 ms（OFF）→ 672.3 ms（ON）**、全枚 promote OFF 14,775.1 → ON 16,840.0 ms（差 +2,064.9 ms・うち bank 計上 1,799 ms） |
 | **Step 4c** | 12-23 15:02〜16:55（3 件） | Prefill の stream slot を **`.bank128` から 1 発 `pread`**（ゼロブートの GGUF 直読 48 GiB/pass を置換） | `FNX_L4_PF_BANK`（OFF・`l4_bank.hpp:92`） | `run/20261223-210851`：`l4fill: prefill:` **1,015 行 / 2,030 slice / 2,577.15 MiB / 11 枚**、硬い拒否 0、会計 `rows + GGUF == streamed` 一致、VmSwap 5,385,968 kB → 2,436,008 kB。代償は §1.2 |
-| **Step 4d** | 12-23 20:03（`fccda301c`） | 差分銀行 3 タグを **同一 `tier_catalog` の第一級エントリ**化（手編集台帳なしで解決） | `FNX_DELTA_FROM_CATALOG`（OFF・`l4_catalog.hpp:81`） | `run/20261223-210851`：`l4delta:` 3 門（load 12 / fold 9 / naturalize 7 字段）が期待値と完全一致、手編集と **18 字段一致＋帰化 `15/33/0/0` 一致**、定常 `travels 21,188 < plain 21,242 MiB`、`prompt_ms 1,545.7 → 1,564.4 ms` |
+| **Step 4d** | 12-23 20:03（`fccda301c`） | 差分バンク 3 タグを **同一 `tier_catalog` の第一級エントリ**化（手編集台帳なしで解決） | `FNX_DELTA_FROM_CATALOG`（OFF・`l4_catalog.hpp:81`） | `run/20261223-210851`：`l4delta:` 3 門（load 12 / fold 9 / naturalize 7 フィールド）が期待値と完全一致、手編集と **18 フィールド一致＋帰化 `15/33/0/0` 一致**、定常 `travels 21,188 < plain 21,242 MiB`、`prompt_ms 1,545.7 → 1,564.4 ms` |
 | **Step 4e** | 12-23 21:03（`70b180fb0`） | `.bank128` 読込を **mutex の外**へ、drive に複数リクエストを見せる（`pread` 185 MiB/s 頭の対策） | 新規ノブなし（既存 3 ノブの動作域のみ拡張） | CPU ベンチ（`logs/tmp/s4j_io_bench.txt`）: mutex 8t 415 MiB/s → lock-free 8t **2,643 MiB/s**、cold 1t 202.7 → cold 4t 373.8 MiB/s。新規カーネル 0・`cuobjdump` 差分 0 行 |
 
 ### 1.2 最新実測 `logs/tmp/gatec_step1/run/20261223-210851` の一次値（`s4poff` / `s4pon` 等で裏取り済み）
 - 判定: **PASS 107 / WARN 16 / FAIL 0**（`logs/tmp/gatec_step1/summary.txt` 最終行、および `logs/work.log` 末尾 `[GATEC] 完走`）。
 - ビルド: Stage `854c52ce53377c7e9b2355154c45f907`／出荷 `7eb606540e4b51cf0e62c7dc9229582f`（`summary.txt` の `PASS ship_binary` / `PASS stage_binary`）。
 - **Step 4b（`summary.txt:127` `PASS s4b_promote_ms`）**: promote 中央値 2 枚 **OFF 724.6 ms → ON 672.3 ms**。全枚 demote/promote は **OFF 14,775.1 ms → ON 16,840.0 ms**。ON 側の bank 計上は `s4bon/strata-tp.log:158-162` の集計で **17 ms + 1,782 ms = 1,799 ms**（100 行 / 253.91 MiB / 9 枚 open）。残差 +2,064.9 ms のうち 1,799 ms は bank 実測であり、4e 前の +2,019 ms（GGUF 側 566→476 MiB/s の追い出し）と較べて bank 外の過分は約 266 ms まで縮んだ。
-- **Step 4d（`summary.txt:187-213`）**: 全項目 PASS。`l4delta: load:` 60 行（24 / 24 / 12）登録・**L5 delta 12 行を両 hot route で拒否**、`fold:` 48 行提示（`priced no smaller than their whole row` = 12 行を `not_worth` で自動辞退）、`naturalize:` 48 organ 解決、手編集台帳と **18 字段完全一致**、帰化内訳 `held/already/no_room/refused = 15/33/0/0` が 12a と 12b で同一、定常 pass `travels 21,188 < plain 21,242 MiB`（54 MiB 削減）、3 カーネル実発火（`k_delta_apply` 6 / `k_delta_apply_chan` 9 / `k_delta_apply_plane` 10・`not_worth 7`）、`VmSwap` 実質不変（5,942,736 kB → 5,942,052 kB）、`48/48 active`。
+- **Step 4d（`summary.txt:187-213`）**: 全項目 PASS。`l4delta: load:` 60 行（24 / 24 / 12）登録・**L5 delta 12 行を両 hot route で拒否**、`fold:` 48 行提示（`priced no smaller than their whole row` = 12 行を `not_worth` で自動辞退）、`naturalize:` 48 organ 解決、手編集台帳と **18 フィールド完全一致**、帰化内訳 `held/already/no_room/refused = 15/33/0/0` が 12a と 12b で同一、定常 pass `travels 21,188 < plain 21,242 MiB`（54 MiB 削減）、3 カーネル実発火（`k_delta_apply` 6 / `k_delta_apply_chan` 9 / `k_delta_apply_plane` 10・`not_worth 7`）、`VmSwap` 実質不変（5,942,736 kB → 5,942,052 kB）、`48/48 active`。
 - **Step 4c**: `PASS s4c_bank_rows` / `PASS s4c_vmswap`。**`WARN s4c_prompt_ms`** が残る（`summary.txt:158`）。
   - `prompt_ms` 1,794 tok: **OFF 17,164.0 ms → ON 27,126.7 ms（+9,962.7 ms）**（`det_s4plongoff.stats` / `det_s4plongon.stats`）。
   - 内訳（Pass 2・`s4poff/strata-tp.log:182-183` vs `s4pon/strata-tp.log:186-187`）: `l2pf: slot rows prewarmed from the file` **7,161.1 → 11,714.3 ms（+4,553.2）**、`l2pf: slot rows cut and copied` **5,577.2 → 11,679.0 ms（+6,101.8）**。`cut and copied` 増分は `s4pon/strata-tp.log:174` の `l4fill: prefill: 503 row(s) and 1277.15 MiB … in 6173 ms` と符合（**約 207 MiB/s**）。
@@ -292,7 +292,7 @@
 **#11569 `e71bb62b3`** ／ 2026-12-20 19:01
 - 件名: `feat(split): a delta bank may be written today and read in Step 2`
 - 変更: 4 files / +227 −2（engine/src/split/src(2) ・ engine/src/split/tools(2)）
-- 要点: Step 1d 予約口。`.idx` の `format_tag` に差分銀行 3 タグ用の枠を開け、「今日書いて Step 2 で読む」契約を確定。
+- 要点: Step 1d 予約口。`.idx` の `format_tag` に差分バンク 3 タグ用の枠を開け、「今日書いて Step 2 で読む」契約を確定。
 - Gate: コミットメッセージにビルド MD5 の記録なし（host only・resource/ELF 不変と記載）。
 
 **#11570 `37b3011f5`** ／ 2026-12-20 19:10
@@ -321,12 +321,12 @@
 
 （20 件）
 
-### 2.3 Step 2 差分銀行と帰化（2a / 2b / 2c）
+### 2.3 Step 2 差分バンクと帰化（2a / 2b / 2c）
 
 **#11576 `b0d9546ab`** ／ 2026-12-21 09:32
 - 件名: `feat(split): a delta bank says which rows it adds onto, and how they rebuild`
 - 変更: 5 files / +2745 −2（engine/src/split/tools(2) ・ docs/step2_delta_naturalize_design.md(1) ・ engine/src/split/CMakeLists.txt(1)）
-- 要点: Step 2a。差分銀行が「どの行へ加算するのか」「どう再構成するのか」を語れるようにする（`delta_decode.hpp` 等 2,745 行の新規契約と `docs/step2_delta_naturalize_design.md`）。
+- 要点: Step 2a。差分バンクが「どの行へ加算するのか」「どう再構成するのか」を語れるようにする（`delta_decode.hpp` 等 2,745 行の新規契約と `docs/step2_delta_naturalize_design.md`）。
 - Gate: コミットメッセージにビルド MD5 の記録なし。
 
 **#11577 `37a3b61b7`** ／ 2026-12-21 13:28
@@ -472,7 +472,7 @@
 **#11603 `fccda301c`** ／ 2026-12-23 20:03
 - 件名: `feat(split): the difference shelf is a ledger entry, and three tags answer from it`
 - 変更: 9 files / +1479 −25（engine/src/split/src(5) ・ engine/src/split/tools(2) ・ docs/step4_unified_bank_catalog_design.md(1)）
-- 要点: Step 4d。差分銀行 3 タグを同一 `tier_catalog` の第一級エントリ（独立 delta asset・`payload_class = DISTILL_RW`）へ昇格。`FNX_DELTA_FROM_CATALOG`（`l4_catalog.hpp:81`）で帰化台帳と fold 台帳を棚から解き、`l4delta:` 3 門を印字。
+- 要点: Step 4d。差分バンク 3 タグを同一 `tier_catalog` の第一級エントリ（独立 delta asset・`payload_class = DISTILL_RW`）へ昇格。`FNX_DELTA_FROM_CATALOG`（`l4_catalog.hpp:81`）で帰化台帳と fold 台帳を棚から解き、`l4delta:` 3 門を印字。
 - Gate: 新ビルド MD5 `40679928747b5a907046242ba4891679`（出荷 `7eb60654…` 不変）。run `run/20261223-171244` で **PASS 68 / FAIL 0**。`mock_check.sh` 68 helper / 253 verdicts。
 
 **#11604 `70b180fb0`** ／ 2026-12-23 21:03
@@ -518,7 +518,7 @@
 **#11581 `88099fb46`** ／ 2026-12-21 21:24
 - 件名: `Merge pull request #11 from uta-kei02/feat/step2-delta-naturalize`
 - 変更: 16 files / +7174 −89（engine/src/split/src(8) ・ engine/src/split/tools(4) ・ docs/step2_delta_naturalize_design.md(1)）
-- 要点: PR #11 を main へ統合（Step 2 差分銀行と帰化、5 コミット）。
+- 要点: PR #11 を main へ統合（Step 2 差分バンクと帰化、5 コミット）。
 - Gate: 統合コミット（メッセージにビルド MD5 の記録なし）。
 
 **#11582 `18e6f9b92`** ／ 2026-12-22 03:09
@@ -592,9 +592,9 @@
 - 計装（Step 0）: 起動と pass の秒を 1 ms 分解できる（以後の全 Step の判断根拠）。
 - 空席起動と file 直読（Step 1-boot）: `FNX_ZERO_BOOT` で 27 秒台起動、cold 行は file → pinned 直接。
 - バンク契約と目録（Step 1）: 128 MiB `.bank128` / `.idx` / `.manifest`、CRC-64/XZ、`tier_catalog`、L5（HDD）hot path fail-closed 拒否、128 MiB スライディングウィンドウ。
-- 差分銀行（Step 2）: 3 タグ（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）を切る・載せる・運ぶ。
+- 差分バンク（Step 2）: 3 タグ（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）を切る・載せる・運ぶ。
 - 方式 C（Step 3）: 基底＋差分を答の書かれる地点で加算。`travels` 会計と `swap delta == folded` の双方向一致。
-- catalog 統一（Step 4a〜4d）: 24,576 行の `global_row → Asset` 解決表、L2 arena と Prefill stream slot の `.bank128` 実読み、差分銀行の catalog 第一級化（同一 `global_row` に通常と差分が共存）。
+- catalog 統一（Step 4a〜4d）: 24,576 行の `global_row → Asset` 解決表、L2 arena と Prefill stream slot の `.bank128` 実読み、差分バンクの catalog 第一級化（同一 `global_row` に通常と差分が共存）。
 - I/O 規律（Step 4e）: `pread` を lock の外へ、16 scratch bucket、atomic memo、`WILLNEED` / `DONTNEED` の行単位制御。CPU ベンチで 8 thread 2,643 MiB/s（mutex 版 415 MiB/s）。
 
 ### 4.3 残課題（次ターン以降が引き受けるもの）

@@ -82,10 +82,10 @@ Strata-TP の中核となる RW（読み書き）機能です。画像生成リ�
 
 ### 4. 全エキスパートを 1 つの目録で（既定 OFF・本機実測済み）
 
-これまでエンジンはエキスパートへ 2 つの別の問いを投げていました。*常駐しているか*、そして *原本 GGUF のどこを切り出すか*。`FNX_L4_CATALOG` の内側ではそれを 1 つにまとめられます。**`tier_catalog` マニフェスト**は各行の寝床（NVMe の **128 MiB `.bank128` バンク** = L4、プラッター = L5、または原本ファイル）を宣言し、1 枚の表が 48 層母艦モデルの **24,576 行**を起動時に解像します。表がバンクで答えた行は strided walk の代わりに **`pread` 1 発**で読まれ、`route_allows()` は hot route（Decode または Prefill batch）がプラッターへ手を伸ばすことを fail-closed で拒否します。
+これまでエンジンはエキスパートへ 2 つの別の問いを投げていました。*常駐しているか*、そして *原本 GGUF のどこを切り出すか*。`FNX_L4_CATALOG` の内側ではそれを 1 つにまとめられます。**`tier_catalog` マニフェスト**は各行の寝床（NVMe の **128 MiB `.bank128` バンク** = L4、プラッター = L5、または原本ファイル）を宣言し、1 枚の表が 48 層母艦モデルの **24,576 行**を起動時に解決します。表がバンクで答えた行は strided walk の代わりに **`pread` 1 発**で読まれ、`route_allows()` は hot route（Decode または Prefill batch）がプラッターへ手を伸ばすことを fail-closed で拒否します。
 
 - **バンク契約**（`engine/src/split/src/bank128.hpp`）: 128 MiB は不変、全バンクが CRC-64/XZ の検査値を運び、`.idx` が中身の名前（`GGUF_ROW`、または 3 つの delta タグのいずれか）を記録します。サイズ・dtype・quant・`crc`・幾何の不一致は劣化ではなく原本 GGUF へのフォールバックとして現れ、拒否として計上されます。
-- **差分銀行を目録の第一級エントリへ**（`FNX_DELTA_FROM_CATALOG`）: `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE` は自己完結の独立 asset に住み、同じマニフェストへ第一級エントリとして登録されます。そのため 1 つの `global_row` の上で差分と行全体のバンクが互いに所有権を争わずに共存できます。bit-plane asset は後方互換の `.idx` 拡張（`delta.scale` / `delta.unit`、`bank128.hpp:748-914`）で自分の単位を持ち込み、メタ情報が欠落・非有限なら丸行へフォールバックします。
+- **差分バンクを目録の第一級エントリへ**（`FNX_DELTA_FROM_CATALOG`）: `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE` は自己完結の独立 asset に住み、同じマニフェストへ第一級エントリとして登録されます。そのため 1 つの `global_row` の上で差分と行全体のバンクが互いに所有権を争わずに共存できます。bit-plane asset は後方互換の `.idx` 拡張（`delta.scale` / `delta.unit`、`bank128.hpp:748-914`）で自分の単位を持ち込み、メタ情報が欠落・非有限なら丸行へフォールバックします。
 - **今日バンクを読んでいる経路:** L2 アリーナが席を明け渡して取り戻すとき（`FNX_L4_BANK_FILL`）、ゼロブートの Prefill stream slot（`FNX_ZERO_BOOT=1` + `FNX_L4_PF_BANK`）、卒業を書き込む席（`FNX_L2_NATURALIZE` / `FNX_L2_NAT_DELTA`）、プロンプト 1 pass が基底＋差分として流す行（`FNX_PF_DELTA_FOLD` / `FNX_PF_DELTA_SWAP`）。
 - **これらの Step が従った規律:** OFF は出荷時挙動と 1 バイトも違わないこと（確保 0・`stat` 0・印字 0）、新規 pinned 領域 0、mlock 増 0、新規 CUDA stream / event 0、CUDA Graph 非接触。そして実際にバンクが名前を挙げるまで `/v1/l2/status` は従来どおりのキー集合を保ちます。
 
@@ -139,10 +139,10 @@ Strata-tp/
 |---|---|---|
 | `FNX_LOAD_TRACE` | OFF | 起動ものさし: `fnx: loadtrace: <phase> <ms> ms (cumulative <ms> ms)`、17 地点 |
 | `FNX_ZERO_BOOT` | OFF | エキスパート席を空にして起動し、本体は最初に要求された時点でファイルから届く |
-| `FNX_L4_CATALOG` | 未設定 | 起動時に `tier_catalog` マニフェストを読む: 24,576 行の解像表、L5（hdd）は両 hot route で拒否 |
-| `FNX_L4_BANK_FILL` | OFF | L2 アリーナが解像済み行を `.bank128` から読む - `pread` 1 発、mutex の外で実行 |
+| `FNX_L4_CATALOG` | 未設定 | 起動時に `tier_catalog` マニフェストを読む: 24,576 行の解決表、L5（hdd）は両 hot route で拒否 |
+| `FNX_L4_BANK_FILL` | OFF | L2 アリーナが解決済み行を `.bank128` から読む - `pread` 1 発、mutex の外で実行 |
 | `FNX_L4_PF_BANK` | OFF | Prefill pass の stream slot が母艦 GGUF の代わりに `.bank128` から読む |
-| `FNX_DELTA_FROM_CATALOG` | OFF | 差分銀行（3 タグ）が帰化と Prefill fold を手書き台帳ではなくマニフェストから解像する |
+| `FNX_DELTA_FROM_CATALOG` | OFF | 差分バンク（3 タグ）が帰化と Prefill fold を手書き台帳ではなくマニフェストから解決する |
 | `FNX_L2_NATURALIZE`, `FNX_L2_NAT_DELTA` | OFF | 卒業が L1 席へ書き込まれ、卒業済み行は基底＋差分で再構成されうる |
 | `FNX_PF_DELTA_FOLD`, `FNX_PF_DELTA_SWAP` | OFF | streamed 行が基底＋差分で運ばれ、答えが書かれる場所で自身を加算する |
 
@@ -158,7 +158,7 @@ Strata-tp/
 |---|---|
 | `.bank128` が答えたアリーナ行 | 2 枚 `promote` 中央値 **724.6 ms → 672.3 ms**。全 47 枚の手動復元は OFF 14,775.1 ms / ON 16,840.0 ms で、うち **1,799 ms** はエンジン自身が印字したバンク作業 |
 | `.bank128` が答えた Prefill stream slot（`FNX_ZERO_BOOT=1`） | **11 枚のバンクファイルから 1,015 行 / 2,030 slice / 2,577.15 MiB**、硬い拒否 0、`rows + GGUF == streamed` 完全一致、`VmSwap` **5,385,968 kB → 2,436,008 kB**。ただし充填ループが単一スレッドのため 1,794 tok プロンプトは **+9,962.7 ms**（WARN） |
-| マニフェストから読んだ差分銀行 | 手書き台帳と **18 字段**一致、帰化 `held / already / no_room / refused = 15 / 33 / 0 / 0`、定常 pass の往復量は **21,188 MiB**（plain 経路は 21,242 MiB）、プラッター上の delta 12 行は両 hot route で拒否 |
+| マニフェストから読んだ差分バンク | 手書き台帳と **18 フィールド**一致、帰化 `held / already / no_room / refused = 15 / 33 / 0 / 0`、定常 pass の往復量は **21,188 MiB**（plain 経路は 21,242 MiB）、プラッター上の delta 12 行は両 hot route で拒否 |
 | mutex の外へ移したバンク読込 | 実在の 11 バンクを対象にしたデスクベンチ: 8 スレッドで **mutex あり 415 MiB/s / なし 2,643 MiB/s**、cold は 1 スレッド 202.7 MiB/s / 4 スレッド 373.8 MiB/s（`logs/tmp/s4j_io_bench.txt`） |
 | `FNX_ZERO_BOOT=1` での起動 | 本機で **27.5 s** 起動完了（全エキスパート積載に対して）。代償は、対応バンクが揃うまで発火済みエキスパートごとにファイルを読む cold decode 経路 |
 
@@ -223,7 +223,7 @@ WebUI から切り替える場合は、画像設定パネル内の **progressive
 | 異種並列・L2 Tier・環境変数・ベンチマーク履歴 | [`README_tp_opt.md`](README_tp_opt.md) / [`README_tp_opt.en.md`](README_tp_opt.en.md) |
 | `xmoe_rw` Read-Write 蒸留サブシステム詳細 | [`xmoe_rw/README.md`](xmoe_rw/README.md)、[`xmoe_rw/docs/`](xmoe_rw/docs) |
 | Step 0 - 4e コミット別開発レポート（何を載せ、何を測ったか） | [`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) |
-| 階層設計書 - 統一バンク / 差分銀行 / カタログ | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md)、[`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md)、[`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md)、[`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
+| 階層設計書 - 統一バンク / 差分バンク / カタログ | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md)、[`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md)、[`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md)、[`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
 | ベースエンジン（モデル・ハードウェア・基本ガイド） | [`docs/`](docs)、[`docs/MODELS.md`](docs/MODELS.md) |
 | 退避した本家 Strata の元 README | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
 | 技術リファレンス（エージェント・開発者向け） | [`AGENTS.md`](AGENTS.md) |
