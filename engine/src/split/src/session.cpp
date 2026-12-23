@@ -219,23 +219,42 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         park_live_();
     };
     if (from_parked > from_live) {
-        park_live();
-        Conv c = std::move(cache_->parked[(size_t) best_parked]);
-        cache_->parked.erase(cache_->parked.begin() + best_parked);
-        const auto t_load = std::chrono::steady_clock::now();
-        const size_t want = conv_bytes(c);   // what this conversation costs the budget, before it becomes the live one
-        try {
-            e_.load_state(*c.kv);
-        } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation stays parked
-            cache_->parked.push_back(std::move(c));
-            throw;
+        // The conversation comes out of the cache here, while the index the walk above read is still true. A park
+        // hands room back before it copies (hand_back_ -> release_parked_ erases from cache_->parked) and then
+        // pushes the arrival, so an index taken before it is only true for the instant it was written: after an
+        // evict storm the vector is shorter, and indexing after the park moves a stranger's state into the lane or
+        // walks past the end - the three crashes on prod 8010, a 112k prompt that evicted 15,036, 31,517 and
+        // 45,442 tokens and then died with a GPF inside Engine::load_state and twice inside
+        // vector<CachedConv>::_M_erase. Taking it out first also keeps the conversation this read is about to
+        // restore from being the one handed back to make room for the conversation leaving the lane.
+        const bool take = best_parked >= 0 && (size_t) best_parked < cache_->parked.size();
+        Conv c;
+        if (take) {
+            c = std::move(cache_->parked[(size_t) best_parked]);
+            cache_->parked.erase(cache_->parked.begin() + best_parked);
         }
-        if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
-        c.kv.reset();
-        live_ = std::move(c);
-        std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, %.1f MiB loaded, parked=%zu held=%.1f MiB of %.1f MiB\n",
-                     from_parked, ms_since(t_load), mib_of(want), cache_->parked.size(), mib_of(bytes_held()), mib_of(cache_->budget));
-        ms_state += ms_since(t_load);
+        park_live();
+        if (!take) {   // nothing there to restore: fail closed, so the prompt is read from the start
+            e_.reset();
+            live_ = Conv{};
+        } else {
+            const auto t_load = std::chrono::steady_clock::now();
+            const size_t want = conv_bytes(c);   // what this conversation costs the budget, before it becomes the live one
+            try {
+                e_.load_state(*c.kv);
+            } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation goes back to the cache
+                cache_->parked.push_back(std::move(c));
+                throw;
+            }
+            // a checkpoint index belongs to the conversation that was taken, so it is still in its own container -
+            // bounded here so a cache written by another hand can only cost the reuse, never the read
+            if (ck_parked >= 0 && (size_t) ck_parked < c.ckpts.size()) e_.load_state(*c.ckpts[(size_t) ck_parked]);
+            c.kv.reset();
+            live_ = std::move(c);
+            std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, %.1f MiB loaded, parked=%zu held=%.1f MiB of %.1f MiB\n",
+                         from_parked, ms_since(t_load), mib_of(want), cache_->parked.size(), mib_of(bytes_held()), mib_of(cache_->budget));
+            ms_state += ms_since(t_load);
+        }
     } else if (from_live < hist.size()) {
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         const PhaseTime ph{ms_state};
