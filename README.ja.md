@@ -80,6 +80,15 @@ Strata-TP の中核となる RW（読み書き）機能です。画像生成リ�
 - **単一フォーク・スロット固定:** 物語の最初から最後まで同じフォークとエキスパート枠を固定して引き継ぐため、章をまたいで学習成果がリセットされません。
 - **元画像の保護と柔軟な切替:** 初期出力は上書きされず、4 章構成の完走時には計 18 枚（原画 4 枚＋リビジョン 14 枚）が保存されます。WebUI のトグル（10 言語対応）、設定ファイル、リクエストパラメータ、環境変数のいずれからでも切り替え可能です。
 
+### 4. 全エキスパートを 1 つの目録で（既定 OFF・本機実測済み）
+
+これまでエンジンはエキスパートへ 2 つの別の問いを投げていました。*常駐しているか*、そして *原本 GGUF のどこを切り出すか*。`FNX_L4_CATALOG` の内側ではそれを 1 つにまとめられます。**`tier_catalog` マニフェスト**は各行の寝床（NVMe の **128 MiB `.bank128` バンク** = L4、プラッター = L5、または原本ファイル）を宣言し、1 枚の表が 48 層母艦モデルの **24,576 行**を起動時に解像します。表がバンクで答えた行は strided walk の代わりに **`pread` 1 発**で読まれ、`route_allows()` は hot route（Decode または Prefill batch）がプラッターへ手を伸ばすことを fail-closed で拒否します。
+
+- **バンク契約**（`engine/src/split/src/bank128.hpp`）: 128 MiB は不変、全バンクが CRC-64/XZ の検査値を運び、`.idx` が中身の名前（`GGUF_ROW`、または 3 つの delta タグのいずれか）を記録します。サイズ・dtype・quant・`crc`・幾何の不一致は劣化ではなく原本 GGUF へのフォールバックとして現れ、拒否として計上されます。
+- **差分銀行を目録の第一級エントリへ**（`FNX_DELTA_FROM_CATALOG`）: `LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE` は自己完結の独立 asset に住み、同じマニフェストへ第一級エントリとして登録されます。そのため 1 つの `global_row` の上で差分と行全体のバンクが互いに所有権を争わずに共存できます。bit-plane asset は後方互換の `.idx` 拡張（`delta.scale` / `delta.unit`、`bank128.hpp:748-914`）で自分の単位を持ち込み、メタ情報が欠落・非有限なら丸行へフォールバックします。
+- **今日バンクを読んでいる経路:** L2 アリーナが席を明け渡して取り戻すとき（`FNX_L4_BANK_FILL`）、ゼロブートの Prefill stream slot（`FNX_ZERO_BOOT=1` + `FNX_L4_PF_BANK`）、卒業を書き込む席（`FNX_L2_NATURALIZE` / `FNX_L2_NAT_DELTA`）、プロンプト 1 pass が基底＋差分として流す行（`FNX_PF_DELTA_FOLD` / `FNX_PF_DELTA_SWAP`）。
+- **これらの Step が従った規律:** OFF は出荷時挙動と 1 バイトも違わないこと（確保 0・`stat` 0・印字 0）、新規 pinned 領域 0、mlock 増 0、新規 CUDA stream / event 0、CUDA Graph 非接触。そして実際にバンクが名前を挙げるまで `/v1/l2/status` は従来どおりのキー集合を保ちます。
+
 ## 統合モノレポ構成（1 リポジトリ・4 レイヤー）
 
 ```text
@@ -120,6 +129,38 @@ Strata-tp/
 | 段階再描画 4 章完走検証（`83bfaeeb7`） | `frames total=18`（原画 4＋リビジョン 14）、全リビジョン単一フォーク `F00002`・`teacher_blend = 0.0`、全返却が `mode="empty"` |
 | L2 退避区間内の再描画保証（`fd8c55dff`） | serve 6 モジュール **208 OK**（1 skip、69.458 s）、4 章進行に対する `demote`/`promote` 5 往復の整合確認 |
 | スロット固定・リターゲット耐性（`2e852d341`） | `xmoe_rw` 17 モジュール **264 OK**（213.242 s） |
+
+## opt-in 階層制御 - 実装済み・実機検証済み・それでも既定 OFF
+
+この節の 3 層は意図的に分けてあります。**(1)** 何も設定しなければエンジンは従来どおり動き、以下の全変数が OFF のため `/v1/l2/status` 契約・カーネル構成・出荷バイナリは無変更です。**(2)** opt-in の階層パスが何をするかは本機で実測し、[`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) に記録しました。**(3)** 構想だけのものは *Planned / Roadmap* 配下に置き、実装していません。
+以下の `logs/tmp/...` は本リポジトリの外側へ置いた検証ランの名前です。そこに載った数値はすべて上のレポート本文へ転記してあります。
+
+| ノブ | 既定値 | ON にする内容 |
+|---|---|---|
+| `FNX_LOAD_TRACE` | OFF | 起動ものさし: `fnx: loadtrace: <phase> <ms> ms (cumulative <ms> ms)`、17 地点 |
+| `FNX_ZERO_BOOT` | OFF | エキスパート席を空にして起動し、本体は最初に要求された時点でファイルから届く |
+| `FNX_L4_CATALOG` | 未設定 | 起動時に `tier_catalog` マニフェストを読む: 24,576 行の解像表、L5（hdd）は両 hot route で拒否 |
+| `FNX_L4_BANK_FILL` | OFF | L2 アリーナが解像済み行を `.bank128` から読む - `pread` 1 発、mutex の外で実行 |
+| `FNX_L4_PF_BANK` | OFF | Prefill pass の stream slot が母艦 GGUF の代わりに `.bank128` から読む |
+| `FNX_DELTA_FROM_CATALOG` | OFF | 差分銀行（3 タグ）が帰化と Prefill fold を手書き台帳ではなくマニフェストから解像する |
+| `FNX_L2_NATURALIZE`, `FNX_L2_NAT_DELTA` | OFF | 卒業が L1 席へ書き込まれ、卒業済み行は基底＋差分で再構成されうる |
+| `FNX_PF_DELTA_FOLD`, `FNX_PF_DELTA_SWAP` | OFF | streamed 行が基底＋差分で運ばれ、答えが書かれる場所で自身を加算する |
+
+いずれも単一の変数です。`0`・ゴミ値・未設定のいずれでも従来の挙動が残ります。階層パスは pinned RAM を確保せず、mlock を増やさず、CUDA stream / event を開かず、CUDA Graph を書き換えません。
+
+| Gate | 実測した内容 |
+|---|---|
+| Gate A（デスク検証、`CUDA_VISIBLE_DEVICES=""`） | C++ テストバイナリ 45 本中 **44 pass**（`card_check_test` のみカード要りの既知 fail）、`build_diag_total=0`。python 9 スイート 302 tests rc=0。Gate C ランナー自身の `mock/mock_check.sh` も **261** 判定で一致 |
+| Gate B（出荷バイナリ非接触） | 増分 `build_sm75` が rc=0・**警告 0**。`cuobjdump --dump-resource-usage -arch sm_75` は **3,542 シンボルすべて差分 0 行**。ELF は `sm_75 34 / sm_120 35 / sm_120a 1`。差分 kernel は `k_delta_apply` / `k_delta_apply_chan` / `k_delta_apply_plane` のみ |
+| Gate C（実機、`logs/tmp/gatec_step1/run/20261223-210851`） | **PASS 107 / WARN 16 / FAIL 0**、`Xid 0`、バンク **48/48 active**、本番 `8010 /health=200`、出荷バイナリ `7eb606540e4b51cf0e62c7dc9229582f` 無傷 |
+
+| 実測値（opt-in） | 結果 |
+|---|---|
+| `.bank128` が答えたアリーナ行 | 2 枚 `promote` 中央値 **724.6 ms → 672.3 ms**。全 47 枚の手動復元は OFF 14,775.1 ms / ON 16,840.0 ms で、うち **1,799 ms** はエンジン自身が印字したバンク作業 |
+| `.bank128` が答えた Prefill stream slot（`FNX_ZERO_BOOT=1`） | **11 枚のバンクファイルから 1,015 行 / 2,030 slice / 2,577.15 MiB**、硬い拒否 0、`rows + GGUF == streamed` 完全一致、`VmSwap` **5,385,968 kB → 2,436,008 kB**。ただし充填ループが単一スレッドのため 1,794 tok プロンプトは **+9,962.7 ms**（WARN） |
+| マニフェストから読んだ差分銀行 | 手書き台帳と **18 字段**一致、帰化 `held / already / no_room / refused = 15 / 33 / 0 / 0`、定常 pass の往復量は **21,188 MiB**（plain 経路は 21,242 MiB）、プラッター上の delta 12 行は両 hot route で拒否 |
+| mutex の外へ移したバンク読込 | 実在の 11 バンを対象にしたデスクベンチ: 8 スレッドで **mutex あり 415 MiB/s / なし 2,643 MiB/s**、cold は 1 スレッド 202.7 MiB/s / 4 スレッド 373.8 MiB/s（`logs/tmp/s4j_io_bench.txt`） |
+| `FNX_ZERO_BOOT=1` での起動 | 本機で **27.5 s** 起動完了（全エキスパート積載に対して）。代償は、対応バンクが揃うまで発火済みエキスパートごとにファイルを読む cold decode 経路 |
 
 ## クイックスタート（1 クローン完結）
 
@@ -169,11 +210,11 @@ WebUI から切り替える場合は、画像設定パネル内の **progressive
 
 ## ロードマップ（Planned / Roadmap）
 
-以下は現在構想・設計中の項目です（未実装）。
+以下は構想・設計中の項目です。実装済みと誤解されないよう、各項目の中でスイッチの内側にある部分と未実装の部分を分けて明示します。
 
-- **蒸留済みオリジナルエキスパートの永続化と階層移動:** 育てたエキスパートを INT4 / INT8 量子化し、単一 NVMe ストレージへ分散保存。L1〜L3 間を自由に昇降させ、ゼロからの再学習ではなく必要時のみ再蒸留できる仕組みを構築。
-- **母艦 MoE の自己解体による高速起動:** 基本は 1 エキスパート単位でオンデマンド読み込みを行い、アクセスが集中した動的しきい値 3 のタイミングでクラスタ一括リードへ切り替えることで、起動時の読み込みと初期 RAM を最小化。
-- **Dense 画像生成コアの段階的取り込み:** SDXL 級 UNet などの Dense 画像コアを段階的に量子化・部分 MoE 化し、単一エンジン内へネイティブ統合。
+- **育てたエキスパートをデータとして出荷する（一部はスイッチ内で稼働中、残りは未実装）:** 卒業したエキスパートを L1 席へ書き込む仕組み（`FNX_L2_NATURALIZE`）と、行を再量子化済みの本体の代わりに基底＋差分で運ぶ仕組み（`FNX_PF_DELTA_FOLD` / `FNX_DELTA_FROM_CATALOG`）は既に opt-in で動いています。**未実装**は、使用済みのエキスパートを別推論時やアイドル時間に INT4 / INT8 量子化＋LoRA 化して NVMe ウェアハウスへ `.bank128` として保管する仕組みと、起動中のエンジンが稼働中に見つかったマニフェスト項目を動的に編入する仕組みです。それまでは量子化席は従来どおり昇格時に書かれ、帰化と fold が読む台帳は起動時に選んだファイルです。
+- **母艦 MoE の自己解体による高速起動（ゼロブートは実装済み、解体は未実装）:** `FNX_ZERO_BOOT` は本機で **27.5 s** の起動完了を実測済みで、全エキスパート席が空のまま、要求された行を L4 バンクまたは原本 GGUF から発火駆動で呼び込みます（プラッター = L5 は両 hot route で拒否）。**未実装**は、母艦を 1 エキスパート単位で退役させる運用、発火が集中した時点で動的しきい値 3 をトリガーにクラスタ一括リードへ切り替える制御、発火状況に駆動された L5 (HDD) から L4 (SSD) への自動ステージング、そしてサービング中のカタログ・ホットリロードです。
+- **Dense 画像生成コアの段階的取り込み（未着手）:** SDXL 級 UNet などの Dense 画像コアを段階的に量子化・部分 MoE 化し、単一エンジン内へネイティブ統合。
 
 ## ドキュメント一覧
 
@@ -181,6 +222,8 @@ WebUI から切り替える場合は、画像設定パネル内の **progressive
 |---|---|
 | 異種並列・L2 Tier・環境変数・ベンチマーク履歴 | [`README_tp_opt.md`](README_tp_opt.md) / [`README_tp_opt.en.md`](README_tp_opt.en.md) |
 | `xmoe_rw` Read-Write 蒸留サブシステム詳細 | [`xmoe_rw/README.md`](xmoe_rw/README.md)、[`xmoe_rw/docs/`](xmoe_rw/docs) |
+| Step 0 - 4e コミット別開発レポート（何を載せ、何を測ったか） | [`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) |
+| 階層設計書 - 統一バンク / 差分銀行 / カタログ | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md)、[`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md)、[`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md)、[`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
 | ベースエンジン（モデル・ハードウェア・基本ガイド） | [`docs/`](docs)、[`docs/MODELS.md`](docs/MODELS.md) |
 | 退避した本家 Strata の元 README | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
 | 技術リファレンス（エージェント・開発者向け） | [`AGENTS.md`](AGENTS.md) |
