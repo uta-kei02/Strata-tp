@@ -577,3 +577,89 @@ Run 10a / 10b は probe A（2 枚・`promote mode=restore`・`allow_pf_bypass=0`
 HTTP タイムアウト `GATEC_ROOM_ALL_TIMEOUT_S` 既定 900 s）を併走させる。`s4b_probe_onall` が
 `banks_gave > 0`・clean 行数 > 0・`promote.experts > 0`、かつ `l4fill` の `bank_rows > 0`（硬い拒否 0）なら
 `.bank128` の 1 発 `pread` が実機で走った証拠になる。
+
+## 10. Step 4b 実測 `run/20261223-125426` — FAIL 5 件の真因 3 点と根治
+
+`0 clean` は直っていた（実機で 127 行 / 254 行の clean drop と `promote(mode=restore)` 741〜911 ms が完走し、
+Step 4a 系と `det_sanity` は全通過）。残った 5 件（`s4b_bank_rows` / `s4b_probe_{off2,offall,on2,onall}`）は
+エンジン 1 点とゲージ 2 点で、うち 1 点はサーバーの転記漏れだった。
+
+### 10.1 真因 1 — promote に自分の集計が無かった（`s4b_bank_rows`）
+
+- 実測: `s4bon/launcher.log:82-85` は `demote 2 枚 → promote 795 ms` / `demote 4 枚 → promote 808 ms` を記録し、
+  `room_s4bon2.json` / `room_s4bonall.json` の demote は `127 rows with no host copy were dropped clean` /
+  `254 rows ... were dropped clean`。ところが `s4bon/strata-tp.log:157` には
+  `l4fill: refill: 0 row(s) ... GGUF answered 2, refused no entry 1` の 1 行だけ。
+- 真因は印字の側。`fill_row()`（`src/l2_banks.cu:1023`）が呼ぶ `l4bank::say_if_moved()` は
+  **「5 秒に 1 回・動きが変わったときだけ」の累積カウンタ**で、promote は 1 秒足らずで終わるため
+  印字されるのは先頭行ぶんの読みだけ。その後の 506 スライスぶんは誰にも読まれず、`refill_parked()` が
+  次に 5 秒を越えて動かない限り 2 行目すら出ない（`l4fill: promote:` は 0 行 = 元から存在しない語）。
+- 根治: `src/l4_bank.hpp` に `snapshot()`（ロック下の複写）・`since()`（台帳差分）・`moved()`（律速が見る和）、
+  および差分を 1 行出す `say_since()` を追加した（12 字段は `say_fields()` 1 箇所で綴るので、running 台帳と
+  1 コールの差分は絶対に二通りへ綴れない）。`promote()` は復元ループの直前に読みを取り（`src/l2_banks.cu:2288`）、
+  ループ直後に `say_since("promote", ...)`（`:2305`）で自分の行数を出す。`FNX_L4_BANK_FILL` がoffなら
+  `say_since()` は先頭で戻るので **OFF は印字 0 行のまま**（`l4_bank_fill_test` の `off_is_nothing` が
+  `say_since` も足して 0 バイトを証明）。
+- 読み方（ゲージ C）: `l4fill: promote:` 行の **合計**がその Run の実充填。最後の 1 行を読む旧読みは
+  promote の後に走った `refill:` 行に上書きされる（`mock_check.sh` の `promote_lastline_trap` が FAIL 側で固定）。
+  なお **host RAM にコピーがある card はそのまま RAM から戻る**（`src/l2_banks.cu:963` の `!v.miss[t]` 枝）ため、
+  bank / GGUF の枝へ進むのは「host copy の無い card」ぶんだけ。層 47 以外の行が `gguf` / `no_entry` に並ぶのは
+  この設計で、`no_entry` は拒否ではなく cut の外側の正当な GGUF 読み（8 章と同じ）。
+
+### 10.2 真因 2 — `all=true` が engine まで届いていなかった（`room_s4b*all` が 4 枚止まり）
+
+- 実測: `room_s4boffall.json` / `room_s4bonall.json` とも `want_banks: 4 / banks_gave: 4 / demote_all: false`。
+  `drive_window.py` 側は `--room-demote-all` を受理して demote 本文へ `all=true` を入れる準備があった
+  （`logs/tmp/gatec_step1/drive_window.py:285` の受理、`:347` で `demote_all=a.room_demote_all`）が、
+  ランナーの `room_run` が `extra` へその旗を入れていなかった（`run_gatec_step1.sh:1097` に追加）。
+  結果、probe B は「枠の 4 枚」を降りただけで、**cut の 11 枚（層 47）を確実に跨ぐ**ための発火にならなかった。
+- 席の裏取り（§9.5）どおり層 47 は cold 側の bank 45・46 から降りはじめるが、席数は per-pool の window floor と
+  L1 自動 offload 幅で動くので **4 枚枠に入るかどうかは運**。`all=true` は「file lane が降ろせるだけ降ろす」
+  （engine 側は `src/l2_banks.cu:2148` の `all || restore_mib <= 0` で全 down を望む）ので、こちらを正典にする。
+- 回帰: probe verdict が第 2 引数に「all=true を届けられたこと」を取る（`demote_all` は drive_window が json へ
+  書く）。mock は `probe_all_wired`（届けられた / PASS）と `probe_all_unwired`（届かず / FAIL）の両方を持つ。
+
+### 10.3 真因 3 — `promote` 応答の `experts` をサーバーが落としていた（4 件の誤 FAIL）
+
+- 実測: 4 本とも `promote.ok=True / took_ms=741..911 / why="the arena is whole again mode=restore"` なのに
+  `experts` キー自体が無い。engine は `tools/sfnx.cpp:178`（`l2_outcome_line`）で `experts=` を出しており、
+  promote 側も `src/l2_banks.cu:2340` で `o.experts = restored` を埋めている。消していたのは
+  `terminal/serve/server.py` の `_l2_view`（`5762-5766` の転写表が status 専用の 17 キーしか写さず、
+  move 専用の `banks` / `experts` / `freed_mib` / `ram_mib` / `pf_bypassed` を捨てていた）。
+- 根治: 同じ表の後に **move 専用 5 字段を「engine の行が named したときだけ」写す**ループを追加
+  （`terminal/serve/server.py:5775-5778`）。`GET /v1/l2/status` はこれらのキーを出さない（`sfnx.cpp:132` の
+  `l2_status_fields` に無い）ので **status 応答の形は 1 キーも増えない**。absent は今でも
+  「この行は move ではなかった」という答えで、値があれば engine の実数。
+- 判定は **「0 行も戻らなかった」と「読み取れない」を分ける**（`room_probe_facts` は experts 不在で -1 を返し、
+  verdict はそれを別の FAIL 文言にする）。mock に `probe_no_experts_key`（FAIL）を追加。
+
+### 10.4 ゲージ C の見え方（`--step4b`）
+
+| 検査 | 読み |
+|---|---|
+| `s4b_probe_off2 / on2` | probe A（2 枚 / `promote mode=restore` / `allow_pf_bypass=0`）。`banks_gave >= 1`・clean 行数 > 0・`promote.experts` があり 1 以上・`demote_all == 0` |
+| `s4b_probe_offall / onall` | probe B（`--room-demote-all` = demote 本文 `all=true` / promote も `all` + `restore`）。同じ 4 項 + `demote_all == 1` |
+| `s4b_bank_rows` | `fnx: l4fill: promote:` 行の 12 字段合計。`rows >= GATEC_S4B_BANK_ROWS`（既定 1）で PASS、硬い拒否（archive / width / names / open / delta / crc）が 1 でもあれば FAIL、`promote` 印字 0 行は FAIL（= engine が自分の集計を言っていない） |
+| `s4boff_quiet` | 既定 OFF Run で `fnx: l4fill:` 印字 0 行（say_since も含まない） |
+| `s4b_promote_ms` | 10a（GGUF strided walk）vs 10b（bank 1 発 pread）の promote 中央値。2 枚枠と all=true 枠の両方を転記 |
+
+### 10.5 検証台帳（2026-12-23 13:25 JST・GPU 非接触）
+
+| 検査 | 実測 | 記録 |
+|---|---|---|
+| Gate A（C++ 44 本） | `cpp_tests=44 pass=43 fail=1 build_diag_total=0`。fail は GPU 要りの `card_check_test` 1 本のみ（既知） | `logs/tmp/s4c_gateA_cpp.txt` |
+| `l4_bank_fill_test` | `ok: 0 failure(s)` — 8 本。**新規 `promote_says_its_own_line`**（別のコールの行を先に積んでから 3 行 x 2 card + 拒否 1 件の差分が `rows 3 / slices 6 / gguf 1 / width 1`、印字は 1 行で `l4fill: promote: 3 row(s)`、Run 総計 4 行は出ない）と `off_is_nothing` の `say_since` 沈黙追加 | `logs/tmp/s4c_tests/results.txt` |
+| 近縁テスト | `l2_bank_pick_test ok` / `bank128_delta_test ok` / `l2_swap_plan_test ok` / `delta_fold_parity: 400 checks, 0 failures` / `conv_budget_test ok` / `l4_catalog_engine_test ok` / `bank_split_test ok` | 同上 |
+| Gate A（Python） | `python_unittest_suites=9 suites_failed=0` / `python_modules_ran=9 tests_ran=302` / `python_failed_lines=0`（`_l2_view` の 5 字段追加で 9 スイート不変） | `logs/tmp/s4c_gateA_py.txt` |
+| Gate B（増分ビルド） | `build_rc=0` / `build_warning_lines=0` / `new_only_warn=0` / `build_error_lines=0` | `logs/tmp/s4c_gateB.txt` |
+| Gate B（resource usage） | 基準 `logs/tmp/s3i_res.txt`（7,533 行 / 3,542 シンボル）に対し `res_lines=7533`・`raw_diff_lines=0`・`existing_symbol_changed_or_gone=0`・`added_symbol_records=0`（**新規カーネル 0**） | `logs/tmp/s4c_res.txt` / `s4c_res_diff.txt` |
+| ELF 構成 | `sm_75 34 / sm_120 35 / sm_120a 1`（不変） | `logs/tmp/s4c_gateB.txt` |
+| 新ビルド MD5 | `6b413ea9d07f552a12ce9ae02f23d8af`（`build_sm75/src/split/strata-split-2`） | 同上 |
+| 出荷バイナリ | `7eb606540e4b51cf0e62c7dc9229582f`（本番稼働のまま・無傷） | 同上 |
+| ランナー構文 | `bash -n run_gatec_step1.sh` RC=0 | — |
+| `--step4a --dry-run` | `PASS 18 / WARN 1 / FAIL 0`（rc=0） | `logs/s4c_dry4a.log` |
+| `--step4b --dry-run` | `PASS 19 / WARN 0 / FAIL 0`（`stage_binary PASS` = stage MD5 `6b413ea9…` 同期済み） | `logs/s4c_dry4b.log` |
+| mock ハーネス | `MOCK: PASS（51 関数を実呼び / 未定義変数 0 件 / 判定向き 162 件すべて一致）`。新規: `promote_lines_two` / `promote_fields_sum` / `promote_mib_sum` / `promote_sum_engaged` / `promote_lastline_trap`（FAIL）/ `promote_lines_none` / `probe_all_wired` / `probe_all_unwired`（FAIL）/ `probe_no_experts_key`（FAIL） | `logs/s4c_mock.log` |
+
+**実機の次の一手**: `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step4b`。
+`l4fill: promote:` 行数 0 / `experts` 欠落 / `demote_all` 不一致は、いずれも**別々の文言**で FAIL になる。

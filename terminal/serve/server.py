@@ -5764,6 +5764,17 @@ class Service:
                   "last_promote_ms", "bank_cls", "bank_cls_hot_banks", "bank_tenants"):
             if raw.get(k) is not None:
                 view[k] = raw[k]
+
+        # The move-only figures: what one L2DEMOTE / L2PROMOTE did, spelled by tools/sfnx.cpp's l2_outcome_line
+        # (banks, experts, freed_mib, ram_mib, pf_bypassed). They were dropped here, so a promote answered 200 with the
+        # tier's shape and never said how many rows it wrote back: a run that restored 254 experts and one that restored
+        # none produced the same document, and the gate read the silence as "nothing came back"
+        # (run/20261223-125426 - every promote's `experts` was absent). GET /v1/l2/status prints none of these keys, so
+        # a status view keeps exactly the keys it always had: absent still means "this line was not a move", and a value
+        # is the engine's own figure for the move it just made.
+        for k in ("banks", "experts", "freed_mib", "ram_mib", "pf_bypassed"):
+            if raw.get(k) is not None:
+                view[k] = bool(raw[k]) if k == "pf_bypassed" else int(raw[k])
         for dst, src in (("enabled", "enabled"), ("l2_pf_active", "l2_pf_active"),
                          ("freed_vram_bytes", "freed_bytes"), ("ram_delta_bytes", "ram_bytes")):
             if raw.get(src) is not None:

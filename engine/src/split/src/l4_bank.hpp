@@ -357,9 +357,41 @@ inline bool has_ledger() { return detail::ledger_slot() != nullptr; }
 // The counts, and the one line that says them. Off, neither says nor prints anything.
 inline const Counts& counts() { return detail::st().c; }
 
-inline void say(const char* at) {
-    if (!on()) return;   // off: the tier never came here, and if it did, it has nothing to report
-    const Counts& c = detail::st().c;
+// A copy taken under the same mutex the fill writes under, so a caller that wants to measure one call can hold a
+// reading of the ledger without racing the row that is being copied.
+inline Counts snapshot() {
+    std::lock_guard<std::mutex> lk(detail::st().mu);
+    return detail::st().c;
+}
+
+// What one call moved: the difference between two readings, field by field. Nothing here clamps at zero -- if a
+// difference ever went negative the ledger itself broke, and a clamp is how that fact stops being visible.
+inline Counts since(const Counts& now, const Counts& base) {
+    Counts d;
+    d.rows = now.rows - base.rows;
+    d.bytes = now.bytes - base.bytes;
+    d.slices = now.slices - base.slices;
+    d.pread_ms = now.pread_ms - base.pread_ms;
+    d.banks = now.banks - base.banks;
+    d.gguf = now.gguf - base.gguf;
+    d.no_entry = now.no_entry - base.no_entry;
+    d.archive = now.archive - base.archive;
+    d.width = now.width - base.width;
+    d.name = now.name - base.name;
+    d.open = now.open - base.open;
+    d.delta = now.delta - base.delta;
+    d.crc = now.crc - base.crc;
+    return d;
+}
+
+// Everything the rate limiter watches: any of the columns moving is a thing that happened.
+inline long long moved(const Counts& c) {
+    return c.rows + c.slices + c.gguf + c.no_entry + c.archive + c.width + c.name + c.open + c.delta + c.crc;
+}
+
+// The one line, spelled once. Every column is a figure a Gate C line reads, so both the running ledger and a single
+// call's difference print through this: a field added here is in both, and a field renamed there cannot drift.
+inline void say_fields(const char* at, const Counts& c) {
     std::fprintf(stderr,
                  "fnx: l4fill: %s: %lld row(s) and %.2f MiB gathered out of .bank128 in %lld ms (%lld bank file(s) "
                  "opened, %lld slice(s)); GGUF answered %lld, refused no entry %lld, archive %lld, width %lld, "
@@ -368,19 +400,41 @@ inline void say(const char* at) {
                  c.no_entry, c.archive, c.width, c.name, c.open, c.delta, c.crc);
 }
 
+inline void say(const char* at) {
+    if (!on()) return;   // off: the tier never came here, and if it did, it has nothing to report
+    say_fields(at, detail::st().c);
+}
+
 // Print at most once every five seconds, and only when something new happened. A refill boundary runs between two
-// tokens, and a line per boundary would bury the run in its own bookkeeping.
+// tokens, and a line per boundary would bury the run in its own bookkeeping. This is the wrong tool for a batch: a
+// promote restores a few hundred rows inside one second, so the only line its own rate-limited say gets is the one
+// printed on the first row (run/20261223-125426 printed "GGUF answered 2, refused no entry 1" for a 127-row and a
+// 254-row hand-back). The batch asks for its own line below, and this one keeps the boundary quiet.
 inline void say_if_moved(const char* at) {
     if (!on()) return;
+    std::lock_guard<std::mutex> lk(detail::st().mu);
     detail::State& s = detail::st();
-    const long long moved = s.c.rows + s.c.gguf + s.c.no_entry + s.c.archive + s.c.width + s.c.name + s.c.open +
-                            s.c.delta + s.c.crc;
-    if (moved == s.last_say_rows) return;
+    const long long moved_now = moved(s.c);
+    if (moved_now == s.last_say_rows) return;
     const long long now = detail::now_ms();
     if (s.last_say_rows >= 0 && now - s.last_say_ms < 5000) return;
-    s.last_say_rows = moved;
+    s.last_say_rows = moved_now;
     s.last_say_ms = now;
-    say(at);
+    say_fields(at, s.c);
+}
+
+// One line about one call: the same twelve columns, read as the difference between the ledger the caller took before
+// the batch and the ledger it stands at now. Not rate limited, because a batch is one event and its number is the
+// whole batch -- which is what a Gate C line has to be able to read ("this promote answered N rows out of a bank,
+// the rest out of the model's mapping, refused these for these reasons"). Still silent with FNX_L4_BANK_FILL off,
+// and it leaves the limiter's witness where this call actually stands, so the boundary line does not repeat it.
+inline void say_since(const char* at, const Counts& base) {
+    if (!on()) return;   // off: this call never asked the banks anything, so it has nothing to say
+    std::lock_guard<std::mutex> lk(detail::st().mu);
+    detail::State& s = detail::st();
+    say_fields(at, since(s.c, base));
+    s.last_say_rows = moved(s.c);
+    s.last_say_ms = detail::now_ms();
 }
 
 // Open one bank for the arena, once per file, and remember a refusal the way engine.cu:1925 does for the

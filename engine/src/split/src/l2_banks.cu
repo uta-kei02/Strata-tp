@@ -2280,6 +2280,12 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots, con
     const Standstill quiet = standstill_drained();
     long long restored = 0;
     bool copy_failed = false;
+    // Where the bank ledger stood before this batch. A promote is one event, and its Gate C number is the whole
+    // batch: the per-row line inside fill_row() is rate limited to one every five seconds, so a hand-back of a few
+    // hundred rows that finishes in under one leaves only the reading taken on its first row in the log
+    // (run/20261223-125426 printed "GGUF answered 2, refused no entry 1" for 127 and 254 restored rows). The line
+    // below is this call's difference, printed once, and FNX_L4_BANK_FILL off never takes the reading or says it.
+    const fnx::l4bank::Counts l4_base = fnx::l4bank::on() ? fnx::l4bank::snapshot() : fnx::l4bank::Counts{};
     std::vector<Victim> keep;
     keep.reserve(s.out.size());
     std::vector<Victim> home;   // rows back in the arena, whose held bytes can go once the workers let them
@@ -2296,6 +2302,7 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots, con
         ++restored;
         home.push_back(v);
     }
+    fnx::l4bank::say_since("promote", l4_base);   // off: one test on the knob, and nothing printed
 
     bool relayout_ok = true;
     if (dec::map(0) != nullptr) {

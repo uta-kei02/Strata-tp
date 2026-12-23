@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -888,6 +889,7 @@ static int off_is_nothing() {
         l4bank::fill_card(47, 0, 0, buf.data(), f.a.seat(0), w);
         l4bank::say("off");
         l4bank::say_if_moved("off");
+        l4bank::say_since("promote", l4bank::Counts{});
         std::fflush(stderr);
         close(fd);
         dup2(saved, 2);
@@ -1058,6 +1060,98 @@ static int pricing_asks_quietly() {
 }
 
 
+// A batch is one event, so it gets exactly one line. A promote restores a few hundred rows inside a second, and the
+// line inside fill_row() is rate limited to one every five seconds -- so the only reading a hand-back ever leaves in
+// the log is the one taken on its first row (run/20261223-125426: a 127-row and a 254-row promote printed "GGUF
+// answered 2, refused no entry 1" and nothing else). l4bank::say_since() prints the difference between the ledger the
+// caller took before the batch and the ledger after it, and this scenario is that shape: work from an earlier call
+// first, so a difference that prints the run's totals instead of its own is caught, then three bank rows for two
+// cards plus one refused row, then the line itself.
+static int promote_says_its_own_line() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why) || !describe(f.b, why)) {
+        std::printf("FAIL: a fixture layer was refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    Geom g16 = geom47();
+    g16.layer = 16;
+    if (!describe(g16, why)) {
+        std::printf("FAIL: layer 16 refused layer 47's geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    std::string w;
+    std::vector<char> buf(f.a.wide_bytes(), 0);
+
+    // Somebody else's call first: a batch line that repeats the run's totals is only visible against a ledger that
+    // already holds something.
+    if (!l4bank::fill_card(f.a.layer, f.rows47[0], 0, buf.data(), f.a.seat(0), w)) {
+        std::printf("FAIL: the row before the batch did not answer out of its bank: %s\n", w.c_str());
+        return fails + 1;
+    }
+    const l4bank::Counts base = l4bank::snapshot();
+    check(base.rows >= 1, "and the reading a batch takes already holds the earlier call's row");
+
+    // The batch: three rows out of a bank, both cards, and one row a bank cannot answer at this width.
+    int landed = 0;
+    for (int k = 1; k < 4 && k < (int) f.rows47.size(); ++k)
+        for (int t = 0; t < 2; ++t)
+            if (l4bank::fill_card(f.a.layer, f.rows47[k], t, buf.data(), f.a.seat(t), w)) ++landed;
+    check(landed == 6, "the batch landed three bank rows for two cards (landed " + std::to_string(landed) + ")");
+    w.clear();
+    check(!l4bank::fill_card(16, 96, 0, buf.data(), f.a.seat(0), w), "and refused one row cut at another width");
+
+    const l4bank::Counts now = l4bank::snapshot();
+    const l4bank::Counts d = l4bank::since(now, base);
+    check(d.rows == 3 && d.slices == 6, "the difference names the batch, not the run: rows " + std::to_string(d.rows) +
+                                            " / slices " + std::to_string(d.slices));
+    check(d.gguf == 1, "the row that went to the model's mapping is in this call's GGUF column");
+    check(d.width == 1 && d.no_entry == 0 && d.crc == 0 && d.name == 0,
+          "and the reason it refused is the width column, not another one's");
+    check(d.bytes == (long long) (3ull * f.a.arena()), "with the bytes that actually landed (was " +
+                                                          std::to_string(d.bytes) + " of " +
+                                                          std::to_string(3ull * f.a.arena()) + ")");
+
+    // The line itself: exactly one, labelled with the call, carrying the difference and not the totals.
+    std::fflush(stderr);
+    const int saved = dup(2);
+    const std::string logpath = scratch() + "/promote_line.txt";
+    const int fd = open(logpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        std::printf("FAIL: cannot open a file to catch the batch line\n");
+        return fails + 1;
+    }
+    dup2(fd, 2);
+    l4bank::say_since("promote", base);
+    std::fflush(stderr);
+    close(fd);
+    dup2(saved, 2);
+    ::close(saved);
+    FILE* rd = std::fopen(logpath.c_str(), "rb");
+    std::string text;
+    if (rd) {
+        char chunk[4096];
+        std::size_t got = 0;
+        while ((got = std::fread(chunk, 1, sizeof(chunk), rd)) > 0) text.append(chunk, got);
+        std::fclose(rd);
+    }
+    const int lines_written = (int) std::count(text.begin(), text.end(), '\n');
+    check(lines_written == 1, "one line for one call (" + std::to_string(lines_written) + " written)");
+    check(text.rfind("fnx: l4fill: promote: 3 row(s) ", 0) == 0, "labelled with the call: " + text.substr(0, 60));
+    check(text.find("6 slice(s)") != std::string::npos, "with the gathers this call made");
+    check(text.find("GGUF answered 1,") != std::string::npos, "with this call's GGUF answer");
+    check(text.find("width 1,") != std::string::npos, "and the refusal in the column that names it");
+    check(text.find(std::to_string(now.rows) + " row(s)") == std::string::npos,
+          "never the run's total of " + std::to_string(now.rows) + " rows: " + text.substr(0, 60));
+    return fails;
+}
+
 // ------------------------------------------------------------------ the runner
 //
 // The one rule about a card's FF slice. A two-card run's first card starts at 0, and l2_banks.cu's file_geo() used
@@ -1129,6 +1223,7 @@ int main() {
         {"refusals", refusals, "1", cat.c_str()},
         {"geometry_refusals", geometry_refusals, "1", cat.c_str()},
         {"pricing_asks_quietly", pricing_asks_quietly, "1", cat.c_str()},
+        {"promote_says_its_own_line", promote_says_its_own_line, "1", cat.c_str()},
         {"slice_shape_rule", slice_shape_rule, "", ""},
     };
     for (const Case& cse : cases) bad += run_case(cse);
