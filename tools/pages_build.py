@@ -483,7 +483,7 @@ def lang_for(text):
 
 
 NAV = [
-    ("index.html", "Home"),
+    ("", "Home"),
     ("README.html", "README"),
     ("README.ja.html", "日本語"),
     ("docs/step5_dynamic_catalog_staging_design.html", "Step 5 design"),
@@ -492,19 +492,31 @@ NAV = [
 ]
 
 
+def root_href(out_rel):
+    """The site root as a relative link -- ``./`` from a root page, ``../`` from ``docs/`` -- because the
+    canonical URL of the home page is ``.../`` and a nav that points at ``index.html`` would create a
+    second address for the same page. The link is the directory itself: ``index.html/`` with a trailing
+    slash is a path GitHub Pages does not serve."""
+    here = posixpath.dirname(out_rel)
+    return "./" if not here else "../" * (here.count("/") + 1)
+
+
 def nav_html(out_rel):
     here = posixpath.dirname(out_rel)
     items = []
     for target, label in NAV:
+        if not target:
+            items.append('<a href="%s">%s</a>' % (root_href(out_rel), label))
+            continue
         href = posixpath.relpath(target, here) if here else target
         items.append('<a href="%s">%s</a>' % (href, label))
     return ('<nav class="top"><a class="brand" href="%s">Strata-TP</a><span class="spacer"></span>%s</nav>'
-            % (posixpath.relpath("index.html", here) if here else "index.html", "".join(items)))
+            % (root_href(out_rel), "".join(items)))
 
 
 def render_page(title, description, out_rel, body, source_rel, updated):
-    here = posixpath.relpath("index.html", posixpath.dirname(out_rel)) if posixpath.dirname(out_rel) else "index.html"
-    canonical = "%s/%s" % (SITE, out_rel)
+    here = root_href(out_rel)
+    canonical = SITE + "/" if out_rel == "index.html" else "%s/%s" % (SITE, out_rel)
     source = "https://github.com/%s/blob/%s/%s" % (REPO, BRANCH, source_rel)
     lang = lang_for(body)
     return """<!doctype html>
@@ -597,12 +609,12 @@ def git_dates(rels):
 
 
 def sitemap(rows, dates):
-    urls = [("index.html", dates.get("README.md", ""))]
+    urls = [("", dates.get("README.md", ""))]
     urls += [(r["out"], dates.get(r["rel"], "")) for r in rows]
     entries = []
     for loc, when in urls:
         lastmod = "\n  <lastmod>%s</lastmod>" % when if when else ""
-        entries.append("<url>\n  <loc>%s/%s</loc>%s\n</url>" % (SITE, loc, lastmod))
+        entries.append("<url>\n  <loc>%s%s</loc>%s\n</url>" % (SITE, "/" + loc if loc else "/", lastmod))
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/'
             'sitemap/0.9">\n%s\n</urlset>\n' % "\n".join(entries))
 
