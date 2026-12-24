@@ -772,7 +772,7 @@ Step 4 側の残り WARN（本番挙動ではなく opt-in 側の性能WARNと�
 ## 10. Step 5b as-built（2026-12-24 実装 / 載せた場所と実測）
 
 §4 の計画を `feat/step5b-l5-to-l4-staging` に載せた結果。**この §10 が現時点の一次事実**で、
-§4.6 に書ききれなかった差分・実測・残課題をここに集める（実機 Gate C は未実行 / §10.9）。
+§4.6 に書ききれなかった差分・実測・残課題をここに集める（実機 Gate C の確定記録は §10.11）。
 
 ### 10.1 変更面（CUDA は 1 行も触っていない）
 
@@ -948,8 +948,10 @@ fnx: l4stage: <promote|evict|refuse>: ok=<0|1> <detail> in <ms> ms: gen A -> B;
   `--step4d` `PASS 28`・`--step5a` `PASS 28`・`--step5b` `PASS 28`（いずれも **WARN 0 / FAIL 0**、
   `CUDA_VISIBLE_DEVICES=""`）/ `mock/mock_check.sh` **RC=0**（86 関数を実呼び / 判定向き 308 件すべて一致、
   `s5b_*` 21 件を含む / `logs/tmp/s5b_mock.txt`）。
-- **実機 Gate C は未実行**。手元確認は
-  `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5b`（8010 を一時的に止め、最後に復旧する）。
+- 実機 Gate C の確定記録は §10.11。手元確認は
+  `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5b`（Run 1〜14b のフル累積 / 約 20 分）、
+  Step 5b 単体だけ速く見返す場合は `--step5b-only`（約 4〜5 分 / §10.11 の 2 本目のときに作った）。
+  どちらも 8010 を一時的に止め、最後に復旧する。
 
 ### 10.10 Step 5c / Step 6 へ残した境界
 
@@ -965,3 +967,74 @@ fnx: l4stage: <promote|evict|refuse>: ok=<0|1> <detail> in <ms> ms: gen A -> B;
 - **行単位の部分昇格（128 MiB 未満）は無い**。昇格単位は asset（1 枚）で、`StageGroup` は
   同一 `row_base` を束ねる。より細かい粒度は Step 5c の候補。
 - quota 天井の下で退避が 1 pass 16 枚ずつしか進まない（`kEvictMax`）。大きな天井変更は数 pass かける。
+
+### 10.11 実機 Gate C 確定記録（`run/20261224-114533` → `-123811` → `-130203`）
+
+同じ 1 バイナリ（`STAGE_MD5 = f49c13b1c4528e67e69835ac25eb0f50` / §10.8 の Gate B 品）で 3 本走らせた。
+**エンジン側は無罪**で、割れた 4 件（1 本目の `det_sanity` 3 件・2 本目の `s5b_ledger_flipped` 1 件）は
+いずれもランナー側の計測の欠陥だった。確定値は 3 本目の **`PASS 45 / WARN 2 / FAIL 0`**。
+
+#### 1 本目 `run/20261224-114533` — フル累積 `--step5b`（`PASS 136 / WARN 21 / FAIL 3`）
+
+- Run 1〜13b（Step 1〜5a の回帰）はすべて `FAIL 0`。
+- **Run 14a / 14b の Step 5b 本体 11 項目は初発で全 PASS**。昇格 1 行の実測
+  （`logs/tmp/gatec_step1/run/20261224-114533/s5bon/strata-tp.log:159`）:
+  `fnx: l4stage: promote: ok=1 ledger 0 row_base 24064: 1 bank(s) [gatec-l47-0008.bank128] to nvme, 50 row(s), 128 MiB, crc re-read 1 in 7439 ms: gen 0 -> 1`
+  （`asked 1 / groups 1 / promoted 1 / refused 0 (crc 0, disk 0, cap 0) / skipped 0 / retried 0 / evicted 0 / dropped 0 / republish 1`）。
+- 残った FAIL 3 件は `det_sanity_s5bprobe` / `det_sanity_s5bbefore` / `det_sanity_s5bafter` の
+  「`det_s5boff.json` / `det_s5bon.json` が無い / 空」で、`det_run` が実際に書く
+  `det_s5bprobe.json` / `det_s5bbefore.json` / `det_s5bafter.json` と判定側の tag だけがズレていた。
+- 採取済み 3 本へ `det_sanity()` と同一の python を手動適用した実測（`logs/tmp/s5b_det_sanity_body.py`）:
+
+  | 生成物 | `finish` | 文字化け | 素数列挙 | 手動判定 |
+  |---|---|---|---|---|
+  | `det_s5bprobe.json`（956 B） | `stop` | 0 | 20 個（昇順） | **PASS** |
+  | `det_s5bbefore.json`（1,340 B） | `length` | 0 | 10 個（末尾 `"3"` は 31 の途中 = `max_tokens` 打ち切り） | WARN（内容異常 0） |
+  | `det_s5bafter.json`（955 B） | `stop` | 0 | 20 個（昇順） | **PASS** |
+
+  `probe` と `after` の sha256 が一致（`7a1f4bc6c323b7f1…`）= **platter→SSD 昇格の前後で答が動いていない**。
+
+#### 2 本目 `run/20261224-123811` — `--step5b-only`（`PASS 44 / WARN 2 / FAIL 1`）
+
+- `det_sanity` 3 件は tag 整合で消えた。Step 5b 本体は **`2,007 ms`** で完走（`gen 0 -> 1` / `refused 0`）。
+- 唯一の FAIL `s5b_ledger_flipped` は **before 採取が late** だった。`MT0="$(stat -c %Y …)"` を
+  `boot_run s5bon` のあとで読んでいたため 2,007 ms の `rename` に間に合わず、
+  `1798083697 -> 1798083697`（同一秒）を観測した。実体は inode `711224`・`1798083697.088413700`
+  へ差し替わっており、前 Run（`-114533`）の payload mtime `1798081840` から確かに動いている。
+  **エンジン側は置換を完遂していた**（Run 14a の `s5b_off_no_write` は同じ boot 後採取で偶然 PASS して
+  いただけ）。
+- ランナー修正（`logs/tmp/gatec_step1/run_gatec_step1.sh`）: ① before 採取を **14a の boot より前**へ
+  （`:4554-4555` / 14a の不変比較と 14b の置換比較の両方へ渡す）、② 置換判定を **inode 第一・
+  秒+ナノ秒第二**へ（`s5b_payload_stat` `:2035` / `s5b_ts_gt` `:2042` / `s5b_payload_verdict` `:2060`）。
+  `bash` の `[ -gt ]` が小数を弾くので `%.9Y` は秒と固定幅 9 桁へ分解して比べる。
+- 回帰防止として `mock/mock_check.sh` へ 17 件 + 静的確認 `s5b_pre_stat_before_boot`（`:1598-1622`）と
+  `det` tag 整合検査 `det_tag_matches_output`（`:1597-1629`）を追加した。変異 2 本（before 採取を boot
+  後へ戻す / boot 後に stat を取り直させる）で FAIL が出ることを確認
+  （`logs/tmp/s5brunner_preboot_check.txt`）。モック本体は **RC=0**（89 関数を実呼び / 判定向き 326 件が
+  一致 / 未定義変数 0 件）。あわせて約 4〜5 分の `--step5b-only`（前提 → 資産 → 8010 停止 →
+  `s5b_assets` → Run 14a → Run 14b → 終端）を追加し、フル累積の `--step5b` は無変更。
+
+#### 3 本目 `run/20261224-130203` — `--step5b-only` 最終確定（`PASS 45 / WARN 2 / FAIL 0`）
+
+| 検査 | 実測 |
+|---|---|
+| `s5b_off_quiet`（14a） | `FNX_L5_STAGE` 未指定で `l4stage:` 印字 0 行・書きかけ `.tmp` 0 個・platter 読み 0 バイト（拒否そのものは 1 件出ている = トラップ台帳は効いている） |
+| `s5b_off_no_write`（14a） | 台帳 md5 `f3e6f56de7af` と payload の inode `711224`・mtime `1798083697.088413700`（boot 前採取比）が不変。コピーも rename も read-modify-write も 1 バイトも起きていない / thread 32 本は engine 標準の並び |
+| `s5b_trap_refused`（14b） | platter バンクの帰化席が 1 行拒否された（`l4cat: naturalize:` / 同じ 1 行が 14a にもある = 発火条件が揃った） |
+| `s5b_fired` | `fnx: l4stage: promote: ok=1 ledger 0 row_base 24064: 1 bank(s) [gatec-l47-0008.bank128] to nvme, 50 row(s), 128 MiB, crc re-read 1 in 2013 ms: gen 0 -> 1`（`run/20261224-130203/s5bon/strata-tp.log:158`） |
+| `s5b_gen_moved` | 対になる `fnx: l4cat: stage: ok=1 gen 0 -> 1 in 1 ms`（`:157` / republish 1 回。`FNX_L4_CATALOG_RELOAD` 未設定でも `generations_armed()` が門なので世代が返る） |
+| `s5b_platter_read` / `s5b_no_refusal` | platter を 1 枚 128 MiB 読み、working drive へ 128 MiB（50 行ぶん）置いて crc を読み直した（rename は読み直した crc が一致したときだけ）。`refused 0 (crc 0, disk 0, cap 0)`・`skipped 0`・`retried 0`・`evicted 0`・`dropped 0` |
+| `s5b_ledger_flipped` | 台帳から `${ZB128_HDD}` の asset が 0 件になり（`.lock` + read-modify-write + `.tmp` → `fsync` → 原子的 `rename`）、payload は **inode `711224 -> 711203`**・mtime `1798083697.088413700 -> 1798085127.597069700`・`.idx` は `tier_hint=nvme`。platter 原本は残っている（退避は manifest 1 行で戻せる / archive を食べていない）で `.tmp` 残 0 個 |
+| `s5b_archive_released` | 昇格後の greedy 1 本でも `promote 1 行 / refuse 0 行` から増えない = 昇格そのものの 1 行のまま新しい拒否が 0（台帳が nvme を答えるので `l4_catalog.hpp` の archive gate が通る） |
+| `s5b_banks_after` | バンクを working drive へ写したあとも `banks_active 48/48`（昇格は解決表の入れ替えで席を落としていない） |
+| `s5b_vmswap` | `VmSwap 5,444,220 kB -> 5,444,084 kB`（128 MiB のコピーは worker 側の page cache / 新規 pinned 0・mlock 増 0・新規 CUDA stream 0・thread 33 本） |
+| 終端 | `prod_restore` rc=0 / 8010 `/health=200`（90s で復旧）/ kernel ログに `Xid` 0 件 |
+
+- WARN 2 件はどちらも生成途中切れの話で、内容異常は 0（`det_sanity_s5bafter`: 素数 19 個・
+  `finish=length` / `s5b_stage_det`: greedy near-tie 分岐で共通前頭 52/263 文字。同一 8010 バイナリでも
+  run 間で sha が動く実測は `run/20261224-001413` と `run/20261224-010112` の `det_prod_base` にある）。
+- §10.10 に残した課題（位相ゲート未実装・`POSIX_FADV_DONTNEED` の drain 未実装）はこの 3 本では
+  表面化していない（`s5b_vmswap` PASS・hot path 側へ新しい拒否 0 行）。効き始めたら
+  `FNX_L5_STAGE_KBPS`、次に 5c の位相ゲート、の順で絞る。
+- Run は `logs/tmp/gatec_step1/stage_strata` の stage 版で回しており、出荷
+  `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` のまま（8010 は停止と復旧のみ）。
