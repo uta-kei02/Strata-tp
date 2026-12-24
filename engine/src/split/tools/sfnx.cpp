@@ -47,6 +47,7 @@
 #include "../src/env.hpp"
 #include "../src/l4_reload.hpp"
 #include "../src/l4_stage.hpp"
+#include "../src/l6_direct.hpp"
 #include "../src/l2_bank_class.hpp"
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
@@ -1345,6 +1346,10 @@ struct Server {
                 if (fnx::seat::may_hydrate(quiet, hydrate_rows)) {
                     e.naturalize_seats();
                     e.zero_hydrate(hydrate_rows);
+                    // Step 6a's idle tick: the seat fills and the queued cuts run here, between windows, so Step 6a
+                    // starts no thread of its own and a request that lands still wins the boundary. Off, the call
+                    // answers on the door test and does nothing at all.
+                    if (fnx::l6direct::direct_armed()) fnx::l6direct::pump();
                 }
                 continue;
             }
@@ -1564,6 +1569,15 @@ unsigned long long stage_republish(const char* at) {
     return again.ok ? again.gen : 0;
 }
 
+// Step 6a's way into the same machinery, for the same reason and by the same one line: src/l6_direct.hpp gathers a
+// platter GGUF into a bank and appends its asset to a ledger, then asks for the table to be turned over. The list
+// stays this process's own -- a cut adds an asset to a manifest already on the list, never a new manifest -- so the
+// list rule src/l4_reload.hpp:126 keeps is satisfied without FNX_L4_CATALOG_RELOAD_ALLOW_LIST.
+unsigned long long l6_republish(const char* at) {
+    const fnx::l4reload::Report again = fnx::l4reload::run(nullptr, at ? at : "l6direct");
+    return again.ok ? again.gen : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1652,6 +1666,15 @@ int main(int argc, char** argv) {
             // never deleted. Off -- and in every run that has ever booted -- this is one call that returns on the
             // first test, prints nothing and touches nothing.
             fnx::l4stage::report_orphans();
+        }
+        // Step 6a: the experts that sleep in a GGUF, read where they sleep (src/l6_direct.hpp). Armed, one hook is
+        // handed over and the virtual bank tables are built once here -- header bytes only, no tensor body, no
+        // thread -- so every later read is a pread through a table nobody has to build again. Off, which is every
+        // run that has ever booted, both lines are a call that returns on the first test: no table, no descriptor,
+        // no drive byte, no word in the log.
+        if (fnx::l6direct::direct_armed()) {
+            fnx::l6direct::bind_republish(&l6_republish);
+            fnx::l6direct::boot_report();
         }
         // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
         // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
