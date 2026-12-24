@@ -1655,3 +1655,5 @@ staged `128 MiB`、罠 `gatec-l47-0008.bank128`、victim `gatec-l47-0010.bank128
 bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c-only   # Run 15a / 15b だけ / 実測 約 5 分
 bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c        # Run 1..15b のフル累積
 ```
+
+次の段（128 MiB をどこから取り、L2 のバイトをいつ量子化するか）は `docs/step6_idle_quant_and_heterogeneous_routing_design.md` に起案する。
