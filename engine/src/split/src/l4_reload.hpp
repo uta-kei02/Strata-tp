@@ -37,6 +37,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "l4_bank.hpp"
@@ -85,17 +86,33 @@ inline void say(const Report& r, const char* at) {
 // One reload. `list` empty means "the ledgers this process started with", which is the only thing the default answers;
 // anything else needs FNX_L4_CATALOG_RELOAD_ALLOW_LIST. Returns the report and says the line; the caller answers its
 // own protocol with the same figures.
+//
+// Two doors can put a generation in front of the engine. Step 5a's is FNX_L4_CATALOG_RELOAD, asked by a control line;
+// Step 5b's is a promotion, asked by the staging worker the moment a bank has landed and its ledger has been renamed
+// (src/l4_stage.hpp). With neither -- every run that has ever booted -- this answers "not attempted" on one test: no
+// line, no allocation, no thread, and the seat table stays the one the load boundary handed over.
+//
+// The lock is not a hot-path lock. Step 5a had exactly one caller (the control queue, which runs between windows), so
+// publish() and adopt() never met; Step 5b adds a second one that runs whenever a copy finishes, and two reloads
+// going at once would build two tables and reconcile the lease pool twice underneath them. Nothing but a reload or a
+// promotion ever takes it, and a run with both doors shut never reaches it.
+inline std::mutex& reload_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 inline Report run(const char* list, const char* at = "reload") {
     Report r;
     r.list = (list && *list) ? list : cat::knob();
     const long long t0 = fnx::l4bank::detail::now_ms();
 
-    if (!cat::reload_armed()) {
+    if (!cat::generations_armed()) {
         r.why = "FNX_L4_CATALOG_RELOAD is off, so no table was re-read";
         r.ms = fnx::l4bank::detail::now_ms() - t0;
         return r;   // not attempted: nothing is printed, nothing moved, and the run is the run it was
     }
     r.attempted = true;
+    std::lock_guard<std::mutex> one(reload_mutex());
 
     // What is standing in front of the engine right now, and what it answered. Read once, before anything moves --
     // and before the list check, because a refusal has to be able to say which generation it left standing.

@@ -46,6 +46,7 @@
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/l4_reload.hpp"
+#include "../src/l4_stage.hpp"
 #include "../src/l2_bank_class.hpp"
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
@@ -1547,6 +1548,18 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::_Exit(1);
 }
 
+// Step 5b's way into the generation machinery. src/l4_stage.hpp reaches the table through one function pointer rather
+// than an include -- src/l4_reload.hpp reads src/l4_bank.hpp, and reaching back from there would turn the tier into
+// a single header -- so whoever can see both, which is this file, hands the hook over. The worker calls it the moment
+// a promoted bank's ledger has been renamed: run() re-reads the ledgers this process booted with and, if they open
+// clean, publishes the next generation, so the window after the promotion answers the promoted rows out of the
+// working drive. A reload that is refused leaves the generation exactly where it stood, and the l4stage: line says so
+// as "gen A -> A"; the bank is on the drive and the next promotion, or a control reload, picks it up.
+unsigned long long stage_republish(const char* at) {
+    const fnx::l4reload::Report again = fnx::l4reload::run(nullptr, at ? at : "stage");
+    return again.ok ? again.gen : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1625,6 +1638,13 @@ int main(int argc, char** argv) {
             // ... and only when the seat table can be swapped at all (src/l4_reload.hpp): absent means the door is
             // shut, so a front end never sends a line this run would refuse
             (fnx::l4cat::reload_armed() ? " l4_reload=1" : ""));
+        // Step 5b: the platter bank a refused row keeps asking for, brought onto the working drive while the run goes
+        // on answering tokens (src/l4_stage.hpp). Armed, the ear goes up and one worker starts; off -- every run that
+        // has ever booted -- both lines answer on one test each, so no thread, no job book and no word appears.
+        if (fnx::l4stage::stage_armed()) {
+            fnx::l4stage::bind_republish(&stage_republish);
+            fnx::l4stage::start();
+        }
         // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
         // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
         say("READY " + std::to_string(a.max_ctx) + " stop tap");
