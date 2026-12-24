@@ -375,8 +375,10 @@ MANIFEST --reload_mutex() で republish → adopt()--> RELOAD --> DONE
 ### 7.1 Step 6a — 最小 L3 固定席プール ＋ SSD GGUF 直接解決（HDD は cut 付き昇格）
 
 - 範囲：1 expert 同期 `pread`（§3.5・§4.1）、L3 固定席プール（§3.3）、HDD cut（§4.2）。
-- ノブ（すべて既定 OFF）：`FNX_L6_DIRECT`（`0`）、`FNX_L6_DIRECT_L3_MIB`（`0`＝席プール無し）、
-  `FNX_L6_CUT`（`0`）。二重門は Step 5 と同様に `FNX_L4_CATALOG` との AND。
+- ノブ（すべて既定 OFF）：`FNX_L6_DIRECT`（未指定＝OFF）、`FNX_L6_DIRECT_L3_MIB`（`0`＝席プール無し）、
+  `FNX_L6_CUT`（未指定＝OFF）。二重門は Step 5 と同様に `FNX_L4_CATALOG` との AND。
+  実装で増えた補助ノブ 4 個（`FNX_L6_DIRECT_FILL_MIB` / `FNX_L6_DIRECT_DRAIN` /
+  `FNX_L6_DIRECT_GATE_MAX_WAIT_MS` / `FNX_L6_DIRECT_LOG_EVERY`）の既定値は §10.2 に書く。
 - ログ：`fnx: l6direct: ok=1 …`（1 行、§5.4 の様式）。
 - Gate A（CPU 単体）：1 expert = 3 extent 解決／1 bank が 4 シャードに跨ぐケース／OFF 時 I/O 0・印字 0・
   スレッド 0／席押し出しが writeback 0／参照 0 確認まで解放しない／extent 範囲外読み拒否。
@@ -416,20 +418,29 @@ MANIFEST --reload_mutex() で republish → adopt()--> RELOAD --> DONE
 ## 8. 実装前にユーザー確認が必要な判断点（4 点）
 
 1. **着手順**
+   - **確定（2026-12-25）: 案 A**。6a を `engine/src/split/src/l6_direct.hpp` として実装し、6b / 6c は未着手
+     （§10）。
    - (A) **6a → 6b → 6c（推奨）**：6a は既存 Step 5 の門の上で動き、メモリ枠の実測（§3.2）を先に固められる。
      6b の量子化は枠が決まってからでないとスパイク計測ができない。
    - (B) 6b 先行：量子化の目処を先に付けられるが、席の枠が未確定のままでは低容量動作の検証が遅れる。
 2. **SSD GGUF 直読の索引形式**
+   - **確定（2026-12-25）: 案 A（仮想バンク表）**。追加ファイル 0 で、GGUF ヘッダから 1 expert = 3 extent
+     を解決し 128 MiB 仮想バンクへ束ねる（`l6_direct.hpp:351-377`・`Table::load` `:2260`）。`.idx` 実体は作らない
+     （§10.1）。
    - (A) **仮想バンク表（推奨）**：追加ファイル 0・GGUF ヘッダ（5.5–10.5 MiB）から導出・
      CRC は原ファイルを信頼。ただし `bank128.hpp` の索引契約とは別系統の解決経路が増える。
    - (B) 128 MiB 每に `.idx` 実体：既存契約そのまま（CRC・format_tag・family が全部使える）。
      代价は母艦 375 枚・DeepSeek 1,392 枚分の小ファイルと CRC 1 回分。
 3. **L2 アイドル量子化のターゲット形式**
+   - **確定（2026-12-25）: 案 A（母艦 GSQ の層別形式）**。Step 4d の差分 3 タグは Step 7 側の差分保存口として
+     温存する。6a は量子化を 1 行も増やしていない（§10.7）。
    - (A) **母艦 GSQ の層別形式（推奨）**：`engine.cu:2870-2879` の座席形式契約と自然に適合し、
      解読路を増やさない。層別ターゲット表（§2.4）が必要。
    - (B) Step 4d の 3 タグ（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）：容量は小さいが
      解読路 3 本と base 依存が増える。GPU カーネル追加なら Gate B の baseline 更新も必要（§7.4）。
 4. **12 GB / 16 GB 級の検証台**
+   - **確定（2026-12-25）: 案 A（cgroup `memory.max` で 16 GB 級模擬）**。6c の `--step6c-only` 側で効く話で、
+     6a の Gate C とは別 run tag にする（§7.3）。
    - (A) **gatec の `--step6c-only` で cgroup `memory.max` を絞って 16 GB 級を模擬（推奨）**：
      現機 1 台で完走でき、本番 8010 とは別 run tag で守れる。
    - (B) 実 16 GB RAM の別機で測る：mlock とページキャッシュの挙動は現実値になるが、
@@ -443,4 +454,133 @@ MANIFEST --reload_mutex() で republish → adopt()--> RELOAD --> DONE
 - 母艦 `pre=qwen35` と Qwen4 `pre=qwen4` の埋め込み行同一性は未確認。
 - 稼働ログの `total_experts=48.82 GiB` と GGUF ヘッダ `expert_packed` 46.84 GiB の差 約 1.9 GiB の内訳は未確認。
 - DeepSeek の gate↔down 距離は複数シャード跨ぎで、物理シーク距離は未測定（§2.3 注）。
-- 実機 Gate C（`--step6*-only`）は未実行。`logs/tmp/gatec_step1/` 側のランナー追加は 6a/6b/6c の各段でやる。
+- 実機 Gate C は 6a のランナー追加まで終わっており、実行はまだ未実施（`--step6a` / `--step6a-only` は
+  dry-run で WARN 0 / FAIL 0、§10.6）。6b / 6c の run tag は各段で足す。
+
+## 10. Step 6a 実装確定（結線行・ノブ既定値・Gate A / Gate B / ランナー結果）
+
+2026-12-25 に `feat/step6-minimal-tier-idle-quant` で実装した 6a の確定記録。実機 Gate C は未実行なので、
+ここにあるのは CPU 単体・ sanitizer ・ビルド・ランナー dry-run / mock まで的一次結果である。
+
+### 10.1 実装ファイルと結線位置
+
+| 役割 | 場所 |
+| --- | --- |
+| 仮想バンク表（1 expert = 3 extent / 128 MiB 束ね） | `engine/src/split/src/l6_direct.hpp:351-377`（`Extent` / `Expert` / `VBank`）、積上げは `Table::build_experts()` `:2040`、シャード横断のヘッダ解読は `parse_shard_header()` `:1885` |
+| 原本 `pread`（複製を作らない読み） | `read_extent()` `:499`（1 MiB 刻み・末尾 `POSIX_FADV_DONTNEED`）、`Table::read_expert()` `:544`、`Table::read_bank()` `:580`、hot route 用の解決は `Table::gather_read()` `:646` |
+| 解決の門（archive 拒否はそのまま） | `resolve_row()` `:1677`（`tier::route_allows()` を通るので HDD 原本は hot path で拒否されたまま） |
+| L3 固定席プール（writeback 0） | `Pool` `:711`・`pool_open()` `:727`・`pool_fill()` `:825`（claim → 読み → publish）・`pool_look()` `:809`・`pool_retire()` `:794`・`pool_reap()` `:765`（`writebacks` は 0 のまま） |
+| HDD cut（Step 5 の昇格と同じ約束） | 依頼簿 `:1045-1073`・`ask_cut()` `:1080`・`cut_one()` `:1230`（`.tmp` → CRC → `fsync` → `rename` → 台帳 `.lock` 追記）・`run_cuts()` `:1432` |
+| 無停止世代切替への合流 | `republish_slot()` `:1213`・`bind_republish()` `:1218`、受取口は `engine/src/split/tools/sfnx.cpp:1572-1577`（`l6_republish()` → `l4reload::run()`） |
+| 読み手の門 | `l4_catalog.hpp:680-693`（`l6_armed()` を `generations_armed()` の 3 番目の門として追加。未指定時は静的 1 個と 0 との比較のまま） |
+| idle tick 結線（新規スレッド 0） | `sfnx.cpp:1346-1352`（`may_hydrate()` が通った窓だけで `pump()` を呼ぶ） |
+| boot 表（ヘッダのみ・1 回） | `sfnx.cpp:1670-1676` → `boot_report()` `l6_direct.hpp:1540` |
+| 位相 witness（Step 5c の表を購読） | `phase_unknown_or_quiet()` `:475`、停止点は `gate_pause()` `:236` |
+
+### 10.2 ノブと既定値（すべて既定 OFF／未指定時は 1 バイトも変わらない）
+
+| ノブ | 既定 | 意味 |
+| --- | --- | --- |
+| `FNX_L6_DIRECT` | 未指定＝OFF | 仮想バンク表・L3 席・読み筋そのものの門（`l6_direct.hpp:101`） |
+| `FNX_L6_CUT` | 未指定＝OFF | platter GGUF を 128 MiB `.bank128` へ切り出す経路（`:106`）。`FNX_L6_DIRECT` が閉じている限り呼ばれない |
+| `FNX_L6_DIRECT_L3_MIB` | `0` | Host RAM の席上限 MiB。`0` は席プール無し（読みは席を通らず原本 `pread`）。128 未満は `pool_open()` が拒否（`:737-740`） |
+| `FNX_L6_DIRECT_FILL_MIB` | `128` | 1 idle tick が動かせる上限（1 バンクぶん）（`:128`） |
+| `FNX_L6_DIRECT_DRAIN` | `1`（門が開いているときだけ効く） | 読んだソース fd だけを 16 MiB 刻みで `POSIX_FADV_DONTNEED`（`:142`・`kDrainSlice` `:165`）。SSD 側は落とさない |
+| `FNX_L6_DIRECT_GATE_MAX_WAIT_MS` | `20,000` | 位相ゲートが hot のあいだに待つ上限。超過したら進む（`:150`） |
+| `FNX_L6_DIRECT_LOG_EVERY` | `1` | 何回目の着席で `fill:` 行を出すか（`:171`） |
+
+### 10.3 1 行ログ契約（`say()` `l6_direct.hpp:1500-1531`）
+
+`fnx: l6direct: <boot|cut|fill>: ok=N <detail> in T ms: gen A -> B; totals tables N (refused R), experts E,
+banks B, reads RE expert / RB bank (RM MiB), seats S/C held H MiB (seated a, evicted b, pinned c, freed d,
+oversized e, writeback f), drains D src call(s) DM MiB, gated G (GM ms paused), cut asked CA made CM refused CR
+dropped CD requeued CQ (CB MiB), republish RP, route refusals RR [ -- why]`
+
+- 31 フィールド。門が閉じていると `say()` が最初の 1 行で戻るため、印字は 0 行（§10.7）。
+- ランナー側の読み筋は `logs/tmp/gatec_step1/run_gatec_step1.sh:2499-2556`（`s6a_line_facts`）。
+  フィールド順を変えたときは `mock/mock_check.sh` の `s6a_line_facts_order` が即座に FAIL する。
+
+### 10.4 Gate A（CPU 単体・sanitizer・変異）
+
+- `l6_direct_test` 14 case 全 pass（`engine/src/split/tools/l6_direct_test.cpp:637-1685`）:
+  `off_is_nothing` / `roundtrip_expert` / `bank_grouping` / `seat_pool_drops` / `oversized_bank` /
+  `refusal_becomes_a_bank` / `multi_shard_cut_refused` / `write_refused_keeps_ledger` /
+  `bad_headers_are_counted` / `drain_is_the_platters_side` / `gate_pauses_and_never_starves` /
+  `threads_read_and_reseat` / `idle_tick_prints_what_it_seats` / `ggml_tables_are_pinned`。
+  1 case = 1 process（fork）で、ケース横断の singleton 汚染を消してある。
+- C++ 全テスト 48 本: pass 47 / fail 1（`card_check_test` のみ GPU 要りの既知 fail）・`build_diag_total=0`
+  （`logs/tmp/s6a_gateA_cpp.txt`）。
+- ASan + UBSan: ビルド rc 0・診断 0 行・実行 rc 0・エラー 0 行（`logs/tmp/s6a_gateA_asan.txt`）。
+- TSan: 並列 case 8 本（`threads_read_and_reseat` / `refusal_becomes_a_bank` / `seat_pool_drops` /
+  `drain_is_the_platters_side` / `gate_pauses_and_never_starves` / `roundtrip_expert` / `off_is_nothing` /
+  `idle_tick_prints_what_it_seats`）で warning 0 行（`logs/tmp/s6a_gateA_tsan.txt`）。
+- 変異 16 種で **15 種 caught**（`logs/tmp/s6a_gateA_mutate2.txt`）: payload base・席の二重 claim・
+  oversized 見送り・参照中席の押し出し・route 常時 OK・台帳 append 除去・park 除去（5 拒否で key を休ませる）・
+  ゲート常時 hot・ゲート上限除去・末尾 drain 除去・charge 計上除去・退避後 charge 戻し・reap charge 戻し・
+  退避後の席再取得・BOOL(型 7) スカラー除去。
+- **caught=0 が 1 種あるのは正直に載せる**: `m6a_cap_off`（`l6_direct.hpp:910` の
+  `P.charged + b->payload > P.cap` を外す）は、public な呼び出し列では席上限を越えられないためテストが同じ答えを
+  返す。理由は (1) 1 席を超える payload は `:833` で先に拒否される、(2) 席数は `pool_open()` が
+  `cap / 128 MiB` で作る（`:748`）、(3) 空席 scan・最も冷たい席 scan は `filling` を見る（`:856-860`・`:868-872`）
+  ので、空席が見つかる時点で `charged + payload <= cap` が成立つ。この guard は防御コードであり、guard が読む
+  `charged` の計上自体は上の 3 変異（`m6a_no_charge` / `m6a_charge_held` / `m6a_charge_no_return`）で
+  いずれも FAIL に転じている。
+- Python 全スイート: 10 suites / 320 tests / fail 0。`tools/check --only docs` 7 pass、
+  `tools/check_links.py --anchors` 切れ 0（`logs/tmp/s6a_gateA_py.txt`・`logs/tmp/s6a_docs_check.txt`・
+  `logs/tmp/s6a_links.txt`）。
+
+### 10.5 Gate B（`build_sm75` 増分・`cuobjdump`）
+
+`logs/tmp/s6a_gateB.txt`:
+
+- `ninja` 増分 rc 0・`warning:` 0 行・新規警告 0 行・`error:` 0 行。
+- `cuobjdump --dump-resource-usage -arch sm_75` = 7,533 行・844,076 B、基準 `logs/tmp/s3i_res.txt` と
+  **差分 0 行**・シンボル表 3,542 件で追加 0 / 変更 0 / 消滅 0。
+- ELF: `sm_75 34 / sm_120 35 / sm_120a 1`（不変）。新規カーネル 0（6a は CPU 側だけ）。
+- 新ビルド `build_sm75/src/split/strata-split-2` = **`4a10599ffeb7284672569877b0bed082`**。
+  出荷 `engine/strata-split-2-sm75` = `443db65350dbde071a851c9350f419be` のまま（差し替えていない）。
+
+### 10.6 ランナー同期（`--step6a` / `--step6a-only`）と mock
+
+- `logs/tmp/gatec_step1/run_gatec_step1.sh`
+  - `STAGE_MD5` を 6a ビルド `4a10599ffeb7284672569877b0bed082` へ同期（`SHIP_MD5` は
+    `443db65350dbde071a851c9350f419be` のまま / stage symlink は常に最新ビルドなので 4a〜5c 側の期待値も同じ値へ更新）。
+  - Run 16a（既定 OFF 無影響）/ Run 16b（`FNX_L6_DIRECT=1` で SSD 直読・L3 席充填）を `:5528-5663` に追加。
+    boot 前に 台帳コピー `s6a_direct.manifest` の `bank_split verify`・GGUF asset 解決・原本の
+    inode / mtime_ns / size・working drive の `.bank128` / `.idx` 枚数を取ってから起こす。
+  - `--step6a-only` は `0. 前提 → 1b → 17 → 1. 8010 → s6a_assets → Run 16a → Run 16b → 終端処理` だけ回す。
+  - `CUDA_VISIBLE_DEVICES=""` の dry-run（`logs/tmp/s6a_dryrun_all.txt`）:
+
+    | mode | 結果 |
+    | --- | --- |
+    | `--step4a` / `--step4b` / `--step4c` | PASS 20 / WARN 0 / FAIL 0 |
+    | `--step4d` / `--step5a` / `--step5b` / `--step5c` | PASS 28 / WARN 0 / FAIL 0 |
+    | `--step5b-only` / `--step5c-only` | PASS 20 / WARN 0 / FAIL 0 |
+    | `--step6a` | PASS 28 / WARN 0 / FAIL 0 |
+    | `--step6a-only` | PASS 20 / WARN 0 / FAIL 0 |
+
+- `logs/tmp/gatec_step1/mock/mock_check.sh`: rc 0・実呼び 121 関数・判定向き 418 件すべて一致・
+  `set -u` 未定義 0 件。Step 6a で足したのは
+  (1) `say()` の 1 行を写しで食わせて 31 フィールドの位置を固定する検査、
+  (2) 6 つの判定関数（off / boot / read / drain / nocopy / cut）の向き、
+  (3) GGUF asset 解決（bank asset を飛ばす）3 件、
+  (4) ランナー本体の静的 5 検査（`s6a_boot_env_s6aon_full` / `s6a_boot_env_s6aoff_closed` /
+  `s6a_run16_selfcontained` / `s6a_seat_cap_covers_a_bank` / `s6a_boot_preflight`）。
+  5 検査は 5 種の変異でそれぞれ FAIL へ転じることを確認済み（`logs/tmp/s6a_mock_mut/results.txt`）＝
+  5c の実機ですり抜けた「boot の env が空」「束縛の無い変数」「quota が 1 バンク未満」「boot 前の verify 無し」
+  を Run 16 では通さない。
+- 実機確認（未実行・`Xid 0` と 8010 復旧を確認して終わる）:
+
+  ```bash
+  bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6a-only
+  ```
+
+### 10.7 OFF 時に 1 バイトも変わらない根拠
+
+- `direct_armed()` は `FNX_L6_DIRECT` の語だけを 1 回読む（`l6_direct.hpp:90-105`、`static` 済み）。
+- `sfnx.cpp` の 3 箇所の結線（`boot_report` / `pump` / `l6_republish`）はすべてこの門の内侧で呼ばれる。
+- `say()` は冒頭で `direct_armed()` を見て戻る（`:1486`）ので、未指定 Run では `l6direct` という語自体が
+  ログに出ない。テスト `off_is_nothing`（`l6_direct_test.cpp:637`）は GGUF の open 回数・fd 数・印字行数が
+  すべて 0 であることを実文件で確認する。
+- `l4_catalog.hpp` の変更は 3 番目の門を 1 つ足しただけで、未指定時は `l6_armed()` が静的 `false` を返す
+  （`:680-693`）。Step 5a / 5b / 5c のログパーサと `/v1/l2/status` のキー集合は 6a で 1 つも変えていない。
