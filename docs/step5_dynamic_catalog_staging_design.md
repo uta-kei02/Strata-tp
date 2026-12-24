@@ -719,3 +719,31 @@ C++ を 1 行も触っていないので **再ビルド不要**で、`STAGE_MD5`
 次の実機で期待する値: 読み前置きが `1 bank file(s) opened` 以上を返し、`s5a_probe_opened` PASS のうえで
 `gen 0 -> 1` が **`carried >= 1 / opened 0`**、`gen 1 -> 2` も `carried >= 1 / opened 0`
 （= `s5a_reload_ok` / `s5a_reload_fds` / `s5a_reload_again_ok` の 3 件が PASS へ戻る）。
+
+### 9.7 実機 Gate C 3 回目（`run/20261224-085704`）— Step 5a 完全通過
+
+§9.6 の预期どおりになった。`--step5a` の実機 Gate C が **PASS 121 / WARN 19 / FAIL 0** で完走した
+（stage ビルド `89168a31bf73c458104119cba935ace8` / 出荷 `443db65350dbde071a851c9350f419be` 不変 /
+`Xid 0` / 本番 `8010` 復旧）。
+
+| 検証 | 実測 |
+| --- | --- |
+| `s5a_probe_opened` | **PASS** — 前置きが `.bank128` を 1 枚開いた（`s5aon/strata-tp.log:159` = `l4fill: promote: 1 row(s) and 2.54 MiB gathered out of .bank128 in 17 ms (1 bank file(s) opened, 2 slice(s))`）。`summary.txt:214` の floor は `FNX_L2_DEMOTE_RAM_FLOOR_MIB=54365` |
+| `s5a_reload_ok` / `s5a_reload_fds` | **PASS** — `s5aon/strata-tp.log:166` = `ok=1 gen 0 -> 1 in 4 ms ... leases carried 1, opened 0, retired 0, closed 0, deferred 11`（1 台帳 / 12 asset / 512 行を 4 ms で読み直し） |
+| `s5a_corrupt_fails_closed` | **PASS** — `:167` = `ok=0 gen 1 -> 1 in 0 ms`（`refused_ledgers 1`、世代も読み手の解も 1 バイトも動いていない） |
+| `s5a_reload_again_ok` | **PASS** — `:168` = `ok=1 gen 1 -> 2 in 1 ms ... carried 1, opened 0`、`from_gen 1` が拒否前の gen と同一 |
+| `s5a_print_count` | **PASS** — `l4cat: reload:` が 3 行（成功 / 拒否 / 成功）で POST の回数と一致 |
+| `s5a_off_endpoint` / `s5a_off_quiet` | **PASS** — Run 13a（`FNX_L4_CATALOG_RELOAD` 未設定）は POST 400・印字 0 行・監視 thread 0 本 |
+| `s5a_banks_after` | **PASS** — 解決表の入れ替えのあと `banks_active 47/47`（旧世代の fd は `refs` が 0 になるまで閉じない） |
+| `s5a_vmswap` | **PASS** — `VmSwap 6088608 kB -> 6088008 kB`（reload は台帳と fd の話で重みを運ばない / 新規 pinned 0・mlock 増 0・新規 CUDA stream 0） |
+| `s5a_reload_det` | **WARN** — greedy near-tie（`f3407554d8276838…` vs `71d129ef7e95115c…` / 共通前頭 0/460 文字）。同一バイナリでも run 間で分岐する既知の挙動で、reload の世代切替とは無関係 |
+
+Step 4 側の残り WARN（本番挙動ではなく opt-in 側の性能WARNとして正直に残っている）:
+`s4c_prompt_ms`（`17996.5 ms -> 25472.0 ms`）、`s4c_vmswap`（`1710764 kB -> 5391536 kB`）、
+`s4d_vmswap`（`6640656 kB -> 7905020 kB`）。4f の並列 read・span advise・ロック最小化で
+`promote`（`s4b_promote_ms` 2 枚 `900.9 ms -> 794.6 ms` PASS）と `VmSwap` は改善したが、
+ゼロブート Prefill は 48 層ぶんを pass ごとに流すため 4c の `prompt_ms` はまだ OFF より遅い
+（§18 の単一スレッド充填 + pass ごとの `DONTNEED` トレードオフ）。ここは Step 5b / 6 の側で扱う。
+
+**Step 5a はこれで完了**（確定仕様 5 点 = §6 のとおりに実装・実機で機械検証済み）。
+次は Step 5b（発火駆動の L5 → L4 自動ステージング / §4 の `StageGroup` 単位 all-or-nothing）。
