@@ -185,7 +185,7 @@
    §3.2 の世代で安全）。
 2. **任意の更新検知（watcher）**: `FNX_L4_CATALOG_WATCH_S>0` のとき、**既存のアイドル窓**
    （`sfnx.cpp:1322` の `may_hydrate()` が立つ場所、`l2_offload.cu:4264` `idle_fill()` と同じ呼び口）で
-   `Catalog::refresh()` の 1 stat/asset を走らせる。thread・timer fd・新增 lock は作らない。
+   `Catalog::refresh()` の 1 stat/asset を走らせる。thread・timer fd・新規 lock は作らない。
    動いていなければ 0 を返して何もせず、動いていれば §3.2 の世代切替に入り、§3.6 の 1 行を出す。
 3. **5b が昇格を終わらせたとき**: 5b は manifest を `write_manifest()` で原子更新したあと、同じ
    アイドル窓で `l4_note("stage")` を呼ぶ（外部 API を待たない）。
@@ -846,7 +846,7 @@ Step 4 側の残り WARN（本番挙動ではなく opt-in 側の性能WARNと�
 - `make_room()`（`:816-849`）: まず `statvfs` で **`FNX_L5_STAGE_FLOOR_MIB`（既定 512 MiB）** を割っていないか。
   次に quota（`FNX_L5_STAGE_QUOTA_MIB`、0 = 天井なし）超過分を `collect_staged()`（`:770-815`）で
   LRU victims として選ぶ（1 pass 最大 `kEvictMax = 16` 枚、**昇格中の group は名前で除外**）。
-- `run_group()`（`:1015-1043`）は **copy の前に `apply_evictions()` を呼ぶ**。5b 実装当时見つけた穴がこれ
+- `run_group()`（`:1015-1043`）は **copy の前に `apply_evictions()` を呼ぶ**。5b 実装当時見つけた穴がこれ
   （pre-copy で選んだ victims を適用せず、quota 超過の退避が常に「次の pass」にズレていた）。
   case 6（`quota_lru_and_floor`）は directory listing で退避を実測して詰めた。
 - 退避は `unlink`（payload / idx）→ 台帳を `tier_hint: hdd` へ戻す（byte は動いていないので
@@ -1284,26 +1284,219 @@ WARN だった経緯（§10.10）も含め、**窓が動いているあいだに
   （drain の効果はここでしか見えない。WARN が出たら §11.2 の floor を上げるのではなく L1/L2 の
   呼び出し位置を見直す）。
 
-### 11.6 実装前に確認したい 3 点
+### 11.6 確定した 3 点（2026-12-24 の承認 / いずれも**案 A**）
 
-1. **位相ゲートと drain の既定値**（`FNX_L5_STAGE=1` の内側での既定）。
-   - 案 A（推奨）: `FNX_L5_STAGE_GATE=1`・`FNX_L5_STAGE_DRAIN=1`（圧力ゲート付き）。
-     理由: 同一 128 MiB の昇格が 7,439 ms ↔ 2,013 ms（§10.11）と drive 側の混雑で 3.7 倍ブレており、
-     窓が動いているあいだの競合はすでに実測されている。4c の `prompt_ms` WARN（§10.10）と同じ穴を
-     昇格側にも残したくない。
-   - 案 B: 両方 `0`（5b の実測 `STAGE_MD5=f49c13b1c4528e67e69835ac25eb0f50` から 1 バイトも動かさない）。
-     Gate C は A/B 両方で回せる設計（runner 側 env で切り替える）。
-   - 注意: 案 A を採ると 5b の Run 14 期待値（`s5b_platter_read` の ms・`s5b_fired` の `in T ms`）が
-     動く可能性があるため、Gate C の期待値更新が要る。
-2. **Phase B の `unlink` のタイミング**。
-   - 案 A（推奨）: `refs == 0` かつ `current_gen() >= gen_after` で `sweep()` 内 `unlink`
-     （SSD の空きは ms〜1 s で戻る。新規スレッド 0 本）。
-   - 案 B: idle TTL（`FNX_L4_READER_IDLE_TTL_S` 既定 60 s）まで待ってから `unlink`
-     （fd は既に閉じているのに実体だけ 60 s 残り、quota の見かけの空きが遅れる）。
-   - 案 C: Phase A 完了直後に無条件 `unlink`（5b と同じ速さ。「fd を持つ reader」の窓は消えるが、
-     Phase A と Phase B の間に新規 open が入る窓は `gen_after` 判定で塞がったまま）。
-3. **孤立ファイル（どの台帳も名乗らない SSD 上の `.bank128`）の boot 時扱い**。
-   - 案 A（推奨）: 報告のみ（`fnx: l4stage: boot: N orphan(s) M MiB`）＋ 退避 pass・operator 掃除。
-   - 案 B: 年齢条件付きで自動削除（例: 1 run 分以上前）。`.bank128` 本体をエンジンが消すことへの許諾が
-     必要（platter 原本を消さない規律 `l4_stage.hpp:45-47` / `bank_split.hpp:864-866` とは別対象）。
-   - 案 C: 何もしない（quota 会計から見えない実体を黙って置く）。
+上の 3 点は 2026-12-24 の承認で**いずれも案 A**に確定した。小案（B / C）は判断根拠として残し、実装は §11.7 のとおり。
+
+1. **位相ゲートと drain の既定値 → 案 A。** `FNX_L5_STAGE_GATE=1`・`FNX_L5_STAGE_DRAIN=1`（圧力ゲート付き）を
+   `FNX_L5_STAGE` の**内側**の既定に置く。門そのものは従来どおり `FNX_L5_STAGE` が空なら完全 OFF（1 回も `getenv`
+   を読まない）なので、これまでに boot した全 run の 1 バイトは動かない。Run 14（5b）の `in T ms` 期待値は窓の混雑
+   が変わるぶん動きうるため、**5b と同一手順へ戻す switch を 3 本残した**（`FNX_L5_STAGE_GATE=0`
+   `FNX_L5_STAGE_DRAIN=0` `FNX_L5_STAGE_EVICT_PHASE=0`）。実機 A/B は同一ビルドでできる。
+2. **Phase B の `unlink` → 案 A。** 新しいスレッドは足さず、5a の reload watchdog が回す `sweep()` の末尾で
+   `current_gen() >= gen_after` と lease の `refs` の降りを確認してから消す（SSD の空きは ms〜1 s で戻る）。
+3. **孤立 `.bank128` → 案 A。** 自動削除せず、boot 時に 1 行で枚数と MiB を報告するだけ。ただし 5b 自身が名前へ
+   pid を刻んだ `.tmp.<pid>.<n>` は**その pid が死んでいるときだけ**掃除する（§11.7.5）。
+
+### 11.7 Step 5c as-built（2026-12-24 実装 / 載せた場所と実測）
+
+#### 11.7.1 変更面（CUDA は 1 行も触っていない）
+
+`git diff --stat` = **4 files changed, 1446 insertions(+), 17 deletions(-)**
+
+| ファイル | 差分 | 5c が載った場所 |
+|---|---|---|
+| `engine/src/split/src/l4_stage.hpp` | +706 | switch 9 本 `:155-249`・位相 witness `:319-377`・drain `:379-475` / `:1441-1444`・pending 台帳 `:1059-1151`・2 フェーズ退避 `:1199-1352` と `:1397-1456`・1 行 `:1461-1498`・孤立報告 `:1500-1587`・worker / sweep 相乗り `:1804` `:1844` `:1888` |
+| `engine/src/split/src/l4_bank.hpp` | +63 | `SweepTail` 受け口 `:1470-1472`・`path_quiet()` `:1478`・`path_pin()` / `path_unpin()` `:1494` / `:1504`・`call_sweep_tail()` `:1540`・watchdog 相乗り `:1552` と停止直前の最後 pass `:1557` |
+| `engine/src/split/tools/sfnx.cpp` | +8 | 位相 witness `:1327`（serve loop・`quiet` は `:1323` で確定）と boot 孤立報告 `:1654`（stage 門の内側） |
+| `engine/src/split/tools/l5_stage_test.cpp` | +686 | case 10 本（`:1121`〜`:1722`、table `:1782-1793`） |
+
+`.cu` / `.cuh` は 0 行。新規 CUDA stream・event 0、Graph 非接触も Gate B の **`raw_diff_lines=0`**（§11.7.8）で機械確認した。
+
+#### 11.7.2 位相ゲート（§11.1 のとおり）
+
+- witness は `phase_slot()`（`l4_stage.hpp:328`）の `atomic<int>` **1 本だけ**。`-1` = 未 publish（desk 実行・
+  `sfnx` 以外の front end・最初の境界前）で **絶対に待たない**、`0` = quiet、`1` = hot（`:324-326`）。
+- 書き手は serve loop の `sfnx.cpp:1327` で、`quiet = !any_decoding()`（`:1323`）を決めた直後。門が閉じていれば
+  `stage_armed()`（`l4_stage.hpp:109`）1 回の test で終わる。コストは境界あたり relaxed store 1 回・ロック 0。
+- 読み手は `gate_pause()`（`:360`）で、**呼び口は `copy_member()`（`:775`）の 1 MiB chunk 境界 1 箇所**（`:835`）。
+  `publish_group()`・`flock` 保持中・CRC の読み直しには入らないので、**rename と manifest 更新は絶対に待たない**。
+- step は 20 ms（`kGateStepMs` `:343`。worker の既存 poll tick と同じ目盛にして、2 本の待ちをズレさせない）。
+  group の**先 4 chunk（4 MiB）は素通し**（`kGroupMinRunChunks` `:349` / `:363`）。根拠は run/20261224-130203 の
+  2,013 ms 完走（§10.11）で、drive がすでに追込んでいる区間に chunk ごとの hand-off を払う価値が無いと実測で見た。
+- 上限は **group あたり**（`GateNote` `:353`・`run_group()` の `GateNote gn;` `:1702`）で
+  `FNX_L5_STAGE_GATE_MAX_WAIT_MS`（既定 20,000 ms / cap 600,000 ms、`:172`）。超過では **待つのをやめて送る**
+  （`:364` = "late beats never"）ので **ジョブ破棄 0**（asks は台帳に残ったまま）。
+- 5b の自前スロットル `FNX_L5_STAGE_KBPS`（`throttle()` `:639-646`）はそのままで 2 次。優先順位は**位相ゲート → KBPS**。
+
+#### 11.7.3 `DONTNEED` drain（§11.2 のとおり）
+
+- **source（platter fd）だけ**を進行中に返す。`advise_cold()`（`:379`）が `POSIX_FADV_DONTNEED` を打ち、`errno` で
+  成功した call だけを計上する（断られた advise は hint であって copy の形は変わらない）。間隔は
+  `FNX_L5_STAGE_DRAIN_SLICE_MIB`（既定 16 MiB / cap 256、`:190`）で **slice ごと**（`:838-841`）＋端数を最後に 1 回
+  （`:857-858`）。128 MiB なら 8〜9 回。**advise は回数がコスト**（1.26 ms/回 = §9.2 の教訓、
+  `tools/l4_bank_fill_test.cpp:1788`）なので coarse にしている。
+- **SSD 側は落とさない**（`.tmp` への write と、land 直後の読み直しに advise しない）。§11.2 と同じ理由:
+  昇格したバンクを次に読む窓のためにコピーしたのだから、そこ（work drive 側）の page を冷やすのは本末転倒。
+- work drive（shelf）の page を落とすのは **退避 victim だけ**・**圧力があるときだけ**。ゲートは
+  `shelf_pressure()`（`:461`）で `zero_boot.hpp` の規律をそのまま（MemAvailable と cgroup limit の狭い方、
+  `read_number_file()` `:388`）。下限は `FNX_L5_STAGE_DRAIN_FLOOR_MIB`（既定 4096 MiB、`:203`）。打ち口は
+  `reap_pending()` の unlink 直前（`:1441-1444`）で、**5b の unlink-first では届かなかった位置**。
+- `sync_file_range` は不採用（§11.2 の方針どおり。page を返すだけで write-back の約束はしない）。
+
+#### 11.7.4 2 フェーズ退避と pending unlink（§11.3 / §11.6-2 のとおり）
+
+- **Phase A** = `apply_evictions()`（`:1285`）。two_phase のとき **`unlink` をしない**（`:1290-1293` でスキップ）し、
+  manifest を `tier_hint: hdd` へ戻す `update_manifest()`（`:1315`）を先に走らせる。1 本でも失敗そこで return なので
+  **`unlink` 0 回・SSD の実体不変・台帳は `nvme` のまま・世代不変**（case `evict_phase_a_refusal_keeps_bytes` 実測）。
+- Phase A が済んだら `republish("evict")`（`:1687`）で世代を進める = 新しい行は archive 拒否へ戻る。その窓番号を
+  `stamp_pending_gen(ev_to ? ev_to : ev_from + 1)`（`:1691` / 実装 `:1144`）でキューへ刻む。republish 未 bind（0）の
+  ときは「次の世代」を刻み、待ちの側で解ける（engine は自分の境界で台帳を読み直す）。
+- **pending 台帳**は `PendingUnlink` の**固定 32 枠**（`:1062-1068`）で、`queue_unlink()`（`:1101`）が積む。満杯は
+  拒否ではなく「最も古い枠を今落とす」（台帳はすでに名乗っていないので、リスクは決定中の行が握る参照だけ）。
+- **Phase B** = `reap_pending()`（`:1397`）。**先に `l4cat::reclaim()` を回してから**（`:1404`）4 条件を見る:
+  1. `current_gen() >= gen_after`（Phase A がまだ着地していなければ待たせる）;
+  2. `l4cat::pending() == 0`（世代の guard が全部降りた）なら即、残っていれば
+     `FNX_L5_STAGE_UNLINK_WAIT_MS`（既定 2,000 ms / cap 600,000、`:236`）を過ぎた枠だけ（待ち越しは **強制**として
+     `unlink_forced` に計上する。§11.4 の「次回 sweep まで」から **as-built で changed**、下の注）;
+  3. `l4bank::path_quiet()`（`l4_bank.hpp:1478`）= fill 中の行が通っているなら待たせる（claim 済み `-1` は quiet）;
+  4. 現行台帳が同じ path を取り戻していたら `unlink` せず **cancel**（`path_named_by_current()` `:1364` / `:1434`、
+     `unlink_cancelled` に計上）。
+  `unlink` は payload / idx のペアで、**すべて `State::mu` の外**（`:1430-1455`）。
+- **相乗り先は既存 watchdog**（§11.6-2 案 A / 新規スレッド 0 本）: `l4bank::bind_sweep_tail(&reap_pending)`
+  （`:1844`）→ `call_sweep_tail()`（`l4_bank.hpp:1540`）が `watchdog_loop()` の `sweep()` 末尾（`:1552`）と、停止直後の
+  最後 pass（`:1557`）で呼ぶ。worker 側は pass の末尾（`:1804`）から直接呼ぶので、reload 門が閉ている run でも
+  実体は残らない。stop 時に unbind（`:1888`）と witness の `-1` 戻し（`:1884`）。
+- worker pass の末尾で呼ぶ理由をコードへ残した（`:1800-1803`）: group が死ぬまで持つ `l4cat::Guard` が `pending()` を
+  0 にしないので、group の内側で reap すると全枠が timeout まで待つことになる。
+- ロック全順序（`:1076-1079` に明記）: **`flock` → `reload_mutex()` → `State::mu` → `reclaim_mu()`**。`pending_mu()` は
+  `reap_pending()` で先に取って**ファイル call の前に捨てる**（`:1413` / `:1428`）ので、この順序に割込む窓は無い。
+- **§11.4 からの as-built 差分（正直に）**: `FNX_L5_STAGE_UNLINK_WAIT_MS` 超過は「強制 unlink せず次回 sweep へ」では
+  なく、**待ちを捨てて unlink する**（`unlink_forced` 計上）。fd を残した reader は unlink 後も同じ byte を読める
+  （unlink は open fd を殺さない）ので、quota の見かけの空きを 60 s 遅らせる案 B の欠点を取らない。fill 中の行
+  （条件 3）は引き続き絶対に消えない。
+- クラッシュ／再起動: 台帳が名乗らない実体は §11.7.5 の boot 報告に出て、削除はされない。`.tmp` は pid 確認つき。
+
+#### 11.7.5 孤立ファイルの boot 報告（§11.6-3 案 A）
+
+- `report_orphans()`（`:1509`）を `sfnx.cpp:1654` で **1 回だけ**（`start()` の直後・stage 門の内側）。
+- 数えるのは、catalog が見える全 manifest（drop-in shard manifest も同じ足で辿る）が名乗らない `.bank128`
+  （`:1546-1557`）。1 枚ぶん 128 MiB の重みなので、1 行で報告して operator に返す（案 A）。
+- `.tmp.<pid>.<n>` は別物: 名前が自分の pid を刻んでいるので、`/proc/<pid>` が無いものはこの header の残骸
+  （= `publish_group()` が生きていれば消していたもの）とみなして消す（`:1570-1573`）。生きている pid のものは
+  他人の in-flight なので触らない。
+- 印字は孤立 0 件・残骸 0 件のとき **0 行**（`:1580-1582`）。出るときは 5b と同じ `say()`（`:1586`）:
+
+  ```
+  fnx: l4stage: boot: ok=1 1 orphan bank(s) 128 MiB, 0 stale .tmp removed in 0 ms: gen 0 -> 0; totals ...
+  ```
+
+#### 11.7.6 ノブ（実測の既定値）
+
+| ノブ | 既定 | 実装 | 効く場所 |
+|---|---|---|---|
+| `FNX_L5_STAGE_GATE` | `1` | `:164` | `gate_pause()` が witness を読むかどうか |
+| `FNX_L5_STAGE_GATE_MAX_WAIT_MS` | `20000`（cap 600000） | `:172` | group あたりの待ち上限 |
+| `FNX_L5_STAGE_DRAIN` | `1` | `:183` | source advise と shelf advise の両方 |
+| `FNX_L5_STAGE_DRAIN_SLICE_MIB` | `16`（cap 256） | `:190` | source の advise 間隔 |
+| `FNX_L5_STAGE_DRAIN_FLOOR_MIB` | `4096`（`FNX_ZB_DRAIN_FLOOR_MIB` と同じ既定・同じ意味） | `:203` | shelf 側の圧力下限 |
+| `FNX_L5_STAGE_KEEP_MIB` | `128`（1 枚ぶん） | `:217` | victim 選定の keep window（`keep_window_count()` `:1199`）と drain 境界 |
+| `FNX_L5_STAGE_EVICT_PHASE` | `1` | `:228` | `0` で 5b の unlink-first へ戻る（A/B 用） |
+| `FNX_L5_STAGE_UNLINK_WAIT_MS` | `2000`（cap 600000） | `:236` | pending の待ち窓 |
+| `FNX_L5_STAGE_ORPHANS` | `1` | `:247` | boot 孤立報告 |
+
+9 本すべて **`FNX_L5_STAGE` の内側**で読む（門が閉じていれば `getenv` 0 回・`l4stage:` 印字 0 行）。既存の
+`FNX_L5_STAGE` / `_MIN` / `_KBPS` / `_QUOTA_MIB` / `_FLOOR_MIB` はそのまま据え置き。
+
+#### 11.7.7 1 行ログの追加列と後方互換
+
+`say()`（`:1461`）は 5b の 12 列の末尾 `platter read K bank(s) P MiB in T ms` の**直後**・` -- <why>` の**前**に
+5 群を足す（`:1465-1470`）:
+
+```
+; gated N (P ms paused), drained src S MiB (s call(s)), shelf R MiB (r call(s)),
+  unlink pending U (V done, W forced, Z cancelled), orphans O
+```
+
+- 5b 側が grep する token（`asked` / `groups` / `promoted` / `refused (crc, disk, cap)` / `skipped` / `retried` /
+  `evicted` / `dropped` / `republish` / `platter read`）のスペルと順序は 1 バイトも変えていない。`s5b_facts` は
+  名前付き token を左から読むので末尾追加は壊れない — mock の `s5c_parser_compat_on_5c_line` が **5c の行から 5b
+  の 20 field をそのまま読める**ことを機械で確認した（§11.7.9）。
+- `/v1/l2/status` のキー集合は不変。INFO の能力列（`tools/sfnx.cpp:1634-1644`）に新しい word は足していない
+  （`l4_stage=` も `l4_gate=` も出さない）。管理口も増やしていない（昇格は発火駆動で、制御口に意味が無い）。
+- **`pread_ms` の注記（Step 4f から続いている仕様）**: 並列充填時はスレッド累計時間であり、wall 時間ではない
+  （§10.11 と同じ。5c の `gated` 列も同様に**累積 paused ms** で、wall の待ち時間ではない）。
+
+#### 11.7.8 Gate A / Gate B 実測（2026-12-24 / GPU 非接触・`CUDA_VISIBLE_DEVICES=""`）
+
+**Gate A**
+
+| 検査 | 実測 | 記録 |
+|---|---|---|
+| C++ 全テスト（standalone `g++ -Wall -Wextra -O1`・47 本） | `cpp_tests=47 pass=46 fail=1 build_diag_total=0`（fail は `card_check_test` の GPU 要り既知）。`l5_stage_test: 17 cases` は **17/17 ok** | `logs/tmp/s5c_gateA_cpp.txt` |
+| ASan + UBSan（`l5_stage_test` 全 17 case を 1 process ずつ） | `build_rc=0 build_diag=0 run_rc=0` / error **0 行**（`ok` 17 本） | `logs/tmp/s5c_gateA_asan.txt`, `logs/tmp/s5c_asan/run.txt` |
+| TSan（4 case） | `threads_read_while_staging` / `evict_two_phase_no_enoent` / `pending_unlink_waits_then_goes` / `gate_pauses_and_resumes` すべて `run_rc=0` / warning **0 行** | `logs/tmp/s5c_gateA_tsan.txt` |
+| 変異チェック（10 種 / 元へ戻して gate を回し直した） | **10/10 caught**（下表） | `logs/tmp/s5c_gateA_mutate.txt` |
+| Python 全スイート（engine 窓・tier・serve・画像） | 10 suites / 320 tests / 失敗 0（1 suite に `skipped=1` を含む） | `logs/tmp/s5c_gateA_py.txt`, `logs/tmp/s5c_py_all.log` |
+| `python3 tools/check --only docs` | 7 passed / 0 failed | この節執筆時に再実行し、全 pass を確認 |
+
+case 10 本（§11.5 の計画 1〜8 に対応。計画の `pending_unlink_sweep` は **`pending_unlink_waits_then_goes`** の名で実装した）:
+
+| case | 実装 | 言明 |
+|---|---|---|
+| `gate_pauses_and_resumes` | `:1121` | hot のあいだ送る byte が増えず、quiet へ戻れば同じ 50 行が 1 バイト同じで答え、ロールバックしていない（`.tmp` の長さが単調） |
+| `gate_unknown_never_waits` | `:1189` | witness を誰も publish していない desk では 5b と同じ手順で終わり `gated 0` |
+| `gate_max_wait_bounds` | `:1229` | hot 固定でも上限 + ε 以内に昇格が着地し、ジョブは落とされない（asks は台帳に残る） |
+| `evict_two_phase_no_enoent` | `:1271` | 8 thread が stage 済みバンクを `pread` している横で quota 退避。**`open` / `pread` の ENOENT 0 件**、読めた byte は一致、Phase B 後は実体が消え答えは archive 拒否へ戻る |
+| `evict_phase_a_refusal_keeps_bytes` | `:1377` | Phase A の manifest 書き換えを壊すと **`unlink` 0 回**・SSD に実体残置・台帳は `nvme`・世代不変 |
+| `drain_calls_are_counted` | `:1459` | advise 回数が `ceil(bytes / slice)` と一致し、OFF では **0 回** |
+| `drain_off_is_silent` | `:1511` | `FNX_L5_STAGE_DRAIN=0` の run の列は `drained src 0 MiB (0 call(s))` |
+| `drain_keeps_a_landed_bank` | `:1551` | land したばかりのバンクは keep window なので victim にも drain 対象にもならない |
+| `pending_unlink_waits_then_goes` | `:1629` | `refs > 0` の reader が降りるあいだ unlink は遅延し、reader が返った後の 1 回の `sweep()` で実体が消える |
+| `boot_orphans_are_reported` | `:1722` | 台帳が名乗らない `.bank128` を 1 行で報告し、**消していない** |
+
+| 変異 | 外した歯 | caught | FAIL を出した case |
+|---|---|---|---|
+| `m5c_gate_never_waits` | `phase_now() != kPhaseHot` の早期 return | **1** | `gate_pauses_and_resumes` |
+| `m5c_gate_no_ceiling` | `spent_ms >= gate_max_wait_ms()` の上限 | **1** | `gate_max_wait_bounds` |
+| `m5c_drain_off` | slice 単位の source advise | **1** | `drain_calls_are_counted` |
+| `m5c_drain_tail_off` | 端数分の tail advise | **1** | `drain_calls_are_counted` |
+| `m5c_one_phase` | 2 フェーズ判定（常に unlink-first へ） | **1** | `pending_unlink_waits_then_goes`, `evict_two_phase_no_enoent` |
+| `m5c_no_cancel` | `path_named_by_current()` の cancel | **1** | `pending_unlink_waits_then_goes` |
+| `m5c_ignore_refs` | `path_quiet()` の参照待ち | **1** | `pending_unlink_waits_then_goes` |
+| `m5c_reap_never` | pending 枠の回収そのもの | **1** | `pending_unlink_waits_then_goes`, `evict_two_phase_no_enoent` |
+| `m5c_window_all` | keep window の break（全枠 victim 化） | **1** | `drain_keeps_a_landed_bank` |
+| `m5c_orphan_delete` | 台帳が名乗る leaf を飛ばす判定 | **1** | `boot_orphans_are_reported` |
+
+**Gate B**（`logs/tmp/s5c_gateB.txt`）
+
+- `build_rc=0`・`build_warning_lines=0`・`build_error_lines=0`
+- `cuobjdump --dump-resource-usage -arch sm_75` = **7,533 行**、基準 `logs/tmp/s3i_res.txt` と **`raw_diff_lines=0`**・
+  シンボル `3542 -> 3542`（added 0 / changed 0 / gone 0）
+- ELF arch 別セクション `sm_75 = 34` / `sm_120 = 35` / `sm_120a = 1`（不変）
+- **新ビルド MD5 `415302fe7f0a134ac74e3962389d7d96`**（`build_sm75/src/split/strata-split-2`）
+- 出荷 `engine/strata-split-2-sm75` = **`443db65350dbde071a851c9350f419be`** のまま（非接触）
+
+#### 11.7.9 ランナー（`--step5c` / `--step5c-only`）と実機 Gate C
+
+- helper 群 `:2133-2300`（`s5c_col_facts` 11 field / `s5c_evict_facts` 8 field / `s5c_verb_evict` / `s5c_boot_lines` /
+  `s5c_wait_evict` / `s5c_wait_gone` / `s5c_count_orphans` / `s5c_off_verdict` / `s5c_gate_verdict` /
+  `s5c_drain_verdict` / `s5c_two_phase_verdict` / `s5c_pending_verdict` / `s5c_orphan_verdict`）。
+- **Run 15a**（`:4972` / `s5coff`・`FNX_L5_STAGE` 未設定）: `s5c_off_quiet`（`l4stage:` 印字 0 行）・
+  `s5c_off_no_write`（inode・mtime_ns を **boot 前**に採取して差分 0）・`s5c_off_orphan_report`（孤立報告 0 行）。
+- **Run 15b**（`:5008` / `s5con`・`FNX_L5_STAGE=1` + `MIN=1` / `QUOTA 64 MiB`（1 枚ぶん未満 = land 直後に退避が起きる）/
+  `KEEP 128 MiB` / drive 下限 2048 MiB / slice 16 MiB / ゲート上限 20000 ms / `FNX_L2_DEMOTE_RAM_FLOOR_MIB`）:
+  `s5c_assets` / `s5c_new_columns` / `s5c_parser_compat_for_free` / `s5c_promote_ok` / `s5c_gate_state` /
+  `s5c_drain_src` / `s5c_evict_two_phase`（Phase A の世代進行と Phase B の inode 消失を**別サンプル**で採取）/
+  `s5c_unlink_pending` / `s5c_orphans` / `s5c_archive_back` / `s5c_banks_after` / `s5c_vmswap`。
+- `STAGE_MD5` を **`415302fe7f0a134ac74e3962389d7d96`** へ同期（`--step4a/4b/4c/4d/5a/5b/5c` の stage はすべて最新ビルドへ
+  貼るという §8.7 / §10.9 の前例どおり）。`SHIP_MD5` は **`443db65350dbde071a851c9350f419be`** のまま。
+- 検証（GPU 非接触）: `bash -n` RC=0、`--step4a/4b/4c/4d/5a/5b/5b-only/5c/5c-only --dry-run` の 9 本すべて
+  **WARN 0 / FAIL 0**（PASS 20 = 4a/4b/4c/5b-only/5c-only、PASS 28 = 4d/5a/5b/5c）、`mock/mock_check.sh` **RC=0**
+  （103 関数を実呼び / 未定義変数 0 件 / 判定向き 356 件すべて一致）。
+- **実機 Gate C はまだ走らせていない**（通ったら §10.11 と同じ形でこの節へ実測を追記する）。手元確認:
+
+  ```
+  bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c-only   # Run 15a / 15b だけ / 約 5〜6 分
+  bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c        # Run 1..15b のフル累積
+  ```
