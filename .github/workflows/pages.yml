@@ -1,0 +1,71 @@
+name: Pages
+
+# The public site: index.html, one HTML page for every current document, sitemap.xml, robots.txt, llms.txt
+# and the Google verification file.  Everything is built by tools/pages_build.py out of the Markdown this
+# repository already keeps -- standard library only, nothing installed, nothing downloaded, no GPU.
+#
+# What gets published is the set tools/doc_pages.py already calls a current page, narrowed to the four
+# readme covers at the root and the top level of docs/; docs/history/, docs/bench-results/ and the release
+# notes stay history, and a link that points at something we do not publish is sent to the source tree on
+# GitHub instead of to a page that does not exist.  google192d100f8cc22583.html is copied byte for byte at
+# the site root and left out of the sitemap, because Google wants that file verbatim.
+#
+# Served at https://uta-kei02.github.io/Strata-tp/ once Settings -> Pages -> Build system is "GitHub Actions".
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pages.yml
+      - tools/pages_build.py
+      - tools/doc_pages.py
+      - README.md
+      - README.ja.md
+      - README_tp_opt.md
+      - README_tp_opt.en.md
+      - docs/*.md
+      - google192d100f8cc22583.html
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: tools/pages_build.py
+        run: python tools/pages_build.py --out "$RUNNER_TEMP/site"
+      - name: The verification file must arrive byte for byte
+        run: cmp google192d100f8cc22583.html "$RUNNER_TEMP/site/google192d100f8cc22583.html"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
