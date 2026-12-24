@@ -69,9 +69,10 @@
 | `FNX_L4_READER_IDLE_TTL_S` | `60` | 参照から外れた Reader の fd を idle プールで保持する秒数（5a 実装 / `l4_bank.hpp:129`） | reload 門が閉じているかぎり監視 thread 自体が 0 本なので、この値も読まれない |
 | `FNX_L4_CATALOG_WATCH_S` | `0` | **5a では未実装（計画上のトリガー）**。指定秒ごとに manifest 群の size / mtime を見て自動 reload | 5a のトリガーは `POST /v1/l4/catalog/reload` の 1 本だけ。timer も thread も増えない |
 | `FNX_L5_STAGE` | 空（OFF） | 発火駆動の L5 → L4 昇格を裏ワーカーで許す | ジョブ台帳は確保されず、`l4stage:` は 1 行も出ず、platter を 1 バイトも読まない |
-| `FNX_L5_STAGE_MIN` | `3` | 同じ行 span の拒否が this 回number を超えたときだけ昇格要求を出す | — （`FNX_L5_STAGE` が OFF なら読まれない） |
-| `FNX_L5_STAGE_QUOTA_MIB` | `0` | L4 側のステージ領域の上限。0 は「quota なし」。超過は LRU で退避 | 0 のままなら退避も計上だけ |
-| `FNX_L5_STAGE_KBPS` | `0` | 昇格ワーカーの read / write 帯域上限（0 = 無制限） | 無制限でも、1 行逐次＋`FNX_ZB_DRAIN` 規律で page cache を残さない |
+| `FNX_L5_STAGE_MIN` | `3` | 同じ行 span（1 asset = 1 key）の拒否が this 回を越えたときだけ昇格要求を出す（5b 実装 / `l4_stage.hpp:107`） | — （`FNX_L5_STAGE` が OFF なら読まれない） |
+| `FNX_L5_STAGE_QUOTA_MIB` | `0` | L4 側のステージ領域の上限。0 は「quota なし」。超過は LRU で退避（5b 実装 / `l4_stage.hpp:117`） | 0 のままなら退避も計上だけ |
+| `FNX_L5_STAGE_KBPS` | `0` | 昇格ワーカーの read / write 帯域上限（0 = 無制限 / 5b 実装 `l4_stage.hpp:128`、1 MiB 刻みの `throttle()` `:371`） | 無制限でも、1 枚ずつの逐次コピー＋group の間 `kGapMs = 20 ms`（`:194`）で drive を占有しない |
+| `FNX_L5_STAGE_FLOOR_MIB` | `512` | **5b 実装で追加**。working drive（`nvme_knob` の dir）が書き込み前に必ず残す空き容量。`statvfs` で測り、割っていたら copy を始める前に拒否（`l4_stage.hpp:139` / `make_room()` `:816`） | — （`FNX_L5_STAGE` が OFF なら `statvfs` 自体を 1 回も呼ばない。Gate C の `--step5b` は `GATEC_S5B_FLOOR_MIB=2048` で回す） |
 
 - 数値ノブの解析は `tier_catalog.hpp` の既存ノブと同じ `static const char*` 規律（関数内 `static`、
   `std::string` を作らない）で読む。Step 1 §5 / Step 3 §10.8 の「`.cu.o` の fatbin を余計に引く」罠を
@@ -267,6 +268,25 @@
   `l4stage:` の `platter read` 列ではなく **`l4fill:` の `archive` 列が減ること**で Gate C が読む
   （§5.3）。
 
+### 4.6 計画と as-built の差分（実装でこうなった / 詳細は §10）
+
+§4 は設計当時の計画のまま残す（読む人が「なぜこの順なのか」を失わないため）。5b を載せた結果、
+計画から動いた点は下の 8 件だけで、いずれも **fail-closed と all-or-nothing を弱めていない**。
+
+| §4 の計画 | as-built | 動かした理由 |
+---|---|---|
+| ジョブ key = `path_knob + "#" + span id`（§4.2） | key は `(ledger << 32) \| (asset + 1)`（`l4_catalog.hpp:276`）＋ stamp は `crc64_xz(size, mtime_ns, payload_crc64)`（`:282`） | 文字列 key は hot path の拒否 1 回で `std::string` を作ってしまう（Step 1 §5 の fatbin 規律）。stamp が違う = 台帳行が別 asset へ動いた合図なので `kStale` で捨てられる（`l4_stage.hpp:425-427`） |
+| 優先度 = `asks` → 待ち時間 → span が大きい順（§4.2） | `pick_ready()`（`:292`）は `asks` 降順 → `first_ms` 昇順。span 順は無い | 同じ `row_base` の hdd asset を 16 枚まで集めて group にするので（`build_group()` `:447-452`）、1 pass で運ぶ枚数は group が決める。span を比べる余地がない |
+| `.part` へ書いて rename（§4.3-2） | `<target>.tmp.<pid>.<n>`（`:463-466`） | 別プロセスの昇格・同一 group の複数枚が同じ `.part` で潰れない。破棄は `discard_group()`（`:634`）が group の全 `.tmp` を消す |
+| L5 asset を要求 span の行だけ 1 行ずつ `pread`（§4.3-1） | **バンク 1 枚ぶんを 1 MiB 逐次**（`kChunk` `:192` / `copy_member()` `:503-560`） | 昇格の単位は asset（＝ `.bank128` 1 枚）。行単位では要求のたびに同一 bank を起こすことになり、platter の seek がむしろ増える。CRC も同じ 1 pass で畳む |
+| `.idx` を seal 付きで書き、読み直して audit（§4.3-3） | 同じ。加えて **index の `tier_hint` を `nvme` へ書き換えて** から `write_idx` → `load_idx` → `verify_bank` → `tier::check_asset`（`:581-628`） | `tier_catalog.hpp:675` が「index が `hdd` を答えるのに台帳が `nvme` を答える pair」を拒否する。書き換えないと次の世代が昇格した asset を落とす（変異チェック `m_idx_tier_stale` / §10.8） |
+| `l4_note("stage")` を呼ぶ（§4.3-5） | 関数ポインタ 1 本（`bind_republish()` `:899` / `republish()` `:903`）。`l4_stage.hpp` は `l4_reload.hpp` を **include しない** | §8 と同じ依存方向（`l4_reload.hpp` は `l4_bank.hpp` を読むので、逆方向を結ぶと循環）。両方を知っているのは `tools/sfnx.cpp:1644-1646` |
+| hot path が走っているあいだ（`may_hydrate()` が立たないあいだ）は昇格しない（§4.3 末尾） | **未実装**。代償として group 間 `kGapMs = 20 ms`（`:194`）、1 pass 4 slice まで（`run_pending()` `:1145`）、空ぶら polls は `kPollMs = 100 ms`（`:193`）、`FNX_L5_STAGE_KBPS` で sleep（`throttle()` `:371`） | `may_hydrate()` は窓側の話で、昇格ワーカーから窓の位相を読む口を 5b は持たない。実機 Gate C の `s5b_vmswap` / `s4c_prompt_ms` をもって干渉の上限を見る（Step 5c で位相ゲートを入れる余地 / §10.10） |
+| 退避は manifest を `tier_hint: hdd` へ戻すだけ（§4.4） | 同じ。加えて working drive の payload と `.idx` を `unlink`（`apply_evictions()` `:850-860`） | manifest だけ戻すと NVMe の容量が返らない。`unlink` 済みの fd は Step 5a の §6-3（`refs == 0` で即 `close()`）そのままに載る |
+
+読み規律（pinned 0・`cudaMalloc` 0・`cudaStreamCreate` 0）と「platter 原本を消さない」は計画どおり実装した。
+`POSIX_FADV_DONTNEED` による drain は 5b では入れていない（§10.10 の残課題）。
+
 ## 5. Gate A / Gate B / Gate C の検証計画
 
 ### 5.1 Gate A（CPU 単体・GPU 非接触）
@@ -299,7 +319,8 @@
   `l4stage: ... promoted` 1 行 → その後の pass で `l4fill: promote:` / `l4fill: prefill:` の
   `archive` 列が減り `.bank128` の `rows` が増えること（＝ hot path が platter を読まずに bank を
   読むようになった）を機械判定。quota 超過時は `evicted` が出て、その行が `archive` へ戻ることを見る。
-- 共通: 出荷バイナリ `engine/strata-split-2-sm75`（`7eb606540e4b51cf0e62c7dc9229582f`）非接触、
+- 共通: 出荷バイナリ `engine/strata-split-2-sm75`（この計画時点は `7eb606540e4b51cf0e62c7dc9229582f`、
+  現在は hotfix 適用後の **`443db65350dbde071a851c9350f419be`** / §10.9）非接触、
   stage へ上げた新ビルドの MD5 一致、`xmoe_rw` 非接触。
 
 ## 6. 確定した 5 点（2026-12-24 の承認で仕様確定 / 5a はこのとおり実装した）
@@ -747,3 +768,200 @@ Step 4 側の残り WARN（本番挙動ではなく opt-in 側の性能WARNと�
 
 **Step 5a はこれで完了**（確定仕様 5 点 = §6 のとおりに実装・実機で機械検証済み）。
 次は Step 5b（発火駆動の L5 → L4 自動ステージング / §4 の `StageGroup` 単位 all-or-nothing）。
+
+## 10. Step 5b as-built（2026-12-24 実装 / 載せた場所と実測）
+
+§4 の計画を `feat/step5b-l5-to-l4-staging` に載せた結果。**この §10 が現時点の一次事実**で、
+§4.6 に書ききれなかった差分・実測・残課題をここに集める（実機 Gate C は未実行 / §10.9）。
+
+### 10.1 変更面（CUDA は 1 行も触っていない）
+
+| ファイル | 差分 | 中身 |
+|---|---|---|
+| `engine/src/split/src/l4_stage.hpp` | 新規 1,220 行 | 二重門・Counters・ジョブ台帳・`StageGroup`・コピー／audit・台帳 read-modify-write・quota / LRU 退避・1 行ログ・worker |
+| `engine/src/split/src/l4_catalog.hpp` | +53 / -2 | `RefuseHook` と `refuse_hook_slot()`（`:266-274`）、`job_key()`（`:276`）／`job_stamp()`（`:282`）、`route_ok()` の拒否分支で ear を鳴らす（`:299-303`）、`stage_armed()`（`:675`）と `generations_armed()`（`:682`） |
+| `engine/src/split/src/l4_reload.hpp` | +18 / -1 | 門を `cat::reload_armed()` → `cat::generations_armed()`（`:109`）へ、`reload_mutex()`（`:99`）＋ `lock_guard`（`:115`）を gate 直後に置く（制御口 reload と昇格 republish の直列化） |
+| `engine/src/split/tools/sfnx.cpp` | +20 / -0 | `stage_republish()`（`:1558`）と `if (fnx::l4stage::stage_armed()) { bind_republish(...); start(); }`（`:1644-1646`）。INFO capability 列へ新トークンは**入れていない** |
+| `engine/src/split/tools/l5_stage_test.cpp` | 新規 1,191 行 | Gate A の CPU 単体 7 case（fork 型 / `L5ST_ONE=<case>` で単独実行） |
+| `engine/src/split/CMakeLists.txt` | +2 / -1 | `l5_stage_test` を test list へ |
+
+`.cu` / `.cuh` /ビルド定義は対象外。Gate B は §10.8（`cuobjdump` 差分 0 行）。
+
+### 10.2 二重門と既定 OFF（OFF 時に何も起きない証拠）
+
+- 門は `l4cat::stage_armed()`（`l4_catalog.hpp:675`）1 箇所で、**`FNX_L5_STAGE` が非空かつ
+  `FNX_L4_CATALOG` が非空**でないと false。`l4_stage.hpp:103` はそれを転写するだけで、
+  `l4_stage.hpp` 側のノブ解析（`:107` / `:117` / `:128` / `:139`）は門の内側でしか呼ばれない。
+- hot path が 5b のために払うのは、拒否がすでに起きていた箇所で
+  `refuse_hook_slot()`（`l4_catalog.hpp:268`）を relaxed load 1 回するだけ（OFF では null なので仕事は 0 件）。
+- 発火点は 2 経路を 1 箇所で束ねた。arena fill の `decide()`（`l4_bank.hpp:792`）と prompt batch の
+  `l4_route_ok()`（`engine.cu:239`）はどちらも `Ledger::route_ok()`（`l4_catalog.hpp:289`）を通るので、
+  ear の結線は `:301-302` の 2 行だけ。**差分バンク側の `delta_route_ok()`（`:309`）は鳴らさない**
+  （差分 shelf は「 fold を提案した行」の話で昇格単位ではない / §10.10）。
+- worker を起こすのは `tools/sfnx.cpp:1644-1646` の 3 行だけで、OFF では 1 行も実行されない。
+  Gate A case 1（`off_is_nothing`）は thread 数・fd 数・directory listing を**実測**して
+  「スレッド 0・job book 確保 0・`statvfs` 0・platter read 0・`l4stage:` 印字 0」を言っている。
+- `/v1/l2/status` のキー集合は不変（INFO 列を変えていないので serve 側の既存テストは無修正で通る / §10.7）。
+
+### 10.3 ジョブ台帳（64 枠・open addressing・stamp で世代を見る）
+
+- 枠は `kJobs = 64`、probe は 16、group 上限 `kGroupMax = 16`（`l4_stage.hpp:189-191`）。
+- `ear()`（`:219-291`）: 同じ key なら `asks` を加えるだけ（dup 枠を作らない）。空きがなければ
+  `asks` が最小の枠を奪って `dropped` に計上する。**落としても hot path の挙動は 1 バイトも変わらない**。
+- key は `(ledger << 32) | (asset + 1)`、stamp は `crc64_xz(size, mtime_ns, payload_crc64)`
+  （`l4_catalog.hpp:276-285`）。昇格はこの 3 つを書き換えるので、**昇格をまたいだ古い job は
+  stamp 不一致で `kStale`**（`l4_stage.hpp:425-427`）→ `skipped`（別 asset を昇格させない）。
+- `finish_job()`（`:955-972`）: 成功は枠を空にする。拒否は `asks` を残したまま `cool_ms` を線形 backoff
+  （既定 `kCoolMs = 2000 ms` / 上限 60 s）、連続 `kMaxFails = 5` で parked。満盤・破損 source を
+  「大きく」ではなく「遅く」聞き直す。
+- Gate A case 5（`job_book_accounting`）: ask 2 回 = 枠 1 個 / 窓が満ちたら最も冷たい key が落ちる /
+  閾値未満は job にならない（`stage_lines=0`）。
+
+### 10.4 `StageGroup` とコピー手順（all-or-nothing の実装）
+
+1. `build_group()`（`:414-487`）: 同じ manifest・同じ `row_base`・`tier_hint == "hdd"`・非 GGUF を
+   `kGroupMax` まで集める。`nvme_knob` が無ければ `kCap`、同名 payload を先に弾く（`:473-477`）。
+   GGUF 原本は `kSkip`（`:429-431`＝原本には昇格対象の bank が無い）。
+2. `copy_member()`（`:503-632`）: `<target>.tmp.<pid>.<n>` へ 1 MiB ずつ `pread`/`write` しながら
+   CRC-64/XZ を畳む → `.idx` を **`tier_hint = nvme` で書き換えて** `write_idx` → `load_idx` →
+   `verify_bank`（`bank128.hpp:1906`）で読み直し → **write 時 CRC と read-back CRC を突合** →
+   `tier::check_asset`（`tier_catalog.hpp:657`）で台帳行と index の合意を見る。
+3. `publish_group()`（`:650-669`）: 全 member の payload / idx を `rename` → 親 dir を `fsync`。
+   **rename は audit を通った後だけ**（半 layer 露出の防止）。
+4. `update_manifest()`（`:680-737`）: `<manifest>.lock` を `flock(LOCK_EX)` → **ロック内で
+   `load_manifest` して再読込マージ**（`path_knob` が見つからなければ
+   "another writer was here first" で `kVerify`）→ `write_manifest`（tmp → `fsync` → 原子的 `rename`）
+   → 親 dir `fsync`。読み手はロック不要（§6-4 の確定仕様どおり）。
+5. 1 枚でも `kVerify` / `kDisk` / `kCap` なら `discard_group()`（`:634`）が group の全 `.tmp` を
+   `unlink` し、**manifest は 1 バイトも変わらず世代も動かない**（Gate A case 3
+   `group_all_or_nothing` / case 4 `verify_fails_closed`）。
+6. 世代は `republish("stage")`（`:903`）→ `l4reload::run()`。`l4reload` は
+   `generations_armed()`（`l4_reload.hpp:109`）で開くので、`FNX_L4_CATALOG_RELOAD` 未設定でも
+   昇格だけで世代が返る。`reload_mutex()`（`:99` / `:115`）で制御口 reload と直列化する。
+   `l4reload::run()` は manifest list を `strcmp` で守るので、昇格が渡す list は必ず `nullptr`
+   （起動 list）= §6-1 の「list は換えない」を昇格経路でも守っている。
+
+### 10.5 容量（quota）・LRU 退避（部屋はコピーの前に空ける）
+
+- `make_room()`（`:816-849`）: まず `statvfs` で **`FNX_L5_STAGE_FLOOR_MIB`（既定 512 MiB）** を割っていないか。
+  次に quota（`FNX_L5_STAGE_QUOTA_MIB`、0 = 天井なし）超過分を `collect_staged()`（`:770-815`）で
+  LRU victims として選ぶ（1 pass 最大 `kEvictMax = 16` 枚、**昇格中の group は名前で除外**）。
+- `run_group()`（`:1015-1043`）は **copy の前に `apply_evictions()` を呼ぶ**。5b 実装当时見つけた穴がこれ
+  （pre-copy で選んだ victims を適用せず、quota 超過の退避が常に「次の pass」にズレていた）。
+  case 6（`quota_lru_and_floor`）は directory listing で退避を実測して詰めた。
+- 退避は `unlink`（payload / idx）→ 台帳を `tier_hint: hdd` へ戻す（byte は動いていないので
+  `payload_crc64` はそのまま / `apply_evictions()` `:850-887`）→ `republish("evict")`。
+  **platter 原本は絶対に消さない**（`l4_stage.hpp:45-47` / `bank_split.hpp:864-866`）ので、退避は
+  「manifest 1 行で元へ戻せる」仕事であり restore ではない。
+- 退避で空けた部屋が quota の天井をまだ割っている場合は 2 回目の退避（`:1104-1141`）。割れないときは
+  `refuse` を 1 行出して**昇格そのものを止める**（天井の下で昇格を繰り返さない）。
+- **正直に書いておく窓**: `unlink` と台帳書き換えの間（ms 規模）、旧世代の読み手が nvme path を
+  開けずにその asset を降りる行が出うる。答えは GGUF 側へ落ちるだけで 1 バイトも間違わない
+  （4b の 1 バイト一致契約）ので、これは cost であり wrong answer ではない。すでに開いていた fd は
+  `pread` が効いたまま（inode は生きている）で、Step 5a の lease が `refs == 0` で閉じる（§6-3 の
+  `unlink` 即 `close()` 経路そのもの）。
+
+### 10.6 観測 1 行（§4.5 の確定形）
+
+`say()` は `l4_stage.hpp:923`。1 行、`ok=` と動詞（`promote` / `evict` / `refuse`）から始め、
+event の detail を totals の前に置く（grep 1 本で「この盘動いた / この run 全体でこう」が読める）。
+
+```
+fnx: l4stage: <promote|evict|refuse>: ok=<0|1> <detail> in <ms> ms: gen A -> B;
+  totals asked .., groups .., promoted .. (<r> row(s), <m> MiB), refused N (crc c, disk d, cap p),
+  skipped .., retried .., evicted .. (<m2> MiB), dropped .., republish ..,
+  platter read K bank(s) P MiB in T ms -- <why>
+```
+
+- `<detail>` は `group_detail()`（`:945`）=
+  `ledger N row_base R: M bank(s) [leaf,...] to nvme, X row(s), Y MiB, crc re-read Z`
+  （M が `StageGroup` の枚数 / Gate C の `s5b_platter_read` がここを読む）。
+- 世代を動かす仕事（promote / evict）は `fnx: l4cat: stage:`（`l4_reload` の reload 行、
+  `at="stage"`）と必ず対で出る。`s5b_gen_moved` はここの `gen A -> B` を機械判定する。
+- OFF では `say()` を呼ぶ worker が存在しないので 0 行（Gate A case 1 / Gate C `s5b_off_quiet`）。
+
+### 10.7 Gate A 実測（2026-12-24 / GPU 非接触・`CUDA_VISIBLE_DEVICES=""`）
+
+| 検査 | 実測 | 記録 |
+|---|---|---|
+| C++ 全テスト（standalone `g++ -Wall -Wextra -O1`・47 本） | `cpp_tests=47 pass=46 fail=1 build_diag_total=0`（fail は `card_check_test` の GPU 要り既知）。`l5_stage_test: 7 cases` は 7/7 ok | `logs/tmp/s5b_gateA_cpp.txt` |
+| ASan + UBSan（`l5_stage_test` 全 7 case） | `build_rc=0 build_diag=0 run_rc=0` / ASan・UBSan error **0 行** | `logs/tmp/s5b_asan.out`, `logs/tmp/s5b_asan/run.txt` |
+| TSan（`threshold_then_promote` / `threads_read_while_staging`） | 2 本とも `run_rc=0` / TSan warning **0 行**（`build_rc=0 build_diag=0`） | `logs/tmp/s5b_tsan.out` |
+| Python 全スイート（engine 窓・tier・serve・画像 10 modules） | 10 suites / 320 tests / 全 `rc=0`（1 suite に `skipped=1` を含む）/ 失敗 0 | `logs/tmp/s5b_gateA_py.txt` |
+
+新規 `l5_stage_test.cpp` の 7 case（§5.1 の計画に対応）:
+
+1. `off_is_nothing` — thread・fd・directory listing を実測して「OFF は 0 仕事」
+2. `threshold_then_promote` — 拒否 2 回は昇格なし、3 回目で platter を 1 枚読み、拒否された行がその bank から 1 バイト同じで答える
+3. `group_all_or_nothing` — 同じ `row_base` 2 枚を 1 昇格。1 枚のサイズが台帳と違うと group 全体が落ちる（露出 0・台帳 1 バイト不変・世代不変）。直すと 2 枚そろって着く
+4. `verify_fails_closed` — 読み直した CRC が二度一致しない copy は reject（捨てる・台帳は立たない・key は backoff）
+5. `job_book_accounting` — ask は bank 単位で 1 枠 / 窓が満ちたら coldest を落とす / 閾値未満は job にならない
+6. `quota_lru_and_floor` — quota は新着を書く前に最も冷たい staged bank を返す。その行は昇格前とまったく同じ形で `archive` 拒否へ戻り、archive 原本はまだ在る
+7. `threads_read_while_staging` — 8 スレッドが行を読む横で copy → verify → rename → publish → 世代切替。出た byte は cut した byte で、12 列の会計はこの header が無い頃と同じ
+
+**変異チェック（検証・ロールバック判定を 1 箇所外して FAIL が出ることを確認 / 元へ戻して Gate を回し直した）:**
+
+| 変異 | caught | FAIL を出した case |
+|---|---|---|
+| `m_discard_off`（`discard_group()` を空にする） | **1** | `group_all_or_nothing` |
+| `m_evict_noop`（退避を unlink しない） | **1** | `quota_lru_and_floor` |
+| `m_no_victims`（quota 超過で victims を選ばない） | **1** | `quota_lru_and_floor` |
+| `m_floor_off`（`statvfs` floor を無効化） | **1** | `quota_lru_and_floor` |
+| `m_aon_abort_off`（copy 直後の `out != kOk` 分岐を無効化） | **1** | `group_all_or_nothing` |
+| `m_idx_tier_stale`（index の `tier_hint` を書き換えない） | **1** | `group_all_or_nothing`（`tier::check_asset` が tier 不一致で拒否） |
+| `m_idx_crc_stale`（`write_idx` の封を再計算しない） | **1** | `verify_fails_closed` / `group_all_or_nothing` |
+| `m_verify_reread_off`（読み直し audit を無効化） | 0（不発） | 読み直しは「 disk へ書いた後にだけ漂移する byte」を捕まえる設計で、tmpfs の desk 注入では write 時 CRC と read-back CRC が同じ値になる。`reread != crc`（`:602-605`）の歯は実機 Gate C の `s5b_no_refusal`（`refused_crc`）で見る |
+| `m_ledger_agreement_off`（`tier::check_asset` 自体を無効化） | 0（不発） | fixture の台帳行と index が元から一致しているので、検査を消しても差分が見えない。同じ検査の **tier 突合**が歯を持っていることは `m_idx_tier_stale`（上の行）で確認済み |
+
+回し方の罠を 1 つ記録しておく: `l5_stage_test.cpp` は `"../src/l4_stage.hpp"` を include するので、
+変異は `src/` だけでなく **`tools/` も写したツリー**をビルドしないと元の header に落ちる
+（1 回目が `caught=0` ばかりだった原因 / `logs/tmp/s5b_mutate3.sh` に注記）。
+
+### 10.8 Gate B 実測（`build_sm75` 増分 / カーネル差分 0）
+
+`logs/tmp/s5b_gateB.txt`:
+
+- `build_rc=0`・`build_warning_lines=0`・`build_error_lines=0`
+- `cuobjdump --dump-resource-usage -arch sm_75` = **7,533 行**、基準 `logs/tmp/s3i_res.txt` と
+  **`raw_diff_lines=0`**・シンボル `3542 -> 3542`（added 0 / changed 0 / gone 0）
+- ELF arch 別セクション `sm_75 = 34` / `sm_120 = 35` / `sm_120a = 1`（不変）
+- **新ビルド MD5 `f49c13b1c4528e67e69835ac25eb0f50`**（`build_sm75/src/split/strata-split-2`）
+- 出荷 `engine/strata-split-2-sm75` = **`443db65350dbde071a851c9350f419be`** のまま（非接触）
+
+### 10.9 ランナー `--step5b`（Run 14a / 14b）と検証
+
+- `logs/tmp/gatec_step1/run_gatec_step1.sh` へ `--step5b`（usage `:19` / 説明 `:205` 以降 /
+  `STEP5B` `:287` / 引数 `:306` / `STAGE_MD5` 分岐）。ヘルパーは `:1935-2035`
+  （`s5b_print_count` / `s5b_verb_count` / `s5b_lines` / `s5b_wait_promote` / `s5b_facts`（20 列）/
+  `s5b_stage_line_facts` / `s5b_tmp_count` / `s5b_ledger_says_hdd` / `s5b_idx_says` / `s5b_off_verdict`）。
+- 実装ブロックは `:4450-4604`。**Run 14a**（`FNX_L5_STAGE` 未設定）= `s5b_off_quiet` /
+  `s5b_off_no_write`。**Run 14b**（`FNX_L5_STAGE=1` / `GATEC_S5B_MIN=1` / `GATEC_S5B_FLOOR_MIB=2048`）=
+  `s5b_trap_refused` → `s5b_fired` → `s5b_gen_moved` → `s5b_platter_read` → `s5b_no_refusal` →
+  `s5b_ledger_flipped` → `s5b_archive_released` → `s5b_stage_det`（greedy det）→ `s5b_banks_after` → `s5b_vmswap`。
+- 昇格が書く台帳は **Run ローカルの `$RUNDIR/s5b_trap.manifest`**（`plans/l4a/l4a_anchored.manifest` の
+  コピー / 層 47 の platter trap）だけで、本番 manifest へは 1 バイトも書かない。
+  対象 leaf（実測 `gatec-l47-0008.bank128`）は manifest から解決し、RAM 退避 floor は Run 10 系と
+  同じ `s4b_ram_floor()` を使う（5a で踏んだ「env 欠落で `carried 0`」の再現回避）。
+- `STAGE_MD5` を 5b ビルド **`f49c13b1c4528e67e69835ac25eb0f50`** へ同期（`--step4a/4b/4c/4d/5a` 分岐も
+  同じ 1 バイナリ）。`SHIP_MD5` は `443db65350dbde071a851c9350f419be` のまま。
+- 検証: `bash -n` RC=0 / `--step4a` `PASS 20`・`--step4b` `PASS 20`・`--step4c` `PASS 20`・
+  `--step4d` `PASS 28`・`--step5a` `PASS 28`・`--step5b` `PASS 28`（いずれも **WARN 0 / FAIL 0**、
+  `CUDA_VISIBLE_DEVICES=""`）/ `mock/mock_check.sh` **RC=0**（86 関数を実呼び / 判定向き 308 件すべて一致、
+  `s5b_*` 21 件を含む / `logs/tmp/s5b_mock.txt`）。
+- **実機 Gate C は未実行**。手元確認は
+  `bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5b`（8010 を一時的に止め、最後に復旧する）。
+
+### 10.10 Step 5c / Step 6 へ残した境界
+
+- **位相ゲート未実装**: 昇格ワーカーは hot path（窓）の混雑を見ない（§4.6）。干渉は
+  `kGapMs = 20 ms`・1 pass 4 slice・`FNX_L5_STAGE_KBPS` でしか絞っていない。実機で
+  `s5b_vmswap` / `s4c_prompt_ms` が WARN になったら、まず KBPS、次に 5c の位相ゲート。
+- **`POSIX_FADV_DONTNEED` drain 未実装**: 128 MiB のコピーが worker 側の page cache に残る
+  （4f の `cool_run()` の形を 5b はまだ使っていない）。
+- **差分バンクの拒否は昇格トリガではない**（`delta_route_ok()` に ear が無い / §10.2）。
+  shelf の行が platter に在るケースは Step 6 の量子化＆LoRA 結晶化で扱う。
+- **drop-in / shard manifest の書き手統合は未実装**（読み手は 5a で実装済み）。
+  `update_manifest()` は 1 manifest 内のみ。Step 6 のマルチ蒸留が別 shard へ書く段でlock 方針を拡張する。
+- **行単位の部分昇格（128 MiB 未満）は無い**。昇格単位は asset（1 枚）で、`StageGroup` は
+  同一 `row_base` を束ねる。より細かい粒度は Step 5c の候補。
+- quota 天井の下で退避が 1 pass 16 枚ずつしか進まない（`kEvictMax`）。大きな天井変更は数 pass かける。

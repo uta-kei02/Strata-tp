@@ -254,6 +254,36 @@ private:
     int nl_ = 0, nexp_ = 0;
 };
 
+// Step 5b's ear. A hot route that the archive gate shut is the only event worth waking a platter for, and this is
+// the one place that both of them -- the arena fill's decision (src/l4_bank.hpp) and the prompt's batch check
+// (engine.cu's l4_route_ok) -- pass through, so the trigger is wired here once instead of twice.
+//
+// The hook is an atomic pointer that starts null and stays null unless the staging worker binds it, which it does
+// only when FNX_L5_STAGE names a ledger (src/l4_stage.hpp). A run without the knob therefore pays one relaxed load
+// of a null pointer on a refusal it was already paying for, and no thread, table or word appears anywhere: the
+// direction of the dependency is the reason this sits in this header rather than the other way round --
+// l4_stage.hpp reads the seat table, so the seat table cannot read l4_stage.hpp.
+using RefuseHook = void (*)(unsigned long long key, unsigned long long stamp, unsigned char route);
+
+inline std::atomic<RefuseHook>& refuse_hook_slot() {
+    static std::atomic<RefuseHook> h{nullptr};
+    return h;
+}
+
+// The job's name, made only out of numbers the table already holds: which ledger, which asset inside it, plus one so
+// that asset 0 of ledger 0 is not the empty slot. A worker resolves the pair against whatever generation answers
+// now, and the stamp below is what tells it when "now" has moved the asset somewhere else.
+inline unsigned long long job_key(int ledger, int asset) {
+    return ((unsigned long long) (unsigned int) ledger << 32) | ((unsigned int) asset + 1u);
+}
+
+// The three figures that say *which* bytes this line of the ledger meant. A promotion rewrites all three, so a job
+// that outlives its own promotion reads back a different stamp and is dropped rather than promoting a stranger.
+inline unsigned long long job_stamp(const tier::Asset& a) {
+    const unsigned long long fold[3] = {a.size, (unsigned long long) a.mtime_ns, a.payload_crc64};
+    return book::crc64_xz(fold, sizeof fold);
+}
+
 // The hot-path gate, per row: the asset the ledger named, the tier it says it sleeps on, and 3.3's answer. A row the
 // catalog does not know is not a refusal -- it is the read that has always happened.
 inline bool Ledger::route_ok(long long global_row, unsigned char route, bool hand_back_pages, std::string& err) const {
@@ -264,7 +294,14 @@ inline bool Ledger::route_ok(long long global_row, unsigned char route, bool han
         err = "the table names an asset this catalog no longer holds";
         return false;
     }
-    return tier::Catalog::allow(*rec, route, hand_back_pages, err);
+    const bool may = tier::Catalog::allow(*rec, route, hand_back_pages, err);
+    if (!may) {
+        // Off, this is one relaxed load of a null pointer. On, it is the ask: never a wait, never a read, never a
+        // word -- the platter is woken by the worker that reads the counter, not by the row that filled it.
+        const RefuseHook ear = refuse_hook_slot().load(std::memory_order_relaxed);
+        if (ear) ear(job_key(a->ledger, a->asset), job_stamp(*rec), route);
+    }
+    return may;
 }
 
 // The same gate for the difference shelf. A row the shelf does not know is not a refusal either: it is a row nobody
@@ -630,6 +667,20 @@ inline bool allow_list_armed() {
     return v != 0;
 }
 
+// Step 5b's second way into the generation machinery. A promotion rewrites a ledger from behind the engine, and the
+// reader that has to notice is the same reader Step 5a made generation-aware -- so a run with FNX_L5_STAGE open and
+// FNX_L4_CATALOG_RELOAD shut still turns the table over when a bank lands, rather than waiting for a boundary that
+// may not come. The slot starts empty either way, so acquire() answers null and every row reads the table the load
+// boundary handed over until the first promotion publishes one: a knob nobody turned costs nothing.
+inline bool stage_armed() {
+    static const int v = word_on(std::getenv("FNX_L5_STAGE")) ? 1 : 0;
+    return v != 0 && armed();
+}
+
+// The one question the reader asks: may a generation be in front of me at all. The reload door or the staging door
+// opens it; nothing else does, and with neither the answer is one static and a test against zero.
+inline bool generations_armed() { return reload_armed() || stage_armed(); }
+
 // One generation of the seat table. `owns` says whether this generation has to delete the Ledger behind it, which is
 // false for generation 0: that table is engine.cu's own function-local object, alive for the life of the process,
 // and only the wrapper around it dies.
@@ -683,7 +734,7 @@ inline void release(const Snapshot* s) {
 // the pointer and pinning it a writer may have swapped it, and backing off is what separates an answer from the
 // table that is current from an answer from one that was current for a moment.
 inline const Snapshot* acquire() {
-    if (!reload_armed()) return nullptr;
+    if (!generations_armed()) return nullptr;
     for (int tries = 0; tries < 64; ++tries) {
         const Snapshot* s = current_slot().load(std::memory_order_acquire);
         if (!s) return nullptr;
