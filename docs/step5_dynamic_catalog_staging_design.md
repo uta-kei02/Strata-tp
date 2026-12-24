@@ -1479,24 +1479,109 @@ case 10 本（§11.5 の計画 1〜8 に対応。計画の `pending_unlink_sweep
 
 #### 11.7.9 ランナー（`--step5c` / `--step5c-only`）と実機 Gate C
 
-- helper 群 `:2133-2300`（`s5c_col_facts` 11 field / `s5c_evict_facts` 8 field / `s5c_verb_evict` / `s5c_boot_lines` /
+- helper 群 `:2114-2442`（`s5c_col_facts` 11 field / `s5c_evict_facts` 8 field / `s5c_verb_evict` / `s5c_boot_lines` /
   `s5c_wait_evict` / `s5c_wait_gone` / `s5c_count_orphans` / `s5c_off_verdict` / `s5c_gate_verdict` /
-  `s5c_drain_verdict` / `s5c_two_phase_verdict` / `s5c_pending_verdict` / `s5c_orphan_verdict`）。
-- **Run 15a**（`:4972` / `s5coff`・`FNX_L5_STAGE` 未設定）: `s5c_off_quiet`（`l4stage:` 印字 0 行）・
+  `s5c_drain_verdict` / `s5c_two_phase_verdict` / `s5c_pending_verdict` / `s5c_orphan_verdict` /
+  `s5c_archive_verdict` / `s5c_scenario_verdict` / `s5c_flipped_hdd` / `s5c_ledger_hdd_count`）。
+- 退避の部屋は Run 15 が **台帳から計画**する（`make_s5c_staged.py` 新設 / `s5c_plan` `:2243` / `s5c_restore_staged` `:2253`）。
+  quota を直渡しすると 1 枚ぶんと staged の関係が台帳と食い違ってコピー前へ `cap` で戻る（§11.8.2 の原因 A）。
+- **Run 15a**（`:5145` / `s5coff`・`FNX_L5_STAGE` 未設定）: `s5c_off_quiet`（`l4stage:` 印字 0 行）・
   `s5c_off_no_write`（inode・mtime_ns を **boot 前**に採取して差分 0）・`s5c_off_orphan_report`（孤立報告 0 行）。
-- **Run 15b**（`:5008` / `s5con`・`FNX_L5_STAGE=1` + `MIN=1` / `QUOTA 64 MiB`（1 枚ぶん未満 = land 直後に退避が起きる）/
-  `KEEP 128 MiB` / drive 下限 2048 MiB / slice 16 MiB / ゲート上限 20000 ms / `FNX_L2_DEMOTE_RAM_FLOOR_MIB`）:
-  `s5c_assets` / `s5c_new_columns` / `s5c_parser_compat_for_free` / `s5c_promote_ok` / `s5c_gate_state` /
+- **Run 15b**（`:5182` / `s5con`・`FNX_L5_STAGE=1` + `MIN=1` / `QUOTA` は計画値（staged と同じ MiB = 1 枚ぶん以上で
+  `staged + 1 枚ぶん` 未満）/ `KEEP 128 MiB` / drive 下限 2048 MiB / slice 16 MiB / ゲート上限 20000 ms /
+  `FNX_L2_DEMOTE_RAM_FLOOR_MIB`）:
+  `s5c_assets` / `s5c_ledger_verify` / `s5c_scenario` / `s5c_new_columns` / `s5c_parser_compat_for_free` /
+  `s5c_promote_ok` / `s5c_gate_state` /
   `s5c_drain_src` / `s5c_evict_two_phase`（Phase A の世代進行と Phase B の inode 消失を**別サンプル**で採取）/
   `s5c_unlink_pending` / `s5c_orphans` / `s5c_archive_back` / `s5c_banks_after` / `s5c_vmswap`。
 - `STAGE_MD5` を **`415302fe7f0a134ac74e3962389d7d96`** へ同期（`--step4a/4b/4c/4d/5a/5b/5c` の stage はすべて最新ビルドへ
   貼るという §8.7 / §10.9 の前例どおり）。`SHIP_MD5` は **`443db65350dbde071a851c9350f419be`** のまま。
 - 検証（GPU 非接触）: `bash -n` RC=0、`--step4a/4b/4c/4d/5a/5b/5b-only/5c/5c-only --dry-run` の 9 本すべて
   **WARN 0 / FAIL 0**（PASS 20 = 4a/4b/4c/5b-only/5c-only、PASS 28 = 4d/5a/5b/5c）、`mock/mock_check.sh` **RC=0**
-  （103 関数を実呼び / 未定義変数 0 件 / 判定向き 356 件すべて一致）。
-- **実機 Gate C はまだ走らせていない**（通ったら §10.11 と同じ形でこの節へ実測を追記する）。手元確認:
+  （109 関数を実呼び / 未定義変数 0 件 / 判定向き 375 件すべて一致）。
+- 実機 Gate C の往復と、そこで割れた 2 原因（quota 配線・孤立枚数の計数規則）は **§11.8** に書いた。手元確認:
 
   ```
   bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c-only   # Run 15a / 15b だけ / 約 5〜6 分
   bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c        # Run 1..15b のフル累積
   ```
+
+### 11.8 実機 Gate C の往復（`run/20261224-182454` → `run/20261224-192044`）とランナー根治（2026-12-24）
+
+#### 11.8.1 `run/20261224-182454` — Run 15b が env なしで起動していた（FAIL 6）
+
+- `[gatec] boot s5con: env []` で `FNX_L5_STAGE=1` が 1 つも渡らず、Run 15b が 420 s で切れた。env は今のランナーで
+  `run_gatec_step1.sh:5183-5190` に 15 個（`ZB128_L4A` + 帰化条件 + 5c ノブ）の完全集合として明示してあり、`mock` 側が
+  静的に env の同一論理行渡しと `FNX_L4_CATALOG=` / `FNX_L5_STAGE=1` の受信を確認する（`mock/mock_check.sh:1155-1250`）。
+- `run_gatec_step1.sh:5099` の `THRC` 未定義で `set -u` が Run 15b の途中でプロセスを切っていた（Run 14 の変数名を
+  そのまま踏んでいた）。今は Run 15 専用で、`THRB`（`:5154`）・`THRC`（`:5193`）を初期化してから読んでいる。
+- `s5c_archive_back` が `refuse 0 -> 0` / `promote 0 -> 0` の空振りで PASS していた（`0 -ge 0`）。
+  `s5c_archive_verdict`（`:2405`）は **promote 1 行以上・evict 1 行以上・platter へ戻った asset 1 枚以上**を要求し、
+  refuse の増減は合否から外した（greedy が同じ窓で解ける場合、戻りの refuse は 0 円で済む）。
+
+#### 11.8.2 `run/20261224-192044` — `PASS 43 / WARN 1 / FAIL 7`（残 FAIL は 2 原因に集約）
+
+通過した項目: Run 15a の既定 OFF 契約（`l4stage:` 印字 0 行・boot 前採取比で inode / mtime_ns 不変）、`s5c_trap_refused`、
+`s5c_new_columns`（追加 5 列は `platter read ... in T ms` の直後・`-- <why>` の前）、`s5c_unlink_pending`、
+`s5c_banks_after 47/47`、`s5c_vmswap` 増 0、`Xid 0`、8010 復旧、出荷 MD5 `443db65350dbde071a851c9350f419be` 不変。
+
+**原因 A（FAIL 6 = `refused 16 (crc 0, disk 0, cap 16)`）**
+
+- 直接原因は Run 15b へ渡した `FNX_L5_STAGE_QUOTA_MIB=64`。`make_room()`（`l4_stage.hpp:1230-1270`）は
+  `staged + g.bytes - quota` を victims で埋めきれず need が残ると `kCap` を返し、**コピー前**に拒否する
+  （`s5con/strata-tp.log:158` の "the working drive's ceiling is 64 MiB and this bank alone wants 128 of them"）。
+  quota が 1 枚ぶん未満だと candidates がいくら多くても need が消えない。
+- その下に配線不良が残っていた。`collect_staged()`（`:1153-1193`）が「昇格済み」と見るのは
+  **`tiers.hdd.path_knob` が解決する dir の直下**に archive 複写があるときだけ（`twin = hdd_dir + "/" + leaf` /
+  `:1167-1169`）。Step 4a の罠台帳は複写を `$ZB128_HDD/gatec-l4a/<leaf>`（knob root から 1 階層深い）へ置く
+  （`make_l4a_assets.py:138` と `:168`）ので 11 枚のうち 1 枚も staged に見えず、quota 会計は常に 0 MiB =
+  **どの quota を渡しても退避が 0 円**だった（Run 14b は `QUOTA=0` で `evict` 印字 0 行 / `run/20261224-130203`）。
+- 同じ台帳で 2 枚目の platter バンクを足す手も無い。`build_group()`（`:682`）は同一 `row_base`（層 47 = 24064）を
+  1 枚へまとめ、`tier_catalog.hpp:714-716` は 1 model_id に 1 台帳で同じ model の 2 枚目 manifest を拒否する。
+- 根治は **Run 15 の台帳の形**に置いた（C++ は非接触）。`make_s5c_staged.py`（新設）が
+  1. Run ローカル台帳の `tiers.hdd.path_knob` を `${ZB128_L4A}`（= `$ZB128_HDD/gatec-l4a` そのもの）へフラット化し、
+     罠行の payload / `.idx` を同じ knob へ寄せる（platter の実体は 1 バイトも動かしていない）、
+  2. 罠以外の 1 枚（`gatec-l47-0010.bank128`）の platter 複写を `gatec-l4a/` へ置き「以前に昇格して両 drive に実体が
+     在る」状態を再現する（payload は同一 crc、`.idx` は `tier_hint` を hdd へ封り直すだけ / `make_l4a_assets.py` と同じ）。
+- `QUOTA = staged = 128 MiB`（1 枚ぶん以上・`staged + 1 枚ぶん` 未満）にすると、pre-check の need 128 MiB を
+  keep window の fallback（`:1252-1262`）がちょうど 1 枚（`gatec-l47-0010.bank128`）へ返し、その 1 枚ぶんコピーで
+  promote が着地する。Gate A の `quota_lru_and_floor`（`l5_stage_test.cpp:909`）と同じ手順の実機版になる。
+  LRU の目盛も engine と同じで、`e.touch` は twin（platter 複写）の mtime から取る（`l4_stage.hpp:1186`）。
+- 計画は boot 前に機械検証する（`s5c_scenario_verdict` `:2273`）。実測:
+
+  ```
+  trap=gatec-l47-0008.bank128 decoy=gatec-l47-0010.bank128 bank_mib=128 staged_mib=128 quota_mib=128 \
+    victims=gatec-l47-0010.bank128
+  ```
+
+  同じ Run ローカル台帳はエンジンと同じ読み手でも通った（`bank_split verify` RC=0 / 11 banks / 512 absolute rows /
+  row 24064..24575）。working drive の空きは 4,506 MiB で `128 MiB + 下限 2048 MiB` を引いても 2,330 MiB の余裕があり、
+  空き不足の `kCap`（`:1232-1237`）と quota の `kCap` は別メッセージで区別して読める。
+- Phase B は `FNX_L4_CATALOG_RELOAD` 未設定でも止まらない。reload watchdog（`l4_bank.hpp:1560`）は `reload_armed()`
+  でしか立たないが、stage worker の `run_pending()`（`l4_stage.hpp:1793-1806`）が pass の末尾で同じ `reap_pending()`
+  （`:1397`）を呼ぶ（`kPollMs = 100` ms / `:313`）。§11.6-2 案 A の「新スレッド 0 本」は watchdog の外でも成立している。
+
+**原因 B（FAIL 1 = 孤立印字 54 / ランナー計数 55）**
+
+- `report_orphans()`（`:1509-1573`）は walk する dir を **manifest の nvme knob** から解決し、名前は **knob を問わず**
+  全 manifest の全 asset（GGUF を除く）の leaf で集める（`:1519-1538`）。ランナー側は `${ZB128_NVME}` 行だけを名前に
+  数えていたため、platter 行が名乗る leaf の SSD 複写を実在のまま孤立に数えた。
+- 差分 1 枚は **`gatec-l47-0008.bank128`**。working drive に実体（134,217,728 B）があり、罠台帳は同じ leaf を
+  `${ZB128_HDD}/gatec-l4a/` 行で名乗っている。実測は実ファイル 65 枚 / 台帳が名乗る leaf 11 枚で孤立 **54**
+  （エンジン側）、`${ZB128_NVME}` 行だけなら名前 10 枚で **55**。§11.3 / §11.7.5 の定義（「台帳が名乗らないもの」）は
+  エンジン側が正なので **ランナー計数をエンジン側へ寄せた**（`s5c_count_orphans` `:2213`）。
+- 退避が実体を消しても孤立枚数は動かない。消えるのは台帳が名乗っていた file（退避後は同じ leaf を platter 行で名乗る）で、
+  孤立は「台帳が名乗らない file」だけを数えるから。Run 15b の `s5c_orphans` はこの不変性ごと check している。
+
+**この変更面と検証（GPU 非接触）**
+
+- 触ったのは `logs/tmp/gatec_step1/run_gatec_step1.sh` / `make_s5c_staged.py`（新設）/ `mock/mock_check.sh` のみ。
+  C++ と `build_sm75` は非接触で **`STAGE_MD5=415302fe7f0a134ac74e3962389d7d96` 維持**、`SHIP_MD5` も不変。
+- 回帰防止ケース（`mock/mock_check.sh:1100-1117`、`:1054-1069`）: `s5c_scenario_quota_below_bank`（1 枚ぶん未満の quota は
+  必ず FAIL）、`s5c_scenario_no_twin`（1 階層深い gatec-l4a 配置をそのまま渡すと FAIL）、`s5c_scenario_quota_no_over`
+  （余裕すぎる quota は退避 0 円で FAIL）、`s5c_orphan_counted`（platter 行が名乗る leaf の SSD 複写は孤立に数えない）、
+  `s5c_flipped_victim` / `s5c_ledger_hdd_after`（knob 名に依存しない退避証拠）、`s5c_pre_stat_before_boot`、
+  `s5c_run15_selfcontained`、`s5c_ledger_plan_wired`。
+- 実測: `bash -n` 3 本 RC=0、`--step4a/4b/4c/4d/5a/5b/5b-only/5c/5c-only --dry-run` の 9 本すべて **WARN 0 / FAIL 0**
+  （PASS 20 / 28）、`mock/mock_check.sh` **RC=0**（109 関数を実呼び / 未定義変数 0 件 / 判定向き 375 件すべて一致）。
+  実機 Gate C の再走（`--step5c-only`）は次の手元実行待ちで、通ったら §10.11 と同じ形で実測を追記する。
