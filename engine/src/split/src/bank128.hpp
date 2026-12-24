@@ -1386,6 +1386,12 @@ public:
     const std::string& path() const { return path_; }
     const Idx& index() const { return idx_; }
 
+    // Step 5a: the descriptor this lease holds, for a caller that has to ask *which file* it is. A reload compares
+    // dev/ino/size/mtime before it carries a lease into the next generation (src/l4_bank.hpp), and an fstat of a fd
+    // already open answers that without opening the path a second time. The lease keeps ownership: this is a look,
+    // not a share, and a Reader still closes itself.
+    int fd() const { return fd_; }
+
     // The row's span in this bank, for a caller that wants to ask the drive for it before it needs it. nullptr for a
     // row the index does not answer.
     const Row* row_span(long long row_id) const { return row_at(idx_, row_id); }
@@ -1409,6 +1415,25 @@ public:
         const Row* r = row_at(idx_, row_id);
         if (!r || fd_ < 0) return false;
         return ::posix_fadvise(fd_, (off_t) r->off_in_bank, (off_t) r->bytes, POSIX_FADV_DONTNEED) == 0;
+    }
+
+    // Step 4f: the same two asks over a span instead of over a row. A bank packs its rows back to back (the cut
+    // writes one payload in row order), so a run of consecutive rows is one contiguous range of one file and one
+    // fadvise, not one per row. That is not a micro-optimisation: run/20261223-210851's prefill prewarm spent 646 ms
+    // of fadvise over 512 rows -- 1.26 ms a row, the whole of its +4.5 s -- and the desk bench
+    // (logs/tmp/s4j_io_bench.txt) shows the read gain a per-row advise bought was about the same size as what it
+    // cost, so the only way the read-ahead pays is to stop being asked once per row. A caller names the range; this
+    // header keeps deciding which bytes a row actually is.
+    bool warm_span(off_t off, std::size_t n) const {
+        if (fd_ < 0 || n == 0) return false;
+        return ::posix_fadvise(fd_, off, (off_t) n, POSIX_FADV_WILLNEED) == 0;
+    }
+
+    // The span handed back. Same rule as cool_row(): clean pages of a read-only file, so the worst a hand-back can
+    // cost is a re-read, and a range that ends on a row boundary hands back exactly the bytes this run read.
+    bool cool_span(off_t off, std::size_t n) const {
+        if (fd_ < 0 || n == 0) return false;
+        return ::posix_fadvise(fd_, off, (off_t) n, POSIX_FADV_DONTNEED) == 0;
     }
 
     // Should every row read out of this bank be checked against the value the index recorded for it? On by default,

@@ -45,6 +45,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/l4_reload.hpp"
 #include "../src/l2_bank_class.hpp"
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
@@ -120,6 +121,23 @@ std::string l2_word(const std::string& line, const char* key, const char* dflt) 
                 if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
             if (v.empty() || v == "none" || v == "null") return dflt;
             return v;
+        }
+        if (q == std::string::npos) break;
+        p = q;
+    }
+    return dflt;
+}
+
+// The same reader for a value that has to keep its bytes: L4RELOAD's manifests=. Folding a word down to lowercase is
+// right for mode=empty and wrong for a file name, so this one hands back exactly what the front end wrote.
+std::string l2_raw(const std::string& line, const char* key, const char* dflt) {
+    const std::string k = std::string(key) + "=";
+    for (size_t p = line.find(' '); p != std::string::npos;) {
+        const size_t q = line.find(' ', p + 1);
+        const std::string tok = line.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+        if (tok.rfind(k, 0) == 0) {
+            const std::string v = tok.substr(k.size());
+            return (v.empty() || v == "none" || v == "null") ? std::string(dflt) : v;
         }
         if (q == std::string::npos) break;
         p = q;
@@ -1375,6 +1393,32 @@ struct Server {
                 }
                 continue;
             }
+            // Step 5a: the seat table re-read while the engine serves (src/l4_reload.hpp). The same boundary the
+            // tier's lines land on, so no window is cut in half. Two answers, and they mean different things. With
+            // FNX_L4_CATALOG_RELOAD shut -- every run that has ever booted -- the door never opened: that is a
+            // command the engine does not take, so it comes back ERR with the reason and nothing else. A reload
+            // that was attempted and refused -- a broken manifest, a list the switch will not allow -- is the
+            // command's own answer: ok=0 with every column an ok=1 line carries, so the reader can see the
+            // generation it left standing (gen == from_gen) and the ledger it refused. run/20261224-032246 printed
+            // that refusal as a bare ERR and the front end could not tell it from a shut door: the HTTP body said
+            // "gen -1 -> -1" while the engine's own line said gen 1 -> 1.
+            if (cmd == "L4RELOAD") {
+                try {
+                    const std::string manifests = l2_raw(line, "manifests", "");
+                    const fnx::l4reload::Report again = fnx::l4reload::run(manifests.c_str());
+                    if (!again.attempted)
+                        say("ERR L4RELOAD: " + (again.why.empty() ? std::string("the reload did not happen")
+                                                                   : again.why));
+                    else if (again.ok)
+                        say("L4RELOAD ok=1" + fnx::l4reload::fields(again));
+                    else
+                        say("L4RELOAD ok=0" + fnx::l4reload::fields(again) + " why=" +
+                            (again.why.empty() ? std::string("the reload did not happen") : again.why));
+                } catch (const std::exception& ex) {
+                    say("ERR " + cmd + std::string(": ") + ex.what());
+                }
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1577,7 +1621,10 @@ int main(int argc, char** argv) {
             " conversation_cache_slots=" + std::to_string(a.cache_slots) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
             // only when the arena really is banks: its absence tells the front end this build cannot demote
-            (fnx::l2::banks::enabled() ? " l2_banks=" + std::to_string(fnx::l2::banks::status().banks_total) : ""));
+            (fnx::l2::banks::enabled() ? " l2_banks=" + std::to_string(fnx::l2::banks::status().banks_total) : "") +
+            // ... and only when the seat table can be swapped at all (src/l4_reload.hpp): absent means the door is
+            // shut, so a front end never sends a line this run would refuse
+            (fnx::l4cat::reload_armed() ? " l4_reload=1" : ""));
         // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
         // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
         say("READY " + std::to_string(a.max_ctx) + " stop tap");

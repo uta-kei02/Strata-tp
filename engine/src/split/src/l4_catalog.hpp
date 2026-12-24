@@ -39,6 +39,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -222,6 +225,12 @@ public:
     bool opened() const { return opened_; }
     int rows() const { return (int) rows_.size(); }
     const tier::Catalog& catalog() const { return cat_; }
+
+    // Step 5a: every payload path this table can name, sorted and deduplicated. A reload asks the lease pool which
+    // files the next generation still wants, and the answer has to be the assets and not the rows: a row that is not
+    // cut today can be cut by the manifest that is being adopted, and a lease nobody has asked for yet is not a
+    // lease to hand back. One resolve per asset, no stat, no open -- the pool stats what it carries.
+    std::vector<std::string> named_payloads() const;
 
     // One line, and a second one only when something was refused. Off, this says nothing at all: the caller reaches
     // it only from a path the knob opened.
@@ -569,6 +578,215 @@ inline void Ledger::say_delta(const char* at) const {
                  at ? at : "load", c_.delta_assets, c_.delta_rows, c_.delta_lowrank, c_.delta_chan, c_.delta_plane,
                  c_.delta_paired, c_.delta_meta, c_.delta_range, c_.delta_conflict, c_.delta_hdd, c_.delta_no_digest,
                  c_.delta_unbuilt);
+}
+
+// ------------------------------------------------------------------ Step 5a: a table that can change between windows
+//
+// Everything above answers "where do these bytes sleep" for a table read once, at the engine's own load boundary
+// (docs/step5_dynamic_catalog_staging_design.md 3.1). Step 5a lets a manifest join while the engine is serving: a
+// grown expert is cut into a .bank128, the manifest is rewritten, the seat table is rebuilt, and the next window
+// reads the new answer -- no restart, no lock in front of the reads already running, and no half-adopted table when
+// the manifest is broken.
+//
+// The shape is a generation. A Snapshot pairs one Ledger with a number and a reference count: a reader takes the
+// current pointer and pins it, a writer swaps the pointer, and a retired generation dies only when its count comes
+// back to zero. The count is one atomic and the swap is one pointer store, so the hot paths keep exactly the
+// lock-free reads Step 4e and 4f gave them -- no mutex appears anywhere between a decision and a pread.
+//
+// Death is a claim, not a decrement. Whatever wants to die compares its count from 0 to -1; whoever wins owns it,
+// and a pin that arrives afterwards sees the -1, steps back, and answers out of whatever table is current. That is
+// what makes "freed while somebody is still reading" impossible without putting a lock in the reader's way, and it
+// is why the count is a signed int rather than a plain counter.
+
+// A switch word, spelled the way every other switch in this tree spells it.
+inline bool word_on(const char* p) {
+    return p && (std::strcmp(p, "1") == 0 || std::strcmp(p, "true") == 0 || std::strcmp(p, "yes") == 0);
+}
+
+// The reload door. Two gates, and the second one is Step 4a's: with no FNX_L4_CATALOG there is no table to reload.
+// Off -- the default -- the generation slot stays empty, acquire() answers null on one relaxed load, no snapshot is
+// allocated, no thread starts and nothing is said: a run without this knob is, byte for byte, the run it always was.
+inline const char* reload_knob() {
+    static const char* p = std::getenv("FNX_L4_CATALOG_RELOAD");
+    return p ? p : "";
+}
+
+inline bool reload_armed() {
+    static const int v = word_on(reload_knob()) ? 1 : 0;
+    return v != 0 && armed();
+}
+
+// Whether a reload may take a *different list* of ledgers than the one the process started with. The default is no:
+// FNX_L4_CATALOG stays the engine's one way in for the life of the process, the rule knob() above keeps. An operator
+// who wants a new manifest to join asks for this switch as well, and a request that names a list without it is
+// refused in its own words instead of being quietly narrowed to the boot list.
+inline const char* allow_list_knob() {
+    static const char* p = std::getenv("FNX_L4_CATALOG_RELOAD_ALLOW_LIST");
+    return p ? p : "";
+}
+
+inline bool allow_list_armed() {
+    static const int v = word_on(allow_list_knob()) ? 1 : 0;
+    return v != 0;
+}
+
+// One generation of the seat table. `owns` says whether this generation has to delete the Ledger behind it, which is
+// false for generation 0: that table is engine.cu's own function-local object, alive for the life of the process,
+// and only the wrapper around it dies.
+struct Snapshot {
+    const Ledger* led = nullptr;
+    bool owns = false;
+    unsigned long long gen = 0;
+    std::atomic<int> refs{0};
+    std::atomic<bool> retired{false};
+};
+
+// The slot the current generation stands in, and the list of retired ones still holding references. A pointer and a
+// list behind one mutex that only a writer and a reclaim pass ever touch; readers touch neither.
+inline std::atomic<const Snapshot*>& current_slot() {
+    static std::atomic<const Snapshot*> p{nullptr};
+    return p;
+}
+
+inline std::mutex& reclaim_mu() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::vector<const Snapshot*>& pending_slot() {
+    static std::vector<const Snapshot*> v;
+    return v;
+}
+
+// A pin: "this generation is not dying, and you are counted in it".
+inline bool pin(const Snapshot* s) {
+    if (!s) return false;
+    const int was = const_cast<std::atomic<int>&>(s->refs).fetch_add(1, std::memory_order_acq_rel);
+    if (was >= 0) return true;
+    const_cast<std::atomic<int>&>(s->refs).fetch_sub(1, std::memory_order_acq_rel);
+    return false;
+}
+
+// The only way a generation dies: claim it out from under every reader at once.
+inline bool claim(const Snapshot* s) {
+    if (!s) return false;
+    int expect = 0;
+    return const_cast<std::atomic<int>&>(s->refs).compare_exchange_strong(
+        expect, -1, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+
+inline void release(const Snapshot* s) {
+    if (s) const_cast<std::atomic<int>&>(s->refs).fetch_sub(1, std::memory_order_acq_rel);
+}
+
+// The generation to read *now*, or null when the reload door is shut. The retry is not decoration: between reading
+// the pointer and pinning it a writer may have swapped it, and backing off is what separates an answer from the
+// table that is current from an answer from one that was current for a moment.
+inline const Snapshot* acquire() {
+    if (!reload_armed()) return nullptr;
+    for (int tries = 0; tries < 64; ++tries) {
+        const Snapshot* s = current_slot().load(std::memory_order_acquire);
+        if (!s) return nullptr;
+        if (!pin(s)) continue;
+        if (current_slot().load(std::memory_order_acquire) == s) return s;
+        release(s);
+    }
+    return nullptr;   // 64 swaps deep: answer from the table that answers today rather than spin forever
+}
+
+inline void destroy(const Snapshot* s) {
+    if (!s) return;
+    if (s->owns) delete const_cast<Ledger*>(s->led);
+    delete s;
+}
+
+// Put a generation in front of the engine and hand back the one that stood there. One pointer store: a reader that
+// already pinned the old one keeps reading it, and a reader that starts now reads the new one.
+inline const Snapshot* publish(const Ledger* led, unsigned long long gen, bool owns) {
+    Snapshot* made = new Snapshot();
+    made->led = led;
+    made->owns = owns;
+    made->gen = gen;
+    return current_slot().exchange(made, std::memory_order_acq_rel);
+}
+
+// Take a generation out of service. It dies here if nobody is inside it, and otherwise waits on the pending list
+// for the reclaim pass -- the same shape the lease pool uses for a descriptor (src/l4_bank.hpp), for the same
+// reason: the run that is reading is never the run that has to stop.
+inline bool retire(const Snapshot* s) {
+    if (!s) return true;
+    // The snapshot reached us through a const pointer - the reads hold it that way on purpose - so marking it out of
+    // service is the one place a writer reaches through that const, exactly like claim() and release() above.
+    const_cast<std::atomic<bool>&>(s->retired).store(true, std::memory_order_release);
+    if (claim(s)) {
+        destroy(s);
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(reclaim_mu());
+    pending_slot().push_back(s);
+    return false;
+}
+
+// Sweep the retired generations whose count has come back, and say how many died: a reload reports what it reclaimed
+// next to what it adopted, and a reference that never came back shows up as a number instead of as a slow leak.
+inline int reclaim() {
+    std::vector<const Snapshot*> ready;
+    {
+        std::lock_guard<std::mutex> lk(reclaim_mu());
+        std::vector<const Snapshot*>& p = pending_slot();
+        for (std::size_t k = 0; k < p.size();) {
+            if (claim(p[k])) {
+                ready.push_back(p[k]);
+                p.erase(p.begin() + (long) k);
+            } else {
+                ++k;
+            }
+        }
+    }
+    for (std::size_t k = 0; k < ready.size(); ++k) destroy(ready[k]);
+    return (int) ready.size();
+}
+
+// How many retired generations are still waiting. The watchdog reports this, so "a window outlived its generation"
+// is a figure an operator can watch rather than a leak they have to guess at.
+inline int pending() {
+    std::lock_guard<std::mutex> lk(reclaim_mu());
+    return (int) pending_slot().size();
+}
+
+// The read-side guard. `take(fallback)` pins the current generation when the reload door is open, and borrows the
+// table the load boundary handed over when it is not -- which is the whole of Step 4a's contract with this section:
+// the fallback pointer is what every run has always read, and off, this guard adds nothing to it.
+struct Guard {
+    const Snapshot* snap = nullptr;
+    const Ledger* led = nullptr;
+    Guard() = default;
+    void take(const Ledger* fallback) {
+        snap = acquire();
+        led = snap ? snap->led : fallback;
+    }
+    ~Guard() { release(snap); }
+    const Ledger* operator->() const { return led; }
+    const Ledger* get() const { return led; }
+    unsigned long long gen() const { return snap ? snap->gen : 0; }
+    explicit operator bool() const { return led != nullptr; }
+};
+
+inline std::vector<std::string> Ledger::named_payloads() const {
+    std::vector<std::string> out;
+    if (!opened_) return out;
+    for (std::size_t k = 0; k < cat_.size(); ++k) {
+        const tier::Entry* en = cat_.at(k);
+        if (!en) continue;
+        for (std::size_t a = 0; a < en->manifest.assets.size(); ++a) {
+            std::string path, err;
+            if (!book::resolve_ref(en->manifest.assets[a].path_knob, path, err)) continue;
+            out.push_back(path);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
 }
 
 }  // namespace l4cat

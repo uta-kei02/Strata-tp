@@ -1782,6 +1782,363 @@ static int reasons_answer_twice() {
     return fails;
 }
 
+// ------------------------------------------------------------------ a run of rows is one advise, not one per row
+//
+// Step 4f's other half (src/l4_bank.hpp::advise_run, docs/step4_unified_bank_catalog_design.md 18).
+// run/20261223-210851 paid 646 ms of posix_fadvise over 512 streamed rows -- 1.26 ms a row, asked from inside the
+// prewarm's own fan-out -- which is the whole of that run's +4.5 s of prewarm, and the desk bench
+// (logs/tmp/s4j_io_bench.txt) measures the read gain that bought at about the same size. A bank makes the fix free:
+// its rows are contiguous in one file, so a run of them is one range and one syscall.
+static int advise_runs_are_spans() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+
+    // Which layers have a bank at all is a table question, answered once per layer with no open, no stat and no
+    // count: 47 and 12 have one, a layer no asset names has none, and a pass that gets "none" does not spread.
+    check(l4bank::layer_has_banks(47), "layer 47 has rows on a cut bank, and the note says so");
+    check(l4bank::layer_has_banks(12), "layer 12 has a bank of its own, at another row width");
+    check(!l4bank::layer_has_banks(20), "and a layer no asset names answers none: no threads for nothing");
+
+    // Nothing has been decided yet, so nothing is promised, so nothing is read ahead -- the rule warm_row always
+    // obeyed, and the reason a first pass costs exactly what it cost before Step 4f.
+    const l4bank::RunAdvice before = l4bank::warm_run(47, 0, 8);
+    check(before.calls == 0 && before.rows == 0 && before.bytes == 0,
+          "no decision, no promise, no advise: " + std::to_string(before.calls) + " calls for " +
+              std::to_string(before.rows) + " rows");
+
+    // Decide the four rows this desk cut, the way the prompt path decides them.
+    for (int e : f.rows47) {
+        std::vector<char> buf(f.a.seat(0), 0);
+        std::string w;
+        if (!l4bank::fill_pf_row(47, e, 0, buf.data(), f.a.seat(0), w)) {
+            std::printf("FAIL: layer 47 expert %d would not answer a slot: %s\n", e, w.c_str());
+            ++fails;
+        }
+    }
+
+    const l4bank::RunAdvice all4 = l4bank::warm_run(47, 0, 8);
+    check(all4.rows == 4, "a run of eight, four of them promised, covers the four: " + std::to_string(all4.rows));
+    check(all4.calls == 1, "and it costs ONE fadvise, not four: " + std::to_string(all4.calls) + " call(s)");
+    check(all4.bytes == (long long) (4 * f.a.wide_bytes()),
+          "the range is the four rows end to end: " + std::to_string(all4.bytes) + " against " +
+              std::to_string(4 * f.a.wide_bytes()));
+
+    const l4bank::RunAdvice mid2 = l4bank::warm_run(47, 1, 2);
+    check(mid2.calls == 1 && mid2.rows == 2 && mid2.bytes == (long long) (2 * f.a.wide_bytes()),
+          "a run inside the bank is one advise over its own two rows");
+
+    const l4bank::RunAdvice hole = l4bank::warm_run(47, 3, 3);   // rows 3, 4, 5: only row 3 is cut
+    check(hole.calls == 1 && hole.rows == 1 && hole.bytes == (long long) f.a.wide_bytes(),
+          "a hole closes the span: the advise names row 3 and never runs past it (" + std::to_string(hole.rows) +
+              " row(s), " + std::to_string(hole.bytes) + " bytes)");
+
+    const l4bank::RunAdvice none = l4bank::warm_run(47, 4, 4);
+    check(none.calls == 0 && none.rows == 0, "a run with nothing cut in it asks the drive for nothing at all");
+
+    // A row the route gate refused is a file row: its pages belong to the model's mapping, and this header neither
+    // warms them nor hands them back -- the same rule src/l2_banks.cu:1219's burst obeys.
+    {
+        std::vector<char> buf(f.a.seat(0), 0);
+        std::string w;
+        (void) l4bank::fill_pf_row(47, 448, 0, buf.data(), f.a.seat(0), w);
+        check(!l4bank::pf_decided_bank(47, 448), "the archive row is refused and remembered as a file row");
+        const l4bank::RunAdvice platter = l4bank::warm_run(47, 448, 1);
+        const l4bank::RunAdvice platter_cool = l4bank::cool_run(47, 448, 1);
+        check(platter.calls == 0 && platter.rows == 0 && platter_cool.calls == 0 && platter_cool.rows == 0,
+              "and no advise, warm or cold, is spent on a row no bank will answer");
+    }
+
+    // The hand-back is the same shape pointed the other way, and it is the same one range.
+    const l4bank::RunAdvice cool4 = l4bank::cool_run(47, 0, 8);
+    check(cool4.calls == all4.calls && cool4.rows == all4.rows && cool4.bytes == all4.bytes,
+          "handing the run back is one advise over the same bytes: " + std::to_string(cool4.calls) + " call(s) for " +
+              std::to_string(cool4.rows) + " row(s)");
+
+    // Neither of them writes in the ledger. The twelve columns are the record of bytes that moved; a read-ahead
+    // nobody answered, and a hand-back, are not bytes.
+    const l4bank::Counts quiet_before = l4bank::snapshot();
+    for (int k = 0; k < 32; ++k) {
+        (void) l4bank::warm_run(47, 0, 8);
+        (void) l4bank::cool_run(47, 0, 8);
+    }
+    const l4bank::Counts quiet = l4bank::since(l4bank::snapshot(), quiet_before);
+    check(quiet.rows == 0 && quiet.slices == 0 && quiet.bytes == 0 && quiet.gguf == 0 && quiet.banks == 0 &&
+              quiet.pread_ms >= 0,
+          "64 runs of read-ahead and hand-back moved not one figure in the ledger");
+    return fails;
+}
+
+// ------------------------------------------------------------------ the window a prompt pass really fills
+//
+// Step 4f reads a window's bank rows on several threads at once (src/l2_pf.cu:2164). The ledger counts ROWS, and the
+// door that used to serve the prompt path was a per-card door whose "is this a row's first ask" came from one global
+// last-asked row -- true while one thread asked a row's two cards back to back, and wrong the moment a second thread
+// asked about another row in between. That drift is what this case pins: with the row as the unit, six rows are six
+// rows however the workers interleave, and `rows + gguf == streamed` stays a figure a Gate C can read back.
+static int row_slices_are_one_ask() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    expert_fill::RowGeo rg[fnx::NCARD];
+    for (int t = 0; t < fnx::NCARD; ++t) {
+        if (!gguf_geo(f.a, f.sa, t, rg[t])) {
+            std::printf("FAIL: card %d had no file geometry to compare against\n", t);
+            ++fails;
+            return fails;
+        }
+    }
+
+    // six rows in window order: four the bank answers, one the ledger leaves to the original, one asleep on the
+    // platter. Each row is fnx::NCARD pieces, back to back, exactly as src/l2_pf.cu:1899 builds them.
+    const int kRows = 6;
+    const int rows[kRows] = {0, 1, 2, 3, 4, 448};
+    struct WP {
+        int expert = 0, card = 0;
+        std::size_t len = 0;
+        std::vector<char> room;   // len bytes of slice, then a guard that must stay untouched
+    };
+    std::vector<WP> w;
+    for (int r = 0; r < kRows; ++r)
+        for (int t = 0; t < fnx::NCARD; ++t) {
+            WP p;
+            p.expert = rows[r];
+            p.card = t;
+            p.len = f.a.seat(t);
+            p.room.assign(p.len + 128, 0x5c);
+            w.push_back(std::move(p));
+        }
+    const int np = (int) w.size();
+    const int ngroup = np / fnx::NCARD;
+    std::vector<unsigned char> banked((size_t) np, 0), grouped((size_t) np, 0);
+    std::vector<std::string> whys((size_t) np);
+
+    // one group = one row = one ask, and four workers over six rows: the ranges fan_out gives a window, with one
+    // worker's row asked while another is inside its own pread
+    auto body = [&](int a, int b) {
+        for (int gi = a; gi < b; ++gi) {
+            const int k0 = gi * fnx::NCARD;
+            int cards[fnx::NCARD];
+            char* dsts[fnx::NCARD];
+            std::size_t needs[fnx::NCARD];
+            for (int t = 0; t < fnx::NCARD; ++t) {
+                cards[t] = w[(size_t) (k0 + t)].card;
+                dsts[t] = w[(size_t) (k0 + t)].room.data();
+                needs[t] = w[(size_t) (k0 + t)].len;
+                grouped[(size_t) (k0 + t)] = 1;
+            }
+            std::string wrow;
+            if (l4bank::fill_pf_row_slices(f.a.layer, w[(size_t) k0].expert, cards, dsts, needs, fnx::NCARD, wrow)) {
+                for (int t = 0; t < fnx::NCARD; ++t) banked[(size_t) (k0 + t)] = 1;
+            } else {
+                whys[(size_t) k0] = wrow;
+            }
+        }
+    };
+    const l4bank::Counts base = l4bank::counts();
+    const int kThreads = 4;
+    std::vector<std::thread> th;
+    for (int h = 1; h < kThreads; ++h)
+        th.push_back(std::thread([&, h]() {
+            body((int) ((long long) ngroup * h / kThreads), (int) ((long long) ngroup * (h + 1) / kThreads));
+        }));
+    body(0, (int) ((long long) ngroup / kThreads));
+    for (size_t h = 0; h < th.size(); ++h) th[h].join();
+
+    // A refusal's sentence is this call's, and a second call that finds the memo says nothing: decide() keeps the
+    // reason with the decision and bumps the column again (src/l4_bank.hpp:600-607), which is what 126 restored rows
+    // could not do in run/20261223-125426. So the sentences below are read from the parallel pass, before the tidy
+    // one-thread re-read replaces them with silence.
+    const std::vector<std::string> first_whys = whys;
+
+    // Which of these rows has a file road at all on this desk: the fixture's tensors hold kNexp experts, so expert
+    // 448 -- a row the ledger names and the source never had -- is refused by the bank and has no byte here to
+    // compare against, exactly as the platter row of reasons_answer_twice.
+    const auto on_the_source = [](long long expert) { return expert < kNexp; };
+
+    // the file road for everything the bank refused -- the same order the copy loop walks
+    for (int k = 0; k < np; ++k) {
+        if (banked[(size_t) k] || !on_the_source(w[(size_t) k].expert)) continue;
+        if (!expert_fill::fill_row(rg[w[(size_t) k].card], w[(size_t) k].expert, w[(size_t) k].room.data())) {
+            std::printf("FAIL: expert %d card %d had no file road after a refusal\n", w[(size_t) k].expert,
+                        w[(size_t) k].card);
+            ++fails;
+        }
+    }
+    int wrong = 0;
+    for (int k = 0; k < np; ++k) {
+        if (!on_the_source(w[(size_t) k].expert)) continue;
+        std::vector<char> ref(w[(size_t) k].len, 0);
+        if (!expert_fill::fill_row(rg[w[(size_t) k].card], w[(size_t) k].expert, ref.data())) {
+            std::printf("FAIL: expert %d card %d has no reference row\n", w[(size_t) k].expert, w[(size_t) k].card);
+            ++wrong;
+            continue;
+        }
+        if (std::memcmp(w[(size_t) k].room.data(), ref.data(), w[(size_t) k].len) != 0) ++wrong;
+        for (std::size_t b = w[(size_t) k].len; b < w[(size_t) k].room.size(); ++b)
+            if ((unsigned char) w[(size_t) k].room[b] != 0x5c) {
+                ++wrong;
+                break;
+            }
+    }
+    check(wrong == 0, std::to_string(kThreads) + " workers over a window of " + std::to_string(kRows) +
+                          " rows and " + std::to_string(np) + " slices: every byte the file road writes, and not one"
+                                          " byte past a slice");
+
+    check(banked[0] && banked[(size_t) (1 * fnx::NCARD)] && banked[(size_t) (2 * fnx::NCARD)] &&
+              banked[(size_t) (3 * fnx::NCARD)],
+          "the four cut rows answered from the banks, both cards of each");
+    check(!banked[(size_t) (4 * fnx::NCARD)] && !banked[(size_t) (5 * fnx::NCARD)],
+          "the row the ledger leaves, and the row on the platter, did not");
+
+    const l4bank::Counts c = l4bank::since(l4bank::snapshot(), base);
+    check(c.rows == 4 && c.slices == 4 * fnx::NCARD,
+          "four rows, " + std::to_string(4 * fnx::NCARD) + " slices: the ledger counts the window's rows, not the"
+                                                          " threads that read them (" +
+              std::to_string(c.rows) + " / " + std::to_string(c.slices) + ")");
+    check(c.gguf == 2 && c.no_entry == 1 && c.archive == 1 && c.width == 0 && c.name == 0 && c.crc == 0 &&
+              c.open == 0 && c.delta == 0,
+          "two fallbacks, each in the column that names why: gguf " + std::to_string(c.gguf) + ", no entry " +
+              std::to_string(c.no_entry) + ", archive " + std::to_string(c.archive));
+    check(c.rows + c.gguf == kRows,
+          "rows + gguf is the six rows this window looked at: " + std::to_string(c.rows) + " + " +
+              std::to_string(c.gguf));
+    const long long refused = c.no_entry + c.width + c.archive + c.name + c.crc + c.open + c.delta;
+    check(refused == c.gguf, "and every fallback names a reason: " + std::to_string(refused));
+
+    // the same window read by one thread: the figures are identical, which is what "counted on rows" means
+    const l4bank::Counts before2 = l4bank::snapshot();
+    body(0, ngroup);
+    const l4bank::Counts again = l4bank::since(l4bank::snapshot(), before2);
+    check(again.rows == c.rows && again.slices == c.slices && again.gguf == c.gguf && again.no_entry == c.no_entry &&
+              again.archive == c.archive,
+          "the same window on one thread counts exactly what " + std::to_string(kThreads) + " counted: " +
+              std::to_string(again.rows) + " / " + std::to_string(again.slices) + " / " + std::to_string(again.gguf));
+
+    // a refusal's sentence rides with the row's first piece, and the pass reports the first one in piece order -- the
+    // order the copy loop walks, so which thread got there first is not a fact anyone can print
+    int first_why = -1;
+    for (int k = 0; k < np; ++k)
+        if (!first_whys[(size_t) k].empty()) {
+            first_why = k;
+            break;
+        }
+    check(first_why == 4 * fnx::NCARD,
+          "the first sentence in the window belongs to the first refused row, in piece order: piece " +
+              std::to_string(first_why) + " of " + std::to_string(4 * fnx::NCARD));
+    check(first_why >= 0 && first_whys[(size_t) first_why].find("leaves this row") != std::string::npos,
+          "and it says the ledger leaves the row to the model's own file: " +
+              (first_why >= 0 ? first_whys[(size_t) first_why] : std::string("(none)")));
+
+    // and the read-ahead the window's rows have now earned is still one advise for the run, both ways
+    const l4bank::RunAdvice adv = l4bank::warm_run(47, 0, 5);
+    check(adv.calls == 1 && adv.rows == 4,
+          "the window's four promised rows are one read-ahead: " + std::to_string(adv.calls) + " call(s) for " +
+              std::to_string(adv.rows) + " row(s)");
+
+    // and a memoized refusal still speaks the ledger's counters, if not the sentence: the second pass above counted
+    // the same three fallbacks in the same three columns, which is the half of this a Gate C reads back.
+    check(again.no_entry == c.no_entry && again.archive == c.archive,
+          "a re-read names its fallbacks again, in the columns that say why");
+    return fails;
+}
+
+// ------------------------------------------------------------------ one door is enough, and no door is nothing
+static int row_slices_one_door_is_enough() {
+    Fixture f;
+    load_fixture(f);
+    std::string why;
+    Ledger L;
+    if (!open_ledger(L, why)) {
+        std::printf("FAIL: the ledger would not open: %s\n", why.c_str());
+        return fails + 1;
+    }
+    if (!describe(f.a, why)) {
+        std::printf("FAIL: layer 47 refused its own geometry: %s\n", why.c_str());
+        return fails + 1;
+    }
+    check(!l4bank::on() && l4bank::pf_on(), "Run 11b's combination: the arena's door shut, the prompt's door open");
+    check(l4bank::layer_has_banks(47), "and one open door is enough to answer which layers have banks");
+
+    std::vector<char> d0(f.a.seat(0), 0), d1(f.a.seat(1), 0);
+    int cards[fnx::NCARD];
+    char* dsts[fnx::NCARD];
+    std::size_t needs[fnx::NCARD];
+    for (int t = 0; t < fnx::NCARD; ++t) {
+        cards[t] = t;
+        dsts[t] = t == 0 ? d0.data() : d1.data();
+        needs[t] = f.a.seat(t);
+    }
+    const l4bank::Counts base = l4bank::counts();
+    std::string w;
+    check(l4bank::fill_pf_row_slices(47, 0, cards, dsts, needs, fnx::NCARD, w),
+          "the prompt's own door reads a row and both of its slices: " + w);
+    const l4bank::Counts c = l4bank::since(l4bank::snapshot(), base);
+    check(c.rows == 1 && c.slices == fnx::NCARD && c.banks >= 1 && c.gguf == 0 && c.no_entry == 0,
+          "one row, " + std::to_string(c.slices) + " slices, and no fallback said");
+    const l4bank::RunAdvice adv = l4bank::warm_run(47, 0, 1);
+    check(adv.calls == 1 && adv.rows == 1, "and the row that door read is warmed by one advise");
+
+    // the arena's own door stays shut behind its own knob: it asks nothing and counts nothing
+    const l4bank::Counts before2 = l4bank::snapshot();
+    std::string w2;
+    check(!l4bank::fill_card(47, 1, 0, d0.data(), d0.size(), w2), "the arena's shut door asks nothing of a bank");
+    const l4bank::Counts shut = l4bank::since(l4bank::snapshot(), before2);
+    check(shut.rows == 0 && shut.slices == 0 && shut.gguf == 0 && shut.banks == 0,
+          "... and writes no figure while doing it");
+    return fails;
+}
+
+static int row_slices_off_is_nothing() {
+    Fixture f;
+    load_fixture(f);
+    Ledger L;
+    std::string lw;
+    (void) L.open(kNL, kNEXP, "", lw);   // a table on the knob, and both bank doors shut
+    l4bank::arm(&L);                     // arm() itself hands nothing over with the doors shut
+
+    std::vector<char> d0(f.a.seat(0), 0), d1(f.a.seat(1), 0);
+    int cards[fnx::NCARD];
+    char* dsts[fnx::NCARD];
+    std::size_t needs[fnx::NCARD];
+    for (int t = 0; t < fnx::NCARD; ++t) {
+        cards[t] = t;
+        dsts[t] = t == 0 ? d0.data() : d1.data();
+        needs[t] = f.a.seat(t);
+    }
+    check(!l4bank::layer_has_banks(47), "no door open: not one row of any layer is claimed for a bank");
+    const l4bank::RunAdvice adv = l4bank::warm_run(47, 0, 8);
+    const l4bank::RunAdvice cool = l4bank::cool_run(47, 0, 8);
+    check(adv.calls == 0 && adv.rows == 0 && cool.calls == 0 && cool.rows == 0,
+          "and neither the read-ahead nor the hand-back reaches for an fd");
+    std::string w;
+    check(!l4bank::fill_pf_row_slices(47, 0, cards, dsts, needs, fnx::NCARD, w),
+          "the row door answers false on its first line, table or no table");
+    const l4bank::Counts c = l4bank::counts();
+    check(c.rows == 0 && c.bytes == 0 && c.slices == 0 && c.banks == 0 && c.gguf == 0 && c.no_entry == 0 &&
+              c.archive == 0 && c.width == 0 && c.name == 0 && c.open == 0 && c.delta == 0 && c.crc == 0,
+          "and the twelve columns, the leases and the scratch stay exactly as they were");
+    return fails;
+}
+
 struct Case {
     const char* name;
     Scenario fn;
@@ -1850,6 +2207,10 @@ int main() {
         {"arm_one_door", arm_takes_the_table_for_one_door, "", cat.c_str(), "1"},
         {"arm_off_is_nothing", arm_off_keeps_the_table_to_itself, "", cat.c_str(), ""},
         {"parallel_fills", parallel_fills, "1", cat.c_str(), "1"},
+        {"advise_runs", advise_runs_are_spans, "1", cat.c_str(), "1"},
+        {"row_slices_one_ask", row_slices_are_one_ask, "1", cat.c_str(), "1"},
+        {"row_slices_one_door", row_slices_one_door_is_enough, "", cat.c_str(), "1"},
+        {"row_slices_off", row_slices_off_is_nothing, "", cat.c_str(), ""},
     };
     for (const Case& cse : cases) bad += run_case(cse);
 

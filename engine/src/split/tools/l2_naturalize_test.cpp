@@ -87,6 +87,9 @@ using fnx::nat::Quiet;
 using fnx::nat::Seats;
 using fnx::nat::SlotBase;
 using fnx::nat::Write;
+using fnx::nat::Tally;
+using fnx::nat::fold;
+using fnx::nat::tally;
 
 // A stand-in for the model: 4 layers of 8 experts on 2 cards, in 2 pools.  The numbers are small on purpose --
 // every seat the planner can pick is one a test can write down by hand.
@@ -1423,30 +1426,10 @@ int main() {
         // refused exactly one organ.  The engine keeps one verdict per organ and folds each plan's outcome vector
         // into it; the fold and the count below are that same code, so the sentence a real boot prints is a sentence
         // a desk can reproduce without a card.
-        struct Tally {
-            int seated = 0, answered = 0, noroom = 0, refused = 0;
-            int whole() const { return seated + answered + noroom + refused; }
-        };
-        auto fold = [](std::vector<int>& verdict, const std::vector<int>& ready_org,
-                       const std::vector<int>& outcome) {
-            for (std::size_t j = 0; j < outcome.size() && j < ready_org.size(); ++j) {
-                const int k = ready_org[j];
-                const int code = outcome[j];
-                if (verdict[k] == fnx::nat::OUT_SEATED || code == fnx::nat::OUT_NONE) continue;
-                if (code == fnx::nat::OUT_HELD || code == fnx::nat::OUT_NO_ROOM || code == fnx::nat::OUT_SEATED)
-                    verdict[k] = code;
-            }
-        };
-        auto tally = [](const std::vector<int>& verdict) {
-            Tally t;
-            for (int v : verdict) {
-                if (v == fnx::nat::OUT_SEATED) ++t.seated;
-                else if (v == fnx::nat::OUT_HELD) ++t.answered;
-                else if (v == fnx::nat::OUT_NO_ROOM) ++t.noroom;
-                else if (v == fnx::nat::OUT_REFUSED) ++t.refused;
-            }
-            return t;
-        };
+        // The fold and the count are l2_naturalize.hpp's own -- the same two calls engine.cu makes at every quiet
+        // boundary and from which it prints its closing line -- so the sentence a real boot prints is a sentence a
+        // desk can reproduce without a card. They used to be copied out here, which is how the engine's running sum
+        // of landings and this desk's per-organ count could drift apart and did (see the last case below).
 
         Board full;
         const int packed[6] = {0, 1, 2, 3, 4, 5};
@@ -1537,6 +1520,63 @@ int main() {
             check(next.seated == 1 && next.held == 1, "the second seats the other and finds the first answered");
             check(t.seated == 2 && t.answered == 0 && t.whole() == 2,
                   "and the tally keeps the seat the run really filled instead of recounting it as the cards' own");
+        }
+
+        {
+            // run/20261224-032246's Run 12a, reproduced.  A seat a graduation holds is an arena slot, and the arena
+            // lends slots to K/V: the line naming the seat goes back (engine.cu's arena_set side), the card stops
+            // holding the expert, and the next boundary's plan correctly asks for that organ again.  The bytes land
+            // a second time; the seat is the one seat it already was.  The engine summed its landings, so a 48-record
+            // ledger whose organs flapped closed as "48 of 48 seat(s) hold a graduation's organs, 33 organ(s)
+            // already answered from one" -- 81 out of 48 -- and s4doff_seats / s4d_nat_equals_text went red.
+            Board flap;
+            const int packed_two[6] = {0, 1, 2, 3, 4, 5};
+            flap.pack(0, packed_two, 6);
+            for (int e = 0; e < NL * NE; ++e) flap.heat[(std::size_t) e] = 600 - 100 * e;
+            const std::vector<Organ> two = {organ(0, 6), organ(0, 7)};
+            const std::vector<int> both = {0, 1};
+            std::vector<int> verdict(2, fnx::nat::OUT_NONE);
+            std::vector<unsigned char> landed(2, 0);   // what engine.cu's NatState::landed_once carries
+            const Plan first = plan(two, flap.seats(), 8);
+            fold(verdict, both, first.outcome);
+            fnx::nat::apply(first, flap.writer(), flap.slots());
+            for (const Action& a : first.actions) landed[(std::size_t) a.organ] = 1;
+            const Tally first_tally = tally(verdict, landed);
+            check(first.actions.size() == 2 && first_tally.seated == 2 && first_tally.whole() == 2,
+                  "the boundary that starts with both organs outside seats its two and counts two");
+            // A slot lent to K/V takes expert 6 home: the owner column, and the slot the row answers from.
+            for (int c = 0; c < NC; ++c) {
+                flap.slot[(size_t) c][(size_t) (0 * NE + 6)] = EMPTY;
+                for (int p = 0; p < NP; ++p)
+                    for (int& v : flap.own[(size_t) (c * NP + p)])
+                        if (v == 6) v = EMPTY;
+            }
+            const Plan next = plan(two, flap.seats(), 8);
+            fold(verdict, both, next.outcome);
+            fnx::nat::apply(next, flap.writer(), flap.slots());
+            for (const Action& a : next.actions)
+                if (!landed[(size_t) a.organ]) { landed[(size_t) a.organ] = 1; }
+            const int copies = (int) first.actions.size() + (int) next.actions.size();
+            const Tally truth = tally(verdict, landed);
+            check(next.actions.size() == 1 && next.held == 1,
+                  "the boundary after the lend seats the organ that lost its seat, and calls the other one answered");
+            check(copies == 3, "three copies went across the two boundaries: the number the old sum printed");
+            check(truth.seated == 2 && truth.answered == 0 && truth.noroom == 0 && truth.whole() == 2,
+                  "the ledger the closing line prints is two seats and no more: a seat the run filled is its own "
+                  "seat forever, never the cards' answer and never a second seat");
+            // The proof that the run's own record, not the label a boundary left behind, is what keeps a filled
+            // seat a seat.  A verdict that came back saying "the cards answer this one themselves" must not move an
+            // organ the run landed out of the seats column -- that is the hole the copies fell into.
+            std::vector<int> relabel = verdict;
+            relabel[0] = fnx::nat::OUT_HELD;
+            const Tally by_flag = tally(relabel, landed);
+            check(by_flag.seated == 2 && by_flag.answered == 0 && by_flag.whole() == 2,
+                  "the run's proof outranks a later label: an organ this run seated is its seat, not the cards'");
+            // The proof the engine's clamp stops making copies: it asks for the quota that is left, and the quota it
+            // has left is measured in seats, not in copies.
+            const Plan third = plan(two, flap.seats(), 8 - truth.seated);
+            check(third.seated == 0 && third.held == 2 && third.cut == 0,
+                  "with both seats standing again the next boundary buys nothing, so the pass can finish");
         }
 
         verdict("one ledger closes with one tally: seats, the cards' own answers, and refusals, each counted once");

@@ -1995,6 +1995,35 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     return true;
 }
 
+// The runs of consecutive streamed ROWS one layer's pieces name, handed to `fn` as (first expert, how many rows).
+// Pieces come one per card, so a row is NCARD pieces and the count below is in rows: a bank answers a row once, and
+// the read-ahead and the hand-back that follow it are one advise per bank file for the whole run. The card and its
+// geometry do not matter here -- the file road's own drain (l2_pf.cu:2289) walks the same list by mapping, because
+// its spans are ranges inside one card's mapping -- but a bank's span is the row's, shared by every card, so this
+// walk keeps only what a bank cares about: experts in a row. A piece with no geometry is a page-locked
+// original: it names no bytes of the file, so it is not part of a run and worth no advise.
+template <typename Fn>
+static void for_each_streamed_row_run(const std::vector<Piece>& v, const Fn& fn) {
+    size_t k = 0;
+    while (k < v.size()) {
+        if (!v[k].geo) {
+            ++k;
+            continue;
+        }
+        const long long first = v[k].expert;
+        long long last = first;
+        for (;;) {
+            while (k < v.size() && v[k].geo && v[k].expert == last) ++k;   // this row's other cards
+            if (k < v.size() && v[k].geo && v[k].expert == last + 1) {
+                last = v[k].expert;
+                continue;
+            }
+            break;
+        }
+        fn(first, (int) (last - first + 1));
+    }
+}
+
 // One slot fill: layer q's streamed experts into the run of slots it owns, then the events that close them. The
 // ordering is the reason this path is exact at all, so it lives in one place however many fills a pass has queued:
 //   wait ev_layer of every slot it owns (s5 read those slots out) -> copies on sc -> record ev_fill of every slot it
@@ -2076,11 +2105,24 @@ static bool fill_slot(int q) {
     // they had; only the pages arrive before the copy that reads them asks for them. A boot with page-locked originals
     // has no geo pieces, and this whole block is behind that switch.
     unsigned long long geo_bytes = 0;
+    bool any_geo = false;
+    for (const Piece& pc : s.pieces[(size_t) q])
+        if (pc.geo) {
+            any_geo = true;
+            geo_bytes += (unsigned long long) pc.len;
+        }
     double t_fill = 0.0;
     if (fnx::zero_boot()) {
-        for (const Piece& pc : s.pieces[(size_t) q])
-            if (pc.geo) geo_bytes += (unsigned long long) pc.len;
         const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+        // Step 4f: the rows a bank has promised come in as spans, once per bank, before the fan-out. The prewarm
+        // used to advise one row at a time from inside the fan-out, and a row of this model costs 1.26 ms of advise
+        // alone (logs/tmp/s4j_io_bench.txt: 512 rows, 646 ms) -- run/20261223-210851's +4,553 ms of prewarm is that
+        // bill. The same bytes advised as the runs they actually are costs one call per bank file, because a bank
+        // packs its rows back to back: 11 calls for the 512 rows of layer 47 instead of 512.
+        if (geo_bytes && fnx::l4bank::pf_on() && fnx::l4bank::layer_has_banks(q))
+            for_each_streamed_row_run(s.pieces[(size_t) q], [&](long long first, int cnt) {
+                (void) fnx::l4bank::warm_run(q, first, cnt);
+            });
         if (geo_bytes)
             fnx::seat::fan_out((int) s.pieces[(size_t) q].size(), fnx::seat::cut_threads(), [&](int a, int b) {
                 for (int i = a; i < b; ++i) {
@@ -2090,51 +2132,195 @@ static bool fill_slot(int q) {
                     // nobody re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's
                     // own span this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows
                     // at 185 MiB/s because the rows it skipped arrived cold and one at a time, and the drive never
-                    // saw a second request while the first was still in. warm_row() is one fadvise over one
-                    // contiguous span, off every lock, so eight of these run together. The promise counts only once an
-                    // ask has made it, so a first pass warms every row exactly as it did before this line existed.
+                    // saw a second request while the first was still in. Step 4f keeps the skip and moves the
+                    // read-ahead out of here: the bank's spans are advised once per bank above, and this fan-out is
+                    // left to the model's own mapping, which is the only thing it can warm. The promise counts only
+                    // once an ask has made it, so a first pass warms every row exactly as it did before Step 4c.
                     if (!pc.geo) continue;
-                    if (fnx::l4bank::pf_decided_bank(q, pc.expert)) {
-                        (void) fnx::l4bank::warm_row(q, pc.expert);
-                        continue;
-                    }
+                    if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
                     (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
                 }
             });
         fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
         t_fill = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
     }
-    for (const Piece& pc : s.pieces[(size_t) q]) {
-        const char* src = pc.src;
-        if (pc.geo) {
-            char* room = zb_room(pc.len);
-            if (!room) { undelivered = true; break; }
-            // FNX_L4_PF_BANK: the bank is asked first, and it answers at exactly this card's slice or not at all --
-            // every check that decides so lives in src/l4_bank.hpp and is fail-closed, so a refusal there is the
-            // strided walk this run has always done and never a smaller answer. The line this lands in is the same
-            // page-locked scratch the file road uses: no new pinned block, no new stream, no new event, and the
-            // copies below keep the pieces, the order and the lane they had.
-            std::string bank_why;
-            const bool from_bank = fnx::l4bank::fill_pf_row(q, pc.expert, pc.card, room, pc.len, bank_why);
-            if (!from_bank && s.pf_why.empty() && !bank_why.empty()) s.pf_why = bank_why;
-            if (!from_bank && !fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room)) {
-                std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no readable row in the file\n", q,
-                             pc.expert);
+    // The cut and the copies, in windows of one ring's worth of rows. A window claims its lines first -- one
+    // zb_room() per piece, in the very order the copies below issue them -- and then, with FNX_L4_PF_BANK open on a
+    // layer the banks cover, reads that window's bank rows with several threads at once before any copy is issued.
+    //
+    // That ordering is what keeps the ring honest. The event that closes a line is recorded when the next line is
+    // claimed (zb_room's own rule, l2_pf.cu:2072), and a window is exactly ZB_SCRATCH_RING lines of ZB_SCRATCH_ROWS
+    // rows counted in card slices, so by the time a window claims a line back the copies that read it were all
+    // issued -- the same guarantee the piece-by-piece walk had, with nothing else moved. The pieces, their order,
+    // their destination and their stream are unchanged, so the ring and its events keep the semantics that make this
+    // path exact; only the moment the bytes are read moves, and it moves earlier.
+    //
+    // Why it is worth moving: run/20261223-210851 streamed 2,577 MiB of bank rows in 12,762 ms, 200 MiB/s with one
+    // pread in flight at a time, while the desk bench over the same eleven banks answers the same 1,300 MiB at
+    // 373.8 MiB/s cold on four readers and 2,643.3 MiB/s warm on eight (logs/tmp/s4j_io_bench.txt). Step 4e made the
+    // reads lock-free and sixteen-bucketed; this is the caller that finally asks for them. A layer the banks do not
+    // cover at all -- 47 of this model's 48 -- pays one remembered byte for the answer and stays serial, and with
+    // FNX_L4_PF_BANK shut this loop is the loop that ran before Step 4 existed.
+    const std::vector<Piece>& pv = s.pieces[(size_t) q];
+    const int np = (int) pv.size();
+    const bool par_bank = any_geo && fnx::l4bank::pf_on() && fnx::l4bank::layer_has_banks(q);
+    // One scratch line is one window. zb_room() closes the line in hand by recording its event at the moment the
+    // NEXT line is claimed (l2_pf.cu:2072), and a window that claimed two lines would record that event before the
+    // copies that read the first one had even been issued: the pass would then wait on an event that predates its
+    // own copies and rewrite a line still under one. So a window claims one line and no more, and it ends on a ROW
+    // boundary -- a row's NCARD slices are one pread, one line in the ledger, and never half a row.
+    const int win = any_geo ? ZB_SCRATCH_ROWS * NCARD : (np > 0 ? np : 1);
+    std::vector<char*> win_room;
+    std::vector<unsigned char> win_banked;
+    std::vector<unsigned char> win_grouped;
+    std::vector<std::string> win_why;
+    bool stop = false;
+    int base = 0;
+    while (base < np && !stop) {
+        const int n = (np - base) < win ? (np - base) : win;
+        if (any_geo) win_room.assign((size_t) n, nullptr);
+        if (par_bank) {
+            win_banked.assign((size_t) n, 0);
+            win_grouped.assign((size_t) n, 0);
+            win_why.assign((size_t) n, std::string());
+        }
+        // ---- the lines, claimed a row at a time. A row is claimed only when every slice of it fits the line in
+        // hand -- zb_room()'s own rule, read before the call, so the only claim that may close a line is the first
+        // claim of a window: by then every copy that read the closing line has been issued. Whole rows are claimed
+        // in a prefix; once the list stops describing whole rows (a shape plan() does not build, or the tail of it)
+        // the rest of the window is claimed one piece at a time the way the walk always did, and the door below
+        // asks for those slices singly.
+        int claimed = 0;   // pieces of this window that own a line of the ring
+        int whole_end = 0; // ... and where its leading whole rows end: the only part read on several threads
+        bool one_by_one = false;
+        while (claimed < n) {
+            const Piece* rowp = &pv[(size_t) (base + claimed)];
+            bool group = (claimed + NCARD <= n) && !one_by_one;
+            std::size_t row_need = 0;
+            if (group)
+                for (int t = 0; t < NCARD; ++t) {
+                    const Piece& pc = rowp[t];
+                    if (!pc.geo) continue;   // a page-locked original names no bytes of the file
+                    if (pc.card != t || pc.expert != rowp[0].expert) {
+                        group = false;
+                        break;
+                    }
+                    row_need += pc.len;
+                }
+            if (group) {
+                if (row_need > 0 && claimed > 0 && zb_line && zb_used + row_need > zb_cap) break;   // line is full
+                bool room_ok = true;
+                for (int t = 0; t < NCARD; ++t) {
+                    const Piece& pc = rowp[t];
+                    if (!pc.geo) continue;
+                    char* room = zb_room(pc.len);
+                    if (!room) {
+                        room_ok = false;
+                        break;
+                    }
+                    win_room[(size_t) (claimed + t)] = room;
+                    zb_used += pc.len;
+                }
+                claimed += NCARD;
+                whole_end = claimed;
+                if (!room_ok) break;   // the ring is off: the copies stop at the first piece with no line under it
+                continue;
+            }
+            // the tail, or a row that is not its NCARD slices in order: the claim the piece-by-piece walk made
+            one_by_one = true;
+            const Piece& pc = rowp[0];
+            if (pc.geo) {
+                if (claimed > 0 && zb_line && zb_used + pc.len > zb_cap) break;
+                char* room = zb_room(pc.len);
+                if (!room) break;
+                win_room[(size_t) claimed] = room;
+                zb_used += pc.len;
+            }
+            ++claimed;
+        }
+        // The bank rows of this window, read off every lock: the bucket, one pread, and the gathers out of it. The
+        // unit is a ROW, not a piece -- a row is one pread and one line in the ledger, and src/l4_bank.hpp counts
+        // rows, so the threads have to be handed rows. A refusal comes back false and costs this loop only the
+        // column it is counted in; which thread refused first is not a fact anyone reports, so a row's sentence
+        // rides with its first piece and the copies below take the first sentence in piece order, as they always did.
+        const int ngroup = whole_end / NCARD;
+        if (par_bank && ngroup > 0)
+            fnx::seat::fan_out(ngroup, fnx::seat::cut_threads(), [&](int a, int b) {
+                for (int gi = a; gi < b; ++gi) {
+                    const int k0 = gi * NCARD;
+                    int cards[NCARD];
+                    char* dsts[NCARD];
+                    std::size_t needs[NCARD];
+                    const int row_expert = pv[(size_t) (base + k0)].expert;
+                    for (int t = 0; t < NCARD; ++t) {
+                        const Piece& pc = pv[(size_t) (base + k0 + t)];
+                        cards[t] = pc.card;
+                        dsts[t] = win_room[(size_t) (k0 + t)];
+                        needs[t] = pc.len;
+                    }
+                    for (int t = 0; t < NCARD; ++t) win_grouped[(size_t) (k0 + t)] = 1;
+                    std::string bank_why;
+                    if (fnx::l4bank::fill_pf_row_slices(q, row_expert, cards, dsts, needs, NCARD, bank_why)) {
+                        for (int t = 0; t < NCARD; ++t) win_banked[(size_t) (k0 + t)] = 1;
+                    } else {
+                        win_why[(size_t) k0] = bank_why;
+                    }
+                }
+            });
+        // and the copies: same pieces, same order, same stream, same events.
+        for (int k = 0; k < claimed; ++k) {
+            const Piece& pc = pv[(size_t) (base + k)];
+            const char* src = pc.src;
+            if (pc.geo) {
+                char* room = win_room[(size_t) k];
+                if (!room) {
+                    undelivered = true;
+                    stop = true;
+                    break;
+                }
+                // FNX_L4_PF_BANK: the bank is asked first, and it answers at exactly this card's slice or not at all
+                // -- every check that decides so lives in src/l4_bank.hpp and is fail-closed, so a refusal there is
+                // the strided walk this run has always done and never a smaller answer. The line this lands in is
+                // the same page-locked scratch the file road uses: no new pinned block, no new stream, no new event.
+                bool from_bank = false;
+                if (par_bank) {
+                    from_bank = win_banked[(size_t) k] != 0;
+                    if (!from_bank && s.pf_why.empty() && !win_why[(size_t) k].empty()) s.pf_why = win_why[(size_t) k];
+                    if (!win_grouped[(size_t) k]) {
+                        // a slice no row group covered: the tail, or a shape this build does not produce today, and
+                        // a door that stays open anyway rather than quietly hand a bankable row to the file
+                        std::string bank_why;
+                        from_bank = fnx::l4bank::fill_pf_row(q, pc.expert, pc.card, room, pc.len, bank_why);
+                        if (!from_bank && s.pf_why.empty() && !bank_why.empty()) s.pf_why = bank_why;
+                    }
+                } else {
+                    std::string bank_why;
+                    from_bank = fnx::l4bank::fill_pf_row(q, pc.expert, pc.card, room, pc.len, bank_why);
+                    if (!from_bank && s.pf_why.empty() && !bank_why.empty()) s.pf_why = bank_why;
+                }
+                if (!from_bank && !fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room)) {
+                    std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no readable row in the file\n", q,
+                                 pc.expert);
+                    s.pass = false;
+                    s.why = "a zero boot row could not be cut out of the file";
+                    undelivered = true;
+                    stop = true;
+                    zb_used -= pc.len;   // the line gives the claim back, so the ring's books say what they said
+                    break;
+                }
+                src = room;
+            }
+            if (cudaMemcpyAsync(pc.dst, src, pc.len, cudaMemcpyHostToDevice, s.sc) != cudaSuccess) {
+                std::fprintf(stderr, "fnx: l2pf: off: layer %d slot fill failed\n", q);
                 s.pass = false;
-                s.why = "a zero boot row could not be cut out of the file";
+                s.why = "a slot fill failed";
                 undelivered = true;
+                stop = true;
                 break;
             }
-            src = room;
-            zb_used += pc.len;
         }
-        if (cudaMemcpyAsync(pc.dst, src, pc.len, cudaMemcpyHostToDevice, s.sc) != cudaSuccess) {
-            std::fprintf(stderr, "fnx: l2pf: off: layer %d slot fill failed\n", q);
-            s.pass = false;
-            s.why = "a slot fill failed";
-            undelivered = true;
-            break;
-        }
+        base += claimed;
+        if (claimed == 0) stop = true;   // nothing could be claimed and nothing was copied: the walk is over
     }
     // the last line of the fill is marked like any other, so the next pass that reuses it waits for these copies
     zb_finish();
@@ -2161,13 +2347,16 @@ static bool fill_slot(int q) {
     }
     // FNX_ZB_DRAIN, again for the bytes this header added: the pages a bank row left behind. The streamed slot's rows
     // are read once and then live on the tier, exactly as the model's own mapping's are, so the same question answers
-    // for both (Model::zb_drain_wanted) and the same worst case applies -- clean pages of a read-only file, a re-read
-    // at worst. Asked per row rather than per run because a bank's rows are scattered over nine files, and off unless
-    // FNX_L4_PF_BANK is open, so a run that never read a bank never advises one away.
-    if (geo_bytes && s.mp && fnx::l4bank::pf_on() && s.mp->zb_drain_wanted()) {
-        for (const Piece& pc : s.pieces[(size_t) q])
-            if (pc.geo) (void) fnx::l4bank::drain_row(q, pc.expert);
-    }
+    // for both (Model::zb_drain_wanted) and the same worst case applies -- clean pages of a read-only file, a
+    // re-read at worst. Step 4f asks per run rather than per row: a run's rows are contiguous inside one bank, so
+    // eleven files cost about eleven advises instead of one per row, and the range never names a byte the run did
+    // not read (a hole in the run closes a span, and a row the ledger leaves to the model's file is not on a bank's
+    // pages at all). The policy is the one FNX_ZB_DRAIN has always had -- every bank page this pass read is handed
+    // back when the pass is done with it -- and it is still off unless FNX_L4_PF_BANK is open.
+    if (geo_bytes && s.mp && fnx::l4bank::pf_on() && s.mp->zb_drain_wanted())
+        for_each_streamed_row_run(s.pieces[(size_t) q], [&](long long first, int cnt) {
+            (void) fnx::l4bank::cool_run(q, first, cnt);
+        });
     // and the fill has to be over before the layer's GEMM reads the slot. Bailing here is safe the same way a short
     // fill is - run_card(q) is read when the layer's chunk runs, which is later, so the cards take the whole layer back.
     for (int u = 0; !undelivered && u < rn; ++u) {

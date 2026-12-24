@@ -688,6 +688,49 @@ struct Plan {
     std::vector<int> outcome;
 };
 
+// The ledger added up once, in the shape the engine's closing line prints.  A plan answers for the slice it was
+// handed; a run answers for the ledger, and the only honest way to do that is to count each organ once.  `whole()`
+// is the invariant the runner reads: seats, the cards' own answers, the seats no card can give and the refusals
+// together are the records the operator wrote -- never more.
+struct Tally {
+    int seated = 0, answered = 0, noroom = 0, refused = 0;
+    int whole() const { return seated + answered + noroom + refused; }
+};
+
+// Fold one boundary's codes into the verdicts the run keeps.  A seat an earlier boundary filled stays filled in the
+// ledger's eyes, and a boundary that was not asked about an organ decides nothing about it.  This is the loop the
+// engine runs and the desk test drives; keeping it here is what lets a desk reproduce a boot's sentence.
+inline void fold(std::vector<int>& verdict, const std::vector<int>& ready_org, const std::vector<int>& outcome) {
+    for (std::size_t j = 0; j < outcome.size() && j < ready_org.size(); ++j) {
+        const int k = ready_org[j];
+        if (k < 0 || k >= (int) verdict.size()) continue;
+        const int code = outcome[j];
+        if (verdict[k] == OUT_SEATED || code == OUT_NONE) continue;
+        if (code == OUT_HELD || code == OUT_NO_ROOM || code == OUT_SEATED) verdict[k] = code;
+    }
+}
+
+// Add the ledger up.  `landed` is the caller's per-organ proof that a seat's bytes really arrived; an organ the run
+// filled is one seat however many times the arena takes it back and the run fills it again, and it is never the
+// cards' own answer even when a later boundary -- correctly -- finds it seated.  Without that proof a repeat landing
+// reads as a fresh seat: run/20261224-032246's Run 12a printed "48 of 48 seat(s) hold ... 33 organ(s) already
+// answered" out of a 48-organ graduation, because the engine summed its landings instead of counting its seats.
+// An empty `landed` means the verdicts are the whole story, which is what a desk with no copies to make says.
+inline Tally tally(const std::vector<int>& verdict, const std::vector<unsigned char>& landed = {}) {
+    Tally t;
+    for (std::size_t k = 0; k < verdict.size(); ++k) {
+        if (k < landed.size() && landed[k]) {
+            ++t.seated;   // this run put the organ on the cards: counted once, whatever a later plan called it
+            continue;
+        }
+        if (verdict[k] == OUT_SEATED) ++t.seated;
+        else if (verdict[k] == OUT_HELD) ++t.answered;
+        else if (verdict[k] == OUT_NO_ROOM) ++t.noroom;
+        else if (verdict[k] == OUT_REFUSED) ++t.refused;
+    }
+    return t;
+}
+
 // A seat this plan has already handed over, remembered while the caller's mirrors still say otherwise. Small
 // enough to walk: a plan is a quota, and a quota is capped at 4,096.
 struct Taken {

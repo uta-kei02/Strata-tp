@@ -54,8 +54,14 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../../dsv41/ds4_gguf_cpu.hpp"
 #include "bank128.hpp"
@@ -109,6 +115,24 @@ inline bool pf_on() {
 // mapping with "l4fill: prefill: 0 row(s)" and nothing counted at all. The contract the other way is unchanged:
 // both doors shut is still one test on a pointer, no table read, no bank opened, no word said.
 inline bool armed() { return on() || pf_on(); }
+
+// Step 5a: how long a retired lease keeps its descriptor. A bank the next manifest no longer names is not a bank this
+// run is finished with -- manifests get edited as often as they are written -- and a descriptor closed and re-opened a
+// second later costs the mount it lives on more than it costs the engine. So a retired lease nobody is reading through
+// any more waits this many seconds; a lease whose file was replaced or unlinked waits nothing, because the space on
+// the working drive is the thing the reload was for.
+//
+// Read from the environment on every use rather than cached in a static: an operator tightening the TTL between two
+// reloads means the next two, and a desk run has to be able to ask for 0 without restarting the binary. Garbage
+// answers the default rather than a surprise, and 0 is a legal answer: hand it back the moment nobody is reading.
+inline long long idle_ttl_ms() {
+    const char* p = std::getenv("FNX_L4_READER_IDLE_TTL_S");
+    if (!p || !*p) return 60LL * 1000;
+    char* end = nullptr;
+    const long long v = std::strtoll(p, &end, 10);
+    if (end == p || v < 0) return 60LL * 1000;
+    return v * 1000;
+}
 
 // Does either door want a layer described? note_layer() answers this, and a desk run checks the same answer,
 // because "the knob nobody turned describes nothing" is a contract, not a comment.
@@ -183,6 +207,8 @@ inline void bump(Counts& c, unsigned char why) {
 
 namespace detail {
 
+struct Bank;
+
 struct Ent {
     // The payload of a decision. Which of the three states a row is in lives in the separate atomic table in State
     // below, and only there: a caller that wants to know whether a bank answers this row -- the read-ahead in a
@@ -191,13 +217,98 @@ struct Ent {
     // which is what makes reading them without a lock honest rather than merely usually right.
     unsigned char why = WhyNone;   // for a refusal, the column that refusal belongs to
     book::Reader* rd = nullptr;    // the lease that answered: a heap pointer, stable while the pool grows
+    // Step 5a: the same lease as the object that owns it, so a fill can pin it. `rd` alone was enough while one
+    // table lived for the whole process; a reload hands the file back and the descriptor with it, and the read that
+    // is already in flight has to be able to say "this one is still mine" without taking a lock.
+    Bank* bk = nullptr;
     long long row_id = -1;
     std::size_t bytes = 0;
 };
 
+// What one file is, not merely how big it is. Size and mtime -- bank128.hpp's Stamp -- cannot answer "is this the
+// same bytes-on-disk I opened a minute ago": replacing a bank with a copy of itself moves the mtime and changes
+// nothing else. dev/ino does, and it is what a reload compares before it carries a lease into the next generation
+// instead of opening the same file twice, and before it decides a descriptor is safe to hand back.
+struct Ident {
+    unsigned long long dev = 0, ino = 0, size = 0;
+    long long mtime = 0, nlink = 0;
+    bool valid = false;
+    bool same(const Ident& o) const {
+        return valid && o.valid && dev == o.dev && ino == o.ino && size == o.size && mtime == o.mtime;
+    }
+};
+
+inline bool ident_of_path(const std::string& path, Ident& out) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    out.dev = (unsigned long long) st.st_dev;
+    out.ino = (unsigned long long) st.st_ino;
+    out.size = (unsigned long long) st.st_size;
+    out.mtime = (long long) st.st_mtime;
+    out.nlink = (long long) st.st_nlink;
+    out.valid = true;
+    return true;
+}
+
+// The same question of a descriptor already open, so a reload does not open a path again to learn what it is holding.
+// nlink 0 here means the file was unlinked while this lease held it: the bytes stay readable through this fd, and
+// nothing on the drive is waiting for them any more -- which is exactly when a descriptor should go back.
+inline bool ident_of_lease(const book::Reader& rd, Ident& out) {
+    const int fd = rd.fd();
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0) return false;
+    out.dev = (unsigned long long) st.st_dev;
+    out.ino = (unsigned long long) st.st_ino;
+    out.size = (unsigned long long) st.st_size;
+    out.mtime = (long long) st.st_mtime;
+    out.nlink = (long long) st.st_nlink;
+    out.valid = true;
+    return true;
+}
+
+// A lease's references move the way a generation's do (src/l4_catalog.hpp): a pin raises the count from anything
+// non-negative, and whoever wants the descriptor back claims it from 0 to -1. A pin that arrives after the claim sees
+// the -1 and steps back -- for a read-ahead that costs nothing at all, and for a fill it is one more refusal the
+// caller's existing fallback already answers out of the model's own mapping.
+inline bool ref_pin(std::atomic<int>& n) {
+    const int was = n.fetch_add(1, std::memory_order_acq_rel);
+    if (was >= 0) return true;
+    n.fetch_sub(1, std::memory_order_acq_rel);
+    return false;
+}
+
+inline bool ref_claim(std::atomic<int>& n) {
+    int expect = 0;
+    return n.compare_exchange_strong(expect, -1, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+
+inline void ref_drop(std::atomic<int>& n) { n.fetch_sub(1, std::memory_order_acq_rel); }
+
+// One bank file, and the descriptor that reads it. Heap-owned for the reason Step 4b already had -- a Reader must not
+// move while a row is pointing into it -- and now with a stable address for the reference count to live at too.
 struct Bank {
     std::string path;
     std::unique_ptr<book::Reader> rd;
+    Ident id;                    // who the file was when this lease opened it
+    std::atomic<int> refs{0};    // fills, read-aheads and hand-backs in flight through this descriptor
+    bool retired = false;        // no generation still in service names this file
+    bool closed = false;         // the descriptor is back; the object may outlive it by one sweep
+    long long idle_since = 0;    // the millisecond this lease stopped being anybody's answer
+};
+
+// The pin, for the length of one read. Declared before the section that takes the decision lock, so every way out of
+// that section -- the mis-sized slice, the closed lease, the row whose check value did not match -- gives the
+// reference back on its own, on the path that returns and on the one that falls through.
+struct Lease {
+    Bank* b = nullptr;
+    ~Lease() { if (b) ref_drop(b->refs); }
+    bool hold(Bank* x) {
+        if (!x || !ref_pin(x->refs)) return false;
+        b = x;
+        return true;
+    }
+    book::Reader* reader() const { return (b && b->rd) ? b->rd.get() : nullptr; }
 };
 
 // One row of host scratch, and the row it currently holds. Step 4e splits the old single line into sixteen of these:
@@ -211,16 +322,29 @@ struct Slot {
     std::mutex mu;
     std::vector<unsigned char> wide;
     long long held = -1;
+    unsigned long long held_epoch = 0;   // 5a: which seat table this line's bytes answer (0 until a reload happens)
 };
 
 struct State {
     std::vector<Wide> layers;            // one Wide per layer, `ok` false for a refused or undecided one
     std::vector<std::string> layer_why;  // and the sentence that refused it, said once
     std::vector<char> layer_asked;
+    // Step 4f: does this layer have a single row a cut bank can answer? 0 nobody has looked, 1 none of its rows is
+    // cut, 2 at least one is. Pure table lookups (l4_catalog.hpp:182's answer(), immutable once the ledger opened),
+    // so a pass can ask it before deciding whether to spread a layer's reads over threads, and pays nothing for a
+    // layer the banks do not cover at all -- which is 47 of this model's 48 layers today.
+    std::vector<unsigned char> layer_bank;
     std::vector<Ent> rows;               // NL x NEXP, absolute: what a decision remembered
     std::unique_ptr<std::atomic<unsigned char>[]> row_state;   // the same span: 0 never asked / 1 bank / 2 file
     std::atomic<bool> rows_ready{false}; // published with release once both tables above exist and are zeroed
-    std::vector<Bank> banks;             // one lease per bank file, opened lazily
+    // One lease per bank file, opened lazily. Heap-owned so the Ent that names one stays valid while the pool grows
+    // and while a reload reshapes it. `idle` holds the leases a reload retired but somebody is still reading through;
+    // `buried` holds the ones whose descriptor is already back and whose memory waits one sweep, so a reader that
+    // read the pointer just before the retire has certainly given its reference back by then.
+    std::vector<std::unique_ptr<Bank>> banks;
+    std::vector<std::unique_ptr<Bank>> idle;
+    std::vector<std::unique_ptr<Bank>> buried;
+    unsigned long long gen = 0;          // the generation these notes were decided against (5a)
     std::array<Slot, SLOTS> slots;       // one row of scratch per bucket, per the note above
     long long last_asked = -1;           // the row the last fill ask named: a row's cards are asked back to back
     Counts c;
@@ -236,9 +360,24 @@ inline State& st() {
 // The table this header asks, pointed at by whoever owns one: the engine's own Ledger at its load boundary
 // (engine.cu's l4_state(), a static that stays in that translation unit), or a desk run's. Unset is not a refusal:
 // it is "nothing was ever armed", and every row keeps answering out of the model's file.
-inline const l4cat::Ledger*& ledger_slot() {
-    static const l4cat::Ledger* p = nullptr;
+// Step 5a makes this an atomic pointer rather than a plain one: a reload writes it while the rows are being decided
+// out of the table it points at (src/l4_reload.hpp).  A reader still never takes a lock for it -- the whole memo is
+// lock-free -- it loads a pointer whose object was published before the store and outlives every reader that can
+// still name it (l4cat::Snapshot's reference count, and the boot table, which is never freed).
+inline std::atomic<const l4cat::Ledger*>& ledger_slot() {
+    static std::atomic<const l4cat::Ledger*> p{nullptr};
     return p;
+}
+
+// Step 5a: how many times this header has swapped the seat table underneath its scratch lines. A line holds one row's
+// wide cut, and that cut is an answer of *one* table: when a reload moves a row to a different bank or re-cuts it,
+// the bytes already in the line are the previous table's answer and must not be handed out as the new one. Reading it
+// is one atomic load, taken before the decision, so a swap that runs alongside this call leaves the line stamped with
+// the older epoch and costs one re-read -- never a wrong byte. With the reload door shut nothing ever bumps it, so a
+// scratch line is reused exactly when it was before this counter existed.
+inline std::atomic<unsigned long long>& table_epoch() {
+    static std::atomic<unsigned long long> v{0};
+    return v;
 }
 
 // The clock this header counts its own reads in, in milliseconds.
@@ -395,6 +534,7 @@ inline bool layer_setup(int layer, const CardSlice* cards, int n, std::size_t ar
         s.layers.resize((size_t) layer + 1);
         s.layer_why.resize((size_t) layer + 1);
         s.layer_asked.resize((size_t) layer + 1, 0);
+        s.layer_bank.resize((size_t) layer + 1, 0);   // Step 4f: the bank note grows with the layer's other notes
     }
     s.layer_asked[(size_t) layer] = 1;
     s.layer_why[(size_t) layer].clear();
@@ -440,6 +580,7 @@ inline void note_layer(const Model& m, int layer) {
         s.layers.assign((std::size_t) NL, Wide{});
         s.layer_why.assign((std::size_t) NL, std::string());
         s.layer_asked.assign((std::size_t) NL, 0);
+        s.layer_bank.assign((std::size_t) NL, 0);
     }
     if (s.layer_asked[(size_t) layer]) return;
     s.layer_asked[(size_t) layer] = 1;
@@ -448,7 +589,7 @@ inline void note_layer(const Model& m, int layer) {
 }
 
 // The table this header reads. The engine hands its own over at the load boundary; a desk run hands over one it built.
-inline void use_ledger(const l4cat::Ledger* L) { detail::ledger_slot() = L; }
+inline void use_ledger(const l4cat::Ledger* L) { detail::ledger_slot().store(L, std::memory_order_release); }
 
 // Hand the ledger over, but only to a run that opened one of the two doors. engine.cu's load boundary calls this
 // rather than use_ledger() so the gate lives in exactly one place -- and so a desk run can execute the very line a
@@ -464,7 +605,12 @@ inline void arm(const l4cat::Ledger* L) {
 
 // Has a table ever been handed over? A desk run asks, because "the knob was off, so nobody pointed" is a fact it
 // intends to check and not a comment.
-inline bool has_ledger() { return detail::ledger_slot() != nullptr; }
+inline bool has_ledger() { return detail::ledger_slot().load(std::memory_order_acquire) != nullptr; }
+
+// Step 5a: which table that is. A reload asks this before it swaps anything, so its one line can say "512 rows of 24,576
+// became 1,024" instead of only what the new table happens to answer. With the reload door open this is the *fallback*
+// table (generation 0); the reads go through l4cat::Guard and the generation slot, which is what they were decided on.
+inline const l4cat::Ledger* pointed_ledger() { return detail::ledger_slot().load(std::memory_order_acquire); }
 
 // The counts, and the one line that says them. Off, neither says nor prints anything.
 inline const Counts& counts() { return detail::st().c; }
@@ -554,27 +700,30 @@ inline void say_since(const char* at, const Counts& base, bool asked = on()) {
 
 // Open one bank for the arena, once per file, and remember a refusal the way engine.cu:1925 does for the
 // graduation's: a vector of pointers, so a Reader never moves while a row is pointing into it.
-inline book::Reader* bank_open(const std::string& path, std::string& why) {
+inline detail::Bank* bank_open(const std::string& path, std::string& why) {
     detail::State& s = detail::st();
     for (std::size_t k = 0; k < s.banks.size(); ++k) {
-        if (s.banks[k].path != path) continue;
-        if (!s.banks[k].rd) {
+        detail::Bank* b = s.banks[k].get();
+        if (b->path != path) continue;
+        if (!b->rd) {
             why = "the bank was refused earlier, and a bank is opened once per run";
             return nullptr;
         }
-        return s.banks[k].rd.get();
+        return b;
     }
-    detail::Bank b;
-    b.path = path;
-    b.rd.reset(new book::Reader());
-    if (!b.rd->open(path, why)) {
-        b.rd.reset();
-        s.banks.push_back(std::move(b));   // the row that asked counts this: a file that will not open refuses rows
+    std::unique_ptr<detail::Bank> made(new detail::Bank());
+    made->path = path;
+    made->rd.reset(new book::Reader());
+    if (!made->rd->open(path, why)) {
+        made->rd.reset();
+        s.banks.push_back(std::move(made));   // a file that will not open refuses rows, and says so once per run
         return nullptr;
     }
+    ident_of_lease(*made->rd, made->id);   // 5a: who this file is, for the next generation to compare against
+    detail::Bank* raw = made.get();
+    s.banks.push_back(std::move(made));
     ++s.c.banks;
-    s.banks.push_back(std::move(b));
-    return s.banks.back().rd.get();
+    return raw;
 }
 
 // Decide one absolute row: the table, the gate, the open, the length and the names. Permanent either way, so a
@@ -614,7 +763,14 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why, 
     }
     const Wide& w = s.layers[(std::size_t) layer];
 
-    const l4cat::Ledger* Lp = detail::ledger_slot();
+    // Step 5a: ask for the table that is current *now*. With FNX_L4_CATALOG_RELOAD off -- the default, and every run
+    // a Gate C compares against -- this is one relaxed load that answers null and the pointer the load boundary handed
+    // over, exactly the two lines this function had before a generation existed. With it on, the guard holds one
+    // generation pinned for the length of the decision, so the table underneath the asset record cannot be deleted by
+    // a reload halfway through reading it.
+    l4cat::Guard tab;
+    tab.take(detail::ledger_slot().load(std::memory_order_acquire));
+    const l4cat::Ledger* Lp = tab.get();
     if (!Lp || !Lp->opened()) {
         e.why = WhyNoEntry;
         s.row_state[(std::size_t) g].store(2, std::memory_order_release);
@@ -656,15 +812,15 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why, 
         why = path + ": " + e2;
         return nullptr;
     }
-    book::Reader* rd = bank_open(path, e2);
-    if (!rd) {
+    detail::Bank* bk = bank_open(path, e2);
+    if (!bk) {
         e.why = WhyOpen;
         s.row_state[(std::size_t) g].store(2, std::memory_order_release);
         if (count) bump(s.c, WhyOpen);
         why = path + ": " + e2;   // bank_open() counted this: one refusal counted once, whoever found it
         return nullptr;
     }
-    const book::Idx& idx = rd->index();
+    const book::Idx& idx = bk->rd->index();
     if (book::delta_tag(idx.tag)) {
         e.why = WhyDelta;
         s.row_state[(std::size_t) g].store(2, std::memory_order_release);
@@ -708,7 +864,8 @@ inline const detail::Ent* decide(int layer, long long expert, std::string& why, 
     }
     e.row_id = a->row_id;
     e.bytes = rr->bytes;
-    e.rd = rd;
+    e.bk = bk;
+    e.rd = bk->rd.get();   // the lease is this one, and a fill pins it by reference count from here on
     // Published last, and with release ordering. The four fields above are exactly what a caller that never takes this
     // lock reads next -- the read-ahead in a prompt pass, the burst in a refill -- and nothing here is written again
     // for this row, which is what makes acquire on the state enough to carry them.
@@ -744,7 +901,11 @@ inline const detail::Ent* published(int layer, long long expert) {
 inline bool warm_row(int layer, long long expert) {
     if (!armed()) return false;
     const detail::Ent* e = published(layer, expert);
-    return e && e->rd->warm_row(e->row_id);
+    if (!e) return false;
+    detail::Lease lease;   // 5a: this lease may be on its way back to the drive; an advise nobody issued costs nothing
+    if (!lease.hold(e->bk)) return false;
+    const book::Reader* rd = lease.reader();
+    return rd && rd->warm_row(e->row_id);
 }
 
 // The same span handed back. Only asked for when the run already has FNX_ZB_DRAIN's policy turned on -- see
@@ -752,7 +913,88 @@ inline bool warm_row(int layer, long long expert) {
 inline bool drain_row(int layer, long long expert) {
     if (!armed()) return false;
     const detail::Ent* e = published(layer, expert);
-    return e && e->rd->cool_row(e->row_id);
+    if (!e) return false;
+    detail::Lease lease;   // 5a: same rule as warm_row(): a hand-back nobody issued costs nothing at all
+    if (!lease.hold(e->bk)) return false;
+    const book::Reader* rd = lease.reader();
+    return rd && rd->cool_row(e->row_id);
+}
+
+// What one run of rows cost the page cache, in the two figures a Gate C can check: how many advise calls it took,
+// and how many rows and bytes those calls covered. The pair is the point -- a run that answers in one call per bank
+// file is the fix, and a run that answers in one call per row is the regression, and "the same rows, a twentieth of
+// the syscalls" is exactly the sentence a test and a log line can both agree on.
+struct RunAdvice {
+    int calls = 0;         // fadvise calls this run issued
+    long long rows = 0;    // rows of the run those spans cover
+    long long bytes = 0;   // ... and the payload bytes they name
+};
+
+// Step 4f: warm, or hand back, a run of consecutive rows as spans. Rows nobody has decided about are skipped exactly
+// as warm_row() and drain_row() skip them, so a first pass behaves as it always did and a later one gets the
+// read-ahead it has earned. A run never spans two files: rows of one bank are contiguous in it (the cut writes one
+// payload in row order), so consecutive rows extend the range, and a row that lands in the next bank closes one span
+// and opens another. A hole in the middle -- a row the ledger leaves to the model's own file -- closes the span too,
+// so an advise never names a byte this run has no claim on.
+//
+// Off, this returns before it looks at a table, like everything else here: no lease, no fd, no syscall.
+inline RunAdvice advise_run(int layer, long long first_expert, int n, bool warm) {
+    RunAdvice r;
+    if (!armed()) return r;
+    if (layer < 0 || layer >= NL || n <= 0) return r;
+    long long e = first_expert;
+    if (e < 0) { n += (int) e; e = 0; }
+    if (e + n > NEXP) n = (int) (NEXP - e);
+    if (n <= 0) return r;
+
+    // 5a: the run's span is issued against a lease, not a raw pointer, so a reload that retires this file while the
+    // run is walking it cannot take the descriptor out from under the fadvise. The pin is per span, not per row: a run
+    // over one bank is one reference and one syscall, which is the whole point of Step 4f.
+    detail::Bank* cur = nullptr;
+    long long off = 0;
+    std::size_t len = 0;
+    auto flush = [&]() {
+        if (!cur) return;
+        book::Reader* rd = (cur->rd) ? cur->rd.get() : nullptr;
+        if (rd) {
+            if (warm) rd->warm_span((off_t) off, len);
+            else rd->cool_span((off_t) off, len);
+            ++r.calls;
+        }
+        detail::ref_drop(cur->refs);   // the span is out the door: this lease is not ours any more
+        cur = nullptr;
+        off = 0;
+        len = 0;
+    };
+    for (int k = 0; k < n; ++k) {
+        const detail::Ent* ent = published(layer, e + k);   // lock-free: the memo, and the lease it published
+        if (!ent || !ent->bk || !ent->rd) { flush(); continue; }
+        const book::Row* row = ent->rd->row_span(ent->row_id);
+        if (!row || row->bytes == 0) { flush(); continue; }
+        if (cur && ent->bk == cur && (unsigned long long) off + len == row->off_in_bank) {
+            len += row->bytes;
+            ++r.rows;
+            r.bytes += (long long) row->bytes;
+            continue;
+        }
+        flush();
+        if (!detail::ref_pin(ent->bk->refs)) continue;   // retired between the memo and here: nothing lost, nothing read
+        cur = ent->bk;
+        off = (long long) row->off_in_bank;
+        len = row->bytes;
+        ++r.rows;
+        r.bytes += (long long) row->bytes;
+    }
+    flush();
+    return r;
+}
+
+inline RunAdvice warm_run(int layer, long long first_expert, int n) {
+    return advise_run(layer, first_expert, n, true);
+}
+
+inline RunAdvice cool_run(int layer, long long first_expert, int n) {
+    return advise_run(layer, first_expert, n, false);
 }
 
 // The cached answer for one row, asked without opening anything. True only when an earlier decision already said the
@@ -769,6 +1011,48 @@ inline bool decided_bank(int layer, long long expert) {
 // a run that never opens this door never claims a row cold.
 inline bool pf_decided_bank(int layer, long long expert) {
     return pf_on() && memo_answers(layer, expert);
+}
+
+// Step 4f: does this layer have any row the ledger points at a present cut bank? A pass asks this before it decides
+// whether to spread a layer's bank reads over threads, because the answer for 47 of this model's 48 layers is "no",
+// and spawning readers for a layer whose rows all come out of the model's mapping is a cost with no byte behind it.
+//
+// It is a hint, not a promise: a bank the ledger points at can still be refused row by row for its width, its names
+// or its tier, and those refusals are counted where they always were. The only thing the note decides is whether
+// this pass spreads a layer's reads at all.
+//
+// The scan is 512 lookups in a table that does not change after the ledger opened, so it is done at most once per
+// layer and remembered next to the layer's other notes. It opens nothing, stats nothing and counts nothing: the
+// twelve columns stay the ledger of bytes that moved, exactly as answers() keeps them for a pricing walk. A ledger
+// that never opened, and a run that described no layers, answer "no" without looking.
+inline bool layer_has_banks(int layer) {
+    if (!armed()) return false;
+    if (layer < 0 || layer >= NL) return false;
+    detail::State& s = detail::st();
+    if (s.layer_bank.size() <= (size_t) layer) return false;   // nobody described this layer: nothing to say about it
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        const unsigned char noted = s.layer_bank[(size_t) layer];
+        if (noted) return noted == 2;
+    }
+    // 5a: the current generation, pinned for the length of the scan. Off, the guard is one relaxed load and the
+    // pointer the load boundary handed over; the 512 lookups below are the same lookups they always were.
+    l4cat::Guard tab;
+    tab.take(detail::ledger_slot().load(std::memory_order_acquire));
+    const l4cat::Ledger* Lp = tab.get();
+    unsigned char note = 1;
+    if (Lp && Lp->opened()) {
+        for (long long x = 0; x < NEXP; ++x) {
+            const l4cat::Answer* a = Lp->answer((long long) layer * NEXP + x);
+            if (a && a->bank && a->present) {
+                note = 2;
+                break;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.layer_bank[(size_t) layer] = note;   // two threads may compute it: they compute the same byte
+    return note == 2;
 }
 
 // The question the demote's pricing asks before it drops a row: would a cut bank answer this row, so the row can go
@@ -836,36 +1120,65 @@ inline void count_refusal(detail::State& s, bool fresh, unsigned char why) {
 // the buckets -- see the ledger block at the end of the body -- they move with rows, which is what every Gate C line
 // reads back. POSIX pread on a read-only fd is safe from any number of threads (bank128.hpp:1444 keeps no state
 // across a read), and a reader's row table is loaded at open and never written again.
-inline bool fill_into(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why,
-                      unsigned char route, bool gate) {
+inline bool fill_slices(int layer, long long expert, const int* cards, char* const* dsts,
+                        const std::size_t* needs, int n, std::string& why, unsigned char route, bool gate,
+                        bool row_unit) {
     if (!gate) return false;   // off: no table read, no bank opened, no scratch grown, no word said
+    if (n <= 0) return false;
     if (layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
     detail::State& s = detail::st();
     const long long g = (long long) layer * NEXP + expert;
 
     // ---- the short lease.
+    // 5a: the epoch is read here, before anything is decided, so a reload that runs while this row is being filled
+    // leaves the scratch stamped with the older one (see detail::table_epoch()).
+    const unsigned long long epoch = detail::table_epoch().load(std::memory_order_acquire);
     bool fresh = false;
     detail::Slot* slot = nullptr;
     book::Reader* rd = nullptr;
+    detail::Lease lease;   // 5a: pinned inside the short lease, dropped on every way out, held across the pread
     long long row_id = -1;
-    std::size_t row_bytes = 0, seat = 0;
+    std::size_t row_bytes = 0;
     Wide wd;
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        fresh = s.last_asked != g;   // the row's first ask: its second card follows right behind
-        s.last_asked = g;
+        // Who owns the row's one line in the ledger. A single-slice door keeps the rule it has always had: the row's
+        // first ask is the one whose predecessor was another row, remembered in last_asked, because the arena asks a
+        // row's two cards back to back from one thread. A row-unit door says so instead -- this call IS that row's
+        // ask, once, whatever another thread said in between. Step 4f needs the second rule: the prompt path now
+        // reads a window's rows on several threads, and a global "who was asked last" cannot tell two cards of one
+        // row from two cards of two rows when a third thread spoke between them. rows + gguf == streamed is a figure
+        // a Gate C reads back, so the count has to hold on the interleaving and not only on the tidy order.
+        fresh = row_unit || s.last_asked != g;
+        if (!row_unit) s.last_asked = g;
         // A caller that cannot name the card it is filling used to be answered with a bare false, and that silence is
         // what hid Step 4c's first shape: src/l2_pf.cu built its streamed pieces with `card` left at -1, so every ask
         // of run/20261223-160836's s4pon went back uncounted and the pass said "l4fill: prefill: 0 row(s) ... GGUF
         // answered 0" for 49,016 rows. The row does go to the model's mapping after this, so it belongs in the GGUF
         // column, and the width column names which of the two the caller lost. Off above, still nothing counted.
-        if (!dst || card < 0 || card >= NCARD) {
+        bool bad_dst = false;
+        bool bad_card = false;
+        int lost_card = -1;
+        for (int i = 0; i < n; ++i)
+            if (!dsts[i]) {
+                bad_dst = true;
+                break;
+            }
+        for (int i = 0; i < n; ++i)
+            if (cards[i] < 0 || cards[i] >= NCARD) {
+                bad_card = true;
+                lost_card = cards[i];
+                break;
+            }
+        if (bad_dst || bad_card) {
             if (fresh) {
                 ++s.c.gguf;
                 bump(s.c, WhyWidth);
             }
-            why = !dst ? "the ask had no destination to gather into"
-                       : "the ask named card " + std::to_string(card) + ", and this run has " + std::to_string(NCARD);
+            why = bad_dst
+                      ? "the ask had no destination to gather into"
+                      : ("the ask named card " + std::to_string(lost_card) + ", and this run has " +
+                         std::to_string(NCARD));
             return false;
         }
         std::string w;
@@ -876,10 +1189,11 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
             return false;
         }
         const Wide& seen = s.layers[(size_t) layer];
-        if (need < seen.seat[(size_t) card]) {
+        for (int i = 0; i < n; ++i) {
+            if (needs[i] >= seen.seat[(size_t) cards[i]]) continue;
             if (fresh) { ++s.c.gguf; bump(s.c, WhyWidth); }
-            why = "card " + std::to_string(card) + " was handed " + std::to_string(need) + " bytes for a slice of " +
-                  std::to_string(seen.seat[(size_t) card]);
+            why = "card " + std::to_string(cards[i]) + " was handed " + std::to_string(needs[i]) +
+                  " bytes for a slice of " + std::to_string(seen.seat[(size_t) cards[i]]);
             return false;
         }
         if (!e->rd) {
@@ -891,8 +1205,16 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
         rd = e->rd;
         row_id = e->row_id;
         row_bytes = wd.bytes;
-        seat = wd.seat[(size_t) card];
         slot = &s.slots[(size_t) (g % detail::SLOTS)];
+        // Step 5a: take the reference before the lock goes, so a reload that retires this file cannot hand the
+        // descriptor back under the pread that is about to run. A lease that will not pin is one already on its way
+        // out of service: the row goes to the model's own mapping, counted in the same column that refuses a lease
+        // that is no longer open -- the answer is the same row, from a file that certainly exists.
+        if (!lease.hold(e->bk)) {
+            if (fresh) { ++s.c.gguf; bump(s.c, WhyOpen); }
+            why = "the bank this row was decided on is being retired, and its next read belongs to the new table";
+            return false;
+        }
     }
 
     // ---- the long part, off the decision lock.
@@ -901,7 +1223,7 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
     long long spent = 0;
     {
         std::lock_guard<std::mutex> lk(slot->mu);
-        if (slot->held != g) {
+        if (slot->held != g || slot->held_epoch != epoch) {
             if (slot->wide.size() < row_bytes) slot->wide.resize(row_bytes);
             std::string err;
             const long long t0 = detail::now_ms();
@@ -918,9 +1240,11 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
                 return false;
             }
             slot->held = g;
+            slot->held_epoch = epoch;   // 5a: the bytes in this line answer the table that stood here when we read
             read_it = true;
         }
-        gather_into(wd, card, (const unsigned char*) slot->wide.data(), (unsigned char*) dst);
+        for (int i = 0; i < n; ++i)
+            gather_into(wd, cards[i], (const unsigned char*) slot->wide.data(), (unsigned char*) dsts[i]);
     }
 
     // ---- the ledger, back on the short lock: counters only, so a 15 ms read never holds up another thread's row.
@@ -936,10 +1260,28 @@ inline bool fill_into(int layer, long long expert, int card, char* dst, std::siz
         std::lock_guard<std::mutex> lk(s.mu);
         if (fresh) ++s.c.rows;
         if (read_it) s.c.pread_ms += spent;
-        s.c.slices += 1;
-        s.c.bytes += seat;
+        s.c.slices += n;
+        for (int i = 0; i < n; ++i) s.c.bytes += wd.seat[(size_t) cards[i]];
     }
     return true;
+}
+
+// The one-slice doors keep the shape they have always had: one card, and the row's first ask guessed from the row
+// that was asked before it. The arena's refill and every desk test come through here.
+inline bool fill_into(int layer, long long expert, int card, char* dst, std::size_t need, std::string& why,
+                      unsigned char route, bool gate) {
+    return fill_slices(layer, expert, &card, &dst, &need, 1, why, route, gate, false);
+}
+
+// The prompt path's row door (Step 4f): the row a window is reading, asked once, with every card slice it owns. A
+// bank row is one pread, so the two -- or however many this run has -- gathers come out of the one read, and the
+// ledger sees one row for the one row the pass is filling. The row is answered by the bank whole or not at all: a
+// slice the caller mis-sized refuses the whole row, and every piece of it then takes the file road, which is the
+// only way `rows + gguf == streamed` can mean what it says when several threads are filling at once.
+inline bool fill_pf_row_slices(int layer, long long expert, const int* cards, char* const* dsts,
+                               const std::size_t* needs, int n, std::string& why) {
+    return fill_slices(layer, expert, cards, dsts, needs, n, why, (unsigned char) tier::RoutePrefillBatch, pf_on(),
+                       true);
 }
 
 // The arena's own road (Step 4b): a row demoted out of the arena comes back on the decode answer's route.
@@ -956,6 +1298,221 @@ inline bool fill_pf_row(int layer, long long expert, int card, char* dst, std::s
     return fill_into(layer, expert, card, dst, need, why, (unsigned char) tier::RoutePrefillBatch, pf_on());
 }
 
+// ------------------------------------------------------------------ Step 5a: adopting a generation, and the leases it inherits
+//
+// What the memo holds is a decision about a *table*: which file answers this row, at what width, through which
+// descriptor. A reload changes the table, so every one of those decisions has to be asked again -- not because the
+// old answer was wrong, but because the manifest that produced it moved. This is the only place the memo is reset,
+// and it happens holding the same mutex every decision is written under, so no window ever sees a row half-decided
+// between two tables.
+//
+// The leases are the other half. A path the new table names, whose file has not moved by dev/ino/size/mtime, is
+// carried across without a re-open: a Reader's row table is read at open and never written again, so the lease the
+// last generation opened is exactly the lease this one wants, and a re-open would cost an index read for nothing. A
+// path the new table does not name, or whose file was replaced underneath the lease, is retired: its descriptor goes
+// back as soon as the last reference does (5a-3), immediately when the file was replaced or unlinked, after
+// FNX_L4_READER_IDLE_TTL_S when it is merely unwanted.
+//
+// The generations are the third half, and they die here too: a retired table whose last reader has left is deleted
+// by the same sweep that closes a lease, so one thread is what unwinds both.
+
+struct AdoptNote {
+    int decided = 0;      // rows whose decision was thrown away with the old table (the memo, always the whole of it)
+    int carried = 0;      // leases the new generation inherited without opening the file again
+    int opened = 0;       // descriptors this reload opened. It opens none: the column stays 0 by contract, and a
+                          // Gate C reads it as the proof that boot's lazy open survived the swap.
+    int retired = 0;      // leases the new generation does not want
+    int closed = 0;       // ... of which the descriptor went straight back (replaced, unlinked, or a TTL of 0)
+    int deferred = 0;     // paths the new table names that this run has not read a row out of: named, checked, and
+                          // deliberately left shut. A reload opens nothing it does not already have open -- see the
+                          // loop below -- because boot opens lazily and a reload that opens the whole list costs the
+                          // box 11 descriptors, 11 row tables and the page cache behind them (measured:
+                          // run/20261224-032246 opened 11 files at gen 0 -> 1 and VmSwap rose by 691,124 kB).
+    unsigned long long gen = 0;
+};
+
+// Swap the table this header reads and reconcile the pool with it. Called after the new generation is in front of the
+// engine, so the only decisions that can land in between are decisions about the new table -- and those are cleared
+// by the memo reset below, which is a cost of one re-look per row and never a wrong answer.
+inline bool adopt(const l4cat::Ledger* next, unsigned long long gen, AdoptNote& note) {
+    detail::State& s = detail::st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    note.gen = gen;
+
+    // The memo first: from this line on every row asks the new table again. The tables themselves do not move, only
+    // their contents, so `rows_ready` stays true and a lock-free reader that reads a 0 gets "nobody has decided yet"
+    // -- which is the truth, and not a missing allocation.
+    if (s.rows_ready.load(std::memory_order_acquire) && s.row_state) {
+        const std::size_t total = (std::size_t) NL * NEXP;
+        for (std::size_t k = 0; k < total; ++k) s.row_state[k].store(0, std::memory_order_relaxed);
+        if (s.rows.size() == total) std::fill(s.rows.begin(), s.rows.end(), detail::Ent{});
+        note.decided = (int) total;
+    }
+    if (!s.layer_bank.empty())
+        std::fill(s.layer_bank.begin(), s.layer_bank.end(), (unsigned char) 0);   // re-asked from the new table
+    // `layer_asked` and `layers` stay exactly as they are: the cards' slices and a layer's row width are facts about
+    // this model, not about the manifest, and a decision that found "nobody described layer 12" would answer the
+    // next ask with the GGUF column moving alone.
+    // The scratch lines keep their bytes and lose their claim: each is stamped with the epoch it was cut under, and
+    // this bump is what makes a row that moved to a different bank get read again rather than answered out of the
+    // previous table's line. Nothing here touches the lines themselves, so a fill in flight never meets a second lock
+    // (their own lock and s.mu already cross on a refused read, and an epoch load crosses nothing).
+    detail::table_epoch().fetch_add(1, std::memory_order_release);
+
+    // Which files the new table can name (sorted and deduplicated by named_payloads), and who each of them is now.
+    const std::vector<std::string> named = next ? next->named_payloads() : std::vector<std::string>();
+    auto wants = [&](const std::string& path) {
+        return std::binary_search(named.begin(), named.end(), path);
+    };
+
+    const long long now = detail::now_ms();
+    const long long ttl = idle_ttl_ms();
+    std::vector<std::unique_ptr<detail::Bank>> keep;
+    for (std::size_t k = 0; k < s.banks.size(); ++k) {
+        std::unique_ptr<detail::Bank> b = std::move(s.banks[k]);
+        if (!b) continue;
+        detail::Ident seen;
+        const bool alive = detail::ident_of_path(b->path, seen);
+        const bool wanted = wants(b->path);
+        if (wanted && b->rd && alive && seen.same(b->id)) {
+            ++note.carried;   // the same file, the same descriptor: no re-open, and no window without a lease
+            keep.push_back(std::move(b));
+            continue;
+        }
+        ++note.retired;
+        b->retired = true;
+        b->idle_since = now;
+        if (!b->rd) continue;   // a refusal memo: nothing to close, and the next manifest may well bring the file back
+        // A file that is gone, replaced, or unlinked is not worth an idle wait -- the working drive's space is what
+        // the reload was for. A file that is merely unwanted waits the TTL, in case the very next manifest names it
+        // again after all.
+        const bool moved_on = !alive || seen.nlink == 0 || (wanted && !seen.same(b->id));
+        if ((moved_on || ttl == 0) && detail::ref_claim(b->refs)) {
+            b->rd.reset();
+            b->closed = true;
+            ++note.closed;
+            s.buried.push_back(std::move(b));
+            continue;
+        }
+        s.idle.push_back(std::move(b));   // somebody is still reading through it, or the TTL says wait
+    }
+    s.banks.swap(keep);
+
+    // Files the new table names and this run has never read a row out of: count them and leave them shut. Opening
+    // them here was the obvious thing to want -- a bank that will not open would then be a refusal the reload line
+    // could name on the spot -- but the ledger already answered that question one call earlier, by stat: a payload
+    // that is missing or the wrong size drops out of the new table as `payload missing` / `payload stale` and its
+    // rows keep travelling on the model's own file, exactly as at boot. What a reload must not do is pay for 11
+    // descriptors, 11 row tables and the page cache behind them on the chance that a row asks. The lease opens on
+    // the first ask, through the same bank_open() the boot uses, and l4_reload.hpp's line reports the count in the
+    // `deferred` column so an operator can see how much of the new table is still waiting to be read.
+    for (std::size_t k = 0; k < named.size(); ++k) {
+        bool open_already = false;
+        for (std::size_t j = 0; j < s.banks.size(); ++j)
+            if (s.banks[j] && s.banks[j]->path == named[k] && s.banks[j]->rd) {
+                open_already = true;
+                break;
+            }
+        if (!open_already) ++note.deferred;
+    }
+
+    s.gen = gen;
+    detail::ledger_slot().store(next, std::memory_order_release);
+    return true;
+}
+
+// One pass of unwinding, in the order that makes it safe: free what an *earlier* pass buried (a reader that read the
+// pointer just before the retire has had a whole pass to give its reference back), then close the descriptors whose
+// wait is over, then let any generation that has finished being read die. Exposed because a desk run drives it by
+// hand instead of waiting for a second of wall clock.
+struct Sweep {
+    int closed = 0;       // descriptors handed back this pass
+    int freed = 0;        // lease objects freed
+    int waiting = 0;      // leases still idle because somebody is inside one, or their wait is not over
+    int generations = 0;  // retired generations reclaimed
+    int gen_waiting = 0;  // generations still pinned by a reader
+};
+
+inline Sweep sweep() {
+    detail::State& s = detail::st();
+    Sweep w;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        w.freed = (int) s.buried.size();
+        s.buried.clear();   // frees them: the unique_ptrs go, and with them the last of the old generation
+        const long long now = detail::now_ms();
+        const long long ttl = idle_ttl_ms();
+        for (std::size_t k = 0; k < s.idle.size();) {
+            std::unique_ptr<detail::Bank>& b = s.idle[k];
+            if (now - b->idle_since >= ttl && detail::ref_claim(b->refs)) {
+                if (b->rd) {
+                    b->rd.reset();
+                    ++w.closed;
+                }
+                b->closed = true;
+                s.buried.push_back(std::move(b));
+                s.idle.erase(s.idle.begin() + (long) k);
+                continue;
+            }
+            ++w.waiting;
+            ++k;
+        }
+    }
+    w.generations = l4cat::reclaim();
+    w.gen_waiting = l4cat::pending();
+    return w;
+}
+
+// The figures of the last sweeps, so a Gate C line and a test can read what the thread did without asking it.
+inline std::atomic<long long>& sweep_closed_slot() { static std::atomic<long long> v{0}; return v; }
+inline std::atomic<long long>& sweep_freed_slot() { static std::atomic<long long> v{0}; return v; }
+
+// The watchdog: one thread, and only ever started with the reload door open. A run with FNX_L4_CATALOG_RELOAD unset
+// -- every run that has ever booted, and every run a comparison is made against -- grows no thread, reserves nothing,
+// stats nothing and says nothing.
+inline std::atomic<bool>& watchdog_running() { static std::atomic<bool> v{false}; return v; }
+inline std::atomic<bool>& watchdog_stop() { static std::atomic<bool> v{false}; return v; }
+inline std::thread& watchdog_thread() { static std::thread t; return t; }
+
+inline void stop_watchdog() {
+    bool expect = true;
+    if (!watchdog_running().compare_exchange_strong(expect, false)) return;
+    watchdog_stop().store(true, std::memory_order_release);
+    if (watchdog_thread().joinable()) watchdog_thread().join();
+}
+
+inline void watchdog_loop() {
+    while (!watchdog_stop().load(std::memory_order_acquire)) {
+        for (int k = 0; k < 20 && !watchdog_stop().load(std::memory_order_acquire); ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const Sweep w = sweep();
+        sweep_closed_slot() += w.closed;
+        sweep_freed_slot() += w.freed;
+    }
+    const Sweep w = sweep();   // one last pass, so a descriptor is never left open behind a thread that stopped
+    sweep_closed_slot() += w.closed;
+    sweep_freed_slot() += w.freed;
+}
+
+inline void start_watchdog() {
+    if (!l4cat::reload_armed()) return;   // the door shut: not one thread
+    bool expect = false;
+    if (!watchdog_running().compare_exchange_strong(expect, true)) return;
+    watchdog_stop().store(false, std::memory_order_release);
+    // The thread object is constructed before the exit hook is registered, on purpose: atexit handlers and static
+    // destructors run in reverse order of registration, and a std::thread still joinable when its destructor runs
+    // takes the whole process down with std::terminate. Constructed first, it is destroyed last -- and the hook,
+    // which joins it, runs first. A desk run that exits without ever calling stop_watchdog() proves this.
+    std::thread& who = watchdog_thread();
+    static const bool hooked = (std::atexit(&stop_watchdog), true);   // a process that never learned to shut down
+    (void) hooked;   // ... still closes what it opened, and joins before the runtime takes the thread away
+    who = std::thread(watchdog_loop);
+}
+
+// Is the watchdog standing? A test of the OFF contract asks this, and the answer has to be no before a reload has
+// ever been attempted.
+inline bool watchdog_live() { return watchdog_running().load(std::memory_order_acquire); }
+
 // A desk run's reset, so one binary can answer the same questions twice without remembering the last one's mount.
 inline void reset_for_test() {
     std::lock_guard<std::mutex> lk(detail::st().mu);
@@ -963,10 +1520,16 @@ inline void reset_for_test() {
     s.layers.clear();
     s.layer_why.clear();
     s.layer_asked.clear();
+    s.layer_bank.clear();
     s.rows.clear();
     s.row_state.reset();
     s.rows_ready.store(false, std::memory_order_release);
     s.banks.clear();   // destroys the leases: every Ent that pointed at one went with the rows above
+    s.idle.clear();
+    s.buried.clear();
+    s.gen = 0;
+    l4cat::current_slot().store(nullptr, std::memory_order_release);
+    l4cat::reclaim();   // a desk run that resets mid-generation must not keep the old table alive out of sight
     for (int k = 0; k < detail::SLOTS; ++k) {
         s.slots[(size_t) k].wide.clear();
         s.slots[(size_t) k].held = -1;
