@@ -1039,12 +1039,17 @@ fnx: l4stage: <promote|evict|refuse>: ok=<0|1> <detail> in <ms> ms: gen A -> B;
 - Run は `logs/tmp/gatec_step1/stage_strata` の stage 版で回しており、出荷
   `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` のまま（8010 は停止と復旧のみ）。
 
-## 11. Step 5c 設計（位相ゲート・`DONTNEED` drain・2 フェーズ退避）— 起案（2026-12-24 / 実装前）
+## 11. Step 5c（位相ゲート・`DONTNEED` drain・2 フェーズ退避）— 設計 → as-built → 実機 Gate C 確定（2026-12-24）
 
 §10.10 に残した 3 点 —— ① 昇格ワーカーが窓の位相を読まない、② 128 MiB コピーが host の page cache に
 残る、③ 退避の `unlink` 窓（§10.5 の「正直に書いておく窓」）—— を一度に潰す節。ここは**設計のみ**
 （実装は次のターン）。根拠はすべて現行 `main`（`d35593b40` / Step 5b まで載った状態）のソースで、
 該当行を毎回付す。
+
+> 進捗の同期（同じ 2026-12-24）: **§11.0〜11.6 が設計**（起案時の文言をそのまま残す）、**§11.7 が as-built**
+> （載った場所と Gate A / B 実測）、**§11.8 が実機 Gate C の往復と確定記録**（最終 Run
+> `run/20261224-211049` / `PASS 48 / WARN 5 / FAIL 0` / §11.8.3）。「実装は次のターン」は解消済みで、
+> 実機も 3 本目の Run で通っている。
 
 ### 11.0 現行の一次形（5c がどこを変えるかを先に固定する）
 
@@ -1499,14 +1504,15 @@ case 10 本（§11.5 の計画 1〜8 に対応。計画の `pending_unlink_sweep
 - 検証（GPU 非接触）: `bash -n` RC=0、`--step4a/4b/4c/4d/5a/5b/5b-only/5c/5c-only --dry-run` の 9 本すべて
   **WARN 0 / FAIL 0**（PASS 20 = 4a/4b/4c/5b-only/5c-only、PASS 28 = 4d/5a/5b/5c）、`mock/mock_check.sh` **RC=0**
   （109 関数を実呼び / 未定義変数 0 件 / 判定向き 375 件すべて一致）。
-- 実機 Gate C の往復と、そこで割れた 2 原因（quota 配線・孤立枚数の計数規則）は **§11.8** に書いた。手元確認:
+- 実機 Gate C の往復と、そこで割れた 2 原因（quota 配線・孤立枚数の計数規則）は **§11.8** に書いた。割れた 2 原因を
+  根治した 3 本目が **`PASS 48 / WARN 5 / FAIL 0`** で通った（確定記録は **§11.8.3**）。手元確認:
 
   ```
   bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c-only   # Run 15a / 15b だけ / 約 5〜6 分
   bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c        # Run 1..15b のフル累積
   ```
 
-### 11.8 実機 Gate C の往復（`run/20261224-182454` → `run/20261224-192044`）とランナー根治（2026-12-24）
+### 11.8 実機 Gate C の往復（`run/20261224-182454` → `-192044` → `-211049`）とランナー根治（2026-12-24）
 
 #### 11.8.1 `run/20261224-182454` — Run 15b が env なしで起動していた（FAIL 6）
 
@@ -1584,4 +1590,68 @@ case 10 本（§11.5 の計画 1〜8 に対応。計画の `pending_unlink_sweep
   `s5c_run15_selfcontained`、`s5c_ledger_plan_wired`。
 - 実測: `bash -n` 3 本 RC=0、`--step4a/4b/4c/4d/5a/5b/5b-only/5c/5c-only --dry-run` の 9 本すべて **WARN 0 / FAIL 0**
   （PASS 20 / 28）、`mock/mock_check.sh` **RC=0**（109 関数を実呼び / 未定義変数 0 件 / 判定向き 375 件すべて一致）。
-  実機 Gate C の再走（`--step5c-only`）は次の手元実行待ちで、通ったら §10.11 と同じ形で実測を追記する。
+  実機 Gate C の再走（`--step5c-only`）は 3 本目 **`run/20261224-211049`** で通り、**`PASS 48 / WARN 5 / FAIL 0`**
+  だった。§10.11 と同じ形で実測を **§11.8.3** に追記する。
+
+#### 11.8.3 `run/20261224-211049` — `--step5c-only` 確定記録（**`PASS 48 / WARN 5 / FAIL 0`**）
+
+同じ 1 バイナリ（`STAGE_MD5 = 415302fe7f0a134ac74e3962389d7d96` / §11.7.8 の Gate B 品）で、§11.8.2 のランナー根治
+だけを載せて 3 本目を走らせた（1 本目 `-182454` は env 渡し忘れ、2 本目 `-192044` は quota 配線と孤立枚数の計数）。
+**C++ / `build_sm75` はこの往復でも 1 バイトも触っていない**。記録は
+`logs/tmp/gatec_step1/summary.txt` と `logs/tmp/gatec_step1/run/20261224-211049/`。
+
+**Run 15a — トラップ台帳 ON + `FNX_L5_STAGE` 未設定（既定 OFF 契約）**
+
+| 項目 | 実測 |
+|---|---|
+| `boot_s5coff` | health 200 / wall 99 s / engine `loaded in 96.2 s` |
+| `s5c_off_quiet` | `fnx: l4stage:` 印字 **0 行**（`gated` / `drained src` / `unlink pending` / `orphans` の列も 0 行）で参照拒否は 1 件 = 位相ゲートも drain も 2 フェーズ退避も起動していない |
+| `s5c_off_no_write` | 台帳 md5 `c8444d526ed5`・`gatec-l47-0008.bank128` の inode `711203`・mtime `1798085127.597069700`（**boot 前**採取比）が不変で `.tmp` 残 0 個 = コピーも rename も advise も pending unlink も 1 バイトも起きていない |
+| thread 数 | `s5coff` の thread **32 本** = engine 標準の並びと同一（ゲート・drain・退避のスレッド増 0） |
+| `s5c_off_orphan_report` | 孤立 54 枚が実際に在る Run で `fnx: l4stage: boot:` が **0 行**（§11.6-3 案 A の「報告すら出ない」= 印字 0） |
+| メモリ | `VmSwap 5,645,804 -> 5,633,476 kB`（**増 0**）/ `VmRSS 52,563,740 -> 51,898,456 kB` |
+
+**Run 15b — 同一 env + `FNX_L5_STAGE=1`（ゲート / drain / 2 フェーズ退避の既定 ON が同時に走る）**
+
+昇格計画は boot 前に機械検証した（`s5c_scenario` / §11.8.2 原因 A の根治形）: quota `128 MiB` = 1 枚ぶん、
+staged `128 MiB`、罠 `gatec-l47-0008.bank128`、victim `gatec-l47-0010.bank128`。
+
+| 項目 | 実測 |
+|---|---|
+| `boot_s5con` | health 200 / wall 99 s / engine `loaded in 94.2 s` |
+| `s5c_trap_refused` | platter バンクの帰化席が 2 行拒否（`fnx: l4cat: naturalize:` / Run 15a と同じ拒否行 = 発火条件が揃った） |
+| `s5c_promote_ok` | `s5con/strata-tp.log:162`: `promote: ok=1 … [gatec-l47-0008.bank128] to nvme, 50 row(s), 128 MiB, crc re-read 1 in 2336 ms: gen 1 -> 2`（`asked 1 / groups 1 / promoted 1 / refused 0 (crc 0, disk 0, cap 0) / skipped 0 / retried 0 / evicted 1 (128 MiB) / republish 2`） |
+| `s5c_drain_src` | platter 側は **128 MiB を 8 回**（16 MiB 刻み）で `POSIX_FADV_DONTNEED`、SSD 側（`.tmp` と land 直後）は **0 MiB / 0 回** = 落としていない |
+| `s5c_evict_two_phase` | **Phase A** が `s5con/strata-tp.log:159`（`evict: ok=1 back to the platter in 0 ms: gen 0 -> 1` / `republish 1` / `unlink pending 1`）で先に印字され、**Phase B** で victim の payload が `stat 696176 -> 0`（platter 原本は残存 = archive を食べていない / 台帳が platter を名乗る asset 1 件のうち victim が 1） |
+| `s5c_orphans` | boot 報告（`s5con/strata-tp.log:147`）の **54 枚**とランナー実測 **54 枚**が一致（§11.8.2 原因 B の根治が実機でも成立） |
+| `s5c_new_columns` | 5c の追加 5 列（`gated` / `drained src` / `shelf` / `unlink pending` / `orphans`）が `platter read … in T ms` の直後・` -- <why>` の前に出た（一致 3 本） |
+| `s5c_parser_compat_for_free` | Step 5b の 20 列抽出（`s5b_facts`）が 5c の行から同じ値を読んだ（`ok=1` / `gen 1 -> 2` / promoted 128 MiB）= 追加は末尾側だけ、既存ログパーサ非破壊 |
+| `s5c_archive_back` | promote 1 行 / evict 1 行 / platter へ戻った asset 1 枚（`gatec-l47-0010.bank128`）で PASS。refuse は `0 -> 0`（greedy が同じ窓から解ける場合、戻りの refuse は 0 円）。greedy の答えは `s5cbefore` と一致（`det_soft_cmp`）で ENOENT 系のもつれ 0 |
+| `s5c_banks_after` | 昇格 + 退避の往復のあとも **`banks_active 47/47`**（2 フェーズ退避は席を落とさない / pending unlink は file lane の仕事） |
+| 終端 | 8010 復旧 90 s（`prod_restore.log`）・kernel ログに **`Xid 0` 件**・出荷 `engine/strata-split-2-sm75` = `443db65350dbde071a851c9350f419be` 不変 |
+
+**WARN 5 件（実測したまま / 誇張も棚上げもない）**
+
+| WARN | 実測と解釈 |
+|---|---|
+| `s5c_gate_state` | `gated 0 (0 ms paused)` で昇格が着地 = コピーのあいだ witness が hot でなく、窓が空いていた。ゲートは「待たない設計」どおりだが、**停止そのものはこの実機 Run では未観測**。停止・再開は Gate A の `gate_pauses_and_resumes`（`l5_stage_test.cpp:1121`）で実証済み |
+| `s5c_unlink_pending` | 最後に印字された `l4stage:` 行（promote）が `unlink pending 1 (0 done, 0 forced, 0 cancelled)` を載せ、以降 `l4stage:` 行が出ないため、ログのカウンタは**その行の時点の凍結値**。Phase B の実体削除は別のサンプル（上の `stat 696176 -> 0`）で証明済みで、**ログ可視性の限界**であって未動作ではない |
+| `det_sanity_s5cafter` | 文字化け 0 で内容は健全だが素数の列挙が **0 個**。`max_tokens=256` で打ち切られた生成（`finish=length` / chars 757）が原因で、同じ Run の `det_s5cbefore`（`stop`）と `s5cprobe`（`stop`）は素数 20 個を列挙している |
+| `s5c_stage_det` | 昇格前後の sha256 不一致（`d589f15a74148a2a…` vs `2ab9cf0f8055a4f2…` / 共通前頭 **0/282 文字**）。greedy の near-tie 分岐で、**出荷 8010 が同一（`443db65350dbde071a851c9350f419be`）でも run 間で答が動く**実測がある: `run/20261224-032246/det_prod_base.stats` は `2ab9cf0f8055a4f2…`、`run/20261224-073720` 以降の 8 run は `7a1f4bc6c323b7f1…`（content のみ sha）。内容異常は `det_sanity` 側で FAIL 化するので、この WARN は語彙差だけを意味する |
+| `s5c_vmswap` | `VmSwap 7,411,668 -> 7,986,840 kB`（**+575,172 kB**）/ `VmRSS 53,492,836 -> 50,365,720 kB` / majflt `9,923 -> 18,210`。同じ Run の 15a が `5,645,804 -> 5,633,476 kB`（増 0）なので、**ON 側独有の page 動作**（128 MiB コピー + 退避）が由来。比較材料: 8010 の Run 前は `VmSwap 8,351,012 kB`（`mem_prod_before.txt`）で、これは Run 中の計測より高い。ランナーの採取値と `mem_s5con_end.txt` の値（`7,975,508 kB`）は同一 process の別瞬間なのでずれる。レバーは `FNX_L5_STAGE_KBPS`（2 次スロットル）と `FNX_L5_STAGE_DRAIN_FLOOR_MIB`（drain の圧力下限）で、`s5c_drain_src` が示すとおり SSD 側は 1 回も落としていない |
+
+**この Run で証明したこと / 証明していないこと**
+
+- 証明した 3 点: ① 既定 OFF の門は 1 バイトも動かさない（印字 0・thread 増 0・inode/mtime_ns/md5 不変・VmSwap 増 0）、
+  ② 昇格は 2 フェーズ退避を先行させてから着地する（Phase A `gen 0 -> 1` → Phase B `stat 696176 -> 0`）＝ §11.3 の窓が
+  実機でも閉じた、③ drain は platter 側だけ 16 MiB 刻みで、SSD 側（推論が読む側）は落としていない。
+- この Run だけでは証明していない点: 位相ゲートの**停止**（`gated 0` / 上の WARN）、pending unlink の **done 側**
+  （ログが凍結）、そして **`--step5c` フル累積（Run 1〜15b）をこの MD5 で回した実測**（Run 1〜13b の回帰は
+  `f49c13b1c4528e67e69835ac25eb0f50` 品の §10.11 と、この MD5 の dry-run 9 本 / `mock` RC=0 が根拠）。
+
+手元確認:
+
+```
+bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c-only   # Run 15a / 15b だけ / 実測 約 5 分
+bash logs/tmp/gatec_step1/run_gatec_step1.sh --step5c        # Run 1..15b のフル累積
+```
