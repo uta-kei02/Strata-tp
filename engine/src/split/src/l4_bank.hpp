@@ -1463,6 +1463,59 @@ inline Sweep sweep() {
     return w;
 }
 
+// Step 5c (design 11.3): whoever owns a file the tier has just stopped naming may ask to be called at the end of a
+// sweep, once this section's lock is back down. The staging worker queues an unlink there and needs the unwinding
+// pass the reload door already pays for -- a second thread would be one too many, so it borrows this one. The answer
+// for every run that never armed the staging door is null, and a null call is one atomic load.
+using SweepTail = void (*)();
+inline std::atomic<SweepTail>& sweep_tail_slot() { static std::atomic<SweepTail> f{nullptr}; return f; }
+inline void bind_sweep_tail(SweepTail f) { sweep_tail_slot().store(f, std::memory_order_release); }
+
+// Is any lease that could still answer through this path inside a reader right now? Step 5c's eviction asks before it
+// unlinks: Phase A has already moved the ledger back to the platter and turned the generation over, so no *new* row
+// can name this path, and the only thing left to wait for is the reference a row that was deciding is giving back.
+// A claimed lease (-1) counts as quiet: its descriptor is on its way back and nobody can read through it again.
+inline bool path_quiet(const std::string& path) {
+    detail::State& s = detail::st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (std::size_t k = 0; k < s.banks.size(); ++k)
+        if (s.banks[k] && s.banks[k]->path == path && s.banks[k]->refs.load(std::memory_order_acquire) > 0) return false;
+    for (std::size_t k = 0; k < s.idle.size(); ++k)
+        if (s.idle[k] && s.idle[k]->path == path && s.idle[k]->refs.load(std::memory_order_acquire) > 0) return false;
+    for (std::size_t k = 0; k < s.buried.size(); ++k)
+        if (s.buried[k] && s.buried[k]->path == path && s.buried[k]->refs.load(std::memory_order_acquire) > 0) return false;
+    return true;
+}
+
+// One reference on the lease for a path, held and given back on purpose. The arena pins through Lease; this is the
+// same count from the outside, for the two-phase eviction's test (a reader that will not come down yet) and for a
+// Gate C that wants to watch the pending unlink wait for it. A pinned lease is never claimed by a sweep, so the
+// count cannot leak: whoever pins gives the reference back before the lease is freed.
+inline bool path_pin(const std::string& path) {
+    detail::State& s = detail::st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (std::size_t k = 0; k < s.banks.size(); ++k)
+        if (s.banks[k] && s.banks[k]->path == path && detail::ref_pin(s.banks[k]->refs)) return true;
+    for (std::size_t k = 0; k < s.idle.size(); ++k)
+        if (s.idle[k] && s.idle[k]->path == path && detail::ref_pin(s.idle[k]->refs)) return true;
+    return false;
+}
+
+inline void path_unpin(const std::string& path) {
+    detail::State& s = detail::st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (std::size_t k = 0; k < s.banks.size(); ++k)
+        if (s.banks[k] && s.banks[k]->path == path && s.banks[k]->refs.load(std::memory_order_acquire) > 0) {
+            detail::ref_drop(s.banks[k]->refs);
+            return;
+        }
+    for (std::size_t k = 0; k < s.idle.size(); ++k)
+        if (s.idle[k] && s.idle[k]->path == path && s.idle[k]->refs.load(std::memory_order_acquire) > 0) {
+            detail::ref_drop(s.idle[k]->refs);
+            return;
+        }
+}
+
 // The figures of the last sweeps, so a Gate C line and a test can read what the thread did without asking it.
 inline std::atomic<long long>& sweep_closed_slot() { static std::atomic<long long> v{0}; return v; }
 inline std::atomic<long long>& sweep_freed_slot() { static std::atomic<long long> v{0}; return v; }
@@ -1481,6 +1534,14 @@ inline void stop_watchdog() {
     if (watchdog_thread().joinable()) watchdog_thread().join();
 }
 
+// 5c's queued work runs at the end of a sweep, not inside one: the file calls belong outside this section's lock, and
+// the order that makes an eviction safe is the order sweep() already keeps -- dead leases freed, generations
+// reclaimed -- with the unlink after it. One load and a test against null for every run that never armed the door.
+inline void call_sweep_tail() {
+    const SweepTail f = sweep_tail_slot().load(std::memory_order_acquire);
+    if (f) f();
+}
+
 inline void watchdog_loop() {
     while (!watchdog_stop().load(std::memory_order_acquire)) {
         for (int k = 0; k < 20 && !watchdog_stop().load(std::memory_order_acquire); ++k)
@@ -1488,10 +1549,12 @@ inline void watchdog_loop() {
         const Sweep w = sweep();
         sweep_closed_slot() += w.closed;
         sweep_freed_slot() += w.freed;
+        call_sweep_tail();   // 5c: the queued unlinks run here, with this section's lock back down
     }
     const Sweep w = sweep();   // one last pass, so a descriptor is never left open behind a thread that stopped
     sweep_closed_slot() += w.closed;
     sweep_freed_slot() += w.freed;
+    call_sweep_tail();         // ... and a queued file is never left on the drive behind a thread that stopped either
 }
 
 inline void start_watchdog() {

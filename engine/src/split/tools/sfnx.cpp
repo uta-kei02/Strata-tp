@@ -1321,6 +1321,10 @@ struct Server {
             static const int hydrate_rows = fnx::env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 64);
             static const auto hydrate_wait = std::chrono::milliseconds((int) fnx::env_int("FNX_ZERO_BOOT_HYDRATE_WAIT_MS", 25));
             const bool quiet = !any_decoding();
+            // Step 5c's phase witness (design 11.1): one cached door, one relaxed store, and only when the staging
+            // door is open at all. The staging worker reads it at a chunk boundary and waits there while a window is
+            // answering tokens; a run without FNX_L5_STAGE never reaches this line's second half.
+            if (fnx::l4stage::stage_armed()) fnx::l4stage::set_phase(quiet);
             // FNX_L2_NATURALIZE: a graduation's organs are seated at the same boundary, so the loop wakes for that
             // pass too. One knob's answer is not enough: with only the refill asked, a 30 s idle hour buys the
             // ledger one tick and the seats it reserved keep answering out of the tier.
@@ -1644,6 +1648,10 @@ int main(int argc, char** argv) {
         if (fnx::l4stage::stage_armed()) {
             fnx::l4stage::bind_republish(&stage_republish);
             fnx::l4stage::start();
+            // Step 5c (design 11.6-3 案 A): a `.bank128` no ledger names gets counted and reported here, once, and
+            // never deleted. Off -- and in every run that has ever booted -- this is one call that returns on the
+            // first test, prints nothing and touches nothing.
+            fnx::l4stage::report_orphans();
         }
         // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
         // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
