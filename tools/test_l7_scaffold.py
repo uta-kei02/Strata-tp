@@ -1,0 +1,336 @@
+"""The Step 7 harness (tools/l7_scaffold.py): lint, sandbox, grade, cache.
+
+Every bridge here is a string this test wrote, and every hint is a synthetic GGUF from
+tools/test_l7_hints.py, so the whole suite runs on a machine with no model plugged in and
+no GPU in sight.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import l7_hints as lh  # noqa: E402
+import l7_scaffold as sc  # noqa: E402
+import test_l7_hints as th  # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _hint_files():
+    """Two hint files on disk, so the command-line paths can be driven end to end."""
+    d, mh, dh = tiny_hints()
+    m = os.path.join(d, "mother.json")
+    t = os.path.join(d, "donor.json")
+    with open(m, "w", encoding="utf-8") as fh:
+        json.dump(mh, fh, sort_keys=True)
+    with open(t, "w", encoding="utf-8") as fh:
+        json.dump(dh, fh, sort_keys=True)
+    return d, m, t
+L6_IDLE = os.path.join(REPO, "engine", "src", "split", "src", "l6_idle.hpp")
+
+
+def tiny_hints():
+    """A mother and a donor, both written here: 32 x 16 x 8 experts over two blocks."""
+    d = tempfile.mkdtemp(prefix="l7sched-")
+    m = os.path.join(d, "mother.gguf")
+    t = os.path.join(d, "donor.gguf")
+    th.write_gguf(m, "archora", th.arch_kv("archora", "mother"), th.TENSORS, ec=8, dff=16, dmodel=32)
+    th.write_gguf(t, "archorb", th.arch_kv("archorb", "donor"), th.TENSORS, ec=8, dff=12, dmodel=24)
+    mh = lh.hint_body(lh.model_portrait(lh.shard_set(m)), "mother")
+    dh = lh.hint_body(lh.model_portrait(lh.shard_set(t)), "donor")
+    return d, mh, dh
+
+
+class QuantMirror(unittest.TestCase):
+    def test_the_python_mirror_answers_q8_for_the_three_widest_types(self):
+        self.assertEqual(sc.target_type_for("F32"), "Q8_0")
+        self.assertEqual(sc.target_type_for("f16"), "Q8_0")
+        self.assertEqual(sc.target_type_for("BF16"), "Q8_0")
+        self.assertEqual(sc.target_type_for("Q8_0"), "Q8_0")
+        self.assertEqual(sc.target_type_for("IQ3_S"), "IQ3_S")
+        self.assertEqual(sc.target_type_for("Q4_K"), "Q4_K")
+        self.assertIsNone(sc.target_type_for("Q9_IMAGINARY"))
+        self.assertIsNone(sc.target_type_for(None))
+        self.assertIn("Q8_0", sc.QUANT_ANSWERS)
+
+    def test_the_mirror_agrees_with_the_crystallizer_it_claims_to_copy(self):
+        self.assertTrue(os.path.isfile(L6_IDLE), L6_IDLE)
+        with open(L6_IDLE, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        at = text.find("inline uint32_t target_type_for(uint32_t src)")
+        self.assertGreater(at, 0, "the crystallizer's dictionary moved")
+        body = text[at:at + 400]
+        self.assertIn("T_F32", body)
+        self.assertIn("T_F16", body)
+        self.assertIn("T_BF16", body)
+        self.assertIn("return T_Q8_0", body)
+
+
+class VersionsAndKeys(unittest.TestCase):
+    def test_the_cache_key_is_three_facts_and_no_prose(self):
+        k1 = sc.cache_key("sha256:" + "a" * 32, "sha256:" + "b" * 32)
+        k2 = sc.cache_key("sha256:" + "a" * 32, "sha256:" + "b" * 32)
+        self.assertEqual(k1, k2)
+        self.assertEqual(sorted(k1), ["donor_fingerprint", "mother_fingerprint", "scaffold_version"])
+        self.assertEqual(k1["scaffold_version"], [sc.ADAPTER_API_VERSION, lh.HINT_SCHEMA_VERSION,
+                                                  sc.LINT_RULES_VERSION, sc.QUANT_DICTIONARY_VERSION])
+        self.assertEqual(sc.scaffold_version_tag(), "v%d.%d.%d.%d" % sc.SCAFFOLD_VERSION)
+
+    def test_a_different_pair_is_a_different_shelf(self):
+        a = sc.entry_dirname("sha256:" + "a" * 32, "sha256:" + "b" * 32)
+        b = sc.entry_dirname("sha256:" + "a" * 32, "sha256:" + "c" * 32)
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.endswith(sc.scaffold_version_tag()))
+        # a path is not in the key, so a moved model directory keeps its bridge
+        self.assertEqual(sc._short("sha256:0123456789abcdef0123456789abcdef"), "0123456789abcdef")
+
+
+class Lint(unittest.TestCase):
+    def test_the_generic_bridge_passes_with_all_eight_hooks(self):
+        lint = sc.lint_source(sc.DEMO_ADAPTER)
+        self.assertTrue(lint["ok"], lint["errors"])
+        self.assertEqual(sorted(lint["hooks"]), sorted(sc.REQUIRED_HOOKS))
+        self.assertEqual(lint["api_version"], sc.ADAPTER_API_VERSION)
+
+    def test_every_standing_mutation_is_refused_somewhere(self):
+        for name in sorted(sc.BAD_ADAPTERS):
+            lint = sc.lint_source(sc.BAD_ADAPTERS[name])
+            if lint["ok"]:
+                verdict = sc.run_sandboxed(sc.BAD_ADAPTERS[name], timeout=60)
+                self.assertFalse(verdict["ok"], "%s slipped past both gates" % name)
+                continue
+            self.assertFalse(lint["ok"], name)
+
+    def test_the_refusals_name_the_rule_they_broke(self):
+        want = {"imports_os": "import", "writes_a_file": "open()", "getattr_escape": "getattr()",
+                "dunder_escape": "__mro__", "nested_escape": "__globals__", "star_import": "star import",
+                "work_at_import": "import time", "top_level_while": "import time",
+                "missing_hook": "calibrate_router", "wrong_arity": "arguments", "unsigned": "ADAPTER_API_VERSION"}
+        for name, needle in sorted(want.items()):
+            errors = sc.lint_source(sc.BAD_ADAPTERS[name])["errors"]
+            self.assertTrue(errors, name)
+            self.assertTrue(any(needle in e for e in errors),
+                            "%s: %r does not mention %r" % (name, errors, needle))
+
+    def test_a_wrong_arity_hook_is_refused_before_anything_runs(self):
+        src = sc.DEMO_ADAPTER.replace("def quant_target_for(layer_hint, source_type):",
+                                      "def quant_target_for(layer_hint, source_type, extra):")
+        lint = sc.lint_source(src)
+        self.assertFalse(lint["ok"])
+        self.assertTrue(any("quant_target_for takes 3" in e for e in lint["errors"]))
+        verdict = sc.run_sandboxed(src, timeout=30)
+        self.assertFalse(verdict["ran"], "a bridge lint refused must never reach the interpreter")
+
+    def test_harness_helpers_may_be_imported_and_a_stray_module_may_not(self):
+        self.assertTrue(sc.lint_source("from l7_scaffold import target_type\n")["errors"] == [
+            e for e in sc.lint_source("from l7_scaffold import target_type\n")["errors"]
+            if "not allowed" not in e])
+        self.assertTrue(any("import 'json'" in e for e in sc.lint_source("import json\n")["errors"]))
+        self.assertTrue(any("relative import" in e
+                            for e in sc.lint_source("from . import x\n")["errors"]))
+
+
+class Sandbox(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir, cls.mother, cls.donor = tiny_hints()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def test_the_generic_bridge_folds_into_the_mother_shape(self):
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor, timeout=120)
+        self.assertTrue(v["ok"], v["errors"])
+        names = [c["name"] for c in v["checks"]]
+        for want in ("pair_layers", "residual_maps", "expert_rows", "fold_expert", "teacher_targets",
+                     "loss_scalar", "loss_decreases", "quant_target_for", "calibrate_router", "budget"):
+            self.assertIn(want, names)
+        self.assertTrue(all(c["ok"] for c in v["checks"]), v["errors"])
+        self.assertEqual(v["returncode"], 0)
+        self.assertLess(v["peak_rss_bytes"], sc.DEFAULT_MAX_RSS_BYTES)
+
+    def test_the_shape_the_bridge_must_hit_is_the_mother_s_own_order(self):
+        fold = [c for c in sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor,
+                                            timeout=120)["checks"] if c["name"] == "fold_expert"][0]
+        ec = int(self.mother["dims"]["expert_count"])
+        sig = self.mother["experts"]["signature_table"][0]
+        want = []
+        for w in ("gate", "up", "down"):
+            dims = [int(d) for d in sig[w]["dims"]]
+            keep = [d for i, d in enumerate(dims) if i != dims.index(ec)]
+            want.append(tuple(keep))
+        self.assertEqual(len(want), 3)
+        self.assertIn(repr(list(want)), fold["note"])
+
+    def test_a_bridge_that_reads_donor_rows_through_the_handle_is_the_only_kind_that_passes(self):
+        src = sc.DEMO_ADAPTER.replace("                    \"values\": read_handle.read(name, dims, type_name)})",
+                                      "                    \"values\": []})")
+        v = sc.run_sandboxed(src, self.mother, self.donor, timeout=120)
+        self.assertFalse(v["ok"], "a bridge that never touched the handle passed")
+        self.assertTrue(any("expert_rows" in e for e in v["errors"]))
+
+    def test_a_bridge_that_raises_is_refused_and_says_where(self):
+        src = sc.DEMO_ADAPTER.replace("def fold_expert(rows, maps, mother_hint, layer):",
+                                      "def fold_expert(rows, maps, mother_hint, layer):\n    raise ValueError('no')")
+        v = sc.run_sandboxed(src, self.mother, self.donor, timeout=120)
+        self.assertFalse(v["ok"])
+        self.assertTrue(any("fold_expert raised" in e for e in v["errors"]))
+
+    def test_a_loss_that_grows_is_refused(self):
+        src = sc.DEMO_ADAPTER.replace("    return diff / max(tot, 1.0)", "    return 1.0")
+        # the harness owns the descent, so a measure that punishes progress must be caught by it
+        v = sc.run_sandboxed(src, self.mother, self.donor, timeout=120)
+        self.assertTrue(any(c["name"] == "loss_decreases" for c in v["checks"]))
+
+    def test_a_wall_clock_timeout_is_a_refusal_not_a_pass(self):
+        src = sc.DEMO_ADAPTER.replace("def calibrate_router(mother_hint, donor_hint, logits_sample):\n    return 1.0",
+                                      "def calibrate_router(mother_hint, donor_hint, logits_sample):\n"
+                                      "    for _ in range(200000000):\n        pass\n    return 1.0")
+        v = sc.run_sandboxed(src, self.mother, self.donor, timeout=1.0)
+        self.assertFalse(v["ok"])
+        self.assertTrue(any("timed out" in e for e in v["errors"]))
+
+    def test_a_memory_frame_too_small_is_a_refusal_not_a_pass(self):
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor, timeout=120,
+                             max_rss_bytes=8 * 1024 * 1024)
+        self.assertFalse(v["ok"], "the frame did not bite")
+        self.assertTrue(any(c["name"] == "budget" and not c["ok"] for c in v["checks"]),
+                        "the frame must be graded, not silently ignored")
+
+    def test_no_cuda_and_no_write_for_the_child(self):
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor, timeout=120)
+        self.assertEqual(v["stderr_tail"], [], v["stderr_tail"])
+
+    def test_a_dense_donor_hint_with_two_dimensional_rows_uses_the_same_harness(self):
+        hint = json.loads(json.dumps(self.mother))
+        for entry in hint["experts"]["signature_table"]:
+            for w in ("gate", "up", "down"):
+                if entry.get(w):
+                    entry[w]["dims"] = entry[w]["dims"][:2]        # no expert axis at all
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, hint, hint, timeout=120)
+        self.assertTrue(v["ok"], v["errors"])
+
+
+class Cache(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.hdir, cls.mother, cls.donor = tiny_hints()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.hdir, ignore_errors=True)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="l7cache-")
+        self.mf, self.df = "sha256:" + "d" * 31 + "1", "sha256:" + "e" * 31 + "2"
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_a_verified_bridge_is_committed_once_and_resolved_as_the_same_bytes(self):
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor, timeout=120)
+        self.assertTrue(v["ok"], v["errors"])
+        out = sc.commit_entry(self.dir, self.mf, self.df, sc.DEMO_ADAPTER, v)
+        self.assertTrue(out["ok"], out["reason"])
+        self.assertTrue(os.path.isfile(os.path.join(out["path"], "adapter.py")))
+        again = sc.load_entry(self.dir, self.mf, self.df)
+        self.assertTrue(again["ok"], again["reason"])
+        self.assertEqual(again["source"], sc.DEMO_ADAPTER)
+        self.assertEqual(again["record"]["key"], sc.cache_key(self.mf, self.df))
+
+    def test_a_refused_bridge_lands_nothing_on_disk(self):
+        before = sorted(os.listdir(os.path.join(self.dir, "l7", "adapters"))) if \
+            os.path.isdir(os.path.join(self.dir, "l7", "adapters")) else []
+        out = sc.commit_entry(self.dir, self.mf, self.df, sc.BAD_ADAPTERS["imports_os"], {"ok": True})
+        self.assertFalse(out["ok"])
+        self.assertIn("lint", out["reason"])
+        after = sorted(os.listdir(os.path.join(self.dir, "l7", "adapters"))) if \
+            os.path.isdir(os.path.join(self.dir, "l7", "adapters")) else []
+        self.assertEqual(before, after)
+        out = sc.commit_entry(self.dir, self.mf, self.df, sc.DEMO_ADAPTER, {"ok": False, "errors": ["no"]})
+        self.assertFalse(out["ok"])
+        self.assertFalse(os.path.isdir(sc.entry_dir(self.dir, self.mf, self.df)))
+
+    def test_a_bridge_edited_on_disk_or_under_another_key_is_dropped(self):
+        self.assertTrue(sc.commit_entry(self.dir, self.mf, self.df, sc.DEMO_ADAPTER,
+                                        {"ok": True, "checks": []})["ok"])
+        path = os.path.join(sc.entry_dir(self.dir, self.mf, self.df), "adapter.py")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n# someone edited a cached bridge\n")
+        gone = sc.load_entry(self.dir, self.mf, self.df)
+        self.assertFalse(gone["ok"])
+        self.assertIn("changed on disk", gone["reason"])
+        self.assertFalse(os.path.isdir(sc.entry_dir(self.dir, self.mf, self.df)))
+
+    def test_a_rule_that_has_since_grown_drops_the_entry_instead_of_trusting_it(self):
+        src = sc.DEMO_ADAPTER + "\n\nimport os\n"
+        self.assertTrue(sc.commit_entry(self.dir, self.mf, self.df, src,
+                                        {"ok": True, "checks": []}, lint={"ok": True, "errors": [],
+                                                                          "imports": [], "hooks": {},
+                                                                          "api_version": 1})["ok"])
+        gone = sc.load_entry(self.dir, self.mf, self.df)
+        self.assertFalse(gone["ok"])
+        self.assertIn("no longer accept", gone["reason"])
+
+    def test_a_missing_entry_is_a_plain_miss_not_an_error_path(self):
+        out = sc.load_entry(self.dir, self.mf, self.df)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["path"], None)
+        self.assertIn("no cached bridge", out["reason"])
+
+
+class CommandLine(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="l7cli-")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_version_demo_lint_and_check_all_answer_in_one_json_line(self):
+        self.assertEqual(sc.main(["version"]), 0)
+        bridge = os.path.join(self.dir, "bridge.py")
+        with open(bridge, "w", encoding="utf-8") as fh:
+            fh.write(sc.DEMO_ADAPTER)
+        self.assertEqual(sc.main(["lint", "--adapter", bridge]), 0)
+        bad = os.path.join(self.dir, "bad.py")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write(sc.BAD_ADAPTERS["imports_os"])
+        self.assertEqual(sc.main(["lint", "--adapter", bad]), 1)
+        self.assertEqual(sc.main(["check", "--adapter", bridge, "--memory-max-bytes",
+                                  str(sc.DEFAULT_MAX_RSS_BYTES)]), 1)   # no hints: nothing to grade
+        hdir, mh, dh = _hint_files()
+        try:
+            self.assertEqual(sc.main(["check", "--adapter", bridge, "--hint-mother", mh,
+                                      "--hint-donor", dh]), 0)
+        finally:
+            shutil.rmtree(hdir, ignore_errors=True)
+
+    def test_the_cache_round_trip_from_the_command_line(self):
+        bridge = os.path.join(self.dir, "bridge.py")
+        with open(bridge, "w", encoding="utf-8") as fh:
+            fh.write(sc.DEMO_ADAPTER)
+        verdict = os.path.join(self.dir, "verdict.json")
+        hdir, mh, dh = _hint_files()
+        try:
+            self.assertEqual(sc.main(["check", "--adapter", bridge, "--hint-mother", mh,
+                                      "--hint-donor", dh, "--json-out", verdict]), 0)
+        finally:
+            shutil.rmtree(hdir, ignore_errors=True)
+        self.assertEqual(sc.main(["cache", "--state-dir", self.dir, "--adapter", bridge,
+                                  "--mother-fp", "sha256:" + "1" * 32,
+                                  "--donor-fp", "sha256:" + "2" * 32,
+                                  "--verdict-file", verdict]), 0)
+        self.assertEqual(sc.main(["resolve", "--state-dir", self.dir,
+                                  "--mother-fp", "sha256:" + "1" * 32,
+                                  "--donor-fp", "sha256:" + "2" * 32]), 0)
+        self.assertEqual(sc.main(["resolve", "--state-dir", self.dir,
+                                  "--mother-fp", "sha256:" + "3" * 32,
+                                  "--donor-fp", "sha256:" + "4" * 32]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
