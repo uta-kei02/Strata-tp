@@ -305,6 +305,184 @@ class LoopWithASpy(PairFixture):
         self.assertEqual(doc["protocol"]["scaffold_tag"], sc.scaffold_version_tag())
 
 
+class ServedIdentity(PairFixture):
+    """The loop against a server that answers only to its own id -- the strata shape, no model named.
+
+    run/20261226-031043 lost three asks to `model_not_found` because the request carried a hint's display
+    name. The server here refuses exactly that (404, param `model`, code `model_not_found`) and names its
+    loaded id on GET /v1/models, which is what the harness has to read instead."""
+
+    LOADED = "size-of-this-deployment"
+    OTHER = "a-row-still-loading"
+    OUTPUT_LIMIT = 262136
+
+    class Handler(BaseHTTPRequestHandler):
+        seen = []
+        gets = []
+        reply_text = ""
+        models_endpoint = True
+        status_endpoint = False
+        strict_models = True
+
+        def _reply(self, doc, code=200):
+            body = json.dumps(doc).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            ServedIdentity.Handler.gets.append(self.path)
+            if self.path in ("/v1/models", "/models"):
+                if not ServedIdentity.Handler.models_endpoint:
+                    self._reply({"error": {"message": "no such endpoint", "type": "not_found"}}, 404)
+                    return
+                rows = [{"id": ServedIdentity.LOADED, "object": "model", "owned_by": "strata",
+                         "status": {"value": "loaded"},
+                         "limit": {"context": 262144, "output": ServedIdentity.OUTPUT_LIMIT}},
+                        {"id": ServedIdentity.OTHER, "object": "model", "owned_by": "strata",
+                         "status": {"value": "loading"}}]
+                self._reply({"object": "list", "data": rows})
+                return
+            if self.path in ("/v1/status", "/status"):
+                if not ServedIdentity.Handler.status_endpoint:
+                    self._reply({"error": {"message": "no such endpoint", "type": "not_found"}}, 404)
+                    return
+                self._reply({"service": "strata", "model": ServedIdentity.LOADED, "loaded": True})
+                return
+            self._reply({"error": {"message": "no such endpoint", "type": "not_found"}}, 404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            ServedIdentity.Handler.seen.append(req)
+            if ServedIdentity.Handler.strict_models and str(req.get("model") or "") != ServedIdentity.LOADED:
+                self._reply({"error": {
+                    "message": "The model '%s' is not loaded; currently serving '%s'"
+                               % (req.get("model"), ServedIdentity.LOADED),
+                    "type": "invalid_request_error", "param": "model", "code": "model_not_found"}}, 404)
+                return
+            self._reply({
+                "id": "mock", "object": "chat.completion", "model": ServedIdentity.LOADED,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": self.reply_text}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33}})
+
+        def log_message(self, *args):
+            pass
+
+    def setUp(self):
+        PairFixture.setUp(self)
+        Handler = ServedIdentity.Handler
+        Handler.seen, Handler.gets = [], []
+        Handler.reply_text = fenced(sc.DEMO_ADAPTER)
+        Handler.models_endpoint, Handler.status_endpoint, Handler.strict_models = True, False, True
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        PairFixture.tearDown(self)
+
+    def test_a_display_name_is_replaced_by_the_id_the_endpoint_answers_to(self):
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base,
+                             model="Portrait Of Some Deployment", max_repair=2,
+                             adapter_out=os.path.join(self.tmp, "b.py"),
+                             meta_out=os.path.join(self.tmp, "meta.json"))
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        self.assertEqual(meta["ask_calls"], 1, "a wrong id burned repair rounds")
+        self.assertEqual(meta["model"], self.LOADED)
+        self.assertEqual(meta["model_source"], "discovered")
+        self.assertEqual(meta["model_requested"], "Portrait Of Some Deployment")
+        self.assertEqual([r["model"] for r in self.Handler.seen], [self.LOADED])
+        self.assertEqual(len([p for p in self.Handler.gets if p.endswith("/models")]), 1,
+                         "identity is read once, not once per attempt")
+
+    def test_an_id_the_endpoint_is_serving_stays_as_requested(self):
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base, model=self.LOADED)
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        self.assertEqual(meta["model_source"], "requested (served)")
+        self.assertEqual([r["model"] for r in self.Handler.seen], [self.LOADED])
+
+    def test_the_loaded_row_wins_when_several_are_listed(self):
+        found = sy.discover_model(self.base)
+        self.assertTrue(found["ok"])
+        self.assertEqual(found["model"], self.LOADED)
+        self.assertEqual(found["source"], "models")
+        self.assertEqual(found["output_limit"], self.OUTPUT_LIMIT)
+
+    def test_the_status_shape_answers_when_models_names_nothing(self):
+        self.Handler.models_endpoint = False
+        self.Handler.status_endpoint = True
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base, model="")
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        self.assertEqual(meta["model_source"], "discovered")
+        self.assertEqual(meta["model"], self.LOADED)
+        self.assertEqual([r["model"] for r in self.Handler.seen], [self.LOADED])
+
+    def test_an_endpoint_with_no_identity_left_the_requested_id_alone(self):
+        """A plain endpoint that names nothing and accepts anything is still asked exactly as told."""
+        self.Handler.models_endpoint, self.Handler.strict_models = False, False
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base, model="preferred-id")
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        self.assertEqual(meta["model_source"], "requested (discovery found nothing)")
+        self.assertIn("/v1/models", meta.get("discovery_error", ""))
+        self.assertEqual({r["model"] for r in self.Handler.seen}, {"preferred-id"})
+
+    def test_discovery_can_be_switched_off(self):
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base,
+                             model="Portrait Of Some Deployment", discover=False, max_repair=2)
+        self.assertFalse(meta["ok"])
+        self.assertIn("model_not_found", json.dumps(meta))
+        self.assertEqual({r["model"] for r in self.Handler.seen}, {"Portrait Of Some Deployment"})
+        self.assertEqual(meta["ask_calls"], 3, "a switched-off discovery still spends every round on the same id")
+
+    def test_the_request_leaves_the_mother_room_to_answer(self):
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base, model=self.LOADED,
+                             max_tokens=4096)
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        sent = self.Handler.seen[-1]
+        self.assertGreater(sent["reasoning_budget_tokens"], 0)
+        self.assertLess(sent["reasoning_budget_tokens"], sent["max_tokens"])
+        self.assertEqual(meta["thinking_budget_tokens"], sent["reasoning_budget_tokens"])
+
+    def test_a_named_thinking_budget_goes_through_as_it_was(self):
+        sy.ask(self.base, self.LOADED, [{"role": "user", "content": "hi"}], max_tokens=512,
+               reasoning_budget=37)
+        self.assertEqual(self.Handler.seen[-1]["reasoning_budget_tokens"], 37)
+        sy.ask(self.base, self.LOADED, [{"role": "user", "content": "hi"}], max_tokens=512, reasoning_budget=0)
+        self.assertEqual(self.Handler.seen[-1]["reasoning_budget_tokens"], 0)
+        sy.ask(self.base, self.LOADED, [{"role": "user", "content": "hi"}], max_tokens=512)
+        self.assertNotIn("reasoning_budget_tokens", self.Handler.seen[-1])
+
+    def test_max_tokens_is_clamped_to_the_room_the_endpoint_reports(self):
+        meta = sy.synthesize(self.mother, self.donor, self.state, base_url=self.base, model=self.LOADED,
+                             max_tokens=self.OUTPUT_LIMIT + 4096)
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        self.assertEqual(self.Handler.seen[-1]["max_tokens"], self.OUTPUT_LIMIT)
+        self.assertTrue(meta.get("max_tokens_clamped"))
+        self.assertEqual(meta["output_limit"], self.OUTPUT_LIMIT)
+
+    def test_a_thinking_budget_is_a_quarter_of_the_room_between_bounds(self):
+        self.assertEqual(sy.thinking_budget_for(4096), 1024)
+        self.assertEqual(sy.thinking_budget_for(256), 128)
+        self.assertEqual(sy.thinking_budget_for(1024), 256)
+        self.assertEqual(sy.thinking_budget_for(4096, 0), 0)
+        self.assertEqual(sy.thinking_budget_for(4096, 300), 300)
+
+    def test_the_identity_urls_follow_the_same_base_as_the_chat_url(self):
+        for base in ("http://h:1", "http://h:1/", "http://h:1/v1", "http://h:1/v1/chat/completions"):
+            self.assertEqual(sy.chat_url(base), "http://h:1/v1/chat/completions")
+            self.assertEqual(sy.models_url(base), "http://h:1/v1/models")
+            self.assertEqual(sy.status_url(base), "http://h:1/v1/status")
+        self.assertEqual(sy.models_url(""), "")
+        self.assertEqual(sy.status_url(""), "")
+
+
 class MockEndpoint(PairFixture):
     """A stdlib server in the OpenAI shape: the real `ask`, with nobody at home."""
 

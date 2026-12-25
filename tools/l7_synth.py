@@ -5,6 +5,7 @@
     python3 tools/l7_synth.py prompt --hint-mother M.json --hint-donor D.json [--meta-out m.json]
     python3 tools/l7_synth.py synthesize --hint-mother M.json --hint-donor D.json \
             --state-dir DIR --base-url http://127.0.0.1:8099 [--model NAME] [--max-repair 3] \
+            [--thinking-budget N] [--no-discover] \
             [--adapter-out bridge.py] [--meta-out synth.json] [--prose GUIDE]
 
 The loop is the CLIP-era one (xmoe_rw/src/xmoe_rw/adapter_synth.py:19, :453, :477, :494, :638) wearing
@@ -42,12 +43,20 @@ import l7_scaffold as scaffold  # noqa: E402
 
 #: Bumped when the request's shape changes, so a run can tell two prompts apart. Not in the cache key:
 #: a different sentence has to re-solve nothing that a verified bridge already answered.
-SYNTH_PROTOCOL_VERSION = 1
+SYNTH_PROTOCOL_VERSION = 2
 #: The CLIP-era ceiling, kept at the same number (xmoe_rw/src/xmoe_rw/adapter_synth.py:77).
 DEFAULT_MAX_REPAIR = 3
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_ASK_TIMEOUT_S = 300.0
+#: Reading the endpoint's own identity is one cheap GET; it must never become the slow part of a synthesis.
+DEFAULT_DISCOVER_TIMEOUT_S = 20.0
+#: A mother that thinks has to be left room to answer (terminal/serve/server.py: a reply that reaches
+#: max_tokens while still thinking comes back with no content at all). The budget is a fraction of
+#: max_tokens kept inside these two bounds; a request can hand the decision back with `--thinking-budget 0`.
+THINKING_BUDGET_DIVISOR = 4
+THINKING_BUDGET_MIN_TOKENS = 128
+THINKING_BUDGET_MAX_TOKENS = 1024
 #: A repair round reads the complaints, not a stack dump; the tail of a stderr is enough to fix a typo.
 MAX_FEEDBACK_CHARS = 6000
 #: A bridge that got cut mid-line parses but answers nothing, so one cheap look beats one repair round
@@ -204,14 +213,117 @@ def chat_url(base_url):
     return base + "/v1/chat/completions"
 
 
+def status_url(base_url):
+    """The older shape of the same question: GET /v1/status, which names the loaded model."""
+    models = models_url(base_url)
+    return models[: -len("/models")] + "/status" if models else ""
+
+
+def models_url(base_url):
+    """Where the endpoint keeps its own identity: GET /v1/models."""
+    base = str(base_url or "").rstrip("/")
+    if not base:
+        return ""
+    for cut in ("/chat/completions", "/completions"):
+        if base.endswith(cut):
+            base = base[: -len(cut)]
+            break
+    if base.endswith("/v1"):
+        return base + "/models"
+    return base + "/v1/models"
+
+
+def _http_json(url, timeout=DEFAULT_DISCOVER_TIMEOUT_S, api_key=""):
+    """One GET that answers json, or None. A discovery request never raises and never decides an answer."""
+    if not url:
+        return None
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Accept", "application/json")
+    key = api_key or os.environ.get("FNX_L7_API_KEY") or os.environ.get("STRATA_API_KEY") or ""
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as done:
+            if int(getattr(done, "status", 200) or 200) != 200:
+                return None
+            body = done.read().decode("utf-8", "replace")
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+        return None
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def discover_model(base_url, timeout=DEFAULT_DISCOVER_TIMEOUT_S, api_key=""):
+    """Ask the endpoint which model it answers to, and how much room one answer gets there.
+
+    Nothing in this file names a model: a deployment answers to whatever id it was started with, and a
+    strata server turns away an id it is not running (`check_model` -> `model_not_found`, param `model`),
+    so the routing key has to come back from the server. A hint's display name is a label for a human;
+    sending it as the `model` field is what made three asks cost nothing and answer nothing."""
+    found = {"ok": False, "model": "", "ids": [], "output_limit": 0, "source": "", "error": ""}
+    if not str(base_url or ""):
+        found["error"] = "no base url was given"
+        return found
+    doc = _http_json(models_url(base_url), timeout, api_key)
+    rows = doc.get("data") if isinstance(doc, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip():
+                found["ids"].append(row["id"].strip())
+        chosen = None
+        for row in rows:
+            status = row.get("status") if isinstance(row, dict) else None
+            value = status.get("value") if isinstance(status, dict) else status
+            if str(value or "").lower() == "loaded":
+                chosen = row
+                break
+        for row in rows:
+            if chosen is None and isinstance(row, dict) and isinstance(row.get("id"), str):
+                chosen = row
+                break
+        if isinstance(chosen, dict):
+            limit = chosen.get("limit")
+            for key in ("output", "max_tokens"):
+                if isinstance(limit, dict) and isinstance(limit.get(key), int) and int(limit[key]) > 0:
+                    found["output_limit"] = int(limit[key])
+                    break
+            if isinstance(chosen.get("id"), str) and chosen["id"].strip():
+                found["model"] = chosen["id"].strip()
+                found["source"] = "models"
+    if not found["model"]:
+        older = _http_json(status_url(base_url), timeout, api_key)
+        if isinstance(older, dict) and isinstance(older.get("model"), str) and older["model"].strip():
+            found["model"] = older["model"].strip()
+            found["ids"] = found["ids"] or [found["model"]]
+            found["source"] = "status"
+    found["ok"] = bool(found["model"])
+    if not found["ok"]:
+        found["error"] = "%s named no loaded model" % models_url(base_url)
+    return found
+
+
+def thinking_budget_for(max_tokens, thinking_budget=-1):
+    """The tokens a thinking mother may spend before it has to answer, or 0 to leave the choice to it."""
+    asked = int(thinking_budget)
+    if asked >= 0:
+        return asked
+    room = int(max_tokens) // max(1, THINKING_BUDGET_DIVISOR)
+    return max(THINKING_BUDGET_MIN_TOKENS, min(THINKING_BUDGET_MAX_TOKENS, room))
+
+
 def ask(base_url, model, messages, timeout=DEFAULT_ASK_TIMEOUT_S, api_key="", max_tokens=DEFAULT_MAX_TOKENS,
-        temperature=DEFAULT_TEMPERATURE):
+        temperature=DEFAULT_TEMPERATURE, reasoning_budget=None):
     """One /v1/chat/completions call, stdlib only, and every failure answered as a refusal instead of a stack."""
     url = chat_url(base_url)
     if not url:
         return {"ok": False, "text": "", "usage": {}, "error": "no base url was given"}
     payload = {"model": model or "default", "messages": messages, "temperature": float(temperature),
                "max_tokens": int(max_tokens), "stream": False}
+    if isinstance(reasoning_budget, int) and not isinstance(reasoning_budget, bool):
+        payload["reasoning_budget_tokens"] = int(reasoning_budget)
     raw = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=raw, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -294,7 +406,8 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
                prose=None, api_key="", ask_timeout=DEFAULT_ASK_TIMEOUT_S, max_tokens=DEFAULT_MAX_TOKENS,
                temperature=DEFAULT_TEMPERATURE, timeout=scaffold.DEFAULT_VERIFY_TIMEOUT_S,
                max_rss_bytes=scaffold.DEFAULT_MAX_RSS_BYTES, cgroup_dir=None, require_cgroup=False,
-               adapter_out="", meta_out="", mother_fp="", donor_fp="", allow_cached=True, ask_fn=None):
+               adapter_out="", meta_out="", mother_fp="", donor_fp="", allow_cached=True, ask_fn=None,
+               thinking_budget=-1, discover=True):
     """The loop: cache, then at most 1 + max_repair rounds, then nothing at all.
 
     `ask_fn` is the seam the tests drive -- a callable(messages) -> the same shape `ask` returns -- so a
@@ -304,7 +417,9 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
     meta = {"ok": False, "stage": "", "refused_stage": "", "cache_hit": False, "attempts": 0,
             "max_repair": int(max_repair),
             "protocol": version_block(), "mother_fingerprint": mother_fp, "donor_fingerprint": donor_fp,
-            "base_url": base_url, "model": model, "attempt_log": [], "ask_calls": 0,
+            "base_url": base_url, "model": model, "model_requested": model, "model_source": "requested",
+            "model_ids": [], "output_limit": 0, "thinking_budget_tokens": 0, "max_tokens": int(max_tokens),
+            "attempt_log": [], "ask_calls": 0,
             "prompt_bytes": 0, "reply_bytes_total": 0, "tokens": {"prompt": 0, "completion": 0, "total": 0},
             "elapsed_synth_sec": 0.0, "elapsed_verify_sec": 0.0, "path": None, "source_sha256": None,
             "checks": [], "errors": [], "wrote": []}
@@ -334,13 +449,38 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
                 _write_meta(meta_out, meta)
             return meta
 
+    # Which id to route to, and how much thinking to allow, are read from the endpoint itself: neither is
+    # a property of the pair, and a wrong id costs an ask without ever reaching the mother's inference.
+    asked_model, budget = str(model or "").strip(), thinking_budget_for(max_tokens, thinking_budget)
+    meta["thinking_budget_tokens"] = int(budget)
+    meta["max_tokens"] = int(max_tokens)
+    if not ask_fn and discover:
+        found = discover_model(base_url, timeout=min(float(ask_timeout), DEFAULT_DISCOVER_TIMEOUT_S),
+                               api_key=api_key)
+        meta["model_ids"] = list(found["ids"])[:8]
+        meta["output_limit"] = int(found["output_limit"])
+        if found["ok"]:
+            served = {str(i).strip().lower() for i in found["ids"]}
+            if asked_model and asked_model.lower() in served:
+                meta["model_source"] = "requested (served)"
+            else:
+                asked_model, meta["model_source"] = found["model"], "discovered"
+            if found["output_limit"] and int(max_tokens) > found["output_limit"]:
+                max_tokens = found["output_limit"]
+                meta["max_tokens"] = int(max_tokens)
+                meta["max_tokens_clamped"] = True
+        else:
+            meta["model_source"] = "requested (discovery found nothing)"
+            meta["discovery_error"] = found["error"]
+        meta["model"] = asked_model
+
     feedback, source, graded = [], "", None
     for round_index in range(0, int(max_repair) + 1):
         messages = build_messages(hint_mother, hint_donor, prose, feedback, round_index)
         meta["prompt_bytes"] = len(json.dumps(messages).encode("utf-8"))
         reply = (ask_fn(messages) if ask_fn else
-                 ask(base_url, model, messages, timeout=ask_timeout, api_key=api_key, max_tokens=max_tokens,
-                     temperature=temperature))
+                 ask(base_url, asked_model, messages, timeout=ask_timeout, api_key=api_key, max_tokens=max_tokens,
+                     temperature=temperature, reasoning_budget=int(budget)))
         meta["ask_calls"] += 1
         usage = reply.get("usage") or {}
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -456,12 +596,18 @@ def main(argv=None):
     s.add_argument("--state-dir", required=True, help="where the verified bridges live (scaffold cache)")
     s.add_argument("--base-url", default=os.environ.get("FNX_L7_LLM_BASE_URL", ""),
                    help="the endpoint to ask (a stage mother by default; design 12 point 3)")
-    s.add_argument("--model", default=os.environ.get("FNX_L7_LLM_MODEL", ""), help="the model field to send")
+    s.add_argument("--model", default=os.environ.get("FNX_L7_LLM_MODEL", ""),
+                   help="a preferred model field; the endpoint's own id wins when this one is not served")
     s.add_argument("--api-key", default="", help="bearer token; FNX_L7_API_KEY / STRATA_API_KEY also work")
     s.add_argument("--max-repair", type=int, default=int(os.environ.get("FNX_L7_MAX_REPAIR", DEFAULT_MAX_REPAIR)))
     s.add_argument("--prose", help="replace the reading guide (never part of a cache key)")
     s.add_argument("--ask-timeout", type=float, default=DEFAULT_ASK_TIMEOUT_S)
     s.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    s.add_argument("--thinking-budget", type=int, default=int(os.environ.get("FNX_L7_THINKING_BUDGET", "-1")),
+                   help="tokens the mother may think before answering (-1: a quarter of --max-tokens, "
+                        "0: leave it to the server)")
+    s.add_argument("--no-discover", action="store_true",
+                   help="send --model as given instead of reading the served id from /v1/models")
     s.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     s.add_argument("--timeout", type=float, default=scaffold.DEFAULT_VERIFY_TIMEOUT_S)
     s.add_argument("--memory-max-bytes", type=int, default=scaffold.DEFAULT_MAX_RSS_BYTES)
@@ -514,7 +660,8 @@ def main(argv=None):
                       prose=prose, api_key=a.api_key, ask_timeout=a.ask_timeout, max_tokens=a.max_tokens,
                       temperature=a.temperature, timeout=a.timeout, max_rss_bytes=a.memory_max_bytes,
                       cgroup_dir=a.cgroup, require_cgroup=a.require_cgroup, adapter_out=a.adapter_out,
-                      meta_out=a.meta_out, allow_cached=not a.no_cache)
+                      meta_out=a.meta_out, allow_cached=not a.no_cache, thinking_budget=a.thinking_budget,
+                      discover=not a.no_discover)
     print(json.dumps(dict((k, v) for k, v in meta.items()
                           if k not in ("attempt_log", "checks")), sort_keys=True))
     return 0 if meta["ok"] else 1
