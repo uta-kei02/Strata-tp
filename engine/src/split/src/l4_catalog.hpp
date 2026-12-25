@@ -687,10 +687,19 @@ inline bool l6_armed() {
     return v != 0 && armed();
 }
 
+// Step 6b's way into the same machinery, and the same story a third time: an idle-window crystallization appends a
+// quantized asset to a ledger from behind the engine, so a run with FNX_L6_IDLE_QUANT open and
+// FNX_L4_CATALOG_RELOAD shut still turns the table over when that bank lands. Off -- the default -- one static and a
+// test against zero, and the slot stays empty exactly as it was.
+inline bool l6idle_armed() {
+    static const int v = word_on(std::getenv("FNX_L6_IDLE_QUANT")) ? 1 : 0;
+    return v != 0 && armed();
+}
+
 // The one question the reader asks: may a generation be in front of me at all. The reload door, the staging door or
 // the direct-read door opens it; nothing else does, and with none of them the answer is one static and a test
 // against zero.
-inline bool generations_armed() { return reload_armed() || stage_armed() || l6_armed(); }
+inline bool generations_armed() { return reload_armed() || stage_armed() || l6_armed() || l6idle_armed(); }
 
 // One generation of the seat table. `owns` says whether this generation has to delete the Ledger behind it, which is
 // false for generation 0: that table is engine.cu's own function-local object, alive for the life of the process,

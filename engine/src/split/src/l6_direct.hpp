@@ -1530,37 +1530,32 @@ inline void say(const char* what, bool ok, const std::string& detail, const std:
     std::fflush(stderr);
 }
 
-// ------------------------------------------------------------------ what the boot does
-// Read the header of every GGUF the ledgers name, turn it into experts and virtual banks, and open the seat pool.
-// That is the whole cost, it happens once, and it is behind both doors: a run without FNX_L6_DIRECT never gets here,
-// so the headers it reads stay at zero and the word `l6direct` never appears in its log.
+// ------------------------------------------------------------------ the walk that builds the tables
+// Read the header of every GGUF the ledgers name, turn it into experts and virtual banks, and remember where each
+// asset lives. Header bytes only -- no tensor body, no thread -- and the walk is idempotent, so the second caller
+// gets the tables the first one built instead of reading the same headers again.
 //
-// A GGUF whose header this build cannot turn into experts is counted and skipped, not fatal: the engine reads that
-// model the way it always has, and the line says which model and why.
-inline void boot_report() {
-    if (!direct_armed()) return;
+// Step 6b's boot asks for exactly this walk (src/l6_idle.hpp:830): 6a and 6b are two doors onto one table, and a run
+// that opens both must not pay for the headers twice. It returns -1 when the catalog is not open in this process,
+// otherwise the number of tables built; `refused` counts the GGUFs this build cannot turn into experts, which are
+// counted and skipped rather than fatal -- the engine reads such a model the way it always has.
+inline int build_tables(int& refused, std::string& last_why) {
+    refused = 0;
+    last_why.clear();
     Book& B = book_state();
     {
         std::lock_guard<std::mutex> g(B.mu);
-        if (B.booted) return;
+        if (B.booted) return (int) B.tables.size();
     }
-    const long long t0 = now_ms();
-    std::string perr;
-    if (!pool_open(perr)) say("boot", false, "the seat pool", perr, 0, 0, 0);
-
     l4cat::Guard tab;
     tab.take(l4bank::pointed_ledger());
     const l4cat::Ledger* L = tab.get();
     if (!L || !L->opened()) {
         std::lock_guard<std::mutex> g(B.mu);
         B.booted = true;
-        B.booted_ms = now_ms() - t0;
-        say("boot", false, "no seat table to walk", "the catalog is not open in this process", now_ms() - t0, 0, 0);
-        return;
+        return -1;
     }
-
-    int built = 0, refused = 0;
-    std::string last_why;
+    int built = 0;
     for (std::size_t k = 0; k < L->catalog().size(); ++k) {
         const tier::Entry* en = L->catalog().at(k);
         if (!en) continue;
@@ -1598,11 +1593,40 @@ inline void boot_report() {
     {
         std::lock_guard<std::mutex> g(B.mu);
         B.booted = true;
-        B.booted_ms = now_ms() - t0;
         B.shape_refused = refused;
         B.last_why = last_why;
     }
     c().tables.fetch_add(built, std::memory_order_relaxed);
+    return built;
+}
+
+// ------------------------------------------------------------------ what the boot does
+// The walk above, plus the seat pool. That is the whole cost, it happens once, and it is behind both doors: a run
+// without FNX_L6_DIRECT never gets here, so the headers it reads stay at zero and the word `l6direct` never appears
+// in its log.
+inline void boot_report() {
+    if (!direct_armed()) return;
+    Book& B = book_state();
+    {
+        std::lock_guard<std::mutex> g(B.mu);
+        if (B.booted) return;
+    }
+    const long long t0 = now_ms();
+    std::string perr;
+    if (!pool_open(perr)) say("boot", false, "the seat pool", perr, 0, 0, 0);
+    int refused = 0;
+    std::string last_why;
+    const int built = build_tables(refused, last_why);
+    if (built < 0) {
+        std::lock_guard<std::mutex> g(B.mu);
+        B.booted_ms = now_ms() - t0;
+        say("boot", false, "no seat table to walk", "the catalog is not open in this process", now_ms() - t0, 0, 0);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> g(B.mu);
+        B.booted_ms = now_ms() - t0;
+    }
     say("boot", built > 0 || refused == 0,
         "tables " + std::to_string(built) + " of " + std::to_string(built + refused) + " GGUF asset(s)",
         last_why, now_ms() - t0, current_gen(), current_gen());

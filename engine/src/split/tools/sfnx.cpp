@@ -48,6 +48,7 @@
 #include "../src/l4_reload.hpp"
 #include "../src/l4_stage.hpp"
 #include "../src/l6_direct.hpp"
+#include "../src/l6_idle.hpp"
 #include "../src/l2_bank_class.hpp"
 #include "../src/l2_banks.hpp"
 #include "../src/l2_offload.hpp"
@@ -1350,6 +1351,9 @@ struct Server {
                     // starts no thread of its own and a request that lands still wins the boundary. Off, the call
                     // answers on the door test and does nothing at all.
                     if (fnx::l6direct::direct_armed()) fnx::l6direct::pump();
+                    // Step 6b's idle tick: the crystallization encodes in the same window, so 6b grows no thread of
+                    // its own either. Off, the call answers on the door test and does nothing at all.
+                    if (fnx::l6idle::idle_armed()) fnx::l6idle::pump();
                 }
                 continue;
             }
@@ -1675,6 +1679,15 @@ int main(int argc, char** argv) {
         if (fnx::l6direct::direct_armed()) {
             fnx::l6direct::bind_republish(&l6_republish);
             fnx::l6direct::boot_report();
+        }
+        // Step 6b: the experts that quantize while nothing is answering tokens (src/l6_idle.hpp). Armed, it reuses
+        // the hook Step 6a just handed over -- both doors land banks through the same one function pointer, and
+        // binding it twice is the same value -- and counts the work already inside a bank once here. Off, which is
+        // every run that has ever booted, the two lines are a call that returns on the first test: no job book, no
+        // drive byte, no word in the log.
+        if (fnx::l6idle::idle_armed()) {
+            fnx::l6direct::bind_republish(&l6_republish);
+            fnx::l6idle::boot_report();
         }
         // "tap" tells the front end this build takes tap=<dir> / taplayer= / cold= on the request line; an older one
         // answers ERR, so the word is what keeps a tap from ever costing a chat reply.
