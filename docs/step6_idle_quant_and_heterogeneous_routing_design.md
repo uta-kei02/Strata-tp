@@ -699,6 +699,9 @@ reads N bank M MiB, drains D src call(s) DB MiB, gated G (GM ms paused), republi
 - docs: `tools/check --only docs` 7 pass・`tools/check_links.py --anchors` 切れ 0
   （`logs/tmp/s6b_docs_check.txt`・`logs/tmp/s6b_links.txt`）。Python: 10 suites / 320 tests / fail 0
   （`logs/tmp/s6b_py_all.log`）。
+- 実機 Gate C で検証ツール `bank_split` の座席比較に欠けを見つけたため（§11.8）、`bank_split_test` へ絶対行の
+  回帰 case を 2 つ足して Gate A をまるごと再走した。再走値は §11.8 の 7 項（`logs/tmp/s6bl_gateA_cpp.txt` /
+  `logs/tmp/s6bl_gateA_asan.txt` / `logs/tmp/s6bl_gateA_tsan.txt` / `logs/tmp/s6bl_gateA_py.txt`）。
 
 ### 11.5 Gate B（`build_sm75` 増分・`cuobjdump`）
 
@@ -713,11 +716,15 @@ reads N bank M MiB, drains D src call(s) DB MiB, gated G (GM ms paused), republi
 - ELF: `sm_75 34 / sm_120 35 / sm_120a 1`（不変）。新規カーネル 0（6b も CPU 側だけ）。
 - 新ビルド `build_sm75/src/split/strata-split-2` = **`9107d9242b862859f0f20a67c93019dd`**。
   出荷 `engine/strata-split-2-sm75` = `443db65350dbde071a851c9350f419be` のまま（差し替えていない）。
+- `bank_split.hpp` を直したあとも `build_sm75` を再走して同じ答えであることを確認した（`logs/tmp/s6bl_gateB.txt`:
+  `cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行・3,542 シンボル不変・ELF `sm_75 34 / sm_120 35 /
+  sm_120a 1`・stage md5 `9107d9242b862859f0f20a67c93019dd` のまま）。`bank_split.hpp` を include するのは
+  `tools/bank_split_main.cpp` と 3 テストだけで、engine の実行系には入らない。
 
 ### 11.6 ランナー同期（`--step6b` / `--step6b-only`）と mock
 
 - `logs/tmp/gatec_step1/run_gatec_step1.sh`
-  - Run 17a / 17b を `:6032-6211` に追加（`s6b_assets` → `s6b_ledger_knobs` → `s6b_ledger_verify` →
+  - Run 17a / 17b を `:6032-6232` に追加（`s6b_assets` → `s6b_ledger_knobs` → `s6b_ledger_verify` →
     34. Run 17a → 35. Run 17b → `s6b_restore`）。`--step6b-only` は
     `0. 前提 → 1b → 17 → 1. 8010 → s6b_assets → Run 17a → Run 17b → 終端処理` だけ回す（`--step6b` は
     Run 1〜17b のフル累積のまま）。
@@ -734,7 +741,7 @@ reads N bank M MiB, drains D src call(s) DB MiB, gated G (GM ms paused), republi
     `443db65350dbde071a851c9350f419be` のまま / stage symlink は常に最新ビルドなので 4a〜6a 側の期待値も同値へ更新、
     `:425-439`）。
   - `s6a_read_verdict` の PASS 文言は **表示引数が 1 個不足**していた（`%s` 9 個に引数 8 個）ので `"$rb"` を
-    6 番目へ入れて直した（`run_gatec_step1.sh:2714`）。判定の向きは元のまま。
+    6 番目へ入れて直した（`run_gatec_step1.sh:2749-2750`）。判定の向きは元のまま。
   - `CUDA_VISIBLE_DEVICES=""` の dry-run（`logs/tmp/s6b_dryrun2.txt`）:
 
     | mode | 結果 |
@@ -751,7 +758,10 @@ reads N bank M MiB, drains D src call(s) DB MiB, gated G (GM ms paused), republi
   `s6b_run17_selfcontained` / `s6b_knob_defaults_match_engine` / `s6b_boot_preflight`）。
   5 検査は 5 種の変異でそれぞれ FAIL へ転じ、fixture 側の regex を修正前の旧形（コロン要求）へ戻す 3 種も
   実印字ログで FAIL になる = **8/8 caught**（`logs/tmp/s6b_mock_mutation_out.txt`）。
-- 実機確認（**未実行**。`Xid 0`・8010 復旧・`s6b_restore` の枚数復元まで見て終わる）:
+  - 実機の `s6b_ledger_after` rc=6 を受けて検査を 3 つ足し直した（§11.8 の 5 項）。足したあとは判定向き
+    **509 件**すべて一致・rc 0・実呼び 139 関数・`set -u` 未定義 0 件（`logs/tmp/s6bl_mock_run7.txt`）。
+- 実機確認は **実行済み**（`--step6b-only` / `run/20261225-102528`、`PASS 44 / WARN 3 / FAIL 1`・`Xid 0`・
+  8010 復旧）。FAIL 1 件（`s6b_ledger_after` rc=6）の一次原因と根治、表示ずれ 2 点の切り分けは §11.8:
 
   ```bash
   bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6b-only
@@ -766,3 +776,138 @@ reads N bank M MiB, drains D src call(s) DB MiB, gated G (GM ms paused), republi
   `build_tables()` 呼び 0・drive byte 0 で、`l6idle` という語はログに出ない。
 - `l4_catalog.hpp:702` に足した門は未指定時 static `false`。`/v1/l2/status` のキー集合、Step 5a / 5b / 5c / 6a の
   1 行ログの列位置は 6b で 1 つも変えていない。
+
+### 11.8 Step 6b 実機 Gate C（`--step6b-only` / `run/20261225-102528`）と `s6b_ledger_after` rc=6
+
+結論を先に書くと、**結晶化・台帳更新・無停止の世代切替は実機で通っている**。FAIL 1 件は検証ツール
+`bank_split`（host tool）が行番号の座標系を違えていた誤検出で、engine の実行系は無罪だった。
+
+実機 Run: **PASS 44 / WARN 3 / FAIL 1**（`logs/tmp/gatec_step1/run/20261225-102528`、`Xid` 0 件
+（`run/20261225-102528/xid.txt`）・8010 は `prod_restore.log` のとおり復旧・出荷 MD5 不変）。FAIL は
+`s6b_ledger_after`（rc=6）だけ。**WARN 3 件の名前は確定できない**（`logs/tmp/gatec_step1/summary.txt` は
+regenerable で、この Run の後に走らせた dry-run が上書きしている。run dir へ per-check の 1 行を残していない）
+= 要確認。
+
+1. **結晶化が実機で進んでいた証拠（`run/20261225-102528/s6bon/strata-tp.log` の原文）**
+
+   - boot: `fnx: l6idle: boot: ok=1 tables 1 of 1 GGUF asset(s): 378 virtual bank(s), 512 of 24576 row(s)
+     already inside a bank, target mother, chunk 16 MiB, gate ceiling 20000 ms in 33 ms: gen 0 -> 0`
+   - 停止時点の最後の 1 行: `... crystallized bank 4 of ${ZB128_NVME}/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf:
+     126 MiB read / 126 MiB of rows / 61 row(s) -> l6idle-4.bank128; rows 244+61 in 1837 ms: gen 4 -> 5; totals
+     jobs 5 (claimed 5, landed 5, refused 0, skipped 0, abandoned 0, parked 0), rows 0 quant / 305 pass / 0
+     refused, bytes 632 MiB in -> 632 MiB out, reads 5 bank 632 MiB, drains 915 src call(s) 632 MiB, gated 0
+     (0 ms paused), republish 5`
+   - reload: `fnx: l4cat: l6idle: ok=1 gen 4 -> 5 in 3 ms: 1 ledger(s) and 17 asset(s) read, 817 of 24576 row(s)
+     answer from a cut bank (817 at their recorded size), 1 original(s) carry the rest`
+   - `gated 0 (0 ms paused)` = この Run は常に quiet 窓で回った（hot 窓での中断は実機で見ていない）。
+   - **`rows 0 quant / 305 pass` は正直に置いておく**: 源が母艦 GGUF（GSQ 層別）そのものなので、この Run の結晶は
+     gather + pack + seal + 台帳 + republish が仕事で、量子化の**演算は pass-through**（`l4_stage` 側の 128 MiB 読み
+     ・CRC・fsync・rename・世代切替までが実機で通った）。演算側は CPU 単体の `graded_type_passes_through` と
+     encode 系 case がみる（§11.4）。
+   - `s6b_restore` は PASS（`l6idle-*` 接頭辞の生成物だけを消して boot 前枚数へ復元）。
+
+2. **`s6b_ledger_after` rc=6 の原文と発生元（一次）**
+
+   - `run/20261225-102528/s6b_ledger_after.log`（1 行）:
+     `fnx bank_split: the ledger does not answer: gatec-l47 seats row 0 in two banks at once: one expert, two seats, and a lease that cannot say which one it filled`
+     rc=6 を返したのは `engine/src/split/tools/bank_split_main.cpp:286`。
+   - 読み手は `engine/src/split/src/bank_split.hpp::verify_ledger()`。修正前は棚（shelf）へ **`.idx` の `row_id` を
+     そのまま**積んでいた（重複検査は `bank_split.hpp:708-711`）。契約は
+     `絶対行 = 台帳 line の row_base + .idx の row_id`（`engine/src/split/src/tier_catalog.hpp:271-277`、engine 側の
+     読み手は `engine/src/split/src/l4_catalog.hpp:20`・`:470`・`:505` で絶対行）。
+   - 実測値（`logs/tmp/gatec_step1/l4/*.idx` と `run/20261225-102528/s6b_idle.manifest`）:
+     - cut 11 枚の `.idx` は plan 内の刻みで、`gatec-l47-0000` = 0..49、…、`gatec-l47-0010` = 500..511。11 行の
+       `row_base` はすべて **24064** → 絶対行 24064..24575。boot 前の preflight verify は同じ CLI で
+       `the anchors answer 512 absolute rows over 11 bank line(s), from row 24064 to row 24575`（PASS）。
+     - 結晶 5 枚の台帳 line は `row_base` 欄が**無し**（= 0）で、`.idx` は自分の 0 から番号を書く。engine は 5 枚を
+       別々の行として立てており、その合計が reload 行の `817`（= 512 + 61 × 5）に出ている
+       （= engine は絶対行で解決していることの一次証拠）。
+     - raw 比較では cut の 0..49 と結晶の 0..60 が重なるので「row 0 を 2 枚が占める」= **検証ツールの誤検出**。
+       同じ台帳を engine が読んで 817 行が答えているので、実行的な欠陥ではない。
+   - 同じツールの `anchors` 報告（`engine/src/split/tools/bank_split_main.cpp:385`）は最初から絶対行で、1 本の
+     ツールのなかで 2 つの読み手が違う座標系を使っていた。
+
+3. **C++ 修正（1 箇所・host tool のみ）**
+
+   - `engine/src/split/src/bank_split.hpp:700-703` で `const long long anchor = a.row_base + idx.rows[r].row_id;`
+     を棚へ積むよう直した。delta meta 行の skip 判定（`:693-699`）は `.idx` 側の raw 値のまま（差分バンクの basis 行は
+     model の行ではなく、engine も棚で別扱いしているため・`l4_catalog.hpp:420-423`）。
+   - 回帰 case を `engine/src/split/tools/bank_split_test.cpp` の mix ブロックに 2 つ追加: (c) `row_base` の違う
+     別 leaf 2 枚は PASS、(d) 同じ絶対行を指す 2 枚は FAIL（`seats row`）。
+   - 変異（`row_base` を外す）で `pool-full-7b seats row 0 in two banks at once` = 実機と同一の文が出ることを
+     確認して復元（caught）。
+   - **`build_sm75` の stage binary は不変**（`9107d9242b862859f0f20a67c93019dd`・§11.5 の再走）。ランナーの
+     `STAGE_MD5`（`run_gatec_step1.sh:425-439`）はそのままでよい。
+   - 検証 CLI だけ再ビルド: `logs/tmp/gatec_step1/bank_split` = `04a2377abe559c2d0dd8042c4da70ca9` →
+     **`bae5921f52bc1ec0ac1996f27fcdd5a1`**（修正前は `logs/tmp/gatec_step1/bank_split.bak_pres6ledgefix` に保存）。
+     既存資産 `logs/tmp/gatec_step1/plans/l4a/l4a_anchored.manifest` / `l4a_clean.manifest` の verify は修正前と
+     同じ答え（11 枚・512 絶対行・24064..24575）で、すでに通っていた検査は壊れていない。
+   - 正直メモ: 修正後 CLI を `run/20261225-102528` の結晶後台帳そのものへ当ててはいない（Run 末の `s6b_restore`
+     が `l6idle-*` を消したあと）。同じ形は mock の fixture（下の 5 項）で押さえ、実機では次回の再 Run で
+     `s6b_ledger_after` として通る。
+
+4. **ランナー側の 2 点（`logs/tmp/gatec_step1/run_gatec_step1.sh`）**
+
+   - **boot 行の「ヘッダ読解拒否 1 個」**: `s6b_boot_verdict`（`:2911-2926`）が「`tables N of M GGUF asset(s)`」の
+     **M**（= walk した GGUF 資産の総数。engine の印字は `engine/src/split/src/l6_idle.hpp:927` で
+     `built` / `built + refused`）を拒否件数として渡していた。1 資産から 1 表が解けた clean な `tables 1 of 1`
+     で「拒否 1 個」になる。Run 側は `N` と `M` を分けて読み、拒否は **M − N**（`:6140-6144`）。判定関数は
+     `OK TABLES ASSETS REFUSED BANKS MS TGT CHUNK CEIL` の 9 引数へ増やし、PASS 条件に「拒否 0 件」と
+     「資産数 ≥ 表数」の実照合を入れた。
+   - **2 枚 / 3 枚のズレと rc=6 の手伝い**: quantize totals・実文件枚数・台帳 md5・`bank_split verify` を engine の
+     起動中に読んでいた。idle tick は起動中も 1 枚ずつ進めるので、別々の瞬間の値を突き合わせて
+     「quantize 判定 2 枚（`gen 1 -> 2`）／実文件 3 枚／verify は書き換わり途中の 1 枚」になっていた。
+     **`stop_run`（`:6176`）のあと・`l6idle-*` 削除（`:6225`）の前**の静止スナップショットへ移した
+     （quantize 判定 `:6192`・枚数と台帳 md5 `:6201-6204`・verify `:6206-6210`）。greedy の答え・
+     `/v1/l2/status`・`banks_active`・VmSwap は engine でしか採れないので起動中に残したままだ。
+
+5. **mock 追加（`logs/tmp/gatec_step1/mock/mock_check.sh`）**
+
+   - `s6b_static_snapshot`: quantize 判定・実文件枚数・台帳 md5・verify が `stop_run` より後かつ `l6idle-*` 削除より
+     前であることを行順で固定（動いている最中に読む形を static で FAIL にする）。
+   - `s6b_static_boot_parse`: Run 側が `tables N` と `of M` を別の sed で読み、拒否件数を **M − N** で決めること、
+     `s6b_boot_verdict` の 4 番目引数へその値を渡していることを静的に確認。
+   - boot の fixture 3 種（`tables 1 of 1` で拒否 0 件 → PASS／拒否 1 件 → FAIL／資産数 < 表数 → FAIL）と、
+     **実機の boot 行を 1 行そのまま**食わせて「`GGUF 資産 1 件`・`読解拒否 0 件`」になることの検査
+     （`378 virtual bank(s) ... in 33 ms` の写し）。
+   - `s6bl_ledger_fixture` / `s6bl_ledger_anchors_apart` / `s6bl_ledger_anchors_collide`: 実 asset
+     `logs/tmp/gatec_step1/l4/gatec-l47-0000.bank128(+.idx)` を別 leaf 2 枚へコピーし、`row_base` を離した台帳
+     （24064 / 0）は PASS（`the anchors answer 100 absolute rows over 2 bank line(s), from row 0 to row 24113`）、
+     同じ絶対行へ置いた台帳は FAIL（`seats row 24064 in two banks at once`）。
+
+6. **変異 8 種 8 caught**（`logs/tmp/s6bl_mock_mutation.sh`）
+
+   | 変異 | 落ちた検査 |
+   | --- | --- |
+   | `rec s6b_new_files` を `stop_run` より前へ | `s6b_static_snapshot` |
+   | 結晶後の `bank_split verify` を消す | `s6b_static_snapshot` |
+   | verify より前に `l6idle-*` を消す | `s6b_static_snapshot` |
+   | 拒否件数を `M - N` でなく M そのものにする | `s6b_static_boot_parse` |
+   | 判定関数へ 4 番目に拒否でなく資産総数を渡す | `s6b_static_boot_parse` |
+   | `s6b_boot_verdict` の「拒否 0 件」照合を外す | fixture `s6b_boot_asset_refused` が PASS 化（mock FAIL） |
+   | `bank_split` を修正前バイナリへ差し替える | `s6bl_ledger_anchors_apart` が FAIL（mock rc=1） |
+   | `bank_split.hpp` を修正前へ戻して `bank_split_test` を再ビルド | `bank_split_test: FAILED (1 failures)` |
+
+   （CLI とヘッダは復元済み: md5 `bae5921f52bc1ec0ac1996f27fcdd5a1` / `ff8e80b3f77a5b85fef51e7dbf3ca1b4`）
+
+7. **Gate A / Gate B 再走（`bank_split.hpp` 修正後・GPU 非接触）**
+
+   - C++ 全テスト 49 本: pass 48 / fail 1（`card_check_test` のみ GPU 要りの既知 fail）・`build_diag_total=0`
+     （`logs/tmp/s6bl_gateA_cpp.txt`）。`bank_split_test: ok (0 failures)` / `l6_idle_test` 10 case /
+     `l6_direct_test` 14 case / `l5_stage_test` 17 case。
+   - ASan + UBSan: `bank_split_test` と `l6_idle_test` で **error 0 行**・実行 rc 0（`logs/tmp/s6bl_gateA_asan.txt`）。
+   - TSan: **warning 0 行**・実行 rc 0（`logs/tmp/s6bl_gateA_tsan.txt`）。
+   - Python: 10 suites / 320 tests / fail 0（`logs/tmp/s6bl_gateA_py.txt`）。`tools/check --only docs` 7 pass・
+     `tools/check_links.py --anchors` 152 ページで切れ 0（`logs/tmp/s6bl_docs_check.txt`・
+     `logs/tmp/s6bl_links.txt`）。
+   - Gate B（`logs/tmp/s6bl_gateB.txt`）: `ninja` 増分 rc 0・警告 0 行・`error:` 0 行、`cuobjdump` は 7,533 行で
+     基準 `logs/tmp/s3i_res.txt` と **差分 0 行**・3,542 シンボルで追加 0 / 変更 0 / 消滅 0。
+   - dry-run 13 モード（`CUDA_VISIBLE_DEVICES=""`・`logs/tmp/s6bl_dryrun.txt`）: 全 rc 0・WARN 0 / FAIL 0
+     （`--step4a` / `4b` / `4c` / `5b-only` / `5c-only` / `6a-only` / `6b-only` = PASS 20、`--step4d` / `5a` /
+     `5b` / `5c` / `6a` / `6b` = PASS 28）。
+
+8. **実機での再確認**
+
+   ```bash
+   bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6b-only
+   ```
