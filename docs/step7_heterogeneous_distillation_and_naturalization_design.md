@@ -1,0 +1,706 @@
+# Step 7 設計案：異種 LLM エキスパートの L2 帰化・蒸留と無停止結晶化パイプライン
+
+文書版数 v2（2026-12-25 起案 / 同日モデル非依存化＋母艦コード合成の中核化）
+状態：**設計起案（実装尚未着手）**。コード変更 0・ビルド 0・GPU 接触 0。
+一次証拠：`logs/tmp/s7_hetero_inspect.py`（ヘッダのみ read-only）→ `logs/tmp/s7_hetero_inspect.txt` / `.json`、
+構造ヒント実体：`logs/tmp/s7_hints/*.json`
+前段：`docs/step6_idle_quant_and_heterogeneous_routing_design.md`（Step 6a / 6b / 6c 実機確定済み）
+
+---
+
+## 0. 結論（先に）
+
+- **Step 7 は「Qwen4 の帰化」ではなく「任意の（母艦 GGUF, ドナー GGUF）ペアを扱う汎用基盤」である。**
+  モデル名・`arch` 文字列による分岐は全面禁止し、ディスパッチは GGUF メタデータ（語彙 SHA / $d_{\text{model}}$ /
+  $d_{\text{ff}}$ / 層数 / GGML 量子化型）だけから行う。検証検体は `Qwen4-35B-A3B`（検体 A）と
+  `DeepSeek-V4.1-Flash`（検体 B）の 2 本だが、**専用経路は持たない**（§1.2）。
+- **Python 側に置く資産は 2 つだけ**：①モデル非依存の**蒸留土台（固定ハーネス）**、②ヘッダ専用の**構造ヒント抽出器**。
+  ペア固有の橋渡し・蒸留ロジックは**リアルタイム蒸留の直前に母艦自身の推論で生成**する（§4・§5）。
+- 生成物は「土台の固定インターフェースを満たす純粋なアダプタ関数群」だけ。**ファイル書込・原本アクセス・
+  manifest 更新は母艦に渡さない**（§4.2）。
+- 安全境界は **AST 静的検査 → 極小合成テンソル dry run → 上限 3 回の自己修復 → fail-closed 停止**。
+  合格コードは `(mother_fingerprint, donor_fingerprint, scaffold_version)` でキャッシュし、同ペアの次回以降は
+  再合成しない（§5.3〜§5.5）。
+- **C++ エンジン側は 100% 決定的・モデル非依存を維持する**：検証済みアダプタが土台経由で出した
+  母艦互換エキスパート、または Step 4d `LOWRANK_DELTA` を受け取り、Step 6b の `l6_idle`（`quiet` 窓結晶化・
+  母艦シグネチャ刻印・`.lock` 原子的台帳更新・無停止 `republish`）へ合流させる（§6）。
+- 画像 CLIP 蒸留で実証済みの同一ループが手元に実在する（`xmoe_rw` @ `2e852d3`、read-only 参照）：
+  ヘッダのみポートレイト → 稼働中 LLM が 1 ファイル書く → **実行前に lint** → **別 interpreter（CUDA なし・timeout）**
+  で検査 → 失敗を LLM へ返して最大 3 回修復 → 合格分だけ指紋つきキャッシュ。
+  根拠：`src/xmoe_rw/adapter_synth.py:1-25`（手順そのもの）、`:275`、`:690-762`、`:1761-1813`、`:2187-2347`、
+  教本のみで指紋を変えない設計 `src/xmoe_rw/reading_guide.py:1-24`（§4.3 に全対応表）。
+- 実測の骨子（§2）：検体 A は母艦と**語彙 id 空間が同一**（tokens / merges の SHA 一致）で $d_{\text{ff}}$ は
+  640 以下（**パディングのみ**）、母艦 shape 換算 20,068.8 MiB / **157 個の 128 MiB バンク**（母艦自身の
+  47,962.5 MiB / 375 個の 0.42 倍）。検体 B は**語彙も構造も別**（MLA・$d_{\text{ff}}=2304$）で、
+  母艦 shape 換算 29,250.0 MiB / **229 バンク**（native 178,132.5 MiB / 1,392 バンクの 1/6.09 に縮む）。
+- 実装は 3 段に切る（§11）：**7a** 共通契約とエンジン受け口、**7b** 母艦推論による合成＋蒸留実行→6b 合流、
+  **7c** 検体 A・B を**同一土台で**通す実機 Gate C。全ノブ既定完全 OFF、新規 CUDA カーネル 0 を維持する。
+- 実装着手前に人間が確定すべき判断点は 5 点（§12）。推奨案を 1 行目に置いた。
+
+---
+
+## 1. 位置づけとスコープ
+
+### 1.1 本線の 4 段パイプライン
+
+| 段 | 主体 | 仕事 | 触るもの | 触らないもの |
+| --- | --- | --- | --- | --- |
+| 1. 構造ヒント抽出 | Python（ヘッダ専用） | 母艦・ドナー各 GGUF から層構成 / 形状 / GGML 型 / 語彙メタを機械抽出し、モデル非依存 JSON に落とす | ヘッダ索引バイトのみ | テンソル本体 0 バイト |
+| 2. 蒸留コード合成 | 母艦 LLM 推論 | ヒント＋土台契約を読み、ペア固有のアダプタ関数群を Python 1 ファイルで返す | プロンプト / 生成テキスト | ファイルシステム・manifest |
+| 3. 検証とキャッシュ | Python（土台） | AST 静的検査 → 極小テンソル dry run → 上限 3 回修復 → 合格分だけ `(mother_fp, donor_fp, scaffold_ver)` で cache | 別プロセス・一時作業枠 | 原本・既存台帳 |
+| 4. 蒸留と結晶化 | Python（土台）→ C++（決定的） | 母艦 shape の重みまたは Step 4d 差分を生成 → Step 6b `l6_idle` の `quiet` 窓で `.bank128` 結晶化 → `.lock` 台帳 → 無停止 `republish` | HDD 原本 read / SSD 作業領域 / 台帳 | 原本の書換・GPU 0 の同期処理 |
+
+段 1〜3 は**エンジン外部**（別プロセス・オフライン可）、段 4 のエンジン側だけが常駐コードである。
+これが「母艦は自分のコードを書くが、自分の重みには触れない」境界の実装形になる。
+
+### 1.2 モデル非依存契約（ハードコード禁止の範囲）
+
+- **禁止**：`qwen4exp` / `deepseek41` / `Qwen4-35B-A3B` などの**文字列比較による分岐**、次元定数の埋め込み
+  （例：`d_ff <= 640` をソースに直す）、検体専用の前処理関数。
+- **許可**：GGUF メタデータから**読み出した値**による判定（§2.4 の Capability Matrix がその判定表）、
+  およびテンソル**名・形状・型**からの構造照合（サフィックス集合の差分集合）。
+- 未知のアーキテクチャは失敗ではない：`unknown_axes`（§3.3）としてプロンプトへそのまま出せる。
+  実測で検体 A は 40 軸中 22 軸、検体 B は 50 軸中 31 軸が既知の受け口の外側だったが、
+  いずれも**コード変更なしでヒントに出ている**。
+- 母艦の載せ替え（別 GGUF を母艦にする）、Dense モデルをドナーにした場合も同じ契約で扱える。
+  Dense ドナーは `expert_count` が読めないため「1 層 1 専門家」としてセクション 3.2 の表に載る（7a の単体テストで担保）。
+
+### 1.3 非スコープ（この段でやらないこと）
+
+- 母艦自身の語彙変更・トークナイザ差し替え（検体 B の語彙変換は**テキスト境界を介して**吸収し、語彙変換表自体は作らない）。
+- KV / attention 側の異種化（検体 B の MLA は §2.4 のとおり軸として計上するが、**母艦の KV を使う**ため 7 の対象外）。
+- 新規 CUDA カーネル（Gate B の `cuobjdump` 差分 0 行を Step 6 同様に維持する）。
+- 複数ドナーの同時蒸留（7c までは 1 ペずつ、キャッシュが効くので順に回す）。
+
+---
+
+## 2. 一次証拠：3 本のヘッダ実測（テンソル本体 read 0）
+
+`logs/tmp/s7_hetero_inspect.py` が GGUF の KV メタデータとテンソル情報配列だけを full read した。
+量子化型名の根拠は `engine/third_party/strata-ggml/ggml/include/ggml.h:389-432`。
+
+### 2.1 ファイル・配置媒体・規模
+
+| 検体 | シャード | 合計 | 媒体 | ヘッダ索引 | テンソル数 | KV 数 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 母艦 `mother_A6B_IQ3_S` | 2 | 78.10 GiB | **SSD** | 10.51 MiB（shard1） | 1,224 | 67 + 3 |
+| 検体 A `donorA_Qwen4-35B-A3B_Q4_K_M` | 2 | 32.77 GiB | **HDD** | 10.50 MiB（shard1） | 912 | 70 + 3 |
+| 検体 B `donorB_DeepSeek-V4.1-Flash_Q2_K` | 7 | 282.85 GiB | **HDD** | 5.51 MiB（shard1） | 1,043 | 78 + 3×6 |
+
+- 検体 B は shard1 が 0 テンソル（KV 78 のみ）、shard3 が 103.00 GiB / 1 テンソル（PLE 単体）、
+  エキスパートは shards 4〜7 に偏在する。**1 expert の `gate`/`up`/`down` が複数シャードを跨ぐ**構成で、
+  検体 A の同一ファイル内 11.6 GiB 離れと並べて「直接 `pread` の seek 範囲」の設計入力になる（§2.5）。
+
+### 2.2 アーキテクチャ中核値
+
+| 軸 | 母艦 | 検体 A | 検体 B |
+| --- | --- | --- | --- |
+| `architecture`（表示値・分岐には使わない） | `qwen4exp` | `qwen4exp` | `deepseek41` |
+| `block_count` | 48 | 41 | 40 |
+| `embedding_length` | 2560 | 2048 | 5120 |
+| `expert_count` | 512 | 256 | 384 |
+| `expert_used_count` | 10 | 8 | 6 |
+| `expert_feed_forward_length` | 640 | 512 | 2304 |
+| `expert_shared_feed_forward_length` | 640 | 512 | -(無し) |
+| `expert_shared_count` | -(無し) | -(無し) | 1 |
+| `attention.head_count` / `_kv` | 24 / 2 | 16 / 2 | 64 / 1 |
+| `attention.key_length` / `value_length` | 256 / 256 | 256 / 256 | 512 / 512 |
+| `attention.output_group_count` | -(無し) | -(無し) | **8**（MLA 側） |
+| `full_attention_interval` | 4 | 4 | -(無し) |
+| `context_length` | 262144 | 1048576 | 1048576 |
+| `rope.freq_base` / `dimension_count` | 1e7 / 64 | 1e7 / 64 | 1e4 / 64 |
+| `ssm.group_count` / `inner_size` | 16 / 6144 | 16 / 4096 | -(無し) |
+| `hyper_connection.count` | 4 | 4 | 4 |
+| `nextn_predict_layers`（MTP） | -(無し) | **1** | -(無し) |
+
+### 2.3 語彙の一次同一性（ヘッダ内配列を全部読んだ SHA-256）
+
+| 配列 | 母艦 | 検体 A | 検体 B |
+| --- | --- | --- | --- |
+| `tokenizer.ggml.tokens` | n=248,320 / `f307bf31f9c6130c…` | n=248,320 / `f307bf31f9c6130c…` **一致** | n=129,280 / `ab8d16d71b3a9d12…` |
+| `tokenizer.ggml.merges` | n=247,587 / `4ba698529766c7a2…` | n=247,587 / `4ba698529766c7a2…` **一致** | n=127,741 / `547bace837acea98…` |
+| `tokenizer.ggml.token_type` | `72fb103e5bc9b836…` | `1e9375a441bc9b11…` **不一致** | `6b87bb252461824c…` |
+| `tokenizer.ggml.scores` | -(無し) | -(無し) | -(無し) |
+| `tokenizer.ggml.pre` | `qwen35` | `qwen4` | （ヒント JSON に出る値で判定） |
+
+- 判定：検体 A は**語彙 id 空間が同一**（ただし `token_type` と `pre` が別＝前処理と特殊-token 扱いが違う）。
+  検体 B は**語彙そのものが別**。→ §5.4 の dry run と §5.1 の教本は「id 一致を仮定しない」側で書く。
+
+### 2.4 Capability Matrix（既知軸から引いた 2 分岐の根拠）
+
+| 軸（母艦 ÷ ドナー） | 検体 A | 検体 B | 土台が取る形 |
+| --- | --- | --- | --- |
+| `d_model` 比 | 2560 / 2048 = **1.25** | 2560 / 5120 = **0.5** | 残差射影 $P$（母艦 → ドナー）と $Q$（ドナー → 母艦）を層別に解く |
+| $d_{\text{ff}}$ 比 | 640 / 512 = **1.25**（**pad-only**） | 640 / 2304 = **0.278**（**圧縮必須**） | A は 128 チャネルゼロ埋め、B は活性チャネル选择＋低秩で縮める（§5.4 で型として検証） |
+| `expert_count` 比 | 512 / 256 = 2.0 | 512 / 384 = 1.33 | ルータ枠は既存 512 の**枠割入れ替え**で足りる（§8.1） |
+| 層数差 | 48 − 41 = **7** | 48 − 40 = **8** | 層対応表をアダプタが返す（§4.2 の `pair_layers`） |
+| attention 型 | plain → plain | plain → **MLA** | KV 側は触らない（母艦 KV を使う）。expert 適用位置の層対応だけ |
+| 語彙 | id 空間同一 | 別 | 較正は**テキスト境界**を介する（§5.1）。id 一致は高速化の条件にすぎない |
+| GGML 量子化型 | Q4_K_M / IQ4_XS 系 → 母艦 GSQ 層別 | Q2_K → 母艦 GSQ 層別 | 展開（FP32 参照）→ 学習 → **母艦 GSQ へ再量子化**（Step 6b と同一の受け口） |
+
+GSQ 層別 combo 数（実測）：母艦 **7**、検体 A **4**、検体 B **5**。
+→ 1 ドナー内の量子化型は層別に 4〜7 パターンしか無く、**アダプタが「型名の表」を返せば充分**
+（パターン分岐を C++ に置かないための形）。
+
+### 2.5 エキスパート経済（128 MiB 基準・実測）
+
+| 検体 | 1 expert の KiB（min / mean / max） | 1 expert の要素数（mean） | 128 MiB バンクあたり expert 数 | 1 層の expert span（MiB min / max） |
+| --- | --- | --- | --- | --- |
+| 母艦 | 1,475 / 1,998.4 / 2,600 | 4,915,200 | **65** | 486.25 / 880.05 |
+| 検体 A | 1,792 / 1,926.2 / 2,248 | 3,145,728 | **68** | 355.38 / **11,904.0** |
+| 検体 B | 11,340 / 11,875.5 / 14,850 | 35,389,440 | **11** | 2,857.98 / **45,177.89** |
+
+- 母艦 shape へ直したときの容量計画（§10 の基礎値）：
+  - 検体 A：native 19,744.0 MiB / 155 バンク → **母艦 shape 20,068.8 MiB / 157 バンク**（比率 0.984）
+  - 検体 B：native 178,132.5 MiB / 1,392 バンク → **母艦 shape 29,250.0 MiB / 229 バンク**（比率 **6.09**）
+  - 母艦自身：47,962.5 MiB / **375 バンク**
+- 検体 B の native 1,392 バンクをそのまま L3 / L4 に載せると母艦の 3.7 倍。**母艦 shape へ畳むこと自体が
+  最大の容量削減**であり、これが「蒸留は容量措置でもある」ことの実測根拠になる。
+
+### 2.6 ルータ・PLE・MTP・語彙表
+
+| 項目 | 母艦 | 検体 A | 検体 B |
+| --- | --- | --- | --- |
+| `ffn_gate_inp` | `[2560, 512]` **BF16** / 2,560 KiB × 48 層 | `[2048, 256]` **F32** × 41 層 | `[5120, 384]` **F32** × 40 層 |
+| shared expert ルータ | `ffn_gate_inp_shexp` `[2560]` | 同 `[2048]` | -(無し)（`exp_probs_b` 系 40 層） |
+| PLE `per_layer_token_embd` | `[160, 320001536]` IQ4_NL **27,466.0 MiB** | `[128, 160003584]` IQ4_NL 10,986.6 MiB | `[256, 768022850]` **105,471.9 MiB** |
+| `token_embd` / `output` | IQ4_XS 322.1 / Q6_K 497.3 MiB | Q5_K 333.4 / Q8_0 515.3 MiB | Q5_K 434.0 / Q5_K 434.0 MiB |
+| MTP（`nextn`） | -(無し) | **6 本 8.32 MiB**（`blk.40.nextn.eh_proj` `[4096,2048]` Q5_K 5,632 KiB 他） | -(無し) |
+
+- 母艦ルータが BF16 で A / B が F32 は**帰化時に型を合わせてよい**（ルータは結晶化対象外で、既存席の型は
+  `engine.cu:2866-2872` が「台帳が名乗った型を席が実際に保持している」ことを検証している）。
+- 検体 B の PLE 105,471.9 MiB（≈103 GiB）は**HDD 側**の値。母艦 PLE 27.5 GiB でさえ 16 GiB 枠を圧迫した
+  （Step 6c §12.9 の `FNX_TABLE_PREFAULT=0`）ので、**PLE をドナー較正に使う経路は既定外**（7a で明示拒否）。
+
+### 2.7 層内テンソル名の差分（構造ヒントの代表的実例）
+
+| 比較 | 種別数 | 共通 | 片側のみ |
+| --- | --- | --- | --- |
+| 母艦 vs 検体 A | 41 / 43 | **33** | 母艦のみ 8（`attn_gate`, `attn_qkv`, `hc_attn_down/inject`, `hc_ffn_down/inject`, `ssm_alpha`, `ssm_beta`）／A のみ 10（`attn_qkv_gate`, `hc_attn_down_inject`, `hc_ffn_down_inject`, `nextn.*` × 6, `ssm_beta_alpha`） |
+| 母艦 vs 検体 B | 41 / 34 | expert 系 suffix は**すべて共通** | B のみは MLA 系（`attn_q_a`, `attn_q_b`, `attn_kv`, `attn_kv_a_norm`, `compressor*`, `sinks`, `output_a/b`）、`engram_*`, `hc_*_base/fn/scale`, `indexer.proj` |
+
+- **`ffn_{gate,up,down}_exps.weight` の suffix は 3 本とも共通**。つまり「どこが MoE か」は名前で決まり、
+  アダプタは expert 系と同じ代码で非 expert 系を無視できる。これは §4.2 の `expert_rows()` が
+  名前照合だけで書ける根拠になる（`l4_catalog.hpp` の行解決と同じ前提）。
+- 非 expert 系の差は**蒸留の出力契約に影響しない**（母艦側の層に写す対象は expert だけ、が Step 7 のスコープ）。
+
+---
+
+## 3. 構造ヒント JSON（スキーマ v1・実測サイズ）
+
+### 3.1 スキーマ（`hint_schema_version: 1`）
+
+`logs/tmp/s7_hints/{mother,donorA,donorB}.json` が実体。トップレベルは固定の 18 キー：
+
+| キー | 中身 | モデル非依存の根拠 |
+| --- | --- | --- |
+| `hint_schema_version` | `1` | スキーマ版＝キャッシュ鍵の一部 |
+| `role` | `mother` / `donor` | 役割だけ。名前は持たない |
+| `identity` | `display_name` / `arch_namespace` / `fingerprint` / `total_bytes` / `header_bytes` / `n_tensors` / `shards[]` | `display_name` と `arch_namespace` は**データ**（分岐キーではない）と明記 |
+| `dims` | `d_model` / `d_ff_expert` / `d_ff_shared_expert` / `d_ff_dense` / `expert_count` / `expert_used_count` / `shared_expert_count` / `block_count` / `vocab_size_arrays` | 値は GGUF メタから機械抽出 |
+| `attention` | head / kv head / key・value 長 / `output_group_count` / `full_attention_interval` / `context_length` / rope / rms eps / `attention_type_key_present` | 型の**有無**も含めて軸化 |
+| `recurrence_and_extras` | `ssm_group_count` / `ssm_inner_size` / `hyper_connection_count` / `nextn_predict_layers` | 無くても `null`（キーの不在＝未知） |
+| `vocab` | `tokens` / `merges` / `token_type` / `scores` の `{n, sha256}`、`pre` / `algo` / `bos_id` / `eos_id` / `pad_id` / `add_bos` / `chat_template_bytes` / `chat_template_sha256` | 配列は**全文でなく SHA**。本文は 123 byte までなら原文、超えると長さと SHA（実測 A=123 byte） |
+| `experts.signature_table` | 量子化型・dims・bpw・KiB / expert・nelem / 層範囲（run-length 文字列）/ span | 48 層を 7 行（母艦）／4 行（A）／5 行（B）に圧縮 |
+| `experts.signature_per_layer` | 層番号 → `sigN` | 層対応表の入力 |
+| `experts.per_expert_KiB` / `per_expert_nelem_mean` / `quant_type_combo_counts` | §2.5 の実測値 | バンク数の見積り |
+| `banking` | `experts_per_128MiB_bank`、`expert_layer_span_MiB{min,max}` | Step 6a の仮想バンク契約と同じ 128 MiB 基準 |
+| `router` | `ffn_gate_inp` 等の `{dims, type, KiB_each, expert_axis, d_model_axis, layers}` | ルータの**位置**（axes）も機械抽出 |
+| `block_tensor_suffixes` | suffix → `{blocks, sample_layers}` | 構造ヒントの名前集合（§2.7） |
+| `global_tensors` / `embed_output` / `ple` / `mtp` | 出力層・PLE・MTP の `{name, dims, type, MiB}` | PLE は 103 GiB でも 1 行 |
+| `kv_axes` | 既知／未知を問うた KV 全スカラー（arch 接頭辞は除去して保持） | 未知 arch を拾う受け皿 |
+| `unknown_axes` | `kv_axes` のうち既知軸表の外側 | §3.3 |
+| `size` | `hint_bytes_compact` / `tokens_estimate`（bytes/4・bytes/3） | プロンプト予算の検証値 |
+
+### 3.2 実測サイズとプロンプト占有比
+
+| 検体 | hint bytes（compact） | 推定 tokens `/4` | 推定 `/3` | `kv_axes` | `unknown_axes` | expert 署名 | suffix 種 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 母艦 | **10,580** | 2,645 | 3,526 | 40 | 22 | 7 | 41 |
+| 検体 A | **9,709** | 2,427 | 3,236 | 41 | 22 | 4 | 43 |
+| 検体 B | **10,375** | 2,593 | 3,458 | 50 | 31 | 5 | 34 |
+
+| ペア | ヒント合計 | 推定 tokens `/4` | 推定 `/3` | 母艦 `context_length` 262,144 に対する占有 |
+| --- | --- | --- | --- | --- |
+| 母艦 + 検体 A | 20,289 byte | 5,072 | 6,763 | **1.94 %（/4）／2.58 %（/3）** |
+| 母艦 + 検体 B | 20,955 byte | 5,238 | 6,985 | **2.00 %（/4）／2.67 %（/3）** |
+
+- 教本（§5.1）＋契約仕様＋出力書式を合わせても 1 万 token に届かず、**母艦の窓に対して 1 桁の余裕**がある。
+  検体 B を 7 シャードから足してもヒントは 10,375 byte で、母艦（10,580 byte）より小さい。
+  → **プロンプトサイズは本設計の制約にならない**（実測で確認済み）。
+- 見積りは ASCII JSON の `byte / 4`（保守）と `byte / 3`（実測寄り）の 2 値。トークナイザ実測は Gate A で取る（§13 の未確認事項）。
+
+### 3.3 `unknown_axes` が未知アーキテクチャ耐性の証拠
+
+- 検体 A の 22 例：`attention.indexer.*`、`embedding_length_per_layer_input`、`hyper_connection.low_rank`,
+  `ple.conv_kernel` / `ple.heads_per_ngram` / `ple.ngram_size`、`ssm.conv_kernel` / `state_size` / `time_step_rank`、
+  `split.count` / `split.no` / `split.tensors.count`、`quantize.imatrix.*`
+- 検体 B の 31 例：`attention.q_lora_rank`、`attention.output_lora_rank`、`attention.compress_rope_freq_base`,
+  `attention.indexer.candidate_*`、`engram.pad_token_id`、`expert_gating_func`、`ple.layer_multipliers` 他
+- 設計上の意味：**既知軸表に無い軸を「無視」ではなく「そのままプロンプトに出す」**ことで、
+  新しい arch でもアダプタ生成は成立する。既知軸表（`KNOWN_AXES`）は**反応する軸**の列挙にすぎない。
+
+### 3.4 `fingerprint` と決定性
+
+- 定義：`sha256( 各 shard の (index, file_bytes, data_start) + ヘッダ索引バイト列 )` の先頭 32 桁。
+  **ハッシュ範囲は各 shard のデータ開始まで**なのでテンソル本体は 1 バイトも入らない。
+- 実測（`logs/tmp/s7_hetero_inspect.txt` [11]）：
+  母艦 `sha256:32a3beb2dba37d443b2b0c781bfcfee1` /
+  検体 A `sha256:14ef449496778fe96170ad58980f97c8` /
+  検体 B `sha256:e8c9f5cc48df17304745a0ef4712468a`
+- ファイル名は鍵に含まない（移動で再合成しない）。`size + mtime` でなく**ヘッダ内容**を見るのは
+  CLIP era の `checkpoint_fingerprint`（`src/xmoe_rw/adapter_synth.py:275`）と同じ判断。
+- 決定性：同一ファイル集合から再実行してもヒント JSON は**バイト単位で同一**（キー順固定・実測で 2 回一致）。
+  これがキャッシュ鍵の前提になる。
+
+---
+
+## 4. 汎用 Python 土台（固定ハーネス）の契約
+
+### 4.1 資産は 2 つだけ
+
+| 資産 | 責務 | 持ってはいけないもの |
+| --- | --- | --- |
+| `l7_hints`（ヘッダ専用抽出器） | GGUF を read-only で開き、§3 のヒント JSON と fingerprint を返す。`POSIX_FADV_DONTNEED` で page cache を置かない | テンソル本体 read、モデル名の理解 |
+| `l7_scaffold`（固定ハーネス） | テンソル本体の read / FP32 展開・再量子化、較正データ取得、学習ループ、検証サンドボックス、キャッシュ、`l6_idle` / Step 4d への出力契約 | **ペア固有の数学**（アダプタに委譲） |
+
+土台は「どのペアでも同じ 1 本」。ペア固有のコードは**実行時に生成された 1 ファイル**であり、
+土台に追記しない。これが「モデルが増えても Python が太らない」形になる。
+
+### 4.2 アダプタ関数群（`adapter_api_version: 1`・固定インターフェース）
+
+土台が呼び、母艦が書く関数（CLIP era の `REQUIRED_HOOKS` と同じ形：関数名＋**引数個数まで固定**、
+`src/xmoe_rw/adapter_synth.py:226-234`）：
+
+| 関数 | 引数個数 | 仕事 | 返すもの |
+| --- | --- | --- | --- |
+| `pair_layers` | 2 | 母艦層 ↔ ドナー層の対応（§2.2 の 48→41 / 48→40） | `[(mother_layer, donor_layer, why)]` |
+| `residual_maps` | 3 | 層別の残差射影 $P_\ell$（母艦→ドナー）／$Q_\ell$（ドナー→母艦）の作り方を決める。較正統計を受け取り、pad / 圧縮の選択まで返す | 射影行列と pad / 圧縮の索引 |
+| `expert_rows` | 3 | 名前照合でドナー 1 expert の `gate` / `up` / `down` を読む（§2.7）。**読み取りは土台が持つハンドル経由** | 行の集合（テンソル名・dims・型・オフセット） |
+| `fold_expert` | 4 | 1 expert の母艦 shape への畳み込み（`W'_{\text{gate}} = A_{\text{out}} W_{\text{gate}} P^{\mathsf T}`、`W'_{\text{down}} = P\, W_{\text{down}} A_{\text{out}}^{\mathsf T}`）。A / B の $d_{\text{ff}}$ 差の吸収方針もここ | 母艦 shape の FP16 / FP32 テンソル 3 本 |
+| `teacher_targets` | 3 | ドナー側 forward で採った (入力, 出力) ペアを、母艦座標系へ写して蒸留目標にする | 目標テンソル（`float32`） |
+| `loss` | 4 | 母艦活性化に対する蒸留損失（cos / MSE / 活性重み付きなど）。**スカラーを返すこと**を静的に検査する | `float` スカラー |
+| `quant_target_for` | 2 | 母艦 GSQ 層別形式の選択（§2.4 の combo 表から選ぶ）。C++ 側の `target_type_for()`（`l6_idle.hpp:206`）と同じ答えを返すこと | GGML 型名 |
+| `calibrate_router` | 3 | 帰化 expert のゲート重みキャリブレーション（§8.2） | 重み係数（1 個以上のスカラー） |
+
+- **渡す権限**：純粋な計算だけ。`open` / `os` / `subprocess` / `pathlib` は import 不可（§5.3）。
+- 出力は土台の決めた形（母艦互換重み 3 本、または Step 4d `LOWRANK_DELTA` の `base + delta`）で受け取る。
+- 関数が 1 つでも欠ける／引数個数が違う → **実行前に**拒否（CLIP era の `lint_source` と同じ順序）。
+
+### 4.3 CLIP 実績からの引き継ぎ（一次参照・行番号）
+
+`xmoe_rw`（`2e852d3`）に画像 CLIP 蒸留の実装がそのまま残っており、本設計の大半は**行番号付きで移植**である。
+
+| 引き継ぐ契約 | 実装の実在箇所（read-only 参照） | LLM 版での変える点 |
+| --- | --- | --- |
+| ヘッダのみポートレイト＋指紋 | `adapter_synth.py:1-25`（手順）、`:275`（`checkpoint_fingerprint`）、`header_catalog.py:1-26`（「Nothing in here names an architecture, a tokenizer, a modality or a vendor」） | GGUF KV を追加（語彙 SHA・GSQ combo・PLE）。§3 のスキーマ |
+| 稼働中 LLM が 1 ファイル書く | `adapter_synth.py:638`（`synthesize_adapter`）、`:459`（`build_messages`）、`llm_client.py:106`（endpoint）/ `:275`（`chat`） | 入力 を 2 つ（母艦ヒント＋ドナーヒント）に。プロンプトは §5.1 |
+| **実行前に** lint（import 許可リスト・書込禁止・top-level 制限） | `:184-213`（`ALLOWED_MODULES` / `FORBIDDEN_MODULES` / `FORBIDDEN_CALLS` / `FORBIDDEN_ATTRIBUTES` / `ALLOWED_TOP_LEVEL`）、`:690-762`（AST 実装） | `torch` / `numpy` / `math` / `typing` 許可、`xmoe_rw` ヘルパー相当を `l7_scaffold` に置換 |
+| 別 interpreter・CUDA なし・timeout・pipe 以外の fd 継承なし | `:1761`（`run_isolated_checks`）、`:1775`（docstring）、`:1804`（`CUDA_VISIBLE_DEVICES=""`）、`:1813`（`subprocess.run`） | cgroup `memory.max` 枠を重ねる（§5.4・判断点 2）。MoE は RAM が大きい |
+| 失敗を LLM へ返して最大 3 回修復 | `:77`（`DEFAULT_MAX_REPAIR_ROUNDS = 3`）、`:2187-2347`（`solve_adapter` の loop）、`:477`（「The previous attempt (round N) was refused. Fix exactly this:」） | 同一。修復窓の追加コストは §5.6 |
+| 合格分だけ指紋つきキャッシュ／2 度目は LLM 呼び 0 | `:1888-1899`（`<state_dir>/adapters/<fingerprint>/`）、`:1489-1491`（checksum 読み込み） | 鍵を 3 項へ拡張（§5.5） |
+| 蒸留レシピ（損失・lr・進捗診断）も LLM が書く | `distill_synth.py:1-27`（snapshot → recipe → lint → isolated run → cache）、`:625`（`build_distill_snapshot`）、`:775`（`recipe_fingerprint`）、`:1461`（`lint_recipe`）、`:2619` / `:2702`（`run_recipe_isolated_checks`、CUDA なし）、`:3389`（`solve_recipe`） | 損失検査を**母艦 GSQ 再量子化後**の cos に置換（§5.4 の dry run） |
+| 「損失が下がること」まで実行して確かめる | `distill_synth.py` の isolated 小学習ループ（docstring `:19-24`）＋ AST 意味検査 `:1249`（`_reduces_a_similarity`）/ `:1355`（`_gradient_cut_problems`）/ `:1425`（`_unguarded_inplace_problems`） | 勾配が切れている／in-place で計算グラフを壊すアダプタを**実行前に**弾く |
+| 診断状態機械 | `distill_synth.py:103-111`（`ok` / `stalled` / `oscillating` / `diverged` / `graduated`） | §8.3 の自動隔離判定へ同名で対応させる |
+| 学習率の実測踏段（ホットすぎると壊れる） | `jit_synthesis.py:184-198`（1e-2 で stall 0.3407 / 3e-3 で 0.7656 / **3e-4 で cos 0.9174・pooled 0.9919 in 88 steps**）と graduation 閾値 cos 0.90 / pooled 0.90 | §8.2 の初期学習率と合格閾値の**既定値の根拠**にする |
+| 推論へカードを返してから次の仕事 | `workers/jit_image_worker.py:1236-1246`（`release_card()`） | §7.2 の GPU 0 非接触契約の実装前例 |
+| 教本はプロンプトに splice するだけ（指紋は変えない） | `reading_guide.py:1-24`（Nothing is named / Nothing is wasted） | §5.1。文言変更でキャッシュを無効化しない |
+
+**差分として新規に必要になるもの**（CLIP era に無い 3 点）：
+① GGUF の MoE 行集合と GGML 量子化型（§2.5）、② 128 MiB バンク単位の入出力契約（Step 6a / 6b との接続、§6.4）、
+③ 低メモリ制約（16 GiB 枠。CLIP era の学習は CPU float32 の小さい tap が前提で、MoE は 1 expert 35 M 要素）。
+これらは土台側の実装であり、アダプタ生成の契約は変わらない。
+
+---
+
+## 5. 母艦推論による蒸留コード合成プロトコル
+
+### 5.1 プロンプト構成（4 層・順と役割を固定）
+
+| 層 | 内容 | 実測サイズ | 根拠 |
+| --- | --- | --- | --- |
+| 1. 読み方教本（prose） | 「名前で arch を推測しない／次元は形から読む／型の違いは倍率ではない」等の一般則のみ | 教本 2 本で数百 token | `reading_guide.py:1-24`（Nothing is named / Nothing is wasted） |
+| 2. 土台契約 | §4.2 の関数名・引数個数・返却形・禁止事項を機械可読に | 1.5 k token 級 | `adapter_synth.py:1789`（`required` 一覧を spec に落とす） |
+| 3. 構造ヒント 2 份 | 母艦ヒント＋ドナーヒント（§3 の JSON をそのまま） | **20.3 k / 21.0 k byte ≒ 5.1 k / 5.2 k token** | 実測 §3.2 |
+| 4. 出力書式 | 「コード 1 ファイルのみ・fence 付き・それ以外書かない」＋ 極小 dry run 仕様の提示 | 数百 token | `adapter_synth.py:487`（fence 抽出）・`:589`（token 切断を 1 回の修復で回収する方針） |
+
+- プロンプトに**モデル名・arch 名を条件文として入れない**（`display_name` はヒント内のデータとして現れる）。
+  母艦が `arch_namespace` を読むこと自体は許すが、土台がその値で分岐することは禁止（§1.2）。
+
+### 5.2 合成 → 検査 → 修復のループ
+
+```
+ [1] hints(mother), hints(donor)      ← l7_hints（read-only）
+ [2] prompt = guide | contract | hints | output-format
+ [3] code = mother_llm(prompt)        ← 8010 の quiet 窓 / Run 内 stage 母艦（判断点 3）
+ [4] ast_lint(code)                   ← 実行前に検査（§5.3）
+ [5] dry_run(code)                    ← 極小合成テンソル（§5.4）
+ [6] 失敗 → errors をそのまま [3] へ（最大 3 回） → 4 回目の失敗で fail-closed
+ [7] 合格 → cache[(mother_fp, donor_fp, scaffold_ver)]        ← この時点でディスク 1 本
+ [8] 実データ蒸留 → 母艦互換重み / LOWRANK_DELTA → l6_idle（§6.4）
+```
+
+- `[3]` が 4 回、`[5]` が 4 回走っても**本番推論・原本・既存台帳への影響は 0**（`[7]` まで 1 枚も書かない）。
+- fail-closed の意味：そのペアの帰化だけを「未帰化」として記録し、母艦既存 expert の答えはそのまま。
+  エンジンには何も渡らないので、Step 5c 以前の状態とビット単位で同一。
+
+### 5.3 AST 静的検査（実行前・必須）
+
+CLIP era の 5 層をそのまま移植する（`adapter_synth.py:184-213`・`:708-762`）：
+
+1. **import 許可リスト**：`__future__` / `math` / `typing` / `torch` / `numpy` ＋ 土台ヘルパーのみ。
+   `os`, `sys`, `subprocess`, `pathlib`, `shutil`, `socket`, `urllib`, `ctypes`, `importlib`, `pickle`,
+   `tempfile`, `threading`, `multiprocessing`, `signal`, `resource`, `asyncio`, `fcntl`, `mmap`, `glob`, `sqlite3` を拒否。
+2. **呼び出し禁止**：`open` / `exec` / `eval` / `compile` / `__import__` / `globals` / `locals` / `vars` /
+   `getattr` / `setattr` / `delattr` / `super` / `type` / `input` / `exit` / `quit` / `memoryview` / `breakpoint`。
+3. **属性脱出口の禁止**：`__class__` / `__mro__` / `__subclasses__` / `__globals__` / `__dict__` / `__code__` /
+   `__closure__` / `__builtins__` / `__reduce__` / `__file__` 他（沙箱 escapes を塞ぐ）。
+4. **top-level 文の制限**：import・def・class・代入・式・if・try のみ（**import した瞬間に仕事が起きない**）。
+5. **意味検査**（蒸留特有）：`loss` がスカラーを返す／勾配が切れていない／in-place で計算グラフを壊さない
+   （`distill_synth.py:1249` / `:1355` / `:1425` に対応）。
+
+### 5.4 極小合成テンソル dry run（実行時検査・必須）
+
+| 検査 | 内容 | 不合格の意味 |
+| --- | --- | --- |
+| shape 一致 | `fold_expert` が返す 3 本が母艦 dims（§2.2 の `d_ff × d_model` 行列）と**厳密一致** | 次元整合の読み違え |
+| finite | NaN / Inf 0 個。入力に 0・負・大きい値を含む合成テンソルで確認 | 数値設計の破綻 |
+| loss 有限かつ減少 | 1 expert のダミー Teacher に対して小ループを回し、損失が**単調に下がる**ことを要求 | 学習不能な損失関数 |
+| 量子化往復 | `quant_target_for` の答で再量子化 → 展開し、母艦 GSQ 形式の**cos が閾値以上**であることを要求 | 量子化後に壊れるアダプタ（§8.2） |
+| 型名辞書 | `quant_target_for` が返す型名が `l6_idle.hpp:206` の受け口（母艦 GSQ 層別表）に存在 | 結晶化できない出力 |
+| 予算 | dry run の peak RSS が申告枠（例 2 GiB）以内 | §7.4 のスパイク抑止 |
+
+- dry run は**別プロセス・CUDA なし・timeout・cgroup `memory.max` 枠**（CLIP era の
+  `adapter_synth.py:1761-1813` に cgroup 枠を重ねる。判断点 2）。
+- dry run は実データを読まない（テンソルはすべて合成）。**原本の open は §5.6 の実蒸留段で初めて開く。**
+
+### 5.5 キャッシュ鍵と無効化
+
+```
+cache key = (mother_fingerprint, donor_fingerprint, scaffold_version)
+scaffold_version = (adapter_api_version, hint_schema_version, lint_rules_version, quant_dictionary_version)
+```
+
+- 置き場：`<state_dir>/l7/adapters/<mother_fp>-<donor_fp>-v<api>/`（CLIP era の
+  `<state_dir>/adapters/<fingerprint>/` と同格）。
+- 教本（prose）の変更は**鍵を変えない**（`reading_guide.py:1-24` の設計判断を踏襲：教えが変わっても再合成しない）。
+  ただし**検査規則**を変えたときは、キャッシュ済みアダプタを 1 回再検査して落ちれば鍵を落とす
+  （CLIP era の再検査 3 兄弟 `adapter_synth.py:1074` / `:1353` / `:1374` と同じ bargain）。
+- 同ペアの 2 回目以降（例：検体 A の別層群）は再合成 0 で checksum 読み込み。
+
+### 5.6 合成のコストと遅延（見積り・**要実測**）
+
+| 項目 | 見積り | 根拠 |
+| --- | --- | --- |
+| プロンプト | 約 7 k token（§3.2 の実測 5.1〜5.2 k ＋ 契約・教本 2 k） | 母艦窓 262,144 に対して 2.7 % |
+| 生成コード | 300〜800 行 ≒ 12〜32 k byte（`max_tokens` 4,096 で 1 回答） | CLIP era の `DEFAULT_LLM_MAX_TOKENS = 4096`（`adapter_synth.py:80`） |
+| 1 回の合成 | 4,096 tok 生成で 8010 基準 78.4 tok/s なら約 52 s | Step 6c §12.9 の実測 78.4 / 75.5 tok/s |
+| 修復 3 回まで | 最悪 4 回 ≒ 210 s ＋ dry run 数秒 | §5.2 の上限 |
+| 実蒸留 | §10 の表（検体 A GPU 数分／検体 B GPU 十数分〜数時間級） | 算術見積り |
+
+---
+
+## 6. C++ エンジン側の受け口（決定的・モデル非依存）
+
+### 6.1 7a が必要になる受け口と実在箇所
+
+| 目的 | 実在箇所（read-only 確認済み） | 7a ですること |
+| --- | --- | --- |
+| hot path が HDD に手を出さない契約 | `engine/src/split/src/tier_catalog.hpp:115-127`（decode miss も prefill batch も archive 不可） | 変更なし。ドナー原本は L5 に置いたまま |
+| HDD 拒否 → 128 MiB 切出し要求 | `l6_direct.hpp:1767-1770`（拒否して `ask_cut`）、`:1050-1080`（`CutAsk` / `kCutMaxFails = 5`） | 既存口へ相乗り（ドナー行も同じ要求形） |
+| 位相 witness（`-1 / 0=quiet / 1=hot`） | `l4_stage.hpp:324-339`、`:344`（`kGateStepMs = 20`）；serve loop 側 `tools/sfnx.cpp:1325`（`quiet = !any_decoding()`）・`:1329`（`set_phase`） | 変更なし。蒸留の着地も同じ窓 |
+| idle tick（新規スレッド 0） | `tools/sfnx.cpp:1334-1352`（`naturalize_seats` / `zero_hydrate` / Step 6a の tick） | Step 6b の pump（`l6_idle.hpp:990-994`）へ足し、**スレッド増 0** を維持 |
+| 結晶化の状態機械 | `l6_idle.hpp:130-136`（`target_mode()` 既定 `mother`）、`:206`（`target_type_for()`）、`:490-497`（`target=delta` を明示拒否）、`:701`（`.tmp` → verify → `fsync` → rename） | 6b で温存した `delta` 受け口を Step 7 で開く（判断点 1） |
+| 差分 3 タグ | `bank128.hpp:75-80`（`LOWRANK_DELTA` / `ACTIVE_CHAN_DELTA` / `BITPLANE_SLICE`）、`:681-683`（rank / chan mask / plane）、`:883-932`（delta bank の検証） | 変更なし。土台が同じ語で書く |
+| 差分の適用 | `delta_fold.hpp:1-20`（base + delta を GEMM 後に足す）、`:55-58`（rank cap）、`:81-84`（MiB cap）、`:886-892`（`graduates.txt` と同文法）／実際の適用判断 `l2_pf.cu:1079`（`fold_plan()`） | 変更なし。cap は 7a の既定で保守値 |
+| 帰化の席契約 | `l2_naturalize.hpp:1-12`（coldest row を返して席を差し替える）、`:139-150`（`graduates.txt` 文法）、`:218-222`（**書き手は蒸留 Run 側**） | Step 7 の土台が同じ書き手で出す |
+| 席の型検証 | `engine.cu:2866-2872`（台帳が名乗った量子化型を席が実際に保持している検証） | 変更なし。§5.4 の型名辞書検査と二重に効く |
+| payload class | `l2_bank_class.hpp:84-107` | 変更なし |
+| 別 model_id 台帳の拒否 | `l4_catalog.hpp:361-365`（走らせている model と違う台帳は reload ごと拒否・世代無傷）、`tier_catalog.hpp:714` / `:767`（`model_id` 索引） | 母艦シグネチャ刻印の土台（§9） |
+| 台帳の無停止世代切替 | `l4_reload.hpp:20-26`（fail-closed の前例）、`:28-32`（publish-first）、`:90-96`（2 つの door） | 変更なし（7b で `republish("l7distill")` を足すだけ） |
+
+### 6.2 `.idx` / manifest の鍵集合は**閉じている**（重要）
+
+- `.idx` の許容キーは 15 個で固定、**未知キーは拒否**：`bank128.hpp:1197-1209`。
+  既存 15 語：`magic` / `version` / `bank_bytes` / `payload_class` / `format_tag` / `family` / `model_id` /
+  `bank_index` / `rows` / `source` / `dirty` / `tier_hint` / `payload_crc64` / `delta` / `idx_crc64`。
+- manifest の許容キーも 7 個で固定（`tier_catalog.hpp:561-567`）：`model_id` / `family` / `quant` /
+  `arch_note` / `assets` / `tiers` / `split`。
+- 一方、**帰化に必要な情報の大半は既存欄で表現できる**：
+  - 母艦の身元 → `model_id`（`bank128.hpp:700-701`、検証 `:810`＝plain ASCII 必須）
+  - ドナーの身元 → `source.path_knob` / `source.size` / `source.mtime` / `dtype`（`bank128.hpp:695-703`）
+  - 差分の基準 → `delta.base_digest`（`bank128.hpp:705-711`「the identity of the base this delta adds to」）
+- 表現できないのは **母艦 GGUF の content fingerprint** と **scaffold / hint skema 版**だけ。
+  → 判断点 4 で格納先を決める（`model_id` 文字列へ織るのが**追加コード 0** で済む）。
+
+### 6.3 2 種類の出力形（1 つ目の契約）
+
+| 形 | タグ | 中身 | 向いているケース | 実測の裏付け |
+| --- | --- | --- | --- | --- |
+| 母艦互換フルエキスパート | `format_tag` は GSQ 層別型 | 母艦 dims の `gate` / `up` / `down` を母艦 GSQ 型で保持 | $d_{\text{ff}}$ が母艦以下（pad）／容量削減が主目的 | 検体 A 比率 0.984・検体 B 6.09（§2.5） |
+| Step 4d 差分 | `LOWRANK_DELTA`（`bank128.hpp:77-79`） | base（母艦行）＋ 低秩差分 | 母艦 expert を残したまま**挙動だけ**寄せたい層 | rank cap `delta_fold.hpp:55-58`、MiB cap `:81-84` |
+
+- 6b は既定 `mother` で書き、`delta` は明示拒否してきた（`l6_idle.hpp:130-136` / `:490-497`）。
+  Step 7 は**同じ 1 行の理由文が示すとおり**、この delta 口を使う段である。
+- 1 バンクの中に 2 形を混ぜる混合は 7 ではやらない（`payload_class` 検証 `:806-810` を単純に保つ）。
+
+### 6.4 Step 6b 結晶化への合流（変更しない 5 契約）
+
+1. `quiet (0)` 窓でのみ書く／`hot (1)` でブロック・行境界に中断（`l4_stage.hpp:324-339`、`sfnx.cpp:1325`）。
+2. `.tmp.<pid>.<n>` → CRC-64/XZ 検証 → `fsync` → 原子的 `rename`（`l6_idle.hpp:701`、Step 5a/5b と同一）。
+3. `.lock` を取って manifest 再読込マージ → `reload_mutex()` / `adopt()` で無停止世代切替
+   （`l4_reload.hpp:28-32` / `:90-96`）。
+4. ソース側 `POSIX_FADV_DONTNEED`、新規 pinned / mlock 増 0（Step 6c の規律をそのまま）。
+5. ソースファイルが動いたら結晶化を拒否（`l6_idle.hpp:1074-1075`）。**原本非改変**の第二の閘門。
+
+---
+
+## 7. エンドツーエンド経路とゼロダウンタイム契約
+
+### 7.1 データフロー
+
+```
+HDD 原本（L5・非改変）
+  │ [段1] l7_hints：ヘッダのみ read + DONTNEED            → hints.json（20 KB 級）
+  │                                                       │
+  │ [段2] 母艦 LLM 推論（stage / 8010 quiet 窓）  ← 契約 + 教本
+  │                                                       ↓ code
+  │ [段3] 別プロセス AST lint + 極小 dry run + cgroup 枠   → 合格 code 1 本
+  │                                                       ↓ cache(mother_fp, donor_fp, sv)
+  │ [段4] 較正：ドナー原本 forward（CPU / GPU 1 / 別マシン）→ (x, f(x)) 較正対
+  │       母艦 forward（同一テキスト）                     → 層別統計 → P / Q
+  │ [段5] fold + 蒸留（土台ループ）                         → 母艦 shape FP16 / 低秩 delta
+  │ [段6] GSQ 再量子化 + 品質検証（§8）                     → 母艦互換重み / LOWRANK_DELTA
+  ↓                                                       ↓
+エンジン（C++・決定的）：quiet 窓で l6_idle 結晶化 → .bank128 + .idx（母艦シグネチャ刻印）
+  → .lock manifest 原子的編入 → republish（無停止世代切替）→ ルータ参加（§8.1）
+劣化時：その行だけを台帳から外す（旧世代の母艦行が L4 / L5 に残っているので writeback 0 の戻し）
+```
+
+### 7.2 GPU 0（本番推論）への影響 0 を担保する 3 条
+
+- **蒸留はエンジン外**：本番 `strata_tp.prod.conf` は `GPUS = 1,2` の 2080 Ti ×2 対称 TP（`:36`）で、
+  `RTX5070_INDEX = 0` は「対称 TP 参加」であり**専用ワーカー枠ではない**（`:75`）。
+  → 「GPU 1 専任蒸留」は今の構成では成立しないので、**較正・学習は別プロセス／CPU／別マシン**を本線にする
+  （GPU を使う場合も `release_card()` 型でカードを返してから次の仕事：`xmoe_rw/workers/jit_image_worker.py:1236-1246`）。
+- **エンジン内の同期処理を増やさない**：`hot` 窓では 1 バイトも書かない（§6.4 の 1）。
+- **RAM 側は cgroup 枠で囲う**：Step 6c で 16 GiB 枠の `VmSwap +9,638 MiB`（`WARN s6c_budget`）を既に測っている。
+  蒸留は同一枠に入れない（別 scope・`memory.max` 明示）ことが前提。
+
+### 7.3 ゼロダウンタイムの定義（この設計での合否）
+
+| 条件 | 測定点 | 合格条件 |
+| --- | --- | --- |
+| 推論停止 0 | `republish` 前後のプロbe 連続応答 | 生成中断 0・`Xid` 0 件 |
+| 答えの後方互換 | 母艦既存 expert のみの質問は結晶前後で同一 SHA-256 | Step 6b `s6b_same_answers` と同じ契約（実装時は別 probe） |
+| 原本非改変 | 原本 `inode`・`size`・`mtime` | 変更 0（`l6_idle.hpp:1074-1075` にも第二閘門） |
+| ロールバック | 新行を退けた後 | 退けた行の数のみ減り、既存世代の `.bank128` MD5 不変 |
+| API / ログ | `/v1/l2/status` 18 キー、Step 5a/5b/5c/6a/6b のログパーサ | キー集合不変・列数不変 |
+
+### 7.4 スパイク抑止（RAM / VRAM）
+
+- ドナー原本 read は 1 expert 単位（検体 B で 11.3〜14.9 MiB）＋ `DONTNEED`。128 MiB 単位で読まない
+  （§2.5 の span 45,177.89 MiB を読むと 1 枚で 44 GiB の seek 範囲になる）。
+- 較正 activations は disk 経由（1 token あたり 3 × 640 float ≒ 7.5 KiB、1 万 token で約 75 MiB）。
+  **母艦 PLE は較正に使わない**（§2.6）。
+- 学習バッチは「1 expert × 少数トークン」を層順に回す（expert を跨いで同時に張らない）。
+
+---
+
+## 8. ルータ適合と品質評価契約
+
+### 8.1 参加方式（2 案・推奨は枠割入れ替え）
+
+| 案 | 内容 | 必要な変更 | 評価 |
+| --- | --- | --- | --- |
+| **A. 既存 512 枠の枠割入れ替え（推奨）** | 帰化 expert を**既存 router index の席に座らせる**（cold な母艦 expert の席を返す）。ルータ形状は不変 | 席の差し替えは既存意味論（`l2_naturalize.hpp:1-12`）。ルータ行数変更 0 | 新規カーネル 0・`expert_count` 不変で Gate B 差分 0 行を維持できる |
+| B. 拡張スロット（512 → 512 + k） | ルータ行を伸ばしドナー expert を別 index で参加させる | GGUF 側の `expert_count` 変更＝席予算・KV・ルータ行列・CUDA カーネルの index 範囲に触れるリスク | 7 段では見送る（§1.3） |
+
+- A の場合、index `j` のゲート logit は元来 母艦 expert `j` のためのものなので、**§8.2 のキャリブレーション**を
+  通過した帰化 expert だけが参加できる（素通ししない）。
+
+### 8.2 品質指標とキャリブレーション
+
+| 指標 | 定義 | 合格条件（初期案・Gate A で較正） | 根拠 |
+| --- | --- | --- | --- |
+| 1 expert 関数一致 | 較正 holdout での cos（母艦 shape 化後・**再量子化後**の両方） | ≥ 0.90（量子化後に割ったら不合格） | CLIP era の graduation 閾値 cos 0.90 / pooled 0.90（`jit_synthesis.py:186-188`） |
+| pooled 一致 | 対象層全体の pooled cos | ≥ 0.90 | 同上 |
+| 生成の健全性 | 固定プロンプト集の `temperature=0` 生成に U+FFFD 0・同一プロンプトで決定的再現 | Step 6b / 6c の `same_answers` と同じ検査 | `docs/step6_*:§11.9 / §12.9` の実装済み検査 |
+| PPL | 固定テキスト（検体 A：同一語彙なので素で比較可／検体 B：テキスト側で比較） | 母艦単体より悪化しない（層別に参加を止める判断に使う） | — |
+| ルータ重み | 帰化 index の logit 尺度を 1 個のスカラーで補正（`calibrate_router`） | 補正係数が `(0.5, 2.0)` 以内 | 外れたら座標系があっていない信号 |
+| 学習率 | 既定 `3e-4`（ホットすぎる lr が壊す実績） | stall / oscillation 検出で 1 段下げる | `jit_synthesis.py:190-198` の実測踏段 |
+
+### 8.3 劣化時の自動隔離（fail-closed）
+
+- 指標不合格の層／expert は**台帳行を作らない**（＝エンジンは何も知らない）。`distill_synth.py:103-111` の
+  `ok / stalled / oscillating / diverged / graduated` をそのまま状態名に使い、`graduated` だけが台帳へ行く。
+- 編入後に見る退行（PPL・生成健全性）は**生成の差し替え**で戻す：`republish` の旧世代を保持しているため、
+  退避コストは 0（Step 5a の fail-closed 前例 `l4_reload.hpp:20-26`）。
+- **隔離はエンジン側で決定的に**：母艦シグネチャ不一致（§9）は `l4_catalog.hpp:361-365` が既に
+  「台帳ごと拒否・世代無傷」でやる。追加で必要なものは 7a の行レベル検査だけ。
+
+---
+
+## 9. 母艦変更耐性と安全境界
+
+| 境界 | 実装 | 実在箇所／追加点 |
+| --- | --- | --- |
+| 別母艦の誤読防止 | 結晶 bank に母艦シグネチャを刻印し、走っている `model_id` と違えば台帳ごと拒否 | 既存：`l4_catalog.hpp:361-365`、`tier_catalog.hpp:714` / `:767`。追加：§12 判断点 4 |
+| 別ドナーの混入防止 | `source.path_knob` + `size` + `mtime`（既存）で突合。土台は結晶前に一致を確認 | `bank128.hpp:695-703` |
+| 差分の基準喪失防止 | `delta.base_digest` が現在の base と違う fold は `fold_plan()` が拒否 | `delta_fold.hpp` / `l2_pf.cu:1079` |
+| HDD 原本非改変 | open は read-only・`O_DIRECT` 無し・書かない。`l6_idle` の source 突合が第二閘門 | `tier_catalog.hpp:115-127`、`l6_idle.hpp:1074-1075` |
+| 既定完全 OFF | 全ノブ既定 OFF（未指定時は印字 0 行・ファイル増 0 枚・スレッド増 0・ディスク増 0） | Step 6 同様の契約（Run 16a / 18a が実測済み） |
+| 新規 CUDA カーネル 0 | Gate B `cuobjdump --dump-resource-usage -arch sm_75` が `logs/tmp/s3i_res.txt` と**差分 0 行** | Step 6 の 3 段で維持実績 |
+| 生成コードの暴走 | AST 検査＋別プロセス＋timeout＋cgroup 枠＋上限 3 修復（§5.3〜§5.5） | CLIP era 移植（`adapter_synth.py:1761-1813`） |
+
+---
+
+## 10. 計算コストとメモリ（一次数値からの算術。**実測ではない**）
+
+| 工程 | 検体 A | 検体 B | 式／根拠 |
+| --- | --- | --- | --- |
+| 残差射影 $P$ / $Q$ の求解（層別） | 3.5 TFLOP 級（41 層） | 8.6 TFLOP 級（40 層） | 較正 8,192 token × $d_d \times d_m \times 2$。A 85.9 GFLOP/層、B 214.7 GFLOP/層 |
+| 重み畳み込みのみ（1 expert） | 約 16 GFLOP | 約 181 GFLOP | Step 6 §6.4 の式（`out × in × hidden_out × 2`）を §2.5 の dims へ代入 |
+| 重み畳み込み総計 | 168 TFLOP（10,496 expert） | 2,800 TFLOP（15,360 expert） | 同上 |
+| 挙動蒸留（1 expert・batch 256・20 step） | 約 97 GFLOP | 約 1.09 TFLOP | $6 \times \text{params} \times \text{batch} \times \text{steps}$、params ＝ §2.5 の nelem |
+| 挙動蒸留総計 | 約 1.02 PFLOP | 約 16.7 PFLOP | 同上 × expert 数 |
+| 総計の現実時間目安 | CPU 12 スレッド 50 GFLOP/s で約 5.7 h／GPU 実効 30 TFLOP/s で約 40 s | CPU で約 93 h／GPU で約 15 min〜数時間 | 実効値は**要実測**（`FNX_CPU_THREADS = 12` は prod conf の換算） |
+| 母艦 forward（較正・評価 10 万 token） | 約 21 分 | 約 21 分 | 8010 基準 78.4 tok/s（Step 6c §12.9 の実測） |
+| 母艦 shape 化後の容量 | 20,068.8 MiB（**157 バンク**） | 29,250.0 MiB（**229 バンク**） | §2.5 の容量計画 |
+| L3 席 16 GiB 枠との関係 | 157 バンク ≒ 19.6 GiB ＞ 16 GiB 枠 → 押し出し前提 | 229 バンク ≒ 28.6 GiB | Step 6a の席プール（上限厳守・writeback 0） |
+
+**読み方**：重み畳み込みだけなら GPU 数分（A）で終うスケール。挙動蒸留は 2 桁高いので、
+**「どの層を蒸留し、どれを畳み込みだけで満足するか」を層別の方針として決める**ことが 7 の実運用上の要点になる
+（§12 判断点 1 と 5）。
+
+---
+
+## 11. サブステップ分割（7a / 7b / 7c）と Gate 計画
+
+### 11.1 Step 7a — 共通契約とエンジン受け口（モデル非依存の土台）
+
+- 範囲：
+  1. `l7_hints`（§3 のスキーマ抽出器）＋ fingerprint。既存 `logs/tmp/s7_hetero_inspect.py` を本線へ移植する形で起こす。
+  2. `l7_scaffold` の**契約書**（関数 8 個 §4.2・禁止事項 §5.3・dry run 仕様 §5.4・キャッシュ鍵 §5.5）。
+  3. 検証サンドボックス（別プロセス＋timeout＋cgroup 枠＋合成テンソル）。
+  4. エンジン側受け口：母艦シグネチャ刻印（§9・判断点 4）、結晶 bank の**行レベル**検査、
+     Step 4d 差分 3 タグ／母艦互換結晶の取り込み口、劣化時の自動隔離（§8.3）。
+- ノブ（すべて既定 OFF）：`FNX_L7_ADOPT`（既定 `0`＝エンジン側は新しい provenance を読んでも無視）、
+  `FNX_L7_SIGNATURE_STRICT`（既定 `0`）、`FNX_L7_MAX_BANKS_PER_TICK`（既定 `2`）。
+- Gate A（CPU 単体・`CUDA_VISIBLE_DEVICES=""`）：ヒント抽出の決定性（2 回一致）・schema 版拒否・
+  `unknown_axes` 通過・閉じた鍵集合（未知キー拒否）の回帰・差分 3 タグと母艦互換 2 形の取り込み・
+  別母艦拒否（旧世代無傷）・既定 OFF で 0 印字 0 書込・ASan+UBSan error 0・TSan warning 0・変異検査。
+- Gate B：`cuobjdump` 差分 0 行（新規カーネル 0 のまま）。
+- Gate C：`--step7a-only`（Run 19a OFF 基準／Run 19b 刻印と取り込みのみ。約 4〜6 分）。
+
+### 11.2 Step 7b — 母艦推論による合成＋蒸留実行→6b 結晶化合流
+
+- 範囲：合成プロトコル（§5.1〜§5.6）・自己修復上限 3・dry run・キャッシュ。
+  合格アダプタで**検体 1 本分の層を蒸留**し、`l6_idle` 経由で `.bank128`（母艦シグネチャ刻印）を結晶化、
+  `.lock` 台帳編入 → `republish("l7distill")` → ルータ参加。
+- ノブ：`FNX_L7_DISTILL`（既定 `0`）、`FNX_L7_SCAFFOLD_DIR`、`FNX_L7_LLM_BASE_URL`（既定は Run 内 stage 母艦）、
+  `FNX_L7_MAX_REPAIR=3`、`FNX_L7_TARGET_LAYERS`（既定は少層数の試験層）、`FNX_L7_CALIB_TOKENS`。
+- Gate A：アダプタ検査（import 禁止・top-level・引数個数）、**壊れたアダプタを 4 手で fail-closed**、
+  合格キャッシュの 2 度目は LLM 呼び 0、cgroup 枠超過検出、蒸留出力の GSQ 往復・CRC。
+- Gate B：差分 0 行（`.cu` 非接触のまま）。
+- Gate C：`--step7b-only`（Run 20a OFF／Run 20b 合成→蒸留→結晶→無停止編入。約 6〜10 分。
+  作業用台帳のみ書き、終端で復元）。
+
+### 11.3 Step 7c — 検体 A・検体 B を**同一土台・同一コード合成経路**で通す
+
+- 範囲：2 検体を同じ土台（**コード変更 0・同じ scaffold バージョン**）で通し、以下を一次記録：
+  1. 検体 A（同語彙・小 $d_{\text{ff}}$）と検体 B（異語彙・MLA・大 $d_{\text{ff}}$）で
+     **生成されたアダプタが違うこと**（＝モデル非依存が効いている証拠）、
+  2. 合成プロンプトの実 token 数と占有比（§3.2 見積りとの差）、
+  3. 修復回数と fail-closed 0、
+  4. 母艦 shape 化後のバンクロ数（§2.5 の 157 / 229 と一致するか）、
+  5. 生成の健全性（U+FFFD 0・`temperature=0` 決定的再現）・PPL 退行 0・自動隔離の発動、
+  6. GPU 0 非接触（推論スループット劣化が枠内）・`Xid` 0 件・8010 自動復旧。
+- Gate C は `--step7c` / `--step7c-only`（Run 21a 基準 OFF／Run 21b 2 検体。約 10〜20 分）。
+
+### 11.4 1 行ログ契約
+
+- Step 7 のテレメトリは **`fnx: l7distill:`** プレフィックス 1 行（既定 OFF で印字 0 行）。
+- 追加欄は 6a / 6b と同じ位置（`-- <why>` の直前）に置き、**既存 Step 5a/5b/5c/6a/6b パーサの列数を壊さない**。
+- `/v1/l2/status` は 18 キーのまま（新規キーは足さない）。
+
+### 11.5 ノブ一覧（design-time・すべて既定完全 OFF）
+
+| ノブ | 既定 | 意味 |
+| --- | --- | --- |
+| `FNX_L7_ADOPT` | `0` | エンジン側が帰化 provenance を受け入れるかどうか |
+| `FNX_L7_SIGNATURE_STRICT` | `0` | 母艦シグネチャ不一致を拒否するか（既定は記録のみ） |
+| `FNX_L7_DISTILL` | `0` | 結晶化の入口（6b の `target=delta` 解禁とセット、判断点 1） |
+| `FNX_L7_MAX_BANKS_PER_TICK` | `2` | quiet 窓 1 tick あたりの結晶化量 |
+| `FNX_L7_SCAFFOLD_DIR` | 未設定 | 土台とアダプタキャッシュの置き場 |
+| `FNX_L7_LLM_BASE_URL` | Run 内 stage 母艦 | 合成の推論先（判断点 3） |
+| `FNX_L7_MAX_REPAIR` | `3` | 自己修復の上限（CLIP era と同値） |
+| `FNX_L7_TARGET_LAYERS` | 試験層のみ | 対象層数（判断点 5） |
+| `FNX_L7_CALIB_TOKENS` | `8192` | 較正 corpus の大きさ |
+
+---
+
+## 12. 実装前に人間が確定すべき判断点（5 点・推奨案が 1 行目）
+
+1. **目標表現：母艦互換フルエキスパートか、Step 4d 差分 3 タグか**
+   - 推奨：**母艦互換フルを本線、`LOWRANK_DELTA` は層別オプション**。
+     実測で母艦 shape 化は検体 A 0.984 倍・検体 B 6.09 倍の容量削減になり（§2.5）、
+     6b の `mother` 経路（`l6_idle.hpp:130-136`）が既に実機確定しているためリスクが最小。
+   - 代替：差分のみ。席を奪わずに済むが rank / MiB cap（`delta_fold.hpp:55-58` / `:81-84`）に収まる層が限定される。
+2. **実行サンドボックス方式**
+   - 推奨：**別プロセス＋AST 検査＋cgroup `memory.max` 枠＋timeout**（CLIP era `adapter_synth.py:1761-1813` に
+     枠だけ重ねる）。エンジン内常駐にしない。
+   - 代替：エンジン内スレッド。新規スレッド増が増え、RAM スパイクが本番枠へ跳ねる（Step 6c の枠実測と衝突）。
+3. **合成プロンプトの推論先**
+   - 推奨：**既定は Run 内 stage 母艦**（Gate A / Gate C で自分で起動したサーバー）。稼働中 8010 の quiet 窓は
+     `FNX_L7_LLM_BASE_URL` の opt-in。本番推論を合成で止めないため。
+   - 代替：8010 既定。コードの質（＝走らせる重みと同一のモデル）は上がるが、4 手 210 s 級を本番窓に乗せる。
+4. **母艦シグネチャの格納先**
+   - 推奨：**既存 `model_id` 文字列へ母艦 fingerprint を織る**。照合は `l4_catalog.hpp:361-365` と
+     `tier_catalog.hpp:714` / `:767` が既に無償で効き、`.idx` / manifest の鍵集合（`bank128.hpp:1197-1209`、
+     `tier_catalog.hpp:561-567`）を変えなくて済む。
+   - 代替 A：`.idx` へ `provenance` 1 キー追加（`only_keys` の拒否を外す＝版上げ＋stage ツール同時更新）。
+   - 代替 B：manifest 側へ載せる（`.idx` 非接触だが、エンジンが読まない欄になると意味が無い）。
+5. **初回検証の対象層数とドナー**
+   - 推奨：**検体 A の 1〜2 層で開始**（同語彙なので指標が素で読める）→ 通過後に検体 B の同層数。
+     両者で**アダプタが違うこと**を 7c の合格条件に含める（§11.3）。
+   - 代替：検体 B 先行。異語彙・MLA・大 $d_{\text{ff}}$ を一度で潰せるが、失敗時に原因切り分けが高い。
+
+---
+
+## 13. 実測の出处と未確認事項
+
+### 13.1 出处
+
+| データ | 出处 |
+| --- | --- |
+| 3 本のヘッダ実測（§2 全表） | `logs/tmp/s7_hetero_inspect.py` → `logs/tmp/s7_hetero_inspect.txt` [1]〜[10] / `.json` |
+| 構造ヒント実体とサイズ（§3） | 同 [11]、`logs/tmp/s7_hints/{mother,donorA,donorB}.json` |
+| 量子化型名の根拠 | `engine/third_party/strata-ggml/ggml/include/ggml.h:389-432`（`logs/tmp/s6_gguf_inspect.py` の TYPES 経由） |
+| CLIP 実績の全行番号 | `xmoe_rw` @ `2e852d3` の `src/xmoe_rw/{adapter_synth,distill_synth,header_catalog,llm_client,reading_guide,jit_synthesis,workers/jit_image_worker}.py`（read-only） |
+| エンジン受け口の全行番号 | `out/Strata` `main`（`c0b0315f6`、Step 6 マージ済み）の `engine/src/split/**`（read-only） |
+| Step 6a / 6b / 6c の実機確定 | `docs/step6_idle_quant_and_heterogeneous_routing_design.md` §10.8 / §11.9 / §12.9 / §13 |
+| 本番構成 | `/run/media/utamaru/SSD-PUTU3C/strata-tp/strata_tp.prod.conf:13`（`MEM_SWAP_MAX`）、`:20`（`VRAM_PCT`）、`:33`（`VRAM_RESERVE = 9.2`）、`:36`（`GPUS = 1,2`）、`:75`（`RTX5070_INDEX`）、`:79`（`MODEL_DIR`） |
+
+### 13.2 要確認（この設計で埋めていない点）
+
+- **較正 corpus の出所**：母艦とドナーの両方が「同じ内容」で応答できるテキストの最小集合。
+  語彙不一致（検体 B）では UTF-8 境界で揃える前提になるが、**件数・話題構成は未確定**。
+- **トークン数の実測**：§3.2 の見積りは `byte/4`・`byte/3` の線形推定。Gate A で母艦のトークナイザ実値を採る。
+- **dry run の枠サイズ**：CLIP era の tap（`[1,110,2560] → [1,77,2048]`）より MoE は 1 桁大きい。
+  「1 expert × 8 token」で充分か、層別に変えるかは 7a の実装時実験。
+- **学習率とステップ数の既定**：`3e-4` は CLIP era の実測（`jit_synthesis.py:190-198`）で、
+  MoE expert 重みの再学習に同じ値が合うかは**未検証**。
+- **PPL の測定器**：母艦の PPL をどの生成器・どの分割で測るか（同一 GGUF 内で完結させる方針は決まったが、
+  実装は未手）。
+- **GPU 1 蒸留**：将来 2 枚目を蒸留専任にする枠（`docs/step6_*:§3` の境界メモ）は 7 のスコープ外。
+
+---
+
+## 14. 変更履歴
+
+- v2（2026-12-25）：モデル非依存化。**特定モデル専用経路を全廃**し、CLIP 実績方式の
+  「母艦推論による蒸留コード生成」を中核へ移動（§1・§4・§5）。検体 A / B は同一土台の検証検体へ位置づけ変更。
+  検体 B（`DeepSeek-V4.1-Flash`）を一次比較へ編入（§2）、構造ヒントスキーマとサイズ実測（§3）、
+  CLIP era の実装行番号表（§4.3）、7a / 7b / 7c の再編（§11）、判断点 5 点（§12）。
+- v1（2026-12-25）：`Qwen4-35B-A3B` 第 1 弾・`DeepSeek` 第 2 弾という分割での起案。

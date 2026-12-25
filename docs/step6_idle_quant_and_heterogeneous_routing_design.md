@@ -1240,3 +1240,4 @@ WARN 1 件の中身を誇張なく置く。
 - **次は Step 7（§6）**: 最初の異種ターゲットは `Qwen4-35B-A3B`（`pre=qwen4` / 次元差 / Q4_K_M）。量子化差は 6b の
   gather + L2 FP16 展開で吸収し、次元・残差座標系差は代数畳み込み（`W'_{gate} = (W_{gate} + \Delta W) P`）と
   挙動蒸留で寄せる。6b で温存した差分 3 タグ（`bank128.hpp:77-79`）が Step 7 の差分保存口になる。
+- **Step 7 の設計は `docs/step7_heterogeneous_distillation_and_naturalization_design.md` へ移った**（任意の（母艦, ドナー）ペアを扱う汎用基盤として起案。上記の Qwen4 前提は 7 の中の「検証検体 A」に格下げ）。
