@@ -824,9 +824,11 @@ def expert_rows(donor_hint, layer, read_handle):
             break
     dims, type_name = [4, 4], "F32"
     for w in ("gate", "up", "down"):
-        got = (row.get(w) or {}).get("dims")
+        # the donor's own per-expert shape: the same drop-the-expert-axis rule the fold uses, so the
+        # handle is asked for a whole row and never answers a truncation note
+        got = _row_dims(donor_hint, layer, w)
         if got:
-            dims = list(got[-2:])
+            dims = list(got)
             type_name = (row.get(w) or {}).get("type") or "F32"
             break
     out = []
@@ -894,11 +896,20 @@ def _nest(flat, shape):
 
 
 def teacher_targets(mother_hint, donor_rows, layer):
+    # A bridge that only re-arranges bytes measures itself against its own arrangement: the donor's
+    # values in the mother's coordinates, placed straight from the rows (not through fold_expert).  A
+    # fold that keeps every value scores 1.0; one that reads the wrong rows, reorders them or leaves
+    # holes scores low.  A real bridge answers behaviour here instead -- the floor is the same rule.
     want = _mother_rows(mother_hint, layer)[0]
-    src = list((donor_rows[0].get("values") or [])) if donor_rows else []
+    first = donor_rows[0] if donor_rows else {}
+    dims = [int(d) for d in (first.get("dims") or [])]
+    src = list(first.get("values") or [])
+    rows_n, cols_n = (dims[-2], dims[-1]) if len(dims) >= 2 else (want[0], want[1])
     out = []
-    for i in range(want[0] * want[1]):
-        out.append(src[i] if i < len(src) else 0.0)
+    for r in range(want[0]):
+        for c in range(want[1]):
+            idx = (r % max(rows_n, 1)) * max(cols_n, 1) + (c % max(cols_n, 1))
+            out.append(src[idx] if idx < len(src) else 0.0)
     return _nest(out, [want[0], want[1]])
 
 

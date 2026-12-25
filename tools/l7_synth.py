@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""l7_synth.py -- the mother writes the bridge between two portraits (docs/step7_heterogeneous_distillation_and_naturalization_design.md 5, 11.2).
+
+    python3 tools/l7_synth.py version
+    python3 tools/l7_synth.py prompt --hint-mother M.json --hint-donor D.json [--meta-out m.json]
+    python3 tools/l7_synth.py synthesize --hint-mother M.json --hint-donor D.json \
+            --state-dir DIR --base-url http://127.0.0.1:8099 [--model NAME] [--max-repair 3] \
+            [--adapter-out bridge.py] [--meta-out synth.json] [--prose GUIDE]
+
+The loop is the CLIP-era one (xmoe_rw/src/xmoe_rw/adapter_synth.py:19, :453, :477, :494, :638) wearing
+this design's clothes: two JSON portraits and one fixed contract go to a chat endpoint that speaks the
+OpenAI shape, one python file comes back, and the harness next door (`l7_scaffold.py`) decides whether
+it is a bridge or a hallucination.  A refusal is fed back with the specific violation, up to
+`--max-repair` rounds; past that nothing is written anywhere and the run says so.
+
+Three things make this model-independent rather than pair-specific:
+
+  * the request names no model, no architecture and no vendor -- it carries the two hint JSONs
+    (`l7_hints.py`, header-only) and the contract rendered out of `l7_scaffold`'s own tables, so the
+    sentences the mother reads are the same sentences for any (mother, donor) pair;
+  * the answer is graded twice before it is kept -- lint (`scaffold.lint_source`) then a dry run in a
+    separate interpreter on synthetic tensors (`scaffold.run_sandboxed`) -- and only a graded file is
+    cached under `(mother fingerprint, donor fingerprint, scaffold version)`;
+  * the cache key holds no prose, so rewording the reading guide below re-solves nothing.
+
+Nothing here writes a bank, touches a GGUF or opens a manifest: the bridge is maths, and `l7_distill.py`
+is the one that lands bytes.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import l7_hints as hints  # noqa: E402
+import l7_scaffold as scaffold  # noqa: E402
+
+#: Bumped when the request's shape changes, so a run can tell two prompts apart. Not in the cache key:
+#: a different sentence has to re-solve nothing that a verified bridge already answered.
+SYNTH_PROTOCOL_VERSION = 1
+#: The CLIP-era ceiling, kept at the same number (xmoe_rw/src/xmoe_rw/adapter_synth.py:77).
+DEFAULT_MAX_REPAIR = 3
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_MAX_TOKENS = 8192
+DEFAULT_ASK_TIMEOUT_S = 300.0
+#: A repair round reads the complaints, not a stack dump; the tail of a stderr is enough to fix a typo.
+MAX_FEEDBACK_CHARS = 6000
+#: A bridge that got cut mid-line parses but answers nothing, so one cheap look beats one repair round
+#: (xmoe_rw/src/xmoe_rw/adapter_synth.py:530).
+TRUNCATION_LOOKFOR = ("def ", "return ", "import ")
+
+#: What each hook owes the harness. The arity itself is `scaffold.REQUIRED_HOOKS`; this is the sentence
+#: beside it, and it says nothing about which model either side of the bridge happens to be.
+HOOK_NOTES = {
+    "pair_layers": "(mother_hint, donor_hint) -> [(mother_layer, donor_layer, why)]  # every layer index "
+                   "inside the hint that names it",
+    "residual_maps": "(mother_hint, donor_hint, pair) -> per-layer maps  # how a donor coordinate becomes a "
+                     "mother coordinate; identity-shaped maps are a fine answer",
+    "expert_rows": "(donor_hint, layer, read_handle) -> (gate_rows, up_rows, down_rows)  # read the donor "
+                   "through the handle only: read_handle.read(name, dims, type_name)",
+    "fold_expert": "(rows, maps, mother_hint, layer) -> three tensors in the mother's shapes, finite",
+    "teacher_targets": "(mother_hint, donor_rows, layer) -> targets the loss measures against, finite",
+    "loss": "(prediction, target, weight, state) -> one finite scalar",
+    "quant_target_for": "(layer_hint, source_type_name) -> a ggml type name the crystallizer also answers",
+    "calibrate_router": "(mother_hint, donor_hint, logits_sample) -> one or more strictly positive scalars",
+}
+
+
+def version_block():
+    return {"synth_protocol_version": SYNTH_PROTOCOL_VERSION,
+            "adapter_api_version": scaffold.ADAPTER_API_VERSION,
+            "hint_schema_version": hints.HINT_SCHEMA_VERSION,
+            "scaffold_version": list(scaffold.SCAFFOLD_VERSION),
+            "scaffold_tag": scaffold.scaffold_version_tag()}
+
+
+def contract_text():
+    """The fixed contract, rendered from the harness's own tables so the two can never drift apart."""
+    hooks = "\n".join("  %s%s" % (name, HOOK_NOTES.get(name, ""))
+                      for name in sorted(scaffold.REQUIRED_HOOKS))
+    arity = ", ".join("%s/%d" % (n, scaffold.REQUIRED_HOOKS[n]) for n in sorted(scaffold.REQUIRED_HOOKS))
+    band = scaffold.ROUTER_BAND
+    return "\n".join((
+        "A bridge is one python module of pure functions. It is graded by a harness, not by a human.",
+        "",
+        "MUST define exactly these functions (name/argument count is the contract: %s):" % arity,
+        hooks,
+        "",
+        "MUST declare ADAPTER_API_VERSION = %d at module level." % scaffold.ADAPTER_API_VERSION,
+        "MAY import only: %s." % ", ".join(scaffold.ALLOWED_MODULES),
+        "MUST NOT call any of: %s." % ", ".join(sorted(set(scaffold.FORBIDDEN_CALLS))),
+        "MUST NOT touch a file, a socket, a subprocess, an environment variable or a dunder attribute.",
+        "MUST NOT do work at import time: a module body is imports, defs, constants and guards only.",
+        "quant_target_for MUST answer one of the type names the crystallizer itself answers: %s."
+        % ", ".join(scaffold.QUANT_ANSWERS),
+        "calibrate_router coefficients are expected inside the band (%.3g, %.3g); a coefficient outside it "
+        "means the coordinate system is wrong, not the layer." % (band[0], band[1]),
+        "",
+        "Answer with exactly one fenced python code block and nothing outside it.",
+    ))
+
+
+def prose_default():
+    """The reading guide. Deliberately outside the cache key: re-teaching this must not re-solve a pair."""
+    return "\n".join((
+        "How to read the two portraits.",
+        "",
+        "- Both are JSON. `dims` carries d_model, the expert d_ff, the block count and the expert count; "
+        "`experts.signature_table` carries, per layer signature, the tensor names, shapes and ggml types of "
+        "gate, up and down. Read the numbers from there: do not assume a layout, an axis order or a name.",
+        "- `vocab` says whether the two files share a tokenizer. A shared tokenizer is an opportunity to "
+        "match rows by token; an unshared one means you match them by what the rows do, never by a name.",
+        "- `unknown_axes` lists what the header reader could not place. Treat every entry there as a question "
+        "the bridge must answer defensively, not as a shape to guess at.",
+        "- The donor may have more or fewer blocks, a wider or narrower expert, a different attention shape and "
+        "a different quantization type than the mother. The mother's shapes are the only shapes the answer has "
+        "to satisfy.",
+        "- A bridge that pads, slices or projects to reach the mother's shapes is correct. A bridge that "
+        "raises because one number is not the number it expected is a bug in the bridge.",
+        "- Write the boring version that works for any pair before you write the clever version. The harness "
+        "grades finite numbers, exact mother shapes and a loss that goes down.",
+    ))
+
+
+def _hint_blob(hint):
+    return json.dumps(hint, sort_keys=True, separators=(",", ":"), default=hints.hint_value)
+
+
+def build_messages(hint_mother, hint_donor, prose=None, errors=None, round_index=0):
+    """The four-layer request design 5.1 fixes: role, contract, the pair, and (repair only) the complaints."""
+    guide = prose if prose else prose_default()
+    messages = [
+        {"role": "system", "content": "You write small python bridges between two model portraits. You are "
+                                      "graded by a machine that runs your file on synthetic tensors. You "
+                                      "invent nothing you were not given, and you never name a model."},
+        {"role": "user", "content": "The contract:\n\n%s\n\nA bridge that already answers it, so you can see "
+                                    "the shape of a passing file (adapt it, do not copy it blindly):\n\n"
+                                    "```python\n%s```\n\n%s" % (contract_text(), scaffold.DEMO_ADAPTER, guide)},
+        {"role": "user", "content": "The mother portrait:\n\n%s\n\nThe donor portrait:\n\n%s\n\nWrite the "
+                                    "bridge for exactly this pair, in one fenced python block."
+                         % (_hint_blob(hint_mother), _hint_blob(hint_donor))},
+    ]
+    if errors:
+        body = ["The previous attempt (round %d) was refused. Fix exactly this:" % int(round_index)]
+        for line in errors[:12]:
+            body.append("- %s" % str(line)[:400])
+        body.append("")
+        body.append("Answer with one fenced python block again, and do not repeat the refusal.")
+        messages.append({"role": "user", "content": "\n".join(body)[:MAX_FEEDBACK_CHARS]})
+    return messages
+
+
+def looks_truncated(code):
+    """A cut answer is a refusal we can name, not a syntax error to be discovered by the lint."""
+    if not code.strip():
+        return True
+    tail = code.rstrip()
+    if tail.endswith(":") or tail.endswith(",") or tail.endswith("\\"):
+        return True
+    if "\n" not in code and not any(t in code for t in TRUNCATION_LOOKFOR):
+        return True
+    try:
+        compile(code, "bridge.py", "exec")
+    except SyntaxError:
+        return True
+    return False
+
+
+def extract_source(text):
+    """One fenced python block, or the whole answer when the answer is already python (adapter_synth.py:494)."""
+    if not text:
+        return "", "the endpoint answered with nothing"
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    picked = None
+    for block in blocks:
+        if "def " in block:
+            picked = block
+            break
+    if picked is None and blocks:
+        picked = blocks[0]
+    if picked is None:
+        if "def " in text and "ADAPTER_API_VERSION" in text:
+            picked = text
+        else:
+            return "", "the answer holds no python code block"
+    if "ADAPTER_API_VERSION" not in picked:
+        return picked, "the answer forgot to sign itself with ADAPTER_API_VERSION"
+    return picked, ""
+
+
+def chat_url(base_url):
+    base = str(base_url or "").rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
+def ask(base_url, model, messages, timeout=DEFAULT_ASK_TIMEOUT_S, api_key="", max_tokens=DEFAULT_MAX_TOKENS,
+        temperature=DEFAULT_TEMPERATURE):
+    """One /v1/chat/completions call, stdlib only, and every failure answered as a refusal instead of a stack."""
+    url = chat_url(base_url)
+    if not url:
+        return {"ok": False, "text": "", "usage": {}, "error": "no base url was given"}
+    payload = {"model": model or "default", "messages": messages, "temperature": float(temperature),
+               "max_tokens": int(max_tokens), "stream": False}
+    raw = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=raw, method="POST")
+    req.add_header("Content-Type", "application/json")
+    key = api_key or os.environ.get("FNX_L7_API_KEY") or os.environ.get("STRATA_API_KEY") or ""
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
+    started = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as done:
+            code = int(getattr(done, "status", 200) or 200)
+            body = done.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        tail = b""
+        try:
+            tail = exc.read()[:400]
+        except Exception:
+            pass
+        return {"ok": False, "text": "", "usage": {}, "elapsed_sec": round(time.time() - started, 3),
+                "error": "HTTP %s from %s: %s" % (exc.code, url, tail.decode("utf-8", "replace").strip())}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"ok": False, "text": "", "usage": {}, "elapsed_sec": round(time.time() - started, 3),
+                "error": "cannot reach %s: %s" % (url, exc)}
+    elapsed = round(time.time() - started, 3)
+    if code != 200:
+        return {"ok": False, "text": "", "usage": {}, "elapsed_sec": elapsed,
+                "error": "HTTP %s from %s" % (code, url)}
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return {"ok": False, "text": "", "usage": {}, "elapsed_sec": elapsed,
+                "error": "%s answered something that is not json" % url}
+    if isinstance(doc, dict) and doc.get("error"):
+        return {"ok": False, "text": "", "usage": {}, "elapsed_sec": elapsed,
+                "error": "the endpoint answered with an error: %s" % str(doc["error"])[:400]}
+    choices = (doc or {}).get("choices") or []
+    if not choices:
+        return {"ok": False, "text": "", "usage": {}, "elapsed_sec": elapsed,
+                "error": "%s answered with no choices" % url}
+    message = choices[0].get("message") or {}
+    text = message.get("content") or ""
+    if not text and isinstance(message.get("reasoning_content"), str):
+        text = message.get("reasoning_content")
+    return {"ok": bool(text), "text": text, "usage": (doc or {}).get("usage") or {},
+            "finish": choices[0].get("finish_reason") or "", "elapsed_sec": elapsed,
+            "error": "" if text else "%s answered with no content" % url}
+
+
+def grade(source, hint_mother, hint_donor, timeout=scaffold.DEFAULT_VERIFY_TIMEOUT_S,
+          max_rss_bytes=scaffold.DEFAULT_MAX_RSS_BYTES, cgroup_dir=None, require_cgroup=False):
+    """lint, then the dry run. Returns a flat answer the repair loop and the metadata can both read."""
+    lint = scaffold.lint_source(source)
+    out = {"ok": False, "stage": "", "errors": [], "checks": [], "lint_errors": [], "verdict_errors": [],
+           "peak_rss_bytes": 0, "elapsed_verify_sec": 0.0}
+    if not lint["ok"]:
+        out["stage"] = "lint"
+        out["lint_errors"] = list(lint["errors"])
+        out["errors"] = list(lint["errors"])
+        return out
+    verdict = scaffold.run_sandboxed(source, hint_mother, hint_donor, timeout=timeout,
+                                     max_rss_bytes=max_rss_bytes, cgroup_dir=cgroup_dir,
+                                     require_cgroup=require_cgroup, lint=lint)
+    out["elapsed_verify_sec"] = float(verdict.get("elapsed_sec") or 0.0)
+    out["checks"] = [{"name": c.get("name"), "ok": bool(c.get("ok")), "note": c.get("note", "")}
+                     for c in (verdict.get("checks") or [])]
+    out["peak_rss_bytes"] = int(verdict.get("peak_rss_bytes") or 0)
+    if not verdict.get("ok"):
+        out["stage"] = "sandbox"
+        out["verdict_errors"] = list(verdict.get("errors") or [])
+        tail = [str(l) for l in (verdict.get("stderr_tail") or [])]
+        if tail:
+            out["verdict_errors"] = out["verdict_errors"] + ["stderr: " + l for l in tail[-3:]]
+        out["errors"] = out["verdict_errors"]
+        return out
+    out["ok"] = True
+    out["stage"] = "passed"
+    return out
+
+
+def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_repair=DEFAULT_MAX_REPAIR,
+               prose=None, api_key="", ask_timeout=DEFAULT_ASK_TIMEOUT_S, max_tokens=DEFAULT_MAX_TOKENS,
+               temperature=DEFAULT_TEMPERATURE, timeout=scaffold.DEFAULT_VERIFY_TIMEOUT_S,
+               max_rss_bytes=scaffold.DEFAULT_MAX_RSS_BYTES, cgroup_dir=None, require_cgroup=False,
+               adapter_out="", meta_out="", mother_fp="", donor_fp="", allow_cached=True, ask_fn=None):
+    """The loop: cache, then at most 1 + max_repair rounds, then nothing at all.
+
+    `ask_fn` is the seam the tests drive -- a callable(messages) -> the same shape `ask` returns -- so a
+    Gate A run can hold a mother that answers badly on purpose without a GPU anywhere."""
+    mother_fp = mother_fp or hints.fingerprint_of(hint_mother)
+    donor_fp = donor_fp or hints.fingerprint_of(hint_donor)
+    meta = {"ok": False, "stage": "", "refused_stage": "", "cache_hit": False, "attempts": 0,
+            "max_repair": int(max_repair),
+            "protocol": version_block(), "mother_fingerprint": mother_fp, "donor_fingerprint": donor_fp,
+            "base_url": base_url, "model": model, "attempt_log": [], "ask_calls": 0,
+            "prompt_bytes": 0, "reply_bytes_total": 0, "tokens": {"prompt": 0, "completion": 0, "total": 0},
+            "elapsed_synth_sec": 0.0, "elapsed_verify_sec": 0.0, "path": None, "source_sha256": None,
+            "checks": [], "errors": [], "wrote": []}
+    started = time.time()
+
+    if allow_cached and state_dir and mother_fp and donor_fp:
+        cached = scaffold.load_entry(state_dir, mother_fp, donor_fp)
+        if cached["ok"]:
+            meta.update({"ok": True, "stage": "cached", "cache_hit": True, "path": cached["path"],
+                         "source_sha256": (cached.get("record") or {}).get("source_sha256")})
+            if adapter_out:
+                with open(adapter_out, "w", encoding="utf-8") as fh:
+                    fh.write(cached["source"])
+                meta["wrote"].append(adapter_out)
+            meta["elapsed_synth_sec"] = round(time.time() - started, 3)
+            if meta_out:
+                _write_meta(meta_out, meta)
+            return meta
+
+    if not ask_fn:
+        url = chat_url(base_url)
+        if not url:
+            meta["stage"] = "no-endpoint"
+            meta["errors"] = ["no bridge is cached and no base url was given: nothing was written"]
+            meta["elapsed_synth_sec"] = round(time.time() - started, 3)
+            if meta_out:
+                _write_meta(meta_out, meta)
+            return meta
+
+    feedback, source, graded = [], "", None
+    for round_index in range(0, int(max_repair) + 1):
+        messages = build_messages(hint_mother, hint_donor, prose, feedback, round_index)
+        meta["prompt_bytes"] = len(json.dumps(messages).encode("utf-8"))
+        reply = (ask_fn(messages) if ask_fn else
+                 ask(base_url, model, messages, timeout=ask_timeout, api_key=api_key, max_tokens=max_tokens,
+                     temperature=temperature))
+        meta["ask_calls"] += 1
+        usage = reply.get("usage") or {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            short = key.split("_")[0]
+            try:
+                meta["tokens"][short] += int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        text = reply.get("text") or ""
+        meta["reply_bytes_total"] += len(text.encode("utf-8"))
+        entry = {"attempt": round_index + 1, "ask_ok": bool(reply.get("ok")), "ask_error": reply.get("error", ""),
+                 "finish": reply.get("finish", ""), "reply_bytes": len(text.encode("utf-8")),
+                 "ask_elapsed_sec": reply.get("elapsed_sec", 0.0), "refused": "", "grade_stage": "",
+                 "lint_errors": [],
+                 "verdict_errors": [], "checks_ok": 0}
+        meta["attempt_log"].append(entry)
+        if not reply.get("ok"):
+            feedback = [reply.get("error") or "the endpoint gave nothing"]
+            continue
+        source, why = extract_source(text)
+        if why and looks_truncated(source):
+            feedback = [why + " (the answer looks cut off: %d byte(s) of python, no complete module)"
+                        % len(source.encode("utf-8"))]
+            entry["refused"] = feedback[0]
+            continue
+        if why:
+            feedback = [why]
+            entry["refused"] = why
+            continue
+        graded = grade(source, hint_mother, hint_donor, timeout=timeout, max_rss_bytes=max_rss_bytes,
+                       cgroup_dir=cgroup_dir, require_cgroup=require_cgroup)
+        meta["elapsed_verify_sec"] += graded["elapsed_verify_sec"]
+        entry["grade_stage"] = graded["stage"]
+        entry["lint_errors"] = graded["lint_errors"]
+        entry["verdict_errors"] = graded["verdict_errors"]
+        entry["checks_ok"] = sum(1 for c in graded["checks"] if c["ok"])
+        if graded["ok"]:
+            meta["attempts"] = round_index + 1
+            meta["checks"] = graded["checks"]
+            meta["peak_rss_bytes"] = graded["peak_rss_bytes"]
+            if state_dir and mother_fp and donor_fp:
+                committed = scaffold.commit_entry(state_dir, mother_fp, donor_fp, source,
+                                                  {"ok": True, "errors": [], "checks": graded["checks"],
+                                                   "peak_rss_bytes": graded["peak_rss_bytes"]})
+                if not committed["ok"]:
+                    meta["stage"] = "cache-refused"
+                    meta["errors"] = [committed["reason"]]
+                    break
+                meta["path"] = committed["path"]
+            meta["source_sha256"] = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            meta["ok"] = True
+            meta["stage"] = "synthesized"
+            if adapter_out:
+                with open(adapter_out, "w", encoding="utf-8") as fh:
+                    fh.write(source)
+                meta["wrote"].append(adapter_out)
+            break
+        # Which half of the harness said no is worth keeping: a lint refusal is a sentence the mother can
+        # fix, a dry-run refusal is a number, and the loop record is what a human reads afterwards.
+        meta["refused_stage"] = graded["stage"]
+        feedback = graded["errors"] or ["the harness refused it without saying why"]
+
+    if not meta["ok"] and not meta["stage"]:
+        meta["stage"] = "fail-closed"
+    if not meta["ok"]:
+        last = meta["attempt_log"][-1] if meta["attempt_log"] else {}
+        meta["errors"] = (last.get("lint_errors") or last.get("verdict_errors") or
+                          [last.get("refused") or last.get("ask_error") or "no attempt was made"])
+        if meta["stage"] == "fail-closed":
+            meta["errors"] = list(meta["errors"]) + [
+                "gave up after %d attempt(s) and %d repair round(s): nothing was cached and nothing was written"
+                % (meta["ask_calls"], int(max_repair))]
+    meta["attempts"] = meta["attempts"] or meta["ask_calls"]
+    meta["elapsed_synth_sec"] = round(time.time() - started, 3)
+    if meta_out:
+        _write_meta(meta_out, meta)
+    return meta
+
+
+def _write_meta(path, meta):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, sort_keys=True, indent=1)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def _read_hint(path):
+    if not path:
+        raise SystemExit("a hint json is required: --hint-mother and --hint-donor")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="ask the mother to write the bridge, and grade what it wrote")
+    sub = ap.add_subparsers(dest="cmd")
+
+    def add_pair(p):
+        p.add_argument("--hint-mother", required=True, help="the mother portrait from tools/l7_hints.py")
+        p.add_argument("--hint-donor", required=True, help="the donor portrait from tools/l7_hints.py")
+
+    v = sub.add_parser("version", help="the protocol and the scaffold this request is built against")
+
+    p = sub.add_parser("prompt", help="print the request this pair would get, without asking anybody")
+    add_pair(p)
+    p.add_argument("--prose", help="replace the reading guide (never part of a cache key)")
+    p.add_argument("--json", action="store_true", help="print the messages as json instead of text")
+    p.add_argument("--meta-out", help="write the size accounting here")
+
+    s = sub.add_parser("synthesize", help="ask, lint, dry-run, repair, cache")
+    add_pair(s)
+    s.add_argument("--state-dir", required=True, help="where the verified bridges live (scaffold cache)")
+    s.add_argument("--base-url", default=os.environ.get("FNX_L7_LLM_BASE_URL", ""),
+                   help="the endpoint to ask (a stage mother by default; design 12 point 3)")
+    s.add_argument("--model", default=os.environ.get("FNX_L7_LLM_MODEL", ""), help="the model field to send")
+    s.add_argument("--api-key", default="", help="bearer token; FNX_L7_API_KEY / STRATA_API_KEY also work")
+    s.add_argument("--max-repair", type=int, default=int(os.environ.get("FNX_L7_MAX_REPAIR", DEFAULT_MAX_REPAIR)))
+    s.add_argument("--prose", help="replace the reading guide (never part of a cache key)")
+    s.add_argument("--ask-timeout", type=float, default=DEFAULT_ASK_TIMEOUT_S)
+    s.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    s.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    s.add_argument("--timeout", type=float, default=scaffold.DEFAULT_VERIFY_TIMEOUT_S)
+    s.add_argument("--memory-max-bytes", type=int, default=scaffold.DEFAULT_MAX_RSS_BYTES)
+    s.add_argument("--cgroup", help="a delegated cgroup v2 directory to join for memory.max")
+    s.add_argument("--require-cgroup", action="store_true", help="refuse the dry run when the frame is missing")
+    s.add_argument("--no-cache", action="store_true", help="ask even when this pair is already answered")
+    s.add_argument("--adapter-out", help="write the accepted bridge here")
+    s.add_argument("--meta-out", help="write the machine-readable loop record here")
+
+    r = sub.add_parser("resolve", help="is this pair already answered? (0 yes, 1 no)")
+    r.add_argument("--state-dir", required=True)
+    r.add_argument("--mother-fp", required=True)
+    r.add_argument("--donor-fp", required=True)
+
+    if not argv:
+        argv = sys.argv[1:]
+    if not argv:
+        argv = ["version"]
+    a = ap.parse_args(argv)
+
+    if a.cmd in (None, "version"):
+        print(json.dumps(dict(version_block(), required_hooks=dict(sorted(scaffold.REQUIRED_HOOKS.items())),
+                              quant_answers=scaffold.QUANT_ANSWERS,
+                              max_repair_default=DEFAULT_MAX_REPAIR), sort_keys=True))
+        return 0
+    if a.cmd == "resolve":
+        answer = scaffold.load_entry(a.state_dir, a.mother_fp, a.donor_fp)
+        print(json.dumps(dict((k, v) for k, v in answer.items() if k != "source"), sort_keys=True))
+        return 0 if answer["ok"] else 1
+
+    mother, donor = _read_hint(a.hint_mother), _read_hint(a.hint_donor)
+    prose = None
+    if a.prose:
+        with open(a.prose, encoding="utf-8") as fh:
+            prose = fh.read()
+
+    if a.cmd == "prompt":
+        messages = build_messages(mother, donor, prose)
+        blob = json.dumps(messages, sort_keys=True, indent=1) if a.json else \
+            "\n\n----\n\n".join("[%s]\n%s" % (m["role"], m["content"]) for m in messages)
+        sys.stdout.write(blob + "\n")
+        if a.meta_out:
+            _write_meta(a.meta_out, {"protocol": version_block(), "prompt_bytes": len(blob.encode("utf-8")),
+                                     "hint_mother_bytes": len(_hint_blob(mother).encode("utf-8")),
+                                     "hint_donor_bytes": len(_hint_blob(donor).encode("utf-8")),
+                                     "messages": len(messages)})
+        return 0
+
+    meta = synthesize(mother, donor, a.state_dir, base_url=a.base_url, model=a.model, max_repair=a.max_repair,
+                      prose=prose, api_key=a.api_key, ask_timeout=a.ask_timeout, max_tokens=a.max_tokens,
+                      temperature=a.temperature, timeout=a.timeout, max_rss_bytes=a.memory_max_bytes,
+                      cgroup_dir=a.cgroup, require_cgroup=a.require_cgroup, adapter_out=a.adapter_out,
+                      meta_out=a.meta_out, allow_cached=not a.no_cache)
+    print(json.dumps(dict((k, v) for k, v in meta.items()
+                          if k not in ("attempt_log", "checks")), sort_keys=True))
+    return 0 if meta["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

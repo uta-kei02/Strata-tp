@@ -669,6 +669,18 @@ MAX_MODEL_ID = 256                   # the ceiling the C++ side holds a model_id
 _HEX32_64 = re.compile(r"\A[0-9a-f]+\Z")
 
 
+def fingerprint_of(hint):
+    """The header fingerprint a portrait carries, wherever the schema wrote it.
+
+    Schema v1 puts it at `identity.fingerprint` (`collect_shards` answers it bare, and the portrait line
+    copies it at :547).  Both spellings are read here because one fact -- "which file is this" -- decides
+    both a cache key and a stamp: a reader that missed one would re-ask the mother for a bridge it has
+    already verified, and re-weave a name that is already woven."""
+    doc = hint or {}
+    ident = doc.get("identity") or {}
+    return str(ident.get("fingerprint") or doc.get("fingerprint") or "")
+
+
 def stamp_of(fingerprint):
     """The 16 hex digits a stamp carries, or None when that is not a mother fingerprint.
 
