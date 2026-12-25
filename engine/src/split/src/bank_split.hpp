@@ -633,6 +633,12 @@ inline bool original_asset(const std::string& path_knob, const std::string& tier
 // The one thing no single file can say is here: two banks of one model that both claim row 12. A duplicated row is
 // not a slower cache, it is two seats for one expert, and the eviction that follows reads the second seat as if it
 // were somebody the router had never asked about.
+//
+// And the row a line claims is the *anchored* one: `global_row = asset.row_base + idx_row_id` (src/l4_catalog.hpp:20,
+// filled in at :470 and :505, and spelled the same way by this tool's own `anchors` pass, tools/bank_split_main.cpp:385).
+// A ledger that mixes a cut numbered from its own 0 with one numbered from somewhere else -- Step 6b's crystallized
+// banks, which start at 0, beside a Step 4 cut anchored at 24064 -- claims two different experts with the same number
+// twice. Compare the raw ids and that reads as a double seat, and the tool refuses a ledger the engine reads happily.
 inline bool verify_ledger(const tier::Manifest& m, std::size_t* banks_out, std::size_t* rows_out, std::string& err) {
     if (!m.check(err)) return false;
     // Step 4d: two shelves, two uniqueness rules. A whole-row bank and a difference bank written over the same row
@@ -691,8 +697,10 @@ inline bool verify_ledger(const tier::Manifest& m, std::size_t* banks_out, std::
             // banks in one ledger naming the same basis number five times is five banks, not five claims on one
             // expert. The shelf below therefore looks at model rows only, exactly as the engine's table does.
             if (book::delta_tag(idx.tag) && idx.rows[r].row_id >= fnx::delta::DELTA_META_ROW_ID0) continue;
-            if (book::delta_tag(idx.tag)) delta_ids.push_back(idx.rows[r].row_id);
-            else ids.push_back(idx.rows[r].row_id);
+            // The anchor is asked of the ledger line, not of the index: the index only ever knows its own numbering.
+            const long long anchor = a.row_base + idx.rows[r].row_id;
+            if (book::delta_tag(idx.tag)) delta_ids.push_back(anchor);
+            else ids.push_back(anchor);
         }
         ++banks;
         rows += idx.rows.size();

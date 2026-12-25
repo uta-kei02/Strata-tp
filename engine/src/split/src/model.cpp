@@ -244,6 +244,23 @@ double drop_credit_gib() {
     return tpopt::env_num("FNX_MLOCK_CREDIT_GIB", 5.0);
 }
 
+// FNX_TABLE_PREFAULT (design step6 3.4-2): whether the start also *reads* the part of a word table the lock account
+// could not lock. 1, the default, is what this engine has done since the first 27b run: 16 threads touch one byte of
+// every page (src/memlock.hpp:211-214), so a 27.5 GiB PLE table is fully faulted before the first token. On a 16 GB class
+// box that read-in is the pressure itself -- the pages are clean file pages the kernel can take back, but taking them
+// back is exactly what the next gathered row pays for, and the cgroup charges them while they are there. 0 leaves the
+// bytes past the locked prefix to demand paging: the lock the account allowed is still taken, and a row the host
+// gathers that is not resident costs one read of the model file.
+static bool table_prefault() {
+    return env_int("FNX_TABLE_PREFAULT", 1) != 0;
+}
+
+// What the "It runs as usual." sentence says when the read-in was declined (src/memlock.hpp's standing sentence
+// promises it, so the promise has to change with the choice).
+static const char* const kDemandPagingTail =
+    "Its rows are left to demand paging (FNX_TABLE_PREFAULT=0): a row the host gathers that is not in memory costs "
+    "one read of the model file, and only if the PC runs short of memory can long prompts slow down.";
+
 // The host-read tables locked in RAM as far as this machine lets the engine (memlock.hpp): the memory-lock limit raised as far as the hard limit allows, the free RAM
 // respected, the parts locked in the order given, the rest read into memory by the same 16 threads. Never a failed start because of the lock. Returns the one log
 // line (empty when everything is locked); it is printed here too.
@@ -253,7 +270,7 @@ double drop_credit_gib() {
 // takes it back once the tier has handed those copies back. done, when a caller hands one over, keeps what was asked
 // for and how far the lock got, which is all that tail needs. Both default to the way it was before.
 std::string lock_tables(const std::vector<const Tensor*>& ts, uint64_t hold_back = 0,
-                        std::vector<Model::TableLock>* done = nullptr) {
+                        std::vector<Model::TableLock>* done = nullptr, bool read_in = true) {
     std::vector<LockPart> parts;
     uint64_t want = 0;
     for (const Tensor* t : ts) {
@@ -273,12 +290,12 @@ std::string lock_tables(const std::vector<const Tensor*>& ts, uint64_t hold_back
         why = "holding back " + size_text((double) hold_back) +
               " of what this account may lock for the copy the expert tier hands back after the load";
     }
-    const LockOutcome out = lock_parts(parts, env);
+    const LockOutcome out = lock_parts(parts, env, default_mlock, read_in);
     if (done != nullptr) {
         done->clear();
         for (const LockPart& p : parts) done->push_back({p.name, p.data, p.nbytes, p.locked});
     }
-    const std::string line = lock_line(parts, out, why.c_str());
+    const std::string line = lock_line(parts, out, why.c_str(), read_in ? "" : kDemandPagingTail);
     if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
     return line;
 }
@@ -2013,9 +2030,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
         // FNX_MLOCK_AFTER_DROP: hold the tier's expected hand-back out of the account for now, and keep what each table
         // got, so engine.cu can lock the rest the moment drop_host has given that RAM back (Model::lock_after_drop).
-        const bool all = lock_tables({ple_table, tok_embd}, (uint64_t) (drop_credit_gib() * (1ull << 30)), &table_locks).empty();
+        const bool pre = table_prefault();
+        const bool all =
+            lock_tables({ple_table, tok_embd}, (uint64_t) (drop_credit_gib() * (1ull << 30)), &table_locks, pre).empty();
+        // "read" is the truth only when the read-in happened. Off, the line says what the run did instead, so a reader
+        // of one log line is not told 29.5 GB came into RAM when the account locked 2 GiB of it and nothing else.
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
-                     (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
+                     (tok_embd->nbytes + ple_table->nbytes) / 1e9,
+                     all ? "locked" : (pre ? "read" : "left to demand paging"),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         fnx::load_phase("model: word tables read and page-locked (token_embd + PLE)", t_lock);
     }
@@ -2890,7 +2912,7 @@ void Model::lock_after_drop() {
         want += lock_page_ceil(p.nbytes) + kLockPage;
     }
     if (parts.empty()) return;
-    const LockOutcome out = lock_parts(parts, read_lock_env(want));
+    const LockOutcome out = lock_parts(parts, read_lock_env(want), default_mlock, table_prefault());
     std::string line = "fnx: word tables after the tier's copy back: " + size_text((double) out.locked) + " newly locked";
     if (l2::ctx().freed) line += ", against the " + size_text((double) l2::ctx().freed) + " the tier handed back";
     if (out.locked < out.want) line += ", " + size_text((double) (out.want - out.locked)) + " still unlocked";

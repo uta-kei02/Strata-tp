@@ -712,6 +712,83 @@ static void ledger_round(const std::string& hdd, const std::string& nvme,
                         const bool twice_ok = cut128::verify_ledger(twice, &ub, &ur, why2);
                         check(!twice_ok, "a row seated twice across a mix is not let through");
                         want_err(why2, "seats row", "the mixed ledger's refusal of a duplicated seat");
+
+                        // (c) the same bytes under a second leaf, but numbered from a different anchor: two lines, two
+                        // numbering schemes, two different experts. This is Step 6b's shape on a working drive -- a
+                        // crystallized bank that numbers its rows from its own 0, put beside a Step 4 cut anchored far
+                        // away -- and the engine resolves both lines (src/l4_catalog.hpp:470 and :505 fill
+                        // global_row = asset.row_base + idx_row_id). A verifier that compares the raw ids alone calls
+                        // that a double seat and refuses a ledger the engine reads happily.
+                        const std::string leaf_far = "mixed-anchor-7b.bank128";
+                        const std::string cp_far = nvme + "/" + leaf_far;
+                        if (copy_whole(src, cp_far, merr) &&
+                            copy_whole(src + book::IDX_SUFFIX, cp_far + book::IDX_SUFFIX, merr)) {
+                            tier::Asset far = back2.assets[bank_at];
+                            far.path_knob = "${SPLIT128_NVME}/" + leaf_far;
+                            far.idx_knob = far.path_knob + book::IDX_SUFFIX;
+                            far.row_base = 0;   // every other bank line here answers 4096 plus its own id
+                            tier::Manifest anchored = back2;
+                            std::vector<tier::Asset> lines_far = back2.assets;
+                            lines_far.push_back(far);
+                            anchored.assets = lines_far;
+                            std::size_t fb = 0, fr = 0;
+                            std::string why3;
+                            const bool far_ok = cut128::verify_ledger(anchored, &fb, &fr, why3);
+                            check(far_ok, "two anchors naming different absolute rows are two seats, not one: " + why3);
+
+                            // (d) and the mirror of it: one absolute row reached from two lines whose own numbering
+                            // starts in different places. The raw ids differ here, so only the anchored comparison can
+                            // see the collision -- which is the same table the engine builds when it counts a row
+                            // claimed twice, and the reason (c) cannot be bought by dropping the anchor altogether.
+                            std::size_t bank2_at = back2.assets.size();
+                            for (std::size_t k = 0; k < back2.assets.size(); ++k)
+                                if (!back2.assets[k].is_gguf() && k != bank_at) { bank2_at = k; break; }
+                            check(bank2_at < back2.assets.size(), "the mix has a second bank line to re-anchor");
+                            std::string src2;
+                            if (bank2_at < back2.assets.size() && back2.assets[bank2_at].bank_path(src2, merr) &&
+                                copy_whole(src2, nvme + "/mixed-anchor-nudge-7b.bank128", merr) &&
+                                copy_whole(src2 + book::IDX_SUFFIX, nvme + "/mixed-anchor-nudge-7b.bank128" + book::IDX_SUFFIX, merr)) {
+                                const std::string leaf_nudge = "mixed-anchor-nudge-7b.bank128";
+                                std::string idx_here, idx_there;
+                                book::Idx ix_here, ix_there;
+                                if (!back2.assets[bank_at].index_path(idx_here, merr) ||
+                                    !back2.assets[bank2_at].index_path(idx_there, merr)) {
+                                    check(false, "the two bank lines do not name an index to compare: " + merr);
+                                } else if (!book::load_idx(idx_here, ix_here, merr) ||
+                                           !book::load_idx(idx_there, ix_there, merr)) {
+                                    check(false, "the two indexes do not read back: " + merr);
+                                } else {
+                                    long long lo_here = ix_here.rows[0].row_id, lo_there = ix_there.rows[0].row_id;
+                                    for (std::size_t r = 1; r < ix_here.rows.size(); ++r)
+                                        if (ix_here.rows[r].row_id < lo_here) lo_here = ix_here.rows[r].row_id;
+                                    for (std::size_t r = 1; r < ix_there.rows.size(); ++r)
+                                        if (ix_there.rows[r].row_id < lo_there) lo_there = ix_there.rows[r].row_id;
+                                    check(lo_here != lo_there,
+                                          "the mix's two bank lines number their own rows differently (" +
+                                              std::to_string(lo_here) + " and " + std::to_string(lo_there) + ")");
+                                    tier::Asset nudge = back2.assets[bank2_at];
+                                    nudge.path_knob = "${SPLIT128_NVME}/" + leaf_nudge;
+                                    nudge.idx_knob = nudge.path_knob + book::IDX_SUFFIX;
+                                    // 4096 is the anchor every other bank line here carries, so this line lands its
+                                    // own first row exactly on the row the first bank line already fills.
+                                    nudge.row_base = 4096 + lo_here - lo_there;
+                                    tier::Manifest landed = back2;
+                                    std::vector<tier::Asset> lines_nudge = back2.assets;
+                                    lines_nudge.push_back(nudge);
+                                    landed.assets = lines_nudge;
+                                    std::size_t nb2 = 0, nr2 = 0;
+                                    std::string why4;
+                                    const bool landed_ok = cut128::verify_ledger(landed, &nb2, &nr2, why4);
+                                    check(!landed_ok, "an anchor that lands on a filled row is still a double seat");
+                                    want_err(why4, "seats row",
+                                             "the anchored refusal of one absolute row reached from two lines");
+                                }
+                            } else {
+                                check(false, "a second bank cannot be copied for the anchored duplicate test: " + merr);
+                            }
+                        } else {
+                            check(false, "a bank cannot be copied for the anchored seat test: " + merr);
+                        }
                     } else {
                         check(false, "a bank cannot be copied for the mixed duplicate test: " + merr);
                     }

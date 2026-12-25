@@ -238,7 +238,7 @@ if(STRATA_BUILD_TESTS)
           bank128_test tier_catalog_test bank128_read_test
           bank_split_test l2_naturalize_test bank128_delta_test l2_swap_plan_test delta_fold_parity_test
           conv_budget_test l4_catalog_engine_test l4_bank_fill_test l4_delta_catalog_test l4_catalog_reload_test
-          l5_stage_test)
+          l5_stage_test l6_direct_test l6_idle_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)

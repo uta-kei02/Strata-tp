@@ -677,9 +677,29 @@ inline bool stage_armed() {
     return v != 0 && armed();
 }
 
-// The one question the reader asks: may a generation be in front of me at all. The reload door or the staging door
-// opens it; nothing else does, and with neither the answer is one static and a test against zero.
-inline bool generations_armed() { return reload_armed() || stage_armed(); }
+// Step 6a's way into the same machinery. A cut gathers a platter GGUF into a real bank and rewrites a ledger from
+// behind the engine, which is the same job Step 5b's promotion does and the same reader Step 5a made aware of
+// generations -- so a run with FNX_L6_DIRECT open and FNX_L4_CATALOG_RELOAD shut still turns the table over when a
+// cut lands, instead of waiting for a boundary that may not come. Off -- the default -- it is one static and a test
+// against zero, and the slot stays empty exactly as it was.
+inline bool l6_armed() {
+    static const int v = word_on(std::getenv("FNX_L6_DIRECT")) ? 1 : 0;
+    return v != 0 && armed();
+}
+
+// Step 6b's way into the same machinery, and the same story a third time: an idle-window crystallization appends a
+// quantized asset to a ledger from behind the engine, so a run with FNX_L6_IDLE_QUANT open and
+// FNX_L4_CATALOG_RELOAD shut still turns the table over when that bank lands. Off -- the default -- one static and a
+// test against zero, and the slot stays empty exactly as it was.
+inline bool l6idle_armed() {
+    static const int v = word_on(std::getenv("FNX_L6_IDLE_QUANT")) ? 1 : 0;
+    return v != 0 && armed();
+}
+
+// The one question the reader asks: may a generation be in front of me at all. The reload door, the staging door or
+// the direct-read door opens it; nothing else does, and with none of them the answer is one static and a test
+// against zero.
+inline bool generations_armed() { return reload_armed() || stage_armed() || l6_armed() || l6idle_armed(); }
 
 // One generation of the seat table. `owns` says whether this generation has to delete the Ledger behind it, which is
 // false for generation 0: that table is engine.cu's own function-local object, alive for the life of the process,
