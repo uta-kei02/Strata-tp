@@ -350,6 +350,12 @@ static bool write_gguf(const FixSpec& f, unsigned long long& data0_out, std::str
     if (ok && ::ftruncate(fd, (off_t) total) != 0) ok = false;
     if (ok) {
         g_image.assign((std::size_t) total, 0);
+        // The header is part of the model's bytes too. Case 9 walks the file from the front and compares every 64 KiB
+        // window against this image, and after ~250,000 rounds a window lands on the first 64 KiB -- magic, counts,
+        // KV section, tensor-info section -- where an image of zeros answered 0x00 while the file held 0x08 at offset
+        // 16 (measured 2026-12-25: 4..6 mismatches, always at off=16). The hole between the metadata and the first
+        // payload needs no mirror: a hole reads as zeros, which is what the assign already put there.
+        std::memcpy(g_image.data(), both.data(), both.size());
         for (std::size_t k = 0; k < f.layers.size() && ok; ++k) {
             const unsigned long long base = data0 + (unsigned long long) k * 3 * per_tensor;
             for (int j = 0; j < 3 && ok; ++j) {
@@ -914,6 +920,8 @@ static int case_quiet_crystallizes_one_bank() {
     check(k.gated.load() == 0 && k.abandoned.load() == 0, "a quiet desk paused at a gate");
     check(k.republished.load() == 1, "the landed bank republished " + std::to_string(k.republished.load()) +
                                          " times");
+    check(!l6i::out_drain_on() && k.out_drain_calls.load() == 0 && k.out_drain_bytes.load() == 0,
+          "a run with FNX_L6_IDLE_DRAIN_OUT shut asked for a hand-back");
 
     book::Idx ix;
     std::string berr;
@@ -1281,6 +1289,23 @@ static void read_the_model(std::atomic<bool>& stop, const std::string& gguf, uns
     }
     const std::size_t n = 64u * 1024u;
     std::vector<unsigned char> buf(n, 0);
+    // The header first, once, before the walk: it is the window a reader reaches only after some 250,000 rounds of
+    // 64 KiB, which is how the fixture's zero-filled image hid a real difference for as long as a run was slow
+    // enough to stop before it. Asking for it here makes that window a check instead of an accident, and it is the
+    // one part of the file the pass rewrites no ledger over -- the metadata a bank index points into.
+    {
+        std::size_t done = 0;
+        while (done < n) {
+            const ssize_t r = ::pread(fd, buf.data() + done, n - done, (off_t) done);
+            if (r <= 0) {
+                if (r < 0) ++e.enoent;
+                else ++e.short_read;
+                break;
+            }
+            done += (std::size_t) r;
+        }
+        if (done == n && std::memcmp(buf.data(), g_image.data(), n) != 0) ++e.mismatch;
+    }
     unsigned long long round = 0;
     while (!stop.load(std::memory_order_relaxed)) {
         unsigned long long off = ((round + 1) * 65536ULL + (unsigned long long) id * 4096ULL * 1024ULL) %
@@ -1389,6 +1414,65 @@ static int case_threads_read_while_crystallizing() {
     return fails;
 }
 
+// 10 -- FNX_L6_IDLE_DRAIN_OUT: handing the crystallized bank back to the kernel must not cost a byte of it. The
+// drive holds the only copy that matters (build_bank fsyncs before it renames), so what a hand-back may change is
+// how fast the next reader is, never what it reads.
+static int case_drained_bank_still_answers() {
+    ::setenv("FNX_L6_IDLE_DRAIN_OUT", "1", 1);
+    Tree t;
+    std::string err;
+    if (!boot_6b(t, kF32, false, err)) { check(false, "fixture: " + err); return fails; }
+    check(l6i::out_drain_on(), "FNX_L6_IDLE_DRAIN_OUT=1 did not open the door");
+    l6i::boot_report();
+    const l6::Table* t0 = l6::table_at(0);
+    if (!t0) { check(false, "table 0 is gone"); return fails; }
+    const unsigned long long md5_before = fold_file(t.manifest);
+    unsigned long long gguf_size = 0;
+    long long gguf_mtime = 0;
+    check(stat_as(t.gguf, gguf_size, gguf_mtime), "the fixture's GGUF cannot be stat'ed");
+
+    l6i::pump();
+
+    l6i::Counters& k = l6i::c();
+    const std::string landed = t.nvme + "/l6idle-0.bank128";
+    check(k.landed.load() == 1, "the pass landed " + std::to_string(k.landed.load()) + " banks, one was asked");
+    check(k.out_drain_calls.load() == 2,
+          "the hand-back asked " + std::to_string(k.out_drain_calls.load()) + " calls, two were asked (bank and index)");
+    const unsigned long long drained = k.out_drain_bytes.load();
+    check(drained >= book::BANK_BYTES && drained < book::BANK_BYTES + (1ULL << 20),
+          "the hand-back named " + std::to_string(drained >> 20) + " MiB; a bank is 128 MiB and its index is small");
+
+    // and the file is still a bank: same size, same check value, rows that answer, ledger that names it
+    book::Idx ix;
+    std::string berr;
+    if (!bank_is_sound(landed, berr, &ix)) {
+        check(false, "the drained bank is not a bank: " + berr);
+    } else {
+        check(ix.payload_crc64 == expected_crystallized_crc(t0, 0),
+              "the drained bank seals a check value its own rows do not answer");
+        check(ix.rows.size() == 10, "the drained bank answers " + std::to_string(ix.rows.size()) + " rows");
+    }
+    std::string what;
+    if (!crystallized_rows_match(landed, t0, 0, what, false)) check(false, what);
+    unsigned long long landed_size = 0;
+    long long landed_mtime = 0;
+    check(stat_as(landed, landed_size, landed_mtime) && landed_size == book::BANK_BYTES,
+          "the drained bank is " + std::to_string(landed_size) + " bytes, and a bank is " +
+              std::to_string(book::BANK_BYTES));
+    tier::Asset na;
+    check(ledger_line(t.manifest, "l6idle-0.bank128", na), "the drained run's ledger does not name the bank");
+    check(na.payload_crc64 == ix.payload_crc64, "the drained run's ledger and index disagree");
+    check(live_gen() == 1, "the drained crystallization did not turn the generation over");
+    check(fold_file(t.manifest) != md5_before, "the drained run's ledger did not move");
+    check(!any_partial(t.nvme), "the drained pass left a half-written file");
+    unsigned long long gguf_size_after = 0;
+    long long gguf_mtime_after = 0;
+    check(stat_as(t.gguf, gguf_size_after, gguf_mtime_after) && gguf_size_after == gguf_size &&
+              gguf_mtime_after == gguf_mtime,
+          "the drained pass touched the GGUF it only reads");
+    return fails;
+}
+
 // 10 -- the knobs answer the design's numbers, and so does the per-layer target table (案 A).
 static int case_knobs_and_targets_are_pinned() {
     ::setenv("FNX_L6_IDLE_QUANT", "1", 1);
@@ -1413,6 +1497,11 @@ static int case_knobs_and_targets_are_pinned() {
 
     check(l6i::target_mode() == "mother", "the default target is not the mother ship's own format");
 
+    // Step 6c's third door (design step6 3.4-3): off unless the run says so. Read once, like the other doors, so this
+    // is the first call in this process -- which is what makes the answer the boot's answer.
+    ::unsetenv("FNX_L6_IDLE_DRAIN_OUT");
+    check(!l6i::out_drain_on(), "the output hand-back is not off by default");
+
     check(l6i::target_type_for(fnx::T_F32) == fnx::T_Q8_0, "f32 does not aim at Q8_0");
     check(l6i::target_type_for(fnx::T_F16) == fnx::T_Q8_0, "f16 does not aim at Q8_0");
     check(l6i::target_type_for(fnx::T_BF16) == fnx::T_Q8_0, "bf16 does not aim at Q8_0");
@@ -1432,6 +1521,9 @@ struct Case {
     const char* name;
     int (*fn)();
     int min_lines, max_lines;   // how many `fnx: l6idle:` lines the case may print
+    // Text every printed line of the case must carry (nullptr: no such demand). The parent reads the child's
+    // captured stderr, so this is where a clause that only exists in the printed line can be pinned.
+    const char* must_contain = nullptr;
 };
 
 static const Case kCases[] = {
@@ -1444,6 +1536,7 @@ static const Case kCases[] = {
     {"write_refused_keeps_ledger", case_write_refused_keeps_ledger, 3, 3},
     {"answered_banks_cost_a_skip", case_answered_banks_cost_a_skip, 3, 3},
     {"threads_read_while_crystallizing", case_threads_read_while_crystallizing, 2, 2},
+    {"drained_bank_still_answers", case_drained_bank_still_answers, 2, 2, ", out drain 2 call(s) "},
     {"knobs_and_targets_are_pinned", case_knobs_and_targets_are_pinned, 0, 0},
 };
 
@@ -1481,17 +1574,19 @@ int main() {
         const int printed = l6idle_lines(body);
         std::string bad_line;
         const bool shaped = line_is_well_formed(body, bad_line);
+        const bool missing = kCases[k].must_contain != nullptr && body.find(kCases[k].must_contain) == std::string::npos;
         const bool exited = WIFEXITED(st) && WEXITSTATUS(st) == 0;
         const bool counted = printed >= kCases[k].min_lines &&
                              (kCases[k].max_lines < 0 || printed <= kCases[k].max_lines);
-        const bool ok = exited && shaped && counted;
+        const bool ok = exited && shaped && counted && !missing;
         std::printf("%s %-32s l6idle_lines=%d wants=%d..%d\n", ok ? "ok  " : "FAIL", kCases[k].name, printed,
                     kCases[k].min_lines, kCases[k].max_lines);
         if (!exited) {
             std::printf("  the child did not exit cleanly (signalled=%d status=%d)\n", WIFSIGNALED(st),
                         WIFEXITED(st) ? WEXITSTATUS(st) : -1);
             std::printf("%s", body.c_str());
-        } else if (!counted || !shaped) {
+        } else if (!counted || !shaped || missing) {
+            if (missing) std::printf("  the printed lines do not carry \"%s\"\n", kCases[k].must_contain);
             std::printf("  line shape %s%s%s\n", shaped ? "ok" : "MALFORMED", bad_line.empty() ? "" : ": ",
                         bad_line.c_str());
             std::printf("%s", body.c_str());

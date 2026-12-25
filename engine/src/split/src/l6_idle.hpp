@@ -24,6 +24,10 @@
 //    FNX_L6_IDLE_QUANT       the quantizer and the crystallization.
 //    FNX_L4_CATALOG          the ledgers. A bank nobody can name is a file, not a bank.
 //
+//  A third knob, added by Step 6c and off with the other two: `FNX_L6_IDLE_DRAIN_OUT` hands a bank this pass
+//  crystallized back to the kernel once it has landed, so the 128 MiB it charged the cgroup comes back. Off, the two
+//  files are not even opened and the line keeps the 23 fields Step 6b's parsers read.
+//
 //  Off -- and in every run that has ever booted -- this is zero thread, zero allocation, zero drive byte read, zero
 //  `.bank128` written and zero line printed: `pump()` answers on one cached door test, `boot_report()` answers on
 //  the same one, and the word `l6idle` never enters the log. The 18 keys of `/v1/l2/status` do not change (design
@@ -131,6 +135,19 @@ inline std::string target_mode() {
     return p;
 }
 
+// FNX_L6_IDLE_DRAIN_OUT (Step 6c, design 3.4-3): a crystallized bank is 128 MiB of bytes this process just wrote and
+// will not look at again until a route asks for the row. Left alone, those pages stay charged to the process's own
+// cgroup, and a cgroup is exactly what a 16 GB class run is bounded by -- measured on the working drive
+// (logs/tmp/s6c_probe/cg_pressure.sh, 2026-12-25): a 256 MiB file has this group's memory.current at 273,371,136,
+// and one posix_fadvise(POSIX_FADV_DONTNEED) after the fsync takes it to 6,742,016 with oom_kill 0. The ask is
+// reversible by construction: the bytes are already on the drive -- build_bank fsyncs before it renames -- so the
+// worst a hand-back costs a later reader is the re-read it would have paid anyway once the kernel wanted the pages.
+// It is OFF by default, so a run that says nothing keeps every page the kernel gave it and asks no syscall.
+inline bool out_drain_on() {
+    static const int v = l4cat::word_on(std::getenv("FNX_L6_IDLE_DRAIN_OUT")) ? 1 : 0;
+    return v != 0;
+}
+
 // ------------------------------------------------------------------ what the pass counts
 // Atomics and nothing else, the shape src/l4_stage.hpp:1135 and src/l6_direct.hpp:183 settled on: the idle tick
 // writes them, and a reader -- a test, or the line below -- may read them at any moment without a lock.
@@ -154,6 +171,8 @@ struct Counters {
     std::atomic<int> gated{0};          // chunk boundaries held by the phase gate
     std::atomic<long long> gate_ms{0};  // ... and the milliseconds they slept
     std::atomic<int> republished{0};    // generations the landed banks turned over
+    std::atomic<int> out_drain_calls{0};  // 6c: the DONTNEED asks that handed a freshly landed bank back
+    std::atomic<unsigned long long> out_drain_bytes{0};
     std::atomic<long long> ms{0};       // milliseconds spent reading, encoding, landing and rewriting
 };
 
@@ -403,6 +422,17 @@ inline bool next_work(long long& table_out, long long& vbank_out) {
 // running totals, and never one while the door is shut. The key is `l6idle:`; nothing in Step 5a, 5b, 5c or 6a
 // greps for it, so every existing parser keeps exactly the fields it had -- this is a new line in the file, not a
 // new field in theirs (design 5.4).
+// The clause the drain adds, in the same shape as the source-side clause beside it. Built before the print so the
+// fprintf's argument list stays a list. Empty when the knob has asked for nothing, which is how the line keeps the
+// 23 fields every Step 6b parser reads (design 5.4).
+inline std::string out_drain_text() {
+    Counters& k = c();
+    const int calls = (int) k.out_drain_calls.load(std::memory_order_relaxed);
+    if (!calls) return std::string();
+    return ", out drain " + std::to_string(calls) + " call(s) " +
+           std::to_string((unsigned long long) (k.out_drain_bytes.load(std::memory_order_relaxed) >> 20)) + " MiB";
+}
+
 inline void say(const char* what, bool ok, const std::string& detail, const std::string& why, long long ms,
                 unsigned long long from_gen, unsigned long long to_gen) {
     if (!idle_armed()) return;
@@ -411,7 +441,7 @@ inline void say(const char* what, bool ok, const std::string& detail, const std:
                  "fnx: l6idle: %s: ok=%d %s in %lld ms: gen %llu -> %llu; totals jobs %d (claimed %d, landed %d, "
                  "refused %d, skipped %d, abandoned %d, parked %d), rows %d quant / %d pass / %d refused, bytes "
                  "%llu MiB in -> %llu MiB out, reads %d bank %llu MiB, drains %d src call(s) %llu MiB, gated %d "
-                 "(%lld ms paused), republish %d%s%s\n",
+                 "(%lld ms paused), republish %d%s%s%s\n",
                  what ? what : "l6idle", ok ? 1 : 0, detail.empty() ? std::string("-").c_str() : detail.c_str(), ms,
                  from_gen, to_gen,
                  (int) k.jobs.load(std::memory_order_relaxed), (int) k.claimed.load(std::memory_order_relaxed),
@@ -428,6 +458,7 @@ inline void say(const char* what, bool ok, const std::string& detail, const std:
                  (unsigned long long) (k.drain_bytes.load(std::memory_order_relaxed) >> 20),
                  (int) k.gated.load(std::memory_order_relaxed), (long long) k.gate_ms.load(std::memory_order_relaxed),
                  (int) k.republished.load(std::memory_order_relaxed),
+                 out_drain_on() ? out_drain_text().c_str() : "",
                  why.empty() ? "" : " -- ", why.c_str());
     std::fflush(stderr);
 }
@@ -701,6 +732,25 @@ inline bool ledger_names_asset(const std::string& manifest_path, const std::stri
     return false;
 }
 
+// Two files, one ask each: the bank, and the index that names its rows. A file that is not there (an index the
+// builder left behind, a drive that refused the rename) is skipped rather than an error -- a hand-back that did not
+// happen is a page cache that stayed, never a failed job.
+inline void drain_landed(const std::string& bank_path) {
+    if (!out_drain_on()) return;
+    const std::string paths[2] = {bank_path, book::idx_path(bank_path)};
+    for (int i = 0; i < 2; ++i) {
+        const int fd = ::open(paths[i].c_str(), O_RDONLY | O_CLOEXEC, 0644);
+        if (fd < 0) continue;
+        struct stat st;
+        const unsigned long long n = (::fstat(fd, &st) == 0 && st.st_size > 0) ? (unsigned long long) st.st_size : 0;
+        if (::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0 && n != 0) {
+            c().out_drain_calls.fetch_add(1, std::memory_order_relaxed);
+            c().out_drain_bytes.fetch_add(n, std::memory_order_relaxed);
+        }
+        ::close(fd);
+    }
+}
+
 inline bool land_job(Job& j, std::string& why, unsigned long long* gen_out = nullptr) {
     const long long t0 = now_ms();
     const unsigned long long from_gen = l6d::current_gen();
@@ -851,6 +901,10 @@ inline bool land_job(Job& j, std::string& why, unsigned long long* gen_out = nul
         }
     }
     if (gen_out) *gen_out = to_gen;
+    // Step 6c: this run wrote those bytes, and nobody has read them back yet. Handed back now they cost the drive
+    // nothing (they are already on it) and stop costing the cgroup the 128 MiB they were charged for. Only a bank
+    // this pass built: a bank that was already there was read by somebody else's decision, not written by this one.
+    if (!have) drain_landed(final_path);
     c().landed.fetch_add(1, std::memory_order_relaxed);
     c().ms.fetch_add(now_ms() - t0, std::memory_order_relaxed);
     std::string detail = (have ? std::string("bank ") : std::string("crystallized bank ")) + std::to_string(j.vbank) +

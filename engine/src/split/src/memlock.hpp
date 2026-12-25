@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -84,6 +85,25 @@ inline uint64_t proc_kib(const char* file, const char* key) {   // "Key:   123 k
 inline uint64_t lock_page_ceil(uint64_t x) { return (x + kLockPage - 1) / kLockPage * kLockPage; }
 
 // Step 1 and the environment: the soft limit raised towards the hard limit for `need` bytes (plus 1 GiB of room for the other locks), then what is left.
+// FNX_MLOCK_MAX_GIB (Step 6c, design step6 3.4-3): the largest page-locked slice this process may take, in GiB. The
+// budget on its own is a host-wide figure -- RLIMIT_MEMLOCK and /proc/meminfo say nothing about the cgroup the
+// launcher put the engine in -- so on a 16 GiB class box it hands the lock the whole 27.5 GiB word table, the
+// locked pages come unevictable, and the pinned expert copies that follow have nowhere to go. Measured on this box
+// through the launcher's own scope (memory.max 56 GiB today: memory.current 48.9 GiB, memory.peak 52.5 GiB,
+// oom_kill 0): a locked page is charged to the scope and stays there, so the cap is what makes a smaller frame
+// possible at all. Unset or 0 -- which is every run that has ever booted -- leaves the budget exactly as the
+// kernel and meminfo say it.
+inline uint64_t mlock_cap_bytes() {
+    const char* v = std::getenv("FNX_MLOCK_MAX_GIB");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const double gib = std::strtod(v, &end);
+    if (end == v || gib <= 0.0) return 0;   // junk or off: the standing budget, never a zero lock
+    const double bytes = gib * 1024.0 * 1024.0 * 1024.0;
+    if (!(bytes < (double) UINT64_MAX)) return UINT64_MAX;
+    return (uint64_t) bytes;
+}
+
 inline LockEnv read_lock_env(uint64_t need) {
     LockEnv e;
 #ifdef _WIN32
@@ -122,6 +142,10 @@ inline LockEnv read_lock_env(uint64_t need) {
     const uint64_t avail = proc_kib("/proc/meminfo", "MemAvailable") * 1024, total = proc_kib("/proc/meminfo", "MemTotal") * 1024;
     e.avail = avail ? avail : UINT64_MAX;   // no /proc/meminfo: no RAM cut
     e.reserve = std::max<uint64_t>(kLockReserveMinBytes, total / kLockReserveShareDiv);
+    // the operator's cap, if there is one: it spends the same account as the limit and the RAM budget, so the line
+    // below says "this account may lock at most X" with X already capped. Nothing else about the lock changes.
+    const uint64_t cap = mlock_cap_bytes();
+    if (cap != 0 && e.limit > cap) e.limit = cap;
     return e;
 #endif
 }
@@ -153,7 +177,11 @@ inline int default_mlock(const void* p, size_t n) { return ::mlock(p, n); }
 
 // Step 4 and the locking: LOCKERS threads, each locks its piece of the planned range and then reads in its piece of the rest (a cold file is read 2x faster
 // by 16 threads side by side than by one; tools/stage_test.cpp). A part's `locked` is the length of the planned prefix whose pieces all succeeded in a row.
-inline LockOutcome lock_parts(std::vector<LockPart>& parts, LockEnv env, MlockFn fn = default_mlock) {
+//
+// `read_in` is the second half of that step: touching one byte of every page past the locked prefix faults the whole table in, which on a 16 GB class box is
+// the pressure itself (design step6 3.4-2). True -- which is the default and every caller that says nothing gets -- reads it in as always. False leaves the
+// bytes past the locked prefix to demand paging: the lock itself is untouched, and a row the host later gathers costs one read of the file.
+inline LockOutcome lock_parts(std::vector<LockPart>& parts, LockEnv env, MlockFn fn = default_mlock, bool read_in = true) {
     constexpr int LOCKERS = 16;
     LockOutcome out;
     out.env = env;
@@ -180,9 +208,11 @@ inline LockOutcome lock_parts(std::vector<LockPart>& parts, LockEnv env, MlockFn
                     if (fn((const void*) lo, mid - lo) == 0) ok[(size_t) k] = 1;
                     else err[(size_t) k] = errno;
                 }
-                volatile unsigned char sink = 0;
-                for (uintptr_t q = ok[(size_t) k] ? mid : lo; q < hi; q += kLockPage) sink = sink + *(const volatile unsigned char*) q;
-                (void) sink;
+                if (read_in) {
+                    volatile unsigned char sink = 0;
+                    for (uintptr_t q = ok[(size_t) k] ? mid : lo; q < hi; q += kLockPage) sink = sink + *(const volatile unsigned char*) q;
+                    (void) sink;
+                }
             });
         for (auto& t : th) t.join();
         // every piece that locked counts (a piece after a failed one still holds its pages locked)
@@ -210,7 +240,8 @@ inline std::string size_text(double bytes) {
 // The caller may say why in its own words (a third argument): when it deliberately spent part of the allowance
 // elsewhere, "this account may lock at most X" would blame the account for a choice the caller made. An empty
 // override, which is what every caller that has nothing to say passes, keeps the wording exactly as it was.
-inline std::string lock_line(const std::vector<LockPart>& parts, const LockOutcome& o, const char* why_override = "") {
+inline std::string lock_line(const std::vector<LockPart>& parts, const LockOutcome& o, const char* why_override = "",
+                       const char* tail_override = "") {
     (void) parts;
     if (o.locked >= o.want) return "";
     std::string why;
@@ -218,18 +249,25 @@ inline std::string lock_line(const std::vector<LockPart>& parts, const LockOutco
     else if (o.limited_by_ram) why = "locking more would leave less than " + size_text((double) o.env.reserve) + " of RAM free";
     else if (o.env.limit != UINT64_MAX) why = "this account may lock at most " + size_text((double) o.env.limit);
     else why = std::string("the system refused: ") + std::strerror(o.err ? o.err : ENOMEM);
+    // the sentence after "It runs as usual." Every caller that says nothing gets the standing one, word for word what this line
+    // has always said. A caller that deliberately left the rest to demand paging (FNX_TABLE_PREFAULT=0, design step6 3.4-2) says
+    // that instead, so the line does not promise a read-in this run refused to do.
+    const char* standing_tables = "The tables are read into memory at the start; only if the PC runs short of memory can long prompts slow down.";
+    const char* standing_rest = "The rest is read into memory at the start; "
+                                "only if the PC runs short of memory can long prompts slow down.";
+    if (tail_override != nullptr && *tail_override != '\0') standing_tables = standing_rest = tail_override;
     // a sliver (under 0.05 GiB of a table of GiB: it would print as "0.0 of its 27.5 GiB") counts as nothing locked
     const bool big = (double) o.want >= 1024.0 * 1024.0 * 1024.0;
     if (o.locked == 0 || (big && (double) o.locked < 1024.0 * 1024.0 * 1024.0 / 20.0))
-        return "Split engine: its word tables (" + size_text((double) o.want) + ") are not locked in RAM (" + why + "). It runs as usual. The tables are read into memory at the start; "
-               "only if the PC runs short of memory can long prompts slow down.";
+        return "Split engine: its word tables (" + size_text((double) o.want) + ") are not locked in RAM (" + why + "). It runs as usual. " +
+               standing_tables;
     // "14.0 of its 27.5 GiB of word tables": one unit after the total when both are in GiB
     const bool gib = big;
     char got[32];
     std::snprintf(got, sizeof got, "%.1f", (double) o.locked / (1024.0 * 1024.0 * 1024.0));
     const std::string locked_text = gib ? std::string(got) : size_text((double) o.locked);
-    return "Split engine: " + locked_text + " of its " + size_text((double) o.want) + " of word tables are locked in RAM (" + why + "). It runs as usual. The rest is read into memory at the start; "
-           "only if the PC runs short of memory can long prompts slow down.";
+    return "Split engine: " + locked_text + " of its " + size_text((double) o.want) + " of word tables are locked in RAM (" + why + "). It runs as usual. " +
+           standing_rest;
 }
 
 }  // namespace fnx
