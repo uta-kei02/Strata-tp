@@ -911,3 +911,232 @@ regenerable で、この Run の後に走らせた dry-run が上書きしてい
    ```bash
    bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6b-only
    ```
+
+   → 再確認は **`run/20261225-115415`** で完了し、`s6b_ledger_after` は PASS（**PASS 47 / WARN 1 / FAIL 0**）。
+   一次実測は §11.9。
+
+### 11.9 Step 6b 実機 Gate C 確定（`--step6b-only` / `run/20261225-115415`）
+
+**`PASS 47 / WARN 1 / FAIL 0`**（`logs/tmp/gatec_step1/run/20261225-115415`）。§11.8 の `s6b_ledger_after`
+rc=6 は消え、6b の実行系（gather → pack → seal → 台帳 → 無停止の世代切替 → 答の同一性 → 資産復元）が
+そのまま実機で通った。`STAGE_MD5=9107d9242b862859f0f20a67c93019dd`、検証 CLI `bank_split` の md5 は
+`bae5921f52bc1ec0ac1996f27fcdd5a1`（`logs/tmp/gatec_step1/bank_split`）。
+
+| 検査 | 実測（原文） | 一次資料 |
+| --- | --- | --- |
+| `s6b_boot_table` | `fnx: l6idle: boot: ok=1 tables 1 of 1 GGUF asset(s): 378 virtual bank(s), 512 of 24576 row(s) already inside a bank, target mother, chunk 16 MiB, gate ceiling 20000 ms in 32 ms: gen 0 -> 0` → 読解拒否 **0 件**（M − N = 1 − 1） | `run/20261225-115415/s6bon/strata-tp.log` |
+| `s6b_quantize_ok` | 最後の 1 行 = `... crystallized bank 2 of ${ZB128_NVME}/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf: 126 MiB read / 126 MiB of rows / 61 row(s) -> l6idle-2.bank128; rows 122+61 in 1536 ms: gen 2 -> 3; totals jobs 3 (claimed 3, landed 3, refused 0, skipped 0, abandoned 0, parked 0), rows 0 quant / 183 pass / 0 refused, bytes 379 MiB in -> 379 MiB out, reads 3 bank 379 MiB, drains 549 src call(s) 379 MiB, gated 0 (0 ms paused), republish 3` → **3 枚 / 183 行 / 379 MiB / `gen 2 -> 3`** | 同上 |
+| `s6b_rows_answer`（reload） | `fnx: l4cat: l6idle: ok=1 gen 2 -> 3 in 2 ms: 1 ledger(s) and 15 asset(s) read, 695 of 24576 row(s) answer from a cut bank (695 at their recorded size), 1 original(s) carry the rest` | 同上 |
+| `s6b_new_files` | `.bank128` / `.idx` の増加枚数が結晶 3 枚と一致（§11.8 の 2 枚 vs 3 枚のタイミング差は解消） | `run_gatec_step1.sh` の `s6b_files_verdict` 呼び |
+| `s6b_ledger_after` | `fnx bank_split: the anchors answer 695 absolute rows over 14 bank line(s), from row 0 to row 24575`（cut 11 行 + 結晶 3 行 = 14 行 / 絶対行で重複 0） | `run/20261225-115415/s6b_ledger_after.log` |
+| `s6b_same_answers` | 結晶前後の greedy 答えが同一 SHA-256 `2ab9cf0f8055a4f2f770d8c729a99fed4f6fde57b8a013118ac6ec37f3be27f4`（171 token / 73.9 tok/s / `FINISH=stop`）で 1 バイトも違わない | `det_s6bprobe.stats` と `det_s6bafter.stats` |
+| `s6b_drain_src` | `drains 549 src call(s) 379 MiB`（16 MiB 刻み / 3 枚ぶんの advise 数と一致） | 同上の 1 行 |
+| `s6b_status_keys` | `/v1/l2/status` 18 キー不変（ON 側でも追加キー 0） | `l2status_s6boff.json` / `l2status_s6bon.json` |
+| `banks_active` | 51 / 51（結晶化のあいだも card の 128 MiB 席を降ろしていない） | `l2status_s6bon.json` |
+| `s6b_restore` | `l6idle-*` 接頭辞の Run 生成物だけを消して boot 前枚数へ復元 | `run_gatec_step1.sh` の結尾 |
+| Xid / 8010 | `Xid` 0 件（`xid.txt` は 0 バイト）・8010 は `prod_restore.log` のとおり復旧・出荷 MD5 `443db65350dbde071a851c9350f419be` 不変 | `run/20261225-115415/` |
+
+正直に置いておく 2 点。
+
+- **WARN 1 件の名前は run dir に残っていない**。ランナーの per-check 1 行は `logs/tmp/gatec_step1/summary.txt`
+  （regenerable）にしか出ず、この Run の後に走らせた dry-run が上書きしている（§11.8 と同じ制約）= 要確認。
+- `gated 0 (0 ms paused)` = この Run も常に quiet 窓で回った。**hot 窓での安全中断・再開は実機ではまだ見ていない**
+  （CPU 単体の `hot_pauses_and_continues` がみる / §11.4）。
+
+## 12. Step 6c 実装確定（最小 L1/L2/L3・16 GB 級枠の模擬・6a & 6b 同時稼働）
+
+§7.3 の 6c を実装し、Gate A / Gate B / ランナー同期（`--step6c` / `--step6c-only`）まで完了した。
+**実機 Gate C は本轮では未実行**（§12.8）。
+
+### 12.1 実装ファイルと結線位置
+
+| 場所 | 仕事 |
+| --- | --- |
+| `engine/src/split/src/memlock.hpp:88-105` | `mlock_cap_bytes()`（`FNX_MLOCK_MAX_GIB` を byte へ。未指定・0・junk は 0 = 上限なし） |
+| `engine/src/split/src/memlock.hpp:147-148` | `read_lock_env()` の末尾で `if (cap != 0 && e.limit > cap) e.limit = cap;`（上から抑えるだけ） |
+| `engine/src/split/src/memlock.hpp:184`・`:211` | `lock_parts(..., bool read_in = true)`。`read_in` が 0 のときだけ locked prefix の先を touch しない |
+| `engine/src/split/src/memlock.hpp:243-244`・`:258` | `lock_line(..., tail_override)`。standing sentence（読み込みを約束する文）を差し替えられる口 |
+| `engine/src/split/src/model.cpp:247-256` | `table_prefault()` = `env_int("FNX_TABLE_PREFAULT", 1)`（既定 1 = 従来どおり） |
+| `engine/src/split/src/model.cpp:258-262` | `kDemandPagingTail`（`FNX_TABLE_PREFAULT=0` のときだけ 1 行の末尾が「demand paging へ残した」に変わる） |
+| `engine/src/split/src/model.cpp:272-273`・`:293`・`:298` | `lock_tables(..., bool read_in)` → `lock_parts(..., read_in)` → `lock_line(..., read_in ? "" : kDemandPagingTail)` |
+| `engine/src/split/src/model.cpp:2033-2035`・`:2915` | 呼び出し 2 处（PLE + `tok_embd` / 語彙表）が `table_prefault()` を渡す |
+| `engine/src/split/src/l6_idle.hpp:138-149` | `out_drain_on()` = `l4cat::word_on(std::getenv("FNX_L6_IDLE_DRAIN_OUT"))`（static 1 回・既定 off） |
+| `engine/src/split/src/l6_idle.hpp:174-175` | `out_drain_calls` / `out_drain_bytes` の 2 個の atomic |
+| `engine/src/split/src/l6_idle.hpp:428-434` | `out_drain_text()`。**calls 0 なら空文字**を返す（1 行の形が変わらない） |
+| `engine/src/split/src/l6_idle.hpp:444`・`:461` | `say()` のフォーマット末尾 `republish %d%s%s%s`（`out drain` 節は `-- <why>` の直前） |
+| `engine/src/split/src/l6_idle.hpp:738-752`・`:907` | `drain_landed()`（land した `.bank128` と `.idx` を `posix_fadvise(POSIX_FADV_DONTNEED)`）→ `land_job()` の成功経路 1 处 |
+| `engine/src/split/tools/memlock_test.cpp:219`・`:328`・`:432-433` | `test_prefault()`（制御窓で「読まない」ことを測る）と `test_mlock_cap()` |
+| `engine/src/split/tools/l6_idle_test.cpp:1420`・`:1539` | `drained_bank_still_answers`（drain 後も答えが同じ・`out drain 2 call(s) ` を期待） |
+| `logs/tmp/gatec_step1/run_gatec_step1.sh:3148-3169` | Run 18 の枠ノブ（`GATEC_S6C_*` で上書き可） |
+| `logs/tmp/gatec_step1/run_gatec_step1.sh:3171-3456` | 観測ヘルパ 13 本（`s6c_scope_dir` / `s6c_cg_facts` / `s6c_cg_stat` / 判定 9 本 / `s6c_ask` / `s6c_minbudget_facts`） |
+| `logs/tmp/gatec_step1/run_gatec_step1.sh:6599`・`:6676` | Run 18a（既定 OFF 基準）/ Run 18b（16 GiB 枠 + 6a & 6b 同時 ON） |
+
+### 12.2 ノブと既定値
+
+エンジン側（**すべて既定 OFF / 未指定時は従来どおりの挙動**）:
+
+| ノブ | 既定 | ON にすると |
+| --- | --- | --- |
+| `FNX_TABLE_PREFAULT` | `1`（従来どおり） | `0` で locked prefix より先を起動時に touch しない。1 行の末尾が `Its rows are left to demand paging (FNX_TABLE_PREFAULT=0): ...` になる |
+| `FNX_MLOCK_MAX_GIB` | 未指定（上限なし） | `N` で lock 会計を `N * 1073741824` byte に clamp。`0` / junk は従来どおり |
+| `FNX_L6_IDLE_DRAIN_OUT` | 未指定（off） | land 直後の `.bank128` と `.idx`（fsync 済みの clean page）を `DONTNEED` で枠へ返す。1 行へ `, out drain N call(s) M MiB` が増える |
+
+ランナー側（Run 18 の既定値・`GATEC_S6C_*` で上書き）: `MEM_MAX_GIB=16` / `MEM_SWAP_MAX_GIB=16` /
+`MLOCK_MAX_GIB=2` / `PREFAULT=0` / `VRAM_RESERVE=4` / `MIN_RAM_ALLOW=-64` / `ZERO_BOOT=1` /
+`L3CAP_MIB=2048` / `MLOCK_CREDIT=0` / `RAM_MARGIN=1` / `CACHE_MIB=512` / `OUT_DRAIN=1` / `L3_MIB=256`
+（= 128 MiB 席 2 枚ぶん）/ `ROUNDS=3` / `LONG_TOKENS=320` / `SWAP_WARN_MIB=4096` / `IDLE_WAIT_S=30` /
+`SLICE_MIB=16`。
+
+`MIN_RAM_ALLOW=-64` が必要なのは一次計算で、`out/run_strata_tp.sh:905` の guard は
+`allow = cap - (MemTotal - MemAvailable)` を `MIN_RAM_ALLOW_GIB` と比べ、割っていれば rc=62 で止める
+（`:911-913`）。実測 MemTotal 64,504,928 kB / MemAvailable 17,234,012 kB なので cap 16 GiB では
+allow ≈ −29 GiB。既存の稼働 8010 を止めてから枠に入る Run 18 では、この guard の床を下げる以外的に
+（8010 に触れないまま）枠を作れない。
+
+### 12.3 cgroup v2 で 16 GB 級を模擬できるか（GPU・8010 非接触の一次確認）
+
+- **ランチャーはすでに cgroup v2 scope を作っている**: `out/run_strata_tp.sh:1077-1090` の
+  `cg_probe()` と `BASE_CG=(systemd-run --user --scope --property="MemoryMax=${MEM_CAP_GIB}G"
+  --property="MemorySwapMax=${SWAPMAX_PROP}" --property="CPUQuota=...%")`。conf より env が勝つのは
+  `out/run_strata_tp.sh:331`（`STRATA_TP_<key>` 指定済みなら conf の同名行を見送る）。
+- **稼働中 8010 の枠実測**（engine pid 1063924 の `/proc/<pid>/cgroup` =
+  `/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1063912-i26267804.scope`）:
+  `memory.max` 60,129,542,144（= 56 GiB）・`memory.current` 47,983,824,896・`memory.peak` 52,509,069,312・
+  `memory.swap.max` 8,589,934,592（= 8 GiB）・`memory.swap.current` 8,589,783,040（**swap 枠は使い切り**）・
+  `memory.events` の `oom_kill 0` / `max 0`・`memory.stat` は anon 5.8 GiB / file 38.6 GiB / **shmem 20.9 GiB**。
+  = 56 GiB 枠の中で page cache と swap を回して生きている実物。shmem 20.9 GiB が枠の中に入っているのは
+  §3.1 の内訳には立っていなかったので、16 GiB 級へ落とすときは shmem 側（`/dev/shm` の GPU 共有）も
+  見る必要がある（§12.7 の要確認）。
+- **非 root で枠を実際に作れる**（mock の実 probe 検査が每回これをやる）:
+
+  ```bash
+  systemd-run --user --scope -p MemoryMax=1073741824 -p MemorySwapMax=0 --quiet bash <probe>
+  # -> scope run-p1118116-i26329213.scope / memory.max 1073741824 / memory.swap.max 0
+  #    memory.events oom_kill 0 / memory.stat 読取り可
+  ```
+
+  `s6c_scope_verdict` は scope 名を自分で組み立てず、engine の `/proc/<pid>/cgroup` が指す dir の
+  `memory.max` を `1073741824` 換算の期待値と突き合わせる（`run_gatec_step1.sh:3235`）。
+
+### 12.4 Gate A（CPU 単体・sanitizer・変異）
+
+- C++ 全テスト 49 本: **pass 48 / fail 1**（fail は `card_check_test` のみ = GPU 要りの既知）・
+  `build_diag_total=0`（`logs/tmp/s6c_gateA_cpp.txt`）。`l6_idle_test` 11 case（新規 `drained_bank_still_answers`
+  を含む）・`l6_direct_test` 14 case・`l5_stage_test` 17 case・`l4_catalog_reload_test` 9 case・
+  `memlock_test`（新規 `test_prefault` / `test_mlock_cap`）all passed。
+- **1 回だけ起きて再現しなかった fail を正直に残す**: Gate A 再走の 1 回目（`logs/tmp/s6c_tests/results.txt`）で
+  `l2_evac_book_test` 1 本だけが `run=1`（`FAILED (1 failures)`）になった。同一条件の単独再実行 12 回 + CPU 12 本
+  負荷下 24 回 + Gate A ループ再走 1 回の**合計 38 回すべて pass（0 failures）**で再現せず、`l2_evac_book.hpp` と
+  `l2_evac_book_test.cpp` は本轮の差分 5 ファイルに入っていない（`git status -s` で確認）。検査本体は 8 スレッド
+  書き込みと reader の race（`engine/src/split/tools/l2_evac_book_test.cpp:241-303`）なので、負荷依存の flaky と
+  見なす（**要確認**・本轮では直さない）。
+- ASan + UBSan: `l6_idle_test` run_rc=0 / **error 0 行**、`memlock_test` run_rc=0 / **error 0 行**
+  （`logs/tmp/s6c_gateA_asan.txt`）。
+- TSan: `l6_idle_test` の 9 case すべて run_rc=0 / **warning 0 行**（`logs/tmp/s6c_gateA_tsan.txt`）。
+- C++ 変異 **8 種 8 caught**（`logs/tmp/s6c_gateA_mutation.txt`・変異後は元へ復元）:
+
+  | 変異 | 落ちた検査 |
+  | --- | --- |
+  | `lock_tables` が `read_in` を無視して必ず読む | `test_prefault` |
+  | `mlock_cap_bytes()` の cap を budget へ反映しない | `test_mlock_cap` |
+  | `tail_override` を効かせない（1 行が約束を変えない） | `test_prefault` の語彙表側 assertions |
+  | `land_job()` が `drain_landed()` を呼ばない | `drained_bank_still_answers` |
+  | `drain_landed()` が即 return する | 同上 |
+  | advise 成功でも `out_drain_bytes` を 0 で数える | 同上（`out drain 2 call(s) ` の MiB 欄） |
+  | `.idx` を drain の対象から外す | 同上（calls が 1 になる） |
+  | `FNX_L6_IDLE_DRAIN_OUT` の既定を ON にする | `off_is_nothing` / `knobs_and_targets_are_pinned` |
+
+- Python: 10 suites（`serve.test_audio_window` / `test_l2_window` / `test_l2_tier` / `test_vram` / `test_images` /
+  章 jit 3 本 / `test_images_warm_experts` / `test_l4_catalog_reload`）で **suites_failed=0 / Ran 320 / FAILED 0 行**
+  （`logs/tmp/s6c_gateA_py.txt`）。`OK` は 10 行出るが `^(OK$)` 完全一致は 9 行（1 本が `OK (skipped=…)` 形式）で、
+  これは Step 6b まで（`logs/tmp/s6b_gateA_py.txt`）とまったく同じ形。
+- docs: `python3 tools/check --only docs` **7 pass / 0 fail**、`tools/check_links.py --anchors` は 152 ページで
+  切れ 0、`tools/pages_build.py --out logs/tmp/pages_preview_6c` → `pages_verify.py` **PASS**
+  （94 html / 内部リンク 2,496 件・dangling 0・`sitemap.xml` 93 URL parse OK）。**§12.5 の再確定追記のあとも**
+  同じ 3 本を通し直して `docs 7 pass` / `152 ページで切れ 0` / `logs/tmp/pages_preview_6c2` で **PAGES VERIFY PASS**
+  を再確認した。
+
+### 12.5 Gate B（`build_sm75` 増分・`cuobjdump`）
+
+`logs/tmp/s6c_gateB.txt`（`CUDA_VISIBLE_DEVICES=""`）:
+
+- `ninja` 増分 **rc=0**・`warning:` **0 行**・`error:` **0 行**（`logs/tmp/s6c_warn.txt` に新規警告なし）。
+- `cuobjdump --dump-resource-usage -arch sm_75` は 7,533 行で基準 `logs/tmp/s3i_res.txt` と **差分 0 行**
+  （`raw_diff_lines=0`）。シンボル表 3,542 件のうち **追加 0 / 変更 0 / 消滅 0**。
+- ELF: `sm_75` 34・`sm_120` 35・`sm_120a` 1（不変）。
+- 新ビルド MD5 **`6611a43aae43f142ae12eb81d59cec9d`**（`build_sm75/src/split/strata-split-2`）を
+  ランナーの `STAGE_MD5` 10 处（`--step4a` 〜 `--step6c-only` の各分岐）へ同期した。
+- 出荷バイナリ `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` のまま（非接触）。
+
+**`STAGE_MD5` は「実行する現ビルド」の値であって、ソースの 함수（指纹）ではない**（本轮の一次実測）:
+
+- `engine/src/split/src/model.cpp` に `touch` して増分ビルドし直すと（ソース実体は同一のまま）ビルド MD5 が
+  `5d03e566f802e661225fecac3716a56c` → `e93033b33a20c6e71ad59d88a4de542a` → `6611a43aae43f142ae12eb81d59cec9d` と変わった。
+- 2 本のビルドを `cmp -l` した差分は **3 バイトだけ**（ファイルオフセット 139,781,817 付近）で、中身は nvcc が
+  シンボル表へ残す一時ファイル名 `tmpxft_0011719a_00000000-6_model.compute_120.cudafe1.cpp` →
+  `tmpxft_0011725b_...`（nvcc 起動毎の連番）だった。`.note.gnu.build-id` は
+  `e76699d565c245bde4250ae5fbad007cec7ff07d` で不変、`cuobjdump` の sm_75 リソース表差分は **0 行**。
+- つまり **コードの意味は 1 バイトも変えずに** MD5 だけ動く。だから Gate C の `stage_binary` 検査は
+  不一致でも FAIL ではなく **WARN 扱い**（`run_gatec_step1.sh:637-638`）にしてあり、ピンは「Gate B で作って
+  Gate C で実行するあの 1 本」に合わせる。ビルドし直した瞬間にピンは外れる（再同期が必要）ことを明記する。
+
+### 12.6 ランナー同期（`--step6c` / `--step6c-only`）・mock・検証結果
+
+- モード結線: case `--step6c`（`:414`）と `--step6c-only`（`:415`）、`MODEARG`（`:426-427`）。Run 17 の門には
+  `&& [ "${STEP6C_ONLY:-0}" = 0 ]`（`:6392`）を入れ、`--step6c-only` で Run 15 / 16 / 17 が二度走らないようにした。
+- **Run 18a（既定 OFF 基準 / `:6599`）**: `s6c_assets`（knob 解決と GGUF 原本の inode / mtime_ns / size 採取）→
+  `s6c_ledger_knobs` → `s6c_ledger_verify`（boot 前 preflight）→ `s6c_off_quiet`（`l6direct` 0 行・`l6idle` 0 行・
+  demand paging 節 0 行・`out drain` 節 0 行・`.bank128` / `.idx` 増 0 枚・台帳 md5 不変）→
+  `s6c_status_keys`（18 キー）→ `s6c_prefault_off`（既定では demand paging 節 0 行）。
+- **Run 18b（最小構成 A / `:6676` / env 30 種）**: `s6c_scope`（engine の cgroup dir の `memory.max` = 16 GiB）→
+  `s6c_prefault`（`left to demand paging` 節 1 行・standing 文 0 行）→ `s6c_round_topic1` / `s6c_round_topic2`
+  （異話題 320 token・U+FFFD 0・生成 token と文字数）→ `s6c_frame`（`oom_kill 0`・`memory.peak` / `max` 発火 /
+  `swap.current`）→ `s6c_budget`（VmSwap 増 4 GiB 線）→ `s6c_direct_reads` / `s6c_drain_src`（6a）→
+  `s6c_quantize_ok` / `s6c_drain_src_6b` / `s6c_rows_answer` / `s6c_out_drain`（1 枚ぶん 2 回）・`s6c_new_files`
+  → `s6c_ledger_after` → `s6c_src_untouched` → `s6c_banks_after` → `s6c_coexist`（6a と 6b が同じ世代を答える）→
+  `s6c_restore`。SUMMARY へは `s6c frame` 転記行（boot / 各ラウンド後 / 停止直前の `memory.current`・`peak`・
+  `oom_kill`・`swap.current`・`anon`・`file`・`shmem`・VmRSS・VmSwap・VmLck・thread 数）と
+  `l6direct any` / `l6idle quantize` の 1 行原文を残す。
+- **採取位置の契約**（run/20261225-102528 の rc=6 を 6c で繰り返さないため）: 枠の数値は `stop_run`（`:6764`）
+  より前に読み切る（最終値は `:6733`）、log 行・実文件・`bank_split verify`（`:6803`）は `stop_run` のあと・
+  `l6idle-*` 削除前の静止スナップショットで読む。mock の `s6c_snapshot_positions` が行順で固定している。
+- **mock が実際に見つけたバグ 1 件**: `s6c_cg_facts()` は cgroup v2 の `memory.max` / `memory.current` /
+  `memory.peak` / `memory.swap.*` を `memory.events` と同じ `"key value"` 形式で読んでおり、実ファイル
+  （1 行目に値だけ / 無制限は `max`）では**常に −1** を返していた。`--step6c-only` の `s6c_scope` は必ず
+  FAIL するところだった。`bare()`（値だけ読む）と `num()`（`memory.events` / `memory.stat`）へ分離して修正
+  （`run_gatec_step1.sh:3179-3213`）。mock 側は 実ファイル形の fixture（`s6c_cg_facts_reads_scope`）と
+  旧実装へ戻す変異 `m6cm_cg_reader_old_keyvalue` で再発を止めた。
+
+| 検証 | 結果 |
+| --- | --- |
+| `bash -n`（`run_gatec_step1.sh` / `mock/mock_check.sh` / `mock/fns.sh`） | RC=0 |
+| `mock/mock_check.sh` | **RC=0**（PASS 418 / WARN 28 / FAIL 143・判定向き 572 件すべて一致・`set -u` 未定義 0 件・対象関数 152 本） |
+| mock 変異 10 種（`logs/tmp/s6c_mock_mutation.sh`） | **10 / 10 caught**（`STAGE_MD5` を `6611a43a…` へ同期したあとに再走させた `logs/tmp/s6c_mock_mutation_run4.txt` でも 10 / 10 caught、変異後の `run_gatec_step1.sh` と `mock_check.sh` は md5 一致で復元。内訳は boot env の 1 ノブ欠落 / Run 18 の未束縛変数 / 席上限 64 MiB / GiB→byte 換算 / `stop_run` と採取位置 / Run 17 門の `STEP6C_ONLY` 除去 / `out drain` 節の常時印字 / `FNX_TABLE_PREFAULT` 既定 0 / `FNX_MLOCK_MAX_GIB` 無視 / cgroup 読み手を旧実装へ戻す） |
+| dry-run 15 モード（`CUDA_VISIBLE_DEVICES=""`・`logs/tmp/s6c_dryrun.txt`） | 全 rc=0・**WARN 0 / FAIL 0**（`--step4a` / `4b` / `4c` / `5b-only` / `5c-only` / `6a-only` / `6b-only` / `6c-only` = PASS 20、`--step4d` / `5a` / `5b` / `5c` / `6a` / `6b` / `6c` = PASS 28） |（`STAGE_MD5` を `6611a43aae43f142ae12eb81d59cec9d` へ同期した後の再走 `logs/tmp/s6c_dryrun2.txt` も全 rc=0・WARN 0 / FAIL 0）|
+| Python 10 suites（`logs/tmp/s6c_gateA_py.txt`） | Ran 320・suites_failed=0・FAILED 0 行 |
+| `tools/check --only docs` / `check_links.py --anchors` / `pages_verify.py` | 7 pass / 152 ページで切れ 0 / PAGES VERIFY PASS |
+
+### 12.7 OFF 時に 1 バイトも変わらない根拠
+
+- `l6_idle.hpp`: `out_drain_on()` は `word_on` の結果を static に 1 回だけ覚える。off なら `drain_landed()` は
+  fd を開かずに return、`out_drain_text()` は calls 0 で空文字 → **1 行の数値欄 23 個は不変**（6b のパーサ互換）。
+- `model.cpp`: `table_prefault()` の既定 1 → `lock_tables(..., read_in=true)` → `lock_parts` の既定値と同一の
+  経路。`tail_override` は `""` で standing sentence も不変。
+- `memlock.hpp`: `FNX_MLOCK_MAX_GIB` 未指定・0・junk は `mlock_cap_bytes()` が 0 を返し、clamp しない
+  （= budget は kernel と meminfo が言うとおりの従来どおり）。
+- ランナー: Run 18 の門 1 处と dry-run 計画節だけ。既存モードの dry-run 数は不変
+  （`logs/tmp/s6c_dryrun.txt` の `--step4a` 〜 `--step6b-only` が 6c 導入前と同じ PASS 20 / 28）。
+- **要確認**: 16 GiB 級で母艦を本当に駆動できるかは実機 Gate C まで未証明。§3.2 の試算では host 計画
+  24.57 GiB（pinned 13.37 GiB / 枚）が 16 GiB より大きく、6c が作るのは「zero boot（pinned 0）+
+  tables 非 preread + mlock 2 GiB + swap 16 GiB で枠の中で reclaim と swap を回す」形まで。
+  稼働 8010 の枠実測に `shmem 20.9 GiB` が立っている（§12.3）ので、その内訳（GPU 共有 / `/dev/shm`）が
+  16 GiB 枠の中でどう振る舞うかは Run 18b の一次記録で初めて分かる。
+
+### 12.8 手元実機での確認コマンド（本轮は未実行）
+
+```bash
+bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6c-only     # Run 18a -> 18b / 約 6〜10 分
+```
+
+Run 18b は Run ローカル（`logs/tmp/gatec_step1/run/<ts>`）の台帳・作業領域だけを使い、結尾で `l6idle-*`
+生成物だけを消して資産を復元する。出荷バイナリ・本番 8010・`xmoe_rw`・GPU 以外の資産には触れない。
