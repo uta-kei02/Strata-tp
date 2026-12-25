@@ -593,6 +593,42 @@ HDD 原本（L5・非改変）
 - Gate B：`cuobjdump` 差分 0 行（新規カーネル 0 のまま）。
 - Gate C：`--step7a-only`（Run 19a OFF 基準／Run 19b 刻印と取り込みのみ。約 4〜6 分）。
 
+#### 11.1.1 Step 7a 実装完了（2026-12-25 実測・`feat/step7-heterogeneous-distill`）
+
+**追加・変更した資産（新規 7・既存 1・ランナー 1）**
+
+| 資産 | 行数 | 役割と行番号 |
+| --- | --- | --- |
+| `tools/l7_hints.py` | 875 | ヘッダ専用 read-only 抽出器。スキーマ v1（`HINT_SCHEMA_VERSION:51`・既知軸 `KNOWN_AXES:60`・`unknown_axes` 透過）、`parse_shard():163` はテンソル本体を 1 バイトも読まない、指紋 `header_fingerprint():251`（サイズ＋ヘッダ索引バイトの SHA-256・ファイル名非依存）、`model_portrait():369`、`hint_body():481`、コンテキスト圧迫門 `DEFAULT_MAX_HINT_BYTES:98`（既定 65536 B）、任意の実トークナイザ計測 `measure_tokens():631`。`--role` は `mother` / `donor` の 2 択（`:800`）で、**モデル名や `arch` 文字列による分岐は 0 個** |
+| `tools/l7_scaffold.py` | 1063 | 蒸留土台の契約と検証サンドボックス。必須 8 フック `REQUIRED_HOOKS:96`＋任意 2 `:106`、`scaffold_version:59`（4 数 Tuple・tag `:143`）、AST 静的検査 `lint_source():179`（許可 import `:66`・禁止 import `:68`・禁止 call `:75`・禁止属性 `:81`・top-level 副作用禁止 `:88`）、別プロセス実行 `run_sandboxed():583` と枠 `:666`（timeout 90 s `:112`・memory 2 GiB `:113`・CPU 120 s `:117`）、cgroup v2 参加 `--cgroup` / `--require-cgroup`（`:984`）、極小テンソル dry run `DRIVER:266`（18 検査）、キャッシュ鍵 `cache_key():147` は `(mother_fp, donor_fp, scaffold_version)` の 3 数だけ（**教本の prose は鍵に入らない**）、`commit_entry():697` は検証合格なしに 1 枚も書かない fail-closed、`DEMO_ADAPTER:778`、`BAD_ADAPTERS:937`（13 本） |
+| `tools/test_l7_hints.py` / `tools/test_l7_scaffold.py` | 428 / 336 | CPU 単体 24 + 25 = **49 case**（決定性・schema 版拒否・`unknown_axes` 透過・閉じた鍵集合・AST 脱出 13 種・dry run 正常／異常・キャッシュの向き・実 GGUF ヘッダでの抽出） |
+| `engine/src/split/src/l7_adopt.hpp` | 470 | 母艦 fingerprint を既存 `model_id` へ織る／解く（`weave():116` / `unweave():155`・tag `@mf` `:66`）、4 分類 `classify():199`、受理と拒否 `accept():215`、行レベル検査 `rows_fit():244`、門 `FNX_L7_ADOPT:274`・門が開いた位置で ON の strict `:287`・`FNX_L7_MOTHER_FINGERPRINT:300`・tick cap `:308`、1 行テレメトリ `report():339`（**40 語**）、`verdict():366`、実 GGUF 3 本の指紋を pins する固定ベクター 16 行 `kVectors:407` と `vector_mismatches():443` |
+| `engine/src/split/tools/l7_adopt_main.cpp` | 160 | 検証 CLI（`weave` / `unweave` / `classify` / `accept` / `vectors`）。Gate A と Run 19 が同じ実体で読む（ハンドル MD5 `9450b69a238585170eb657a37cf4996f`） |
+| `engine/src/split/tools/l7_adopt_test.cpp` | 645 | 12 case（既定 OFF で印字 0・固定ベクター差分 0・本母艦の結晶を受理・別母艦を拒否・strict は読めないスタンプ拒否／soft は記録・二重 weave 拒否・行数・指紋の正規化・別台帳の混入 0・1 行書式と既定 cap・8 並列） |
+| `engine/src/split/CMakeLists.txt` | `:241` / `:266` / `:270` | `l7_adopt_test` を ctest 台へ、host-only の `split_l7_adopt` を registration へ（`CUDA_ARCHITECTURES OFF`）。**`strata-split-2` 自身の translation unit は 1 つも増やしていない** |
+| `logs/tmp/gatec_step1/run_gatec_step1.sh` | `:436` / `:437` / `:448` / `:472`〜`:493` / `:4395` / `:6952`〜`:7293` | `--step7a` / `--step7a-only` の結線・`MODEARG`・STAGE_MD5 の 11 处同期・Run 19a（既定 OFF 基準）と Run 19b（実 3 本のヒント抽出、検証済みアダプタの通過、悪性 13 本の拒否、刻印の受理と別母艦拒否） |
+
+**Gate A（`CUDA_VISIBLE_DEVICES=""`）** — 記録 `logs/tmp/s7a_gateA_cpp2.txt` / `s7a_gateA_asan.txt` / `s7a_gateA_tsan.txt` / `s7a_gateA_py.txt` / `s7a_gateA_mutation.txt`
+
+- C++ 全 50 test：**49 pass / 1 fail**（fail は GPU 要りの `card_check_test` のみ）・`build_diag_total=0`。`l7_adopt_test` 12 case、`l6_idle_test` 11 case、`l6_direct_test` 14 case、`l5_stage_test` 17 case は全 pass。
+- ASan + UBSan：`l7_adopt_test` 12 case・`l6_idle_test` 11 case で **error 0 行**。
+- TSan：`l7_adopt_test` 12 case すべて **warning 0 行**（8 並列 case を含む）。
+- 変異 10 種（`logs/tmp/s7a_mutate.sh`）：**10/10 caught**（門を常に開く／OFF で印字する／別母艦を受理する／4 分類を同一へ潰す／soft 位置を死ばせる／無宣言を native に潰す／行数上限を外す／0 行を許す／tick cap の既定を変える／固定ベクターが pins する語を変える）。
+- Python：serve 10 suite **320 test pass**、`tools/` の unittest 全件 **258 test**（唯一の fail は `test_keep_symbols.py::test_check_detects_different_code` の環境起因 1 件 — 本機では `/bin/ls` と `/bin/cat` が同じ cargo coreutils の multi-call binary で `.text` digest が一致する）、新規 2 module 単体で **49 test OK**。`tools/check --only py-tools` はこの venv に pytest が無く NOT RUN（代替は unittest 経路）。
+
+**Gate B** — 記録 `logs/tmp/s7a_gateB.txt`
+
+- `build_sm75` 増分ビルド **RC=0・警告 0 行**、`cuobjdump --dump-resource-usage -arch sm_75` は基準 `logs/tmp/s3i_res.txt` と **差分 0 行**、既存シンボル 3,542 件の消滅 0・追加 0（ELF sm_75 34 / sm_120 35 / sm_120a 1）。
+- 新 stage ビルド MD5 = **`0a79c225fd11d1483f5cdc852f18a7a1`**（runner の STAGE_MD5 11 处へ同期）。バイトが動いたのは CMake の再構成が新しい git commit を刻んだ分で、kernel の収支は Step 6c と同一。出荷 `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` のまま。
+
+**Gate C の準備（実機は未実行）**
+
+- `--step7a` / `--step7a-only` を追加。Run 19 は**エンジン非起動・GPU 非接触**で、資産は Run ローカルに写した台帳と hint JSON のみ（実 GGUF と出荷バイナリは read-only）。
+- 全 17 モード `--dry-run` が **WARN 0 / FAIL 0**（`logs/tmp/s7a_dryrun.txt`）。
+- `mock/mock_check.sh` は Step 7a の検査 37 件を追加して **RC=0・判定向き 644 件すべて一致**（`logs/tmp/s7a_mock_run4.txt`）。静的検査の変異は **15/15 caught**（`logs/tmp/s7a_mock_mutation_run.txt`）。
+- 実測の下支え：実 GGUF 3 本のヒントは 18 キーで 10,766 B（母艦）・9,870 B（検体 A）・10,523 B（検体 B）、上限 24,576 B の内側。指紋は `sha256:32a3beb2dba37d44…` / `14ef449496778fe9…` / `e8c9f5cc48df1730…`。`l7_scaffold.py check` の汎用デモアダプタは検体 A・B 双方で **18 検査 pass**（peak RSS 267,726,848 B / 364,273,664 B・枠 2 GiB・5.8 s / 6.0 s）、`BAD_ADAPTERS` 13 本は全件拒否（`logs/tmp/s7a_verify/`）。
+- 手元実機確認：`bash logs/tmp/gatec_step1/run_gatec_step1.sh --step7a-only`。
+
 ### 11.2 Step 7b — 母艦推論による合成＋蒸留実行→6b 結晶化合流
 
 - 範囲：合成プロトコル（§5.1〜§5.6）・自己修復上限 3・dry run・キャッシュ。
@@ -624,23 +660,44 @@ HDD 原本（L5・非改変）
 - 追加欄は 6a / 6b と同じ位置（`-- <why>` の直前）に置き、**既存 Step 5a/5b/5c/6a/6b パーサの列数を壊さない**。
 - `/v1/l2/status` は 18 キーのまま（新規キーは足さない）。
 
-### 11.5 ノブ一覧（design-time・すべて既定完全 OFF）
+### 11.5 ノブ一覧（7a で実装済みの 4 個と 7b 以降の design-time 6 個・すべて既定完全 OFF）
+
+**7a で実装済み（`engine/src/split/src/l7_adopt.hpp`）**
+
+| ノブ | 既定 | 実装位置 | 意味 |
+| --- | --- | --- | --- |
+| `FNX_L7_ADOPT` | 未設定 = 閉 | `:274`（`word_on` の 1 択）・`armed():278` | 受け口が帰化 provenance を読むかどうか。閉じていれば `report()` は空文字で**印字 0 行**（`:340`） |
+| `FNX_L7_SIGNATURE_STRICT` | **門が開いた位置では ON** | `:287` | 読めないスタンプを拒否するか。`0` / `no` / `false` / `off` の 4 通りの言い方で soft（受理して `recorded loose` に数える）。**別母艦の拒否はどちらの位置でも軟化しない** |
+| `FNX_L7_MOTHER_FINGERPRINT` | 未設定 = 宣言なし | `:300` | この run が答える母艦の指紋。未宣言なら刻印済みバンクは `unsigned`（strict では拒否、soft では記録） |
+| `FNX_L7_MAX_BANKS_PER_TICK` | `2`（1〜16、範囲外は 2 へ落ちる） | `:308` | quiet 窓 1 tick が取れる結晶バンク枚数 |
+
+**7b 以降（design-time・この段ではエンジンが読んでいない）**
 
 | ノブ | 既定 | 意味 |
 | --- | --- | --- |
-| `FNX_L7_ADOPT` | `0` | エンジン側が帰化 provenance を受け入れるかどうか |
-| `FNX_L7_SIGNATURE_STRICT` | `0` | 母艦シグネチャ不一致を拒否するか（既定は記録のみ） |
 | `FNX_L7_DISTILL` | `0` | 結晶化の入口（6b の `target=delta` 解禁とセット、判断点 1） |
-| `FNX_L7_MAX_BANKS_PER_TICK` | `2` | quiet 窓 1 tick あたりの結晶化量 |
-| `FNX_L7_SCAFFOLD_DIR` | 未設定 | 土台とアダプタキャッシュの置き場 |
+| `FNX_L7_SCAFFOLD_DIR` | 未設定 | 土台とアダプタキャッシュの置き場（7a の CLI は `--state-dir` を受ける：`tools/l7_scaffold.py:988`） |
 | `FNX_L7_LLM_BASE_URL` | Run 内 stage 母艦 | 合成の推論先（判断点 3） |
 | `FNX_L7_MAX_REPAIR` | `3` | 自己修復の上限（CLIP era と同値） |
 | `FNX_L7_TARGET_LAYERS` | 試験層のみ | 対象層数（判断点 5） |
 | `FNX_L7_CALIB_TOKENS` | `8192` | 較正 corpus の大きさ |
 
+検証枠はノブではなく CLI で、7a で実装・実測済み：`--timeout` 90 s / `--memory-max-bytes` 2 GiB /
+`--cgroup`（v2 の委任先）/ `--require-cgroup`（枠に入れなければ走らせない）（`tools/l7_scaffold.py:982-985`）。
+
 ---
 
 ## 12. 実装前に人間が確定すべき判断点（5 点・推奨案が 1 行目）
+
+### 12.1 確定記録（2026-12-25・5 点すべて推奨案＝1 行目で確定）
+
+| # | 論点 | 確定した答え | 根拠と実装への帰結 |
+| --- | --- | --- | --- |
+| 1 | 目標表現 | **母艦互換フルエキスパートを本線**、Step 4d `LOWRANK_DELTA` は層別オプション | 母艦 shape 化で検体 A 0.984 倍・検体 B 6.09 倍の容量削減（§2.5）で、6b の `mother` 経路は実機確定済み（`l6_idle.hpp:130-136`）。受け口 `verdict():366` は母艦 shape の結晶だけを通し、差分 3 タグの口（`delta_fold.hpp:55-58`）は塞がずに温存 |
+| 2 | 検証サンドボックス | **別プロセス＋AST 静的検査＋cgroup `memory.max` 枠＋timeout** | `lint_source():179`・`run_sandboxed():583`・枠 `:666`・`--cgroup` `:984`。エンジン内常駐にしない＝新規スレッド 0・RAM スパイクを本番枠へ跳ねさない |
+| 3 | 合成の推論先 | **既定は Run 内 stage 母艦**。本番 `8010` の `quiet` 窓は opt-in | 本番推論を合成で止めない。Run 19 はエンジン非起動のまま土台だけを検証する（`run_gatec_step1.sh:6952`） |
+| 4 | 母艦シグネチャの格納先 | **既存 `model_id` へ母艦 fingerprint を織る**（tag `@mf` ＋ 16 hex） | `.idx` / manifest の閉じた鍵集合（`bank128.hpp:1197-1209`）を変えない。照合は `l4_catalog.hpp:361-365` が既に無償で効き、別母艦の結晶は `classify():199` が `other` として数える。実 GGUF 3 本の指紋は 16 行の固定ベクターで pins（`l7_adopt.hpp:407`） |
+| 5 | 初回検証の対象層とドナー | **検体 A（`Qwen4-35B-A3B`）の 1〜2 層から開始**し、同一 `scaffold_version` で検体 B（`DeepSeek-V4.1-Flash`）へ展開 | `scaffold_version` は 4 数 Tuple で `(adapter API, hint schema, lint rules, quant dictionary)` のみ（`tools/l7_scaffold.py:59`）。A・B の dry run は同一土台で 18 検査 pass（§11.1.1）
 
 1. **目標表現：母艦互換フルエキスパートか、Step 4d 差分 3 タグか**
    - 推奨：**母艦互換フルを本線、`LOWRANK_DELTA` は層別オプション**。
@@ -681,14 +738,19 @@ HDD 原本（L5・非改変）
 | エンジン受け口の全行番号 | `out/Strata` `main`（`c0b0315f6`、Step 6 マージ済み）の `engine/src/split/**`（read-only） |
 | Step 6a / 6b / 6c の実機確定 | `docs/step6_idle_quant_and_heterogeneous_routing_design.md` §10.8 / §11.9 / §12.9 / §13 |
 | 本番構成 | `/run/media/utamaru/SSD-PUTU3C/strata-tp/strata_tp.prod.conf:13`（`MEM_SWAP_MAX`）、`:20`（`VRAM_PCT`）、`:33`（`VRAM_RESERVE = 9.2`）、`:36`（`GPUS = 1,2`）、`:75`（`RTX5070_INDEX`）、`:79`（`MODEL_DIR`） |
+| Step 7a の Gate A / Gate B 実測 | `logs/tmp/s7a_gateA_cpp2.txt` / `s7a_gateA_asan.txt` / `s7a_gateA_tsan.txt` / `s7a_gateA_py.txt` / `s7a_gateA_mutation.txt` / `s7a_gateB.txt`（`cuobjdump` は `logs/tmp/s3i_res.txt` と差分 0 行） |
+| Step 7a のランナー検証 | `logs/tmp/s7a_dryrun.txt`（全 17 モード `--dry-run`）、`logs/tmp/s7a_mock_run4.txt`（RC=0）、`logs/tmp/s7a_mock_mutation_run.txt`（15/15 caught）、`logs/tmp/s7a_mock_guard_mutation.sh`（TSV 鮮度と Traceback 検出） |
+| 実 GGUF 3 本のヒントと dry run 実測 | `logs/tmp/s7a_verify/hint_{mother,donorA,donorB}.json`、`logs/tmp/s7a_verify/verdict_demo_donor{A,B}.json`（peak RSS 267,726,848 B / 364,273,664 B）、`logs/tmp/s7a_verify/badlint_*.json` |
 
 ### 13.2 要確認（この設計で埋めていない点）
 
 - **較正 corpus の出所**：母艦とドナーの両方が「同じ内容」で応答できるテキストの最小集合。
   語彙不一致（検体 B）では UTF-8 境界で揃える前提になるが、**件数・話題構成は未確定**。
 - **トークン数の実測**：§3.2 の見積りは `byte/4`・`byte/3` の線形推定。Gate A で母艦のトークナイザ実値を採る。
-- **dry run の枠サイズ**：CLIP era の tap（`[1,110,2560] → [1,77,2048]`）より MoE は 1 桁大きい。
-  「1 expert × 8 token」で充分か、層別に変えるかは 7a の実装時実験。
+- **dry run の枠サイズ**：枠そのものは 7a で実装済み（`--memory-max-bytes` 既定 2 GiB・`--timeout` 90 s・
+  CPU 120 s・cgroup v2 の委任先は `--cgroup` で差し替え、`--require-cgroup` で枠に入らなければ走らせない）。
+  実 GGUF 3 本に対する汎用デモアダプタの dry run 実測は peak RSS **255 MiB（検体 A）／347 MiB（検体 B）**で枠の内側
+  （`logs/tmp/s7a_verify/`）。**母艦推論が書いた実アダプタ（torch を載せる場合）が同じ枠に収まるか**は 7b の実測まで未確認。
 - **学習率とステップ数の既定**：`3e-4` は CLIP era の実測（`jit_synthesis.py:190-198`）で、
   MoE expert 重みの再学習に同じ値が合うかは**未検証**。
 - **PPL の測定器**：母艦の PPL をどの生成器・どの分割で測るか（同一 GGUF 内で完結させる方針は決まったが、
@@ -699,6 +761,10 @@ HDD 原本（L5・非改変）
 
 ## 14. 変更履歴
 
+- v3（2026-12-25）：**Step 7a 実装完了**を反映。判断点 5 点をすべて推奨案で確定（§12.1）、7a の実装行番号と
+  Gate A / Gate B 実測・STAGE_MD5 `0a79c225fd11d1483f5cdc852f18a7a1` への同期（§11.1.1）、ノブ一覧を実装済みの
+  4 個へ更新（§11.5・`FNX_L7_SIGNATURE_STRICT` は門が開いた位置で既定 ON）、dry run 枠の実測（§13.2）、
+  Gate 記録とヒント実測の出处 3 行（§13.1）。
 - v2（2026-12-25）：モデル非依存化。**特定モデル専用経路を全廃**し、CLIP 実績方式の
   「母艦推論による蒸留コード生成」を中核へ移動（§1・§4・§5）。検体 A / B は同一土台の検証検体へ位置づけ変更。
   検体 B（`DeepSeek-V4.1-Flash`）を一次比較へ編入（§2）、構造ヒントスキーマとサイズ実測（§3）、
