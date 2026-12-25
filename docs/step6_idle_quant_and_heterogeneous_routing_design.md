@@ -1,9 +1,10 @@
 # Step 6 設計案：最小階層構成・L2 アイドル非同期量子化・媒体別 128 MiB 取得・異種 LLM 経路
 
 ブランチ `feat/step6-minimal-tier-idle-quant`（`main` = `c01fb5ec3` から分岐）。
-本書は **設計のみ**（C++/CUDA の編集・ビルドなし、実装は §7 のサブステップで切り出す）。
+§1〜§9 が設計で、§10 と §11 は Step 6a / 6b の **実装確定記録**（結線行・ノブ既定値・Gate A / Gate B の一次実測・
+Step 6a の実機 Gate C）。Step 6b の実機 Gate C はまだ回していない。
 出荷配置 `engine/strata-split-2-sm75` の MD5 は `443db65350dbde071a851c9350f419be` のまま不変、本番 `8010`・
-`xmoe_rw`（`2e852d3`）・GPU は非接触で、本ターンで実行したコマンドはすべて read-only。
+`xmoe_rw`（`2e852d3`）・GPU は非接触で、設計起案ターンで実行したコマンドはすべて read-only。
 
 一次証拠は 2 種類のみ。
 
@@ -569,11 +570,7 @@ dropped CD requeued CQ (CB MiB), republish RP, route refusals RR [ -- why]`
   5 検査は 5 種の変異でそれぞれ FAIL へ転じることを確認済み（`logs/tmp/s6a_mock_mut/results.txt`）＝
   5c の実機ですり抜けた「boot の env が空」「束縛の無い変数」「quota が 1 バンク未満」「boot 前の verify 無し」
   を Run 16 では通さない。
-- 実機確認（未実行・`Xid 0` と 8010 復旧を確認して終わる）:
-
-  ```bash
-  bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6a-only
-  ```
+- 実機確認は **実行済み**（`--step6a-only` / `run/20261225-073454` = `PASS 45 / WARN 0 / FAIL 0`）。一次実測は §10.8。
 
 ### 10.7 OFF 時に 1 バイトも変わらない根拠
 
@@ -584,3 +581,188 @@ dropped CD requeued CQ (CB MiB), republish RP, route refusals RR [ -- why]`
   すべて 0 であることを実文件で確認する。
 - `l4_catalog.hpp` の変更は 3 番目の門を 1 つ足しただけで、未指定時は `l6_armed()` が静的 `false` を返す
   （`:680-693`）。Step 5a / 5b / 5c のログパーサと `/v1/l2/status` のキー集合は 6a で 1 つも変えていない。
+
+### 10.8 Step 6a 実機 Gate C（`--step6a-only` / `run/20261225-073454`）
+
+- 判定総計 **PASS 45 / WARN 0 / FAIL 0**（`logs/work.log:14705`）、`Xid 0`（`run/20261225-073454/xid.txt` は 0 行）、
+  8010 は Run 終端で自動復旧。実行バイナリは 6a ビルド `4a10599ffeb7284672569877b0bed082`。
+- **Run 16a（`FNX_L6_DIRECT` 未設定）**: `fnx: l6direct:` 印字 **0 行**（`grep -c` 実測 0）。門の外では GGUF ヘッダも
+  席も開いていない。
+- **Run 16b（`FNX_L6_DIRECT=1` / `L3_MIB=512` / `FILL_MIB=128` / `DRAIN=1` / `LOG_EVERY=1`）の 1 行ログ一次実測**
+  （`run/20261225-073454/s6aon/strata-tp.log`）:
+
+  | 観測 | 実測値 |
+  | --- | --- |
+  | `boot:` | tables 1 of 1 GGUF asset・**37 ms**・experts 24,576・banks 378・reads 0 expert / 0 bank・seats 0/4・cut 0 |
+  | `fill:` 4 行 | virtual bank 0..3 を **126 MiB / 61 expert ずつ**、437 / 435 / 428 / 443 ms で着席 |
+  | 最終 totals | reads **4 bank（506 MiB）**・seats **4/4** held **506 MiB**（上限 512 MiB 内）・seated 4 / evicted 0 / pinned 0 / freed 0・**oversized 0**・**writeback 0**・drains **732 src call(s) 506 MiB**・gated 0（0 ms paused）・cut 0・republish 0・route refusals 0 |
+  | GGUF 原本 | `${ZB128_NVME}/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf`（inode **696145**）を非改変 |
+  | Run 台帳 | `s6a_direct.manifest` の md5 = `073be49bd035292a28bce5b4070c2de9`（読み only なので不変） |
+  | `/v1/l2/status` | `banks_active 49 / banks_total 49`（host 側の席は card の 128 MiB 席を降ろしていない） |
+  | VmSwap | Run 16a 終 6,954,132 kB → Run 16b 終 6,408,124 kB（**増 0**。128 MiB 席は page cache 側で測れている） |
+  | 追加ファイル | working drive の `.bank128` / `.idx` を 1 枚も増やしていない（§4.1 の「複製 0」どおり） |
+
+- 着席は virtual bank 0〜3 の 4 枚（506 MiB）まで進んだ。判定 `s6a_direct_reads`
+  （`logs/tmp/gatec_step1/run_gatec_step1.sh:5980`）は「1 枚以上・1 バンクぶん（`S6A_BANK_MIN_MIB`）以上・
+  上限 512 MiB 以内・`writeback 0`・`oversized 0`」を見るので、4 枚でも契約内だった。
+- この機能で一度 FAIL になった 3 件はすべてランナー側（`run/20261225-014007` の knob 未展開と `ZB128_L4A` 未束縛、
+  `run/20261225-022442` の `s6a_read_verdict` の表示引数 1 個不足）で、エンジン本体は再ビルドしていない。
+
+## 11. Step 6b 実装確定（結線行・ノブ既定値・状態機械・Gate A / Gate B / ランナー結果）
+
+設計 §5・§7.2・§8 判断点 3 の案 A どおり、量子化ターゲットは **母艦 GSQ の層別形式**（`conv::wanted_type()` の
+実測 §2.4 と同じ形）で、Step 4d の差分 3 タグ（`bank128.hpp:77-79`）は Step 7 の差分保存口としてそのまま温存した。
+
+### 11.1 実装ファイルと結線位置
+
+| file | 位置 | やること |
+| --- | --- | --- |
+| `engine/src/split/src/l6_idle.hpp` | 1,136 行（新規） | 門（`:92`）・job 表（`:254`）・plan（`:438`）・chunk encode（`:547`）・land（`:704`）・boot（`:870`）・idle tick（`:939`）・1 行ログ（`:406`） |
+| `engine/src/split/tools/l6_idle_test.cpp` | 1,508 行（新規） | CPU 単体 10 case（1 case = 1 process。singleton 汚染を消してある） |
+| `engine/src/split/src/l4_catalog.hpp:690-702` | 4 番目の門 | `l6idle_armed()`（`:694`）を `generations_armed()`（`:702`）に加える。未指定時は static `false` |
+| `engine/src/split/src/l6_direct.hpp:1532-1631` | 表の共有 | ヘッダ走査を `build_tables()`（`:1542`）へ切り出し、6a と 6b を開いた Run でも GGUF ヘッダを 2 回読まない（`boot_report()` は `:1607`） |
+| `engine/src/split/tools/sfnx.cpp:51` | include | `../src/l6_idle.hpp` |
+| `engine/src/split/tools/sfnx.cpp:1356` | idle tick 2 本目 | `if (fnx::l6idle::idle_armed()) fnx::l6idle::pump();`。**新規スレッド 0 本**（5c と同じ tick 相乗り） |
+| `engine/src/split/tools/sfnx.cpp:1688-1691` | boot | `fnx::l6direct::bind_republish(&l6_republish)`（6a と同じ 1 本の関数ポインタ / 2 回 bind しても同値）と `boot_report()` |
+| `engine/src/split/CMakeLists.txt:239-241` | test 一覧 | `l6_idle_test` を追加 |
+
+- **位相 witness は新設しない**: Step 5c の `l4stage::phase_now()`（`l4_stage.hpp:328-339`）を読むだけ。
+  `-1`（未 publish）は待たない、`0`（quiet）で動き、`1`（hot）は chunk 境界でやめる。
+- **job 表は固定 32 枠 inline**（`:256`）。`IdleBook`（`:254`）は static で生きるが、門が閉じていれば触られない。
+- **ロック順序**: `Book::mu -> IdleBook::mu`（`:281-283` の注記）。drive・encode・republish hook のいずれでも
+  mutex をまたがないので、Step 5 の `flock -> reload_mutex() -> State::mu -> reclaim_mu()` に新しい辺を足していない。
+- **量子化の向き**（`:187-195`）: `f32 / f16 / bf16 -> Q8_0`（`conv::quantize_q8_0`）。q8_0 等の「すでに答え」は
+  そのまま、graded の IQ / K-quant 型は **pass-through として計上**（host に encoder が q8_0 しかないため、
+  勝手に再量子化しない）、辞書外の型は名指しで拒否。`FNX_L6_QUANT_TARGET=delta` は `plan_bank()`（`:463`）で拒否する。
+- **rename 前の検査値**: gather 込み read が返す `src_crc` と workspace を fold した `ws_crc`（`:1037-1038`）を
+  突き合わせて、不一致は `refuse`（§5.3 の「rename 前の検査値」を、GGUF 側に格納 crc が無い 1 脚へ適用した形）。
+- **着地 3 段**（`land_job()` `:704`）: `build_bank()`（`bank128.hpp:1691`）の `.new` → 検証 → `fsync` → rename、
+  → 台帳は `.lock`(flock) + read-modify-write + 原子的 rename、→ `republish("l6idle")`（`:844-851`）で Step 5a の
+  `reload_mutex()` を通す。bank は着いたのに台帳がそれを拒否した場合は orphan として数え、削除ではなく次の pass が
+  拾い直す（Step 5c §11.3 の孤立ファイル扱いと同じ）。
+- **page cache**: `POSIX_FADV_DONTNEED` はソース側だけ（6a の read 経由。計上は `:1017-1029`）。land 直後の
+  SSD 側は落とさない。新規 pinned 0・mlock 増 0。
+
+### 11.2 ノブと既定値（既定完全 OFF）
+
+| knob | 既定 | 意味 |
+| --- | --- | --- |
+| `FNX_L6_IDLE_QUANT` | 未指定 = OFF | 量子化と結晶化そのもの。Step 5a の `FNX_L4_CATALOG`／`FNX_L4_CATALOG_RELOAD` と組む二重門（`l4_catalog.hpp:694-698`） |
+| `FNX_L6_QUANT_CHUNK_MIB` | `16` | encode の chunk 境界。32 値ブロックの整数個で無い値は boot で拒否（`:595`） |
+| `FNX_L6_QUANT_MAX_WAIT_MS` | `20000` | hot が続く待ち上限（5c `FNX_L5_STAGE_GATE_MAX_WAIT_MS`・6a `FNX_L6_DIRECT_GATE_MAX_WAIT_MS` と同じ数値と意味）。超えても **ジョブは捨てない**：workspace を保ったまま cooldown で本窓をやめ、次の quiet 窓で停止位置から続ける |
+| `FNX_L6_QUANT_TARGET` | `mother` | `delta` は Step 4d の 3 タグ（Step 7 の受け口）なので 6b では拒否（`:463`） |
+
+- 未指定 Run のコストは語の比較 1 回だけ。thread 0 本・job 枠 0・GGUF open 0・drive byte 0・`l6idle` という語 0 行
+  （`say()` は冒頭で門を見る `:408`）。テスト `off_is_nothing` は印字 0 行・`.tmp` / `.new` 残 0・台帳 md5 不変を
+  実文件で確認する。
+
+### 11.3 1 行ログ契約（`say()` `:406-433`）
+
+```
+fnx: l6idle: <boot|quantize|skip|refuse>: ok=N <detail> in T ms: gen A -> B; totals jobs J (claimed C, landed L,
+refused R, skipped S, abandoned A, parked P), rows Q quant / P pass / R refused, bytes IN MiB in -> OUT MiB out,
+reads N bank M MiB, drains D src call(s) DB MiB, gated G (GM ms paused), republish RP[ -- <why>]
+```
+
+- totals 句の列は上の順で固定（`l6_idle_test` と mock の fixture が列位置を固定している）。
+- キーが新しい（`l6idle:`）なので、Step 5a / 5b / 5c / 6a のログパーサは 1 フィールドも触れない。5b の
+  `platter read ... in T ms` の位置契約も不変。`/v1/l2/status` のキー集合も 18 のまま。
+- 結晶が台帳へ乗って世代が動いたことは Step 5 と同じ reload 行 `fnx: l4cat: l6idle: ...`（tag は `:846`）で読める。
+
+### 11.4 Gate A（CPU 単体・sanitizer・変異）
+
+- `l6_idle_test` 10 case 全 pass（`logs/tmp/s6b_gateA_cpp.txt`）:
+  `off_is_nothing` / `quiet_crystallizes_one_bank` / `hot_pauses_and_continues` / `graded_type_passes_through` /
+  `delta_target_is_refused` / `nan_parks_and_moves_on` / `write_refused_keeps_ledger` /
+  `answered_banks_cost_a_skip` / `threads_read_while_crystallizing` / `knobs_and_targets_are_pinned`。
+- C++ 全テスト 49 本: pass 48 / fail 1（`card_check_test` のみ GPU 要りの既知 fail）・`build_diag_total=0`。
+- ASan + UBSan: build rc 0・診断 0 行・実行 rc 0・**error 0 行**、10 case 全 pass（`logs/tmp/s6b_gateA_asan2.txt`）。
+- TSan: 並列 case 8 本（`threads_read_while_crystallizing` / `quiet_crystallizes_one_bank` /
+  `hot_pauses_and_continues` / `nan_parks_and_moves_on` / `answered_banks_cost_a_skip` /
+  `write_refused_keeps_ledger` / `off_is_nothing` / `knobs_and_targets_are_pinned`）で **warning 0 行**
+  （`logs/tmp/s6b_gateA_tsan2.txt`）。
+- 変異 **15 種で 13 caught**（`logs/tmp/s6b_gateA_mutate.txt`・`logs/tmp/s6b_gateA_mutate2.txt`）:
+  ゲート常時 hot（`m6b_gate_never`）・hot 判定の解放除去（`m6b_gate_no_release`）・待ち上限を 0 にする
+  （`m6b_gate_ceiling_zero`）・NaN 検査 off（`m6b_nan_off`）・5 拒否の park 除去（`m6b_park_never`）・
+  `delta` を受け入れる（`m6b_delta_ok`）・encode を止める（`m6b_no_encode`）・all-in skip 判定 off
+  （`m6b_skip_allin_off`）・republish を外す（`m6b_republish_off`）・台帳 append を外す（`m6b_ledger_off`）・
+  pass-through を外す（`m6b_passthru_off`）・`drains` の畳み込みを 0 にする（`m6b_drain_fold_off`）・
+  台帳へ書く crc を 0 にする（`m6b_seal_zero`）。
+- **caught=0 が 2 種あるのは正直に載せる**（いずれも「判定が消えても CPU case が同じ答えを返す」型）:
+  - `m6b_ws_fold_off`（`:1038` の `ws_crc != src_crc` を外す）: 10 case は gather の最中にバイトを化けさせる
+    fault injector を持たないので、guard を外しても結果が変わらない。guard が読む `src_crc` 側を叩く変異
+    （`m6b_no_encode` / `m6b_seal_zero`）は FAIL に転じており、rename 前に検査値を見る契約自体は Step 5b の
+    `StageGroup` 検証（`l5_stage_test` 17 case）が押さえている。
+  - `m6b_cooldown_off`（`:959` の `cand.cool_ms > now` を外す）: cooldown は「次の quiet 窓でいつ再試すか」の
+    **時刻**制御で、CPU case は時刻を assert していない（cursor 前進と park で同じ bank を取り返さないことは
+    別の case が保証している）。待ちの向きは `m6b_gate_ceiling_zero` が FAIL で押さえている。
+- docs: `tools/check --only docs` 7 pass・`tools/check_links.py --anchors` 切れ 0
+  （`logs/tmp/s6b_docs_check.txt`・`logs/tmp/s6b_links.txt`）。Python: 10 suites / 320 tests / fail 0
+  （`logs/tmp/s6b_py_all.log`）。
+
+### 11.5 Gate B（`build_sm75` 増分・`cuobjdump`）
+
+`logs/tmp/s6b_gateB.txt`:
+
+- `ninja` 増分 rc 0・`error:` 0 行。新規ヘッダの追加で 471 ターゲットが再構成され、ビルドログには既存ファイルの
+  警告 33 行（`core/layer.cpp` 5・`program/generate.cpp` 8・parity kernel 系など）が残ったが、**6b が触った
+  4 ファイル由来の警告は 0 行**（`logs/tmp/s6b_warn.txt` を `l6_idle.hpp` / `l6_direct.hpp` / `l4_catalog.hpp` /
+  `tools/sfnx.cpp` で `grep -c` して 0）。同一ツリーの no-op 再ビルドは **警告 0 行**（`logs/tmp/s6b_gateB2.txt`）。
+- `cuobjdump --dump-resource-usage -arch sm_75` = 7,533 行・844,076 B、基準 `logs/tmp/s3i_res.txt` と
+  **差分 0 行**・シンボル表 3,542 件で追加 0 / 変更 0 / 消滅 0。
+- ELF: `sm_75 34 / sm_120 35 / sm_120a 1`（不変）。新規カーネル 0（6b も CPU 側だけ）。
+- 新ビルド `build_sm75/src/split/strata-split-2` = **`9107d9242b862859f0f20a67c93019dd`**。
+  出荷 `engine/strata-split-2-sm75` = `443db65350dbde071a851c9350f419be` のまま（差し替えていない）。
+
+### 11.6 ランナー同期（`--step6b` / `--step6b-only`）と mock
+
+- `logs/tmp/gatec_step1/run_gatec_step1.sh`
+  - Run 17a / 17b を `:6032-6211` に追加（`s6b_assets` → `s6b_ledger_knobs` → `s6b_ledger_verify` →
+    34. Run 17a → 35. Run 17b → `s6b_restore`）。`--step6b-only` は
+    `0. 前提 → 1b → 17 → 1. 8010 → s6b_assets → Run 17a → Run 17b → 終端処理` だけ回す（`--step6b` は
+    Run 1〜17b のフル累積のまま）。
+  - 台帳は Run 10 / 13 / 16 と同じ `l4a_clean.manifest` の Run ローカルコピー `s6b_idle.manifest`。結晶は nvme
+    tier へ降り、Run 末の `s6b_restore` で `l6idle-*` 接頭辞の生成物だけ消して boot 前枚数へ戻す（既存環境を汚さない）。
+  - Run 17a: `FNX_L6_IDLE_QUANT` 未設定 → `fnx: l6idle:` 印字 0 行・`l6idle-*.bank128` 増 0・Run 台帳 md5 不変・
+    thread は engine 標準の並び（結晶化ワーカー新設 0）。
+  - Run 17b: 同一 env に `FNX_L6_IDLE_QUANT=1`（chunk 16 MiB / ゲート上限 20,000 ms / target `mother` /
+    結晶化待ち 240 s）を足す。boot 行で tables・target・chunk・ceiling を読み、`fnx: l6idle: quantize: ok=1` を
+    待って、`fnx: l4cat: l6idle:` の reload 行で answer 行数を読み、増えた `.bank128` / `.idx` が全部 `l6idle-*`
+    の結晶で `.tmp` 残 0 であることを確認し、結晶後の台帳を `bank_split verify` で読み戻し、GGUF 原本の
+    inode / mtime_ns / size 不変と `banks_active`・VmSwap・thread 本数を見る。
+  - `STAGE_MD5` を 6b ビルド `9107d9242b862859f0f20a67c93019dd` へ同期（`SHIP_MD5` は
+    `443db65350dbde071a851c9350f419be` のまま / stage symlink は常に最新ビルドなので 4a〜6a 側の期待値も同値へ更新、
+    `:425-439`）。
+  - `s6a_read_verdict` の PASS 文言は **表示引数が 1 個不足**していた（`%s` 9 個に引数 8 個）ので `"$rb"` を
+    6 番目へ入れて直した（`run_gatec_step1.sh:2714`）。判定の向きは元のまま。
+  - `CUDA_VISIBLE_DEVICES=""` の dry-run（`logs/tmp/s6b_dryrun2.txt`）:
+
+    | mode | 結果 |
+    | --- | --- |
+    | `--step4a` / `--step4b` / `--step4c` / `--step5b-only` / `--step5c-only` / `--step6a-only` / `--step6b-only` | PASS 20 / WARN 0 / FAIL 0 |
+    | `--step4d` / `--step5a` / `--step5b` / `--step5c` / `--step6a` / `--step6b` | PASS 28 / WARN 0 / FAIL 0 |
+
+- `logs/tmp/gatec_step1/mock/mock_check.sh`: rc 0・実呼び 139 関数・判定向き 497 件すべて一致・`set -u` 未定義 0 件
+  （`logs/tmp/s6b_mock_run3.txt`）。Step 6b で足したのは
+  (1) `say()` の 1 行を写しで食わせて totals 句の列位置を固定する検査、
+  (2) 6 つの判定関数（off / boot / quantize / drain / files / restore）の向き、
+  (3) 結晶枚数カウントが `l6idle-*` 接頭辞だけを見る検査、
+  (4) ランナー本体の静的 5 検査（`s6b_boot_env_s6bon_full` / `s6b_boot_env_s6boff_closed` /
+  `s6b_run17_selfcontained` / `s6b_knob_defaults_match_engine` / `s6b_boot_preflight`）。
+  5 検査は 5 種の変異でそれぞれ FAIL へ転じ、fixture 側の regex を修正前の旧形（コロン要求）へ戻す 3 種も
+  実印字ログで FAIL になる = **8/8 caught**（`logs/tmp/s6b_mock_mutation_out.txt`）。
+- 実機確認（**未実行**。`Xid 0`・8010 復旧・`s6b_restore` の枚数復元まで見て終わる）:
+
+  ```bash
+  bash logs/tmp/gatec_step1/run_gatec_step1.sh --step6b-only
+  ```
+
+### 11.7 OFF 時に 1 バイトも変わらない根拠
+
+- `idle_armed()`（`l6_idle.hpp:92`）は `FNX_L6_IDLE_QUANT` の語と `l4cat::armed()` を 1 回読むだけ（`static` 済み）。
+- `sfnx.cpp` の結線は 2 箇所（`:1356` の tick と `:1688` の boot）で、どちらも門の内侧で呼ぶ。結晶の republish は
+  6a と同じ 1 本の関数ポインタ（`l6_direct.hpp:1213-1218`）なので、門を 2 つ開いても hook は同じ 1 本。
+- 門が閉じていれば `pump()` も `boot_report()` も最初のテストで戻る。job 枠 0・GGUF ヘッダ 0・
+  `build_tables()` 呼び 0・drive byte 0 で、`l6idle` という語はログに出ない。
+- `l4_catalog.hpp:702` に足した門は未指定時 static `false`。`/v1/l2/status` のキー集合、Step 5a / 5b / 5c / 6a の
+  1 行ログの列位置は 6b で 1 つも変えていない。
