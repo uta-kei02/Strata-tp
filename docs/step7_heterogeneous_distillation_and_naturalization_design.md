@@ -828,20 +828,92 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
 - `WARN 3` 件の内訳は**ランナーの stdout のみ**で、run ディレクトリへ残していない（rec 行はファイル化されていない）。
   本設計では 件数 3 のみを確定事実として置き、内訳は §13.2 の要確認へ回した。
 
-### 11.3 Step 7c — 検体 A・検体 B を**同一土台・同一コード合成経路**で通す
+### 11.3 Step 7c — 4 検体を同一土台で通す（2026-12-26 実装済み）
 
-> **2026-12-26 改訂**：7c の対象を LLM 2 検体から**外部 Organ まで**広げた（段の並び・検体 C / 検体 D・
-> Gate 設計は §15.7 に統合。ここで言う「検体 A / B」は §1.2 の汎用契約を通す 2 検体のまま、変更なし）。
+> 段の並び・検体 C / 検体 D・Gate 設計は §15.7。**ここでは実装した Python 3 本と実測だけ**を残す。
+> C++ / CUDA / `build_sm75` は **非接触**（engine の translation unit 0 個・`cuobjdump` 差分 0 行）。
 
-- 範囲：2 検体を同じ土台（**コード変更 0・同じ scaffold バージョン**）で通し、以下を一次記録：
-  1. 検体 A（同語彙・小 $d_{\text{ff}}$）と検体 B（異語彙・MLA・大 $d_{\text{ff}}$）で
-     **生成されたアダプタが違うこと**（＝モデル非依存が効いている証拠）、
-  2. 合成プロンプトの実 token 数と占有比（§3.2 見積りとの差）、
-  3. 修復回数と fail-closed 0、
-  4. 母艦 shape 化後のバンクロ数（§2.5 の 157 / 229 と一致するか）、
-  5. 生成の健全性（U+FFFD 0・`temperature=0` 決定的再現）・PPL 退行 0・自動隔離の発動、
-  6. GPU 0 非接触（推論スループット劣化が枠内）・`Xid` 0 件・8010 自動復旧。
-- Gate C は `--step7c` / `--step7c-only`（Run 21a 基準 OFF／Run 21b 2 検体。約 10〜20 分）。
+**モジュール構成（すべて `out/Strata/tools/`）**
+
+| ファイル | 行数 | 役割（一次行番号） |
+| --- | --- | --- |
+| `tools/l7_artifact.py` | 483 | コンテナ判別は **8 byte だけ**読んで決める（`sniff` `tools/l7_artifact.py:166`）。1 unit = 128 MiB（`tools/l7_artifact.py:47`）、読みは `pread` + 即 `POSIX_FADV_DONTNEED`（`tools/l7_artifact.py:370`）。読み慣れない container は rc=2 で fail-closed 脱出（pickle 読込なし） |
+| `tools/l7_bundle.py` | 963 | bundle 契約（`version --json`）・stage graph 検査（`tools/l7_bundle.py:187`）・3 分岐 plan（`tools/l7_bundle.py:456`）・一時 L2 枠 door（`--lease-cmd {verb} {tenant} {mib}` `tools/l7_bundle.py:553`）・内部スライス stream（`tools/l7_bundle.py:614`）・run（`tools/l7_bundle.py:706`）・別 bundle 間共有（`tools/l7_bundle.py:763`） |
+| `tools/l7_hints.py` | 1570 | GGUF に加え tensor-index（`.safetensors`）ヘッダ専用読取り。1..N 本の bundle を 1 枚の JSONへ、**node 単位の独立指紋**と単一テンソル 128 MiB 超えのスライス境界を載せる |
+| `tools/l7_scaffold.py` | 1216 | 8 必須フック（`tools/l7_scaffold.py:102`）・`scaffold_version 1.1.2.1`・箱規則・AST 静的検査・別プロセス cgroup sandbox |
+| `tools/l7_synth.py` | 758 | 母艦推論で橋を書く（`synth_protocol_version 2`）。`stage_graph` は任意フック（§15.3） |
+| `tools/l7_distill.py` | 1418 | 蒸留 → `@mf` 刻印の `.bank128` / `.idx` を all-or-nothing で着地（7b と同じ口） |
+| `tools/test_l7_artifact.py` / `tools/test_l7_bundle.py` | 342 / 872 | 78 本（container 判別・8 byte 拒否・内部スライス＋`DONTNEED`・3 分岐全分岐・`ok=false -> stream_only`・`hot` 中断→`quiet` 再開→90 %・bundle 横断共有・`max_tier=L2` で forced 台帳書込 0・語彙禁止） |
+
+**bundle 契約（`tools/l7_bundle.py version --json` の実出力）**
+
+- `bundle_schema_version 1` / `unit_bytes 134217728`（engine の 1 枚と同一・`engine/src/split/src/bank128.hpp:51`）
+- `branches = all_complete / upstream_complete / cold_start`、`execution_classes = co_run / after_decode / stream_only`
+- **`max_tier L2`・`tiers = [L3, L2]`**（§15.8 判断点 1 の実装。Organ を L1 へ昇格させない）
+- `upstream_threshold_default 0.9`（分岐 3 の 90 % 閾値）、`framings = gguf / tensor-index`
+  （**keys にモダリティ名もモデル名も無い**）、`lease_banks_default 4`、`checkpoint_suffix .units.json`
+- 母艦推論側の契約は 7b から 1 語も動いていない：`synth_protocol_version 2`・`adapter_api_version 1`・
+  `hint_schema_version 1`・`scaffold_version [1,1,2,1]`・`required_hooks` 8 本・`quant_answers` 28 種
+
+**Run 21a〜21e（`--step7c` / `--step7c-only`）**
+
+| 段 | 内容 | 主な合否 |
+| --- | --- | --- |
+| 21a | 既定 OFF 基準：bundle 契約・実 Organ 4 + 1 本の hint・名前一覧と budget・未知 container 拒否・単一テンソル内部スライス＋`DONTNEED`・合成 checkpoint での 3 分岐行列・4 本/8 本共有・MD5 | `s7c_bundle_contract` / `s7c_specimens` / `s7c_hint_*` / `s7c_prompt_budget` / `s7c_container_refused` / `s7c_tensor_slice` / `s7c_branch_matrix` / `s7c_node_share` / `s7c_off_fail_closed` / `s7c_md5_synced` |
+| 21b | 実 stage 母艦で検体 A（layer 8）の橋を合成 → 蒸留 → `@mf` 結晶化 | `s7c_synth_a` / `s7c_distill_a` / `s7c_ledger_a` |
+| 21c | 検体 B（layer 9・異語彙）を**同じ土台**で | `s7c_synth_b` / `s7c_distill_b` |
+| 21d | 検体 C（`files=1` の一体型マルチコンポーネント）を node 単位で | `s7c_synth_c` / `s7c_distill_c` / `s7c_frame_handshake` |
+| 21e | 検体 D（4 本 / 8 本の分散 bundle）で共通 node を引く（再合成 0 回）＋ 実枠 handshake（`L2DEMOTE -> 実行 -> L2PROMOTE`） | `s7c_resolve_shared` / `s7c_plan_shared` / `s7c_reload_shared` / `s7c_status_keys` / `s7c_threads` |
+
+- 一時 L2 枠は `--lease-cmd` の door 経由で **`POST /v1/l2/demote` / `POST /v1/l2/promote`** を叩く
+  （`sfnx.cpp:1370-1404` の既存 API・tenant は node 指紋 16 hex）。door が `ok=false` と答えた node は
+  即 `stream_only` へ縮退し、128 MiB 単位の読み進みで進む（§15.4 分岐 2）。
+- 台帳は `manifests` で足すだけ（boot 台帳そのものは書き換えない）。`max_tier=L2` なので
+  **L1 側（forced）台帳への書込は 0 行**（実測 `forced_ledger_writes 0`）。
+- **実機 Gate C は未実行**（`bash logs/tmp/gatec_step1/run_gatec_step1.sh --step7c-only`）。
+  ここまでの表は Gate A / Gate B・実ヘッダ CPU リプレイ・mock / 変異の実測のみ。
+
+**Gate A / Gate B 実測（2026-12-26・`CUDA_VISIBLE_DEVICES=""`）**
+
+| 検査 | 結果 | 出处 |
+| --- | --- | --- |
+| Python 単体 6 モジュール | `Ran 207 tests / OK`（fail 0） | `logs/tmp/s7c_py_l7b.log` |
+| C++ 単体 | 50 本中 49 pass・`card_check_test` のみ GPU 要りの既知 fail・`build_diag_total=0` | `logs/tmp/s7c_gateA_cpp.txt` |
+| ASan + UBSan | error 0 行（`l7_adopt_test` 12 case・`l6_idle_test` 11 case） | `logs/tmp/s7c_gateA_asan.txt` |
+| TSan | warning 0 行（12 case） | `logs/tmp/s7c_gateA_tsan.txt` |
+| Gate B | `build_rc=0`・警告 0 行・`cuobjdump --dump-resource-usage -arch sm_75` 7,533 行が基準 `logs/tmp/s3i_res.txt` と**差分 0 行**・追加シンボル 0 件・ELF 不変 | `logs/tmp/s7c_gateB.txt` / `logs/tmp/s7c_res_diff.txt`（0 バイト） |
+| 対象バイナリ | stage `0a79c225fd11d1483f5cdc852f18a7a1`（**変更なし**）・`bank_split bae5921f52bc1ec0ac1996f27fcdd5a1`・`l7_adopt 9450b69a238585170eb657a37cf4996f` | `logs/tmp/s7c_gateB.txt` |
+| `--dry-run` 全 21 モード | すべて `rc=0 / WARN 0 / FAIL 0` | `logs/tmp/s7c_dryrun3.log` |
+| mock（Step 7c 検査 42 件を含む） | `MOCK: PASS`（157 関数を実呼び・判定向き 749 件すべて一致・未定義変数 0 件） | `logs/tmp/s7c_mock9.log` |
+| 変異テスト | `caught=72 / missed=0 / anchor_problems=0`（Step 7c 分 24 種を含む） | `logs/tmp/s7c_mutation4.log` |
+
+**実ヘッダ CPU リプレイ（原本 read-only・GPU / 8010 非接触）**
+
+| 検体 | hint 実測 | node | 128 MiB 単位 |
+| --- | --- | --- | --- |
+| 母艦 GGUF | 10,765 B / `sha256:32a3beb2dba37d44` | — | — |
+| 検体 A `Qwen4-35B-A3B` | 9,869 B / `sha256:14ef449496778fe9` | 1 | — |
+| 検体 B `DeepSeek-V4.1-Flash` | 10,522 B / `sha256:e8c9f5cc48df1730` | 1 | — |
+| 検体 C（`files=1`・safetensors） | 10,376 B | 3（`model` 39 枚 / `conditioner` 13 枚 / `shared` 2 枚） | tensor 境界で切れる |
+| 検体 D（`files=4`） | 4,707 B | 9 | 12,246,008,264 B = 93 枚 |
+| 検体 D（`files=8`） | 10,254 B | 22 | 12,614,146,484 B = 97 枚 |
+| 未知 container（`.pth` 375,042,383 B） | rc=2・**読 8 byte**・node 0 枚 | 0 | 拒否 |
+| 4 本 ↔ 8 本 の共有 | `shared 9` / `bytes_shared 12,245,547,256`（hint 実文件も cmp 一致） | 9 | 再合成 0 回の鍵 |
+| 単一テンソル 263,192,576 B（`shared`） | `units_total 2` → `--units 1` で `units_done 1`・read 1 / DONTNEED 1 → 2 度目 `resumed_from 1` で 2/2 | 1 | **tensor 内部スライス** |
+
+- 全原本（GGUF 3 本・safetensors 9 本・`.pth`）の inode / size / mtime はリプレイ前後で **diff 0 行**
+  （`logs/tmp/s7c_replay.log` / `logs/tmp/s7c_slice_replay.sh` → `logs/tmp/s7c_slice/`）。
+
+**Run 21 を結線で一度崩し、根治した場所（実測根拠）**
+
+| # | 崩れた箇所 | 真因 | 根治 |
+| --- | --- | --- | --- |
+| 1 | `logs/tmp/gatec_step1/run_gatec_step1.sh:8530` | `l7_bundle.py share` の keys を `shared_components` / `components` で読んでいた。実体は `shared`（dict）と `bundles`（本数）で、`components` は union 数 | `shared.# bundles bytes_shared` へ。静的検査が **share.json から contract keys を読んでいないこと**自体を弾く（`s7c_share_wiring`） |
+| 2 | 同 `:8232` | `tiers` は `["L3","L2"]` = 2 段なのにランナーは 3 を期待。Organ は L1 へ昇格しないので 2 が正しい | `= 2` にし、`"L1"` が keys へ戻ったら FAIL のガードを追加 |
+| 3 | 同 `:8536` | 台帳の指紋は `sha256:<32 hex>`、node leaf 名は `<16 hex>`（framing で `node-` / `model-` が割れる）。32 hex 名で探して実文件一致 0 件 | `${_fp#sha256:}` を 16 hex へ cut してから glob。静的検査は **cut と glob の両方**を見る |
+| 4 | 同 `:8758` 付近 | 後始末（`:9038` 以降）が読む `S7C_LED_A..C` / `S7C_MODEL_A..C` / `L4CAT_7C` / `S7C_MD0` が 21b の枝の中だけで束縛 → 21b が fail-closed で止まると `set -u` で割る | Run 21 の先（4 字下げ・21b の門より前）で 10 名を明示初期化。変異テストで 3 名を落として検出 |
+| 5 | 同 `:8317` / `:8433` | `l7_synth.py version` の出力先が `l7_bundle.py version` と同名（`version.json`）で互いに上書き。`S7_UPSTREAM_THRESHOLD`（実名は `S7C_UPSTREAM_THRESHOLD`）を参照して Run 21 単独経路が `set -u` で割った | 合成版は `synth_version.json` へ改名・閾値変数名を根治 |
+| 6 | `logs/tmp/gatec_step1/mock/mock_check.sh:6565` | 単一テンソルスライスの mock が checkpoint の残った `work_stream` を使い回し、`read_calls 0`（= 何も読んでいないのに PASS 寸前）になっていた | 1 回目の前に work dir を空に。実ファイル側も fresh dir で read 1 / DONTNEED 1 を実測（上表） |
 
 ### 11.4 1 行ログ契約
 
@@ -941,6 +1013,10 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
 | Step 7b の mock と変異 14 種 | `logs/tmp/s7b_mock2.log`、`logs/tmp/s7b_mock_mutation.sh` |
 | Step 7b 実機 Gate C（`--step7b-only` / PASS 66 / WARN 3 / FAIL 0） | `logs/tmp/gatec_step1/run/20261226-140441/`（`s7b/synth_on.json` / `synth_two.json` / `distill.json` / `bridge_synth.py` / `ledger_after.log` / `post_*.json` / `det_*.stats` / `room_s7bprobeall.log` / `l2status_s7bon.json`） |
 | 外部 Organ のヘッダ実測（§15） | `logs/tmp/s7_bundle_inspect.py` → `logs/tmp/s7_bundle_inspect.txt`（PASS 1 / PASS 2 / PASS 3R。テンソル本体 read 0・読み取りは 8 B + ヘッダ JSON のみ） |
+| Step 7c の Gate A（Python 207 本 / C++ 49+既知 1 / ASan+UBSan / TSan） | `logs/tmp/s7c_py_l7b.log`、`logs/tmp/s7c_gateA_cpp.txt`、`logs/tmp/s7c_gateA_asan.txt`、`logs/tmp/s7c_gateA_tsan.txt` |
+| Step 7c の Gate B（`cuobjdump` 差分 0 行） | `logs/tmp/s7c_gateB.txt`、`logs/tmp/s7c_res_diff.txt`（0 バイト）、`logs/tmp/s7c_res.txt`（7,533 行） |
+| Step 7c のランナー検証 | `logs/tmp/s7c_dryrun3.log`（全 21 モード `WARN 0 / FAIL 0`）、`logs/tmp/s7c_mock9.log`（`MOCK: PASS`・判定 749 件一致）、`logs/tmp/s7b_mock_mutation.sh` の変異 72 種（`logs/tmp/s7c_mutation4.log`） |
+| Step 7c の実ヘッダ CPU リプレイ | `logs/tmp/s7c_replay.sh` → `logs/tmp/s7c_replay.log`（hint 6 本・共有 9 node・`.pth` 拒否）、`logs/tmp/s7c_slice_replay.sh` → `logs/tmp/s7c_slice/`（単一テンソル 2 unit・read 1 / DONTNEED 1・resume 1） |
 | 2 枚 TP の VRAM と arena の live 値 | `nvidia-smi --query-gpu=index,name,memory.total`（2026-12-26 実測 index 1 / 2 = 22,528 MiB・index 0 = RTX 5070 12,227 MiB）、`run/20261226-140441/l2status_s7bon.json`（`bank_mib 128` / `banks_total 51` / `tier_free_mib 1853`） |
 
 ### 13.2 要確認（この設計で埋めていない点）
@@ -967,6 +1043,7 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
 
 ## 14. 変更履歴
 
+- v6（2026-12-26）：**§15.8 の 3 判断点を確定**（§15.9。帰化単位＝ node 指紋／一時 L2 枠＝ node ごとの `L2DEMOTE -> 実行 -> L2PROMOTE`（`ok=false` は即 `stream_only`）／階級表は数値・`evict_rank()`・published table 不変でモダリティ名追加禁止）と、**Step 7c の実装**（§11.3）。`tools/l7_artifact.py`（483 行・8 byte で container を決め、1 unit = 128 MiB の `pread` + 即 `DONTNEED`）、`tools/l7_bundle.py`（963 行・Artifact Bundle・stage graph 検査・3 分岐 plan・`max_tier=L2`・lease door・内部スライス stream・bundle 横断共有）、`tools/l7_hints.py` の tensor-index 対応、`tools/test_l7_{artifact,bundle}.py` 78 本を追加。**C++ / CUDA / `build_sm75` は非接触**（`cuobjdump` 差分 0 行・stage MD5 `0a79c225fd11d1483f5cdc852f18a7a1` 不変）。Gate A は Python 207 本 OK・C++ 49 pass（`card_check_test` のみ既知）・ASan+UBSan / TSan 0 行、`--dry-run` は全 21 モード `WARN 0 / FAIL 0`、mock は `MOCK: PASS`（749 件一致）、変異は `caught=72 / missed=0`。Run 21 を結線で崩れた 6 箇所（share の keys / `tiers` の段数 / 32 hex と 16 hex の framing / 後始末の束縛 / `version.json` 名衝突と `S7_UPSTREAM_THRESHOLD` / mock の checkpoint 使い回し）を実ファイル行番号付きで根治（§11.3 の表）。**実機 Gate C（`--step7c-only`）は未実行**。
 - v5（2026-12-26）：**Step 7b 実機 Gate C の確定**（§11.2.3・`run/20261226-140441` の PASS 66 / WARN 3 / FAIL 0。実 stage 母艦が 1 試行 90.239 s で箱規則 + 18 項目を通過する橋 `ec9c9a86…` を合成し、2 回目は推論 0 の 0.005 s、結晶 `@mf32a3beb2dba37d44` 1 枚が `bank_split` / `l7_adopt` を通って `republish` 3 ms・`carried 9`・決定的生成 3 本 1 バイト一致）と、**外部 Organ への一般化**（§15）。`logs/tmp/s7_bundle_inspect.py` で safetensors 8 本 + 外部コンテナ 1 本のヘッダのみを read-only 実測し、Artifact Bundle（files 1..N）・ノード独立指紋・任意 DAG・`max_tier=L2`・128 MiB ブロックストリーミングを 既存 C++ の結線位置（`sfnx.cpp:1370-1404`、`l2_banks.hpp:157/:171`、`l2_bank_class.hpp:139-160`、`l2_fill_order.hpp:107`、`bank128.hpp:51`、`l6_direct.hpp:526/:536`）行番号付きで確定。コード・ビルド・GPU 接触 0（docs と `logs/tmp/` のみ）。
 - v4（2026-12-26）：**Step 7a 実機 Gate C の確定**（§11.1.2・`run/20261225-230800` の PASS 51 / WARN 0 / FAIL 0）と
   **Step 7b の実装完了**（§11.2.1）。`tools/l7_synth.py`（母艦推論で橋を書き、lint + sandbox + 極小 dry run で採点し、
@@ -1169,3 +1246,24 @@ Host RAM 16 GiB（Step 6c の cgroup 枠で `oom_kill 0` を実測済み）。
    - **役割名へ読み替え、以後モダリティ名の追加を禁止（推奨）**：数値（1/2/3）と `evict_rank()`
      （`:64-72`）、published table（`:25-27`）は不変なので**バイト互換のまま**契約語彙だけを汎用化できる。
    - 既存名は別名として残し、新規モダリティ名だけ禁止：差分は最小だが、モダリティ語が契約に居座る。
+   - 既存名は別名として残し、新規モダリティ名だけ禁止：差分は最小だが、モダリティ語が契約に居座る。
+
+### 15.9 本章の確定記録（2026-12-26・3 点すべて推奨案＝1 行目で確定）
+
+1. **帰化単位＝ node（確定）**。キャッシュ鍵の donor 枠は `node_fingerprint`
+   （`tools/l7_scaffold.py:156` の `cache_key(mother_fingerprint, donor_fingerprint)` をそのまま使い、
+   1 ファイル 1 ドナーの GGUF では node 指紋＝モデル指紋になるので §5.5 と後方互換）。
+   中断・再開の checkpoint も node 鍵（`tools/l7_bundle.py:356` の
+   `read_checkpoint(work_dir, node_fingerprint)` / `:371` の `write_checkpoint`）。
+   bundle 側は「node の集合」としてだけ持ち、1 本の差し替えで全部が再合成になる鍵は使わない。
+2. **一時 L2 枠の約定＝ node ごとに `L2DEMOTE(tenant=node 指紋) -> 実行 -> L2PROMOTE(同じ)`（確定）**。
+   実装は `tools/l7_bundle.py:553` の `--lease-cmd "{verb} {tenant} {mib}"` を door として、
+   `:596-607` で `demote -> 実行 -> promote` を組む。door が `ok=false`・または枠要求が 0 のときは
+   **即 `stream_only`**（128 MiB 単位の `pread` + 即 `DONTNEED`）へ縮退し、実行を止めない。
+   Run 21e は stage 母艦に対して実際の `POST /v1/l2/demote` / `promote` を叩いて検証する。
+3. **クラス語彙（確定）**：`engine/src/split/src/l2_bank_class.hpp:44-47` の 3 クラス
+   （`TeacherRo` / `ImgCoreRo` / `AudioCoreRo`）は**数値（1 / 2 / 3）・`evict_rank()`（`:64-72`）・
+   published table を一切動かさない**。Step 7c は契約側で「read-only で stream される部類」と読み替えるだけで、
+   **モダリティ名を新規に足すことは禁止**（機械検査は `test_l7_artifact.py:35` の `FORBIDDEN_WORDS` と
+   mock の `s7c_l2_class_locked` / `s7c_model_words_clean` の 2 段）。実測：階級表の差分 0 行・
+   `cuobjdump` 差分 0 行・stage MD5 `0a79c225fd11d1483f5cdc852f18a7a1` 不変。
