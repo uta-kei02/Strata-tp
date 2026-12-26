@@ -41,8 +41,8 @@ and everything else** - and it evolves while the model is serving.
 ## At a glance - measured on this box
 
 Reference box: modded RTX 2080 Ti 22 GB x2 (`sm_75`, Gen3 x4, NVLinked) + RTX 5070 12 GB (`sm_120`),
-TP on the 2080 Ti pair and the L2 arena on the 5070, 16 GB of Host RAM. Everything below was measured
-here; a different box gives different numbers.
+TP on the 2080 Ti pair and the L2 arena on the 5070, 64 GB of Host RAM (`/proc/meminfo` answers
+`MemTotal = 61.52 GiB`). Everything below was measured here; a different box gives different numbers.
 
 | What | Measured |
 |---|---|
