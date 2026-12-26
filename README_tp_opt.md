@@ -1,7 +1,7 @@
 # Strata テンソル並列 TP 拡張（マルチ GPU / 異種 GPU 対応）
 
 > **Strata-TP の表紙は [`README.md`](README.md) / [`README.ja.md`](README.ja.md) です。**
-> このリポジトリはテンソル並列拡張から始まりましたが、いまは異種 GPU 上の **5 階層**（L1 VRAM 常駐 / L2 補助 GPU の動的エキスパートアリーナ / L3 Host RAM / L4 の NVMe `.bank128` ストレージ層 / L5 の HDD アーカイブ層）を 128 MiB バンク単位で統一し、回答の途中で行き先を読み直し（Step 5）、アイドル時間に行を再量子化して結晶化し（Step 6）、専用コードを持たないコンテナには母艦モデル自身が蒸留アダプタを自動生成して取り込む（Step 7）といううえに、推論と並走して新しいエキスパートを育てるライブ Read-Write 蒸留（同梱の `xmoe_rw`）まで束ねた **Transformer Parallel & Read-Write エンジン** になっています。
+> このリポジトリはテンソル並列拡張から始まりましたが、現在では異種 GPU 上の **5 階層**（L1 VRAM 常駐 / L2 補助 GPU の動的エキスパートアリーナ / L3 Host RAM / L4 の NVMe `.bank128` ストレージ層 / L5 の HDD アーカイブ層）を 128 MiB バンク規格で統一し、生成の最中に配置カタログを読み直し（Step 5）、推論の合間に行を再量子化して `.bank128` バンクへ格納（結晶化）し（Step 6）、専用コードを持たないコンテナには母艦モデル自身が蒸留アダプタを自動生成して取り込む（Step 7）、さらにテキスト生成と並行して新しいエキスパートを育成するライブ Read-Write 蒸留（同梱の `xmoe_rw`）まで束ねた **Transformer Parallel & Read-Write エンジン** になっています。
 > ここからは engine 側の TP / L2 tier の実装詳細・スイッチ・実測履歴だけを扱います。RW 側は [`xmoe_rw/README.md`](xmoe_rw/README.md)、Step 5〜7 の実装と実測（各段の実機 Gate C の合否を含む）は [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md)、[`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md)、[`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md) に、Step 7 の Python 土台は [`tools/`](tools) に置いてあります。
 
 本家 Strata の既定挙動を 1 バイトも変えずに、2 枚以上への **テンソル並列（TP）** と、余力のある 3 枚目を
