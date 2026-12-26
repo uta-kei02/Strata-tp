@@ -61,6 +61,10 @@ CURATED = {
         "Step 4 design (4a-4f): every expert under one tier_catalog, .bank128 fragments read straight from NVMe, delta shelf as first-class entries, parallel window fill.",
     "docs/step5_dynamic_catalog_staging_design.md":
         "Step 5 design (5a built): a catalog re-read while the engine answers tokens, plus firing-driven L5 (HDD) to L4 (SSD) staging.",
+    "docs/step6_idle_quant_and_heterogeneous_routing_design.md":
+        "Step 6 design (6a-6c built): a minimal L1/L2/L3 budget, an SSD original read through 128 MiB virtual banks, and an idle window that re-quantises rows into .bank128 crystals.",
+    "docs/step7_heterogeneous_distillation_and_naturalization_design.md":
+        "Step 7 design (7a-7c built): header-only hints, a bridge the running mother writes for an unknown model or container, and its crystals adopted by the same reload door - no model-specific code.",
 }
 
 BLOCK_TAGS = ("details", "summary", "div", "section", "figure", "figcaption", "img", "table", "thead",
