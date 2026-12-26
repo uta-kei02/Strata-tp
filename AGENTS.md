@@ -23,6 +23,37 @@ Strata has three parts:
   `START-HERE.bat` or `setup.sh`, is setup from a source checkout, for developers. The release paths are the
   installer and `strata launch`.
 
+## This checkout is the Strata-TP fork
+
+Everything above is upstream Strata and stays true. This checkout adds an **opt-in engine tier** on top of it:
+an unset variable leaves the run byte-for-byte the upstream run, and the added behaviour is switched on one
+variable at a time. Before touching `engine/src/split` it is worth knowing the four things the fork assumes.
+
+- **Five tiers, one bank contract.** L1 resident dense weights, attention and the router; L2 the expert arena
+  on a card of a different generation, lent and reclaimed 128 MiB at a time; L3 Host RAM plus a fixed-seat pool
+  that reads a 128 MiB run straight off the SSD; L4 the NVMe warehouse of `.bank128` banks, each carrying a
+  CRC-64/XZ check value and an `.idx` that names the payload; L5 the archive platter, where a hot route is
+  still refused. `engine/src/split/src/bank128.hpp` owns that contract.
+- **The seat table moves while the engine serves.** `POST /v1/l4/catalog/reload`
+  (`terminal/serve/server.py:10293`) installs a new generation of the `tier_catalog` carrying the L4 leases
+  that are already open, and `POST /v1/l2/demote` / `POST /v1/l2/promote`
+  (`terminal/serve/server.py:10327`) lend the L2 arena back in banks.
+- **Naturalising an outside capability (Step 7).** The base is plain Python in `tools/`: `l7_hints.py`
+  (header-only structure hints, 0 tensor payload bytes), `l7_artifact.py` (a bundle of 1..N files, the 8-byte
+  refusal for a container it does not speak, 128 MiB slices of a single tensor), `l7_scaffold.py` (the AST lint
+  plus a separate process inside a cgroup), `l7_synth.py` (asking the running mother for the adapter code),
+  `l7_distill.py` (fold the donor, re-quantise, land the crystal), `l7_bundle.py` (the dependency DAG, three
+  fallback branches, `max_tier = L2`). The C++ receiving door is `engine/src/split/src/l7_adopt.hpp`, and it
+  accepts a bank only when it carries the mother stamp the run declares.
+- **A checked rule, not a style note.** No model name, modality name or architecture string may appear in the
+  Step 7 code, schema or scheduler rules - an architecture nobody has met stays a prompt problem, never a
+  branch. Static checks in `tools/test_l7_artifact.py` and `tools/test_l7_bundle.py` hold that line.
+- **Fork checks.** With no GPU: `CUDA_VISIBLE_DEVICES="" python3 tools/check --only py-tools` runs
+  `tools/test_*.py` (the six `tools/test_l7_*.py` among them) and `terminal/tools/test_*.py`;
+  `python3 tools/check --only docs` checks the published pages, the release manifest and the capability table.
+  Each stage's measured verdicts live in `docs/step*_design.md` and
+  `docs/step0_to_step4_commit_report.md`.
+
 ## Installing Strata for a user
 
 Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**. For a user who wants the desktop app, send them to the installer
@@ -67,6 +98,10 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
 
 - How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
   the [paper](docs/paper/Strata-Paper.pdf).
+- The fork's own engine stages - unified 128 MiB banks, the delta shelf, the catalogue, catalogue reload and
+  staging, idle crystallisation, naturalising an unknown model: `docs/step1_unified_128m_bank_design.md`
+  through `docs/step7_heterogeneous_distillation_and_naturalization_design.md`, with the stage-by-stage report
+  in [docs/step0_to_step4_commit_report.md](docs/step0_to_step4_commit_report.md).
 - The Terminal: [docs/TERMINAL.md](docs/TERMINAL.md) and [docs/TERMINAL_LAUNCH.md](docs/TERMINAL_LAUNCH.md). The app,
   the packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
