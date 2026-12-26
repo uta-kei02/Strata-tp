@@ -77,7 +77,9 @@ HOOK_NOTES = {
     "residual_maps": "(mother_hint, donor_hint, pair) -> per-layer maps  # how a donor coordinate becomes a "
                      "mother coordinate; identity-shaped maps are a fine answer",
     "expert_rows": "(donor_hint, layer, read_handle) -> (gate_rows, up_rows, down_rows)  # read the donor "
-                   "through the handle only: read_handle.read(name, dims, type_name)",
+                   "through the handle only: read_handle.read(name, dims, type_name), and every name there "
+                   "is one the donor index answers (copy it from artifact.name_samples or from a signature "
+                   "row's name_examples); a folded skeleton or a number-stripped leaf suffix is refused",
     "fold_expert": "(rows, maps, mother_hint, layer) -> [gate, up, down]: three rectangular tensors, "
                    "each one exactly the mother's own shape for that projection (read it out of the "
                    "mother hint), every value finite",
@@ -126,6 +128,11 @@ def contract_text():
         "`artifact.name_skeletons` (that list is complete unless `name_skeletons_truncated` says",
         "otherwise). A name the donor cannot spell raises in the dry run, before any row is written.",
         "A name you ask for is a literal: substitute the number, never hand back a folded `*` name.",
+        "The names a donor can actually open are spelled out for you: `artifact.name_samples`, and beside",
+        "every shape in a signature row, `name_examples` -- whole names taken verbatim from the index, so",
+        "copy one. A `leaf_suffixes` entry says which shape a family carries with its numbers REMOVED, and",
+        "such a name cannot be read; a bridge that catches the handle's refusal and answers empty rows is",
+        "refused here too, because the crystallizer would else fail on the platter with nothing written.",
         "quant_target_for MUST answer one of the type names the crystallizer itself answers: %s."
         % ", ".join(scaffold.QUANT_ANSWERS),
         "calibrate_router coefficients are expected inside the band (%.3g, %.3g); a coefficient outside it "
@@ -159,9 +166,11 @@ def prose_default():
         "  honest about the numbers you were given: nothing there names a modality or an architecture.",
         "- A donor that is not a shard-set carries an `artifact` block instead of a tokenizer: `framing`",
         "  names the container it was read from, `name_skeletons` lists every way one of its rows can be",
-        "  spelled (numbers folded to `*`), and `dims` / `experts.signature_table` carry the shapes the",
-        "  same way a GGUF portrait does. The node may be one file of many components or several files",
-        "  read as one bundle; nothing in the bridge changes, and one tensor can be wider than a bank.",
+        "  spelled (numbers folded to `*`), `name_samples` gives whole real names to read as they stand, and",
+        "  `dims` / `experts.signature_table` carry the shapes the same way a GGUF portrait does -- every",
+        "  shape row there also carries `name_examples`, two real rows of that exact shape. A node may be one",
+        "  file of many components or several files read as one bundle; nothing in the bridge changes, and",
+        "  one tensor can be wider than a bank.",
         "- `unknown_axes` lists what the header reader could not place. Treat every entry there as a question "
         "the bridge must answer defensively, not as a shape to guess at.",
         "- The donor may have more or fewer blocks, a wider or narrower expert, a different attention shape and "

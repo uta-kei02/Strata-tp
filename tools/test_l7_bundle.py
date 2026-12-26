@@ -163,6 +163,30 @@ class BundleHint(TempCase):
         self.assertEqual(suffixes, ["attn.q.weight", "attn.v.weight"])   # its own ceiling, not cap
         self.assertEqual(lh._name_index(rows, "blocks", cap=1, suffix_cap=1)[2], ["attn.q.weight"])
 
+    def test_the_shape_classes_of_a_node_hint_point_at_rows_the_donor_actually_has(self):
+        # run/20261226-192334: the bridge read a signature row's leaf_suffixes -- a label with its
+        # numbers removed -- and handed one back as a row.  A sandbox cannot tell a label from a row
+        # unless the hint itself spells real names beside every shape; each shape class does now.
+        named = self.leaf("bundle-spelled.safetensors")
+        entries = [("alpha.blocks.%d.ffn.up.weight" % i, "F32", [4, 2], [float(i)] * 8)
+                   for i in range(4)]
+        entries += [("alpha.blocks.%d.ffn.gate.weight" % i, "F32", [2, 4], [float(i)] * 8)
+                    for i in range(4)]
+        entries.append(("alpha.decoder.head.bias", "F32", [2], [1.0, 2.0]))
+        write_index(named, entries)
+        doc = lh.bundle_hint([named])
+        hint = doc["nodes"][0]["hint"]
+        sig = hint["experts"]["signature_table"][0]
+        real = set(e[0] for e in entries)
+        for key in ("gate", "up", "down"):
+            cell = sig.get(key) or {}
+            self.assertTrue(cell.get("name_examples"), "%s carries no real row names" % key)
+            for n in cell["name_examples"]:
+                self.assertIn(n, real)                  # spelled exactly as the donor index answers
+                self.assertNotIn("*", n)                # a row, not a folded reference
+        self.assertIn("name_examples", hint["experts"]["note"])
+        self.assertLess(len(lh.hint_json(hint).encode("utf-8")), lh.PROMPT_BUDGET_BYTES)
+
     def test_an_unreadable_container_is_refused_after_eight_bytes_and_costs_nothing_else(self):
         foreign = self.leaf("bundle-foreign.p")
         with open(foreign, "wb") as fh:

@@ -699,6 +699,10 @@ NODE_OVER_BANK_ROWS = 3
 #  names, so this is the row vocabulary -- nine was the smallest set that covered the clusters measured
 #  in design 15.1 (one leaf suffix per shape class, plus the widest rows).
 NODE_NAME_SAMPLES = 9
+#: A shape class also names two of the rows that carry it, spelled exactly as the donor spells them.
+#: `leaf_suffixes` drop every number (`leaf_suffix_of`), so they label a shape but cannot be read;
+#: run/20261226-192334 is what a bridge that read one as a row cost (staging refused before a byte).
+NODE_NAME_EXAMPLES = 2
 
 
 def _parts(name):
@@ -896,11 +900,12 @@ def _shape_classes(rows, keep=NODE_SHAPE_CLASSES):
     for row in rows:
         key = (str(row["dtype"]), tuple(int(x) for x in (row["shape"] or [])))
         cell = table.setdefault(key, {"dtype": key[0], "shape": list(key[1]), "count": 0,
-                                      "bytes": 0, "values": 0, "leaves": set()})
+                                      "bytes": 0, "values": 0, "leaves": set(), "names": []})
         cell["count"] += 1
         cell["bytes"] += int(row["bytes"])
         cell["values"] += 1
         cell["leaves"].add(leaf_suffix_of(row["name"], cluster_of(row["name"])))
+        cell["names"].append((int(row["bytes"]), str(row["name"])))
     out = []
     for cell in sorted(table.values(), key=lambda c: (-c["bytes"], str(c["dtype"]), list(c["shape"]))):
         nelem = 1
@@ -910,7 +915,11 @@ def _shape_classes(rows, keep=NODE_SHAPE_CLASSES):
                     "bpw": round((cell["bytes"] * 8.0) / (max(nelem, 1) * max(cell["count"], 1)), 4),
                     "KiB_per_expert": round(cell["bytes"] / 1024.0 / max(cell["count"], 1), 2),
                     "nelem_per_expert": nelem, "n_tensors": cell["count"],
-                    "leaf_suffixes": sorted(cell["leaves"])[:NODE_LEAF_SUFFIXES]})
+                    "leaf_suffixes": sorted(cell["leaves"])[:NODE_LEAF_SUFFIXES],
+                    # the same shape, spelled as a row the reader can actually open
+                    "name_examples": [n for _b, n in
+                                      sorted(cell["names"], key=lambda x: (-x[0], x[1]))
+                                      [:NODE_NAME_EXAMPLES]]})
     return out
 
 
@@ -1049,9 +1058,11 @@ def node_hint(member, node, role="donor", summarize=False):
                  "vocab_size_arrays": None},
         "experts": {"signature_table": [sig],
                     "signature_per_layer": dict((str(i), "sig0") for i in (node["block_indices"] or [0])),
-                    "note": "gate / up / down here are the heaviest shapes this node carries, named by "
-                            "leaf_suffixes; which one is a residual and which one is a channel map is "
-                            "the mother's decision, not a branch key"},
+                    "note": "gate / up / down here are the heaviest shapes this node carries: read them "
+                            "by the names in name_examples (and artifact.name_samples), because a "
+                            "leaf_suffixes entry has its numbers removed and is a shape label, not a row; "
+                            "which projection is a residual and which is a channel map is the mother's "
+                            "decision, not a branch key"},
         "banking": {"unit_bytes": int(la.BANK_BYTES), "banks": int(node["banks"]),
                     "slices_total": int(node["slices_total"]),
                     "max_tensor_bytes": int(node["max_tensor_bytes"]),

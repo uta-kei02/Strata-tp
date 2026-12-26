@@ -481,5 +481,45 @@ class RowNames(unittest.TestCase):
         v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, hint, timeout=120)
         self.assertTrue(v["ok"], v["errors"])
 
+    def _bridge_swallowing_refusals(self):
+        """The habit bridge_C wrote in run/20261226-192334: every read wrapped in try/except, the same
+        (unreadable) names handed back as rows.  The old sandbox counted three reads and saw no crime;
+        the crystallizer then died on the real donor before a single row was written.
+        """
+        return sc.DEMO_ADAPTER.replace(
+            '        out.append({"name": name, "dims": dims, "type": type_name,\n'
+            '                    "values": read_handle.read(name, dims, type_name)})',
+            '        try:\n'
+            '            vals = read_handle.read(name, dims, type_name)\n'
+            '        except Exception:\n'
+            '            vals = _rows(dims)\n'
+            '        out.append({"name": name, "dims": dims, "type": type_name, "values": vals})')
+
+    def test_a_bridge_that_swallows_the_refusal_still_fails_on_the_names_it_handed_back(self):
+        hint = self._naming(self.donor, ["alpha.blocks.0.weight", "alpha.blocks.1.weight"])
+        bridge = self._bridge_swallowing_refusals()
+        self.assertIn("except Exception:", bridge)      # the paste actually happened
+        v = sc.run_sandboxed(bridge, self.mother, hint, timeout=120)
+        self.assertFalse(v["ok"], "the swallowing bridge passed the sandbox again")
+        blob = json.dumps(v["errors"])
+        self.assertIn("cannot be read from this donor", blob)
+        self.assertIn("ffn_gate_exps.weight", blob)     # the row the bridge asked for, named
+        self.assertIn("alpha.blocks.0.weight", blob)    # and the repair round pointed at a real one
+
+    def test_a_swallowing_bridge_that_names_rows_the_donor_spells_still_passes(self):
+        # try/except is a habit, not a crime: a bridge that asks only spellable rows keeps passing,
+        # so the new gate refuses invented names without punishing honest defensive reads.
+        hint = self._naming(self.donor, ["blk.0.ffn_gate_exps.weight", "blk.7.ffn_up_exps.weight",
+                                         "blk.3.ffn_down_exps.weight"])
+        v = sc.run_sandboxed(self._bridge_swallowing_refusals(), self.mother, hint, timeout=120)
+        self.assertTrue(v["ok"], v["errors"])
+
+    def test_a_rule_that_names_rows_carries_a_version_of_its_own(self):
+        # The row-name gate must not silently re-grade the shelf that earned its verdict without it:
+        # the cache key carries LINT_RULES_VERSION, and the rule moved for run/20261226-192334.
+        self.assertGreaterEqual(sc.LINT_RULES_VERSION, 3)
+        self.assertEqual(sc.SCAFFOLD_VERSION[2], sc.LINT_RULES_VERSION)
+        self.assertEqual(sc.scaffold_version_tag(), "v%d.%d.%d.%d" % sc.SCAFFOLD_VERSION)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

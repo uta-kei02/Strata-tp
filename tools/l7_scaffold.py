@@ -56,7 +56,12 @@ ADAPTER_API_VERSION = 1
 #: bridge answer the three projections at once, pass every check, and die inside the distiller
 #: (tools/l7_distill.py:941 -> ValueError: inhomogeneous shape).  A cached bridge is re-graded
 #: under the new rule instead of trusted by the verdict it earned under the old one.
-LINT_RULES_VERSION = 2
+#: Rule 3 adds the row-name gate: a bridge that swallows the handle's refusal (bridge_C in
+#: run/20261226-192334 asked for `first_stage_model.decoder.up.block.conv1.weight`, a leaf suffix with
+#: its numbers removed, caught the KeyError itself and passed the sandbox, then died in the crystallizer
+#: before a byte was written). Names the donor cannot spell are now a sandbox refusal, so the mother
+#: gets the complaint back as a repair round instead of a platter crash.
+LINT_RULES_VERSION = 3
 #: Bumped when the quantization mirror below changes its answer.
 QUANT_DICTIONARY_VERSION = 1
 #: The four numbers the cache directory name is made of.  Prose (the reading guide, the
@@ -378,6 +383,23 @@ def scalar(x):
         return None
 
 
+def asked_names(rows):
+    """The row names a bridge handed back, in the order it handed them (a bridge is free to name rows).
+
+    Only strings count: a row of tensors without a name is read by the handle's own calls, and those are
+    checked where the handle saw them (`unknown_names`)."""
+    out = []
+    for entry in (rows if isinstance(rows, (list, tuple)) else []):
+        if isinstance(entry, str):
+            out.append(entry)
+        elif isinstance(entry, dict):
+            for key in ("name", "n", "tensor", "row_name"):
+                val = entry.get(key)
+                if isinstance(val, str) and val:
+                    out.append(val)
+    return out
+
+
 class SynthHandle(object):
     # The bridge reads donor rows through this; it never opens a file, and nothing here
     # touches a platter. Sizes come from the donor hint, bytes from a formula.
@@ -408,7 +430,7 @@ class SynthHandle(object):
             out.append(folded)
         return ".".join(out)
 
-    def _names_the_donor_carries(self, name):
+    def names_the_donor_carries(self, name):
         if not (self.skeletons or self.suffixes or self.samples):
             return True
         if "*" in str(name):
@@ -436,7 +458,7 @@ class SynthHandle(object):
 
     def read(self, name, dims, type_name="F32"):
         self.reads += 1
-        if not self._names_the_donor_carries(name):
+        if not self.names_the_donor_carries(name):
             self.unknown_names.append(str(name))
             spellbook = sorted(self.skeletons) or self.samples
             how = ("a folded name is the index, not a row: put the block number back"
@@ -569,8 +591,20 @@ def main(argv):
         rows = mod.expert_rows(d_hint, layer, handle)
     except Exception as exc:
         return fail(errors + ["expert_rows raised %s: %s" % (exc.__class__.__name__, exc)], checks)
-    book("expert_rows", isinstance(rows, (list, tuple)) and len(rows) == 3 and handle.reads >= 1,
-         "%d row(s) through %d handle read(s)" % (len(rows or []), handle.reads))
+    # A name is a fact about the donor index, not a guess: a bridge that catches the handle's refusal and
+    # answers a row of nothing passed the sandbox and crashed the crystallizer (run/20261226-192334).
+    asked = list(handle.unknown_names) + asked_names(rows)
+    invented = sorted(set(n for n in asked if not handle.names_the_donor_carries(n)))
+    row_note = "%d row(s) through %d handle read(s)" % (len(rows or []), handle.reads)
+    if invented:
+        spell = sorted(handle.skeletons)[:3] or handle.samples[:3]
+        row_note = ("%s: %s cannot be read from this donor. Copy a name out of artifact.name_samples or "
+                    "out of a signature row's name_examples -- a folded `*` skeleton and a leaf suffix with "
+                    "its numbers removed are labels, not rows%s"
+                    % (row_note, ", ".join(invented[:2]),
+                       (" (this donor spells rows like %s)" % ", ".join(spell)) if spell else ""))
+    book("expert_rows", isinstance(rows, (list, tuple)) and len(rows) == 3 and handle.reads >= 1
+         and not invented, row_note)
 
     try:
         folded = mod.fold_expert(rows, maps, m_hint, layer)
