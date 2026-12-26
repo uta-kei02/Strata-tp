@@ -62,6 +62,12 @@ MAX_FEEDBACK_CHARS = 6000
 #: A bridge that got cut mid-line parses but answers nothing, so one cheap look beats one repair round
 #: (xmoe_rw/src/xmoe_rw/adapter_synth.py:530).
 TRUNCATION_LOOKFOR = ("def ", "return ", "import ")
+#: A cut answer is a property of the ceiling we asked for, not of the bridge. run/20261226-112525 burned 2 of
+#: its 3 attempts on a 4,096 token ceiling (finish_reason=length -> "syntax error at line 1") while the same
+#: mother finished the same bridge in 4,261 completion token(s) at 8,192. Growth is bounded by the endpoint's
+#: own limit and by the ceiling below, so a cut costs one wider ask instead of a repair round.
+TRUNCATION_TOKEN_GROWTH = 2
+TRUNCATION_TOKEN_CEILING = 32768
 
 #: What each hook owes the harness. The arity itself is `scaffold.REQUIRED_HOOKS`; this is the sentence
 #: beside it, and it says nothing about which model either side of the bridge happens to be.
@@ -180,12 +186,20 @@ def looks_truncated(code):
     return False
 
 
+FENCE_OPEN = re.compile(r"```(?:python|py)?[ \t]*\r?\n", re.IGNORECASE)
+
+
 def extract_source(text):
-    """One fenced python block, or the whole answer when the answer is already python (adapter_synth.py:494)."""
+    """One fenced python block, or the whole answer when the answer is already python (adapter_synth.py:494).
+
+    A fence that never closed is a cut answer, not prose: taking its tail is what lets the caller say the
+    module stopped mid-line. Swallowing the prose instead hands the lint a sentence, and the lint reports a
+    syntax error at line 1 (run/20261226-112525/s7b/synth_on.json attempts 1 and 3).
+    """
     if not text:
         return "", "the endpoint answered with nothing"
     blocks = re.findall(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
-    picked = None
+    picked, why = None, ""
     for block in blocks:
         if "def " in block:
             picked = block
@@ -193,13 +207,19 @@ def extract_source(text):
     if picked is None and blocks:
         picked = blocks[0]
     if picked is None:
-        if "def " in text and "ADAPTER_API_VERSION" in text:
+        opened = FENCE_OPEN.search(text)
+        if opened is not None:
+            tail = text[opened.end():]
+            picked = tail if "def " in tail else text
+            why = ("the fenced python block was never closed: the answer stopped mid-module at %d byte(s)"
+                   % len(text.encode("utf-8")))
+        elif "def " in text and "ADAPTER_API_VERSION" in text:
             picked = text
         else:
             return "", "the answer holds no python code block"
-    if "ADAPTER_API_VERSION" not in picked:
+    if not why and "ADAPTER_API_VERSION" not in picked:
         return picked, "the answer forgot to sign itself with ADAPTER_API_VERSION"
-    return picked, ""
+    return picked, why
 
 
 def chat_url(base_url):
@@ -312,6 +332,16 @@ def thinking_budget_for(max_tokens, thinking_budget=-1):
         return asked
     room = int(max_tokens) // max(1, THINKING_BUDGET_DIVISOR)
     return max(THINKING_BUDGET_MIN_TOKENS, min(THINKING_BUDGET_MAX_TOKENS, room))
+
+
+def grow_after_cut(max_tokens, output_limit=0):
+    """The next ceiling after an answer the endpoint cut: doubled, inside the room the endpoint has."""
+    grown = min(int(max_tokens) * max(1, TRUNCATION_TOKEN_GROWTH), TRUNCATION_TOKEN_CEILING)
+    if output_limit:
+        grown = min(grown, int(output_limit))
+    if grown <= int(max_tokens):
+        return int(max_tokens), False
+    return int(grown), True
 
 
 def ask(base_url, model, messages, timeout=DEFAULT_ASK_TIMEOUT_S, api_key="", max_tokens=DEFAULT_MAX_TOKENS,
@@ -451,14 +481,15 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
 
     # Which id to route to, and how much thinking to allow, are read from the endpoint itself: neither is
     # a property of the pair, and a wrong id costs an ask without ever reaching the mother's inference.
-    asked_model, budget = str(model or "").strip(), thinking_budget_for(max_tokens, thinking_budget)
-    meta["thinking_budget_tokens"] = int(budget)
+    asked_model = str(model or "").strip()
+    out_limit = 0
     meta["max_tokens"] = int(max_tokens)
     if not ask_fn and discover:
         found = discover_model(base_url, timeout=min(float(ask_timeout), DEFAULT_DISCOVER_TIMEOUT_S),
                                api_key=api_key)
         meta["model_ids"] = list(found["ids"])[:8]
         meta["output_limit"] = int(found["output_limit"])
+        out_limit = int(found["output_limit"])
         if found["ok"]:
             served = {str(i).strip().lower() for i in found["ids"]}
             if asked_model and asked_model.lower() in served:
@@ -476,6 +507,10 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
 
     feedback, source, graded = [], "", None
     for round_index in range(0, int(max_repair) + 1):
+        # The room a thinking mother needs before she has to answer follows the ceiling we are about to ask
+        # for, so it is resolved per attempt: a grown ceiling leaves the thinking budget alone.
+        budget = thinking_budget_for(max_tokens, thinking_budget)
+        meta["thinking_budget_tokens"] = int(budget)
         messages = build_messages(hint_mother, hint_donor, prose, feedback, round_index)
         meta["prompt_bytes"] = len(json.dumps(messages).encode("utf-8"))
         reply = (ask_fn(messages) if ask_fn else
@@ -493,6 +528,7 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
         meta["reply_bytes_total"] += len(text.encode("utf-8"))
         entry = {"attempt": round_index + 1, "ask_ok": bool(reply.get("ok")), "ask_error": reply.get("error", ""),
                  "finish": reply.get("finish", ""), "reply_bytes": len(text.encode("utf-8")),
+                 "max_tokens": int(max_tokens),
                  "ask_elapsed_sec": reply.get("elapsed_sec", 0.0), "refused": "", "grade_stage": "",
                  "lint_errors": [],
                  "verdict_errors": [], "checks_ok": 0}
@@ -501,10 +537,28 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
             feedback = [reply.get("error") or "the endpoint gave nothing"]
             continue
         source, why = extract_source(text)
-        if why and looks_truncated(source):
-            feedback = [why + " (the answer looks cut off: %d byte(s) of python, no complete module)"
+        # An endpoint that says it ran out of tokens is telling us the ceiling was ours, not that the bridge
+        # is wrong. Say which, and widen the ceiling: run/20261226-112525 spent 2 of its 3 attempts
+        # discovering a 4,096 token cut as "syntax error at line 1".
+        cut = str(reply.get("finish") or "").strip().lower() == "length"
+        if cut:
+            why = ("the endpoint ran out of the %d completion token(s) it was given (finish_reason=length) "
+                   "before the bridge was complete" % int(max_tokens))
+        if why and (cut or looks_truncated(source)):
+            if round_index < int(max_repair):
+                # The growth is for the ask that has not happened yet: after the last attempt there is
+                # nothing left to widen, and a number nobody asked for would land in the meta record.
+                max_tokens, grew = grow_after_cut(max_tokens, out_limit)
+                if grew:
+                    meta["max_tokens"] = int(max_tokens)
+                    meta["max_tokens_grown"] = int(meta.get("max_tokens_grown", 0)) + 1
+                    why += "; the next attempt asks for %d completion token(s) instead" % int(max_tokens)
+            feedback = [why + " -- the module arrived cut off at %d byte(s) of python and nothing was "
+                        "trimmed by us, so answer with the whole module inside one fenced block"
                         % len(source.encode("utf-8"))]
             entry["refused"] = feedback[0]
+            entry["grade_stage"] = "truncated"
+            meta["refused_stage"] = "truncated"
             continue
         if why:
             feedback = [why]
@@ -521,6 +575,7 @@ def synthesize(hint_mother, hint_donor, state_dir, base_url="", model="", max_re
             meta["attempts"] = round_index + 1
             meta["checks"] = graded["checks"]
             meta["peak_rss_bytes"] = graded["peak_rss_bytes"]
+            meta["refused_stage"] = ""
             if state_dir and mother_fp and donor_fp:
                 committed = scaffold.commit_entry(state_dir, mother_fp, donor_fp, source,
                                                   {"ok": True, "errors": [], "checks": graded["checks"],

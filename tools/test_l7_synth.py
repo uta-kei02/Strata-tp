@@ -162,6 +162,27 @@ class ExtractSource(unittest.TestCase):
         self.assertTrue(sy.looks_truncated(""))
         self.assertTrue(sy.looks_truncated("prose only, no code at all"))
 
+    def test_an_unclosed_fence_yields_the_module_and_names_the_cut(self):
+        # run/20261226-112525 attempt 1: prose, a ```python fence, and an answer the endpoint ran out of
+        # room in. Swallowing the whole reply instead turns the cut into "syntax error at line 1".
+        half = sc.DEMO_ADAPTER[:len(sc.DEMO_ADAPTER) // 2]
+        source, why = sy.extract_source("Sure, here it is:\n\n```python\n" + half)
+        self.assertIn("never closed", why)
+        self.assertIn("def ", source)
+        self.assertNotIn("Sure, here it is", source, "the prose of the answer became the module")
+        self.assertTrue(sy.looks_truncated(source))
+
+
+class CutCeilings(unittest.TestCase):
+    """A cut is a property of the ceiling, so the ceiling is what has to move."""
+
+    def test_a_cut_doubles_the_ceiling_inside_the_room_the_endpoint_has(self):
+        self.assertEqual(sy.grow_after_cut(4096), (8192, True))
+        self.assertEqual(sy.grow_after_cut(4096, 6000), (6000, True))
+        self.assertEqual(sy.grow_after_cut(6000, 6000), (6000, False))
+        self.assertEqual(sy.grow_after_cut(sy.TRUNCATION_TOKEN_CEILING), (sy.TRUNCATION_TOKEN_CEILING, False))
+        self.assertLessEqual(sy.grow_after_cut(16384)[0], sy.TRUNCATION_TOKEN_CEILING)
+
 
 class ChatUrl(unittest.TestCase):
     def test_the_three_spellings_all_reach_the_same_endpoint(self):
@@ -292,6 +313,50 @@ class LoopWithASpy(PairFixture):
         self.assertFalse(meta["ok"])
         self.assertIn("cut off", meta["attempt_log"][0]["refused"], meta["attempt_log"][0])
         self.assertEqual(self.cached_names(), [])
+
+    def test_a_cut_at_the_ceiling_is_named_and_the_next_ask_is_wider(self):
+        # run/20261226-112525/s7b/synth_on.json: attempts 1 and 3 came back finish=length at 4,096 token(s)
+        # and were graded "syntax error at line 1"; the same mother wrote the whole bridge in 4,261
+        # completion token(s) once she was given 8,192 (s7b/synth_two.json).
+        seen, half = [], sc.DEMO_ADAPTER[:len(sc.DEMO_ADAPTER) // 2]
+
+        def spy(messages):
+            seen.append(messages)
+            if len(seen) == 1:
+                return answer("Sure:\n\n```python\n" + half, finish="length")
+            return answer(fenced(sc.DEMO_ADAPTER))
+
+        meta = sy.synthesize(self.mother, self.donor, self.state, max_tokens=4096, ask_fn=spy)
+        self.assertTrue(meta["ok"], meta.get("errors"))
+        self.assertEqual(meta["attempts"], 2)
+        self.assertEqual(meta["attempt_log"][0]["grade_stage"], "truncated")
+        self.assertIn("finish_reason=length", meta["attempt_log"][0]["refused"], meta["attempt_log"][0])
+        self.assertEqual(meta["attempt_log"][0]["lint_errors"], [], "a cut must not reach the lint")
+        self.assertEqual(meta["attempt_log"][0]["max_tokens"], 4096)
+        self.assertEqual(meta["attempt_log"][1]["max_tokens"], 8192, "the next ask has to be wider")
+        self.assertEqual(meta["max_tokens"], 8192)
+        self.assertEqual(meta["max_tokens_grown"], 1)
+        self.assertEqual(meta["refused_stage"], "", "the attempt that landed was not refused")
+        self.assertIn("finish_reason=length", seen[1][-1]["content"], "the mother was not told what broke")
+        self.assertEqual(len(self.cached_names()), 1)
+
+    def test_a_ceiling_the_mother_never_fits_closes_the_run_and_writes_nothing(self):
+        out_path = os.path.join(self.tmp, "bridge.py")
+        half = sc.DEMO_ADAPTER[:len(sc.DEMO_ADAPTER) // 2]
+
+        def spy(messages):
+            return answer("Sure:\n\n```python\n" + half, finish="length")
+
+        meta = sy.synthesize(self.mother, self.donor, self.state, max_repair=2, max_tokens=4096,
+                             ask_fn=spy, adapter_out=out_path)
+        self.assertFalse(meta["ok"])
+        self.assertEqual(meta["stage"], "fail-closed")
+        self.assertEqual(meta["ask_calls"], 3, "1 shot plus 2 repair rounds")
+        self.assertEqual([e["grade_stage"] for e in meta["attempt_log"]], ["truncated"] * 3)
+        self.assertTrue(any("finish_reason=length" in e for e in meta["errors"]), meta["errors"])
+        self.assertEqual(meta["max_tokens"], 16384, "4,096 -> 8,192 -> 16,384 inside the ceiling")
+        self.assertEqual(self.cached_names(), [])
+        self.assertFalse(os.path.exists(out_path))
 
     def test_the_meta_record_is_written_even_when_the_run_closes(self):
         meta_path = os.path.join(self.tmp, "meta.json")
