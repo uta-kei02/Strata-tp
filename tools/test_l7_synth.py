@@ -62,6 +62,16 @@ class PromptShape(PairFixture):
         for name in sc.BAD_ADAPTERS:
             self.assertTrue(name.isidentifier(), name)
 
+    def test_the_contract_pins_the_shape_each_hook_owes(self):
+        # run/20261226-124813 lost a whole run to one missing word: teacher_targets was described as
+        # "targets the loss measures against", so the mother answered the three projections, the dry run
+        # agreed, and the distiller refused.  A shape sentence is the cheapest repair round there is.
+        contract = sy.contract_text()
+        self.assertIn("three rectangular tensors", contract)
+        self.assertIn("ONE rectangular tensor", contract)
+        self.assertIn("MUST be a box", contract)
+        self.assertIn("same shape", contract)
+
     def test_the_request_carries_both_portraits(self):
         blob = "\n".join(m["content"] for m in self.messages())
         self.assertIn(self.mfp, blob)

@@ -850,8 +850,8 @@ def _cos(a, b):
     return float(np.dot(a, b) / (na * nb))
 
 
-def numbers_of(x):
-    """Whatever the bridge answered -> a flat float64 array (torch tensors included, if it used them)."""
+def as_array(x, who="the bridge answer"):
+    """Whatever the bridge answered -> a float64 ndarray (torch tensors included, if it used them)."""
     if x is None:
         return np.zeros(0, dtype=np.float64)
     detach = getattr(x, "detach", None)
@@ -863,7 +863,42 @@ def numbers_of(x):
     tolist = getattr(x, "tolist", None)
     if callable(tolist):
         x = tolist()
-    return np.asarray(x, dtype=np.float64).reshape(-1)
+    try:
+        return np.asarray(x, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        # rectangular() below is supposed to make this unreachable; if numpy still refuses the nest,
+        # say what the bridge handed us instead of letting a traceback out of a fail-closed tool.
+        raise SystemExit("the bridge answered %s in a shape numpy could not read (%s): the dry run "
+                         "grades rectangular tensors, and so does this" % (who, exc))
+
+
+def numbers_of(x):
+    """Whatever the bridge answered -> a flat float64 array."""
+    return as_array(x).reshape(-1)
+
+
+def contract_flat(x, want, who):
+    """One bridge answer -> a flat float64 array, under the shape rule the sandbox graded it with.
+
+    The same rule on both sides is the point.  run/20261226-124813 sent a bridge through 18 checks
+    that answered teacher_targets as three mother projections; numpy's flattening here refused the
+    inhomogeneous nest (l7_distill.py:941), so the run died in a traceback instead of a contract
+    refusal.  Grading the shape first, with the numbers in the message, keeps the failure honest and
+    leaves nothing written: staging, banks and the ledger are still untouched at this point.
+    """
+    square, why = scaffold.rectangular(x)
+    if not square:
+        raise SystemExit("the bridge answered %s as a nest that is not a box (%s): the dry run grades "
+                         "boxes and numpy flattens boxes, so the crystallizer never saw a row"
+                         % (who, why))
+    arr = as_array(x, who)
+    if list(want) and list(arr.shape) != list(want):
+        raise SystemExit("the bridge answered %s shaped %s for a mother row shaped %s: tools/"
+                         "l7_scaffold.py pins that shape, so a row of another shape never belongs in "
+                         "a bank" % (who, list(arr.shape), list(want)))
+    if not np.isfinite(arr).all():
+        raise SystemExit("the bridge answered %s with a NaN or an infinity in it" % who)
+    return arr.reshape(-1)
 
 
 def distill(args, meta):
@@ -937,8 +972,10 @@ def distill(args, meta):
         if not isinstance(folded, (list, tuple)) or len(folded) != 3:
             raise SystemExit("fold_expert answered %d tensors for layer %d and the contract is three"
                              % (len(folded) if isinstance(folded, (list, tuple)) else 1, layer))
-        flat = [numbers_of(f) for f in folded]
-        targets = numbers_of(mod.teacher_targets(mother, got, layer))
+        flat = [contract_flat(f, shapes[nm], "fold_expert's %s tensor for expert %d" % (nm, expert))
+                for f, nm in zip(folded, ("gate", "up", "down"))]
+        targets = contract_flat(mod.teacher_targets(mother, got, layer), shapes["gate"],
+                                "teacher_targets for expert %d" % expert)
         row_cos = _cos(flat[0], targets)
         cos_values.append(row_cos)
         stats = []

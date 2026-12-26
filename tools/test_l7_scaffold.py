@@ -6,6 +6,7 @@ no GPU in sight.
 """
 import json
 import os
+import inspect
 import shutil
 import sys
 import tempfile
@@ -78,6 +79,14 @@ class VersionsAndKeys(unittest.TestCase):
         self.assertEqual(k1["scaffold_version"], [sc.ADAPTER_API_VERSION, lh.HINT_SCHEMA_VERSION,
                                                   sc.LINT_RULES_VERSION, sc.QUANT_DICTIONARY_VERSION])
         self.assertEqual(sc.scaffold_version_tag(), "v%d.%d.%d.%d" % sc.SCAFFOLD_VERSION)
+
+    def test_the_box_rule_the_child_grades_with_is_the_rule_the_host_flattens_with(self):
+        # The graded child runs in its own interpreter and the distiller flattens with numpy.
+        # run/20261226-124813 is what a disagreement between the two costs, so the driver gets this very
+        # function pasted into it and a test says so: one rule, two readers.
+        src = inspect.getsource(sc.rectangular).strip("\n")
+        self.assertIn(src, sc.DRIVER, "the child is grading a different box than the host flattens")
+        self.assertNotIn("__RECTANGULAR__", sc.DRIVER, "the driver shipped with its marker unpasted")
 
     def test_a_different_pair_is_a_different_shelf(self):
         a = sc.entry_dirname("sha256:" + "a" * 32, "sha256:" + "b" * 32)
@@ -165,6 +174,46 @@ class Sandbox(unittest.TestCase):
             want.append(tuple(keep))
         self.assertEqual(len(want), 3)
         self.assertIn(repr(list(want)), fold["note"])
+
+    def mother_gate_shape(self):
+        ec = int(self.mother["dims"]["expert_count"])
+        dims = [int(d) for d in self.mother["experts"]["signature_table"][0]["gate"]["dims"]]
+        return [d for i, d in enumerate(dims) if i != dims.index(ec)]
+
+    def test_the_checklist_is_named_verdicts_and_does_not_grow(self):
+        # The runner and the design document both read this list as a fixed count.  A new verdict has to
+        # fold into an existing name, not bolt on beside it, or the mock's expect table and the
+        # real-machine run grade different checklists.
+        names = [c["name"] for c in sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor,
+                                                    timeout=120)["checks"]]
+        self.assertEqual(len(names), 18)
+        self.assertEqual(len(set(names)), len(names))
+
+    def test_a_bridge_that_answers_the_three_projections_as_targets_is_refused_by_name(self):
+        # run/20261226-124813: a mother-written bridge answered teacher_targets with the three
+        # projections and died two steps later in tools/l7_distill.py's numpy flattening.  The dry run
+        # stops it here, and names the shape a repair round has to answer.
+        v = sc.run_sandboxed(sc.BAD_ADAPTERS["teacher_three_shapes"], self.mother, self.donor,
+                             timeout=120)
+        self.assertFalse(v["ok"], "the three-projection target passed the dry run again")
+        refused = [c for c in v["checks"] if c["name"] == "teacher_targets" and not c["ok"]]
+        self.assertTrue(refused, v["errors"])
+        self.assertIn("ONE rectangular tensor", refused[0]["note"])
+        self.assertIn(str(self.mother_gate_shape()), refused[0]["note"])
+
+    def test_a_ragged_fold_is_refused_where_numpy_would_have_refused_it(self):
+        # shape_of walks the first branch, so a short last row still looks like the mother's shape: only
+        # the box rule sees it, and the box rule is the one numpy applies at the bank.
+        src = sc.DEMO_ADAPTER.replace(
+            "        out.append(_nest(flat, [want[0], want[1]]))",
+            "        box = _nest(flat, [want[0], want[1]])\n"
+            "        out.append(box[:-1] + [box[-1][:1]])")
+        self.assertNotEqual(src, sc.DEMO_ADAPTER, "the fixture no longer matches the demo bridge")
+        v = sc.run_sandboxed(src, self.mother, self.donor, timeout=120)
+        self.assertFalse(v["ok"], "a fold with a short last row was graded as a box")
+        bad = [c for c in v["checks"] if c["name"] == "fold_expert" and not c["ok"]]
+        self.assertTrue(bad, v["errors"])
+        self.assertIn("not a box", bad[0]["note"])
 
     def test_a_bridge_that_reads_donor_rows_through_the_handle_is_the_only_kind_that_passes(self):
         src = sc.DEMO_ADAPTER.replace("                    \"values\": read_handle.read(name, dims, type_name)})",

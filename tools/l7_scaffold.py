@@ -34,6 +34,7 @@ bridge cannot satisfy a Python check and then be refused by the crystallizer.
 import argparse
 import ast
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -49,8 +50,13 @@ import l7_hints as hints  # noqa: E402
 
 #: A bridge signs itself with this, and an old bridge simply stops matching.
 ADAPTER_API_VERSION = 1
-#: Bumped when lint grows a rule, so a cached file is re-linted rather than trusted.
-LINT_RULES_VERSION = 1
+#: The rules a bridge is graded by: the AST lint below *and* the return shapes the dry run pins.
+#: Bumped 1 -> 2 because the dry run now refuses a ragged nest and requires teacher_targets to
+#: answer one tensor in fold_expert's first mother shape.  run/20261226-124813 let a mother-written
+#: bridge answer the three projections at once, pass every check, and die inside the distiller
+#: (tools/l7_distill.py:941 -> ValueError: inhomogeneous shape).  A cached bridge is re-graded
+#: under the new rule instead of trusted by the verdict it earned under the old one.
+LINT_RULES_VERSION = 2
 #: Bumped when the quantization mirror below changes its answer.
 QUANT_DICTIONARY_VERSION = 1
 #: The four numbers the cache directory name is made of.  Prose (the reading guide, the
@@ -98,7 +104,7 @@ REQUIRED_HOOKS = {
     "residual_maps": 3,      # (mother_hint, donor_hint, pair)           -> per-layer maps
     "expert_rows": 3,        # (donor_hint, layer, read_handle)          -> gate / up / down rows
     "fold_expert": 4,        # (rows, maps, mother_hint, layer)          -> 3 mother-shape tensors
-    "teacher_targets": 3,    # (mother_hint, donor_rows, layer)          -> targets, float32
+    "teacher_targets": 3,    # (mother_hint, donor_rows, layer)          -> ONE mother gate-row tensor
     "loss": 4,               # (prediction, target, weight, state)       -> one finite scalar
     "quant_target_for": 2,   # (layer_hint, source_type_name)            -> a ggml type name
     "calibrate_router": 3,   # (mother_hint, donor_hint, logits_sample)  -> one or more scalars
@@ -261,10 +267,42 @@ def lint_source(source, required=None, kind="adapter", filename="adapter.py"):
             "hooks": hooks, "api_version": api}
 
 
-# ---------------------------------------------------------------- the child that actually runs it
+def rectangular(x):
+    """(ok, why): a nest a bridge answers has to be a box, not a staircase.
+
+    The harness walks the first branch to name a shape, and the distiller flattens with numpy
+    (tools/l7_distill.py:866), which refuses a nest whose siblings disagree with
+    "inhomogeneous shape".  A bridge that hands back the three projections together -- two of
+    (d_model, d_ff) and one of (d_ff, d_model) -- therefore looks fine to a walk and dies at the
+    bank.  Grade it here, where a repair round can still fix it, instead of at the crystallizer.
+    """
+    ragged = []
+
+    def walk(node, depth):
+        if not isinstance(node, (list, tuple)):
+            return
+        sizes, mixed = {}, False
+        for child in node:
+            if isinstance(child, (list, tuple)):
+                sizes[len(child)] = sizes.get(len(child), 0) + 1
+            else:
+                mixed = True
+        if len(sizes) > 1:
+            ragged.append("depth %d mixes children of lengths %s" % (depth, sorted(sizes)))
+        elif sizes and mixed:
+            ragged.append("depth %d holds a list beside a bare value" % depth)
+        for child in node:
+            walk(child, depth + 1)
+
+    walk(x, 1)
+    return (not ragged), ("; ".join(ragged[:3]) if ragged else "rectangular")
+
+
+# --------------------------------------------------------------------------
 
 DRIVER = r'''
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -307,6 +345,9 @@ def flat_of(x):
         yield node
 
     return list(walk(x))
+
+
+__RECTANGULAR__
 
 
 def finite(x):
@@ -482,21 +523,49 @@ def main(argv):
         want_shapes = []        # a hint with no expert table cannot name a shape
     shape_ok = isinstance(folded, (list, tuple)) and len(folded) == 3
     fin_ok = True
+    boxes = []
     for i, t in enumerate(folded if shape_ok else []):
         if want_shapes and shape_of(t) != want_shapes[i]:
             shape_ok = False
         good, _n = finite(t)
         fin_ok = fin_ok and good
-    book("fold_expert", shape_ok and fin_ok,
-         "three mother-shape tensors %s, finite=%s" % (list(want_shapes), fin_ok))
+        square, why_square = rectangular(t)
+        if not square:
+            boxes.append("fold_expert's tensor %d is not a box (%s)" % (i, why_square))
+    fold_note = "three mother-shape tensors %s, finite=%s" % (list(want_shapes), fin_ok)
+    if boxes:
+        fold_note = "%s -- %s" % ("; ".join(boxes), fold_note)
+    book("fold_expert", shape_ok and fin_ok and not boxes, fold_note)
 
     try:
         targets = mod.teacher_targets(m_hint, rows, layer)
     except Exception as exc:
         return fail(errors + ["teacher_targets raised %s: %s" % (exc.__class__.__name__, exc)], checks)
+    # The measurement has one prediction and one target, so the target has one shape: the mother's
+    # gate row, which is what fold_expert has to answer first.  Answering the three projections
+    # together is a nest numpy refuses, and the distiller flattens with numpy.
     tnums = flat_of(targets)
-    book("teacher_targets", len(tnums) >= 1 and finite(targets)[0],
-         "%d value(s)" % len(tnums))
+    tshape = list(shape_of(targets))
+    want_target = (list(want_shapes[0]) if want_shapes else
+                   list(shape_of(folded[0])) if isinstance(folded, (list, tuple)) and folded else [])
+    square, why_square = rectangular(targets)
+    t_ok = bool(tnums) and bool(finite(targets)[0]) and bool(square)
+    if not square:
+        t_note = ("teacher_targets answered a nest that is not a box (%s, %d value(s)): the harness "
+                  "flattens it the way tools/l7_distill.py does, and an inhomogeneous nest dies there "
+                  "rather than here" % (why_square, len(tnums)))
+        t_ok = False
+    elif want_target and tshape != want_target:
+        t_note = ("teacher_targets answered %d value(s) shaped %s; the contract is ONE rectangular "
+                  "tensor shaped exactly like fold_expert's first mother row %s, because loss measures "
+                  "one prediction against one target -- %d tensors in the three projection shapes are "
+                  "an inhomogeneous nest, not a target"
+                  % (len(tnums), tshape, want_target,
+                     len(targets) if isinstance(targets, (list, tuple)) else 1))
+        t_ok = False
+    else:
+        t_note = "%d value(s) shaped %s, the one shape fold_expert answers first" % (len(tnums), tshape)
+    book("teacher_targets", t_ok, t_note)
 
     def loss_of(pred):
         try:
@@ -578,6 +647,11 @@ def main(argv):
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
 '''
+
+# The box rule is pasted in rather than imported: the child runs in its own interpreter with no
+# harness on its path, and it must disagree with tools/l7_distill.py about nothing
+# (run/20261226-124813 is what that disagreement cost).
+DRIVER = DRIVER.replace("__RECTANGULAR__", inspect.getsource(rectangular).strip("\n"))
 
 
 def run_sandboxed(source, mother_hint=None, donor_hint=None, timeout=DEFAULT_VERIFY_TIMEOUT_S,
@@ -963,6 +1037,16 @@ BAD_ADAPTERS = {
     "invented_quant_type": DEMO_ADAPTER.replace(
         '    if up in ("F32", "F16", "BF16"):\n        return "Q8_0"\n    return up\n',
         '    return "Q9_IMAGINARY"\n'),
+    # The bridge the mother actually wrote in run/20261226-124813: three mother-shape projections
+    # where the loss wants one target.  Every check that existed then said yes; the distiller's
+    # numpy flattening said ValueError (tools/l7_distill.py:941).  It belongs to the standing set so
+    # the mistake can never be graded as good again.
+    "teacher_three_shapes": DEMO_ADAPTER.replace(
+        "    return _nest(out, [want[0], want[1]])\n",
+        "    one = _nest(out, [want[0], want[1]])\n"
+        "    shapes = _mother_rows(mother_hint, layer)\n"
+        "    third = _nest(out[:shapes[2][0] * shapes[2][1]], [shapes[2][0], shapes[2][1]])\n"
+        "    return [one, one, third]\n"),
 }
 
 

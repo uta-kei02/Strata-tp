@@ -78,9 +78,14 @@ HOOK_NOTES = {
                      "mother coordinate; identity-shaped maps are a fine answer",
     "expert_rows": "(donor_hint, layer, read_handle) -> (gate_rows, up_rows, down_rows)  # read the donor "
                    "through the handle only: read_handle.read(name, dims, type_name)",
-    "fold_expert": "(rows, maps, mother_hint, layer) -> three tensors in the mother's shapes, finite",
-    "teacher_targets": "(mother_hint, donor_rows, layer) -> targets the loss measures against, finite",
-    "loss": "(prediction, target, weight, state) -> one finite scalar",
+    "fold_expert": "(rows, maps, mother_hint, layer) -> [gate, up, down]: three rectangular tensors, "
+                   "each one exactly the mother's own shape for that projection (read it out of the "
+                   "mother hint), every value finite",
+    "teacher_targets": "(mother_hint, donor_rows, layer) -> ONE rectangular tensor in exactly the "
+                       "shape fold_expert answers first (the mother's gate row), finite  # not the "
+                       "three projections together: loss weighs one prediction against one target",
+    "loss": "(prediction, target, weight, state) -> one finite scalar  # prediction and target arrive "
+            "in the same shape, and weight carries one number per flat value",
     "quant_target_for": "(layer_hint, source_type_name) -> a ggml type name the crystallizer also answers",
     "calibrate_router": "(mother_hint, donor_hint, logits_sample) -> one or more strictly positive scalars",
 }
@@ -105,6 +110,10 @@ def contract_text():
         "",
         "MUST define exactly these functions (name/argument count is the contract: %s):" % arity,
         hooks,
+        "",
+        "A returned nest MUST be a box: the harness and the crystallizer flatten answers with numpy, so",
+        "siblings of different lengths (for instance the two gate rows beside one down row) are a",
+        "contract violation and not a style. Answer one tensor where the note asks for one tensor.",
         "",
         "MUST declare ADAPTER_API_VERSION = %d at module level." % scaffold.ADAPTER_API_VERSION,
         "MAY import only: %s." % ", ".join(scaffold.ALLOWED_MODULES),

@@ -321,6 +321,44 @@ class Crystallization(unittest.TestCase):
         self.assertEqual([n for n in os.listdir(self.assets) if not n.startswith(".")], [],
                          "a dry run left a file behind")
 
+    def test_a_target_answered_as_three_projections_refuses_before_a_byte_lands(self):
+        # The bridge run/20261226-124813 actually wrote: lint said yes, the dry run as it stood said yes,
+        # and the flattening at l7_distill.py:941 raised ValueError out of a tool that had a meta record
+        # to write.  The distiller now refuses by name, and refuses while staging, banks and the ledger
+        # still do not exist.
+        three = sc.BAD_ADAPTERS["teacher_three_shapes"]
+        # Three projections of different shapes: a nest that is not a box.
+        self.refuse_and_leave_nothing(three, "teacher_targets", "not a box")
+        # Three projections of one shape (a square mother would answer this): the box is fine, the
+        # geometry is not, and the refusal has to name both numbers.
+        same = three.replace(
+            "    shapes = _mother_rows(mother_hint, layer)\n"
+            "    third = _nest(out[:shapes[2][0] * shapes[2][1]], [shapes[2][0], shapes[2][1]])\n"
+            "    return [one, one, third]\n",
+            "    return [one, one, one]\n")
+        self.assertNotEqual(same, three, "the fixture no longer matches the standing bridge")
+        self.refuse_and_leave_nothing(same, "teacher_targets", "shaped")
+
+    def refuse_and_leave_nothing(self, source, want_needle, rule_needle):
+        """One bridge, one refusal, and a tree that never learned the run happened."""
+        with open(self.adapter, "w", encoding="utf-8") as fh:
+            fh.write(source)
+        meta = os.path.join(self.tmp, "meta.json")
+        before = os.stat(self.donor_gguf)
+        code = self.call(["--layer", "0", "--experts", "0-1", "--meta-out", meta], env=self.env())
+        self.assertNotEqual(code, 0)
+        with open(meta, encoding="utf-8") as fh:
+            got = json.load(fh)
+        self.assertFalse(got["ok"])
+        text = " ".join(str(e) for e in (got.get("errors") or []))
+        self.assertIn(want_needle, text)
+        self.assertIn(rule_needle, text)
+        self.assertEqual([n for n in os.listdir(self.assets) if not n.startswith(".")], [],
+                         "a refused bridge left a file in the asset directory")
+        after = os.stat(self.donor_gguf)
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns),
+                         "the refusal touched the donor original")
+
     def test_the_bridge_is_loaded_outside_the_asset_directory(self):
         self.call(["--layer", "0", "--experts", "0", "--dry-run"], env=self.env())
         stray = [n for n in os.listdir(self.assets) if n.endswith(".py") or n == "__pycache__"]

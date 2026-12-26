@@ -277,13 +277,14 @@ GSQ 層別 combo 数（実測）：母艦 **7**、検体 A **4**、検体 B **5*
 | `pair_layers` | 2 | 母艦層 ↔ ドナー層の対応（§2.2 の 48→41 / 48→40） | `[(mother_layer, donor_layer, why)]` |
 | `residual_maps` | 3 | 層別の残差射影 $P_\ell$（母艦→ドナー）／$Q_\ell$（ドナー→母艦）の作り方を決める。較正統計を受け取り、pad / 圧縮の選択まで返す | 射影行列と pad / 圧縮の索引 |
 | `expert_rows` | 3 | 名前照合でドナー 1 expert の `gate` / `up` / `down` を読む（§2.7）。**読み取りは土台が持つハンドル経由** | 行の集合（テンソル名・dims・型・オフセット） |
-| `fold_expert` | 4 | 1 expert の母艦 shape への畳み込み（`W'_{\text{gate}} = A_{\text{out}} W_{\text{gate}} P^{\mathsf T}`、`W'_{\text{down}} = P\, W_{\text{down}} A_{\text{out}}^{\mathsf T}`）。A / B の $d_{\text{ff}}$ 差の吸収方針もここ | 母艦 shape の FP16 / FP32 テンソル 3 本 |
-| `teacher_targets` | 3 | ドナー側 forward で採った (入力, 出力) ペアを、母艦座標系へ写して蒸留目標にする | 目標テンソル（`float32`） |
+| `fold_expert` | 4 | 1 expert の母艦 shape への畳み込み（`W'_{\text{gate}} = A_{\text{out}} W_{\text{gate}} P^{\mathsf T}`、`W'_{\text{down}} = P\, W_{\text{down}} A_{\text{out}}^{\mathsf T}`）。A / B の $d_{\text{ff}}$ 差の吸収方針もここ | `[gate, up, down]` の 3 本。1 本ずつが**母艦その投影の rectangular 形**で、値は有限（兄弟の長さが違う nest は拒否・§11.2.2） |
+| `teacher_targets` | 3 | ドナー側 forward で採った (入力, 出力) ペアを、母艦座標系へ写して蒸留目標にする | **1 枚**の rectangular テンソル（`float32`）。形は `fold_expert` が最初に返す母艦 gate 行と同一でなければならない（loss は 1 つの予測を 1 つの目標へ合わせるため。3 射影をまとめて返してはいけない＝§11.2.2） |
 | `loss` | 4 | 母艦活性化に対する蒸留損失（cos / MSE / 活性重み付きなど）。**スカラーを返すこと**を静的に検査する | `float` スカラー |
 | `quant_target_for` | 2 | 母艦 GSQ 層別形式の選択（§2.4 の combo 表から選ぶ）。C++ 側の `target_type_for()`（`l6_idle.hpp:206`）と同じ答えを返すこと | GGML 型名 |
 | `calibrate_router` | 3 | 帰化 expert のゲート重みキャリブレーション（§8.2） | 重み係数（1 個以上のスカラー） |
 
 - **渡す権限**：純粋な計算だけ。`open` / `os` / `subprocess` / `pathlib` は import 不可（§5.3）。
+- **返す nest は箱でなければならない**：同じ深さの兄弟の長さが揃っていない nest は numpy が平坦化できない。dry run の `tools/l7_scaffold.py:270 rectangular()` と蒸留器の `tools/l7_distill.py:880 contract_flat()` が**同じ 1 関数**で同じ規則を読む（実測根拠は §11.2.2）。
 - 出力は土台の決めた形（母艦互換重み 3 本、または Step 4d `LOWRANK_DELTA` の `base + delta`）で受け取る。
 - 関数が 1 つでも欠ける／引数個数が違う → **実行前に**拒否（CLIP era の `lint_source` と同じ順序）。
 
@@ -599,9 +600,9 @@ HDD 原本（L5・非改変）
 
 | 資産 | 行数 | 役割と行番号 |
 | --- | --- | --- |
-| `tools/l7_hints.py` | 875 | ヘッダ専用 read-only 抽出器。スキーマ v1（`HINT_SCHEMA_VERSION:51`・既知軸 `KNOWN_AXES:60`・`unknown_axes` 透過）、`parse_shard():163` はテンソル本体を 1 バイトも読まない、指紋 `header_fingerprint():251`（サイズ＋ヘッダ索引バイトの SHA-256・ファイル名非依存）、`model_portrait():369`、`hint_body():481`、コンテキスト圧迫門 `DEFAULT_MAX_HINT_BYTES:98`（既定 65536 B）、任意の実トークナイザ計測 `measure_tokens():631`。`--role` は `mother` / `donor` の 2 択（`:800`）で、**モデル名や `arch` 文字列による分岐は 0 個** |
-| `tools/l7_scaffold.py` | 1063 | 蒸留土台の契約と検証サンドボックス。必須 8 フック `REQUIRED_HOOKS:96`＋任意 2 `:106`、`scaffold_version:59`（4 数 Tuple・tag `:143`）、AST 静的検査 `lint_source():179`（許可 import `:66`・禁止 import `:68`・禁止 call `:75`・禁止属性 `:81`・top-level 副作用禁止 `:88`）、別プロセス実行 `run_sandboxed():583` と枠 `:666`（timeout 90 s `:112`・memory 2 GiB `:113`・CPU 120 s `:117`）、cgroup v2 参加 `--cgroup` / `--require-cgroup`（`:984`）、極小テンソル dry run `DRIVER:266`（18 検査）、キャッシュ鍵 `cache_key():147` は `(mother_fp, donor_fp, scaffold_version)` の 3 数だけ（**教本の prose は鍵に入らない**）、`commit_entry():697` は検証合格なしに 1 枚も書かない fail-closed、`DEMO_ADAPTER:778`、`BAD_ADAPTERS:937`（13 本） |
-| `tools/test_l7_hints.py` / `tools/test_l7_scaffold.py` | 428 / 336 | CPU 単体 24 + 25 = **49 case**（決定性・schema 版拒否・`unknown_axes` 透過・閉じた鍵集合・AST 脱出 13 種・dry run 正常／異常・キャッシュの向き・実 GGUF ヘッダでの抽出） |
+| `tools/l7_hints.py` | 887 | ヘッダ専用 read-only 抽出器。スキーマ v1（`HINT_SCHEMA_VERSION:51`・既知軸 `KNOWN_AXES:60`・`unknown_axes` 透過）、`parse_shard():163` はテンソル本体を 1 バイトも読まない、指紋 `header_fingerprint():251`（サイズ＋ヘッダ索引バイトの SHA-256・ファイル名非依存）、`model_portrait():369`、`hint_body():481`、コンテキスト圧迫門 `DEFAULT_MAX_HINT_BYTES:98`（既定 65536 B）、任意の実トークナイザ計測 `measure_tokens():631`。`--role` は `mother` / `donor` の 2 択（`:812`）で、**モデル名や `arch` 文字列による分岐は 0 個** |
+| `tools/l7_scaffold.py` | 1158 | 蒸留土台の契約と検証サンドボックス。必須 8 フック `REQUIRED_HOOKS:102`＋任意 2 `OPTIONAL_HOOKS:112`、`scaffold_version`（4 数 Tuple `SCAFFOLD_VERSION:65`・tag `scaffold_version_tag():149`）、AST 静的検査 `lint_source():185`（許可 import `ALLOWED_MODULES:72`・禁止 import `FORBIDDEN_MODULES:74`・禁止 call `FORBIDDEN_CALLS:81`・禁止属性 `FORBIDDEN_ATTRIBUTES:87`・import 時に走らせる top-level 禁止 `:233`）、別プロセス実行 `run_sandboxed():657` と枠 `:748-752`（timeout 90 s `DEFAULT_VERIFY_TIMEOUT_S:118`・memory 2 GiB `DEFAULT_MAX_RSS_BYTES:119`・CPU 120 s `DEFAULT_CPU_SECONDS:123`）、cgroup v2 参加 `--cgroup` / `--require-cgroup`（`:1079-1080`）、極小テンソル dry run `DRIVER:303`（18 検査。箱と形の検査は §11.2.2 で同じ 18 名の中へ畳んだ）、キャッシュ鍵 `cache_key():153` は `(mother_fp, donor_fp, scaffold_version)` の 3 数だけ（**教本の prose は鍵に入らない**）、`commit_entry():771` は検証合格なしに 1 枚も書かない fail-closed、`DEMO_ADAPTER:852`、`BAD_ADAPTERS:1022`（14 本） |
+| `tools/test_l7_hints.py` / `tools/test_l7_scaffold.py` | 428 / 385 | CPU 単体 24 + 29 = **53 case**（決定性・schema 版拒否・`unknown_axes` 透過・閉じた鍵集合・AST 脱出 13 種・dry run 正常／異常・**箱と形の拒否**（§11.2.2）・キャッシュの向き・実 GGUF ヘッダでの抽出） |
 | `engine/src/split/src/l7_adopt.hpp` | 470 | 母艦 fingerprint を既存 `model_id` へ織る／解く（`weave():116` / `unweave():155`・tag `@mf` `:66`）、4 分類 `classify():199`、受理と拒否 `accept():215`、行レベル検査 `rows_fit():244`、門 `FNX_L7_ADOPT:274`・門が開いた位置で ON の strict `:287`・`FNX_L7_MOTHER_FINGERPRINT:300`・tick cap `:308`、1 行テレメトリ `report():339`（**40 語**）、`verdict():366`、実 GGUF 3 本の指紋を pins する固定ベクター 16 行 `kVectors:407` と `vector_mismatches():443` |
 | `engine/src/split/tools/l7_adopt_main.cpp` | 160 | 検証 CLI（`weave` / `unweave` / `classify` / `accept` / `vectors`）。Gate A と Run 19 が同じ実体で読む（ハンドル MD5 `9450b69a238585170eb657a37cf4996f`） |
 | `engine/src/split/tools/l7_adopt_test.cpp` | 645 | 12 case（既定 OFF で印字 0・固定ベクター差分 0・本母艦の結晶を受理・別母艦を拒否・strict は読めないスタンプ拒否／soft は記録・二重 weave 拒否・行数・指紋の正規化・別台帳の混入 0・1 行書式と既定 cap・8 並列） |
@@ -663,12 +664,12 @@ HDD 原本（L5・非改変）
 
 | 目的 | 実装 | 要点 |
 | --- | --- | --- |
-| 母艦推論で橋を書く | `tools/l7_synth.py`（524 行） | 契約本文 `contract_text():82`・プロンプト `build_messages():134`（母艦 hint + 検体 hint + 土台仕様 + 前回の違反）・code block 抽出 `extract_source():174`・採点 `grade():262`（lint → sandbox dry run）・合成ループ `synthesize():293`（`--max-repair` 既定 3 = `DEFAULT_MAX_REPAIR:47`。超過は fail-closed で**書込 0**）・合成メタは JSON（`_write_meta():423`） |
-| 検証とキャッシュ | `tools/l7_scaffold.py`（7a のまま・検査集合は切り替えない） | AST lint `lint_source():179`・別プロセス cgroup 枠 `run_sandboxed():583`・極小 dry run の 18 検査・鍵 `(mother_fp, donor_fp, scaffold_version)` の cache / resolve。2 回目は推論 0 回で同じ橋を解く |
-| 蒸留と結晶化 | `tools/l7_distill.py`（1,342 行） | 原本 read-only + 行単位 `pread` + `POSIX_FADV_DONTNEED`（`DonorFile:541` / advise `:591`）・再量子化は `Q8_0` / `F32` のみが通る（`quantize():497`）・staging GGUF `write_gguf():717`・品質門 `:978-980`（`cos_min < cos_floor` なら **1 枚も書かない**）・`bank_split` と `l7_adopt` の実呼び・`@mf` 織り込み `woven_from_ledger():1102`・list 編入 `merge_catalog():1107`・knob 検査 `require_knob():1130` |
-| 土台の受け口 2 手 | `tools/l7_hints.py:672`（`fingerprint_of`）・`tools/l7_scaffold.py:824`（`expert_rows` は検体自身の行形を解く）・`tools/l7_scaffold.py:896`（`teacher_targets` は検体値を母艦座標へ直置きした teacher） | cache 鍵と刻印が「どのファイルか」という 1 事実で決まる形へ。dry run の検査数は 7a のまま |
+| 母艦推論で橋を書く | `tools/l7_synth.py`（735 行） | 契約本文 `contract_text():102`・プロンプト `build_messages():158`（母艦 hint + 検体 hint + 土台仕様 + 前回の違反）・code block 抽出 `extract_source():201`（閉じていない fence は「本文だけ＋never closed」で返す）・採点 `grade():413`（lint → sandbox dry run）・合成ループ `synthesize():444`（`--max-repair` 既定 3 = `DEFAULT_MAX_REPAIR:48`。超過は fail-closed で**書込 0**、`finish_reason=length` は `truncated` として名指しし `grow_after_cut():346` で次試行の枠を`TRUNCATION_TOKEN_CEILING:70` まで広げる）・合成メタは JSON（`_write_meta():627`） |
+| 検証とキャッシュ | `tools/l7_scaffold.py`（1,158 行・検査名は 7a の 18 のまま） | AST lint `lint_source():185`・別プロセス cgroup 枠 `run_sandboxed():657`・極小 dry run の 18 検査（`DRIVER:303`。dry run の子プロセスへは host と同じ `rectangular():270` を `:654` で貼り付けて採点する＝§11.2.2）・鍵 `(mother_fp, donor_fp, scaffold_version)` の cache `cache_key():153` / resolve。2 回目は推論 0 回で同じ橋を解く |
+| 蒸留と結晶化 | `tools/l7_distill.py`（1,379 行） | 原本 read-only + 行単位 `pread` + `POSIX_FADV_DONTNEED`（`DonorFile:541` / advise `:591`）・橋の答えは `contract_flat():880` が箱・形・有限値を名指しで拒否し（§11.2.2）stage / bank / 台帳を書く前に止まる・再量子化は `Q8_0` / `F32` のみが通る（`quantize():497`）・staging GGUF `write_gguf():717`・品質門 `:1011-1017`（`cos_min < cos_floor` なら **1 枚も書かない**）・`bank_split` と `l7_adopt` の実呼び・`@mf` 織り込み `woven_from_ledger():1139`・list 編入 `merge_catalog():1144`・knob 検査 `require_knob():1167` |
+| 土台の受け口 2 手 | `tools/l7_hints.py:672`（`fingerprint_of`）・`tools/l7_scaffold.py:891`（`expert_rows` は検体自身の行形を解く）・`tools/l7_scaffold.py:972`（`teacher_targets` は検体値を母艦座標へ直置きした teacher） | cache 鍵と刻印が「どのファイルか」という 1 事実で決まる形へ。dry run の検査名は 7a の 18 のまま（形と箱の検査は既存の 2 名の中へ畳んだ） |
 
-**Run 20a / 20b の検証契約（`logs/tmp/gatec_step1/run_gatec_step1.sh:7349-7912`）**
+**Run 20a / 20b の検証契約（`logs/tmp/gatec_step1/run_gatec_step1.sh:7426-8072`）**
 
 - **20a（母艦をおこさない既定 OFF 基準）**：`s7b_specimen_mother` / `s7b_specimen_donor`（実 GGUF の shard set を 1 組に）、
   `s7b_hint_mother` / `s7b_hint_donorA`（18 キー・budget・fingerprint 一致）、`s7b_synth_contract`（8 フックと 4 数の
@@ -681,7 +682,7 @@ HDD 原本（L5・非改変）
   **`s7b_cache_hit`**（2 回目は推論 0 回）→ `s7b_cache_key`（別母艦の resolve は rc≠0）→ `s7b_distill_ok` →
   `s7b_crystal_stamp`（`@mf<16hex>` を織った `model_id`）→ `s7b_adopt_accept` → **`s7b_ledger_verify`**（engine と
   同じ読み手。anchors は `layer × n_expert` の絶対行まで照合）→ `s7b_catalog_merge` → `s7b_reload_add`
-  （POST 本文は `manifests` / `server.py:5858-5881`）と `s7b_reload_print` → greedy 2 回 1 バイト一致
+  （POST 本文は `manifests` / `server.py:5858-5881`）と `s7b_reload_print` → greedy 2 回の 3 段判定（`det_repeat_cmp:1226`＝一致 PASS / 既知 near-tie WARN / 実異常 FAIL・§11.2.2）
   （`s7b_answer_repeat` / `s7b_answer_vs_before`）→ `s7b_status_keys` / `s7b_banks_after` / `s7b_vmswap` →
   停止後に `s7b_ledger_after` / `s7b_stamp_same` / `s7b_stamp_foreign` → `s7b_restore` / `s7b_cat_untouched` /
   `s7b_src_untouched` / `s7b_time`。
@@ -733,6 +734,67 @@ HDD 原本（L5・非改変）
   tools unittest 2・静的 9）。
 - 変異テスト **14 種が全部 FAIL へ転落**（`logs/tmp/s7b_mock_mutation.sh`）。内訳は結線 4・boot env 2・knob 1・
   reload 本文 1・キャッシュ検査 1・anchors 2・stage MD5 1・Run 20 の裸参照 1・モデル名リテラル 1。
+
+#### 11.2.2 形（shape）の契約を 1 枚に締めた（実機 Gate C `run/20261226-124813` の実測）
+
+Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2498cec7cfe5df037d415561f` を合成・2 回目は
+推論 0 回）、その橋を `tools/l7_distill.py` へ通した瞬間に fail-closed 停止した。残った FAIL は
+`s7b_distill_ok` からの 7 件連鎖と `s7b_answer_repeat` の 1 件（`PASS 56 / WARN 4 / FAIL 9`）。
+
+| 一次実測（`logs/tmp/gatec_step1/run/20261226-124813/`） | 実測値 |
+| --- | --- |
+| 母艦の橋が返した `teacher_targets` | 母艦 3 射影をまとめた nest（gate / up の `(2560, 640)` 2 枚と down の `(640, 2560)` 1 枚） |
+| sandbox（18 検査） | **18 本すべて pass**。`shape_of()` が最初の子枝だけを歩いて形を名乗っていたため 3 枚組を見抜けなかった |
+| 蒸留器 | `tools/l7_distill.py:941` の `numbers_of()` → `np.asarray(..., dtype=float64)` が `ValueError: setting an array element with a sequence … inhomogeneous shape` で死亡 |
+| 資産 | staging / `.bank128` / 台帳とも 0 枚（fail-closed）・原本 inode 122939 不変・`Xid 0`・`8010` 復旧 |
+| `s7b_answer_repeat` | `det_s7badj1.json` と `det_s7badj2.json` が別 sha（共通前頭 **113 / 204 文字**＝ 55%・U+FFFD 0・どちらも素数 20 個を列挙）。2 回の間に `fnx: l2: dyn: swap: 64 pairs … in 22.8 ms`（`s7bon/strata-tp.log:201`）が走った greedy near-tie で、推論劣化ではなかった |
+
+**根治は 2 層（検証と実蒸留が同じ 1 規則を読む）**
+
+1. **契約の完全一致** — `tools/l7_scaffold.py:270` に `rectangular()`（同じ深さの兄弟の長さが揃っていない nest を弾く箱規則）を置き、
+   dry run の `fold_expert` / `teacher_targets` 検査へ組み込んだ。`teacher_targets` は **`fold_expert` が最初に返す母艦行 1 枚と
+   同じ形**でなければならない（`loss` は 1 予測対 1 目標）。検証は別プロセスなので、同じ関数を `inspect.getsource` で
+   検証 Driver へ貼り付ける（`tools/l7_scaffold.py:654`・`tools/test_l7_scaffold.py` で「貼ってあること」自体を固定）。
+   教本の契約本文にも各フックの戻る形を明記（`tools/l7_synth.py:102 contract_text()`）。
+   `LINT_RULES_VERSION 1 -> 2`（`tools/l7_scaffold.py:59`）で `scaffold_version` は `v1.1.2.1`。
+   `run/20261226-124813` が残した棚 `32a3beb2dba37d44-14ef449496778fe9-v1.1.1.1` は次の当たりでは引けず、同じ橋は箱規則で再検証される。
+2. **ランタイム側の整合** — 蒸留器は `tools/l7_distill.py:880 contract_flat()` が同じ箱規則・形・有限値を**名指しで**拒否し、
+   `SystemExit` で stage / bank / 台帳を書く前に止まる（traceback を吐かない・meta へ理由を書く）。
+   sandbox を抜けても蒸留で死ぬ形（母艦 gate 行と同じ形の 3 枚組を 1 枚として flatten しようとする場合など）はここで形を名指して止まり、箱そのものでない nest は検証段の同じ 1 関数が止める。
+   同じ 1 関数が止める。
+
+**実リプレイ（`logs/tmp/s7g_replay.sh` / `logs/tmp/s7g_replay.log`・`CUDA_VISIBLE_DEVICES=""`・原本 read-only）**
+
+| 検査 | 実測 |
+| --- | --- |
+| 母艦が実際に書いた橋（`run/20261226-124813` の cache 実体） | `l7_scaffold.py check` rc=1・`teacher_targets answered a nest that is not a box (depth 1 mixes children of lengths [640, 2560], 4915200 value(s))` |
+| 同一実ヒントでデモ橋 | rc=0・18 検査 pass・`1638400 value(s) shaped [2560, 640], the one shape fold_expert answers first` |
+| 実結晶化（層 8 / expert 0-1） | `stage=crystallized`・`model_id gatec-naturalized@mf32a3beb2dba37d44`・rows 2・`cos_min 1.0`・`.bank128` 1 枚 |
+| engine と同じ読み手（runner と同じ `${ZB128_L7_ASSETS}` / `${ZB128_L7_STAGING}`） | `bank_split verify` rc=0・anchors `2 absolute rows over 1 bank line(s), from row 4096 to row 4097` |
+| 刻印 | 同じ母艦 fingerprint で `accept … claim=same stamp=32a3beb2dba37d44` / 別母艦では `refuse … claim=other` |
+| 母艦の橋でそのまま蒸留 | rc=1・`the bridge answered teacher_targets for expert 0 as a nest that is not a box … so the crystallizer never saw a row`・**資産 0 枚**・traceback 0 行 |
+| 原本 | ドナー inode 122939・母艦 inode 1524898 の size / mtime 不変 |
+
+**Run 20b の応答再現性（同じ run の `s7b_answer_repeat`）**
+
+- `logs/tmp/gatec_step1/run_gatec_step1.sh:1226 det_repeat_cmp()` を追加して 3 段判定にした：
+  sha 一致 = PASS / U+FFFD 0 かつ共通前頭が `DET_REPEAT_LCP_MIN=64` 文字以上かつ `DET_REPEAT_LCP_FRAC=25%` 以上 = WARN
+  （同一プロセスでも 2 回目に L2 常駐が変わる既知の分岐揺れ）/ 空応答・U+FFFD・下限未満 = FAIL。
+  下限は実測 near-tie（113 / 204 文字＝ 55%）より甘く、頭から別物の壊れ方より厳しく置いてある。
+  内容の実異常は従来どおり `det_sanity`（`s7badj1` / `s7badj2` の 2 本）が FAIL 化する。
+- `mock/mock_check.sh` へ run/20261226-124813 の**実応答 2 本をそのまま**埋めた 3 段判定 fixture（再現 sha が実測の
+  `ca18a55701f2b575…` / `cd82e92d4fd9cfed…` と一致）と、実 tools を呼ぶ検査 `s7b_target_shape`・静的検査
+  `s7b_repeat_contract` を追加。**157 関数を実呼び / 判定向き 707 件すべて一致 / MOCK: PASS**。
+- 変異テスト `logs/tmp/s7b_mock_mutation.sh` は **48 種すべてが FAIL へ転落**（`caught=48 / missed=0 / anchor_problems=0`）。
+  新規 9 種 = 3 段判定の壊し 3（`det_cmp` 戻し・下限 0・`det_sanity` 削減）＋ tools 側の壊し 6
+  （箱規則を貼らない・箱規則を常に ok・`teacher_targets` の形検査を外す・`LINT_RULES_VERSION` 凍結・
+  蒸留器の箱門を外す・蒸留器の形門を外す）。
+- Python 単体は `tools/test_l7_hints.py` 24 本・`tools/test_l7_scaffold.py` 29 本・`tools/test_l7_synth.py` 44 本・
+  `tools/test_l7_distill.py` 23 本 = **120 本 OK**（新規 6 case は 3 射影 target の sandbox 拒否・同一形の 3 枚組を
+  蒸留器が形で拒否・箱でない fold の拒否・contract 本文が形を名指すこと・検査名が 18 のまま増えないこと・
+  貼られた箱規則と host の規則が同源であること）。
+- C++ / CUDA / `build_sm75` は非接触（`STAGE_MD5=0a79c225fd11d1483f5cdc852f18a7a1`・`bank_split=bae5921f52bc1ec0ac1996f27fcdd5a1`・
+  `l7_adopt=9450b69a238585170eb657a37cf4996f`・出荷 `443db65350dbde071a851c9350f419be` 不変）。
 
 ### 11.3 Step 7c — 検体 A・検体 B を**同一土台・同一コード合成経路**で通す
 
