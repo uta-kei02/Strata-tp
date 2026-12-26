@@ -1,10 +1,13 @@
 # Step 7 設計案：異種 LLM エキスパートの L2 帰化・蒸留と無停止結晶化パイプライン
 
-文書版数 v2（2026-12-25 起案 / 同日モデル非依存化＋母艦コード合成の中核化）
+文書版数 v5（2026-12-25 起案 / 同日モデル非依存化＋母艦コード合成の中核化 / 2026-12-26 に Step 7b 実機確定と
+外部 Organ への一般化を追記）
 状態：**設計起案（実装尚未着手）**。コード変更 0・ビルド 0・GPU 接触 0。
 一次証拠：`logs/tmp/s7_hetero_inspect.py`（ヘッダのみ read-only）→ `logs/tmp/s7_hetero_inspect.txt` / `.json`、
 構造ヒント実体：`logs/tmp/s7_hints/*.json`
 前段：`docs/step6_idle_quant_and_heterogeneous_routing_design.md`（Step 6a / 6b / 6c 実機確定済み）
+読み進め方：**§11.2.3** に Step 7b 実機 Gate C の確定実測、**§15** に「任意コンテナ・複数ファイル分散・
+任意 DAG・128 MiB 段階帰化」への一般化（検体 C / 検体 D）を置いた。§13 と §14 は末尾のまま。
 
 ---
 
@@ -796,7 +799,39 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
 - C++ / CUDA / `build_sm75` は非接触（`STAGE_MD5=0a79c225fd11d1483f5cdc852f18a7a1`・`bank_split=bae5921f52bc1ec0ac1996f27fcdd5a1`・
   `l7_adopt=9450b69a238585170eb657a37cf4996f`・出荷 `443db65350dbde071a851c9350f419be` 不変）。
 
+#### 11.2.3 Step 7b 実機 Gate C 確定記録（`--step7b-only` / `run/20261226-140441`）
+
+総括：`PASS 66 / WARN 3 / FAIL 0`（Run 20a 既定 OFF 基準 + Run 20b 実 stage 母艦、全体 231 s / `Xid 0` /
+8010 自動復旧 / 資産・原本完全復元）。`HEAD = 93d33ef05`（箱規則と near-tie 判定の根治コミット）。
+
+| 工程 | 一次実測 | 出处（`logs/tmp/gatec_step1/run/20261226-140441/`） |
+| --- | --- | --- |
+| 橋の合成（実 stage 母艦） | **1 試行合格**（`attempts 1` / `ask_calls 1` / `finish stop` / `grade_stage passed`） | `s7b/synth_on.json` |
+| 合成と検証の時間 | 合成 90.239 s（推論 75.789 s）・sandbox 検証 14.407 s | 同上（`elapsed_synth_sec` / `elapsed_verify_sec`） |
+| プロンプトと token | 34,030 B・prompt 11,687 + completion 5,466 = 17,153 token（`max_tokens` 8,192 / 思考予算 1,024） | 同上（`prompt_bytes` / `tokens`）。`MAX_CTX = 262144`（prod conf `:82`）に対し 4.5 % |
+| 合格した橋 | `bridge_synth.py` md5 `ec9c9a8686ca41b376f77c810d252627` / sha256 `b022c00b…ccecc288`・棚 tag `v1.1.2.1`・sandbox peak RSS 388,407,296 B | `s7b/bridge_synth.py`、`s7b/cache/l7/adapters/32a3beb2dba37d44-14ef449496778fe9-v1.1.2.1/` |
+| 18 項目 dry run | 全項目 `ok=true`（`hook:*` 8 個 + `pair_layers` … `budget`。§11.2.2 の箱規則を含む） | `s7b/synth_on.json` の `checks` |
+| 2 回目の呼出（キャッシュ） | `cache_hit true` / `ask_calls 0` / `attempts 0` / 0.005 s / 同じ sha256 | `s7b/synth_two.json` |
+| 蒸留実行 | 母艦生成の橋そのもの・layer 8 / experts `[0, 1]` / 10.948 s・`target_type Q8_0`・母艦 shape `gate (2560,640)` `up (2560,640)` `down (640,2560)` | `s7b/distill.json` |
+| ドナー read-only | read 6 回 3,538,944 B・`DONTNEED` 6 回 3,538,944 B・原本 inode 122939 / mtime 1797055319 不変 | 同上（`donor_reads` / `donor_after`） |
+| 品質ゲート | `cos_min 1.0`（floor 0.5）・`handle_reads 3`・量子型は原ファイル優先（「the bridge asked for Q5_K and the file stores Q4_K; the file wins」） | 同上（`quality`） |
+| 結晶 | `s7bd-0000.bank128` 134,217,728 B（1 枚）/ rows 2 / `model_id gatec-naturalized@mf32a3beb2dba37d44` | 同上（`crystal`） |
+| `bank_split` | verify rc=0・anchors rc=0「2 absolute rows over 1 bank line(s), from row 4096 to row 4097」 | `s7b/ledger_after.log` |
+| `l7_adopt` | 同母艦受理 rc=0 / 別母艦 fingerprint は拒否 rc=1（拒否文は §11.1.2 と同一） | `s7b/adopt_same.out` / `s7b/adopt_other.out` |
+| 無停止 `republish` | `gen 1 -> 2` / 3 ms / `rows_bank 512 -> 514 of 24,576` / `carried 9`（leases 引き継ぎ） / `retired 0` / 拒否 0 | `s7b/post_add.json`（`post_same.json` は `gen 0 -> 1` / 2 ms） |
+| 決定的生成 3 本 | `det_s7bbefore` / `det_s7badj1` / `det_s7badj2` が同一 sha256 `ca18a55701f2b575…`（**1 バイト一致**）。`run/20261226-124813` の共通前頭 113/204 の near-tie は §11.2.2 の probe 修正で消滅 | `det_*.stats` |
+| L2 枠の復旧 | `room_banks_home_after_promote 51/51`・`room_restore_wrote_rows 3,187` | `room_s7bprobeall.log` |
+
+- **箱規則は実運用で効いた**：母艦は 1 試行で 1 枚の長方形（`teacher_targets` は 1 つの母艦 gate 形）を返し、
+  §11.2.2 の sandbox 検査と §11.2.2 の結晶化前ゲートの両方を素通しで通過した。`run/20261226-124813` の橋が
+  載っていた旧棚 `…-v1.1.1.1` は `LINT_RULES_VERSION 2` で miss になり、同じペアでも箱規則込みで再合成される。
+- `WARN 3` 件の内訳は**ランナーの stdout のみ**で、run ディレクトリへ残していない（rec 行はファイル化されていない）。
+  本設計では 件数 3 のみを確定事実として置き、内訳は §13.2 の要確認へ回した。
+
 ### 11.3 Step 7c — 検体 A・検体 B を**同一土台・同一コード合成経路**で通す
+
+> **2026-12-26 改訂**：7c の対象を LLM 2 検体から**外部 Organ まで**広げた（段の並び・検体 C / 検体 D・
+> Gate 設計は §15.7 に統合。ここで言う「検体 A / B」は §1.2 の汎用契約を通す 2 検体のまま、変更なし）。
 
 - 範囲：2 検体を同じ土台（**コード変更 0・同じ scaffold バージョン**）で通し、以下を一次記録：
   1. 検体 A（同語彙・小 $d_{\text{ff}}$）と検体 B（異語彙・MLA・大 $d_{\text{ff}}$）で
@@ -904,6 +939,9 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
 | Step 7b Gate A（Python / C++ / ASan+UBSan / TSan） | `logs/tmp/s7b_py_units.log`、`logs/tmp/s7b_gateA_cpp.txt`、`logs/tmp/s7b_gateA_asan.txt`、`logs/tmp/s7b_gateA_tsan.txt`、`logs/tmp/s7b_py_all.log` |
 | Step 7b Gate B（`cuobjdump` 差分 0 行） | `logs/tmp/s7b_gateB.txt`、`logs/tmp/s7b_res_diff.txt`（0 バイト） |
 | Step 7b の mock と変異 14 種 | `logs/tmp/s7b_mock2.log`、`logs/tmp/s7b_mock_mutation.sh` |
+| Step 7b 実機 Gate C（`--step7b-only` / PASS 66 / WARN 3 / FAIL 0） | `logs/tmp/gatec_step1/run/20261226-140441/`（`s7b/synth_on.json` / `synth_two.json` / `distill.json` / `bridge_synth.py` / `ledger_after.log` / `post_*.json` / `det_*.stats` / `room_s7bprobeall.log` / `l2status_s7bon.json`） |
+| 外部 Organ のヘッダ実測（§15） | `logs/tmp/s7_bundle_inspect.py` → `logs/tmp/s7_bundle_inspect.txt`（PASS 1 / PASS 2 / PASS 3R。テンソル本体 read 0・読み取りは 8 B + ヘッダ JSON のみ） |
+| 2 枚 TP の VRAM と arena の live 値 | `nvidia-smi --query-gpu=index,name,memory.total`（2026-12-26 実測 index 1 / 2 = 22,528 MiB・index 0 = RTX 5070 12,227 MiB）、`run/20261226-140441/l2status_s7bon.json`（`bank_mib 128` / `banks_total 51` / `tier_free_mib 1853`） |
 
 ### 13.2 要確認（この設計で埋めていない点）
 
@@ -921,11 +959,15 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
 - **PPL の測定器**：母艦の PPL をどの生成器・どの分割で測るか（同一 GGUF 内で完結させる方針は決まったが、
   実装は未手）。
 - **GPU 1 蒸留**：将来 2 枚目を蒸留専任にする枠（`docs/step6_*:§3` の境界メモ）は 7 のスコープ外。
+- **Step 7b Gate C の `WARN 3` 件の内訳**：ランナーの rec 行は stdout 出力で、run ディレクトリへ `*.log` として残していない（`logs/tmp/gatec_step1/run/20261226-140441/` に verdict ファイルなし）。件数 0 が FAIL 側の確定事実、WARN の中身は**要確認**。
+- **分岐 3 の 90 % 閾値**（§15.4）：`progress_pct` は 128 MiB 単位の蒸留済み枚数で決定的に数えられるが、「90 % 未満なら前段を並走させる」の 90 は**仕様値で実測較正前**。Gate C で 80 / 90 / 95 の感度を見る。
+- **helper GPU の実空き**：RTX 5070（index 0）は 12,227 MiB 総量で、現測では 9,879 MiB 使用中 （`nvidia-smi` 2026-12-26）。`xmoe_rw/jit_synthesis.py:5-6` の「`l2_demote` 後に 8 GiB 空き」は過去の実測で、本番 2 枚側の `tier_free_mib 1,853` とは別枠。判定点 2 の実枠はこの差から決める。
 
 ---
 
 ## 14. 変更履歴
 
+- v5（2026-12-26）：**Step 7b 実機 Gate C の確定**（§11.2.3・`run/20261226-140441` の PASS 66 / WARN 3 / FAIL 0。実 stage 母艦が 1 試行 90.239 s で箱規則 + 18 項目を通過する橋 `ec9c9a86…` を合成し、2 回目は推論 0 の 0.005 s、結晶 `@mf32a3beb2dba37d44` 1 枚が `bank_split` / `l7_adopt` を通って `republish` 3 ms・`carried 9`・決定的生成 3 本 1 バイト一致）と、**外部 Organ への一般化**（§15）。`logs/tmp/s7_bundle_inspect.py` で safetensors 8 本 + 外部コンテナ 1 本のヘッダのみを read-only 実測し、Artifact Bundle（files 1..N）・ノード独立指紋・任意 DAG・`max_tier=L2`・128 MiB ブロックストリーミングを 既存 C++ の結線位置（`sfnx.cpp:1370-1404`、`l2_banks.hpp:157/:171`、`l2_bank_class.hpp:139-160`、`l2_fill_order.hpp:107`、`bank128.hpp:51`、`l6_direct.hpp:526/:536`）行番号付きで確定。コード・ビルド・GPU 接触 0（docs と `logs/tmp/` のみ）。
 - v4（2026-12-26）：**Step 7a 実機 Gate C の確定**（§11.1.2・`run/20261225-230800` の PASS 51 / WARN 0 / FAIL 0）と
   **Step 7b の実装完了**（§11.2.1）。`tools/l7_synth.py`（母艦推論で橋を書き、lint + sandbox + 極小 dry run で採点し、
   `(mother_fp, donor_fp, scaffold_version)` へキャッシュ）と `tools/l7_distill.py`（read-only + `DONTNEED` で蒸留し、
@@ -941,3 +983,189 @@ Run 20b は母艦推論まで通り（2 試行 167 s で `source_sha256 379447e2
   検体 B（`DeepSeek-V4.1-Flash`）を一次比較へ編入（§2）、構造ヒントスキーマとサイズ実測（§3）、
   CLIP era の実装行番号表（§4.3）、7a / 7b / 7c の再編（§11）、判断点 5 点（§12）。
 - v1（2026-12-25）：`Qwen4-35B-A3B` 第 1 弾・`DeepSeek` 第 2 弾という分割での起案。
+
+
+---
+
+## 15. 外部 Organ の一般化：任意コンテナ・複数ファイル分散・任意 DAG・128 MiB 段階帰化
+
+Step 7 の本線は「（母艦 GGUF, ドナー GGUF）」だった（§1.2）。本章はそのスコープを
+**「（母艦, 外部 Organ）」へ広げるための契約**で、**モダリティ名・モデル名・特定構成のハードコードを 0 に保つ**
+ことが主眼。**コード変更 0・ビルド 0・GPU 接触 0** の設計のみ（一次実測はヘッダのみ read-only）。
+
+### 15.1 なぜ「1 ファイル一体型」も「前段 1 個＋後段 1 個」も前提にできないか（一次実測）
+
+`logs/tmp/s7_bundle_inspect.py` → `logs/tmp/s7_bundle_inspect.txt`（ヘッダのみ read-only・
+読み取り量は 8 B + ヘッダ JSON のみ・テンソル本体 read 0）。
+
+| 実体（read-only） | files | 総バイト / tensor 数 / dtype 内訳 | 128 MiB 換算（クラスタ別） | node 指紋 |
+| --- | --- | --- | --- | --- |
+| 検体 C `checkpoints/waiIllustriousSDXL_v170.safetensors` | 1 | 6,938,040,682 B / 2,515 / F16 のみ（header 364,784 B・read 364,792 B） | **52 枚**：`model` 39・`conditioner` 13・`first_stage_model` 2 | `bb3f1892dcc33e9b…` |
+| `clip/t5xxl_fp8_e4m3fn.safetensors` | 1 | 4,894,156,776 B / 388 / F8_E4M3 4.31 GiB + F16 0.25 GiB + F64 1,344 B | **37 枚**：`encoder` 35・`shared` 2・`(root)` の `scaled_fp8` 1 | `865f113ac23b46b7…` |
+| `clip/LongerCLIPL-SDXL.safetensors` | 1 | 494,624,596 B / 198 / F32 | 4 枚：`text_model` 4 | `22583d039a31f94a…` |
+| `clip/clip_l.safetensors` | 1 | 246,144,152 B / 196 / F16 | 2 枚：`text_model` 2 | `04758452bd901601…` |
+| `clip_vision/clip_vision_g.safetensors` | 1 | 3,689,911,098 B / 777 / F16 | 28 枚：`vision_model` 28 | `d35555e43398a4af…` |
+| `vae/ltx25_uncensored_video_vae.safetensors` | 1 | 1,472,223,346 B / 396 / BF16 | 11 枚：`decoder` 7・`encoder` 5 | `725c5dbeac49862b…` |
+| `vae/ltx25_uncensored_audio_vae.safetensors` | 1 | 364,866,540 B / 1,329 / BF16 | 3 枚：`vocoder` 2・`audio_vae` 1 | `4a3059a12757cb5f…` |
+| `vae/ae.safetensors` | 1 | 167,666,654 B / 244 / F16 | 2 枚：`decoder` 1・`encoder` 1 | `1dbd111c684a4be2…` |
+| `ipadapter/ip-adapter_sdxl.safetensors` | 1 | 702,585,376 B / 144 / F16 | 6 枚：`ip_adapter` 6 | `c57f180053904876…` |
+| `latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | 1 | 995,778,752 B / 72 / BF16 | 8 枚：6 クラスタ | `4cf803d2706e737f…` |
+| `sams/sam_vit_b_01ec64.pth`（未知コンテナ） | 1 | 375,042,383 B | **拒否**（8 B だけ読んで「header length prefix 578712552184433488 is not a plausible JSON header」） | なし |
+
+**この表が壊す前提**（すべて実測）：
+
+1. **1 ファイルに複数の役割が入っている**：検体 C は 1 本で trunk（39 枚）＋前段 2 系統（`conditioner` 13 枚）＋
+   復号器（`first_stage_model` 2 枚）を運ぶ。「1 ファイル = 1 Organ」は成立しない。
+2. **1 Organ が複数ファイルに割れている**：手元の SDXL 実運用構成は trunk / 前段（`LongerCLIPL` か `clip_l`、
+   大型エンコーダは `t5xxl` を別ファイルで併用）／復号器（`vae/ae.safetensors`）に分離していて files は 4 以上。
+   GGUF 側でも母艦・検体 A・検体 B の**全部が 2 shard**（`run/20261226-140441/s7b/shards_mother.list` /
+   `shards_donorA.list`）で、「shard 集合 = 1 入力」はすでに本線に実在する。
+3. **dtype が 1 枚の中で混ざる**：`t5xxl` は F8_E4M3 に F16 と F64 の scale が混在し、`(root)` に `scaled_fp8`
+   という 1 枚だけ浮いている。量子化型の語彙は §4.2 の辞書（28 語）では足りず、容器側の dtype 名は
+   `unknown_axes` として透過する（§3.3 の原則と同じ）必要がある。
+4. **単一 tensor が 128 MiB を超える**：`t5xxl` の `shared.weight` 263,192,576 B（= 2 枚）、
+   `LongerCLIPL` の `text_model.embeddings.token_embedding.weight` 151,781,376 B（= 2 枚）。
+   → **128 MiB ブロックストリーミングは tensor 境界では切れない**（tensor 内部で切る設計が要る）。
+5. **コンテナ判別は magic と header 長でやる**：`sam_vit_b_01ec64.pth` は 8 B 読んだ時点で拒否できたが、
+   長さ上限ガードを付ける前は同じ場所で `MemoryError` を起こした（`s7_bundle_inspect.txt` の PASS 3 の
+   traceback がその実体）。未知コンテナは「推測せず、8 B で拒否」が契約になる。
+
+### 15.2 `Artifact Bundle` とノード独立指紋（スキーマ v2 案）
+
+- **bundle** = 1..$N$ 本のファイル集合（一体型 1 本でも、shard 集合でも、別ディレクトリに分散した
+  複数コンポーネントでも、容器の混在でも同一契約）。`files` は単なる整数で、分岐には使わない。
+- **node** = 「1 つの実行可能コンポーネント」の候補。1 ファイルが 0 個以上の node を運ぶ。
+  node の境界は**名前の最長共通プレフィックス + leaf suffix 集合 + dtype + 行数推定**という機械的な手がかりで
+  示し、**どう分组するかは母艦推論が hints から解く**（§5 と同じ原則。C++ 側は分组を知らない）。
+- **指紋（決定論・キャッシュ鍵）**
+  - `node_fingerprint := sha256("artifact-node-v1" ‖ file_size ‖ header_len ‖ tensor_bytes ‖
+    canonical(tensor index))`。パス・更新時刻・メタ prose（`__metadata__` の `format` / `config` / `license`）は
+    刻まない。§3 の `l7_hints.py:251 header_fingerprint` と同じ原則（模型目录を動かしても失効せず、
+    重みを再量子化すれば失効する）。
+  - `bundle_fingerprint := sha256("artifact-bundle-v1" ‖ sorted(node_fingerprint…))`。
+    実測：SDXL 分散 4 本 = `78dc219dbe36bc01…`、7 本セット = `462713361654ae52…`。
+  - キャッシュ鍵は §5.5 の `(mother_fp, donor_fp, scaffold_version)` の donor 側を `node_fingerprint` に
+    置き換える（GGUF の 1 ドナーでは node 1 個なので §5.5 と 1:1 での後方互換）。これで
+    **別 Organ 間で同じコンポーネントは 1 回しか合成・蒸留しない**（§15.6 の共有効果）。
+- **ヒントサイズ実測**（v1 語彙のまま・budget 24,576 B）：node hint 1 枚 **933〜1,329 B**、
+  4 本 bundle **4,310 B**、7 本 bundle **full 7,847 B / summarized 7,805 B** ですべて予算内。
+  母艦 hint（実測 10,766 B）と足しても 18,613 B で予算内。実際の合成プロンプトは 34,030 B（§11.2.3）で、
+  予算は hints 部分だけを護り、残りは土台の契約 prose（§5.1）が使う。256 K context に対し 4.5 %。
+- **budget を超える bundle の扱い**（`files` が大きく node 数が多い場合）：node hint は
+  ①クラスタ上位 4 個 + 残ロールアップ（実測で summarized は full と 42 B しか違わない）、
+  ②それでも足りなければ**母艦へ渡すのは“選んだ node だけ”**（DAG の辺は node 指紋の集合で表現できる）に
+  落とす。いずれも**モデル名を見ずにサイズで落とす**。
+
+### 15.3 `Stage Graph`（任意 DAG）と node 状態・実行クラス
+
+- **DAG は母艦推論が解く**（§5 の合成物の 1 つとして）。形は固定しない：並列前段 2 本以上、直列多段、
+  交差、末尾の復号器、使われない枝、すべて許す。母艦が書くのは
+  **①node ごとのアダプタ（既存 8 フック・§4.2 のまま。1 node = 1つの（母艦↔node）ペア）**と
+  ②bundle ごとの `graph` ブロック（純 JSON データ・コードではない）の 2 種。
+  AST 検査は①にだけかかり、②は schema 検査（辺は node 指紋の対で表す。ラベルは自由語彙で、
+  C++ は読まない）。
+- **node 状態**（エンジンと土台が同じ数え方で合意する。`bank_split` 台帳で決定的に数えられる）：
+  - `complete`：この node の母艦互換結晶が全枚そろっている（蒸留済み 128 MiB 枚数 = 必要枚数）。
+  - `partial(progress_pct)`：`蒸留済み枚数 / 必要枚数`。`progress_pct` は**枚数で決まる整数**で、
+    学習 step 数や重み内容を見ない（= 中断・再開が決定論的）。
+  - `external_only`：まだ母艦座標系の結晶が無い（原本コンテナをそのまま読むしかない）。
+- **実行クラス**（node ごとに母艦推論が宣言し、エンジンは枠で答えるだけ）：
+  - `co_run`：母艦本文のデコードと**同時に**走らせる（隔離枠が要る）。
+  - `post_decode`：デコード完了後、空けた L2 枠で実行する。
+  - `stream_only`：VRAM に載せず、128 MiB 窓で CPU / 逐次実行する。
+
+### 15.4 要求トリガ時の 3 分岐フォールバック（128 MiB バンク規律）
+
+Organ 要求が来た時、DAG 上の各 node の `state` と実行クラスを見て 3 択に落ちる。どの分岐でも
+manifest へ書くのは品質ゲート通過後だけで、破棄は 1 枚も書かない（§5.4・§6 の fail-closed と同じ）。
+
+| 分岐 | 条件 | 実行 | `quiet` 窓での段階帰化 |
+| --- | --- | --- | --- |
+| **1** | 全 node `complete` | 全 node の `.bank128` を L3（Host RAM 席）から読み、頻度上昇で **L2 まで**昇格。`max_tier=L2` で L1 昇格なし（§15.5） | 不要（帰化済み）。蒸留済み asset を使うだけ |
+| **2** | 前段 node 群は `complete`、後段に `partial` / `external_only` あり | 帰化済み前段を L3→L2（`max_tier=L2`）で走らせ、既存 L2 バンクを `L2DEMOTE` で L3 へ降格して一時 L2 枠を空けて後段を実行。枠内なら一括、枠を超えたら 128 MiB ブロックストリーミング + 即 `DONTNEED` | 実行後の `quiet` 窓で後段を **128 MiB バンク単位**に蒸留・再量子化・結晶化（`hot` で即時中断、次 `quiet` で同じ枚番号から再開） |
+| **3** | 前段に `partial(<90 %)` / `external_only` あり | 母艦本文デコード中に**前段 node 群を隔離枠で並走推論**（`co_run`）。枠が取れなければ `stream_only` へ自動降格。デコード完了後に L2→L3 降格して後段実行（枠超えは同じ 128 MiB ストリーミング） | 後段の蒸留と同じ `quiet` 窓で、完了率 90 % 未満の前段も途中チェックポイント（蒸留済み枚数）から継続蒸留・再量子化。`hot` に入ったら即中断、次 `quiet` で再開 |
+
+- **90 % は「前段を並走させるか、結晶を信じるか」の境目**で、枚番号（整数）で判定する。90 % を超えた
+  node は分岐 2 へ移り、デコード中の GPU 実行をやめて結晶側を仕上げる（＝同じ計算を 2 回しない）。
+- **中断・再開の単位は 1 node / 1 枚**：`progress_pct` が枚数で決まるので、`hot` で中断しても
+  次の `quiet` で**同じ 128 MiB 境界から**再開でき、マニフェストへは完成時にだけ書く（§7.3）。
+
+**各手順が乗る既存 C++（行番号・新規カーネル 0）**
+
+| 手順 | 既存の実装位置 |
+| --- | --- |
+| 枠を空ける（L2→L3） | `engine/src/split/tools/sfnx.cpp:1365`（`L2DEMOTE` / `L2PROMOTE` / `L2STATUS` の受口。`:1363-1364`「窓と窓の間でしか効かず、窓を真ん中半分に切らない」）、`:1370`（`target_free_mib` / `release_mib`）、`:1374-1377`（`tenant` は 1..32 printable、壊れる語は黙って落とさず拒否）、`:1381` → `engine/src/split/src/l2_banks.hpp:157 demote(...)` |
+| 返せない時の形 | `engine/src/split/src/l2_banks.hpp:146-156`（`ok=false` + `why`・**何も動かず・LLM は止まらず**・枠は元のまま。同じ要求の繰り返しは 0 で答える） |
+| 枠の取り分（誰の席から取るか） | `engine/src/split/src/l2_bank_class.hpp:18-23`（退出順：streamed 済み外部 → 空席 → read-only 外部 → 蒸留 page → streamed slot → model overflow → hot band）、`:42-52` の 9 クラス、`:64-72 evict_rank()` |
+| 1 件の借用が握れる上限・窓幅 | `l2_bank_class.hpp:160 foreign_max_banks()`（既定 4 枚 = 512 MiB）、`:152 window_banks()`（既定 2 枚 = 256 MiB。**「広い要求は広い枠ではなく狭い窓で答える。拒否しない」**）＝**128 MiB ブロックストリーミングの合流点** |
+| Host RAM 側の護り | `l2_banks.hpp:35`（`FNX_L2_DEMOTE_RAM_FLOOR_MIB` 既定 2,048）、`l2_banks.cu:1051`（読み取り）、`l2_banks.cu:1873`（拒否時の説明） |
+| 戻す（L3→L2） | `sfnx.cpp:1386-1404`（`restore_mib` / `mode=restore / mode=empty` / `tenant`）→ `l2_banks.hpp:171 promote(...)`。**半分で戻っても LLM は走り続ける**（`:163-169`） |
+| 少しずつ席を満たす | `l2_banks.hpp:176-186 refill_parked(max_rows, max_bytes)`（decode 境界から呼べる・`try_lock` で lock 逆転なし） |
+| L3→L2 の自動昇格 | `engine/src/split/src/l2_offload.cu:4264 idle_fill(...)`（arena 側の埋め直し）。L1 側は `engine.cu:1501 zero_hydrate(...)` |
+| 昇格上限 `max_tier=L2` | L1/L2 の割当は `engine/src/split/src/l2_fill_order.hpp:107 mark_l1_owned(...)` が決める（`l2_naturalize.hpp:30` に「L1/L2 split は profile の hot order だけで決まる」と明記）。 organ を L1 へ座らせる唯一の道は `forced` 台帳（`l2_fill_order.hpp:100-106`、`l2_naturalize.hpp:84/:148/:759-766` の `seat_hint`）で、既定は `FNX_L2_NATURALIZE` 閉（`l2_naturalize.hpp:567`）。**→ Organ node は台帳に行を書かない（または ceiling を台帳側で表す）だけで L1 昇格が硬く止まる**。新規コード 0 |
+| 128 MiB の同一寸法 | `engine/src/split/src/bank128.hpp:51 BANK_BYTES = 134217728`。live では `/v1/l2/status` の `bank_mib 128` / `banks_total 51` / `tier_free_mib 1,853`（`run/20261226-140441/l2status_s7bon.json`）。arena の席と Step 6b の結晶 `.bank128` が同一寸法なので、段階蒸留が 1:1 で席へ乗る |
+| `DONTNEED` の合流点 | `engine/src/split/src/l6_direct.hpp:526` / `:536`（原本側 `posix_fadvise(POSIX_FADV_DONTNEED)`）、`l4_stage.hpp:384`（platter drain）。Step 6a / 6c 実機で `writeback 0` を出した drain そのもの |
+
+### 15.5 クラス語彙に残っているモダリティ名（是正の可否＝判断点 3）
+
+`engine/src/split/src/l2_bank_class.hpp:44-47` の 3 値は名前とコメントが
+`TeacherRo`（"a CLIP teacher"）／`ImgCoreRo`（"an Illustrious UNet / VAE core"）／
+`AudioCoreRo`（"an audio model's core weights"）で、**特定モダリティ語が契約語彙に混ざっている**。
+数値（1 / 2 / 3）と退出順位（`:64-72 evict_rank()` で 3 値は同じ rank 1）にはモダリティが入っておらず、
+区別にモダリティは要らない。契約として決めること：
+
+- **以後この辞書へモダリティ名のクラスを足さない。** Organ の識別は `tenant` 語
+  （`sfnx.cpp:1374-1377`、1..32 printable・`:1384` で台帳へ刻む）と `node_fingerprint` /
+  `bundle_fingerprint` が担う（クラスは「消して良い順」を表す 9 値のまま）。
+- 3 値を**役割名へ読み替える**か**別名として残して新規のみ禁止**かは §15.8 の判断点 3。
+  数値と `evict_rank()`、published table の形（`l2_bank_class.hpp:25-27`：1 byte/bank、
+  `l2_banks.cu:606 BANK_WORDS = 4` の枠内）はどちらの案でも変えない。
+
+### 15.6 16 GiB RAM / 22 GiB×2 VRAM 枠での大容量バンドル収支（算術。**実測ではない**）
+
+枠の一次 anchors：本番 2 枚 = RTX 2080 Ti **22,528 MiB × 2**（`nvidia-smi` 2026-12-26 実測）、
+1 枚から空ける予約 `VRAM_RESERVE = 9.2` GiB（prod conf `:33`）、L2 arena = 51 枚 × 128 MiB = **6,528 MiB**
+（`l2status_s7bon.json` の `bank_mib 128` / `banks_total 51`）、要求時点で空いていた量
+`tier_free_mib 1,853`（同）、helper RTX 5070 = 12,227 MiB（index 0・prod conf `:75` で既定は本番 TP 非参加）、
+Host RAM 16 GiB（Step 6c の cgroup 枠で `oom_kill 0` を実測済み）。
+
+| ケース | 計算 | 結論 |
+| --- | --- | --- |
+| 検体 C trunk（4.78 GiB / **39 枚**）を L2 へ一括 | 39 枚 > 1 借用の上限 4 枚（512 MiB・`l2_bank_class.hpp:160` 既定） | 一括不可。**窓 2 枚（256 MiB）× 20 pass**（ceil(39/2)）で streaming |
+| 同 node の Host RAM 側 peak（streaming） | 窓 2 枚 256 MiB + 最大 tensor の float32 複写 126,484,480 B ≒ 121 MiB + staging 1 枚 128 MiB ≒ **0.5 GiB** | 16 GiB 枠に十分収まる（Step 6c で `memory.max 16 GiB` / `oom_kill 0`、合成 sandbox の peak RSS 実測 388,407,296 B）。**bundle 総量 6.46 GiB は枠へ乗らない** |
+| 分散超大容量 4 本（trunk 6.46 GiB + t5xxl 4.56 GiB + clip_l 0.23 GiB + ae 0.16 GiB = 12,246,008,264 B / **93 枚**） | node 直列・1 node の working set ≦ 37 枚 → RAM 側 concurrent ≦ 0.5 GiB、VRAM 側 concurrent ≦ 4 枚 = 512 MiB | OOM しない。**枠が決めるのは node 総量であって bundle 総量ではない** |
+| 7 本セット（12,614,146,484 B / **97 枚**）の t5xxl を `co_run` | 37 枚 = 4,736 MiB > `tier_free_mib 1,853` → `L2DEMOTE target_free_mib=4736` が必要。arena 51 枚の 7 割を動かし、model hot band を食う（`FNX_L2_BANK_HOT_MIB` で守る。既定 0 = Reservation なし） | 枠を取れば可。demote が `ok=false`（`l2_banks.hpp:146-156`）なら即 `stream_only` へ降格（推論は止まらない） |
+| helper GPU（RTX 5070）で前段 `co_run` | 12,227 MiB 総量・t5xxl 1 node 4,736 MiB +  Activation | 2 枚目として余地は一番大きい。ただし本番 TP 非参加（prod conf `:75`）で、`xmoe_rw/jit_synthesis.py:5-6` の「`l2_demote` 後 8 GiB 空き」は過去実測（§13.2 要確認） |
+| **共有キャッシュ効果** | `t5xxl` の node 指紋 `865f113a…` は「SDXL 用 4 本 bundle」と「7 本 bundle」で**同一**。キャッシュヒットの実測コストは `ask_calls 0` / 0.005 s（§11.2.3） | 2 つ目の Organ では合成 90.239 s・node read 4.56 GiB・結晶 37 枚の**生成を 1 度だけ節約**。指紋が違えば（`clip_l` `04758452…` と `LongerCLIPL` `22583d03…`）別 node として別々に cached |
+
+### 15.7 改訂 Step 7c：4 検体を同一土台・同一契約で通す
+
+| 段 | 対象 | 何を証明する | Gate C |
+| --- | --- | --- | --- |
+| 7c-1 | 検体 A（`Qwen4-35B-A3B`・同語彙・小 $d_{\text{ff}}$・**2 shard GGUF**） | LLM 帰化の基準。§11.3 の 6 項目 | Run 21a（OFF 基準）/ 21b |
+| 7c-2 | 検体 B（`DeepSeek-V4.1-Flash`・異語彙・MLA・大 $d_{\text{ff}}$） | 語彙不一致でも**同じ土台**（生成アダプタが違うこと＝§11.3-1） | Run 21c |
+| 7c-3 | **検体 C**（`waiIllustriousSDXL_v170.safetensors`・`files=1`・1 本に 3 コンポーネント・52 枚） | 「一体型でもマルチコンポーネント」を DAG が解けること。単一 tensor > 1 枚は無いので、まず tensor 境界で切れる実体 | Run 21d |
+| 7c-4 | **検体 D クラス**（`files>=2`・**並列前段 2 本**・L2 枠超過 node） | 実体候補：`checkpoints/waiIllustriousSDXL_v170.safetensors` + `clip/LongerCLIPL-SDXL.safetensors`（または `clip/clip_l.safetensors`）+ `vae/ae.safetensors` の 4 本 = 12,246,008,264 B / 93 枚。合成マルチファイルバンドルが要る段（8 本以上・tensor 内部切断）は 7 本セット（12,614,146,484 B / 97 枚・t5xxl の 2 枚 tensor を含む）を使う | Run 21e |
+
+- 全段で同じ `scaffold_version`・同じ 8 フック契約・同じ 128 MiB 単位を通す（モダリティで
+  土台を分けないことが 7c の合否そのもの）。
+- ランナーは `--step7c` / `--step7c-only` に 21a〜21e を置き、各段 4〜10 分・8010 無停止復旧・
+  `Xid 0`・原本（HDD / ComfyUI 側）inode 不変を必須合否にする。
+
+### 15.8 本章の判断点（3 点・推奨案が 1 行目）
+
+1. **Organ の帰化単位**
+   - **node 単位（推奨）**：`node_fingerprint` をキャッシュ鍵に置き、Organ（bundle）は「node の集合」としてだけ
+     持つ。別 Organ 間の共通コンポーネント共有（§15.6）と node 単位の中断・再開が自然に決まる。
+     GGUF 1 ドナーでは node 1 個なので §5.5 と後方互換。
+   - バンドル単位：鍵が `bundle_fingerprint` になり、1 本の差し替えで全部が再合成になる（共有が効かない）。
+2. **一時 L2 枠の約定単位**
+   - node 実行 1 回ごとに `L2DEMOTE(tenant=<node 指紋の短縮タグ>)` → 実行 → `L2PROMOTE(tenant=同じ)`（推奨）：
+     返せない時は `ok=false` で即 `stream_only` へ降格でき、`refill_parked`（`l2_banks.hpp:176-186`）で
+     境界ごとに席を戻せる。台帳も `tenant` 単位で綺麗に閉じる（`sfnx.cpp:1384`）。
+   - bundle 単位で常時確保：切替が速い一方、model hot band を束ねて食う
+     （`FNX_L2_BANK_HOT_MIB` の既定 0 では護られない）。
+3. `l2_bank_class.hpp:44-47` の 3 クラス名の扱い
+   - **役割名へ読み替え、以後モダリティ名の追加を禁止（推奨）**：数値（1/2/3）と `evict_rank()`
+     （`:64-72`）、published table（`:25-27`）は不変なので**バイト互換のまま**契約語彙だけを汎用化できる。
+   - 既存名は別名として残し、新規モダリティ名だけ禁止：差分は最小だが、モダリティ語が契約に居座る。
