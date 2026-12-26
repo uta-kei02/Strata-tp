@@ -19,7 +19,8 @@ What it does, in the order the contract says it:
      (`scaffold.target_type_for("F32")`, the mirror of `l6_idle.hpp:206`) and writes the result as a
      staging GGUF whose tensor names and axis order are the mother's own;
   5. hands that file to `bank_split` -- the tier's own writer, not a python paraphrase -- with a plan
-     whose `model_id` is woven with the mother's fingerprint (`@mf<16 hex>`, design 12 point 4), so
+     whose `model_id` carries the node's seat and the mother's fingerprint (`<base>-<node 16 hex>@mf<mother 16 hex>`,
+     design 12 point 4 and 15.8 point 1), so
      the banks, their `.idx` files and the ledger all carry the mother's signature and seal;
   6. verifies the cut with `bank_split verify` / `anchors` and grades the woven id with `l7_adopt`,
      then (only) merges the ledger into a catalog list under `.lock`.
@@ -949,6 +950,17 @@ def distill(args, meta):
         raise SystemExit("a pair needs two fingerprints: give --mother-fp and --donor-fp, or hints that carry them")
     meta.update({"mother_fingerprint": mother_fp, "donor_fingerprint": donor_fp})
 
+    # One seat, one name, one ledger -- asked here, before the bridge loads and before the staging file exists. The
+    # engine only notices a duplicated name when the table is re-read (tier_catalog.hpp:707-718), and by then the
+    # staging file, the banks and the manifest are already on disk under a name nobody can adopt.
+    _pre, model_id, ledger_path = seat_of(args, donor_fp, mother_fp)
+    taken = seat_clash(args.catalog_list, model_id, ledger_path)
+    if taken:
+        raise SystemExit("%s already answers to %s, and one model_id gets one ledger "
+                         "(engine/src/split/src/tier_catalog.hpp:707-718 refuses a second ledger that describes a "
+                         "name a ledger already describes): distil this node onto that ledger, or name a different "
+                         "--model-id-base" % (taken, model_id))
+
     experts = parse_experts(args.experts)
     layer = int(args.layer)
     nl = int(((mother.get("dims") or {}).get("block_count")) or 0)
@@ -1120,7 +1132,7 @@ def distill(args, meta):
 
     # the tier's own writer cuts the banks and signs the ledger
     first_row = int(args.first_row) if int(args.first_row) >= 0 else (layer * (nexp_m or 1) + rows[0]["expert"])
-    plan, ledger_path = build_plan(args, prefix, layer, mother, mother_fp, staging_path, tensor_dims,
+    plan, ledger_path = build_plan(args, prefix, layer, mother, mother_fp, donor_fp, staging_path, tensor_dims,
                                    target_type, n_rows, first_row, nexp_m, knob)
     plan_path = os.path.join(args.plan_dir or args.out_dir, "%s.plan.json" % prefix)
     with open(plan_path, "w", encoding="utf-8") as fh:
@@ -1175,6 +1187,46 @@ def target_type_in(table, name):
     return str(name or "").upper() in table
 
 
+def seat_of(args, donor_fp, mother_fp):
+    """(asset prefix, model_id, ledger path) for one node: the name it answers to and the ledger that holds it.
+
+    The base is what the run named (`--model-id-base`, else the asset prefix); the seat is the node's own header
+    fingerprint and nothing else (`l7_hints.weave_node`), and the stamp is the mother's. A prefix is where the bytes
+    sit, not who they belong to: two nodes of one organ distil under one base into two seats, and one node shared by
+    two bundles distils into the seat it already earned."""
+    prefix = args.asset_prefix or "l7d"
+    model_id, why = hints.weave_node(args.model_id_base or prefix, donor_fp, mother_fp)
+    if not model_id:
+        raise SystemExit("the ledger's model_id cannot be woven with the mother's stamp and the node's seat: %s" % why)
+    ledger_dir = args.ledger_dir or args.out_dir
+    return prefix, model_id, os.path.join(ledger_dir, "%s%s" % (prefix, LEDGER_SUFFIX))
+
+
+def seat_clash(list_path, model_id, ledger_path):
+    """Another ledger in this run's catalog list that already answers to `model_id`, or "".
+
+    The engine refuses a duplicated name only when the table is re-read (`tier_catalog.hpp:707-718`), which is after
+    the banks were cut and the staging file was written. Asking here costs one read of a few hundred bytes and keeps
+    a run that would collide from leaving behind a bank nobody can adopt. A list that cannot be read is no answer at
+    all, and the reload boundary reads it again anyway -- so it is passed over, not guessed at."""
+    if not list_path or not os.path.isfile(list_path):
+        return ""
+    try:
+        items = [p for p in open(list_path, encoding="utf-8").read().strip().split(":") if p]
+    except OSError:
+        return ""
+    for one in items:
+        if os.path.abspath(one) == os.path.abspath(ledger_path):
+            continue
+        try:
+            doc = json.load(open(one, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if str(doc.get("model_id") or "") == model_id:
+            return one
+    return ""
+
+
 def woven_from_ledger(ledger_path):
     doc = json.load(open(ledger_path, encoding="utf-8"))
     return str(doc.get("model_id") or "")
@@ -1226,7 +1278,7 @@ def require_knob(knob, want, what, is_dir=False):
     return knob
 
 
-def build_plan(args, prefix, layer, mother, mother_fp, staging_path, tensor_dims, target_type, n_rows,
+def build_plan(args, prefix, layer, mother, mother_fp, donor_fp, staging_path, tensor_dims, target_type, n_rows,
                first_row, nexp_m, knob):
     """The plan `bank_split` cuts from, in the tier's own words (bank_split.hpp:1301).
 
@@ -1261,13 +1313,11 @@ def build_plan(args, prefix, layer, mother, mother_fp, staging_path, tensor_dims
             raise SystemExit("the staging %s runs to byte %d of a file of %d"
                              % (name, one["off"] + one["bytes"], staging_bytes))
     dn_bs, dn_tb = _TYPES[str(target_type).upper()]
-    base = args.model_id_base or prefix
-    model_id, why = hints.weave(base, mother_fp)
-    if not model_id:
-        raise SystemExit("the ledger's model_id cannot be woven with the mother's stamp: %s" % why)
-    ledger_dir = args.ledger_dir or args.out_dir
-    os.makedirs(ledger_dir, exist_ok=True)
-    ledger_path = os.path.join(ledger_dir, "%s%s" % (prefix, LEDGER_SUFFIX))
+    seat_prefix, model_id, ledger_path = seat_of(args, donor_fp, mother_fp)
+    if seat_prefix != prefix:
+        raise SystemExit("the plan was cut for prefix %s and the seat says %s: one run, one prefix"
+                         % (prefix, seat_prefix))
+    os.makedirs(os.path.dirname(ledger_path) or args.out_dir, exist_ok=True)
     out_knob = require_knob(args.out_knob, args.out_dir, "the bank directory (--out-knob)", is_dir=True)
     staging_leaf = os.path.basename(staging_path)
     plan = {
@@ -1360,7 +1410,7 @@ def main(argv=None):
     ap.add_argument("--ledger-dir", default="")
     ap.add_argument("--plan-dir", default="")
     ap.add_argument("--asset-prefix", default="")
-    ap.add_argument("--model-id-base", default="", help="the name the mother's stamp is woven onto")
+    ap.add_argument("--model-id-base", default="", help="the name the node seat and the mother's stamp are woven onto (the seat is cut from the node fingerprint, never from a model name)")
     ap.add_argument("--mother-fp", default="")
     ap.add_argument("--donor-fp", default="")
     ap.add_argument("--out-knob", default="${ZB128_NVME}")

@@ -479,6 +479,43 @@ class Crystallization(unittest.TestCase):
         self.assertNotEqual(code, 0, "a sign-flipped fold passed the floor")
 
 
+class SeatGuard(unittest.TestCase):
+    """`seat_clash` is one read of two files, so it is graded without numpy and without the tier writer."""
+
+    def setUp(self):
+        self.tmp = _tmp("l7seat-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ledger(self, name, model_id):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"model_id": model_id, "assets": []}, fh, sort_keys=True)
+        return path
+
+    def test_a_name_already_described_by_another_ledger_answers_with_that_ledger(self):
+        taken = self.ledger("a.manifest", "gatec-organ-14ef449496778fe9@mf32a3beb2dba37d44")
+        lst = os.path.join(self.tmp, "catalog.list")
+        with open(lst, "w", encoding="utf-8") as fh:
+            fh.write(taken + "\n")
+        self.assertEqual(ld.seat_clash(lst, "gatec-organ-14ef449496778fe9@mf32a3beb2dba37d44",
+                                       os.path.join(self.tmp, "b.manifest")), taken)
+        self.assertEqual(ld.seat_clash(lst, "gatec-organ-e8c9f5cc48df1730@mf32a3beb2dba37d44",
+                                       os.path.join(self.tmp, "b.manifest")), "",
+                         "a different node seat was read as a rival")
+
+    def test_a_ledger_that_cannot_be_read_is_no_answer(self):
+        broken = os.path.join(self.tmp, "broken.manifest")
+        with open(broken, "w", encoding="utf-8") as fh:
+            fh.write('{ "model_id": ')
+        lst = os.path.join(self.tmp, "broken.list")
+        with open(lst, "w", encoding="utf-8") as fh:
+            fh.write(broken + "\n")
+        self.assertEqual(ld.seat_clash(lst, "anything", os.path.join(self.tmp, "b.manifest")), "")
+        self.assertEqual(ld.seat_clash(os.path.join(self.tmp, "nowhere.list"), "anything", "b"), "")
+
+
 @unittest.skipUnless(HAVE_NP and os.path.isfile(BANK_SPLIT), "the tier writer is not on this box")
 class TierWriter(unittest.TestCase):
     def setUp(self):
@@ -511,7 +548,10 @@ class TierWriter(unittest.TestCase):
             plan = json.load(fh)
         with open(ledger, encoding="utf-8") as fh:
             doc = json.load(fh)
-        self.assertTrue(doc["model_id"].startswith("l7d@mf"), doc["model_id"])
+        self.assertEqual(doc["model_id"],
+                         "l7d-%s@mf%s" % (lh.stamp_of(meta["donor_fingerprint"]),
+                                          lh.stamp_of(meta["mother_fingerprint"])),
+                         "the ledger's name is not the node seat under the mother's stamp")
         self.assertEqual(doc["model_id"].split("@mf")[1], lh.stamp_of(meta["mother_fingerprint"]),
                          "the ledger carries a stamp that is not this mother's 64 bits")
         self.assertEqual(plan["row_base"], 0, "the plan named the first row twice")
@@ -528,6 +568,74 @@ class TierWriter(unittest.TestCase):
         staging = meta["staging"]["path"]
         self.assertEqual(lh.parse_shard(staging)["tensors"][0]["dims"], [64, 32, 2],
                          "the staging file did not carry the mother's axes")
+
+    def seat_cut(self, donor_gguf, prefix, list_path):
+        """One crystallization of one node: shared base, one asset prefix, one catalog list."""
+        self.fix.donor_gguf = donor_gguf
+        env = self.fix.env()
+        knob = "ZB128_L7_STAGING_%s" % prefix.upper()          # 1 node: 1 knob, 1 staging file (run/20261226-192334)
+        env[knob] = os.path.join(self.fix.assets, "%s.staging.gguf" % prefix)
+        meta = os.path.join(self.fix.tmp, "meta_%s.json" % prefix)
+        code = self.fix.call(["--layer", "0", "--experts", "0", "--bank-split", BANK_SPLIT,
+                              "--l7-adopt", L7_ADOPT, "--asset-prefix", prefix,
+                              "--staging-knob", "${%s}" % knob,
+                              "--model-id-base", "gatec-organ", "--catalog-list", list_path,
+                              "--meta-out", meta], env=env)
+        with open(meta, encoding="utf-8") as fh:
+            return code, json.load(fh)
+
+    def test_two_nodes_of_one_mother_take_two_seats_under_one_base(self):
+        # run/20261226-210042: three organs crystallized under one mother answered to one model_id, and the
+        # catalog read the second and third as duplicates ("which ... already describes", tier_catalog.hpp:707-718).
+        # The name of a crystal is the node it holds, so two nodes under one base must land as two ledgers.
+        second = os.path.join(self.fix.tmp, "donor2.gguf")
+        write_model(second, "archdonor", 48, 24, 8, blocks=3)
+        list_path = os.path.join(self.fix.tmp, "catalog.list")
+        one_code, one = self.seat_cut(self.fix.donor_gguf, "s7cad", list_path)
+        self.assertEqual(one_code, 0, one.get("errors"))
+        two_code, two = self.seat_cut(second, "s7cbd", list_path)
+        self.assertEqual(two_code, 0, two.get("errors"))
+        first_id, second_id = one["crystal"]["model_id"], two["crystal"]["model_id"]
+        self.assertNotEqual(first_id, second_id, "two nodes took one name, and one catalog reads one name once")
+        for meta, want_base in ((one, "s7cad"), (two, "s7cbd")):
+            self.assertTrue(meta["crystal"]["model_id"].startswith("gatec-organ-"),
+                            "%s did not sit on the base the run named" % meta["crystal"]["model_id"])
+            woven, why = lh.weave_node("gatec-organ", meta["donor_fingerprint"], meta["mother_fingerprint"])
+            self.assertEqual(woven, meta["crystal"]["model_id"], why)
+            self.assertNotIn(want_base, meta["crystal"]["model_id"],
+                             "the asset prefix leaked into a name the engine reads")
+        with open(list_path, encoding="utf-8") as fh:
+            items = [one_item for one_item in fh.read().strip().split(":") if one_item]
+        self.assertEqual(items, [one["crystal"]["ledger"], two["crystal"]["ledger"]],
+                         "the list does not carry both seats")
+        self.assertEqual(one["verify"]["rc"], 0)
+        self.assertEqual(two["verify"]["rc"], 0)
+
+    def test_a_second_ledger_for_one_node_seat_refuses_before_a_bank_lands(self):
+        one_code, one = self.seat_cut(self.fix.donor_gguf, "s7cad", os.path.join(self.fix.tmp, "catalog.list"))
+        self.assertEqual(one_code, 0, one.get("errors"))
+        sibling = os.path.join(self.fix.assets, "s7cee.manifest")
+        shutil.copyfile(one["crystal"]["ledger"], sibling)
+        list_path = os.path.join(self.fix.tmp, "catalog_taken.list")
+        with open(list_path, "w", encoding="utf-8") as fh:
+            fh.write(sibling + "\n")
+        code, got = self.seat_cut(self.fix.donor_gguf, "s7cff", list_path)
+        self.assertNotEqual(code, 0, "a second ledger answering to one node seat was accepted")
+        self.assertFalse(got["ok"])
+        text = " ".join(str(e) for e in (got.get("errors") or []))
+        self.assertIn("one model_id gets one ledger", text)
+        self.assertIn(sibling, text)
+        self.assertEqual([n for n in os.listdir(self.fix.assets) if n.startswith("s7cff")], [],
+                         "the refused seat still cut a bank")
+
+    def test_the_seat_guard_ignores_the_ledger_it_is_writing(self):
+        one_code, one = self.seat_cut(self.fix.donor_gguf, "s7cad", os.path.join(self.fix.tmp, "catalog.list"))
+        self.assertEqual(one_code, 0, one.get("errors"))
+        self.assertEqual(ld.seat_clash(one["crystal"]["ledger"], one["crystal"]["model_id"],
+                                       one["crystal"]["ledger"]), "",
+                         "the guard named the run's own ledger as a rival")
+        self.assertEqual(ld.seat_clash("", one["crystal"]["model_id"], "x"), "",
+                         "no list is not a clash")
 
     def test_a_foreign_mother_is_refused_by_the_grader(self):
         meta = self.cut("0", "0")

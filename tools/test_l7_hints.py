@@ -424,5 +424,81 @@ class StampVectors(unittest.TestCase):
         self.assertEqual(lh.stamp_of("sha256:" + good[7:] + "0123456789abcdef0123456789abcdef"),
                          "32a3beb2dba37d44")
 
+
+class NodeSeats(unittest.TestCase):
+    """The seat run/20261226-210042 was missing: one catalog reads one model_id once, and Step 7c has several nodes.
+
+    `tier_catalog.hpp:707-718` refuses a second ledger that describes a name a ledger already describes, so a mother
+    stamp alone cannot name three nodes distilled from one organ. These tests hold the rule that names them: the
+    node's own header fingerprint, cut to 16 hex and woven under the mother's stamp. Nothing here is a model name."""
+
+    MOTHER = "sha256:32a3beb2dba37d443b2b0c781bfcfee1"
+    NODES = ("sha256:14ef449496778fe96170ad58980f97c8",
+             "sha256:e8c9f5cc48df17304745a0ef4712468a",
+             "sha256:913b46a79f7dd3c95a07887cf07a4c3e")
+
+    def test_three_nodes_of_one_mother_take_three_names_under_one_base(self):
+        ids = [lh.weave_node("gatec-organ", one, self.MOTHER) for one in self.NODES]
+        for woven, why in ids:
+            self.assertEqual(why, "")
+            self.assertTrue(woven.startswith("gatec-organ-"), woven)
+            self.assertTrue(woven.endswith(lh.STAMP_TAG + "32a3beb2dba37d44"), woven)
+            self.assertEqual(lh.classify(woven, self.MOTHER), "same")
+        self.assertEqual(len(set(name for name, _why in ids)), 3, "three nodes answered to one name")
+
+    def test_the_seat_is_16_hex_and_never_a_word(self):
+        for one in self.NODES:
+            woven, _why = lh.weave_node("gatec-organ", one, self.MOTHER)
+            base, stamp, readable = lh.unweave(woven)
+            self.assertTrue(readable and stamp, woven)
+            seat = base[len("gatec-organ"):]
+            self.assertTrue(re.match(r"\A-[0-9a-f]{16}\Z", seat),
+                            "the seat of a node is not a digest: %s" % seat)
+            self.assertEqual(seat[1:], lh.node_tag(one))
+
+    def test_one_node_answers_to_one_name_whichever_bundle_carries_it(self):
+        # The shared component of two bundles is one node: the second bundle re-reads the crystal the first earned,
+        # and the catalog has one ledger to read for it.
+        shared = self.NODES[2]
+        self.assertEqual(lh.weave_node("gatec-organ", shared, self.MOTHER)[0],
+                         lh.weave_node("gatec-organ", shared.upper().replace("SHA256:", "sha256:"), self.MOTHER)[0])
+
+    def test_re_seating_a_name_moves_nothing(self):
+        for one in self.NODES:
+            first, _why = lh.weave_node("gatec-organ", one, self.MOTHER)
+            again, why2 = lh.weave_node(first, one, self.MOTHER)
+            self.assertEqual((again, why2), (first, ""), "a re-run of one node moved its seat")
+
+    def test_a_seat_cannot_sit_on_another_seat(self):
+        first, _why = lh.weave_node("gatec-organ", self.NODES[0], self.MOTHER)
+        clash, why = lh.weave_node(first, self.NODES[1], self.MOTHER)
+        self.assertEqual(clash, "")
+        self.assertIn("node seat", why)
+
+    def test_a_name_stamped_for_another_mother_is_still_refused(self):
+        foreign = "gatec-organ-14ef449496778fe9@mf" + "0" * 16
+        woven, why = lh.weave_node(foreign, self.NODES[0], self.MOTHER)
+        self.assertEqual(woven, "")
+        self.assertIn("two mothers", why)
+
+    def test_a_node_fingerprint_that_is_not_one_refuses_by_name(self):
+        for junk in ("", "sha256:", "sha256:zz32a3beb2dba37d44", "gatec-organ"):
+            with self.subTest(junk=junk):
+                woven, why = lh.weave_node("gatec-organ", junk, self.MOTHER)
+                self.assertEqual(woven, "")
+                self.assertIn("node seat", why)
+        woven, why = lh.weave_node("gatec-organ", self.NODES[0], "sha256:zz")
+        self.assertEqual(woven, "")
+        self.assertIn("mother fingerprint", why)
+
+    def test_a_long_base_with_a_seat_still_fits_the_ceiling(self):
+        long_base = "n" * (lh.MAX_MODEL_ID - lh.STAMP_LEN)
+        self.assertEqual(lh.weave(long_base, self.MOTHER)[1], "")
+        woven, why = lh.weave_node(long_base, self.NODES[0], self.MOTHER)
+        self.assertEqual(woven, "")
+        self.assertIn("ceiling", why)
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

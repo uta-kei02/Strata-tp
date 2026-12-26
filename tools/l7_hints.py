@@ -1367,6 +1367,72 @@ def weave(base, fingerprint):
     return b + STAMP_TAG + stamp, ""
 
 
+# ------------------------------------------------------------------ the node seat (design 15.8 point 1)
+# A catalog entry is one model_id, and the engine says so in one line: `tier_catalog.hpp:707-718` refuses a second
+# ledger "which <first> already describes". Step 7c crystallizes several nodes of one organ -- and one node shared
+# between two bundles -- against one mother, so the mother's stamp alone is not enough to name a bank: three nodes
+# woven onto one base are three ledgers answering to one name, and two of them cannot be read at the same time.
+#
+# The seat of the node goes in before the stamp, cut from the node's own header fingerprint:
+#
+#      <what the model calls itself>-<node 16 hex>@mf<mother 16 hex>
+#
+# Both 16 hex are digests, so nothing here learns a model name, a modality name, a container name or a tensor name.
+# Two nodes of one mother get two names, the same node distilled twice gets one name, and a node two bundles share
+# keeps the crystal it already earned.
+NODE_TAG_SEP = "-"
+NODE_TAG_HEX = STAMP_HEX
+
+_SEAT_TAIL = re.compile(r"\A-[0-9a-f]{16}\Z")
+
+
+def node_tag(fingerprint):
+    """The 16 hex digits that seat one node next to another, or None when that is not a node fingerprint.
+
+    The shortening rule is the mother stamp's rule (`stamp_of`), because the input is the same kind of fact: a header
+    fingerprint the hint answered with. A path, an mtime or a prose string never becomes a seat."""
+    return stamp_of(fingerprint)
+
+
+def weave_node(base, node_fingerprint, mother_fingerprint):
+    """(model_id, reason) for the crystal of one node, stamped for one mother.
+
+    `weave` answers whose mother a bank was distilled against; this answers which node of that mother it holds. A
+    name that already carries this node's seat is returned as it stands, so re-running a node re-lands on the same
+    ledger instead of opening a second one the catalog would refuse. A name carrying a *different* node's seat is
+    refused: a seat cannot sit on another seat."""
+    b = base or ""
+    if not b:
+        return "", "a seat needs a name to sit on: an empty model_id would make a bank whose only content is a digest"
+    if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in b):
+        return "", "the model_id a stamp is woven onto holds a character outside printable ASCII"
+    seat_tag = node_tag(node_fingerprint)
+    if seat_tag is None:
+        return "", ("a node seat is cut from the node's own header fingerprint, and %r is not one: pass the "
+                    "fingerprint the hint answered with" % (node_fingerprint or ""))
+    mother_stamp = stamp_of(mother_fingerprint)
+    if mother_stamp is None:
+        return "", "the mother fingerprint has to be sha256:<32 or 64 hex characters"
+    seat, stamp, readable = unweave(b)                          # a woven name is unwoven first: the seat goes under it
+    if not readable:
+        return "", "this name already carries a stamp nobody can read: %s" % b
+    if stamp and stamp != mother_stamp:
+        return "", ("this bank is already stamped for %s%s, and a bank cannot answer to two mothers (this run says "
+                    "%s%s): %s" % (STAMP_TAG, stamp, STAMP_TAG, mother_stamp, b))
+    tail = seat[-(len(NODE_TAG_SEP) + NODE_TAG_HEX):]
+    if tail == NODE_TAG_SEP + seat_tag:
+        seated = seat                                          # already seated here: the name stays
+    elif _SEAT_TAIL.match(tail or ""):
+        return "", ("%s already carries a node seat (%s%s), and a seat cannot sit on another seat: name the node's "
+                    "base and let weave_node cut the seat" % (b, NODE_TAG_SEP, tail[1:]))
+    else:
+        seated = seat + NODE_TAG_SEP + seat_tag
+    if len(seated) + STAMP_LEN > MAX_MODEL_ID:
+        return "", ("weaving a node seat and a stamp onto %s would pass the %d character ceiling a model_id is held to"
+                    % (b, MAX_MODEL_ID))
+    return seated + STAMP_TAG + mother_stamp, ""
+
+
 def stamp_verdict(model_id, mother_fingerprint, strict=True, nl=0, nexp=0, first_row=0, rows=0):
     """The whole decision as one answer, shaped like engine/src/split/src/l7_adopt.hpp's Decision."""
     claim = classify(model_id, mother_fingerprint)
