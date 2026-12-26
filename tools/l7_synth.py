@@ -120,10 +120,24 @@ def contract_text():
         "MUST NOT call any of: %s." % ", ".join(sorted(set(scaffold.FORBIDDEN_CALLS))),
         "MUST NOT touch a file, a socket, a subprocess, an environment variable or a dunder attribute.",
         "MUST NOT do work at import time: a module body is imports, defs, constants and guards only.",
+        "",
+        "A row name passed to read_handle.read MUST be one the donor can spell. When the donor hint",
+        "names its rows, fold every number in the name you want to `*` and it has to appear in",
+        "`artifact.name_skeletons` (that list is complete unless `name_skeletons_truncated` says",
+        "otherwise). A name the donor cannot spell raises in the dry run, before any row is written.",
+        "A name you ask for is a literal: substitute the number, never hand back a folded `*` name.",
         "quant_target_for MUST answer one of the type names the crystallizer itself answers: %s."
         % ", ".join(scaffold.QUANT_ANSWERS),
         "calibrate_router coefficients are expected inside the band (%.3g, %.3g); a coefficient outside it "
         "means the coordinate system is wrong, not the layer." % (band[0], band[1]),
+        "",
+        "",
+        "A bridge over a BUNDLE of several components MAY define one extra function, and only this one:",
+        '  stage_graph(mother_hint, bundle_hint) -> {"nodes": [{"id", "fingerprint", "deps",',
+        '      "max_tier": "L2", "execution_class": co_run | after_decode | stream_only, "why"}]}',
+        "  # the order the components of this bundle run in; deps name other node ids. The bundle reader",
+        "  # checks every id and fingerprint against the components it measured, and refuses a ceiling",
+        "  # above L2, so an invented component or tier costs a refusal rather than a wrong run.",
         "",
         "Answer with exactly one fenced python code block and nothing outside it.",
     ))
@@ -139,6 +153,15 @@ def prose_default():
         "gate, up and down. Read the numbers from there: do not assume a layout, an axis order or a name.",
         "- `vocab` says whether the two files share a tokenizer. A shared tokenizer is an opportunity to "
         "match rows by token; an unshared one means you match them by what the rows do, never by a name.",
+        "- When the donor hint is a bundle (`hint_kind` says so), `nodes` lists the components it carries:",
+        "  each with its own `fingerprint`, `cluster`, byte size, bank count and how many of its tensors are",
+        "  wider than one bank. Read the order from that census in `stage_graph`, and keep every answer",
+        "  honest about the numbers you were given: nothing there names a modality or an architecture.",
+        "- A donor that is not a shard-set carries an `artifact` block instead of a tokenizer: `framing`",
+        "  names the container it was read from, `name_skeletons` lists every way one of its rows can be",
+        "  spelled (numbers folded to `*`), and `dims` / `experts.signature_table` carry the shapes the",
+        "  same way a GGUF portrait does. The node may be one file of many components or several files",
+        "  read as one bundle; nothing in the bridge changes, and one tensor can be wider than a bank.",
         "- `unknown_axes` lists what the header reader could not place. Treat every entry there as a question "
         "the bridge must answer defensively, not as a shape to guess at.",
         "- The donor may have more or fewer blocks, a wider or narrower expert, a different attention shape and "

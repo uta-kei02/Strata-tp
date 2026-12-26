@@ -45,6 +45,17 @@ def tiny_hints():
     return d, mh, dh
 
 
+def _bridge_reading(hint, name):
+    """A bridge that reads exactly one donor tensor under `name`, three times (gate / up / down).
+
+    The name is the point: the harness must grade it against the rows this donor can spell, and the
+    rest of the file is the boring demo the harness ships.
+    """
+    return sc.DEMO_ADAPTER.replace(
+        '        name = "blk.%d.ffn_%s_exps.weight" % (layer, w)',
+        '        name = %r' % str(name))
+
+
 class QuantMirror(unittest.TestCase):
     def test_the_python_mirror_answers_q8_for_the_three_widest_types(self):
         self.assertEqual(sc.target_type_for("F32"), "Q8_0")
@@ -380,6 +391,95 @@ class CommandLine(unittest.TestCase):
                                   "--mother-fp", "sha256:" + "3" * 32,
                                   "--donor-fp", "sha256:" + "4" * 32]), 1)
 
+
+class RowNames(unittest.TestCase):
+    """A donor that names its rows makes the dry run refuse a row it does not carry.
+
+    An artifact node hint spells a few of its rows (`artifact.name_samples`, tools/l7_hints.py); a GGUF
+    portrait does not, so those bridges are graded exactly as they were.  The gap this closes is the one
+    the real machine pays for late: a bridge that invents a name sails through the sandbox and raises on
+    the donor it is finally pointed at.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir, cls.mother, cls.donor = tiny_hints()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    @staticmethod
+    def _naming(donor, samples):
+        """A copy of the donor hint that names rows, as an artifact node hint does."""
+        hint = json.loads(json.dumps(donor))
+        hint["artifact"] = dict(hint.get("artifact") or {})
+        hint["artifact"]["name_samples"] = list(samples)
+        return hint
+
+    def test_a_gguf_portrait_names_no_rows_so_its_bridges_are_graded_as_before(self):
+        self.assertNotIn("name_samples", (self.donor.get("artifact") or {}))
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, self.donor, timeout=120)
+        self.assertTrue(v["ok"], v["errors"])
+
+    def test_a_bridge_that_invents_a_row_is_refused_and_the_answer_names_the_real_ones(self):
+        # The bridge this harness ships asks for blk.N.ffn_{gate,up,down}_exps.weight.  A donor that
+        # names other rows must refuse it here, with the real names in the diagnosis, so a repair
+        # round can rewrite the name instead of the run finding out on the platter.
+        hint = self._naming(self.donor, ["alpha.blocks.0.weight", "alpha.blocks.1.weight"])
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, hint, timeout=120)
+        self.assertFalse(v["ok"], "a bridge that invented a row name passed the dry run again")
+        blob = json.dumps(v["errors"])
+        self.assertIn("expert_rows raised KeyError", blob)
+        self.assertIn("ffn_gate_exps.weight", blob)
+        self.assertIn("alpha.blocks.0.weight", blob)
+
+    def test_a_complete_name_index_refuses_only_what_the_donor_cannot_spell(self):
+        # A node hint names its whole folded name space. Any number is a real row; a different family
+        # is not; the wildcard a bridge copies out of the index is itself a spellable answer.
+        hint = self._naming(self.donor, [])
+        hint["artifact"]["name_skeletons"] = ["model.blocks.*.attn.q.weight", "model.norm.weight"]
+        hint["artifact"]["leaf_suffixes"] = ["blocks.*.attn.q.weight", "norm.weight"]
+        self.assertTrue(sc.run_sandboxed(_bridge_reading(hint, "model.blocks.7.attn.q.weight"),
+                                         self.mother, hint, timeout=120)["ok"])
+        refused = sc.run_sandboxed(_bridge_reading(hint, "blk.2.ffn_gate_exps.weight"),
+                                   self.mother, hint, timeout=120)
+        self.assertFalse(refused["ok"], "an invented row family passed the dry run again")
+        self.assertIn("model.blocks.*.attn.q.weight", json.dumps(refused["errors"]))
+
+    def test_a_truncated_index_falls_back_to_the_leaf_suffixes_it_did_name(self):
+        # Past the cap the skeleton list is a sketch, so it must not refuse a name whose leaf suffix the
+        # donor really carries -- the reader can still look that literal up.
+        hint = self._naming(self.donor, [])
+        hint["artifact"]["name_skeletons"] = ["model.blocks.*.attn.q.weight"]
+        hint["artifact"]["name_skeletons_truncated"] = True
+        hint["artifact"]["leaf_suffixes"] = ["blocks.attn.q.weight", "blocks.attn.v.weight"]
+        # This one is not in the (sketch) index at all: it is a row of a family the node does carry, so
+        # the suffix net has to let the reader look it up instead of refusing a real row.
+        self.assertTrue(sc.run_sandboxed(_bridge_reading(hint, "model.blocks.11.attn.v.weight"),
+                                         self.mother, hint, timeout=120)["ok"])
+        refused = sc.run_sandboxed(_bridge_reading(hint, "model.blocks.3.ffn_gate.weight"),
+                                   self.mother, hint, timeout=120)
+        self.assertFalse(refused["ok"], "a leaf suffix this node never carried slipped through")
+
+    def test_a_folded_name_is_refused_as_a_reference_and_not_a_row(self):
+        # The index folds numbers to `*`. A bridge that hands the folded form straight to the reader
+        # wrote a lookup key, not a row, and the platter would answer nothing -- so the sandbox stops it
+        # and tells the repair round to put the number back.
+        hint = self._naming(self.donor, [])
+        hint["artifact"]["name_skeletons"] = ["model.blocks.*.attn.q.weight"]
+        hint["artifact"]["leaf_suffixes"] = ["blocks.attn.q.weight"]
+        refused = sc.run_sandboxed(_bridge_reading(hint, "model.blocks.*.attn.q.weight"),
+                                   self.mother, hint, timeout=120)
+        self.assertFalse(refused["ok"], "a folded name reached the reader again")
+        self.assertIn("index, not a row", json.dumps(refused["errors"]))
+
+    def test_a_bridge_that_asks_a_name_the_hint_spells_is_allowed(self):
+        # The layer index may move; the name family may not.  Spelling the same family is enough.
+        hint = self._naming(self.donor, ["blk.5.ffn_gate_exps.weight", "blk.5.ffn_up_exps.weight",
+                                         "blk.5.ffn_down_exps.weight"])
+        v = sc.run_sandboxed(sc.DEMO_ADAPTER, self.mother, hint, timeout=120)
+        self.assertTrue(v["ok"], v["errors"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

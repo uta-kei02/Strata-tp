@@ -39,6 +39,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import l7_artifact as artifact
 import l7_hints as hints  # noqa: E402
 import l7_scaffold as scaffold  # noqa: E402
 
@@ -600,6 +601,25 @@ class DonorFile(object):
         return st.st_ino
 
 
+def open_donor(path, max_read_bytes=DEFAULT_MAX_READ_BYTES):
+    """The donor is a file before it is a framing: the magic decides, and nothing else is asked.
+
+    A GGUF shard opens the way it always did.  A tensor-index artifact opens through
+    tools/l7_artifact.py, which walks it in runs of at most one 128 MiB bank and drops each run out of
+    the page cache -- the same drain Step 6a and 6c keep, because one tensor is wider than one bank on
+    a real artifact (docs/step7...design.md 15.1).  A bridge reads either through the same handle and
+    is graded against the same numbers, so no capability needs its own reader.
+    """
+    sniffed = artifact.sniff(path)
+    if sniffed["container"] == artifact.CONTAINER_INDEX:
+        return artifact.ArtifactFile(path, max_read_bytes=max_read_bytes)
+    if sniffed["container"] != artifact.CONTAINER_GGUF:
+        raise SystemExit("%s: %s -- this run reads a GGUF shard or a tensor-index artifact, and this is "
+                         "neither (the framing was decided from 8 bytes, not from the file name)"
+                         % (os.path.basename(path), sniffed["why"] or "unknown framing"))
+    return DonorFile(path, max_read_bytes=max_read_bytes)
+
+
 class RowHandle(object):
     """What the bridge's `expert_rows` hook gets to read with.
 
@@ -635,9 +655,28 @@ class RowHandle(object):
         return outer, [v for i, v in enumerate(dims) if i != axis], axis
 
     def read(self, name, dims, type_name="F32"):
+        # Every refusal the row reader can hit -- a name the donor does not carry, an expert number it
+        # does not have, a row over the read budget, a NaN on the platter -- is a contract refusal that
+        # happens before staging.  Say so in one verdict line and write nothing; run/20261226-140441
+        # proved an OSError here reaches the runner as a traceback instead of an answer.
+        try:
+            return self._read_row(name, dims, type_name)
+        except (IOError, KeyError, ValueError) as exc:
+            raise SystemExit("the donor cannot answer the row %r this run asked for (%s): staging, banks "
+                             "and the ledger are untouched, and a bridge may only read rows the donor "
+                             "hint offers it" % (name, exc))
+
+    def _read_row(self, name, dims, type_name="F32"):
         self.reads += 1
-        tinfo = self.donor.tensor(name)
-        file_type = self.donor.type_of(name)
+        try:
+            tinfo = self.donor.tensor(name)
+            file_type = self.donor.type_of(name)
+        except (IOError, KeyError, ValueError) as exc:
+            # A bridge that invents a row name is a contract refusal, not a crash: it happens before
+            # staging, so the fail-closed answer is one line naming the row and how the donor spells.
+            raise SystemExit("the bridge asked for row %r and the donor cannot answer it (%s): name rows "
+                             "the way the donor hint spells them, and read_handle.read cannot invent one"
+                             % (name, exc))
         if str(type_name or "").upper() != file_type.upper():
             self.notes.append("%s: the bridge asked for %s and the file stores %s; the file wins"
                               % (name, type_name, file_type))
@@ -949,7 +988,7 @@ def distill(args, meta):
                  "experts": [experts[0], experts[-1]] if len(experts) > 1 else list(experts)})
 
     donor_leaf = os.path.abspath(args.donor_gguf)
-    file_donor = DonorFile(donor_leaf, max_read_bytes=args.max_read_bytes)
+    file_donor = open_donor(donor_leaf, max_read_bytes=args.max_read_bytes)
     src_inode = file_donor.inode
     meta["donor_file"] = {"path": donor_leaf, "inode": src_inode, "size": file_donor.source_size,
                           "mtime": file_donor.source_mtime, "tensors": file_donor.parsed["n_tensors"]}

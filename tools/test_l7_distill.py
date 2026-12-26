@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import l7_distill as ld  # noqa: E402
 import l7_hints as lh  # noqa: E402
 import l7_scaffold as sc  # noqa: E402
+import test_l7_artifact as ta  # noqa: E402
 import test_l7_hints as th  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -358,6 +359,79 @@ class Crystallization(unittest.TestCase):
         after = os.stat(self.donor_gguf)
         self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns),
                          "the refusal touched the donor original")
+
+    def test_a_row_name_the_donor_cannot_answer_refuses_before_a_byte_lands(self):
+        # The dry run refuses an invented row name (tools/l7_scaffold.py grades the name space the donor
+        # hint spells).  The reader refuses it too, and it has to refuse as a contract line with nothing
+        # written -- run/20261226-140441 showed a bridge that reached the platter with a name the
+        # sandbox never graded, and an OSError there is a traceback, not a verdict.
+        invented = sc.DEMO_ADAPTER.replace(
+            '        name = "blk.%d.ffn_%s_exps.weight" % (layer, w)',
+            '        name = "attn.q.weight"')
+        self.assertNotEqual(invented, sc.DEMO_ADAPTER, "the fixture no longer matches the standing bridge")
+        self.refuse_and_leave_nothing(invented, "cannot answer it", "name rows")
+
+    def test_an_expert_number_past_the_mothers_row_space_refuses_before_a_byte_lands(self):
+        # Asking for a row the mother does not have is the same class of contract refusal as asking for
+        # a donor row the donor does not have (see the artifact case below): one verdict line, and
+        # staging, banks and the ledger never created.
+        meta = os.path.join(self.tmp, "meta.json")
+        code = self.call(["--layer", "0", "--experts", "8-9", "--meta-out", meta], env=self.env())
+        self.assertNotEqual(code, 0)
+        with open(meta, encoding="utf-8") as fh:
+            got = json.load(fh)
+        self.assertFalse(got["ok"])
+        self.assertIn("experts per block", " ".join(str(e) for e in (got.get("errors") or [])))
+        self.assertEqual([n for n in os.listdir(self.assets) if not n.startswith(".")], [],
+                         "a refused expert range left a file in the asset directory")
+
+    def named_bridge(self):
+        """The generic demo, pointed at whatever names the donor hint actually spells."""
+        return sc.DEMO_ADAPTER.replace(
+            'def expert_rows(donor_hint, layer, read_handle):',
+            'def _spell(donor_hint, layer, index):\n'
+            '    folded = sorted(((donor_hint.get("artifact") or {}).get("name_skeletons") or [""])[0:1])[0]\n'
+            '    return folded.replace("*", str(int(layer))) if folded else ""\n'
+            '\n'
+            'def expert_rows(donor_hint, layer, read_handle):', 1).replace(
+            '        name = "blk.%d.ffn_%s_exps.weight" % (layer, w)',
+            '        name = _spell(donor_hint, layer, 0) or "blk.%d.ffn_%s_exps.weight" % (layer, w)')
+
+    def test_a_tensor_index_donor_distills_and_a_slice_it_lacks_refuses_cleanly(self):
+        # A Step 7c donor: one component of a container index, one expert per tensor, F16 rows.
+        # The same tool, the same handle, the same bridge -- and an expert number the component does not
+        # carry has to refuse as a contract line, not as the OSError run/20261226-140441 printed.
+        art = os.path.join(self.tmp, "organ.safetensors")
+        ta.write_index(art, [("blocks.0.attn.q.weight", "F16", [6, 4], [float(i) for i in range(24)]),
+                             ("blocks.0.attn.v.weight", "F16", [6, 4], [float(i) for i in range(24)])])
+        doc = lh.bundle_hint([art], role="donor")
+        node_hint = os.path.join(self.tmp, "hint_node.json")
+        with open(node_hint, "w", encoding="utf-8") as fh:
+            json.dump(doc["nodes"][0]["hint"], fh, sort_keys=True)
+        mother_hint = os.path.join(self.tmp, "hint_mother.json")
+        with open(mother_hint, "w", encoding="utf-8") as fh:
+            json.dump(lh.hint_for(self.mother_gguf, "mother")[1]
+                      if isinstance(lh.hint_for(self.mother_gguf, "mother"), tuple)
+                      else lh.hint_for(self.mother_gguf, "mother"), fh, sort_keys=True)
+        bridge = os.path.join(self.tmp, "bridge_named.py")
+        with open(bridge, "w", encoding="utf-8") as fh:
+            fh.write(self.named_bridge())
+        base = ["--hint-mother", mother_hint, "--hint-donor", node_hint, "--donor-gguf", art,
+                "--out-dir", self.assets, "--layer", "0", "--adapter", bridge]
+        code = self.call(base + ["--experts", "0", "--dry-run"], env=self.env())
+        self.assertEqual(code, 0, "a container donor the same tool can read did not distill")
+        self.assertEqual([n for n in os.listdir(self.assets) if not n.startswith(".")], [])
+        meta = os.path.join(self.tmp, "meta2.json")
+        code = self.call(base + ["--experts", "1", "--meta-out", meta], env=self.env())
+        self.assertNotEqual(code, 0)
+        with open(meta, encoding="utf-8") as fh:
+            got = json.load(fh)
+        self.assertFalse(got["ok"])
+        text = " ".join(str(e) for e in (got.get("errors") or []))
+        self.assertIn("cannot answer", text)
+        self.assertIn("carries 1 experts", text)
+        self.assertEqual([n for n in os.listdir(self.assets) if not n.startswith(".")], [],
+                         "a refused container read left a file in the asset directory")
 
     def test_the_bridge_is_loaded_outside_the_asset_directory(self):
         self.call(["--layer", "0", "--experts", "0", "--dry-run"], env=self.env())

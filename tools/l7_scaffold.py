@@ -109,7 +109,10 @@ REQUIRED_HOOKS = {
     "quant_target_for": 2,   # (layer_hint, source_type_name)            -> a ggml type name
     "calibrate_router": 3,   # (mother_hint, donor_hint, logits_sample)  -> one or more scalars
 }
-OPTIONAL_HOOKS = ("describe_pair", "prune_layers")
+#: Hooks the harness will call when a bridge defines them, and ignore when it does not.  ``stage_graph``
+#: is answered for a bundle of several components: the reader (tools/l7_bundle.py:validate_graph) grades
+#: it against the components the bundle really carries, so a wrong order is a refusal there.
+OPTIONAL_HOOKS = ("describe_pair", "prune_layers", "stage_graph")
 
 #: The router band a coefficient may sit in before it means "this coordinate system is
 #: wrong" rather than "this layer is a little off" (design 8.2).
@@ -378,13 +381,68 @@ def scalar(x):
 class SynthHandle(object):
     # The bridge reads donor rows through this; it never opens a file, and nothing here
     # touches a platter. Sizes come from the donor hint, bytes from a formula.
-    def __init__(self, spec, layer):
+    #
+    # A hint that names its rows names them back. An artifact node hint carries the whole folded name
+    # space (`artifact.name_skeletons`, measured from the header index: blocks.7.attn.q.weight folds to
+    # blocks.*.attn.q.weight), and a handle that answered every name let a bridge invent one, pass the
+    # sandbox and then raise on the donor it was finally pointed at. A GGUF portrait names no rows, so
+    # those bridges are graded exactly as they always were -- and stay cached under the same key.
+    def __init__(self, spec, layer, donor_hint=None):
         self.spec = spec
         self.layer = layer
         self.reads = 0
+        art = ((donor_hint or {}).get("artifact") or {})
+        self.samples = sorted(set(str(x) for x in (art.get("name_samples") or [])))
+        self.skeletons = set(str(x) for x in (art.get("name_skeletons") or []))
+        self.suffixes = set(str(x) for x in (art.get("leaf_suffixes") or []))
+        self.truncated = bool(art.get("name_skeletons_truncated"))
+        self.unknown_names = []
+
+    @staticmethod
+    def _skeleton(name):
+        out = []
+        for part in str(name).split("."):
+            folded = "*" if part.isdigit() else part
+            if folded == "*" and out and out[-1] == "*":
+                continue
+            out.append(folded)
+        return ".".join(out)
+
+    def _names_the_donor_carries(self, name):
+        if not (self.skeletons or self.suffixes or self.samples):
+            return True
+        if "*" in str(name):
+            # The index folds numbers to `*`; the reader looks a literal name up. A bridge that hands
+            # back the folded form wrote a reference instead of a row, and would fail on the platter.
+            return False
+        want = self._skeleton(name)
+        if want in self.skeletons:
+            return True           # a row this donor can spell, whatever number it carries
+        if not self.truncated and self.skeletons:
+            return False          # the index is complete: a name outside it cannot exist
+        # Past the cap the index is a sketch, so refuse only what is clearly another family.  A leaf
+        # suffix carries no numbers at all (tools/l7_hints.py:leaf_suffix_of), so the folded name has to
+        # be number-free too before the two can be compared.
+        bare = ".".join(p for p in want.split(".") if p != "*")
+        if self.suffixes and any(bare == suffix or bare.endswith("." + suffix)
+                                 for suffix in self.suffixes):
+            return True
+        if self.samples:
+            leaf = ".".join(p for p in want.split(".") if p != "*")
+            for known in self.samples:
+                if leaf and leaf == ".".join(p for p in self._skeleton(known).split(".") if p != "*"):
+                    return True
+        return False
 
     def read(self, name, dims, type_name="F32"):
         self.reads += 1
+        if not self._names_the_donor_carries(name):
+            self.unknown_names.append(str(name))
+            spellbook = sorted(self.skeletons) or self.samples
+            how = ("a folded name is the index, not a row: put the block number back"
+                   if "*" in str(name) else "numbers fold, the rest has to match")
+            raise KeyError("%s is not a row this donor can spell (%s). "
+                           "It names rows like: %s" % (name, how, ", ".join(spellbook[:6])))
         n = 1
         for d in dims:
             n *= int(d)
@@ -506,7 +564,7 @@ def main(argv):
         return fail(errors + ["residual_maps raised %s: %s" % (exc.__class__.__name__, exc)], checks)
     book("residual_maps", maps is not None, "returned %s" % type(maps).__name__)
 
-    handle = SynthHandle(spec, layer)
+    handle = SynthHandle(spec, layer, d_hint)
     try:
         rows = mod.expert_rows(d_hint, layer, handle)
     except Exception as exc:
