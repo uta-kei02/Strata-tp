@@ -29,8 +29,8 @@
 ## この fork（Strata-tp）の本家との違い
 
 このツリーは [本家 Strata](https://github.com/Niko1221/Strata) への **マルチ GPU / 異種 GPU 対応の汎用テンソル並列
-拡張** です。特定マシン前提は外してあり、`git clone` のあと `./scripts/tp/install.sh` を 1 本走らせるだけで、その
-箱の GPU・CUDA・メモリ容量・memlock 上限からビルド対象と編集可能な `strata-tp.conf` を決めます。追加した挙動はすべて
+拡張** です。特定マシン前提は外してあり、`git clone` のあと `./scripts/tp/install.sh` を 1 回実行するだけで、その
+マシンの GPU・CUDA・メモリ容量・memlock 上限からビルド対象と編集可能な `strata-tp.conf` を決めます。追加した挙動はすべて
 既定 off のスイッチの後ろに置いたので、通常の利用では本家と同じ動作のままです。engine 側の差分・インストーラ・検証
 スクリプト・この記載は 1 行残らず AI が書いています（人が担当したのはコマンド実行と実測値の回収のみ）。
 
@@ -41,15 +41,15 @@
 
 ```bash
 git clone https://github.com/uta-kei02/Strata-tp.git && cd Strata-tp
-./scripts/tp/install.sh     # 箱を診断 -> strata-tp.conf を生成 -> engine をビルド -> venv を作る
+./scripts/tp/install.sh     # マシンを診断 -> strata-tp.conf を生成 -> engine をビルド -> venv を作る
 nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパスへ
 ./scripts/tp/run.sh         # 事前検査 -> プロセス群に上限を課す -> サーバー起動
 ```
 
-`install.sh` は書き込む前に、その箱が本当に答えるべき 2 つの質問に答えます。どの GPU にどの仕事をさせるか、そして
-この箱が払える上限がいくらかです。`--mode auto|tp|tp+booster|l1+booster|single` で役割を名指しできます（端末で
-動かすと実測の推奨が Enter に来る番号選択になります）。`--check` はディスクに触れず両方に答え、`--model <dir>` は
-分割 GGUF の一式をその場で解決し、`./scripts/tp/run.sh --print-systemd` は起動時に立ち上げたい箱の unit ファイルを
+`install.sh` は書き込む前に、そのマシンが答えるべき 2 つの質問に対する答えを出します。どの GPU にどの仕事をさせるか、そして
+このマシンが確保できる上限がいくらかです。`--mode auto|tp|tp+booster|l1+booster|single` で役割を指定できます（端末で
+動かすと実測の推奨が Enter に来る番号選択になります）。`--check` はディスクに触れず両方の答えを返し、`--model <dir>` は
+分割 GGUF の一式をその場で解決し、`./scripts/tp/run.sh --print-systemd` は起動時に常駐させたい環境の unit ファイルを
 表示します（登録はしません）。
 
 **本家との主な違い**
@@ -62,29 +62,29 @@ nano strata-tp.conf         # MODEL / MTP / TOKENIZER / PACK を自分のパス�
   最小化**する。太いカードを x4 の slot に差せば手に入る幅は x4 だから）と VRAM の理論メモリ帯域
   （`cuDeviceGetAttribute` の memory clock / bus width。GPU メモリを 1 B も確保しない）で役割を決めます。
   Decode 集団は **グループ合計メモリ帯域**が最大のグループ（VRAM は同点のときだけ効き、NVLink が実在すればボーナス）。
-  Decode は token ごとに重みを読み切るためです。だから同一 family の 2 枚組は単体の速い 1 枚より上で、1 枚が全部を
+  Decode は token ごとに重みを読み切るためです。そのため同一ファミリーの 2 枚組は、高速な 1 枚構成より優れており、1 枚が全部を
   担う mode では速くても極端に小さいカードが大容量へ譲ります。Prefill は booster 側の link が decode プールより
   太いときだけ渡されます（細いか同じだと `L2_PF` は自動的に 2 = resident-only になり、booster は Host から重みを
-  受け取らず自前 arena の常駐分だけを演算する身になります。理由も印字されます）。
+  受け取らず、自前 arena の常駐分だけを演算します。理由も印字されます）。
 - **異種 2 枚 = 1 枚で単独 decode ＋ ブースター（`strata-split-1`）** - `STRATA_SPLIT_CARDS=1` がビルドできるため、
-  メモリ帯域の速い 1 枚がリングなし（collective ライブラリ不要＝`libnccl.so` の無い箱でも起動）でモデルを
-  丸ごと担い、余力の 1 枚が expert 枠を持ちます（link が太いときだけ Prefill もそこへ流れ、細いか同じなら
+  メモリ帯域の高速な 1 枚がリングなし（collective ライブラリ不要＝`libnccl.so` が無い環境でも起動）でモデルを
+  丸ごと担い、余力の 1 枚がエキスパート枠を持ちます（link が太いときだけ Prefill もそこへ流れ、細いか同じなら
   `L2_PF = 2` で常駐分だけを演算します）。2 枚で異種のときの既定が `l1+booster` で、既存の L2 系スイッチは
   `L2_DIRECT_LOAD` を含めてそのまま使えます。
-- **余力の 1 枚を L2 = エキスパート専用枠として追加する階層化** - 同種 2 枚で TP を組んだとき、別世代の 1 枚を expert
+- **余力の 1 枚を L2 = エキスパート専用枠として追加する階層化** - 同種 2 枚で TP を組んだとき、別世代の 1 枚をエキスパート
   専用に切り、Prefill の加算項はそちらの命令幅（`sm_120 HMMA.16816`）で、Decode の arena 分はそこで演算します。参考環境（改造 RTX 2080 Ti 22GB `sm_75` x2 +
   RTX 5070 `sm_120`）の実測で 10K 級 cold **1,418〜1,445 tok/s**、`tier compute` 約 1,912 → 279 ms、短文の Prefill
   pass は常駐分だけを tier へ渡して **5 tok fixed 509 ms → 300 ms**。
-- **Host pinned RAM の二重保持を返す（`FNX_L2_DROP_HOST=1|2`）** - tier に載せた expert の RAM 側原本を、1 層ずつ
+- **Host pinned RAM の二重保持を返す（`FNX_L2_DROP_HOST=1|2`）** - tier に載せたエキスパートの RAM 側原本を、1 層ずつ
   「生存者だけの pinned 確保 → 表の張り直し → 旧 block free」で返します（**5.14〜5.26 GiB 返却**、本番サーバーでは
   `shared` 25 → 20 GiB・`available` 10 → 20 GiB）。ストリーム下限に足りない端数 pass も、返した原本を読みに行く
-  代わりに tier へ回落します。これで 64 GB RAM の中に `MLOCK_MAX_GIB=10` が収まります。
-- **expert 交換を 2 本同時進行にする（`FNX_L2_2Q`・Phase 10）** - 次の交換を round の空き窓に仕込むので、card 間交換の
+  代わりに tier 側へフォールバックします。これで 64 GB RAM の中に `MLOCK_MAX_GIB=10` が収まります。
+- **エキスパート入れ替えを 2 本同時進行にする（`FNX_L2_2Q`・Phase 10）** - 次の交換を 1 ラウンドの空き時間に仕込むので、card 間交換の
   待ちが半減（`wait_l3` 1.96〜2.90 ms → 0.85〜1.31 ms）し、commit は `commit_us = 0.28 ms`・`bad = 0` です。
 - **言語が変わっても追従する Draft 語彙（`FNX_DYN_DRAFT`・Phase 11）** - draft head の行を、会話が言語を切り替えた
   ときに **GPU の中で in-place に** 差し替えます（CUDA Graph の再キャプチャ 0 回・`gather_us = 0.43 ms`・全件
   `verify=ok`）。語彙分類は server.py が読み済みの tokenizer から作るため、GGUF / safetensors / Strata pack のどれでも
-  使えます。参考環境の combined 実測は **6 本平均 84.11 tok/s（最速 89.5）**。
+  使えます。参考環境の combined 実測は **6 回平均 84.11 tok/s（最速 89.5）**。
 - **既定は何も動きません** - 追加したスイッチは既定 off（その機能が無い構成では export 自体しない）で、設定が要求しない
   限り本家挙動・1 枚構成の数値のままです。`strata-tp.conf` を消すだけで完全に戻せます。
 

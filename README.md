@@ -1,6 +1,8 @@
 # Strata-TP
 
-**Transformer Parallel & Read-Write (RW) - a local AI engine that keeps rewriting its own interface while it answers.**
+**Transformer Parallel & Read-Write (RW) - a local Read-Write AI runtime: five tiers of memory under one
+128 MiB bank discipline, a weight catalogue that keeps moving while the model is answering, and a model
+it has never met absorbed by a bridge the mother writes for itself.**
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
@@ -15,52 +17,94 @@
 <p align="center"><sub>Every added behaviour sits behind a switch that is <b>off</b> by default, so a run nothing asks<br>
 for is the run the engine has always made. Deleting <code>strata-tp.conf</code> is a complete uninstall.</sub></p>
 
-Strata-TP began life as a **tensor-parallel extension for heterogeneous GPUs** - put two or more
-cards of different generations to work on one model. It has since grown into something the phrase
-"multi-GPU" no longer describes: an **asymmetric three-tier runtime (L1 / L2 / L3)** whose spare card
-is no longer a passive cache but a **writable workspace**, plus a **live Read-Write distillation
-loop (`xmoe_rw`, bundled in this repository)** that grows a new expert *beside* the token stream and
-eventually draws pictures with it and no teacher at all.
+Strata-TP began life as a **tensor-parallel extension for heterogeneous GPUs** - two or more cards of
+different generations working on one model. It has grown well past that phrase, and past "offloader":
+
+- **five tiers, one contract** - L1 resident in VRAM, L2 the dynamic expert tier on a spare card, L3 Host
+  RAM, L4 the NVMe warehouse of `.bank128` banks each carrying a CRC-64/XZ check value, L5 the archive
+  platter. Every hand between them moves in **128 MiB virtual banks**, and the hot roles are placed from
+  **measured wiring**, never from a model name.
+- **a catalogue that moves under a running engine** - `POST /v1/l4/catalog/reload` puts a new generation
+  of the 24,576-row seat table in place in **4 ms**, carrying the L4 leases that are already open, with
+  the generated answer unchanged byte for byte.
+- **any external capability, naturalised** (Step 7) - the running mother reads another container's
+  **header only**, writes the distillation bridge herself, has it linted and then run in a **separate
+  process inside a cgroup**, and lets the crystals it produces be adopted through that same reload door -
+  **0 lines of model-specific C++**, whether the body is one GGUF, one `.safetensors`, or a bundle
+  spread over N files.
+- **live Read-Write distillation** - `xmoe_rw`, bundled in this repository, grows a new expert *beside*
+  the token stream and eventually draws pictures with it and no teacher at all.
 
 The anchor weights stay read-only and protected. **What evolves is the interface between the anchor
 and everything else** - and it evolves while the model is serving.
 
+## At a glance - measured on this box
+
+Reference box: modded RTX 2080 Ti 22 GB x2 (`sm_75`, Gen3 x4, NVLinked) + RTX 5070 12 GB (`sm_120`),
+TP on the 2080 Ti pair and the L2 arena on the 5070, 64 GB of Host RAM (`/proc/meminfo` answers
+`MemTotal = 61.52 GiB`). Everything below was measured here; a different box gives different numbers.
+
+| What | Measured |
+|---|---|
+| Decode, generation only, mean of 6 runs | **84.11 tok/s** (best 89.5) |
+| Prefill, 10K-class cold | **1,432.3 tok/s** |
+| Boot with every expert seat empty (`FNX_ZERO_BOOT=1`) | **27.5 s**, plus **5.14 - 5.26 GiB** of Host pinned copies handed back per run |
+| 2Q expert swap | `commit_us = 0.28 ms`, `bad = 0` |
+| Catalogue re-read while the engine serves | **4 ms** - `gen 1 -> 2`, `ledgers 1 -> 4`, `assets 12 -> 18`, `516 of 24,576` rows answered from banks, `carried 9`, `refused_ledgers 0` |
+| A container the engine has no code for | **0 lines of model-specific C++**: four specimens - two LLMs with different vocabularies and expert geometry, one all-in-one `.safetensors`, one bundle of 4 and 9 files - each on a bridge the mother wrote and a cgroup verified, all at `scaffold_version 1.1.3.1` |
+| The same component inside two bundles | **9 nodes / 12,245,547,256 bytes** reused with **0 re-syntheses and 0 re-distillations**; a second call on a known node answers with `ask_calls 0` in **0.004 s** |
+| What the naturalised body may touch | `max_tier = L2` held across **42** real `L2DEMOTE` / `L2PROMOTE` handshakes, with **0 writes to an L1 forced ledger** |
+| One tensor larger than a bank | `263,192,576 B` read as **2 units**, interrupted after unit 1 and resumed from `resumed_from 1`; a container nobody speaks is refused after **8 bytes** |
+| Stability | Xid / segfault / OOM **0 / 0 / 0**; the real-machine gates of Steps 5a through 7c all closed with **`FAIL 0`**; the shipped binary gained **0 translation units** and `cuobjdump --dump-resource-usage -arch sm_75` still shows **0 diff lines** |
+| Posture | every added behaviour is **off** by default; `install.sh --check` diagnoses the box before a byte is written |
+
 ```mermaid
 flowchart LR
   TOK["Token stream<br/>decode + prefill"] --> L1
-  subgraph L1["L1 - dense core, attention, router<br/>old-generation high-capacity link (NVLink)"]
-    DENSE["Dense weights, tensor parallel"]
+  subgraph L1["L1 - VRAM resident: dense weights, attention, router<br/>tensor parallel over a high-capacity link (NVLink)"]
+    DENSE["Dense weights + attention"]
   end
-  subgraph L2["L2 - expert tier on a newer PCIe card"]
-    EXP["Resident expert slots<br/>2Q swap, point-scored refill"]
+  subgraph L2["L2 - expert tier on a card of a different generation"]
+    EXP["Expert arena: 2Q swap 0.28 ms<br/>lends its room 128 MiB at a time"]
     RWG["RW workspace<br/>grown by xmoe_rw"]
   end
-  subgraph L3["L3 - Host RAM + NVMe warehouse"]
-    PIN["Pinned rows<br/>(handed back after load)"]
-    DISK["Original files, demand-loaded"]
+  subgraph L3["L3 - Host RAM"]
+    PIN["Fixed-seat pool, read straight off the SSD<br/>pinned copies handed back after load"]
+  end
+  subgraph L4["L4 - NVMe warehouse"]
+    BANK[".bank128 + .idx<br/>CRC-64/XZ on every bank"]
+  end
+  subgraph L5["L5 - archive platter"]
+    PLAT["Cold rows; a hot route is refused here"]
   end
   DENSE -- route --> EXP
-  EXP <-. "2Q: commit_us 0.28 ms, bad = 0" .-> PIN
-  PIN --> DISK
+  EXP <-. "L2DEMOTE / L2PROMOTE, ok or stream_only" .-> PIN
+  PIN --> BANK
+  BANK <-. "firing-driven staging (L5 to L4)" .-> PLAT
   TOK -. "tap: h_pre / h_post" .-> RWG
-  RWG <-. "L2 demote / promote mode=empty" .-> EXP
+  RWG <-. "promote(mode=empty)" .-> EXP
+  CAT["tier_catalog - where all 24,576 rows sleep"] -. "read once at boot" .-> BANK
+  CAT == "POST /v1/l4/catalog/reload - 4 ms, leases carried, no restart" ==> EXP
+  NEW["an unknown model or container<br/>header-only hints -> a bridge the mother writes<br/>cgroup-verified -> .bank128 crystals"] -. "Step 7: adopted by that same door" .-> CAT
 ```
 
-## Why Strata-TP, and not another three-tier offloader
+## Why Strata-TP, and not another tiered offloader
 
 A read-only three-tier engine (GPU / RAM / SSD) answers one question: *how do I fit a model that is
-bigger than my cards*. Strata-TP answers that one and two more.
+bigger than my cards*. Strata-TP answers that one and three more, and answers them while serving.
 
 | | Read-only tiered offload | **Strata-TP** |
 |---|---|---|
-| Where weights live | mirrored down a hierarchy, immutable | **L1 / L2 / L3 with different jobs**, plus one tier whose bytes are writable |
-| What the spare card does | waits, or serves cold experts | serves experts **and** lends its arena, per millisecond, to distillation |
-| Learning after install | none; the model is fixed | **distils new experts while the answer is still being decoded** |
-| Who draws the picture | a separate, frozen text-to-image stack | the grown expert itself, at `teacher_blend = 0.0` |
+| Where weights live | three tiers, mirrored down, immutable | **five tiers (L1 - L5) under one 128 MiB bank contract**: every bank carries a CRC-64/XZ check value and an `.idx` naming its payload, and a mismatch falls back to the original file instead of degrading |
+| What the cards are | one kind of card, assumed interchangeable | **different generations, placed by measurement**: each card's PCIe ceiling and VRAM bandwidth feed a five-axis role solver, so a spare card of another architecture becomes an expert tier instead of a second copy |
+| Adding a model nobody wrote code for | a dedicated implementation, a rebuild, a restart | **the mother reads the header, writes the bridge, a cgroup verifies it, and a 4 ms reload adopts the crystals**; a component already naturalised in another bundle is reused, not re-synthesised |
+| The model after install | fixed at release | **`xmoe_rw` distils a new expert while the answer is still being decoded**, an idle window re-quantises rows into `.bank128` crystals, and the grown expert then draws the picture itself at `teacher_blend = 0.0` |
+| Installing it safely | trust the release notes | `install.sh --check` prints which card does which job and what the box can afford before anything is written; every added behaviour is off by default, and deleting `strata-tp.conf` is a complete uninstall |
 
-### 1. Heterogeneous Transformer Parallel (L1 / L2 / L3)
+### 1. Heterogeneous Transformer Parallel - the L1 / L2 / L3 roles
 
-The tiers are not three copies of the same thing; each does what its hardware is actually good at.
+The tiers are not copies of the same thing; each does what its hardware is actually good at. These three
+hot roles came first; the L4 warehouse and the L5 platter that grew around them are in section 5.
 
 - **L1** - dense weights, attention and the router, tensor-parallel across a group of like cards on
   an older but **high-capacity** link (direct NVLink exchange, RCCL, or a `futex park` CPU hybrid that
@@ -68,7 +112,8 @@ The tiers are not three copies of the same thing; each does what its hardware is
 - **L2** - a spare card of a **different generation** cut off for experts only: the decode arena, a
   Prefill addend stream that uses that card's own instruction width (`sm_120` runs `HMMA.16816.F32`),
   a **2Q** second swap queue, and the **learning workbench** below.
-- **L3** - Host RAM plus the NVMe warehouse. Since `FNX_L2_DROP_HOST` the page-locked Host copies of
+- **L3** - Host RAM; the NVMe warehouse and the archive platter that grew out of it are L4 and L5, in
+  section 5. Since `FNX_L2_DROP_HOST` the page-locked Host copies of
   the experts already resident in the tier are **handed back after load**, one layer at a time, so
   peak RAM stays flat and a 10 GiB-class model fits inside 64 GB.
 
@@ -137,20 +182,107 @@ route (decode, or a prefill batch) reach for a platter.
   no `stat`, no print line), no new pinned block, no new mlock, no new CUDA stream or event, CUDA Graph
   untouched, and `/v1/l2/status` keeps the key set it always had until a bank is actually named.
 
-## One repository, four layers
+### 5. Five tiers, and a catalogue re-read while the answer is still coming
+
+The ladder grew from three tiers to five, and the table that says where every row sleeps stopped being a
+boot-time fact.
+
+- **L1** dense weights, attention and the router stay resident. **L2** is the expert arena on the spare card,
+  lent out and reclaimed in 128 MiB banks (`POST /v1/l2/demote` / `POST /v1/l2/promote`). **L3** is Host RAM
+  plus a fixed-seat pool that copies a 128 MiB run straight off the SSD and drops the seat it pushed out with
+  zero writeback (`FNX_L6_DIRECT`, `FNX_L6_DIRECT_L3_MIB`, `FNX_L6_CUT`). **L4** is the NVMe warehouse of
+  `.bank128` banks carrying a CRC-64/XZ check value and an `.idx` that names the payload. **L5** is the
+  archive platter - and a hot route is still refused there.
+- **The seat table moves under a running engine** (`FNX_L4_CATALOG_RELOAD`): `POST /v1/l4/catalog/reload`
+  swaps a new generation of it between the quiet windows **carrying the L4 leases that are already open** -
+  measured as `gen 1 -> 2`, `ledgers 1 -> 4`, `assets 12 -> 18`, `516 of 24,576` rows answered from banks,
+  `carried 9`, `refused_ledgers 0`, in **4 ms**, with the generated answer unchanged byte for byte
+  (`logs/tmp/gatec_step1/run/20261226-220811`).
+- **Cold rows climb on their own** (`FNX_L5_STAGE`, with its quota / floor / rate / gate children): what fired
+  queues a 128 MiB `.bank128` cut-up from the platter up to the warehouse, under a quota and an LRU evacuation,
+  and the reload above is what turns that arrival into a fast tier.
+- **Idle time is spent quantising** (`FNX_L6_IDLE_QUANT`, `FNX_L6_QUANT_CHUNK_MIB`, `FNX_L6_QUANT_TARGET`):
+  the idle window re-quantises rows and crystallises them as `.bank128` assets, then hands the manifest to the
+  same reload door instead of waiting for a restart.
+
+None of it is theory: Step 5a / 5b / 5c closed their real-machine gates with `FAIL 0`
+(`run/20261224-085704`, `run/20261224-130203`, `run/20261224-211049`), and Step 6a / 6b / 6c did the same
+(`PASS 45 / WARN 0 / FAIL 0`, `PASS 47 / WARN 1 / FAIL 0`, `PASS 57 / WARN 1 / FAIL 0`).
+
+### 6. Any external capability, naturalised by a bridge the mother writes itself
+
+Step 7 is where "offloader" stops describing this engine: a model it has never met - a second LLM, or a weight
+container it has no dedicated code for at all - is distilled into banks the ladder above already understands,
+**with no model-specific C++ and no new kernel**.
+
+- **Header-only portraits.** [`tools/l7_hints.py`](tools/l7_hints.py) reads a GGUF KV block, or a
+  `.safetensors` tensor index, and stops: **0 tensor payload bytes**, plus a deterministic fingerprint over the
+  size and the header's index bytes. A container it does not speak is refused after **8 bytes**, before a
+  pickle or a large read can happen, and any axis outside the closed known-axis dictionary ships in
+  `unknown_axes` - an architecture nobody has met stays a prompt problem instead of a code change.
+- **A bundle, not a file.** An outside capability arrives as **1..N files** - one all-in-one checkpoint, or a
+  set spread over several, GGUF and `.safetensors` mixed - described in one schema. Each cluster of names
+  inside it becomes a **node** with a fingerprint of its own, so two different bundles carrying the same
+  component land on the same node: measured on this box, a 4-file bundle (9 nodes) and a 9-file bundle
+  (22 nodes) shared **9 nodes / 12,245,547,256 bytes**, and the second bundle re-synthesised **0** times and
+  re-distilled **0** times.
+- **The mother writes the bridge.** [`tools/l7_synth.py`](tools/l7_synth.py) puts the two portraits and the
+  fixed harness contract (eight hooks, a closed import set, the type names the engine can seat) into one prompt
+  and asks the running mother - the same engine, a stage of it, over `/v1/chat/completions`; the production
+  port only if you opt in - for the adapter Python. The answer has to clear an AST lint
+  ([`tools/l7_scaffold.py`](tools/l7_scaffold.py): allowed imports, forbidden attributes, nothing executed at
+  import time) and then a **separate process inside a cgroup** - 2 GiB, 90 s - that runs an 18-check dry run on
+  tiny tensors. A failure is fed back as the concrete violation, **at most three rounds**, after which the pair
+  is refused and nothing is written anywhere. The shelf is keyed by `(mother fingerprint, node fingerprint,
+  scaffold version)`, so rewording the teaching prose costs no inference: a second call measures
+  **`ask_calls 0`** in 0.004 s.
+- **A stamped crystal, adopted while the engine serves.** [`tools/l7_distill.py`](tools/l7_distill.py) folds
+  the donor into the mother's own expert geometry, re-quantises, and lands `.bank128` plus `.idx` atomically.
+  Its `model_id` carries the mother's digest (`@mf<16 hex>`, `engine/src/split/src/l7_adopt.hpp:66`) **and** the
+  node's own seat (`<base>-<node 16 hex>@mf<mother 16 hex>`, `tools/l7_distill.py:1190`), which is what lets
+  **four catalogues load in one reload with `refused_ledgers 0`**; a bank stamped for a different mother is
+  refused fail-closed.
+- **Held to the same 128 MiB discipline.** [`tools/l7_bundle.py`](tools/l7_bundle.py) resolves a bundle's
+  dependencies into a DAG and takes one of three branches - everything naturalised, upstream naturalised, or a
+  cold start (`tools/l7_bundle.py:75`). `max_tier` is **L2**, so a naturalised organ never writes an L1 forced
+  ledger (measured across **42** real demote / promote handshakes: **L1 forced writes 0**); a node bigger than
+  the room the ladder can lend streams in 128 MiB runs with the page cache dropped straight after each, a single
+  tensor over that size sliced inside itself (**263,192,576 B read as two units**, interrupted and resumed from
+  unit 1), and a pass below 90 % progress checkpoints and picks the work up in the next quiet window.
+
+Three sub-steps, each behind its own runner mode, each put through the real-machine gate on this box:
+
+| Step | Gate C run | Verdict | Engine diff |
+|---|---|---|---|
+| 7a - the contract, the sandbox, the receiving door | `run/20261225-230800` | **PASS 51 / WARN 0 / FAIL 0** | `l7_adopt.hpp` (470 lines) plus a host-only desk tool and 12 tests, wired at `engine/src/split/CMakeLists.txt:241` and `:266`; **0 translation units added to `strata-split-2`** |
+| 7b - the mother synthesises, distils, crystallises | `run/20261226-140441` | **PASS 66 / WARN 3 / FAIL 0** | none: 0 diff lines |
+| 7c - four specimens through one harness | `run/20261226-220811` | **PASS 87 / WARN 5 / FAIL 0** | none: 0 diff lines |
+
+`cuobjdump --dump-resource-usage -arch sm_75` is still **0 diff lines** against the reference, and the shipped
+`engine/strata-split-2-sm75` is still `443db65350dbde071a851c9350f419be`.
+
+## One repository, every layer
 
 ```text
 Strata-tp/
-  engine/          C++ / CUDA - the asymmetric three-tier engine (L1 TP, L2 tier, L3 host + NVMe)
-  terminal/serve/  HTTP + SSE server, the L2 lease control, the WebUI (10 locales)
+  engine/          C++ / CUDA - the five-tier engine under one 128 MiB bank discipline
+                   (L1 TP, L2 arena, L3 host + SSD-direct seats, L4 .bank128 warehouse, L5 platter)
+  terminal/serve/  HTTP + SSE server, the L2 lease control, the catalogue reload door, the WebUI (10 locales)
   xmoe_rw/         the Read-Write side, bundled by git subtree: distillation, fork pool, re-draw walk
+  tools/           the Step 7 base - l7_hints, l7_artifact, l7_scaffold, l7_synth, l7_distill, l7_bundle -
+                   plus the checkers that keep the published pages, manifest and capability table honest
   scripts/tp/      generic installer, launcher and the placement solver (no machine name baked in)
-  docs/            guides, hardware notes, and the archived previous cover (docs/UPSTREAM_README.md)
+  docs/            guides, hardware notes, the Step 0 - 7 design records, and the archived previous
+                   cover (docs/UPSTREAM_README.md)
 ```
 
 Nothing has to be cloned twice. `xmoe_rw` ships inside this tree, and the serve layer talks to it over
 one NDJSON pipe, so this server never imports `torch` and a machine without the RW backend simply does
 not offer it.
+
+The Step 7 base lives beside it in `tools/` as plain Python - header-only hints, the artifact reader with
+its 128 MiB streaming slices, the lint and cgroup sandbox, the synthesis loop, distillation and the bundle
+scheduler - and its tests run on CPU with `CUDA_VISIBLE_DEVICES=""`.
 
 ## Measured highlights
 
@@ -187,8 +319,9 @@ TP on the 2080 Ti pair, L2 on the 5070.**
 Three layers are kept apart on purpose. **(1)** With nothing set, the engine does what it has always done;
 every variable below is off and the `/v1/l2/status` contract, the kernel set and the shipped binary are
 unchanged. **(2)** What the opt-in tier path does is measured on this box and recorded in
-[`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md). **(3)** What is only a plan
-lives under *Planned / Roadmap* and is not implemented. The `logs/tmp/...` names below spell out
+[`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md), and for Steps 5 to 7 in the
+design records linked under *Documentation*. **(3)** What is only a plan lives under *Planned / Roadmap*
+and is not implemented. The `logs/tmp/...` names below spell out
 verification runs this project keeps outside the repository; every figure they carry is transcribed into
 the report linked above.
 
@@ -202,6 +335,11 @@ the report linked above.
 | `FNX_DELTA_FROM_CATALOG` | off | the delta shelf (three tags) resolves naturalize and Prefill fold from the manifest, not from hand-written ledgers |
 | `FNX_L2_NATURALIZE`, `FNX_L2_NAT_DELTA` | off | a graduation writes into an L1 seat; a graduated row may be rebuilt from a base plus a difference |
 | `FNX_PF_DELTA_FOLD`, `FNX_PF_DELTA_SWAP` | off | a streamed row travels as a base plus a difference and adds itself where the answer is written |
+| `FNX_L4_CATALOG_RELOAD` | off | the seat table read again between the quiet windows (`POST /v1/l4/catalog/reload`), the L4 leases that are already open carried into the new generation |
+| `FNX_L5_STAGE` (plus `_QUOTA_MIB`, `_FLOOR_MIB`, `_KBPS`, `_GATE`) | off | firing-driven 128 MiB `.bank128` cut-ups from the platter (L5) to the warehouse (L4), under a quota with an LRU evacuation |
+| `FNX_L6_DIRECT`, `FNX_L6_DIRECT_L3_MIB`, `FNX_L6_CUT` | off | an SSD original answered by 128 MiB virtual banks read straight out of the file, a fixed L3 seat pool (`0` = no pool), and a platter cut into banks |
+| `FNX_L6_IDLE_QUANT` (plus `_QUANT_CHUNK_MIB`, `_QUANT_TARGET`) | off | the idle window re-quantises rows and crystallises them as `.bank128`; `target=delta` is still refused |
+| `FNX_L7_ADOPT`, `FNX_L7_MOTHER_FINGERPRINT`, `FNX_L7_SIGNATURE_STRICT`, `FNX_L7_MAX_BANKS_PER_TICK` | off | the receiving door for a naturalised bank: it has to carry the mother stamp this run declares, and one quiet tick takes at most 2 crystals |
 
 Every one of these is a single variable: `0`, junk, or an unset name all leave the previous behaviour
 standing. The tier path never allocates pinned RAM, never adds an mlock, never opens a CUDA stream or event,
@@ -281,21 +419,22 @@ with the newest weights) and `post_chapter_evolve` (teach on the accumulated sce
 
 Not implemented yet - stated here so it is not mistaken for shipped behaviour.
 
-- **Ship the grown experts as data (partly on behind a switch, the rest unbuilt).** A graduation can
-  already write a grown expert into an L1 seat (`FNX_L2_NATURALIZE`), and a row can travel as a base plus
-  a difference instead of a re-quantised body (`FNX_PF_DELTA_FOLD`, `FNX_DELTA_FROM_CATALOG`). Not built:
-  INT4 / INT8 quantisation and LoRA-folding of an expert *after* it has been used, in another inference
-  window or in idle time, stored as a `.bank128` on the NVMe warehouse, and a running engine adopting a
-  manifest entry that appeared while it was serving. Until then a quantised seat is still written at
-  promotion time, and the ledgers a graduation or a fold reads are chosen at boot.
-- **Let the mother MoE dismantle itself (a zero boot exists, the dismantling does not).**
-  `FNX_ZERO_BOOT` boots this box in **27.5 s** with every expert seat empty, and a fired row arrives from
-  an L4 bank or the original GGUF as soon as something asks for it, with a platter (L5) refused on both
-  hot routes. Not built: retiring the mother model one expert at a time, the dynamic threshold of 3 that
-  switches whole clusters to a bulk read, automatic L5 (HDD) to L4 (SSD) staging driven by what is
-  firing, and a hot reload of the catalogue while the engine serves.
-- **Fold the dense image core in (not started).** Staged quantisation of an SDXL-class UNet and a
-  partial MoE conversion of it, so the drawing core stops being a separate frozen blob.
+- **Ship the grown experts as data (whole rows are on; the difference shelf is still refused).** A graduation
+  writes into an L1 seat (`FNX_L2_NATURALIZE`), a row can travel as a base plus a difference
+  (`FNX_PF_DELTA_FOLD`, `FNX_DELTA_FROM_CATALOG`), an idle window re-quantises rows and crystallises them as a
+  `.bank128` on the NVMe warehouse (`FNX_L6_IDLE_QUANT`), and a running engine adopts a manifest entry that
+  appeared while it was serving (`FNX_L4_CATALOG_RELOAD`). Not built: `FNX_L6_QUANT_TARGET=delta`, refused on
+  purpose by 6b (`engine/src/split/src/l6_idle.hpp:42`), and LoRA-folding an expert *after* it has been used.
+- **Let the mother MoE dismantle itself (a zero boot, a moving catalogue and staged arrival exist; the
+  dismantling does not).** `FNX_ZERO_BOOT` boots this box in **27.5 s** with every expert seat empty, what
+  fires stages platter rows onto the SSD as banks (`FNX_L5_STAGE`), and the seat table is re-read without
+  restarting anything (`POST /v1/l4/catalog/reload`). Not built: retiring the mother model one expert at a
+  time, and the dynamic threshold of 3 that switches whole clusters to a bulk read.
+- **Fold the dense image core in (the receiving contract is general; the fold is not started).** Step 7c
+  hinted a single-file multi-component container, wrote a bridge for one of its nodes and crystallised it, so
+  the path that receives a foreign body never asks what kind of model it is. Not built: the staged
+  quantisation of that core and its partial MoE conversion, so the drawing core is still a separate frozen
+  blob.
 
 ## Documentation
 
@@ -305,6 +444,7 @@ Not implemented yet - stated here so it is not mistaken for shipped behaviour.
 | `xmoe_rw` - the Read-Write engine | [`xmoe_rw/README.md`](xmoe_rw/README.md), [`xmoe_rw/docs/`](xmoe_rw/docs) |
 | Step 0 - 4e, commit by commit (what landed, what was measured) | [`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) |
 | Tier designs - unified bank, delta shelf, catalogue | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md), [`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md), [`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md), [`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
+| Step 5 - 7 designs - catalogue reload and staging, idle crystallisation, naturalising an outside capability | [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md), [`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md), [`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md) |
 | Upstream guides (models, hardware, install) | [`docs/`](docs), [`docs/MODELS.md`](docs/MODELS.md) |
 | The cover this repository shipped before | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
 | Machine-readable technical reference | [`AGENTS.md`](AGENTS.md) |

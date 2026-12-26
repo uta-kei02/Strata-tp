@@ -2,6 +2,13 @@
 
 **New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.29.
 
+**This repository is the Strata-TP fork of Strata.** Everything below still describes how a user installs and
+runs Strata. What the fork adds on top - five tiers of memory under one 128 MiB bank discipline, a weight
+catalogue re-read while the engine answers, an idle window that re-quantises rows into crystals, and a model
+the engine has never met absorbed by a bridge the running mother writes for itself - is opt-in, off by
+default, and described in [the project readme](../README.md) and the design records listed under
+[Developers and contributors](#developers-and-contributors).
+
 ## Use Strata
 
 | I want to… | Guide |
@@ -31,6 +38,7 @@ Use the guide for your GPU and operating system. Model and feature support can d
 
 ## Developers and contributors
 
+- Fork engine work: the design records for [Step 5 - catalogue reload and staging](step5_dynamic_catalog_staging_design.md), [Step 6 - idle crystallisation and heterogeneous routing](step6_idle_quant_and_heterogeneous_routing_design.md) and [Step 7 - naturalising an outside capability](step7_heterogeneous_distillation_and_naturalization_design.md), the base in [`tools/`](../tools), and the stage-by-stage measurements in [the Step 0 - 4 report](step0_to_step4_commit_report.md)
 - [Build or run from a source checkout](SOURCE_INSTALL.md)
 - [Docker](DOCKER.md)
 - [Contribution rules](../.github/CONTRIBUTING.md)

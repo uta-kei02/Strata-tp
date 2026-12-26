@@ -2,10 +2,19 @@
 
 > **The cover of Strata-TP is [`README.md`](README.md) / [`README.ja.md`](README.ja.md).**
 > This repository started as a tensor-parallel extension and has grown into one **Transformer Parallel &
-> Read-Write engine**: the asymmetric three-tier runtime over mixed GPUs (L1 / L2 / L3) plus a live
-> Read-Write distillation loop (the bundled `xmoe_rw`) that grows a new expert beside the answer. What
-> follows here is only the engine side - the TP / L2 tier implementation, its switches and its measured
-> history; the RW side lives in [`xmoe_rw/README.md`](xmoe_rw/README.md).
+> Read-Write engine**: the ladder of five tiers over mixed GPUs - L1 resident in VRAM, L2 the dynamic
+> expert arena on a spare card, L3 Host RAM, L4 the NVMe `.bank128` warehouse, L5 the archive platter -
+> all of it under one 128 MiB bank discipline, plus a catalogue that is re-read while the engine answers
+> (Step 5), an idle window that re-quantises rows into crystals (Step 6), a bridge the running mother
+> writes for a container it has no code for (Step 7), and a live Read-Write distillation loop (the
+> bundled `xmoe_rw`) that grows a new expert beside the answer. **What follows here is the engine side**:
+> the TP / L2 tier implementation, its switches and its measured history. The RW side lives in
+> [`xmoe_rw/README.md`](xmoe_rw/README.md), and the Step 5 - 7 work - with the Gate A / B / C numbers
+> each stage measured on a real machine - lives in
+> [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md),
+> [`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md),
+> [`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md)
+> and the Python base in [`tools/`](tools).
 
 This fork adds **tensor parallelism (TP)** across two or more GPUs, and lets a spare third GPU
 join as an **L2 = expert-only tier**, without changing upstream Strata's default behaviour by a
