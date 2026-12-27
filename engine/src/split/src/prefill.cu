@@ -1497,6 +1497,34 @@ void Engine::df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b,
 void Engine::df2_prompt_tap(int, int, int, int, CardBuf&, const float*, const float*, const float*) {}
 #endif
 
+// Step 8a (FNX_ZB_CLUSTER_MIN_ROWS): warm an ordered list of experts, one wide span per run once a run reaches the
+// threshold. read_spans() already answers a range of experts and coalesce_spans() already folds the spans that touch
+// into whole runs, so a run of consecutive rows costs the drive one big sequential request instead of N strided ones
+// (logs/tmp/s4f_io_bench.txt: 197.1 -> 376.5 MiB/s cold as the request gets wider). A run below the threshold -- and
+// every run, with the knob off -- is touched one row at a time exactly as it always was. No bank is asked here: the
+// prompt path's cold pool reads the model's own mapping, and a row a cut bank answers never reaches this warm-up.
+static void zb_warm_experts(const fnx::expert_fill::RowGeo& geo, const std::vector<long long>& exps) {
+    const int cluster_min = fnx::seat::zb_cluster_min_rows();
+    if (cluster_min <= 0) {
+        fnx::seat::fan_out((int) exps.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+            for (int i = a; i < b; ++i) (void) fnx::expert_fill::touch_row(geo, exps[(size_t) i]);
+        });
+        return;
+    }
+    std::vector<fnx::seat::WarmRun> runs;
+    fnx::seat::warm_runs(0, exps, [](long long) { return true; }, runs);
+    fnx::seat::fan_out((int) runs.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+        for (int i = a; i < b; ++i) {
+            const fnx::seat::WarmRun& r = runs[(size_t) i];
+            if (fnx::seat::cluster_worth(r.count, cluster_min) &&
+                fnx::expert_fill::touch_cluster(geo, r.first, r.first + r.count))
+                continue;   // one wide span for the whole run
+            for (long long e = r.first; e < r.first + r.count; ++e)
+                (void) fnx::expert_fill::touch_row(geo, e);   // under the threshold, or a range the tensors cannot name
+        }
+    });
+}
+
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
     const auto t_pass = std::chrono::steady_clock::now();
     const int nk = (int) chunks.size();
@@ -1911,28 +1939,69 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (row_bytes > 0) {
                     const fnx::expert_fill::RowGeo& geo = w.cold_pool[(size_t) l]->geo;
                     const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
-                    fnx::seat::fan_out((int) p.cold[l].size(), fnx::seat::cut_threads(), [&](int a, int b) {
-                        for (int i = a; i < b; ++i)
-                            (void) fnx::expert_fill::touch_row(geo, (long long) p.cold[l][(size_t) i].e);
-                    });
+                    std::vector<long long> exps;
+                    exps.reserve(p.cold[l].size());
+                    for (const Pf::Cold& cr : p.cold[l]) exps.push_back((long long) cr.e);
+                    zb_warm_experts(geo, exps);
                     fnx::load_add("prefill: cold rows prewarmed from the file", fnx::load_ms() - t_pre,
                                   (long long) p.cold[l].size() * row_bytes);
                 }
                 const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
                 int gone = 0;
-                for (const Pf::Cold& cr : p.cold[l]) {
-                    const char* row = nullptr;
-                    // must=true: this row has no other answer. If another thread is cutting the same one, wait for it
-                    // rather than leaving the stage row at whatever it held before (the pool's own rule, l3_pool.hpp)
-                    if (!pl || pl->ensure(cr.e, &row, /*must=*/true) != (int) fnx::l3::OK || !row) { ++gone; continue; }
-                    ckc(cudaMemcpyAsync(cr.gu, row, gs, cudaMemcpyDefault, p.cs), "zero boot: stage gu");
-                    ckc(cudaMemcpyAsync(cr.dn, row + gu_row, ds, cudaMemcpyDefault, p.cs), "zero boot: stage dn");
-                    held.push_back(cr.e);
-                    if (held.size() == kZbBatch) {
+                // FNX_ZB_CUT_PARALLEL: the cold pool's claim spread over the threads the warm-up above already used.
+                // ensure() reads a row OUTSIDE its lock (l3_pool.hpp:190-197, "filled outside the lock") and one row has
+                // exactly one builder, so N threads claiming N different rows is N file reads at once and nothing more.
+                // The rows in flight are the kZbBatch the walk below pins before its first sync either way, so the
+                // pool's bound is not stretched; the copies stay on this thread, in this order, on p.cs. Off, the walk
+                // is the walk it always was -- ask, copy, release, one row at a time, the same waits in the same places.
+                const bool cut_par = pl && fnx::seat::zb_cut_parallel();
+                std::vector<const char*> row_of;   // FNX_ZB_CUT_PARALLEL only: one pinned row per slot of a batch
+                for (size_t i = 0; i < p.cold[l].size();) {
+                    const size_t nrow = p.cold[l].size();
+                    // off: one walk to the end, its batches decided by when held fills up -- the original rule
+                    const size_t last = cut_par ? (i + kZbBatch < nrow ? i + kZbBatch : nrow) : nrow;
+                    if (cut_par) {
+                        row_of.assign(last - i, nullptr);
+                        const std::vector<Pf::Cold>& cold = p.cold[l];
+                        fnx::seat::fan_out((int) (last - i), fnx::seat::cut_threads(), [&](int a, int b) {
+                            for (int k = a; k < b; ++k) {
+                                const char* r = nullptr;
+                                if (pl->ensure(cold[(size_t) (i + (size_t) k)].e, &r, /*must=*/true) ==
+                                        (int) fnx::l3::OK &&
+                                    r)
+                                    row_of[(size_t) k] = r;
+                            }
+                        });
+                    }
+                    for (size_t k = i; k < last; ++k) {
+                        const Pf::Cold& cr = p.cold[l][k];
+                        const char* row = nullptr;
+                        // must=true: this row has no other answer. If another thread is cutting the same one, wait for it
+                        // rather than leaving the stage row at whatever it held before (the pool's own rule, l3_pool.hpp)
+                        if (cut_par)
+                            row = row_of[k - i];
+                        else if (!pl || pl->ensure(cr.e, &row, /*must=*/true) != (int) fnx::l3::OK || !row) {
+                            ++gone;
+                            continue;
+                        }
+                        if (!row) { ++gone; continue; }   // the parallel claim could not answer it: the same sentence
+                        ckc(cudaMemcpyAsync(cr.gu, row, gs, cudaMemcpyDefault, p.cs), "zero boot: stage gu");
+                        ckc(cudaMemcpyAsync(cr.dn, row + gu_row, ds, cudaMemcpyDefault, p.cs), "zero boot: stage dn");
+                        held.push_back(cr.e);
+                        if (held.size() == kZbBatch) {
+                            ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
+                            for (int e : held) pl->release(e, /*keep=*/false);   // staged: the pool wants its seat back
+                            held.clear();
+                        }
+                    }
+                    // a batch claimed on several threads gives its rows back at the end of that batch rather than when
+                    // held happens to fill up: the wait is the same one, and the pool is not held short any longer
+                    if (cut_par && !held.empty()) {
                         ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
-                        for (int e : held) pl->release(e, /*keep=*/false);   // staged: the pool wants its seat back
+                        for (int e : held) pl->release(e, /*keep=*/false);
                         held.clear();
                     }
+                    i = last;
                 }
                 if (!held.empty()) {
                     ckc(cudaStreamSynchronize(p.cs), "zero boot: stage copies");
@@ -1960,19 +2029,37 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 // The same warm-up for the rows past the stage: they are cut straight out of the mapping, one after
                 // another, by this one thread -- the slowest shape a file has.
                 const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
-                if (cp)
-                    fnx::seat::fan_out((int) p.cold_ip[l].size(), fnx::seat::cut_threads(), [&](int a, int b) {
-                        for (int i = a; i < b; ++i)
-                            (void) fnx::expert_fill::touch_row(cp->geo, (long long) p.cold_ip[l][(size_t) i].e);
-                    });
+                if (cp) {
+                    std::vector<long long> ip_exps;
+                    ip_exps.reserve(p.cold_ip[l].size());
+                    for (const Pf::ColdIp& ci : p.cold_ip[l]) ip_exps.push_back((long long) ci.e);
+                    zb_warm_experts(cp->geo, ip_exps);
+                }
                 fnx::load_add("prefill: overflow rows prewarmed from the file", fnx::load_ms() - t_pre,
                               cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
                 if (p.ev_done[l & 1] && cudaEventSynchronize(p.ev_done[l & 1]) != cudaSuccess)
                     (void) cudaGetLastError();
                 const double t_cut = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
                 int gone = 0;
-                for (const Pf::ColdIp& ci : p.cold_ip[l])
-                    if (!cp || !fnx::expert_fill::fill_row(cp->geo, (long long) ci.e, ci.gu)) ++gone;
+                // FNX_ZB_CUT_PARALLEL: each of these rows already owns its page-locked buffer (the table pass pointed
+                // ci.gu at it, and the wait above says the last reader of the previous pass is gone), so the cuts are
+                // independent and only the count has to come back whole. Off, this stays the one-thread strided walk
+                // its own comment called "the slowest shape a file has".
+                if (cp && fnx::seat::zb_cut_parallel()) {
+                    const fnx::expert_fill::RowGeo& geo = cp->geo;
+                    const std::vector<Pf::ColdIp>& ip = p.cold_ip[l];
+                    std::vector<unsigned char> miss(ip.size(), 0);
+                    fnx::seat::fan_out((int) ip.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+                        for (int k = a; k < b; ++k)
+                            if (!fnx::expert_fill::fill_row(geo, (long long) ip[(size_t) k].e, ip[(size_t) k].gu))
+                                miss[(size_t) k] = 1;
+                    });
+                    for (size_t k = 0; k < miss.size(); ++k)
+                        if (miss[k]) ++gone;
+                } else {
+                    for (const Pf::ColdIp& ci : p.cold_ip[l])
+                        if (!cp || !fnx::expert_fill::fill_row(cp->geo, (long long) ci.e, ci.gu)) ++gone;
+                }
                 fnx::load_add("prefill: overflow rows cut into pinned", fnx::load_ms() - t_cut,
                               cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
                 if (gone) {

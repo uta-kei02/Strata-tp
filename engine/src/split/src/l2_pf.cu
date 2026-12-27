@@ -2024,6 +2024,78 @@ static void for_each_streamed_row_run(const std::vector<Piece>& v, const Fn& fn)
     }
 }
 
+// The read-ahead one layer's file rows get: a bank's promised rows advised as the runs they actually are (Step 4f),
+// then the model's own mapping touched ahead of the copies that will read it. fill_slot() calls this for its own
+// layer, and FNX_ZB_LOOKAHEAD calls it for the layer after that -- same rows, same rules, one implementation.
+//
+// With FNX_ZB_CLUSTER_MIN_ROWS off this is the walk it always was: piece by piece, one narrow span per row. With it
+// on the rows are grouped first by the geometry that answers them -- a cluster may not straddle two mappings, because
+// the same expert number in the next card's mapping is a different range of bytes -- and each maximal run of
+// consecutive experts is warmed as ONE wide span once it reaches the threshold. A run that does not is warmed row by
+// row. The pages are the same pages, the decisions are the same decisions in the same order, and nothing is written.
+static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
+    // Step 4f: the rows a bank has promised come in as spans, once per bank, before the fan-out. The prewarm used to
+    // advise one row at a time from inside the fan-out, and a row of this model costs 1.26 ms of advise alone
+    // (logs/tmp/s4j_io_bench.txt: 512 rows, 646 ms) -- run/20261223-210851's +4,553 ms of prewarm is that bill. The
+    // same bytes advised as the runs they actually are costs one call per bank file, because a bank packs its rows
+    // back to back: 11 calls for the 512 rows of layer 47 instead of 512.
+    if (fnx::l4bank::pf_on() && fnx::l4bank::layer_has_banks(q))
+        for_each_streamed_row_run(v, [&](long long first, int cnt) {
+            (void) fnx::l4bank::warm_run(q, first, cnt);
+        });
+    const int cluster_min = fnx::seat::zb_cluster_min_rows();
+    if (cluster_min <= 0) {
+        fnx::seat::fan_out((int) v.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+            for (int i = a; i < b; ++i) {
+                const Piece& pc = v[(size_t) i];
+                // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
+                // mapping, because the pages this brings in are the same RAM the model's own tables live in and nobody
+                // re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's own span
+                // this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows at 185 MiB/s
+                // because the rows it skipped arrived cold and one at a time, and the drive never saw a second request
+                // while the first was still in. Step 4f keeps the skip and moves the read-ahead out of here: the
+                // bank's spans are advised once per bank above, and this fan-out is left to the model's own mapping,
+                // which is the only thing it can warm. The promise counts only once an ask has made it, so a first
+                // pass warms every row exactly as it did before Step 4c.
+                if (!pc.geo) continue;
+                if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
+                (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
+            }
+        });
+        return;
+    }
+    // One list per geometry, in the order the plan built it, so a run of consecutive experts is consecutive in the
+    // file too. A piece with no geometry names no bytes of the file and is not part of any run.
+    struct PerGeo {
+        const fnx::expert_fill::RowGeo* geo;
+        std::vector<long long> exps;
+    };
+    std::vector<PerGeo> by;
+    for (const Piece& pc : v) {
+        if (!pc.geo) continue;
+        std::size_t g = 0;
+        for (; g < by.size(); ++g)
+            if (by[g].geo == pc.geo) break;
+        if (g == by.size()) by.push_back(PerGeo{pc.geo, std::vector<long long>()});
+        by[g].exps.push_back((long long) pc.expert);
+    }
+    std::vector<fnx::seat::WarmRun> runs;
+    for (std::size_t g = 0; g < by.size(); ++g)
+        fnx::seat::warm_runs((int) g, by[g].exps, [&](long long e) { return !fnx::l4bank::pf_decided_bank(q, e); },
+                             runs);
+    fnx::seat::fan_out((int) runs.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+        for (int i = a; i < b; ++i) {
+            const fnx::seat::WarmRun& r = runs[(size_t) i];
+            const fnx::expert_fill::RowGeo& fg = *by[(size_t) r.owner].geo;
+            if (fnx::seat::cluster_worth(r.count, cluster_min) &&
+                fnx::expert_fill::touch_cluster(fg, r.first, r.first + r.count))
+                continue;   // one wide span for the whole run
+            for (long long e = r.first; e < r.first + r.count; ++e)
+                (void) fnx::expert_fill::touch_row(fg, e);   // below the threshold, or a range this geometry cannot name
+        }
+    });
+}
+
 // One slot fill: layer q's streamed experts into the run of slots it owns, then the events that close them. The
 // ordering is the reason this path is exact at all, so it lives in one place however many fills a pass has queued:
 //   wait ev_layer of every slot it owns (s5 read those slots out) -> copies on sc -> record ev_fill of every slot it
@@ -2114,33 +2186,9 @@ static bool fill_slot(int q) {
     double t_fill = 0.0;
     if (fnx::zero_boot()) {
         const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
-        // Step 4f: the rows a bank has promised come in as spans, once per bank, before the fan-out. The prewarm
-        // used to advise one row at a time from inside the fan-out, and a row of this model costs 1.26 ms of advise
-        // alone (logs/tmp/s4j_io_bench.txt: 512 rows, 646 ms) -- run/20261223-210851's +4,553 ms of prewarm is that
-        // bill. The same bytes advised as the runs they actually are costs one call per bank file, because a bank
-        // packs its rows back to back: 11 calls for the 512 rows of layer 47 instead of 512.
-        if (geo_bytes && fnx::l4bank::pf_on() && fnx::l4bank::layer_has_banks(q))
-            for_each_streamed_row_run(s.pieces[(size_t) q], [&](long long first, int cnt) {
-                (void) fnx::l4bank::warm_run(q, first, cnt);
-            });
-        if (geo_bytes)
-            fnx::seat::fan_out((int) s.pieces[(size_t) q].size(), fnx::seat::cut_threads(), [&](int a, int b) {
-                for (int i = a; i < b; ++i) {
-                    const Piece& pc = s.pieces[(size_t) q][(size_t) i];
-                    // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
-                    // mapping, because the pages this brings in are the same RAM the model's own tables live in and
-                    // nobody re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's
-                    // own span this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows
-                    // at 185 MiB/s because the rows it skipped arrived cold and one at a time, and the drive never
-                    // saw a second request while the first was still in. Step 4f keeps the skip and moves the
-                    // read-ahead out of here: the bank's spans are advised once per bank above, and this fan-out is
-                    // left to the model's own mapping, which is the only thing it can warm. The promise counts only
-                    // once an ask has made it, so a first pass warms every row exactly as it did before Step 4c.
-                    if (!pc.geo) continue;
-                    if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
-                    (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
-                }
-            });
+        // The whole read-ahead lives in warm_streamed_rows() now, because FNX_ZB_LOOKAHEAD asks for the same thing one
+        // layer further on and two copies of these rules is one copy that can drift.
+        if (geo_bytes) warm_streamed_rows(q, s.pieces[(size_t) q]);
         fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
         t_fill = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
     }
@@ -2174,6 +2222,12 @@ static bool fill_slot(int q) {
     std::vector<unsigned char> win_banked;
     std::vector<unsigned char> win_grouped;
     std::vector<std::string> win_why;
+    // FNX_ZB_CUT_PARALLEL: whether this window's row is already in the line, still waiting to be cut, or a row the
+    // file could not answer. Off, the vector is never allocated and the copies below read the file exactly where they
+    // always read it; on, the bytes arrive on another thread beforehand and the copy loop only reports.
+    enum CutState { CUT_TODO = 0, CUT_DONE = 1, CUT_FAILED = 2 };
+    const bool cut_par = any_geo && fnx::seat::zb_cut_parallel();
+    std::vector<unsigned char> win_cut;
     bool stop = false;
     int base = 0;
     while (base < np && !stop) {
@@ -2184,6 +2238,7 @@ static bool fill_slot(int q) {
             win_grouped.assign((size_t) n, 0);
             win_why.assign((size_t) n, std::string());
         }
+        if (cut_par) win_cut.assign((size_t) n, (unsigned char) CUT_TODO);
         // ---- the lines, claimed a row at a time. A row is claimed only when every slice of it fits the line in
         // hand -- zb_room()'s own rule, read before the call, so the only claim that may close a line is the first
         // claim of a window: by then every copy that read the closing line has been issued. Whole rows are claimed
@@ -2267,6 +2322,38 @@ static bool fill_slot(int q) {
                     }
                 }
             });
+        // FNX_ZB_BANK_COOL: the bank's pages, handed back as soon as its rows are in the line instead of at the end of
+        // the fill. cool_run() advises only the spans a ledger points at, so a row the model's own file answered costs
+        // no syscall here. It rides on top of FNX_ZB_DRAIN's end-of-fill walk rather than instead of it, on purpose:
+        // Run 22b is measuring whether reading .bank128 pushes the model's own GGUF pages out of the cache at all
+        // (docs/step4_unified_bank_catalog_design.md:1534-1536), and to see that, one variable has to move alone.
+        if (fnx::seat::zb_bank_cool() && par_bank)
+            for_each_streamed_row_run(pv, [&](long long first, int cnt) {
+                (void) fnx::l4bank::cool_run(q, first, cnt);
+            });
+        // FNX_ZB_CUT_PARALLEL: the rows this window is about to copy, cut out of the model's mapping by several threads
+        // at once. The unit is still a ROW -- a row's NCARD slices are one claim, one line in the ledger and one ask of
+        // the bank door -- so the accounting stays a row count and no card's question reaches the door out of order.
+        // A slice the bank already answered is skipped: its bytes are in the line. The claim, the ring's events and the
+        // stream stay on this thread; a body here writes page-locked memory and answers by return value, which is all
+        // fan_out() asks of one. Nothing is enqueued, so the order of the copies below is the order it always was.
+        const int ncut = cut_par ? whole_end / NCARD : 0;
+        if (ncut > 0)
+            fnx::seat::fan_out(ncut, fnx::seat::cut_threads(), [&](int a, int b) {
+                for (int gi = a; gi < b; ++gi) {
+                    const int k0 = gi * NCARD;
+                    for (int t = 0; t < NCARD; ++t) {
+                        const int k = k0 + t;
+                        const Piece& pc = pv[(size_t) (base + k)];
+                        if (!pc.geo) continue;                                // a page-locked original names no bytes
+                        if (par_bank && win_banked[(size_t) k]) continue;     // the bank put this slice in the line
+                        win_cut[(size_t) k] = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert,
+                                                                         win_room[(size_t) k])
+                                                  ? (unsigned char) CUT_DONE
+                                                  : (unsigned char) CUT_FAILED;
+                    }
+                }
+            });
         // and the copies: same pieces, same order, same stream, same events.
         for (int k = 0; k < claimed; ++k) {
             const Piece& pc = pv[(size_t) (base + k)];
@@ -2298,7 +2385,22 @@ static bool fill_slot(int q) {
                     from_bank = fnx::l4bank::fill_pf_row(q, pc.expert, pc.card, room, pc.len, bank_why);
                     if (!from_bank && s.pf_why.empty() && !bank_why.empty()) s.pf_why = bank_why;
                 }
-                if (!from_bank && !fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room)) {
+                // FNX_ZB_CUT_PARALLEL: the pass above may already have answered for this row. DONE says the bytes are
+                // in the line, FAILED says the file has no such row -- either way the sentence below is the sentence
+                // this loop would have printed itself, at the same piece in the same order, because a serial walk
+                // reaches the same row first. Off the state is TODO, so the read is this thread's and the line the
+                // file gave it, exactly as they always were.
+                bool filled = from_bank;
+                if (!filled) {
+                    const int state = cut_par ? (int) win_cut[(size_t) k] : CUT_TODO;
+                    if (state == CUT_DONE)
+                        filled = true;
+                    else if (state == CUT_FAILED)
+                        filled = false;
+                    else
+                        filled = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room);
+                }
+                if (!filled) {
                     std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no readable row in the file\n", q,
                                  pc.expert);
                     s.pass = false;
@@ -2371,6 +2473,26 @@ static bool fill_slot(int q) {
     if (s.timing) {
         if (!undelivered && s.timing && s.tm_f1[q]) cudaEventRecord(s.tm_f1[q], s.sc);
         if (!undelivered) s.tm_fill[q] = 1;   // only a fill that really went out is this pass's time
+    }
+    // FNX_ZB_LOOKAHEAD: the rows the NEXT layer's fill will cut, warmed here -- while the queue is still carrying this
+    // fill's copies to the tier. Fills go out in layer order (layer_in), so q + 1 is the next one that will ask, and
+    // warm_streamed_rows() applies this layer's own rules one layer early: a bank's rows advised as spans, the model's
+    // mapping touched on several threads, and rows the bank has promised skipped. The counter is a name of its own
+    // because these milliseconds were not in "slot rows prewarmed" before and a reader of that line should not have to
+    // know which of the two layers paid them.
+    //
+    // Nothing is allocated and no stream is named, so the fail-closed half is quiet: a pass whose next layer has no
+    // file rows, or whose own fill just went off, reads the pages when it arrives and loses nothing else.
+    if (fnx::seat::zb_lookahead() && !undelivered && q + 1 < NL) {
+        const std::vector<Piece>& nx = s.pieces[(size_t) (q + 1)];
+        unsigned long long nx_bytes = 0;
+        for (const Piece& pc : nx)
+            if (pc.geo) nx_bytes += (unsigned long long) pc.len;
+        if (nx_bytes) {
+            const double t_next = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+            warm_streamed_rows(q + 1, nx);
+            fnx::load_add("l2pf: next layer rows prewarmed from the file", fnx::load_ms() - t_next, (long long) nx_bytes);
+        }
     }
     return !undelivered;
 }

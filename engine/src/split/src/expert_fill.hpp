@@ -280,19 +280,23 @@ inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3])
 // Touch every page the spans name, and write nothing. Cut out of touch_row() so a caller that warmed a row can name
 // the same bytes afterwards and give them back when it is done with them (l2_banks.cu's burst hand-back): one list
 // of bytes, touched and released, and no second arithmetic that could drift from read_spans().
-inline void touch_spans(const Span sp[3]) {
-    for (int i = 0; i < 3; ++i) {
+// The same walk over a caller's own number of spans: Step 8a's cluster read hands back fewer than three, because
+// coalesce_spans() folds the runs that touch into one and what sits past a run is whatever the sort left.
+inline void touch_runs(const Span* sp, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
         const volatile unsigned char* p = (const volatile unsigned char*) sp[i].p;
-        const std::size_t n = sp[i].n;
-        if (!p || n == 0) continue;
-        for (std::size_t k = 0; k + 4096 < n; k += 4096) {
+        const std::size_t len = sp[i].n;
+        if (!p || len == 0) continue;
+        for (std::size_t k = 0; k + 4096 < len; k += 4096) {
             const volatile unsigned char page_byte = p[k];
             (void) page_byte;
         }
-        const volatile unsigned char last_byte = p[n - 1];
+        const volatile unsigned char last_byte = p[len - 1];
         (void) last_byte;
     }
 }
+
+inline void touch_spans(const Span sp[3]) { touch_runs(sp, 3); }
 
 // False for a row this geometry cannot name -- the same refusal fill_row() gives it, so a caller that warms what it
 // is about to cut needs no second error path.
@@ -331,6 +335,23 @@ inline std::size_t coalesce_spans(Span* sp, std::size_t n) {
         }
         sp[runs++] = one;
     }
+    return runs;
+}
+
+// One run of consecutive experts, warmed as the wide spans a range of experts really is: read_spans() for the range,
+// coalesce_spans() to fold what touches into whole runs, and the page walk over exactly those runs. This is
+// FNX_ZB_CLUSTER_MIN_ROWS's whole mechanism -- no new arithmetic, because a run's spans are the ones read_spans()
+// already answers for [e0, e1) and the bytes it names are the bytes the row-by-row walk would have named, plus the
+// whole pages in between that the strided walk crossed anyway.
+//
+// Returns how many runs the spans folded into, and 0 when this range is not nameable at all -- a bank geometry, a
+// range outside the tensors, or one that would read past a mapping. A caller that gets 0 falls back to touch_row()
+// per row, which answers the same refusal, so there is no second error path to get wrong.
+inline std::size_t touch_cluster(const RowGeo& fg, long long e0, long long e1) {
+    Span sp[3];
+    if (read_spans(fg, e0, e1, sp) != 3) return 0;
+    const std::size_t runs = coalesce_spans(sp, 3);
+    touch_runs(sp, runs);
     return runs;
 }
 
