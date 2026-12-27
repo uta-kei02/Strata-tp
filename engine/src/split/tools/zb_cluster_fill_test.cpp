@@ -8,7 +8,10 @@
 //   3. warm_runs folds an ordered expert list into maximal runs of consecutive numbers, keeps the owner attached,
 //      splits where keep(e) refuses, and appends rather than overwrites: the shape both cold-fill roads need.
 //   4. touch_cluster names the bytes the row-by-row walk names, folds them into whole runs, writes nothing to the
-//      model's mapping, and refuses exactly the ranges read_spans() refuses.
+//      model's mapping, and refuses exactly the ranges read_spans() refuses. Since run/20261227-124508 it also
+//      refuses a run whose hull outgrows 5/4 of the row-by-row walk -- slices that each sit alone in a wider matrix
+//      keep their narrow bytes -- while hint_cluster() and hint_row(), the non-blocking MADV_WILLNEED twins used by
+//      FNX_ZB_LOOKAHEAD, answer over the same ranges and keep the hull the walk turns down.
 //   5. The cut a window does -- one row's two card slices, back to back in one page-locked line -- lands byte for byte
 //      the same whether one thread walks it or the rows are spread over eight.
 //   6. Fail-closed: a row the geometry cannot answer reports FAILED in parallel exactly where it would have failed
@@ -158,17 +161,25 @@ int main() {
               "3: a second list appends its runs, so one fan-out can carry several geometries");
     }
 
-    // ---- 4. the cluster read names the bytes the row walk names, and writes none of them
+    // ---- 4. the cluster read names the bytes the row walk names, keeps its hull inside 5/4 of them, and writes
+    //         none of them; the hint twins answer over the same ranges without waiting for one page
     const Mats m = make_mats();
     const fnx::expert_fill::RowGeo card0 = make_geo(m, 0, kFF / 2, 0, 1);
     const fnx::expert_fill::RowGeo card1 = make_geo(m, kFF / 2, kFF, 1, 2);
+    // one card owning whole matrices: the hull of a run then IS the row walk, and the wide span stands
+    const fnx::expert_fill::RowGeo whole = make_geo(m, 0, kFF, 0, 4);
     check(card0.ok && card1.ok, "4: both cards' slices of the model answer");
     {
         const std::vector<uint8_t> keep_g = m.g, keep_u = m.u, keep_d = m.d;
-        check(fnx::expert_fill::touch_cluster(card0, 0, 3) >= 1, "4: three consecutive rows warm as whole runs");
+        check(fnx::expert_fill::touch_cluster(whole, 0, 3) >= 1, "4: three consecutive rows warm as whole runs");
         check(fnx::expert_fill::touch_cluster(card0, 5, 6) >= 1, "4: a single row is nameable as a cluster of one");
-        check(fnx::expert_fill::touch_cluster(card1, 4, 12) >= 1, "4: the other card's slice warms the same way");
+        check(fnx::expert_fill::touch_cluster(card1, 4, 5) >= 1, "4: the other card's slice warms the same way");
         check(m.g == keep_g && m.u == keep_u && m.d == keep_d, "4: a cluster read writes nothing to the model's mapping");
+        // the halved-slice hull: run/20261227-124508's model slices every matrix in two, and its walk of three
+        // consecutive experts named 1.41x the bytes the row walk named -- the guard turns that hull down
+        check(fnx::expert_fill::touch_cluster(card0, 0, 3) == 0, "4: a run whose hull outgrows the row walk is refused");
+        check(fnx::expert_fill::touch_cluster(card1, 4, 12) == 0, "4: the other card's half-slices are refused the same way");
+        check(fnx::expert_fill::touch_cluster(card0, 14, 15) >= 1, "4: a refused geometry's neighbour row still answers");
         check(fnx::expert_fill::touch_cluster(card0, -1, 3) == 0, "4: a range below zero is refused");
         check(fnx::expert_fill::touch_cluster(card0, 3, 3) == 0, "4: an empty range is refused");
         check(fnx::expert_fill::touch_cluster(card0, 0, kNexp + 1) == 0, "4: a range past the experts is refused");
@@ -177,6 +188,15 @@ int main() {
         check(fnx::expert_fill::touch_cluster(refused, 0, 3) == 0, "4: a refused geometry is not warmed as a cluster");
         // and the refusal is the one touch_row gives, so a caller that falls back needs no second error path
         check(!fnx::expert_fill::touch_row(refused, 0), "4: the same refusal answers the row-by-row walk");
+        // the hint doors: same ranges, same refusals, the hull kept (a stride early fetches pages the same pass's
+        // other reader wants anyway), and no page faulted on the caller's clock
+        check(fnx::expert_fill::hint_cluster(card0, 0, 3) >= 1,
+              "4: a hull the walk refuses still answers as a hint");
+        check(fnx::expert_fill::hint_row(card0, 7), "4: one row is hintable");
+        check(!fnx::expert_fill::hint_row(refused, 0), "4: a refused geometry answers the hint as a refusal too");
+        check(fnx::expert_fill::hint_cluster(card0, 3, 3) == 0 && fnx::expert_fill::hint_cluster(card0, 0, kNexp + 1) == 0,
+              "4: the hint refuses exactly the ranges read_spans() refuses");
+        check(m.g == keep_g && m.u == keep_u && m.d == keep_d, "4: a hint writes nothing to the model's mapping");
     }
 
     // ---- 5. the window's cut: one row's slices back to back in one line, one thread or eight

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <sys/mman.h>
 
 namespace fnx {
 namespace expert_fill {
@@ -344,14 +345,65 @@ inline std::size_t coalesce_spans(Span* sp, std::size_t n) {
 // already answers for [e0, e1) and the bytes it names are the bytes the row-by-row walk would have named, plus the
 // whole pages in between that the strided walk crossed anyway.
 //
+// The wide walk only runs when its hull stays inside 5/4 of the bytes the row-by-row walk names. A run whose slices
+// each sit alone inside a wider matrix -- every card owning half of the gate and up matrices and half of one down
+// row, which is how two cards summing in fp16 slice every model this engine has read -- grows the hull past that
+// bound, and the wide walk would fault the neighbour's pages into the caller's own wait: run/20261227-124508
+// measured a cold next-layer prewarm at 41,637.4 ms for the 47.78 GiB it named -- 1.15 GiB/s -- with that extra
+// hull inside it. A refused hull answers 0 exactly as an unnameable range does, so the caller warms the rows one by
+// one: the same bytes, the same order, the walk that was always there.
+//
 // Returns how many runs the spans folded into, and 0 when this range is not nameable at all -- a bank geometry, a
 // range outside the tensors, or one that would read past a mapping. A caller that gets 0 falls back to touch_row()
 // per row, which answers the same refusal, so there is no second error path to get wrong.
 inline std::size_t touch_cluster(const RowGeo& fg, long long e0, long long e1) {
     Span sp[3];
     if (read_spans(fg, e0, e1, sp) != 3) return 0;
+    // What k rows walked one by one touch, against what the run's hull names. read_spans() already refused every
+    // zero field this arithmetic reads, so n_out >= 1 and both lengths are real.
+    const std::size_t row_walk = 2 * fg.half + (std::size_t) (fg.n_out - 1) * fg.src_row_dn + fg.rb_dn;
+    const std::size_t walked = (std::size_t) (e1 - e0) * row_walk;
+    const std::size_t hull = sp[0].n + sp[1].n + sp[2].n;
+    if (walked && hull > walked + walked / 4) return 0;   // too much in between: keep the narrow walk
     const std::size_t runs = coalesce_spans(sp, 3);
     touch_runs(sp, runs);
+    return runs;
+}
+
+// Hand every span's pages to the kernel as read-ahead and wait for none of them: madvise(MADV_WILLNEED) names the
+// range, the kernel starts fetching, and this returns without faulting a single page. touch_runs() is the same
+// range paid up front -- its walk faults every page before moving on, which lands on the caller's clock when the
+// pages are cold -- and this is its non-blocking twin, which is what a slot fill needs a read-ahead to be.
+// Nothing is written, nothing is allocated, and an empty span is skipped, so a hint can never fail a fill the way
+// a failed read would.
+inline void hint_runs(const Span* sp, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!sp[i].p || sp[i].n == 0) continue;
+        (void) ::madvise(const_cast<void*>((const void*) sp[i].p), sp[i].n, MADV_WILLNEED);
+    }
+}
+
+inline void hint_spans(const Span sp[3]) { hint_runs(sp, 3); }
+
+// hint_row() and hint_cluster(): the same two doors the walk has -- one expert, then one run -- answered as hints.
+// They return what the walk's pair returns, for the same reasons, so a caller that warms what it is about to cut
+// still needs no second error path. The hint keeps the hull touch_cluster() refuses: striding into a neighbour's
+// bytes early costs a read-ahead of pages the same pass's other reader wants anyway -- one fetch, nobody waiting --
+// where the walk's version cost a fault every 4096 bytes of them.
+inline bool hint_row(const RowGeo& fg, long long e) {
+    Span sp[3];
+    if (read_spans(fg, e, e + 1, sp) != 3) return false;
+    hint_spans(sp);
+    return true;
+}
+
+// Returns how many runs the spans folded into, and 0 when the range is not nameable at all -- the same refusals
+// read_spans() gives, which the caller's row-by-row fallback answers with.
+inline std::size_t hint_cluster(const RowGeo& fg, long long e0, long long e1) {
+    Span sp[3];
+    if (read_spans(fg, e0, e1, sp) != 3) return 0;
+    const std::size_t runs = coalesce_spans(sp, 3);
+    hint_runs(sp, runs);
     return runs;
 }
 

@@ -500,12 +500,13 @@ inline bool zb_cut_parallel() {
     return on;
 }
 
-// FNX_ZB_LOOKAHEAD: once a layer's copies are queued, warm the rows the NEXT layer will stream, on the same threads.
-// The queue is holding the tier's DMA while this happens, so the next layer's fill starts on pages the kernel already
-// has instead of paying for them first. Off, the next layer warms itself when it is reached -- what every pass did
-// before Step 8a. Nothing is allocated here: a read-ahead touches pages of the model's own mapping and a bank's
-// spans, so when there is nothing to read ahead of (no next layer, no file rows in it, or the fill already went off)
-// it does nothing at all, which is the fail-closed half of it.
+// FNX_ZB_LOOKAHEAD: once a layer's copies are queued, hand the rows the NEXT layer will stream to the kernel as a
+// read-ahead hint -- madvise(MADV_WILLNEED) over the runs they fold into, and one fadvise per bank span -- instead
+// of waiting for them. Nothing is allocated and no page is faulted before this returns: the queue is carrying the
+// tier's DMA while the kernel starts fetching, and the next layer's own prewarm still walks whatever has not
+// arrived by its turn. Off, the next layer warms itself when it is reached -- what every pass did before Step 8a.
+// run/20261227-124508 measured the shape this replaced -- the same blocking warm as the layer's own, run one layer
+// early from inside the fill -- at 41,637.4 ms for 47.78 cold GiB, so the look-ahead now asks; it never pays.
 inline bool zb_lookahead() {
     static const bool on = zero_boot_detail::env_says(std::getenv("FNX_ZB_LOOKAHEAD"));
     return on;
