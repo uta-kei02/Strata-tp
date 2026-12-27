@@ -424,6 +424,31 @@ inline std::size_t hint_cluster(const RowGeo& fg, long long e0, long long e1) {
     return runs;
 }
 
+// hint_cluster_if_dense(): a read-ahead is only worth its hull when the hull is nearly the bytes it walks.
+// run/20261227-182945 measured the other answer, and it is a loss. Over the shipping two-card file a run of k
+// consecutive experts hulls 1.2847 (k = 3) to 1.3203 (k = 4) times the bytes the row-by-row walk names -- the mean
+// over all 48 layers, of which layer 0 is 1.2701 and 1.3038 -- and fuller runs climb toward 2 - 1/k of the gate and
+// up matrices (logs/tmp/s8a_hull_k.json: 1.5288 at k = 8). A hull-wide MADV_WILLNEED therefore asks the drive for
+// 28.0% (k = 3) to 31.5% (k = 4) more pages than the walk names, and nobody reads them this pass. The same 48.82 GiB
+// of prewarm that answered in 13,111.8 ms with every hint shut (3.72 GiB/s) answered in 17,918.7 ms with those
+// hints on (2.72 GiB/s), and the request's wall clock moved with it: the long prompt went 23,659.0 ms ->
+// 28,774.2 ms, of which the prewarm counter alone accounts for +5,202.8 ms while "slot rows cut and copied"
+// moved 666.5 ms the OTHER way. A hint is not free because it does not wait -- the fetch it starts still shares
+// one drive and one page cache with the fill that is running, and pages fetched for nobody are pages the copies
+// wait behind (the same pass cut 1.92 GiB MORE cold rows out of the file at the tier: 12.61 GiB -> 14.53 GiB in
+// 12,518 -> 14,420 calls, because the hull's pages had pushed the useful ones out of the cache).
+//
+// So a refused hull is not hinted. It answers 0 and the caller walks its rows one by one, which is the door that
+// was always there and names no byte of gap. Row-unit hints are not the substitute either: one layer's read-ahead
+// over this mother's 24,320 streamed rows would be 72,960 madvise calls (3 spans per row) and a pass 3.4M of
+// them -- 3.11 s of pure syscall at the measured floor of 0.906 us per call (logs/tmp/s8a_madvise_bench.txt,
+// and that is the floor: pages already resident, so the fetch itself is priced on top of it).
+inline std::size_t hint_cluster_if_dense(const RowGeo& fg, long long e0, long long e1) {
+    const bool dense = cluster_hull_fits(fg, e0, e1);
+    if (!dense) return 0;   // the wide hint would fetch the gaps too, and nobody is waiting for them
+    return hint_cluster(fg, e0, e1);
+}
+
 // Where one expert goes at load, said once. Three loops have to agree about this and about nothing else: the count
 // that sizes the page-locked block, the loop that fills that block, and (FNX_COLD_DIRECT_FILL) the pick that leaves
 // cold rows out of the VRAM slab. Two owners of one row double-books the block; no owner leaves a null where a reader

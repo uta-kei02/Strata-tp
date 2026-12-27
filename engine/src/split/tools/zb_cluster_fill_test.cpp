@@ -10,11 +10,15 @@
 //   4. touch_cluster names the bytes the row-by-row walk names, folds them into whole runs, writes nothing to the
 //      model's mapping, and refuses exactly the ranges read_spans() refuses. Since run/20261227-124508 it also
 //      refuses a run whose hull outgrows 5/4 of the row-by-row walk -- slices that each sit alone in a wider matrix
-//      keep their narrow bytes -- while hint_cluster() and hint_row(), the non-blocking MADV_WILLNEED twins used by
-//      FNX_ZB_LOOKAHEAD, answer over the same ranges and keep the hull the walk turns down. That rule is one
-//      function now (cluster_hull_fits), and the mother-shaped slice -- half of every gate/up matrix, half of every
-//      down row's blocks, which is how two cards summing fp16 read the shipping file -- is refused from 2 rows up:
-//      the warm-ups therefore hand a refused run to the hint and keep walking it row by row.
+//      keep their narrow bytes. hint_cluster() and hint_row(), the non-blocking MADV_WILLNEED twins, answer over the
+//      same ranges and keep the hull the walk turns down; hint_cluster_if_dense() is the door FNX_ZB_LOOKAHEAD goes
+//      through now, and it turns a refused hull down too -- run/20261227-182945 measured the wide hint over such a
+//      hull as a slowdown of the pass that receives it (the same 48.82 GiB of prewarm at 13,111.8 ms against
+//      17,918.7 ms, because the hull names 1.2847 - 1.3203 times the bytes the walk walks (the 48-layer mean at k = 3 and k = 4)
+//      and shares one drive with it).
+//      That rule is one function now (cluster_hull_fits), and the mother-shaped slice -- half of every gate/up
+//      matrix, half of every down row's blocks, which is how two cards summing fp16 read the shipping file -- is
+//      refused from 2 rows up: the warm-ups therefore walk those rows and ask the drive for no byte of gap.
 //   5. The cut a window does -- one row's two card slices, back to back in one page-locked line -- lands byte for byte
 //      the same whether one thread walks it or the rows are spread over eight.
 //   6. Fail-closed: a row the geometry cannot answer reports FAILED in parallel exactly where it would have failed
@@ -204,12 +208,47 @@ int main() {
               "4: the hint refuses exactly the ranges read_spans() refuses");
         check(m.g == keep_g && m.u == keep_u && m.d == keep_d, "4: a hint writes nothing to the model's mapping");
 
+        // The door FNX_ZB_LOOKAHEAD stands on now (run/20261227-182945): a read-ahead may keep a hull only while
+        // that hull stays inside 5/4 of the bytes the walk walks. The ranges above that answer hint_cluster() with a
+        // wide fetch answer hint_cluster_if_dense() with 0 -- no madvise at all -- because the neighbour's bytes a
+        // refused hull names are pages this pass will never read, and asking for them slowed the walk that follows.
+        check(fnx::expert_fill::hint_cluster_if_dense(card0, 0, 3) == 0,
+              "4: a refused hull is not read ahead wide -- the ask stops at the rows it walks");
+        check(fnx::expert_fill::hint_cluster_if_dense(card1, 4, 12) == 0,
+              "4: the other card's half-slices are not read ahead wide either");
+        check(fnx::expert_fill::hint_cluster_if_dense(refused, 0, 3) == 0,
+              "4: a refused geometry answers the dense read-ahead with 0 too");
+        check(fnx::expert_fill::hint_cluster_if_dense(whole, 0, 3) >= 1,
+              "4: a hull that IS the row walk is still read ahead as one wide fetch");
+        check(fnx::expert_fill::hint_cluster_if_dense(card0, 5, 6) >= 1,
+              "4: a run of one row is always dense, so a lone row is still hinted");
+        check(fnx::expert_fill::hint_cluster_if_dense(card0, 3, 3) == 0 &&
+                      fnx::expert_fill::hint_cluster_if_dense(card0, -1, 3) == 0 &&
+                      fnx::expert_fill::hint_cluster_if_dense(card0, 0, kNexp + 1) == 0,
+              "4: the dense read-ahead refuses exactly the ranges read_spans() refuses");
+        {
+            // Which ranges get a fetch must be cluster_hull_fits()'s answer and nothing else: one more ruler a
+            // reader would have to trust is one ruler that can drift from the walk.
+            bool dense_hint_agrees = true;
+            const fnx::expert_fill::RowGeo* dh[4] = {&card0, &card1, &whole, &refused};
+            for (const fnx::expert_fill::RowGeo* g : dh)
+                for (long long a = -1; a < kNexp; ++a)
+                    for (long long b = a; b <= kNexp + 1; ++b)
+                        if ((fnx::expert_fill::hint_cluster_if_dense(*g, a, b) >= 1) !=
+                            fnx::expert_fill::cluster_hull_fits(*g, a, b)) dense_hint_agrees = false;
+            check(dense_hint_agrees,
+                  "4: the dense read-ahead fires for exactly the ranges the 5/4 door lets through, every geometry");
+            check(m.g == keep_g && m.u == keep_u && m.d == keep_d,
+                  "4: none of that wrote a byte of the model's mapping either");
+        }
+
         // The shipping mother model's proportions, said in this file's small numbers: a card owning HALF of every
         // gate and up matrix (card_split.hpp's ff_lo: 320 of 640 rows) and HALF of every down row's blocks (10 of
         // 20), which is how two cards summing in fp16 read the mother file's blk.N.ffn_gate_exps.weight
         // [2560, 640, 512] and blk.N.ffn_down_exps.weight [640, 2560, 512]. Said as the 5/4 rule, that shape is
-        // refused from 2 rows up -- so FNX_ZB_CLUSTER_MIN_ROWS on this model can only ever reach the hint door,
-        // which is what warm_streamed_rows() and zb_warm_experts() now take instead of walking the hull.
+        // refused from 2 rows up -- so FNX_ZB_CLUSTER_MIN_ROWS on this model never reaches the wide door at all,
+        // which is why the warm-ups walk these rows rather than hint the hull: the hint door is shut by the same
+        // 5/4 rule (hint_cluster_if_dense), and only the cut's parallelism and a wide walk that really fits remain.
         const fnx::expert_fill::RowGeo mother = make_geo(m, 0, kFF / 2, 0, 2);
         check(mother.ok && mother.half * 2 == mother.src_mat_gu && mother.rb_dn * 2 == mother.src_row_dn,
               "4: the mother-shaped slice owns half of the gate/up matrix and half of a down row's blocks");

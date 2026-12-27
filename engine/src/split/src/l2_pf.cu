@@ -2112,13 +2112,19 @@ static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
     // split_warm_runs() is what keeps the grouping from being bought with the parallelism: the parts tile their run,
     // every part is still one sequential request of its own, and the fan-out gets cut_threads() items again (the desk
     // walks the collapse and the repair as a unit -- zb_cluster_fill_test case 7).
-    //   (2) the wide walk the grouping exists for never runs on THIS model. cluster_hull_fits() shows why in one
-    // line of arithmetic: a card owns half of every gate and up matrix, so k consecutive experts hull 2 - 1/k of the
-    // bytes the row-by-row walk names -- past 5/4 from k = 2 up -- and the down slices only add ~1.0. So a refused
-    // part gets the other door as well: hint_cluster(), MADV_WILLNEED over exactly the range about to be walked,
-    // which starts the fetch and waits for no page (the same hints answered 3.1 ms in 47 calls for the 47.78 GiB
-    // run/20261227-164227's FNX_ZB_LOOKAHEAD named). The neighbour's bytes that hull names are the same pass's other
-    // geometry's own rows: one fetch, nobody waiting. Then the walk stays the walk it always was.
+    //   (2) the wide walk the grouping exists for never runs on THIS model, and a refused hull must not be read
+    // ahead either. cluster_hull_fits() shows the first half in one line of arithmetic: a card owns half of every
+    // gate and up matrix, so k consecutive experts hull 2 - 1/k of the bytes the row-by-row walk names -- past 5/4
+    // from k = 2 up -- and the down slices only add ~1.0. run/20261227-182945 answered the second half: handing
+    // those refused parts a hull-wide MADV_WILLNEED made the SAME walk slower, because the fetch it starts names
+    // 1.2847 - 1.3203 times the bytes the walk walks (the 48-layer mean at k = 3 and k = 4, logs/tmp/s8a_hull_k.json)
+    // and shares one drive and one page cache with it. The 48.82 GiB prewarm went 13,111.8 ms (3.72 GiB/s) with the hint shut to 17,918.7 ms (2.72 GiB/s)
+    // with it open, the long prompt's wall clock went 23,659.0 ms -> 28,774.2 ms, and the tier read 1.92 GiB more
+    // cold rows in the same pass (12.61 GiB -> 14.53 GiB) because the gap pages had pushed the useful ones out.
+    // A refused part therefore walks its rows and asks for nothing wider; only a hull that fits the 5/4 door is
+    // read as one wide span. The gain that remains is the cut's own parallelism, which moved the other way in
+    // every one of those passes ("slot rows cut and copied" 10,356.6 ms -> 5,677.8 ms at boot, 9,514.3 ms inside
+    // the served prompt).
     std::vector<fnx::seat::WarmRun> parts;
     fnx::seat::split_warm_runs(w.runs, fnx::seat::cut_threads(), cluster_min, parts);
     fnx::seat::fan_out((int) parts.size(), fnx::seat::cut_threads(), [&](int a, int b) {
@@ -2128,36 +2134,51 @@ static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
             if (fnx::seat::cluster_worth(r.count, cluster_min)) {
                 if (fnx::expert_fill::touch_cluster(fg, r.first, r.first + r.count))
                     continue;   // one wide span for the whole part
-                (void) fnx::expert_fill::hint_cluster(fg, r.first, r.first + r.count);   // refused hull: read ahead, don't wait
+                // refused hull: no read-ahead either. MADV_WILLNEED over the hull is what the paragraph above
+                // measures at +4,806.9 ms of this same counter, and the walk below names exactly its own bytes.
             }
             for (long long e = r.first; e < r.first + r.count; ++e)
-                (void) fnx::expert_fill::touch_row(fg, e);   // below the threshold, or a range this geometry cannot name
+                (void) fnx::expert_fill::touch_row(fg, e);   // below the threshold, refused hull, or unnameable
         }
     });
 }
 
-// FNX_ZB_LOOKAHEAD's read-ahead, run the way a read-ahead was always meant to run: the same runs warm_streamed_rows()
-// groups, handed to the kernel as hints instead of walked. hint_cluster()/hint_row() name the ranges with
-// madvise(MADV_WILLNEED), which starts the fetch and returns without faulting one page, so a cold next layer costs
-// a handful of calls now rather than a walk the copies have to wait behind. Nothing here is split across threads:
-// one wide hint per run is already cheaper than the walk it replaces (run/20261227-164227: 3.1 ms / 47 calls for
-// 47.78 GiB named), and a hint never waits, so there is no latency for threads to hide. What it replaced was:
-// run/20261227-124508 warmed these same rows through the blocking path from inside fill_slot() and answered
-// 41,637.4 ms in 47 calls for the 47.78 GiB it named -- 1.15 GiB/s, the speed cold pages arrive at here -- and the
-// wall clock took all of it: "warm: the prompt path" went 27,769.6 ms -> 55,366.0 ms while the phases outside the
-// fills moved by at most 1.5 s. A hint promises
-// nothing: pages that did not arrive in time are walked by the layer's own prewarm exactly as before, and pages
-// that did make it are cache hits when the copies ask. Nothing is allocated and no stream is named.
+// FNX_ZB_LOOKAHEAD's read-ahead, run the way a read-ahead was always meant to run: the same runs
+// warm_streamed_rows() groups, handed to the kernel as hints instead of walked. hint_cluster_if_dense() names a
+// dense range with madvise(MADV_WILLNEED), which starts the fetch and returns without faulting one page, so a cold
+// next layer costs a handful of calls now rather than a walk the copies have to wait behind. Nothing here is split
+// across threads: one wide hint per dense run is already cheaper than the walk it replaces (run/20261227-164227:
+// 3.1 ms / 47 calls for 47.78 GiB named), and a hint never waits, so there is no latency for threads to hide.
+// What it replaced was: run/20261227-124508 warmed these same rows through the blocking path from inside
+// fill_slot() and answered 41,637.4 ms in 47 calls for the 47.78 GiB it named -- 1.15 GiB/s, the speed cold pages
+// arrive at here -- and the wall clock took all of it: "warm: the prompt path" went 27,769.6 ms -> 55,366.0 ms
+// while the phases outside the fills moved by at most 1.5 s.
+//
+// What run/20261227-182945 added: the hint may not keep a refused hull either. Asking for it cost the pass that
+// RECEIVES the pages, not the pass that asks -- the counter reads 3.2 ms because asking is a syscall, while the
+// fetch it started slowed the next layer's own prewarm by +3,610.7 ms (the long pass went 14,353.2 ms with this
+// knob shut and the same walk on, to 17,963.9 ms with it open) and the served prompt by +3,244.7 ms (28,774.2 ms
+// -> 32,018.9 ms). So only a hull inside cluster_hull_fits()'s 5/4 door is asked for; a refused run
+// asks for nothing at all, and the layer's own prewarm walks its rows when it arrives (row-unit hints are not the
+// substitute either: 24,320 streamed rows x 3 spans is 72,960 madvise calls for ONE layer's read-ahead, 3.11 s of
+// syscalls per pass at the measured floor of 0.906 us each -- logs/tmp/s8a_madvise_bench.txt, and that floor was
+// measured with every page already resident, so the fetch would be priced on top of it). A bank's promised rows
+// are still advised above, dense by construction and one call per bank file.
+//
+// A hint promises nothing: pages that did not arrive in time are walked by the layer's own prewarm exactly as
+// before, and pages that did make it are cache hits when the copies ask. Nothing is allocated and no stream is
+// named. On a two-card fp16-sliced mother no next-layer hull is dense, so the knob lands where OFF is and asks
+// the drive for no extra byte; where consecutive experts really do sit end to end (single-card geometries, and
+// the .bank128 clusters this engine packs itself) the dense door opens and the read-ahead pays.
 static void hint_streamed_rows(int q, const std::vector<Piece>& v) {
     advise_bank_row_runs(q, v);   // already a request, never a wait
     WarmLists w;
     build_warm_runs(q, v, w);
     for (const fnx::seat::WarmRun& r : w.runs) {
         const fnx::expert_fill::RowGeo& fg = *w.by[(size_t) r.owner].geo;
-        if (fnx::expert_fill::hint_cluster(fg, r.first, r.first + r.count))
-            continue;   // the hull is free to a hint: one wide fetch, nobody waiting on it
-        for (long long e = r.first; e < r.first + r.count; ++e)
-            (void) fnx::expert_fill::hint_row(fg, e);   // a range this geometry cannot name is hinted row by row
+        // One wide fetch for a dense hull, and NOTHING for a refused one: the gaps a refused hull names are
+        // exactly the bytes run/20261227-182945 measured at +8,813.5 ms of the receiving layer's prewarm.
+        (void) fnx::expert_fill::hint_cluster_if_dense(fg, r.first, r.first + r.count);
     }
 }
 

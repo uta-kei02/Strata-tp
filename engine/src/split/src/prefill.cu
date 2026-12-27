@@ -1501,11 +1501,14 @@ void Engine::df2_prompt_tap(int, int, int, int, CardBuf&, const float*, const fl
 // threshold. read_spans() already answers a range of experts and coalesce_spans() already folds the spans that touch
 // into whole runs, so a run of consecutive rows costs the drive one big sequential request instead of N strided ones
 // (logs/tmp/s4f_io_bench.txt: 197.1 -> 376.5 MiB/s cold as the request gets wider). A run whose hull the geometry
-// refuses is read ahead with hint_cluster() and then touched row by row; a run below the threshold -- and every run,
-// with the knob off -- is touched one row at a time exactly as it always was. Runs are cut into parts before the
-// fan-out either way, because fan_out() spreads ITEMS and a cold pool is usually one consecutive run. No bank is
-// asked here: the prompt path's cold pool reads the model's own mapping, and a row a cut bank answers never reaches
-// this warm-up.
+// refuses is touched row by row and asked for NOTHING wider -- run/20261227-182945 measured the hull-wide read-ahead
+// over such a run at +4,806.9 ms of the same walk over the same bytes, because the hull names 1.2847 - 1.3203 times
+// the bytes the walk walks (48-layer mean at k = 3 and k = 4) and the extra fetch shares one drive with it
+// (l2_pf.cu's warm_streamed_rows carries the full numbers). A run below the threshold -- and every run, with the
+// knob off -- is touched one row at a time exactly as
+// it always was. Runs are cut into parts before the fan-out either way, because fan_out() spreads ITEMS and a cold
+// pool is usually one consecutive run. No bank is asked here: the prompt path's cold pool reads the model's own
+// mapping, and a row a cut bank answers never reaches this warm-up.
 static void zb_warm_experts(const fnx::expert_fill::RowGeo& geo, const std::vector<long long>& exps) {
     const int cluster_min = fnx::seat::zb_cluster_min_rows();
     if (cluster_min <= 0) {
@@ -1517,8 +1520,9 @@ static void zb_warm_experts(const fnx::expert_fill::RowGeo& geo, const std::vect
     std::vector<fnx::seat::WarmRun> runs;
     fnx::seat::warm_runs(0, exps, [](long long) { return true; }, runs);
     // The same two fixes warm_streamed_rows() needed (see its comment for the run/20261227-164227 numbers): cut the
-    // runs into parts so the fan-out has one item per worker again, and hand a refused hull to the non-blocking
-    // read-ahead instead of walking it -- on a two-card fp16 model every hull of 2 or more rows is refused.
+    // runs into parts so the fan-out has one item per worker again, and keep a refused hull inside the narrow walk:
+    // on a two-card fp16 model every hull of 2 or more rows is refused, and hinting it wide is what
+    // run/20261227-182945 measured as a slowdown of the very walk that follows it.
     std::vector<fnx::seat::WarmRun> parts;
     fnx::seat::split_warm_runs(runs, fnx::seat::cut_threads(), cluster_min, parts);
     fnx::seat::fan_out((int) parts.size(), fnx::seat::cut_threads(), [&](int a, int b) {
@@ -1527,10 +1531,10 @@ static void zb_warm_experts(const fnx::expert_fill::RowGeo& geo, const std::vect
             if (fnx::seat::cluster_worth(r.count, cluster_min)) {
                 if (fnx::expert_fill::touch_cluster(geo, r.first, r.first + r.count))
                     continue;   // one wide span for the whole part
-                (void) fnx::expert_fill::hint_cluster(geo, r.first, r.first + r.count);   // refused hull: read ahead, don't wait
+                // refused hull: no read-ahead either, for the reason the comment above this function names.
             }
             for (long long e = r.first; e < r.first + r.count; ++e)
-                (void) fnx::expert_fill::touch_row(geo, e);   // under the threshold, or a range the tensors cannot name
+                (void) fnx::expert_fill::touch_row(geo, e);   // under the threshold, refused hull, or unnameable
         }
     });
 }
