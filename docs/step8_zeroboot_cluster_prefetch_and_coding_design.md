@@ -8,7 +8,7 @@
 - **「母艦エキスパートを 1 個ずつ退役させる」構想は取り下げる。** 退役は L1 席の再配線を毎回組み替えることになり、決定性（`docs/step1_unified_128m_bank_design.md` 4.1.5）と会話継続性の両方で代价が大きい。代わりに **`FNX_ZERO_BOOT=1`（空席起動）＋ 128 MiB 単位書き戻しゼロの自動置換** を基本運用にする。どちらの仕組みもすでに実在する（`engine/src/split/src/zero_boot.hpp:1-16`、`engine/src/split/src/l6_direct.hpp:1-19`、`engine/src/split/src/l3_pool.hpp:1-24`）。
 - 母艦は **Qwen3.8（`qwen4exp` / A6B 系・48 層・$d_{model}=2560$・512 専門家）のまま固定**する。実測のフィンガープリントは `sha256:32a3beb2dba37d44…`（`logs/tmp/step8_probe/qwen_hint.json`）。Step 7 までで確立した `@mf<mother16>` 刻印（PR #23 の 3 独立席）はこの母艦指紋に紐づいているので、母艦を変えないことがそのまま資産の続性になる。
 - **柱 1（Step 8a）**は、ゼロブート時のコールド充填が **行の cut だけ単一スレッド**のままとになっている点（`engine/src/split/src/prefill.cu:1921-1944`、`:1974-1976`、`engine/src/split/src/l2_pf.cu:2271-2317`）を、**既存の `fan_out` / `cut_threads()`（既定 8 本）でロック外並列化**し、連続 3 行以上を **1 本の連続範囲へまとめるクラスタ一括読取り**と**次層先読み**で駆動遅延を縮める。すべて opt-in・既定 OFF。
-- **柱 2（Step 8b）**は、DeepSeek-V4.1-Flash を教師にして **Qwen3.8 の表現空間へ少数エキスパート（または `LOWRANK_DELTA` 差分）を機能蒸留**し、`.bank128` 結晶 → 無停止 `republish` で着地させ、**コード生成だけを目標に**効かせるパイロット。Step 7 の幾何蒸留（重み変換）と `xmoe_rw` の機能蒸留（活性タップ）は役割が違うので、§4.1 で分工を明確にした。
+- **柱 2（Step 8b）**は、**任意のドナーモデルの「振る舞い」を母艦の表現空間へ機能蒸留し、デコードと並走しながら段階的に効かせる**ライブ蒸留の設計（§4.8）。4 段 — ①ゼロブート起点、②L1 昇格トリガによる自動フォーク（`alpha=0` の恒等開始）、③`L2` 一時借用によるドナー教師採取とオンライン蒸留、④品質ゲートを通った分だけを `@mf<mother16>` 刻印の `.bank128` へ結晶化して 4 ms 無停止 `republish` で有効化 — を、モデル名・モダリティ名に依存しない形で定める。第 1 段の検証検体として DeepSeek-V4.1-Flash を教師に **Qwen3.8 の表現空間へ少数エキスパート（または `LOWRANK_DELTA` 差分）を機能蒸留**し、コード生成だけを目標に効かせる（§4.4 の案 A）。Step 7 の幾何蒸留（重み変換）と `xmoe_rw` の機能蒸留（活性タップ）は役割が違うので、§4.1 で分工を明確にした。
 - **柱 3（Step 8c）**は本番 `8010` への昇格手順。本番は今も 2026-12-22 ビルド（MD5 `7eb606540e4b51cf0e62c7dc9229582f`）で動いており、`out/Strata` の出荷コピー（`443db65350dbde071a851c9350f419be`）とは別物。**両者の `cuobjdump -arch sm_75` リソース表は 7,533 行で完全一致（差分 0 行）**なので、昇格は「カーネル変更なし・ホスト側のみ」であることを根拠にできる。
 - 実装着手前に人間が確定すべき判断点は 4 件（§7）。各項の 1 行目が推奨案。
 
@@ -60,6 +60,7 @@ flowchart LR
 
 - 柱 1 は **土台の速度**。柱 2 はその土台の上に **新しい能力を載せる**。柱 3 は **載せたものを本番へ運ぶ**。
 - 柱 2 が生む結晶は Step 7 と同じ出口（`bank_split` → `l7_adopt` → `.lock` → `republish`）を使うので、新しい永続形式は増やさない。
+- 柱 2 は「1 回蒸留して載せて終わり」ではなく **§4.8 のライフサイクル**として回す（熱くなった席をフォーク → ドナーを L2 へ一時借用して教師信号を採取 → 品質ゲート → 4 ms 無停止 `republish` で段階的に有効化）。母艦もドナーも検体名にすぎず、仕組みの側は任意の組み合わせで不変。
 
 ### 1.3 非スコープ
 
@@ -220,10 +221,48 @@ flowchart LR
 
 **arm 構成の改定（Run 22b）**: 「並列 + クラスタ単体の純粋な短縮効果」と「先読みの上乗せ」を分けて測るため、**arm1 = 8a OFF / arm2 = `CUT_PARALLEL=1` + `CLUSTER_MIN_ROWS=3`（先読みなし）/ arm3 = arm2 + `LOOKAHEAD=1`** へ改めた。判定は 20 本（`s8a_arm_cut`・`s8a_answer_cut`・`s8a_lookahead_worth`・`s8a_lookahead_async` を追加、`s8a_arm_cool`・`s8a_answer_cool`・`s8a_bank_cool_effect` を廃止）。
 
+### 3.8 実機 Gate C run/20261227-142654 の一次実測と、ランナー 3 件の根治（2026-12-27）
+
+`--step8a-only` / **PASS 73 / WARN 6 / FAIL 3**（`logs/tmp/gatec_step1/run/20261227-142654/`）。**エンジン側は無変更**（stage MD5 `bf9cd9228ead86846d3fbea097268862` のまま・`cuobjdump` 差分 0 行を維持）。残った FAIL 3 件は**すべてランナー側の比較・解析**で、Step 8a の実装は狙いどおりの動作だった。
+
+**Run 22b の 3 arm 実測**（`s8a/arm_{s8aoff,s8acut,s8apara}.txt` / 共通 `FNX_ZERO_BOOT=1 FNX_L4_PF_BANK=1 FNX_PF_TIMING=1 FNX_L4_CATALOG=<4a のクリーン台帳>`）
+
+| 測定 | arm1（8a OFF） | arm2（`CUT_PARALLEL` + `CLUSTER_MIN_ROWS=3`） | arm3（arm2 + `LOOKAHEAD=1`） |
+|---|---|---|---|
+| `l2pf: slot rows prewarmed from the file` | 14,267.1 ms / 48 calls / 48.82 GiB（**3.42 GiB/s**） | 46,588.8 ms / 48 / 48.82（**1.05 GiB/s**） | 48,387.2 ms / 48 / 48.82（1.01 GiB/s） |
+| `l2pf: slot rows cut and copied` | 10,202.7 ms / 48 | **9,547.6 ms / 48（-6.4%）** | 9,727.1 ms / 48 |
+| `l2pf: next layer rows prewarmed from the file` | 印字 0 行 | 印字 0 行 | **2.9 ms / 47 calls**（同期実装だった run/20261227-124508 の 41,637.4 ms の **0.007%**） |
+| `sfnx: loaded in` | 57.2 s | 91.2 s | 91.9 s |
+| 長文 prompt（1,794 token）の `prompt_ms` | 20,683.8 ms | 38,257.2 ms | **35,208.6 ms（arm2 比 -3,048.6 ms / -8.0%）** |
+| 起動前の `Cached` | 27,099,632 kB | 41,696,328 kB | 39,025,552 kB |
+| `/proc/sys/vm/drop_caches` | denied | denied | denied |
+| prompt で bank から供給した行 / MiB / pass | 72,576 行 / 147,635 MiB / 3 | 73,344 / 149,189 / 3 | 73,216 / 148,929 / 3 |
+
+- **成果 1（`s8a_cut_shorten` PASS）**: **cut 並列 + 連続 3 行 cluster** で `l2pf: slot rows cut and copied` が **10,202.7 → 9,547.6 ms（-6.4%）**。この判定は `hard` mode なので短縮しなければ FAIL になる。
+- **成果 2（`s8a_lookahead_async` PASS）**: 次層要求を `madvise(MADV_WILLNEED)` の非同期 hint へ改めた効果で next-layer が **41,637.4 ms → 2.9 ms**（自層 prewarm 46,588.8 ms の **0.0%** / 上限 25%）。`fill_slot` を止める読みでは無くなったことが機械的に検出できる。
+- **成果 3（同条件コールドの wall clock）**: 同じコールド条件の **arm2 → arm3** で長文 `prompt_ms` が **38,257.2 → 35,208.6 ms（-3,048.6 ms / -8.0%）**。`s8a_lookahead_worth` は 56,136.4 → 58,117.2 ms = +3.5% の WARN（許容 15% 以内）で、**仕事を増やさずに壁時計を 3.0 s 縮めた**側の実測として決着した。
+- 生成文: arm3 は arm2 と 1 バイト一致（`s8a_answer_para` / sha256 `9489fc930bdd131d…`）、arm ごとの同一プロセス内 greedy 2 本も一致（`89820370d032d660…`）。arm1 と arm2 の長文 sha は greedy near-tie で WARN（§3.7 に記録した「同一 8010 バイナリでも run 間で sha が動く」実測事実と同じ）。`Xid 0`・全 44 バンク active・原本 20 leaf 不変・`8010` 自動復旧。
+
+**FAIL 3 件はすべてランナー側（`logs/tmp/gatec_step1/run_gatec_step1.sh`）**
+
+1. **`s8a_off_quiet` の `?` 誤判定** — 判定が使っていた `S8A_NEXTC` が `NEXT_MS`（ms 値）を読む行になっており、`FNX_ZB_LOOKAHEAD` 未設定の arm2 は印字 0 行なので `s8a_trace` が返す `? 0 0` の `?` を calls 数と誤認、「`0` 以外 = 印字が出た」として FAIL した（`summary.txt:96` の原文は `arm1 0 calls / arm2 ? calls`）。判定単位は **load trace の印字行数**なので、arm 記録へ `NEXT_LINES`（`grep -cF -- '- l2pf: next layer rows prewarmed from the file ' "$ENG_LOG"` の実測行数）を追加し、`s8a_no_print()`（未印字 = `?` / 空 / `0`）と `s8a_next_printed()`（行数で判定。行数キーの無い記録は calls と ms がともに未印字なら 0 行と同じ答えを返す後方互換）を新設して、**印字が 1 行以上出た arm だけを FAIL** にした。
+2. **`s8a_warm_total` と `s8a_prompt_ms` の異条件比較** — `/proc/sys/vm/drop_caches` は `0200 root` でこの環境の運用者から書けないため、arm1 だけが停止直前まで稼働していた `8010` が載せた重みのページキャッシュで warm に起き（prewarm 48.82 GiB が **3.42 GiB/s**）、arm2 / arm3 はコールド（**1.05 / 1.01 GiB/s**）。arm1 をまたいだ合計は +129.4%、`prompt_ms` は +70.2% と見え、8a の良否を測れない（run/20261227-124508 の +105.3% / +101.5% も同じ形）。**`S8A_FAIR`（3 arm すべてで drop を書けたか）で比較ペアを選ぶ**形へ統一し、書けない環境では**同じコールド条件の arm2 → arm3** で判定する。arm1 の生値は消さず `参考対照` として同じ verdict 行に残し、arm 記録の `PREBOOT_CACHE_KB`（27,099,632 / 41,696,328 / 39,025,552 kB）で warm / cold の区別を summary から読めるようにした。`s8a_load_seconds` はすでに arm2 → arm3 で +0.8%（WARN）だった。
+3. **`drop_caches` 試行の stderr 騒音** — `echo 3 > /proc/sys/vm/drop_caches 2>/dev/null` では「書き込みを開く失敗」を黙らせられない（stderr の再設定は open が失敗した**あと**に効く）ため、`{ echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null` へ改め、`DROP_CACHES=denied` の記録だけが残るようにした。
+
+**mock / 変異の追従**（`logs/tmp/gatec_step1/mock/mock_check.sh` / `logs/tmp/s7b_mock_mutation.sh`）
+
+- 静的検査を 18 → **21 本**。`s8a_off_quiet_line_count`（印字行数で判定しているか / `NEXT_CALLS` を calls として読んでいるか / counter 名を固定した `grep -cF` で行数を採っているか）、`s8a_fair_pair_compare`（drop の可否で比較ペアを選び、arm1 の生値を参考対照として同じ行に残しているか）、`s8a_drop_caches_quiet`（open の失敗を `{ …; } 2>/dev/null` で抑えているか）。
+- fixture に**実測 3 arm の値**を採って判定の向きを固定した（`s8a_cmp_cut_shorten` = 10202.7 → 9547.6 / hard PASS、`s8a_cmp_fair_prompt` = 38.2572 → 35.2086 / PASS、`s8a_cmp_cross_prompt` = 20.6838 → 35.2086 / FAIL、`s8a_cmp_fair_warm` = 56136.4 → 58117.2 / WARN、`s8a_cmp_cross_warm` = 24469.8 → 56136.4 / FAIL、`s8a_cmp_fair_load` = 91.2 → 91.9 / WARN）。helper の実呼びは `s8a_no_print` 6 本と `s8a_next_printed` 5 本（印字あり / なし / 行数キーの無い旧記録 / 記録そのものがない arm）。
+- 変異に **(97)〜(103)** の 7 本（`off_quiet_reads_ms_as_calls` / `off_quiet_line_helper_unused` / `next_lines_count_loosened` / `warm_total_crosses_arms_again` / `prompt_ms_crosses_arms_again` / `warm_total_reference_dropped` / `drop_caches_noise_back`）。
+
+**Run 22b の arm 記録が測るもの**（再走で確認する条件）: `s8a_cut_shorten`（hard = 短縮必須）・`s8a_lookahead_async`（next-layer が自層 prewarm の 25% 以下）・`s8a_warm_total` と `s8a_prompt_ms`（drop が書けない環境では arm2 → arm3）・`s8a_off_quiet`（印字 0 行）。`FNX_ZB_BANK_COOL` は §3.7 で決着済みなので arm に入れない。
+
 
 ---
 
-## 4. Step 8b：DeepSeek 教師 → Qwen3.8 少数エキスパート機能蒸留 → 推論接続パイロット
+## 4. Step 8b：任意ドナーの「振る舞い」を母艦の表現空間へ機能蒸留し、デコードと並走して段階的に効かせる
+
+正式形は §4.8 のライブ蒸留ライフサイクル（任意の母艦 × 任意のドナーで不変）で、§4.2 〜 §4.7 はその第 1 段を検証する concrete な手順として DeepSeek-V4.1-Flash を教師・Qwen3.8 を母艦にした検体話になっている。
 
 ### 4.1 Step 7 の幾何蒸留と `xmoe_rw` の機能蒸留は別物（分工）
 
@@ -317,6 +356,50 @@ flowchart LR
 
 （この 3 本の評価は Step 8b の**新規 Gate 項目**で、既存 Gate C の項目を置き換えない。）
 
+### 4.8 完全汎用のライブ蒸留ライフサイクル（Step 8b の正式形 / 2026-12-27）
+
+§4.4 の案 A は「1 回蒸留して載せる」実験として書いたが、Step 8b の正式な形は下のライフサイクルにする。**母艦もドナーも検体名にすぎず、仕組みの側は任意の母艦 × 任意のドナーで不変**で、モデル名・モダリティ名・構成名の分岐は 1 つも足さない（境界は §1.3 と同じ）。§4.2 の実測（$d_{model}$ 2,560 vs 5,120、$d_{ff}$ 640 vs 2,304、専門家 512 vs 384、語彙 SHA 不一致）は「重みの直挿しが通用しない」ことの一次根拠であり、検体が替わっても残るのは**次元・語彙・層数の違いをブリッジで吸収する**という形だけである。
+
+```mermaid
+flowchart LR
+  BOOT["ゼロブート（Dense 核・attention・router のみ L1 常駐）"] -->|"需要駆動で流入 / 冷えた行は書き戻しゼロ自動置換"| TIERS["L1〜L5（128 MiB 仮想バンク）"]
+  TIERS -->|"L3 → L2 → L1 へ昇格した中核席を heat から検知"| FORK["フォーク生成（alpha = 0 = 恒等開始）\n母艦原本は read-only"]
+  DONOR["任意のドナーモデル"] -->|"L5 HDD → L4 NVMe を応答を止めず非同期ステージング"| BORROW["L2 一時借用（promote mode=empty / L2DEMOTE）"]
+  BORROW -->|"重みではなく教師信号だけ"| TAPS["応答テキストと h_pre / h_post タップ"]
+  TAPS --> FIT["フォーク側だけ機能蒸留（held-out で採点）"]
+  FORK --> FIT
+  FIT --> GATE{"品質ゲート（held-out / 一般会話非劣化 / 発散）"}
+  GATE -->|"通った分だけ"| CRY[".bank128 結晶（@mf<mother16> 刻印）"]
+  GATE -->|"通らなかった分は 1 バイトも効かない"| KEEP["母艦の答えたまま"]
+  CRY -->|"POST /v1/l4/catalog/reload（4 ms / allow-list スコープ）"| TIERS
+```
+
+#### 4.8.1 4 段の形と既存部品（行番号付き）
+
+| 段 | やること | 既存部品 | 新規に足すもの |
+|---|---|---|---|
+| **1. ゼロブート起点** | 母艦は Dense 核・attention・router だけを L1 に常駐させて起こし、エキスパートは需要駆動で L1〜L5（128 MiB バンク）へ流入させる。冷えた行は L3 / L4 から**書き戻しゼロで自動置換**するので、「母艦エキスパートを 1 個ずつ退役」も固定配置も存在しない | `engine/src/split/src/zero_boot.hpp:1-16`（空席起動）、`l3_pool.hpp:1-24`（解冷 pool・書き戻しゼロ）、`tier_catalog.hpp:106` の route 表と `l4_catalog.hpp` の archive 門（hot path は platter を読まない） | なし（充填の速度だけ Step 8a §3.2 で上げる） |
+| **2. L1 昇格トリガによる自動フォーク** | 回答は**まず母艦側（L1〜L4）で止めず即答を継続**する。継続トークンで熱くなり L3 → L2 → L1 へ昇格した母艦エキスパート（= 現在の文脈の中核席）を heat 統計から自動検知し、**母艦原本は read-only のまま**、その席へフォーク（`alpha = 0` の恒等開始）を 1 本生やす | 昇格・退避の実体は `l2_pf.cu` の `L2DEMOTE` / `L2PROMOTE` と victim scan（`zero_boot.hpp:99-101` は空席を最優先、次が heat 最低）。heat の読み口は `terminal/serve/server.py:10031`（`/api/expert-heat`）と `terminal/serve/expert_heat.py`。`alpha = 0` の恒等は `xmoe_rw/src/xmoe_rw/cold_clone_rw.py:7-13` | フォーク台帳（母艦行の指紋 → fork 席 → `alpha` の対応）。**母艦 GGUF への書込は 0 バイト** |
+| **3. L2 一時借用によるドナー教師採取とオンライン蒸留** | 異種ドナーは座標系・次元・語彙が違うので**重みを挿さない**。①需要の無い行は L5（HDD）→ L4（NVMe）へ**トークンを止めずに**非同期で運ぶ、②`promote(mode="empty")` で空席だけを作り `L2DEMOTE` で冷えた行を退かして L2 を一時借用し、**教師信号（応答と活性タップ）だけ**を採取、③Step 7 のブリッジ（重みの形の変換）と `xmoe_rw` 型の `h_pre` / `h_post` タップ（機能）で**フォーク側だけ**を蒸留する | 非同期ステージングは `l4_stage.hpp:1-26`（拒否をイベントに、worker が tokens を答えながら platter からコピー。`FNX_L5_STAGE_MIN` 既定 3 回）。空席借用は `l2_bank_pick.hpp:315`（`promote(mode="empty")` が arena を返す）と `l2_banks.cu:2396`、`terminal/serve/images.py:2180`（"empty" は枠だけ返す）。タップの語彙正規化は `cold_clone_rw.py:22-27`、採点は `xmoe_rw/src/xmoe_rw/jit_synthesis.py:1203-1211` と `distill_bench_methods.py:1-36` | 採取ジョブの予算と idle 窓の約束（§4.4 の 1 と同じオフライン前提。hot path 側の新規確保・新規 CUDA stream は 0） |
+| **4. デコード並走での段階的反映** | 品質ゲートを通ったフォークだけを `@mf<mother16>` 刻印の `.bank128` へ結晶化し、**4 ms の無停止 `republish`** で段階的に有効化する。通らなかったフォークは母艦の答えたまま = 1 バイトも効かない | 出口は Step 7 と同じ `tools/l7_distill.py` → `bank_split` → `l7_adopt` → `.lock`。座席名 `<base>-<node16>@mf<mother16>` と母艦刻印の規則は `tier_catalog.hpp:707-718`。reload の台帳差替は `l4_reload.hpp:15` / `:87` / `:126` と `l4_catalog.hpp:661`（`FNX_L4_CATALOG_RELOAD_ALLOW_LIST`） | ゲート合否を台帳へ反映する switch 1 本（既定 OFF） |
+
+**品質ゲート（通らなければ効かせない）**: ①held-out のコード生成セットで `delta_cos` が有意に上がる（`distill_bench_methods.py:1-36` と同じ採点関数）、②一般会話の golden 生成が 1 バイト一致、または許容内の greedy near-tie（Step 7c の `s7c_answer_vs_before` と同じ形。near-tie は §3.8 の sha 揺れ実測を上限に使う）、③発散（文字化け・`finish=length`・素数列挙型 sanity の失敗）が出たら `republish` で allow-list を外した台帳へ戻す。**ロールバックは 1 回の 4 ms reload**なので、常時稼働のまま試せる。
+
+#### 4.8.2 実装フェーズ（8b-1 → 8b-2 → 8b-3）
+
+| フェーズ | 範囲 | 触る層 | Gate |
+|---|---|---|---|
+| **8b-1（オフライン・非同期）** | ①heat 上位席（= L1 まで昇格した中核席）の検知、②ドナーの教師採取（オフライン / hot path 非接触）、③`alpha = 0` フォークの機能蒸留、④`.bank128` 結晶化と評価ゲート（§4.7 のコード生成ベンチ + 一般会話非劣化）まで。**有効化は人間が 1 回 `republish` を撃つ** | Python（`out/Strata/tools/l7_*.py` と新規の採取・適合スクリプト）と `bank_split` / `l7_adopt` の既存 CLI。**C++ / CUDA は 0 行** | Gate A（CPU 単体）・Gate B（`cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行 = C++ 非接触の一次証拠）・Gate C のオフライン段（結晶 0 枚 → 評価 → 手動 reload） |
+| **8b-2（在線・自動）** | フォーク生成と有効化を**デコードと並走**させる。①昇格イベントを受けてフォークを組み、②採取と蒸留を推論の合間（idle 窓）で回し、③ゲート通過分だけを `FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1` の **4 ms 無停止 `republish`** で自動編入、④`max_tier=L2`（判断点 3 で確定）なので L1 の席を侵食しない | Python + 既存の reload 口。engine 側へ switch を足す場合は**opt-in・既定 OFF・新規 device 資源 0**（Step 8a と同じ規律） | Gate C（§6.3 の Run 23a / 23b）で自動編入後の生成一致・`tier_free_mib`・`Xid 0`・原本非改変 |
+| **8b-3（本番）** | 8b-2 で回ったループを本番 `8010` のカタログへ移植し、§5 の手順で昇格と即時ロールバックを行う | 設定と台帳のみ（バイナリ差し替えは §5.3 の差分 0 行を根拠に separate に判断） | §5.2 の手順 + §6.3 |
+
+#### 4.8.3 8b で人間が確定すべき最小判断点（§7 の 4 点とは別に発生するもの）
+
+1. **フォーク生成のトリガ**: heat 上位 N 席（`/api/expert-heat` の上位）で定期的に組むか、**実際に L3 → L2 → L1 へ昇格した行だけ**をイベントで拾うか。**推奨は昇格イベント**（現在の中核席だけを候補にし、一般会話でしか fire しない席をフォーク台帳へ入れない）。
+2. **ドナー実行の場所**: 8b-1 は**別プロセス / 別 GPU のオフライン採取**、8b-2 で L2 一時借用（同一エンジン内）へ寄せられるかを測る。**推奨は 8b-1 の時点はオフライン**（hot path 規律と §1.3 の非スコープに触れない。借用は 8b-2 の Gate C で実測してから判断する）。
+3. **有効化の単位**: フォーク 1 席ごとに `republish` するか、まとめて 1 台帳へ括って 1 回で反映するか。**推奨は 1 台帳にまとめて 1 回の reload**（Step 7c の 4 台帳一括 `republish` / `refused 0` の実測形状をそのまま使える。席数が増えると reload あたりの台帳数が増え、`refused_ledgers` の検出も楽になる）。
+4. **コード生成専用か常時編入か**: 判断点 4 で確定した `FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1` の**台帳スコープ切替**（通常カタログ ↔ コード生成カタログの 4 ms 差替）を維持するか、1 台帳へ常時編入するか。**推奨はスコープ切替**（一般会話の生成を 1 バイトも変えないまま検証でき、発散時のロールバックが「もう 1 回 reload」で済む）。
+
 ---
 
 ## 5. Step 8c：本番 `8010` 昇格と即時ロールバック
@@ -381,9 +464,10 @@ flowchart LR
 - `--step8a` / `--step8a-only`（**Run 22a / 22b**・ランナー結線済み、**実機 Gate C は未実施**）:
   - **Run 22a（エンジン非起動）**: 4 ノブ既定 OFF を源码で一次確認（`env_says` = ちょうど `"1"` / `env_int("FNX_ZB_CLUSTER_MIN_ROWS", 0)` / clamp の 1..64）+ CPU 単体 5 本（`zb_cluster_fill_test`・`expert_fill_test`・`l3_pool_test`・`zb_fan_out_test`・`zb_page_drain_test`）+ Gate B の sm_75 収支照合 + 資産枚数。判定は `s8a_default_off` / `s8a_cpu_all` / `s8a_gate_res` / `s8a_assets`。
   - **Run 22b（stage を 3 回おこす同一条件対照）**: 共通 env は `FNX_ZERO_BOOT=1 FNX_PF_TIMING=1 FNX_L4_CATALOG=<4a のクリーン台帳> FNX_L4_PF_BANK=1`。**arm1 = 8a ノブ無し（現行）/ arm2 = `FNX_ZB_CUT_PARALLEL=1 FNX_ZB_CLUSTER_MIN_ROWS=3`（先読みなし）/ arm3 = arm2 + `FNX_ZB_LOOKAHEAD=1`**（同一プロンプト・同一 greedy）。arm を起こす前に `/proc/sys/vm/drop_caches` を試し、書けなかった arm は `DROP_CACHES=denied` と起動前 `Cached` / `MemAvailable` を arm 記録に残す（§3.7 の順序バイアス対策）。`FNX_ZB_BANK_COOL` は決着済みなので arm に入れない。
-  - 判定 20 本: `s8a_arm_off` / `s8a_arm_cut` / `s8a_arm_para`、**`s8a_cut_shorten`**（`l2pf: slot rows cut and copied` の実 ms。判定 helper は `hard` mode = **短縮しなかったら FAIL**）、`s8a_warm_total`（arm2 の prewarm + cut。先読みを足さない純粋な効果）、`s8a_lookahead_worth`（arm2 → arm3 の上乗せ = 悪化しない契約）、**`s8a_lookahead_async`**（next-layer が自層 prewarm の 25% を越えたら FAIL = 同期コピーへ戻ったことの検出。run/20261227-124508 では 41,637.4 ms = 2,827%）、`s8a_load_seconds`（`loaded in X s`。drop を書けない環境は同条件の arm2 → arm3 で判定）、`s8a_prompt_ms`、`s8a_off_quiet`（`LOOKAHEAD` を立てない arm1 / arm2 に next-layer 印字が 1 行も無いこと）、`s8a_answer_cut` / `s8a_answer_para`（生成文一致）、`s8a_repeat_*`（同一プロセス内 greedy 2 本 1 バイト一致）、**`s8a_status_keys_*`（`/v1/l2/status` キー集合不変。基準 JSON は Run 22 自身が同じ run/ から自己採取する）**、`s8a_streams_*`、`s8a_bank_rows_*`、`s8a_banks_home_*`、`s8a_src_untouched`（原本 inode / size / mtime 不変）、`s8a_restore`、`s8a_binaries`（出荷 md5 非改変）、`s8a_time`。終端で既存の `Xid 0`・全バンク active・`8010` 自動復旧を踏む。
+- 判定 20 本: `s8a_arm_off` / `s8a_arm_cut` / `s8a_arm_para`、**`s8a_cut_shorten`**（`l2pf: slot rows cut and copied` の実 ms。判定 helper は `hard` mode = **短縮しなかったら FAIL**）、`s8a_warm_total`（prewarm + cut の合計。**`/proc/sys/vm/drop_caches` が書けない環境では arm1 だけ warm なので、同じコールド条件の arm2 → arm3 で判定**し、arm1 の生値は `参考対照` として同じ行に残す）、`s8a_lookahead_worth`（arm2 → arm3 の上乗せ = 仕事を増やさない契約。run/20261227-142654 では +3.5%）、**`s8a_lookahead_async`**（next-layer が自層 prewarm の 25% を越えたら FAIL = 同期コピーへ戻ったことの検出。run/20261227-124508 では 41,637.4 ms = 2,827%、非同期 hint へ改めた run/20261227-142654 では 2.9 ms = 0.0%）、`s8a_load_seconds`（`loaded in X s`。drop を書けない環境は同条件の arm2 → arm3 で判定）、`s8a_prompt_ms`（長文 1 本の `prompt_ms`。同じく drop 不可なら arm2 → arm3。run/20261227-142654 で 38,257.2 → 35,208.6 ms = -8.0%）、**`s8a_off_quiet`**（`LOOKAHEAD` を立てない arm1 / arm2 に next-layer 印字が 1 行も無いこと。**判定単位は load trace の印字行数**で、未印字の `?` / 空 / `0` は 0 calls として扱い、印字 1 行以上だけを FAIL にする）、`s8a_answer_cut` / `s8a_answer_para`（生成文一致）、`s8a_repeat_*`（同一プロセス内 greedy 2 本 1 バイト一致）、**`s8a_status_keys_*`（`/v1/l2/status` キー集合不変。基準 JSON は Run 22 自身が同じ run/ から自己採取する）**、`s8a_streams_*`、`s8a_bank_rows_*`、`s8a_banks_home_*`、`s8a_src_untouched`（原本 inode / size / mtime 不変）、`s8a_restore`、`s8a_binaries`（出荷 md5 非改変）、`s8a_time`。終端で既存の `Xid 0`・全バンク active・`8010` 自動復旧を踏む。
   - `--step8a-only` は Run 19 / 20 / 21 を走らせない（Run 19 の門は `STEP7B_ONLY`、Run 20 の門は `STEP7C_ONLY`、Run 21 の門は `STEP8A_ONLY` で除外）。生成物は `run/<stamp>/s8a/` の中だけ。
-  - 実測は §3.7 に run/20261227-124508（cut -12.3% PASS・`BANK_COOL` 否定決着・次層同期読込 41,637.4 ms と `loaded in` +29.1 s の解析）を記録した。§3.6 の算術は**cut 側のみ実測で支持され、先読み側は同期実装だと悪化**するという反証付きで更新済み。非同期 hint へ改めた後の arm3 実測（Run 22b 再走）は未実施。
+  - 実測は §3.7 に run/20261227-124508（cut -12.3% PASS・`BANK_COOL` 否定決着・次層同期読込 41,637.4 ms と `loaded in` +29.1 s の解析）、**§3.8 に再走の run/20261227-142654（PASS 73 / WARN 6 / FAIL 3 = FAIL はランナー側 3 件だけ）**を記録した。Step 8a の実装側の到達点は **cut 並列 + 連続 3 行 cluster で -6.4%**、**次層 hint の非同期化で next-layer 41,637.4 → 2.9 ms**、**同条件コールドの arm2 → arm3 で長文 `prompt_ms` -3,048.6 ms / -8.0%** まで実測済み。§3.6 の算術は cut 側のみ実測で支持され、先読み側は同期実装だと悪化するという反証付きで更新した。
+  - mock の Run 22 静的検査は **21 本**（`s8a_off_quiet_line_count` / `s8a_fair_pair_compare` / `s8a_drop_caches_quiet` を含む）で、**実測 3 arm の値を fixture に採って判定の向きを固定**している（§3.8）。Run 22 専用の helper（`s8a_no_print` / `s8a_next_printed` / `s8a_sec_cmp` / `s8a_trace`）は mock 側で実呼び。変異は `logs/tmp/s7b_mock_mutation.sh` に (97)〜(103) を追加した。
 - `--step8b` / `--step8b-only`（Run 23a / 23b）: 結晶 0 枚基準 → 8 席結晶 → `republish` → **コード生成評価**・**golden 会話非劣化**・`tier_free_mib` 変化・結晶の `l7_adopt` 同母艦受理／別母艦拒否・座席名の重複 0。
 - Run 20 / 21 の暗黙依存を無くす（Step 7c で実際に踏み抜いたので、`--step8*-only` は単独起動で自己完結させる）。
 
@@ -452,6 +536,7 @@ flowchart LR
 | 最新 `prompt_ms` 実測 | `logs/tmp/gatec_step1/run/20261224-114533/det_s4plong{off,on}.stats` |
 
 | Step 8a 実機 Gate C（Run 22a / 22b・run/20261227-124508） | `logs/tmp/gatec_step1/run/20261227-124508/s8a/arm_{s8aoff,s8apara,s8acool}.txt`・同 run の `s8a{off,para,cool}/strata-tp.log`（`fnx: loadtrace:` 17 地点と `l2pf:` 3 節）・`l2status_*.json`・`det_*.stats` |
+| Step 8a 実機 Gate C 再走（Run 22b・run/20261227-142654 / PASS 73 / WARN 6 / FAIL 3） | `logs/tmp/gatec_step1/run/20261227-142654/s8a/arm_{s8aoff,s8acut,s8apara}.txt`（`PRE_MS` / `CUT_MS` / `NEXT_MS` / `LOADED_S` / `LONG_PROMPT_MS` / `DROP_CACHES` / `PREBOOT_CACHE_KB` / `STREAM_*`）・同 run の `s8a{off,cut,para}/strata-tp.log`・`s8a/trace_*_{pre,cut,next}.txt`・`det_*.stats`・同 run の `summary.txt`（FAIL 3 件の原文） |
 | 母艦 GGUF の専門家 1 行ぶん geometry（hull 上限の算術根拠） | ヘッダ索引のみ（テンソル本体 read 0）で読んだ gate/up 634,130 B・down 925,000 B / 48 層 / 512 専門家と、カード別 FF 断片の所有者表。`out/Strata/tools/l7_hints.py` の出力 `logs/tmp/step8_probe/qwen_hint.json` |
 | pass 当たり loadtrace・`l4fill: prefill:` | 同 run の `s4poff/strata-tp.log:160-161`・`:190-191`・`:214-215`、`s4pon/strata-tp.log:146`・`:162-163`・`:192-193`・`:215-216` |
 | 机上 I/O bench 2 本 | `logs/tmp/s4f_io_bench.txt`、`logs/tmp/s4j_io_bench.txt` |
@@ -467,8 +552,8 @@ flowchart LR
 
 ### 9.2 未確認（実測していない）
 
-1. Step 8a の 3 対策のうち **cut 並列 + 連続 3 行 cluster は実測で短縮確認**（-12.3%、§3.7）。**次層先読みは同期実装だと悪化（+27.6 s）と実測決着**し、非同期 hint へ改めた後の実時間効果は**未実測**（Run 22b 再走で `s8a_lookahead_worth` / `s8a_lookahead_async` として確定する）。
-2. ON 側 cut & copy の +4.2 s/pass の内訳は **run/20261227-124508 で押し出し競合では無い**と決着（`BANK_COOL=1` で cut / `pread` とも悪化、§3.7）。当時の ON 側悪化の主因は**次層の同期 read（41,637.4 ms）**で、非同期 hint へ改めた後の wall clock 分離は未実施。
+1. Step 8a の 3 対策のうち **cut 並列 + 連続 3 行 cluster は実測で短縮確認**（run/20261227-124508 で -12.3%、run/20261227-142654 で -6.4%、§3.7 / §3.8）。**次層先読みは同期実装だと悪化（+27.6 s）と実測決着**し、非同期 hint へ改めた後は next-layer 2.9 ms / 47 calls と、同条件コールドの arm2 → arm3 で `prompt_ms` **-8.0%** を実測（§3.8）。**未実測は 1 点だけ**: 次層 hint が page cache を実際に提前させる量（cache hit 率そのものは測っていない。`s8a_lookahead_worth` の合計仕事が +3.5% 悪化に見える理由も、arm2 が cut 単体で最も速い arm であることと切り分けていない）。
+2. ON 側 cut & copy の +4.2 s/pass の内訳は **run/20261227-124508 で押し出し競合では無い**と決着（`BANK_COOL=1` で cut / `pread` とも悪化、§3.7）。当時の ON 側悪化の主因は**次層の同期 read（41,637.4 ms）**で、非同期 hint へ改めた run/20261227-142654 では cut 側は arm1（10,202.7 ms）比で悪化していない（arm3 9,727.1 ms = arm1 比 -4.7% / arm2 9,547.6 ms 比 +1.9%）。
 3. クラスタ成立率（route が連続 3 行を作る率）。
 4. Step 8b の**教師 tap 採取コスト**（DeepSeek を HDD から読む際の採取時間）。
 5. コード生成評価ベンチの**基準点数**（まだ手元に固定資産が無い。Gate C 項目として新設する）。
@@ -483,3 +568,4 @@ flowchart LR
 | v1.1 | 2026-12-27 | 判断点 4 点を確定（§7）。**Step 8a を実装**（`zero_boot.hpp:498-574` の 4 ノブと run 組み立て、`expert_fill.hpp:285 / :299 / :350`、`l2_pf.cu:2036 / :2228-2350 / :2493-2494`、`prefill.cu:1506 / :1957-1999 / :2048-2058`、`CMakeLists.txt:241`）。§3.2 と §3.3 を実 line 番号へ更新。Gate A 実測（51 run 中 50 pass・環境既存 fail 1 件、新規 `zb_cluster_fill_test` は 35 check 0 fail、警告 0）、Gate B 実測（stage `b3d0f6490425e71ab7a7557a21a7fb15`・`cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行・シンボル 3,542 個不変）。Gate C ランナーへ `--step8a` / `--step8a-only`（Run 22a / 22b・判定 19 本）を結線し、mock へ静的 16 検査と helper 実呼び、変異 20 本を追加。実機 Gate C・出荷バイナリ差し替え・本番 `8010` 操作は未実施 |
 
 | v1.2 | 2026-12-27 | 実機 Gate C **run/20261227-124508（`--step8a-only` / PASS 71 / WARN 4 / FAIL 6）**の一次実測を §3.7 に記録。**成果**は cut 並列 + 連続 3 行 cluster で `l2pf: slot rows cut and copied` **10,413.1 → 9,134.8 ms（-12.3%）** の PASS、および `FNX_ZB_BANK_COOL=1` の **+12.2% 悪化 / `pread` も悪化**による押し出し競合仮説の否定決着。**FAIL 6 件の真因**は (1) 次層の**待ち込む read**（41,637.4 ms / 47 calls / 47.78 GiB = 1.15 GiB/s）が `fill_slot` の中で走り `warm: the prompt path` を 27,769.6 → 55,366.0 ms へ押し上げたこと（`loaded in` +29.1 s の正体。layer 前 phase は ±1.5 s）、(2) arm 間の絶対値の**順序バイアス**（arm1 の prewarm 3.25 GiB/s vs arm2 / arm3 の 1.15 GiB/s。`/proc/sys/vm/drop_caches` は運用者から書けない）、(3) `l2status_ref_off.json` を前段 Run の産物に依存（`--step8a-only` で未生成）。**根治**は ① 次層要求を `madvise(MADV_WILLNEED)` の非同期 hint へ（`l2_pf.cu:2030` / `:2126` / `:2528-2536`、`expert_fill.hpp:379` / `:386` / `:393` / `:402`）、② `touch_cluster()` の hull 上限ガード（`expert_fill.hpp:367`）、③ Run 22 自身での基準 JSON 自己採取 + 実在ガード + cold 条件記録（`DROP_CACHES` / `PREBOOT_CACHE_KB`）。§3.2・§3.3・§3.5・§6.1・§6.2・§6.3・§9.1・§9.2 を現状へ同期。Gate C ランナーは Run 22b を **arm1 = OFF / arm2 = `CUT_PARALLEL=1` + `CLUSTER_MIN_ROWS=3`（先読みなし）/ arm3 = arm2 + `LOOKAHEAD=1`** の 3 arm・判定 20 本へ改定（`s8a_arm_cut`・`s8a_answer_cut`・`s8a_lookahead_worth`・`s8a_lookahead_async` を追加、`s8a_arm_cool`・`s8a_answer_cool`・`s8a_bank_cool_effect` を廃止）し、mock 静的 18 検査（`s8a_status_ref_seeded`・`s8a_lookahead_nonblocking` を追加）と変異 9 本（(88)〜(96)）を追加。**Gate A** 実測 51 run 50 pass（環境既存 fail 1 件）・診断 0 行・`zb_cluster_fill_test` 50 check 0 fail、**Gate B** 実測 **stage MD5 `bf9cd9228ead86846d3fbea097268862`**・`cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行・シンボル 3,542 個不変。dry-run 23 モード `WARN 0 / FAIL 0`。実機 Gate C 再走・出荷バイナリ差し替え・本番 `8010` 操作は未実施 |
+| v1.3 | 2026-12-27 | 実機 Gate C 再走 **run/20261227-142654（`--step8a-only` / PASS 73 / WARN 6 / FAIL 3）**の一次実測を §3.8 に記録。**成果**は cut 並列 + 連続 3 行 cluster で `l2pf: slot rows cut and copied` **10,202.7 → 9,547.6 ms（-6.4%）**、次層先読みを待ち込まない hint へ改めたことで `l2pf: next layer rows prewarmed from the file` が **41,637.4 ms → 2.9 ms（47 calls）**、同じコールド条件の arm2 → arm3 で `warm: the prompt path` **38,257.2 → 35,208.6 ms（-3,048.6 ms / -8.0%）**、`s8a_answer_para` は 1 バイト一致、`Xid 0`。**残る FAIL 3 件はすべてランナー側**で、真因は (1) `s8a_off_quiet` が `S8A_NEXTC` を `NEXT_MS`（ミリ秒）へ取り違え、未印字の `?` を呼び出し数と誤認、(2) `s8a_warm_total` と `s8a_prompt_ms` がページキャッシュ残存で温まった arm1 とコールドの arm2 / arm3 を絶対値で比較していた（`/proc/sys/vm/drop_caches` は運用者から書けないため `DROP_CACHES=denied`、arm1 の prewarm 3.42 GiB/s vs arm2 1.13 GiB/s を `PREBOOT_CACHE_KB` 実測で確定）、(3) `drop_caches` のエラー出力騒音（`echo 3 > file 2>/dev/null` はファイルを開く失敗を黙れられない）。**根治**は Run 22b 自身に hint の印字行数 `NEXT_LINES` を記録させ、`s8a_no_print()` / `s8a_next_printed()` で「未印字 = 0 calls」を正しく扱い、比較ペアを `S8A_FAIR` で **arm2 → arm3（同じコールド条件）** へ切り替えて arm1 は参考対照として生値を明記、`drop_caches` を `{ …; } 2>/dev/null` で静粛化。mock 静的検査を 18 → **21 本**（`s8a_off_quiet_line_count`・`s8a_fair_pair_compare`・`s8a_drop_caches_quiet`）と fixture 17 本・実測値向けの固定比較 6 本へ増やし、変異 (97)〜(103) の 7 本を追加。**C++ / CUDA / stage は非接触**（stage MD5 `bf9cd9228ead86846d3fbea097268862` 不変）、`bash -n` 全本 RC=0・dry-run 23 モード `WARN 0 / FAIL 0`・mock PASS・変異 `missed=0`。§0・§1.2・§4 を **任意母艦 × 任意ドナーで不変のライブ蒸留ライフサイクル**（§4.8: ゼロブート起点 → L1 昇格トリガによる自動 fork → L2 借用によるドナー教師採取 → デコード並走で段階反映、実装 8b-1 / 8b-2 / 8b-3 と最小判断点 4 点）へ刷新。実機 Gate C 再走・出荷バイナリ差し替え・本番 `8010` 操作は未実施 |
