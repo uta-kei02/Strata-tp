@@ -352,7 +352,7 @@ flowchart LR
 ### 判断点 1: Step 8a の並列化対象（cut までやるか、read 先読みだけか）
 
 - **確定（2026-12-27）: `read` 先読みだけでなく `cut` まで並列化する**。`FNX_ZB_CUT_PARALLEL` / `FNX_ZB_CLUSTER_MIN_ROWS` / `FNX_ZB_LOOKAHEAD` / `FNX_ZB_BANK_COOL` の 4 ノブをすべて既定 OFF で実装し、Run 22b へ `FNX_ZB_BANK_COOL` の OFF vs ON 対照 arm を入れて、`.bank128` 読みが GGUF 原本のページキャッシュを押し出しているかを `s8a_bank_cool_effect` で実機切り分けできるようにした。
-- 推奨根拠: cut まで並列化する。根拠: 1 本 0.38 GiB/s / 8 本 1.90 GiB/s の実測（`expert_fill.hpp:273-279`）に対し、read 先読みだけでは ON 側 cut & copy の +4.2 s/pass（`s4pon/strata-tp.log:163`）に触れない。既存 scratch ring と event 規律（`l2_pf.cu:2150-2172`）を変えない形で入れ、bad case は fail-closed で従来 door に戻す。
+- 推奨根拠: 1 本 0.38 GiB/s / 8 本 1.90 GiB/s の実測（`expert_fill.hpp:273-279`）に対し、read 先読みだけでは ON 側 cut & copy の +4.2 s/pass（`s4pon/strata-tp.log:163`）に触れない。既存 scratch ring と event 規律（`l2_pf.cu:2150-2172`）を変えない形で入れ、bad case は fail-closed で従来 door に戻す。
 - 代替: read だけ先読み（低リスク / 利得は §3.6 計算で半分かそれ未満）。
 - 代替: cut 並列のみで `FNX_ZB_LOOKAHEAD` を切ると、pass 跨ぎ cold 化（Pass 2 / Pass 3）は残る。
 
