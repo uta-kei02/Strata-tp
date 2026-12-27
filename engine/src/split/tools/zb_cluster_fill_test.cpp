@@ -23,6 +23,15 @@
 //      the same whether one thread walks it or the rows are spread over eight.
 //   6. Fail-closed: a row the geometry cannot answer reports FAILED in parallel exactly where it would have failed
 //      alone, leaves its neighbours' bytes alone, and is never copied.
+//   7. The split a fan-out needs: one consecutive run is cut into parts of about total/threads rows -- never below
+//      the threshold -- so a wide run costs one sequential request per worker instead of one per layer.
+//   8. The door in front of that grouping (run/20261227-211500): wide_warm_parts() takes ONLY the parts the geometry
+//      will read wider than it walks, it tiles what it takes, a range belongs to one mapping and never to the card
+//      next door, and an empty answer -- which is every layer of the two-card mother, because cluster_hull_fits()
+//      refuses a hull of 2 or more rows there -- leaves the walk, the item count and the thread count exactly what
+//      the knob off leaves. The ordering the grouping would have imposed is measured at 1.20x slower in
+//      logs/tmp/s8a_walk_bench.cpp (3,977.8 MiB/s contiguous against 3,312.6 MiB/s grouped, eight threads, every
+//      page handed back before every pass).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -443,6 +452,109 @@ int main() {
         for (const fnx::seat::WarmRun& p : offparts)
             if (p.count < 1) off_wide = false;
         check(off_wide, "7: no part is empty");
+    }
+
+    // ---- 8. the door the grouping has to pass before it may move a range: only a part the geometry will really
+    //         read wider joins it, and every row it does not take stays in the piece-by-piece walk.
+    //         (run/20261227-211500: FNX_ZB_CLUSTER_MIN_ROWS=3 grouped the two-card mother's layer into parts of
+    //         total/threads rows, cluster_hull_fits() refused every one of them -- 1.3545 at layer 0, 1.3176 at
+    //         layer 2, logs/tmp/s8a_hull_k.json -- and the grouped walk that was left behind answered "l2pf: slot
+    //         rows prewarmed from the file" at 8,191.4 ms off against 17,742.9 ms on, which is that request's whole
+    //         +9,059.2 ms of prompt_ms. logs/tmp/s8a_walk_bench.cpp measures the ordering by itself, on the
+    //         mother's own row numbers and the engine's own touch_row(): 3,977.8 MiB/s piece-major against
+    //         3,312.6 MiB/s grouped, 1.20x, 19,262 minor + 71 major faults becoming 27,027 + 735.)
+    {
+        std::vector<long long> layer;
+        for (long long e = 0; e < kNexp; ++e) layer.push_back(e);
+
+        // the mother's shape: one run of the layer, cut into two parts of eight rows for a two-worker fan-out
+        std::vector<fnx::seat::WarmRun> mruns;
+        fnx::seat::warm_runs(0, layer, [](long long) { return true; }, mruns);
+        std::vector<fnx::seat::WarmRun> mparts;
+        fnx::seat::split_warm_runs(mruns, 2, 3, mparts);
+        check(mparts.size() == 2 && mparts[0].count == 8, "8: the parts stand ready for the case that needs them");
+
+        std::vector<int> mpick;
+        fnx::seat::wide_warm_parts(mparts, 3,
+                                   [&](int, long long f, int c) {
+                                       return fnx::expert_fill::cluster_hull_fits(card0, f, f + c);
+                                   },
+                                   mpick);
+        check(mpick.empty(), "8: a layer whose hulls the geometry refuses gets no wide part, so the walk stays piece-major");
+        bool refused_every = true;
+        for (const fnx::seat::WarmRun& r : mparts)
+            if (fnx::expert_fill::cluster_hull_fits(card0, r.first, r.first + r.count)) refused_every = false;
+        check(refused_every, "8: that empty answer is cluster_hull_fits()'s answer over every part, not a shorter list");
+
+        // one card owning whole matrices: the hull IS the walk, so the parts it split are taken, end to end
+        std::vector<int> wpick;
+        fnx::seat::wide_warm_parts(mparts, 3,
+                                   [&](int, long long f, int c) {
+                                       return fnx::expert_fill::cluster_hull_fits(whole, f, f + c);
+                                   },
+                                   wpick);
+        long long wrows = 0;
+        bool wide = true, ordered = true;
+        for (std::size_t i = 0; i < wpick.size(); ++i) {
+            const fnx::seat::WarmRun& r = mparts[(size_t) wpick[i]];
+            wrows += r.count;
+            if (r.count < 3) wide = false;
+            if (i && r.first <= mparts[(size_t) wpick[i - 1]].first) ordered = false;
+        }
+        check(wpick.size() == 2 && wrows == kNexp, "8: what the picker takes it tiles: no row of the layer twice, none missing");
+        check(wide, "8: every part it takes kept the threshold's width");
+        check(ordered, "8: the picked parts stay in order, which is what lets the walk skip them as ranges");
+
+        // the picker reads the geometry through fits() and nothing else, so a layer where only ONE of the two cards
+        // reads wide takes that card's parts alone -- and a range belongs to one mapping, because the same expert
+        // number in the next card's mapping is a different range of bytes
+        std::vector<fnx::seat::WarmRun> runs2;
+        fnx::seat::warm_runs(0, layer, [](long long) { return true; }, runs2);
+        fnx::seat::warm_runs(1, layer, [](long long) { return true; }, runs2);
+        std::vector<fnx::seat::WarmRun> parts2;
+        fnx::seat::split_warm_runs(runs2, 2, 3, parts2);
+        std::vector<int> pick2;
+        fnx::seat::wide_warm_parts(parts2, 3,
+                                   [&](int owner, long long f, int c) {
+                                       return fnx::expert_fill::cluster_hull_fits(owner == 0 ? card0 : whole, f, f + c);
+                                   },
+                                   pick2);
+        check(pick2.size() == 1 && parts2[(size_t) pick2[0]].owner == 1,
+              "8: only the geometry that reads wide gets a part, and the refused one keeps its rows");
+
+        // the caller's coverage test, in the caller's own shape (l2_pf.cu compares the mapping POINTER as well as the
+        // range): every row of the layer is answered exactly once -- one wide span, or one narrow walk
+        int covered = 0, walked = 0;
+        for (long long e = 0; e < kNexp; ++e)
+            for (int owner = 0; owner < 2; ++owner) {
+                const fnx::expert_fill::RowGeo* g = owner == 0 ? &card0 : &whole;
+                bool in_wide = false;
+                for (const int i : pick2) {
+                    const fnx::seat::WarmRun& r = parts2[(size_t) i];
+                    const fnx::expert_fill::RowGeo* wg = r.owner == 0 ? &card0 : &whole;
+                    if (g == wg && e >= r.first && e < r.first + r.count) {
+                        in_wide = true;
+                        break;
+                    }
+                }
+                if (in_wide) ++covered; else ++walked;
+            }
+        check(covered == kNexp && walked == kNexp,
+              "8: a wide range names one mapping's rows only; the other card's same numbers stay in the walk");
+
+        // the threshold still rules: a run below it is not taken however dense it is, and with the knob off the
+        // picker never runs at all
+        std::vector<fnx::seat::WarmRun> two;
+        fnx::seat::warm_runs(0, std::vector<long long>{0, 1}, [](long long) { return true; }, two);
+        std::vector<int> tpick;
+        fnx::seat::wide_warm_parts(two, 3, [&](int, long long f, int c) { return fnx::expert_fill::cluster_hull_fits(whole, f, f + c); }, tpick);
+        check(tpick.empty(), "8: two rows are below the threshold, dense as they are");
+        fnx::seat::wide_warm_parts(two, 1, [&](int, long long f, int c) { return fnx::expert_fill::cluster_hull_fits(whole, f, f + c); }, tpick);
+        check(tpick.size() == 1, "8: the same run at a threshold of 1 is taken");
+        fnx::seat::wide_warm_parts(two, 0, [&](int, long long f, int c) { return fnx::expert_fill::cluster_hull_fits(whole, f, f + c); }, tpick);
+        check(tpick.empty(), "8: with FNX_ZB_CLUSTER_MIN_ROWS off the picker takes nothing, so the fill never leaves its old road");
+        fnx::seat::wide_warm_parts(std::vector<fnx::seat::WarmRun>{}, 3, [&](int, long long, int) { return true; }, tpick);
+        check(tpick.empty(), "8: nothing asked for clears the list rather than keeping the last layer's answer");
     }
 
     std::printf("zb_cluster_fill_test: %d check(s) failed\n", g_fail);

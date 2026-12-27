@@ -1511,30 +1511,47 @@ void Engine::df2_prompt_tap(int, int, int, int, CardBuf&, const float*, const fl
 // mapping, and a row a cut bank answers never reaches this warm-up.
 static void zb_warm_experts(const fnx::expert_fill::RowGeo& geo, const std::vector<long long>& exps) {
     const int cluster_min = fnx::seat::zb_cluster_min_rows();
-    if (cluster_min <= 0) {
-        fnx::seat::fan_out((int) exps.size(), fnx::seat::cut_threads(), [&](int a, int b) {
-            for (int i = a; i < b; ++i) (void) fnx::expert_fill::touch_row(geo, exps[(size_t) i]);
+    // The parts this geometry will read as ONE span -- and nothing else leaves the walk the knob off walks. Empty
+    // with the knob off, and empty on a model whose hulls cluster_hull_fits() turns down, which on the shipping
+    // two-card mother is every part of total/threads rows -- 64 of this road's rows: the hull is 1.3988 times what such
+    // a part walks at layer 0, 1.3573 at layer 2, and 1.3573 - 1.5950 across the 48 layers (logs/tmp/s8a_hull_k.json). The same rule warm_streamed_rows() follows, so one rule governs both cold roads;
+    // run/20261227-211500 put the price of getting it wrong on the record there (the same 48 GiB of rows at
+    // 8,191.4 ms walked one row at a time against 17,742.9 ms walked as grouped ranges, which was that request's
+    // whole +9,059.2 ms of prompt_ms; logs/tmp/s8a_walk_bench.cpp measures the ordering alone at 1.20x), and
+    // zb_cluster_fill_test case 8 walks the picker and the coverage the pick leaves behind.
+    std::vector<fnx::seat::WarmRun> wide;
+    if (cluster_min > 0) {
+        std::vector<fnx::seat::WarmRun> runs, parts;
+        fnx::seat::warm_runs(0, exps, [](long long) { return true; }, runs);
+        fnx::seat::split_warm_runs(runs, fnx::seat::cut_threads(), cluster_min, parts);
+        std::vector<int> pick;
+        fnx::seat::wide_warm_parts(parts, cluster_min,
+                                   [&](int, long long first, int count) {
+                                       return fnx::expert_fill::cluster_hull_fits(geo, first, first + count);
+                                   },
+                                   pick);
+        for (const int i : pick) wide.push_back(parts[(size_t) i]);
+        // One wide fetch per dense part. A refused hull is walked, not read ahead: the hull-wide read is what
+        // run/20261227-182945 measured as a slowdown of the very walk that follows it.
+        fnx::seat::fan_out((int) wide.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+            for (int i = a; i < b; ++i)
+                (void) fnx::expert_fill::touch_cluster(geo, wide[(size_t) i].first,
+                                                       wide[(size_t) i].first + wide[(size_t) i].count);
         });
-        return;
     }
-    std::vector<fnx::seat::WarmRun> runs;
-    fnx::seat::warm_runs(0, exps, [](long long) { return true; }, runs);
-    // The same two fixes warm_streamed_rows() needed (see its comment for the run/20261227-164227 numbers): cut the
-    // runs into parts so the fan-out has one item per worker again, and keep a refused hull inside the narrow walk:
-    // on a two-card fp16 model every hull of 2 or more rows is refused, and hinting it wide is what
-    // run/20261227-182945 measured as a slowdown of the very walk that follows it.
-    std::vector<fnx::seat::WarmRun> parts;
-    fnx::seat::split_warm_runs(runs, fnx::seat::cut_threads(), cluster_min, parts);
-    fnx::seat::fan_out((int) parts.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+    // Every row a wide span above did not name, one at a time, in the order the cold pool listed them -- the walk
+    // this road had before Step 8a, and the walk it keeps while nothing on the layer is dense.
+    fnx::seat::fan_out((int) exps.size(), fnx::seat::cut_threads(), [&](int a, int b) {
         for (int i = a; i < b; ++i) {
-            const fnx::seat::WarmRun& r = parts[(size_t) i];
-            if (fnx::seat::cluster_worth(r.count, cluster_min)) {
-                if (fnx::expert_fill::touch_cluster(geo, r.first, r.first + r.count))
-                    continue;   // one wide span for the whole part
-                // refused hull: no read-ahead either, for the reason the comment above this function names.
-            }
-            for (long long e = r.first; e < r.first + r.count; ++e)
-                (void) fnx::expert_fill::touch_row(geo, e);   // under the threshold, refused hull, or unnameable
+            const long long e = exps[(size_t) i];
+            bool warmed_wide = false;
+            for (const fnx::seat::WarmRun& r : wide)
+                if (e >= r.first && e < r.first + r.count) {
+                    warmed_wide = true;
+                    break;
+                }
+            if (warmed_wide) continue;
+            (void) fnx::expert_fill::touch_row(geo, e);
         }
     });
 }

@@ -2071,74 +2071,101 @@ static void build_warm_runs(int q, const std::vector<Piece>& v, WarmLists& w) {
 // layer. FNX_ZB_LOOKAHEAD asks the layer after that as a hint instead -- hint_streamed_rows() below -- because
 // run/20261227-124508 measured the same walk run one layer early, paid inside a fill, at +27.6 s of prompt path.
 //
-// With FNX_ZB_CLUSTER_MIN_ROWS off this is the walk it always was: piece by piece, one narrow span per row. With it
-// on the rows are grouped first by the geometry that answers them -- a cluster may not straddle two mappings, because
-// the same expert number in the next card's mapping is a different range of bytes -- and each run of consecutive
-// experts is warmed as wide spans once it reaches the threshold. A run that does not, and a run whose hull this
-// geometry refuses, is warmed row by row -- after a non-blocking read-ahead over exactly the range it is about to
-// walk. The pages are the same pages, the decisions are the same decisions in the same order, and nothing is written.
+// With FNX_ZB_CLUSTER_MIN_ROWS off this is the walk it always was: piece by piece, one narrow span per row, one item
+// per row for the fan-out to spread. With it on, the rows are grouped by the geometry that answers them -- a cluster
+// may not straddle two mappings, because the same expert number in the next card's mapping is a different range of
+// bytes -- and ONLY a part that cluster_hull_fits() accepts is read as one wide span. Every other row stays in the
+// piece-by-piece walk in the piece order, because that ordering is what keeps a thread's request stream contiguous
+// (run/20261227-211500 and logs/tmp/s8a_walk_bench.txt put the numbers on that inside the walk below). A part the
+// geometry refuses is walked row by row and asked for NOTHING wider: the hull it would read ahead names a quarter
+// more bytes than the walk walks, and shares one drive with it. The pages are the same pages either way, the
+// decisions are the same decisions in the same order, and nothing is written.
 static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
     advise_bank_row_runs(q, v);
     const int cluster_min = fnx::seat::zb_cluster_min_rows();
-    if (cluster_min <= 0) {
-        fnx::seat::fan_out((int) v.size(), fnx::seat::cut_threads(), [&](int a, int b) {
-            for (int i = a; i < b; ++i) {
-                const Piece& pc = v[(size_t) i];
-                // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
-                // mapping, because the pages this brings in are the same RAM the model's own tables live in and nobody
-                // re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's own span
-                // this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows at 185 MiB/s
-                // because the rows it skipped arrived cold and one at a time, and the drive never saw a second request
-                // while the first was still in. Step 4f keeps the skip and moves the read-ahead out of here: the
-                // bank's spans are advised once per bank above, and this fan-out is left to the model's own mapping,
-                // which is the only thing it can warm. The promise counts only once an ask has made it, so a first
-                // pass warms every row exactly as it did before Step 4c.
-                if (!pc.geo) continue;
-                if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
-                (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
-            }
-        });
-        return;
-    }
-    WarmLists w;
-    build_warm_runs(q, v, w);
-    // run/20261227-164227 measured two separate collapses at once, and both had to be fixed for the knob to pay.
-    //   (1) fan_out() spreads ITEMS and starts min(cut_threads(), items) workers, while build_warm_runs() groups a
-    // layer's rows into maximal runs of consecutive experts: ONE item per geometry (two on this two-card model)
-    // where the same pass with the knob off hands one item per row piece. The grouping is what the fan-out has to
-    // spread, so it started 2 workers instead of 8 -- the same 48.82 GiB answered 13,431.0 ms (3.64 GiB/s) off and
-    // 49,126.7 ms (0.99 GiB/s) on, and the same pass inside a served prompt's fills went 9,100.6 -> 22,412.9 ms,
-    // 13.3 s of that request's +13,653.5 ms ("slot rows cut and copied" itself moved by 0.5 ms).
-    // split_warm_runs() is what keeps the grouping from being bought with the parallelism: the parts tile their run,
-    // every part is still one sequential request of its own, and the fan-out gets cut_threads() items again (the desk
-    // walks the collapse and the repair as a unit -- zb_cluster_fill_test case 7).
-    //   (2) the wide walk the grouping exists for never runs on THIS model, and a refused hull must not be read
-    // ahead either. cluster_hull_fits() shows the first half in one line of arithmetic: a card owns half of every
-    // gate and up matrix, so k consecutive experts hull 2 - 1/k of the bytes the row-by-row walk names -- past 5/4
-    // from k = 2 up -- and the down slices only add ~1.0. run/20261227-182945 answered the second half: handing
-    // those refused parts a hull-wide MADV_WILLNEED made the SAME walk slower, because the fetch it starts names
-    // 1.2847 - 1.3203 times the bytes the walk walks (the 48-layer mean at k = 3 and k = 4, logs/tmp/s8a_hull_k.json)
-    // and shares one drive and one page cache with it. The 48.82 GiB prewarm went 13,111.8 ms (3.72 GiB/s) with the hint shut to 17,918.7 ms (2.72 GiB/s)
-    // with it open, the long prompt's wall clock went 23,659.0 ms -> 28,774.2 ms, and the tier read 1.92 GiB more
-    // cold rows in the same pass (12.61 GiB -> 14.53 GiB) because the gap pages had pushed the useful ones out.
-    // A refused part therefore walks its rows and asks for nothing wider; only a hull that fits the 5/4 door is
-    // read as one wide span. The gain that remains is the cut's own parallelism, which moved the other way in
-    // every one of those passes ("slot rows cut and copied" 10,356.6 ms -> 5,677.8 ms at boot, 9,514.3 ms inside
-    // the served prompt).
-    std::vector<fnx::seat::WarmRun> parts;
-    fnx::seat::split_warm_runs(w.runs, fnx::seat::cut_threads(), cluster_min, parts);
-    fnx::seat::fan_out((int) parts.size(), fnx::seat::cut_threads(), [&](int a, int b) {
-        for (int i = a; i < b; ++i) {
+    // The parts of this layer's rows that a geometry will read as ONE wide span, with the mapping that answers them
+    // attached. Empty with the knob off, and empty on any model whose hulls cluster_hull_fits() turns down -- which
+    // is every layer of the shipping mother at a part of total/threads rows -- 128 rows of one mapping: the hull is
+    // 1.4020 times the bytes such a part walks at layer 0, 1.3602 at layer 2, 1.3602 - 1.5997 across the 48 layers
+    // (logs/tmp/s8a_hull_k.json). Empty means the walk below is the walk the knob off walks, ranges and
+    // thread count included.
+    struct WideSpan {
+        const fnx::expert_fill::RowGeo* geo = nullptr;
+        long long first = 0, last = 0;
+    };
+    std::vector<WideSpan> wide;
+    if (cluster_min > 0) {
+        // A cluster may not straddle two mappings -- the same expert number in the next card's mapping is a different
+        // range of bytes -- so the rows are grouped by the geometry that answers them first, and each run cut into
+        // parts so the fan-out has one sequential request per worker again (split_warm_runs(): run/20261227-164227
+        // measured the collapse it repairs at 13,431.0 ms -> 49,126.7 ms, and zb_cluster_fill_test case 7 walks it).
+        WarmLists w;
+        build_warm_runs(q, v, w);
+        std::vector<fnx::seat::WarmRun> parts;
+        fnx::seat::split_warm_runs(w.runs, fnx::seat::cut_threads(), cluster_min, parts);
+        std::vector<int> pick;
+        fnx::seat::wide_warm_parts(parts, cluster_min,
+                                   [&](int owner, long long first, int count) {
+                                       return fnx::expert_fill::cluster_hull_fits(*w.by[(size_t) owner].geo, first,
+                                                                                 first + count);
+                                   },
+                                   pick);
+        for (const int i : pick) {
             const fnx::seat::WarmRun& r = parts[(size_t) i];
-            const fnx::expert_fill::RowGeo& fg = *w.by[(size_t) r.owner].geo;
-            if (fnx::seat::cluster_worth(r.count, cluster_min)) {
-                if (fnx::expert_fill::touch_cluster(fg, r.first, r.first + r.count))
-                    continue;   // one wide span for the whole part
-                // refused hull: no read-ahead either. MADV_WILLNEED over the hull is what the paragraph above
-                // measures at +4,806.9 ms of this same counter, and the walk below names exactly its own bytes.
-            }
-            for (long long e = r.first; e < r.first + r.count; ++e)
-                (void) fnx::expert_fill::touch_row(fg, e);   // below the threshold, refused hull, or unnameable
+            wide.push_back(WideSpan{w.by[(size_t) r.owner].geo, r.first, r.first + r.count});
+        }
+        // One wide fetch per dense part, ahead of the rows around them. A refused part asks for nothing wider:
+        // MADV_WILLNEED over such a hull names 1.2847 - 1.3203 times the bytes the row walk names (the 48-layer mean
+        // at k = 3 and k = 4) and shares one drive and one page cache with it, which run/20261227-182945 measured at
+        // +4,806.9 ms of this counter and +5,202.8 ms of the request's wall clock.
+        fnx::seat::fan_out((int) wide.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+            for (int i = a; i < b; ++i)
+                (void) fnx::expert_fill::touch_cluster(*wide[(size_t) i].geo, wide[(size_t) i].first,
+                                                       wide[(size_t) i].last);
+        });
+    }
+    // Every row a wide span above did not name, warmed one piece at a time in the order the plan built the list: the
+    // walk this function had before Step 8a, and with the knob off the only walk it has.
+    //
+    // Why the ordering is the thing here, and not the bytes -- run/20261227-211500. Over the same 48.82 GiB at boot
+    // this counter answered 13,652.1 ms with FNX_ZB_CLUSTER_MIN_ROWS off and 16,793.3 ms with it on, and inside the
+    // served 1,794-token request 8,191.4 ms against 17,742.9 ms: that request's whole +9,059.2 ms of prompt_ms,
+    // while its "slot rows cut and copied" moved 824.6 ms the OTHER way. FNX_ZB_LOOKAHEAD was shut in that arm, and
+    // the fill reads FNX_ZB_CUT_PARALLEL nowhere inside this counter (l2_pf.cu:2342 is its only reading of it), so
+    // the grouping is what cost those seconds -- and it costs them by MOVING THE RANGES, not the pages. fan_out()
+    // splits ITEMS: piece by piece, one thread's successive touches are a row's card slices back to back -- card 0's
+    // half of expert e, then card 1's half of the SAME expert, which ends where expert e+1's first half begins -- so
+    // every matrix gets one contiguous sweep and each fault maps a neighbour page the next touch wants. Grouped by
+    // geometry, a thread owns total/threads consecutive experts of ONE half and jumps src_mat_gu - half bytes
+    // between its spans, and the bytes it skipped belong to another thread's range. Measured on the desk, that
+    // ordering alone: the mother's own row numbers, one file on the same ntfs3 volume, the same eight threads, the
+    // engine's own touch_row() and cluster_hull_fits(), every page handed back before every pass -- 3,977.8 MiB/s
+    // contiguous against 3,312.6 MiB/s grouped (1.20x), with the fault pair 19,262 minor + 71 major becoming 27,027
+    // + 735 because a fault around a strided reference maps fewer pages the walk wants (logs/tmp/s8a_walk_bench.cpp).
+    fnx::seat::fan_out((int) v.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+        for (int i = a; i < b; ++i) {
+            const Piece& pc = v[(size_t) i];
+            // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
+            // mapping, because the pages this brings in are the same RAM the model's own tables live in and nobody
+            // re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's own span
+            // this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows at 185 MiB/s
+            // because the rows it skipped arrived cold and one at a time, and the drive never saw a second request
+            // while the first was still in. Step 4f keeps the skip and moves the read-ahead out of here: the
+            // bank's spans are advised once per bank above, and this fan-out is left to the model's own mapping,
+            // which is the only thing it can warm. The promise counts only once an ask has made it, so a first
+            // pass warms every row exactly as it did before Step 4c.
+            if (!pc.geo) continue;
+            if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
+            // A row the wide fan-out above already read stays out of this walk: same pages, and touching them twice
+            // costs the bandwidth the copies behind are asking for.
+            bool warmed_wide = false;
+            for (const WideSpan& ws : wide)
+                if (pc.geo == ws.geo && (long long) pc.expert >= ws.first && (long long) pc.expert < ws.last) {
+                    warmed_wide = true;
+                    break;
+                }
+            if (warmed_wide) continue;
+            (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
         }
     });
 }

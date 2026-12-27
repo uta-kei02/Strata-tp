@@ -633,6 +633,42 @@ inline void split_warm_runs(const std::vector<WarmRun>& in, int threads, int min
     }
 }
 
+// Which parts of a grouped warm-up is the geometry actually going to read WIDER than it walks? A part whose hull the
+// geometry turns down is walked row by row -- and a row-by-row walk then has to stay the walk the knob off walks, one
+// item per row in the order the plan built the list, because THAT is the order which keeps one thread's request
+// stream end to end: the list is a row's card slices back to back (l2_pf.cu:2364-2377 claims pc.card == t with
+// pc.expert == rowp[0].expert), so card 0's half of expert e is followed inside the same matrix by card 1's half of
+// expert e, and that ends exactly where expert e+1's first half begins. Grouping the same rows by geometry hands one
+// thread 128 consecutive experts of ONE half, and the thread jumps src_mat_gu - half bytes between spans -- a stride
+// of two halves whose gaps belong to another thread's range.
+//
+// run/20261227-211500 priced that ordering inside the engine: the same walk answered "l2pf: slot rows prewarmed from
+// the file" in 13,652.1 ms (3.58 GiB/s) off and 16,793.3 ms (2.91 GiB/s) on at boot over 48.82 GiB, and in 8,191.4
+// ms against 17,742.9 ms inside the served 1,794-token request (48.06 GiB), which is that request's whole
+// +9,059.2 ms of prompt_ms -- while "slot rows cut and copied" moved 824.6 ms the OTHER way and FNX_ZB_CUT_PARALLEL
+// has no hand in the warm-up at all (l2_pf.cu:2342 reads it, l2_pf.cu:2304-2305 measure this counter). The ordering
+// alone, on the desk: 512 rows of the mother's own row numbers against one synthetic file on the same ntfs3 volume,
+// the same eight threads, every page of the file handed back before every pass -- 3,977.8 MiB/s piece-major against
+// 3,312.6 MiB/s grouped, 1.20x, with the fault pair moving from 19,262 minor + 71 major to 27,027 + 735 because a
+// fault around a strided reference maps fewer pages the walk wants (logs/tmp/s8a_walk_bench.cpp, the same eight
+// threads and the same touch_row() / cluster_hull_fits()). cluster_hull_fits() answers the other half of it: at a
+// part of total/threads rows -- the layer's 1,024 card slices over 8 workers, so 128 rows of one mapping -- NONE of the
+// 48 layers accepts a hull. The hull is 1.4020 times the bytes that part walks at layer 0 and 1.3602 at layer 2, and
+// 1.3602 - 1.5997 across the 48; k = 4 already refuses all 48 (1.2723 - 1.4533) and k = 3 accepts only 15 of the 48
+// (logs/tmp/s8a_hull_k.json). So on this mother the grouping at fan-out granularity bought the loss and no gain.
+//
+// Every caller therefore asks this before it fans out, and takes only the parts it will really read wide. An empty
+// answer leaves the walk, the item count and the thread count exactly what they were with the knob off, which is
+// what makes FNX_ZB_CLUSTER_MIN_ROWS unable to cost a model anything it cannot pay back.
+template <typename Fits>
+inline void wide_warm_parts(const std::vector<WarmRun>& parts, int min_rows, Fits fits, std::vector<int>& wide) {
+    wide.clear();
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const WarmRun& r = parts[i];
+        if (cluster_worth(r.count, min_rows) && fits(r.owner, r.first, r.count)) wide.push_back((int) i);
+    }
+}
+
 // Split n items over at most `threads` workers -- the calling thread included, and it takes the FIRST range while
 // the helpers take the rest. A batch of one number needs no helper at all, so it starts none. A
 // batch of nothing -- n <= 0, or a null body -- does nothing either, which is what a pass with no
