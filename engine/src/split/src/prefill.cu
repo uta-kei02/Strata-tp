@@ -1724,7 +1724,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     cold_fit = (cp.geo.gs == gs) && (cp.geo.gs + cp.geo.ds == gs + ds);
                     const fnx::l3::Stats cst = cold_pl->stats();
                     // A row is spare if the pool has a free slot, can still map one, or holds a READY row nobody is
-                    // reading: take_row_locked() let-go's exactly such a row to seat a new one (l3_pool.hpp:311-341),
+                    // reading: take_row_locked() let-go's exactly such a row to seat a new one (l3_pool.hpp:337-391),
                     // so a full-but-cold pool answers too and does not refuse a stage it could have filled.
                     cold_room = (cst.free_rows > 0) || (cst.mapped_bytes < cst.cap_bytes) ||
                                 (cst.ready_rows > cst.pinned_rows);
@@ -1963,7 +1963,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
                 int gone = 0;
                 // FNX_ZB_CUT_PARALLEL: the cold pool's claim spread over the threads the warm-up above already used.
-                // ensure() reads a row OUTSIDE its lock (l3_pool.hpp:190-197, "filled outside the lock") and one row has
+                // ensure() reads a row OUTSIDE its lock (l3_pool.hpp:191-197, "filled outside the lock") and one row has
                 // exactly one builder, so N threads claiming N different rows is N file reads at once and nothing more.
                 // The rows in flight are the kZbBatch the walk below pins before its first sync either way, so the
                 // pool's bound is not stretched; the copies stay on this thread, in this order, on p.cs. Off, the walk
