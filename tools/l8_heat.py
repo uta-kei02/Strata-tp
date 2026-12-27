@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""l8_heat.py -- Stage 1 of Step 8b-1: which seats are the centre of the conversation right now.
+
+    python3 tools/l8_heat.py --heat before.json [--heat after coding.json] --out seats.json \
+            [--top-k 8] [--hint-mother M.json] [--mother-fp sha256:...] [--url http://127.0.0.1:8010/api/expert-heat]
+
+Two ways to choose, and both read the engine's own answer rather than a guess of ours:
+
+  * one snapshot            the ranked pairs the running engine saved (`GET /api/expert-heat`,
+                            `terminal/serve/expert_heat.py:43-68`), hottest first;
+  * a before / after pair   the same ranks taken before and after the coding questions ran, so a seat that only
+                            lights up for code is separated from one that is hot for every conversation.
+
+An `/api/expert-heat` answer carries ranks and nothing else -- no counts, no "is in VRAM right now" flag
+(`expert_heat.py:5-7`, and `placement.hpp:49` says the profile file "carries a ranking and no counts").  So this
+stage never claims a row is resident; it claims only that the engine itself put this pair here.  The estimated
+size comes from the mother's own portrait (`tools/l7_hints.py`: `experts.per_expert_KiB`), and without one the
+estimate is refused rather than invented.
+
+Everything is fail-closed: no answer, a 404, a schema that moved, or fewer ranked seats than `--top-k` and the
+stage answers a reason and writes nothing.  The mother's files are only stat'ed, never opened for writing
+(`l8_contract.snapshot_paths`), and the stage that reads them is Stage 3.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import l8_contract as kc  # noqa: E402
+
+DEFAULT_TOP_K = 8          # the seat count Step 7b / 7c booted with (FNX_L2_NATURALIZE_QUOTA=8, design 4.5)
+STAGE = "8b-1.heat"
+
+
+def fetch_heat(url, timeout_s=10.0):
+    """(document, reason) for one `GET /api/expert-heat`.  Only called when `--url` was given."""
+    try:
+        with urllib.request.urlopen(url, timeout=float(timeout_s)) as done:
+            return json.loads(done.read().decode("utf-8")), ""
+    except Exception as exc:                                          # noqa: BLE001 - a refused endpoint is an answer
+        return None, "%s: %s" % (url, exc)
+
+
+def per_expert_kib(hint):
+    """The mother's own mean bytes-per-expert, from her portrait -- or None when she does not answer it."""
+    experts = (hint or {}).get("experts") or {}
+    ki = (experts.get("per_expert_KiB") or {}).get("mean")
+    if isinstance(ki, bool) or not isinstance(ki, (int, float)):
+        return None
+    return float(ki)
+
+
+def mother_shape(hint):
+    """(layers, experts_per_layer) the portrait answered, or (None, None)."""
+    dims = (hint or {}).get("dims") or {}
+    nl, ne = dims.get("block_count"), dims.get("expert_count")
+    if isinstance(nl, bool) or not isinstance(nl, int) or nl <= 0:
+        return None, None
+    if isinstance(ne, bool) or not isinstance(ne, int) or ne <= 0:
+        return None, None
+    return nl, ne
+
+
+def _index(fields):
+    return dict(((s["layer"], s["expert"]), s) for s in kc.ranked_seats(fields))
+
+
+def pick(before, after=None, top_k=DEFAULT_TOP_K, est_kib=None):
+    """The top-k seats and the reason there are not k of them.
+
+    A before / after pair ranks by rank-after minus rank-before when both snapshots rank the pair (a pair that got
+    hotter for code has a positive gain), and a pair only the "after" snapshot ranks sorts first of all: it lit up
+    for the coding questions and was not ranked by the ordinary conversation at all.  With one snapshot the rank
+    itself is the order.  Ties always fall on (layer, expert), so two runs answer the same seats."""
+    b_idx = _index(before)
+    if after is None:
+        scored = [(s["rank"], s["layer"], s["expert"], s["rank"], s["rank"])
+                for s in b_idx.values()]
+    else:
+        a_idx = _index(after)
+        seats = set(b_idx) | set(a_idx)
+        scored = []
+        for layer, expert in seats:
+            rb = b_idx.get((layer, expert), {}).get("rank", -1)
+            ra = a_idx.get((layer, expert), {}).get("rank", -1)
+            if ra < 0:
+                continue                                      # cooled out of the answer: not a candidate
+            gain = (rb - ra) if rb >= 0 else (int(before["ranked"]) + 1)
+            scored.append((-gain, layer, expert, rb, ra))
+    scored.sort()
+    chosen = scored[:int(top_k)]
+    seats = []
+    for order, item in enumerate(chosen):
+        key_gain, layer, expert, rank_before, rank_after = item
+        seats.append({"layer": layer, "expert": expert,
+                      "rank": rank_after if after is not None else rank_before,
+                      "rank_before": rank_before, "rank_after": rank_after,
+                      "gain": (-key_gain) if after is not None else 0,
+                      "order": order,
+                      "row": layer * before["experts"] + expert,
+                      "est_kib": est_kib})
+    return seats
+
+
+def build(before_doc, after_doc=None, top_k=DEFAULT_TOP_K, hint=None, mother_fp=""):
+    """(report, reason) for one selection.  reason non-empty means the stage refuses and nothing is written."""
+    before, why = kc.parse_heat(before_doc)
+    if before is None:
+        return None, why
+    after = None
+    if after_doc is not None:
+        after, why = kc.parse_heat(after_doc)
+        if after is None:
+            return None, why
+        if (after["layers"], after["experts"]) != (before["layers"], before["experts"]):
+            return None, ("the two heat answers describe different shapes (%d x %d then %d x %d): a conversation "
+                          "that changed the model is not a before / after pair"
+                          % (before["layers"], before["experts"], after["layers"], after["experts"]))
+    if before["ranked"] <= 0:
+        return None, "the engine ranked no pair at all, so there is no hot seat to fork"
+    est = per_expert_kib(hint) if hint is not None else None
+    nl, ne = mother_shape(hint) if hint is not None else (None, None)
+    if hint is not None and est is None:
+        return None, "the mother's portrait answers no experts.per_expert_KiB.mean, so a row's size cannot be estimated"
+    if hint is not None and (nl, ne) != (before["layers"], before["experts"]):
+        return None, ("the portrait describes %s layers x %s experts and the engine answered %d x %d: one mother, "
+                      "one shape" % (nl, ne, before["layers"], before["experts"]))
+    seats = pick(before, after, top_k=top_k, est_kib=est)
+    if len(seats) < int(top_k):
+        return None, ("only %d ranked seat(s) are answerable and --top-k asked for %d: widening the fork beyond the "
+                      "ranked pairs would seat a row the engine never put anywhere" % (len(seats), int(top_k)))
+    seen = set()
+    for one in seats:
+        key = (one["layer"], one["expert"])
+        if key in seen:
+            return None, "the selection names layer %d expert %d twice" % (one["layer"], one["expert"])
+        seen.add(key)
+    report = {"stage": STAGE, "top_k": int(top_k), "mode": "before_after" if after is not None else "single",
+              "layers": before["layers"], "experts_per_layer": before["experts"],
+              "ranked_before": before["ranked"], "ranked_after": (after or {}).get("ranked"),
+              "mother_fingerprint": mother_fp or "",
+              "est_kib_per_row": est,
+              "est_total_mib": (round(sum(s["est_kib"] for s in seats) / 1024.0, 3) if est is not None else None),
+              "seats": seats}
+    return report, ""
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="l8_heat.py", description=__doc__.splitlines()[0], add_help=True)
+    ap.add_argument("--heat", help="a saved GET /api/expert-heat answer (the before snapshot)")
+    ap.add_argument("--heat-after", dest="heat_after", help="the same answer taken after the coding questions ran")
+    ap.add_argument("--url", help="ask a running engine instead of reading a saved answer")
+    ap.add_argument("--hint-mother", dest="hint_mother", help="the mother's l7_hints portrait, for the size estimate")
+    ap.add_argument("--mother-fp", dest="mother_fp", default="", help="the mother's fingerprint, recorded only")
+    ap.add_argument("--top-k", dest="top_k", type=int, default=DEFAULT_TOP_K)
+    ap.add_argument("--out", help="where to write the seat table; without it the report goes to stdout only")
+    ap.add_argument("--dry-run", dest="dry_run", action="store_true", help="read and decide, write nothing")
+    args = ap.parse_args(argv)
+
+    if not args.url and not args.heat:
+        print(json.dumps({"stage": STAGE, "ok": False, "why": "nothing to read: give --heat or --url"}))
+        return 2
+    if args.top_k <= 0:
+        print(json.dumps({"stage": STAGE, "ok": False, "why": "--top-k has to ask for at least one seat"}))
+        return 2
+
+    before_doc, before_path = None, args.heat
+    if args.url:
+        before_doc, why = fetch_heat(args.url)
+        if before_doc is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+    else:
+        before_doc, why = kc.load_json(args.heat)
+        if before_doc is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+
+    after_doc = None
+    if args.heat_after:
+        after_doc, why = kc.load_json(args.heat_after)
+        if after_doc is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+
+    hint = None
+    if args.hint_mother:
+        hint, why = kc.load_json(args.hint_mother)
+        if hint is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+
+    report, why = build(before_doc, after_doc, top_k=args.top_k, hint=hint, mother_fp=args.mother_fp)
+    if report is None:
+        print(json.dumps({"stage": STAGE, "ok": False, "why": why}, ensure_ascii=False))
+        return 1
+    report["ok"] = True
+    report["inputs"] = {"heat": before_path or args.url, "heat_after": args.heat_after or "",
+                        "hint_mother": args.hint_mother or ""}
+    if args.out and not args.dry_run:
+        kc.dump_json(args.out, report)
+        report["written"] = args.out
+    elif args.dry_run:
+        report["written"] = None
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

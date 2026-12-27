@@ -1,0 +1,6 @@
+{"check": "primes", "id": "primes-20", "kind": "general", "max_tokens": 256, "primes": 20, "prompt": "List the first 20 prime numbers separated by commas, nothing else."}
+{"check": "primes", "id": "primes-10", "kind": "general", "max_tokens": 256, "primes": 10, "prompt": "List the first 10 prime numbers separated by commas, nothing else."}
+{"check": "primes", "id": "primes-30", "kind": "general", "max_tokens": 512, "primes": 30, "prompt": "List the first 30 prime numbers separated by commas, nothing else."}
+{"check": "plain", "id": "plain-greeting", "kind": "general", "max_tokens": 128, "prompt": "Say hello in one short sentence."}
+{"check": "plain", "id": "plain-unit-note", "kind": "general", "max_tokens": 256, "prompt": "Explain in two sentences what a byte is."}
+{"check": "plain", "id": "plain-recap", "kind": "general", "max_tokens": 256, "prompt": "Repeat exactly this sentence and nothing else: the cache is cold and the row is warm."}

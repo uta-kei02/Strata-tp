@@ -1,0 +1,266 @@
+"""The Step 8b-1 teacher harness (tools/l8_teacher.py): questions, a sandbox, a cache, and no opinions.
+
+The coding marks come from running the answer against the question's own test, so these cases check that the
+sandbox says yes to a working program and no to a broken one.  No endpoint is called: the HTTP path is exercised
+against a stand-in answer, and the cache path is exercised against a file.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import l8_contract as kc  # noqa: E402
+import l8_teacher as lt  # noqa: E402
+
+
+def _tmp(prefix="l8teacher-"):
+    base = os.environ.get("STRATA_TEST_TMPDIR") or None
+    if base:
+        os.makedirs(base, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+
+def _cleanup(path):
+    shutil.rmtree(path, ignore_errors=True)
+
+
+class SetsOnDisk(unittest.TestCase):
+    def test_both_shipped_sets_load(self):
+        coding = lt.load_items(lt.set_path("coding"))
+        general = lt.load_items(lt.set_path("general"))
+        self.assertGreaterEqual(len(coding), 12)
+        self.assertGreaterEqual(len(general), 4)
+        for item in coding:
+            self.assertEqual(item["check"], "python")
+            self.assertIn("def check(", item["test"])
+        for item in general:
+            self.assertIn(item["check"], ("primes", "plain"))
+
+    def test_a_bad_line_refuses_the_set(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        cases = [
+            json.dumps({"id": "a", "prompt": "p", "check": "plain", "flavour": "x"}) + "\n",
+            json.dumps({"id": "a", "prompt": "p", "check": "plain"}) + "\n"
+            + json.dumps({"id": "a", "prompt": "q", "check": "plain"}) + "\n",
+            json.dumps({"id": "a", "prompt": "p", "check": "gestalt"}) + "\n",
+            json.dumps({"id": "a", "prompt": "p", "check": "python", "test": "no checker here"}) + "\n",
+            json.dumps({"id": "a", "prompt": "p", "check": "primes"}) + "\n",
+            json.dumps({"id": "bad id", "prompt": "p", "check": "plain"}) + "\n",
+            "{ not json }\n",
+        ]
+        for idx, body in enumerate(cases):
+            path = os.path.join(room, "set%d.jsonl" % idx)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            self.assertRaises(SystemExit, lt.load_items, path)
+
+    def test_set_path_names_a_shipped_set_or_a_file(self):
+        self.assertTrue(os.path.isfile(lt.set_path("general")))
+        self.assertRaises(SystemExit, lt.set_path, "no-such-set")
+
+
+class AnswersAsCode(unittest.TestCase):
+    ITEM = {"id": "tiny", "kind": "coding", "check": "python", "prompt": "write solve(n) that doubles",
+            "test": "def check(ns):\n    return ns['solve'](2) == 4 and ns['solve'](3) == 6\n"}
+
+    def test_fenced_blocks_are_read_as_the_answer(self):
+        self.assertEqual(lt.extract_python("```python\ndef f():\n    return 1\n```").strip(),
+                         "def f():\n    return 1")
+        joined = lt.extract_python("```py\ndef a():\n    pass\n```\nprose\n```py\ndef b():\n    pass\n```")
+        self.assertIn("def a():", joined)
+        self.assertIn("def b():", joined)
+        self.assertEqual(lt.extract_python("def c():\n    pass").strip(), "def c():\n    pass")
+
+    def test_the_sandbox_marks_a_working_answer_and_a_broken_one(self):
+        ok, why = lt.run_python_sandbox("```python\ndef solve(x):\n    return x * 2\n```", self.ITEM)
+        self.assertTrue(ok, why)
+        self.assertEqual(why, "")
+        ok, why = lt.run_python_sandbox("```python\ndef solve(x):\n    return x + 1\n```", self.ITEM)
+        self.assertFalse(ok)
+        self.assertTrue(why)
+        ok, why = lt.run_python_sandbox("I would use a loop.", self.ITEM)
+        self.assertFalse(ok)
+        # prose has no definition to run: the sandbox says what broke rather than scoring a formatting guess
+        self.assertTrue(("solve" in why) or ("SyntaxError" in why), why)
+        ok, why = lt.run_python_sandbox("def solve(x):\n    while True:\n        pass\n", self.ITEM, timeout_s=3)
+        self.assertFalse(ok)
+        self.assertIn("did not finish", why)
+
+    def test_an_answer_is_graded_in_a_directory_it_leaves_behind(self):
+        before = sorted(os.listdir(tempfile.gettempdir()))
+        lt.run_python_sandbox("```python\ndef solve(x):\n    return x * 2\n```", self.ITEM)
+        after = sorted(os.listdir(tempfile.gettempdir()))
+        self.assertEqual([one for one in after if one.startswith("l8sandbox-")],
+                         [one for one in before if one.startswith("l8sandbox-")])
+
+
+class ProseMarks(unittest.TestCase):
+    PRIMES = {"id": "primes-5", "kind": "general", "check": "primes", "primes": 5, "prompt": "list 5 primes"}
+    PLAIN = {"id": "plain-1", "kind": "general", "check": "plain", "prompt": "say hi"}
+
+    def test_the_whole_list_is_a_pass(self):
+        self.assertEqual(lt.grade_one(self.PRIMES, ", ".join(str(p) for p in kc.first_primes(5))), (True, ""))
+
+    def test_a_right_prefix_cut_short_is_a_cut_not_a_break(self):
+        ok, why = lt.grade_one(self.PRIMES, "2, 3, 5", finish="length")
+        self.assertFalse(ok)
+        self.assertEqual(why, lt.REASON_CUT)
+        ok, why = lt.grade_one(self.PRIMES, "2, 3, 5", finish="stop")
+        self.assertFalse(ok)
+        self.assertNotEqual(why, lt.REASON_CUT)
+
+    def test_mojibake_and_an_empty_answer_are_refused(self):
+        ok, why = lt.grade_one(self.PLAIN, "hello \ufffd\ufffd")
+        self.assertFalse(ok)
+        self.assertIn("replacement", why)
+        self.assertFalse(lt.grade_one(self.PLAIN, "   ")[0])
+
+    def test_plain_prose_passes_and_primes_in_prose_break(self):
+        self.assertTrue(lt.grade_one(self.PLAIN, "Hello there.")[0])
+        ok, why = lt.grade_one(self.PRIMES, "The primes are two, three, five, seven and eleven.")
+        self.assertFalse(ok)
+        self.assertIn("enumerates", why)
+
+
+class GradeSummary(unittest.TestCase):
+    def setUp(self):
+        self.items = lt.load_items(lt.set_path("general"))
+
+    def answers(self, primes_right=True):
+        rows = []
+        for item in self.items:
+            if item["check"] == "primes":
+                body = ", ".join(str(p) for p in kc.first_primes(int(item["primes"]))) if primes_right else "nope"
+            else:
+                body = "A fine short sentence."
+            rows.append({"id": item["id"], "role": "mother", "content": body, "reasoning_content": "",
+                         "finish_reason": "stop"})
+        return rows
+
+    def test_a_clean_set_scores_full_marks(self):
+        report = lt.grade(self.items, self.answers())
+        self.assertEqual(report["questions"], len(self.items))
+        self.assertEqual(report["answered"], len(self.items))
+        self.assertEqual(report["broken"], 0)
+        self.assertEqual(report["pass_at_1"], 1.0)
+
+    def test_prose_answered_primes_come_back_broken(self):
+        report = lt.grade(self.items, self.answers(primes_right=False))
+        prime_rows = [one for one in report["rows"] if one["id"].startswith("primes")]
+        self.assertTrue(all(one["broken"] for one in prime_rows), prime_rows)
+        self.assertLess(report["pass_at_1"], 1.0)
+
+    def test_a_question_nobody_answered_is_broken_not_blank(self):
+        report = lt.grade(self.items, self.answers()[:1])
+        self.assertEqual(report["answered"], 1)
+        self.assertGreater(report["broken"], 0)
+
+
+class CacheAndDryRun(unittest.TestCase):
+    def setUp(self):
+        self.room = _tmp()
+        self.addCleanup(_cleanup, self.room)
+        self.items = lt.load_items(lt.set_path("general"))
+        self.cache = os.path.join(self.room, "cache.jsonl")
+
+    def install_cache(self):
+        table = {}
+        for item in self.items:
+            want = int(item.get("primes") or 0)
+            body = (", ".join(str(p) for p in kc.first_primes(want)) if want else "A fine short sentence.")
+            for role in ("teacher", "mother"):
+                key = (item["id"], role, lt.prompt_sha(item))
+                table[key] = {"id": item["id"], "role": role, "prompt_sha": lt.prompt_sha(item),
+                              "content": body, "reasoning_content": "", "finish_reason": "stop"}
+        lt.write_cache(self.cache, table)
+
+    def test_a_cached_answer_is_reused_and_no_endpoint_is_asked(self):
+        self.install_cache()
+        out, why = lt.collect(self.items, role="mother", cache_path=self.cache)
+        self.assertEqual(why, "")
+        self.assertEqual(out["asked"], 0)
+        self.assertEqual(out["reused"], len(self.items))
+        self.assertEqual(lt.grade(self.items, out["responses"])["broken"], 0)
+
+    def test_a_dry_run_refuses_to_ask_and_records_the_would_ask(self):
+        out, why = lt.collect(self.items, role="mother", cache_path=self.cache, dry_run=True)
+        self.assertEqual(why, "")
+        self.assertEqual(out["asked"], 0)
+        self.assertTrue(all(one["would_ask"] for one in out["responses"] if one.get("content") == ""))
+
+    def test_an_uncached_question_without_an_endpoint_refuses(self):
+        got, why = lt.collect(self.items, role="teacher", cache_path="", base_url="")
+        self.assertIsNone(got)
+        self.assertIn("no --base-url", why)
+
+    def test_a_broken_cache_line_refuses_the_cache(self):
+        self.install_cache()
+        with open(self.cache, "a", encoding="utf-8") as fh:
+            fh.write("{ not json }\n")
+        got, why = lt.collect(self.items, role="mother", cache_path=self.cache)
+        self.assertIsNone(got)
+        self.assertIn("is not JSON", why)
+
+
+class HttpShape(unittest.TestCase):
+    """The OpenAI-compatible reply, against a stand-in that answers once."""
+
+    class _Reply:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def read(self):
+            return json.dumps(self.payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def setUp(self):
+        self.saved = urllib.request.urlopen
+        self.item = {"id": "q1", "kind": "coding", "check": "python", "prompt": "write it"}
+
+    def tearDown(self):
+        urllib.request.urlopen = self.saved
+
+    def install(self, payload):
+        urllib.request.urlopen = lambda req, timeout=None: self._Reply(payload)
+
+    def test_content_and_finish_are_recorded_as_they_arrive(self):
+        self.install({"choices": [{"message": {"content": "the answer", "reasoning_content": "the thinking"},
+                                   "finish_reason": "length"}]})
+        record, why = lt.ask("http://127.0.0.1:1", self.item)
+        self.assertEqual(why, "")
+        self.assertEqual(record["content"], "the answer")
+        self.assertEqual(record["reasoning_content"], "the thinking")
+        self.assertEqual(record["finish_reason"], "length")
+
+    def test_an_answer_that_only_thought_stays_an_empty_answer(self):
+        self.install({"choices": [{"message": {"content": None, "reasoning_content": "thinking hard"},
+                                   "finish_reason": "length"}]})
+        record, _ = lt.ask("http://127.0.0.1:1", self.item)
+        self.assertEqual(record["content"], "")
+        self.assertEqual(record["reasoning_content"], "thinking hard")
+
+    def test_a_message_with_neither_field_refuses(self):
+        self.install({"choices": [{"message": {}}]})
+        record, why = lt.ask("http://127.0.0.1:1", self.item)
+        self.assertIsNone(record)
+        self.assertIn("neither content nor reasoning_content", why)
+
+    def test_a_reply_with_no_choice_refuses(self):
+        self.install({"choices": []})
+        record, why = lt.ask("http://127.0.0.1:1", self.item)
+        self.assertIsNone(record)
+        self.assertIn("no choice", why)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
