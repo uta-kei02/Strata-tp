@@ -139,25 +139,29 @@ flowchart LR
 
 ### 3.2 追加する opt-in ノブ（すべて既定 OFF・既定値で挙動は 1 バイトも変わらない）
 
-| ノブ | 既定 | 意味 |
-|---|---|---|
-| `FNX_ZB_CUT_PARALLEL` | 未設定 = off | 経路 A / B / C の **行 cut を `cut_threads()` で並列化する**。off は現状の単一スレッドループのまま |
-| `FNX_ZB_CLUSTER_MIN_ROWS` | `3`（cut 並列が on のときだけ有効） | 同一 tensor・同一カードで **連続行がこの行数以上**集まったときのみ `read_spans(e0, e1)` の 1 run 一括 read へ切り替える。1 にすると全行が従来どおりの 1 行 strided read |
-| `FNX_ZB_LOOKAHEAD` | 未設定 = off | 層 $l$ の copy を発行した直後に、**層 $l+1$ の run 先読み（`touch_spans` / `warm_span`）を同じ本数で走らせる**。off は層に到達してから prewarm する現状のまま |
-| `FNX_ZB_BANK_COOL` | 未設定 = off | `.bank128` 側の `cool_run()` 窓を締めて、**GGUF 原本のページを押し出さない**方針を選ぶ（§3.5 の押し出し競合対策）。off は 4f の run 単位 hand-back のまま |
+| ノブ | 既定（off の形） | 読み手 | すること |
+|---|---|---|---|
+| `FNX_ZB_CUT_PARALLEL` | 未設定 = off（`env_says` = ちょうど `"1"`） | `zero_boot.hpp:498` | 経路 A / B / C の**行 cut そのもの**（モデル自身の mapping から専門家 1 行を切り出す memcpy）を `fan_out` で複数本に割る。off は copy と同じ 1 本で切る従来どおり |
+| `FNX_ZB_CLUSTER_MIN_ROWS` | 未設定・0・解釈不能 = off（`env_int(..., 0)` → `clamp_cluster_min_rows()` で 1..64） | `zero_boot.hpp:533` / `:537` | 同一 tensor・同一カードで**連続専門家がこの行数以上**にまとまった run だけ、1 行 1 pread から 1 run 一括 read へ切り替える。判定は `cluster_worth()` = `min_rows > 0 && count >= min_rows`（`zero_boot.hpp:562`）。`.bank128` 行の 1 行 unit 契約は変えない |
+| `FNX_ZB_LOOKAHEAD` | 未設定 = off | `zero_boot.hpp:509` | 層 $l$ の copy を発行した直後に、**層 $l+1$ と同じ充填規則（bank は span prewarm、モデル原本側は read）を先に走らせる**。off は層へ到達してから prewarm する従来どおり。次層が無い・読む file 行が無い・充填が already off のときは何もしない（fail-closed） |
+| `FNX_ZB_BANK_COOL` | 未設定 = off | `zero_boot.hpp:520` | `.bank128` を読んで行が line に載った直後に `posix_fadvise(DONTNEED)` で枠を返す。**bank 側の読みが GGUF 原本のページを押し出しているかを切り分ける測定スイッチ**（§3.5）。off は `FNX_ZB_DRAIN` が末尾でまとめて返す従来どおり |
 
-- ノブは全部 `zero_boot.hpp` 側の辞書に足す（`env_int()` / `env_says()` の既存形。`zero_boot.hpp:49-50`、`:476-487`）。**engine 側の読み手はこの 4 つだけ**で、モデル名・モダリティ名は 1 つも書かない。
-- `FNX_ZB_CLUSTER_MIN_ROWS` は「動的しきい値」の初期値であって固定値ではない。run が組めなかった行（形状計画が連続ではない末尾）は従来 door へ落ちる。
+- 4 ノブは `zero_boot.hpp` の既存の辞書の形で読む（`env_says()` はちょうど `"1"`、`env_int()` は例外を 0 へ倒す）。**engine 側の読み手はこの 4 つだけ**で、モデル名・モダリティ名・構成名は 1 語も書いていない。
+- `FNX_ZB_CLUSTER_MIN_ROWS` の既定は **0（off）**。Run 22b ではランナー側既定の `3` を渡す（§6.3）。`1` にすると成立した run は行数に関係なく一括 read へ出る。
+- **4 つとも 0・未設定・不正値のとき**は list を作らず、helper 本を起動せず、印字を 1 行も増やさず、`/v1/l2/status` のキー集合も変えない。off 契約は Gate A の `zb_cluster_fill_test`（CPU）と Run 22a（源码照合）で実測する。
 
-### 3.3 変更対象ファイルと結線位置（実装前見積）
+### 3.3 変更対象ファイルと結線位置（2026-12-27 実装時点の実 line 番号）
 
 | ファイル | 位置（2026-12-27 時点） | すること |
 |---|---|---|
-| `engine/src/split/src/zero_boot.hpp` | `:469-536` の隣 | ノブ 4 つと、`cluster_run(geo, first, count)`（`read_spans` + `coalesce_spans` のラッパ）を追加 |
-| `engine/src/split/src/expert_fill.hpp` | `:250-330` の隣 | `fill_rows_cluster(fg, e0, e1, dst, stride)`（run 単位 memcpy 群）。算術は `read_spans()` を再利用し、新規関数 1 本だけ |
-| `engine/src/split/src/prefill.cu` | `:1921-1944`（stage cut）、`:1974-1976`（overflow cut） | 単一スレッド loop を **`fan_out(ngroup, cut_threads(), ...)` で割る**。batch の同期は既存の `kZbBatch` 同期を 1 回にまとめる形で、**新規 event / stream 増 0** |
-| `engine/src/split/src/l2_pf.cu` | `:2271-2317`（copy 本体） | bank 約束行は fan-out 済み scratch を読むだけ（現状どおり）。**GGUF 原本側（`:2302`）を cut 並列へ移す**。claim / event の順序は `:2150-2172` の 1 line 規則を変えないため、**claim は現状どおり単一スレッド、read だけ他本** |
-| `engine/src/split/src/engine.cu` | `:52-90`（`cold_pair`）、`:1605`（hydrate prewarm） | 解冷 pool の `ensure()` は 1 行 1 builder のまま（変更しない）。**先読みは `touch_spans()` 側だけ**并列化する |
+| `engine/src/split/src/zero_boot.hpp` | `:498`（`zb_cut_parallel()`）、`:509`（`zb_lookahead()`）、`:520`（`zb_bank_cool()`）、`:533` / `:537`（`clamp_cluster_min_rows()` / `zb_cluster_min_rows()`）、`:553`（`struct WarmRun`）、`:562`（`cluster_worth()`）、`:574`（`warm_runs()`） | ノブ 4 つと、run 組み立て（同一 tensor の連続行を `WarmRun` に集め、`Keep` で分断を残す）を追加。device 資源は 0 |
+| `engine/src/split/src/expert_fill.hpp` | `:285`（`touch_runs(const Span*, size_t)`）、`:299`（`touch_spans()` = `touch_runs(sp, 3)`）、`:350`（`touch_cluster(fg, e0, e1)`） | 3 span 固定だった page hand-back を run 一覧へ分離し、`read_spans()` + `coalesce_spans()` 経由のクラスタ prewarm を足した。新規 memcpy は無く、読む byte は従来と同じ |
+| `engine/src/split/src/l2_pf.cu` | `:2036`（`warm_streamed_rows()` = bank run prewarm とクラスタ read の分岐本体）、`:2191`（層自身の prewarm 呼出）、`:2222`（`win_banked`）、`:2228-2230`（`enum CutState` / `cut_par` / `win_cut`）、`:2332`（bank 行の `cool_run`）、`:2340-2350`（行 cut の fan-out）、`:2374` / `:2395`（copy 側は fan-out 済みの状態表を採るだけ）、`:2460`（読み終わりの hand-back）、`:2493-2494`（`FNX_ZB_LOOKAHEAD` の次層 prewarm と `loadtrace:` 印字） | 1 本残っていた行 cut を `fan_out` で割る。**claim / event の 1 line 規則（`:2150-2172`）は不変**で、cut は copy の前に state 表へ書くだけ。次層 prewarm に新規確保は無い（model mapping と bank span を touch するだけ） |
+| `engine/src/split/src/prefill.cu` | `:1506`（`zb_warm_experts()`）、`:1945`（stage 経路の prewarm 呼出）、`:1957-1999`（batch 単位の行 cut fan-out と `row_of[]` による pinned 行の引き継ぎ）、`:2036`（overflow 経路の prewarm 呼出）、`:2048-2058`（overflow cut の fan-out と `miss[]`） | 経路 A（stage）と B（overflow）の行 cut を batch に割る。pinned は 1 batch のぶんだけ（既存 ring の枠内）で、**新規 stream / event 0** |
+| `engine/src/split/CMakeLists.txt` | `:241`（テスト台の `foreach(_tt ...)`） | CPU 単体の `zb_cluster_fill_test` を 1 本 registration（Gate A で走らせる） |
+
+- `engine.cu` は**非接触**（解冷 pool の `ensure()` は 1 行 1 builder のまま）。先読みが触るのは `touch_runs()` / `touch_cluster()` 側の read だけ。
+- 変更は上の 5 ファイル（`+390 / -56` 行）だけで、`.cuh`・CUDA カーネル本体・ビルド設定は動かしていない。
 
 ### 3.4 保護制約（Gate B で確認する条件）
 
@@ -320,6 +324,7 @@ flowchart LR
 - **窓 1 line 規則の非破壊**（`l2_pf.cu:2150-2172`）：claim 順・event 記録順が変わっていないことをテストで固定。
 - ノブ 4 つの **off 契約**：未設定時に `read_spans` 一括 path を呼ばず、新規スレッド 0・印字 0。
 - Step 8b: 蒸留候補の**品質ゲート**（母艦実行を使うため CPU 再現は tap JSON の replay。`xmoe_rw/src/xmoe_rw/jit_replay.py:1-13` の形を参照）。
+- 実測（2026-12-27・`CUDA_VISIBLE_DEVICES=""`）: C++ 単体 51 run のうち **50 pass / 1 fail**。fail 1 件は `card_check_test`（GPU 実機前提の環境既存 failで、Step 7 時点の基準 `logs/tmp/s7a_gateA_cpp.txt` / `logs/tmp/s7c_gateA_cpp.txt` と同じ収支。基準は 51 / 50 / 1）。新規 `zb_cluster_fill_test` は **35 check / 0 fail**（クラスタ成立の 3 行 / 2 行境界、連続・非連続の分断、1 本 cut と複数本 cut のバイト完全一致、異常入力と拒否時の fail-closed、4 ノブ既定 OFF で work と印字が増えないこと）。集計は `logs/tmp/s8a_gateA_cpp.txt`、ビルド警告 0 行（`-Wall -Wextra`）。
 
 ### 6.2 Gate B
 
@@ -327,38 +332,48 @@ flowchart LR
 - `cuobjdump --dump-resource-usage -arch sm_75` = **7,533 行で `logs/tmp/s3i_res.txt` と差分 0 行**、`sm_75 34 / sm_120 35 / sm_120a 1` の ELF 構成不変、新規カーネル 0。
 - 4 バイナリ MD5（出荷 `443db65350dbde071a851c9350f419be`・stage `0a79c225fd11d1483f5cdc852f18a7a1`・`bank_split` `bae5921f52bc1ec0ac1996f27fcdd5a1`・`l7_adopt` `9450b69a238585170eb657a37cf4996f`）と `draft_vocab_en.bin` の存在確認（stage 更新時は stage 側だけ新値へ同期し、**出荷は触らない**）。
 - docs / links / Pages / 用語チェック（`tools/check --only docs`、`tools/check_links.py --anchors`、`tools/pages_build.py`、`logs/tmp/pages_verify.py`）。
+- 実測（2026-12-27・`build_sm75` 増分ビルドのみ / 出荷は `--deploy` せず読むだけ）: ビルド rc=0・gcc 警告 0 行、**stage MD5 `b3d0f6490425e71ab7a7557a21a7fb15`**、`cuobjdump --dump-resource-usage -arch sm_75` は 7,533 行で基準 `logs/tmp/s3i_res.txt` と **差分 0 行**、シンボル 3,542 → 3,542（既存シンボルの増減 0・追加レコード 0）、ELF の arch 構成 sm_75 34 / sm_120 35 / sm_120a 1 のまま（`logs/tmp/s8a_gateB.txt`）。出荷 `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` の不変を確認。
 
 ### 6.3 Gate C（実機・ランナー `logs/tmp/gatec_step1/run_gatec_step1.sh`）
 
-- `--step8a` / `--step8a-only`（Run 22a / 22b）: Run 11b と同じプロンプト資産で **`prompt_ms` の ON − OFF**を測る。項目案は `s8a_cold_cut_ms`（`loadtrace:` の `cut and copied` 列）、`s8a_cluster_calls`（run 一括呼数と成立率）、`s8a_lookahead_hit`（次層 prewarm の実時間）、`s8a_prompt_ms`（基準 OFF 比）、`s8a_page_contention`（§3.5 の押し出し競合）、`s8a_answer_vs_off`（greedy 1 バイト一致）、既存の `Xid 0`・`banks_active == banks_total`・`8010` 自動復旧。
+- `--step8a` / `--step8a-only`（**Run 22a / 22b**・ランナー結線済み、**実機 Gate C は未実施**）:
+  - **Run 22a（エンジン非起動）**: 4 ノブ既定 OFF を源码で一次確認（`env_says` = ちょうど `"1"` / `env_int("FNX_ZB_CLUSTER_MIN_ROWS", 0)` / clamp の 1..64）+ CPU 単体 5 本（`zb_cluster_fill_test`・`expert_fill_test`・`l3_pool_test`・`zb_fan_out_test`・`zb_page_drain_test`）+ Gate B の sm_75 収支照合 + 資産枚数。判定は `s8a_default_off` / `s8a_cpu_all` / `s8a_gate_res` / `s8a_assets`。
+  - **Run 22b（stage を 3 回おこす同一条件対照）**: 共通 env は `FNX_ZERO_BOOT=1 FNX_PF_TIMING=1 FNX_L4_CATALOG=<4a のクリーン台帳> FNX_L4_PF_BANK=1`。**arm1 = 8a ノブ無し（現行）/ arm2 = `FNX_ZB_CUT_PARALLEL=1 FNX_ZB_CLUSTER_MIN_ROWS=3 FNX_ZB_LOOKAHEAD=1` / arm3 = arm2 + `FNX_ZB_BANK_COOL=1`**（同一プロンプト・同一 greedy）。
+  - 判定 19 本: `s8a_arm_off` / `s8a_arm_para` / `s8a_arm_cool`、**`s8a_cut_shorten`**（`l2pf: slot rows cut and copied` の実 ms。判定 helper は `hard` mode = **短縮しなかったら FAIL**）、`s8a_warm_total`（prewarm + next-layer + cut の合計）、`s8a_load_seconds`（`loaded in X s`）、`s8a_prompt_ms`、`s8a_bank_cool_effect`（`.bank128` の GGUF ページ押し出し切り分け。悪化は所見として WARN / FAIL にしない）、`s8a_off_quiet`（arm1 に next-layer 印字が 1 行も無いこと）、`s8a_answer_para` / `s8a_answer_cool`（3 arm の生成文一致）、`s8a_repeat_*`（同一プロセス内 greedy 2 本 1 バイト一致）、`s8a_status_keys_*`（`/v1/l2/status` キー集合不変）、`s8a_streams_*`、`s8a_bank_rows_*`、`s8a_banks_home_*`、`s8a_src_untouched`（原本 inode / size / mtime 不変）、`s8a_restore`、`s8a_binaries`（出荷 md5 非改変）、`s8a_time`。終端で既存の `Xid 0`・全バンク active・`8010` 自動復旧を踏む。
+  - `--step8a-only` は Run 19 / 20 / 21 を走らせない（Run 19 の門は `STEP7B_ONLY`、Run 20 の門は `STEP7C_ONLY`、Run 21 の門は `STEP8A_ONLY` で除外）。生成物は `run/<stamp>/s8a/` の中だけ。
+  - 実測値が揃うまで §3.6 は算術のまま。Run 22b の `s8a_bank_cool_effect` が §3.5 の未確認事項 2 を初めて wall clock で分離する。
 - `--step8b` / `--step8b-only`（Run 23a / 23b）: 結晶 0 枚基準 → 8 席結晶 → `republish` → **コード生成評価**・**golden 会話非劣化**・`tier_free_mib` 変化・結晶の `l7_adopt` 同母艦受理／別母艦拒否・座席名の重複 0。
 - Run 20 / 21 の暗黙依存を無くす（Step 7c で実際に踏み抜いたので、`--step8*-only` は単独起動で自己完結させる）。
 
 ---
 
-## 7. 実装着手前に人間が確定すべき判断点（4 点・推奨案が 1 行目）
+## 7. 判断点（4 点・2026-12-27 に確定 / 実装は確定案どおり）
 
 ### 判断点 1: Step 8a の並列化対象（cut までやるか、read 先読みだけか）
 
-- **推奨: cut まで並列化する（`FNX_ZB_CUT_PARALLEL`）**。根拠: 1 本 0.38 GiB/s / 8 本 1.90 GiB/s の実測（`expert_fill.hpp:273-279`）に対し、read 先読みだけでは ON 側 cut & copy の +4.2 s/pass（`s4pon/strata-tp.log:163`）に触れない。既存 scratch ring と event 規律（`l2_pf.cu:2150-2172`）を変えない形で入れ、bad case は fail-closed で従来 door に戻す。
+- **確定（2026-12-27）: `read` 先読みだけでなく `cut` まで並列化する**。`FNX_ZB_CUT_PARALLEL` / `FNX_ZB_CLUSTER_MIN_ROWS` / `FNX_ZB_LOOKAHEAD` / `FNX_ZB_BANK_COOL` の 4 ノブをすべて既定 OFF で実装し、Run 22b へ `FNX_ZB_BANK_COOL` の OFF vs ON 対照 arm を入れて、`.bank128` 読みが GGUF 原本のページキャッシュを押し出しているかを `s8a_bank_cool_effect` で実機切り分けできるようにした。
+- 推奨根拠: cut まで並列化する。根拠: 1 本 0.38 GiB/s / 8 本 1.90 GiB/s の実測（`expert_fill.hpp:273-279`）に対し、read 先読みだけでは ON 側 cut & copy の +4.2 s/pass（`s4pon/strata-tp.log:163`）に触れない。既存 scratch ring と event 規律（`l2_pf.cu:2150-2172`）を変えない形で入れ、bad case は fail-closed で従来 door に戻す。
 - 代替: read だけ先読み（低リスク / 利得は §3.6 計算で半分かそれ未満）。
 - 代替: cut 並列のみで `FNX_ZB_LOOKAHEAD` を切ると、pass 跨ぎ cold 化（Pass 2 / Pass 3）は残る。
 
 ### 判断点 2: 動的しきい値 3 の数え方（同一 tensor か、同一 `.bank128` run か）
 
-- **推奨: 「同一 tensor・同一カードで連続専門家 3 行以上」で run を組む**（`read_spans()` は tensor ごとに 1 本しか返さず、`coalesce_spans()` はアドレス隣接で畳む。`.bank128` 行は 1 行 1 pread ですでに unit が決まっている `l2_pf.cu:2163-2172` のため、bank 側は既存の行 unit を崩さない）。
+- **確定（2026-12-27）: 同一 tensor・同一カードで連続専門家 3 行以上**（`.bank128` 行は既存の行 unit 契約を維持）。判定は `cluster_worth()` = `min_rows > 0 && count >= min_rows`（`zero_boot.hpp:562`）、ランナー側既定は 3。
+- 推奨根拠: 「同一 tensor・同一カードで連続専門家 3 行以上」で run を組む（`read_spans()` は tensor ごとに 1 本しか返さず、`coalesce_spans()` はアドレス隣接で畳む。`.bank128` 行は 1 行 1 pread ですでに unit が決まっている `l2_pf.cu:2163-2172` のため、bank 側は既存の行 unit を崩さない）。
 - 代替: 閾値を 4f の窓（8 行）に揃える。成立率は下がるが syscall 削減は大きい。
 - 代替: 閾値を 1 にして常に run 化する。端数行で `read_spans` が 0 を返すケースが増え、従来 path との分岐が太る。
 
 ### 判断点 3: Step 8b の結晶を L1 席へ載せるか（`max_tier` の扱い）
 
-- **推奨: 第 1 パイロットは L2/L3 供給のみ（`max_tier=L2` を維持）**。Step 7c で 42 回 handshake の実機実績があり、L1 forced 書込 0 を保てる（PR #23 §15.8 確定）。帰化席（L1）へ載せると決定性の議論（`l2_naturalize.hpp:29-34`）と追い出し会計が絡むので、**載せる場合はコード生成専用セッション限定**で Stage 2 に回す。
+- **確定（2026-12-27）: 第 1 段は `max_tier=L2` の供給のみ**（L1 載せはコード生成専用の Stage 2 に回す）。
+- 推奨根拠: 第 1 パイロットは L2/L3 供給のみ（`max_tier=L2` を維持）。Step 7c で 42 回 handshake の実機実績があり、L1 forced 書込 0 を保てる（PR #23 §15.8 確定）。帰化席（L1）へ載せると決定性の議論（`l2_naturalize.hpp:29-34`）と追い出し会計が絡むので、**載せる場合はコード生成専用セッション限定**で Stage 2 に回す。
 - 代替: 8 席を最初から L1（効果は最も見えやすい。一般会話の非劣化測定要）。
 - 代替: 差分のみ（`FNX_L2_NAT_DELTA=1`）。basis コストと decode 未接続（G3）が重石。
 
 ### 判断点 4: コード生成専用切替の実現方法
 
-- **推奨: 台帳スコープの切替（`FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1` で reload list を差し替える）を第 1 段階にする**。既存 API・既存規律で動く（`l4_reload.hpp:20-26`、`:137`）。
+- **確定（2026-12-27）: `FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1` の台帳スコープ切替**（4 ms 無停止 `republish` で通常カタログ ↔ コード生成カタログを差し替える）を第 1 段階にする。
+- 推奨根拠: 台帳スコープの切替（`FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1` で reload list を差し替える）。既存 API・既存規律で動く（`l4_reload.hpp:20-26`、`:137`）。
 - 代替: `/v1/l4/catalog/reload` に結晶の選択引数を足す（エンジン側に 1 個パラメータ増。fail-closed の前例は多いが、reload の原子性議論が増える）。
 - 代替: 常時編入（実装は最小、ただし一般会話への非劣化を Gate C で必須計測）。
 
@@ -420,3 +435,4 @@ flowchart LR
 | 版 | 日付 | 内容 |
 |---|---|---|
 | v1（ドラフト） | 2026-12-27 | Step 8 一次調査（コールド充填 3 経路の単一スレッド箇所、4f 後の実測残差 +4,381.9 ms、GGUF ヘッダ 3 本、C++ 既存フックとギャップ G1〜G5、本番 `8010` の read-only 実測）と設計（8a 並列充填・8b 機能蒸留案 A・8c 昇格手順）、Gate A/B/C 計画、判断点 4 点。コード変更・ビルド・GPU 実行・本番操作なし |
+| v1.1 | 2026-12-27 | 判断点 4 点を確定（§7）。**Step 8a を実装**（`zero_boot.hpp:498-574` の 4 ノブと run 組み立て、`expert_fill.hpp:285 / :299 / :350`、`l2_pf.cu:2036 / :2228-2350 / :2493-2494`、`prefill.cu:1506 / :1957-1999 / :2048-2058`、`CMakeLists.txt:241`）。§3.2 と §3.3 を実 line 番号へ更新。Gate A 実測（51 run 中 50 pass・環境既存 fail 1 件、新規 `zb_cluster_fill_test` は 35 check 0 fail、警告 0）、Gate B 実測（stage `b3d0f6490425e71ab7a7557a21a7fb15`・`cuobjdump --dump-resource-usage -arch sm_75` 差分 0 行・シンボル 3,542 個不変）。Gate C ランナーへ `--step8a` / `--step8a-only`（Run 22a / 22b・判定 19 本）を結線し、mock へ静的 16 検査と helper 実呼び、変異 20 本を追加。実機 Gate C・出荷バイナリ差し替え・本番 `8010` 操作は未実施 |
