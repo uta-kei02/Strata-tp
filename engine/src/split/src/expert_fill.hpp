@@ -339,32 +339,49 @@ inline std::size_t coalesce_spans(Span* sp, std::size_t n) {
     return runs;
 }
 
+// The 5/4 rule on its own, so a caller can tell WHICH door a run needs before it walks anything, and so the desk can
+// walk the rule itself. read_spans() has already refused every zero field this arithmetic reads, so n_out >= 1 and
+// both lengths are real.
+//
+// gate/up: a card owns half of every expert's matrix, so the hull of k consecutive experts runs from this card's
+// slice of the first expert to its slice of the last and names 2 - 1/k of the bytes the row-by-row walk names. down:
+// the card owns half of each output row's blocks and the row's own span is already a hull over them, so that part
+// lands at ~1.0. The two parts are the same order of bytes on the shipping mother model (its gate matrix and the
+// 2,559.5 down-row strides are within 0.6% of each other), so the combined ratio sits near 1.5 -- past what the walk
+// will accept -- for every k >= 2, and only a single row is nameable as a wide span. run/20261227-164227 answered
+// the same thing from the other side: with FNX_ZB_CLUSTER_MIN_ROWS=3 the prewarm ran at 1.02 GiB/s, which is what
+// this walk pays on the two items a layer's run leaves it with, not the wider rate a wide span would have bought.
+inline bool cluster_hull_fits(const RowGeo& fg, long long e0, long long e1) {
+    Span sp[3];
+    if (read_spans(fg, e0, e1, sp) != 3) return false;
+    const std::size_t row_walk = 2 * fg.half + (std::size_t) (fg.n_out - 1) * fg.src_row_dn + fg.rb_dn;
+    const std::size_t walked = (std::size_t) (e1 - e0) * row_walk;
+    const std::size_t hull = sp[0].n + sp[1].n + sp[2].n;
+    return !walked || hull <= walked + walked / 4;
+}
+
 // One run of consecutive experts, warmed as the wide spans a range of experts really is: read_spans() for the range,
 // coalesce_spans() to fold what touches into whole runs, and the page walk over exactly those runs. This is
 // FNX_ZB_CLUSTER_MIN_ROWS's whole mechanism -- no new arithmetic, because a run's spans are the ones read_spans()
 // already answers for [e0, e1) and the bytes it names are the bytes the row-by-row walk would have named, plus the
 // whole pages in between that the strided walk crossed anyway.
 //
-// The wide walk only runs when its hull stays inside 5/4 of the bytes the row-by-row walk names. A run whose slices
-// each sit alone inside a wider matrix -- every card owning half of the gate and up matrices and half of one down
-// row, which is how two cards summing in fp16 slice every model this engine has read -- grows the hull past that
-// bound, and the wide walk would fault the neighbour's pages into the caller's own wait: run/20261227-124508
-// measured a cold next-layer prewarm at 41,637.4 ms for the 47.78 GiB it named -- 1.15 GiB/s -- with that extra
-// hull inside it. A refused hull answers 0 exactly as an unnameable range does, so the caller warms the rows one by
-// one: the same bytes, the same order, the walk that was always there.
+// The wide walk only runs when cluster_hull_fits() says its hull stays inside 5/4 of the bytes the row-by-row walk
+// names. A run whose slices each sit alone inside a wider matrix -- every card owning half of the gate and up
+// matrices and half of one down row, which is how two cards summing in fp16 slice every model this engine has read
+// -- grows the hull past that bound, and the wide walk would fault the neighbour's pages into the caller's own wait:
+// run/20261227-124508 measured a cold next-layer prewarm at 41,637.4 ms for the 47.78 GiB it named -- 1.15 GiB/s --
+// with that extra hull inside it. A refused hull answers 0 exactly as an unnameable range does, so the caller warms
+// the rows one by one: the same bytes, the same order, the walk that was always there. A caller that wants more than
+// that walk out of a refused range asks hint_cluster(), which keeps the hull and waits for none of it.
 //
 // Returns how many runs the spans folded into, and 0 when this range is not nameable at all -- a bank geometry, a
 // range outside the tensors, or one that would read past a mapping. A caller that gets 0 falls back to touch_row()
 // per row, which answers the same refusal, so there is no second error path to get wrong.
 inline std::size_t touch_cluster(const RowGeo& fg, long long e0, long long e1) {
+    if (!cluster_hull_fits(fg, e0, e1)) return 0;   // unnameable, or too much in between: keep the narrow walk
     Span sp[3];
     if (read_spans(fg, e0, e1, sp) != 3) return 0;
-    // What k rows walked one by one touch, against what the run's hull names. read_spans() already refused every
-    // zero field this arithmetic reads, so n_out >= 1 and both lengths are real.
-    const std::size_t row_walk = 2 * fg.half + (std::size_t) (fg.n_out - 1) * fg.src_row_dn + fg.rb_dn;
-    const std::size_t walked = (std::size_t) (e1 - e0) * row_walk;
-    const std::size_t hull = sp[0].n + sp[1].n + sp[2].n;
-    if (walked && hull > walked + walked / 4) return 0;   // too much in between: keep the narrow walk
     const std::size_t runs = coalesce_spans(sp, 3);
     touch_runs(sp, runs);
     return runs;

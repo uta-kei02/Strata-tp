@@ -2073,9 +2073,10 @@ static void build_warm_runs(int q, const std::vector<Piece>& v, WarmLists& w) {
 //
 // With FNX_ZB_CLUSTER_MIN_ROWS off this is the walk it always was: piece by piece, one narrow span per row. With it
 // on the rows are grouped first by the geometry that answers them -- a cluster may not straddle two mappings, because
-// the same expert number in the next card's mapping is a different range of bytes -- and each maximal run of
-// consecutive experts is warmed as ONE wide span once it reaches the threshold. A run that does not is warmed row by
-// row. The pages are the same pages, the decisions are the same decisions in the same order, and nothing is written.
+// the same expert number in the next card's mapping is a different range of bytes -- and each run of consecutive
+// experts is warmed as wide spans once it reaches the threshold. A run that does not, and a run whose hull this
+// geometry refuses, is warmed row by row -- after a non-blocking read-ahead over exactly the range it is about to
+// walk. The pages are the same pages, the decisions are the same decisions in the same order, and nothing is written.
 static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
     advise_bank_row_runs(q, v);
     const int cluster_min = fnx::seat::zb_cluster_min_rows();
@@ -2101,13 +2102,34 @@ static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
     }
     WarmLists w;
     build_warm_runs(q, v, w);
-    fnx::seat::fan_out((int) w.runs.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+    // run/20261227-164227 measured two separate collapses at once, and both had to be fixed for the knob to pay.
+    //   (1) fan_out() spreads ITEMS and starts min(cut_threads(), items) workers, while build_warm_runs() groups a
+    // layer's rows into maximal runs of consecutive experts: ONE item per geometry (two on this two-card model)
+    // where the same pass with the knob off hands one item per row piece. The grouping is what the fan-out has to
+    // spread, so it started 2 workers instead of 8 -- the same 48.82 GiB answered 13,431.0 ms (3.64 GiB/s) off and
+    // 49,126.7 ms (0.99 GiB/s) on, and the same pass inside a served prompt's fills went 9,100.6 -> 22,412.9 ms,
+    // 13.3 s of that request's +13,653.5 ms ("slot rows cut and copied" itself moved by 0.5 ms).
+    // split_warm_runs() is what keeps the grouping from being bought with the parallelism: the parts tile their run,
+    // every part is still one sequential request of its own, and the fan-out gets cut_threads() items again (the desk
+    // walks the collapse and the repair as a unit -- zb_cluster_fill_test case 7).
+    //   (2) the wide walk the grouping exists for never runs on THIS model. cluster_hull_fits() shows why in one
+    // line of arithmetic: a card owns half of every gate and up matrix, so k consecutive experts hull 2 - 1/k of the
+    // bytes the row-by-row walk names -- past 5/4 from k = 2 up -- and the down slices only add ~1.0. So a refused
+    // part gets the other door as well: hint_cluster(), MADV_WILLNEED over exactly the range about to be walked,
+    // which starts the fetch and waits for no page (the same hints answered 3.1 ms in 47 calls for the 47.78 GiB
+    // run/20261227-164227's FNX_ZB_LOOKAHEAD named). The neighbour's bytes that hull names are the same pass's other
+    // geometry's own rows: one fetch, nobody waiting. Then the walk stays the walk it always was.
+    std::vector<fnx::seat::WarmRun> parts;
+    fnx::seat::split_warm_runs(w.runs, fnx::seat::cut_threads(), cluster_min, parts);
+    fnx::seat::fan_out((int) parts.size(), fnx::seat::cut_threads(), [&](int a, int b) {
         for (int i = a; i < b; ++i) {
-            const fnx::seat::WarmRun& r = w.runs[(size_t) i];
+            const fnx::seat::WarmRun& r = parts[(size_t) i];
             const fnx::expert_fill::RowGeo& fg = *w.by[(size_t) r.owner].geo;
-            if (fnx::seat::cluster_worth(r.count, cluster_min) &&
-                fnx::expert_fill::touch_cluster(fg, r.first, r.first + r.count))
-                continue;   // one wide span for the whole run
+            if (fnx::seat::cluster_worth(r.count, cluster_min)) {
+                if (fnx::expert_fill::touch_cluster(fg, r.first, r.first + r.count))
+                    continue;   // one wide span for the whole part
+                (void) fnx::expert_fill::hint_cluster(fg, r.first, r.first + r.count);   // refused hull: read ahead, don't wait
+            }
             for (long long e = r.first; e < r.first + r.count; ++e)
                 (void) fnx::expert_fill::touch_row(fg, e);   // below the threshold, or a range this geometry cannot name
         }
@@ -2117,10 +2139,13 @@ static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
 // FNX_ZB_LOOKAHEAD's read-ahead, run the way a read-ahead was always meant to run: the same runs warm_streamed_rows()
 // groups, handed to the kernel as hints instead of walked. hint_cluster()/hint_row() name the ranges with
 // madvise(MADV_WILLNEED), which starts the fetch and returns without faulting one page, so a cold next layer costs
-// a handful of calls now rather than a walk the copies have to wait behind. run/20261227-124508 warmed these rows
-// through the blocking path from inside fill_slot() and answered 41,637.4 ms in 47 calls for the 47.78 GiB it named
-// -- 1.15 GiB/s, the speed cold pages arrive at here -- and the wall clock took all of it: "warm: the prompt path"
-// went 27,769.6 ms -> 55,366.0 ms while the phases outside the fills moved by at most 1.5 s. A hint promises
+// a handful of calls now rather than a walk the copies have to wait behind. Nothing here is split across threads:
+// one wide hint per run is already cheaper than the walk it replaces (run/20261227-164227: 3.1 ms / 47 calls for
+// 47.78 GiB named), and a hint never waits, so there is no latency for threads to hide. What it replaced was:
+// run/20261227-124508 warmed these same rows through the blocking path from inside fill_slot() and answered
+// 41,637.4 ms in 47 calls for the 47.78 GiB it named -- 1.15 GiB/s, the speed cold pages arrive at here -- and the
+// wall clock took all of it: "warm: the prompt path" went 27,769.6 ms -> 55,366.0 ms while the phases outside the
+// fills moved by at most 1.5 s. A hint promises
 // nothing: pages that did not arrive in time are walked by the layer's own prewarm exactly as before, and pages
 // that did make it are cache hits when the copies ask. Nothing is allocated and no stream is named.
 static void hint_streamed_rows(int q, const std::vector<Piece>& v) {

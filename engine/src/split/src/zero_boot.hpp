@@ -591,6 +591,48 @@ inline void warm_runs(int owner, const std::vector<long long>& exps, Keep keep, 
     }
 }
 
+// Cut a list of runs into the pieces a fan-out can actually spread. fan_out() hands out ITEMS and starts
+// min(threads, items) workers, while a run of consecutive experts is ONE item: the grouping
+// FNX_ZB_CLUSTER_MIN_ROWS exists for therefore takes the workers away, leaving one item per geometry where the same
+// pass with the knob off handed one item per row piece. run/20261227-164227 measured that collapse --
+// "l2pf: slot rows prewarmed from the file" answering 48.82 GiB in 13,431.0 ms with the knob off (3.64 GiB/s) and in
+// 49,126.7 ms with FNX_ZB_CLUSTER_MIN_ROWS=3 (0.99 GiB/s), and the same pass inside a served prompt's fills going
+// 9,100.6 ms -> 22,412.9 ms -- 13.3 s of that request's +13,653.5 ms, while its "cut and copied" moved by 0.5 ms.
+// The bytes and the order are the same either way, so what moved is the worker count: the desk walks it as a unit --
+// one unsplit run starts exactly one worker, the same run cut into eight parts starts all eight
+// (zb_cluster_fill_test, case 7). So each run is cut into parts of about total/threads rows -- never below the
+// cluster threshold -- which leaves every worker a sequential request of its own. A part keeps its owner, the parts
+// tile their run exactly, and a part under the threshold warms row by row, which is what this walk did before the
+// knob existed. Nothing is allocated beyond the part list itself.
+inline void split_warm_runs(const std::vector<WarmRun>& in, int threads, int min_rows,
+                            std::vector<WarmRun>& out) {
+    out.clear();
+    const int nth = threads <= 0 ? 8 : threads;
+    long long total = 0;
+    for (const WarmRun& r : in)
+        if (r.count > 0) total += r.count;
+    const long long floor_rows = min_rows > 0 ? (long long) min_rows : 1;
+    // One worker, nothing asked for, or too few rows to cut without dropping the parts under the threshold: the
+    // list goes out as it came in.
+    if (nth <= 1 || in.empty() || total < (long long) nth * floor_rows) {
+        for (const WarmRun& r : in) out.push_back(r);
+        return;
+    }
+    long long part = total / nth;
+    if (part < floor_rows) part = floor_rows;
+    if (part > (long long) 0x40000000LL) part = (long long) 0x40000000LL;   // a part must fit an int offset
+    for (const WarmRun& r : in) {
+        if ((long long) r.count <= part) {
+            out.push_back(r);   // already a piece one worker can carry
+            continue;
+        }
+        for (int off = 0; off < r.count; off += (int) part) {
+            const int n = (r.count - off < (int) part) ? r.count - off : (int) part;
+            out.push_back(WarmRun{r.owner, r.first + off, n});
+        }
+    }
+}
+
 // Split n items over at most `threads` workers -- the calling thread included, and it takes the FIRST range while
 // the helpers take the rest. A batch of one number needs no helper at all, so it starts none. A
 // batch of nothing -- n <= 0, or a null body -- does nothing either, which is what a pass with no

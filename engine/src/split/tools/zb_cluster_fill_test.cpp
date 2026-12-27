@@ -11,7 +11,10 @@
 //      model's mapping, and refuses exactly the ranges read_spans() refuses. Since run/20261227-124508 it also
 //      refuses a run whose hull outgrows 5/4 of the row-by-row walk -- slices that each sit alone in a wider matrix
 //      keep their narrow bytes -- while hint_cluster() and hint_row(), the non-blocking MADV_WILLNEED twins used by
-//      FNX_ZB_LOOKAHEAD, answer over the same ranges and keep the hull the walk turns down.
+//      FNX_ZB_LOOKAHEAD, answer over the same ranges and keep the hull the walk turns down. That rule is one
+//      function now (cluster_hull_fits), and the mother-shaped slice -- half of every gate/up matrix, half of every
+//      down row's blocks, which is how two cards summing fp16 read the shipping file -- is refused from 2 rows up:
+//      the warm-ups therefore hand a refused run to the hint and keep walking it row by row.
 //   5. The cut a window does -- one row's two card slices, back to back in one page-locked line -- lands byte for byte
 //      the same whether one thread walks it or the rows are spread over eight.
 //   6. Fail-closed: a row the geometry cannot answer reports FAILED in parallel exactly where it would have failed
@@ -22,6 +25,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <mutex>
+#include <set>
+#include <thread>
 
 #include "expert_fill.hpp"
 #include "zero_boot.hpp"
@@ -197,6 +203,37 @@ int main() {
         check(fnx::expert_fill::hint_cluster(card0, 3, 3) == 0 && fnx::expert_fill::hint_cluster(card0, 0, kNexp + 1) == 0,
               "4: the hint refuses exactly the ranges read_spans() refuses");
         check(m.g == keep_g && m.u == keep_u && m.d == keep_d, "4: a hint writes nothing to the model's mapping");
+
+        // The shipping mother model's proportions, said in this file's small numbers: a card owning HALF of every
+        // gate and up matrix (card_split.hpp's ff_lo: 320 of 640 rows) and HALF of every down row's blocks (10 of
+        // 20), which is how two cards summing in fp16 read the mother file's blk.N.ffn_gate_exps.weight
+        // [2560, 640, 512] and blk.N.ffn_down_exps.weight [640, 2560, 512]. Said as the 5/4 rule, that shape is
+        // refused from 2 rows up -- so FNX_ZB_CLUSTER_MIN_ROWS on this model can only ever reach the hint door,
+        // which is what warm_streamed_rows() and zb_warm_experts() now take instead of walking the hull.
+        const fnx::expert_fill::RowGeo mother = make_geo(m, 0, kFF / 2, 0, 2);
+        check(mother.ok && mother.half * 2 == mother.src_mat_gu && mother.rb_dn * 2 == mother.src_row_dn,
+              "4: the mother-shaped slice owns half of the gate/up matrix and half of a down row's blocks");
+        check(fnx::expert_fill::cluster_hull_fits(mother, 0, 1) && fnx::expert_fill::touch_cluster(mother, 0, 1) >= 1,
+              "4: one row's hull is its own spans, so a run of one is always nameable");
+        bool refused_from_two = true;
+        for (int k = 2; k <= kNexp; ++k)
+            if (fnx::expert_fill::cluster_hull_fits(mother, 0, k) ||
+                fnx::expert_fill::touch_cluster(mother, 0, k) != 0) refused_from_two = false;
+        check(refused_from_two,
+              "4: at those proportions the 5/4 rule refuses every run of 2 or more rows (1.29 at k=2, 1.55 at k=16)");
+        check(fnx::expert_fill::hint_cluster(mother, 0, kNexp) >= 1,
+              "4: that refused run still answers the non-blocking hint -- the door the warm-up now takes");
+        // The rule on its own must be exactly the walk's decision, or a caller reading it first would need a second
+        // error path. Both cards and the whole-matrix slice, every range including the ones read_spans() refuses.
+        bool agrees = true;
+        const fnx::expert_fill::RowGeo* geos[3] = {&card0, &card1, &whole};
+        for (const fnx::expert_fill::RowGeo* g : geos)
+            for (long long a = -1; a < kNexp; ++a)
+                for (long long b = a; b <= kNexp + 1; ++b)
+                    if (fnx::expert_fill::cluster_hull_fits(*g, a, b) !=
+                        (fnx::expert_fill::touch_cluster(*g, a, b) >= 1)) agrees = false;
+        check(agrees, "4: cluster_hull_fits() is touch_cluster()'s decision exactly, over both cards and every range");
+        check(m.g == keep_g && m.u == keep_u && m.d == keep_d, "4: none of that wrote a byte of the model's mapping");
     }
 
     // ---- 5. the window's cut: one row's slices back to back in one line, one thread or eight
@@ -278,6 +315,95 @@ int main() {
         check(!fnx::expert_fill::fill_row(refused, 0, buf.data()), "6: a refused geometry cuts nothing");
         check(!line_is_filled(false, kFailed, true), "6: a FAILED line is never copied, whoever would have read it");
         check(line_is_filled(true, kFailed, false), "6: a row the bank answered is copied whatever the file said");
+    }
+
+    // ---- 7. the split a cluster needs: a wide span keeps its width, and the fan-out keeps its workers
+    //         (run/20261227-164227: one run of 512 rows warmed 48.82 GiB on ONE thread, 49,126.7 ms, where the same
+    //         pass with the knob off answered 13,431.0 ms over 512 items and 8 threads)
+    {
+        std::vector<long long> layer;
+        for (long long e = 0; e < 512; ++e) layer.push_back(e);
+        std::vector<fnx::seat::WarmRun> one;
+        fnx::seat::warm_runs(0, layer, [](long long) { return true; }, one);
+        check(one.size() == 1 && one[0].count == 512,
+              "7: a layer of consecutive experts folds into one run -- the shape that collapsed");
+
+        std::vector<fnx::seat::WarmRun> parts;
+        fnx::seat::split_warm_runs(one, 8, 3, parts);
+        long long rows = 0, next = one[0].first;
+        bool tiles = true, wide = true, owns = true;
+        for (const fnx::seat::WarmRun& p : parts) {
+            rows += p.count;
+            if (p.first != next) tiles = false;
+            next += p.count;
+            if (p.count < 3) wide = false;
+            if (p.owner != one[0].owner) owns = false;
+        }
+        check(tiles && next == one[0].first + one[0].count,
+              "7: the parts tile their run exactly -- no gap, no overlap, nothing named twice");
+        check(rows == 512, "7: the parts name the same number of rows the run named");
+        check(wide, "7: no part drops under the threshold, so every part is still one wide sequential request");
+        check(owns, "7: every part keeps the geometry that answers it");
+        check((int) parts.size() >= 8, "7: the fan-out is handed at least as many items as it has workers");
+
+        // the same fan-out, unsplit and split: the workers it actually starts are the whole measurement. The lock is
+        // taken INSIDE the body only -- fan_out() runs one range on the calling thread, so a lock held across the
+        // call would be taken twice by the same thread and the desk would sit waiting on itself.
+        auto workers = [](const std::vector<fnx::seat::WarmRun>& list) {
+            std::mutex seen_mtx;
+            std::set<std::thread::id> seen;
+            fnx::seat::fan_out((int) list.size(), 8, [&](int, int) {
+                const std::lock_guard<std::mutex> h(seen_mtx);
+                seen.insert(std::this_thread::get_id());
+            });
+            return (int) seen.size();   // every helper is joined before fan_out() returns
+        };
+        check(workers(one) == 1, "7: an unsplit run starts one worker -- the collapse the split exists to fix");
+        check(workers(parts) == 8, "7: the split parts start all eight workers");
+
+        // a layer whose rows are broken up by promised rows, over two geometries: the parts stay inside their run
+        std::vector<fnx::seat::WarmRun> mixed;
+        fnx::seat::warm_runs(0, layer, [](long long e) { return e < 200; }, mixed);           // one run of 200
+        std::vector<long long> second;
+        for (long long e = 300; e < 420; ++e) second.push_back(e);
+        fnx::seat::warm_runs(1, second, [](long long) { return true; }, mixed);              // one run of 120, owner 1
+        std::vector<fnx::seat::WarmRun> mparts;
+        fnx::seat::split_warm_runs(mixed, 8, 3, mparts);
+        long long mrows = 0;
+        bool inside = true, mwide = true;
+        for (const fnx::seat::WarmRun& p : mparts) {
+            mrows += p.count;
+            if (p.owner == 0 && (p.first >= 200 || p.first + p.count > 200)) inside = false;
+            if (p.owner == 1 && (p.first < 300 || p.first + p.count > 420)) inside = false;
+            if (p.count < 3) mwide = false;
+        }
+        check(inside, "7: a part never straddles its run, so a cluster stays inside one mapping");
+        check(mrows == 320, "7: the parts of several runs name every row once, across geometries");
+        check(mwide, "7: every part of every run keeps the threshold's width");
+        check((int) mparts.size() >= 8, "7: several short runs still fill the fan-out");
+
+        // the cases where splitting would only make the parts worse than the rows they warm
+        std::vector<fnx::seat::WarmRun> same;
+        fnx::seat::split_warm_runs(one, 1, 3, same);
+        check(same.size() == 1 && same[0].count == 512, "7: one worker gets the list as it came in");
+        std::vector<fnx::seat::WarmRun> tiny;
+        fnx::seat::warm_runs(0, std::vector<long long>{0, 1, 2, 3, 4}, [](long long) { return true; }, tiny);
+        std::vector<fnx::seat::WarmRun> tparts;
+        fnx::seat::split_warm_runs(tiny, 8, 3, tparts);
+        check(tparts.size() == 1 && tparts[0].count == 5,
+              "7: five rows are not cut into pieces of zero: a list under threads*threshold goes out whole");
+        std::vector<fnx::seat::WarmRun> empt;
+        fnx::seat::split_warm_runs(std::vector<fnx::seat::WarmRun>{}, 8, 3, empt);
+        check(empt.empty(), "7: nothing asked for warms nothing");
+        // FNX_ZB_CLUSTER_MIN_ROWS off never reaches the split at all: no count is worth a cluster
+        std::vector<fnx::seat::WarmRun> offparts;
+        fnx::seat::split_warm_runs(one, 8, 0, offparts);
+        check(!fnx::seat::cluster_worth(512, 0), "7: with the knob off no run is warmed as a cluster at all");
+        check((int) offparts.size() >= 8, "7: a threshold of 0 still leaves the fan-out enough items");
+        bool off_wide = true;
+        for (const fnx::seat::WarmRun& p : offparts)
+            if (p.count < 1) off_wide = false;
+        check(off_wide, "7: no part is empty");
     }
 
     std::printf("zb_cluster_fill_test: %d check(s) failed\n", g_fail);
