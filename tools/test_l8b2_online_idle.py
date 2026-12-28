@@ -7,6 +7,7 @@ offline shape could not answer at all: that `fired` (not `rows`, not `noted`) is
 answer (logs/work.log:20217-20220), that a window hand-over names the leaves it closed rather than the ones it
 opened, and that `ok` means the process at the end is the process that was asked at the start.
 """
+import io
 import json
 import os
 import subprocess
@@ -328,10 +329,17 @@ class LeavingNoWeightBehind(unittest.TestCase):
         root = _tmp("l8b2o-sweep-")
         tap = os.path.join(root, "tap")
         os.makedirs(os.path.join(root, "base"))
+        os.makedirs(os.path.join(root, "work"))
         os.makedirs(tap)
         made = [os.path.join(root, "l8b2-l24-e370-r1.bank128"), os.path.join(root, "base", "id.bank128"),
                 os.path.join(root, "seat.staging.gguf"), os.path.join(tap, "l8tap-dim2560-card0.bin"),
-                os.path.join(tap, "l8tap-dim2560-g1-card0.bin"), os.path.join(tap, "l8tap-dim2560-g2-card1.bin")]
+                os.path.join(tap, "l8tap-dim2560-g1-card0.bin"), os.path.join(tap, "l8tap-dim2560-g2-card1.bin"),
+                os.path.join(root, "l8b2-40-449-l40-e449-r1.bank128"),
+                os.path.join(root, "l8b2-40-449-l40-e449-r1.bank128.idx"),
+                os.path.join(root, "base", "l8b2-40-449-id.bank128"),
+                os.path.join(root, "base", "l8b2-40-449-id.bank128.idx"),
+                os.path.join(root, "base", "l8b2-40-449-id-staging.gguf"),
+                os.path.join(root, "work", "l8b2-40-449-l40-e449-r1-diff.safetensors")]
         for one in made:
             with open(one, "wb") as fh:
                 fh.write(b"\0" * 128)
@@ -380,7 +388,11 @@ def _three_paths(root):
     """The three files main() insists on seeing, and nothing else."""
     coding = os.path.join(root, "coding.jsonl")
     with open(coding, "w", encoding="utf-8") as fh:
-        for one in ({"id": "a", "prompt": "reverse a list"}, {"id": "b", "prompt": "sum a range"}):
+        # `reference` is what --use-reference-teacher puts in front of a failed answer: the correction, not an echo
+        # of an answer that was already right.  The grader never reads the key (l8_teacher.py:57), so the same file
+        # grades exactly as it did before Step 8b-4.
+        for one in ({"id": "a", "prompt": "reverse a list", "reference": "def rev(xs):\n    return xs[::-1]\n"},
+                    {"id": "b", "prompt": "sum a range", "reference": "def total(n):\n    return n * (n + 1) // 2\n"}):
             fh.write(json.dumps(one, ensure_ascii=False, sort_keys=True) + "\n")
     general = os.path.join(root, "general.jsonl")
     with open(general, "w", encoding="utf-8") as fh:
@@ -405,27 +417,43 @@ def seams(pairs):
             setattr(owner, name, value)
 
 
-def tap_status(tap_dir, gen=0, rows=1110):
+def seat_columns(seats, closed, cap=2048):
+    """`seat_k=L:E:rows:left` for every seat the writer was armed with, the way sfnx.cpp spells them.
+
+    A fake that answers one seat while the run asked for four is a fake that hides the Step 8b-4 bug: the runner has
+    to know which seats really fired, or a seat the pass never reached gets handed a 64-byte header."""
+    every = list(seats or ["24:370"])
+    out = {}
+    for index, one in enumerate(every):
+        layer, expert = str(one).split(":")
+        each = int(closed) // len(every)
+        out["seat_%d" % index] = "%d:%s:%d:%d" % (int(layer), expert, each, int(cap) - each)
+    return out
+
+
+def tap_status(tap_dir, gen=0, rows=1110, seats=("24:370",)):
     """`L8TAP ok=1 action=status armed=1 ... out=.. seat_0=.. file_k=..` as _l2_parse answers it (server.py:1764).
 
     Numbers come back as numbers, `ok` as a bool, and everything else as a string - `armed` is NOT one of the five
     keys turned into a bool, so a fake that sends `True` is not testing the same door."""
-    return {"ok": True, "action": "status", "armed": 1, "broken": 0, "gen": int(gen), "cap": 2048,
-            "records": int(rows), "tier_records": 0, "seats": 1, "files": 2, "out": tap_dir,
-            "seat_0": "24:370:%d:%d" % (int(rows) // 2, 2048 - int(rows) // 2),
-            "file_0": os.path.join(tap_dir, "l8tap-dim2560-card0.bin")}
+    answer = {"ok": True, "action": "status", "armed": 1, "broken": 0, "gen": int(gen), "cap": 2048,
+              "records": int(rows), "tier_records": 0, "seats": len(list(seats)), "files": 2, "out": tap_dir,
+              "file_0": os.path.join(tap_dir, "l8tap-dim2560-card0.bin")}
+    answer.update(seat_columns(seats, rows))
+    return answer
 
 
-def tap_rotate(tap_dir, gen, closed):
+def tap_rotate(tap_dir, gen, closed, seats=("24:370",)):
     """One hand-over: the closed window's rows and leaves, then the next window's name (sfnx.cpp:1553-1566)."""
     named = ("" if int(gen) <= 0 else "-g%d" % int(gen))
     out = {"ok": True, "action": "rotate", "closed": int(closed), "armed": 1, "broken": 0, "gen": int(gen),
-           "cap": 2048, "records": int(closed), "tier_records": 0, "seats": 1, "files": 2, "out": tap_dir,
-           "seat_0": "24:370:%d:%d" % (int(closed) // 2, 2048 - int(closed) // 2),
+           "cap": 2048, "records": int(closed), "tier_records": 0, "seats": len(list(seats)), "files": 2,
+           "out": tap_dir,
            "file_0": os.path.join(tap_dir, "l8tap-dim2560%s-card0.bin" % named),
            "file_1": os.path.join(tap_dir, "l8tap-dim2560%s-card1.bin" % named),
            "next_gen": int(gen) + 1,
            "next_file_0": os.path.join(tap_dir, "l8tap-dim2560-g%d-card0.bin" % (int(gen) + 1))}
+    out.update(seat_columns(seats, closed))
     return out
 
 
@@ -446,8 +474,9 @@ def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, are
 class World:
     """One live cycle's outside world: a server on 8002, a solver, an ask, and a stage to hand back."""
 
-    def __init__(self, root, solver_doc=None, tap_first_closed=6):
+    def __init__(self, root, solver_doc=None, tap_first_closed=6, seats=("24:370",)):
         self.root = root
+        self.seats = tuple(seats) or ("24:370",)
         self.tap_dir = os.path.join(root, "tap")
         self.state = {"applied": False, "fold_gen": 0, "fired": 0, "asked_after": 0, "solver_doc": solver_doc,
                       "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [], "solver_argv": [], "stops": []}
@@ -460,11 +489,11 @@ class World:
         if path == "/v1/l8/tap":
             if act == "status":
                 self.state["statuses"] += 1
-                return 200, tap_status(self.tap_dir, gen=0, rows=self.state["fired"]), 1
+                return 200, tap_status(self.tap_dir, gen=0, rows=self.state["fired"], seats=self.seats), 1
             self.state["rotates"] += 1
             gen = self.state["rotates"] - 1
             closed = self.tap_first_closed if gen == 0 else (1110 if gen == 1 else 2090)
-            return 200, tap_rotate(self.tap_dir, gen, closed), 3
+            return 200, tap_rotate(self.tap_dir, gen, closed, seats=self.seats), 3
         if act == "status":
             return 200, fold_status(self.state["fold_gen"], rows=1 if self.state["applied"] else 0,
                                     fired=self.state["fired"]), 1
@@ -497,6 +526,13 @@ class World:
         self.state["solver_argv"].append(argv)
         json_out = argv[argv.index("--json-out") + 1]
         ledger = argv[argv.index("--delta-ledger") + 1]
+        seat = argv[argv.index("--seat") + 1]
+        # bank_split cuts the delta leaf from the plan's asset_prefix and l8_fork cuts the staging leaf from
+        # `<prefix>-id` (l8b2_distill.py:664, :921 / l8_fork.py:394), so a fake that ignores --asset-prefix cannot
+        # see four seats colliding on one name -- which is the Step 8b-4 bug this file exists to keep shut.
+        prefix = argv[argv.index("--asset-prefix") + 1] if "--asset-prefix" in argv else "l8b2"
+        layer, expert = seat.split(":")
+        leaf = "%s-l%s-e%s-r1" % (prefix, layer, expert)
         doc = self.state["solver_doc"] or {
             "stage": "8b-2.distill", "ok": True, "rank": 1,
             "guards": {"device": "cuda", "uuid": b2.GPU_UUID, "free_mib": 2051, "fraction": b2.MEM_FRACTION},
@@ -504,19 +540,23 @@ class World:
             "distilled": {"before_mse": 0.00097896, "after_mse": 0.00074322, "oracle_mse": 0.0007,
                           "removed_pct": 24.08, "seconds": 0.712, "peak_alloc_mib": 512.4,
                           "peak_reserved_mib": 640.0, "card_used_delta_mib": 515.2},
-            "crystallized": {"encode_rc": 0, "bank": os.path.join(self.root, "l8b2-l24-e370-r1.bank128"),
-                             "idx": os.path.join(self.root, "l8b2-l24-e370-r1.idx"), "rows": 2, "crc_problems": [],
+            "crystallized": {"encode_rc": 0, "bank": os.path.join(self.root, "%s.bank128" % leaf),
+                             "idx": os.path.join(self.root, "%s.idx" % leaf), "rows": 2, "crc_problems": [],
                              "restoration_rel_l2": 2.42e-08},
-            "base": {"how": "l8_fork identity cut", "bank": os.path.join(self.root, "base", "id.bank128")}}
+            "base": {"how": "l8_fork identity cut",
+                     "bank": os.path.join(self.root, "base", "%s-id.bank128" % prefix)}}
         with open(json_out, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, sort_keys=True)
         with open(ledger, "w", encoding="utf-8") as fh:
-            fh.write("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/l8b2-l24-e370-r1.bank128 "
-                     "base=${ZB128_L8_OUT}/id.bank128 digest=0123456789abcdef\n")
+            fh.write("layer=%s expert=%s row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s-0000.bank128 "
+                     "base=${ZB128_L8_OUT}/%s-id.bank128 digest=0123456789abcdef\n" % (layer, expert, prefix, prefix))
         return ["l8b2: ok"], 0
 
     # -- the asks that read an answer move (tools/l8_teacher.py:250, and its record keys above)
     def load_items(self, path):
+        """The real `l8_teacher.load_items` reads the file; a fake that invents items cannot see a narrowed set."""
+        if path and os.path.exists(path):
+            return pilot.read_jsonl(path)
         return [{"id": "g1", "prompt": "name three primes"}]
 
     def ask(self, base_url, item, model="", system="", temperature=0.0, max_tokens=512, timeout_s=600.0,
@@ -597,35 +637,46 @@ class AnswersMatchTheRealOnes(unittest.TestCase):
 class OneProcessStartToFinish(unittest.TestCase):
     """The whole cycle, one process, no restart - and the answers it is judged on."""
 
-    def run_cycle(self, solver_doc=None, boot=False, tap_first_closed=6):
-        root = _tmp("l8b2o-live-")
-        coding, general, mother = _three_paths(root)
-        run_dir = os.path.join(root, "run")
-        world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed)
-        argv = ["--seat", "24:370", "--allow-self-hint", "--rows", "256", "--coding-set", coding,
-                "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
-        argv += ["--boot"] if boot else ["--engine-pid", str(os.getpid())]
-        booted = {}
+    def run_cycle(self, **kwargs):
+        return run_live_cycle(**kwargs)
 
-        def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
-            booted["fold_src"] = fold_src
-            booted["spec"] = spec
-            booted["run_json"] = run_json
-            booted["tap_dir"] = tap_dir
-            return FakeProc(os.getpid()), {"FNX_TAP_SPEC": spec, "FNX_PF_DELTA_FOLD": "1"}, ""
 
-        captured = []
-        stream = _Capture()
-        old_stdout = sys.stdout
-        try:
-            sys.stdout = stream
-            with seams(world.pairs(coding, general, mother, boot=fake_boot if boot else None)):
-                rc = oi.main(argv)
-        finally:
-            sys.stdout = old_stdout
-        captured.append(stream.text())
-        doc = json.loads(captured[-1])
-        return rc, doc, world, run_dir, booted
+def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
+                   extra=(), run_dir=""):
+    """One online cycle, end to end, with only the outside world faked.
+
+    A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
+    teacher and a held-out set -- and a second class that copy-pasted this would be a second bug waiting to happen."""
+    root = _tmp("l8b2o-live-")
+    coding, general, mother = _three_paths(root)
+    run_dir = run_dir or os.path.join(root, "run")
+    world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
+                  seats=tuple(fired_seats or seats))
+    argv = ["--seat", ",".join(seats), "--allow-self-hint", "--rows", "256", "--coding-set", coding,
+            "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
+    argv += list(extra)
+    argv += ["--boot"] if boot else ["--engine-pid", str(os.getpid())]
+    booted = {}
+
+    def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
+        booted["fold_src"] = fold_src
+        booted["spec"] = spec
+        booted["run_json"] = run_json
+        booted["tap_dir"] = tap_dir
+        return FakeProc(os.getpid()), {"FNX_TAP_SPEC": spec, "FNX_PF_DELTA_FOLD": "1"}, ""
+
+    captured = []
+    stream = _Capture()
+    old_stdout = sys.stdout
+    try:
+        sys.stdout = stream
+        with seams(world.pairs(coding, general, mother, boot=fake_boot if boot else None)):
+            rc = oi.main(argv)
+    finally:
+        sys.stdout = old_stdout
+    captured.append(stream.text())
+    doc = json.loads(captured[-1])
+    return rc, doc, world, run_dir, booted
 
     def test_a_clean_cycle_names_every_piece_of_itself(self):
         rc, doc, world, run_dir, _booted = self.run_cycle()
@@ -805,6 +856,153 @@ class DoorsAnswerWithTheirOwnWords(unittest.TestCase):
         open_door = oi.idle_proof(200, fold_status(0, 0, 0, armed=1), 9_000)
         self.assertEqual(open_door["problems"], [])
         self.assertEqual(open_door["fold_armed"], 1)
+
+
+class FourSeatsOneCycle(unittest.TestCase):
+    """Step 8b-4: several seats distilled and hot-swapped together, and nothing writing over anything.
+
+    The Step 8b-3 desk run cut one seat and its delta landed in `logs/tmp/s8b3_online/l8b2-0000.bank128` -- a leaf
+    named by bank_split's plan `asset_prefix` (l8b2_distill.py:664), not by the seat.  Four seats on that default
+    would each write the same leaf and the combined ledger would point all four at whichever seat finished last."""
+
+    FOUR = ("24:370", "40:449", "27:311", "15:494")
+
+    def test_four_seats_get_their_own_leaves_and_one_ledger_for_the_swap(self):
+        rc, doc, world, run_dir, _ = run_live_cycle(seats=self.FOUR)
+        self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
+        self.assertEqual(len(world.state["solver_argv"]), 4, "the solver is called once per seat")
+        prefixes = [one[one.index("--asset-prefix") + 1] for one in world.state["solver_argv"]]
+        self.assertEqual(prefixes, ["l8b2-24-370", "l8b2-40-449", "l8b2-27-311", "l8b2-15-494"],
+                         "the delta bank and the staging GGUF are both named by --asset-prefix, so four seats on the "
+                         "default prefix write over one another")
+        ledgers = [one[one.index("--delta-ledger") + 1] for one in world.state["solver_argv"]]
+        self.assertEqual(len(set(ledgers)), 4, "one shared ledger leaf is the same collision one file over")
+        with io.open(doc["distill"]["ledger"], encoding="utf-8") as fh:
+            rows = [line for line in fh.read().splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(len(rows), 4, "the hot swap is asked with one noted row per seat, not %d" % len(rows))
+        banks = sorted({line.split("bank=")[1].split()[0] for line in rows})
+        bases = sorted({line.split("base=")[1].split()[0] for line in rows})
+        self.assertEqual(len(banks), 4, "two seats point at one bank: %s" % banks)
+        self.assertEqual(len(bases), 4, "two seats sit on one base: %s" % bases)
+        for one in banks:
+            self.assertTrue(one.startswith("${L8B2_OUT}/"),
+                            "%s is not a ${NAME} reference the engine can resolve (bank128.hpp:1069-1090)" % one)
+        for one in bases:
+            self.assertTrue(one.startswith("${ZB128_L8_OUT}/"),
+                            "%s is not a ${NAME} reference the engine can resolve (engine.cu resolve_ref)" % one)
+        self.assertEqual(doc["distill"]["skipped_seats"], [])
+        self.assertEqual(doc["apply"]["problems"], [])
+        self.assertEqual(len(doc["distill"]["seats"]), 4)
+
+    def test_a_seat_the_pass_never_fired_in_is_skipped_and_said_out_loud(self):
+        # `l2: dyn` moves seats between the cards and the tier while the process runs: a seat that did not fire in
+        # this cycle has no rows, and the solver would be handed a 64-byte header for it.
+        rc, doc, world, _run, _ = run_live_cycle(seats=self.FOUR, fired_seats=("24:370", "40:449"))
+        self.assertEqual(rc, 0, "a seat that fired nothing must not sink the cycle: %s" % doc.get("problems"))
+        self.assertEqual(len(world.state["solver_argv"]), 2, "only the seats that fired get a solver call")
+        skipped = {one["seat"]: one for one in doc["distill"]["skipped_seats"]}
+        self.assertEqual(sorted(skipped), ["15:494", "27:311"], doc["distill"]["skipped_seats"])
+        self.assertIn("window 1", skipped["27:311"]["why"], "the reader has to know which window was empty")
+        with io.open(doc["distill"]["ledger"], encoding="utf-8") as fh:
+            rows = [line for line in fh.read().splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(len(rows), 2, "a skipped seat must not leave a stale row in the swap")
+
+    def test_more_than_eight_seats_says_the_tap_stopped_reporting(self):
+        """`L8TAP` answers the first eight named seats (src/l8_tap.hpp:81 kStatsSeats), so a ninth seat cannot be
+        read as "fired zero times" -- the runner may skip it, but it has to say which of the two facts it saw."""
+        nine = ("24:370", "40:449", "8:370", "40:141", "27:311", "44:402", "3:78", "15:494", "11:311")
+        rc, doc, _world, _run, _ = run_live_cycle(seats=nine, fired_seats=nine[:2])
+        self.assertEqual(rc, 0, doc.get("problems"))
+        skipped = {one["seat"]: one for one in doc["distill"]["skipped_seats"]}
+        self.assertEqual(len(skipped), 7, sorted(skipped))
+        for seat in ("11:311", "44:402"):
+            self.assertIn("src/l8_tap.hpp:81", skipped[seat]["why"], skipped[seat]["why"])
+            self.assertIn("did not report", skipped[seat]["why"])
+
+    def test_a_stale_ledger_from_a_dead_run_does_not_ride_into_the_swap(self):
+        """A cycle that distills 24/370 must not reload a 40/449 row some earlier run left in the same directory."""
+        run_dir = os.path.join(_tmp("l8b2o-stale-"), "run")
+        rc, _doc, _world, _run, _ = run_live_cycle(seats=("24:370",), run_dir=run_dir)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(run_dir, "graduates_40_449.txt"), "w", encoding="utf-8") as fh:
+            fh.write("layer=40 expert=449 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/ghost.bank128 "
+                     "base=${ZB128_L8_OUT}/ghost-id.bank128 digest=0123456789abcdef\n")
+        rc, doc, world, _run, _ = run_live_cycle(seats=("24:370",), run_dir=run_dir)
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["distill"]["ledger_lines_from"], ["graduates_24_370.txt"],
+                         "the combined ledger may only name ledgers this cycle wrote: %s"
+                         % doc["distill"]["ledger_lines_from"])
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "graduates_40_449.txt")),
+                         "a dead run's ledger is what a reload would fold next time, so it has to go first")
+        self.assertEqual(len(world.state["solver_argv"]), 1)
+
+    def test_the_reference_a_question_carries_is_the_teacher_and_only_failures_are_hinted(self):
+        rc, doc, _world, run_dir, _ = run_live_cycle(extra=["--use-reference-teacher", "--focus-failed"])
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["hint"]["source"], "reference")
+        self.assertEqual(doc["hint"]["from_reference"], 2, "both questions carry a correction")
+        self.assertEqual(doc["hint"]["focus_failed"]["ids"], ["b"],
+                         "the fake grader passes a, so the correction the cycle needs is b's")
+        self.assertEqual(doc["hint"]["focus_failed"]["covered"], 1)
+        self.assertEqual(doc["hint"]["carried"], 1, "the hint rides into exactly the failed question")
+        hinted = pilot.read_jsonl(os.path.join(run_dir, "set_hinted.jsonl"))
+        self.assertEqual([str(one.get("id")) for one in hinted], ["b"])
+        self.assertIn("Reference solution:", hinted[0]["prompt"])
+        self.assertIn("n * (n + 1) // 2", hinted[0]["prompt"], "the reference did not reach the hinted prompt")
+
+    def test_a_teacher_that_covers_none_of_the_failures_says_so_instead_of_restating_the_mother(self):
+        rc, doc, _world, _run, _ = run_live_cycle(extra=["--focus-failed"])    # self-hint only: no correction exists
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["hint"]["source"], "self-hint")
+        self.assertEqual(doc["hint"]["focus_failed"]["covered"], 0)
+        self.assertIn("no correction", str(doc["hint"]["focus_failed"].get("warning", "")),
+                      "a focused pass with nothing to correct has to be reported, not scored as a teacher pass")
+
+
+class ReadingTheShift(unittest.TestCase):
+    """Before against after: the experience set may gain, the held-out set may not lose."""
+
+    def test_a_gain_is_reported_and_a_held_out_loss_fails_the_run(self):
+        before = {"pass_at_1": 0.5, "ok_ids": ["a"], "sha_responses": "s1", "broken": 0}
+        after = {"pass_at_1": 1.0, "ok_ids": ["a", "b"], "sha_responses": "s2", "broken": 0}
+        row = oi.shift_row(before, after, "experience set (exp.jsonl)", gate=True)
+        self.assertEqual(row["problems"], [])
+        self.assertTrue(row["improved"])
+        self.assertEqual(row["fixed_ids"], ["b"])
+        self.assertEqual(row["broke_ids"], [])
+        back = oi.shift_row(after, before, "held-out set (heldout.jsonl)", gate=True)
+        self.assertTrue(back["regressed"])
+        self.assertEqual(back["broke_ids"], ["b"])
+        self.assertEqual(len(back["problems"]), 1, back["problems"])
+
+    def test_more_broken_answers_gate_even_when_the_pass_at_1_stands_still(self):
+        before = {"pass_at_1": 0.5, "ok_ids": ["a"], "sha_responses": "s1", "broken": 0}
+        after = {"pass_at_1": 0.5, "ok_ids": ["a"], "sha_responses": "s2", "broken": 2}
+        row = oi.shift_row(before, after, "held-out set", gate=True)
+        self.assertTrue(any("broken" in one for one in row["problems"]), row["problems"])
+        loose = oi.shift_row(before, after, "experience set", gate=False)
+        self.assertEqual(loose["problems"], [], "only the held-out set is certified here")
+
+    def test_an_answer_with_no_number_is_a_problem_and_never_a_zero(self):
+        row = oi.shift_row({}, {}, "held-out set", gate=True)
+        self.assertTrue(any("not a number" in one for one in row["problems"]), row["problems"])
+        self.assertNotIn("improved", row, "a shift that was never measured cannot be called an improvement")
+
+    def test_the_helpers_that_build_the_teacher(self):
+        self.assertEqual(oi.seat_asset_prefix("24:370"), "l8b2-24-370")
+        self.assertEqual(oi.seat_asset_prefix("40:449"), "l8b2-40-449")
+        root = _tmp("l8b2o-refs-")
+        leaf = os.path.join(root, "set.jsonl")
+        with open(leaf, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": "a", "prompt": "p", "check": "plain",
+                                 "reference": "def a():" + chr(92) + "n    return 1" + chr(92) + "n"}) + chr(10))
+            fh.write(json.dumps({"id": "b", "prompt": "q", "check": "plain"}) + chr(10))
+        refs = oi.reference_answers(leaf)
+        self.assertEqual(sorted(refs), ["a"], "a question with no reference cannot teach anything")
+        narrowed, kept = oi.narrow_items(leaf, ["b"], os.path.join(root, "narrow.jsonl"))
+        self.assertEqual(kept, 1)
+        self.assertEqual([str(one.get("id")) for one in pilot.read_jsonl(narrowed)], ["b"])
+
 
 
 class _Capture:

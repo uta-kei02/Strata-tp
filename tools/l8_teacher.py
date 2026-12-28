@@ -41,12 +41,20 @@ import l8_contract as kc  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
 GENERAL_SET = os.path.join(HERE, "l8_bench_general.jsonl")
-SETS = {"coding": CODING_SET, "general": GENERAL_SET}
+ONLINE_EXP_SET = os.path.join(HERE, "l8_bench_online_exp.jsonl")
+ONLINE_HELDOUT_SET = os.path.join(HERE, "l8_bench_online_heldout.jsonl")
+#  The two online sets are the ones an idle-window cycle can finish in minutes: 12 questions to gather experience
+#  from, 12 other questions held out to read whether the distilled difference generalised (Step 8b-4).
+SETS = {"coding": CODING_SET, "general": GENERAL_SET,
+        "online_exp": ONLINE_EXP_SET, "online_heldout": ONLINE_HELDOUT_SET}
 ROLES = ("teacher", "mother")
 STAGE = "8b-1.teacher"
 DEFAULT_MAX_TOKENS = 512
 SANDBOX_TIMEOUT_S = 20.0
-ITEM_KEYS = {"id", "kind", "prompt", "check", "test", "max_tokens", "primes", "note"}
+#  `reference` is the solution an online teacher pass puts in front of the mother (--use-reference-teacher in
+#  tools/l8b2_online_idle.py): the correction of a failed answer, kept beside the question that asked for it.
+#  The grader never reads it, so a set without one grades exactly as it did before Step 8b-4.
+ITEM_KEYS = {"id", "kind", "prompt", "check", "test", "max_tokens", "primes", "note", "reference"}
 
 
 def set_path(name):
@@ -96,6 +104,8 @@ def load_items(path):
             errors.append("%s:%d asks for python but carries no check(ns) to grade it with" % (path, ln))
         if doc.get("check") == "primes" and not (isinstance(doc.get("primes"), int) and doc["primes"] > 0):
             errors.append("%s:%d checks primes but names no prime count" % (path, ln))
+        if "reference" in doc and not str(doc.get("reference") or "").strip():
+            errors.append("%s:%d names a reference that is not a solution to put in front of the mother" % (path, ln))
         ident = str(doc.get("id") or "")
         if not ident or not re.fullmatch(r"[A-Za-z0-9._-]+", ident):
             errors.append("%s:%d id=%r is not a single safe token" % (path, ln, ident))

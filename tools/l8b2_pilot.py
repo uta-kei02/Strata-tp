@@ -399,7 +399,7 @@ def resolve_solver_python(explicit="", runner=None, env=None, exe=""):
     return {"path": "", "torch": "", "explicit": bool(explicit), "tried": tried, "problems": problems}
 
 
-def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python):
+def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix=""):
     """The solver call, spelled once so the plan and the run cannot drift apart.
 
     `--make-base` is not optional: a delta adds itself onto whole rows, and l8b2_distill.py:748-749 refuses the run
@@ -414,11 +414,21 @@ def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python):
     them (engine.cu:2067, :2097).  The solver's own cleanup erased them -- the desk run reported `cleaned: true` --
     which left a ledger pointing at files that were already gone.  The end-of-run sweep (`sweep_targets`) takes them
     instead, so nothing is left behind on SSD-PUTU3C either.  `--delta-ledger` gives each seat its own leaf, because
-    the default name is one shared file and a second seat would overwrite the first seat's line."""
+    the default name is one shared file and a second seat would overwrite the first seat's line.
+
+    `--asset-prefix` is the other half of the same trap, and the Step 8b-4 audit found it in the engine's own naming:
+    the *delta* bank leaf comes from the plan's `asset_prefix` (l8b2_distill.py:664 hands `args.asset_prefix` to
+    bank_split), and so does the identity staging leaf (`l8_fork.staging_path_for`, l8_fork.py:394-396, called with
+    `<prefix>-id` at l8b2_distill.py:921/:926).  With the default both are `l8b2-...` whatever the seat is, which is
+    why the Step 8b-3 desk run wrote `logs/tmp/s8b3_online/l8b2-0000.bank128` for seat 24/370 - and a second seat
+    would have written over it.  A caller that distills several seats names one prefix per seat; the ledger still
+    refers to every leaf through the same two knobs (`${L8B2_OUT}` / `${ZB128_L8_OUT}`), which is what
+    bank128.hpp:1069-1090 (`knob_ref_shape`) and engine.cu's `resolve_ref` allow."""
     return [solver_python or sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
             args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--make-base",
             "--keep-work", "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
             "--delta-ledger", fold_ledger_path(args.out_dir, seat),
+            *(["--asset-prefix", str(asset_prefix)] if asset_prefix else []),
             "--base-url", "http://127.0.0.1:%s" % args.port]
 
 

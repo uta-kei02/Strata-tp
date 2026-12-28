@@ -446,6 +446,22 @@ class StoppingTheStage(unittest.TestCase):
         self.assertIn("--make-base", json.loads(done.stdout)["commands"]["distill"],
                       "the plan a person reads before running has to be the call that actually runs")
 
+    def test_a_second_seat_cannot_write_over_the_first_seats_leaves(self):
+        """The Step 8b-4 collision: `bank_split` names the delta leaf and `l8_fork` the staging leaf after the
+        asset prefix, not after the seat (l8b2_distill.py:664, :921 / l8_fork.py:394-396), so a cycle that distills
+        several seats has to name one prefix per seat -- and a caller that names none keeps the old default."""
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=1, out_dir="/out", port=8002)
+        first = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python",
+                                asset_prefix="l8b2-24-370")
+        second = gp.distill_argv("40:449", args, "/tap/a", "/tap/b", "/out/e.json", "/venv/bin/python",
+                                 asset_prefix="l8b2-40-449")
+        self.assertEqual(first[first.index("--asset-prefix") + 1], "l8b2-24-370")
+        self.assertEqual(second[second.index("--asset-prefix") + 1], "l8b2-40-449")
+        self.assertNotEqual(first[first.index("--asset-prefix") + 1], second[second.index("--asset-prefix") + 1])
+        plain = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
+        self.assertNotIn("--asset-prefix", plain, "an unnamed prefix stays bank_split's default, as before 8b-4")
+
 
     def test_the_run_site_hands_the_solver_the_interpreter_it_probed(self):
         """The 2026-12-28 desk run: `resolve_solver_python` found the venv, and `main()` still ran `/usr/bin/python3`.

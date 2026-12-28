@@ -169,6 +169,76 @@ def window_leaves(reply, prefix="file_"):
                   if str(key).startswith(prefix) and str(value).strip())
 
 
+def reference_answers(set_path):
+    """{id: the solution an item carries} -- the corrections a live cycle learns from.
+
+    `l8_teacher.py:57` accepts a `reference` key and the grader never reads it, so a set that carries one grades
+    exactly as it did before Step 8b-4 while the hinted pass gets the fixed answer in front of it.  That is the shape
+    of experience an online server actually collects: a user, or a test, correcting what the mother got wrong.
+    `--allow-self-hint` cannot do this at all, because it only ever references an answer that already graded correct
+    (l8b2_online_idle's own `ok_ids`), so it carries no correction and the difference has nothing new to fit."""
+    out = {}
+    for item in lt.load_items(set_path):
+        text = str(item.get("reference") or "").strip()
+        if text:
+            out[str(item.get("id") or "")] = text
+    return out
+
+
+def seat_asset_prefix(seat):
+    """The leaf name one seat's solver has to cut under, so N seats cannot write over each other.
+
+    See `pilot.distill_argv`: the delta bank and the staging GGUF are both named by `--asset-prefix`, not by the seat
+    (l8b2_distill.py:664, :921, :926 / l8_fork.py:394-396).  A per-seat prefix keeps the leaves apart while the ledger
+    keeps referring to them through one `${L8B2_OUT}` / one `${ZB128_L8_OUT}` -- bank128.hpp:1069-1090 takes
+    `${NAME}/leaf` and refuses `..`, and engine.cu's resolve_ref joins it onto the exported directory."""
+    return "l8b2-%s" % str(seat).replace(":", "-")
+
+
+def narrow_items(set_path, keep_ids, out_path):
+    """The same questions, minus the ones a pass does not have to answer again.
+
+    Every column the grader reads travels with the row (l8_teacher.py:74 `load_items`), so only the set of ids moves
+    and `--focus-failed` cannot quietly change what "correct" means for the questions that stay."""
+    keep = set(str(one) for one in keep_ids)
+    out = [row for row in pilot.read_jsonl(set_path) if str(row.get("id") or "") in keep]
+    pilot.write_jsonl(out_path, out)
+    return out_path, len(out)
+
+
+def shift_row(before, after, label, gate=False):
+    """One side against the other, in one block a person can read: what moved, what fixed, what broke.
+
+    `gate` is the difference between reporting a shift and certifying one.  An experience set that gains is the hope
+    of the step; a held-out set that *loses* is the thing that has to fail the run, because a difference that only
+    memorised the prompts it was fed is worse than no difference at all."""
+    out = {"label": label, "before_pass_at_1": (before or {}).get("pass_at_1"),
+           "after_pass_at_1": (after or {}).get("pass_at_1"), "before_sha": (before or {}).get("sha_responses"),
+           "after_sha": (after or {}).get("sha_responses"), "before_broken": (before or {}).get("broken"),
+           "after_broken": (after or {}).get("broken"), "fixed_ids": [], "broke_ids": [], "problems": []}
+    try:
+        hit, got = float(out["before_pass_at_1"]), float(out["after_pass_at_1"])
+    except (TypeError, ValueError):
+        out["problems"].append("%s: a pass@1 that is not a number (%s -> %s)"
+                               % (label, out["before_pass_at_1"], out["after_pass_at_1"]))
+        return out
+    out["delta"] = round(got - hit, 6)
+    out["fixed_ids"] = sorted(set(str(one) for one in ((after or {}).get("ok_ids") or []))
+                              - set(str(one) for one in ((before or {}).get("ok_ids") or [])))
+    out["broke_ids"] = sorted(set(str(one) for one in ((before or {}).get("ok_ids") or []))
+                              - set(str(one) for one in ((after or {}).get("ok_ids") or [])))
+    out["improved"] = got > hit + 1e-9
+    out["regressed"] = got < hit - 1e-9
+    if gate and out["regressed"]:
+        out["problems"].append("%s went down: pass@1 %s -> %s (%s broke)"
+                               % (label, out["before_pass_at_1"], out["after_pass_at_1"],
+                                  ", ".join(out["broke_ids"]) or "nothing named"))
+    if gate and int(out["after_broken"] or 0) > int(out["before_broken"] or 0):
+        out["problems"].append("%s: more broken answers after the swap: %s -> %s"
+                               % (label, out["before_broken"], out["after_broken"]))
+    return out
+
+
 def idle_proof(health_code, fold_reply, free_mib, floor=b2.VRAM_FLOOR_MIB):
     """Why the solver may start now, or what says it may not.
 
@@ -350,8 +420,8 @@ def judge(doc):
         # every key here is one main() really writes.  `apply` and `rollback` used to be spelled here while the run
         # kept `apply_step` / `rollback` in locals, so a refused reload and a failed way back were problems nobody
         # collected; the two confirm asks keep theirs in *_meta, because ask_texts answers (texts, meta).
-        for key in ("idle", "distill", "apply", "rollback", "coding", "fired", "same_process", "confirm_before_meta",
-                    "confirm_after_meta", "final_health", "stage_stop"):
+        for key in ("idle", "distill", "apply", "rollback", "coding", "shift", "fired", "same_process",
+                    "confirm_before_meta", "confirm_after_meta", "final_health", "stage_stop"):
             problems.extend((doc.get(key) or {}).get("problems") or [])
         if doc.get("aborted"):
             problems.append("the cycle raised %s" % doc["aborted"])
@@ -383,8 +453,10 @@ def plan_doc(args, seats, spec, port, base, solver):
                              "field, so the seed is recorded and not sent"},
         "guards": {"uuid": b2.GPU_UUID, "free_mib_floor": b2.VRAM_FLOOR_MIB, "fraction": b2.MEM_FRACTION,
                    "peak_budget_mib": b2.PEAK_BUDGET_MIB},
-        "sets": {"coding": args.coding_set, "confirm": args.confirm_set},
-        "hint": {"teacher_cache": args.teacher_cache, "allow_self_hint": bool(args.self_hint)},
+        "sets": {"coding": args.coding_set, "confirm": args.confirm_set, "eval": args.eval_set},
+        "hint": {"teacher_cache": args.teacher_cache, "allow_self_hint": bool(args.self_hint),
+                 "reference_teacher": bool(args.reference_teacher), "focus_failed": bool(args.focus_failed)},
+        "seat_asset_prefixes": {one: seat_asset_prefix(one) for one in seats},
         "solver_python": solver, "windows": {}, "dry_run": bool(args.dry_run),
     }
 
@@ -404,6 +476,18 @@ def main(argv=None):
                     help="a JSONL of teacher answers to put in front of the hinted pass")
     ap.add_argument("--allow-self-hint", dest="self_hint", action="store_true",
                     help="no teacher JSONL: reference the before-pass answers that actually graded correct")
+    ap.add_argument("--use-reference-teacher", dest="reference_teacher", action="store_true",
+                    help="the reference solution each item carries is the teacher -- the correction of a wrong answer, "
+                         "which is the experience a live server really collects; a --teacher-cache line for the same "
+                         "id wins over it")
+    ap.add_argument("--focus-failed", dest="focus_failed", action="store_true",
+                    help="with a teacher: hint only the questions the before pass got wrong, so the idle window "
+                         "spends its rows on answers that carry a correction, instead of restating what was "
+                         "already right")
+    ap.add_argument("--eval-set", dest="eval_set", default="",
+                    help="a held-out set graded before / after / rolled back beside the experience set: the only way "
+                         "to read whether a distilled difference generalised (`--set online_heldout` in "
+                         "tools/l8_teacher.py names the one this step ships)")
     ap.add_argument("--solver-python", dest="solver_python", default=os.environ.get(pilot.SOLVER_ENV, ""),
                     help="the interpreter carrying torch and gguf; empty probes for one without touching a card")
     ap.add_argument("--rank", type=int, default=1)
@@ -438,6 +522,8 @@ def main(argv=None):
     tap_dir = doc["tap_dir"]
 
     need = [("coding set", args.coding_set), ("confirm set", args.confirm_set), ("mother shard", args.mother_gguf)]
+    if args.eval_set:
+        need.append(("eval set", args.eval_set))
     if args.boot:
         need.append(("launcher", pilot.LAUNCHER))
     doc["missing"] = [label for label, path in need if not os.path.exists(path)]
@@ -464,8 +550,19 @@ def main(argv=None):
             "GET /health, and nvidia-smi --id=%s --query-gpu=memory.free: the idle window is the server answering "
             "200, the fold door answering on its own boundary, and the card holding >= %s MiB free"
             % (b2.GPU_UUID, b2.VRAM_FLOOR_MIB),
-            "solver per seat: %s --tap <%s> --tap-target <%s> --make-base --rows %s"
-            % (solver.get("path") or "?", window_glob(tap_dir, 1), window_glob(tap_dir, 2), args.rows),
+            "solver per seat: %s --tap <%s> --tap-target <%s> --make-base --rows %s --asset-prefix %s"
+            % (solver.get("path") or "?", window_glob(tap_dir, 1), window_glob(tap_dir, 2), args.rows,
+               " / ".join(seat_asset_prefix(one) for one in seats)),
+            "per-seat leaves: %s (the delta bank and the staging GGUF are named by --asset-prefix, not by the seat: "
+            "l8b2_distill.py:664, :921 / l8_fork.py:394, so %d seats on one shared prefix would write over each "
+            "other)" % (" / ".join(sorted(set(seat_asset_prefix(one) for one in seats))), len(seats)),
+            "teacher: %s%s   the reference each item carries is the correction of a wrong answer; --teacher-cache "
+            "overrides it per id" % ("the items' own reference" if args.reference_teacher else
+                                     ("teacher cache" if args.teacher_cache else
+                                      ("self-hint (answers already correct)" if args.self_hint else "none")),
+                                     ", only the questions the before pass failed" if args.focus_failed else ""),
+            "held-out: %s   graded before / after / rolled back, so a difference that only memorised the experience "
+            "set fails the run instead of passing it" % (args.eval_set or "not named"),
             "with --boot: FNX_PF_DELTA_FOLD=1, FNX_PF_DELTA_SWAP=1 and FNX_PF_DELTA_FOLD_SEAT=1 come up over an "
             "empty ledger (%s/fold_source_boot.txt), so the door is open at the first ask, fired starts at 0, and a "
             "seat the arena holds folds onto the base it is standing on (a short prompt streams no row at all)"
@@ -533,6 +630,12 @@ def main(argv=None):
         def door(path, body, timeout=45.0):
             return answer_at(base, path, body, timeout=timeout)
 
+        def ask_eval(tag):
+            """The held-out set, answered and graded on one side of the swap - and an empty answer when no held-out
+            set was named, which `shift_row` reads as "nothing was measured here" rather than as a zero."""
+            return (pilot.ask_grade(port, args.eval_set, args.out_dir, tag, args.max_tokens, args.reasoning)
+                    if args.eval_set else {})
+
         if not startup:
             tap_open = door("/v1/l8/tap", tap_ask("status"))
             doc["tap_door"] = tap_open
@@ -563,7 +666,7 @@ def main(argv=None):
                                                               " ".join(os.path.basename(one) for one in got["leaves"])))
             return got
 
-        forward, hinted_set_path = {}, ""
+        forward, hinted_set_path, closed_a, closed_b = {}, "", {}, {}
         if not startup:
             # The boot's own window is thrown away on purpose: it holds whatever the server answered before this
             # cycle began (or nothing at all, when --boot started it a minute ago), so an empty hand-over there is a
@@ -577,11 +680,44 @@ def main(argv=None):
 
         if not startup:
             want = pilot.teacher_answers(args.teacher_cache) if args.teacher_cache else {}
+            from_ref = {}
+            if args.reference_teacher:
+                from_ref = reference_answers(args.coding_set)
+                merged = dict(from_ref)
+                merged.update(want)       # a cache line for the same id is a correction that arrived later
+                want = merged
+                if not from_ref:
+                    doc["hint"]["no_reference"] = ("%s carries no reference column, so --use-reference-teacher has "
+                                                   "nothing to teach" % os.path.basename(args.coding_set))
+            doc["hint"]["source"] = ("reference" if from_ref and not pilot.teacher_answers(args.teacher_cache)
+                                     else ("reference+teacher-cache" if from_ref else
+                                           ("teacher-cache" if want else
+                                            ("self-hint" if args.self_hint else "none"))))
             if not want and args.self_hint:
                 answers = pilot.teacher_answers(forward.get("responses") or "")
                 want = {one: answers.get(one) for one in (forward.get("ok_ids") or []) if answers.get(one)}
+            asked_set = args.coding_set
+            if args.focus_failed and want:
+                # The hints buy rows in the second window, and rows are the currency of the fit: spending them on a
+                # question the mother already answered right restates the mother, while a failed one carries the
+                # correction the difference is supposed to learn.
+                every = [str(item.get("id") or "") for item in lt.load_items(args.coding_set)]
+                failed = sorted(set(every) - set(str(one) for one in (forward.get("ok_ids") or [])))
+                if failed:
+                    asked_set, narrowed = narrow_items(args.coding_set, failed,
+                                                       os.path.join(args.out_dir, "set_failed.jsonl"))
+                    doc["hint"]["focus_failed"] = {"asked": int(narrowed), "ids": failed,
+                                                   "covered": sum(1 for one in failed if want.get(one))}
+                    if not doc["hint"]["focus_failed"]["covered"]:
+                        doc["hint"]["focus_failed"]["warning"] = (
+                            "the teacher covers none of these %s question(s), so the hinted pass carries no "
+                            "correction at all: --allow-self-hint can only reference what was already right" % narrowed)
+                else:
+                    doc["hint"]["focus_failed"] = {"asked": 0, "ids": [], "covered": 0,
+                                                   "note": "the before pass failed nothing, so every prompt carries a "
+                                                           "hint anyway - a correction cycle with no corrections"}
             if want:
-                hinted_set_path, carried = pilot.hinted_items(args.coding_set, want,
+                hinted_set_path, carried = pilot.hinted_items(asked_set, want,
                                                               os.path.join(args.out_dir, "set_hinted.jsonl"))
                 doc["hint"]["carried"] = int(carried)
             else:
@@ -590,6 +726,7 @@ def main(argv=None):
                 hinted_set_path = args.coding_set
                 doc["hint"]["self_only"] = True
             doc["hint"]["referenced"] = len(want)
+            doc["hint"]["from_reference"] = len(from_ref)
             doc["hint"]["set"] = os.path.basename(str(hinted_set_path))
             doc["pass_hinted"] = pilot.ask_grade(port, hinted_set_path, args.out_dir, "hinted", args.max_tokens,
                                                  args.reasoning)
@@ -601,14 +738,42 @@ def main(argv=None):
             doc["idle"] = idle_proof(pilot.health(port), door("/v1/l2/fold", fold_ask("status")), b2.free_vram_mib())
             startup.extend(doc["idle"]["problems"])
 
-        distill = {"problems": [], "seats": [], "skipped": bool(startup)}
+        distill = {"problems": [], "seats": [], "skipped_seats": [], "skipped": bool(startup)}
         if not startup:
             solver_ns = _SolverArgs(args.mother_gguf, args.rank, args.out_dir, port)
             tap_a, tap_b = window_glob(tap_dir, 1), window_glob(tap_dir, 2)
             ledgers = []
+            # A dead run's per-seat ledgers must not ride into this cycle's swap: `combine_fold_ledgers` only takes
+            # the ones named below, but a leaf left in the run directory is a row somebody could reload next time.
+            for stale in _glob.glob(os.path.join(args.out_dir, "graduates_*.txt")):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
             for seat in seats:
                 json_out = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
-                argv = pilot.distill_argv(seat, solver_ns, tap_a, tap_b, json_out, solver.get("path") or "")
+                # A seat the pass never fired in has no rows to fit in either window, and the solver says so by
+                # refusing a 64-byte header (l8b2_distill.py reads tap rows or dies).  `l2: dyn` moves seats between
+                # the cards and the tier while the process runs, so a multi-seat cycle that treated that as fatal
+                # could never finish; the skip is reported and the seats that did fire still get swapped.
+                rows_a = int(((closed_a or {}).get("seat_rows") or {}).get(seat) or 0)
+                rows_b = int(((closed_b or {}).get("seat_rows") or {}).get(seat) or 0)
+                if rows_a <= 0 or rows_b <= 0:
+                    why = ("the seat fired on none of this cycle's prompts in window %s, so there is nothing for a "
+                           "fit to read" % ("1" if rows_a <= 0 else "2"))
+                    # `L8TAP` answers at most eight of the named seats (src/l8_tap.hpp:81 kStatsSeats), so past eight
+                    # a missing entry is "not reported", which is not the same fact as "fired 0 times".
+                    reported = set(((closed_a or {}).get("seat_rows") or {})) | set(((closed_b or {}).get("seat_rows")
+                                                                                    or {}))
+                    if seat not in reported and len(seats) > 8:
+                        why = ("%s (or the tap simply did not report it: L8TAP answers the first %d of the seats it "
+                               "was armed with, src/l8_tap.hpp:81, and this run named %d)"
+                               % (why, 8, len(seats)))
+                    distill["skipped_seats"].append({"seat": seat, "window_1_rows": rows_a, "window_2_rows": rows_b,
+                                                     "why": why})
+                    continue
+                argv = pilot.distill_argv(seat, solver_ns, tap_a, tap_b, json_out, solver.get("path") or "",
+                                          asset_prefix=seat_asset_prefix(seat))
                 argv += ["--rows", str(args.rows)]
                 lines, rc = pilot.sh(argv, timeout=3600.0)
                 one = {"seat": seat, "rc": rc, "json": json_out, "argv": argv, "ok": False,
@@ -660,6 +825,7 @@ def main(argv=None):
         doc["distill"] = distill
 
         apply_step = {"problems": [], "skipped": bool(startup)}
+        eval_before, eval_after, eval_rolled = {}, {}, {}
         if not startup:
             fold_before = door("/v1/l2/fold", fold_ask("status"))
             doc["fold_before"] = fold_before
@@ -669,6 +835,7 @@ def main(argv=None):
                                                             "confirm_before", args.temperature, args.max_tokens,
                                                             args.reasoning)
             doc["confirm_before"], doc["confirm_before_meta"] = confirm_before, confirm_before_meta
+            eval_before = ask_eval("eval_before")
             apply_step = door("/v1/l2/fold", fold_ask("reload", distill.get("ledger") or ""))
             apply_step["ledger"] = distill.get("ledger")
             if int(apply_step.get("rows") or 0) <= 0:
@@ -681,6 +848,7 @@ def main(argv=None):
             doc["confirm_after"], doc["confirm_after_meta"] = confirm_after, confirm_after_meta
             doc["pass_coding_after"] = pilot.ask_grade(port, args.coding_set, args.out_dir, "coding_after",
                                                        args.max_tokens, args.reasoning)
+            eval_after = ask_eval("eval_after")
             fold_after = door("/v1/l2/fold", fold_ask("status"))
             doc["fold_after"] = fold_after
             doc["fired"] = fired_delta(fold_before, fold_after)
@@ -693,21 +861,19 @@ def main(argv=None):
                 apply_step["problems"] = list(apply_step["problems"]) + [problem]
             else:
                 doc["changed"]["problems"] = []
-            coding = {"problems": [], "before_pass_at_1": forward.get("pass_at_1"),
-                      "after_pass_at_1": grade_after.get("pass_at_1"), "before_sha": forward.get("sha_responses"),
-                      "after_sha": grade_after.get("sha_responses"), "before_broken": forward.get("broken"),
-                      "after_broken": grade_after.get("broken")}
-            try:
-                if grade_after.get("pass_at_1") is not None and forward.get("pass_at_1") is not None and \
-                        float(grade_after["pass_at_1"]) + 1e-9 < float(forward["pass_at_1"]):
-                    coding["problems"].append("the coding set went down: pass@1 %s -> %s"
-                                              % (forward["pass_at_1"], grade_after["pass_at_1"]))
-            except (TypeError, ValueError):
-                coding["problems"].append("a grade answer carries a pass@1 that is not a number")
-            if int(grade_after.get("broken") or 0) > int(forward.get("broken") or 0):
-                coding["problems"].append("more broken answers after the swap: %s -> %s"
-                                          % (forward.get("broken"), grade_after.get("broken")))
+            coding = shift_row(forward, grade_after, "experience set (%s)"
+                               % os.path.basename(args.coding_set), gate=True)
             doc["coding"] = coding
+            # The held-out set is what makes this a learning result and not a rehearsal: it was never asked into the
+            # tap, never hinted, never a row the difference was fitted on.  Only a loss there fails the run.
+            doc["shift"] = {"experience": coding,
+                            "held_out": (shift_row(eval_before, eval_after,
+                                                   "held-out set (%s)" % os.path.basename(args.eval_set), gate=True)
+                                         if args.eval_set else {"skipped": True, "problems": []}),
+                            "held_out_rolled_back": {"pending": True}, "problems": []}
+            doc["shift"]["improved"] = bool(coding.get("improved")) or \
+                bool((doc["shift"]["held_out"] or {}).get("improved"))
+            doc["shift"]["problems"] = list((doc["shift"]["held_out"] or {}).get("problems") or [])
             doc["reload_gen_after"] = int(apply_step.get("gen") or 0)
         doc["apply"] = apply_step
 
@@ -721,6 +887,10 @@ def main(argv=None):
                                                                                 "resp_confirm_rolledback.jsonl"),
                                             "confirm_rolledback", args.temperature, args.max_tokens, args.reasoning)
             doc["confirm_rolledback"], doc["confirm_rolledback_meta"] = rolled, rolled_meta
+            eval_rolled = ask_eval("eval_rolled_back")
+            doc["shift"]["held_out_rolled_back"] = shift_row(eval_before, eval_rolled, "held-out after the rollback")
+            doc["shift"]["rolled_back_to_before"] = bool(eval_rolled) and \
+                str(eval_rolled.get("sha_responses") or "") == str(eval_before.get("sha_responses") or "")
             held = doc.get("confirm_before") or {}
             back["restored"] = bool(held) and rolled == held
             if not back["restored"]:
@@ -790,8 +960,11 @@ def _alive(pid):
 
 def sweep(out_dir, tap_dir):
     """No disposable weight left on the working drive: the delta and base banks, and this cycle's tap leaves."""
-    patterns = [os.path.join(out_dir, "*.bank128"), os.path.join(out_dir, "base", "*.bank128"),
-                os.path.join(out_dir, "*.staging*"), os.path.join(tap_dir or "", "l8tap-dim*-card*.bin")]
+    patterns = [os.path.join(out_dir, "*.bank128"), os.path.join(out_dir, "*.bank128.idx"),
+                os.path.join(out_dir, "base", "*.bank128"), os.path.join(out_dir, "base", "*.bank128.idx"),
+                os.path.join(out_dir, "*.staging*"), os.path.join(out_dir, "base", "*staging*"),
+                os.path.join(out_dir, "work", "*.safetensors"),
+                os.path.join(tap_dir or "", "l8tap-dim*-card*.bin")]
     gone, size = [], 0
     for pattern in patterns:
         for path in _glob.glob(pattern):
