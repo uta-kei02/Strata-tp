@@ -616,3 +616,72 @@ class EngineContracts(unittest.TestCase):
         self.assertIn('del d["dw"]', self.SRC)
         for summary in ("dw_rows", "dw_absmax", "dw_l2", "dw_nonzero"):
             self.assertIn('d["%s"]' % summary, self.SRC)
+
+
+class FoldLedger(unittest.TestCase):
+    """The line `FNX_PF_DELTA_FOLD_SRC` hands the tier: whitelisted keys, `${NAME}` refs, and no promised quant.
+
+    A reload POST answers 200 whether or not a weight moved -- the ledger is read once per process
+    (`st.fold_src_done`, engine.cu:1997-1998) and the POST only publishes a catalog generation
+    (l4_reload.hpp:179-190) -- so the one thing that says a delta joined is this line surviving
+    delta_fold::parse_src_line (engine/src/split/src/delta_fold.hpp:933) and the two resolves it feeds
+    (engine.cu:2067, :2097).  run/2026-12-28's desk run wrote it with absolute `bank=` / `base=` paths:
+    bank128::resolve_ref (bank128.hpp:1093-1097) refuses every one of them, and `quant=` promised a fact the
+    solver cannot know from outside the process (engine.cu:2121 compares it with the base row's own quant).
+    """
+
+    SRC = io.open(os.path.join(gb.TOOLS_DIR, "l8b2_distill.py"), encoding="utf-8").read()
+    PARSER = io.open(os.path.join(gb.REPO_DIR, "engine", "src", "split", "src", "delta_fold.hpp"),
+                     encoding="utf-8").read()
+
+    BANK = "${L8B2_OUT}/l8b2-0000.bank128"
+    BASE = "${ZB128_L8_OUT}/l8b2-id-l24-r12658-0000.bank128"
+
+    def _line(self, bank=BANK, base=BASE):
+        return gb.fold_ledger_line(24, 370, 12658, bank, base, "4a3137b5c3fcad9a")
+
+    def test_the_line_names_only_keys_the_parsers_whitelist_has(self):
+        # parse_src_line breaks on any key it does not know (delta_fold.hpp:972-976), so a key invented here
+        # refuses the whole line and the seat silently keeps its mother weight
+        body = self.PARSER[self.PARSER.index("inline bool parse_src_line"):
+                           self.PARSER.index("names a key this engine does not know")]
+        known = set(re.findall(r'k == "([a-z_]+)"', body))
+        self.assertTrue({"layer", "expert", "row", "bank", "base", "tag"} <= known,
+                        "the engine's own reader is the whitelist, and it has to answer for these keys")
+        fields = dict(one.split("=", 1) for one in self._line().strip().split())
+        self.assertEqual(sorted(fields), sorted(["digest", "layer", "expert", "row", "tag", "bank", "base"]))
+        for key, value in fields.items():
+            self.assertIn(key, known, "%s= is not a key the parser knows" % key)
+            self.assertNotIn("", (key, value))
+        self.assertEqual(fields["tag"], "LOWRANK_DELTA")
+        self.assertEqual(fields["layer"], "24")
+        self.assertEqual(fields["expert"], "370")
+
+    def test_a_fold_ledger_ref_is_a_knob_the_tier_can_resolve(self):
+        # bank128.hpp:1093-1097: `${NAME}` or `${NAME}/a/relative/path`, nothing else
+        shape = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}(?:/[^\s]*)?$")
+        fields = dict(one.split("=", 1) for one in self._line().strip().split())
+        for key in ("bank", "base"):
+            self.assertRegex(fields[key], shape,
+                             "%s=%s is refused by resolve_ref before the tier ever opens the bank"
+                             % (key, fields[key]))
+
+    def test_an_absolute_bank_ref_is_refused_before_the_ledger_is_written(self):
+        for bad_bank, bad_base, what in (("/tmp/wherever/l8b2-0000.bank128", self.BASE, "the delta bank"),
+                                         (self.BANK, "/tmp/wherever/base.bank128", "the identity base bank")):
+            with self.assertRaises(SystemExit) as caught:
+                gb.fold_ledger_line(24, 370, 12658, bad_bank, bad_base, "")
+            message = str(caught.exception)
+            self.assertIn(what, message)
+            self.assertIn("bank128.hpp", message, "the refusal names the line that refuses it")
+
+    def test_no_quant_is_promised_because_the_base_row_holds_that_fact(self):
+        # engine.cu:2121: `the base ... row N is <quant>, the ledger line asked for <quant>`
+        self.assertNotIn("quant=", self._line())
+        self.assertNotIn('quant=%s', self.SRC)
+
+    def test_the_pilot_names_its_own_ledger_and_main_writes_the_line_through_the_helper(self):
+        # one shared graduates_delta.txt lets a second seat overwrite the first seat's line
+        self.assertIn('graduates = args.delta_ledger or os.path.join(args.out_dir, "graduates_delta.txt")', self.SRC)
+        self.assertIn("line = fold_ledger_line(layer, expert, back[\"row_id\"], bank_ref, base_ref, digest)", self.SRC)
+        self.assertIn("f.write(line)", self.SRC)

@@ -18,7 +18,10 @@ The steps, in the order they run:
   2  boot 8002   the stage binary under logs/tmp/gatec_step1/stage_strata, on a copy of the production conf
                  (the production conf is never edited), with FNX_TAP_SPEC / FNX_TAP_OUT armed and
                  FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1 -- without that flag a different ledger list is refused
-                 (l4_reload.hpp:126-131)
+                 (l4_reload.hpp:126-131), and with FNX_L4_CATALOG naming the delta ledgers: the reload door has two
+                 gates, and an empty catalog means the engine never advertises `l4_reload=1` so the endpoint answers
+                 400 before the engine hears the ask (l4_catalog.hpp:62-64, :651-655; sfnx.cpp:1660-1662;
+                 server.py:5852-5856, :5877-5879).  The 2026-12-28 desk run hit exactly that.
   3  before      tools/l8_teacher.py asks the coding set with no hint and grades it (pass@1), and the tap writes
                  that seat's (h_pre, h_post) rows next to the run -- for a seat the L2 tier runs, out of the tier's
                  own step (engine/src/split/src/l2_pf.cu calls l8tap::tier_open / tier_card / tier_close), because a
@@ -65,6 +68,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -72,6 +76,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))                       # out/Strata/tools
@@ -138,7 +143,13 @@ def sh(cmd, env=None, timeout=3600.0):
 
 
 def http_json(url, body=None, timeout=8.0):
-    """(status, document_or_text, elapsed_ms).  A refused request is still an answer."""
+    """(status, document_or_text, elapsed_ms).  A refused request is still an answer, with its own body.
+
+    An HTTPError is not a transport failure: the server answered, with a code and a sentence, and the sentence is
+    the diagnosis.  POST /v1/l4/catalog/reload answers a shut reload door with 400 and
+    {"error": {"type": "invalid_request_error", "message": ...}} (server.py:10300-10318), a refused reload with 503
+    and the engine's own why (server.py:10320-10326).  Collapsing both to `http: 0` and the message to
+    "<url>: HTTP Error 400: Bad Request" is what left the 2026-12-28 desk run with a reason nobody could read."""
     data = None if body is None else json.dumps(body, sort_keys=True).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     started = time.time()
@@ -146,7 +157,22 @@ def http_json(url, body=None, timeout=8.0):
         with urllib.request.urlopen(req, timeout=float(timeout)) as done:
             raw = done.read().decode("utf-8", "replace")
             code = done.getcode()
-    except Exception as exc:                                      # noqa: BLE001
+    except urllib.error.HTTPError as exc:
+        # the status the server sent, and the body it sent with it -- both kept verbatim
+        try:
+            body_bytes = exc.read() or b""
+        except Exception:                                         # noqa: BLE001 - a closed error body is still a 4xx
+            body_bytes = b""
+        finally:
+            exc.close()                                           # the socket behind a 4xx is ours to shut
+        text = body_bytes.decode("utf-8", "replace")
+        try:
+            answered = json.loads(text)
+        except ValueError:
+            answered = text[:1200]
+        ms = int((time.time() - started) * 1000)
+        return int(exc.code), answered, ms
+    except Exception as exc:                                      # noqa: BLE001 - nothing answered at all
         return 0, "%s: %s" % (url, exc), int((time.time() - started) * 1000)
     ms = int((time.time() - started) * 1000)
     try:
@@ -377,10 +403,18 @@ def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python):
     the one `resolve_solver_python` probed, not `sys.executable`: the desk run of 2026-12-28 resolved the venv,
     printed it in the plan, and still died on "ModuleNotFoundError: No module named 'gguf'" at
     l8b2_distill.py:168, because the call inside main() left this argument out and the default handed the seat back
-    to `sys.executable`.  There is no default any more, so leaving it out is a TypeError, not a lost run."""
+    to `sys.executable`.  There is no default any more, so leaving it out is a TypeError, not a lost run.
+
+    `--keep-work` is not cosmetic: the stage boots with the fold ledger the solver writes, and that ledger names the
+    delta bank and the identity base bank by knob, so both leaves still have to be on the drive when the tier opens
+    them (engine.cu:2067, :2097).  The solver's own cleanup erased them -- the desk run reported `cleaned: true` --
+    which left a ledger pointing at files that were already gone.  The end-of-run sweep (`sweep_targets`) takes them
+    instead, so nothing is left behind on SSD-PUTU3C either.  `--delta-ledger` gives each seat its own leaf, because
+    the default name is one shared file and a second seat would overwrite the first seat's line."""
     return [solver_python or sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
             args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--make-base",
-            "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
+            "--keep-work", "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
+            "--delta-ledger", fold_ledger_path(args.out_dir, seat),
             "--base-url", "http://127.0.0.1:%s" % args.port]
 
 
@@ -474,6 +508,26 @@ def judge(doc):
                 problems.append("%s never ran" % key)
         elif one.get("http") != 200:
             problems.append("%s answered HTTP %s" % (key, one.get("http")))
+    # A 200 from POST /v1/l4/catalog/reload is not a weight moving.  The fold ledger is read once per process
+    # (`st.fold_src_done`, engine.cu:1997-1998) and the POST only publishes a new catalog generation
+    # (l4_reload.hpp:179-190), so the apply boot's own `l2pf: foldsrc:` line is the only evidence that `fold_apply`
+    # (l2_pf.cu:2740, :2752) had a difference to add at all.
+    if doc.get("boot_apply") is not None:
+        fold = doc.get("apply_fold")
+        if not fold:
+            problems.append("apply_fold holds nothing, so nothing shows the apply boot was ever handed the delta")
+        elif not fold.get("readable"):
+            problems.append("apply_fold cannot read %s, so the fold is unproven" % fold.get("log"))
+        else:
+            for line in fold.get("off_lines") or []:
+                problems.append("the tier declined the fold: %s" % line)
+            for line in fold.get("refused_lines") or []:
+                problems.append("the fold refused a ledger line: %s" % line)
+            if int(fold.get("refused_rows") or 0) > 0:
+                problems.append("the fold source refused %d row(s)" % int(fold["refused_rows"]))
+            if int(fold.get("noted_rows") or 0) <= 0:
+                problems.append("the fold source noted 0 row(s) on the apply boot, so fold_apply had nothing to add "
+                                "and before/after measured the same weights")
     for key in ("stop_before", "stop_hinted", "stop_stage"):
         if (doc.get(key) or {}).get("port_still_open"):
             problems.append("%s left port %s answering" % (key, stage_port))
@@ -598,7 +652,7 @@ def fresh_run_scratch(log_path, tap_dir):
     return log_path, tap_dir
 
 
-def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
+def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
     """One stage server, in its own session, tap armed.  Answers (proc, env, problem).
 
     `setsid` alone, never `setsid` *and* `start_new_session`: the latter already makes the child a group leader, so
@@ -607,12 +661,7 @@ def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
     pid we never held, the hinted boot was refused (rc=64, "起動ポート 8002 は既に別のプロセスが LISTEN"), and the
     hinted pass recorded nothing.  Exec'd in place, Popen's pid IS the launcher's pid and the session leader, so one
     killpg reaches the launcher, `server.py` and the engine, and nothing outside this session."""
-    env = {"STRATA_TP_HOME": STAGE, "STRATA_TP_CONF": conf, "STRATA_TP_PORT": str(port),
-           "STRATA_TP_RUN_JSON": run_json, "STRATA_TP_LOAD_TRACE": "1",
-           "FNX_TAP_SPEC": spec, "FNX_TAP_OUT": tap_dir, "FNX_TAP_MAX_SAMPLES": str(cap),
-           "FNX_L4_CATALOG_RELOAD": "1", "FNX_L4_CATALOG_RELOAD_ALLOW_LIST": "1"}
-    if catalog:
-        env["FNX_L4_CATALOG"] = catalog
+    env = boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog, fold_src)
     # "wb", not "ab": the log names the launcher pid this run has to signal, and an append inherits the previous
     # run's announcement along with its dead pid (fresh_run_scratch)
     log_path, tap_dir = fresh_run_scratch(log_path, tap_dir)
@@ -637,6 +686,118 @@ def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
         waited += 0.2
     return proc, env, ("the launcher (pid %d) sits in process group %d, so a killpg would reach processes this run "
                        "did not start" % (proc.pid, pgid))
+
+
+def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold_src=""):
+    """The environment one stage boot answers with, spelled once so a plan and a run cannot drift apart.
+
+    Three doors have to be open together for the apply to be an apply, and every one of them was shut on the
+    2026-12-28 desk run's POST:
+
+      * FNX_L4_CATALOG  -- `l4cat::armed()` is "the knob is not empty" (l4_catalog.hpp:66-71), and
+        `reload_armed()` is that AND FNX_L4_CATALOG_RELOAD (l4_catalog.hpp:651-655).  With the catalog unset the
+        engine never prints `l4_reload=1` (sfnx.cpp:1660-1662), the service refuses before the engine hears the ask
+        (server.py:5852-5856, :5877-5879) and the endpoint answers 400 with no engine line at all.
+      * FNX_PF_DELTA_FOLD plus FNX_PF_DELTA_SWAP -- `l2_pf.cu:841-846` turns the fold off by itself ("a difference
+        nobody has written down has nothing to be added onto") without the swap, and `fold_apply` is the only place a
+        LOWRANK_DELTA reaches a token (l2_pf.cu:2740, :2752).
+      * L8B2_OUT / ZB128_L8_OUT -- the fold ledger and the delta manifest name their banks `${L8B2_OUT}/...` and
+        `${ZB128_L8_OUT}/...`, and `bank128::resolve_ref` (bank128.hpp:1093-1108) reads exactly those names.
+
+    `fold_src` is empty for the before and the hinted boot on purpose: those two passes are the mother answering
+    with nothing added, so the engine keeps the byte-for-byte default shape (no foldsrc line, no lease, no word).
+    """
+    env = {"STRATA_TP_HOME": STAGE, "STRATA_TP_CONF": conf, "STRATA_TP_PORT": str(port),
+           "STRATA_TP_RUN_JSON": run_json, "STRATA_TP_LOAD_TRACE": "1",
+           "FNX_TAP_SPEC": spec, "FNX_TAP_OUT": tap_dir, "FNX_TAP_MAX_SAMPLES": str(cap),
+           "FNX_L4_CATALOG_RELOAD": "1", "FNX_L4_CATALOG_RELOAD_ALLOW_LIST": "1"}
+    if catalog:
+        env["FNX_L4_CATALOG"] = catalog
+    if out_dir:
+        env["L8B2_OUT"] = out_dir                        # the delta bank, and the manifest's nvme tier
+        env["ZB128_L8_OUT"] = os.path.join(out_dir, "base")   # the identity base bank the delta adds itself onto
+        env["ZB128_HDD"] = out_dir                       # the manifest's hdd tier (l8b2_distill.py:819 sets the same)
+    if fold_src:
+        env.update({"FNX_PF_DELTA_SWAP": "1", "FNX_PF_DELTA_FOLD": "1", "FNX_PF_DELTA_FOLD_SRC": fold_src})
+    return env
+
+
+def fold_ledger_path(out_dir, seat):
+    """The fold ledger one seat's solver writes (the solver's default is one shared leaf; a pilot that distills
+    several seats names one per seat, or the second seat overwrites the first)."""
+    return os.path.join(out_dir, "graduates_%s.txt" % str(seat).replace(":", "_"))
+
+
+def fold_source_path(out_dir):
+    return os.path.join(out_dir, "fold_source_l8b2.txt")
+
+
+def combine_fold_ledgers(paths, out_path):
+    """One FNX_PF_DELTA_FOLD_SRC out of the per-seat ledgers: delta_fold::load_src() reads a single file
+    (delta_fold.hpp:900-903), and the solver answers one seat per call.  Comments are dropped -- the engine's own
+    reader skips them (plans/fold_source_step3b.txt carries four), and a joined file with one header says more."""
+    lines = ["# Step 8b-2 fold source for FNX_PF_DELTA_FOLD_SRC: the seat ledgers joined, one line per seat.",
+             "# bank= / base= stay ${NAME} refs (bank128.hpp:1093-1108); the boot exports L8B2_OUT and ZB128_L8_OUT."]
+    kept = []
+    for one in paths:
+        if not one or not os.path.exists(one):
+            continue
+        with open(one, encoding="utf-8") as fh:
+            for line in fh:
+                text = line.strip()
+                if text and not text.startswith("#"):
+                    lines.append(text)
+                    kept.append(one)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return out_path, kept
+
+
+def log_bytes(path):
+    """Where a boot starts in a log every boot appends to (run_strata_tp.sh:813 names
+    dirname(STRATA_TP_RUN_JSON)/strata-tp.log), so a needle can be matched against this boot's lines only."""
+    try:
+        return int(os.path.getsize(path))
+    except OSError:
+        return 0
+
+
+def engine_lines(path, start, needles=("l8tap",), limit=80):
+    """The lines one boot added to the engine's shared log -- which is the only way to tell this run's
+    `l8tap: ... answers on a card` from a previous run's."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, int(start)))
+            raw = fh.read(8 * 1024 * 1024).decode("utf-8", "replace")
+    except OSError:
+        return []
+    hit = [one for one in raw.splitlines() if any(w in one for w in needles)]
+    return hit[-int(limit):]
+
+
+def fold_evidence(path, start):
+    """What the engine itself said about the delta while the apply boot loaded.
+
+    The reload POST answers 200 whatever the tier was told, because the fold ledger is read once per process
+    (`st.fold_src_done`, engine.cu:1997-1998) and the POST only publishes a new catalog generation
+    (l4_reload.hpp:179-190).  So `fnx: l2pf: foldsrc:` (engine.cu:2293-2300) is the line that says whether
+    `fold_apply` (l2_pf.cu:2740, :2752) had a difference to add at all, and `fnx: l2pf: fold: off (` (l2_pf.cu:842-850)
+    is the tier declining the whole optimization.  Both are read out of the boot's own window in the log."""
+    out = {"log": path, "readable": os.path.exists(path), "window": [], "noted_rows": None, "refused_rows": None,
+           "off_lines": [], "refused_lines": []}
+    for line in engine_lines(path, start, ("l2pf: foldsrc", "l2pf: fold:", "l4delta", "l4cat:"), 120):
+        out["window"].append(line)
+        if "l2pf: fold: off (" in line or "l2pf: foldsrc: off" in line:
+            out["off_lines"].append(line)
+        if "foldsrc: line " in line:
+            out["refused_lines"].append(line)
+        found = re.search(r"(\d+) streamed row\(s\) noted as a base plus a difference, (\d+) refused", line)
+        if found:
+            out["noted_rows"] = int(found.group(1))
+            out["refused_rows"] = int(found.group(2))
+        if "names no row" in line:
+            out["off_lines"].append(line)
+    return out
 
 
 def stop(proc, port=0, run_jsons=()):
@@ -716,6 +877,8 @@ def plan(args, solver=None):
     tap_c = os.path.join(args.out_dir, "tap_apply")
     conf = os.path.join(args.out_dir, os.path.basename(args.conf))
     coding_hinted = os.path.join(args.out_dir, "l8_bench_coding_hinted.jsonl")
+    fold_src = fold_source_path(args.out_dir)
+    run_c_json = os.path.join(args.out_dir, "run_apply.json")
     return {
         "stage": "8b-2.pilot",
         "guards": {"uuid": b2.GPU_UUID, "free_mib_floor": b2.VRAM_FLOOR_MIB, "fraction": b2.MEM_FRACTION,
@@ -732,6 +895,8 @@ def plan(args, solver=None):
                   "teacher_cache": args.teacher_cache or "(none: --allow-self-hint or the synthetic target)",
                   "draft_vocab": DRAFT_VOCAB, "out_dir": args.out_dir, "tap_before": tap_a, "tap_hinted": tap_b,
                   "tap_apply": tap_c,
+                  "fold_source": fold_src,
+                  "engine_log": os.path.join(args.out_dir, "strata-tp.log"),
                   "engine_logs": [os.path.join(args.out_dir, "engine_before.log"),
                                   os.path.join(args.out_dir, "engine_hinted.log"),
                                   os.path.join(args.out_dir, "engine_apply.log")]},
@@ -739,6 +904,14 @@ def plan(args, solver=None):
             "park_8010": "kill -TERM -$(ps -o pgid= %s | tr -d ' ')" % args.prod_port,
             "boot": ["setsid", "bash", LAUNCHER, "--port", str(args.port), "--l2-gpu", "0", "--l2-pf", "1",
                      "--l2-dec", "1"],
+            # what the third boot -- the one the reload lands on -- is handed: the catalog that arms the reload door,
+            # the fold trio that lets the tier add the delta at all, and the two knobs the ledgers name
+            "boot_apply_env": boot_env(args.port, conf, run_c_json, tap_c, args.seat, args.tap_cap, args.out_dir,
+                                       "<delta-ledgers>", fold_src),
+            "apply_contract": "the delta joins at that boot (delta_fold reads its ledger once per process,"
+                              " engine.cu:1997-1998); the POST re-reads the same ledgers between the windows and"
+                              ' {"manifests": null} rolls back to exactly that list, which is the 4 ms no-stop'
+                              " round trip this pilot is allowed to claim",
             "before": [sys.executable, os.path.join(HERE, "l8_teacher.py"), "collect", "--set", CODING_SET,
                        "--role", "mother", "--base-url", "http://127.0.0.1:%s" % args.port],
             "distill": distill_argv("<one seat>", args, tap_a, tap_b,
@@ -760,7 +933,9 @@ def main(argv=None):
     ap.add_argument("--out-dir", dest="out_dir", default=os.path.join(WORK, "logs", "tmp", "s8b2_pilot"))
     ap.add_argument("--conf", default=PROD_CONF, help="copied next to the run; the production conf is never edited")
     ap.add_argument("--catalog", default=os.environ.get("GATEC_S8B1_CATALOG", ""),
-                    help="the FNX_L4_CATALOG list the stage boots with ('' = whatever the launcher picks)")
+                    help="the FNX_L4_CATALOG list the apply boot starts with; '' names the delta ledgers the solver "
+                         "crystallized, which is what arms the reload door (an empty catalog leaves the endpoint "
+                         "refusing every ask, server.py:5852-5856)")
     ap.add_argument("--teacher-cache", dest="teacher_cache", default=os.environ.get("GATEC_S8B1_TEACHER_CACHE", ""),
                     help="a JSONL of teacher answers to put in front of the hinted pass")
     ap.add_argument("--allow-self-hint", dest="self_hint", action="store_true",
@@ -795,6 +970,11 @@ def main(argv=None):
     run_a_json = os.path.join(args.out_dir, "run_before.json")      # written by the launcher, and the only name
     run_b_json = os.path.join(args.out_dir, "run_hinted.json")      # this run may be swept by -- nothing else has it
     run_c_json = os.path.join(args.out_dir, "run_apply.json")       # the third boot: the one the reload lands on
+    # the engine's own leaf: run_strata_tp.sh:813 writes "log" as dirname(STRATA_TP_RUN_JSON)/strata-tp.log, so all
+    # three boots of this run append to one file.  Each boot's own window starts where the last one ended, which is
+    # the only way to tell this run's `l8tap:` / `l2pf: foldsrc:` lines from a previous run's.
+    engine_log = os.path.join(args.out_dir, "strata-tp.log")
+    fold_src = fold_source_path(args.out_dir)
 
     need = [("stage binary", STAGE_BIN), ("launcher", LAUNCHER), ("production restarter", PROD_RESTART),
             ("production conf", args.conf), ("coding set", CODING_SET), ("mother shard", args.mother_gguf)]
@@ -866,10 +1046,13 @@ def main(argv=None):
         # 3  before: no hint, and the tap writes this seat's rows
         tap_a = os.path.join(args.out_dir, "tap_before")
         log_a = os.path.join(args.out_dir, "engine_before.log")
-        proc, env, why = boot(args.port, conf, run_a_json, log_a, tap_a, args.catalog, args.seat, args.tap_cap)
+        tp_a = log_bytes(engine_log)
+        proc, env, why = boot(args.port, conf, run_a_json, log_a, tap_a, args.catalog, args.seat, args.tap_cap,
+                              args.out_dir)
         code, waited = wait_health(args.port, True, args.boot_wait)
         doc["boot_before"] = {"health": code, "waited_s": waited, "launcher_pid": int(proc.pid),
-                              "launcher_pid_log": launcher_pid_from_log(log_a), "env": env}
+                              "launcher_pid_log": launcher_pid_from_log(log_a), "env": env,
+                              "engine_lines": engine_lines(engine_log, tp_a)}
         if why:
             bail(doc, why)
         if code != 200:
@@ -905,10 +1088,13 @@ def main(argv=None):
                       "refused before it could distill anything" % (b2.GPU_UUID, free_after, b2.VRAM_FLOOR_MIB))
         tap_b = os.path.join(args.out_dir, "tap_hinted")
         log_b = os.path.join(args.out_dir, "engine_hinted.log")
-        proc, env, why = boot(args.port, conf, run_b_json, log_b, tap_b, args.catalog, args.seat, args.tap_cap)
+        tp_b = log_bytes(engine_log)
+        proc, env, why = boot(args.port, conf, run_b_json, log_b, tap_b, args.catalog, args.seat, args.tap_cap,
+                              args.out_dir)
         code, waited = wait_health(args.port, True, args.boot_wait)
         doc["boot_hinted"] = {"health": code, "waited_s": waited, "launcher_pid": int(proc.pid),
-                              "launcher_pid_log": launcher_pid_from_log(log_b)}
+                              "launcher_pid_log": launcher_pid_from_log(log_b),
+                              "engine_lines": engine_lines(engine_log, tp_b)}
         if why:
             bail(doc, why)
         if code != 200:
@@ -950,6 +1136,7 @@ def main(argv=None):
             c = (one or {}).get("crystallized") or {}
             pairs = (one or {}).get("tap") or {}
             doc["distill"].append({"seat": seat, "rc": rc, "solver_python": solver.get("path", ""),
+                                   "fold_ledger": fold_ledger_path(args.out_dir, seat),
                                    "before_mse": d.get("before_mse"),
                                    "after_mse": d.get("after_mse"), "removed_pct": d.get("removed_pct"),
                                    "seconds": d.get("seconds"), "peak_reserved_mib": d.get("peak_reserved_mib"),
@@ -967,10 +1154,31 @@ def main(argv=None):
         # 7  the stage comes back for the apply, so the POST and the answers after it are measured on one live server
         log_c = os.path.join(args.out_dir, "engine_apply.log")
         tap_c = os.path.join(args.out_dir, "tap_apply")
-        proc, env, why = boot(args.port, conf, run_c_json, log_c, tap_c, args.catalog, args.seat, args.tap_cap)
+        # one FNX_PF_DELTA_FOLD_SRC for the whole stage: delta_fold::load_src() reads a single file
+        # (delta_fold.hpp:900-903), and the solver answers one seat per call.
+        fold_src, fold_kept = combine_fold_ledgers([one.get("fold_ledger") for one in doc["distill"]
+                                                    if one.get("encode_rc") == 0], fold_src)
+        doc["fold_source"] = {"path": fold_src, "ledgers": fold_kept}
+        if len(fold_kept) != len(ledgers):
+            bail(doc, "%d seat(s) crystallized a ledger and %d left a fold line, so a weight was distilled and then "
+                      "never handed to the tier" % (len(ledgers), len(fold_kept)))
+        # The reload door has two gates: FNX_L4_CATALOG_RELOAD *and* a non-empty FNX_L4_CATALOG
+        # (l4_catalog.hpp:66-71 armed(), :651-655 reload_armed()).  With the catalog unset the engine never prints
+        # `l4_reload=1` (sfnx.cpp:1660-1662), the service refuses before the engine hears the ask (server.py:5852-5856,
+        # :5877-5879) and the POST answers 400 with not one engine line in the log -- the desk run of 2026-12-28.  So
+        # the apply boot starts WITH the delta ledgers, the POST re-reads that same list, and `manifests: null` rolls
+        # back to exactly it.  The delta itself joins at this boot: the fold ledger is read once per process
+        # (engine.cu:1997-1998), so the POST cannot be the application boundary and is not claimed to be one.
+        catalog_c = args.catalog or ":".join(os.path.abspath(one) for one in ledgers)
+        tp_c = log_bytes(engine_log)
+        proc, env, why = boot(args.port, conf, run_c_json, log_c, tap_c, catalog_c, args.seat, args.tap_cap,
+                              args.out_dir, fold_src)
         code, waited = wait_health(args.port, True, args.boot_wait)
         doc["boot_apply"] = {"health": code, "waited_s": waited, "launcher_pid": int(proc.pid),
-                             "launcher_pid_log": launcher_pid_from_log(log_c)}
+                             "launcher_pid_log": launcher_pid_from_log(log_c), "env": env,
+                             "catalog": catalog_c, "fold_source": fold_src,
+                             "engine_lines": engine_lines(engine_log, tp_c)}
+        doc["apply_fold"] = fold_evidence(engine_log, tp_c)
         if why:
             bail(doc, why)
         if code != 200:

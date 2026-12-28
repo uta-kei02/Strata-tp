@@ -712,6 +712,27 @@ def read_delta_bank(idx_path, bank_path, rank, chans):
             "restored": restored, "crc_problems": crc_problems, "rows": len(rows)}
 
 
+def fold_ledger_line(layer, expert, row, bank_ref, base_ref, digest):
+    """One `delta_fold::parse_src_line` row (engine/src/split/src/delta_fold.hpp:933-999).
+
+    The parser whitelists keys and refuses a line that names anything else, so the line carries exactly
+    `layer= expert= row= tag= bank= base= digest=`.  `quant=` is left out on purpose: it is optional
+    (delta_fold.hpp:925, "compared and never interpreted") and the engine compares it against the base row's own
+    quant name (engine.cu:2121) -- the one fact a solver cannot promise from outside the process.  Both hand-written
+    fold ledgers this line copies leave it out.
+
+    `bank=` and `base=` stay `${NAME}` refs: the tier resolves them through bank128::resolve_ref
+    (engine/src/split/src/bank128.hpp:1093-1108), which refuses anything that is not `${NAME}` or
+    `${NAME}/a/relative/path`.  The 2026-12-28 desk run wrote expanded absolute paths here, so the fold would have
+    refused the ledger line by line (engine.cu:2067, :2097) whatever the reload endpoint answered."""
+    for ref, what in ((bank_ref, "the delta bank"), (base_ref, "the identity base bank")):
+        if not str(ref).startswith("${"):
+            raise SystemExit("%s is named %r, and a fold ledger only carries ${NAME} or ${NAME}/a/relative/path: "
+                             "bank128.hpp:1093-1097 refuses every other shape" % (what, ref))
+    return ("layer=%d expert=%d row=%d tag=LOWRANK_DELTA bank=%s base=%s digest=%s\n"
+            % (int(layer), int(expert), int(row), bank_ref, base_ref, digest))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="l8b2_distill.py", description=__doc__.splitlines()[0])
     ap.add_argument("--seat", default=DEFAULT_SEAT, help="the one seat to distill, <layer>:<expert>")
@@ -756,6 +777,10 @@ def main(argv=None):
     ap.add_argument("--json-out", dest="json_out", default="")
     ap.add_argument("--keep-work", dest="keep_work", action="store_true",
                     help="leave the diff, the banks and the base behind (they cost ~300 MiB)")
+    ap.add_argument("--delta-ledger", dest="delta_ledger", default="",
+                    help="where to write the fold ledger the stage boots with (default: <out-dir>/graduates_delta.txt;"
+                         " a run that distills several seats names one per seat and joins them, because"
+                         " FNX_PF_DELTA_FOLD_SRC reads one file)")
     ap.add_argument("--dry-run", dest="dry_run", action="store_true",
                     help="the guards, the geometry and the command list; no card, no write")
     args = ap.parse_args(argv)
@@ -1002,19 +1027,28 @@ def main(argv=None):
         "restoration_worst_abs": float(np.abs(err).max()), "restoration_worst_of_largest": float(np.abs(err).max() / denom),
         "restoration_rel_l2": float(np.linalg.norm(err) / (np.linalg.norm(np.asarray(wide, dtype=np.float64)) or 1.0))})
 
-    # the naturalization line the fold reads (delta_fold.cpp's parse_src_line), and the reload command a human runs once
+    # the naturalization line the fold reads (delta_fold.hpp:933 parse_src_line), and the reload a human runs once
     digest = ""
     for line in (report["crystallized"].get("dry_run_lines") or []):
         if "folds to" in line:
             digest = line.split()[-1]
-    graduates = os.path.join(args.out_dir, "graduates_delta.txt")
+    # A fold ledger names its banks by KNOB, never by an absolute path: the engine resolves `bank=` and `base=`
+    # through bank128::resolve_ref (engine/src/split/src/bank128.hpp:1093-1108), which refuses anything that is not
+    # `${NAME}` or `${NAME}/a/relative/path`.  So the line keeps the delta manifest's own `${L8B2_OUT}` and the
+    # identity base's own `${ZB128_L8_OUT}` (both read off their ledgers at :935 and :934, unwoven), and the stage
+    # that boots with this ledger exports them.  The 2026-12-28 desk run wrote the expanded absolute paths here:
+    # the fold would have refused that ledger line by line (engine.cu:2067) whatever the reload answered.
+    bank_ref, base_ref = str(asset.get("path_knob")), str(base["path_knob"])
+    line = fold_ledger_line(layer, expert, back["row_id"], bank_ref, base_ref, digest)
+    graduates = args.delta_ledger or os.path.join(args.out_dir, "graduates_delta.txt")
     with open(graduates, "w", encoding="utf-8") as f:
         f.write("# Step 8b-2 delta ledger (tools/l8b2_distill.py): one fold source line per seat.\n")
-        f.write("# layer= / expert= / row= / tag= / bank= / base= / quant= / digest= are the grammar "
-                "delta_fold.cpp's parse_src_line reads.\n")
-        f.write("layer=%d expert=%d row=%d tag=LOWRANK_DELTA bank=%s base=%s quant=%s digest=%s\n"
-                % (layer, expert, back["row_id"], rbank, bank_p, (base["dtype"] or "f32"), digest))
+        f.write("# layer= / expert= / row= / tag= / bank= / base= / digest= is the grammar "
+                "delta_fold.hpp:933 parse_src_line reads.\n")
+        f.write(line)
     report["written"].append(graduates)
+    report["fold_ledger"] = {"path": graduates, "bank_ref": bank_ref, "base_ref": base_ref,
+                             "exported_knobs": ["L8B2_OUT", "ZB128_L8_OUT"]}
     # The human fires exactly one command, and the body is the engine's own: the key is `manifests`, a
     # ':' separated list, never a singular `manifest` (l8_contract.republish_command:578-591).
     report["republish"] = {"once_by_a_human": True,

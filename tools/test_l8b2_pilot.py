@@ -19,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import unittest
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
@@ -183,6 +185,14 @@ def _happy():
             "boot_apply": {"health": 200, "waited_s": 51, "launcher_pid": 30, "launcher_pid_log": 30},
             "distill": [{"seat": "24:370", "rc": 0, "encode_rc": 0, "ledger": "l8b2-pilot-l24-e370-r1.manifest"}],
             "apply": {"http": 200, "reload_ms": 4},
+            # the line the engine really prints (engine.cu:2293-2300), and the only proof the apply boot was handed
+            # the delta: a 200 from the POST says nothing about the fold, which is read once per process
+            "apply_fold": {"log": "/run/s8b2_pilot/strata-tp.log", "readable": True,
+                           "window": ["fnx: l2pf: foldsrc: /run/s8b2_pilot/fold_source_l8b2.txt: 1 streamed row(s) "
+                                      "noted as a base plus a difference, 0 refused, 0 checked against the tier's own "
+                                      "copies and 1 with no copy at this boundary (rank cap 8, 128 MiB of bases and "
+                                      "vectors: 1 carry coefficients, 0 carry masked channels and 0 carry bit planes)"],
+                           "noted_rows": 1, "refused_rows": 0, "off_lines": [], "refused_lines": []},
             "after": {"collect_rc": 0, "grade_rc": 0, "pass_at_1": 1.0},
             "rollback": {"http": 200, "reload_ms": 3},
             "stop_stage": {"how": "stopped", "launcher_pid": 20, "killed_pids": [], "port_still_open": False,
@@ -597,6 +607,140 @@ class Verdict(unittest.TestCase):
         doc = _happy()
         doc["ship_md5_after"] = "0" * 32
         self.assertTrue(any("shipping binary moved" in one for one in gp.judge(doc)))
+
+
+class ApplyingTheDelta(unittest.TestCase):
+    """The desk run of 2026-12-28 got everything through the solver and died on the last step: POST
+    /v1/l4/catalog/reload answered `HTTP Error 400: Bad Request`, and the pilot's POST helper threw both the status
+    and the body away (`http: 0`, `"<url>: HTTP Error 400: Bad Request"`).
+
+    The endpoint answers 400 with the engine's sentence *before the engine hears the ask* when the reload door is
+    shut (server.py:5852-5856, :5877-5879, :10316-10318), and the door has two gates: `l4cat::armed()` is "the knob
+    is not empty" (l4_catalog.hpp:66-71) and `reload_armed()` is that AND FNX_L4_CATALOG_RELOAD (:651-655).  The
+    boot armed only the second, so the engine never printed `l4_reload=1` (sfnx.cpp:1660-1662) -- which is why not
+    one `l4cat` line reached the engine log either."""
+
+    def test_a_refused_post_keeps_its_status_and_its_body(self):
+        message = ("this engine cannot re-read its bank catalog (start it with FNX_L4_CATALOG and "
+                   "FNX_L4_CATALOG_RELOAD=1)")
+        body = json.dumps({"error": {"type": "invalid_request_error", "message": message}}).encode("utf-8")
+
+        def refused(req, timeout=0.0):
+            raise urllib.error.HTTPError("http://127.0.0.1:8002/v1/l4/catalog/reload", 400, "Bad Request", {},
+                                         io.BytesIO(body))
+
+        real = gp.urllib.request.urlopen
+        try:
+            gp.urllib.request.urlopen = refused
+            code, got, ms = gp.http_json("http://127.0.0.1:8002/v1/l4/catalog/reload", {"manifests": "a"})
+        finally:
+            gp.urllib.request.urlopen = real
+        self.assertEqual(code, 400, "an HTTP error is an answer: rounding it to 0 hides which door refused")
+        self.assertEqual(got["error"]["message"], message, "the body is the diagnosis, so the body is kept")
+        self.assertIsInstance(ms, int)
+
+    def test_an_http_error_with_a_body_that_is_not_json_keeps_the_text(self):
+        def refused(req, timeout=0.0):
+            raise urllib.error.HTTPError("http://127.0.0.1:8002/v1/l4/catalog/reload", 503,
+                                         "Service Unavailable", {}, io.BytesIO(b"the catalog was not re-read"))
+
+        real = gp.urllib.request.urlopen
+        try:
+            gp.urllib.request.urlopen = refused
+            code, got, _ms = gp.http_json("http://127.0.0.1:8002/v1/l4/catalog/reload", {"manifests": "a"})
+        finally:
+            gp.urllib.request.urlopen = real
+        self.assertEqual(code, 503)
+        self.assertIn("not re-read", got)
+
+    def test_the_apply_boot_arms_every_door_the_delta_needs(self):
+        env = gp.boot_env(8002, "/conf", "/out/run_apply.json", "/out/tap_apply", "24:370", 2048, "/out",
+                          "/out/a.manifest:/out/b.manifest", "/out/fold_source_l8b2.txt")
+        self.assertEqual(env["FNX_L4_CATALOG"], "/out/a.manifest:/out/b.manifest",
+                         "an empty FNX_L4_CATALOG leaves reload_armed() false and every ask answered 400")
+        self.assertEqual(env["FNX_L4_CATALOG_RELOAD"], "1")
+        self.assertEqual(env["FNX_L4_CATALOG_RELOAD_ALLOW_LIST"], "1")
+        # l2_pf.cu:841-846 switches the fold off by itself without the swap, and fold_apply (l2_pf.cu:2740, :2752)
+        # is the one place a LOWRANK_DELTA reaches a token
+        self.assertEqual(env["FNX_PF_DELTA_FOLD"], "1")
+        self.assertEqual(env["FNX_PF_DELTA_SWAP"], "1")
+        self.assertEqual(env["FNX_PF_DELTA_FOLD_SRC"], "/out/fold_source_l8b2.txt")
+        # the two knobs the fold ledger and the delta manifest resolve by name (bank128.hpp:1093-1108)
+        self.assertEqual(env["L8B2_OUT"], "/out")
+        self.assertEqual(env["ZB128_L8_OUT"], "/out/base")
+        # a tap pass keeps the default shape: no catalog, no fold, so the engine prints neither line
+        quiet = gp.boot_env(8002, "/conf", "/out/run_before.json", "/out/tap_before", "24:370", 2048, "/out")
+        for word in ("FNX_L4_CATALOG", "FNX_PF_DELTA_FOLD", "FNX_PF_DELTA_FOLD_SRC", "FNX_PF_DELTA_SWAP"):
+            self.assertNotIn(word, quiet, "the before pass measures the mother with nothing added")
+        self.assertEqual(quiet["L8B2_OUT"], "/out")
+
+    def test_the_solver_leaves_its_banks_for_the_boot_and_its_own_fold_ledger(self):
+        """`cleaned: true` while the stage still has to open the banks is the desk run's other half-bug."""
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=1, out_dir="/out", port=8002)
+        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
+        self.assertIn("--keep-work", argv, "the fold ledger names the delta bank and the base bank: they have to"
+                                           " still exist when the apply boot opens them (engine.cu:2067, :2097)")
+        self.assertEqual(argv[argv.index("--delta-ledger") + 1], os.path.join("/out", "graduates_24_370.txt"),
+                         "one shared ledger name lets a second seat overwrite the first seat's line")
+        done = run_cli("--dry-run", "--out-dir", os.path.join(_tmp("l8b2p-kw-"), "x"))
+        planned = json.loads(done.stdout)
+        self.assertIn("--keep-work", planned["commands"]["distill"])
+        self.assertEqual(planned["paths"]["fold_source"], os.path.join(planned["paths"]["out_dir"],
+                                                                       "fold_source_l8b2.txt"))
+        self.assertEqual(planned["commands"]["boot_apply_env"]["FNX_PF_DELTA_FOLD_SRC"],
+                         planned["paths"]["fold_source"],
+                         "the plan a person reads names the same fold source the boot is handed")
+
+    def test_the_fold_source_joins_the_seat_ledgers_and_keeps_the_knobs(self):
+        tmp = _tmp("l8b2p-fold-")
+        one = os.path.join(tmp, "graduates_24_370.txt")
+        two = os.path.join(tmp, "graduates_15_494.txt")
+        rows = ["layer=24 expert=370 row=12658 tag=LOWRANK_DELTA bank=${L8B2_OUT}/l8b2-0000.bank128 "
+                "base=${ZB128_L8_OUT}/l8b2-id-l24-r12658-0000.bank128 digest=4a3137b5c3fcad9a",
+                "layer=15 expert=494 row=8142 tag=LOWRANK_DELTA bank=${L8B2_OUT}/l8b2-0001.bank128 "
+                "base=${ZB128_L8_OUT}/l8b2-id-l15-r8142-0000.bank128 digest=5a43dd85f6b147f4"]
+        for path, row in ((one, rows[0]), (two, rows[1])):
+            with io.open(path, "w", encoding="utf-8") as fh:
+                fh.write("# a comment the engine's own reader skips, like plans/fold_source_step3b.txt\n"
+                         + row + "\n")
+        joined, kept = gp.combine_fold_ledgers([one, two, os.path.join(tmp, "never-written.txt")],
+                                               os.path.join(tmp, "fold_source_l8b2.txt"))
+        with io.open(joined, encoding="utf-8") as fh:
+            lines = [line for line in fh.read().splitlines() if not line.startswith("#")]
+        self.assertEqual(lines, rows, "one FNX_PF_DELTA_FOLD_SRC for the whole stage: load_src reads one file")
+        self.assertEqual(kept, [one, two], "a seat whose ledger is not there is named, not silently dropped")
+        for row in lines:
+            self.assertIn("bank=${L8B2_OUT}/", row, "an absolute bank= is refused by resolve_ref (bank128.hpp:1093)")
+            self.assertIn("base=${ZB128_L8_OUT}/", row)
+            self.assertNotIn("quant=", row, "optional, and compared against the base row's own quant (engine.cu:2121)")
+
+    def test_a_post_that_landed_without_a_fold_is_not_an_apply(self):
+        """200 from the endpoint is not a weight moving: the POST only publishes a catalog generation
+        (l4_reload.hpp:179-190) while the fold ledger is read once per process (engine.cu:1997-1998)."""
+        for patch in ({"noted_rows": 0},
+                      {"refused_rows": 1, "refused_lines": ["fnx: l2pf: foldsrc: line 1 (layer 24 expert 370): path "
+                                                            "knob ${L8B2_OUT} is not set"]},
+                      {"off_lines": ["fnx: l2pf: fold: off (FNX_PF_DELTA_FOLD is on with no FNX_PF_DELTA_SWAP, and a"
+                                     " difference nobody has written down has nothing to be added onto)"]},
+                      {"readable": False}):
+            doc = _happy()
+            doc["apply_fold"].update(patch)
+            self.assertTrue(gp.judge(doc), "apply_fold %s has to fail the run" % sorted(patch))
+        doc = _happy()
+        del doc["apply_fold"]
+        self.assertTrue(any("apply_fold" in one for one in gp.judge(doc)))
+        # and the run the desk person actually wants to read: noted 1, refused 0
+        self.assertEqual(gp.judge(_happy()), [])
+
+    def test_the_run_site_boots_the_apply_with_the_delta_ledgers(self):
+        with io.open(PILOT, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn('catalog_c = args.catalog or ":".join(os.path.abspath(one) for one in ledgers)', src,
+                      "the apply boot has to start with the ledgers the POST is going to re-read")
+        self.assertIn('doc["apply_fold"] = fold_evidence(engine_log, tp_c)', src,
+                      "the fold note has to be read out of the apply boot's own window in the engine log")
+        self.assertIn("args.out_dir, fold_src)", src, "the third boot is the one handed the fold ledger")
 
 
 
