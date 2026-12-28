@@ -264,3 +264,57 @@ class HttpShape(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class AskedWithThePricesOfTheSet(unittest.TestCase):
+    """A set prices each question, so collect has to ask with that price and fall back only for the ones naming none."""
+
+    class _Reply:
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "A fine short sentence."},
+                                            "finish_reason": "stop"}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def setUp(self):
+        self.saved = urllib.request.urlopen
+        self.bodies = []
+
+    def tearDown(self):
+        urllib.request.urlopen = self.saved
+
+    def fake(self, req, timeout=None):
+        self.bodies.append(json.loads(req.data.decode("utf-8")))
+        return self._Reply()
+
+    def test_each_question_is_asked_with_its_own_max_tokens(self):
+        urllib.request.urlopen = self.fake
+        items = [
+            {"id": "priced-short", "kind": "general", "check": "plain", "prompt": "greet", "max_tokens": 128},
+            {"id": "priced-long", "kind": "general", "check": "plain", "prompt": "recap", "max_tokens": 512},
+            {"id": "unpriced", "kind": "general", "check": "plain", "prompt": "names no budget"},
+        ]
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        out, why = lt.collect(items, role="mother", base_url="http://127.0.0.1:1",
+                              cache_path=os.path.join(room, "cache.jsonl"), max_tokens=256)
+        self.assertEqual(why, "")
+        self.assertEqual([one["max_tokens"] for one in self.bodies], [128, 512, 256])
+        self.assertEqual(out["asked"], 3)
+
+    def test_the_shipped_sets_are_asked_at_their_own_prices(self):
+        urllib.request.urlopen = self.fake
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        items = lt.load_items(lt.set_path("general"))
+        priced = [int(one["max_tokens"]) for one in items if one.get("max_tokens")]
+        self.assertGreater(len(set(priced)), 1)      # the set really does price a greeting and a 30-prime list apart
+        out, why = lt.collect(items, role="mother", base_url="http://127.0.0.1:1",
+                              cache_path=os.path.join(room, "cache.jsonl"))
+        self.assertEqual(why, "")
+        self.assertEqual([one["max_tokens"] for one in self.bodies],
+                         [int(one["max_tokens"]) for one in items])

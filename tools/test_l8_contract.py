@@ -6,6 +6,7 @@ each case names the implementation line the shape comes from.
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,97 @@ class HeatAnswer(unittest.TestCase):
             fields, why = kc.parse_heat(doc)
             self.assertIsNone(fields, doc)
             self.assertIn(needle, why)
+
+
+def routes_image(picks, layers, experts, prompt=None):
+    """A `$FNX_ROUTE_FILE` image: u32 little endian `[decode | prompt][layers][experts]` (`engine.hpp:148`)."""
+    cells = [0] * (kc.ROUTE_PASS_BLOCK * layers * experts)
+    for layer, expert, count in picks:
+        cells[layer * experts + expert] = count
+    for layer, expert, count in (prompt or []):
+        cells[layers * experts + layer * experts + expert] = count
+    return struct.pack("<%dI" % len(cells), *cells)
+
+
+class RoutesTally(unittest.TestCase):
+    def test_the_engines_layout_is_two_passes_of_u32_cells(self):
+        self.assertEqual((kc.ROUTE_PASS_BLOCK, kc.ROUTE_ENTRY_BYTES), (2, 4))
+        # the mother of the pilot: 48 layers x 512 experts (logs/tmp/step8_probe/qwen_hint.json dims)
+        self.assertEqual(len(routes_image([], 48, 512)), 196608)
+
+    def test_a_tally_reads_as_the_apis_own_answer(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        path = os.path.join(room, "routes.bin")
+        with open(path, "wb") as fh:
+            fh.write(routes_image([(0, 1, 3), (2, 0, 9)], 3, 4, prompt=[(2, 0, 2), (1, 3, 20)]))
+        cells, why = kc.read_routes(path, 3, 4)
+        self.assertEqual(why, "")
+        doc, why = kc.heat_from_routes(cells, 3, 4, source=path)
+        self.assertEqual(why, "")
+        fields, why = kc.parse_heat(doc)
+        self.assertEqual(why, "")
+        # ranked_seats walks the answer row by row, exactly as the API answer's own order does
+        self.assertEqual([(one["layer"], one["expert"], one["rank"]) for one in kc.ranked_seats(fields)],
+                         [(0, 1, 2), (1, 3, 0), (2, 0, 1)])
+        self.assertEqual(doc["counts"][2 * 4 + 0], 11)
+        self.assertEqual(doc["rank"].count(-1), 12 - 3)
+
+    def test_a_tally_and_the_same_ranks_as_json_answer_the_same_seats(self):
+        image = routes_image([(2, 1, 40), (0, 3, 20), (1, 2, 5)], 3, 4)
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        path = os.path.join(room, "tally.bin")
+        with open(path, "wb") as fh:
+            fh.write(image)
+        cells, why = kc.read_routes(path, 3, 4)
+        tally, _ = kc.heat_from_routes(cells, 3, 4)
+        json_doc = {"layers": 3, "experts": 4, "ranked": 3, "rank": [-1] * 12}
+        for place, (layer, expert) in enumerate([(2, 1), (0, 3), (1, 2)]):
+            json_doc["rank"][layer * 4 + expert] = place
+        direct, _ = kc.parse_heat(json_doc)
+        derived, _ = kc.parse_heat(tally)
+        self.assertEqual(kc.ranked_seats(direct), kc.ranked_seats(derived))
+
+    def test_a_tie_falls_on_the_pair_not_on_the_write_order(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        path = os.path.join(room, "ties.bin")
+        with open(path, "wb") as fh:
+            fh.write(routes_image([(2, 3, 7), (0, 0, 7), (0, 2, 7)], 3, 4))
+        cells, _why = kc.read_routes(path, 3, 4)
+        doc, _ = kc.heat_from_routes(cells, 3, 4)
+        self.assertEqual([(one["layer"], one["expert"]) for one in kc.ranked_seats(kc.parse_heat(doc)[0])],
+                         [(0, 0), (0, 2), (2, 3)])
+
+    def test_a_file_that_is_not_this_models_tally_refuses(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        short = os.path.join(room, "short.bin")
+        with open(short, "wb") as fh:
+            fh.write(routes_image([(0, 1, 3)], 3, 3))
+        _cells, why = kc.read_routes(short, 3, 4)
+        self.assertIn("bytes, not the", why)
+        _cells, why = kc.read_routes(os.path.join(room, "nobody-wrote-this.bin"), 3, 4)
+        self.assertIn("cannot read", why)
+        _cells, why = kc.read_routes(short, 0, 4)
+        self.assertIn("layer x expert shape", why)
+        _cells, why = kc.read_routes(short, 3, 99999)
+        self.assertIn("layer x expert shape", why)
+
+    def test_a_tally_with_no_pick_is_not_heat(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        path = os.path.join(room, "quiet.bin")
+        with open(path, "wb") as fh:
+            fh.write(routes_image([], 3, 4))
+        cells, why = kc.read_routes(path, 3, 4)
+        self.assertEqual(why, "")
+        doc, why = kc.heat_from_routes(cells, 3, 4)
+        self.assertIsNone(doc)
+        self.assertIn("no pick", why)
+        _doc, why = kc.heat_from_routes([1, 2, 3], 3, 4)
+        self.assertIn("has to carry", why)
 
 
 class RowsAndSeats(unittest.TestCase):

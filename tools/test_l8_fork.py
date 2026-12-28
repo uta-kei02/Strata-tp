@@ -7,6 +7,7 @@ and the byte and refusal cases still run.  Nothing here needs a GPU or a real mo
 """
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -50,12 +51,14 @@ def _blocks(count, seed):
     return out
 
 
-def write_q8_mother(path, blocks=BLOCKS, experts=EXPERTS, dmodel=DMODEL, dff=DFF):
-    """A tiny honest GGUF: KV, tensor infos, payload at a 32-byte boundary, expert axis last.
+def mother_tensor_bodies(blocks=BLOCKS, experts=EXPERTS, dmodel=DMODEL, dff=DFF):
+    """[(name, dims, type_id, body)] in the order a GGUF's info array names them -- no offsets yet.
 
-    Every block answers different bytes, so a slice taken from the wrong axis, the wrong expert or the wrong data
-    start still reads as a row -- it just answers a digest nobody else got."""
-    laid, payload = [], b""
+    An offset is a per-file fact: the mother this pilot forks is `-00001-of-00002.gguf` plus
+    `-00002-of-00002.gguf`, and each of them declares the tensors it holds -- shard 2's single tensor,
+    `per_layer_token_embd.weight`, sits at file-relative offset 0 of its own 28,800,138,432 bytes.  A fixture that
+    numbered the tensors across the pair would prove nothing about that."""
+    out = []
     for layer in range(blocks):
         for which, dims in (("gate", (dmodel, dff, experts)), ("up", (dmodel, dff, experts)),
                             ("down", (dff, dmodel, experts))):
@@ -66,43 +69,99 @@ def write_q8_mother(path, blocks=BLOCKS, experts=EXPERTS, dmodel=DMODEL, dff=DFF
                     one += _blocks(dims[0] // 32, layer * 1000 + (11 if which == "gate" else
                                                                   23 if which == "up" else 37)
                                    + expert * 37 + row)
-            laid.append([name, list(dims), Q8_ID, len(payload), len(one)])
-            payload += one
+            out.append((name, list(dims), Q8_ID, one))
         router = experts * dmodel * 4
-        laid.append(["blk.%d.ffn_gate_inp.weight" % layer, [experts, dmodel], 0, len(payload), router])
-        payload += b"\x3d" * router
-    kv = dict(th.arch_kv("qwen3moe"))
-    kv.update({"qwen3moe.block_count": blocks, "qwen3moe.expert_count": experts,
-               "qwen3moe.embedding_length": dmodel, "qwen3moe.expert_feed_forward_length": dff,
-               "qwen3moe.feed_forward_length": dff})
-    body = b""
+        out.append(("blk.%d.ffn_gate_inp.weight" % layer, [experts, dmodel], 0, b"\x3d" * router))
+    return out
+
+
+def mother_kv(blocks=BLOCKS, experts=EXPERTS, dmodel=DMODEL, dff=DFF):
+    return dict(th.arch_kv("qwen3moe"), **{
+        "qwen3moe.block_count": blocks, "qwen3moe.expert_count": experts,
+        "qwen3moe.embedding_length": dmodel, "qwen3moe.expert_feed_forward_length": dff,
+        "qwen3moe.feed_forward_length": dff})
+
+
+def write_gguf_shard(path, bodies, kv):
+    """One GGUF file: the KV, the info array for exactly these tensors, payload at a 32-byte boundary.
+
+    Offsets count from this file's own payload start -- `tools/l7_distill.py:122-136` reads nothing else, and a
+    shard that padded somebody else's byte count would shift every row by up to 31 bytes."""
+    laid, payload = [], b""
+    for name, dims, tid, body in bodies:
+        laid.append([name, list(dims), tid, len(payload), len(body)])
+        payload += body
+    kv_body = b""
     for key in sorted(kv):
         value = kv[key]
         if key == "__str_array__":
-            body += th._kv_str_array("tokenizer.ggml.tokens", value)
-            body += th._kv_str_array("tokenizer.ggml.merges", ["a b", "c d"])
+            kv_body += th._kv_str_array("tokenizer.ggml.tokens", value)
+            kv_body += th._kv_str_array("tokenizer.ggml.merges", ["a b", "c d"])
         elif isinstance(value, bool):
-            body += th._kv_bool(key, value)
+            kv_body += th._kv_bool(key, value)
         elif isinstance(value, int):
-            body += th._kv_num(key, value)
+            kv_body += th._kv_num(key, value)
         else:
-            body += th._kv_str(key, value)
+            kv_body += th._kv_str(key, value)
     infos = b"".join(th._info(name, dims, tid, off) for name, dims, tid, off, _n in laid)
     n_kv = len([one for one in kv if one != "__str_array__"]) + (2 if "__str_array__" in kv else 0)
     head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(laid)) + struct.pack("<Q", n_kv)
-    start = len(head) + len(body) + len(infos)
+    start = len(head) + len(kv_body) + len(infos)
     pad = (-start) % 32
     with open(path, "wb") as fh:
-        fh.write(head + body + infos + b"\x00" * pad)
+        fh.write(head + kv_body + infos + b"\x00" * pad)
         fh.write(payload)
-    layout = dict((name, {"dims": dims, "type": tid, "offset": off, "bytes": size})
-                  for name, dims, tid, off, size in laid)
-    return {"path": path, "data_start": start + pad, "layout": layout, "blocks": blocks, "experts": experts,
-            "dmodel": dmodel, "dff": dff}
+    return {"path": path, "data_start": start + pad,
+            "layout": dict((one[0], {"dims": one[1], "type": one[2], "offset": one[3], "bytes": one[4]})
+                           for one in laid)}
+
+
+def write_q8_mother(path, blocks=BLOCKS, experts=EXPERTS, dmodel=DMODEL, dff=DFF):
+    """A tiny honest GGUF: KV, tensor infos, payload at a 32-byte boundary, expert axis last.
+
+    Every block answers different bytes, so a slice taken from the wrong axis, the wrong expert or the wrong data
+    start still reads as a row -- it just answers a digest nobody else got."""
+    info = write_gguf_shard(path, mother_tensor_bodies(blocks, experts, dmodel, dff),
+                            mother_kv(blocks, experts, dmodel, dff))
+    info.update({"blocks": blocks, "experts": experts, "dmodel": dmodel, "dff": dff})
+    return info
+
+
+def write_q8_mother_shards(room, base="sharded", split_layer=2, blocks=BLOCKS, experts=EXPERTS,
+                           dmodel=DMODEL, dff=DFF):
+    """The same mother laid out as `-00001-of-00002.gguf` / `-00002-of-00002.gguf`.
+
+    The real pair cuts at the token embedding -- every `blk.*.ffn_*_exps.weight` in shard 1, and only
+    `per_layer_token_embd.weight` in shard 2 -- so this fixture cuts at a layer instead and puts expert tensors
+    in *both* shards, each at an offset that means something only inside its own file.  That is the harder case:
+    a reader that carried one payload start, or one cumulative offset, across the pair reads somebody else's rows
+    instead of failing, and the digests below are the mother's own bytes either way."""
+    bodies = mother_tensor_bodies(blocks, experts, dmodel, dff)
+    first, second = [], []
+    for name, dims, tid, body in bodies:
+        (first if int(str(name).split(".")[1]) < int(split_layer) else second).append((name, dims, tid, body))
+    kv = mother_kv(blocks, experts, dmodel, dff)
+    one = write_gguf_shard(os.path.join(room, "%s-00001-of-00002.gguf" % base), first, kv)
+    two = write_gguf_shard(os.path.join(room, "%s-00002-of-00002.gguf" % base), second, kv)
+    layout = {}
+    for order, shard in enumerate((one, two)):
+        for name, held in shard["layout"].items():
+            layout[name] = dict(held, shard=order + 1, path=shard["path"], data_start=shard["data_start"])
+    return {"path": one["path"], "paths": [one["path"], two["path"]], "layout": layout,
+            "blocks": blocks, "experts": experts, "dmodel": dmodel, "dff": dff}
 
 
 def portrait_for(info):
     return lh.hint_body(lh.model_portrait(lh.shard_set(info["path"])), "mother")
+
+
+def portrait_for_shards(shards):
+    """The portrait of a whole shard set, because a `N-of-M` leaf names the rest of the model.
+
+    `tools/l7_hints.py:148` takes a pattern on purpose: handing it one leaf would portrait one shard and
+    call it a model, which is the half-model refusal its own docstring warns about."""
+    pattern = re.sub(r"-\d+-of-\d+\.gguf$", "-*.gguf", shards["paths"][0])
+    return lh.hint_body(lh.model_portrait(lh.shard_set(pattern)), "mother")
 
 
 def seats_doc(pairs, top_k=None):
@@ -412,6 +471,175 @@ class Crystallization(unittest.TestCase):
         self.assertEqual(len(sealed), 2, "one bank per set, and the gate has to see both: %r" % banks)
         for path in banks:
             self.assertTrue(os.path.isfile(path), path)
+
+
+class ShardedMother(unittest.TestCase):
+    """A mother in two shards: a seat sleeps where its tensor says it sleeps, and the offset is the shard's own.
+
+    The real mother keeps every expert tensor in shard 1 and the token embedding in shard 2, so the pilot's eight
+    hot seats happen to sit in one file; the fixture cuts at a layer instead, which crosses them on purpose.
+    Anything the fork reads is checked against the file that declares the tensor, not against a table this test
+    kept by hand.
+    """
+
+    PAIRS = [(0, 3), (2, 0), (2, 1)]        # one seat below the split, two above it
+
+    @classmethod
+    def setUpClass(cls):
+        cls.room = _tmp("l8fork-shard-")
+        cls.mother = write_q8_mother_shards(cls.room, base="shardmother", split_layer=2)
+        cls.portrait_path = os.path.join(cls.room, "portrait.json")
+        kc.dump_json(cls.portrait_path, portrait_for_shards(cls.mother))
+        cls.seats_path = os.path.join(cls.room, "seats.json")
+        kc.dump_json(cls.seats_path, seats_doc(cls.PAIRS))
+        cls.out = os.path.join(cls.room, "out")
+        cls.graduates = os.path.join(cls.out, "graduates.txt")
+        cls.meta = os.path.join(cls.out, "meta.json")
+        cls.saved_env = dict(os.environ)
+        os.environ["ZB128_L8_OUT"] = cls.out
+        os.environ["ZB128_L8_STAGING"] = os.path.join(cls.out, "l8fork-staging.gguf")
+        os.environ["ZB128_HDD"] = os.path.join(cls.room, "hdd")
+        cls.before = kc.snapshot_paths(cls.mother["paths"])
+        cls.rc, cls.report = cls.run_fork(cls.mother["paths"][0], cls.out)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.clear()
+        os.environ.update(cls.saved_env)
+        _cleanup(cls.room)
+
+    @classmethod
+    def run_fork(cls, mother_gguf, out_dir):
+        import io
+        import contextlib
+        os.environ["ZB128_L8_OUT"] = out_dir
+        os.environ["ZB128_L8_STAGING"] = os.path.join(out_dir, "l8fork-staging.gguf")
+        argv = ["--seats", cls.seats_path, "--mother-gguf", mother_gguf, "--mother-hint",
+                cls.portrait_path, "--out-dir", out_dir, "--model-id-base", "l8shard",
+                "--bank-split", BANK_SPLIT, "--l7-adopt", L7_ADOPT,
+                "--graduates-out", os.path.join(out_dir, "graduates.txt"),
+                "--meta-out", os.path.join(out_dir, "meta.json")]
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = lf.main(argv)
+        payload = buffer.getvalue().strip().splitlines()
+        return rc, (json.loads(payload[-1]) if payload else {})
+
+    def test_a_shard_leaf_names_every_sibling_and_a_plain_file_names_itself(self):
+        want = [os.path.abspath(one) for one in self.mother["paths"]]
+        self.assertEqual(lf.resolve_mother_shards(self.mother["paths"][0]), want)
+        self.assertEqual(lf.resolve_mother_shards(self.mother["paths"][1]), want)
+        single = write_q8_mother(os.path.join(self.room, "singlefile.gguf"))
+        self.assertEqual(lf.resolve_mother_shards(single["path"]), [os.path.abspath(single["path"])])
+
+    def test_a_sibling_the_name_promises_and_the_drive_hides_refuses(self):
+        half = _tmp("l8fork-half-")
+        self.addCleanup(_cleanup, half)
+        pair = write_q8_mother_shards(half, base="halfmother", split_layer=2)
+        os.remove(pair["paths"][1])
+        self.assertRaises(IOError, lf.resolve_mother_shards, pair["paths"][0])
+        rc, report = self.run_fork(pair["paths"][0], os.path.join(half, "out"))
+        self.assertEqual(rc, 1, report)
+        self.assertFalse(report.get("ok"), report)
+        self.assertIn("halfmother-00002-of-00002.gguf", str(report.get("why")), report)
+
+    def test_two_shards_naming_one_tensor_are_not_one_mother(self):
+        self.assertRaises(IOError, lf.MotherSet, [self.mother["paths"][0], self.mother["paths"][0]])
+        pair = lf.MotherSet(list(reversed(self.mother["paths"])))
+        try:
+            self.assertEqual(sorted(pair.names), sorted(self.mother["layout"]))
+            self.assertEqual([os.path.basename(one) for one in pair.paths],
+                             [os.path.basename(one) for one in reversed(self.mother["paths"])])
+        finally:
+            pair.close()
+
+    def test_the_fork_cut_both_sets_and_read_both_shards(self):
+        self.assertEqual(self.rc, 0, self.report)
+        self.assertTrue(self.report["ok"], self.report)
+        self.assertEqual([os.path.abspath(one) for one in self.report["mother_shards"]],
+                         [os.path.abspath(one) for one in self.mother["paths"]])
+        names = sorted(os.path.basename(one) for one in self.mother["paths"])
+        self.assertEqual(sorted(self.report["mother_reads"]["shards"]), names,
+                         "the run opened one file for tensors that live in two")
+        self.assertGreater(self.report["mother_reads"]["bytes"], 0)
+        self.assertEqual([one["first_row"] for one in self.report["sets"]],
+                         [kc.row_of(0, 3, EXPERTS), kc.row_of(2, 0, EXPERTS)])
+        for one in self.report["sets"]:
+            self.assertEqual((one["bank_split"]["rc"], one["verify"]["rc"]), (0, 0), one)
+            if os.path.isfile(L7_ADOPT):
+                self.assertEqual((one.get("adopt") or {}).get("rc"), 0, one.get("adopt"))
+
+    def test_the_read_report_says_which_shard_each_seat_sat_in(self):
+        per = dict((one["shard"], one) for one in self.report["mother_reads"]["per_shard"])
+        self.assertEqual(sorted(per), sorted(os.path.basename(one) for one in self.mother["paths"]))
+        totals = self.report["mother_reads"]
+        for key in ("bytes", "calls", "dropped_bytes"):
+            self.assertEqual(sum(one[key] for one in per.values()), totals[key])
+        for one in self.mother["paths"]:
+            self.assertGreater(per[os.path.basename(one)]["bytes"], 0,
+                               "%s declares tensors this run seated and must show its own read" % one)
+
+    def test_each_row_is_the_declaring_shards_own_bytes(self):
+        for one in self.report["sets"]:
+            for row_id, staged in one["rows"].items():
+                parts = []
+                for which in lf.TENSOR_WHICH:
+                    held = self.mother["layout"]["blk.%d.ffn_%s_exps.weight" % (staged["layer"], which)]
+                    # the reader's own geometry, not the fixture's body length: `row_bytes` is what
+                    # `read_expert_block` slices by (test_l8_fork.MotherBytes does the same above).
+                    stride = lf.ld.row_bytes("Q8_0", DMODEL * DFF)
+                    with open(held["path"], "rb") as fh:
+                        fh.seek(int(held["data_start"]) + int(held["offset"])
+                                + int(staged["expert"]) * stride)
+                        parts.append(fh.read(stride))
+                    self.assertIn(os.path.basename(held["path"]), self.report["mother_reads"]["shards"],
+                                  "row %s never asked for %s" % (row_id, held["path"]))
+                self.assertEqual(kc.crc64_hex(b"".join(parts)), staged["crc64"],
+                                 "row %s is not the declaring shard's seat" % row_id)
+        self.assertEqual(self.report["identity_rows"], 3)
+
+    def test_a_cross_shard_row_matches_the_one_file_mother(self):
+        whole = write_q8_mother(os.path.join(self.room, "onefile.gguf"))
+        reader = lf.ld.open_donor(whole["path"])
+        try:
+            for layer, expert in self.PAIRS:
+                for which in lf.TENSOR_WHICH:
+                    held = self.mother["layout"]["blk.%d.ffn_%s_exps.weight" % (layer, which)]
+                    # the reader's own geometry, not the fixture's body length: `row_bytes` is what
+                    # `read_expert_block` slices by (test_l8_fork.MotherBytes does the same above).
+                    stride = lf.ld.row_bytes("Q8_0", DMODEL * DFF)
+                    with open(held["path"], "rb") as fh:
+                        fh.seek(int(held["data_start"]) + int(held["offset"]) + int(expert) * stride)
+                        from_shard = fh.read(stride)
+                    block = lf.read_expert_block(reader, layer, expert, which, EXPERTS)
+                    self.assertEqual(from_shard, block["bytes"],
+                                     "layer %d expert %d %s reads differently once the model is split"
+                                     % (layer, expert, which))
+        finally:
+            reader.close()
+
+    def test_the_seat_names_do_not_move_when_the_mother_is_split(self):
+        self.assertTrue(all("@mf" in one["model_id"] for one in self.report["sets"]), self.report["sets"])
+        rc, again = self.run_fork(self.mother["paths"][1], os.path.join(self.room, "out-again"))
+        self.assertEqual(rc, 0, again)
+        self.assertEqual([one["model_id"] for one in again["sets"]],
+                         [one["model_id"] for one in self.report["sets"]],
+                         "asking for the shards in the other order cut different seats")
+
+    def test_both_shards_did_not_move(self):
+        self.assertEqual(kc.verify_unchanged(self.before), [])
+        self.assertTrue(self.report["mother_unchanged"])
+
+    def test_a_gate_can_read_a_cross_shard_fork(self):
+        meta, why = kc.load_json(self.meta)
+        self.assertEqual(why, "")
+        with open(self.graduates, encoding="utf-8") as fh:
+            rows, problems = kc.check_graduates(fh.read(), self.graduates)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(rows), 3)
+        banks, byte_problems = lg.verify_bytes(meta, rows, self.out)
+        self.assertEqual(byte_problems, [], banks)
+        self.assertEqual(len([one for one in banks if one.endswith(".bank128")]), 2, banks)
 
 
 class DryRun(unittest.TestCase):

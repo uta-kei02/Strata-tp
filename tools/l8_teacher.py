@@ -311,7 +311,10 @@ def write_cache(path, cache):
 
 def collect(items, role="mother", base_url="", cache_path="", system="", model="", dry_run=False,
            max_tokens=DEFAULT_MAX_TOKENS, temperature=0.0):
-    """(records, reason).  A cached answer is reused; an uncached one needs an endpoint, and `--dry-run` refuses to ask."""
+    """(records, reason).  A cached answer is reused; an uncached one needs an endpoint, and `--dry-run` refuses to ask.
+
+    A question that carries its own `max_tokens` is asked with that number, because the shipped sets price a greeting
+    and a 30-prime list differently; `max_tokens` here is the fallback for the questions that name none."""
     cache, why = load_cache(cache_path)
     if why:
         return None, why
@@ -328,7 +331,8 @@ def collect(items, role="mother", base_url="", cache_path="", system="", model="
             continue
         if not base_url:
             return None, ("%s has no cached answer for %s and no --base-url to ask" % (role, item["id"]))
-        got, why = ask(base_url, item, model=model, system=system, temperature=temperature, max_tokens=max_tokens)
+        got, why = ask(base_url, item, model=model, system=system, temperature=temperature,
+                       max_tokens=int(item.get("max_tokens") or max_tokens))
         if got is None:
             return None, why
         asked += 1

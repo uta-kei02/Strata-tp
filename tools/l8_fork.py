@@ -18,6 +18,13 @@ Reading the mother: the GGUF header once and one contiguous slice per expert blo
 inode, size and mtime are re-read after the cut -- a move there is a bug in this tool, not a fact about the
 drive (`l8_contract.snapshot_paths`).
 
+A mother split into shards is one mother: a `-NNNNN-of-NNNNN.gguf` leaf resolves every sibling that sits beside it
+(`tools/l7_hints.py:148` `shard_set`), and each shard declares the tensors it holds at file-relative offsets --
+measured on the mother this pilot forks (`...-IQ3_S-00001-of-00002.gguf`): shard 1 declares all 1,223 tensors,
+including every `blk.0..47.ffn_gate_exps.weight`, and shard 2 declares only `per_layer_token_embd.weight`, and
+neither carries a cumulative offset.  So a seat's home is the shard that names it, and heat does not ask which
+shard that is.  A single-file mother answers exactly the bytes it always answered.
+
 A blend (`--alpha` above zero) needs the prior the donor answered for that seat; without one this stage refuses
 and names Stage 8b-2, because inventing floats here would put maths in the tool that no teacher signed.  What
 the current engine cannot observe at all -- the `h_pre` / `h_post` taps `xmoe_rw` distills against -- is
@@ -30,8 +37,10 @@ group, a refused `bank_split`, or a row whose CRC moved, and no ledger line is w
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import re
 import hashlib
 import shutil
 import sys
@@ -70,6 +79,116 @@ def require_exported(knob, what):
 
 def mother_arch_namespace(hint):
     return str(((hint or {}).get("identity") or {}).get("arch_namespace") or "")
+
+
+SHARD_LEAF = re.compile(r"^(.*)-(\d+)-of-(\d+)\.gguf$", re.IGNORECASE)
+
+
+def resolve_mother_shards(path):
+    """Every shard of one mother, sorted, or the file itself when it is not a shard leaf.
+
+    The name is the contract, exactly as `tools/l7_hints.py:148` treats it: `N-of-M` promises M leaves in the same
+    directory, and `shard_set` refuses half a model rather than teach a bridge half a model.  Nothing is guessed
+    from sizes -- a sibling the name promises and the drive does not answer is a refusal, not a fallback.
+    """
+    here = os.path.abspath(str(path))
+    one = SHARD_LEAF.match(os.path.basename(here))
+    if not one:
+        return [here]
+    prefix, index, total = one.group(1), one.group(2), one.group(3)
+    pattern = os.path.join(os.path.dirname(here), "%s-*-of-%s.gguf" % (prefix, total))
+    try:
+        hits = [os.path.abspath(sibling) for sibling in lh.shard_set(pattern)]
+    except (IOError, OSError) as exc:
+        # `shard_set` says how many it found; name the leaves that are missing, because "half a model" is only
+        # half the sentence an operator needs at 3 a.m.
+        width = len(index)
+        found = set(os.path.basename(one_hit) for one_hit in glob.glob(pattern))
+        missing = ["%s-%0*d-of-%s.gguf" % (prefix, width, k, total) for k in range(1, int(total) + 1)
+                   if "%s-%0*d-of-%s.gguf" % (prefix, width, k, total) not in found]
+        raise IOError("%s: %s%s" % (path, exc, (" -- missing %s" % ", ".join(missing)) if missing else ""))
+    if here not in hits:
+        raise IOError("%s answers to %s but is not among the %d shard(s) it resolves to"
+                      % (os.path.basename(here), pattern, len(hits)))
+    return hits
+
+
+class MotherSet(object):
+    """The mother's shards opened together, so one seat may sit in any of them.
+
+    Reads stay the tier's own: one header per shard, one contiguous slice per expert block, the page cache dropped
+    after every slice (`tools/l7_distill.py:543-604`).  The read budget is the run's rather than one shard's, and
+    the shard's own budget check keeps running under it.  Two shards naming one tensor is a refusal: that pair is
+    not one model's payload, and picking a home for it here would be guessing.
+    """
+
+    def __init__(self, paths, max_read_bytes=ld.DEFAULT_MAX_READ_BYTES):
+        self.max_read_bytes = int(max_read_bytes)
+        self.readers = []
+        self.byname = {}
+        self.asked_bytes = 0
+        self.asked_calls = 0
+        try:
+            for one_path in paths:
+                reader = ld.open_donor(one_path, max_read_bytes=self.max_read_bytes)
+                self.readers.append(reader)
+                for name in reader.byname:
+                    if name in self.byname:
+                        raise IOError("%s and %s both declare %s: one mother, one tensor"
+                                      % (os.path.basename(self.byname[name].path),
+                                         os.path.basename(reader.path), name))
+                    self.byname[name] = reader
+        except Exception:
+            self.close()
+            raise
+        self.paths = [one.path for one in self.readers]
+        self.names = sorted(self.byname)
+
+    def shard(self, name):
+        reader = self.byname.get(name)
+        if reader is None:
+            raise IOError("this mother answers no tensor named %r (searched %s)"
+                          % (name, " / ".join(os.path.basename(one.path) for one in self.readers)))
+        return reader
+
+    def tensor(self, name):
+        return self.shard(name).tensor(name)
+
+    def type_of(self, name):
+        return self.shard(name).type_of(name)
+
+    def payload_start_of(self, name):
+        """Where this tensor's own shard begins its payload (`tools/l7_distill.py:122-136`), not the first's."""
+        return int(self.shard(name).payload_start)
+
+    def read_at(self, name, off, nbytes):
+        if self.asked_bytes + int(nbytes) > self.max_read_bytes:
+            raise IOError("this run's read budget of %d byte(s) is spent (asked for %d more)"
+                          % (self.max_read_bytes, int(nbytes)))
+        buf = self.shard(name).read_at(off, nbytes)
+        self.asked_bytes += len(buf)
+        self.asked_calls += 1
+        return buf
+
+    def close(self):
+        for reader in reversed(getattr(self, "readers", []) or []):
+            reader.close()
+
+    def stats(self):
+        """The tier's own counters, summed over the shards this run opened -- and per shard, so a report can say
+        which leaf the seats actually sat in rather than leaving the reader to guess from the total."""
+        out = {"shards": [os.path.basename(one.path) for one in self.readers], "bytes": 0, "calls": 0,
+               "dropped_calls": 0, "dropped_bytes": 0, "budget": self.max_read_bytes, "per_shard": []}
+        for reader in self.readers:
+            one = {"shard": os.path.basename(reader.path),
+                   "bytes": int(getattr(reader, "read_bytes", 0) or 0),
+                   "calls": int(getattr(reader, "read_calls", 0) or 0),
+                   "dropped_calls": int(getattr(reader, "dropped_calls", 0) or 0),
+                   "dropped_bytes": int(getattr(reader, "dropped_bytes", 0) or 0)}
+            out["per_shard"].append(one)
+            for key in ("bytes", "calls", "dropped_calls", "dropped_bytes"):
+                out[key] += one[key]
+        return out
 
 
 def mother_shape(hint):
@@ -130,7 +249,11 @@ def read_expert_block(reader, layer, expert, which, expert_count):
     """One expert's block, as the file stores it: no decode, no re-quantize, no rounding.
 
     The expert axis is last (`tools/l7_distill.py:706-711`), so the stride is one row of values -- `row_bytes`
-    of the tensor's own type -- and nothing guessed from a byte count."""
+    of the tensor's own type -- and nothing guessed from a byte count.
+
+    The offset belongs to the shard that declares the tensor: a `MotherSet` answers `payload_start_of(name)` and
+    `read_at(name, ...)` because its payload start and its file are per shard, and a bare reader (one file, and
+    every test that hands this function one) answers the way it always did, byte for byte."""
     name = tensor_name(layer, which)
     info = reader.tensor(name)
     file_type = reader.type_of(name)
@@ -152,10 +275,16 @@ def read_expert_block(reader, layer, expert, which, expert_count):
         raise SystemExit("%s carries %d experts on axis %d and this run asked for number %d"
                          % (name, dims[axis], axis, expert))
     stride = ld.row_bytes(file_type, per_values)
-    off = reader.payload_start + int(info["offset"]) + int(expert) * stride
-    buf = reader.read_at(off, stride)
+    if hasattr(reader, "payload_start_of"):
+        off = reader.payload_start_of(name) + int(info["offset"]) + int(expert) * stride
+        buf = reader.read_at(name, off, stride)
+        home = os.path.basename(reader.shard(name).path)
+    else:
+        off = reader.payload_start + int(info["offset"]) + int(expert) * stride
+        buf = reader.read_at(off, stride)
+        home = os.path.basename(str(getattr(reader, "path", "")))
     return {"name": name, "type": file_type, "bytes": buf, "per_values": per_values,
-            "dims": [d for idx, d in enumerate(dims) if idx != axis], "offset": off}
+            "dims": [d for idx, d in enumerate(dims) if idx != axis], "offset": off, "shard": home}
 
 
 def load_prior(path):
@@ -385,9 +514,14 @@ def build(seats_doc, seats, mother_gguf, mother_hint, args):
                       "that answered, and inventing them here is Stage 8b-2's work" % args.alpha)
     runs = group_runs(seats, nexp)
     prior = load_prior(args.prior)
-    reader = ld.open_donor(mother_gguf, max_read_bytes=args.max_read_bytes)
+    try:
+        shards = resolve_mother_shards(mother_gguf)
+        reader = MotherSet(shards, max_read_bytes=args.max_read_bytes)
+    except (IOError, OSError) as exc:
+        return None, ("%s: %s" % (os.path.basename(str(mother_gguf)), exc.strerror or exc))
     try:
         tensors, notes, expected = staging_tensors(reader, runs, nexp, args.alpha, prior)
+        read_stats = reader.stats()
     finally:
         reader.close()
     report = {"stage": STAGE, "ok": True, "alpha": float(args.alpha),
@@ -395,6 +529,8 @@ def build(seats_doc, seats, mother_gguf, mother_hint, args):
                                              "first_expert": r["experts"][0], "experts": len(r["experts"])}
                                             for r in runs],
               "mother_fingerprint": lh.fingerprint_of(mother_hint),
+              "mother_shards": shards,
+              "mother_reads": read_stats,
               "arch_namespace": mother_arch_namespace(mother_hint),
               "shape": {"layers": nl, "experts_per_layer": nexp, "d_model": dmodel, "d_ff_expert": dff},
               "notes": notes, "identity_rows": len(expected) if args.alpha == 0.0 else 0,
@@ -658,7 +794,9 @@ def grade_seat(l7_adopt, view, model_id, run, out_dir, prefix):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="l8_fork.py", description=__doc__.splitlines()[0])
     ap.add_argument("--seats", required=True, help="Stage 1's seat table")
-    ap.add_argument("--mother-gguf", dest="mother_gguf", required=True, help="the mother's own GGUF (read only)")
+    ap.add_argument("--mother-gguf", dest="mother_gguf", required=True,
+                    help="the mother's own GGUF (read only): a -NNNNN-of-NNNNN leaf resolves every sibling beside "
+                         "it, so seats may cross shards")
     ap.add_argument("--mother-hint", dest="mother_hint", required=True, help="her l7_hints portrait")
     ap.add_argument("--out-dir", dest="out_dir", required=True)
     ap.add_argument("--alpha", type=float, default=0.0, help="0 (default) is the identity fork and copies bytes")
@@ -710,7 +848,7 @@ def main(argv=None):
     args.staging_knob = ld.require_knob(args.staging_knob, staging_path_for(args.out_dir, args.asset_prefix),
                                         "the staging file (--staging-knob)")
     require_exported(args.hdd_knob, "the plan's HDD tier (--hdd-knob)")
-    mother_paths = [args.mother_gguf]
+    mother_paths = list(report.get("mother_shards") or [args.mother_gguf])
     try:
         report = crystallize(report, group_runs(seats, report["shape"]["experts_per_layer"]), args,
                              args.out_dir, mother_paths)

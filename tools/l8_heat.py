@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
 """l8_heat.py -- Stage 1 of Step 8b-1: which seats are the centre of the conversation right now.
 
-    python3 tools/l8_heat.py --heat before.json [--heat after coding.json] --out seats.json \
-            [--top-k 8] [--hint-mother M.json] [--mother-fp sha256:...] [--url http://127.0.0.1:8010/api/expert-heat]
+    python3 tools/l8_heat.py --heat before.json [--heat-after after.json] --out seats.json \
+            [--top-k 8] [--hint-mother M.json] [--mother-fp sha256:...] \
+            [--url http://127.0.0.1:8010/api/expert-heat]
+    python3 tools/l8_heat.py --routes before.bin --routes-after after.bin --hint-mother M.json --out seats.json
 
-Two ways to choose, and both read the engine's own answer rather than a guess of ours:
+Three ways to choose, and every one of them reads the engine's own answer rather than a guess of ours:
 
   * one snapshot            the ranked pairs the running engine saved (`GET /api/expert-heat`,
                             `terminal/serve/expert_heat.py:43-68`), hottest first;
   * a before / after pair   the same ranks taken before and after the coding questions ran, so a seat that only
-                            lights up for code is separated from one that is hot for every conversation.
+                            lights up for code is separated from one that is hot for every conversation;
+  * a routes tally          `$FNX_ROUTE_FILE`, the u32 `[decode | prompt][layers][experts]` count the split engine
+                            writes after every reply (`sfnx.cpp:715-781`, `engine.cu:3500-3512`).  This one exists
+                            because `/api/expert-heat` needs `expert_profile_save`, and a split engine cannot be
+                            given it: `learned_profile_args` adds `--expert-profile-save` from the conf key alone
+                            (`server_parts/engines.py:903-923`) while the split main's `parse_args` does not know that
+                            option (`sfnx.cpp:131-266`), so the service dies at start rather than answer 404.  The
+                            tally is the same fact one write before a profile would be.  It is a bare array, so the
+                            shape has to be named (`--route-layers/--route-experts`) or answered by the portrait.
+                            A tally only ever grows (`sfnx.cpp:740-775`), so a before / after pair of tallies shows a
+                            seat losing places rather than dropping out of the answer: read `gain`, `count_before`
+                            and `count_after` together, and never call a seat that only counted prompt tokens cold.
 
 An `/api/expert-heat` answer carries ranks and nothing else -- no counts, no "is in VRAM right now" flag
 (`expert_heat.py:5-7`, and `placement.hpp:49` says the profile file "carries a ranking and no counts").  So this
@@ -63,6 +76,12 @@ def mother_shape(hint):
     if isinstance(ne, bool) or not isinstance(ne, int) or ne <= 0:
         return None, None
     return nl, ne
+
+
+def _counts(doc):
+    """The per-pair pick counts a doc carries (a routes tally does, an `/api/expert-heat` answer does not)."""
+    got = (doc or {}).get("counts")
+    return got if isinstance(got, list) else None
 
 
 def _index(fields):
@@ -130,6 +149,12 @@ def build(before_doc, after_doc=None, top_k=DEFAULT_TOP_K, hint=None, mother_fp=
         return None, ("the portrait describes %s layers x %s experts and the engine answered %d x %d: one mother, "
                       "one shape" % (nl, ne, before["layers"], before["experts"]))
     seats = pick(before, after, top_k=top_k, est_kib=est)
+    counts_before, counts_after = _counts(before_doc), _counts(after_doc)
+    for one in seats:
+        if counts_before is not None:
+            one["count_before"] = counts_before[one["row"]]
+        if counts_after is not None:
+            one["count_after"] = counts_after[one["row"]]
     if len(seats) < int(top_k):
         return None, ("only %d ranked seat(s) are answerable and --top-k asked for %d: widening the fork beyond the "
                       "ranked pairs would seat a row the engine never put anywhere" % (len(seats), int(top_k)))
@@ -149,10 +174,23 @@ def build(before_doc, after_doc=None, top_k=DEFAULT_TOP_K, hint=None, mother_fp=
     return report, ""
 
 
+def heat_from_routes_or_refuse(cells, layers, experts, path):
+    """(doc, reason) for tally cells: an answer shaped like the API's, or the reason this tally is not heat."""
+    return kc.heat_from_routes(cells, layers, experts, source=path)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="l8_heat.py", description=__doc__.splitlines()[0], add_help=True)
     ap.add_argument("--heat", help="a saved GET /api/expert-heat answer (the before snapshot)")
     ap.add_argument("--heat-after", dest="heat_after", help="the same answer taken after the coding questions ran")
+    ap.add_argument("--routes", help="a saved $FNX_ROUTE_FILE tally (the before snapshot); needs a shape, see "
+                                     "--route-layers/--route-experts or --hint-mother")
+    ap.add_argument("--routes-after", dest="routes_after",
+                    help="the same tally taken after the coding questions ran")
+    ap.add_argument("--route-layers", dest="route_layers", type=int,
+                    help="block_count of the model the tally belongs to (default: the portrait's)")
+    ap.add_argument("--route-experts", dest="route_experts", type=int,
+                    help="expert_count of the model the tally belongs to (default: the portrait's)")
     ap.add_argument("--url", help="ask a running engine instead of reading a saved answer")
     ap.add_argument("--hint-mother", dest="hint_mother", help="the mother's l7_hints portrait, for the size estimate")
     ap.add_argument("--mother-fp", dest="mother_fp", default="", help="the mother's fingerprint, recorded only")
@@ -161,15 +199,52 @@ def main(argv=None):
     ap.add_argument("--dry-run", dest="dry_run", action="store_true", help="read and decide, write nothing")
     args = ap.parse_args(argv)
 
-    if not args.url and not args.heat:
-        print(json.dumps({"stage": STAGE, "ok": False, "why": "nothing to read: give --heat or --url"}))
+    if not args.url and not args.heat and not args.routes:
+        print(json.dumps({"stage": STAGE, "ok": False, "why": "nothing to read: give --heat, --routes or --url"}))
+        return 2
+    if args.routes and (args.heat or args.url):
+        print(json.dumps({"stage": STAGE, "ok": False,
+                          "why": "the before snapshot is one thing: a --routes tally or an --heat/--url answer, "
+                                 "not both"}))
+        return 2
+    if args.routes_after and not args.routes:
+        print(json.dumps({"stage": STAGE, "ok": False,
+                          "why": "--routes-after has nothing to compare against: --routes is the before snapshot"}))
+        return 2
+    if args.routes_after and args.heat_after:
+        print(json.dumps({"stage": STAGE, "ok": False,
+                          "why": "the after snapshot is one thing: --routes-after or --heat-after, not both"}))
         return 2
     if args.top_k <= 0:
         print(json.dumps({"stage": STAGE, "ok": False, "why": "--top-k has to ask for at least one seat"}))
         return 2
 
+    hint, hint_shape = None, (None, None)
+    if args.hint_mother:
+        hint, why = kc.load_json(args.hint_mother)
+        if hint is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+        hint_shape = mother_shape(hint)
+
     before_doc, before_path = None, args.heat
-    if args.url:
+    if args.routes:
+        nl = args.route_layers if args.route_layers else hint_shape[0]
+        ne = args.route_experts if args.route_experts else hint_shape[1]
+        if not nl or not ne:
+            print(json.dumps({"stage": STAGE, "ok": False,
+                              "why": ("a --routes tally is a bare array of counts: name the model it belongs to with "
+                                      "--route-layers/--route-experts, or give a --hint-mother portrait")}))
+            return 2
+        cells, why = kc.read_routes(args.routes, nl, ne)
+        if cells is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+        before_doc, before_path = heat_from_routes_or_refuse(cells, nl, ne, args.routes)
+        if before_doc is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": before_path}))
+            return 1
+    elif args.url:
         before_doc, why = fetch_heat(args.url)
         if before_doc is None:
             print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
@@ -181,16 +256,19 @@ def main(argv=None):
             return 1
 
     after_doc = None
-    if args.heat_after:
-        after_doc, why = kc.load_json(args.heat_after)
+    if args.routes_after:
+        cells, why = kc.read_routes(args.routes_after, before_doc["layers"], before_doc["experts"])
+        if cells is None:
+            print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
+            return 1
+        after_doc, why = heat_from_routes_or_refuse(cells, before_doc["layers"], before_doc["experts"],
+                                                    args.routes_after)
         if after_doc is None:
             print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
             return 1
-
-    hint = None
-    if args.hint_mother:
-        hint, why = kc.load_json(args.hint_mother)
-        if hint is None:
+    elif args.heat_after:
+        after_doc, why = kc.load_json(args.heat_after)
+        if after_doc is None:
             print(json.dumps({"stage": STAGE, "ok": False, "why": why}))
             return 1
 
@@ -199,7 +277,10 @@ def main(argv=None):
         print(json.dumps({"stage": STAGE, "ok": False, "why": why}, ensure_ascii=False))
         return 1
     report["ok"] = True
-    report["inputs"] = {"heat": before_path or args.url, "heat_after": args.heat_after or "",
+    report["heat_source"] = ("routes" if args.routes else ("url" if args.url else "saved"))
+    report["inputs"] = {"heat": (before_path or args.url) if not args.routes else "",
+                        "heat_after": args.heat_after or "",
+                        "routes": args.routes or "", "routes_after": args.routes_after or "",
                         "hint_mother": args.hint_mother or ""}
     if args.out and not args.dry_run:
         kc.dump_json(args.out, report)

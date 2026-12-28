@@ -8,7 +8,9 @@ Nothing here invents a format.  Each block says where the rule lives and refuses
     `crc64_xz(b"123456789")` answers the published 0x995dc9bbdf1939fa, which is what the C++ unit
     test checks before it trusts anything else in that header (`bank128.hpp:125-127`).
   * the `/api/expert-heat` answer                      `terminal/serve/expert_heat.py:24-41` (`parse`),
-    `terminal/serve/server.py:10031-10037` (the route, and the 404 when the model saves no profile)
+    `terminal/serve/server.py:10031-10037` (the route, and the 404 when the model saves no profile), and the
+    same tally one write earlier for a split engine                `$FNX_ROUTE_FILE`
+    (`engine/src/split/tools/sfnx.cpp:715-781`, `engine.cu:3500-3512`)
   * a naturalization ledger line                       `engine/src/split/src/l2_naturalize.hpp:131-158`
     (key whitelist, `(layer, expert)` twice refused) and the delta line beside it (`delta_fold.hpp:888`)
   * a plan / manifest / catalog vocabulary             `engine/src/split/src/bank_split.hpp` and
@@ -26,6 +28,7 @@ import json
 import os
 import re
 import shlex
+import struct
 
 # ------------------------------------------------------------------ CRC-64 in the tier's form
 #
@@ -196,6 +199,74 @@ def ranked_seats(fields):
             if cell >= 0:
                 out.append({"layer": layer, "expert": expert, "rank": cell})
     return out
+
+
+# ------------------------------------------------------------------ FNX_ROUTE_FILE: the same tally, one step earlier
+#
+# The serve front end can answer `/api/expert-heat` only for a model that saves a placement profile, and a split
+# engine has no such profile: `learned_profile_args` adds `--expert-profile-save` from the conf key alone
+# (`terminal/serve/server_parts/engines.py:903-923`) while the split main's `parse_args` knows no such option
+# (`engine/src/split/tools/sfnx.cpp:131-266`), so the engine dies at start instead of answering 404.  What the split
+# engine does keep is the tally behind that profile: `Engine::route_counts()` answers
+# `2 * block_count * expert_count` u32 cells laid out `[decode | prompt][layers][experts]`
+# (`engine/src/split/src/engine.hpp:148`, `engine.cu:3500-3512`), and `save_routes()` writes exactly that vector to
+# `$FNX_ROUTE_FILE` after every reply -- into `<path>.tmp` and then `rename`, so a reader between two replies never
+# sees half a file (`sfnx.cpp:715-781`).  `FNX_ROUTE_ALPHA` defaults to 0, which leaves the file as this process's own
+# tally (`sfnx.cpp:746-775`).  `check_route_env` refuses `FNX_ROUTE_COUNT=1` without a path before the model loads
+# (`sfnx.cpp:1470-1474`).  So a routes file is the engine's own answer, one write before the profile would be.
+ROUTE_PASS_BLOCK = 2          # decode, then prompt (engine.hpp:148)
+ROUTE_ENTRY_BYTES = 4         # one u32 cell (sfnx.cpp:715-723 write_u32s)
+
+
+def read_routes(path, layers, experts):
+    """(cells, reason) for one `FNX_ROUTE_FILE`: layers x experts decode cells, then the same for prompt."""
+    nl, ne = int(layers), int(experts)
+    if not (0 < nl <= HEAT_MAX_LAYERS) or not (0 < ne <= HEAT_MAX_EXPERTS):
+        return None, ("a routes tally needs a layer x expert shape inside 1..%d x 1..%d to be read at all, and this "
+                      "asks for %r x %r" % (HEAT_MAX_LAYERS, HEAT_MAX_EXPERTS, layers, experts))
+    want = ROUTE_PASS_BLOCK * nl * ne * ROUTE_ENTRY_BYTES
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return None, "cannot read the routes tally %s: %s" % (path, exc.strerror or exc)
+    if len(raw) != want:
+        return None, ("%s holds %d bytes, not the %d a %d x %d model's tally is (%d passes x %d cells x %d bytes): "
+                      "a tally of another shape is nobody's heat"
+                      % (path, len(raw), want, nl, ne, ROUTE_PASS_BLOCK, nl * ne, ROUTE_ENTRY_BYTES))
+    return list(struct.unpack("<%dI" % (ROUTE_PASS_BLOCK * nl * ne), raw)), ""
+
+
+def heat_from_routes(cells, layers, experts, source=""):
+    """The routes cells as an `/api/expert-heat` shaped answer, so one picker reads either.
+
+    A decode pick and a prompt pick are the same row read, so they add up to one heat per pair.  The pairs with picks
+    get ranks 0.. hottest first, and a tie falls on (layer, expert) so the same tally always answers the same ranks.
+    A pair the router never picked stays -1, which is what `parse_heat` calls a pair the engine did not place -- and
+    the tally itself rides along under `counts` so a before / after pair can report the numbers, not only the places."""
+    nl, ne = int(layers), int(experts)
+    if cells is None:
+        return None, "there are no routes cells to rank"
+    if len(cells) != ROUTE_PASS_BLOCK * nl * ne:
+        return None, ("a routes tally has to carry %d cells for a %d x %d model and this carries %d"
+                      % (ROUTE_PASS_BLOCK * nl * ne, nl, ne, len(cells)))
+    picked = []
+    for layer in range(nl):
+        for expert in range(ne):
+            here = int(cells[layer * ne + expert]) + int(cells[nl * ne + layer * ne + expert])
+            if here > 0:
+                picked.append((-here, layer, expert, here))
+    if not picked:
+        return None, ("the routes tally answers no pick at all: nothing has reached the router since the engine "
+                      "started, so there is no heat to read")
+    picked.sort()
+    rank = [-1] * (nl * ne)
+    counts = [0] * (nl * ne)
+    for place, (_neg, layer, expert, here) in enumerate(picked):
+        rank[layer * ne + expert] = place
+        counts[layer * ne + expert] = here
+    return {"configured": True, "source": source or "routes", "layers": nl, "experts": ne,
+            "ranked": len(picked), "rank": rank, "counts": counts}, ""
 
 
 # ------------------------------------------------------------------ (layer, expert) -> the mother's row
