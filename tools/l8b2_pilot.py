@@ -24,18 +24,23 @@ The nine steps, in the order they run:
   4  teacher pass the same questions carrying a reference solution in the prompt -- a teacher JSONL
                  (--teacher-cache), or the before-pass answers that actually graded correct (--allow-self-hint).
                  A second boot, because the tap opens its file once per process (l8_tap.cpp:145-164, "wb"):
-                 a second prompt appends to the first, and the target has to be separable
+                 a second prompt appends to the first, and the target has to be separable -- so the first server has
+                 to be gone, proved by a closed port and a returned card, before the second is asked for anything
   5  distill     tools/l8b2_distill.py, one seat at a time inside the 768 MiB frame: rank r LOWRANK_DELTA,
                  crystallized by `bank_split encode-delta` into a .bank128 + .idx and a delta ledger
   6  apply       POST /v1/l4/catalog/reload with that ledger (l8_contract.reload_request), timed in milliseconds,
                  then /v1/l2/status has to answer
   7  after       the same questions, the same sampling, no hint -- before vs after in one JSON and on stdout
-  8  roll back   POST the reload with manifests null = "the ledgers this process started with", stop 8002,
-                 restore 8010 through out/run_strata_prod_8010.sh, wait for /health, and sweep the scratch
+  8  roll back   POST the reload with manifests null = "the ledgers this process started with", stop 8002 (proved by
+                 a closed port, not by a pid that already exited), restore 8010 through out/run_strata_prod_8010.sh
+                 with a sane wait and its log tail on failure, and sweep the scratch
                  (the 128 MiB identity bank and every staging file included, so SSD-PUTU3C never fills up)
 
 It is deliberately small: no harness file is edited, no C++ is built, nothing is pushed, and the production
 binary is never replaced -- the stage binary is the one with the tap.
+
+`ok` is recomputed at the end from what actually happened (`judge`), and the process exits non-zero with it: a pilot
+that stopped the stage badly, distilled nothing and left 8010 dark is a failure, whatever the plan promised.
 """
 from __future__ import annotations
 
@@ -43,6 +48,8 @@ import argparse
 import json
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -62,6 +69,7 @@ SHIP_BIN = os.path.join(REPO, "engine", "strata-split-2-sm75")
 LAUNCHER = os.path.join(WORK, "out", "run_strata_tp.sh")
 PROD_RESTART = os.path.join(WORK, "out", "run_strata_prod_8010.sh")
 PROD_PID = os.path.join(WORK, "out", "logs", "prod_8010.pid")
+PROD_LOG = os.path.join(WORK, "out", "logs", "prod_8010.log")
 PROD_CONF = "/run/media/utamaru/SSD-PUTU3C/strata-tp/strata_tp.prod.conf"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
 DRAFT_VOCAB = os.path.join(REPO, "engine", "draft_vocab_en.bin")
@@ -132,6 +140,237 @@ def wait_health(port, want, wait_s, step=3):
     return health(port), waited
 
 
+def port_open(port, timeout=1.0):
+    """True when something accepts on 127.0.0.1:port.  A health code is not proof: a server that is dying keeps the
+    socket open and keeps answering, which is exactly how a desk run lost 30 minutes."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=float(timeout)):
+            return True
+    except OSError:
+        return False
+
+
+def wait_port_closed(port, wait_s, step=2):
+    """(still_open, waited_s).  The port, not the pid, is what the next boot and the restarter collide on."""
+    waited = 0.0
+    while port_open(port):
+        if waited >= float(wait_s):
+            return True, waited
+        time.sleep(step)
+        waited += step
+    return False, waited
+
+
+def tail_file(path, keep=40, chunk=65536):
+    """The last `keep` lines of a log without reading it whole (out/logs/prod_8010.log passes 60 MB a day)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - int(chunk)))
+            data = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return [one for one in data.splitlines() if one.strip()][-int(keep):]
+
+
+def launcher_pid_from_log(path):
+    """The launcher's own announcement (`run_strata_tp.sh:1126` prints `launcher pid=$$`): the pid to signal."""
+    for line in tail_file(path, 400):
+        if "launcher pid=" in line:
+            try:
+                return int(line.split("launcher pid=", 1)[1].split()[0])
+            except (ValueError, IndexError):
+                continue
+    return 0
+
+
+def owned_pids(run_jsons):
+    """Pids naming one of *this* run's run.json leaves: the launcher's own tree, and nothing else on the box.
+
+    Production's config (`strata-tp.run.json`) and the legacy 8000 pack never carry our out-dir, so a sweep through
+    this list cannot reach 8010 or 8000 -- a name-pattern kill would (see the head note of out/run_strata_prod_8010.sh:
+    "pkill は使わない")."""
+    wanted = [one for one in (run_jsons if isinstance(run_jsons, (list, tuple)) else [run_jsons]) if one]
+    if not wanted:
+        return []
+    lines, rc = sh(["ps", "-eo", "pid=,args="], timeout=20)
+    if rc != 0:
+        return []
+    out, mine = [], int(os.getpid())
+    for line in lines:
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == mine:
+            continue
+        if any(one in parts[1] for one in wanted):
+            out.append(pid)
+    return out
+
+
+def tap_stats(spec, seats):
+    """What a tap directory really holds: records per leaf and rows per seat, counted before the sweep erases it.
+
+    Read through the writer's own framing -- magic and header `src/l8_tap_rules.hpp:43-52`, `record_bytes = 16 + dim*4`
+    at :184, the 16 B record head at :223-228 (`layer, expert, token_pos, seq`, four uint32 -- the same reading as
+    l8b2_distill.py:357) -- so a run that recorded nothing answers 0 records here instead of a
+    bare file list.  torch-free on purpose: the pilot reports this whatever the solver went on to do."""
+    out = {"spec": str(spec), "files": [], "records_total": 0, "seat_records": {}, "problems": []}
+    for seat in seats:
+        out["seat_records"][str(seat)] = 0
+    for path in b2.tap_files_for(spec):
+        name = os.path.basename(path)
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as fh:
+                head = fh.read(64)
+                if len(head) != 64:
+                    out["problems"].append("%s: %d bytes and a tap header is 64" % (name, len(head)))
+                    continue
+                if head[:6] != b"L8TAP1":
+                    out["problems"].append("%s: the header reads %r, not L8TAP1" % (name, head[:6]))
+                    continue
+                version, dim, n_cards, cap, n_seats = struct.unpack("<IIIII", head[8:28])
+                if int(version) != 1:
+                    out["problems"].append("%s: tap format version %d, and only version 1 exists" % (name, version))
+                    continue
+                width = 16 + int(dim) * 4
+                whole = (size - 64) // width
+                if (size - 64) % width:
+                    out["problems"].append("%s: %d bytes past %d whole records" % (name, (size - 64) % width, whole))
+                body = fh.read(whole * width)
+        except (OSError, struct.error) as exc:
+            out["problems"].append("%s: %s" % (name, exc))
+            continue
+        per_seat = {}
+        for i in range(whole):
+            lay, exp = struct.unpack("<II", body[i * width:i * width + 8])
+            per_seat["%d:%d" % (lay, exp)] = per_seat.get("%d:%d" % (lay, exp), 0) + 1
+        pairs = min(int(n_seats), 9)
+        names = struct.unpack("<%dH" % (2 * pairs), head[28:28 + 4 * pairs]) if pairs else ()
+        out["files"].append({"name": name, "bytes": size, "dim": int(dim), "version": int(version),
+                             "n_cards": int(n_cards), "cap": int(cap), "records": whole,
+                             "header_seats": ["%d:%d" % (names[k], names[k + 1]) for k in range(0, 2 * pairs, 2)]})
+        out["records_total"] += whole
+        for seat in seats:
+            out["seat_records"][str(seat)] += per_seat.get(str(seat), 0)
+    return out
+
+
+def distill_argv(seat, args, tap_a, tap_b, json_out):
+    """The solver call, spelled once so the plan and the run cannot drift apart.
+
+    `--make-base` is not optional: a delta adds itself onto whole rows, and l8b2_distill.py:748-749 refuses the run
+    without a base bank -- the desk run of 2026-12-28 answered rc=1 for exactly that reason."""
+    return [sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
+            args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--make-base",
+            "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
+            "--base-url", "http://127.0.0.1:%s" % args.port]
+
+
+def bail(doc, message):
+    """Stop the run with a reason, and leave that reason inside the document the person reads."""
+    doc["aborted"] = message
+    raise SystemExit(message)
+
+
+def judge(doc):
+    """Every promise the pilot makes, answered from its own document; an empty list is the only pass.
+
+    The 2026-12-28 desk run printed `ok: true` with a stage still holding the card, an empty tap_hinted, no distilled
+    seat and production 8010 unreachable, because `ok` was written once in `plan()` and never asked again."""
+    early = bool(doc.get("aborted"))
+    ports = doc.get("ports") or {}
+    stage_port, prod_port = ports.get("stage"), ports.get("production")
+    problems = []
+    if early:
+        problems.append("the run stopped early: %s" % doc.get("aborted"))
+    for one in doc.get("missing") or []:
+        problems.append("a path the pilot needs is not there: %s" % one)
+    for one in doc.get("binary_problems") or []:
+        problems.append(one)
+    if (doc.get("park_8010") or {}).get("health_after") == 200:
+        problems.append("production %s still answered after TERM" % prod_port)
+    for key in ("boot_before", "boot_hinted"):
+        one = doc.get(key)
+        if one is None:
+            if not early:
+                problems.append("%s never ran" % key)
+            continue
+        if one.get("health") != 200:
+            problems.append("%s answered health %s" % (key, one.get("health")))
+        if int(one.get("waited_s") or 0) == 0:
+            problems.append("%s answered in 0 s: a boot that fast rode on a server that was already there" % key)
+        held, logged = int(one.get("launcher_pid") or 0), int(one.get("launcher_pid_log") or 0)
+        if held and logged and held != logged:
+            problems.append("%s: the launcher reports pid %d and this run holds pid %d, so a killpg would miss it"
+                            % (key, logged, held))
+    for key in ("before", "hinted_grade", "after"):
+        one = doc.get(key)
+        if one is None:
+            if not early:
+                problems.append("%s never ran" % key)
+            continue
+        if one.get("collect_rc") != 0 or one.get("grade_rc") != 0:
+            problems.append("%s: collect rc=%s grade rc=%s" % (key, one.get("collect_rc"), one.get("grade_rc")))
+        if one.get("pass_at_1") is None:
+            problems.append("%s graded no score" % key)
+    stats = doc.get("tap_stats") or {}
+    for tag in ("before", "hinted"):
+        one = stats.get(tag)
+        if one is None:
+            if not early:
+                problems.append("tap_stats.%s was never counted" % tag)
+            continue
+        if int(one.get("records_total") or 0) <= 0:
+            problems.append("tap_%s holds 0 records: nothing was recorded, so nothing could be distilled" % tag)
+        empty = sorted(str(k) for k, v in (one.get("seat_records") or {}).items() if int(v or 0) <= 0)
+        if empty:
+            problems.append("tap_%s holds no row for seat(s) %s" % (tag, ",".join(empty)))
+        for one_problem in one.get("problems") or []:
+            problems.append("tap_%s: %s" % (tag, one_problem))
+    for one in doc.get("distill") or []:
+        if int(one.get("rc") or 0) != 0:
+            problems.append("the solver for seat %s returned rc=%s" % (one.get("seat"), one.get("rc")))
+        if one.get("encode_rc") != 0:
+            problems.append("the solver for seat %s cut no ledger (encode_rc=%s)"
+                            % (one.get("seat"), one.get("encode_rc")))
+    if doc.get("distill") and not any(one.get("encode_rc") == 0 and one.get("ledger") for one in doc["distill"]):
+        problems.append("no seat crystallized a ledger, so there was nothing to republish")
+    for key in ("apply", "rollback"):
+        one = doc.get(key)
+        if one is None:
+            if not early:
+                problems.append("%s never ran" % key)
+        elif one.get("http") != 200:
+            problems.append("%s answered HTTP %s" % (key, one.get("http")))
+    for key in ("stop_before", "stop_stage"):
+        if (doc.get(key) or {}).get("port_still_open"):
+            problems.append("%s left port %s answering" % (key, stage_port))
+    freed = doc.get("stage_freed") or {}
+    if freed.get("port_open"):
+        problems.append("port %s was still open before the hinted boot" % stage_port)
+    if freed.get("free_mib") is not None and int(freed["free_mib"]) < b2.VRAM_FLOOR_MIB:
+        problems.append("%s still answers %s MiB free after the stage stopped, and the floor is %s"
+                        % (b2.GPU_UUID, freed["free_mib"], b2.VRAM_FLOOR_MIB))
+    cleared = doc.get("stage_port_cleared") or {}
+    if cleared.get("health") == 200 or cleared.get("tcp_open"):
+        problems.append("stage %s is still serving at the end of the run (health %s)"
+                        % (stage_port, cleared.get("health")))
+    launch = doc.get("restore_8010_launch") or {}
+    if launch and int(launch.get("rc") or 0) != 0:
+        problems.append("the %s restarter returned rc=%s" % (prod_port, launch.get("rc")))
+    restore = doc.get("restore_8010") or {}
+    if restore.get("health") != 200:
+        problems.append("production %s answers %s after the pilot" % (prod_port, restore.get("health")))
+    for one in doc.get("mother_ro") or []:
+        problems.append("the mother moved: %s" % json.dumps(one, ensure_ascii=False, sort_keys=True)[:200])
+    if doc.get("ship_md5_after") and doc["ship_md5_after"] != SHIP_MD5_WANTED:
+        problems.append("the shipping binary moved to %s" % doc["ship_md5_after"])
+    return problems
+
+
 def read_jsonl(path):
     rows = []
     with open(path, encoding="utf-8") as fh:
@@ -184,7 +423,14 @@ def hinted_items(set_path, answers, out_path):
 
 
 def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
-    """One stage server, its own session (so stopping it cannot reach anything else), tap armed."""
+    """One stage server, in its own session, tap armed.  Answers (proc, env, problem).
+
+    `setsid` alone, never `setsid` *and* `start_new_session`: the latter already makes the child a group leader, so
+    util-linux setsid forks and exits, the pid we hold dies at once, and the launcher reparents to init.  The desk run
+    of 2026-12-28 did exactly that: `stop()` read "already stopped" while `engine_before.log:65` announced a launcher
+    pid we never held, the hinted boot was refused (rc=64, "起動ポート 8002 は既に別のプロセスが LISTEN"), and the
+    hinted pass recorded nothing.  Exec'd in place, Popen's pid IS the launcher's pid and the session leader, so one
+    killpg reaches the launcher, `server.py` and the engine, and nothing outside this session."""
     env = {"STRATA_TP_HOME": STAGE, "STRATA_TP_CONF": conf, "STRATA_TP_PORT": str(port),
            "STRATA_TP_RUN_JSON": run_json, "STRATA_TP_LOAD_TRACE": "1",
            "FNX_TAP_SPEC": spec, "FNX_TAP_OUT": tap_dir, "FNX_TAP_MAX_SAMPLES": str(cap),
@@ -194,27 +440,73 @@ def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
     os.makedirs(tap_dir, exist_ok=True)
     with open(log_path, "ab") as sink:
         proc = subprocess.Popen(["setsid", "bash", LAUNCHER, "--port", str(port), "--l2-gpu", "0",
-                                 "--l2-pf", "1", "--l2-dec", "1"], stdout=sink, stderr=subprocess.STDOUT, env=env,
-                                start_new_session=True)
-    return proc, env
-
-
-def stop(proc):
-    if not proc or proc.poll() is not None:
-        return "already stopped"
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except OSError as exc:
-        return "killpg refused: %s" % exc
-    for _ in range(120):
+                                 "--l2-pf", "1", "--l2-dec", "1"], stdout=sink, stderr=subprocess.STDOUT, env=env)
+    # The wrapper has to call setsid() and exec the launcher before its group is ours, so this is given a moment; what
+    # must never happen is the wrapper *exiting* (util-linux setsid forks when it is already a group leader, which is
+    # what `start_new_session=True` used to guarantee) or the group staying somebody else's.
+    waited, pgid = 0.0, 0
+    while waited < 3.0:
+        try:
+            pgid = int(os.getpgid(proc.pid))
+        except OSError as exc:
+            return proc, env, "the launcher I started (pid %d) is already gone: %s" % (proc.pid, exc)
+        if pgid == int(proc.pid):
+            return proc, env, ""
         if proc.poll() is not None:
-            return "stopped"
-        time.sleep(1)
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except OSError:
-        pass
-    return "killed"
+            return proc, env, ("the process this run started (pid %d) exited while handing over the session, so the "
+                               "launcher is a grandchild that no killpg from here can reach" % proc.pid)
+        time.sleep(0.2)
+        waited += 0.2
+    return proc, env, ("the launcher (pid %d) sits in process group %d, so a killpg would reach processes this run "
+                       "did not start" % (proc.pid, pgid))
+
+
+def stop(proc, port=0, run_jsons=()):
+    """TERM the session this run started, then prove the port closed.  Answers a dict, never a bare word.
+
+    The launcher stops its own tree on TERM (`run_strata_tp.sh:1145-1170`), so the signal is the normal path; the net
+    below is for the case that cost a desk run -- a stage whose pid we lost.  A sweep happens only for a process whose
+    command line names one of *this* run's run.json leaves, which no other server on the box carries."""
+    how, killed = "no stage process", []
+    if proc is not None and proc.poll() is None:
+        how = "term"
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError as exc:
+            how = "killpg refused: %s" % exc
+        for _ in range(120):
+            if proc.poll() is not None:
+                how = "stopped"
+                break
+            time.sleep(1)
+        if how == "term":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+            how = "killed"
+    open_now, waited = wait_port_closed(port, 30) if port else (False, 0.0)
+    if open_now and run_jsons:
+        for pid in owned_pids(run_jsons):
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                killed.append(int(pid))
+            except OSError:
+                pass
+        open_now, more = wait_port_closed(port, 60)
+        waited += more
+        if open_now:
+            for pid in owned_pids(run_jsons):
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except OSError:
+                    pass
+            open_now, more = wait_port_closed(port, 30)
+            waited += more
+    if proc is not None and proc.poll() is None:
+        how = "still running"
+    return {"how": how, "launcher_pid": (int(proc.pid) if proc is not None else 0), "killed_pids": killed,
+            "port_still_open": bool(open_now), "waited_s": int(waited)}
 
 
 def ask_grade(port, set_path, out_dir, tag, max_tokens, reasoning):
@@ -261,8 +553,8 @@ def plan(args):
                      "--l2-dec", "1"],
             "before": [sys.executable, os.path.join(HERE, "l8_teacher.py"), "collect", "--set", CODING_SET,
                        "--role", "mother", "--base-url", "http://127.0.0.1:%s" % args.port],
-            "distill": [sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", "<one seat>",
-                        "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--out-dir", args.out_dir],
+            "distill": distill_argv("<one seat>", args, tap_a, tap_b,
+                                    os.path.join(args.out_dir, "distill_one_seat.json")),
             # the placeholder carries no space, because a reload list is one long ':'-joined word
             # (l8_contract.reload_request:560-580 refuses anything with whitespace in it)
             "apply": kc.republish_command("http://127.0.0.1:%s" % args.port, "<delta-ledgers>"),
@@ -291,7 +583,8 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8002)
     ap.add_argument("--prod-port", dest="prod_port", type=int, default=8010)
     ap.add_argument("--boot-wait", dest="boot_wait", type=int, default=1500)
-    ap.add_argument("--restore-wait", dest="restore_wait", type=int, default=1800)
+    ap.add_argument("--restore-wait", dest="restore_wait", type=int, default=240,
+                    help="how long to wait for 8010 to come back; a stuck card needs the log tail, not 30 minutes")
     ap.add_argument("--keep", action="store_true", help="leave the scratch (banks, staging, tap files) in place")
     ap.add_argument("--json-out", dest="json_out", default="")
     ap.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -300,6 +593,9 @@ def main(argv=None):
     started = time.time()
     doc = plan(args)
     doc["dry_run"] = bool(args.dry_run)
+    seats = [s.strip() for s in str(args.seat).split(",") if s.strip()]
+    run_a_json = os.path.join(args.out_dir, "run_before.json")      # written by the launcher, and the only name
+    run_b_json = os.path.join(args.out_dir, "run_hinted.json")      # this run may be swept by -- nothing else has it
 
     need = [("stage binary", STAGE_BIN), ("launcher", LAUNCHER), ("production restarter", PROD_RESTART),
             ("production conf", args.conf), ("coding set", CODING_SET), ("mother shard", args.mother_gguf)]
@@ -331,8 +627,8 @@ def main(argv=None):
         free = b2.free_vram_mib()
         doc["guards"]["free_mib_before"] = free
         if free < b2.VRAM_FLOOR_MIB:
-            raise SystemExit("guard: %s answers %s MiB free and the floor is %s -- nothing is stopped"
-                             % (b2.GPU_UUID, free, b2.VRAM_FLOOR_MIB))
+            bail(doc, "guard: %s answers %s MiB free and the floor is %s -- nothing is stopped"
+                 % (b2.GPU_UUID, free, b2.VRAM_FLOOR_MIB))
         # 1  park the production port
         pid = 0
         if os.path.exists(PROD_PID):
@@ -342,14 +638,13 @@ def main(argv=None):
                 pid = 0
         if health(args.prod_port) == 200:
             if not pid:
-                raise SystemExit("8010 answers but %s names no pid: refusing to park a server I cannot identify"
-                                 % PROD_PID)
+                bail(doc, "8010 answers but %s names no pid: refusing to park a server I cannot identify" % PROD_PID)
             os.killpg(os.getpgid(pid), signal.SIGTERM)
             code, waited = wait_health(args.prod_port, False, 180)
             parked = {"pid": pid, "health_after": code, "waited_s": waited}
             doc["park_8010"] = parked
             if code == 200:
-                raise SystemExit("8010 still answers after TERM; the pilot stops before it boots a second server")
+                bail(doc, "8010 still answers after TERM; the pilot stops before it boots a second server")
         else:
             doc["park_8010"] = {"why": "8010 was not answering before this run"}
 
@@ -360,15 +655,17 @@ def main(argv=None):
 
         # 3  before: no hint, and the tap writes this seat's rows
         tap_a = os.path.join(args.out_dir, "tap_before")
-        proc, env = boot(args.port, conf, os.path.join(args.out_dir, "run_before.json"),
-                         os.path.join(args.out_dir, "engine_before.log"), tap_a, args.catalog, args.seat,
-                         args.tap_cap)
+        log_a = os.path.join(args.out_dir, "engine_before.log")
+        proc, env, why = boot(args.port, conf, run_a_json, log_a, tap_a, args.catalog, args.seat, args.tap_cap)
         code, waited = wait_health(args.port, True, args.boot_wait)
-        doc["boot_before"] = {"health": code, "waited_s": waited, "env": env}
+        doc["boot_before"] = {"health": code, "waited_s": waited, "launcher_pid": int(proc.pid),
+                              "launcher_pid_log": launcher_pid_from_log(log_a), "env": env}
+        if why:
+            bail(doc, why)
         if code != 200:
-            raise SystemExit("stage 8002 did not answer /health (see %s)" % os.path.join(args.out_dir,
-                                                                                          "engine_before.log"))
+            bail(doc, "stage %d did not answer /health (see %s)" % (args.port, log_a))
         doc["before"] = ask_grade(args.port, CODING_SET, args.out_dir, "before", args.max_tokens, args.reasoning)
+        doc["tap_stats"] = {"before": tap_stats(tap_a, seats)}
 
         # 4  teacher pass, on a fresh process so the tap file separates
         answers = teacher_answers(args.teacher_cache)
@@ -380,58 +677,72 @@ def main(argv=None):
                 if str(row.get("id") or "") in ok and text:
                     answers[str(row.get("id") or "")] = text
         if not answers:
-            raise SystemExit("no teacher reference to distill from: pass --teacher-cache FILE or --allow-self-hint")
+            bail(doc, "no teacher reference to distill from: pass --teacher-cache FILE or --allow-self-hint")
         set_hinted, carried = hinted_items(CODING_SET, answers, os.path.join(args.out_dir,
                                                                              "l8_bench_coding_hinted.jsonl"))
         doc["hinted_set"] = {"path": set_hinted, "items_with_a_reference": carried, "items": len(read_jsonl(set_hinted))}
-        doc["stop_before"] = stop(proc)
+        doc["stop_before"] = stop(proc, args.port, (run_a_json, run_b_json))
         proc = None
+        open_now, open_waited = wait_port_closed(args.port, 60)
+        free_after = b2.free_vram_mib()
+        doc["stage_freed"] = {"port_open": open_now, "waited_s": int(open_waited), "free_mib": free_after,
+                              "free_mib_floor": b2.VRAM_FLOOR_MIB}
+        if open_now:
+            bail(doc, "port %d still answers after stop_before (%s): the hinted pass would ride on the survivor and "
+                      "record nothing" % (args.port, json.dumps(doc["stop_before"], sort_keys=True)))
+        if free_after is not None and free_after < b2.VRAM_FLOOR_MIB:
+            bail(doc, "%s answers %s MiB free after stopping the stage and the floor is %s, so the solver would be "
+                      "refused before it could distill anything" % (b2.GPU_UUID, free_after, b2.VRAM_FLOOR_MIB))
         tap_b = os.path.join(args.out_dir, "tap_hinted")
-        proc, env = boot(args.port, conf, os.path.join(args.out_dir, "run_hinted.json"),
-                         os.path.join(args.out_dir, "engine_hinted.log"), tap_b, args.catalog, args.seat,
-                         args.tap_cap)
+        log_b = os.path.join(args.out_dir, "engine_hinted.log")
+        proc, env, why = boot(args.port, conf, run_b_json, log_b, tap_b, args.catalog, args.seat, args.tap_cap)
         code, waited = wait_health(args.port, True, args.boot_wait)
-        doc["boot_hinted"] = {"health": code, "waited_s": waited}
+        doc["boot_hinted"] = {"health": code, "waited_s": waited, "launcher_pid": int(proc.pid),
+                              "launcher_pid_log": launcher_pid_from_log(log_b)}
+        if why:
+            bail(doc, why)
         if code != 200:
-            raise SystemExit("stage 8002 did not answer for the hinted pass")
+            bail(doc, "stage %d did not answer for the hinted pass (see %s)" % (args.port, log_b))
         doc["hinted_grade"] = ask_grade(args.port, set_hinted, args.out_dir, "hinted", args.max_tokens,
                                         args.reasoning)
-        doc["tap_files"] = {"before": sorted(os.listdir(tap_a)), "hinted": sorted(os.listdir(tap_b))}
+        doc["tap_files"] = {"before": sorted(os.listdir(tap_a)) if os.path.isdir(tap_a) else [],
+                            "hinted": sorted(os.listdir(tap_b)) if os.path.isdir(tap_b) else []}
+        doc["tap_stats"] = {"before": tap_stats(tap_a, seats), "hinted": tap_stats(tap_b, seats)}
 
         # 5  distill one seat at a time on the 5070 and crystallize each with encode-delta
         doc["distill"] = []
-        for seat in [s.strip() for s in str(args.seat).split(",") if s.strip()]:
+        for seat in seats:
             js = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
-            lines, rc = sh([sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat,
-                            "--mother-gguf", args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a,
-                            "--tap-target", tap_b, "--out-dir", args.out_dir, "--json-out", js,
-                            "--model-id-base", "l8b2-pilot",
-                            "--base-url", "http://127.0.0.1:%s" % args.port], timeout=7200.0)
+            lines, rc = sh(distill_argv(seat, args, tap_a, tap_b, js), timeout=7200.0)
             one = kc.load_json(js)[0] if os.path.exists(js) else None
             d = (one or {}).get("distilled") or {}
             c = (one or {}).get("crystallized") or {}
+            pairs = (one or {}).get("tap") or {}
             doc["distill"].append({"seat": seat, "rc": rc, "before_mse": d.get("before_mse"),
                                    "after_mse": d.get("after_mse"), "removed_pct": d.get("removed_pct"),
                                    "seconds": d.get("seconds"), "peak_reserved_mib": d.get("peak_reserved_mib"),
                                    "card_used_delta_mib": d.get("card_used_delta_mib"),
+                                   "tap_rows_used": pairs.get("rows_used"), "tap_pre_cards": pairs.get("pre_cards"),
+                                   "tap_target_cards": pairs.get("target_cards"),
+                                   "tap_problems": pairs.get("problems"),
                                    "encode_rc": c.get("encode_rc"), "ledger": c.get("ledger"),
                                    "crc_problems": c.get("crc_problems"),
                                    "restoration_rel_l2": c.get("restoration_rel_l2"), "tail": lines[-3:]})
         ledgers = [str(one.get("ledger")) for one in doc["distill"] if one.get("encode_rc") == 0 and one.get("ledger")]
         if not ledgers:
-            raise SystemExit("no seat crystallized a ledger, so there is nothing to republish")
+            bail(doc, "no seat crystallized a ledger, so there is nothing to republish")
 
         # 6  apply: one POST, no stop, timed
         body, why = kc.reload_request(":".join(os.path.abspath(p) for p in ledgers))
         if body is None:
-            raise SystemExit("the reload body is refused: %s" % why)
+            bail(doc, "the reload body is refused: %s" % why)
         code, got, ms = http_json("http://127.0.0.1:%s/v1/l4/catalog/reload" % args.port, body, timeout=600.0)
         status_code, status_doc, _ = http_json("http://127.0.0.1:%s/v1/l2/status" % args.port, timeout=20.0)
         doc["apply"] = {"http": code, "reload_ms": ms, "ledgers": ledgers, "answer": got,
                         "l2_status_http": status_code, "l2_status_keys": sorted(status_doc) if isinstance(
                             status_doc, dict) else str(status_doc)[:200]}
         if code != 200:
-            raise SystemExit("the reload did not land (HTTP %s): %s" % (code, json.dumps(got)[:400]))
+            bail(doc, "the reload did not land (HTTP %s): %s" % (code, json.dumps(got)[:400]))
 
         # 7  after: the same questions, the same sampling, no hint
         doc["after"] = ask_grade(args.port, CODING_SET, args.out_dir, "after", args.max_tokens, args.reasoning)
@@ -448,13 +759,20 @@ def main(argv=None):
         code, got, ms = http_json("http://127.0.0.1:%s/v1/l4/catalog/reload" % args.port, rb, timeout=600.0)
         doc["rollback"] = {"http": code, "reload_ms": ms, "answer": got}
     finally:
-        doc["stop_stage"] = stop(proc) if proc else "no stage process"
+        doc["stop_stage"] = stop(proc, args.port, (run_a_json, run_b_json))
         code, waited = wait_health(args.port, False, 180)
-        doc["stage_port_cleared"] = {"health": code, "waited_s": waited}
-        lines, rc = sh(["bash", PROD_RESTART, "--daemon"], timeout=60.0)
-        doc["restore_8010_launch"] = {"rc": rc, "tail": lines[-3:]}
+        open_now, open_waited = wait_port_closed(args.port, 30)
+        doc["stage_port_cleared"] = {"health": code, "waited_s": waited, "tcp_open": open_now,
+                                     "waited_tcp_s": int(open_waited)}
+        if parked is not None or health(args.prod_port) != 200:
+            lines, rc = sh(["bash", PROD_RESTART, "--daemon"], timeout=180.0)
+            doc["restore_8010_launch"] = {"rc": rc, "tail": lines[-3:]}
+        else:
+            doc["restore_8010_launch"] = {"rc": 0, "tail": ["8010 was never parked, so nothing had to be restarted"]}
         code, waited = wait_health(args.prod_port, True, args.restore_wait)
         doc["restore_8010"] = {"health": code, "waited_s": waited}
+        if code != 200:
+            doc["restore_8010"]["prod_log_tail"] = tail_file(PROD_LOG, 40)
         doc["mother_ro"] = kc.verify_unchanged(before_mother, kc.snapshot_paths(shards)) if shards else []
         doc["ship_md5_after"] = md5_of(SHIP_BIN)
         if not args.keep and os.path.isdir(args.out_dir):
@@ -467,11 +785,15 @@ def main(argv=None):
                     except Exception:                               # noqa: BLE001
                         pass
             doc["swept"] = True
+        doc["problems"] = judge(doc)
+        doc["ok"] = not doc["problems"]
         doc["took_s"] = round(time.time() - started, 1)
         if args.json_out:
             kc.dump_json(args.json_out, doc)
+        for one in doc["problems"]:
+            log("problem: %s" % one)
         print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
-    return 0
+    return 0 if doc["ok"] else 1
 
 
 if __name__ == "__main__":

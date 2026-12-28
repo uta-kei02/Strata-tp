@@ -1,8 +1,11 @@
-"""The Step 8b-2 desk pilot (tools/l8b2_pilot.py): the plan it promises, and the text it feeds a teacher pass.
+"""The Step 8b-2 desk pilot (tools/l8b2_pilot.py): the plan it promises, the text it feeds a teacher pass, and the
+way it decides whether the run it just finished may call itself a pass.
 
-No server is started and no card is asked for anything: the CLI is driven to `--dry-run`, which answers the whole
-plan without touching a port, and the helpers that build the hinted question set are exercised against synthetic
-teacher rows.  The two things these tests exist to protect are that `--dry-run` really is dry (a person can read
+No production server is started and no card is asked for anything: the CLI is driven to `--dry-run`, which answers
+the whole plan without touching a port, and the helpers that build the hinted question set are exercised against
+synthetic teacher rows.  `StoppingTheStage` does boot a throwaway `setsid bash` stub -- no launcher, no model, no
+card -- because the bug it guards (2026-12-28) is precisely a process-group bug, and `Verdict` walks `judge()`
+through every way a desk run can quietly fail.  The two things these tests exist to protect are that `--dry-run` really is dry (a person can read
 the plan before 8010 is parked), and that the reference solution rides in the *prompt* -- `l8_teacher.py` puts one
 `--system` string in front of every item, so a per-item teacher answer has nowhere else to go and still has to
 leave the grader's own fields (`check`, `test`, `kind`) alone.
@@ -10,9 +13,12 @@ leave the grader's own fields (`check`, `test`, `kind`) alone.
 import io
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
@@ -119,7 +125,10 @@ class TeacherText(unittest.TestCase):
 class Shape(unittest.TestCase):
     def test_stopping_nothing_is_an_answer_not_a_crash(self):
         # the finally-block calls this whatever else went wrong
-        self.assertIsInstance(gp.stop(None), str)
+        answered = gp.stop(None)
+        self.assertIsInstance(answered, dict)
+        self.assertEqual(answered["how"], "no stage process")
+        self.assertFalse(answered["port_still_open"])
 
     def test_md5_of_a_missing_file_is_empty_so_the_guard_fires(self):
         self.assertEqual(gp.md5_of("/nonexistent/engine/strata-split-2-sm75"), "")
@@ -129,6 +138,215 @@ class Shape(unittest.TestCase):
             text = fh.read()
         for name in FROZEN:
             self.assertNotIn(name, text, "%s names the frozen %s" % (os.path.basename(PILOT), name))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
+def _stub_launcher(dir_path, name="stub-launcher.sh", sleep_s="30"):
+    """A stand-in for `run_strata_tp.sh`: it announces its pid the way the real launcher does, then stays up."""
+    path = os.path.join(dir_path, name)
+    with io.open(path, "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env bash\n"
+                 'echo "[start] launcher pid=$$ / server pid=$$ / kill target = this tree only"\n'
+                 "exec sleep %s\n" % sleep_s)
+    os.chmod(path, 0o755)
+    return path
+
+
+def _happy():
+    """A desk run where everything the pilot promises really happened -- the baseline `judge` must accept."""
+    tap = {"records_total": 61, "seat_records": {"24:370": 61}, "problems": [], "files": []}
+    return {"stage": "8b-2.pilot", "ports": {"production": 8010, "stage": 8002}, "seats": ["24:370"],
+            "missing": [], "binary_problems": [],
+            "park_8010": {"pid": 111, "health_after": 0, "waited_s": 4},
+            "boot_before": {"health": 200, "waited_s": 55, "launcher_pid": 10, "launcher_pid_log": 10},
+            "before": {"collect_rc": 0, "grade_rc": 0, "pass_at_1": 0.928571},
+            "tap_stats": {"before": dict(tap), "hinted": {"records_total": 58, "seat_records": {"24:370": 58},
+                                                          "problems": [], "files": []}},
+            "stop_before": {"how": "stopped", "launcher_pid": 10, "killed_pids": [], "port_still_open": False,
+                            "waited_s": 3},
+            "stage_freed": {"port_open": False, "waited_s": 0, "free_mib": 1893, "free_mib_floor": 1536},
+            "boot_hinted": {"health": 200, "waited_s": 52, "launcher_pid": 20, "launcher_pid_log": 20},
+            "hinted_grade": {"collect_rc": 0, "grade_rc": 0, "pass_at_1": 1.0},
+            "distill": [{"seat": "24:370", "rc": 0, "encode_rc": 0, "ledger": "l8b2-pilot-l24-e370-r1.manifest"}],
+            "apply": {"http": 200, "reload_ms": 4},
+            "after": {"collect_rc": 0, "grade_rc": 0, "pass_at_1": 1.0},
+            "rollback": {"http": 200, "reload_ms": 3},
+            "stop_stage": {"how": "stopped", "launcher_pid": 20, "killed_pids": [], "port_still_open": False,
+                           "waited_s": 2},
+            "stage_port_cleared": {"health": 0, "waited_s": 0, "tcp_open": False, "waited_tcp_s": 0},
+            "restore_8010_launch": {"rc": 0, "tail": []}, "restore_8010": {"health": 200, "waited_s": 95},
+            "mother_ro": [], "ship_md5_after": gp.SHIP_MD5_WANTED}
+
+
+class StoppingTheStage(unittest.TestCase):
+    """The 2026-12-28 desk run lost its stage: `setsid` *and* `start_new_session` made the launcher a grandchild, so
+    `stop()` read "already stopped", the hinted boot was refused with rc=64 on a port still LISTEN, the tap_hinted
+    directory stayed empty, production 8010 never came back inside the wait, and the document still said ok: true."""
+
+    def test_setsid_with_start_new_session_is_the_bug_we_fixed(self):
+        tmp = _tmp("l8b2p-setsid-")
+        stub = _stub_launcher(tmp, sleep_s="3")
+        with io.open(os.path.join(tmp, "old.log"), "ab") as sink:
+            old = subprocess.Popen(["setsid", "bash", stub, "--port", "8002"], stdout=sink,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+            time.sleep(1.0)
+            self.assertIsNotNone(old.poll(), "setsid forks when it is already a group leader, so the pid we hold dies")
+        self.assertNotEqual(gp.launcher_pid_from_log(os.path.join(tmp, "old.log")), old.pid,
+                            "the launcher announces a pid the caller cannot signal -- exactly engine_before.log:65")
+
+    def test_boot_hands_back_the_session_leader_and_stop_reaches_it(self):
+        tmp = _tmp("l8b2p-boot-")
+        real = _stub_launcher(tmp)
+        saved, gp.LAUNCHER = gp.LAUNCHER, real
+        try:
+            proc, _env, why = gp.boot(8102, os.path.join(tmp, "conf"), os.path.join(tmp, "run_x.json"),
+                                      os.path.join(tmp, "engine.log"), os.path.join(tmp, "tap"), "", "24:370", "64")
+            self.assertEqual(why, "")
+            self.assertEqual(os.getpgid(proc.pid), proc.pid, "Popen's pid must be the session leader, or killpg misses")
+            logged = 0
+            for _ in range(20):
+                logged = gp.launcher_pid_from_log(os.path.join(tmp, "engine.log"))
+                if logged:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(logged, proc.pid, "the launcher's own line has to name the pid we hold")
+            answered = gp.stop(proc, 0)
+            self.assertIn(answered["how"], ("stopped", "killed"))
+            self.assertFalse(answered["port_still_open"])
+            self.assertIsNotNone(proc.poll(), "the stub is gone, which is what a real stage closing the port means")
+        finally:
+            gp.LAUNCHER = saved
+            subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)], capture_output=True, check=False)
+
+    def test_a_port_that_answers_is_never_reported_free(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        port = listener.getsockname()[1]
+        try:
+            self.assertTrue(gp.port_open(port))
+            still_open, waited = gp.wait_port_closed(port, 0.0)
+            self.assertTrue(still_open, "a survivor on the port is the failure, not a wait to be patient through")
+            self.assertLess(waited, 1)
+        finally:
+            listener.close()
+        closed, waited = gp.wait_port_closed(port, 2)
+        self.assertFalse(closed)
+        self.assertEqual(waited, 0)
+
+    def test_a_sweep_only_reaches_processes_naming_this_runs_run_json(self):
+        tmp = _tmp("l8b2p-own-")
+        mine = os.path.join(tmp, "run_before.json")
+        other = os.path.join(tmp, "run_hinted.json")
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)", mine])
+        try:
+            time.sleep(0.6)
+            found = gp.owned_pids([mine, other])
+            self.assertIn(proc.pid, found, "the launcher's child names our run.json and must be swept")
+            self.assertNotIn(os.getpid(), found, "the pilot never sweeps itself")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+    def test_tap_stats_counts_the_records_a_run_left_behind(self):
+        tmp = _tmp("l8b2p-tap-")
+        leaf = os.path.join(tmp, "l8tap-dim4-card0.bin")
+        head = bytearray(b"L8TAP1\0\0" + struct.pack("<IIIII", 1, 4, 1, 2048, 1))
+        head += struct.pack("<HH", 24, 370)
+        head += b"\0" * (64 - len(head))
+        width = 16 + 4 * 4
+        with io.open(leaf, "wb") as fh:
+            fh.write(bytes(head))
+            for token in range(3):
+                fh.write(struct.pack("<IIII", 24, 370, token, token))
+                fh.write(b"\x00" * (width - 16))
+            fh.write(struct.pack("<IIII", 15, 494, 9, 9))
+            fh.write(b"\x00" * (width - 16))
+        got = gp.tap_stats(tmp, ["24:370", "15:494"])
+        self.assertEqual(got["records_total"], 4)
+        self.assertEqual(got["seat_records"], {"24:370": 3, "15:494": 1})
+        self.assertEqual(got["files"][0]["dim"], 4)
+        self.assertEqual(got["files"][0]["header_seats"], ["24:370"])
+        self.assertEqual(got["problems"], [])
+        empty = gp.tap_stats(os.path.join(tmp, "nowhere"), ["24:370"])
+        self.assertEqual(empty["records_total"], 0, "a tap that never fired answers 0, and judge() turns that into a FAIL")
+        self.assertEqual(empty["seat_records"], {"24:370": 0})
+
+    def test_the_solver_is_called_with_make_base(self):
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=1, out_dir="/out", port=8002)
+        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json")
+        self.assertIn("--make-base", argv, "a delta adds itself onto whole rows: l8b2_distill.py:748-749 refuses it")
+        self.assertEqual(argv[argv.index("--tap-target") + 1], "/tap/b")
+        done = run_cli("--dry-run", "--out-dir", os.path.join(_tmp("l8b2p-mb-"), "x"))
+        self.assertIn("--make-base", json.loads(done.stdout)["commands"]["distill"],
+                      "the plan a person reads before running has to be the call that actually runs")
+
+
+class Verdict(unittest.TestCase):
+    def test_a_run_that_did_everything_passes(self):
+        doc = _happy()
+        self.assertEqual(gp.judge(doc), [], json.dumps(gp.judge(doc)))
+        doc["aborted"] = "and the ok flag was still true when the plan was written"
+        self.assertTrue(any("stopped early" in one for one in gp.judge(doc)))
+
+    def test_a_survivor_on_the_stage_port_is_a_failure(self):
+        for field, value in (("stop_before", "port_still_open"), ("stage_freed", "port_open")):
+            doc = _happy()
+            doc[field][value] = True
+            self.assertTrue(gp.judge(doc), "%s.%s has to fail the run" % (field, value))
+        doc = _happy()
+        doc["stage_port_cleared"] = {"health": 200, "waited_s": 180, "tcp_open": True, "waited_tcp_s": 30}
+        self.assertTrue(any("still serving" in one for one in gp.judge(doc)))
+
+    def test_a_boot_that_answered_in_zero_seconds_road_on_a_survivor(self):
+        doc = _happy()
+        doc["boot_hinted"] = {"health": 200, "waited_s": 0, "launcher_pid": 20, "launcher_pid_log": 0}
+        problems = gp.judge(doc)
+        self.assertTrue(any("rode on a server that was already there" in one for one in problems), problems)
+
+    def test_a_launcher_we_do_not_hold_is_a_failure(self):
+        doc = _happy()
+        doc["boot_before"]["launcher_pid_log"] = 2811511       # engine_before.log:65
+        self.assertTrue(any("killpg would miss it" in one for one in gp.judge(doc)))
+
+    def test_an_empty_tap_or_a_failed_solver_is_a_failure(self):
+        doc = _happy()
+        doc["tap_stats"]["hinted"]["records_total"] = 0
+        doc["tap_stats"]["hinted"]["seat_records"]["24:370"] = 0
+        self.assertTrue(any("0 records" in one for one in gp.judge(doc)))
+        self.assertTrue(any("no row for seat" in one for one in gp.judge(doc)))
+        doc = _happy()
+        doc["distill"] = [{"seat": "24:370", "rc": 1, "encode_rc": None, "ledger": None,
+                           "tail": ["a delta has to add itself onto whole rows: give --make-base"]}]
+        problems = gp.judge(doc)
+        self.assertTrue(any("rc=1" in one for one in problems), problems)
+        self.assertTrue(any("nothing to republish" in one for one in problems), problems)
+
+    def test_production_8010_must_be_up_at_the_end(self):
+        for patch in ({"health": 0, "waited_s": 1800}, {"health": 503, "waited_s": 240}):
+            doc = _happy()
+            doc["restore_8010"] = patch
+            self.assertTrue(any("answers" in one and "after the pilot" in one for one in gp.judge(doc)), patch)
+        doc = _happy()
+        doc["restore_8010_launch"] = {"rc": 64, "tail": ["待受ポートが使用中"]}
+        self.assertTrue(any("restarter returned rc=64" in one for one in gp.judge(doc)))
+        doc = _happy()
+        doc["park_8010"] = {"pid": 1, "health_after": 200, "waited_s": 180}
+        doc["restore_8010"] = {"health": 0, "waited_s": 240}
+        self.assertTrue(gp.judge(doc))
+
+    def test_a_moved_mother_or_ship_binary_is_a_failure(self):
+        doc = _happy()
+        doc["mother_ro"] = [{"path": "/mother-00001.gguf", "why": "size moved"}]
+        self.assertTrue(any("mother moved" in one for one in gp.judge(doc)))
+        doc = _happy()
+        doc["ship_md5_after"] = "0" * 32
+        self.assertTrue(any("shipping binary moved" in one for one in gp.judge(doc)))
+
 
 
 if __name__ == "__main__":
