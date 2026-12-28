@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
@@ -20,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import l8b2_distill as b2         # noqa: E402
 import l8_teacher as lt           # noqa: E402
+import l8b2_pilot as pilot        # noqa: E402  (the helpers the online cycle borrows, verbatim)
 import l8b2_online_idle as oi     # noqa: E402
 
 RUNNER = os.path.join(HERE, "l8b2_online_idle.py")
@@ -90,11 +92,18 @@ class Doors(unittest.TestCase):
 
 
 def self_clean():
-    """A cycle in which everything the runner can check, checked out."""
+    """A cycle in which everything the runner can check, checked out.
+
+    The key set here is main()'s, not an idea of it: every entry judge() reads has to be a document main() really
+    writes.  `apply` / `rollback` were once spelled here while the run kept them in locals, the two confirm asks keep
+    their problems in `*_meta` (ask_texts answers (texts, meta)), and `--boot` hands its stage back into
+    `stage_stop` - a stage left holding the GPU is the failure the desk of 2026-12-29 actually had."""
     empty = {"problems": [], "ok": True}
     return {"dry_run": False, "startup_problems": [], "tap_door": dict(empty), "windows": {"1": dict(empty)},
             "idle": dict(empty), "distill": dict(empty), "apply": dict(empty), "rollback": dict(empty),
-            "coding": dict(empty), "fired": dict(empty), "same_process": dict(empty), "final_health": dict(empty)}
+            "coding": dict(empty), "fired": dict(empty), "same_process": dict(empty),
+            "confirm_before_meta": dict(empty), "confirm_after_meta": dict(empty), "final_health": dict(empty),
+            "stage_stop": dict(empty)}
 
 
 class Windows(unittest.TestCase):
@@ -263,6 +272,9 @@ class Verdict(unittest.TestCase):
                          ("coding", "the coding set went down"),
                          ("fired", "the difference never fired"),
                          ("same_process", "the engine changed under us"),
+                         ("confirm_before_meta", "a confirm ask before the swap never came back"),
+                         ("confirm_after_meta", "a confirm ask after the swap never came back"),
+                         ("stage_stop", "the stage this run booted is still holding the GPU"),
                          ("final_health", "the server is not answering at the end")):
             doc = self.clean()
             doc[key] = {"problems": [why], "ok": False}
@@ -309,6 +321,478 @@ class LeavingNoWeightBehind(unittest.TestCase):
         self.assertEqual(len(gone["removed"]), len(made))
         self.assertEqual(oi.sweep(os.path.join(root, "no-such-dir"), tap)["removed"], [],
                          "a sweep of nothing is not an error")
+
+
+
+# ----------------------------------------------------------------------------- the live path, on fake answers
+#
+# The desk run of 2026-12-29 died at `forward, grade_before = pilot.ask_grade(...)`: the grader answers a 12-key
+# document and the runner unpacked it as a pair.  Nothing in this file could see it, because every earlier test
+# either walked one helper or drove `--dry-run`, and the dry run never calls the grader at all.  So the cycle is now
+# run through main() itself, with only the outside world faked - and every fake answers in the shape the real thing
+# answers in (tools/l8b2_pilot.py, tools/l8_teacher.py, sfnx.cpp's L2FOLD / L8TAP lines through server.py's
+# _l2_parse), which is what the next two classes lock down.
+
+GRADE_KEYS = {"tag", "collect_rc", "grade_rc", "responses", "grade", "pass_at_1", "passed", "broken", "answered",
+              "ok_ids", "sha_responses", "tail"}
+
+# what tools/l8_teacher.py:291-298 really hands back for one answered question
+ASK_KEYS = {"content", "reasoning_content", "finish_reason", "reasoning_effort", "prompt_tokens",
+            "completion_tokens", "reasoning_tokens", "elapsed_s"}
+
+
+class FakeProc:
+    """Stand in for Popen: a pid that is really alive, so the no-restart proof can be checked against it."""
+
+    def __init__(self, pid):
+        self.pid = int(pid)
+
+    def poll(self):
+        return None
+
+
+def _three_paths(root):
+    """The three files main() insists on seeing, and nothing else."""
+    coding = os.path.join(root, "coding.jsonl")
+    with open(coding, "w", encoding="utf-8") as fh:
+        for one in ({"id": "a", "prompt": "reverse a list"}, {"id": "b", "prompt": "sum a range"}):
+            fh.write(json.dumps(one, ensure_ascii=False, sort_keys=True) + "\n")
+    general = os.path.join(root, "general.jsonl")
+    with open(general, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": "g1", "prompt": "name three primes"}, ensure_ascii=False) + "\n")
+    mother = os.path.join(root, "mother-00001-of-00002.gguf")
+    with open(mother, "wb") as fh:
+        fh.write(b"GGUF")
+    return coding, general, mother
+
+
+@contextmanager
+def seams(pairs):
+    """Swap module attributes for the duration of a call, and put them back whatever happens."""
+    saved = []
+    try:
+        for owner, name, value in pairs:
+            saved.append((owner, name, getattr(owner, name)))
+            setattr(owner, name, value)
+        yield
+    finally:
+        for owner, name, value in saved:
+            setattr(owner, name, value)
+
+
+def tap_status(tap_dir, gen=0, rows=1110):
+    """`L8TAP ok=1 action=status armed=1 ... out=.. seat_0=.. file_k=..` as _l2_parse answers it (server.py:1764).
+
+    Numbers come back as numbers, `ok` as a bool, and everything else as a string - `armed` is NOT one of the five
+    keys turned into a bool, so a fake that sends `True` is not testing the same door."""
+    return {"ok": True, "action": "status", "armed": 1, "broken": 0, "gen": int(gen), "cap": 2048,
+            "records": int(rows), "tier_records": 0, "seats": 1, "files": 2, "out": tap_dir,
+            "seat_0": "24:370:%d:%d" % (int(rows) // 2, 2048 - int(rows) // 2),
+            "file_0": os.path.join(tap_dir, "l8tap-dim2560-card0.bin")}
+
+
+def tap_rotate(tap_dir, gen, closed):
+    """One hand-over: the closed window's rows and leaves, then the next window's name (sfnx.cpp:1553-1566)."""
+    named = ("" if int(gen) <= 0 else "-g%d" % int(gen))
+    out = {"ok": True, "action": "rotate", "closed": int(closed), "armed": 1, "broken": 0, "gen": int(gen),
+           "cap": 2048, "records": int(closed), "tier_records": 0, "seats": 1, "files": 2, "out": tap_dir,
+           "seat_0": "24:370:%d:%d" % (int(closed) // 2, 2048 - int(closed) // 2),
+           "file_0": os.path.join(tap_dir, "l8tap-dim2560%s-card0.bin" % named),
+           "file_1": os.path.join(tap_dir, "l8tap-dim2560%s-card1.bin" % named),
+           "next_gen": int(gen) + 1,
+           "next_file_0": os.path.join(tap_dir, "l8tap-dim2560-g%d-card0.bin" % (int(gen) + 1))}
+    return out
+
+
+def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1):
+    """`L2FOLD ok=1 action=status armed=.. gen=.. rows=.. noted=.. fired=.. fired_rows=..` (sfnx.cpp:225-243)."""
+    doc = {"ok": True, "action": "status", "armed": int(armed), "off": 0 if int(armed) else 1, "gen": int(gen),
+           "rows": int(rows), "noted": int(rows), "seats": int(rows), "nonzero": int(rows), "zero": 0,
+           "bases": int(rows), "masks": 0, "fired": int(fired), "fired_rows": int(fired_rows)}
+    if took_ms is not None:
+        doc["took_ms"] = int(took_ms)
+    return doc
+
+
+class World:
+    """One live cycle's outside world: a server on 8002, a solver, an ask, and a stage to hand back."""
+
+    def __init__(self, root, solver_doc=None, tap_first_closed=6):
+        self.root = root
+        self.tap_dir = os.path.join(root, "tap")
+        self.state = {"applied": False, "fold_gen": 0, "fired": 0, "asked_after": 0, "solver_doc": solver_doc,
+                      "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [], "solver_argv": [], "stops": []}
+        self.tap_first_closed = int(tap_first_closed)
+
+    # -- the two doors, answered the way server.py answers them
+    def http_json(self, url, body=None, timeout=8.0):
+        path = "/v1/l8/tap" if "/v1/l8/tap" in str(url) else "/v1/l2/fold"
+        act = str((body or {}).get("action") or "status")
+        if path == "/v1/l8/tap":
+            if act == "status":
+                self.state["statuses"] += 1
+                return 200, tap_status(self.tap_dir, gen=0, rows=self.state["fired"]), 1
+            self.state["rotates"] += 1
+            gen = self.state["rotates"] - 1
+            closed = self.tap_first_closed if gen == 0 else (1110 if gen == 1 else 2090)
+            return 200, tap_rotate(self.tap_dir, gen, closed), 3
+        if act == "status":
+            return 200, fold_status(self.state["fold_gen"], rows=1 if self.state["applied"] else 0,
+                                    fired=self.state["fired"]), 1
+        back = not str((body or {}).get("ledger") or "")
+        self.state["applied"] = not back
+        self.state["fold_gen"] += 1
+        if not back and self.state["fired"] == 0:
+            self.state["fired"] = 45          # the tier only ever counts up (l2_pf.cu:1505)
+        return 200, fold_status(self.state["fold_gen"], rows=0 if back else 1, fired=self.state["fired"],
+                                fired_rows=0 if back else 180, took_ms=2), 2
+
+    # -- the grader: the 12-key document tools/l8b2_pilot.py:853-872 really returns
+    def ask_grade(self, port, set_path, out_dir, tag, max_tokens, reasoning):
+        resp = os.path.join(out_dir, "resp_%s.jsonl" % tag)
+        grade = os.path.join(out_dir, "grade_%s.json" % tag)
+        after = bool(self.state["applied"])
+        rows = [{"id": "a", "content": ("with the difference: reversed" if after else "reversed")},
+                {"id": "b", "content": "the whole sum"}]
+        pilot.write_jsonl(resp, rows)
+        with open(grade, "w", encoding="utf-8") as fh:
+            json.dump({"pass_at_1": 0.75 if after else 0.5, "passed": 2 if after else 1, "broken": 0,
+                       "answered": 2, "rows": [{"id": "a", "ok": True}, {"id": "b", "ok": after}]}, fh)
+        return {"tag": tag, "collect_rc": 0, "grade_rc": 0, "responses": resp, "grade": grade,
+                "pass_at_1": 0.75 if after else 0.5, "passed": 2 if after else 1, "broken": 0, "answered": 2,
+                "ok_ids": ["a"] if after else ["a"], "sha_responses": pilot.md5_of(resp), "tail": ["graded"]}
+
+    # -- the solver, and the interpreter it runs under
+    def solver_sh(self, argv, env=None, timeout=3600.0):
+        argv = [str(one) for one in argv]
+        self.state["solver_argv"].append(argv)
+        json_out = argv[argv.index("--json-out") + 1]
+        ledger = argv[argv.index("--delta-ledger") + 1]
+        doc = self.state["solver_doc"] or {
+            "stage": "8b-2.distill", "ok": True, "rank": 1,
+            "guards": {"device": "cuda", "uuid": b2.GPU_UUID, "free_mib": 2051, "fraction": b2.MEM_FRACTION},
+            "mother_ro": [], "tap": {"rows_before": 1110, "rows_target": 2090},
+            "distilled": {"before_mse": 0.00097896, "after_mse": 0.00074322, "oracle_mse": 0.0007,
+                          "removed_pct": 24.08, "seconds": 0.712, "peak_alloc_mib": 512.4,
+                          "peak_reserved_mib": 640.0, "card_used_delta_mib": 515.2},
+            "crystallized": {"encode_rc": 0, "bank": os.path.join(self.root, "l8b2-l24-e370-r1.bank128"),
+                             "idx": os.path.join(self.root, "l8b2-l24-e370-r1.idx"), "rows": 2, "crc_problems": [],
+                             "restoration_rel_l2": 2.42e-08},
+            "base": {"how": "l8_fork identity cut", "bank": os.path.join(self.root, "base", "id.bank128")}}
+        with open(json_out, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True)
+        with open(ledger, "w", encoding="utf-8") as fh:
+            fh.write("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/l8b2-l24-e370-r1.bank128 "
+                     "base=${ZB128_L8_OUT}/id.bank128 digest=0123456789abcdef\n")
+        return ["l8b2: ok"], 0
+
+    # -- the asks that read an answer move (tools/l8_teacher.py:250, and its record keys above)
+    def load_items(self, path):
+        return [{"id": "g1", "prompt": "name three primes"}]
+
+    def ask(self, base_url, item, model="", system="", temperature=0.0, max_tokens=512, timeout_s=600.0,
+            reasoning_effort=""):
+        self.state["asked_after"] += 1
+        assert float(temperature) == 0.0, "the comparison is only readable greedy"
+        text = "seven primes, and the difference says eight" if self.state["applied"] else "seven primes"
+        return ({"content": text, "reasoning_content": "", "finish_reason": "stop",
+                 "reasoning_effort": str(reasoning_effort), "prompt_tokens": 9, "completion_tokens": 4,
+                 "reasoning_tokens": 0, "elapsed_s": 0.2}, "")
+
+    def pairs(self, coding, general, mother, boot=None):
+        out = [(pilot, "http_json", self.http_json), (pilot, "ask_grade", self.ask_grade),
+               (pilot, "sh", self.solver_sh),
+               (pilot, "resolve_solver_python", lambda explicit="": {"path": "/usr/bin/python3", "torch": "fake",
+                                                                     "explicit": False, "tried": [], "problems": []}),
+               (pilot, "health", lambda port: 200),
+               (b2, "free_vram_mib", lambda uuid=b2.GPU_UUID: 2051),
+               (lt, "load_items", self.load_items), (lt, "ask", self.ask)]
+        if boot is not None:
+            out += [(pilot, "boot", boot), (pilot, "wait_health", lambda port, want, wait_s, step=3: (200, 7)),
+                    (pilot, "stop", self.stop)]
+        return out
+
+    def stop(self, proc, port=0, run_jsons=()):
+        self.state["stop_calls"] += 1
+        self.state["stops"].append({"port": port, "run_jsons": tuple(run_jsons),
+                                    "how": "stopped", "launcher_pid": int(getattr(proc, "pid", 0) or 0),
+                                    "killed_pids": [], "port_still_open": False, "waited_s": 4})
+        return dict(self.state["stops"][-1])
+
+
+class AnswersMatchTheRealOnes(unittest.TestCase):
+    """A fake that answers something else is not a test, it is a second bug waiting to happen."""
+
+    def test_the_graders_document_is_the_one_l8b2_pilot_answers(self):
+        root = _tmp("l8b2o-keys-")
+        real_sh = pilot.sh
+
+        def fake_sh(argv, env=None, timeout=3600.0):
+            argv = [str(one) for one in argv]
+            if "collect" in argv:
+                pilot.write_jsonl(argv[argv.index("--out") + 1], [{"id": "a", "content": "reversed"}])
+            else:
+                with open(argv[argv.index("--json-out") + 1], "w", encoding="utf-8") as fh:
+                    json.dump({"pass_at_1": 1.0, "passed": 1, "broken": 0, "answered": 1,
+                               "rows": [{"id": "a", "ok": True}]}, fh)
+            return ["graded"], 0
+        try:
+            pilot.sh = fake_sh
+            doc = pilot.ask_grade(8002, os.path.join(root, "set.jsonl"), root, "before", 64, "none")
+        finally:
+            pilot.sh = real_sh
+        self.assertEqual(set(doc), GRADE_KEYS, "the key set this file fakes is not the grader's")
+        world = World(root)
+        one = world.ask_grade(8002, os.path.join(root, "set.jsonl"), root, "before", 64, "none")
+        self.assertEqual(set(one), set(doc), "the fake and the real grader answer different keys")
+
+    def test_one_ask_carries_the_columns_a_record_really_has(self):
+        import inspect
+        source = inspect.getsource(lt.ask)
+        for key in ASK_KEYS:
+            self.assertIn('"%s"' % key, source, "tools/l8_teacher.py no longer answers %s" % key)
+
+    def test_the_solver_answers_in_its_own_books_not_at_the_top(self):
+        # l8b2_distill.py:872 writes distilled, :1011 writes crystallized and :967/:984 write base; a flat read of
+        # the top level found none of them, so an ok run reported no before_mse, no encode_rc and no bank at all
+        import inspect
+        source = inspect.getsource(b2)
+        for book in ('report["distilled"]', 'report["crystallized"]', 'report["base"]'):
+            self.assertIn(book, source, "the solver no longer writes %s, and the reader has to follow it" % book)
+        for key in ("before_mse", "after_mse", "removed_pct", "peak_alloc_mib", "card_used_delta_mib"):
+            self.assertIn('"%s"' % key, source)
+            self.assertNotIn('report["%s"]' % key, source,
+                             "%s moved to the top level: the reader would read None and call it evidence" % key)
+
+
+class OneProcessStartToFinish(unittest.TestCase):
+    """The whole cycle, one process, no restart - and the answers it is judged on."""
+
+    def run_cycle(self, solver_doc=None, boot=False, tap_first_closed=6):
+        root = _tmp("l8b2o-live-")
+        coding, general, mother = _three_paths(root)
+        run_dir = os.path.join(root, "run")
+        world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed)
+        argv = ["--seat", "24:370", "--allow-self-hint", "--rows", "256", "--coding-set", coding,
+                "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
+        argv += ["--boot"] if boot else ["--engine-pid", str(os.getpid())]
+        booted = {}
+
+        def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
+            booted["fold_src"] = fold_src
+            booted["spec"] = spec
+            booted["run_json"] = run_json
+            booted["tap_dir"] = tap_dir
+            return FakeProc(os.getpid()), {"FNX_TAP_SPEC": spec, "FNX_PF_DELTA_FOLD": "1"}, ""
+
+        captured = []
+        stream = _Capture()
+        old_stdout = sys.stdout
+        try:
+            sys.stdout = stream
+            with seams(world.pairs(coding, general, mother, boot=fake_boot if boot else None)):
+                rc = oi.main(argv)
+        finally:
+            sys.stdout = old_stdout
+        captured.append(stream.text())
+        doc = json.loads(captured[-1])
+        return rc, doc, world, run_dir, booted
+
+    def test_a_clean_cycle_names_every_piece_of_itself(self):
+        rc, doc, world, run_dir, _booted = self.run_cycle()
+        self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
+        self.assertTrue(doc["ok"], doc.get("problems"))
+        self.assertEqual(doc["problems"], [])
+        self.assertEqual(world.state["rotates"], 3,
+                         "the boot's own window, then the forward pass, then the hinted pass - and no empty "
+                         "hand-over invented after them")
+        self.assertEqual(sorted(doc["windows"]), ["0", "1", "2"])
+        for gen in ("1", "2"):
+            self.assertEqual(doc["windows"][gen]["problems"], [])
+        self.assertEqual(doc["tap_door"]["problems"], [])
+        self.assertEqual(doc["idle"]["problems"], [], "the idle window has to name the server, the door and the card")
+        self.assertEqual(doc["idle"]["free_mib"], 2051)
+
+        # the solver's own numbers, read out of its books
+        seat = doc["distill"]["seats"][0]
+        for key in ("mse_before", "mse_after", "removed_pct", "elapsed_s", "peak_alloc_mib", "peak_vram_mib",
+                    "encode_rc", "crc_problems", "restoration_rel_l2", "delta_bank", "base_bank"):
+            self.assertIn(key, seat, "the solver said ok and left no %s behind" % key)
+        self.assertEqual(seat["encode_rc"], 0)
+        self.assertEqual(seat["crc_problems"], [])
+        self.assertGreater(seat["mse_before"], seat["mse_after"])
+
+        # the tap leaves the solver was handed are the closed windows, never the one still open
+        argv = " ".join(seat["argv"])
+        self.assertIn(os.path.join("l8tap-dim*-g1-card*.bin"), argv, "the solver was not handed the forward window")
+        self.assertIn("l8tap-dim*-g2-card*.bin", argv, "the solver was not handed the hinted window")
+        for flag in ("--make-base", "--keep-work", "--delta-ledger", "--rows 256"):
+            self.assertIn(flag, argv)
+
+        # the swap, the proof, and the way back
+        self.assertEqual(doc["apply"]["problems"], [])
+        self.assertEqual(doc["apply"]["took_ms"], 2, "a hot swap measured in milliseconds is the point of the step")
+        self.assertEqual(doc["fired"]["delta"], 45, "a ledger registered is not a difference added")
+        self.assertGreaterEqual(doc["changed"]["changed"], 1, "nothing moved, so nothing was proven")
+        self.assertEqual(doc["changed"]["problems"], [])
+        self.assertEqual(doc["coding"]["problems"], [])
+        self.assertEqual(doc["same_process"]["problems"], [])
+        self.assertEqual(doc["same_process"]["restarts"], 0)
+        self.assertEqual(doc["rollback"]["gen"], 2, "the way back is another reload, not a reboot")
+        self.assertTrue(doc["rollback"]["restored"], "the confirm answers came back different after the rollback")
+        self.assertEqual(doc["final_health"]["health"], 200)
+        self.assertEqual(doc["reload_gen_final"], 2)
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "fold_source_online.txt")),
+                        "the reload was asked out of a ledger this run wrote")
+
+    def test_the_window_the_boot_threw_away_may_be_empty(self):
+        # --boot started the server a minute ago: window 0 has whatever it answered, and 0 is not a failure there
+        rc, doc, _world, _run, _booted = self.run_cycle(tap_first_closed=0)
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["windows"]["0"]["problems"], [])
+        self.assertEqual(doc["windows"]["1"]["problems"], [])
+        self.assertIn("handed over nothing", doc["windows"]["0"].get("note", ""))
+
+    def test_a_solver_that_says_ok_false_is_not_an_ok_run(self):
+        broken = {"stage": "8b-2.distill", "ok": False, "guards": {}, "mother_ro": [],
+                  "distilled": {"before_mse": 1.0, "after_mse": 1.0, "removed_pct": 0.0, "seconds": 0.1,
+                                "peak_alloc_mib": 1.0},
+                  "crystallized": {"encode_rc": 0, "crc_problems": [], "restoration_rel_l2": 0.0,
+                                   "bank": "/no/bank"},
+                  "base": {"bank": "/no/base"}}
+        rc, doc, _world, _run, _booted = self.run_cycle(solver_doc=broken)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(doc["ok"])
+        self.assertTrue(any("ok=false" in one for one in doc["distill"]["problems"]),
+                        "a solver that answers ok=false and rc=0 has to be refused by name")
+
+    def test_a_boot_arms_the_fold_door_and_names_its_own_empty_ledger(self):
+        rc, doc, _world, run_dir, booted = self.run_cycle(boot=True)
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertTrue(booted.get("fold_src"),
+                        "a boot with no fold_src leaves FNX_PF_DELTA_FOLD off, and every L2FOLD ask is a 400")
+        self.assertTrue(os.path.exists(booted["fold_src"]))
+        self.assertEqual(os.path.getsize(booted["fold_src"]), len(
+            "# 8b-3: the boot of this run notes no difference; a reload with no ledger means this file.\n"))
+        self.assertEqual(doc["booted"]["fold_ledger"], booted["fold_src"])
+        self.assertEqual(doc["idle"]["fold_armed"], 1)
+        self.assertEqual(sorted(doc["booted"]["env"]), ["FNX_PF_DELTA_FOLD", "FNX_TAP_SPEC"])
+
+    def test_a_crash_still_hands_the_booted_stage_back(self):
+        """The unpack that started this: the run raised, and its 8002 kept holding the GPU."""
+        root = _tmp("l8b2o-crash-")
+        coding, general, mother = _three_paths(root)
+        run_dir = os.path.join(root, "run")
+        world = World(root)
+        calls = []
+
+        def exploding_ask_grade(port, set_path, out_dir, tag, max_tokens, reasoning):
+            raise ValueError("too many values to unpack (expected 2, got 12)")
+
+        def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
+            calls.append(fold_src)
+            return FakeProc(os.getpid()), {}, ""
+
+        pairs = world.pairs(coding, general, mother, boot=fake_boot)
+        pairs.append((pilot, "ask_grade", exploding_ask_grade))
+        stream = _Capture()
+        old_stdout = sys.stdout
+        try:
+            sys.stdout = stream
+            with seams(pairs):
+                rc = oi.main(["--seat", "24:370", "--allow-self-hint", "--rows", "256", "--coding-set", coding,
+                              "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir, "--boot"])
+        finally:
+            sys.stdout = old_stdout
+        doc = json.loads(stream.text())
+        self.assertNotEqual(rc, 0, "a cycle that raised must not exit 0")
+        self.assertFalse(doc["ok"])
+        self.assertTrue(str(doc.get("aborted", "")).startswith("ValueError"), doc.get("aborted"))
+        self.assertIn("too many values to unpack", doc.get("traceback", ""))
+        self.assertTrue(any("raised" in one for one in doc["problems"]), doc["problems"])
+        self.assertEqual(world.state["stop_calls"], 1, "the stage this run started has to be stopped exactly once")
+        self.assertEqual(doc["stage_stop"]["how"], "stopped")
+        self.assertEqual(doc["stage_stop"]["problems"], [])
+        self.assertTrue(calls and calls[0], "even a crash should have booted with the fold door open")
+
+
+class DoorsAnswerWithTheirOwnWords(unittest.TestCase):
+    """A refusal is the diagnosis: the status code and the engine's sentence both have to survive into the JSON."""
+
+    def test_a_front_end_400_keeps_the_sentence_it_answered(self):
+        real = pilot.http_json
+        try:
+            pilot.http_json = lambda url, body=None, timeout=8.0: (
+                400, {"error": {"type": "invalid_request_error", "message": 'action: "status" or "reload"'}}, 4)
+            got = oi.answer_at("http://127.0.0.1:8002", "/v1/l2/fold", {"action": "status"})
+        finally:
+            pilot.http_json = real
+        self.assertEqual(got["http"], 400, "a 400 rounded down to 0 cannot be told from a server that never answered")
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["why"], 'action: "status" or "reload"')
+        self.assertTrue(any("400" in one and "status" in one for one in got["problems"]), got["problems"])
+
+    def test_a_refused_reload_keeps_the_engine_s_reason_and_its_columns(self):
+        real = pilot.http_json
+        try:
+            pilot.http_json = lambda url, body=None, timeout=8.0: (
+                503, dict(fold_status(1, 1, 0), ok=False, why="the tier would not hand its fold registry back"), 3)
+            got = oi.answer_at("http://127.0.0.1:8002", "/v1/l2/fold", {"action": "reload", "ledger": "/a/b.txt"})
+        finally:
+            pilot.http_json = real
+        self.assertEqual(got["http"], 503)
+        self.assertEqual(got["why"], "the tier would not hand its fold registry back")
+        self.assertEqual(got["gen"], 1, "a 503 from the engine still carries every column it printed")
+        self.assertTrue(any("registry" in one for one in got["problems"]))
+
+    def test_a_stage_left_on_the_port_is_a_problem_not_a_shrug(self):
+        real = pilot.stop
+        try:
+            pilot.stop = lambda proc, port=0, run_jsons=(): {"how": "killed", "launcher_pid": 4242,
+                                                             "killed_pids": [4242], "port_still_open": True,
+                                                             "waited_s": 120}
+            stuck = oi.stop_ours(FakeProc(4242), 8002, "/tmp/run_online.json")
+        finally:
+            pilot.stop = real
+        self.assertEqual(len(stuck["problems"]), 1, stuck["problems"])
+        self.assertIn("still LISTEN", stuck["problems"][0])
+        self.assertIn("8002", stuck["problems"][0])
+
+    def test_a_stage_that_closed_is_not_reported_as_a_problem(self):
+        real = pilot.stop
+        try:
+            pilot.stop = lambda proc, port=0, run_jsons=(): {"how": "stopped", "launcher_pid": 4242,
+                                                             "killed_pids": [], "port_still_open": False,
+                                                             "waited_s": 4}
+            clean = oi.stop_ours(FakeProc(4242), 8002, "/tmp/run_online.json")
+        finally:
+            pilot.stop = real
+        self.assertEqual(clean["problems"], [])
+
+    def test_a_fold_door_that_answers_with_armed_zero_is_no_fold(self):
+        quiet = oi.idle_proof(200, fold_status(0, 0, 0, armed=0), 9_000)
+        self.assertTrue(any("armed=0" in one for one in quiet["problems"]),
+                        "engine.cu:2362 refuses every reload with armed=0; saying so here is cheaper")
+        open_door = oi.idle_proof(200, fold_status(0, 0, 0, armed=1), 9_000)
+        self.assertEqual(open_door["problems"], [])
+        self.assertEqual(open_door["fold_armed"], 1)
+
+
+class _Capture:
+    """Stand in for stdout so main()'s printed document can be read back as JSON."""
+
+    def __init__(self):
+        self._lines = []
+
+    def write(self, text):
+        self._lines.append(str(text))
+        return len(str(text))
+
+    def flush(self):
+        pass
+
+    def text(self):
+        return "".join(self._lines)
 
 
 if __name__ == "__main__":

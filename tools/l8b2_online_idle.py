@@ -36,6 +36,7 @@ import json
 import os
 import sys
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -86,6 +87,47 @@ def tap_ask(action):
     return {"action": str(action)}
 
 
+def stop_ours(proc, port, run_json):
+    """Hand back a stage this cycle started - always, and written down.
+
+    `--boot` means this run owns the process, so owning it ends when the run does.  The desk run of 2026-12-29 died
+    in a tuple unpack and left its own 8002 holding the GPU, because the stop lived at the end of a straight-line
+    main() that the exception jumped over."""
+    out = pilot.stop(proc, int(port), (run_json,) if run_json else ())
+    out["problems"] = []
+    if out.get("port_still_open"):
+        out["problems"].append("port %s is still LISTEN %s s after the stop: the stage this run started is holding "
+                               "the GPU (launcher pid %s)" % (port, out.get("waited_s"), out.get("launcher_pid")))
+    log("stage %s: %s (port still open=%s, waited %s s)" % (out.get("launcher_pid"), out.get("how"),
+                                                             out.get("port_still_open"), out.get("waited_s")))
+    return out
+
+
+def answer_at(base_url, path, body, timeout=45.0):
+    """One POST to this server's own door, kept as an answer and never as an exception.
+
+    A refusal is the diagnosis, and the desk learned that twice: `pilot.http_json` returns the status the server sent
+    and the body with it (l8b2_pilot.py:147-181), but a front-end 400 carries only {"error": {"message": ...}} and no
+    `why` at all (terminal/serve/server.py:10519), while a refused reload carries the engine's own `why` beside
+    every column (server.py:10522-10526).  Reading only `why` is what turned a 400 into "answered 400: " with nothing
+    after the colon."""
+    code, answer, ms = pilot.http_json("%s%s" % (str(base_url).rstrip("/"), path), body, timeout=timeout)
+    got = {"http": code, "took_ms": ms}
+    if isinstance(answer, dict):
+        got.update({k: v for k, v in answer.items() if k != "error"})
+        why = str(answer.get("why") or "")
+        if not why:
+            err = answer.get("error")
+            why = str((err or {}).get("message") if isinstance(err, dict) else (err or ""))
+    else:
+        got["answer_text"] = str(answer)[:900]
+        why = str(answer)[:300]
+    got["why"] = why[:400]
+    got["ok"] = bool(got.get("ok"))
+    got["problems"] = [] if got["ok"] else ["POST %s answered %s: %s" % (path, code, got["why"] or "nothing said")]
+    return got
+
+
 def window_glob(out_dir, gen):
     """One window's leaves, named the way the writer names them (src/l8_tap_rules.hpp:file_of_window).
 
@@ -129,11 +171,21 @@ def idle_proof(health_code, fold_reply, free_mib, floor=b2.VRAM_FLOOR_MIB):
     keeps a full card from being a torch allocation crash three minutes later."""
     answered = fold_reply if isinstance(fold_reply, dict) else {}
     out = {"health": int(health_code), "server_up": int(health_code) == 200,
-           "fold_door_ok": bool(answered.get("ok")), "free_mib": free_mib, "floor_mib": int(floor), "problems": []}
+           "fold_door_ok": bool(answered.get("ok")), "fold_armed": answered.get("armed"),
+           "free_mib": free_mib, "floor_mib": int(floor), "problems": []}
     if not out["server_up"]:
         out["problems"].append("the inference server answered /health %s, and this cycle may not stop it" % health_code)
     if not out["fold_door_ok"]:
         out["problems"].append("POST /v1/l2/fold {action:status} did not answer ok, so no quiet boundary was proven")
+    # `armed` is the tier's own word (sfnx.cpp:229 `l2_num("armed", fold_armed())`, which is l2_pf.cu:2960's
+    # s.fold_on), and it arrives as the number 1/0 - _l2_parse only turns ok / met / enabled / l2_pf_active /
+    # pf_bypassed into booleans.  A process that booted without FNX_PF_DELTA_SWAP answers status ok=1 armed=0, and
+    # then every reload is refused by engine.cu:2362 ("the tier is not folding"): a registry to swap, no tier to add
+    # onto.  Asking it now is the difference between naming that here and losing the cycle to a fired counter.
+    if "armed" in answered and not int(answered.get("armed") or 0):
+        out["problems"].append("the fold door answers but armed=0: this process never wired a fold "
+                               "(FNX_PF_DELTA_FOLD needs FNX_PF_DELTA_SWAP beside it), so a reload has nothing to "
+                               "add an answer onto")
     if free_mib is None:
         out["problems"].append("nvidia-smi --id=%s did not answer for free memory, so the solver's floor cannot be "
                                "checked at all" % b2.GPU_UUID)
@@ -264,15 +316,28 @@ def judge(doc):
     else:
         for key in ("startup_problems", ):
             problems.extend(doc.get(key) or [])
-        for key in ("idle", "distill", "apply", "rollback", "coding", "fired", "same_process", "confirm_before",
-                    "confirm_after", "final_health"):
+        # every key here is one main() really writes.  `apply` and `rollback` used to be spelled here while the run
+        # kept `apply_step` / `rollback` in locals, so a refused reload and a failed way back were problems nobody
+        # collected; the two confirm asks keep theirs in *_meta, because ask_texts answers (texts, meta).
+        for key in ("idle", "distill", "apply", "rollback", "coding", "fired", "same_process", "confirm_before_meta",
+                    "confirm_after_meta", "final_health", "stage_stop"):
             problems.extend((doc.get(key) or {}).get("problems") or [])
+        if doc.get("aborted"):
+            problems.append("the cycle raised %s" % doc["aborted"])
         if doc.get("tap_door"):
             problems.extend((doc.get("tap_door") or {}).get("problems") or [])
         for window in (doc.get("windows") or {}).values():
             problems.extend(window.get("problems") or [])
-    doc["problems"] = problems
-    doc["ok"] = not problems
+    # a fact can be seen twice on purpose - the difference never firing belongs to the apply step and to `fired` -
+    # and a reader counting lines should not read one failure as two
+    seen, ordered = set(), []
+    for one in problems:
+        if str(one) in seen:
+            continue
+        seen.add(str(one))
+        ordered.append(one)
+    doc["problems"] = ordered
+    doc["ok"] = not ordered
     return doc
 
 
@@ -370,6 +435,8 @@ def main(argv=None):
             % (b2.GPU_UUID, b2.VRAM_FLOOR_MIB),
             "solver per seat: %s --tap <%s> --tap-target <%s> --make-base --rows %s"
             % (solver.get("path") or "?", window_glob(tap_dir, 1), window_glob(tap_dir, 2), args.rows),
+            "with --boot: FNX_PF_DELTA_FOLD=1 and FNX_PF_DELTA_SWAP=1 come up over an empty ledger "
+            "(%s/fold_source_boot.txt), so the door is open at the first ask and fired starts at 0" % args.out_dir,
             "POST %s/v1/l2/fold {action:reload, ledger:%s/fold_source_online.txt}   hot swap, took_ms"
             % (base, args.out_dir),
             "the confirm set + the coding set again   fired / fired_rows must have grown, answers must move",
@@ -390,203 +457,252 @@ def main(argv=None):
     # ------------------------------------------------------------------ one process, start to finish
     os.makedirs(args.out_dir, exist_ok=True)      # a live run writes its answers, taps and banks here; a dry run
     startup, proc = [], None                      # never creates it (the plan is answered from the drive as it is)
-    if args.boot:
-        if args.install_stage:
-            built = os.path.join(pilot.REPO, "build_sm75", "src", "split", "strata-split-2")
-            lines, rc = pilot.sh(["install", "-m", "755", built, pilot.STAGE_BIN], timeout=600)
-            if rc != 0:
-                startup.append("the Gate B stage would not install rc=%s: %s" % (rc, " / ".join(lines[-2:])))
-        # the fold is armed from the boot - FNX_PF_DELTA_FOLD with FNX_PF_DELTA_SWAP (l2_pf.cu:841-846) - with no
-        # ledger yet, which is what makes a reload possible without a restart: with no row noted the boot answers
-        # exactly as an unwired run does, and `fired` starts at 0 where a reader can see it.
-        run_json = os.path.join(args.out_dir, "run_online.json")
-        proc, env, problem = pilot.boot(port, args.conf, run_json, os.path.join(args.out_dir, "engine_online.log"),
-                                        tap_dir, args.catalog, spec, args.tap_cap, out_dir=args.out_dir, fold_src="")
-        if problem:
-            startup.append(problem)
-        code, waited = pilot.wait_health(port, True, args.boot_wait, step=5)
-        doc["booted"] = {"port": port, "health": code, "waited_s": int(waited),
-                         "pid": int(proc.pid) if proc else 0,
-                         "env": sorted(k for k in (env or {}) if k.startswith(("FNX_", "L8B2_", "ZB128_", "STRATA_")))}
-        if code != 200:
-            startup.append("the stage this cycle started answers /health %s after %s s" % (code, int(waited)))
-    elif pilot.health(port) != 200:
-        startup.append("nothing answers /health on %s: this cycle speaks to a live server and does not start one "
-                       "without --boot" % base)
-    engine_pid = int(args.engine_pid or 0) or int((doc.get("booted") or {}).get("pid") or 0)
+    run_json, engine_pid = "", int(args.engine_pid or 0)
+    apply_step = {"problems": [], "skipped": True}
+    aborted = ""
+    try:                                                # << 8b-3 hands the stage back either way
+        if args.boot:
+            if args.install_stage:
+                built = os.path.join(pilot.REPO, "build_sm75", "src", "split", "strata-split-2")
+                lines, rc = pilot.sh(["install", "-m", "755", built, pilot.STAGE_BIN], timeout=600)
+                if rc != 0:
+                    startup.append("the Gate B stage would not install rc=%s: %s" % (rc, " / ".join(lines[-2:])))
+            # The fold has to be armed *by the boot*, because its master switch is read once for the life of the
+            # process (delta_fold.hpp:50-53 reads FNX_PF_DELTA_FOLD, and l2_pf.cu:850-856 turns the tier's half off
+            # again unless FNX_PF_DELTA_SWAP stands beside it).  pilot.boot_env sets those two knobs only next to a
+            # fold_src, so this run hands the boot a ledger of its own - an empty one, written here.  With no row
+            # noted the pass answers exactly as an unwired run does and `fired` starts at 0 where a reader can see
+            # it; what the leaf buys is the door.  Without it `fnx::deltafold::on()` is false, and every L2FOLD ask
+            # comes back as a front-end 400 (sfnx.cpp:1511 says it folds nothing, server.py:10519 answers it) - which is the answer
+            # idle_proof refuses.  Empty is also the way back: a reload with no ledger re-reads this same leaf
+            # (engine.cu:2387), so the rollback restores the mother rather than the delta.
+            run_json = os.path.join(args.out_dir, "run_online.json")
+            boot_ledger = os.path.join(args.out_dir, "fold_source_boot.txt")
+            with open(boot_ledger, "w", encoding="utf-8") as leaf:      # "w": this run's boot, never the last one's
+                leaf.write("# 8b-3: the boot of this run notes no difference; a reload with no ledger means this file.\n")
+            proc, env, problem = pilot.boot(port, args.conf, run_json, os.path.join(args.out_dir, "engine_online.log"),
+                                            tap_dir, args.catalog, spec, args.tap_cap, out_dir=args.out_dir,
+                                            fold_src=boot_ledger)
+            if problem:
+                startup.append(problem)
+            code, waited = pilot.wait_health(port, True, args.boot_wait, step=5)
+            doc["booted"] = {"port": port, "health": code, "waited_s": int(waited),
+                             "fold_ledger": boot_ledger,
+                             "pid": int(proc.pid) if proc else 0,
+                             "env": sorted(k for k in (env or {}) if k.startswith(("FNX_", "L8B2_", "ZB128_", "STRATA_")))}
+            if code != 200:
+                startup.append("the stage this cycle started answers /health %s after %s s" % (code, int(waited)))
+        elif pilot.health(port) != 200:
+            startup.append("nothing answers /health on %s: this cycle speaks to a live server and does not start one "
+                           "without --boot" % base)
+        engine_pid = int(args.engine_pid or 0) or int((doc.get("booted") or {}).get("pid") or 0)
 
-    def door(path, body, timeout=45.0):
-        code, answer, ms = pilot.http_json("%s%s" % (base, path), body, timeout=timeout)
-        got = {"http": code, "took_ms": ms}
-        if isinstance(answer, dict):
-            got.update({k: v for k, v in answer.items() if k != "error"})
-            ok, why = bool(answer.get("ok")), (answer.get("why") or "")
-        else:
-            got["answer_text"] = str(answer)[:900]
-            ok, why = False, str(answer)[:300]
-        got["ok"] = ok
-        got["problems"] = [] if ok else ["POST %s answered %s: %s" % (path, code, why)]
-        return got
+        def door(path, body, timeout=45.0):
+            return answer_at(base, path, body, timeout=timeout)
 
-    if not startup:
-        tap_open = door("/v1/l8/tap", tap_ask("status"))
-        doc["tap_door"] = tap_open
-        if tap_open["problems"]:
-            startup.extend(tap_open["problems"])
-        elif not tap_open.get("armed"):
-            startup.append("the tap answers armed=0: this server booted without FNX_TAP_SPEC=%s, so it records "
-                           "nothing and has no window to hand over" % spec)
-        else:
-            tap_dir = str(tap_open.get("out") or tap_dir)      # the writer's own directory, whatever booted it
-            doc["tap_dir"] = tap_dir
+        if not startup:
+            tap_open = door("/v1/l8/tap", tap_ask("status"))
+            doc["tap_door"] = tap_open
+            if tap_open["problems"]:
+                startup.extend(tap_open["problems"])
+            elif not tap_open.get("armed"):
+                startup.append("the tap answers armed=0: this server booted without FNX_TAP_SPEC=%s, so it records "
+                               "nothing and has no window to hand over" % spec)
+            else:
+                tap_dir = str(tap_open.get("out") or tap_dir)      # the writer's own directory, whatever booted it
+                doc["tap_dir"] = tap_dir
 
-    def close_window(label):
-        got = door("/v1/l8/tap", tap_ask("rotate"))
-        got["label"] = label
-        got["closed_rows"] = got.get("closed")
-        got["leaves"] = window_leaves(got, "file_")
-        got["next_leaves"] = window_leaves(got, "next_file_")
-        got["seat_rows"] = seat_counts(got)
-        if got.get("gen") is not None:
-            got["problems"] = list(got["problems"]) + window_problems(got.get("closed_rows"), got.get("gen"), label)
-        doc["windows"][str(got.get("gen"))] = got
-        log("window %s (%s) closed with %s row(s): %s" % (got.get("gen"), label, got.get("closed_rows"),
-                                                          " ".join(os.path.basename(one) for one in got["leaves"])))
-        return got
+        def close_window(label, expect_rows=True):
+            got = door("/v1/l8/tap", tap_ask("rotate"))
+            got["label"] = label
+            got["closed_rows"] = got.get("closed")
+            got["leaves"] = window_leaves(got, "file_")
+            got["next_leaves"] = window_leaves(got, "next_file_")
+            got["seat_rows"] = seat_counts(got)
+            got["expected_rows"] = bool(expect_rows)
+            if got.get("gen") is not None and expect_rows:
+                got["problems"] = list(got["problems"]) + window_problems(got.get("closed_rows"), got.get("gen"), label)
+            elif got.get("gen") is not None and not int(got.get("closed_rows") or 0):
+                got["note"] = ("window %s handed over nothing, which is what it was asked to do"
+                               % got.get("gen"))
+            doc["windows"][str(got.get("gen"))] = got
+            log("window %s (%s) closed with %s row(s): %s" % (got.get("gen"), label, got.get("closed_rows"),
+                                                              " ".join(os.path.basename(one) for one in got["leaves"])))
+            return got
 
-    forward, grade_before, hinted_set_path = {}, {}, ""
-    if not startup:
-        close_window("the boot's own window")                  # whatever the server answered before this cycle
-        forward, grade_before = pilot.ask_grade(port, args.coding_set, args.out_dir, "before", args.max_tokens,
-                                                args.reasoning)
-        doc["pass_plain"] = forward
-        closed_a = close_window("the forward pass")
-        startup.extend(closed_a["problems"])
+        forward, hinted_set_path = {}, ""
+        if not startup:
+            # The boot's own window is thrown away on purpose: it holds whatever the server answered before this
+            # cycle began (or nothing at all, when --boot started it a minute ago), so an empty hand-over there is a
+            # fact and not a failure.  The two windows the solver is handed are the ones this cycle asks into.
+            close_window("the boot's own window", expect_rows=False)
+            forward = pilot.ask_grade(port, args.coding_set, args.out_dir, "before", args.max_tokens,
+                                      args.reasoning)
+            doc["pass_plain"] = forward
+            closed_a = close_window("the forward pass")
+            startup.extend(closed_a["problems"])
 
-    if not startup:
-        want = pilot.teacher_answers(args.teacher_cache) if args.teacher_cache else {}
-        if not want and args.self_hint:
-            answers = pilot.teacher_answers(forward.get("responses") or "")
-            want = {one: answers.get(one) for one in (grade_before.get("ok_ids") or []) if answers.get(one)}
-        if want:
-            hinted_set_path, carried = pilot.hinted_items(args.coding_set, want,
-                                                          os.path.join(args.out_dir, "set_hinted.jsonl"))
-            doc["hint"]["carried"] = int(carried)
-        else:
-            # no teacher and no self-hint: the second window is the same prompts, so the target is the mother's own
-            # answer again - a self-distillation, and the document says so instead of hiding it
-            hinted_set_path = args.coding_set
-            doc["hint"]["self_only"] = True
-        doc["hint"]["referenced"] = len(want)
-        doc["hint"]["set"] = os.path.basename(str(hinted_set_path))
-        doc["pass_hinted"] = pilot.ask_grade(port, hinted_set_path, args.out_dir, "hinted", args.max_tokens,
-                                             args.reasoning)
-        closed_b = close_window("the hinted pass")
-        startup.extend(closed_b["problems"])
-        close_window("after the hinted pass")                  # the window this cycle leaves open is empty
-        doc["idle"] = idle_proof(pilot.health(port), door("/v1/l2/fold", fold_ask("status")), b2.free_vram_mib())
-        startup.extend(doc["idle"]["problems"])
+        if not startup:
+            want = pilot.teacher_answers(args.teacher_cache) if args.teacher_cache else {}
+            if not want and args.self_hint:
+                answers = pilot.teacher_answers(forward.get("responses") or "")
+                want = {one: answers.get(one) for one in (forward.get("ok_ids") or []) if answers.get(one)}
+            if want:
+                hinted_set_path, carried = pilot.hinted_items(args.coding_set, want,
+                                                              os.path.join(args.out_dir, "set_hinted.jsonl"))
+                doc["hint"]["carried"] = int(carried)
+            else:
+                # no teacher and no self-hint: the second window is the same prompts, so the target is the mother's own
+                # answer again - a self-distillation, and the document says so instead of hiding it
+                hinted_set_path = args.coding_set
+                doc["hint"]["self_only"] = True
+            doc["hint"]["referenced"] = len(want)
+            doc["hint"]["set"] = os.path.basename(str(hinted_set_path))
+            doc["pass_hinted"] = pilot.ask_grade(port, hinted_set_path, args.out_dir, "hinted", args.max_tokens,
+                                                 args.reasoning)
+            closed_b = close_window("the hinted pass")
+            startup.extend(closed_b["problems"])
+            # rotate #3 above already opened a fresh window: a fourth hand-over would close a window nothing was
+            # ever asked into, spend an exchange at the engine's boundary, and then report its own emptiness as a
+            # problem (window_problems counts rows, and it cannot know the window was born empty).
+            doc["idle"] = idle_proof(pilot.health(port), door("/v1/l2/fold", fold_ask("status")), b2.free_vram_mib())
+            startup.extend(doc["idle"]["problems"])
 
-    distill = {"problems": [], "seats": [], "skipped": bool(startup)}
-    if not startup:
-        solver_ns = _SolverArgs(args.mother_gguf, args.rank, args.out_dir, port)
-        tap_a, tap_b = window_glob(tap_dir, 1), window_glob(tap_dir, 2)
-        ledgers = []
-        for seat in seats:
-            json_out = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
-            argv = pilot.distill_argv(seat, solver_ns, tap_a, tap_b, json_out, solver.get("path") or "")
-            argv += ["--rows", str(args.rows)]
-            lines, rc = pilot.sh(argv, timeout=3600.0)
-            one = {"seat": seat, "rc": rc, "json": json_out, "argv": argv,
-                   "tail": [str(last) for last in (lines or [])[-3:]]}
-            if os.path.exists(json_out):
-                got = (kc.load_json(json_out)[0] or {})
-                if isinstance(got, dict):
-                    for key in ("mse_before", "mse_after", "elapsed_s", "encode_rc", "restoration_rel_l2",
-                                "peak_vram_mib", "delta_bank", "base_bank", "guards"):
-                        if key in got:
-                            one[key] = got[key]
-            if rc != 0:
-                distill["problems"].append("the solver refused seat %s (rc=%s): %s"
-                                           % (seat, rc, " / ".join(one["tail"])[:240]))
-            ledgers.append(pilot.fold_ledger_path(args.out_dir, seat))
-            distill["seats"].append(one)
-        combined, kept = pilot.combine_fold_ledgers(ledgers, os.path.join(args.out_dir, "fold_source_online.txt"))
-        distill["ledger"], distill["ledger_lines_from"] = combined, [os.path.basename(one) for one in kept]
-        if not kept:
-            distill["problems"].append("no seat wrote a fold ledger, so a reload would be asked with nothing in it")
-    doc["distill"] = distill
+        distill = {"problems": [], "seats": [], "skipped": bool(startup)}
+        if not startup:
+            solver_ns = _SolverArgs(args.mother_gguf, args.rank, args.out_dir, port)
+            tap_a, tap_b = window_glob(tap_dir, 1), window_glob(tap_dir, 2)
+            ledgers = []
+            for seat in seats:
+                json_out = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
+                argv = pilot.distill_argv(seat, solver_ns, tap_a, tap_b, json_out, solver.get("path") or "")
+                argv += ["--rows", str(args.rows)]
+                lines, rc = pilot.sh(argv, timeout=3600.0)
+                one = {"seat": seat, "rc": rc, "json": json_out, "argv": argv, "ok": False,
+                       "tail": [str(last) for last in (lines or [])[-3:]]}
+                if os.path.exists(json_out):
+                    got = (kc.load_json(json_out)[0] or {})
+                    if isinstance(got, dict):
+                        one["ok"] = bool(got.get("ok"))
+                        # l8b2_distill.py answers in its own books - distilled / crystallized / base - and a flat name
+                        # read off the top level is None: these are the keys the solver writes (:800-:1030 of it).
+                        books = {"mse_before": ("distilled", "before_mse"), "mse_after": ("distilled", "after_mse"),
+                                 "removed_pct": ("distilled", "removed_pct"), "elapsed_s": ("distilled", "seconds"),
+                                 "peak_alloc_mib": ("distilled", "peak_alloc_mib"),
+                                 "peak_reserved_mib": ("distilled", "peak_reserved_mib"),
+                                 "peak_vram_mib": ("distilled", "peak_alloc_mib"),
+                                 "card_used_delta_mib": ("distilled", "card_used_delta_mib"),
+                                 "encode_rc": ("crystallized", "encode_rc"),
+                                 "crc_problems": ("crystallized", "crc_problems"),
+                                 "restoration_rel_l2": ("crystallized", "restoration_rel_l2"),
+                                 "delta_bank": ("crystallized", "bank"), "base_bank": ("base", "bank")}
+                        for name, (book, key) in books.items():
+                            where = got.get(book)
+                            if isinstance(where, dict) and key in where:
+                                one[name] = where[key]
+                        for key in ("guards", "mother_ro", "rank", "tap"):
+                            if key in got:
+                                one[key] = got[key]
+                        if not one["ok"]:
+                            distill["problems"].append("the solver answered ok=false for seat %s: read %s"
+                                                       % (seat, json_out))
+                        if one.get("mother_ro"):
+                            distill["problems"].append("seat %s did not leave the mother read-only: %s"
+                                                       % (seat, one["mother_ro"]))
+                        if one.get("crc_problems"):
+                            distill["problems"].append("seat %s crystallized a bank whose rows fail their own crc: %s"
+                                                       % (seat, one["crc_problems"]))
+                elif rc == 0:
+                    distill["problems"].append("seat %s came back rc=0 but wrote no %s, so there is no difference to swap"
+                                               % (seat, json_out))
+                if rc != 0:
+                    distill["problems"].append("the solver refused seat %s (rc=%s): %s"
+                                               % (seat, rc, " / ".join(one["tail"])[:240]))
+                ledgers.append(pilot.fold_ledger_path(args.out_dir, seat))
+                distill["seats"].append(one)
+            combined, kept = pilot.combine_fold_ledgers(ledgers, os.path.join(args.out_dir, "fold_source_online.txt"))
+            distill["ledger"], distill["ledger_lines_from"] = combined, [os.path.basename(one) for one in kept]
+            if not kept:
+                distill["problems"].append("no seat wrote a fold ledger, so a reload would be asked with nothing in it")
+        doc["distill"] = distill
 
-    apply_step = {"problems": [], "skipped": bool(startup)}
-    if not startup:
-        fold_before = door("/v1/l2/fold", fold_ask("status"))
-        doc["fold_before"] = fold_before
-        gen_before = int(fold_before.get("gen") or 0)
-        confirm_before, confirm_before_meta = ask_texts(base, args.confirm_set,
-                                                        os.path.join(args.out_dir, "resp_confirm_before.jsonl"),
-                                                        "confirm_before", args.temperature, args.max_tokens,
-                                                        args.reasoning)
-        doc["confirm_before"], doc["confirm_before_meta"] = confirm_before, confirm_before_meta
-        apply_step = door("/v1/l2/fold", fold_ask("reload", distill.get("ledger") or ""))
-        apply_step["ledger"] = distill.get("ledger")
-        if int(apply_step.get("rows") or 0) <= 0:
-            apply_step["problems"] = list(apply_step["problems"]) + [
-                "the reload answered with 0 rows in the ledger: the tier was handed a ledger that notes nothing"]
-        confirm_after, confirm_after_meta = ask_texts(base, args.confirm_set,
-                                                      os.path.join(args.out_dir, "resp_confirm_after.jsonl"),
-                                                      "confirm_after", args.temperature, args.max_tokens,
-                                                      args.reasoning)
-        doc["confirm_after"], doc["confirm_after_meta"] = confirm_after, confirm_after_meta
-        doc["pass_coding_after"] = pilot.ask_grade(port, args.coding_set, args.out_dir, "coding_after",
-                                                   args.max_tokens, args.reasoning)
-        fold_after = door("/v1/l2/fold", fold_ask("status"))
-        doc["fold_after"] = fold_after
-        doc["fired"] = fired_delta(fold_before, fold_after)
-        apply_step["problems"] = list(apply_step["problems"]) + list(doc["fired"]["problems"])
-        doc["changed"] = outputs_changed(confirm_before, confirm_after)
-        grade_after = doc["pass_coding_after"]
-        if not doc["changed"]["changed"] and grade_after.get("sha_responses") == forward.get("sha_responses"):
-            problem = "nothing moved: the confirm answers and the coding answers are byte for byte what they were"
-            doc["changed"]["problems"] = [problem]
-            apply_step["problems"] = list(apply_step["problems"]) + [problem]
-        else:
-            doc["changed"]["problems"] = []
-        coding = {"problems": [], "before_pass_at_1": forward.get("pass_at_1"),
-                  "after_pass_at_1": grade_after.get("pass_at_1"), "before_sha": forward.get("sha_responses"),
-                  "after_sha": grade_after.get("sha_responses"), "before_broken": forward.get("broken"),
-                  "after_broken": grade_after.get("broken")}
-        try:
-            if grade_after.get("pass_at_1") is not None and forward.get("pass_at_1") is not None and \
-                    float(grade_after["pass_at_1"]) + 1e-9 < float(forward["pass_at_1"]):
-                coding["problems"].append("the coding set went down: pass@1 %s -> %s"
-                                          % (forward["pass_at_1"], grade_after["pass_at_1"]))
-        except (TypeError, ValueError):
-            coding["problems"].append("a grade answer carries a pass@1 that is not a number")
-        if int(grade_after.get("broken") or 0) > int(forward.get("broken") or 0):
-            coding["problems"].append("more broken answers after the swap: %s -> %s"
-                                      % (forward.get("broken"), grade_after.get("broken")))
-        doc["coding"] = coding
-        doc["reload_gen_after"] = int(apply_step.get("gen") or 0)
+        apply_step = {"problems": [], "skipped": bool(startup)}
+        if not startup:
+            fold_before = door("/v1/l2/fold", fold_ask("status"))
+            doc["fold_before"] = fold_before
+            gen_before = int(fold_before.get("gen") or 0)
+            confirm_before, confirm_before_meta = ask_texts(base, args.confirm_set,
+                                                            os.path.join(args.out_dir, "resp_confirm_before.jsonl"),
+                                                            "confirm_before", args.temperature, args.max_tokens,
+                                                            args.reasoning)
+            doc["confirm_before"], doc["confirm_before_meta"] = confirm_before, confirm_before_meta
+            apply_step = door("/v1/l2/fold", fold_ask("reload", distill.get("ledger") or ""))
+            apply_step["ledger"] = distill.get("ledger")
+            if int(apply_step.get("rows") or 0) <= 0:
+                apply_step["problems"] = list(apply_step["problems"]) + [
+                    "the reload answered with 0 rows in the ledger: the tier was handed a ledger that notes nothing"]
+            confirm_after, confirm_after_meta = ask_texts(base, args.confirm_set,
+                                                          os.path.join(args.out_dir, "resp_confirm_after.jsonl"),
+                                                          "confirm_after", args.temperature, args.max_tokens,
+                                                          args.reasoning)
+            doc["confirm_after"], doc["confirm_after_meta"] = confirm_after, confirm_after_meta
+            doc["pass_coding_after"] = pilot.ask_grade(port, args.coding_set, args.out_dir, "coding_after",
+                                                       args.max_tokens, args.reasoning)
+            fold_after = door("/v1/l2/fold", fold_ask("status"))
+            doc["fold_after"] = fold_after
+            doc["fired"] = fired_delta(fold_before, fold_after)
+            apply_step["problems"] = list(apply_step["problems"]) + list(doc["fired"]["problems"])
+            doc["changed"] = outputs_changed(confirm_before, confirm_after)
+            grade_after = doc["pass_coding_after"]
+            if not doc["changed"]["changed"] and grade_after.get("sha_responses") == forward.get("sha_responses"):
+                problem = "nothing moved: the confirm answers and the coding answers are byte for byte what they were"
+                doc["changed"]["problems"] = [problem]
+                apply_step["problems"] = list(apply_step["problems"]) + [problem]
+            else:
+                doc["changed"]["problems"] = []
+            coding = {"problems": [], "before_pass_at_1": forward.get("pass_at_1"),
+                      "after_pass_at_1": grade_after.get("pass_at_1"), "before_sha": forward.get("sha_responses"),
+                      "after_sha": grade_after.get("sha_responses"), "before_broken": forward.get("broken"),
+                      "after_broken": grade_after.get("broken")}
+            try:
+                if grade_after.get("pass_at_1") is not None and forward.get("pass_at_1") is not None and \
+                        float(grade_after["pass_at_1"]) + 1e-9 < float(forward["pass_at_1"]):
+                    coding["problems"].append("the coding set went down: pass@1 %s -> %s"
+                                              % (forward["pass_at_1"], grade_after["pass_at_1"]))
+            except (TypeError, ValueError):
+                coding["problems"].append("a grade answer carries a pass@1 that is not a number")
+            if int(grade_after.get("broken") or 0) > int(forward.get("broken") or 0):
+                coding["problems"].append("more broken answers after the swap: %s -> %s"
+                                          % (forward.get("broken"), grade_after.get("broken")))
+            doc["coding"] = coding
+            doc["reload_gen_after"] = int(apply_step.get("gen") or 0)
+        doc["apply"] = apply_step
 
-    # the way back, whatever the proof came to: a live engine is never left holding a delta this cycle decided not
-    # to certify
-    rollback = {"problems": [], "skipped": True}
-    if not startup and apply_step.get("ok"):
-        back = door("/v1/l2/fold", fold_ask("reload"))
-        back["rows_after"] = int(back.get("rows") or 0)
-        rolled, rolled_meta = ask_texts(base, args.confirm_set, os.path.join(args.out_dir,
-                                                                            "resp_confirm_rolledback.jsonl"),
-                                        "confirm_rolledback", args.temperature, args.max_tokens, args.reasoning)
-        doc["confirm_rolledback"], doc["confirm_rolledback_meta"] = rolled, rolled_meta
-        held = doc.get("confirm_before") or {}
-        back["restored"] = bool(held) and rolled == held
-        if not back["restored"]:
-            doc.setdefault("warnings", []).append(
-                "the rollback answered ok and the ledger is empty again, but the confirm answers are not byte for byte "
-                "what they were before the swap: read confirm_rolledback against confirm_before")
-        rollback = back
-        doc["reload_gen_final"] = int(rollback.get("gen") or 0)
+        # the way back, whatever the proof came to: a live engine is never left holding a delta this cycle decided not
+        # to certify
+        rollback = {"problems": [], "skipped": True}
+        if not startup and apply_step.get("ok"):
+            back = door("/v1/l2/fold", fold_ask("reload"))
+            back["rows_after"] = int(back.get("rows") or 0)
+            rolled, rolled_meta = ask_texts(base, args.confirm_set, os.path.join(args.out_dir,
+                                                                                "resp_confirm_rolledback.jsonl"),
+                                            "confirm_rolledback", args.temperature, args.max_tokens, args.reasoning)
+            doc["confirm_rolledback"], doc["confirm_rolledback_meta"] = rolled, rolled_meta
+            held = doc.get("confirm_before") or {}
+            back["restored"] = bool(held) and rolled == held
+            if not back["restored"]:
+                doc.setdefault("warnings", []).append(
+                    "the rollback answered ok and the ledger is empty again, but the confirm answers are not byte for byte "
+                    "what they were before the swap: read confirm_rolledback against confirm_before")
+            rollback = back
+            doc["reload_gen_final"] = int(rollback.get("gen") or 0)
+        doc["rollback"] = rollback
 
+    except (Exception, SystemExit) as exc:                        # noqa: BLE001 - a crash still has to leave
+        # its stage stopped and its JSON written: the desk of 2026-12-29 lost an 8002 exactly this way
+        aborted = "%s: %s" % (type(exc).__name__, exc)
+        doc["traceback"] = traceback.format_exc()[-1200:]
+        log("aborted: %s" % aborted)
     code_now = pilot.health(port)
     doc["final_health"] = {"health": code_now, "server_up": code_now == 200, "problems": []}
     if code_now != 200:
@@ -602,6 +718,14 @@ def main(argv=None):
                                        int((doc.get("fold_before") or {}).get("gen") or 0),
                                        int(doc.get("reload_gen_final") or doc.get("reload_gen_after") or 0),
                                        int((doc.get("tap_door") or {}).get("gen") or 0), last_tap_gen)
+    doc["startup_problems"] = list(startup)
+    doc["aborted"] = aborted                                    # judge reads this one, so it cannot be missed
+    if args.boot and proc is not None:
+        try:
+            doc["stage_stop"] = stop_ours(proc, port, run_json)  # --boot means this run owns the process
+        except Exception as exc:                                 # noqa: BLE001 - the hand-back is the point
+            doc["stage_stop"] = {"problems": ["handing the stage back raised %s: %s"
+                                              % (type(exc).__name__, exc)], "port_still_open": True}
     judge(doc)
     doc["took_s"] = round(time.time() - started, 1)
     doc["sweep"] = {"kept": True} if args.keep else sweep(args.out_dir, tap_dir)
