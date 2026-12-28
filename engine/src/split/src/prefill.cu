@@ -22,6 +22,7 @@
 #include "expert_fill.hpp"   // ... cut the same row the loader would have cut, for the rows past the stage
 #include "l2_pf_regions.hpp"   // ... and how many of them there are, said once per layer before anything is reserved
 #include "tap.hpp"   // tap=<dir>: a request's own tail rows, off until a GEN / BGEN line names a directory
+#include "l8_tap.hpp"   // FNX_TAP_SPEC: one seat's (h_pre, h_post) rows, off until the environment names seats
 #include "../../tpopt/tp_opt.hpp"
 #if FNX_HIP
 #endif
@@ -2400,6 +2401,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
+                // Step 8b-2's activation tap (src/l8_tap.hpp): the rows this card's seat was handed and the rows it
+                // answered, for the handful of (layer, expert) pairs FNX_TAP_SPEC named. Off unless the environment
+                // parsed seats, and then off again for any layer that has none: one relaxed bool, and this line is a
+                // call that returns. Here rather than lower because xh still holds this chunk's FFN input and part
+                // still holds this chunk's expert rows - both are what the down GEMM above wrote on this stream, so
+                // the copies the tap queues land on the bytes the seat actually saw. The seat's rows of part are the
+                // pairs k_pf_fill filled from topi (prefill.cu:284-287), which is the table the tap reads across.
+                fnx::l8tap::note(c, l, pos0[(size_t) j], p.topi, p.xh, p.part, pf_run, P, s);
                 // the shared expert: rows P + t of part
                 pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);

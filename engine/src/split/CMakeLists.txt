@@ -99,7 +99,7 @@ set(_sp_engine
   ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu
   ${_sp}/src/l2_banks.cu
   ${_sp}/src/delta_apply.cu   # Step 3a: one kernel of its own, so no existing kernel's registers move (docs/step3_delta_fold_design.md 6)
-  ${_sp}/src/dyn_draft.cu ${_sp}/src/tap.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+  ${_sp}/src/dyn_draft.cu ${_sp}/src/tap.cpp ${_sp}/src/l8_tap.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()
@@ -110,6 +110,14 @@ else()
 endif()
 set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
                             ${_sp}/src/tap.cpp ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
+# src/l8_tap.cpp stays a host translation unit on a CUDA build: it names no kernel and launches nothing, it only copies
+# a pair table and a few rows on someone else's stream. Compiled as CUDA it would add a second empty sm_75 fatbin to the
+# executable, and Gate B's rule is that the resource table (logs/tmp/s3i_res.txt) keeps every line it has -- the same
+# rule src/l8_tap.hpp's header states as "no new kernel". HIP still needs hipcc for hip_runtime.h, so it joins the HIP
+# list below.
+if(_fnx_hip)
+  set_source_files_properties(${_sp}/src/l8_tap.cpp PROPERTIES LANGUAGE HIP)
+endif()
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu
     ${_sp}/src/l2_offload.cu ${_sp}/src/l2_pf.cu ${_sp}/src/l2_dec.cu ${_sp}/src/dyn_draft.cu ${_sp}/src/selftest.cu
@@ -182,6 +190,10 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   # (tp-opt) the vendored src/dsv41 CPU readers include ggml.h / ggml-cpu.h / ggml-common.h. ggml/src/ggml-cuda is gone since own-stack step 10, so the
   # paths are src + include only; ${_sp_quant} is engine/include, where strata/kernels/cpu/* lives (the old ${CMAKE_SOURCE_DIR}/include was the same dir)
   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant} ${_strata_ggml_root}/ggml/src ${_strata_ggml_root}/ggml/include)
+  # the CUDA include directory for src/l8_tap.cpp alone (a host source, and the CUDA runtime headers come to a CUDA
+  # source for free): set on the file, so no other source of this target suddenly sees a new -I
+  get_target_property(_sp_cuda_inc CUDA::cuda_driver INTERFACE_INCLUDE_DIRECTORIES)
+  set_source_files_properties(${_sp}/src/l8_tap.cpp PROPERTIES INCLUDE_DIRECTORIES "${_sp_cuda_inc}")
   # (tp-opt) ds4_gg_cpu.cpp calls ggml-cpu's row dots (ggml_cpu_init, ggml_row_size, ggml_get_type_traits_cpu). A release engine
   # configures no ggml at all (engine/CMakeLists.txt: "Strata: no ggml in this build"), and cmake/backends/cpu.cmake links ggml to
   # strata_kernels_cpu PUBLIC only when the build already has it. The split's CPU expert lane needs it, so ask for the vendored
@@ -238,7 +250,7 @@ if(STRATA_BUILD_TESTS)
           bank128_test tier_catalog_test bank128_read_test
           bank_split_test l2_naturalize_test bank128_delta_test l2_swap_plan_test delta_fold_parity_test
           conv_budget_test l4_catalog_engine_test l4_bank_fill_test l4_delta_catalog_test l4_catalog_reload_test
-          l5_stage_test l6_direct_test l6_idle_test l7_adopt_test zb_cluster_fill_test)
+          l5_stage_test l6_direct_test l6_idle_test l7_adopt_test zb_cluster_fill_test l8_tap_rules_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)

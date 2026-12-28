@@ -1,0 +1,535 @@
+"""The Step 8b-2 solver (tools/l8b2_distill.py): guards, the tap framing, and a delta that actually fits.
+
+Nothing here asks a card for anything: the module's three guards are checked against a card they refuse, and the
+solver runs on small synthetic blocks (32 wide, 16 FF, three matrices = 1536 channels) so a rank-2 fit finishes in
+seconds.  The byte-level cases write the framing src/l8_tap_rules.hpp:197-228 describes and read it back through
+the tool's own reader, and the plan case hands the document to the same whitelist the engine's writer is checked
+against (l8_contract.check_plan).  No GPU, no real model, no writer needed.
+"""
+import argparse
+import io
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+
+# A unit test never asks a card: the guards are tested by refusal, and the solver by arithmetic.
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import l7_distill as ld  # noqa: E402  (require_knob: the tier's own knob rule, bank128.hpp:1093-1108)
+import l8_contract as kc  # noqa: E402
+import l8b2_distill as gb  # noqa: E402
+
+DMODEL, DFF = 32, 16                      # gate/up [DFF, DMODEL], down [DMODEL, DFF], the tier's wide row
+CHANS = 2 * DFF * DMODEL + DMODEL * DFF  # 1536: gate's, then up's, then down's
+
+
+def _tmp(prefix="l8b2-"):
+    base = os.environ.get("STRATA_TEST_TMPDIR") or None
+    if base:
+        os.makedirs(base, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+
+def _blocks(seed=7):
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    return {"gate": {"values": rng.standard_normal((DFF, DMODEL), dtype=np.float32) * 0.05},
+            "up": {"values": rng.standard_normal((DFF, DMODEL), dtype=np.float32) * 0.05},
+            "down": {"values": rng.standard_normal((DMODEL, DFF), dtype=np.float32) * 0.05}}
+
+
+def _shapes(blocks):
+    return dict((k, (int(v["values"].shape[0]), int(v["values"].shape[1]))) for k, v in blocks.items())
+
+
+def write_tap(path, dim, records, cards=1, cap=2048, seats=((24, 370),)):
+    """One tap file exactly as src/l8_tap.cpp:159 and :258-272 write it: 64 header bytes, then whole records."""
+    import numpy as np
+    head = bytearray(64)
+    head[0:8] = b"L8TAP1\0\0"
+    struct.pack_into("<IIIII", head, 8, 1, int(dim), int(cards), int(cap), len(seats))
+    for k, (lay, exp) in enumerate(seats[:(64 - 28) // 4]):
+        struct.pack_into("<HH", head, 28 + k * 4, int(lay), int(exp))
+    body = b""
+    for (layer, expert, token_pos, seq, h_pre, h_post) in records:
+        rec = struct.pack("<IIII", int(layer), int(expert), int(token_pos), int(seq))
+        rec += np.asarray(h_pre, dtype=np.float16).tobytes()
+        rec += np.asarray(h_post, dtype=np.float16).tobytes()
+        body += rec
+    with open(path, "wb") as f:
+        f.write(bytes(head))
+        f.write(body)
+    return path
+
+
+class Guards(unittest.TestCase):
+    def setUp(self):
+        self.saved = os.environ.get("CUDA_VISIBLE_DEVICES")
+
+    def tearDown(self):
+        if self.saved is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = self.saved
+
+    def test_parse_seat_takes_one_pair_and_refuses_everything_else(self):
+        self.assertEqual(gb.parse_seat("24:370"), (24, 370))
+        self.assertEqual(gb.parse_seat("0:0"), (0, 0))
+        for bad in ("", "24", "24:", ":370", "a:b", "24:370x", "-1:3", "24:370,15:494", " 24:370", "24:0370"):
+            with self.assertRaises(SystemExit, msg=bad):
+                gb.parse_seat(bad)
+
+    def test_the_cpu_path_skips_the_card_and_says_so(self):
+        report = gb.gpu_guards("cpu")
+        self.assertIn("skipped", report)
+        self.assertEqual(report["fraction"], gb.MEM_FRACTION)
+        self.assertEqual(report["peak_budget_mib"], gb.PEAK_BUDGET_MIB)
+
+    def test_another_card_than_the_5070_is_refused(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-00000000-0000-0000-0000-000000000001"
+        with self.assertRaises(SystemExit) as caught:
+            gb.gpu_guards("cuda")
+        self.assertIn("2080 Ti", str(caught.exception))
+
+    def test_the_tool_fixes_the_visible_device_itself_when_nothing_was_said(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        real = gb.free_vram_mib
+        gb.free_vram_mib = lambda uuid=gb.GPU_UUID: 4096
+        try:
+            report = gb.gpu_guards("cuda")
+        finally:
+            gb.free_vram_mib = real
+        self.assertTrue(report.get("uuid_set_by_tool"))
+        self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], gb.GPU_UUID)
+        self.assertEqual(report["free_mib_before"], 4096)
+
+    def test_a_card_without_the_floor_never_allocates(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = gb.GPU_UUID
+        real = gb.free_vram_mib
+        for answer, why in ((1535, "under the floor"), (None, "nvidia-smi silent")):
+            gb.free_vram_mib = lambda uuid=gb.GPU_UUID, a=answer: a
+            with self.assertRaises(SystemExit, msg=why):
+                gb.gpu_guards("cuda")
+        gb.free_vram_mib = real
+
+    def test_ranks_above_the_fold_are_refused_before_anything_runs(self):
+        for argv in (["--seat", "24:370", "--mother-gguf", "/nope", "--out-dir", "/tmp", "--rank", "9"],
+                     ["--seat", "24:370", "--mother-gguf", "/nope", "--out-dir", "/tmp", "--rank", "0"],
+                     ["--seat", "24:37", "--mother-gguf", "/nope", "--out-dir", "/tmp"]):
+            with self.assertRaises(SystemExit, msg=str(argv)):
+                gb.main(argv)
+
+
+class MotherReadOnly(unittest.TestCase):
+    def test_a_write_that_names_a_mother_leaf_is_refused_before_the_open(self):
+        tmp = _tmp()
+        leaf = os.path.join(tmp, "M-00001-of-00002.gguf")
+        open(leaf, "wb").write(b"GGUF" + b"\0" * 64)
+        mine = os.path.join(tmp, "hint.json")
+        self.assertEqual(gb.refuse_mother_write(mine, [leaf], "a portrait"), os.path.abspath(mine))
+        with self.assertRaises(SystemExit) as caught:
+            gb.refuse_mother_write(leaf, [leaf], "a portrait")
+        self.assertIn("read-only", str(caught.exception))
+        # the incident itself: a hint path taken out of a command list, index 5 being --mother-gguf's value
+        cmd = ["python3", "l8_fork.py", "--seats", "s.json", "--mother-gguf", leaf, "--mother-hint", mine]
+        self.assertNotEqual(cmd[5], mine)
+        with self.assertRaises(SystemExit):
+            gb.refuse_mother_write(cmd[5], [leaf], "the mother's own portrait")
+        self.assertTrue(os.path.isfile(leaf))          # refused means nothing was written
+        del tmp
+
+
+class Geometry(unittest.TestCase):
+    def test_a_wide_row_packs_and_splits_back_in_the_tiers_order(self):
+        import numpy as np
+        blocks = _blocks()
+        wide = gb.wide_pack(blocks)
+        self.assertEqual(wide.size, CHANS)
+        self.assertTrue(np.array_equal(wide[:DFF * DMODEL], blocks["gate"]["values"].reshape(-1)))
+        parts = gb.wide_split(wide, _shapes(blocks))
+        for which in ("gate", "up", "down"):
+            self.assertEqual(parts[which].shape, blocks[which]["values"].shape)
+            self.assertTrue(np.array_equal(parts[which], blocks[which]["values"]))
+
+    def test_split_wide_refuses_a_width_that_is_not_the_model(self):
+        import torch
+        blocks = _blocks()
+        with self.assertRaises(SystemExit):
+            gb.split_wide(torch.zeros(CHANS + 1), _shapes(blocks))
+        self.assertEqual(int(gb.split_wide(torch.ones(CHANS), _shapes(blocks))["down"].numel()), DMODEL * DFF)
+
+    def test_a_teacher_delta_is_rank_orthonormal_directions(self):
+        import numpy as np
+        basis, coef = gb.teacher_delta(CHANS, 4, 11, 0.5)
+        self.assertEqual(basis.shape, (4, CHANS))
+        self.assertEqual(coef.shape, (4,))
+        gram = basis @ basis.T
+        self.assertTrue(np.allclose(gram, np.eye(4), atol=1e-4))
+        self.assertTrue(np.isfinite(basis).all() and np.isfinite(coef).all())
+        self.assertTrue(float(np.abs(coef).max()) > 0.0)
+
+    def test_the_diff_writer_lays_payload_off_on_the_first_byte(self):
+        import numpy as np
+        tmp = _tmp()
+        path = os.path.join(tmp, "d.safetensors")
+        arr = np.arange(CHANS, dtype=np.float32)
+        off, nbytes = gb.write_safetensors(path, "delta_wide", arr)
+        with open(path, "rb") as f:
+            (hlen,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(hlen).rstrip(b" "))
+            self.assertEqual(header["delta_wide"]["dtype"], "F32")
+            self.assertEqual(header["delta_wide"]["shape"], [1, CHANS])
+            self.assertEqual(header["delta_wide"]["data_offsets"], [0, CHANS * 4])
+            self.assertEqual(off, 8 + hlen)
+            self.assertEqual(nbytes, CHANS * 4)
+            f.seek(off)
+            self.assertTrue(np.array_equal(np.frombuffer(f.read(CHANS * 4), dtype="<f4"), arr))
+        del tmp
+
+    def test_plain_types_dequantize_without_help(self):
+        import numpy as np
+        f32 = np.array([1.0, -2.5, 3.25], dtype=np.float32)
+        self.assertTrue(np.array_equal(gb.dequant_flat(f32.tobytes(), "F32"), f32))
+        f16 = np.array([1.0, -2.5, 0.5], dtype=np.float16)
+        self.assertTrue(np.array_equal(gb.dequant_flat(f16.tobytes(), "F16").astype(np.float16), f16))
+        bf = np.zeros(3, dtype=np.uint16)
+        self.assertEqual(gb.dequant_flat(bf.tobytes(), "BF16").tolist(), [0.0, 0.0, 0.0])
+
+    def test_a_missing_oracle_says_it_was_asked_and_why(self):
+        import numpy as np
+        tmp = _tmp()
+        got = gb.oracle_check(os.path.join(tmp, "no-such-oracle"), "iq2_s", 4, b"\0" * 4, tmp)
+        self.assertFalse(got["asked"])
+        got = gb.oracle_check("", "iq2_s", 4, b"\0" * 4, tmp)
+        self.assertFalse(got["asked"])
+        del tmp
+
+
+class TapFraming(unittest.TestCase):
+    def test_a_written_tap_reads_back_row_for_row(self):
+        import numpy as np
+        tmp = _tmp()
+        path = write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), 32,
+                         [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.full(32, 2.0, dtype=np.float16)),
+                          (24, 370, 6, 1, np.full(32, 3.0, dtype=np.float16), np.full(32, 4.0, dtype=np.float16)),
+                          (0, 0, 7, 0, np.zeros(32, dtype=np.float16), np.zeros(32, dtype=np.float16))])
+        files, report = gb.read_tap(path, 24, 370, 32)
+        self.assertEqual(report["records_total"], 3)
+        self.assertEqual(report["seat_records_total"], 2)          # the layer 0 rows are another seat's
+        self.assertEqual(report["dim"], 32)
+        self.assertEqual(sorted(files[os.path.basename(path)]), [5, 6])
+        pre, post = files[os.path.basename(path)][6]
+        self.assertTrue(np.allclose(pre, 3.0) and np.allclose(post, 4.0))
+        del tmp
+
+    def test_a_foreign_header_and_a_wrong_width_are_refused(self):
+        tmp = _tmp()
+        leaf = os.path.join(tmp, "l8tap-dim32-card0.bin")
+        write_tap(leaf, 32, [(24, 370, 5, 0, [1.0] * 32, [1.0] * 32)])
+        raw = bytearray(open(leaf, "rb").read())
+        raw[0:6] = b"XXXXXX"
+        with open(leaf, "wb") as f:
+            f.write(bytes(raw))
+        with self.assertRaises(SystemExit):
+            gb.read_tap(leaf, 24, 370, 32)
+        write_tap(leaf, 16, [(24, 370, 5, 0, [1.0] * 16, [1.0] * 16)])
+        with self.assertRaises(SystemExit):
+            gb.read_tap(leaf, 24, 370, 32)     # 16 wide against a 32 wide seat
+
+    def test_a_header_shorter_than_64_bytes_is_refused(self):
+        tmp = _tmp()
+        leaf = os.path.join(tmp, "l8tap-dim32-card0.bin")
+        with open(leaf, "wb") as f:
+            f.write(b"L8TAP1\0\0" + b"\0" * 20)
+        with self.assertRaises(SystemExit):
+            gb.read_tap(leaf, 24, 370, 32)
+
+    def test_a_partial_record_is_reported_not_silently_dropped(self):
+        import numpy as np
+        tmp = _tmp()
+        leaf = os.path.join(tmp, "l8tap-dim32-card0.bin")
+        write_tap(leaf, 32, [(24, 370, 5, 0, [1.0] * 32, [1.0] * 32)])
+        with open(leaf, "ab") as f:
+            f.write(b"\0" * 7)
+        files, report = gb.read_tap(leaf, 24, 370, 32)
+        self.assertEqual(len(files[os.path.basename(leaf)]), 1)
+        self.assertTrue(report["truncated"])
+        del tmp
+
+    def test_two_cards_partials_add_and_h_pre_is_checked(self):
+        import numpy as np
+        tmp = _tmp()
+        write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), 32,
+                  [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.full(32, 1.0, dtype=np.float16))])
+        write_tap(os.path.join(tmp, "l8tap-dim32-card1.bin"), 32,
+                  [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.full(32, 2.0, dtype=np.float16))])
+        x, y, report = gb.load_tap_pairs(tmp, "", 24, 370, 32, 64)
+        self.assertEqual(report["pre_cards"], ["l8tap-dim32-card0.bin", "l8tap-dim32-card1.bin"])
+        self.assertEqual(report["rows_used"], 1)
+        self.assertTrue(np.allclose(x[0], 1.0))
+        self.assertTrue(np.allclose(y[0], 3.0))           # kernels.cu:901-907 adds the cards' partials
+        self.assertEqual(report["problems"], [])
+
+    def test_a_token_one_card_missed_is_dropped_rather_than_half_summed(self):
+        import numpy as np
+        tmp = _tmp()
+        write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), 32,
+                  [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.ones(32, dtype=np.float16)),
+                   (24, 370, 6, 1, np.ones(32, dtype=np.float16), np.ones(32, dtype=np.float16))])
+        write_tap(os.path.join(tmp, "l8tap-dim32-card1.bin"), 32,
+                  [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.full(32, 2.0, dtype=np.float16))])
+        x, y, report = gb.load_tap_pairs(tmp, "", 24, 370, 32, 64)
+        self.assertEqual(report["rows_used"], 1)
+        self.assertTrue(np.allclose(y[0], 3.0))
+        self.assertGreaterEqual(report["tokens_dropped"], 1)
+
+    def test_a_seat_that_never_fired_is_a_refusal_not_an_empty_fit(self):
+        import numpy as np
+        tmp = _tmp()
+        write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), 32,
+                  [(0, 0, 5, 0, np.ones(32, dtype=np.float16), np.ones(32, dtype=np.float16))])
+        with self.assertRaises(SystemExit) as caught:
+            gb.load_tap_pairs(tmp, "", 24, 370, 32, 64)
+        self.assertIn("never fired", str(caught.exception))
+        with self.assertRaises(SystemExit):
+            gb.load_tap_pairs(os.path.join(tmp, "nothing-here"), "", 24, 370, 32, 64)
+
+    def test_pre_and_target_come_from_different_files_when_asked(self):
+        import numpy as np
+        tmp = _tmp()
+        pre_dir, tgt_dir = os.path.join(tmp, "pre"), os.path.join(tmp, "tgt")
+        os.makedirs(pre_dir)
+        os.makedirs(tgt_dir)
+        write_tap(os.path.join(pre_dir, "l8tap-dim32-card0.bin"), 32,
+                  [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.ones(32, dtype=np.float16))])
+        write_tap(os.path.join(tgt_dir, "l8tap-dim32-card0.bin"), 32,
+                  [(24, 370, 5, 0, np.zeros(32, dtype=np.float16), np.full(32, 9.0, dtype=np.float16))])
+        x, y, report = gb.load_tap_pairs(pre_dir, tgt_dir, 24, 370, 32, 64)
+        self.assertTrue(np.allclose(x[0], 1.0))
+        self.assertTrue(np.allclose(y[0], 9.0))           # the hint run's answer, not the hint-less one's
+        self.assertEqual(report["pre_cards"], ["l8tap-dim32-card0.bin"])
+        del tmp
+
+    def test_a_directory_a_glob_and_a_leaf_all_find_the_same_file(self):
+        import numpy as np
+        tmp = _tmp()
+        leaf = write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), 32,
+                         [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.ones(32, dtype=np.float16))])
+        self.assertEqual(gb.tap_files_for(leaf), [leaf])
+        self.assertEqual(gb.tap_files_for(tmp), [leaf])
+        self.assertEqual(gb.tap_files_for(os.path.join(tmp, "*.bin")), [leaf])
+        self.assertEqual(gb.tap_files_for(os.path.join(tmp, "nope*.bin")), [])
+        self.assertEqual(gb.tap_files_for(""), [])
+        del tmp
+
+
+class Solver(unittest.TestCase):
+    def test_the_rank_r_fit_removes_the_displacement_it_cannot_see(self):
+        import numpy as np
+        import torch
+        blocks = _blocks()
+        out = gb.distill(torch, (0, 0), blocks, CHANS, 16, 2, 20261228, False, 8, 7, 2)
+        self.assertEqual(out["device"], "cpu")
+        self.assertEqual(out["dw"].shape, (1, CHANS))
+        self.assertGreater(out["before_mse"], 0.0)
+        self.assertLess(out["after_mse"], out["before_mse"] * 0.5,
+                        "a rank-2 fit must take off half of a rank-2 teacher's error, curve=%r" % (out["curve"],))
+        self.assertGreater(out["removed_pct"], 50.0)
+        self.assertTrue(np.isfinite(out["after_mse"]))
+        self.assertEqual(len(out["coef"]), 2)
+        self.assertGreater(float(np.abs(np.asarray(out["coef"])).max()), 0.0)
+        self.assertGreater(out["worst_abs_over_weights"], 0.0)
+        self.assertEqual(out["curve"][0][1], out["before_mse"])
+        self.assertLessEqual(out["curve"][-1][1], out["after_mse"] * 1.000001 + 1e-12)
+
+    def test_alpha_zero_is_the_identity_8b1_crystallized(self):
+        import torch
+        out = gb.distill(torch, (0, 0), _blocks(), CHANS, 16, 2, 20261228, True, 8, 7, 2)
+        self.assertEqual(out["after_mse"], out["before_mse"])
+        self.assertEqual(out["coef"], [0.0, 0.0])
+        self.assertFalse(bool((out["dw"] != 0).any()))
+        self.assertEqual(out["note"], "--alpha-zero-only")
+
+    def test_recorded_rows_are_fit_the_same_way_as_synthetic_ones(self):
+        import numpy as np
+        import torch
+        blocks = _blocks()
+        rng = np.random.default_rng(5)
+        x = rng.standard_normal((12, DMODEL), dtype=np.float32)
+        wide = torch.zeros(CHANS)
+        tb, tc = gb.teacher_delta(CHANS, 2, 3, 0.4)
+        wide = torch.as_tensor((tc[:, None] * tb).sum(axis=0), dtype=torch.float32)
+        y = gb.ffn(torch.as_tensor(x), {k: torch.as_tensor(v["values"]) for k, v in blocks.items()},
+                   gb.split_wide(wide, _shapes(blocks))).detach().numpy()
+        out = gb.distill(torch, (0, 0), blocks, CHANS, 12, 2, 20261228, False, 8, 7, 2, pairs=(x, y))
+        self.assertIn("tap", out["source"])
+        self.assertEqual(out["rows"], 12)
+        self.assertLess(out["after_mse"], out["before_mse"])
+        self.assertEqual(out["oracle_mse"], None)
+
+    def test_the_writers_own_tap_file_feeds_the_solver(self):
+        import numpy as np
+        import torch
+        blocks = _blocks()
+        tmp = _tmp()
+        rng = np.random.default_rng(9)
+        x = rng.standard_normal((6, DMODEL), dtype=np.float32)
+        y = rng.standard_normal((6, DMODEL), dtype=np.float32)
+        write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), DMODEL,
+                  [(24, 370, tok, k, x[k], y[k]) for k, tok in enumerate((0, 1, 2, 5, 9, 11))])
+        px, py, report = gb.load_tap_pairs(tmp, "", 24, 370, DMODEL, 64)
+        pairs = (px, py)
+        self.assertEqual(report["rows_used"], 6)
+        out = gb.distill(torch, (24, 370), blocks, CHANS, 6, 2, 20261228, False, 8, 7, 1, pairs=pairs)
+        self.assertEqual(out["rows"], 6)
+        self.assertLess(out["after_mse"], out["before_mse"])
+        del tmp
+
+
+class PlanAndBank(unittest.TestCase):
+    def test_a_delta_plan_is_the_vocabulary_the_writers_whitelist_has(self):
+        tmp = _tmp()
+        args = types.SimpleNamespace(family="qwen", out_knob="${L8B2_OUT}", diff_knob="${L8B2_DIFF}",
+                                     hdd_knob="${ZB128_HDD}", asset_prefix="l8b2")
+        os.environ["L8B2_OUT"] = tmp
+        os.environ["ZB128_HDD"] = tmp
+        base = {"path_knob": "${L8B2_OUT}", "idx_knob": "${L8B2_OUT}/base-0000.bank128.idx", "payload_off": 480,
+                "row_bytes": 6528, "first_row": 948, "count": 1, "dtype": "iq2_s"}
+        plan = gb.delta_plan("l8b2-l24-e370-r4", tmp, args, base, "${L8B2_DIFF}", 40, CHANS, 4, "iq2_s",
+                             os.path.join(tmp, "l8b2.manifest"), "a rank-4 delta")
+        self.assertEqual(kc.check_plan(plan), [])
+        self.assertEqual(plan["format_tag"], "LOWRANK_DELTA")
+        self.assertEqual(plan["diff"]["elems_per_row"], CHANS)
+        self.assertEqual(plan["base"]["first_row"], 948)
+        bad = dict(plan)
+        bad["family"] = "not-a-family"
+        self.assertTrue(kc.check_plan(bad))
+        del os.environ["L8B2_OUT"], os.environ["ZB128_HDD"], tmp
+
+    def test_a_delta_bank_reads_back_its_coefficients_and_shared_basis(self):
+        import numpy as np
+        tmp = _tmp()
+        rank, chans = 2, 64
+        coef = np.array([0.25, -0.5], dtype="<f4")
+        basis = np.arange(rank * chans, dtype=np.float32).reshape(rank, chans) / 100.0
+        meta_row = int(1e9) + 0
+        bank = os.path.join(tmp, "d.bank128")
+        with open(bank, "wb") as f:
+            f.write(coef.tobytes())
+            f.write(basis.astype("<f4").tobytes())
+        idx = {"magic": "FNBX", "bank_bytes": 134217728, "rows": [
+            {"row_id": 948, "off_in_bank": 0, "bytes": rank * 4, "dtype": "f32", "quant": "f32",
+             "crc64": kc.crc64_hex(coef.tobytes())},
+            {"row_id": meta_row, "off_in_bank": rank * 4, "bytes": rank * chans * 4, "dtype": "f32", "quant": "f32",
+             "crc64": kc.crc64_hex(basis.astype("<f4").tobytes())}]}
+        idx_path = os.path.join(tmp, "d.bank128.idx")
+        kc.dump_json(idx_path, idx)
+        back = gb.read_delta_bank(idx_path, bank, rank, chans)
+        self.assertEqual(back["row_id"], 948)
+        self.assertEqual(back["meta_row_id"], meta_row)
+        self.assertEqual(back["crc_problems"], [])
+        self.assertTrue(np.allclose(back["restored"], (coef.astype(np.float32)[:, None] * basis).sum(axis=0)))
+        # a row whose bytes moved is caught by the .idx's own crc64
+        with open(bank, "r+b") as f:
+            f.seek(0)
+            f.write(b"\x00\x00\x00\x00")
+        self.assertTrue(gb.read_delta_bank(idx_path, bank, rank, chans)["crc_problems"])
+        del tmp
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
+class EngineContracts(unittest.TestCase):
+    """The five places 8b-2 first guessed the engine wrong, each pinned against the engine's own words.
+
+    run/2026-12-28's desk runs refused, in order: a staging knob pointing at this tool's scratch instead of
+    `l8_fork.staging_path_for`, an empty name to weave the mother's stamp onto, a manifest named after the asset
+    prefix instead of the `ledger_path` the fork answered, a delta plan with no `plane_index`, a `${L8B2_DIFF}`
+    naming a directory where `encode-delta` stats a file, and a rank the bank cannot carry.  Every one of them is
+    answerable from a source line, so a test can hold the line.
+    """
+
+    SRC = io.open(os.path.join(gb.TOOLS_DIR, "l8b2_distill.py"), encoding="utf-8").read()
+    HEADER = os.path.join(gb.REPO_DIR, "engine", "src", "split", "src", "bank_split.hpp")
+
+    def _plan(self, rank=1):
+        """A delta plan the writer will accept: `${NAME}` knobs have to be exported to the real place, because
+        `l7_distill.require_knob` resolves them exactly the way the tier does (bank128.hpp:1093-1108)."""
+        out_dir = _tmp("l8b2-plan-")
+        os.environ["L8B2_TEST_OUT"] = out_dir
+        plan = gb.delta_plan("m-rank%d" % rank, out_dir,
+                             argparse.Namespace(out_knob="${L8B2_TEST_OUT}", asset_prefix="l8b2", rank=rank,
+                                                family="qwen", out_dir=out_dir, hdd_knob=out_dir),
+                             {"path_knob": "${L8B2_TEST_OUT}/b.bank128",
+                              "idx_knob": "${L8B2_TEST_OUT}/b.bank128.idx", "payload_off": 0, "row_bytes": 100,
+                              "first_row": 1, "count": 1, "dtype": "iq2_s"},
+                             "${L8B2_DIFF}", 8, 100, rank, "iq2_s", os.path.join(out_dir, "m.manifest"), "note")
+        del os.environ["L8B2_TEST_OUT"]
+        return plan
+
+    def test_the_delta_plan_holds_exactly_the_keys_encode_delta_reads(self):
+        # `plane_index` is named by exactly one whitelist in the writer: the one `encode-delta` parses.
+        text = io.open(self.HEADER, encoding="utf-8").read()
+        at = text.index('"plane_index"')
+        start = text.rindex("kKeys[]", 0, at)
+        keys = set(re.findall(r'"([a-z_]+)"', text[start:text.index("};", start)]))
+        self.assertTrue(keys and "model_id" in keys and "plane_index" in keys)
+        plan = self._plan(rank=1)
+        self.assertFalse(set(plan) - keys, "keys encode-delta has never heard of: %s" % (sorted(set(plan) - keys),))
+        for needed in ("model_id", "rank", "plane_index", "base", "diff", "manifest", "out_knob"):
+            self.assertIn(needed, plan)
+
+    def test_a_lowrank_plan_pins_plane_index_to_zero(self):
+        # bank_split.hpp:2143 refuses any other plane for a LOWRANK_DELTA, and :2060 refuses its absence
+        plan = self._plan(rank=1)
+        self.assertEqual(plan["plane_index"], 0)
+        self.assertEqual(plan["format_tag"], "LOWRANK_DELTA")
+
+    def test_the_diff_knob_names_the_leaf_and_the_fork_knob_follows_the_fork(self):
+        # `encode-delta` stats the resolved diff knob ("cannot stat the diff ... a delta is cut from"), and l8_fork
+        # insists ${ZB128_L8_STAGING} is the leaf staging_path_for answers (l8_fork.py:883 -> :394-396).
+        self.assertIn('os.environ["L8B2_DIFF"] = diff_path', self.SRC)
+        self.assertNotIn('os.environ["L8B2_DIFF"] = tmp', self.SRC)
+        leaf = gb.lf.staging_path_for("/tmp/base", "l8b2-id")
+        self.assertEqual(leaf, "/tmp/base/l8b2-id-staging.gguf")
+        os.environ["L8B2_TEST_STAGING"] = leaf
+        self.assertEqual(ld.require_knob("${L8B2_TEST_STAGING}", leaf, "the staging file"), "${L8B2_TEST_STAGING}")
+        with self.assertRaises(SystemExit):
+            ld.require_knob("${L8B2_TEST_STAGING}", "/tmp/work/l8b2-staging.gguf", "the staging file")
+        del os.environ["L8B2_TEST_STAGING"]
+
+    def test_the_fork_is_handed_a_name_to_weave_the_mother_onto(self):
+        # l8_fork.py:629 -> l7_hints.weave_node:1406 refuses an empty base ("a seat needs a name to sit on")
+        done = subprocess.run([sys.executable, os.path.join(gb.TOOLS_DIR, "l8b2_distill.py"), "--help"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("--model-id-base", done.stdout)
+        self.assertIn('"--model-id-base", args.model_id_base', self.SRC)
+
+    def test_the_base_asset_is_the_bank_and_not_the_staging_gguf(self):
+        # a fork ledger lists the staging GGUF first, with an empty idx_knob (bank_split writes it that way: the
+        # `.idx` belongs to the bank), so asset 0 is the base's original rather than the base
+        self.assertIn('str(one.get("idx_knob") or "") and str(one.get("path_knob") or "").endswith(".bank128")',
+                      self.SRC)
+        self.assertIn('fork_sets[0].get("ledger_path")', self.SRC)
+
+    def test_a_rank_the_bank_cannot_carry_is_refused_with_the_line_that_refuses_it(self):
+        # bank_split.hpp:2475 sets payload_bytes = count x row width, bank128.hpp:1726-1731 bounds the meta row by it
+        self.assertIn('if int(args.rank) > int(base["count"])', self.SRC)
+        self.assertIn("bank_split.hpp:2475", self.SRC)
+        self.assertIn("bank128.hpp:1726-1731", self.SRC)
+
+    def test_a_report_never_carries_a_tensor(self):
+        # 4.9M floats belong in the safetensors leaf; kc.dump_json is strict and died on a Tensor
+        self.assertIn('del d["dw"]', self.SRC)
+        for summary in ("dw_rows", "dw_absmax", "dw_l2", "dw_nonzero"):
+            self.assertIn('d["%s"]' % summary, self.SRC)
