@@ -576,7 +576,36 @@ def set_fingerprint(tensors, offsets):
     return "sha256:" + digest.hexdigest()[:32]
 
 
-def crystallize_one(report, run, args, out_dir, layout):
+def run_tensors_and_offsets(report, layout, run, order):
+    """The tensors of one run and the places they really landed, taken by position.
+
+    `staging_tensors` writes three tensors per run in run order, and `write_gguf` answers one placement per tensor
+    in that same order -- so a run's slice is `order * 3 .. order * 3 + 3` of both lists.  Looking a placement up by
+    *name* instead was the bug: heat picks scattered seats, so one layer splits into two runs, both write
+    `blk.<layer>.ffn_gate_exps.weight`, and the name-keyed `offsets` dict kept only the last placement.  Every group
+    of that layer then planned the same bytes, `bank_split` -- which cuts by the numbers in the plan, the row's place
+    being `row_id - first_row` (`bank_split.hpp:330`) -- cut one of them from the other's offset, and the seat
+    fingerprints came out identical, because both saw the same tensors and the same offsets.
+    """
+    block = len(TENSOR_WHICH)
+    placed = list(layout.get("placed") or [])
+    tensors = list(report["staging_tensors"])[order * block:(order + 1) * block]
+    mine = placed[order * block:(order + 1) * block]
+    if len(tensors) != block or len(mine) != block:
+        raise SystemExit("run %d of layer %d staged %d tensor(s) and the staging file answers %d placement(s): "
+                         "one run, three tensors" % (order + 1, int(run["layer"]), len(tensors), len(mine)))
+    for name, _dims, _type_name, _payload in tensors:
+        if _layer_of(name) != int(run["layer"]):
+            raise SystemExit("run %d of layer %d holds %s, which belongs to another layer: the staging order and "
+                             "the run order are not one list" % (order + 1, int(run["layer"]), name))
+    for (name, _off), (tname, _dims, _t, _p) in zip(mine, tensors):
+        if name != tname:
+            raise SystemExit("the staging file placed %s where run %d of layer %d wrote %s: one tensor, one place"
+                             % (name, order + 1, int(run["layer"]), tname))
+    return tensors, dict(mine)
+
+
+def crystallize_one(report, run, args, out_dir, layout, order=0):
     """One bank set: the plan, the tier's own cut, and the seat name that names it.
 
     The staging file of the run is already laid out (`crystallize`); a set names its own tensors inside it, because
@@ -587,7 +616,7 @@ def crystallize_one(report, run, args, out_dir, layout):
     first_row = int(run["first_row"])
     experts = [int(one) for one in run["experts"]]
     prefix = set_asset_prefix(args.asset_prefix, run)
-    tensors = [one for one in report["staging_tensors"] if _layer_of(one[0]) == layer]
+    tensors, offsets = run_tensors_and_offsets(report, layout, run, order)
     if not tensors:
         raise SystemExit("layer %d answers no staging tensor, so row %d cannot be cut" % (layer, first_row))
     expected = dict((row_id, one) for row_id, one in report["expected_rows"].items()
@@ -595,8 +624,8 @@ def crystallize_one(report, run, args, out_dir, layout):
     if len(expected) != len(experts):
         raise SystemExit("row %d of layer %d staged %d of %d experts: one seat, one row"
                          % (first_row, layer, len(expected), len(experts)))
-    view = one_set_view(report, tensors, layout["offsets"], expected)
-    node_fp = set_fingerprint(tensors, layout["offsets"])
+    view = one_set_view(report, tensors, offsets, expected)
+    node_fp = set_fingerprint(tensors, offsets)
     model_id, why = lh.weave_node(args.model_id_base, node_fp, report["mother_fingerprint"])
     if not model_id:
         raise SystemExit("the seat name cannot be woven: %s" % why)
@@ -651,11 +680,17 @@ def crystallize(report, runs, args, out_dir, mother_paths):
     written_path = os.path.join(scratch, os.path.basename(staging_path)) if scratch else staging_path
     try:
         info = ld.write_gguf(written_path, report["staging_tensors"])
+        placed = [(one[0], one[1] - info["data_start"]) for one in info["placed"]]
         layout = {"staging_path": staging_path, "written_path": written_path, "data_start": info["data_start"],
-                  "offsets": dict((one[0], one[1] - info["data_start"]) for one in info["placed"])}
+                  "placed": placed,
+                  "offsets": dict(placed)}
         report["staging_path"] = staging_path
         report["staging_offsets"] = layout["offsets"]
-        sets = [crystallize_one(report, run, args, out_dir, layout) for run in runs]
+        # A second spelling on purpose: `staging_offsets` is keyed by name, so with one layer split into two runs it
+        # answers one place for a name the staging file carries twice.  This list is the file's own order.
+        report["staging_layout"] = [{"name": name, "off": off} for name, off in layout["placed"]]
+        sets = [crystallize_one(report, run, args, out_dir, layout, order)
+                for order, run in enumerate(runs)]
         report["sets"] = sets
         report["model_ids"] = sorted(set(one["model_id"] for one in sets))
         report["commands"] = [cmd for one in sets for cmd in one["commands"]]

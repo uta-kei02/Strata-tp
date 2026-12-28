@@ -20,9 +20,12 @@ Three ways to choose, and every one of them reads the engine's own answer rather
                             option (`sfnx.cpp:131-266`), so the service dies at start rather than answer 404.  The
                             tally is the same fact one write before a profile would be.  It is a bare array, so the
                             shape has to be named (`--route-layers/--route-experts`) or answered by the portrait.
-                            A tally only ever grows (`sfnx.cpp:740-775`), so a before / after pair of tallies shows a
-                            seat losing places rather than dropping out of the answer: read `gain`, `count_before`
-                            and `count_after` together, and never call a seat that only counted prompt tokens cold.
+                            A tally only ever grows (`sfnx.cpp:740-775`), so a before / after pair is read as a count difference: `gain`
+                            is `count_after - count_before` and the seats that fired most often for the coding
+                            questions come first, with the rank movement kept under `rank_gain`
+                            (run/20261228-104405 picked eight tied L0 seats while the +3,892 leaders waited).
+                            `tie_width_at_cut` says how many seats tie with the last chosen one, and a seat that
+                            only counted prompt tokens is still heat.
 
 An `/api/expert-heat` answer carries ranks and nothing else -- no counts, no "is in VRAM right now" flag
 (`expert_heat.py:5-7`, and `placement.hpp:49` says the profile file "carries a ranking and no counts").  So this
@@ -88,41 +91,65 @@ def _index(fields):
     return dict(((s["layer"], s["expert"]), s) for s in kc.ranked_seats(fields))
 
 
-def pick(before, after=None, top_k=DEFAULT_TOP_K, est_kib=None):
+def pick(before, after=None, top_k=DEFAULT_TOP_K, est_kib=None, counts_before=None, counts_after=None):
     """The top-k seats and the reason there are not k of them.
 
-    A before / after pair ranks by rank-after minus rank-before when both snapshots rank the pair (a pair that got
-    hotter for code has a positive gain), and a pair only the "after" snapshot ranks sorts first of all: it lit up
-    for the coding questions and was not ranked by the ordinary conversation at all.  With one snapshot the rank
-    itself is the order.  Ties always fall on (layer, expert), so two runs answer the same seats."""
+    A routes tally carries the engine's own pick counts, so a pair of tallies is ordered by `count_after -
+    count_before`: the seats that fired most often while the coding questions ran.  Ranking alone was the old order,
+    and on a tally that is a trap -- a pair the "before" snapshot did not place carries rank -1, and the sentinel
+    `(ranked_before + 1)` beat every real movement.  run/20261228-104405 has 3,875 such pairs (23,213 ranked after minus 19,338 ranked before): all eight chosen
+    seats answered `+19339`, all eight tied, and the (layer, expert) tie-break handed the fork eight L0 seats worth
+    +7..+163 fires while the real leaders (+3,892 down to +3,064) never got a look-in.
+
+    So the counts decide when they are there, and the rank movement rides along under `rank_gain` as the
+    tie-breaker.  An `/api/expert-heat` answer carries ranks and no counts (`expert_heat.py:5-7`), so there the rank
+    delta stays the order exactly as it was.  Ties always fall on (layer, expert), and two runs answer the same
+    seats either way."""
     b_idx = _index(before)
+    experts = before["experts"]
+    ranked = []
     if after is None:
-        scored = [(s["rank"], s["layer"], s["expert"], s["rank"], s["rank"])
-                for s in b_idx.values()]
+        for (layer, expert), one in b_idx.items():
+            ranked.append((int(one["rank"]), 0, 0, layer, expert, int(one["rank"]), int(one["rank"])))
     else:
         a_idx = _index(after)
-        seats = set(b_idx) | set(a_idx)
-        scored = []
-        for layer, expert in seats:
-            rb = b_idx.get((layer, expert), {}).get("rank", -1)
-            ra = a_idx.get((layer, expert), {}).get("rank", -1)
+        with_counts = counts_before is not None and counts_after is not None
+        for layer, expert in set(b_idx) | set(a_idx):
+            rb = int(b_idx.get((layer, expert), {}).get("rank", -1))
+            ra = int(a_idx.get((layer, expert), {}).get("rank", -1))
             if ra < 0:
                 continue                                      # cooled out of the answer: not a candidate
-            gain = (rb - ra) if rb >= 0 else (int(before["ranked"]) + 1)
-            scored.append((-gain, layer, expert, rb, ra))
-    scored.sort()
-    chosen = scored[:int(top_k)]
+            rank_gain = (rb - ra) if rb >= 0 else (int(before["ranked"]) + 1)
+            row = layer * experts + expert
+            delta = (int(counts_after[row]) - int(counts_before[row])) if with_counts else rank_gain
+            ranked.append((-delta, -rank_gain, rank_gain, layer, expert, rb, ra))
+    ranked.sort()
     seats = []
-    for order, item in enumerate(chosen):
-        key_gain, layer, expert, rank_before, rank_after = item
+    for order, item in enumerate(ranked[:int(top_k)]):
+        lead, _rank_key, rank_gain, layer, expert, rank_before, rank_after = item
         seats.append({"layer": layer, "expert": expert,
                       "rank": rank_after if after is not None else rank_before,
                       "rank_before": rank_before, "rank_after": rank_after,
-                      "gain": (-key_gain) if after is not None else 0,
+                      "gain": (-lead) if after is not None else 0,
+                      "rank_gain": rank_gain if after is not None else 0,
                       "order": order,
-                      "row": layer * before["experts"] + expert,
+                      "row": layer * experts + expert,
                       "est_kib": est_kib})
     return seats
+
+
+def tie_width(seats, counts_before, counts_after):
+    """How many candidate seats tie with the last seat this run chose, by fire-count delta.
+
+    The number a reader needs next to the seat list: one chosen seat whose delta is tied 3,875 ways means the
+    tally cannot tell which of them is the hot one, and `--top-k` is a coin toss dressed as a ranking."""
+    if not seats or counts_before is None or counts_after is None:
+        return None
+    if len(counts_before) != len(counts_after):
+        return None
+    cut = int(seats[-1].get("gain") or 0)
+    return sum(1 for i in range(len(counts_before))
+               if int(counts_after[i]) > 0 and int(counts_after[i]) - int(counts_before[i]) == cut)
 
 
 def build(before_doc, after_doc=None, top_k=DEFAULT_TOP_K, hint=None, mother_fp=""):
@@ -148,8 +175,8 @@ def build(before_doc, after_doc=None, top_k=DEFAULT_TOP_K, hint=None, mother_fp=
     if hint is not None and (nl, ne) != (before["layers"], before["experts"]):
         return None, ("the portrait describes %s layers x %s experts and the engine answered %d x %d: one mother, "
                       "one shape" % (nl, ne, before["layers"], before["experts"]))
-    seats = pick(before, after, top_k=top_k, est_kib=est)
     counts_before, counts_after = _counts(before_doc), _counts(after_doc)
+    seats = pick(before, after, top_k=top_k, est_kib=est, counts_before=counts_before, counts_after=counts_after)
     for one in seats:
         if counts_before is not None:
             one["count_before"] = counts_before[one["row"]]
@@ -167,6 +194,10 @@ def build(before_doc, after_doc=None, top_k=DEFAULT_TOP_K, hint=None, mother_fp=
     report = {"stage": STAGE, "top_k": int(top_k), "mode": "before_after" if after is not None else "single",
               "layers": before["layers"], "experts_per_layer": before["experts"],
               "ranked_before": before["ranked"], "ranked_after": (after or {}).get("ranked"),
+              "order_by": ("rank" if after is None else
+                           ("count_delta" if (counts_before is not None and counts_after is not None)
+                            else "rank_delta")),
+              "tie_width_at_cut": tie_width(seats, counts_before, counts_after),
               "mother_fingerprint": mother_fp or "",
               "est_kib_per_row": est,
               "est_total_mib": (round(sum(s["est_kib"] for s in seats) / 1024.0, 3) if est is not None else None),

@@ -93,12 +93,16 @@ class RoutesTally(unittest.TestCase):
         with open(out, encoding="utf-8") as fh:
             doc = json.load(fh)
         self.assertEqual(doc["heat_source"], "routes")
-        # first the pair that only the coding run picked, then the one that held its place, then the one that
-        # lost places to it -- the tie rule is (gain, layer, expert), so a repeat run answers the same order
-        self.assertEqual([(one["layer"], one["expert"]) for one in doc["seats"]], [(2, 3), (0, 0), (1, 1)])
-        self.assertEqual([one["gain"] for one in doc["seats"]], [3, -1, -1])
-        self.assertEqual([one.get("count_before") for one in doc["seats"]], [0, 5, 30])
-        self.assertEqual([one.get("count_after") for one in doc["seats"]], [500, 6, 32])
+        # a tally carries counts, so the order is the count difference: +500 for the pair only the coding run
+        # picked, then +2 for (1,1), then +1 for (0,0).  Ranking alone sorted the two place-losers by
+        # (layer, expert) instead; the movement stays visible under rank_gain, and the repeat-run order is fixed.
+        self.assertEqual(doc["order_by"], "count_delta")
+        self.assertEqual([(one["layer"], one["expert"]) for one in doc["seats"]], [(2, 3), (1, 1), (0, 0)])
+        self.assertEqual([one["gain"] for one in doc["seats"]], [500, 2, 1])
+        self.assertEqual([one["rank_gain"] for one in doc["seats"]], [3, -1, -1])
+        self.assertEqual(doc["tie_width_at_cut"], 1)
+        self.assertEqual([one.get("count_before") for one in doc["seats"]], [0, 30, 5])
+        self.assertEqual([one.get("count_after") for one in doc["seats"]], [500, 32, 6])
         self.assertEqual(doc["inputs"]["routes"], before)
 
     def test_the_shape_can_come_from_the_portrait(self):
@@ -246,3 +250,61 @@ class CommandLine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TallyOrdersByFires(unittest.TestCase):
+    """A before / after pair of tallies is ordered by the fires it counted, not by the places.
+
+    `run/20261228-104405` asked for eight hot seats and got eight L0 seats answering `+19339` each: the gain was the
+    sentinel a pair the "before" snapshot did not place carries (`ranked_before + 1` = 19,338 + 1), 3,875 pairs tied
+    on it, and the (layer, expert) tie-break took the first eight.  The tally itself knows better -- the engine's own
+    pick counts say +3,892 down to +3,064 waited outside the eight, and the eight that were forked moved +7..+163.
+    So the counts decide when they exist (`--routes`), and a rank-only answer keeps the order it always had."""
+
+    LAYERS, EXPERTS = 3, 8
+
+    def setUp(self):
+        quiet = ([(0, e, 400 - e) for e in range(self.EXPERTS - 1)]
+                 + [(1, e, 300 - e) for e in range(self.EXPERTS - 2)])
+        self.before = [(2, 7, 100)] + quiet
+        self.after = [(2, 7, 200)] + quiet + [(0, 7, 5), (1, 7, 4)]
+
+    def test_the_pair_that_fired_most_is_first_even_when_it_never_moved(self):
+        report, why = lh.build(heat_from(self.before, self.LAYERS, self.EXPERTS),
+                               heat_from(self.after, self.LAYERS, self.EXPERTS), top_k=3)
+        self.assertEqual(why, "")
+        self.assertEqual(report["order_by"], "count_delta")
+        self.assertEqual([(one["layer"], one["expert"]) for one in report["seats"]], [(2, 7), (0, 7), (1, 7)])
+        self.assertEqual([one["gain"] for one in report["seats"]], [100, 5, 4])
+        self.assertEqual([one["count_before"] for one in report["seats"]], [100, 0, 0])
+        self.assertEqual([one["count_after"] for one in report["seats"]], [200, 5, 4])
+        # the places still ride along, and here they say the opposite: the pair that fired hardest is the one
+        # pair of the three that did not move at all
+        self.assertEqual([one["rank_gain"] for one in report["seats"]], [0, 15, 15])
+
+    def test_an_answer_with_places_only_keeps_the_rank_order_it_always_had(self):
+        before = dict((k, v) for k, v in heat_from(self.before, self.LAYERS, self.EXPERTS).items() if k != "counts")
+        after = dict((k, v) for k, v in heat_from(self.after, self.LAYERS, self.EXPERTS).items() if k != "counts")
+        report, why = lh.build(before, after, top_k=3)
+        self.assertEqual(why, "")
+        self.assertEqual(report["order_by"], "rank_delta")
+        self.assertEqual([(one["layer"], one["expert"]) for one in report["seats"]], [(0, 7), (1, 7), (0, 0)])
+        self.assertEqual([one["gain"] for one in report["seats"]], [15, 15, 0])
+        self.assertIsNone(report["tie_width_at_cut"])
+        single, _ = lh.build(before, top_k=2)
+        self.assertEqual(single["order_by"], "rank")
+        self.assertIsNone(single["tie_width_at_cut"])
+
+    def test_the_tie_width_says_when_the_tally_cannot_choose(self):
+        """Three seats that gained the same number of fires are one ranking only by spelling."""
+        report, _ = lh.build(heat_from([(0, 0, 5)], 3, 4),
+                             heat_from([(0, 0, 5), (1, 1, 7), (1, 2, 7), (1, 3, 7)], 3, 4), top_k=3)
+        self.assertEqual([one["gain"] for one in report["seats"]], [7, 7, 7])
+        self.assertEqual([(one["layer"], one["expert"]) for one in report["seats"]], [(1, 1), (1, 2), (1, 3)])
+        self.assertEqual(report["tie_width_at_cut"], 3)
+
+    def test_a_seat_the_second_run_never_fired_is_not_hot(self):
+        report, _ = lh.build(heat_from([(0, 0, 9), (1, 1, 3)], 3, 4),
+                             heat_from([(0, 0, 9), (1, 1, 5), (2, 2, 5)], 3, 4), top_k=2)
+        self.assertEqual([(one["layer"], one["expert"]) for one in report["seats"]], [(2, 2), (1, 1)])
+        self.assertEqual([one["gain"] for one in report["seats"]], [5, 2])

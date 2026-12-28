@@ -503,20 +503,25 @@ def verify_unchanged(before, after=None):
 
 # ------------------------------------------------------------------ the answer's own health
 _MOJIBAKE = "\ufffd"
-_NAN_WORDS = ("nan", "inf")
+_NAN_WORD = re.compile(r"\b(?:nan|inf|infinity)\b", re.I)
 
 
 def text_health(text):
     """Counters the Gate C sanity line counts, in the same shape: mojibake, non-ASCII, control, NaN words.
 
     8b-1 re-reads these numbers rather than trusting a model's prose: a crystal that broke the decode shows up
-    here before it shows up in a diff of wording."""
+    here before it shows up in a diff of wording.
+
+    "the same shape" is the runner's own test, not a substring count: `run_gatec_step1.sh:1392` and `:1545` ask
+    `re.search(r"\b(nan|inf|infinity)\b", ..., re.I)`.  Counting bare substrings called the ordinary English
+    sentence "...a byte is a unit of digital **inf**ormation..." one NaN word, and the Gate refused a general
+    conversation that had nothing wrong with it (run/20261228-104405: `s8b1_general_baseline` pass@1 1.0 / 破綻 0,
+    gate refusal "mojibake 0, control 0, NaN words 1")."""
     body = text if isinstance(text, str) else ""
     control = sum(1 for ch in body if ord(ch) < 0x20 and ch not in "\t\n\r")
     non_ascii = sum(1 for ch in body if ord(ch) >= 0x80)
-    lowered = body.lower()
     return {"chars": len(body), "replacement": body.count(_MOJIBAKE), "non_ascii": non_ascii,
-            "control": control, "nan_words": sum(lowered.count(w) for w in _NAN_WORDS)}
+            "control": control, "nan_words": len(_NAN_WORD.findall(body))}
 
 
 def first_primes(count):

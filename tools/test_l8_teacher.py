@@ -318,3 +318,131 @@ class AskedWithThePricesOfTheSet(unittest.TestCase):
         self.assertEqual(why, "")
         self.assertEqual([one["max_tokens"] for one in self.bodies],
                          [int(one["max_tokens"]) for one in items])
+
+
+class AskedWithoutTheThinkingBlock(unittest.TestCase):
+    """The pilot asks with the thinking block off, and records that it did.
+
+    `run/20261228-104405` spent all 256 tokens on reasoning for 13 of its 14 coding questions and left `content`
+    empty; a probe reply showed the same split the other way (`det_s8b1base.json`: 173 completion tokens, of which
+    `usage.completion_tokens_details.reasoning_tokens` says 97).  `terminal/serve/frontend.py:773-778` reads a
+    client's `reasoning_effort` and `effort_kwargs` turns "none" into the template's off kwargs, so a run can ask
+    both sides of a comparison cold -- and must not reuse an answer taken warm for one taken cold."""
+
+    class _Reply:
+        payload = {"choices": [{"message": {"content": "def solve(x):\n    return x * 2\n"},
+                                "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52,
+                             "completion_tokens_details": {"reasoning_tokens": 9}}}
+
+        def read(self):
+            return json.dumps(self.payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def setUp(self):
+        self.saved = urllib.request.urlopen
+        self.bodies = []
+        self.item = {"id": "q1", "kind": "coding", "check": "python", "prompt": "write it"}
+
+        def fake(req, timeout=None):
+            self.bodies.append(json.loads(req.data.decode("utf-8")))
+            return AskedWithoutTheThinkingBlock._Reply()
+
+        urllib.request.urlopen = fake
+
+    def tearDown(self):
+        urllib.request.urlopen = self.saved
+
+    def test_the_effort_is_sent_and_the_replys_own_numbers_are_kept(self):
+        record, why = lt.ask("http://127.0.0.1:1", self.item, reasoning_effort="none")
+        self.assertEqual(why, "")
+        self.assertEqual(self.bodies[0]["reasoning_effort"], "none")
+        self.assertEqual(record["reasoning_effort"], "none")
+        self.assertEqual((record["completion_tokens"], record["reasoning_tokens"]), (12, 9))
+        self.assertEqual(record["prompt_tokens"], 40)
+        self.assertGreaterEqual(record["elapsed_s"], 0.0)
+
+    def test_an_effort_not_named_asks_the_endpoints_own_default(self):
+        record, _ = lt.ask("http://127.0.0.1:1", self.item)
+        self.assertNotIn("reasoning_effort", self.bodies[0])
+        self.assertEqual(record["reasoning_effort"], "")
+
+    def test_an_answer_taken_with_thinking_on_is_not_reused_for_one_taken_with_it_off(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        cache = os.path.join(room, "cache.jsonl")
+        self.assertNotEqual(lt.prompt_sha(self.item), lt.prompt_sha(self.item, reasoning_effort="none"))
+        warm, why = lt.collect([self.item], base_url="http://127.0.0.1:1", cache_path=cache)
+        self.assertEqual(why, "")
+        self.assertEqual((warm["asked"], warm["reused"]), (1, 0))
+        again, _ = lt.collect([self.item], base_url="http://127.0.0.1:1", cache_path=cache)
+        self.assertEqual((again["asked"], again["reused"]), (0, 1), "the same question was asked twice")
+        cold, _ = lt.collect([self.item], base_url="http://127.0.0.1:1", cache_path=cache,
+                             reasoning_effort="none")
+        self.assertEqual((cold["asked"], cold["reused"]), (1, 0),
+                         "an answer taken with thinking on was reused as one taken with it off")
+        self.assertEqual(cold["reasoning_effort"], "none")
+
+    def test_a_run_totals_the_thinking_and_the_seconds_it_spent(self):
+        room = _tmp()
+        self.addCleanup(_cleanup, room)
+        out, _ = lt.collect([self.item], base_url="http://127.0.0.1:1",
+                            cache_path=os.path.join(room, "cache.jsonl"), reasoning_effort="none")
+        self.assertEqual(out["asked_tokens"], 12)
+        self.assertEqual(out["reasoning_tokens"], 9)
+        self.assertIsInstance(out["elapsed_s"], float)
+        self.assertGreaterEqual(out["elapsed_s"], 0.0)
+
+
+class ThinkingIsNotAnAnswer(unittest.TestCase):
+    """An answer that never reached `content` is not prose to be exec'd.
+
+    The scorer read `content or reasoning_content`, so 13 ordinary English thinking blocks became 13 lines of
+    `SyntaxError: unterminated string literal` and pass@1 read 0.071429 (1/14) for a model that had simply run out
+    of tokens before answering -- `resp_coding_before.jsonl` answers `content=""`, `finish_reason=length`,
+    `reasoning_content` 715..1,253 characters on 13 of 14 questions."""
+
+    ITEMS = [{"id": "cold-thought", "kind": "coding", "check": "python", "prompt": "double it",
+              "test": "def check(ns):\n    return ns['solve'](2) == 4\n"}]
+
+    def test_a_thinking_only_answer_fails_by_name_and_not_with_a_syntax_error(self):
+        out = lt.grade(self.ITEMS, [{"id": "cold-thought", "content": "", "finish_reason": "length",
+                                     "reasoning_content": "Let me think about this. First I will open a list, "
+                                                          "then I will walk it, and then I will",
+                                     "reasoning_tokens": 256, "completion_tokens": 256}])
+        self.assertEqual(out["pass_at_1"], 0.0)
+        self.assertEqual((out["answered"], out["broken"], out["thinking_only"]), (1, 1, 1))
+        row = out["rows"][0]
+        self.assertIn("reasoning_content", row["why"])
+        self.assertNotIn("SyntaxError", row["why"])
+        self.assertEqual(row["chars"], 0)
+        self.assertEqual(row["health"]["chars"], 0)
+        self.assertGreater(row["reasoning_chars"], 0)
+        self.assertEqual(row["reasoning_tokens"], 256)
+
+    def test_an_answer_with_nothing_in_either_field_is_simply_empty(self):
+        out = lt.grade(self.ITEMS, [{"id": "cold-thought", "content": "", "reasoning_content": "   ",
+                                     "finish_reason": "length"}])
+        self.assertEqual(out["rows"][0]["why"], "the answer is empty")
+        self.assertFalse(out["rows"][0]["thinking_only"])
+
+    def test_the_thinking_next_to_an_answer_does_not_become_the_answer(self):
+        out = lt.grade(self.ITEMS, [{"id": "cold-thought", "finish_reason": "stop",
+                                     "content": "def solve(x):\n    return x * 2\n",
+                                     "reasoning_content": "some prose that would never compile"}])
+        self.assertEqual(out["pass_at_1"], 1.0)
+        self.assertEqual(out["thinking_only"], 0)
+        self.assertEqual(out["rows"][0]["chars"], len("def solve(x):\n    return x * 2\n"))
+
+    def test_the_shipped_coding_set_leaves_room_for_an_answer(self):
+        """256 was the thinking's budget, not the answer's: the set has to price an answer."""
+        items = lt.load_items(lt.set_path("coding"))
+        self.assertEqual(len(items), 14)
+        for one in items:
+            self.assertGreaterEqual(int(one.get("max_tokens") or 0), 512,
+                                    "%s leaves no room past the thinking block" % one["id"])

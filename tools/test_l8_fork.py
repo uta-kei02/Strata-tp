@@ -42,11 +42,19 @@ def _cleanup(path):
 
 
 def _blocks(count, seed):
-    """`count` Q8_0 blocks of 32 values: a 2-byte scale and 16 bytes of quants, all of them data."""
+    """`count` Q8_0 blocks of 32 values: a 2-byte scale and 32 bytes of quants, all of them data.
+
+    34 bytes, because that is what a Q8_0 block is (`tools/l7_distill.py:81` keeps `Q8_0: (32, 34)`, the same
+    number `ggml_row_size()` answers).  An earlier draft wrote 18-byte blocks -- a Q4_0 block -- so every tensor
+    in the fixture was 4,608 bytes where its own dims ask for 8,704.  Every digest still matched, because both
+    sides of those comparisons read with the reader's own stride; what broke was a seat far enough into a shard
+    to walk off the end of the file, which is exactly what eight scattered seats do: `read_expert_block` asks for
+    `row_bytes("Q8_0", 2048)` = 2,176 bytes at `blk.1.ffn_down_exps.weight` expert 3, and an 18-byte fixture said
+    `short read of 2176 byte(s) at 31360 in eightmother-00001-of-00002.gguf`."""
     out = b""
     for block in range(count):
         scale = struct.pack("<H", (seed * 7 + block * 13) & 0xFFFF)
-        quants = bytes(((seed + block * 31 + k * 17) & 0xFF) for k in range(16))
+        quants = bytes(((seed + block * 31 + k * 17) & 0xFF) for k in range(32))
         out += scale + quants
     return out
 
@@ -218,6 +226,8 @@ class SeatFingerprint(unittest.TestCase):
 
 
 class MotherBytes(unittest.TestCase):
+    """The mother's own bytes, read the way the tier reads them."""
+
     def setUp(self):
         self.room = _tmp()
         self.addCleanup(_cleanup, self.room)
@@ -226,6 +236,20 @@ class MotherBytes(unittest.TestCase):
 
     def tearDown(self):
         self.reader.close()
+
+    def test_a_declared_tensor_holds_the_bytes_its_dims_and_type_promise(self):
+        """A fixture that declares Q8_0 rows it does not carry proves nothing about a far-away seat.
+
+        `read_expert_block` slices by `row_bytes(type, values)` (`tools/l8_fork.py:255-284`), which is what the
+        engine's `ggml_row_size` answers too, so a body shorter than the declaration is invisible until a seat's
+        slice crosses the end of the file."""
+        for name, held in self.mother["layout"].items():
+            values = 1
+            for dim in held["dims"]:
+                values *= int(dim)
+            self.assertEqual(int(held["bytes"]), lf.ld.row_bytes(self.reader.type_of(name), values),
+                             "%s declares %r at %s and carries %s byte(s)"
+                             % (name, held["dims"], self.reader.type_of(name), held["bytes"]))
 
     def test_one_experts_block_is_the_mothers_own_slice(self):
         name = "blk.1.ffn_gate_exps.weight"
@@ -708,3 +732,109 @@ class DryRun(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+@unittest.skipUnless(HAVE_WRITER, "the crystallization cases ask the tier's own writer to cut")
+class EightNonNeighbourSeatsAcrossShards(unittest.TestCase):
+    """The pilot's own shape: eight hot seats, no neighbours, in a mother laid out as two shards.
+
+    `ShardedMother` seats three pairs and two of them are neighbours.  The pilot does not: `run/20261228-104405`
+    chose L0 experts 11, 18, 26, 27, 28, 33, 38 and 39, no two of them adjacent, and its mother is
+    `...-00001-of-00002.gguf` next to `...-00002-of-00002.gguf`.  Eight scattered seats split every layer into two
+    runs and read both files, so a run that only works for one clean run of neighbours cannot pass this."""
+
+    PAIRS = [(0, 0), (0, 2), (0, 3), (1, 1), (1, 3), (2, 0), (2, 2), (2, 3)]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.room = _tmp("l8fork-eight-")
+        cls.mother = write_q8_mother_shards(cls.room, base="eightmother", split_layer=2)
+        cls.portrait_path = os.path.join(cls.room, "portrait.json")
+        kc.dump_json(cls.portrait_path, portrait_for_shards(cls.mother))
+        cls.seats_path = os.path.join(cls.room, "seats.json")
+        kc.dump_json(cls.seats_path, seats_doc(cls.PAIRS))
+        cls.out = os.path.join(cls.room, "out")
+        cls.graduates = os.path.join(cls.out, "graduates.txt")
+        cls.meta = os.path.join(cls.out, "meta.json")
+        cls.saved_env = dict(os.environ)
+        os.environ["ZB128_HDD"] = os.path.join(cls.room, "hdd")
+        cls.before = kc.snapshot_paths(cls.mother["paths"])
+        cls.rc, cls.report = cls.run_fork(cls.mother["paths"][0], cls.out)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.clear()
+        os.environ.update(cls.saved_env)
+        _cleanup(cls.room)
+
+    @classmethod
+    def run_fork(cls, mother_gguf, out_dir):
+        import io
+        import contextlib
+        os.environ["ZB128_L8_OUT"] = out_dir
+        os.environ["ZB128_L8_STAGING"] = os.path.join(out_dir, "l8fork-staging.gguf")
+        argv = ["--seats", cls.seats_path, "--mother-gguf", mother_gguf, "--mother-hint",
+                cls.portrait_path, "--out-dir", out_dir, "--model-id-base", "l8eight",
+                "--bank-split", BANK_SPLIT, "--l7-adopt", L7_ADOPT,
+                "--graduates-out", os.path.join(out_dir, "graduates.txt"),
+                "--meta-out", os.path.join(out_dir, "meta.json")]
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = lf.main(argv)
+        payload = buffer.getvalue().strip().splitlines()
+        return rc, (json.loads(payload[-1]) if payload else {})
+
+    def test_eight_scattered_seats_cut_six_bank_sets_and_read_both_shards(self):
+        self.assertEqual(self.rc, 0, self.report)
+        self.assertTrue(self.report["ok"], self.report)
+        self.assertEqual([one["first_row"] for one in self.report["sets"]], [0, 2, 5, 7, 8, 10],
+                         "one bank set per contiguous run, and none of these eight seats are neighbours")
+        self.assertEqual([one["experts"] for one in self.report["sets"]], [1, 2, 1, 1, 1, 2])
+        self.assertEqual(self.report["identity_rows"], 8)
+        for one in self.report["sets"]:
+            self.assertEqual((one["bank_split"]["rc"], one["verify"]["rc"]), (0, 0), one)
+            if os.path.isfile(L7_ADOPT):
+                self.assertEqual((one.get("adopt") or {}).get("rc"), 0, one.get("adopt"))
+        names = sorted(os.path.basename(one) for one in self.mother["paths"])
+        self.assertEqual(sorted(self.report["mother_reads"]["shards"]), names,
+                         "eight seats spread over two files opened only one of them")
+        per = dict((one["shard"], one) for one in self.report["mother_reads"]["per_shard"])
+        for name in names:
+            self.assertGreater(per[name]["bytes"], 0, "%s never showed a read of its own" % name)
+
+    def test_two_runs_of_one_layer_are_two_different_seats(self):
+        """Heat scatters seats, so one layer becomes several assets -- and each asset needs its own seat.
+
+        Both runs of a layer write `blk.<layer>.ffn_*_exps.weight`, and `bank_split` numbers a row by its place in
+        the group (`bank_split.hpp:330` reads `row_id - first_row`), so a plan that took another run's offsets cut
+        the wrong bytes and a fingerprint that saw the same tensors twice named two different assets the same."""
+        ids = [one["model_id"] for one in self.report["sets"]]
+        self.assertEqual(len(set(ids)), len(ids), "two sets share one @mf seat")
+        self.assertEqual(len(self.report["model_ids"]), 6)
+        for one in self.report["sets"]:
+            self.assertEqual(sorted(int(key) for key in one["rows"]),
+                             list(range(one["first_row"], one["first_row"] + one["experts"])),
+                             "set %s does not number its rows the way the tier cuts them" % one["asset_prefix"])
+        self.assertEqual(sorted(int(key) for one in self.report["sets"] for key in one["rows"]),
+                         [kc.row_of(layer, expert, EXPERTS) for layer, expert in self.PAIRS])
+
+    def test_the_graduates_and_banks_a_gate_reads_are_all_eight_seats(self):
+        meta, why = kc.load_json(self.meta)
+        self.assertEqual(why, "")
+        with open(self.graduates, encoding="utf-8") as fh:
+            rows, problems = kc.check_graduates(fh.read(), self.graduates)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(rows), 8)
+        banks, byte_problems = lg.verify_bytes(meta, rows, self.out)
+        self.assertEqual(byte_problems, [], banks)
+        self.assertEqual(len([one for one in banks if one.endswith(".bank128")]), 6, banks)
+
+    def test_the_staging_file_and_the_knobs_still_name_one_place(self):
+        self.assertEqual(self.report["staging_path"], os.path.join(self.out, "l8fork-staging.gguf"))
+        for one in self.report["sets"]:
+            self.assertEqual(one["plan"]["source"]["path_knob"], "${ZB128_L8_STAGING}")
+            self.assertEqual(one["plan"]["manifest"]["original_knob"], "${ZB128_L8_OUT}/l8fork-staging.gguf")
+
+    def test_both_shards_did_not_move(self):
+        self.assertEqual(kc.verify_unchanged(self.before), [])
+        self.assertTrue(self.report["mother_unchanged"])

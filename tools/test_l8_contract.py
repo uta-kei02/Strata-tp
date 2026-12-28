@@ -294,6 +294,22 @@ class TextHealth(unittest.TestCase):
         self.assertEqual(health["nan_words"], 2)
         self.assertEqual(kc.text_health("2, 3, 5, 7")["replacement"], 0)
 
+    def test_an_ordinary_english_word_is_not_a_nan_word(self):
+        """The Gate refused a healthy general answer because "inf" sits inside "information".
+
+        `run/20261228-104405`: `s8b1_general_baseline` answered pass@1 1.0 / 破綻 0 and the Gate still closed with
+        "the general answer carries mojibake 0, control 0, NaN words 1".  The runner's own sanity gate asks for the
+        *word* (logs/tmp/gatec_step1/run_gatec_step1.sh:1392 and :1545 use `\\b(nan|inf|infinity)\\b`), so this
+        reader has to count the same way."""
+        sentence = ("A byte is a unit of digital information that typically consists of eight bits. It is commonly "
+                    "used to represent a single character, such as a letter or number, in computer systems.")
+        self.assertEqual(kc.text_health(sentence)["nan_words"], 0)
+        self.assertEqual(kc.text_health(sentence)["replacement"], 0)
+        for probe, want in (("NaN", 1), ("inf", 1), ("float('inf')", 1), ("nan out of range", 1),
+                            ("Infinity", 1), ("information", 0), ("inference", 0), ("Nancy", 0),
+                            ("the bank is infinite", 0)):
+            self.assertEqual(kc.text_health(probe)["nan_words"], want, probe)
+
     def test_primes_are_counted_from_the_first_number(self):
         self.assertEqual(kc.first_primes(6), [2, 3, 5, 7, 11, 13])
         self.assertTrue(kc.is_prime_prefix(kc.number_list("2, 3, 5"), 3))

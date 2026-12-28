@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -238,29 +239,44 @@ def messages_for(item, system=""):
     return msgs
 
 
-def prompt_sha(item, system=""):
-    return hashlib.sha256(json.dumps(messages_for(item, system), sort_keys=True, ensure_ascii=False)
+def prompt_sha(item, system="", reasoning_effort=""):
+    """The cache key's hash.  A reasoning effort is part of the question: an answer taken with thinking on is not
+    the same measurement as one taken with thinking off, so it must not be reused from the cache."""
+    payload = {"messages": messages_for(item, system), "reasoning_effort": str(reasoning_effort or "")}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False)
                           .encode("utf-8")).hexdigest()
 
 
-def ask(base_url, item, model="", system="", temperature=0.0, max_tokens=DEFAULT_MAX_TOKENS, timeout_s=600.0):
+def ask(base_url, item, model="", system="", temperature=0.0, max_tokens=DEFAULT_MAX_TOKENS, timeout_s=600.0,
+        reasoning_effort=""):
     """(record, reason) for one question against one OpenAI-compatible endpoint.
 
     `content` is the answer; when only `reasoning_content` came back the answer is empty and that is recorded as
     it is, because an answer that spent its whole budget thinking has not answered (`server.py` hands the same
-    shape to the browser, and `tools/l7_synth.py:438-439` falls back there for prose)."""
+    shape to the browser, and `tools/l7_synth.py:438-439` falls back there for prose).
+
+    `reasoning_effort` is the client's own switch for that thinking (`terminal/serve/frontend.py:773-778` reads
+    `reasoning_effort` / `reasoning.effort` and `effort_kwargs` turns "none" into the template's off kwargs), and
+    the pilot asks both sides of a comparison with the same value.  What came back is recorded next to it --
+    `reasoning_tokens` / `completion_tokens` / `elapsed_s` -- so a run shows whether thinking actually stopped
+    instead of leaving the reader to guess it from a truncated answer (run/20261228-104405: 13 of 14 coding answers
+    spent all 256 tokens thinking and never reached `content`)."""
     body = {"messages": messages_for(item, system), "temperature": float(temperature),
             "max_tokens": int(max_tokens)}
     if model:
         body["model"] = model
+    if reasoning_effort:
+        body["reasoning_effort"] = str(reasoning_effort)
     url = str(base_url).rstrip("/") + "/v1/chat/completions"
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
+    started = time.time()
     try:
         with urllib.request.urlopen(req, timeout=float(timeout_s)) as done:
             doc = json.loads(done.read().decode("utf-8"))
     except Exception as exc:                                        # noqa: BLE001 - refused is an answer
         return None, "%s: %s" % (url, exc)
+    elapsed = round(time.time() - started, 1)
     choices = doc.get("choices") or []
     if not choices:
         return None, "%s answered with no choice: %s" % (url, json.dumps(doc)[:200])
@@ -269,9 +285,17 @@ def ask(base_url, item, model="", system="", temperature=0.0, max_tokens=DEFAULT
     reasoning = message.get("reasoning_content")
     if content is None and not reasoning:
         return None, "%s answered a message with neither content nor reasoning_content" % url
+    usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
+    detail = usage.get("completion_tokens_details")
+    detail = detail if isinstance(detail, dict) else {}
     return {"content": content if isinstance(content, str) else "",
             "reasoning_content": reasoning if isinstance(reasoning, str) else "",
-            "finish_reason": str(choices[0].get("finish_reason") or "")}, ""
+            "finish_reason": str(choices[0].get("finish_reason") or ""),
+            "reasoning_effort": str(reasoning_effort or ""),
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "reasoning_tokens": int(detail.get("reasoning_tokens") or 0),
+            "elapsed_s": elapsed}, ""
 
 
 def load_cache(path):
@@ -310,7 +334,7 @@ def write_cache(path, cache):
 
 
 def collect(items, role="mother", base_url="", cache_path="", system="", model="", dry_run=False,
-           max_tokens=DEFAULT_MAX_TOKENS, temperature=0.0):
+           max_tokens=DEFAULT_MAX_TOKENS, temperature=0.0, reasoning_effort=""):
     """(records, reason).  A cached answer is reused; an uncached one needs an endpoint, and `--dry-run` refuses to ask.
 
     A question that carries its own `max_tokens` is asked with that number, because the shipped sets price a greeting
@@ -319,8 +343,9 @@ def collect(items, role="mother", base_url="", cache_path="", system="", model="
     if why:
         return None, why
     records, asked = [], 0
+    asked_tokens = thought_tokens = seconds = 0.0
     for item in items:
-        sha = prompt_sha(item, system)
+        sha = prompt_sha(item, system, reasoning_effort)
         key = (str(item["id"]), role, sha)
         if key in cache:
             records.append(cache[key])
@@ -332,10 +357,13 @@ def collect(items, role="mother", base_url="", cache_path="", system="", model="
         if not base_url:
             return None, ("%s has no cached answer for %s and no --base-url to ask" % (role, item["id"]))
         got, why = ask(base_url, item, model=model, system=system, temperature=temperature,
-                       max_tokens=int(item.get("max_tokens") or max_tokens))
+                       max_tokens=int(item.get("max_tokens") or max_tokens), reasoning_effort=reasoning_effort)
         if got is None:
             return None, why
         asked += 1
+        asked_tokens += int(got.get("completion_tokens") or 0)
+        thought_tokens += int(got.get("reasoning_tokens") or 0)
+        seconds += float(got.get("elapsed_s") or 0.0)
         record = {"id": str(item["id"]), "role": role, "prompt_sha": sha, "model": model or "",
                   "check": str(item.get("check") or ""), **got}
         cache[key] = record
@@ -345,6 +373,8 @@ def collect(items, role="mother", base_url="", cache_path="", system="", model="
     for one in records:
         one.setdefault("cached", True)
     return {"stage": STAGE, "role": role, "asked": asked, "reused": len(records) - asked,
+            "reasoning_effort": str(reasoning_effort or ""), "asked_tokens": int(asked_tokens),
+            "reasoning_tokens": int(thought_tokens), "elapsed_s": round(seconds, 1),
             "responses": records}, ""
 
 
@@ -363,9 +393,21 @@ def grade(items, responses):
             empty += 1
             continue
         rec = recs[-1]
-        text = rec.get("content") or rec.get("reasoning_content") or ""
+        content = rec.get("content")
+        reasoning = rec.get("reasoning_content") or ""
+        text = content if isinstance(content, str) and content.strip() else ""
         finish = str(rec.get("finish_reason") or "")
-        ok, why = grade_one(item, text, finish)
+        if text:
+            ok, why = grade_one(item, text, finish)
+        elif str(reasoning).strip():
+            # An answer that never reached `content` is not prose to be exec'd: run/20261228-104405 read the
+            # thinking block as the answer and scored 13 SyntaxErrors from ordinary English sentences.
+            ok = False
+            why = ("the answer stayed in reasoning_content (%d characters, finish=%s) and never reached content: "
+                   "an answer that spends its whole budget thinking has not answered" % (len(reasoning),
+                                                                                          finish or "?"))
+        else:
+            ok, why = False, "the answer is empty"
         cut = (why == REASON_CUT)
         if ok:
             passed += 1
@@ -373,9 +415,15 @@ def grade(items, responses):
             cut_rows += 1
         rows.append({"id": item["id"], "ok": ok, "why": why, "answered": True, "cut": cut,
                      "broken": (not ok) and not cut, "chars": len(text), "finish": finish,
+                     "thinking_only": (not text) and bool(str(reasoning).strip()),
+                     "reasoning_chars": len(reasoning),
+                     "reasoning_tokens": int(rec.get("reasoning_tokens") or 0),
+                     "completion_tokens": int(rec.get("completion_tokens") or 0),
+                     "elapsed_s": rec.get("elapsed_s"),
                      "health": kc.text_health(text)})
     return {"stage": STAGE, "questions": len(items), "answered": len(items) - empty,
             "passed": passed, "cut": cut_rows, "broken": sum(1 for r in rows if r.get("broken")),
+            "thinking_only": sum(1 for r in rows if r.get("thinking_only")),
             "pass_at_1": round(passed / float(len(items)), 6) if items else 0.0,
             "rows": rows}
 
@@ -417,6 +465,9 @@ def main(argv=None):
             sp.add_argument("--cache", default="")
             sp.add_argument("--out", default="")
             sp.add_argument("--max-tokens", dest="max_tokens", type=int, default=DEFAULT_MAX_TOKENS)
+            sp.add_argument("--reasoning-effort", dest="reasoning_effort", default="",
+                            help="ask the endpoint with this reasoning effort (`none` turns the thinking block off;"
+                                 " terminal/serve/frontend.py:773-778). Both sides of a comparison must use one value.")
             sp.add_argument("--dry-run", dest="dry_run", action="store_true")
         if name == "grade":
             sp.add_argument("--responses", required=True)
@@ -431,7 +482,7 @@ def main(argv=None):
     if args.cmd == "collect":
         out, why = collect(items, role=args.role, base_url=args.base_url, cache_path=args.cache,
                            system=args.system, model=args.model, dry_run=args.dry_run,
-                           max_tokens=args.max_tokens)
+                           max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort)
         if out is None:
             print(json.dumps({"stage": STAGE, "ok": False, "why": why}, ensure_ascii=False))
             return 1
