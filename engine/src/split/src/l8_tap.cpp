@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include <sys/stat.h>   // stats() asks which of the leaves it names really exist
+
 namespace fnx {
 namespace l8tap {
 namespace {
@@ -41,20 +43,27 @@ struct SeatBook {
     Seat seat;
     int left = 0;           // rows this seat may still take, process-wide
     int taken = 0;          // the seq the next record of this seat gets
-    bool said_off = false;  // a card cannot answer it (the tier runs it): printed once, and the card stops asking
-    bool said_tier = false; // the tier does not run it: printed once, and the tier's step stops asking for it
+    bool said_off = false;  // a card was found not to answer it: printed once, and nothing else says it again
+    bool said_tier = false; // the tier was found not to run it: printed once, and nothing else says it again
     bool said_tier_rows = false;  // its first rows came off the tier: printed once, so a reader knows where
     bool said_full = false; // its budget is spent: printed once
 };
 
-// A seat that cannot produce another row on a card: its budget is gone, or the tier runs it and this card's row of
-// part holds the previous chunk. Retiring it is what lets note() return on a relaxed bool instead of copying a pair
-// table for a layer that will never answer here.
-bool retired(const SeatBook& bk) { return bk.left <= 0 || bk.said_off; }
+// Can this seat still produce a row at all? Its budget is the only permanent answer (src/l8_tap_rules.hpp:
+// seat_records_on_card, which says the same thing per side).
+//
+// It used to be two answers, and both were wrong on a run with the dynamic tier. `l2: dyn` moves a seat between the
+// cards and the tier while the same process serves - the desk run boots with FNX_L2_DYN=2
+// (logs/tmp/s8b2_pilot/engine_apply.log:8) and its engine says what it moved per look
+// (logs/tmp/s8b2_pilot/strata-tp.log:2561, "swap: 64 pairs ... in 33.2 ms") - and a seat that had latched said_off was
+// dead on *both* paths from then on: the tap that had recorded 555 rows per card in one boot ended the next one with
+// 3, which is how a distiller came away with a 64-byte header and nothing to train on (logs/work.log:20211-20215). So
+// said_off / said_tier say a sentence once, and only the budget retires a seat.
+bool retired(const SeatBook& bk) { return bk.left <= 0; }
 
-// The same question for the tier's step, which is answered by the other side of one run table
-// (src/l8_tap_rules.hpp:seat_answers_on_tier), so a seat has two liveness flags and never a third.
-bool retired_tier(const SeatBook& bk) { return bk.left <= 0 || bk.said_tier; }
+// The same question for the tier's step. Which side a seat is standing on is asked per pass, from the cards' run
+// table (src/l8_tap_rules.hpp:seat_answers_on_tier), and never remembered across one.
+bool retired_tier(const SeatBook& bk) { return bk.left <= 0; }
 
 struct Card {
     float* part_h = nullptr;    // page-locked: kRowsPerNote rows of N floats, this card's partial answers
@@ -107,6 +116,7 @@ struct State {
     long long records = 0;        // rows written, summed over seats and cards
     long long tier_records = 0;   // of those, the rows the tier's step answered
     TierPending tier;             // what the current tier step queued, between tier_open and tier_close
+    int gen = 0;                  // windows opened: the boot's own is 0, and rotate() moves to 1
 };
 
 State& state() {
@@ -222,7 +232,9 @@ bool open_locked(State& S, Card& cd, int card) {
     if (cd.f) return true;
     if (cd.tried) return false;
     cd.tried = true;
-    const std::string path = file_of(S.out, N, card);
+    // This window's own leaf (src/l8_tap_rules.hpp:file_of_window). Generation 0 is the name every reader already
+    // knows; after a rotate the process writes a fresh leaf and the window it closed keeps the bytes it had.
+    const std::string path = file_of_window(S.out, N, card, S.gen);
     cd.f = std::fopen(path.c_str(), "wb");
     if (!cd.f) {
         off_locked(S, "cannot open " + path + " for card " + std::to_string(card));
@@ -286,6 +298,18 @@ void note(int card, int layer, int tok0, const int* topi, const void* xh, const 
     std::lock_guard<std::mutex> lk(S.mu);
     if (S.broken || topi == nullptr || xh == nullptr || part == nullptr) return;
     Card& cd = S.card[(size_t) card];
+    // Does any seat of this layer stand on *this* side right now? The relaxed `live` flag above says the layer has a
+    // seat with budget left, which is not the same question: the dynamic tier moves seats between the two sides
+    // mid-run, so a layer whose every seat is on the tier at this moment has to be answered without copying a pair
+    // table, opening a leaf, or saying the same sentence again. One pass over a handful of seats is what that costs,
+    // and it is the reason a seat that comes back to the cards is recorded again instead of staying retired.
+    bool here = false;
+    for (size_t k = 0; k < S.book.size(); ++k)
+        if (seat_records_on_card(S.book[k].left, run, S.book[k].seat.expert) && S.book[k].seat.layer == layer) {
+            here = true;
+            break;
+        }
+    if (!here) return;
     if (!open_locked(S, cd, card)) return;
     if (!arena_locked(S, cd, (size_t) P * sizeof(int))) return;
 
@@ -300,6 +324,8 @@ void note(int card, int layer, int tok0, const int* topi, const void* xh, const 
         SeatBook& bk = S.book[si];
         if (bk.seat.layer != layer || bk.left <= 0) continue;
         if (!seat_answers_on_card(run, bk.seat.expert)) {
+            // Not this side, this pass. The sentence is said once; the seat is not written off, because the next pass
+            // may well put it back here (l2: dyn) and the tier side records it meanwhile.
             if (!bk.said_off) {
                 bk.said_off = true;
                 std::fprintf(stderr,
@@ -357,16 +383,20 @@ void tier_open(int layer, int tok0, const int* run, const int* topi, int P, cuda
 
     // Which seats of this layer the tier answers. The cards' table is read from this side as well, because that is
     // the one table with one meaning for both paths (l2_pf.cu:1838 builds it next to the tier's mirrored copy):
-    // run[e] == 0 is the tier running e. A seat a card answers retires from the tier, printed once, exactly as the
-    // card side retires a seat the tier runs.
+    // run[e] == 0 is the tier running e. A seat a card answers is simply not this side's business this pass, and the
+    // sentence about it is said once - exactly as the card side says its side of the same fact. Neither one is a
+    // retirement: the tier's step and the card's note ask the question again per pass, which is what lets a seat the
+    // dynamic tier moved record on whichever side it landed.
     bool want = false;
     for (size_t k = 0; k < S.book.size(); ++k) {
         SeatBook& bk = S.book[k];
-        if (bk.seat.layer != layer || bk.left <= 0 || bk.said_tier) continue;
+        if (bk.seat.layer != layer || bk.left <= 0) continue;
         if (seat_answers_on_card(run, bk.seat.expert)) {
-            bk.said_tier = true;
-            std::fprintf(stderr, "fnx: l8tap: layer %d expert %d answers on a card: the tier holds no row for it\n",
-                         layer, bk.seat.expert);
+            if (!bk.said_tier) {
+                bk.said_tier = true;
+                std::fprintf(stderr, "fnx: l8tap: layer %d expert %d answers on a card: the tier holds no row for it\n",
+                             layer, bk.seat.expert);
+            }
             continue;
         }
         want = true;
@@ -387,8 +417,7 @@ void tier_open(int layer, int tok0, const int* run, const int* topi, int P, cuda
     int off = 0;
     for (size_t k = 0; k < S.book.size(); ++k) {
         SeatBook& bk = S.book[k];
-        if (bk.seat.layer != layer || bk.left <= 0 || bk.said_tier) continue;
-        if (seat_answers_on_card(run, bk.seat.expert)) continue;   // retired just above
+        if (bk.seat.layer != layer || !seat_records_on_tier(bk.left, run, bk.seat.expert)) continue;
         std::vector<int> pairs, tokens;
         pick_pair_rows(cd.topi_h, P, TOPK, bk.seat.expert, kRowsPerNote, pairs, tokens);
         // The same cap the card side obeys, minus the room an earlier seat of this layer has already taken: one arena
@@ -482,6 +511,71 @@ void tier_close(cudaStream_t stream) {
     }
     S.tier.reset();
     retire_layers(S);
+}
+
+// ------------------------------------------------------------------ what it holds, and the next window
+
+void stats(Stats& out) {
+    out = Stats{};
+    State& S = state();
+    out.armed = armed();   // the environment has to have been read before there is anything to report
+    std::lock_guard<std::mutex> lk(S.mu);
+    out.broken = S.broken;
+    out.gen = S.gen;
+    out.cap = S.cap;
+    out.records = S.records;
+    out.tier_records = S.tier_records;
+    out.seats = (int) S.book.size();
+    for (size_t k = 0; k < S.book.size() && (int) k < kStatsSeats; ++k) {
+        out.seat[k].layer = S.book[k].seat.layer;
+        out.seat[k].expert = S.book[k].seat.expert;
+        out.seat[k].taken = S.book[k].taken;
+        out.seat[k].left = S.book[k].left;
+    }
+    out.out = S.out;
+    // The leaves this generation writes, named the way the writer names them (src/l8_tap_rules.hpp:file_of_window),
+    // and how many of them are really there. A window that recorded nothing has names and no files, and the runner
+    // has to be able to tell that from a tap that stopped mid-run - which is the difference between a quiet prompt
+    // and a broken instrument, and the whole reason this line exists next to `records=`.
+    if (!S.out.empty())
+        for (int c = 0; c < NCARD && c < kStatsFiles; ++c) {
+            out.file[c] = file_of_window(S.out, N, c, S.gen);
+            struct stat one;
+            if (stat(out.file[c].c_str(), &one) == 0) ++out.files;
+        }
+}
+
+long long rotate() {
+    State& S = state();
+    if (!armed()) return -1;   // a run that named no seat has no window to hand over
+    std::lock_guard<std::mutex> lk(S.mu);
+    const long long closed = S.records;
+    for (int c = 0; c < NCARD; ++c) {
+        Card& cd = S.card[(size_t) c];
+        if (cd.f) {
+            std::fflush(cd.f);
+            std::fclose(cd.f);
+            cd.f = nullptr;
+        }
+        cd.tried = false;   // the next window opens its own leaves; a path that refused once may take
+    }
+    for (size_t k = 0; k < S.book.size(); ++k) {
+        SeatBook& bk = S.book[k];
+        bk.left = S.cap;
+        bk.taken = 0;
+        bk.said_off = false;
+        bk.said_tier = false;
+        bk.said_tier_rows = false;
+        bk.said_full = false;
+    }
+    S.tier.reset();
+    S.records = 0;
+    S.tier_records = 0;
+    ++S.gen;
+    retire_layers(S);
+    std::fprintf(stderr, "fnx: l8tap: window %d closed with %lld row(s): window %d writes %s\n", S.gen - 1, closed,
+                 S.gen, file_of_window(S.out, N, 0, S.gen).c_str());
+    return closed;
 }
 
 }   // namespace l8tap

@@ -156,6 +156,34 @@ void read_done(int card, int k, void* st);
 void timing_report();
 void end_pass();
 
+// ------------------------------------------------------------------ the difference ledger, swapped while serving
+//
+// Step 8b-3. The host half of the fold ledger (src/delta_fold.hpp) can be cleared and re-read by itself; what it
+// cannot reach is what the tier cached, and that is what these four answer for. They are CUDA-free by design, so a
+// control line (tools/sfnx.cpp's L2FOLD) and the desk runner read them without including a kernel header.
+
+// Is the fold plumbing live on this tier at all? Both knobs (FNX_PF_DELTA_FOLD and FNX_PF_DELTA_SWAP) plus a tier that
+// took its room. Off, the reload has nothing to reload and says so rather than pretending a ledger is riding.
+bool fold_armed();
+
+// How many low-rank additions have really gone out since the process started, and how many rows they covered. A
+// ledger that was registered but never fires leaves these at zero, which is the difference between an armed door and
+// an answer that changed. It is why "1 streamed row noted" alone was never a verdict: the note runs in the engine,
+// while whether the addition is wired at all is answered two files away, with `fnx: l2pf: fold: off` beside it
+// (logs/work.log:20217-20220, which is exactly the pair the desk run had to read side by side).
+long long fold_fired();
+long long fold_fired_rows();
+
+// How many times this process has handed its fold registry back: 0 means the ledger it folds is the one it read at
+// load, which is every run until one learned the word.
+int fold_reload_gen();
+
+// Hand the registry back at a boundary the caller has proven quiet, so the next fold_plan() reads a ledger that is not
+// the boot's: the two bump allocators rewind, the cached device pointers go back, the row bookkeeping starts empty and
+// the three device tables are wiped. Nothing is freed and nothing is allocated, and no kernel, stream or event is
+// created. False when the fold is not wired or a table would not write, in which case nothing was claimed.
+bool fold_reload_boundary();
+
 }  // namespace pf
 }  // namespace l2
 }  // namespace fnx

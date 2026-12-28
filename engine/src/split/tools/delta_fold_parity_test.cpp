@@ -57,6 +57,11 @@
 //      BITPLANE_SLICE row beside each other, each carrying the payload width its own tag means, a dense mask refused
 //      because folding it would ship more than streaming it, and a whole-row tag refused because a difference is the
 //      only thing a streamed row may be answered with.  (src_tag_ok is the one place that answers which tags.)
+//  16. handing the ledger back while the process is still answering (Step 8b-3) -- clear_all() gives the rows, the
+//      basis registry and the channel lists back together, counts() answers how many rows carry a difference and how
+//      many of those carry a value at all, and the trap that makes the clear load-bearing is proven in both
+//      directions: add_basis() dedupes on (src, rank, chans), so a re-distilled bank at a path this process has
+//      already read keeps the vectors it replaced until the ledger is handed back.
 //  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
 //      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
@@ -1104,6 +1109,137 @@ static void registry_check() {
     check(!dfold::get_row(14, e), "and then the plan carries that row whole");
 }
 
+// ------------------------------------------------------------------ 16. handing the ledger back while the process serves
+//
+// Step 8b-3. A distilled difference used to be a restart: FNX_PF_DELTA_FOLD_SRC had exactly one reader per process
+// (engine.cu's nat_fold_src_note, gated by NatState::fold_src_done), so the desk pilot of 2026-12-28 booted a third
+// engine to fold the row it had just written (logs/tmp/s8b2_pilot/strata-tp.log:2458). The host half of the swap is
+// here: clear_all() gives the ledger back, and counts() says what a ledger is worth - including whether a registered
+// difference carries a value at all, which is the question the desk run could only answer by reading an engine's
+// "1 row(s) noted" beside a tier's "fnx: l2pf: fold: off" (logs/work.log:20217-20220).
+//
+// The one detail that makes clear_all() load-bearing rather than tidy: add_basis() dedupes on (src, rank, chans), so
+// a re-distilled bank written at a path this process has already read would keep pointing at the vectors it replaced
+// and the tier would fold yesterday's difference while reporting today's row.
+static void hot_swap_check() {
+    ::setenv("FNX_PF_DELTA_FOLD", "1", 1);
+    Shape sh;
+    sh.ffn = 64;
+    sh.n_in = 64;
+    std::string err;
+    if (!sh.build({{0, 32}, {32, 64}}, err)) {
+        check(false, "hot swap shape: " + err);
+        return;
+    }
+    const long long chans = (long long) sh.geo.chans;
+    const char* dig = "5a43dd85f6b147f4";
+    std::vector<float> first((std::size_t) 8 * (std::size_t) chans, 0.f);
+    std::vector<float> again = first;
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        first[i] = (float) ((int) (i % 7) - 3) * 0.01f;
+        again[i] = (float) ((int) (i % 5) - 2) * 0.02f;
+    }
+    float coef[8] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
+    float none[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    // The sections above left a registry of their own bases and masks behind, and clear_all() is what empties it;
+    // until it runs, a basis count is only meaningful as a difference.
+    const dfold::Counts before = dfold::counts();
+    dfold::reset_rows(64);
+    const int b1 = dfold::add_basis(first.data(), first.size() * sizeof(float), 8, chans, "grown.bank128", err);
+    check(b1 >= 0, "a difference bank registers its basis" + (err.empty() ? err : ": " + err));
+    check(dfold::note_row(20, 8, chans, sh.ffn, b1, coef, dig, 41, 1234, 0xa5ull, 3, err),
+          "and one of its rows is noted" + (err.empty() ? err : ": " + err));
+    check(dfold::note_row(21, 8, chans, sh.ffn, b1, none, dig, 41, 1234, 0xa5ull, 3, err),
+          "and a row whose difference is all zeros is noted too, because nothing refused it");
+
+    // 16a. what the ledger is worth - the three questions a seat count cannot answer apart
+    {
+        const dfold::Counts c = dfold::counts();
+        check(c.rows == 64, "the table's size is the ledger's size, noted or not");
+        check(c.noted == 2 && c.seats == 2, "two rows carry a registered difference, and both are still usable");
+        check(c.nonzero == 1 && c.zero == 1,
+              "one of them moves an answer and one adds nothing: a seat count alone says nothing about that");
+        check(c.bases == before.bases + 1, "and one more basis, registered once and shared by both rows of one bank");
+    }
+
+    // 16b. the trap clear_all() exists for: asked twice at one path, the registry answers with what it read first
+    {
+        err.clear();
+        const int same = dfold::add_basis(again.data(), again.size() * sizeof(float), 8, chans, "grown.bank128", err);
+        check(same == b1, "the same bank path asked twice answers with the index it already had");
+        const dfold::Basis* held = dfold::basis_at(same);
+        check(held && held->v == first,
+              "and with the vectors it read the first time - so a re-distilled bank without a hand-back folds the "
+              "difference it replaced, which is the bug this whole step hangs on");
+    }
+
+    // 16c. give it back
+    {
+        dfold::clear_all();
+        const dfold::Counts z = dfold::counts();
+        check(dfold::rows() == 0 && z.rows == 0, "the rows go back");
+        check(z.bases == 0 && z.masks == 0,
+              "and the bases and channel lists go with them: they are keyed to the ledger that registered them");
+        check(z.noted == 0 && z.seats == 0 && z.nonzero == 0 && z.zero == 0, "and every column answers zero");
+        dfold::Entry e;
+        check(!dfold::get_row(20, e), "yesterday's row answers no more");
+        check(dfold::basis_at(b1) == nullptr, "and yesterday's basis index names nothing, rather than an old vector set");
+    }
+
+    // 16d. read the newer ledger through the same door the boot used
+    {
+        dfold::ensure_rows(2, 32);   // the reload path re-sizes beside the note (engine.cu:2039)
+        check(dfold::rows() == 64, "the ledger is sized for the model again before a row is noted");
+        err.clear();
+        const int b2 = dfold::add_basis(again.data(), again.size() * sizeof(float), 8, chans, "grown.bank128", err);
+        check(b2 >= 0, "the re-distilled bank registers again under the path it already had" +
+                       (err.empty() ? err : ": " + err));
+        const dfold::Basis* fresh = dfold::basis_at(b2);
+        check(fresh && fresh->v == again, "and it carries today's vectors, not the ones the closed window left");
+        check(dfold::note_row(20, 8, chans, sh.ffn, b2, coef, dig, 41, 1234, 0xb7ull, 7, err),
+              "a row of the new ledger is noted" + (err.empty() ? err : ": " + err));
+        dfold::Entry e;
+        check(dfold::get_row(20, e) && e.usable && e.basis == b2 && e.gen == 7ull,
+              "and reads back against the new basis and the new generation");
+        const dfold::Counts c = dfold::counts();
+        check(c.rows == 64 && c.noted == 1 && c.nonzero == 1 && c.zero == 0 && c.bases == 1,
+              "and the ledger's book says one difference, carrying a value");
+        // the way back: the same door, the boot's own numbers, no restart between
+        dfold::clear_all();
+        dfold::ensure_rows(2, 32);
+        const int b3 = dfold::add_basis(first.data(), first.size() * sizeof(float), 8, chans, "grown.bank128", err);
+        check(b3 >= 0 && dfold::note_row(20, 8, chans, sh.ffn, b3, coef, dig, 41, 1234, 0xa5ull, 3, err),
+              "rolling back re-reads the boot's own bank through the same door");
+        const dfold::Basis* back = dfold::basis_at(b3);
+        check(back && back->v == first, "and the tier is left holding the vectors the boot held");
+    }
+
+    // 16e. a value per kind: "all zeros" means something different for each of the three addable tags
+    {
+        dfold::Entry lr;
+        lr.kind = 0;
+        lr.rank = 8;
+        check(!dfold::entry_carries_a_value(lr), "a low-rank row of all-zero coefficients adds itself onto nothing");
+        lr.coef[7] = 1.f;
+        check(dfold::entry_carries_a_value(lr), "and one coefficient is enough for it to add");
+        dfold::Entry ch;
+        ch.kind = 1;
+        ch.vals = {0.f, 0.f, 0.f};
+        check(!dfold::entry_carries_a_value(ch), "a masked row of all-zero channel values does the same");
+        ch.vals[1] = 0.5f;
+        check(dfold::entry_carries_a_value(ch), "and one channel float is enough there");
+        dfold::Entry pl;
+        pl.kind = 2;
+        pl.unit = 0.f;
+        check(!dfold::entry_carries_a_value(pl), "a plane with a unit of zero is worth zero whatever its bits are");
+        pl.unit = 0.0625f;
+        check(dfold::entry_carries_a_value(pl), "while a unit that is a number is worth something");
+        dfold::Entry no;
+        check(!dfold::entry_carries_a_value(no), "and a row with no rank named carries nothing");
+    }
+}
+
 // ------------------------------------------------------------------ 8. where a base sits in the queue
 static void class_check() {
     using namespace fnx::l2::bankcls;
@@ -1947,6 +2083,9 @@ int main() {
 
     // 10
     boot_order_check();
+
+    // 16: Step 8b-3's hand-back, last because it empties the ledger the sections above filled
+    hot_swap_check();
 
     // 1, again: the latch is the first reading, not the last one. A run that decided half-way through which rows
     // it was adding to would be a run whose answers depend on when the environment happened to be read.

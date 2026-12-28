@@ -99,10 +99,12 @@ CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
 DRAFT_VOCAB = os.path.join(REPO, "engine", "draft_vocab_en.bin")
 MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF/"
                   "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf")
-# The stage the pilot boots has to be the tap build the desk measured, and the tap now reads the tier's step too:
-# 24:370 answered "runs off-card" under f5b49abf... and left 0 records, so ef7ce41c (logs/tmp/s8b2b_gateB.txt,
-# cuobjdump diff 0 lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged) is what this pilot asks for.
-STAGE_MD5_WANTED = "ef7ce41ca356b0b46c0d004657893b80"
+# The stage the pilot boots has to be the tap build the desk measured.  It moved twice since: ef7ce41c made a tier
+# seat record rows instead of a bare header, and 8fd3c579 is the same tap plus Step 8b-3's reload door (L2FOLD) and
+# window book (L8TAP) - cuobjdump -arch sm_75 against logs/tmp/s3i_res.txt still 0 diff lines, 3,542 symbols
+# unchanged, 0 new kernels (logs/tmp/s8b3_gateB.txt).  The stage leaf is a symlink into build_sm75, so Gate B moving
+# is what moves it; the shipping binary next door is never touched.
+STAGE_MD5_WANTED = "8fd3c57962655584deff8ed6ba042050"
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 
 # The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not

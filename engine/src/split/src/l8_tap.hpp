@@ -23,6 +23,8 @@
 
 #include <cuda_runtime.h>
 
+#include <string>
+
 namespace fnx {
 namespace l8tap {
 
@@ -66,6 +68,53 @@ void note(int card, int layer, int tok0, const int* topi, const void* xh, const 
 void tier_open(int layer, int tok0, const int* run, const int* topi, int P, cudaStream_t lane);
 void tier_card(int card, const void* xin, const float* part, cudaStream_t stream);
 void tier_close(cudaStream_t stream);
+
+// ------------------------------------------------------------------ what the tap holds, and the next window
+//
+// Step 8b-3 runs the tap on a server that is not allowed to restart. A restart used to give two things for free, and
+// both now need answering on a live process: "what has the tap taken, and did it break", and "give this window back
+// so the next one can be read". `stats()` answers the first, `rotate()` the second.
+//
+// Neither one is a diagnostic framework: it is a POD and a call, so the engine's control line (tools/sfnx.cpp's
+// L8TAP) and the desk runner read exactly the same numbers the writer holds, and a reader never has to guess whether
+// a short file means a quiet prompt or a tap that gave up.
+constexpr int kStatsSeats = 8;   // at most this many of the named seats are reported (the working set a tap is cut for)
+constexpr int kStatsFiles = 8;   // ... and at most this many card leaves
+
+struct SeatStats {
+    int layer = 0;
+    int expert = 0;
+    int taken = 0;    // rows this seat has in the current window
+    int left = 0;     // rows its budget still allows; 0 is the only permanent no
+};
+
+struct Stats {
+    bool armed = false;         // did FNX_TAP_SPEC name seats at all
+    bool broken = false;        // a copy or a write did not take: what landed stands, and nothing more is recorded
+    int gen = 0;                // windows opened: 0 is the boot's own, and rotate() bumps it
+    int cap = 0;                // rows per seat per window (FNX_TAP_MAX_SAMPLES)
+    long long records = 0;      // rows in the current window, over seats and cards
+    long long tier_records = 0; // of those, the rows the tier's own step answered
+    int seats = 0;              // how many seats the spec named
+    SeatStats seat[kStatsSeats];
+    int files = 0;              // how many of the reported leaves really exist on disk
+    std::string file[kStatsFiles];   // the leaves this generation writes, in card order
+    std::string out;            // FNX_TAP_OUT, as the environment named it
+};
+
+void stats(Stats& out);
+
+// Hand the window over, at a boundary the caller has proven quiet (sfnx's control reader, which is the thread that
+// decodes, so no chunk is in flight). The leaves are closed on the spot - a record is only ever written once both of
+// its copies have landed and been flushed, so what is on disk is a clean prefix - the seat budgets and the "already
+// said" flags are rewound, the counters start again, and the next record opens this generation's own names
+// (src/l8_tap_rules.hpp:file_of_window). Returns the rows the closed window held, or -1 for a process that never
+// armed a tap.
+//
+// What deliberately does *not* move: `broken`. A copy or a file that refused is a fact about this machine and this
+// run, and a rotate is not a repair - the stats line keeps saying broken=1 so a runner cannot read an empty window
+// as a quiet prompt twice in a row.
+long long rotate();
 
 }   // namespace l8tap
 }   // namespace fnx

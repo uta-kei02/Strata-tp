@@ -185,6 +185,22 @@ inline std::string file_of(const std::string& out, int dim, int card) {
     return out + "/" + leaf;
 }
 
+// The same leaf for one *window* of a long-running process (Step 8b-3's rotate).
+//
+// Generation 0 is the name above, byte for byte, so every reader that knows `l8tap-dim2560-card0.bin` keeps finding
+// the leaf it has always found. A later window gets the same shape with its number in front of the card:
+// `l8tap-dim2560-g1-card0.bin` opens fresh while the window it follows stands where it was. That is the whole race
+// story of an online tap - a runner that rotates between its passes must never have the file it has not read yet
+// reopened in "wb" under it - and it costs one integer in a name rather than a rename, a link or a lock file.
+inline std::string file_of_window(const std::string& out, int dim, int card, int gen) {
+    const std::string one = file_of(out, dim, card);
+    if (gen <= 0) return one;
+    const std::string tail = "-card" + std::to_string(card) + ".bin";
+    if (one.size() > tail.size() && one.compare(one.size() - tail.size(), tail.size(), tail) == 0)
+        return one.substr(0, one.size() - tail.size()) + "-g" + std::to_string(gen) + tail;
+    return one + ".g" + std::to_string(gen);
+}
+
 // ------------------------------------------------------------------ the framing
 
 inline int record_bytes(int dim) { return kRecordHeadBytes + dim * 4; }   // two rows of float16
@@ -350,6 +366,27 @@ inline bool seat_answers_on_tier(const int* run, int expert) {
 // The invariant both paths rest on: one seat answers on one side, whichever side the run table put it on.
 inline bool answered_on_exactly_one_side(const int* run, int expert) {
     return seat_answers_on_card(run, expert) != seat_answers_on_tier(run, expert);
+}
+
+// Is this seat still alive for the tap, as opposed to which side answers it this moment?
+//
+// The first build of this tap answered both questions with one flag each (l8_tap.cpp's said_off / said_tier), and on
+// a run with the dynamic tier that was wrong twice over. `l2: dyn` moves seats between the cards and the tier while
+// the same process serves - the desk run's own banner sets FNX_L2_DYN=2 (logs/tmp/s8b2_pilot/engine_apply.log:8) and
+// its engine log says so per look (logs/tmp/s8b2_pilot/strata-tp.log:2561 "swap: 64 pairs ... in 33.2 ms") - so "the
+// tier runs it" is a fact about this pass and not a life sentence. A seat that retired from the card side retired from
+// the tier side too, and the process recorded nothing more for it: 3 rows per card where the boot before it had
+// recorded 555 (logs/work.log:20211-20215), which is the whole reason a distiller got a 64-byte header and no record.
+//
+// So the budget is the only permanent answer here. `left <= 0` retires a seat, and the run table only routes it:
+// whichever side it is standing on records, and the other side's question costs one array read.
+inline bool seat_records_on_card(int left, const int* run, int expert) {
+    return left > 0 && seat_answers_on_card(run, expert);
+}
+
+// The tier's side of the same two-part question - same budget, opposite reading of the cards' table.
+inline bool seat_records_on_tier(int left, const int* run, int expert) {
+    return left > 0 && seat_answers_on_tier(run, expert);
 }
 
 // The cap, in the order that matters: the seat's own remaining budget first, then the per-note copy cap, then the

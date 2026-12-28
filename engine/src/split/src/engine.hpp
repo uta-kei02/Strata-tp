@@ -196,6 +196,16 @@ public:
     // base and writes a host table -- no seat, no weight, no CUDA call -- so it is safe before a single window
     // exists. With FNX_PF_DELTA_FOLD=0 it opens nothing, notes nothing and says nothing. Rows noted.
     int fold_source_note();
+    // Step 8b-3: read that ledger *again*, inside a process that is already answering, at a boundary the caller has
+    // proven quiet. A distilled difference used to cost a restart because the reader above ran once (engine.cu's
+    // NatState::fold_src_done): the asset was ready and the tier kept planning against the boot's answer. So this
+    // refuses a bad ledger before any state moves, hands the tier's fold registry back (l2_pf.cu's
+    // fold_reload_boundary), clears the host ledger so a bank is not deduped onto the vectors it replaced, and notes
+    // the asked ledger through the same code the boot used -- same digest, geometry and summary line. `ledger` empty
+    // asks for what this process would have read at load; a path asks for that file, and takes it over a catalog
+    // shelf. -1 with the reason leaves the fold exactly where it was; otherwise rows noted. Off (no
+    // FNX_PF_DELTA_FOLD, or a tier that never wired the fold) it refuses, and touches nothing.
+    int fold_source_reload(const std::string& ledger, std::string& why);
     // FNX_L2_NATURALIZE only. Does the ledger still have an organ this process has not seated? The serve loop asks
     // this before it sleeps, for the same reason it asks the one above: a five second wait between looks is what
     // h_zb1 waited an idle hour on. True until the ledger has been armed, false with the switch off, once the quota

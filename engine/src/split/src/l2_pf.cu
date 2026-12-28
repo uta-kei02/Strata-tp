@@ -165,6 +165,15 @@ struct S {
     std::vector<int> fold_ln;                   // [layer]: how many rows of this layer fold, 0 skips both launches
     std::vector<DeltaBand> fold_band;           // [layer * NCARD + card][2]: the channel map, built once a plan
     std::vector<unsigned char> fold_band_ok;
+    // Step 8b-3: did a difference actually go onto an answer? Every figure above this line answers "what did the plan
+    // decide", and the plan's own line (the `fnx: l2pf: fold:` one, printed under FNX_PF_TIMING only) is per pass and
+    // gone by the time anyone reads a status page. What an operator asks on a live server is one step later: the
+    // ledger was registered, so is the difference riding on the answers *now*? `fold_fired` counts the low-rank
+    // additions that really went out - layer, card and band each being one launch, which is what the kernel saw - and
+    // `fold_fired_rows` the rows those launches covered. Both are host-side counters beside a launch, never a kernel,
+    // so Gate B's device image does not move by one symbol.
+    unsigned long long fold_fired = 0, fold_fired_rows = 0;
+    int fold_reload_gen = 0;    // reload boundaries this process has taken: 0 means its ledger is the boot's own
     // fold_delta / fold_whole / fold_marked / fold_basis_up / fold_base_bytes / fold_why are the FoldPass local a
     // plan carries (pf_pass_stats.hpp). What stays here is what really outlives the pass that made it: the bases
     // in the tier's own store, the vectors loaded once, and the row tables the next pass reads back.
@@ -1490,6 +1499,12 @@ bool fold_band_fill(S& s, int l, int t, int which, const void* x, float* out, co
 void fold_apply(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, int cap, cudaStream_t st) {
     DeltaBand b;
     if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
+    // Step 8b-3's evidence that a difference is riding on the answers and not only sitting in a ledger: the count is
+    // taken here, where the addition went out, and nowhere a plan could dream it up. Host-side only - one increment
+    // beside a launch on a path the fold already walks - so no kernel, no register and no symbol moves.
+    ++s.fold_fired;
+    const int covered = (l >= 0 && l < NL) ? s.fold_ln[(size_t) l] : 0;
+    if (covered > 0) s.fold_fired_rows += (unsigned long long) covered;
     delta_apply_launch(b, s.fold_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
                        s.fold_bad + (size_t) l * NEXP, (void*) st);
 }
@@ -2917,6 +2932,77 @@ void end_pass() {
     }
     if (s.in_prefill.load(std::memory_order_seq_cst) > 0)
         s.in_prefill.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+// ------------------------------------------------------------------ the fold, swapped while the process serves
+//
+// Step 8b-3's half of a restart-free ledger. The host side (src/delta_fold.hpp's clear_all and engine.cu's re-note)
+// can forget which rows are differences on its own; what it cannot touch is what lives here, because the tier is what
+// owns the device pointers. Until now the only way to change any of it was to end the process -- which is what made
+// "learn from the last hour, while the answers keep coming" a restart, and a restart a conversation thrown away.
+//
+// So this hands the registry back, and does not free the room:
+//   * the two bump allocators rewind (fold_store_used / fold_basis_used), because the next plan lays the next
+//     ledger's bases and vectors out from the front of the same arenas. A ledger that wants more than the boot sized
+//     is refused per row with a named reason (Why::StoreOverCap / Why::BasisOverCap), not by an allocation nobody asked
+//     for at a boundary that is supposed to be quiet;
+//   * every cached device pointer is dropped (fold_basis_dev / fold_mask_dev). Both are keyed by the *ledger's* own
+//     index (the basis side reads en.basis at :1305, the masked one en.chan), and a re-noted ledger renumbers them:
+//     keeping them is how a difference bank rewritten at the same path would keep folding the vectors it replaced;
+//   * the row bookkeeping goes back to "nobody has landed anything" -- fold_at / fold_hgen / fold_res / fold_val_at /
+//     fold_val_gen -- and the per-layer counts go to zero, which is the one thing that skips both launches until the
+//     next fold_plan() refills them from the new ledger;
+//   * the three device tables are wiped as well as their host mirrors. A stale tab holds a `basis` pointer this call
+//     has just given back, and a kernel reading it would read bytes the arena has already handed to somebody else.
+//
+// No cudaFree, no cudaMalloc, no kernel, no stream, no event: the teardown above (:402-416) is the same walk with the
+// two frees taken out of it, which is what keeps this callable between two requests.
+bool fold_armed() { return g().fold_on; }
+
+long long fold_fired() { return (long long) g().fold_fired; }
+
+long long fold_fired_rows() { return (long long) g().fold_fired_rows; }
+
+int fold_reload_gen() { return g().fold_reload_gen; }
+
+bool fold_reload_boundary() {
+    S& s = g();
+    if (!s.fold_on) return false;   // the fold was never wired: there is no registry here to hand back
+    s.fold_store_used = 0;
+    s.fold_basis_used = 0;
+    s.fold_basis_dev.clear();
+    s.fold_mask_dev.clear();
+    std::fill(s.fold_at.begin(), s.fold_at.end(), (long long) -1);
+    std::fill(s.fold_hgen.begin(), s.fold_hgen.end(), (unsigned long long) 0);
+    std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
+    std::fill(s.fold_val_at.begin(), s.fold_val_at.end(), (long long) -1);
+    std::fill(s.fold_val_gen.begin(), s.fold_val_gen.end(), (unsigned long long) 0);
+    std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);
+    std::fill(s.fold_chan_ln.begin(), s.fold_chan_ln.end(), 0);
+    std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);
+    std::fill(s.fold_tabs_host.begin(), s.fold_tabs_host.end(), DeltaTab{});
+    std::fill(s.fold_chan_tabs_host.begin(), s.fold_chan_tabs_host.end(), DeltaChanTab{});
+    std::fill(s.fold_plane_tabs_host.begin(), s.fold_plane_tabs_host.end(), DeltaPlaneTab{});
+    std::fill(s.fold_bad_host.begin(), s.fold_bad_host.end(), (unsigned char) 0);
+    // The card's own copies, on the same plain cudaMemcpy the plan itself uses for the same tables after it fills
+    // them (:1455 onwards). The caller stands at a boundary it has proven quiet, which is the only place either of
+    // them is allowed to block on the device.
+    if (s.fold_tabs && cudaMemcpy(s.fold_tabs, s.fold_tabs_host.data(), s.fold_tabs_host.size() * sizeof(DeltaTab),
+                                  cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (s.fold_chan_tabs && cudaMemcpy(s.fold_chan_tabs, s.fold_chan_tabs_host.data(),
+                                       s.fold_chan_tabs_host.size() * sizeof(DeltaChanTab),
+                                       cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (s.fold_plane_tabs && cudaMemcpy(s.fold_plane_tabs, s.fold_plane_tabs_host.data(),
+                                        s.fold_plane_tabs_host.size() * sizeof(DeltaPlaneTab),
+                                        cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (s.fold_bad &&
+        cudaMemcpy(s.fold_bad, s.fold_bad_host.data(), s.fold_bad_host.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    ++s.fold_reload_gen;
+    return true;
 }
 
 }  // namespace pf

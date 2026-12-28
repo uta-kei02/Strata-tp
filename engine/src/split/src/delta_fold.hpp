@@ -537,6 +537,75 @@ inline int rows() {
     return (int) s.rows.size();
 }
 
+// ------------------------------------------------------------------ handing the ledger back (Step 8b-3)
+//
+// FNX_PF_DELTA_FOLD_SRC used to be read exactly once per process (engine.cu's nat_fold_src_note, gated by
+// NatState::fold_src_done), which made a distilled difference a restart: the bank file was ready at 20:31 and the
+// engine that could use it had booted at 20:12. The operator's real ask - learn from what the table just answered,
+// while the table keeps answering - needs the ledger read a second time, at a boundary the caller has proven quiet,
+// for the same reason src/l4_reload.hpp swaps the seat table.
+//
+// This is the host half of that: give the ledger back, so the same code path that read it at load can read a newer
+// one. Dropping the bases and the masks is not a detail - add_basis() hands back an *existing* index when a bank
+// names a (src, rank, chans) triple it already registered, so a re-distilled bank written at the same path would
+// otherwise keep pointing at yesterday's vectors, and the engine would fold a difference it never read. A cleared
+// ledger registers the new numbers under a new index; the tier's copy of them is rewound beside it
+// (l2_pf.cu's fold_reload_boundary, which owns the device pointers and never pretends this header does).
+inline void clear_all() {
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    s.rows.clear();
+    s.bases.clear();
+    s.masks.clear();
+}
+
+// What a ledger is worth, as one honest set of numbers. The last pair is the one an operator needs: a difference
+// that was noted, armed and turned out to be all zeros is a door that opened onto a wall, and a count of seats
+// cannot tell that from a difference that moves an answer.
+struct Counts {
+    int rows = 0;       // the table's size: NL * NEXP once somebody sized it, 0 before that
+    int noted = 0;      // rows a difference is registered for
+    int seats = 0;      // ... of those, the ones still usable: what a pass may add
+    int nonzero = 0;    // ... of those, the ones whose difference actually carries a value
+    int zero = 0;       // ... and the ones that carry none, whatever the tag says
+    int bases = 0;      // basis vector sets registered (one per difference bank, shared by its rows)
+    int masks = 0;      // channel masks registered (Step 3b-2)
+};
+
+// Does this row's difference carry a value? A low-rank row's answer is one of its coefficients, a masked row's is one
+// of its channel floats, and a bit-plane row's is the unit one set bit adds. Asked per kind, because "all zeros"
+// means a different thing for each of the three and nothing at all if they are pooled.
+inline bool entry_carries_a_value(const Entry& e) {
+    if (e.kind == 1) {
+        for (size_t j = 0; j < e.vals.size(); ++j)
+            if (e.vals[j] != 0.f) return true;
+        return false;
+    }
+    if (e.kind == 2) return e.unit != 0.f;
+    for (int j = 0; j < e.rank && j < DA_RANK_MAX; ++j)
+        if (e.coef[j] != 0.f) return true;
+    return false;
+}
+
+inline Counts counts() {
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    Counts c;
+    c.rows = (int) s.rows.size();
+    c.bases = (int) s.bases.size();
+    c.masks = (int) s.masks.size();
+    for (size_t i = 0; i < s.rows.size(); ++i) {
+        const Entry& e = s.rows[(size_t) i];
+        if (!e.present) continue;
+        ++c.noted;
+        if (!e.usable) continue;
+        ++c.seats;
+        if (entry_carries_a_value(e)) ++c.nonzero;
+        else ++c.zero;
+    }
+    return c;
+}
+
 // Size the ledger for a model of nl layers of nexp organs, and only while the switch is on.
 //
 // Who is allowed to ask this is the interesting part. The tier sizes it inside fold_setup(), next to the device

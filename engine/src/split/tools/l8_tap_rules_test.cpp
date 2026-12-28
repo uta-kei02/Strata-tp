@@ -16,6 +16,11 @@
 //    7. the tier side of the same rules: seat_answers_on_tier() reads one run table the other way round, the two
 //       readings claim a seat between them exactly once, the mirrored tables l2_pf.cu:1838 derives from one take[]
 //       keep that true, and the records a tier step writes read back as the two cards' partials a distiller sums.
+//  8. Step 8b-3's two answers for a tap that runs on a server which may not restart: `seat_records_on_card()` /
+//     `seat_records_on_tier()` split "can this seat still produce a row" from "which side is it standing on this
+//     pass", so a seat the dynamic tier moves keeps recording on whichever side it lands (a seat latched off once
+//     ended the run at 3 rows per card - logs/work.log:20211-20215), and `file_of_window()` names one fresh leaf per
+//     window while generation 0 keeps the leaf name every reader already knows.
 //  Exit 0 when all pass; each failure printed.
 #include <cstdint>
 #include <cstdio>
@@ -371,6 +376,69 @@ int main() {
             }
             std::remove(path);
         }
+    }
+
+    // ---- 8. Step 8b-3: a seat that moves keeps recording, and each window gets its own leaf
+    {
+        // One run table, read the two ways the two sides read it. The tier runs expert 0; a card answers 1 and 2.
+        int run[3] = { 0, 5, 1 };
+
+        // Which side, this pass. Both readings take the budget as their first argument now, and the same budget means
+        // the same thing on both sides: spent is the only permanent no.
+        check(seat_records_on_tier(4, run, 0) && !seat_records_on_tier(4, run, 1),
+              "a budget with room left records the seat the tier runs, and not the one a card runs");
+        check(seat_records_on_card(4, run, 1) && !seat_records_on_card(4, run, 0),
+              "and the card side records the seats it runs, the same rule upside down");
+        check(!seat_records_on_tier(0, run, 0) && !seat_records_on_card(0, run, 1),
+              "a spent budget stops recording on both sides: that, and only that, is retirement");
+
+        // The point of the split: `l2: dyn` moves the seat while the same process serves. Expert 370 of layer 24 sat
+        // on the tier for a look, a swap put it back on a card, and the run of 2026-12-28 latched said_off on the way
+        // and then recorded nothing for either side - 555 rows per card in one boot, 3 in the next
+        // (logs/work.log:20211-20215). Walk the same seat over a move and it has to answer on whichever side lands.
+        bool moved = true;
+        for (int pass = 0; pass < 6; ++pass) {
+            const bool on_tier = (pass % 2) == 0;          // what a swap would look like, per look
+            const int cards[1] = { on_tier ? 0 : 1 };      // the cards' table: 0 = the tier runs it
+            const bool card_side = seat_records_on_card(2048, cards, 0);
+            const bool tier_side = seat_records_on_tier(2048, cards, 0);
+            if (card_side == tier_side) moved = false;                 // both or neither: one seat, two writers
+            if (card_side != !on_tier) moved = false;                  // recorded on the side it is not standing on
+            if (!card_side && !tier_side) moved = false;               // the seat went silent mid-run
+        }
+        check(moved, "a seat that crosses between the tier and a card every look records on the side it is standing "
+                     "on, every look, and never twice for one pass");
+        // ... and the same walk with the budget running out: the last word is the cap, not the side it last saw.
+        bool cap_wins = true;
+        for (int left = 3; left >= 0; --left) {
+            const int cards[1] = { 0 };                    // the tier runs it
+            if (seat_records_on_card(left, cards, 0)) cap_wins = false;
+            if (seat_records_on_tier(left, cards, 0) != (left > 0)) cap_wins = false;
+        }
+        check(cap_wins, "and the budget is still the only thing that ends a seat, whichever side it was standing on");
+
+        // One leaf per window, and generation 0 is the name every reader already knows (a runner, the distiller and
+        // the l8_bench reports all open `l8tap-dim2560-card0.bin`).
+        const std::string g0 = file_of_window("/tap", 2560, 0, 0);
+        check(g0 == file_of("/tap", 2560, 0), "window 0 names the leaf every reader has always opened");
+        check(g0 == "/tap/l8tap-dim2560-card0.bin", "which is that name, byte for byte");
+        check(file_of_window("/tap", 2560, 1, 0) == "/tap/l8tap-dim2560-card1.bin",
+              "one per card, still");
+        const std::string g1 = file_of_window("/tap", 2560, 0, 1);
+        check(g1 == "/tap/l8tap-dim2560-g1-card0.bin",
+              "the next window opens its own fresh leaf beside the closed one, so nothing reopens a file in \"wb\" "
+              "under a reader that has not finished it");
+        bool windowed = true;
+        for (int gen = 0; gen < 8; ++gen)
+            for (int c = 0; c < 2; ++c) {
+                const std::string a = file_of_window("/tap", 2560, c, gen);
+                if (a.empty() || a.find(".bin") == std::string::npos) windowed = false;
+                for (int g2 = 0; g2 < gen; ++g2)
+                    if (a == file_of_window("/tap", 2560, c, g2)) windowed = false;
+            }
+        check(windowed, "every window and every card has its own name, and no two of them collide");
+        check(file_of_window("/tap", 2560, 0, -1) == file_of("/tap", 2560, 0),
+              "a window number below zero is the boot's own window, not a name nobody asked for");
     }
 
     if (fails)
