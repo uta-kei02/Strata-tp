@@ -177,6 +177,10 @@ def _happy():
             "stage_freed": {"port_open": False, "waited_s": 0, "free_mib": 1893, "free_mib_floor": 1536},
             "boot_hinted": {"health": 200, "waited_s": 52, "launcher_pid": 20, "launcher_pid_log": 20},
             "hinted_grade": {"collect_rc": 0, "grade_rc": 0, "pass_at_1": 1.0},
+            "stop_hinted": {"how": "stopped", "launcher_pid": 20, "killed_pids": [], "port_still_open": False,
+                            "waited_s": 2},
+            "solver_window": {"port_open": False, "waited_s": 0, "free_mib": 10454, "free_mib_floor": 1536},
+            "boot_apply": {"health": 200, "waited_s": 51, "launcher_pid": 30, "launcher_pid_log": 30},
             "distill": [{"seat": "24:370", "rc": 0, "encode_rc": 0, "ledger": "l8b2-pilot-l24-e370-r1.manifest"}],
             "apply": {"http": 200, "reload_ms": 4},
             "after": {"collect_rc": 0, "grade_rc": 0, "pass_at_1": 1.0},
@@ -425,12 +429,71 @@ class StoppingTheStage(unittest.TestCase):
         argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
         self.assertEqual(argv[0], "/venv/bin/python",
                          "the solver runs under the interpreter that carries torch and gguf, not sys.executable")
-        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json")
+        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
         self.assertIn("--make-base", argv, "a delta adds itself onto whole rows: l8b2_distill.py:748-749 refuses it")
         self.assertEqual(argv[argv.index("--tap-target") + 1], "/tap/b")
         done = run_cli("--dry-run", "--out-dir", os.path.join(_tmp("l8b2p-mb-"), "x"))
         self.assertIn("--make-base", json.loads(done.stdout)["commands"]["distill"],
                       "the plan a person reads before running has to be the call that actually runs")
+
+
+    def test_the_run_site_hands_the_solver_the_interpreter_it_probed(self):
+        """The 2026-12-28 desk run: `resolve_solver_python` found the venv, and `main()` still ran `/usr/bin/python3`.
+
+        `distill_argv` used to default `solver_python=""` to `sys.executable`, so the one call site inside main()
+        that left the argument out (`l8b2_pilot.py:864`) sent every seat to an interpreter without gguf and
+        `l8b2_distill.py:168` (`from gguf import quants`) answered ModuleNotFoundError.  The default is gone, so the
+        omission is a TypeError now, and the call site is pinned here as well."""
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=1, out_dir="/out", port=8002)
+        with self.assertRaises(TypeError):
+            gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json")
+        with io.open(PILOT, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("sh(distill_argv(seat, args, tap_a, tap_b, js, solver", src,
+                      "the seat must reach the interpreter that imports torch and gguf")
+        self.assertNotIn("sh(distill_argv(seat, args, tap_a, tap_b, js),", src,
+                         "a call site that names no interpreter is the bug, not a style choice")
+
+    def test_a_solver_it_cannot_run_is_refused_before_the_seat_is_wasted(self):
+        """With no interpreter at all, the run says so instead of losing every seat to a ModuleNotFoundError."""
+        seats = ["24:370"]
+        doc = _happy()
+        doc["solver_python"] = {"path": "", "problems": ["none of the 2 interpreters this run probed carries torch"]}
+        doc["distill"] = [{"seat": s, "rc": 127, "solver_python": "",
+                           "tail": ["no interpreter on this box imports torch and gguf"]} for s in seats]
+        problems = gp.judge(doc)
+        self.assertTrue(any("torch and gguf" in one for one in problems), problems)
+
+    def test_a_failing_run_keeps_the_two_boot_taps_and_a_passing_one_does_not(self):
+        """`tap_before` / `tap_hinted` cost a stage boot each, so the sweep only erases them on a pass."""
+        doc = _happy()
+        self.assertEqual(gp.taps_to_keep(doc), [])
+        self.assertEqual(gp.taps_to_keep(doc, True), ["tap_before", "tap_hinted"])
+        broken = _happy()
+        broken["distill"] = [{"seat": "24:370", "rc": 1, "solver_python": "/venv/bin/python", "encode_rc": None,
+                              "ledger": None, "tail": ["ModuleNotFoundError: No module named 'gguf'"]}]
+        self.assertTrue(gp.judge(broken), "a solver that died has to make the run fail")
+        self.assertEqual(gp.taps_to_keep(broken), ["tap_before", "tap_hinted"])
+
+    def test_the_sweep_drops_what_taps_to_keep_keeps_and_nothing_else(self):
+        """`taps_to_keep` answers what survives, so the sweep's predicate has to be its inverse.
+
+        Written the other way round it erased exactly the two directories it had promised to keep, which is how the
+        desk run of 2026-12-28 lost 555 + 1,036 tier rows to a `rm -rf` before anyone had read them."""
+        leaves = ["engine_before.log", "grade_before.json", "distill_24_370.json", "base", "work",
+                  "l8b2-pilot-l24-e370-r1.bank128", "l8b2-pilot-l24-e370-r1.idx", "tap_before", "tap_hinted",
+                  "tap_apply"]
+        big = ["base", "work", "l8b2-pilot-l24-e370-r1.bank128", "l8b2-pilot-l24-e370-r1.idx", "tap_apply"]
+        gone = gp.sweep_targets(_happy(), False, leaves)
+        self.assertEqual(sorted(gone), sorted(big + ["tap_before", "tap_hinted"]),
+                         "a passing run leaves the small logs and no bulk")
+        broken = _happy()
+        broken["distill"] = [{"seat": "24:370", "rc": 1, "encode_rc": None, "ledger": None}]
+        self.assertEqual(sorted(gp.sweep_targets(broken, False, leaves)), sorted(big),
+                         "a failing run keeps the two taps it paid two stage boots for")
+        self.assertEqual(sorted(gp.sweep_targets(_happy(), True, leaves)), sorted(big),
+                         "--keep-taps-on-fail keeps them even on a pass")
 
 
 class Verdict(unittest.TestCase):
@@ -445,6 +508,47 @@ class Verdict(unittest.TestCase):
             doc = _happy()
             doc[field][value] = True
             self.assertTrue(gp.judge(doc), "%s.%s has to fail the run" % (field, value))
+        for field in ("stop_hinted", "solver_window"):
+            doc = _happy()
+            doc[field]["port_still_open" if field == "stop_hinted" else "port_open"] = True
+            self.assertTrue(gp.judge(doc), "%s.port_open has to fail the run" % field)
+
+    def test_the_solver_distills_between_the_hinted_stop_and_the_apply_boot(self):
+        """Guard 2 refuses below 1,536 MiB free and a booted 8002 holds ~10.4 GiB of the 5070.
+
+        The desk run never reached the solver (no gguf), so nobody had found that step 5 distilled beside a running
+        stage: free there is a couple of hundred MiB, so every seat would have answered "fail-closed, no allocation".
+        The order is the fix, so it is pinned against the source as well as against `judge`."""
+        with io.open(PILOT, encoding="utf-8") as fh:
+            src = fh.read()
+        stopped = src.index('doc["stop_hinted"] = stop(')
+        distilled = src.index("sh(distill_argv(seat, args, tap_a, tap_b, js, solver")
+        booted = src.index('doc["boot_apply"] = {')
+        self.assertTrue(stopped < distilled < booted,
+                        "stop the stage, distill in the window, boot again -- in that order")
+        doc = _happy()
+        doc["solver_window"]["free_mib"] = 210         # what 8002 leaves standing on a 12 GiB 5070
+        self.assertTrue(any("guard 2" in one for one in gp.judge(doc)))
+        for field in ("boot_apply", "solver_window"):
+            doc = _happy()
+            del doc[field]
+            self.assertTrue(any(field in one for one in gp.judge(doc)), "%s is not optional" % field)
+
+    def test_a_delta_that_folds_back_as_nothing_is_not_an_apply(self):
+        """encode-delta answering rc=0 is not the same as a weight moving.
+
+        The 2026-12-28 retry's rank-1 fit on the asymmetric fixture removed 0.0012% of the MSE and the 8-byte delta
+        row read back `coef: [0.0]` (`restoration_rel_l2: 1.0`), so the reload would have been a 4 ms no-op graded as
+        a verdict.  A fold that survives (the 5070 run B of the same day: rel_l2 2.328e-10) stays a pass."""
+        doc = _happy()
+        doc["distill"][0]["restoration_rel_l2"] = 1.0
+        self.assertTrue(any("reads back as nothing" in one for one in gp.judge(doc)))
+        doc = _happy()
+        doc["distill"][0]["restoration_rel_l2"] = 2.328e-10
+        self.assertEqual(gp.judge(doc), [], json.dumps(gp.judge(doc)))
+        doc = _happy()
+        doc["distill"][0]["crc_problems"] = ["l8b2-0000.bank128: crc 00000000, expected deadbeef"]
+        self.assertTrue(any("fails its CRC" in one for one in gp.judge(doc)))
         doc = _happy()
         doc["stage_port_cleared"] = {"health": 200, "waited_s": 180, "tcp_open": True, "waited_tcp_s": 30}
         self.assertTrue(any("still serving" in one for one in gp.judge(doc)))

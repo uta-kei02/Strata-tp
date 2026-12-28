@@ -279,6 +279,41 @@ class TapFraming(unittest.TestCase):
         self.assertTrue(np.allclose(y[0], 3.0))           # kernels.cu:901-907 adds the cards' partials
         self.assertEqual(report["problems"], [])
 
+    def test_two_runs_of_different_record_counts_pair_on_their_common_tokens(self):
+        """A 555-row boot against a 1,036-row boot (the desk run of 2026-12-28's `tap_before` / `tap_hinted`).
+
+        The two runs route different token counts and `FNX_TAP_MAX_SAMPLES` caps each side on its own, so the join
+        is the intersection of `token_pos`, never a positional zip: the rows only one side saw are dropped and named
+        in the report, `--rows` then cuts the pair the solver fits, and nothing raises."""
+        import numpy as np
+        pre_dir, tgt_dir = os.path.join(_tmp(), "pre"), os.path.join(_tmp(), "tgt")
+        os.makedirs(pre_dir)
+        os.makedirs(tgt_dir)
+        rng = np.random.default_rng(11)
+        pre_h = {}
+        pre_rows = []
+        for i, tok in enumerate(range(5, 5 + 7)):
+            row = rng.standard_normal(32).astype(np.float16)
+            pre_h[tok] = row
+            pre_rows.append((24, 370, tok, i, row, np.full(32, float(tok), dtype=np.float16)))
+        tgt_rows = [(24, 370, tok, i, rng.standard_normal(32).astype(np.float16),
+                     np.full(32, float(tok) * 2, dtype=np.float16)) for i, tok in enumerate(range(9, 9 + 12))]
+        write_tap(os.path.join(pre_dir, "l8tap-dim32-card0.bin"), 32, pre_rows)
+        write_tap(os.path.join(tgt_dir, "l8tap-dim32-card0.bin"), 32, tgt_rows)
+        (pre, post), report = gb.tap_input(pre_dir, tgt_dir, 24, 370, 32, 64)
+        self.assertEqual(report["rows_used"], 3)                   # tokens 9, 10 and 11 only
+        self.assertEqual(int(pre.shape[0]), 3)
+        self.assertEqual(report["problems"], [])
+        self.assertGreaterEqual(report["tokens_dropped"], 4 + 9)
+        self.assertEqual(pre.shape, (3, 32))
+        for k, tok in enumerate((9, 10, 11)):
+            self.assertTrue(np.allclose(pre[k], pre_h[tok].astype(np.float32)), "row %d is not token %d's h_pre" % (k, tok))
+        self.assertTrue(np.allclose(post, np.array([18.0, 20.0, 22.0]).reshape(3, 1)))
+        (cut_pre, cut_post), cut = gb.tap_input(pre_dir, tgt_dir, 24, 370, 32, 2)
+        self.assertEqual(cut["rows_used"], 2, "--rows cuts the pair, it does not refuse a longer tap")
+        self.assertEqual(int(cut_pre.shape[0]), 2)
+        self.assertEqual(int(cut_post.shape[0]), 2)
+
     def test_the_pair_main_feeds_the_solver_is_two_arrays_of_the_same_height(self):
         """`pairs` goes straight into `distill()`, so an arity drift there loses every `--tap` run.
 

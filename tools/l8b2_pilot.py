@@ -10,7 +10,7 @@ side.  This pilot answers that in one command and puts the machine back the way 
     out/Strata/tools/l8b2_pilot.py --dry-run                 # the whole plan, nothing started, nothing written
     out/Strata/tools/l8b2_pilot.py --seat 24:370             # the real pilot (8010 parked, stage 8002 booted)
 
-The nine steps, in the order they run:
+The steps, in the order they run:
 
   0  guards       the 5070 alone by UUID, 1536 MiB free or nothing (tools/l8b2_distill.py:99-133); the four
                  binaries, the mother's shards and the shipping engine snapshotted before a byte moves
@@ -29,18 +29,30 @@ The nine steps, in the order they run:
                  A second boot, because the tap opens its file once per process (l8_tap.cpp:145-164, "wb"):
                  a second prompt appends to the first, and the target has to be separable -- so the first server has
                  to be gone, proved by a closed port and a returned card, before the second is asked for anything
-  5  distill     tools/l8b2_distill.py, one seat at a time inside the 768 MiB frame: rank r LOWRANK_DELTA,
+  5  stop        the hinted stage has to be gone before the solver asks for the card.  Guard 2 refuses below 1536
+                 MiB free (`tools/l8b2_distill.py:117-139`) and a booted 8002 holds about 10.4 GiB of the 5070's
+                 11.8, which leaves a couple of hundred -- so distilling beside a running stage would answer
+                 "fail-closed, no allocation" for every seat.  The desk run of 2026-12-28 never saw it: its solver
+                 died on an import one line earlier.  The stop is proved by a closed port and the free MiB
+  6  distill     tools/l8b2_distill.py, one seat at a time inside the 768 MiB frame: rank r LOWRANK_DELTA,
                  crystallized by `bank_split encode-delta` into a .bank128 + .idx and a delta ledger.  It runs under
                  the interpreter that can actually import torch and gguf (`--solver-python`, `$STRATA_SOLVER_PYTHON`,
                  or a probe that empties CUDA_VISIBLE_DEVICES before trying), not necessarily the python that started
                  this pilot
-  6  apply       POST /v1/l4/catalog/reload with that ledger (l8_contract.reload_request), timed in milliseconds,
+  7  boot again  the stage comes back (a third boot, its own log and tap directory) so the reload and everything
+                 measured after it happen on one live server
+  8  apply       POST /v1/l4/catalog/reload with that ledger (l8_contract.reload_request), timed in milliseconds,
                  then /v1/l2/status has to answer
-  7  after       the same questions, the same sampling, no hint -- before vs after in one JSON and on stdout
-  8  roll back   POST the reload with manifests null = "the ledgers this process started with", stop 8002 (proved by
+  9  after       the same questions, the same sampling, no hint -- before vs after in one JSON and on stdout
+ 10  roll back   POST the reload with manifests null = "the ledgers this process started with", stop 8002 (proved by
                  a closed port, not by a pid that already exited), restore 8010 through out/run_strata_prod_8010.sh
                  with a sane wait and its log tail on failure, and sweep the scratch
-                 (the 128 MiB identity bank and every staging file included, so SSD-PUTU3C never fills up)
+                 (the 128 MiB identity bank and every staging file included, so SSD-PUTU3C never fills up).  The two
+                 tap directories survive a failing run -- they cost a stage boot each -- and only a pass sweeps them
+                 (`--keep-taps-on-fail` keeps them either way).  `ok` is counted at the end by `judge()`: an unrun
+                 boot, an empty tap, a solver with no interpreter, a delta that reads back as nothing
+                 (`restoration_rel_l2`), a bank that fails its CRC, a reload that missed or 8010 not coming back all
+                 answer `ok: false` and exit 1
 
 It is deliberately small: no harness file is edited, no C++ is built, nothing is pushed, and the production
 binary is never replaced -- the stage binary is the one with the tap.
@@ -357,13 +369,15 @@ def resolve_solver_python(explicit="", runner=None, env=None, exe=""):
     return {"path": "", "torch": "", "explicit": bool(explicit), "tried": tried, "problems": problems}
 
 
-def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python=""):
+def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python):
     """The solver call, spelled once so the plan and the run cannot drift apart.
 
     `--make-base` is not optional: a delta adds itself onto whole rows, and l8b2_distill.py:748-749 refuses the run
     without a base bank -- the desk run of 2026-12-28 answered rc=1 for exactly that reason.  The interpreter is
-    the one `resolve_solver_python` probed, not `sys.executable`: the same run answered
-    "ModuleNotFoundError: No module named 'gguf'" for every seat because the pilot's own python has no gguf."""
+    the one `resolve_solver_python` probed, not `sys.executable`: the desk run of 2026-12-28 resolved the venv,
+    printed it in the plan, and still died on "ModuleNotFoundError: No module named 'gguf'" at
+    l8b2_distill.py:168, because the call inside main() left this argument out and the default handed the seat back
+    to `sys.executable`.  There is no default any more, so leaving it out is a TypeError, not a lost run."""
     return [solver_python or sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
             args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--make-base",
             "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
@@ -398,7 +412,7 @@ def judge(doc):
         problems.append(one)
     if (doc.get("park_8010") or {}).get("health_after") == 200:
         problems.append("production %s still answered after TERM" % prod_port)
-    for key in ("boot_before", "boot_hinted"):
+    for key in ("boot_before", "boot_hinted", "boot_apply"):
         one = doc.get(key)
         if one is None:
             if not early:
@@ -442,6 +456,15 @@ def judge(doc):
         if one.get("encode_rc") != 0:
             problems.append("the solver for seat %s cut no ledger (encode_rc=%s)"
                             % (one.get("seat"), one.get("encode_rc")))
+        else:
+            # an encode that answers 0 is not an apply: a rank-r delta whose row folds back as nothing (the desk run's
+            # rank-1 fit removed 0.0012% and read back coef 0.0) cannot move one token through the reload
+            rel = one.get("restoration_rel_l2")
+            if rel is not None and float(rel) >= 0.5:
+                problems.append("the delta for seat %s reads back as nothing (restoration_rel_l2=%s), so the reload "
+                                "had no weight to fold" % (one.get("seat"), rel))
+        for crc in one.get("crc_problems") or []:
+            problems.append("the delta bank for seat %s fails its CRC: %s" % (one.get("seat"), crc))
     if doc.get("distill") and not any(one.get("encode_rc") == 0 and one.get("ledger") for one in doc["distill"]):
         problems.append("no seat crystallized a ledger, so there was nothing to republish")
     for key in ("apply", "rollback"):
@@ -451,7 +474,7 @@ def judge(doc):
                 problems.append("%s never ran" % key)
         elif one.get("http") != 200:
             problems.append("%s answered HTTP %s" % (key, one.get("http")))
-    for key in ("stop_before", "stop_stage"):
+    for key in ("stop_before", "stop_hinted", "stop_stage"):
         if (doc.get(key) or {}).get("port_still_open"):
             problems.append("%s left port %s answering" % (key, stage_port))
     freed = doc.get("stage_freed") or {}
@@ -460,6 +483,14 @@ def judge(doc):
     if freed.get("free_mib") is not None and int(freed["free_mib"]) < b2.VRAM_FLOOR_MIB:
         problems.append("%s still answers %s MiB free after the stage stopped, and the floor is %s"
                         % (b2.GPU_UUID, freed["free_mib"], b2.VRAM_FLOOR_MIB))
+    window = doc.get("solver_window") or {}
+    if window.get("port_open"):
+        problems.append("port %s was still open when the solver asked for the card" % stage_port)
+    if window.get("free_mib") is not None and int(window["free_mib"]) < b2.VRAM_FLOOR_MIB:
+        problems.append("%s answers %s MiB free with the stage stopped, and guard 2 will not let the solver "
+                        "allocate below %s" % (b2.GPU_UUID, window["free_mib"], b2.VRAM_FLOOR_MIB))
+    if not early and not window:
+        problems.append("solver_window was never measured, so the distill ran on a card nobody checked")
     cleared = doc.get("stage_port_cleared") or {}
     if cleared.get("health") == 200 or cleared.get("tcp_open"):
         problems.append("stage %s is still serving at the end of the run (health %s)"
@@ -526,6 +557,27 @@ def hinted_items(set_path, answers, out_path):
         out.append(one)
     write_jsonl(out_path, out)
     return out_path, carried
+
+
+def taps_to_keep(doc, asked=False):
+    """Which tap directories the end-of-run sweep must not erase.
+
+    A failing run keeps them: `tap_before` and `tap_hinted` are written by two boots of the stage (six minutes of
+    waiting), and the desk run of 2026-12-28 lost 555 + 1,036 recorded rows to a sweep that ran before anybody had
+    read them.  `--keep-taps-on-fail` keeps them even when the run passed."""
+    return ["tap_before", "tap_hinted"] if (asked or bool(judge(doc))) else []
+
+
+def sweep_targets(doc, asked, leaves):
+    """The scratch leaves the end-of-run sweep erases; the two tap dirs only survive a failure.
+
+    `taps_to_keep` answers what to *keep*, so the sweep has to drop everything else -- the desk run's own mistake
+    was a predicate that erased exactly the directories it had been told to keep.  The apply boot's tap is a
+    by-product of a stage that had to come back for the reload, so it goes with the banks either way."""
+    keep = taps_to_keep(doc, asked)
+    return [one for one in leaves
+            if one.endswith((".bank128", ".idx", ".safetensors", ".gguf")) or one in ("base", "work", "tap_apply")
+            or (one in ("tap_before", "tap_hinted") and one not in keep)]
 
 
 def fresh_run_scratch(log_path, tap_dir):
@@ -661,6 +713,7 @@ def plan(args, solver=None):
     printed command and the command that runs cannot drift apart (distill_argv takes it as argv[0])."""
     seats = [s.strip() for s in str(args.seat).split(",") if s.strip()]
     tap_a, tap_b = os.path.join(args.out_dir, "tap_before"), os.path.join(args.out_dir, "tap_hinted")
+    tap_c = os.path.join(args.out_dir, "tap_apply")
     conf = os.path.join(args.out_dir, os.path.basename(args.conf))
     coding_hinted = os.path.join(args.out_dir, "l8_bench_coding_hinted.jsonl")
     return {
@@ -670,12 +723,18 @@ def plan(args, solver=None):
         "ports": {"production": args.prod_port, "stage": args.port},
         "seats": seats,
         "solver_python_wanted": (solver or {}).get("path", ""),
+        "taps_kept_on_failure": True,          # taps_to_keep(): a failing run's tap dirs survive the sweep
+        "solver_window": "the hinted stage stops, every seat is distilled in the freed VRAM (guard 2 needs %s MiB"
+                         " free and a booted stage leaves a few hundred), then the stage boots a third time so the"
+                         " reload and the answers after it are measured on one live server" % b2.VRAM_FLOOR_MIB,
         "paths": {"stage_bin": STAGE_BIN, "ship_bin": SHIP_BIN, "launcher": LAUNCHER, "prod_conf": args.conf,
                   "conf_copy": conf, "coding_set": CODING_SET, "coding_hinted": coding_hinted,
                   "teacher_cache": args.teacher_cache or "(none: --allow-self-hint or the synthetic target)",
                   "draft_vocab": DRAFT_VOCAB, "out_dir": args.out_dir, "tap_before": tap_a, "tap_hinted": tap_b,
+                  "tap_apply": tap_c,
                   "engine_logs": [os.path.join(args.out_dir, "engine_before.log"),
-                                  os.path.join(args.out_dir, "engine_hinted.log")]},
+                                  os.path.join(args.out_dir, "engine_hinted.log"),
+                                  os.path.join(args.out_dir, "engine_apply.log")]},
         "commands": {
             "park_8010": "kill -TERM -$(ps -o pgid= %s | tr -d ' ')" % args.prod_port,
             "boot": ["setsid", "bash", LAUNCHER, "--port", str(args.port), "--l2-gpu", "0", "--l2-pf", "1",
@@ -719,6 +778,8 @@ def main(argv=None):
     ap.add_argument("--restore-wait", dest="restore_wait", type=int, default=240,
                     help="how long to wait for 8010 to come back; a stuck card needs the log tail, not 30 minutes")
     ap.add_argument("--keep", action="store_true", help="leave the scratch (banks, staging, tap files) in place")
+    ap.add_argument("--keep-taps-on-fail", dest="keep_taps_on_fail", action="store_true",
+                    help="keep tap_before / tap_hinted even when the run passed (a failing run keeps them anyway)")
     ap.add_argument("--json-out", dest="json_out", default="")
     ap.add_argument("--dry-run", dest="dry_run", action="store_true")
     args = ap.parse_args(argv)
@@ -733,6 +794,7 @@ def main(argv=None):
     seats = [s.strip() for s in str(args.seat).split(",") if s.strip()]
     run_a_json = os.path.join(args.out_dir, "run_before.json")      # written by the launcher, and the only name
     run_b_json = os.path.join(args.out_dir, "run_hinted.json")      # this run may be swept by -- nothing else has it
+    run_c_json = os.path.join(args.out_dir, "run_apply.json")       # the third boot: the one the reload lands on
 
     need = [("stage binary", STAGE_BIN), ("launcher", LAUNCHER), ("production restarter", PROD_RESTART),
             ("production conf", args.conf), ("coding set", CODING_SET), ("mother shard", args.mother_gguf)]
@@ -857,11 +919,32 @@ def main(argv=None):
                             "hinted": sorted(os.listdir(tap_b)) if os.path.isdir(tap_b) else []}
         doc["tap_stats"] = {"before": tap_stats(tap_a, seats), "hinted": tap_stats(tap_b, seats)}
 
-        # 5  distill one seat at a time on the 5070 and crystallize each with encode-delta
+        # 5  the solver needs the card the stage is standing on.  Guard 2 wants 1,536 MiB free and a booted stage
+        #     leaves a few hundred, so the hinted stage stops, every seat is distilled inside that window, and the
+        #     stage comes back for the apply -- the reload itself stays restart-free (step 7).
+        doc["stop_hinted"] = stop(proc, args.port, (run_a_json, run_b_json, run_c_json))
+        proc = None
+        open_now, open_waited = wait_port_closed(args.port, 60)
+        free_for_solver = b2.free_vram_mib()
+        doc["solver_window"] = {"port_open": open_now, "waited_s": int(open_waited), "free_mib": free_for_solver,
+                                "free_mib_floor": b2.VRAM_FLOOR_MIB}
+        if open_now:
+            bail(doc, "port %d still answers after the hinted stage stopped (%s), so guard 2 would refuse the solver "
+                      "before it read a single weight" % (args.port, json.dumps(doc["stop_hinted"], sort_keys=True)))
+        if free_for_solver is not None and free_for_solver < b2.VRAM_FLOOR_MIB:
+            bail(doc, "%s answers %s MiB free with the stage stopped and guard 2's floor is %s, so no seat can be "
+                      "distilled: the pilot stops here and keeps both taps"
+                 % (b2.GPU_UUID, free_for_solver, b2.VRAM_FLOOR_MIB))
         doc["distill"] = []
         for seat in seats:
             js = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
-            lines, rc = sh(distill_argv(seat, args, tap_a, tap_b, js), timeout=7200.0)
+            if not solver.get("path"):
+                # an unresolved interpreter is not a seat that failed: name it, keep the taps, distill nothing
+                doc["distill"].append({"seat": seat, "rc": 127, "solver_python": "",
+                                       "tail": ["no interpreter on this box imports torch and gguf, so there is no"
+                                                " solver to run: name one with --solver-python"]})
+                continue
+            lines, rc = sh(distill_argv(seat, args, tap_a, tap_b, js, solver["path"]), timeout=7200.0)
             one = kc.load_json(js)[0] if os.path.exists(js) else None
             d = (one or {}).get("distilled") or {}
             c = (one or {}).get("crystallized") or {}
@@ -881,7 +964,19 @@ def main(argv=None):
         if not ledgers:
             bail(doc, "no seat crystallized a ledger, so there is nothing to republish")
 
-        # 6  apply: one POST, no stop, timed
+        # 7  the stage comes back for the apply, so the POST and the answers after it are measured on one live server
+        log_c = os.path.join(args.out_dir, "engine_apply.log")
+        tap_c = os.path.join(args.out_dir, "tap_apply")
+        proc, env, why = boot(args.port, conf, run_c_json, log_c, tap_c, args.catalog, args.seat, args.tap_cap)
+        code, waited = wait_health(args.port, True, args.boot_wait)
+        doc["boot_apply"] = {"health": code, "waited_s": waited, "launcher_pid": int(proc.pid),
+                             "launcher_pid_log": launcher_pid_from_log(log_c)}
+        if why:
+            bail(doc, why)
+        if code != 200:
+            bail(doc, "stage %d did not answer for the apply (see %s)" % (args.port, log_c))
+
+        # 8  apply: one POST, no stop, timed
         body, why = kc.reload_request(":".join(os.path.abspath(p) for p in ledgers))
         if body is None:
             bail(doc, "the reload body is refused: %s" % why)
@@ -893,7 +988,7 @@ def main(argv=None):
         if code != 200:
             bail(doc, "the reload did not land (HTTP %s): %s" % (code, json.dumps(got)[:400]))
 
-        # 7  after: the same questions, the same sampling, no hint
+        # 9  after: the same questions, the same sampling, no hint
         doc["after"] = ask_grade(args.port, CODING_SET, args.out_dir, "after", args.max_tokens, args.reasoning)
         b, a = doc["before"].get("pass_at_1"), doc["after"].get("pass_at_1")
         doc["verdict"] = {"coding_before": b, "coding_after": a,
@@ -903,12 +998,12 @@ def main(argv=None):
                                                   and doc["before"].get("sha_responses")
                                                   != doc["after"].get("sha_responses"))}
 
-        # 8  roll back the catalog before anything else stops
+        # 10  roll back the catalog before anything else stops
         rb, _ = kc.reload_request(None)
         code, got, ms = http_json("http://127.0.0.1:%s/v1/l4/catalog/reload" % args.port, rb, timeout=600.0)
         doc["rollback"] = {"http": code, "reload_ms": ms, "answer": got}
     finally:
-        doc["stop_stage"] = stop(proc, args.port, (run_a_json, run_b_json))
+        doc["stop_stage"] = stop(proc, args.port, (run_a_json, run_b_json, run_c_json))
         code, waited = wait_health(args.port, False, 180)
         open_now, open_waited = wait_port_closed(args.port, 30)
         doc["stage_port_cleared"] = {"health": code, "waited_s": waited, "tcp_open": open_now,
@@ -924,15 +1019,13 @@ def main(argv=None):
             doc["restore_8010"]["prod_log_tail"] = tail_file(PROD_LOG, 40)
         doc["mother_ro"] = kc.verify_unchanged(before_mother, kc.snapshot_paths(shards)) if shards else []
         doc["ship_md5_after"] = md5_of(SHIP_BIN)
+        doc["taps_kept"] = taps_to_keep(doc, args.keep_taps_on_fail)
         if not args.keep and os.path.isdir(args.out_dir):
-            for leaf in os.listdir(args.out_dir):
-                path = os.path.join(args.out_dir, leaf)
-                if leaf.endswith((".bank128", ".idx", ".safetensors", ".gguf")) or leaf in (
-                        "base", "work", "tap_before", "tap_hinted"):
-                    try:
-                        subprocess.run(["rm", "-rf", path], check=False, timeout=300)
-                    except Exception:                               # noqa: BLE001
-                        pass
+            for leaf in sweep_targets(doc, args.keep_taps_on_fail, os.listdir(args.out_dir)):
+                try:
+                    subprocess.run(["rm", "-rf", os.path.join(args.out_dir, leaf)], check=False, timeout=300)
+                except Exception:                                   # noqa: BLE001
+                    pass
             doc["swept"] = True
         doc["problems"] = judge(doc)
         doc["ok"] = not doc["problems"]
