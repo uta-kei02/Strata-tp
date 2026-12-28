@@ -979,6 +979,27 @@ static void registry_check() {
     check(!dfold::knob_says("0") && !dfold::knob_says("11") && !dfold::knob_says("") && dfold::knob_says("1"),
           "and on means exactly one character: 1");
 
+    // Which row may fold at all (Step 8b-3b). The desk run of 2026-12-29 died on the `off >= 0` half of the rule
+    // fold_plan() has always asked: a hot seat the arena holds carries no offset, because its row is not streaming,
+    // and a 19 to 48 token prompt streams nothing at all -- the Step 3 run prints "3060 experts to card 2
+    // (3060 resident, 0 streamed" beside its 4-row and 62-row passes
+    // (logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171). FNX_PF_DELTA_FOLD_SEAT off has to
+    // leave that rule exactly as it was; on has to admit the arena's row and still refuse a row nobody runs.
+    check(!dfold::row_is_candidate(false, true, -1) && !dfold::row_is_candidate(false, false, 0),
+          "off, only a row the tier runs *and* streams is a candidate -- the line fold_plan() had");
+    check(dfold::row_is_candidate(false, true, 0) && dfold::row_is_candidate(false, true, 4096),
+          "a row streaming at any offset is a candidate off, as it always was");
+    check(dfold::row_is_candidate(true, true, -1),
+          "on, a seat standing in the arena (offset < 0) is a candidate too: its base is already on the device");
+    check(!dfold::row_is_candidate(true, false, -1) && !dfold::row_is_candidate(true, false, 12),
+          "and the door never admits a row the tier is not running this pass");
+    for (long long off = -3; off <= 3; ++off) {
+        if (dfold::row_is_candidate(false, true, off) != (off >= 0))
+            check(false, "off, the rule is still `taken && off >= 0` at offset " + std::to_string(off));
+        if (dfold::row_is_candidate(true, true, off) != true)
+            check(false, "on, a row the tier runs is a candidate at offset " + std::to_string(off));
+    }
+
     Shape sh;
     sh.ffn = 64;
     sh.n_in = 64;

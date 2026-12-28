@@ -490,7 +490,14 @@ void tier_close(cudaStream_t stream) {
         for (size_t si = 0; si < S.tier.seats.size(); ++si) {
             const TierSeat& ts = S.tier.seats[si];
             SeatBook& bk = S.book[(size_t) ts.book];
-            const int written = write_rows(S, cd, bk, S.tier.layer, ts.tok0, ts.stage_off, ts.pairs, ts.tokens, ts.n);
+            // One note, two cards. The budget is process-wide, so each card takes only what the seat still has left
+            // (l8_tap_rules.hpp:rows_to_write) -- the desk run's window 2 spent 64 rows on a seat with 32 left and
+            // closed at `24:370:2080:-32` (logs/tmp/s8b3_online/run.json).
+            const int n_take = rows_to_write(bk.left, ts.n);
+            const int written = n_take > 0
+                                    ? write_rows(S, cd, bk, S.tier.layer, ts.tok0, ts.stage_off, ts.pairs, ts.tokens,
+                                                 n_take)
+                                    : 0;
             bk.taken += written;
             bk.left -= written;
             S.records += written;

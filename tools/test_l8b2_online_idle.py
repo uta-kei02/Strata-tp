@@ -182,6 +182,31 @@ class ItFired(unittest.TestCase):
         junk = oi.fired_delta({"fired": "many"}, {"fired": 3})
         self.assertTrue(junk["problems"])
 
+    def test_a_fired_that_will_not_move_says_which_door_was_shut(self):
+        """`fired 0` with a seated ledger was the desk run's dead end: two different faults, one sentence."""
+        shut = oi.fired_delta({"fired": 0, "fired_rows": 0},
+                              fold_status(1, rows=1, fired=0, fired_rows=0, arena_seats=0, no_mirror=0))
+        self.assertTrue(any("0 arena seat" in one and "FNX_PF_DELTA_FOLD_SEAT" in one for one in shut["problems"]),
+                        "a plan that folded nothing at all has to name the stream floor / seat door, not just the "
+                        "flat counter (logs/tmp/s8b3_online/run.json)")
+
+        mirror = oi.fired_delta({"fired": 0, "fired_rows": 0},
+                               fold_status(1, rows=1, fired=0, fired_rows=0, arena_seats=0, no_mirror=1))
+        self.assertTrue(any("refused 1 streamed" in one for one in mirror["problems"]),
+                        "a streamed row refused for want of a base mirror is a different fault, and is named as one")
+
+        riding = oi.fired_delta({"fired": 0, "fired_rows": 0},
+                                fold_status(1, rows=1, fired=45, fired_rows=180, arena_seats=1))
+        self.assertEqual(riding["delta"], 45, "a seat wired from the arena is the same counter going up")
+        self.assertEqual(riding["problems"], [])
+
+        old = oi.fired_delta({"fired": 0}, {"fired": 0})
+        self.assertTrue(old["problems"], "a stage that answers neither field is still a failure")
+        self.assertTrue(any("answers neither" in one for one in old["problems"]),
+                        "and the sentence says the stage predates the two fields")
+        self.assertEqual(oi.why_still_flat({"arena_seats": "junk", "no_mirror": None}), "",
+                         "a field that is not a number adds nothing rather than a stack trace")
+
     def test_the_process_is_the_one_we_asked_about(self):
         held = oi.same_process(4242, True, 0, 2, 1, 4)
         self.assertEqual(held["restarts"], 0)
@@ -404,11 +429,15 @@ def tap_rotate(tap_dir, gen, closed):
     return out
 
 
-def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1):
-    """`L2FOLD ok=1 action=status armed=.. gen=.. rows=.. noted=.. fired=.. fired_rows=..` (sfnx.cpp:225-243)."""
+def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, arena_seats=0, no_mirror=0):
+    """`L2FOLD ok=1 action=status armed=.. gen=.. rows=.. noted=.. fired=.. fired_rows=.. arena_seats=.. no_mirror=..`
+    (sfnx.cpp:225-250).  The last two are the desk run's question -- 24/370 answered on the tier 1,104 times in one
+    window while its difference rode 0 times, and the status line could not say why
+    (logs/tmp/s8b3_online/run.json, logs/tmp/s8b5_gateB.txt)."""
     doc = {"ok": True, "action": "status", "armed": int(armed), "off": 0 if int(armed) else 1, "gen": int(gen),
            "rows": int(rows), "noted": int(rows), "seats": int(rows), "nonzero": int(rows), "zero": 0,
-           "bases": int(rows), "masks": 0, "fired": int(fired), "fired_rows": int(fired_rows)}
+           "bases": int(rows), "masks": 0, "fired": int(fired), "fired_rows": int(fired_rows),
+           "arena_seats": int(arena_seats), "no_mirror": int(no_mirror)}
     if took_ms is not None:
         doc["took_ms"] = int(took_ms)
     return doc

@@ -22,7 +22,12 @@ So this runner talks to one live server and never stops it:
     prove    the same prompts again: `fired` / `fired_rows` grown (a row registered and a difference added are two
                                                                 different facts - logs/work.log:20217-20220 is why
                                                                 those two columns exist), answers moved and not
-                                                                regressed, and the process is the one we started with
+                                                                regressed, and the process is the one we started with.
+                                                                If `fired` stands still the answer says why:
+                                                                `arena_seats` (0 without FNX_PF_DELTA_FOLD_SEAT, and a
+                                                                short prompt streams no row to fold at all) and
+                                                                `no_mirror` (streamed rows refused for want of a base
+                                                                to check) -- sfnx.cpp:245-250, l2_pf.cu's fold_plan
     back     POST /v1/l2/fold {action:reload}                  no ledger: the boot's own answer, again live
 
 `ok` is recomputed at the end from what actually happened (`judge`) and the exit code follows it.  Nothing here
@@ -48,9 +53,11 @@ import l8b2_distill as b2         # noqa: E402  (the card guards, and the solver
 import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger helpers, reused verbatim)
 
 # The build this cycle needs: L2FOLD and L8TAP are new words, and a server that never learned them answers 400
-# rather than swapping.  Gate B: cuobjdump -arch sm_75 against logs/tmp/s3i_res.txt, 0 diff lines, 3,542 symbols
-# unchanged (logs/tmp/s8b3_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
-STAGE_MD5_WANTED = "8fd3c57962655584deff8ed6ba042050"
+# rather than swapping.  The stage moved again for the seat door (FNX_PF_DELTA_FOLD_SEAT): 0837ca79 is 8fd3c579 plus
+# that door and the two status figures that say why a `fired` stands still.  Gate B: cuobjdump -arch sm_75 against
+# logs/tmp/s3i_res.txt, 0 diff lines, 3,542 symbols unchanged, 0 added symbols (logs/tmp/s8b6_gateB.txt).  The
+# shipping binary is 443db..., and this cycle never copies anything over it.
+STAGE_MD5_WANTED = "0837ca79bfad5d62d62964daf753bc99"   # Gate B of 2026-12-29 (logs/tmp/s8b6_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
@@ -195,6 +202,29 @@ def idle_proof(health_code, fold_reply, free_mib, floor=b2.VRAM_FLOOR_MIB):
     return out
 
 
+def why_still_flat(answer):
+    """The tier's own two words for a `fired` that will not move (sfnx.cpp:245-250).
+
+    A plan used to fold only a row the pass *streams*, and a prompt shorter than the tier's stream floor streams
+    nothing: the Step 3 run prints "3060 experts to card 2 (3060 resident, 0 streamed" beside its 4-row and 62-row
+    passes (logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171).  The desk run of 2026-12-29 had a
+    seat that answered on the tier 1,104 times in one window and a difference that rode 0 times, and nothing in the
+    answer said which of the two reasons it was (logs/tmp/s8b3_online/run.json).  `arena_seats` is how many seats the
+    last plan wired from the arena -- 0 unless the boot carried FNX_PF_DELTA_FOLD_SEAT=1 -- and `no_mirror` how many
+    streamed rows it refused because no page-locked copy of their base could be checked.  A stage built before those
+    two fields existed answers neither, and that in itself is an answer: it is the stage, not the ledger."""
+    try:
+        seats = int((answer or {}).get("arena_seats") or 0)
+        nomirror = int((answer or {}).get("no_mirror") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not seats and not nomirror:
+        return (" (the last plan wired 0 arena seat(s) and refused 0 streamed row(s): a prompt that streams nothing "
+                "needs FNX_PF_DELTA_FOLD_SEAT=1 in the boot, and a stage that answers neither predates it)")
+    return " (the last plan wired %d arena seat(s) and refused %d streamed row(s) for want of a base mirror)" % (
+        seats, nomirror)
+
+
 def fired_delta(before, after):
     """How many times a difference really went onto an answer between two reads of the same process.
 
@@ -218,7 +248,8 @@ def fired_delta(before, after):
     out["delta"] = out["after_fired"] - out["before_fired"]
     if out["delta"] <= 0:
         out["problems"].append("the ledger loaded and the tier added a difference 0 more times: nothing is riding on "
-                               "the answers, whatever the reload answered (logs/work.log:20217-20220)")
+                               "the answers, whatever the reload answered (logs/work.log:20217-20220)"
+                               + why_still_flat(after))
     return out
 
 
@@ -412,7 +443,7 @@ def main(argv=None):
     doc["missing"] = [label for label, path in need if not os.path.exists(path)]
     doc["binaries"] = {"stage_md5": pilot.md5_of(pilot.STAGE_BIN), "stage_md5_wanted": STAGE_MD5_WANTED,
                        "ship_md5": pilot.md5_of(pilot.SHIP_BIN), "ship_md5_wanted": SHIP_MD5_WANTED,
-                       "gate_b_log": os.path.join(WORK, "logs", "tmp", "s8b3_gateB.txt")}
+                       "gate_b_log": os.path.join(WORK, "logs", "tmp", "s8b6_gateB.txt")}
     if doc["binaries"]["ship_md5"] != SHIP_MD5_WANTED:
         doc["missing"].append("the shipping binary moved: %s, not %s"
                               % (doc["binaries"]["ship_md5"] or "?", SHIP_MD5_WANTED))
@@ -435,8 +466,10 @@ def main(argv=None):
             % (b2.GPU_UUID, b2.VRAM_FLOOR_MIB),
             "solver per seat: %s --tap <%s> --tap-target <%s> --make-base --rows %s"
             % (solver.get("path") or "?", window_glob(tap_dir, 1), window_glob(tap_dir, 2), args.rows),
-            "with --boot: FNX_PF_DELTA_FOLD=1 and FNX_PF_DELTA_SWAP=1 come up over an empty ledger "
-            "(%s/fold_source_boot.txt), so the door is open at the first ask and fired starts at 0" % args.out_dir,
+            "with --boot: FNX_PF_DELTA_FOLD=1, FNX_PF_DELTA_SWAP=1 and FNX_PF_DELTA_FOLD_SEAT=1 come up over an "
+            "empty ledger (%s/fold_source_boot.txt), so the door is open at the first ask, fired starts at 0, and a "
+            "seat the arena holds folds onto the base it is standing on (a short prompt streams no row at all)"
+            % args.out_dir,
             "POST %s/v1/l2/fold {action:reload, ledger:%s/fold_source_online.txt}   hot swap, took_ms"
             % (base, args.out_dir),
             "the confirm set + the coding set again   fired / fired_rows must have grown, answers must move",

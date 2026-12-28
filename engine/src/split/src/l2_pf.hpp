@@ -174,6 +174,16 @@ bool fold_armed();
 long long fold_fired();
 long long fold_fired_rows();
 
+// How many of the rows the last plan wired a difference onto were seats the arena is holding -- 0 unless
+// FNX_PF_DELTA_FOLD_SEAT is on.  A prompt shorter than the tier's stream floor has no streamed row to fold at all
+// (the Step 3 run prints "3060 resident, 0 streamed" for its 4-row and 62-row passes), so this is the figure that
+// says whether a difference is riding on a short prompt or the door was shut beside it.
+long long fold_arena_seats();
+
+// That same plan's count of streamed rows it refused because no page-locked copy of their base existed to check
+// (delta_fold.hpp's Why::NoMirror).  It is one of the two reasons a ledger can be armed, noted, and still add 0.
+long long fold_no_mirror();
+
 // How many times this process has handed its fold registry back: 0 means the ledger it folds is the one it read at
 // load, which is every run until one learned the word.
 int fold_reload_gen();

@@ -417,6 +417,30 @@ int main() {
         }
         check(cap_wins, "and the budget is still the only thing that ends a seat, whichever side it was standing on");
 
+        // The budget asked a second time, because a tier step plans one note and then writes it once *per card*
+        // (l8_tap.cpp:tier_close loops over the cards that saw the step). Two cards, one plan: window 2 of the desk
+        // run closed at `24:370:2080:-32` -- 64 rows landed for a seat with 32 left, over a
+        // FNX_TAP_MAX_SAMPLES of 2048 (logs/tmp/s8b3_online/run.json, tap windows).
+        bool budget_holds = true;
+        for (int left = 0; left <= 8; ++left) {
+            int stays = left;
+            for (int card = 0; card < 4; ++card) {            // more writers than this machine has cards
+                const int take = rows_to_write(stays, 32);    // one note, planned at 32 rows
+                if (take > stays || stays - take < 0) budget_holds = false;
+                stays -= take;
+            }
+            if (left > 0 && stays != 0) budget_holds = false;   // 8 left buys 8 rows, not 32 and not 16
+            if (left == 0 && stays != 0) budget_holds = false;  // a retired seat writes nothing, on either side
+        }
+        check(budget_holds, "a seat written by every card still spends exactly its budget, and `left` never reads "
+                            "below zero: the desk run's -32 cannot come back");
+        check(rows_to_write(32, 32) == 32 && rows_to_write(31, 32) == 31 && rows_to_write(32, 7) == 7,
+              "the first writer takes the note, a second takes only what is left, a short note is not stretched");
+        check(rows_to_write(0, 32) == 0 && rows_to_write(-5, 32) == 0 && rows_to_write(4, 0) == 0,
+              "a spent budget or an empty note writes nothing at all");
+        check(rows_to_take(2048, 4096) == kRowsPerNote && rows_to_write(2048, 4096) == 2048,
+              "the plan's cap and the writer's cap are different questions, and neither one is the other's answer");
+
         // One leaf per window, and generation 0 is the name every reader already knows (a runner, the distiller and
         // the l8_bench reports all open `l8tap-dim2560-card0.bin`).
         const std::string g0 = file_of_window("/tap", 2560, 0, 0);

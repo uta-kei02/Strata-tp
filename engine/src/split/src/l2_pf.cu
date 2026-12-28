@@ -173,6 +173,15 @@ struct S {
     // `fold_fired_rows` the rows those launches covered. Both are host-side counters beside a launch, never a kernel,
     // so Gate B's device image does not move by one symbol.
     unsigned long long fold_fired = 0, fold_fired_rows = 0;
+    // Step 8b-3b, the desk run of 2026-12-29: `fired` stayed 0 and nothing on a serving process said why.  The plan
+    // line that would have (`fnx: l2pf: fold: N of M streamed rows ...`) only prints under FNX_PF_TIMING, and a
+    // serving process does not set it -- so the two questions a status page has to answer moved here.
+    // `fold_arena_seats` is how many rows the last plan wired a difference onto were seats the arena is holding: 0
+    // unless FNX_PF_DELTA_FOLD_SEAT is on, and the figure that says whether a difference is riding on a prompt too
+    // short to stream a single row.  `fold_no_mirror` is that plan's count of streamed rows refused because no
+    // page-locked copy of their base existed to be checked (delta_fold.hpp's Why::NoMirror).
+    int fold_arena_seats = 0, fold_no_mirror = 0;
+    std::vector<char> fold_scratch;   // one seat's row, read off the arena to check a resident base once
     int fold_reload_gen = 0;    // reload boundaries this process has taken: 0 means its ledger is the boot's own
     // fold_delta / fold_whole / fold_marked / fold_basis_up / fold_base_bytes / fold_why are the FoldPass local a
     // plan carries (pf_pass_stats.hpp). What stays here is what really outlives the pass that made it: the bases
@@ -1132,6 +1141,84 @@ void fold_readback(S& s, FoldPass& fp) {
 // Who folds this pass, and where each base lives. `stride[l]` is the bytes one expert's row costs in a slot, the
 // same figure the slot sizing above and the swap accounting below use, so a row that stops folding costs exactly
 // what it cost before and the slot layout of a pass cannot drift.
+// A resident seat's base, checked once -- Step 8b-3b.
+//
+// A row the arena holds has no page-locked mirror to walk: a promoted seat gives its RAM pair back (l2_offload.cu
+// hands it over and takes it away again, which is why `l2: dyn` counts "resident" and "outside with a RAM copy"
+// apart), and the desk run read exactly that beside its hot seat -- "1 with no copy at this boundary"
+// (logs/tmp/s8b3_online/strata-tp.log:602).  The bytes themselves are there, though: the ep table this pass uploads
+// points the seat's two GEMMs at `l2::ctx().arena + at[row]` (l2_pf.cu:1886), which is the row the model was loaded
+// with.  So the check runs against that -- one read of the row off the device, the same bytes through the same
+// wide_crc the mirror road feeds -- and a seat whose copy is not the base the bank was learned on is refused with
+// Digest rather than folded.
+//
+// Once per seat per registration: fold_plan() only re-asks while fold_at[row] still says "not yet", and
+// fold_reload_boundary() puts it back to "not yet", so a swapped ledger is checked against the arena again.  Nothing
+// is copied into the tier's store, because a resident base is already where the GEMM reads it: the store cap and the
+// byte count keep telling the truth, and fold_res stays 0 -- with no base in the store there is nothing for a slot
+// piece to stand aside for.
+bool arena_base_holds(S& s, const Model& m, const fnx::nat::WideGeo& g, size_t i,
+                      const fnx::deltafold::Entry& en, FoldPass& fp) {
+    const int l = (int) (i / NEXP);
+    const l2::Ctx& lc = l2::ctx();
+    if (i >= lc.at.size() || lc.at[i] < 0) {   // it left the arena between the table and here
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::NoMirror);
+        return false;
+    }
+    const char* gu[NCARD];
+    const char* dn[NCARD];
+    size_t at[NCARD] = {}, need[NCARD] = {}, all = 0, gu_len = 0, dn_len = 0;
+    for (int t = 0; t < NCARD; ++t) {
+        const CardW& cw = m.cards[(size_t) t];
+        const int p = cw.ec.pool_of[l];
+        if (p < 0 || p >= EC_POOLS) {
+            ++fp.fold_whole;
+            fold_tally(fp, fnx::deltafold::Why::Width);
+            return false;
+        }
+        const size_t gs = cw.ec.dn_off[p];
+        need[(size_t) t] = gs + (cw.ec.slot_bytes[p] - gs);
+        at[(size_t) t] = all;   // each card's slice sits inside the wide row, in card order (:1872-1886)
+        gu_len = gs;
+        dn_len = need[(size_t) t] - gs;
+        all += need[(size_t) t];
+    }
+    if (!all || !gu_len) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::Width);
+        return false;
+    }
+    if (s.fold_scratch.size() < all) s.fold_scratch.resize(all);
+    if (cudaMemcpy(s.fold_scratch.data(), lc.arena + lc.at[i], all, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::NoMirror);
+        return false;
+    }
+    for (int t = 0; t < NCARD; ++t) {
+        gu[t] = s.fold_scratch.data() + at[(size_t) t];
+        dn[t] = gu[t] + gu_len;
+    }
+    unsigned long long got = 0;
+    std::string cerr;
+    if (!fnx::deltafold::wide_crc(g, gu, dn, gu_len, dn_len, got, cerr)) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::NoMirror);
+        return false;
+    }
+    if (got != en.base_crc) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::Digest);   // the arena is holding other bytes: add nothing onto them
+        return false;
+    }
+    return true;
+}
+
+// fold_at() for a seat whose base is the arena's own row: not a place in the tier's store, but the answer to "this
+// seat's bytes were checked and are the base".  Any negative number says that; -2 keeps it apart from "not yet", so
+// the read happens once per registration and every pass after it costs nothing.
+constexpr long long kArenaBase = -2;
+
 void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) {
     const size_t nrow = (size_t) NL * NEXP;
     // What folded on the pass before this one, remembered before the table is wiped. A row that folded and no
@@ -1161,6 +1248,9 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
     const unsigned long long gen = ++evac::swap_gen();
 
     (void) stride;   // the bytes a whole row would cost are already counted by the pass; folding changes who moves them
+    // Step 8b-3b: the seat door (FNX_PF_DELTA_FOLD_SEAT) and this plan's count of resident seats it let through.
+    const bool seats_free = fnx::deltafold::seat_free();
+    int seat_folds = 0;
     for (int l = 0; l < NL; ++l) {
         if (!s.ltake[l]) continue;
         bool geo_ok = true;
@@ -1173,7 +1263,9 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
         if (geo_ok && !fold_geo(m, l, g, gerr)) geo_ok = false;
         for (int e = 0; e < NEXP; ++e) {
             const size_t i = (size_t) l * NEXP + (size_t) e;
-            if (!s.take[i] || s.off[i] < 0) continue;   // not streamed: nothing here could add anything
+            const bool resident = s.off[i] < 0;   // the tier is standing on this row's own bytes, not on a slot
+            if (!fnx::deltafold::row_is_candidate(seats_free, s.take[i] != 0, s.off[i]))
+                continue;   // the tier is not running it this pass: nothing here could add anything
             if (!geo_ok) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::Width); continue; }
             fnx::deltafold::Entry en;
             if (!fnx::deltafold::get_row((int) i, en)) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoEntry); continue; }
@@ -1334,7 +1426,11 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
 
             // The base itself. Each card holds its own slice of it, so each card gets its own copy; and the copies
             // are checked against the digest the bank wrote, once per row, before any of them is trusted.
-            if (s.fold_at[i * (size_t) NCARD] < 0) {
+            if (resident && s.fold_at[i * (size_t) NCARD] < 0) {
+                // The arena *is* the base.  Read the row once, fold it to the digest the bank wrote, stand on it.
+                if (!arena_base_holds(s, m, g, i, en, fp)) continue;
+                for (int t = 0; t < NCARD; ++t) s.fold_at[i * (size_t) NCARD + (size_t) t] = kArenaBase;
+            } else if (!resident && s.fold_at[i * (size_t) NCARD] < 0) {
                 // The host bytes a whole copy of this row would have travelled out of, and their lengths: the same
                 // pair the pieces below are built from, so the bytes this check walks are the bytes that would have
                 // been copied, and not some third copy of them that happens to agree.
@@ -1400,7 +1496,7 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
             // run/20261222-094759/s3bon:157-158 recorded as 7 rows folded against 3 counted as differences. The
             // generation moves with the pass (`gen`, above), so a note written on pass two is not refused as stale
             // by the same row's note from pass one.
-            if (lg.rows() == NL * NEXP && s.fold_hgen[i] != gen) {
+            if (!resident && lg.rows() == NL * NEXP && s.fold_hgen[i] != gen) {
                 evac::BaseKey bk;
                 std::memcpy(bk.digest, en.digest, sizeof(bk.digest));
                 bk.row_id = en.base_row;
@@ -1424,8 +1520,15 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
                 s.fold_hgen[i] = gen;
             }
 
-            s.fold_res[i] = 1;
-            ++fp.fold_delta;
+            if (resident) {
+                // The row's bytes never travelled and never will, so the swap ledger keeps the line it had and only
+                // the seat count moves.  fold_res stays 0 on purpose: it is what tells a slot piece to stand aside
+                // for a base sitting in the tier's store (:1913), and this row has no such base and no such piece.
+                ++seat_folds;
+            } else {
+                s.fold_res[i] = 1;
+                ++fp.fold_delta;
+            }
             if (en.kind == 2) {
                 // ... and the plane half, the third of three. The same rule as the other two: the launch is guarded
                 // by this layer's own count, so a layer with no plane row never asks k_delta_apply_plane to run.
@@ -1471,6 +1574,13 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
     if (cudaMemcpy(s.fold_plane_tabs, s.fold_plane_tabs_host.data(), nrow * sizeof(DeltaPlaneTab),
                    cudaMemcpyHostToDevice) != cudaSuccess)
         std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);   // ... and for the plane half (3b')
+    // ... and the two figures the plan is the only place that knows.  `seat_folds` only counts when a per-layer count
+    // survived the upload above, because a table that would not write left nothing riding on anything.
+    bool riding = false;
+    for (int l = 0; l < NL; ++l)
+        if (s.fold_ln[(size_t) l]) { riding = true; break; }
+    s.fold_arena_seats = riding ? seat_folds : 0;
+    s.fold_no_mirror = fp.fold_why[(int) fnx::deltafold::Why::NoMirror];
 }
 
 // One band's addition, with the two buffers a step owns filled in. The channel map was agreed at plan time, so a
@@ -2962,6 +3072,10 @@ bool fold_armed() { return g().fold_on; }
 long long fold_fired() { return (long long) g().fold_fired; }
 
 long long fold_fired_rows() { return (long long) g().fold_fired_rows; }
+
+long long fold_arena_seats() { return (long long) g().fold_arena_seats; }
+
+long long fold_no_mirror() { return (long long) g().fold_no_mirror; }
 
 int fold_reload_gen() { return g().fold_reload_gen; }
 

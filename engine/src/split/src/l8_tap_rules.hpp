@@ -391,6 +391,18 @@ inline bool seat_records_on_tier(int left, const int* run, int expert) {
 
 // The cap, in the order that matters: the seat's own remaining budget first, then the per-note copy cap, then the
 // pairs this chunk really holds.
+// The same budget asked a second time, because a tier step plans its rows once and writes them once *per card*: the
+// plan above sizes a note against `left`, then every card that saw the step writes that note (l8_tap.cpp:tier_close).
+// Two cards, one plan, and the seat spent up to twice what it had -- window 2 of the desk run closed at
+// `24:370:2080:-32` with FNX_TAP_MAX_SAMPLES=2048, 64 rows for a seat with 32 left
+// (logs/tmp/s8b3_online/run.json, tap windows).  The rows are already in the staging arena when this is asked; what
+// it decides is how many of them reach the leaf, so a file never carries a row past the cap and `left` never goes
+// below zero.  One card per step (NCARD == 1) takes exactly what was planned, as before.
+inline int rows_to_write(int seat_left, int planned) {
+    if (seat_left <= 0 || planned <= 0) return 0;
+    return planned < seat_left ? planned : seat_left;
+}
+
 inline int rows_to_take(int seat_left, int pairs_here) {
     int n = pairs_here;
     if (n > seat_left) n = seat_left;

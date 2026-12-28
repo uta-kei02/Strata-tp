@@ -238,6 +238,12 @@ std::string l2fold_fields(long long took_ms) {
     s += l2_num("masks", c.masks);
     s += l2_num("fired", (long long) fnx::l2::pf::fold_fired());
     s += l2_num("fired_rows", (long long) fnx::l2::pf::fold_fired_rows());
+    // The two figures that say *why* a `fired` stands still: seats the last plan wired from the arena (0 without
+    // FNX_PF_DELTA_FOLD_SEAT, and the whole story of a prompt that streams nothing), and streamed rows it refused
+    // for want of a base mirror.  The desk run of 2026-12-29 had neither, and read `1 row noted` beside `fired 0`
+    // with only an engine restart left to tell them apart (logs/work.log:20217-20220).
+    s += l2_num("arena_seats", (long long) fnx::l2::pf::fold_arena_seats());
+    s += l2_num("no_mirror", (long long) fnx::l2::pf::fold_no_mirror());
     if (took_ms >= 0) s += l2_num("took_ms", took_ms);
     return s;
 }

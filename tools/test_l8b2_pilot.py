@@ -665,12 +665,19 @@ class ApplyingTheDelta(unittest.TestCase):
         self.assertEqual(env["FNX_PF_DELTA_FOLD"], "1")
         self.assertEqual(env["FNX_PF_DELTA_SWAP"], "1")
         self.assertEqual(env["FNX_PF_DELTA_FOLD_SRC"], "/out/fold_source_l8b2.txt")
+        # ... and the door the desk run was missing: fold_plan() only folded rows the pass streams, and a 19-48 token
+        # prompt streams nothing ("3060 resident, 0 streamed",
+        # logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171), so the hot seat answered 1,104
+        # times on the tier and its difference rode 0 times (logs/tmp/s8b3_online/run.json).
+        self.assertEqual(env["FNX_PF_DELTA_FOLD_SEAT"], "1",
+                         "without the seat door a difference cannot ride on a prompt shorter than the stream floor")
         # the two knobs the fold ledger and the delta manifest resolve by name (bank128.hpp:1093-1108)
         self.assertEqual(env["L8B2_OUT"], "/out")
         self.assertEqual(env["ZB128_L8_OUT"], "/out/base")
         # a tap pass keeps the default shape: no catalog, no fold, so the engine prints neither line
         quiet = gp.boot_env(8002, "/conf", "/out/run_before.json", "/out/tap_before", "24:370", 2048, "/out")
-        for word in ("FNX_L4_CATALOG", "FNX_PF_DELTA_FOLD", "FNX_PF_DELTA_FOLD_SRC", "FNX_PF_DELTA_SWAP"):
+        for word in ("FNX_L4_CATALOG", "FNX_PF_DELTA_FOLD", "FNX_PF_DELTA_FOLD_SRC", "FNX_PF_DELTA_SWAP",
+                     "FNX_PF_DELTA_FOLD_SEAT"):
             self.assertNotIn(word, quiet, "the before pass measures the mother with nothing added")
         self.assertEqual(quiet["L8B2_OUT"], "/out")
 

@@ -52,6 +52,33 @@ inline bool on() {
     return yes;
 }
 
+// Step 8b-3's second door: a seat the tier is *already holding* may fold too.
+//
+// fold_plan() has always asked for a row this pass streams, because the saving it was built for is that row's own
+// bytes: the base lands once in the tier's store and the difference travels instead of them.  The desk run of
+// 2026-12-29 found the gate shut on the one seat everybody was watching.  24/370 is hot, hot seats are what the
+// arena keeps, and a 19 to 48 token prompt streams nothing at all -- the Step 3 run says so itself beside its 4-row
+// and 62-row passes ("3060 experts to card 2 (3060 resident, 0 streamed",
+// logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171).  That seat answered on the tier 1,104
+// times in one window (logs/tmp/s8b3_online/run.json, tap window 1) while the tier added its difference 0 times.
+//
+// Exactly "1" admits a resident seat as well.  The arithmetic cannot tell the two apart: k_delta_apply adds onto
+// whatever the GEMM above it wrote and reads no weight of its own (src/delta_apply.cu:14), and a resident row's
+// bytes are standing on the device already -- so nothing lands, nothing gets skipped, and no byte moves.  The plan
+// still refuses the row unless the arena's own copy folds to the digest the base bank wrote (l2_pf.cu's
+// arena_base_holds), which is the same check the page-locked mirrors went through, against the bytes in use.
+//
+// Off -- anything but exactly "1" -- a streamed row is the only candidate, which is how every run until here behaved.
+inline bool seat_free() {
+    static const bool yes = knob_says(std::getenv("FNX_PF_DELTA_FOLD_SEAT"));
+    return yes;
+}
+
+// The candidate question, cut loose from the tier's arrays so a CPU test can walk it: a row is a fold candidate when
+// the tier runs it this pass (`taken`) and either it streams into a slot (`off >= 0`) or the seat door is open and it
+// stands in the arena.  Off, this reads exactly `taken && off >= 0`, which is the line fold_plan() had.
+inline bool row_is_candidate(bool seats, bool taken, long long off) { return taken && (off >= 0 || seats); }
+
 // rank <= FNX_PF_DELTA_FOLD_RANK, clamped to 1..DA_RANK_MAX. The rank cap is a *safety* ceiling as much as a cost
 // one: the tab that carries a row's coefficients is a fixed array of DA_RANK_MAX floats, and a kernel that had to
 // read its rank from memory would be a kernel with one more dependent load per element.

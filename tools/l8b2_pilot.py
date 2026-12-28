@@ -101,10 +101,12 @@ MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-N
                   "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf")
 # The stage the pilot boots has to be the tap build the desk measured.  It moved twice since: ef7ce41c made a tier
 # seat record rows instead of a bare header, and 8fd3c579 is the same tap plus Step 8b-3's reload door (L2FOLD) and
-# window book (L8TAP) - cuobjdump -arch sm_75 against logs/tmp/s3i_res.txt still 0 diff lines, 3,542 symbols
-# unchanged, 0 new kernels (logs/tmp/s8b3_gateB.txt).  The stage leaf is a symlink into build_sm75, so Gate B moving
-# is what moves it; the shipping binary next door is never touched.
-STAGE_MD5_WANTED = "8fd3c57962655584deff8ed6ba042050"
+# window book (L8TAP), and 0837ca79 is that plus the seat door: fold_plan() may now fold a row the arena is holding
+# onto the base it is already standing on (FNX_PF_DELTA_FOLD_SEAT, l2_pf.cu's arena_base_holds).  Gate B: cuobjdump
+# -arch sm_75 against logs/tmp/s3i_res.txt still 0 diff lines, 3,542 symbols unchanged, 0 new kernels
+# (logs/tmp/s8b6_gateB.txt).  The stage leaf is a symlink into build_sm75, so Gate B moving is what moves it; the
+# shipping binary next door is never touched.
+STAGE_MD5_WANTED = "0837ca79bfad5d62d62964daf753bc99"   # Gate B of 2026-12-29 (logs/tmp/s8b6_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 
 # The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not
@@ -703,6 +705,13 @@ def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold
       * FNX_PF_DELTA_FOLD plus FNX_PF_DELTA_SWAP -- `l2_pf.cu:841-846` turns the fold off by itself ("a difference
         nobody has written down has nothing to be added onto") without the swap, and `fold_apply` is the only place a
         LOWRANK_DELTA reaches a token (l2_pf.cu:2740, :2752).
+      * FNX_PF_DELTA_FOLD_SEAT -- and this is the one the 2026-12-29 desk run was missing.  `fold_plan()` used to ask
+        for a row the pass *streams*, and a 19-48 token prompt streams nothing: the Step 3 run prints
+        "3060 experts to card 2 (3060 resident, 0 streamed" beside its 4-row and 62-row passes
+        (logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171).  The hot seat answered on the tier
+        1,104 times in one window and its difference rode 0 times (logs/tmp/s8b3_online/run.json).  With the door
+        open a seat the arena holds folds onto the base it is already standing on -- the plan still checks that
+        base's digest against the bank before it adds anything (l2_pf.cu's arena_base_holds).
       * L8B2_OUT / ZB128_L8_OUT -- the fold ledger and the delta manifest name their banks `${L8B2_OUT}/...` and
         `${ZB128_L8_OUT}/...`, and `bank128::resolve_ref` (bank128.hpp:1093-1108) reads exactly those names.
 
@@ -720,7 +729,8 @@ def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold
         env["ZB128_L8_OUT"] = os.path.join(out_dir, "base")   # the identity base bank the delta adds itself onto
         env["ZB128_HDD"] = out_dir                       # the manifest's hdd tier (l8b2_distill.py:819 sets the same)
     if fold_src:
-        env.update({"FNX_PF_DELTA_SWAP": "1", "FNX_PF_DELTA_FOLD": "1", "FNX_PF_DELTA_FOLD_SRC": fold_src})
+        env.update({"FNX_PF_DELTA_SWAP": "1", "FNX_PF_DELTA_FOLD": "1", "FNX_PF_DELTA_FOLD_SRC": fold_src,
+                    "FNX_PF_DELTA_FOLD_SEAT": "1"})   # short prompts stream nothing: fold the seat where it stands
     return env
 
 
