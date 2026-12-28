@@ -20,14 +20,20 @@ The nine steps, in the order they run:
                  FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1 -- without that flag a different ledger list is refused
                  (l4_reload.hpp:126-131)
   3  before      tools/l8_teacher.py asks the coding set with no hint and grades it (pass@1), and the tap writes
-                 that seat's (h_pre, h_post) rows next to the run
+                 that seat's (h_pre, h_post) rows next to the run -- for a seat the L2 tier runs, out of the tier's
+                 own step (engine/src/split/src/l2_pf.cu calls l8tap::tier_open / tier_card / tier_close), because a
+                 card's row of part keeps the previous chunk's bytes; each boot cuts its own engine log and tap
+                 directory first, so a dead run's `launcher pid=` line and its old leaves cannot be read as ours
   4  teacher pass the same questions carrying a reference solution in the prompt -- a teacher JSONL
                  (--teacher-cache), or the before-pass answers that actually graded correct (--allow-self-hint).
                  A second boot, because the tap opens its file once per process (l8_tap.cpp:145-164, "wb"):
                  a second prompt appends to the first, and the target has to be separable -- so the first server has
                  to be gone, proved by a closed port and a returned card, before the second is asked for anything
   5  distill     tools/l8b2_distill.py, one seat at a time inside the 768 MiB frame: rank r LOWRANK_DELTA,
-                 crystallized by `bank_split encode-delta` into a .bank128 + .idx and a delta ledger
+                 crystallized by `bank_split encode-delta` into a .bank128 + .idx and a delta ledger.  It runs under
+                 the interpreter that can actually import torch and gguf (`--solver-python`, `$STRATA_SOLVER_PYTHON`,
+                 or a probe that empties CUDA_VISIBLE_DEVICES before trying), not necessarily the python that started
+                 this pilot
   6  apply       POST /v1/l4/catalog/reload with that ledger (l8_contract.reload_request), timed in milliseconds,
                  then /v1/l2/status has to answer
   7  after       the same questions, the same sampling, no hint -- before vs after in one JSON and on stdout
@@ -47,6 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -75,8 +82,20 @@ CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
 DRAFT_VOCAB = os.path.join(REPO, "engine", "draft_vocab_en.bin")
 MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF/"
                   "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf")
-STAGE_MD5_WANTED = "f5b49abfd5be8acfb88a0d9b596ae6a0"    # the tap build, logs/tmp/s8b2_gateB.txt
+# The stage the pilot boots has to be the tap build the desk measured, and the tap now reads the tier's step too:
+# 24:370 answered "runs off-card" under f5b49abf... and left 0 records, so ef7ce41c (logs/tmp/s8b2b_gateB.txt,
+# cuobjdump diff 0 lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged) is what this pilot asks for.
+STAGE_MD5_WANTED = "ef7ce41ca356b0b46c0d004657893b80"
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
+
+# The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not
+# carry them, and on 2026-12-28 it did not: the pilot launched the solver with sys.executable (/usr/bin/python3) and
+# every seat died on "ModuleNotFoundError: No module named 'gguf'" after the stage had already been booted and
+# parked.  So the solver's interpreter is looked for, probed, and named in the document.
+SOLVER_ENV = "STRATA_SOLVER_PYTHON"
+SOLVER_PROBE = ("import torch, gguf; print('torch', torch.__version__, 'cuda', torch.cuda.is_available()); "
+                "print('gguf', getattr(gguf, '__version__', None) or gguf.__file__)")
+DESK_VENV = os.path.join(os.path.dirname(WORK), "strata_env", "venv", "bin", "python")
 
 
 def log(line):
@@ -174,8 +193,13 @@ def tail_file(path, keep=40, chunk=65536):
 
 
 def launcher_pid_from_log(path):
-    """The launcher's own announcement (`run_strata_tp.sh:1126` prints `launcher pid=$$`): the pid to signal."""
-    for line in tail_file(path, 400):
+    """The launcher's own announcement (`run_strata_tp.sh:1126` prints `launcher pid=$$`): the pid to signal.
+
+    The newest one wins.  The desk run of 2026-12-28 read `launcher_pid_log: 2811511` out of an
+    `engine_before.log` a previous run had left behind, while the process this run actually started was
+    2835300 -- so the tail is scanned back to front, and `fresh_run_scratch` below makes sure a stale log is not
+    there at all."""
+    for line in reversed(tail_file(path, 400)):
         if "launcher pid=" in line:
             try:
                 return int(line.split("launcher pid=", 1)[1].split()[0])
@@ -258,12 +282,89 @@ def tap_stats(spec, seats):
     return out
 
 
-def distill_argv(seat, args, tap_a, tap_b, json_out):
+def probe_python(py, runner=None, timeout=180.0):
+    """(ok, what it answers, problem): can this interpreter carry the solver?
+
+    `CUDA_VISIBLE_DEVICES` is emptied for the probe (tools/l8b2_distill.py:99-133 owns the real guard): trying an
+    interpreter must never be the thing that touches a card."""
+    if not py:
+        return False, "", "no interpreter was named"
+    if not os.path.exists(py):
+        return False, "", "%s is not an interpreter on this box" % py
+    run = runner or (lambda argv: sh(argv, env={"CUDA_VISIBLE_DEVICES": ""}, timeout=timeout))
+    lines, rc = run([py, "-c", SOLVER_PROBE])
+    if rc != 0:
+        tail = " / ".join([str(one) for one in lines[-2:]])[:200] if lines else "no output"
+        return False, "", "%s cannot import torch and gguf (rc=%s): %s" % (py, rc, tail)
+    return True, " ".join([str(one) for one in lines])[:160], ""
+
+
+def solver_candidates(env=None, exe=""):
+    """Every interpreter worth trying, best first, with repeats cut.
+
+    A `--solver-python` given on the command line does not come through here: `resolve_solver_python` probes that one
+    and refuses if it cannot import torch, because a named interpreter is an instruction, not a hint.  The list below
+    is what a run with no flag gets: `$STRATA_SOLVER_PYTHON`, the venv the shell has activated, the interpreter
+    running this pilot, the venv this checkout's 8b tools have always used, then whatever `PATH` calls `python3`."""
+    env = os.environ if env is None else env
+    seen, out = set(), []
+
+    def add(one):
+        one = str(one or "").strip()
+        if not one:
+            return
+        # normpath, not realpath: this venv's `bin/python` is a symlink to /usr/bin/python3, and reading through
+        # the symlink is exactly the difference between an interpreter with gguf and one without it
+        key = os.path.normpath(os.path.abspath(one))
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(one)
+
+    add(env.get(SOLVER_ENV))
+    if env.get("VIRTUAL_ENV"):
+        add(os.path.join(str(env["VIRTUAL_ENV"]), "bin", "python"))
+    add(exe or sys.executable)
+    add(DESK_VENV)
+    for one in (env.get("PATH") or "").split(os.pathsep):
+        if one and os.path.exists(os.path.join(one, "python3")):
+            add(os.path.join(one, "python3"))
+        if len(out) >= 8:
+            break
+    return out
+
+
+def resolve_solver_python(explicit="", runner=None, env=None, exe=""):
+    """The interpreter `l8b2_distill.py` runs under, plus what was tried and why the rest were not.
+
+    Nothing here guesses a version: an interpreter counts when it imports both torch and gguf, which is what the
+    solver needs (l8b2_distill.py imports gguf inside read_seat()).  Answers `path: ""` and a problem list when
+    none of them can, which is a fail-closed refusal to distill rather than a seat lost to ModuleNotFoundError."""
+    wanted = [explicit] if explicit else solver_candidates(env=env, exe=exe)
+    tried, problems = [], []
+    for one in wanted:
+        ok, detail, why = probe_python(one, runner=runner)
+        tried.append({"path": one, "ok": bool(ok), "detail": detail, "why": why})
+        if ok:
+            return {"path": one, "torch": detail, "explicit": bool(explicit), "tried": tried, "problems": []}
+        if why:
+            problems.append(why)
+    if explicit:
+        problems.insert(0, "--solver-python %s was named on purpose and cannot import torch and gguf" % explicit)
+    else:
+        problems.append("none of the %d interpreters this run probed carries torch and gguf, so the solver has "
+                        "nothing to distill with (name one with --solver-python)" % len(tried))
+    return {"path": "", "torch": "", "explicit": bool(explicit), "tried": tried, "problems": problems}
+
+
+def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python=""):
     """The solver call, spelled once so the plan and the run cannot drift apart.
 
     `--make-base` is not optional: a delta adds itself onto whole rows, and l8b2_distill.py:748-749 refuses the run
-    without a base bank -- the desk run of 2026-12-28 answered rc=1 for exactly that reason."""
-    return [sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
+    without a base bank -- the desk run of 2026-12-28 answered rc=1 for exactly that reason.  The interpreter is
+    the one `resolve_solver_python` probed, not `sys.executable`: the same run answered
+    "ModuleNotFoundError: No module named 'gguf'" for every seat because the pilot's own python has no gguf."""
+    return [solver_python or sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
             args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--make-base",
             "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
             "--base-url", "http://127.0.0.1:%s" % args.port]
@@ -288,6 +389,11 @@ def judge(doc):
         problems.append("the run stopped early: %s" % doc.get("aborted"))
     for one in doc.get("missing") or []:
         problems.append("a path the pilot needs is not there: %s" % one)
+    solver = doc.get("solver_python") or {}
+    if not early and not solver.get("path"):
+        problems.append("the solver has no interpreter that imports torch and gguf: nothing could be distilled")
+    for one in solver.get("problems") or []:
+        problems.append("solver python: %s" % one)
     for one in doc.get("binary_problems") or []:
         problems.append(one)
     if (doc.get("park_8010") or {}).get("health_after") == 200:
@@ -422,6 +528,24 @@ def hinted_items(set_path, answers, out_path):
     return out_path, carried
 
 
+def fresh_run_scratch(log_path, tap_dir):
+    """Cut a boot's own log and tap directory before the stage starts, and answer them back.
+
+    Both are read as if they belonged to the run that is starting: `launcher_pid_from_log` would find an older
+    run's `launcher pid=` line, and `tap_stats` would count rows a previous process recorded (the tap opens its
+    file `"wb"`, but only for the layers it can answer, so a directory can carry a dead run's leaves).  The desk
+    run of 2026-12-28 reported `launcher_pid_log: 2811511` for exactly that reason."""
+    parent = os.path.dirname(log_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(log_path, "wb"):
+        pass
+    if os.path.isdir(tap_dir):
+        shutil.rmtree(tap_dir, ignore_errors=True)
+    os.makedirs(tap_dir, exist_ok=True)
+    return log_path, tap_dir
+
+
 def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
     """One stage server, in its own session, tap armed.  Answers (proc, env, problem).
 
@@ -437,8 +561,10 @@ def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap):
            "FNX_L4_CATALOG_RELOAD": "1", "FNX_L4_CATALOG_RELOAD_ALLOW_LIST": "1"}
     if catalog:
         env["FNX_L4_CATALOG"] = catalog
-    os.makedirs(tap_dir, exist_ok=True)
-    with open(log_path, "ab") as sink:
+    # "wb", not "ab": the log names the launcher pid this run has to signal, and an append inherits the previous
+    # run's announcement along with its dead pid (fresh_run_scratch)
+    log_path, tap_dir = fresh_run_scratch(log_path, tap_dir)
+    with open(log_path, "wb") as sink:
         proc = subprocess.Popen(["setsid", "bash", LAUNCHER, "--port", str(port), "--l2-gpu", "0",
                                  "--l2-pf", "1", "--l2-dec", "1"], stdout=sink, stderr=subprocess.STDOUT, env=env)
     # The wrapper has to call setsid() and exec the launcher before its group is ours, so this is given a moment; what
@@ -530,7 +656,9 @@ def ask_grade(port, set_path, out_dir, tag, max_tokens, reasoning):
             "sha_responses": md5_of(resp) if os.path.exists(resp) else "", "tail": (glines or clines)[-3:]}
 
 
-def plan(args):
+def plan(args, solver=None):
+    """The whole run as one document, before anything is started.  `solver` is the probed interpreter, so the
+    printed command and the command that runs cannot drift apart (distill_argv takes it as argv[0])."""
     seats = [s.strip() for s in str(args.seat).split(",") if s.strip()]
     tap_a, tap_b = os.path.join(args.out_dir, "tap_before"), os.path.join(args.out_dir, "tap_hinted")
     conf = os.path.join(args.out_dir, os.path.basename(args.conf))
@@ -541,6 +669,7 @@ def plan(args):
                    "peak_budget_mib": b2.PEAK_BUDGET_MIB},
         "ports": {"production": args.prod_port, "stage": args.port},
         "seats": seats,
+        "solver_python_wanted": (solver or {}).get("path", ""),
         "paths": {"stage_bin": STAGE_BIN, "ship_bin": SHIP_BIN, "launcher": LAUNCHER, "prod_conf": args.conf,
                   "conf_copy": conf, "coding_set": CODING_SET, "coding_hinted": coding_hinted,
                   "teacher_cache": args.teacher_cache or "(none: --allow-self-hint or the synthetic target)",
@@ -554,7 +683,8 @@ def plan(args):
             "before": [sys.executable, os.path.join(HERE, "l8_teacher.py"), "collect", "--set", CODING_SET,
                        "--role", "mother", "--base-url", "http://127.0.0.1:%s" % args.port],
             "distill": distill_argv("<one seat>", args, tap_a, tap_b,
-                                    os.path.join(args.out_dir, "distill_one_seat.json")),
+                                    os.path.join(args.out_dir, "distill_one_seat.json"),
+                                    (solver or {}).get("path", "")),
             # the placeholder carries no space, because a reload list is one long ':'-joined word
             # (l8_contract.reload_request:560-580 refuses anything with whitespace in it)
             "apply": kc.republish_command("http://127.0.0.1:%s" % args.port, "<delta-ledgers>"),
@@ -576,6 +706,9 @@ def main(argv=None):
                     help="a JSONL of teacher answers to put in front of the hinted pass")
     ap.add_argument("--allow-self-hint", dest="self_hint", action="store_true",
                     help="no teacher JSONL: reference the before-pass answers that actually graded correct")
+    ap.add_argument("--solver-python", dest="solver_python", default=os.environ.get(SOLVER_ENV, ""),
+                    help="the interpreter that carries torch and gguf for l8b2_distill.py; empty probes for one "
+                         "(the probe empties CUDA_VISIBLE_DEVICES, so trying one never touches a card)")
     ap.add_argument("--rank", type=int, default=1)
     ap.add_argument("--tap-cap", dest="tap_cap", type=int, default=2048)
     ap.add_argument("--max-tokens", dest="max_tokens", type=int, default=512)
@@ -591,7 +724,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     started = time.time()
-    doc = plan(args)
+    solver = resolve_solver_python(args.solver_python)
+    doc = plan(args, solver)
+    doc["solver_python"] = solver
+    log("solver python: %s%s" % (solver.get("path") or "(none)", " " + str(solver.get("torch"))[:60]
+                                 if solver.get("path") else ""))
     doc["dry_run"] = bool(args.dry_run)
     seats = [s.strip() for s in str(args.seat).split(",") if s.strip()]
     run_a_json = os.path.join(args.out_dir, "run_before.json")      # written by the launcher, and the only name
@@ -616,8 +753,19 @@ def main(argv=None):
 
     if args.dry_run:
         log("--dry-run: nothing is started, nothing is written")
+        dry = list(doc["missing"]) + list(doc["binary_problems"]) + list(solver.get("problems") or [])
+        if not solver.get("path"):
+            dry.append("the solver has no interpreter that imports torch and gguf: name one with --solver-python")
+        doc["dry_run_problems"] = dry
+        doc["ok"] = not dry
+        # an explicit --json-out is the person's own path, not the run's scratch: the plan is worth keeping next to
+        # the command that will be run, and writing it neither starts a port nor creates out_dir
+        if args.json_out:
+            kc.dump_json(args.json_out, doc)
+        for one in dry:
+            log("dry-run problem: %s" % one)
         print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
-        return 0 if not doc["missing"] and not doc["binary_problems"] else 1
+        return 0 if not dry else 1
 
     os.makedirs(args.out_dir, exist_ok=True)
     proc = None
@@ -718,7 +866,8 @@ def main(argv=None):
             d = (one or {}).get("distilled") or {}
             c = (one or {}).get("crystallized") or {}
             pairs = (one or {}).get("tap") or {}
-            doc["distill"].append({"seat": seat, "rc": rc, "before_mse": d.get("before_mse"),
+            doc["distill"].append({"seat": seat, "rc": rc, "solver_python": solver.get("path", ""),
+                                   "before_mse": d.get("before_mse"),
                                    "after_mse": d.get("after_mse"), "removed_pct": d.get("removed_pct"),
                                    "seconds": d.get("seconds"), "peak_reserved_mib": d.get("peak_reserved_mib"),
                                    "card_used_delta_mib": d.get("card_used_delta_mib"),

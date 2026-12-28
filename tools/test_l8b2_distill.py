@@ -26,7 +26,9 @@ import l7_distill as ld  # noqa: E402  (require_knob: the tier's own knob rule, 
 import l8_contract as kc  # noqa: E402
 import l8b2_distill as gb  # noqa: E402
 
-DMODEL, DFF = 32, 16                      # gate/up [DFF, DMODEL], down [DMODEL, DFF], the tier's wide row
+DMODEL, DFF = 32, 16                      # gate/up [DMODEL, DFF], down [DFF, DMODEL]: the mother's own GGUF
+                                        # axes (its 24:370 seat says [2560, 640] / [640, 2560]), so ffn adds no
+                                        # transpose and a row is DMODEL wide like a recorded h_pre
 CHANS = 2 * DFF * DMODEL + DMODEL * DFF  # 1536: gate's, then up's, then down's
 
 
@@ -40,9 +42,9 @@ def _tmp(prefix="l8b2-"):
 def _blocks(seed=7):
     import numpy as np
     rng = np.random.default_rng(seed)
-    return {"gate": {"values": rng.standard_normal((DFF, DMODEL), dtype=np.float32) * 0.05},
-            "up": {"values": rng.standard_normal((DFF, DMODEL), dtype=np.float32) * 0.05},
-            "down": {"values": rng.standard_normal((DMODEL, DFF), dtype=np.float32) * 0.05}}
+    return {"gate": {"values": rng.standard_normal((DMODEL, DFF), dtype=np.float32) * 0.05},
+            "up": {"values": rng.standard_normal((DMODEL, DFF), dtype=np.float32) * 0.05},
+            "down": {"values": rng.standard_normal((DFF, DMODEL), dtype=np.float32) * 0.05}}
 
 
 def _shapes(blocks):
@@ -277,6 +279,27 @@ class TapFraming(unittest.TestCase):
         self.assertTrue(np.allclose(y[0], 3.0))           # kernels.cu:901-907 adds the cards' partials
         self.assertEqual(report["problems"], [])
 
+    def test_the_pair_main_feeds_the_solver_is_two_arrays_of_the_same_height(self):
+        """`pairs` goes straight into `distill()`, so an arity drift there loses every `--tap` run.
+
+        The desk run of 2026-12-28 (run B of logs/tmp/s8b2b_gpu.sh) died before the first number with
+        `ValueError: too many values to unpack (expected 2, got 3)`: `load_tap_pairs` answers rows, target rows and
+        its report, and main unpacked two.  `tap_input` pairs them once, and this is the shape the solver eats."""
+        import numpy as np
+        tmp = _tmp()
+        write_tap(os.path.join(tmp, "l8tap-dim32-card0.bin"), 32,
+                  [(24, 370, 5, 0, np.ones(32, dtype=np.float16), np.ones(32, dtype=np.float16)),
+                   (24, 370, 6, 1, np.full(32, 2.0, dtype=np.float16), np.full(32, 3.0, dtype=np.float16))])
+        pairs, report = gb.tap_input(tmp, "", 24, 370, 32, 64)
+        self.assertEqual(len(pairs), 2)
+        pre, post = pairs
+        self.assertEqual(pre.shape, post.shape)
+        self.assertEqual(int(pre.shape[0]), report["rows_used"])
+        self.assertEqual(int(pre.shape[1]), 32)
+        self.assertTrue(np.allclose(pre[0], 1.0))
+        self.assertTrue(np.allclose(post[0], 1.0))
+        del tmp
+
     def test_a_token_one_card_missed_is_dropped_rather_than_half_summed(self):
         import numpy as np
         tmp = _tmp()
@@ -356,6 +379,26 @@ class Solver(unittest.TestCase):
         self.assertEqual(out["coef"], [0.0, 0.0])
         self.assertFalse(bool((out["dw"] != 0).any()))
         self.assertEqual(out["note"], "--alpha-zero-only")
+
+    def test_ffn_meets_the_row_on_the_tensors_own_input_axis(self):
+        """The axis, not the algebra: a tap row is n_model wide and gate's dim0 is n_model.
+
+        A transpose here is invisible to a fixture that generates its own target, so it is pinned against the
+        way the tier's GEMM reads the same bytes: x (B, dim0) against the matrix as stored, answering dim1 wide
+        (l2_pf.cu:2735 moe_gate_up_mma -> :2740 moe_down_mma).  The desk run of 2026-12-28 multiplied the
+        transpose and died on "mm: mat1 and mat2 shapes cannot be multiplied (48x2560 and 640x2560)".
+        """
+        import numpy as np
+        import torch
+        blocks = _blocks()
+        gate, up, down = (blocks[k]["values"] for k in ("gate", "up", "down"))
+        self.assertEqual(gate.shape, (DMODEL, DFF))            # stored the way GGUF names it
+        self.assertEqual(down.shape, (DFF, DMODEL))
+        x = np.random.default_rng(3).standard_normal((5, DMODEL), dtype=np.float32)
+        got = gb.ffn(torch.as_tensor(x), {k: torch.as_tensor(v["values"]) for k, v in blocks.items()}).numpy()
+        want = (torch.nn.functional.silu(torch.as_tensor(x @ gate)) * torch.as_tensor(x @ up)).numpy() @ down
+        self.assertEqual(got.shape, (5, DMODEL))               # the width h_post is recorded at
+        self.assertTrue(np.allclose(got, want, rtol=1e-5, atol=1e-6))
 
     def test_recorded_rows_are_fit_the_same_way_as_synthetic_ones(self):
         import numpy as np
@@ -487,6 +530,11 @@ class EngineContracts(unittest.TestCase):
         self.assertFalse(set(plan) - keys, "keys encode-delta has never heard of: %s" % (sorted(set(plan) - keys),))
         for needed in ("model_id", "rank", "plane_index", "base", "diff", "manifest", "out_knob"):
             self.assertIn(needed, plan)
+
+    def test_main_wires_the_tap_through_tap_input_and_never_unpacks_three(self):
+        # the desk run of 2026-12-28: `main()` did `pairs, tap_report = load_tap_pairs(...)`, which answers three
+        self.assertIn("pairs, tap_report = tap_input(", self.SRC)
+        self.assertNotIn("pairs, tap_report = load_tap_pairs", self.SRC)
 
     def test_a_lowrank_plan_pins_plane_index_to_zero(self):
         # bank_split.hpp:2143 refuses any other plane for a LOWRANK_DELTA, and :2060 refuses its absence

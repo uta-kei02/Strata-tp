@@ -55,6 +55,13 @@ class DryRun(unittest.TestCase):
         self.assertTrue(doc["ok"])
         self.assertEqual(doc["missing"], [], "a path the pilot needs is not there: %s" % doc["missing"])
         self.assertEqual(doc["binary_problems"], [])
+        self.assertEqual(doc["dry_run_problems"], [], "a dry run that cannot name a solver interpreter is not a plan: %s"
+                         % doc["dry_run_problems"])
+        solver = doc["solver_python"]
+        self.assertTrue(solver["tried"], "the probe has to say what it tried, not just what it picked")
+        self.assertEqual(doc["commands"]["distill"][0], solver["path"],
+                         "the distill command a person reads is the interpreter that will run it")
+        self.assertEqual(doc["solver_python_wanted"], solver["path"])
         self.assertEqual(doc["seats"], ["24:370", "15:494"], "the tap takes the seats exactly as named")
         for name in ("boot", "before", "distill", "apply", "rollback", "restore_8010", "park_8010"):
             self.assertIn(name, doc["commands"])
@@ -178,7 +185,144 @@ def _happy():
                            "waited_s": 2},
             "stage_port_cleared": {"health": 0, "waited_s": 0, "tcp_open": False, "waited_tcp_s": 0},
             "restore_8010_launch": {"rc": 0, "tail": []}, "restore_8010": {"health": 200, "waited_s": 95},
-            "mother_ro": [], "ship_md5_after": gp.SHIP_MD5_WANTED}
+            "mother_ro": [], "ship_md5_after": gp.SHIP_MD5_WANTED,
+            "solver_python": {"path": "/venv/bin/python", "torch": "torch 2.15.0 cuda True", "explicit": False,
+                              "tried": [{"path": "/venv/bin/python", "ok": True, "detail": "", "why": ""}],
+                              "problems": []}}
+
+
+class FreshScratch(unittest.TestCase):
+    """A boot has to own its log and its tap directory.  The desk run of 2026-12-28 read `launcher_pid_log:
+    2811511` out of the log a 16:18 run had left in place while the launcher this run started was 2835300, and the
+    same directory can carry a dead run's tap leaves (`l8_tap.cpp` opens a leaf `"wb"`, but only once it can answer)."""
+
+    def test_a_stale_log_and_stale_tap_leaves_are_cut_before_a_boot(self):
+        tmp = _tmp("l8b2p-fresh-")
+        log_path = os.path.join(tmp, "engine_before.log")
+        tap = os.path.join(tmp, "tap_before")
+        os.makedirs(tap)
+        with open(log_path, "wb") as fh:
+            fh.write(b"[start] launcher pid=111\n")
+        with open(os.path.join(tap, "l8tap-dim2560-card0.bin"), "wb") as fh:
+            fh.write(b"L8TAP1\0\0" + b"\0" * 56)
+        self.assertEqual(gp.launcher_pid_from_log(log_path), 111, "the stale line is what the old code read")
+        gp.fresh_run_scratch(log_path, tap)
+        self.assertEqual(gp.launcher_pid_from_log(log_path), 0, "a boot does not inherit a dead run's launcher pid")
+        self.assertEqual(os.listdir(tap), [], "and it does not inherit a dead run's tap leaves")
+        self.assertTrue(os.path.isdir(tap), "the directory is there for the engine to open into")
+        with open(log_path, "ab") as fh:
+            fh.write(b"[start] launcher pid=222\n")
+        self.assertEqual(gp.launcher_pid_from_log(log_path), 222)
+
+    def test_the_newest_announcement_wins_when_a_log_was_appended_to(self):
+        tmp = _tmp("l8b2p-pid-")
+        log_path = os.path.join(tmp, "engine_hinted.log")
+        with open(log_path, "wb") as fh:
+            fh.write(b"[start] launcher pid=2811511\n" * 3 + b"[start] launcher pid=2835300\n")
+        self.assertEqual(gp.launcher_pid_from_log(log_path), 2835300,
+                         "the tail is scanned back to front, so the launcher that answers now is the one named")
+
+    def test_the_engine_boots_with_the_log_open_for_writing_not_appending(self):
+        with io.open(PILOT, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn('log_path, tap_dir = fresh_run_scratch(log_path, tap_dir)', src)
+        self.assertIn('with open(log_path, "wb") as sink:', src,
+                      "an append would carry the previous run's `launcher pid=` line into this run's decision")
+
+
+class SolverInterpreter(unittest.TestCase):
+    """`l8b2_distill.py` needs torch and gguf; the interpreter that starts the pilot need not have them.  On
+    2026-12-28 it did not: every seat died on `ModuleNotFoundError: No module named 'gguf'` after the stage had
+    already been booted and 8010 parked, because the pilot launched the solver with its own `/usr/bin/python3`."""
+
+    def test_the_candidates_are_the_venvs_and_the_running_python_without_repeats(self):
+        env = {"STRATA_SOLVER_PYTHON": "/venv/bin/python", "VIRTUAL_ENV": "/activated",
+               "PATH": os.pathsep.join(["/nonexistent-dir", "/usr/bin"]), "HOME": "/home"}
+        got = gp.solver_candidates(env=env, exe="/usr/bin/python3")
+        self.assertEqual(got[0], "/venv/bin/python", "$STRATA_SOLVER_PYTHON wins the probe order")
+        self.assertIn("/activated/bin/python", got)
+        self.assertIn("/usr/bin/python3", got)
+        self.assertEqual(len(got), len(set(got)), "one interpreter named twice is one probe, not two")
+        self.assertIn(gp.DESK_VENV, got, "the venv this checkout's 8b tools use is on the list")
+
+    def test_an_explicit_interpreter_is_probed_on_its_own_and_a_bad_one_is_a_refusal(self):
+        stub = os.path.join(_tmp("l8b2p-stub-"), "solver.py")
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 3\n")
+        os.chmod(stub, 0o755)
+        seen = []
+
+        def runner(argv):
+            seen.append(argv)
+            return ["ModuleNotFoundError: No module named 'gguf'"], 3
+
+        doc = gp.resolve_solver_python(stub, runner=runner)
+        self.assertEqual(doc["path"], "")
+        self.assertTrue(doc["explicit"])
+        self.assertEqual(len(seen), 1, "a named interpreter is asked once, and nothing else is tried")
+        self.assertEqual(seen[0][:2], [stub, "-c"])
+        self.assertIn("was named on purpose", " ".join(doc["problems"]))
+        self.assertIn("rc=3", " ".join(doc["problems"]), "and the refusal says what the interpreter answered")
+
+    def test_the_first_interpreter_that_carries_torch_and_gguf_is_the_one_used(self):
+        root = _tmp("l8b2p-two-")
+        bad, good = os.path.join(root, "plain"), os.path.join(root, "withtorch")
+        for path, rc in ((bad, 1), (good, 0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit %d\n" % rc)
+            os.chmod(path, 0o755)
+
+        def runner(argv):
+            if argv[0] == good:
+                return ["torch 2.15.0+cu132 cuda True", "gguf 0.17.1"], 0
+            return ["ModuleNotFoundError: No module named 'torch'"], 1
+
+        # bad comes from $STRATA_SOLVER_PYTHON and good from the interpreter running the pilot, so the walk has to
+        # stop at the second one rather than at the first name in the list
+        env = {"STRATA_SOLVER_PYTHON": bad, "PATH": "", "HOME": "/home"}
+        doc = gp.resolve_solver_python("", runner=runner, env=env, exe=good)
+        self.assertEqual(doc["path"], good, "the probe walks the list until one imports both")
+        self.assertEqual([one["path"] for one in doc["tried"]][0], bad)
+        self.assertFalse(doc["tried"][0]["ok"])
+        self.assertEqual(doc["problems"], [], "a list that ends in a hit is not a problem list")
+
+    def test_the_probe_empties_the_visible_devices_so_trying_never_touches_a_card(self):
+        root = _tmp("l8b2p-env-")
+        stub = os.path.join(root, "solver")
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stub, 0o755)
+        caught = {}
+        real = gp.sh
+
+        def fake_sh(cmd, env=None, timeout=3600.0):
+            caught["cmd"] = cmd
+            caught["env"] = dict(env or {})
+            return ["torch 2.15.0 cuda True"], 0
+
+        gp.sh = fake_sh
+        try:
+            ok, detail, why = gp.probe_python(stub)
+        finally:
+            gp.sh = real
+        self.assertTrue(ok and not why, detail)
+        self.assertEqual(caught["env"].get("CUDA_VISIBLE_DEVICES"), "",
+                         "importing torch must not be the thing that reaches for a card")
+        self.assertIn("import torch, gguf", caught["cmd"][2])
+
+    def test_a_missing_interpreter_is_a_problem_before_anything_is_asked_of_it(self):
+        doc = gp.resolve_solver_python("/no/such/python", runner=lambda argv: ([], 0))
+        self.assertEqual(doc["path"], "")
+        self.assertTrue(any("not an interpreter" in one for one in doc["problems"]))
+
+    def test_the_solver_interpreter_is_part_of_what_a_run_promised(self):
+        doc = _happy()
+        doc["solver_python"] = {"path": "", "explicit": False, "tried": [], "problems": ["no torch anywhere"]}
+        found = gp.judge(doc)
+        self.assertTrue(any("torch and gguf" in one for one in found), json.dumps(found))
+        doc = _happy()
+        doc["solver_python"]["path"] = ""
+        self.assertTrue(any("torch and gguf" in one for one in gp.judge(doc)))
 
 
 class StoppingTheStage(unittest.TestCase):
@@ -278,6 +422,9 @@ class StoppingTheStage(unittest.TestCase):
     def test_the_solver_is_called_with_make_base(self):
         import argparse
         args = argparse.Namespace(mother_gguf="/mother.gguf", rank=1, out_dir="/out", port=8002)
+        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
+        self.assertEqual(argv[0], "/venv/bin/python",
+                         "the solver runs under the interpreter that carries torch and gguf, not sys.executable")
         argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json")
         self.assertIn("--make-base", argv, "a delta adds itself onto whole rows: l8b2_distill.py:748-749 refuses it")
         self.assertEqual(argv[argv.index("--tap-target") + 1], "/tap/b")

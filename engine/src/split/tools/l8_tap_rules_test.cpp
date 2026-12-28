@@ -12,13 +12,17 @@
 //       card pair's partial sum, which is what the engine's own f16 ring exchange held;
 //    6. pick_pair_rows() finds a seat's pairs out of the engine's own topi table in pair order and stops at the cap,
 //       seat_answers_on_card() refuses a seat the tier runs (whose part row is stale), and rows_to_take() takes the
-//       smallest of the seat's budget, the per-note copy cap and the pairs this chunk really holds.
+//       smallest of the seat's budget, the per-note copy cap and the pairs this chunk really holds;
+//    7. the tier side of the same rules: seat_answers_on_tier() reads one run table the other way round, the two
+//       readings claim a seat between them exactly once, the mirrored tables l2_pf.cu:1838 derives from one take[]
+//       keep that true, and the records a tier step writes read back as the two cards' partials a distiller sums.
 //  Exit 0 when all pass; each failure printed.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "../src/l8_tap_rules.hpp"
@@ -29,6 +33,31 @@ static void check(bool ok, const std::string& m) {
         std::printf("FAIL: %s\n", m.c_str());
         ++fails;
     }
+}
+
+// A float16 back to the float it names, so the tier roundtrip below can add two cards' partials and say what the
+// answer was. Exact for every half: the exponent is re-biased and a subnormal keeps its leading zeros.
+static float half_to_f32(unsigned short h) {
+    const unsigned int sign = (unsigned int) (h & 0x8000u) << 16;
+    const unsigned int exp = (h >> 10) & 0x1Fu;   // five bits: a half's exponent field
+    unsigned int mant = h & 0x3FFu;
+    unsigned int bits = sign;
+    if (exp == 0) {
+        if (mant == 0) bits |= 0x00000000u;                       // zero, with its sign
+        else {                                                    // subnormal: normalize it
+            int e = -1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; --e; }
+            mant &= 0x3FFu;
+            bits |= (unsigned int) (127 - 15 + 1 + e) << 23 | mant << 13;
+        }
+    } else if (exp == 0x1F) {
+        bits |= 0x7F800000u | (mant << 13);                       // inf, or a quiet NaN
+    } else {
+        bits |= (unsigned int) ((int) exp + 127 - 15) << 23 | (mant << 13);
+    }
+    float v = 0.f;
+    __builtin_memcpy(&v, &bits, sizeof v);
+    return v;
 }
 
 // A float32 out of its own bits, so the table below names the input exactly and no literal rounding is in the way.
@@ -238,6 +267,110 @@ int main() {
         check(rows_to_take(2048, 4096) == kRowsPerNote, "a full chunk is capped by the per-note copy cap, not the budget");
         check(rows_to_take(2048, 4096) == 512, "which is 512 rows: 5 MiB of float and 2.5 MiB of halves");
         check(rows_to_take(-1, 5) == 0, "and a negative figure answers zero rather than a huge size_t");
+    }
+
+    // ---- 7. the tier side: one seat answered by one side, and the framing a tier step writes
+    {
+        // The tier runs expert 0 of this layer and a card answers 1 and 2 (run_card polarity: 0 = the tier).
+        int run[3] = { 0, 5, 1 };
+        check(!seat_answers_on_tier(nullptr, 0), "no tier on this layer: the tier has no row to give");
+        check(seat_answers_on_tier(run, 0), "a seat the tier runs is recorded in its step, ahead of the fold");
+        check(!seat_answers_on_tier(run, 1) && !seat_answers_on_tier(run, 2), "a seat a card runs stays on the card");
+        bool one_side = true;
+        for (int e = 0; e < 3; ++e)
+            if (!answered_on_exactly_one_side(run, e)) one_side = false;
+        check(answered_on_exactly_one_side(nullptr, 7) && one_side,
+              "exactly one reading claims each expert, with a tier table and without one");
+
+        // l2_pf.cu:1838 builds both run tables from one take[] with mirrored polarity, and the tap reads only the
+        // cards' table. Read the tier's own copy with the cards' rule and it answers backwards: that is the trap.
+        const int take[4] = { 1, 0, 1, 0 };
+        bool mirrored = true;
+        for (int e = 0; e < 4; ++e) {
+            const int tier_table[1] = { take[e] };             // ht[i] = take[i]: 1 = the tier runs it
+            const int cards_table[1] = { take[e] ? 0 : 1 };    // hc[i] = take[i] ? 0 : 1: 0 = the tier runs it
+            if (seat_answers_on_tier(cards_table, 0) != (take[e] == 1)) mirrored = false;
+            if (seat_answers_on_card(tier_table, 0) != (take[e] == 1)) mirrored = false;
+            if (seat_answers_on_card(cards_table, 0) == seat_answers_on_tier(cards_table, 0)) mirrored = false;
+        }
+        check(mirrored, "the tier's table answers 1 where the cards' table answers 0, and the tap asks the cards' "
+                        "table from both sides");
+
+        // What a tier step writes is this framing and nothing else: one file per card, h_pre the same row of the
+        // chunk's input on both (the tier copied one card's rows into s.xin), h_post that card's partial of the
+        // seat's down product. Write two cards' rows and read them back the way tools/l8b2_distill.py does.
+        std::vector<Seat> seats(1);
+        seats[0].layer = 24; seats[0].expert = 370;
+        const int dim = 4;
+        const int tok[2] = { 0, 2 };
+        const float post[2][2][4] = {
+            { { 1.f, 2.f, 3.f, 4.f }, { 5.f, 6.f, 7.f, 8.f } },        // card 0's partials
+            { { 0.5f, -2.f, 0.f, 1.f }, { -1.f, 1.f, -1.f, 1.f } },     // card 1's partials
+        };
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/l8tap-tier-%d.bin",
+                      getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int) getpid());
+        FILE* w = std::fopen(path, "wb");
+        check(w != nullptr, "a tier tap can be opened where the run put TMPDIR");
+        if (w) {
+            std::vector<unsigned char> head((size_t) kHeaderBytes, 0);
+            encode_header(head.data(), dim, 2, 2048, seats);
+            bool wrote = std::fwrite(head.data(), 1, (size_t) kHeaderBytes, w) == (size_t) kHeaderBytes;
+            std::vector<unsigned char> rec((size_t) record_bytes(dim), 0);
+            const uint16_t pre[4] = { 0x3C00, 0x4000, 0x3800, 0x0000 };   // 1, 2, 0.5, 0
+            for (int c = 0; c < 2 && wrote; ++c) {
+                for (int i = 0; i < 2; ++i) {
+                    encode_record(rec.data(), 24, 370, tok[i], i);
+                    uint16_t* halves = reinterpret_cast<uint16_t*>(rec.data() + kRecordHeadBytes);
+                    for (int k = 0; k < dim; ++k) halves[k] = pre[k];
+                    for (int k = 0; k < dim; ++k) halves[dim + k] = h_from_f32(post[c][i][k]);
+                    if (std::fwrite(rec.data(), 1, (size_t) record_bytes(dim), w) != (size_t) record_bytes(dim))
+                        wrote = false;
+                }
+            }
+            std::fclose(w);
+            check(wrote, "and a step can write a header plus two cards' rows through it");
+            FILE* r = std::fopen(path, "rb");
+            check(r != nullptr, "the file a tier step wrote can be read back");
+            if (r) {
+                const size_t want_bytes = (size_t) kHeaderBytes + 4 * (size_t) record_bytes(dim);
+                std::vector<unsigned char> all(want_bytes);
+                const size_t got = std::fread(all.data(), 1, want_bytes, r);
+                std::fclose(r);
+                check(got == want_bytes, "it holds a header and four records of 16 + dim*4 bytes, no more");
+                check(header_matches(all.data(), dim, 2), "and a reader expecting two cards takes it");
+                check(!header_matches(all.data(), dim, 1), "while a reader expecting one card refuses it, which is how "
+                                                           "a missing partial is caught rather than half-summed");
+                bool heads_ok = true, seq_ok = true;
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned char* p = all.data() + kHeaderBytes + (size_t) i * (size_t) record_bytes(dim);
+                    const RecordHead rh = decode_record(p);
+                    if (rh.layer != 24 || rh.expert != 370 || rh.token_pos != tok[i % 2]) heads_ok = false;
+                    if (rh.seq != i % 2) seq_ok = false;
+                }
+                check(heads_ok, "every record names the seat and the token its pair came from, on both cards");
+                check(seq_ok, "and both cards number the seat's rows the same way, so a reader can join them");
+
+                // the two cards' halves of token 2 (records 1 and 3) added the way the ring and the distiller add them
+                const unsigned char* c0 = all.data() + kHeaderBytes + (size_t) 1 * (size_t) record_bytes(dim);
+                const unsigned char* c1 = all.data() + kHeaderBytes + (size_t) 3 * (size_t) record_bytes(dim);
+                const uint16_t* p0 = reinterpret_cast<const uint16_t*>(c0 + kRecordHeadBytes + dim * 2);
+                const uint16_t* p1 = reinterpret_cast<const uint16_t*>(c1 + kRecordHeadBytes + dim * 2);
+                const uint16_t* h0 = reinterpret_cast<const uint16_t*>(c0 + kRecordHeadBytes);
+                const uint16_t* h1 = reinterpret_cast<const uint16_t*>(c1 + kRecordHeadBytes);
+                const float answer[4] = { 4.f, 7.f, 6.f, 9.f };
+                bool summed = true, pre_same = true;
+                for (int k = 0; k < dim; ++k) {
+                    if (half_to_f32(p0[k]) + half_to_f32(p1[k]) != answer[k]) summed = false;
+                    if (h0[k] != h1[k]) pre_same = false;
+                }
+                check(summed, "card 0's partial plus card 1's partial is the seat's answer: 4, 7, 6, 9");
+                check(pre_same, "and h_pre is one row both files carry the same, because the tier copied one card's rows");
+                check(h_from_f32(5.f) == 0x4500 && half_to_f32(0x4500) == 5.f,
+                      "the roundtrip is exact where a half can be exact, which is what a trained delta compares to");
+            }
+            std::remove(path);
+        }
     }
 
     if (fails)

@@ -12,8 +12,10 @@
 //
 //  The tap is a run-long diagnostic rather than a per-request one: the environment named the seats before the process
 //  started, so the files stay open across prompts and one seat's FNX_TAP_MAX_SAMPLES rows are a budget for the
-//  process. A seat that never fires leaves a header and no record, which is the honest answer: on this card the seat
-//  did not answer, either because the prompt never routed to it or because the tier ran it.
+//  process. A seat that never fires leaves a header and no record, which is the honest answer: the prompt never
+//  routed to it.  A seat the tier runs leaves no record in the card's file (that card's row of part holds the
+//  previous chunk's bytes) but is recorded by the tier's own step through tier_open / tier_card / tier_close below,
+//  because that is where its answer and the delta fold both live (l2_pf.cu:2740-2743).
 #include "l8_tap.hpp"
 
 #include "l8_tap_rules.hpp"
@@ -27,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fnx {
@@ -38,14 +41,20 @@ struct SeatBook {
     Seat seat;
     int left = 0;           // rows this seat may still take, process-wide
     int taken = 0;          // the seq the next record of this seat gets
-    bool said_off = false;  // it answers off-card: printed once, and it stops asking
+    bool said_off = false;  // a card cannot answer it (the tier runs it): printed once, and the card stops asking
+    bool said_tier = false; // the tier does not run it: printed once, and the tier's step stops asking for it
+    bool said_tier_rows = false;  // its first rows came off the tier: printed once, so a reader knows where
     bool said_full = false; // its budget is spent: printed once
 };
 
-// A seat that cannot produce another row: its budget is gone, or the tier runs it and its row of part holds the
-// previous chunk. Retiring it is what lets note() return on a relaxed bool instead of copying a pair table for a
-// layer that will never answer.
+// A seat that cannot produce another row on a card: its budget is gone, or the tier runs it and this card's row of
+// part holds the previous chunk. Retiring it is what lets note() return on a relaxed bool instead of copying a pair
+// table for a layer that will never answer here.
 bool retired(const SeatBook& bk) { return bk.left <= 0 || bk.said_off; }
+
+// The same question for the tier's step, which is answered by the other side of one run table
+// (src/l8_tap_rules.hpp:seat_answers_on_tier), so a seat has two liveness flags and never a third.
+bool retired_tier(const SeatBook& bk) { return bk.left <= 0 || bk.said_tier; }
 
 struct Card {
     float* part_h = nullptr;    // page-locked: kRowsPerNote rows of N floats, this card's partial answers
@@ -57,10 +66,38 @@ struct Card {
     bool tried = false;         // the open was attempted: a path that refused is not retried per layer
 };
 
+// One seat's rows for one tier step: which seat it is, where its staging starts (two seats of one layer share one
+// arena), the pairs that belong to it, the tokens they came from, and the position the chunk starts at.
+struct TierSeat {
+    int book = 0;           // index into State::book, so taken and left move with the book
+    int stage_off = 0;      // rows an earlier seat of the same layer already staged in front of these
+    int tok0 = 0;           // this chunk's first token position (l2_pf.cu:2650's caller hands it in)
+    int n = 0;              // rows this seat takes this step
+    std::vector<int> pairs, tokens;
+};
+
+// What one tier step has queued and not yet written. tier_open fills it, tier_card queues a card's rows into it,
+// tier_close writes the records and clears it. The prefill thread is the only caller of all three (l2_pf.cu's step
+// and prefill.cu:2411 run on it), and each of them holds State::mu, so nothing can see this half-filled.
+struct TierPending {
+    bool on = false;
+    int layer = -1;
+    bool card_seen[NCARD] = {};
+    std::vector<TierSeat> seats;
+
+    void reset() {
+        on = false;
+        layer = -1;
+        for (int c = 0; c < NCARD; ++c) card_seen[c] = false;
+        seats.clear();
+    }
+};
+
 struct State {
     std::once_flag once;
     std::atomic<bool> armed_{false};
     std::atomic<bool> live[NL];   // this layer holds a seat that can still answer on a card
+    std::atomic<bool> live_tier[NL];   // this layer holds a seat that can still answer on the tier
     std::mutex mu;
     Card card[NCARD];             // one arena and one file per card: each card answers its own slice of the row
     bool broken = false;          // a copy or a file did not take: keep what landed, stop tapping
@@ -68,6 +105,8 @@ struct State {
     int cap = 2048;
     std::string out;
     long long records = 0;        // rows written, summed over seats and cards
+    long long tier_records = 0;   // of those, the rows the tier's step answered
+    TierPending tier;             // what the current tier step queued, between tier_open and tier_close
 };
 
 State& state() {
@@ -85,15 +124,22 @@ constexpr size_t kArenaBytes = kPartBytes + kXhBytes;
 // with or without the lock: which layers still have a seat that can answer
 void retire_layers(State& S) {
     for (int l = 0; l < NL; ++l) {
-        bool any = false;
-        for (size_t k = 0; k < S.book.size(); ++k)
-            if (S.book[k].seat.layer == l && !retired(S.book[k])) { any = true; break; }
+        bool any = false, any_tier = false;
+        for (size_t k = 0; k < S.book.size(); ++k) {
+            if (S.book[k].seat.layer != l) continue;
+            if (!retired(S.book[k])) any = true;
+            if (!retired_tier(S.book[k])) any_tier = true;
+        }
         S.live[(size_t) l].store(any, std::memory_order_relaxed);
+        S.live_tier[(size_t) l].store(any_tier, std::memory_order_relaxed);
     }
 }
 
 void shut_all(State& S) {
-    for (int l = 0; l < NL; ++l) S.live[(size_t) l].store(false, std::memory_order_relaxed);
+    for (int l = 0; l < NL; ++l) {
+        S.live[(size_t) l].store(false, std::memory_order_relaxed);
+        S.live_tier[(size_t) l].store(false, std::memory_order_relaxed);
+    }
 }
 
 // with the lock held: a copy or a write did not take. The rows already in the file are a clean prefix - a record is
@@ -138,6 +184,36 @@ void configure(State& S) {
     retire_layers(S);
     S.armed_.store(true, std::memory_order_relaxed);
     std::fprintf(stderr, "fnx: l8tap: on: seats=%s dim=%d cards=%d cap=%d per seat\n", spec, N, NCARD, S.cap);
+}
+
+// with the lock held: both staging rows landed, so frame and append one seat's rows to this card's file.  The card
+// side calls this after its own stream sync and the tier side after the step's, from the same framing; `off` rows of
+// staging are already in front for the next seat of one layer, which is what lets several seats share the one arena
+// rather than paying for a second pinned buffer.  The framing lives here once, not once per path
+// (src/delta_apply.hpp:18-21: arithmetic written down twice drifts).
+int write_rows(State& S, Card& cd, SeatBook& bk, int layer, int tok0, int off, const std::vector<int>& pairs,
+               const std::vector<int>& tokens, int n) {
+    if (cd.rec.size() != (size_t) record_bytes(N)) cd.rec.resize((size_t) record_bytes(N));
+    size_t ti = 0;
+    int written = 0;
+    for (int i = 0; i < n; ++i) {
+        const int tok = pairs[(size_t) i] / TOPK;
+        while (ti < tokens.size() && tokens[ti] != tok) ++ti;   // tokens names every pair's token, in ascending order
+        if (ti >= tokens.size()) break;
+        unsigned char* rec = cd.rec.data();
+        encode_record(rec, layer, bk.seat.expert, tok0 + tok, bk.taken + written);
+        uint16_t* halves = reinterpret_cast<uint16_t*>(rec + kRecordHeadBytes);
+        std::memcpy(halves, cd.xh_h + ((size_t) ti + (size_t) off) * (size_t) N, (size_t) N * sizeof(uint16_t));
+        const float* full = cd.part_h + ((size_t) i + (size_t) off) * (size_t) N;
+        for (int k = 0; k < N; ++k) halves[N + k] = h_from_f32(full[k]);
+        if (std::fwrite(rec, 1, (size_t) record_bytes(N), cd.f) != (size_t) record_bytes(N)) {
+            off_locked(S, "the tap file would not take a record");
+            break;
+        }
+        ++written;
+    }
+    std::fflush(cd.f);
+    return written;
 }
 
 // with the lock held: this card's file, header and all. Opened on the first layer that can answer for it, so a run
@@ -255,26 +331,7 @@ void note(int card, int layer, int tok0, const int* topi, const void* xh, const 
         if (cudaStreamSynchronize(stream) != cudaSuccess) return off_locked(S, "the tapped rows did not land");
 
         // Both copies landed. Until here nothing has been written, so a failed copy leaves the file on a clean prefix.
-        if (cd.rec.size() != (size_t) record_bytes(N)) cd.rec.resize((size_t) record_bytes(N));
-        size_t ti = 0;
-        int written = 0;
-        for (int i = 0; i < n; ++i) {
-            const int tok = pairs[(size_t) i] / TOPK;
-            while (ti < tokens.size() && tokens[ti] != tok) ++ti;   // tokens names every pair's token, in ascending order
-            if (ti >= tokens.size()) break;
-            unsigned char* rec = cd.rec.data();
-            encode_record(rec, layer, bk.seat.expert, tok0 + tok, bk.taken + written);
-            uint16_t* halves = reinterpret_cast<uint16_t*>(rec + kRecordHeadBytes);
-            std::memcpy(halves, cd.xh_h + ti * (size_t) N, (size_t) N * sizeof(uint16_t));
-            const float* full = cd.part_h + (size_t) i * (size_t) N;
-            for (int k = 0; k < N; ++k) halves[N + k] = h_from_f32(full[k]);
-            if (std::fwrite(rec, 1, (size_t) record_bytes(N), cd.f) != (size_t) record_bytes(N)) {
-                off_locked(S, "the tap file would not take a record");
-                break;
-            }
-            ++written;
-        }
-        std::fflush(cd.f);
+        const int written = write_rows(S, cd, bk, layer, tok0, 0, pairs, tokens, n);
         bk.taken += written;
         bk.left -= written;
         S.records += written;
@@ -284,6 +341,146 @@ void note(int card, int layer, int tok0, const int* topi, const void* xh, const 
                          layer, bk.seat.expert, bk.taken);
         }
     }
+    retire_layers(S);
+}
+
+// ------------------------------------------------------------------ the tier's own step
+
+void tier_open(int layer, int tok0, const int* run, const int* topi, int P, cudaStream_t lane) {
+    State& S = state();
+    S.tier.reset();
+    if (!armed()) return;   // one relaxed bool: a run that named no seat pays this and nothing else
+    if (layer < 0 || layer >= NL || P <= 0 || topi == nullptr || lane == nullptr) return;
+    if (!S.live_tier[(size_t) layer].load(std::memory_order_relaxed)) return;   // no seat of this layer answers here
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (S.broken) return;
+
+    // Which seats of this layer the tier answers. The cards' table is read from this side as well, because that is
+    // the one table with one meaning for both paths (l2_pf.cu:1838 builds it next to the tier's mirrored copy):
+    // run[e] == 0 is the tier running e. A seat a card answers retires from the tier, printed once, exactly as the
+    // card side retires a seat the tier runs.
+    bool want = false;
+    for (size_t k = 0; k < S.book.size(); ++k) {
+        SeatBook& bk = S.book[k];
+        if (bk.seat.layer != layer || bk.left <= 0 || bk.said_tier) continue;
+        if (seat_answers_on_card(run, bk.seat.expert)) {
+            bk.said_tier = true;
+            std::fprintf(stderr, "fnx: l8tap: layer %d expert %d answers on a card: the tier holds no row for it\n",
+                         layer, bk.seat.expert);
+            continue;
+        }
+        want = true;
+    }
+    if (!want) { retire_layers(S); return; }
+
+    // One copy of the pair table for the whole step, into card 0's staging: the tier's copy of it (s.topi[xs]) holds
+    // the same numbers both cards would have read, and the rows below are chosen from it once.
+    Card& cd = S.card[0];
+    if (!arena_locked(S, cd, (size_t) P * sizeof(int))) return;
+    // The step queued this copy on its own lane in front of every GEMM of the step, and what that lane waits for is
+    // card 0's record_rows / record_pairs events (prefill.cu:2382 and :2388) - work the caller handed out before it
+    // called step(). So the one host sync of the tier path cannot wait on a launch that has not happened yet.
+    if (cudaMemcpyAsync(cd.topi_h, topi, (size_t) P * sizeof(int), cudaMemcpyDeviceToHost, lane) != cudaSuccess)
+        return off_locked(S, "the tier's pair table would not come across");
+    if (cudaStreamSynchronize(lane) != cudaSuccess) return off_locked(S, "the tier's pair table did not land");
+
+    int off = 0;
+    for (size_t k = 0; k < S.book.size(); ++k) {
+        SeatBook& bk = S.book[k];
+        if (bk.seat.layer != layer || bk.left <= 0 || bk.said_tier) continue;
+        if (seat_answers_on_card(run, bk.seat.expert)) continue;   // retired just above
+        std::vector<int> pairs, tokens;
+        pick_pair_rows(cd.topi_h, P, TOPK, bk.seat.expert, kRowsPerNote, pairs, tokens);
+        // The same cap the card side obeys, minus the room an earlier seat of this layer has already taken: one arena
+        // of kRowsPerNote rows answers for every seat of one step (src/l8_tap_rules.hpp:rows_to_take).
+        const int n = rows_to_take(std::min(bk.left, kRowsPerNote - off), (int) pairs.size());
+        if (n <= 0) continue;   // the seat did not fire in this chunk: a fact about the prompt, not a broken tap
+        TierSeat ts;
+        ts.book = (int) k;
+        ts.stage_off = off;
+        ts.tok0 = tok0;
+        ts.n = n;
+        ts.pairs.swap(pairs);
+        ts.tokens.swap(tokens);
+        S.tier.seats.push_back(std::move(ts));
+        off += n;
+    }
+    if (S.tier.seats.empty()) { retire_layers(S); return; }
+    S.tier.layer = layer;
+    S.tier.on = true;
+}
+
+void tier_card(int card, const void* xin, const float* part, cudaStream_t stream) {
+    State& S = state();
+    if (!S.tier.on) return;   // the step's own bool: no lock and no copy for a run that is not tapping
+    if (card < 0 || card >= NCARD || stream == nullptr) return;
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (S.broken || xin == nullptr || part == nullptr) return;
+    Card& cd = S.card[(size_t) card];
+    if (!open_locked(S, cd, card)) return;
+    if (!arena_locked(S, cd, 0)) return;   // rows only: this card never reads a pair table back
+    for (size_t si = 0; si < S.tier.seats.size(); ++si) {
+        const TierSeat& ts = S.tier.seats[si];
+        // h_post: this card's partial of the seat's down product as the step's GEMM left it. Called between
+        // moe_down_mma and fold_apply (l2_pf.cu:2740-2743), and queued on the same stream, so the stream itself puts
+        // these copies in front of the fold and in front of the next turn of that loop overwriting the same rows.
+        for (int i = 0; i < ts.n; ++i) {
+            const float* src = part + (size_t) ts.pairs[(size_t) i] * (size_t) N;
+            if (cudaMemcpyAsync(cd.part_h + ((size_t) i + (size_t) ts.stage_off) * (size_t) N, src,
+                                (size_t) N * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+                return off_locked(S, "a tier answer row would not come across");
+        }
+        // h_pre: once per token, because every pair of one token was handed the same row of the chunk's input
+        for (size_t t = 0; t < ts.tokens.size(); ++t) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(xin) + (size_t) ts.tokens[t] * (size_t) N;
+            if (cudaMemcpyAsync(cd.xh_h + (t + (size_t) ts.stage_off) * (size_t) N, src,
+                                (size_t) N * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+                return off_locked(S, "a tier FFN input row would not come across");
+        }
+    }
+    S.tier.card_seen[card] = true;
+}
+
+void tier_close(cudaStream_t stream) {
+    State& S = state();
+    if (!S.tier.on) return;
+    S.tier.on = false;
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (S.broken) { S.tier.reset(); return; }
+    // Everything still queued in front of this sync was launched by this step or waits an event the engine recorded
+    // in an earlier pass (ev_cons, l2_pf.cu:2745) - work the caller handed out before this step began - so landing
+    // the rows here cannot wait on a launch nobody made.
+    if (stream == nullptr || cudaStreamSynchronize(stream) != cudaSuccess) {
+        off_locked(S, "the tier's tapped rows did not land");
+        S.tier.reset();
+        return;
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        if (!S.tier.card_seen[c]) continue;   // this card's copies never went out: nothing to write, nothing stale
+        Card& cd = S.card[(size_t) c];
+        for (size_t si = 0; si < S.tier.seats.size(); ++si) {
+            const TierSeat& ts = S.tier.seats[si];
+            SeatBook& bk = S.book[(size_t) ts.book];
+            const int written = write_rows(S, cd, bk, S.tier.layer, ts.tok0, ts.stage_off, ts.pairs, ts.tokens, ts.n);
+            bk.taken += written;
+            bk.left -= written;
+            S.records += written;
+            S.tier_records += written;
+            if (written > 0 && !bk.said_tier_rows) {
+                bk.said_tier_rows = true;
+                std::fprintf(stderr,
+                             "fnx: l8tap: layer %d expert %d answers on the tier: its rows come off that step, ahead"
+                             " of the delta fold (l2_pf.cu:2740-2743), one partial per card file\n",
+                             bk.seat.layer, bk.seat.expert);
+            }
+            if (bk.left <= 0 && !bk.said_full) {
+                bk.said_full = true;
+                std::fprintf(stderr, "fnx: l8tap: layer %d expert %d holds %d rows: FNX_TAP_MAX_SAMPLES is spent for"
+                                     " it\n", bk.seat.layer, bk.seat.expert, bk.taken);
+            }
+        }
+    }
+    S.tier.reset();
     retire_layers(S);
 }
 

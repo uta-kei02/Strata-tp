@@ -2418,7 +2418,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
             // rev.15-M2b-1: the tier's work for this chunk, enqueued once (not per card): it reads card 0's rows, which
             // hold the same numbers on both cards, and answers each card with its own slice's addend
-            if (pf_tier && l2::pf::layer_taken(l)) l2::pf::step(l, j, C, l * nk + j, pf_[0]->xh, pf_[0]->topi, pf_[0]->topw);
+            // tok0 is this chunk's first position: the tier's tap records positions in the prompt, as the card side's
+            // note above does (prefill.cu:2411), so one chunk's rows from either side join on the same number
+            if (pf_tier && l2::pf::layer_taken(l))
+                l2::pf::step(l, j, C, l * nk + j, pf_[0]->xh, pf_[0]->topi, pf_[0]->topw, pos0[(size_t) j]);
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
                 RingMoe m;
                 m.part = p.part;

@@ -15,6 +15,7 @@
 #include "delta_apply.hpp"   // FNX_PF_DELTA_FOLD: the band a difference is added onto, and the launch that adds it
 #include "delta_fold.hpp"   // ... with the ledger of which rows are differences, and where each one's channels are
 #include "delta_decode.hpp"   // ... and how wide one difference row is, which is what travels in place of the row itself
+#include "l8_tap.hpp"   // FNX_TAP_SPEC: the seats whose activations a desk run wants, and the tier step that answers them
 #include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
 #include "l4_bank.hpp"   // FNX_L4_PF_BANK: a streamed slot's row can come out of a cut bank instead of the platter
 #include "../../tpopt/tp_opt.hpp"
@@ -2647,7 +2648,7 @@ int lookahead() {
 // already built this chunk's jobs with the tier's table and left the tier's experts out of them. Continuing there
 // would leave those rows out of the sum with nothing said about it, so a failed step turns the tier off behind it and
 // throws instead. DevGuard puts the caller's device back whichever way this function leaves.
-void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw) {
+void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw, int tok0) {
     S& s = g();
     if (!s.pass || !s.ltake[l] || C < 1 || C > s.max_rows || k < 0 || k >= STEPS) return;
     auto lost = [&](const char* why) {
@@ -2708,6 +2709,13 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
         lost("a step would not wait for its rows to land on the tier");
     if (s.timing && s.tm_d[k]) cudaEventRecord(s.tm_d[k], s.s5);   // the GEMMs start here; tm_a..tm_b is only the lane
     const int* run = s.run_tier + (size_t) l * NEXP;
+    // Step 8b-2's activation tap (src/l8_tap.hpp): a seat the tier runs has its FFN input and its answer here and
+    // nowhere on a card, so this is the one place a tap can read it. The pair table crosses on the lane that just
+    // copied it, in front of this step's first GEMM, so the one host sync it takes waits only on card 0's
+    // record_rows / record_pairs events (prefill.cu:2382 and :2388) - work the caller handed out before calling here.
+    // Off unless FNX_TAP_SPEC named seats: one relaxed bool, and the call returns. run_card(l) is the cards' table,
+    // which is the one table read the same way by both paths (l2_pf.cu:1838 builds it beside the tier's mirror).
+    fnx::l8tap::tier_open(l, tok0, run_card(l), s.topi[xs], P, lane);
     try {
         // The layer's table and its masked weights, once per step instead of once per card: both come from the run
         // table (one per layer, the same for the two cards) and from card 0's rows (which hold the same numbers on
@@ -2738,6 +2746,9 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
             if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
             swiglu_h16(s.gu, s.ffs, P, s.h16, s.s5);
             moe_down_mma(dn_e, L.down_e_stride, s.jobs_dn, s.njobs, cap, s.h16, s.part, s.s5);
+            // the tap's h_post, queued ahead of the fold on the same stream: this card's rows of s.part as the mother's
+            // own GEMM left them, which is what a distiller reconstructs from the mother's weights (src/l8_tap.hpp)
+            fnx::l8tap::tier_card(t, s.xin[xs], s.part, s.s5);
             if (s.fold_on && s.fold_ln[l]) fold_apply(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             if (s.fold_on && s.fold_chan_ln[l]) fold_apply_chan(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
@@ -2753,6 +2764,10 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
             // the rows lane waits the last of them by name (NCARD - 1), which is the whole slot-free proof it needs
             if (s.ev_done[t][k] && cudaEventRecord(s.ev_done[t][k], s.s5) != cudaSuccess) bad = true;
         }
+        // ... and the rows land here, the step's last act: whatever is still queued in front of this sync is this
+        // step's own work or an ev_cons the engine recorded in an earlier pass (:2745), so the host never waits on a
+        // launch it still owes. A fold or allocation that threw skips it, and the next step starts clean.
+        fnx::l8tap::tier_close(s.s5);
     } catch (const std::exception& e) {
         s.pass = false;
         s.why = e.what();

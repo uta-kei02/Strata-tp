@@ -262,16 +262,24 @@ def wide_split(vec, shapes):
 
 
 def ffn(x, w, d=None):
-    """The expert's own FFN: down(silu(gate x) * (up x)), with the delta added onto the weights.
+    """The expert's own FFN: down(silu(x @ gate) * (x @ up)), with the delta added onto the weights.
 
     The delta is the wide vector the bank stores; Method C adds it to the base weight before the row is read
     (delta_apply.hpp:1-30), so the add happens here at weight level and the base is never re-quantized.
+
+    The matrices come out of the mother the way GGUF names them, which is [dim0, dim1] with dim0 the tensor's own
+    first axis: for this mother's seat 24:370 the header says gate / up = [2560, 640] = [n_model, ff] and
+    down = [640, 2560] = [ff, n_model] (logs/tmp/s8b2b_distill_synth.json's mother.weights).  So a row multiplied
+    here takes NO transpose: the tier's GEMM reads x (n_model wide) against dim0 and answers ff wide, exactly as
+    the tap records it (h_pre is one row of xh / xin, n_model wide, src/l8_tap.cpp:266-271).  Transposing asked a
+    ff-wide vector for an n_model-wide one and the desk run of 2026-12-28 died on
+    "mm: mat1 and mat2 shapes cannot be multiplied (48x2560 and 640x2560)".
     """
     import torch
-    g = x @ (w["gate"] + (d["gate"] if d is not None else 0)).t()
-    u = x @ (w["up"] + (d["up"] if d is not None else 0)).t()
+    g = x @ (w["gate"] + (d["gate"] if d is not None else 0))
+    u = x @ (w["up"] + (d["up"] if d is not None else 0))
     h = torch.nn.functional.silu(g) * u
-    return h @ (w["down"] + (d["down"] if d is not None else 0)).t()
+    return h @ (w["down"] + (d["down"] if d is not None else 0))
 
 
 def teacher_delta(chans, rank, seed, scale):
@@ -412,6 +420,16 @@ def load_tap_pairs(pre_spec, target_spec, layer, expert, dim, max_rows):
     return np.ascontiguousarray(np.stack(xs)), np.ascontiguousarray(np.stack(ys)), report
 
 
+def tap_input(pre_spec, target_spec, layer, expert, dim, max_rows):
+    """((h_pre rows, h_post target rows), report) -- the shape `distill()` takes as `pairs`, spelled once.
+
+    `load_tap_pairs` answers three things (its rows, its target rows, and its report); main used to unpack two and
+    every `--tap` run died on "too many values to unpack" (the desk run of 2026-12-28, run B of
+    logs/tmp/s8b2b_gpu.sh).  Pairing here means the arity is a single testable call rather than a line of main."""
+    pre, post, report = load_tap_pairs(pre_spec, target_spec, layer, expert, dim, max_rows)
+    return (pre, post), report
+
+
 def distill(torch, seat, blocks, chans, rows, rank, seed, alpha_zero_only, fit_rounds, grid_points,
             refresh_rounds, pairs=None):
     """Optimize `sum_j coef[j] basis[j]` so the seat's own FFN answers the target rows.
@@ -440,7 +458,8 @@ def distill(torch, seat, blocks, chans, rows, rank, seed, alpha_zero_only, fit_r
         source = "tap: %d recorded (h_pre, h_post_target) rows" % rows
     else:
         rng = np.random.default_rng(seed)
-        x = torch.as_tensor(rng.standard_normal((int(rows), shapes["gate"][1]), dtype=np.float32), device=dev)
+        # a synthetic row is as wide as a recorded one: the tensor's own first axis, which is what x meets
+        x = torch.as_tensor(rng.standard_normal((int(rows), shapes["gate"][0]), dtype=np.float32), device=dev)
         tb, tc = teacher_delta(chans, rank, seed + 1, 0.5)
         wide_target = torch.as_tensor(np.ascontiguousarray((tc[:, None] * tb).sum(axis=0)), device=dev)
         with torch.no_grad():
@@ -817,7 +836,7 @@ def main(argv=None):
         torch.cuda.reset_peak_memory_stats()
     pairs, tap_report = None, None
     if args.tap:
-        pairs, tap_report = load_tap_pairs(args.tap, args.tap_target, layer, expert, mother["n_model"], args.rows)
+        pairs, tap_report = tap_input(args.tap, args.tap_target, layer, expert, mother["n_model"], args.rows)
         log("tap: %d rows over %d card file(s), %d token(s) dropped"
             % (tap_report["rows_used"], len(tap_report["pre_cards"]), tap_report["tokens_dropped"]))
     report["tap"] = tap_report

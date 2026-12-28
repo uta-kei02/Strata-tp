@@ -130,7 +130,11 @@ int lookahead();
 // A tier failure here throws: the cards built this chunk's jobs with the tier's table before it ran, so continuing
 // quietly would leave the tier's rows out of the sum. Layers that have not run go back to the cards (run_card goes
 // null), which is the only hand-back that is safe.
-void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw);
+//
+// tok0 is this chunk's first token position (prefill.cu:1565's pos0[j]), which only the caller knows: it is what
+// makes a tap record name a position in the prompt instead of a position in a chunk, and the tap is the only reader
+// of it (src/l8_tap.hpp: tier_open / tier_card / tier_close, called from this step).
+void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw, int tok0);
 // wait for step k and bring its addend to `card`; its card-local buffer, null when the layer did not go to the tier.
 // Null means that layer; a tier failure after the drop throws, because a null then would be a hole in the sum.
 // The bytes are f16 rows when FNX_L2_PF_FP16 (the default) and f32 rows when it is off: one width, chosen once at

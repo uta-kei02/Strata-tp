@@ -18,6 +18,12 @@
 //  and the reader adds the cards' partials in the same order the engine's ring does.  Nothing here pretends the
 //  partial of one card is the FFN: with FNX_NCARD == 1 it is, and the file says how many cards the run had.
 //
+//  A seat the tier runs answers off-card, and the delta fold lives on that same step (l2_pf.cu:2741), so the tier's
+//  step writes the very same framing: h_pre from the chunk's rows it copied and h_post from its own s.part, one file
+//  per card because that loop runs one card's slice per turn.  A card record and a tier record are the same
+//  quantity - that card's partial of the seat's down product, taken before any delta was added - so one reader and
+//  one sum reads both.
+//
 //  Why the row math, the record framing and the float32 -> float16 rounding live here rather than in src/l8_tap.cpp:
 //  src/tap_rules.hpp:1-21 states the same reason for the booster tap - a desk with no card in the machine has to be
 //  able to prove them, and an arithmetic written down twice drifts (src/delta_apply.hpp:18-21).  tools/
@@ -325,6 +331,25 @@ inline void pick_pair_rows(const int* topi, int P, int topk, int expert, int cap
 inline bool seat_answers_on_card(const int* run, int expert) {
     if (!run) return true;                 // no tier on this layer: the card computed all of it
     return run[expert] != 0;
+}
+
+// The same table read from the other side, for the seat the tier runs.  Its rows are not missing: they are one step
+// away (l2_pf.cu:2650's step holds this chunk's FFN input in s.xin and answers pair by pair into s.part before
+// fold_apply touches it at :2741), so the tier's own tap asks this question and records there.
+//
+// The polarity is the trap and is spelled out.  l2_pf.cu:1838 builds the two run tables from one `take` array: the
+// tier's device table says 1 = the tier runs it (l2_pf.cu:109) while the cards' mapped table says 0 = the tier runs
+// it (l2_pf.cu:110), and run_card(l) goes null for a layer the tier does not take at all (l2_pf.cu:963-967).  The
+// tap reads the *cards'* table from both sides, so the two readings below are complements and a seat is recorded
+// exactly once per chunk - which is what tools/l8_tap_rules_test.cpp holds against the mirrored tables.
+inline bool seat_answers_on_tier(const int* run, int expert) {
+    if (!run) return false;                // no tier on this layer: the card computed all of it
+    return run[expert] == 0;               // the card skips it, which is the tier answering
+}
+
+// The invariant both paths rest on: one seat answers on one side, whichever side the run table put it on.
+inline bool answered_on_exactly_one_side(const int* run, int expert) {
+    return seat_answers_on_card(run, expert) != seat_answers_on_tier(run, expert);
 }
 
 // The cap, in the order that matters: the seat's own remaining budget first, then the per-note copy cap, then the
