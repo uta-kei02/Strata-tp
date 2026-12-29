@@ -521,6 +521,13 @@ class IdleLoop:
                     except OSError:
                         pass
             log("gen_%04d rejected (%s): %s" % (generation, record["action"], row["reason"][:120]))
+            if errored and (row["aborted"] or not doc):
+                # A cycle that died on the way out cannot hand the engine back either: the live run of 2026-12-30
+                # raised inside its own adoption and left the *temporary* ledger loaded at gen 1 in a server nobody
+                # restarted.  Land it on whatever this loop trusted before the cycle -- for a loop that has never
+                # adopted anything, the boot's own empty ledger, which is the mother -- exactly as a signal would.
+                record["landed"] = self._land_on_known_good(
+                    "the cycle came back broken: %s" % (row["raised"] or row["aborted"] or "no document at all"))
             if int(self.state["streak_errors"]) >= int(self.args.max_consecutive_errors):
                 self.state["halted"] = ("%d cycles in a row came back broken (last: %s), so the loop stops rather "
                                         "than spending every idle gap on a pipeline that does not work"

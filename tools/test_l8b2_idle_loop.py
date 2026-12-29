@@ -408,6 +408,135 @@ class Adopt(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(loop.live_dir, "adopted", "gen_0004", ll.LEDGER_NAME)))
 
 
+class RealAdoptCycle:
+    """A cycle that adopts the way `l8b2_online_idle` really adopts: real banks, the real copy, the real ledger.
+
+    `Cycle` above writes an adopted ledger by hand, which is enough to check the loop's bookkeeping and not enough to
+    check the copy at all -- and the live run of 2026-12-30 failed *inside* the copy (`NameError: name 'io' is not
+    defined`, logs/tmp/s8b16_loop_r2/loop_once.json), which is precisely the step a hand-written ledger cannot see.
+    This fake runs `oi.promote_place` and `oi.promote_cycle` themselves, so the generation the loop adopts is the one
+    the tool would have written, with the same `${L8B2_OUT}` / `${ZB128_L8_OUT}` shape the engine has to resolve."""
+
+    LEAF = "l8b2-24-370-0000.bank128"
+    BASE_LEAF = "l8b2-24-370-id.bank128"
+
+    def __init__(self, outcomes=("promote",)):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+        self.promotions = []
+
+    def __call__(self, argv, json_out):
+        self.calls += 1
+        wanted = self.outcomes[min(self.calls - 1, len(self.outcomes) - 1)]
+        out_dir = argv[argv.index("--out-dir") + 1]
+        for folder, name in ((out_dir, self.LEAF), (out_dir, self.LEAF + ".idx"),
+                             (os.path.join(out_dir, "base"), self.BASE_LEAF),
+                             (os.path.join(out_dir, "base"), self.BASE_LEAF + ".idx")):
+            os.makedirs(folder, exist_ok=True)
+            with io.open(os.path.join(folder, name), "wb") as fh:
+                fh.write(("%s|" % name).encode("utf-8") * 64)
+        temp = os.path.join(out_dir, "fold_source_online.txt")
+        with io.open(temp, "w", encoding="utf-8") as fh:
+            fh.write("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s "
+                     "base=${ZB128_L8_OUT}/%s digest=0123456789abcdef\n" % (self.LEAF, self.BASE_LEAF))
+        promoted = {"problems": ["not asked"], "ledger": "", "dir": ""}
+        if wanted == "promote":
+            place = oi.promote_place(out_dir, argv[argv.index("--promote-dir") + 1])
+            promoted = oi.promote_cycle(out_dir, place, temp)
+        self.promotions.append(promoted)
+        ledger = str(promoted.get("ledger") or "") if not promoted["problems"] else ""
+        ok = wanted == "promote" and not promoted["problems"]
+        doc = {"ok": ok, "problems": list(promoted["problems"]), "aborted": "", "took_s": 12.3,
+               "seats": ["24:370"], "rank": 1,
+               "shift": {"experience": {"before_pass_at_1": 0.5, "after_pass_at_1": 0.6 if ok else 0.5,
+                                        "delta": (0.1 if ok else 0.0), "regressed": False},
+                         "held_out": {"before_pass_at_1": 0.5, "after_pass_at_1": 0.5, "delta": 0.0,
+                                      "regressed": False, "broke_ids": []}},
+               "fired": {"delta": 536, "dec_delta": 15670},
+               "decision": {"action": "promote" if ok else "rollback",
+                            "reason": "promoted through the real copy" if ok else "the adopt did not write",
+                            "promoted_ledger": ledger, "promoted": promoted, "problems": list(promoted["problems"])}}
+        with io.open(json_out, "w", encoding="utf-8") as fh:
+            json.dump([doc], fh, ensure_ascii=False)
+        return {"rc": 0 if ok else 1, "doc": doc}
+
+
+class AdoptionOnTheRealDrive(unittest.TestCase):
+    """④ what the loop adopts has to be readable by the engine -- through the copy the cycle tool itself makes."""
+
+    def test_an_adopted_generation_resolves_against_the_loop_own_live_dir(self):
+        root = _tmp("adopt-real")
+        loop = make_loop(root, cycle=RealAdoptCycle(["promote"]))
+        record = loop.run_once()
+        self.assertEqual(record["action"], "promote", record.get("cycle"))
+        self.assertEqual(self._promoted(loop).get("problems"), [],
+                         "the real copy itself failed, so nothing below this line is proven")
+        ledger = loop.state["active_ledger"]
+        self.assertEqual(ledger, ll.generation_ledger(loop.adopt_root, 1),
+                         "the loop points at a ledger it did not itself name")
+        self.assertTrue(os.path.exists(ledger))
+
+        row = self._row(ledger)
+        self.assertEqual(row["bank"], "${L8B2_OUT}/adopted/gen_0001/%s" % RealAdoptCycle.LEAF)
+        self.assertEqual(row["base"], "${ZB128_L8_OUT}/adopted/gen_0001/%s" % RealAdoptCycle.BASE_LEAF)
+        for key in ("bank", "base"):
+            copied = oi.resolve_ledger_ref(row[key], loop.live_dir)
+            self.assertTrue(copied and os.path.exists(copied),
+                            "%s=%s is not a file this loop's server could open" % (key, row[key]))
+            self.assertTrue(os.path.exists(copied + ".idx"), "%s went out without its index" % key)
+
+        # the next cycle works in the same directory and sweeps the same names: the adopt has to outlive that
+        swept = oi.sweep(loop.live_dir, os.path.join(loop.live_dir, "tap"))
+        self.assertIn(RealAdoptCycle.LEAF, swept["removed"],
+                      "the sweep did not reach the temporary bank, so it proved nothing about the adopt")
+        for key in ("bank", "base"):
+            self.assertTrue(os.path.exists(oi.resolve_ledger_ref(row[key], loop.live_dir)),
+                            "%s went out with the temporary files: the loaded difference is a missing file now" % key)
+
+        # and the way back the next cycle is handed is that same generation, not the mother
+        asked = loop.cycle_argv(ll.next_generation(loop.adopt_root))
+        self.assertEqual(asked[asked.index("--rollback-ledger") + 1], ledger)
+
+    @staticmethod
+    def _promoted(loop):
+        return (loop.cycle.promotions or [{}])[-1]
+
+    @staticmethod
+    def _row(path):
+        with io.open(path, encoding="utf-8") as fh:
+            rows = [one.strip() for one in fh.read().splitlines() if one.strip() and not one.startswith("#")]
+        assert len(rows) == 1, "one cycle adopts one row, and %r said otherwise" % rows
+        return dict(one.split("=", 1) for one in rows[0].split())
+
+    def test_a_cycle_that_died_hands_the_engine_back_to_the_mother(self):
+        """The live run left gen 1 -- the temporary ledger -- inside 8002.  A dead cycle owes the way back."""
+        root = _tmp("land-mother")
+        probe = Probe()
+        loop = make_loop(root, probe=probe, cycle=Cycle(["boom"]))
+        record = loop.run_once()
+        self.assertEqual(record["action"], "error", record)
+        self.assertIn("landed", record, "a cycle that raised handed nothing back: %s" % record)
+        self.assertEqual(record["landed"]["asked_for"], "(the boot's own fold source: the mother)")
+        self.assertEqual(record["landed"]["problems"], [])
+        self.assertEqual(probe.reloads[-1], "",
+                         "the loop's last word to the server was the broken difference, not the mother")
+
+    def test_a_cycle_that_died_after_a_promote_falls_back_to_the_adopted_generation(self):
+        root = _tmp("land-adopted")
+        probe = Probe()
+        loop = make_loop(root, probe=probe, cycle=Cycle(["promote", "boom"]))
+        first = loop.run_once()
+        self.assertEqual(first["action"], "promote", first)
+        adopted = loop.state["active_ledger"]
+        loop.clock.advance(90000.0)
+        second = loop.run_once()
+        self.assertEqual(second["action"], "error", second)
+        self.assertEqual(second["landed"]["asked_for"], adopted,
+                         "a broken cycle dropped the difference that had already been certified")
+        self.assertEqual(probe.reloads[-1], adopted)
+        self.assertEqual(loop.state["active_ledger"], adopted, "a dead cycle does not de-adopt a certified one")
+
+
 class Restraint(unittest.TestCase):
     """⑥ / ⑦ a broken pipeline stops itself, and two loops do not share a state directory."""
 

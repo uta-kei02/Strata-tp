@@ -984,6 +984,7 @@ def main(argv=None):
     run_json, engine_pid = "", int(args.engine_pid or 0)
     apply_step = {"problems": [], "skipped": True}
     promoted = {}
+    landed = False     # did this run hand the engine a ledger it stands on on purpose (rolled back, or adopted)?
     aborted = ""
     try:                                                # << 8b-3 hands the stage back either way
         if doc["bundle"].get("can") is False:
@@ -1390,28 +1391,60 @@ def main(argv=None):
         decision = promote_decision(doc, args.min_gain, bool(args.keep_on_pass or args.promote_dir))
         doc["decision"] = decision
         if decision["promote_asked"] and decision["action"] == "promote":
-            place = promote_place(args.out_dir, args.promote_dir)
-            if not place.get("ok"):
-                decision["problems"].append(place.get("why") or "the promote directory was refused")
-                decision["action"] = "rollback"
-                decision["reason"] = "%s; and %s" % (decision["reason"], decision["problems"][-1])
-            else:
-                promoted = promote_cycle(args.out_dir, place, str((doc.get("distill") or {}).get("ledger") or ""))
-                decision["promoted"] = promoted
-                decision["promoted_ledger"] = str(promoted.get("ledger") or "")
-                if promoted["problems"]:
-                    decision["problems"].extend(promoted["problems"])
+            # An adopt is only an adopt once the running engine is reading the *adopted* files: the temp banks under
+            # out_dir keep exactly the names the next cycle writes over, so a difference left loaded from them is a
+            # difference the next cycle invalidates without saying so.  Copy, write the rebased ledger, reload onto
+            # it -- and anything that fails or raises falls through to the way back below, instead of leaving an
+            # uncertified temporary difference loaded in a server nobody restarted.
+            try:
+                place = promote_place(args.out_dir, args.promote_dir)
+                if not place.get("ok"):
+                    decision["problems"].append(place.get("why") or "the promote directory was refused")
                     decision["action"] = "rollback"
-                    decision["reason"] = "%s; and the adopt could not be written: %s" \
-                        % (decision["reason"], "; ".join(promoted["problems"]))
+                    decision["reason"] = "%s; and %s" % (decision["reason"], decision["problems"][-1])
                 else:
-                    decision["reason"] = ("%s; the difference stays loaded, and %s is the ledger a later cycle "
-                                          "comes back to" % (decision["reason"], promoted["ledger"]))
+                    promoted = promote_cycle(args.out_dir, place,
+                                             str((doc.get("distill") or {}).get("ledger") or ""))
+                    decision["promoted"] = promoted
+                    decision["promoted_ledger"] = str(promoted.get("ledger") or "")
+                    if promoted["problems"]:
+                        decision["problems"].extend(promoted["problems"])
+                        decision["action"] = "rollback"
+                        decision["reason"] = "%s; and the adopt could not be written: %s" \
+                            % (decision["reason"], "; ".join(promoted["problems"]))
+                    else:
+                        onto = door("/v1/l2/fold", fold_ask("reload", promoted["ledger"]))
+                        decision["promoted_reload"] = onto
+                        if not onto.get("ok"):
+                            decision["problems"].append(
+                                "the adopted ledger %s would not reload: %s"
+                                % (promoted["ledger"],
+                                   "; ".join(str(one) for one in (onto.get("problems") or []))
+                                   or str(onto.get("why") or "")
+                                   or "the front-end answered %s" % onto.get("http")))
+                            decision["action"] = "rollback"
+                            decision["reason"] = "%s; and the adopted ledger would not load: %s" \
+                                % (decision["reason"], decision["problems"][-1])
+                        else:
+                            decision["reason"] = ("%s; the engine now runs %s (gen %s in %s ms), and that ledger is "
+                                                  "the way back" % (decision["reason"], promoted["ledger"],
+                                                                    onto.get("gen"), onto.get("took_ms")))
+            except Exception as exc:                            # noqa: BLE001 - a raising adopt is a rejection
+                # The live run of 2026-12-30 is this branch: the copy raised `NameError: name 'io' is not defined`
+                # and the server was left at gen 1 -- the temp ledger -- with no rollback asked for at all.
+                decision["promoted_raise"] = "%s: %s" % (type(exc).__name__, exc)
+                decision["problems"].append("the adopt raised %s" % decision["promoted_raise"])
+                decision["action"] = "rollback"
+                decision["reason"] = "%s; and the adopt raised %s" % (decision["reason"],
+                                                                      decision["promoted_raise"])
         doc["decision"] = decision
 
         # the way back, whatever the proof came to: a live engine is never left holding a delta this cycle decided not
         # to certify -- and when it did certify one, the way back is the adopted ledger rather than the mother
-        keep_active = bool(promoted.get("ledger")) and not (promoted.get("problems") or [])
+        # `decision` is the single arbiter: a copy that raised, or an adopted ledger the engine would not load, has
+        # already moved the action back to `rollback` above, and this run owes the server the way back.
+        keep_active = bool(promoted.get("ledger")) and not (promoted.get("problems") or []) \
+            and decision.get("action") == "promote"
         rollback = {"problems": [], "skipped": True}
         if not startup and apply_step.get("ok") and not keep_active:
             way_back = str(args.rollback_ledger or "")
@@ -1439,14 +1472,17 @@ def main(argv=None):
                     "what they were before the swap: read confirm_rolledback against confirm_before")
             rollback = back
             doc["reload_gen_final"] = int(rollback.get("gen") or 0)
+            landed = True
         elif keep_active:
             # nothing went back, so there is nothing to compare against: say so in the two places a reader looks
             # instead of leaving a `pending` row that reads like a measurement
             doc["shift"]["held_out_rolled_back"] = {"skipped": True, "problems": [],
                                                     "reason": "the cycle adopted its difference"}
             rollback = {"problems": [], "skipped": True,
-                        "reason": "promoted: the reload stays exactly as the apply left it, and %s is the way back"
-                                  % str(promoted.get("ledger") or "")}
+                        "reason": "promoted: the engine now reads the adopted ledger %s, so the temporary banks this "
+                                  "cycle worked from can be overwritten by the next one without touching what is "
+                                  "loaded" % str(promoted.get("ledger") or "")}
+            landed = True
         doc["rollback"] = rollback
 
     except (Exception, SystemExit) as exc:                        # noqa: BLE001 - a crash still has to leave
@@ -1454,6 +1490,32 @@ def main(argv=None):
         aborted = "%s: %s" % (type(exc).__name__, exc)
         doc["traceback"] = traceback.format_exc()[-1200:]
         log("aborted: %s" % aborted)
+        # And a crash after a successful apply has to leave the engine where the operator put it, not on a
+        # difference this run never certified.  The live run of 2026-12-30 is exactly that: the adopt raised, the
+        # way-back reload below was skipped, and 8002 went on serving with `gen 1` -- the temp ledger -- inside it.
+        # No re-grading here: the run is already broken, and the answer of the door is the evidence.
+        if apply_step.get("ok") and not landed:
+            try:
+                way = str(args.rollback_ledger or "")
+                if way and not os.path.exists(way):
+                    way = ""
+                back = door("/v1/l2/fold", fold_ask("reload", way))
+                back["ledger"] = way or "(the boot's own fold source: the mother with nothing added)"
+                back["rows_after"] = int(back.get("rows") or 0)
+                back["fail_closed"] = True
+                back["reason"] = ("the cycle aborted at %s, so this run lands the engine on %s rather than leaving "
+                                  "an uncertified difference loaded" % (aborted, back["ledger"]))
+                doc["rollback"] = back
+                doc["reload_gen_final"] = int(back.get("gen") or 0)
+                if not back.get("ok"):
+                    doc.setdefault("warnings", []).append(
+                        "the fail-closed rollback did not answer ok: read %s against the engine's own log"
+                        % back["ledger"])
+                log("landed: %s -> gen %s" % (back["ledger"], back.get("gen")))
+            except Exception as inner:                            # noqa: BLE001 - landing failure is reported, not raised
+                doc["rollback"] = {"problems": ["the fail-closed rollback itself raised %s: %s"
+                                                % (type(inner).__name__, inner)], "fail_closed": True, "ok": False}
+                log("landing failed: %s" % doc["rollback"]["problems"][0])
     code_now = pilot.health(port)
     doc["final_health"] = {"health": code_now, "server_up": code_now == 200, "problems": []}
     if code_now != 200:
@@ -1647,7 +1709,16 @@ def promote_cycle(out_dir, place, ledger_path):
         out["problems"].append("there is no combined fold ledger (%s) to adopt" % (ledger_path or "nothing named"))
         return out
     rows = []
-    for text in io.open(ledger_path, encoding="utf-8").read().splitlines():
+    # This file imports argparse / glob / json / os / sys / time / traceback, and `io` is not among them: the live
+    # run of 2026-12-30 reached this line and died with `NameError: name 'io' is not defined`, four minutes and one
+    # boot into its own adoption.  A plain `with open` needs no import and closes the handle on the way out.
+    try:
+        with open(ledger_path, encoding="utf-8") as reader:
+            body = reader.read()
+    except OSError as exc:
+        out["problems"].append("the combined ledger %s could not be read: %s" % (ledger_path, exc))
+        return out
+    for text in body.splitlines():
         line = text.strip()
         if line and not line.startswith("#"):
             rows.append(line)

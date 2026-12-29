@@ -527,13 +527,19 @@ def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, are
 class World:
     """One live cycle's outside world: a server on 8002, a solver, an ask, and a stage to hand back."""
 
-    def __init__(self, root, solver_doc=None, tap_first_closed=6, seats=("24:370",), report_dec=True):
+    def __init__(self, root, solver_doc=None, tap_first_closed=6, seats=("24:370",), report_dec=True,
+                 out_dir="", write_banks=False):
         self.root = root
         self.seats = tuple(seats) or ("24:370",)
         self.tap_dir = os.path.join(root, "tap")
+        # An adopt reads the drive: the ledger's `bank=` / `base=` refs resolve under the run's own out_dir, so a
+        # cycle that wants to be judged on its adoption has to leave real bytes there (8b-6's first live run died
+        # inside exactly that copy).  Off by default: nothing else in this file looks at the files.
+        self.out_dir = str(out_dir or "")
+        self.write_banks = bool(write_banks)
         self.state = {"applied": False, "fold_gen": 0, "fired": 0, "asked_after": 0, "solver_doc": solver_doc,
                       "dec_fired": 0, "dec_fired_rows": 0, "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [],
-                      "solver_argv": [], "grade_argv": [], "stops": []}
+                      "solver_argv": [], "grade_argv": [], "stops": [], "reloads": []}
         self.tap_first_closed = int(tap_first_closed)
         # Whether this fake answers the Step 8b-5 decode columns at all.  Off in the tests that walk a stage older
         # than them, on everywhere else -- the stage this runner insists on (STAGE_MD5_WANTED) answers both.
@@ -556,6 +562,10 @@ class World:
         if act == "status":
             return 200, fold_status(self.state["fold_gen"], rows=1 if self.state["applied"] else 0,
                                     fired=self.state["fired"], **dec), 1
+        # Every reload, in order, with the ledger it was asked for: "the swap worked" and "the engine now reads the
+        # *adopted* copy" are two different claims, and a fake that forgets the sequence cannot tell them apart.
+        self.state["reloads"].append({"ledger": str((body or {}).get("ledger") or ""),
+                                      "gen": self.state["fold_gen"] + 1})
         back = not str((body or {}).get("ledger") or "")
         self.state["applied"] = not back
         self.state["fold_gen"] += 1
@@ -642,6 +652,21 @@ class World:
                 fh.write("layer=%s expert=%s row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s-0000.bank128 "
                          "base=${ZB128_L8_OUT}/%s-id.bank128 digest=0123456789abcdef\n"
                          % (seat_layer, seat_expert, prefix, prefix))
+        if self.write_banks:
+            # The ledger names those two refs; an adopt copies the bytes they resolve to.  So the bank lives where
+            # the *running engine* would read it -- `<out_dir>/<prefix>-0000.bank128` and
+            # `<out_dir>/base/<prefix>-id.bank128` -- and an adoption test can delete the originals afterwards and
+            # watch the adopted generation still resolve.  Contents differ per file, so a byte comparison means
+            # something: a copied index that happened to carry the bank's bytes would otherwise look fine.
+            live = self.out_dir or os.path.dirname(os.path.abspath(json_out))
+            for folder, name in ((live, "%s-0000.bank128" % prefix), (live, "%s-0000.bank128.idx" % prefix),
+                                 (os.path.join(live, "base"), "%s-id.bank128" % prefix),
+                                 (os.path.join(live, "base"), "%s-id.bank128.idx" % prefix)):
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, name), "wb") as fh:
+                    fh.write(("%s|" % name).encode("utf-8") * 64)
+            with open(os.path.join(live, "%s.manifest" % prefix), "w", encoding="utf-8") as fh:
+                fh.write("rows=1 rank=%d\n" % rank)
         return ["l8b2: ok"], 0
 
     # -- the asks that read an answer move (tools/l8_teacher.py:250, and its record keys above)
@@ -875,7 +900,8 @@ class OneProcessStartToFinish(unittest.TestCase):
 
 
 def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
-                   extra=(), run_dir="", coding_items=None, mother="", report_dec=True):
+                   extra=(), run_dir="", coding_items=None, mother="", report_dec=True, write_banks=False,
+                   rollback_ledger=""):
     """One online cycle, end to end, with only the outside world faked.
 
     A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
@@ -886,11 +912,24 @@ def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:3
                                         # four-byte stub cannot answer it, so the bundle tests hand over the real one
     run_dir = run_dir or os.path.join(root, "run")
     world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
-                  seats=tuple(fired_seats or seats), report_dec=report_dec)
+                  seats=tuple(fired_seats or seats), report_dec=report_dec, out_dir=run_dir,
+                  write_banks=write_banks)
     argv = ["--seat", ",".join(seats), "--allow-self-hint", "--rows", "256", "--coding-set", coding,
             "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
     argv += list(extra)
     argv += ["--boot"] if boot else ["--engine-pid", str(os.getpid())]
+    if rollback_ledger:
+        # the way back is a file the run has to be able to read, so a test that names one has to put it on the drive
+        world.rollback_ledger = os.path.join(root, rollback_ledger)
+        parent = os.path.dirname(world.rollback_ledger)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(world.rollback_ledger, "w", encoding="utf-8") as fh:
+            fh.write("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/l8b2-24-370-0000.bank128 "
+                     "base=${ZB128_L8_OUT}/l8b2-24-370-id.bank128 digest=0123456789abcdef\n")
+        argv += ["--rollback-ledger", world.rollback_ledger]
+    else:
+        world.rollback_ledger = ""
     booted = {}
 
     def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src="",
@@ -1462,6 +1501,176 @@ class BundleAndCodeTokens(unittest.TestCase):
         self.assertIn("says nothing about the answer", str(doc["pass_hinted"].get("note", "")),
                       "a one-token prefill cannot be scored: the cycle has to say so")
         self.assertIn("--tap-pairs", world.state["solver_argv"][0])
+
+
+class Adoption(unittest.TestCase):
+    """Step 8b-6's other door: keep what a cycle proved, and never leave a server holding an uncertified one.
+
+    The live run of 2026-12-30 (logs/tmp/s8b16_loop_r2/loop_once.json) is why all four tests below exist.  The
+    improvement was real -- held-out 0.583 -> 0.667, 536 prefill and 15,670 decode launches -- and the *copy* died:
+    `promote_cycle` reached `io.open(...)` in a file that never imports `io`, raised `NameError: name 'io' is not
+    defined`, and the run walked out with the **temporary** ledger loaded at gen 1 in an 8002 nobody restarted, while
+    the loop wrote `action: error` and adopted nothing.  So an adopt is now judged on three things it was not: that
+    the adopted ledger names bytes which exist and keep existing once the temp files are swept, that the running
+    engine is actually reloaded onto that copy rather than left on the temp ledger, and that a failure or a raise
+    anywhere inside the adopt puts the engine back the way it came."""
+
+    PREFIX = "l8b2-24-370"
+    ROW = ("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s "
+           "base=${ZB128_L8_OUT}/%s digest=0123456789abcdef\n")
+
+    def _crystallized_run(self, prefix="l8b2o-adopt-"):
+        """A run directory as a crystallized cycle leaves it: delta bank, index, identity base, and the ledger."""
+        out_dir = os.path.join(_tmp(prefix), "run")
+        os.makedirs(os.path.join(out_dir, "base"), exist_ok=True)
+        payloads = {}
+        for folder, name in ((out_dir, "%s-0000.bank128" % self.PREFIX),
+                             (out_dir, "%s-0000.bank128.idx" % self.PREFIX),
+                             (os.path.join(out_dir, "base"), "%s-id.bank128" % self.PREFIX),
+                             (os.path.join(out_dir, "base"), "%s-id.bank128.idx" % self.PREFIX)):
+            body = ("%s|" % name).encode("utf-8") * 64        # each file its own bytes, so a swap of copies fails
+            with open(os.path.join(folder, name), "wb") as writer:
+                writer.write(body)
+            payloads[name] = body
+        ledger = os.path.join(out_dir, "fold_source_online.txt")
+        with open(ledger, "w", encoding="utf-8") as writer:
+            writer.write(self.ROW % ("%s-0000.bank128" % self.PREFIX, "%s-id.bank128" % self.PREFIX))
+        # the solver's own book of what went into the bank: small, and the only thing that says which rows an
+        # adopted generation carries (`promote_cycle` copies `*.manifest` and `graduates_*.txt` alongside the rows)
+        with open(os.path.join(out_dir, "%s.manifest" % self.PREFIX), "w", encoding="utf-8") as writer:
+            writer.write("layer=24 expert=370 rows=1 rank=1\n")
+        with open(os.path.join(out_dir, "graduates_24_370.txt"), "w", encoding="utf-8") as writer:
+            writer.write(self.ROW % ("%s-0000.bank128" % self.PREFIX, "%s-id.bank128" % self.PREFIX))
+        return out_dir, ledger, payloads
+
+    @staticmethod
+    def _adopted_row(path):
+        """The one non-comment row of an adopted ledger, as `{key: value}`."""
+        with open(path, encoding="utf-8") as reader:
+            rows = [one.strip() for one in reader.read().splitlines()
+                    if one.strip() and not one.startswith("#")]
+        assert len(rows) == 1, "an adopt of one cycle notes one row, and it said %r" % rows
+        return dict(one.split("=", 1) for one in rows[0].split())
+
+    def test_an_adopt_copies_the_banks_and_the_ledger_that_names_the_copies(self):
+        """The line that raised, walked with real files on a real drive."""
+        out_dir, ledger, payloads = self._crystallized_run()
+        place = oi.promote_place(out_dir, "")
+        self.assertTrue(place["ok"], place.get("why"))
+        self.assertEqual(place["rel"], "adopted/gen_0001")
+        promoted = oi.promote_cycle(out_dir, place, ledger)
+        self.assertEqual(promoted["problems"], [], promoted["problems"])
+        self.assertEqual(promoted["rows"], 1)
+        self.assertGreater(promoted["bytes"], 0, "an adopt that copied nothing copied nothing")
+        self.assertEqual(promoted["ledger"],
+                         os.path.join(out_dir, "adopted", "gen_0001", "fold_source_adopted.txt"))
+        self.assertTrue(os.path.exists(promoted["ledger"]), "an adopted ledger has to be a file a reload can read")
+
+        row = self._adopted_row(promoted["ledger"])
+        self.assertEqual(row["bank"], "${L8B2_OUT}/adopted/gen_0001/%s-0000.bank128" % self.PREFIX,
+                         "a row still naming the temp leaf is a row the next cycle overwrites")
+        self.assertEqual(row["base"], "${ZB128_L8_OUT}/adopted/gen_0001/%s-id.bank128" % self.PREFIX)
+        for key, leaf in (("bank", "%s-0000.bank128" % self.PREFIX), ("base", "%s-id.bank128" % self.PREFIX)):
+            copied = oi.resolve_ledger_ref(row[key], out_dir)
+            self.assertTrue(copied and os.path.exists(copied),
+                            "%s=%s does not resolve to a file the engine could read" % (key, row[key]))
+            with open(copied, "rb") as reader:
+                self.assertEqual(reader.read(), payloads[leaf],
+                                 "the adopted copy of %s is not the bytes this cycle ran" % leaf)
+            self.assertTrue(os.path.exists(copied + ".idx"),
+                            "%s went out without its index: a delta bank alone is a refusal at the next plan" % leaf)
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "adopted", "gen_0001", "%s.manifest" % self.PREFIX)),
+                        "an adopted generation that cannot say which rows it carries is not an option a reader can use")
+
+        # and it has to survive the thing that comes next: the following cycle's sweep takes the temp names back
+        gone = oi.sweep(out_dir, os.path.join(out_dir, "tap"))
+        self.assertIn("%s-0000.bank128" % self.PREFIX, gone["removed"],
+                      "the sweep did not even reach the temp bank, so nothing was proven about the adopt")
+        for key, leaf in (("bank", "%s-0000.bank128" % self.PREFIX), ("base", "%s-id.bank128" % self.PREFIX)):
+            self.assertTrue(os.path.exists(oi.resolve_ledger_ref(row[key], out_dir)),
+                            "%s disappeared with the temp files: the loaded difference is now a missing file" % key)
+
+    def test_a_passing_cycle_with_keep_on_pass_reloads_the_adopted_ledger(self):
+        """The adopt is not the copy: it is the engine reading the copy, so the LAST reload names the generation."""
+        rc, doc, world, run_dir, _booted = run_live_cycle(extra=["--keep-on-pass"], write_banks=True)
+        self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
+        decision = doc["decision"]
+        self.assertTrue(decision["promote_asked"])
+        self.assertEqual(decision["action"], "promote", decision["reason"])
+        self.assertEqual(decision["problems"], [], decision["problems"])
+        self.assertEqual(decision["gain"], 0.25, "the fake gains one of two questions: that is what is adopted")
+        self.assertEqual(decision["promoted"]["generation"], "gen_0001")
+
+        onto = decision["promoted_reload"]
+        self.assertTrue(onto.get("ok"), "the adopted ledger never loaded: %s" % onto)
+        self.assertEqual([one["gen"] for one in world.state["reloads"]], [1, 2],
+                         "a swap and an adopt are two reloads, in that order")
+        self.assertEqual(world.state["reloads"][0]["ledger"], doc["apply"]["ledger"])
+        self.assertNotEqual(world.state["reloads"][0]["ledger"], decision["promoted_ledger"])
+        self.assertEqual(world.state["reloads"][1]["ledger"], decision["promoted_ledger"],
+                         "the engine was left on the temporary ledger, which is the 8b-6 bug wearing a green ok")
+        self.assertEqual(decision["promoted_ledger"],
+                         os.path.join(run_dir, "adopted", "gen_0001", "fold_source_adopted.txt"))
+        self.assertTrue(os.path.exists(decision["promoted_ledger"]))
+
+        # the way back is now that ledger, and the originals it was copied from stay where the live delta reads them
+        self.assertTrue(doc["rollback"]["skipped"], doc["rollback"])
+        self.assertIn("adopted ledger", doc["rollback"]["reason"])
+        self.assertIn("%s-0000.bank128" % self.PREFIX, doc["sweep"]["protected"],
+                      "the sweep took a bank the running engine is still reading")
+        self.assertEqual(doc["same_process"]["restarts"], 0)
+        self.assertEqual(doc["final_health"]["health"], 200)
+
+    def test_an_adopt_that_raises_lands_the_engine_on_the_way_back(self):
+        """8b-6's own first live run, reproduced: the copy raises, and the server must not keep the temp ledger."""
+        real = oi.promote_cycle
+
+        def explode(*_args, **_kwargs):
+            raise NameError("name 'io' is not defined")
+
+        oi.promote_cycle = explode
+        try:
+            rc, doc, world, run_dir, _booted = run_live_cycle(extra=["--keep-on-pass"], write_banks=True)
+        finally:
+            oi.promote_cycle = real
+        self.assertEqual(rc, 1, "an adopt that raised cannot report a clean cycle")
+        self.assertFalse(doc["ok"], doc.get("problems"))
+        decision = doc["decision"]
+        self.assertEqual(decision["action"], "rollback", decision)
+        self.assertTrue(str(decision["promoted_raise"]).startswith("NameError: name 'io'"), decision["promoted_raise"])
+        self.assertIn("the adopt raised NameError: name 'io' is not defined", doc["problems"], doc["problems"])
+        self.assertFalse(doc["rollback"].get("skipped", False), "the engine was left wherever the copy died")
+        self.assertEqual(doc["rollback"]["ledger"], "(the boot's own fold source: the mother with nothing added)")
+        self.assertEqual(doc["rollback"]["gen"], 2)
+        self.assertEqual(doc["reload_gen_final"], 2)
+        self.assertEqual(world.state["reloads"][-1]["ledger"], "",
+                         "the last thing the engine was told has to be the way back, not the temp ledger")
+        self.assertFalse(os.path.isdir(os.path.join(run_dir, "adopted")),
+                         "a generation that was never written must not read like one a later rollback could load")
+
+    def test_a_broken_cycle_after_the_swap_lands_on_the_ledger_the_operator_named(self):
+        """Nothing below the apply is reachable on a broken run, so the landing lives in the crash path too."""
+        real = oi.promote_decision
+
+        def explode(*_args, **_kwargs):
+            raise RuntimeError("the shift table had no experience row")
+
+        oi.promote_decision = explode
+        try:
+            rc, doc, world, _run, _booted = run_live_cycle(write_banks=True,
+                                                           rollback_ledger=os.path.join("adopted", "gen_0007",
+                                                                                       "fold_source_adopted.txt"))
+        finally:
+            oi.promote_decision = real
+        self.assertEqual(rc, 1)
+        self.assertTrue(str(doc.get("aborted", "")).startswith("RuntimeError: the shift table"), doc.get("aborted"))
+        back = doc["rollback"]
+        self.assertTrue(back.get("fail_closed"), "the crash path handed the engine back nowhere: %s" % back)
+        self.assertEqual(back["ledger"], world.rollback_ledger,
+                         "an operator who named a way back and had it on the drive should not be sent to the mother")
+        self.assertEqual(world.state["reloads"][-1]["ledger"], world.rollback_ledger)
+        self.assertEqual(doc["reload_gen_final"], 2)
+        self.assertEqual(doc["final_health"]["health"], 200, "landing is a reload, never a restart")
 
 
 if __name__ == "__main__":
