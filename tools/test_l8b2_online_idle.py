@@ -552,10 +552,14 @@ class World:
         # `<prefix>-id` (l8b2_distill.py:664, :921 / l8_fork.py:394), so a fake that ignores --asset-prefix cannot
         # see four seats colliding on one name -- which is the Step 8b-4 bug this file exists to keep shut.
         prefix = argv[argv.index("--asset-prefix") + 1] if "--asset-prefix" in argv else "l8b2"
-        layer, expert = seat.split(":")
-        leaf = "%s-l%s-e%s-r1" % (prefix, layer, expert)
+        rank = int(argv[argv.index("--rank") + 1])
+        # a bundle hands the whole comma list to one fork: one bank, one basis, N rows (l8_fork.py:218-241)
+        seats = [one for one in str(seat).split(",") if one]
+        bundle = len(seats) > 1
+        layer, expert = seats[0].split(":")
+        leaf = "%s-l%s-e%s-r%d" % (prefix, layer, expert, rank)
         doc = self.state["solver_doc"] or {
-            "stage": "8b-2.distill", "ok": True, "rank": 1,
+            "stage": "8b-2.distill.bundle" if bundle else "8b-2.distill", "ok": True, "rank": rank,
             "guards": {"device": "cuda", "uuid": b2.GPU_UUID, "free_mib": 2051, "fraction": b2.MEM_FRACTION},
             "mother_ro": [], "tap": {"rows_before": 1110, "rows_target": 2090},
             "distilled": {"before_mse": 0.00097896, "after_mse": 0.00074322, "oracle_mse": 0.0007,
@@ -566,11 +570,19 @@ class World:
                              "restoration_rel_l2": 2.42e-08},
             "base": {"how": "l8_fork identity cut",
                      "bank": os.path.join(self.root, "base", "%s-id.bank128" % prefix)}}
+        if bundle:
+            doc["bundle"] = {"rank_requested": rank, "rank": rank, "rows": len(seats), "seats": seats}
+            doc["crystallized"]["per_row"] = [{"row_id": index, "restoration_rel_l2": 2.42e-08}
+                                              for index in range(len(seats))]
         with open(json_out, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, sort_keys=True)
         with open(ledger, "w", encoding="utf-8") as fh:
-            fh.write("layer=%s expert=%s row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s-0000.bank128 "
-                     "base=${ZB128_L8_OUT}/%s-id.bank128 digest=0123456789abcdef\n" % (layer, expert, prefix, prefix))
+            # per-seat mode writes one line; a bundle writes N rows over ONE delta bank and one base digest
+            for named in seats:
+                seat_layer, seat_expert = named.split(":")
+                fh.write("layer=%s expert=%s row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s-0000.bank128 "
+                         "base=${ZB128_L8_OUT}/%s-id.bank128 digest=0123456789abcdef\n"
+                         % (seat_layer, seat_expert, prefix, prefix))
         return ["l8b2: ok"], 0
 
     # -- the asks that read an answer move (tools/l8_teacher.py:250, and its record keys above)
@@ -664,44 +676,6 @@ class OneProcessStartToFinish(unittest.TestCase):
     def run_cycle(self, **kwargs):
         return run_live_cycle(**kwargs)
 
-
-def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
-                   extra=(), run_dir="", coding_items=None):
-    """One online cycle, end to end, with only the outside world faked.
-
-    A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
-    teacher and a held-out set -- and a second class that copy-pasted this would be a second bug waiting to happen."""
-    root = _tmp("l8b2o-live-")
-    coding, general, mother = _three_paths(root, coding_items)
-    run_dir = run_dir or os.path.join(root, "run")
-    world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
-                  seats=tuple(fired_seats or seats))
-    argv = ["--seat", ",".join(seats), "--allow-self-hint", "--rows", "256", "--coding-set", coding,
-            "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
-    argv += list(extra)
-    argv += ["--boot"] if boot else ["--engine-pid", str(os.getpid())]
-    booted = {}
-
-    def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
-        booted["fold_src"] = fold_src
-        booted["spec"] = spec
-        booted["run_json"] = run_json
-        booted["tap_dir"] = tap_dir
-        return FakeProc(os.getpid()), {"FNX_TAP_SPEC": spec, "FNX_PF_DELTA_FOLD": "1"}, ""
-
-    captured = []
-    stream = _Capture()
-    old_stdout = sys.stdout
-    try:
-        sys.stdout = stream
-        with seams(world.pairs(coding, general, mother, boot=fake_boot if boot else None)):
-            rc = oi.main(argv)
-    finally:
-        sys.stdout = old_stdout
-    captured.append(stream.text())
-    doc = json.loads(captured[-1])
-    return rc, doc, world, run_dir, booted
-
     def test_a_clean_cycle_names_every_piece_of_itself(self):
         rc, doc, world, run_dir, _booted = self.run_cycle()
         self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
@@ -793,7 +767,8 @@ def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:3
         def exploding_ask_grade(port, set_path, out_dir, tag, max_tokens, reasoning):
             raise ValueError("too many values to unpack (expected 2, got 12)")
 
-        def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
+        def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src="",
+                      fold_mib=0):
             calls.append(fold_src)
             return FakeProc(os.getpid()), {}, ""
 
@@ -819,6 +794,47 @@ def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:3
         self.assertEqual(doc["stage_stop"]["problems"], [])
         self.assertTrue(calls and calls[0], "even a crash should have booted with the fold door open")
 
+
+def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
+                   extra=(), run_dir="", coding_items=None, mother=""):
+    """One online cycle, end to end, with only the outside world faked.
+
+    A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
+    teacher and a held-out set -- and a second class that copy-pasted this would be a second bug waiting to happen."""
+    root = _tmp("l8b2o-live-")
+    coding, general, stub_mother = _three_paths(root, coding_items)
+    mother = mother or stub_mother        # a bundle is priced from the mother's header (l8_fork group_runs): a
+                                        # four-byte stub cannot answer it, so the bundle tests hand over the real one
+    run_dir = run_dir or os.path.join(root, "run")
+    world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
+                  seats=tuple(fired_seats or seats))
+    argv = ["--seat", ",".join(seats), "--allow-self-hint", "--rows", "256", "--coding-set", coding,
+            "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
+    argv += list(extra)
+    argv += ["--boot"] if boot else ["--engine-pid", str(os.getpid())]
+    booted = {}
+
+    def fake_boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src="",
+                  fold_mib=0):
+        booted["fold_src"] = fold_src
+        booted["fold_mib"] = int(fold_mib)
+        booted["spec"] = spec
+        booted["run_json"] = run_json
+        booted["tap_dir"] = tap_dir
+        return FakeProc(os.getpid()), {"FNX_TAP_SPEC": spec, "FNX_PF_DELTA_FOLD": "1"}, ""
+
+    captured = []
+    stream = _Capture()
+    old_stdout = sys.stdout
+    try:
+        sys.stdout = stream
+        with seams(world.pairs(coding, general, mother, boot=fake_boot if boot else None)):
+            rc = oi.main(argv)
+    finally:
+        sys.stdout = old_stdout
+    captured.append(stream.text())
+    doc = json.loads(captured[-1])
+    return rc, doc, world, run_dir, booted
 
 class DoorsAnswerWithTheirOwnWords(unittest.TestCase):
     """A refusal is the diagnosis: the status code and the engine's sentence both have to survive into the JSON."""
@@ -1189,6 +1205,184 @@ class _Capture:
 
     def text(self):
         return "".join(self._lines)
+
+
+class BundleAndCodeTokens(unittest.TestCase):
+    """Step 8b-5: N neighbours crystallized into ONE bank at rank > 1, and the answer's own tokens in the pair.
+
+    One seat, one bank, rank 1: a delta bank's basis is its own meta row, so `encode-delta` charges the difference
+    `count x row_bytes` and one row carries one rank term (bank_split.hpp:2475, bank128.hpp:1726-1731).  The capacity
+    the Phase A desk run needed is the shape `l8_fork.py --seats` already cuts -- neighbours of one layer inside one
+    run (l8_fork.py:218-241) fork one multi-row base bank, and rank <= min(N, DA_RANK_MAX=8) is legal on it.  The
+    other half of the step is the pair's content: the tokens that write the code, not only the tokens that read the
+    question (`--distill-code-tokens`)."""
+
+    # Layer 24 and not layer 8: a bundle needs a base the fork can cut, and blk.8's `ffn_down_exps` is `Q2_0`
+    # (64 values in a block where the tier slices in 32s -- l8_fork.py:418, expert_fill.hpp:156).  Two tests below
+    # hold what 8:370 now answers instead.
+    NEIGHBOURS = ("24:370", "24:371", "24:372", "24:373")
+    HELDOUT = os.path.join(HERE, "l8_bench_online_heldout.jsonl")
+
+    @staticmethod
+    def _mother():
+        mother = os.environ.get("STRATA_MOTHER_GGUF") or pilot.MOTHER_DEFAULT
+        if not os.path.exists(mother):
+            raise unittest.SkipTest("the mother shard is not mounted: %s" % mother)
+        return mother
+
+    def test_rank_four_over_four_seats_is_one_fork_and_one_ledger_of_four_rows(self):
+        rc, doc, world, run_dir, booted = run_live_cycle(
+            seats=self.NEIGHBOURS, boot=True, mother=self._mother(),
+            extra=["--rank", "4", "--use-reference-teacher", "--focus-failed"])
+        self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
+        self.assertEqual(len(world.state["solver_argv"]), 1,
+                         "a bundle forks once; four calls would be four rank-1 banks wearing a bundle's name")
+        argv = world.state["solver_argv"][0]
+        self.assertEqual(argv[argv.index("--seat") + 1], ",".join(self.NEIGHBOURS),
+                         "the list goes whole to the solver, which decides which seats have rows")
+        self.assertEqual(argv[argv.index("--rank") + 1], "4")
+        self.assertEqual(argv[argv.index("--asset-prefix") + 1], "l8b2b-24-370",
+                         "a bundle under the per-seat prefix would write over a single seat's bank")
+        self.assertEqual(argv[argv.index("--delta-ledger") + 1],
+                         os.path.join(run_dir, "graduates_bundle_24_370_x4.txt"))
+        self.assertIn("--tap-pairs", argv)
+        one = doc["distill"]["seats"][0]
+        self.assertTrue(one["bundle"], "the row has to say it was a bundle, not pretend to be a seat")
+        self.assertEqual(one["rank"], 4)
+        self.assertEqual(doc["distill"]["skipped_seats"], [])
+        self.assertEqual(doc["apply"]["problems"], [])
+        with io.open(doc["distill"]["ledger"], encoding="utf-8") as fh:
+            rows = [line for line in fh.read().splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(len(rows), 4, "the swap notes one row per seat, not %d" % len(rows))
+        banks = {line.split("bank=")[1].split()[0] for line in rows}
+        bases = {line.split("base=")[1].split()[0] for line in rows}
+        self.assertEqual(len(banks), 1, "N rows share ONE delta bank, which is what makes the rank legal: %s" % banks)
+        self.assertEqual(len(bases), 1, "one forked base bank sits under all N rows: %s" % bases)
+        self.assertNotEqual(banks.pop(), bases.pop(), "the delta and the base it adds itself onto are different banks")
+        self.assertEqual(booted["fold_mib"], 256,
+                         "rank 4 needs FNX_PF_DELTA_FOLD_MIB opened: the default 128 splits into 64 MiB of basis, "
+                         "three rank terms at 2560 channels (delta_fold.hpp:103-110)")
+
+    def test_a_rank_1_pair_of_seats_still_distills_one_seat_at_a_time(self):
+        """Backwards compatibility: bundling is an ask, not a default."""
+        rc, doc, world, _run, booted = run_live_cycle(seats=("8:370", "8:371"), boot=True)
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertFalse(doc["bundle"]["asked"], "rank 1 over two seats is two rank-1 banks, as it always was")
+        self.assertEqual(len(world.state["solver_argv"]), 2)
+        for argv in world.state["solver_argv"]:
+            self.assertNotIn(",", argv[argv.index("--seat") + 1])
+            self.assertTrue(argv[argv.index("--asset-prefix") + 1].startswith("l8b2-8-"),
+                            "a single seat keeps its own leaf")
+        self.assertEqual(booted["fold_mib"], 0, "no bundle, no knob: the stage keeps delta_fold.hpp's own split")
+
+    def _dry(self, seats, rank, extra=()):
+        mother = self._mother()
+        done = run_cli("--dry-run", "--out-dir", os.path.join(_tmp("l8b2o-bdry-"), "x"), "--seat",
+                       ",".join(seats), "--rank", str(rank), "--mother-gguf", mother, *extra)
+        return done, json.loads(done.stdout)
+
+    def test_a_neighbour_bundle_and_code_tokens_price_themselves_on_the_mother_header(self):
+        done, doc = self._dry(self.NEIGHBOURS, 4, extra=["--distill-code-tokens", "--use-reference-teacher",
+                                                          "--focus-failed", "--eval-set", self.HELDOUT])
+        self.assertEqual(done.returncode, 0, done.stdout[-600:])
+        self.assertTrue(doc["ok"], doc.get("dry_run_problems"))
+        self.assertEqual(doc["rank"], 4)
+        self.assertTrue(doc["distill_code_tokens"], "the plan has to say the pair carries the answer's tokens")
+        self.assertEqual(doc["code_tokens_max_new"], 1, "the pair is a prefill: nothing is generated")
+        self.assertEqual(doc["bundle"]["can"], True, doc["bundle"].get("why"))
+        self.assertEqual(doc["bundle"]["runs"], 1, "one run of neighbouring experts is one bank")
+        self.assertEqual(len(doc["bundle"]["rows"]), 4)
+        self.assertEqual([doc["bundle"]["rows"][i + 1] - doc["bundle"]["rows"][i] for i in range(3)], [1, 1, 1],
+                         "the fork's rows are consecutive experts of one layer (l8_fork.py:218-241)")
+        self.assertEqual(doc["bundle"]["fold_mib"], 256)
+        self.assertEqual(doc["bundle"]["prefix"], "l8b2b-24-370")
+        self.assertTrue(doc["bundle"]["ledger"].endswith("graduates_bundle_24_370_x4.txt"))
+        joined = "\n".join(doc["cycle"])
+        self.assertIn("bundle: one solver call", joined, "the plan says four seats, one fork")
+        self.assertIn("code_token_items", joined, "the plan says which pass carries the code tokens")
+
+    def test_a_q2_0_bundle_is_refused_by_the_header_before_a_single_question_is_asked(self):
+        """`8:370..373` is one legal run of neighbours at a legal rank, and the plan still says no.
+
+        The Phase A desk run found this at minute five: the four seats fitted on the 5070 (-64% MSE each) and only
+        then did the fork refuse to cut their identity base."""
+        done, doc = self._dry(("8:370", "8:371", "8:372", "8:373"), 4)
+        self.assertEqual(done.returncode, 1, "a layer that cannot be crystallized must not exit 0")
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["bundle"]["can"], False)
+        joined = "\n".join(list(doc.get("dry_run_problems") or []) + [str(doc["bundle"].get("why"))])
+        self.assertIn("Q2_0", joined, "the type is the fact the plan has to say")
+        self.assertIn("64 values in one block, not 32", joined)
+        self.assertIn("expert_fill.hpp:156", joined)
+        self.assertIn("l8_fork.py:418", joined)
+        self.assertIn("24:370,24:371,24:372,24:373", joined, "and the shape that would have worked")
+
+    def test_rank_one_names_the_layer_it_would_have_lost(self):
+        """A scattered rank-1 table skips the bundle question entirely -- and the base is still a fork's cut.
+
+        The plan therefore answers the block rule for every seat it names, whatever the rank.  Layer 8 is the seat the
+        desk run lost at 8:370; a plan that carried it silently would ask 12 questions first."""
+        done, doc = self._dry(("8:370",), 1)
+        self.assertEqual(done.returncode, 1, done.stdout[-600:])
+        self.assertFalse(doc["ok"], "naming an uncutable layer is a problem, not a note")
+        self.assertFalse(doc["bundle"]["asked"], "one seat at rank 1 is still no bundle")
+        self.assertEqual([one["layer"] for one in doc["seats_cut"]["layers"] if not one["cut_ok"]], [8])
+        joined = "\n".join(doc.get("dry_run_problems") or [])
+        self.assertIn("layer 8 cannot be crystallized", joined)
+        self.assertIn("Q2_0", joined)
+        good = self._dry(("24:370", "40:449"), 1)[1]
+        self.assertTrue(good["ok"], good.get("dry_run_problems"))
+        self.assertEqual([one["layer"] for one in good["seats_cut"]["layers"] if not one["cut_ok"]], [])
+
+    def test_seats_from_two_layers_refuse_the_bundle_before_a_single_question_is_asked(self):
+        done, doc = self._dry(("24:370", "40:449"), 4)
+        self.assertEqual(done.returncode, 1, "a bundle that cannot exist must not exit 0")
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["bundle"]["can"], False)
+        joined = "\n".join(list(doc.get("dry_run_problems") or []) + [str(doc["bundle"].get("why"))])
+        self.assertIn("l8_fork.py:218-241", joined, "the refusal has to name the layout rule it hit")
+        self.assertIn("24:370,24:371,24:372,24:373", joined, "and the shape that would have worked")
+
+    def test_code_token_items_paste_the_answer_behind_the_question_and_pin_one_token(self):
+        root = _tmp("l8b2o-ct-")
+        coding = os.path.join(root, "coding.jsonl")
+        with io.open(coding, "w", encoding="utf-8") as fh:
+            for one in ({"id": "a", "prompt": "reverse a list", "reference": "def rev(xs):\n    return xs[::-1]\n"},
+                        {"id": "b", "prompt": "sum a range",
+                         "reference": "def total(n):\n    return n * (n + 1) // 2\n"}):
+                fh.write(json.dumps(one, ensure_ascii=False, sort_keys=True) + "\n")
+        answers = {"b": "def total(n):\n    return n * (n + 1) // 2\n"}
+        pair_dir = os.path.join(root, "pairs")
+        os.makedirs(pair_dir, exist_ok=True)   # main() creates it first (l8b2_online_idle.py:1055-1056), and so do we
+        path, count = oi.code_token_items(coding, ["b"], answers, os.path.join(pair_dir, "b.plain.jsonl"))
+        rows = pilot.read_jsonl(path)
+        self.assertEqual((count, len(rows)), (1, 1), "only the question being paired is written")
+        self.assertEqual(rows[0]["id"], "b")
+        self.assertEqual(rows[0]["max_tokens"], 1, "the endpoint prefills the code and answers one token")
+        self.assertTrue(str(rows[0]["prompt"]).startswith("sum a range"), "the question still comes first")
+        self.assertIn("Reference solution (write exactly this yourself):", rows[0]["prompt"])
+        self.assertTrue(str(rows[0]["prompt"]).endswith("    return n * (n + 1) // 2\n"),
+                        "the code sits at the END, so both sides of the pair share that suffix")
+        self.assertNotIn("reverse", json.dumps(rows), "a question nobody failed is not carried along")
+
+    def test_a_code_token_pair_carries_the_same_code_on_both_sides_and_says_it_generated_nothing(self):
+        rc, doc, world, run_dir, _ = run_live_cycle(extra=["--use-reference-teacher", "--focus-failed",
+                                                           "--distill-code-tokens"])
+        self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
+        self.assertEqual(doc["pairs"]["mode"], "per_item_suffix")
+        self.assertTrue(doc["pairs"]["code_tokens"], "the reader has to know the pair carried the answer too")
+        plain = pilot.read_jsonl(os.path.join(run_dir, "pairs", "b.plain.jsonl"))
+        hinted = pilot.read_jsonl(os.path.join(run_dir, "pairs", "b.hinted.jsonl"))
+        self.assertEqual([str(one["id"]) for one in (plain + hinted)], ["b", "b"])
+        self.assertEqual(plain[0]["max_tokens"], 1)
+        self.assertNotIn("Study the reference", plain[0]["prompt"],
+                         "the plain window's code is teacher-forced, not hinted")
+        self.assertIn("Study the reference", hinted[0]["prompt"])
+        self.assertTrue(str(hinted[0]["prompt"]).endswith(str(plain[0]["prompt"])),
+                        "the hint rides in FRONT, so question and code stay one shared suffix")
+        self.assertIn("says nothing about the answer", str(doc["pass_hinted"].get("note", "")),
+                      "a one-token prefill cannot be scored: the cycle has to say so")
+        self.assertIn("--tap-pairs", world.state["solver_argv"][0])
 
 
 if __name__ == "__main__":

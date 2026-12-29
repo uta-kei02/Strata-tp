@@ -415,9 +415,16 @@ def build_plan(report, out_dir, staging_path, data_start, runs, args, model_id, 
                              % layer)
         dn_bs, dn_tb = ld._TYPES[str(down["type_name"]).upper()]
         gate_p, down_p = gate["plain"], down["plain"]
-        if int(gate_p["ne1"]) % 32 or int(dn_bs) != 32:
+        if int(gate_p["ne1"]) % 32:
             raise SystemExit("layer %d's FF width %d is not whole 32-value blocks, and the tier refuses such a "
                              "slice (expert_fill.hpp:156)" % (layer, int(gate_p["ne1"])))
+        if int(dn_bs) != 32:
+            # Two different facts, and only one of them is a width.  Nine of the 48 layers answer ggml type 42
+            # (`Q2_0`, QK2_0 = 64) for `ffn_down_exps`: the FF width is a fine 640, and the slice is still impossible,
+            # because the tier walks `down` in 32-value blocks (expert_fill.hpp:156).
+            raise SystemExit("layer %d's ffn_down_exps is %s -- %d values in one block, not 32 -- and the tier slices "
+                             "an expert in whole 32-value blocks (expert_fill.hpp:156), so no identity row can be cut "
+                             "for it" % (layer, str(down["type_name"]).upper(), int(dn_bs)))
         planned = (2 * int(gate_p["ne1"]) * int(gate_p["row_bytes"])
                    + int(down_p["ne1"]) * (int(gate_p["ne1"]) // 32 * int(dn_tb)))
         for offset in range(len(run["experts"])):

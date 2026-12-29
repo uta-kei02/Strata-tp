@@ -25,6 +25,15 @@ The contract it has to fit, all of it read out of the sources rather than assume
 Three guards run before a byte of VRAM is asked for, and a fourth stops the drive from filling up: the 5070 alone by
 UUID, 1536 MiB free or nothing, 6 % of the card as the allocator's ceiling, and one seat at a time.
 
+Bundle N neighbours and the bank can carry rank N, up to `min(N, 8)` -- the fold's own ceiling
+(`DA_RANK_MAX`, delta_apply.hpp:44): `--seat 24:370,24:371,24:372,24:373 --rank 4` forks the four rows into one
+identity bank, distills each seat inside the same 768 MiB frame, and writes one difference of N rows plus one fold
+ledger of N lines.  The tier pays the same either way (four rank-1 banks and one rank-4 bank each hold 75 MiB of
+basis at this width), so a bundle is N differences sharing one basis -- exact at rank = N, a compression below it,
+and every row's restoration error is measured back out of the bank.  The stage boots with
+`FNX_PF_DELTA_FOLD_MIB=256` for rank 4: the default 128 splits into 64 + 64 and one rank term costs 18.75 MiB
+(delta_fold.hpp:103-110).
+
 Run on this box (the numbers it prints are the point, and `--dry-run` answers the whole plan first):
 
     cd /run/media/utamaru/SSD-PUTU3C/codex_debug
@@ -87,6 +96,140 @@ def parse_seat(text):
     if not m:
         raise SystemExit("--seat has to be <layer>:<expert> with plain numbers, and this one is %r" % (text,))
     return int(m.group(1)), int(m.group(2))
+
+
+def parse_seat_list(text):
+    """`24:370` -> [(24, 370)], and `24:370,24:371` -> both, in the order asked.
+
+    One seat stays one seat: a run that names a single seat answers exactly what it answered before Step 8b-5, and
+    this function exists so the multi-seat branch can be taken *before* anything reads a byte.  A repeated seat is
+    dropped rather than fitted twice -- two identical rows in one bank would ask the encoder for a rank the run
+    never meant to buy."""
+    out = []
+    for one in str(text or "").split(","):
+        one = one.strip()
+        if not one:
+            continue
+        pair = parse_seat(one)
+        if pair not in out:
+            out.append(pair)
+    if not out:
+        raise SystemExit("--seat %r names no seat at all: give <layer>:<expert>, or a comma list of them" % (text,))
+    return out
+
+
+def mother_geometry(mother_gguf):
+    """The mother's own shape from one shard's header: no expert bytes, so a seat table can be refused before a
+    card is asked for anything.
+
+    The three numbers the wide channel space is built from are the same three `read_seat` reads (`resolve_mother_
+    shards` + `l7_hints.parse_shard`, whose docstring at tools/l7_hints.py:164 promises "Payload bytes read: 0"),
+    and the row numbers the fork and the fold both count on come from `l8_contract.row_of`."""
+    paths = lf.resolve_mother_shards(mother_gguf)
+    kv = (lh.parse_shard(paths[0]) or {}).get("kvs") or {}
+    arch = str(kv.get("general.architecture") or "")
+    n_model = int(kv.get("%s.embedding_length" % arch) or 0)
+    ff = int(kv.get("%s.expert_feed_forward_length" % arch) or 0)
+    nexp = int(kv.get("%s.expert_count" % arch) or 0)
+    if not (arch and n_model and ff and nexp):
+        raise SystemExit("%s: no architecture / embedding_length / expert_feed_forward_length / expert_count in its "
+                         "own KV, so neither the wide channel space nor a seat's row number can be named"
+                         % os.path.basename(paths[0]))
+    return {"shards": paths, "arch": arch, "n_model": n_model, "ff": ff, "experts": nexp,
+            "chans": 2 * ff * n_model + n_model * ff}
+
+
+#: The three FFN expert matrices of one layer, spelled the way the mother's own tensor-info array spells them
+#: (`blk.<L>.ffn_gate_exps.weight` -- l8_fork.py:243 `tensor_name`).  The names carry the `ffn_` prefix, so a table
+#: without it finds no matrix at all and every layer looks uncutable.
+FFN_WHICH = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
+
+
+def expert_matrix_types(mother_gguf, layer):
+    """One layer's three FFN expert matrices as the mother's own header names them, block sizes included.
+
+    Header only -- `l7_hints.parse_shard` promises "Payload bytes read: 0" (l7_hints.py:164) -- so a seat table can be
+    refused before a card, a fork or 90 seconds of fitting is asked for anything.  It answers the rule
+    `tools/l8_fork.py:418` enforces when it cuts the identity base: the tier slices one expert in whole 32-value
+    blocks (`expert_fill.hpp:156`), which needs `ffn_gate_exps`'s width to be whole 32s *and* `ffn_down_exps`'s
+    block to be 32 values -- a 64-value block cannot be halved into a 32-value slice.
+
+    Census of this mother, both shards, 48 layers x 3 = 144 expert matrices (2026-12-29, header only):
+    `gate`/`up` are one shape per layer and answer `IQ3_XXS` 17 / `IQ2_S` 20 / `IQ3_S` 10 / `IQ4_XS` 1 layers;
+    `down` answers `IQ4_NL` 39 (32 values in an 18-byte block) and ggml type 42 `Q2_0` 9 -- blocks 1, 8, 10, 12, 13,
+    20, 21, 30 and 36.  `Q2_0` is `QK2_0 = 64` (engine/third_party/strata-ggml/ggml/src/ggml-common.h:187-192), so
+    those nine layers are exactly the ones the fork will not cut.  Four neighbours inside one of them still fit on a
+    card (2026-12-29: `8:370..373` took -62.58% .. -66.45% MSE at rank 4) and then die at the fork 90 seconds later,
+    which is why the answer has to come before the fit.
+
+    Note the block sizes come from `l7_distill._TYPES` (the table the tool decodes with, l7_distill.py:77-87), not
+    from `l7_hints.TYPES`: that table's block/size columns are not checked against ggml.h -- its own test
+    (test_l7_hints.py:147) compares only the id -> name mapping -- and its id 42 row says `128, 36`, which disagrees
+    with `QK2_0 = 64` / `sizeof(block_q2_0) == 18`.
+    """
+    paths = lf.resolve_mother_shards(mother_gguf)
+    found = {}
+    for path in paths:
+        for tensor in (lh.parse_shard(path) or {}).get("tensors") or []:
+            parts = str(tensor.get("name") or "").split(".")
+            if (len(parts) == 4 and parts[0] == "blk" and parts[1] == str(int(layer))
+                    and parts[2] in FFN_WHICH):
+                if parts[2] not in found:
+                    found[parts[2]] = {"type_id": int(tensor.get("type_id", -1)),
+                                       "dims": list(tensor.get("dims") or [])}
+        if len(found) == len(FFN_WHICH):
+            break
+    out = {"layer": int(layer), "ff_width": 0, "types": {}, "cut_ok": False, "why": ""}
+    for which in FFN_WHICH:
+        if which not in found:
+            out["why"] = ("%s.weight is in none of %s's tensor-info arrays, so neither the seat's row nor its slice "
+                          "can be named" % (which, [os.path.basename(one) for one in paths]))
+            return out
+        type_id, dims = int(found[which]["type_id"]), found[which]["dims"]
+        type_name = str(lh.TYPES.get(type_id, ("ggml type %d?" % type_id))[0])
+        out["types"][which] = {"type": type_name, "type_id": type_id, "dims": dims,
+                               "values_per_block": (ld._TYPES.get(type_name.upper()) or (None,))[0]}
+    gate, down = out["types"]["ffn_gate_exps"], out["types"]["ffn_down_exps"]
+    out["ff_width"] = int(list(gate["dims"])[1]) if len(list(gate["dims"])) > 1 else 0
+    down_name = "blk.%d.ffn_down_exps" % int(layer)
+    if int(down["values_per_block"] or 0) != 32:
+        out["why"] = ("%s.weight is %s -- %s values in one block, not 32 -- and the tier slices an expert in whole "
+                      "32-value blocks (expert_fill.hpp:156), so l8_fork.py:418 cannot cut an identity base for layer "
+                      "%d and no difference can be crystallized onto it.  Bundle neighbours of a layer whose "
+                      "ffn_down_exps is IQ4_NL (32 values), for example 24:370,24:371,24:372,24:373"
+                      % (down_name, down["type"], down["values_per_block"], int(layer)))
+    elif out["ff_width"] % 32:
+        out["why"] = ("layer %d's FF width %d is not whole 32-value blocks, and the tier refuses such a slice "
+                      "(expert_fill.hpp:156, l8_fork.py:418)" % (int(layer), out["ff_width"]))
+    else:
+        out["cut_ok"] = True
+    return out
+
+
+def bundle_cut_rules(mother_gguf, seats):
+    """Every layer a seat table touches, answered by `expert_matrix_types` before anything expensive runs.
+
+    A bundle lives inside one layer (l8_fork.py:218-241), so in practice this is one entry; asking for every layer
+    keeps a scattered table honest and costs one header parse per layer.
+    """
+    rules = []
+    for layer in sorted({int(one[0]) for one in seats}):
+        rules.append(expert_matrix_types(mother_gguf, layer))
+    return {"layers": rules, "ok": all(bool(one["cut_ok"]) for one in rules),
+            "why": " / ".join(one["why"] for one in rules if one["why"])}
+
+
+def cut_rules_or_none(mother_gguf, seats):
+    """The same answer, and `None` when the mother will not answer it.
+
+    A seat table asked against a path that is not a mother (`--mother-gguf /nope` in a test, an unmounted drive on a
+    laptop) has no layer types to read, and that is not a verdict about the seat: the caller walks on and the fork
+    that reads real bytes gives the verdict instead.  Only an answer -- not a read failure -- may refuse a run.
+    """
+    try:
+        return bundle_cut_rules(mother_gguf, seats)
+    except (OSError, IOError, ValueError, KeyError, struct.error):
+        return None
 
 
 def nv_query(uuid, key):
@@ -162,6 +305,52 @@ class VramSampler(threading.Thread):
         self._stop.set()
 
 
+# Q1_0 / Q2_0 are Strata's own ggml types 41 / 42 (engine/include/strata/quant/types.hpp:15-16, and
+# engine/src/split/src/gguf.hpp:26 spells Q2_0 "Strata's 64-value 2-bit blocks, not in llama.cpp"), and the
+# `gguf` python package on this box predates them: GGMLQuantizationType carries no Q2_0, so getattr(T, "Q2_0")
+# died with AttributeError on the desk run of 2026-12-29 (`--seat 24:370,40:449,8:370,44:402` lost 8:370, whose
+# ffn_down_exps.weight the mother stores in Q2_0 -- 9 of the 144 expert tensors: blk.1/8/10/12/13/20/21/30/36).
+# The walk is dequantize_row_q1_0 / dequantize_row_q2_0 from the ggml the engine links, copied line by line
+# (ggml-common.h:181-192 for the blocks, ggml-quants.c:419-464 for the loops):
+#
+#   Q1_0: 128 values / 18-byte block {ggml_half d; uint8_t qs[16]}; y = (qs[j/8] >> (j%8)) & 1 ? d : -d
+#   Q2_0:  64 values / 18-byte block {ggml_half d; uint8_t qs[16]}; y = (((qs[j/4] >> ((j%4)*2)) & 3) - 1) * d
+#
+# It runs in 4096-block chunks on purpose.  The desk of 2026-12-29 watched one whole 25,600-block row through a
+# single broadcast temporary stall for minutes under the live engine's memory pressure (/proc/vmstat compact_stall
+# 107,899, pswpout 191M pages -- logs/tmp/s8b10_q2bit*.py), where the chunked walk answers in 0.15 s.  The chunk
+# size changes no bit: the same block walk, just over 4096 blocks at a time.
+SUB2_BLOCK_BYTES = 18
+
+
+def sub2_flat(np, raw, type_name, chunk=4096):
+    """Q1_0 / Q2_0 bytes -> float32, the vendored ggml walk, chunked so no wide temporary is ever asked for."""
+    name = str(type_name).upper()
+    qk = 64 if name == "Q2_0" else 128
+    pairs = 4 if name == "Q2_0" else 8
+    if len(raw) % SUB2_BLOCK_BYTES:
+        raise SystemExit("a %s row is a whole number of %d-byte blocks and this one is %d bytes"
+                         % (name, SUB2_BLOCK_BYTES, len(raw)))
+    nb = len(raw) // SUB2_BLOCK_BYTES
+    b = np.frombuffer(raw, np.uint8, count=nb * SUB2_BLOCK_BYTES).reshape(nb, SUB2_BLOCK_BYTES)
+    out = np.empty(nb * qk, dtype=np.float32)
+    shifts = (np.arange(pairs, dtype=np.uint32) * (2 if name == "Q2_0" else 1))[None, None, :]
+    lo = 0
+    while lo < nb:
+        hi = min(lo + int(chunk), nb)
+        blk = b[lo:hi]
+        d = blk[:, 0:2].copy().view(np.float16).astype(np.float32).reshape(-1)
+        qs = blk[:, 2:SUB2_BLOCK_BYTES].astype(np.uint32)
+        codes = (qs[:, :, None] >> shifts) & (3 if name == "Q2_0" else 1)
+        if name == "Q2_0":
+            vals = (codes.astype(np.int32) - 1).astype(np.float32).reshape(hi - lo, qk)
+        else:
+            vals = np.where(codes == 1, 1.0, -1.0).astype(np.float32).reshape(hi - lo, qk)
+        out[lo * qk:hi * qk] = (vals * d[:, None]).reshape(-1)
+        lo = hi
+    return out
+
+
 def dequant_flat(raw, type_name):
     """One expert block's bytes -> float32 values, in ggml's own element order."""
     import numpy as np
@@ -175,7 +364,15 @@ def dequant_flat(raw, type_name):
     if name == "BF16":
         u = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16
         return u.view(np.float32).astype(np.float32)
-    return np.asarray(quants.dequantize(np.frombuffer(raw, dtype=np.uint8), getattr(T, name)),
+    if name in ("Q1_0", "Q2_0"):
+        return sub2_flat(np, raw, name)
+    try:
+        quant_type = getattr(T, name)
+    except AttributeError:
+        raise SystemExit("%s is no F32/F16/BF16, no Q1_0/Q2_0, and this python's gguf has no GGMLQuantizationType "
+                         "by that name: guessing a byte layout for a quantized expert is how a bank full of noise "
+                         "gets crystallized, so the run stops here" % (name or "(empty)"))
+    return np.asarray(quants.dequantize(np.frombuffer(raw, dtype=np.uint8), quant_type),
                       dtype=np.float32).reshape(-1)
 
 
@@ -807,7 +1004,8 @@ def refuse_mother_write(path, mother_leaves, what):
 def write_safetensors(path, tensor_name, arr):
     """One F32 tensor, written so `payload_off` names its first byte: the diff a delta is cut from is plain f32."""
     import numpy as np
-    flat = np.ascontiguousarray(np.asarray(arr, dtype=np.float32).reshape(1, -1))
+    given = np.asarray(arr, dtype=np.float32)
+    flat = np.ascontiguousarray(given.reshape(1, -1) if given.ndim == 1 else given)
     header = {tensor_name: {"dtype": "F32", "shape": [int(flat.shape[0]), int(flat.shape[1])],
                             "data_offsets": [0, int(flat.nbytes)]}}
     blob = json.dumps(header, separators=(",", ":")).encode("utf-8")
@@ -873,11 +1071,17 @@ def read_delta_bank(idx_path, bank_path, rank, chans):
     if not payload or not meta:
         raise SystemExit("%s names %d payload row(s) and %d meta row(s): a delta bank is one and the other"
                          % (idx_path, len(payload), len(meta)))
-    coef = np.frombuffer(payload[0][1][:rank * 4], dtype="<f4").astype(np.float32)
     basis = np.frombuffer(meta[0][1][:rank * chans * 4], dtype="<f4").astype(np.float32).reshape(rank, chans)
-    restored = (coef[:, None] * basis).sum(axis=0)
-    return {"row_id": int(payload[0][0]), "meta_row_id": int(meta[0][0]), "coef": coef, "basis": basis,
-            "restored": restored, "crc_problems": crc_problems, "rows": len(rows)}
+    per_row = []
+    for rid, buf in payload:
+        coef = np.frombuffer(buf[:rank * 4], dtype="<f4").astype(np.float32)
+        per_row.append({"row_id": int(rid), "coef": coef, "restored": (coef[:, None] * basis).sum(axis=0)})
+    # `row_id` / `coef` / `restored` keep naming the first payload row, which is what every single-seat caller and
+    # every test written before Step 8b-5 reads.  `per_row` is what a bank of several seats has to answer with: the
+    # basis is one shared meta row, and a seat that reads the first row's coefficients folds somebody else's expert.
+    return {"row_id": per_row[0]["row_id"], "meta_row_id": int(meta[0][0]), "coef": per_row[0]["coef"],
+            "basis": basis, "restored": per_row[0]["restored"], "per_row": per_row,
+            "crc_problems": crc_problems, "rows": len(rows)}
 
 
 def fold_ledger_line(layer, expert, row, bank_ref, base_ref, digest):
@@ -901,9 +1105,404 @@ def fold_ledger_line(layer, expert, row, bank_ref, base_ref, digest):
             % (int(layer), int(expert), int(row), bank_ref, base_ref, digest))
 
 
+def bundle_main(args, seats):
+    """Several neighbouring seats of one layer, distilled in one pass and crystallized into ONE base bank.
+
+    A rank above 1 can only be crystallized this way.  The low-rank basis of a delta bank *is* that bank's meta row,
+    and `bank_split encode-delta` bounds a bank by `source.payload_bytes = count x the diff's row_bytes`
+    (bank_split.hpp:2475) while the meta row has to sit inside that range (bank128.hpp:1726-1731, the refusal
+    "row 1000000000 reaches outside the source's payload range").  A one-seat bank therefore carries rank 1 and a bank
+    of N seat rows carries up to rank N -- and the only thing that cuts N rows into one bank is
+    `tools/l8_fork.py --seats`, which lays out one bank per *maximal run of neighbouring experts inside one layer*
+    (l8_fork.py:218-241).  Scattered seats split into several banks and buy no rank at all, which is why the seat
+    table is refused here, before the card, rather than left for a reader of the JSON to notice afterwards.
+
+    What a bundle costs the tier is the same either way and worth saying out loud: one rank term is
+    `chans x 4` = 18.75 MiB of basis at this model (delta_fold.hpp:103-110), so four seats as four rank-1 banks and
+    four seats as one rank-4 bank each hold 75 MiB of basis.  A bundle is not more capacity per seat; it is N seats'
+    differences sharing one basis -- exact at rank = N, a compression below it.  So every row's restoration error is
+    measured back out of the bank bytes below instead of being assumed.
+
+    The tier budget has to be opened for it: `FNX_PF_DELTA_FOLD_MIB` is split in two by l2_pf.cu's fold_setup, and
+    the default 128 leaves 64 MiB for basis -- three rank terms, not four.  A rank-4 bundle boots with 256.
+    """
+    import numpy as np
+    geom = mother_geometry(args.mother_gguf)
+    nexp, chans = int(geom["experts"]), int(geom["chans"])
+    asked = ["%d:%d" % (layer, expert) for (layer, expert) in seats]
+    ids = [kc.row_of(layer, expert, nexp) for (layer, expert) in seats]
+    runs = lf.group_runs([{"layer": layer, "expert": expert} for (layer, expert) in seats], nexp)
+    if len(runs) != 1 or len(runs[0]["experts"]) != len(seats):
+        raise SystemExit("%s cannot be bundled: one bank is one run of neighbouring experts inside one layer "
+                         "(l8_fork.py:218-241), and this seat table lays out as %d run(s) over rows %s.  Separate "
+                         "banks each carry their own rank ceiling, so four scattered seats are still four rank-1 "
+                         "deltas.  Distill these one at a time at --rank 1, or name a consecutive run inside one "
+                         "layer (for example 24:370,24:371,24:372,24:373)" % (args.seat, len(runs), ids))
+
+    rank, asked_rank = int(args.rank), int(args.rank)
+    seat_cap = min(len(seats), RANK_MAX_FOLD)
+    if rank > seat_cap:
+        raise SystemExit("rank %d over %d seat row(s) is above what one bank can carry: the basis is the bank's meta "
+                         "row and encode-delta bounds it by count x row_bytes (bank_split.hpp:2475 and "
+                         "bank128.hpp:1726-1731), so N seats hold rank <= N; the fold's own ceiling is %d "
+                         "(DA_RANK_MAX, delta_apply.hpp:44 / delta_fold.hpp:576-577).  Ask --rank <= %d, or name "
+                         "%d neighbouring seats of one layer" % (rank, len(seats), RANK_MAX_FOLD, seat_cap, rank))
+    if not args.make_base and not (args.base_bank and args.base_idx):
+        raise SystemExit("a delta has to add itself onto whole rows: give --make-base, or --base-bank and --base-idx")
+
+    # The third question the fork will ask, answered here because the fit cannot see it.  A bundle's base is cut by
+    # `l8_fork.py`, which needs `ffn_down_exps` to come in 32-value blocks -- nine of this mother's 48 layers carry
+    # `Q2_0` (64) and are uncutable at any rank, and a rank-4 bundle of four of them spends 90 seconds on the card
+    # first (measured 2026-12-29: 8:370..373 fitted -62.58% .. -66.45% and then died at l8_fork.py:418).
+    rules = bundle_cut_rules(args.mother_gguf, seats)
+    if not rules["ok"]:
+        raise SystemExit("%s cannot be crystallized at all: %s" % (args.seat, rules["why"]))
+
+    report = {"stage": "8b-2.distill.bundle", "ok": True,
+              "seats": [{"layer": seats[pos][0], "expert": seats[pos][1], "row": ids[pos]}
+                        for pos in range(len(seats))],
+              "bundle": {"how": "one l8_fork run, one base bank, one %d-row diff" % len(seats),
+                         "run": runs[0], "rank_requested": asked_rank, "rank": rank,
+                         "rank_cap_bundle": seat_cap, "rank_cap_fold": RANK_MAX_FOLD,
+                         "fold_tier_note": "rank %d costs %d MiB of basis; FNX_PF_DELTA_FOLD_MIB has to be 256 for "
+                                           "rank 4 (delta_fold.hpp:103-110)"
+                                           % (rank, (chans * 4 * rank) // 2 ** 20)},
+              "guards": gpu_guards(args.device),
+              "mother": {"shards": [os.path.basename(p) for p in geom["shards"]], "arch": geom["arch"],
+                         "n_model": geom["n_model"], "ff": geom["ff"], "experts": nexp, "chans": chans},
+              "rank": rank, "rank_cap_fold": RANK_MAX_FOLD, "rows": args.rows, "seed": args.seed,
+              "alpha_zero_only": bool(args.alpha_zero_only), "mother_ro": {}, "dequant_pinned": {},
+              "skipped_seats": [], "distilled": None, "crystallized": None, "written": [],
+              "commands": [], "tap": {}, "fork_block_rule": rules}
+
+    mother_leaves = set(os.path.abspath(p) for p in geom["shards"])
+
+    def write_small(path, doc, what):
+        refuse_mother_write(path, mother_leaves, what)
+        return kc.dump_json(path, doc)
+
+    before_mother = kc.snapshot_paths(geom["shards"])
+    if args.dry_run:
+        report["dry_run"] = True
+        report["would"] = {"seats": asked, "rows_of_one_bank": len(seats), "rank": rank,
+                           "fit_rounds": args.fit_rounds, "grid_points": args.grid_points,
+                           "refresh_rounds": args.refresh_rounds, "out_dir": args.out_dir,
+                           "bank_split": args.bank_split, "diff_rows": [len(seats), chans],
+                           "basis_bytes_per_rank_term": chans * 4,
+                           "boot_env_note": "the stage has to boot with FNX_PF_DELTA_FOLD_MIB=256 for rank 4"}
+        report["commands"] = [["python3", os.path.join(TOOLS_DIR, "l8_fork.py"), "--seats", "<%d seats>" % len(seats),
+                               "--mother-gguf", args.mother_gguf, "--out-dir", args.out_dir],
+                              ["%s" % args.bank_split, "encode-delta", "<delta plan.json>"]]
+        report["mother_ro"] = kc.verify_unchanged(before_mother, kc.snapshot_paths(geom["shards"]))
+        report["would"]["mother_ro_problems"] = report["mother_ro"]
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True, default=str))
+        return 0
+
+    tmp = os.path.join(args.out_dir, "work")
+    os.makedirs(tmp, exist_ok=True)
+    os.makedirs(args.out_dir, exist_ok=True)
+    os.environ["L8B2_OUT"] = args.out_dir
+    os.environ.setdefault("ZB128_HDD", args.out_dir)
+    if args.hdd_knob == "${ZB128_HDD}":
+        args.hdd_knob = ld.require_knob(args.hdd_knob, os.environ["ZB128_HDD"], "the plan's HDD tier (--hdd-knob)")
+
+    if args.device == "cuda":
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    import torch
+    if args.device == "cuda":
+        torch.cuda.init()
+        torch.cuda.set_per_process_memory_fraction(MEM_FRACTION, 0)      # guard 3
+        torch.cuda.reset_peak_memory_stats()
+
+    # One seat at a time, inside the same 768 MiB frame a single seat used: the difference is kept (it is the diff the
+    # delta is cut from), the weights and the fit's frames are not.  `empty_cache` between seats is what keeps the
+    # run's peak at one seat's peak instead of N of them, and the sampler runs across the whole bundle so the number
+    # reported is the peak of the run rather than of one seat.
+    sampler = VramSampler() if args.device == "cuda" else None
+    if sampler:
+        sampler.start()
+    wide_all = np.empty((len(seats), chans), dtype=np.float32)
+    detail = []
+    for pos, (layer, expert) in enumerate(seats):
+        seat = "%d:%d" % (layer, expert)
+        report["dequant_pinned"][seat] = {}
+        mother = read_seat(args.mother_gguf, layer, expert)
+        if int(mother["chans"]) != chans:
+            raise SystemExit("the wide channel count moved between seats: %d at the first and %d at %d"
+                             % (chans, int(mother["chans"]), seat))
+        for which in lf.TENSOR_WHICH:
+            blk = mother["blocks"][which]
+            report["dequant_pinned"][seat][which] = oracle_check(args.oracle, blk["type"], blk["per_values"],
+                                                                 blk["raw"], tmp)
+        pairs, tap_report, why = None, None, ""
+        if args.tap_pairs:
+            try:
+                pairs, tap_report = tap_pairs_input(args.tap_pairs, layer, expert, mother["n_model"], args.rows)
+            except SystemExit as exc:
+                why = str(exc)
+        elif args.tap:
+            try:
+                pairs, tap_report = tap_input(args.tap, args.tap_target, layer, expert, mother["n_model"], args.rows)
+            except SystemExit as exc:
+                why = str(exc)
+        if why:
+            # A seat the pass never fired in has no rows to fit.  That is the cycle's fact and not the solver's: the
+            # seat is named and skipped, and the rows that *did* answer are still crystallized together.
+            report["skipped_seats"].append({"seat": seat, "row": ids[pos], "why": why})
+            report["tap"][seat] = None
+            del mother
+            if args.device == "cuda":
+                torch.cuda.empty_cache()
+            continue
+        report["tap"][seat] = tap_report
+        d = distill(torch, (layer, expert), mother["blocks"], chans, args.rows, rank, args.seed,
+                    args.alpha_zero_only, args.fit_rounds, args.grid_points, args.refresh_rounds, pairs)
+        wide_all[pos] = np.asarray(d["dw"], dtype=np.float32).reshape(-1)
+        row_view = wide_all[pos]
+        detail.append({"seat": seat, "row": ids[pos], "source": d["source"], "rows": int(d["rows"]),
+                       "before_mse": d["before_mse"], "after_mse": d["after_mse"], "oracle_mse": d["oracle_mse"],
+                       "removed_pct": d["removed_pct"], "seconds": d["seconds"], "fits": int(d["fits"]),
+                       "subspace_swaps": int(d["subspace_swaps"]), "coef": d["coef"], "basis_norm": d["basis_norm"],
+                       "peak_alloc_mib": d["peak_alloc_mib"], "peak_reserved_mib": d["peak_reserved_mib"],
+                       "dw_absmax": float(np.abs(row_view).max()), "dw_l2": float(np.linalg.norm(row_view)),
+                       "dw_nonzero": int((row_view != 0).sum()), "device": d["device"]})
+        log("seat %s: MSE %s -> %s (%s%%), %s s, %d rows, %s"
+            % (seat, d["before_mse"], d["after_mse"], ("%.2f" % d["removed_pct"]), round(d["seconds"], 2),
+               d["rows"], d["source"]))
+        del d, mother, pairs
+        if args.device == "cuda":
+            torch.cuda.empty_cache()
+    if sampler:
+        sampler.stop()
+    if not detail:
+        raise SystemExit("none of %s answered a single tap row, so a bundle has no difference to crystallize: %s"
+                         % (asked, [one["why"] for one in report["skipped_seats"]]))
+    skipped = set(one["seat"] for one in report["skipped_seats"])
+    keep = [pos for pos, (layer, expert) in enumerate(seats) if "%d:%d" % (layer, expert) not in skipped]
+    survivors = [seats[pos] for pos in keep]
+    survivor_runs = lf.group_runs([{"layer": layer, "expert": expert} for (layer, expert) in survivors], nexp)
+    if len(survivor_runs) != 1:
+        raise SystemExit("the %d seat(s) that answered (%s) are no longer one run of neighbours -- %d run(s) -- so no "
+                         "single bank can carry them together.  Distill the survivors one at a time at --rank 1"
+                         % (len(survivors), ",".join("%d:%d" % one for one in survivors), len(survivor_runs)))
+    wide = wide_all if len(keep) == len(seats) else np.ascontiguousarray(wide_all[keep])
+    if rank > len(survivors):
+        # encode-delta bounds the basis by the bank's own row count (bank_split.hpp:2475), so a cold seat does not
+        # only cost a seat: it lowers the ceiling.  The run says which rank it actually crystallized.
+        report["bundle"]["rank_reduced_to_survivors"] = len(survivors)
+        rank = len(survivors)
+        report["rank"] = rank
+        report["bundle"]["rank"] = rank
+    first_layer, first_expert = survivors[0]
+    model_id = "%s-l%d-e%d-r%d" % (args.asset_prefix, first_layer, first_expert, rank)
+    diff_path = os.path.join(tmp, "%s-diff.safetensors" % model_id)
+    diff_off, diff_bytes = write_safetensors(diff_path, "delta_wide", wide)
+    os.environ["L8B2_DIFF"] = diff_path
+
+    want_ids = [kc.row_of(layer, expert, nexp) for (layer, expert) in survivors]
+    base = {"path_knob": "", "idx_knob": "", "payload_off": 0, "row_bytes": 0, "first_row": int(want_ids[0]),
+            "count": len(survivors), "dtype": ""}
+    if args.make_base:
+        fork_dir = os.path.join(args.out_dir, "base")
+        os.makedirs(fork_dir, exist_ok=True)
+        seats_doc = write_small(os.path.join(tmp, "%s-seats.json" % model_id),
+                                {"stage": "8b-1.heat", "top_k": len(survivors),
+                                 "seats": [{"layer": layer, "expert": expert} for (layer, expert) in survivors]},
+                                "the seat table")
+        os.environ["ZB128_L8_OUT"] = fork_dir
+        os.environ["ZB128_L8_STAGING"] = lf.staging_path_for(fork_dir, "%s-id" % args.asset_prefix)
+        hint_path = os.path.join(tmp, "%s-hint.json" % model_id)
+        fork_meta = os.path.join(fork_dir, "%s-fork.json" % model_id)
+        cmd = [sys.executable, os.path.join(TOOLS_DIR, "l8_fork.py"),
+               "--seats", seats_doc, "--mother-gguf", args.mother_gguf, "--mother-hint", hint_path,
+               "--out-dir", fork_dir, "--asset-prefix", "%s-id" % args.asset_prefix, "--alpha", "0",
+               "--model-id-base", args.model_id_base,
+               "--family", args.family, "--payload-class", "COLD_STREAM", "--out-knob", "${ZB128_L8_OUT}",
+               "--staging-knob", "${ZB128_L8_STAGING}", "--nvme-knob", "${ZB128_L8_OUT}",
+               "--hdd-knob", args.hdd_knob, "--bank-split", args.bank_split, "--meta-out", fork_meta]
+        portrait = lh.model_portrait(geom["shards"])        # the shards this run resolved, never a re-glob
+        write_small(hint_path, lh.hint_body(portrait, "mother"), "the mother's own portrait")
+        report["commands"].append(cmd)
+        out, rc = ld.run(cmd, timeout=1800.0)
+        if rc != 0:
+            raise SystemExit("the identity base for the bundle did not cut (rc=%d): %s" % (rc, out[-400:]))
+        meta, why = kc.load_json(fork_meta)
+        if meta is None:
+            raise SystemExit("the fork's meta will not read: %s" % why)
+        fork_sets = meta.get("sets") or []
+        if len(fork_sets) != 1:
+            raise SystemExit("the bundle asked for one run of seats and the fork answered %d set(s): %s"
+                             % (len(fork_sets), [str(one.get("model_id")) for one in fork_sets]))
+        fork_ledger = str(fork_sets[0].get("ledger_path") or "")
+        man, why = kc.load_json(fork_ledger)
+        if man is None:
+            raise SystemExit("the fork's ledger will not read: %s" % (why or fork_ledger))
+        bank_asset = next((one for one in (man.get("assets") or [])
+                           if str(one.get("idx_knob") or "") and str(one.get("path_knob") or "").endswith(".bank128")),
+                           None)
+        if bank_asset is None:
+            raise SystemExit("the fork's ledger at %s names no .bank128 with an .idx, so the delta has no base bank"
+                             % fork_ledger)
+        base["path_knob"], base["idx_knob"] = str(bank_asset.get("path_knob")), str(bank_asset.get("idx_knob"))
+        bank_p, _ = kc.expand_knob(base["path_knob"])
+        idx_p, _ = kc.expand_knob(base["idx_knob"])
+        ix, _ = kc.load_json(idx_p)
+        rows = ix.get("rows") or []
+        base["payload_off"] = int((ix.get("source") or {}).get("payload_off") or 0)
+        base["first_row"], base["count"], base["row_bytes"], base["dtype"] = int(rows[0]["row_id"]), len(rows), \
+            int(rows[0]["bytes"]), str(rows[0].get("dtype") or "")
+        got_ids = [int(one["row_id"]) for one in rows]
+        if got_ids != want_ids:
+            raise SystemExit("the bundle asked for rows %s and the fork cut %s: a delta adds itself onto the rows it "
+                             "was measured on, and a row in between belongs to a seat nobody distilled "
+                             "(l8_fork.py:218-241)" % (want_ids, got_ids))
+        report["base"] = {"how": "l8_fork identity cut of %d seats" % len(survivors), "bank": bank_p, "idx": idx_p,
+                          "rows": len(rows), "first_row": base["first_row"], "row_bytes": base["row_bytes"],
+                          "dtype": base["dtype"], "row_ids": got_ids,
+                          "model_id": str(fork_sets[0].get("model_id") or ""), "ledger": fork_ledger,
+                          "identity_rows": meta.get("identity_rows"), "mother_reads": meta.get("mother_reads"),
+                          "mother_unchanged": meta.get("mother_unchanged"),
+                          "cut_crc_problems": (fork_sets[0].get("cut") or {}).get("crc_problems")}
+    else:
+        bank_p, _ = kc.expand_knob(args.base_bank) if args.base_bank.startswith("${") else (args.base_bank, "")
+        idx_p, _ = kc.expand_knob(args.base_idx) if args.base_idx.startswith("${") else (args.base_idx, "")
+        ix, why = kc.load_json(idx_p)
+        if ix is None:
+            raise SystemExit("%s: %s" % (idx_p, why))
+        rows = ix.get("rows") or []
+        base.update({"path_knob": args.base_bank, "idx_knob": args.base_idx, "count": len(rows),
+                     "first_row": int(rows[0]["row_id"]), "row_bytes": int(rows[0]["bytes"]),
+                     "payload_off": int((ix.get("source") or {}).get("payload_off") or 0),
+                     "dtype": str(rows[0].get("dtype") or "")})
+        report["base"] = {"how": "given", "bank": bank_p, "idx": idx_p, "rows": len(rows),
+                          "first_row": base["first_row"], "row_bytes": base["row_bytes"], "dtype": base["dtype"],
+                          "row_ids": [int(one["row_id"]) for one in rows]}
+        base["path_knob"], base["idx_knob"] = args.base_bank, args.base_idx
+
+    if int(rank) > int(base["count"]):
+        raise SystemExit("rank %d cannot be cut into a delta bank of %d seat row(s): the basis is the bank's meta row "
+                         "and encode-delta bounds it by count x the diff's row width (bank_split.hpp:2475 and "
+                         "bank128.hpp:1726-1731).  Ask for rank <= %d" % (rank, base["count"], base["count"]))
+
+    ledger_path = os.path.join(args.out_dir, "%s.manifest" % model_id)
+    plan = delta_plan(model_id, args.out_dir, args, base, args.diff_knob, diff_off, chans, rank,
+                      base["dtype"] or "f32", ledger_path,
+                      "8b-2 bundle: rank-%d delta over %d seats (%s), %d activation rows, %d steps"
+                      % (rank, len(survivors), ",".join("%d:%d" % one for one in survivors),
+                         sum(int(one["rows"]) for one in detail), sum(int(one["fits"]) for one in detail)))
+    plan_path = write_small(os.path.join(tmp, "%s-plan.json" % model_id), plan, "the delta plan")
+    report["written"].append(plan_path)
+    dry_cmd = [args.bank_split, "encode-delta", plan_path, "--dry-run"]
+    run_cmd = [args.bank_split, "encode-delta", plan_path]
+    report["commands"] += [dry_cmd, run_cmd]
+    out, rc = ld.run(dry_cmd, timeout=600.0)
+    if rc != 0:
+        raise SystemExit("the bundle's delta plan is refused: %s" % out[-500:])
+    report["crystallized"] = {"dry_run_lines": list(out)[-6:], "plan": plan_path, "diff_rows": list(wide.shape)}
+    out, rc = ld.run(run_cmd, timeout=3600.0)
+    report["crystallized"]["encode_rc"] = rc
+    if rc != 0:
+        raise SystemExit("bank_split encode-delta stopped on the bundle: %s" % out[-500:])
+    man, why = kc.load_json(ledger_path)
+    if man is None:
+        raise SystemExit("the delta ledger will not read back: %s" % why)
+    asset = (man.get("assets") or [{}])[0]
+    rbank, _ = kc.expand_knob(str(asset.get("path_knob")))
+    ridx, _ = kc.expand_knob(str(asset.get("idx_knob")))
+    back = read_delta_bank(ridx, rbank, rank, chans)
+
+    # Every row read back out of the bank, against the wide difference this run asked for.  At rank = N the fit is
+    # exact to float rounding; below it this is the compression's price, said per seat and not hidden in an average.
+    by_row = dict((int(one["row_id"]), one) for one in back["per_row"])
+    crystal, worst_rel, worst_abs = [], 0.0, 0.0
+    for pos, (layer, expert) in enumerate(survivors):
+        rid = kc.row_of(layer, expert, nexp)
+        got = by_row.get(rid)
+        if got is None:
+            raise SystemExit("the delta bank came back without row %d of %d: %s names %s"
+                             % (rid, len(survivors), ridx, sorted(by_row)))
+        intended = np.asarray(wide[pos], dtype=np.float64)
+        err = np.asarray(got["restored"], dtype=np.float64) - intended
+        denom = float(np.linalg.norm(intended)) or 1.0
+        rel = float(np.linalg.norm(err) / denom)
+        absmax = float(np.abs(err).max())
+        worst_rel, worst_abs = max(worst_rel, rel), max(worst_abs, absmax)
+        crystal.append({"seat": "%d:%d" % (layer, expert), "row": rid, "restoration_rel_l2": rel,
+                        "restoration_worst_abs": absmax, "coef": [float(v) for v in got["coef"]]})
+    report["crystallized"].update({
+        "bank": rbank, "idx": ridx, "ledger": ledger_path, "rows": back["rows"],
+        "payload_rows": len(back["per_row"]), "meta_row": back["meta_row_id"],
+        "crc_problems": back["crc_problems"], "per_row": crystal,
+        "restoration_rel_l2": worst_rel, "restoration_worst_abs": worst_abs})
+
+    report["distilled"] = {"how": "bundle of %d seat(s): one fit each, one bank" % len(survivors),
+                           "seats": len(detail), "rows": sum(int(one["rows"]) for one in detail),
+                           "fits": sum(int(one["fits"]) for one in detail),
+                           "before_mse": float(np.mean([one["before_mse"] for one in detail])),
+                           "after_mse": float(np.mean([one["after_mse"] for one in detail])),
+                           "removed_pct": float(np.mean([one["removed_pct"] for one in detail])),
+                           "seconds": float(sum(float(one["seconds"]) for one in detail)),
+                           "per_seat": detail}
+    if sampler:
+        delta_mib = (sampler.peak_mib - sampler.baseline_mib) \
+            if (sampler.peak_mib and sampler.baseline_mib is not None) else None
+        report["distilled"].update({"peak_alloc_mib": max(float(one["peak_alloc_mib"] or 0.0) for one in detail),
+                                    "peak_reserved_mib": max(float(one["peak_reserved_mib"] or 0.0) for one in detail),
+                                    "card_used_before_mib": sampler.baseline_mib,
+                                    "card_used_peak_mib": sampler.peak_mib,
+                                    "card_used_delta_mib": delta_mib, "vram_samples": sampler.samples,
+                                    "inside_frame_budget": (delta_mib < PEAK_BUDGET_MIB)
+                                    if delta_mib is not None else None})
+    log("bundle: %d seat(s) into 1 bank at rank %d, mean MSE removed %.2f%%, worst restoration_rel_l2 %.3g"
+        % (len(survivors), rank, report["distilled"]["removed_pct"], worst_rel))
+
+    digest = ""
+    for line in (report["crystallized"].get("dry_run_lines") or []):
+        if "folds to" in line:
+            digest = line.split()[-1]
+    bank_ref, base_ref = str(asset.get("path_knob")), str(base["path_knob"])
+    lines = [fold_ledger_line(layer, expert, kc.row_of(layer, expert, nexp), bank_ref, base_ref, digest)
+             for (layer, expert) in survivors]
+    graduates = args.delta_ledger or os.path.join(args.out_dir, "graduates_delta.txt")
+    with open(graduates, "w", encoding="utf-8") as f:
+        f.write("# Step 8b-2 delta ledger (tools/l8b2_distill.py, one bundle of %d seats): a fold source line per "
+                "seat.\n" % len(survivors))
+        f.write("# layer= / expert= / row= / tag= / bank= / base= / digest= is the grammar "
+                "delta_fold.hpp:933 parse_src_line reads.\n")
+        f.writelines(lines)
+    report["written"].append(graduates)
+    report["fold_ledger"] = {"path": graduates, "bank_ref": bank_ref, "base_ref": base_ref,
+                             "lines": len(lines), "digest": digest,
+                             "shared": "one delta bank, one base bank and one base digest carry every seat's row",
+                             "exported_knobs": ["L8B2_OUT", "ZB128_L8_OUT"]}
+    report["republish"] = {"once_by_a_human": True,
+                           "command": kc.republish_command(args.base_url, ledger_path),
+                           "env": "FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1"}
+
+    report["mother_ro"] = kc.verify_unchanged(before_mother, kc.snapshot_paths(geom["shards"]))
+    report["model_id"] = model_id
+    if not args.keep_work:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(os.path.join(args.out_dir, "base"), ignore_errors=True)
+        for leaf in (os.path.basename(rbank), os.path.basename(ridx)):
+            try:
+                os.unlink(os.path.join(args.out_dir, leaf))
+            except OSError:
+                pass
+        report["cleaned"] = True
+    if args.json_out:
+        write_small(args.json_out, report, "this run's report")
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True, default=str))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="l8b2_distill.py", description=__doc__.splitlines()[0])
-    ap.add_argument("--seat", default=DEFAULT_SEAT, help="the one seat to distill, <layer>:<expert>")
+    ap.add_argument("--seat", default=DEFAULT_SEAT, help="the seat to distill, <layer>:<expert>.  A comma list of "
+                         "neighbouring experts inside one layer bundles them into one base bank, which is the only "
+                         "way a rank above 1 can be crystallized (l8_fork.py:218-241 cuts one bank per run of "
+                         "neighbours, bank_split.hpp:2475 bounds that bank's meta row by its row count); scattered "
+                         "seats are refused before the card")
     ap.add_argument("--mother-gguf", dest="mother_gguf", required=True,
                     help="the mother's own GGUF, read only; a -NNNNN-of-NNNNN leaf resolves every sibling")
     ap.add_argument("--out-dir", dest="out_dir", required=True, help="where the diff, banks and ledger go")
@@ -963,7 +1562,10 @@ def main(argv=None):
     if not (1 <= args.rank <= RANK_MAX_ENCODE):
         raise SystemExit("--rank %d is outside 1..%d, and above %d the engine's own fold refuses it "
                          "(delta_fold.hpp:576-577)" % (args.rank, RANK_MAX_ENCODE, RANK_MAX_FOLD))
-    layer, expert = parse_seat(args.seat)
+    seats = parse_seat_list(args.seat)
+    if len(seats) > 1:
+        return bundle_main(args, seats)
+    layer, expert = seats[0]
     if not args.make_base and not (args.base_bank and args.base_idx):
         raise SystemExit("a delta has to add itself onto whole rows: give --make-base, or --base-bank and --base-idx")
     if args.make_base and int(args.rank) > 1:
@@ -978,8 +1580,17 @@ def main(argv=None):
         raise SystemExit("--make-base cuts one identity row, so the delta bank of this run carries one seat row, and "
                          "rank %d asks that bank's meta for %d basis rows: only a fork of %d seats into one bank can "
                          "hold it (fork it with tools/l8_fork.py --seats and pass that bank with --base-bank / "
-                         "--base-idx), or ask for --rank 1 (bank_split.hpp:2475, bank128.hpp:1726-1731)"
+                         "--base-idx), name them together and this tool forks them itself (--seat "
+                         "24:370,24:371,24:372,24:373 --rank 4), or ask for --rank 1 (bank_split.hpp:2475, "
+                         "bank128.hpp:1726-1731)"
                          % (args.rank, args.rank, args.rank))
+
+    if args.make_base:
+        # Same reason as the bundle: `--make-base` runs the fork, and the fork cannot cut this layer at all.  A mother
+        # this call cannot read answers `None` and walks on -- the refusal is for a fact, never for a failed probe.
+        one = cut_rules_or_none(args.mother_gguf, seats)
+        if one is not None and not one["ok"]:
+            raise SystemExit("%d:%d cannot be crystallized at all: %s" % (layer, expert, one["why"]))
 
     guards = gpu_guards(args.device)
     mother = read_seat(args.mother_gguf, layer, expert)

@@ -399,7 +399,7 @@ def resolve_solver_python(explicit="", runner=None, env=None, exe=""):
     return {"path": "", "torch": "", "explicit": bool(explicit), "tried": tried, "problems": problems}
 
 
-def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix="", tap_pairs=""):
+def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix="", tap_pairs="", delta_ledger=""):
     """The solver call, spelled once so the plan and the run cannot drift apart.
 
     `--make-base` is not optional: a delta adds itself onto whole rows, and l8b2_distill.py:748-749 refuses the run
@@ -435,7 +435,7 @@ def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix
     return [solver_python or sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
             args.mother_gguf, "--rank", str(args.rank)] + tap_flags + ["--make-base",
             "--keep-work", "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
-            "--delta-ledger", fold_ledger_path(args.out_dir, seat),
+            "--delta-ledger", delta_ledger or fold_ledger_path(args.out_dir, seat),
             *(["--asset-prefix", str(asset_prefix)] if asset_prefix else []),
             "--base-url", "http://127.0.0.1:%s" % args.port]
 
@@ -674,7 +674,7 @@ def fresh_run_scratch(log_path, tap_dir):
     return log_path, tap_dir
 
 
-def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src=""):
+def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src="", fold_mib=0):
     """One stage server, in its own session, tap armed.  Answers (proc, env, problem).
 
     `setsid` alone, never `setsid` *and* `start_new_session`: the latter already makes the child a group leader, so
@@ -683,7 +683,7 @@ def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir=""
     pid we never held, the hinted boot was refused (rc=64, "起動ポート 8002 は既に別のプロセスが LISTEN"), and the
     hinted pass recorded nothing.  Exec'd in place, Popen's pid IS the launcher's pid and the session leader, so one
     killpg reaches the launcher, `server.py` and the engine, and nothing outside this session."""
-    env = boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog, fold_src)
+    env = boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog, fold_src, fold_mib)
     # "wb", not "ab": the log names the launcher pid this run has to signal, and an append inherits the previous
     # run's announcement along with its dead pid (fresh_run_scratch)
     log_path, tap_dir = fresh_run_scratch(log_path, tap_dir)
@@ -710,7 +710,7 @@ def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir=""
                        "did not start" % (proc.pid, pgid))
 
 
-def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold_src=""):
+def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold_src="", fold_mib=0):
     """The environment one stage boot answers with, spelled once so a plan and a run cannot drift apart.
 
     Three doors have to be open together for the apply to be an apply, and every one of them was shut on the
@@ -749,6 +749,11 @@ def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold
     if fold_src:
         env.update({"FNX_PF_DELTA_SWAP": "1", "FNX_PF_DELTA_FOLD": "1", "FNX_PF_DELTA_FOLD_SRC": fold_src,
                     "FNX_PF_DELTA_FOLD_SEAT": "1"})   # short prompts stream nothing: fold the seat where it stands
+    if fold_mib:
+        # `FNX_PF_DELTA_FOLD_MIB` is the whole reservation and fold_setup() splits it in two (delta_fold.hpp:103-110),
+        # so the default 128 leaves 64 MiB for basis: three rank terms at this model's width, and a rank-4 delta bank
+        # answers Why::BasisOverCap.  A bundle that crystallized rank 4 boots with 256; 256 is the clamp's ceiling.
+        env["FNX_PF_DELTA_FOLD_MIB"] = str(int(fold_mib))
     return env
 
 

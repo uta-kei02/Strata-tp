@@ -788,6 +788,56 @@ class ApplyingTheDelta(unittest.TestCase):
                       "the fold note has to be read out of the apply boot's own window in the engine log")
         self.assertIn("args.out_dir, fold_src)", src, "the third boot is the one handed the fold ledger")
 
+class BundlingSeveralSeats(unittest.TestCase):
+    """What the pilot has to hand a solver that distills several seats into ONE bank.
+
+    One seat can only ever carry rank 1 (a delta bank's basis is its own meta row, so `encode-delta` charges
+    `count x row_bytes` -- bank_split.hpp:2475, bank128.hpp:1726-1731), and the way to more capacity is the way
+    `l8_fork.py --seats` already bundles N neighbours into one multi-row base bank: rank <= min(N, DA_RANK_MAX=8).
+    Two things change in the plumbing, and both were unprepared before Step 8b-5.
+    """
+
+    def test_a_bundle_names_its_own_ledger_instead_of_the_seat_default(self):
+        """N seats, ONE fold ledger -- the per-seat name would be overwritten by the next seat."""
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=4, out_dir="/out", port=8002)
+        seats = "8:370,8:371,8:372,8:373"
+        argv = gp.distill_argv(seats, args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python",
+                               asset_prefix="l8b2b-8-370", delta_ledger="/out/graduates_bundle_8_370_x4.txt")
+        self.assertEqual(argv[argv.index("--seat") + 1], seats, "the seat list goes through untouched")
+        self.assertEqual(argv[argv.index("--rank") + 1], "4")
+        self.assertEqual(argv[argv.index("--delta-ledger") + 1], "/out/graduates_bundle_8_370_x4.txt")
+        self.assertEqual(argv[argv.index("--asset-prefix") + 1], "l8b2b-8-370")
+        self.assertIn("--make-base", argv)
+        self.assertIn("--keep-work", argv, "a bundle boots a fold ledger that names the bundle's base bank")
+
+    def test_one_seat_still_gets_the_per_seat_ledger_it_always_had(self):
+        """Backwards compatibility: leaving `delta_ledger` out is the pre-8b-5 answer, not a crash."""
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=1, out_dir="/out", port=8002)
+        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
+        self.assertEqual(argv[argv.index("--delta-ledger") + 1], gp.fold_ledger_path("/out", "24:370"))
+        self.assertNotIn("--asset-prefix", argv)
+        self.assertNotIn("--tap-pairs", argv)
+
+    def test_a_rank_4_bundle_boots_with_the_tier_budget_opened(self):
+        """`FNX_PF_DELTA_FOLD_MIB` is one reservation that fold_setup() splits in two.
+
+        The default 128 MiB leaves 64 for basis -- three rank terms at this model's width (2560 channels), so a
+        rank-4 delta answers Why::BasisOverCap.  256 is the clamp's ceiling, so it is also the biggest ask."""
+        env = gp.boot_env(8002, "/conf", "/out/run_apply.json", "/out/tap_apply", "8:370,8:371,8:372,8:373", 2048,
+                          "/out", catalog=":", fold_src="/out/fold_source_online.txt", fold_mib=256)
+        self.assertEqual(env["FNX_PF_DELTA_FOLD_MIB"], "256")
+        self.assertEqual(env["FNX_PF_DELTA_FOLD_SEAT"], "1")
+        # and a run that never asks for a bundle keeps the engine's own default, byte for byte
+        for quiet in (gp.boot_env(8002, "/conf", "/out/run_before.json", "/out/tap_before", "24:370", 2048, "/out"),
+                      gp.boot_env(8002, "/conf", "/out/run_apply.json", "/out/tap_apply", "24:370", 2048, "/out",
+                                  fold_src="/out/fold.txt")):
+            self.assertNotIn("FNX_PF_DELTA_FOLD_MIB", quiet,
+                             "no ask, no knob: the stage keeps delta_fold.hpp's own default split")
+
+
+
 
 
 if __name__ == "__main__":

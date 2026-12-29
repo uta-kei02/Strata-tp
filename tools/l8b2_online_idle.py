@@ -48,6 +48,7 @@ REPO = os.path.dirname(HERE)
 WORK = os.path.dirname(os.path.dirname(REPO))
 sys.path.insert(0, HERE)
 import l8_contract as kc          # noqa: E402
+import l8_fork as lf              # noqa: E402  (group_runs: exactly what one bank is allowed to hold)
 import l8_teacher as lt           # noqa: E402  (the question sets, the prompt shape, and one ask)
 import l8b2_distill as b2         # noqa: E402  (the card guards, and the solver this cycle calls)
 import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger helpers, reused verbatim)
@@ -193,6 +194,109 @@ def seat_asset_prefix(seat):
     keeps referring to them through one `${L8B2_OUT}` / one `${ZB128_L8_OUT}` -- bank128.hpp:1069-1090 takes
     `${NAME}/leaf` and refuses `..`, and engine.cu's resolve_ref joins it onto the exported directory."""
     return "l8b2-%s" % str(seat).replace(":", "-")
+
+
+def bundle_asset_prefix(seats):
+    """The leaf name a *bundle* cuts under, so it cannot write over one seat's leaves in the same directory.
+
+    Same rule as `seat_asset_prefix`: the delta bank and the identity staging leaf are both named from
+    `--asset-prefix` (l8b2_distill.py's plan / l8_fork.staging_path_for, l8_fork.py:394-396), and one bundle of four
+    seats writes one bank -- a shared prefix would put it on top of a single seat's bank from an earlier cycle."""
+    return "l8b2b-%s" % str(seats[0]).replace(":", "-")
+
+
+def bundle_ledger_path(out_dir, seats):
+    """One fold ledger for one bundle: N lines over one delta bank and one base digest."""
+    layer, expert = str(seats[0]).split(":")
+    return os.path.join(out_dir, "graduates_bundle_%s_%s_x%d.txt" % (layer, expert, len(seats)))
+
+
+def bundle_json_path(out_dir, seats):
+    """The solver's own book for a bundle, named after the bundle rather than after one seat."""
+    layer, expert = str(seats[0]).split(":")
+    return os.path.join(out_dir, "distill_bundle_%s_%s_x%d.json" % (layer, expert, len(seats)))
+
+
+def bundle_preflight(mother_gguf, seats, rank):
+    """Whether these seats can share one bank at this rank, answered from the mother's header alone.
+
+    `l8_fork.group_runs` (l8_fork.py:218-241) cuts one bank per maximal run of neighbouring experts inside one
+    layer, and a bank's own row count is what bounds its rank (bank_split.hpp:2475).  A cycle that only learned that
+    from the solver would have spent five minutes asking questions and rotating windows first, so the runner asks the
+    same two questions here -- and the `--dry-run` plan answers them too."""
+    geom = b2.mother_geometry(mother_gguf)
+    nexp = int(geom["experts"])
+    pairs = []
+    for one in seats:
+        layer, expert = str(one).split(":")
+        pairs.append({"layer": int(layer), "expert": int(expert)})
+    runs = lf.group_runs(pairs, nexp)
+    why = ""
+    if len(runs) != 1 or len(runs[0]["experts"]) != len(seats):
+        why = ("%s lays out as %d run(s) of neighbouring experts inside one layer (l8_fork.py:218-241), and one bank "
+               "is one run: a bundle needs consecutive experts of one layer, for example "
+               "24:370,24:371,24:372,24:373 -- or keep --rank 1, and these seats each cut a bank of their own"
+               % (",".join(seats), len(runs)))
+    elif int(rank) > min(len(seats), int(b2.RANK_MAX_FOLD)):
+        why = ("rank %d over %d seat row(s) is above what one bank can carry (rank <= min(N, %d): the basis is the "
+               "bank's meta row, bank_split.hpp:2475; the fold's ceiling is DA_RANK_MAX, delta_apply.hpp:44)"
+               % (int(rank), len(seats), int(b2.RANK_MAX_FOLD)))
+    cut = b2.bundle_cut_rules(mother_gguf, [(one["layer"], one["expert"]) for one in pairs])
+    if not why and not cut["ok"]:
+        why = cut["why"]
+    return {"can": not why, "why": why, "runs": len(runs), "experts_per_layer": nexp, "chans": int(geom["chans"]),
+            "cut": cut, "rows": [kc.row_of(one["layer"], one["expert"], nexp) for one in pairs]}
+
+
+def code_token_items(set_path, keep_ids, answers, out_path, max_new_tokens=1):
+    """The question with the correct code pasted *after* it, and `max_tokens` pinned at one.
+
+    `--distill-code-tokens` is the third pass on the same correction: instead of recording what the seat does while
+    it reads the question, it records what the seat does while it reads the **answer** -- the tokens that write the
+    code are the tokens an answer is made of.  Both sides of a pair carry the same code block in the same place (the
+    end of the prompt) and the reference hint still rides in *front* of everything (`l8b2_pilot.py:622`), so the
+    suffix `l8b2_distill.py:pair_rows` joins on runs through question and code together and `shift` stays the hint's
+    own length: the alignment formula does not move.
+
+    Nothing is generated.  `max_tokens` rides on the item because `ask_texts` prefers the item's own number
+    (`l8b2_online_idle.py:434`), so the endpoint prefills the whole answer and answers one token: a pair costs two
+    short round trips, and the one token it answers is not a gradeable answer -- `pass_hinted` says so."""
+    keep = set(str(one) for one in keep_ids)
+    out = []
+    for row in pilot.read_jsonl(set_path):
+        if str(row.get("id") or "") not in keep:
+            continue
+        one = dict(row)
+        ref = str(((answers or {}).get(str(row.get("id") or "")) or "")).strip()
+        one["prompt"] = "%s\n\nReference solution (write exactly this yourself):\n%s\n" % (
+            str(row.get("prompt") or ""), ref)
+        one["max_tokens"] = int(max_new_tokens)
+        out.append(one)
+    pilot.write_jsonl(out_path, out)
+    return out_path, len(out)
+
+
+SOLVER_BOOKS = {"mse_before": ("distilled", "before_mse"), "mse_after": ("distilled", "after_mse"),
+                "removed_pct": ("distilled", "removed_pct"), "elapsed_s": ("distilled", "seconds"),
+                "peak_alloc_mib": ("distilled", "peak_alloc_mib"),
+                "peak_reserved_mib": ("distilled", "peak_reserved_mib"),
+                "peak_vram_mib": ("distilled", "peak_alloc_mib"),
+                "card_used_delta_mib": ("distilled", "card_used_delta_mib"),
+                "encode_rc": ("crystallized", "encode_rc"), "crc_problems": ("crystallized", "crc_problems"),
+                "restoration_rel_l2": ("crystallized", "restoration_rel_l2"),
+                "delta_bank": ("crystallized", "bank"), "base_bank": ("base", "bank")}
+
+
+def read_solver_books(got, one):
+    """Copy the figures a solver run left in its JSON onto the row the reader sees -- one seat or a bundle of seats.
+
+    `l8b2_distill.py` answers in its own books, `distilled` / `crystallized` / `base`, and a flat name read off the
+    top level is None; the bundle writes the same three books with the aggregate figures, so one mapping serves
+    both."""
+    for name, (book, key) in SOLVER_BOOKS.items():
+        where = (got or {}).get(book)
+        if isinstance(where, dict) and key in where:
+            one[name] = where[key]
 
 
 def narrow_items(set_path, keep_ids, out_path):
@@ -500,6 +604,57 @@ def judge(doc):
     return doc
 
 
+def solve_bundle(distill, args, seats, solver_ns, solver_python, tap_a, tap_b, tap_pairs):
+    """One solver call for a bundle: N neighbouring seats, one base bank, one rank, one fold ledger.
+
+    The per-seat loop distills each seat into a bank of its own, and a one-row bank carries rank 1 at most
+    (bank_split.hpp:2475).  A bundle asks the solver to fork the seats together, which is what makes rank 2 / 4 legal
+    -- the same tier basis MiB, one shared basis for N differences, exact while rank = N.
+
+    The seat list is handed over *whole* and the solver decides which seats have rows to fit: a seat it skips lowers
+    the bank's rank ceiling, and its JSON names that in `skipped_seats` / `rank_reduced_to_survivors`.  Filtering
+    here would invent a second, weaker rule about `l2: dyn` placement and could cut a seat that did fire in one of
+    the pair windows.
+    """
+    seat_arg = ",".join(seats)
+    json_out = bundle_json_path(args.out_dir, seats)
+    ledger = bundle_ledger_path(args.out_dir, seats)
+    argv = pilot.distill_argv(seat_arg, solver_ns, tap_a, tap_b, json_out, solver_python,
+                              asset_prefix=bundle_asset_prefix(seats), tap_pairs=tap_pairs, delta_ledger=ledger)
+    argv += ["--rows", str(args.rows)]
+    lines, rc = pilot.sh(argv, timeout=3600.0)
+    one = {"seat": seat_arg, "bundle": True, "rc": rc, "json": json_out, "argv": argv, "ok": False,
+           "tail": [str(last) for last in (lines or [])[-3:]]}
+    got = kc.load_json(json_out)[0] if os.path.exists(json_out) else None
+    if isinstance(got, dict):
+        one["ok"] = bool(got.get("ok"))
+        read_solver_books(got, one)
+        for key in ("guards", "mother_ro", "rank", "bundle", "skipped_seats", "fold_ledger", "tap"):
+            if key in got:
+                one[key] = got[key]
+        if not one["ok"]:
+            distill["problems"].append("the solver answered ok=false for the bundle %s: read %s" % (seat_arg, json_out))
+        if one.get("mother_ro"):
+            distill["problems"].append("the bundle %s did not leave the mother read-only: %s" % (seat_arg,
+                                                                                               one["mother_ro"]))
+        if one.get("crc_problems"):
+            distill["problems"].append("the bundle %s crystallized a bank whose rows fail their own crc: %s"
+                                       % (seat_arg, one["crc_problems"]))
+        book = got.get("bundle") if isinstance(got.get("bundle"), dict) else {}
+        if book.get("rank_reduced_to_survivors"):
+            distill["rank_note"] = ("rank %d was asked and rank %d crystallized: %d of the %d seats answered no tap "
+                                    "rows, and a bank's rank ceiling is its own row count (bank_split.hpp:2475)"
+                                    % (book.get("rank_requested"), book.get("rank"), len(seats) - int(book.get("rank")
+                                                                                                    or 0), len(seats)))
+    elif rc == 0:
+        distill["problems"].append("the bundle %s came back rc=0 but wrote no %s, so there is no difference to swap"
+                                   % (seat_arg, json_out))
+    if rc != 0:
+        distill["problems"].append("the solver refused the bundle %s (rc=%s): %s"
+                                   % (seat_arg, rc, " / ".join(one["tail"])[:240]))
+    return one
+
+
 def plan_doc(args, seats, spec, port, base, solver):
     tap_dir = os.path.join(args.out_dir, "tap")
     return {
@@ -514,6 +669,8 @@ def plan_doc(args, seats, spec, port, base, solver):
         "sets": {"coding": args.coding_set, "confirm": args.confirm_set, "eval": args.eval_set},
         "hint": {"teacher_cache": args.teacher_cache, "allow_self_hint": bool(args.self_hint),
                  "reference_teacher": bool(args.reference_teacher), "focus_failed": bool(args.focus_failed)},
+        "distill_code_tokens": bool(args.code_tokens), "code_tokens_max_new": int(args.code_tokens_max_new),
+        "bundle": {"asked": bool(len(seats) > 1 and int(args.rank) > 1), "seats": seats, "rank": int(args.rank)},
         "seat_asset_prefixes": {one: seat_asset_prefix(one) for one in seats},
         "solver_python": solver, "windows": {}, "dry_run": bool(args.dry_run),
     }
@@ -561,6 +718,14 @@ def main(argv=None):
     ap.add_argument("--solver-python", dest="solver_python", default=os.environ.get(pilot.SOLVER_ENV, ""),
                     help="the interpreter carrying torch and gguf; empty probes for one without touching a card")
     ap.add_argument("--rank", type=int, default=1)
+    ap.add_argument("--distill-code-tokens", dest="code_tokens", action="store_true",
+                    help="with a teacher, take each pair a third way too: [question + the correct code] against "
+                         "[hint + question + the same code], both prefilled and answered with one token, so the "
+                         "tokens that write the code are the tokens the difference is fitted on. The same suffix "
+                         "alignment as the question-only pairs; see code_token_items")
+    ap.add_argument("--code-tokens-max-new", dest="code_tokens_max_new", type=int, default=1,
+                    help="tokens the teacher-forced asks answer with (default 1: the prefill is the point, not the "
+                         "answer)")
     ap.add_argument("--rows", type=int, default=256, help="activation rows the solver may fit")
     ap.add_argument("--tap-cap", dest="tap_cap", type=int, default=2048, help="rows per seat per window")
     ap.add_argument("--max-tokens", dest="max_tokens", type=int, default=512)
@@ -609,6 +774,40 @@ def main(argv=None):
         doc["missing"].append("--boot would start %s, which is not the reload build %s (or pass --install-stage)"
                               % (doc["binaries"]["stage_md5"] or "?", STAGE_MD5_WANTED))
 
+    # The fork's block rule, asked once for every seat this cycle names.  `--make-base` is how every seat in this
+    # runner gets its base (bundle or not), and `l8_fork.py:418` refuses nine of this mother's 48 layers outright --
+    # the ones whose `ffn_down_exps` is `Q2_0` (64 values, not 32: ggml-common.h:187).  Layer 8 is seat 8:370, the one
+    # the Phase A desk run lost.  A mother that will not answer answers `None` and says nothing.
+    seats_cut = b2.cut_rules_or_none(args.mother_gguf, [(int(str(one).split(":")[0]), int(str(one).split(":")[1]))
+                                                        for one in seats])
+    doc["seats_cut"] = seats_cut
+    uncuted = []
+    if seats_cut is not None:
+        uncuted = [one["layer"] for one in seats_cut["layers"] if not one["cut_ok"]]
+
+    # A bundle (several seats, a rank above 1) is priced from the mother's header before a single question is asked.
+    # The two questions are the solver's own -- one bank per run of neighbouring experts (l8_fork.py:218-241), rank
+    # bounded by that bank's row count (bank_split.hpp:2475) -- and learning them at the solver would mean five
+    # minutes of asking first.  A mother this run cannot read is `can: null`, not a refusal: the solver reads it
+    # itself, and the desk would rather see the cycle than the probe.
+    if doc["bundle"]["asked"]:
+        try:
+            doc["bundle"].update(bundle_preflight(args.mother_gguf, seats, int(args.rank)))
+        except SystemExit as exc:
+            doc["bundle"].update({"can": False, "why": str(exc)})
+        except Exception as exc:                                  # noqa: BLE001 - a header is data, not a verdict
+            doc["bundle"].update({"can": None, "why": "%s: %s" % (type(exc).__name__, exc),
+                                  "note": "the header probe could not answer, so the solver will price the bundle "
+                                          "itself (l8b2_distill.py bundle_main)"})
+        if doc["bundle"].get("can"):
+            doc["bundle"].update({"prefix": bundle_asset_prefix(seats),
+                                  "ledger": bundle_ledger_path(args.out_dir, seats),
+                                  "json": bundle_json_path(args.out_dir, seats),
+                                  # one rank term is 18.75 MiB of basis and fold_setup halves the reservation
+                                  # (delta_fold.hpp:103-110), so 128 -- the default -- holds three of them and a
+                                  # rank-4 bank answers Why::BasisOverCap.  256 is the clamp's ceiling.
+                                  "fold_mib": 256 if int(args.rank) >= 4 else 0})
+
     align_plan = (not args.align_per_item_off) and (bool(args.align_per_item) or bool(args.focus_failed))
     doc["hint"]["align_per_item"] = align_plan
     if args.dry_run:
@@ -653,9 +852,29 @@ def main(argv=None):
                                    "in front -> rotate, and the pair manifest carries shift = the endpoint's two "
                                    "prompt_tokens apart, so the fit reads the same task tokens on both sides instead "
                                    "of twelve questions piled onto token_pos" % args.per_item_cap)
+        if bool(args.code_tokens):
+            doc["cycle"].append("with --distill-code-tokens each pair is taken twice more: [question + the correct "
+                                 "code] and [reference + question + the same code], both answered with %d token, so "
+                                 "the suffix the solver joins on runs through the code the answer is made of "
+                                 "(code_token_items)" % args.code_tokens_max_new)
+        if doc["bundle"]["asked"]:
+            doc["cycle"].append("bundle: one solver call for %d seats (--seat %s --rank %d), one forked base bank of "
+                                 "%d rows and one fold ledger of %d lines at %s; one bank is one run of neighbouring "
+                                 "experts (l8_fork.py:218-241) and that bank's row count bounds the rank "
+                                 "(bank_split.hpp:2475)%s"
+                                 % (len(seats), ",".join(seats), args.rank, len(seats), len(seats),
+                                    bundle_ledger_path(args.out_dir, seats),
+                                    ", so the boot carries FNX_PF_DELTA_FOLD_MIB=256"
+                                    if int(args.rank) >= 4 else ""))
         dry = list(doc["missing"]) + list(solver.get("problems") or [])
         if not solver.get("path"):
             dry.append("no interpreter this run probed imports torch and gguf: name one with --solver-python")
+        if doc["bundle"].get("can") is False:
+            dry.append("the bundle is refused: %s" % doc["bundle"].get("why"))
+        for layer in uncuted:
+            rule = [one for one in (seats_cut or {}).get("layers", []) if int(one["layer"]) == int(layer)]
+            dry.append("layer %s cannot be crystallized: %s"
+                       % (layer, (rule[0]["why"] if rule else "the fork refuses it")))
         doc["dry_run_problems"] = dry
         judge(doc)
         if args.json_out:
@@ -672,6 +891,8 @@ def main(argv=None):
     apply_step = {"problems": [], "skipped": True}
     aborted = ""
     try:                                                # << 8b-3 hands the stage back either way
+        if doc["bundle"].get("can") is False:
+            startup.append("the bundle is refused before a single question is asked: %s" % doc["bundle"].get("why"))
         if args.boot:
             if args.install_stage:
                 built = os.path.join(pilot.REPO, "build_sm75", "src", "split", "strata-split-2")
@@ -693,7 +914,8 @@ def main(argv=None):
                 leaf.write("# 8b-3: the boot of this run notes no difference; a reload with no ledger means this file.\n")
             proc, env, problem = pilot.boot(port, args.conf, run_json, os.path.join(args.out_dir, "engine_online.log"),
                                             tap_dir, args.catalog, spec, args.tap_cap, out_dir=args.out_dir,
-                                            fold_src=boot_ledger)
+                                            fold_src=boot_ledger,
+                                            fold_mib=int(doc["bundle"].get("fold_mib") or 0))
             if problem:
                 startup.append(problem)
             code, waited = pilot.wait_health(port, True, args.boot_wait, step=5)
@@ -819,7 +1041,7 @@ def main(argv=None):
             doc["hint"]["align_per_item"] = align
             pairs_doc = {"mode": "per_item_suffix" if align else "whole_pass",
                          "manifest": pair_manifest_path(args.out_dir), "asked": 0, "ids": [], "uncovered": [],
-                         "windows": [], "problems": []}
+                         "windows": [], "problems": [], "code_tokens": bool(args.code_tokens)}
             if align:
                 # One question per window on both sides.  Then a row in the plain window can only be that question's
                 # token, the hinted window's same token sits `H` places higher (H = the endpoint's two prompt_tokens
@@ -853,8 +1075,14 @@ def main(argv=None):
                     os.makedirs(pair_dir, exist_ok=True)
                 for one in chosen:
                     safe = leaf_name(one)
-                    single, _n = narrow_items(args.coding_set, [one],
-                                              os.path.join(args.out_dir, "pairs", "%s.plain.jsonl" % safe))
+                    plain_leaf = os.path.join(args.out_dir, "pairs", "%s.plain.jsonl" % safe)
+                    if args.code_tokens:
+                        # both sides of the pair carry the same code block at the same end of the prompt, so the
+                        # suffix the solver joins on runs through the answer's own tokens
+                        single, _n = code_token_items(args.coding_set, [one], want, plain_leaf,
+                                                      args.code_tokens_max_new)
+                    else:
+                        single, _n = narrow_items(args.coding_set, [one], plain_leaf)
                     _pt, plain_meta = ask_texts(base, single, os.path.join(args.out_dir, "pairs",
                                                                            "resp_%s_plain.jsonl" % safe),
                                                 "pair_plain_%s" % safe, args.temperature, args.max_tokens,
@@ -898,6 +1126,12 @@ def main(argv=None):
                                                    os.path.join(args.out_dir, "resp_hinted.jsonl"))
                     doc["pass_hinted"] = grade_only(port, merged_set, merged_resp,
                                                     os.path.join(args.out_dir, "grade_hinted.json"), "hinted")
+                    if args.code_tokens:
+                        doc["pass_hinted"]["note"] = (
+                            "the hinted pair asks are teacher-forced prefills answered with %d token "
+                            "(--distill-code-tokens), so this score says nothing about the answer: the pairs exist to "
+                            "record the tokens that write the code, and the coding set is graded before / after the "
+                            "swap instead" % args.code_tokens_max_new)
                     doc["hint"]["set"] = "set_hinted.jsonl (merged from %d single-question pair(s))" % len(chosen)
                     closed_b = {}
             if not align:
@@ -930,7 +1164,13 @@ def main(argv=None):
                     os.remove(stale)
                 except OSError:
                     pass
-            for seat in seats:
+            bundle = bool(doc["bundle"].get("asked"))
+            if bundle:
+                # one call, one bank, one ledger of N lines: see solve_bundle
+                ledgers.append(bundle_ledger_path(args.out_dir, seats))
+                distill["seats"].append(solve_bundle(distill, args, seats, solver_ns, solver.get("path") or "",
+                                                     tap_a, tap_b, tap_pairs))
+            for seat in ([] if bundle else seats):
                 json_out = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
                 # A seat the pass never fired in has no rows to fit in either window, and the solver says so by
                 # refusing a 64-byte header (l8b2_distill.py reads tap rows or dies).  `l2: dyn` moves seats between
@@ -965,21 +1205,9 @@ def main(argv=None):
                     if isinstance(got, dict):
                         one["ok"] = bool(got.get("ok"))
                         # l8b2_distill.py answers in its own books - distilled / crystallized / base - and a flat name
-                        # read off the top level is None: these are the keys the solver writes (:800-:1030 of it).
-                        books = {"mse_before": ("distilled", "before_mse"), "mse_after": ("distilled", "after_mse"),
-                                 "removed_pct": ("distilled", "removed_pct"), "elapsed_s": ("distilled", "seconds"),
-                                 "peak_alloc_mib": ("distilled", "peak_alloc_mib"),
-                                 "peak_reserved_mib": ("distilled", "peak_reserved_mib"),
-                                 "peak_vram_mib": ("distilled", "peak_alloc_mib"),
-                                 "card_used_delta_mib": ("distilled", "card_used_delta_mib"),
-                                 "encode_rc": ("crystallized", "encode_rc"),
-                                 "crc_problems": ("crystallized", "crc_problems"),
-                                 "restoration_rel_l2": ("crystallized", "restoration_rel_l2"),
-                                 "delta_bank": ("crystallized", "bank"), "base_bank": ("base", "bank")}
-                        for name, (book, key) in books.items():
-                            where = got.get(book)
-                            if isinstance(where, dict) and key in where:
-                                one[name] = where[key]
+                        # read off the top level is None: `read_solver_books` knows where each figure lives, and the
+                        # bundle writes the same three books with the aggregate figures.
+                        read_solver_books(got, one)
                         for key in ("guards", "mother_ro", "rank", "tap"):
                             if key in got:
                                 one[key] = got[key]

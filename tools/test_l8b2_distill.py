@@ -572,6 +572,390 @@ class PlanAndBank(unittest.TestCase):
         del tmp
 
 
+class SubByteWalk(unittest.TestCase):
+    """Strata's own 1-bit and 2-bit types -- ggml 41 / 42 -- which this box's `gguf` package has never heard of.
+
+    The Phase A desk run of 2026-12-29 lost seat 8:370 to exactly this: nine of the mother's 144 expert tensors are
+    Q2_0 (every one of them a `ffn_down_exps.weight`, at blk.1 / 8 / 10 / 12 / 13 / 20 / 21 / 30 / 36), and
+    `getattr(GGMLQuantizationType, "Q2_0")` answered AttributeError inside `dequant_flat`."""
+
+    def test_one_block_walks_the_bits_the_engine_walks(self):
+        import numpy as np
+        one = np.float16(1.0).tobytes()                       # fp16 0x3c00, little endian: d = 1.0
+        q2 = gb.sub2_flat(np, one + bytes([0b11100100] * 16), "Q2_0")
+        self.assertEqual(q2.size, 64, "a Q2_0 block is 18 bytes and 64 values (ggml-common.h:183-192)")
+        self.assertEqual(q2[:4].tolist(), [-1.0, 0.0, 1.0, 2.0],
+                         "dequantize_row_q2_0 (ggml-quants.c:439-455) takes 2 bits at a time, low bits first, and "
+                         "answers (code - 1) * d")
+        self.assertTrue(np.allclose(q2, np.tile(np.array([-1.0, 0.0, 1.0, 2.0], dtype=np.float32), 16)))
+        q1 = gb.sub2_flat(np, one + bytes([0b00000101] * 16), "Q1_0")
+        self.assertEqual(q1.size, 128, "a Q1_0 block is 18 bytes and 128 values")
+        self.assertEqual(q1[:8].tolist(), [1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+                         "dequantize_row_q1_0 answers one bit per value: bit set is d, clear is -d")
+        half = np.float16(0.5).tobytes()
+        self.assertTrue(np.allclose(gb.sub2_flat(np, half + bytes([0b11100100] * 16), "Q2_0"), q2 * 0.5),
+                        "the fp16 at the head of the block is the scale, and nothing else moves")
+
+    def test_an_independent_bit_walk_and_every_chunk_size_agree(self):
+        """The walk is one loop over one block; the chunking is a memory shape, not a different answer.
+
+        It chunks because the desk of 2026-12-29 watched a whole row through one broadcast temporary stall for
+        minutes under the live engine's reclaim pressure (/proc/vmstat compact_stall 107,899) where the same walk
+        over 4096 blocks answers in 0.15 s."""
+        import numpy as np
+        rng = np.random.default_rng(11)
+        raw = b"".join(np.float16(float(v)).tobytes() + bytes(rng.integers(0, 256, 16, dtype=np.uint8))
+                       for v in (0.5, -0.25, 3.0, 0.0))
+
+        def plain_walk(raw, name):
+            qk, per = (64, 4) if name == "Q2_0" else (128, 8)
+            out = []
+            for off in range(0, len(raw), 18):
+                blk = raw[off:off + 18]
+                d = float(np.frombuffer(blk[0:2], dtype=np.float16).astype(np.float32)[0])
+                for j in range(qk):
+                    byte = blk[2 + j // per]
+                    if name == "Q2_0":
+                        out.append((((byte >> ((j % 4) * 2)) & 3) - 1) * d)
+                    else:
+                        out.append(d if (byte >> (j % 8)) & 1 else -d)
+            return out
+
+        for name in ("Q2_0", "Q1_0"):
+            for chunk in (1, 2, 3, 4096):
+                mine = gb.sub2_flat(np, raw, name, chunk=chunk).tolist()
+                self.assertEqual(mine, plain_walk(raw, name), "%s walked differently at chunk %d" % (name, chunk))
+        with self.assertRaises(SystemExit):
+            gb.sub2_flat(np, b"\0" * 17, "Q2_0")             # a row is a whole number of blocks
+
+    def test_a_type_nobody_can_name_is_refused_rather_than_guessed(self):
+        with self.assertRaises(SystemExit) as caught:
+            gb.dequant_flat(b"\0" * 18, "not_a_quant_type")
+        self.assertIn("stops here", str(caught.exception),
+                      "a guessed byte layout is how a bank full of noise gets crystallized")
+
+    def test_every_expert_type_the_mother_carries_decodes_one_real_row(self):
+        """48 layers x 3 matrices, read out of the header, and one real row per distinct type.
+
+        Header census only (l7_hints.parse_shard promises "Payload bytes read: 0"), and the decode asks for one
+        expert's own slice -- never a layer, never a whole tensor (the mother's own tensors run to gigabytes and the
+        live 8010 is holding the page cache)."""
+        import collections
+        import l7_hints as lh
+        import l8_fork as lf
+        import l8b2_pilot as gp
+        mother = os.environ.get("STRATA_MOTHER_GGUF") or gp.MOTHER_DEFAULT
+        if not os.path.exists(mother):
+            self.skipTest("the mother shard is not mounted: %s" % mother)
+        paths = lf.resolve_mother_shards(mother)
+        kv = (lh.parse_shard(paths[0]) or {}).get("kvs") or {}
+        arch = str(kv.get("general.architecture") or "")
+        nexp = int(kv.get("%s.expert_count" % arch) or 0)
+        nlayers = int(kv.get("%s.block_count" % arch) or 0)
+        self.assertTrue(nexp and nlayers, "the mother names no expert_count / block_count")
+        seen, first = collections.Counter(), {}
+        reader = lf.MotherSet(paths)
+        try:
+            for layer in range(nlayers):
+                for which in lf.TENSOR_WHICH:
+                    name = str(reader.type_of(lf.tensor_name(layer, which)))
+                    seen[name] += 1
+                    first.setdefault(name, (layer, which))
+        finally:
+            reader.close()
+        self.assertEqual(sum(seen.values()), 3 * nlayers, "one gate / up / down per layer, and no other expert tensor")
+        self.assertEqual(seen.get("Q2_0"), 9, "the nine `ffn_down_exps.weight` that broke the Phase A desk run "
+                                              "(blk.1/8/10/12/13/20/21/30/36): %s" % dict(seen))
+        self.assertEqual(sorted(seen), sorted(["IQ3_XXS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ4_XS", "Q2_0"]),
+                         "a new quant in the mother is a new decoder, not a silent wrong answer: %s" % dict(seen))
+        import numpy as np
+        reader = lf.MotherSet(paths)
+        tmp = _tmp("l8b2-types-")
+        try:
+            for name in sorted(first):
+                layer, which = first[name]
+                expert = 370 if name == "Q2_0" else 0          # the seat the desk run actually asked for
+                got = lf.read_expert_block(reader, layer, expert, which, nexp)
+                self.assertEqual(str(got["type"]), name)
+                vals = gb.dequant_flat(got["bytes"], got["type"])
+                self.assertEqual(vals.size, int(got["per_values"]), "%s answered the wrong value count" % name)
+                self.assertTrue(np.isfinite(vals).all(), "%s decoded a NaN: the walk does not match the bytes" % name)
+                self.assertTrue(float(np.abs(vals).max()) > 0.0, "%s decoded silence" % name)
+                del vals
+        finally:
+            reader.close()
+            os.rmdir(tmp)
+
+    def test_the_ggml_the_engine_links_agrees_bit_for_bit(self):
+        """The pinned oracle (logs/tmp/s8b2_deq_pin, built against the engine's own ggml) is the last word."""
+        import l8_fork as lf
+        import l8b2_pilot as gp
+        oracle, mother = gb.DEQ_ORACLE, (os.environ.get("STRATA_MOTHER_GGUF") or gp.MOTHER_DEFAULT)
+        if not os.path.isfile(oracle):
+            self.skipTest("the pinned oracle is not built: %s" % oracle)
+        if not os.path.exists(mother):
+            self.skipTest("the mother shard is not mounted: %s" % mother)
+        paths = lf.resolve_mother_shards(mother)
+        import l7_hints as lh
+        kv = (lh.parse_shard(paths[0]) or {}).get("kvs") or {}
+        arch = str(kv.get("general.architecture") or "")
+        nexp = int(kv.get("%s.expert_count" % arch) or 0)
+        tmp = _tmp("l8b2-oracle-")
+        reader = lf.MotherSet(paths)
+        try:
+            got = lf.read_expert_block(reader, 1, 370, "down", nexp)      # Q2_0, the type venv gguf cannot name
+            self.assertEqual(str(got["type"]), "Q2_0")
+            check = gb.oracle_check(oracle, got["type"], got["per_values"], got["bytes"], tmp)
+            self.assertTrue(check["asked"], check.get("why"))
+            self.assertTrue(check["ok"], "the engine's ggml and the python walk disagree: %s" % check.get("why"))
+            self.assertEqual(check["worst_abs_diff"], 0.0)
+            self.assertEqual(int(check["values"]), int(got["per_values"]))
+        finally:
+            reader.close()
+            for leaf in os.listdir(tmp):
+                os.unlink(os.path.join(tmp, leaf))
+            os.rmdir(tmp)
+
+
+class Bundle(unittest.TestCase):
+    """N neighbours, one bank, rank up to `min(N, 8)`: what Step 8b-5 crystallizes when one seat cannot."""
+
+    def test_a_seat_list_is_read_in_the_order_it_was_asked(self):
+        self.assertEqual(gb.parse_seat_list("24:370"), [(24, 370)], "one seat stays one seat, exactly as before")
+        self.assertEqual(gb.parse_seat_list(" 8:370 , 8:371 ,8:372"), [(8, 370), (8, 371), (8, 372)])
+        self.assertEqual(gb.parse_seat_list("24:370,24:370"), [(24, 370)],
+                         "one seat written twice would ask the encoder for a rank nobody meant to buy")
+        for bad in ("", ",", "24", "a:b", "24:370;24:371", "-1:370"):
+            with self.assertRaises(SystemExit, msg=bad):
+                gb.parse_seat_list(bad)
+
+    def test_a_two_row_diff_is_laid_out_row_by_row(self):
+        import numpy as np
+        tmp = _tmp()
+        path = os.path.join(tmp, "two.safetensors")
+        arr = np.arange(2 * CHANS, dtype=np.float32).reshape(2, CHANS)
+        off, nbytes = gb.write_safetensors(path, "delta_wide", arr)
+        with open(path, "rb") as f:
+            (hlen,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(hlen).rstrip(b" "))
+            self.assertEqual(header["delta_wide"]["shape"], [2, CHANS],
+                             "the diff's own row count is what bounds the rank (bank_split.hpp:2475)")
+            self.assertEqual(header["delta_wide"]["data_offsets"], [0, 2 * CHANS * 4])
+            self.assertEqual(nbytes, 2 * CHANS * 4)
+            f.seek(off)
+            back = np.frombuffer(f.read(2 * CHANS * 4), dtype="<f4").reshape(2, CHANS)
+            self.assertTrue(np.array_equal(back, arr), "row 1 must not start where row 0's bytes end by luck")
+        # and one seat's diff still says [1, chans], which is what every earlier run wrote
+        one_path = os.path.join(tmp, "one.safetensors")
+        gb.write_safetensors(one_path, "delta_wide", np.arange(CHANS, dtype=np.float32))
+        with open(one_path, "rb") as f:
+            (hlen,) = struct.unpack("<Q", f.read(8))
+            self.assertEqual(json.loads(f.read(hlen).rstrip(b" "))["delta_wide"]["shape"], [1, CHANS])
+        del tmp
+
+    def test_a_bank_of_two_rows_reads_back_two_different_rows(self):
+        """One shared basis, one coefficient set per seat row -- and the old keys still name the first row.
+
+        A fold that read the first row's coefficients for both seats would look exactly as healthy and teach one
+        expert somebody else's difference."""
+        import numpy as np
+        tmp = _tmp()
+        rank, chans = 2, 64
+        basis = np.arange(rank * chans, dtype=np.float32).reshape(rank, chans) / 100.0
+        coefs = [np.array([0.25, -0.5], dtype="<f4"), np.array([-1.5, 2.0], dtype="<f4")]
+        meta_row = int(1e9)
+        bank, rows = os.path.join(tmp, "two.bank128"), []
+        with open(bank, "wb") as f:
+            off = 0
+            for coef in coefs:
+                f.write(coef.tobytes())
+                rows.append({"row_id": 948 + len(rows), "off_in_bank": off, "bytes": rank * 4, "dtype": "f32",
+                             "quant": "f32", "crc64": kc.crc64_hex(coef.tobytes())})
+                off += rank * 4
+            f.write(basis.astype("<f4").tobytes())
+            rows.append({"row_id": meta_row, "off_in_bank": off, "bytes": rank * chans * 4, "dtype": "f32",
+                         "quant": "f32", "crc64": kc.crc64_hex(basis.astype("<f4").tobytes())})
+        idx_path = os.path.join(tmp, "two.bank128.idx")
+        kc.dump_json(idx_path, {"magic": "FNBX", "bank_bytes": 134217728, "rows": rows})
+        back = gb.read_delta_bank(idx_path, bank, rank, chans)
+        self.assertEqual([int(one["row_id"]) for one in back["per_row"]], [948, 949])
+        self.assertEqual(back["crc_problems"], [])
+        for index, coef in enumerate(coefs):
+            want = (coef[:, None] * basis).sum(axis=0)
+            self.assertTrue(np.allclose(back["per_row"][index]["restored"], want),
+                            "row %d folded the wrong coefficients" % index)
+        self.assertFalse(np.allclose(back["per_row"][0]["restored"], back["per_row"][1]["restored"]))
+        self.assertEqual(back["row_id"], 948, "the pre-8b-5 keys keep naming the first payload row")
+        self.assertTrue(np.allclose(back["restored"], back["per_row"][0]["restored"]))
+        del tmp
+
+    def _mother(self):
+        import l8b2_pilot as gp
+        mother = os.environ.get("STRATA_MOTHER_GGUF") or gp.MOTHER_DEFAULT
+        if not os.path.exists(mother):
+            self.skipTest("the mother shard is not mounted: %s" % mother)
+        return mother
+
+    def _main(self, argv):
+        import contextlib
+        stream, old = io.StringIO(), sys.stdout
+        try:
+            sys.stdout = stream
+            rc = gb.main(argv)
+        finally:
+            sys.stdout = old
+        return rc, stream.getvalue()
+
+    def test_scattered_seats_are_refused_before_the_card_and_the_fork(self):
+        """`24:370,40:449` are four good seats and one bank cannot hold them: l8_fork.py:218-241."""
+        tmp = _tmp()
+        argv = ["--seat", "24:370,40:449", "--mother-gguf", self._mother(), "--rank", "4", "--make-base",
+                "--device", "cpu", "--out-dir", tmp, "--dry-run"]
+        with self.assertRaises(SystemExit) as caught:
+            self._main(argv)
+        why = str(caught.exception)
+        self.assertIn("l8_fork.py:218-241", why)
+        self.assertIn("24:370,24:371,24:372,24:373", why, "the refusal has to name a shape that would work")
+        self.assertIn("--rank 1", why)
+        self.assertEqual(os.listdir(tmp), [], "a refusal writes nothing")
+        del tmp
+
+    def test_rank_above_the_seat_count_is_refused_before_the_card(self):
+        tmp = _tmp()
+        argv = ["--seat", "8:370,8:371", "--mother-gguf", self._mother(), "--rank", "4", "--make-base",
+                "--device", "cpu", "--out-dir", tmp, "--dry-run"]
+        with self.assertRaises(SystemExit) as caught:
+            self._main(argv)
+        why = str(caught.exception)
+        self.assertIn("rank 4 over 2 seat row(s)", why)
+        self.assertIn("bank_split.hpp:2475", why)
+        self.assertIn("DA_RANK_MAX", why, "the fold's own ceiling is the other half of the answer")
+        self.assertEqual(os.listdir(tmp), [])
+        del tmp
+
+    def test_a_bundle_of_four_neighbours_prices_itself_without_touching_a_card(self):
+        # Layer 24, not 8: a bundle also needs a base the fork can *cut*, and blk.8's `ffn_down_exps` is `Q2_0`
+        # (64 values, not 32) -- the refusal the two tests below hold.
+        tmp = _tmp()
+        argv = ["--seat", "24:370,24:371,24:372,24:373", "--mother-gguf", self._mother(), "--rank", "4", "--make-base",
+                "--device", "cpu", "--out-dir", tmp, "--json-out", os.path.join(tmp, "plan.json"), "--dry-run"]
+        rc, text = self._main(argv)
+        self.assertEqual(rc, 0, text)
+        doc = json.loads(text)
+        self.assertEqual(doc["stage"], "8b-2.distill.bundle")
+        self.assertEqual(doc["rank"], 4)
+        self.assertEqual([one["row"] for one in doc["seats"]],
+                         [gb.kc.row_of(24, expert, doc["mother"]["experts"]) for expert in (370, 371, 372, 373)])
+        self.assertEqual(doc["would"]["rows_of_one_bank"], 4)
+        self.assertEqual(doc["would"]["diff_rows"], [4, doc["mother"]["chans"]])
+        self.assertEqual(doc["mother_ro"], [], "a dry run read the header and left the mother alone")
+        self.assertIn("FNX_PF_DELTA_FOLD_MIB", json.dumps(doc["bundle"]), "rank 4 needs the tier budget opened")
+        self.assertEqual(doc["fork_block_rule"]["ok"], True, "the plan carries the rule it checked")
+        self.assertEqual(os.listdir(tmp), [], "the plan printed; nothing was cut")
+        del tmp
+
+    def test_a_q2_0_bundle_is_refused_before_the_fit_it_would_have_won(self):
+        """Four neighbours of one layer, one legal run, rank legal -- and still no bank: the layer has no cuttable base.
+
+        Measured on the 5070 (2026-12-29, logs/tmp/s8b10_bundle8*): `8:370..373` fitted -64.35% .. -66.45% and died at
+        `l8_fork.py:418` ninety seconds later.  The refusal costs one header parse, so it comes first."""
+        tmp = _tmp()
+        argv = ["--seat", "8:370,8:371,8:372,8:373", "--mother-gguf", self._mother(), "--rank", "4", "--make-base",
+                "--device", "cpu", "--out-dir", tmp, "--dry-run"]
+        with self.assertRaises(SystemExit) as caught:
+            self._main(argv)
+        why = str(caught.exception)
+        self.assertIn("cannot be crystallized at all", why)
+        self.assertIn("Q2_0", why, "the quantization is the fact")
+        self.assertIn("64 values in one block, not 32", why, "and the block width is why it matters")
+        self.assertIn("expert_fill.hpp:156", why)
+        self.assertIn("l8_fork.py:418", why)
+        self.assertIn("24:370,24:371,24:372,24:373", why, "the shape that would have worked")
+        self.assertEqual(os.listdir(tmp), [], "a refusal writes nothing")
+        del tmp
+
+    def test_one_seat_on_a_q2_0_layer_is_refused_before_the_card(self):
+        """Rank 1 is no way out of it: `--make-base` still cuts a row, and layer 8 has no row the tier can slice."""
+        sentinels = []
+
+        def refuse(*args, **kw):
+            sentinels.append("walked past the block rule")
+            raise AssertionError("read_seat / gpu_guards ran: the block rule did not happen first")
+
+        real_read, real_guards = gb.read_seat, gb.gpu_guards
+        try:
+            gb.read_seat, gb.gpu_guards = refuse, refuse
+            with self.assertRaises(SystemExit) as caught:
+                gb.main(["--seat", "8:370", "--mother-gguf", self._mother(), "--out-dir", "/tmp",
+                         "--make-base", "--rank", "1", "--device", "cpu", "--dry-run"])
+            why = str(caught.exception)
+            self.assertIn("8:370 cannot be crystallized at all", why)
+            self.assertIn("Q2_0", why)
+            self.assertEqual(sentinels, [], "the refusal is the first thing the solver does")
+        finally:
+            gb.read_seat, gb.gpu_guards = real_read, real_guards
+        self.assertIsNone(gb.cut_rules_or_none("/nope", [(8, 370)]),
+                          "a mother this call cannot read answers nothing: the fork gives the verdict there instead")
+
+
+class ForkBlockRule(unittest.TestCase):
+    """The slice rule the identity base lives by, answered for every one of the mother's 48 layers.
+
+    `l8_fork.py:418` refuses a cut unless `ffn_down_exps` arrives in 32-value blocks, and nine of this mother's layers
+    carry `Q2_0` (`QK2_0 = 64`, engine/third_party/strata-ggml/ggml/src/ggml-common.h:187-192).  The probe has to name
+    the three matrices the way the mother's tensor-info array spells them -- `blk.8.ffn_down_exps.weight`, with the
+    `ffn_` prefix (`l8_fork.py:243`) -- because a table without it matches no matrix at all and then reports *every*
+    layer as uncutable.  That wrong direction is what this test pins."""
+
+    def _mother(self):
+        import l8b2_pilot as gp
+        mother = os.environ.get("STRATA_MOTHER_GGUF") or gp.MOTHER_DEFAULT
+        if not os.path.exists(mother):
+            self.skipTest("the mother shard is not mounted: %s" % mother)
+        return mother
+
+    def test_the_rule_answers_all_48_layers_and_names_exactly_the_nine_q2_0_ones(self):
+        mother = self._mother()
+        geom = gb.mother_geometry(mother)
+        ff = int(geom["ff"])
+        import l7_hints as lh
+        import l8_fork as lf
+        kv = (lh.parse_shard(lf.resolve_mother_shards(mother)[0]) or {}).get("kvs") or {}
+        nlayers = int(kv.get("%s.block_count" % geom["arch"]) or 0)
+        self.assertTrue(nlayers, "the mother names no block_count")
+        uncutable = []
+        for layer in range(nlayers):
+            rule = gb.expert_matrix_types(mother, layer)
+            self.assertEqual(sorted(rule["types"]), sorted(gb.FFN_WHICH),
+                             "layer %d: the header's own matrix names, prefix and all" % layer)
+            self.assertEqual(rule["ff_width"], ff, "layer %d read a different FF width than the mother's KV" % layer)
+            for which in gb.FFN_WHICH:
+                self.assertIsNotNone(rule["types"][which]["values_per_block"],
+                                     "layer %d's %s has no block size in the table the tool decodes with"
+                                     % (layer, which))
+            if not rule["cut_ok"]:
+                uncutable.append(int(layer))
+                self.assertIn("expert_fill.hpp:156", rule["why"], "layer %d" % layer)
+        self.assertEqual(uncutable, [1, 8, 10, 12, 13, 20, 21, 30, 36],
+                         "the uncutable layers are exactly the nine whose ffn_down_exps is Q2_0")
+
+    def test_layer_8_says_the_type_the_width_and_the_shape_that_works(self):
+        mother = self._mother()
+        eight, twentyfour = gb.expert_matrix_types(mother, 8), gb.expert_matrix_types(mother, 24)
+        self.assertEqual((eight["types"]["ffn_down_exps"]["type"], eight["types"]["ffn_down_exps"]["values_per_block"]),
+                         ("Q2_0", 64))
+        self.assertEqual((twentyfour["types"]["ffn_down_exps"]["type"],
+                          twentyfour["types"]["ffn_down_exps"]["values_per_block"]), ("IQ4_NL", 32))
+        self.assertTrue(twentyfour["cut_ok"], twentyfour["why"])
+        self.assertFalse(eight["cut_ok"])
+        for needle in ("l8_fork.py:418", "expert_fill.hpp:156", "24:370,24:371,24:372,24:373"):
+            self.assertIn(needle, eight["why"], needle)
+        self.assertFalse(gb.bundle_cut_rules(mother, [(8, 370), (8, 371)])["ok"])
+        self.assertTrue(gb.bundle_cut_rules(mother, [(24, 370), (24, 371), (24, 372), (24, 373)])["ok"])
+        self.assertEqual(len(gb.bundle_cut_rules(mother, [(8, 370), (24, 370)])["layers"]), 2,
+                         "a scattered table is checked layer by layer, not by the first seat")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
