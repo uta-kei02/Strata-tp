@@ -244,6 +244,12 @@ std::string l2fold_fields(long long took_ms) {
     // with only an engine restart left to tell them apart (logs/work.log:20217-20220).
     s += l2_num("arena_seats", (long long) fnx::l2::pf::fold_arena_seats());
     s += l2_num("no_mirror", (long long) fnx::l2::pf::fold_no_mirror());
+    // Step 8b-5: the decode half of the same question. `fired` counts the additions a *prompt* pass sent out, so a
+    // run whose prompt folded and whose tokens did not read as a success and looked like one; these two are the
+    // additions a decode window sent out, counted by the same rule (one per low-rank launch, rows covered beside
+    // it). Appended behind the columns that were already promised, and read by the same key=value walk.
+    s += l2_num("dec_fired", (long long) fnx::l2::pf::dec_fold_fired());
+    s += l2_num("dec_fired_rows", (long long) fnx::l2::pf::dec_fold_fired_rows());
     if (took_ms >= 0) s += l2_num("took_ms", took_ms);
     return s;
 }

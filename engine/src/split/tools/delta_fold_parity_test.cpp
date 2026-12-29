@@ -67,6 +67,11 @@
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
 //      0 rows" for both low-rank rows and then streamed them whole (run/20261222-022247/s3aon/strata-tp.log:155-156).
 //
+//  17. the same addition over a *decode* window (Step 8b-5) - the arithmetic is one thing and is already proven, so
+//      what this section holds still is the three figures that differ on that path: a compact row numbering, the
+//      window's own job record layout, and an activation the fold has to copy for itself. Plus the two rows that
+//      must not move: one nothing was agreed for, and one whose coefficients are all zero.
+//
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
 #include <algorithm>
@@ -392,6 +397,201 @@ static void add_check(const Shape& sh, int which, int card, int rank, const char
         }
     check(h_ok, std::string(tag) + ": an f16 row of the same values answers the same floats");
     (void) se;
+}
+
+// ------------------------------------------------------------------ 5a-dec. 17: the addition over a decode window
+//
+// Step 8b-5 let the difference ride a decode window too: src/l2_pf.hpp's dec_fold_apply(), called from
+// src/l2_dec.cu's fold_window(). The arithmetic is not a second thing -- delta_apply.hpp:20-22 wrote that half off
+// in advance ("the kernel takes x, basis, coef and out by pointer, so a later step can ... run it on a decode
+// window"), and add_check above is what proves it. Three figures *are* different on that path, and this section is
+// the regression for exactly those three:
+//
+//   1. the rows. A decode round answers a *compact* window: fill_round() hands gate|up's row, down's input row and
+//      down's answer row the same number, `used + q` (l2_dec.cu:399-437), where a prompt pass numbers rows by token.
+//      The addition therefore has to land this job's expert's difference on the answer row that compact number
+//      names, reading the activation row it names. Proven by walking one window twice -- once through the box's own
+//      job list, once through the record the kernel indexes -- and requiring the two answer arrays bit for bit.
+//   2. the record layout. The box writes Job [w, n, y[MAXT], out[MAXT]]; the kernel indexes the prompt pass's BigJob
+//      [w, n, y[PF_JOB], out[PF_JOB]]. Both put y[] at byte 8 and out[] at byte 72 of one and byte 264 of the other,
+//      so a Job cast to a BigJob reads *another record's* answer rows: that is what l2_dec.cu's upload_fold_jobs()
+//      is for, and the last two checks say so with offsets instead of with a comment. The engine build pins the two
+//      real layouts (l2_dec.cu:38-42 static_assert on MAXT <= PF_JOB and on both offsets), so the copies below
+//      cannot drift from src/kernels.hpp:19-38 without the tier refusing to compile.
+//   3. the activation. A decode round's down GEMM builds h = silu(gate) * up in shared memory and drops it
+//      (moe.cuh:611-617), so the fold supplies its own copy from the same swiglu_h16() the prompt pass uses: f16
+//      rows over the card's FF slice, which is the shape this band's reader wants (add_check's f16 half proves the
+//      reader and the f32 one agree).
+//
+// The last two are the rollback an operator reads on a live server: with the row not ok, or with every coefficient
+// zero, the window's answer rows come back exactly as the base GEMM wrote them. That is what
+// fold_reload_boundary() hands back at a quiet boundary (l2_pf.cu:3082), where every layer count goes to zero -- so
+// "rolled back" and "adds nothing" are the same claim, and it is checkable here.
+constexpr int DESK_PF_JOB = 64;    // kernels.hpp:28-32: the rows one big job can carry
+constexpr int DESK_MAXT = 16;      // model.hpp:47: the rows one decode window can hold
+struct DeskJob { int w; int n; int y[DESK_MAXT]; int out[DESK_MAXT]; };
+struct DeskBigJob { int w; int n; int y[DESK_PF_JOB]; int out[DESK_PF_JOB]; };
+
+static void dec_window_check(const Shape& sh, const char* tag) {
+    for (int card = 0; card < (int) sh.cards.size(); ++card) {
+        const std::string t = std::string(tag) + ":c" + std::to_string(card);
+        DeltaBand b;
+        std::string err;
+        if (!dfold::band_dn(sh.geo, card, b, err)) {
+            check(false, t + ": the decode window's band was refused: " + err);
+            continue;
+        }
+        // The two figures dec_fold_apply() compares the caller's window against (l2_pf.cu's dec_fold_apply): the
+        // band's columns and rows must be this window's down GEMM's own input and output widths, which for the tier
+        // are this card's FF slice and the model's width. Said here so a band that means somebody else's rows is
+        // caught before any of the arithmetic below is read as a pass.
+        const long long slice = (long long) (sh.cards[card].ff1 - sh.cards[card].ff0);
+        check(b.ncols == slice && b.rows_out == (long long) sh.cards[card].dn_n_out,
+              t + ": this card's down band is its FF slice wide and the model's answer rows tall");
+
+        // 21 compact rows over four experts: a rank-4 row, a rank-2 row carrying a whole MAXT of tokens of one
+        // expert, a row nothing was agreed for, a row whose coefficients are all zero, and a second visit to the
+        // rank-2 expert at other rows -- the kernel reads its table by the job's expert, not by the job's index.
+        const int NW = 5, NROWS = 21;
+        DeskJob box[NW];
+        for (int i = 0; i < NW; ++i) {
+            box[i].w = 0;
+            box[i].n = 0;
+            for (int q = 0; q < DESK_MAXT; ++q) { box[i].y[q] = -1; box[i].out[q] = -1; }
+        }
+        box[0].w = 0; box[0].n = 1;
+        box[0].y[0] = 0; box[0].out[0] = 0;
+        box[1].w = 1; box[1].n = DESK_MAXT;
+        for (int q = 0; q < DESK_MAXT; ++q) { box[1].y[q] = 1 + q; box[1].out[q] = 1 + q; }
+        box[2].w = 2; box[2].n = 1;
+        box[2].y[0] = 17; box[2].out[0] = 17;
+        box[3].w = 3; box[3].n = 1;
+        box[3].y[0] = 18; box[3].out[0] = 18;
+        box[4].w = 1; box[4].n = 2;
+        box[4].y[0] = 19; box[4].y[1] = 20;
+        box[4].out[0] = 19; box[4].out[1] = 20;
+
+        // The widening itself, the way l2_dec.cu:upload_fold_jobs() does it: what is already there, copied, and
+        // nothing read past n.
+        DeskBigJob big[NW];
+        for (int i = 0; i < NW; ++i) {
+            big[i].w = box[i].w;
+            big[i].n = box[i].n;
+            for (int q = 0; q < DESK_PF_JOB; ++q) { big[i].y[q] = -2; big[i].out[q] = -2; }
+            for (int q = 0; q < box[i].n; ++q) { big[i].y[q] = box[i].y[q]; big[i].out[q] = box[i].out[q]; }
+        }
+        bool widened = true;
+        for (int i = 0; i < NW && widened; ++i)
+            for (int q = 0; q < box[i].n; ++q)
+                if (big[i].w != box[i].w || big[i].y[q] != box[i].y[q] || big[i].out[q] != box[i].out[q]) widened = false;
+        check(widened, t + ": widening a window's rows keeps every expert, activation row and answer row");
+
+        // The tables, one per expert the window names. Expert 2 has nothing agreed (ok = 0) and expert 3 has a rank
+        // of numbers that are all zero: both are the shape a rolled-back ledger leaves behind.
+        const std::size_t chans = sh.geo.chans;
+        std::vector<std::vector<float>> basis(4);
+        DeltaTab tabs[4];
+        unsigned long long x = 0x9E3779B97F4A7C15ull;
+        auto rnd = [&]() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            return (float) (((double) (x >> 11) / 9007199254740992.0) * 2.0 - 1.0);
+        };
+        for (int e = 0; e < 4; ++e) {
+            tabs[e] = DeltaTab{};
+            // The ranks are 4 / 2 / 1 / 1 rather than four wide ones because a basis is a row of the model's whole
+            // wide row, and on the wide shape a desk that asks for 14 of them asks for 275 MB of them.
+            const int rank = (e == 0) ? 4 : (e == 1 ? 2 : 1);
+            basis[e].assign((std::size_t) rank * chans, 0.f);
+            for (std::size_t i = 0; i < basis[e].size(); ++i) basis[e][i] = rnd() * 0.01f;
+            tabs[e].basis = basis[e].data();
+            tabs[e].chans = (long long) chans;
+            tabs[e].rank = rank;
+            tabs[e].ok = (e == 2) ? 0 : 1;
+            if (e != 3)
+                for (int j = 0; j < rank; ++j) tabs[e].coef[j] = rnd() * 0.2f;
+        }
+
+        // The activation: f16 rows of this card's FF slice, one per answer row of the window.
+        std::vector<unsigned short> hv((std::size_t) NROWS * (std::size_t) b.ncols);
+        for (std::size_t i = 0; i < hv.size(); ++i)
+            hv[i] = h16_of((int) ((i * 41u + 7u) % 33u) - 16);
+        b.x = hv.data();
+        b.x_f16 = 1;
+        b.x_stride = b.ncols;
+        b.x_col0 = 0;
+
+        // The rows the down GEMM answered, before anybody adds anything. Not zero, so "untouched" below is a fact
+        // about the addition and not an artefact of an empty array.
+        const long long out_stride = b.rows_out;
+        std::vector<float> base((std::size_t) NROWS * (std::size_t) out_stride);
+        for (std::size_t i = 0; i < base.size(); ++i)
+            base[i] = (float) ((int) ((i * 13u + 5u) % 29u) - 14) / 8.0f;
+
+        // Walk A: the box's own list, in the order the round filled it. Walk B: the record the kernel indexes. The
+        // two have to be the same array when they finish, or the fold is learning one window and answering another.
+        std::vector<float> want = base, got = base;
+        bool guarded = true;
+        for (int i = 0; i < NW; ++i) {
+            const DeltaTab& tb = tabs[box[i].w];
+            const DeltaTab& tg = tabs[big[i].w];
+            if (!tb.ok || !tb.basis) {
+                if (!tg.ok || !tg.basis) continue;
+                guarded = false;
+            }
+            for (int q = 0; q < box[i].n; ++q)
+                for (long long r = 0; r < out_stride; ++r)
+                    want[(size_t) box[i].out[q] * (size_t) out_stride + (size_t) r] +=
+                        fnx::da_row_token(b, tb, r, box[i].y[q]);
+        }
+        for (int i = 0; i < NW; ++i) {
+            const DeltaTab& tg = tabs[big[i].w];
+            if (!tg.ok || !tg.basis) continue;   // k_delta_apply's own guard (:54), kept literally
+            for (int q = 0; q < big[i].n; ++q)
+                for (long long r = 0; r < out_stride; ++r)
+                    got[(size_t) big[i].out[q] * (size_t) out_stride + (size_t) r] +=
+                        fnx::da_row_token(b, tg, r, big[i].y[q]);
+        }
+        check(guarded, t + ": both walks refuse the same rows the kernel refuses");
+        check(got == want,
+              t + ": a compact decode window adds the same floats through the kernel's record and the box's own");
+
+        // The rows that must not move: expert 2 (nothing agreed) and expert 3 (a rank of zeros). This is the
+        // rollback's whole contract, and it is why dec_fired can be 0 on a window whose band is perfectly good.
+        bool still_base = true;
+        for (int q = 0; q < 2; ++q) {
+            const int row = (q == 0) ? box[2].out[0] : box[3].out[0];
+            for (long long r = 0; r < out_stride; ++r)
+                if (got[(size_t) row * (size_t) out_stride + (size_t) r] != base[(size_t) row * (size_t) out_stride + (size_t) r])
+                    still_base = false;
+        }
+        check(still_base, t + ": a row nothing was agreed for, and a row of zero coefficients, keep the mother's answer");
+
+        // And the rows that must move: a rank-4 difference over a whole FF slice does not leave an answer row alone.
+        long long moved = 0;
+        for (long long r = 0; r < out_stride; ++r)
+            if (got[(size_t) box[0].out[0] * (size_t) out_stride + (size_t) r] !=
+                base[(size_t) box[0].out[0] * (size_t) out_stride + (size_t) r])
+                ++moved;
+        check(moved > out_stride * 9 / 10,
+              t + ": a rank-4 row moves nearly every answer row it covers (" + std::to_string(moved) + " of " +
+                  std::to_string(out_stride) + ")");
+
+        // The trap the widening exists for: out[] is at byte 72 of a Job and byte 264 of a BigJob, so reading the
+        // box's record where the kernel reads its own lands on a *different record's* bytes.
+        const long long job_out_at = (long long) ((const char*) &box[0].out[0] - (const char*) &box[0]);
+        const long long big_out_at = (long long) ((const char*) &big[0].out[0] - (const char*) &big[0]);
+        check(job_out_at == 8 + 4 * (long long) DESK_MAXT && big_out_at == 8 + 4 * (long long) DESK_PF_JOB &&
+                  job_out_at != big_out_at,
+              t + ": the two job records put out[] at byte " + std::to_string(job_out_at) + " and byte " +
+                  std::to_string(big_out_at));
+        int misread = 0;
+        std::memcpy(&misread, (const char*) &box[0] + big_out_at, sizeof(int));
+        check(misread != box[0].out[0],
+              t + ": a Job read as a BigJob would answer row " + std::to_string(misread) + " instead of row " +
+                  std::to_string(box[0].out[0]));
+    }
 }
 
 // ------------------------------------------------------------------ 5b. the masked half, added onto the answer
@@ -1957,6 +2157,7 @@ int main() {
         if (sh.build({{0, 32}, {32, 64}}, err)) {
             cover(sh, "small");
             base_check(sh, "small");
+            dec_window_check(sh, "small");
         } else
             check(false, "small shape: " + err);
     }
@@ -1970,6 +2171,7 @@ int main() {
                                                 " channels");
             cover(sh, "wide");
             base_check(sh, "wide");
+            dec_window_check(sh, "wide");
             // the three boundaries a seat can get wrong: end of gate, start of up, end of up, start of down
             DeltaBand g, d;
             std::string berr;

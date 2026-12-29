@@ -4,6 +4,7 @@
 #include "env.hpp"
 #include "kernels.hpp"
 #include "l2_offload.hpp"
+#include "l2_pf.hpp"
 #include "model.hpp"
 #include "dec_stats.hpp"
 #include "l2_sim_trace.hpp"
@@ -28,6 +29,16 @@ namespace {
 
 constexpr int ROWS = MAXT * TOPK;                        // the pairs one window can route: the box's lists are this wide
 constexpr size_t XQ_BYTES = (size_t) MAXT * q8_1_bytes(N);   // the window's activation rows, q8_1, as the card holds them
+
+// Step 8b-5: the difference the prompt pass folds goes onto a decode window too (src/l2_pf.hpp's dec_fold_apply).
+// The kernel that adds it indexes its job records as BigJob, while this path's job list is a Job: two layouts, whose
+// y[] and out[] do not sit at the same byte offsets, so a window's rows are widened into the other layout on the way
+// up rather than re-read as if the two were one. These are the three facts that make the widening legal. Nothing else
+// about the two layouts is assumed -- in particular nothing here assumes a Job is a prefix of a BigJob, which it is
+// not (the out[] of one is at byte 72 and of the other at byte 264).
+static_assert(MAXT <= PF_JOB, "a decode window's rows have to fit the addition kernel's job record");
+static_assert(offsetof(BigJob, y) == 2 * sizeof(int), "the fold copies a window's activation rows into y");
+static_assert(offsetof(BigJob, out) == (2 + (size_t) PF_JOB) * sizeof(int), " ... and its answer rows into out");
 
 // What the worker uploads, in one copy: the job count and both job tables. Job is ints only, so the device layout is
 // this layout; &cnt doubles as the njobs the two kernels read, which is why the tables and the count travel together.
@@ -63,6 +74,13 @@ struct Card {
     void* bxq = nullptr;                // tier: this card's activation rows
     float* bgu = nullptr;               // tier: [ROWS][2 * ffs]
     float* bpart = nullptr;             // tier: [ROWS][N], which this card's answer copy reads
+    // Step 8b-5: what a folded round needs that a plain one does not. The swiglu rows the window's down GEMM
+    // multiplied (k_moe_down builds them in shared memory and throws them away, so the caller keeps its own copy),
+    // and this card's down jobs widened into the layout that addition's kernel reads. open() allocates the three for
+    // a run that armed FNX_PF_DELTA_FOLD and for no other, so a shipping run never sees these bytes at all.
+    uint16_t* bh16 = nullptr;           // tier: [ROWS][ffs], f16 -- the activation the down band multiplies
+    BigJob* bhbn = nullptr;             // page-locked: this card's down jobs, widened
+    BigJob* bbdn = nullptr;             // tier: its device half, behind the box's own job copy on the same stream
     bool batch = false;
     unsigned long long last = 0;      // the last req_seq this card's round was answered
     long hits = 0, rows = 0, reqs = 0, shown = 0;   // shown: how many of this card's rounds the trace has printed
@@ -88,6 +106,14 @@ struct S {
     void* xq = nullptr;               // tier: the window's activation rows, as the card wrote them
     float* gu = nullptr;              // tier: [ROWS][2 * ffs]
     float* part = nullptr;            // tier: [ROWS][N]
+    // Step 8b-5: the same three tables for the shared-stream shape (FNX_L2_DEC_BATCH=0), and the one bool that says
+    // whether this run has a difference to add anywhere. Off is two things at once -- nothing is allocated, and a
+    // round costs one branch -- which is exactly what a process that never armed FNX_PF_DELTA_FOLD keeps.
+    bool fold_dec = false;
+    bool fold_said = false;           // a shape that refused the fold has printed its one line already
+    uint16_t* h16 = nullptr;          // tier: [ROWS][ffs], f16
+    BigJob* hbjn = nullptr;           // page-locked: the shared blob's down jobs, widened
+    BigJob* fbdn = nullptr;           // tier: its device half
     Card card[NCARD];
     tpopt::WaitSlot wake;
     std::atomic<bool> busy{false};    // the worker is inside one card's round; a re-lay waits for this to drop
@@ -118,6 +144,75 @@ void answer(Card& cd, unsigned long long cur) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     *(volatile unsigned long long*) &cd.box->l2_done_seq = cur;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+// One line, the first time a window wanted the difference and a shape said no. A decode answers thousands of rounds a
+// second, so the reason is said once and the two figures a status page reads are the ones that did not move
+// (dec_fired / dec_fired_rows, src/l2_pf.hpp).
+void fold_said(const char* why) {
+    S& g = s();
+    if (g.fold_said) return;
+    g.fold_said = true;
+    std::fprintf(stderr, "fnx: l2dec: fold: not added: %s%c", why, 10);
+}
+
+// Widen one window's down jobs into the record layout the addition reads, and put them behind the box's own copy on
+// the same stream. The box's Job is [w, n, y[MAXT], out[MAXT]]; the kernel's is the prompt pass's BigJob
+// [w, n, y[PF_JOB], out[PF_JOB]] -- hence the widening, and the static asserts above that say it cannot overflow. n is
+// bounded by MAXT by the walk that filled these very rows (run() and fill_round() both refuse a pick with n > MAXT),
+// so the widening copies what is already there and reads nothing past it. Values past n of a record are never read.
+bool upload_fold_jobs(BigJob* dst, BigJob* mirror, const Job* jn, int njobs, cudaStream_t st) {
+    if (njobs <= 0 || njobs > s().cap || !dst || !mirror || !jn) return false;
+    for (int i = 0; i < njobs; ++i) {
+        mirror[i].w = jn[i].w;
+        mirror[i].n = jn[i].n;
+        for (int q = 0; q < jn[i].n; ++q) {
+            mirror[i].y[q] = jn[i].y[q];
+            mirror[i].out[q] = jn[i].out[q];
+        }
+    }
+    return cudaMemcpyAsync(dst, mirror, (size_t) njobs * sizeof(BigJob), cudaMemcpyHostToDevice, st) == cudaSuccess;
+}
+
+// The window's difference, added between the down GEMM and the copy that answers the box -- the one place a decode
+// round holds both the activation and the answer, and the same order the prompt pass keeps (the GEMM, then the
+// addition on the stream that wrote the rows, then whoever reads them). A round whose run has no fold armed costs
+// this call and one bool: no swiglu, no launch, no copy, exactly the bytes it sent before Step 8b-5.
+void fold_window(int t, int layer, int used, int njobs, const int* njobs_dev, const DW& dn_e, const float* gu,
+                 float* part, uint16_t* h16, const BigJob* jobs, cudaStream_t st) {
+    S& g = s();
+    if (!g.fold_dec || !l2::pf::dec_fold_wanted(layer)) return;
+    if (!h16 || !jobs || njobs <= 0 || njobs > g.cap || used <= 0 || used > ROWS) return;
+    // The activation in the one shape the addition reads. swiglu_h16() takes gate|up rows exactly [gate ffs | up ffs]
+    // and writes h rows ffs wide (moe_mma.cuh:526), which are the same two figures k_moe_down works with when it
+    // builds h itself in shared memory (moe.cuh:617 reads g[b*32+lane] and g[ffs + b*32+lane]) -- so what this adds
+    // over is the answer the GEMM multiplied, through the same silu_ the GEMM used, and the same one the prompt pass
+    // adds over at l2_pf.cu:2877. This window's gate|up buffer is [ROWS][2 * ffs] by construction (Card and S above),
+    // so the only figures left to ask are the down GEMM's own: its input width is this card's FF slice, which has to
+    // fit the h16 rows this run allocated -- g.ffs, the widest slice any card has. A layer that does not fit is
+    // refused, not guessed at.  No activation stride is passed in, because there is none to pass: the `sa` the two
+    // GEMMs above take is the distance between *expert weight* rows (kernels.hpp:346-353, model.cpp:1196-1198 cuts
+    // it), which says nothing at all about these rows -- comparing it with 2 * ffs refused every window.
+    const int ffs = dn_e.n_in;
+    if (ffs <= 0 || ffs > g.ffs || dn_e.n_out <= 0 || dn_e.n_out > N) {
+        fold_said("this layer's down GEMM does not read the swiglu rows this window holds");
+        return;
+    }
+    swiglu_h16(gu, ffs, used, h16, st);
+    if (!l2::pf::dec_fold_apply(layer, t, h16, part, jobs, njobs_dev, njobs, (long long) ffs,
+                                (long long) dn_e.n_out, st))
+        fold_said("the tier's band for this layer and card is not this window's rows");
+}
+
+// Step 8b-5: the three tables a folded window needs -- the swiglu rows the addition multiplies, and this window's
+// down jobs widened on both sides of the link. Said once because both shapes ask for the same three, and both fall
+// back the same way when the tier has no room for them: the fold is dropped, and the windows answer as they did a
+// moment ago. A run that never armed the fold never calls this, so its bytes on the tier are the bytes they were.
+bool open_fold_tables(uint16_t** h16, BigJob** mirror, BigJob** dev) {
+    S& g = s();
+    return cudaMalloc((void**) h16, (size_t) ROWS * g.ffs * sizeof(uint16_t)) == cudaSuccess &&
+           cudaHostAlloc((void**) mirror, (size_t) g.cap * sizeof(BigJob), cudaHostAllocDefault) == cudaSuccess &&
+           cudaMalloc((void**) dev, (size_t) g.cap * sizeof(BigJob)) == cudaSuccess;
 }
 
 // A round whose rows the tier did not compute still has its picks out of the card's job list, so its rows have to be
@@ -237,6 +332,11 @@ void run(int t, unsigned long long cur) {
             err = true;
         if (!err && cudaMemcpyAsync(g.xq, bx->x_q8, (size_t) T * q8_1_bytes(N), cudaMemcpyHostToDevice, g.st) != cudaSuccess)
             err = true;
+        // Step 8b-5: and the window's down jobs in the layout the addition reads, behind the same count on the same
+        // stream. Asked for only by a run that armed the fold *and* a layer that has something to add, so every other
+        // round moves the same bytes over the link it moved before.
+        if (!err && g.fold_dec && l2::pf::dec_fold_wanted(layer))
+            err = !upload_fold_jobs(g.fbdn, g.hbjn, g.hblob->dn, njobs, g.st);
         if (!err) {
             // the tier's own table for this layer: where this card's slice of each expert sits in the arena, at the
             // offset the arena was filled at (l2_offload.cu) and the same one the prompt pass reads (l2_pf.cu). The
@@ -248,6 +348,9 @@ void run(int t, unsigned long long cur) {
             stage(4, "gate|up and down, on the tier's own stream");
             moe_gate_up(gu_e, cd.gu_stride[layer], g.dblob->gu, njobs_dev, Pwin, (const void*) g.xq, g.gu, g.st);
             moe_down(dn_e, cd.dn_stride[layer], g.dblob->dn, njobs_dev, Pwin, g.gu, g.part, g.st);
+            // Step 8b-5: the difference, onto these rows before the copy answers the box with them. Returns at once
+            // for a run that did not arm the fold, so the round is the round it was.
+            fold_window(t, layer, used, njobs, njobs_dev, dn_e, g.gu, g.part, g.h16, g.fbdn, g.st);
             if (cudaMemcpyAsync(bx->l2_y_out, g.part, (size_t) used * N * sizeof(float), cudaMemcpyDeviceToHost, g.st) != cudaSuccess)
                 err = true;
             stage(8, "waiting for the answer copy to land in the box");
@@ -298,6 +401,7 @@ constexpr int MOE_PRE_H = 8;
 // One card's round, kept outside run()'s frame so a round may stay issued while the other card's round runs.
 struct Round {
     int T = 1, layer = 0, njobs = 0, used = 0, n_l2 = 0;
+    int t = 0;                        // which card's round this is: the fold's band is this card's slice of the expert
     int badm = -1, badw = -1, badn = 0, bady = -1, bado = -1;
     bool bad = false, dbg = false, err = false, threw = false;
     long long t0 = 0;
@@ -310,6 +414,7 @@ void fill_round(int t, Card& cd, int Tcap, Round& rd) {
     S& g = s();
     CpuMoeBox* bx = cd.box;
     rd.t0 = tpopt::now_ns();
+    rd.t = t;
     rd.layer = bx->layer;
     rd.T = Tcap;
     rd.n_l2 = std::min(std::max(bx->n_l2, 0), g.cap);
@@ -372,6 +477,7 @@ void answer_short(int t, Card& cd, unsigned long long cur, Round& rd) {
 // blob, the activation rows, gate|up's output and the answer rows are all this card's - so the order inside the
 // stream stays the order the round always had (upload, gate|up, down, answer copy) while the two chains interleave.
 void issue_uploads(Card& cd, Round& rd) {
+    S& g = s();
     try {
         const size_t job_bytes = (size_t) rd.njobs * sizeof(Job);
         if (cudaMemcpyAsync(cd.bd, cd.bh, offsetof(Blob, gu) + job_bytes, cudaMemcpyHostToDevice, cd.bs) != cudaSuccess)
@@ -382,6 +488,10 @@ void issue_uploads(Card& cd, Round& rd) {
         if (!rd.err && cudaMemcpyAsync(cd.bxq, cd.box->x_q8, (size_t) rd.T * q8_1_bytes(N), cudaMemcpyHostToDevice, cd.bs) !=
                        cudaSuccess)
             rd.err = true;
+        // Step 8b-5: the same window's down jobs again, widened into the record layout the addition indexes them as.
+        // A third of the bytes of the two above for a round that folds, and nothing at all for one that does not.
+        if (!rd.err && g.fold_dec && l2::pf::dec_fold_wanted(rd.layer))
+            rd.err = !upload_fold_jobs(cd.bbdn, cd.bhbn, cd.bh->dn, rd.njobs, cd.bs);
     } catch (const std::exception& e) {
         retire(e.what());
         rd.err = true;
@@ -405,6 +515,9 @@ void issue_kernels(Card& cd, Round& rd) {
             const int* cnt_dev = &cd.bd->cnt;
             moe_gate_up(gu_e, cd.gu_stride[rd.layer], cd.bd->gu, cnt_dev, Pwin, (const void*) cd.bxq, cd.bgu, cd.bs);
             moe_down(dn_e, cd.dn_stride[rd.layer], cd.bd->dn, cnt_dev, Pwin, cd.bgu, cd.bpart, cd.bs);
+            // Step 8b-5: the difference rides these rows before the answer copy takes them down. Behind the GEMM that
+            // wrote them, on the same stream, which is what says the addition cannot overtake its own GEMM.
+            fold_window(rd.t, rd.layer, rd.used, rd.njobs, cnt_dev, dn_e, cd.bgu, cd.bpart, cd.bh16, cd.bbdn, cd.bs);
             if (cudaMemcpyAsync(cd.box->l2_y_out, cd.bpart, out_bytes, cudaMemcpyDeviceToHost, cd.bs) != cudaSuccess)
                 rd.err = true;
         }
@@ -627,6 +740,16 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
         if (!bad && cudaMalloc(&g.gu, (size_t) ROWS * 2 * g.ffs * sizeof(float)) != cudaSuccess) bad = true;
         if (!bad && cudaMalloc(&g.part, (size_t) ROWS * N * sizeof(float)) != cudaSuccess) bad = true;
         if (!bad && cudaHostAlloc((void**) &g.hblob, sizeof(Blob), cudaHostAllocDefault) != cudaSuccess) bad = true;
+        // Step 8b-5: a run that armed the difference (FNX_PF_DELTA_FOLD, with FNX_PF_DELTA_FOLD_DEC=0 to keep the
+        // prompt-only shape it had until now) also asks for the three small tables a folded decode window needs. A run
+        // that never armed it -- every shipping run, the 8010 included -- does not reach this line's allocations at
+        // all: fold_armed() answers false and the bytes on the tier are the bytes they were. Out of room here is not
+        // fatal and does not turn the tier off: the fold is dropped and the windows answer as they did a moment ago.
+        g.fold_dec = l2::pf::fold_armed() && env_int("FNX_PF_DELTA_FOLD_DEC", 1) != 0;
+        if (g.fold_dec && !open_fold_tables(&g.h16, &g.hbjn, &g.fbdn)) {
+            std::fprintf(stderr, "fnx: l2dec: fold off: no room on the tier for a window's difference%c", 10);
+            g.fold_dec = false;
+        }
         if (bad) {
             std::fprintf(stderr, "fnx: l2dec: off: no room on the tier card for its decode tables%c", 10);
             return false;
@@ -705,13 +828,19 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
         if (g.batch) {
             for (int t = 0; t < NCARD; ++t) {
                 Card& cd = g.card[t];
+                // Step 8b-5: asked for only by a run that armed the fold (see the shared path above).
+                const bool fold_room = !g.fold_dec || open_fold_tables(&cd.bh16, &cd.bhbn, &cd.bbdn);
                 const bool ok = cudaStreamCreateWithPriority(&cd.bs, cudaStreamNonBlocking, 0) == cudaSuccess &&
                                 cudaEventCreateWithFlags(&cd.bev, cudaEventDisableTiming) == cudaSuccess &&
                                 cudaHostAlloc((void**) &cd.bh, sizeof(Blob), cudaHostAllocDefault) == cudaSuccess &&
                                 cudaMalloc((void**) &cd.bd, sizeof(Blob)) == cudaSuccess &&
                                 cudaMalloc(&cd.bxq, XQ_BYTES) == cudaSuccess &&
                                 cudaMalloc(&cd.bgu, (size_t) ROWS * 2 * g.ffs * sizeof(float)) == cudaSuccess &&
-                                cudaMalloc(&cd.bpart, (size_t) ROWS * N * sizeof(float)) == cudaSuccess;
+                                cudaMalloc(&cd.bpart, (size_t) ROWS * N * sizeof(float)) == cudaSuccess &&
+                                // Step 8b-5: the same rule as the shared path above -- asked for only by a run that
+                                // armed the fold, and a card that cannot find the room falls back to the shared
+                                // stream, which already carries its own three tables.
+                                fold_room;
                 cd.batch = ok;
                 if (!ok) g.batch = false;
             }

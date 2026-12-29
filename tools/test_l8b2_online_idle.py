@@ -208,6 +208,50 @@ class ItFired(unittest.TestCase):
         self.assertEqual(oi.why_still_flat({"arena_seats": "junk", "no_mirror": None}), "",
                          "a field that is not a number adds nothing rather than a stack trace")
 
+    # ------------------------------------------------------------------ the decode half (Step 8b-5)
+    def test_a_prompt_that_folded_and_tokens_that_did_not_are_named_apart(self):
+        """`fired` counts the additions a prompt pass sent out; `dec_fired` counts the ones the windows that *write*
+        an answer sent out (src/l2_dec.cu's fold_window).  Before Step 8b-5 a run at `fired 720` with the tokens of
+        the answer still on the mother's weights read as a success, and nothing on the status line said otherwise."""
+        flat_dec = oi.fired_delta({"fired": 0, "dec_fired": 0},
+                                  fold_status(1, rows=1, fired=45, fired_rows=180, arena_seats=1,
+                                              dec_fired=0, dec_fired_rows=0))
+        self.assertEqual(flat_dec["delta"], 45, "the prompt half keeps its own verdict")
+        self.assertEqual(flat_dec["problems"], [], "and its problem list stays empty when it did fire")
+        self.assertEqual(flat_dec["dec_delta"], 0)
+        self.assertTrue(any("decode windows" in one and "FNX_PF_DELTA_FOLD_DEC" in one
+                            for one in flat_dec["dec_problems"]),
+                        "a flat decode pair is its own sentence, with the knob that asks for that shape named")
+
+    def test_a_decode_pair_that_moves_is_reported_with_the_rows_it_covered(self):
+        grown = oi.fired_delta({"fired": 0, "dec_fired": 0},
+                               fold_status(1, rows=1, fired=45, fired_rows=180, arena_seats=1,
+                                           dec_fired=96, dec_fired_rows=384))
+        self.assertTrue(grown["dec_reported"])
+        self.assertEqual((grown["dec_delta"], grown["after_dec_fired"], grown["after_dec_fired_rows"]),
+                         (96, 96, 384))
+        self.assertEqual(grown["dec_problems"], [])
+        self.assertEqual(grown["problems"], [])
+
+    def test_a_stage_older_than_the_decode_columns_is_not_read_as_a_zero(self):
+        old = oi.fired_delta({"fired": 0}, fold_status(1, rows=1, fired=45, fired_rows=180, arena_seats=1))
+        self.assertFalse(old["dec_reported"])
+        self.assertIsNone(old["dec_delta"])
+        self.assertEqual(old["dec_problems"], [], "an engine that never counted a decode window is not a failure")
+
+    def test_decode_counters_that_run_backwards_are_a_different_process(self):
+        back = oi.fired_delta({"fired": 9, "dec_fired": 40},
+                              fold_status(2, rows=1, fired=12, fired_rows=40, arena_seats=1,
+                                          dec_fired=4, dec_fired_rows=2))
+        self.assertIsNone(back["dec_delta"], "a pair that went down never became a delta")
+        self.assertTrue(any("backwards" in one for one in back["dec_problems"]))
+
+    def test_decode_counters_that_are_not_numbers_say_so(self):
+        junk = oi.fired_delta({"fired": 9, "dec_fired": 4},
+                              fold_status(1, rows=1, fired=12, fired_rows=40, arena_seats=1,
+                                          dec_fired="lots", dec_fired_rows=2))
+        self.assertTrue(any("not numbers" in one for one in junk["dec_problems"]))
+
     def test_the_process_is_the_one_we_asked_about(self):
         held = oi.same_process(4242, True, 0, 2, 1, 4)
         self.assertEqual(held["restarts"], 0)
@@ -459,7 +503,8 @@ def tap_rotate(tap_dir, gen, closed, seats=("24:370",)):
     return out
 
 
-def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, arena_seats=0, no_mirror=0):
+def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, arena_seats=0, no_mirror=0,
+                dec_fired=None, dec_fired_rows=None):
     """`L2FOLD ok=1 action=status armed=.. gen=.. rows=.. noted=.. fired=.. fired_rows=.. arena_seats=.. no_mirror=..`
     (sfnx.cpp:225-250).  The last two are the desk run's question -- 24/370 answered on the tier 1,104 times in one
     window while its difference rode 0 times, and the status line could not say why
@@ -468,6 +513,12 @@ def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, are
            "rows": int(rows), "noted": int(rows), "seats": int(rows), "nonzero": int(rows), "zero": 0,
            "bases": int(rows), "masks": 0, "fired": int(fired), "fired_rows": int(fired_rows),
            "arena_seats": int(arena_seats), "no_mirror": int(no_mirror)}
+    # Step 8b-5: the decode half, appended behind the columns Step 8b-3 promised.  Left out entirely by default,
+    # because an engine older than those columns answers the line without them and the runner has to read that as
+    # "not reported" rather than as a zero (sfnx.cpp:247-252, tools/l8b2_online_idle.py's fired_delta).
+    if dec_fired is not None:
+        doc["dec_fired"] = dec_fired            # not coerced: one test hands over a value that is not a number,
+        doc["dec_fired_rows"] = 0 if dec_fired_rows is None else dec_fired_rows   # which the helper must not fix
     if took_ms is not None:
         doc["took_ms"] = int(took_ms)
     return doc
@@ -476,14 +527,17 @@ def fold_status(gen=0, rows=0, fired=0, fired_rows=0, took_ms=None, armed=1, are
 class World:
     """One live cycle's outside world: a server on 8002, a solver, an ask, and a stage to hand back."""
 
-    def __init__(self, root, solver_doc=None, tap_first_closed=6, seats=("24:370",)):
+    def __init__(self, root, solver_doc=None, tap_first_closed=6, seats=("24:370",), report_dec=True):
         self.root = root
         self.seats = tuple(seats) or ("24:370",)
         self.tap_dir = os.path.join(root, "tap")
         self.state = {"applied": False, "fold_gen": 0, "fired": 0, "asked_after": 0, "solver_doc": solver_doc,
-                      "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [], "solver_argv": [],
-                      "grade_argv": [], "stops": []}
+                      "dec_fired": 0, "dec_fired_rows": 0, "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [],
+                      "solver_argv": [], "grade_argv": [], "stops": []}
         self.tap_first_closed = int(tap_first_closed)
+        # Whether this fake answers the Step 8b-5 decode columns at all.  Off in the tests that walk a stage older
+        # than them, on everywhere else -- the stage this runner insists on (STAGE_MD5_WANTED) answers both.
+        self.report_dec = bool(report_dec)
 
     # -- the two doors, answered the way server.py answers them
     def http_json(self, url, body=None, timeout=8.0):
@@ -497,16 +551,21 @@ class World:
             gen = self.state["rotates"] - 1
             closed = self.tap_first_closed if gen == 0 else (1110 if gen == 1 else 2090)
             return 200, tap_rotate(self.tap_dir, gen, closed, seats=self.seats), 3
+        dec = ({"dec_fired": self.state["dec_fired"], "dec_fired_rows": self.state["dec_fired_rows"]}
+               if self.report_dec else {})
         if act == "status":
             return 200, fold_status(self.state["fold_gen"], rows=1 if self.state["applied"] else 0,
-                                    fired=self.state["fired"]), 1
+                                    fired=self.state["fired"], **dec), 1
         back = not str((body or {}).get("ledger") or "")
         self.state["applied"] = not back
         self.state["fold_gen"] += 1
         if not back and self.state["fired"] == 0:
             self.state["fired"] = 45          # the tier only ever counts up (l2_pf.cu:1505)
+        if not back and self.state["dec_fired"] == 0:
+            # ... and so does the decode half, from the window after the swap (l2_dec.cu's fold_window).
+            self.state["dec_fired"], self.state["dec_fired_rows"] = 96, 384
         return 200, fold_status(self.state["fold_gen"], rows=0 if back else 1, fired=self.state["fired"],
-                                fired_rows=0 if back else 180, took_ms=2), 2
+                                fired_rows=0 if back else 180, took_ms=2, **dec), 2
 
     # -- the grader: the 12-key document tools/l8b2_pilot.py:853-872 really returns
     def ask_grade(self, port, set_path, out_dir, tag, max_tokens, reasoning):
@@ -711,6 +770,14 @@ class OneProcessStartToFinish(unittest.TestCase):
         self.assertEqual(doc["apply"]["problems"], [])
         self.assertEqual(doc["apply"]["took_ms"], 2, "a hot swap measured in milliseconds is the point of the step")
         self.assertEqual(doc["fired"]["delta"], 45, "a ledger registered is not a difference added")
+        # Step 8b-5: the same proof for the tokens being written, not only for the prompt that was read
+        self.assertTrue(doc["fired"]["dec_reported"],
+                        "the stage this run boots answers the decode columns (sfnx.cpp:247-252)")
+        self.assertEqual(doc["fired"]["dec_delta"], 96,
+                         "a swap that armed the prompt pass and left the writing tokens on the mother is the shape "
+                         "that read as a success at fired 720")
+        self.assertEqual(doc["fired"]["after_dec_fired_rows"], 384, "the rows covered come back beside the launches")
+        self.assertEqual(doc["fired"]["dec_problems"], [])
         self.assertGreaterEqual(doc["changed"]["changed"], 1, "nothing moved, so nothing was proven")
         self.assertEqual(doc["changed"]["problems"], [])
         self.assertEqual(doc["coding"]["problems"], [])
@@ -722,6 +789,18 @@ class OneProcessStartToFinish(unittest.TestCase):
         self.assertEqual(doc["reload_gen_final"], 2)
         self.assertTrue(os.path.exists(os.path.join(run_dir, "fold_source_online.txt")),
                         "the reload was asked out of a ledger this run wrote")
+
+    def test_a_stage_without_the_decode_columns_is_still_a_pass(self):
+        """An engine older than Step 8b-5 answers L2FOLD without the decode columns.  The cycle records that as
+        "not reported" and stays green: `dec_fired` is the evidence an operator reads, not a second door the run
+        has to open -- the prompt proof, the changed answers and the same pid are still what `ok` means."""
+        rc, doc, _world, _run, _booted = self.run_cycle(report_dec=False)
+        self.assertEqual(rc, 0, "problems: %s" % doc.get("problems"))
+        self.assertTrue(doc["ok"], doc.get("problems"))
+        self.assertEqual(doc["fired"]["delta"], 45)
+        self.assertFalse(doc["fired"]["dec_reported"])
+        self.assertIsNone(doc["fired"]["dec_delta"])
+        self.assertEqual(doc["fired"]["dec_problems"], [])
 
     def test_the_window_the_boot_threw_away_may_be_empty(self):
         # --boot started the server a minute ago: window 0 has whatever it answered, and 0 is not a failure there
@@ -796,7 +875,7 @@ class OneProcessStartToFinish(unittest.TestCase):
 
 
 def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
-                   extra=(), run_dir="", coding_items=None, mother=""):
+                   extra=(), run_dir="", coding_items=None, mother="", report_dec=True):
     """One online cycle, end to end, with only the outside world faked.
 
     A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
@@ -807,7 +886,7 @@ def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:3
                                         # four-byte stub cannot answer it, so the bundle tests hand over the real one
     run_dir = run_dir or os.path.join(root, "run")
     world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
-                  seats=tuple(fired_seats or seats))
+                  seats=tuple(fired_seats or seats), report_dec=report_dec)
     argv = ["--seat", ",".join(seats), "--allow-self-hint", "--rows", "256", "--coding-set", coding,
             "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
     argv += list(extra)

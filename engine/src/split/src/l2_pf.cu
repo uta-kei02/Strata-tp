@@ -173,6 +173,11 @@ struct S {
     // `fold_fired_rows` the rows those launches covered. Both are host-side counters beside a launch, never a kernel,
     // so Gate B's device image does not move by one symbol.
     unsigned long long fold_fired = 0, fold_fired_rows = 0;
+    // Step 8b-5: the same two figures for the *decode* half. A decode round is a different caller, on the tier's own
+    // decode stream, answering one window at a time -- and an operator has to be able to tell "the prompt pass
+    // folded" from "the tokens being written right now fold". Kept apart for that reason, and host-side beside a
+    // launch exactly as the pair above is, so again no symbol of Gate B's device image moves.
+    unsigned long long dec_fired = 0, dec_fired_rows = 0;
     // Step 8b-3b, the desk run of 2026-12-29: `fired` stayed 0 and nothing on a serving process said why.  The plan
     // line that would have (`fnx: l2pf: fold: N of M streamed rows ...`) only prints under FNX_PF_TIMING, and a
     // serving process does not set it -- so the two questions a status page has to answer moved here.
@@ -3118,6 +3123,84 @@ bool fold_reload_boundary() {
     ++s.fold_reload_gen;
     return true;
 }
+
+// ------------------------------------------------------------------ the same difference, riding a decode window
+//
+// Step 8b-5. Until now the addition only ever rode a prompt pass: the two fold_apply() calls of a step
+// (l2_pf.cu:2865 and :2877) are prompt rows, and the several hundred tokens that write a code answer -- which is the
+// part an operator wants smarter -- went out on the mother's weights. delta_apply.hpp:20-22 wrote this half off in
+// advance ("a later step can ... run it on a decode window"): the kernel takes x, basis, coef and out by pointer, so
+// the window's own rows are enough and nothing about a pass, a slot, a lease or a card has to move.
+//
+// What that leaves to do is exactly three things, none of them a kernel: hand the kernel this layer's row table (the
+// one device array the plan already filled -- no second load, no second copy of a basis, no second arena), hand it
+// the window's activation as the arithmetic wants it (f16 swiglu rows, which the window's down GEMM builds in shared
+// memory and throws away, so the caller keeps a copy of its own), and hand it the window's jobs in the record layout
+// the kernel indexes (BigJob, not the box's Job).
+//
+// Which is also the scope, stated plainly: a decode window folds the *down* band, because that is the one band whose
+// activation this path can produce. The gate|up band's addition needs the window's token activations, and a decode
+// round holds those as q8_1 (the box's x_q8), which DeltaBand has no reader for -- so a decode answer carries the
+// down term and the prompt answer carries both. The masked and plane halves ride whenever the layer has them, on the
+// same band and the same jobs, exactly as the prompt pass runs all three over one band (l2_pf.cu:2865-2880).
+bool dec_fold_wanted(int layer) {
+    const S& s = g();
+    if (!s.fold_on || layer < 0 || layer >= NL) return false;
+    // Any of the three halves is enough: dec_fold_apply() below launches whichever this layer has, and a caller that
+    // skipped a layer holding only a masked or a plane difference would lose an answer the prompt pass adds.
+    // `dec_fired` counts the low-rank launches only, so a layer with nothing low-rank still adds, and still says so
+    // with the rows it covered rather than with a launch nobody made.
+    return s.fold_ln[(size_t) layer] != 0 || s.fold_chan_ln[(size_t) layer] != 0 ||
+           s.fold_plane_ln[(size_t) layer] != 0;
+}
+
+bool dec_fold_apply(int layer, int card, const void* h16, float* part, const void* jobs, const void* njobs_dev,
+                    int njobs, long long x_stride, long long out_stride, void* st) {
+    S& s = g();
+    if (!s.fold_on || layer < 0 || layer >= NL || card < 0 || card >= NCARD) return false;
+    if (njobs <= 0 || !h16 || !part || !jobs || !njobs_dev || !s.fold_tabs) return false;
+    const int low = s.fold_ln[(size_t) layer];
+    const int masked = s.fold_chan_ln[(size_t) layer];
+    const int plane = s.fold_plane_ln[(size_t) layer];
+    if (low <= 0 && masked <= 0 && plane <= 0) return false;   // nothing agreed for this layer: the base answers alone
+    // This card's down band, cut at plan time by delta_fold.hpp's band_dn(). It is geometry and nothing else, so a
+    // rollback that hands the registry back leaves it standing -- which is right: what a boundary zeroes is the three
+    // layer counts above, and a band with no row to add is exactly as inert as a row with no band.
+    const size_t k0 = ((size_t) layer * (size_t) NCARD + (size_t) card) * 2 + 1;
+    if (!s.fold_band_ok[k0]) return false;
+    DeltaBand b = s.fold_band[k0];
+    if (b.rows_out <= 0 || b.ncols <= 0) return false;
+    // The same two figures fold_band_fill() takes from the layer for a prompt step (l2_pf.cu:1591-1605), read here
+    // from the window instead: a band whose columns are not this window's activation width, or whose output rows are
+    // not its answer width, would multiply one row's difference into another row's activation. It adds nothing.
+    if (b.ncols != x_stride || b.rows_out != out_stride) return false;
+    b.x = h16;
+    b.x_f16 = 1;   // f16 rows, the same swiglu_h16() output the prompt pass adds over (l2_pf.cu:2872)
+    b.x_col0 = 0;
+    b.x_stride = x_stride;
+    b.out = part;
+    b.out_stride = out_stride;
+    const BigJob* jb = static_cast<const BigJob*>(jobs);
+    const int* cnt = static_cast<const int*>(njobs_dev);
+    unsigned char* bad = s.fold_bad ? s.fold_bad + (size_t) layer * NEXP : nullptr;
+    if (low > 0) {
+        // One per launch, and the rows it covered added once -- fold_apply()'s rule (:1609-1618) kept word for word
+        // so `fired` and `dec_fired` are one story and not two. Host-side beside the launch: no kernel, no register,
+        // no symbol of the image Gate B reads.
+        ++s.dec_fired;
+        s.dec_fired_rows += (unsigned long long) low;
+        delta_apply_launch(b, s.fold_tabs + (size_t) layer * NEXP, jb, cnt, njobs, bad, st);
+    }
+    if (masked > 0)
+        delta_apply_chan_launch(b, s.fold_chan_tabs + (size_t) layer * NEXP, jb, cnt, njobs, bad, st);
+    if (plane > 0)
+        delta_apply_plane_launch(b, s.fold_plane_tabs + (size_t) layer * NEXP, jb, cnt, njobs, bad, st);
+    return true;
+}
+
+long long dec_fold_fired() { return (long long) g().dec_fired; }
+
+long long dec_fold_fired_rows() { return (long long) g().dec_fired_rows; }
 
 }  // namespace pf
 }  // namespace l2

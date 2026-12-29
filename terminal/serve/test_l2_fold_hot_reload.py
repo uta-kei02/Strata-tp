@@ -47,6 +47,18 @@ FOLD_REFUSED_LINE = ("L2FOLD ok=0 action=reload armed=1 off=0 gen=0 rows=0 noted
                      "table refused to be written, so nothing was swapped\n")
 FOLD_OFF_LINE = "ERR L2FOLD: FNX_PF_DELTA_FOLD is off: this run folds nothing, so it has no ledger to read\n"
 
+# Step 8b-5: the same two lines as the current sfnx.cpp answers them.  The pair at the end is the decode half of the
+# same question -- `fired` counts the additions a *prompt* pass sent out, and a run whose prompt folded while the
+# tokens of the answer ran on the mother's weights read as a success (logs/work.log:20505-20510).  `dec_fired` /
+# `dec_fired_rows` are appended behind the columns Step 8b-3 promised (`arena_seats` / `no_mirror`) and ahead of
+# `took_ms`, so a reader that stops at what it knows sees the line it always saw (src/l2_pf.hpp, sfnx.cpp:247-252).
+FOLD_STATUS_LINE_DEC = ("L2FOLD ok=1 action=status armed=1 off=0 gen=0 rows=1 noted=1 seats=1 nonzero=1 zero=0 "
+                        "bases=1 masks=0 fired=57 fired_rows=190 arena_seats=1 no_mirror=0 dec_fired=312 "
+                        "dec_fired_rows=1248\n")
+FOLD_RELOAD_LINE_DEC = ("L2FOLD ok=1 action=reload armed=1 off=0 gen=1 rows=1 noted=1 seats=1 nonzero=1 zero=0 "
+                        "bases=1 masks=0 fired=61 fired_rows=204 arena_seats=1 no_mirror=0 dec_fired=312 "
+                        "dec_fired_rows=1248 took_ms=64\n")
+
 TAP_STATUS_LINE = ("L8TAP ok=1 action=status armed=1 broken=0 gen=2 cap=2048 records=1036 tier_records=0 seats=1 "
                    "out=/run/tap seat_0=24:370:518:1530 file_0=/run/tap/l8tap-dim2560-g2-card0.bin "
                    "file_1=/run/tap/l8tap-dim2560-g2-card1.bin\n")
@@ -55,7 +67,7 @@ TAP_ROTATE_LINE = ("L8TAP ok=1 action=rotate closed=1036 armed=1 broken=0 gen=2 
                    "next_gen=3 next_file_0=/run/tap/l8tap-dim2560-g3-card0.bin\n")
 
 PROMISED_FOLD = ("action", "armed", "bases", "fired", "fired_rows", "gen", "masks", "nonzero", "noted", "off",
-                 "rows", "seats", "status", "ok", "took_ms")
+                 "rows", "seats", "status", "ok", "took_ms", "dec_fired", "dec_fired_rows")
 
 
 class EngineLines(unittest.TestCase):
@@ -118,6 +130,26 @@ class EngineLines(unittest.TestCase):
         self.assertEqual(out["gen"], 0)                       # the ledger it booted with, one byte
         self.assertEqual((out["fired"], out["fired_rows"]), (0, 0))
         self.assertIn("would not hand its fold registry back", out["why"])
+
+    def test_the_decode_columns_come_back_as_their_own_pair(self):
+        """`fired` is the prompt pass and `dec_fired` is the tokens being written (Step 8b-5, src/l2_pf.hpp's
+        dec_fold_fired / dec_fold_fired_rows).  Two numbers, not one: the desk run of 2026-12-29 had `fired 720`
+        beside a `dec_fired` that did not exist, and the answer an operator reads has to say which half moved."""
+        _, out = self.ask(lambda e: e.l2_fold(), reply=FOLD_STATUS_LINE_DEC)
+        self.assertEqual((out["fired"], out["fired_rows"]), (57, 190))
+        self.assertEqual((out["dec_fired"], out["dec_fired_rows"]), (312, 1248),
+                         "one per low-rank launch, and the rows it covered beside it")
+        self.assertEqual(out["arena_seats"], 1, "the columns Step 8b-3 promised are still in their place")
+        _, moved = self.ask(lambda e: e.l2_fold("reload", "/run/fold_source_online.txt"), reply=FOLD_RELOAD_LINE_DEC)
+        self.assertEqual((moved["dec_fired"], moved["gen"], moved["took_ms"]), (312, 1, 64),
+                         "a hot swap answers with the decode half it just armed, in the same reply")
+
+    def test_a_stage_that_predates_the_decode_columns_reports_nothing(self):
+        """An engine older than Step 8b-5 answers the same line without them, and the walk simply has no such key -
+        which tools/l8b2_online_idle.py reads as "not reported", not as a zero and not as a failure."""
+        _, out = self.ask(lambda e: e.l2_fold())
+        self.assertNotIn("dec_fired", out)
+        self.assertNotIn("dec_fired_rows", out)
 
     def test_the_tap_reads_the_window_it_closed_and_names_the_one_it_opened(self):
         sent, out = self.ask(lambda e: e.l8_tap("rotate"), reply=TAP_ROTATE_LINE)
@@ -182,6 +214,9 @@ class FoldEngine(ResidentEngine):
         self.door, self.wired, self.tap = door, wired, tap
         self.raise_why, self.refuse_why = raise_why, refuse_why
         self.gen, self.fired, self.fired_rows = 0, 57, 190
+        # Step 8b-5: the tier answers a decode pair beside the prompt pair (sfnx.cpp:247-252), and this engine answers
+        # what sfnx writes -- a ledger that notes one seat has a decode half the moment an answer is written.
+        self.dec_fired, self.dec_fired_rows = 312, 1248
         self.tap_gen, self.tap_records, self.closes = 2, 1036, 0
         self.asks: list = []
 
@@ -193,7 +228,8 @@ class FoldEngine(ResidentEngine):
             raise ValueError(self.raise_why)
         book = {"ok": True, "action": action, "armed": 1, "off": 0, "gen": self.gen, "rows": 1, "noted": 1,
                 "seats": 1, "nonzero": 1, "zero": 0, "bases": 1, "masks": 0, "fired": self.fired,
-                "fired_rows": self.fired_rows}
+                "fired_rows": self.fired_rows, "arena_seats": 1, "no_mirror": 0, "dec_fired": self.dec_fired,
+                "dec_fired_rows": self.dec_fired_rows}
         if action != "reload":
             return book
         if self.refuse_why:
@@ -201,7 +237,9 @@ class FoldEngine(ResidentEngine):
                     "why": self.refuse_why}
         self.gen += 1
         self.fired, self.fired_rows = self.fired + 4, self.fired_rows + 14
-        return {**book, "gen": self.gen, "fired": self.fired, "fired_rows": self.fired_rows, "took_ms": 2}
+        self.dec_fired, self.dec_fired_rows = self.dec_fired + 96, self.dec_fired_rows + 384
+        return {**book, "gen": self.gen, "fired": self.fired, "fired_rows": self.fired_rows,
+                "dec_fired": self.dec_fired, "dec_fired_rows": self.dec_fired_rows, "took_ms": 2}
 
     def l8_tap(self, action: str = "status", timeout: float = 30.0) -> dict:
         self.asks.append(("tap", action, timeout))
@@ -276,6 +314,18 @@ class Http(unittest.TestCase):
         self.assertEqual((body["gen"], before["gen"]), (1, 0), "one reload boundary, counted by the tier")
         self.assertGreater(int(body["fired"]), int(before["fired"]))
         self.assertLessEqual(float(body["took_ms"]), 50.0, "a hot swap is milliseconds; a boot is not")
+
+    def test_the_decode_half_rises_beside_the_prompt_half(self):
+        """One swap arms both halves, and the reply carries both counts (src/l2_dec.cu's fold_window, which adds the
+        same tab the prompt pass adds at l2_pf.cu:2877).  A reload that moved `fired` and left `dec_fired` flat is
+        the shape that read as a success on 2026-12-29 at `fired 720`, so the two are asserted apart."""
+        before = self.fold()[1]
+        code, body = self.fold(action="reload", ledger="/run/fold_source_online.txt")
+        self.assertEqual(code, 200)
+        self.assertGreater(int(body["fired"]), int(before["fired"]))
+        self.assertGreater(int(body["dec_fired"]), int(before["dec_fired"]),
+                           "the tokens of an answer are the half an operator wants smarter")
+        self.assertGreater(int(body["dec_fired_rows"]), int(before["dec_fired_rows"]))
 
     def test_an_ask_with_no_ledger_is_the_way_back(self):
         self.fold(action="reload", ledger="/run/fold_source_online.txt")

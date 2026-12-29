@@ -194,6 +194,48 @@ int fold_reload_gen();
 // created. False when the fold is not wired or a table would not write, in which case nothing was claimed.
 bool fold_reload_boundary();
 
+// ------------------------------------------------------------------ the same difference, riding a decode window
+//
+// Step 8b-5. A prompt pass folds, and until now the tokens written after it did not: the difference was added onto the
+// tier's *prompt* rows only (l2_pf.cu:2865 and :2877), so the several hundred tokens of a code answer ran on the
+// mother's weights alone. The ledger, the bases and the coefficients are one process-wide set of device tables, so
+// nothing has to be loaded twice for a decode window to add the same numbers: these ask the tier for what a caller
+// that already owns a decode round has in hand.
+//
+// CUDA-free like the four above (the two job arguments are `const void*` on purpose: l2_pf.hpp does not pull a kernel
+// header in, and a control line reads these without one). Every one of them answers false / 0 for a run that never
+// armed FNX_PF_DELTA_FOLD, which is every shipping run.
+
+// Does this layer have anything to add at all right now? `fold_on` and a non-zero per-layer count -- any of the three
+// kinds the tier keeps (low-rank, masked, plane), because dec_fold_apply() below launches whichever a layer has.
+// False here means a decode round may skip the whole fold without looking at its own buffers -- including after a
+// rollback, whose boundary zeroes every layer count.
+bool dec_fold_wanted(int layer);
+
+// Add this layer's difference onto one decode window's down answer. The tier's *own* tables are what gets read: the
+// row table for this layer, the mark array, and the channel map this card's band was cut with (fold_band, which is
+// geometry only and does not depend on which ledger is riding). Nothing is copied, allocated or re-noted here.
+//
+//   h16     the window's swiglu rows, f16, `x_stride` wide: the same activation the down GEMM multiplied, made by
+//           swiglu_h16() from the window's own gate|up rows -- the same kernel and the same `silu_` the prompt pass
+//           uses at l2_pf.cu:2872, so a decode answer and a prompt answer add the same term over the same numbers
+//   part    the rows the window's down GEMM wrote, `out_stride` wide: this adds onto them in place
+//   jobs    the window's down jobs in the layout the addition's kernel reads (BigJob, device side). A decode box
+//           writes Job, whose y / out sit at different byte offsets, so the caller widens its own rows on the way up
+//   njobs_dev  the device count beside those jobs (the same one the window's GEMMs read), and njobs its host value
+//   x_stride / out_stride this window's row widths, checked against the band before a launch: a band whose columns
+//           are not this window's activation width, or whose rows are not its output width, adds nothing
+// False when there is nothing to add, or when a shape says the band and this window are not the same rows -- in both
+// cases the mother's answer stands alone, exactly as it did before Step 8b-5.
+bool dec_fold_apply(int layer, int card, const void* h16, float* part, const void* jobs, const void* njobs_dev,
+                    int njobs, long long x_stride, long long out_stride, void* st);
+
+// The two figures an operator reads beside the prompt pass's: how many low-rank additions a *decode* window has
+// really sent out, and how many rows they covered. Counted by the same rule as `fired` / `fired_rows` (one per
+// low-rank launch, the masked and plane halves uncounted), so the two pairs tell one story instead of two.
+long long dec_fold_fired();
+long long dec_fold_fired_rows();
+
 }  // namespace pf
 }  // namespace l2
 }  // namespace fnx

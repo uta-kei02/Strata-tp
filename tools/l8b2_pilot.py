@@ -103,10 +103,12 @@ MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-N
 # seat record rows instead of a bare header, and 8fd3c579 is the same tap plus Step 8b-3's reload door (L2FOLD) and
 # window book (L8TAP), and 0837ca79 is that plus the seat door: fold_plan() may now fold a row the arena is holding
 # onto the base it is already standing on (FNX_PF_DELTA_FOLD_SEAT, l2_pf.cu's arena_base_holds).  Gate B: cuobjdump
-# -arch sm_75 against logs/tmp/s3i_res.txt still 0 diff lines, 3,542 symbols unchanged, 0 new kernels
-# (logs/tmp/s8b6_gateB.txt).  The stage leaf is a symlink into build_sm75, so Gate B moving is what moves it; the
+# -arch sm_75 against logs/tmp/s3i_res.txt still 0 diff lines, 3,542 symbols unchanged, 0 new kernels.  1230bff3 is
+# that plus the difference riding a decode window as well (src/l2_dec.cu's fold_window, counted as `dec_fired`), and
+# it is the same 0 diff lines with no new kernel (logs/tmp/s8b12_gateB.txt).  The stage leaf is a symlink into
+# build_sm75, so Gate B moving is what moves it; the
 # shipping binary next door is never touched.
-STAGE_MD5_WANTED = "0837ca79bfad5d62d62964daf753bc99"   # Gate B of 2026-12-29 (logs/tmp/s8b6_gateB.txt)
+STAGE_MD5_WANTED = "1230bff38f0ca4d0d66490afd2e9f704"   # Gate B of 2026-12-29 (logs/tmp/s8b12_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 
 # The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not

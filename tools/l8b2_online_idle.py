@@ -55,10 +55,12 @@ import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger he
 
 # The build this cycle needs: L2FOLD and L8TAP are new words, and a server that never learned them answers 400
 # rather than swapping.  The stage moved again for the seat door (FNX_PF_DELTA_FOLD_SEAT): 0837ca79 is 8fd3c579 plus
-# that door and the two status figures that say why a `fired` stands still.  Gate B: cuobjdump -arch sm_75 against
-# logs/tmp/s3i_res.txt, 0 diff lines, 3,542 symbols unchanged, 0 added symbols (logs/tmp/s8b6_gateB.txt).  The
-# shipping binary is 443db..., and this cycle never copies anything over it.
-STAGE_MD5_WANTED = "0837ca79bfad5d62d62964daf753bc99"   # Gate B of 2026-12-29 (logs/tmp/s8b6_gateB.txt)
+# that door and the two status figures that say why a `fired` stands still, and 1230bff3 is 0837ca79 plus the half
+# that was still missing: the same LOWRANK_DELTA added onto a *decode* window too (src/l2_dec.cu's fold_window),
+# counted apart from the prompt pass as `dec_fired` / `dec_fired_rows`.  Gate B: cuobjdump -arch sm_75 against
+# logs/tmp/s3i_res.txt, 0 diff lines, 3,542 symbols unchanged, 0 added symbols, 0 new kernels and no new stream
+# (logs/tmp/s8b12_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
+STAGE_MD5_WANTED = "1230bff38f0ca4d0d66490afd2e9f704"   # Gate B of 2026-12-29 (logs/tmp/s8b12_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
@@ -456,7 +458,13 @@ def fired_delta(before, after):
     Both counters live in the tier and only ever go up, which makes them two facts at once: whether the delta is
     riding on the answers, and whether the process under this port is still the process we started with."""
     out = {"before_fired": None, "after_fired": None, "before_fired_rows": None, "after_fired_rows": None,
-           "delta": 0, "problems": []}
+           "delta": 0, "problems": [],
+           # Step 8b-5 split one figure in two: `fired` counts the additions a *prompt* pass sent out and
+           # `dec_fired` the additions a *decode* window sent out, so the two pairs sit side by side here and one
+           # read of run.json says which half of an answer moved.  An engine older than those columns answers
+           # without them, which is "not reported" - not a zero, and not a failure.
+           "dec_reported": False, "before_dec_fired": None, "after_dec_fired": None,
+           "after_dec_fired_rows": None, "dec_delta": None, "dec_problems": []}
     try:
         out["before_fired"] = int((before or {}).get("fired") or 0)
         out["after_fired"] = int((after or {}).get("fired") or 0)
@@ -475,6 +483,27 @@ def fired_delta(before, after):
         out["problems"].append("the ledger loaded and the tier added a difference 0 more times: nothing is riding on "
                                "the answers, whatever the reload answered (logs/work.log:20217-20220)"
                                + why_still_flat(after))
+    if "dec_fired" in (after or {}):
+        try:
+            out["dec_reported"] = True
+            out["before_dec_fired"] = int((before or {}).get("dec_fired") or 0)
+            out["after_dec_fired"] = int(after.get("dec_fired") or 0)
+            out["after_dec_fired_rows"] = int(after.get("dec_fired_rows") or 0)
+        except (TypeError, ValueError):
+            out["dec_problems"].append("the fold status answer carries dec_fired / dec_fired_rows that are not "
+                                       "numbers")
+            return out
+        if out["after_dec_fired"] < out["before_dec_fired"]:
+            out["dec_problems"].append("the tier's decode fold counters went backwards (%s -> %s additions): a live "
+                                       "process counts up, so one that reset is a different process"
+                                       % (out["before_dec_fired"], out["after_dec_fired"]))
+            return out
+        out["dec_delta"] = out["after_dec_fired"] - out["before_dec_fired"]
+        if out["dec_delta"] <= 0:
+            out["dec_problems"].append(
+                "the prompt pass folded and the decode windows added a difference 0 more times, so the tokens of an "
+                "answer are still the mother's own (FNX_PF_DELTA_FOLD_DEC=0 asks for that shape on purpose)"
+                + why_still_flat(after))
     return out
 
 
@@ -764,7 +793,7 @@ def main(argv=None):
     doc["missing"] = [label for label, path in need if not os.path.exists(path)]
     doc["binaries"] = {"stage_md5": pilot.md5_of(pilot.STAGE_BIN), "stage_md5_wanted": STAGE_MD5_WANTED,
                        "ship_md5": pilot.md5_of(pilot.SHIP_BIN), "ship_md5_wanted": SHIP_MD5_WANTED,
-                       "gate_b_log": os.path.join(WORK, "logs", "tmp", "s8b6_gateB.txt")}
+                       "gate_b_log": os.path.join(WORK, "logs", "tmp", "s8b12_gateB.txt")}
     if doc["binaries"]["ship_md5"] != SHIP_MD5_WANTED:
         doc["missing"].append("the shipping binary moved: %s, not %s"
                               % (doc["binaries"]["ship_md5"] or "?", SHIP_MD5_WANTED))
