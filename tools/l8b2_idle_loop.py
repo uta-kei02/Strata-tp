@@ -12,8 +12,17 @@ The cycle itself is `tools/l8b2_online_idle.py`, called in this process with the
 interpreter this loop was started with; the loop adds the four things a cycle cannot have on its own:
 
   * **the idle proof** -- six checks, cheap first (`/health`, `L2FOLD status`, `L8TAP status`, the card's free
-    memory, the cooldown, and the server's own `activity.in_flight` from `GET /metrics`, server.py:6552).  A cycle
-    only starts when every one of them says yes, and a check that says no is named in the JSON rather than slept off.
+    memory, the cooldown, and whether the server is serving anybody).  The last one reads `GET /metrics`, and it
+    reads the answer production actually gives: `live.state` / `live.queued` (server.py:6412-6420), because
+    `GET /metrics` carries no `activity` block at all -- `activity.in_flight` (server.py:6551-6553) is a different
+    view.  Both shapes are read, in that order, so a server that has one or the other is understood.  A cycle only
+    starts when every check says yes, `--idle-settle-s` of *continuous* quiet is verified by re-reading them, and a
+    check that says no is named in the JSON rather than slept off.
+  * **a cycle that can be handed back** -- the running cycle is asked at every question boundary (one question per
+    window, one solver call per seat, before and after the swap) whether it still owns the slot: a signal,
+    `--max-cycle-s` or a request that came back interrupts it, and it lands the engine on the ledger it trusted
+    before the cycle in one `L2FOLD reload`.  `--stop-grace-s` is what makes that a promise: a cycle stuck somewhere
+    with no boundary is interrupted by an alarm instead of waiting for the launcher's 90-second SIGKILL.
   * **memory of what is loaded** -- `state.json` names the generation the engine is standing on and its ledger, so a
     rejected cycle goes back to the last *adopted* difference instead of to the mother.  Written atomically
     (temp -> fsync -> os.replace), because a loop that dies mid-write should not forget what it adopted.
@@ -29,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import inspect
 import json
 import os
 import shutil
@@ -199,19 +209,42 @@ class ServerProbe:
         return _door(code, answer, "POST /v1/l8/tap {action:status}")
 
     def in_flight(self):
-        """The server's own count of running + queued requests (`activity.in_flight`, server.py:6552)."""
+        """Is anybody being served right now?  ``(count, what_says_so)``, or ``(None, why)`` when the server cannot say.
+
+        Two shapes are read, and the order is the order the two views exist in.  The status-page view carries
+        ``activity.in_flight`` (server.py:6551-6553), which is the counter this loop used to trust.  ``GET
+        /metrics`` -- the endpoint production answers -- has ten blocks and none of them is ``activity``
+        (server.py:6401-6462, and the live run of 2026-12-30 found an idle loop treating that as "cannot prove");
+        what it does carry is ``live.state`` (idle / generating / reading / unloaded) and ``live.queued``
+        (server.py:6412-6420), and the same fact is sitting in both: any state that is not ``idle``, or a queue
+        with anything in it, means somebody is being served."""
         code, answer, _ms = pilot.http_json("%s/metrics" % self.base, timeout=10.0)
         if code != 200 or not isinstance(answer, dict):
             return None, "GET /metrics answered %s, so the loop cannot prove nobody is being served" % code
         activity = answer.get("activity")
-        if not isinstance(activity, dict):
-            return None, ("GET /metrics answered no `activity` block, so an active request cannot be seen here "
-                          "(the fold door's answer is still the quiet-boundary proof)")
+        if isinstance(activity, dict):
+            try:
+                count = int(activity.get("in_flight") or 0)
+            except (TypeError, ValueError):
+                return None, "GET /metrics answered activity.in_flight=%r, which is not a number" % (
+                    activity.get("in_flight"),)
+            return count, "activity.in_flight=%d" % count
+        live = answer.get("live")
+        if not isinstance(live, dict):
+            return None, ("GET /metrics answered neither an `activity` block nor a `live` block, so an active "
+                          "request cannot be seen here (the fold door's answer is still the quiet-boundary proof)")
+        state = str(live.get("state") or "").strip().lower()
+        if not state:
+            return None, "GET /metrics answered live.state=%r, which names no state at all" % (live.get("state"),)
         try:
-            return int(activity.get("in_flight") or 0), ""
+            queued = int(live.get("queued") or 0)
         except (TypeError, ValueError):
-            return None, "GET /metrics answered activity.in_flight=%r, which is not a number" % (
-                activity.get("in_flight"),)
+            return None, "GET /metrics answered live.queued=%r, which is not a number" % (live.get("queued"),)
+        if state != "idle":
+            return max(1, queued), "live.state=%s, queued=%d" % (state, queued)
+        if queued > 0:
+            return queued, "live.queued=%d" % queued
+        return 0, "live.state=idle, live.queued=0"
 
     def free_mib(self):
         return b2.free_vram_mib()
@@ -237,7 +270,8 @@ def _door(code, answer, label):
     return got
 
 
-def idle_checks(probe, state, floor_mib=b2.VRAM_FLOOR_MIB, settle_s=0.0, sleeper=time.sleep, now=None):
+def idle_checks(probe, state, floor_mib=b2.VRAM_FLOOR_MIB, settle_s=0.0, sleeper=time.sleep, now=None,
+                stop=None):
     """Every door that has to be open before a cycle may start, checked in the cheap order and all of them named.
 
     1. the server answers 200 (it is never restarted here), 2. the fold door is armed (a reload onto a tier that is
@@ -246,7 +280,9 @@ def idle_checks(probe, state, floor_mib=b2.VRAM_FLOOR_MIB, settle_s=0.0, sleeper
     the last cycle has run out, 6. the server is serving nobody right now.  The fold door answering *is* a quiet
     boundary -- the exchange waits on the same FIFO a reload waits on -- so `in_flight` is the belt beside it: when
     the counter says busy the loop waits, and when the server has no such counter the loop settles by re-reading the
-    doors `--idle-settle-s` apart and requiring them to say the same thing twice."""
+    doors `--idle-settle-s` apart and requiring them to say the same thing twice.  `stop` is the loop asking for
+    its own slot back: a stop that arrives during the settle wait ends the wait, because waiting 600 s for a gap and
+    then starting a 40-minute cycle into a desk that came back is exactly the accident this gate exists to stop."""
     started = now_s() if now is None else float(now)
     out = {"now": started, "health": 0, "fold_armed": 0, "tap_armed": 0, "free_mib": None,
            "floor_mib": int(floor_mib), "in_flight": None, "settled": "", "cooldown_left_s": 0.0,
@@ -286,21 +322,36 @@ def idle_checks(probe, state, floor_mib=b2.VRAM_FLOOR_MIB, settle_s=0.0, sleeper
     if busy is None and why:
         out["settled"] = "unproven: %s" % why
     elif busy:
-        out["problems"].append("the server is serving right now (activity.in_flight=%s)" % busy)
+        out["problems"].append("the server is serving right now (%s)" % (why or "activity.in_flight=%s" % busy))
     else:
         out["settled"] = "in_flight=0"
-    # the settle pass: with no request counter to trust, the two doors have to say the same thing twice, a breath apart
-    if not out["problems"] and busy is None and float(settle_s or 0) > 0:
+    # The settle pass is a *continuous* quiet gate, not a two-read sanity check: --idle-settle-s is the length of the
+    # gap a human actually left, so the pass waits it out and then re-reads the counter (a `live.state` that flipped
+    # to "generating" mid-wait means somebody is back) and the two doors (an unarmed door mid-wait is an engine that
+    # was restarted under the loop).
+    if not out["problems"] and busy in (0, None) and float(settle_s or 0) > 0:
         sleeper(float(settle_s))
-        again_fold = probe.fold_status()
-        again_tap = probe.tap_status()
-        if not (again_fold.get("ok") and again_tap.get("ok") and int(again_fold.get("armed") or 0)
-                and int(again_tap.get("armed") or 0)):
-            out["problems"].append("the doors did not answer the same way twice %s s apart, so the boundary was not "
-                                   "quiet after all" % float(settle_s))
+        asked = str(stop() or "") if stop is not None else ""
+        if asked:
+            out["problems"].append("the slot was asked back while the loop waited %s s for a quiet boundary: %s"
+                                   % (float(settle_s), asked))
+            out["settled"] = "stopped"
+        again_busy, again_why = probe.in_flight()
+        if not out["problems"] and again_busy:
+            out["problems"].append("the server started serving again inside the %s s wait (%s), so the gap moved and "
+                                   "nothing is distilled" % (float(settle_s), again_why or "in_flight"))
             out["settled"] = "unstable"
-        else:
-            out["settled"] = "settled twice, %s s apart" % float(settle_s)
+        elif not out["problems"]:
+            again_fold = probe.fold_status()
+            again_tap = probe.tap_status()
+            if not (again_fold.get("ok") and again_tap.get("ok") and int(again_fold.get("armed") or 0)
+                    and int(again_tap.get("armed") or 0)):
+                out["problems"].append("the doors did not answer the same way twice %s s apart, so the boundary was "
+                                       "not quiet after all" % float(settle_s))
+                out["settled"] = "unstable"
+            else:
+                out["settled"] = "settled twice, %s s apart%s" % (
+                    float(settle_s), "" if again_busy == 0 else " (the request counter itself stayed unproven)")
     out["ready"] = not out["problems"]
     return out
 
@@ -361,6 +412,7 @@ def cycle_record(doc, rc, generation, argv):
                 "delta": row.get("delta"), "regressed": bool(row.get("regressed"))}
     return {"generation": generation, "rc": int(rc or 0), "cycle_ok": bool(doc.get("ok")),
             "cycle_problems": list(doc.get("problems") or [])[:8], "aborted": str(doc.get("aborted") or ""),
+            "interrupted": str(doc.get("interrupted") or ""),
             "took_s": doc.get("took_s"), "seats": list(doc.get("seats") or []), "rank": doc.get("rank"),
             "decision": str(decision.get("action") or ""), "reason": str(decision.get("reason") or "")[:400],
             "experience": side(shift.get("experience")), "held_out": side(shift.get("held_out")),
@@ -370,8 +422,8 @@ def cycle_record(doc, rc, generation, argv):
             "argv": list(argv or [])[:4] + ["..."] + list(argv or [])[-4:]}
 
 
-def default_cycle(argv, json_out):
-    """One 8b-3/8b-5 cycle, in this process.
+def default_cycle(argv, json_out, guard=None):
+    """One 8b-3/8b-5 cycle, in this process.  `guard` is the loop's answer to "may this cycle keep the slot".
 
     In-process on purpose: the cycle owns a stage it may have booted, a card it guarded three times and a stop it
     owes on every path, and a subprocess would hide all of that behind an exit code.  Its whole document is written
@@ -381,7 +433,7 @@ def default_cycle(argv, json_out):
     captured = _io.StringIO()
     try:
         with contextlib.redirect_stdout(captured):
-            rc = oi.main(argv)
+            rc = oi.main(argv, abort=guard)
     except Exception as exc:                                      # noqa: BLE001 - the loop has to survive its cycle
         return {"rc": 1, "doc": {}, "raised": "%s: %s" % (type(exc).__name__, exc)}
     doc = {}
@@ -391,6 +443,22 @@ def default_cycle(argv, json_out):
         doc = {}
     return {"rc": int(rc or 0), "doc": doc if isinstance(doc, dict) else {},
             "tail": captured.getvalue().strip().splitlines()[-3:]}
+
+
+def accepts_abort_callback(cycle):
+    """Was this cycle written to be handed the loop's guard?  Cycles written before 8b-6.1 answer (argv, json_out)
+    only, and a desk or a test that hands one of those must keep working -- so the arity is asked, never assumed."""
+    try:
+        parameters = inspect.signature(cycle).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for one in parameters:
+        if one.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+        elif one.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+    return positional >= 3
 
 
 # ------------------------------------------------------------------------------ the loop
@@ -406,8 +474,68 @@ class IdleLoop:
         self.sleeper = sleeper
         self.stop_requested = ""
         self.in_cycle = False
+        self.cycle_started = 0.0
+        self.stop_grace_s = float(getattr(args, "stop_grace_s", 8.0) or 0.0)
+        self._old_sigalrm = None
+        self.cycle_takes_guard = accepts_abort_callback(self.cycle)
         self.state = read_state(self.state_dir, self.live_dir)
         self.base_url = str(args.base_url).rstrip("/")
+
+    # ------------------------------------------------------------------ handing the slot back
+    def guard(self):
+        """Why the cycle running right now should stop where it stands, or "" to let it finish.
+
+        Three things can ask for the slot back: a signal (`stop_requested`), `--max-cycle-s` (a cycle that has been
+        chewing the inference slot longer than anybody is willing to wait -- the live grow run of 2026-12-30 spent 41
+        minutes in one), and the server starting to serve again.  The cycle is asked at its question boundaries, which
+        are a whole prefill apart, so one cheap `GET /metrics` per boundary is not a hot path and is not cached: an
+        answer that is 15 s old would be exactly the wrong answer for a desk that just came back."""
+        if self.stop_requested:
+            return "%s asked this loop to stop" % self.stop_requested
+        limit = float(getattr(self.args, "max_cycle_s", 0.0) or 0.0)
+        if limit > 0 and self.cycle_started > 0:
+            spent = self.now() - self.cycle_started
+            if spent >= limit:
+                return "--max-cycle-s %s s ran out after %s s in the slot" % (int(limit), int(spent))
+        busy, why = self.probe.in_flight()
+        if busy:
+            return "the server has a request to serve again (%s)" % (why or "in_flight=%s" % busy)
+        return ""
+
+    def _arm_escalation(self):
+        """A stop that cannot reach a question boundary still has to reach the process.
+
+        The launcher gives this loop 90 s before SIGKILL, and a cycle in the middle of a long prompt would take all
+        of it and leave the engine on an uncertified ledger.  So once a stop has been asked *while a cycle owns the
+        slot*, an alarm is set for --stop-grace-s; when it fires it raises the cycle's own CycleAbort where the cycle
+        stands, which walks into l8b2_online_idle.py's way-back reload and lands the engine in one `L2FOLD reload`.
+        The alarm is only ever armed inside a cycle, and cleared the moment the cycle is over."""
+        if not hasattr(signal, "setitimer") or self.stop_grace_s <= 0:
+            return False
+
+        def fired(_signum, _frame):
+            raise oi.CycleAbort("no question boundary was reached within %s s of %s"
+                                % (int(self.stop_grace_s), self.stop_requested or "the stop"))
+
+        try:
+            self._old_sigalrm = signal.signal(signal.SIGALRM, fired)
+            signal.setitimer(signal.ITIMER_REAL, self.stop_grace_s)
+        except (ValueError, OSError, RuntimeError, AttributeError):
+            self._old_sigalrm = None
+            return False
+        return True
+
+    def _disarm_escalation(self):
+        """The alarm outlives nothing: an interrupt between cycles would land in the loop's own reload."""
+        if not hasattr(signal, "setitimer"):
+            return
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if self._old_sigalrm is not None:
+                signal.signal(signal.SIGALRM, self._old_sigalrm)
+                self._old_sigalrm = None
+        except (ValueError, OSError, RuntimeError, AttributeError):
+            pass
 
     # ------------------------------------------------------------------ bookkeeping
     def save(self):
@@ -458,7 +586,7 @@ class IdleLoop:
     def run_once(self):
         """The idle proof, then at most one cycle.  A cycle that did not start costs nothing and is still written down."""
         checked = idle_checks(self.probe, self.state, self.args.free_mib_floor, self.args.idle_settle_s,
-                              self.sleeper, self.now())
+                              self.sleeper, self.now(), self.guard)
         record = {"at": self.now(), "at_iso": stamp(self.now()), "checks": checked}
         if not checked["ready"]:
             record["action"] = "skipped"
@@ -476,12 +604,19 @@ class IdleLoop:
             return record
         argv = self.cycle_argv(generation)
         self.in_cycle = True
+        self.cycle_started = self.now()
         try:
-            got = self.cycle(argv, argv[argv.index("--json-out") + 1]) or {}
+            json_out = argv[argv.index("--json-out") + 1]
+            if self.cycle_takes_guard:
+                got = self.cycle(argv, json_out, self.guard) or {}
+            else:                                     # a cycle that never learned to be interrupted (pre-8b-6.1)
+                got = self.cycle(argv, json_out) or {}
         except Exception as exc:                                  # noqa: BLE001 - a cycle that explodes is a result
             got = {"rc": 1, "doc": {}, "raised": "%s: %s" % (type(exc).__name__, exc)}
         finally:
             self.in_cycle = False
+            self.cycle_started = 0.0
+            self._disarm_escalation()
         doc, rc = got.get("doc") or {}, int(got.get("rc") or 0)
         row = cycle_record(doc, rc, generation, argv)
         row["raised"] = str(got.get("raised") or "")
@@ -489,7 +624,25 @@ class IdleLoop:
         self.state["cycles"] = int(self.state.get("cycles") or 0) + 1
         errored = bool(row["raised"]) or not doc or bool(row["aborted"]) or \
             (rc != 0 and not row["decision"]) or bool((doc.get("decision") or {}).get("problems"))
-        if row["decision"] == "promote" and row["ledger"] and os.path.exists(row["ledger"]):
+        interrupted = str(row["interrupted"] or "")
+        if not interrupted and row["raised"].startswith("CycleAbort"):
+            interrupted = row["raised"]      # a fake cycle (or the alarm between boundaries) that never caught it
+        if interrupted:
+            # The measurement is unfinished, which is not the same fact as "the difference is flat" and not a broken
+            # pipeline either: the operator, the clock or a request came back, which is the whole point of an idle
+            # loop.  So neither streak moves, the cooldown is a normal gap, and the engine goes to the ledger the
+            # loop trusted before the cycle -- which the cycle itself has usually already done, in 1 ms.
+            record["action"] = "interrupted"
+            record["reason"] = interrupted[:400]
+            record["cooldown"] = self.arm_cooldown(1, "interrupted: %s" % interrupted)
+            already = doc.get("rollback") or {}
+            if already.get("ok") or already.get("skipped"):
+                record["cycle_landed"] = {"ledger": str(already.get("ledger") or ""), "gen": already.get("gen"),
+                                          "restored": already.get("restored")}
+            else:
+                record["landed"] = self._land_on_known_good("the cycle gave the slot back: %s" % interrupted)
+            log("gen_%04d interrupted: %s" % (generation, interrupted[:160]))
+        elif row["decision"] == "promote" and row["ledger"] and os.path.exists(row["ledger"]):
             self.state["active_generation"] = generation
             self.state["active_ledger"] = row["ledger"]
             self.state["promotes"] = int(self.state.get("promotes") or 0) + 1
@@ -619,6 +772,9 @@ class IdleLoop:
             name = {int(signal.SIGTERM): "SIGTERM", int(signal.SIGINT): "SIGINT"}.get(int(signum), str(signum))
             self.stop_requested = name
             log("%s received%s" % (name, " during a cycle" if self.in_cycle else ""))
+            if self.in_cycle and self._arm_escalation():
+                log("the cycle gets %s s to reach a question boundary before it is interrupted where it stands"
+                    % int(self.stop_grace_s))
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 signal.signal(sig, caught)
@@ -706,6 +862,9 @@ def dry_plan(args):
     choice = pilot.fold_mib_choice(pilot.fold_rank_terms(seats, int(args.rank), bundled))
     out["fold_mib"] = int(choice["mib"])
     out["fold_mib_plan"] = choice
+    out["idle_settle_s"] = float(args.idle_settle_s or 0.0)
+    out["max_cycle_s"] = float(getattr(args, "max_cycle_s", 0.0) or 0.0)
+    out["stop_grace_s"] = float(getattr(args, "stop_grace_s", 0.0) or 0.0)
     loop = IdleLoop(args, probe=_QuietProbe(), cycle=lambda argv, json_out: {"rc": 0, "doc": {}})
     generation = next_generation(loop.adopt_root)
     out["next_generation"] = generation_leaf(generation)
@@ -720,7 +879,14 @@ def dry_plan(args):
                                          "POST /v1/l8/tap {action:status}",
                                          "nvidia-smi --id=%s --query-gpu=memory.free (floor %d MiB)"
                                          % (b2.GPU_UUID, int(args.free_mib_floor)),
-                                         "the cooldown from state.json", "GET /metrics activity.in_flight"]
+                                         "the cooldown from state.json",
+                                         "GET /metrics live.state / live.queued (activity.in_flight when the "
+                                         "server's view carries one)",
+                                         "the same counter and the two doors again after %s s of unbroken quiet"
+                                         % float(args.idle_settle_s or 0.0),
+                                         "the same guard again at every question boundary inside the cycle "
+                                         "(a signal, --max-cycle-s %s s, or a request that came back)"
+                                         % int(float(getattr(args, "max_cycle_s", 0.0) or 0.0))]
     out["ok"] = not out["problems"]
     return out
 
@@ -785,7 +951,9 @@ def build_parser():
     ap.add_argument("--free-mib-floor", dest="free_mib_floor", type=int, default=b2.VRAM_FLOOR_MIB,
                     help="guard 2: the 5070 has to hold at least this much free before a cycle may distil")
     ap.add_argument("--idle-settle-s", dest="idle_settle_s", type=float, default=2.0,
-                    help="with no request counter to trust, the doors have to answer the same way twice this far apart")
+                    help="how long the gap has to stay quiet before a cycle starts: the request counter and the two "
+                         "doors are re-read after the wait, and anything that moved (or a stop that arrived) skips "
+                         "the cycle.  Production runs this at 600 -- a cycle is longer than a coffee break")
     ap.add_argument("--poll-s", dest="poll_s", type=float, default=30.0)
     ap.add_argument("--base-cooldown-s", dest="base_cooldown_s", type=float, default=600.0)
     ap.add_argument("--max-cooldown-s", dest="max_cooldown_s", type=float, default=21600.0)
@@ -794,6 +962,13 @@ def build_parser():
     ap.add_argument("--history-keep", dest="history_keep", type=int, default=64)
     ap.add_argument("--max-cycles", dest="max_cycles", type=int, default=0,
                     help="with no --once: stop after this many cycles ran (0 = run until stopped)")
+    ap.add_argument("--max-cycle-s", dest="max_cycle_s", type=float, default=1800.0,
+                    help="give the inference slot back this many seconds into a cycle, at the next question boundary "
+                         "(0 = no limit).  An interrupted cycle is landed on the known-good ledger and is counted "
+                         "neither as a rejection nor as an error: the grow run of 2026-12-30 held the slot 41 minutes")
+    ap.add_argument("--stop-grace-s", dest="stop_grace_s", type=float, default=8.0,
+                    help="how long a cycle gets to reach a question boundary after SIGTERM/SIGINT before the alarm "
+                         "interrupts it where it stands and the way-back reload runs (0 = wait for the boundary)")
     ap.add_argument("--once", action="store_true", help="check the gap, run one cycle if it is open, and exit")
     ap.add_argument("--status", action="store_true", help="print what the loop remembers and exit")
     ap.add_argument("--rollback-to", dest="rollback_to", default="",

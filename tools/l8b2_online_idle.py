@@ -77,6 +77,28 @@ def log(line):
     sys.stderr.flush()
 
 
+class CycleAbort(Exception):
+    """The caller asked this cycle to give the slot back where it stands -- a boundary, not a crash.
+
+    A live cycle owns one inference slot for as long as it asks questions, and the *caller* (the idle loop, or the
+    operator's SIGTERM) is the one that knows a real request is waiting.  It hands this run a callback that answers
+    "" while the slot is still ours and a reason once it is not; every question boundary below asks it, and a reason
+    raises this type.  The way-back reload at the end of main() is what the raise is for: an interrupted cycle lands
+    the engine on the ledger it stood on before the cycle, in one `L2FOLD reload`, and writes `interrupted` so the
+    loop can tell an unfinished measurement from a broken pipeline.  The loop's escalation alarm raises this same type
+    when a cycle is stuck somewhere with no boundary at all (tools/l8b2_idle_loop.py), which is why it lives here."""
+
+
+def check_abort(abort, where=""):
+    """Ask the owner of the slot whether this cycle may keep going.  A reason raises CycleAbort."""
+    if abort is None:
+        return ""
+    reason = str(abort() or "")
+    if reason:
+        raise CycleAbort("%s%s" % (reason, (" at %s" % where) if where else ""))
+    return reason
+
+
 def port_of(base_url):
     """The port one base URL names - 8002 by default.  Production's 8010 is never booted or stopped here."""
     text = str(base_url or "").strip().rstrip("/")
@@ -619,7 +641,9 @@ def judge(doc):
                     "same_process",
                     "confirm_before_meta", "confirm_after_meta", "final_health", "stage_stop"):
             problems.extend((doc.get(key) or {}).get("problems") or [])
-        if doc.get("aborted"):
+        if doc.get("interrupted"):
+            problems.append("the cycle was interrupted: %s" % doc["interrupted"])
+        elif doc.get("aborted"):
             problems.append("the cycle raised %s" % doc["aborted"])
         if doc.get("tap_door"):
             problems.extend((doc.get("tap_door") or {}).get("problems") or [])
@@ -812,7 +836,8 @@ def build_parser():
 
 
 
-def main(argv=None):
+def main(argv=None, abort=None):
+    """One live cycle.  `abort` is the slot's owner asking for it back (see CycleAbort); None means nobody can."""
     args = build_parser().parse_args(argv)
 
     started = time.time()
@@ -1172,6 +1197,7 @@ def main(argv=None):
                 if chosen:
                     os.makedirs(pair_dir, exist_ok=True)
                 for one in chosen:
+                    check_abort(abort, "the pair window for %s" % one)
                     safe = leaf_name(one)
                     plain_leaf = os.path.join(args.out_dir, "pairs", "%s.plain.jsonl" % safe)
                     if args.code_tokens:
@@ -1269,6 +1295,7 @@ def main(argv=None):
                 distill["seats"].append(solve_bundle(distill, args, seats, solver_ns, solver.get("path") or "",
                                                      tap_a, tap_b, tap_pairs))
             for seat in ([] if bundle else seats):
+                check_abort(abort, "the crystallization of seat %s" % seat)
                 json_out = os.path.join(args.out_dir, "distill_%s.json" % seat.replace(":", "_"))
                 # A seat the pass never fired in has no rows to fit in either window, and the solver says so by
                 # refusing a 64-byte header (l8b2_distill.py reads tap rows or dies).  `l2: dyn` moves seats between
@@ -1343,12 +1370,14 @@ def main(argv=None):
                                                             "confirm_before", args.temperature, args.max_tokens,
                                                             args.reasoning)
             doc["confirm_before"], doc["confirm_before_meta"] = confirm_before, confirm_before_meta
+            check_abort(abort, "the before-side held-out pass")
             eval_before = ask_eval("eval_before")
             apply_step = door("/v1/l2/fold", fold_ask("reload", distill.get("ledger") or ""))
             apply_step["ledger"] = distill.get("ledger")
             if int(apply_step.get("rows") or 0) <= 0:
                 apply_step["problems"] = list(apply_step["problems"]) + [
                     "the reload answered with 0 rows in the ledger: the tier was handed a ledger that notes nothing"]
+            check_abort(abort, "the confirm pass on the difference")
             confirm_after, confirm_after_meta = ask_texts(base, args.confirm_set,
                                                           os.path.join(args.out_dir, "resp_confirm_after.jsonl"),
                                                           "confirm_after", args.temperature, args.max_tokens,
@@ -1356,6 +1385,7 @@ def main(argv=None):
             doc["confirm_after"], doc["confirm_after_meta"] = confirm_after, confirm_after_meta
             doc["pass_coding_after"] = pilot.ask_grade(port, args.coding_set, args.out_dir, "coding_after",
                                                        args.max_tokens, args.reasoning)
+            check_abort(abort, "the after-side held-out pass")
             eval_after = ask_eval("eval_after")
             fold_after = door("/v1/l2/fold", fold_ask("status"))
             doc["fold_after"] = fold_after
@@ -1487,8 +1517,15 @@ def main(argv=None):
 
     except (Exception, SystemExit) as exc:                        # noqa: BLE001 - a crash still has to leave
         # its stage stopped and its JSON written: the desk of 2026-12-29 lost an 8002 exactly this way
-        aborted = "%s: %s" % (type(exc).__name__, exc)
-        doc["traceback"] = traceback.format_exc()[-1200:]
+        # A CycleAbort is not a crash: somebody asked for the slot back.  It gets the same landing (below) and no
+        # traceback, and it is written as `interrupted` so the loop does not count an interrupted measurement as a
+        # broken pipeline -- the live grow run of 2026-12-30 spent 41 minutes in a cycle a SIGTERM could not enter.
+        if isinstance(exc, CycleAbort):
+            aborted = "interrupted: %s" % exc
+            doc["interrupted"] = str(exc)
+        else:
+            aborted = "%s: %s" % (type(exc).__name__, exc)
+            doc["traceback"] = traceback.format_exc()[-1200:]
         log("aborted: %s" % aborted)
         # And a crash after a successful apply has to leave the engine where the operator put it, not on a
         # difference this run never certified.  The live run of 2026-12-30 is exactly that: the adopt raised, the

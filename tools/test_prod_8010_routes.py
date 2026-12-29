@@ -21,6 +21,7 @@ import http.server
 import json
 import os
 import shutil
+import shlex
 import socket
 import subprocess
 import sys
@@ -31,6 +32,8 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+
+import l8b2_idle_loop as ll            # noqa: E402  (its parser is the contract the controller's plan must satisfy)
 
 REPO = os.path.dirname(HERE)                                     # out/Strata
 WORK = os.path.dirname(REPO)                                    # the work dir around out/
@@ -299,6 +302,15 @@ class DeployTestCase(unittest.TestCase):
             shutil.rmtree(fresh, ignore_errors=True)
 
 
+def loop_argv_of(plan_line):
+    """The loop's argv out of a `PLAN: setsid nohup ... >> log 2>&1 &` line -- the shell parts cut away."""
+    tokens = shlex.split(plan_line)
+    at = [i for i, one in enumerate(tokens) if one.endswith("l8b2_idle_loop.py")][0]
+    rest = tokens[at + 1:]
+    stop = [i for i, one in enumerate(rest) if one.startswith(">") or one.startswith("2>") or one == "&"]
+    return rest[:min(stop)] if stop else rest
+
+
 def _walk(root):
     for leaf, dirs, files in os.walk(root):
         for name in dirs + files:
@@ -405,6 +417,61 @@ class ControllerPlanTestCase(unittest.TestCase):
         self.assertNotIn("--boot", line, "a resident loop may not start or restart the production server")
         self.assertIn("--free-mib-floor 1536", line)
         self.assertIn("--min-gain", line)
+
+    def test_the_loop_plan_waits_for_ten_minutes_of_quiet_and_gives_the_slot_back(self):
+        """The 2026-12-30 interrupt accident: 15 s of conversation pause started a 41-minute cycle on the slot."""
+        got = self.ctl("loop", "once", "--dry-run")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        line = [one for one in got.stdout.splitlines() if "l8b2_idle_loop.py" in one][0]
+        self.assertIn("--idle-settle-s 600", line, "the production default has to be ten unbroken quiet minutes\n%s"
+                      % line)
+        self.assertIn("--max-cycle-s 1800", line, "a cycle must hand the slot back half an hour in\n%s" % line)
+        # the plan is only a plan until the loop's own parser has read it: a renamed flag dies on a live engine
+        argv = loop_argv_of(line)
+        made = ll.build_parser().parse_args(argv)
+        self.assertEqual(made.idle_settle_s, 600.0)
+        self.assertEqual(made.max_cycle_s, 1800.0)
+        self.assertEqual(made.stop_grace_s, 8.0, "the alarm that beats the launcher's 90 s SIGKILL is the default")
+        moved = self.ctl("loop", "once", "--dry-run", extra={"LOOP_IDLE_SETTLE_S": "90", "LOOP_MAX_CYCLE_S": "0"})
+        second = [one for one in moved.stdout.splitlines() if "l8b2_idle_loop.py" in one][0]
+        self.assertIn("--idle-settle-s 90", second, "an operator may move the gate without editing the script")
+        self.assertIn("--max-cycle-s 0", second, "0 is the loop's own word for no limit")
+        self.assertEqual(ll.build_parser().parse_args(loop_argv_of(second)).max_cycle_s, 0.0)
+
+    def test_the_swap_floor_reaches_grow_only_when_the_operator_names_it(self):
+        """ZB_SWAP_FLOOR_MIB is the Step 1 measurement knob: opt-in for grow, always stripped for classic."""
+        with_floor = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": "2048"})
+        self.assertEqual(with_floor.returncode, 0, with_floor.stdout + with_floor.stderr)
+        plan = [one for one in with_floor.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_ZB_SWAP_FLOOR_MIB=2048", plan, "the knob never reached the grow environment\n%s" % plan)
+        self.assertIn("FNX_ZB_SWAP_FLOOR_MIB=2048（設定済み）", with_floor.stdout, "the plan has to say it is set")
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        plain_plan = [one for one in plain.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertNotIn("FNX_ZB_SWAP_FLOOR_MIB=", plain_plan,
+                         "unset must leave the engine's own default (zero_boot.hpp:456-467) alone\n%s" % plain_plan)
+        self.assertIn("未設定", plain.stdout)
+        classic = self.ctl("start", "classic", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": "2048"})
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        self.assertIn("-u FNX_ZB_SWAP_FLOOR_MIB", classic_plan,
+                      "classic may not inherit a zero-boot knob it does not know\n%s" % classic_plan)
+        self.assertNotIn("FNX_ZB_SWAP_FLOOR_MIB=2048", classic_plan)
+        # -1 is the engine's word for "this half of the gate does not answer", so the controller has to take it
+        minus = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": "-1"})
+        self.assertEqual(minus.returncode, 0, minus.stdout + minus.stderr)
+        self.assertIn("FNX_ZB_SWAP_FLOOR_MIB=-1",
+                      [one for one in minus.stdout.splitlines()
+                       if "run_strata_tp.sh" in one and "setsid" in one][0])
+        for garbage in ("lots", "2048MiB", "-- 2048", ""):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": garbage})
+            if garbage == "":
+                self.assertEqual(bad.returncode, 0, "an empty value is the same as not naming it: %s" % bad.stderr)
+                continue
+            self.assertEqual(bad.returncode, 66,
+                             "a value the engine would silently drop has to be refused here (%r)\n%s"
+                             % (garbage, bad.stdout + bad.stderr))
+            self.assertIn("ZB_SWAP_FLOOR_MIB", bad.stderr + bad.stdout)
 
     def test_switch_plans_stop_then_start(self):
         for route, needle in (("classic", "run_strata_prod_8010.sh"), ("zeroboot-grow", "run_strata_tp.sh")):
