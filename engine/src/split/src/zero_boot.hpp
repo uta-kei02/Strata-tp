@@ -486,6 +486,189 @@ inline int cut_threads() {
     return v;
 }
 
+// ---- Step 8a: the three ways the cold fill may walk wider, and the threshold that says when it should. Every one of
+// them is off unless its variable says so exactly, and with all four off the fill is the fill it always was: no list
+// built, no helper thread started, no line printed, no byte of the answer moved.
+
+// FNX_ZB_CUT_PARALLEL: may the ROW itself -- the memcpy that cuts an expert out of the model's own mapping -- be cut
+// on several threads, rather than only its pages (the prewarm, which has had a fan-out since Step 4)? Off, the cut
+// runs on the one thread that also issues the copies, which is the shape every run before Step 8a had: the prewarm
+// measured 1.90 GiB/s across eight threads while the cut behind it stayed at 0.38 GiB/s on one
+// (src/expert_fill.hpp:273-279). Nothing about the copies moves: same pieces, same order, same stream, same events.
+inline bool zb_cut_parallel() {
+    static const bool on = zero_boot_detail::env_says(std::getenv("FNX_ZB_CUT_PARALLEL"));
+    return on;
+}
+
+// FNX_ZB_LOOKAHEAD: once a layer's copies are queued, hand the rows the NEXT layer will stream to the kernel as a
+// read-ahead hint -- madvise(MADV_WILLNEED) over the runs they fold into, and one fadvise per bank span -- instead
+// of waiting for them. Nothing is allocated and no page is faulted before this returns: the queue is carrying the
+// tier's DMA while the kernel starts fetching, and the next layer's own prewarm still walks whatever has not
+// arrived by its turn. Off, the next layer warms itself when it is reached -- what every pass did before Step 8a.
+// run/20261227-124508 measured the shape this replaced -- the same blocking warm as the layer's own, run one layer
+// early from inside the fill -- at 41,637.4 ms for 47.78 cold GiB, so the look-ahead now asks; it never pays.
+inline bool zb_lookahead() {
+    static const bool on = zero_boot_detail::env_says(std::getenv("FNX_ZB_LOOKAHEAD"));
+    return on;
+}
+
+// FNX_ZB_BANK_COOL: hand a bank's pages straight back (one fadvise per bank span) the moment its row is in the
+// page-locked line, instead of only when FNX_ZB_DRAIN asks at the end of the fill. Step 4f left one question open --
+// whether reading .bank128 pushes the model's own GGUF pages out of the cache and back to cold
+// (docs/step4_unified_bank_catalog_design.md:1534-1536, and the +4.2 s a pass paid for it in
+// logs/tmp/gatec_step1/run/20261224-114533) -- and the honest answer is a measurement, so this is a measurement
+// switch. Off, the drain's own walk is the only thing that hands a bank page back, exactly as it was.
+inline bool zb_bank_cool() {
+    static const bool on = zero_boot_detail::env_says(std::getenv("FNX_ZB_BANK_COOL"));
+    return on;
+}
+
+// FNX_ZB_CLUSTER_MIN_ROWS: how many consecutive experts a run has to hold before it is worth naming as ONE span
+// rather than one span per row. read_spans() already answers a range of experts (src/expert_fill.hpp:250-271) and
+// coalesce_spans() already folds adjacent spans into whole runs (:305-330), so a wide run costs the drive one big
+// sequential request instead of N strided ones -- and the desk bench over the same file says cold reads go 197.1 ->
+// 376.5 MiB/s when the request gets wider (logs/tmp/s4f_io_bench.txt). 0 -- unset, 0, or anything unparseable --
+// means off: every row keeps the narrow span it always asked for. 1 means "cluster whatever has formed", which
+// reads the same bytes row by row would and only changes the shape of the request. Kept inside 1..64: past that the
+// run is wider than any layer this engine routes, so only the clamp is real.
+inline int clamp_cluster_min_rows(int v) {
+    if (v <= 0) return 0;
+    return v > 64 ? 64 : v;
+}
+inline int zb_cluster_min_rows() {
+    static const int v = []() {
+        int n = 0;
+        try {
+            n = env_int("FNX_ZB_CLUSTER_MIN_ROWS", 0);
+        } catch (const std::exception&) {
+            n = 0;
+        }
+        return clamp_cluster_min_rows(n);
+    }();
+    return v;
+}
+
+// One run of consecutive experts, and who owns it: the caller's own index into its own geometries, never looked at
+// here. A cluster must not straddle two geometries, because the same expert number is a different range of bytes in
+// the next card's mapping.
+struct WarmRun {
+    int owner;
+    long long first;
+    int count;
+};
+
+// Is a run of `count` rows wide enough to read as one cluster under a threshold of `min_rows`? A function so the desk
+// can walk the threshold itself: min_rows 0 is off and answers false for every count, and min_rows 3 answers false
+// for 1 and 2 rows and true from 3 up. A run below the threshold is warmed row by row, exactly as before.
+inline bool cluster_worth(int count, int min_rows) { return min_rows > 0 && count >= min_rows; }
+
+// Group an ordered list of experts into the maximal runs of consecutive numbers a cluster read can cover, dropping
+// the rows keep(e) refuses -- a row a bank has promised is not worth warming out of the model's own mapping, because
+// the pages this brings in are the same RAM the model's own tables live in. `owner` rides along on every run so one
+// caller can name several lists -- one per geometry -- and still know which geometry answers which run. `out` is
+// appended to, never cleared.
+//
+// A run of one row is emitted too: a row nobody is standing next to is warmed exactly the way it always was. The
+// list is expected in the order the plan built it (ascending per owner); a number that is not the next one simply
+// starts a new run, and a refused row ends the run before it rather than joining it.
+template <typename Keep>
+inline void warm_runs(int owner, const std::vector<long long>& exps, Keep keep, std::vector<WarmRun>& out) {
+    std::size_t i = 0;
+    while (i < exps.size()) {
+        const long long first = exps[i];
+        if (!keep(first)) {
+            ++i;
+            continue;
+        }
+        long long last = first;
+        std::size_t j = i + 1;
+        while (j < exps.size() && exps[j] == last + 1 && keep(exps[j])) {
+            last = exps[j];
+            ++j;
+        }
+        out.push_back(WarmRun{owner, first, (int) (last - first + 1)});
+        i = j;
+    }
+}
+
+// Cut a list of runs into the pieces a fan-out can actually spread. fan_out() hands out ITEMS and starts
+// min(threads, items) workers, while a run of consecutive experts is ONE item: the grouping
+// FNX_ZB_CLUSTER_MIN_ROWS exists for therefore takes the workers away, leaving one item per geometry where the same
+// pass with the knob off handed one item per row piece. run/20261227-164227 measured that collapse --
+// "l2pf: slot rows prewarmed from the file" answering 48.82 GiB in 13,431.0 ms with the knob off (3.64 GiB/s) and in
+// 49,126.7 ms with FNX_ZB_CLUSTER_MIN_ROWS=3 (0.99 GiB/s), and the same pass inside a served prompt's fills going
+// 9,100.6 ms -> 22,412.9 ms -- 13.3 s of that request's +13,653.5 ms, while its "cut and copied" moved by 0.5 ms.
+// The bytes and the order are the same either way, so what moved is the worker count: the desk walks it as a unit --
+// one unsplit run starts exactly one worker, the same run cut into eight parts starts all eight
+// (zb_cluster_fill_test, case 7). So each run is cut into parts of about total/threads rows -- never below the
+// cluster threshold -- which leaves every worker a sequential request of its own. A part keeps its owner, the parts
+// tile their run exactly, and a part under the threshold warms row by row, which is what this walk did before the
+// knob existed. Nothing is allocated beyond the part list itself.
+inline void split_warm_runs(const std::vector<WarmRun>& in, int threads, int min_rows,
+                            std::vector<WarmRun>& out) {
+    out.clear();
+    const int nth = threads <= 0 ? 8 : threads;
+    long long total = 0;
+    for (const WarmRun& r : in)
+        if (r.count > 0) total += r.count;
+    const long long floor_rows = min_rows > 0 ? (long long) min_rows : 1;
+    // One worker, nothing asked for, or too few rows to cut without dropping the parts under the threshold: the
+    // list goes out as it came in.
+    if (nth <= 1 || in.empty() || total < (long long) nth * floor_rows) {
+        for (const WarmRun& r : in) out.push_back(r);
+        return;
+    }
+    long long part = total / nth;
+    if (part < floor_rows) part = floor_rows;
+    if (part > (long long) 0x40000000LL) part = (long long) 0x40000000LL;   // a part must fit an int offset
+    for (const WarmRun& r : in) {
+        if ((long long) r.count <= part) {
+            out.push_back(r);   // already a piece one worker can carry
+            continue;
+        }
+        for (int off = 0; off < r.count; off += (int) part) {
+            const int n = (r.count - off < (int) part) ? r.count - off : (int) part;
+            out.push_back(WarmRun{r.owner, r.first + off, n});
+        }
+    }
+}
+
+// Which parts of a grouped warm-up is the geometry actually going to read WIDER than it walks? A part whose hull the
+// geometry turns down is walked row by row -- and a row-by-row walk then has to stay the walk the knob off walks, one
+// item per row in the order the plan built the list, because THAT is the order which keeps one thread's request
+// stream end to end: the list is a row's card slices back to back (l2_pf.cu:2364-2377 claims pc.card == t with
+// pc.expert == rowp[0].expert), so card 0's half of expert e is followed inside the same matrix by card 1's half of
+// expert e, and that ends exactly where expert e+1's first half begins. Grouping the same rows by geometry hands one
+// thread 128 consecutive experts of ONE half, and the thread jumps src_mat_gu - half bytes between spans -- a stride
+// of two halves whose gaps belong to another thread's range.
+//
+// run/20261227-211500 priced that ordering inside the engine: the same walk answered "l2pf: slot rows prewarmed from
+// the file" in 13,652.1 ms (3.58 GiB/s) off and 16,793.3 ms (2.91 GiB/s) on at boot over 48.82 GiB, and in 8,191.4
+// ms against 17,742.9 ms inside the served 1,794-token request (48.06 GiB), which is that request's whole
+// +9,059.2 ms of prompt_ms -- while "slot rows cut and copied" moved 824.6 ms the OTHER way and FNX_ZB_CUT_PARALLEL
+// has no hand in the warm-up at all (l2_pf.cu:2342 reads it, l2_pf.cu:2304-2305 measure this counter). The ordering
+// alone, on the desk: 512 rows of the mother's own row numbers against one synthetic file on the same ntfs3 volume,
+// the same eight threads, every page of the file handed back before every pass -- 3,977.8 MiB/s piece-major against
+// 3,312.6 MiB/s grouped, 1.20x, with the fault pair moving from 19,262 minor + 71 major to 27,027 + 735 because a
+// fault around a strided reference maps fewer pages the walk wants (logs/tmp/s8a_walk_bench.cpp, the same eight
+// threads and the same touch_row() / cluster_hull_fits()). cluster_hull_fits() answers the other half of it: at a
+// part of total/threads rows -- the layer's 1,024 card slices over 8 workers, so 128 rows of one mapping -- NONE of the
+// 48 layers accepts a hull. The hull is 1.4020 times the bytes that part walks at layer 0 and 1.3602 at layer 2, and
+// 1.3602 - 1.5997 across the 48; k = 4 already refuses all 48 (1.2723 - 1.4533) and k = 3 accepts only 15 of the 48
+// (logs/tmp/s8a_hull_k.json). So on this mother the grouping at fan-out granularity bought the loss and no gain.
+//
+// Every caller therefore asks this before it fans out, and takes only the parts it will really read wide. An empty
+// answer leaves the walk, the item count and the thread count exactly what they were with the knob off, which is
+// what makes FNX_ZB_CLUSTER_MIN_ROWS unable to cost a model anything it cannot pay back.
+template <typename Fits>
+inline void wide_warm_parts(const std::vector<WarmRun>& parts, int min_rows, Fits fits, std::vector<int>& wide) {
+    wide.clear();
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const WarmRun& r = parts[i];
+        if (cluster_worth(r.count, min_rows) && fits(r.owner, r.first, r.count)) wide.push_back((int) i);
+    }
+}
+
 // Split n items over at most `threads` workers -- the calling thread included, and it takes the FIRST range while
 // the helpers take the rest. A batch of one number needs no helper at all, so it starts none. A
 // batch of nothing -- n <= 0, or a null body -- does nothing either, which is what a pass with no

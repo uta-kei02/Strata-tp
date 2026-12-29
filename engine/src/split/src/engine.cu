@@ -17,6 +17,7 @@
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
 #include "delta_fold.hpp"   // Step 3a: which of those rows a prompt pass may answer in two pieces instead of one
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
+#include "l2_pf.hpp"          // Step 8b-3: handing the tier's fold registry back, so a ledger can be re-read live
 #include "l4_bank.hpp"      // FNX_L4_BANK_FILL: the arena rows this ledger says a cut bank holds (src/l4_bank.hpp)
 #include "l4_catalog.hpp"   // FNX_L4_CATALOG: which ledger says where a row's bytes sleep, and what a route may reach
 #include "warm_pass.hpp"   // the detached host workers read the warm-up here, not through Engine::warming_
@@ -1994,10 +1995,16 @@ bool nat_open_bank(NatState& st, const std::string& p, int& bi_out, std::string&
 //
 // Refused lines are said up to eight times, then counted; the one summary line is what a Gate C verdict reads.
 // Prefix is `l2pf: foldsrc:` and not `l2pf: fold:` so the two counts cannot be read as each other.
-int nat_fold_src_note(NatState& st, const Model& m) {
+//
+// `ledger` names the text ledger to read, and only Step 8b-3's reload ever passes one: a live process that distilled a
+// newer difference asks for *that* file, and asking it must not silently get the catalog's difference shelf instead
+// (`from_catalog` below wins over the environment by design at boot, and a reload that ignored the asked path would
+// re-note the boot's answer and call it new). Null is the environment's own answer, byte for byte what every run
+// before this one read.
+int nat_fold_src_note(NatState& st, const Model& m, const std::string* ledger = nullptr) {
     if (st.fold_src_done) return 0;
     st.fold_src_done = true;
-    const std::string path = fnx::deltafold::src_path();
+    const std::string path = ledger ? *ledger : fnx::deltafold::src_path();
     std::vector<fnx::deltafold::SrcRow> want;
     std::string err;
     // Step 4d: the catalog's difference shelf is the ledger, when the manifest holds one. The rows it yields go
@@ -2008,7 +2015,7 @@ int nat_fold_src_note(NatState& st, const Model& m) {
     bool from_catalog = false;
     fnx::deltafold::CatalogCounts cc;
     std::string src_label = path;
-    if (fnx::l4cat::delta_armed()) {
+    if (!ledger && fnx::l4cat::delta_armed()) {
         l4cat::Ledger& L = l4_state();
         if (!L.opened()) l4_note("fold source");   // a front end that never reached the load hook still gets its ledger
         if (L.opened() && fnx::deltafold::load_src_from_catalog(L, NL, NEXP, want, cc)) {
@@ -2313,6 +2320,77 @@ int Engine::fold_source_note() {
     l4_note("load hook");   // off unless FNX_L4_CATALOG names a ledger: then this returns on its first line
     if (!fnx::deltafold::src_on()) return 0;   // off: no file opened, no row noted, no word said
     return nat_fold_src_note(nat_state(), m_);
+}
+
+// Step 8b-3: read the difference ledger again, inside a process that is still answering.
+//
+// The restart was the whole cost of the offline shape. A distilled difference lands as a `.bank128` plus one line
+// naming it, and the only reader that line had ran once, at load (the gate above, and engine.cu's once-per-process
+// `fold_src_done`) -- so the desk pilot of 2026-12-28 booted a *third* engine to fold the row it had just
+// distilled (logs/tmp/s8b2_pilot/strata-tp.log:2458), to answer fourteen questions it could have answered with no restart.
+// What the operator asked for is the other order: keep the answers coming, learn from them in the idle window, and
+// let the next prompt pass fold what was learned.
+//
+// The order of the four steps is the design:
+//   1. read the asked ledger with delta_fold.hpp's own reader and refuse it whole if a line is bad. Doing this first
+//      is what keeps a typo from becoming a silent run with no differences;
+//   2. hand the tier's registry back (l2_pf.cu's fold_reload_boundary) - the cached device pointers, the two bump
+//      allocators and the three tables - *before* the host ledger changes, because the tier's copies answer to the
+//      ledger that made them;
+//   3. clear the host ledger (delta_fold.hpp's clear_all). Its basis dedupe keys on (src, rank, chans), so without
+//      this a bank rewritten at a path the process has already read keeps the vectors it replaced;
+//   4. re-note through the same note() the boot used -- same geometry checks, same base digests, same `l2pf: foldsrc:`
+//      summary line, so a reload verdict is read exactly like a boot verdict.
+//
+// Two things a caller has to know, both of them stated rather than discovered at 3 a.m.:
+//   * the caller stands at a quiet boundary. This thread is the one that decodes (tools/sfnx.cpp's control reader),
+//     and fold_reload_boundary() writes plain tables -- same rule src/l4_reload.hpp keeps for the seat table;
+//   * a bank is opened once per process (nat_open_bank above remembers a path and its Reader, because two opens of one
+//      file are two leases). A reloaded ledger therefore names banks this process has not read yet -- the runner stamps
+//      its generation into the asset name (`...-r2.bank128`) instead of rewriting a leaf under the engine. A bank that
+//      *was* opened before is answered from what was read then, and the digest and geometry checks below are what
+//      catch it if "then" is not what the line means.
+//
+// Rows noted, or -1 with the reason. Nothing is given back before step 2, so a refusal leaves the fold exactly where
+// it was, and the next pass answers as it did a moment ago.
+int Engine::fold_source_reload(const std::string& ledger, std::string& why) {
+    why.clear();
+    if (!fnx::deltafold::on()) {
+        why = "FNX_PF_DELTA_FOLD is off, so this process folds nothing and has no ledger to read again";
+        return -1;
+    }
+    if (!fnx::l2::pf::fold_armed()) {
+        why = "the tier is not folding: FNX_PF_DELTA_FOLD needs FNX_PF_DELTA_SWAP=1 beside it and a tier that took its "
+              "own room, and a fold that was never wired has no registry to swap";
+        return -1;
+    }
+    // 1. the asked ledger first, refused whole before a byte of state moves. Empty means "back to whatever this
+    // process would have read at load" -- the catalog shelf when one is armed, FNX_PF_DELTA_FOLD_SRC otherwise -- and
+    // that path is not pre-probed, because the boot's own answer is what the note below already knows how to refuse.
+    if (!ledger.empty()) {
+        std::vector<fnx::deltafold::SrcRow> probe;
+        std::string perr;
+        if (!fnx::deltafold::load_src(ledger, NL, NEXP, probe, perr)) {
+            why = perr;
+            return -1;
+        }
+    }
+    // 2 and 3. The tier hands back what the old ledger had it hold, and the host ledger forgets the rows themselves.
+    if (!fnx::l2::pf::fold_reload_boundary()) {
+        why = "the tier would not hand its fold registry back: a table refused to be written, so nothing was swapped";
+        return -1;
+    }
+    fnx::deltafold::clear_all();
+    // 4. the same note, with the once-per-process gate opened for this boundary and the refusal quota reset -- a
+    // reload that printed nothing would otherwise be a reload whose eight refusals were already spent at load.
+    NatState& st = nat_state();
+    st.fold_src_done = false;
+    st.fold_said = 0;
+    const int noted = nat_fold_src_note(st, m_, ledger.empty() ? nullptr : &ledger);
+    std::fprintf(stderr, "fnx: l2pf: foldsrc: re-noted at a quiet boundary: %d row(s) from %s, tier registry at "
+                 "reload %d\n", noted, ledger.empty() ? "the boot's own ledger" : ledger.c_str(),
+                 fnx::l2::pf::fold_reload_gen());
+    return noted;
 }
 
 // Does the graduation's ledger still hold an organ this process has not seated? The serve loop asks this before it

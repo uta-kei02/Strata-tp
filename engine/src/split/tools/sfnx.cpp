@@ -45,6 +45,9 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/delta_fold.hpp"   // Step 8b-3: what the difference ledger holds, and what re-reading it changed
+#include "../src/l8_tap.hpp"       // ... and the activation tap's own window book (src/l8_tap_rules.hpp for the rules)
+#include "../src/l2_pf.hpp"        // ... and whether the tier really added a difference onto an answer
 #include "../src/l4_reload.hpp"
 #include "../src/l4_stage.hpp"
 #include "../src/l6_direct.hpp"
@@ -205,6 +208,76 @@ std::string l2_outcome_line(const fnx::l2::banks::Outcome& o) {
     s += l2_num("take_ms", (long long) o.took_ms);
     s += l2_status_fields(fnx::l2::banks::status());   // state=... onwards; the ok= is already there
     if (!o.why.empty()) s += " why=" + o.why;
+    return s;
+}
+
+// ------------------------------------------------------------------ the fold ledger, as one line
+//
+// Step 8b-3. Everything the ledger knows about itself comes out here, for both the status answer and the reload's, so
+// the two can never disagree about what a field means (the discipline l2_status_fields holds for the tier).
+//
+// `fired` is the number that did not exist before this step and is the whole point of it: registering a difference and
+// adding one onto an answer are two different facts, and the desk run of 2026-12-28 had to read an engine's
+// `1 streamed row(s) noted` beside a tier's `fnx: l2pf: fold: off` to find out which one it had
+// (logs/work.log:20217-20220). `nonzero` / `zero` are the next question the same run could not answer: a difference
+// that was noted, wired and turned out to carry no value at all is a door that opened onto a wall, and it is not the
+// fault of the door.
+std::string l2fold_fields(long long took_ms) {
+    const fnx::deltafold::Counts c = fnx::deltafold::counts();
+    const bool wired = fnx::l2::pf::fold_armed();
+    std::string s;
+    s += l2_num("armed", wired ? 1 : 0);
+    s += l2_num("off", wired ? 0 : 1);   // spelled out for a reader that greps for `off=`, like the engine's own lines
+    s += l2_num("gen", fnx::l2::pf::fold_reload_gen());
+    s += l2_num("rows", c.rows);
+    s += l2_num("noted", c.noted);
+    s += l2_num("seats", c.seats);
+    s += l2_num("nonzero", c.nonzero);
+    s += l2_num("zero", c.zero);
+    s += l2_num("bases", c.bases);
+    s += l2_num("masks", c.masks);
+    s += l2_num("fired", (long long) fnx::l2::pf::fold_fired());
+    s += l2_num("fired_rows", (long long) fnx::l2::pf::fold_fired_rows());
+    // The two figures that say *why* a `fired` stands still: seats the last plan wired from the arena (0 without
+    // FNX_PF_DELTA_FOLD_SEAT, and the whole story of a prompt that streams nothing), and streamed rows it refused
+    // for want of a base mirror.  The desk run of 2026-12-29 had neither, and read `1 row noted` beside `fired 0`
+    // with only an engine restart left to tell them apart (logs/work.log:20217-20220).
+    s += l2_num("arena_seats", (long long) fnx::l2::pf::fold_arena_seats());
+    s += l2_num("no_mirror", (long long) fnx::l2::pf::fold_no_mirror());
+    // Step 8b-5: the decode half of the same question. `fired` counts the additions a *prompt* pass sent out, so a
+    // run whose prompt folded and whose tokens did not read as a success and looked like one; these two are the
+    // additions a decode window sent out, counted by the same rule (one per low-rank launch, rows covered beside
+    // it). Appended behind the columns that were already promised, and read by the same key=value walk.
+    s += l2_num("dec_fired", (long long) fnx::l2::pf::dec_fold_fired());
+    s += l2_num("dec_fired_rows", (long long) fnx::l2::pf::dec_fold_fired_rows());
+    if (took_ms >= 0) s += l2_num("took_ms", took_ms);
+    return s;
+}
+
+// ------------------------------------------------------------------ the activation tap, as one line
+//
+// The tap used to be readable only through its files, which is fine for a run that ends and was no use at all to a
+// server that does not: an empty leaf means either a quiet prompt or an instrument that gave up, and only the writer
+// knows which. So `records` / `tier_records` / `broken` come from the writer, and the leaves this generation writes
+// are named back in the writer's own words (src/l8_tap_rules.hpp:file_of_window) so the runner never has to guess a
+// name and never reads a window that has already been handed over.
+std::string l8tap_fields(const fnx::l8tap::Stats& t) {
+    std::string s;
+    s += l2_num("armed", t.armed ? 1 : 0);
+    s += l2_num("broken", t.broken ? 1 : 0);
+    s += l2_num("gen", t.gen);
+    s += l2_num("cap", t.cap);
+    s += l2_num("records", t.records);
+    s += l2_num("tier_records", t.tier_records);
+    s += l2_num("seats", t.seats);
+    s += l2_num("files", t.files);   // of the leaves named below: how many really exist on disk
+    if (!t.out.empty()) s += " out=" + t.out;
+    for (int k = 0; k < fnx::l8tap::kStatsSeats && k < t.seats; ++k)
+        s += " seat_" + std::to_string(k) + "=" + std::to_string(t.seat[k].layer) + ":" +
+             std::to_string(t.seat[k].expert) + ":" + std::to_string(t.seat[k].taken) + ":" +
+             std::to_string(t.seat[k].left);
+    for (int k = 0; k < fnx::l8tap::kStatsFiles; ++k)
+        if (!t.file[k].empty()) s += " file_" + std::to_string(k) + "=" + t.file[k];
     return s;
 }
 
@@ -1433,6 +1506,86 @@ struct Server {
                 }
                 continue;
             }
+            // Step 8b-3: the difference ledger, re-read while the engine serves (Engine::fold_source_reload). The same
+            // boundary the tier's lines and the catalog's swap land on -- this thread is the one that decodes, so a
+            // command read here is read between windows and never in the middle of one. Two answers, same shape as
+            // L4RELOAD above: `status` moves nothing and reports what the ledger and the tier really hold, and
+            // `reload [ledger=<path>]` hands the registry back and notes a newer ledger. A refusal (`ok=0`) leaves the
+            // fold exactly where it was, which is what makes it safe to try from a runner that is not sure.
+            if (cmd == "L2FOLD") {
+                try {
+                    const std::string action = l2_word(line, "action", "status");
+                    const std::string ledger = l2_raw(line, "ledger", "");
+                    if (!fnx::deltafold::on()) {
+                        // The door itself is shut: a run that never armed FNX_PF_DELTA_FOLD has nothing to read, and
+                        // this is a command it does not take -- the same answer L4RELOAD gives a run whose reload door
+                        // never opened, so a front end can tell "no such door" from "the door refused me".
+                        say("ERR L2FOLD: FNX_PF_DELTA_FOLD is off: this run folds nothing, so it has no ledger to read");
+                    } else if (action != "status" && action != "reload") {
+                        say("ERR L2FOLD: action must be status or reload (got '" + action + "')");
+                    } else {
+                        std::string why;
+                        long long took = 0;
+                        bool ok = true;
+                        if (action == "reload") {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            const int noted = e.fold_source_reload(ledger, why);
+                            took = (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t0).count();
+                            ok = (noted >= 0);
+                        }
+                        if (ok)
+                            say("L2FOLD ok=1 action=" + action + l2fold_fields(action == "reload" ? took : -1));
+                        else
+                            say("L2FOLD ok=0 action=" + action + l2fold_fields(took) + " why=" +
+                                (why.empty() ? std::string("the ledger was not re-read") : why));
+                    }
+                } catch (const std::exception& ex) {
+                    say("ERR " + cmd + std::string(": ") + ex.what());
+                }
+                continue;
+            }
+            // Step 8b-3: the activation tap on a server that is not allowed to restart. `status` says what the writer
+            // has taken and whether it is still recording; `rotate` closes the window's leaves, rewinds the per-seat
+            // budgets and starts the next generation's files, which is how an online run collects one window's rows,
+            // distills them, and taps again without ever ending the process (src/l8_tap.hpp).
+            if (cmd == "L8TAP") {
+                try {
+                    const std::string action = l2_word(line, "action", "status");
+                    if (action != "status" && action != "rotate") {
+                        say("ERR L8TAP: action must be status or rotate (got '" + action + "')");
+                    } else {
+                        fnx::l8tap::Stats t;
+                        if (action == "rotate") {
+                            // Read the window *before* closing it and the one after separately. The rows the runner came
+                            // for live in the closed window's leaves, and the leaves it will tap next belong to the next
+                            // generation (src/l8_tap_rules.hpp:file_of_window); one stats() call would name only one of
+                            // them, and a runner that got the wrong name reads an empty file and calls the tap dead.
+                            fnx::l8tap::stats(t);
+                            const fnx::l8tap::Stats closed_window = t;   // its records, its seats, its leaves
+                            const long long closed = fnx::l8tap::rotate();
+                            fnx::l8tap::stats(t);
+                            if (closed < 0) {
+                                say("L8TAP ok=0 action=rotate" + l8tap_fields(closed_window) +
+                                    " why=FNX_TAP_SPEC named no seat, so this process has no window to hand over");
+                            } else {
+                                std::string s = "L8TAP ok=1 action=rotate closed=" + std::to_string(closed) +
+                                                l8tap_fields(closed_window);
+                                s += " next_gen=" + std::to_string(t.gen);
+                                for (int k = 0; k < fnx::l8tap::kStatsFiles && !t.file[k].empty(); ++k)
+                                    s += " next_file_" + std::to_string(k) + "=" + t.file[k];
+                                say(s);
+                            }
+                        } else {
+                            fnx::l8tap::stats(t);
+                            say("L8TAP ok=1 action=status" + l8tap_fields(t));
+                        }
+                    }
+                } catch (const std::exception& ex) {
+                    say("ERR " + cmd + std::string(": ") + ex.what());
+                }
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1660,6 +1813,13 @@ int main(int argc, char** argv) {
             // ... and only when the seat table can be swapped at all (src/l4_reload.hpp): absent means the door is
             // shut, so a front end never sends a line this run would refuse
             (fnx::l4cat::reload_armed() ? " l4_reload=1" : ""));
+        // Step 8b-3's two doors, said the same way: absent means the run has no such line and the front end never
+        // sends one. `l2_fold=1` is a difference ledger that can be re-read between windows -- no restart to let a
+        // distilled row join the answers -- and `l8_tap=1` is an activation tap that can be reported and rotated on a
+        // live process. Both are knobs the operator set before the boot, so nothing here opens a door on its own.
+        say("INFO l2_fold=" + std::string(fnx::deltafold::on() ? "1" : "0") +
+            " l2_fold_wired=" + std::string(fnx::l2::pf::fold_armed() ? "1" : "0") +
+            " l8_tap=" + std::string(fnx::l8tap::armed() ? "1" : "0"));
         // Step 5b: the platter bank a refused row keeps asking for, brought onto the working drive while the run goes
         // on answering tokens (src/l4_stage.hpp). Armed, the ear goes up and one worker starts; off -- every run that
         // has ever booted -- both lines answer on one test each, so no thread, no job book and no word appears.

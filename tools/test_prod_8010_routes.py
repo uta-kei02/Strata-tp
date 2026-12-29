@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Step 8b-7 / production 8010's two routes: the deploy script and the controller, tested without production.
+
+`out/Strata/scripts/deploy_prod_8010_grow.sh` and `out/Strata/scripts/prod_8010_ctl.sh` are the two halves of a
+desk that can put the growing route beside the shipping one and move between them in one command.  Both halves are
+judged here on paper and in a temp directory only:
+
+  * the deploy is run for real into a temp tree -- so the copies it promises are *bytes on disk*, not symlinks into
+    `logs/tmp/` (which a sweep deletes), and the classic home is shown to come out byte-for-byte untouched;
+  * the controller is run with `--dry-run` -- the plan it prints is the contract the operator reads before touching
+    production, so the plan's `env` list is asserted token by token: `classic` must strip every growth knob, and
+    `zeroboot-grow` must compose them, carry the adopted ledger and name the same `--out-dir` the loop will use;
+  * where a live server is needed, a `ThreadingHTTPServer` on a spare port plays the part.  Production's 8010 is
+    never the target of a test, and no card, engine or bank is touched: `CUDA_VISIBLE_DEVICES=""` for the lot.
+"""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+REPO = os.path.dirname(HERE)                                     # out/Strata
+WORK = os.path.dirname(REPO)                                    # the work dir around out/
+SCRIPTS = os.path.join(REPO, "scripts")
+DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
+CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
+
+STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
+STAGE_MD5 = "04112f5a212f74a7dae866b0fb50257a"                   # logs/tmp/s8b13_gateB.txt
+SHIP_MD5 = "443db65350dbde071a851c9350f419be"                    # out/Strata/engine/strata-split-2-sm75
+VOCAB = os.path.join(REPO, "engine", "draft_vocab_en.bin")
+
+
+def md5_of(path):
+    if not os.path.isfile(path):
+        return ""
+    h = hashlib.md5()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def run(argv, env=None, timeout=900):
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def desk_env(root, extra=None):
+    """An environment pointed at a temp tree. PROD_DIR moves every path the controller owns, so a test cannot
+    reach the production mount by forgetting one variable."""
+    env = dict(os.environ)
+    env.update({
+        "PROD_DIR": root,
+        "PROD_ROOT": root,
+        "CUDA_VISIBLE_DEVICES": "",
+        "STRATA_TP_PYTHON": sys.executable,
+        "GROW_STOP_WAIT_S": "2",
+        "GROW_PORT_WAIT_S": "2",
+        "GROW_HEALTH_WAIT_S": "5",
+    })
+    for key, value in (extra or {}).items():
+        env[key] = str(value)
+    return env
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _tmp(tag):
+    return tempfile.mkdtemp(prefix="prod8010-%s-" % tag)
+
+
+class _MockServer(http.server.BaseHTTPRequestHandler):
+    """A stand-in for a live 8010: it answers the doors the controller reads, and remembers every request."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code, payload=b"{}"):
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+
+    def do_GET(self):                                          # noqa: N802
+        self.server.hits.append(("GET", self.path))
+        if self.path == "/health":
+            self._send(200, b'{"ok":true}')
+        else:
+            self._send(404)
+
+    def do_POST(self):                                         # noqa: N802
+        size = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(size).decode("utf-8", "replace") if size else ""
+        self.server.hits.append(("POST", self.path, body))
+        if self.path == "/v1/l2/fold":
+            if "reload" in body:
+                self._send(200, json.dumps({"ok": True, "gen": 3, "rows": 0, "noted": 0, "took_ms": 1.0,
+                                            "arena_seats": 0, "fired": 0, "dec_fired": 0}).encode())
+            else:
+                self._send(200, json.dumps({"ok": True, "armed": 1, "gen": 2, "noted": 6, "arena_seats": 3,
+                                            "fired": 732, "dec_fired": 24350, "no_mirror": 5}).encode())
+        elif self.path == "/v1/l8/tap":
+            self._send(200, json.dumps({"ok": True, "armed": 1, "gen": 3, "cap": 2048,
+                                        "out": self.server.tap_out}).encode())
+        else:
+            self._send(404)
+
+    def log_message(self, *args, **kwargs):                    # noqa: D401
+        pass
+
+
+def mock_serve(tap_out):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockServer)
+    server.hits = []
+    server.tap_out = tap_out
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    return server, int(server.server_address[1]), worker
+
+
+def free_port():
+    """A port nobody holds.  `start` refuses a busy port so it cannot claim an incumbent's /health 200 as its own;
+    a test that wants the *rest* of the pre-flight to run has to hand it a port that is actually open."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = int(probe.getsockname()[1])
+    probe.close()
+    return port
+
+
+class DeployTestCase(unittest.TestCase):
+    """The deploy really deploys: bytes, MD5 gates, and a classic home that cannot have noticed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = _tmp("deploy")
+        cls.classic = os.path.join(cls.root, "Strata")
+        os.makedirs(os.path.join(cls.classic, "engine"))
+        with open(os.path.join(cls.classic, "engine", "strata-split-2-sm75"), "wb") as handle:
+            handle.write(b"the shipping engine, untouched by this script\n")
+        cls.classic_md5 = md5_of(os.path.join(cls.classic, "engine", "strata-split-2-sm75"))
+        with open(os.path.join(cls.root, "strata_tp.prod.conf"), "wb") as handle:
+            handle.write(b"# a stand-in conf\n")
+        # a small stand-in for the 138 MB stage binary, so the byte-for-byte checks stay cheap
+        cls.fake_bin = os.path.join(cls.root, "stage-stand-in")
+        with open(cls.fake_bin, "wb") as handle:
+            handle.write(b"the proven reload build, this time in miniature\n" * 4096)
+        cls.grow = os.path.join(cls.root, "Strata-grow")
+        cls.state = os.path.join(cls.root, "grow_state_8010")
+        got = run(["bash", DEPLOY, "--dest", cls.grow, "--state", cls.state,
+                   "--bin-src", cls.fake_bin, "--bin-md5", md5_of(cls.fake_bin),
+                   "--vocab-src", VOCAB, "--vocab-md5", md5_of(VOCAB)], env=desk_env(cls.root))
+        if got.returncode != 0:
+            raise AssertionError("the deploy failed: %s\n%s" % (got.stdout, got.stderr))
+        cls.deploy_out = got.stdout
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def test_scripts_parse_with_bash(self):
+        for one in (DEPLOY, CTL):
+            self.assertTrue(os.access(one, os.X_OK), "%s is not executable" % one)
+            got = run(["bash", "-n", one])
+            self.assertEqual(got.returncode, 0, "%s: %s" % (one, got.stderr))
+            self.assertEqual(got.stderr.strip(), "", "%s printed to stderr: %s" % (one, got.stderr))
+
+    def test_no_pkill_and_cuda_launch_blocking_refused(self):
+        for one in (DEPLOY, CTL):
+            text = read_text(one)
+            lines = text.splitlines()
+            # the header is everything up to the shell's own `set -euo pipefail` line (a doc line that merely
+            # quotes those words must not become the boundary, or the comment test below reads the header as code)
+            at = [i for i, line in enumerate(lines) if line.strip() == "set -euo pipefail"]
+            self.assertTrue(at, "%s has no `set -euo pipefail` line of its own" % one)
+            body = "\n".join(line for line in lines[at[0] + 1:] if not line.lstrip().startswith("#"))
+            self.assertNotIn("pkill", body, "%s kills a process by name somewhere below its header" % one)
+            self.assertIn("set -euo pipefail", text)
+        ctl_text = read_text(CTL)
+        self.assertIn("env -u CUDA_LAUNCH_BLOCKING", ctl_text)      # grow: stripped from the child's environment
+        self.assertIn("CUDA_LAUNCH_BLOCKING", ctl_text.split("GROW_KNOBS", 1)[1].split(")", 1)[0])
+
+    def test_engine_bits_are_real_copies(self):
+        bin_dst = os.path.join(self.grow, "engine", "strata-split-2-sm75")
+        self.assertTrue(os.path.isfile(bin_dst))
+        self.assertFalse(os.path.islink(bin_dst), "the deployed binary must not be a symlink into logs/tmp/")
+        self.assertEqual(md5_of(bin_dst), md5_of(self.fake_bin))
+        self.assertEqual(os.stat(bin_dst).st_size, os.stat(self.fake_bin).st_size)
+        self.assertTrue(os.access(bin_dst, os.X_OK))
+        vocab_dst = os.path.join(self.grow, "engine", "draft_vocab_en.bin")
+        self.assertFalse(os.path.islink(vocab_dst))
+        self.assertEqual(md5_of(vocab_dst), md5_of(VOCAB))
+        link = os.path.join(self.grow, "engine", "strata-split-2")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), "strata-split-2-sm75")
+        self.assertEqual(md5_of(os.path.realpath(link)), md5_of(self.fake_bin))
+
+    def test_trees_copied_without_build_leftovers(self):
+        self.assertTrue(os.path.isfile(os.path.join(self.grow, "terminal", "serve", "server.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.grow, "tools", "l8b2_online_idle.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.grow, "tools", "l8b2_idle_loop.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.grow, "tools", "l8_bench_online_exp.jsonl")))
+        self.assertTrue(os.path.isfile(os.path.join(self.grow, "scripts", "prod_8010_ctl.sh")))
+        # the 1.2 GB build leftover, the logs and the test scratch must not ride along
+        self.assertFalse(os.path.exists(os.path.join(self.grow, "terminal", "engine")))
+        self.assertFalse(os.path.exists(os.path.join(self.grow, "terminal", "logs")))
+        for leaf, _dirs, files in os.walk(self.grow):
+            for name in files:
+                self.assertFalse(name.endswith(".pyc"), "%s rode along" % os.path.join(leaf, name))
+            self.assertNotIn("__pycache__", leaf.split(os.sep))
+            self.assertFalse(os.path.basename(leaf).startswith("tmpl7cry"), "%s rode along" % leaf)
+
+    def test_state_seeded_without_clobbering(self):
+        self.assertTrue(os.path.isdir(os.path.join(self.state, "live", "tap")))
+        self.assertTrue(os.path.isdir(os.path.join(self.state, "live", "base")))
+        self.assertTrue(os.path.isdir(os.path.join(self.state, "live", "adopted")))
+        boot = os.path.join(self.state, "live", "fold_source_boot.txt")
+        self.assertTrue(os.path.isfile(boot))
+        self.assertEqual(os.path.getsize(boot), 0, "the mother's ledger is the empty one")
+        receipt = os.path.join(self.state, "deploy.json")
+        doc = json.loads(read_text(receipt))
+        self.assertEqual(doc["bin_md5"], md5_of(self.fake_bin))
+        self.assertEqual(doc["vocab_md5"], md5_of(VOCAB))
+        self.assertEqual(doc["classic_bin_md5"], self.classic_md5)
+
+        # a running adoption must survive a re-deploy: boot ledger, state.json and an adopted generation
+        with open(boot, "w", encoding="utf-8") as handle:
+            handle.write("# an adopted row, kept across deploys\nbank=x\n")
+        gen = os.path.join(self.state, "live", "adopted", "gen_0007")
+        os.makedirs(gen, exist_ok=True)
+        led = os.path.join(gen, "fold_source_adopted.txt")
+        with open(led, "w", encoding="utf-8") as handle:
+            handle.write("bank=adopted\n")
+        with open(os.path.join(self.state, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump({"active_generation": 7, "active_ledger": led}, handle)
+        again = run(["bash", DEPLOY, "--dest", self.grow, "--state", self.state,
+                     "--bin-src", self.fake_bin, "--bin-md5", md5_of(self.fake_bin),
+                     "--vocab-src", VOCAB, "--vocab-md5", md5_of(VOCAB)], env=desk_env(self.root))
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(read_text(boot), "# an adopted row, kept across deploys\nbank=x\n")
+        doc = json.loads(read_text(os.path.join(self.state, "state.json")))
+        self.assertEqual(int(doc["active_generation"]), 7)
+        self.assertTrue(os.path.isfile(led))
+
+    def test_classic_home_is_untouched(self):
+        self.assertEqual(md5_of(os.path.join(self.classic, "engine", "strata-split-2-sm75")), self.classic_md5)
+        self.assertFalse(os.path.exists(os.path.join(self.classic, "terminal")))
+        self.assertFalse(os.path.exists(os.path.join(self.classic, "tools")))
+        self.assertFalse(os.path.exists(os.path.join(self.classic, "grow_state_8010")))
+
+    def test_md5_gate_refuses_an_unproven_binary(self):
+        got = run(["bash", DEPLOY, "--dest", os.path.join(self.root, "elsewhere"),
+                   "--state", os.path.join(self.root, "elsewhere_state"),
+                   "--bin-src", self.classic + "/engine/strata-split-2-sm75",
+                   "--bin-md5", STAGE_MD5, "--vocab-src", VOCAB, "--vocab-md5", md5_of(VOCAB)],
+                  env=desk_env(self.root))
+        self.assertEqual(got.returncode, 62, got.stdout + got.stderr)
+        self.assertIn("MD5", got.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "elsewhere")))
+
+    def test_dest_inside_the_classic_home_is_refused(self):
+        got = run(["bash", DEPLOY, "--dest", os.path.join(self.classic, "Strata-grow"),
+                   "--state", os.path.join(self.root, "in_state"),
+                   "--bin-src", self.fake_bin, "--bin-md5", md5_of(self.fake_bin),
+                   "--vocab-src", VOCAB, "--vocab-md5", md5_of(VOCAB)], env=desk_env(self.root))
+        self.assertEqual(got.returncode, 63, got.stdout + got.stderr)
+
+    def test_dry_run_writes_nothing(self):
+        fresh = _tmp("dry")
+        try:
+            before = sorted(p.replace(fresh, "") for p in _walk(fresh))
+            got = run(["bash", DEPLOY, "--dry-run", "--dest", os.path.join(fresh, "Strata-grow"),
+                       "--state", os.path.join(fresh, "grow_state_8010"),
+                       "--bin-src", self.fake_bin, "--bin-md5", md5_of(self.fake_bin),
+                       "--vocab-src", VOCAB, "--vocab-md5", md5_of(VOCAB)], env=desk_env(fresh))
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            self.assertIn("DRY-RUN", got.stdout)
+            self.assertIn(md5_of(self.fake_bin), got.stdout)
+            after = sorted(p.replace(fresh, "") for p in _walk(fresh))
+            self.assertEqual(before, after, "a dry-run deploy wrote somewhere: %s" % (set(after) - set(before)))
+        finally:
+            shutil.rmtree(fresh, ignore_errors=True)
+
+
+def _walk(root):
+    for leaf, dirs, files in os.walk(root):
+        for name in dirs + files:
+            yield os.path.join(leaf, name)
+
+
+class ControllerPlanTestCase(unittest.TestCase):
+    """`--dry-run` is what an operator reads before touching 8010, so the plan's environment is the contract."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = _tmp("ctl")
+        cls.grow = os.path.join(cls.root, "Strata-grow")
+        cls.state = os.path.join(cls.root, "grow_state_8010")
+        cls.route = os.path.join(cls.root, "prod_8010.route")
+        os.makedirs(os.path.join(cls.root, "Strata", "engine"))
+        cls.bin = os.path.join(cls.root, "stage-stand-in")
+        with open(cls.bin, "wb") as handle:
+            handle.write(b"the proven reload build, in miniature\n" * 2048)
+        cls.bin_md5 = md5_of(cls.bin)
+        got = run(["bash", DEPLOY, "--dest", cls.grow, "--state", cls.state,
+                   "--bin-src", cls.bin, "--bin-md5", cls.bin_md5,
+                   "--vocab-src", VOCAB, "--vocab-md5", md5_of(VOCAB)], env=desk_env(cls.root))
+        if got.returncode != 0:
+            raise AssertionError(got.stdout + got.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def ctl(self, *argv, extra=None):
+        env = {"GROW_BIN_MD5": self.bin_md5}
+        env.update(extra or {})
+        return run(["bash", CTL] + list(argv), env=desk_env(self.root, env))
+
+    def test_classic_plan_strips_every_growth_knob(self):
+        got = self.ctl("start", "classic", "--dry-run")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        line = [one for one in got.stdout.splitlines() if "run_strata_prod_8010.sh" in one]
+        self.assertTrue(line, "no classic launch plan:\n%s" % got.stdout)
+        plan = line[0]
+        for knob in ("FNX_ZERO_BOOT", "FNX_ZB_CUT_PARALLEL", "FNX_ZB_LOOKAHEAD", "FNX_PF_DELTA_SWAP",
+                     "FNX_PF_DELTA_FOLD", "FNX_PF_DELTA_FOLD_SEAT", "FNX_PF_DELTA_FOLD_DEC",
+                     "FNX_PF_DELTA_FOLD_MIB", "FNX_PF_DELTA_FOLD_SRC", "FNX_TAP_SPEC", "FNX_TAP_OUT",
+                     "FNX_L4_CATALOG", "L8B2_OUT", "ZB128_L8_OUT", "ZB128_HDD", "FNX_PF_TIMING"):
+            self.assertIn("-u %s" % knob, plan, "%s is not stripped for classic:\n%s" % (knob, plan))
+            self.assertNotIn("%s=" % knob, plan, "%s is still being set for classic:\n%s" % (knob, plan))
+        self.assertIn("STRATA_TP_HOME=%s" % os.path.join(self.root, "Strata"), plan)
+        self.assertIn("STRATA_TP_CONF=%s" % os.path.join(self.root, "strata_tp.prod.conf"), plan)
+        self.assertIn("--daemon", plan)
+
+    def test_grow_plan_composes_the_proven_knobs(self):
+        got = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        line = [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one]
+        self.assertTrue(line, "no grow launch plan:\n%s" % got.stdout)
+        plan = line[0]
+        want = ["STRATA_TP_HOME=%s" % self.grow,
+                "FNX_ZERO_BOOT=1", "FNX_ZB_CUT_PARALLEL=1", "FNX_ZB_LOOKAHEAD=1",
+                "FNX_PF_DELTA_SWAP=1", "FNX_PF_DELTA_FOLD=1", "FNX_PF_DELTA_FOLD_SEAT=1",
+                "FNX_PF_DELTA_FOLD_DEC=1", "FNX_PF_DELTA_FOLD_MIB=256",
+                "FNX_TAP_OUT=%s" % os.path.join(self.state, "live", "tap"),
+                "FNX_TAP_MAX_SAMPLES=2048",
+                "FNX_PF_DELTA_FOLD_SRC=%s" % os.path.join(self.state, "live", "fold_source_boot.txt"),
+                "L8B2_OUT=%s" % os.path.join(self.state, "live"),
+                "ZB128_L8_OUT=%s" % os.path.join(self.state, "live", "base"),
+                "ZB128_HDD=%s" % os.path.join(self.state, "live"),
+                "env -u CUDA_LAUNCH_BLOCKING",
+                "--port 8010 --l2-gpu 0 --l2-pf 1 --l2-dec 1"]
+        for one in want:
+            self.assertIn(one, plan, "missing from the grow plan: %s\n%s" % (one, plan))
+        self.assertIn("24:370,40:449,27:311,44:402,3:78,15:494", plan)
+
+    def test_grow_plan_carries_the_adopted_ledger(self):
+        gen = os.path.join(self.state, "live", "adopted", "gen_0002")
+        os.makedirs(gen, exist_ok=True)
+        led = os.path.join(gen, "fold_source_adopted.txt")
+        with open(led, "w", encoding="utf-8") as handle:
+            handle.write("bank=adopted\n")
+        with open(os.path.join(self.state, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump({"active_generation": 2, "active_ledger": led}, handle)
+        got = self.ctl("start", "zeroboot-grow", "--dry-run")
+        plan = [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_PF_DELTA_FOLD_SRC=%s" % led, plan)
+        self.assertIn("採用世代", got.stdout)
+        # a ledger named by state.json that is not on the drive cannot be reloaded: back to the mother
+        with open(os.path.join(self.state, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump({"active_generation": 9, "active_ledger": os.path.join(gen, "gone.txt")}, handle)
+        got = self.ctl("start", "zeroboot-grow", "--dry-run")
+        plan = [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_PF_DELTA_FOLD_SRC=%s" % os.path.join(self.state, "live", "fold_source_boot.txt"), plan)
+        os.remove(os.path.join(self.state, "state.json"))
+
+    def test_loop_plan_points_at_the_same_out_dir_and_never_boots(self):
+        grow = self.ctl("start", "zeroboot-grow", "--dry-run").stdout
+        plan = [one for one in grow.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        boot_out = [tok for tok in plan.split() if tok.startswith("L8B2_OUT=")][0].split("=", 1)[1]
+        got = self.ctl("loop", "once", "--dry-run")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        line = [one for one in got.stdout.splitlines() if "l8b2_idle_loop.py" in one][0]
+        self.assertIn("--out-dir %s" % boot_out, line,
+                      "the engine's ${L8B2_OUT} and the loop's --out-dir must name one directory")
+        self.assertIn("--base-url http://127.0.0.1:8010", line)
+        self.assertNotIn("--boot", line, "a resident loop may not start or restart the production server")
+        self.assertIn("--free-mib-floor 1536", line)
+        self.assertIn("--min-gain", line)
+
+    def test_switch_plans_stop_then_start(self):
+        for route, needle in (("classic", "run_strata_prod_8010.sh"), ("zeroboot-grow", "run_strata_tp.sh")):
+            got = self.ctl("switch", route, "--dry-run")
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            out = got.stdout
+            stop_at = [i for i, one in enumerate(out.splitlines()) if "PLAN:" in one and "loop.pid" in one]
+            start_at = [i for i, one in enumerate(out.splitlines()) if needle in one]
+            self.assertTrue(stop_at and start_at, "no stop / start plan for %s:\n%s" % (route, out))
+            self.assertLess(stop_at[0], start_at[0], "%s must stop before it starts" % route)
+        self.assertFalse(os.path.exists(self.route), "a dry-run switch must not record a route")
+
+    def test_rollback_delta_plan_never_restarts_the_server(self):
+        got = self.ctl("rollback-delta", "gen_0001", "--dry-run")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        line = [one for one in got.stdout.splitlines() if "l8b2_idle_loop.py" in one][0]
+        self.assertIn("--rollback-to gen_0001", line)
+        self.assertNotIn("--boot", line)
+        self.assertNotIn("run_strata", line)
+
+    def test_grow_start_refuses_an_unverified_deploy(self):
+        for tag, argv, want in (("", ["start", "zeroboot-grow"], 62), ("dry", ["start", "zeroboot-grow", "--dry-run"], 0)):
+            fresh = _tmp("nothing" + tag)
+            try:
+                got = run(["bash", CTL] + argv, env=desk_env(fresh, {"GROW_DIR": "/nonexistent/grow",
+                                                                     "STATE_DIR": "/nonexistent/state",
+                                                                     "PROD_PORT": free_port()}))
+                self.assertEqual(got.returncode, want, "%s: %s" % (argv, got.stdout + got.stderr))
+                if want == 62:
+                    self.assertIn("deploy_prod_8010_grow.sh", got.stderr)
+                else:
+                    self.assertIn("未検証", got.stdout)      # a dry-run still prints the plan, with a warning
+            finally:
+                shutil.rmtree(fresh, ignore_errors=True)
+
+    def test_unknown_route_and_option_are_refused(self):
+        self.assertEqual(self.ctl("start", "moonshine").returncode, 64)
+        self.assertEqual(self.ctl("switch").returncode, 64)
+        self.assertEqual(self.ctl("start", "classic", "--bogus").returncode, 64)
+
+
+class LiveMockTestCase(unittest.TestCase):
+    """`status` and `rollback-delta` talk to a *running* server. A mock on a spare port is that server."""
+
+    def setUp(self):
+        self.root = _tmp("live")
+        self.state = os.path.join(self.root, "grow_state_8010")
+        os.makedirs(os.path.join(self.state, "live"))
+        self.server, self.port, self.worker = mock_serve(os.path.join(self.state, "live", "tap"))
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def env(self, extra=None):
+        return desk_env(self.root, dict({"PROD_PORT": self.port}, **(extra or {})))
+
+    def test_status_reads_health_fold_tap_and_state(self):
+        with open(os.path.join(self.state, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump({"active_generation": 2, "active_ledger": "", "promotes": 1,
+                       "streak_no_promote": 0, "streak_errors": 0, "halted": ""}, handle)
+        got = run(["bash", CTL, "status"], env=self.env())
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        out = got.stdout
+        self.assertIn("health    : 200", out)
+        self.assertIn("armed=1", out)
+        self.assertIn("dec_fired=24350", out)          # the decode counter rides beside the prefill one
+        self.assertIn("fired=732", out)
+        self.assertIn("active_generation=2", out)
+        self.assertIn("armed=1", out)
+        paths = [one[1] for one in self.server.hits]
+        self.assertIn("/v1/l2/fold", paths)
+        self.assertIn("/v1/l8/tap", paths)
+
+    def test_status_parser_works_without_jq(self):
+        got = run(["bash", CTL, "status"], env=self.env({"CTL_USE_JQ": "0"}))
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("dec_fired=24350", got.stdout)
+
+    def test_status_dry_run_touches_no_socket(self):
+        run(["bash", CTL, "status", "--dry-run"], env=self.env())
+        self.assertEqual([one for one in self.server.hits], [])
+
+    def test_start_refuses_a_port_that_is_already_owned(self):
+        """A `start` on a live port must not claim the incumbent's /health 200 as its own."""
+        got = run(["bash", CTL, "start", "zeroboot-grow"], env=self.env())
+        self.assertEqual(got.returncode, 64, got.stdout + got.stderr)
+        self.assertIn("start は空いたポートにだけ効きます", got.stdout + got.stderr)
+        self.assertEqual([one for one in self.server.hits if one[1] == "/health"], [],
+                         "the refusal must not even ask the incumbent server")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "prod_8010.route")),
+                         "a refused start saves no route")
+
+    def test_start_on_a_free_port_plans_the_grow_route(self):
+        """The same command with the port released is a plan, not a refusal."""
+        self.server.shutdown()
+        self.server.server_close()
+        got = run(["bash", CTL, "start", "zeroboot-grow", "--dry-run"], env=self.env())
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("FNX_ZERO_BOOT=1", got.stdout)
+        self.assertNotIn("start は空いたポートにだけ効きます", got.stdout + got.stderr)
+
+    def test_rollback_delta_reloads_the_ledger_and_nothing_else(self):
+        got = run(["bash", CTL, "rollback-delta", "empty"], env=self.env())
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        reloads = [one for one in self.server.hits if one[0] == "POST" and one[1] == "/v1/l2/fold"]
+        self.assertEqual(len(reloads), 1, "exactly one hot reload, saw %s" % reloads)
+        self.assertIn("reload", reloads[0][2])
+        self.assertEqual([one for one in self.server.hits if one[1] == "/v1/l8/tap"], [],
+                         "a rollback must not rotate the tap")
+        self.assertEqual([one for one in self.server.hits if one[0] == "POST" and one[1] not in
+                          ("/v1/l2/fold", "/v1/l8/tap")], [])
+        doc = json.loads(read_text(os.path.join(self.state, "state.json")))
+        self.assertEqual(int(doc["active_generation"]), 0)
+        self.assertEqual(doc["active_ledger"], "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

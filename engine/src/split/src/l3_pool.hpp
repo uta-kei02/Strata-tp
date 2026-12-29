@@ -144,9 +144,13 @@ private:
         Slot& s = slots_[(std::size_t) expert];
 
         // the row may already be here, and no lock is needed to find that out
+        // The address comes back out of try_pin, not out of a second look at s.addr: a drop that started before this
+        // pin is allowed to zero that word, and run/20261227-201539 measured a reader that won the pin, was handed
+        // OK, and then memcpy'd from address 0 (gdb: memcpy __src=0x0 at tools/l3_pool_test.cpp:346).
         for (int i = 0; i < 4; ++i) {
-            if (try_pin(s)) {
-                if (out) *out = (const char*) s.addr.load(std::memory_order_acquire);
+            uintptr_t a = 0;
+            if (try_pin(s, &a)) {
+                if (out) *out = (const char*) a;
                 return OK;
             }
         }
@@ -158,9 +162,10 @@ private:
             return BUILDING;
         }
         if (st == READY) {
-            if (try_pin(s)) {
+            uintptr_t a = 0;
+            if (try_pin(s, &a)) {
                 lk.unlock();
-                if (out) *out = (const char*) s.addr.load(std::memory_order_acquire);
+                if (out) *out = (const char*) a;
                 return OK;
             }
         }
@@ -274,23 +279,39 @@ private:
     };
 
     // A row can be dropped between reading its state and taking the reference, so the reference comes first and the
-    // state is read again after it. The fence is what makes that pair work against a dropper, which reads the
-    // reference and then moves the state: each side stores, fences, and reads the other's word (Dekker).
-    bool try_pin(Slot& s) {
-        if (s.st.load(std::memory_order_acquire) != READY) return false;
-        s.ref.fetch_add(1, std::memory_order_acq_rel);
+    // state is read again after it. The fence is what makes that pair work against a dropper, which moves the state
+    // and only then looks at the count: each side stores, fences, and reads the other's word (Dekker), so a pin and a
+    // drop can never both think they own the row. Everything in the pair is seq_cst, which on x86 costs nothing -- a
+    // seq_cst load is the same plain MOV as an acquire load -- and the one instruction added anywhere is the fence
+    // inside drop_locked, on a path that is already holding a mutex.
+    //
+    // `addr` is the row this call now holds: it is read once, while the reference is up, and handed back with the
+    // true. A pin that loses the race gives the reference back and says false, so no caller can ever see OK and a
+    // null row; that is the failure run/20261227-201539 hit under CPU contention, where a drop decided itself between
+    // the state read and the address read. TSan named the same window from the other side (4 runs out of 5): the
+    // freed row was being refilled for a different expert while the losing reader was still copying bytes out of it.
+    bool try_pin(Slot& s, uintptr_t* addr) {
+        if (addr) *addr = 0;
+        if (s.st.load(std::memory_order_seq_cst) != READY) return false;
+        s.ref.fetch_add(1, std::memory_order_seq_cst);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (s.st.load(std::memory_order_acquire) == READY) {
-            s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            ct_.pins.fetch_add(1, std::memory_order_relaxed);
-            return true;
+        if (s.st.load(std::memory_order_seq_cst) == READY) {
+            const uintptr_t a = s.addr.load(std::memory_order_acquire);
+            if (a) {  // READY with no address means a drop is mid-flight: lose it and let the caller ask again
+                s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                ct_.pins.fetch_add(1, std::memory_order_relaxed);
+                if (addr) *addr = a;
+                return true;
+            }
         }
-        s.ref.fetch_sub(1, std::memory_order_acq_rel);
+        s.ref.fetch_sub(1, std::memory_order_seq_cst);
         ct_.pin_retries.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
-    // under mu_. the least recently touched row nobody is holding, if any
+    // under mu_. the least recently touched row nobody is holding, if any. The reference read here is a filter that
+    // skips the obvious candidates; the authority is drop_locked, which re-checks the count after the state has
+    // moved. A slot can gain a reader between this scan and that CAS, and a CAS that rolls itself back is normal.
     int pick_victim_locked() const {
         int best = -1;
         unsigned long long best_stamp = ~0ull;
@@ -308,14 +329,23 @@ private:
         return best;
     }
 
-    // under mu_. let one row go: the state moves first, so a reader either sees READY and holds a reference, or does
-    // not get the address at all. The chunk it lives in keeps its mapping either way.
+    // under mu_. let one row go. The state moves first and the count is read after it, which is the other half of the
+    // pair try_pin closes: a reader that took its reference before this fence is seen here and the row goes back, and
+    // a reader that takes one afterwards is stopped by the ABSENT state published here. The address is only zeroed
+    // once the row is really ours, so a pinned reader never reads a zero it did not earn. Rolling the state back is
+    // cheap and rare: nothing was freed, the row keeps its bytes, and the ask goes looking for a colder seat.
     bool drop_locked(int expert) {
         Slot& s = slots_[(std::size_t) expert];
         uintptr_t a = s.addr.load(std::memory_order_relaxed);
         unsigned char expect = READY;
-        if (!a || !s.st.compare_exchange_strong(expect, ABSENT, std::memory_order_acq_rel, std::memory_order_acquire))
+        if (!a || !s.st.compare_exchange_strong(expect, ABSENT, std::memory_order_seq_cst, std::memory_order_seq_cst))
             return false;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (s.ref.load(std::memory_order_seq_cst) != 0) {
+            unsigned char back = ABSENT;
+            s.st.compare_exchange_strong(back, READY, std::memory_order_seq_cst, std::memory_order_seq_cst);
+            return false;  // somebody is reading it, or has only just started: this row is not the one to evict
+        }
         s.addr.store(0, std::memory_order_relaxed);
         free_rows_.push_back((char*) a);
         ct_.dropped.fetch_add(1, std::memory_order_relaxed);
@@ -346,10 +376,15 @@ private:
             for (std::size_t r = rows; r-- > 0;)
                 free_rows_.push_back((char*) p + r * row_bytes_);
         }
+        int refused_drops = 0;  // victims the pool offered and a reader claimed first
         while (free_rows_.empty()) {
             const int v = pick_victim_locked();
             if (v < 0) return nullptr;     // every row inside the bound is held: nothing here can be given away
-            drop_locked(v);                // a row nobody is reading goes back, and the ask takes its place
+            if (drop_locked(v)) continue;  // a row nobody is reading goes back, and the ask takes its place
+            // Another ask's reader took the seat between the scan and the CAS. Retrying is honest -- any of those
+            // rows can come free at any moment -- but it has to end: a scan that keeps offering the same seats is a
+            // pool with nothing left to give, so the ask goes back null rather than spinning under the lock.
+            if (++refused_drops > nexp_ + 1) return nullptr;
         }
         char* out = free_rows_.back();
         free_rows_.pop_back();

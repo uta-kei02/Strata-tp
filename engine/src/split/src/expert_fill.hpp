@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <sys/mman.h>
 
 namespace fnx {
 namespace expert_fill {
@@ -280,19 +281,23 @@ inline int read_spans(const RowGeo& fg, long long e0, long long e1, Span out[3])
 // Touch every page the spans name, and write nothing. Cut out of touch_row() so a caller that warmed a row can name
 // the same bytes afterwards and give them back when it is done with them (l2_banks.cu's burst hand-back): one list
 // of bytes, touched and released, and no second arithmetic that could drift from read_spans().
-inline void touch_spans(const Span sp[3]) {
-    for (int i = 0; i < 3; ++i) {
+// The same walk over a caller's own number of spans: Step 8a's cluster read hands back fewer than three, because
+// coalesce_spans() folds the runs that touch into one and what sits past a run is whatever the sort left.
+inline void touch_runs(const Span* sp, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
         const volatile unsigned char* p = (const volatile unsigned char*) sp[i].p;
-        const std::size_t n = sp[i].n;
-        if (!p || n == 0) continue;
-        for (std::size_t k = 0; k + 4096 < n; k += 4096) {
+        const std::size_t len = sp[i].n;
+        if (!p || len == 0) continue;
+        for (std::size_t k = 0; k + 4096 < len; k += 4096) {
             const volatile unsigned char page_byte = p[k];
             (void) page_byte;
         }
-        const volatile unsigned char last_byte = p[n - 1];
+        const volatile unsigned char last_byte = p[len - 1];
         (void) last_byte;
     }
 }
+
+inline void touch_spans(const Span sp[3]) { touch_runs(sp, 3); }
 
 // False for a row this geometry cannot name -- the same refusal fill_row() gives it, so a caller that warms what it
 // is about to cut needs no second error path.
@@ -332,6 +337,116 @@ inline std::size_t coalesce_spans(Span* sp, std::size_t n) {
         sp[runs++] = one;
     }
     return runs;
+}
+
+// The 5/4 rule on its own, so a caller can tell WHICH door a run needs before it walks anything, and so the desk can
+// walk the rule itself. read_spans() has already refused every zero field this arithmetic reads, so n_out >= 1 and
+// both lengths are real.
+//
+// gate/up: a card owns half of every expert's matrix, so the hull of k consecutive experts runs from this card's
+// slice of the first expert to its slice of the last and names 2 - 1/k of the bytes the row-by-row walk names. down:
+// the card owns half of each output row's blocks and the row's own span is already a hull over them, so that part
+// lands at ~1.0. The two parts are the same order of bytes on the shipping mother model (its gate matrix and the
+// 2,559.5 down-row strides are within 0.6% of each other), so the combined ratio sits near 1.5 -- past what the walk
+// will accept -- for every k >= 2, and only a single row is nameable as a wide span. run/20261227-164227 answered
+// the same thing from the other side: with FNX_ZB_CLUSTER_MIN_ROWS=3 the prewarm ran at 1.02 GiB/s, which is what
+// this walk pays on the two items a layer's run leaves it with, not the wider rate a wide span would have bought.
+inline bool cluster_hull_fits(const RowGeo& fg, long long e0, long long e1) {
+    Span sp[3];
+    if (read_spans(fg, e0, e1, sp) != 3) return false;
+    const std::size_t row_walk = 2 * fg.half + (std::size_t) (fg.n_out - 1) * fg.src_row_dn + fg.rb_dn;
+    const std::size_t walked = (std::size_t) (e1 - e0) * row_walk;
+    const std::size_t hull = sp[0].n + sp[1].n + sp[2].n;
+    return !walked || hull <= walked + walked / 4;
+}
+
+// One run of consecutive experts, warmed as the wide spans a range of experts really is: read_spans() for the range,
+// coalesce_spans() to fold what touches into whole runs, and the page walk over exactly those runs. This is
+// FNX_ZB_CLUSTER_MIN_ROWS's whole mechanism -- no new arithmetic, because a run's spans are the ones read_spans()
+// already answers for [e0, e1) and the bytes it names are the bytes the row-by-row walk would have named, plus the
+// whole pages in between that the strided walk crossed anyway.
+//
+// The wide walk only runs when cluster_hull_fits() says its hull stays inside 5/4 of the bytes the row-by-row walk
+// names. A run whose slices each sit alone inside a wider matrix -- every card owning half of the gate and up
+// matrices and half of one down row, which is how two cards summing in fp16 slice every model this engine has read
+// -- grows the hull past that bound, and the wide walk would fault the neighbour's pages into the caller's own wait:
+// run/20261227-124508 measured a cold next-layer prewarm at 41,637.4 ms for the 47.78 GiB it named -- 1.15 GiB/s --
+// with that extra hull inside it. A refused hull answers 0 exactly as an unnameable range does, so the caller warms
+// the rows one by one: the same bytes, the same order, the walk that was always there. A caller that wants more than
+// that walk out of a refused range asks hint_cluster(), which keeps the hull and waits for none of it.
+//
+// Returns how many runs the spans folded into, and 0 when this range is not nameable at all -- a bank geometry, a
+// range outside the tensors, or one that would read past a mapping. A caller that gets 0 falls back to touch_row()
+// per row, which answers the same refusal, so there is no second error path to get wrong.
+inline std::size_t touch_cluster(const RowGeo& fg, long long e0, long long e1) {
+    if (!cluster_hull_fits(fg, e0, e1)) return 0;   // unnameable, or too much in between: keep the narrow walk
+    Span sp[3];
+    if (read_spans(fg, e0, e1, sp) != 3) return 0;
+    const std::size_t runs = coalesce_spans(sp, 3);
+    touch_runs(sp, runs);
+    return runs;
+}
+
+// Hand every span's pages to the kernel as read-ahead and wait for none of them: madvise(MADV_WILLNEED) names the
+// range, the kernel starts fetching, and this returns without faulting a single page. touch_runs() is the same
+// range paid up front -- its walk faults every page before moving on, which lands on the caller's clock when the
+// pages are cold -- and this is its non-blocking twin, which is what a slot fill needs a read-ahead to be.
+// Nothing is written, nothing is allocated, and an empty span is skipped, so a hint can never fail a fill the way
+// a failed read would.
+inline void hint_runs(const Span* sp, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!sp[i].p || sp[i].n == 0) continue;
+        (void) ::madvise(const_cast<void*>((const void*) sp[i].p), sp[i].n, MADV_WILLNEED);
+    }
+}
+
+inline void hint_spans(const Span sp[3]) { hint_runs(sp, 3); }
+
+// hint_row() and hint_cluster(): the same two doors the walk has -- one expert, then one run -- answered as hints.
+// They return what the walk's pair returns, for the same reasons, so a caller that warms what it is about to cut
+// still needs no second error path. The hint keeps the hull touch_cluster() refuses: striding into a neighbour's
+// bytes early costs a read-ahead of pages the same pass's other reader wants anyway -- one fetch, nobody waiting --
+// where the walk's version cost a fault every 4096 bytes of them.
+inline bool hint_row(const RowGeo& fg, long long e) {
+    Span sp[3];
+    if (read_spans(fg, e, e + 1, sp) != 3) return false;
+    hint_spans(sp);
+    return true;
+}
+
+// Returns how many runs the spans folded into, and 0 when the range is not nameable at all -- the same refusals
+// read_spans() gives, which the caller's row-by-row fallback answers with.
+inline std::size_t hint_cluster(const RowGeo& fg, long long e0, long long e1) {
+    Span sp[3];
+    if (read_spans(fg, e0, e1, sp) != 3) return 0;
+    const std::size_t runs = coalesce_spans(sp, 3);
+    hint_runs(sp, runs);
+    return runs;
+}
+
+// hint_cluster_if_dense(): a read-ahead is only worth its hull when the hull is nearly the bytes it walks.
+// run/20261227-182945 measured the other answer, and it is a loss. Over the shipping two-card file a run of k
+// consecutive experts hulls 1.2847 (k = 3) to 1.3203 (k = 4) times the bytes the row-by-row walk names -- the mean
+// over all 48 layers, of which layer 0 is 1.2701 and 1.3038 -- and fuller runs climb toward 2 - 1/k of the gate and
+// up matrices (logs/tmp/s8a_hull_k.json: 1.5288 at k = 8). A hull-wide MADV_WILLNEED therefore asks the drive for
+// 28.0% (k = 3) to 31.5% (k = 4) more pages than the walk names, and nobody reads them this pass. The same 48.82 GiB
+// of prewarm that answered in 13,111.8 ms with every hint shut (3.72 GiB/s) answered in 17,918.7 ms with those
+// hints on (2.72 GiB/s), and the request's wall clock moved with it: the long prompt went 23,659.0 ms ->
+// 28,774.2 ms, of which the prewarm counter alone accounts for +5,202.8 ms while "slot rows cut and copied"
+// moved 666.5 ms the OTHER way. A hint is not free because it does not wait -- the fetch it starts still shares
+// one drive and one page cache with the fill that is running, and pages fetched for nobody are pages the copies
+// wait behind (the same pass cut 1.92 GiB MORE cold rows out of the file at the tier: 12.61 GiB -> 14.53 GiB in
+// 12,518 -> 14,420 calls, because the hull's pages had pushed the useful ones out of the cache).
+//
+// So a refused hull is not hinted. It answers 0 and the caller walks its rows one by one, which is the door that
+// was always there and names no byte of gap. Row-unit hints are not the substitute either: one layer's read-ahead
+// over this mother's 24,320 streamed rows would be 72,960 madvise calls (3 spans per row) and a pass 3.4M of
+// them -- 3.11 s of pure syscall at the measured floor of 0.906 us per call (logs/tmp/s8a_madvise_bench.txt,
+// and that is the floor: pages already resident, so the fetch itself is priced on top of it).
+inline std::size_t hint_cluster_if_dense(const RowGeo& fg, long long e0, long long e1) {
+    const bool dense = cluster_hull_fits(fg, e0, e1);
+    if (!dense) return 0;   // the wide hint would fetch the gaps too, and nobody is waiting for them
+    return hint_cluster(fg, e0, e1);
 }
 
 // Where one expert goes at load, said once. Three loops have to agree about this and about nothing else: the count

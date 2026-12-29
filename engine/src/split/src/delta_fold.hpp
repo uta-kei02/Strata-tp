@@ -52,6 +52,46 @@ inline bool on() {
     return yes;
 }
 
+// Step 8b-3's second door: a seat the tier is *already holding* may fold too.
+//
+// fold_plan() has always asked for a row this pass streams, because the saving it was built for is that row's own
+// bytes: the base lands once in the tier's store and the difference travels instead of them.  The desk run of
+// 2026-12-29 found the gate shut on the one seat everybody was watching.  24/370 is hot, hot seats are what the
+// arena keeps, and a 19 to 48 token prompt streams nothing at all -- the Step 3 run says so itself beside its 4-row
+// and 62-row passes ("3060 experts to card 2 (3060 resident, 0 streamed",
+// logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171).  That seat answered on the tier 1,104
+// times in one window (logs/tmp/s8b3_online/run.json, tap window 1) while the tier added its difference 0 times.
+//
+// Exactly "1" admits a resident seat as well.  The arithmetic cannot tell the two apart: k_delta_apply adds onto
+// whatever the GEMM above it wrote and reads no weight of its own (src/delta_apply.cu:14), and a resident row's
+// bytes are standing on the device already -- so nothing lands, nothing gets skipped, and no byte moves.  The plan
+// still refuses the row unless the arena's own copy folds to the digest the base bank wrote (l2_pf.cu's
+// arena_base_holds), which is the same check the page-locked mirrors went through, against the bytes in use.
+//
+// Off -- anything but exactly "1" -- a streamed row is the only candidate, which is how every run until here behaved.
+inline bool seat_free() {
+    static const bool yes = knob_says(std::getenv("FNX_PF_DELTA_FOLD_SEAT"));
+    return yes;
+}
+
+// The candidate question, cut loose from the tier's arrays so a CPU test can walk it: a row is a fold candidate when
+// the tier runs it this pass (`taken`) and either it streams into a slot (`off >= 0`) or the seat door is open and it
+// stands in the arena.  Off, this reads exactly `taken && off >= 0`, which is the line fold_plan() had.
+inline bool row_is_candidate(bool seats, bool taken, long long off) { return taken && (off >= 0 || seats); }
+
+// Step 8b-5b: the decode window's door, as three bools and nothing else.
+//
+// A decode window used to ask the tier whether it was folding, and at that moment the tier had not been wired yet.
+// engine.cu:888 opens the decode worker inside the per-card loop, while the prompt path wires the tier later still
+// (engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872), so on the machine of 2026-12-29 that answer was
+// false for the life of the process: the window's three tables were never opened, and a tier that added its
+// difference 240 times over a prompt added it 0 times over the answer (logs/tmp/s8b12_online/run.json, and
+// `fired` beside it).  So the window arms from the knobs -- the fold switch, the ledger that wrote the difference
+// down, and FNX_PF_DELTA_FOLD_DEC -- and never from the tier's `fold_on`.  The per-round question stays where the
+// device state is: l2_pf.hpp's dec_fold_wanted() reads fold_on and this layer's counts, so a tier that refused the
+// fold, for want of room or of a ledger, costs a decode round one bool and no bytes beyond those three tables.
+inline bool dec_window_armed(bool fold, bool swap, bool dec) { return fold && swap && dec; }
+
 // rank <= FNX_PF_DELTA_FOLD_RANK, clamped to 1..DA_RANK_MAX. The rank cap is a *safety* ceiling as much as a cost
 // one: the tab that carries a row's coefficients is a fixed array of DA_RANK_MAX floats, and a kernel that had to
 // read its rank from memory would be a kernel with one more dependent load per element.
@@ -535,6 +575,75 @@ inline int rows() {
     State& s = st();
     std::lock_guard<std::mutex> guard(s.mu);
     return (int) s.rows.size();
+}
+
+// ------------------------------------------------------------------ handing the ledger back (Step 8b-3)
+//
+// FNX_PF_DELTA_FOLD_SRC used to be read exactly once per process (engine.cu's nat_fold_src_note, gated by
+// NatState::fold_src_done), which made a distilled difference a restart: the bank file was ready at 20:31 and the
+// engine that could use it had booted at 20:12. The operator's real ask - learn from what the table just answered,
+// while the table keeps answering - needs the ledger read a second time, at a boundary the caller has proven quiet,
+// for the same reason src/l4_reload.hpp swaps the seat table.
+//
+// This is the host half of that: give the ledger back, so the same code path that read it at load can read a newer
+// one. Dropping the bases and the masks is not a detail - add_basis() hands back an *existing* index when a bank
+// names a (src, rank, chans) triple it already registered, so a re-distilled bank written at the same path would
+// otherwise keep pointing at yesterday's vectors, and the engine would fold a difference it never read. A cleared
+// ledger registers the new numbers under a new index; the tier's copy of them is rewound beside it
+// (l2_pf.cu's fold_reload_boundary, which owns the device pointers and never pretends this header does).
+inline void clear_all() {
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    s.rows.clear();
+    s.bases.clear();
+    s.masks.clear();
+}
+
+// What a ledger is worth, as one honest set of numbers. The last pair is the one an operator needs: a difference
+// that was noted, armed and turned out to be all zeros is a door that opened onto a wall, and a count of seats
+// cannot tell that from a difference that moves an answer.
+struct Counts {
+    int rows = 0;       // the table's size: NL * NEXP once somebody sized it, 0 before that
+    int noted = 0;      // rows a difference is registered for
+    int seats = 0;      // ... of those, the ones still usable: what a pass may add
+    int nonzero = 0;    // ... of those, the ones whose difference actually carries a value
+    int zero = 0;       // ... and the ones that carry none, whatever the tag says
+    int bases = 0;      // basis vector sets registered (one per difference bank, shared by its rows)
+    int masks = 0;      // channel masks registered (Step 3b-2)
+};
+
+// Does this row's difference carry a value? A low-rank row's answer is one of its coefficients, a masked row's is one
+// of its channel floats, and a bit-plane row's is the unit one set bit adds. Asked per kind, because "all zeros"
+// means a different thing for each of the three and nothing at all if they are pooled.
+inline bool entry_carries_a_value(const Entry& e) {
+    if (e.kind == 1) {
+        for (size_t j = 0; j < e.vals.size(); ++j)
+            if (e.vals[j] != 0.f) return true;
+        return false;
+    }
+    if (e.kind == 2) return e.unit != 0.f;
+    for (int j = 0; j < e.rank && j < DA_RANK_MAX; ++j)
+        if (e.coef[j] != 0.f) return true;
+    return false;
+}
+
+inline Counts counts() {
+    State& s = st();
+    std::lock_guard<std::mutex> guard(s.mu);
+    Counts c;
+    c.rows = (int) s.rows.size();
+    c.bases = (int) s.bases.size();
+    c.masks = (int) s.masks.size();
+    for (size_t i = 0; i < s.rows.size(); ++i) {
+        const Entry& e = s.rows[(size_t) i];
+        if (!e.present) continue;
+        ++c.noted;
+        if (!e.usable) continue;
+        ++c.seats;
+        if (entry_carries_a_value(e)) ++c.nonzero;
+        else ++c.zero;
+    }
+    return c;
 }
 
 // Size the ledger for a model of nl layers of nexp organs, and only while the switch is on.

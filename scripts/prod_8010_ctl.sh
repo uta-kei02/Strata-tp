@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+# out/Strata/scripts/prod_8010_ctl.sh - 本番 8010 を 2 つのルートで起こし、いつでも切り替え、いつでも 1 ms で差分だけ戻す。
+#
+#   ./out/Strata/scripts/prod_8010_ctl.sh status                       # 保存ルート・稼働状況・台帳・採用世代を一括表示
+#   ./out/Strata/scripts/prod_8010_ctl.sh start                        # 既定ルート（zeroboot-grow）で起動
+#   ./out/Strata/scripts/prod_8010_ctl.sh start classic --no-loop      # 旧・Qwen 全モデル展開型を、差分なしで起動
+#   ./out/Strata/scripts/prod_8010_ctl.sh switch classic               # stop -> classic start（即戻し。サーバを差し替える）
+#   ./out/Strata/scripts/prod_8010_ctl.sh rollback-delta gen_0001      # 8010 を止めず、載った差分だけ 1 ms で差し替える
+#   ./out/Strata/scripts/prod_8010_ctl.sh loop start|stop|status|once  # 8010 を止めず、成長ループだけ制御する
+#   ... --dry-run を付けると実行予定の env と引数だけ印刷し、ポートにもファイルにも触れない
+#
+#   ルート:
+#     zeroboot-grow（既定）  strata-tp/Strata-grow に置いた stage バイナリ（MD5 04112f5a...）で、ゼロブート + 差分成長。
+#                            FNX_ZERO_BOOT / FNX_ZB_* / FNX_PF_DELTA_* / FNX_TAP_* / L8B2_OUT / ZB128_* を立て、
+#                            直前に採用した世代の台帳があればそれを FNX_PF_DELTA_FOLD_SRC へ自動で引き継ぐ。
+#     classic               既存の out/run_strata_prod_8010.sh を無改変で使い、上記ノブをすべて env -u して落とす。
+#                            本番 home は strata-tp/Strata、conf は strata_tp.prod.conf のまま（このスクリプトは conf を書かない）。
+#   選択ルートは strata-tp/prod_8010.route に保存する。switch は zeroboot-grow の起動 / ヘルスチェックに失敗すると、
+#   既定で classic へ自動フォールバックして 8010 を復旧させる（--no-auto-fallback で止められる）。
+#
+#   安全:
+#     * set -euo pipefail。pkill は使わない - PID ファイルが指す PGID と、ポート 8010 の所有者（コマンドライン照合付き）だけを止める。
+#     * CUDA_LAUNCH_BLOCKING は起動前に拒否し、子の環境からも必ず消す（TP が ncclCommInitAll 付近でハングする実事故）。
+#     * 成長ループは 8010 を止める前に必ず止める（ループがサイクルの最中にサーバを失うと、載った差分を憶えられない）。start は空いたポートにだけ効く - 8010 が埋まっていれば所有者 PID を名指しして rc=64 で拒否する（已在るルートが /health 200 を返し続けるので、放置すると自分の成功でないものを自分の成功に数えて route だけ書き換わる。切り替えは switch、停止は stop）。
+#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # .../out/Strata/scripts
+REPO="$(cd "$HERE/.." && pwd)"                               # .../out/Strata
+WORK="$(cd "$REPO/../.." && pwd)"                            # .../codex_debug
+
+PROD_DIR="${PROD_DIR:-${PROD_ROOT:-/run/media/utamaru/SSD-PUTU3C/strata-tp}}"
+ROUTE_FILE="${ROUTE_FILE:-$PROD_DIR/prod_8010.route}"
+GROW_DIR="${GROW_DIR:-$PROD_DIR/Strata-grow}"
+STATE_DIR="${STATE_DIR:-$PROD_DIR/grow_state_8010}"
+CLASSIC_HOME="${CLASSIC_HOME:-$PROD_DIR/Strata}"
+CLASSIC_CONF="${CLASSIC_CONF:-$PROD_DIR/strata_tp.prod.conf}"
+PROD_PORT="${PROD_PORT:-8010}"
+
+LAUNCHER="$WORK/out/run_strata_tp.sh"                        # grow はこれを常駐起動する
+PROD_LAUNCHER="$WORK/out/run_strata_prod_8010.sh"            # classic はこれ自体が --daemon を持つ
+PROD_PID="$WORK/out/logs/prod_8010.pid"                      # classic が残す pidfile
+GROW_PID="$STATE_DIR/prod_8010_grow.pid"                     # grow の launcher PGID の親 pid
+LOOP_PID="$STATE_DIR/loop.pid"                               # 成長ループの pid
+GROW_LOG="${GROW_LOG:-$STATE_DIR/grow_8010.log}"
+LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
+TOOLS="$REPO/tools"
+PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
+
+GROW_BIN_MD5="${GROW_BIN_MD5:-04112f5a212f74a7dae866b0fb50257a}"    # logs/tmp/s8b13_gateB.txt
+GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
+GROW_RANK="${GROW_RANK:-1}"
+GROW_ROWS="${GROW_ROWS:-256}"
+GROW_TAP_CAP="${GROW_TAP_CAP:-2048}"
+GROW_FOLD_MIB="${GROW_FOLD_MIB:-256}"                       # 6 rank 項を収容する上限（delta_fold.hpp:126 の clamp）
+GROW_FREE_MIB_FLOOR="${GROW_FREE_MIB_FLOOR:-1536}"
+GROW_HEALTH_WAIT_S="${GROW_HEALTH_WAIT_S:-900}"
+GROW_STOP_WAIT_S="${GROW_STOP_WAIT_S:-90}"
+GROW_PORT_WAIT_S="${GROW_PORT_WAIT_S:-20}"      # ポートが空くまで 2 段で待つ秒数（テストは短くできる）
+LOOP_POLL_S="${LOOP_POLL_S:-60}"
+LOOP_BASE_COOLDOWN_S="${LOOP_BASE_COOLDOWN_S:-1800}"
+LOOP_MAX_COOLDOWN_S="${LOOP_MAX_COOLDOWN_S:-21600}"
+LOOP_IDLE_SETTLE_S="${LOOP_IDLE_SETTLE_S:-15}"
+LOOP_MIN_GAIN="${LOOP_MIN_GAIN:-0.08}"
+LOOP_MAX_ERRORS="${LOOP_MAX_ERRORS:-3}"
+LOOP_KEEP_GENS="${LOOP_KEEP_GENS:-3}"
+CODING_SET="${CODING_SET:-$TOOLS/l8_bench_online_exp.jsonl}"
+EVAL_SET="${EVAL_SET:-$TOOLS/l8_bench_online_heldout.jsonl}"
+
+# classic へ切り替えるとき落とすノブ。1 つでも残ると「その値を知らない本番」が起動しない（run_strata_prod_8010.sh:34-38 の実事故と同じ理屈）。
+GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZB_CUT_PARALLEL FNX_ZB_LOOKAHEAD FNX_ZB_CLUSTER_MIN_ROWS
+            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB
+            FNX_PF_DELTA_SWAP FNX_PF_DELTA_FOLD FNX_PF_DELTA_FOLD_SEAT FNX_PF_DELTA_FOLD_DEC
+            FNX_PF_DELTA_FOLD_MIB FNX_PF_DELTA_FOLD_SRC
+            FNX_TAP_SPEC FNX_TAP_OUT FNX_TAP_MAX_SAMPLES
+            FNX_L4_CATALOG FNX_L4_CATALOG_RELOAD FNX_L4_CATALOG_RELOAD_ALLOW_LIST
+            L8B2_OUT ZB128_L8_OUT ZB128_HDD ZB128_BANK_SPLIT ZB128_L7_ADOPT
+            FNX_PF_TIMING STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
+
+DRY=0
+SAY_PREFIX="[ctl8010]"
+say() { printf '%s %s\n' "$SAY_PREFIX" "$*"; }
+die() { printf 'prod_8010_ctl.sh: %s\n' "$*" >&2; exit "${2:-1}"; }
+usage() { sed -n '1,/^set -euo pipefail$/p' "$0"; }
+
+md5_of() { [ -f "$1" ] && md5sum "$1" 2>/dev/null | awk '{print $1}' || printf ''; }
+port_listening() { ss -ltnH "sport = :${1}" 2>/dev/null | grep -q .; }
+port_pids() {   # 所有者 pid。ss / grep が「居ない」で 1 を返すので pipefail 用に || true で閉じる\
+    ss -ltnpH "sport = :${1}" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true
+}
+pgid_of() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' ' | head -1; }
+alive() { [ -n "${1:-}" ] && [ -d "/proc/$1" ]; }
+pid_from_file() { local f="${1:-}"; [ -f "$f" ] || return 1; tr -dc '0-9' <"$f" 2>/dev/null | head -c 16; }
+
+json_field() {   # json_field <json-text> <key> -> 値（文字列 or 数）を 1 行で。jq が無ければ venv python。
+    local text="$1" key="$2"
+    if [ "${CTL_USE_JQ:-1}" != "0" ] && command -v jq >/dev/null 2>&1; then
+        printf '%s' "$text" | jq -r --arg k "$key" 'if . == null then "" elif .[$k] == null then "" else (.[$k]|tostring) end' 2>/dev/null || printf ''
+    elif [ -x "$PY" ]; then
+        printf '%s' "$text" | "$PY" -c 'import json,sys
+try:
+    doc = json.loads(sys.stdin.read())
+except Exception:
+    print(""); raise SystemExit(0)
+v = doc.get(sys.argv[1], "") if isinstance(doc, dict) else ""
+print("" if v is None else v)' "$key" 2>/dev/null || printf ''
+    else
+        printf ''
+    fi
+}
+
+health_code() { curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PROD_PORT/health" 2>/dev/null || printf '000'; }
+post_status() {   # post_status <path> -> JSON 1 行
+    curl -s -m 20 -X POST -H 'content-type: application/json' -d '{"action":"status"}' \
+        "http://127.0.0.1:$PROD_PORT$1" 2>/dev/null || printf '{}'
+}
+wait_health() {   # wait_health <limit_s> -> 200 なら 0
+    local limit="$1" t0 now code
+    t0="$(date +%s)"
+    while :; do
+        code="$(health_code)"
+        [ "$code" = "200" ] && return 0
+        now="$(date +%s)"
+        [ $((now - t0)) -ge "$limit" ] && { say "health: ${code}（${limit} s 待った）"; return 1; }
+        sleep 5
+    done
+}
+
+saved_route() { [ -f "$ROUTE_FILE" ] && tr -d ' \t\n\r' <"$ROUTE_FILE" || printf ''; }
+valid_route() { [ "${1:-}" = "classic" ] || [ "${1:-}" = "zeroboot-grow" ]; }
+route_or_default() { local r; r="$(saved_route)"; valid_route "$r" && printf '%s' "$r" || printf 'zeroboot-grow'; }
+save_route() {
+    if [ "$DRY" = 1 ]; then say "PLAN: printf '%s\\n' > $ROUTE_FILE"; return 0; fi
+    mkdir -p "$(dirname "$ROUTE_FILE")" && printf '%s\n' "$1" >"$ROUTE_FILE"
+}
+
+# ---------------------------------------------------------------- 停止（pkill 不使用 / PGID とポート所有者だけ）
+looks_like_ours() {   # その pid が「この運用が起動したサーバ」かどうか、コマンドラインで確かめる
+    local pid="$1" cmd
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$cmd" in
+        *serve/server.py*|*strata-split*|*run_strata_tp.sh*|*run_strata_prod_8010.sh*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+term_pgid() {   # term_pgid <pgid> [except_pid]
+    local pgid="$1" mine="${2:-}"
+    [ -n "$pgid" ] || return 0
+    [ "$pgid" = "$mine" ] && return 0
+    if [ "$DRY" = 1 ]; then say "PLAN: kill -TERM -$pgid"; return 0; fi
+    kill -TERM -"$pgid" 2>/dev/null || true
+}
+kill_pgid() {
+    local pgid="$1"
+    [ -n "$pgid" ] || return 0
+    kill -KILL -"$pgid" 2>/dev/null || true
+}
+
+stop_pidfile_process() {   # stop_pidfile_process <file> <label> -> 止めたら 0
+    local f="$1" label="$2" pid pgid waited
+    pid="$(pid_from_file "$f" || true)"
+    if [ -z "$pid" ]; then say "$label: pidfile $f に読むべき pid が無い（起動していない）"; return 1; fi
+    if ! alive "$pid"; then say "$label: pid=$pid はすでに居ない（pidfile は残骸）"; return 1; fi
+    pgid="$(pgid_of "$pid" || true)"
+    say "$label: pid=$pid / pgid=${pgid:-?} へ TERM"
+    term_pgid "${pgid:-}" "$$"
+    [ "$DRY" = 1 ] && return 0
+    waited=0
+    while alive "$pid" && [ "$waited" -lt "$GROW_STOP_WAIT_S" ]; do sleep 2; waited=$((waited + 2)); done
+    if alive "$pid"; then
+        say "$label: ${GROW_STOP_WAIT_S} s 生き残ったので KILL"
+        kill_pgid "${pgid:-}"
+        waited=0
+        while alive "$pid" && [ "$waited" -lt 20 ]; do sleep 1; waited=$((waited + 1)); done
+    fi
+    if alive "$pid"; then say "$label: pid=$pid が止まりません"; return 1; fi
+    say "$label: 停止確認"
+    return 0
+}
+
+stop_loop() {
+    local pid
+    pid="$(pid_from_file "$LOOP_PID" || true)"
+    if [ -z "$pid" ] || ! alive "$pid"; then say "loop: 稼働していません"; return 0; fi
+    stop_pidfile_process "$LOOP_PID" "loop" || true
+    [ "$DRY" = 1 ] || { rm -f "$LOOP_PID" 2>/dev/null || true; }
+}
+
+stop_server() {
+    local pids p stopped=0
+    if [ "$DRY" = 1 ]; then
+        say "PLAN: loop.pid があれば止め、次に grow / classic の pidfile、最後にポート $PROD_PORT の所有者を止めます"
+        return 0
+    fi
+    stop_loop
+    for f in "$GROW_PID" "$PROD_PID"; do
+        if stop_pidfile_process "$f" "server($(basename "$f"))"; then stopped=1; fi
+    done
+    # pidfile が無かった・残骸だったときのため、ポートの所有者を名前で照合して止める
+    if port_listening "$PROD_PORT"; then
+        pids="$(port_pids "$PROD_PORT" || true)"
+        for p in $pids; do
+            if looks_like_ours "$p"; then
+                say "port: $PROD_PORT の所有者 pid=$p（コマンドライン照合済み）を止めます"
+                term_pgid "$(pgid_of "$p" || true)" "$$"
+                break
+            else
+                say "port: $PROD_PORT の pid=$p はこの運用のコマンドラインではないので触れません"
+            fi
+        done
+        local waited=0
+        while port_listening "$PROD_PORT" && [ "$waited" -lt "$GROW_STOP_WAIT_S" ]; do sleep 2; waited=$((waited + 2)); done
+        if port_listening "$PROD_PORT"; then
+            say "port: まだ LISTEN 中です。コマンドラインを照合した所有者にだけ KILL を送ります"
+            for p in $(port_pids "$PROD_PORT" || true); do looks_like_ours "$p" && kill_pgid "$(pgid_of "$p" || true)"; done
+            waited=0
+            while port_listening "$PROD_PORT" && [ "$waited" -lt "$GROW_PORT_WAIT_S" ]; do sleep 1; waited=$((waited + 1)); done
+        fi
+        port_listening "$PROD_PORT" && { say "port: $PROD_PORT が解放されません"; return 1; }
+        stopped=1
+    fi
+    # rm が止まる環境でも stop は成立している（pidfile 残骸より、ポートが空いた事実が正しい）
+    [ "$DRY" = 1 ] || { rm -f "$GROW_PID" 2>/dev/null || true; }
+    say "stop: ポート $PROD_PORT は空きました（停止対象 $([ "$stopped" = 1 ] && echo あり || echo なし)）"
+    return 0
+}
+
+# ---------------------------------------------------------------- grow の環境
+active_ledger() {   # state.json の active_ledger が実在するときだけそれを返す（無ければ空 = 母艦）
+    local f="$STATE_DIR/state.json" text led
+    [ -f "$f" ] || return 1
+    text="$(cat "$f" 2>/dev/null || printf '{}')"
+    led="$(json_field "$text" active_ledger)"
+    [ -n "$led" ] && [ -f "$led" ] || return 1
+    printf '%s' "$led"
+}
+
+grow_fold_src() {
+    local led
+    if led="$(active_ledger)"; then
+        printf '%s\t%s' "$led" "state.json の採用世代（active_ledger）"
+    else
+        printf '%s\t%s' "$STATE_DIR/live/fold_source_boot.txt" "空台帳（母艦）"
+    fi
+}
+
+grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実行がズレてはいけない）
+    local led why
+    led="$(grow_fold_src | cut -f1)"; why="$(grow_fold_src | cut -f2)"
+    GROW_ENV=(STRATA_TP_HOME="$GROW_DIR"
+              STRATA_TP_CONF="$CLASSIC_CONF"
+              STRATA_TP_RUN_JSON="$STATE_DIR/grow_8010.run.json"
+              FNX_ZERO_BOOT=1 FNX_ZB_CUT_PARALLEL=1 FNX_ZB_LOOKAHEAD=1
+              FNX_PF_DELTA_SWAP=1 FNX_PF_DELTA_FOLD=1 FNX_PF_DELTA_FOLD_SEAT=1 FNX_PF_DELTA_FOLD_DEC=1
+              FNX_PF_DELTA_FOLD_MIB="$GROW_FOLD_MIB" FNX_PF_DELTA_FOLD_SRC="$led"
+              FNX_TAP_SPEC="$GROW_SEATS" FNX_TAP_OUT="$STATE_DIR/live/tap" FNX_TAP_MAX_SAMPLES="$GROW_TAP_CAP"
+              FNX_L4_CATALOG_RELOAD=1 FNX_L4_CATALOG_RELOAD_ALLOW_LIST=1
+              L8B2_OUT="$STATE_DIR/live" ZB128_L8_OUT="$STATE_DIR/live/base" ZB128_HDD="$STATE_DIR/live"
+              STRATA_SOLVER_PYTHON="$PY")
+    say "grow fold 台帳: $led（$why）"
+    # ${L8B2_OUT} 相対参照を解くのはエンジン側（bank128.hpp:1093-1108）。boot の L8B2_OUT とサイクルの --out-dir が
+    # 同じ 1 本であることをここで担保する（ループは --out-dir に STATE_DIR/live を渡す）。
+    say "grow out-dir  : L8B2_OUT=$STATE_DIR/live（ループの --out-dir と同一）"
+}
+
+check_grow_deploy() {
+    local ok=1 why=""
+    [ -x "$GROW_DIR/engine/strata-split-2-sm75" ] || { why="$GROW_DIR/engine/strata-split-2-sm75 が無い"; ok=0; }
+    [ -f "$GROW_DIR/terminal/serve/server.py" ] || { why="$GROW_DIR/terminal/serve/server.py が無い"; ok=0; }
+    if [ "$ok" = 1 ]; then
+        local have; have="$(md5_of "$GROW_DIR/engine/strata-split-2-sm75")"
+        [ "$have" = "$GROW_BIN_MD5" ] || { why="配置バイナリが $have で、実証済み $GROW_BIN_MD5 ではない"; ok=0; }
+    fi
+    if [ "$ok" = 0 ]; then
+        if [ "$DRY" = 1 ]; then say "[warn] grow 配置が未検証: $why（デプロイ後にもう一度 --dry-run してください）"; return 0; fi
+        die "grow 配置が未検証: $why / まず out/Strata/scripts/deploy_prod_8010_grow.sh" 62
+    fi
+    say "grow 配置検証済: bin=$GROW_BIN_MD5 / home=$GROW_DIR"
+}
+
+# ---------------------------------------------------------------- 起動
+launch_plan() {   # 実行予定を 1 行で印字する（dry-run でも同じ行が見える）
+    say "PLAN: $*"
+}
+
+start_grow() {
+    local no_loop="$1" extra=()
+    check_grow_deploy
+    grow_env
+    [ -n "${GROW_PF_STAGE_MIB:-}" ] && extra+=(--pf-stage-mib "$GROW_PF_STAGE_MIB")
+    say "PLAN: setsid nohup env -u CUDA_LAUNCH_BLOCKING ${GROW_ENV[*]} $LAUNCHER --port $PROD_PORT --l2-gpu 0 --l2-pf 1 --l2-dec 1 ${extra[*]-} >> $GROW_LOG 2>&1 &"
+    if [ "$DRY" = 1 ]; then
+        say "PLAN: /health=200 -> L2FOLD armed=1 -> L8TAP armed=1 を確認（$_GROW_HEALTH_WAIT_S_DESC）"
+        [ "$no_loop" = 1 ] || say "PLAN: loop を常駐起動（poll ${LOOP_POLL_S}s / cooldown ${LOOP_BASE_COOLDOWN_S}s / min-gain ${LOOP_MIN_GAIN}）"
+        return 0
+    fi
+    mkdir -p "$STATE_DIR" "$STATE_DIR/live/tap" "$STATE_DIR/live/base" "$STATE_DIR/live/adopted"
+    [ -f "$STATE_DIR/live/fold_source_boot.txt" ] || : > "$STATE_DIR/live/fold_source_boot.txt"
+    setsid nohup env -u CUDA_LAUNCH_BLOCKING "${GROW_ENV[@]}" "$LAUNCHER" --port "$PROD_PORT" \
+        --l2-gpu 0 --l2-pf 1 --l2-dec 1 \
+        ${extra[@]+"${extra[@]}"} >>"$GROW_LOG" 2>&1 &
+    local pid="$!"; printf '%s\n' "$pid" >"$GROW_PID"
+    say "grow 起動: launcher pid=$pid / ログ -> $GROW_LOG"
+    if ! wait_health "$GROW_HEALTH_WAIT_S"; then
+        say "grow 起動失敗: 直後のログ末尾"
+        tail -n 12 "$GROW_LOG" 2>/dev/null | sed 's/^/    | /' || true
+        return 1
+    fi
+    say "health: 200"
+    local fold tap
+    fold="$(post_status /v1/l2/fold)"; tap="$(post_status /v1/l8/tap)"
+    local fa ta; fa="$(json_field "$fold" armed)"; ta="$(json_field "$tap" armed)"
+    say "L2FOLD armed=${fa:-?} / L8TAP armed=${ta:-?}"
+    if [ "${fa:-}" != "1" ] || [ "${ta:-}" != "1" ]; then
+        say "grow のドアが開いていません（armed は fold=$fa tap=$ta）。差分もタップも無い 8010 です"
+        return 1
+    fi
+    save_route zeroboot-grow
+    [ "$no_loop" = 1 ] || start_loop_only || say "警告: 8010 は生きているが成長ループを起動できませんでした"
+    return 0
+}
+_GROW_HEALTH_WAIT_S_DESC="最大 ${GROW_HEALTH_WAIT_S}s"
+
+start_classic() {
+    local no_loop="$1" port_arg=(--port "$PROD_PORT")
+    [ "$PROD_PORT" = "8010" ] && port_arg=()          # 既定のときは logs/prod_8010.opts の復旧慣例を生かす
+    local strip=() k
+    for k in "${GROW_KNOBS[@]}"; do strip+=(-u "$k"); done
+    say "classic: $CLASSIC_HOME / conf $CLASSIC_CONF"
+    say "PLAN: env ${strip[*]} STRATA_TP_HOME=$CLASSIC_HOME STRATA_TP_CONF=$CLASSIC_CONF $PROD_LAUNCHER --daemon ${port_arg[*]-}"
+    if [ "$DRY" = 1 ]; then
+        say "PLAN: /health=200 まで待機（最大 ${GROW_HEALTH_WAIT_S}s）"
+        if [ "$no_loop" = 1 ]; then say "PLAN: 成長ループは付けません"; else say "PLAN: classic では成長ループを起動しません"; fi
+        return 0
+    fi
+    [ -x "$PROD_LAUNCHER" ] || die "ラッパがありません: $PROD_LAUNCHER" 60
+    env "${strip[@]}" STRATA_TP_HOME="$CLASSIC_HOME" STRATA_TP_CONF="$CLASSIC_CONF" \
+        "$PROD_LAUNCHER" --daemon ${port_arg[@]+"${port_arg[@]}"}
+    say "classic 起動: $(cat "$PROD_PID" 2>/dev/null || echo pidfile 未読)"
+    if ! wait_health "$GROW_HEALTH_WAIT_S"; then return 1; fi
+    say "health: 200"
+    save_route classic
+    [ "$no_loop" = 1 ] || say "classic では成長ループを起動しません（差分のない母艦だから）"
+    return 0
+}
+
+start_route() {
+    local route="$1" no_loop="$2"
+    [ "$DRY" = 1 ] || { [ -z "${CUDA_LAUNCH_BLOCKING:-}" ] || [ "${CUDA_LAUNCH_BLOCKING:-}" = 0 ] || \
+        die "CUDA_LAUNCH_BLOCKING=${CUDA_LAUNCH_BLOCKING} が set 済みです（env -u で消してください）" 65; }
+    # start が「すでに立っている 8010」の /health 200 を自分のものとして数えると、classic が動き続けているのに
+    # ルートだけ zeroboot-grow と記録される（fail-open）。switch は stop を通るのでここを通らない。
+    if [ "$DRY" = 0 ] && port_listening "$PROD_PORT"; then
+        die "port $PROD_PORT は既に $(port_pids "$PROD_PORT" | head -1 || true) が持っています。start は空いたポートにだけ効きます（切り替えは switch、停止は stop）" 64
+    fi
+    if [ "$route" = "classic" ]; then start_classic "$no_loop"; else start_grow "$no_loop"; fi
+}
+
+# ---------------------------------------------------------------- 成長ループ
+loop_argv() {
+    LOOP_ARGV=(--base-url "http://127.0.0.1:$PROD_PORT"
+               --state-dir "$STATE_DIR" --out-dir "$STATE_DIR/live"
+               --seat "$GROW_SEATS" --rank "$GROW_RANK" --rows "$GROW_ROWS" --tap-cap "$GROW_TAP_CAP"
+               --coding-set "$CODING_SET" --eval-set "$EVAL_SET"
+               --free-mib-floor "$GROW_FREE_MIB_FLOOR" --idle-settle-s "$LOOP_IDLE_SETTLE_S"
+               --poll-s "$LOOP_POLL_S" --base-cooldown-s "$LOOP_BASE_COOLDOWN_S" --max-cooldown-s "$LOOP_MAX_COOLDOWN_S"
+               --min-gain "$LOOP_MIN_GAIN" --max-consecutive-errors "$LOOP_MAX_ERRORS"
+               --keep-generations "$LOOP_KEEP_GENS" --solver-python "$PY"
+               --distill-code-tokens --use-reference-teacher --focus-failed)
+}
+
+start_loop_only() {
+    loop_argv
+    local pid
+    pid="$(pid_from_file "$LOOP_PID" || true)"
+    if [ -n "$pid" ] && alive "$pid"; then say "loop: すでに稼働中（pid=$pid）"; return 0; fi
+    say "PLAN: setsid nohup $PY $TOOLS/l8b2_idle_loop.py ${LOOP_ARGV[*]} >> $LOOP_LOG 2>&1 &"
+    [ "$DRY" = 1 ] && return 0
+    mkdir -p "$STATE_DIR"
+    setsid nohup "$PY" "$TOOLS/l8b2_idle_loop.py" "${LOOP_ARGV[@]}" >>"$LOOP_LOG" 2>&1 &
+    pid="$!"; printf '%s\n' "$pid" >"$LOOP_PID"
+    sleep 3
+    if ! alive "$pid"; then say "loop: 起動直後に死にました（ログ末尾）"; tail -n 12 "$LOOP_LOG" 2>/dev/null | sed 's/^/    | /' || true; return 1; fi
+    say "loop 起動: pid=$pid / ログ -> $LOOP_LOG"
+    return 0
+}
+
+loop_status_only() {
+    local pid code
+    pid="$(pid_from_file "$LOOP_PID" || true)"
+    if [ -n "$pid" ] && alive "$pid"; then say "loop: 稼働中 pid=$pid pgid=$(pgid_of "$pid" || echo ?)"; else say "loop: 停止中"; fi
+    [ "$DRY" = 1 ] && return 0
+    [ -x "$PY" ] || { say "loop: python がありません: $PY"; return 1; }
+    "$PY" "$TOOLS/l8b2_idle_loop.py" --state-dir "$STATE_DIR" --status 2>/dev/null | tail -n 200 || true
+}
+
+loop_once_only() {
+    loop_argv
+    say "PLAN: $PY $TOOLS/l8b2_idle_loop.py ${LOOP_ARGV[*]} --once --json-out $STATE_DIR/loop_once.json"
+    [ "$DRY" = 1 ] && return 0
+    "$PY" "$TOOLS/l8b2_idle_loop.py" "${LOOP_ARGV[@]}" --once --json-out "$STATE_DIR/loop_once.json"
+}
+
+# ---------------------------------------------------------------- サブコマンド
+cmd_status() {
+    local route code fold tap pid pgid
+    route="$(route_or_default)"
+    say "保存ルート  : ${route}（$ROUTE_FILE）"
+    local gb cb
+    gb="$(md5_of "$GROW_DIR/engine/strata-split-2-sm75")"
+    cb="$(md5_of "$CLASSIC_HOME/engine/strata-split-2-sm75")"
+    say "grow home   : $GROW_DIR  bin md5=${gb:-（無し）}"
+    say "classic home: $CLASSIC_HOME  bin md5=${cb:-（無し）}"
+    say "state dir   : $STATE_DIR"
+    if port_listening "$PROD_PORT"; then
+        pid="$(port_pids "$PROD_PORT" | head -1 || true)"; pgid="$(pgid_of "${pid:-0}" || true)"
+        say "port $PROD_PORT : LISTEN pid=${pid:-?} pgid=${pgid:-?}"
+    else
+        say "port $PROD_PORT : 待受なし"
+    fi
+    for f in "$GROW_PID" "$PROD_PID" "$LOOP_PID"; do
+        local p; p="$(pid_from_file "$f" || true)"
+        [ -z "$p" ] && continue
+        say "pidfile $(basename "$f"): pid=$p $([ -d "/proc/$p" ] && echo 稼働中 || echo 残骸)"
+    done
+    [ "$DRY" = 1 ] && { say "status: dry-run なので HTTP・状態ファイル読み取り只做（書き込み 0）"; return 0; }
+    code="$(health_code)"; say "health    : $code"
+    if [ "$code" = "200" ]; then
+        fold="$(post_status /v1/l2/fold)"
+        say "L2FOLD    : armed=$(json_field "$fold" armed) gen=$(json_field "$fold" gen) noted=$(json_field "$fold" noted) arena_seats=$(json_field "$fold" arena_seats) fired=$(json_field "$fold" fired) dec_fired=$(json_field "$fold" dec_fired) no_mirror=$(json_field "$fold" no_mirror)"
+        tap="$(post_status /v1/l8/tap)"
+        say "L8TAP     : armed=$(json_field "$tap" armed) gen=$(json_field "$tap" gen) cap=$(json_field "$tap" cap) out=$(json_field "$tap" out)"
+    fi
+    if [ -f "$STATE_DIR/state.json" ]; then
+        local st; st="$(cat "$STATE_DIR/state.json" 2>/dev/null || printf '{}')"
+        say "state.json: active_generation=$(json_field "$st" active_generation) promotes=$(json_field "$st" promotes) streak_no_promote=$(json_field "$st" streak_no_promote) streak_errors=$(json_field "$st" streak_errors) halted=$(json_field "$st" halted)"
+        say "            active_ledger=$(json_field "$st" active_ledger)"
+    else
+        say "state.json: まだありません（この 8010 は一度も採用していません）"
+    fi
+    return 0
+}
+
+cmd_rollback_delta() {
+    local target="${1:-empty}"
+    say "PLAN: $PY $TOOLS/l8b2_idle_loop.py --base-url http://127.0.0.1:$PROD_PORT --state-dir $STATE_DIR --out-dir $STATE_DIR/live --rollback-to $target"
+    [ "$DRY" = 1 ] && return 0
+    [ "$(health_code)" = "200" ] || die "8010 が /health 200 でありません（無停止復帰は稼働中のサーバにしかできません）" 1
+    [ -x "$PY" ] || die "python がありません: $PY" 60
+    "$PY" "$TOOLS/l8b2_idle_loop.py" --base-url "http://127.0.0.1:$PROD_PORT" --state-dir "$STATE_DIR" \
+        --out-dir "$STATE_DIR/live" --rollback-to "$target"
+}
+
+# ---------------------------------------------------------------- main
+SUB="${1:-status}"; shift || true
+NO_LOOP=0
+NO_FALLBACK=0
+TARGET=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run)          DRY=1; shift ;;
+        --no-loop)          NO_LOOP=1; shift ;;
+        --no-auto-fallback) NO_FALLBACK=1; shift ;;
+        -h|--help)          usage; exit 0 ;;
+        -*)                 die "知らないオプション: $1" 64 ;;
+        *)                  [ -z "$TARGET" ] && TARGET="$1" || die "引数が多すぎます: $1" 64; shift ;;
+    esac
+done
+
+case "$SUB" in
+    status)
+        cmd_status ;;
+    start)
+        route="${TARGET:-$(route_or_default)}"
+        valid_route "$route" || die "知らないルート: $route（zeroboot-grow か classic）" 64
+        say "起動ルート: $route"
+        start_route "$route" "$NO_LOOP" ;;
+    stop)
+        stop_server ;;
+    switch)
+        route="${TARGET:-}"
+        valid_route "$route" || die "switch はルートを 1 つ指定します（switch zeroboot-grow | switch classic）" 64
+        say "切替先    : $route（現在の保存ルート: $(route_or_default)）"
+        stop_server || say "警告: stop でポートが解放されませんでした"
+        if start_route "$route" "$NO_LOOP"; then
+            say "switch 完了: $route"
+        else
+            say "switch 失敗: $route が起動 / 検診に落ちました"
+            if [ "$route" = "zeroboot-grow" ] && [ "$NO_FALLBACK" = 0 ]; then
+                say "自動フォールバック: classic へ戻します"
+                stop_server || true
+                if start_route classic "$NO_LOOP"; then
+                    say "自動フォールバック成功: 8010 は classic で復旧しました"
+                    exit 1
+                fi
+                say "自動フォールバックも失敗しました: 8010 が立っていません"
+            fi
+            exit 1
+        fi ;;
+    rollback-delta)
+        cmd_rollback_delta "${TARGET:-empty}" ;;
+    loop)
+        case "${TARGET:-status}" in
+            start) start_loop_only ;;
+            stop)  stop_loop ;;
+            status) loop_status_only ;;
+            once)  loop_once_only ;;
+            *) die "loop は start | stop | status | once" 64 ;;
+        esac ;;
+    *) die "知らないサブコマンド: $SUB（status | start | stop | switch | rollback-delta | loop）" 64 ;;
+esac

@@ -827,6 +827,12 @@ L2_ANSWER_PREFIXES = ("L2 ", "ERR L2STATUS:", "ERR L2DEMOTE:", "ERR L2PROMOTE:")
 # Step 5a's own control answer: POST /v1/l4/catalog/reload (sfnx.cpp's L4RELOAD, src/l4_reload.hpp).  Same side queue
 # as the tier's lines, for the same reason - swapping the seat table is an exchange, never part of somebody's tokens.
 L4_ANSWER_PREFIXES = ("L4RELOAD ", "ERR L4RELOAD:")
+# Step 8b-3's two control answers: the difference ledger, re-read between the windows (sfnx.cpp's L2FOLD,
+# Engine::fold_source_reload), and the activation tap's own window book (L8TAP, src/l8_tap.cpp's rotate).  A ledger
+# swap and a window hand-over are exchanges, never part of somebody's tokens, so they ride the tier's side queue for
+# the same reason the tier's and the catalog's lines do (see :1263).
+FOLD_ANSWER_PREFIXES = ("L2FOLD ", "ERR L2FOLD:")
+TAP_ANSWER_PREFIXES = ("L8TAP ", "ERR L8TAP:")
 # how the banks come back from a demote.  "restore" is the ordinary hand-back: the weights that stood on those
 # banks are put back on them.  "empty" hands back the *slots* - the memory is mapped again, the cold weights are
 # not, and the tier's own scoring fills the slots from L3 with whatever the next words will actually fire.  A
@@ -1260,7 +1266,8 @@ class StrataEngine:
             if line.startswith("TAP "):
                 self._tap_route(line)                   # whose hidden states these are; never part of the answer
                 continue
-            if line.startswith(L2_ANSWER_PREFIXES) or line.startswith(L4_ANSWER_PREFIXES):
+            if (line.startswith(L2_ANSWER_PREFIXES) or line.startswith(L4_ANSWER_PREFIXES)
+                    or line.startswith(FOLD_ANSWER_PREFIXES) or line.startswith(TAP_ANSWER_PREFIXES)):
                 l2_q.put(line)              # the tier's own answer (and the catalog's), never a token of anybody's
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
@@ -1631,10 +1638,58 @@ class StrataEngine:
                 line += f" manifests={word}"
             return self._l4_cmd(line, timeout)
 
-    def _l4_cmd(self, cmd: str, timeout: float) -> dict:
-        """one catalog line, answered between the windows (the same boundary the tier's lines land on).  One lock and
+    # ------------------------------------------------------------------ the difference ledger, re-read while serving
+    # (Step 8b-3: sfnx.cpp's L2FOLD -> Engine::fold_source_reload).  A distilled LOWRANK_DELTA is a row written after
+    # the engine booted, and the fold that adds it onto an answer used to read its ledger once per process
+    # (src/engine.cu:1997-1998).  L2FOLD re-reads it at the same quiet boundary the tier's and the catalog's lines
+    # land on, so the next window adds the new difference - and hands it back the same way.
+    def l2_fold(self, action: str = "status", ledger: str = "", timeout: float = 30.0) -> dict:
+        """`L2FOLD [action=status|reload] [ledger=..]`: the difference ledger, re-read between the windows.
+
+        `status` moves nothing and answers with what the ledger holds plus what the tier really added
+        (`fired` / `fired_rows` - the difference between "a row was registered" and "a difference fired").
+        `reload` drops the rows this process folded and re-reads `ledger`, or the ledgers the run started with when
+        `ledger` is empty - which is how a hot swap rolls back.  Raises ValueError with the engine's reason (including
+        `FNX_PF_DELTA_FOLD is off`, which is "this run has no such door"), EngineDied when the process ended."""
+        with self._exclusive_control():
+            act = str(action or "status").strip().lower()
+            if act not in ("status", "reload"):
+                raise ValueError("action: status or reload")
+            line = "L2FOLD action=" + act
+            word = str(ledger or "").strip()
+            if word:
+                # the engine's reader cuts the line on spaces, so a path with a space in it is refused here rather
+                # than arriving as a half name and folding somebody else's rows
+                if any(ch.isspace() for ch in word):
+                    raise ValueError("ledger: a path with no spaces")
+                line += f" ledger={word}"
+            return self._l4_cmd(line, timeout, "L2FOLD")
+
+    # ------------------------------------------------------------------ the activation tap, on a server that may not restart
+    # (Step 8b-3: sfnx.cpp's L8TAP -> src/l8_tap.cpp's stats/rotate).  A tap that stops recording the first time the
+    # tier moves a seat is useless online (logs/work.log:20211-20215), and a tap that cannot be handed over makes the
+    # runner restart the engine to collect its rows - which is exactly what this step exists to stop.
+    def l8_tap(self, action: str = "status", timeout: float = 30.0) -> dict:
+        """`L8TAP [action=status|rotate]`: the activation tap's own book.
+
+        `status` answers with what the writer has taken (`records` / `tier_records` / per-seat `seat_k=layer:expert:
+        taken:left`) and whether it is still recording (`broken`).  `rotate` closes the window's leaves and starts the
+        next generation's, answering with the closed window's rows and leaf names (`file_k=`) and the next window's
+        names (`next_file_k=`), so a runner reads exactly the rows it came for.  Raises ValueError with the engine's
+        reason - including "this process named no seat", which means FNX_TAP_SPEC was never set - and EngineDied when
+        the process ended."""
+        with self._exclusive_control():
+            act = str(action or "status").strip().lower()
+            if act not in ("status", "rotate"):
+                raise ValueError("action: status or rotate")
+            return self._l4_cmd("L8TAP action=" + act, timeout, "L8TAP")
+
+    def _l4_cmd(self, cmd: str, timeout: float, word: str = "L4RELOAD") -> dict:
+        """one control line, answered between the windows (the same boundary the tier's lines land on).  One lock and
         the tier's own side queue: one engine, one control exchange at a time, and an answer that cannot be mistaken
-        for a token - see `_l2_cmd`, which this follows in every particular."""
+        for a token - see `_l2_cmd`, which this follows in every particular.  `word` is the command the answer is
+        expected to carry: `L4RELOAD` for the seat table, `L2FOLD` for the difference ledger, `L8TAP` for the tap's
+        window book; all three answer on the same boundary and with the same shape."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         answers = self._l2_queue()
@@ -1651,16 +1706,16 @@ class StrataEngine:
                 try:
                     line = answers.get(timeout=max(0.1, deadline - time.time()))
                 except queue.Empty:
-                    raise EngineDied("the engine did not answer the catalog command") from None
+                    raise EngineDied(f"the engine did not answer the {word} command") from None
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
                 if line.startswith("ERR"):
-                    raise ValueError(line[4:].strip() or "the engine refused the catalog command")
-                if line.startswith("L4RELOAD "):
-                    return self._l2_parse(line, "L4RELOAD ")
+                    raise ValueError(line[4:].strip() or f"the engine refused the {word} command")
+                if line.startswith(word + " "):
+                    return self._l2_parse(line, word + " ")
                 if time.time() > deadline:
-                    raise EngineDied("the engine did not answer the catalog command")
+                    raise EngineDied(f"the engine did not answer the {word} command")
 
     def _l2_cmd(self, cmd: str, timeout: float) -> dict:
         """one L2 line, answered between the windows (the engine reads stdin on the thread that decodes).  Raises
@@ -5735,6 +5790,8 @@ class Service:
     L2_WAIT_MAX_S = 600.0                                # a body's timeout_s is clamped to this
     l4_reload_wait_s = 30.0                              # POST /v1/l4/catalog/reload: its own window, in seconds
     L4_RELOAD_WAIT_MAX_S = 600.0                         # ... and the same clamp on a body's timeout_s
+    fold_wait_s = 30.0                                   # POST /v1/l2/fold + /v1/l8/tap: the same boundary, the same
+    FOLD_WAIT_MAX_S = 600.0                              # window - a body's timeout_s is clamped the same way
     L2_UNAVAILABLE = {                                   # what a tier that cannot be moved reports (never an error)
         "enabled": False, "state": "unavailable", "tier_gpu": -1, "tier_free_mib": 0, "bank_mib": 0,
         "banks_total": 0, "banks_active": 0, "banks_demoted": 0, "l2_pf_active": False, "demoted_experts": 0,
@@ -5889,6 +5946,101 @@ class Service:
               f"{view.get('rows_bank')}/{view.get('rows_total')} rows from a cut bank, leases carried "
               f"{view.get('carried')} opened {view.get('opened')} retired {view.get('retired')} "
               f"closed {view.get('closed')} ({view['took_ms']:.0f} ms)", flush=True)
+        return view
+
+    # ------------------------------------------------------------------ Step 8b-3: the ledger and the tap, on a live engine
+    def _engine_has_fold(self) -> bool:
+        """Does the running engine speak the difference-ledger line?  It says so with its own INFO word, `l2_fold=1`
+        and `l2_fold_wired=1` (tools/sfnx.cpp): the first is FNX_PF_DELTA_FOLD, the second that the tier really reads
+        the ledger at all (src/l2_pf.cu:840-846).  The desk run of 2026-12-28 had a run that noted a row and folded
+        nothing (logs/work.log:20217-20220), so the endpoint asks for both words and refuses before the engine does."""
+        info = getattr(self.engine, "info", None) or {}
+        return "l2_fold" in info and str(info.get("l2_fold")) == "1" \
+            and str(info.get("l2_fold_wired")) == "1"
+
+    def _engine_has_tap(self) -> bool:
+        """Does the running engine speak the tap's window book?  Same rule: `l8_tap=1` in the INFO line means
+        FNX_TAP_SPEC named seats and src/l8_tap.cpp armed; absent means the run taps nothing, so there is no window
+        to report or hand over and the endpoint refuses rather than sending a line this run would turn away."""
+        info = getattr(self.engine, "info", None) or {}
+        return "l8_tap" in info and str(info.get("l8_tap")) == "1"
+
+    def l2_fold(self, action: str = "status", ledger: str = "", timeout_s: float | None = None) -> dict:
+        """POST /v1/l2/fold: the `LOWRANK_DELTA` ledger, re-read between the windows without restarting anything
+        (Step 8b-3, Engine::fold_source_reload).  A distilled difference used to be readable exactly once per process
+        (src/engine.cu:1997-1998), so every try at one ended in a restart - which is the conversation this step keeps.
+
+        `status` moves nothing and answers with the ledger's own book plus `fired` / `fired_rows`: how many times the
+        tier actually added a non-zero difference onto an answer.  That is the difference between "a row was
+        registered" and "the delta is working", and the desk run could only get it by reading two logs.
+        `reload` drops what this process folded and re-reads `ledger` (or, empty, the ledgers the run started with -
+        the hot way back).
+
+        A reload takes the FIFO first, exactly as a demote and a catalog swap do: the request that is decoding
+        finishes its answer first (409 when it will not within the wait), so the swap lands between windows and no
+        answer half-changes under a reader.  `status` is a poll and waits for nothing.
+        Raises ValueError when this engine has no such door, and ModelBusy when a window will not close."""
+        if not hasattr(self.engine, "l2_fold") or not self._engine_has_fold():
+            raise ValueError("this engine cannot re-read its difference ledger "
+                             "(start it with FNX_PF_DELTA_FOLD=1 and FNX_L2_PF=1)")
+        if not self.loaded():
+            raise ValueError("the model is not loaded")
+        act = str(action or "status").strip().lower()
+        if act not in ("status", "reload"):
+            raise ValueError("action: status or reload")
+        wait = (self.fold_wait_s if timeout_s is None
+                else max(0.0, min(float(timeout_s), self.FOLD_WAIT_MAX_S)))
+        move = act == "reload"                            # a poll never queues behind a streaming answer
+        if move and not self.fifo.acquire(timeout=wait):
+            raise ModelBusy("a request is still running; the difference ledger waits for its window")
+        try:
+            raw = self.engine.l2_fold(act, ledger, timeout=wait)
+        finally:
+            if move:
+                self.fifo.release()
+        ok = bool(raw.get("ok"))
+        view = dict(raw)
+        view.update({"status": "ok" if ok else "refused", "ok": ok,
+                     "took_ms": float(raw.get("took_ms") or 0.0)})
+        if move:
+            print(f"[strata] fold reload: ok={ok} gen {view.get('gen')} rows {view.get('rows')} "
+                  f"noted {view.get('noted')} seats {view.get('seats')} nonzero {view.get('nonzero')} "
+                  f"zero {view.get('zero')} fired {view.get('fired')} "
+                  f"({view['took_ms']:.0f} ms)", flush=True)
+        return view
+
+    def l8_tap(self, action: str = "status", timeout_s: float | None = None) -> dict:
+        """POST /v1/l8/tap: the activation tap, read and handed over on a server that is not allowed to restart
+        (Step 8b-3, src/l8_tap.cpp's stats / rotate).  A tap that went quiet the first time the tier moved a seat
+        (logs/work.log:20211-20215) and a tap whose rows could only be read after a restart both forced the runner
+        to reboot the engine; these two words are why it no longer has to.
+
+        `status` is a poll and waits for nothing.  `rotate` closes the window's leaves and starts the next
+        generation's, so it takes the FIFO like every other exchange: the rows an idle-window distillation is about
+        to read stop being written before the solver starts, and the next window starts clean."""
+        if not hasattr(self.engine, "l8_tap") or not self._engine_has_tap():
+            raise ValueError("this engine cannot report its activation tap (start it with FNX_TAP_SPEC)")
+        if not self.loaded():
+            raise ValueError("the model is not loaded")
+        act = str(action or "status").strip().lower()
+        if act not in ("status", "rotate"):
+            raise ValueError("action: status or rotate")
+        wait = (self.fold_wait_s if timeout_s is None
+                else max(0.0, min(float(timeout_s), self.FOLD_WAIT_MAX_S)))
+        move = act == "rotate"
+        if move and not self.fifo.acquire(timeout=wait):
+            raise ModelBusy("a request is still running; the tap window hand-over waits for it")
+        try:
+            raw = self.engine.l8_tap(act, timeout=wait)
+        finally:
+            if move:
+                self.fifo.release()
+        ok = bool(raw.get("ok"))
+        view = dict(raw)
+        view.update({"status": "ok" if ok else "refused", "ok": ok})
+        if move:
+            print(f"[strata] tap window {view.get('gen')} closed with {view.get('closed')} row(s); "
+                  f"generation {view.get('next_gen')} now open", flush=True)
         return view
 
     def jit_status(self) -> dict:
@@ -10320,6 +10472,56 @@ def make_handler(svc: Service):
                     if not out.get("ok"):
                         self._json(503, {"error": {"type": "server_error",
                                                    "message": out.get("why") or "the catalog was not re-read"},
+                                         **out})
+                        return
+                    self._json(200, out)
+                    return
+                if path in ("/v1/l2/fold", "/v1/l8/tap"):   # Step 8b-3: the ledger and the tap, swapped without a restart
+                    which = "the difference ledger can be re-read" if path == "/v1/l2/fold" \
+                        else "the activation tap can be reported"
+                    if not self._own_page(which):
+                        return
+                    try:
+                        act = req.get("action", "status")
+                        if act is None:
+                            act = "status"
+                        if not isinstance(act, str):
+                            raise ValueError("action: \"status\""
+                                             + (", \"rotate\"" if path == "/v1/l8/tap" else ", \"reload\""))
+                        allowed = ("status", "reload") if path == "/v1/l2/fold" else ("status", "rotate")
+                        act = act.strip().lower()
+                        if act not in allowed:
+                            raise ValueError("action: " + " or ".join(f'"{w}"' for w in allowed))
+                        ledger = ""
+                        if path == "/v1/l2/fold":
+                            ledger = req.get("ledger", "")
+                            if ledger is None:
+                                ledger = ""
+                            if not isinstance(ledger, str):
+                                raise ValueError("ledger: a path to a .manifest, or null for the run's own")
+                            ledger = ledger.strip()
+                            if any(ch.isspace() for ch in ledger):
+                                raise ValueError("ledger: a path with no spaces")
+                        tmo = req.get("timeout_s")
+                        if tmo is not None and (isinstance(tmo, bool) or not isinstance(tmo, (int, float)) or tmo < 0):
+                            raise ValueError("timeout_s: seconds, 0 or more, or null")
+                        args = (act, ledger, float(tmo) if tmo is not None else None) \
+                            if path == "/v1/l2/fold" else (act, float(tmo) if tmo is not None else None)
+                        out = (svc.l2_fold(*args) if path == "/v1/l2/fold" else svc.l8_tap(*args))
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                        return
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    except ValueError as e:
+                        # no such door, or a body this run will not take: a 400 with the sentence, nothing moved
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    if not out.get("ok"):
+                        # the engine answered and refused: the columns say what it holds, the message says why
+                        self._json(503, {"error": {"type": "server_error",
+                                                   "message": out.get("why") or "nothing changed"},
                                          **out})
                         return
                     self._json(200, out)

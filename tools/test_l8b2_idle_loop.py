@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Step 8b-6 / Phase B: the idle loop's own contract, with only the outside world faked.
+
+Nothing here touches a card, an engine or a socket: the probe and the cycle are handed in, and the loop is judged on
+what it decides, what it writes into `state.json`, and what it refuses to do.  The arithmetic the loop borrows
+(`fold_mib_choice`, the generation leaves, the cut rules) is checked against the tools that own it.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import l8b2_distill as b2              # noqa: E402
+import l8b2_idle_loop as ll            # noqa: E402
+import l8b2_pilot as pilot             # noqa: E402
+import l8b2_online_idle as oi          # noqa: E402
+
+SIX = "24:370,40:449,27:311,44:402,3:78,15:494"
+
+
+class Clock:
+    """A test's clock.  A rejected cycle puts its successor away by design, so a test that wants three cycles in a
+    row has to be the one that says time passed -- advancing the clock is what waiting for a gap means here."""
+
+    def __init__(self, start=1798500000.0):
+        self.t = float(start)
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += float(seconds)
+        return self.t
+
+
+def _tmp(tag):
+    root = tempfile.mkdtemp(prefix="l8b2loop-%s-" % tag)
+    return root
+
+
+class _Capture:
+    def __init__(self):
+        self.buffer = []
+
+    def write(self, text):
+        self.buffer.append(str(text))
+        return len(str(text))
+
+    def flush(self):
+        pass
+
+    def text(self):
+        return "".join(self.buffer)
+
+
+def run_cli(*argv):
+    """The loop as a command line, with its JSON document handed back."""
+    stream = _Capture()
+    old = sys.stdout
+    sys.stdout = stream
+    try:
+        rc = ll.main(list(argv))
+    finally:
+        sys.stdout = old
+    text = stream.text()
+    at = text.find("{")
+    doc = json.loads(text[at:]) if at >= 0 else {}
+    return rc, doc
+
+
+class Probe:
+    """The six idle doors, answerable one at a time.  Every answer a test did not set is a wide-open one."""
+
+    def __init__(self, health=200, fold_armed=1, tap_armed=1, free_mib=4096, in_flight=0):
+        self.health_value = health
+        self.fold_armed = fold_armed
+        self.tap_armed = tap_armed
+        self.free_mib_value = free_mib
+        self.in_flight_value = in_flight
+        self.calls = []
+
+    def health(self):
+        self.calls.append("health")
+        return self.health_value
+
+    def fold_status(self):
+        self.calls.append("fold")
+        return {"http": 200, "ok": True, "armed": self.fold_armed, "why": "", "problems": []}
+
+    def tap_status(self):
+        self.calls.append("tap")
+        return {"http": 200, "ok": True, "armed": self.tap_armed, "why": "", "problems": []}
+
+    def in_flight(self):
+        self.calls.append("metrics")
+        if self.in_flight_value is None:
+            return None, "this fake server has no activity block"
+        return self.in_flight_value, ""
+
+    def free_mib(self):
+        self.calls.append("nvidia-smi")
+        return self.free_mib_value
+
+    def reload(self, ledger=""):
+        """The loop's one write, recorded instead of sent."""
+        self.calls.append("reload")
+        self.reloads = getattr(self, "reloads", []) + [str(ledger or "")]
+        return {"http": 200, "ok": True, "problems": [], "gen": len(self.reloads) + 3, "took_ms": 1.0}
+
+
+class Cycle:
+    """`l8b2_online_idle` answered: the argv it was handed, and the document it would have written.
+
+    A promote also writes the ledger the loop will come back to, because the real cycle does -- the loop checks the
+    ledger exists on the drive before it adopts, and a fake that only said "promote" would let that check go untested.
+    """
+
+    def __init__(self, decisions=None, mother=""):
+        self.decisions = list(decisions or [])
+        self.argvs = []
+        self.calls = 0
+        self.raise_after = 0
+
+    def __call__(self, argv, json_out):
+        self.calls += 1
+        self.argvs.append(list(argv))
+        index = self.calls - 1
+        wanted = self.decisions[index] if index < len(self.decisions) else \
+            (self.decisions[-1] if self.decisions else "rollback")
+        promote_dir = ""
+        if "--promote-dir" in argv:
+            promote_dir = argv[argv.index("--promote-dir") + 1]
+        if wanted == "boom":
+            raise ValueError("the solver walked into a card that was not there")
+        if wanted == "crash":
+            return {"rc": 1, "doc": {"ok": False, "problems": ["the cycle aborted"], "aborted": "RuntimeError: x"}}
+        ledger = ""
+        if wanted == "promote":
+            os.makedirs(promote_dir, exist_ok=True)
+            ledger = os.path.join(promote_dir, ll.LEDGER_NAME)
+            with io.open(ledger, "w", encoding="utf-8") as fh:
+                fh.write("layer=24 expert=370 row=1 tag=LOWRANK_DELTA rank=1 "
+                         "bank=${L8B2_OUT}/adopted/x.bank128 base=${ZB128_L8_OUT}/adopted/y.bank128 "
+                         "digest=0123456789abcdef\n")
+        doc = {"ok": wanted == "promote", "problems": ([] if wanted == "promote" else
+                                                       ["the held-out set went down"]),
+               "aborted": "", "took_s": 12.3, "seats": ["24:370"], "rank": 1,
+               "shift": {"experience": {"before_pass_at_1": 0.5, "after_pass_at_1": 0.5 + (0.1 if wanted == "promote"
+                                                                                          else 0.0),
+                                        "delta": (0.1 if wanted == "promote" else 0.0), "regressed": False},
+                         "held_out": {"before_pass_at_1": 0.5, "after_pass_at_1": 0.5 + (0.0 if wanted == "promote"
+                                                                                        else -0.1),
+                                      "delta": (0.0 if wanted == "promote" else -0.1),
+                                      "regressed": wanted != "promote", "broke_ids": [] if wanted == "promote"
+                                      else ["paren-depth-score"]}},
+               "fired": {"delta": 720, "dec_delta": 18332},
+               "decision": {"action": wanted, "reason": "promoted" if wanted == "promote" else "no move",
+                            "promoted_ledger": ledger, "promoted": {"dir": promote_dir} if ledger else {},
+                            "problems": []}}
+        with io.open(json_out, "w", encoding="utf-8") as fh:
+            json.dump([doc], fh, ensure_ascii=False)
+        return {"rc": 0 if wanted == "promote" else 1, "doc": doc}
+
+
+def args_of(root, **over):
+    """A loop pointed at a throwaway state directory and files that exist."""
+    stub = os.path.join(root, "stub")
+    os.makedirs(os.path.join(root, "stub"), exist_ok=True)
+    for name in ("coding.jsonl", "confirm.jsonl", "heldout.jsonl", "mother.gguf"):
+        path = os.path.join(stub, name)
+        if not os.path.exists(path):
+            with io.open(path, "wb") as fh:
+                fh.write(b"\0" * 8)
+    over.setdefault("state_dir", os.path.join(root, "state"))
+    over.setdefault("coding_set", os.path.join(stub, "coding.jsonl"))
+    over.setdefault("confirm_set", os.path.join(stub, "confirm.jsonl"))
+    over.setdefault("eval_set", os.path.join(stub, "heldout.jsonl"))
+    over.setdefault("mother_gguf", os.path.join(stub, "mother.gguf"))
+    argv = ["--state-dir", over["state_dir"], "--coding-set", over["coding_set"],
+            "--confirm-set", over["confirm_set"], "--eval-set", over["eval_set"],
+            "--mother-gguf", over["mother_gguf"], "--seat", over.get("seat", "24:370"),
+            "--rank", str(over.get("rank", 1)), "--solver-python", sys.executable]
+    if over.get("boot"):
+        argv.append("--boot")
+    if "base_cooldown_s" in over:
+        argv += ["--base-cooldown-s", str(over["base_cooldown_s"])]
+    if "max_cooldown_s" in over:
+        argv += ["--max-cooldown-s", str(over["max_cooldown_s"])]
+    if over.get("keep_generations"):
+        argv += ["--keep-generations", str(over["keep_generations"])]
+    return argv
+
+
+def make_loop(root, probe=None, cycle=None, **over):
+    parser = ll.build_parser()
+    ns = parser.parse_args(args_of(root, **over))
+    slept = []
+    clock = over.get("clock") or Clock()
+    loop = ll.IdleLoop(ns, probe=probe or Probe(), cycle=cycle or Cycle(),
+                       now=(clock if callable(clock) else ll.now_s), sleeper=slept.append)
+    loop.clock = clock if callable(clock) else None
+    loop.slept = slept
+    return loop
+
+
+def run_cycles(loop, times):
+    """`times` cycles with the gap the loop asked for put between them."""
+    out = []
+    for _ in range(int(times)):
+        out.append(loop.run_once())
+        if loop.clock is not None:
+            loop.clock.advance(90000.0)          # past any cooldown this test could have armed
+    return out
+
+
+class TierBudget(unittest.TestCase):
+    """① the tier's basis budget, counted from the seats and not guessed from the rank."""
+
+    def test_six_scattered_seats_at_rank_1_need_the_same_budget_as_a_rank_4_bundle(self):
+        """128 MiB halves to 64 of basis: three terms at 18.75 MiB a term (delta_fold.hpp:103-110)."""
+        self.assertEqual(pilot.fold_terms_capacity(128), 3)
+        self.assertEqual(pilot.fold_terms_capacity(256), 6)
+        scattered = pilot.fold_rank_terms(SIX.split(","), 1, False)
+        self.assertEqual(scattered, 6, "one bank per seat: six seats cost six terms even at rank 1")
+        self.assertEqual(pilot.fold_mib_for_terms(scattered), 256)
+        self.assertEqual(pilot.fold_mib_choice(scattered)["source"], "count")
+        self.assertEqual(pilot.fold_rank_terms(["24:370", "40:449"], 4, True), 4,
+                         "a bundle is one bank and costs its rank")
+        self.assertEqual(pilot.fold_mib_for_terms(3), 0, "three terms fit the default: say nothing")
+        self.assertEqual(pilot.fold_mib_for_terms(1), 0)
+
+    def test_the_boot_carries_256_for_six_seats_and_nothing_for_two(self):
+        env = pilot.boot_env(8002, "/conf", "/r.json", "/tap", SIX, 2048, "/out", fold_src="/out/fold.txt")
+        self.assertEqual(env.get(pilot.FOLD_MIB_ENV), "256",
+                         "logs/tmp/s8b15_hot6 ran six scattered seats on the 128 that fits three")
+        quiet = pilot.boot_env(8002, "/conf", "/r.json", "/tap", "24:370,40:449", 2048, "/out",
+                               fold_src="/out/fold.txt")
+        self.assertNotIn(pilot.FOLD_MIB_ENV, quiet, "two terms fit the default, and a default is not a knob")
+        untapped = pilot.boot_env(8002, "/conf", "/r.json", "/tap", SIX, 2048, "/out")
+        self.assertNotIn(pilot.FOLD_MIB_ENV, untapped, "no fold armed, no fold budget asked for")
+
+    def test_a_knob_the_operator_exported_outranks_the_count_and_an_illegal_one_is_refused_loudly(self):
+        self.assertEqual(pilot.fold_mib_choice(6, {pilot.FOLD_MIB_ENV: "64"})["mib"], 64,
+                         "the knob is the one place a desk can shrink a tier budget without touching the seats")
+        self.assertEqual(pilot.fold_mib_choice(6, {pilot.FOLD_MIB_ENV: "64"})["source"], "env")
+        for bad in ("999", "-1", "not a number", "4096"):
+            got = pilot.fold_mib_choice(6, {pilot.FOLD_MIB_ENV: bad})
+            self.assertEqual(got["mib"], 256, "%r is not something the engine would take" % bad)
+            self.assertEqual(got["source"], "count")
+            self.assertIn(bad, got.get("env_rejected", ""), "the refusal has to name the value it refused")
+
+    def test_the_loop_dry_run_names_the_budget_without_asking_anything(self):
+        root = _tmp("loop-bud")
+        rc, doc = run_cli(*(args_of(root, seat=SIX, rank=1) + ["--distill-code-tokens", "--dry-run"]))
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertTrue(doc["ok"], doc.get("problems"))
+        self.assertEqual(doc["fold_mib"], 256, "the plan has to say what the boot will carry")
+        self.assertEqual(doc["network_calls"], 0)
+
+
+class IdleDoor(unittest.TestCase):
+    """③ the gap has to be a gap: every door that says no is named, and nothing distils."""
+
+    def test_a_wide_open_gap_runs_one_cycle(self):
+        root = _tmp("loop-go")
+        cycle = Cycle(["promote"])
+        loop = make_loop(root, cycle=cycle)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "promote", record["checks"]["problems"])
+        self.assertEqual(cycle.calls, 1)
+        self.assertTrue(record["checks"]["ready"], record["checks"]["problems"])
+
+    def test_a_card_below_the_floor_is_not_an_idle_window(self):
+        root = _tmp("loop-vram")
+        cycle = Cycle(["promote"])
+        loop = make_loop(root, probe=Probe(free_mib=b2.VRAM_FLOOR_MIB - 1), cycle=cycle)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "skipped")
+        self.assertEqual(cycle.calls, 0, "a cycle that starts on a full card dies three minutes later in torch")
+        self.assertTrue(any(str(b2.VRAM_FLOOR_MIB) in one for one in record["checks"]["problems"]),
+                        record["checks"]["problems"])
+        self.assertEqual(loop.state["cycles"], 0, "a skipped gap is not a cycle and must not age the loop")
+
+    def test_an_unarmed_fold_or_tap_refuses_before_the_solver_is_paid_for(self):
+        root = _tmp("loop-arm")
+        for probe, needle in ((Probe(fold_armed=0), "armed=0"), (Probe(tap_armed=0), "L8TAP")):
+            cycle = Cycle(["promote"])
+            loop = make_loop(root, probe=probe, cycle=cycle)
+            record = loop.run_once()
+            self.assertEqual(record["action"], "skipped")
+            self.assertEqual(cycle.calls, 0)
+            self.assertTrue(any(needle in one for one in record["checks"]["problems"]), record["checks"]["problems"])
+
+    def test_a_cooldown_that_has_not_run_out_holds_the_cycle_back(self):
+        root = _tmp("loop-cool")
+        loop = make_loop(root, cycle=Cycle(["rollback"]))
+        loop.run_once()
+        held = float(loop.state["next_eligible_at"])
+        self.assertGreater(held, loop.clock(), "a rejected cycle has to put the next one away, not next door")
+        later = make_loop(root, cycle=Cycle(["promote"]), clock=loop.clock)
+        record = later.run_once()
+        self.assertEqual(record["action"], "skipped", "the loop woke up inside its own cooldown and should have said "
+                                                      "so: %s" % record["checks"]["problems"])
+        self.assertTrue(any("cooldown" in one for one in record["checks"]["problems"]), record["checks"]["problems"])
+        loop.clock.advance(90000.0)
+        self.assertEqual(make_loop(root, cycle=Cycle(["promote"]), clock=loop.clock).run_once()["action"], "promote",
+                         "and once the gap has passed the loop is awake again on its own")
+
+    def test_a_server_answering_somebody_else_waits(self):
+        root = _tmp("loop-busy")
+        cycle = Cycle(["promote"])
+        loop = make_loop(root, probe=Probe(in_flight=1), cycle=cycle)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "skipped")
+        self.assertTrue(any("in_flight" in one for one in record["checks"]["problems"]), record["checks"]["problems"])
+
+    def test_a_server_with_no_request_counter_is_settled_by_reading_the_doors_twice(self):
+        root = _tmp("loop-settle")
+        probe = Probe(in_flight=None)
+        loop = make_loop(root, probe=probe, cycle=Cycle(["promote"]))
+        record = loop.run_once()
+        self.assertEqual(record["action"], "promote")
+        self.assertIn("settled twice", record["checks"]["settled"], record["checks"]["settled"])
+        self.assertTrue(loop.slept, "the settle pass has to wait --idle-settle-s and not pretend")
+
+
+class Adopt(unittest.TestCase):
+    """④ / ⑤ what a better cycle keeps, and what a worse one gives back."""
+
+    def test_a_better_cycle_is_adopted_and_becomes_the_way_back(self):
+        root = _tmp("loop-promote")
+        cycle = Cycle(["promote", "promote"])
+        loop = make_loop(root, cycle=cycle)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "promote")
+        self.assertEqual(loop.state["active_generation"], 1)
+        ledger = loop.state["active_ledger"]
+        self.assertTrue(ledger and os.path.exists(ledger), "an adopted ledger has to be a file: %r" % ledger)
+        self.assertEqual(os.path.dirname(ledger), os.path.join(loop.live_dir, "adopted", "gen_0001"))
+        self.assertEqual(loop.state["streak_no_promote"], 0)
+        self.assertEqual(loop.state["promotes"], 1)
+        self.assertTrue(any(one["action"] == "promote" for one in loop.state["history"]), loop.state["history"])
+        self.assertEqual(record["cooldown"]["cooldown_s"], 600.0,
+                         "a promote is still a cycle: the next gap is the normal one, not the next second")
+        second_try = loop.run_once()
+        self.assertEqual(second_try["action"], "skipped",
+                         "the loop will not spend two gaps in a row on the same adopted answer")
+        self.assertEqual(cycle.calls, 1, "a skipped check never starts a cycle")
+        loop.clock.advance(90000.0)
+        loop.run_once()
+        second = cycle.argvs[1]
+        self.assertIn("--rollback-ledger", second,
+                      "the next cycle goes back to what was adopted, not to the mother")
+        self.assertEqual(second[second.index("--rollback-ledger") + 1], ledger)
+        self.assertEqual(second[second.index("--promote-dir") + 1],
+                         os.path.join(loop.live_dir, "adopted", "gen_0002"),
+                         "and its own adopt goes to a generation that does not exist yet")
+
+    def test_a_worse_cycle_rejects_and_backs_off_exponentially(self):
+        root = _tmp("loop-reject")
+        loop = make_loop(root, cycle=Cycle(["rollback"]), base_cooldown_s=100.0)
+        first = loop.run_once()
+        loop.clock.advance(1000.0)
+        self.assertEqual(first["action"], "rollback")
+        self.assertEqual(loop.state["streak_no_promote"], 1)
+        self.assertEqual(loop.state["streak_errors"], 0, "a measured regression is a result, not a broken pipeline")
+        self.assertEqual(first["cooldown"]["cooldown_s"], 100.0, first["cooldown"])
+        second = loop.run_once()
+        self.assertEqual(second["cooldown"]["cooldown_s"], 200.0, "the gap doubles: %s" % second["cooldown"])
+        loop.clock.advance(1000.0)
+        third = loop.run_once()
+        self.assertEqual(third["cooldown"]["cooldown_s"], 400.0)
+        self.assertEqual(loop.state["active_ledger"], "", "nothing was adopted, so the mother is still what runs")
+
+    def test_a_rejected_generation_leaves_no_directory_behind_to_be_mistaken_for_an_option(self):
+        root = _tmp("loop-discard")
+        loop = make_loop(root, cycle=Cycle(["rollback"]))
+        loop.run_once()
+        stale = os.path.join(loop.live_dir, "adopted", "gen_0001")
+        self.assertFalse(os.path.isdir(stale), "a rejected gen_0001 reads like a rollback target and is not one")
+
+    def test_the_first_cycle_is_asked_without_a_rollback_ledger(self):
+        """Nothing adopted yet means the boot's own empty ledger, which is the mother: 8b-3's behaviour."""
+        root = _tmp("loop-first")
+        cycle = Cycle(["rollback"])
+        loop = make_loop(root, cycle=cycle)
+        loop.run_once()
+        self.assertNotIn("--rollback-ledger", cycle.argvs[0])
+        self.assertIn("--keep-on-pass", cycle.argvs[0], "the loop always asks for the door to be open")
+
+    def test_an_adopted_generation_survives_the_prune_and_the_oldest_does_not(self):
+        root = _tmp("loop-prune")
+        loop = make_loop(root, cycle=Cycle(["promote"]), keep_generations=2)
+        run_cycles(loop, 4)
+        adopted = sorted(one for one in os.listdir(os.path.join(loop.live_dir, "adopted")) if one.startswith("gen_"))
+        self.assertEqual(loop.state["active_generation"], 4)
+        self.assertEqual(adopted, ["gen_0002", "gen_0003", "gen_0004"],
+                         "keep 2 behind the active one, and never delete the one the engine is standing on")
+        self.assertTrue(os.path.exists(os.path.join(loop.live_dir, "adopted", "gen_0004", ll.LEDGER_NAME)))
+
+
+class RealAdoptCycle:
+    """A cycle that adopts the way `l8b2_online_idle` really adopts: real banks, the real copy, the real ledger.
+
+    `Cycle` above writes an adopted ledger by hand, which is enough to check the loop's bookkeeping and not enough to
+    check the copy at all -- and the live run of 2026-12-30 failed *inside* the copy (`NameError: name 'io' is not
+    defined`, logs/tmp/s8b16_loop_r2/loop_once.json), which is precisely the step a hand-written ledger cannot see.
+    This fake runs `oi.promote_place` and `oi.promote_cycle` themselves, so the generation the loop adopts is the one
+    the tool would have written, with the same `${L8B2_OUT}` / `${ZB128_L8_OUT}` shape the engine has to resolve."""
+
+    LEAF = "l8b2-24-370-0000.bank128"
+    BASE_LEAF = "l8b2-24-370-id.bank128"
+
+    def __init__(self, outcomes=("promote",)):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+        self.promotions = []
+
+    def __call__(self, argv, json_out):
+        self.calls += 1
+        wanted = self.outcomes[min(self.calls - 1, len(self.outcomes) - 1)]
+        out_dir = argv[argv.index("--out-dir") + 1]
+        for folder, name in ((out_dir, self.LEAF), (out_dir, self.LEAF + ".idx"),
+                             (os.path.join(out_dir, "base"), self.BASE_LEAF),
+                             (os.path.join(out_dir, "base"), self.BASE_LEAF + ".idx")):
+            os.makedirs(folder, exist_ok=True)
+            with io.open(os.path.join(folder, name), "wb") as fh:
+                fh.write(("%s|" % name).encode("utf-8") * 64)
+        temp = os.path.join(out_dir, "fold_source_online.txt")
+        with io.open(temp, "w", encoding="utf-8") as fh:
+            fh.write("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/%s "
+                     "base=${ZB128_L8_OUT}/%s digest=0123456789abcdef\n" % (self.LEAF, self.BASE_LEAF))
+        promoted = {"problems": ["not asked"], "ledger": "", "dir": ""}
+        if wanted == "promote":
+            place = oi.promote_place(out_dir, argv[argv.index("--promote-dir") + 1])
+            promoted = oi.promote_cycle(out_dir, place, temp)
+        self.promotions.append(promoted)
+        ledger = str(promoted.get("ledger") or "") if not promoted["problems"] else ""
+        ok = wanted == "promote" and not promoted["problems"]
+        doc = {"ok": ok, "problems": list(promoted["problems"]), "aborted": "", "took_s": 12.3,
+               "seats": ["24:370"], "rank": 1,
+               "shift": {"experience": {"before_pass_at_1": 0.5, "after_pass_at_1": 0.6 if ok else 0.5,
+                                        "delta": (0.1 if ok else 0.0), "regressed": False},
+                         "held_out": {"before_pass_at_1": 0.5, "after_pass_at_1": 0.5, "delta": 0.0,
+                                      "regressed": False, "broke_ids": []}},
+               "fired": {"delta": 536, "dec_delta": 15670},
+               "decision": {"action": "promote" if ok else "rollback",
+                            "reason": "promoted through the real copy" if ok else "the adopt did not write",
+                            "promoted_ledger": ledger, "promoted": promoted, "problems": list(promoted["problems"])}}
+        with io.open(json_out, "w", encoding="utf-8") as fh:
+            json.dump([doc], fh, ensure_ascii=False)
+        return {"rc": 0 if ok else 1, "doc": doc}
+
+
+class AdoptionOnTheRealDrive(unittest.TestCase):
+    """④ what the loop adopts has to be readable by the engine -- through the copy the cycle tool itself makes."""
+
+    def test_an_adopted_generation_resolves_against_the_loop_own_live_dir(self):
+        root = _tmp("adopt-real")
+        loop = make_loop(root, cycle=RealAdoptCycle(["promote"]))
+        record = loop.run_once()
+        self.assertEqual(record["action"], "promote", record.get("cycle"))
+        self.assertEqual(self._promoted(loop).get("problems"), [],
+                         "the real copy itself failed, so nothing below this line is proven")
+        ledger = loop.state["active_ledger"]
+        self.assertEqual(ledger, ll.generation_ledger(loop.adopt_root, 1),
+                         "the loop points at a ledger it did not itself name")
+        self.assertTrue(os.path.exists(ledger))
+
+        row = self._row(ledger)
+        self.assertEqual(row["bank"], "${L8B2_OUT}/adopted/gen_0001/%s" % RealAdoptCycle.LEAF)
+        self.assertEqual(row["base"], "${ZB128_L8_OUT}/adopted/gen_0001/%s" % RealAdoptCycle.BASE_LEAF)
+        for key in ("bank", "base"):
+            copied = oi.resolve_ledger_ref(row[key], loop.live_dir)
+            self.assertTrue(copied and os.path.exists(copied),
+                            "%s=%s is not a file this loop's server could open" % (key, row[key]))
+            self.assertTrue(os.path.exists(copied + ".idx"), "%s went out without its index" % key)
+
+        # the next cycle works in the same directory and sweeps the same names: the adopt has to outlive that
+        swept = oi.sweep(loop.live_dir, os.path.join(loop.live_dir, "tap"))
+        self.assertIn(RealAdoptCycle.LEAF, swept["removed"],
+                      "the sweep did not reach the temporary bank, so it proved nothing about the adopt")
+        for key in ("bank", "base"):
+            self.assertTrue(os.path.exists(oi.resolve_ledger_ref(row[key], loop.live_dir)),
+                            "%s went out with the temporary files: the loaded difference is a missing file now" % key)
+
+        # and the way back the next cycle is handed is that same generation, not the mother
+        asked = loop.cycle_argv(ll.next_generation(loop.adopt_root))
+        self.assertEqual(asked[asked.index("--rollback-ledger") + 1], ledger)
+
+    @staticmethod
+    def _promoted(loop):
+        return (loop.cycle.promotions or [{}])[-1]
+
+    @staticmethod
+    def _row(path):
+        with io.open(path, encoding="utf-8") as fh:
+            rows = [one.strip() for one in fh.read().splitlines() if one.strip() and not one.startswith("#")]
+        assert len(rows) == 1, "one cycle adopts one row, and %r said otherwise" % rows
+        return dict(one.split("=", 1) for one in rows[0].split())
+
+    def test_a_cycle_that_died_hands_the_engine_back_to_the_mother(self):
+        """The live run left gen 1 -- the temporary ledger -- inside 8002.  A dead cycle owes the way back."""
+        root = _tmp("land-mother")
+        probe = Probe()
+        loop = make_loop(root, probe=probe, cycle=Cycle(["boom"]))
+        record = loop.run_once()
+        self.assertEqual(record["action"], "error", record)
+        self.assertIn("landed", record, "a cycle that raised handed nothing back: %s" % record)
+        self.assertEqual(record["landed"]["asked_for"], "(the boot's own fold source: the mother)")
+        self.assertEqual(record["landed"]["problems"], [])
+        self.assertEqual(probe.reloads[-1], "",
+                         "the loop's last word to the server was the broken difference, not the mother")
+
+    def test_a_cycle_that_died_after_a_promote_falls_back_to_the_adopted_generation(self):
+        root = _tmp("land-adopted")
+        probe = Probe()
+        loop = make_loop(root, probe=probe, cycle=Cycle(["promote", "boom"]))
+        first = loop.run_once()
+        self.assertEqual(first["action"], "promote", first)
+        adopted = loop.state["active_ledger"]
+        loop.clock.advance(90000.0)
+        second = loop.run_once()
+        self.assertEqual(second["action"], "error", second)
+        self.assertEqual(second["landed"]["asked_for"], adopted,
+                         "a broken cycle dropped the difference that had already been certified")
+        self.assertEqual(probe.reloads[-1], adopted)
+        self.assertEqual(loop.state["active_ledger"], adopted, "a dead cycle does not de-adopt a certified one")
+
+
+class Restraint(unittest.TestCase):
+    """⑥ / ⑦ a broken pipeline stops itself, and two loops do not share a state directory."""
+
+    def test_three_broken_cycles_trip_the_breaker_and_the_loop_stops_by_itself(self):
+        root = _tmp("loop-break")
+        loop = make_loop(root, cycle=Cycle(["boom"]))
+        run_cycles(loop, 2)
+        self.assertFalse(str(loop.state.get("halted") or ""), "two is not three yet")
+        loop.run_once()
+        self.assertTrue(str(loop.state.get("halted") or ""), "the breaker has to name what it tripped on")
+        self.assertEqual(loop.state["streak_errors"], 3)
+        rc, doc = run_cli(*(args_of(root) + ["--once"]))
+        self.assertEqual(rc, 3, "a halted loop does not answer 0: nobody asked it to keep failing quietly")
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc.get("halted"), loop.state["halted"])
+
+    def test_a_promote_clears_the_breaker(self):
+        root = _tmp("loop-clear")
+        loop = make_loop(root, cycle=Cycle(["boom", "boom", "promote"]))
+        run_cycles(loop, 3)
+        self.assertEqual(loop.state["streak_errors"], 0)
+        self.assertEqual(str(loop.state.get("halted") or ""), "")
+
+    def test_a_second_loop_refuses_the_same_state_directory(self):
+        root = _tmp("loop-lock")
+        state_dir = os.path.join(root, "state")
+        first = ll.LoopLock(state_dir)
+        self.assertTrue(first.acquire()["ok"], first.acquire())
+        second = ll.LoopLock(state_dir)
+        refused = second.acquire()
+        self.assertFalse(refused["ok"], "two loops would hot-swap over each other's shoulders")
+        self.assertIn(ll.LOCK_NAME, refused["why"])
+        first.release()
+        self.assertTrue(ll.LoopLock(state_dir).acquire()["ok"], "the lock has to be handed back, not left behind")
+
+    def test_state_is_rewritten_atomically_and_survives_a_restart(self):
+        root = _tmp("loop-state")
+        loop = make_loop(root, cycle=Cycle(["promote"]))
+        loop.run_once()
+        state_dir = loop.state_dir
+        self.assertFalse([one for one in os.listdir(state_dir) if one.endswith(".tmp%d" % os.getpid())],
+                         "a temp file left next to state.json means the replace never happened")
+        again = make_loop(root, cycle=Cycle(["rollback"]))
+        self.assertEqual(again.state["active_generation"], 1, "a loop that restarts must remember what is loaded")
+        self.assertEqual(again.state["active_ledger"], loop.state["active_ledger"])
+
+    def test_rollback_to_a_generation_and_back_to_the_mother(self):
+        root = _tmp("loop-back")
+        door = Probe()
+        loop = make_loop(root, probe=door, cycle=Cycle(["promote", "promote"]))
+        run_cycles(loop, 2)
+        ledger_two = os.path.join(loop.live_dir, "adopted", "gen_0002", ll.LEDGER_NAME)
+        back = loop.rollback_to("gen_0002")
+        self.assertTrue(back["ok"], back["problems"])
+        self.assertEqual(loop.state["active_ledger"], ledger_two)
+        self.assertEqual(loop.state["active_generation"], 2)
+        self.assertEqual(door.reloads[-1], ledger_two)
+        empty = loop.rollback_to("empty")
+        self.assertTrue(empty["ok"], empty["problems"])
+        self.assertEqual(loop.state["active_ledger"], "", "the mother is an empty ledger, not a missing one")
+        self.assertEqual(loop.state["active_generation"], 0)
+        self.assertEqual(door.reloads[-1], "")
+        missing = loop.rollback_to("gen_0009")
+        self.assertFalse(missing["ok"], "a generation that was never adopted is not a way back")
+        self.assertTrue(any("gen_0009" in one for one in missing["problems"]), missing["problems"])
+
+    def test_status_answers_what_is_loaded_without_touching_the_server(self):
+        root = _tmp("loop-status")
+        loop = make_loop(root, cycle=Cycle(["promote"]))
+        loop.run_once()
+        probe = Probe()
+        again = make_loop(root, probe=probe, cycle=Cycle(["promote"]))
+        doc = again.status()
+        self.assertEqual(doc["active_generation"], 1)
+        self.assertEqual(doc["adopted"], ["gen_0001"])
+        self.assertEqual(probe.calls, [], "a status read is a read of the drive, not a poll of the engine")
+
+    def test_a_dry_run_never_reaches_for_the_server_the_card_or_the_cycle(self):
+        root = _tmp("loop-dry")
+
+        def no_way(*_a, **_k):
+            raise AssertionError("a dry run asked the machine something")
+
+        real = (pilot.http_json, pilot.health, b2.free_vram_mib, b2.cut_rules_or_none)
+        try:
+            pilot.http_json = no_way
+            pilot.health = no_way
+            b2.free_vram_mib = no_way
+            rc, doc = run_cli(*(args_of(root, seat=SIX, rank=1) + ["--dry-run"]))
+        finally:
+            pilot.http_json, pilot.health, b2.free_vram_mib, b2.cut_rules_or_none = real
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertTrue(doc["ok"], doc.get("problems"))
+        self.assertEqual(doc["network_calls"], 0)
+        self.assertEqual(doc["fold_mib"], 256)
+        self.assertEqual(doc["next_generation"], "gen_0001")
+        self.assertIn("--seat", doc["next_cycle_argv"])
+        self.assertIn("the cut-rule check is the solver's", " ".join(doc.get("notes") or []),
+                      "a mother that cannot be read is a note, not a refusal")
+
+
+class CycleHandoff(unittest.TestCase):
+    """The argv the loop hands 8b-5 has to be the argv 8b-5 accepts."""
+
+    def test_the_cycle_gets_the_guards_the_sets_and_the_two_doors(self):
+        root = _tmp("loop-argv")
+        loop = make_loop(root, seat=SIX, rank=1)
+        argv = loop.cycle_argv(3)
+        for flag in ("--coding-set", "--eval-set", "--confirm-set", "--mother-gguf", "--rows", "--tap-cap",
+                     "--json-out", "--keep-on-pass", "--min-gain", "--promote-dir"):
+            self.assertIn(flag, argv, "%s never reached the cycle" % flag)
+        self.assertEqual(argv[argv.index("--seat") + 1], SIX)
+        self.assertEqual(argv[argv.index("--promote-dir") + 1],
+                         os.path.join(loop.live_dir, "adopted", "gen_0003"))
+        self.assertTrue(argv[argv.index("--json-out") + 1].endswith("run_gen_0003.json"))
+        self.assertEqual(argv[argv.index("--base-url") + 1], "http://127.0.0.1:8002",
+                         "the loop never points at production by default")
+
+    def test_every_flag_the_cycle_accepts_is_a_flag_the_cycle_parser_knows(self):
+        """A typo in the loop's argv would otherwise surface on a live engine, three minutes and one boot later.
+
+        `l8b2_online_idle.build_parser()` is the same parser its `main()` parses with, so this is the real contract
+        and not a copy of the flag list."""
+        root = _tmp("loop-parse")
+        loop = make_loop(root, seat=SIX)
+        argv = loop.cycle_argv(1)
+        made = oi.build_parser().parse_args(argv)
+        self.assertEqual(made.seat, SIX)
+        self.assertTrue(made.keep_on_pass, "the loop asks for the adopt door every single cycle")
+        self.assertTrue(made.eval_set)
+        self.assertEqual(made.json_out, argv[argv.index("--json-out") + 1])
+        self.assertNotIn("", [str(one) for one in argv], "an empty argv entry is a flag nobody can read")
+
+
+if __name__ == "__main__":
+    unittest.main()

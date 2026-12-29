@@ -15,6 +15,7 @@
 #include "delta_apply.hpp"   // FNX_PF_DELTA_FOLD: the band a difference is added onto, and the launch that adds it
 #include "delta_fold.hpp"   // ... with the ledger of which rows are differences, and where each one's channels are
 #include "delta_decode.hpp"   // ... and how wide one difference row is, which is what travels in place of the row itself
+#include "l8_tap.hpp"   // FNX_TAP_SPEC: the seats whose activations a desk run wants, and the tier step that answers them
 #include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
 #include "l4_bank.hpp"   // FNX_L4_PF_BANK: a streamed slot's row can come out of a cut bank instead of the platter
 #include "../../tpopt/tp_opt.hpp"
@@ -164,6 +165,29 @@ struct S {
     std::vector<int> fold_ln;                   // [layer]: how many rows of this layer fold, 0 skips both launches
     std::vector<DeltaBand> fold_band;           // [layer * NCARD + card][2]: the channel map, built once a plan
     std::vector<unsigned char> fold_band_ok;
+    // Step 8b-3: did a difference actually go onto an answer? Every figure above this line answers "what did the plan
+    // decide", and the plan's own line (the `fnx: l2pf: fold:` one, printed under FNX_PF_TIMING only) is per pass and
+    // gone by the time anyone reads a status page. What an operator asks on a live server is one step later: the
+    // ledger was registered, so is the difference riding on the answers *now*? `fold_fired` counts the low-rank
+    // additions that really went out - layer, card and band each being one launch, which is what the kernel saw - and
+    // `fold_fired_rows` the rows those launches covered. Both are host-side counters beside a launch, never a kernel,
+    // so Gate B's device image does not move by one symbol.
+    unsigned long long fold_fired = 0, fold_fired_rows = 0;
+    // Step 8b-5: the same two figures for the *decode* half. A decode round is a different caller, on the tier's own
+    // decode stream, answering one window at a time -- and an operator has to be able to tell "the prompt pass
+    // folded" from "the tokens being written right now fold". Kept apart for that reason, and host-side beside a
+    // launch exactly as the pair above is, so again no symbol of Gate B's device image moves.
+    unsigned long long dec_fired = 0, dec_fired_rows = 0;
+    // Step 8b-3b, the desk run of 2026-12-29: `fired` stayed 0 and nothing on a serving process said why.  The plan
+    // line that would have (`fnx: l2pf: fold: N of M streamed rows ...`) only prints under FNX_PF_TIMING, and a
+    // serving process does not set it -- so the two questions a status page has to answer moved here.
+    // `fold_arena_seats` is how many rows the last plan wired a difference onto were seats the arena is holding: 0
+    // unless FNX_PF_DELTA_FOLD_SEAT is on, and the figure that says whether a difference is riding on a prompt too
+    // short to stream a single row.  `fold_no_mirror` is that plan's count of streamed rows refused because no
+    // page-locked copy of their base existed to be checked (delta_fold.hpp's Why::NoMirror).
+    int fold_arena_seats = 0, fold_no_mirror = 0;
+    std::vector<char> fold_scratch;   // one seat's row, read off the arena to check a resident base once
+    int fold_reload_gen = 0;    // reload boundaries this process has taken: 0 means its ledger is the boot's own
     // fold_delta / fold_whole / fold_marked / fold_basis_up / fold_base_bytes / fold_why are the FoldPass local a
     // plan carries (pf_pass_stats.hpp). What stays here is what really outlives the pass that made it: the bases
     // in the tier's own store, the vectors loaded once, and the row tables the next pass reads back.
@@ -1122,6 +1146,84 @@ void fold_readback(S& s, FoldPass& fp) {
 // Who folds this pass, and where each base lives. `stride[l]` is the bytes one expert's row costs in a slot, the
 // same figure the slot sizing above and the swap accounting below use, so a row that stops folding costs exactly
 // what it cost before and the slot layout of a pass cannot drift.
+// A resident seat's base, checked once -- Step 8b-3b.
+//
+// A row the arena holds has no page-locked mirror to walk: a promoted seat gives its RAM pair back (l2_offload.cu
+// hands it over and takes it away again, which is why `l2: dyn` counts "resident" and "outside with a RAM copy"
+// apart), and the desk run read exactly that beside its hot seat -- "1 with no copy at this boundary"
+// (logs/tmp/s8b3_online/strata-tp.log:602).  The bytes themselves are there, though: the ep table this pass uploads
+// points the seat's two GEMMs at `l2::ctx().arena + at[row]` (l2_pf.cu:1886), which is the row the model was loaded
+// with.  So the check runs against that -- one read of the row off the device, the same bytes through the same
+// wide_crc the mirror road feeds -- and a seat whose copy is not the base the bank was learned on is refused with
+// Digest rather than folded.
+//
+// Once per seat per registration: fold_plan() only re-asks while fold_at[row] still says "not yet", and
+// fold_reload_boundary() puts it back to "not yet", so a swapped ledger is checked against the arena again.  Nothing
+// is copied into the tier's store, because a resident base is already where the GEMM reads it: the store cap and the
+// byte count keep telling the truth, and fold_res stays 0 -- with no base in the store there is nothing for a slot
+// piece to stand aside for.
+bool arena_base_holds(S& s, const Model& m, const fnx::nat::WideGeo& g, size_t i,
+                      const fnx::deltafold::Entry& en, FoldPass& fp) {
+    const int l = (int) (i / NEXP);
+    const l2::Ctx& lc = l2::ctx();
+    if (i >= lc.at.size() || lc.at[i] < 0) {   // it left the arena between the table and here
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::NoMirror);
+        return false;
+    }
+    const char* gu[NCARD];
+    const char* dn[NCARD];
+    size_t at[NCARD] = {}, need[NCARD] = {}, all = 0, gu_len = 0, dn_len = 0;
+    for (int t = 0; t < NCARD; ++t) {
+        const CardW& cw = m.cards[(size_t) t];
+        const int p = cw.ec.pool_of[l];
+        if (p < 0 || p >= EC_POOLS) {
+            ++fp.fold_whole;
+            fold_tally(fp, fnx::deltafold::Why::Width);
+            return false;
+        }
+        const size_t gs = cw.ec.dn_off[p];
+        need[(size_t) t] = gs + (cw.ec.slot_bytes[p] - gs);
+        at[(size_t) t] = all;   // each card's slice sits inside the wide row, in card order (:1872-1886)
+        gu_len = gs;
+        dn_len = need[(size_t) t] - gs;
+        all += need[(size_t) t];
+    }
+    if (!all || !gu_len) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::Width);
+        return false;
+    }
+    if (s.fold_scratch.size() < all) s.fold_scratch.resize(all);
+    if (cudaMemcpy(s.fold_scratch.data(), lc.arena + lc.at[i], all, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::NoMirror);
+        return false;
+    }
+    for (int t = 0; t < NCARD; ++t) {
+        gu[t] = s.fold_scratch.data() + at[(size_t) t];
+        dn[t] = gu[t] + gu_len;
+    }
+    unsigned long long got = 0;
+    std::string cerr;
+    if (!fnx::deltafold::wide_crc(g, gu, dn, gu_len, dn_len, got, cerr)) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::NoMirror);
+        return false;
+    }
+    if (got != en.base_crc) {
+        ++fp.fold_whole;
+        fold_tally(fp, fnx::deltafold::Why::Digest);   // the arena is holding other bytes: add nothing onto them
+        return false;
+    }
+    return true;
+}
+
+// fold_at() for a seat whose base is the arena's own row: not a place in the tier's store, but the answer to "this
+// seat's bytes were checked and are the base".  Any negative number says that; -2 keeps it apart from "not yet", so
+// the read happens once per registration and every pass after it costs nothing.
+constexpr long long kArenaBase = -2;
+
 void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) {
     const size_t nrow = (size_t) NL * NEXP;
     // What folded on the pass before this one, remembered before the table is wiped. A row that folded and no
@@ -1151,6 +1253,9 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
     const unsigned long long gen = ++evac::swap_gen();
 
     (void) stride;   // the bytes a whole row would cost are already counted by the pass; folding changes who moves them
+    // Step 8b-3b: the seat door (FNX_PF_DELTA_FOLD_SEAT) and this plan's count of resident seats it let through.
+    const bool seats_free = fnx::deltafold::seat_free();
+    int seat_folds = 0;
     for (int l = 0; l < NL; ++l) {
         if (!s.ltake[l]) continue;
         bool geo_ok = true;
@@ -1163,7 +1268,9 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
         if (geo_ok && !fold_geo(m, l, g, gerr)) geo_ok = false;
         for (int e = 0; e < NEXP; ++e) {
             const size_t i = (size_t) l * NEXP + (size_t) e;
-            if (!s.take[i] || s.off[i] < 0) continue;   // not streamed: nothing here could add anything
+            const bool resident = s.off[i] < 0;   // the tier is standing on this row's own bytes, not on a slot
+            if (!fnx::deltafold::row_is_candidate(seats_free, s.take[i] != 0, s.off[i]))
+                continue;   // the tier is not running it this pass: nothing here could add anything
             if (!geo_ok) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::Width); continue; }
             fnx::deltafold::Entry en;
             if (!fnx::deltafold::get_row((int) i, en)) { ++fp.fold_whole; fold_tally(fp, fnx::deltafold::Why::NoEntry); continue; }
@@ -1324,7 +1431,11 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
 
             // The base itself. Each card holds its own slice of it, so each card gets its own copy; and the copies
             // are checked against the digest the bank wrote, once per row, before any of them is trusted.
-            if (s.fold_at[i * (size_t) NCARD] < 0) {
+            if (resident && s.fold_at[i * (size_t) NCARD] < 0) {
+                // The arena *is* the base.  Read the row once, fold it to the digest the bank wrote, stand on it.
+                if (!arena_base_holds(s, m, g, i, en, fp)) continue;
+                for (int t = 0; t < NCARD; ++t) s.fold_at[i * (size_t) NCARD + (size_t) t] = kArenaBase;
+            } else if (!resident && s.fold_at[i * (size_t) NCARD] < 0) {
                 // The host bytes a whole copy of this row would have travelled out of, and their lengths: the same
                 // pair the pieces below are built from, so the bytes this check walks are the bytes that would have
                 // been copied, and not some third copy of them that happens to agree.
@@ -1390,7 +1501,7 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
             // run/20261222-094759/s3bon:157-158 recorded as 7 rows folded against 3 counted as differences. The
             // generation moves with the pass (`gen`, above), so a note written on pass two is not refused as stale
             // by the same row's note from pass one.
-            if (lg.rows() == NL * NEXP && s.fold_hgen[i] != gen) {
+            if (!resident && lg.rows() == NL * NEXP && s.fold_hgen[i] != gen) {
                 evac::BaseKey bk;
                 std::memcpy(bk.digest, en.digest, sizeof(bk.digest));
                 bk.row_id = en.base_row;
@@ -1414,8 +1525,15 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
                 s.fold_hgen[i] = gen;
             }
 
-            s.fold_res[i] = 1;
-            ++fp.fold_delta;
+            if (resident) {
+                // The row's bytes never travelled and never will, so the swap ledger keeps the line it had and only
+                // the seat count moves.  fold_res stays 0 on purpose: it is what tells a slot piece to stand aside
+                // for a base sitting in the tier's store (:1913), and this row has no such base and no such piece.
+                ++seat_folds;
+            } else {
+                s.fold_res[i] = 1;
+                ++fp.fold_delta;
+            }
             if (en.kind == 2) {
                 // ... and the plane half, the third of three. The same rule as the other two: the launch is guarded
                 // by this layer's own count, so a layer with no plane row never asks k_delta_apply_plane to run.
@@ -1461,6 +1579,13 @@ void fold_plan(S& s, Model& m, const std::vector<size_t>& stride, FoldPass& fp) 
     if (cudaMemcpy(s.fold_plane_tabs, s.fold_plane_tabs_host.data(), nrow * sizeof(DeltaPlaneTab),
                    cudaMemcpyHostToDevice) != cudaSuccess)
         std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);   // ... and for the plane half (3b')
+    // ... and the two figures the plan is the only place that knows.  `seat_folds` only counts when a per-layer count
+    // survived the upload above, because a table that would not write left nothing riding on anything.
+    bool riding = false;
+    for (int l = 0; l < NL; ++l)
+        if (s.fold_ln[(size_t) l]) { riding = true; break; }
+    s.fold_arena_seats = riding ? seat_folds : 0;
+    s.fold_no_mirror = fp.fold_why[(int) fnx::deltafold::Why::NoMirror];
 }
 
 // One band's addition, with the two buffers a step owns filled in. The channel map was agreed at plan time, so a
@@ -1489,6 +1614,12 @@ bool fold_band_fill(S& s, int l, int t, int which, const void* x, float* out, co
 void fold_apply(S& s, int l, int t, int which, const void* x, float* out, const LayerW& L, int cap, cudaStream_t st) {
     DeltaBand b;
     if (!fold_band_fill(s, l, t, which, x, out, L, b)) return;
+    // Step 8b-3's evidence that a difference is riding on the answers and not only sitting in a ledger: the count is
+    // taken here, where the addition went out, and nowhere a plan could dream it up. Host-side only - one increment
+    // beside a launch on a path the fold already walks - so no kernel, no register and no symbol moves.
+    ++s.fold_fired;
+    const int covered = (l >= 0 && l < NL) ? s.fold_ln[(size_t) l] : 0;
+    if (covered > 0) s.fold_fired_rows += (unsigned long long) covered;
     delta_apply_launch(b, s.fold_tabs + (size_t) l * NEXP, which ? s.jobs_dn : s.jobs_gu, s.njobs, cap,
                        s.fold_bad + (size_t) l * NEXP, (void*) st);
 }
@@ -2024,6 +2155,191 @@ static void for_each_streamed_row_run(const std::vector<Piece>& v, const Fn& fn)
     }
 }
 
+// The spans a bank has promised for layer q, advised once per bank rather than once per row (Step 4f). The blocking
+// walk below and the non-blocking hint FNX_ZB_LOOKAHEAD sends one layer ahead both start here, so the promise is one
+// implementation: an fadvise is already asynchronous, so advising is a request, never a wait.
+static void advise_bank_row_runs(int q, const std::vector<Piece>& v) {
+    // Step 4f: the rows a bank has promised come in as spans, once per bank, before the fan-out. The prewarm used to
+    // advise one row at a time from inside the fan-out, and a row of this model costs 1.26 ms of advise alone
+    // (logs/tmp/s4j_io_bench.txt: 512 rows, 646 ms) -- run/20261223-210851's +4,553 ms of prewarm is that bill. The
+    // same bytes advised as the runs they actually are costs one call per bank file, because a bank packs its rows
+    // back to back: 11 calls for the 512 rows of layer 47 instead of 512.
+    if (fnx::l4bank::pf_on() && fnx::l4bank::layer_has_banks(q))
+        for_each_streamed_row_run(v, [&](long long first, int cnt) {
+            (void) fnx::l4bank::warm_run(q, first, cnt);
+        });
+}
+
+// The runs of consecutive experts a layer's pieces fold into, kept next to the geometries that answer them. One
+// list per geometry, in the order the plan built it, so a run of consecutive experts is consecutive in the file
+// too: a cluster may not straddle two mappings, because the same expert number in the next card's mapping is a
+// different range of bytes. A piece with no geometry names no bytes of the file and is not part of any run.
+struct WarmLists {
+    struct PerGeo {
+        const fnx::expert_fill::RowGeo* geo;
+        std::vector<long long> exps;
+    };
+    std::vector<PerGeo> by;
+    std::vector<fnx::seat::WarmRun> runs;
+};
+
+static void build_warm_runs(int q, const std::vector<Piece>& v, WarmLists& w) {
+    for (const Piece& pc : v) {
+        if (!pc.geo) continue;
+        std::size_t g = 0;
+        for (; g < w.by.size(); ++g)
+            if (w.by[g].geo == pc.geo) break;
+        if (g == w.by.size()) w.by.push_back({pc.geo, std::vector<long long>()});
+        w.by[g].exps.push_back((long long) pc.expert);
+    }
+    for (std::size_t g = 0; g < w.by.size(); ++g)
+        fnx::seat::warm_runs((int) g, w.by[g].exps, [&](long long e) { return !fnx::l4bank::pf_decided_bank(q, e); },
+                             w.runs);
+}
+
+// The read-ahead one layer's file rows get: a bank's promised rows advised as the runs they actually are (Step 4f),
+// then the model's own mapping touched ahead of the copies that will read it. fill_slot() calls this for its own
+// layer. FNX_ZB_LOOKAHEAD asks the layer after that as a hint instead -- hint_streamed_rows() below -- because
+// run/20261227-124508 measured the same walk run one layer early, paid inside a fill, at +27.6 s of prompt path.
+//
+// With FNX_ZB_CLUSTER_MIN_ROWS off this is the walk it always was: piece by piece, one narrow span per row, one item
+// per row for the fan-out to spread. With it on, the rows are grouped by the geometry that answers them -- a cluster
+// may not straddle two mappings, because the same expert number in the next card's mapping is a different range of
+// bytes -- and ONLY a part that cluster_hull_fits() accepts is read as one wide span. Every other row stays in the
+// piece-by-piece walk in the piece order, because that ordering is what keeps a thread's request stream contiguous
+// (run/20261227-211500 and logs/tmp/s8a_walk_bench.txt put the numbers on that inside the walk below). A part the
+// geometry refuses is walked row by row and asked for NOTHING wider: the hull it would read ahead names a quarter
+// more bytes than the walk walks, and shares one drive with it. The pages are the same pages either way, the
+// decisions are the same decisions in the same order, and nothing is written.
+static void warm_streamed_rows(int q, const std::vector<Piece>& v) {
+    advise_bank_row_runs(q, v);
+    const int cluster_min = fnx::seat::zb_cluster_min_rows();
+    // The parts of this layer's rows that a geometry will read as ONE wide span, with the mapping that answers them
+    // attached. Empty with the knob off, and empty on any model whose hulls cluster_hull_fits() turns down -- which
+    // is every layer of the shipping mother at a part of total/threads rows -- 128 rows of one mapping: the hull is
+    // 1.4020 times the bytes such a part walks at layer 0, 1.3602 at layer 2, 1.3602 - 1.5997 across the 48 layers
+    // (logs/tmp/s8a_hull_k.json). Empty means the walk below is the walk the knob off walks, ranges and
+    // thread count included.
+    struct WideSpan {
+        const fnx::expert_fill::RowGeo* geo = nullptr;
+        long long first = 0, last = 0;
+    };
+    std::vector<WideSpan> wide;
+    if (cluster_min > 0) {
+        // A cluster may not straddle two mappings -- the same expert number in the next card's mapping is a different
+        // range of bytes -- so the rows are grouped by the geometry that answers them first, and each run cut into
+        // parts so the fan-out has one sequential request per worker again (split_warm_runs(): run/20261227-164227
+        // measured the collapse it repairs at 13,431.0 ms -> 49,126.7 ms, and zb_cluster_fill_test case 7 walks it).
+        WarmLists w;
+        build_warm_runs(q, v, w);
+        std::vector<fnx::seat::WarmRun> parts;
+        fnx::seat::split_warm_runs(w.runs, fnx::seat::cut_threads(), cluster_min, parts);
+        std::vector<int> pick;
+        fnx::seat::wide_warm_parts(parts, cluster_min,
+                                   [&](int owner, long long first, int count) {
+                                       return fnx::expert_fill::cluster_hull_fits(*w.by[(size_t) owner].geo, first,
+                                                                                 first + count);
+                                   },
+                                   pick);
+        for (const int i : pick) {
+            const fnx::seat::WarmRun& r = parts[(size_t) i];
+            wide.push_back(WideSpan{w.by[(size_t) r.owner].geo, r.first, r.first + r.count});
+        }
+        // One wide fetch per dense part, ahead of the rows around them. A refused part asks for nothing wider:
+        // MADV_WILLNEED over such a hull names 1.2847 - 1.3203 times the bytes the row walk names (the 48-layer mean
+        // at k = 3 and k = 4) and shares one drive and one page cache with it, which run/20261227-182945 measured at
+        // +4,806.9 ms of this counter and +5,202.8 ms of the request's wall clock.
+        fnx::seat::fan_out((int) wide.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+            for (int i = a; i < b; ++i)
+                (void) fnx::expert_fill::touch_cluster(*wide[(size_t) i].geo, wide[(size_t) i].first,
+                                                       wide[(size_t) i].last);
+        });
+    }
+    // Every row a wide span above did not name, warmed one piece at a time in the order the plan built the list: the
+    // walk this function had before Step 8a, and with the knob off the only walk it has.
+    //
+    // Why the ordering is the thing here, and not the bytes -- run/20261227-211500. Over the same 48.82 GiB at boot
+    // this counter answered 13,652.1 ms with FNX_ZB_CLUSTER_MIN_ROWS off and 16,793.3 ms with it on, and inside the
+    // served 1,794-token request 8,191.4 ms against 17,742.9 ms: that request's whole +9,059.2 ms of prompt_ms,
+    // while its "slot rows cut and copied" moved 824.6 ms the OTHER way. FNX_ZB_LOOKAHEAD was shut in that arm, and
+    // the fill reads FNX_ZB_CUT_PARALLEL nowhere inside this counter (l2_pf.cu:2342 is its only reading of it), so
+    // the grouping is what cost those seconds -- and it costs them by MOVING THE RANGES, not the pages. fan_out()
+    // splits ITEMS: piece by piece, one thread's successive touches are a row's card slices back to back -- card 0's
+    // half of expert e, then card 1's half of the SAME expert, which ends where expert e+1's first half begins -- so
+    // every matrix gets one contiguous sweep and each fault maps a neighbour page the next touch wants. Grouped by
+    // geometry, a thread owns total/threads consecutive experts of ONE half and jumps src_mat_gu - half bytes
+    // between its spans, and the bytes it skipped belong to another thread's range. Measured on the desk, that
+    // ordering alone: the mother's own row numbers, one file on the same ntfs3 volume, the same eight threads, the
+    // engine's own touch_row() and cluster_hull_fits(), every page handed back before every pass -- 3,977.8 MiB/s
+    // contiguous against 3,312.6 MiB/s grouped (1.20x), with the fault pair 19,262 minor + 71 major becoming 27,027
+    // + 735 because a fault around a strided reference maps fewer pages the walk wants (logs/tmp/s8a_walk_bench.cpp).
+    fnx::seat::fan_out((int) v.size(), fnx::seat::cut_threads(), [&](int a, int b) {
+        for (int i = a; i < b; ++i) {
+            const Piece& pc = v[(size_t) i];
+            // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
+            // mapping, because the pages this brings in are the same RAM the model's own tables live in and nobody
+            // re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's own span
+            // this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows at 185 MiB/s
+            // because the rows it skipped arrived cold and one at a time, and the drive never saw a second request
+            // while the first was still in. Step 4f keeps the skip and moves the read-ahead out of here: the
+            // bank's spans are advised once per bank above, and this fan-out is left to the model's own mapping,
+            // which is the only thing it can warm. The promise counts only once an ask has made it, so a first
+            // pass warms every row exactly as it did before Step 4c.
+            if (!pc.geo) continue;
+            if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
+            // A row the wide fan-out above already read stays out of this walk: same pages, and touching them twice
+            // costs the bandwidth the copies behind are asking for.
+            bool warmed_wide = false;
+            for (const WideSpan& ws : wide)
+                if (pc.geo == ws.geo && (long long) pc.expert >= ws.first && (long long) pc.expert < ws.last) {
+                    warmed_wide = true;
+                    break;
+                }
+            if (warmed_wide) continue;
+            (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
+        }
+    });
+}
+
+// FNX_ZB_LOOKAHEAD's read-ahead, run the way a read-ahead was always meant to run: the same runs
+// warm_streamed_rows() groups, handed to the kernel as hints instead of walked. hint_cluster_if_dense() names a
+// dense range with madvise(MADV_WILLNEED), which starts the fetch and returns without faulting one page, so a cold
+// next layer costs a handful of calls now rather than a walk the copies have to wait behind. Nothing here is split
+// across threads: one wide hint per dense run is already cheaper than the walk it replaces (run/20261227-164227:
+// 3.1 ms / 47 calls for 47.78 GiB named), and a hint never waits, so there is no latency for threads to hide.
+// What it replaced was: run/20261227-124508 warmed these same rows through the blocking path from inside
+// fill_slot() and answered 41,637.4 ms in 47 calls for the 47.78 GiB it named -- 1.15 GiB/s, the speed cold pages
+// arrive at here -- and the wall clock took all of it: "warm: the prompt path" went 27,769.6 ms -> 55,366.0 ms
+// while the phases outside the fills moved by at most 1.5 s.
+//
+// What run/20261227-182945 added: the hint may not keep a refused hull either. Asking for it cost the pass that
+// RECEIVES the pages, not the pass that asks -- the counter reads 3.2 ms because asking is a syscall, while the
+// fetch it started slowed the next layer's own prewarm by +3,610.7 ms (the long pass went 14,353.2 ms with this
+// knob shut and the same walk on, to 17,963.9 ms with it open) and the served prompt by +3,244.7 ms (28,774.2 ms
+// -> 32,018.9 ms). So only a hull inside cluster_hull_fits()'s 5/4 door is asked for; a refused run
+// asks for nothing at all, and the layer's own prewarm walks its rows when it arrives (row-unit hints are not the
+// substitute either: 24,320 streamed rows x 3 spans is 72,960 madvise calls for ONE layer's read-ahead, 3.11 s of
+// syscalls per pass at the measured floor of 0.906 us each -- logs/tmp/s8a_madvise_bench.txt, and that floor was
+// measured with every page already resident, so the fetch would be priced on top of it). A bank's promised rows
+// are still advised above, dense by construction and one call per bank file.
+//
+// A hint promises nothing: pages that did not arrive in time are walked by the layer's own prewarm exactly as
+// before, and pages that did make it are cache hits when the copies ask. Nothing is allocated and no stream is
+// named. On a two-card fp16-sliced mother no next-layer hull is dense, so the knob lands where OFF is and asks
+// the drive for no extra byte; where consecutive experts really do sit end to end (single-card geometries, and
+// the .bank128 clusters this engine packs itself) the dense door opens and the read-ahead pays.
+static void hint_streamed_rows(int q, const std::vector<Piece>& v) {
+    advise_bank_row_runs(q, v);   // already a request, never a wait
+    WarmLists w;
+    build_warm_runs(q, v, w);
+    for (const fnx::seat::WarmRun& r : w.runs) {
+        const fnx::expert_fill::RowGeo& fg = *w.by[(size_t) r.owner].geo;
+        // One wide fetch for a dense hull, and NOTHING for a refused one: the gaps a refused hull names are
+        // exactly the bytes run/20261227-182945 measured at +8,813.5 ms of the receiving layer's prewarm.
+        (void) fnx::expert_fill::hint_cluster_if_dense(fg, r.first, r.first + r.count);
+    }
+}
+
 // One slot fill: layer q's streamed experts into the run of slots it owns, then the events that close them. The
 // ordering is the reason this path is exact at all, so it lives in one place however many fills a pass has queued:
 //   wait ev_layer of every slot it owns (s5 read those slots out) -> copies on sc -> record ev_fill of every slot it
@@ -2114,33 +2430,9 @@ static bool fill_slot(int q) {
     double t_fill = 0.0;
     if (fnx::zero_boot()) {
         const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
-        // Step 4f: the rows a bank has promised come in as spans, once per bank, before the fan-out. The prewarm
-        // used to advise one row at a time from inside the fan-out, and a row of this model costs 1.26 ms of advise
-        // alone (logs/tmp/s4j_io_bench.txt: 512 rows, 646 ms) -- run/20261223-210851's +4,553 ms of prewarm is that
-        // bill. The same bytes advised as the runs they actually are costs one call per bank file, because a bank
-        // packs its rows back to back: 11 calls for the 512 rows of layer 47 instead of 512.
-        if (geo_bytes && fnx::l4bank::pf_on() && fnx::l4bank::layer_has_banks(q))
-            for_each_streamed_row_run(s.pieces[(size_t) q], [&](long long first, int cnt) {
-                (void) fnx::l4bank::warm_run(q, first, cnt);
-            });
-        if (geo_bytes)
-            fnx::seat::fan_out((int) s.pieces[(size_t) q].size(), fnx::seat::cut_threads(), [&](int a, int b) {
-                for (int i = a; i < b; ++i) {
-                    const Piece& pc = s.pieces[(size_t) q][(size_t) i];
-                    // Step 4c: a row a bank has already promised to answer is not worth warming out of the model's
-                    // mapping, because the pages this brings in are the same RAM the model's own tables live in and
-                    // nobody re-reads them. Step 4e keeps the skip and takes the read-ahead anyway -- from the bank's
-                    // own span this time, in this same fan-out: run/20261223-200751 streamed 2,577 MiB of bank rows
-                    // at 185 MiB/s because the rows it skipped arrived cold and one at a time, and the drive never
-                    // saw a second request while the first was still in. Step 4f keeps the skip and moves the
-                    // read-ahead out of here: the bank's spans are advised once per bank above, and this fan-out is
-                    // left to the model's own mapping, which is the only thing it can warm. The promise counts only
-                    // once an ask has made it, so a first pass warms every row exactly as it did before Step 4c.
-                    if (!pc.geo) continue;
-                    if (fnx::l4bank::pf_decided_bank(q, pc.expert)) continue;   // warmed as a span, above
-                    (void) fnx::expert_fill::touch_row(*pc.geo, (long long) pc.expert);
-                }
-            });
+        // The whole read-ahead lives in warm_streamed_rows() now, because FNX_ZB_LOOKAHEAD asks for the same thing one
+        // layer further on and two copies of these rules is one copy that can drift.
+        if (geo_bytes) warm_streamed_rows(q, s.pieces[(size_t) q]);
         fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
         t_fill = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
     }
@@ -2174,6 +2466,12 @@ static bool fill_slot(int q) {
     std::vector<unsigned char> win_banked;
     std::vector<unsigned char> win_grouped;
     std::vector<std::string> win_why;
+    // FNX_ZB_CUT_PARALLEL: whether this window's row is already in the line, still waiting to be cut, or a row the
+    // file could not answer. Off, the vector is never allocated and the copies below read the file exactly where they
+    // always read it; on, the bytes arrive on another thread beforehand and the copy loop only reports.
+    enum CutState { CUT_TODO = 0, CUT_DONE = 1, CUT_FAILED = 2 };
+    const bool cut_par = any_geo && fnx::seat::zb_cut_parallel();
+    std::vector<unsigned char> win_cut;
     bool stop = false;
     int base = 0;
     while (base < np && !stop) {
@@ -2184,6 +2482,7 @@ static bool fill_slot(int q) {
             win_grouped.assign((size_t) n, 0);
             win_why.assign((size_t) n, std::string());
         }
+        if (cut_par) win_cut.assign((size_t) n, (unsigned char) CUT_TODO);
         // ---- the lines, claimed a row at a time. A row is claimed only when every slice of it fits the line in
         // hand -- zb_room()'s own rule, read before the call, so the only claim that may close a line is the first
         // claim of a window: by then every copy that read the closing line has been issued. Whole rows are claimed
@@ -2267,6 +2566,38 @@ static bool fill_slot(int q) {
                     }
                 }
             });
+        // FNX_ZB_BANK_COOL: the bank's pages, handed back as soon as its rows are in the line instead of at the end of
+        // the fill. cool_run() advises only the spans a ledger points at, so a row the model's own file answered costs
+        // no syscall here. It rides on top of FNX_ZB_DRAIN's end-of-fill walk rather than instead of it, on purpose:
+        // Run 22b is measuring whether reading .bank128 pushes the model's own GGUF pages out of the cache at all
+        // (docs/step4_unified_bank_catalog_design.md:1534-1536), and to see that, one variable has to move alone.
+        if (fnx::seat::zb_bank_cool() && par_bank)
+            for_each_streamed_row_run(pv, [&](long long first, int cnt) {
+                (void) fnx::l4bank::cool_run(q, first, cnt);
+            });
+        // FNX_ZB_CUT_PARALLEL: the rows this window is about to copy, cut out of the model's mapping by several threads
+        // at once. The unit is still a ROW -- a row's NCARD slices are one claim, one line in the ledger and one ask of
+        // the bank door -- so the accounting stays a row count and no card's question reaches the door out of order.
+        // A slice the bank already answered is skipped: its bytes are in the line. The claim, the ring's events and the
+        // stream stay on this thread; a body here writes page-locked memory and answers by return value, which is all
+        // fan_out() asks of one. Nothing is enqueued, so the order of the copies below is the order it always was.
+        const int ncut = cut_par ? whole_end / NCARD : 0;
+        if (ncut > 0)
+            fnx::seat::fan_out(ncut, fnx::seat::cut_threads(), [&](int a, int b) {
+                for (int gi = a; gi < b; ++gi) {
+                    const int k0 = gi * NCARD;
+                    for (int t = 0; t < NCARD; ++t) {
+                        const int k = k0 + t;
+                        const Piece& pc = pv[(size_t) (base + k)];
+                        if (!pc.geo) continue;                                // a page-locked original names no bytes
+                        if (par_bank && win_banked[(size_t) k]) continue;     // the bank put this slice in the line
+                        win_cut[(size_t) k] = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert,
+                                                                         win_room[(size_t) k])
+                                                  ? (unsigned char) CUT_DONE
+                                                  : (unsigned char) CUT_FAILED;
+                    }
+                }
+            });
         // and the copies: same pieces, same order, same stream, same events.
         for (int k = 0; k < claimed; ++k) {
             const Piece& pc = pv[(size_t) (base + k)];
@@ -2298,7 +2629,22 @@ static bool fill_slot(int q) {
                     from_bank = fnx::l4bank::fill_pf_row(q, pc.expert, pc.card, room, pc.len, bank_why);
                     if (!from_bank && s.pf_why.empty() && !bank_why.empty()) s.pf_why = bank_why;
                 }
-                if (!from_bank && !fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room)) {
+                // FNX_ZB_CUT_PARALLEL: the pass above may already have answered for this row. DONE says the bytes are
+                // in the line, FAILED says the file has no such row -- either way the sentence below is the sentence
+                // this loop would have printed itself, at the same piece in the same order, because a serial walk
+                // reaches the same row first. Off the state is TODO, so the read is this thread's and the line the
+                // file gave it, exactly as they always were.
+                bool filled = from_bank;
+                if (!filled) {
+                    const int state = cut_par ? (int) win_cut[(size_t) k] : CUT_TODO;
+                    if (state == CUT_DONE)
+                        filled = true;
+                    else if (state == CUT_FAILED)
+                        filled = false;
+                    else
+                        filled = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room);
+                }
+                if (!filled) {
                     std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no readable row in the file\n", q,
                                  pc.expert);
                     s.pass = false;
@@ -2372,6 +2718,27 @@ static bool fill_slot(int q) {
         if (!undelivered && s.timing && s.tm_f1[q]) cudaEventRecord(s.tm_f1[q], s.sc);
         if (!undelivered) s.tm_fill[q] = 1;   // only a fill that really went out is this pass's time
     }
+    // FNX_ZB_LOOKAHEAD: hint the rows the NEXT layer's fill will cut from here -- while the queue is still carrying
+    // this fill's copies to the tier. Fills go out in layer order (layer_in), so q + 1 is the next one that will ask,
+    // and hint_streamed_rows() asks for this layer's own runs one layer early without waiting for a page of them: a
+    // bank's rows advised as spans, the model's mapping WILLNEED-ed over the runs it folded, and rows the bank has
+    // promised skipped. The counter keeps its name for that reason -- this is the next layer's read-ahead whether it
+    // is paid now or promised now, and a reader of "slot rows prewarmed" should not have to know which -- but it now
+    // measures the cost of asking, not the cost of carrying (run/20261227-124508: 41,637.4 ms the carrying way).
+    //
+    // Nothing is allocated and no stream is named, so the fail-closed half is quiet: a pass whose next layer has no
+    // file rows, or whose own fill just went off, reads the pages when it arrives and loses nothing else.
+    if (fnx::seat::zb_lookahead() && !undelivered && q + 1 < NL) {
+        const std::vector<Piece>& nx = s.pieces[(size_t) (q + 1)];
+        unsigned long long nx_bytes = 0;
+        for (const Piece& pc : nx)
+            if (pc.geo) nx_bytes += (unsigned long long) pc.len;
+        if (nx_bytes) {
+            const double t_next = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+            hint_streamed_rows(q + 1, nx);
+            fnx::load_add("l2pf: next layer rows prewarmed from the file", fnx::load_ms() - t_next, (long long) nx_bytes);
+        }
+    }
     return !undelivered;
 }
 
@@ -2411,7 +2778,7 @@ int lookahead() {
 // already built this chunk's jobs with the tier's table and left the tier's experts out of them. Continuing there
 // would leave those rows out of the sum with nothing said about it, so a failed step turns the tier off behind it and
 // throws instead. DevGuard puts the caller's device back whichever way this function leaves.
-void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw) {
+void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw, int tok0) {
     S& s = g();
     if (!s.pass || !s.ltake[l] || C < 1 || C > s.max_rows || k < 0 || k >= STEPS) return;
     auto lost = [&](const char* why) {
@@ -2472,6 +2839,13 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
         lost("a step would not wait for its rows to land on the tier");
     if (s.timing && s.tm_d[k]) cudaEventRecord(s.tm_d[k], s.s5);   // the GEMMs start here; tm_a..tm_b is only the lane
     const int* run = s.run_tier + (size_t) l * NEXP;
+    // Step 8b-2's activation tap (src/l8_tap.hpp): a seat the tier runs has its FFN input and its answer here and
+    // nowhere on a card, so this is the one place a tap can read it. The pair table crosses on the lane that just
+    // copied it, in front of this step's first GEMM, so the one host sync it takes waits only on card 0's
+    // record_rows / record_pairs events (prefill.cu:2382 and :2388) - work the caller handed out before calling here.
+    // Off unless FNX_TAP_SPEC named seats: one relaxed bool, and the call returns. run_card(l) is the cards' table,
+    // which is the one table read the same way by both paths (l2_pf.cu:1838 builds it beside the tier's mirror).
+    fnx::l8tap::tier_open(l, tok0, run_card(l), s.topi[xs], P, lane);
     try {
         // The layer's table and its masked weights, once per step instead of once per card: both come from the run
         // table (one per layer, the same for the two cards) and from card 0's rows (which hold the same numbers on
@@ -2502,6 +2876,9 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
             if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 0, s.xin[xs], s.gu, L, cap, s.s5);
             swiglu_h16(s.gu, s.ffs, P, s.h16, s.s5);
             moe_down_mma(dn_e, L.down_e_stride, s.jobs_dn, s.njobs, cap, s.h16, s.part, s.s5);
+            // the tap's h_post, queued ahead of the fold on the same stream: this card's rows of s.part as the mother's
+            // own GEMM left them, which is what a distiller reconstructs from the mother's weights (src/l8_tap.hpp)
+            fnx::l8tap::tier_card(t, s.xin[xs], s.part, s.s5);
             if (s.fold_on && s.fold_ln[l]) fold_apply(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             if (s.fold_on && s.fold_chan_ln[l]) fold_apply_chan(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
             if (s.fold_on && s.fold_plane_ln[l]) fold_apply_plane(s, l, t, 1, s.h16, s.part, L, cap, s.s5);
@@ -2517,6 +2894,10 @@ void step(int l, int j, int C, int k, const void* xin, const int* topi, const fl
             // the rows lane waits the last of them by name (NCARD - 1), which is the whole slot-free proof it needs
             if (s.ev_done[t][k] && cudaEventRecord(s.ev_done[t][k], s.s5) != cudaSuccess) bad = true;
         }
+        // ... and the rows land here, the step's last act: whatever is still queued in front of this sync is this
+        // step's own work or an ev_cons the engine recorded in an earlier pass (:2745), so the host never waits on a
+        // launch it still owes. A fold or allocation that threw skips it, and the next step starts clean.
+        fnx::l8tap::tier_close(s.s5);
     } catch (const std::exception& e) {
         s.pass = false;
         s.why = e.what();
@@ -2667,6 +3048,159 @@ void end_pass() {
     if (s.in_prefill.load(std::memory_order_seq_cst) > 0)
         s.in_prefill.fetch_sub(1, std::memory_order_seq_cst);
 }
+
+// ------------------------------------------------------------------ the fold, swapped while the process serves
+//
+// Step 8b-3's half of a restart-free ledger. The host side (src/delta_fold.hpp's clear_all and engine.cu's re-note)
+// can forget which rows are differences on its own; what it cannot touch is what lives here, because the tier is what
+// owns the device pointers. Until now the only way to change any of it was to end the process -- which is what made
+// "learn from the last hour, while the answers keep coming" a restart, and a restart a conversation thrown away.
+//
+// So this hands the registry back, and does not free the room:
+//   * the two bump allocators rewind (fold_store_used / fold_basis_used), because the next plan lays the next
+//     ledger's bases and vectors out from the front of the same arenas. A ledger that wants more than the boot sized
+//     is refused per row with a named reason (Why::StoreOverCap / Why::BasisOverCap), not by an allocation nobody asked
+//     for at a boundary that is supposed to be quiet;
+//   * every cached device pointer is dropped (fold_basis_dev / fold_mask_dev). Both are keyed by the *ledger's* own
+//     index (the basis side reads en.basis at :1305, the masked one en.chan), and a re-noted ledger renumbers them:
+//     keeping them is how a difference bank rewritten at the same path would keep folding the vectors it replaced;
+//   * the row bookkeeping goes back to "nobody has landed anything" -- fold_at / fold_hgen / fold_res / fold_val_at /
+//     fold_val_gen -- and the per-layer counts go to zero, which is the one thing that skips both launches until the
+//     next fold_plan() refills them from the new ledger;
+//   * the three device tables are wiped as well as their host mirrors. A stale tab holds a `basis` pointer this call
+//     has just given back, and a kernel reading it would read bytes the arena has already handed to somebody else.
+//
+// No cudaFree, no cudaMalloc, no kernel, no stream, no event: the teardown above (:402-416) is the same walk with the
+// two frees taken out of it, which is what keeps this callable between two requests.
+bool fold_armed() { return g().fold_on; }
+
+long long fold_fired() { return (long long) g().fold_fired; }
+
+long long fold_fired_rows() { return (long long) g().fold_fired_rows; }
+
+long long fold_arena_seats() { return (long long) g().fold_arena_seats; }
+
+long long fold_no_mirror() { return (long long) g().fold_no_mirror; }
+
+int fold_reload_gen() { return g().fold_reload_gen; }
+
+bool fold_reload_boundary() {
+    S& s = g();
+    if (!s.fold_on) return false;   // the fold was never wired: there is no registry here to hand back
+    s.fold_store_used = 0;
+    s.fold_basis_used = 0;
+    s.fold_basis_dev.clear();
+    s.fold_mask_dev.clear();
+    std::fill(s.fold_at.begin(), s.fold_at.end(), (long long) -1);
+    std::fill(s.fold_hgen.begin(), s.fold_hgen.end(), (unsigned long long) 0);
+    std::fill(s.fold_res.begin(), s.fold_res.end(), (unsigned char) 0);
+    std::fill(s.fold_val_at.begin(), s.fold_val_at.end(), (long long) -1);
+    std::fill(s.fold_val_gen.begin(), s.fold_val_gen.end(), (unsigned long long) 0);
+    std::fill(s.fold_ln.begin(), s.fold_ln.end(), 0);
+    std::fill(s.fold_chan_ln.begin(), s.fold_chan_ln.end(), 0);
+    std::fill(s.fold_plane_ln.begin(), s.fold_plane_ln.end(), 0);
+    std::fill(s.fold_tabs_host.begin(), s.fold_tabs_host.end(), DeltaTab{});
+    std::fill(s.fold_chan_tabs_host.begin(), s.fold_chan_tabs_host.end(), DeltaChanTab{});
+    std::fill(s.fold_plane_tabs_host.begin(), s.fold_plane_tabs_host.end(), DeltaPlaneTab{});
+    std::fill(s.fold_bad_host.begin(), s.fold_bad_host.end(), (unsigned char) 0);
+    // The card's own copies, on the same plain cudaMemcpy the plan itself uses for the same tables after it fills
+    // them (:1455 onwards). The caller stands at a boundary it has proven quiet, which is the only place either of
+    // them is allowed to block on the device.
+    if (s.fold_tabs && cudaMemcpy(s.fold_tabs, s.fold_tabs_host.data(), s.fold_tabs_host.size() * sizeof(DeltaTab),
+                                  cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (s.fold_chan_tabs && cudaMemcpy(s.fold_chan_tabs, s.fold_chan_tabs_host.data(),
+                                       s.fold_chan_tabs_host.size() * sizeof(DeltaChanTab),
+                                       cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (s.fold_plane_tabs && cudaMemcpy(s.fold_plane_tabs, s.fold_plane_tabs_host.data(),
+                                        s.fold_plane_tabs_host.size() * sizeof(DeltaPlaneTab),
+                                        cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (s.fold_bad &&
+        cudaMemcpy(s.fold_bad, s.fold_bad_host.data(), s.fold_bad_host.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    ++s.fold_reload_gen;
+    return true;
+}
+
+// ------------------------------------------------------------------ the same difference, riding a decode window
+//
+// Step 8b-5. Until now the addition only ever rode a prompt pass: the two fold_apply() calls of a step
+// (l2_pf.cu:2865 and :2877) are prompt rows, and the several hundred tokens that write a code answer -- which is the
+// part an operator wants smarter -- went out on the mother's weights. delta_apply.hpp:20-22 wrote this half off in
+// advance ("a later step can ... run it on a decode window"): the kernel takes x, basis, coef and out by pointer, so
+// the window's own rows are enough and nothing about a pass, a slot, a lease or a card has to move.
+//
+// What that leaves to do is exactly three things, none of them a kernel: hand the kernel this layer's row table (the
+// one device array the plan already filled -- no second load, no second copy of a basis, no second arena), hand it
+// the window's activation as the arithmetic wants it (f16 swiglu rows, which the window's down GEMM builds in shared
+// memory and throws away, so the caller keeps a copy of its own), and hand it the window's jobs in the record layout
+// the kernel indexes (BigJob, not the box's Job).
+//
+// Which is also the scope, stated plainly: a decode window folds the *down* band, because that is the one band whose
+// activation this path can produce. The gate|up band's addition needs the window's token activations, and a decode
+// round holds those as q8_1 (the box's x_q8), which DeltaBand has no reader for -- so a decode answer carries the
+// down term and the prompt answer carries both. The masked and plane halves ride whenever the layer has them, on the
+// same band and the same jobs, exactly as the prompt pass runs all three over one band (l2_pf.cu:2865-2880).
+bool dec_fold_wanted(int layer) {
+    const S& s = g();
+    if (!s.fold_on || layer < 0 || layer >= NL) return false;
+    // Any of the three halves is enough: dec_fold_apply() below launches whichever this layer has, and a caller that
+    // skipped a layer holding only a masked or a plane difference would lose an answer the prompt pass adds.
+    // `dec_fired` counts the low-rank launches only, so a layer with nothing low-rank still adds, and still says so
+    // with the rows it covered rather than with a launch nobody made.
+    return s.fold_ln[(size_t) layer] != 0 || s.fold_chan_ln[(size_t) layer] != 0 ||
+           s.fold_plane_ln[(size_t) layer] != 0;
+}
+
+bool dec_fold_apply(int layer, int card, const void* h16, float* part, const void* jobs, const void* njobs_dev,
+                    int njobs, long long x_stride, long long out_stride, void* st) {
+    S& s = g();
+    if (!s.fold_on || layer < 0 || layer >= NL || card < 0 || card >= NCARD) return false;
+    if (njobs <= 0 || !h16 || !part || !jobs || !njobs_dev || !s.fold_tabs) return false;
+    const int low = s.fold_ln[(size_t) layer];
+    const int masked = s.fold_chan_ln[(size_t) layer];
+    const int plane = s.fold_plane_ln[(size_t) layer];
+    if (low <= 0 && masked <= 0 && plane <= 0) return false;   // nothing agreed for this layer: the base answers alone
+    // This card's down band, cut at plan time by delta_fold.hpp's band_dn(). It is geometry and nothing else, so a
+    // rollback that hands the registry back leaves it standing -- which is right: what a boundary zeroes is the three
+    // layer counts above, and a band with no row to add is exactly as inert as a row with no band.
+    const size_t k0 = ((size_t) layer * (size_t) NCARD + (size_t) card) * 2 + 1;
+    if (!s.fold_band_ok[k0]) return false;
+    DeltaBand b = s.fold_band[k0];
+    if (b.rows_out <= 0 || b.ncols <= 0) return false;
+    // The same two figures fold_band_fill() takes from the layer for a prompt step (l2_pf.cu:1591-1605), read here
+    // from the window instead: a band whose columns are not this window's activation width, or whose output rows are
+    // not its answer width, would multiply one row's difference into another row's activation. It adds nothing.
+    if (b.ncols != x_stride || b.rows_out != out_stride) return false;
+    b.x = h16;
+    b.x_f16 = 1;   // f16 rows, the same swiglu_h16() output the prompt pass adds over (l2_pf.cu:2872)
+    b.x_col0 = 0;
+    b.x_stride = x_stride;
+    b.out = part;
+    b.out_stride = out_stride;
+    const BigJob* jb = static_cast<const BigJob*>(jobs);
+    const int* cnt = static_cast<const int*>(njobs_dev);
+    unsigned char* bad = s.fold_bad ? s.fold_bad + (size_t) layer * NEXP : nullptr;
+    if (low > 0) {
+        // One per launch, and the rows it covered added once -- fold_apply()'s rule (:1609-1618) kept word for word
+        // so `fired` and `dec_fired` are one story and not two. Host-side beside the launch: no kernel, no register,
+        // no symbol of the image Gate B reads.
+        ++s.dec_fired;
+        s.dec_fired_rows += (unsigned long long) low;
+        delta_apply_launch(b, s.fold_tabs + (size_t) layer * NEXP, jb, cnt, njobs, bad, st);
+    }
+    if (masked > 0)
+        delta_apply_chan_launch(b, s.fold_chan_tabs + (size_t) layer * NEXP, jb, cnt, njobs, bad, st);
+    if (plane > 0)
+        delta_apply_plane_launch(b, s.fold_plane_tabs + (size_t) layer * NEXP, jb, cnt, njobs, bad, st);
+    return true;
+}
+
+long long dec_fold_fired() { return (long long) g().dec_fired; }
+
+long long dec_fold_fired_rows() { return (long long) g().dec_fired_rows; }
 
 }  // namespace pf
 }  // namespace l2

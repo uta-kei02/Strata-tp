@@ -57,10 +57,29 @@
 //      BITPLANE_SLICE row beside each other, each carrying the payload width its own tag means, a dense mask refused
 //      because folding it would ship more than streaming it, and a whole-row tag refused because a difference is the
 //      only thing a streamed row may be answered with.  (src_tag_ok is the one place that answers which tags.)
+//  16. handing the ledger back while the process is still answering (Step 8b-3) -- clear_all() gives the rows, the
+//      basis registry and the channel lists back together, counts() answers how many rows carry a difference and how
+//      many of those carry a value at all, and the trap that makes the clear load-bearing is proven in both
+//      directions: add_basis() dedupes on (src, rank, chans), so a re-distilled bank at a path this process has
+//      already read keeps the vectors it replaced until the ledger is handed back.
 //  10. who sizes the ledger, and when - a boot naturalizes its organs at the quiescent boundary, before its first
 //      prompt pass has run plan() and before the tier has run fold_setup(), so the writer of the first row has to
 //      size the table itself (delta_fold.hpp:464 ensure_rows).  The real boot said "row 24564 is outside a ledger of
 //      0 rows" for both low-rank rows and then streamed them whole (run/20261222-022247/s3aon/strata-tp.log:155-156).
+//
+//  17. the same addition over a *decode* window (Step 8b-5) - the arithmetic is one thing and is already proven, so
+//      what this section holds still is the three figures that differ on that path: a compact row numbering, the
+//      window's own job record layout, and an activation the fold has to copy for itself. Plus the two rows that
+//      must not move: one nothing was agreed for, and one whose coefficients are all zero.
+//
+//  18. the moment that window is opened (Step 8b-5b) - it is opened at engine.cu:888, inside the per-card loop,
+//      while the tier that owns the difference is wired later by engine.cu:1107/1141 -> prefill.cu:1348 ->
+//      l2_pf.cu:865-872.  Step 8b-5 asked the tier's own `fold_armed()` at that point, so a fold-armed boot opened
+//      the worker with the fold off, never allocated the window's three tables, and answered fired: 240 beside
+//      dec_fired: 0 (logs/tmp/s8b12_online/run.json).  What is pinned here is the arm's only input -- the three
+//      knobs -- asked in the order the engine asks them, with no fold_setup(), no plan and no ledger yet in the
+//      process; and the shape it is asked for, FF 640 cut into two cards of 320 over the model's 2,560 answer rows
+//      (strata-tp.log:93,98's `ff_slice=320`), whose band must be exactly that slice wide and that tall.
 //
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
@@ -79,12 +98,15 @@
 #include "delta_apply.hpp"
 #include "delta_decode.hpp"
 #include "delta_fold.hpp"
+#include "env.hpp"              // Step 8b-5b: the same env_int() l2_dec.cu reads FNX_PF_DELTA_FOLD_DEC with
+#include "l2_evac_book.hpp"     // ... and FNX_PF_DELTA_SWAP, the ledger a difference was written down in
 #include "pf_pass_stats.hpp"
 #include "l2_bank_class.hpp"
 #include "l2_naturalize.hpp"
 
 namespace dfold = fnx::deltafold;
 namespace nat = fnx::nat;
+namespace evac = fnx::l2::evac;
 using fnx::DeltaBand;
 using fnx::DeltaTab;
 using fnx::DeltaChanTab;
@@ -387,6 +409,201 @@ static void add_check(const Shape& sh, int which, int card, int rank, const char
         }
     check(h_ok, std::string(tag) + ": an f16 row of the same values answers the same floats");
     (void) se;
+}
+
+// ------------------------------------------------------------------ 5a-dec. 17: the addition over a decode window
+//
+// Step 8b-5 let the difference ride a decode window too: src/l2_pf.hpp's dec_fold_apply(), called from
+// src/l2_dec.cu's fold_window(). The arithmetic is not a second thing -- delta_apply.hpp:20-22 wrote that half off
+// in advance ("the kernel takes x, basis, coef and out by pointer, so a later step can ... run it on a decode
+// window"), and add_check above is what proves it. Three figures *are* different on that path, and this section is
+// the regression for exactly those three:
+//
+//   1. the rows. A decode round answers a *compact* window: fill_round() hands gate|up's row, down's input row and
+//      down's answer row the same number, `used + q` (l2_dec.cu:399-437), where a prompt pass numbers rows by token.
+//      The addition therefore has to land this job's expert's difference on the answer row that compact number
+//      names, reading the activation row it names. Proven by walking one window twice -- once through the box's own
+//      job list, once through the record the kernel indexes -- and requiring the two answer arrays bit for bit.
+//   2. the record layout. The box writes Job [w, n, y[MAXT], out[MAXT]]; the kernel indexes the prompt pass's BigJob
+//      [w, n, y[PF_JOB], out[PF_JOB]]. Both put y[] at byte 8 and out[] at byte 72 of one and byte 264 of the other,
+//      so a Job cast to a BigJob reads *another record's* answer rows: that is what l2_dec.cu's upload_fold_jobs()
+//      is for, and the last two checks say so with offsets instead of with a comment. The engine build pins the two
+//      real layouts (l2_dec.cu:38-42 static_assert on MAXT <= PF_JOB and on both offsets), so the copies below
+//      cannot drift from src/kernels.hpp:19-38 without the tier refusing to compile.
+//   3. the activation. A decode round's down GEMM builds h = silu(gate) * up in shared memory and drops it
+//      (moe.cuh:611-617), so the fold supplies its own copy from the same swiglu_h16() the prompt pass uses: f16
+//      rows over the card's FF slice, which is the shape this band's reader wants (add_check's f16 half proves the
+//      reader and the f32 one agree).
+//
+// The last two are the rollback an operator reads on a live server: with the row not ok, or with every coefficient
+// zero, the window's answer rows come back exactly as the base GEMM wrote them. That is what
+// fold_reload_boundary() hands back at a quiet boundary (l2_pf.cu:3082), where every layer count goes to zero -- so
+// "rolled back" and "adds nothing" are the same claim, and it is checkable here.
+constexpr int DESK_PF_JOB = 64;    // kernels.hpp:28-32: the rows one big job can carry
+constexpr int DESK_MAXT = 16;      // model.hpp:47: the rows one decode window can hold
+struct DeskJob { int w; int n; int y[DESK_MAXT]; int out[DESK_MAXT]; };
+struct DeskBigJob { int w; int n; int y[DESK_PF_JOB]; int out[DESK_PF_JOB]; };
+
+static void dec_window_check(const Shape& sh, const char* tag) {
+    for (int card = 0; card < (int) sh.cards.size(); ++card) {
+        const std::string t = std::string(tag) + ":c" + std::to_string(card);
+        DeltaBand b;
+        std::string err;
+        if (!dfold::band_dn(sh.geo, card, b, err)) {
+            check(false, t + ": the decode window's band was refused: " + err);
+            continue;
+        }
+        // The two figures dec_fold_apply() compares the caller's window against (l2_pf.cu's dec_fold_apply): the
+        // band's columns and rows must be this window's down GEMM's own input and output widths, which for the tier
+        // are this card's FF slice and the model's width. Said here so a band that means somebody else's rows is
+        // caught before any of the arithmetic below is read as a pass.
+        const long long slice = (long long) (sh.cards[card].ff1 - sh.cards[card].ff0);
+        check(b.ncols == slice && b.rows_out == (long long) sh.cards[card].dn_n_out,
+              t + ": this card's down band is its FF slice wide and the model's answer rows tall");
+
+        // 21 compact rows over four experts: a rank-4 row, a rank-2 row carrying a whole MAXT of tokens of one
+        // expert, a row nothing was agreed for, a row whose coefficients are all zero, and a second visit to the
+        // rank-2 expert at other rows -- the kernel reads its table by the job's expert, not by the job's index.
+        const int NW = 5, NROWS = 21;
+        DeskJob box[NW];
+        for (int i = 0; i < NW; ++i) {
+            box[i].w = 0;
+            box[i].n = 0;
+            for (int q = 0; q < DESK_MAXT; ++q) { box[i].y[q] = -1; box[i].out[q] = -1; }
+        }
+        box[0].w = 0; box[0].n = 1;
+        box[0].y[0] = 0; box[0].out[0] = 0;
+        box[1].w = 1; box[1].n = DESK_MAXT;
+        for (int q = 0; q < DESK_MAXT; ++q) { box[1].y[q] = 1 + q; box[1].out[q] = 1 + q; }
+        box[2].w = 2; box[2].n = 1;
+        box[2].y[0] = 17; box[2].out[0] = 17;
+        box[3].w = 3; box[3].n = 1;
+        box[3].y[0] = 18; box[3].out[0] = 18;
+        box[4].w = 1; box[4].n = 2;
+        box[4].y[0] = 19; box[4].y[1] = 20;
+        box[4].out[0] = 19; box[4].out[1] = 20;
+
+        // The widening itself, the way l2_dec.cu:upload_fold_jobs() does it: what is already there, copied, and
+        // nothing read past n.
+        DeskBigJob big[NW];
+        for (int i = 0; i < NW; ++i) {
+            big[i].w = box[i].w;
+            big[i].n = box[i].n;
+            for (int q = 0; q < DESK_PF_JOB; ++q) { big[i].y[q] = -2; big[i].out[q] = -2; }
+            for (int q = 0; q < box[i].n; ++q) { big[i].y[q] = box[i].y[q]; big[i].out[q] = box[i].out[q]; }
+        }
+        bool widened = true;
+        for (int i = 0; i < NW && widened; ++i)
+            for (int q = 0; q < box[i].n; ++q)
+                if (big[i].w != box[i].w || big[i].y[q] != box[i].y[q] || big[i].out[q] != box[i].out[q]) widened = false;
+        check(widened, t + ": widening a window's rows keeps every expert, activation row and answer row");
+
+        // The tables, one per expert the window names. Expert 2 has nothing agreed (ok = 0) and expert 3 has a rank
+        // of numbers that are all zero: both are the shape a rolled-back ledger leaves behind.
+        const std::size_t chans = sh.geo.chans;
+        std::vector<std::vector<float>> basis(4);
+        DeltaTab tabs[4];
+        unsigned long long x = 0x9E3779B97F4A7C15ull;
+        auto rnd = [&]() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            return (float) (((double) (x >> 11) / 9007199254740992.0) * 2.0 - 1.0);
+        };
+        for (int e = 0; e < 4; ++e) {
+            tabs[e] = DeltaTab{};
+            // The ranks are 4 / 2 / 1 / 1 rather than four wide ones because a basis is a row of the model's whole
+            // wide row, and on the wide shape a desk that asks for 14 of them asks for 275 MB of them.
+            const int rank = (e == 0) ? 4 : (e == 1 ? 2 : 1);
+            basis[e].assign((std::size_t) rank * chans, 0.f);
+            for (std::size_t i = 0; i < basis[e].size(); ++i) basis[e][i] = rnd() * 0.01f;
+            tabs[e].basis = basis[e].data();
+            tabs[e].chans = (long long) chans;
+            tabs[e].rank = rank;
+            tabs[e].ok = (e == 2) ? 0 : 1;
+            if (e != 3)
+                for (int j = 0; j < rank; ++j) tabs[e].coef[j] = rnd() * 0.2f;
+        }
+
+        // The activation: f16 rows of this card's FF slice, one per answer row of the window.
+        std::vector<unsigned short> hv((std::size_t) NROWS * (std::size_t) b.ncols);
+        for (std::size_t i = 0; i < hv.size(); ++i)
+            hv[i] = h16_of((int) ((i * 41u + 7u) % 33u) - 16);
+        b.x = hv.data();
+        b.x_f16 = 1;
+        b.x_stride = b.ncols;
+        b.x_col0 = 0;
+
+        // The rows the down GEMM answered, before anybody adds anything. Not zero, so "untouched" below is a fact
+        // about the addition and not an artefact of an empty array.
+        const long long out_stride = b.rows_out;
+        std::vector<float> base((std::size_t) NROWS * (std::size_t) out_stride);
+        for (std::size_t i = 0; i < base.size(); ++i)
+            base[i] = (float) ((int) ((i * 13u + 5u) % 29u) - 14) / 8.0f;
+
+        // Walk A: the box's own list, in the order the round filled it. Walk B: the record the kernel indexes. The
+        // two have to be the same array when they finish, or the fold is learning one window and answering another.
+        std::vector<float> want = base, got = base;
+        bool guarded = true;
+        for (int i = 0; i < NW; ++i) {
+            const DeltaTab& tb = tabs[box[i].w];
+            const DeltaTab& tg = tabs[big[i].w];
+            if (!tb.ok || !tb.basis) {
+                if (!tg.ok || !tg.basis) continue;
+                guarded = false;
+            }
+            for (int q = 0; q < box[i].n; ++q)
+                for (long long r = 0; r < out_stride; ++r)
+                    want[(size_t) box[i].out[q] * (size_t) out_stride + (size_t) r] +=
+                        fnx::da_row_token(b, tb, r, box[i].y[q]);
+        }
+        for (int i = 0; i < NW; ++i) {
+            const DeltaTab& tg = tabs[big[i].w];
+            if (!tg.ok || !tg.basis) continue;   // k_delta_apply's own guard (:54), kept literally
+            for (int q = 0; q < big[i].n; ++q)
+                for (long long r = 0; r < out_stride; ++r)
+                    got[(size_t) big[i].out[q] * (size_t) out_stride + (size_t) r] +=
+                        fnx::da_row_token(b, tg, r, big[i].y[q]);
+        }
+        check(guarded, t + ": both walks refuse the same rows the kernel refuses");
+        check(got == want,
+              t + ": a compact decode window adds the same floats through the kernel's record and the box's own");
+
+        // The rows that must not move: expert 2 (nothing agreed) and expert 3 (a rank of zeros). This is the
+        // rollback's whole contract, and it is why dec_fired can be 0 on a window whose band is perfectly good.
+        bool still_base = true;
+        for (int q = 0; q < 2; ++q) {
+            const int row = (q == 0) ? box[2].out[0] : box[3].out[0];
+            for (long long r = 0; r < out_stride; ++r)
+                if (got[(size_t) row * (size_t) out_stride + (size_t) r] != base[(size_t) row * (size_t) out_stride + (size_t) r])
+                    still_base = false;
+        }
+        check(still_base, t + ": a row nothing was agreed for, and a row of zero coefficients, keep the mother's answer");
+
+        // And the rows that must move: a rank-4 difference over a whole FF slice does not leave an answer row alone.
+        long long moved = 0;
+        for (long long r = 0; r < out_stride; ++r)
+            if (got[(size_t) box[0].out[0] * (size_t) out_stride + (size_t) r] !=
+                base[(size_t) box[0].out[0] * (size_t) out_stride + (size_t) r])
+                ++moved;
+        check(moved > out_stride * 9 / 10,
+              t + ": a rank-4 row moves nearly every answer row it covers (" + std::to_string(moved) + " of " +
+                  std::to_string(out_stride) + ")");
+
+        // The trap the widening exists for: out[] is at byte 72 of a Job and byte 264 of a BigJob, so reading the
+        // box's record where the kernel reads its own lands on a *different record's* bytes.
+        const long long job_out_at = (long long) ((const char*) &box[0].out[0] - (const char*) &box[0]);
+        const long long big_out_at = (long long) ((const char*) &big[0].out[0] - (const char*) &big[0]);
+        check(job_out_at == 8 + 4 * (long long) DESK_MAXT && big_out_at == 8 + 4 * (long long) DESK_PF_JOB &&
+                  job_out_at != big_out_at,
+              t + ": the two job records put out[] at byte " + std::to_string(job_out_at) + " and byte " +
+                  std::to_string(big_out_at));
+        int misread = 0;
+        std::memcpy(&misread, (const char*) &box[0] + big_out_at, sizeof(int));
+        check(misread != box[0].out[0],
+              t + ": a Job read as a BigJob would answer row " + std::to_string(misread) + " instead of row " +
+                  std::to_string(box[0].out[0]));
+    }
 }
 
 // ------------------------------------------------------------------ 5b. the masked half, added onto the answer
@@ -974,6 +1191,27 @@ static void registry_check() {
     check(!dfold::knob_says("0") && !dfold::knob_says("11") && !dfold::knob_says("") && dfold::knob_says("1"),
           "and on means exactly one character: 1");
 
+    // Which row may fold at all (Step 8b-3b). The desk run of 2026-12-29 died on the `off >= 0` half of the rule
+    // fold_plan() has always asked: a hot seat the arena holds carries no offset, because its row is not streaming,
+    // and a 19 to 48 token prompt streams nothing at all -- the Step 3 run prints "3060 experts to card 2
+    // (3060 resident, 0 streamed" beside its 4-row and 62-row passes
+    // (logs/tmp/gatec_step1/run/20261222-133005/s3bon/strata-tp.log:160,171). FNX_PF_DELTA_FOLD_SEAT off has to
+    // leave that rule exactly as it was; on has to admit the arena's row and still refuse a row nobody runs.
+    check(!dfold::row_is_candidate(false, true, -1) && !dfold::row_is_candidate(false, false, 0),
+          "off, only a row the tier runs *and* streams is a candidate -- the line fold_plan() had");
+    check(dfold::row_is_candidate(false, true, 0) && dfold::row_is_candidate(false, true, 4096),
+          "a row streaming at any offset is a candidate off, as it always was");
+    check(dfold::row_is_candidate(true, true, -1),
+          "on, a seat standing in the arena (offset < 0) is a candidate too: its base is already on the device");
+    check(!dfold::row_is_candidate(true, false, -1) && !dfold::row_is_candidate(true, false, 12),
+          "and the door never admits a row the tier is not running this pass");
+    for (long long off = -3; off <= 3; ++off) {
+        if (dfold::row_is_candidate(false, true, off) != (off >= 0))
+            check(false, "off, the rule is still `taken && off >= 0` at offset " + std::to_string(off));
+        if (dfold::row_is_candidate(true, true, off) != true)
+            check(false, "on, a row the tier runs is a candidate at offset " + std::to_string(off));
+    }
+
     Shape sh;
     sh.ffn = 64;
     sh.n_in = 64;
@@ -1102,6 +1340,137 @@ static void registry_check() {
     check(!dfold::forget_row(14, 5), "and an older one's undo leaves it alone, as the ledger does");
     check(dfold::forget_row(14, 9), "while the generation that wrote it can take it back");
     check(!dfold::get_row(14, e), "and then the plan carries that row whole");
+}
+
+// ------------------------------------------------------------------ 16. handing the ledger back while the process serves
+//
+// Step 8b-3. A distilled difference used to be a restart: FNX_PF_DELTA_FOLD_SRC had exactly one reader per process
+// (engine.cu's nat_fold_src_note, gated by NatState::fold_src_done), so the desk pilot of 2026-12-28 booted a third
+// engine to fold the row it had just written (logs/tmp/s8b2_pilot/strata-tp.log:2458). The host half of the swap is
+// here: clear_all() gives the ledger back, and counts() says what a ledger is worth - including whether a registered
+// difference carries a value at all, which is the question the desk run could only answer by reading an engine's
+// "1 row(s) noted" beside a tier's "fnx: l2pf: fold: off" (logs/work.log:20217-20220).
+//
+// The one detail that makes clear_all() load-bearing rather than tidy: add_basis() dedupes on (src, rank, chans), so
+// a re-distilled bank written at a path this process has already read would keep pointing at the vectors it replaced
+// and the tier would fold yesterday's difference while reporting today's row.
+static void hot_swap_check() {
+    ::setenv("FNX_PF_DELTA_FOLD", "1", 1);
+    Shape sh;
+    sh.ffn = 64;
+    sh.n_in = 64;
+    std::string err;
+    if (!sh.build({{0, 32}, {32, 64}}, err)) {
+        check(false, "hot swap shape: " + err);
+        return;
+    }
+    const long long chans = (long long) sh.geo.chans;
+    const char* dig = "5a43dd85f6b147f4";
+    std::vector<float> first((std::size_t) 8 * (std::size_t) chans, 0.f);
+    std::vector<float> again = first;
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        first[i] = (float) ((int) (i % 7) - 3) * 0.01f;
+        again[i] = (float) ((int) (i % 5) - 2) * 0.02f;
+    }
+    float coef[8] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
+    float none[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    // The sections above left a registry of their own bases and masks behind, and clear_all() is what empties it;
+    // until it runs, a basis count is only meaningful as a difference.
+    const dfold::Counts before = dfold::counts();
+    dfold::reset_rows(64);
+    const int b1 = dfold::add_basis(first.data(), first.size() * sizeof(float), 8, chans, "grown.bank128", err);
+    check(b1 >= 0, "a difference bank registers its basis" + (err.empty() ? err : ": " + err));
+    check(dfold::note_row(20, 8, chans, sh.ffn, b1, coef, dig, 41, 1234, 0xa5ull, 3, err),
+          "and one of its rows is noted" + (err.empty() ? err : ": " + err));
+    check(dfold::note_row(21, 8, chans, sh.ffn, b1, none, dig, 41, 1234, 0xa5ull, 3, err),
+          "and a row whose difference is all zeros is noted too, because nothing refused it");
+
+    // 16a. what the ledger is worth - the three questions a seat count cannot answer apart
+    {
+        const dfold::Counts c = dfold::counts();
+        check(c.rows == 64, "the table's size is the ledger's size, noted or not");
+        check(c.noted == 2 && c.seats == 2, "two rows carry a registered difference, and both are still usable");
+        check(c.nonzero == 1 && c.zero == 1,
+              "one of them moves an answer and one adds nothing: a seat count alone says nothing about that");
+        check(c.bases == before.bases + 1, "and one more basis, registered once and shared by both rows of one bank");
+    }
+
+    // 16b. the trap clear_all() exists for: asked twice at one path, the registry answers with what it read first
+    {
+        err.clear();
+        const int same = dfold::add_basis(again.data(), again.size() * sizeof(float), 8, chans, "grown.bank128", err);
+        check(same == b1, "the same bank path asked twice answers with the index it already had");
+        const dfold::Basis* held = dfold::basis_at(same);
+        check(held && held->v == first,
+              "and with the vectors it read the first time - so a re-distilled bank without a hand-back folds the "
+              "difference it replaced, which is the bug this whole step hangs on");
+    }
+
+    // 16c. give it back
+    {
+        dfold::clear_all();
+        const dfold::Counts z = dfold::counts();
+        check(dfold::rows() == 0 && z.rows == 0, "the rows go back");
+        check(z.bases == 0 && z.masks == 0,
+              "and the bases and channel lists go with them: they are keyed to the ledger that registered them");
+        check(z.noted == 0 && z.seats == 0 && z.nonzero == 0 && z.zero == 0, "and every column answers zero");
+        dfold::Entry e;
+        check(!dfold::get_row(20, e), "yesterday's row answers no more");
+        check(dfold::basis_at(b1) == nullptr, "and yesterday's basis index names nothing, rather than an old vector set");
+    }
+
+    // 16d. read the newer ledger through the same door the boot used
+    {
+        dfold::ensure_rows(2, 32);   // the reload path re-sizes beside the note (engine.cu:2039)
+        check(dfold::rows() == 64, "the ledger is sized for the model again before a row is noted");
+        err.clear();
+        const int b2 = dfold::add_basis(again.data(), again.size() * sizeof(float), 8, chans, "grown.bank128", err);
+        check(b2 >= 0, "the re-distilled bank registers again under the path it already had" +
+                       (err.empty() ? err : ": " + err));
+        const dfold::Basis* fresh = dfold::basis_at(b2);
+        check(fresh && fresh->v == again, "and it carries today's vectors, not the ones the closed window left");
+        check(dfold::note_row(20, 8, chans, sh.ffn, b2, coef, dig, 41, 1234, 0xb7ull, 7, err),
+              "a row of the new ledger is noted" + (err.empty() ? err : ": " + err));
+        dfold::Entry e;
+        check(dfold::get_row(20, e) && e.usable && e.basis == b2 && e.gen == 7ull,
+              "and reads back against the new basis and the new generation");
+        const dfold::Counts c = dfold::counts();
+        check(c.rows == 64 && c.noted == 1 && c.nonzero == 1 && c.zero == 0 && c.bases == 1,
+              "and the ledger's book says one difference, carrying a value");
+        // the way back: the same door, the boot's own numbers, no restart between
+        dfold::clear_all();
+        dfold::ensure_rows(2, 32);
+        const int b3 = dfold::add_basis(first.data(), first.size() * sizeof(float), 8, chans, "grown.bank128", err);
+        check(b3 >= 0 && dfold::note_row(20, 8, chans, sh.ffn, b3, coef, dig, 41, 1234, 0xa5ull, 3, err),
+              "rolling back re-reads the boot's own bank through the same door");
+        const dfold::Basis* back = dfold::basis_at(b3);
+        check(back && back->v == first, "and the tier is left holding the vectors the boot held");
+    }
+
+    // 16e. a value per kind: "all zeros" means something different for each of the three addable tags
+    {
+        dfold::Entry lr;
+        lr.kind = 0;
+        lr.rank = 8;
+        check(!dfold::entry_carries_a_value(lr), "a low-rank row of all-zero coefficients adds itself onto nothing");
+        lr.coef[7] = 1.f;
+        check(dfold::entry_carries_a_value(lr), "and one coefficient is enough for it to add");
+        dfold::Entry ch;
+        ch.kind = 1;
+        ch.vals = {0.f, 0.f, 0.f};
+        check(!dfold::entry_carries_a_value(ch), "a masked row of all-zero channel values does the same");
+        ch.vals[1] = 0.5f;
+        check(dfold::entry_carries_a_value(ch), "and one channel float is enough there");
+        dfold::Entry pl;
+        pl.kind = 2;
+        pl.unit = 0.f;
+        check(!dfold::entry_carries_a_value(pl), "a plane with a unit of zero is worth zero whatever its bits are");
+        pl.unit = 0.0625f;
+        check(dfold::entry_carries_a_value(pl), "while a unit that is a number is worth something");
+        dfold::Entry no;
+        check(!dfold::entry_carries_a_value(no), "and a row with no rank named carries nothing");
+    }
 }
 
 // ------------------------------------------------------------------ 8. where a base sits in the queue
@@ -1780,10 +2149,74 @@ static void knob_check() {
                              (wrong.empty() ? std::string() : ": " + wrong));
 }
 
+// ------------------------------------------------------------------ 18. the decode window's door, at the moment it opens
+//
+// l2_dec.cu's open() is called at engine.cu:888, inside the per-card loop; the tier that owns the difference is
+// wired later, by engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872.  Asking the tier's own fold_armed()
+// at that point (Step 8b-5) answered false for the life of the process, so the worker never opened its three
+// tables and the fold never ran: the boot of 2026-12-29 printed `fired: 240` and `dec_fired: 0` in the same file
+// (logs/tmp/s8b12_online/run.json).  Children, because FNX_PF_DELTA_FOLD is latched once per process.
+struct DecArmSet {
+    const char* fold;   // FNX_PF_DELTA_FOLD
+    const char* swap;   // FNX_PF_DELTA_SWAP
+    const char* dec;    // FNX_PF_DELTA_FOLD_DEC
+    bool expect;
+};
+
+static int dec_arm_child(const DecArmSet& k) {
+    if (k.fold) ::setenv("FNX_PF_DELTA_FOLD", k.fold, 1);
+    else ::unsetenv("FNX_PF_DELTA_FOLD");
+    if (k.swap) ::setenv("FNX_PF_DELTA_SWAP", k.swap, 1);
+    else ::unsetenv("FNX_PF_DELTA_SWAP");
+    if (k.dec) ::setenv("FNX_PF_DELTA_FOLD_DEC", k.dec, 1);
+    else ::unsetenv("FNX_PF_DELTA_FOLD_DEC");
+    // Nothing is wired: no fold_setup(), no plan, no row noted, no device in sight.  This is the expression
+    // l2_dec.cu answers `g.fold_dec` with, kept here word for word, asked at engine.cu:888's moment.
+    const bool armed = dfold::dec_window_armed(dfold::on(), evac::pf_delta_swap(),
+                                               fnx::env_int("FNX_PF_DELTA_FOLD_DEC", 1) != 0);
+    if (armed != k.expect) {
+        std::fprintf(stderr, "dec arm: fold=%s swap=%s dec=%s armed %d, wanted %d%c",
+                     k.fold ? k.fold : "(unset)", k.swap ? k.swap : "(unset)", k.dec ? k.dec : "(unset)",
+                     (int) armed, (int) k.expect, 10);
+        std::fflush(stderr);
+        return 1;
+    }
+    return 0;
+}
+
+static void dec_arm_check() {
+    static const DecArmSet SETS[] = {
+        {nullptr, "1", nullptr, false},   // the master switch off: no window, whatever else the environment says
+        {"1", nullptr, nullptr, false},   // nobody wrote a difference down: there is nothing to add
+        {"1", "1", nullptr, true},        // the shape of logs/tmp/s8b12_online: armed, and the tier not wired yet
+        {"1", "1", "0", false},           // FNX_PF_DELTA_FOLD_DEC=0 keeps the prompt-only shape it had until 8b-5
+        {"0", "1", nullptr, false},       // exactly "1" means on, and "0" is not that
+        {"1", "0", nullptr, false},       // ... and the same for the ledger beside it
+    };
+    std::string wrong;
+    std::fflush(nullptr);
+    for (const DecArmSet& k : SETS) {
+        const pid_t pid = ::fork();
+        if (pid == 0) _exit(dec_arm_child(k));
+        int st = 0;
+        const bool ok = pid > 0 && ::waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (!ok)
+            wrong += wrong.empty()
+                         ? std::string("fold=") + (k.fold ? k.fold : "(unset)") + " swap=" +
+                               (k.swap ? k.swap : "(unset)") + " dec=" + (k.dec ? k.dec : "(unset)")
+                         : std::string(", ") + (k.fold ? k.fold : "(unset)") + "/" +
+                               (k.swap ? k.swap : "(unset)") + "/" + (k.dec ? k.dec : "(unset)");
+    }
+    check(wrong.empty(), "a decode window arms from its three knobs alone, at the moment it opens -- before the"
+                             " tier has been wired, so init order cannot put the difference out of reach" +
+                             (wrong.empty() ? std::string() : ": " + wrong));
+}
+
 int main() {
     // First thing, before this process has asked: a child forked after the parent asks would inherit the parent's
     // latch and answer the wrong thing with a straight face.
     knob_check();
+    dec_arm_check();   // also before this process latches FNX_PF_DELTA_FOLD, for the same reason
     ::setenv("FNX_PF_DELTA_FOLD", "1", 1);
     ::setenv("FNX_PF_DELTA_FOLD_RANK", "8", 1);
     ::setenv("FNX_PF_DELTA_FOLD_MIB", "128", 1);
@@ -1800,6 +2233,7 @@ int main() {
         if (sh.build({{0, 32}, {32, 64}}, err)) {
             cover(sh, "small");
             base_check(sh, "small");
+            dec_window_check(sh, "small");
         } else
             check(false, "small shape: " + err);
     }
@@ -1813,6 +2247,7 @@ int main() {
                                                 " channels");
             cover(sh, "wide");
             base_check(sh, "wide");
+            dec_window_check(sh, "wide");
             // the three boundaries a seat can get wrong: end of gate, start of up, end of up, start of down
             DeltaBand g, d;
             std::string berr;
@@ -1838,6 +2273,43 @@ int main() {
                 check(false, "wide bands: " + berr);
         } else
             check(false, "wide shape: " + err);
+    }
+
+    {
+        // The shape this machine actually runs, said as a case of its own: FF 640 cut into two cards of 320
+        // (`ff_slice=320` on both cards, logs/tmp/s8b12_online/strata-tp.log:93,98) over the model's 2560 answer
+        // rows.  These are the exact figures dec_fold_apply() compares a window against -- the band's columns
+        // against the caller's `x_stride`, its rows against its `out_stride` -- and a decode window hands both from
+        // this card's own down descriptor (l2_dec.cu's fold_window), so the band and the GEMM have to name the same
+        // 320 x 2560.  A band that names another card's slice adds one expert's difference into another's
+        // activation, which is the failure this case exists to refuse.
+        Shape sh;
+        sh.ffn = 640;
+        sh.n_in = 2560;
+        std::string err;
+        if (sh.build({{0, 320}, {320, 640}}, err)) {
+            check(sh.geo.chans == 4915200u, "this model's own row: " + std::to_string(sh.geo.chans) + " channels");
+            bool dn_exact = true, gu_exact = true;
+            for (int t = 0; t < 2; ++t) {
+                DeltaBand dn, gu;
+                std::string berr;
+                if (!dfold::band_dn(sh.geo, t, dn, berr)) {
+                    dn_exact = false;
+                    check(false, "machine down band on card " + std::to_string(t) + ": " + berr);
+                } else if (dn.ncols != 320 || dn.rows_out != 2560 || dn.split_at != dn.rows_out)
+                    dn_exact = false;
+                if (!dfold::band_gu(sh.geo, t, gu, berr)) {
+                    gu_exact = false;
+                    check(false, "machine gate|up band on card " + std::to_string(t) + ": " + berr);
+                } else if (gu.ncols != 2560 || gu.rows_out != 640 || gu.split_at != 320)
+                    gu_exact = false;
+            }
+            check(dn_exact, "a decode window's down band is its card's 320 FF columns by the model's 2560 answer rows");
+            check(gu_exact, "and its gate|up band is 2560 wide, this card's 320 gate rows then its 320 up rows");
+            cover(sh, "machine");
+            dec_window_check(sh, "machine");
+        } else
+            check(false, "machine shape: " + err);
     }
 
     // 4. half precision
@@ -1947,6 +2419,9 @@ int main() {
 
     // 10
     boot_order_check();
+
+    // 16: Step 8b-3's hand-back, last because it empties the ledger the sections above filled
+    hot_swap_check();
 
     // 1, again: the latch is the first reading, not the last one. A run that decided half-way through which rows
     // it was adding to would be a run whose answers depend on when the environment happened to be read.

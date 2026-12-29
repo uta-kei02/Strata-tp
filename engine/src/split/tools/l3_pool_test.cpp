@@ -331,17 +331,25 @@ static void t8_stress() {
     Al al;
     auto p = make_pool(src, al, kExperts, 4 * kRow, 2 * kRow);  // four rows, twenty-four experts asking
 
-    std::atomic<long long> oks{0}, later{0}, nos{0}, bad{0};
+    std::atomic<long long> oks{0}, later{0}, nos{0}, bad{0}, nulls{0};
     std::vector<std::thread> th;
     for (int t = 0; t < 8; ++t) {
         th.emplace_back([&, t]() {
             for (int it = 0; it < 200; ++it) {
                 const int e = (t * 7 + it * 5) % 24;  // a rule, not a shuffle: the same walk every time
                 const char* out = nullptr;
-                int tries = 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                long long tries = 0;
                 while (true) {
                     const int r = p.ensure(e, &out);
                     if (r == fnx::l3::OK) {
+                        // OK with no row is the crash run/20261227-201539 died on: the pin won its race against a
+                        // drop, and the address it was handed had already been zeroed. Counting it here names the
+                        // bug in the verdict instead of dying inside memcpy with the verdict still in a pipe buffer.
+                        if (!out) {
+                            ++nulls;
+                            break;
+                        }
                         char buf[kRow];
                         std::memcpy(buf, out, kRow);
                         for (std::size_t j = 0; j < kRow; ++j) {
@@ -356,8 +364,14 @@ static void t8_stress() {
                     }
                     if (r == fnx::l3::BUILDING) ++later;
                     else ++nos;
-                    if (++tries > 2000) {
-                        check(false, "8: a thread starved for the whole stress run");
+                    // BUILDING and REFUSED both mean "someone else is on this row: go and ask again". With eight of
+                    // these loops on twelve cores and eight processes, a spinner holds the core the builder needs,
+                    // so 2,000 tries of a tight spin is what measured FAIL 8 under load (28 runs out of 40, each one
+                    // answer short at ok=1599). Yielding past the first short spin is what the contract invites;
+                    // the ask still has to end with an answer, so the budget is a wall clock now, not a try count.
+                    if (++tries > 64) std::this_thread::yield();
+                    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(120)) {
+                        check(false, "8: a thread starved for the whole stress run (tries=" + std::to_string(tries) + ")");
                         break;
                     }
                 }
@@ -368,6 +382,7 @@ static void t8_stress() {
 
     const fnx::l3::Stats s = p.stats();
     check(bad.load() == 0, "8: every row read under a reference held the bytes of the expert that was asked for");
+    check(nulls.load() == 0, "8: an OK answer always carried a row (null rows=" + std::to_string(nulls.load()) + ")");
     check(oks.load() == 8 * 200, "8: every ask ended with an answer (ok=" + std::to_string(oks.load()) +
                                     ", building=" + std::to_string(later.load()) + ", refused=" + std::to_string(nos.load()) + ")");
     check(s.mapped_bytes <= s.cap_bytes, "8: and the bound held throughout: mapped " + std::to_string(s.mapped_bytes) +

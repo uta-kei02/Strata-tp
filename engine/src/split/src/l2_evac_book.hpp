@@ -91,7 +91,7 @@ public:
     int rows() const { return rows_; }
 
     // Claim a row for one writer: absent -> building. False means somebody else is already writing this line, which
-    // is the "one row, one builder" rule the pool uses for the same reason (l3_pool.hpp:14, claim at :171).
+    // is the "one row, one builder" rule the pool uses for the same reason (l3_pool.hpp:14, claim at :176).
     bool claim(int row) {
         Slot* s = slot_of(row);
         if (!s) return false;
@@ -150,7 +150,7 @@ public:
         return true;
     }
 
-    // The reader's dance, same shape as l3_pool.hpp:276-289: read the state, take the value, read the state again. A
+    // The reader's dance, same shape as l3_pool.hpp:293-310: read the state, take the value, read the state again. A
     // writer rewriting a ready line leaves either the old entry or the new one behind, and either is a real answer;
     // a line that went absent mid-copy is dropped here rather than trusted.
     bool get(int row, Entry& out) const {

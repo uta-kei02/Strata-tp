@@ -130,7 +130,11 @@ int lookahead();
 // A tier failure here throws: the cards built this chunk's jobs with the tier's table before it ran, so continuing
 // quietly would leave the tier's rows out of the sum. Layers that have not run go back to the cards (run_card goes
 // null), which is the only hand-back that is safe.
-void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw);
+//
+// tok0 is this chunk's first token position (prefill.cu:1565's pos0[j]), which only the caller knows: it is what
+// makes a tap record name a position in the prompt instead of a position in a chunk, and the tap is the only reader
+// of it (src/l8_tap.hpp: tier_open / tier_card / tier_close, called from this step).
+void step(int l, int j, int C, int k, const void* xin, const int* topi, const float* topw, int tok0);
 // wait for step k and bring its addend to `card`; its card-local buffer, null when the layer did not go to the tier.
 // Null means that layer; a tier failure after the drop throws, because a null then would be a hole in the sum.
 // The bytes are f16 rows when FNX_L2_PF_FP16 (the default) and f32 rows when it is off: one width, chosen once at
@@ -151,6 +155,91 @@ void read_done(int card, int k, void* st);
 // Nothing is recorded, and no line printed, unless the knob asked; a run that did not pays nothing at all.
 void timing_report();
 void end_pass();
+
+// ------------------------------------------------------------------ the difference ledger, swapped while serving
+//
+// Step 8b-3. The host half of the fold ledger (src/delta_fold.hpp) can be cleared and re-read by itself; what it
+// cannot reach is what the tier cached, and that is what these four answer for. They are CUDA-free by design, so a
+// control line (tools/sfnx.cpp's L2FOLD) and the desk runner read them without including a kernel header.
+
+// Is the fold plumbing live on this tier at all? Both knobs (FNX_PF_DELTA_FOLD and FNX_PF_DELTA_SWAP) plus a tier that
+// took its room. Off, the reload has nothing to reload and says so rather than pretending a ledger is riding.
+bool fold_armed();
+
+// How many low-rank additions have really gone out since the process started, and how many rows they covered. A
+// ledger that was registered but never fires leaves these at zero, which is the difference between an armed door and
+// an answer that changed. It is why "1 streamed row noted" alone was never a verdict: the note runs in the engine,
+// while whether the addition is wired at all is answered two files away, with `fnx: l2pf: fold: off` beside it
+// (logs/work.log:20217-20220, which is exactly the pair the desk run had to read side by side).
+long long fold_fired();
+long long fold_fired_rows();
+
+// How many of the rows the last plan wired a difference onto were seats the arena is holding -- 0 unless
+// FNX_PF_DELTA_FOLD_SEAT is on.  A prompt shorter than the tier's stream floor has no streamed row to fold at all
+// (the Step 3 run prints "3060 resident, 0 streamed" for its 4-row and 62-row passes), so this is the figure that
+// says whether a difference is riding on a short prompt or the door was shut beside it.
+long long fold_arena_seats();
+
+// That same plan's count of streamed rows it refused because no page-locked copy of their base existed to check
+// (delta_fold.hpp's Why::NoMirror).  It is one of the two reasons a ledger can be armed, noted, and still add 0.
+long long fold_no_mirror();
+
+// How many times this process has handed its fold registry back: 0 means the ledger it folds is the one it read at
+// load, which is every run until one learned the word.
+int fold_reload_gen();
+
+// Hand the registry back at a boundary the caller has proven quiet, so the next fold_plan() reads a ledger that is not
+// the boot's: the two bump allocators rewind, the cached device pointers go back, the row bookkeeping starts empty and
+// the three device tables are wiped. Nothing is freed and nothing is allocated, and no kernel, stream or event is
+// created. False when the fold is not wired or a table would not write, in which case nothing was claimed.
+bool fold_reload_boundary();
+
+// ------------------------------------------------------------------ the same difference, riding a decode window
+//
+// Step 8b-5. A prompt pass folds, and until now the tokens written after it did not: the difference was added onto the
+// tier's *prompt* rows only (l2_pf.cu:2865 and :2877), so the several hundred tokens of a code answer ran on the
+// mother's weights alone. The ledger, the bases and the coefficients are one process-wide set of device tables, so
+// nothing has to be loaded twice for a decode window to add the same numbers: these ask the tier for what a caller
+// that already owns a decode round has in hand.
+//
+// CUDA-free like the four above (the two job arguments are `const void*` on purpose: l2_pf.hpp does not pull a kernel
+// header in, and a control line reads these without one). Every one of them answers false / 0 for a run that never
+// armed FNX_PF_DELTA_FOLD, which is every shipping run.
+
+// Does this layer have anything to add at all right now? `fold_on` and a non-zero per-layer count -- any of the three
+// kinds the tier keeps (low-rank, masked, plane), because dec_fold_apply() below launches whichever a layer has.
+// False here means a decode round may skip the whole fold without looking at its own buffers -- including after a
+// rollback, whose boundary zeroes every layer count.
+//
+// This is the *per-round* gate, and it is deliberately not the arm. A decode window is opened before this tier is
+// wired (engine.cu:888 against engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872), so the worker arms from
+// delta_fold.hpp's dec_window_armed() -- the three knobs -- and asks this every round. Reading fold_on at open time
+// is what left the tier of logs/tmp/s8b12_online adding 240 times over a prompt and 0 times over its answer.
+bool dec_fold_wanted(int layer);
+
+// Add this layer's difference onto one decode window's down answer. The tier's *own* tables are what gets read: the
+// row table for this layer, the mark array, and the channel map this card's band was cut with (fold_band, which is
+// geometry only and does not depend on which ledger is riding). Nothing is copied, allocated or re-noted here.
+//
+//   h16     the window's swiglu rows, f16, `x_stride` wide: the same activation the down GEMM multiplied, made by
+//           swiglu_h16() from the window's own gate|up rows -- the same kernel and the same `silu_` the prompt pass
+//           uses at l2_pf.cu:2872, so a decode answer and a prompt answer add the same term over the same numbers
+//   part    the rows the window's down GEMM wrote, `out_stride` wide: this adds onto them in place
+//   jobs    the window's down jobs in the layout the addition's kernel reads (BigJob, device side). A decode box
+//           writes Job, whose y / out sit at different byte offsets, so the caller widens its own rows on the way up
+//   njobs_dev  the device count beside those jobs (the same one the window's GEMMs read), and njobs its host value
+//   x_stride / out_stride this window's row widths, checked against the band before a launch: a band whose columns
+//           are not this window's activation width, or whose rows are not its output width, adds nothing
+// False when there is nothing to add, or when a shape says the band and this window are not the same rows -- in both
+// cases the mother's answer stands alone, exactly as it did before Step 8b-5.
+bool dec_fold_apply(int layer, int card, const void* h16, float* part, const void* jobs, const void* njobs_dev,
+                    int njobs, long long x_stride, long long out_stride, void* st);
+
+// The two figures an operator reads beside the prompt pass's: how many low-rank additions a *decode* window has
+// really sent out, and how many rows they covered. Counted by the same rule as `fired` / `fired_rows` (one per
+// low-rank launch, the masked and plane halves uncounted), so the two pairs tell one story instead of two.
+long long dec_fold_fired();
+long long dec_fold_fired_rows();
 
 }  // namespace pf
 }  // namespace l2
