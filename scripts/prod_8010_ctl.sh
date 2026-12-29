@@ -185,7 +185,7 @@ stop_loop() {
     pid="$(pid_from_file "$LOOP_PID" || true)"
     if [ -z "$pid" ] || ! alive "$pid"; then say "loop: 稼働していません"; return 0; fi
     stop_pidfile_process "$LOOP_PID" "loop" || true
-    [ "$DRY" = 1 ] || rm -f "$LOOP_PID"
+    [ "$DRY" = 1 ] || { rm -f "$LOOP_PID" 2>/dev/null || true; }
 }
 
 stop_server() {
@@ -221,7 +221,8 @@ stop_server() {
         port_listening "$PROD_PORT" && { say "port: $PROD_PORT が解放されません"; return 1; }
         stopped=1
     fi
-    [ "$DRY" = 1 ] || rm -f "$GROW_PID"
+    # rm が止まる環境でも stop は成立している（pidfile 残骸より、ポートが空いた事実が正しい）
+    [ "$DRY" = 1 ] || { rm -f "$GROW_PID" 2>/dev/null || true; }
     say "stop: ポート $PROD_PORT は空きました（停止対象 $([ "$stopped" = 1 ] && echo あり || echo なし)）"
     return 0
 }

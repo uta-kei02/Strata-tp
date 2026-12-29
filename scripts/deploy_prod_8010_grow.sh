@@ -104,7 +104,11 @@ if [ "$DRY" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- 3) 本番非接触の証（配置前の指紋）
-MARK="$(mktemp "${TMPDIR:-/tmp}/deploy8010grow.XXXXXX")"
+# 目印は自分の state dir の中へ置く（/tmp だと、rm が止まる環境で 0 バイトの残骸を置き忘れる）。
+# 同じ名前で上書きするので残骸は増えず、それでも消えなければ state dir の方が気づける場所にある。
+MARK="$STATE_DIR/.deploy_marker.$$"
+: > "$MARK" 2>/dev/null || MARK="$(mktemp "${TMPDIR:-/tmp}/deploy8010grow.XXXXXX")"
+trap 'rm -f "$MARK" 2>/dev/null || true' EXIT
 CLASSIC_MD5_BEFORE="$(md5_of "$CLASSIC_DIR/engine/strata-split-2-sm75")"
 
 # ---------------------------------------------------------------- 4) 配置（すべて実体コピー）
@@ -146,7 +150,7 @@ TOUCHED=""
 if [ -d "$CLASSIC_DIR" ]; then
     TOUCHED="$(find "$CLASSIC_DIR" -newer "$MARK" 2>/dev/null | head -20 || true)"
 fi
-rm -f "$MARK"
+rm -f "$MARK" 2>/dev/null || true
 if [ -n "$TOUCHED" ]; then
     printf '%s\n' "$TOUCHED" >&2
     die "配置中に本番 home $CLASSIC_DIR 配下が生きました（上の path）。本番非接触の約束と違います" 1
