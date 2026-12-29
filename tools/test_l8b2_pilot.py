@@ -149,10 +149,6 @@ class Shape(unittest.TestCase):
             self.assertNotIn(name, text, "%s names the frozen %s" % (os.path.basename(PILOT), name))
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 def _stub_launcher(dir_path, name="stub-launcher.sh", sleep_s="30"):
     """A stand-in for `run_strata_tp.sh`: it announces its pid the way the real launcher does, then stays up."""
     path = os.path.join(dir_path, name)

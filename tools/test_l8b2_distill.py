@@ -956,9 +956,6 @@ class ForkBlockRule(unittest.TestCase):
                          "a scattered table is checked layer by layer, not by the first seat")
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 
 class EngineContracts(unittest.TestCase):
     """The five places 8b-2 first guessed the engine wrong, each pinned against the engine's own words.
@@ -1397,3 +1394,7 @@ class PerItemPairWindows(unittest.TestCase):
         (_pre, _post), report = self.fit(path)
         self.assertEqual(len(report["problems"]), 6, report["problems"])
         self.assertIn("two cards disagree", report["problems"][0])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
