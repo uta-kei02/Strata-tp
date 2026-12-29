@@ -21,6 +21,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,16 @@ def mock_serve(tap_out):
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     return server, int(server.server_address[1]), worker
+
+
+def free_port():
+    """A port nobody holds.  `start` refuses a busy port so it cannot claim an incumbent's /health 200 as its own;
+    a test that wants the *rest* of the pre-flight to run has to hand it a port that is actually open."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = int(probe.getsockname()[1])
+    probe.close()
+    return port
 
 
 class DeployTestCase(unittest.TestCase):
@@ -419,7 +430,8 @@ class ControllerPlanTestCase(unittest.TestCase):
             fresh = _tmp("nothing" + tag)
             try:
                 got = run(["bash", CTL] + argv, env=desk_env(fresh, {"GROW_DIR": "/nonexistent/grow",
-                                                                     "STATE_DIR": "/nonexistent/state"}))
+                                                                     "STATE_DIR": "/nonexistent/state",
+                                                                     "PROD_PORT": free_port()}))
                 self.assertEqual(got.returncode, want, "%s: %s" % (argv, got.stdout + got.stderr))
                 if want == 62:
                     self.assertIn("deploy_prod_8010_grow.sh", got.stderr)
@@ -476,6 +488,25 @@ class LiveMockTestCase(unittest.TestCase):
     def test_status_dry_run_touches_no_socket(self):
         run(["bash", CTL, "status", "--dry-run"], env=self.env())
         self.assertEqual([one for one in self.server.hits], [])
+
+    def test_start_refuses_a_port_that_is_already_owned(self):
+        """A `start` on a live port must not claim the incumbent's /health 200 as its own."""
+        got = run(["bash", CTL, "start", "zeroboot-grow"], env=self.env())
+        self.assertEqual(got.returncode, 64, got.stdout + got.stderr)
+        self.assertIn("start は空いたポートにだけ効きます", got.stdout + got.stderr)
+        self.assertEqual([one for one in self.server.hits if one[1] == "/health"], [],
+                         "the refusal must not even ask the incumbent server")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "prod_8010.route")),
+                         "a refused start saves no route")
+
+    def test_start_on_a_free_port_plans_the_grow_route(self):
+        """The same command with the port released is a plan, not a refusal."""
+        self.server.shutdown()
+        self.server.server_close()
+        got = run(["bash", CTL, "start", "zeroboot-grow", "--dry-run"], env=self.env())
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("FNX_ZERO_BOOT=1", got.stdout)
+        self.assertNotIn("start は空いたポートにだけ効きます", got.stdout + got.stderr)
 
     def test_rollback_delta_reloads_the_ledger_and_nothing_else(self):
         got = run(["bash", CTL, "rollback-delta", "empty"], env=self.env())

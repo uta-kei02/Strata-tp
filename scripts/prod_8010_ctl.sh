@@ -21,8 +21,8 @@
 #   安全:
 #     * set -euo pipefail。pkill は使わない - PID ファイルが指す PGID と、ポート 8010 の所有者（コマンドライン照合付き）だけを止める。
 #     * CUDA_LAUNCH_BLOCKING は起動前に拒否し、子の環境からも必ず消す（TP が ncclCommInitAll 付近でハングする実事故）。
-#     * 成長ループは 8010 を止める前に必ず止める（ループがサイクルの最中にサーバを失うと、載った差分を憶えられない）。
-#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数
+#     * 成長ループは 8010 を止める前に必ず止める（ループがサイクルの最中にサーバを失うと、載った差分を憶えられない）。start は空いたポートにだけ効く - 8010 が埋まっていれば所有者 PID を名指しして rc=64 で拒否する（已在るルートが /health 200 を返し続けるので、放置すると自分の成功でないものを自分の成功に数えて route だけ書き換わる。切り替えは switch、停止は stop）。
+#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # .../out/Strata/scripts
@@ -350,6 +350,11 @@ start_route() {
     local route="$1" no_loop="$2"
     [ "$DRY" = 1 ] || { [ -z "${CUDA_LAUNCH_BLOCKING:-}" ] || [ "${CUDA_LAUNCH_BLOCKING:-}" = 0 ] || \
         die "CUDA_LAUNCH_BLOCKING=${CUDA_LAUNCH_BLOCKING} が set 済みです（env -u で消してください）" 65; }
+    # start が「すでに立っている 8010」の /health 200 を自分のものとして数えると、classic が動き続けているのに
+    # ルートだけ zeroboot-grow と記録される（fail-open）。switch は stop を通るのでここを通らない。
+    if [ "$DRY" = 0 ] && port_listening "$PROD_PORT"; then
+        die "port $PROD_PORT は既に $(port_pids "$PROD_PORT" | head -1 || true) が持っています。start は空いたポートにだけ効きます（切り替えは switch、停止は stop）" 64
+    fi
     if [ "$route" = "classic" ]; then start_classic "$no_loop"; else start_grow "$no_loop"; fi
 }
 
