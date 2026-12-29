@@ -384,15 +384,17 @@ class FakeProc:
         return None
 
 
-def _three_paths(root):
+def _three_paths(root, coding_items=None):
     """The three files main() insists on seeing, and nothing else."""
     coding = os.path.join(root, "coding.jsonl")
     with open(coding, "w", encoding="utf-8") as fh:
         # `reference` is what --use-reference-teacher puts in front of a failed answer: the correction, not an echo
         # of an answer that was already right.  The grader never reads the key (l8_teacher.py:57), so the same file
         # grades exactly as it did before Step 8b-4.
-        for one in ({"id": "a", "prompt": "reverse a list", "reference": "def rev(xs):\n    return xs[::-1]\n"},
-                    {"id": "b", "prompt": "sum a range", "reference": "def total(n):\n    return n * (n + 1) // 2\n"}):
+        for one in (coding_items or (
+                {"id": "a", "prompt": "reverse a list", "reference": "def rev(xs):\n    return xs[::-1]\n"},
+                {"id": "b", "prompt": "sum a range",
+                 "reference": "def total(n):\n    return n * (n + 1) // 2\n"})):
             fh.write(json.dumps(one, ensure_ascii=False, sort_keys=True) + "\n")
     general = os.path.join(root, "general.jsonl")
     with open(general, "w", encoding="utf-8") as fh:
@@ -479,7 +481,8 @@ class World:
         self.seats = tuple(seats) or ("24:370",)
         self.tap_dir = os.path.join(root, "tap")
         self.state = {"applied": False, "fold_gen": 0, "fired": 0, "asked_after": 0, "solver_doc": solver_doc,
-                      "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [], "solver_argv": [], "stops": []}
+                      "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [], "solver_argv": [],
+                      "grade_argv": [], "stops": []}
         self.tap_first_closed = int(tap_first_closed)
 
     # -- the two doors, answered the way server.py answers them
@@ -521,8 +524,26 @@ class World:
                 "ok_ids": ["a"] if after else ["a"], "sha_responses": pilot.md5_of(resp), "tail": ["graded"]}
 
     # -- the solver, and the interpreter it runs under
+    def grade_sh(self, argv):
+        """`grade_only` scores the merged per-question hinted answers through the same shell it uses for the solver
+        (l8b2_online_idle.py:248), so the fake answers it in l8_teacher's own shape instead of hunting for solver
+        flags it was never given."""
+        self.state["grade_argv"].append(argv)
+        json_out = argv[argv.index("--json-out") + 1]
+        responses = argv[argv.index("--responses") + 1] if "--responses" in argv else ""
+        rows = pilot.read_jsonl(responses) if responses and os.path.exists(responses) else []
+        graded = [{"id": str(one.get("id") or ""), "ok": "difference" in str(one.get("content") or "")}
+                  for one in rows]
+        passed = sum(1 for one in graded if one["ok"])
+        with open(json_out, "w", encoding="utf-8") as fh:
+            json.dump({"pass_at_1": (float(passed) / len(graded)) if graded else 0.0, "passed": passed,
+                       "broken": 0, "answered": len(graded), "rows": graded}, fh)
+        return ["graded %d/%d" % (passed, len(graded))], 0
+
     def solver_sh(self, argv, env=None, timeout=3600.0):
         argv = [str(one) for one in argv]
+        if "grade" in argv:
+            return self.grade_sh(argv)
         self.state["solver_argv"].append(argv)
         json_out = argv[argv.index("--json-out") + 1]
         ledger = argv[argv.index("--delta-ledger") + 1]
@@ -564,8 +585,11 @@ class World:
         self.state["asked_after"] += 1
         assert float(temperature) == 0.0, "the comparison is only readable greedy"
         text = "seven primes, and the difference says eight" if self.state["applied"] else "seven primes"
+        # The endpoint counts the prompt it was given, and a teacher hint rides in front of the same task
+        # (l8b2_pilot.py:622): a fake that always answers 9 hides the shift a per-question pair is joined on.
+        prompt_tokens = 4 + len(str((item or {}).get("prompt") or "").split())
         return ({"content": text, "reasoning_content": "", "finish_reason": "stop",
-                 "reasoning_effort": str(reasoning_effort), "prompt_tokens": 9, "completion_tokens": 4,
+                 "reasoning_effort": str(reasoning_effort), "prompt_tokens": prompt_tokens, "completion_tokens": 4,
                  "reasoning_tokens": 0, "elapsed_s": 0.2}, "")
 
     def pairs(self, coding, general, mother, boot=None):
@@ -642,13 +666,13 @@ class OneProcessStartToFinish(unittest.TestCase):
 
 
 def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
-                   extra=(), run_dir=""):
+                   extra=(), run_dir="", coding_items=None):
     """One online cycle, end to end, with only the outside world faked.
 
     A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
     teacher and a held-out set -- and a second class that copy-pasted this would be a second bug waiting to happen."""
     root = _tmp("l8b2o-live-")
-    coding, general, mother = _three_paths(root)
+    coding, general, mother = _three_paths(root, coding_items)
     run_dir = run_dir or os.path.join(root, "run")
     world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
                   seats=tuple(fired_seats or seats))
@@ -958,6 +982,151 @@ class FourSeatsOneCycle(unittest.TestCase):
         self.assertIn("no correction", str(doc["hint"]["focus_failed"].get("warning", "")),
                       "a focused pass with nothing to correct has to be reported, not scored as a teacher pass")
 
+
+class PerItemPairCollection(unittest.TestCase):
+    """One question per window on both sides, joined on the task's own token column (Step 8b-4b).
+
+    The desk run of 2026-12-29 (`97a64bb49`, `logs/tmp/s8b8_online/run.json`) asked twelve questions into one window
+    and six into the next, then handed both whole passes to the solver.  `l8b2_distill.py:tap_input` joined them on a
+    bare `token_pos`, so question A's token 3 met question B's token 3 -- and the hinted question had also moved up
+    behind the reference the teacher put in front of it (`l8b2_pilot.py:622`).  Out of 1,136..1,334 recorded rows the
+    fit read 87..96 (`first_token 1`, `last_token 95`), and both scores stood still.  The cycle now rotates the tap
+    between the two windows of each failed question, and `--tap-pairs` carries the pairing to the solver: a token in
+    one of those windows can only be that question's token."""
+
+    TEACH = ["--use-reference-teacher", "--focus-failed"]
+
+    def paired(self, extra=()):
+        return run_live_cycle(extra=list(self.TEACH) + list(extra))
+
+    def test_a_failed_question_becomes_two_windows_and_one_pair(self):
+        rc, doc, world, run_dir, _ = self.paired()
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["pairs"]["mode"], "per_item_suffix")
+        self.assertEqual(doc["pairs"]["ids"], ["b"], "the fake grader passes a, so b is the pair to take")
+        self.assertEqual(doc["pairs"]["asked"], 1)
+        self.assertEqual(doc["pairs"]["uncovered"], [])
+        self.assertEqual(doc["pairs"]["problems"], [])
+        self.assertEqual(world.state["rotates"], 4,
+                         "the boot's window, the forward pass, then one plain and one hinted window per pair")
+        self.assertEqual(sorted(doc["windows"]), ["0", "1", "2", "3"])
+        for leaf in ("b.plain.jsonl", "b.hinted.jsonl", "resp_b_plain.jsonl", "resp_b_hinted.jsonl"):
+            self.assertTrue(os.path.exists(os.path.join(run_dir, "pairs", leaf)),
+                            "%s is the pair's own evidence and it is missing" % leaf)
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "set_failed.jsonl")))
+
+    def test_the_manifest_names_two_windows_and_never_the_same_one_twice(self):
+        rc, doc, _world, run_dir, _ = self.paired()
+        self.assertEqual(rc, 0, doc.get("problems"))
+        path = doc["pairs"]["manifest"]
+        self.assertEqual(path, os.path.join(run_dir, "tap_pairs.json"))
+        with io.open(path, encoding="utf-8") as fh:
+            man = json.load(fh)
+        self.assertEqual(man["alignment_mode"], "per_item_suffix")
+        self.assertEqual(len(man["pairs"]), 1)
+        pair = man["pairs"][0]
+        self.assertEqual(pair["item"], "b")
+        self.assertNotEqual(pair["plain"], pair["target"],
+                            "a pair that names one window twice is 8b-4's mix with a new name")
+        self.assertIn("-g2-", os.path.basename(pair["plain"]))
+        self.assertIn("-g3-", os.path.basename(pair["target"]))
+        self.assertGreater(pair["question_tokens"], 0)
+
+    def test_the_shift_is_what_the_endpoint_answered_and_nothing_else(self):
+        rc, doc, _world, _run, _ = self.paired()
+        self.assertEqual(rc, 0, doc.get("problems"))
+        one = doc["pairs"]["windows"][0]
+        self.assertEqual(one["item"], "b")
+        self.assertGreater(one["hinted_prompt_tokens"], one["question_tokens"],
+                           "the reference rides in front of the task, so the hinted prompt is the longer one")
+        self.assertEqual(one["shift"], one["hinted_prompt_tokens"] - one["question_tokens"])
+        self.assertGreater(one["plain_rows"].get("24:370", 0), 0)
+        self.assertGreater(one["hinted_rows"].get("24:370", 0), 0)
+
+    def test_the_solver_is_handed_the_manifest_and_not_two_whole_passes(self):
+        rc, doc, world, _run, _ = self.paired()
+        self.assertEqual(rc, 0, doc.get("problems"))
+        argv = world.state["solver_argv"][0]
+        self.assertIn("--tap-pairs", argv)
+        self.assertEqual(argv[argv.index("--tap-pairs") + 1], doc["pairs"]["manifest"])
+        self.assertNotIn("--tap", argv, "a mixed whole pass must not ride along behind the manifest")
+        self.assertNotIn("--tap-target", argv)
+        self.assertIn("pair", doc["distill"]["tap_source"], doc["distill"]["tap_source"])
+
+    def test_the_hinted_side_is_still_graded_from_the_pairs_it_asked(self):
+        rc, doc, _world, run_dir, _ = self.paired()
+        self.assertEqual(rc, 0, doc.get("problems"))
+        hinted = doc["pass_hinted"]
+        self.assertTrue(GRADE_KEYS.issubset(set(hinted)), sorted(GRADE_KEYS - set(hinted)))
+        self.assertEqual(hinted["grade_rc"], 0)
+        self.assertEqual(hinted["responses"], os.path.join(run_dir, "resp_hinted.jsonl"))
+        self.assertIn("per-question", str(hinted.get("graded_from", "")), "the reader has to know it was not a pass")
+        self.assertEqual([one["id"] for one in pilot.read_jsonl(hinted["responses"])], ["b"])
+        merged = pilot.read_jsonl(os.path.join(run_dir, "set_hinted.jsonl"))
+        self.assertEqual([one["id"] for one in merged], ["b"])
+        self.assertIn("n * (n + 1) // 2", merged[0]["prompt"], "the correction has to be in the hinted prompt")
+
+    def test_no_align_per_item_keeps_the_two_whole_passes(self):
+        rc, doc, world, _run, _ = self.paired(extra=["--no-align-per-item"])
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["pairs"]["mode"], "whole_pass")
+        self.assertEqual(world.state["rotates"], 3, "the 8b-4 shape is still reachable, and still three windows")
+        argv = world.state["solver_argv"][0]
+        self.assertNotIn("--tap-pairs", argv)
+        self.assertIn("--tap", argv)
+        self.assertIn("--tap-target", argv)
+        self.assertNotIn("graded_from", doc["pass_hinted"], "the whole pass is graded by the grader, not merged")
+
+    def test_a_teacher_that_covers_nobody_pairs_nothing_and_says_so(self):
+        rc, doc, world, _run, _ = run_live_cycle(extra=["--focus-failed"])       # self-hint only: nothing to correct
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual(doc["pairs"]["mode"], "whole_pass")
+        self.assertIn("nothing was left to pair", str(doc["pairs"].get("note", "")),
+                      "a focused pass with no corrections is a note, not a silent whole pass")
+        self.assertEqual(world.state["rotates"], 3)
+        self.assertNotIn("--tap-pairs", world.state["solver_argv"][0])
+
+    def test_the_pair_cap_spends_its_windows_on_the_worst_questions_first(self):
+        three = [{"id": "a", "prompt": "reverse a list", "reference": "def rev(xs):\n    return xs[::-1]\n"},
+                 {"id": "b", "prompt": "sum a range", "reference": "def total(n):\n    return n * (n + 1) // 2\n"},
+                 {"id": "c", "prompt": "count the vowels in a word", "reference": "def cs(s):\n    return 0\n"}]
+        capped = run_live_cycle(coding_items=three, extra=list(self.TEACH) + ["--per-item-cap", "1"])
+        self.assertEqual(capped[0], 0, capped[1].get("problems"))
+        self.assertEqual(capped[1]["hint"]["focus_failed"]["ids"], ["b", "c"], "two failures, one pair asked")
+        self.assertEqual(capped[1]["pairs"]["asked"], 1)
+        self.assertEqual(capped[1]["pairs"]["uncovered"], ["c"], "the pair left out is named, not dropped quietly")
+        self.assertEqual(capped[2].state["rotates"], 4, "the boot, the forward pass, then one plain and one hinted")
+        every = run_live_cycle(coding_items=three, extra=list(self.TEACH))
+        self.assertEqual(every[0], 0, every[1].get("problems"))
+        self.assertEqual(every[1]["pairs"]["asked"], 2, "with no cap both failures get a pair")
+        self.assertEqual(every[1]["pairs"]["uncovered"], [])
+        self.assertEqual(every[2].state["rotates"], 6, "two pairs is two window-pairs more, one question each")
+
+    def test_a_seat_the_pair_windows_never_fired_in_is_skipped_naming_the_pair_windows(self):
+        rc, doc, _world, _run, _ = run_live_cycle(seats=("24:370", "40:449"), fired_seats=("24:370",),
+                                                  extra=list(self.TEACH))
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertEqual([one["seat"] for one in doc["distill"]["skipped_seats"]], ["40:449"])
+        self.assertIn("the pair windows", doc["distill"]["skipped_seats"][0]["why"],
+                      "with a manifest the emptiness is in the pair windows, not in window 1 or 2")
+        self.assertEqual(len(doc["distill"]["seats"]), 1)
+
+    def test_the_pass_reports_the_prompt_token_count_of_every_question(self):
+        """The shift is read off the endpoint, so `ask_texts` has to keep the count the answer came with."""
+        import l8_teacher as lt_mod
+        old_ask, old_load = lt_mod.ask, lt_mod.load_items
+        try:
+            lt_mod.load_items = lambda path: [{"id": "q1", "prompt": "one two three"},
+                                              {"id": "q2", "prompt": "four five six seven"}]
+            lt_mod.ask = lambda base, item, **kw: ({"content": "an answer", "reasoning_content": "",
+                                                    "prompt_tokens": 1 + len(str(item["prompt"]).split()),
+                                                    "completion_tokens": 2, "elapsed_s": 0.1}, "")
+            got, meta = oi.ask_texts("http://127.0.0.1:8002", "set.jsonl",
+                                     os.path.join(_tmp("l8b2o-pt-"), "resp.jsonl"), "probe", 0.0, 64)
+        finally:
+            lt_mod.ask, lt_mod.load_items = old_ask, old_load
+        self.assertEqual(meta["prompt_tokens"], {"q1": 4, "q2": 5}, meta["prompt_tokens"])
+        self.assertEqual(sorted(got), ["q1", "q2"])
 
 class ReadingTheShift(unittest.TestCase):
     """Before against after: the experience set may gain, the held-out set may not lose."""

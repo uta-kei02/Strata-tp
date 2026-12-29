@@ -446,6 +446,29 @@ class StoppingTheStage(unittest.TestCase):
         self.assertIn("--make-base", json.loads(done.stdout)["commands"]["distill"],
                       "the plan a person reads before running has to be the call that actually runs")
 
+    def test_a_paired_run_hands_the_solver_the_manifest_instead_of_two_passes(self):
+        """Step 8b-4b: two whole passes joined on `token_pos` taught one question from another's answer.
+
+        `logs/tmp/s8b8_online/run.json` measured it: 12 questions in one window, 6 in the next, 1,136..1,334 recorded
+        rows for a seat and 87..96 fitted, `first_token 1` / `last_token 95`, and both scores stood still.  A caller
+        that collected one question per window passes `tap_pairs`; `l8b2_distill.py:tap_pairs_input` then joins each
+        pair on the task's shared suffix, and the two mixed windows must not be offered at all -- otherwise a reader
+        (or a later edit) can quietly hand the old pair back."""
+        import argparse
+        args = argparse.Namespace(mother_gguf="/mother.gguf", rank=4, out_dir="/out", port=8002)
+        argv = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python",
+                               asset_prefix="l8b2-24-370", tap_pairs="/out/pairs/tap_pairs.json")
+        self.assertEqual(argv[argv.index("--tap-pairs") + 1], "/out/pairs/tap_pairs.json")
+        self.assertNotIn("--tap", argv, "a whole plain pass alongside the manifest is the mix coming back")
+        self.assertNotIn("--tap-target", argv)
+        self.assertIn("--make-base", argv, "the pair changes what the rows are, not what a delta needs")
+        self.assertEqual(argv[argv.index("--asset-prefix") + 1], "l8b2-24-370")
+        self.assertEqual(argv[argv.index("--rank") + 1], "4")
+        without = gp.distill_argv("24:370", args, "/tap/a", "/tap/b", "/out/d.json", "/venv/bin/python")
+        self.assertNotIn("--tap-pairs", without, "an unpaired caller keeps the 8b-2 call exactly as it was")
+        self.assertIn("--tap", without)
+        self.assertIn("--tap-target", without)
+
     def test_a_second_seat_cannot_write_over_the_first_seats_leaves(self):
         """The Step 8b-4 collision: `bank_split` names the delta leaf and `l8_fork` the staging leaf after the
         asset prefix, not after the seat (l8b2_distill.py:664, :921 / l8_fork.py:394-396), so a cycle that distills

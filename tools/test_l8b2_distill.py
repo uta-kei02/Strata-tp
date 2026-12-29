@@ -72,6 +72,8 @@ def write_tap(path, dim, records, cards=1, cap=2048, seats=((24, 370),)):
 
 
 class Guards(unittest.TestCase):
+    SRC = io.open(os.path.join(gb.TOOLS_DIR, "l8b2_distill.py"), encoding="utf-8").read()
+
     def setUp(self):
         self.saved = os.environ.get("CUDA_VISIBLE_DEVICES")
 
@@ -127,6 +129,54 @@ class Guards(unittest.TestCase):
                      ["--seat", "24:37", "--mother-gguf", "/nope", "--out-dir", "/tmp"]):
             with self.assertRaises(SystemExit, msg=str(argv)):
                 gb.main(argv)
+    def test_make_base_above_rank_1_is_refused_before_the_card_and_the_mother(self):
+        # What the RTX 5070 measured (logs/tmp/s8b9_gpu/summary_before_early_refusal.json): a rank-4 and a rank-8
+        # fit ran 3.09 s / 6.00 s on a real 24:370 seat and cost 639 MiB / 799 MiB, and only then did the
+        # crystallization refuse them -- `bank_split.hpp:2475` bounds a delta bank's meta row by count x the diff's
+        # row width (bank128.hpp:1726-1731), and `--make-base` cuts ONE identity row.  Refuse at the cut.
+        sentinels = {}
+
+        def refuse_read_seat(*a, **k):
+            sentinels["read_seat"] = a
+            raise AssertionError("read_seat ran: the rank cut did not happen first")
+
+        def refuse_guards(*a, **k):
+            sentinels["guards"] = a
+            raise AssertionError("gpu_guards ran: the rank cut did not happen first")
+
+        real_read, real_guards = gb.read_seat, gb.gpu_guards
+        try:
+            gb.read_seat, gb.gpu_guards = refuse_read_seat, refuse_guards
+            for rank in ("2", "4", "8"):
+                argv = ["--seat", "24:370", "--mother-gguf", "/nope", "--out-dir", "/tmp",
+                        "--make-base", "--rank", rank, "--device", "cpu", "--dry-run"]
+                with self.assertRaises(SystemExit, msg="rank " + rank) as caught:
+                    gb.main(argv)
+                why = str(caught.exception)
+                self.assertIn("--make-base cuts one identity row", why, "rank " + rank)
+                self.assertIn("bank_split.hpp:2475", why, "rank " + rank)
+                self.assertIn("bank128.hpp:1726-1731", why, "rank " + rank)
+                self.assertIn("--rank 1", why, "rank " + rank)   # the way out, said out loud
+                self.assertIn("l8_fork.py", why, "rank " + rank)  # and how to get a bank that can hold rank N
+                self.assertEqual(sentinels, {}, "the refusal must be the first thing main() does")
+            # rank 1 is the shape that works, so it has to walk past the cut and on to the mother
+            def stop_at_read_seat(*a, **k):
+                sentinels["read_seat"] = True
+                raise AssertionError("stopped at read_seat, as it should")
+
+            gb.read_seat, gb.gpu_guards = stop_at_read_seat, real_guards
+            sentinels.clear()
+            with self.assertRaises(AssertionError) as past:
+                gb.main(["--seat", "24:370", "--mother-gguf", "/nope", "--out-dir", "/tmp",
+                         "--make-base", "--rank", "1", "--device", "cpu", "--dry-run"])
+            self.assertIn("stopped at read_seat", str(past.exception))
+            self.assertTrue(sentinels.get("read_seat"))
+        finally:
+            gb.read_seat, gb.gpu_guards = real_read, real_guards
+
+    def test_the_rank_help_says_one_seat_is_rank_1(self):
+        # a runner that passes --rank through from a template needs the ceiling in --help, not in a crash
+        self.assertIn("--make-base one seat carries rank 1", self.SRC)
 
 
 class MotherReadOnly(unittest.TestCase):
@@ -685,3 +735,281 @@ class FoldLedger(unittest.TestCase):
         self.assertIn('graduates = args.delta_ledger or os.path.join(args.out_dir, "graduates_delta.txt")', self.SRC)
         self.assertIn("line = fold_ledger_line(layer, expert, back[\"row_id\"], bank_ref, base_ref, digest)", self.SRC)
         self.assertIn("f.write(line)", self.SRC)
+
+
+class PerItemPairWindows(unittest.TestCase):
+    """The `--tap-pairs` path: one plain window and one hinted window per failed question.
+
+    Step 8b-4 fed the solver two whole passes and joined them on a bare `token_pos`
+    (`logs/tmp/s8b8_online/distill_24_370.json`: 1,136 recorded rows in, 96 fitted out, `first_token 1`,
+    `last_token 95`).  Twelve questions' token columns pile onto the same 0..95 band, and the hinted side's task has
+    moved up by the teacher prefix's own token count, so what was learned was question A's row against question B's
+    target -- which is why the answers did not move.  `pair_rows` joins a pair only where both windows hold the same
+    question's token (`target = plain + shift`, `plain < question_tokens`), and `tap_pairs_input` concatenates the
+    pairs into one fit.  These cases are the proof that it cannot mix again."""
+
+    DIM = 32
+
+    def setUp(self):
+        import numpy as np
+        self.root = _tmp("l8b2-pairs-")
+        self.np = np
+
+    def window(self, name):
+        """One closed window: `l8tap-dim32-cardN.bin` leaves under `root/name`."""
+        leaf_dir = os.path.join(self.root, name)
+        os.makedirs(leaf_dir, exist_ok=True)
+        return leaf_dir
+
+    def plain_leaf(self, leaf_dir, tokens, tag=0.0, cards=1):
+        per = [(24, 370, tok, seq, self.np.full(self.DIM, float(tok) + tag, dtype=self.np.float16),
+                self.np.zeros(self.DIM, dtype=self.np.float16)) for seq, tok in enumerate(tokens)]
+        for card in range(cards):
+            write_tap(os.path.join(leaf_dir, "l8tap-dim32-card%d.bin" % card), self.DIM, per)
+        return leaf_dir
+
+    def hinted_leaf(self, leaf_dir, tokens, shift, tag=0.0, cards=1, seat=(24, 370), extra=()):
+        rows = []
+        for seq, tok in enumerate(tokens):
+            h_pre = self.np.full(self.DIM, float(tok) + tag, dtype=self.np.float16)
+            h_post = self.np.full(self.DIM, float(tok) + tag, dtype=self.np.float16)
+            rows.append((seat[0], seat[1], tok, seq, h_pre, h_post))
+        for tok in extra:
+            rows.append((seat[0], seat[1], tok, 900 + int(tok),
+                         self.np.full(self.DIM, -1.0, dtype=self.np.float16),
+                         self.np.full(self.DIM, -2.0, dtype=self.np.float16)))
+        for card in range(cards):
+            write_tap(os.path.join(leaf_dir, "l8tap-dim32-card%d.bin" % card), self.DIM, rows)
+        return leaf_dir
+
+    def manifest(self, doc):
+        path = os.path.join(self.root, "tap_pairs.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True)
+        return path
+
+    def fit(self, manifest_path, max_rows=64, expert=370):
+        return gb.tap_pairs_input(manifest_path, 24, expert, self.DIM, max_rows)
+
+    def test_a_pair_is_joined_on_the_tasks_own_token_column(self):
+        """plain 0..9 against hinted 5..14: the same ten question tokens, five places apart."""
+        plain = self.plain_leaf(self.window("w_plain"), list(range(10)) + [20])
+        hinted = self.hinted_leaf(self.window("w_hinted"), list(range(5, 15)), 5, extra=(0, 1, 2, 3, 4))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "b", "plain": plain, "target": hinted, "question_tokens": 10, "shift": 5}]})
+        (pre, post), report = self.fit(path)
+        self.assertEqual(report["alignment_mode"], "per_item_suffix")
+        self.assertEqual(report["aligned_pairs"], 1)
+        self.assertEqual(report["pairs_asked"], 1)
+        self.assertEqual(report["skipped_pairs"], [])
+        self.assertEqual(report["rows_used"], 10, "one pair, ten tokens of its own question")
+        self.assertEqual([one["rows"] for one in report["per_item_rows"]], [10])
+        self.assertEqual(report["per_item_rows"][0]["shift"], 5)
+        self.assertEqual(report["first_token"], 0)
+        self.assertEqual(report["last_token"], 9)
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(pre.shape, (10, self.DIM))
+        self.assertEqual(post.shape, (10, self.DIM))
+        for k in range(10):
+            self.assertAlmostEqual(float(pre[k][0]), float(k), msg="row %d is not plain token %d" % (k, k))
+            self.assertAlmostEqual(float(post[k][0]), float(k + 5),
+                                   msg="row %d is not hinted token %d" % (k, k + 5))
+        self.assertGreater(report["tokens_dropped"], 0, "the plain row past the task and the hint's own rows are dropped")
+
+    def test_the_hints_own_rows_are_never_a_target(self):
+        """The teacher's text sits in front of the task, so its rows are context -- not an answer to relearn."""
+        plain = self.plain_leaf(self.window("w_plain_b"), list(range(10)))
+        hinted = self.hinted_leaf(self.window("w_hinted_b"), list(range(5, 15)), 5, extra=tuple(range(5)))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "b", "plain": plain, "target": hinted, "question_tokens": 10, "shift": 5}]})
+        (_pre, post), _report = self.fit(path)
+        targets = sorted({round(float(one), 3) for one in post[:, 0]})
+        self.assertEqual(targets, [float(one) for one in range(5, 15)],
+                         "a target taken from the hint's own rows (-2) or from another question is the 8b-4 bug")
+        self.assertNotIn(-2.0, targets)
+
+    def test_a_search_finds_the_column_a_partial_window_hides(self):
+        """A window that recorded only part of the hinted prompt can hide the task column behind the nominal shift."""
+        plain = self.plain_leaf(self.window("w_plain_c"), list(range(10)))
+        hinted = self.hinted_leaf(self.window("w_hinted_c"), list(range(6, 16)), 6)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "c", "plain": plain, "target": hinted, "question_tokens": 10, "shift": 5}]})
+        (_pre, post), report = self.fit(path)
+        one = report["per_item_rows"][0]
+        self.assertEqual(one["rows"], 10, "the search has to find the column that matches all ten")
+        self.assertEqual(one["nominal_shift"], 5, "what the endpoint answered is still reported")
+        self.assertEqual(one["shift"], 6, "what actually matched is reported too")
+        self.assertAlmostEqual(float(post[0][0]), 6.0, msg="plain token 0 has to meet hinted token 6")
+        self.assertEqual(report["problems"], [])
+
+    def test_a_contiguous_hinted_band_keeps_the_endpoints_nominal_shift(self):
+        """Honest about the band: when both windows are one contiguous run, any shift inside it matches equally.
+
+        The hinted prefill records every token from 0 to H+Q-1, so +-SHIFT_SEARCH cannot tell H from H+-1 by row
+        count alone -- and the tie is broken towards the shift the endpoint itself answered, which is the only
+        number in the contract that is not a guess.  A one-token glue error there costs a neighbour's row per
+        token -- the pair below aims one low, so the first target it reads is the hint's last row -- and never
+        another question's row, which is what 8b-4 did to all twelve at once.
+        """
+        plain = self.plain_leaf(self.window("w_plain_c2"), list(range(10)))
+        hinted = self.hinted_leaf(self.window("w_hinted_c2"), list(range(6, 16)), 6, extra=tuple(range(6)))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "c2", "plain": plain, "target": hinted, "question_tokens": 10, "shift": 5}]})
+        (_pre, post), report = self.fit(path)
+        one = report["per_item_rows"][0]
+        self.assertEqual((one["rows"], one["shift"], one["nominal_shift"]), (10, 5, 5))
+        self.assertAlmostEqual(float(post[0][0]), -2.0, msg="one low: the hint's last row is what it read")
+        self.assertAlmostEqual(float(post[1][0]), 6.0, msg="from the second token on it is back on the task")
+
+    def test_the_hint_rows_themselves_are_never_a_target_column(self):
+        """The reference rides in front of the task, so the pair has to skip its H rows even when they exist."""
+        plain = self.plain_leaf(self.window("w_plain_c3"), list(range(10)))
+        hinted = self.hinted_leaf(self.window("w_hinted_c3"), list(range(6, 16)), 6, extra=tuple(range(6)))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "c3", "plain": plain, "target": hinted, "question_tokens": 10, "shift": 6}]})
+        (_pre, post), report = self.fit(path)
+        one = report["per_item_rows"][0]
+        self.assertEqual((one["rows"], one["shift"]), (10, 6))
+        self.assertEqual([round(float(one), 3) for one in post[:, 0]], [float(k) for k in range(6, 16)])
+
+    def test_a_shift_the_search_cannot_reach_is_skipped_and_said_out_loud(self):
+        """A pair whose hinted window is somewhere else entirely is a skipped pair, not a silent zero-row fit."""
+        plain = self.plain_leaf(self.window("w_plain_d"), list(range(10)))
+        near = self.hinted_leaf(self.window("w_hinted_d1"), list(range(5, 15)), 5)
+        far = self.hinted_leaf(self.window("w_hinted_d2"), list(range(20, 30)), 5)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "ok", "plain": plain, "target": near, "question_tokens": 10, "shift": 5},
+            {"item": "far", "plain": plain, "target": far, "question_tokens": 10, "shift": 5}]})
+        (_pre, _post), report = self.fit(path)
+        self.assertEqual(report["aligned_pairs"], 1, "the pair that aligned still carries the fit")
+        self.assertEqual([one["item"] for one in report["skipped_pairs"]], ["far"])
+        self.assertIn("shift", report["skipped_pairs"][0]["why"])
+
+    def test_two_pairs_concatenate_into_one_fit_round_robin(self):
+        """One ledger row per seat, so every question's rows go into the same fit -- question first, then depth."""
+        pa = self.plain_leaf(self.window("w_plain_e1"), list(range(10)), tag=0.0)
+        ha = self.hinted_leaf(self.window("w_hinted_e1"), list(range(5, 15)), 5)
+        pb = self.plain_leaf(self.window("w_plain_e2"), list(range(8)), tag=50.0)
+        hb = self.hinted_leaf(self.window("w_hinted_e2"), list(range(9, 17)), 9, tag=50.0)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "alpha", "plain": pa, "target": ha, "question_tokens": 10, "shift": 5},
+            {"item": "beta", "plain": pb, "target": hb, "question_tokens": 8, "shift": 9}]})
+        (pre, post), report = self.fit(path)
+        self.assertEqual(report["aligned_pairs"], 2)
+        self.assertEqual(report["rows_used"], 18)
+        self.assertEqual([one["rows"] for one in report["per_item_rows"]], [10, 8])
+        self.assertEqual([one["item"] for one in report["per_item_rows"]], ["alpha", "beta"])
+        self.assertAlmostEqual(float(pre[0][0]), 0.0, msg="the first row has to be alpha's token 0")
+        self.assertAlmostEqual(float(pre[1][0]), 50.0, msg="the second row has to be beta's token 0, not alpha's token 1")
+        self.assertEqual(len([one for one in pre[:, 0] if one >= 50.0]), 8, "beta's eight rows are all in the fit")
+
+    def test_the_row_budget_is_spent_round_robin_across_questions(self):
+        """A long question may not spend the whole budget: --rows 6 out of 18 takes three from each."""
+        pa = self.plain_leaf(self.window("w_plain_f1"), list(range(10)))
+        ha = self.hinted_leaf(self.window("w_hinted_f1"), list(range(5, 15)), 5)
+        pb = self.plain_leaf(self.window("w_plain_f2"), list(range(8)), tag=50.0)
+        hb = self.hinted_leaf(self.window("w_hinted_f2"), list(range(9, 17)), 9, tag=50.0)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "alpha", "plain": pa, "target": ha, "question_tokens": 10, "shift": 5},
+            {"item": "beta", "plain": pb, "target": hb, "question_tokens": 8, "shift": 9}]})
+        (pre, _post), report = self.fit(path, max_rows=6)
+        self.assertEqual(report["rows_used"], 6)
+        self.assertEqual(len([one for one in pre[:, 0] if one >= 50.0]), 3, "--rows 6 is three questions each")
+
+    def test_a_window_the_seat_never_fired_in_is_a_skipped_pair_not_a_dead_run(self):
+        """`l2: dyn` moves seats while the process runs: one empty window cannot sink the other pairs."""
+        plain = self.plain_leaf(self.window("w_plain_g"), list(range(10)))
+        near = self.hinted_leaf(self.window("w_hinted_g1"), list(range(5, 15)), 5)
+        moved = self.hinted_leaf(self.window("w_hinted_g2"), list(range(5, 15)), 5, seat=(40, 449))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "here", "plain": plain, "target": near, "question_tokens": 10, "shift": 5},
+            {"item": "moved", "plain": plain, "target": moved, "question_tokens": 10, "shift": 5}]})
+        (_pre, _post), report = self.fit(path)
+        self.assertEqual(report["aligned_pairs"], 1)
+        self.assertEqual([one["item"] for one in report["skipped_pairs"]], ["moved"])
+        self.assertIn("layer 24 expert 370", report["skipped_pairs"][0]["why"])
+
+    def test_a_manifest_promiseing_another_alignment_is_refused(self):
+        plain = self.plain_leaf(self.window("w_plain_h"), list(range(10)))
+        hinted = self.hinted_leaf(self.window("w_hinted_h"), list(range(5, 15)), 5)
+        path = self.manifest({"alignment_mode": "whole_pass", "pairs": [
+            {"item": "b", "plain": plain, "target": hinted, "question_tokens": 10, "shift": 5}]})
+        with self.assertRaises(SystemExit) as caught:
+            self.fit(path)
+        message = str(caught.exception)
+        self.assertIn("alignment_mode", message)
+        self.assertIn("per_item_suffix", message, "the refusal has to name the mode the tool does read")
+
+    def test_no_pair_matching_at_all_refuses_instead_of_fitting_nothing(self):
+        plain = self.plain_leaf(self.window("w_plain_i"), list(range(10)))
+        far = self.hinted_leaf(self.window("w_hinted_i"), list(range(40, 50)), 40)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "far", "plain": plain, "target": far, "question_tokens": 10, "shift": 5}]})
+        with self.assertRaises(SystemExit) as caught:
+            self.fit(path)
+        self.assertIn("no pair", str(caught.exception))
+
+    def test_a_window_leaf_that_is_not_there_refuses_instead_of_fitting_one_window_against_itself(self):
+        """A pair naming a window the run never wrote has to die, not fall back to self-distillation.
+
+        `tap_files_for` answers an empty list for a glob that matched nothing, and `read_tap` refuses there
+        ("no tap file is there").  Without that refusal the old `--tap` path quietly reads `--tap-target`'s
+        directory fallback (l8b2_distill.py:314-318) as the same window, fits the mother against the mother and
+        answers rc=0 -- a cycle that rotated once more than it planned would have believed it.
+        """
+        plain = self.plain_leaf(self.window("w_plain_m"), list(range(10)))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "m", "plain": plain, "target": os.path.join(self.root, "never_written"),
+             "question_tokens": 10, "shift": 5}]})
+        with self.assertRaises(SystemExit) as caught:
+            self.fit(path)
+        self.assertIn("no tap file is there", str(caught.exception))
+        self.assertIn("never_written", str(caught.exception), "the refusal has to name the window that is missing")
+
+    def test_a_pair_without_a_question_bound_still_joins_on_the_nominal_shift(self):
+        """`question_tokens` is what trims the hint's own rows; a manifest that omits it degrades, it does not mix."""
+        plain = self.plain_leaf(self.window("w_plain_n"), list(range(10)))
+        hinted = self.hinted_leaf(self.window("w_hinted_n"), list(range(5, 15)), 5, extra=tuple(range(5)))
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "n", "plain": plain, "target": hinted, "shift": 5}]})
+        (_pre, post), report = self.fit(path)
+        one = report["per_item_rows"][0]
+        self.assertEqual((one["rows"], one["shift"], one["question_tokens"]), (10, 5, 0))
+        self.assertEqual([round(float(one), 3) for one in post[:, 0]], [float(k) for k in range(5, 15)])
+
+    def test_a_pair_on_two_cards_sums_the_targets_partials(self):
+        """A card's h_post is that card's partial of the down product (kernels.cu:901-907): a pair needs the sum."""
+        tokens = list(range(6))
+        plain = self.plain_leaf(self.window("w_plain_j"), tokens, cards=2)
+        hinted_dir = self.window("w_hinted_j")
+        for card in range(2):
+            per = [(24, 370, 5 + tok, seq, self.np.full(self.DIM, float(tok), dtype=self.np.float16),
+                    self.np.full(self.DIM, float(card + 1) * (tok + 5), dtype=self.np.float16))
+                   for seq, tok in enumerate(tokens)]
+            write_tap(os.path.join(hinted_dir, "l8tap-dim32-card%d.bin" % card), self.DIM, per)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "j", "plain": plain, "target": hinted_dir, "question_tokens": 6, "shift": 5}]})
+        (_pre, post), report = self.fit(path)
+        self.assertEqual(report["pre_cards"], ["l8tap-dim32-card0.bin", "l8tap-dim32-card1.bin"])
+        self.assertEqual(report["target_cards"], ["l8tap-dim32-card0.bin", "l8tap-dim32-card1.bin"])
+        self.assertEqual(report["rows_used"], 6)
+        self.assertEqual(report["problems"], [])
+        for k in range(6):
+            self.assertAlmostEqual(float(post[k][0]), 3.0 * float(k + 5), places=2,
+                                   msg="card0's and card1's partials have to add up")
+
+    def test_two_cards_that_disagree_on_h_pre_say_so(self):
+        """h_pre is the same row of xh on every card that carries the token (l8_tap.cpp), so a disagreement is a bug."""
+        tokens = list(range(6))
+        plain_dir = self.window("w_plain_k")
+        for card in range(2):
+            per = [(24, 370, tok, seq, self.np.full(self.DIM, float(tok) + (3.0 if card else 0.0),
+                                                    dtype=self.np.float16),
+                    self.np.zeros(self.DIM, dtype=self.np.float16)) for seq, tok in enumerate(tokens)]
+            write_tap(os.path.join(plain_dir, "l8tap-dim32-card%d.bin" % card), self.DIM, per)
+        hinted = self.hinted_leaf(self.window("w_hinted_k"), list(range(5, 11)), 5)
+        path = self.manifest({"alignment_mode": "per_item_suffix", "pairs": [
+            {"item": "k", "plain": plain_dir, "target": hinted, "question_tokens": 6, "shift": 5}]})
+        (_pre, _post), report = self.fit(path)
+        self.assertEqual(len(report["problems"]), 6, report["problems"])
+        self.assertIn("two cards disagree", report["problems"][0])

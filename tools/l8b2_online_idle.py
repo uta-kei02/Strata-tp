@@ -206,6 +206,57 @@ def narrow_items(set_path, keep_ids, out_path):
     return out_path, len(out)
 
 
+def leaf_name(item_id):
+    """A question id as one safe file leaf: the ids are readable slugs, and a path must not read them back wrong."""
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in str(item_id or "item"))
+    return cleaned[:64] or "item"
+
+
+def pair_manifest_path(out_dir):
+    """Where one cycle's per-question pairs are written down, for `l8b2_distill.py --tap-pairs`."""
+    return os.path.join(out_dir, "tap_pairs.json")
+
+
+def merge_jsonl(paths, out_path):
+    """Several single-question sets or responses as one file, in the order they were asked."""
+    rows = []
+    for one in paths or []:
+        if os.path.exists(one):
+            rows.extend(pilot.read_jsonl(one))
+    pilot.write_jsonl(out_path, rows)
+    return out_path, len(rows)
+
+
+def pair_seat_totals(windows, key):
+    """{seat: rows} summed over the pair windows.
+
+    `l2: dyn` moves seats between the cards and the tier while the process runs, so a seat can answer three of six
+    questions: the union is what the fit reads, and the number that gates a seat is that union, not one window."""
+    out = {}
+    for one in windows or []:
+        for seat, rows in (one.get(key) or {}).items():
+            out[str(seat)] = int(out.get(str(seat)) or 0) + int(rows or 0)
+    return out
+
+
+def grade_only(port, set_path, responses, json_out, tag):
+    """Grade answers that were already asked, in the shape `pilot.ask_grade` answers.
+
+    The per-question hinted asks are taken by `ask_texts`, which writes the grader's own record shape (l8_teacher's
+    `ask` plus the id), so the hinted side is still scored -- it is scored from the merged per-question files instead
+    of from a second whole-set pass, which would open a thirteenth window and mix it the way 8b-4 did."""
+    lines, rc = pilot.sh([sys.executable, os.path.join(HERE, "l8_teacher.py"), "grade", "--set", set_path,
+                          "--responses", responses, "--json-out", json_out], timeout=900.0)
+    doc = kc.load_json(json_out)[0] if os.path.exists(json_out) else None
+    rows = (doc or {}).get("rows") or []
+    return {"tag": tag, "collect_rc": 0, "grade_rc": rc, "responses": responses, "grade": json_out,
+            "pass_at_1": (doc or {}).get("pass_at_1"), "passed": (doc or {}).get("passed"),
+            "broken": (doc or {}).get("broken"), "answered": (doc or {}).get("answered"),
+            "ok_ids": sorted(str(one.get("id") or "") for one in rows if one.get("ok")),
+            "sha_responses": pilot.md5_of(responses) if os.path.exists(responses) else "",
+            "tail": [str(one) for one in (lines or [])][-3:], "graded_from": "the per-question hinted windows"}
+
+
 def shift_row(before, after, label, gate=False):
     """One side against the other, in one block a person can read: what moved, what fixed, what broke.
 
@@ -387,8 +438,15 @@ def ask_texts(base_url, set_path, out_path, tag, temperature, max_tokens, reason
     for row in rows:
         body = str(row.get("content") or "")
         texts[row["id"]] = body if body.strip() else str(row.get("reasoning_content") or "")
+    prompt_tokens = {}
+    for row in rows:
+        try:
+            prompt_tokens[str(row.get("id") or "")] = int(row.get("prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            prompt_tokens[str(row.get("id") or "")] = 0
     return texts, {"tag": tag, "responses": out_path, "asked": len(rows), "sha_responses": pilot.md5_of(out_path),
                    "out_tokens": sum(int(row.get("completion_tokens") or 0) for row in rows),
+                   "prompt_tokens": prompt_tokens,
                    "elapsed_s": round(sum(float(row.get("elapsed_s") or 0) for row in rows), 1),
                    "problems": problems}
 
@@ -420,7 +478,7 @@ def judge(doc):
         # every key here is one main() really writes.  `apply` and `rollback` used to be spelled here while the run
         # kept `apply_step` / `rollback` in locals, so a refused reload and a failed way back were problems nobody
         # collected; the two confirm asks keep theirs in *_meta, because ask_texts answers (texts, meta).
-        for key in ("idle", "distill", "apply", "rollback", "coding", "shift", "fired", "same_process",
+        for key in ("idle", "pairs", "distill", "apply", "rollback", "coding", "shift", "fired", "same_process",
                     "confirm_before_meta", "confirm_after_meta", "final_health", "stage_stop"):
             problems.extend((doc.get(key) or {}).get("problems") or [])
         if doc.get("aborted"):
@@ -484,6 +542,18 @@ def main(argv=None):
                     help="with a teacher: hint only the questions the before pass got wrong, so the idle window "
                          "spends its rows on answers that carry a correction, instead of restating what was "
                          "already right")
+    ap.add_argument("--align-per-item", dest="align_per_item", action="store_true",
+                    help="take the teacher pairs one question per window -- plain window, rotate, hinted window, "
+                         "rotate -- and hand the solver the pair manifest instead of two whole passes.  It is the "
+                         "default with --focus-failed, because that is where the mix-up showed: 12 questions' "
+                         "token_pos bands pile onto the same 0..95, and the hinted question has moved up behind the "
+                         "teacher's own text (l8b2_pilot.py:622), so 8b-4 distilled 87..96 mixed rows out of "
+                         "1,136..1,334 recorded ones (logs/tmp/s8b8_online/distill_24_370.json)")
+    ap.add_argument("--no-align-per-item", dest="align_per_item_off", action="store_true",
+                    help="keep the 8b-4 spelling: one plain pass, one hinted pass, joined on a bare token_pos")
+    ap.add_argument("--per-item-cap", dest="per_item_cap", type=int, default=6,
+                    help="how many failed questions get a pair of windows each (default 6; 0 or past the end takes "
+                         "all of them).  A pair costs two asks and two 1-3 ms hand-overs")
     ap.add_argument("--eval-set", dest="eval_set", default="",
                     help="a held-out set graded before / after / rolled back beside the experience set: the only way "
                          "to read whether a distilled difference generalised (`--set online_heldout` in "
@@ -539,6 +609,8 @@ def main(argv=None):
         doc["missing"].append("--boot would start %s, which is not the reload build %s (or pass --install-stage)"
                               % (doc["binaries"]["stage_md5"] or "?", STAGE_MD5_WANTED))
 
+    align_plan = (not args.align_per_item_off) and (bool(args.align_per_item) or bool(args.focus_failed))
+    doc["hint"]["align_per_item"] = align_plan
     if args.dry_run:
         doc["cycle"] = [
             "GET  %s/health                       the one process, already running" % base,
@@ -572,6 +644,15 @@ def main(argv=None):
             "the confirm set + the coding set again   fired / fired_rows must have grown, answers must move",
             "POST %s/v1/l2/fold {action:reload}   the way back, still without a restart" % base,
         ]
+        if align_plan:
+            doc["cycle"] = [(one.replace(" --tap <%s> --tap-target <%s>" % (window_glob(tap_dir, 1),
+                                                                           window_glob(tap_dir, 2)),
+                                         " --tap-pairs %s" % pair_manifest_path(args.out_dir))
+                             if str(one).startswith("solver per seat:") else one) for one in doc["cycle"]]
+            doc["cycle"].insert(5, "pairs, one question each (cap %s): ask plain -> rotate -> ask with the reference "
+                                   "in front -> rotate, and the pair manifest carries shift = the endpoint's two "
+                                   "prompt_tokens apart, so the fit reads the same task tokens on both sides instead "
+                                   "of twelve questions piled onto token_pos" % args.per_item_cap)
         dry = list(doc["missing"]) + list(solver.get("problems") or [])
         if not solver.get("path"):
             dry.append("no interpreter this run probed imports torch and gguf: name one with --solver-python")
@@ -678,6 +759,11 @@ def main(argv=None):
             closed_a = close_window("the forward pass")
             startup.extend(closed_a["problems"])
 
+        # What the solver is handed: two whole passes (8b-4) or one pair of windows per failed question (8b-4b).
+        # Both are reported; only the pair form cannot mix two questions' token columns.
+        align = False
+        pairs_doc = {"mode": "off", "manifest": pair_manifest_path(args.out_dir), "asked": 0, "ids": [],
+                     "uncovered": [], "windows": [], "problems": []}
         if not startup:
             want = pilot.teacher_answers(args.teacher_cache) if args.teacher_cache else {}
             from_ref = {}
@@ -728,10 +814,98 @@ def main(argv=None):
             doc["hint"]["referenced"] = len(want)
             doc["hint"]["from_reference"] = len(from_ref)
             doc["hint"]["set"] = os.path.basename(str(hinted_set_path))
-            doc["pass_hinted"] = pilot.ask_grade(port, hinted_set_path, args.out_dir, "hinted", args.max_tokens,
+            align = bool(want) and not args.align_per_item_off and (bool(args.align_per_item)
+                                                                    or bool(args.focus_failed))
+            doc["hint"]["align_per_item"] = align
+            pairs_doc = {"mode": "per_item_suffix" if align else "whole_pass",
+                         "manifest": pair_manifest_path(args.out_dir), "asked": 0, "ids": [], "uncovered": [],
+                         "windows": [], "problems": []}
+            if align:
+                # One question per window on both sides.  Then a row in the plain window can only be that question's
+                # token, the hinted window's same token sits `H` places higher (H = the endpoint's two prompt_tokens
+                # apart), and the pair is joined there -- `l8b2_distill.py:pair_rows`.  Two whole passes joined on a
+                # bare token_pos matched question A's token 3 against question B's token 3 *and* against the teacher's
+                # own text at token 3, which is the 8b-4 row the answers could not learn from.
+                every = [str(item.get("id") or "") for item in lt.load_items(args.coding_set)]
+                failed_ids = sorted(set(every) - set(str(one) for one in (forward.get("ok_ids") or [])))
+                covered = [one for one in failed_ids if str(want.get(one) or "").strip()]
+                pairs_doc["uncovered"] = [one for one in failed_ids if one not in covered]
+                cap = len(covered) if int(args.per_item_cap or 0) <= 0 else min(len(covered), int(args.per_item_cap))
+                chosen = covered[:cap]
+                # A window costs a hand-over at the engine's boundary and a question's worth of patience, so the cap
+                # is real -- and a failure it leaves behind is still a failure nobody taught, which the JSON has to
+                # name instead of letting it disappear between `asked` and `ids`.
+                pairs_doc["over_cap"] = covered[cap:]
+                pairs_doc["uncovered"] = [one for one in failed_ids if one not in set(chosen)]
+                if not chosen:
+                    # Nothing to pair is the shape of a cycle whose teacher covers none of the failures (or failed
+                    # nothing at all).  That is the warning focus_failed already writes, not a dead run: the hinted
+                    # side goes back to the one whole pass, the note says why, and the solver is handed windows 1
+                    # and 2 exactly as 8b-4 handed them.
+                    align = False
+                    pairs_doc["mode"] = "whole_pass"
+                    pairs_doc["note"] = ("nothing was left to pair: %d question(s) failed and %d of them carry a "
+                                         "teacher answer, so the hinted side is one whole pass and the fit reads "
+                                         "windows 1 and 2 as 8b-4 had them" % (len(failed_ids), len(covered)))
+                manifest = []
+                pair_dir = os.path.join(args.out_dir, "pairs")
+                if chosen:
+                    os.makedirs(pair_dir, exist_ok=True)
+                for one in chosen:
+                    safe = leaf_name(one)
+                    single, _n = narrow_items(args.coding_set, [one],
+                                              os.path.join(args.out_dir, "pairs", "%s.plain.jsonl" % safe))
+                    _pt, plain_meta = ask_texts(base, single, os.path.join(args.out_dir, "pairs",
+                                                                           "resp_%s_plain.jsonl" % safe),
+                                                "pair_plain_%s" % safe, args.temperature, args.max_tokens,
+                                                args.reasoning)
+                    plain_win = close_window("the plain window for %s" % one, expect_rows=False)
+                    hinted_single, _c = pilot.hinted_items(single, {one: str(want.get(one) or "")},
+                                                           os.path.join(args.out_dir, "pairs",
+                                                                       "%s.hinted.jsonl" % safe))
+                    _ht, hinted_meta = ask_texts(base, hinted_single, os.path.join(args.out_dir, "pairs",
+                                                                                   "resp_%s_hinted.jsonl" % safe),
+                                                 "pair_hinted_%s" % safe, args.temperature, args.max_tokens,
                                                  args.reasoning)
-            closed_b = close_window("the hinted pass")
-            startup.extend(closed_b["problems"])
+                    hinted_win = close_window("the hinted window for %s" % one, expect_rows=False)
+                    q = int((plain_meta.get("prompt_tokens") or {}).get(one) or 0)
+                    qh = int((hinted_meta.get("prompt_tokens") or {}).get(one) or 0)
+                    if q <= 0 or qh <= q:
+                        pairs_doc["problems"].append(
+                            "pair %s cannot be aligned: the endpoint answered prompt_tokens %s plain and %s hinted, "
+                            "and the teacher's prefix has to add tokens in front of the same task "
+                            "(l8b2_pilot.py:622)" % (one, q, qh))
+                    manifest.append({"item": one, "plain": window_glob(tap_dir, plain_win.get("gen")),
+                                     "target": window_glob(tap_dir, hinted_win.get("gen")),
+                                     "question_tokens": q, "hinted_prompt_tokens": qh, "shift": int(qh) - int(q)})
+                    pairs_doc["windows"].append({"item": one, "plain_gen": plain_win.get("gen"),
+                                                 "hinted_gen": hinted_win.get("gen"), "question_tokens": q,
+                                                 "hinted_prompt_tokens": qh, "shift": int(qh) - int(q),
+                                                 "plain_rows": dict(plain_win.get("seat_rows") or {}),
+                                                 "hinted_rows": dict(hinted_win.get("seat_rows") or {}),
+                                                 "plain_problems": list(plain_meta.get("problems") or []),
+                                                 "hinted_problems": list(hinted_meta.get("problems") or [])})
+                pairs_doc["ids"], pairs_doc["asked"] = chosen, len(chosen)
+                if chosen:
+                    kc.dump_json(pairs_doc["manifest"], {"stage": "8b-4.pairs", "seat_spec": spec,
+                                                         "alignment_mode": "per_item_suffix", "pairs": manifest})
+                    # the hinted side is still graded, from the merged per-question files
+                    merged_set, _ns = merge_jsonl([os.path.join(pair_dir, "%s.hinted.jsonl" % leaf_name(one))
+                                                   for one in chosen],
+                                                  os.path.join(args.out_dir, "set_hinted.jsonl"))
+                    merged_resp, _nr = merge_jsonl([os.path.join(pair_dir, "resp_%s_hinted.jsonl" % leaf_name(one))
+                                                    for one in chosen],
+                                                   os.path.join(args.out_dir, "resp_hinted.jsonl"))
+                    doc["pass_hinted"] = grade_only(port, merged_set, merged_resp,
+                                                    os.path.join(args.out_dir, "grade_hinted.json"), "hinted")
+                    doc["hint"]["set"] = "set_hinted.jsonl (merged from %d single-question pair(s))" % len(chosen)
+                    closed_b = {}
+            if not align:
+                doc["pass_hinted"] = pilot.ask_grade(port, hinted_set_path, args.out_dir, "hinted", args.max_tokens,
+                                                     args.reasoning)
+                closed_b = close_window("the hinted pass")
+                startup.extend(closed_b["problems"])
+            doc["pairs"] = pairs_doc
             # rotate #3 above already opened a fresh window: a fourth hand-over would close a window nothing was
             # ever asked into, spend an exchange at the engine's boundary, and then report its own emptiness as a
             # problem (window_problems counts rows, and it cannot know the window was born empty).
@@ -742,6 +916,12 @@ def main(argv=None):
         if not startup:
             solver_ns = _SolverArgs(args.mother_gguf, args.rank, args.out_dir, port)
             tap_a, tap_b = window_glob(tap_dir, 1), window_glob(tap_dir, 2)
+            tap_pairs = str(pairs_doc.get("manifest") or "") if (align and (pairs_doc.get("ids") or [])) else ""
+            gate_plain = pair_seat_totals(pairs_doc.get("windows"), "plain_rows") if tap_pairs else {}
+            gate_hinted = pair_seat_totals(pairs_doc.get("windows"), "hinted_rows") if tap_pairs else {}
+            distill["tap_source"] = ("the %d per-question pair window(s) in %s"
+                                     % (pairs_doc.get("asked"), os.path.basename(tap_pairs)) if tap_pairs else
+                                     "window 1 (plain) against window 2 (hinted)")
             ledgers = []
             # A dead run's per-seat ledgers must not ride into this cycle's swap: `combine_fold_ledgers` only takes
             # the ones named below, but a leaf left in the run directory is a row somebody could reload next time.
@@ -756,15 +936,17 @@ def main(argv=None):
                 # refusing a 64-byte header (l8b2_distill.py reads tap rows or dies).  `l2: dyn` moves seats between
                 # the cards and the tier while the process runs, so a multi-seat cycle that treated that as fatal
                 # could never finish; the skip is reported and the seats that did fire still get swapped.
-                rows_a = int(((closed_a or {}).get("seat_rows") or {}).get(seat) or 0)
-                rows_b = int(((closed_b or {}).get("seat_rows") or {}).get(seat) or 0)
+                rows_a = int((gate_plain or ((closed_a or {}).get("seat_rows") or {})).get(seat) or 0)
+                rows_b = int((gate_hinted or ((closed_b or {}).get("seat_rows") or {})).get(seat) or 0)
                 if rows_a <= 0 or rows_b <= 0:
-                    why = ("the seat fired on none of this cycle's prompts in window %s, so there is nothing for a "
-                           "fit to read" % ("1" if rows_a <= 0 else "2"))
+                    where = ("the pair windows" if tap_pairs else
+                             "window %s" % ("1" if rows_a <= 0 else "2"))
+                    why = ("the seat fired on none of this cycle's prompts in %s, so there is nothing for a "
+                           "fit to read" % where)
                     # `L8TAP` answers at most eight of the named seats (src/l8_tap.hpp:81 kStatsSeats), so past eight
                     # a missing entry is "not reported", which is not the same fact as "fired 0 times".
-                    reported = set(((closed_a or {}).get("seat_rows") or {})) | set(((closed_b or {}).get("seat_rows")
-                                                                                    or {}))
+                    reported = set(gate_plain or ((closed_a or {}).get("seat_rows") or {})) | set(
+                        gate_hinted or ((closed_b or {}).get("seat_rows") or {}))
                     if seat not in reported and len(seats) > 8:
                         why = ("%s (or the tap simply did not report it: L8TAP answers the first %d of the seats it "
                                "was armed with, src/l8_tap.hpp:81, and this run named %d)"
@@ -773,7 +955,7 @@ def main(argv=None):
                                                      "why": why})
                     continue
                 argv = pilot.distill_argv(seat, solver_ns, tap_a, tap_b, json_out, solver.get("path") or "",
-                                          asset_prefix=seat_asset_prefix(seat))
+                                          asset_prefix=seat_asset_prefix(seat), tap_pairs=tap_pairs)
                 argv += ["--rows", str(args.rows)]
                 lines, rc = pilot.sh(argv, timeout=3600.0)
                 one = {"seat": seat, "rc": rc, "json": json_out, "argv": argv, "ok": False,

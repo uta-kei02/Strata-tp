@@ -624,6 +624,174 @@ def distill(torch, seat, blocks, chans, rows, rank, seed, alpha_zero_only, fit_r
             "worst_abs_over_weights": float(dw.abs().max().item())}
 
 
+SHIFT_SEARCH = 4                            # a hint prefix can gain or lose a token where it meets the task
+
+
+def _seat_maps(spec, layer, expert, dim, what):
+    """(file -> {token: (h_pre, h_post partial)}, the cards that carry the seat, the reader's report).
+
+    `read_tap` already refuses a foreign header, a second format version and a width that belongs to another model;
+    this only answers the two questions a pair needs: which leaves have a row for *this* seat, and what the framing
+    said about them."""
+    files, report = read_tap(spec, layer, expert, dim, what)
+    cards = sorted([name for name, rows in files.items() if rows])
+    return files, cards, report
+
+
+def pair_rows(pre_files, pre_cards, tgt_files, tgt_cards, shift=0, question_tokens=0, search=SHIFT_SEARCH,
+              same_files=False):
+    """One pair's rows: the untapped pass on the left, the teacher-hinted pass on the right, matched *token for token of
+    the same question*.
+
+    The hint rides **in front of** the task (`l8b2_pilot.py:622` builds
+    "Reference solution:\n...\n\n...\n\n<the task itself>"), and `l8_teacher.py` puts `--system` in front of that,
+    so on both sides the task's own token column is the last `Q` positions of the prompt: positions `0..Q-1` for the
+    plain pass and `H..H+Q-1` for the hinted one, `H` being the hint's own token count -- which the runner reads off
+    the endpoint's two `prompt_tokens` answers rather than guessing it.  A bare `token_pos` join therefore did three
+    wrong things at once, and the desk run of 2026-12-29 measured all three: 12 questions' positions pile onto the
+    same `0..95` band, the hinted side's question has moved up by `H`, and its `0..H-1` band is the *teacher's text*.
+    That run distilled 87..96 rows out of 1,136..1,334 recorded ones
+    (`logs/tmp/s8b8_online/distill_24_370.json`: `first_token 1`, `last_token 95`, `tokens_dropped 814`) and the
+    answers did not move.
+
+    So a pair is joined at `target_token = plain_token + shift`, over `plain_token < question_tokens` only -- the
+    hint's own rows are context, not a task the seat was asked to redo.  `shift` comes in as the endpoint's token
+    difference; the +-`search` band exists because a tokeniser may glue the hint's last newline onto the task's first
+    character, which moves the whole column by one.  It is only ever spent to get **more** rows: a shift that matches
+    as many rows as the nominal one loses to it, and `same_files` (self-distillation, where there is no hint to
+    shift) never searches at all.
+
+    Returns (h_pre rows, h_post target rows, what the alignment answered).
+    """
+    import numpy as np
+    nominal, bound = int(shift), int(question_tokens or 0)
+    problems = []
+    keys_pre = set.intersection(*[set(pre_files[name]) for name in pre_cards])
+    keys_tgt = set.intersection(*[set(tgt_files[name]) for name in tgt_cards])
+    if bound > 0:
+        keys_pre = set(tok for tok in keys_pre if 0 <= tok < bound)
+    moves = [0] if (same_files or int(search) <= 0) else list(range(-int(search), int(search) + 1))
+    best = None
+    for delta in moves:
+        where = nominal + int(delta)
+        toks = sorted(tok for tok in keys_pre if (tok + where) in keys_tgt)
+        ranked = (-len(toks), abs(int(delta)))
+        if best is None or ranked < best[0]:
+            best = (ranked, where, toks)
+    (_, chosen, tokens) = best
+    xs, ys = [], []
+    for tok in tokens:
+        xs.append(pre_files[pre_cards[0]][tok][0])
+        for name in pre_cards[1:]:
+            other = pre_files[name][tok][0]
+            if not np.array_equal(other, xs[-1]):
+                problems.append("token %d: two cards disagree on h_pre in %s" % (tok, name))
+        ys.append(sum(tgt_files[name][tok + chosen][1] for name in tgt_cards))
+    return xs, ys, {"shift": int(chosen), "nominal_shift": int(nominal), "searched": int(search) if not same_files
+                    else 0, "rows": len(tokens), "question_tokens": bound,
+                    "plain_rows_recorded": len(keys_pre), "target_rows_recorded": len(keys_tgt),
+                    "tokens_dropped": (len(keys_pre) - len(tokens)) + (len(keys_tgt) - len(tokens)),
+                    "first_token": int(tokens[0]) if tokens else None,
+                    "last_token": int(tokens[-1]) if tokens else None, "problems": problems}
+
+
+def tap_pairs_input(manifest_path, layer, expert, dim, max_rows):
+    """((h_pre rows, h_post target rows), report) from a per-question pair manifest -- the `--tap-pairs` path.
+
+    The manifest is what the live cycle writes when it takes one question per window (`l8b2_online_idle.py`):
+    `{"alignment_mode": "per_item_suffix", "pairs": [{"item", "plain", "target", "question_tokens", "shift"}, ...]}`.
+    Each pair names a window of its own, so a token in it can only be that question's token; `pair_rows` then does the
+    suffix shift.  Every pair's rows are concatenated into one fit -- one difference per seat, learned over all the
+    failed questions at once, which is what the fold can carry (one ledger row per seat).  With more rows than
+    `--rows` allows the rows are taken round-robin across questions, so a long question cannot spend the whole budget
+    and a short one is not silently dropped.
+
+    A pair this seat never fired in is *not* a failure: `l2: dyn` moves seats between the cards and the tier while the
+    process runs, and the run that treats one empty window as fatal can never finish (the Step 8b-3 lesson).  It is
+    listed under `skipped_pairs` with its row counts, and the pairs that did fire carry the fit."""
+    import numpy as np
+    with open(manifest_path, encoding="utf-8") as fh:
+        try:
+            doc = json.load(fh)
+        except ValueError as exc:
+            raise SystemExit("%s is not JSON (%s), and a pair manifest is what tells one question's rows from "
+                             "another's" % (manifest_path, exc))
+    mode = str(doc.get("alignment_mode") or "")
+    if mode != "per_item_suffix":
+        raise SystemExit("%s answers alignment_mode %r, and this tool only reads %r: per-question windows joined on "
+                         "the task's shared token suffix (pair_rows)" % (manifest_path, mode, "per_item_suffix"))
+    groups, per_item, skipped, problems = [], [], [], []
+    dropped, cards_pre, cards_tgt = 0, [], []
+    for pair in doc.get("pairs") or []:
+        item = str(pair.get("item") or "?")
+        plain, target = str(pair.get("plain") or ""), str(pair.get("target") or "")
+        if not plain or not target:
+            problems.append("pair %s names plain=%r target=%r: a pair is two closed windows, and one of them is "
+                            "missing" % (item, plain, target))
+            continue
+        pre_files, pre_cards, pre_rep = _seat_maps(plain, layer, expert, dim, "pair %s plain window" % item)
+        same = (target == plain)
+        tgt_files, tgt_cards, tgt_rep = (pre_files, pre_cards, pre_rep) if same \
+            else _seat_maps(target, layer, expert, dim, "pair %s hinted window" % item)
+        problems.extend(pre_rep.get("truncated") or [])
+        if not same:
+            problems.extend(tgt_rep.get("truncated") or [])
+        cards_pre.extend(pre_cards)
+        cards_tgt.extend(tgt_cards)
+        if not pre_cards or not tgt_cards:
+            skipped.append({"item": item, "why": "%s carries no row for layer %d expert %d: the seat moved out from "
+                                                 "under this window (l2: dyn), so there is nothing to pair"
+                            % ("the plain window" if not pre_cards else "the hinted window", layer, expert),
+                            "plain_rows": sum(len(v) for v in pre_files.values() if v),
+                            "hinted_rows": sum(len(v) for v in tgt_files.values() if v)})
+            continue
+        xs, ys, info = pair_rows(pre_files, pre_cards, tgt_files, tgt_cards, shift=int(pair.get("shift") or 0),
+                                 question_tokens=int(pair.get("question_tokens") or 0),
+                                 search=int(pair.get("shift_search", SHIFT_SEARCH)), same_files=same)
+        problems.extend(info["problems"])
+        dropped += int(info["tokens_dropped"])
+        one = {"item": item, "rows": int(info["rows"]), "shift": int(info["shift"]),
+               "nominal_shift": int(info["nominal_shift"]), "question_tokens": int(info["question_tokens"]),
+               "plain_rows_recorded": int(info["plain_rows_recorded"]),
+               "hinted_rows_recorded": int(info["target_rows_recorded"]),
+               "first_token": info["first_token"], "last_token": info["last_token"],
+               "plain_window": plain, "hinted_window": target}
+        per_item.append(one)
+        if not xs:
+            skipped.append({"item": item, "why": "no plain token of this question has a hinted row at shift %d "
+                                                 "(nominal %d): the hint prefix moved the task by more than the "
+                                                 "search covers, or the seat answered one pass and not the other"
+                            % (info["shift"], info["nominal_shift"]),
+                            "plain_rows": int(info["plain_rows_recorded"]),
+                            "hinted_rows": int(info["target_rows_recorded"])})
+            continue
+        groups.append((xs, ys))
+    take, cap = [], max(1, int(max_rows))
+    for depth in range(max([len(one[0]) for one in groups], default=0)):
+        for xs, ys in groups:
+            if depth < len(xs):
+                take.append((xs[depth], ys[depth]))
+                if len(take) >= cap:
+                    break
+        if len(take) >= cap:
+            break
+    if not take:
+        raise SystemExit("layer %d expert %d: no pair in %s hands this seat a matched token, so there is nothing to "
+                         "fit (%d pair(s) asked, %d skipped)"
+                         % (layer, expert, os.path.basename(manifest_path), len(per_item) + len(skipped),
+                            len(skipped)))
+    xs = np.stack([one[0] for one in take])
+    ys = np.stack([one[1] for one in take])
+    report = {"alignment_mode": "per_item_suffix", "manifest": manifest_path, "aligned_pairs": len(groups),
+              "pairs_asked": len(per_item), "per_item_rows": per_item, "skipped_pairs": skipped,
+              "rows_used": len(take), "tokens_dropped": int(dropped),
+              "first_token": min([one["first_token"] for one in per_item if one["first_token"] is not None],
+                                 default=None),
+              "last_token": max([one["last_token"] for one in per_item if one["last_token"] is not None], default=None),
+              "pre_cards": sorted(set(cards_pre)), "target_cards": sorted(set(cards_tgt)), "problems": problems}
+    return (xs, ys), report
+
+
 def refuse_mother_write(path, mother_leaves, what):
     """The absolute path of one of our own small files, or a refusal when it names a mother leaf.
 
@@ -741,7 +909,9 @@ def main(argv=None):
     ap.add_argument("--out-dir", dest="out_dir", required=True, help="where the diff, banks and ledger go")
     ap.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     ap.add_argument("--rank", type=int, default=DEFAULT_RANK,
-                    help="rank of the delta: <= %d for the fold path, <= %d for the encoder (default %d)"
+                    help="rank of the delta: <= %d for the fold path, <= %d for the encoder (default %d).  With "
+                         "--make-base one seat carries rank 1 -- the basis is the delta bank's meta row, so rank N "
+                         "needs a bank of N seat rows (bank_split.hpp:2475)"
                          % (RANK_MAX_FOLD, RANK_MAX_ENCODE, DEFAULT_RANK))
     ap.add_argument("--fit-rounds", dest="fit_rounds", type=int, default=12,
                     help="compass-search rounds per coefficient fit")
@@ -756,6 +926,11 @@ def main(argv=None):
                                              "(src/l8_tap_rules.hpp:43-52)")
     ap.add_argument("--tap-target", dest="tap_target", default="",
                     help="and where the teacher-hint run recorded it; empty means the same files, self-distillation")
+    ap.add_argument("--tap-pairs", dest="tap_pairs", default="",
+                    help="a per-question pair manifest (l8b2_online_idle.py writes it): one plain window and one "
+                         "hinted window per failed question, joined on the task's shared token suffix "
+                         "(pair_rows).  It wins over --tap / --tap-target, because joining two whole passes on a "
+                         "bare token_pos is how 8b-4 distilled 12 questions against each other")
     ap.add_argument("--alpha-zero-only", dest="alpha_zero_only", action="store_true",
                     help="skip the optimization and crystallize the zero delta, the 8b-1 equivalence check")
     ap.add_argument("--make-base", dest="make_base", action="store_true",
@@ -791,6 +966,20 @@ def main(argv=None):
     layer, expert = parse_seat(args.seat)
     if not args.make_base and not (args.base_bank and args.base_idx):
         raise SystemExit("a delta has to add itself onto whole rows: give --make-base, or --base-bank and --base-idx")
+    if args.make_base and int(args.rank) > 1:
+        # `--make-base` cuts *this* seat's identity row, so the delta bank this run can cut carries one row -- and the
+        # low-rank basis lives in that bank's meta row, which `encode-delta` bounds by count x the diff's row width
+        # (bank_split.hpp:2475, bank128.hpp:1726-1731: "row 1000000000 reaches outside the source's payload range").
+        # Refusing at the cut is what the RTX 5070 measured on the run's own activations
+        # (logs/tmp/s8b9_gpu/summary_before_early_refusal.json): rank 1 crystallized (96 rows, 23.5% MSE removed,
+        # 519 MiB, CRC clean), rank 4 and rank 8 fitted further (37.5% / 46.2%) and were then refused there, and
+        # rank 8 also stepped outside the 768 MiB frame at 799 MiB.  Twenty-four seconds of fork and fit per seat,
+        # for a bank that could not be written: say it before them, not after.
+        raise SystemExit("--make-base cuts one identity row, so the delta bank of this run carries one seat row, and "
+                         "rank %d asks that bank's meta for %d basis rows: only a fork of %d seats into one bank can "
+                         "hold it (fork it with tools/l8_fork.py --seats and pass that bank with --base-bank / "
+                         "--base-idx), or ask for --rank 1 (bank_split.hpp:2475, bank128.hpp:1726-1731)"
+                         % (args.rank, args.rank, args.rank))
 
     guards = gpu_guards(args.device)
     mother = read_seat(args.mother_gguf, layer, expert)
@@ -860,7 +1049,15 @@ def main(argv=None):
         torch.cuda.set_per_process_memory_fraction(MEM_FRACTION, 0)      # guard 3
         torch.cuda.reset_peak_memory_stats()
     pairs, tap_report = None, None
-    if args.tap:
+    if args.tap_pairs:
+        pairs, tap_report = tap_pairs_input(args.tap_pairs, layer, expert, mother["n_model"], args.rows)
+        log("pairs: %d of %d question pair(s) aligned on their shared task suffix, %d row(s) fitted, "
+            "%d token(s) dropped"
+            % (tap_report["aligned_pairs"], tap_report["pairs_asked"], tap_report["rows_used"],
+               tap_report["tokens_dropped"]))
+        for one in tap_report["skipped_pairs"]:
+            log("pair %s: %s" % (one["item"], one["why"]))
+    elif args.tap:
         pairs, tap_report = tap_input(args.tap, args.tap_target, layer, expert, mother["n_model"], args.rows)
         log("tap: %d rows over %d card file(s), %d token(s) dropped"
             % (tap_report["rows_used"], len(tap_report["pre_cards"]), tap_report["tokens_dropped"]))

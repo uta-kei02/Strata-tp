@@ -399,7 +399,7 @@ def resolve_solver_python(explicit="", runner=None, env=None, exe=""):
     return {"path": "", "torch": "", "explicit": bool(explicit), "tried": tried, "problems": problems}
 
 
-def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix=""):
+def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix="", tap_pairs=""):
     """The solver call, spelled once so the plan and the run cannot drift apart.
 
     `--make-base` is not optional: a delta adds itself onto whole rows, and l8b2_distill.py:748-749 refuses the run
@@ -423,9 +423,17 @@ def distill_argv(seat, args, tap_a, tap_b, json_out, solver_python, asset_prefix
     why the Step 8b-3 desk run wrote `logs/tmp/s8b3_online/l8b2-0000.bank128` for seat 24/370 - and a second seat
     would have written over it.  A caller that distills several seats names one prefix per seat; the ledger still
     refers to every leaf through the same two knobs (`${L8B2_OUT}` / `${ZB128_L8_OUT}`), which is what
-    bank128.hpp:1069-1090 (`knob_ref_shape`) and engine.cu's `resolve_ref` allow."""
+    bank128.hpp:1069-1090 (`knob_ref_shape`) and engine.cu's `resolve_ref` allow.
+
+    `tap_pairs` is the Step 8b-4 fix for the other thing the desk run measured: handing the solver one whole plain
+    pass and one whole hinted pass and joining them on `token_pos` matches twelve different questions against each
+    other, and the hinted question has also moved up behind the teacher's own text
+    (l8b2_distill.py:622 puts the reference in front of the task).  A caller that collected one question per window
+    names the pair manifest here instead, and `l8b2_distill.py:tap_pairs_input` joins each pair on the shared task
+    suffix; with it, `--tap` / `--tap-target` are not sent at all, so nobody can read a mixed window back in."""
+    tap_flags = ["--tap-pairs", str(tap_pairs)] if tap_pairs else ["--tap", tap_a, "--tap-target", tap_b]
     return [solver_python or sys.executable, os.path.join(HERE, "l8b2_distill.py"), "--seat", seat, "--mother-gguf",
-            args.mother_gguf, "--rank", str(args.rank), "--tap", tap_a, "--tap-target", tap_b, "--make-base",
+            args.mother_gguf, "--rank", str(args.rank)] + tap_flags + ["--make-base",
             "--keep-work", "--out-dir", args.out_dir, "--json-out", json_out, "--model-id-base", "l8b2-pilot",
             "--delta-ledger", fold_ledger_path(args.out_dir, seat),
             *(["--asset-prefix", str(asset_prefix)] if asset_prefix else []),
