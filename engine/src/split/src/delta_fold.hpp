@@ -79,6 +79,19 @@ inline bool seat_free() {
 // stands in the arena.  Off, this reads exactly `taken && off >= 0`, which is the line fold_plan() had.
 inline bool row_is_candidate(bool seats, bool taken, long long off) { return taken && (off >= 0 || seats); }
 
+// Step 8b-5b: the decode window's door, as three bools and nothing else.
+//
+// A decode window used to ask the tier whether it was folding, and at that moment the tier had not been wired yet.
+// engine.cu:888 opens the decode worker inside the per-card loop, while the prompt path wires the tier later still
+// (engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872), so on the machine of 2026-12-29 that answer was
+// false for the life of the process: the window's three tables were never opened, and a tier that added its
+// difference 240 times over a prompt added it 0 times over the answer (logs/tmp/s8b12_online/run.json, and
+// `fired` beside it).  So the window arms from the knobs -- the fold switch, the ledger that wrote the difference
+// down, and FNX_PF_DELTA_FOLD_DEC -- and never from the tier's `fold_on`.  The per-round question stays where the
+// device state is: l2_pf.hpp's dec_fold_wanted() reads fold_on and this layer's counts, so a tier that refused the
+// fold, for want of room or of a ledger, costs a decode round one bool and no bytes beyond those three tables.
+inline bool dec_window_armed(bool fold, bool swap, bool dec) { return fold && swap && dec; }
+
 // rank <= FNX_PF_DELTA_FOLD_RANK, clamped to 1..DA_RANK_MAX. The rank cap is a *safety* ceiling as much as a cost
 // one: the tab that carries a row's coefficients is a fixed array of DA_RANK_MAX floats, and a kernel that had to
 // read its rank from memory would be a kernel with one more dependent load per element.

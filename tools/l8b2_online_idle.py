@@ -59,8 +59,12 @@ import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger he
 # that was still missing: the same LOWRANK_DELTA added onto a *decode* window too (src/l2_dec.cu's fold_window),
 # counted apart from the prompt pass as `dec_fired` / `dec_fired_rows`.  Gate B: cuobjdump -arch sm_75 against
 # logs/tmp/s3i_res.txt, 0 diff lines, 3,542 symbols unchanged, 0 added symbols, 0 new kernels and no new stream
-# (logs/tmp/s8b12_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
-STAGE_MD5_WANTED = "1230bff38f0ca4d0d66490afd2e9f704"   # Gate B of 2026-12-29 (logs/tmp/s8b12_gateB.txt)
+# (logs/tmp/s8b12_gateB.txt).  04112f5a is that with the decode window armed from its three knobs rather than from
+# the tier's own answer: the worker opens at engine.cu:888 while the tier is wired later (engine.cu:1107/1141 ->
+# prefill.cu:1348), so 1230bff3 never allocated the window's tables and answered dec_fired 0 beside a prompt-side
+# fired of 240 (logs/tmp/s8b12_online/run.json).  Gate B again 0 diff lines and 3,542 symbols unchanged
+# (logs/tmp/s8b13_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
+STAGE_MD5_WANTED = "04112f5a212f74a7dae866b0fb50257a"   # Gate B of 2026-12-29 (logs/tmp/s8b13_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
@@ -793,7 +797,7 @@ def main(argv=None):
     doc["missing"] = [label for label, path in need if not os.path.exists(path)]
     doc["binaries"] = {"stage_md5": pilot.md5_of(pilot.STAGE_BIN), "stage_md5_wanted": STAGE_MD5_WANTED,
                        "ship_md5": pilot.md5_of(pilot.SHIP_BIN), "ship_md5_wanted": SHIP_MD5_WANTED,
-                       "gate_b_log": os.path.join(WORK, "logs", "tmp", "s8b12_gateB.txt")}
+                       "gate_b_log": os.path.join(WORK, "logs", "tmp", "s8b13_gateB.txt")}
     if doc["binaries"]["ship_md5"] != SHIP_MD5_WANTED:
         doc["missing"].append("the shipping binary moved: %s, not %s"
                               % (doc["binaries"]["ship_md5"] or "?", SHIP_MD5_WANTED))

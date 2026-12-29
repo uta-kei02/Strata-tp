@@ -105,10 +105,14 @@ MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-N
 # onto the base it is already standing on (FNX_PF_DELTA_FOLD_SEAT, l2_pf.cu's arena_base_holds).  Gate B: cuobjdump
 # -arch sm_75 against logs/tmp/s3i_res.txt still 0 diff lines, 3,542 symbols unchanged, 0 new kernels.  1230bff3 is
 # that plus the difference riding a decode window as well (src/l2_dec.cu's fold_window, counted as `dec_fired`), and
-# it is the same 0 diff lines with no new kernel (logs/tmp/s8b12_gateB.txt).  The stage leaf is a symlink into
+# it is the same 0 diff lines with no new kernel (logs/tmp/s8b12_gateB.txt).  04112f5a is that with the decode window
+# armed from its three knobs instead of from a tier that is wired after it -- engine.cu:888 opens the worker before
+# engine.cu:1107/1141 reaches prefill.cu:1348 -- which is why a boot that folded 240 times over a prompt reported
+# dec_fired 0 (logs/tmp/s8b12_online/run.json); same 0 diff lines, same 3,542 symbols, no new kernel
+# (logs/tmp/s8b13_gateB.txt).  The stage leaf is a symlink into
 # build_sm75, so Gate B moving is what moves it; the
 # shipping binary next door is never touched.
-STAGE_MD5_WANTED = "1230bff38f0ca4d0d66490afd2e9f704"   # Gate B of 2026-12-29 (logs/tmp/s8b12_gateB.txt)
+STAGE_MD5_WANTED = "04112f5a212f74a7dae866b0fb50257a"   # Gate B of 2026-12-29 (logs/tmp/s8b13_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 
 # The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not

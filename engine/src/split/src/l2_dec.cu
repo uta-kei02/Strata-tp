@@ -5,6 +5,8 @@
 #include "kernels.hpp"
 #include "l2_offload.hpp"
 #include "l2_pf.hpp"
+#include "delta_fold.hpp"      // Step 8b-5b: dec_window_armed(), the door a decode window arms from
+#include "l2_evac_book.hpp"    // ... and FNX_PF_DELTA_SWAP, the ledger that wrote the difference down
 #include "model.hpp"
 #include "dec_stats.hpp"
 #include "l2_sim_trace.hpp"
@@ -743,13 +745,29 @@ bool open(int card, Model& m, CpuMoeBox* hbox) {
         // Step 8b-5: a run that armed the difference (FNX_PF_DELTA_FOLD, with FNX_PF_DELTA_FOLD_DEC=0 to keep the
         // prompt-only shape it had until now) also asks for the three small tables a folded decode window needs. A run
         // that never armed it -- every shipping run, the 8010 included -- does not reach this line's allocations at
-        // all: fold_armed() answers false and the bytes on the tier are the bytes they were. Out of room here is not
+        // all: the knobs answer off and the bytes on the tier are the bytes they were. Out of room here is not
         // fatal and does not turn the tier off: the fold is dropped and the windows answer as they did a moment ago.
-        g.fold_dec = l2::pf::fold_armed() && env_int("FNX_PF_DELTA_FOLD_DEC", 1) != 0;
+        //
+        // Step 8b-5b: the door is the knobs, and never the tier's own answer.  Asking l2::pf::fold_armed() here looked
+        // reasonable and was wrong: this open() runs at engine.cu:888, inside the per-card loop, while the tier is
+        // wired later still by engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872.  fold_armed() was false at
+        // this line for the life of the process, so the three tables below were never opened and the fold never ran:
+        // the tier of logs/tmp/s8b12_online added its difference 240 times over a prompt and 0 times over the answer
+        // that prompt wrote.  The per-round question stays with the tier -- l2_pf.hpp's dec_fold_wanted() reads
+        // fold_on and this layer's counts -- so a tier that refused the fold, for want of room or of a ledger, keeps
+        // the shape it had and costs a decode round one bool.
+        g.fold_dec = deltafold::dec_window_armed(deltafold::on(), evac::pf_delta_swap(),
+                                                 env_int("FNX_PF_DELTA_FOLD_DEC", 1) != 0);
         if (g.fold_dec && !open_fold_tables(&g.h16, &g.hbjn, &g.fbdn)) {
             std::fprintf(stderr, "fnx: l2dec: fold off: no room on the tier for a window's difference%c", 10);
             g.fold_dec = false;
         }
+        // Said once per process, and only for a run that armed it: whoever reads a boot log can tell without waiting
+        // for a counter whether this process has a difference to add over a decode answer at all.  Off is silent,
+        // which is what the 8010's log has always been.
+        if (g.fold_dec)
+            std::fprintf(stderr, "fnx: l2dec: fold armed: a decode window adds this tier's difference over its down"
+                                 " answer (the tier is wired after this open, so every round asks it again)%c", 10);
         if (bad) {
             std::fprintf(stderr, "fnx: l2dec: off: no room on the tier card for its decode tables%c", 10);
             return false;

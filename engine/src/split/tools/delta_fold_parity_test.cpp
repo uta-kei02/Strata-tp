@@ -72,6 +72,15 @@
 //      window's own job record layout, and an activation the fold has to copy for itself. Plus the two rows that
 //      must not move: one nothing was agreed for, and one whose coefficients are all zero.
 //
+//  18. the moment that window is opened (Step 8b-5b) - it is opened at engine.cu:888, inside the per-card loop,
+//      while the tier that owns the difference is wired later by engine.cu:1107/1141 -> prefill.cu:1348 ->
+//      l2_pf.cu:865-872.  Step 8b-5 asked the tier's own `fold_armed()` at that point, so a fold-armed boot opened
+//      the worker with the fold off, never allocated the window's three tables, and answered fired: 240 beside
+//      dec_fired: 0 (logs/tmp/s8b12_online/run.json).  What is pinned here is the arm's only input -- the three
+//      knobs -- asked in the order the engine asks them, with no fold_setup(), no plan and no ledger yet in the
+//      process; and the shape it is asked for, FF 640 cut into two cards of 320 over the model's 2,560 answer rows
+//      (strata-tp.log:93,98's `ff_slice=320`), whose band must be exactly that slice wide and that tall.
+//
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
 #include <algorithm>
@@ -89,12 +98,15 @@
 #include "delta_apply.hpp"
 #include "delta_decode.hpp"
 #include "delta_fold.hpp"
+#include "env.hpp"              // Step 8b-5b: the same env_int() l2_dec.cu reads FNX_PF_DELTA_FOLD_DEC with
+#include "l2_evac_book.hpp"     // ... and FNX_PF_DELTA_SWAP, the ledger a difference was written down in
 #include "pf_pass_stats.hpp"
 #include "l2_bank_class.hpp"
 #include "l2_naturalize.hpp"
 
 namespace dfold = fnx::deltafold;
 namespace nat = fnx::nat;
+namespace evac = fnx::l2::evac;
 using fnx::DeltaBand;
 using fnx::DeltaTab;
 using fnx::DeltaChanTab;
@@ -2137,10 +2149,74 @@ static void knob_check() {
                              (wrong.empty() ? std::string() : ": " + wrong));
 }
 
+// ------------------------------------------------------------------ 18. the decode window's door, at the moment it opens
+//
+// l2_dec.cu's open() is called at engine.cu:888, inside the per-card loop; the tier that owns the difference is
+// wired later, by engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872.  Asking the tier's own fold_armed()
+// at that point (Step 8b-5) answered false for the life of the process, so the worker never opened its three
+// tables and the fold never ran: the boot of 2026-12-29 printed `fired: 240` and `dec_fired: 0` in the same file
+// (logs/tmp/s8b12_online/run.json).  Children, because FNX_PF_DELTA_FOLD is latched once per process.
+struct DecArmSet {
+    const char* fold;   // FNX_PF_DELTA_FOLD
+    const char* swap;   // FNX_PF_DELTA_SWAP
+    const char* dec;    // FNX_PF_DELTA_FOLD_DEC
+    bool expect;
+};
+
+static int dec_arm_child(const DecArmSet& k) {
+    if (k.fold) ::setenv("FNX_PF_DELTA_FOLD", k.fold, 1);
+    else ::unsetenv("FNX_PF_DELTA_FOLD");
+    if (k.swap) ::setenv("FNX_PF_DELTA_SWAP", k.swap, 1);
+    else ::unsetenv("FNX_PF_DELTA_SWAP");
+    if (k.dec) ::setenv("FNX_PF_DELTA_FOLD_DEC", k.dec, 1);
+    else ::unsetenv("FNX_PF_DELTA_FOLD_DEC");
+    // Nothing is wired: no fold_setup(), no plan, no row noted, no device in sight.  This is the expression
+    // l2_dec.cu answers `g.fold_dec` with, kept here word for word, asked at engine.cu:888's moment.
+    const bool armed = dfold::dec_window_armed(dfold::on(), evac::pf_delta_swap(),
+                                               fnx::env_int("FNX_PF_DELTA_FOLD_DEC", 1) != 0);
+    if (armed != k.expect) {
+        std::fprintf(stderr, "dec arm: fold=%s swap=%s dec=%s armed %d, wanted %d%c",
+                     k.fold ? k.fold : "(unset)", k.swap ? k.swap : "(unset)", k.dec ? k.dec : "(unset)",
+                     (int) armed, (int) k.expect, 10);
+        std::fflush(stderr);
+        return 1;
+    }
+    return 0;
+}
+
+static void dec_arm_check() {
+    static const DecArmSet SETS[] = {
+        {nullptr, "1", nullptr, false},   // the master switch off: no window, whatever else the environment says
+        {"1", nullptr, nullptr, false},   // nobody wrote a difference down: there is nothing to add
+        {"1", "1", nullptr, true},        // the shape of logs/tmp/s8b12_online: armed, and the tier not wired yet
+        {"1", "1", "0", false},           // FNX_PF_DELTA_FOLD_DEC=0 keeps the prompt-only shape it had until 8b-5
+        {"0", "1", nullptr, false},       // exactly "1" means on, and "0" is not that
+        {"1", "0", nullptr, false},       // ... and the same for the ledger beside it
+    };
+    std::string wrong;
+    std::fflush(nullptr);
+    for (const DecArmSet& k : SETS) {
+        const pid_t pid = ::fork();
+        if (pid == 0) _exit(dec_arm_child(k));
+        int st = 0;
+        const bool ok = pid > 0 && ::waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (!ok)
+            wrong += wrong.empty()
+                         ? std::string("fold=") + (k.fold ? k.fold : "(unset)") + " swap=" +
+                               (k.swap ? k.swap : "(unset)") + " dec=" + (k.dec ? k.dec : "(unset)")
+                         : std::string(", ") + (k.fold ? k.fold : "(unset)") + "/" +
+                               (k.swap ? k.swap : "(unset)") + "/" + (k.dec ? k.dec : "(unset)");
+    }
+    check(wrong.empty(), "a decode window arms from its three knobs alone, at the moment it opens -- before the"
+                             " tier has been wired, so init order cannot put the difference out of reach" +
+                             (wrong.empty() ? std::string() : ": " + wrong));
+}
+
 int main() {
     // First thing, before this process has asked: a child forked after the parent asks would inherit the parent's
     // latch and answer the wrong thing with a straight face.
     knob_check();
+    dec_arm_check();   // also before this process latches FNX_PF_DELTA_FOLD, for the same reason
     ::setenv("FNX_PF_DELTA_FOLD", "1", 1);
     ::setenv("FNX_PF_DELTA_FOLD_RANK", "8", 1);
     ::setenv("FNX_PF_DELTA_FOLD_MIB", "128", 1);
@@ -2197,6 +2273,43 @@ int main() {
                 check(false, "wide bands: " + berr);
         } else
             check(false, "wide shape: " + err);
+    }
+
+    {
+        // The shape this machine actually runs, said as a case of its own: FF 640 cut into two cards of 320
+        // (`ff_slice=320` on both cards, logs/tmp/s8b12_online/strata-tp.log:93,98) over the model's 2560 answer
+        // rows.  These are the exact figures dec_fold_apply() compares a window against -- the band's columns
+        // against the caller's `x_stride`, its rows against its `out_stride` -- and a decode window hands both from
+        // this card's own down descriptor (l2_dec.cu's fold_window), so the band and the GEMM have to name the same
+        // 320 x 2560.  A band that names another card's slice adds one expert's difference into another's
+        // activation, which is the failure this case exists to refuse.
+        Shape sh;
+        sh.ffn = 640;
+        sh.n_in = 2560;
+        std::string err;
+        if (sh.build({{0, 320}, {320, 640}}, err)) {
+            check(sh.geo.chans == 4915200u, "this model's own row: " + std::to_string(sh.geo.chans) + " channels");
+            bool dn_exact = true, gu_exact = true;
+            for (int t = 0; t < 2; ++t) {
+                DeltaBand dn, gu;
+                std::string berr;
+                if (!dfold::band_dn(sh.geo, t, dn, berr)) {
+                    dn_exact = false;
+                    check(false, "machine down band on card " + std::to_string(t) + ": " + berr);
+                } else if (dn.ncols != 320 || dn.rows_out != 2560 || dn.split_at != dn.rows_out)
+                    dn_exact = false;
+                if (!dfold::band_gu(sh.geo, t, gu, berr)) {
+                    gu_exact = false;
+                    check(false, "machine gate|up band on card " + std::to_string(t) + ": " + berr);
+                } else if (gu.ncols != 2560 || gu.rows_out != 640 || gu.split_at != 320)
+                    gu_exact = false;
+            }
+            check(dn_exact, "a decode window's down band is its card's 320 FF columns by the model's 2560 answer rows");
+            check(gu_exact, "and its gate|up band is 2560 wide, this card's 320 gate rows then its 320 up rows");
+            cover(sh, "machine");
+            dec_window_check(sh, "machine");
+        } else
+            check(false, "machine shape: " + err);
     }
 
     // 4. half precision

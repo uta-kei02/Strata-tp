@@ -210,6 +210,11 @@ bool fold_reload_boundary();
 // kinds the tier keeps (low-rank, masked, plane), because dec_fold_apply() below launches whichever a layer has.
 // False here means a decode round may skip the whole fold without looking at its own buffers -- including after a
 // rollback, whose boundary zeroes every layer count.
+//
+// This is the *per-round* gate, and it is deliberately not the arm. A decode window is opened before this tier is
+// wired (engine.cu:888 against engine.cu:1107/1141 -> prefill.cu:1348 -> l2_pf.cu:865-872), so the worker arms from
+// delta_fold.hpp's dec_window_armed() -- the three knobs -- and asks this every round. Reading fold_on at open time
+// is what left the tier of logs/tmp/s8b12_online adding 240 times over a prompt and 0 times over its answer.
 bool dec_fold_wanted(int layer);
 
 // Add this layer's difference onto one decode window's down answer. The tier's *own* tables are what gets read: the
