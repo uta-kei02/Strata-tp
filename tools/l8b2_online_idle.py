@@ -615,7 +615,8 @@ def judge(doc):
         # every key here is one main() really writes.  `apply` and `rollback` used to be spelled here while the run
         # kept `apply_step` / `rollback` in locals, so a refused reload and a failed way back were problems nobody
         # collected; the two confirm asks keep theirs in *_meta, because ask_texts answers (texts, meta).
-        for key in ("idle", "pairs", "distill", "apply", "rollback", "coding", "shift", "fired", "same_process",
+        for key in ("idle", "pairs", "distill", "apply", "decision", "rollback", "coding", "shift", "fired",
+                    "same_process",
                     "confirm_before_meta", "confirm_after_meta", "final_health", "stage_stop"):
             problems.extend((doc.get(key) or {}).get("problems") or [])
         if doc.get("aborted"):
@@ -699,7 +700,11 @@ def plan_doc(args, seats, spec, port, base, solver):
                              "field, so the seed is recorded and not sent"},
         "guards": {"uuid": b2.GPU_UUID, "free_mib_floor": b2.VRAM_FLOOR_MIB, "fraction": b2.MEM_FRACTION,
                    "peak_budget_mib": b2.PEAK_BUDGET_MIB},
-        "sets": {"coding": args.coding_set, "confirm": args.confirm_set, "eval": args.eval_set},
+        "sets": {"coding": args.coding_set, "confirm": args.confirm_set, "eval": args.eval_set,
+                 "max_tokens_floor": int(args.coding_max_tokens or 0)},
+        "adopt": {"keep_on_pass": bool(args.keep_on_pass or args.promote_dir),
+                  "promote_dir": args.promote_dir or os.path.join(args.out_dir, "adopted"),
+                  "rollback_ledger": args.rollback_ledger, "min_gain": float(args.min_gain)},
         "hint": {"teacher_cache": args.teacher_cache, "allow_self_hint": bool(args.self_hint),
                  "reference_teacher": bool(args.reference_teacher), "focus_failed": bool(args.focus_failed)},
         "distill_code_tokens": bool(args.code_tokens), "code_tokens_max_new": int(args.code_tokens_max_new),
@@ -709,7 +714,10 @@ def plan_doc(args, seats, spec, port, base, solver):
     }
 
 
-def main(argv=None):
+def build_parser():
+    """The cycle's own command line, in one place: `l8b2_idle_loop.py` builds its cycles out of this, and a
+    flag it hands over that the cycle does not know would otherwise only show up on a live engine.
+    """
     ap = argparse.ArgumentParser(description="Step 8b-3: distil in the idle window and hot-swap the delta into the "
                                              "same inference process, with no restart.")
     ap.add_argument("--base-url", dest="base_url", default="http://127.0.0.1:8002",
@@ -776,9 +784,36 @@ def main(argv=None):
     ap.add_argument("--install-stage", dest="install_stage", action="store_true",
                     help="with --boot: copy the Gate B stage over the stage copy first (never the shipping binary)")
     ap.add_argument("--keep", action="store_true", help="leave the banks, ledgers and tap leaves where they are")
+    ap.add_argument("--coding-max-tokens", dest="coding_max_tokens", type=int, default=0,
+                    help="a floor for the question sets' own max_tokens (0 keeps each item's number).  An answer "
+                         "cut off inside a code block grades as a SyntaxError: 512 did that to seven questions on "
+                         "2026-12-29 (logs/tmp/s8b15_hot6), so the online sets ship at 1024 and this raises them "
+                         "again without editing a shipped set")
+    ap.add_argument("--keep-on-pass", dest="keep_on_pass", action="store_true",
+                    help="when the cycle passes its own gate (see `decision`), do NOT roll back: the difference "
+                         "stays loaded and its banks and ledger are certified under --promote-dir.  Without this "
+                         "flag the cycle behaves exactly as 8b-3 always did -- back to the mother, banks swept")
+    ap.add_argument("--promote-dir", dest="promote_dir", default="",
+                    help="where an adopted cycle's banks and ledger go (default <out-dir>/adopted).  It has to sit "
+                         "under the boot's L8B2_OUT: a fold ledger names its banks ${L8B2_OUT}/... and "
+                         "bank128.hpp's resolve_ref (:1093-1108) refuses an absolute path outright, so a copy "
+                         "outside the run's own directory is a ledger nothing can reload")
+    ap.add_argument("--rollback-ledger", dest="rollback_ledger", default="",
+                    help="the ledger to reload when this cycle is rejected -- normally the last adopted one "
+                         "(<state>/adopted/gen_NNNN/fold_source_adopted.txt).  Unset means the boot's own empty "
+                         "ledger, which is the mother: 8b-3's behaviour, kept")
+    ap.add_argument("--min-gain", dest="min_gain", type=float, default=0.0,
+                    help="how much pass@1 has to move up for --keep-on-pass to adopt (default: any positive move)")
     ap.add_argument("--json-out", dest="json_out", default="")
     ap.add_argument("--dry-run", dest="dry_run", action="store_true")
-    args = ap.parse_args(argv)
+
+
+    return ap
+
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     started = time.time()
     seats = [one.strip() for one in str(args.seat).split(",") if one.strip()]
@@ -836,10 +871,21 @@ def main(argv=None):
             doc["bundle"].update({"prefix": bundle_asset_prefix(seats),
                                   "ledger": bundle_ledger_path(args.out_dir, seats),
                                   "json": bundle_json_path(args.out_dir, seats),
-                                  # one rank term is 18.75 MiB of basis and fold_setup halves the reservation
-                                  # (delta_fold.hpp:103-110), so 128 -- the default -- holds three of them and a
-                                  # rank-4 bank answers Why::BasisOverCap.  256 is the clamp's ceiling.
-                                  "fold_mib": 256 if int(args.rank) >= 4 else 0})
+                                  # the tier budget is no longer decided here: fold_mib_choice counts it once for
+                                  # a bundle (rank terms) and for scattered seats (one term each) alike
+                                  "fold_mib": pilot.fold_mib_for_terms(int(args.rank))})
+
+    # The tier's basis budget, counted and not guessed.  A bundle costs its rank; M scattered seats cost M terms even
+    # at rank 1, because every seat writes a bank of its own -- and the 128 MiB the engine reserves when the knob is
+    # absent halves to 64 MiB of basis, which is three terms at 18.75 MiB a term (delta_fold.hpp:103-110,
+    # l8b2_distill.py:34).  The 2026-12-29 desk cycle is exactly that shape: six scattered seats at rank 1
+    # (logs/tmp/s8b15_hot6) asked for a difference four of them could not note, and only worked because somebody had
+    # opened the knob by hand.  An explicit FNX_PF_DELTA_FOLD_MIB the operator exported still wins over the count.
+    choice = pilot.fold_mib_choice(pilot.fold_rank_terms(seats, int(args.rank), bool(doc["bundle"].get("asked"))))
+    doc["fold_mib"] = int(choice["mib"])
+    doc["fold_mib_plan"] = choice
+    if doc["bundle"].get("can"):
+        doc["bundle"]["fold_mib"] = int(choice["mib"])
 
     align_plan = (not args.align_per_item_off) and (bool(args.align_per_item) or bool(args.focus_failed))
     doc["hint"]["align_per_item"] = align_plan
@@ -897,8 +943,8 @@ def main(argv=None):
                                  "(bank_split.hpp:2475)%s"
                                  % (len(seats), ",".join(seats), args.rank, len(seats), len(seats),
                                     bundle_ledger_path(args.out_dir, seats),
-                                    ", so the boot carries FNX_PF_DELTA_FOLD_MIB=256"
-                                    if int(args.rank) >= 4 else ""))
+                                    (", so the boot carries %s=%d" % (pilot.FOLD_MIB_ENV, int(doc["fold_mib"])))
+                                    if int(doc["fold_mib"]) else ""))
         dry = list(doc["missing"]) + list(solver.get("problems") or [])
         if not solver.get("path"):
             dry.append("no interpreter this run probed imports torch and gguf: name one with --solver-python")
@@ -917,11 +963,27 @@ def main(argv=None):
         print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
         return 0 if doc["ok"] else 1
 
+    # A code block cut off before its last line grades as a SyntaxError, and that measures the token cap rather
+    # than the swap: logs/tmp/s8b15_hot6 lost four experience answers and three held-out ones to
+    # finish_reason=length at 512 tokens (`resp_before.jsonl`, `resp_eval_before.jsonl`), which is why the two online
+    # sets now ship at 1024 -- and why a desk can raise the floor again without editing a shipped set.
+    if int(args.coding_max_tokens or 0) > 0:
+        floors = []
+        for which in ("coding_set", "eval_set"):
+            named = str(getattr(args, which) or "")
+            if not named:
+                continue
+            effective, meta = set_with_max_tokens(named, args.out_dir, int(args.coding_max_tokens))
+            setattr(args, which, effective)
+            floors.append(meta)
+        doc["sets"]["floors"] = floors
+
     # ------------------------------------------------------------------ one process, start to finish
     os.makedirs(args.out_dir, exist_ok=True)      # a live run writes its answers, taps and banks here; a dry run
     startup, proc = [], None                      # never creates it (the plan is answered from the drive as it is)
     run_json, engine_pid = "", int(args.engine_pid or 0)
     apply_step = {"problems": [], "skipped": True}
+    promoted = {}
     aborted = ""
     try:                                                # << 8b-3 hands the stage back either way
         if doc["bundle"].get("can") is False:
@@ -948,12 +1010,14 @@ def main(argv=None):
             proc, env, problem = pilot.boot(port, args.conf, run_json, os.path.join(args.out_dir, "engine_online.log"),
                                             tap_dir, args.catalog, spec, args.tap_cap, out_dir=args.out_dir,
                                             fold_src=boot_ledger,
-                                            fold_mib=int(doc["bundle"].get("fold_mib") or 0))
+                                            fold_mib=int(doc.get("fold_mib") or 0))
             if problem:
                 startup.append(problem)
             code, waited = pilot.wait_health(port, True, args.boot_wait, step=5)
             doc["booted"] = {"port": port, "health": code, "waited_s": int(waited),
                              "fold_ledger": boot_ledger,
+                             "fold_mib": int(doc.get("fold_mib") or 0),
+                             "fold_mib_source": str((doc.get("fold_mib_plan") or {}).get("source") or ""),
                              "pid": int(proc.pid) if proc else 0,
                              "env": sorted(k for k in (env or {}) if k.startswith(("FNX_", "L8B2_", "ZB128_", "STRATA_")))}
             if code != 200:
@@ -1320,11 +1384,44 @@ def main(argv=None):
             doc["reload_gen_after"] = int(apply_step.get("gen") or 0)
         doc["apply"] = apply_step
 
+        # Keep it, or take it back.  8b-3 always went back to the mother, because a rehearsal has to be wiped;
+        # 8b-6 opens the other door, because an idle loop that can never adopt anything only ever rehearses.  The
+        # decision is made from figures the cycle already measured -- it does not re-grade anything.
+        decision = promote_decision(doc, args.min_gain, bool(args.keep_on_pass or args.promote_dir))
+        doc["decision"] = decision
+        if decision["promote_asked"] and decision["action"] == "promote":
+            place = promote_place(args.out_dir, args.promote_dir)
+            if not place.get("ok"):
+                decision["problems"].append(place.get("why") or "the promote directory was refused")
+                decision["action"] = "rollback"
+                decision["reason"] = "%s; and %s" % (decision["reason"], decision["problems"][-1])
+            else:
+                promoted = promote_cycle(args.out_dir, place, str((doc.get("distill") or {}).get("ledger") or ""))
+                decision["promoted"] = promoted
+                decision["promoted_ledger"] = str(promoted.get("ledger") or "")
+                if promoted["problems"]:
+                    decision["problems"].extend(promoted["problems"])
+                    decision["action"] = "rollback"
+                    decision["reason"] = "%s; and the adopt could not be written: %s" \
+                        % (decision["reason"], "; ".join(promoted["problems"]))
+                else:
+                    decision["reason"] = ("%s; the difference stays loaded, and %s is the ledger a later cycle "
+                                          "comes back to" % (decision["reason"], promoted["ledger"]))
+        doc["decision"] = decision
+
         # the way back, whatever the proof came to: a live engine is never left holding a delta this cycle decided not
-        # to certify
+        # to certify -- and when it did certify one, the way back is the adopted ledger rather than the mother
+        keep_active = bool(promoted.get("ledger")) and not (promoted.get("problems") or [])
         rollback = {"problems": [], "skipped": True}
-        if not startup and apply_step.get("ok"):
-            back = door("/v1/l2/fold", fold_ask("reload"))
+        if not startup and apply_step.get("ok") and not keep_active:
+            way_back = str(args.rollback_ledger or "")
+            if way_back and not os.path.exists(way_back):
+                rollback["problems"].append(
+                    "--rollback-ledger names %s, which is not on the drive: the boot's own empty ledger stands in, "
+                    "and that is the mother rather than the last adopted difference" % way_back)
+                way_back = ""
+            back = door("/v1/l2/fold", fold_ask("reload", way_back))
+            back["ledger"] = way_back or "(the boot's own fold source: the mother with nothing added)"
             back["rows_after"] = int(back.get("rows") or 0)
             rolled, rolled_meta = ask_texts(base, args.confirm_set, os.path.join(args.out_dir,
                                                                                 "resp_confirm_rolledback.jsonl"),
@@ -1342,6 +1439,14 @@ def main(argv=None):
                     "what they were before the swap: read confirm_rolledback against confirm_before")
             rollback = back
             doc["reload_gen_final"] = int(rollback.get("gen") or 0)
+        elif keep_active:
+            # nothing went back, so there is nothing to compare against: say so in the two places a reader looks
+            # instead of leaving a `pending` row that reads like a measurement
+            doc["shift"]["held_out_rolled_back"] = {"skipped": True, "problems": [],
+                                                    "reason": "the cycle adopted its difference"}
+            rollback = {"problems": [], "skipped": True,
+                        "reason": "promoted: the reload stays exactly as the apply left it, and %s is the way back"
+                                  % str(promoted.get("ledger") or "")}
         doc["rollback"] = rollback
 
     except (Exception, SystemExit) as exc:                        # noqa: BLE001 - a crash still has to leave
@@ -1374,7 +1479,8 @@ def main(argv=None):
                                               % (type(exc).__name__, exc)], "port_still_open": True}
     judge(doc)
     doc["took_s"] = round(time.time() - started, 1)
-    doc["sweep"] = {"kept": True} if args.keep else sweep(args.out_dir, tap_dir)
+    live = [one.get("from") for one in (promoted.get("copied") or []) if one.get("from")]
+    doc["sweep"] = {"kept": True} if args.keep else sweep(args.out_dir, tap_dir, protect=live)
     if args.json_out:
         kc.dump_json(args.json_out, doc)
     print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
@@ -1401,23 +1507,312 @@ def _alive(pid):
     return True
 
 
-def sweep(out_dir, tap_dir):
-    """No disposable weight left on the working drive: the delta and base banks, and this cycle's tap leaves."""
+# ---------------------------------------------------------------- keeping a cycle, or taking it back
+def set_with_max_tokens(set_path, out_dir, floor):
+    """A copy of a question set whose items may answer with at least `floor` tokens, or the set itself.
+
+    `ask_texts` and `l8_teacher.py` both prefer the *item's* own number (l8b2_online_idle.py:563 / l8_teacher.py:264),
+    so --max-tokens is only ever a fallback for items that name none: raising a cut-off has to touch the item.  The
+    desk run of 2026-12-29 lost four experience answers and three held-out ones to `finish_reason=length` at 512
+    tokens (logs/tmp/s8b15_hot6/resp_before.jsonl, resp_eval_before.jsonl), and a code block cut before its last line
+    grades as a SyntaxError -- a measurement of the token cap, not of the swap.  Nothing here edits a shipped set: the
+    copy lives under out_dir and is named for the floor it carries, so the same floor is written once per cycle."""
+    try:
+        need = int(floor or 0)
+    except (TypeError, ValueError):
+        need = 0
+    if need <= 0:
+        return set_path, {"set": set_path, "floor": 0, "raised": 0}
+    items = lt.load_items(set_path)
+    raised = []
+    for one in items:
+        have = 0
+        try:
+            have = int(one.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            have = 0
+        if have < need:
+            one["max_tokens"] = need
+            raised.append(str(one.get("id") or ""))
+    if not raised:
+        return set_path, {"set": set_path, "original": set_path, "floor": need, "raised": 0}
+    out_path = os.path.join(out_dir, "set_mt%d_%s" % (need, os.path.basename(set_path)))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        for one in items:
+            fh.write(json.dumps(one, ensure_ascii=False) + "\n")
+    return out_path, {"set": out_path, "original": set_path, "floor": need, "raised": len(raised), "ids": raised}
+
+
+def resolve_ledger_ref(ref, out_dir):
+    """`${L8B2_OUT}/leaf` as the file it means to this run, or "" when it is not one of the two knobs.
+
+    The engine resolves the same shape at bank128.hpp:1093-1108 and refuses anything else (`knob_ref_shape`), so this
+    is deliberately as narrow as the engine is: an absolute path here would be a file we copy and no reload finds."""
+    text = str(ref or "")
+    if not text.startswith("${"):
+        return ""
+    close = text.find("}")
+    if close < 0:
+        return ""
+    name, tail = text[2:close], text[close + 1:]
+    roots = {"L8B2_OUT": str(out_dir), "ZB128_L8_OUT": os.path.join(str(out_dir), "base")}
+    base = roots.get(name)
+    if not base:
+        return ""
+    return os.path.normpath(os.path.join(base, tail.lstrip("/")))
+
+
+def rebase_ledger_ref(ref, rel):
+    """`${L8B2_OUT}/leaf` for the copy that now sits at `${L8B2_OUT}/<rel>/leaf`."""
+    text = str(ref or "")
+    close = text.find("}")
+    if close < 0:
+        return text
+    return "%s/%s/%s" % (text[:close + 1], str(rel).strip("/"), text[close + 1:].lstrip("/"))
+
+
+def next_generation_leaf(parent):
+    """`gen_0001`, `gen_0002`, ... -- the next free number under `parent`, counted from what is on the drive."""
+    highest = 0
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        names = []
+    for one in names:
+        text = str(one)
+        if text.startswith("gen_") and text[4:].isdigit():
+            highest = max(highest, int(text[4:]))
+    return "gen_%04d" % (highest + 1)
+
+
+def promote_place(out_dir, requested=""):
+    """Where an adopted cycle's weights go so that a later reload can still read them.
+
+    A fold ledger names its banks `${L8B2_OUT}/...` and its identity bases `${ZB128_L8_OUT}/...`, and
+    `resolve_ref` (bank128.hpp:1093-1108) joins those onto the directories the *running* engine was booted with -- an
+    absolute path is refused before the join.  So an adopted set has to live under the boot's own `L8B2_OUT`: the
+    delta banks at `<out_dir>/<rel>`, the identity bases at `<out_dir>/base/<rel>`, and the adopted ledger rewrites
+    both refs onto those two sub-paths.  A directory outside the run's own is refused here rather than written and
+    discovered unreadable at the next reload."""
+    root = os.path.abspath(str(out_dir))
+    want = os.path.abspath(str(requested or os.path.join(out_dir, "adopted")))
+    rel = os.path.relpath(want, root)
+    if os.path.isabs(rel) or rel.split(os.sep)[0] == "..":
+        return {"ok": False, "dir": want,
+                "why": "--promote-dir %s sits outside this run's own %s: a ledger names its banks ${L8B2_OUT}/... and "
+                       "resolve_ref (bank128.hpp:1093-1108) joins that onto the directory the running engine was "
+                       "booted with, so a copy out there is a ledger no later reload can read" % (want, root)}
+    leaf = os.path.basename(want)
+    if not (leaf.startswith("gen_") and leaf[4:].isdigit()):
+        want = os.path.join(want, next_generation_leaf(want))
+        rel = os.path.relpath(want, root)
+    return {"ok": True, "dir": want, "base_dir": os.path.join(root, "base", rel), "rel": rel,
+            "generation": os.path.basename(want),
+            "note": "delta banks at ${L8B2_OUT}/%s, identity bases at ${ZB128_L8_OUT}/%s" % (rel, rel)}
+
+
+def _copy_into(src_path, dst_path):
+    """One file, byte for byte, into a directory that may not exist yet.  Answers the bytes copied."""
+    parent = os.path.dirname(dst_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    size = 0
+    with open(src_path, "rb") as reader, open(dst_path, "wb") as writer:
+        while True:
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            writer.write(chunk)
+            size += len(chunk)
+    return size
+
+
+def promote_cycle(out_dir, place, ledger_path):
+    """Copy a certified cycle's banks under `${L8B2_OUT}` and write the ledger that names the copies.
+
+    The originals stay where the running engine already resolved them: `fold_plan()` re-reads the ledger that is
+    loaded (l2_pf.cu's arena_base_holds checks a bank's digest against the arena), so moving a bank out from under a
+    live delta would turn an adopted difference into a silent refusal at the next plan.  `main` therefore protects the
+    originals from the sweep for as long as this cycle's reload stands, and the adopted copies are what the *next*
+    cycle's --rollback-ledger points at."""
+    out = {"dir": place.get("dir", ""), "base_dir": place.get("base_dir", ""), "rel": place.get("rel", ""),
+           "generation": place.get("generation", ""),
+           "ledger": os.path.join(str(place.get("dir") or ""), "fold_source_adopted.txt"),
+           "copied": [], "bytes": 0, "problems": []}
+    if not place.get("ok"):
+        out["problems"].append(place.get("why") or "the promote directory was refused")
+        return out
+    if not ledger_path or not os.path.exists(ledger_path):
+        out["problems"].append("there is no combined fold ledger (%s) to adopt" % (ledger_path or "nothing named"))
+        return out
+    rows = []
+    for text in io.open(ledger_path, encoding="utf-8").read().splitlines():
+        line = text.strip()
+        if line and not line.startswith("#"):
+            rows.append(line)
+    if not rows:
+        out["problems"].append("%s notes no row, so there is nothing worth adopting" % os.path.basename(ledger_path))
+        return out
+    rewritten = []
+    for line in rows:
+        tokens, broke = [], False
+        for token in line.split():
+            key, sep, value = token.partition("=")
+            if sep and key in ("bank", "base"):
+                src_path = resolve_ledger_ref(value, out_dir)
+                if not src_path:
+                    out["problems"].append("%s=%s is not a ${L8B2_OUT} / ${ZB128_L8_OUT} reference this run can copy"
+                                           % (key, value))
+                    broke = True
+                    break
+                if not os.path.exists(src_path):
+                    out["problems"].append("%s=%s resolves to %s, which is not on the drive: the difference is loaded "
+                                           "but its bank is gone" % (key, value, src_path))
+                    broke = True
+                    break
+                dest_dir = out["base_dir"] if key == "base" else out["dir"]
+                dst = os.path.join(dest_dir, os.path.basename(src_path))
+                try:
+                    moved = _copy_into(src_path, dst)
+                except OSError as exc:
+                    out["problems"].append("the adopted copy of %s failed: %s" % (os.path.basename(src_path), exc))
+                    broke = True
+                    break
+                out["copied"].append({"from": src_path, "to": dst, "bytes": moved})
+                out["bytes"] += moved
+                # a delta bank is nothing without the index that names its rows
+                side = src_path + ".idx"
+                if os.path.exists(side):
+                    moved = _copy_into(side, dst + ".idx")
+                    out["copied"].append({"from": side, "to": dst + ".idx", "bytes": moved})
+                    out["bytes"] += moved
+                tokens.append("%s=%s" % (key, rebase_ledger_ref(value, out["rel"])))
+            else:
+                tokens.append(token)
+        if broke:
+            continue
+        rewritten.append(" ".join(tokens))
+    # the manifest and the solver's per-seat ledgers are small, and they are what a reader of an adopted generation
+    # needs to know which bank was fitted from which rows
+    for pattern in ("*.manifest", "graduates_*.txt"):
+        for leaf in sorted(_glob.glob(os.path.join(out_dir, pattern))):
+            try:
+                moved = _copy_into(leaf, os.path.join(out["dir"], os.path.basename(leaf)))
+            except OSError:
+                continue
+            out["copied"].append({"from": leaf, "to": os.path.join(out["dir"], os.path.basename(leaf)),
+                                  "bytes": moved, "kind": "book"})
+            out["bytes"] += moved
+    if not rewritten:
+        out["problems"].append("every row of %s failed to copy, so no adopted ledger was written"
+                               % os.path.basename(ledger_path))
+        return out
+    try:
+        with open(out["ledger"], "w", encoding="utf-8") as fh:
+            fh.write("# Step 8b-6: the difference this cycle certified, copied under ${L8B2_OUT} so a later reload\n")
+            fh.write("# finds it at the same relative place.  Rows are the cycle's own, with bank= / base= rebased\n")
+            fh.write("# onto %s.  The originals stay loaded until the next reload.\n" % out["rel"])
+            fh.write("\n".join(rewritten) + "\n")
+    except OSError as exc:
+        out["problems"].append("the adopted ledger could not be written: %s" % exc)
+        return out
+    out["rows"] = len(rewritten)
+    return out
+
+
+def promote_decision(doc, min_gain=0.0, promote_asked=False):
+    """Adopt what this cycle proved, or take it back -- from figures the cycle already measured.
+
+    Three things have to hold at once, and none of them is re-graded here (the desk has one grader, l8_teacher.py):
+
+      * the general confirm set still answers: nothing came back empty, the ask itself reported nothing, and the same
+        number of questions were answered as before the swap -- a difference that stops an answer being an answer is
+        a defect, not a regression (logs/tmp/s8b15_hot6 `confirm_after`);
+      * neither the experience set nor the held-out set went *down* (`shift_row`'s own `regressed`, which also counts
+        a question that broke);
+      * at least one of them went *up* by more than --min-gain.
+
+    The held-out side is the one that matters -- an experience set can be improved by rehearsal -- but it is optional,
+    so a run without --eval-set decides on the experience side alone."""
+    shift = doc.get("shift") or {}
+    exp = shift.get("experience") or {}
+    held = shift.get("held_out") or {}
+    moved = doc.get("changed") or {}
+    meta = doc.get("confirm_after_meta") or {}
+    reasons = []
+    if not (doc.get("apply") or {}).get("ok"):
+        reasons.append("the reload did not answer ok, so there is no difference in the engine to keep")
+    after = doc.get("confirm_after") or {}
+    if not after:
+        reasons.append("no confirm answers were taken after the swap, so nothing shows the mother still answers")
+    empty = sorted(str(one) for one in (moved.get("empty_ids") or []))
+    if empty:
+        reasons.append("%d confirm answer(s) came back empty after the swap: %s" % (len(empty), ", ".join(empty)))
+    if meta.get("problems"):
+        reasons.append("the confirm pass after the swap reported %s" % "; ".join(meta.get("problems") or []))
+    asked_after, asked_before = int(meta.get("asked") or 0), int((doc.get("confirm_before_meta") or {}).get("asked") or 0)
+    if asked_after != asked_before:
+        reasons.append("the confirm set answered %d question(s) after the swap and %d before it"
+                       % (asked_after, asked_before))
+    if exp.get("regressed"):
+        reasons.append("the experience set went down: pass@1 %s -> %s (broke: %s)"
+                       % (exp.get("before_pass_at_1"), exp.get("after_pass_at_1"),
+                          ",".join(exp.get("broke_ids") or [])))
+    if held.get("regressed"):
+        reasons.append("the held-out set went down: pass@1 %s -> %s (broke: %s)"
+                       % (held.get("before_pass_at_1"), held.get("after_pass_at_1"),
+                          ",".join(held.get("broke_ids") or [])))
+    deltas = [0.0]
+    for one in (exp, held):
+        try:
+            deltas.append(float(one.get("delta") or 0.0))
+        except (TypeError, ValueError):
+            continue
+    gain = max(deltas)
+    floor = float(min_gain or 0.0)
+    if not gain > floor:
+        reasons.append("neither set moved up by more than %s: experience %s, held-out %s"
+                       % (floor, exp.get("delta") if exp else "not asked", held.get("delta") if held else "not asked"))
+    return {"action": ("promote" if (promote_asked and not reasons) else "rollback"),
+            "promote_asked": bool(promote_asked),
+            "reason": ("; ".join(reasons) if reasons else
+                       "nothing regressed and at least one set moved up by more than %s" % floor),
+            "reasons": reasons, "min_gain": floor, "gain": round(gain, 6),
+            "experience_delta": (exp.get("delta") if exp else None),
+            "held_out_delta": (held.get("delta") if held else None),
+            "confirm_empty": empty, "promoted_ledger": "", "problems": []}
+
+
+def sweep(out_dir, tap_dir, protect=()):
+    """No disposable weight left on the working drive: the delta and base banks, and this cycle's tap leaves.
+
+    `protect` names the files an adopted cycle is still running.  The engine resolved those paths when the reload
+    landed and `fold_plan()` re-reads the ledger that is loaded, so deleting one under a live delta would show up as
+    a refusal nobody asked for -- and an adopted generation is exactly the case where the originals are still live."""
+    keep = set()
+    for one in (protect or ()):
+        text = str(one or "").strip()
+        if text:
+            keep.add(os.path.abspath(text))
     patterns = [os.path.join(out_dir, "*.bank128"), os.path.join(out_dir, "*.bank128.idx"),
                 os.path.join(out_dir, "base", "*.bank128"), os.path.join(out_dir, "base", "*.bank128.idx"),
                 os.path.join(out_dir, "*.staging*"), os.path.join(out_dir, "base", "*staging*"),
                 os.path.join(out_dir, "work", "*.safetensors"),
                 os.path.join(tap_dir or "", "l8tap-dim*-card*.bin")]
-    gone, size = [], 0
+    gone, size, guarded = [], 0, []
     for pattern in patterns:
         for path in _glob.glob(pattern):
+            if os.path.abspath(path) in keep:
+                guarded.append(os.path.basename(path))
+                continue
             try:
                 size += int(os.path.getsize(path))
                 os.remove(path)
                 gone.append(os.path.basename(path))
             except OSError:
                 pass
-    return {"removed": gone, "bytes": size, "patterns": patterns}
+    return {"removed": gone, "bytes": size, "patterns": patterns, "protected": guarded}
 
 
 if __name__ == "__main__":

@@ -680,6 +680,88 @@ def fresh_run_scratch(log_path, tap_dir):
     return log_path, tap_dir
 
 
+# -------------------------------------------------------------------------------- tier budget, in rank terms
+# `FNX_PF_DELTA_FOLD_MIB` is one reservation that fold_setup() halves (delta_fold.hpp:103-110), so the 128 MiB the
+# engine uses when the knob is absent leaves 64 MiB of basis.  One rank term costs 18.75 MiB at this model's width
+# (l8b2_distill.py:34), so 64 fits three and a fourth answers Why::BasisOverCap -- while 256, the clamp's ceiling
+# (l2_pf.cu), fits six.  Counting the terms is therefore the whole of the sizing rule:
+#
+#   * one *bundle* (N neighbouring seats forked into one bank, `--rank R`) costs R terms, and
+#   * N seats distilled one at a time cost N terms even at rank 1, because each seat writes a bank of its own.
+#
+# The 2026-12-29 desk run is the second case and it was invisible: six scattered seats at rank 1
+# (logs/tmp/s8b15_hot6/run.json) with the default 128 basis, which is why the boot now opens the knob itself.
+FOLD_MIB_ENV = "FNX_PF_DELTA_FOLD_MIB"
+FOLD_MIB_DEFAULT = 128              # delta_fold.hpp's own reservation when the knob is absent
+FOLD_MIB_MAX = 256                  # the clamp l2_pf.cu puts on it, so also the biggest ask
+FOLD_MIB_TERM_MIB = 19              # one rank term of basis, 18.75 MiB rounded up (l8b2_distill.py:34)
+
+
+def fold_terms_capacity(mib):
+    """How many rank terms one reservation of `mib` MiB can carry."""
+    return max(0, (int(mib) // 2) // FOLD_MIB_TERM_MIB)
+
+
+def fold_rank_terms(seats, rank=1, bundled=False):
+    """The number of basis rank terms this ask needs -- a bundle counts its rank, scattered seats count themselves."""
+    rows = max(1, len([one for one in (seats or []) if str(one).strip()]))
+    terms = max(1, int(rank or 1))
+    return terms if bundled else rows * terms
+
+
+def fold_mib_for_terms(terms):
+    """The knob value that fits `terms`, or 0 to say nothing and keep the engine's own default."""
+    try:
+        need = int(terms)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if need <= fold_terms_capacity(FOLD_MIB_DEFAULT) else FOLD_MIB_MAX
+
+
+def fold_mib_choice(terms, environ=None):
+    """What to hand the boot for `FNX_PF_DELTA_FOLD_MIB`, and who decided it.
+
+    An explicit knob the operator exported wins over the count -- it is the one place a desk can shrink or widen a
+    tier budget without touching the seat list -- but only when it is an integer in 0..256: a value the engine would
+    clamp (or refuse to parse) is not a request, so it is ignored and said."""
+    env = os.environ if environ is None else environ
+    raw = str((env or {}).get(FOLD_MIB_ENV) or "").strip()
+    try:
+        need = int(terms)
+    except (TypeError, ValueError):
+        need = 0
+    out = {"terms": need, "env_value": raw, "default_mib": FOLD_MIB_DEFAULT, "max_mib": FOLD_MIB_MAX,
+           "fits_default": fold_terms_capacity(FOLD_MIB_DEFAULT), "fits_max": fold_terms_capacity(FOLD_MIB_MAX),
+           "source": "default", "mib": 0, "why": ""}
+    if raw:
+        try:
+            asked = int(raw)
+        except ValueError:
+            asked, why = -1, "%s=%r is not an integer" % (FOLD_MIB_ENV, raw)
+        else:
+            why = ("%s=%d is outside 0..%d, which is all the engine will take" % (FOLD_MIB_ENV, asked, FOLD_MIB_MAX)
+                   if not 0 <= asked <= FOLD_MIB_MAX else "")
+        if why:
+            # refused, and said: the count below decides, but whoever reads run.json has to see that a knob was
+            # exported by hand and what was wrong with it
+            out["env_rejected"] = why
+        else:
+            out.update({"mib": asked, "source": "env"})
+            return out
+    computed = fold_mib_for_terms(need)
+    out["mib"] = computed
+    out["source"] = "count" if computed else "default"
+    if computed:
+        out["why"] = ("%d rank terms do not fit %d MiB of basis (%d of them: %d MiB halves to %d MiB at %d MiB a "
+                      "term), so the boot opens %d"
+                      % (need, FOLD_MIB_DEFAULT, fold_terms_capacity(FOLD_MIB_DEFAULT), FOLD_MIB_DEFAULT,
+                         FOLD_MIB_DEFAULT // 2, FOLD_MIB_TERM_MIB, FOLD_MIB_MAX))
+    if out.get("env_rejected"):
+        out["why"] = "%s, so it is ignored; %s" % (out["env_rejected"],
+                                                  out["why"] or "the default stands")
+    return out
+
+
 def boot(port, conf, run_json, log_path, tap_dir, catalog, spec, cap, out_dir="", fold_src="", fold_mib=0):
     """One stage server, in its own session, tap armed.  Answers (proc, env, problem).
 
@@ -755,11 +837,16 @@ def boot_env(port, conf, run_json, tap_dir, spec, cap, out_dir, catalog="", fold
     if fold_src:
         env.update({"FNX_PF_DELTA_SWAP": "1", "FNX_PF_DELTA_FOLD": "1", "FNX_PF_DELTA_FOLD_SRC": fold_src,
                     "FNX_PF_DELTA_FOLD_SEAT": "1"})   # short prompts stream nothing: fold the seat where it stands
+        # A fold that is armed but says nothing about its budget gets the engine's own 128, and 128 is only ever
+        # enough for three rank terms: the caller's number wins, and when it named none this function counts them
+        # from the seat list itself (fold_mib_choice).  With no fold_src the knob is not written at all, which is how
+        # the shipping run keeps delta_fold.hpp's own split.
+        fold_mib = int(fold_mib or 0) or fold_mib_choice(fold_rank_terms(str(spec).split(","))).get("mib", 0)
     if fold_mib:
         # `FNX_PF_DELTA_FOLD_MIB` is the whole reservation and fold_setup() splits it in two (delta_fold.hpp:103-110),
-        # so the default 128 leaves 64 MiB for basis: three rank terms at this model's width, and a rank-4 delta bank
-        # answers Why::BasisOverCap.  A bundle that crystallized rank 4 boots with 256; 256 is the clamp's ceiling.
-        env["FNX_PF_DELTA_FOLD_MIB"] = str(int(fold_mib))
+        # so the default 128 leaves 64 MiB for basis: three rank terms at this model's width, and a fourth answers
+        # Why::BasisOverCap.  256 holds six and is the clamp's ceiling -- which is also why 256 is the biggest ask.
+        env[FOLD_MIB_ENV] = str(int(fold_mib))
     return env
 
 
