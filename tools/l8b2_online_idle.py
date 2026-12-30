@@ -82,6 +82,7 @@ DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
 CONFIRM_SET = os.path.join(HERE, "l8_bench_general.jsonl")
 SEED = 20261228
+ADOPTED_LEDGER_NAME = "fold_source_adopted.txt"
 
 
 def log(line):
@@ -842,15 +843,29 @@ def build_parser():
                     help="how much pass@1 has to move up for --keep-on-pass to adopt (default: any positive move)")
     ap.add_argument("--json-out", dest="json_out", default="")
     ap.add_argument("--dry-run", dest="dry_run", action="store_true")
+    ap.add_argument("--repair-adopted", dest="repair_adopted", action="store_true",
+                    help="run no cycle: walk <out-dir>/adopted/*/fold_source_adopted.txt and put every base= back "
+                         "onto the leaf its digest was folded from.  An adopt that rebases base= changes the "
+                         "reference STRING the fold seeds on (delta_decode.hpp:185-195 folds the ref, engine.cu:2838 "
+                         "asks with it), and a generation written that way refuses all of its rows at the reload. "
+                         "Reports what it would do unless --repair-apply is given as well")
+    ap.add_argument("--repair-apply", dest="repair_apply", action="store_true",
+                    help="with --repair-adopted: write the repaired ledger, and restore a base leaf the sweep has "
+                         "taken back by copying it out of the generation's own base/adopted/<gen>/ copy")
 
 
     return ap
 
 
-
 def main(argv=None, abort=None):
     """One live cycle.  `abort` is the slot's owner asking for it back (see CycleAbort); None means nobody can."""
     args = build_parser().parse_args(argv)
+    if args.repair_adopted:
+        # A desk command, not a cycle: no engine, no port, no tap -- the only thing it touches is the ledger text
+        # and, with --repair-apply, the base leaf the ledger needs back.
+        report = repair_adopted_ledgers(args.out_dir, apply_changes=bool(args.repair_apply))
+        print(json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True))
+        return 0 if not report["problems"] and not report["missing"] else 1
 
     started = time.time()
     seats = [one.strip() for one in str(args.seat).split(",") if one.strip()]
@@ -1591,6 +1606,10 @@ def main(argv=None, abort=None):
     judge(doc)
     doc["took_s"] = round(time.time() - started, 1)
     live = [one.get("from") for one in (promoted.get("copied") or []) if one.get("from")]
+    # This cycle's own originals -- the banks it copied, and the base leaves its adopted ledger keeps naming -- go on
+    # the protect list by hand.  Every path an ADOPTED ledger names is protected inside sweep() itself, so a rollback
+    # to an older generation, or a plain engine restart reading that ledger, never reloads a file the sweep took back.
+    live += [one.get("path") for one in (promoted.get("bases") or []) if one.get("path")]
     doc["sweep"] = {"kept": True} if args.keep else sweep(args.out_dir, tap_dir, protect=live)
     if args.json_out:
         kc.dump_json(args.json_out, doc)
@@ -1676,6 +1695,9 @@ def resolve_ledger_ref(ref, out_dir):
 
 def rebase_ledger_ref(ref, rel):
     """`${L8B2_OUT}/leaf` for the copy that now sits at `${L8B2_OUT}/<rel>/leaf`."""
+    # Only the DELTA bank may travel through here.  A base reference must keep the exact string the encoder folded
+    # (delta_decode.hpp:185-195 puts the reference text into the digest seed), so rebasing `base=` rewrites an
+    # identity the bytes did not change and every row of the adopted ledger comes back refused.
     text = str(ref or "")
     close = text.find("}")
     if close < 0:
@@ -1703,9 +1725,12 @@ def promote_place(out_dir, requested=""):
     A fold ledger names its banks `${L8B2_OUT}/...` and its identity bases `${ZB128_L8_OUT}/...`, and
     `resolve_ref` (bank128.hpp:1093-1108) joins those onto the directories the *running* engine was booted with -- an
     absolute path is refused before the join.  So an adopted set has to live under the boot's own `L8B2_OUT`: the
-    delta banks at `<out_dir>/<rel>`, the identity bases at `<out_dir>/base/<rel>`, and the adopted ledger rewrites
-    both refs onto those two sub-paths.  A directory outside the run's own is refused here rather than written and
-    discovered unreadable at the next reload."""
+    delta banks at `<out_dir>/<rel>`, and the ledger rewrites `bank=` onto that sub-path.  The identity bases are
+    NOT moved or rewritten: their `base=` keeps naming `<out_dir>/base/<leaf>`, because the digest a delta carries
+    is folded from that reference string (delta_decode.hpp:185-195) and a rebase of it alone turns a certified row
+    into a refusal (the grow run of 2026-12-31 lost all six rows of gen_0001 and gen_0002 that way).
+    A directory outside the run's own is refused here rather than written and discovered unreadable at the next
+    reload."""
     root = os.path.abspath(str(out_dir))
     want = os.path.abspath(str(requested or os.path.join(out_dir, "adopted")))
     rel = os.path.relpath(want, root)
@@ -1720,7 +1745,7 @@ def promote_place(out_dir, requested=""):
         rel = os.path.relpath(want, root)
     return {"ok": True, "dir": want, "base_dir": os.path.join(root, "base", rel), "rel": rel,
             "generation": os.path.basename(want),
-            "note": "delta banks at ${L8B2_OUT}/%s, identity bases at ${ZB128_L8_OUT}/%s" % (rel, rel)}
+            "note": "delta banks at ${L8B2_OUT}/%s, identity bases left naming their original ${ZB128_L8_OUT}/leaf" % rel}
 
 
 def _copy_into(src_path, dst_path):
@@ -1746,11 +1771,18 @@ def promote_cycle(out_dir, place, ledger_path):
     loaded (l2_pf.cu's arena_base_holds checks a bank's digest against the arena), so moving a bank out from under a
     live delta would turn an adopted difference into a silent refusal at the next plan.  `main` therefore protects the
     originals from the sweep for as long as this cycle's reload stands, and the adopted copies are what the *next*
-    cycle's --rollback-ledger points at."""
+    cycle's --rollback-ledger points at.
+
+    Only the DELTA moves.  A base bank is a byte-for-byte copy of a row the model already has, and the engine decides
+    whether a difference may be added by folding the base's OWN row table together with the `base=` reference that
+    named it (delta_decode.hpp:185-195, asked with the ledger's own string at engine.cu:2838).  Copying the base and
+    rewriting `base=` therefore broke an identity the bytes never changed -- every adopted row came back
+    `refused` and the tier registry re-noted 0 rows (grow log 5777-5784) -- so an adopted ledger keeps naming the
+    original base leaf, and `adopted_protected` is what keeps that leaf off the next cycle's sweep."""
     out = {"dir": place.get("dir", ""), "base_dir": place.get("base_dir", ""), "rel": place.get("rel", ""),
            "generation": place.get("generation", ""),
-           "ledger": os.path.join(str(place.get("dir") or ""), "fold_source_adopted.txt"),
-           "copied": [], "bytes": 0, "problems": []}
+           "ledger": os.path.join(str(place.get("dir") or ""), ADOPTED_LEDGER_NAME),
+           "copied": [], "bytes": 0, "problems": [], "bases": []}
     if not place.get("ok"):
         out["problems"].append(place.get("why") or "the promote directory was refused")
         return out
@@ -1791,8 +1823,14 @@ def promote_cycle(out_dir, place, ledger_path):
                                            "but its bank is gone" % (key, value, src_path))
                     broke = True
                     break
-                dest_dir = out["base_dir"] if key == "base" else out["dir"]
-                dst = os.path.join(dest_dir, os.path.basename(src_path))
+                if key == "base":
+                    # The reference string, not a new copy: the digest is folded over it.  What has to survive is the
+                    # FILE at that reference, which adopted_protected keeps away from the sweep.
+                    out["bases"].append({"ref": value, "path": src_path,
+                                         "idx": os.path.exists(src_path + ".idx")})
+                    tokens.append(token)
+                    continue
+                dst = os.path.join(out["dir"], os.path.basename(src_path))
                 try:
                     moved = _copy_into(src_path, dst)
                 except OSError as exc:
@@ -1831,8 +1869,9 @@ def promote_cycle(out_dir, place, ledger_path):
     try:
         with open(out["ledger"], "w", encoding="utf-8") as fh:
             fh.write("# Step 8b-6: the difference this cycle certified, copied under ${L8B2_OUT} so a later reload\n")
-            fh.write("# finds it at the same relative place.  Rows are the cycle's own, with bank= / base= rebased\n")
-            fh.write("# onto %s.  The originals stay loaded until the next reload.\n" % out["rel"])
+            fh.write("# finds it at the same relative place.  Rows are the cycle's own, with bank= rebased onto %s\n" % out["rel"])
+            fh.write("# and base= left naming the original leaf its digest was folded from (delta_decode.hpp:185-195).\n")
+            fh.write("# The originals stay loaded until the next reload, and every path named here stays off the sweep.\n")
             fh.write("\n".join(rewritten) + "\n")
     except OSError as exc:
         out["problems"].append("the adopted ledger could not be written: %s" % exc)
@@ -1909,9 +1948,13 @@ def sweep(out_dir, tap_dir, protect=()):
 
     `protect` names the files an adopted cycle is still running.  The engine resolved those paths when the reload
     landed and `fold_plan()` re-reads the ledger that is loaded, so deleting one under a live delta would show up as
-    a refusal nobody asked for -- and an adopted generation is exactly the case where the originals are still live."""
+    a refusal nobody asked for -- and an adopted generation is exactly the case where the originals are still live.
+    Every path an adopted ledger names (`adopted_protected`) is protected by the rule itself, not only by the caller:
+    the base leaf a delta folds its digest against sits in `<out>/base/`, which is the very directory the NEXT cycle
+    sweeps, so a sweep that did not know about adoptions turns a certified difference into a missing file -- and an
+    unrenamable reference string is why that leaf has to stay put in the first place."""
     keep = set()
-    for one in (protect or ()):
+    for one in list(protect or ()) + adopted_protected(out_dir):
         text = str(one or "").strip()
         if text:
             keep.add(os.path.abspath(text))
@@ -1933,6 +1976,187 @@ def sweep(out_dir, tap_dir, protect=()):
             except OSError:
                 pass
     return {"removed": gone, "bytes": size, "patterns": patterns, "protected": guarded}
+
+
+def ledger_rows(ledger_path):
+    """The non-comment rows of a fold ledger, each as `{key: value}`, in file order (bad file answers [])."""
+    try:
+        with open(ledger_path, encoding="utf-8") as reader:
+            body = reader.read()
+    except OSError:
+        return []
+    rows = []
+    for text in body.splitlines():
+        line = text.strip()
+        if not line or line.startswith("#"):
+            continue
+        rows.append(dict(one.split("=", 1) for one in line.split() if "=" in one))
+    return rows
+
+
+def ledger_named_paths(ledger_path, out_dir):
+    """Every bank and base file a ledger resolves to, with the `.idx` sidecars a reload needs beside them."""
+    paths = []
+    for row in ledger_rows(ledger_path):
+        for key in ("bank", "base"):
+            path = resolve_ledger_ref(row.get(key) or "", out_dir)
+            if not path:
+                continue
+            paths.append(path)
+            paths.append(path + ".idx")
+    return paths
+
+
+def adopted_ledgers(out_dir):
+    """`(generation_leaf, ledger_path)` for every adopted generation still on the drive, oldest leaf first."""
+    root = os.path.join(str(out_dir), "adopted")
+    try:
+        names = sorted(one for one in os.listdir(root) if one.startswith("gen_") and one[4:].isdigit())
+    except OSError:
+        return []
+    found = []
+    for one in names:
+        leaf = os.path.join(root, one, ADOPTED_LEDGER_NAME)
+        if os.path.exists(leaf):
+            found.append((one, leaf))
+    return found
+
+
+def adopted_protected(out_dir):
+    """Every file an adopted generation still names, so the next cycle's sweep cannot make a difference unreadable.
+
+    A delta bank is safe inside its own `adopted/gen_NNNN/` (the sweep's globs are not recursive), but the base leaf
+    it folds its digest against sits at `<out>/base/<leaf>`, in the same directory the next cycle sweeps.  Without
+    this, a rollback to an older generation -- or a plain engine restart reading the adopted ledger -- is a refusal."""
+    paths = []
+    for _gen, ledger in adopted_ledgers(out_dir):
+        paths.extend(ledger_named_paths(ledger, out_dir))
+    return paths
+
+
+def un_rebase_base_ref(ref):
+    """`${ZB128_L8_OUT}/adopted/gen_0002/leaf` back to `${ZB128_L8_OUT}/leaf`; anything else answers as-is."""
+    text = str(ref or "")
+    close = text.find("}")
+    if close < 0:
+        return text
+    head, parts = text[:close + 1], text[close + 1:].lstrip("/").split("/")
+    if len(parts) >= 3 and parts[0] == "adopted" and parts[1].startswith("gen_") and parts[1][4:].isdigit():
+        return "%s/%s" % (head, "/".join(parts[2:]))
+    return text
+
+
+def repair_adopted_ledger(ledger_path, out_dir, apply_changes=False):
+    """Put one adopted ledger's `base=` back onto the leaf its digest was folded from.
+
+    Nothing is written unless `apply_changes`.  A base leaf a later sweep has already taken back comes out of the
+    generation's own copy under `<out>/base/<gen_rel>/` -- byte for byte the row the encoder folded -- and the ledger
+    is only rewritten once that file is where the reference says it is."""
+    rep = {"ledger": str(ledger_path), "rows": 0, "refs_fixed": 0, "refs_ok": 0, "restored": [], "missing": [],
+           "problems": [], "applied": bool(apply_changes), "backup": ""}
+    try:
+        with open(ledger_path, encoding="utf-8") as reader:
+            body = reader.read()
+    except OSError as exc:
+        rep["problems"].append("%s could not be read: %s" % (ledger_path, exc))
+        return rep
+    root = os.path.abspath(str(out_dir))
+    place = os.path.relpath(os.path.dirname(os.path.abspath(str(ledger_path))), root)
+    gen_rel = place.replace(os.sep, "/")
+    lines, changed = [], False
+    for text in body.splitlines():
+        line = text.strip()
+        if not line or line.startswith("#"):
+            lines.append(text)
+            continue
+        rep["rows"] += 1
+        tokens = []
+        for token in line.split():
+            key, sep, value = token.partition("=")
+            if not (sep and key == "base"):
+                tokens.append(token)
+                continue
+            want = un_rebase_base_ref(value)
+            path = resolve_ledger_ref(want, out_dir)
+            if not path:
+                rep["problems"].append("%s=%s is not a ${ZB128_L8_OUT} reference this run can name" % (key, value))
+                tokens.append(token)
+                continue
+            if path and os.path.exists(path):
+                if want == value:
+                    rep["refs_ok"] += 1
+                    tokens.append(token)
+                else:
+                    rep["refs_fixed"] += 1
+                    changed = True
+                    tokens.append("base=%s" % want)
+                continue
+            copy_src = os.path.join(str(out_dir), "base", gen_rel, os.path.basename(path))
+            if not os.path.exists(copy_src):
+                rep["missing"].append({"ref": want, "path": path, "copy": copy_src})
+                tokens.append(token)
+                continue
+            if apply_changes:
+                try:
+                    _copy_into(copy_src, path)
+                    if os.path.exists(copy_src + ".idx"):
+                        _copy_into(copy_src + ".idx", path + ".idx")
+                except OSError as exc:
+                    rep["problems"].append("the base leaf %s could not be restored from %s: %s"
+                                           % (path, copy_src, exc))
+                    tokens.append(token)
+                    continue
+            rep["restored"].append({"from": copy_src, "to": path, "copied": bool(apply_changes)})
+            if want != value:
+                rep["refs_fixed"] += 1
+                changed = True
+            tokens.append("base=%s" % want)
+        lines.append(" ".join(tokens))
+    if not apply_changes:
+        return rep
+    if not (changed or rep["restored"]):
+        return rep
+    if rep["missing"]:
+        rep["problems"].append("%s still names a base leaf nothing can answer (%d left), so the ledger was not rewritten"
+                               % (ledger_path, len(rep["missing"])))
+        return rep
+    try:
+        if changed:
+            rep["backup"] = "%s.bak_base_ref" % ledger_path
+            _copy_into(ledger_path, rep["backup"])
+        with open(ledger_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + ("\n" if lines else ""))
+    except OSError as exc:
+        rep["problems"].append("the repaired ledger could not be written: %s" % exc)
+    return rep
+
+
+def repair_adopted_ledgers(out_dir, apply_changes=False):
+    """Repair every adopted ledger under `<out>/adopted`, and name the base leaves nothing can answer."""
+    report = {"out_dir": str(out_dir), "apply": bool(apply_changes), "ledgers": [], "missing": [], "problems": [],
+              "stale_base_copies": []}
+    for gen, ledger in adopted_ledgers(out_dir):
+        one = repair_adopted_ledger(ledger, out_dir, apply_changes=apply_changes)
+        one["generation"] = gen
+        report["ledgers"].append(one)
+        report["missing"].extend(one["missing"])
+        report["problems"].extend(one["problems"])
+    # the generation's own base copies, which a repaired ledger no longer names: dead weight, reported not deleted
+    for gen, _ledger in adopted_ledgers(out_dir):
+        root = os.path.join(str(out_dir), "base", "adopted", gen)
+        try:
+            names = sorted(one for one in os.listdir(root) if one.endswith(".bank128"))
+        except OSError:
+            continue
+        size = 0
+        for one in names:
+            try:
+                size += int(os.path.getsize(os.path.join(root, one)))
+            except OSError:
+                pass
+        if names:
+            report["stale_base_copies"].append({"generation": gen, "dir": root, "banks": len(names), "bytes": size})
+    return report
 
 
 if __name__ == "__main__":

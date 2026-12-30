@@ -27,10 +27,12 @@
 #   （未設定ならエンジンの既定のまま。classic では必ず env -u で消える）:
 #     ZB_SWAP_FLOOR_MIB -> FNX_ZB_SWAP_FLOOR_MIB     （grow でも未設定。-1 は SWAP 節を止め、数値は絶対レベル判定へ戻る）
 #     ZB_HYDRATE_ROWS   -> FNX_ZERO_BOOT_HYDRATE_ROWS（grow 既定 1024 席 / quiet boundary。エンジン既定は 64、sfnx.cpp:1396）
-#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 4096 MiB / 1 カード。Step 8z B-1 で cold pool は Decode 専用になったため、
-#                                                       長文実測で shared 25 GiB を食った 8192 へ戻す理由が無い（根拠は grow_env の注））
+#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 8192 MiB / 1 カード。B-1 後は Decode 専用枠で、4096 は
+#                                                       1 層 83 行 < 需要 92 行 のevict 一周（built 1.39M / dropped 1.39M）で
+#                                                       Decode に 5.35 ms/round 掛けた。8192 = 166 行/層（根拠は grow_env の注））
 #     L2_DYN_FILE       -> FNX_L2_DYN_FILE           （grow でも未設定 = エンジン既定 1。0 にすると Step 2A のファイル昇格だけ止まる）
-#     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （grow 既定 64 行 / 1 回。エンジン既定は 16 行）
+#     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （grow 既定 256 行 / 1 回。エンジン既定は 16 行。64 pairs の swap 実測 p50
+#                                                       7.7 ms なので 4 倍でも境界停止は約 31 ms、需要への追従を 4 倍化する）
 #   Step 8z B-1 / B-4 で増えたノブと同じ流儀で、内訳測定用も名前を渡したときだけ載せる（未設定 = エンジン既定不変）:
 #     ZB_PF_DIRECT      -> FNX_ZB_PF_DIRECT          （grow でも未設定 = エンジン既定 1。0 で Prefill を従来の cold pool 経由へ即戻し）
 #     L2_INIT_HOT       -> FNX_L2_INIT_HOT           （grow でも未設定 = エンジン既定 1。0 で idle refill を plain seat 順へ戻す）
@@ -40,9 +42,16 @@
 #     L3_CHUNK_MIB      -> FNX_L3_CHUNK_MIB          （grow でも未設定 = エンジン既定 64 MiB / chunk。l3_pool.hpp:234 の床ジャスト判定を左右する）
 #     PF_TIMING         -> FNX_PF_TIMING             （1 で pass 末に Prefill 内訳。grow 既定 off）
 #     LOAD_TRACE        -> FNX_LOAD_TRACE            （1 で起動・cold 行切断の計測。grow 既定 off）
+#     PF_PASS           -> FNX_PF_PASS               （grow でも未設定 = ラッパ既定 2（run_strata_tp.sh:319）。cold 行の段 read を
+#                                                       1 pass に束ねる数。engine は 1..8 以外を throw する（prefill.cu:1147）ので
+#                                                       範囲ごとここで絞る）
+#     L2_GIB            -> FNX_L2_GIB                （grow でも未設定 = ラッパ既定 8.0（run_strata_tp.sh:130）。5070 アレーナの
+#                                                       上限 GiB で小数可（l2_offload.cu:2275/:2438 の env_num）。C++ 側は読めない値
+#                                                       で例外を投げ 5070 ティアその物が消える（同 :2450-2452 の "l2: card off"）
+#                                                       ので、数と範囲だけ通す）
 #   起動環境に載った FNX_* は out/run_strata_tp.sh:826 が run.json の "env" へ写すので、計画と実測の両方に残る。
-#   C++ 側は読めない値を黙って既定へ戻す（env_int）ので、整数で無い値はここで rc=66 ではねる。
-#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が整数で無い
+#   C++ 側は読めない値を黙って既定へ戻す（env_int）か例外でティアを閉じる（env_num）ので、数で無い値はここで rc=66 ではねる。
+#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が数値・範囲で無い
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # .../out/Strata/scripts
@@ -103,7 +112,7 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             FNX_TAP_SPEC FNX_TAP_OUT FNX_TAP_MAX_SAMPLES
             FNX_L4_CATALOG FNX_L4_CATALOG_RELOAD FNX_L4_CATALOG_RELOAD_ALLOW_LIST
             L8B2_OUT ZB128_L8_OUT ZB128_HDD ZB128_BANK_SPLIT ZB128_L7_ADOPT
-            FNX_PF_TIMING FNX_PF_ROWS FNX_LOAD_TRACE FNX_L3_CHUNK_MIB
+            FNX_PF_TIMING FNX_PF_ROWS FNX_LOAD_TRACE FNX_L3_CHUNK_MIB FNX_PF_PASS FNX_L2_GIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
 DRY=0
@@ -278,22 +287,42 @@ grow_fold_src() {
 # 実測ノブは 1 対 1 で名前を写すだけ（運用者名前 -> engine 名前）で、未設定ならエンジンの既定に触れない。
 # 数で無い値は C++ 側が黙って既定へ戻す（zero_boot.hpp:196-208 の env_int と同じ理屈）ので、typo が実測へ
 # 混ざらないようここで fail-closed に拒否する。bit は 0 / 1 のスイッチ専用（2 以上の値も拒否する）。
-bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit>
-    local op="$1" eng="$2" mode="${3:-int}" raw
+bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [下限] [上限]
+    local op="$1" eng="$2" mode="${3:-int}" lo="${4:-}" hi="${5:-}" raw bad
     raw="${!op-}"
     [ -n "$raw" ] || return 1
-    case "$raw" in
-        ''|*[!0-9-]*) die "$op=$raw は整数でありません" 66 ;;
-    esac
-    case "$raw" in
-        -[0-9]*|[0-9]*) : ;;                                  # 0 以上、または符号付き整数（負は撤退の意味）
-        *) die "$op=$raw は整数でありません" 66 ;;
-    esac
-    if [ "$mode" = bit ]; then
+    if [ "$mode" = num ]; then
+        # 小数ノブ（FNX_L2_GIB）。C++ 側は env_num で読めない値を例外にし、その例外がティアごと閉じる
+        # （l2_offload.cu:2436-2452）ので、ここで 10 進の形だけ通す。符号なし = 正の量という意味。
         case "$raw" in
-            0|1) : ;;
-            *) die "$op=$raw は 0 か 1 でありません" 66 ;;
+            *[!0-9.]*|''|.*|*.*.*) die "$op=$raw は正の数値（8 もしくは 8.5）でありません" 66 ;;
         esac
+        case "$raw" in
+            *.*) : ;;
+            *) : ;;                                              # 整数形も数値として認める（8 = 8.0）
+        esac
+    else
+        case "$raw" in
+            ''|*[!0-9-]*) die "$op=$raw は整数でありません" 66 ;;
+        esac
+        case "$raw" in
+            -[0-9]*|[0-9]*) : ;;                                  # 0 以上、または符号付き整数（負は撤退の意味）
+            *) die "$op=$raw は整数でありません" 66 ;;
+        esac
+        if [ "$mode" = bit ]; then
+            case "$raw" in
+                0|1) : ;;
+                *) die "$op=$raw は 0 か 1 でありません" 66 ;;
+            esac
+        fi
+    fi
+    # 範囲はエンジンが throw する側（prefill.cu:1147 は 1..8 以外を起動失敗に変える）を待たず、66 で返す。
+    if [ -n "$lo" ] || [ -n "$hi" ]; then
+        bad="$(awk -v v="$raw" -v lo="$lo" -v hi="$hi" 'BEGIN {
+            if (lo != "" && v + 0 < lo + 0) { printf "が下限 %s を下回っています", lo; exit }
+            if (hi != "" && v + 0 > hi + 0) { printf "が上限 %s を超えています", hi; exit }
+        }')"
+        [ -z "$bad" ] || die "$op=$raw $bad" 66
     fi
     GROW_ENV+=("$eng=$raw")
     say "grow bench knob: $eng=$raw（$op で設定済み）"
@@ -339,19 +368,32 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # 同じ名前を渡せばそれが優先し、明示的に空にすればエンジン既定へ戻る（bench_knob は空を「未設定」として 1 を返す）。
     # classic へ switch すると GROW_KNOBS（83-85 行目）がこれらを必ず env -u で消す。
     if [ -z "${ZB_HYDRATE_ROWS+x}" ]; then ZB_HYDRATE_ROWS=1024; defaulted+=(ZB_HYDRATE_ROWS=1024); fi   # エンジン既定 64 席 -> 1,024 席 / quiet boundary
-    # FNX_L3_CAP_MIB: grow 既定を 4,096 MiB / 1 カードに戻した（s8b25 で 8,192 に上げたときの実測が理由そのもの）。
+    # FNX_L3_CAP_MIB: grow 既定は 8,192 MiB / 1 カード（B-1 後の実測で 4,096 が Decode に足りないことが決まった）。
     #   * Step 8z B-1（engine/src/split/src/prefill.cu の FNX_ZB_PF_DIRECT）で Prefill の cold 行は原本マッピングから
     #     stage へ直接切られるので、この pinned プールを要求するのは Decode だけになった。8,192 は「Prefill が膨らませる
     #     プールの床」として上げた値で、その需要が無くなった。
     #   * 2026-12-30 の grow 実測: CAP を 4096 -> 8192 -> 12288 と上げると `shared` が 9.1 -> 17 -> 25 GiB に線形で膨らみ
     #     （= 2 カード × CAP + 常駐 pinned 1.5 GiB。pinned は tmpfs/shmem で model.cpp:2291-2293 の計上）、61 GiB RAM から
     #     GGUF 原本のページキャッシュを押し出して長文 Prefill 中の SSD 再読みが増えた（logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2）。
-    #   * 4,096 MiB / 48 層 = 1 層 85 MiB は Decode の.hot 行専用に確保し、残り（49 GiB 級の原本のうち必要な分）は
-    #     OS が回収できるページキャッシュに置いたままにする、というのが B-1 の「1 byte 1 コピー」の形。
-    #   * 比較計測が必要なときは同名 env で上書き（`L3_CAP_MIB=8192` で従来どおり）、明示的に空にすればエンジン既定（4,096、
+    #   * 8,192 に戻す根拠は B-1 後の実測その物（logs/tmp/s8z_post_b1b4_gap_audit.md）。4,096 MiB / 48 層 = 1 層 85.33 MiB
+    #     = 83 行/層/card（l3_pool.hpp:236 の self.cap_rows）で、Decode の実需要は推定 92 行/層/card（1 round あたり
+    #     コールド行 180.9 / 48 層 / 2 card）。枠が常時満タンのため l3_pool.hpp:343-353 の evict-one/build-one が一周し、
+    #     README 実戦 230 ターンの窓内で built 1,389,651 / dropped 1,389,651（ready は 8,006 固定 = 枠の全行数）。
+    #     その 26.21 行/round × 0.204 ms が 5.35 ms/round（grow 37.07 vs classic 29.74 ms/round の 73%）で、長文 70 tok/s の
+    #     主因。8,192 なら 1 層 170.67 MiB = 166 行/層/card で需要の約 1.8 倍。
+    #   * RAM 収支: pinned は tmpfs/shmem なので shared = 2 card × CAP + 常駐 1.5 GiB -> 9.8 GiB 約 17 GiB。実測
+    #     `available 34 GiB` / `RssFile 35.4 GB` に対し +8 GiB で約 51.4 GiB、62 GiB 枠に収まる（実ロック 10.6 GiB は
+    #     RLIMIT_MEMLOCK 56 GiB の内、memlock.hpp:150-152）。12,288 は shared 25 GiB で available が 20 GiB まで
+    #     詰まり、GGUF 側のページキャッシュを押し出した（logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2）ので採らない。
+    #   * 運用者は同名 env で上書き可（`L3_CAP_MIB=4096` で B-1 直後の値へ）、明示的に空にすればエンジン既定（4,096、
     #     zero_boot.hpp:196-209）へ戻る。
-    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=4096; defaulted+=(L3_CAP_MIB=4096); fi
-    if [ -z "${L2_DYN_FILE_N+x}" ]; then L2_DYN_FILE_N=64; defaulted+=(L2_DYN_FILE_N=64); fi   # エンジン既定 16 行 -> 64 行 / 1 回のファイル昇格
+    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=8192; defaulted+=(L3_CAP_MIB=8192); fi
+    # FNX_L2_DYN_FILE_N: 64 行 -> 256 行 / 1 回。L1 の 12,228 席を除外した 5070 昇格候補は約 9,258 行/card あり、64 行/look
+    # （FNX_L2_DYN_MIN_PICKS = 16,384 picks）ではドメイン適応が一周しないまま cover% p50 16.8% で張り付いた
+    # （logs/tmp/s8z_post_b1b4_gap_audit.md 3: 31,318 decode round を走って其の侭）。swap 1 件の実測 p50 は 7.7 ms
+    # （grow log 4697-4699 の 64 pairs）なので、4 倍の 256 pairs でも quiet boundary 停止は約 31 ms = round 単価と同オーダー。
+    # 枠を 4 倍して需要への追従を速くする（エンジン既定は 16 行 / 1 回）。
+    if [ -z "${L2_DYN_FILE_N+x}" ]; then L2_DYN_FILE_N=256; defaulted+=(L2_DYN_FILE_N=256); fi   # エンジン既定 16 行 -> 256 行 / 1 回のファイル昇格
     bench_knob ZB_HYDRATE_ROWS FNX_ZERO_BOOT_HYDRATE_ROWS int || true
     bench_knob L3_CAP_MIB FNX_L3_CAP_MIB int || true
     bench_knob L2_DYN_FILE FNX_L2_DYN_FILE bit || true
@@ -366,6 +408,12 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     bench_knob L3_CHUNK_MIB FNX_L3_CHUNK_MIB int || true
     bench_knob LOAD_TRACE FNX_LOAD_TRACE bit || true
     bench_knob PF_TIMING FNX_PF_TIMING bit || true
+    # 速度ギャップの実測に使う 2 本（2026-12-31 の logs/tmp/s8z_post_b1b4_gap_audit.md で決まった）。grow でも既定では
+    # 何も立てない = ラッパ側の既定（PF_PASS は run_strata_tp.sh:319 の 2、L2_GIB は同 :130 の 8.0）のまま。PF_PASS は
+    # engine が 1..8 以外を throw して起動を止める（prefill.cu:1147）ので範囲ごとここで絞り、L2_GIB は小数を通す
+    # （l2_offload.cu:2275 / :2438 の env_num。読めない値は例外になって 5070 ティアごと消えるため、数値のみ）。
+    bench_knob PF_PASS FNX_PF_PASS int 1 8 || true
+    bench_knob L2_GIB FNX_L2_GIB num 1 16 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi
