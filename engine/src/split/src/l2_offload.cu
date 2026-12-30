@@ -15,6 +15,7 @@
 #include "l2_q2_core.hpp"
 #include "l2_table_guard.hpp"
 #include "l2_relay_undo.hpp"
+#include "delta_fold.hpp"   // Step 8z: which resident rows the fold ledger is carrying a difference for
 #include "load_trace.hpp"
 #include "zero_boot.hpp"
 
@@ -3457,12 +3458,17 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
     last = cum;
     if (!since) return;   // nothing was routed since the last look
 
-    // who the arena already covers, and what one re-lay could reach. An expert outside the arena counts only while
-    // every card still holds its page-locked copy: one with none lives in a card's VRAM for good (an immortal
-    // first-tier slot), so it was never this tier's to take in the first place.
+    // who the arena already covers, and what one re-lay could reach. An expert outside the arena counts while every
+    // card still holds its page-locked copy. One with none used to be one number, and under FNX_ZERO_BOOT that number
+    // lied: it counted the rows a first-tier VRAM slot holds for good TOGETHER with the rows a zero boot simply never
+    // page-locked -- and those are the same bytes, readable out of the model's own file, that a re-lay can bring up
+    // (Step 8z). The 8010 grow run of 2026-12-30 read "0 outside with a RAM copy, 20403 outside with none (a
+    // first-tier slot for good)" over 211,084 picks it had not covered, and every one of those 20,403 was a row the
+    // file could answer. So the three are counted apart now, and the file-backed ones are candidates.
     std::vector<int> inside, outside;
-    size_t resident = 0, no_ram = 0;
+    size_t resident = 0, no_ram = 0, no_ram_slot = 0, no_ram_file = 0;
     unsigned long long covered = 0;
+    const bool fdyn = fnx::zero_boot() && dyn_file_on() != 0;   // FNX_L2_DYN_FILE, consulted under FNX_ZERO_BOOT only
     for (size_t i = 0; i < nidx; ++i) {
         if (c.at[i] >= 0) {
             ++resident;
@@ -3479,7 +3485,20 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
             }
         }
         if (!ram) {
-            if (heat[i]) ++no_ram;
+            if (!heat[i]) continue;
+            ++no_ram;
+            // A first-tier slot answers this row out of the card's own VRAM for good, slot table read as the load left
+            // it -- the same snapshot the victim count below reads. Without one, and with FNX_L2_DYN_FILE on, the
+            // model's own file is what stands behind the row: a candidate.
+            bool slot = true;
+            for (int t = 0; t < NCARD; ++t) {
+                const CardW& cw = m.cards[(size_t) t];
+                if ((size_t) i >= cw.ec_slot0.size() || cw.ec_slot0[(size_t) i] < 0) { slot = false; break; }
+            }
+            if (slot) { ++no_ram_slot; continue; }
+            if (!fdyn) continue;
+            ++no_ram_file;
+            outside.push_back((int) i);
             continue;
         }
         if (heat[i]) outside.push_back((int) i);
@@ -3543,11 +3562,19 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
     } else
         when = ", no copy speed measured to price it with";
 
-    std::fprintf(stderr,
-                 "fnx: l2: dyn: counts: %llu picks since the last look, %llu in all; %llu of them an expert the arena "
-                 "holds (%.1f%%); %zu experts resident, %zu outside with a RAM copy, %zu outside with none (a "
-                 "first-tier slot for good)\n",
-                 since, total, covered, 100.0 * (double) covered / (double) since, resident, outside.size(), no_ram);
+    if (fdyn)
+        std::fprintf(stderr,
+                     "fnx: l2: dyn: counts: %llu picks since the last look, %llu in all; %llu of them an expert the arena "
+                     "holds (%.1f%%); %zu experts resident, %zu outside with a RAM copy, %zu outside with only the "
+                     "model's own file behind them, %zu held by a first-tier slot for good\n",
+                     since, total, covered, 100.0 * (double) covered / (double) since, resident,
+                     outside.size() - no_ram_file, no_ram_file, no_ram_slot);
+    else
+        std::fprintf(stderr,
+                     "fnx: l2: dyn: counts: %llu picks since the last look, %llu in all; %llu of them an expert the arena "
+                     "holds (%.1f%%); %zu experts resident, %zu outside with a RAM copy, %zu outside with none (a "
+                     "first-tier slot for good)\n",
+                     since, total, covered, 100.0 * (double) covered / (double) since, resident, outside.size(), no_ram);
     std::fprintf(stderr,
                  "fnx: l2: dyn: dry-run: the hottest %zu outside for the coldest %zu inside would have covered %llu "
                  "more picks (%.1f%% -> %.1f%%); %zu found no partner of their shape, %zu victims still hold a "
@@ -3700,9 +3727,43 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         return relay::seat_is_real(seat, seat >= 0 && banks::span_live((size_t) seat, bytes));
     };
 
+    // ---- Step 8z: FNX_ZERO_BOOT's second way in, and the one door a resident row needs before it may be freed.
+    //
+    //      A zero boot has no page-locked expert originals at all, so the test below ("still have a page-locked copy
+    //      on every card") answers no for every row the model has and the tier trades nothing: the 8010 grow run of
+    //      2026-12-30 sat at 9.6% covered with "0 outside with a RAM copy" and a dry-run of 0 pairs, while the classic
+    //      run next door moved 64 pairs in 22 ms. With FNX_L2_DYN_FILE on -- and only under FNX_ZERO_BOOT, because a
+    //      classic run's answer is its RAM copy -- such a row is admitted through may_be_newcomer's `file_pair` fact
+    //      instead: the bytes come UP out of the model's own mapping, by the same two reads the idle refill uses, and
+    //      the victim is dropped clean because its bytes are in that same mapping. Nothing on this path writes host
+    //      memory, so no RAM row, no card table and no host mirror has to move.
+    const bool file_src_ok = fnx::zero_boot() && dyn_file_on() != 0;
+    // How far one boundary may go on file bytes alone: FNX_L2_DYN_N still caps the pairs, and this caps the part of a
+    // boundary whose bytes have to come off the SSD before anything can move.
+    const size_t file_ask = dyn_file_swap_n() > 0 ? (size_t) dyn_file_swap_n() : 0;
+    const auto ram_rows = [&](size_t i) {
+        for (int t = 0; t < NCARD; ++t) {
+            const CardW& cw = m.cards[(size_t) t];
+            if (i >= cw.cpu_host_gu.size() || i >= cw.cpu_host_dn.size() || !cw.cpu_host_gu[i] || !cw.cpu_host_dn[i])
+                return false;
+        }
+        return true;
+    };
+    // Which rows the fold ledger is carrying a difference for. The tier ADDS that difference onto whatever stands in
+    // the row (delta_apply.hpp), so a row with a live entry is not a row this tier may write a different expert's
+    // bytes over -- it would fold one expert's difference onto another expert's weights. FNX_PF_DELTA_FOLD unset, or
+    // no entry for this row, and every resident row answers as it always did.
+    const auto fold_holds = [&](size_t i) {
+        if (!deltafold::on()) return false;
+        deltafold::Entry e;
+        return deltafold::get_row((int) i, e) && deltafold::entry_carries_a_value(e);
+    };
+
     // ---- who may trade. A newcomer must sit outside the arena, have been picked this while, hold no first-tier slot
     //      (its weights would then be the card's own, not this tier's to take), still have a page-locked copy on
-    //      every card, and not be parked in L3 by a bank lease. A victim is any resident of the same shape, coldest
+    //      every card -- or, under FNX_ZERO_BOOT with FNX_L2_DYN_FILE on, be a row the model's own file can answer --
+    //      and not be parked in L3 by a bank lease. A victim is any resident of the same shape that the fold ledger
+    //      is not carrying, coldest
     //      first. The last of those is the one a demote makes true of hundreds of rows at once: it sets the seat to
     //      -1 and points cpu_host_gu / cpu_host_dn at the lease's held block (l2_banks.cu:1536-1553), so a parked
     //      row answers every OTHER test here and would be taken as a newcomer - the copy would read memory the lease
@@ -3710,21 +3771,18 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
     //      parked copy would be the row a later promote reads back. The 2Q boundary says the same thing at
     //      l2_offload.cu:1975; here it is may_be_newcomer's parked fact.
     std::vector<int> inside, outside;
+    std::vector<unsigned char> from_file(nidx, 0);   // which of these newcomers' bytes have to come out of the file
     for (size_t i = 0; i < nidx; ++i) {
         if (c.at[i] >= 0) {
             inside.push_back((int) i);
             continue;
         }
         if (!heat[i]) continue;
-        bool ram = true;
-        for (int t = 0; t < NCARD; ++t) {
-            const CardW& cw = m.cards[(size_t) t];
-            if (i >= cw.cpu_host_gu.size() || i >= cw.cpu_host_dn.size() || !cw.cpu_host_gu[i] || !cw.cpu_host_dn[i]) {
-                ram = false;
-                break;
-            }
-        }
-        if (!relay::may_be_newcomer({false, heat[i] != 0, holds_slot(i), ram, banks::holds_row((int) i)})) continue;
+        const bool ram = ram_rows(i);
+        const bool file_row = file_src_ok && !ram;
+        if (!relay::may_be_newcomer(
+                {false, heat[i] != 0, holds_slot(i), ram, banks::holds_row((int) i), file_row})) continue;
+        if (file_row) from_file[i] = 1;
         outside.push_back((int) i);
     }
     std::map<std::vector<unsigned long long>, std::vector<int>> cold;
@@ -3743,11 +3801,13 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         int ni = 0, vi = 0;
         size_t off = 0;
         bool wrote = false;   // the newcomer's RAM row was overwritten, so an undo has to bring it back
+        bool file_src = false;    // Step 8z: no RAM row to come up from -- the bytes are staged out of the model's file
+        size_t foff = 0;          // and where they sit inside that staging, which is sized by the file pairs alone
     };
     const size_t ask = dyn_swap_n() > 0 ? (size_t) dyn_swap_n() : inside.size();
     const bool verify = dyn_verify() != 0;
     std::vector<Pair> picked;
-    size_t relay_bytes = 0, slot_victims = 0;
+    size_t relay_bytes = 0, file_bytes = 0, slot_victims = 0, file_picked = 0;
     unsigned long long moved = 0;
     for (int ni : outside) {
         if (picked.size() >= ask) break;
@@ -3762,6 +3822,11 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         size_t& u = used[k];
         if (u >= it->second.size()) continue;
         const int vi = it->second[u];
+        // A resident row the fold ledger is carrying a difference for is not this tier's to free: the tier adds that
+        // difference onto whatever stands in the row, so writing another expert's bytes over it would fold one expert's
+        // difference onto another expert's weights. Step past it for this shape rather than offering it to every
+        // newcomer in turn. With FNX_PF_DELTA_FOLD unset this answers true for every row, exactly as before.
+        if (!relay::may_be_victim(fold_holds((size_t) vi))) { ++u; continue; }
         // only a clear win: the newcomer has to be wanted at least twice as much as the victim, and wanted at all.
         // The coldest of this shape failed, so the ones behind it are hotter and cannot pass either - stop here.
         if (heat[(size_t) ni] < heat[(size_t) vi] * 2ULL || heat[(size_t) ni] < 4ULL) {
@@ -3777,12 +3842,75 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         pr.ni = ni;
         pr.vi = vi;
         pr.off = relay_bytes;
+        pr.file_src = from_file[(size_t) ni] != 0;
+        if (pr.file_src) {
+            if (file_picked >= file_ask) continue;   // this boundary's share of SSD reading is spent
+            pr.foff = file_bytes;
+            file_bytes += ly.need;
+        }
         relay_bytes += ly.need;
         picked.push_back(pr);
+        if (pr.file_src) ++file_picked;
         moved += heat[(size_t) ni];
         if (holds_slot((size_t) vi)) ++slot_victims;
     }
     if (picked.empty()) return;   // nothing worth trading this pass: leave the tally where it is
+
+    // ---- Step 8z: the newcomers with no page-locked row come up out of the model's own mapping HERE, before anything
+    //      is parked. The read is host-side only -- one pread when the bank ledger says a cut bank holds the row, and
+    //      otherwise the cold pool's own three strided walks (l4_bank.hpp falling through to expert_fill.hpp, which is
+    //      exactly what the idle refill does at l2_offload.cu's idle_fill) -- so no device waits on it, and the stop
+    //      the re-lay costs the run stays what it was. A row the file cannot answer right now is dropped here, while
+    //      not one byte, entry or table has moved; the tally is left where it was, so the next boundary asks again.
+    //      The staging is page-locked for the same reason the victims' scratch is: it is what the copies read.
+    static char* fstash = nullptr;
+    static size_t fstash_bytes = 0;
+    size_t file_pairs = file_picked;
+    if (file_pairs) {
+        if (fstash_bytes < file_bytes) {
+            if (fstash) {
+                cudaFreeHost(fstash);
+                fstash = nullptr;
+                fstash_bytes = 0;
+            }
+            if (cudaHostAlloc((void**) &fstash, file_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                fstash = nullptr;
+            if (!fstash) {
+                say("no page-locked staging for the rows a re-lay would read out of the model's file");
+                return;   // a boundary that trades half its pairs is a worse answer than one that trades none
+            }
+            fstash_bytes = file_bytes;
+        }
+        size_t cut_bad = 0;
+        for (Pair& pr : picked) {
+            if (!pr.file_src) continue;
+            const Lay& ly = lay[(size_t)(pr.ni / NEXP)];
+            const int layer = (int)(pr.ni / NEXP), expert = (int)(pr.ni % NEXP);
+            size_t acc = 0;
+            bool cut = true;
+            for (int t = 0; t < NCARD && cut; ++t) {
+                const CardW& cw = m.cards[(size_t) t];
+                const std::size_t slice = ly.gs[(size_t) t] + ly.ds[(size_t) t];   // == this card's slot_bytes for the layer
+                const ColdPool* cp =
+                    (size_t) layer < cw.cold_pool.size() ? cw.cold_pool[(size_t) layer].get() : nullptr;
+                std::string bank_why;
+                if (!fnx::l4bank::fill_card(layer, (long long) expert, t, fstash + pr.foff + acc, slice, bank_why) &&
+                    (!cp || !cp->geo.ok ||
+                     !fnx::expert_fill::fill_row(cp->geo, (long long) expert, fstash + pr.foff + acc)))
+                    cut = false;
+                acc += slice;
+            }
+            if (!cut) { ++cut_bad; pr.off = (size_t) -1; }   // -1 marks it for the sweep below; nothing has moved
+        }
+        if (cut_bad) {
+            say("a newcomer's row would not cut out of the model's file: those pairs wait for the next boundary");
+            picked.erase(std::remove_if(picked.begin(), picked.end(),
+                                        [](const Pair& pr) { return pr.off == (size_t) -1; }),
+                         picked.end());
+            file_pairs -= cut_bad;
+            if (picked.empty()) return;
+        }
+    }
 
     // ---- stop the tier taking more picks for the victims' rows before anything else happens. park() moves nothing,
     //      so relayout() puts the maps back if the steps after it have to be given up.
@@ -3998,26 +4126,38 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
                 break;
             }
             ++filled;
-            // and the newcomer in, per card, at the offset that card's slice sits at inside the row
-            for (int t = 0; t < NCARD; ++t) {
-                const CardW& cw = m.cards[(size_t) t];
-                const size_t gs = ly.gs[(size_t) t], ds = ly.ds[(size_t) t];
-                const char* g = cw.cpu_host_gu[(size_t) pr.ni];
-                const char* d = cw.cpu_host_dn[(size_t) pr.ni];
-                char* dst = (char*) (row + ly.pre[(size_t) t]);
-                bool ok = d == g + gs ? cudaMemcpy(dst, g, gs + ds, cudaMemcpyHostToDevice) == cudaSuccess
-                                      : (cudaMemcpy(dst, g, gs, cudaMemcpyHostToDevice) == cudaSuccess &&
-                                         cudaMemcpy(dst + gs, d, ds, cudaMemcpyHostToDevice) == cudaSuccess);
-                if (!ok) {
-                    fail = "a newcomer's page-locked rows would not go up into the arena";
-                    break;
+            // and the newcomer in. A classic one comes up per card, at the offset that card's slice sits at inside the
+            // row. A Step 8z one has no page-locked row at all: the staging above already laid its cards' slices down
+            // in exactly this order, at exactly these widths, so the row goes up whole out of what the file answered.
+            if (pr.file_src) {
+                if (cudaMemcpy((char*) row, fstash + pr.foff, ly.need, cudaMemcpyHostToDevice) != cudaSuccess)
+                    fail = "a newcomer's row out of the model's file would not go up into the arena";
+            } else {
+                for (int t = 0; t < NCARD; ++t) {
+                    const CardW& cw = m.cards[(size_t) t];
+                    const size_t gs = ly.gs[(size_t) t], ds = ly.ds[(size_t) t];
+                    const char* g = cw.cpu_host_gu[(size_t) pr.ni];
+                    const char* d = cw.cpu_host_dn[(size_t) pr.ni];
+                    char* dst = (char*) (row + ly.pre[(size_t) t]);
+                    bool ok = d == g + gs ? cudaMemcpy(dst, g, gs + ds, cudaMemcpyHostToDevice) == cudaSuccess
+                                          : (cudaMemcpy(dst, g, gs, cudaMemcpyHostToDevice) == cudaSuccess &&
+                                             cudaMemcpy(dst + gs, d, ds, cudaMemcpyHostToDevice) == cudaSuccess);
+                    if (!ok) {
+                        fail = "a newcomer's page-locked rows would not go up into the arena";
+                        break;
+                    }
                 }
             }
             if (!fail.empty()) break;
             if (verify) {
                 unsigned long long s1 = 0, x1 = 0;
                 std::vector<Piece> hp;
-                if (!arena_fold(c.arena, (unsigned long long)(row - c.arena), ly.need, dseg, dfold, s1, x1) || !host_pieces(pr.ni, ly, hp)) {
+                // what the row is supposed to hold, from whichever source it came: the staging the file answered, or
+                // the page-locked rows this run is keeping beside the arena
+                bool pieces = true;
+                if (pr.file_src) hp.push_back({fstash + pr.foff, ly.need});
+                else pieces = host_pieces(pr.ni, ly, hp);
+                if (!arena_fold(c.arena, (unsigned long long)(row - c.arena), ly.need, dseg, dfold, s1, x1) || !pieces) {
                     fail = "the tier would not fold the row a newcomer moved into";
                     break;
                 }
@@ -4030,7 +4170,11 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             }
             // the trade itself, and the only place host RAM is written: the victim takes over the row the newcomer
             // leaves behind. With the RAM copies still in place (FNX_L2_DROP_HOST=0) there is nothing to hand over.
-            if (c.dropped) {
+            // A Step 8z pair hands over nothing either, and for the mirror-image reason: there is no newcomer RAM row
+            // for the victim to take, because a zero boot never made one. The victim's bytes are the model's own file's
+            // bytes, which is where every cold row of this run comes from anyway -- so it is dropped clean, no write
+            // back, and `wrote` stays false: an undo of this pair has only the arena side to put back.
+            if (c.dropped && !pr.file_src) {
                 for (int t = 0; t < NCARD; ++t) {
                     CardW& cw = m.cards[(size_t) t];
                     const size_t gs = ly.gs[(size_t) t], ds = ly.ds[(size_t) t];
@@ -4124,6 +4268,21 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
                 const size_t ip = (size_t) pr.ni, iv = (size_t) pr.vi;
                 const char* mg = h0[(size_t) t][ip];
                 const char* md = k0[(size_t) t][ip];
+                if (pr.file_src) {
+                    // Step 8z: there is nothing to hand over. The newcomer never had an entry in these tables (a zero
+                    // boot leaves them null for every expert it did not page-lock -- src/zero_boot.hpp's last
+                    // paragraph is the rule a null here means "not answerable out of RAM"), and its victim has no RAM
+                    // row to receive either, because its bytes are the model's file's bytes. Both sides therefore go
+                    // to the answer they already had, the tier's own map follows them through relayout() below, and a
+                    // host reader of the victim falls back to the cold pool exactly as it does for any other cold row.
+                    h1[(size_t) t][iv] = nullptr;
+                    k1[(size_t) t][iv] = nullptr;
+                    if (slot[(size_t) t][iv] < 0) {
+                        g1[(size_t) t][iv] = nullptr;
+                        d1[(size_t) t][iv] = nullptr;
+                    }
+                    continue;
+                }
                 if (!mg || !md) {   // the newcomer's RAM row went missing mid-pass: trade nothing for this card
                     bad = true;
                     break;
@@ -4227,11 +4386,22 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         return;
     }
 
-    std::fprintf(stderr,
-                 "fnx: l2: dyn: swap: %zu pairs (%zu with a first-tier slot) in %.1f ms, +%llu picks est (%.1f%% -> "
-                 "%.1f%%), verify=%s\n",
-                 picked.size(), slot_victims, seconds_since(t0) * 1000.0, moved, 100.0 * (double) covered / (double) since,
-                 100.0 * (double) (covered + moved) / (double) since, verify ? "ok" : "off");
+    // The timing is the stop the run paid, so say which part of it read the file: a Step 8z pair's bytes came off the
+    // SSD into page-locked staging before the tier was parked, and the milliseconds printed here are what was left.
+    if (file_pairs)
+        std::fprintf(stderr,
+                     "fnx: l2: dyn: swap: %zu pairs (%zu with a first-tier slot, %zu out of the model's file) in %.1f ms, "
+                     "+%llu picks est (%.1f%% -> %.1f%%), verify=%s\n",
+                     picked.size(), slot_victims, file_pairs, seconds_since(t0) * 1000.0, moved,
+                     100.0 * (double) covered / (double) since, 100.0 * (double) (covered + moved) / (double) since,
+                     verify ? "ok" : "off");
+    else
+        std::fprintf(stderr,
+                     "fnx: l2: dyn: swap: %zu pairs (%zu with a first-tier slot) in %.1f ms, +%llu picks est (%.1f%% -> "
+                     "%.1f%%), verify=%s\n",
+                     picked.size(), slot_victims, seconds_since(t0) * 1000.0, moved,
+                     100.0 * (double) covered / (double) since, 100.0 * (double) (covered + moved) / (double) since,
+                     verify ? "ok" : "off");
     last = cum;
 
     // The same seat fill the 2Q boundary drives, for the run where FNX_L2_2Q is off and this policy owns the tier:

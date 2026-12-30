@@ -98,10 +98,27 @@ struct NewcomerFacts {
     bool holds_slot = false;   // a first-tier slot holds its weights: those bytes are the card's, not this tier's to take
     bool ram_pair = false;     // a host row a copy can be read from, on every card
     bool parked = false;       // a bank lease answers this row from L3: those "host rows" are the lease's park block
+    // FNX_ZERO_BOOT (Step 8z, 2026-12-30): such a run has no page-locked host rows at all - model.cpp leaves
+    // cpu_host_gu / cpu_host_dn null for every expert - so `ram_pair` alone leaves the tier not one candidate. The
+    // 8010 grow run said exactly that: "0 outside with a RAM copy", and a dry-run of 0 pairs over 2,110,84 picks.
+    // `file_pair` says the row is answerable the other way: the model's own file can be read into it, card slice by
+    // card slice, exactly as the idle refill already does (l2_offload.cu's idle_fill). A row whose weights a
+    // first-tier VRAM slot holds is still refused, by holds_slot and not by this one, and nothing is ever written to
+    // host memory on this path - so the classic run, whose answer is ram_pair, does not change one byte.
+    bool file_pair = false;
 };
 
+// One candidate's one answer: `ram_pair` is the trade a classic run has always made, `file_pair` the same seat moved
+// by bytes read out of the model's file instead. The two are never both true in practice - a zero boot has no RAM
+// copies to trade - and either one is enough to move a row.
 inline bool may_be_newcomer(const NewcomerFacts& f) noexcept {
-    return !f.resident && f.wanted && !f.holds_slot && f.ram_pair && !f.parked;
+    return !f.resident && f.wanted && !f.holds_slot && (f.ram_pair || f.file_pair) && !f.parked;
+}
+
+// Where an admitted newcomer's bytes will come from: false out of its page-locked host rows, true out of the file.
+// Asked of a candidate may_be_newcomer() has already admitted; anything else has no bytes to move at all.
+inline bool bytes_come_from_the_file(const NewcomerFacts& f) noexcept {
+    return may_be_newcomer(f) && !f.ram_pair && f.file_pair;
 }
 
 // May the row an expert leaves behind be handed to another row - the card's table entry and the host mirror that
@@ -109,6 +126,12 @@ inline bool may_be_newcomer(const NewcomerFacts& f) noexcept {
 // ENTRY's address (l2_banks.cu:1543-1544) so it can hand it back on its own schedule. Whoever adopted it would read
 // memory the lease is free to let go, and the lease would hand back an entry that names somebody else's row.
 inline bool may_hand_over_row(bool parked_now) noexcept { return !parked_now; }
+
+// May this resident row be the one a newcomer takes over? Not while the fold ledger is carrying a difference for it:
+// the tier ADDS that difference onto whatever stands in the row (delta_apply.hpp adds, it never replaces), so
+// overwriting the bytes under a live entry would add one expert's difference to another expert's weights. Off the
+// fold - no entry, or FNX_PF_DELTA_FOLD unset - every resident row answers exactly as it always did.
+inline bool may_be_victim(bool fold_holds_row) noexcept { return !fold_holds_row; }
 
 }  // namespace relay
 }  // namespace l2

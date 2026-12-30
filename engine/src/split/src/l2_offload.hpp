@@ -102,6 +102,36 @@ inline long long dyn_verify() {
     }
 }
 
+// Step 8z (FNX_L2_DYN_FILE, on by default): FNX_ZERO_BOOT's re-lay. A zero boot pages nothing into host RAM, so the
+// re-lay's "does this row still have a page-locked copy" test leaves it not one newcomer - the 8010 grow run of
+// 2026-12-30 traded 0 pairs against a 9.6% hit rate while the classic run beside it traded 64 in 22 ms. On, a row the
+// MODEL'S OWN FILE can answer becomes a newcomer: its bytes come up out of the file's mapping card slice by card
+// slice (the same read l2_offload.cu's idle_fill has always done), the victim is dropped clean because its bytes are
+// in that same file, and not one host row, table entry or host mirror moves. It is only ever consulted under
+// FNX_ZERO_BOOT - a classic run has its RAM copies and answers the question the way it always has - and off,
+// FNX_L2_DYN=2 is exactly the re-lay it was before this knob existed. A value that is not a number is on, the same
+// rule every other measuring knob here follows for a typo.
+inline long long dyn_file_on() {
+    try {
+        return env_int("FNX_L2_DYN_FILE", 1);
+    } catch (const std::exception&) {
+        return 1;
+    }
+}
+
+// how many of those file-sourced newcomers one boundary may take. FNX_L2_DYN_N caps the pairs and FNX_L2_DYN_MIN_PICKS
+// says when a boundary is worth trading at all; this one caps the part of a re-lay whose bytes still have to come off
+// the SSD, because a classic newcomer's row is already in page-locked RAM and costs no file read. 16 rows of the
+// measured model is about 35 MiB, which at the cold read the bench measured (197 to 376 MiB/s) is a fifth to a tenth
+// of a second of host-side reading - and it happens before the tier is parked, not inside the stop.
+inline long long dyn_file_swap_n() {
+    try {
+        return env_int("FNX_L2_DYN_FILE_N", 16);
+    } catch (const std::exception&) {
+        return 16;
+    }
+}
+
 // M3-3 (docs/m3_plan.md sec.9.12), behind FNX_L2_2Q: the arena stops being re-laid only at pass boundaries and
 // trades between decode rounds instead. A round's picks feed a two-queue ranking (l2_q2_core.hpp), the trades it
 // chooses are staged on a spare stream while the next round runs, and only at a window boundary - where both cards,

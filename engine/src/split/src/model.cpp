@@ -2675,6 +2675,9 @@ bool Model::zb_drain_wanted(long long* avail_kib, long long* why) const {
     static std::atomic<long long> s_at_ns{0};
     static std::atomic<long long> s_room{-1};
     static std::atomic<long long> s_why{(long long) fnx::seat::DrainWhy::NONE};
+    // This process's own swap as the previous sample saw it, which is the subtrahend of the growth rule. Kept beside
+    // the cache because a sample is only comparable to the one it replaced; -1 until there is a first reading.
+    static std::atomic<long long> s_swap_seen{-1};
     const long long now = (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now().time_since_epoch()).count();
     long long room = s_room.load(std::memory_order_relaxed);
@@ -2694,11 +2697,21 @@ bool Model::zb_drain_wanted(long long* avail_kib, long long* why) const {
         }
         room = fnx::seat::pressure_kib(fnx::seat::mem_avail_kib(meminfo.c_str()), zb_cgroup_room_kib());
         const long long ceiling_kib = (long long) (tpopt::mem_cap_gib() * 1024.0 * 1024.0);
-        reason = (long long) fnx::seat::drain_why(room, floor_kib,
-                                                  fnx::seat::swap_used_kib(status.c_str()),
+        const long long swap_kib = fnx::seat::swap_used_kib(status.c_str());
+        // Growth, not level, unless the knob named a figure of its own. VmSwap only ever goes up: the page the kernel
+        // pushed out at 03:00 and read back at 09:00 is still in the total, so the level says "pressure" for the rest
+        // of the run and every layer hands its streamed pages back forever. The first reading has no predecessor to
+        // be compared against, and "nothing has gone out since I started looking" is the honest answer for it.
+        long long swap_delta_kib = -1;
+        if (fnx::seat::swap_gate_by_growth() && swap_kib >= 0) {
+            const long long seen = s_swap_seen.load(std::memory_order_relaxed);
+            swap_delta_kib = (seen >= 0 && swap_kib > seen) ? swap_kib - seen : 0;
+            s_swap_seen.store(swap_kib, std::memory_order_relaxed);
+        }
+        reason = (long long) fnx::seat::drain_why(room, floor_kib, swap_kib,
                                                   fnx::seat::swap_floor_kib(),
                                                   fnx::seat::anon_pages_kib(meminfo.c_str()),
-                                                  ceiling_kib);
+                                                  ceiling_kib, swap_delta_kib);
         s_room.store(room, std::memory_order_relaxed);
         s_why.store(reason, std::memory_order_relaxed);
         s_at_ns.store(now, std::memory_order_relaxed);
@@ -2767,7 +2780,11 @@ void Model::zb_drain_spans(const fnx::expert_fill::Span* spans, int n) const {
         } else {
             const char* half = "";
             if ((fnx::seat::DrainWhy) reason == fnx::seat::DrainWhy::SWAP)
-                half = "; this process has its own pages out on swap (FNX_ZB_SWAP_FLOOR_MIB)";
+                // Which rule said yes matters to whoever reads the line: the default now says pages are going out
+                // NOW, while a run that named a figure of its own still means the total crossed it.
+                half = fnx::seat::swap_gate_by_growth()
+                           ? "; this process has put pages out on swap since the last look (FNX_ZB_SWAP_FLOOR_MIB)"
+                           : "; this process has its own pages out on swap (FNX_ZB_SWAP_FLOOR_MIB)";
             else if ((fnx::seat::DrainWhy) reason == fnx::seat::DrainWhy::ANON)
                 half = "; its anonymous pages have eaten the RAM ceiling (STRATA_TP_MEM_CAP_GIB)";
             if (room >= 0)

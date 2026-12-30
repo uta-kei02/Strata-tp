@@ -32,7 +32,9 @@ using fnx::l2::relay::Decision;
 using fnx::l2::relay::NewcomerFacts;
 using fnx::l2::relay::Route;
 using fnx::l2::relay::may_be_newcomer;
+using fnx::l2::relay::may_be_victim;
 using fnx::l2::relay::may_hand_over_row;
+using fnx::l2::relay::bytes_come_from_the_file;
 using fnx::l2::relay::names_span;
 using fnx::l2::relay::put_back_route;
 using fnx::l2::relay::seat_is_real;
@@ -118,8 +120,58 @@ void newcomer_table() {
     check(!may_be_newcomer({false, true, false, true, true}),
           "a parked row: its host entry is the lease's pageable scratch, so it is not a partner at all");
 
+    // Step 8z: FNX_ZERO_BOOT's second way in. Such a run has no page-locked row for ANY expert, so `ram_pair` answers
+    // no everywhere -- which is why the 8010 grow run of 2026-12-30 traded 0 pairs and stayed at 9.6% covered while
+    // the classic run beside it traded 64 in 22 ms. `file_pair` admits the same row through the model's own file, and
+    // admits nothing else: every one of the five refusals above still refuses with the file behind it.
+    check(may_be_newcomer({false, true, false, false, false, true}),
+          "FNX_ZERO_BOOT: no host row but the model's own file answers the row: a trade partner");
+    check(!may_be_newcomer({true, true, false, false, false, true}),
+          "the tier holds it already: with the file behind it, it is still a victim and never a newcomer");
+    check(!may_be_newcomer({false, false, false, false, false, true}),
+          "nobody asked for it over the window being traded on, file or no file");
+    check(!may_be_newcomer({false, true, true, false, false, true}),
+          "a first-tier slot holds those bytes: FNX_L2_DYN_FILE does not make them this tier's to take");
+    check(!may_be_newcomer({false, true, false, false, true, true}),
+          "a parked row is no more a partner with the file behind it: its entry is still the lease's to hand back");
+    check(!may_be_newcomer({false, true, false, false, false, false}),
+          "neither a host row nor the file: nothing can be read into the arena, so nothing trades");
+
+    // The two sources, kept apart over every shape. A partner reads page-locked RAM or the staging cut out of the
+    // model's file, and a partner with a host row never takes the file route by accident -- the RAM copy is the bytes
+    // this run has been answering with, and it is the one FNX_L2_DYN_VERIFY compares the arena against.
+    size_t ram_src = 0, file_src = 0, refused = 0;
+    for (int mask = 0; mask < 64; ++mask) {
+        const NewcomerFacts f{(mask & 1) != 0,   (mask & 2) != 0,  (mask & 4) != 0,
+                              (mask & 8) != 0,  (mask & 16) != 0, (mask & 32) != 0};
+        const bool ok = may_be_newcomer(f);
+        check(ok == (!f.resident && f.wanted && !f.holds_slot && (f.ram_pair || f.file_pair) && !f.parked),
+              "the trade-partner answer is no longer the rule it says it is");
+        check(!ok || f.ram_pair || f.file_pair, "a partner with no source at all got admitted");
+        check(!(ok && f.ram_pair && bytes_come_from_the_file(f)),
+              "a row with a host row went off to read the file instead of the copy beside it");
+        if (!ok)
+            ++refused;
+        else if (f.ram_pair)
+            ++ram_src;
+        else
+            ++file_src;
+    }
+    check(ram_src == 2 && file_src == 1 && refused == 61,
+          "the admitted shapes are not the two sources and 61 refusals this table says they are");
+
     check(may_hand_over_row(false), "a row nobody parked is the ledger's to hand over");
     check(!may_hand_over_row(true), "while a lease answers it from L3 the entry is the lease's to hand back");
+}
+
+// ---------------------------------------------------------------- 3b. which resident row may be freed at all
+void victim_table() {
+    // The tier's fold adds its difference ONTO whatever stands in a row (delta_apply.hpp adds; it never replaces), so
+    // a resident row the ledger is carrying a difference for is not a row another expert's bytes may be written over:
+    // the fold would land one expert's difference on another expert's weights. With no entry for the row -- no
+    // FNX_PF_DELTA_FOLD, or a row the ledger never accepted -- every resident row answers as it always did.
+    check(may_be_victim(false), "a resident row the fold is not carrying is the tier's to free");
+    check(!may_be_victim(true), "a resident row with a live difference entry is not the tier's to free");
 }
 
 // ---------------------------------------------------------------- 4. the pick, after a demote
@@ -224,6 +276,7 @@ int main() {
     span_and_seat();
     route_table();
     newcomer_table();
+    victim_table();
     pick_walk();
     undo_walk();
 
