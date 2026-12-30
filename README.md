@@ -34,6 +34,11 @@ different generations working on one model. It has grown well past that phrase, 
   spread over N files.
 - **live Read-Write distillation** - `xmoe_rw`, bundled in this repository, grows a new expert *beside*
   the token stream and eventually draws pictures with it and no teacher at all.
+- **growth that runs while the box is idle** (Step 8) - a handful of named seats tapped out of the running
+  engine, distilled into a low-rank difference on the spare card, adopted through `L2FOLD reload` on the
+  **Prefill and the decode path both**, and taken back in **1 ms** when a held-out grade says it did not
+  help - run by a resident loop that starts only when nothing is being served and gives the slot back at a
+  window boundary.
 
 The anchor weights stay read-only and protected. **What evolves is the interface between the anchor
 and everything else** - and it evolves while the model is serving.
@@ -51,11 +56,13 @@ TP on the 2080 Ti pair and the L2 arena on the 5070, 64 GB of Host RAM (`/proc/m
 | Boot with every expert seat empty (`FNX_ZERO_BOOT=1`) | **27.5 s**, plus **5.14 - 5.26 GiB** of Host pinned copies handed back per run |
 | 2Q expert swap | `commit_us = 0.28 ms`, `bad = 0` |
 | Catalogue re-read while the engine serves | **4 ms** - `gen 1 -> 2`, `ledgers 1 -> 4`, `assets 12 -> 18`, `516 of 24,576` rows answered from banks, `carried 9`, `refused_ledgers 0` |
+| A difference adopted and taken back while the engine answers (Step 8b) | `L2FOLD reload` apply `took_ms 393`, **roll-back 1.0 ms** (3.0 ms measured by hand on production 8010), with `fired 732` prefill and `dec_fired 24,350` decode out of six seats |
+| A zero boot that keeps its speed (Step 8z) | streamed page hand-back **4,912.0 GiB -> 32.0 GiB**, `loaded in` **48.6 s**, short prompts **2.16 - 2.22 s**, decode **27.32 ms a round** against `classic` **26.25 ms** on the same box |
 | A container the engine has no code for | **0 lines of model-specific C++**: four specimens - two LLMs with different vocabularies and expert geometry, one all-in-one `.safetensors`, one bundle of 4 and 9 files - each on a bridge the mother wrote and a cgroup verified, all at `scaffold_version 1.1.3.1` |
 | The same component inside two bundles | **9 nodes / 12,245,547,256 bytes** reused with **0 re-syntheses and 0 re-distillations**; a second call on a known node answers with `ask_calls 0` in **0.004 s** |
 | What the naturalised body may touch | `max_tier = L2` held across **42** real `L2DEMOTE` / `L2PROMOTE` handshakes, with **0 writes to an L1 forced ledger** |
 | One tensor larger than a bank | `263,192,576 B` read as **2 units**, interrupted after unit 1 and resumed from `resumed_from 1`; a container nobody speaks is refused after **8 bytes** |
-| Stability | Xid / segfault / OOM **0 / 0 / 0**; the real-machine gates of Steps 5a through 7c all closed with **`FAIL 0`**; the shipped binary gained **0 translation units** and `cuobjdump --dump-resource-usage -arch sm_75` still shows **0 diff lines** |
+| Stability | Xid / segfault / OOM **0 / 0 / 0**; the real-machine gates of Steps 5a through 7c all closed with **`FAIL 0`**, and Step 8a closed its own real-machine gate at **PASS 76 / WARN 7 / FAIL 0** (`run/20261228-012514`); the shipped binary gained **0 translation units** and `cuobjdump --dump-resource-usage -arch sm_75` still shows **0 diff lines** through Step 8z |
 | Posture | every added behaviour is **off** by default; `install.sh --check` diagnoses the box before a byte is written |
 
 ```mermaid
@@ -86,6 +93,9 @@ flowchart LR
   CAT["tier_catalog - where all 24,576 rows sleep"] -. "read once at boot" .-> BANK
   CAT == "POST /v1/l4/catalog/reload - 4 ms, leases carried, no restart" ==> EXP
   NEW["an unknown model or container<br/>header-only hints -> a bridge the mother writes<br/>cgroup-verified -> .bank128 crystals"] -. "Step 7: adopted by that same door" .-> CAT
+  GROW["Step 8b: online distillation on the 5070<br/>L8TAP rows -> a rank-N crystal + a fold ledger<br/>the idle loop grades twice, then promotes or rolls back"]
+  TOK -. "Step 8b: L8TAP on six named seats" .-> GROW
+  GROW <-. "L2FOLD reload - decode side too, 1.0 ms back, no restart" .-> EXP
 ```
 
 ## Why Strata-TP, and not another tiered offloader
@@ -111,11 +121,17 @@ hot roles came first; the L4 warehouse and the L5 platter that grew around them 
   stops spinning on the GPU).
 - **L2** - a spare card of a **different generation** cut off for experts only: the decode arena, a
   Prefill addend stream that uses that card's own instruction width (`sm_120` runs `HMMA.16816.F32`),
-  a **2Q** second swap queue, and the **learning workbench** below.
+  a **2Q** second swap queue, and the **learning workbench** below. Since Step 8 it is also a **dynamic
+  arena**: rows are promoted in and evicted at a tier boundary (`FNX_L2_DYN`, and out of the model's own
+  file when the run is a zero boot), and a difference table capped by `FNX_PF_DELTA_FOLD_MIB` - **256 MiB**
+  on the production route - rides over the seats it covers.
 - **L3** - Host RAM; the NVMe warehouse and the archive platter that grew out of it are L4 and L5, in
   section 5. Since `FNX_L2_DROP_HOST` the page-locked Host copies of
   the experts already resident in the tier are **handed back after load**, one layer at a time, so
   peak RAM stays flat and a 10 GiB-class model fits inside 64 GB.
+  A **zero boot** (`FNX_ZERO_BOOT`) promises none of that pinning from the start: the originals stream out
+  of the file, the cold pools are bounded by `FNX_L3_CAP_MIB`, and the streamed page cache is handed back
+  only when `VmSwap` actually grew or the `FNX_ZB_DRAIN_FLOOR_MIB` room floor is reached.
 
 Roles are chosen from **measured** wiring, never from a model name: the PCIe ceiling of each card
 (`gen.max` x `width.max`, minimised per field against the bridge above it) and its VRAM bandwidth
@@ -261,6 +277,61 @@ Three sub-steps, each behind its own runner mode, each put through the real-mach
 `cuobjdump --dump-resource-usage -arch sm_75` is still **0 diff lines** against the reference, and the shipped
 `engine/strata-split-2-sm75` is still `443db65350dbde071a851c9350f419be`.
 
+### 7. A zero boot that stays fast, and growth that runs while the box is idle (Steps 8a, 8b, 8z)
+
+Steps 0 - 7 made the ladder able to move under a running engine. Step 8 moved it on purpose: it read the
+cold paths in parallel, distilled *behaviour* rather than geometry, and then paid for the cheapest boot.
+All of it is recorded with line-numbered sources in
+[`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md);
+the numbers below come from that record and from the operational logs this project keeps outside the
+repository under `logs/tmp/`.
+
+- **8a - the cold fill reads in runs, not rows.** A zero boot used to cut every expert row on one thread.
+  The fill now runs the existing `fan_out` / `cut_threads()` pool outside the mutex, merges consecutive rows
+  into one range and pre-warms the next layer as a non-blocking hint
+  (`engine/src/split/src/zero_boot.hpp`, `expert_fill.hpp`, `l2_pf.cu`, `prefill.cu`). Gate C
+  `run/20261228-012514` closed at **PASS 76 / WARN 7 / FAIL 0**; the same-condition cold pair measured
+  `cut` **-16.1%**, `prewarm + cut` **-10.1%**, `loaded in` **-8.5%** and a long prompt's `prompt_ms`
+  **-6.7%**. Two knobs ride on the production route (`FNX_ZB_CUT_PARALLEL`, `FNX_ZB_LOOKAHEAD`);
+  `FNX_ZB_CLUSTER_MIN_ROWS` ships **off by default**, because on this mother the wide read never once passed
+  its 5-of-4 gate, and `FNX_ZB_BANK_COOL` was dropped as counter-productive.
+- **8b - behaviour distilled into the mother's own space, without a restart.** A minimal live tap
+  (`FNX_TAP_SPEC` = `layer:expert` pairs) writes `h_pre` / `h_post` rows; a rank-N crystal is distilled from
+  them on the 5070 under three VRAM guards (fixed UUID, `>= 1536 MiB` free, a `0.06` fraction); the result
+  lands as a `.bank128` plus a fold ledger and is put in place through `L2FOLD reload` - the same door the
+  catalogue uses. The difference is added both where a Prefill pass writes its answer and, since Step 8b-5,
+  on the **decode** side, with `dec_fired` / `dec_fired_rows` counted apart from prefill's `fired`. Measured:
+  four seats at `rank 4` gave MSE **-49.01%** with `fired 240` / `dec_fired 5,844`; six scattered seats at
+  `rank 1` gave MSE **-19.86% to -42.54%** with `fired 720` / `dec_fired 18,332` and a **1.0 ms** roll-back.
+- **8b, run by itself.** [`tools/l8b2_idle_loop.py`](tools/l8b2_idle_loop.py) watches six gates before it
+  touches a serving engine - `/health`, `L2FOLD armed`, `L8TAP armed`, free VRAM on the 5070, a cooldown, and
+  "nothing is being served" read from `GET /metrics` **`live.state` / `live.queued`** (that endpoint carries
+  no `activity` block at all). It then grades twelve coding questions twice, against a teaching set and a
+  held-out set, and writes a `decision`: promote only when neither regressed and the gain clears
+  `--min-gain`, otherwise it reloads the previous ledger - or the empty one - without stopping the server.
+  A `flock` refuses a second copy, `state.json` is written atomically, generations live under
+  `adopted/gen_NNNN`, and a circuit breaker stops the loop after `--max-consecutive-errors`.
+- **8z - the first production zero boot taught two lessons.** The same route that measures well cold ran at
+  30 - 50 tok/s in production, with a steady stream of disk reads. Three fixes landed, and each one is a
+  guard rather than a policy: the swap floor now fires on **`VmSwap` growth** instead of on a level an old
+  eviction left behind (`engine/src/split/src/zero_boot.hpp:478-530`; a number still means the old absolute
+  floor, `-1` turns only that half off, and the `MemAvailable` floor of
+  `FNX_ZB_DRAIN_FLOOR_MIB` = 4,096 MiB still protects the box); a zero boot's arena may promote a row
+  straight out of the model's own file and **drops the victim clean**, since it is a copy of read-only weight
+  (`FNX_L2_DYN_FILE`); and rows the two 2080 Ti cards already seat are excluded from that promotion through
+  one helper asked the same way in three places (`engine/src/split/src/l2_relay_undo.hpp:145-147`) - before
+  the fix the counter printed `0 held by a first-tier slot for good` while all 24,456 seats were full, and
+  the hottest experts were being paid for twice. `classic` asks the old table and is unchanged byte for byte.
+
+**What has not happened yet, stated plainly.** Production 8010 runs `zeroboot-grow` today and has run a real
+cycle - twelve tap windows closed, six distillation JSONs written, the slot handed back at a boundary when a
+human request came in - but `state.json` still reads `promotes: 0` and `adopted/` is empty: **the first
+adopted generation has not been produced on production**. Decode on the zero boot is about **4%** behind
+`classic` (27.32 against 26.25 ms a round). The grown seats are **six fixed seats**
+(`24:370,40:449,27:311,44:402,3:78,15:494`) and the teaching material is **two fixed 12-question sets**;
+neither has been widened yet. And one question, `anagram-biggest-group`, moves ±1 between TP2 runs, which is
+exactly the width of the gate (`1/12 = 0.0833`) - the reason `--min-gain` is `0.08` and not smaller.
+
 ## One repository, every layer
 
 ```text
@@ -270,9 +341,12 @@ Strata-tp/
   terminal/serve/  HTTP + SSE server, the L2 lease control, the catalogue reload door, the WebUI (10 locales)
   xmoe_rw/         the Read-Write side, bundled by git subtree: distillation, fork pool, re-draw walk
   tools/           the Step 7 base - l7_hints, l7_artifact, l7_scaffold, l7_synth, l7_distill, l7_bundle -
-                   plus the checkers that keep the published pages, manifest and capability table honest
+                   the Step 8b base - l8_tap, l8_fork, l8_gate, l8b2_distill, l8b2_pilot, l8b2_online_idle and
+                   the resident l8b2_idle_loop - plus the checkers that keep the published pages, manifest and
+                   capability table honest
   scripts/tp/      generic installer, launcher and the placement solver (no machine name baked in)
-  docs/            guides, hardware notes, the Step 0 - 7 design records, and the archived previous
+  scripts/         the two production-8010 route scripts: deploy_prod_8010_grow.sh, prod_8010_ctl.sh
+  docs/            guides, hardware notes, the Step 0 - 8 design records, and the archived previous
                    cover (docs/UPSTREAM_README.md)
 ```
 
@@ -340,6 +414,14 @@ the report linked above.
 | `FNX_L6_DIRECT`, `FNX_L6_DIRECT_L3_MIB`, `FNX_L6_CUT` | off | an SSD original answered by 128 MiB virtual banks read straight out of the file, a fixed L3 seat pool (`0` = no pool), and a platter cut into banks |
 | `FNX_L6_IDLE_QUANT` (plus `_QUANT_CHUNK_MIB`, `_QUANT_TARGET`) | off | the idle window re-quantises rows and crystallises them as `.bank128`; `target=delta` is still refused |
 | `FNX_L7_ADOPT`, `FNX_L7_MOTHER_FINGERPRINT`, `FNX_L7_SIGNATURE_STRICT`, `FNX_L7_MAX_BANKS_PER_TICK` | off | the receiving door for a naturalised bank: it has to carry the mother stamp this run declares, and one quiet tick takes at most 2 crystals |
+| `FNX_ZB_CUT_PARALLEL`, `FNX_ZB_LOOKAHEAD` | off | a zero boot's cold fill cut outside the mutex, and the next layer asked for as a non-blocking hint (never a wait) |
+| `FNX_ZB_CLUSTER_MIN_ROWS` | off | consecutive rows read as one run - on this mother the wide read never cleared its gate, so it stays off and the production route does not set it |
+| `FNX_ZB_SWAP_FLOOR_MIB`, `FNX_ZB_DRAIN_FLOOR_MIB` | unset = judge `VmSwap` by **growth** / **4,096 MiB** | when a zero boot hands its streamed page cache back: growth by default, the old absolute level when a number is named, `-1` turns only the swap half off; the RAM floor weighs `MemAvailable` against the cgroup's own limit |
+| `FNX_ZERO_BOOT_HYDRATE`, `FNX_ZERO_BOOT_HYDRATE_ROWS`, `FNX_L3_CAP_MIB` | on when the zero boot is / **64 seats** / **4,096 MiB** | the idle refill that seats the hottest rows at a quiet boundary, and the bound those cold pools may hold |
+| `FNX_L2_DYN_FILE`, `FNX_L2_DYN_FILE_N` | **1** (under `FNX_ZERO_BOOT` only) / **16 rows** | the arena re-lays a hot row straight out of the model's own file; the row it evicts is a copy of read-only weight, so it is dropped clean and never written back |
+| `FNX_PF_DELTA_FOLD_DEC`, `FNX_PF_DELTA_FOLD_MIB`, `FNX_PF_DELTA_FOLD_SRC` | 1 (inside `FNX_PF_DELTA_FOLD`) / 128 MiB (clamped at 256) / unset | the fold difference added on the decode side too, the room it may hold, and the ledger `L2FOLD reload` puts in place - an empty one is the mother |
+| `FNX_TAP_SPEC`, `FNX_TAP_OUT`, `FNX_TAP_MAX_SAMPLES` | unset = off | the minimal live tap: `layer:expert` pairs, where their `h_pre` / `h_post` rows are written, and the cap on rows per seat |
+| `L8B2_OUT` | unset | the one directory the online distiller and the engine agree on - a fold ledger names its banks `${L8B2_OUT}/...` |
 
 Every one of these is a single variable: `0`, junk, or an unset name all leave the previous behaviour
 standing. The tier path never allocates pinned RAM, never adds an mlock, never opens a CUDA stream or event,
@@ -415,6 +497,49 @@ The worker's own documented defaults decide those figures; this server forwards 
 stays silent otherwise. Worker commands worth knowing: `rerender_chapters` (redraw remembered scenes
 with the newest weights) and `post_chapter_evolve` (teach on the accumulated scenes, then redraw).
 
+## Production port 8010 - two routes, and two ways back
+
+`scripts/prod_8010_ctl.sh` keeps **one port and two engines**: the shape this box has served with for months,
+and the growing shape. The chosen route lives in `strata-tp/prod_8010.route`, so switching is one command and
+needs no edit anywhere.
+
+| Route | What starts | What is on | Growth loop |
+|---|---|---|---|
+| **`zeroboot-grow`** (default) | `scripts/deploy_prod_8010_grow.sh` first puts a **real copy** - not a symlink - of the proven stage binary (MD5 `5eeee89ebaa46d46dc92db01224f4a9b`) and `draft_vocab_en.bin` (`f674c9341b56f3f8c495f67daac6fd7c`) into `strata-tp/Strata-grow`, next to an untouched production home | zero boot plus difference growth: `FNX_ZERO_BOOT`, `FNX_PF_DELTA_SWAP` / `_FOLD` / `_FOLD_SEAT` / `_FOLD_DEC`, `FNX_PF_DELTA_FOLD_MIB=256`, `FNX_TAP_SPEC` on six seats, and three measured defaults - `FNX_ZERO_BOOT_HYDRATE_ROWS=1024`, `FNX_L3_CAP_MIB=8192`, `FNX_L2_DYN_FILE_N=64` | yes, under `--idle-settle-s 600 --max-cycle-s 1800 --min-gain 0.08` |
+| **`classic`** (the old shape) | the untouched `out/run_strata_prod_8010.sh --daemon`, home `strata-tp/Strata`, conf `strata_tp.prod.conf` | the whole `GROW_KNOBS` list (31 names, `scripts/prod_8010_ctl.sh:87-95`) `env -u`'d off the child: the mother with every expert expanded and no difference loaded | no |
+
+The three grow defaults were chosen by measurement on this host, not derived from the model: pass the same
+name in the operator's environment and that value wins, name it empty and the engine default stands.
+
+```bash
+scripts/deploy_prod_8010_grow.sh                     # verify MD5s, copy real files, keep state.json and adopted/
+scripts/prod_8010_ctl.sh status                      # saved route, live PID/PGID and binary MD5, /health, L2FOLD, L8TAP, loop, state.json
+scripts/prod_8010_ctl.sh start zeroboot-grow         # or: start classic --no-loop
+scripts/prod_8010_ctl.sh loop status|start|stop|once # the growth loop, without touching the server
+scripts/prod_8010_ctl.sh rollback-delta empty        # way back (1) - no restart, 1 - 3 ms
+scripts/prod_8010_ctl.sh switch classic              # way back (2) - the whole route
+```
+
+**Two ways back, in the order to try them.**
+
+1. **`rollback-delta [empty|gen_NNNN]` - no restart.** `L2FOLD reload` swaps which fold ledger is in place
+   while the engine keeps answering, so growth can be undone - or moved back to an older adopted generation -
+   in the **1.0 ms** measured on the box and the **3.0 ms** recorded by hand on production 8010. A rolled-back
+   run was re-graded and answered at the mother's score again.
+2. **`switch classic` - the whole route.** Stop (growth loop first, then the server - by the PID file's PGID
+   and the port's owner, never `pkill`), start the old launcher, wait for `/health=200`, rewrite the route.
+   If `zeroboot-grow` fails to start or fails its health check, the controller **falls back to `classic` by
+   default** and leaves 8010 serving; `--no-auto-fallback` turns that off.
+
+The rules both scripts keep: `set -euo pipefail`; `CUDA_LAUNCH_BLOCKING` refused and stripped from the child
+(it hangs the tensor-parallel handshake here); the growth loop always stopped before the server, because a
+loop in mid-cycle cannot remember what it had loaded; a `start` onto a port that is already occupied refused
+by naming the owner (`rc=64`) instead of counting someone else's running server as a success of its own.
+Exit codes: **0** ok / **1** a start or health check failed / **60** a launcher is missing / **62** the grow
+deployment is unverified / **64** an unknown argument, or `start` onto a busy port / **66** an operator knob
+that is not a number. Everything above can be rehearsed with `--dry-run`, which touches no port and writes
+no file.
+
 ## Planned / Roadmap
 
 Not implemented yet - stated here so it is not mistaken for shipped behaviour.
@@ -429,7 +554,15 @@ Not implemented yet - stated here so it is not mistaken for shipped behaviour.
   dismantling does not).** `FNX_ZERO_BOOT` boots this box in **27.5 s** with every expert seat empty, what
   fires stages platter rows onto the SSD as banks (`FNX_L5_STAGE`), and the seat table is re-read without
   restarting anything (`POST /v1/l4/catalog/reload`). Not built: retiring the mother model one expert at a
-  time, and the dynamic threshold of 3 that switches whole clusters to a bulk read.
+  time. The bulk-read cluster switch that used to sit in this list exists now as `FNX_ZB_CLUSTER_MIN_ROWS`,
+  and stays **off** because on this mother the wide read never once cleared its gate.
+- **Widen what grows (the loop runs in production; the first adoption has not landed).** Six fixed seats
+  (`24:370,40:449,27:311,44:402,3:78,15:494`) and two fixed 12-question sets (`tools/l8_bench_online_exp.jsonl`,
+  `tools/l8_bench_online_heldout.jsonl`) are what the idle loop distills and grades today; `state.json` on
+  production still reads `promotes: 0` and `adopted/` is empty. Not built / not measured: a seat set chosen
+  from the firing counters instead of a fixed list, a teaching set that moves, one adopted generation produced
+  on production and then rolled onto it (`--rollback-to gen_NNNN`), and closing the last **4%** between the
+  zero boot's decode (`27.32 ms` a round) and `classic` (`26.25 ms`).
 - **Fold the dense image core in (the receiving contract is general; the fold is not started).** Step 7c
   hinted a single-file multi-component container, wrote a bridge for one of its nodes and crystallised it, so
   the path that receives a foreign body never asks what kind of model it is. Not built: the staged
@@ -445,6 +578,8 @@ Not implemented yet - stated here so it is not mistaken for shipped behaviour.
 | Step 0 - 4e, commit by commit (what landed, what was measured) | [`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) |
 | Tier designs - unified bank, delta shelf, catalogue | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md), [`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md), [`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md), [`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
 | Step 5 - 7 designs - catalogue reload and staging, idle crystallisation, naturalising an outside capability | [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md), [`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md), [`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md) |
+| Step 8 record - zero-boot cluster prefetch, non-stop online distillation, the idle loop and Step 8z | [`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md) |
+| Running production 8010 - deploy, controller and the growth loop | [`scripts/deploy_prod_8010_grow.sh`](scripts/deploy_prod_8010_grow.sh), [`scripts/prod_8010_ctl.sh`](scripts/prod_8010_ctl.sh), [`tools/l8b2_idle_loop.py`](tools/l8b2_idle_loop.py) |
 | Upstream guides (models, hardware, install) | [`docs/`](docs), [`docs/MODELS.md`](docs/MODELS.md) |
 | The cover this repository shipped before | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
 | Machine-readable technical reference | [`AGENTS.md`](AGENTS.md) |

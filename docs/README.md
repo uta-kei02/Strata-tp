@@ -39,6 +39,7 @@ Use the guide for your GPU and operating system. Model and feature support can d
 ## Developers and contributors
 
 - Fork engine work: the design records for [Step 5 - catalogue reload and staging](step5_dynamic_catalog_staging_design.md), [Step 6 - idle crystallisation and heterogeneous routing](step6_idle_quant_and_heterogeneous_routing_design.md) and [Step 7 - naturalising an outside capability](step7_heterogeneous_distillation_and_naturalization_design.md), the base in [`tools/`](../tools), and the stage-by-stage measurements in [the Step 0 - 4 report](step0_to_step4_commit_report.md)
+- Step 8: [zero-boot cluster prefetch, non-stop online distillation and the two production routes](step8_zeroboot_cluster_prefetch_and_coding_design.md) - the Gate C runs, the measured `L2FOLD` / `L8TAP` hand-backs, and how port 8010 is run as `zeroboot-grow` with a 3 ms way back
 - [Build or run from a source checkout](SOURCE_INSTALL.md)
 - [Docker](DOCKER.md)
 - [Contribution rules](../.github/CONTRIBUTING.md)

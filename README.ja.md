@@ -21,6 +21,7 @@ Strata-TP は、**世代の異なる複数の GPU で 1 つのモデルを動か
 - **配置カタログをサービング中に更新** — `POST /v1/l4/catalog/reload` は 24,576 行の配置カタログを **4 ms** で新しい世代へ切り替えます。すでに開いている **L4 リースはそのまま引き継がれる**ため、生成結果は 1 バイトも変わりません。
 - **任意の外部能力の帰化（Step 7）** — 稼働中の母艦モデルが、対象コンテナの **ヘッダだけ**を読んで構造ヒントを引き出し、蒸留アダプタ（ブリッジコード）の Python を自動生成します。生成されたコードは **cgroup で隔離した別プロセス**で lint と 18 項目の dry-run を通過し、そこで得た `.bank128` バンク（以下では「結晶」と呼びます）を、同じリロード API 経由でエンジンを止めずにカタログへ組み込めます。1 個の GGUF でも 1 個の `.safetensors` でも、N 本へ分散したバンドルでも、**モデル固有の C++ は 0 行**のまま同じ共通パイプラインで処理できます。
 - **推論と並走するライブ Read-Write 蒸留** — 同梱の `xmoe_rw` がテキスト生成と並行して新しいエキスパートを育成し、最終的には教師なしで画像を描くところまで進みます。
+- **アイドル時間に独りで走る成長（Step 8）** — 数席のエキスパートを実タップし、補助 GPU 上で low-rank 差分へ蒸留し、**`L2FOLD reload`** で Prefill と Decode の両応答へ載せ、held-out の再採点が「答に効らない」と告ければ **1 ms** で引き戻す。それを回す常駐ループは、誰もさばいていないときだけ起動し、窓の境界でスロットを返します。
 
 母艦モデルの重みは Read-Only のまま保護されます。**更新・拡張されるのは母艦モデルと外部機能をつなぐインターフェース側**で、これらの処理はすべてサービングを止めずに実行されます。
 
@@ -36,11 +37,13 @@ Strata-TP は、**世代の異なる複数の GPU で 1 つのモデルを動か
 | エキスパート枠を空にして起動（`FNX_ZERO_BOOT=1`） | **27.5 s**。加えて 1 ランあたり **5.14–5.26 GiB** の Host ピン留め領域を返却 |
 | 2Q エキスパートスワップ | `commit_us = 0.28 ms`、`bad = 0` |
 | サービング中のカタログ再読み込み | **4 ms** — `gen 1 -> 2`・`ledgers 1 -> 4`・`assets 12 -> 18`・`516 of 24,576`（24,576 行中 516 行）をバンクから供給・`carried 9`・`refused_ledgers 0` |
+| サービング中に差分を載せて引き戻す（Step 8b） | `L2FOLD reload` 適用 `took_ms 393`、**引き戻し 1.0 ms**（本番 8010 で手動実行して 3.0 ms）、6 席で `fired 732` / `dec_fired 24,350` |
+| 速さを保つゼロブート（Step 8z） | ストリームページの返却 **4,912.0 GiB → 32.0 GiB**、`loaded in` **48.6 s**、短文 Prefill **2.16〜2.22 s**、Decode **27.32 ms / round**（同機 `classic` は **26.25 ms**） |
 | 専用コードを持たないコンテナの取り込み | **モデル固有 C++ 0 行**。4 検体（語彙もエキスパート幾何も異なる LLM 2 種・一体型 `.safetensors` 1 本・4 本と 9 本のバンドル）を、母艦が自動生成し cgroup で隔離したサンドボックスで検証したアダプタで通し、共通の `scaffold_version 1.1.3.1` を記録しました |
 | バンドル間の共通コンポーネント再利用 | **9 node / 12,245,547,256 B** を**再合成 0 回・再蒸留 0 回**で再利用。既知 node への 2 回目の呼び出しは `ask_calls 0`（**0.004 s**） |
 | 帰化モジュールの配置階層上限（L1 保護） | 実際の `L2DEMOTE` / `L2PROMOTE` handshake **42 回**すべてで `max_tier = L2` を維持し、**L1 forced 台帳への書込 0** |
 | 128 MiB バンクを超える単一テンソル | `263,192,576 B` を **2 unit** に分割して読み、1 unit で中断 → `resumed_from 1` で再開。未対応フォーマットのコンテナは **8 byte** 読んだ時点で拒否 |
-| 安定性 | Xid / segfault / OOM **0 / 0 / 0**。Step 5a 〜 7c の実機検証ゲートはすべて **`FAIL 0`** で完走。出荷バイナリの translation unit 増 **0**、`cuobjdump --dump-resource-usage -arch sm_75` は**差分 0 行** |
+| 安定性 | Xid / segfault / OOM **0 / 0 / 0**。Step 5a 〜 7c の実機検証ゲートはすべて **`FAIL 0`** で完走。出荷バイナリの translation unit 増 **0**、`cuobjdump --dump-resource-usage -arch sm_75` は**差分 0 行**、Step 8a の実機ゲートは **PASS 76 / WARN 7 / FAIL 0**（`run/20261228-012514`）で完走し、Step 8z まで基準差分 0 行を維持 |
 | 安全性・既定挙動 | 追加機能はすべて**既定 OFF**。`install.sh --check` は 1 バイトも書き込む前に、本機の GPU 役割分担とメモリ予算を出力します |
 
 ```mermaid
@@ -71,6 +74,9 @@ flowchart LR
   CAT["tier_catalog — 24,576 行のエキスパート配置マップ"] -. "起動時に 1 度だけ読込" .-> BANK
   CAT == "POST /v1/l4/catalog/reload — 4 ms・リース引き継ぎ・再起動なし" ==> EXP
   NEW["未知のモデル / コンテナ<br/>ヘッダのみから構造ヒントを抽出 → 母艦が蒸留アダプタを自動生成<br/>cgroup サンドボックスで検証 → .bank128 へ格納"] -. "Step 7: 同じリロード API で<br/>エンジンを止めずに組み込み" .-> CAT
+  GROW["Step 8b: RTX 5070 上でオンライン蒸留<br/>L8TAP 行 → rank-N の結晶 → 差分台帳<br/>アイドルループが 2 回採点し、採用または巻き戻し"]
+  TOK -. "Step 8b: L8TAP が 6 席を名指しして採取" .-> GROW
+  GROW <-. "L2FOLD reload — Decode 側も、引き戻し 1.0 ms、再起動なし" .-> EXP
 ```
 
 ## なぜ Strata-TP なのか — 一般的な Read-Only 階層オフロードとの違い
@@ -90,8 +96,8 @@ flowchart LR
 すべての GPU へ均等に処理を配るのではなく、各ハードウェアの特性に合わせて役割を割り当てます。この L1 / L2 / L3 が hot パスの基本形です。後から追加した L4（NVMe ストレージ層）と L5（HDD アーカイブ層）については §5 を参照してください。
 
 - **L1（常駐コア・テンソル並列）:** Dense 重み・Attention・Router を担当します。同世代 GPU は NVLink や RCCL、あるいは GPU を空回りにしない `futex` 待機を併用した CPU 混成並列で束ねます。
-- **L2（異種 GPU のキャッシュ兼ワークスペース）:** 別世代の PCIe GPU をエキスパート専用階層として切り離します。Decode 用アリーナ、各世代アーキテクチャに最適化した Prefill 加算パス（`sm_120` では `HMMA.16816.F32` を使用）、2Q スワップキュー、さらに後述のライブ蒸留用ワークスペースを兼ねます。
-- **L3（Host RAM。下位の NVMe 層・HDD 層にあたる L4 / L5 は §5 を参照）:** `FNX_L2_DROP_HOST` により、L2 へ常駐済みのエキスパートが持つページロック済みの Host コピーをレイヤー単位で解放します。ピーク RAM を抑えられ、大規模 MoE モデルでも 64 GB の Host RAM 環境に収められます。
+- **L2（異種 GPU のキャッシュ兼ワークスペース）:** 別世代の PCIe GPU をエキスパート専用階層として切り離します。Decode 用アリーナ、各世代アーキテクチャに最適化した Prefill 加算パス（`sm_120` では `HMMA.16816.F32` を使用）、2Q スワップキュー、さらに後述のライブ蒸留用ワークスペースを兼ねます。 Step 8 からは**動的アリーナ**でもあり、専門家は tier の境界で昇格・退避します（`FNX_L2_DYN`、ゼロブート時はモデル自身のファイルから）。`FNX_PF_DELTA_FOLD_MIB`（本番は **256 MiB**）で上限を定めた差分表が、覆蓋する席の上に載ります。
+- **L3（Host RAM。下位の NVMe 層・HDD 層にあたる L4 / L5 は §5 を参照）:** `FNX_L2_DROP_HOST` により、L2 へ常駐済みのエキスパートが持つページロック済みの Host コピーをレイヤー単位で解放します。ピーク RAM を抑えられ、大規模 MoE モデルでも 64 GB の Host RAM 環境に収められます。 **ゼロブート**（`FNX_ZERO_BOOT`）はページロックを最初から約束しません。原本はファイルから流れ込み、cold pool は `FNX_L3_CAP_MIB` で上限を定め、ストリーム済みのページキャッシュは **`VmSwap` が実際に増えたとき**または `FNX_ZB_DRAIN_FLOOR_MIB`（既定 4,096 MiB）の空き床に達したときだけ返却されます。
 
 各 GPU の役割配分は機種名のハードコードではなく、**実測したトポロジ**から自動決定します。各カードの PCIe 実効上限（上位ブリッジを含めた `gen.max` × `width.max`）と VRAM 帯域（`cuDeviceGetAttribute`、VRAM 消費ゼロ）を 5 軸ソルバーで評価するため、同じスクリプトのまま 2 枚 TP 構成にも 3 枚（L1＋L2 ブースター）構成にも対応できます。`install.sh --check` を実行すると、ファイルを一切書き換えずに自動設計の結果だけを確認できます。
 
@@ -153,6 +159,16 @@ Step 7 以降、このエンジンを「オフローダ」と呼ぶことはで�
 
 `cuobjdump --dump-resource-usage -arch sm_75` は基準との差分が依然 **0 行**で、出荷バイナリ `engine/strata-split-2-sm75` は `443db65350dbde071a851c9350f419be` のままです。
 
+### 7. 速さを保つゼロブートと、アイドル時間に独りで走る成長（Step 8a / 8b / 8z）
+
+Step 0〜7 で「エンジンを止めずに配置を動かせる」状態になり、Step 8 ではそれを実際に使いました。冷経路の並列化、挙動そのものの蒸留、そして一番軽い起動の代償を払いきる、の三段です。**行番号付きの一次記録**は [`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md) にあり、以下の数値はその記録と、このプロジェクトがリポジトリ外へ置いてある運用ログ（`logs/tmp/`）から写しています。
+
+- **8a — コールド充填を「行」ではなく「連続範囲」で読む。** ゼロブート時の充填はエキスパート行の cut だけ単一スレッドでした。既存の `fan_out` / `cut_threads()` プールを mutex の外で動かし、連続行を 1 本の連続範囲へまとめ、次層は待ち込まない hint で先読みします（`engine/src/split/src/zero_boot.hpp`・`expert_fill.hpp`・`l2_pf.cu`・`prefill.cu`）。実機 Gate C **`run/20261228-012514` は `PASS 76 / WARN 7 / FAIL 0`** で通過し、同一条件コールドの対照で cut **-16.1%**・prewarm + cut 合計 **-10.1%**・`loaded in` **-8.5%**・長文 `prompt_ms` **-6.7%** を実測。`FNX_ZB_CUT_PARALLEL` と `FNX_ZB_LOOKAHEAD` は本番ルートで ON にしています。一方 `FNX_ZB_CLUSTER_MIN_ROWS` は**既定 OFF のまま**で、本機では wide 読みが 5/4 門を 1 度も通らなかったためです。`FNX_ZB_BANK_COOL` は押し出し競合では無く逆効果と決着し、範囲外になりました。
+- **8b — 「挙動」を母艦自身の表現空間へ、再起動なしで載せる。** 最小の活性タップ（`FNX_TAP_SPEC` = `layer:expert` の組）が `h_pre` / `h_post` の行を書き、RTX 5070 上で 3 つの VRAM ガード（UUID 固定・空き `>= 1536 MiB`・`fraction 0.06`）の下に rank-N の結晶を蒸留し、`.bank128` と差分台帳へ置いて、配置カタログと同じドア **`L2FOLD reload`** で載せ替えます。差分は Prefill が答えを書く場所だけでなく、Step 8b-5 以降は **Decode 側**にも加算され、`dec_fired` / `dec_fired_rows` は Prefill の `fired` と分けて数えます。実測は 4 席 `rank 4` で MSE **-49.01%**・`fired 240` / `dec_fired 5,844`、散在 6 席 `rank 1` で MSE **-19.86%〜-42.54%**・`fired 720` / `dec_fired 18,332`・巻戻し **1.0 ms**。
+- **8b を独りで走らせる。** [`tools/l8b2_idle_loop.py`](tools/l8b2_idle_loop.py) は、稼働中のエンジンへ触る前に 6 扉を通します — `/health`・`L2FOLD armed`・`L8TAP armed`・5070 の空き VRAM・クールダウン・「今さばいている要求が無いこと」。最後の 1 扉は `GET /metrics` の **`live.state` / `live.queued`** で読みます（この API に `activity` ブロックは存在しません）。通ったら教材 12 問と held-out 12 問を 2 回採点し、`decision` を書きます。held-out が劣化しておらず、かつ改善幅が `--min-gain` を越えたときだけ promote（採用世代を `adopted/gen_NNNN` へ確定保存）、それ以外はサーバーを止めずに台帳だけ戻します。`flock` が二重起動を拒否し、`state.json` は atomic に書き、採用履歴は指数バックオフで休み、`--max-consecutive-errors` で回路が切れます。
+- **8z — 本番の最初のゼロブートが 2 つの教訓を返した。** 冷たい測定の数値どおりだったはずの本番ルートが 30〜50 tok/s へ落ち、ディスク読みが止まりませんでした。入った 3 つの修正はいずれも「方針」ではなく**ガード**です。① スワップ床は `VmSwap` の**増分**で発火するようになりました（`engine/src/split/src/zero_boot.hpp:478-530`。数値を名乗れば従来の絶対レベル、`-1` はこの半分だけ無効、`MemAvailable` 床 `FNX_ZB_DRAIN_FLOOR_MIB` = 4,096 MiB はそのまま効く）。② ゼロブートのアリーナはモデル自身のファイルから行を昇格でき、追い出す victim は Read-Only 原本の複製なので**書き戻さずに clean drop** します（`FNX_L2_DYN_FILE`）。③ 2 枚の 2080 Ti がすでに座っている行は昇格から除外します — 3 か所で同じ問い方をする共通ヘルパ（`engine/src/split/src/l2_relay_undo.hpp:145-147`）に聞きます。修正前のログは、全 24,456 席が埋まっているのに `0 held by a first-tier slot for good` と出力し、最ホットの専門家を 2 重に払っていました。`classic` は従来どおりの表を読み、1 バイトも変わりません。
+
+**まだ起きていないことは、そのまま書きます。** 本番 `8010` は現在 `zeroboot-grow` で稼働中であり、実際にも 1 サイクル走っています（タップ窓 0〜11 を閉じ、6 席分の蒸留 JSON を書き、人間の要求が来た窓境界でスロットを返した）。それでも `state.json` は `promotes: 0` のまま、`adopted/` は**空**です — **本番での初採用はまだ生まれていません**。ゼロブートの Decode は `classic` に約 **4%** 及びません（27.32 ms / round に対し 26.25 ms）。成長の対象は**固定 6 席**（`24:370,40:449,27:311,44:402,3:78,15:494`）と**固定の 12 問× 2 組**で、まだ広げていません。そして `anagram-biggest-group` の 1 問は TP2 の実行之间で ±1 問揺れ、これはゲート幅そのもの（`1/12 = 0.0833`）です。`--min-gain` を `0.08` より小さくしない理由がこれです。
 ## リポジトリ構成 — すべての層を 1 か所に
 
 ```text
@@ -162,9 +178,10 @@ Strata-tp/
   terminal/serve/  HTTP + SSE サーバ、L2 リース制御、配置カタログのリロード API、WebUI（10 言語対応）
   xmoe_rw/         Read-Write 蒸留エンジン（git subtree 統合・フォークプール・段階再描画）
   tools/           Step 7 の土台 — l7_hints / l7_artifact / l7_scaffold / l7_synth / l7_distill / l7_bundle —
-                   と、公開ページ・release manifest・capability table を検証する検査群
+                   と Step 8b の土台 — l8_tap / l8_fork / l8_gate / l8b2_distill / l8b2_pilot / l8b2_online_idle / 常駐の l8b2_idle_loop —、公開ページ・release manifest・capability table を検証する検査群
   scripts/tp/      汎用インストーラ、ランチャー、トポロジ自動配置ソルバー
-  docs/            各種ガイド・ハードウェア資料・Step 0〜7 の設計記録・保存してある本家 README（docs/UPSTREAM_README.md）
+  scripts/         本番 8010 の 2 ルート用スクリプト — deploy_prod_8010_grow.sh、prod_8010_ctl.sh
+  docs/            各種ガイド・ハードウェア資料・Step 0〜8 の設計記録・保存してある本家 README（docs/UPSTREAM_README.md）
 ```
 
 他のリポジトリを個別にクローンする必要はありません。`terminal/serve/` と `xmoe_rw/` は NDJSON パイプ経由で疎結合につないでいるため、サーバ本体が `torch` を直接 import することはなく、Read-Write 機能を使わない環境で余計な依存が増えることもありません。
@@ -219,6 +236,14 @@ Step 7 の土台は、その隣の `tools/` に標準ライブラリだけの Py
 | `FNX_L6_DIRECT` / `FNX_L6_DIRECT_L3_MIB` / `FNX_L6_CUT` | OFF | SSD 上の原本を 128 MiB 仮想バンクで直接読み込む制御、L3 の固定容量枠（`0` は枠なし）、HDD アーカイブのバンク化 |
 | `FNX_L6_IDLE_QUANT`（＋ `_QUANT_CHUNK_MIB` / `_QUANT_TARGET`） | OFF | 推論の合間（アイドル時間帯）に行を再量子化して `.bank128` へ格納（結晶化）します。`target=delta` は現時点では拒否します |
 | `FNX_L7_ADOPT` / `FNX_L7_MOTHER_FINGERPRINT` / `FNX_L7_SIGNATURE_STRICT` / `FNX_L7_MAX_BANKS_PER_TICK` | OFF | 帰化バンクの受け入れゲート。今回の起動が宣言した母艦フィンガープリントを持つものだけを受け付け、1 quiet tick でカタログへ組み込めるのは `.bank128` 2 枚までです |
+| `FNX_ZB_CUT_PARALLEL` / `FNX_ZB_LOOKAHEAD` | OFF | ゼロブート時のコールド充填を mutex の外で並列化し、次レイヤは待たない hint で先読み |
+| `FNX_ZB_CLUSTER_MIN_ROWS` | OFF | 連続行を 1 本の連続範囲で読む切り替え。本機では wide 読みが門を 1 度も通らないため、本番ルートも立てません |
+| `FNX_ZB_SWAP_FLOOR_MIB` / `FNX_ZB_DRAIN_FLOOR_MIB` | 未設定 = `VmSwap` **増分**判定 / **4,096 MiB** | ゼロブートがストリーム済みページキャッシュを返す条件。数値を名乗ると従来の絶対レベル判定、`-1` は SWAP 節だけ無効。空き床は `MemAvailable` と cgroup 容量の狭い方を見る |
+| `FNX_ZERO_BOOT_HYDRATE` / `FNX_ZERO_BOOT_HYDRATE_ROWS` / `FNX_L3_CAP_MIB` | ゼロブート時 ON / **64 席** / **4,096 MiB** | quiet boundary でホットな行を着席させる idle refill と、cold pool が持てる上限 |
+| `FNX_L2_DYN_FILE` / `FNX_L2_DYN_FILE_N` | **1**（`FNX_ZERO_BOOT` のときだけ）/ **16 行** | ゼロブート下ではアリーナがモデル自身のファイルから行を昇格する。追い出す victim は Read-Only 原本の複製なので書き戻さずに clean drop |
+| `FNX_PF_DELTA_FOLD_DEC` / `FNX_PF_DELTA_FOLD_MIB` / `FNX_PF_DELTA_FOLD_SRC` | 1（`FNX_PF_DELTA_FOLD` の内側）/ 128 MiB（上限 256 clamp）/ 未設定 | 差分を Decode 側にも加算する切り替え、`L2FOLD` が管理できる容量、`L2FOLD reload` が載せる差分台帳（空 = 母艦） |
+| `FNX_TAP_SPEC` / `FNX_TAP_OUT` / `FNX_TAP_MAX_SAMPLES` | 未設定 = OFF | 最小の活性タップ。`layer:expert` の組、`h_pre` / `h_post` を書き出す場所、1 席あたりの行数上限 |
+| `L8B2_OUT` | 未設定 | オンライン蒸留とエンジンが同じ 1 本を指定するシェアディレクトリ。差分台帳はバンクを `${L8B2_OUT}/...` と書く |
 
 いずれも単一の変数で切り替えられ、`0`・不正な値・未設定のいずれでも従来どおりの挙動になります。階層パスは pinned RAM を確保せず、mlock を増やさず、CUDA stream / event を開かず、CUDA Graph も書き換えません。
 
@@ -282,12 +307,39 @@ WebUI で切り替える場合は、画像設定パネル内の **progressive re
 
 ワーカーコマンドとして、保存済みのシーンを最新の重みで再描画する `rerender_chapters` と、蓄積したシーンで追加学習してから再描画する `post_chapter_evolve` を用意しています。
 
+## 本番ポート 8010 — 2 つのルートと、2 段の即戻し
+
+`scripts/prod_8010_ctl.sh` は**ポート 1 本・エンジン 2 系統**を保ちます。何ヶ月も応答してきた旧形（`classic`）と、成長する新形（`zeroboot-grow`）を、選ばれたルート名として `strata-tp/prod_8010.route` に保存します。切り替えは 1 コマンドで、設定ファイルの編集は要りません。
+
+| ルート | 何が起動するか | 載るもの | 成長ループ |
+|---|---|---|---|
+| **`zeroboot-grow`**（既定） | `scripts/deploy_prod_8010_grow.sh` が、実証済み stage バイナリ（MD5 `5eeee89ebaa46d46dc92db01224f4a9b`）と `draft_vocab_en.bin`（`f674c9341b56f3f8c495f67daac6fd7c`）を **MD5 検証した実体コピー**（symlink ではない）で `strata-tp/Strata-grow` へ置く。既存の本番 home は触らない | ゼロブート＋差分成長：`FNX_ZERO_BOOT`、`FNX_PF_DELTA_SWAP` / `_FOLD` / `_FOLD_SEAT` / `_FOLD_DEC`、`FNX_PF_DELTA_FOLD_MIB=256`、6 席の `FNX_TAP_SPEC`、そして実測で決まった 3 つの既定 — `FNX_ZERO_BOOT_HYDRATE_ROWS=1024`・`FNX_L3_CAP_MIB=8192`・`FNX_L2_DYN_FILE_N=64` | ある（`--idle-settle-s 600 --max-cycle-s 1800 --min-gain 0.08`） |
+| **`classic`**（旧形） | 無改変の `out/run_strata_prod_8010.sh --daemon`、home は `strata-tp/Strata`、conf は `strata_tp.prod.conf` | `GROW_KNOBS` の全 31 個（`scripts/prod_8010_ctl.sh:87-95`）を `env -u` で消す。全エキスパートを展開した母艦そのもので、差分は載らない | 無い |
+
+3 つの grow 既定はこの機実測で決めた値で、モデルから導出した値ではありません。運用者が同じ名前の環境変数を渡せばそちらが優先し、明示的に空にするとエンジン既定へ戻ります。
+
+```bash
+scripts/deploy_prod_8010_grow.sh                     # MD5 検証 → 実体コピー。state.json と adopted/ は温存
+scripts/prod_8010_ctl.sh status                      # 保存ルート・稼働 PID/PGID とバイナリ MD5・/health・L2FOLD・L8TAP・ループ・state.json
+scripts/prod_8010_ctl.sh start zeroboot-grow         # または start classic --no-loop
+scripts/prod_8010_ctl.sh loop status|start|stop|once # サーバーを止めずに成長ループだけ
+scripts/prod_8010_ctl.sh rollback-delta empty        # 即戻し (1)：無停止・1〜3 ms
+scripts/prod_8010_ctl.sh switch classic              # 即戻し (2)：ルートそのものを差し替え
+```
+
+**2 段の即戻し。試す順番はこのとおりです。**
+
+1. **`rollback-delta [empty|gen_NNNN]` — 停止しない。** エンジンが答えているまま `L2FOLD reload` が載せる台帳を差し替えるので、成長をなかったことにも、過去に採用した世代へ戻すこともできます。実測は本機で **1.0 ms**、本番 `8010` で手動実行して **3.0 ms**。ロールバック後の応答を再採点すると、母艦のスコアへ戻っていました。
+2. **`switch classic` — ルートそのもの。** stop（成長ループを先に、それからサーバー。PID ファイルの PGID とポート所有者だけを狙い、`pkill` は使わない）→ 旧ランチャを起動 → `/health=200` 待機 → ルート書き換え。**`zeroboot-grow` が起動検診に失敗すると、既定で `classic` へ自動フォールバック**して 8010 の応答を戻します（`--no-auto-fallback` で止められる）。
+
+両スクリプトが守るルール：`set -euo pipefail`／`CUDA_LAUNCH_BLOCKING` は起動前に拒否して子の環境からも除去（本機では ncclCommInitAll 付近でハングする実事故がある）／成長ループは必ずサーバーより先に止める（サイクル最中のループは載せた差分を憶えられない）／すでに埋まっているポートへの `start` は、所有者を名指しして `rc=64` で拒否（他人の成功を自分の成功に数えない）。終了コード：**0** ok／**1** 起動・検診の失敗／**60** ラッパが無い／**62** grow 配置が未検証／**64** 知らない引数、または `start` でポートが已在る／**66** 整数でない実測ノブ。上記はすべて `--dry-run` でリハーサルでき、ポートにもファイルにも触れません。
 ## ロードマップ（Planned / Roadmap）
 
 以下は構想中・設計中の項目です。実装済みと誤解されないよう、各項目の中で**すでにスイッチで有効化済みの部分**と**未実装の部分**を分けて明記します。
 
 - **育成したエキスパートをデータとして出荷する（フル重み行は稼働中、差分は意図的に拒否中のまま）:** 帰化（採用）したエキスパートを L1 枠へ配置し（`FNX_L2_NATURALIZE`）、行を基底＋差分の形で転送し（`FNX_PF_DELTA_FOLD` / `FNX_DELTA_FROM_CATALOG`）、推論の合間に行を再量子化して `.bank128` バンクへ格納（結晶化）し NVMe 層へ置き（`FNX_L6_IDLE_QUANT`）、稼働中のエンジンがサービング中に見つかったマニフェスト項目をそのままカタログへ組み込む（`FNX_L4_CATALOG_RELOAD`）ところまで実装済みです。**未実装**なのは、Step 6b で意図的に拒否している `FNX_L6_QUANT_TARGET=delta`（`engine/src/split/src/l6_idle.hpp:42`）と、役目を終えたエキスパートを LoRA へ折り込む工程です。
-- **母艦 MoE 自身を段階的に解体する（ゼロブート・可動な配置カタログ・段階的な読み込みは実装済み、解体は未実装）:** `FNX_ZERO_BOOT` は本機で **27.5 s** の起動完了を実測済みです。全エキスパート枠が空の状態で起動し、トリガされた行が HDD アーカイブから SSD 上のバンクへステージされ（`FNX_L5_STAGE`）、再起動なしに配置カタログを読み直せます（`POST /v1/l4/catalog/reload`）。**未実装**なのは、母艦モデルからエキスパートを 1 つずつ退役させる運用と、クラスタ一括読み込みへ切り替える動的しきい値 3 です。
+- **母艦 MoE 自身を段階的に解体する（ゼロブート・可動な配置カタログ・段階的な読み込みは実装済み、解体は未実装）:** `FNX_ZERO_BOOT` は本機で **27.5 s** の起動完了を実測済みです。全エキスパート枠が空の状態で起動し、トリガされた行が HDD アーカイブから SSD 上のバンクへステージされ（`FNX_L5_STAGE`）、再起動なしに配置カタログを読み直せます（`POST /v1/l4/catalog/reload`）。**未実装**なのは母艦モデルからエキスパートを 1 つずつ退役させる運用だけです。かつてこの項目に並んでいた「クラスタ一括読み込みへの動的しきい値 3」は `FNX_ZB_CLUSTER_MIN_ROWS` として実装済みですが、本機で wide 読みが門を 1 度も通らなかったため**既定 OFF** のままです（本番ルートも立てていません）。
+- **成長の対象を広げる（Step 8b / 8z — ループは本番で走っているが、初採用がまだ）:** いまアイドルループが蒸留・採点するのは**固定 6 席**（`24:370,40:449,27:311,44:402,3:78,15:494`）と**固定 12 問 × 2 組**（`tools/l8_bench_online_exp.jsonl` / `tools/l8_bench_online_heldout.jsonl`）です。本番の `state.json` は `promotes: 0`、`adopted/` は空。**未実装・未実測**は、着席計画から席を選ぶ固定席によらない選択、動く教材、本番での採用世代の生成とそこへのロールバック（`--rollback-to gen_NNNN`）、そしてゼロブート Decode の遅れ **4%**（27.32 ms 対 26.25 ms / round）を埋めることです。
 - **Dense な画像生成コアをエンジン内部へ取り込む（受け入れ仕様は汎用、取り込みは未着手）:** Step 7c では、単一ファイルのマルチコンポーネントコンテナから構造ヒントを引き出し、そのうち 1 つの node に対してアダプタを自動生成させて `.bank128` へ格納しました。外部コンポーネントを受け付ける経路は「それがどのモデルか」を問いません。**未実装**なのはコアの段階的量子化と部分 MoE 化で、描画コアは現時点でもエンジンとは別に置かれており、変更できません。
 
 ## ドキュメント一覧
@@ -299,6 +351,8 @@ WebUI で切り替える場合は、画像設定パネル内の **progressive re
 | Step 0〜4e のコミット別開発レポート（何を載せ、何を測ったか） | [`docs/step0_to_step4_commit_report.md`](docs/step0_to_step4_commit_report.md) |
 | 階層設計書 — 統一バンク / 差分バンク / 配置カタログ | [`docs/step1_unified_128m_bank_design.md`](docs/step1_unified_128m_bank_design.md)、[`docs/step2_delta_naturalize_design.md`](docs/step2_delta_naturalize_design.md)、[`docs/step3_delta_fold_design.md`](docs/step3_delta_fold_design.md)、[`docs/step4_unified_bank_catalog_design.md`](docs/step4_unified_bank_catalog_design.md) |
 | Step 5〜7 の設計記録 — 配置カタログのリロードとステージング / アイドル時間帯の量子化・結晶化 / 外部能力の帰化 | [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md)、[`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md)、[`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md) |
+| Step 8 の設計記録 — ゼロブートのクラスタ先読み / 無停止オンライン蒸留と常駐アイドルループ / Step 8z の速度根治 | [`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md) |
+| 本番 8010 の運用 — 配置スクリプト・コントローラ・成長ループ | [`scripts/deploy_prod_8010_grow.sh`](scripts/deploy_prod_8010_grow.sh)、[`scripts/prod_8010_ctl.sh`](scripts/prod_8010_ctl.sh)、[`tools/l8b2_idle_loop.py`](tools/l8b2_idle_loop.py) |
 | ベースエンジン（モデル・ハードウェア・基本ガイド） | [`docs/`](docs)、[`docs/MODELS.md`](docs/MODELS.md) |
 | 保存してある本家 Strata の元の README | [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md) |
 | 技術リファレンス（エージェント・開発者向け） | [`AGENTS.md`](AGENTS.md) |

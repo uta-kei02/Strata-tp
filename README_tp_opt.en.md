@@ -9,12 +9,14 @@
 > writes for a container it has no code for (Step 7), and a live Read-Write distillation loop (the
 > bundled `xmoe_rw`) that grows a new expert beside the answer. **What follows here is the engine side**:
 > the TP / L2 tier implementation, its switches and its measured history. The RW side lives in
-> [`xmoe_rw/README.md`](xmoe_rw/README.md), and the Step 5 - 7 work - with the Gate A / B / C numbers
+> [`xmoe_rw/README.md`](xmoe_rw/README.md), and the Step 5 - 8 work - with the Gate A / B / C numbers
 > each stage measured on a real machine - lives in
 > [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md),
 > [`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md),
-> [`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md)
-> and the Python base in [`tools/`](tools).
+> [`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md),
+> the Step 8 record - zero-boot cluster prefetch, non-stop online distillation, the idle loop and the
+> Step 8z speed fixes - in [`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md),
+> and the Python base for Steps 7 and 8 in [`tools/`](tools).
 
 This fork adds **tensor parallelism (TP)** across two or more GPUs, and lets a spare third GPU
 join as an **L2 = expert-only tier**, without changing upstream Strata's default behaviour by a
@@ -424,6 +426,32 @@ Phase 10 section below.
 | hand back the Host original of an expert resident in the arena | `FNX_L2_DROP_HOST` | 0 (1 hands back the page-locked originals of the arena-resident experts after load, 2 also hands back the resident experts that keep a first-tier swap slot; it warns and stays off unless the arena, `FNX_L2_PF`, `FNX_L2_DEC` and both cards' tables are all in place) |
 | moving the L2 arena around | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
 | the L2-side breakdown, one line a pass | `FNX_L2_PF_TIMING` | 0 (no instrumentation overhead while off) |
+
+### Step 8: a zero boot that stays fast, and the growth switches (off by default, measured on `zeroboot-grow`)
+
+What Steps 8a and 8z added. **The engine default is off or conservative**, and a `classic` start strips every
+one of them with the `GROW_KNOBS` list (`scripts/prod_8010_ctl.sh:87-95`), so nothing here reaches a run that
+did not ask for it. The design, the line numbers and the measurements live in
+[`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md)
+(sections 3 and 5.5).
+
+| Purpose | env | Engine default | What the production `zeroboot-grow` route sets |
+|---|---|---|---|
+| When a zero boot hands its streamed page cache back | `FNX_ZB_SWAP_FLOOR_MIB` | unset = judge on **`VmSwap` growth** (a number = the old absolute level, `-1` = that half off) | unset |
+| The Host room floor that guards against OOM | `FNX_ZB_DRAIN_FLOOR_MIB` | **4,096 MiB** (the narrower of `MemAvailable` and the cgroup limit) | same |
+| Seats per quiet boundary in the idle refill | `FNX_ZERO_BOOT_HYDRATE_ROWS` | **64** (`sfnx.cpp:1396`) | **1,024** |
+| The bound on the cold pools | `FNX_L3_CAP_MIB` | **4,096 MiB** (`zero_boot.hpp:196-208`) | **8,192 MiB** |
+| Promoting a row out of the model's own file under a zero boot | `FNX_L2_DYN_FILE` / `FNX_L2_DYN_FILE_N` | **1** (only consulted under `FNX_ZERO_BOOT`) / **16 rows** | 1 / **64 rows** |
+| Whole clusters read as one run | `FNX_ZB_CLUSTER_MIN_ROWS` | off | not set - on this mother the wide read never clears its gate |
+| The room a fold may hold / adding it on decode / which ledger | `FNX_PF_DELTA_FOLD_MIB` / `FNX_PF_DELTA_FOLD_DEC` / `FNX_PF_DELTA_FOLD_SRC` | 128 MiB (clamped at 256) / 1 (inside `FNX_PF_DELTA_FOLD`) / unset | **256** / 1 / the adopted generation, or the empty ledger |
+| The minimal live tap | `FNX_TAP_SPEC` / `FNX_TAP_OUT` / `FNX_TAP_MAX_SAMPLES` | unset = off | the six seats that actually fired / the state's `live/` / **2,048** |
+
+Measured on the same box against `classic` (`logs/tmp/s8b26_step2b_defaults_bench.log`, an operational log this
+project keeps outside the repository): page hand-back **4,912.0 GiB -> 32.0 GiB**, `loaded in` **48.6 s**, short
+prompts **2.16 - 2.22 s**, decode **27.32 ms a round** against `classic` **26.25 ms**, and the arena hit rate in
+`l2: dyn` moved off its 9.6% plateau to **10.1 - 15.2%**, swapping `64 pairs (0 with a first-tier slot, 64 out of
+the model's file) in 7.5 ms` at each boundary. Rows the first tier already seats are now counted - **9,306**
+`held by a first-tier slot for good` - and stay out of the promotion candidates.
 
 ### `L2_PF = 2` (resident-only Prefill) and `L2_DIRECT_LOAD`
 

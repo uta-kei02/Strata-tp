@@ -2,7 +2,7 @@
 
 > **Strata-TP の全体像は [`README.md`](README.md) / [`README.ja.md`](README.ja.md) にまとめてあります。**
 > このリポジトリはテンソル並列拡張から始まりましたが、現在では異種 GPU 上の **5 階層**（L1 VRAM 常駐 / L2 補助 GPU の動的エキスパートアリーナ / L3 Host RAM / L4 の NVMe `.bank128` ストレージ層 / L5 の HDD アーカイブ層）を 128 MiB バンク規格で統一し、生成の最中に配置カタログを読み直し（Step 5）、推論の合間に行を再量子化して `.bank128` バンクへ格納（結晶化）し（Step 6）、専用コードを持たないコンテナには母艦モデル自身が蒸留アダプタを自動生成して取り込む（Step 7）、さらにテキスト生成と並行して新しいエキスパートを育成するライブ Read-Write 蒸留（同梱の `xmoe_rw`）まで束ねた **Transformer Parallel & Read-Write エンジン** になっています。
-> ここからは engine 側の TP / L2 tier の実装詳細・スイッチ・実測履歴だけを扱います。RW 側は [`xmoe_rw/README.md`](xmoe_rw/README.md)、Step 5〜7 の実装と実測（各段の実機 Gate C の合否を含む）は [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md)、[`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md)、[`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md) に、Step 7 の Python 土台は [`tools/`](tools) に置いてあります。
+> ここからは engine 側の TP / L2 tier の実装詳細・スイッチ・実測履歴だけを扱います。RW 側は [`xmoe_rw/README.md`](xmoe_rw/README.md)、Step 5〜7 の実装と実測（各段の実機 Gate C の合否を含む）は [`docs/step5_dynamic_catalog_staging_design.md`](docs/step5_dynamic_catalog_staging_design.md)、[`docs/step6_idle_quant_and_heterogeneous_routing_design.md`](docs/step6_idle_quant_and_heterogeneous_routing_design.md)、[`docs/step7_heterogeneous_distillation_and_naturalization_design.md`](docs/step7_heterogeneous_distillation_and_naturalization_design.md) に、**Step 8（ゼロブートのクラスタ先読み・無停止オンライン蒸留と常駐アイドルループ・本番 `8010` の 2 ルート運用と Step 8z の速度根治）は [`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md) に**、Step 7 と Step 8 の Python 土台は [`tools/`](tools) に置いてあります。
 
 本家 Strata の既定挙動を 1 バイトも変えずに、2 枚以上への **テンソル並列（TP）** と、余力のある 3 枚目を
 **L2 = エキスパート専用枠**として足す階層化を実装した fork です。追加した挙動はすべて既定 off のスイッチの
@@ -372,6 +372,23 @@ cgroup は `systemd-run --user` の scope で `MemoryMax` / `CPUQuota` / `Memory
 | arena 常駐のエキスパートの Host 原本を返却 | `FNX_L2_DROP_HOST` | 0（1 = arena 常駐のエキスパートの page-locked 原本をロード後に返却、2 はプライマリ swap slot を持つ arena 常駐分も返す。arena / `FNX_L2_PF` / `FNX_L2_DEC` / 両 card のテーブルが揃わなければ警告して off） |
 | L2 アレーナの動的入替 | `FNX_L2_DYN` / `FNX_L2_DYN_N` / `FNX_L2_DYN_MIN_PICKS` / `FNX_L2_DYN_VERIFY` | 0 / 64 / 16384 / 0 |
 | L2 側の内訳を 1 pass 1 行 | `FNX_L2_PF_TIMING` | 0（off の間は計装オーバーヘッドなし） |
+
+### Step 8：ゼロブートの速度とオンライン成長（既定 OFF・本番 `zeroboot-grow` で実測）
+
+Step 8a / 8z で増えたスイッチです。**エンジン既定は OFF または保守値**で、`classic` 起動時は `scripts/prod_8010_ctl.sh` が `GROW_KNOBS`（`scripts/prod_8010_ctl.sh:87-95`）で必ず `env -u` して消します。仕様・行番号・実測は [`docs/step8_zeroboot_cluster_prefetch_and_coding_design.md`](docs/step8_zeroboot_cluster_prefetch_and_coding_design.md) の §3 / §5.5 に残してあります。
+
+| 目的 | env | エンジン既定 | 本番 `zeroboot-grow` が立てる値 |
+|---|---|---|---|
+| ゼロブートがストリーム済みページキャッシュを返す条件 | `FNX_ZB_SWAP_FLOOR_MIB` | 未設定 = **`VmSwap` 増分判定**（数値を名乗ると従来の絶対レベル、`-1` は SWAP 節だけ無効） | 未設定のまま |
+| Host 側の空き床（OOM 保護） | `FNX_ZB_DRAIN_FLOOR_MIB` | **4,096 MiB**（`MemAvailable` と cgroup 空き の狭い方） | 同上 |
+| 1 quiet boundary あたりの idle refill 席数 | `FNX_ZERO_BOOT_HYDRATE_ROWS` | **64 席**（`sfnx.cpp:1396`） | **1,024 席** |
+| cold pool の上限 | `FNX_L3_CAP_MIB` | **4,096 MiB**（`zero_boot.hpp:196-208`） | **8,192 MiB** |
+| ゼロブートの原本ファイルからの昇格 | `FNX_L2_DYN_FILE` / `FNX_L2_DYN_FILE_N` | **1**（`FNX_ZERO_BOOT` のときだけ効く）/ **16 行** | 1 / **64 行** |
+| クラスタ一括読み込み | `FNX_ZB_CLUSTER_MIN_ROWS` | OFF | 本機では wide 読みが門を通らないため**立てない** |
+| 差分の枠 / Decode 側加算 / 载せる台帳 | `FNX_PF_DELTA_FOLD_MIB` / `FNX_PF_DELTA_FOLD_DEC` / `FNX_PF_DELTA_FOLD_SRC` | 128 MiB（256 clamp）/ 1（`FNX_PF_DELTA_FOLD` の内側）/ 未設定 | **256** / 1 / 採用世代または空台帳 |
+| 活性タップ | `FNX_TAP_SPEC` / `FNX_TAP_OUT` / `FNX_TAP_MAX_SAMPLES` | 未設定 = OFF | 実発火済みの 6 席 / state の `live/` / **2,048** |
+
+実測（同一機・`classic` と比較・`logs/tmp/s8b26_step2b_defaults_bench.log` はリポジトリ外の運用ログ）：ページ返却 **4,912.0 GiB → 32.0 GiB**、`loaded in` **48.6 s**、短文 Prefill **2.16〜2.22 s**、Decode **27.32 ms / round**（`classic` は **26.25 ms**）、`l2: dyn` の 5070 ヒットが 9.6% 張り付きから **10.1〜15.2%** へ動き、境界ごとに `swap: 64 pairs (0 with a first-tier slot, 64 out of the model's file) in 7.5 ms`。L1 にすでに座る行は `held by a first-tier slot for good`（実測 **9,306**）として正しく計上され、昇格候補から外れます。
 
 ### `L2_PF = 2`（resident-only Prefill）と `L2_DIRECT_LOAD`
 
