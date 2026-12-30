@@ -192,6 +192,62 @@ void t2_the_pressure_gate() {
     check(fnx::seat::drain_why(floor_kib + 1, floor_kib, 1, 0, kCeil, kCeil) == DW::SWAP,
           "2: the ceiling half overrode the swap that had already said yes");
 
+    // The seventh reading: growth instead of the level. The grow run of 2026-12-30 in the numbers its own log
+    // recorded -- VmSwap 8.0 GiB of pages that had gone out at some point earlier, nothing going out NOW, and 34.5
+    // GiB of room sitting under a floor of 4096 MiB. The level says drain, every layer, for the life of the process
+    // (313 lines, 4,912.0 GiB thrown away); the growth says keep the cache, which is the material a cold row of this
+    // model is cut out of. Both halves of the answer are on the table here, so a future change cannot pick one by
+    // accident.
+    constexpr long long kSwap8GiB = 8LL * 1024 * 1024;   // the residual swap the run was sitting on, in KiB
+    constexpr long long kRoom34 = 34LL * 1024 * 1024;    // and the room the same sample called free
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, 0, -1, -1, 0) == DW::NONE,
+          "2: swap that is not growing hands its pages back under a comfortable room");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, 0, -1, -1, 1) == DW::SWAP,
+          "2: a KiB of NEW swap-out is not reported as anything but the swap half");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, 0, 0, -1, -1, 4096) == DW::SWAP,
+          "2: a run with nothing out on swap yet but 4 MiB going out now is not pressure-free");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, 0, -1, -1, -1) == DW::SWAP,
+          "2: a caller that cannot name the growth stopped weighing the level the way it always did");
+    check(fnx::seat::drain_why(floor_kib - 1, floor_kib, kSwap8GiB, 0, -1, -1, 0) == DW::ROOM,
+          "2: a room under the floor stopped answering the room just because no page was going out");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, -1, -1, -1, 4096) == DW::NONE,
+          "2: a swap floor below zero let even a growth answer something");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, 2048 * 1024, -1, -1, 0) == DW::NONE,
+          "2: growth of nothing over a named floor is not pressure");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, 2048 * 1024, -1, -1, 2048LL * 1024 + 1) == DW::SWAP,
+          "2: growth past a named floor is not reported as anything but the swap half");
+    check(fnx::seat::drain_why(kRoom34, floor_kib, kSwap8GiB, 0, kCeil, kCeil, 0) == DW::ANON,
+          "2: a growth of nothing excused anonymous pages that had already eaten the ceiling");
+
+    for (long long swap : {0LL, 1LL, kSwap8GiB})
+        for (long long delta : {-1LL, 0LL, 1LL, 2048LL * 1024})
+            for (long long sfloor : {-1LL, 0LL, 2048LL * 1024})
+                check(fnx::seat::want_drain(kRoom34, floor_kib, swap, sfloor, -1, -1, delta) ==
+                          (fnx::seat::drain_why(kRoom34, floor_kib, swap, sfloor, -1, -1, delta) != DW::NONE) &&
+                      fnx::seat::want_drain(kRoom34, floor_kib, swap, sfloor, -1, -1, delta) ==
+                          (sfloor >= 0 && (delta >= 0 ? delta : swap) > sfloor),
+                  "2: the growth half of the question disagrees with the table");
+
+    // The knob as one parse, so a desk can put every setting of FNX_ZB_SWAP_FLOOR_MIB to the question without
+    // restarting the process: unset is growth at a floor of zero, a figure of its own is the old absolute level, a
+    // negative turns the half off, and a typo leaves the default the way every other FNX_* knob treats one.
+    long long gate_kib = -7;
+    bool gate_growth = false;
+    fnx::seat::parse_swap_gate(nullptr, &gate_kib, &gate_growth);
+    check(gate_kib == 0 && gate_growth, "2: FNX_ZB_SWAP_FLOOR_MIB unset does not leave growth at a floor of zero");
+    fnx::seat::parse_swap_gate("", &gate_kib, &gate_growth);
+    check(gate_kib == 0 && gate_growth, "2: an empty FNX_ZB_SWAP_FLOOR_MIB answered other than the default");
+    fnx::seat::parse_swap_gate("0", &gate_kib, &gate_growth);
+    check(gate_kib == 0 && !gate_growth, "2: an explicit 0 stopped weighing the level it always weighed");
+    fnx::seat::parse_swap_gate("2048", &gate_kib, &gate_growth);
+    check(gate_kib == 2048 * 1024 && !gate_growth, "2: a named swap floor is not the KiB figure it names");
+    fnx::seat::parse_swap_gate("-1", &gate_kib, &gate_growth);
+    check(gate_kib == -1 && !gate_growth, "2: FNX_ZB_SWAP_FLOOR_MIB=-1 does not turn this half off");
+    fnx::seat::parse_swap_gate("-4", &gate_kib, &gate_growth);
+    check(gate_kib == -1 && !gate_growth, "2: a negative of another size does not turn this half off either");
+    fnx::seat::parse_swap_gate("0x10", &gate_kib, &gate_growth);
+    check(gate_kib == 0 && gate_growth, "2: a swap floor that is not a whole number answered its own thing");
+
     // The six-reading question agrees with the table, and the two-reading question leaves it exactly as it was: for
     // every room and floor, drain when there is no floor or when a named room has fallen under it, and never otherwise.
     const long long kRooms[] = {-1, 0, 1, floor_kib - 1, floor_kib, floor_kib + 1, 1LL << 30};
@@ -220,6 +276,10 @@ void t2_the_pressure_gate() {
     // The swap half defaults to "any of it at all", which is the only reading that caught l_zb1.
     if (!std::getenv("FNX_ZB_SWAP_FLOOR_MIB"))
         check(fnx::seat::swap_floor_kib() == 0, "2: the swap half of the gate does not default to any swap at all");
+    // ... and since 2026-12-30, "any of it" means any of it going out NOW: unset weighs the growth, and only a
+    // figure of its own puts the old absolute level back.
+    if (!std::getenv("FNX_ZB_SWAP_FLOOR_MIB"))
+        check(fnx::seat::swap_gate_by_growth(), "2: the swap half of the gate does not default to the growth rule");
     verdict("t2 the drain answers a floor, a page of swap, and a ceiling it can believe");
 }
 

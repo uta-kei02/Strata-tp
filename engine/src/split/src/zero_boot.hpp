@@ -362,20 +362,40 @@ enum class DrainWhy : unsigned char {
     NONE = 0,      // every reading says there is room: keep the pages, which is what k_zb1's re-reads paid to learn
     NO_FLOOR = 1,  // FNX_ZB_DRAIN_FLOOR_MIB at or below zero: no gate, hand back whatever a pass streamed
     ROOM = 2,      // the narrower of MemAvailable and this cgroup's room has fallen under the floor
-    SWAP = 3,      // this process has anonymous pages out on disk: the box calls them free, the run pays in faults
+    SWAP = 3,      // this process is putting anonymous pages out on disk: the box calls them free, the run pays in faults
     ANON = 4,      // those pages have eaten the RAM ceiling the launcher set, cache and all
 };
 
 // The gate as one truth table a desk can put every reading of. `swap_floor_kib` below zero turns the swap half off,
 // and an unnamed (`-1`) swap, anon or ceiling answers nothing -- so the readings a caller cannot name leave the floor
 // and the room to decide exactly as they always did.
+//
+// The seventh reading is the one the 8010 grow run of 2026-12-30 needed. VmSwap is a TOTAL, not a measure of the
+// pressure a run is under now: a page the kernel pushed out and later read back stays in the count for the life of
+// the process. So the run that had swapped once, early, answered "swap" at every layer for the rest of the day --
+// 313 hand-back lines, 4,912.0 GiB of the model's own page cache thrown away, every one of them naming swap while
+// 34.5 GiB of room sat under the 4 GiB floor. That cache is the material a cold expert row is cut out of, so every
+// throwaway was a re-read waiting to happen, and the prompt pass paid it (47 tokens in 8.15 s). `swap_delta_kib` is
+// what this process put out SINCE the previous look: name it, and a growth of nothing says "no page is going out
+// now", while a growth of one KiB says the box is taking pages. Leave it unnamed (`-1`, which is what a caller that
+// gave FNX_ZB_SWAP_FLOOR_MIB a figure of its own passes) and the half weighs the level exactly as it always did.
 inline DrainWhy drain_why(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
-                          long long anon_kib, long long anon_ceiling_kib) {
+                          long long anon_kib, long long anon_ceiling_kib, long long swap_delta_kib) {
     if (floor_kib <= 0) return DrainWhy::NO_FLOOR;
     if (room_kib >= 0 && room_kib < floor_kib) return DrainWhy::ROOM;
-    if (swap_floor_kib >= 0 && swap_kib > swap_floor_kib) return DrainWhy::SWAP;
+    if (swap_floor_kib >= 0) {
+        // What the swap half weighs: the growth since the last look when the caller can name one, the level when it
+        // cannot. One comparison, one floor, and the same yes either way.
+        const long long weighed = swap_delta_kib >= 0 ? swap_delta_kib : swap_kib;
+        if (weighed > swap_floor_kib) return DrainWhy::SWAP;
+    }
     if (anon_ceiling_kib > 0 && anon_kib >= 0 && anon_kib + floor_kib > anon_ceiling_kib) return DrainWhy::ANON;
     return DrainWhy::NONE;
+}
+
+inline DrainWhy drain_why(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
+                          long long anon_kib, long long anon_ceiling_kib) {
+    return drain_why(room_kib, floor_kib, swap_kib, swap_floor_kib, anon_kib, anon_ceiling_kib, -1);
 }
 
 inline bool want_drain(long long room_kib, long long floor_kib) {
@@ -385,6 +405,12 @@ inline bool want_drain(long long room_kib, long long floor_kib) {
 inline bool want_drain(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
                        long long anon_kib, long long anon_ceiling_kib) {
     return drain_why(room_kib, floor_kib, swap_kib, swap_floor_kib, anon_kib, anon_ceiling_kib) != DrainWhy::NONE;
+}
+
+inline bool want_drain(long long room_kib, long long floor_kib, long long swap_kib, long long swap_floor_kib,
+                       long long anon_kib, long long anon_ceiling_kib, long long swap_delta_kib) {
+    return drain_why(room_kib, floor_kib, swap_kib, swap_floor_kib, anon_kib, anon_ceiling_kib,
+                     swap_delta_kib) != DrainWhy::NONE;
 }
 
 // A cgroup's own limit, as its file spells it: "max" and "infinity" name no limit, and so does a line that cannot
@@ -449,19 +475,50 @@ inline long long drain_floor_kib() {
     return v;
 }
 
-// FNX_ZB_SWAP_FLOOR_MIB (default 0): how much of this process's own swap may sit there before a streamed layer hands
-// its pages back. Zero is the default because anything above it is what l_zb1 paid for: 7.40 GiB of the engine's own
-// pages out on disk while the host kept insisting it had 32 GiB free. A negative value turns this half of the gate
-// off and leaves the room and the ceiling to decide, which is the behaviour before VmSwap was ever read.
+// FNX_ZB_SWAP_FLOOR_MIB, as one parse a desk can put every setting of to the question. Two answers come back: the
+// floor in KiB, and whether this half weighs GROWTH or the LEVEL.
+//
+//  * unset (the default): a floor of 0, and growth. A run that is putting no NEW page out on swap is not under the
+//    pressure l_zb1 was, whatever its counter says about the morning -- which is the difference the grow run of
+//    2026-12-30 could not tell: 4,912.0 GiB of cache thrown away with 34.5 GiB of cushion under the floor.
+//  * a figure of its own (`=0`, `=2048`, ...): the absolute level, exactly as every run until here read it, so an
+//    operator who wants l_zb1's rule back can still name it and get it byte for byte.
+//  * a negative: this half of the gate does not answer at all, the way `=-1` already turned it off -- the retreat
+//    knob, unchanged, and the room and the ceiling left to decide.
+//  * a value that is not a number: the default, the way every other FNX_* knob treats a typo.
+inline void parse_swap_gate(const char* raw, long long* floor_kib, bool* by_growth) noexcept {
+    long long mib = 0;
+    bool growth = true;
+    if (raw && *raw) {
+        long long x = 0;
+        if (parse_whole(raw, x)) {
+            mib = x;
+            growth = false;   // an absolute figure was named, so an absolute figure is what gets weighed
+        }
+    }
+    *floor_kib = mib >= 0 ? mib * 1024 : -1;   // negative: this half of the gate does not answer
+    *by_growth = growth && *floor_kib >= 0;
+}
+
 inline long long swap_floor_kib() {
     static const long long v = []() {
-        long long mib = 0;
-        try {
-            mib = env_int("FNX_ZB_SWAP_FLOOR_MIB", 0);
-        } catch (const std::exception&) {
-            mib = 0;
-        }
-        return mib >= 0 ? mib * 1024 : -1;   // negative: this half of the gate does not answer
+        long long floor_kib = 0;
+        bool growth = false;
+        parse_swap_gate(std::getenv("FNX_ZB_SWAP_FLOOR_MIB"), &floor_kib, &growth);
+        return floor_kib;
+    }();
+    return v;
+}
+
+// Which of the two rules the knob left the swap half on: growth (unset) or the level (a figure named). The caller
+// reads VmSwap at four times a second at most (model.cpp's cache), which is what makes "since the last look" a
+// number it can actually answer with.
+inline bool swap_gate_by_growth() {
+    static const bool v = []() {
+        long long floor_kib = 0;
+        bool growth = false;
+        parse_swap_gate(std::getenv("FNX_ZB_SWAP_FLOOR_MIB"), &floor_kib, &growth);
+        return growth;
     }();
     return v;
 }

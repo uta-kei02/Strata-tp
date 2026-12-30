@@ -109,10 +109,20 @@ MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-N
 # armed from its three knobs instead of from a tier that is wired after it -- engine.cu:888 opens the worker before
 # engine.cu:1107/1141 reaches prefill.cu:1348 -- which is why a boot that folded 240 times over a prompt reported
 # dec_fired 0 (logs/tmp/s8b12_online/run.json); same 0 diff lines, same 3,542 symbols, no new kernel
-# (logs/tmp/s8b13_gateB.txt).  The stage leaf is a symlink into
+# (logs/tmp/s8b13_gateB.txt).  4d116f12 is that with the zero boot's two speed fixes: the page drain gate reads
+# the swap growth since the last look instead of VmSwap's level (src/zero_boot.hpp's parse_swap_gate,
+# src/model.cpp), and the tier's re-lay can raise a newcomer from the model's own file with no page-locked row
+# behind it (src/l2_offload.cu, FNX_L2_DYN_FILE / FNX_L2_DYN_FILE_N) -- host side only, again 0 cuobjdump diff
+# lines, 3,542 symbols unchanged and the same sm_75 device SASS (logs/tmp/s8b23_gateB.txt).  5eeee89e is that with
+# the re-lay's "does a first-tier seat hold this row?" asked of the cards' seat PLAN too, not only of the loader's
+# snapshot -- a zero boot's snapshot is all -1 for the whole run, so both l2: dyn lines counted 0 while the idle
+# refill had seated all 24,456 card seats, and the hottest rows the 2080 TIs answer were being offered to the 5070
+# (src/l2_relay_undo.hpp's held_by_a_first_tier_seat, src/l2_offload.cu's l1_plan); host side again, 0 cuobjdump diff
+# lines, 3,542 symbols unchanged and the same sm_75 device SASS (logs/tmp/s8b26_gateB.txt).
+# The stage leaf is a symlink into
 # build_sm75, so Gate B moving is what moves it; the
 # shipping binary next door is never touched.
-STAGE_MD5_WANTED = "04112f5a212f74a7dae866b0fb50257a"   # Gate B of 2026-12-29 (logs/tmp/s8b13_gateB.txt)
+STAGE_MD5_WANTED = "5eeee89ebaa46d46dc92db01224f4a9b"   # Gate B of 2026-12-30 (logs/tmp/s8b26_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 
 # The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not

@@ -20,7 +20,9 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
+import shlex
 import socket
 import subprocess
 import sys
@@ -32,6 +34,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import l8b2_idle_loop as ll            # noqa: E402  (its parser is the contract the controller's plan must satisfy)
+
 REPO = os.path.dirname(HERE)                                     # out/Strata
 WORK = os.path.dirname(REPO)                                    # the work dir around out/
 SCRIPTS = os.path.join(REPO, "scripts")
@@ -39,7 +43,14 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "04112f5a212f74a7dae866b0fb50257a"                   # logs/tmp/s8b13_gateB.txt
+STAGE_MD5 = "5eeee89ebaa46d46dc92db01224f4a9b"                   # logs/tmp/s8b26_gateB.txt（Step 2A-1 / 2A-2 / 2C の host 側だけ）
+# What `zeroboot-grow` stands up on its own, with nobody naming a thing: the combination that measured
+# 27.66 ms a round on 2026-12-30 (classic beside it: 26.25 ms), against engine defaults of 64 hydrate rows
+# (sfnx.cpp:1396), a 4,096 MiB cold pool split over 48 layers (zero_boot.hpp:200-208) and 16 file rows a
+# re-lay (l2_offload.hpp's dyn_file_n). An operator naming the same name wins; naming it EMPTY asks the engine.
+GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
+                      "FNX_L3_CAP_MIB": "8192",
+                      "FNX_L2_DYN_FILE_N": "64"}
 SHIP_MD5 = "443db65350dbde071a851c9350f419be"                    # out/Strata/engine/strata-split-2-sm75
 VOCAB = os.path.join(REPO, "engine", "draft_vocab_en.bin")
 
@@ -71,6 +82,10 @@ def desk_env(root, extra=None):
         "GROW_PORT_WAIT_S": "2",
         "GROW_HEALTH_WAIT_S": "5",
     })
+    # The bench knobs are exactly what these tests argue about, so whoever ran the test must not be able to
+    # hand one in from their own shell -- an unset ZB_HYDRATE_ROWS is a different plan from an empty one now.
+    for key in ("ZB_SWAP_FLOOR_MIB", "ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE", "L2_DYN_FILE_N"):
+        env.pop(key, None)
     for key, value in (extra or {}).items():
         env[key] = str(value)
     return env
@@ -181,6 +196,17 @@ class DeployTestCase(unittest.TestCase):
             got = run(["bash", "-n", one])
             self.assertEqual(got.returncode, 0, "%s: %s" % (one, got.stderr))
             self.assertEqual(got.stderr.strip(), "", "%s printed to stderr: %s" % (one, got.stderr))
+
+    def test_both_scripts_expect_the_same_proven_stage_binary(self):
+        """Two hard-coded numbers drift: the deploy script and the controller have to want one build."""
+        pats = {DEPLOY: r'BIN_MD5="\$\{BIN_MD5:-([0-9a-f]{32})\}"',
+                CTL: r'GROW_BIN_MD5="\$\{GROW_BIN_MD5:-([0-9a-f]{32})\}"'}
+        for one, pat in sorted(pats.items()):
+            got = re.search(pat, read_text(one))
+            self.assertTrue(got, "%s no longer states the stage md5 it expects in one place" % one)
+            self.assertEqual(got.group(1), STAGE_MD5,
+                             "%s expects %s while the tools expect %s (logs/tmp/s8b23_gateB.txt)"
+                             % (os.path.basename(one), got.group(1), STAGE_MD5))
 
     def test_no_pkill_and_cuda_launch_blocking_refused(self):
         for one in (DEPLOY, CTL):
@@ -299,6 +325,15 @@ class DeployTestCase(unittest.TestCase):
             shutil.rmtree(fresh, ignore_errors=True)
 
 
+def loop_argv_of(plan_line):
+    """The loop's argv out of a `PLAN: setsid nohup ... >> log 2>&1 &` line -- the shell parts cut away."""
+    tokens = shlex.split(plan_line)
+    at = [i for i, one in enumerate(tokens) if one.endswith("l8b2_idle_loop.py")][0]
+    rest = tokens[at + 1:]
+    stop = [i for i, one in enumerate(rest) if one.startswith(">") or one.startswith("2>") or one == "&"]
+    return rest[:min(stop)] if stop else rest
+
+
 def _walk(root):
     for leaf, dirs, files in os.walk(root):
         for name in dirs + files:
@@ -343,7 +378,8 @@ class ControllerPlanTestCase(unittest.TestCase):
         for knob in ("FNX_ZERO_BOOT", "FNX_ZB_CUT_PARALLEL", "FNX_ZB_LOOKAHEAD", "FNX_PF_DELTA_SWAP",
                      "FNX_PF_DELTA_FOLD", "FNX_PF_DELTA_FOLD_SEAT", "FNX_PF_DELTA_FOLD_DEC",
                      "FNX_PF_DELTA_FOLD_MIB", "FNX_PF_DELTA_FOLD_SRC", "FNX_TAP_SPEC", "FNX_TAP_OUT",
-                     "FNX_L4_CATALOG", "L8B2_OUT", "ZB128_L8_OUT", "ZB128_HDD", "FNX_PF_TIMING"):
+                     "FNX_L4_CATALOG", "L8B2_OUT", "ZB128_L8_OUT", "ZB128_HDD", "FNX_PF_TIMING",
+                     "FNX_ZERO_BOOT_HYDRATE_ROWS", "FNX_L3_CAP_MIB", "FNX_L2_DYN_FILE", "FNX_L2_DYN_FILE_N"):
             self.assertIn("-u %s" % knob, plan, "%s is not stripped for classic:\n%s" % (knob, plan))
             self.assertNotIn("%s=" % knob, plan, "%s is still being set for classic:\n%s" % (knob, plan))
         self.assertIn("STRATA_TP_HOME=%s" % os.path.join(self.root, "Strata"), plan)
@@ -405,6 +441,171 @@ class ControllerPlanTestCase(unittest.TestCase):
         self.assertNotIn("--boot", line, "a resident loop may not start or restart the production server")
         self.assertIn("--free-mib-floor 1536", line)
         self.assertIn("--min-gain", line)
+
+    def test_the_loop_plan_waits_for_ten_minutes_of_quiet_and_gives_the_slot_back(self):
+        """The 2026-12-30 interrupt accident: 15 s of conversation pause started a 41-minute cycle on the slot."""
+        got = self.ctl("loop", "once", "--dry-run")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        line = [one for one in got.stdout.splitlines() if "l8b2_idle_loop.py" in one][0]
+        self.assertIn("--idle-settle-s 600", line, "the production default has to be ten unbroken quiet minutes\n%s"
+                      % line)
+        self.assertIn("--max-cycle-s 1800", line, "a cycle must hand the slot back half an hour in\n%s" % line)
+        # the plan is only a plan until the loop's own parser has read it: a renamed flag dies on a live engine
+        argv = loop_argv_of(line)
+        made = ll.build_parser().parse_args(argv)
+        self.assertEqual(made.idle_settle_s, 600.0)
+        self.assertEqual(made.max_cycle_s, 1800.0)
+        self.assertEqual(made.stop_grace_s, 8.0, "the alarm that beats the launcher's 90 s SIGKILL is the default")
+        moved = self.ctl("loop", "once", "--dry-run", extra={"LOOP_IDLE_SETTLE_S": "90", "LOOP_MAX_CYCLE_S": "0"})
+        second = [one for one in moved.stdout.splitlines() if "l8b2_idle_loop.py" in one][0]
+        self.assertIn("--idle-settle-s 90", second, "an operator may move the gate without editing the script")
+        self.assertIn("--max-cycle-s 0", second, "0 is the loop's own word for no limit")
+        self.assertEqual(ll.build_parser().parse_args(loop_argv_of(second)).max_cycle_s, 0.0)
+
+    def test_the_swap_floor_reaches_grow_only_when_the_operator_names_it(self):
+        """ZB_SWAP_FLOOR_MIB is the Step 1 measurement knob: opt-in for grow, always stripped for classic."""
+        with_floor = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": "2048"})
+        self.assertEqual(with_floor.returncode, 0, with_floor.stdout + with_floor.stderr)
+        plan = [one for one in with_floor.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_ZB_SWAP_FLOOR_MIB=2048", plan, "the knob never reached the grow environment\n%s" % plan)
+        self.assertIn("FNX_ZB_SWAP_FLOOR_MIB=2048（設定済み）", with_floor.stdout, "the plan has to say it is set")
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        plain_plan = [one for one in plain.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertNotIn("FNX_ZB_SWAP_FLOOR_MIB=", plain_plan,
+                         "unset must leave the engine's own default (zero_boot.hpp:456-467) alone\n%s" % plain_plan)
+        self.assertIn("未設定", plain.stdout)
+        classic = self.ctl("start", "classic", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": "2048"})
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        self.assertIn("-u FNX_ZB_SWAP_FLOOR_MIB", classic_plan,
+                      "classic may not inherit a zero-boot knob it does not know\n%s" % classic_plan)
+        self.assertNotIn("FNX_ZB_SWAP_FLOOR_MIB=2048", classic_plan)
+        # -1 is the engine's word for "this half of the gate does not answer", so the controller has to take it
+        minus = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": "-1"})
+        self.assertEqual(minus.returncode, 0, minus.stdout + minus.stderr)
+        self.assertIn("FNX_ZB_SWAP_FLOOR_MIB=-1",
+                      [one for one in minus.stdout.splitlines()
+                       if "run_strata_tp.sh" in one and "setsid" in one][0])
+        for garbage in ("lots", "2048MiB", "-- 2048", ""):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SWAP_FLOOR_MIB": garbage})
+            if garbage == "":
+                self.assertEqual(bad.returncode, 0, "an empty value is the same as not naming it: %s" % bad.stderr)
+                continue
+            self.assertEqual(bad.returncode, 66,
+                             "a value the engine would silently drop has to be refused here (%r)\n%s"
+                             % (garbage, bad.stdout + bad.stderr))
+            self.assertIn("ZB_SWAP_FLOOR_MIB", bad.stderr + bad.stdout)
+
+    def test_the_bench_knobs_reach_grow_and_are_stripped_for_classic(self):
+        """Step 2's measurement knobs are named for grow, named away from classic, and refused when junk.
+
+        out/run_strata_tp.sh:826 copies whatever FNX_* the child's environment carries into the run.json
+        "env", so a knob that reaches this environment is recorded as well. Three of them now carry a
+        GROW default of their own (s8b25's measurement: 1024 hydrate rows / 8192 MiB cold pool / 64 file
+        rows a re-lay -- test_grow_carries_the_measured_defaults_below), so what has to stay at the
+        engine's own default is the one nobody defaulted (FNX_L2_DYN_FILE) and every one of them the
+        moment the operator names it empty instead.
+        """
+        named = {"ZB_HYDRATE_ROWS": ("FNX_ZERO_BOOT_HYDRATE_ROWS", "512"),
+                 "L3_CAP_MIB": ("FNX_L3_CAP_MIB", "8192"),
+                 "L2_DYN_FILE": ("FNX_L2_DYN_FILE", "0"),
+                 "L2_DYN_FILE_N": ("FNX_L2_DYN_FILE_N", "8")}
+        named_env = {op: one[1] for op, one in named.items()}
+
+        set_all = self.ctl("start", "zeroboot-grow", "--dry-run", extra=dict(named_env))
+        self.assertEqual(set_all.returncode, 0, set_all.stdout + set_all.stderr)
+        plan = [one for one in set_all.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        for op, (eng, val) in sorted(named.items()):
+            self.assertIn("%s=%s" % (eng, val), plan,
+                          "%s never reached the grow environment\n%s" % (op, plan))
+            self.assertIn("grow bench knob: %s=%s" % (eng, val), set_all.stdout,
+                          "the plan has to say which knob it took from where (%s)" % op)
+
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        plain_plan = [one for one in plain.stdout.splitlines()
+                      if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertNotIn("FNX_L2_DYN_FILE=", plain_plan,
+                         "a switch nobody defaulted must leave the engine default alone\n%s" % plain_plan)
+        for eng, val in sorted(GROW_DEFAULT_KNOBS.items()):
+            self.assertIn("%s=%s" % (eng, val), plain_plan,
+                          "grow does not carry its measured default for %s\n%s" % (eng, plain_plan))
+
+        classic = self.ctl("start", "classic", "--dry-run", extra=dict(named_env))
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        for eng, _ in sorted(named.values()):
+            self.assertIn("-u %s" % eng, classic_plan,
+                          "classic may inherit a knob it does not know (%s)\n%s" % (eng, classic_plan))
+            self.assertNotIn("%s=" % eng, classic_plan,
+                             "classic is still being told a value for %s\n%s" % (eng, classic_plan))
+
+        for op, _ in sorted(named.items()):
+            for garbage in ("lots", "512MiB", "-- 512"):
+                bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
+                self.assertEqual(bad.returncode, 66,
+                                 "a value the engine would silently drop has to be refused here (%s=%r)\n%s"
+                                 % (op, garbage, bad.stdout + bad.stderr))
+                self.assertIn(op, bad.stderr + bad.stdout, "%s is not named in the refusal" % op)
+            empty = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: ""})
+            self.assertEqual(empty.returncode, 0, "an empty value is the same as not naming it: %s" % empty.stderr)
+            empty_plan = [one for one in empty.stdout.splitlines()
+                          if "run_strata_tp.sh" in one and "setsid" in one][0]
+            self.assertNotIn("%s=" % named[op][0], empty_plan,
+                             "%s= has to mean the engine's own number, not grow's default\n%s"
+                             % (op, empty.stdout))
+
+        # a switch knob answers 0 or 1 only: 2 would reach the engine and silently mean "on" there
+        two = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_FILE": "2"})
+        self.assertEqual(two.returncode, 66, "a bit knob that takes 2 leaves the operator guessing\n%s"
+                         % (two.stdout + two.stderr))
+        self.assertIn("L2_DYN_FILE", two.stderr + two.stdout)
+
+    def test_grow_carries_the_measured_defaults_without_being_named(self):
+        """s8b25 measured the speed of these three numbers, so grow now stands up with them by itself.
+
+        The run that took a round to 27.66 ms (from 7-10 tok/s before Step 2A) set
+        FNX_ZERO_BOOT_HYDRATE_ROWS=1024 / FNX_L3_CAP_MIB=8192 / FNX_L2_DYN_FILE_N=64 by hand; a grow boot
+        that does not carry them is a different machine from the one that was measured. The operator keeps
+        the last word -- same name to another number, same name empty for the engine's own -- and classic
+        has to lose all three again, because those are zero-boot answers it never learned.
+        """
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        plan = [one for one in plain.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        for eng, val in sorted(GROW_DEFAULT_KNOBS.items()):
+            self.assertIn("%s=%s" % (eng, val), plan, "%s is not a grow default:\n%s" % (eng, plan))
+        self.assertIn("grow 既定", plain.stdout, "the plan has to say the value came from grow, not the operator")
+
+        # one operator number, one engine default: the named one moves, the emptied one does not appear
+        over = self.ctl("start", "zeroboot-grow", "--dry-run",
+                        extra={"ZB_HYDRATE_ROWS": "2048", "L3_CAP_MIB": ""})
+        self.assertEqual(over.returncode, 0, over.stdout + over.stderr)
+        over_plan = [one for one in over.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_ZERO_BOOT_HYDRATE_ROWS=2048", over_plan,
+                      "the operator's own number lost to grow's default\n%s" % over_plan)
+        self.assertNotIn("FNX_ZERO_BOOT_HYDRATE_ROWS=1024", over_plan)
+        self.assertNotIn("FNX_L3_CAP_MIB=", over_plan,
+                         "an emptied knob must reach the engine as nothing, not as grow's 8192\n%s" % over_plan)
+        self.assertIn("FNX_L2_DYN_FILE_N=64", over_plan, "the third default has to stand while the others move")
+
+        # junk is still junk now that a default exists behind it
+        for op in ("ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE_N"):
+            for garbage in ("lots", "1024MiB", "-- 1024"):
+                bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
+                self.assertEqual(bad.returncode, 66,
+                                 "grow's default must not swallow a typo (%s=%r)\n%s"
+                                 % (op, garbage, bad.stdout + bad.stderr))
+                self.assertIn(op, bad.stderr + bad.stdout)
+
+        # and the old route still sees none of it
+        classic = self.ctl("start", "classic", "--dry-run")
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        for eng in sorted(GROW_DEFAULT_KNOBS):
+            self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
+            self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
 
     def test_switch_plans_stop_then_start(self):
         for route, needle in (("classic", "run_strata_prod_8010.sh"), ("zeroboot-grow", "run_strata_tp.sh")):

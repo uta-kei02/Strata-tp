@@ -11,8 +11,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -171,6 +173,55 @@ class Cycle:
         return {"rc": 0 if wanted == "promote" else 1, "doc": doc}
 
 
+class GuardCycle:
+    """A cycle that behaves like the real one at a question boundary: it asks the loop's guard, and if the guard
+    wants the slot back it raises the very `CycleAbort` `l8b2_online_idle.main` raises -- no mock of the abort.
+
+    `mode` says what takes the time before the boundary is asked.  `"signal"` sends this process a real SIGTERM the
+    way the launcher stops a resident loop; a number like `"3600"` advances the test's clock by that many seconds the
+    way the live grow cycle spent 41 minutes holding one slot (logs/tmp/s8b16_loop_r2/grow_loop.log).  Once the slot
+    has been handed back, the next call is an ordinary promote so a test can watch what the loop does afterwards."""
+
+    def __init__(self, loop=None, mode="", clock=None, then=None):
+        self.loop = loop
+        self.mode = mode
+        self.clock = clock
+        self.then = then or Cycle(["promote"])
+        self.reasons = []
+        self.calls = 0
+
+    def __call__(self, argv, json_out, guard=None):
+        self.calls += 1
+        if self.mode == "signal":
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.05)              # the handler runs at the interpreter's next bytecode, not before
+        elif str(self.mode).replace(".", "", 1).isdigit():
+            self.clock.advance(float(self.mode))
+        reason = str(guard() if guard is not None else "")
+        self.reasons.append(reason)
+        if reason:
+            raise oi.CycleAbort(reason)
+        return self.then(argv, json_out)      # an ordinary cycle, asked the ordinary (pre-guard) way
+
+
+class FlippingProbe(Probe):
+    """A request counter that answers differently each time it is asked -- a desk that came back mid-wait."""
+
+    def __init__(self, answers=(0,), **over):
+        Probe.__init__(self, **over)
+        self.answers = list(answers)
+
+    def in_flight(self):
+        self.calls.append("metrics")
+        if self.answers:
+            value = self.answers.pop(0)
+            if value is None:
+                return None, "this fake server has no activity block"
+            return value, ("live.state=generating, queued=%d" % value) if value else (
+                "live.state=idle, live.queued=0")
+        return 0, "live.state=idle, live.queued=0"
+
+
 def args_of(root, **over):
     """A loop pointed at a throwaway state directory and files that exist."""
     stub = os.path.join(root, "stub")
@@ -197,6 +248,10 @@ def args_of(root, **over):
         argv += ["--max-cooldown-s", str(over["max_cooldown_s"])]
     if over.get("keep_generations"):
         argv += ["--keep-generations", str(over["keep_generations"])]
+    for flag, key in (("--idle-settle-s", "idle_settle_s"), ("--max-cycle-s", "max_cycle_s"),
+                      ("--stop-grace-s", "stop_grace_s")):
+        if key in over:
+            argv += [flag, str(over[key])]
     return argv
 
 
@@ -669,6 +724,141 @@ class CycleHandoff(unittest.TestCase):
         self.assertTrue(made.eval_set)
         self.assertEqual(made.json_out, argv[argv.index("--json-out") + 1])
         self.assertNotIn("", [str(one) for one in argv], "an empty argv entry is a flag nobody can read")
+
+
+class HandingTheSlotBack(unittest.TestCase):
+    """8b-6.1: the loop reads the answer production gives, waits for a gap that stays quiet, and takes its slot back.
+
+    The live grow run of 2026-12-30 is the bug these six tests are written against: `GET /metrics` has no `activity`
+    block (server.py:6401-6462), so `in_flight` answered "cannot prove", the settle gate at 15 s was the only door,
+    a 41-minute cycle started in a conversation pause and a SIGTERM could not enter it (grow_state_8010/grow_loop.log
+    says `SIGTERM received during a cycle` and then nothing until the cycle ended)."""
+
+    def test_the_counter_is_read_from_live_state_and_queued_when_there_is_no_activity_block(self):
+        """`live.state` / `live.queued` (server.py:6412-6420) say the same fact; `activity` stays supported."""
+        saved = pilot.http_json
+
+        def stub(doc):
+            pilot.http_json = lambda url, body=None, timeout=15.0: (200, doc, 1.0)
+
+        try:
+            probe = ll.ServerProbe("http://127.0.0.1:9", 1536)
+            stub({"live": {"state": "generating", "queued": 0}})
+            self.assertEqual(probe.in_flight()[0], 1, "a generating request is a busy server")
+            stub({"live": {"state": "reading", "queued": 0}})
+            self.assertEqual(probe.in_flight()[0], 1, "a prompt still being read is a busy server")
+            stub({"live": {"state": "idle", "queued": 3}})
+            self.assertEqual(probe.in_flight()[0], 3, "a queue with anything in it is a busy server")
+            stub({"live": {"state": "idle", "queued": 0}})
+            self.assertEqual(probe.in_flight(), (0, "live.state=idle, live.queued=0"))
+            stub({"activity": {"in_flight": 2}})
+            self.assertEqual(probe.in_flight()[0], 2, "the view that does carry activity must keep working")
+            stub({"activity": {"in_flight": 0}})
+            self.assertEqual(probe.in_flight()[0], 0)
+            stub({"live": {"state": "unloaded"}})
+            self.assertEqual(probe.in_flight()[0], 1, "an unloaded engine is not an idle one")
+            stub({"requests": {}, "totals": {}})
+            self.assertIsNone(probe.in_flight()[0], "with neither block the loop still has to say it cannot prove")
+            stub({"live": {"state": "", "queued": 0}})
+            self.assertIsNone(probe.in_flight()[0])
+        finally:
+            pilot.http_json = saved
+
+    def test_a_request_that_arrives_inside_the_quiet_wait_skips_the_cycle(self):
+        """--idle-settle-s is a continuous gap, not a two-read sanity check: a flip inside it means somebody is back."""
+        root = _tmp("loop-flip")
+        probe = FlippingProbe(answers=(0, 0, 1))            # idle, the guard idle again, busy on the settle re-read
+        cycle = Cycle(["promote"])
+        loop = make_loop(root, probe=probe, cycle=cycle)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "skipped", record["checks"]["problems"])
+        self.assertEqual(record["checks"]["settled"], "unstable", record["checks"])
+        self.assertTrue(any("started serving again inside" in one for one in record["checks"]["problems"]),
+                        record["checks"]["problems"])
+        self.assertEqual(cycle.calls, 0, "a gap that moved cannot start a cycle")
+        self.assertEqual(loop.slept, [2.0], "the gate really waits --idle-settle-s before it re-reads")
+
+    def test_a_signal_at_a_question_boundary_lands_on_the_ledger_the_loop_trusted(self):
+        root = _tmp("loop-sigterm")
+        clock = Clock()
+        probe = Probe()
+        cycle = GuardCycle(mode="signal", clock=clock)
+        loop = make_loop(root, probe=probe, cycle=cycle, clock=clock)
+        loop.install_signals()                       # the very handler run_forever installs, so SIGTERM is caught
+        old_term = signal.getsignal(signal.SIGTERM)
+        try:
+            record = loop.run_once()
+            self.assertEqual(record["action"], "interrupted", record)
+            self.assertIn("SIGTERM", record["reason"], record)
+            self.assertEqual(probe.reloads, [""], "the mother is the known good until something is adopted")
+            self.assertIn("landed", record, record)
+            self.assertEqual(loop.state["streak_errors"], 0, "an interrupted measurement is not a broken pipeline")
+            self.assertEqual(loop.state["streak_no_promote"], 0, "an interrupted measurement is not a rejection either")
+            self.assertEqual(str(loop.state.get("halted") or ""), "")
+            self.assertEqual(loop.state["cycles"], 1)
+            # and the loop is still usable: the next gap adopts, and after that the rollback target is the adopted ledger
+            self.assertEqual(probe.reloads, [""], "one landing, asked once")
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+        # A signalled loop stops: `stop_requested` is not un-asked.  So the next gap belongs to the next process --
+        # a fresh loop over the same state directory -- and what it adopts becomes the way back after that.
+        clock.advance(90000.0)
+        later = make_loop(root, probe=probe, cycle=Cycle(["promote"]), clock=clock)
+        after = later.run_once()
+        self.assertEqual(after["action"], "promote", after)
+        adopted = str(later.state["active_ledger"] or "")
+        self.assertTrue(adopted, "the adopted ledger is what a later interrupt goes back to")
+        clock.advance(90000.0)
+        again_loop = make_loop(root, probe=probe, cycle=GuardCycle(mode="signal", clock=clock), clock=clock)
+        again_loop.install_signals()
+        try:
+            again = again_loop.run_once()
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+        self.assertEqual(again["action"], "interrupted", again)
+        self.assertEqual(probe.reloads[-1], adopted, "the way back from an interrupt is the last adopted difference")
+
+    def test_max_cycle_s_gives_the_slot_back_when_a_cycle_eats_it(self):
+        root = _tmp("loop-maxcycle")
+        clock = Clock()
+        probe = Probe()
+        cycle = GuardCycle(mode="3600", clock=clock)         # an hour in the slot, asked at one boundary
+        loop = make_loop(root, probe=probe, cycle=cycle, clock=clock, max_cycle_s=60,
+                         base_cooldown_s=900.0)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "interrupted", record)
+        self.assertIn("--max-cycle-s 60", record["reason"], record)
+        self.assertEqual(probe.reloads, [""], "a cycle that ran out lands on the mother it stood on")
+        self.assertEqual(record["cooldown"]["cooldown_s"], 900.0,
+                         "an interrupted cycle waits a normal gap, not the reject back-off")
+        self.assertEqual(loop.state["streak_errors"], 0)
+        self.assertEqual(str(loop.state.get("halted") or ""), "", "the breaker is for a pipeline that is broken")
+        no_limit = make_loop(_tmp("loop-nolimit"), cycle=GuardCycle(mode="999999", clock=Clock()),
+                             clock=Clock(), max_cycle_s=0)
+        self.assertEqual(no_limit.run_once()["action"], "promote", "0 means no limit")
+
+    def test_a_cycle_that_never_learned_the_guard_still_runs_untouched(self):
+        """The arity is asked, never assumed: pre-8b-6.1 cycles answer (argv, json_out) and must keep working."""
+        self.assertFalse(ll.accepts_abort_callback(lambda argv, json_out: {}))
+        self.assertFalse(ll.accepts_abort_callback(Cycle()))
+        self.assertTrue(ll.accepts_abort_callback(GuardCycle()))
+        self.assertTrue(ll.accepts_abort_callback(lambda *a: {}))
+        root = _tmp("loop-arity")
+        loop = make_loop(root, cycle=Cycle(["promote"]))
+        self.assertFalse(loop.cycle_takes_guard)
+        self.assertEqual(loop.run_once()["action"], "promote")
+
+    def test_the_dry_plan_names_the_counter_it_reads_and_the_boundary_it_waits_for(self):
+        root = _tmp("loop-dry-plan")
+        doc = ll.dry_plan(ll.build_parser().parse_args(args_of(root, idle_settle_s=600.0, max_cycle_s=1800.0)))
+        self.assertTrue(doc["ok"], doc["problems"])
+        joined = " ".join(doc["idle_checks_that_would_run"])
+        self.assertIn("live.state", joined, doc["idle_checks_that_would_run"])
+        self.assertIn("activity.in_flight", joined, "the other shape has to stay named")
+        self.assertIn("--max-cycle-s 1800", joined, doc["idle_checks_that_would_run"])
+        self.assertIn("600.0", joined, "the continuous-quiet wait is part of the plan an operator reads")
+        self.assertEqual(doc["max_cycle_s"], 1800.0)
+        self.assertEqual(doc["network_calls"], 0, "answering the plan still asks the machine nothing")
 
 
 if __name__ == "__main__":

@@ -901,11 +901,13 @@ class OneProcessStartToFinish(unittest.TestCase):
 
 def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
                    extra=(), run_dir="", coding_items=None, mother="", report_dec=True, write_banks=False,
-                   rollback_ledger=""):
+                   rollback_ledger="", abort=None):
     """One online cycle, end to end, with only the outside world faked.
 
     A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
-    teacher and a held-out set -- and a second class that copy-pasted this would be a second bug waiting to happen."""
+    teacher and a held-out set -- and a second class that copy-pasted this would be a second bug waiting to happen.
+    `abort` is what the idle loop hands in (8b-6.1): a callback that names a reason when the inference slot has to
+    come back, and "" while the cycle still owns it."""
     root = _tmp("l8b2o-live-")
     coding, general, stub_mother = _three_paths(root, coding_items)
     mother = mother or stub_mother        # a bundle is priced from the mother's header (l8_fork group_runs): a
@@ -947,12 +949,66 @@ def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:3
     try:
         sys.stdout = stream
         with seams(world.pairs(coding, general, mother, boot=fake_boot if boot else None)):
-            rc = oi.main(argv)
+            rc = oi.main(argv, abort=abort)
     finally:
         sys.stdout = old_stdout
     captured.append(stream.text())
     doc = json.loads(captured[-1])
     return rc, doc, world, run_dir, booted
+
+class HandingTheSlotBack(unittest.TestCase):
+    """8b-6.1: a live cycle is asked, at every question boundary, whether it still owns the inference slot.
+
+    The live grow run of 2026-12-30 held one slot for 41 minutes and could not be interrupted inside it
+    (grow_state_8010/grow_loop.log ends with `SIGTERM received during a cycle`, then a cycle that carried on).  The
+    hook is `main(abort=..)`: the loop's guard, an ordinary callable that answers "" or a reason."""
+
+    def test_no_caller_means_the_cycle_behaves_exactly_as_it_did(self):
+        """`abort=None` is every desk-run there has ever been: no hook, no new key, no new problem."""
+        rc, doc, world, _run, _booted = run_live_cycle()
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertNotIn("interrupted", doc, "a cycle nobody interrupted must not write the key")
+        self.assertEqual(doc["aborted"], "")
+
+    def test_a_stop_asked_after_the_swap_lands_the_engine_back_without_a_restart(self):
+        asked = {"n": 0}
+
+        def abort():
+            asked["n"] += 1
+            return "SIGTERM asked this loop to stop" if asked["n"] >= 4 else ""
+
+        rc, doc, world, _run, _booted = run_live_cycle(abort=abort)
+        self.assertEqual(rc, 1, "an unfinished measurement is not a finished cycle")
+        self.assertIn("after-side held-out pass", doc.get("interrupted") or "",
+                      "the fourth boundary is the held-out pass on the difference: %r" % doc.get("interrupted"))
+        back = doc.get("rollback") or {}
+        self.assertTrue(back.get("fail_closed"),
+                        "an interrupted cycle left an uncertified difference loaded: %s" % back)
+        reloads = world.state["reloads"]
+        self.assertTrue(reloads, "the swap was asked, so the way back has to be asked too")
+        self.assertEqual(reloads[-1]["ledger"], "", "the way back is a no-ledger reload: the mother")
+        self.assertFalse((doc.get("decision") or {}).get("action"), "a cycle that stopped mid-measure adopts nothing")
+        self.assertTrue(any("interrupted" in one for one in doc["problems"]), doc["problems"])
+        self.assertEqual(doc["final_health"]["health"], 200, "the server was never restarted to land it")
+
+    def test_a_stop_asked_before_the_swap_owes_the_engine_nothing(self):
+        rc, doc, world, _run, _booted = run_live_cycle(abort=lambda: "the operator wants the slot back")
+        self.assertEqual(rc, 1)
+        self.assertIn("crystallization of seat 24:370", doc.get("interrupted") or "",
+                      "the first boundary a single-seat cycle reaches is the solver call: %r"
+                      % doc.get("interrupted"))
+        self.assertEqual(world.state["reloads"], [],
+                         "nothing was swapped, so a reload would be a write this cycle never earned")
+        self.assertTrue(any("interrupted" in one for one in doc["problems"]), doc["problems"])
+
+    def test_the_hook_is_asking_at_the_question_boundaries_and_nowhere_hot(self):
+        """A boundary is a whole prefill apart: the callback may not be asked on a per-token or per-row path."""
+        asked = []
+        rc, doc, _world, _run, _booted = run_live_cycle(abort=lambda: asked.append(1) or "")
+        self.assertEqual(rc, 0, doc.get("problems"))
+        self.assertLessEqual(len(asked), 4, "the hook was asked %d times in one cycle" % len(asked))
+        self.assertGreaterEqual(len(asked), 1, "a cycle with boundaries must ask at least once")
+
 
 class DoorsAnswerWithTheirOwnWords(unittest.TestCase):
     """A refusal is the diagnosis: the status code and the engine's sentence both have to survive into the JSON."""
