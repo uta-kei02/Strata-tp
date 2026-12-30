@@ -3419,6 +3419,108 @@ void probe_pinned(Model& m, int kind)
                  pr.raw_ok ? "reads too" : "does not read", tail.c_str());
 }
 
+// ── Which rows the cards' own cache (L1) answers for good, worked out ONCE a process ─────────────────────
+//
+// Three places trade arena (L2) rows against the cards' first tier, and all three have to answer "does a first-tier
+// seat hold this row?" the same way: the idle refill's scan (idle_fill below), the dry-run's candidate split
+// (note_route_counts) and the re-lay itself (relay_picks). They have been reading two different tables, and under
+// FNX_ZERO_BOOT only one of them is alive:
+//
+//   * cw.ec_slot0 is the snapshot the LOADER took (model.hpp:242, filled at model.cpp:522). A zero boot seats
+//     nothing at load, so that table stays all -1 for the whole run: zero_hydrate writes the cards' LIVE tables
+//     (engine.cu:1675-1706) and never touches the snapshot;
+//   * the cards' seat plan -- each pool's capacity spent in the profile's hot order, plus a graduation's organs --
+//     is fixed before a byte is read and is exactly the set the loader fills (l2_fill_order.hpp:79-134).
+//
+// The 8010 grow run of 2026-12-30 is why both have to be asked. Its idle refill seated every card seat it had
+// ("idle refill has no empty card seat left (24456 seated in all)", engine.cu:1739 -- 12,228 rows on both cards),
+// yet every later "l2: dyn: counts" line still printed "0 held by a first-tier slot for good" and offered 11,852
+// file-backed candidates, the hottest experts among them (the dry-run's first picks named l40/e121, l3/e503,
+// l44/e352): rows the two 2080 Ti cards answer already, brought up into an arena of 2,970 seats and paying for the
+// copy twice. The re-lay's own loop reads the LIVE table, so the swaps it landed were not duplicated ones -- but
+// that table is only as full as the refill has got, and the two log lines were reading a table that can never fill.
+// Hence the plan: built once, consulted by all three, and under FNX_ZERO_BOOT only. A run WITHOUT FNX_ZERO_BOOT
+// never builds one, so its answer stays ec_slot0 byte for byte.
+namespace {
+
+struct L1Plan {
+    std::vector<unsigned char> rows;   // [NL * NEXP]: 1 = the cards' first tier answers this row
+    std::vector<int> order;            // the same rows, hottest first (the idle refill's scan order)
+    size_t owned = 0;                  // how many rows the plan named
+    size_t named = 0;                  // how many of those are a graduation's organs
+    bool usable = false;               // the cards agree about the layout, so the plan means something
+    bool built = false;
+};
+
+// Safe on an unbuilt or empty plan, which every caller treats as "the plan excludes nothing".
+inline bool plan_holds_row(const L1Plan& plan, size_t i) {
+    return plan.owned != 0 && i < plan.rows.size() && plan.rows[i] != 0;
+}
+
+// Built on the first ask and read-only afterwards. Only the zero-boot paths call it, and it takes no lock but its
+// own -- its callers may already hold the banks' lease mutex, as idle_fill and relay_picks do.
+const L1Plan& l1_plan(Model& m, int tier_dev)
+{
+    static std::mutex plan_mu;
+    static L1Plan plan;
+    std::lock_guard<std::mutex> lock(plan_mu);
+    if (plan.built) return plan;
+    plan.built = true;
+    const size_t n = (size_t) NL * NEXP;
+    plan.order.clear();
+    plan.order.reserve(n);
+    for (size_t i = 0; i < n; ++i) plan.order.push_back((int) i);
+    fnx::seat::order_hot_first(plan.order, m.score.size() == n ? m.score.data() : nullptr);
+    plan.rows.assign(n, 0);
+
+    // One plan describes both cards only while they agree about the layout, exactly as the idle refill's split
+    // required before this was shared: cards that disagree leave the plan empty and every caller admits all rows.
+    const ExpertCache& ec0 = m.cards[0].ec;
+    bool same = true;
+    for (int t = 1; t < NCARD && same; ++t) {
+        const ExpertCache& ec = m.cards[(size_t) t].ec;
+        if (ec.n_pools != ec0.n_pools) same = false;
+        else {
+            for (int l = 0; l < NL && same; ++l) same = ec.pool_of[l] == ec0.pool_of[l];
+            for (int p = 0; p < EC_POOLS && same; ++p) same = ec.n[p] == ec0.n[p];
+        }
+    }
+    plan.usable = same;
+
+    // A graduation's organs (l2_naturalize.hpp's ledger) go into the cards' cache below the hot cut, and the rows
+    // they displace fall back to the tier. Without the list the tier keeps holding rows the cards answer themselves.
+    std::vector<unsigned char> forced;
+    if (same && fnx::nat::on() && fnx::nat::quota() > 0 && fnx::nat::src() && *fnx::nat::src()) {
+        std::vector<fnx::nat::Organ> organs;
+        std::string why;
+        if (!fnx::nat::load_records(fnx::nat::src(), organs, why)) {
+            std::fprintf(stderr,
+                         "fnx: l2: card %d idle refill reads no graduation ledger from %s: %s; the tier keeps "
+                         "every row the hot cut leaves it\n",
+                         tier_dev, fnx::nat::src(), why.c_str());
+        } else {
+            forced.assign(n, 0);
+            for (const fnx::nat::Organ& o : organs) {
+                if (o.layer < 0 || o.layer >= NL || o.expert < 0 || o.expert >= NEXP) continue;
+                const size_t i = (size_t) o.layer * (size_t) NEXP + (size_t) o.expert;
+                if (!forced[i]) {
+                    forced[i] = 1;
+                    ++plan.named;
+                }
+            }
+        }
+    }
+
+    std::vector<int> left(EC_POOLS, 0);
+    plan.owned =
+        same ? fnx::l2fill::mark_l1_owned(plan.order.data(), n, NEXP, ec0.pool_of, ec0.n, ec0.n_pools, left.data(),
+                                          plan.rows.data(), n, forced.empty() ? nullptr : forced.data())
+             : 0;
+    return plan;
+}
+
+}  // namespace
+
 // FNX_L2_DYN's other half, and the number that decides whether M3-2 is worth building at all: ask the picks of the
 // passes so far the question a re-lay would ask, and print what it would have covered. The tally is card 0's
 // [decode | prompt][NL][NEXP] counters (engine.cu:278-281), which grows over the life of the run and is never
@@ -3465,10 +3567,18 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
     // (Step 8z). The 8010 grow run of 2026-12-30 read "0 outside with a RAM copy, 20403 outside with none (a
     // first-tier slot for good)" over 211,084 picks it had not covered, and every one of those 20,403 was a row the
     // file could answer. So the three are counted apart now, and the file-backed ones are candidates.
+    //
+    // That same run then showed the split was still not enough: the first-tier count stayed 0 after the idle refill
+    // had seated every card seat it had, because the table asked here (cw.ec_slot0) is the loader's snapshot and a
+    // zero boot's loader seats nothing. The cards' seat plan is asked alongside it now (l1_plan above). With
+    // FNX_ZERO_BOOT off no plan is built at all, and the answer below is the one a classic run has always given.
     std::vector<int> inside, outside;
     size_t resident = 0, no_ram = 0, no_ram_slot = 0, no_ram_file = 0;
     unsigned long long covered = 0;
-    const bool fdyn = fnx::zero_boot() && dyn_file_on() != 0;   // FNX_L2_DYN_FILE, consulted under FNX_ZERO_BOOT only
+    const bool zb = fnx::zero_boot();
+    const bool fdyn = zb && dyn_file_on() != 0;   // FNX_L2_DYN_FILE, consulted under FNX_ZERO_BOOT only
+    static const L1Plan k_no_plan;                // a run with no zero boot reads no plan at all
+    const L1Plan& plan = zb ? l1_plan(m, c.dev) : k_no_plan;
     for (size_t i = 0; i < nidx; ++i) {
         if (c.at[i] >= 0) {
             ++resident;
@@ -3487,15 +3597,17 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
         if (!ram) {
             if (!heat[i]) continue;
             ++no_ram;
-            // A first-tier slot answers this row out of the card's own VRAM for good, slot table read as the load left
-            // it -- the same snapshot the victim count below reads. Without one, and with FNX_L2_DYN_FILE on, the
-            // model's own file is what stands behind the row: a candidate.
+            // A first-tier seat answers this row out of the card's own VRAM for good -- and which table can SAY so
+            // differs. The slot table as the load left it (read below, the same one the victim count uses) answers
+            // for a classic run, while a zero boot's snapshot is all -1 and its seat plan is what names the rows the
+            // cards were built to hold. Without either, and with FNX_L2_DYN_FILE on, the model's own file is what
+            // stands behind the row: a candidate.
             bool slot = true;
             for (int t = 0; t < NCARD; ++t) {
                 const CardW& cw = m.cards[(size_t) t];
                 if ((size_t) i >= cw.ec_slot0.size() || cw.ec_slot0[(size_t) i] < 0) { slot = false; break; }
             }
-            if (slot) { ++no_ram_slot; continue; }
+            if (relay::held_by_a_first_tier_seat(zb, plan_holds_row(plan, i), slot)) { ++no_ram_slot; continue; }
             if (!fdyn) continue;
             ++no_ram_file;
             outside.push_back((int) i);
@@ -3537,13 +3649,14 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
         if (lv >= 0 && (size_t) lv < c.expert_bytes.size()) copy_bytes += c.expert_bytes[(size_t) lv];
         // a victim that still holds one of the card's VRAM slots loses nothing but its RAM mirror: its weights stay
         // in the slot, so only host entries come back (sec.9.9). The host side of the cards' slot table is the
-        // snapshot taken at load, so say as much rather than claim it is the live one.
+        // snapshot taken at load, so say as much rather than claim it is the live one -- and under FNX_ZERO_BOOT that
+        // snapshot is all -1, where the seat plan below is what names those rows.
         bool holds = true;
         for (int t = 0; t < NCARD; ++t) {
             const CardW& cw = m.cards[(size_t) t];
             if ((size_t) vi >= cw.ec_slot0.size() || cw.ec_slot0[(size_t) vi] < 0) { holds = false; break; }
         }
-        if (holds) ++slot_victims;
+        if (relay::held_by_a_first_tier_seat(zb, plan_holds_row(plan, (size_t) vi), holds)) ++slot_victims;
         if (shown.size() < 5) shown.push_back({ni, vi});
     }
 
@@ -3562,6 +3675,10 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
     } else
         when = ", no copy speed measured to price it with";
 
+    // The parenthetical says WHICH table named the first-tier victims, because the two answer differently: a classic
+    // run's snapshot is the truth, a zero boot's is all -1 and its seat plan is what names those rows.
+    const std::string slot_note =
+        zb ? " (the cards' own seats, as their plan was built with them)" : " (as the cards' table read it at load)";
     if (fdyn)
         std::fprintf(stderr,
                      "fnx: l2: dyn: counts: %llu picks since the last look, %llu in all; %llu of them an expert the arena "
@@ -3578,9 +3695,10 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
     std::fprintf(stderr,
                  "fnx: l2: dyn: dry-run: the hottest %zu outside for the coldest %zu inside would have covered %llu "
                  "more picks (%.1f%% -> %.1f%%); %zu found no partner of their shape, %zu victims still hold a "
-                 "first-tier slot (as the cards' table read it at load)%s\n",
+                 "first-tier slot%s%s\n",
                  ask, pairs, moved, 100.0 * (double) covered / (double) since,
-                 100.0 * (double) (covered + moved) / (double) since, no_shape, slot_victims, when.c_str());
+                 100.0 * (double) (covered + moved) / (double) since, no_shape, slot_victims, slot_note.c_str(),
+                 when.c_str());
     if (!shown.empty()) {
         std::string line;
         for (size_t k = 0; k < shown.size(); ++k) {
@@ -3682,6 +3800,18 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         return true;
     };
 
+
+    // Step 8z (2026-12-30 grow run): a zero boot's cards sit up only as its idle refill seats them, so the live
+    // table above is only as full as the refill has got -- and the loader's snapshot it used to be is all -1 for
+    // such a run. Ask the cards' seat plan as well, so a row the first tier was built to answer is never offered to
+    // the arena a second time. Without FNX_ZERO_BOOT no plan is built and holds_slot answers exactly as it always
+    // did, so a classic run trades on the same table it always read.
+    static const L1Plan k_no_plan_relay;
+    const bool zb_relay = fnx::zero_boot();
+    const L1Plan& zb_plan = zb_relay ? l1_plan(m, c.dev) : k_no_plan_relay;
+    const auto first_tier_holds = [&](size_t i) {
+        return holds_slot(i) || (zb_relay && plan_holds_row(zb_plan, i));
+    };
     // ---- how one expert of each layer is laid out, on every card and in the arena. A re-lay puts the newcomer's
     //      bytes where the victim's row sits, so the two must be described alike: the pool's row (dn_off,
     //      slot_bytes) and the host row's two strides must agree, and the arena row must be the cards' slices packed
@@ -3781,7 +3911,7 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         const bool ram = ram_rows(i);
         const bool file_row = file_src_ok && !ram;
         if (!relay::may_be_newcomer(
-                {false, heat[i] != 0, holds_slot(i), ram, banks::holds_row((int) i), file_row})) continue;
+                {false, heat[i] != 0, first_tier_holds(i), ram, banks::holds_row((int) i), file_row})) continue;
         if (file_row) from_file[i] = 1;
         outside.push_back((int) i);
     }
@@ -4492,80 +4622,33 @@ int idle_fill(Model& m, int max_rows) {
         fnx::l4bank::note_layer(m, l);
     }
 
-    // The profile's order, worked out once: Model::score is the residency plan's own heat, the order
-    // expert-routes.bin was read in (model.cpp:1832-1840), hottest first. The scan cursor belongs to the whole
-    // process, not to the tick, so a tick that ran into a wall resumes at the hot end of what is still missing.
-    static std::vector<int> order;
-    static std::vector<unsigned char> l1_owned;
+    // The profile's order and the split between the two tiers, both worked out ONCE a process by l1_plan() above:
+    // Model::score is the residency plan's own heat, the order expert-routes.bin was read in (model.cpp:1832-1840),
+    // hottest first. The scan cursor belongs to the whole process, not to the tick, so a tick that ran into a wall
+    // resumes at the hot end of what is still missing. Which rows the cards' own cache (L1) owns, and is therefore
+    // no use to the arena, is the same plan the two l2: dyn paths now ask: the seats each pool holds, spent in that
+    // hot order, are the set the loader fills a VRAM cache with, so the split is fixed before a byte is read and
+    // does not drift with what the refill happens to have seated so far. k_zb1 filled all 2,672 arena seats from the
+    // top of the order and every one of them was a row the cards' 11,200 seats already answered; the band this arena
+    // exists to hold was nowhere, and the decode ran at 17.4 tok/s. Cards that disagree about the layout, or a model
+    // with no VRAM cache (no seats), leave the plan empty: the scan then admits every row as it did before, which is
+    // right for both -- one has no plan to trust, the other nothing above it that would answer the row.
     static size_t scan = 0;
-    if (order.size() != nidx) {
-        order.clear();
-        order.reserve(nidx);
-        for (size_t i = 0; i < nidx; ++i) order.push_back((int) i);
-        fnx::seat::order_hot_first(order, m.score.size() == nidx ? m.score.data() : nullptr);
-        scan = 0;
-
-        // Which rows the cards' own cache (L1) owns, and is therefore no use to the arena: the seats each pool
-        // holds, spent in the profile's hot order, are the same set the loader fills a VRAM cache with, so the split
-        // is fixed before a byte is read and does not drift with what the refill happens to have seated so far.
-        // k_zb1 filled all 2,672 arena seats from the top of the order and every one was a row the cards' 11,200
-        // seats already answered; the band this arena exists to hold was nowhere, and the decode ran at 17.4 tok/s.
-        // Cards that disagree about the layout, or a model with no VRAM cache (no seats), leave it empty: the scan
-        // then admits every row as it did before, which is right for both -- one has no plan to trust, the other
-        // nothing above it that would answer the row.
-        l1_owned.assign(nidx, 0);
-        std::vector<int> left(EC_POOLS, 0);
-        bool same = true;
-        const ExpertCache& ec0 = m.cards[0].ec;
-        for (int t = 1; t < NCARD && same; ++t) {
-            const ExpertCache& ec = m.cards[(size_t) t].ec;
-            if (ec.n_pools != ec0.n_pools) same = false;
-            else {
-                for (int l = 0; l < NL && same; ++l) same = ec.pool_of[l] == ec0.pool_of[l];
-                for (int p = 0; p < EC_POOLS && same; ++p) same = ec.n[p] == ec0.n[p];
-            }
-        }
-        // A graduation's organs (src/l2_naturalize.hpp's ledger) go into the cards' cache below the hot cut, and
-        // the rows they displace fall back to this arena. Without the list the arena keeps holding rows the cards
-        // now answer themselves -- the same double seat that cost k_zb1 its decode -- so the ledger is read once,
-        // here, and turned into the row-wide bitmap mark_l1_owned walks before the hot order. Off (the default)
-        // this is a nullptr and the split is the hot cut alone.
-        std::vector<unsigned char> forced;
-        size_t named = 0;
-        if (same && fnx::nat::on() && fnx::nat::quota() > 0 && fnx::nat::src() && *fnx::nat::src()) {
-            std::vector<fnx::nat::Organ> organs;
-            std::string why;
-            if (!fnx::nat::load_records(fnx::nat::src(), organs, why)) {
-                std::fprintf(stderr,
-                             "fnx: l2: card %d idle refill reads no graduation ledger from %s: %s; the tier keeps "
-                             "every row the hot cut leaves it\n",
-                             c.dev, fnx::nat::src(), why.c_str());
-            } else {
-                forced.assign(nidx, 0);
-                for (const fnx::nat::Organ& o : organs) {
-                    if (o.layer < 0 || o.layer >= NL || o.expert < 0 || o.expert >= NEXP) continue;
-                    const size_t i = (size_t) o.layer * (size_t) NEXP + (size_t) o.expert;
-                    if (!forced[i]) {
-                        forced[i] = 1;
-                        ++named;
-                    }
-                }
-            }
-        }
-        const size_t owned =
-            same ? fnx::l2fill::mark_l1_owned(order.data(), nidx, NEXP, ec0.pool_of, ec0.n, ec0.n_pools, left.data(),
-                                              l1_owned.data(), nidx, forced.empty() ? nullptr : forced.data())
-                 : 0;
-        if (!owned) l1_owned.clear();
+    const L1Plan& plan = l1_plan(m, c.dev);
+    const std::vector<int>& order = plan.order;
+    const bool owns_any = plan.usable && plan.owned != 0;
+    static bool said_split = false;
+    if (!said_split) {
+        said_split = true;
         std::fprintf(stderr,
                      "fnx: l2: card %d idle refill: %zu of %zu rows are the cards' own seats and are left to them, "
                      "the arena takes the overflow band below\n",
-                     c.dev, owned, nidx);
-        if (named)
+                     c.dev, plan.owned, nidx);
+        if (plan.named)
             std::fprintf(stderr,
                          "fnx: l2: card %d idle refill: %zu of those rows are a graduation's organs, and the tier "
                          "leaves them out as well\n",
-                         c.dev, named);
+                         c.dev, plan.named);
     }
 
     // Where the next row goes: past the deepest row the arena already holds, including the rows a demote parked and
@@ -4588,8 +4671,8 @@ int idle_fill(Model& m, int max_rows) {
             ++scan;
             if (c.at[(size_t) cand] >= 0) continue;              // the arena already answers this one
             if (!layer_ok[(size_t) (cand / NEXP)]) continue;     // no file row of this shape: leave it out
-            if (!l1_owned.empty() && l1_owned[(size_t) cand]) continue;  // the cards answer this one: a second copy
-                                                                         // of the same bytes buys the arena nothing
+            if (owns_any && plan_holds_row(plan, (size_t) cand)) continue;   // the cards answer this one already:
+                                                                             // a second copy buys the arena nothing
             i = cand;
             break;
         }

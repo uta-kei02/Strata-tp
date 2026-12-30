@@ -68,9 +68,15 @@ import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger he
 # src/model.cpp's delta), and the tier's re-lay allowed to raise a newcomer out of the model's own file when no
 # page-locked row backs it (src/l2_offload.cu, FNX_L2_DYN_FILE / FNX_L2_DYN_FILE_N).  Host side only -- Gate B
 # again 0 diff lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged, added 0, and the sm_75 device SASS
-# byte for byte what it was (logs/tmp/s8b23_gateB.txt).  The shipping binary is 443db..., and this cycle never
-# copies anything over it.
-STAGE_MD5_WANTED = "4d116f122231319ea4592b0850a4f4b0"   # Gate B of 2026-12-30 (logs/tmp/s8b23_gateB.txt)
+# byte for byte what it was (logs/tmp/s8b23_gateB.txt).  5eeee89e is that with the re-lay's first-tier question asked
+# of the CARDS' SEAT PLAN as well as of the loader's snapshot: under FNX_ZERO_BOOT that snapshot (model.hpp:242) is
+# all -1 for the life of the run, so once the idle refill had seated every card seat it had both "l2: dyn" lines
+# still counted 0 rows the 2080 Ti cards answer, and offered the hottest of them -- rows the first tier already
+# answers -- as 5070 newcomers over a 2,970-seat arena (grow_state_8010/strata-tp.log, logs/tmp/s8b25_step2a_fullwarm_bench.log).
+# src/l2_relay_undo.hpp's held_by_a_first_tier_seat, src/l2_offload.cu's l1_plan. Host side only -- Gate B again 0
+# diff lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged, added 0, and the sm_75 device SASS byte for byte
+# what it was (logs/tmp/s8b26_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
+STAGE_MD5_WANTED = "5eeee89ebaa46d46dc92db01224f4a9b"   # Gate B of 2026-12-30 (logs/tmp/s8b26_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")

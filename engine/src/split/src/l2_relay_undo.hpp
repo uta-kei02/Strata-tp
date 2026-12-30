@@ -133,6 +133,19 @@ inline bool may_hand_over_row(bool parked_now) noexcept { return !parked_now; }
 // fold - no entry, or FNX_PF_DELTA_FOLD unset - every resident row answers exactly as it always did.
 inline bool may_be_victim(bool fold_holds_row) noexcept { return !fold_holds_row; }
 
+// Does a first-tier (L1) seat answer this row for good, so the tier below must not offer it a second copy? Two tables
+// can say so and they answer differently. `seat_says` is the card's own slot table: the loader's host snapshot
+// (model.hpp:242) or the live device one, whichever the caller could read. `plan_says` is the cards' SEAT PLAN -- each
+// pool's capacity spent in the profile's hot order (l2_fill_order.hpp's mark_l1_owned), the set the loader fills.
+//
+// A run with FNX_ZERO_BOOT seats nothing at load, so its snapshot is all -1 for the whole run while its idle refill
+// writes only the live tables (engine.cu:1700-1706); asking the snapshot alone printed "0 held by a first-tier slot
+// for good" on the 8010 grow run of 2026-12-30 over rows the 2080 TIs answered. So the plan counts as well, and only
+// there: with FNX_ZERO_BOOT off this is `seat_says` byte for byte, which is what every classic run has always used.
+inline bool held_by_a_first_tier_seat(bool zero_boot, bool plan_says, bool seat_says) noexcept {
+    return seat_says || (zero_boot && plan_says);
+}
+
 }  // namespace relay
 }  // namespace l2
 }  // namespace fnx
