@@ -23,9 +23,16 @@
 #     * CUDA_LAUNCH_BLOCKING は起動前に拒否し、子の環境からも必ず消す（TP が ncclCommInitAll 付近でハングする実事故）。
 #     * 成長ループは 8010 を止める前に必ず止める（ループがサイクルの最中にサーバを失うと、載った差分を憶えられない）。start は空いたポートにだけ効く - 8010 が埋まっていれば所有者 PID を名指しして rc=64 で拒否する（已在るルートが /health 200 を返し続けるので、放置すると自分の成功でないものを自分の成功に数えて route だけ書き換わる。切り替えは switch、停止は stop）。
 #   成長ループの既定は 10 分連続で無操作（--idle-settle-s 600）で蒸留を始め、1 サイクル 30 分（--max-cycle-s 1800）で
-#   窓境界から自発的にスロットを返す。ZB_SWAP_FLOOR_MIB を環境変数で渡すと、zeroboot-grow の起動環境にだけ
-#   FNX_ZB_SWAP_FLOOR_MIB として立てる（未設定ならエンジンの既定 0 のまま。classic では必ず env -u で消える）。
-#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 ZB_SWAP_FLOOR_MIB が整数で無い
+#   窓境界から自発的にスロットを返す。実測ノブは、環境変数で名前を渡したときだけ zeroboot-grow の起動環境へ立てる
+#   （未設定ならエンジンの既定のまま。classic では必ず env -u で消える）:
+#     ZB_SWAP_FLOOR_MIB -> FNX_ZB_SWAP_FLOOR_MIB     （既定 0。-1 は SWAP 節を止める）
+#     ZB_HYDRATE_ROWS   -> FNX_ZERO_BOOT_HYDRATE_ROWS（既定 64 席 / quiet boundary、sfnx.cpp:1396）
+#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （既定 4,096 MiB を 48 層で按分、zero_boot.hpp:200-208）
+#     L2_DYN_FILE       -> FNX_L2_DYN_FILE           （既定 1。0 にすると Step 2A のファイル昇格だけ止まる）
+#     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （既定 16 行 / 1 回）
+#   起動環境に載った FNX_* は out/run_strata_tp.sh:826 が run.json の "env" へ写すので、計画と実測の両方に残る。
+#   C++ 側は読めない値を黙って既定へ戻す（env_int）ので、整数で無い値はここで rc=66 ではねる。
+#   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が整数で無い
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # .../out/Strata/scripts
@@ -50,7 +57,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-04112f5a212f74a7dae866b0fb50257a}"    # logs/tmp/s8b13_gateB.txt
+GROW_BIN_MD5="${GROW_BIN_MD5:-4d116f122231319ea4592b0850a4f4b0}"    # logs/tmp/s8b23_gateB.txt（Step 2A の host 側 2 本）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 ZERO_BOOT_SWAP_DEFAULT=0                                       # zero_boot.hpp:456-467 の env_int 既定
@@ -73,8 +80,9 @@ CODING_SET="${CODING_SET:-$TOOLS/l8_bench_online_exp.jsonl}"
 EVAL_SET="${EVAL_SET:-$TOOLS/l8_bench_online_heldout.jsonl}"
 
 # classic へ切り替えるとき落とすノブ。1 つでも残ると「その値を知らない本番」が起動しない（run_strata_prod_8010.sh:34-38 の実事故と同じ理屈）。
-GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZB_CUT_PARALLEL FNX_ZB_LOOKAHEAD FNX_ZB_CLUSTER_MIN_ROWS
-            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB
+GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_ZB_CUT_PARALLEL
+            FNX_ZB_LOOKAHEAD FNX_ZB_CLUSTER_MIN_ROWS
+            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB FNX_L3_CAP_MIB FNX_L2_DYN_FILE FNX_L2_DYN_FILE_N
             FNX_PF_DELTA_SWAP FNX_PF_DELTA_FOLD FNX_PF_DELTA_FOLD_SEAT FNX_PF_DELTA_FOLD_DEC
             FNX_PF_DELTA_FOLD_MIB FNX_PF_DELTA_FOLD_SRC
             FNX_TAP_SPEC FNX_TAP_OUT FNX_TAP_MAX_SAMPLES
@@ -251,6 +259,31 @@ grow_fold_src() {
     fi
 }
 
+# 実測ノブは 1 対 1 で名前を写すだけ（運用者名前 -> engine 名前）で、未設定ならエンジンの既定に触れない。
+# 数で無い値は C++ 側が黙って既定へ戻す（zero_boot.hpp:196-208 の env_int と同じ理屈）ので、typo が実測へ
+# 混ざらないようここで fail-closed に拒否する。bit は 0 / 1 のスイッチ専用（2 以上の値も拒否する）。
+bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit>
+    local op="$1" eng="$2" mode="${3:-int}" raw
+    raw="${!op-}"
+    [ -n "$raw" ] || return 1
+    case "$raw" in
+        ''|*[!0-9-]*) die "$op=$raw は整数でありません" 66 ;;
+    esac
+    case "$raw" in
+        -[0-9]*|[0-9]*) : ;;                                  # 0 以上、または符号付き整数（負は撤退の意味）
+        *) die "$op=$raw は整数でありません" 66 ;;
+    esac
+    if [ "$mode" = bit ]; then
+        case "$raw" in
+            0|1) : ;;
+            *) die "$op=$raw は 0 か 1 でありません" 66 ;;
+        esac
+    fi
+    GROW_ENV+=("$eng=$raw")
+    say "grow bench knob: $eng=$raw（$op で設定済み）"
+    return 0
+}
+
 grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実行がズレてはいけない）
     local led why
     led="$(grow_fold_src | cut -f1)"; why="$(grow_fold_src | cut -f2)"
@@ -283,6 +316,12 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     else
         say "grow swap floor: 未設定（C++ 既定 $ZERO_BOOT_SWAP_DEFAULT のまま。0 は 1 KiB のスワップでも発火）"
     fi
+    # Step 2 の実測ノブ。2A が足した「原本からの昇格」と、2B が触る cold pool / idle refill の上限を、
+    # 運用者が名前を渡したときだけ起動環境へ載せる（載ったものは run.json の "env" にも写る）。
+    bench_knob ZB_HYDRATE_ROWS FNX_ZERO_BOOT_HYDRATE_ROWS int || true
+    bench_knob L3_CAP_MIB FNX_L3_CAP_MIB int || true
+    bench_knob L2_DYN_FILE FNX_L2_DYN_FILE bit || true
+    bench_knob L2_DYN_FILE_N FNX_L2_DYN_FILE_N int || true
     # ${L8B2_OUT} 相対参照を解くのはエンジン側（bank128.hpp:1093-1108）。boot の L8B2_OUT とサイクルの --out-dir が
     # 同じ 1 本であることをここで担保する（ループは --out-dir に STATE_DIR/live を渡す）。
     say "grow out-dir  : L8B2_OUT=$STATE_DIR/live（ループの --out-dir と同一）"

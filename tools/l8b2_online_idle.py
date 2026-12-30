@@ -63,8 +63,14 @@ import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger he
 # the tier's own answer: the worker opens at engine.cu:888 while the tier is wired later (engine.cu:1107/1141 ->
 # prefill.cu:1348), so 1230bff3 never allocated the window's tables and answered dec_fired 0 beside a prompt-side
 # fired of 240 (logs/tmp/s8b12_online/run.json).  Gate B again 0 diff lines and 3,542 symbols unchanged
-# (logs/tmp/s8b13_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
-STAGE_MD5_WANTED = "04112f5a212f74a7dae866b0fb50257a"   # Gate B of 2026-12-29 (logs/tmp/s8b13_gateB.txt)
+# (logs/tmp/s8b13_gateB.txt).  4d116f12 is that with the zero boot's two speed fixes: the page drain weighed as
+# the swap growth since the last look rather than as VmSwap's level (src/zero_boot.hpp's parse_swap_gate and
+# src/model.cpp's delta), and the tier's re-lay allowed to raise a newcomer out of the model's own file when no
+# page-locked row backs it (src/l2_offload.cu, FNX_L2_DYN_FILE / FNX_L2_DYN_FILE_N).  Host side only -- Gate B
+# again 0 diff lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged, added 0, and the sm_75 device SASS
+# byte for byte what it was (logs/tmp/s8b23_gateB.txt).  The shipping binary is 443db..., and this cycle never
+# copies anything over it.
+STAGE_MD5_WANTED = "4d116f122231319ea4592b0850a4f4b0"   # Gate B of 2026-12-30 (logs/tmp/s8b23_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")
