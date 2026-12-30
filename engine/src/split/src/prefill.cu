@@ -1657,6 +1657,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // FNX_ZERO_BOOT: read once for the pass, so the table pass below and the fills that follow it cannot disagree
     // about whether a row may be cut out of the model's own file. Off, every branch this turns on stays shut.
     const bool zb_boot = fnx::zero_boot();
+    // Step 8z B-1 (FNX_ZB_PF_DIRECT, on by default): read once for the pass too, because the table pass that hands a
+    // cold row a stage seat and the fill that writes that seat have to agree about whether the cold pool is in the
+    // road at all. On, a promised row is cut out of the model's own mapping straight into its two seats -- one copy,
+    // no pool row, no page-locked chunk mapped for a prompt, no LRU victim taken from the decode. Off, the pool road
+    // below is exactly the one every zero boot has run.
+    const bool zb_direct = zb_boot && fnx::seat::zb_pf_direct();
     // FNX_ZERO_BOOT: the cards' slot mirrors, read just below, are handed to the tier as well, so a row every card is
     // already sitting on in VRAM leaves the streamed set instead of being cut out of the model's file a second time
     // (k_zb1's 99 token pass read 43.57 GiB on the tier while the cards sat on 11,200 of the model's 24,576 rows).
@@ -1808,11 +1814,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ++k;
                         p.staged += gs + ds;
                     } else if (zb_boot && fnx::seat::rows_read(l, NL) && k < fit && cold_pl && cold_fit &&
-                                    (cold_room || cold_pl->state_of(e) == (int) fnx::l3::Pool::READY)) {
+                                    (zb_direct || cold_room || cold_pl->state_of(e) == (int) fnx::l3::Pool::READY)) {
                         // FNX_ZERO_BOOT: neither a slot nor a page-locked original, because the loader made neither.
                         // The row is promised to the stage here and cut out of the model's own mapping when this
                         // layer's stage is filled, a few rows at a time and each one handed straight back (stage_in
-                        // below) -- so a layer of them costs the cold pool one row at a time, not its whole bound.
+                        // below) -- so a layer of them costs the cold pool one row at a time, not its whole bound --
+                        // and with FNX_ZB_PF_DIRECT on it costs it nothing at all, because stage_in then cuts the row
+                        // into the two seats pointed at here. The pool's own room is only asked for on the old road:
+                        // a seat promised on the direct road is answerable from the model's file whether the pool can
+                        // spare a row or not, which is also why the Refused case below gets no new entries.
                         p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
                         p.cold[l].push_back({e, gu_at + (size_t) k * gs, dn_at + (size_t) k * ds});
                         ++k;
@@ -1938,7 +1948,74 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             // is what keeps a 400-row layer from spending the cold pool's whole bound (FNX_L3_CAP_MIB) on one layer.
             // p.cs carries nothing but stage copies, so a sync on it waits for this batch and for no compute; the wait
             // above is what makes the stage row safe to overwrite. Off, there is no cold row and none of this runs.
-            if (!p.cold[l].empty()) {
+            // Step 8z B-1 (FNX_ZB_PF_DIRECT, on): the same promised rows and the same seats, one copy fewer. Each row
+            // is cut straight out of the model's own mapping into the two seats the table pass pointed at -- the shape
+            // the overflow rows below have always had -- so no pool row is claimed: no page-locked chunk gets mapped
+            // for a prompt pass, and no LRU victim is taken from a row the decode is living on. The 8010 grow run of
+            // 2026-12-30 is what asked for this: file -> pool -> stage put every streamed byte in RAM twice, and the
+            // pool it inflated grew `shared` from 9.1 to 25 GiB as FNX_L3_CAP_MIB went 4096 -> 12288 while the model's
+            // own page cache was being pushed out of the same 61 GiB (logs/tmp/s8z_prefill_and_tier_fill_audit.md).
+            //
+            // A row the pool already holds READY is still read once rather than twice: peek() pins it without claiming
+            // it, building it or making it a victim (src/l3_pool.hpp), the two halves come out of it here, and
+            // release() keeps its default keep=true -- handing a prompt's reference back can never be the reason a
+            // hot decode row goes away. The wait before the first byte is written is the overflow road's own wait
+            // below: a host wait on the event the card recorded when it finished with this stage parity two layers
+            // back, which is what the stream wait at the top of this fill means for the copies. Nothing is enqueued
+            // on p.cs from here, so there is no batch to sync; the seats the copies above wrote and the seats written
+            // here are different rows of one table pass, and ev_ready -- recorded on p.cs after both, at the bottom of
+            // this fill -- orders the whole layer for the card that reads it. FNX_ZB_CUT_PARALLEL spreads the cuts
+            // over the threads the prewarm already used; off, one thread walks them, and either way the number of rows
+            // that came back whole is what gets reported.
+            if (zb_direct && !p.cold[l].empty()) {
+                const ColdPool& cp = *w.cold_pool[(size_t) l];
+                const fnx::expert_fill::RowGeo& geo = cp.geo;
+                const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
+                fnx::l3::Pool* pl = cp.pool ? cp.pool.get() : nullptr;
+                const long long row_bytes = (long long) (geo.gs + geo.ds);
+                // The pages first, exactly as the pool road warms them: same rows, same order, same rule
+                // (zb_warm_experts), so the only thing this road changes is where the bytes land afterwards.
+                const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                std::vector<long long> exps;
+                exps.reserve(p.cold[l].size());
+                for (const Pf::Cold& cr : p.cold[l]) exps.push_back((long long) cr.e);
+                zb_warm_experts(geo, exps);
+                fnx::load_add("prefill: cold rows prewarmed from the file", fnx::load_ms() - t_pre,
+                              (long long) p.cold[l].size() * row_bytes);
+                if (p.ev_done[l & 1] && cudaEventSynchronize(p.ev_done[l & 1]) != cudaSuccess)
+                    (void) cudaGetLastError();   // an unrecorded event (the first layer of a pass) answers at once
+                const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                std::vector<unsigned char> miss(p.cold[l].size(), 0);
+                auto cut = [&](int a, int b) {
+                    for (int x = a; x < b; ++x) {
+                        const Pf::Cold& cr = p.cold[l][(size_t) x];
+                        const char* row = nullptr;
+                        if (pl && pl->peek(cr.e, &row) == (int) fnx::l3::OK && row) {
+                            std::memcpy(cr.gu, row, gs);
+                            std::memcpy(cr.dn, row + geo.gs, ds);
+                            pl->release(cr.e);   // keep=true: this pass never hands the decode's seat back
+                        } else if (!fnx::expert_fill::fill_row_split(geo, (long long) cr.e, cr.gu, cr.dn))
+                            miss[(size_t) x] = 1;
+                    }
+                };
+                if (fnx::seat::zb_cut_parallel())
+                    fnx::seat::fan_out((int) p.cold[l].size(), fnx::seat::cut_threads(), cut);
+                else
+                    cut(0, (int) p.cold[l].size());
+                int gone = 0;
+                for (unsigned char b : miss) gone += (int) b;
+                fnx::load_add("prefill: cold rows cut straight into the stage", fnx::load_ms() - t_st,
+                              (long long) p.cold[l].size() * row_bytes);
+                if (gone) {   // loud, per zero_boot.hpp: a stage row nobody wrote is a wrong answer, not a missing one
+                    static int direct_gone_said = 0;
+                    if (direct_gone_said < 3) {
+                        ++direct_gone_said;
+                        std::fprintf(stderr, "fnx: zero boot: layer %d: %d promised stage rows the model's own file"
+                                             " could not answer; this pass read what the stage already held\n", l, gone);
+                    }
+                }
+            }
+            if (!zb_direct && !p.cold[l].empty()) {
                 fnx::l3::Pool* pl = nullptr;
                 size_t gs = 0, ds = 0, gu_row = 0, cap_rows = 0;
                 if ((size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l] && w.cold_pool[(size_t) l]->pool) {

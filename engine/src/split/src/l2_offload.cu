@@ -10,6 +10,7 @@
 #include "l2_fold.hpp"
 #include "l4_bank.hpp"   // FNX_L4_BANK_FILL: an arena row the ledger says a cut bank holds comes out of one pread, not out of the mother ship
 #include "l2_fill_order.hpp"
+#include "l3_pool.hpp"   // Step 8z B-1: one line a look says what the page-locked cold pools are still holding
 #include "l2_naturalize.hpp"
 #include "l2_pf.hpp"
 #include "l2_q2_core.hpp"
@@ -3710,6 +3711,42 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
         }
         std::fprintf(stderr, "fnx: l2: dyn: dry-run: first picks: %s\n", line.c_str());
     }
+
+    // Step 8z B-1's own line, and the one number that decides whether B-1 did what it claims: what the page-locked
+    // cold pools hold, once a look. Now that the prompt pass cuts its cold rows straight into its own stage
+    // (src/prefill.cu's FNX_ZB_PF_DIRECT road), the only asks left are the decode's -- so `built` and `mapped` should
+    // sit at what the decode needs and stay there, `dropped` should stop moving, and the model's bytes should stay
+    // where the operating system put them: ONE copy, in the page cache it can hand back under pressure, not twice
+    // with a page-locked duplicate in between (logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2). Said under
+    // FNX_ZERO_BOOT only, beside the two lines a dyn run already prints, so a classic run prints nothing new.
+    if (zb) {
+        fnx::l3::Stats agg = {};
+        size_t pools = 0;
+        for (int t = 0; t < NCARD; ++t) {
+            const std::vector<std::unique_ptr<ColdPool>>& cps = m.cards[(size_t) t].cold_pool;
+            for (int l = 0; l < NL; ++l) {
+                if ((size_t) l >= cps.size() || !cps[(size_t) l] || !cps[(size_t) l]->pool) continue;
+                const fnx::l3::Stats s = cps[(size_t) l]->pool->stats();
+                ++pools;
+                agg.built += s.built;
+                agg.dropped += s.dropped;
+                agg.refused += s.refused;
+                agg.ready_rows += s.ready_rows;
+                agg.building_rows += s.building_rows;
+                agg.pinned_rows += s.pinned_rows;
+                agg.mapped_bytes += s.mapped_bytes;
+                agg.cap_bytes += s.cap_bytes;
+            }
+        }
+        if (pools)
+            std::fprintf(stderr,
+                         "fnx: l3: pool: %zu pools hold %llu of %llu MiB page-locked, %d ready / %d building / %d "
+                         "pinned rows; %llu built, %llu dropped, %llu refused since boot; the prompt pass cuts %s\n",
+                         pools, (unsigned long long) (agg.mapped_bytes >> 20), (unsigned long long) (agg.cap_bytes >> 20),
+                         agg.ready_rows, agg.building_rows, agg.pinned_rows, agg.built, agg.dropped, agg.refused,
+                         fnx::seat::zb_pf_direct() ? "straight into its stage (FNX_ZB_PF_DIRECT)"
+                                                   : "up through the pool (FNX_ZB_PF_DIRECT=0)");
+    }
 }
 
 // M3-2's first real step (docs/m3_plan.md sec.9.10 / 9.11), behind FNX_L2_DYN=2 and called at the same pass boundary
@@ -3774,8 +3811,29 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         since += heat[i];
         if (c.at[i] >= 0) covered += heat[i];
     }
-    const unsigned long long floor_pick = dyn_min_picks() > 0 ? (unsigned long long) dyn_min_picks() : 0;
+    // The floor, and Step 8z B-4's warm-up window in front of it. FNX_L2_DYN_MIN_PICKS (16,384) is there to stop a
+    // five-token question from re-laying the tier over noise, and under FNX_ZERO_BOOT it also stops the FIRST re-lay
+    // of a cold arena: the 8010 grow run of 2026-12-30 held 9.6% cover through its first long prompt because no look
+    // was worth trading until the picks had climbed past the floor, and by then the prompt was done. A cold arena is
+    // the one case where trading early pays -- the ranking that comes back is the workload's own -- so the first
+    // FNX_L2_DYN_WARMUP_LOOKS looks (default 4) clear a quarter of the floor instead. The count is of looks that got
+    // past the floor, warm or not, so the window is bounded by construction and a run that keeps trading lands on the
+    // named floor after four of them whatever else happens. Off, or with FNX_ZERO_BOOT off, this is the floor it was.
+    static unsigned long long warm_looks = 0;
+    const unsigned long long named_floor = dyn_min_picks() > 0 ? (unsigned long long) dyn_min_picks() : 0;
+    const bool zb_warm = fnx::zero_boot() && dyn_warmup() != 0;
+    const unsigned long long floor_pick = zb_warm ? dyn_warmup_floor(named_floor, warm_looks) : named_floor;
     if (!since || since < floor_pick) return;   // a five-token ask is not worth re-laying over
+    if (zb_warm) {
+        static bool said_warm = false;
+        if (!said_warm && floor_pick != named_floor) {
+            said_warm = true;
+            std::fprintf(stderr, "fnx: l2: dyn: warm-up: the arena has never been re-laid, so the first %lld looks "
+                                 "trade from %llu picks instead of %llu (FNX_L2_DYN_WARMUP=0 for the named floor)\n",
+                         dyn_warmup_looks(), floor_pick, named_floor);
+        }
+        ++warm_looks;
+    }
 
     // ---- the cards' live slot table, read this boundary: the decode cache (moe.cuh) moves slots between experts
     //      while the engine runs, so the snapshot taken at load cannot say who holds one now (sec.9.9)
@@ -4573,9 +4631,17 @@ int idle_fill(Model& m, int max_rows) {
     static bool said_armed = false;
     if (!said_armed) {
         said_armed = true;
-        std::fprintf(stderr, "fnx: l2: card %d idle refill armed: rows laid down from offset 0 upwards, %s\n", c.dev,
+        // The seat order and the candidate order are two different things, and the old line named only the first --
+        // which is what let a desk read "from offset 0 upwards" as "the rows arrive in file order". They do not: the
+        // SEATS are taken from the arena's offset 0 upwards (the banks a demote is slowest to hand back), while the
+        // ROWS put into them are walked in the order the next two lines say. Step 8z B-4 makes that second order a
+        // knob (FNX_L2_INIT_HOT), so the line has to name it or the log stops describing the run.
+        std::fprintf(stderr, "fnx: l2: card %d idle refill armed: rows laid down from offset 0 upwards, %s; "
+                             "candidates walked %s\n",
+                     c.dev,
                      banks::want_mib() > 0 ? "one bank at a time, so the hot experts sit in the banks a demote is slowest to take back"
-                                           : "the whole arena as one bank (FNX_L2_BANK_MIB off)");
+                                           : "the whole arena as one bank (FNX_L2_BANK_MIB off)",
+                     l2_init_hot() != 0 ? "hottest first (FNX_L2_INIT_HOT)" : "in plain seat order (FNX_L2_INIT_HOT=0)");
     }
 
     // The quiet gate, in the order the two trading policies already use: the mutex drains a trade in flight, the lease
@@ -4635,7 +4701,17 @@ int idle_fill(Model& m, int max_rows) {
     // right for both -- one has no plan to trust, the other nothing above it that would answer the row.
     static size_t scan = 0;
     const L1Plan& plan = l1_plan(m, c.dev);
-    const std::vector<int>& order = plan.order;
+    // FNX_L2_INIT_HOT=0 (Step 8z B-4): the same rows in plain seat order. plan.order IS the identity walk with the
+    // residency heat laid over it (l1_plan above builds it that way), so sorting a copy back is the same walk with
+    // the heat taken off and nothing else changed. The first-tier exclusion below stays in force in BOTH modes: it
+    // names which tier answers a row, and 4506786ee is the record of what the arena pays when it is not consulted.
+    static const bool init_hot = l2_init_hot() != 0;
+    static std::vector<int> seat_order;
+    if (!init_hot && seat_order.size() != plan.order.size()) {
+        seat_order = plan.order;
+        std::sort(seat_order.begin(), seat_order.end());
+    }
+    const std::vector<int>& order = init_hot ? plan.order : seat_order;
     const bool owns_any = plan.usable && plan.owned != 0;
     static bool said_split = false;
     if (!said_split) {

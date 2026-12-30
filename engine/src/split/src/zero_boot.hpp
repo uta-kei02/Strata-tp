@@ -580,6 +580,30 @@ inline bool zb_bank_cool() {
     return on;
 }
 
+// Step 8z B-1 (FNX_ZB_PF_DIRECT, ON by default): may the PROMPT pass cut a cold expert row straight out of the
+// model's own mapping into the two seats of its stage, instead of up through the page-locked cold pool and one copy
+// across it? The 8010 grow run of 2026-12-30 answers that: a 400-row layer went file -> pool -> stage, so every
+// streamed byte sat twice in RAM -- once in the pool's page-locked chunks (which `shared` grew with, 9.1 -> 17 ->
+// 25 GiB as FNX_L3_CAP_MIB went 4096 -> 8192 -> 12288) and once in the stage -- and the pool it inflated is exactly
+// what the decode's hot rows live in. With the pool out of the prompt road, one byte has one copy: the OS page cache
+// holds the model, the stage holds this pass, and the pool keeps only what the decode asks for
+// (logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2 and sec.6 B-1).
+//
+// Read once for the life of the process, like the other zero-boot switches: 0 hands the prompt pass back the cold
+// pool road it has always had -- ensure(), the copy across, release(keep=false) -- with nothing else about the run
+// changed, and an unparseable value keeps ON the way every other FNX_* knob does. Off with FNX_ZERO_BOOT unset,
+// because the only caller is inside its own zb_boot branch.
+inline bool zb_pf_direct() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_ZB_PF_DIRECT", 1) != 0;
+        } catch (const std::exception&) {
+            return true;
+        }
+    }();
+    return v;
+}
+
 // FNX_ZB_CLUSTER_MIN_ROWS: how many consecutive experts a run has to hold before it is worth naming as ONE span
 // rather than one span per row. read_spans() already answers a range of experts (src/expert_fill.hpp:250-271) and
 // coalesce_spans() already folds adjacent spans into whole runs (:305-330), so a wide run costs the drive one big

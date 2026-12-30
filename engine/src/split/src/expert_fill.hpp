@@ -228,6 +228,39 @@ inline bool fill_row(const RowGeo& fg, long long e, char* dst) {
     return true;
 }
 
+// Step 8z B-1 (FNX_ZB_PF_DIRECT): the same row, in the two pieces a PROMPT stage keeps its seats in -- the gate|up
+// half into gu_dst (gs bytes) and the down slice into dn_dst (ds bytes). A stage row has no single address:
+// FNX_PF_STAGE_MIB sizes one page-locked buffer as cap rows of gu and then cap rows of down
+// (src/prefill.cu:1778-1780), which is why a cold row has always been cut whole into the cold pool and copied across
+// afterwards. Cutting it straight into the two seats instead is what removes that second copy -- and the second
+// page-locked copy of the same bytes, which on the 2026-12-30 8010 grow run was 25 GiB of `shared` RAM standing
+// between the model's own page cache and the drive (logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2/6).
+//
+// The ranges checked here are the ranges fill_row() checks, piece for piece, and the bytes are its bytes: same
+// expert, same slice, same order. Refusing a bank geometry is part of the deal rather than an oversight -- a bank
+// answers one whole row into one buffer out of one pread and has no mapping to slice here, so a run behind a cut bank
+// keeps the pool road it has always had instead of a second copy of these strides. A refusal leaves both buffers
+// untouched, exactly like fill_row() leaving dst untouched.
+inline bool fill_row_split(const RowGeo& fg, long long e, char* gu_dst, char* dn_dst) {
+    if (fg.bank) return false;   // a bank answers whole rows into one buffer: this road is the mapping's
+    if (!fg.ok || !gu_dst || !dn_dst || !fg.half || !fg.rb_dn || !fg.n_out || e < 0 || e >= fg.nexp) return false;
+    if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return false;
+    const std::size_t off_gu = (std::size_t) e * fg.src_mat_gu + fg.row_off;
+    const uint8_t* g_src = fg.g + off_gu;
+    const uint8_t* u_src = fg.u + off_gu;
+    // the deepest byte of the gather is its last output row; the block slice never runs past a row
+    const uint8_t* d_last = fg.d + (std::size_t) e * fg.src_mat_dn + (std::size_t) (fg.n_out - 1) * fg.src_row_dn +
+                            fg.blk_off + fg.rb_dn;
+    if (g_src + fg.half > fg.g_end || u_src + fg.half > fg.u_end || d_last > fg.d_end) return false;
+
+    std::memcpy(gu_dst, g_src, fg.half);
+    std::memcpy(gu_dst + fg.half, u_src, fg.half);
+    for (long long r = 0; r < fg.n_out; ++r)
+        std::memcpy(dn_dst + (std::size_t) r * fg.rb_dn,
+                    fg.d + (std::size_t) e * fg.src_mat_dn + (std::size_t) r * fg.src_row_dn + fg.blk_off, fg.rb_dn);
+    return true;
+}
+
 // The bytes a run of consecutive experts reads out of the file, said as ranges instead of as copies: the same bytes
 // fill_row() touches, for experts [e0, e1). A caller that has just streamed a layer's rows through fill_row() knows
 // which pages of the model's own mapping it touched, and can hand exactly those back to the operating system

@@ -132,6 +132,64 @@ inline long long dyn_file_swap_n() {
     }
 }
 
+// Step 8z B-4 (FNX_L2_DYN_WARMUP, on by default): the first looks at a COLD arena, where every ranking is still the
+// loader's and not the run's. FNX_L2_DYN_MIN_PICKS (16,384) exists to stop a five-token question from re-laying the
+// tier over noise -- and it does, so well that a cold arena never gets re-laid at all: the 8010 grow run of
+// 2026-12-30 sat at a 9.6% cover through its first long prompt because the first look worth trading only came once
+// the picks had already climbed past 16,384, by which point the prompt itself was over. A cold tier is the one case
+// where an early trade is worth paying for, because the ranking that comes back is the workload's, not a guess.
+//
+// So the first FNX_L2_DYN_WARMUP_LOOKS looks (default 4) clear a quarter of the named floor instead, which at the
+// default is 4,096 picks -- the order of magnitude of one short conversation, and still far above a single
+// five-token ask. Once the window is walked the named floor is the floor again, and off (0) this function is the
+// floor it always was, exactly. Only the zero-boot re-lay asks for it (src/l2_offload.cu), because a classic arena
+// was filled from the same heat ranking at startup and has no cold start to warm out of. A value that is not a
+// number is on, the rule every other measuring knob here follows for a typo.
+inline long long dyn_warmup() {
+    try {
+        return env_int("FNX_L2_DYN_WARMUP", 1);
+    } catch (const std::exception&) {
+        return 1;
+    }
+}
+
+// how many looks the warm window covers. 0 or less means the window is shut whatever the switch says.
+inline long long dyn_warmup_looks() {
+    try {
+        return env_int("FNX_L2_DYN_WARMUP_LOOKS", 4);
+    } catch (const std::exception&) {
+        return 4;
+    }
+}
+
+// The floor one look has to clear, with the window open or shut. Pure -- no environment, no state -- so the desk can
+// drive the whole curve: a named floor of 0 means "no floor at all" and stays 0 in both modes, the first `looks`
+// clear a quarter of it (never less than one pick), and from then on the answer is the named floor.
+inline unsigned long long dyn_warmup_floor(unsigned long long named_floor, unsigned long long looks) {
+    if (named_floor == 0) return 0;
+    if (dyn_warmup() == 0) return named_floor;
+    const long long n = dyn_warmup_looks();
+    if (n <= 0 || looks >= (unsigned long long) n) return named_floor;
+    const unsigned long long low = named_floor / 4ull;
+    return low ? low : 1ull;
+}
+
+// Step 8z B-4 (FNX_L2_INIT_HOT, on by default): the order the idle refill walks the profile in while it lays the
+// arena out under a zero boot. On, it walks the residency ranking hottest first (l1_plan()'s own order, which is the
+// order expert-routes.bin was read in), so the first seats the arena takes are the rows the run is most likely to
+// route. Off, it walks them in plain seat order -- l*NEXP+e, the order a fill that trusts no ranking would take --
+// and keeps the first-tier exclusion, because that one is a fact about who answers the row (a row the cards' VRAM
+// seats already answer buys the arena nothing) and not a ranking: 4506786ee is the record of what happens without it.
+// The seats themselves are still taken from the arena's own offset 0 upwards in both modes, which is where the banks
+// a demote is slowest to hand back live. A value that is not a number is on.
+inline long long l2_init_hot() {
+    try {
+        return env_int("FNX_L2_INIT_HOT", 1);
+    } catch (const std::exception&) {
+        return 1;
+    }
+}
+
 // M3-3 (docs/m3_plan.md sec.9.12), behind FNX_L2_2Q: the arena stops being re-laid only at pass boundaries and
 // trades between decode rounds instead. A round's picks feed a two-queue ranking (l2_q2_core.hpp), the trades it
 // chooses are staged on a spare stream while the next round runs, and only at a window boundary - where both cards,

@@ -75,8 +75,8 @@ import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger he
 # answers -- as 5070 newcomers over a 2,970-seat arena (grow_state_8010/strata-tp.log, logs/tmp/s8b25_step2a_fullwarm_bench.log).
 # src/l2_relay_undo.hpp's held_by_a_first_tier_seat, src/l2_offload.cu's l1_plan. Host side only -- Gate B again 0
 # diff lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged, added 0, and the sm_75 device SASS byte for byte
-# what it was (logs/tmp/s8b26_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
-STAGE_MD5_WANTED = "5eeee89ebaa46d46dc92db01224f4a9b"   # Gate B of 2026-12-30 (logs/tmp/s8b26_gateB.txt)
+# what it was (logs/tmp/s8z_b1b4_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
+STAGE_MD5_WANTED = "0e9e843f7594df7e558a803bb0625941"   # Gate B of Step 8z B-1 / B-4 (logs/tmp/s8z_b1b4_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")

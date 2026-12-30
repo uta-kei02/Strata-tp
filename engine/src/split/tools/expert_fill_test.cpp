@@ -546,6 +546,120 @@ void spans_coalesce() {
     }
 }
 
+// ---------------------------------------------------------------- 7. one row, two seats (FNX_ZB_PF_DIRECT)
+// FNX_ZB_PF_DIRECT (Step 8z B-1) cuts a cold prompt row out of the model's mapping into the TWO seats a stage keeps
+// it in -- gate|up in the gu row, down in the dn row -- instead of whole into the cold pool and a copy across
+// afterwards. Two things have to be provable without a card, and both are byte facts:
+//
+//   1. the bytes. fill_row_split() must write, in each of its two buffers, exactly the bytes fill_row() writes at
+//      the same offsets of one buffer; and the bytes fill_row() writes are already pinned here against the loader's
+//      own two slicers, so this section closes the circle between the stage and the slab;
+//   2. the refusals. A row the mappings cannot answer refuses BOTH ways and leaves BOTH buffers as they were,
+//      because a stage seat that keeps what it held is a stale expert, not a short one; and a geometry whose rows
+//      come out of a cut BANK refuses the split on purpose -- a bank answers one whole row out of one pread and has
+//      no mapping to slice here, so a run behind a bank stays on the pool road rather than on a second copy of these
+//      strides.
+void split_is_the_two_seats() {
+    const Mats m = make_mats(11);
+    const RowGeo rg = make_geo(m, m.g.size(), m.u.size(), m.d.size());
+    std::vector<char> whole(kGs + kDs, 0), gu(kGs, 0), dn(kDs, 0);
+    for (int e = 0; e < kNexp; ++e) {
+        const char keep = (char) ((e * 37) & 0xFF);   // what a seat held before this pass wrote it
+        std::fill(whole.begin(), whole.end(), keep);
+        std::fill(gu.begin(), gu.end(), keep);
+        std::fill(dn.begin(), dn.end(), keep);
+        const bool one = fill_row(rg, e, whole.data());
+        const bool two = fnx::expert_fill::fill_row_split(rg, e, gu.data(), dn.data());
+        check(one && two, "expert " + std::to_string(e) + ": both roads answer a row the mappings hold");
+        check(std::memcmp(whole.data(), gu.data(), kGs) == 0,
+              "expert " + std::to_string(e) + ": the gate|up half of the split row is the whole row's first gs bytes");
+        check(std::memcmp(whole.data() + kGs, dn.data(), kDs) == 0,
+              "expert " + std::to_string(e) + ": the down slice of the split row is the whole row's last ds bytes");
+    }
+
+    // the split also answers each of the other slices' rows the way that slice's slicer packed them, so the seat
+    // arithmetic of a stage that is narrower than the loader's slab cannot drift from the slab itself
+    for (int r0 = 0; r0 + 32 <= kFF; r0 += 32) {
+        const int r1 = r0 + 32;
+        GeoIn gi = make_in(m, r0, r1);
+        RowGeo sl;
+        const char* why_txt = nullptr;
+        if (!row_geometry(gi, sl, &why_txt)) {
+            check(false, "slice [" + std::to_string(r0) + "," + std::to_string(r1) + ") gives a geometry at all");
+            continue;
+        }
+        const size_t half = sl.half, gs = sl.gs, ds = sl.ds;
+        std::vector<char> oldrow(gs + ds, 0), gu2(gs, 0), dn2(ds, 0);
+        for (int e = 0; e < kNexp; ++e) {
+            old_slab_row_at(m, e, oldrow.data(), r0, r1);
+            check(fnx::expert_fill::fill_row_split(sl, e, gu2.data(), dn2.data()),
+                  "slice [" + std::to_string(r0) + "," + std::to_string(r1) + "): the split answers expert " +
+                      std::to_string(e));
+            check(std::memcmp(oldrow.data(), gu2.data(), half * 2) == 0 && std::memcmp(oldrow.data() + gs, dn2.data(), ds) == 0,
+                  "slice [" + std::to_string(r0) + "," + std::to_string(r1) + "): and it is the row expert_rows2 / "
+                  "expert_cols would have packed, byte for byte");
+        }
+    }
+
+    // a down mapping one byte short of the last expert's gather: refused both ways, and neither seat touched
+    const RowGeo short_dn = make_geo(m, m.g.size(), m.u.size(), kDnLast - 1);
+    std::fill(whole.begin(), whole.end(), (char) 0x5C);
+    std::fill(gu.begin(), gu.end(), (char) 0x5C);
+    std::fill(dn.begin(), dn.end(), (char) 0x5C);
+    check(!fill_row(short_dn, kNexp - 1, whole.data()), "a gather that runs past the mapping is refused whole");
+    check(!fnx::expert_fill::fill_row_split(short_dn, kNexp - 1, gu.data(), dn.data()),
+          "and refused the same way split, so no road starts a row the other one stops");
+    bool untouched = true;
+    for (char b : gu)
+        if (b != (char) 0x5C) untouched = false;
+    for (char b : dn)
+        if (b != (char) 0x5C) untouched = false;
+    check(untouched, "and both seats keep the bytes they held, so a refusal is a stale expert and not a half-written one");
+
+    // an expert outside the tensors: refused both ways
+    check(!fill_row(rg, kNexp, whole.data()), "an expert the tensors do not have is refused whole");
+    check(!fnx::expert_fill::fill_row_split(rg, kNexp, gu.data(), dn.data()), "and refused split");
+    check(!fnx::expert_fill::fill_row_split(rg, -1, gu.data(), dn.data()), "and the negative one with it");
+    check(!fnx::expert_fill::fill_row_split(rg, 0, nullptr, dn.data()), "no gu seat, no answer");
+    check(!fnx::expert_fill::fill_row_split(rg, 0, gu.data(), nullptr), "no dn seat, no answer");
+
+    // a bank geometry: fill_row() answers out of the bank, the split refuses it and leaves the seats alone
+    std::vector<char> bank_row(kGs + kDs, 0);
+    for (size_t i = 0; i < bank_row.size(); ++i) bank_row[i] = pat(i, 31);
+    fnx::expert_fill::Bank bk;
+    bk.handle = &bank_row;
+    bk.look = [](const void* handle, long long row_id, fnx::expert_fill::BankRow& out) {
+        if (row_id < 0 || row_id >= kNexp) return false;
+        out.row_id = row_id;
+        out.bytes = ((const std::vector<char>*) handle)->size();
+        out.dtype = nullptr;
+        out.quant = nullptr;
+        out.crc64 = 0;
+        return true;
+    };
+    bk.pread_row = [](const void* handle, long long, char* dst, const fnx::expert_fill::BankRow& row) {
+        const std::vector<char>* v = (const std::vector<char>*) handle;
+        if (row.bytes != v->size()) return false;
+        std::memcpy(dst, v->data(), row.bytes);
+        return true;
+    };
+    RowGeo bg = rg;
+    bg.bank = &bk;
+    std::fill(whole.begin(), whole.end(), (char) 0x11);
+    std::fill(gu.begin(), gu.end(), (char) 0x11);
+    std::fill(dn.begin(), dn.end(), (char) 0x11);
+    check(fill_row(bg, 1, whole.data()), "a bank row answers the whole-row road, as it always has");
+    check(std::memcmp(whole.data(), bank_row.data(), kGs + kDs) == 0, "and the bytes are the bank's own row");
+    check(!fnx::expert_fill::fill_row_split(bg, 1, gu.data(), dn.data()),
+          "the split road refuses a bank on purpose: one pread has no mapping to slice here");
+    bool bank_seats_alone = true;
+    for (char b : gu)
+        if (b != (char) 0x11) bank_seats_alone = false;
+    for (char b : dn)
+        if (b != (char) 0x11) bank_seats_alone = false;
+    check(bank_seats_alone, "and the refusal leaves both seats exactly as it found them");
+}
+
 }  // namespace
 
 int main() {
@@ -555,6 +669,7 @@ int main() {
     one_owner_per_row();
     null_set_unchanged();
     spans_coalesce();
+    split_is_the_two_seats();
 
     if (fails == 0)
         std::printf("ok (0 failures)\n");

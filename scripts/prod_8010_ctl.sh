@@ -27,9 +27,19 @@
 #   （未設定ならエンジンの既定のまま。classic では必ず env -u で消える）:
 #     ZB_SWAP_FLOOR_MIB -> FNX_ZB_SWAP_FLOOR_MIB     （grow でも未設定。-1 は SWAP 節を止め、数値は絶対レベル判定へ戻る）
 #     ZB_HYDRATE_ROWS   -> FNX_ZERO_BOOT_HYDRATE_ROWS（grow 既定 1024 席 / quiet boundary。エンジン既定は 64、sfnx.cpp:1396）
-#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 8192 MiB。エンジン既定は 4,096 を 48 層で按分、zero_boot.hpp:200-208）
+#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 4096 MiB / 1 カード。Step 8z B-1 で cold pool は Decode 専用になったため、
+#                                                       長文実測で shared 25 GiB を食った 8192 へ戻す理由が無い（根拠は grow_env の注））
 #     L2_DYN_FILE       -> FNX_L2_DYN_FILE           （grow でも未設定 = エンジン既定 1。0 にすると Step 2A のファイル昇格だけ止まる）
 #     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （grow 既定 64 行 / 1 回。エンジン既定は 16 行）
+#   Step 8z B-1 / B-4 で増えたノブと同じ流儀で、内訳測定用も名前を渡したときだけ載せる（未設定 = エンジン既定不変）:
+#     ZB_PF_DIRECT      -> FNX_ZB_PF_DIRECT          （grow でも未設定 = エンジン既定 1。0 で Prefill を従来の cold pool 経由へ即戻し）
+#     L2_INIT_HOT       -> FNX_L2_INIT_HOT           （grow でも未設定 = エンジン既定 1。0 で idle refill を plain seat 順へ戻す）
+#     L2_DYN_WARMUP     -> FNX_L2_DYN_WARMUP         （grow でも未設定 = エンジン既定 1。0 で初回ウォーム窓を閉じて MIN_PICKS のまま）
+#     PF_ROWS           -> FNX_PF_ROWS               （grow でも未設定。エンジン既定は 1,024 行 / 2 chunk、engine.cu:321-322 が自動選定を上書き中。
+#                                                       16 の倍数で 16..8192 で無い値は engine が起動時に throw する）
+#     L3_CHUNK_MIB      -> FNX_L3_CHUNK_MIB          （grow でも未設定 = エンジン既定 64 MiB / chunk。l3_pool.hpp:234 の床ジャスト判定を左右する）
+#     PF_TIMING         -> FNX_PF_TIMING             （1 で pass 末に Prefill 内訳。grow 既定 off）
+#     LOAD_TRACE        -> FNX_LOAD_TRACE            （1 で起動・cold 行切断の計測。grow 既定 off）
 #   起動環境に載った FNX_* は out/run_strata_tp.sh:826 が run.json の "env" へ写すので、計画と実測の両方に残る。
 #   C++ 側は読めない値を黙って既定へ戻す（env_int）ので、整数で無い値はここで rc=66 ではねる。
 #   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が整数で無い
@@ -57,7 +67,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-5eeee89ebaa46d46dc92db01224f4a9b}"    # logs/tmp/s8b26_gateB.txt（Step 2A-1 / 2A-2 / 2C の host 側だけ）
+GROW_BIN_MD5="${GROW_BIN_MD5:-0e9e843f7594df7e558a803bb0625941}"    # logs/tmp/s8z_b1b4_gateB.txt（Step 8z B-1 / B-4 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -86,13 +96,15 @@ EVAL_SET="${EVAL_SET:-$TOOLS/l8_bench_online_heldout.jsonl}"
 # classic へ切り替えるとき落とすノブ。1 つでも残ると「その値を知らない本番」が起動しない（run_strata_prod_8010.sh:34-38 の実事故と同じ理屈）。
 GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_ZB_CUT_PARALLEL
             FNX_ZB_LOOKAHEAD FNX_ZB_CLUSTER_MIN_ROWS
-            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB FNX_L3_CAP_MIB FNX_L2_DYN_FILE FNX_L2_DYN_FILE_N
+            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB FNX_L3_CAP_MIB FNX_ZB_PF_DIRECT
+            FNX_L2_DYN_FILE FNX_L2_DYN_FILE_N FNX_L2_INIT_HOT FNX_L2_DYN_WARMUP FNX_L2_DYN_WARMUP_LOOKS
             FNX_PF_DELTA_SWAP FNX_PF_DELTA_FOLD FNX_PF_DELTA_FOLD_SEAT FNX_PF_DELTA_FOLD_DEC
             FNX_PF_DELTA_FOLD_MIB FNX_PF_DELTA_FOLD_SRC
             FNX_TAP_SPEC FNX_TAP_OUT FNX_TAP_MAX_SAMPLES
             FNX_L4_CATALOG FNX_L4_CATALOG_RELOAD FNX_L4_CATALOG_RELOAD_ALLOW_LIST
             L8B2_OUT ZB128_L8_OUT ZB128_HDD ZB128_BANK_SPLIT ZB128_L7_ADOPT
-            FNX_PF_TIMING STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
+            FNX_PF_TIMING FNX_PF_ROWS FNX_LOAD_TRACE FNX_L3_CHUNK_MIB
+            STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
 DRY=0
 SAY_PREFIX="[ctl8010]"
@@ -327,12 +339,33 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # 同じ名前を渡せばそれが優先し、明示的に空にすればエンジン既定へ戻る（bench_knob は空を「未設定」として 1 を返す）。
     # classic へ switch すると GROW_KNOBS（83-85 行目）がこれらを必ず env -u で消す。
     if [ -z "${ZB_HYDRATE_ROWS+x}" ]; then ZB_HYDRATE_ROWS=1024; defaulted+=(ZB_HYDRATE_ROWS=1024); fi   # エンジン既定 64 席 -> 1,024 席 / quiet boundary
-    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=8192; defaulted+=(L3_CAP_MIB=8192); fi   # エンジン既定 4,096 MiB -> 8,192 MiB の cold pool
+    # FNX_L3_CAP_MIB: grow 既定を 4,096 MiB / 1 カードに戻した（s8b25 で 8,192 に上げたときの実測が理由そのもの）。
+    #   * Step 8z B-1（engine/src/split/src/prefill.cu の FNX_ZB_PF_DIRECT）で Prefill の cold 行は原本マッピングから
+    #     stage へ直接切られるので、この pinned プールを要求するのは Decode だけになった。8,192 は「Prefill が膨らませる
+    #     プールの床」として上げた値で、その需要が無くなった。
+    #   * 2026-12-30 の grow 実測: CAP を 4096 -> 8192 -> 12288 と上げると `shared` が 9.1 -> 17 -> 25 GiB に線形で膨らみ
+    #     （= 2 カード × CAP + 常駐 pinned 1.5 GiB。pinned は tmpfs/shmem で model.cpp:2291-2293 の計上）、61 GiB RAM から
+    #     GGUF 原本のページキャッシュを押し出して長文 Prefill 中の SSD 再読みが増えた（logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2）。
+    #   * 4,096 MiB / 48 層 = 1 層 85 MiB は Decode の.hot 行専用に確保し、残り（49 GiB 級の原本のうち必要な分）は
+    #     OS が回収できるページキャッシュに置いたままにする、というのが B-1 の「1 byte 1 コピー」の形。
+    #   * 比較計測が必要なときは同名 env で上書き（`L3_CAP_MIB=8192` で従来どおり）、明示的に空にすればエンジン既定（4,096、
+    #     zero_boot.hpp:196-209）へ戻る。
+    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=4096; defaulted+=(L3_CAP_MIB=4096); fi
     if [ -z "${L2_DYN_FILE_N+x}" ]; then L2_DYN_FILE_N=64; defaulted+=(L2_DYN_FILE_N=64); fi   # エンジン既定 16 行 -> 64 行 / 1 回のファイル昇格
     bench_knob ZB_HYDRATE_ROWS FNX_ZERO_BOOT_HYDRATE_ROWS int || true
     bench_knob L3_CAP_MIB FNX_L3_CAP_MIB int || true
     bench_knob L2_DYN_FILE FNX_L2_DYN_FILE bit || true
     bench_knob L2_DYN_FILE_N FNX_L2_DYN_FILE_N int || true
+    # Step 8z B-1 / B-4 の撤退ノブと内訳測定ノブ。grow では既定で何も立てない（= エンジン既定がそのまま B-1/B-4 の ON 値）。
+    # 0 を渡すとそれぞれの撤退経路（Prefill を pool 経由へ戻す / refill を seat 順へ戻す / 初回ウォーム窓を閉じる）に入り、
+    # classic へ switch すると GROW_KNOBS が必ず env -u で消す。
+    bench_knob ZB_PF_DIRECT FNX_ZB_PF_DIRECT bit || true
+    bench_knob L2_INIT_HOT FNX_L2_INIT_HOT bit || true
+    bench_knob L2_DYN_WARMUP FNX_L2_DYN_WARMUP bit || true
+    bench_knob PF_ROWS FNX_PF_ROWS int || true
+    bench_knob L3_CHUNK_MIB FNX_L3_CHUNK_MIB int || true
+    bench_knob LOAD_TRACE FNX_LOAD_TRACE bit || true
+    bench_knob PF_TIMING FNX_PF_TIMING bit || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi
