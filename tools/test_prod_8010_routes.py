@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "0e9e843f7594df7e558a803bb0625941"                   # logs/tmp/s8z_b1b4_gateB.txt（Step 8z B-1 / B-4 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "d08102f2476dd90421a95ff193c74b93"                   # logs/tmp/s8z_b1b_d1_gateB.txt（Step 8z B-1b / D-1 の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       "FNX_L3_CAP_MIB": "8192",
                       "FNX_L2_DYN_FILE_N": "256"}
@@ -65,7 +65,15 @@ GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
 # boot with nobody naming anything must carry no line for them, naming one 0 is the retreat, and naming one
 # empty is the same boot as not naming it. The measurement knobs stay out of the default plan for the same
 # reason -- an unset FNX_PF_ROWS leaves the engine's own 1,024 rows / 2 chunks (engine.cu:321-322) alone.
+# Step 8z B-1b / D-1 add one more switch of the same shape. FNX_L3_FAST_PIN (engine/src/split/src/l3_pool.hpp's
+# fnx::l3::fast_pin) is ON by default, and grow boots with it ON without ever naming it; naming 0 is the retreat,
+# and it takes away exactly two things: the lock-free early return a `release(keep=false)` makes while the bound is
+# not mapped full (off a mapped_at_ mirror that can only lag LOW, so the worst it can do is defer a drop that
+# evicted nobody), and the shared-line read-modify-write every pin of an already-held row used to make on the pool's
+# LRU clock. What stays put either way is the pin count, the drop at a full bound (t12 of the pool's desk test walks
+# both roads and compares them line for line), and the victim order a first touch still writes.
 GROW_RETREAT_KNOBS = {"ZB_PF_DIRECT": ("FNX_ZB_PF_DIRECT", "0"),
+                      "L3_FAST_PIN": ("FNX_L3_FAST_PIN", "0"),
                       "L2_INIT_HOT": ("FNX_L2_INIT_HOT", "0"),
                       "L2_DYN_WARMUP": ("FNX_L2_DYN_WARMUP", "0")}
 GROW_MEASURE_KNOBS = {"PF_ROWS": ("FNX_PF_ROWS", "4096"),
@@ -113,7 +121,7 @@ def desk_env(root, extra=None):
     # The bench knobs are exactly what these tests argue about, so whoever ran the test must not be able to
     # hand one in from their own shell -- an unset ZB_HYDRATE_ROWS is a different plan from an empty one now.
     for key in ("ZB_SWAP_FLOOR_MIB", "ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE", "L2_DYN_FILE_N",
-                "ZB_PF_DIRECT", "L2_INIT_HOT", "L2_DYN_WARMUP", "PF_ROWS", "L3_CHUNK_MIB",
+                "ZB_PF_DIRECT", "L3_FAST_PIN", "L2_INIT_HOT", "L2_DYN_WARMUP", "PF_ROWS", "L3_CHUNK_MIB",
                 "LOAD_TRACE", "PF_TIMING", "PF_PASS", "L2_GIB"):
         env.pop(key, None)
     for key, value in (extra or {}).items():
@@ -410,7 +418,8 @@ class ControllerPlanTestCase(unittest.TestCase):
                      "FNX_PF_DELTA_FOLD_MIB", "FNX_PF_DELTA_FOLD_SRC", "FNX_TAP_SPEC", "FNX_TAP_OUT",
                      "FNX_L4_CATALOG", "L8B2_OUT", "ZB128_L8_OUT", "ZB128_HDD", "FNX_PF_TIMING",
                      "FNX_ZERO_BOOT_HYDRATE_ROWS", "FNX_L3_CAP_MIB", "FNX_L2_DYN_FILE", "FNX_L2_DYN_FILE_N",
-                     "FNX_ZB_PF_DIRECT", "FNX_L2_INIT_HOT", "FNX_L2_DYN_WARMUP", "FNX_L2_DYN_WARMUP_LOOKS",
+                     "FNX_ZB_PF_DIRECT", "FNX_L3_FAST_PIN", "FNX_L2_INIT_HOT", "FNX_L2_DYN_WARMUP",
+                     "FNX_L2_DYN_WARMUP_LOOKS",
                      "FNX_PF_ROWS", "FNX_L3_CHUNK_MIB", "FNX_LOAD_TRACE", "FNX_PF_PASS", "FNX_L2_GIB"):
             self.assertIn("-u %s" % knob, plan, "%s is not stripped for classic:\n%s" % (knob, plan))
             self.assertNotIn("%s=" % knob, plan, "%s is still being set for classic:\n%s" % (knob, plan))

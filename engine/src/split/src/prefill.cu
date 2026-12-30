@@ -1975,13 +1975,37 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 const long long row_bytes = (long long) (geo.gs + geo.ds);
                 // The pages first, exactly as the pool road warms them: same rows, same order, same rule
                 // (zb_warm_experts), so the only thing this road changes is where the bytes land afterwards.
+                //
+                // Step 8z B-1b: but ONLY the rows that are not already sitting in the pool. The cut below takes a row
+                // the pool holds READY straight out of its page-locked bytes (peek() / release(keep=true), right
+                // here), so for those the warm-up in front of it walks the model's mapping again for nobody -- a row
+                // of ~1 MiB of page-cache traffic on top of the copy that follows it, every layer, every pass. The
+                // 2026-12-31 8010 grow run is what named it: the first 165,862 token prompt took 369,616 ms with
+                // these same pools holding 6,539 READY rows of the layers it was walking, and a warm 200K turn still
+                // ran ~70 tok/s (logs/tmp/s8z_post_b1b4_gap_audit.md). So the pass asks the pool first, without
+                // taking a reference -- ready_mask() never pins, because a prompt pass that pinned every READY row of
+                // a layer would pin that layer's whole ~83 row bound and the decode sharing the pool would be refused
+                // and answer zeros (engine.cu:792) -- and warms only what answered 0. A row that left the pool in
+                // between loses nothing but the read it was going to make anyway: the cut's own peek() re-looks, and
+                // a row the decode brought in in between is found there exactly as it always was.
                 const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                std::vector<int> want(p.cold[l].size());
+                std::vector<unsigned char> here(p.cold[l].size(), 0);
+                for (size_t x = 0; x < want.size(); ++x) want[x] = p.cold[l][(size_t) x].e;
+                const long long hits_cold = pl ? (long long) pl->ready_mask(want.data(), here.data(), (int) want.size()) : 0;
                 std::vector<long long> exps;
                 exps.reserve(p.cold[l].size());
-                for (const Pf::Cold& cr : p.cold[l]) exps.push_back((long long) cr.e);
-                zb_warm_experts(geo, exps);
+                for (size_t x = 0; x < want.size(); ++x)
+                    if (!here[x]) exps.push_back((long long) want[x]);
+                if (!exps.empty()) zb_warm_experts(geo, exps);
+                // the ruler names the bytes this walk could touch, and after B-1b that is the rows the pool did not
+                // already hold -- the hit rows are read from page-locked RAM, not off the file, so counting them here
+                // reported a file read that never happened
                 fnx::load_add("prefill: cold rows prewarmed from the file", fnx::load_ms() - t_pre,
-                              (long long) p.cold[l].size() * row_bytes);
+                              (long long) exps.size() * row_bytes);
+                if (fnx::load_trace_on() && hits_cold)
+                    fnx::load_add("prefill: cold rows taken from the pool instead of the file", 0.0,
+                                  hits_cold * row_bytes);
                 if (p.ev_done[l & 1] && cudaEventSynchronize(p.ev_done[l & 1]) != cudaSuccess)
                     (void) cudaGetLastError();   // an unrecorded event (the first layer of a pass) answers at once
                 const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
@@ -2135,42 +2159,73 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             // already means. The write lands before ev_ready, so the layer that reads it waits for it.
             if (!p.cold_ip[l].empty()) {
                 const ColdPool* cp = (size_t) l < w.cold_pool.size() ? w.cold_pool[(size_t) l].get() : nullptr;
-                // The same warm-up for the rows past the stage: they are cut straight out of the mapping, one after
-                // another, by this one thread -- the slowest shape a file has.
+                fnx::l3::Pool* pl_ip = (cp && cp->pool) ? cp->pool.get() : nullptr;
+                const long long ip_row = cp ? (long long) (cp->geo.gs + cp->geo.ds) : 0;
+                // Step 8z B-1b, the same look before the walk the p.cold[l] road above made: these rows are cut
+                // straight out of the model's mapping, and now a row the decode already holds READY in this layer's
+                // pool comes out of its page-locked bytes below instead -- so the warm-up is given only the rows that
+                // are NOT already here. A pool this pass has no claim on still costs it a full row of mapping walk
+                // per row, and on a 400-row layer that is ~0.4 GiB of the model per layer per prompt for bytes that
+                // were about to be memcpy'd out of pinned RAM anyway.
                 const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                std::vector<int> ip_want;
+                std::vector<unsigned char> ip_here;
+                std::vector<long long> ip_exps;
+                long long hits_ip = 0;
                 if (cp) {
-                    std::vector<long long> ip_exps;
-                    ip_exps.reserve(p.cold_ip[l].size());
-                    for (const Pf::ColdIp& ci : p.cold_ip[l]) ip_exps.push_back((long long) ci.e);
-                    zb_warm_experts(cp->geo, ip_exps);
+                    ip_want.resize(p.cold_ip[l].size());
+                    ip_here.assign(p.cold_ip[l].size(), 0);
+                    for (size_t k = 0; k < ip_want.size(); ++k) ip_want[k] = p.cold_ip[l][(size_t) k].e;
+                    if (pl_ip)
+                        hits_ip = (long long) pl_ip->ready_mask(ip_want.data(), ip_here.data(), (int) ip_want.size());
+                    ip_exps.reserve(ip_want.size());
+                    for (size_t k = 0; k < ip_want.size(); ++k)
+                        if (!ip_here[k]) ip_exps.push_back((long long) ip_want[k]);
+                    if (!ip_exps.empty()) zb_warm_experts(cp->geo, ip_exps);
                 }
+                // the ruler counts what the walk could touch: after B-1b that is the rows the pool did not have
                 fnx::load_add("prefill: overflow rows prewarmed from the file", fnx::load_ms() - t_pre,
-                              cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
+                              (long long) ip_exps.size() * ip_row);
+                if (fnx::load_trace_on() && hits_ip)
+                    fnx::load_add("prefill: cold rows taken from the pool instead of the file", 0.0, hits_ip * ip_row);
                 if (p.ev_done[l & 1] && cudaEventSynchronize(p.ev_done[l & 1]) != cudaSuccess)
                     (void) cudaGetLastError();
                 const double t_cut = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+                // One cut, both shapes. A row the pool holds READY is copied out of its pinned bytes exactly the way
+                // the p.cold[l] road above copies its two halves, and the reference is treated the same way there:
+                // peek() pins it and release() hands it back with keep=true, so a prompt pass is never the reason a
+                // row the decode is living on goes away. The bytes cannot drift: a pool row is built by this same
+                // geometry through expert_fill::fill_row (model.cpp's cold source), and case 9 of the pool's own desk
+                // test grades "the row a pool builds" against "the row fill_row() answers into a stage buffer" byte
+                // for byte for exactly that reason. A row the pool does not have -- including every row of a layer
+                // with no pool at all, which is what this road was before -- is cut out of the mapping, as it was.
+                //
+                // FNX_ZB_CUT_PARALLEL now spreads these over the threads the warm-up already used, here too: every
+                // row already owns its page-locked buffer (the table pass pointed ci.gu at it, and the wait above
+                // says the last reader of the previous pass is gone), so the cuts are independent and only the count
+                // has to come back whole. Off, this stays the one-thread strided walk its own comment used to call
+                // "the slowest shape a file has" -- which for 400 rows of ~1 MiB is what it was.
+                const std::vector<Pf::ColdIp>& ip = p.cold_ip[l];
+                std::vector<unsigned char> miss(ip.size(), 0);
+                auto cut_ip = [&](int a, int b) {
+                    for (int k = a; k < b; ++k) {
+                        const Pf::ColdIp& ci = ip[(size_t) k];
+                        const char* row = nullptr;
+                        if (pl_ip && pl_ip->peek(ci.e, &row) == (int) fnx::l3::OK && row) {
+                            std::memcpy(ci.gu, row, (size_t) ip_row);  // gate|up, then this card's down slice
+                            pl_ip->release(ci.e);
+                        } else if (!cp || !fnx::expert_fill::fill_row(cp->geo, (long long) ci.e, ci.gu))
+                            miss[(size_t) k] = 1;
+                    }
+                };
+                if (cp && fnx::seat::zb_cut_parallel())
+                    fnx::seat::fan_out((int) ip.size(), fnx::seat::cut_threads(), cut_ip);
+                else
+                    cut_ip(0, (int) ip.size());
                 int gone = 0;
-                // FNX_ZB_CUT_PARALLEL: each of these rows already owns its page-locked buffer (the table pass pointed
-                // ci.gu at it, and the wait above says the last reader of the previous pass is gone), so the cuts are
-                // independent and only the count has to come back whole. Off, this stays the one-thread strided walk
-                // its own comment called "the slowest shape a file has".
-                if (cp && fnx::seat::zb_cut_parallel()) {
-                    const fnx::expert_fill::RowGeo& geo = cp->geo;
-                    const std::vector<Pf::ColdIp>& ip = p.cold_ip[l];
-                    std::vector<unsigned char> miss(ip.size(), 0);
-                    fnx::seat::fan_out((int) ip.size(), fnx::seat::cut_threads(), [&](int a, int b) {
-                        for (int k = a; k < b; ++k)
-                            if (!fnx::expert_fill::fill_row(geo, (long long) ip[(size_t) k].e, ip[(size_t) k].gu))
-                                miss[(size_t) k] = 1;
-                    });
-                    for (size_t k = 0; k < miss.size(); ++k)
-                        if (miss[k]) ++gone;
-                } else {
-                    for (const Pf::ColdIp& ci : p.cold_ip[l])
-                        if (!cp || !fnx::expert_fill::fill_row(cp->geo, (long long) ci.e, ci.gu)) ++gone;
-                }
+                for (unsigned char b : miss) gone += (int) b;
                 fnx::load_add("prefill: overflow rows cut into pinned", fnx::load_ms() - t_cut,
-                              cp ? (long long) p.cold_ip[l].size() * (long long) (cp->geo.gs + cp->geo.ds) : 0);
+                              (long long) ip.size() * ip_row);
                 if (gone) {
                     static int ip_gone_said = 0;
                     if (ip_gone_said < 3) {

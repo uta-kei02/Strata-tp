@@ -585,6 +585,281 @@ static void t10_peek_never_builds_nor_evicts() {
     verdict("t10 peek, the prompt road that spends nothing");
 }
 
+// 11 ------------------------- Step 8z B-1b: ready_mask(), the look a prompt asks BEFORE it walks the file
+// FNX_ZB_PF_DIRECT (B-1) already cuts a cold prompt row straight into its stage, but it still walked the model's
+// mapping for EVERY promised row first -- including the rows this very layer's pool was about to hand over from
+// page-locked RAM. B-1b asks the pool which rows are already here and warms only the rest (src/prefill.cu,
+// logs/tmp/s8z_post_b1b4_gap_audit.md). The one thing that makes that safe rather than lucky is that the look takes
+// no reference: FNX_L3_CAP_MIB is one ~85 MiB slice a layer (~83 rows at 4,096), so a prompt pass that pinned every
+// READY row of the layer it was staging would hold the whole bound, take_row_locked() would find nothing to give, and
+// the DECODE sharing that pool would be refused -- and a refused decode row is answered with zeros (engine.cu:792).
+static void t11_ready_mask_is_a_filter_not_a_reference() {
+    Src src;
+    Al al;
+    auto p = make_pool(src, al, kExperts, 3 * kRow, kRow);  // three rows: a layer's bound, shrunk
+
+    int experts[6] = {0, 1, 2, -1, kExperts, 3};
+    unsigned char flags[6] = {0, 0, 0, 0, 0, 0};
+    check(p.ready_mask(experts, flags, 6) == 0, "11: an empty pool answers ready for none of them");
+    check(flags[0] == 0 && flags[1] == 0 && flags[2] == 0 && flags[3] == 0 && flags[4] == 0 && flags[5] == 0,
+          "11: every flag says not here, the two out-of-range experts included");
+    check(p.stats().built == 0 && p.stats().chunks == 0 && src.fills.load() == 0,
+          "11: and the look built nothing, mapped nothing and asked the source for not one byte");
+
+    const char* r0 = ask(p, 0, nullptr);
+    const char* r1 = ask(p, 1, nullptr);
+    const char* r2 = ask(p, 2, nullptr);
+    check(r0 && r1 && r2, "11: three rows seated, which is the whole bound");
+    p.release(0);
+    p.release(1);
+    p.release(2);
+    check(p.ready_mask(experts, flags, 6) == 3, "11: the three resident rows answer ready, and only they do");
+    check(flags[0] == 1 && flags[1] == 1 && flags[2] == 1, "11: the flags name exactly the three rows B-1b must NOT warm");
+    check(flags[3] == 0 && flags[5] == 0, "11: an absent row and the row past the tensors answer 0, so they get walked");
+    check(flags[4] == 0, "11: and an expert outside the pool is an answer rather than a fault");
+
+    // the part the whole thing rests on: the look claims nothing, so a bound that is exactly full can still answer a
+    // fourth row. Pins, refusals, the peek counters and the held shape all stay where they were.
+    const unsigned long long pins = p.stats().pins, refused = p.stats().refused;
+    const unsigned long long peeks = p.stats().peek_hits + p.stats().peek_miss;
+    const int held = p.stats().pinned_rows;
+    check(p.ready_mask(experts, flags, 6) == 3, "11: the same answer a second time, over a full bound");
+    check(p.stats().pins == pins, "11: a ready_mask takes no reference, so the pin counter never moves");
+    check(p.stats().refused == refused, "11: and it spends no refusal either");
+    check(p.stats().peek_hits + p.stats().peek_miss == peeks,
+          "11: and it is not a peek, so `found already here` stays the number of rows really copied out");
+    check(p.stats().pinned_rows == held, "11: nothing is held after the look, which is what keeps the decode's ask alive");
+    const char* r3 = ask(p, 3, nullptr);
+    check(r3 != nullptr, "11: with the bound exactly full and nothing claimed, a fourth ask still answers");
+    check(matches(r3, 3, "11"), "11: and with the bytes the file would have given");
+    p.release(3);
+
+    // and the filter agrees with reality: every row it called ready is a row a peek really answers, and every row it
+    // called absent is a row the prompt has to cut for itself. The counters around the walk are B-1b's promise in one
+    // place: a prompt pass that masks and peeks its way across a full bound builds nothing, maps nothing, drops
+    // nothing -- which is the exact shape logs/tmp/s8z_readme_systest_snapshot.txt could not show (1,199,102 built
+    // and 1,191,096 dropped with no line saying who asked).
+    const unsigned long long built_steady = p.stats().built, dropped_steady = p.stats().dropped;
+    const unsigned long long chunks_steady = p.stats().chunks, mapped_steady = p.stats().mapped_bytes;
+    int walked = 0, copied = 0;
+    std::vector<int> resident;
+    for (int e = 0; e < kExperts; ++e) {
+        unsigned char one = 0;
+        const int e1 = e;
+        check(p.ready_mask(&e1, &one, 1) == (int) one, "11: a one-row mask answers its own count");
+        const char* row = nullptr;
+        const bool here = p.peek(e, &row) == fnx::l3::OK;
+        if (one) {
+            ++copied;
+            resident.push_back(e);
+            check(here && matches(row, e, "11"), "11: every row the filter kept out of the walk is a row the pool answers");
+            p.release(e);
+        } else {
+            ++walked;
+            check(!here, "11: and every row it walked is a row the pool could not answer");
+        }
+    }
+    check(copied > 0 && walked > copied, "11: a three row bound over " + std::to_string(kExperts) +
+                                            " experts walks most of them: copied=" + std::to_string(copied));
+    check(p.stats().built == built_steady && p.stats().dropped == dropped_steady,
+          "11: the prompt's own walk built nothing and dropped nothing, so no decode row moved");
+    check(p.stats().chunks == chunks_steady && p.stats().mapped_bytes == mapped_steady,
+          "11: and it mapped nothing new: the page-locked bound stays the decode's");
+    for (const int e : resident)
+        check(p.state_of(e) == fnx::l3::Pool::READY, "11: row " + std::to_string(e) +
+                                                        " the walk read out of the pool is still in the pool");
+    verdict("t11 ready_mask, the filter before the walk");
+}
+
+// 12 ------------------------- FNX_L3_FAST_PIN: the lock-free road and the mutex road answer alike, and count alike
+// Two claims, because the fast road removes work rather than adding it:
+//   * a reference is one `pins`, whichever road took it (case 10 reads that counter, and an operator's line does);
+//   * `release(keep=false)` below the bound keeps the row and at the bound lets it go, whichever road decided that --
+//     the fast road just decides the first half without the mutex, off a mirror of mapped_bytes_ that can only ever
+//     lag LOW (a chunk is unmapped when the pool dies), so the worst it can do is defer a drop that evicted nobody.
+static void t12_fast_pin_and_the_lock_road_answer_alike() {
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool fast = (mode == 0);
+        const std::string w = fast ? "fast" : "lock";
+        Src src;
+        Al al;
+        auto p = make_pool(src, al, kExperts, 3 * kRow, kRow);
+        p.set_fast_pin(fast);
+        check(p.fast_pin_on() == fast, w + ": 12: the road under test is the road the desk asked for");
+
+        unsigned long long pins = p.stats().pins;
+        const char* a0 = ask(p, 0, nullptr);
+        check(a0 != nullptr, w + ": 12: the first row is built");
+        check(p.stats().pins == pins, w + ": 12: a build hands its own reference over, and does not count a pin");
+        const char* peeked = nullptr;
+        check(p.peek(0, &peeked) == fnx::l3::OK && peeked == a0, w + ": 12: a resident row answers a peek with the same row");
+        check(p.stats().pins == pins + 1, w + ": 12: a peek that lands is exactly one reference, whichever road took it");
+        check(p.stats().peek_hits == 1 && p.stats().peek_miss == 0,
+              w + ": 12: the peek counters count peeks and nothing else");
+        const char* again = ask(p, 0, nullptr);
+        check(again == a0, w + ": 12: an ask that finds the row here answers the same address");
+        check(p.stats().pins == pins + 2, w + ": 12: and it is one reference more, which is what B-1's peek and D-1's hold ride on");
+        check(p.stats().pinned_rows == 1, w + ": 12: three references, still one held row");
+        p.release(0);  // the reuse
+        p.release(0);  // the peek
+        p.release(0);  // the build that first answered
+        check(p.stats().pinned_rows == 0, w + ": 12: all three handed back, and an extra release changes nothing");
+        p.release(0);
+
+        // keep=false below the bound: an idle row there costs nobody, so it stays. The fast road reaches that answer
+        // with no mutex at all -- which is the whole point, since a decode round hands rows back hundreds of times.
+        unsigned long long drops = p.stats().dropped;
+        const char* r1 = ask(p, 1, nullptr);
+        check(r1 != nullptr, w + ": 12: the second row, still under the bound");
+        p.release(1, false);
+        check(p.state_of(1) == fnx::l3::Pool::READY, w + ": 12: keep=false inside a bound that is not full evicts nobody");
+        check(p.stats().dropped == drops, w + ": 12: and says so by dropping nothing");
+
+        // keep=false at the bound: the seat goes straight back, so the next cold ask maps nothing new
+        const char* r2 = ask(p, 2, nullptr);
+        check(r2 != nullptr && p.stats().mapped_bytes == 3 * kRow, w + ": 12: the third row fills the bound");
+        p.release(2, false);
+        check(p.state_of(2) == fnx::l3::Pool::ABSENT, w + ": 12: at the bound, keep=false gives the row straight back");
+        check(p.stats().dropped == drops + 1, w + ": 12: one drop, whichever road decided it");
+        check(p.stats().mapped_bytes == 3 * kRow && p.stats().chunks == 3,
+              w + ": 12: a drop reuses a row, it does not map another");
+        int gone_e = 2;
+        unsigned char gone_f = 1;
+        check(p.ready_mask(&gone_e, &gone_f, 1) == 0 && gone_f == 0,
+              w + ": 12: and the filter B-1b trusts agrees the row is gone");
+    }
+    verdict("t12 fast pin and the mutex road alike");
+}
+
+// 13 ------------------- FNX_L3_FAST_PIN under eight threads: pins, peeks and drops all at once, both roads
+// The bound-full case is the one the 8010 grow run lives in (~83 rows a layer against ~92 asked a round), where
+// `release(keep=false)` takes the lock on the mutex road and every evict races a pin. The roomy bound is the other
+// half: there the fast road answers with the mirror alone, which is only safe while a lagging mirror just defers a
+// drop nobody was waiting for. Both are driven, in both modes, by eight threads that mix ensure / peek /
+// release(true) / release(false) and grade every row byte they ever read against the formula.
+namespace {
+
+struct StressTally {
+    std::atomic<long long> ok{0}, later{0}, nos{0}, bad{0}, nulls{0}, peek_hits{0};
+};
+
+// eight threads, one pool, three roads at once: the decode's ask (ensure + release(keep=true)), the prompt's look
+// (peek + release), and the road FNX_ZB_PF_DIRECT=0 had (ensure + release(keep=false), which hands the seat straight
+// back). A peek that misses answers from the file exactly the way prefill.cu's road does, so every iteration ends with
+// a row it can grade -- and every byte it ever graded has to be the byte the formula says.
+void run_stress(fnx::l3::Pool& p, StressTally& t, int threads, int iters, int nexp) {
+    std::vector<std::thread> th;
+    for (int T = 0; T < threads; ++T) {
+        th.emplace_back([&, T, iters, nexp]() {
+            for (int it = 0; it < iters; ++it) {
+                const int e = (T * 7 + it * 5) % nexp;  // a rule, not a shuffle: the same walk every time
+                const bool via_peek = (it % 4) == 3;    // a quarter of the walk is the prompt road
+                const bool let_go = (it % 4) == 2;      // a quarter hands the seat straight back
+                char buf[kRow];
+                if (via_peek) {
+                    const char* row = nullptr;
+                    if (p.peek(e, &row) == fnx::l3::OK) {
+                        if (!row) {
+                            ++t.nulls;
+                            continue;
+                        }
+                        std::memcpy(buf, row, kRow);
+                        for (std::size_t j = 0; j < kRow; ++j)
+                            if ((unsigned char) buf[j] != want_byte(e, j)) {
+                                ++t.bad;
+                                break;
+                            }
+                        ++t.peek_hits;
+                        p.release(e);  // keep=true: a prompt pass never evicts a row the decode is living on
+                        continue;
+                    }
+                    ++t.nos;  // not here, and the look claims nothing: answer it the way the ask road does
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                long long tries = 0;
+                for (;;) {
+                    const char* out = nullptr;
+                    const int r = p.ensure(e, &out);
+                    if (r == fnx::l3::OK) {
+                        if (!out) {
+                            ++t.nulls;  // the run/20261227-201539 shape: OK, and no row
+                            break;
+                        }
+                        std::memcpy(buf, out, kRow);
+                        for (std::size_t j = 0; j < kRow; ++j)
+                            if ((unsigned char) buf[j] != want_byte(e, j)) {
+                                ++t.bad;
+                                break;
+                            }
+                        ++t.ok;
+                        p.release(e, let_go);
+                        break;
+                    }
+                    if (r == fnx::l3::BUILDING) ++t.later;
+                    else ++t.nos;
+                    // the same lesson case 8 learned under load: a tight spin holds the core the builder needs, so
+                    // past a few tries this yields and the budget is a wall clock
+                    if (++tries > 64) std::this_thread::yield();
+                    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(120)) {
+                        check(false, "13: a thread starved for the whole stress run (tries=" + std::to_string(tries) + ")");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& x : th) x.join();
+}
+
+}  // namespace
+
+static void t13_fast_pin_under_eight_threads() {
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool fast = (mode == 0);
+        const std::string w = fast ? "fast" : "lock";
+        for (int shape = 0; shape < 2; ++shape) {
+            // shape 0: four rows, twenty-four experts -> the bound is full and every ask is an evict race
+            // shape 1: twenty-four rows, twenty-four experts -> the mirror answers alone, and drops should be rare
+            const std::size_t bound_rows = shape == 0 ? 4 : 24;
+            Src src;
+            Al al;
+            auto p = make_pool(src, al, kExperts, bound_rows * kRow, kRow);
+            p.set_fast_pin(fast);
+            StressTally t;
+            run_stress(p, t, 8, 200, 24);
+
+            const fnx::l3::Stats s = p.stats();
+            check(t.bad.load() == 0, w + "/" + std::to_string(bound_rows) + ": 13: every row read held the bytes it was asked for");
+            check(t.nulls.load() == 0, w + "/" + std::to_string(bound_rows) + ": 13: an answer always carried a row (nulls=" +
+                                       std::to_string(t.nulls.load()) + ")");
+            check(t.ok.load() + t.peek_hits.load() == 8 * 200, w + "/" + std::to_string(bound_rows) +
+                                                                   ": 13: every walk ended with a row (ok=" +
+                                                                   std::to_string(t.ok.load()) + ", peek=" +
+                                                                   std::to_string(t.peek_hits.load()) + ", building=" +
+                                                                   std::to_string(t.later.load()) + ", refused=" +
+                                                                   std::to_string(t.nos.load()) + ")");
+            check(s.pinned_rows == 0, w + "/" + std::to_string(bound_rows) + ": 13: nobody kept a reference");
+            check(s.mapped_bytes <= s.cap_bytes, w + "/" + std::to_string(bound_rows) + ": 13: the bound held");
+            check(s.ready_rows + s.free_rows == (int) (s.mapped_bytes / s.row_bytes),
+                  w + "/" + std::to_string(bound_rows) + ": 13: every mapped row is ready or back on the free list");
+            check(al.live.load() == (int) s.chunks, w + "/" + std::to_string(bound_rows) + ": 13: and every chunk is accounted for");
+            check(s.refused_source == 0, w + "/" + std::to_string(bound_rows) + ": 13: the file answered every row it was asked"
+                                                 " (source refusals=" + std::to_string(s.refused_source) + ")");
+            check(s.refused == s.refused_room + s.refused_source + s.refused_building ||
+                      s.refused >= s.refused_room + s.refused_source + s.refused_building,
+                  w + "/" + std::to_string(bound_rows) + ": 13: the three reason counts never exceed refused");
+            // a bound the whole walk fits inside has room for every row it ever saw: the only way it drops is the
+            // keep=false road, and only once the mirror says the bound is mapped -- which it is, by the end. So drops
+            // are allowed here; what is NOT allowed is a byte that went wrong or a reference nobody gave back.
+            std::printf("   (%s / %zu rows: ok=%lld peek=%lld building=%lld refused=%lld room=%llu source=%llu "
+                        "building=%llu dropped=%llu built=%llu)\n",
+                        w.c_str(), bound_rows, t.ok.load(), t.peek_hits.load(), t.later.load(), t.nos.load(),
+                        s.refused_room, s.refused_source, s.refused_building, s.dropped, s.built);
+        }
+    }
+    verdict("t13 fast pin, eight threads, both roads");
+}
+
 int main() {
     t1_states();
     t2_refusals();
@@ -596,6 +871,9 @@ int main() {
     t8_stress();
     t9_the_rows_are_the_files();
     t10_peek_never_builds_nor_evicts();
+    t11_ready_mask_is_a_filter_not_a_reference();
+    t12_fast_pin_and_the_lock_road_answer_alike();
+    t13_fast_pin_under_eight_threads();
     if (fails) {
         std::printf("l3_pool_test: %d FAIL\n", fails);
         return 1;

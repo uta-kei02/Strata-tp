@@ -35,6 +35,9 @@
 #                                                       7.7 ms なので 4 倍でも境界停止は約 31 ms、需要への追従を 4 倍化する）
 #   Step 8z B-1 / B-4 で増えたノブと同じ流儀で、内訳測定用も名前を渡したときだけ載せる（未設定 = エンジン既定不変）:
 #     ZB_PF_DIRECT      -> FNX_ZB_PF_DIRECT          （grow でも未設定 = エンジン既定 1。0 で Prefill を従来の cold pool 経由へ即戻し）
+#     L3_FAST_PIN       -> FNX_L3_FAST_PIN           （grow でも未設定 = エンジン既定 1。0 で l3_pool の lock-free pin /
+#                                                       lock-free keep=false を止め、毎参考の clock read-modify-write と
+#                                                       毎返却の mutex 取得へ戻す（B-1b / D-1 の撤退ノブ）
 #     L2_INIT_HOT       -> FNX_L2_INIT_HOT           （grow でも未設定 = エンジン既定 1。0 で idle refill を plain seat 順へ戻す）
 #     L2_DYN_WARMUP     -> FNX_L2_DYN_WARMUP         （grow でも未設定 = エンジン既定 1。0 で初回ウォーム窓を閉じて MIN_PICKS のまま）
 #     PF_ROWS           -> FNX_PF_ROWS               （grow でも未設定。エンジン既定は 1,024 行 / 2 chunk、engine.cu:321-322 が自動選定を上書き中。
@@ -76,7 +79,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-0e9e843f7594df7e558a803bb0625941}"    # logs/tmp/s8z_b1b4_gateB.txt（Step 8z B-1 / B-4 の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-d08102f2476dd90421a95ff193c74b93}"    # logs/tmp/s8z_b1b_d1_gateB.txt（Step 8z B-1b / D-1 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -105,7 +108,7 @@ EVAL_SET="${EVAL_SET:-$TOOLS/l8_bench_online_heldout.jsonl}"
 # classic へ切り替えるとき落とすノブ。1 つでも残ると「その値を知らない本番」が起動しない（run_strata_prod_8010.sh:34-38 の実事故と同じ理屈）。
 GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_ZB_CUT_PARALLEL
             FNX_ZB_LOOKAHEAD FNX_ZB_CLUSTER_MIN_ROWS
-            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB FNX_L3_CAP_MIB FNX_ZB_PF_DIRECT
+            FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB FNX_L3_CAP_MIB FNX_ZB_PF_DIRECT FNX_L3_FAST_PIN
             FNX_L2_DYN_FILE FNX_L2_DYN_FILE_N FNX_L2_INIT_HOT FNX_L2_DYN_WARMUP FNX_L2_DYN_WARMUP_LOOKS
             FNX_PF_DELTA_SWAP FNX_PF_DELTA_FOLD FNX_PF_DELTA_FOLD_SEAT FNX_PF_DELTA_FOLD_DEC
             FNX_PF_DELTA_FOLD_MIB FNX_PF_DELTA_FOLD_SRC
@@ -402,6 +405,12 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # 0 を渡すとそれぞれの撤退経路（Prefill を pool 経由へ戻す / refill を seat 順へ戻す / 初回ウォーム窓を閉じる）に入り、
     # classic へ switch すると GROW_KNOBS が必ず env -u で消す。
     bench_knob ZB_PF_DIRECT FNX_ZB_PF_DIRECT bit || true
+    # Step 8z B-1b / D-1 の撤退ノブ（engine/src/split/src/l3_pool.hpp の fnx::l3::fast_pin）。0 は二つを同時に止める:
+    # 既載行への参考が共有ラインの read-modify-write で LRU 時計を進め直す道、と keep=false の返却が枠未満で mutex を
+    # 取らずに return する道。1 のままでも枠が満タンの時の返却は従来どおり lock を取って drop する（l3_pool.hpp の
+    # mapped_at_ は mapped_bytes_ の鏡像で、mu_ 下でしか更新されず、プールが生きている間下がらないので、鏡が低い方へ
+    # 遅れる事はあっても高い方へずれる事はない = 誰も追い込まない drop が一回晚れるだけ）。grow では既定で立てない。
+    bench_knob L3_FAST_PIN FNX_L3_FAST_PIN bit || true
     bench_knob L2_INIT_HOT FNX_L2_INIT_HOT bit || true
     bench_knob L2_DYN_WARMUP FNX_L2_DYN_WARMUP bit || true
     bench_knob PF_ROWS FNX_PF_ROWS int || true

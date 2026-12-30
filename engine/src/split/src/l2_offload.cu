@@ -3731,6 +3731,11 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
                 agg.built += s.built;
                 agg.dropped += s.dropped;
                 agg.refused += s.refused;
+                agg.refused_building += s.refused_building;
+                agg.refused_room += s.refused_room;
+                agg.refused_source += s.refused_source;
+                agg.peek_hits += s.peek_hits;
+                agg.peek_miss += s.peek_miss;
                 agg.ready_rows += s.ready_rows;
                 agg.building_rows += s.building_rows;
                 agg.pinned_rows += s.pinned_rows;
@@ -3738,14 +3743,26 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
                 agg.cap_bytes += s.cap_bytes;
             }
         }
-        if (pools)
+        if (pools) {
+            // Step 8z B-1b / D-1's own additions to that line. `peek %llu/%llu` is what the prompt pass found already
+            // here against what it had to cut out of the file -- with B-1b the rows counted in the walk in front of
+            // the cut are only the misses, so hits rising and the prewarm bytes falling is the win, and hits staying
+            // at zero while `built` climbs says the decode never got in front of the prompt at all. `refused` alone
+            // could not tell an operator anything useful (5,737,245 of them in one run, no reason attached): the
+            // three-way split says whether the bound is too small (room), whether the file cannot answer (source) or
+            // whether threads are simply beating each other to the same row (building).
             std::fprintf(stderr,
                          "fnx: l3: pool: %zu pools hold %llu of %llu MiB page-locked, %d ready / %d building / %d "
-                         "pinned rows; %llu built, %llu dropped, %llu refused since boot; the prompt pass cuts %s\n",
+                         "pinned rows; %llu built, %llu dropped, %llu refused since boot"
+                         " (room %llu, source %llu, building %llu), prompt found %llu of %llu rows already here"
+                         " (fast pin %s); the prompt pass cuts %s\n",
                          pools, (unsigned long long) (agg.mapped_bytes >> 20), (unsigned long long) (agg.cap_bytes >> 20),
                          agg.ready_rows, agg.building_rows, agg.pinned_rows, agg.built, agg.dropped, agg.refused,
+                         agg.refused_room, agg.refused_source, agg.refused_building, agg.peek_hits,
+                         agg.peek_hits + agg.peek_miss, fnx::l3::fast_pin() ? "on" : "off",
                          fnx::seat::zb_pf_direct() ? "straight into its stage (FNX_ZB_PF_DIRECT)"
                                                    : "up through the pool (FNX_ZB_PF_DIRECT=0)");
+        }
     }
 }
 
