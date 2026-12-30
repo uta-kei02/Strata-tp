@@ -518,6 +518,73 @@ static void t9_the_rows_are_the_files() {
     verdict("t9 the pool's row is the file's row");
 }
 
+// 10 ------------------------------------------------------------------- peek(): a prompt that spends nothing
+// FNX_ZB_PF_DIRECT (Step 8z B-1) asks the pool "is it here?" and never "may I have it": a cold prompt row that is not
+// already sitting in the pool comes out of the model's file straight into the stage instead, so the page-locked bound
+// stays the DECODE's. The 2026-12-30 8010 grow run is why that sentence is a test and not a comment -- the prompt
+// routed 400 rows a layer through the pool with release(keep=false), which mapped chunks a decode never needed and
+// swept the rows the decode was reading, while the same bytes sat in the stage twice (logs/tmp/
+// s8z_prefill_and_tier_fill_audit.md sec.2). A two-row bound is the shape where both of those are visible.
+static void t10_peek_never_builds_nor_evicts() {
+    Src src;
+    Al al;
+    auto p = make_pool(src, al, kExperts, 2 * kRow, kRow);
+
+    const char* row = nullptr;
+    check(p.peek(0, &row) == fnx::l3::REFUSED && !row, "10: an ABSENT row is not here, and says so without claiming it");
+    check(p.state_of(0) == fnx::l3::Pool::ABSENT, "10: and the state is exactly where it was");
+    check(p.stats().built == 0 && p.stats().chunks == 0 && p.stats().mapped_bytes == 0,
+          "10: a peek builds nothing, maps nothing and allocates nothing");
+    check(src.fills.load() == 0, "10: and asks the source for not one byte");
+
+    const char* a0 = ask(p, 0, nullptr);
+    check(a0 != nullptr, "10: the decode builds its first row the ordinary way");
+    const char* peeked = nullptr;
+    check(p.peek(0, &peeked) == fnx::l3::OK && peeked == a0, "10: a row that IS here answers the same address");
+    check(matches(peeked, 0, "10"), "10: and the same bytes, pinned while the caller reads them");
+    check(p.stats().pins >= 1, "10: the peek took a reference, which is what keeps a dropper off it");
+
+    // the full bound is where a peek's keep=true release is proved: the row it hands back has to still be there for
+    // the decode, which is exactly what the prompt road used to break with keep=false
+    check(ask(p, 1, nullptr) != nullptr, "10: the second row fills the bound");
+    const unsigned long long drops = p.stats().dropped;
+    p.release(0);   // a peek's reference, handed back with the default keep=true
+    check(p.stats().dropped == drops, "10: handing a peek's reference back drops nothing");
+    check(p.state_of(0) == fnx::l3::Pool::READY && p.state_of(1) == fnx::l3::Pool::READY,
+          "10: and both rows are still sitting there for the decode");
+    check(p.peek(0, &peeked) == fnx::l3::OK && matches(peeked, 0, "10"), "10: still the same bytes a second peek later");
+
+    // a prompt pass shaped like the real one: 200 peeks over a full bound, some hits and some misses. Nothing is
+    // built, nothing is dropped, nothing is claimed, and the two rows the decode lives on keep their places.
+    const unsigned long long built_before = p.stats().built;
+    const int fills_before = src.fills.load();
+    const unsigned long long refused_before = p.stats().refused;
+    size_t hits = 0, misses = 0;
+    for (int k = 0; k < 200; ++k) {
+        const int e = (k % 3 == 0) ? 7 : (k % 2 ? 0 : 1);   // mostly absent, sometimes one of the decode's rows
+        const char* r = nullptr;
+        if (p.peek(e, &r) == fnx::l3::OK) {
+            ++hits;
+            check(matches(r, e, "10"), "10: every hit is the row the file would have answered");
+            p.release(e);
+        } else {
+            ++misses;
+            check(p.state_of(e) != fnx::l3::Pool::BUILDING, "10: a miss never leaves a row half-claimed");
+        }
+    }
+    check(hits > 0 && misses > 0, "10: the walk drove both answers");
+    check(p.stats().built == built_before, "10: 200 peeks built nothing, so no chunk mapped for a prompt");
+    check(src.fills.load() == fills_before, "10: and read the file no once");
+    check(p.stats().dropped == drops, "10: and let go of nothing the decode was holding");
+    check(p.stats().refused == refused_before,
+          "10: and spent none of the refused counter either, so the engine's error line keeps counting real refusals");
+    check(p.state_of(0) == fnx::l3::Pool::READY && p.state_of(1) == fnx::l3::Pool::READY,
+          "10: the decode's two rows are still resident, exactly as they were");
+    check(p.peek(-1, &row) == fnx::l3::REFUSED && p.peek(kExperts, &row) == fnx::l3::REFUSED,
+          "10: a row outside the tensors is refused, not a fault");
+    verdict("t10 peek, the prompt road that spends nothing");
+}
+
 int main() {
     t1_states();
     t2_refusals();
@@ -528,6 +595,7 @@ int main() {
     t7_one_shape();
     t8_stress();
     t9_the_rows_are_the_files();
+    t10_peek_never_builds_nor_evicts();
     if (fails) {
         std::printf("l3_pool_test: %d FAIL\n", fails);
         return 1;

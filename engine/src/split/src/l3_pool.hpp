@@ -240,6 +240,34 @@ public:
         drop_locked(expert);
     }
 
+    // Step 8z B-1: look at a row WITHOUT claiming it. OK answers only when the bytes are already here, and then pins
+    // them exactly the way ensure() pins -- so no drop, no eviction and no refill can move them while the caller
+    // reads. Anything else answers REFUSED: never a claim, never a chunk mapped, never a victim picked, and no
+    // waiting for another thread's build. REFUSED rather than the slot's own ABSENT because the two enums share 0
+    // (OK == 0 above, ABSENT == 0 in Slot), and a caller that asked "is it here?" must be able to tell "here, hold
+    // it" from "not here" with one comparison.
+    //
+    // FNX_ZERO_BOOT's prompt pass asks this first and cuts the row out of the model's own mapping when the answer is
+    // REFUSED (src/prefill.cu's FNX_ZB_PF_DIRECT road), which is what keeps a cold row from spending the pool's
+    // page-locked bound at all: the bound stays the decode's, and a row the decode happens to hold is still read
+    // once instead of twice. A peek that lands is given back with release()'s default keep=true -- a prompt pass
+    // never hands the pool a reason to evict something the decode is living on.
+    int peek(int expert, const char** out) {
+        if (out) *out = nullptr;
+        if (expert < 0 || expert >= nexp_) return REFUSED;
+        Slot& s = slots_[(std::size_t) expert];
+        // the same four tries ensure_now() gives a row: a pin that loses against a drop is normal, and the address
+        // comes out of the pin rather than out of a second look at s.addr (the run/20261227-201539 lesson)
+        for (int i = 0; i < 4; ++i) {
+            uintptr_t a = 0;
+            if (try_pin(s, &a)) {
+                if (out) *out = (const char*) a;
+                return OK;
+            }
+        }
+        return REFUSED;
+    }
+
     // for a desk: the state a row is in, right now
     int state_of(int expert) const {
         if (expert < 0 || expert >= nexp_) return -1;
