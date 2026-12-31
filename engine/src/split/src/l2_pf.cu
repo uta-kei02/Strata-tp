@@ -72,6 +72,10 @@ struct Piece {
     // A `geo` piece names it: the slot's fill asks src/l4_bank.hpp::fill_pf_row() with this number, and a piece that
     // left it at -1 is refused (counted) there rather than answered by accident.
     int card = -1;
+    // Step 8z B-1c: the cold pool that answers THIS card's row, taken from the same record `geo` came from -- so the
+    // two of them are one (card, layer) answer or neither is set, and the two widths cannot drift apart. A fill that
+    // finds it null, or finds the row not in it, walks the model's mapping exactly where it always walked it.
+    fnx::l3::Pool* pool = nullptr;
 };
 
 struct S {
@@ -2059,7 +2063,14 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
                 // Step 4c's first build did exactly that, and src/l4_bank.hpp::fill_into() sent every one of
                 // run/20261223-160836's s4pon 49,016 streamed rows back with an uncounted false, so the pass printed
                 // "l4fill: prefill: 0 row(s) ... GGUF answered 0" while the file walk did all the work.
-                pv.push_back({nullptr, dst, gs + ds, e, &cp->geo, t});
+                //
+                // Step 8z B-1c: the pool travels with it for the same reason. The row a pool holds is this card's
+                // slice at this layer, cut by this same geometry -- the test just above is what guarantees
+                // `cp->geo.gs + cp->geo.ds == gs + ds`, which is exactly this piece's length and exactly the width
+                // l3_pool fixed at its first build, so a pool row is byte-for-byte the bytes this copy wants. A
+                // delta-fold row never reaches here at all (the row_folds() test above skips it), so what the pool can
+                // answer is only ever the original file's bytes: the same bytes a fold was computed against.
+                pv.push_back({nullptr, dst, gs + ds, e, &cp->geo, t, cp->pool.get()});
             }
         }
     }
@@ -2420,20 +2431,75 @@ static bool fill_slot(int q) {
     // is untouched -- same pieces, same order, same stream -- so the ring and its events keep exactly the semantics
     // they had; only the pages arrive before the copy that reads them asks for them. A boot with page-locked originals
     // has no geo pieces, and this whole block is behind that switch.
+    const std::vector<Piece>& qv = s.pieces[(size_t) q];
     unsigned long long geo_bytes = 0;
     bool any_geo = false;
-    for (const Piece& pc : s.pieces[(size_t) q])
+    for (const Piece& pc : qv)
         if (pc.geo) {
             any_geo = true;
             geo_bytes += (unsigned long long) pc.len;
         }
+    // Step 8z B-1c: ask the pool before the platter. A zero boot streams its slot rows out of the model's mapping
+    // because it made no page-locked originals, and B-1b taught the PROMPT pass to look at the cold pools first --
+    // the tier's own fill was never taught, so it kept walking every row regardless. run/2026-12-31's
+    // logs/tmp/s8z_b1bd1_bench.log is the proof, with B-1b already shipped: "l2pf: slot rows prewarmed from the
+    // file 18.57 GiB" per pass (92.86 GiB / 7,191.8 ms on a cold long-A, 111.43 GiB on long-B) against the same
+    // line printing "prompt found 0 of 0 rows already here" while these pools held 16,088 ready rows. A row the
+    // pool already holds is copied at memory speed; the same row out of a cold mapping arrives at 1.37 GiB/s across
+    // four threads (the measurements at the top of this function) -- and it arrives while the copy engine waits.
+    //
+    // The look is ready_mask(), which takes NO reference: pinning every READY row of a layer would pin the pool's
+    // whole bound (l3_pool.hpp's ready_mask comment), the decode's own asks would find every row held, and a decode
+    // sharing this pool would start answering zeros. What the mask says is only ever "do not prewarm this one"; the
+    // bytes themselves are claimed later, one at a time, by copy_if_ready() -- which re-looks, pins for the copy
+    // alone, and gives the row back with keep=true. A row that leaves the pool in between loses a hint, nothing more:
+    // the cut below falls through to fill_row() and reads the row out of the file, which is exactly what it did
+    // before this knob existed.
+    //
+    // The door is FNX_ZB_PF_DIRECT, the same switch the prompt pass retreats behind: at 0 both roads go back to
+    // walking every row, and a classic run (FNX_ZERO_BOOT unset) has no geo pieces, so it never comes near here.
+    const bool tier_pool = fnx::zero_boot() && any_geo && fnx::seat::zb_pf_direct();
+    std::vector<unsigned char> pool_hit;   // one byte per piece of this layer: this slice's row is in its pool now
+    std::vector<Piece> need;               // the pieces that still have to walk the model's mapping
+    unsigned long long file_bytes = geo_bytes;
+    if (tier_pool) {
+        pool_hit.assign(qv.size(), 0);
+        need.reserve(qv.size());
+        for (std::size_t k = 0; k < qv.size(); ++k) {
+            const Piece& pc = qv[k];
+            if (!pc.geo) continue;   // a page-locked original names no bytes of the file, and no pool row
+            unsigned char here = 0;
+            const int one = pc.expert;
+            if (pc.pool) (void) pc.pool->ready_mask(&one, &here, 1);
+            pool_hit[k] = here;
+            if (!here) {
+                need.push_back(pc);
+                file_bytes += (unsigned long long) pc.len;
+            }
+        }
+    }
+    // What the pool answered, so the pass can say so. The fan-out below runs the same helper on several threads, so
+    // the two tallies are relaxed counters: they exist for the ruler and for nothing that decides a byte. The time
+    // is whole microseconds because C++17's std::atomic has no fetch_add for a double (nvcc says so, loudly), and a
+    // microsecond is far finer than anything the ruler prints.
+    std::atomic<unsigned long long> pool_bytes{0}, pool_us{0};
+    auto pool_fill = [&](const Piece& pc, char* room) -> bool {
+        if (!pc.pool || !room) return false;
+        const double t0 = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
+        if (!pc.pool->copy_if_ready(pc.expert, room, pc.len)) return false;
+        pool_bytes.fetch_add((unsigned long long) pc.len, std::memory_order_relaxed);
+        if (fnx::load_trace_on())
+            pool_us.fetch_add((unsigned long long) ((fnx::load_ms() - t0) * 1000.0), std::memory_order_relaxed);
+        return true;
+    };
     double t_fill = 0.0;
     if (fnx::zero_boot()) {
         const double t_pre = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
         // The whole read-ahead lives in warm_streamed_rows() now, because FNX_ZB_LOOKAHEAD asks for the same thing one
         // layer further on and two copies of these rules is one copy that can drift.
-        if (geo_bytes) warm_streamed_rows(q, s.pieces[(size_t) q]);
-        fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) geo_bytes);
+        const std::vector<Piece>& warm_in = tier_pool ? need : qv;
+        if (file_bytes) warm_streamed_rows(q, warm_in);
+        fnx::load_add("l2pf: slot rows prewarmed from the file", fnx::load_ms() - t_pre, (long long) file_bytes);
         t_fill = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
     }
     // The cut and the copies, in windows of one ring's worth of rows. A window claims its lines first -- one
@@ -2591,6 +2657,15 @@ static bool fill_slot(int q) {
                         const Piece& pc = pv[(size_t) (base + k)];
                         if (!pc.geo) continue;                                // a page-locked original names no bytes
                         if (par_bank && win_banked[(size_t) k]) continue;     // the bank put this slice in the line
+                        // Step 8z B-1c: the row is sitting in page-locked RAM two metres away, so the line gets it at
+                        // memory speed and the drive never hears about it. CUT_DONE is the same sentence the file
+                        // answer writes -- "the bytes are in the line" -- and the copy below reads them the same way.
+                        // A row that left the pool since the mask is not here, pool_fill() says false, and the file
+                        // answers it on this same thread exactly as it did before this knob existed.
+                        if (tier_pool && pool_hit[(size_t) (base + k)] && pool_fill(pc, win_room[(size_t) k])) {
+                            win_cut[(size_t) k] = (unsigned char) CUT_DONE;
+                            continue;
+                        }
                         win_cut[(size_t) k] = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert,
                                                                          win_room[(size_t) k])
                                                   ? (unsigned char) CUT_DONE
@@ -2641,8 +2716,14 @@ static bool fill_slot(int q) {
                         filled = true;
                     else if (state == CUT_FAILED)
                         filled = false;
-                    else
-                        filled = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room);
+                    else {
+                        // Step 8z B-1c, the serial road (FNX_ZB_CUT_PARALLEL=0): the same look, the same one-line
+                        // claim and give-back, only without the fan-out around it. The bank already had its turn
+                        // above, so the order of who answers one slice -- bank, pool, file -- is the order on both
+                        // roads, which is the property a measurement of one knob at a time needs.
+                        if (tier_pool && pool_hit[(size_t) (base + k)]) filled = pool_fill(pc, room);
+                        if (!filled) filled = fnx::expert_fill::fill_row(*pc.geo, (long long) pc.expert, room);
+                    }
                 }
                 if (!filled) {
                     std::fprintf(stderr, "fnx: l2pf: off: layer %d expert %d has no readable row in the file\n", q,
@@ -2670,8 +2751,16 @@ static bool fill_slot(int q) {
     }
     // the last line of the fill is marked like any other, so the next pass that reuses it waits for these copies
     zb_finish();
-    if (geo_bytes)
-        fnx::load_add("l2pf: slot rows cut and copied", fnx::load_ms() - t_fill, (long long) geo_bytes);
+    // B-1c split the one number into two honest ones: `file_bytes` is what this fill actually asked of the mapping
+    // (with the pool road shut it is geo_bytes, byte for byte, exactly as the ruler read before), and the line after
+    // it is what the pool handed over instead. The two together are geo_bytes, and what the bench wants to see is
+    // the second one RISING while the first one falls -- the same layer, the same rows, fewer platter bytes.
+    if (file_bytes)
+        fnx::load_add("l2pf: slot rows cut and copied", fnx::load_ms() - t_fill, (long long) file_bytes);
+    if (pool_bytes.load(std::memory_order_relaxed))
+        fnx::load_add("l2pf: slot rows taken from the pool instead of the file",
+                      (double) pool_us.load(std::memory_order_relaxed) / 1000.0,
+                      (long long) pool_bytes.load(std::memory_order_relaxed));
     // FNX_ZB_DRAIN: the pages this fill read out of the model's mapping, handed straight back. A streamed slot's rows
     // are read once and then live on the tier, so keeping the cache behind them buys the tier nothing while the kernel
     // evicts the engine's own tables to make room for it -- j_zb1's 8.18 GiB in swap and 1,107,632 major faults are
@@ -2730,12 +2819,29 @@ static bool fill_slot(int q) {
     // file rows, or whose own fill just went off, reads the pages when it arrives and loses nothing else.
     if (fnx::seat::zb_lookahead() && !undelivered && q + 1 < NL) {
         const std::vector<Piece>& nx = s.pieces[(size_t) (q + 1)];
+        // B-1c one layer early: a hint for a row the pool is about to hand over is a fetch the drive pays for and
+        // the fill never asks for -- run/20261227-182945 priced an unwanted hint's bytes at +3,610.7 ms of the
+        // receiving layer's own prewarm. The look is one acquire-load per piece, and the rows that stay in the list
+        // are the only ones that fill can still miss. With the pool road shut the list is nx itself, unchanged.
+        std::vector<Piece> nx_need;
+        const std::vector<Piece>* hint_in = &nx;
+        if (tier_pool) {
+            nx_need.reserve(nx.size());
+            for (const Piece& pc : nx) {
+                if (!pc.geo) continue;
+                unsigned char here = 0;
+                const int one = pc.expert;
+                if (pc.pool) (void) pc.pool->ready_mask(&one, &here, 1);
+                if (!here) nx_need.push_back(pc);
+            }
+            hint_in = &nx_need;
+        }
         unsigned long long nx_bytes = 0;
-        for (const Piece& pc : nx)
+        for (const Piece& pc : *hint_in)
             if (pc.geo) nx_bytes += (unsigned long long) pc.len;
         if (nx_bytes) {
             const double t_next = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
-            hint_streamed_rows(q + 1, nx);
+            hint_streamed_rows(q + 1, *hint_in);
             fnx::load_add("l2pf: next layer rows prewarmed from the file", fnx::load_ms() - t_next, (long long) nx_bytes);
         }
     }

@@ -33,6 +33,12 @@
 #     L2_DYN_FILE       -> FNX_L2_DYN_FILE           （grow でも未設定 = エンジン既定 1。0 にすると Step 2A のファイル昇格だけ止まる）
 #     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （grow 既定 256 行 / 1 回。エンジン既定は 16 行。64 pairs の swap 実測 p50
 #                                                       7.7 ms なので 4 倍でも境界停止は約 31 ms、需要への追従を 4 倍化する）
+#     L2_DYN_N          -> FNX_L2_DYN_N              （grow 既定 256 pairs / 1 回。エンジン既定は 64 pairs（l2_offload.hpp:75-79）。
+#                                                       FILE_N を 256 に上げても swap が「64 pairs」で止まり続けた実測がこれ
+#                                                       （logs/tmp/s8z_b1bd1_bench.log:72 他、PLAN には FNX_L2_DYN_FILE_N=256 が
+#                                                       载っているのに 64 pairs 止まり）。総枠が FILE_N を食う側なので、両方を
+#                                                       256 に揃えて初めて 256 行が動く。64 pairs の実測 p50 7.4-8.5 ms なので
+#                                                       4 倍でも境界停止は約 31-34 ms = round 単価と同オーダー）
 #   Step 8z B-1 / B-4 で増えたノブと同じ流儀で、内訳測定用も名前を渡したときだけ載せる（未設定 = エンジン既定不変）:
 #     ZB_PF_DIRECT      -> FNX_ZB_PF_DIRECT          （grow でも未設定 = エンジン既定 1。0 で Prefill を従来の cold pool 経由へ即戻し）
 #     L3_FAST_PIN       -> FNX_L3_FAST_PIN           （grow でも未設定 = エンジン既定 1。0 で l3_pool の lock-free pin /
@@ -45,9 +51,12 @@
 #     L3_CHUNK_MIB      -> FNX_L3_CHUNK_MIB          （grow でも未設定 = エンジン既定 64 MiB / chunk。l3_pool.hpp:234 の床ジャスト判定を左右する）
 #     PF_TIMING         -> FNX_PF_TIMING             （1 で pass 末に Prefill 内訳。grow 既定 off）
 #     LOAD_TRACE        -> FNX_LOAD_TRACE            （1 で起動・cold 行切断の計測。grow 既定 off）
-#     PF_PASS           -> FNX_PF_PASS               （grow でも未設定 = ラッパ既定 2（run_strata_tp.sh:319）。cold 行の段 read を
-#                                                       1 pass に束ねる数。engine は 1..8 以外を throw する（prefill.cu:1147）ので
-#                                                       範囲ごとここで絞る）
+#     PF_PASS           -> FNX_PF_PASS               （grow 既定 4。cold 行の段 read を 1 pass に束ねる数で、実測が
+#                                                       long-A 38.18 -> 29.59 s / long-B 30.20 -> 25.82 s（Prefill 22.88 s =
+#                                                       1.05 s / 1024 new tok）と -16〜25% 速く、2080 Ti 空き 736 / 754 MiB・
+#                                                       5070 空き 1,565 MiB で OOM なし（logs/tmp/s8z_b1bd1_bench.log の pass2 と
+#                                                       pass4 を同長で比較）。未設定ならラッパ既定 2（run_strata_tp.sh:319）。
+#                                                       engine は 1..8 以外を throw する（prefill.cu:1147）ので範囲ごとここで絞る）
 #     L2_GIB            -> FNX_L2_GIB                （grow でも未設定 = ラッパ既定 8.0（run_strata_tp.sh:130）。5070 アレーナの
 #                                                       上限 GiB で小数可（l2_offload.cu:2275/:2438 の env_num）。C++ 側は読めない値
 #                                                       で例外を投げ 5070 ティアその物が消える（同 :2450-2452 の "l2: card off"）
@@ -79,7 +88,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-d08102f2476dd90421a95ff193c74b93}"    # logs/tmp/s8z_b1b_d1_gateB.txt（Step 8z B-1b / D-1 の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-f65dbe60c31d7c710f5c9f175b624efa}"    # logs/tmp/s8z_b1c_gateB.txt（Step 8z B-1c の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -109,7 +118,8 @@ EVAL_SET="${EVAL_SET:-$TOOLS/l8_bench_online_heldout.jsonl}"
 GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_ZB_CUT_PARALLEL
             FNX_ZB_LOOKAHEAD FNX_ZB_CLUSTER_MIN_ROWS
             FNX_ZB_BANK_COOL FNX_ZB_SWAP_FLOOR_MIB FNX_L3_CAP_MIB FNX_ZB_PF_DIRECT FNX_L3_FAST_PIN
-            FNX_L2_DYN_FILE FNX_L2_DYN_FILE_N FNX_L2_INIT_HOT FNX_L2_DYN_WARMUP FNX_L2_DYN_WARMUP_LOOKS
+            FNX_L2_DYN_FILE FNX_L2_DYN_FILE_N FNX_L2_DYN_N FNX_L2_INIT_HOT FNX_L2_DYN_WARMUP
+            FNX_L2_DYN_WARMUP_LOOKS
             FNX_PF_DELTA_SWAP FNX_PF_DELTA_FOLD FNX_PF_DELTA_FOLD_SEAT FNX_PF_DELTA_FOLD_DEC
             FNX_PF_DELTA_FOLD_MIB FNX_PF_DELTA_FOLD_SRC
             FNX_TAP_SPEC FNX_TAP_OUT FNX_TAP_MAX_SAMPLES
@@ -397,10 +407,18 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # （grow log 4697-4699 の 64 pairs）なので、4 倍の 256 pairs でも quiet boundary 停止は約 31 ms = round 単価と同オーダー。
     # 枠を 4 倍して需要への追従を速くする（エンジン既定は 16 行 / 1 回）。
     if [ -z "${L2_DYN_FILE_N+x}" ]; then L2_DYN_FILE_N=256; defaulted+=(L2_DYN_FILE_N=256); fi   # エンジン既定 16 行 -> 256 行 / 1 回のファイル昇格
+    # FNX_L2_DYN_N: 64 pairs -> 256 pairs / 1 回の総入替枠。FILE_N を 256 に上げた 2026-12-31 の 8010 でも swap は
+    # 「l2: dyn: swap: 64 pairs」で止まり続けた（logs/tmp/s8z_b1bd1_bench.log:72 / :80 / :87 / :94、PLAN には
+    # FNX_L2_DYN_FILE_N=256 が载っている）。総枠 dyn_swap_n()（engine/src/split/src/l2_offload.hpp:75-79）が
+    # ファイル昇格の行数を内側から食うので、需要 9,258 行/card へ 64 行/look で一周しないまま cover% で張り付く
+    # のと同じ構図が swap 側に残っていた。64 pairs の実測は 7.4-8.5 ms / 45.0 ms（cold 初回）で、4 倍でも quiet
+    # boundary 停止は約 31-34 ms = round 単価と同オーダー。 FILE_N と同じ 256 に揃えて、初めて 256 行が動く。
+    if [ -z "${L2_DYN_N+x}" ]; then L2_DYN_N=256; defaulted+=(L2_DYN_N=256); fi   # エンジン既定 64 pairs -> 256 pairs / 1 回
     bench_knob ZB_HYDRATE_ROWS FNX_ZERO_BOOT_HYDRATE_ROWS int || true
     bench_knob L3_CAP_MIB FNX_L3_CAP_MIB int || true
     bench_knob L2_DYN_FILE FNX_L2_DYN_FILE bit || true
     bench_knob L2_DYN_FILE_N FNX_L2_DYN_FILE_N int || true
+    bench_knob L2_DYN_N FNX_L2_DYN_N int || true
     # Step 8z B-1 / B-4 の撤退ノブと内訳測定ノブ。grow では既定で何も立てない（= エンジン既定がそのまま B-1/B-4 の ON 値）。
     # 0 を渡すとそれぞれの撤退経路（Prefill を pool 経由へ戻す / refill を seat 順へ戻す / 初回ウォーム窓を閉じる）に入り、
     # classic へ switch すると GROW_KNOBS が必ず env -u で消す。
@@ -417,10 +435,16 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     bench_knob L3_CHUNK_MIB FNX_L3_CHUNK_MIB int || true
     bench_knob LOAD_TRACE FNX_LOAD_TRACE bit || true
     bench_knob PF_TIMING FNX_PF_TIMING bit || true
-    # 速度ギャップの実測に使う 2 本（2026-12-31 の logs/tmp/s8z_post_b1b4_gap_audit.md で決まった）。grow でも既定では
-    # 何も立てない = ラッパ側の既定（PF_PASS は run_strata_tp.sh:319 の 2、L2_GIB は同 :130 の 8.0）のまま。PF_PASS は
-    # engine が 1..8 以外を throw して起動を止める（prefill.cu:1147）ので範囲ごとここで絞り、L2_GIB は小数を通す
-    # （l2_offload.cu:2275 / :2438 の env_num。読めない値は例外になって 5070 ティアごと消えるため、数値のみ）。
+    # 速度ギャップの実測に使う 2 本（2026-12-31 の logs/tmp/s8z_post_b1b4_gap_audit.md で決まった）。
+    # PF_PASS: grow 既定は 4。cold 行の段 read を 1 pass に束ねる数で、同一マシンの同長比較の実測が
+    # long-A（17,445 tok / 0 reused）38.18 -> 29.59 s、long-B（22,386 tok）30.20 -> 25.82 s = Prefill 22.88 s
+    # （1.05 s / 1024 new tok）と -16〜25%（logs/tmp/s8z_b1bd1_bench.log の b1bd1_pass2 と b1bd1_pass4）。VRAM は
+    # 2080 Ti 空き 736 / 754 MiB、5070 空き 1,565 MiB で OOM なし完走。PF_PASS は engine が 1..8 以外を throw して
+    # 起動を止める（prefill.cu:1147）ので範囲ごとここで絞り、未設定なら従来どおりラッパ既定 2（run_strata_tp.sh:319、
+    # `${STRATA_TP_PF_PASS:-${FNX_PF_PASS:-2}}` なのでここで export した値がそのまま载る）。
+    # L2_GIB は grow では依然既定に触れない（ラッパ既定 8.0、run_strata_tp.sh:130）。小数を通すのは
+    # l2_offload.cu:2275 / :2438 の env_num で、読めない値は例外になって 5070 ティアその物が消えるため数値のみ。
+    if [ -z "${PF_PASS+x}" ]; then PF_PASS=4; defaulted+=(PF_PASS=4); fi   # ラッパ既定 2 -> 4 pass / Prefill（実測比 -16〜25%）
     bench_knob PF_PASS FNX_PF_PASS int 1 8 || true
     bench_knob L2_GIB FNX_L2_GIB num 1 16 || true
     if [ ${#defaulted[@]} -gt 0 ]; then

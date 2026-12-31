@@ -29,8 +29,9 @@ namespace fnx {
 
 // how many counter names one run may register; past that a name is dropped rather than grown into a heap. 24 of
 // these were live when Step 8z B-1b added "prefill: cold rows taken from the file's own pool rows", which would have
-// left exactly no room for the next one -- silently, which is the worst kind of drop an operator can chase.
-inline constexpr int LOAD_TRACE_SLOTS = 26;
+// left exactly no room for the next one -- silently, which is the worst kind of drop an operator can chase. B-1c's
+// "l2pf: slot rows taken from the pool instead of the file" is the name after that.
+inline constexpr int LOAD_TRACE_SLOTS = 27;
 
 namespace load_trace_detail {
 

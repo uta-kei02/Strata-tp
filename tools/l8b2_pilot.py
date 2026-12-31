@@ -122,7 +122,7 @@ MOTHER_DEFAULT = ("/run/media/utamaru/68B64B4FB64B1D46/AI/models/Qwen3.8-Flash-N
 # The stage leaf is a symlink into
 # build_sm75, so Gate B moving is what moves it; the
 # shipping binary next door is never touched.
-STAGE_MD5_WANTED = "d08102f2476dd90421a95ff193c74b93"   # Gate B of Step 8z B-1b / D-1 (logs/tmp/s8z_b1b_d1_gateB.txt)
+STAGE_MD5_WANTED = "f65dbe60c31d7c710f5c9f175b624efa"   # Gate B of Step 8z B-1c (logs/tmp/s8z_b1c_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 
 # The solver's interpreter.  l8b2_distill.py needs torch and gguf; the interpreter that starts this pilot need not

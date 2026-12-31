@@ -860,6 +860,178 @@ static void t13_fast_pin_under_eight_threads() {
     verdict("t13 fast pin, eight threads, both roads");
 }
 
+// 14 ------------------------- B-1c: a tier fill copies the pool instead of walking the file
+//
+//  A streamed slot has no page-locked original under FNX_ZERO_BOOT, so its fill used to read every row out of the
+//  model's mapping even when the cold pool beside it was already holding that very row -- logs/tmp/s8z_b1bd1_bench.log
+//  printed "l2pf: slot rows prewarmed from the file 18.57 GiB" per pass beside "prompt found 0 of 0 rows already
+//  here". copy_if_ready() is the door B-1c opens: one look, one copy, one give-back. Four things have to be true of
+//  it before a fill may stand in front of a decode, and both pin roads (FNX_L3_FAST_PIN on and off) are graded:
+//
+//    1. it never builds, maps, claims or evicts for a row that is not there -- a miss answers false and costs a
+//       branch, so the pool's bound stays the decode's;
+//    2. for a row that IS there the bytes are the source's own, byte for byte, which is what makes a pool row and a
+//       file row interchangeable in a slot;
+//    3. a buffer that is not the pool's fixed width is refused WITHOUT writing, so a shape mismatch cannot corrupt a
+//       page-locked line by overflowing or under-filling it;
+//    4. the reference always comes back with keep=true: a fill is never the reason a resident row leaves the pool,
+//     not once, not over four hundred copies on a full bound.
+static void t14_a_fill_copies_the_pool_instead_of_walking_the_file() {
+    for (int road = 0; road < 2; ++road) {
+        const bool fast = (road == 0);
+        const std::string w = std::string("14 ") + (fast ? "fast pin" : "lock road");
+        Src src;
+        Al al;
+        const std::size_t bound_rows = 4;
+        auto p = make_pool(src, al, kExperts, bound_rows * kRow, kRow);
+        p.set_fast_pin(fast);
+        std::vector<char> dst(kRow, 0);
+
+        // (a) an unbuilt row answers false, and not one byte or chunk moves
+        std::fill(dst.begin(), dst.end(), (char) 0xA5);
+        check(!p.copy_if_ready(3, dst.data(), kRow), w + ": a: an ABSENT row is not copyable from the pool");
+        check(dst[0] == (char) 0xA5 && dst[kRow - 1] == (char) 0xA5, w + ": a: and the caller's line is as it was");
+        check(src.fills.load() == 0, w + ": a: the source was not asked for a byte");
+        check(al.calls.load() == 0, w + ": a: no chunk was mapped for a look");
+        fnx::l3::Stats s0 = p.stats();
+        check(s0.built == 0 && s0.dropped == 0 && s0.mapped_bytes == 0, w + ": a: the pool is as empty as it was");
+        check(s0.peek_hits == 0 && s0.peek_miss == 1,
+              w + ": a: the look is counted, which is the number the operator's line reads");
+
+        // (b) once the decode has built the row, the fill gets the file's own bytes at memory speed
+        const char* row = ask(p, 3, nullptr);
+        check(row != nullptr, w + ": b: the decode built row 3 the ordinary way");
+        if (row) p.release(3);
+        std::fill(dst.begin(), dst.end(), (char) 0x5A);
+        check(p.copy_if_ready(3, dst.data(), kRow), w + ": b: the same row answers a fill's copy true");
+        (void) matches(dst.data(), 3, w + ": b");
+        fnx::l3::Stats s1 = p.stats();
+        check(s1.built == 1 && s1.dropped == 0, w + ": b: a copy rebuilds nothing and drops nothing");
+        check(s1.peek_hits == 1 && s1.peek_miss == 1, w + ": b: the hit is counted exactly once");
+        check(s1.row_bytes == kRow, w + ": b: and the width the pool fixed at its first build is the caller's width");
+
+        // (c) any other width is a shape this engine does not have: false, and not one byte written
+        std::fill(dst.begin(), dst.end(), (char) 0x33);
+        check(!p.copy_if_ready(3, dst.data(), kRow - 1), w + ": c: a narrower line is refused");
+        check(!p.copy_if_ready(3, dst.data(), kRow + 1), w + ": c: so is a wider one");
+        check(dst[0] == (char) 0x33 && dst[kRow - 1] == (char) 0x33, w + ": c: neither wrote a byte into it");
+        check(p.state_of(3) == fnx::l3::Pool::READY, w + ": c: and the row stayed where the decode left it");
+
+        // (d) the full bound: four hundred copies, and not one row evicted. The same walk with keep=false sweeps
+        // the decode's rows out (the case the release() comment names); keep=true means the only way a row leaves
+        // this pool is an ask for a row that is not in it.
+        for (int e = 0; e < (int) bound_rows; ++e) {
+            if (e == 3) continue;
+            const char* r = ask(p, e, nullptr);
+            check(r != nullptr, w + ": d: the bound fills up");
+            if (r) p.release(e);
+        }
+        long long answered = 0;
+        for (int i = 0; i < 100; ++i)
+            for (int e = 0; e < (int) bound_rows; ++e)
+                if (p.copy_if_ready(e, dst.data(), kRow)) {
+                    ++answered;
+                    (void) matches(dst.data(), e, w + ": d");
+                }
+        check(answered == (long long) bound_rows * 100, w + ": d: every copy answered with the bound full");
+        fnx::l3::Stats s2 = p.stats();
+        check(s2.dropped == 0, w + ": d: not one drop, so the decode still owns every row it had");
+        check(s2.mapped_bytes == bound_rows * kRow, w + ": d: the bound is the size it was");
+        check(s2.pinned_rows == 0, w + ": d: and every reference came back");
+
+        // (e) a row the decode is holding is still copyable: the copy borrows a second reference and returns it,
+        // and the holder keeps its own -- which is the whole reason the copy is safe mid-read.
+        const char* held = nullptr;
+        check(p.ensure(2, &held) == (int) fnx::l3::OK && held, w + ": e: the decode holds row 2 open");
+        check(p.copy_if_ready(2, dst.data(), kRow), w + ": e: a fill copies a row the decode is holding");
+        (void) matches(dst.data(), 2, w + ": e");
+        check(p.stats().pinned_rows == 1, w + ": e: afterwards only the holder is holding");
+        p.release(2);
+        check(p.state_of(2) == fnx::l3::Pool::READY, w + ": e: and the holder's row is still there when it lets go");
+        verdict("t14 a fill copies the pool instead of walking the file");
+    }
+}
+
+// 15 ------------------------- B-1c against a bound that is churned under it
+//
+//  The bench's worst case: the tier streams a layer while the decode asks rows the bound has no room for, so the
+//  pools are being evicted at the same moment the fills are copying out of them. The shape is sized so the pressure
+//  is continuous rather than accidental: eight seats, four rows the fills pre-build and twelve more rows both sides
+//  keep asking for -- twenty rows wanting eight seats, so no moment of the run has the bound at rest (a desk watches
+//  220+ builds and 210+ drops cross 3,200 copies without one wrong byte). Eight fill threads
+//  copy while one churner moves the bound underneath them. What may never happen, on either pin road: a copy that
+//  answers true holds anything but its own row's bytes, and a reference nobody gave back.
+static void t15_copies_and_evictions_in_the_same_bound() {
+    for (int road = 0; road < 2; ++road) {
+        const bool fast = (road == 0);
+        const std::string w = std::string("15 ") + (fast ? "fast pin" : "lock road");
+        Src src;
+        Al al;
+        auto p = make_pool(src, al, kExperts, 8 * kRow, kRow);
+        p.set_fast_pin(fast);
+        // the four rows a streamed slot really streams: built once, before anyone races, so the fills start on hits
+        for (int e = 0; e < 4; ++e) {
+            const char* r = ask(p, e, nullptr);
+            check(r != nullptr, w + ": the fills' own rows are in the pool before the race starts");
+            if (r) p.release(e);
+        }
+
+        std::atomic<int> bad{0}, hits{0}, looks{0};
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> fillers;
+        for (int t = 0; t < 8; ++t)
+            fillers.emplace_back([&] {
+                std::vector<char> buf(kRow, 0);
+                for (int i = 0; i < 400 && !stop.load(std::memory_order_relaxed); ++i) {
+                    const int e = i % 12;   // four rows of the fill's own, eight the churner keeps taking
+                    ++looks;
+                    if (p.copy_if_ready(e, buf.data(), kRow)) {
+                        ++hits;
+                        for (std::size_t j = 0; j < kRow; ++j)
+                            if ((unsigned char) buf[j] != want_byte(e, j)) {
+                                ++bad;
+                                break;
+                            }
+                    }
+                }
+            });
+        std::thread churner([&] {
+            const char* out = nullptr;
+            // until the fills are done, not a fixed count: a churn that stopped before the copies did would be a
+            // queue of copies with nothing racing it, which is the one thing this case exists to not measure
+            for (int i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+                const int e = 4 + (i % 16);  // twenty rows wanting eight seats: no moment is the bound at rest
+                if (p.ensure(e, &out, true) == (int) fnx::l3::OK && out) p.release(e);
+            }
+        });
+        for (std::thread& t : fillers) t.join();
+        stop.store(true, std::memory_order_relaxed);
+        churner.join();
+
+        check(bad.load() == 0, w + ": not one of " + std::to_string(hits.load()) + " copies out of " +
+                                   std::to_string(looks.load()) + " looks read another row's bytes");
+        check(hits.load() > 0, w + ": and the fills really did land on rows the pools held");
+        fnx::l3::Stats s = p.stats();
+        check(s.pinned_rows == 0, w + ": every reference came back (" + std::to_string(s.pinned_rows) + " left)");
+        check(s.size_mismatch == 0, w + ": and not one row arrived at a width the pool had not fixed");
+        check(s.refused_source == 0, w + ": the churner's file answered every row it was asked");
+        check(al.live.load() == (int) s.chunks, w + ": every chunk is accounted for");
+        // every row still sitting READY must answer a copy byte-exact: the two roads left the same pool
+        int still_ready = 0;
+        std::vector<char> dst(kRow, 0);
+        for (int e = 0; e < (int) kExperts; ++e) {
+            if (p.state_of(e) != fnx::l3::Pool::READY) continue;
+            ++still_ready;
+            check(p.copy_if_ready(e, dst.data(), kRow), w + ": a resident row still answers after the churn");
+            (void) matches(dst.data(), e, w + ": after the churn");
+        }
+        check(still_ready > 0, w + ": the churn left rows behind to check");
+        std::printf("   (%s: looks=%d hits=%d bad=0 ready=%d built=%llu dropped=%llu refused=%llu)\n", w.c_str(),
+                    looks.load(), hits.load(), still_ready, s.built, s.dropped, s.refused);
+        verdict("t15 copies and evictions in one bound");
+    }
+}
+
 int main() {
     t1_states();
     t2_refusals();
@@ -874,6 +1046,8 @@ int main() {
     t11_ready_mask_is_a_filter_not_a_reference();
     t12_fast_pin_and_the_lock_road_answer_alike();
     t13_fast_pin_under_eight_threads();
+    t14_a_fill_copies_the_pool_instead_of_walking_the_file();
+    t15_copies_and_evictions_in_the_same_bound();
     if (fails) {
         std::printf("l3_pool_test: %d FAIL\n", fails);
         return 1;

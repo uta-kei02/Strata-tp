@@ -3744,17 +3744,21 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
             }
         }
         if (pools) {
-            // Step 8z B-1b / D-1's own additions to that line. `peek %llu/%llu` is what the prompt pass found already
-            // here against what it had to cut out of the file -- with B-1b the rows counted in the walk in front of
-            // the cut are only the misses, so hits rising and the prewarm bytes falling is the win, and hits staying
-            // at zero while `built` climbs says the decode never got in front of the prompt at all. `refused` alone
+            // Step 8z B-1b / D-1 / B-1c's own additions to that line. The `%llu of %llu` is every look that asked
+            // these pools before walking the file: the prompt pass's cold rows (B-1b), and since B-1c the tier
+            // stream's slot rows too (src/l2_pf.cu) -- which is why the same bench that printed
+            // "prompt found 0 of 0 rows already here" beside "l2pf: slot rows prewarmed from the file 18.57 GiB"
+            // now says what was really found. With the filters in, the rows counted in a walk in front of the cut
+            // are only the misses, so hits rising and the prewarm bytes falling is the win, and hits staying at zero
+            // while `built` climbs says the decode never got in front of the prompt at all. `refused` alone
             // could not tell an operator anything useful (5,737,245 of them in one run, no reason attached): the
             // three-way split says whether the bound is too small (room), whether the file cannot answer (source) or
             // whether threads are simply beating each other to the same row (building).
             std::fprintf(stderr,
                          "fnx: l3: pool: %zu pools hold %llu of %llu MiB page-locked, %d ready / %d building / %d "
                          "pinned rows; %llu built, %llu dropped, %llu refused since boot"
-                         " (room %llu, source %llu, building %llu), prompt found %llu of %llu rows already here"
+                         " (room %llu, source %llu, building %llu), the prompt pass and the tier's fills found"
+                         " %llu of %llu rows already here"
                          " (fast pin %s); the prompt pass cuts %s\n",
                          pools, (unsigned long long) (agg.mapped_bytes >> 20), (unsigned long long) (agg.cap_bytes >> 20),
                          agg.ready_rows, agg.building_rows, agg.pinned_rows, agg.built, agg.dropped, agg.refused,

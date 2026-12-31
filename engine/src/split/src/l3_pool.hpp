@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -368,6 +369,36 @@ public:
             hits += r ? 1 : 0;
         }
         return hits;
+    }
+
+    // Step 8z B-1c: the tier's streamed fill asks the same question in the shape it actually needs -- here is a
+    // line, put this row's bytes into it if they are already sitting in this pool's page-locked RAM. One look, one
+    // copy, one give-back: peek() pins the row so no eviction can move it under the copy, and release() hands it
+    // back with keep=true so a fill is never the reason the decode loses a row it is living on.
+    //
+    // Why the tier asks at all: under FNX_ZERO_BOOT a streamed expert has no page-locked original, so every row a
+    // layer streams walked the model's mapping -- logs/tmp/s8z_b1bd1_bench.log with B-1b already in shows
+    // "l2pf: slot rows prewarmed from the file 18.57 GiB/pass" (92.86 GiB and 7,191.8 ms on a cold long-A) while
+    // these same 96 pools held 16,088 ready rows and the prompt line said "0 of 0", because the rows a prefill
+    // filters out are the prefill's own cold rows and the tier's slot rows never went near the pool. The bytes in
+    // front of the copy are the whole cost here: a pool row arrives at memory speed, the same row out of a cold
+    // mapping arrives at 1.37 GiB/s across four threads (l2_pf.cu:2417-2421).
+    //
+    // False is a real answer, not a failure: the row is not here, or its width is not the caller's buffer, and the
+    // caller cuts it out of the file exactly as it always did. Nothing is claimed, no chunk is mapped, no victim is
+    // picked -- so this can sit in front of a hot copy loop without spending the bound the decode owns.
+    bool copy_if_ready(int expert, char* dst, std::size_t len) {
+        if (!dst || len == 0) return false;
+        const char* row = nullptr;
+        if (peek(expert, &row) != (int) OK || !row) return false;   // peek() counted the hit or the miss
+        // A READY row had its width fixed by the first build (take_row_locked, under mu_), and every row of one
+        // pool is that same width; the acquire inside try_pin() is what makes the value visible to this thread.
+        // A caller whose buffer is any other width is asking a shape this engine does not have, and writing an
+        // unmeasured number of bytes into someone else's page-locked line is worse than saying no.
+        const bool exact = (len == row_bytes_);
+        if (exact) std::memcpy(dst, row, len);
+        release(expert);   // keep = true: the bytes are the file's, and this pool's bound stays the decode's
+        return exact;
     }
 
     // for a desk: the state a row is in, right now
