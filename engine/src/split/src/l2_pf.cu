@@ -18,6 +18,7 @@
 #include "l8_tap.hpp"   // FNX_TAP_SPEC: the seats whose activations a desk run wants, and the tier step that answers them
 #include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
 #include "l4_bank.hpp"   // FNX_L4_PF_BANK: a streamed slot's row can come out of a cut bank instead of the platter
+#include "l2_pf_min_rows.hpp"   // FNX_L2_PF_MIN_ROWS: when a pass is too short for the tier's stream to pay for itself
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -128,6 +130,11 @@ struct S {
     bool ltake[NL] = {};
     int taken = 0, n_arena = 0, n_stream = 0;
     size_t stream_bytes = 0;
+    // FNX_L2_PF_MIN_ROWS (Step 8z generalized M1): the pass length below which this tier does not stream at all,
+    // decided once (so a bench of six passes compares against one number rather than six) and frozen for the run.
+    // -1 = not decided yet, 0 = no gate: exactly the old build, where the only rows bound is MAXT at plan() below.
+    int gate_rows = -1;
+    fnx::l2pf::GateShape gate_shape;   // what an auto answer was made of, so the boot line can name its inputs
     // FNX_PF_DELTA_SWAP and FNX_PF_DELTA_FOLD: what a pass decided lives in that pass's own SwapPass / FoldPass
     // locals (pf_pass_stats.hpp), planned into them and printed from them. They sat in this struct until
     // run/20261222-074007/s3bon:158-172, where three `0 streamed 0 MiB` passes went on printing the warm pass's
@@ -1651,6 +1658,39 @@ void fold_apply_plane(S& s, int l, int t, int which, const void* x, float* out, 
 
 }  // namespace
 
+// FNX_L2_PF_MIN_ROWS (Step 8z generalized M1): is a pass of this length worth the tier's stream at all? The tier does
+// not stream what a prompt routes to, it streams what its slots can hold, and a 69-token prompt paid 6,200.3 ms of
+// slot fills for 7,368 rows to answer the 381 experts a layer had been asked for (logs/tmp/
+// s8z_tier1_ple_oculink_probe.txt:14 / :19, where the cards' own cut of the same prompt cost 3,528.0 ms in 3,084
+// calls). Below the gate a pass takes the resident-only road this file already serves for M3-1 -- the cards' own
+// zb_direct and cold_ip paths cut exactly the experts the router picked -- and above it the tier streams as it always
+// has. The threshold comes out of the model's own shape and this run's measured p_cold (l2_pf_min_rows.hpp) rather
+// than a constant tuned on one machine, and classic gets no gate at all: with FNX_ZERO_BOOT=0 the answer is 0, so
+// `rows < 0` is false for every pass and a classic plan() is byte for byte the plan() of the build before this one.
+// The line below it is not printed for classic either, for exactly the same reason: it would be new bytes.
+int short_pass_gate_rows(S& s, const int* const* l1_slots) {
+    if (s.gate_rows >= 0) return s.gate_rows;
+    const fnx::l2pf::GateCfg cfg = fnx::l2pf::parse_gate_cfg(std::getenv("FNX_L2_PF_MIN_ROWS"), fnx::zero_boot());
+    if (cfg.mode == fnx::l2pf::kGateAuto) {
+        s.gate_shape = fnx::l2pf::auto_gate_shape(NEXP, TOPK, MAXT,
+                                                 fnx::l2pf::cold_fraction(l1_slots, NCARD, NL, NEXP));
+        s.gate_rows = s.gate_shape.rows;
+    } else if (cfg.mode == fnx::l2pf::kGateManual) {
+        s.gate_rows = cfg.manual > 1000000LL ? 1000000 : (int) cfg.manual;   // longer than any pass the engine holds
+    } else {
+        s.gate_shape.nexp = NEXP, s.gate_shape.topk = TOPK, s.gate_shape.maxt = MAXT;
+        s.gate_rows = 0;
+    }
+    if (fnx::zero_boot()) {   // a grow boot has to be able to explain the number it picked; classic says nothing
+        if (cfg.garbage)
+            std::fprintf(stderr,
+                         "fnx: l2pf: short-pass gate: FNX_L2_PF_MIN_ROWS='%s' is neither auto nor a number, taking auto\n",
+                         cfg.raw.c_str());
+        std::fprintf(stderr, "%s\n", fnx::l2pf::gate_line(cfg, &s.gate_shape).c_str());
+    }
+    return s.gate_rows;
+}
+
 bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     S& s = g();
     Ctx& c = const_cast<Ctx&>(ctx());
@@ -1664,6 +1704,13 @@ bool plan(Model& m, int rows, int nk, bool stream, const int* const* l1_slots) {
     // over. The rows bound below then gives up streaming, never the tier: resident-only only needs rows >= 1. Only the
     // dropped case changes, so a pass asked for while the copies are still in place is bit for bit what it was.
     if (do_stream && rows < MAXT && l2::ctx().dropped) do_stream = false;
+    // FNX_L2_PF_MIN_ROWS: the same give-up one floor higher, for the tier's own cost rather than for handed-back
+    // copies. Nothing else about the pass changes: do_stream=false is the resident-only ask plan() already serves
+    // (the comment above this pair), so the slots keep whatever size the last streaming pass gave them, every
+    // layer's take() stays at zero rows, and the cards answer the routed experts the way they answer them with no
+    // tier at all. With the gate off short_pass_gate_rows() answers 0 and this line is false for every pass there
+    // has ever been, which is what keeps the classic road and the FNX_L2_PF_MIN_ROWS=0 road the same road.
+    if (do_stream && rows < short_pass_gate_rows(s, l1_slots)) do_stream = false;
     s.pass = false;
     s.filled_to = -1;   // a new pass fills its slots from the first layer again
     s.ran_layer = -1;   // ... and no layer of this pass has closed one yet (layer_in reads that pair)

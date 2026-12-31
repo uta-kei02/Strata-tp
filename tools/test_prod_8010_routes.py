@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "6d6f1ee1bf8e3f1d75761008e8bd7256"                   # logs/tmp/s8z_b1cfix_gateB.txt（Step 8z B-1c fix の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "74b9d3a2f959db58fb15cba0012ba7e3"                   # logs/tmp/s8z_gen_m1_gateB.txt（Step 8z 汎用化 M1 の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       "FNX_L3_CAP_MIB": "8192",
                       "FNX_L2_DYN_FILE_N": "256",
@@ -62,7 +62,17 @@ GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # the wall clock, and it fit: 736 / 754 MiB free on the 2080 Tis and 1,565 MiB on the 5070,
                       # no OOM anywhere in the case. The engine throws outside 1..8 (prefill.cu:1147), which in
                       # production is the auto-fallback to classic for nothing -- so the bound is checked here.
-                      "FNX_PF_PASS": "4"}
+                      "FNX_PF_PASS": "4",
+                      # Step 8z generalized M1: the tier's stream does not follow the routing, it walks the pass's
+                      # slots, so a 69-token prompt paid 6,200.3 ms of slot fills for 7,368 streamed rows to answer
+                      # the 381 experts a layer had been asked for, against 3,528.0 ms / 3,084 calls of the cards'
+                      # own cut (logs/tmp/s8z_tier1_ple_oculink_probe.txt:14 / :19 -- 92% of that pass was bytes the
+                      # cards were never going to run). "auto" asks the model instead of a constant tuned on this
+                      # box: l2_pf_min_rows.hpp inverts the coupon-collector U(R) over NEXP / TOPK and the run's own
+                      # measured p_cold, and the engine prints the arithmetic it used. 0 is the old build (MAXT
+                      # alone), a positive number is the operator's own floor, and classic resolves to no gate at all
+                      # even when nobody names it, which is what keeps a classic plan byte for byte what it was.
+                      "FNX_L2_PF_MIN_ROWS": "auto"}
 # The pool bound went 8,192 -> 4,096 when Step 8z B-1 (src/prefill.cu's FNX_ZB_PF_DIRECT) took the cold rows of
 # the PROMPT road off the pinned pool, and back to 8,192 when the 230-turn run on top of B-1 measured what the
 # DECODE alone needs (logs/tmp/s8z_post_b1b4_gap_audit.md). 4,096 MiB / 48 layers is one 85.33 MiB slice =
@@ -442,6 +452,138 @@ class ControllerPlanTestCase(unittest.TestCase):
         self.assertIn("STRATA_TP_HOME=%s" % os.path.join(self.root, "Strata"), plan)
         self.assertIn("STRATA_TP_CONF=%s" % os.path.join(self.root, "strata_tp.prod.conf"), plan)
         self.assertIn("--daemon", plan)
+
+    def test_the_short_pass_gate_is_named_for_grow_and_refused_when_junk(self):
+        """FNX_L2_PF_MIN_ROWS has three answers and the launcher admits exactly those three.
+
+        auto / -1 / 0 / a positive whole number up to 8,192 -- the engine reads the same three shapes
+        (src/l2_pf_min_rows.hpp's parse_gate_cfg) and prints one line naming the threshold it picked, but a typo
+        must not ride into a production boot: the engine falls back to auto for a spelling it cannot read, and a
+        bench would then compare an unknown gate against a known one. So the range and the shape are refused here
+        with rc=66, the same way every other measurement knob is.
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        # unset is grow's own answer, and the plan says where it came from
+        self.assertIn("FNX_L2_PF_MIN_ROWS=auto", plan_of())
+        # a named number wins over the default, and so does the off switch and the auto alias
+        for value in ("auto", "-1", "0", "128", "8192"):
+            plan = plan_of({"L2_PF_MIN_ROWS": value})
+            self.assertIn("FNX_L2_PF_MIN_ROWS=%s" % value, plan,
+                          "the operator's %s never reached the grow environment\n%s" % (value, plan))
+            self.assertIn("grow bench knob: FNX_L2_PF_MIN_ROWS=%s" % value,
+                          self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_PF_MIN_ROWS": value}).stdout,
+                          "the plan has to say which name carried %s" % value)
+        # naming it empty is "ask the engine", which for grow means no line of its own at all
+        emptied = plan_of({"L2_PF_MIN_ROWS": ""})
+        self.assertNotIn("FNX_L2_PF_MIN_ROWS=", emptied,
+                         "an emptied gate must reach the engine as nothing, not as grow's auto\n%s" % emptied)
+        for garbage in ("twelve", "12x", "256rows", "-- auto", "8193", "-2"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_PF_MIN_ROWS": garbage})
+            self.assertEqual(bad.returncode, 66,
+                             "%s is not one of auto / -1 / 0..8192, and rc=66 is the answer\n%s"
+                             % (garbage, bad.stdout + bad.stderr))
+            self.assertIn("L2_PF_MIN_ROWS", bad.stderr + bad.stdout)
+
+    def test_classic_strips_the_measurement_knobs_and_the_launcher_ones_too(self):
+        """A fallback that inherits a knob is a fallback that fails twice (the probe measured exactly that).
+
+        GROW_KNOBS was written for the zero-boot switches. The probe's auto-fallback died for a different reason:
+        the launcher's own numbers (MLOCK / SWAP / CPU share) and the instrumentation switches were still in the
+        environment, and classic either refuses them or comes up dark (logs/tmp/s8z_tier1_ple_oculink_probe.txt
+        :35's exit=1 and :49's fallback failure). CLASSIC_STRIP is one list, and both start_classic paths -- the
+        named switch and the automatic fallback -- go through it.
+        """
+        for knob in ("FNX_ZB_DRAIN", "FNX_ZB_DRAIN_FLOOR_MIB", "FNX_L2_PF_TIMING", "FNX_L2_PF_MIN_ROWS",
+                     "FNX_DEC_PROF", "FNX_DEC_PROF_EVERY", "FNX_DEC_STATS", "FNX_DEC_STATS_EVERY",
+                     "STRATA_TP_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT",
+                     "STRATA_TP_L2_PF_TIMING", "STRATA_TP_DEC_PROF", "STRATA_TP_DEC_PROF_EVERY",
+                     "STRATA_TP_DEC_STATS", "STRATA_TP_DEC_STATS_EVERY"):
+            self.assertIn(knob, self.classic_plan()["classic"])
+            self.assertIn("-u %s" % knob, self.classic_plan()["classic"],
+                          "%s is not stripped for classic" % knob)
+            self.assertNotIn("%s=" % knob, self.classic_plan()["classic"],
+                             "%s is still being set for classic" % knob)
+        # a fallback goes through the same start_classic, so the same list has to cover it: no second strip table
+        with open(CTL) as handle:
+            text = handle.read()
+        self.assertEqual(text.count("for k in \"${CLASSIC_STRIP[@]}\""), 1,
+                         "the strip list has to stay in one place, or the two roads drift")
+        self.assertNotIn('for k in "${GROW_KNOBS[@]}"', text,
+                         "start_classic may not go back to the narrow list: CLASSIC_STRIP is the one that covers classic")
+
+    def classic_plan(self):
+        """The two classic plans, in one place: the named switch and the plain start of the classic route."""
+        cache = getattr(self, "_classic_plan_cache", None)
+        if cache is None:
+            cache = {}
+            for tag, argv in (("classic", ("start", "classic")), ("switch", ("switch", "classic"))):
+                got = self.ctl(*(argv + ("--dry-run",)))
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                lines = [one for one in got.stdout.splitlines() if "run_strata_prod_8010.sh" in one]
+                self.assertTrue(lines, "no classic launch plan for %s:\n%s" % (tag, got.stdout))
+                cache[tag] = lines[0]
+            self._classic_plan_cache = cache
+        return cache
+
+    def test_wait_health_gives_up_when_the_launcher_dies(self):
+        """A launcher that exited is not a launcher that is slow: waiting 900 s for it is the bug, not the cure.
+
+        The probe measured it end to end -- the grow launcher printed exit=1 eleven and a half seconds in, and
+        wait_health still sat out the whole GROW_HEALTH_WAIT_S of 900 s with 8010 down
+        (logs/tmp/s8z_tier1_ple_oculink_probe.txt:35). The function now takes the pid it started as a second
+        argument and returns as soon as /proc says it is gone, while the limit itself stays exactly where it was.
+        """
+        with open(CTL) as handle:
+            text = handle.read()
+        start = text.index("wait_health() {")
+        end = text.index("\n}\n", start) + 3
+        src = text[start:end]
+        self.assertIn('"${2:-}"', src, "wait_health has to take a pid it watches (and still work without one)")
+        self.assertIn('alive "$watch"', src, "the liveness test is the same /proc one the rest of the controller uses")
+        self.assertIn('wait_health "$GROW_HEALTH_WAIT_S" "$pid"', text,
+                      "start_grow has to hand wait_health the launcher it just started")
+        self.assertIn('wait_health "$GROW_HEALTH_WAIT_S" "$cpid"', text,
+                      "start_classic has to hand wait_health the server it just started")
+
+        harness = ("set -u\n"
+                   "say() { printf '[harness] %s\\n' \"$*\"; }\n"
+                   "alive() { [ -n \"${1:-}\" ] && [ -d \"/proc/$1\" ]; }\n"
+                   "health_code() { printf '000'; }\n"
+                   + src + "\n")
+        # the launcher dies 0.3 s in, while the health wait was told to sit for an hour
+        died = run(["bash", "-c", harness + "sleep 0.3 &\ndead=\"$!\"\n"
+                    "t0=\"$(date +%s)\"\nwait_health 3600 \"$dead\"; rc=$?\nt1=\"$(date +%s)\"\n"
+                    "printf 'rc=%s waited=%s\\n' \"$rc\" \"$((t1 - t0))\"\n"], timeout=120)
+        self.assertEqual(died.returncode, 0, died.stdout + died.stderr)
+        found = re.search(r"rc=(\d+) waited=(\d+)", died.stdout)
+        self.assertTrue(found, "the harness never reported:\n%s" % died.stdout)
+        self.assertEqual(found.group(1), "1", "a dead launcher has to be a failure, not a wait:\n%s" % died.stdout)
+        self.assertLessEqual(int(found.group(2)), 8,
+                             "the abort came back too late to be an abort: %s s\n%s" % (found.group(2), died.stdout))
+        self.assertIn("もう居ません", died.stdout, "the operator has to be told which pid died:\n%s" % died.stdout)
+
+        # a health that answers 200 is still a success, with or without a watched pid
+        up = run(["bash", "-c", harness + "health_code() { printf '200'; }\n"
+                  "wait_health 3600; printf 'rc=%s\\n' \"$?\"\n"], timeout=60)
+        self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
+        self.assertIn("rc=0", up.stdout, "a healthy server is still healthy:\n%s" % up.stdout)
+
+        # and with the pid alive, the limit is what closes the wait -- the old behaviour, untouched
+        waits = run(["bash", "-c", harness + "sleep 60 &\nalive_pid=\"$!\"\n"
+                     "t0=\"$(date +%s)\"\nwait_health 4 \"$alive_pid\"; rc=$?\nt1=\"$(date +%s)\"\n"
+                     "kill \"$alive_pid\" 2>/dev/null\nprintf 'rc=%s waited=%s\\n' \"$rc\" \"$((t1 - t0))\"\n"],
+                    timeout=120)
+        self.assertEqual(waits.returncode, 0, waits.stdout + waits.stderr)
+        found = re.search(r"rc=(\d+) waited=(\d+)", waits.stdout)
+        self.assertTrue(found, "the harness never reported:\n%s" % waits.stdout)
+        self.assertEqual(found.group(1), "1", "a live launcher still times out on the limit:\n%s" % waits.stdout)
+        self.assertGreaterEqual(int(found.group(2)), 3,
+                                "the limit is not a polling interval: it waited %s s\n%s"
+                                % (found.group(2), waits.stdout))
 
     def test_grow_plan_composes_the_proven_knobs(self):
         got = self.ctl("start", "zeroboot-grow", "--dry-run")

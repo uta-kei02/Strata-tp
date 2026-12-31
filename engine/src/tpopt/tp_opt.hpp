@@ -22,12 +22,14 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(__linux__)
 #include <cerrno>
@@ -403,3 +405,227 @@ inline void watchdog_thread() {
 }
 
 }  // namespace tpopt
+
+// ============================================================================================ fnx::mem (Step 8z generalized M1)
+//
+// The host-RAM budget as arithmetic a test can feed. Everything above reads /proc inside the formula (meminfo() at
+// tp_opt.hpp:79-95, and the same straight read at memlock.hpp:142-144), so every figure it produced could only ever
+// be read back off the one machine that made it. The planner below takes a snapshot in and hands a plan out, so the
+// same code answers for a 128 GiB box under a 112 GiB cgroup, a 32 GiB box running a PLE-less MoE on one card, and
+// the 61 GiB box it was calibrated on (logs/tmp/s8z_generalized_design_spec.md §2.3, whose five rows this file's
+// unit test re-derives number for number).
+//
+// The correction that made a new shape necessary, in one line: "self" is not the process's VmRSS and not the
+// cgroup's memory.current. The kernel counts reclaimable pages as MemAvailable, and a clean page cache is
+// reclaimable - which is exactly where a warm model's 48 GiB sits - so a self that carries the resident total bills
+// that cache twice: once for not being available, once for being ours. On the probe that arithmetic printed
+// "host RAM ceiling 56.0 GiB ... 15.9 GiB is left, and this start needs 12.0 + 4.0 = 16.0 GiB" and refused a boot
+// that had 20.9 GiB free (logs/tmp/s8z_tier1_ple_oculink_probe.txt:23). What the kernel cannot take back is pinned,
+// anonymous and shared memory - VmLck + RssAnon + RssShmem. That sum is self_nonreclaimable_bytes() below, and it is
+// the only "self" in this planner.
+//
+// M1 moves no caller: model.cpp:2325-2375 still asks tpopt::ram_allowance_gib(), so a classic boot and a grow boot
+// behave byte for byte as they did until M2 replaces that guard with this plan. Header only, no CUDA, no GPU, no
+// syscall: the unit test feeds all four machines in as arguments.
+namespace fnx {
+namespace mem {
+
+// one GiB, so a caller that read KiB out of /proc has one place to divide
+constexpr double kPlanGib = 1024.0 * 1024.0 * 1024.0;
+
+// The bytes of this process the kernel cannot take back. NOT VmRSS, NOT memory.current: a clean page cache is
+// reclaimable and MemAvailable already knows it, so folding those bytes into self charges them twice (the review's
+// point, and the reason the old allowance could refuse a start that had room).
+inline unsigned long long self_nonreclaimable_bytes(unsigned long long vm_lck, unsigned long long rss_anon,
+                                                    unsigned long long rss_shmem) {
+    return vm_lck + rss_anon + rss_shmem;
+}
+
+// what the box looks like from the inside at the moment the plan is asked for
+struct MemSnap {
+    double mem_total_gib = 0.0;             // /proc/meminfo MemTotal
+    double mem_avail_gib = 0.0;             // ... MemAvailable (a clean cache counts as available, by design)
+    double self_nonreclaimable_gib = 0.0;   // self_nonreclaimable_bytes() / kPlanGib, in this process's pages
+    double cgroup_mem_max_gib = 0.0;        // cgroup memory.max; 0 = no cgroup cap to honour (a bare box)
+};
+
+// what the model wants, in the same units
+struct ModelSnap {
+    double tok_embd_gib = 0.0;   // token_embd.weight: 322.1 MiB here (dims [2560, 248320] IQ4_XS), and far less than
+                                 // the PLE on every Qwen3.8 build - which is why it must never be the one that starves
+    double ple_gib = 0.0;        // per_layer_token_embd.weight: 27,466.0 MiB here; 0.0 for a PLE-less MoE
+    int ncard = 1;               // NCARD: FNX_L3_CAP_MIB is per card, so the account carries ncard times it
+};
+
+// the operator's hand on the arithmetic: every field is auto (< 0 / unset) unless they named it, which is what lets
+// one build run on a machine nobody has measured without inventing a number nobody can explain
+struct PlanEnv {
+    double cap_gib = 0.0;       // the whole-box ceiling; 0 = tpopt::mem_cap_gib() (STRATA_TP_MEM_CAP_GIB, else 56)
+    double mlock_gib = -1.0;    // STRATA_TP_MLOCK_MAX_GIB: <0 auto, 0 lock nothing, N lock at most N GiB of tables
+    double l3_cap_mib = -1.0;   // FNX_L3_CAP_MIB, per card: <0 auto, N that many MiB on every card
+    bool strict = true;         // the guard's voice: refuse when the plan does not fit the room
+};
+
+struct Plan {
+    bool known = false;        // false when MemTotal / MemAvailable could not be read: no verdict, and no refusal
+    double cap_eff = 0.0;      // the cap that won: the cgroup's, or the operator's when there is no cgroup
+    double hard = 0.0;         // min(MemTotal, cap_eff): a cap above the RAM in the box cannot be spent
+    double self = 0.0;         // what this process holds that the kernel cannot take back
+    double others = 0.0;       // the rest of the box, self excluded (the double-deduction fix)
+    double room = 0.0;         // hard - others: the number the guard compares the need against
+    double anon = 0.0;         // the engine's own anonymous working set, which is what lands in swap when it is out
+    double tables = 0.0;       // tok_embd + ple: the tables a locked host stops faulting for
+    double mlock = 0.0;        // how much of `tables` the plan can lock inside `room`
+    double l3_total = 0.0;     // the cold pool's bound across the cards
+    double l3_per_card = 0.0;  // ... and the number that goes into FNX_L3_CAP_MIB
+    double need = 0.0;         // mlock + l3_total + anon
+    double left = 0.0;         // room - need: negative exactly when refused
+    int ncard = 1;
+    bool cgroup_bound = false;    // the cap came from cgroup memory.max rather than from the operator
+    bool mlock_auto = false, l3_auto = false, l3_grew = false;
+    bool partial_tables = false;  // only a prefix of the tables fits: embed keeps costing milliseconds, so say so
+    bool refused = false;
+};
+
+inline double plan_clamp(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
+
+// The plan, in one pass, from three snapshots and nothing else:
+//   cap_eff = min(cgroup memory.max when there is one, the operator's ceiling)
+//   hard    = min(MemTotal, cap_eff)
+//   others  = max(0, MemTotal - MemAvailable - self_nonreclaimable)      clean cache is not anybody's debt
+//   room    = hard - others
+//   anon    = max(1.5, 0.04 * hard)                                      the measured shape of the engine's own
+//                                                                        anonymous set (the probe's [anon] 6.18 GiB
+//                                                                        plus [heap] 1.78 GiB sat at 8 GiB of swap, so
+//                                                                        the floor is the 1.5 GiB a PLE-less build
+//                                                                        needs and the share is 4% of the box)
+//   l3      = clamp(0.15 * hard, 2, min(24, 0.30 * hard))                a pool bound is not an allocation:
+//                                                                        l3_pool.hpp:549-561 maps a chunk only when a
+//                                                                        row is asked for and free_rows_ is empty, so
+//                                                                        a generous bound costs nothing until the
+//                                                                        pool is really full
+//   mlock   = min(tables, room - l3 - anon)                              tables before pool: an unlocked table costs
+//                                                                        4.3-5.8 ms a window in embed (the probe's
+//                                                                        decprof), a cold row costs milliseconds in
+//                                                                        wait_l3 at the very worst
+//   need    = mlock + l3 + anon, and refused iff strict and need > room
+//   left    = room - need; when the plan leaves more than 8 GiB idle the pool takes half of it, once, up to the
+//             same min(24, 0.30 * hard) bound - and only when the operator did not name the number themselves
+inline Plan plan(const MemSnap& mem, const ModelSnap& mdl, const PlanEnv& env) {
+    Plan p;
+    p.ncard = mdl.ncard > 0 ? mdl.ncard : 1;
+    p.tables = (mdl.tok_embd_gib > 0.0 ? mdl.tok_embd_gib : 0.0) + (mdl.ple_gib > 0.0 ? mdl.ple_gib : 0.0);
+    if (mem.mem_total_gib <= 0.0 || mem.mem_avail_gib <= 0.0) return p;   // unread /proc: the caller must not refuse
+    p.known = true;
+    const double op_cap = env.cap_gib > 0.0 ? env.cap_gib : 56.0;
+    p.cgroup_bound = mem.cgroup_mem_max_gib > 0.0 && mem.cgroup_mem_max_gib < op_cap;
+    p.cap_eff = p.cgroup_bound ? mem.cgroup_mem_max_gib : op_cap;
+    p.hard = p.cap_eff < mem.mem_total_gib ? p.cap_eff : mem.mem_total_gib;
+    p.self = mem.self_nonreclaimable_gib > 0.0 ? mem.self_nonreclaimable_gib : 0.0;
+    const double held = mem.mem_total_gib - mem.mem_avail_gib;
+    p.others = held - p.self > 0.0 ? held - p.self : 0.0;
+    p.room = p.hard - p.others;
+    p.anon = 0.04 * p.hard > 1.5 ? 0.04 * p.hard : 1.5;
+    // the pool's bound: 30% of the box, never more than 24 GiB, and never under 2 GiB unless the box cannot pay 2
+    const double l3_bound = 0.30 * p.hard < 24.0 ? 0.30 * p.hard : 24.0;
+    const double l3_floor = l3_bound < 2.0 ? l3_bound : 2.0;
+    p.l3_auto = env.l3_cap_mib < 0.0;
+    if (p.l3_auto)
+        p.l3_total = plan_clamp(0.15 * p.hard, l3_floor, l3_bound);
+    else
+        p.l3_total = (env.l3_cap_mib / 1024.0) * (double) p.ncard;   // the knob is per card; the account is not
+    // what the tables may take is what is left after the pool and the anonymous set, and never more than the tables
+    p.mlock_auto = env.mlock_gib < 0.0;
+    const double budget = p.room - p.l3_total - p.anon > 0.0 ? p.room - p.l3_total - p.anon : 0.0;
+    p.mlock = p.mlock_auto ? (p.tables < budget ? p.tables : budget)
+                           : (env.mlock_gib < p.tables ? env.mlock_gib : p.tables);
+    if (p.mlock < 0.0) p.mlock = 0.0;
+    // an idle 8 GiB buys nothing but a deeper pool, and the pool is the one number that grows without costing boot
+    // time, because a row is mapped when it is asked for rather than when the bound was set
+    const double left_before = p.room - (p.mlock + p.l3_total + p.anon);
+    if (p.l3_auto && left_before > 8.0) {
+        const double can = l3_bound - p.l3_total, half = left_before * 0.5;
+        if (can > 0.0) {
+            p.l3_total += half < can ? half : can;
+            p.l3_grew = true;
+        }
+    }
+    p.need = p.mlock + p.l3_total + p.anon;
+    p.left = p.room - p.need;
+    p.l3_per_card = p.l3_total / (double) p.ncard;
+    p.partial_tables = p.tables > 0.0 && p.mlock + 1e-9 < p.tables;
+    p.refused = env.strict && p.need > p.room + 1e-9;
+    return p;
+}
+
+// The one line the engine prints, so an operator can see which number came from where and a bench can grep it. It
+// is built here rather than at the call site because the format is part of the contract (the same reason
+// l2_pf.cu:967 and model.cpp:2351 keep their lines in one place).
+inline std::string plan_line(const Plan& p) {
+    char buf[512];
+    if (!p.known) {
+        std::snprintf(buf, sizeof(buf), "fnx: plan: /proc/meminfo unread: keeping the operator's numbers as they are");
+        return std::string(buf);
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "fnx: plan: cap %.1f GiB%s hard %.1f self %.1f others %.1f room %.1f | tables %.2f lock %.2f %s%s"
+                  " | l3 %.1f total = %.2f/card %s%s anon %.1f | need %.1f left %.1f -> %s",
+                  p.cap_eff, p.cgroup_bound ? " (cgroup memory.max)" : "", p.hard, p.self, p.others, p.room,
+                  p.tables, p.mlock, p.mlock_auto ? "(auto)" : "(named)", p.partial_tables ? " partial-tables" : "",
+                  p.l3_total, p.l3_per_card, p.l3_auto ? "(auto)" : "(named)", p.l3_grew ? " grew-with-room" : "",
+                  p.anon, p.need, p.left, p.refused ? "REFUSED" : "ok");
+    return std::string(buf);
+}
+
+// ------------------------------------------------------------------ the two-stage lock budget
+//
+// memlock.hpp:153-170 hands the budget out in parts order and stops where the budget stops, so an operator under a
+// budget locks the whole of whichever table the list puts first and none of the other. With PLE first - the order
+// model.cpp:2033-2035 has always used, and the order its own comment justifies with a measured 2,996 tokens/s
+// against 160 - an 8 GiB cap buys 8 GiB of PLE and zero of tok_embd, and the token row then faults once per token
+// for the rest of the run. Reversing the order trades that away; a floor does not have to. Every part keeps a floor
+// nobody may take, and only what is left follows the prefix rule that has always run, so both orders keep working
+// and the small table is never the one that starves. M2 wires this to plan_lock(); M1 only proves the arithmetic.
+struct LockSlice {
+    const char* name = "";             // for the log line only
+    unsigned long long bytes = 0;      // the part's own length
+    unsigned long long floor_bytes = 0;  // what it keeps whatever the budget is (0 = exactly today's behaviour)
+};
+
+constexpr unsigned long long kPlanLockPage = 4096;
+// tok_embd's floor is capped at 1 GiB: the table is 322.1 MiB quantised IQ4_XS on this build, but the same weights
+// carried as Q8_0 (or on a wider vocabulary) are bigger, and a floor that fit one quantisation would not be a floor
+constexpr unsigned long long kTokFloorMaxBytes = 1024ULL * 1024ULL * 1024ULL;
+
+inline unsigned long long tok_floor_bytes(unsigned long long tok_bytes) {
+    return tok_bytes < kTokFloorMaxBytes ? tok_bytes : kTokFloorMaxBytes;
+}
+
+inline unsigned long long plan_lock_page(unsigned long long x) { return x / kPlanLockPage * kPlanLockPage; }
+
+// the floors first (each one capped by its own part and by what is left), then the rest in the order the parts are
+// listed. Returns the total handed out; every entry of target is page-sized, so it goes straight to ::mlock.
+inline unsigned long long plan_lock_two_stage(unsigned long long budget_bytes, const std::vector<LockSlice>& parts,
+                                              std::vector<unsigned long long>& target) {
+    target.assign(parts.size(), 0);
+    unsigned long long left = budget_bytes, total = 0;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        unsigned long long want = parts[i].floor_bytes > parts[i].bytes ? parts[i].bytes : parts[i].floor_bytes;
+        want = plan_lock_page(want);
+        if (want > left) want = plan_lock_page(left);
+        target[i] = want;
+        left -= want;
+        total += want;
+    }
+    for (size_t i = 0; i < parts.size() && left >= kPlanLockPage; ++i) {
+        const unsigned long long room = parts[i].bytes - target[i];
+        const unsigned long long take = plan_lock_page(room < left ? room : left);
+        target[i] += take;
+        left -= take;
+        total += take;
+    }
+    return total;
+}
+
+}  // namespace mem
+}  // namespace fnx

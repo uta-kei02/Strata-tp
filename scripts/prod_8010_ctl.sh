@@ -68,7 +68,15 @@
 #                                                       上限 GiB で小数可（l2_offload.cu:2275/:2438 の env_num）。C++ 側は読めない値
 #                                                       で例外を投げ 5070 ティアその物が消える（同 :2450-2452 の "l2: card off"）
 #                                                       ので、数と範囲だけ通す）
-#   起動環境に載った FNX_* は out/run_strata_tp.sh:826 が run.json の "env" へ写すので、計画と実測の両方に残る。
+#     L2_PF_MIN_ROWS    -> FNX_L2_PF_MIN_ROWS        （grow 既定 auto。5070 ストリームは routing を追わず slot を流すため、
+#                                                       短文 pass は自分の取り分を稼げないまま 19 GiB を通す（実測:
+#                                                       69 tok の pass 5 で slot fills 6,200.3 ms / 7,368 行に対して card
+#                                                       側の切断は 3,528.0 ms / 3,084 行 = 92% が無駄。logs/tmp/
+#                                                       s8z_tier1_ple_oculink_probe.txt:14 / :19）。auto はしきい値を
+#                                                       NEXP / TOPK / 実測 p_cold から決める（l2_pf_min_rows.hpp §3.2）で、
+#                                                       0 = 無効（従来の MAXT 下限のみ）、正整数 = 手動固定。エンジン側は
+#                                                       classic（FNX_ZERO_BOOT=0）では auto にしないので既定でも 1 バイト
+#                                                       も変わらない。auto / -1 / 0..8192 以外（rc=66）
 #   C++ 側は読めない値を黙って既定へ戻す（env_int）か例外でティアを閉じる（env_num）ので、数で無い値はここで rc=66 ではねる。
 #   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が数値・範囲で無い
 set -euo pipefail
@@ -95,7 +103,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-6d6f1ee1bf8e3f1d75761008e8bd7256}"    # logs/tmp/s8z_b1cfix_gateB.txt（Step 8z B-1c fix の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-74b9d3a2f959db58fb15cba0012ba7e3}"    # logs/tmp/s8z_gen_m1_gateB.txt（Step 8z 汎用化 M1 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -135,6 +143,17 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             FNX_PF_TIMING FNX_PF_ROWS FNX_LOAD_TRACE FNX_L3_CHUNK_MIB FNX_PF_PASS FNX_L2_GIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
+# classic へ渡さない物は GROW_KNOBS では足りない（2026-12-31 の Step 1 実測で、grow 起動の 11.5 s 失敗から自動
+# フォールバックした 8010 が、同じ環境変数を道連れにしてもう一度落ちた: logs/tmp/
+# s8z_tier1_ple_oculink_probe.txt:35 の exit=1 と :49 のフォールバック失敗）。計装ノブ（内訳を出すと Prefill が
+# 暗くなる）と、ラッパ側が同名 env で読む実測値（MLOCK / SWAP / CPU 配分）まで同じ账号で消す。switch classic と
+# 自動フォールバックは start_classic() の 1 本を通るので、ここが 1 箇所であれば両方に効く。
+CLASSIC_STRIP=("${GROW_KNOBS[@]}"
+                FNX_ZB_DRAIN FNX_ZB_DRAIN_FLOOR_MIB FNX_L2_PF_TIMING FNX_L2_PF_MIN_ROWS
+                FNX_DEC_PROF FNX_DEC_PROF_EVERY FNX_DEC_STATS FNX_DEC_STATS_EVERY
+                STRATA_TP_MLOCK_MAX_GIB STRATA_TP_MEM_SWAP_MAX STRATA_TP_CPU_PCT STRATA_TP_L2_PF_TIMING
+                STRATA_TP_DEC_PROF STRATA_TP_DEC_PROF_EVERY STRATA_TP_DEC_STATS STRATA_TP_DEC_STATS_EVERY)
+
 DRY=0
 SAY_PREFIX="[ctl8010]"
 say() { printf '%s %s\n' "$SAY_PREFIX" "$*"; }
@@ -172,14 +191,24 @@ post_status() {   # post_status <path> -> JSON 1 行
     curl -s -m 20 -X POST -H 'content-type: application/json' -d '{"action":"status"}' \
         "http://127.0.0.1:$PROD_PORT$1" 2>/dev/null || printf '{}'
 }
-wait_health() {   # wait_health <limit_s> -> 200 なら 0
-    local limit="$1" t0 now code
+# wait_health <limit_s> [watch_pid] -> 200 なら 0。第 2 引数を渡すと、その pid が消えた時点で待打ちにする。
+# 待打ち無しの待ち切りは Step 1 実測で露呈した: launcher は 11.5 s で exit=1 に死んだのに wait_health は
+# GROW_HEALTH_WAIT_S の 900 s を待ち切り（logs/tmp/s8z_tier1_ple_oculink_probe.txt:35）、その 15 分あいだ 8010 は
+# 止まったまま、自動フォールバックも同じ環境変数で道連れに失敗した（同 :49）。/proc から居なくなっている pid の
+# 返事を health に聞いても無駄なので、健康確認の上限（limit）はそのままに、死ぬ方はすぐに返す。
+wait_health() {
+    local limit="$1" watch="${2:-}" t0 now code tries=0
     t0="$(date +%s)"
     while :; do
         code="$(health_code)"
         [ "$code" = "200" ] && return 0
+        if [ -n "$watch" ] && ! alive "$watch"; then
+            say "health: ${code} / 起動した pid=$watch はもう居ません（${tries} 回の検査で打ち切り）"
+            return 1
+        fi
         now="$(date +%s)"
         [ $((now - t0)) -ge "$limit" ] && { say "health: ${code}（${limit} s 待った）"; return 1; }
+        tries=$((tries + 1))
         sleep 5
     done
 }
@@ -322,6 +351,16 @@ bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [�
             *) : ;;                                              # 整数形も数値として認める（8 = 8.0）
         esac
     else
+        # auto 系（FNX_L2_PF_MIN_ROWS）: "auto" / "-1" は「エンジンがモデル実測から決める」という意味の文字列なので、
+        # 数値扱いする前に通す。数値を渡したときは通常の int として下の範囲検査へ落ちる（0 = 無効、正整数 = 手動固定、
+        # C++ 側は読めない値を auto へ倒して 1 行言うが、typo はここで止めるのがこの運用の流儀）。
+        if [ "$mode" = auto ]; then
+            case "$raw" in
+                auto|AUTO|-1) GROW_ENV+=("$eng=$raw")
+                              say "grow bench knob: $eng=$raw（$op で設定済み）"
+                              return 0 ;;
+            esac
+        fi
         case "$raw" in
             ''|*[!0-9-]*) die "$op=$raw は整数でありません" 66 ;;
         esac
@@ -454,6 +493,13 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     if [ -z "${PF_PASS+x}" ]; then PF_PASS=4; defaulted+=(PF_PASS=4); fi   # ラッパ既定 2 -> 4 pass / Prefill（実測比 -16〜25%）
     bench_knob PF_PASS FNX_PF_PASS int 1 8 || true
     bench_knob L2_GIB FNX_L2_GIB num 1 16 || true
+    # FNX_L2_PF_MIN_ROWS（Step 8z 汎用化 M1）: pass が短すぎると 5070 が自分で流す分を稼げないので、その線を
+    # モデル実測（NEXP / TOPK と、この run の p_cold）から引く。grow 既定は auto で、0 にすると従来の MAXT 下限
+    # だけ、正整数で手動固定。しきい値の根拠その物は l2_pf_min_rows.hpp と engine の 1 行ログが出す
+    # （"fnx: l2pf: short-pass gate auto: rows<102 streams nothing (...)"）。classic はこのノブを auto にしない
+    # （FNX_ZERO_BOOT=0 では gate 0）ので、switch classic では CLASSIC_STRIP が必ず env -u で消す。
+    if [ -z "${L2_PF_MIN_ROWS+x}" ]; then L2_PF_MIN_ROWS=auto; defaulted+=(L2_PF_MIN_ROWS=auto); fi
+    bench_knob L2_PF_MIN_ROWS FNX_L2_PF_MIN_ROWS auto 0 8192 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi
@@ -511,7 +557,7 @@ start_grow() {
         ${extra[@]+"${extra[@]}"} >>"$GROW_LOG" 2>&1 &
     local pid="$!"; printf '%s\n' "$pid" >"$GROW_PID"
     say "grow 起動: launcher pid=$pid / ログ -> $GROW_LOG"
-    if ! wait_health "$GROW_HEALTH_WAIT_S"; then
+    if ! wait_health "$GROW_HEALTH_WAIT_S" "$pid"; then
         say "grow 起動失敗: 直後のログ末尾"
         tail -n 12 "$GROW_LOG" 2>/dev/null | sed 's/^/    | /' || true
         return 1
@@ -535,7 +581,7 @@ start_classic() {
     local no_loop="$1" port_arg=(--port "$PROD_PORT")
     [ "$PROD_PORT" = "8010" ] && port_arg=()          # 既定のときは logs/prod_8010.opts の復旧慣例を生かす
     local strip=() k
-    for k in "${GROW_KNOBS[@]}"; do strip+=(-u "$k"); done
+    for k in "${CLASSIC_STRIP[@]}"; do strip+=(-u "$k"); done
     say "classic: $CLASSIC_HOME / conf $CLASSIC_CONF"
     say "PLAN: env ${strip[*]} STRATA_TP_HOME=$CLASSIC_HOME STRATA_TP_CONF=$CLASSIC_CONF $PROD_LAUNCHER --daemon ${port_arg[*]-}"
     if [ "$DRY" = 1 ]; then
@@ -544,10 +590,16 @@ start_classic() {
         return 0
     fi
     [ -x "$PROD_LAUNCHER" ] || die "ラッパがありません: $PROD_LAUNCHER" 60
+    # 起動に成功したときだけ pidfile が書き換わるので、「前回の pid」と比べられるあいだだけ wait_health に渡す。
+    # 書き換えられていないなら（wrapper が自前の子を残して抜けた等）従来どおり待ち切りだけに頼る。
+    local old_cpid="" new_cpid="" cpid=""
+    old_cpid="$(pid_from_file "$PROD_PID" 2>/dev/null || true)"
     env "${strip[@]}" STRATA_TP_HOME="$CLASSIC_HOME" STRATA_TP_CONF="$CLASSIC_CONF" \
         "$PROD_LAUNCHER" --daemon ${port_arg[@]+"${port_arg[@]}"}
     say "classic 起動: $(cat "$PROD_PID" 2>/dev/null || echo pidfile 未読)"
-    if ! wait_health "$GROW_HEALTH_WAIT_S"; then return 1; fi
+    new_cpid="$(pid_from_file "$PROD_PID" 2>/dev/null || true)"
+    if [ -n "$new_cpid" ] && [ "$new_cpid" != "$old_cpid" ]; then cpid="$new_cpid"; fi
+    if ! wait_health "$GROW_HEALTH_WAIT_S" "$cpid"; then return 1; fi
     say "health: 200"
     save_route classic
     [ "$no_loop" = 1 ] || say "classic では成長ループを起動しません（差分のない母艦だから）"
