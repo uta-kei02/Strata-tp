@@ -2603,9 +2603,19 @@ long long mib_env(const char* name, long long dflt) {
 void Model::prepare_cold_pools() {
     // the same bound the host RAM ceiling was checked against some seconds earlier, read the same way, so the two
     // moments cannot state different numbers about one boot (fnx::seat::cold_budget_mib)
-    const size_t cap_all = (size_t) fnx::seat::cold_budget_mib(4096) * (1ull << 20);
+    // Step 8z M2-bugfix (Bug A): the division that cuts that bound into one pool per layer moved into
+    // fnx::seat::cold_pool_sizing() with it, so the bound, the pool count and the verdict below are one arithmetic and
+    // a desk test can call the same function without a card (lifecycle_sim_test.cpp phase 1). The 2027-01-01 8010
+    // boot is what asked for the verdict: FNX_L3_CAP_MIB=auto answered 7 for a card -- a GiB figure returned under a
+    // MiB name, tpopt/tp_opt.hpp:846 -- cap came out at 152,917 bytes, and the run served a 17,445-token prompt with
+    // "96 pools hold 0 of 13 MiB page-locked" and 3,453,200 refusals while both cards answered
+    // "344064 expert rows ... zero because neither RAM nor the file could give them"
+    // (.../grow_state_8010/strata-tp.log:33242-33243, :34228-34237).
+    const long long cap_mib = fnx::seat::cold_budget_mib(4096);
+    const fnx::seat::ColdPoolSizing budget = fnx::seat::cold_pool_sizing(cap_mib, NL, 0);
+    const size_t cap_all = (size_t) budget.cap_all_bytes;
     const size_t chunk = (size_t) mib_env("FNX_L3_CHUNK_MIB", 64) * (1ull << 20);
-    const size_t cap = cap_all / (size_t) NL;   // one bound per layer, so a card cannot spend its whole budget on one
+    const size_t cap = (size_t) budget.cap_bytes;   // one bound per layer, so a card cannot spend its whole budget on one
     if (!cap || !chunk) {
         std::fprintf(stderr, "fnx: zero boot: no cold expert pool (%s over %d layers, %lld MiB chunks): every cold row stays where it is\n",
                      size_text((double) cap_all).c_str(), NL, (long long) (chunk / (1ull << 20)));
@@ -2635,6 +2645,15 @@ void Model::prepare_cold_pools() {
                                    : (why ? why : "and the file cannot answer that row"));
                 continue;
             }
+            // The fail-fast (Step 8z M2-bugfix): a pool whose bound is positive but smaller than ONE row of the layer
+            // it belongs to cannot hold anything, and without this line it starts anyway and refuses every ask in
+            // silence -- l3_pool answers "room" and the published table keeps the seat's zeroed bytes, so the run
+            // answers zeros for the rest of its life (strata-tp.log:34228-34229). FNX_L3_CAP_MIB=0 is the named
+            // "no cold rows" answer and already returned above; this is the unnamed, impossible middle.
+            const fnx::seat::ColdPoolSizing seat =
+                fnx::seat::cold_pool_sizing(cap_mib, NL, (unsigned long long) (gs + ds));
+            if (seat.too_small)
+                throw std::runtime_error(fnx::seat::cold_pool_too_small_line(seat, c.dev, l));
             std::unique_ptr<ColdPool> cp(new ColdPool());
             cp->geo = rg;
             cp->dev = c.dev;

@@ -838,11 +838,27 @@ inline const Plan& boot_plan(bool refresh = false) {
 
 // The pools' bound in MiB per card as the plan decided it. 0 means the plan could not read the box, and a caller with
 // no number of its own then keeps the default it has always had.
-inline long long boot_l3_cap_mib() {
-    const Plan& p = boot_plan();
+//
+// Plan::l3_per_card is GiB -- plan_line() prints it as "%.2f/card" in the same unit as the cap, the lock and the
+// anonymous set (engine/src/tpopt/tp_opt.hpp:573) -- while FNX_L3_CAP_MIB and fnx::seat::cold_budget_mib() speak
+// whole MiB per card (src/zero_boot.hpp:225-252). The two units meet here and nowhere else, and returning the GiB
+// figure under the MiB name is the whole of Bug A: the 2027-01-01 8010 grow boot planned "l3 14.0 total = 7.02/card
+// (auto)" (logs ... grow_state_8010/strata-tp.log:33199), sized 96 pools "of 0 MiB each" from it (:33242-:33243),
+// and ended the run with "96 pools hold 0 of 13 MiB page-locked ... 0 built, ... 3453200 refused since boot"
+// (:34237) -- every cold row refused for lack of room, and both cards answering "344064 expert rows ... zero because
+// neither RAM nor the file could give them" (:34228-:34229). A unit test could not catch that by comparing itself
+// with itself, so the magnitude is asserted in absolute MiB now (engine/src/split/tools/lifecycle_sim_test.cpp).
+// The conversion on its own, so a plan a test handed in can be asked the same question a boot asks its memo -- the
+// desk tests below are not allowed to write the GiB-to-MiB step out again and hope they got it right.
+inline long long plan_l3_cap_mib(const Plan& p) {
     if (!p.known || p.l3_per_card <= 0.0) return 0;
-    return (long long) p.l3_per_card;   // the knob is whole MiB, and a bound is a bound: floor, never round up
+    const double mib = p.l3_per_card * 1024.0;   // GiB -> MiB: the plan answers GiB, the knob is MiB
+    if (!(mib >= 1.0)) return 0;                 // less than one MiB is no bound at all, not a bound of 0 rows
+    if (mib > (double) LLONG_MAX) return LLONG_MAX;
+    return (long long) mib;                      // the knob is whole MiB, and a bound is a bound: floor, never round up
 }
+
+inline long long boot_l3_cap_mib() { return plan_l3_cap_mib(boot_plan()); }
 
 // The lock ceiling the plan can pay for, in GiB. This is the answer for a run with no launcher and therefore no
 // RLIMIT_MEMLOCK to inherit: the same arithmetic, said as a cap instead of as a plan.

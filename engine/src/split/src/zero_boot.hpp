@@ -154,6 +154,34 @@ inline size_t seat_slack_bytes(const std::vector<size_t>& row, int slack_rows) {
     return widest ? (size_t) slack_rows * widest : 0;
 }
 
+// How many rows of this width one prompt stage seats: the promise p.stage_bytes divided by a whole row, because a
+// stage row is the gu half AND the down half (expert_fill.hpp:230-233 explains why a stage row has no single address).
+// Said as a function so the desk can size the same seats the prompt pass sizes (Gate S phase 5 writes real bytes into
+// real offsets); prefill.cu:1778 used to carry the division inline.
+inline size_t stage_cap_rows(size_t stage_bytes, size_t gs, size_t ds) {
+    const size_t row_bytes = gs + ds;
+    return row_bytes ? stage_bytes / row_bytes : 0;
+}
+
+// The two regions of one stage, and the base of seat k inside each. The down region starts after `fit` rows of gu --
+// `fit` being the rows this pass may seat at all, which is where a stage stops being a plain row array and is why the
+// pair has to be computed in one place: prefill.cu:1796-1797 handed the two addresses out from an expression the
+// pf_lease branch had already bent (`pf_lease ? cap : fit`), and a test that guessed the base got a different answer.
+struct StageSeats {
+    char* gu_at = nullptr;
+    char* dn_at = nullptr;
+    size_t cap = 0;
+};
+
+inline StageSeats stage_seats(char* stage, size_t stage_bytes, size_t fit, size_t gs, size_t ds) {
+    StageSeats s;
+    s.cap = stage_cap_rows(stage_bytes, gs, ds);
+    if (!stage) return s;
+    s.gu_at = stage;
+    s.dn_at = stage + fit * gs;
+    return s;
+}
+
 // The seats of one card's window that nobody owns, in slot order, at most max_rows of them. The owner array is the
 // pool's own, read back from the card: an entry below zero is one of the empty seats, and those are the only seats a
 // refill may take -- a seat with an expert in it already has its bytes, and stealing it would evict a hot row.
@@ -260,6 +288,104 @@ inline long long cold_budget_mib(long long dflt = 4096) {
 inline double host_budget_gib(long long cap_mib_per_card, int ncard) {
     if (cap_mib_per_card <= 0 || ncard <= 0) return 0.0;
     return (double) cap_mib_per_card * (double) ncard / 1024.0;
+}
+
+// One card's cold pools, sized by ONE arithmetic instead of by the three expressions that used to sit in
+// Model::prepare_cold_pools (src/model.cpp:2606-2611): the bound the run was given, divided over its layers. Said in
+// one place for the same reason cold_budget_mib() is: the host RAM ceiling checked a number seconds before the pools
+// existed, and a pool sized by a different reading of that number is a pool nobody can explain afterwards. It is also
+// the only way the bound can be tested without a card in sight -- Gate S (engine/src/split/tools/lifecycle_sim_test.cpp)
+// calls this and nothing else, so the phase-1 assertion is the production arithmetic and not a copy of it.
+//
+// The two verdicts are different questions and must not be merged:
+//   no_pool    -- the bound (or a chunk of it) answered 0. FNX_L3_CAP_MIB=0 means "no cold rows at all" and has always
+//                 started anyway, with one line saying so;
+//   too_small  -- the bound is positive but smaller than ONE expert row of this layer. Every ask then refuses with
+//                 l3_pool's own "room" reason and the engine answers zeros from an empty seat without ever naming the
+//                 size. That is Bug A's failure shape: FNX_L3_CAP_MIB came back as 7 (a GiB figure returned under a
+//                 MiB name, tpopt/tp_opt.hpp:846 before the fix) and the boot ran with "96 pools hold 0 of 13 MiB
+//                 page-locked ... 3453200 refused since boot" while both cards reported "344064 expert rows answered
+//                 zero because neither RAM nor the file could give them" (strata-tp.log:34228-34237).
+struct ColdPoolSizing {
+    long long cap_mib_per_card = 0;            // what FNX_L3_CAP_MIB answered, per card
+    int pools = 0;                             // one bound per layer, so NL per card
+    unsigned long long cap_all_bytes = 0;      // that many MiB for the card
+    unsigned long long cap_bytes = 0;          // ... and one pool's share of it
+    unsigned long long row_bytes = 0;          // the row this layer's pool has to seat
+    bool no_pool = false;
+    bool too_small = false;
+};
+
+inline ColdPoolSizing cold_pool_sizing(long long cap_mib_per_card, int nlayers, unsigned long long row_bytes) {
+    ColdPoolSizing s;
+    s.cap_mib_per_card = cap_mib_per_card > 0 ? cap_mib_per_card : 0;
+    s.pools = nlayers > 0 ? nlayers : 0;
+    s.row_bytes = row_bytes;
+    s.cap_all_bytes = s.cap_mib_per_card * 1048576ull;   // MiB -> bytes, the pools' own unit
+    if (!s.pools || !s.cap_all_bytes) {
+        s.no_pool = true;
+        return s;
+    }
+    s.cap_bytes = s.cap_all_bytes / (unsigned long long) s.pools;
+    if (!s.cap_bytes) {
+        s.no_pool = true;   // a bound under one layer's share: the same answer as saying 0
+        return s;
+    }
+    s.too_small = row_bytes > 0 && s.cap_bytes < row_bytes;
+    return s;
+}
+
+// The fail-fast's one line: the three numbers that decided it (the bound a card was given, how many pools it was cut
+// over, and what one row costs) and the three levers that can answer it. Naming only "the pool is too small" would
+// send a desk to a knob that is already sized -- which is exactly the wrong-message trap the refusal at
+// src/prefill.cu:1877-1886 was written to avoid.
+inline std::string cold_pool_too_small_line(const ColdPoolSizing& s, int card, int layer) {
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "fnx: zero boot: card %d layer %d cannot seat one cold expert: FNX_L3_CAP_MIB=%lld MiB for a card "
+                  "divides over %d layers into %llu bytes a pool, and one row of this layer is %llu bytes; the pool "
+                  "would refuse every ask and the cards would answer zeros. Raise FNX_L3_CAP_MIB (auto asks the host "
+                  "RAM planner), give the pools more of STRATA_TP_MEM_CAP_GIB, or say FNX_L3_CAP_MIB=0 for no cold "
+                  "pool at all",
+                  card, layer, s.cap_mib_per_card, s.pools, s.cap_bytes, s.row_bytes);
+    return std::string(buf);
+}
+
+// Is [off, off + bytes) inside a mapping of alloc_bytes that exists at all? Said without touching the pointer, so a
+// null answers false and nothing dereferences it to find that out.
+inline bool seat_fits(const char* base, unsigned long long alloc_bytes, unsigned long long bytes) {
+    return base != nullptr && bytes <= alloc_bytes;
+}
+
+// The two seats of one host cut, checked against the mapping they were handed out of. Every cut between the first
+// seat and the deepest one is inside whenever both of those are, because a layer's seats are taken in k order
+// (src/prefill.cu:1813-1852 hands out gu_at + k*gs and dn_at + k*ds with k rising), so the check costs four
+// comparisons however many rows the layer promised. Addresses, not pointer differences: the same answer, and no
+// undefined comparison when one of the two pointers was never inside anything.
+inline bool seat_pair_fits(const char* map_base, unsigned long long map_bytes, const char* gu_first,
+                           const char* dn_first, const char* gu_last, const char* dn_last, unsigned long long gs,
+                           unsigned long long ds) {
+    if (!map_base || !gu_first || !dn_first || !gu_last || !dn_last) return false;
+    const std::uintptr_t base = (std::uintptr_t) map_base;
+    const std::uintptr_t end = base + (std::uintptr_t) map_bytes;
+    auto inside = [base, end](const char* p, unsigned long long n) {
+        const std::uintptr_t a = (std::uintptr_t) p;
+        return a >= base && a < end && n <= (unsigned long long) (end - a);
+    };
+    return inside(gu_first, gs) && inside(dn_first, ds) && inside(gu_last, gs) && inside(dn_last, ds);
+}
+
+// ... and the line that names the refusal instead of letting the write fault: which road, which card and layer, how
+// many rows it promised, what one row costs and what the mapping it was cut into actually holds.
+inline std::string cut_road_fault_line(const char* road, int card, int layer, long long rows, unsigned long long gs,
+                                       unsigned long long ds, unsigned long long map_bytes) {
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "fnx: zero boot: card %d layer %d: the %s road promised %lld rows of %llu + %llu bytes and the "
+                  "%s stage it cuts into holds %llu bytes; refusing this request instead of writing past the mapping "
+                  "(FNX_ZB_PF_CUT_HOST=0 hands the prompt pass back the cold pool road)",
+                  card, layer, road ? road : "cold cut", rows, gs, ds, road ? road : "cold", map_bytes);
+    return std::string(buf);
 }
 
 // How many tokens the start-up sends down the prompt path to warm it. A normal boot sends 1100, which is long enough
@@ -644,6 +770,41 @@ inline bool zb_pf_direct() {
             return env_int("FNX_ZB_PF_DIRECT", 1) != 0;
         } catch (const std::exception&) {
             return true;
+        }
+    }();
+    return v;
+}
+
+// FNX_ZB_PF_CUT_HOST: where the direct road's seats LIVE, not whether it runs.
+//
+// zb_pf_direct() says a promised row is cut out of the model's own mapping by the host, into the two seats the table
+// pass pointed at. Those seats were the prompt stage -- and the stage has always been allocated by palloc<char>()
+// (src/prefill.cu:1354), which is cudaMalloc (src/pf_common.cuh:46-65): DEVICE memory. The host writing into it is
+// the whole of Bug B. The road existed from Step 8z B-1 but never ran, because in every pass that had ever been
+// measured the tier streamed every row the cards could not answer, so p.cold[l] was empty and no host ever wrote a
+// seat -- strata-tp.log holds not one "prefill: cold rows" line across 1,494 loadtrace blocks. The generalized M1
+// short-pass gate is what made p.cold[l] non-empty for the first time (l2_pf.cu:1725 do_stream=false, 69 rows, layer
+// 0 handing 108 rows back: :34246-:34251), and the process died in libc's __memmove_avx_unaligned_erms with a WRITE
+// into a page that is not there (grow_8010.log:22413, and the same signature at the earlier pid=1285687).
+//
+// On -- the default -- the stage the direct road cuts into is page-locked, mapped HOST memory, so the host write is a
+// write to RAM and the card reads the same bytes over the link, exactly as it reads the page-locked overflow stage
+// (src/prefill.cu:1731-1736) and exactly as a classic boot reads an expert the loader left in host RAM. The bytes
+// cross the link once either way: the cold pool road copied them file -> pool -> stage and then read them from VRAM,
+// which is the same traffic plus one more copy of the same bytes in RAM (the reason B-1 removed the pool). If the
+// page-lock cannot be had, the boot says so once and keeps the device stage AND the cold pool road, so the fall-back
+// is the road every build before B-1 ran.
+//
+// Off -- 0, or FNX_ZB_PF_CUT_HOST=0 with FNX_ZB_PF_DIRECT=1 -- the prompt pass takes the cold pool road back: the
+// seats are the device stage again, the row comes up through l3_pool::ensure() and cudaMemcpyAsync, and the direct
+// road never writes one. That is the one-second retreat for this change, and it is byte for byte the older road.
+// Classic (FNX_ZERO_BOOT off) never reaches any of it: both callers sit inside their own zb_boot branch.
+inline bool zb_pf_cut_host() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_ZB_PF_CUT_HOST", 1) != 0;
+        } catch (const std::exception&) {
+            return true;   // an unreadable setting keeps the safe road, as every other FNX_* switch does
         }
     }();
     return v;

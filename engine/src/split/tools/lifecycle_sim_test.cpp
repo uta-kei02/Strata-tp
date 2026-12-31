@@ -1,0 +1,921 @@
+//  Gate S (Step 8z generalized M2-bugfix): the whole boot, on a desk, with the production arithmetic.
+//
+//  Why this file exists at all. The two bugs it now catches were both in the SEAMS, and every unit test written before
+//  them tested a new helper next to itself:
+//
+//    * Bug A. `boot_l3_cap_mib()` answered `Plan::l3_per_card`, which is GiB, under a name that every reader treats as
+//      MiB (engine/src/tpopt/tp_opt.hpp:841-846 before the fix). A test of `plan()` could not see it, because the plan
+//      is right; a test of `FNX_L3_CAP_MIB`'s parser could not see it, because the parser is right. The boot was wrong
+//      only in the three lines between them, and it served a 17,445-token prompt with "96 pools hold 0 of 13 MiB
+//      page-locked ... 3453200 refused since boot" while both cards answered "344064 expert rows ... zero because
+//      neither RAM nor the file could give them" (.../grow_state_8010/strata-tp.log:33242-33243, :34228-34237).
+//
+//    * Bug B. The prompt stage has always been `palloc<char>()` = cudaMalloc = DEVICE memory (src/prefill.cu:1354,
+//      src/pf_common.cuh:46-65), and FNX_ZB_PF_DIRECT's cut writes its seats FROM THE HOST. The road had existed since
+//      Step 8z B-1 without ever running, because the tier streamed every row a card could not answer -- not one
+//      "prefill: cold rows" line in 1,494 loadtrace blocks. The M1 short-pass gate made `p.cold[l]` non-empty for the
+//      first time (l2_pf.cu:1725, pass 5 of 69 rows, layer 0 handing 108 rows back: :34246-:34251) and the process died
+//      in libc's __memmove_avx_unaligned_erms writing to a page that is not there (grow_8010.log:22413).
+//
+//  So this file runs the boot as a time series and calls ONLY production code for every number in it -- fnx::mem::plan
+//  and plan_l3_cap_mib, fnx::seat::cold_pool_sizing / stage_cap_rows / stage_seats / overflow_reserve /
+//  seat_slack_bytes / seat_pair_fits, fnx::l2pf::parse_gate_cfg / cold_fraction / gate_decide, fnx::fill::Arena,
+//  fnx::l3::Pool, fnx::expert_fill::row_geometry / fill_row / fill_row_split. No formula in this file is a copy of a
+//  formula in the engine; where a seat walk needs control flow (src/prefill.cu:1855-1926) it takes every SIZE from one
+//  of those functions.
+//
+//  Six phases, in the order the boot does them:
+//    1  plan -> FNX_L3_CAP_MIB -> 96 pools' real capacity, on four boxes and with the broken 7 MiB answer reproduced
+//    2  the 64-token start-up warm pass, whose p_cold = 1.000 must neither bypass the tier nor freeze the gate
+//    3  zero_hydrate through the FillArena ring, byte-exact against the synchronous road, at slots=1 as well
+//    4  a long pass (6,144 rows) on a seated box: the gate freezes, the tier streams
+//    5  the short bypass (69 rows): 108 hand-back rows written into the seats production computes, and the 512-row
+//       layer that runs past them into the overflow stage -- ASan/UBSan grading every byte of it
+//    6  classic: the same fixtures, and the answer is that nothing was touched
+//
+//  --check-env is the third layer of the contract test (out/Strata/tools/test_three_layer_contract.py): it reads a
+//  real environment through the engine's real parsers and answers one key=value line per figure, so
+//  prod_8010_ctl.sh -> run_strata_tp.sh -> C++ can be walked end to end without a GPU.
+#include "../src/env.hpp"
+#include "../src/expert_fill.hpp"
+#include "../src/fill_arena.hpp"
+#include "../src/l3_pool.hpp"
+#include "../src/l2_pf_min_rows.hpp"
+#include "../src/zero_boot.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int fails = 0;
+int marked = 0;
+
+void verdict(const char* name) {
+    std::printf("%s: %s\n", name, fails > marked ? "FAIL" : "ok");
+    std::fflush(stdout);
+    marked = fails;
+}
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        ++fails;
+        std::printf("  FAIL: %s\n", what.c_str());
+    }
+}
+
+bool nearg(double got, double want) { return got > want - 0.011 && got < want + 0.011; }
+
+const double kMib = 1048576.0;
+
+// ------------------------------------------------------------------ the box and the model, as measured
+//
+// NL / NEXP / TOPK / MAXT are engine/src/split/src/model.hpp:43-47. One cold row is the two strides the engine hands
+// expert_fill and l3_pool: gu_e_stride 721,920 + down_e_stride 364,288 = 1,086,208 bytes, which is the "a cold expert
+// of 1 MiB" the boot prints (.../grow_state_8010/strata-tp.log:25392) and the row fill_arena.hpp:59-61 sizes its ring
+// by. The stage is FNX_PF_STAGE_MIB = 384 MiB, the launcher's own default (out/run_strata_tp.sh:321).
+constexpr int NL = 48;
+constexpr int NEXP = 512;
+constexpr int TOPK = 10;
+constexpr int MAXT = 16;
+
+const unsigned long long GS = 721920ull;
+const unsigned long long DS = 364288ull;
+const unsigned long long ROWB = GS + DS;   // 1,086,208
+
+// the two word tables, in GiB, as the loader measured them (engine/src/split/tools/generalized_m1_test.cpp carries
+// the same pair; the boot's own line is "tables 27.45")
+const double TOK_MIB = 322.1;
+const double PLE_MIB = 27466.0;
+
+// the model's file, cut to the shape the desk needs: three mappings the production row_geometry() accepts, whose row
+// comes out at exactly GS + DS. gate and up hold 32 rows of 11,280 bytes each per expert (360,960 = half = the card's
+// whole FF slice), down holds 2,846 rows of 128 bytes (364,288 = ds). Every byte is a function of (tensor, expert,
+// destination offset), so a wrong row, a torn row or a row written one seat too far cannot pass.
+struct ModelFile {
+    std::vector<unsigned char> gate, up, down;
+    fnx::expert_fill::RowGeo geo;
+    bool ok = false;
+};
+
+unsigned char pat(int tensor, long long expert, size_t j) {
+    unsigned long long h = (unsigned long long) expert * 1000003ull + (unsigned long long) j * 2654435761ull +
+                           (unsigned long long) tensor * 9176ull + 12345ull;
+    h ^= h >> 17;
+    return (unsigned char) (h & 0xffu);
+}
+
+// the byte the destination's offset j has to hold for expert `e`, whichever road cut it
+unsigned char want_row(long long e, size_t j) {
+    const size_t half = GS / 2;
+    if (j < half) return pat(0, e, j);
+    if (j < GS) return pat(1, e, j - half);
+    return pat(2, e, j - GS);
+}
+
+void fill_tensor(std::vector<unsigned char>& v, int tensor, size_t src_mat, size_t per_expert_bytes) {
+    const long long nexp = (long long) (v.size() / src_mat);
+    for (long long e = 0; e < nexp; ++e)
+        for (size_t j = 0; j < per_expert_bytes; ++j) v[(size_t) e * src_mat + j] = pat(tensor, e, j);
+}
+
+ModelFile make_model() {
+    ModelFile m;
+    const size_t gu_rows = 32;                         // = ff1 - ff0: the card's whole FF slice
+    const size_t gu_row_bytes = 11280;                 // half = 32 * 11,280 = 360,960 -> gs = 721,920
+    const size_t dn_rows = 2846;                       // ds = 2,846 * 128 = 364,288
+    const size_t dn_row_bytes = 128;                   // one 32-value block, the whole of this card's slice
+    const size_t gu_mat = gu_rows * gu_row_bytes;
+    const size_t dn_mat = dn_rows * dn_row_bytes;
+    m.gate.assign(gu_mat * (size_t) NEXP, 0);
+    m.up.assign(gu_mat * (size_t) NEXP, 0);
+    m.down.assign(dn_mat * (size_t) NEXP, 0);
+    fill_tensor(m.gate, 0, gu_mat, gu_mat);
+    fill_tensor(m.up, 1, gu_mat, gu_mat);
+    fill_tensor(m.down, 2, dn_mat, dn_mat);
+
+    fnx::expert_fill::GeoIn in;
+    in.ff0 = 0;
+    in.ff1 = (int) gu_rows;
+    in.gate.p = m.gate.data();
+    in.gate.nbytes = m.gate.size();
+    in.gate.type = 23;
+    in.gate.ne0 = 1, in.gate.ne1 = (long long) gu_rows, in.gate.ne2 = NEXP;
+    in.gate.row_bytes = gu_row_bytes;
+    in.up = in.gate;
+    in.up.p = m.up.data();
+    in.down.p = m.down.data();
+    in.down.nbytes = m.down.size();
+    in.down.type = 23;
+    in.down.ne0 = 32, in.down.ne1 = (long long) dn_rows, in.down.ne2 = NEXP;
+    in.down.row_bytes = dn_row_bytes;
+    in.dn_block = 32;
+    in.dn_type_bytes = dn_row_bytes;
+    in.min_experts = NEXP;
+
+    const char* why = nullptr;
+    m.ok = fnx::expert_fill::row_geometry(in, m.geo, &why);
+    if (!m.ok) std::printf("  geometry refused: %s\n", why ? why : "(no reason)");
+    if (m.ok) {
+        check(m.geo.gs == GS, "the fixture's gate|up stride is the engine's gu_e_stride, 721,920 bytes");
+        check(m.geo.ds == DS, "the fixture's down stride is the engine's down_e_stride, 364,288 bytes");
+        check(m.geo.gs + m.geo.ds == ROWB, "one cold row of this model is 1,086,208 bytes");
+        check(m.geo.nexp == NEXP, "and the layer holds 512 of them");
+    }
+    return m;
+}
+
+// ------------------------------------------------------------------ the pool's injected source and allocator
+struct PoolCtx {
+    ModelFile* file;
+    std::size_t row_bytes = 0;
+    int builds = 0;
+};
+
+std::size_t pool_row_bytes(void* ud) { return ((PoolCtx*) ud)->row_bytes; }
+
+bool pool_fill(void* ud, int expert, char* dst) {
+    PoolCtx* c = (PoolCtx*) ud;
+    ++c->builds;
+    return fnx::expert_fill::fill_row(c->file->geo, (long long) expert, dst);
+}
+
+void* pool_alloc(void*, std::size_t bytes) { return std::malloc(bytes); }
+void pool_free(void*, void* p, std::size_t) { std::free(p); }
+
+// one model for the whole run: the pool, the seat walk and the reference bytes all read it, and it never moves
+ModelFile g_model;
+
+// ---------------------------------------------------------------- phase 1: plan -> 96 pools
+//
+// The chain the boot walks: fnx::mem::plan() -> plan_l3_cap_mib() -> FNX_L3_CAP_MIB -> cold_pool_sizing() -> a pool per
+// layer that can seat a row. Before the fix the middle step returned the GiB figure, so the pools were 48 slices of
+// 7 MiB = 152,917 bytes each: positive, started, and refused everything (strata-tp.log:33242-33243, :34237).
+struct Box {
+    const char* name;
+    double total, avail, self, cgroup, cap;
+    double tok_mib, ple_mib;
+    int ncard;
+    // the least the planner may promise a card's cold pools on a box this size. Bug A answered 7 MiB on the first
+    // row's machine and the run served zeros; the figures below are what fnx::mem::plan() actually answers, and the
+    // test is here so a future change to the shares cannot quietly drop one of them by an order of magnitude.
+    unsigned long long want_total_mib;
+};
+
+// one box, asked the way a boot asks it: auto for both numbers, and the pools sized from the answer
+void ask_box(const Box& b, bool expect_pool) {
+    fnx::mem::MemSnap mem;
+    mem.mem_total_gib = b.total;
+    mem.mem_avail_gib = b.avail;
+    mem.self_nonreclaimable_gib = b.self;
+    mem.cgroup_mem_max_gib = b.cgroup;
+    fnx::mem::ModelSnap mdl;
+    mdl.tok_embd_gib = b.tok_mib / 1024.0;
+    mdl.ple_gib = b.ple_mib / 1024.0;
+    mdl.ncard = b.ncard;
+    fnx::mem::PlanEnv env;
+    env.cap_gib = b.cap;
+    env.mlock_gib = -1.0;   // auto
+    env.l3_cap_mib = -1.0;  // auto
+    const fnx::mem::Plan p = fnx::mem::plan(mem, mdl, env);
+    check(p.known, std::string(b.name) + ": the box reads as a box");
+    check(!p.refused, std::string(b.name) + ": auto fits inside its own ceiling (" + fnx::mem::plan_line(p) + ")");
+
+    const long long cap_mib = fnx::mem::plan_l3_cap_mib(p);
+    const fnx::seat::ColdPoolSizing s = fnx::seat::cold_pool_sizing(cap_mib, NL, ROWB);
+    const unsigned long long total_mib = cap_mib * (unsigned long long) p.ncard;
+    std::printf("    %s: hard %.1f room %.1f lock %.2f -> FNX_L3_CAP_MIB=%lld/card, %d pools of %llu MiB (%llu MiB all)\n",
+                b.name, p.hard, p.room, p.mlock, cap_mib, s.pools * p.ncard,
+                (unsigned long long) (s.cap_bytes / kMib), total_mib);
+    if (!expect_pool) return;
+
+    check(!s.no_pool, std::string(b.name) + ": the bound answers a pool at all");
+    check(!s.too_small, std::string(b.name) + ": one pool seats one row (bound " + std::to_string(s.cap_bytes) +
+                           " >= row " + std::to_string(ROWB) + ")");
+    check(cap_mib >= 1024, std::string(b.name) + ": FNX_L3_CAP_MIB is a whole GiB scale, not a GiB number under a MiB name");
+    check(total_mib >= b.want_total_mib, std::string(b.name) + ": the card's pools together are at least " +
+                                            std::to_string(b.want_total_mib) + " MiB (they are " +
+                                            std::to_string(total_mib) + "), not the 13 MiB the 2027-01-01 boot ran with");
+    check(s.cap_bytes >= (unsigned long long) (100 * 1048576ull),
+          std::string(b.name) + ": one pool is at least 100 MiB (it is " + std::to_string(s.cap_bytes / 1048576ull) + " MiB)");
+
+    // the pools' own answer, with the production bound: three cold experts have to come back as the file's bytes
+    PoolCtx ctx;
+    ctx.file = &g_model;
+    ctx.row_bytes = (std::size_t) ROWB;
+    const fnx::l3::Source src{&ctx, &pool_row_bytes, &pool_fill};
+    const fnx::l3::Alloc alloc{nullptr, &pool_alloc, &pool_free};
+    fnx::l3::Pool pool(src, alloc, NEXP, (std::size_t) s.cap_bytes, 64ull << 20);
+    check(pool.stats().cap_bytes == (std::size_t) s.cap_bytes,
+          std::string(b.name) + ": the pool was given exactly the bound the planner answered");
+    int seats = 0;
+    for (int e : {0, 17, 311}) {
+        const char* row = nullptr;
+        bool built = false;
+        const int r = pool.ensure(e, &row, /*wait=*/false, &built);
+        if (r == (int) fnx::l3::OK && row) {
+            ++seats;
+            check(built, std::string(b.name) + ": expert " + std::to_string(e) + " was cut once");
+            bool same = true;
+            for (size_t j = 0; j < (size_t) ROWB; j += 8192)
+                if ((unsigned char) row[j] != want_row(e, j)) { same = false; break; }
+            check(same, std::string(b.name) + ": expert " + std::to_string(e) + "'s pool row is the file's own bytes");
+            pool.release(e, true);
+        } else {
+            check(false, std::string(b.name) + ": expert " + std::to_string(e) + " refused (reason room=" +
+                             std::to_string(pool.stats().refused_room) + " source=" +
+                             std::to_string(pool.stats().refused_source) + " building=" +
+                             std::to_string(pool.stats().refused_building) + ")");
+        }
+    }
+    check(seats == 3, std::string(b.name) + ": three cold experts seated, so 96 pools of this bound can carry a pass");
+    check(ctx.builds == 3, std::string(b.name) + ": the file was read exactly three times, once per row");
+}
+
+// Bug A's own shape, kept as a case rather than deleted: the answer the boot actually ran with, and what it does
+void the_gib_under_a_mib_name_refuses_everything() {
+    fnx::mem::MemSnap mem;
+    mem.mem_total_gib = 61.0;
+    mem.mem_avail_gib = 18.4;
+    mem.self_nonreclaimable_gib = 36.0;
+    mem.cgroup_mem_max_gib = 56.0;
+    fnx::mem::ModelSnap mdl;
+    mdl.tok_embd_gib = TOK_MIB / 1024.0;
+    mdl.ple_gib = PLE_MIB / 1024.0;
+    mdl.ncard = 2;
+    fnx::mem::PlanEnv env;
+    env.cap_gib = 56.0;
+    const fnx::mem::Plan p = fnx::mem::plan(mem, mdl, env);
+    check(p.known && p.l3_per_card > 1.0, "the plan speaks GiB, as plan_line prints it: " + fnx::mem::plan_line(p));
+
+    // what the unfixed line returned: the GiB figure, under the MiB name
+    const long long broken = (long long) p.l3_per_card;
+    const fnx::seat::ColdPoolSizing bs = fnx::seat::cold_pool_sizing(broken, NL, ROWB);
+    std::printf("    the 2027-01-01 answer: FNX_L3_CAP_MIB=%lld/card -> %d pools of %llu bytes\n", broken, bs.pools,
+                bs.cap_bytes);
+    check(broken > 0 && broken < 32, "the broken answer is positive (so nothing complained) and is the GiB number, 7");
+    check(bs.cap_bytes == (unsigned long long) broken * 1048576ull / (unsigned long long) NL,
+          "48 layers of a 7 MiB bound is 152,917 bytes a pool, which the boot printed as \"pools of 0 MiB each\"");
+    check(bs.too_small, "and one row of 1,086,208 bytes does not fit in it, which the boot never printed");
+
+    PoolCtx ctx;
+    ctx.file = &g_model;
+    ctx.row_bytes = (std::size_t) ROWB;
+    const fnx::l3::Source src{&ctx, &pool_row_bytes, &pool_fill};
+    const fnx::l3::Alloc alloc{nullptr, &pool_alloc, &pool_free};
+    fnx::l3::Pool pool(src, alloc, NEXP, (std::size_t) bs.cap_bytes, 64ull << 20);
+    const char* row = nullptr;
+    const int r = pool.ensure(7, &row, false);
+    check(r == (int) fnx::l3::REFUSED && row == nullptr, "the pool of that bound refuses every ask");
+    check(pool.stats().refused_room >= 1, "and it says 'room', which is the word strata-tp.log:34237 printed 3,453,200 times");
+    check(ctx.builds == 0, "no row was ever cut, so the cards answered zeros for the rest of the run");
+
+    // ... and the fail-fast that now stands in front of it
+    check(bs.too_small, "cold_pool_sizing names the shape too_small before the pool is built");
+    const std::string line = fnx::seat::cold_pool_too_small_line(bs, 0, 0);
+    check(line.find(std::to_string(broken)) != std::string::npos && line.find("FNX_L3_CAP_MIB") != std::string::npos &&
+              line.find(std::to_string(ROWB)) != std::string::npos,
+          "the refusal line names the bound, the pool count and the row: " + line);
+
+    // a bound under one layer's share is the named "no pool" answer, and stays a start rather than a stop
+    const fnx::seat::ColdPoolSizing none = fnx::seat::cold_pool_sizing(0, NL, ROWB);
+    check(none.no_pool && !none.too_small, "FNX_L3_CAP_MIB=0 is 'no cold pool', and has always started");
+    // 1 MiB over 48 layers is still a positive share (21,845 bytes), so it is the too-small verdict and NOT the
+    // named "no pool" one -- which is the distinction the fail-fast has to keep: FNX_L3_CAP_MIB=0 may still start,
+    // a bound that cannot hold one row may not.
+    const fnx::seat::ColdPoolSizing sliver = fnx::seat::cold_pool_sizing(1, NL, ROWB);
+    check(!sliver.no_pool && sliver.too_small,
+          "a 1 MiB bound over " + std::to_string(NL) + " layers is 21,845 bytes a pool: positive, too small, and stopped");
+}
+
+// the named bound still wins, and lands on the number the boot prints for it
+void the_named_bound_lands_exactly() {
+    fnx::mem::MemSnap mem;
+    mem.mem_total_gib = 61.0;
+    mem.mem_avail_gib = 18.4;
+    mem.self_nonreclaimable_gib = 36.0;
+    mem.cgroup_mem_max_gib = 56.0;
+    fnx::mem::ModelSnap mdl;
+    mdl.tok_embd_gib = TOK_MIB / 1024.0;
+    mdl.ple_gib = PLE_MIB / 1024.0;
+    mdl.ncard = 2;
+    fnx::mem::PlanEnv env;
+    env.cap_gib = 56.0;
+    env.mlock_gib = 24.0;
+    env.l3_cap_mib = 6144.0;
+    const fnx::mem::Plan p = fnx::mem::plan(mem, mdl, env);
+    check(!p.refused, "MLOCK=24 + FNX_L3_CAP_MIB=6144 boots inside 56 GiB: " + fnx::mem::plan_line(p));
+    const long long cap_mib = fnx::mem::plan_l3_cap_mib(p);
+    check(cap_mib == 6144, "a named bound survives the trip through the planner unchanged (it answered " + std::to_string(cap_mib) + ")");
+    const fnx::seat::ColdPoolSizing s = fnx::seat::cold_pool_sizing(cap_mib, NL, ROWB);
+    check(s.cap_bytes == 134217728ull, "which is 128 MiB a pool -- the figure strata-tp.log:33103 printed for this boot");
+    check(s.cap_bytes * (unsigned long long) NL * 2 == 12288ull * 1048576ull,
+          "48 pools on 2 cards is exactly the 12,288 MiB the operator asked for");
+    check(!s.too_small, "and 128 MiB seats a 1,086,208-byte row 124 times over");
+}
+
+void phase_1_boot_plan_to_pools() {
+    const Box boxes[] = {
+        {"A the measured box (61 GiB RAM / 56 GiB cgroup / PLE, 2 cards)", 61.0, 18.4, 36.0, 56.0, 56.0, TOK_MIB,
+         PLE_MIB, 2, 14000},
+        {"B a big box (128 GiB RAM / 112 GiB cgroup / PLE, 2 cards)", 128.0, 120.0, 4.0, 112.0, 112.0, TOK_MIB,
+         PLE_MIB, 2, 20000},
+        {"C a small box (32 GiB RAM / 28 GiB cgroup / no PLE, 1 card)", 32.0, 28.0, 2.0, 28.0, 28.0, TOK_MIB, 0.0, 1,
+         6000},
+        {"D a single 24G GPU (64 GiB RAM / 56 GiB cgroup / no PLE, 1 card)", 64.0, 58.0, 3.0, 56.0, 56.0, TOK_MIB,
+         0.0, 1, 14000},
+    };
+    for (const Box& b : boxes) ask_box(b, true);
+    the_gib_under_a_mib_name_refuses_everything();
+    the_named_bound_lands_exactly();
+}
+
+// ---------------------------------------------------------------- phase 2: the start-up warm pass
+//
+// 64 tokens (FNX_ZERO_BOOT_WARM_TOKENS) on a boot that has seated nothing yet: p_cold = 1.000. The gate must neither
+// bypass the tier nor freeze its answer on that reading -- the 2026-12-31 boot froze 102 rows from it, streamed
+// nothing for the warm pass and handed "512 back to cards that hold no copy of them" for every layer (:33179-33188).
+void phase_2_the_unseated_warm_pass() {
+    std::vector<int> held_none((size_t) NL * NEXP, fnx::seat::EMPTY);
+    const int* tabs_none[2] = {held_none.data(), held_none.data()};
+    const double p_none = fnx::l2pf::cold_fraction(tabs_none, 2, NL, NEXP);
+    check(nearg(p_none, 1.0), "a boot with no slots seated measures p_cold = 1.000");
+    check(!fnx::l2pf::cards_seated(p_none), "and cards_seated() says so: this is a cold start, not a short pass");
+
+    const fnx::l2pf::GateCfg cfg = fnx::l2pf::parse_gate_cfg("auto", true);
+    check(cfg.mode == fnx::l2pf::kGateAuto && !cfg.garbage, "FNX_L2_PF_MIN_ROWS=auto parses as auto");
+    fnx::l2pf::GateShape shape;
+    const fnx::l2pf::GateDecision d = fnx::l2pf::gate_decide(cfg, NEXP, TOPK, MAXT, p_none, &shape);
+    check(d.rows == 0, "an unseated auto answer is 'let the tier stream', not the floor (it answered " + std::to_string(d.rows) + ")");
+    check(!d.frozen, "and it is not remembered: the next pass measures the machine again");
+
+    // what freezing that answer would have cost, in the old build's own numbers
+    const int wrong = fnx::l2pf::auto_min_rows(NEXP, TOPK, MAXT, p_none);
+    check(wrong > 0, "the coupon model on an unseated box still prints a number -- 102 rows -- which is the trap");
+    check(64 < wrong, "and the 64-token warm pass is under it, so the old gate bypassed the tier on the warm pass");
+    check(!fnx::l2pf::wait_line(cfg, p_none).empty(), "the boot says why it is waiting, once: " + fnx::l2pf::wait_line(cfg, p_none));
+}
+
+// ---------------------------------------------------------------- phase 3: zero_hydrate's scratch ring
+//
+// engine.cu:260 cuts a cold row into a scratch slot with fill_row_split, and :1956 publishes it next to two
+// cudaMemcpyAsync calls that the batch does not synchronize until :1992-1994. An async copy reads its source when the
+// stream runs it, not when the call was made -- so a slot may be refilled only after that sync. The card here is a
+// queue of reads that happen at the sync, which is the whole ordering the rule is about; the same queue against a
+// one-buffer loop reports the corruption the rule exists to prevent.
+struct RingCard {
+    const fnx::fill::Arena* arena = nullptr;
+    std::vector<unsigned char> vram;
+    std::vector<std::pair<int, long long> > queue;   // (slot, the row this copy will land in), unread until the sync
+    unsigned long long synced = 0;
+};
+
+void ring_sync(void* user) {
+    RingCard* c = (RingCard*) user;
+    for (size_t i = 0; i < c->queue.size(); ++i) {
+        const char* src = c->arena->buf(c->queue[i].first);
+        unsigned char* dst = c->vram.data() + (size_t) c->queue[i].second * (size_t) ROWB;
+        std::memcpy(dst, src, (size_t) ROWB);
+    }
+    c->synced += (unsigned long long) c->queue.size();
+    c->queue.clear();
+}
+
+// expert `e` into the slot, exactly as engine.cu:260 does it: the gate|up half at the base, the down slice at +gs
+void cut_into_slot(char* slot, long long e) {
+    const bool ok = fnx::expert_fill::fill_row_split(g_model.geo, e, slot, slot + GS);
+    check(ok, "fill_row_split cut expert " + std::to_string(e) + " into the scratch slot");
+}
+
+long long mismatches_against_the_file(const RingCard& c, const std::vector<long long>& row_expert) {
+    long long bad = 0;
+    for (size_t r = 0; r < row_expert.size(); ++r) {
+        const unsigned char* at = c.vram.data() + r * (size_t) ROWB;
+        for (size_t j = 0; j < (size_t) ROWB; j += 4096)
+            if (at[j] != want_row(row_expert[r], j)) {
+                ++bad;
+                break;
+            }
+    }
+    return bad;
+}
+
+void phase_3_the_scratch_ring() {
+    const long long rows = 1024;   // FNX_ZERO_BOOT_HYDRATE_ROWS, the boot's own batch (strata-tp.log's grow PLAN)
+    const long long scratch_mib = fnx::fill::scratch_mib_auto(56.0);
+    const int slots = fnx::fill::arena_slots(scratch_mib << 20, (long long) ROWB, (int) rows);
+    std::printf("    a %lld MiB scratch over 1,086,208-byte rows is %d slots for a %lld-row batch\n", scratch_mib, slots,
+                rows);
+    check(scratch_mib == 128, "auto on a 56 GiB ceiling is the 128 MiB the design measured");
+    check(slots >= 100 && slots < (int) rows, "a 128 MiB scratch is " + std::to_string(slots) + " rows of this model, so"
+                                       " a 1,024-row batch wraps the ring " + std::to_string((rows + slots - 1) / slots) +
+                                       " times and pays that many stream syncs");
+
+    std::vector<long long> row_expert((size_t) rows);
+    for (long long i = 0; i < rows; ++i) row_expert[(size_t) i] = (i * 7919) % NEXP;
+
+    RingCard card;
+    card.vram.assign((size_t) rows * (size_t) ROWB, 0);
+    std::vector<unsigned char> ring((size_t) slots * (size_t) ROWB, 0);
+    fnx::fill::Arena arena;
+    arena.open((char*) ring.data(), slots, (int) ROWB, &ring_sync, &card);
+    card.arena = &arena;
+    long long no_seat = 0;
+    for (long long i = 0; i < rows; ++i) {
+        const int slot = arena.take();
+        if (slot < 0) { ++no_seat; continue; }
+        cut_into_slot(arena.buf(slot), row_expert[(size_t) i]);
+        arena.lock();
+        card.queue.push_back(std::make_pair(slot, i));   // the transfer exists; the bytes are already there
+        arena.publish(slot);
+        arena.unlock();
+        if ((i + 1) % 128 == 0) arena.drain();           // the batch end's fence / sync / settle
+    }
+    arena.drain();
+    check(no_seat == 0, "a 124-slot ring never ran out of room for a 1,024-row batch (" + std::to_string(no_seat) +
+                           " seats left empty)");
+    check(card.synced == (unsigned long long) rows, "the card read every row it was promised");
+    const long long bad = mismatches_against_the_file(card, row_expert);
+    check(bad == 0, "and every one of them is the file's own bytes: " + std::to_string(bad) + " rows corrupted");
+    check(arena.drains() >= 8, "the ring drained " + std::to_string(arena.drains()) + " times, as 1,024 rows over 124 slots must");
+    check(arena.blocked() > 0, "and a take() had to wait for the card at least once -- the wrap-around is being exercised");
+
+    // the desk runs 64 GiB under a live classic boot, so the ring's VRAM mirror goes back before the next one is made
+    card.vram.clear();
+    card.vram.shrink_to_fit();
+    ring.clear();
+    ring.shrink_to_fit();
+
+    // slots = 1 forced: the smallest ring that exists, where every row's take() must drain before it can seat
+    RingCard one;
+    one.vram.assign((size_t) rows * (size_t) ROWB, 0);
+    std::vector<unsigned char> one_buf((size_t) ROWB, 0);
+    fnx::fill::Arena tiny;
+    tiny.open((char*) one_buf.data(), 1, (int) ROWB, &ring_sync, &one);
+    one.arena = &tiny;
+    long long empty_seats = 0;
+    for (long long i = 0; i < rows; ++i) {
+        const int slot = tiny.take();
+        if (slot < 0) { ++empty_seats; continue; }
+        cut_into_slot(tiny.buf(slot), row_expert[(size_t) i]);
+        tiny.lock();
+        one.queue.push_back(std::make_pair(slot, i));
+        tiny.publish(slot);
+        tiny.unlock();
+    }
+    tiny.drain();
+    std::printf("    slots=1: %lld rows, drains=%llu blocked=%llu, empty seats %lld\n", rows, tiny.drains(),
+                tiny.blocked(), empty_seats);
+    check(tiny.drains() >= (unsigned long long) rows - 1,
+          "a one-slot ring drains once per row (it did " + std::to_string(tiny.drains()) + " for " + std::to_string(rows) + ")");
+    check(mismatches_against_the_file(one, row_expert) == 0, "and still not one byte of it is wrong");
+
+    one.vram.clear();
+    one.vram.shrink_to_fit();
+    one_buf.clear();
+    one_buf.shrink_to_fit();
+
+    // the control: the same queue over a single buffer with no lifetime rule at all. If this came back clean, the
+    // test above would be proving nothing.
+    RingCard naive;
+    naive.vram.assign((size_t) rows * (size_t) ROWB, 0);
+    std::vector<unsigned char> nb((size_t) ROWB, 0);
+    std::vector<std::pair<int, long long> > nq;
+    long long nwritten = 0;
+    for (long long i = 0; i < rows; ++i) {
+        cut_into_slot((char*) nb.data(), row_expert[(size_t) i]);
+        nq.push_back(std::make_pair(0, i));
+        ++nwritten;
+        if ((i + 1) % 128 == 0) {
+            for (size_t k = 0; k < nq.size(); ++k)
+                std::memcpy(naive.vram.data() + (size_t) nq[k].second * (size_t) ROWB, nb.data(), (size_t) ROWB);
+            nq.clear();
+        }
+    }
+    const long long naive_bad = mismatches_against_the_file(naive, row_expert);
+    std::printf("    the control (one buffer, no drain): %lld of %lld rows corrupted\n", naive_bad, rows);
+    check(naive_bad > rows / 2, "a single buffer corrupts most of the batch, which is what the ring's rule is for");
+    (void) nwritten;
+}
+
+// ---------------------------------------------------------------- phase 4 / 5: a seated box, then the short pass
+//
+// The slot mirrors of the 2027-01-01 boot: about half of each layer's experts sit in both cards' caches, so
+// cold_fraction answers 0.502 -- the number l2_pf.cu measures, not a number this file assumes.
+struct Seated {
+    std::vector<int> held;
+    const int* tabs[2];
+    double p_cold = 0.0;
+};
+
+Seated make_seated(int resident_per_layer) {
+    Seated s;
+    s.held.assign((size_t) NL * (size_t) NEXP, fnx::seat::EMPTY);
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < resident_per_layer; ++e) s.held[(size_t) l * (size_t) NEXP + (size_t) e] = e;
+    s.tabs[0] = s.held.data();
+    s.tabs[1] = s.held.data();
+    s.p_cold = fnx::l2pf::cold_fraction(s.tabs, 2, NL, NEXP);
+    return s;
+}
+
+void phase_4_the_long_pass_on_a_seated_box() {
+    const Seated s = make_seated(NEXP - 257);   // 257 of 512 rows cold: p_cold = 0.502
+    check(std::fabs(s.p_cold - 0.502) < 0.001, "a half-seated layer measures p_cold = 0.502, the boot's own figure");
+    check(fnx::l2pf::cards_seated(s.p_cold), "and a seated machine may be asked");
+
+    const fnx::l2pf::GateCfg cfg = fnx::l2pf::parse_gate_cfg("auto", true);
+    fnx::l2pf::GateShape shape;
+    const fnx::l2pf::GateDecision d = fnx::l2pf::gate_decide(cfg, NEXP, TOPK, MAXT, s.p_cold, &shape);
+    std::printf("    %s\n", fnx::l2pf::gate_line(cfg, &shape).c_str());
+    check(d.frozen, "the auto answer freezes now, and only now");
+    check(shape.nexp == NEXP && shape.topk == TOPK, "the shape names the model it was computed from");
+    check(d.rows >= shape.floor_rows && d.rows <= shape.cap_rows,
+          "the threshold is inside the structural bounds [" + std::to_string(shape.floor_rows) + ", " +
+              std::to_string(shape.cap_rows) + "] = [max(MAXT, 2*NEXP/TOPK), min(1024, 8*NEXP/TOPK)] (it is " +
+              std::to_string(d.rows) + ")");
+    check(shape.floored && d.rows == shape.floor_rows,
+          "this model at p_cold = 0.502 is floor-driven: 2*NEXP/TOPK = " + std::to_string(shape.floor_rows) + " rows");
+    check(6144 >= d.rows, "a 6,144-row pass (PF_PASS=6 at 1,024 rows) is over the threshold: the tier streams it (" +
+                             std::to_string(d.rows) + ")");
+
+    // the model's own sense: the colder the layer, the shorter the pass that can still pay for a stream. Below
+    // p_cold ~0.255 the coupon inversion takes over from the floor, and the 0.95 share ceiling flattens it again.
+    const int at_10 = fnx::l2pf::auto_min_rows(NEXP, TOPK, MAXT, 0.10);
+    const int at_24 = fnx::l2pf::auto_min_rows(NEXP, TOPK, MAXT, 0.24);
+    const int at_25 = fnx::l2pf::auto_min_rows(NEXP, TOPK, MAXT, 0.25);
+    const int at_50 = fnx::l2pf::auto_min_rows(NEXP, TOPK, MAXT, s.p_cold);
+    std::printf("    thresholds: p_cold 0.10 -> %d, 0.24 -> %d, 0.25 -> %d, 0.502 -> %d\n", at_10, at_24, at_25, at_50);
+    check(at_24 > at_25 && at_25 > at_50,
+          "a warmer layer asks for a shorter threshold: 0.24 -> " + std::to_string(at_24) + ", 0.25 -> " +
+              std::to_string(at_25) + ", 0.502 -> " + std::to_string(at_50));
+    check(at_10 <= shape.cap_rows, "and a very cold layer never runs past the saturation cap (" +
+                                       std::to_string(at_10) + " <= " + std::to_string(shape.cap_rows) + ")");
+    check(69 < at_50 && 6144 > at_50, "so pass 5's 69 rows are bypassed while a 6,144-row pass streams: the two sides"
+                                       " of l2_pf.cu's plan() in one number");
+}
+
+// the two host roads' seats, written for real into bytes ASan owns
+void phase_5_the_short_bypass_cuts_into_host_ram() {
+    check(fnx::seat::zb_pf_direct(), "FNX_ZB_PF_DIRECT is on, so the cards cut their own rows");
+    check(fnx::seat::zb_pf_cut_host(), "and FNX_ZB_PF_CUT_HOST is on, so those seats live in host RAM (Bug B's fix)");
+
+    const size_t stage_bytes = 384ull << 20;   // FNX_PF_STAGE_MIB, the launcher's default (run_strata_tp.sh:321)
+    std::vector<size_t> rowv((size_t) NL, (size_t) ROWB);
+    const int slack_rows = fnx::seat::clamp_seat_slack(1);   // FNX_ZB_SEAT_SLACK_ROWS, the engine's default
+    const size_t slack = fnx::seat::seat_slack_bytes(rowv, slack_rows);
+    check(slack_rows == 1 && slack == (size_t) ROWB,
+          "one row of room past the last seat: " + std::to_string(slack) + " bytes (prefill.cu:1736 maps promise+slack)");
+    const size_t stage_map = stage_bytes + slack;
+
+    const size_t cap_rows = fnx::seat::stage_cap_rows(stage_bytes, GS, DS);
+    const size_t want_ip = fnx::seat::overflow_reserve(stage_bytes, rowv, NEXP);
+    std::printf("    a 384 MiB stage seats %zu of 512 rows; a layer that needs all 512 puts %zu rows (%llu MiB) in the"
+                " overflow stage\n", cap_rows, want_ip ? (want_ip / (size_t) ROWB) : 0,
+                (unsigned long long) (want_ip / kMib));
+    check(cap_rows == 370, "370 seats of 1,086,208 bytes in 384 MiB (prefill.cu:1843 counts the same seats)");
+    check(want_ip == (size_t) (NEXP - (int) cap_rows) * (size_t) ROWB,
+          "and the overflow reserve is exactly the rows past them, 142 of them -- the arithmetic that left the"
+          " 2026-12-31 boot flush against its cudaHostAlloc");
+
+    // ---- 5a: the 2027-01-01 pass 5, layer 0: 108 rows handed back, the overflow stage untouched
+    {
+        Seated s = make_seated(NEXP - 108);
+        std::vector<int> layer0((size_t) NEXP);
+        for (int e = 0; e < NEXP; ++e) layer0[(size_t) e] = s.held[(size_t) e];
+        int n_ram = 0;
+        for (int e = 0; e < NEXP; ++e) n_ram += layer0[(size_t) e] < 0 ? 1 : 0;
+        check(n_ram == 108, "108 of layer 0's rows have no slot -- strata-tp.log:34247's 'hands 108 back to cards'");
+
+        std::vector<unsigned char> stage(stage_map, 0);
+        const size_t fit = std::min((size_t) n_ram, cap_rows);
+        const fnx::seat::StageSeats seats = fnx::seat::stage_seats((char*) stage.data(), stage_bytes, fit, GS, DS);
+        check(seats.cap == cap_rows, "the stage's own seat count comes from stage_cap_rows");
+        check(seats.dn_at == (char*) stage.data() + fit * GS,
+              "the down half starts after the rows this pass may seat, the seat pair prefill.cu:1859 computes");
+
+        int k = 0, wrote = 0;
+        const char* gu_first = nullptr;
+        const char* dn_first = nullptr;
+        const char* gu_last = nullptr;
+        const char* dn_last = nullptr;
+        for (int e = 0; e < NEXP; ++e) {
+            if (layer0[(size_t) e] >= 0) continue;
+            if ((size_t) k >= fit) break;
+            const char* gu = seats.gu_at + (size_t) k * GS;
+            const char* dn = seats.dn_at + (size_t) k * DS;
+            if (!gu_first) gu_first = gu, dn_first = dn;
+            gu_last = gu, dn_last = dn;
+            check(fnx::expert_fill::fill_row_split(g_model.geo, e, (char*) gu, (char*) dn),
+                  "layer 0's cold expert " + std::to_string(e) + " cut into its host seat");
+            ++k;
+            ++wrote;
+        }
+        check(wrote == 108, "all 108 hand-back rows landed");
+        check(fnx::seat::seat_pair_fits((char*) stage.data(), stage_map, gu_first, dn_first, gu_last, dn_last, GS, DS),
+              "the fail-fast is satisfied by the mapping production gives this road");
+        long long bad = 0;
+        k = 0;
+        for (int e = 0; e < NEXP && k < wrote; ++e) {
+            if (layer0[(size_t) e] >= 0) continue;
+            const unsigned char* gu = (const unsigned char*) (seats.gu_at + (size_t) k * GS);
+            const unsigned char* dn = (const unsigned char*) (seats.dn_at + (size_t) k * DS);
+            for (size_t j = 0; j < (size_t) ROWB; j += 4096)
+                if ((j < GS ? gu[j] : dn[j - GS]) != want_row(e, j)) { ++bad; break; }
+            ++k;
+        }
+        check(bad == 0, "and every seat holds the file's bytes for that expert (" + std::to_string(bad) + " wrong)");
+
+        // the guard, fired: one byte less mapping than the last seat needs
+        check(!fnx::seat::seat_pair_fits((char*) stage.data(), (unsigned long long) (dn_last - (char*) stage.data()) + DS - 1,
+                                         gu_first, dn_first, gu_last, dn_last, GS, DS),
+              "the same seats one byte short of the mapping refuse instead of faulting");
+        const std::string why = fnx::seat::cut_road_fault_line("prompt stage", 0, 0, 108, GS, DS, stage_map - 1);
+        check(why.find("prompt stage") != std::string::npos && why.find("108") != std::string::npos,
+              "and the refusal says which road and how many rows: " + why);
+    }
+
+    // ---- 5b: the widest layer, all 512 rows cold: 370 seats + 142 overflow seats, flush against both mappings
+    {
+        std::vector<int> all_cold((size_t) NEXP, fnx::seat::EMPTY);
+        const size_t ip_map = want_ip + slack;
+        std::vector<unsigned char> stage(stage_map, 0);
+        std::vector<unsigned char> stage_ip(ip_map, 0);
+        const size_t fit = std::min((size_t) NEXP, cap_rows);
+        const fnx::seat::StageSeats seats = fnx::seat::stage_seats((char*) stage.data(), stage_bytes, fit, GS, DS);
+
+        int k = 0, j = 0;
+        const char* ip_first = nullptr;
+        const char* ip_last = nullptr;
+        for (int e = 0; e < NEXP; ++e) {
+            if ((size_t) k < fit) {
+                if (!fnx::expert_fill::fill_row_split(g_model.geo, e, seats.gu_at + (size_t) k * GS,
+                                                      seats.dn_at + (size_t) k * DS))
+                    check(false, "stage cut of expert " + std::to_string(e) + " refused");
+                ++k;
+                continue;
+            }
+            if ((size_t) (j + 1) * (size_t) ROWB <= want_ip) {
+                char* at = (char*) stage_ip.data() + (size_t) j * (size_t) ROWB;
+                if (!fnx::expert_fill::fill_row_split(g_model.geo, e, at, at + GS))
+                    check(false, "overflow cut of expert " + std::to_string(e) + " refused");
+                if (!ip_first) ip_first = at;
+                ip_last = at;
+                ++j;
+                continue;
+            }
+            check(false, "expert " + std::to_string(e) + " got no seat at all: the pass would refuse the row");
+        }
+        check(k == (int) cap_rows && j == NEXP - (int) cap_rows,
+              "370 rows in the stage and 142 in the overflow answer a whole 512-row layer (got " + std::to_string(k) +
+                  " + " + std::to_string(j) + ")");
+        check((size_t) j * (size_t) ROWB == want_ip, "the overflow seats end exactly at the promise, as the 2026-12-31"
+                                                      " boot found them -- and FNX_ZB_SEAT_SLACK_ROWS is the room now");
+        check(fnx::seat::seat_pair_fits((char*) stage.data(), stage_map, seats.gu_at, seats.dn_at,
+                                        seats.gu_at + (cap_rows - 1) * GS, seats.dn_at + (cap_rows - 1) * DS, GS, DS),
+              "the stage's deepest pair is inside the mapping it was cut out of");
+        check(fnx::seat::seat_pair_fits((char*) stage_ip.data(), ip_map, ip_first, ip_first + GS, ip_last, ip_last + GS,
+                                        GS, DS), "and so is the overflow's");
+        long long bad = 0;
+        for (int e = 0; e < k; ++e) {
+            const unsigned char* gu = (const unsigned char*) (seats.gu_at + (size_t) e * GS);
+            const unsigned char* dn = (const unsigned char*) (seats.dn_at + (size_t) e * DS);
+            for (size_t t = 0; t < (size_t) ROWB; t += 4096)
+                if ((t < GS ? gu[t] : dn[t - GS]) != want_row(e, t)) { ++bad; break; }
+        }
+        for (int e = 0; e < j; ++e) {
+            const unsigned char* at = (const unsigned char*) stage_ip.data() + (size_t) e * (size_t) ROWB;
+            for (size_t t = 0; t < (size_t) ROWB; t += 4096)
+                if (at[t] != want_row((long long) k + e, t)) { ++bad; break; }
+        }
+        check(bad == 0, "and all 512 rows are the file's own bytes end to end (" + std::to_string(bad) + " wrong)");
+
+        // the guard on the overflow road: the pre-slack mapping, byte for byte too short for the last seat
+        check(!fnx::seat::seat_pair_fits((char*) stage_ip.data(), want_ip - 1, ip_first, ip_first + GS, ip_last,
+                                         ip_last + GS, GS, DS),
+              "one byte short of the last overflow seat is a refusal, not a segfault (pid=1285687's shape)");
+        // and a null destination is refused by fill_row_split itself, so no road writes through one
+        check(!fnx::expert_fill::fill_row_split(g_model.geo, 3, (char*) stage.data(), nullptr),
+              "fill_row_split refuses a null seat rather than writing to it");
+    }
+}
+
+// ---------------------------------------------------------------- phase 6: classic, untouched
+//
+// classic never reaches a cold pool, a stage cut or the gate. What a desk CAN prove is that every shared function
+// answers exactly what it answered before the generalized M1/M2 work for a run with FNX_ZERO_BOOT off: the gate is
+// off for any pass length, the seat arithmetic is a pure function of the same three sizes, and the switch's own rule
+// is the one every other FNX_* knob keeps.
+void phase_6_classic_moves_nothing() {
+    const fnx::l2pf::GateCfg off = fnx::l2pf::parse_gate_cfg(nullptr, false);
+    check(off.mode == fnx::l2pf::kGateOff, "an unset FNX_L2_PF_MIN_ROWS under classic is OFF, not auto");
+    const fnx::l2pf::GateCfg zero = fnx::l2pf::parse_gate_cfg("0", true);
+    check(zero.mode == fnx::l2pf::kGateOff, "and 0 is OFF under zero boot too: byte for byte the pre-M1 build");
+    for (double p : {0.0, 0.502, 1.0}) {
+        const fnx::l2pf::GateDecision d = fnx::l2pf::gate_decide(off, NEXP, TOPK, MAXT, p);
+        check(d.rows == 0 && d.frozen, "classic is never gated, at any p_cold");
+    }
+    check(!fnx::zero_boot_detail::env_says("0"), "FNX_ZERO_BOOT=0 is off");
+    check(!fnx::zero_boot_detail::env_says(""), "an empty value is off");
+    check(!fnx::zero_boot_detail::env_says("1x"), "\"1x\" is off, as every other switch reads it");
+    check(fnx::zero_boot_detail::env_says("1"), "and exactly \"1\" is on");
+
+    // the seat arithmetic is a pure function: classic's stage sizes exactly as it always did
+    check(fnx::seat::stage_cap_rows(384ull << 20, GS, DS) == 370, "the same 384 MiB seats the same 370 rows");
+    check(fnx::seat::stage_cap_rows(0, GS, DS) == 0, "and no stage is no seats");
+    std::vector<size_t> rowv((size_t) NL, (size_t) ROWB);
+    check(fnx::seat::seat_slack_bytes(rowv, 0) == 0, "FNX_ZB_SEAT_SLACK_ROWS=0 asks for the exact bytes, as before");
+    check(fnx::seat::clamp_seat_slack(0) == 0 && fnx::seat::clamp_seat_slack(-3) == 0 &&
+              fnx::seat::clamp_seat_slack(64) == 64 && fnx::seat::clamp_seat_slack(9999) == 64,
+          "the slack knob stays clamped to 0..64 whatever it is handed");
+}
+
+}  // namespace
+
+// ============================================================================================================ --check-env
+//
+// The third layer of the boot's contract. scripts/prod_8010_ctl.sh writes an environment, out/run_strata_tp.sh
+// resolves its own "auto" words against the box, and the engine reads the result through parsers a desk has never
+// seen. Bug A and Bug B were both invisible at one of those hand-offs, so the hand-off is now a test
+// (out/Strata/tools/test_three_layer_contract.py): it takes the PLAN line the control script prints, feeds it to the
+// launcher's --dry-run, and hands the launcher's resolved environment to this mode. What comes back is the engine's
+// own answer, made by fnx::mem::boot_plan_env / boot_plan / plan_l3_cap_mib / cold_pool_sizing /
+// parse_gate_cfg / gate_decide / zb_pf_cut_host / the fill-scratch sizing of engine.cu:1605-1617 -- with a snapshot
+// the test may inject, because a desk that is running the production classic boot cannot promise the same
+// MemAvailable twice.
+namespace {
+
+double sim_num(const char* name, double dflt) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return dflt;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    return end == v ? dflt : x;
+}
+
+const char* raw_env(const char* name) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? v : "";
+}
+
+// the engine's own reader (env.hpp's env_int) answers the batch size; a value that is not a number throws there, and
+// engine.cu:1612 would have thrown with it, so the desk says so instead of inventing one
+int whole_env(const char* name, long long dflt) {
+    try {
+        return (int) fnx::env_int(name, dflt);
+    } catch (const std::exception&) {
+        return (int) dflt;
+    }
+}
+
+void check_env_mode() {
+    // ---- the model, as the loader would have noted it
+    const double tok_mib = sim_num("S8Z_SIM_TOK_MIB", TOK_MIB);
+    const double ple_mib = sim_num("S8Z_SIM_PLE_MIB", PLE_MIB);
+    const int ncard = (int) sim_num("S8Z_SIM_NCARD", 2.0);
+    fnx::mem::note_model_tables(tok_mib / 1024.0, ple_mib / 1024.0, ncard);
+
+    // ---- the box: the engine's own /proc read, unless the contract test named one
+    const double sim_total = sim_num("S8Z_SIM_MEM_TOTAL_GIB", -1.0);
+    const double sim_avail = sim_num("S8Z_SIM_MEM_AVAIL_GIB", -1.0);
+    fnx::mem::PlanEnv env = fnx::mem::boot_plan_env();
+    fnx::mem::Plan plan;
+    const bool injected = sim_total > 0.0 && sim_avail > 0.0;
+    if (injected) {
+        fnx::mem::MemSnap mem;
+        mem.mem_total_gib = sim_total;
+        mem.mem_avail_gib = sim_avail;
+        mem.self_nonreclaimable_gib = sim_num("S8Z_SIM_SELF_GIB", 0.0);
+        mem.cgroup_mem_max_gib = sim_num("S8Z_SIM_CGROUP_GIB", 0.0);
+        plan = fnx::mem::plan(mem, fnx::mem::model_tables(), env);
+    } else {
+        plan = fnx::mem::boot_plan();
+    }
+
+    // ---- FNX_L3_CAP_MIB: the one place GiB becomes MiB, and the pools that come out of it
+    const long long cap_mib = fnx::mem::plan_l3_cap_mib(plan);
+    const fnx::seat::ColdPoolSizing sizing = fnx::seat::cold_pool_sizing(cap_mib, NL, ROWB);
+
+    // ---- FNX_L2_PF_MIN_ROWS, decided the way plan() decides it
+    const double p_cold = sim_num("S8Z_SIM_P_COLD", 0.502);
+    const bool zb = fnx::zero_boot();
+    const fnx::l2pf::GateCfg cfg = fnx::l2pf::parse_gate_cfg(raw_env("FNX_L2_PF_MIN_ROWS"), zb);
+    fnx::l2pf::GateShape shape;
+    const fnx::l2pf::GateDecision gate = fnx::l2pf::gate_decide(cfg, NEXP, TOPK, MAXT, p_cold, &shape);
+    const char* gate_mode = cfg.mode == fnx::l2pf::kGateAuto ? "auto"
+                            : (cfg.mode == fnx::l2pf::kGateManual ? "manual" : "off");
+
+    // ---- the fill scratch, sized exactly as Engine::fill_scratch_open sizes it (engine.cu:1594-1617)
+    long long scratch_on = 0;
+    try {
+        scratch_on = zb && fnx::env_int("FNX_ZB_FILL_SCRATCH", 1) != 0 ? 1 : 0;
+    } catch (const std::exception&) {
+        scratch_on = -1;   // engine.cu's static would have thrown at the first cold row
+    }
+    const long long hard_gib = plan.known && plan.hard > 0.0 ? (long long) plan.hard : 56;
+    long long scratch_mib = fnx::fill::scratch_mib_auto((double) hard_gib);
+    const char* named_scratch = std::getenv("FNX_ZB_FILL_SCRATCH_MIB");
+    if (named_scratch != nullptr && *named_scratch != '\0' && !fnx::mem::plan_word_is_auto(named_scratch)) {
+        char* end = nullptr;
+        const unsigned long long asked = std::strtoull(named_scratch, &end, 10);
+        if (end != named_scratch) scratch_mib = (long long) asked;
+    }
+    const int slots = scratch_mib > 0
+                          ? fnx::fill::arena_slots(scratch_mib * (long long) fnx::fill::kFillMiB, (long long) ROWB,
+                                                   whole_env("FNX_ZERO_BOOT_HYDRATE_ROWS", 64))
+                          : 0;
+
+    std::printf("S8ZENV zero_boot=%d pf_direct=%d cut_host=%d fill_scratch=%lld fill_scratch_mib=%lld fill_slots=%d"
+                " gate_mode=%s gate_rows=%d gate_frozen=%d p_cold=%.4f l3_cap_named=%s l3_per_card_mib=%lld"
+                " l3_total_mib=%llu pools=%d pool_bytes=%llu pool_too_small=%d pool_no_pool=%d tables_gib=%.4f"
+                " lock_gib=%.4f mlock_cap=%s cpu_pct=%s mem_cap_gib=%s ncard=%d hard_gib=%.4f room_gib=%.4f"
+                " need_gib=%.4f others_gib=%.4f self_gib=%.4f plan_ok=%d plan_refused=%d\n",
+                zb ? 1 : 0, fnx::seat::zb_pf_direct() ? 1 : 0, fnx::seat::zb_pf_cut_host() ? 1 : 0, scratch_on,
+                scratch_mib, slots, gate_mode, gate.rows, gate.frozen ? 1 : 0, p_cold, raw_env("FNX_L3_CAP_MIB"),
+                cap_mib, cap_mib * (unsigned long long) plan.ncard, sizing.pools * plan.ncard, sizing.cap_bytes,
+                sizing.too_small ? 1 : 0, sizing.no_pool ? 1 : 0, plan.tables, plan.mlock,
+                raw_env("STRATA_TP_MLOCK_MAX_GIB"),
+                *raw_env("FNX_CPU_PCT") ? raw_env("FNX_CPU_PCT") : raw_env("STRATA_TP_CPU_PCT"),
+                raw_env("STRATA_TP_MEM_CAP_GIB"), plan.ncard, plan.hard, plan.room, plan.need, plan.others, plan.self,
+                plan.known && !plan.refused ? 1 : 0, plan.refused ? 1 : 0);
+    std::printf("S8ZPLAN %s\n", fnx::mem::plan_line(plan).c_str());
+    if (cfg.mode == fnx::l2pf::kGateAuto && !gate.frozen) std::printf("S8ZGATE %s\n", fnx::l2pf::wait_line(cfg, p_cold).c_str());
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--check-env") == 0) {
+            check_env_mode();
+            return 0;
+        }
+    }
+
+    g_model = make_model();
+    if (!g_model.ok) {
+        std::printf("lifecycle_sim_test: FAIL (the fixture's own geometry refused, so nothing below can be graded)\n");
+        return 1;
+    }
+    std::printf("lifecycle_sim_test: NL=%d NEXP=%d TOPK=%d MAXT=%d, one cold row = %llu bytes\n", NL, NEXP, TOPK, MAXT,
+                ROWB);
+
+    phase_1_boot_plan_to_pools();
+    verdict("phase 1  boot plan -> FNX_L3_CAP_MIB -> 96 pools that can seat a row");
+    phase_2_the_unseated_warm_pass();
+    verdict("phase 2  the 64-token warm pass: no bypass, no frozen threshold");
+    phase_3_the_scratch_ring();
+    verdict("phase 3  zero_hydrate through the fill scratch ring, byte exact, slots=1 included");
+    phase_4_the_long_pass_on_a_seated_box();
+    verdict("phase 4  a 6,144-row pass on a seated box: the gate freezes, the tier streams");
+    phase_5_the_short_bypass_cuts_into_host_ram();
+    verdict("phase 5  the short bypass: 108 and 512 rows cut into the host seats production computes");
+    phase_6_classic_moves_nothing();
+    verdict("phase 6  classic: every shared function answers as it did before");
+
+    std::printf("lifecycle_sim_test: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
+    return fails ? 1 : 0;
+}

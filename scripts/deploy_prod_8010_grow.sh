@@ -8,7 +8,7 @@
 #
 #   置くもの（すべて実体コピー。logs/tmp/ への symlink にしない - logs/tmp/ は掃除される箱だから）:
 #     <dest>/engine/strata-split-2-sm75   実証済み stage バイナリ。既定元 = logs/tmp/gatec_step1/stage_strata/engine/
-#                                         strata-split-2-sm75、期待 MD5 = 22393ace16de956d179ff732f2327904
+#                                         strata-split-2-sm75、期待 MD5 = 851946bd55599dfc41fe8256a2d81256
 #     <dest>/engine/draft_vocab_en.bin    f674c9341b56f3f8c495f67daac6fd7c。launcher は engine/ を最初に読む（out/run_strata_tp.sh:635）
 #     <dest>/engine/strata-split-2        strata-split-2-sm75 への symlink（本番 home と同じ形。launcher は -sm75 を先に選ぶ）
 #     <dest>/terminal|scripts|tools       リポジトリ out/Strata から。terminal/engine（1.2 GB のビルド残骸）・logs・
@@ -33,7 +33,7 @@ STATE_DIR="${STATE_DIR:-$PROD_ROOT/grow_state_8010}"
 CLASSIC_DIR="${CLASSIC_DIR:-$PROD_ROOT/Strata}"
 
 BIN_SRC="${BIN_SRC:-$WORK/logs/tmp/gatec_step1/stage_strata/engine/strata-split-2-sm75}"
-BIN_MD5="${BIN_MD5:-22393ace16de956d179ff732f2327904}"   # logs/tmp/s8z_gen_m2fix_gateB.txt（Step 8z 汎用化 M2-fix の host 側だけ。SASS は 0 行差分）
+BIN_MD5="${BIN_MD5:-851946bd55599dfc41fe8256a2d81256}"   # logs/tmp/s8z_gen_m2bugfix_gateB.txt（Step 8z 汎用化 M2-bugfix の host 側だけ。SASS は 0 行差分）
 VOCAB_SRC="${VOCAB_SRC:-$REPO/engine/draft_vocab_en.bin}"
 VOCAB_MD5="${VOCAB_MD5:-f674c9341b56f3f8c495f67daac6fd7c}"
 

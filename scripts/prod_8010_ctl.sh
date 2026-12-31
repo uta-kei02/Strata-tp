@@ -126,7 +126,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-22393ace16de956d179ff732f2327904}"  # logs/tmp/s8z_gen_m2fix_gateB.txt（Step 8z 汎用化 M2-fix の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-851946bd55599dfc41fe8256a2d81256}"  # logs/tmp/s8z_gen_m2bugfix_gateB.txt（Step 8z 汎用化 M2-bugfix の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -173,12 +173,20 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
 # 自動フォールバックは start_classic() の 1 本を通るので、ここが 1 箇所であれば両方に効く。
 CLASSIC_STRIP=("${GROW_KNOBS[@]}"
                 FNX_ZB_DRAIN FNX_ZB_DRAIN_FLOOR_MIB FNX_L2_PF_TIMING FNX_L2_PF_MIN_ROWS
-                FNX_ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH_MIB FNX_ZB_SEAT_SLACK_ROWS
+                FNX_ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH_MIB FNX_ZB_SEAT_SLACK_ROWS FNX_ZB_PF_CUT_HOST
                 FNX_MLOCK_ORDER FNX_MLOCK_TOK_MIN_MIB
                 FNX_DEC_PROF FNX_DEC_PROF_EVERY FNX_DEC_STATS FNX_DEC_STATS_EVERY
                 STRATA_TP_MLOCK_MAX_GIB FNX_MLOCK_MAX_GIB STRATA_TP_MEM_SWAP_MAX STRATA_TP_MEM_CAP_GIB
                 STRATA_TP_HOST_RAM_GIB STRATA_TP_CPU_PCT FNX_CPU_PCT STRATA_TP_L2_PF_TIMING
-                STRATA_TP_DEC_PROF STRATA_TP_DEC_PROF_EVERY STRATA_TP_DEC_STATS STRATA_TP_DEC_STATS_EVERY)
+                STRATA_TP_DEC_PROF STRATA_TP_DEC_PROF_EVERY STRATA_TP_DEC_STATS STRATA_TP_DEC_STATS_EVERY
+                # Gate S (S-2) が 3 層契約テストで検えた漏れ。grow のランチャーは conf の MEM_CAP_GIB を自分で解決して
+                # FNX_RAM_LIMIT_GB / FNX_RAM_MARGIN_GIB / FNX_RAM_MIN_GIB を export する（out/run_strata_tp.sh:720 / :743）
+                # が、classic のランチャーは RAM 系を一切設定しない（out/run_strata_prod_8010.sh にその名前が無い）。
+                # つまりフォールバックが grow の解決値を連れて行くと、classic は conf と違う上限で起動する。大容量機で
+                # auto が 112 を解いた日にそれが起こる。現行 conf は 56 / 4.0 / 6.0 で、それは engine 既定と同一の値
+                # （model.cpp:2402 / :2425 / :2426）なので、strip しても本番 classic の起動は 1 バイトも変わらない。
+                FNX_RAM_LIMIT_GB FNX_RAM_MARGIN_GIB FNX_RAM_MIN_GIB
+                STRATA_TP_RAM_MARGIN_GIB STRATA_TP_RAM_MIN_GIB)
 
 DRY=0
 SAY_PREFIX="[ctl8010]"
@@ -595,6 +603,15 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # エンジン側 1 行（zero_boot.hpp の seat_slack_bytes）。0 が「制約と同一のバイト数」への撤退で、64 まで。
     # grow 既定では立てない（エンジン既定が既に安全側）ので、明示されたときだけ 0..66 の fail-closed で通す。
     bench_knob ZB_SEAT_SLACK_ROWS FNX_ZB_SEAT_SLACK_ROWS int 0 64 || true
+    # FNX_ZB_PF_CUT_HOST（汎用化 M2-bugfix・Bug B）: FNX_ZB_PF_DIRECT の host 切断が「どこへ」席を置くか。
+    # 既定 1（エンジン側 zero_boot.hpp:zb_pf_cut_host）= stage を page-locked + mapped の host RAM に置く。
+    # host が書けるのは host RAM だけなのに、stage は palloc<char>() = cudaMalloc の device 席だった
+    # （engine/src/split/src/prefill.cu:1354 / pf_common.cuh:46-65）。p.cold[l] が初めて非空になった
+    # 2027-01-01 の 8010 は pass 5（69 rows・layer 0 が 108 行 hand-back）の直後に
+    # "killed by signal 11" で死んだ（grow_8010.log:22413 / strata-tp.log:34246-34251）。
+    # 0 にすると device stage + 冷 pool 路（= FNX_ZB_PF_DIRECT 導入前そのままの道）への 1 秒撤退。
+    # grow 既定では立てない（エンジン既定が既に 1）ので、明示されたときだけ 0/1 の fail-closed で通す。
+    bench_knob ZB_PF_CUT_HOST FNX_ZB_PF_CUT_HOST bit || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi

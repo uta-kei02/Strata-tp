@@ -472,6 +472,14 @@ struct Engine::Pf {
     // into stage[l & 1] (on cs) of layer l's experts not in a slot, as many as fit; the rest are read in place
     char* stage[2] = {};
     size_t stage_bytes = 0;
+    // Step 8z M2-bugfix (Bug B): stage[] has always been palloc<char>() -- cudaMalloc, device memory -- while the
+    // FNX_ZB_PF_DIRECT road writes its seats from the HOST. Those writes only started happening when the generalized
+    // M1 short-pass gate made p.cold[l] non-empty for the first time, and the process died in libc memmove with a
+    // write into a page that is not there. stage_host says which kind of memory this card's seats live in, and
+    // stage_map_bytes is the mapping behind them (the promise p.stage_bytes plus FNX_ZB_SEAT_SLACK_ROWS of room), so
+    // the cut roads can check a seat against the bytes they were really given instead of against the promise.
+    bool stage_host = false;
+    size_t stage_map_bytes = 0;
     size_t alloc_bytes = 0;           // what the prompt path holds on this card (palloc's tally; the stages added later)
     int stage_rows = 0;               // FNX_PF_STAGE_ROWS (default 2048): shorter reads take the experts in place
     const char **ep_gu = nullptr, **ep_dn = nullptr, **ep_hgu = nullptr, **ep_hdn = nullptr;
@@ -506,6 +514,7 @@ struct Engine::Pf {
     std::vector<ColdIp> cold_ip[NL];
     char* stage_ip[2] = {};
     size_t stage_ip_bytes = 0;   // what one of them holds; 0 until a pass has needed it, and stays 0 if it could not
+    size_t stage_ip_map_bytes = 0;   // ... and the mapping behind it, promise plus the seat slack (the guard's ruler)
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     size_t tier = 0;                  // ... and the ones an expert tier card computed from there instead (M2b-1)
     cudaStream_t cs = nullptr;
@@ -1351,7 +1360,54 @@ void Engine::prefill_stages() {
         const size_t slack = fnx::zero_boot() ? fnx::seat::seat_slack_bytes(lrows, slack_rows) : 0;
         ckc(cudaSetDevice(p.dev), "set");
         pf_card_bytes = p.alloc_bytes;   // palloc's out-of-memory message says what this card's prompt path holds
-        for (char*& st : p.stage) st = palloc<char>(p.stage_bytes + slack);
+        const size_t map_bytes = p.stage_bytes + slack;
+        // FNX_ZB_PF_CUT_HOST (Step 8z M2-bugfix, on by default under FNX_ZERO_BOOT with FNX_ZB_PF_DIRECT on): the
+        // stage the DIRECT road cuts into is page-locked, mapped HOST memory, so the host write that cuts a row is a
+        // write to RAM and the card reads the same bytes over the link -- the arrangement the page-locked overflow
+        // stage below has always had, and the arrangement a classic boot uses for every expert the loader left in
+        // host RAM. Device memory cannot be written from the host at all: the 2027-01-01 8010 boot cut 108 rows of
+        // layer 0 into cudaMalloc'd seats and died with "killed by signal 11" right after the pass line
+        // (.../grow_state_8010/strata-tp.log:34246-34251, grow_8010.log:22413; journal shows the same fault in
+        // __memmove_avx_unaligned_erms once per card, error 6 = write to a not-present page).
+        //
+        // Asked and answered: a card that cannot page-lock it keeps the device stage AND the cold pool road, because
+        // zb_pf_direct's host cut is gated on stage_host -- the road every build before B-1 ran, not a new one.
+        // classic (FNX_ZERO_BOOT off) and FNX_ZB_PF_CUT_HOST=0 never take this branch, and FNX_ZB_PF_DIRECT=0
+        // already took the pool road before this line existed.
+        bool host_stage = false;
+        if (fnx::zero_boot() && fnx::seat::zb_pf_direct() && fnx::seat::zb_pf_cut_host()) {
+            char* st[2] = {};
+            if (cudaHostAlloc(&st[0], map_bytes, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostAlloc(&st[1], map_bytes, cudaHostAllocMapped) == cudaSuccess) {
+                // zeroed, exactly as palloc() zeroes the device stage it replaces: a seat nobody wrote has to read as
+                // zeros and not as whatever the page held (zero_boot.hpp's own rule for an empty seat)
+                std::memset(st[0], 0, map_bytes);
+                std::memset(st[1], 0, map_bytes);
+                own_pinned(st[0]);
+                own_pinned(st[1]);
+                p.stage[0] = st[0];
+                p.stage[1] = st[1];
+                host_stage = true;
+            } else {
+                for (char* q : st)
+                    if (q) cudaFreeHost(q);
+                (void) cudaGetLastError();   // asked and answered: nothing here may leak into the next call
+                static int host_stage_said = 0;
+                if (host_stage_said < 3) {
+                    ++host_stage_said;
+                    std::fprintf(stderr, "fnx: zero boot: card %d cannot page-lock a %zu MiB prompt stage: its"
+                                         " hand-back rows keep the cold pool road (FNX_ZB_PF_CUT_HOST=0 is the same"
+                                         " choice on purpose)\n", p.dev, map_bytes >> 20);
+                }
+            }
+        }
+        if (host_stage)
+            std::fprintf(stderr, "fnx: zero boot: card %d keeps a %zu MiB page-locked prompt stage the host cuts"
+                                 " itself, and reads those rows in place (FNX_ZB_PF_CUT_HOST)\n", p.dev, map_bytes >> 20);
+        else
+            for (char*& st : p.stage) st = palloc<char>(map_bytes);
+        p.stage_host = host_stage;
+        p.stage_map_bytes = map_bytes;
         p.alloc_bytes = pf_card_bytes;
         if (env_flag("FNX_PF_TIMING"))
             std::fprintf(stderr, "prefill on card %d: passes of %d chunks, stages of %zu MiB, staging from %d tokens (FNX_PF_STAGE_ROWS)\n",
@@ -1735,6 +1791,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 p.stage_ip[0] = ip[0];
                 p.stage_ip[1] = ip[1];
                 p.stage_ip_bytes = want;
+            p.stage_ip_map_bytes = map_bytes;
                 std::fprintf(stderr, "fnx: zero boot: card %d keeps a %zu MiB page-locked overflow stage for the rows"
                                      " past its prompt stage\n", c, want >> 20);
             } else {
@@ -1753,6 +1810,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             const ExpertCache& ec = w.ec;
             static int no_host = 0;   // an entry nobody can read is named three times at most, never quietly
             p.staged = p.in_place = p.tier = 0;
+        // FNX_ZB_PF_CUT_HOST (Step 8z M2-bugfix, Bug B): a promised row may be cut into this card's stage seats by
+        // the host only while those seats live in host RAM. A card whose stage stayed in device memory -- the
+        // page-lock could not be had, or the operator said FNX_ZB_PF_CUT_HOST=0 -- keeps the cold pool road for them:
+        // l3_pool::ensure(), then the copy engine, which is what every build before FNX_ZB_PF_DIRECT ran. classic
+        // never gets here (zb_boot is false), so its plan is untouched.
+        const bool zb_direct_c = zb_direct && p.stage_host;
             for (int l = 0; l < NL; ++l) {
                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
                 // FNX_ZERO_BOOT: this (card, layer)'s cold pool, and whether it can seat a row at all right now. A
@@ -1775,7 +1838,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 int n_ram = 0;
                 for (int e = 0; e < NEXP; ++e) n_ram += p.slot_h[l * NEXP + e] < 0 ? 1 : 0;
-                const int cap = (int) (p.stage_bytes / (gs + ds));   // rows the stage holds, the gu half and the dn half
+                const int cap = (int) fnx::seat::stage_cap_rows(p.stage_bytes, gs, ds);   // rows it holds, gu half and dn half
                 int fit = std::min(n_ram, cap);
                 int room = fit;
                 if (pf_lease) {
@@ -1793,8 +1856,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     fit = std::min(n_ram, cap - std::min(n_park, cap));
                     room = cap;   // the parked rows may use every row of the stage the RAM rows left above
                 }
-                char* gu_at = p.stage[l & 1];
-                char* dn_at = gu_at + (size_t) (pf_lease ? cap : fit) * gs;
+                const fnx::seat::StageSeats seats =
+                    fnx::seat::stage_seats(p.stage[l & 1], p.stage_bytes, (size_t) (pf_lease ? cap : fit), gs, ds);
+                char* gu_at = seats.gu_at;
+                char* dn_at = seats.dn_at;
                 std::vector<Pf::Copy>& cp = p.copies[l];
                 cp.clear();
                 p.cold[l].clear();
@@ -1834,7 +1899,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ++k;
                         p.staged += gs + ds;
                     } else if (zb_boot && fnx::seat::rows_read(l, NL) && k < fit && cold_pl && cold_fit &&
-                                    (zb_direct || cold_room || cold_pl->state_of(e) == (int) fnx::l3::Pool::READY)) {
+                                    (zb_direct_c || cold_room || cold_pl->state_of(e) == (int) fnx::l3::Pool::READY)) {
                         // FNX_ZERO_BOOT: neither a slot nor a page-locked original, because the loader made neither.
                         // The row is promised to the stage here and cut out of the model's own mapping when this
                         // layer's stage is filled, a few rows at a time and each one handed straight back (stage_in
@@ -1945,6 +2010,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // layer l's experts into stage[l & 1] once the layer two before is done with it
     auto stage_in = [&](int l) {
         each([&](int, CardBuf&, const CardW& w, Pf& p) {
+            // the same rule as the table pass above, read from the same field: no host write into a device seat
+            const bool zb_direct_c = zb_direct && p.stage_host;
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
             for (const Pf::Copy& c : p.copies[l]) {
                 // The source is pageable whenever it came out of a lease's park block, so it is THIS thread's memcpy
@@ -1987,12 +2054,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             // this fill -- orders the whole layer for the card that reads it. FNX_ZB_CUT_PARALLEL spreads the cuts
             // over the threads the prewarm already used; off, one thread walks them, and either way the number of rows
             // that came back whole is what gets reported.
-            if (zb_direct && !p.cold[l].empty()) {
+            if (zb_direct_c && !p.cold[l].empty()) {
                 const ColdPool& cp = *w.cold_pool[(size_t) l];
                 const fnx::expert_fill::RowGeo& geo = cp.geo;
                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
                 fnx::l3::Pool* pl = cp.pool ? cp.pool.get() : nullptr;
                 const long long row_bytes = (long long) (geo.gs + geo.ds);
+                // Fail-fast before the first byte (Step 8z M2-bugfix): the road is about to write every seat this
+                // layer promised from the host. Checked against the MAPPING the table pass handed them out of
+                // (p.stage_map_bytes: the promise p.stage_bytes plus FNX_ZB_SEAT_SLACK_ROWS of room), not against the
+                // promise -- the 2026-12-31 boot found the last overflow seat flush against its cudaHostAlloc for
+                // exactly that reason. The first seat and the deepest one bound every seat between them, because the
+                // table hands these out in k order with a constant stride, so the check costs four comparisons.
+                if (!fnx::seat::seat_pair_fits(p.stage[l & 1], p.stage_map_bytes, p.cold[l].front().gu,
+                                               p.cold[l].front().dn, p.cold[l].back().gu, p.cold[l].back().dn, gs, ds))
+                    throw std::runtime_error(fnx::seat::cut_road_fault_line(
+                        p.stage_host ? "prompt stage" : "device stage", p.dev, l, (long long) p.cold[l].size(), gs, ds,
+                        p.stage_map_bytes));
                 // The pages first, exactly as the pool road warms them: same rows, same order, same rule
                 // (zb_warm_experts), so the only thing this road changes is where the bytes land afterwards.
                 //
@@ -2059,7 +2137,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                 }
             }
-            if (!zb_direct && !p.cold[l].empty()) {
+            if (!zb_direct_c && !p.cold[l].empty()) {
                 fnx::l3::Pool* pl = nullptr;
                 size_t gs = 0, ds = 0, gu_row = 0, cap_rows = 0;
                 if ((size_t) l < w.cold_pool.size() && w.cold_pool[(size_t) l] && w.cold_pool[(size_t) l]->pool) {
@@ -2181,6 +2259,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 const ColdPool* cp = (size_t) l < w.cold_pool.size() ? w.cold_pool[(size_t) l].get() : nullptr;
                 fnx::l3::Pool* pl_ip = (cp && cp->pool) ? cp->pool.get() : nullptr;
                 const long long ip_row = cp ? (long long) (cp->geo.gs + cp->geo.ds) : 0;
+                // the same fail-fast for the overflow road, whose seats are page-locked host RAM and therefore have
+                // always been written by the host: what is checked here is the RANGE, so a row the table promised
+                // past the end of the buffer names itself instead of faulting inside libc (the pid=1285687 shape:
+                // cap + tail = NEXP with no room to be wrong in, zero_boot.hpp's seat_slack_bytes comment)
+                if (cp && !fnx::seat::seat_pair_fits(p.stage_ip[l & 1], p.stage_ip_map_bytes,
+                                                     p.cold_ip[l].front().gu, p.cold_ip[l].front().dn,
+                                                     p.cold_ip[l].back().gu, p.cold_ip[l].back().dn,
+                                                     (unsigned long long) cp->geo.gs, (unsigned long long) cp->geo.ds))
+                    throw std::runtime_error(fnx::seat::cut_road_fault_line(
+                        "overflow stage", p.dev, l, (long long) p.cold_ip[l].size(), (unsigned long long) cp->geo.gs,
+                        (unsigned long long) cp->geo.ds, p.stage_ip_map_bytes));
                 // Step 8z B-1b, the same look before the walk the p.cold[l] road above made: these rows are cut
                 // straight out of the model's mapping, and now a row the decode already holds READY in this layer's
                 // pool comes out of its page-locked bytes below instead -- so the warm-up is given only the rows that

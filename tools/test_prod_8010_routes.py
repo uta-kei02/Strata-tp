@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "22393ace16de956d179ff732f2327904"                   # logs/tmp/s8z_gen_m2fix_gateB.txt（Step 8z 汎用化 M2-fix の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "851946bd55599dfc41fe8256a2d81256"                   # logs/tmp/s8z_gen_m2bugfix_gateB.txt（Step 8z 汎用化 M2-bugfix の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # The bound stopped being a measured number and became a measured machine: cold_budget_mib()
                       # (src/zero_boot.hpp:198-221) answers unset / empty / "auto" with the host RAM planner's own
@@ -175,6 +175,7 @@ def desk_env(root, extra=None):
                 # is already in the environment under FNX_L3_CAP_MIB / STRATA_TP_* before it answers "auto" of its
                 # own, so a developer's shell must not be able to move a default plan in either direction.
                 "L2_PF_MIN_ROWS", "ZB_FILL_SCRATCH", "ZB_FILL_SCRATCH_MIB", "ZB_SEAT_SLACK_ROWS",
+                "ZB_PF_CUT_HOST",
                 "MLOCK_MAX_GIB", "MEM_SWAP_MAX", "CPU_PCT", "MEM_CAP_GIB",
                 "FNX_L3_CAP_MIB", "STRATA_TP_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX",
                 "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB"):
@@ -695,6 +696,42 @@ class ControllerPlanTestCase(unittest.TestCase):
                              "ZB_SEAT_SLACK_ROWS=%r is outside the C++ clamp\n%s" % (garbage, bad.stdout + bad.stderr))
         self.assertIn("-u FNX_ZB_SEAT_SLACK_ROWS", self.classic_plan()["classic"])
 
+    def test_the_host_cut_stage_is_wired_for_retreat_and_never_stands_by_default(self):
+        """FNX_ZB_PF_CUT_HOST: which KIND of memory the direct road's seats live in, and its retreat name.
+
+        FNX_ZB_PF_DIRECT cuts a promised row out of the model's mapping with the HOST
+        (expert_fill.hpp's fill_row_split), and the seats it cut into were `p.stage[l] = palloc<char>()` -- that is
+        cudaMalloc, DEVICE memory (src/prefill.cu:1354, src/pf_common.cuh:46-65).  Nothing reached that road until
+        the generalized M1 short-pass gate handed 108 rows back on a 69-token pass (l2_pf.cu:1725), and the 8010
+        died in libc's memmove with a write into a page that is not there: strata-tp.log:34246-34251 and
+        grow_8010.log:22413.  The fix is a page-locked mapped HOST stage, so the operator needs the switch back to
+        the cold pool road (the road every build before FNX_ZB_PF_DIRECT ran), and needs it fail-closed.  grow
+        stands up with NO line of its own because the engine's default is already 1 (zero_boot.hpp's
+        zb_pf_cut_host), and a typo is refused here rather than riding into a boot where the engine would read the
+        safe answer anyway and nobody would know the difference.
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        plain = plan_of()
+        self.assertNotIn("FNX_ZB_PF_CUT_HOST", plain,
+                         "grow must not stand a retreat switch up by default: the engine's 1 is the answer\n%s" % plain)
+        for value in ("0", "1"):
+            named = plan_of({"ZB_PF_CUT_HOST": value})
+            self.assertIn("FNX_ZB_PF_CUT_HOST=%s" % value, named,
+                          "%s has to reach the engine, because 0 is the whole retreat\n%s" % (value, named))
+        for garbage in ("2", "-1", "auto", "host", "1MiB"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_PF_CUT_HOST": garbage})
+            self.assertEqual(bad.returncode, 66,
+                             "ZB_PF_CUT_HOST=%r is not 0 or 1\n%s" % (garbage, bad.stdout + bad.stderr))
+        # naming it empty is "ask the engine", and for the engine that question already has the answer 1 in it
+        emptied = plan_of({"ZB_PF_CUT_HOST": ""})
+        self.assertNotIn("FNX_ZB_PF_CUT_HOST", emptied,
+                         "an emptied switch must reach the engine as nothing, not as a word it cannot read\n%s" % emptied)
+        self.assertIn("-u FNX_ZB_PF_CUT_HOST", self.classic_plan()["classic"])
+
     def test_classic_strips_the_measurement_knobs_and_the_launcher_ones_too(self):
         """A fallback that inherits a knob is a fallback that fails twice (the probe measured exactly that).
 
@@ -709,7 +746,15 @@ class ControllerPlanTestCase(unittest.TestCase):
                      "STRATA_TP_MLOCK_MAX_GIB", "FNX_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX",
                      "STRATA_TP_MEM_CAP_GIB", "STRATA_TP_HOST_RAM_GIB", "STRATA_TP_CPU_PCT", "FNX_CPU_PCT",
                      "FNX_ZB_FILL_SCRATCH", "FNX_ZB_FILL_SCRATCH_MIB", "FNX_ZB_SEAT_SLACK_ROWS",
-                     "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB",
+                     "FNX_ZB_PF_CUT_HOST", "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB",
+                     # the three the three-layer contract test caught on 2027-01-01: the grow launcher resolves the
+                     # conf's MEM_CAP_GIB and exports FNX_RAM_LIMIT_GB / _MARGIN_GIB / _MIN_GIB itself
+                     # (out/run_strata_tp.sh:720 / :743), while classic's launcher never sets them and the engine
+                     # falls to 56 / 4.0 / 6.0 (model.cpp:2402 / :2425 / :2426).  Stripping them is free today --
+                     # the production conf says exactly those three -- and it is the only thing that keeps a
+                     # fallback on a big box from booting classic under the grow route's ceiling.
+                     "FNX_RAM_LIMIT_GB", "FNX_RAM_MARGIN_GIB", "FNX_RAM_MIN_GIB",
+                     "STRATA_TP_RAM_MARGIN_GIB", "STRATA_TP_RAM_MIN_GIB",
                      "STRATA_TP_L2_PF_TIMING", "STRATA_TP_DEC_PROF", "STRATA_TP_DEC_PROF_EVERY",
                      "STRATA_TP_DEC_STATS", "STRATA_TP_DEC_STATS_EVERY"):
             self.assertIn(knob, self.classic_plan()["classic"])
