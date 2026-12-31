@@ -126,7 +126,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-153c8ec110ce00390e15010fd401cbf5}"    # logs/tmp/s8z_gen_m2_gateB.txt（Step 8z 汎用化 M2 の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-22393ace16de956d179ff732f2327904}"  # logs/tmp/s8z_gen_m2fix_gateB.txt（Step 8z 汎用化 M2-fix の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -173,7 +173,8 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
 # 自動フォールバックは start_classic() の 1 本を通るので、ここが 1 箇所であれば両方に効く。
 CLASSIC_STRIP=("${GROW_KNOBS[@]}"
                 FNX_ZB_DRAIN FNX_ZB_DRAIN_FLOOR_MIB FNX_L2_PF_TIMING FNX_L2_PF_MIN_ROWS
-                FNX_ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH_MIB FNX_MLOCK_ORDER FNX_MLOCK_TOK_MIN_MIB
+                FNX_ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH_MIB FNX_ZB_SEAT_SLACK_ROWS
+                FNX_MLOCK_ORDER FNX_MLOCK_TOK_MIN_MIB
                 FNX_DEC_PROF FNX_DEC_PROF_EVERY FNX_DEC_STATS FNX_DEC_STATS_EVERY
                 STRATA_TP_MLOCK_MAX_GIB FNX_MLOCK_MAX_GIB STRATA_TP_MEM_SWAP_MAX STRATA_TP_MEM_CAP_GIB
                 STRATA_TP_HOST_RAM_GIB STRATA_TP_CPU_PCT FNX_CPU_PCT STRATA_TP_L2_PF_TIMING
@@ -423,6 +424,20 @@ bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [�
     return 0
 }
 
+# 運用者は短縮名（MLOCK_MAX_GIB 等）ではなく、ラッパが読む正式名 STRATA_TP_* / FNX_* の方で先に値を渡すことがある。
+# 2026-12-31 の実機 A/B がそれを実測した: STRATA_TP_MLOCK_MAX_GIB=24 / STRATA_TP_CPU_PCT=75 で起動した
+# m1m2_24_6144 が、短縮名が未設定というだけで grow 既定の auto を同じ名前にもう一度載せて上書きした
+# （logs/tmp/s8z_gen_m1m2_live_ab.txt の PLAN 行に MLOCK=auto / CPU_PCT=auto）。短縮名が未設定のときだけ、
+# 既に環境へ在る正式名を継承して auto を出さない。短縮名を明示的に空にしたときは従来どおり非載のまま。
+prefer_named() {   # prefer_named <短縮名> <launcher / engine が読む名前>
+    local short="$1" eng="$2" have
+    [ -z "${!short+x}" ] || return 0                          # 短縮名が在る（空も含む）-> そのままが正
+    have="${!eng-}"
+    [ -n "$have" ] || return 0                                # 正式名も未設定 -> 呼び出し側の既定へ
+    printf -v "$short" '%s' "$have"
+    defaulted+=("$short<=$eng=$have（正式名を継承）")
+}
+
 grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実行がズレてはいけない）
     local led why defaulted=()
     led="$(grow_fold_src | cut -f1)"; why="$(grow_fold_src | cut -f2)"
@@ -481,7 +496,14 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     #     詰まり、GGUF 側のページキャッシュを押し出した（logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2）ので採らない。
     #   * 運用者は同名 env で上書き可（`L3_CAP_MIB=4096` で B-1 直後の値へ）、明示的に空にすればエンジン既定（4,096、
     #     zero_boot.hpp:196-209）へ戻る。
-    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=8192; defaulted+=(L3_CAP_MIB=8192); fi
+    # grow 既定を auto にするのは、この数を机が答えられるようになったから（汎用化 M2: engine 側の
+    # fnx::cold_budget_mib() が未設定 / auto で fnx::mem::plan() の l3_auto / ncard を返す。
+    # engine/src/split/src/zero_boot.hpp:198-221）。8,192 は 2026-12-31 の実測で「4,096 では Decode に足りない」と
+    # 決まった後の手で決めた数で、61 GiB 机の 56 GiB 枠では planner が同じ 12 GiB total（6 GiB/card）を答える
+    # （logs/tmp/s8z_gen_m1m2_live_ab.txt の m1m2_24_6144 起動の plan 行 "l3 12.0 total = 6.00/card"）。
+    # 撤退は同名で数値を渡す（`L3_CAP_MIB=8192` で B-1 後の値へ、`L3_CAP_MIB=4096` でさらに一格）。
+    prefer_named L3_CAP_MIB FNX_L3_CAP_MIB
+    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=auto; defaulted+=(L3_CAP_MIB=auto); fi
     # FNX_L2_DYN_FILE_N: 64 行 -> 256 行 / 1 回。L1 の 12,228 席を除外した 5070 昇格候補は約 9,258 行/card あり、64 行/look
     # （FNX_L2_DYN_MIN_PICKS = 16,384 picks）ではドメイン適応が一周しないまま cover% p50 16.8% で張り付いた
     # （logs/tmp/s8z_post_b1b4_gap_audit.md 3: 31,318 decode round を走って其の侭）。swap 1 件の実測 p50 は 7.7 ms
@@ -496,7 +518,9 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # boundary 停止は約 31-34 ms = round 単価と同オーダー。 FILE_N と同じ 256 に揃えて、初めて 256 行が動く。
     if [ -z "${L2_DYN_N+x}" ]; then L2_DYN_N=256; defaulted+=(L2_DYN_N=256); fi   # エンジン既定 64 pairs -> 256 pairs / 1 回
     bench_knob ZB_HYDRATE_ROWS FNX_ZERO_BOOT_HYDRATE_ROWS int || true
-    bench_knob L3_CAP_MIB FNX_L3_CAP_MIB int || true
+    # autoword: "auto" は上の通り planner へ渡す正当な語。数値は範囲を切らない（エンジン側が負を「枠なし」に読む
+    # zero_boot.hpp:220 の意味を保つためで、読めない語は従来の int 検査と同じ 66 で返る）。
+    bench_knob L3_CAP_MIB FNX_L3_CAP_MIB autoword || true
     bench_knob L2_DYN_FILE FNX_L2_DYN_FILE bit || true
     bench_knob L2_DYN_FILE_N FNX_L2_DYN_FILE_N int || true
     bench_knob L2_DYN_N FNX_L2_DYN_N int || true
@@ -552,17 +576,25 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # grow 既定を auto にするのは、この 3 つが「設定」ではなく「机の実測値」だから（MLOCK 8 / SWAP 8 / CPU 50 は
     # 2026-12 の 1 台の machine が欲しがった数字）。実ロックは engine 側 fnx::mem::plan() が table 実測から決める
     # （logs/tmp/s8z_generalized_design_spec.md 改訂 2）で、ここが渡すのは RLIMIT_MEMLOCK の上限だけ。
+    prefer_named MLOCK_MAX_GIB STRATA_TP_MLOCK_MAX_GIB
     if [ -z "${MLOCK_MAX_GIB+x}" ]; then MLOCK_MAX_GIB=auto; defaulted+=(MLOCK_MAX_GIB=auto); fi
     bench_knob MLOCK_MAX_GIB STRATA_TP_MLOCK_MAX_GIB autoword 0 512 || true
+    prefer_named MEM_SWAP_MAX STRATA_TP_MEM_SWAP_MAX
     if [ -z "${MEM_SWAP_MAX+x}" ]; then MEM_SWAP_MAX=auto; defaulted+=(MEM_SWAP_MAX=auto); fi
     bench_knob MEM_SWAP_MAX STRATA_TP_MEM_SWAP_MAX autoword 0 512 || true
     # CPU_PCT の auto は 87（allowed 32 から OS 2 + manager 2 を空けた値）。75% 実測（wait_l3 6.14 -> 2.31 ms）の
     # 形をそのまま一般化したものなので、A/B を戻したいときは CPU_PCT=75 と同名 env で渡す。
+    prefer_named CPU_PCT STRATA_TP_CPU_PCT
     if [ -z "${CPU_PCT+x}" ]; then CPU_PCT=auto; defaulted+=(CPU_PCT=auto); fi
     bench_knob CPU_PCT STRATA_TP_CPU_PCT autoword 10 100 || true
     # ceiling 自体は触らない（auto にすると 92% MemTotal = 本機 56 GiB で現値と同額になるが、本番の枠は運用者の
     # 宣言なので既定では立てず、明示されたときだけ通す）。
+    prefer_named MEM_CAP_GIB STRATA_TP_MEM_CAP_GIB
     bench_knob MEM_CAP_GIB STRATA_TP_MEM_CAP_GIB autoword 1 4096 || true
+    # FNX_ZB_SEAT_SLACK_ROWS（M2-fix）: stage / overflow の席約束の先に行何個分だけマッピングを残すか。既定は
+    # エンジン側 1 行（zero_boot.hpp の seat_slack_bytes）。0 が「制約と同一のバイト数」への撤退で、64 まで。
+    # grow 既定では立てない（エンジン既定が既に安全側）ので、明示されたときだけ 0..66 の fail-closed で通す。
+    bench_knob ZB_SEAT_SLACK_ROWS FNX_ZB_SEAT_SLACK_ROWS int 0 64 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi

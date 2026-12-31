@@ -43,9 +43,16 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "153c8ec110ce00390e15010fd401cbf5"                   # logs/tmp/s8z_gen_m2_gateB.txt（Step 8z 汎用化 M2 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "22393ace16de956d179ff732f2327904"                   # logs/tmp/s8z_gen_m2fix_gateB.txt（Step 8z 汎用化 M2-fix の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
-                      "FNX_L3_CAP_MIB": "8192",
+                      # The bound stopped being a measured number and became a measured machine: cold_budget_mib()
+                      # (src/zero_boot.hpp:198-221) answers unset / empty / "auto" with the host RAM planner's own
+                      # l3_auto / ncard, and the 2026-12-31 live A/B read that planner answering 12.0 GiB total
+                      # (6.00 GiB a card) on this box -- the same bound the boot that passed the ceiling check
+                      # carried by hand as L3_CAP_MIB=6144 (logs/tmp/s8z_gen_m1m2_live_ab.txt: "l3 12.0 total =
+                      # 6.00/card ... need 41.7 left 7.9 -> ok"). 8192 and 4096 stay one name away, and an empty
+                      # name is still the engine's own 4096 (zero_boot.hpp:212).
+                      "FNX_L3_CAP_MIB": "auto",
                       "FNX_L2_DYN_FILE_N": "256",
                       # The re-lay's TOTAL frame, not the file-sourced part of it. Raising FNX_L2_DYN_FILE_N to 256
                       # changed nothing on the 8010 for a full bench: every swap line still read
@@ -163,7 +170,14 @@ def desk_env(root, extra=None):
     # hand one in from their own shell -- an unset ZB_HYDRATE_ROWS is a different plan from an empty one now.
     for key in ("ZB_SWAP_FLOOR_MIB", "ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE", "L2_DYN_FILE_N",
                 "L2_DYN_N", "ZB_PF_DIRECT", "L3_FAST_PIN", "L2_INIT_HOT", "L2_DYN_WARMUP", "PF_ROWS",
-                "L3_CHUNK_MIB", "LOAD_TRACE", "PF_TIMING", "PF_PASS", "L2_GIB"):
+                "L3_CHUNK_MIB", "LOAD_TRACE", "PF_TIMING", "PF_PASS", "L2_GIB",
+                # The M1/M2 names and the launcher's OWN names for the box-shaped three: grow inherits a value that
+                # is already in the environment under FNX_L3_CAP_MIB / STRATA_TP_* before it answers "auto" of its
+                # own, so a developer's shell must not be able to move a default plan in either direction.
+                "L2_PF_MIN_ROWS", "ZB_FILL_SCRATCH", "ZB_FILL_SCRATCH_MIB", "ZB_SEAT_SLACK_ROWS",
+                "MLOCK_MAX_GIB", "MEM_SWAP_MAX", "CPU_PCT", "MEM_CAP_GIB",
+                "FNX_L3_CAP_MIB", "STRATA_TP_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX",
+                "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB"):
         env.pop(key, None)
     for key, value in (extra or {}).items():
         env[key] = str(value)
@@ -578,6 +592,109 @@ class ControllerPlanTestCase(unittest.TestCase):
                              "%s=%r is neither auto nor a number in range\n%s" % (op, garbage, bad.stdout + bad.stderr))
             self.assertIn(op, bad.stderr + bad.stdout)
 
+    def test_the_launcher_s_own_names_are_inherited_before_grow_answers_auto(self):
+        """An operator who named STRATA_TP_* had their number, and grow's default overwrote it. Measured.
+
+        The 2026-12-31 live A/B booted with STRATA_TP_MLOCK_MAX_GIB=24 / STRATA_TP_CPU_PCT=75 in the environment
+        and the plan carried auto (logs/tmp/s8z_gen_m1m2_live_ab.txt, the m1m2_24_6144 case): the short operator
+        names were unset, so grow stood its own auto up under the SAME name the operator had used. A default may
+        fill a gap; it may not outvote a number that is already there. So an unset short name inherits the
+        launcher's / the engine's name (prod_8010_ctl.sh's prefer_named), auto is the answer only when neither is
+        set, and an explicitly emptied short name still means "nothing" -- not "whatever the shell happens to hold".
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        # ① the live boot's own environment: launcher names only, no short names
+        named = plan_of({"STRATA_TP_MLOCK_MAX_GIB": "24", "STRATA_TP_MEM_SWAP_MAX": "32", "STRATA_TP_CPU_PCT": "75"})
+        for want in ("STRATA_TP_MLOCK_MAX_GIB=24", "STRATA_TP_MEM_SWAP_MAX=32", "STRATA_TP_CPU_PCT=75"):
+            self.assertIn(want, named, "grow's auto outvoted the operator's own %s\n%s" % (want, named))
+        self.assertNotIn("STRATA_TP_MLOCK_MAX_GIB=auto", named, "auto came back over a named 24")
+        self.assertNotIn("STRATA_TP_CPU_PCT=auto", named, "auto came back over a named 75")
+        said = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"STRATA_TP_CPU_PCT": "75"})
+        self.assertIn("\u6b63\u5f0f\u540d\u3092\u7d99\u627f", said.stdout,
+                      "the plan has to say where an inherited number came from")
+
+        # ② the short name still outranks the launcher's name, and the ceiling inherits the same way
+        both = plan_of({"STRATA_TP_MLOCK_MAX_GIB": "24", "MLOCK_MAX_GIB": "28", "STRATA_TP_MEM_CAP_GIB": "56"})
+        self.assertIn("STRATA_TP_MLOCK_MAX_GIB=28", both, "the short name must outrank the launcher's own name")
+        self.assertNotIn("STRATA_TP_MLOCK_MAX_GIB=24", both)
+        self.assertIn("STRATA_TP_MEM_CAP_GIB=56", both, "an inherited ceiling has to reach the launcher")
+
+        # ③ an emptied short name is still nothing: neither auto nor the inherited value
+        emptied = plan_of({"STRATA_TP_MLOCK_MAX_GIB": "24", "MLOCK_MAX_GIB": ""})
+        self.assertNotIn("STRATA_TP_MLOCK_MAX_GIB=", emptied,
+                         "an emptied short name must not become auto, and must not inherit 24\n%s" % emptied)
+
+        # ④ the same rule for the engine's own name, and junk stays junk when it is inherited
+        cold = plan_of({"FNX_L3_CAP_MIB": "6144"})
+        self.assertIn("FNX_L3_CAP_MIB=6144", cold, "an inherited FNX_L3_CAP_MIB has to reach the engine")
+        self.assertNotIn("FNX_L3_CAP_MIB=auto", cold, "auto overvoted an inherited bound")
+        junk = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"STRATA_TP_MLOCK_MAX_GIB": "twenty"})
+        self.assertEqual(junk.returncode, 66, "an inherited value is not exempt from the fail-closed check")
+
+    def test_the_cold_pool_bound_is_autoword_now_that_the_planner_answers_it(self):
+        """The engine takes FNX_L3_CAP_MIB=auto; the controller used to refuse the word with 66.
+
+        cold_budget_mib() (src/zero_boot.hpp:198-221) treats unset, empty and "auto" as one question to
+        fnx::mem::plan() -- the whole point of the M2 planner -- while prod_8010_ctl.sh validated the name as a
+        plain int and answered "L3_CAP_MIB=auto \u306f\u6574\u3063\u3066\u3067\u306f\u3042\u308a\u307e\u305b\u3093" with 66 before an
+        engine ever saw it (logs/tmp/s8z_gen_m1m2_live_ab.txt's m1m2_full_auto case). The knob therefore joins the
+        autoword family the box-shaped three already use: the word reaches the planner, a number passes through
+        untouched, and a word that is neither is refused at 66. Deliberately no range: the engine reads a negative
+        as "no bound at all" (zero_boot.hpp:220), and 4096 / 6144 / 8192 all have to keep working.
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        auto = plan_of({"L3_CAP_MIB": "auto"})
+        self.assertIn("FNX_L3_CAP_MIB=auto", auto, "the word auto has to reach the planner\n%s" % auto)
+        for value in ("4096", "6144", "8192", "65536"):
+            named = plan_of({"L3_CAP_MIB": value})
+            self.assertIn("FNX_L3_CAP_MIB=%s" % value, named, "%s is a bound the operator can still name" % value)
+            self.assertNotIn("FNX_L3_CAP_MIB=auto", named, "auto survived a named bound")
+        self.assertEqual(self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L3_CAP_MIB": "-1"}).returncode, 0,
+                         "a negative means no bound at the engine, so refusing it here would lose a road")
+        for garbage in ("AUTOmatic", "6144MiB", "6_144", "none"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L3_CAP_MIB": garbage})
+            self.assertEqual(bad.returncode, 66, "L3_CAP_MIB=%r is neither auto nor a bound" % garbage)
+            self.assertIn("L3_CAP_MIB", bad.stderr + bad.stdout)
+        self.assertIn("-u FNX_L3_CAP_MIB", self.classic_plan()["classic"])
+
+    def test_the_seat_slack_room_is_wired_for_retreat_and_never_stands_by_default(self):
+        """FNX_ZB_SEAT_SLACK_ROWS: the room behind the last seat, and the switch that takes it away.
+
+        Both prompt-stage rooms are sized to exactly the rows the seat promise counts -- pf_stage_bytes
+        (prefill.cu:1310-1331) then cap = stage_bytes / row (:1738), and the overflow reserved by
+        overflow_reserve (zero_boot.hpp:116-131) -- and the 2026-12-31 warm pass filled 326 + 186 of them with
+        nothing left over, then died inside libc memmove on a write outside a mapping (journal "segfault at
+        789a659b8600 ... error 6" twice, grow_8010.log:22323). The engine leaves one row of room by default; 0 is
+        the byte-for-byte answer of every build before, so the operator needs the name -- and no grow default for
+        it, because a default would move the plans every other test here argues about. The bounds are the C++
+        clamp's (zero_boot.hpp's clamp_seat_slack, 0..64), and classic never sees the name at all.
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        plain = plan_of()
+        self.assertNotIn("FNX_ZB_SEAT_SLACK_ROWS", plain,
+                         "grow must not stand a retreat switch up by default: the engine's one row is the answer\n%s" % plain)
+        for value in ("0", "1", "4", "64"):
+            named = plan_of({"ZB_SEAT_SLACK_ROWS": value})
+            self.assertIn("FNX_ZB_SEAT_SLACK_ROWS=%s" % value, named,
+                          "%s rows of room have to reach the engine\n%s" % (value, named))
+        for garbage in ("65", "-1", "auto", "1MiB"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"ZB_SEAT_SLACK_ROWS": garbage})
+            self.assertEqual(bad.returncode, 66,
+                             "ZB_SEAT_SLACK_ROWS=%r is outside the C++ clamp\n%s" % (garbage, bad.stdout + bad.stderr))
+        self.assertIn("-u FNX_ZB_SEAT_SLACK_ROWS", self.classic_plan()["classic"])
+
     def test_classic_strips_the_measurement_knobs_and_the_launcher_ones_too(self):
         """A fallback that inherits a knob is a fallback that fails twice (the probe measured exactly that).
 
@@ -591,7 +708,7 @@ class ControllerPlanTestCase(unittest.TestCase):
                      "FNX_DEC_PROF", "FNX_DEC_PROF_EVERY", "FNX_DEC_STATS", "FNX_DEC_STATS_EVERY",
                      "STRATA_TP_MLOCK_MAX_GIB", "FNX_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX",
                      "STRATA_TP_MEM_CAP_GIB", "STRATA_TP_HOST_RAM_GIB", "STRATA_TP_CPU_PCT", "FNX_CPU_PCT",
-                     "FNX_ZB_FILL_SCRATCH", "FNX_ZB_FILL_SCRATCH_MIB",
+                     "FNX_ZB_FILL_SCRATCH", "FNX_ZB_FILL_SCRATCH_MIB", "FNX_ZB_SEAT_SLACK_ROWS",
                      "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB",
                      "STRATA_TP_L2_PF_TIMING", "STRATA_TP_DEC_PROF", "STRATA_TP_DEC_PROF_EVERY",
                      "STRATA_TP_DEC_STATS", "STRATA_TP_DEC_STATS_EVERY"):

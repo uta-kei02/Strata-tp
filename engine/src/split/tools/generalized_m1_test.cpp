@@ -286,6 +286,56 @@ void gate_desk() {
           "gate line: off says what is left, which is the bound this build has always had");
 }
 
+// A gate about a machine that has not seated its cards is a gate about a cold start, and the 2026-12-31 8010 boot is
+// the record of what taking one cost: the 64-token warm-up measured p_cold = 1.000 (no expert of any layer held by
+// BOTH cards, while each card was half full -- cold_fraction() asks over both, l2_fill_order.hpp:140), the auto answer
+// froze 102 rows for the life of the process, the warm pass streamed nothing, printed "hands 512 back to cards that
+// hold no copy of them" for every layer, and died writing those seats (grow_state_8010/strata-tp.log:33179-33188,
+// grow_8010.log:22323 exit=1). The desk feeds the same measurements to the pure decision and asks for the two answers
+// that bug needs: do not bypass, and do not decide yet.
+void gate_waits_for_a_seated_machine() {
+    const fnx::l2pf::GateCfg au = fnx::l2pf::parse_gate_cfg("auto", true);
+
+    // ① the boot's own state: nothing seated
+    fnx::l2pf::GateShape sh;
+    const fnx::l2pf::GateDecision cold = fnx::l2pf::gate_decide(au, 512, 10, 16, 1.000, &sh);
+    check(cold.rows == 0, "an unseated auto answer bypasses nothing: rows 0 is false for every pass");
+    check(!cold.frozen, "an unseated auto answer is not the run's answer -- freezing it is the bug");
+    check(sh.rows == 0 && sh.nexp == 0, "and it fills no shape, because no threshold was taken");
+
+    // ② the probe's working state: L1 seated, p_cold 0.46, and the 69-token short pass that should bypass
+    const fnx::l2pf::GateDecision warm = fnx::l2pf::gate_decide(au, 512, 10, 16, 0.46, &sh);
+    check(warm.frozen, "a seated pass decides once, so every later pass plans against one number");
+    check(warm.rows == 102, "512 experts / top-10 at p_cold 0.46 answers the coupon floor, 102 rows");
+    check(69 < warm.rows, "the probe's 69-token pass is under it, which is the bypass 7.86 s was measured on");
+    check(sh.p_cold > 0.45 && sh.p_cold < 0.47, "the boot line names the p_cold it was fed, not the warm-up's 1.000");
+    const fnx::l2pf::GateDecision edge = fnx::l2pf::gate_decide(au, 512, 10, 16, 0.949, &sh);
+    check(edge.frozen && edge.rows == 102, "a run that reaches just under the ceiling decides at once");
+
+    // ③ the ceiling itself -- the same 0.95 auto_gate_shape() puts on the share a pass can win
+    check(!fnx::l2pf::cards_seated(0.95), "0.95 is not seated: above it the coupon model has no answer anyway");
+    check(fnx::l2pf::cards_seated(0.9499), "and just under it, it is");
+    check(fnx::l2pf::cards_seated(0.46), "a working two-card run is seated");
+    check(!fnx::l2pf::cards_seated(1.0), "an empty arena is not");
+
+    // the two answers that ask the machine nothing still decide immediately -- classic especially
+    const fnx::l2pf::GateCfg man = fnx::l2pf::parse_gate_cfg("256", true);
+    const fnx::l2pf::GateDecision md = fnx::l2pf::gate_decide(man, 512, 10, 16, 1.000, &sh);
+    check(md.frozen && md.rows == 256, "manual freezes on the spot, seated or not");
+    const fnx::l2pf::GateCfg off = fnx::l2pf::parse_gate_cfg("0", true);
+    const fnx::l2pf::GateDecision od = fnx::l2pf::gate_decide(off, 512, 10, 16, 1.000, &sh);
+    check(od.frozen && od.rows == 0, "off freezes on the spot: rows 0 forever, the plan of the build before M1");
+    const fnx::l2pf::GateCfg cl = fnx::l2pf::parse_gate_cfg("", false);   // classic, unset
+    const fnx::l2pf::GateDecision cd = fnx::l2pf::gate_decide(cl, 512, 10, 16, 1.000, &sh);
+    check(cd.frozen && cd.rows == 0, "classic is off whatever the machine says: it is never asked");
+
+    // the one line a waiting run says, and only that one
+    const std::string wl = fnx::l2pf::wait_line(au, 1.000);
+    check(wl.find("not deciding yet") != std::string::npos, "a waiting run says it is waiting");
+    check(wl.find("p_cold=1.000") != std::string::npos, "... and names the measurement it refused to freeze");
+    check(wl.find("[FNX_L2_PF_MIN_ROWS=auto]") != std::string::npos, "... and the environment that asked for it");
+}
+
 }  // namespace
 
 int main() {
@@ -295,6 +345,7 @@ int main() {
     desk_d();
     lock_desk();
     gate_desk();
+    gate_waits_for_a_seated_machine();
     std::printf("generalized_m1_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }

@@ -134,6 +134,8 @@ struct S {
     // decided once (so a bench of six passes compares against one number rather than six) and frozen for the run.
     // -1 = not decided yet, 0 = no gate: exactly the old build, where the only rows bound is MAXT at plan() below.
     int gate_rows = -1;
+    int gate_wait_said = 0;     // an unseated auto answer says so once, not once per pass
+    int gate_garbage_said = 0;  // ... and so does a FNX_L2_PF_MIN_ROWS the launcher somehow let through
     fnx::l2pf::GateShape gate_shape;   // what an auto answer was made of, so the boot line can name its inputs
     // FNX_PF_DELTA_SWAP and FNX_PF_DELTA_FOLD: what a pass decided lives in that pass's own SwapPass / FoldPass
     // locals (pf_pass_stats.hpp), planned into them and printed from them. They sat in this struct until
@@ -1665,29 +1667,39 @@ void fold_apply_plane(S& s, int l, int t, int which, const void* x, float* out, 
 // calls). Below the gate a pass takes the resident-only road this file already serves for M3-1 -- the cards' own
 // zb_direct and cold_ip paths cut exactly the experts the router picked -- and above it the tier streams as it always
 // has. The threshold comes out of the model's own shape and this run's measured p_cold (l2_pf_min_rows.hpp) rather
-// than a constant tuned on one machine, and classic gets no gate at all: with FNX_ZERO_BOOT=0 the answer is 0, so
+// than a constant tuned on one machine. An auto answer is also only taken from a machine that has seated its cards
+// (l2_pf_min_rows.hpp's gate_decide, and the note there about the threshold frozen at p_cold = 1.000 on the
+// 2026-12-31 8010 boot), and classic gets no gate at all: with FNX_ZERO_BOOT=0 the answer is 0, so
 // `rows < 0` is false for every pass and a classic plan() is byte for byte the plan() of the build before this one.
 // The line below it is not printed for classic either, for exactly the same reason: it would be new bytes.
 int short_pass_gate_rows(S& s, const int* const* l1_slots) {
     if (s.gate_rows >= 0) return s.gate_rows;
     const fnx::l2pf::GateCfg cfg = fnx::l2pf::parse_gate_cfg(std::getenv("FNX_L2_PF_MIN_ROWS"), fnx::zero_boot());
-    if (cfg.mode == fnx::l2pf::kGateAuto) {
-        s.gate_shape = fnx::l2pf::auto_gate_shape(NEXP, TOPK, MAXT,
-                                                 fnx::l2pf::cold_fraction(l1_slots, NCARD, NL, NEXP));
-        s.gate_rows = s.gate_shape.rows;
-    } else if (cfg.mode == fnx::l2pf::kGateManual) {
-        s.gate_rows = cfg.manual > 1000000LL ? 1000000 : (int) cfg.manual;   // longer than any pass the engine holds
-    } else {
-        s.gate_shape.nexp = NEXP, s.gate_shape.topk = TOPK, s.gate_shape.maxt = MAXT;
-        s.gate_rows = 0;
+    // Only an auto answer asks the machine anything, so classic (mode off) never walks the tables -- its gate_rows is
+    // 0, its plan() takes the line below exactly as the build before FNX_L2_PF_MIN_ROWS took it, and it says nothing.
+    const double p_cold =
+        cfg.mode == fnx::l2pf::kGateAuto ? fnx::l2pf::cold_fraction(l1_slots, NCARD, NL, NEXP) : 0.0;
+    const fnx::l2pf::GateDecision d = fnx::l2pf::gate_decide(cfg, NEXP, TOPK, MAXT, p_cold, &s.gate_shape);
+    if (cfg.garbage && fnx::zero_boot() && !s.gate_garbage_said) {
+        s.gate_garbage_said = 1;   // said once whether the answer froze now or comes back a pass later
+        std::fprintf(stderr,
+                     "fnx: l2pf: short-pass gate: FNX_L2_PF_MIN_ROWS='%s' is neither auto nor a number, taking auto\n",
+                     cfg.raw.c_str());
     }
-    if (fnx::zero_boot()) {   // a grow boot has to be able to explain the number it picked; classic says nothing
-        if (cfg.garbage)
-            std::fprintf(stderr,
-                         "fnx: l2pf: short-pass gate: FNX_L2_PF_MIN_ROWS='%s' is neither auto nor a number, taking auto\n",
-                         cfg.raw.c_str());
+    if (!d.frozen) {
+        // Nothing cached: this run has not seated its cards, so the tier streams and the next pass measures again.
+        // The warm-up of a zero boot lands here -- 64 tokens over layers whose arena seats are still being laid --
+        // and freezing an answer taken there is what made the 2026-12-31 8010 pass hand all 512 rows of every layer
+        // back to cards that hold no copy of them (l2_pf_min_rows.hpp above the gate_decide() it calls).
+        if (fnx::zero_boot() && !s.gate_wait_said) {
+            s.gate_wait_said = 1;
+            std::fprintf(stderr, "%s\n", fnx::l2pf::wait_line(cfg, p_cold).c_str());
+        }
+        return 0;
+    }
+    s.gate_rows = d.rows;
+    if (fnx::zero_boot())   // a grow boot has to be able to explain the number it picked; classic says nothing
         std::fprintf(stderr, "%s\n", fnx::l2pf::gate_line(cfg, &s.gate_shape).c_str());
-    }
     return s.gate_rows;
 }
 

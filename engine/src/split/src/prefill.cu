@@ -1330,14 +1330,28 @@ size_t Engine::pf_stage_bytes(int c) const {
 }
 
 void Engine::prefill_stages() {
+    const int slack_rows = fnx::seat::clamp_seat_slack(env_int("FNX_ZB_SEAT_SLACK_ROWS", 1));
     for (int c = 0; c < NCARD; ++c) {
         Pf& p = *pf_[c];
         if (p.stage[0]) throw std::runtime_error("prefill_stages: card " + std::to_string(c) + " has its stages already");
         p.stage_bytes = pf_stage_bytes(c);
         if (!p.stage_bytes) continue;
+        // FNX_ZB_SEAT_SLACK_ROWS: the mapping gets a row (or the named number) past what the seat promise counts, and
+        // p.stage_bytes -- the figure every seat is computed from below -- stays the promise. Under a zero boot the
+        // stage is the destination of the host's own memcpy (FNX_ZB_PF_DIRECT cuts a cold row straight into its
+        // seats), and pf_stage_bytes() sizes it to exactly the widest layer's non-resident rows, so a pass that fills
+        // the stage flush leaves nothing for a write that runs over. Classic keeps its exact byte count: the cold
+        // roads that write these seats from the host are gated on FNX_ZERO_BOOT and never ran on a classic pass.
+        const CardW& w = m_.cards[c];
+        std::vector<size_t> lrows((size_t) NL);
+        for (int l = 0; l < NL; ++l)
+            lrows[(size_t) l] = fnx::seat::rows_read(l, NL)
+                                    ? w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride
+                                    : 0;
+        const size_t slack = fnx::zero_boot() ? fnx::seat::seat_slack_bytes(lrows, slack_rows) : 0;
         ckc(cudaSetDevice(p.dev), "set");
         pf_card_bytes = p.alloc_bytes;   // palloc's out-of-memory message says what this card's prompt path holds
-        for (char*& st : p.stage) st = palloc<char>(p.stage_bytes);
+        for (char*& st : p.stage) st = palloc<char>(p.stage_bytes + slack);
         p.alloc_bytes = pf_card_bytes;
         if (env_flag("FNX_PF_TIMING"))
             std::fprintf(stderr, "prefill on card %d: passes of %d chunks, stages of %zu MiB, staging from %d tokens (FNX_PF_STAGE_ROWS)\n",
@@ -1707,9 +1721,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             for (int l = 0; l < NL; ++l) row[(size_t) l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
             const size_t want = fnx::seat::overflow_reserve(p.stage_bytes, row, NEXP);
             if (!want) continue;
+            // The promise below counts seats against stage_ip_bytes, so the figure that gets checked stays `want`;
+            // only the mapping is wider, by the same FNX_ZB_SEAT_SLACK_ROWS room the prompt stages got above. On the
+            // 2026-12-31 8010 boot this buffer was exactly 186 rows for a 512-row layer whose stage seated exactly 326,
+            // and the last seat of it was the last byte the cudaHostAlloc owned (see zero_boot.hpp's seat_slack_bytes).
+            const size_t map_bytes =
+                want + fnx::seat::seat_slack_bytes(row, fnx::seat::clamp_seat_slack(env_int("FNX_ZB_SEAT_SLACK_ROWS", 1)));
             char* ip[2] = {};
-            if (cudaHostAlloc(&ip[0], want, cudaHostAllocMapped) == cudaSuccess &&
-                cudaHostAlloc(&ip[1], want, cudaHostAllocMapped) == cudaSuccess) {
+            if (cudaHostAlloc(&ip[0], map_bytes, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostAlloc(&ip[1], map_bytes, cudaHostAllocMapped) == cudaSuccess) {
                 own_pinned(ip[0]);
                 own_pinned(ip[1]);
                 p.stage_ip[0] = ip[0];

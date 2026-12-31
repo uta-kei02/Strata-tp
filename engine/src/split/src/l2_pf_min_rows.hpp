@@ -181,8 +181,67 @@ inline int auto_min_rows(int nexp, int topk, int maxt, double p_cold, double s_s
     return auto_gate_shape(nexp, topk, maxt, p_cold, s_share, t_fill, t_cut, kappa).rows;
 }
 
+// FNX_ZERO_BOOT's warm-up asks this question before a single expert has been seated, and at that moment every row of
+// every layer answers "no card holds this" -- the two cards lay their arena seats one at a time, and cold_fraction()
+// asks the question over BOTH (l2_fill_order.hpp:140), so an empty intersection answers p_cold = 1.000 even while
+// each card is half full. A threshold taken there is a threshold about a state the run is only passing through, and
+// the 2026-12-31 8010 boot is what priced it: the 64-token warm pass asked the gate at p_cold = 1.000, the gate
+// answered 102 rows and froze that number for the life of the process, the warm pass streamed nothing and handed
+// "512 back to cards that hold no copy of them" for every layer it walked, and the process died inside libc memmove
+// while writing those seats (grow_state_8010/strata-tp.log:33179-33188, grow_8010.log:22323 exit=1). So an auto
+// answer is taken only from a seated machine, and the freezing waits for the same moment: rows = 0 says "let the
+// tier stream", frozen = false says "ask the machine again on the next pass".
+//
+// 0.95 is auto_gate_shape()'s own ceiling on the share of a layer a pass can win, read from the other side: a layer
+// no card holds a copy of is not a tier economy to break even on, it is a cold start, and the coupon model's
+// logarithm runs away there anyway.
+constexpr double kUnseatedPCold = 0.95;
+
+inline bool cards_seated(double p_cold) { return p_cold < kUnseatedPCold; }
+
+// What FNX_L2_PF_MIN_ROWS answers for one pass, and whether that answer is the run's answer for good. Manual and off
+// freeze on the spot -- neither of them asks the machine anything, and classic's off is the answer that keeps a
+// classic plan byte for byte what it was. Auto freezes at the first pass whose cards are actually seated.
+struct GateDecision {
+    int rows = 0;          // the length a pass is compared against; 0 = never bypass
+    bool frozen = false;   // false: do not cache this, the next pass measures again
+};
+
+// `shape` (optional) takes what the answer was made of, so the caller's one line can name its inputs. An unseated
+// auto answer fills nothing: there is no shape behind a threshold that was not taken.
+inline GateDecision gate_decide(const GateCfg& c, int nexp, int topk, int maxt, double p_cold,
+                                GateShape* shape = nullptr) {
+    GateDecision d;
+    if (c.mode == kGateManual) {
+        d.rows = c.manual > 1000000LL ? 1000000 : (int) c.manual;   // longer than any pass the engine holds
+        d.frozen = true;
+        if (shape) shape->nexp = nexp, shape->topk = topk, shape->maxt = maxt > 0 ? maxt : 1;
+        return d;
+    }
+    if (c.mode != kGateAuto) {
+        d.rows = 0, d.frozen = true;
+        if (shape) shape->nexp = nexp, shape->topk = topk, shape->maxt = maxt > 0 ? maxt : 1;
+        return d;
+    }
+    if (!cards_seated(p_cold)) return d;
+    const GateShape g = auto_gate_shape(nexp, topk, maxt, p_cold);
+    if (shape) *shape = g;
+    d.rows = g.rows, d.frozen = true;
+    return d;
+}
+
 // The boot line (§3.4): the arithmetic, the inputs it was fed, and the environment that asked for it, in one line a
 // bench can grep. Built here rather than at the call site because the format is the contract.
+// The line an unseated auto answer prints -- once per run, not once per pass, because every pass of a cold boot asks.
+inline std::string wait_line(const GateCfg& c, double p_cold) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "fnx: l2pf: short-pass gate auto: not deciding yet (p_cold=%.3f: no card holds a copy of a whole"
+                  " layer, so this pass is a cold start and not a short pass)  [FNX_L2_PF_MIN_ROWS=%s]",
+                  p_cold, c.raw.empty() ? "(unset)" : c.raw.c_str());
+    return std::string(buf);
+}
+
 inline std::string gate_line(const GateCfg& c, const GateShape* shape = nullptr) {
     char buf[512];
     const char* raw = c.raw.empty() ? "(unset)" : c.raw.c_str();

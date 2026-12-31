@@ -23,6 +23,7 @@
 //     the numbers that come out are the design's. The M1 review's point -- that the arithmetic and the read have to
 //     be separable -- is what this file is made of.
 #include "../src/fill_arena.hpp"
+#include "../src/zero_boot.hpp"
 #include "../src/memlock.hpp"
 
 #include <atomic>
@@ -448,6 +449,50 @@ void the_planner_reads_a_box_it_has_never_seen() {
     ::unsetenv("FNX_MLOCK_MAX_GIB");
 }
 
+// The seat arithmetic of the 2026-12-31 8010 warm pass, reproduced and then given room. prefill.cu sizes a stage to
+// the widest layer's non-resident rows (pf_stage_bytes:1310-1331) and counts its seats as cap = stage_bytes / row
+// (:1738), while the rows past those seats go into a page-locked buffer reserved by overflow_reserve (zero_boot.hpp
+// :116-131) as exactly (NEXP - cap) rows. Put together -- and the boot's own two printed figures say it happened,
+// "stages of 362 MiB" and "keeps a 206 MiB page-locked overflow stage" -- a 512-row layer fills every seat of both
+// rooms with nothing left over: 326 + 186. The plan named no refusal (prefill.cu:1849-1886 would have printed
+// "has no readable copy at a zero boot"), so the table was exactly tight, and the process then died with a WRITE
+// fault inside libc memmove at a destination that was already outside a mapping (journal "segfault at 789a659b8600
+// ... error 6" and "...7409e00 ... error 6", once per card). One row of room behind the promise is the fix that
+// cannot move a seat: the promise still counts the same rows, only the mapping is wider than it.
+void the_flush_seat_has_room_behind_it() {
+    const long long kNexp = 512;
+    const size_t kRows = 48;
+    // three rows: a clean MiB, the figure this model's pools measure (8,191 MiB / 7,366 ready rows), and the stride
+    // figure the grow launcher quotes for the same model's fill scratch
+    for (const size_t row : {std::size_t(1048576), std::size_t(1165875), std::size_t(1086208)}) {
+        std::vector<size_t> rows(kRows, row);
+        const size_t stage = 326 * row;                       // sized to exactly the widest layer's cold rows
+        const size_t cap = stage / row;                       // prefill.cu:1738's seat count
+        const size_t want = fnx::seat::overflow_reserve(stage, rows, kNexp);
+        check(cap + want / row == (size_t) kNexp, "the two promises seat one layer exactly: cap + tail = NEXP, flush");
+        check(want == (size_t) (kNexp - cap) * row, "and the reserve is exactly the tail's bytes, with no room");
+
+        const size_t slack = fnx::seat::seat_slack_bytes(rows, 1);
+        check(slack == row, "FNX_ZB_SEAT_SLACK_ROWS=1 leaves one row of the widest layer");
+        // the last seat the table can hand out, and the write that fills it
+        const size_t last_seat = want - row;                  // prefill.cu:1832 admits j while (j+1)*row <= want
+        check(last_seat + row == want, "without slack that write ends flush against the end of the mapping");
+        check(want + slack >= last_seat + row + 1, "with slack the same write, plus a byte, is inside the mapping");
+        check(fnx::seat::seat_slack_bytes(rows, 0) == 0, "slack 0 is the byte count every build until now allocated");
+    }
+
+    // the clamp, and the layer list the price is read from
+    check(fnx::seat::clamp_seat_slack(-5) == 0 && fnx::seat::clamp_seat_slack(0) == 0, "0 or less asks for no room");
+    check(fnx::seat::clamp_seat_slack(1) == 1 && fnx::seat::clamp_seat_slack(64) == 64, "1..64 as named");
+    check(fnx::seat::clamp_seat_slack(999) == 64, "an absurd number is clamped, not trusted");
+    std::vector<size_t> mixed = {1024, 4096, 2048};
+    check(fnx::seat::seat_slack_bytes(mixed, 2) == 8192, "rows price the WIDEST layer, because that is the widest seat");
+    std::vector<size_t> none;
+    check(fnx::seat::seat_slack_bytes(none, 3) == 0, "an unnamed layer list asks for nothing");
+    std::vector<size_t> zeros(kRows, 0);
+    check(fnx::seat::seat_slack_bytes(zeros, 4) == 0, "layers no pass reads need no room");
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +502,7 @@ int main() {
     two_threads_share_one_ring();
     the_lock_split_keeps_the_small_table();
     the_planner_reads_a_box_it_has_never_seen();
+    the_flush_seat_has_room_behind_it();
     if (fails) {
         std::printf("generalized_m2_test: %d FAILURE(S)\n", fails);
         return 1;

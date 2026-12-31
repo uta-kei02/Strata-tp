@@ -127,6 +127,33 @@ inline size_t overflow_reserve(size_t stage_bytes, const std::vector<size_t>& ro
     return want;
 }
 
+// FNX_ZB_SEAT_SLACK_ROWS (Step 8z generalized M2-fix): the rows of mapping to leave PAST the last seat a promise
+// counts. Both of the prompt path's rooms are sized to the promise exactly -- `cap = stage_bytes / (gs + ds)` rows of
+// the stage (prefill.cu:1738) and `nexp - cap` rows of the page-locked overflow, the reserve above -- and on the
+// 2026-12-31 8010 boot that left no room at all to be wrong in: stage_bytes was sized for exactly the widest
+// layer's non-resident rows, so cap + tail = 512 = NEXP and the last overflow seat ended flush against the end of
+// the cudaHostAlloc. The warm pass filled every one of those seats (the plan named no refusal, which is how the two
+// figures above are known to be tight) and the process died with a write fault inside libc memmove at a destination
+// that was already outside the mapping -- journal "segfault at 789a659b8600 ... error 6" twice, once per card, and
+// grow_8010.log:22323 exit=1. A row of room turns "sized to the promise" into "sized to the promise, with a row to
+// spare" without moving one seat: the promise still counts cap rows and (nexp - cap) rows, only the mapping is wider
+// than it, and 0 answers the exact byte count every build until now allocated.
+//
+// Rows, not MiB, because rows are the unit both promises count in; a slack of one row is one row of the WIDEST layer
+// the pass may read, which is also the widest seat any layer can ask for.
+inline int clamp_seat_slack(long long v) { return v <= 0 ? 0 : (v > 64 ? 64 : (int) v); }
+
+// What that many rows costs in bytes. `row[l]` is one (card, layer)'s row -- the gu stride plus the down stride, the
+// same figure overflow_reserve() reads -- and a layer a prompt pass never reads carries 0, as it does there. An
+// unnamed layer list, or a slack of 0, asks for nothing.
+inline size_t seat_slack_bytes(const std::vector<size_t>& row, int slack_rows) {
+    if (slack_rows <= 0) return 0;
+    size_t widest = 0;
+    for (const size_t v : row)
+        if (v > widest) widest = v;
+    return widest ? (size_t) slack_rows * widest : 0;
+}
+
 // The seats of one card's window that nobody owns, in slot order, at most max_rows of them. The owner array is the
 // pool's own, read back from the card: an entry below zero is one of the empty seats, and those are the only seats a
 // refill may take -- a seat with an expert in it already has its bytes, and stealing it would evict a hot row.
